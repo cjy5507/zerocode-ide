@@ -75,17 +75,6 @@ query ZeroCodeLinearComments($id: String!, $first: Int!, $after: String) {
   }
 }"#;
 
-pub const OPTIONS_QUERY: &str = r#"
-query ZeroCodeLinearOptions($first: Int!, $after: String, $stateFilter: WorkflowStateFilter) {
-  teams(first: $first, after: $after) {
-    nodes { id key name }
-    pageInfo { hasNextPage endCursor }
-  }
-  workflowStates(first: $first, filter: $stateFilter) {
-    nodes { id name type team { id } }
-  }
-}"#;
-
 pub const CREATE_ISSUE_MUTATION: &str = r#"
 mutation ZeroCodeLinearCreateIssue($input: IssueCreateInput!) {
   issueCreate(input: $input) {
@@ -220,47 +209,6 @@ pub struct IssueComment {
     pub created: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WorkflowState {
-    pub id: String,
-    pub name: String,
-    pub category: String,
-    pub team_id: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub struct Priority {
-    pub id: u8,
-    pub name: &'static str,
-}
-
-pub const PRIORITIES: [Priority; 5] = [
-    Priority {
-        id: 0,
-        name: "No priority",
-    },
-    Priority {
-        id: 1,
-        name: "Urgent",
-    },
-    Priority {
-        id: 2,
-        name: "High",
-    },
-    Priority {
-        id: 3,
-        name: "Medium",
-    },
-    Priority { id: 4, name: "Low" },
-];
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct IssueOptions {
-    pub teams: Vec<Team>,
-    pub states: Vec<WorkflowState>,
-    pub priorities: Vec<Priority>,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CreatedIssue {
     pub id: String,
@@ -334,14 +282,6 @@ pub fn detail_variables(id: &str) -> Value {
 #[must_use]
 pub fn comment_variables(id: &str, after: Option<&str>) -> Value {
     json!({ "id": id, "first": PAGE_SIZE, "after": after })
-}
-
-#[must_use]
-pub fn options_variables(team_id: Option<&str>, after: Option<&str>) -> Value {
-    let state_filter = team_id
-        .filter(|id| !id.is_empty())
-        .map(|id| json!({ "team": { "id": { "eq": id } } }));
-    json!({ "first": PAGE_SIZE, "after": after, "stateFilter": state_filter })
 }
 
 #[must_use]
@@ -507,32 +447,6 @@ pub fn read_comments(data: &Value) -> Result<(Vec<IssueComment>, PageInfo), Fail
         })
         .collect();
     Ok((rows, page_info(comments)))
-}
-
-pub fn read_options(data: &Value) -> Result<(IssueOptions, PageInfo), Failure> {
-    let teams = data.get("teams").ok_or_else(malformed_failure)?;
-    let states = data
-        .pointer("/workflowStates/nodes")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|row| {
-            Some(WorkflowState {
-                id: text_at(row, "id")?,
-                name: text_at(row, "name")?,
-                category: state_category(row.get("type").and_then(Value::as_str)).to_string(),
-                team_id: row.pointer("/team/id")?.as_str()?.to_string(),
-            })
-        })
-        .collect();
-    Ok((
-        IssueOptions {
-            teams: read_teams(teams),
-            states,
-            priorities: PRIORITIES.to_vec(),
-        },
-        page_info(teams),
-    ))
 }
 
 pub fn read_created_issue(data: &Value) -> Result<CreatedIssue, Failure> {

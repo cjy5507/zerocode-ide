@@ -2039,6 +2039,12 @@ const stubBackend = ({ boot, pollers }) => {
     // 연결 여부와 목록은 시험이 정한다. 기본은 미연결 — 첫 프레임이 그리는
     // 것이 연결 카드라는 사실 자체가 여러 시험의 전제다.
     jira_status: () => window.__JIRA_STATUS__ ?? { connected: false, sites: [] },
+    // 이슈와 이어진 작업 공간과 그 보낼 함 — 기본은 연결이 없다. 시험이 __ANSWER__로 바꾼다.
+    work_item_links: () => ({ revision: 0, paused: false, links: [], sync_events: [] }),
+    jira_sync_retry: () => null,
+    jira_sync_set_paused: (args) => args.paused,
+    set_jira_link_sync: () => null,
+    unlink_worktree_item: () => false,
     linear_status: () => window.__LINEAR_STATUS__ ?? {
       connected: false,
       credential: "missing",
@@ -2067,7 +2073,6 @@ const stubBackend = ({ boot, pollers }) => {
     linear_comment_issue: (_window, args) => ({
       id: "comment-1", author: "Fixture", body: args.body, created: null,
     }),
-    linear_issue_options: () => ({ teams: [], states: [], priorities: [] }),
     linear_agent_context: () => null,
     ssh_hosts: () => window.__SSH_HOSTS__ ?? { hosts: [] },
     remote_workspaces: () => window.__REMOTE_WORKSPACES__ ?? { workspaces: [] },

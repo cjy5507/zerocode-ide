@@ -832,8 +832,8 @@ pub fn obtain_keys(family: &str) -> Result<EncryptionKeys, String> {
 
 /// 프로필 하나의 스테이징 파일 — 가져오기는 여기 내려앉고, 그 프로필의
 /// 판이 처음 서는 순간 `set_cookie`로 주입된 뒤 소거된다. Electron처럼
-/// 파티션 DB에 직접 쓰는 길은 없다(WKWebsiteDataStore 포맷은 비공개) —
-/// 살아 있는 판이 유일한 문이고, 그래서 지연이 정직한 모양이다.
+/// 파티션 DB에 직접 쓰는 길은 없다 — 살아 있는 판이 유일한 문이고, 그래서
+/// 지연이 정직한 모양이다.
 pub fn staging_file(config_root: &Path, profile_id: &str) -> PathBuf {
     config_root.join(format!("browser-cookie-staging-{profile_id}.json"))
 }
@@ -878,7 +878,7 @@ fn new_generation() -> String {
 /// 지금 스테이징의 표. 없으면(표를 적기 전에 가져온 스테이징, 또는 아직
 /// 가져온 적 없음) 없다. 판을 짓기 위해 스테이징을 읽기 **전에** 읽어야
 /// 한다 — 그 사이에 가져오기가 끼어들면 달라진 표를 보는 쪽으로 틀린다.
-#[cfg(any(all(target_os = "macos", feature = "chromium-browser"), test))]
+#[cfg(any(target_os = "macos", test))]
 #[must_use]
 pub fn staging_generation(config_root: &Path, profile_id: &str) -> Option<String> {
     std::fs::read_to_string(generation_file(config_root, profile_id)).ok()
@@ -1053,7 +1053,7 @@ pub fn discard_staged_cookies(config_root: &Path, profile_id: &str) {
 /// 통째로 거절한다(RFC 6265bis §4.1.3). 2026-10-28 스테이징 둘의 `__Host-`
 /// 쿠키 13개가 이 거절을 받아, 거절 하나에 스테이징 전체가 「적용 대기」로
 /// 남았다.
-#[cfg(any(all(target_os = "macos", feature = "chromium-browser"), test))]
+#[cfg(any(target_os = "macos", test))]
 #[must_use]
 pub fn domain_attribute(cookie: &StagedCookie) -> &str {
     if cookie.domain.starts_with('.') {
@@ -1064,7 +1064,7 @@ pub fn domain_attribute(cookie: &StagedCookie) -> &str {
 }
 
 /// 쿠키 하나를 저장소에 건넨 결과.
-#[cfg(any(all(target_os = "macos", feature = "chromium-browser"), test))]
+#[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SetOutcome {
     /// 저장소가 받았다.
@@ -1081,13 +1081,13 @@ pub enum SetOutcome {
 /// 답하지 않은 채 콜백을 놓으면(네트워크 서비스 연결이 끊긴 때 등) 놓는 순간
 /// 「닿지 못함」으로 전한다: 그러지 않으면 남은 수가 0이 되지 않아 판이
 /// about:blank에 선 채 스테이징이 통째로 남는다.
-#[cfg(any(all(target_os = "macos", feature = "chromium-browser"), test))]
+#[cfg(any(target_os = "macos", test))]
 pub struct CookieReply {
     deliver: Box<dyn Fn(SetOutcome) + Send + Sync>,
     given: std::sync::atomic::AtomicBool,
 }
 
-#[cfg(any(all(target_os = "macos", feature = "chromium-browser"), test))]
+#[cfg(any(target_os = "macos", test))]
 impl CookieReply {
     pub fn new(deliver: impl Fn(SetOutcome) + Send + Sync + 'static) -> Self {
         Self {
@@ -1104,7 +1104,7 @@ impl CookieReply {
     }
 }
 
-#[cfg(any(all(target_os = "macos", feature = "chromium-browser"), test))]
+#[cfg(any(target_os = "macos", test))]
 impl Drop for CookieReply {
     fn drop(&mut self) {
         self.give(SetOutcome::Unsent);
@@ -1146,7 +1146,7 @@ pub fn discard_last_apply(config_root: &Path, profile_id: &str) {
 
 /// 저장소가 받지 않은 쿠키 하나 — 창 로그에 적는 이름·도메인·이유. 값은
 /// 들지 않는다.
-#[cfg(any(all(target_os = "macos", feature = "chromium-browser"), test))]
+#[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RefusedCookie {
     pub name: String,
@@ -1155,7 +1155,7 @@ pub struct RefusedCookie {
 }
 
 /// 한 번의 주입을 마무리한 결과: 카드에 갈 수와 로그에 갈 거절 목록.
-#[cfg(any(all(target_os = "macos", feature = "chromium-browser"), test))]
+#[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settled {
     pub apply: CookieApply,
@@ -1169,7 +1169,7 @@ pub struct Settled {
 /// 마무리할 때 같은 표인지 본다. 다르면 그 사이에 가져오기가 스테이징을
 /// 새로 썼다는 뜻이고, 옛 배치의 결과로 새 스테이징을 지우거나 덮으면 새로
 /// 가져온 쿠키를 한 번도 앉히지 못한 채 잃는다.
-#[cfg(any(all(target_os = "macos", feature = "chromium-browser"), test))]
+#[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone)]
 pub struct StagingSlot {
     config_root: PathBuf,
@@ -1177,7 +1177,7 @@ pub struct StagingSlot {
     generation: Option<String>,
 }
 
-#[cfg(any(all(target_os = "macos", feature = "chromium-browser"), test))]
+#[cfg(any(target_os = "macos", test))]
 impl StagingSlot {
     /// `generation`은 스테이징을 읽기 전에 `staging_generation`으로 읽은 값.
     #[must_use]
@@ -1211,10 +1211,10 @@ impl StagingSlot {
 }
 
 /// 창 로그 한 줄에 이름을 적는 거절의 최대 수 — 나머지는 수로만 적는다.
-#[cfg(any(all(target_os = "macos", feature = "chromium-browser"), test))]
+#[cfg(any(target_os = "macos", test))]
 const LOGGED_REFUSALS: usize = 20;
 
-#[cfg(any(all(target_os = "macos", feature = "chromium-browser"), test))]
+#[cfg(any(target_os = "macos", test))]
 impl Settled {
     /// 창 로그 한 줄. 수와 거절된 쿠키의 이름·도메인·이유만 적는다.
     #[must_use]
@@ -1251,7 +1251,7 @@ impl Settled {
 /// 저장소가 받지 않은 이유의 짐작. CEF의 답은 성공 여부 하나뿐이라, 우리가
 /// 아는 Chromium 규칙에 걸리면 그 이름을 대고 아니면 저장소의 거절이라고만
 /// 적는다.
-#[cfg(any(all(target_os = "macos", feature = "chromium-browser"), test))]
+#[cfg(any(target_os = "macos", test))]
 fn refusal_reason(cookie: &StagedCookie) -> &'static str {
     if cookie.same_site == Some(SameSite::NoRestriction) && !cookie.secure {
         "SameSite=None without Secure"
@@ -1281,7 +1281,7 @@ fn refusal_reason(cookie: &StagedCookie) -> &'static str {
 ///
 /// 판이 서는 동안 새로 가져온 스테이징이 앉았으면(`slot.superseded()`)
 /// 스테이징도 결과 곁파일도 건드리지 않는다.
-#[cfg(any(all(target_os = "macos", feature = "chromium-browser"), test))]
+#[cfg(any(target_os = "macos", test))]
 pub fn settle_staging(
     slot: &StagingSlot,
     cookies: &[StagedCookie],
@@ -1336,11 +1336,8 @@ pub fn settle_staging(
 /// 주입을 죽이면 안 된다.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct StagedCookie {
-    // 쿠키를 앉히는 `chromium_browser`(macOS에서 `chromium-browser` 기능을 켠 빌드)만 읽는다 — 파일 모양은 어느 빌드에서나 같다.
-    #[cfg_attr(
-        not(all(target_os = "macos", feature = "chromium-browser")),
-        allow(dead_code)
-    )]
+    // 쿠키를 앉히는 `chromium_browser`(macOS)만 읽는다 — 파일 모양은 어느 빌드에서나 같다.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     #[serde(default)]
     pub url: String,
     #[serde(default)]
@@ -1356,10 +1353,7 @@ pub struct StagedCookie {
     #[serde(default)]
     pub http_only: bool,
     // `url`과 같은 이유로 `chromium_browser`만 읽는다.
-    #[cfg_attr(
-        not(all(target_os = "macos", feature = "chromium-browser")),
-        allow(dead_code)
-    )]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     #[serde(default)]
     pub same_site: Option<SameSite>,
     #[serde(default)]

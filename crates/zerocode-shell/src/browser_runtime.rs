@@ -89,9 +89,9 @@ pub(super) fn only_the_main_webview(webview: &tauri::Webview, refused: &str) -> 
 
 /// Engine-neutral handle used by browser commands. On macOS it resolves a
 /// CEF child NSView; other platforms retain Tauri's existing webview.
-#[cfg(all(target_os = "macos", feature = "chromium-browser"))]
+#[cfg(target_os = "macos")]
 pub(super) use crate::chromium_browser::BrowserPane;
-#[cfg(not(all(target_os = "macos", feature = "chromium-browser")))]
+#[cfg(not(target_os = "macos"))]
 pub(super) type BrowserPane = tauri::Webview;
 
 /// Whether this view contains the window's current keyboard receiver.
@@ -127,14 +127,14 @@ pub(super) fn browser_pane_of(
     if !state.browser_panes().contains(label) {
         return Err("이 창이 만든 브라우저 판이 아닙니다".to_string());
     }
-    #[cfg(all(target_os = "macos", feature = "chromium-browser"))]
+    #[cfg(target_os = "macos")]
     {
         let pane = BrowserPane::new(app, label.to_string());
         pane.exists()
             .then_some(pane)
             .ok_or_else(|| "브라우저 판이 이미 닫혔습니다".to_string())
     }
-    #[cfg(not(all(target_os = "macos", feature = "chromium-browser")))]
+    #[cfg(not(target_os = "macos"))]
     app.get_webview(label)
         .ok_or_else(|| "브라우저 판이 이미 닫혔습니다".to_string())
 }
@@ -209,7 +209,7 @@ pub(super) fn claim_label(
 
 /// A popup CEF built (`browser:popup-open`, `browser:agent-open`): the pane is
 /// there already, on its opener's profile and agent, and only needs its tab.
-#[cfg(all(target_os = "macos", feature = "chromium-browser"))]
+#[cfg(target_os = "macos")]
 #[derive(Clone, Serialize)]
 pub(super) struct BrowserPopupBorn {
     pub(super) label: String,
@@ -227,7 +227,7 @@ pub(super) struct BrowserPopupBorn {
 }
 
 /// A page closed its own window (`browser:page-closed`): the tab goes with it.
-#[cfg(all(target_os = "macos", feature = "chromium-browser"))]
+#[cfg(target_os = "macos")]
 #[derive(Clone, Serialize)]
 pub(super) struct BrowserPageClosed {
     pub(super) label: String,
@@ -265,11 +265,11 @@ pub(super) struct BrowserPopup {
     pub(super) revision: Option<u64>,
 }
 
-/// A browser profile: its own cookie jar and storage under a
-/// `WKWebsiteDataStore` identifier (macOS 14+), named by the person. The id
-/// is 16 urandom bytes as hex, minted once — the data store lives under it,
-/// so renaming a profile must never re-mint it. Names and ids only; no
-/// secret ever belongs in this file.
+/// A browser profile: its own cookie jar and storage, which the engine keeps
+/// under its id (on Linux it still shares the default store), named by the
+/// person. The id is 16 urandom bytes as hex, minted once — the data store
+/// lives under it, so renaming a profile must never re-mint it. Names and ids
+/// only; no secret ever belongs in this file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct BrowserProfile {
     pub(super) id: String,
@@ -336,8 +336,8 @@ pub(super) fn load_browser_profiles(config_root: &Path) -> Vec<BrowserProfile> {
 }
 
 /// The sixteen bytes a profile id names, if it is one of ours. The shape
-/// check IS the security check: the id reaches `data_store_identifier`, and
-/// only 32 lowercase hex characters ever leave `create_browser_profile`.
+/// check IS the security check: the id names a cookie jar on disk, and only
+/// 32 lowercase hex characters ever leave `create_browser_profile`.
 pub(super) fn browser_profile_store(id: &str) -> Option<[u8; 16]> {
     if id.len() != 32 || !id.chars().all(|c| c.is_ascii_hexdigit()) {
         return None;
@@ -427,9 +427,8 @@ pub(super) fn browser_profile_views(config_root: &Path) -> Vec<BrowserProfileVie
 }
 
 /// 프로필 하나를 잊는다 — 목록에서 지우고, 스테이징 파일을 지우고, 그것이
-/// 기본이었으면 기본도 놓는다. WKWebsiteDataStore의 쿠키는 무작위 id 아래
-/// 고아로 남지만(그 포맷은 비공개라 파일로 지울 길이 없다) 아무 프로필도 그
-/// id를 더는 가리키지 않으므로 닿을 수 없다.
+/// 기본이었으면 기본도 놓는다. 엔진이 그 id 아래 둔 쿠키는 고아로 남지만
+/// 아무 프로필도 그 id를 더는 가리키지 않으므로 닿을 수 없다.
 pub(super) fn remove_browser_profile(config_root: &Path, id: &str) -> Result<(), String> {
     if browser_profile_store(id).is_none() {
         return Err("프로필 id가 아닙니다".to_string());
@@ -529,12 +528,9 @@ pub(super) fn remember_file_cookie_source(config_root: &Path, target: &str) {
 ///
 /// 로그 한 줄은 개수만 적는다 — 쿠키 값·도메인은 어디에도 남지 않는다.
 // The wry pane seats cookies this way; CEF stages them through
-// `navigate_after_cookies`, so this is compiled-but-unused in the Chromium
-// build (its caller, the wry body, is cfg'd out there — t-3621).
-#[cfg_attr(
-    all(target_os = "macos", feature = "chromium-browser"),
-    allow(dead_code)
-)]
+// `navigate_after_cookies`, so this is compiled-but-unused on macOS (its
+// caller, the wry body, is cfg'd out there — t-3621).
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(super) fn inject_staged_cookies(
     local_data_root: &Path,
     pane: &tauri::Webview,
@@ -943,10 +939,7 @@ pub(super) const GRAB_HARVEST_JS: &str = r##"(() => {
 /// the link under the pointer, the selection, the address. Installed on
 /// every main-document load rather than armed, because a right-click is
 /// not a mode the person turns on.
-#[cfg_attr(
-    all(target_os = "macos", feature = "chromium-browser"),
-    allow(dead_code)
-)]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(super) const BROWSER_MENU_JS: &str = r##"(() => {
   const state = window.__GUEST_STATE__;
   if (!state) return "missing";

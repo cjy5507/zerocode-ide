@@ -3561,6 +3561,7 @@ async function loadJiraIssues() {
   jiraIssueFailures = report.failures;
   paintJiraSearchInterpretation(Boolean(jql) && report.interpreted_as_text);
   paintJiraIssues();
+  void refreshJiraSyncReport();
 }
 
 /* One group per status, in the order the rows arrived.
@@ -3985,6 +3986,9 @@ function openJiraItem(issue, { keepFocus = false, focusPanel = false } = {}) {
   el("jira-item-error").hidden = true;
   jiraItemEditing = false;
   jiraItemOptions = null;
+  jiraSyncEditing = null;
+  paintJiraSync();
+  void refreshJiraSyncReport();
   el("jira-item-edit").hidden = true;
   el("jira-item-edit-form").hidden = true;
   const commentField = el("jira-item-comment-field");
@@ -4753,6 +4757,482 @@ el("jira-item-comment-send").addEventListener("click", async () => {
   }
 });
 
+/* ---- 연결된 작업 공간이 Jira에 쓰는 것 --------------------------------------------
+ *
+ * 이슈로 만든 작업 공간은 그 이슈와 이어지고, 일이 시작되고 끝날 때 백엔드가 Jira에
+ * 상태 변경과 댓글을 보낸다(보낼 함은 `work_item_store`). 거절된 쓰기와 답을 잃은
+ * 쓰기는 사람이 다시 보내기 전까지 그대로 선다 — 답을 잃은 쓰기는 Jira가 이미 반영했을
+ * 수 있어 저절로 다시 보내지 않는다. 그래서 둘은 목록의 행과 이슈 카드에 말로 선다. */
+let jiraSyncReport = null;
+let jiraSyncGeneration = 0;
+/* 한 연결의 설정을 고치는 중이면 그 연결과 초안 — 보고를 다시 그려도 초안은 남는다. */
+let jiraSyncEditing = null;
+/* 답을 기다리는 누름 하나. 그동안 구역의 다른 누름은 기다린다. */
+let jiraSyncBusy = null;
+/* 상태 변경의 이름을 물은 이슈 — 한 이슈에 한 번만 묻는다. */
+let jiraSyncNamesAskedFor = null;
+
+const JIRA_SYNC_FAILED = new Set(["refused", "unknown"]);
+
+const JIRA_SYNC_PICKS = [
+  { field: "start_transition_id", key: "task.jira.sync.editStart", word: "작업을 시작하면" },
+  { field: "success_transition_id", key: "task.jira.sync.editSuccess", word: "성공하면" },
+  { field: "failure_transition_id", key: "task.jira.sync.editFailure", word: "실패하면" },
+];
+
+const JIRA_SYNC_COMMENTS = [
+  { field: "comment_on_success", key: "task.jira.sync.commentSuccess", word: "성공하면 댓글" },
+  { field: "comment_on_failure", key: "task.jira.sync.commentFailure", word: "실패하면 댓글" },
+];
+
+async function refreshJiraSyncReport() {
+  const generation = ++jiraSyncGeneration;
+  let report;
+  try {
+    report = await invoke("work_item_links");
+  } catch {
+    // 읽지 못하면 마지막 보고가 그대로 선다 — 새로 말할 것이 없다.
+    return;
+  }
+  if (generation !== jiraSyncGeneration) return;
+  jiraSyncReport = Array.isArray(report?.links) ? report : null;
+  paintJiraSyncMarks();
+  paintJiraSync();
+}
+
+function jiraSyncLinksOf(site, key) {
+  return (jiraSyncReport?.links ?? []).filter((link) =>
+    link.source?.provider === "jira" && link.source.site_id === site && link.source.key === key);
+}
+
+/* 한 연결의 쓰기들, 최근 것부터. */
+function jiraSyncEventsOf(link) {
+  return (jiraSyncReport?.sync_events ?? [])
+    .filter((event) => event.link_id === link.link_id)
+    .sort((a, b) => b.updated_at_ms - a.updated_at_ms);
+}
+
+function jiraSyncFailed(event) {
+  return JIRA_SYNC_FAILED.has(event.transition?.state) || JIRA_SYNC_FAILED.has(event.comment?.state);
+}
+
+function jiraSyncPending(event) {
+  return event.transition?.state === "pending" || event.comment?.state === "pending";
+}
+
+function jiraSyncFailing(site, key) {
+  return jiraSyncLinksOf(site, key).some((link) => jiraSyncEventsOf(link).some(jiraSyncFailed));
+}
+
+/* 목록 행의 표 — 이 이슈의 쓰기 하나라도 실패해 사람을 기다릴 때만 제목 칸에 선다. */
+function paintJiraSyncMark(titled, site, key) {
+  const mark = titled.querySelector(".task-jira-sync-mark");
+  if (!jiraSyncFailing(site, key)) {
+    mark?.remove();
+    return;
+  }
+  if (mark) return;
+  const added = document.createElement("span");
+  added.className = "task-jira-sync-mark";
+  say(added, () => t("task.jira.sync.failedMark", "동기화 실패"));
+  titled.appendChild(added);
+}
+
+function paintJiraSyncMarks() {
+  for (const row of el("jira-list").querySelectorAll(".task-jira-row")) {
+    const site = row.dataset.siteId;
+    paintJiraSyncMark(row.querySelector(".task-jira-title"), site, row.dataset.key.slice(site.length + 1));
+  }
+}
+
+/* 정해 둔 상태 변경의 이름은 이 이슈가 지금 고를 수 있는 것에서 읽는다. 지금 상태에서
+ * Jira가 내놓지 않는 변경은 이름 대신 「상태 변경」이다 — 번호는 사람의 말이 아니다. */
+function jiraSyncTransitionName(id) {
+  return jiraItemOptions?.transitions?.find((move) => move.id === id)?.name
+    ?? t("task.jira.sync.transition", "상태 변경");
+}
+
+function jiraSyncPolicyWords(sync) {
+  const words = [];
+  if (sync?.start_transition_id) {
+    words.push(t("task.jira.sync.policyStart", "시작하면 → {{name}}", {
+      name: jiraSyncTransitionName(sync.start_transition_id),
+    }));
+  }
+  if (sync?.success_transition_id) {
+    words.push(t("task.jira.sync.policySuccess", "성공하면 → {{name}}", {
+      name: jiraSyncTransitionName(sync.success_transition_id),
+    }));
+  }
+  if (sync?.failure_transition_id) {
+    words.push(t("task.jira.sync.policyFailure", "실패하면 → {{name}}", {
+      name: jiraSyncTransitionName(sync.failure_transition_id),
+    }));
+  }
+  if (sync?.comment_on_success) words.push(t("task.jira.sync.commentSuccess", "성공하면 댓글"));
+  if (sync?.comment_on_failure) words.push(t("task.jira.sync.commentFailure", "실패하면 댓글"));
+  return words.length > 0 ? words.join(" · ") : t("task.jira.sync.policyNone", "Jira에 쓰지 않음");
+}
+
+function jiraSyncTriggerWords(event) {
+  if (event.trigger === "work_started") return t("task.jira.sync.triggerStarted", "작업 시작");
+  if (event.succeeded === true) return t("task.jira.sync.triggerSucceeded", "작업 끝남 — 성공");
+  if (event.succeeded === false) return t("task.jira.sync.triggerFailed", "작업 끝남 — 실패");
+  return t("task.jira.sync.triggerDone", "작업 끝남");
+}
+
+/* 쓰기 하나의 신호 — 보내는 중은 일하는 중, 멈춤 대기는 주의, 반영은 끝남, 실패는 실패. */
+function jiraSyncTone(state) {
+  if (state === "applied") return "is-done";
+  if (state === "pending") return jiraSyncReport?.paused ? "is-held" : "is-working";
+  return "is-failed";
+}
+
+function jiraSyncStateWords(state) {
+  if (state === "pending") {
+    return jiraSyncReport?.paused
+      ? t("task.jira.sync.held", "멈춤 — 대기")
+      : t("task.jira.sync.pending", "보내는 중");
+  }
+  if (state === "applied") return t("task.jira.sync.applied", "반영됨");
+  if (state === "refused") return t("task.jira.sync.refused", "거절됨");
+  return t("task.jira.sync.unknown", "결과 모름");
+}
+
+function paintJiraSync() {
+  const box = el("jira-item-sync");
+  const at = jiraItem;
+  const links = at ? jiraSyncLinksOf(at.site, at.key) : [];
+  box.hidden = links.length === 0;
+  if (links.length === 0) {
+    el("jira-item-sync-outbox").replaceChildren();
+    el("jira-item-sync-links").replaceChildren();
+    return;
+  }
+  paintJiraSyncOutbox();
+  el("jira-item-sync-links").replaceChildren(...links.map(jiraSyncLinkNode));
+  const named = links.some((link) => link.sync?.start_transition_id
+    || link.sync?.success_transition_id || link.sync?.failure_transition_id);
+  if (named && jiraItemOptions === null && jiraSyncNamesAskedFor !== at) {
+    jiraSyncNamesAskedFor = at;
+    jiraItemTransitions()
+      .then(() => {
+        if (jiraItem === at) paintJiraSync();
+      })
+      .catch(() => {});
+  }
+}
+
+/* 보낼 함의 줄 — 멈춤은 이 이슈만이 아니라 연결된 모든 이슈의 쓰기를 붙든다. */
+function paintJiraSyncOutbox() {
+  const paused = jiraSyncReport?.paused === true;
+  const waiting = (jiraSyncReport?.sync_events ?? []).filter(jiraSyncPending).length;
+  const state = document.createElement("span");
+  state.className = `jira-sync-outbox-state${paused ? " is-held" : ""}`;
+  say(state, () => {
+    if (!paused) return t("task.jira.sync.live", "일이 시작되고 끝날 때 Jira에 씁니다");
+    return waiting > 0
+      ? t("task.jira.sync.pausedHeld", "Jira 쓰기 멈춤 · 보내지 않은 {{count}}건", { count: waiting })
+      : t("task.jira.sync.paused", "Jira 쓰기 멈춤");
+  });
+  const toggle = document.createElement("button");
+  toggle.type = "button";
+  toggle.className = "btn btn--ghost jira-sync-pause";
+  toggle.disabled = jiraSyncBusy !== null;
+  toggle.dataset.tip = t("task.jira.sync.everyLink", "연결된 모든 이슈에 적용됩니다");
+  say(toggle, () => (paused
+    ? t("task.jira.sync.resume", "다시 보내기 시작")
+    : t("task.jira.sync.pause", "쓰기 멈추기")));
+  toggle.addEventListener("click", () => void setJiraSyncPaused(!paused));
+  el("jira-item-sync-outbox").replaceChildren(state, toggle);
+}
+
+function jiraSyncLinkNode(link) {
+  const node = document.createElement("div");
+  node.className = "jira-sync-link";
+  node.dataset.link = link.link_id;
+  const head = document.createElement("div");
+  head.className = "jira-sync-link-head";
+  const name = basename(link.worktree_path) || link.worktree_path;
+  const open = document.createElement("button");
+  open.type = "button";
+  open.className = "jira-sync-workspace";
+  open.textContent = name;
+  open.dataset.tip = link.worktree_path;
+  open.setAttribute("aria-label", t("task.jira.sync.openWorkspace", "{{name}} 작업 공간 열기", { name }));
+  open.addEventListener("click", () => void activateWorktree(link.worktree_path).catch(showError));
+  const policy = document.createElement("span");
+  policy.className = "jira-sync-policy";
+  say(policy, () => jiraSyncPolicyWords(link.sync));
+  const editing = jiraSyncEditing?.linkId === link.link_id;
+  const edit = document.createElement("button");
+  edit.type = "button";
+  edit.className = "btn btn--ghost jira-sync-edit";
+  edit.disabled = jiraSyncBusy !== null;
+  edit.setAttribute("aria-expanded", String(editing));
+  say(edit, () => t("task.jira.sync.edit", "동기화 설정"));
+  edit.addEventListener("click", () => void toggleJiraSyncEditor(link));
+  const unlink = document.createElement("button");
+  unlink.type = "button";
+  unlink.className = "btn btn--ghost jira-sync-unlink";
+  unlink.disabled = jiraSyncBusy !== null;
+  say(unlink, () => t("task.jira.sync.unlink", "연결 끊기"));
+  unlink.addEventListener("click", () => void unlinkJiraSync(link));
+  const acts = document.createElement("span");
+  acts.className = "jira-sync-link-acts";
+  acts.append(edit, unlink);
+  head.append(open, policy, acts);
+  node.appendChild(head);
+  if (editing) node.appendChild(jiraSyncEditorNode(link));
+  const events = jiraSyncEventsOf(link).slice(0, 5);
+  if (events.length > 0) {
+    const list = document.createElement("ol");
+    list.className = "jira-sync-events";
+    list.append(...events.map(jiraSyncEventNode));
+    node.appendChild(list);
+  }
+  return node;
+}
+
+function jiraSyncEventNode(event) {
+  const item = document.createElement("li");
+  item.className = "jira-sync-event";
+  item.dataset.event = event.event_id;
+  const trigger = document.createElement("span");
+  trigger.className = "jira-sync-trigger";
+  say(trigger, () => jiraSyncTriggerWords(event));
+  item.appendChild(trigger);
+  const told = new Set();
+  for (const { action, key, word } of [
+    { action: event.transition, key: "task.jira.sync.transition", word: "상태 변경" },
+    { action: event.comment, key: "task.jira.sync.comment", word: "댓글" },
+  ]) {
+    if (!action || action.state === "not_requested") continue;
+    const said = document.createElement("span");
+    said.className = `jira-sync-action ${jiraSyncTone(action.state)}`;
+    const what = document.createElement("span");
+    what.className = "jira-sync-action-name";
+    say(what, () => t(key, word));
+    const state = document.createElement("span");
+    state.className = "jira-sync-action-state";
+    say(state, () => jiraSyncStateWords(action.state));
+    said.append(what, state);
+    item.appendChild(said);
+    if (action.message) told.add(action.message);
+  }
+  if (jiraSyncFailed(event)) {
+    const retry = document.createElement("button");
+    retry.type = "button";
+    retry.className = "btn jira-sync-retry";
+    retry.disabled = jiraSyncBusy !== null;
+    say(retry, () => t("task.jira.sync.retry", "다시 보내기"));
+    retry.addEventListener("click", () => void retryJiraSync(event));
+    item.appendChild(retry);
+  }
+  const when = document.createElement("time");
+  when.className = "jira-sync-when";
+  when.dateTime = new Date(event.updated_at_ms).toISOString();
+  when.textContent = agoWord(event.updated_at_ms, Date.now());
+  item.appendChild(when);
+  // Jira가 한 말은 Jira의 말 그대로 — 옮기지 않고 제 줄에 선다.
+  for (const message of told) {
+    const line = document.createElement("span");
+    line.className = "jira-sync-message";
+    line.textContent = message;
+    item.appendChild(line);
+  }
+  return item;
+}
+
+async function toggleJiraSyncEditor(link) {
+  if (jiraSyncEditing?.linkId === link.link_id) {
+    jiraSyncEditing = null;
+    paintJiraSync();
+    return;
+  }
+  const at = jiraItem;
+  try {
+    await jiraItemTransitions();
+  } catch (error) {
+    if (jiraItem === at) {
+      sayJiraItemTrouble(failureOf(error), () =>
+        t("task.jira.optionsFailed", "고를 항목을 불러오지 못했습니다"));
+    }
+    return;
+  }
+  if (jiraItem !== at) return;
+  jiraSyncEditing = { linkId: link.link_id, draft: { ...link.sync } };
+  paintJiraSync();
+  el("jira-item-sync").querySelector(".jira-sync-editor select")?.focus();
+}
+
+function jiraSyncEditorNode(link) {
+  const draft = jiraSyncEditing.draft;
+  const moves = jiraItemOptions?.transitions ?? [];
+  const form = document.createElement("div");
+  form.className = "jira-sync-editor";
+  for (const { field, key, word } of JIRA_SYNC_PICKS) {
+    const label = document.createElement("label");
+    label.className = "jira-sync-editor-pick";
+    const words = document.createElement("span");
+    say(words, () => t(key, word));
+    const picker = document.createElement("select");
+    const quiet = document.createElement("option");
+    quiet.value = "";
+    say(quiet, () => t("worktree.jiraNoTransition", "변경 안 함"));
+    picker.appendChild(quiet);
+    for (const move of moves) {
+      const option = document.createElement("option");
+      option.value = move.id;
+      option.textContent = move.name;
+      picker.appendChild(option);
+    }
+    // 정해 둔 변경을 Jira가 지금 상태에서 내놓지 않아도 고른 그대로 남는다.
+    if (draft[field] && !moves.some((move) => move.id === draft[field])) {
+      const kept = document.createElement("option");
+      kept.value = draft[field];
+      say(kept, () => t("task.jira.sync.transition", "상태 변경"));
+      picker.appendChild(kept);
+    }
+    picker.value = draft[field] ?? "";
+    picker.addEventListener("change", () => {
+      draft[field] = picker.value || null;
+    });
+    label.append(words, picker);
+    form.appendChild(label);
+  }
+  for (const { field, key, word } of JIRA_SYNC_COMMENTS) {
+    const label = document.createElement("label");
+    label.className = "jira-sync-editor-check";
+    const box = document.createElement("input");
+    box.type = "checkbox";
+    box.checked = draft[field] === true;
+    box.addEventListener("change", () => {
+      draft[field] = box.checked;
+    });
+    const words = document.createElement("span");
+    say(words, () => t(key, word));
+    label.append(box, words);
+    form.appendChild(label);
+  }
+  const save = document.createElement("button");
+  save.type = "button";
+  save.className = "btn btn--primary jira-sync-save";
+  save.disabled = jiraSyncBusy !== null;
+  say(save, () => t("task.jira.save", "저장"));
+  save.addEventListener("click", () => void saveJiraSyncEditor(link));
+  const cancel = document.createElement("button");
+  cancel.type = "button";
+  cancel.className = "btn btn--ghost jira-sync-cancel";
+  say(cancel, () => t("task.jira.cancelEdit", "취소"));
+  cancel.addEventListener("click", () => {
+    jiraSyncEditing = null;
+    paintJiraSync();
+  });
+  const acts = document.createElement("div");
+  acts.className = "detail-card-edit-acts";
+  acts.append(save, cancel);
+  form.appendChild(acts);
+  return form;
+}
+
+/* 구역의 누름 하나 — 답이 올 때까지 다른 누름을 막고, 실패는 카드의 문장으로 말하고,
+ * 끝나면 보고를 다시 읽는다. 그사이 다른 이슈로 옮겼으면 그 카드에는 말하지 않는다. */
+async function jiraSyncAct(busy, ask, done = null) {
+  const at = jiraItem;
+  jiraSyncBusy = busy;
+  paintJiraSync();
+  try {
+    await ask();
+    done?.();
+  } catch (error) {
+    if (jiraItem === at) {
+      sayJiraItemTrouble(failureOf(error), () =>
+        t("task.jira.sync.failed", "Jira 동기화를 바꾸지 못했습니다"));
+    }
+  } finally {
+    jiraSyncBusy = null;
+  }
+  paintJiraSync();
+  await refreshJiraSyncReport();
+}
+
+async function setJiraSyncPaused(paused) {
+  if (jiraSyncBusy !== null) return;
+  await jiraSyncAct("pause", () => invoke("jira_sync_set_paused", { paused }));
+}
+
+async function retryJiraSync(event) {
+  if (jiraSyncBusy !== null) return;
+  if (event.transition?.state === "unknown" || event.comment?.state === "unknown") {
+    const at = jiraItem;
+    const said = await askConfirm({
+      title: t("task.jira.sync.retryUnknownTitle", "다시 보낼까요?"),
+      body: t(
+        "task.jira.sync.retryUnknownBody",
+        "Jira가 이미 반영했을 수 있습니다. 다시 보내면 댓글이나 상태 변경이 두 번 될 수 있습니다.",
+      ),
+      confirm: t("task.jira.sync.retry", "다시 보내기"),
+      deny: t("app.cancel", "취소"),
+    });
+    if (said !== true || jiraItem !== at || jiraSyncBusy !== null) return;
+  }
+  await jiraSyncAct("retry", () => invoke("jira_sync_retry", { event: event.event_id }));
+}
+
+/* 연결을 끊으면 그 연결의 아직 반영되지 않은 쓰기도 함께 버려진다(`work_item_store::remove`)
+ * — 묻는 말이 그 수를 미리 말한다. */
+async function unlinkJiraSync(link) {
+  if (jiraSyncBusy !== null) return;
+  const at = jiraItem;
+  const workspace = basename(link.worktree_path) || link.worktree_path;
+  const dropped = jiraSyncEventsOf(link)
+    .filter((event) => jiraSyncPending(event) || jiraSyncFailed(event)).length;
+  const said = await askConfirm({
+    title: t("task.jira.sync.unlinkTitle", "연결을 끊을까요?"),
+    body: dropped > 0
+      ? t(
+        "task.jira.sync.unlinkBodyHeld",
+        "{{workspace}} 작업 공간과 {{key}}의 연결을 끊고, 아직 반영되지 않은 Jira 쓰기 {{count}}건을 버립니다.",
+        { workspace, key: link.source.key, count: dropped },
+      )
+      : t(
+        "task.jira.sync.unlinkBody",
+        "{{workspace}} 작업 공간과 {{key}}의 연결을 끊습니다.",
+        { workspace, key: link.source.key },
+      ),
+    confirm: t("task.jira.sync.unlink", "연결 끊기"),
+    deny: t("app.cancel", "취소"),
+    danger: true,
+  });
+  if (said !== true || jiraItem !== at || jiraSyncBusy !== null) return;
+  await jiraSyncAct("unlink", () => invoke("unlink_worktree_item", { worktree: link.worktree_path }), () => {
+    if (jiraSyncEditing?.linkId === link.link_id) jiraSyncEditing = null;
+  });
+}
+
+async function saveJiraSyncEditor(link) {
+  if (jiraSyncBusy !== null || jiraSyncEditing?.linkId !== link.link_id) return;
+  const draft = jiraSyncEditing.draft;
+  await jiraSyncAct("edit", () => invoke("set_jira_link_sync", {
+    worktree: link.worktree_path,
+    sync: {
+      start_transition_id: draft.start_transition_id || null,
+      success_transition_id: draft.success_transition_id || null,
+      failure_transition_id: draft.failure_transition_id || null,
+      comment_on_success: draft.comment_on_success === true,
+      comment_on_failure: draft.comment_on_failure === true,
+    },
+    orchestrationRequested: link.orchestration?.requested === true,
+  }), () => {
+    if (jiraSyncEditing?.linkId === link.link_id) jiraSyncEditing = null;
+  });
+}
+
+/* 보낼 함이 바뀌면 백엔드가 말한다 — 쓰기 하나가 끝날 때마다, 그리고 멈춤이 바뀔 때. */
+listen("jira:sync", () => void refreshJiraSyncReport());
+listen("jira:sync-paused", () => void refreshJiraSyncReport());
+
 /* ---- Jira 이슈 카드(1-g57a) ----
  *
  * 실측 JiraIssueWorkspace의 읽기 반절: 행이 아는 사실로 먼저 서고, 상세
@@ -4787,6 +5267,7 @@ function jiraRowNode(issue, { person = "assignee", withStatus = false } = {}) {
   words.className = "task-jira-title-words";
   words.textContent = issue.title;
   titled.appendChild(words);
+  paintJiraSyncMark(titled, issue.site_id, issue.key);
   row.appendChild(titled);
 
   row.appendChild(jiraPriorityNode(issue.priority));

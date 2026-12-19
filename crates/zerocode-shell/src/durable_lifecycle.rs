@@ -17,7 +17,6 @@
 //! [`terminal`] owns live process-exit observations in the same private store.
 //! They cannot use the single-flight effect fence: a process that outlives a
 //! signal must remain observable without stopping every other ledger action.
-#![allow(dead_code)] // Intentionally unwired until the lifecycle cutover slice.
 
 pub(crate) mod terminal;
 
@@ -30,6 +29,7 @@ use crate::durable_split::{MAX_PANE_BYTES, PaneIncarnation, digest};
 
 /// Which lifecycle effect a lane is walking through.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(test), expect(dead_code, reason = "for the lifecycle cutover"))]
 pub(crate) enum LifecycleKind {
     Close,
     Release,
@@ -110,6 +110,7 @@ impl std::fmt::Debug for LifecycleDraft {
     }
 }
 
+#[cfg_attr(not(test), expect(dead_code, reason = "for the lifecycle cutover"))]
 impl LifecycleDraft {
     /// Unlike a split — whose destination must NOT exist — a lifecycle names
     /// a pane that must be there right now, in the incarnation the caller is
@@ -190,6 +191,7 @@ pub(crate) struct LifecycleLease {
     taken: usize,
 }
 
+#[cfg_attr(not(test), expect(dead_code, reason = "for the lifecycle cutover"))]
 impl LifecycleLease {
     /// This window cannot finish this walk. Spelled, not dropped — see
     /// [`EffectPermit::abandon`].

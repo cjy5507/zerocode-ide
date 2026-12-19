@@ -190,7 +190,6 @@ pub(super) mod setting_key {
     pub const SECOND_BRAIN_RAW_CAPTURE: &str = "second_brain_raw_capture";
     pub const SECOND_BRAIN_SCENES: &str = "second_brain_scenes";
     pub const SECOND_BRAIN_EXPLORE: &str = "second_brain_explore";
-    pub const GOOGLE_ACCOUNT_EMAIL: &str = "google_account_email";
 }
 
 /// Status fields ZeroCode can actually render, in Orca's own default
@@ -227,14 +226,6 @@ pub(super) const STATUS_BAR_ITEMS: &[&str] = &[
 /// writing as often as the person's choice: it is read as neither, and its
 /// login decides it, once ([`record_status_bar_switches`], t-70039).
 const WITHDRAWN_THEN_RESTORED: &[&str] = &["antigravity"];
-/// Whether one login is on this machine, asked of the module that owns it.
-#[allow(dead_code)]
-type LoginOnFile = fn() -> bool;
-/// The login a status-bar item reads, where this window can see it without a
-/// keychain or a process — what decides a withdrawn-then-restored name
-/// ([`record_status_bar_switches`]). Each row asks the module that owns that
-/// login; Antigravity is opt-in and independent of `zo`'s Google login.
-const STATUS_BAR_LOGINS: &[(&str, LoginOnFile)] = &[];
 pub(super) const DEFAULT_APP_FONT_FAMILY: &str = "Geist";
 
 pub(super) fn default_status_bar_items() -> Vec<String> {
@@ -365,14 +356,6 @@ pub(super) fn record_status_bar_switches(
         }
     }
     *switched_off = Some(off);
-}
-
-/// [`record_status_bar_switches`]' question on this machine.
-pub(super) fn status_bar_login_on_file(item: &str) -> bool {
-    STATUS_BAR_LOGINS
-        .iter()
-        .find(|(name, _)| *name == item)
-        .is_none_or(|(_, on_file)| on_file())
 }
 
 /// A person's own switch of one status-bar item: on, it goes into the list and
@@ -3159,7 +3142,7 @@ pub(super) fn record_settings_migration(
 pub(super) fn load_settings(
     repository: &settings::SettingsRepository,
 ) -> Result<SettingsSnapshot, String> {
-    load_settings_asking(repository, &status_bar_login_on_file)
+    load_settings_asking(repository, &|_: &str| true)
 }
 
 /// [`load_settings`] with the status bar's login question in the caller's

@@ -1,15 +1,18 @@
-#![allow(dead_code)] // Intentionally unwired until the source-pin cutover.
-
-//! 창의 소스 전부 — 몇 개 파일로 나뉘어 있든 한 건초더미로.
-//!
-//! 300개의 소스텍스트 핀이 읽던 것은 "`ui/shell.js`라는 파일"이 아니라 "이
-//! 창의 프런트엔드"다. 분리가 그 둘을 갈라놓는 날, `block_after`는 패닉하고
-//! 부정형 단언은 빈 건초더미 위에서 조용히 참이 된다
-//! (`main.rs:38131`–`38153` 주석이 세어 둔 그 실패의 JS 쪽 판박이).
-//!
-//! 시험 전용이다. `#[cfg(test)]`가 항목마다 붙는 것은 `main.rs`의 배송 절반에
-//! 그 속성이 서면 `main.rs:38155`의 파수꾼이 깨지기 때문이다 — 그러니 선언은
-//! 맨몸 `mod ui_source;`이고 시험이라는 사실은 여기서 말한다.
+// 창의 소스 전부 — 몇 개 파일로 나뉘어 있든 한 건초더미로.
+//
+// 300개의 소스텍스트 핀이 읽던 것은 "`ui/shell.js`라는 파일"이 아니라 "이
+// 창의 프런트엔드"다. 분리가 그 둘을 갈라놓는 날, `block_after`는 패닉하고
+// 부정형 단언은 빈 건초더미 위에서 조용히 참이 된다
+// (`main.rs:38131`–`38153` 주석이 세어 둔 그 실패의 JS 쪽 판박이).
+//
+// 시험 전용이다. `#[cfg(test)]`가 항목마다 붙는 것은 `main.rs`의 배송 절반에
+// 그 속성이 서면 `main.rs:38155`의 파수꾼이 깨지기 때문이다 — 그러니 선언은
+// 맨몸 `mod ui_source;`이고 시험이라는 사실은 여기서 말한다.
+//
+// 소스 계약(`tests/source_contracts/support.rs`)도 이 파일을 `include!`로 읽어,
+// 단위 시험과 계약이 한 목록을 본다. 그래서 내부 속성(`#![…]`)도 내부 문서
+// 주석(`//!`)도 쓰지 않는다 — 포함되는 자리에서는 둘 다 오류다. `include_str!`의
+// 경로는 포함하는 쪽이 아니라 이 파일에서 센다.
 
 /// 문서가 실행하는 순서 그대로, 이름과 함께.
 ///
@@ -30,9 +33,8 @@ pub(crate) const I18N_CATALOGS: &str = concat!(
 /// or `None` when no such call is there. Korean is not one — it stays in
 /// `CATALOG` inside `ui/shell-i18n.js`.
 ///
-/// The source contracts read the same shape with their own copy
-/// (`tests/source_contracts/support.rs`, `catalog_block`): an integration
-/// test cannot reach this binary's test-only items (t-129668).
+/// The source contracts' `catalog_block` reads the other four languages
+/// through this and Korean on its own.
 #[cfg(test)]
 pub(crate) fn registered_catalog<'a>(source: &'a str, language: &str) -> Option<&'a str> {
     let opened = format!("registerI18nCatalog(\"{language}\", {{");
@@ -63,6 +65,10 @@ pub(crate) const WINDOW_PARTS: &[(&str, &str)] = &[
     (
         "shell-status.js",
         include_str!("../../../ui/shell-status.js"),
+    ),
+    (
+        "shell-markdown-media.js",
+        include_str!("../../../ui/shell-markdown-media.js"),
     ),
     ("shell-doc.js", include_str!("../../../ui/shell-doc.js")),
     (

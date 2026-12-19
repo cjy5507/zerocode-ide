@@ -29,7 +29,7 @@ pub(crate) mod wire;
 pub(crate) use wire::{
     HAND_OVER_EXIT_POLL, HAND_OVER_EXIT_WAIT, program_left, wait_process_group_gone, wire_answer,
     wire_history, wire_image, wire_interrupt, wire_log, wire_models, wire_send, wire_set_mode,
-    wire_set_model, wire_start, wire_steer, wire_stop, wire_switch_agent,
+    wire_set_model, wire_start, wire_steer, wire_stop,
 };
 pub(crate) mod browser;
 pub(crate) mod browser_workspace;
@@ -63,10 +63,8 @@ pub(crate) use sftp::{
     sftp_jobs, sftp_list, sftp_mkdir, sftp_read_text, sftp_rename, sftp_search, sftp_sources,
     sftp_write_text,
 };
-pub(crate) mod multi_repo;
 pub(crate) mod repo_policy;
 pub(crate) mod review;
-pub(crate) use multi_repo::scm_multi_repo_status;
 pub(crate) mod scm;
 pub(crate) mod second_brain;
 pub(crate) mod session;
@@ -120,19 +118,17 @@ pub(crate) use usage::{
     add_claude_account, add_codex_account, antigravity_account_usage, antigravity_accounts,
     antigravity_login_cancel, antigravity_login_complete, antigravity_login_start,
     antigravity_login_status, antigravity_save_current_account, antigravity_usage,
-    apply_antigravity_account_switch, apply_codex_account_switch, cancel_google_login,
-    claude_account_usage, claude_accounts, claude_autoswitch_apply, claude_token_usage,
-    claude_usage, claude_usage_stats, cli_login_list, cli_login_logout, cli_login_start,
-    cli_login_wait, cli_login_witness, cli_login_witness_drop, codex_account_list,
-    codex_account_switch_plan, codex_token_usage, codex_usage, codex_usage_stats, google_account,
-    google_login_finish, google_login_start, google_logout, grok_usage, kimi_usage,
-    logout_codex_login, opencode_usage, opencode_usage_stats, relogin_claude_account,
-    relogin_codex_account, relogin_codex_login, remove_antigravity_account, remove_claude_account,
-    remove_codex_account, resolve_claude_account_identity, select_antigravity_account,
-    select_claude_account, select_codex_account, set_antigravity_autoswitch_mode,
-    set_antigravity_usage_enabled, set_codex_autoswitch_mode, set_opencode_cookie,
-    set_opencode_workspace, stats_summary, use_system_claude_login, verify_claude_accounts,
-    verify_codex_accounts,
+    apply_antigravity_account_switch, apply_codex_account_switch, claude_account_usage,
+    claude_accounts, claude_autoswitch_apply, claude_token_usage, claude_usage, claude_usage_stats,
+    cli_login_list, cli_login_logout, cli_login_start, cli_login_wait, cli_login_witness,
+    cli_login_witness_drop, codex_account_list, codex_account_switch_plan, codex_token_usage,
+    codex_usage, codex_usage_stats, grok_usage, kimi_usage, logout_codex_login, opencode_usage,
+    opencode_usage_stats, relogin_claude_account, relogin_codex_account, relogin_codex_login,
+    remove_antigravity_account, remove_claude_account, remove_codex_account,
+    resolve_claude_account_identity, select_antigravity_account, select_claude_account,
+    select_codex_account, set_antigravity_autoswitch_mode, set_antigravity_usage_enabled,
+    set_codex_autoswitch_mode, set_opencode_cookie, set_opencode_workspace, stats_summary,
+    use_system_claude_login, verify_claude_accounts, verify_codex_accounts,
 };
 
 pub(crate) use appearance::{

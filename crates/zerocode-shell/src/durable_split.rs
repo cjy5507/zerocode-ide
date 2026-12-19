@@ -9,7 +9,6 @@
  * `DurableSplitHost` re-walk, `Unknown`, `recover` — stays dormant: the boot
  * road today settles a dead window's operation as NotStarted without
  * re-walking it, and the re-walk goes live at the lifecycle cutover slice. */
-#![allow(dead_code)]
 
 use std::collections::HashMap;
 
@@ -67,6 +66,7 @@ impl PaneIncarnation {
     /// Execute a lifecycle mutation only while this exact incarnation remains
     /// current. The callback runs under the team-table lock and must not
     /// re-enter `teams`.
+    #[cfg_attr(not(test), expect(dead_code, reason = "for the lifecycle cutover"))]
     pub(crate) fn with_current<R>(
         &self,
         apply: impl FnOnce(&mut Team) -> R,
@@ -194,6 +194,7 @@ impl SplitLeaseDraft {
         &self.binding.binding_digest
     }
 
+    #[cfg_attr(not(test), expect(dead_code, reason = "for the lifecycle cutover"))]
     pub(crate) fn host_epoch(&self) -> &str {
         &self.binding.host_epoch
     }
@@ -260,6 +261,7 @@ impl SplitLeaseBinding {
         &self.operation_id
     }
 
+    #[cfg_attr(not(test), expect(dead_code, reason = "for the lifecycle cutover"))]
     pub(crate) fn binding_digest(&self) -> &str {
         &self.binding_digest
     }
@@ -276,6 +278,7 @@ impl SplitLeaseBinding {
         &self.destination_pane
     }
 
+    #[cfg_attr(not(test), expect(dead_code, reason = "for the lifecycle cutover"))]
     pub(crate) fn host_epoch(&self) -> &str {
         &self.host_epoch
     }
@@ -318,10 +321,6 @@ impl std::fmt::Debug for SplitLease {
 impl SplitLease {
     pub(crate) fn binding(&self) -> &SplitLeaseBinding {
         self.authority().binding()
-    }
-
-    pub(crate) fn destination_token(&self) -> &str {
-        &self.destination_token
     }
 
     pub(crate) fn command(&self) -> &str {
@@ -408,6 +407,7 @@ impl std::fmt::Debug for SplitAuthority {
 }
 
 impl SplitAuthority {
+    #[cfg_attr(not(test), expect(dead_code, reason = "for the lifecycle cutover"))]
     pub(crate) fn recover(
         binding: SplitLeaseBinding,
         permit: EffectPermit,
@@ -430,6 +430,7 @@ impl SplitAuthority {
         &self.binding
     }
 
+    #[cfg_attr(not(test), expect(dead_code, reason = "for the lifecycle cutover"))]
     pub(crate) fn host_epoch_matches(&self, current: &str) -> bool {
         current == self.binding.host_epoch
     }
@@ -533,6 +534,7 @@ impl SplitEffectResult {
         })
     }
 
+    #[cfg_attr(not(test), expect(dead_code, reason = "for the lifecycle cutover"))]
     pub(crate) fn unknown(binding: &SplitLeaseBinding, failure: HostEffectFailure) -> Self {
         Self::Unknown {
             operation_id: binding.operation_id().to_string(),
@@ -548,6 +550,7 @@ impl SplitEffectResult {
         }
     }
 
+    #[cfg_attr(not(test), expect(dead_code, reason = "for the lifecycle cutover"))]
     pub(crate) fn applied_term(&self) -> Option<u32> {
         match self {
             Self::Applied { term, .. } => Some(*term),
@@ -567,6 +570,7 @@ impl SplitEffectResult {
 /// tombstone proving the backend was fenced before application. An Applied
 /// result is historical proof bound to its original generation. Before using
 /// it to touch a live pane, callers must also require `applied_is_current`.
+#[cfg_attr(not(test), expect(dead_code, reason = "for the lifecycle cutover"))]
 pub(crate) trait DurableSplitHost: Send + Sync {
     fn host_epoch(&self) -> &str;
     fn apply_split(&self, lease: SplitLease) -> Result<SplitHostResult, SplitLeaseError>;

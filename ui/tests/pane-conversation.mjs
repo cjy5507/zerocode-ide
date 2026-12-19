@@ -364,7 +364,12 @@ export async function testPaneConversation(browser, origin, ok) {
         roomUnder: list && dock
           ? parseFloat(getComputedStyle(list).paddingBottom) >= dock.offsetHeight + parseFloat(read("--chat-list-pad-bottom"))
           : false,
-        fades: getComputedStyle(host, "::after").height === read("--chat-dock-fade") && getComputedStyle(host, "::after").maxWidth === read("--chat-dock-max"),
+        // The fade is the dock's own: the floor's colour rising over its top edge (2026-12-06).
+        fades: (() => {
+          const fade = dock ? getComputedStyle(dock, "::before") : null;
+          return fade !== null && fade.content !== "none" &&
+            fade.backgroundImage.startsWith("linear-gradient(") && parseFloat(fade.top) < 0;
+        })(),
         statusLast: list?.lastElementChild?.classList.contains("helper-status") === true,
       };
     });
@@ -794,7 +799,7 @@ export async function testUniversalChatAndNarrow(browser, origin, ok) {
         inTitlebar: document.querySelector("#view-toggle-home")?.contains(toggle) === true,
         paneHeadHidden: !document.querySelector(`.pane-slot[data-term="${term}"]`)?.closest(".panes")?.querySelector(":scope > .pane-head:not([hidden])"),
         activeTermMatch: activeTerm() === term,
-        activeAgentMatch: activeAgentTerm() === null,
+        activeAgentMatch: activeTerm() === null || !paneWearsAgent(activeTerm()),
       };
       el("view-toggle-chat").click();
       await window.__PAINTED__();

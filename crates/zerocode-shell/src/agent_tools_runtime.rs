@@ -3293,10 +3293,7 @@ pub(super) fn observe_linked_orchestration(
                 dispatch,
                 now,
             ) {
-                Ok(Some(link)) => {
-                    let _ = app.emit("work-item:changed", link);
-                }
-                Ok(None) => {}
+                Ok(_) => {}
                 Err(error) => note_window_event(
                     state.local_data_root(),
                     &format!("linked orchestration observation was not saved: {error}"),

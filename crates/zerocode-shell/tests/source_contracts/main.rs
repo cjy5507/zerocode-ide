@@ -1630,7 +1630,7 @@ mod tests {
             }
         }
         assert!(
-            commands.len() >= 30,
+            commands.len() >= 25,
             "the emulator command parse collapsed ({} found) — the gate is \
              guarding a stub",
             commands.len()
@@ -9487,7 +9487,7 @@ mod tests {
         // A profile is a cookie jar joined at birth — and only ids our own
         // mint shaped may name one.
         assert!(
-            opening.contains("data_store_identifier(bytes)")
+            opening.contains("builder.data_directory(")
                 && opening.contains("browser_profile_store(id)"),
             "the pane no longer joins the profile's data store:\n{opening}"
         );
@@ -9808,11 +9808,7 @@ mod tests {
             "fn android_text(",
             "fn android_button(",
             "fn android_rotate(",
-            "fn android_accessibility_tree(",
             "fn android_install_app(",
-            "fn android_launch_app(",
-            "fn android_set_permission(",
-            "fn android_logs(",
             "fn shutdown_android_emulator(",
         ] {
             assert!(
@@ -9830,12 +9826,8 @@ mod tests {
             "fn ios_text(",
             "fn ios_button(",
             "fn ios_rotate(",
-            "fn ios_accessibility_tree(",
             "fn ios_multi_touch(",
             "fn ios_install_app(",
-            "fn ios_launch_app(",
-            "fn ios_set_permission(",
-            "fn ios_logs(",
         ] {
             assert!(
                 block_after(ios_emulator, road).contains("from_the_main_webview(&webview)?"),
@@ -11020,42 +11012,6 @@ mod tests {
     /// a second time on this side. The caps agree by number: the page's
     /// `take` budget is the Rust answer cap.
     #[test]
-    fn browser_guests_remove_host_scripts_before_the_first_remote_navigation() {
-        let shell = shipped_backend();
-        let opening = block_after(shell, "fn open_webkit_browser_pane(");
-        assert!(
-            opening.contains("cfg!(target_os = \"macos\")"),
-            "macOS guests must start blank before their script controller is cleaned"
-        );
-        let prepare = opening
-            .find("prepare_browser_guest(&pane, WEBVIEW_NATIVE_QUERY_TIMEOUT)")
-            .expect("guest isolation is missing");
-        assert!(prepare < opening.find("inject_staged_cookies(").unwrap());
-        assert!(
-            prepare
-                < opening
-                    .find("navigate_known(app, &pane, &label, parsed")
-                    .unwrap()
-        );
-        let runtime = include_str!("../../src/browser_guest_runtime.rs");
-        assert!(runtime.contains(
-            "const BROWSER_GUEST_SCRIPTS: &[&str] = &[BROWSER_CLOAK_JS, BROWSER_RING_JS]"
-        ));
-        let native = block_after(runtime, "fn prepare_browser_guest(");
-        for operation in [
-            "removeAllUserScripts()",
-            "removeAllScriptMessageHandlers()",
-            "BROWSER_GUEST_SCRIPTS",
-            "addUserScript(",
-        ] {
-            assert!(
-                native.contains(operation),
-                "guest isolation is missing {operation}"
-            );
-        }
-    }
-
-    #[test]
     fn the_observation_ring_is_planted_once_at_document_start() {
         let runtime = include_str!("../../src/browser_guest_runtime.rs");
         assert!(
@@ -11248,9 +11204,9 @@ mod tests {
             );
         }
         assert!(
-            browser.contains("This is WKWebView JavaScript, not CDP")
+            browser.contains("This is page JavaScript, not CDP input")
                 && !browser.contains("remote_debugging_port"),
-            "the embedded WKWebView road was blurred into a CDP listener"
+            "the page-script road was blurred into a CDP listener"
         );
         // `eval` is the privileged script's own text (§2.4): the page's CSP
         // decided whether `(0, eval)` ran, and X/GitLab said no. Inlined,
@@ -26607,14 +26563,14 @@ mod tests {
         // assert rather than a violation of it.
         //
         // This is a rule about the ACCOUNT roads, not about the process. One
-        // road in this window does hold a token — the Google card's OAuth
-        // flow, which mints one — and it is deliberately kept out of these
-        // haystacks: it lives in `google_login.rs`, which is not part of
-        // `shipped_backend()`, and the command layer that calls it names no
-        // credential field (`usable_token`, not the field it reads). So this
-        // gate keeps saying exactly what it always said, and the one place a
-        // token legitimately lives has a gate of its own
-        // (`the_google_card_signs_in_through_the_windows_own_oauth`).
+        // road in this window does hold a token — the renewal of zo's Google
+        // login — and it is deliberately kept out of these haystacks: it
+        // lives in `google_login.rs`, which is not part of
+        // `shipped_backend()`, and its callers name no credential field
+        // (`usable_token_with`, not the field it reads). So this gate keeps
+        // saying exactly what it always said, and the one place a token
+        // legitimately lives has a gate of its own
+        // (`the_window_reads_zos_google_login_and_never_writes_it`).
         for (name, text) in [("main.rs", source), ("account.rs", core)] {
             let shipped = text.split("#[cfg(test)]").next().unwrap_or(text);
             for token in ["accessToken", "refreshToken", "access_token"] {
@@ -27607,10 +27563,6 @@ mod tests {
             (
                 "pub(crate) fn codex_usage(",
                 "codex_account_switched(&app, &state,",
-            ),
-            (
-                "pub(crate) async fn google_login_finish(",
-                "announce_google_login(&state,",
             ),
         ] {
             let body = block_after(usage, door);
@@ -29102,120 +29054,36 @@ mod tests {
         );
     }
 
-    /// 설정 > AI 제공자 계정 holds a Google card, and it is the window's OWN
-    /// OAuth rather than a shell-out.
-    ///
-    /// The third card in that pane and the only one whose login this window
-    /// makes: Claude and Codex each have a CLI that owns the browser round
-    /// trip, Google has none here (zo's own `zo login google` is the other
-    /// reader of the same file), so the flow is ours. What this pins is the
-    /// half of that which cannot be seen from the screen — the client, the
-    /// scope, PKCE, the loopback seat, and that a write leaves every other
-    /// credential in zo's file alone.
+    /// zo's Google login, which this window reads and renews but never writes:
+    /// the Antigravity accounts and the bots' shared OAuth read zo's file, and
+    /// a spent access token is renewed through Antigravity's own client. What
+    /// this pins cannot be seen from the screen — the client is the one zo's
+    /// login was issued to, nothing here writes zo's file, the retired Google
+    /// card stays gone, and no token reaches a log or a sentence.
     #[test]
-    fn the_google_card_signs_in_through_the_windows_own_oauth() {
-        let backend = shipped_backend();
-        let (shipped, _) = backend.split_once("#[cfg(test)]").unwrap_or((backend, ""));
+    fn the_window_reads_zos_google_login_and_never_writes_it() {
         let store = include_str!("../../src/google_login.rs");
         let (storing, _) = store.split_once("#[cfg(test)]").unwrap_or((store, ""));
         let window = window_source();
         let markup = include_str!("../../../../ui/index.html");
 
-        for command in [
-            "google_account",
-            "google_login_start",
-            "google_login_finish",
-            "cancel_google_login",
-            "google_logout",
-        ] {
-            assert!(
-                shipped.contains(&format!("\n            {command},\n")),
-                "`{command}` fell out of registration"
-            );
-        }
-
-        // Antigravity's own installed-app client, PKCE with S256, the scope
-        // set that includes the agent road, and the two parameters that make
-        // Google hand over a refresh token on a REPEAT sign-in.
-        let consenting = block_after(storing, "    fn consent_url(&self) -> String {");
-        for spelled in [
-            r#"("response_type", "code")"#,
-            r#"("client_id", CLIENT_ID)"#,
-            r#"("code_challenge_method", "S256")"#,
-            r#"("access_type", "offline")"#,
-            r#"("prompt", "consent")"#,
-        ] {
-            assert!(
-                consenting.contains(spelled),
-                "the consent URL lost {spelled}:\n{consenting}"
-            );
-        }
-        assert!(
-            storing.contains("https://www.googleapis.com/auth/aicode")
-                && storing.contains("https://www.googleapis.com/auth/cloud-platform"),
-            "the scope set no longer covers both the gauge and the agent road"
-        );
         assert!(
             storing.contains("1071006060591-tmhssin2h21lcre235vtolojh4g403ep"),
-            "the sign-in left Antigravity's own OAuth client, which is what \
-             makes it need no per-user setup"
+            "the refresh left Antigravity's own OAuth client, the one zo's \
+             login was issued to"
         );
+        // Writing the file is zo's: under zo's lock, with every other
+        // credential put back (`zo-ide/crates/api/src/oauth_store.rs`).
         assert!(
-            storing.contains("http://localhost:{CALLBACK_PORT}{CALLBACK_PATH}")
-                && storing.contains("const CALLBACK_PORT: u16 = 51121"),
-            "the loopback redirect moved off the seat this client is \
-             registered for"
+            !storing.contains("durable_file::"),
+            "the window writes zo's credential file again"
         );
-        // And the seat is taken with `SO_REUSEADDR` set BEFORE the bind. The
-        // port is fixed, so a `TIME_WAIT` left by the last sign-in would
-        // refuse the next one with nowhere else to go —
-        // `the_callback_seat_can_be_retaken_while_the_last_one_lingers`
-        // measures that; this keeps the plain `TcpListener::bind` from coming
-        // back, which is how the option would silently be lost.
-        assert!(
-            storing.contains("socket.set_reuse_address(true)")
-                && !storing.contains("TcpListener::bind("),
-            "the callback seat went back to a bind that cannot set \
-             SO_REUSEADDR first"
-        );
-        assert!(
-            storing.contains("Sha256::digest") && storing.contains("URL_SAFE_NO_PAD"),
-            "the PKCE challenge is no longer base64url(SHA-256(verifier))"
-        );
-        assert!(
-            storing.contains("hooks::random_token()"),
-            "the verifier or the state stopped coming from the OS CSPRNG"
-        );
-
-        // A write is a read-modify-write of the ROOT under zo's own lock, so
-        // a Google login lands beside zo's Anthropic and OpenAI credentials
-        // rather than on top of them.
-        let updating = block_after(storing, "fn update_root(");
-        assert!(
-            updating.contains("hold_lock(path)")
-                && updating.contains("read_root(path)")
-                && updating.contains("durable_file::replace_bytes(path")
-                && updating.contains("durable_file::ensure_private_directory(parent)"),
-            "a Google write stopped taking zo's lock, or stopped putting the \
-             other credentials back:\n{updating}"
-        );
-        assert!(
-            storing.contains(r#"path.with_extension("json.lock")"#),
-            "the lock file is no longer the one zo takes"
-        );
-
-        // The Settings > AI 제공자 계정 pane no longer shows a separate Google
-        // card because Antigravity (agy) accounts are shown there directly.
         assert!(
             !markup.contains(r#"id="google-account-list""#)
                 && !markup.contains(r#"data-i18n="settings.googleAccount.title""#)
                 && !window.contains("refreshGoogleAccount("),
             "the retired Google settings card is still present in the window"
         );
-
-        // Nothing here may carry a token into a log or a sentence. Exactly
-        // ONE interpolation of a token exists in this module and it is the
-        // Authorization header; a refresh token is never interpolated at all.
         assert!(
             !storing.contains("println!")
                 && !storing.contains("eprintln!")
@@ -29224,11 +29092,8 @@ mod tests {
              somebody's refresh token"
         );
         assert!(
-            storing.matches("{access_token").count() == 1
-                && storing.contains(r#"format!("Bearer {access_token}")"#)
-                && !storing.contains("{refresh_token"),
-            "a Google token is interpolated somewhere other than the one \
-             Authorization header"
+            !storing.contains("{access_token") && !storing.contains("{refresh_token"),
+            "a Google token is interpolated into a string"
         );
     }
 
@@ -40101,7 +39966,7 @@ mod tests {
         );
     }
 
-    /// 작업별 탭의 창 조각(t-36910)은 네 목록에 다 들어 있다(빌드 도장은 배포 복사 목록을 읽는다) — 하나라도 빠지면 그 조각의
+    /// 작업별 탭의 창 조각(t-36910)은 세 목록에 다 들어 있다(빌드 도장은 배포 복사 목록을 읽는다) — 하나라도 빠지면 그 조각의
     /// 함수가 창에 없거나, 배포본에 실리지 않거나, 계약이 그 조각을 읽지 못한다.
     #[test]
     fn the_tab_by_task_is_a_window_part_in_every_registry() {
@@ -40113,10 +39978,6 @@ mod tests {
                 include_str!("../../../../scripts/build-ui-dist.mjs"),
             ),
             ("src/ui_source.rs", include_str!("../../src/ui_source.rs")),
-            (
-                "tests/source_contracts/support.rs",
-                include_str!("support.rs"),
-            ),
         ] {
             assert!(text.contains(&quoted), "`{PART}` is not in {registry}");
         }

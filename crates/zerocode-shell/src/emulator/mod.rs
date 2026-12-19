@@ -33,18 +33,16 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, ipc::InvokeResponseBody};
 
 pub(crate) use android::{
-    AvdSnapshot, android_accessibility_tree, android_accessibility_tree_direct,
-    android_avd_snapshot, android_button, android_button_direct, android_emulators,
-    android_emulators_direct, android_install_app, android_launch_app, android_logs,
-    android_rotate, android_rotate_direct, android_screenshot_direct, android_set_permission,
-    android_swipe, android_swipe_direct, android_tap, android_tap_direct, android_text,
-    android_text_direct, managed_resource_processes, phone_wireless_offers, phone_wireless_pair,
+    AvdSnapshot, android_accessibility_tree_direct, android_avd_snapshot, android_button,
+    android_button_direct, android_emulators, android_emulators_direct, android_install_app,
+    android_rotate, android_rotate_direct, android_screenshot_direct, android_swipe,
+    android_swipe_direct, android_tap, android_tap_direct, android_text, android_text_direct,
+    managed_resource_processes, phone_wireless_offers, phone_wireless_pair,
     shutdown_android_emulator, start_android_stream, start_emulator_video,
 };
 pub(crate) use ios::{
-    ios_accessibility_tree, ios_accessibility_tree_direct, ios_button, ios_button_direct,
-    ios_install_app, ios_launch_app, ios_logs, ios_multi_touch, ios_rotate, ios_rotate_direct,
-    ios_screenshot_direct, ios_set_permission, ios_swipe, ios_swipe_direct, ios_tap,
+    ios_accessibility_tree_direct, ios_button, ios_button_direct, ios_install_app, ios_multi_touch,
+    ios_rotate, ios_rotate_direct, ios_screenshot_direct, ios_swipe, ios_swipe_direct, ios_tap,
     ios_tap_direct, ios_text, ios_text_direct, ios_touch, mobile_emulators,
     mobile_emulators_direct, open_mobile_emulator, shutdown_mobile_emulator, start_emulator_stream,
 };

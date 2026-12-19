@@ -4505,6 +4505,13 @@ const installTauri = async (page, windowId) => {
         writeText: async () => {},
       },
     };
+    // The model settings' three readers in one call, for the scenes that put
+    // their state back; the window itself never runs them as one.
+    window.refreshApiRouters = async () => {
+      await prepareRouterEditor();
+      await refreshTypeSafe();
+      await modelConnectionsController.refresh();
+    };
   }, windowId);
 };
 

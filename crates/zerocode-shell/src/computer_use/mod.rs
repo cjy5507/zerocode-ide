@@ -561,14 +561,14 @@ pub(crate) fn code_entry_ended() -> bool {
         .unwrap_or(false)
 }
 
-#[cfg(all(target_os = "macos", feature = "chromium-browser"))]
+#[cfg(target_os = "macos")]
 #[derive(Clone)]
 pub(crate) struct CodeEntrySend {
     scope: Option<CapturedRequestScope>,
     state: Arc<std::sync::atomic::AtomicU8>,
 }
 
-#[cfg(all(target_os = "macos", feature = "chromium-browser"))]
+#[cfg(target_os = "macos")]
 impl CodeEntrySend {
     const WAITING: u8 = 0;
     const STARTED: u8 = 1;

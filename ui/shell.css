@@ -6111,6 +6111,10 @@ svg.wt-agent-dot {
 
 .wt-pending.is-failed .wt-pending-phase {
   color: var(--signal-halt);
+  flex-basis: 100%;
+  overflow: visible;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 /* A failed creation reads whole: the name, the reason wrapped under it, and the
@@ -6119,13 +6123,6 @@ svg.wt-agent-dot {
 .wt-pending.is-failed {
   flex-wrap: wrap;
   align-items: baseline;
-}
-
-.wt-pending.is-failed .wt-pending-phase {
-  flex-basis: 100%;
-  overflow: visible;
-  white-space: normal;
-  overflow-wrap: anywhere;
 }
 
 .wt-pending-retry {
@@ -6197,6 +6194,7 @@ svg.wt-agent-dot {
   height: 16px;
 }
 
+/* 이름 칸이 줄 때 힌트가 먼저 접힌다 — 제목은 남고 설명이 말줄임된다. */
 .prc-heading-copy {
   display: flex;
   min-width: 0;
@@ -6222,17 +6220,6 @@ svg.wt-agent-dot {
   flex: none;
   align-items: center;
   gap: var(--space-1);
-}
-
-/* 이름 칸이 줄 때 힌트가 먼저 접힌다 — 제목은 남고 설명이 말줄임된다. */
-.prc-heading-copy {
-  min-width: 0;
-}
-
-.prc-heading-copy > span {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 /* `.commit-draft`의 제 집(커밋 상자 모서리)에서는 absolute지만, 이 머리띠
@@ -7169,6 +7156,11 @@ svg.wt-agent-dot {
   text-align: left;
   white-space: nowrap;
   cursor: pointer;
+  /* Label left, chord right, with the gap between them the thing that keeps the
+   * two columns apart however long either gets. */
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
 }
 
 .sidebar-menu-item:not(:disabled):hover,
@@ -7215,14 +7207,6 @@ svg.wt-agent-dot {
   color: var(--ink-mist);
   opacity: 0.5;
   cursor: default;
-}
-
-/* Label left, chord right, with the gap between them the thing that keeps the
- * two columns apart however long either gets. */
-.sidebar-menu-item {
-  display: flex;
-  align-items: center;
-  gap: var(--space-4);
 }
 
 .sidebar-menu-label {
@@ -8817,6 +8801,14 @@ body.is-dragging-pane {
 
 .file-view-head {
   grid-row: 1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: var(--space-2) var(--space-4);
+  border-bottom: var(--rule-width) solid var(--edge-rule);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  color: var(--ink-mist);
 }
 
 .file-find {
@@ -8828,17 +8820,6 @@ body.is-dragging-pane {
 .diff-body,
 .image-body {
   grid-row: 4;
-}
-
-.file-view-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: var(--space-2) var(--space-4);
-  border-bottom: var(--rule-width) solid var(--edge-rule);
-  font-family: var(--font-mono);
-  font-size: var(--text-xs);
-  color: var(--ink-mist);
 }
 
 /* ---------------------------------------------------------------- the diff
@@ -19320,6 +19301,7 @@ pre.md-block > .chat-code-deleted { color: var(--syntax-deleted); }
   display: inline-block;
   width: 2ch;
   content: "";
+  text-indent: 0;
 }
 
 .helper-tool-diff .diff-line--add .diff-text::before {
@@ -19337,10 +19319,6 @@ pre.md-block > .chat-code-deleted { color: var(--syntax-deleted); }
 .helper-tool-diff .diff-text {
   padding-left: 2ch;
   text-indent: -2ch;
-}
-
-.helper-tool-diff .diff-text::before {
-  text-indent: 0;
 }
 
 /* Inside the word mark, over the line's wash, the ground is brighter: the roles keep less of their
@@ -26157,11 +26135,6 @@ button.integration-context-action:hover {
   word-break: keep-all;
 }
 
-.judgment-setup-hint {
-  margin: var(--space-3) var(--space-4);
-  overflow-wrap: anywhere;
-}
-
 .settings-jev-features {
   margin: var(--space-4);
 }
@@ -26624,14 +26597,6 @@ progress::-moz-progress-bar {
 progress:indeterminate,
 progress:indeterminate::-webkit-progress-bar {
   background: repeating-linear-gradient(90deg, var(--edge-mark) 0 20%, var(--ink-chalk) 20% 30%);
-}
-
-#judgment-local-mode {
-  flex-wrap: wrap;
-}
-
-#judgment-local-mode [aria-pressed="true"] {
-  border-color: var(--ink-chalk);
 }
 
 .settings-steps {
@@ -29867,6 +29832,198 @@ progress:indeterminate::-webkit-progress-bar {
 .task-detail-files .jira-item-attachment-fact {
   color: var(--ink-mist);
   font: var(--type-label-12);
+}
+
+/* 연결된 작업 공간이 Jira에 쓰는 것 — 줄은 1px 선으로 나뉘고, 쓰기의 상태는 점과 말이
+ * 함께 선다. 신호는 넷 그대로: 보내는 중은 일하는 중, 멈춤 대기는 주의, 반영은 끝남,
+ * 거절과 결과 모름은 실패. */
+.jira-item-sync {
+  display: grid;
+  gap: var(--space-2);
+}
+
+.jira-sync-outbox {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.jira-sync-outbox-state {
+  min-width: 0;
+  color: var(--ink-mist);
+  font: var(--type-label-13);
+  word-break: keep-all;
+  transition: color var(--motion-fast) var(--ease-standard);
+}
+
+.jira-sync-outbox-state.is-held {
+  color: var(--signal-wait-ink);
+}
+
+.jira-sync-links {
+  display: grid;
+}
+
+.jira-sync-link {
+  display: grid;
+  gap: var(--space-2);
+  min-width: 0;
+  padding: var(--space-2) 0;
+  border-top: var(--rule-width) solid var(--gray-alpha-100);
+}
+
+.jira-sync-link-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1) var(--space-2);
+  min-width: 0;
+}
+
+.jira-sync-workspace {
+  max-width: 100%;
+  padding: 0;
+  overflow: hidden;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: none;
+  color: var(--ink-chalk);
+  font: var(--type-label-13);
+  font-weight: 600;
+  text-decoration: underline transparent;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: text-decoration-color var(--motion-fast) var(--ease-standard);
+}
+
+.jira-sync-workspace:hover {
+  text-decoration-color: currentColor;
+}
+
+.jira-sync-workspace:focus-visible {
+  outline: var(--focus-ring);
+  outline-offset: var(--focus-ring-offset);
+}
+
+.jira-sync-policy {
+  flex: 1 1 12em;
+  min-width: 0;
+  color: var(--ink-mist);
+  font: var(--type-label-12);
+  word-break: keep-all;
+}
+
+.jira-sync-link-acts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+}
+
+.jira-sync-events {
+  display: grid;
+  gap: var(--space-1);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.jira-sync-event {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1) var(--space-2);
+  min-width: 0;
+  color: var(--ink-mist);
+  font: var(--type-label-12);
+  word-break: keep-all;
+}
+
+.jira-sync-trigger {
+  color: var(--ink-chalk);
+}
+
+.jira-sync-action {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.jira-sync-action-state {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  transition: color var(--motion-fast) var(--ease-standard);
+}
+
+/* 점은 상태의 색이고 말은 그 옆에 선다 — 색만으로 말하지 않는다. */
+.jira-sync-action-state::before,
+.task-jira-sync-mark::before {
+  content: "";
+  flex: none;
+  width: var(--space-2);
+  height: var(--space-2);
+  border-radius: var(--radius-pill);
+  background: currentColor;
+}
+
+.jira-sync-action.is-working .jira-sync-action-state {
+  color: var(--signal-ready-ink);
+}
+
+.jira-sync-action.is-held .jira-sync-action-state {
+  color: var(--signal-wait-ink);
+}
+
+.jira-sync-action.is-done .jira-sync-action-state {
+  color: var(--signal-done);
+}
+
+.jira-sync-action.is-failed .jira-sync-action-state {
+  color: var(--signal-halt-ink);
+}
+
+/* Jira가 한 말 — 긴 토큰(주소, 필드 이름)이 칸을 밀어내지 않게 이 줄만 끊는다. */
+.jira-sync-message {
+  flex-basis: 100%;
+  min-width: 0;
+  overflow-wrap: break-word;
+}
+
+.jira-sync-when {
+  margin-left: auto;
+}
+
+.jira-sync-editor {
+  display: grid;
+  gap: var(--space-2);
+}
+
+.jira-sync-editor-pick {
+  display: grid;
+  gap: var(--space-1);
+  color: var(--ink-mist);
+  font: var(--type-label-12);
+}
+
+.jira-sync-editor-check {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  color: var(--ink-chalk);
+  font: var(--type-label-13);
+}
+
+/* 목록 행의 표: 쓰기가 실패해 사람을 기다리는 이슈 — 점과 말. */
+.task-jira-sync-mark {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  gap: var(--space-1);
+  color: var(--signal-halt-ink);
+  font: var(--type-label-12);
+  white-space: nowrap;
 }
 
 .task-detail-talk {
@@ -50911,6 +51068,9 @@ button.board-build-failure-part:focus-visible {
   border-radius: var(--device-radius-screen);
   background: var(--device-screen);
   box-shadow: inset 0 0 0 var(--rule-width) var(--device-screen-edge);
+  /* 첫 그림은 켜지듯 앉는다. 스켈레톤과 형제라서 할 수 있는 일이다 — 원본은
+   * 스피너와 그림이 서로 다른 return 가지라 둘 사이에 트랜지션이 설 자리가 없다. */
+  transition: opacity var(--motion-fast) var(--ease-enter);
 }
 .emulator-bezel.is-tablet .emulator-frame,
 .emulator-bezel.is-tablet .emulator-canvas {
@@ -50928,12 +51088,6 @@ button.board-build-failure-part:focus-visible {
   .emulator-skeleton {
     animation: none;
   }
-}
-/* 첫 그림은 켜지듯 앉는다. 스켈레톤과 형제라서 할 수 있는 일이다 — 원본은
- * 스피너와 그림이 서로 다른 return 가지라 둘 사이에 트랜지션이 설 자리가 없다. */
-.emulator-frame,
-.emulator-canvas {
-  transition: opacity var(--motion-fast) var(--ease-enter);
 }
 /* 판을 든 사람이 지금 키보드를 먹는다는 것을 기기의 실루엣으로 말한다 —
  * 브라우저 기본 아웃라인은 반경 54px짜리 껍데기에 각진 사각형으로 그려진다. */
@@ -57777,14 +57931,10 @@ button.jev-token:hover {
 }
 
 .jev-decision-when { grid-area: when; }
-.jev-decision-outcome { grid-area: outcome; }
+.jev-decision-outcome { grid-area: outcome; font-weight: var(--jev-weight-strong); }
 .jev-decision-marks { grid-area: marks; text-align: right; }
 .jev-decision-asked { grid-area: asked; }
 .jev-decision-answer { grid-area: answer; }
-
-.jev-decision-outcome {
-  font-weight: var(--jev-weight-strong);
-}
 
 .jev-decision[data-outcome]:not([data-outcome="answered"]) .jev-decision-outcome {
   color: var(--signal-halt);
@@ -61493,11 +61643,7 @@ button.jev-token:hover {
 .artifact-task-id,
 .artifact-task-landing {
   background: none;
-}
-
-/* 줄 안의 두 칩(번호, 반영)은 두 줄에 함께 든다 — 칩 높이는 줄의 토큰이고, 누르는 면의 28 px이 아니다. */
-.artifact-task-id,
-.artifact-task-landing {
+  /* 줄 안의 두 칩(번호, 반영)은 두 줄에 함께 든다 — 칩 높이는 줄의 토큰이고, 누르는 면의 28 px이 아니다. */
   height: var(--artifact-task-chip-height);
 }
 
@@ -64784,8 +64930,6 @@ body.sftp-active #ask-scrim { z-index: var(--sftp-confirm-layer); }
 .model-change-key { font: var(--type-label-12-mono); }
 .model-advanced { margin-block-start: var(--space-2); }
 .model-advanced > .model-advanced-item :is(.settings-row-desc, .settings-action-row, .settings-notice, .settings-status) { margin-inline: 0; padding-inline: 0; }
-.model-formats { display: grid; gap: var(--space-2); margin-block-end: var(--space-3); }
-.model-formats > .model-format { padding: 0; }
 .model-advanced > .model-advanced-item { max-width: none; color: inherit; font-size: inherit; padding-block: var(--space-4) 0; border-block-start: var(--rule-width) solid var(--edge-rule); }
 /* 연결: a short head and the four groups under it. */
 .model-sources { display: grid; gap: var(--space-3); min-width: 0; }

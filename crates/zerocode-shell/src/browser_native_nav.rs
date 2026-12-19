@@ -3,38 +3,7 @@
 //! A handoff waits until the engine itself answered the request it was sent
 //! and then reads idle (`browser_nav_state`). The CEF pane answers through
 //! its DevTools channel (`chromium_browser`); these are the same two facts
-//! for WebKit and WebView2, each read on the main thread.
-
-/// WebKit: the request is sent and its loading state read in one main-thread
-/// turn. WebKit counts a request it has taken but not yet started as loading,
-/// so `isLoading` right after `loadRequest:` is the answer, and a later
-/// `isLoading == NO` is the idle reading.
-#[cfg(all(target_os = "macos", not(feature = "chromium-browser")))]
-pub(crate) mod webkit {
-    use objc2::rc::Retained;
-    use objc2_foundation::{NSString, NSURL, NSURLRequest};
-    use objc2_web_kit::WKWebView;
-
-    pub(crate) fn request(url: &str) -> Option<Retained<NSURLRequest>> {
-        NSURL::URLWithString(&NSString::from_str(url))
-            .map(|address| NSURLRequest::requestWithURL(&address))
-    }
-
-    /// # Safety
-    /// `view` is the pane's live WKWebView, on the main thread.
-    pub(crate) unsafe fn send(view: &WKWebView, request: &NSURLRequest) -> crate::NavAnswer {
-        unsafe {
-            let _navigation = view.loadRequest(request);
-            crate::NavAnswer::from_engine(false, view.isLoading())
-        }
-    }
-
-    /// # Safety
-    /// `view` is the pane's live WKWebView, on the main thread.
-    pub(crate) unsafe fn loading(view: &WKWebView) -> bool {
-        unsafe { view.isLoading() }
-    }
-}
+//! for WebView2, read on the main thread.
 
 /// WebView2: `Page.navigate` goes over Chromium's DevTools protocol and is
 /// answered through its own completion handler. What is loading comes from

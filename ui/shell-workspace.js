@@ -18138,11 +18138,6 @@ function localDayBounds(now) {
   return [chatListDayStart, chatListDayEnd];
 }
 
-function sameLocalDay(at, now) {
-  const [start, end] = localDayBounds(now);
-  return at >= start && at < end;
-}
-
 /* What a waiting row waits for, in the turn's own kind: permission, question,
  * paused autonomy, failure, or the person in general. */
 function chatListWaitWord(waitKind) {

@@ -8662,12 +8662,6 @@ async function prepareRouterEditor() {
   }
 }
 
-async function refreshApiRouters() {
-  await prepareRouterEditor();
-  await refreshTypeSafe();
-  await modelConnectionsController.refresh();
-}
-
 /* Where a router's key would go, said before anyone types one: a machine
  * with no keychain (every build but macOS) shows the other hint and offers no
  * key field, rather than promising a keychain the save then refuses. The

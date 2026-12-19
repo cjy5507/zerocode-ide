@@ -15672,12 +15672,6 @@ function activeTerm() {
   return activePaneOf(active);
 }
 
-/* The active pane's term when it wears an agent — used for agent-only chrome. */
-function activeAgentTerm() {
-  const term = activeTerm();
-  return term !== null && paneWearsAgent(term) ? term : null;
-}
-
 /* Whether a pane's head and switch stand for an agent. `paneAgents` is kept until the pane dies, so a pane the
  * agent left (the shell took the terminal back: `paneProgramLeft`) would keep wearing its last head. It stands
  * down — unless its conversation stands over the screen (the switch is then the way back to the shell), or has

@@ -270,7 +270,7 @@ pub(crate) const PAGE_ANSWER_UNREADABLE: &str = "브라우저 판의 답을 읽�
 /// The pane took the script and dropped its answer — it closed under it.
 pub(crate) const PAGE_GONE: &str = "브라우저 판이 답하지 않았습니다";
 
-#[cfg(all(target_os = "macos", feature = "chromium-browser"))]
+#[cfg(target_os = "macos")]
 fn page_send_error(error: &str) -> String {
     if error == crate::computer_use::ENDED_BEFORE_INPUT_REASON {
         error.to_string()
@@ -279,7 +279,7 @@ fn page_send_error(error: &str) -> String {
     }
 }
 
-#[cfg(not(all(target_os = "macos", feature = "chromium-browser")))]
+#[cfg(not(target_os = "macos"))]
 fn page_send_error<E>(_error: &E) -> String {
     PAGE_SEND_FAILED.to_string()
 }
@@ -425,7 +425,7 @@ pub(crate) fn navigate_known(
 
 type NavigationAnswer = tokio::sync::oneshot::Sender<Result<(), BrowserRefusal>>;
 
-#[cfg(all(target_os = "macos", feature = "chromium-browser"))]
+#[cfg(target_os = "macos")]
 fn send_known_navigation(
     _app: &AppHandle,
     pane: &BrowserPane,
@@ -437,44 +437,6 @@ fn send_known_navigation(
 ) -> Result<(), BrowserRefusal> {
     let _ = answer.send(pane.navigate_known(url, number, check));
     Ok(())
-}
-
-#[cfg(all(target_os = "macos", not(feature = "chromium-browser")))]
-fn send_known_navigation(
-    app: &AppHandle,
-    pane: &BrowserPane,
-    label: &str,
-    url: tauri::Url,
-    number: u64,
-    check: crate::browser_workspace::EvidenceCheck,
-    answer: NavigationAnswer,
-) -> Result<(), BrowserRefusal> {
-    let native_app = app.clone();
-    let native_label = label.to_string();
-    pane.with_webview(move |platform| {
-        let state = native_app.state::<AppState>();
-        let view = platform.inner().cast::<objc2_web_kit::WKWebView>();
-        let request = crate::browser_native_nav::webkit::request(url.as_str());
-        let sent = match request {
-            Some(request) if !view.is_null() => check.start(|| {
-                if !navigation_sent(&state, &native_label, number) {
-                    return Err(NAVIGATION_SUPERSEDED.to_string());
-                }
-                let taken = unsafe { crate::browser_native_nav::webkit::send(&*view, &request) };
-                navigation_answered(&state, &native_label, number, taken);
-                Ok(())
-            }),
-            _ => Err("workspace_native_unavailable: 브라우저 화면이 없습니다".to_string()),
-        };
-        if sent.is_err() {
-            navigation_withdrawn(&state, &native_label, number);
-        }
-        let _ = answer.send(sent.map_err(BrowserRefusal::Unsent));
-    })
-    .map_err(|_| {
-        navigation_withdrawn(&app.state::<AppState>(), label, number);
-        BrowserRefusal::Unsent("브라우저 판에 이동 요청을 보낼 수 없습니다".to_string())
-    })
 }
 
 #[cfg(target_os = "windows")]
@@ -560,11 +522,11 @@ async fn probe_known_navigation(
     state: &AppState,
     label: &str,
 ) -> Result<NavProof, String> {
-    #[cfg(all(target_os = "macos", feature = "chromium-browser"))]
+    #[cfg(target_os = "macos")]
     {
         browser_pane_of(app, state, label)?.settle_navigation()
     }
-    #[cfg(not(all(target_os = "macos", feature = "chromium-browser")))]
+    #[cfg(not(target_os = "macos"))]
     {
         let pane = browser_pane_of(app, state, label)?;
         let (answer, read) = tokio::sync::oneshot::channel();
@@ -582,18 +544,6 @@ async fn probe_known_navigation(
             .map_err(|_| PAGE_TIMED_OUT.to_string())?
             .map_err(|_| PAGE_GONE.to_string())?
     }
-}
-
-#[cfg(all(target_os = "macos", not(feature = "chromium-browser")))]
-fn native_loading(
-    platform: &tauri::webview::PlatformWebview,
-    _label: &str,
-) -> Result<bool, String> {
-    let view = platform.inner().cast::<objc2_web_kit::WKWebView>();
-    if view.is_null() {
-        return Err("workspace_native_unavailable: 브라우저 화면이 없습니다".to_string());
-    }
-    Ok(unsafe { crate::browser_native_nav::webkit::loading(&*view) })
 }
 
 #[cfg(target_os = "windows")]
@@ -1120,10 +1070,11 @@ pub(crate) fn checked_selector(selector: &str) -> Result<(), String> {
 
 /// Shared, page-side primitives for the five automation commands.
 ///
-/// This is WKWebView JavaScript, not CDP. In particular a page script cannot
-/// forge `Event.isTrusted`; click uses the element's browser activation and
-/// type prefers WebKit's editing command, with a standards-event fallback.
-/// The distinction is kept explicit instead of calling this a Chrome road.
+/// This is page JavaScript, not CDP input: CEF carries it in a DevTools
+/// `Runtime.evaluate` on macOS and wry's eval carries it elsewhere, and on
+/// both a page script cannot forge `Event.isTrusted`. Click uses the
+/// element's browser activation and type prefers the editing command, with a
+/// standards-event fallback.
 pub(crate) const BROWSER_AUTOMATION_HELPERS: &str = r#"
 const zcSensitive = (name) => {
   const folded = String(name || "").toLowerCase().replace(/[^a-z0-9]/g, "");
@@ -1652,8 +1603,7 @@ pub(crate) async fn import_cookie_file(
 #[allow(clippy::too_many_arguments)]
 // Tauri command arguments are the public IPC wire.
 /// A browser pane, on whichever engine this build carries: CEF (Chromium) on
-/// macOS with the `chromium-browser` feature, wry (WebKit / WebView2 /
-/// webkit2gtk) everywhere else. The shared work is the same for both — who is
+/// macOS, wry (WebView2 / webkit2gtk) everywhere else. The shared work is the same for both — who is
 /// asking, the profile id's shape, the label, the cookies staged for it — and
 /// then each build compiles ONLY its own engine's body: no dead tail, no
 /// `allow()`. The wry body, and the reader/table/Safari decision the source
@@ -1677,8 +1627,8 @@ pub(crate) fn open_browser_pane(
     let _ = workspace_restored;
     // An id that is not one of ours never reaches an engine — the hex shape is
     // minted only by `create_browser_profile`, and the shape check IS the
-    // security check for BOTH engines. The wry path recomputes the store bytes
-    // it hands `data_store_identifier`; CEF names the jar by the id directly.
+    // security check for BOTH engines. The wry path checks the id again before
+    // it names the profile's data directory; CEF names the jar by the id directly.
     if let Some(id) = profile.as_deref() {
         browser_profile_store(id).ok_or("프로필 id가 아닙니다")?;
     }
@@ -1701,9 +1651,9 @@ pub(crate) fn open_browser_pane(
     // it needs its tab, not a second browser. This reads the book, not the pane,
     // since a main thread too slow to answer would look like no pane and build
     // that second browser.
-    #[cfg(all(target_os = "macos", feature = "chromium-browser"))]
+    #[cfg(target_os = "macos")]
     let adopting = reserved_open && take_popup_label(&label);
-    #[cfg(not(all(target_os = "macos", feature = "chromium-browser")))]
+    #[cfg(not(target_os = "macos"))]
     let adopting = false;
     if reserved_open
         && !adopting
@@ -1728,8 +1678,8 @@ pub(crate) fn open_browser_pane(
             .register(&label, None, true)?;
     }
     // Imported cookies waiting for this profile decide WHERE the pane is
-    // born. wry sends `loadRequest` the moment the view exists (wkwebview
-    // `new`), and `set_cookie` is a per-cookie round trip to the network
+    // born. wry sends the first request the moment the view exists, and
+    // `set_cookie` is a per-cookie round trip to the network
     // process — so a pane born on its destination fires the first document
     // request with an EMPTY jar, the site answers logged-out and often seats
     // a fresh anonymous session under the very names just imported (live
@@ -1745,7 +1695,7 @@ pub(crate) fn open_browser_pane(
     // The staging's generation is read BEFORE the staging itself: an import
     // that lands in between then shows up as a changed generation when the
     // injection settles, and the injection leaves the newer staging alone.
-    #[cfg(all(target_os = "macos", feature = "chromium-browser"))]
+    #[cfg(target_os = "macos")]
     let generation = profile
         .as_deref()
         .and_then(|id| browser_cookie_import::staging_generation(state.config_root(), id));
@@ -1754,7 +1704,7 @@ pub(crate) fn open_browser_pane(
     });
     // The one door forks here into exactly one engine's body — cfg strips the
     // other whole, so neither build carries the other's dead code.
-    #[cfg(all(target_os = "macos", feature = "chromium-browser"))]
+    #[cfg(target_os = "macos")]
     let opened = if adopting {
         adopt_chromium_popup(&app, &state, label.clone(), managed)
     } else {
@@ -1774,7 +1724,7 @@ pub(crate) fn open_browser_pane(
             managed,
         )
     };
-    #[cfg(not(all(target_os = "macos", feature = "chromium-browser")))]
+    #[cfg(not(target_os = "macos"))]
     let opened = open_webkit_browser_pane(
         &app,
         &state,
@@ -1812,7 +1762,7 @@ pub(crate) fn open_browser_pane(
         // no `browser_panes` entry to take out. Asked after the entry went in, so
         // either this sees the close or the close sees the entry. A main thread too
         // slow to answer counts as closed: the close below still runs when it wakes.
-        #[cfg(all(target_os = "macos", feature = "chromium-browser"))]
+        #[cfg(target_os = "macos")]
         if adopting && !BrowserPane::new(&app, label.clone()).exists() {
             close_unclaimed_popup(&app, &label);
             return Err("브라우저 판이 이미 닫혔습니다".to_string());
@@ -1829,14 +1779,13 @@ pub(crate) fn open_browser_pane(
     opened
 }
 
-/// The wry pane — every build but macOS-with-Chromium. A user agent is
+/// The wry pane — every build but macOS. A user agent is
 /// builder-time in wry, so the reader/table/Safari decision is made here for
 /// the pane being born (never a running one); the profile's cookie jar is
-/// joined at birth by the platform's own partition (`WKWebsiteDataStore` on
-/// macOS, a per-profile user-data directory on Windows, the shared default on
-/// Linux). The store bytes are recomputed here from the id `open_browser_pane`
+/// joined at birth by the platform's own partition (a per-profile user-data
+/// directory on Windows, the shared default on Linux). The store bytes are recomputed here from the id `open_browser_pane`
 /// already validated.
-#[cfg(not(all(target_os = "macos", feature = "chromium-browser")))]
+#[cfg(not(target_os = "macos"))]
 #[allow(clippy::too_many_arguments)]
 fn open_webkit_browser_pane(
     app: &AppHandle,
@@ -1859,12 +1808,7 @@ fn open_webkit_browser_pane(
     let Some(window) = app.get_window("main") else {
         return Err("창이 없습니다".to_string());
     };
-    // Tauri's host scripts must be removed before a macOS guest sees a
-    // remote document, including a pane with no staged cookies. An explicitly
-    // blank destination is navigated again too, to discard the birth globals.
-    let born_blank = cfg!(target_os = "macos")
-        || managed
-        || (!staged.is_empty() && parsed.as_str() != BROWSER_BLANK_URL);
+    let born_blank = managed || (!staged.is_empty() && parsed.as_str() != BROWSER_BLANK_URL);
     let birth = if born_blank {
         blank_page()
     } else {
@@ -2083,16 +2027,10 @@ fn open_webkit_browser_pane(
         (None, None, None) => builder,
     };
     // A profile is its own cookie jar: the pane joins that jar at birth.
-    // macOS separates by `WKWebsiteDataStore` identifier (14+); Windows by a
-    // per-profile WebView2 user-data directory (`data_directory`). Linux's
-    // webkit2gtk partitions by WebContext, which tauri does not expose — so
-    // there a profile still shares the default store, recorded on the map as
-    // the honest remainder.
-    #[cfg(target_os = "macos")]
-    let builder = match store {
-        Some(bytes) => builder.data_store_identifier(bytes),
-        None => builder,
-    };
+    // Windows separates profiles by a per-profile WebView2 user-data directory
+    // (`data_directory`). Linux's webkit2gtk partitions by WebContext, which
+    // tauri does not expose — so there a profile still shares the default
+    // store, recorded on the map as the honest remainder.
     #[cfg(target_os = "windows")]
     let builder = match (store, profile.as_deref()) {
         (Some(_), Some(id)) => {
@@ -2100,10 +2038,10 @@ fn open_webkit_browser_pane(
         }
         _ => builder,
     };
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(not(target_os = "windows"))]
     let _ = store;
     let workspace = state.shell_runtime().browser_workspaces.snapshot(&label)?;
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(not(target_os = "windows"))]
     if workspace.is_some() {
         return Err("workspace_platform_unsupported: 이 플랫폼은 안전한 작업 브라우저 생성을 지원하지 않습니다".to_string());
     }
@@ -2141,17 +2079,10 @@ fn open_webkit_browser_pane(
             return Err(error);
         }
     }
-    #[cfg(target_os = "macos")]
-    if let Err(error) = prepare_browser_guest(&pane, WEBVIEW_NATIVE_QUERY_TIMEOUT) {
-        // Never let a remote document run with a partially prepared host
-        // controller. This child has not entered the browser maps yet.
-        let _ = pane.close();
-        return Err(error);
-    }
     // 가져온 쿠키는 판이 태어나는 이 순간이 유일한 문이다(지시서 C2):
-    // WKWebsiteDataStore의 디스크 포맷은 비공개라 Electron처럼 파티션 DB에
-    // 직접 쓰는 길이 없고, `set_cookie`는 살아 있는 판을 요구한다. 판은 아직
-    // about:blank에 서 있다 — 쿠키가 다 앉은 뒤에야 목적지로 떠난다.
+    // Electron처럼 파티션 DB에 직접 쓰는 길이 없고, `set_cookie`는 살아 있는
+    // 판을 요구한다. 판은 아직 about:blank에 서 있다 — 쿠키가 다 앉은 뒤에야
+    // 목적지로 떠난다.
     if let Some(id) = profile.as_deref() {
         inject_staged_cookies(
             state.local_data_root(),
@@ -2240,7 +2171,7 @@ fn watch_native_loads(app: &AppHandle, pane: &BrowserPane, label: &str) {
     }
 }
 
-#[cfg(all(target_os = "macos", feature = "chromium-browser"))]
+#[cfg(target_os = "macos")]
 #[allow(clippy::too_many_arguments)]
 fn open_chromium_browser_pane(
     app: &AppHandle,
@@ -2357,47 +2288,46 @@ fn open_chromium_browser_pane(
 }
 
 fn initialize_workspace_zoom(pane: &BrowserPane, scale: f64) -> Result<(), String> {
-    #[cfg(all(target_os = "macos", feature = "chromium-browser"))]
+    #[cfg(target_os = "macos")]
     {
         pane.set_zoom(scale)
     }
-    #[cfg(not(all(target_os = "macos", feature = "chromium-browser")))]
+    #[cfg(not(target_os = "macos"))]
     {
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        #[cfg(not(target_os = "windows"))]
         {
             let _ = (pane, scale);
             Err("workspace_platform_unsupported: 이 플랫폼은 안전한 작업 브라우저 초기화를 지원하지 않습니다".to_string())
         }
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        #[cfg(target_os = "windows")]
         {
             let (answer, read) = std::sync::mpsc::sync_channel(1);
             pane.with_webview(move |platform| {
                 let result = (|| {
-                    #[cfg(target_os = "macos")]
-                    let actual: f64 = unsafe {
-                        let view = platform.inner().cast::<objc2::runtime::AnyObject>();
-                        if view.is_null() { return Err("workspace_native_unavailable: 브라우저 화면이 없습니다".to_string()); }
-                        let settable: bool = objc2::msg_send![view, respondsToSelector: objc2::sel!(setPageZoom:)];
-                        let readable: bool = objc2::msg_send![view, respondsToSelector: objc2::sel!(pageZoom)];
-                        if !settable || !readable { return Err("workspace_zoom_unsupported: 브라우저 기본 확대를 적용할 수 없습니다".to_string()); }
-                        let _: () = objc2::msg_send![view, setPageZoom: scale];
-                        objc2::msg_send![view, pageZoom]
-                    };
-                    #[cfg(target_os = "windows")]
                     let actual = unsafe {
                         let controller = platform.controller();
-                        controller.SetZoomFactor(scale).map_err(|error| error.to_string())?;
+                        controller
+                            .SetZoomFactor(scale)
+                            .map_err(|error| error.to_string())?;
                         let mut actual = 0.0;
-                        controller.ZoomFactor(&mut actual).map_err(|error| error.to_string())?;
+                        controller
+                            .ZoomFactor(&mut actual)
+                            .map_err(|error| error.to_string())?;
                         actual
                     };
-                    if !actual.is_finite() || (actual - scale).abs() > f64::EPSILON * scale.abs().max(1.0) {
-                        return Err("workspace_zoom_unconfirmed: 브라우저 기본 확대를 확인하지 못했습니다".to_string());
+                    if !actual.is_finite()
+                        || (actual - scale).abs() > f64::EPSILON * scale.abs().max(1.0)
+                    {
+                        return Err(
+                            "workspace_zoom_unconfirmed: 브라우저 기본 확대를 확인하지 못했습니다"
+                                .to_string(),
+                        );
                     }
                     Ok(())
                 })();
                 let _ = answer.send(result);
-            }).map_err(|error| error.to_string())?;
+            })
+            .map_err(|error| error.to_string())?;
             read.recv_timeout(BROWSER_CALLBACK_DEADLINE).map_err(|_| {
                 "workspace_native_timeout: 브라우저 초기화 응답 시간이 지났습니다".to_string()
             })?
@@ -2406,9 +2336,9 @@ fn initialize_workspace_zoom(pane: &BrowserPane, scale: f64) -> Result<(), Strin
 }
 
 fn dispose_unpublished_browser(app: &AppHandle, label: &str) -> Result<(), String> {
-    #[cfg(all(target_os = "macos", feature = "chromium-browser"))]
+    #[cfg(target_os = "macos")]
     let pane = BrowserPane::new(app, label.to_string());
-    #[cfg(not(all(target_os = "macos", feature = "chromium-browser")))]
+    #[cfg(not(target_os = "macos"))]
     let pane = app
         .get_webview(label)
         .ok_or("workspace_native_unavailable: 브라우저 생성 결과를 닫지 못했습니다")?;
@@ -2547,11 +2477,11 @@ pub(crate) fn workspace_popup(app: &AppHandle, label: &str, url: &str) {
 /// How long a built popup may wait for the window to give it a tab before it is
 /// closed. The window's refusal has no word of its own: a stale revision or a
 /// window that is gone simply never claims the label.
-#[cfg(all(target_os = "macos", feature = "chromium-browser"))]
+#[cfg(target_os = "macos")]
 const POPUP_CLAIM_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Whose hands a popup goes to, from the tab that opened it.
-#[cfg(all(target_os = "macos", feature = "chromium-browser"))]
+#[cfg(target_os = "macos")]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum PopupRoute {
     /// A tab that is nobody's work browser, or one the person holds. What opens
@@ -2564,7 +2494,7 @@ pub(crate) enum PopupRoute {
     Refused,
 }
 
-#[cfg(all(target_os = "macos", feature = "chromium-browser"))]
+#[cfg(target_os = "macos")]
 pub(crate) fn popup_route(
     snapshot: Option<&crate::browser_workspace::Snapshot>,
     known_pane: bool,
@@ -2586,7 +2516,7 @@ pub(crate) fn popup_route(
 /// A popup the opener's tab has let through. CEF is building it, and everything
 /// about it is taken back through [`popup_aborted`] or [`popup_refused`] if it
 /// does not become a tab.
-#[cfg(all(target_os = "macos", feature = "chromium-browser"))]
+#[cfg(target_os = "macos")]
 pub(crate) struct AdmittedPopup {
     app: AppHandle,
     label: String,
@@ -2598,7 +2528,7 @@ pub(crate) struct AdmittedPopup {
     reader: Option<String>,
 }
 
-#[cfg(all(target_os = "macos", feature = "chromium-browser"))]
+#[cfg(target_os = "macos")]
 impl AdmittedPopup {
     pub(crate) fn label(&self) -> &str {
         &self.label
@@ -2609,7 +2539,7 @@ impl AdmittedPopup {
     }
 }
 
-#[cfg(all(target_os = "macos", feature = "chromium-browser"))]
+#[cfg(target_os = "macos")]
 pub(crate) fn chromium_guest_scripts() -> Vec<String> {
     // BROWSER_CLOAK_JS is Wry-only; CEF handles context menus natively via BrowserContextMenuHandler.
     vec![browser_guest_script(BROWSER_RING_JS)]
@@ -2618,7 +2548,7 @@ pub(crate) fn chromium_guest_scripts() -> Vec<String> {
 /// The gate `on_before_popup` asks. The address walks the same `browsable` every
 /// other address does; about:blank is one of them already, and whatever the popup
 /// moves to next meets `on_before_browse` on its own handler.
-#[cfg(all(target_os = "macos", feature = "chromium-browser"))]
+#[cfg(target_os = "macos")]
 pub(crate) fn admit_popup(app: &AppHandle, opener: &str, url: &str) -> Option<AdmittedPopup> {
     let url = browsable(if url.is_empty() {
         BROWSER_BLANK_URL
@@ -2688,14 +2618,14 @@ pub(crate) fn admit_popup(app: &AppHandle, opener: &str, url: &str) -> Option<Ad
 
 /// The reserved labels that name a popup CEF is building or has built, rather
 /// than an open the window has yet to make.
-#[cfg(all(target_os = "macos", feature = "chromium-browser"))]
+#[cfg(target_os = "macos")]
 fn popup_labels() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
     static LABELS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
         std::sync::OnceLock::new();
     LABELS.get_or_init(Default::default)
 }
 
-#[cfg(all(target_os = "macos", feature = "chromium-browser"))]
+#[cfg(target_os = "macos")]
 fn take_popup_label(label: &str) -> bool {
     popup_labels()
         .lock()
@@ -2703,7 +2633,7 @@ fn take_popup_label(label: &str) -> bool {
         .remove(label)
 }
 
-#[cfg(all(target_os = "macos", feature = "chromium-browser"))]
+#[cfg(target_os = "macos")]
 fn forget_popup_label(state: &AppState, label: &str) {
     take_popup_label(label);
     state.browser_reserved().remove(label);
@@ -2712,7 +2642,7 @@ fn forget_popup_label(state: &AppState, label: &str) {
 }
 
 /// CEF gave up on a popup it had been allowed to build.
-#[cfg(all(target_os = "macos", feature = "chromium-browser"))]
+#[cfg(target_os = "macos")]
 pub(crate) fn popup_aborted(app: &AppHandle, opener: &str, label: &str) {
     let state = app.state::<AppState>();
     forget_popup_label(&state, label);
@@ -2723,7 +2653,7 @@ pub(crate) fn popup_aborted(app: &AppHandle, opener: &str, label: &str) {
 }
 
 /// A popup that exists no longer has anywhere to go; the caller closed it.
-#[cfg(all(target_os = "macos", feature = "chromium-browser"))]
+#[cfg(target_os = "macos")]
 pub(crate) fn popup_refused(popup: AdmittedPopup) {
     let state = popup.app.state::<AppState>();
     forget_popup_label(&state, &popup.label);
@@ -2737,7 +2667,7 @@ pub(crate) fn popup_refused(popup: AdmittedPopup) {
 /// request goes with it. The agent's is settled first, deferred off this CEF
 /// callback like every agent popup, at the revision captured when it was admitted,
 /// and its first request waits for that verdict.
-#[cfg(all(target_os = "macos", feature = "chromium-browser"))]
+#[cfg(target_os = "macos")]
 pub(crate) fn popup_born(
     popup: AdmittedPopup,
     first_request: std::sync::Arc<crate::chromium_browser::FirstRequest>,
@@ -2762,7 +2692,7 @@ pub(crate) fn popup_born(
     }
 }
 
-#[cfg(all(target_os = "macos", feature = "chromium-browser"))]
+#[cfg(target_os = "macos")]
 fn popup_born_event(
     popup: &AdmittedPopup,
     term: Option<u32>,
@@ -2783,12 +2713,12 @@ fn popup_born_event(
 /// Whether a settled agent popup becomes a work browser. A page can close its popup
 /// before this runs, and a work browser registered for a dead pane has no tab to
 /// claim it and no deadline to clear it: it would hold a place under the cap.
-#[cfg(all(target_os = "macos", feature = "chromium-browser"))]
+#[cfg(target_os = "macos")]
 fn agent_popup_stays(settled: &Result<bool, String>, stands: bool) -> bool {
     matches!(settled, Ok(true)) && stands
 }
 
-#[cfg(all(target_os = "macos", feature = "chromium-browser"))]
+#[cfg(target_os = "macos")]
 fn settle_agent_popup(
     popup: AdmittedPopup,
     revision: u64,
@@ -2831,7 +2761,7 @@ fn settle_agent_popup(
 
 /// A built popup is hidden and still running its page. If no tab ever claims it,
 /// nobody could see or close it.
-#[cfg(all(target_os = "macos", feature = "chromium-browser"))]
+#[cfg(target_os = "macos")]
 fn claim_popup_or_close_it(app: &AppHandle, label: &str) {
     let app = app.clone();
     let label = label.to_string();
@@ -2850,7 +2780,7 @@ fn claim_popup_or_close_it(app: &AppHandle, label: &str) {
     });
 }
 
-#[cfg(all(target_os = "macos", feature = "chromium-browser"))]
+#[cfg(target_os = "macos")]
 fn close_unclaimed_popup(app: &AppHandle, label: &str) {
     let state = app.state::<AppState>();
     let _ = BrowserPane::new(app, label.to_string()).close();
@@ -2862,7 +2792,7 @@ fn close_unclaimed_popup(app: &AppHandle, label: &str) {
 
 /// A page ran `window.close()`, and CEF has already begun taking its browser down.
 /// The same bookkeeping as [`close_native_browser`], minus the close itself.
-#[cfg(all(target_os = "macos", feature = "chromium-browser"))]
+#[cfg(target_os = "macos")]
 pub(crate) fn pane_closed_by_its_page(app: &AppHandle, label: &str) {
     let state = app.state::<AppState>();
     let revision = close_revision(&state, label).ok();
@@ -2896,7 +2826,7 @@ pub(crate) fn pane_closed_by_its_page(app: &AppHandle, label: &str) {
     );
 }
 
-#[cfg(all(target_os = "macos", feature = "chromium-browser"))]
+#[cfg(target_os = "macos")]
 fn adopt_chromium_popup(
     app: &AppHandle,
     state: &AppState,
@@ -2963,7 +2893,7 @@ pub(crate) fn browser_history(
         super::browser_workspace::begin_person_control(&app, &state, &label, expected_revision)?;
     let result = (|| {
         let pane = browser_pane_of(&app, &state, &label)?;
-        #[cfg(all(target_os = "macos", feature = "chromium-browser"))]
+        #[cfg(target_os = "macos")]
         match delta {
             -1 => return pane.go_back(),
             0 => return pane.reload(),
@@ -3010,9 +2940,9 @@ pub(crate) fn browser_stop(
         super::browser_workspace::begin_person_control(&app, &state, &label, expected_revision)?;
     let result = (|| {
         let pane = browser_pane_of(&app, &state, &label)?;
-        #[cfg(all(target_os = "macos", feature = "chromium-browser"))]
+        #[cfg(target_os = "macos")]
         return pane.stop();
-        #[cfg(not(all(target_os = "macos", feature = "chromium-browser")))]
+        #[cfg(not(target_os = "macos"))]
         pane.eval("window.stop()")
             .map_err(|error| error.to_string())
     })();
@@ -3023,9 +2953,9 @@ pub(crate) fn browser_stop(
 /// dress where it stands — a Chromium pane on macOS — and elsewhere anything
 /// at all, since a pane without a shield only hears that the person watches,
 /// and refuses it: watching there is the snapshots'.
-#[cfg(all(target_os = "macos", feature = "chromium-browser"))]
+#[cfg(target_os = "macos")]
 type WatchDress = crate::chromium_browser::shield::Dress;
-#[cfg(not(all(target_os = "macos", feature = "chromium-browser")))]
+#[cfg(not(target_os = "macos"))]
 type WatchDress = serde::de::IgnoredAny;
 
 /// A watch placement on a pane no shield can stand over (t-66513).
@@ -3064,7 +2994,7 @@ pub(crate) fn browser_place(
     if !shown {
         return hide_browser_pane(&pane, &webview);
     }
-    #[cfg(all(target_os = "macos", feature = "chromium-browser"))]
+    #[cfg(target_os = "macos")]
     let watch = match watch.map(WatchDress::checked).transpose() {
         Ok(watch) => watch,
         Err(error) => {
@@ -3110,15 +3040,15 @@ fn place_native_browser(
             "workspace_bounds_invalid: 브라우저 크기가 허용 범위를 벗어났습니다".to_string(),
         );
     }
-    #[cfg(all(target_os = "macos", feature = "chromium-browser"))]
+    #[cfg(target_os = "macos")]
     {
         let _ = (app, label);
         pane.place(bounds, shown, watch, revision, main_webview.clone())
     }
-    #[cfg(not(all(target_os = "macos", feature = "chromium-browser")))]
+    #[cfg(not(target_os = "macos"))]
     {
         let watching = watch.is_some();
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        #[cfg(not(target_os = "windows"))]
         {
             let state = app.state::<AppState>();
             let _ = (main_webview, revision);
@@ -3141,42 +3071,18 @@ fn place_native_browser(
                 .map_err(|error| error.to_string())?;
             if shown { pane.show() } else { pane.hide() }.map_err(|error| error.to_string())
         }
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        #[cfg(target_os = "windows")]
         {
             let app = app.clone();
             let label = label.to_string();
             let main_webview = main_webview.clone();
             let (answer, read) = std::sync::mpsc::sync_channel(1);
-            #[cfg(target_os = "windows")]
             let scale = pane
                 .window()
                 .scale_factor()
                 .map_err(|error| error.to_string())?;
             pane.with_webview(move |platform| {
                 let result = (|| {
-                    #[cfg(target_os = "macos")]
-                    let (view, parent, owned) = unsafe {
-                        let view = platform.inner().cast::<objc2::runtime::AnyObject>();
-                        if view.is_null() {
-                            return Err("workspace_native_unavailable: 브라우저 화면이 없습니다"
-                                .to_string());
-                        }
-                        let owned = crate::browser_runtime::browser_view_owns_first_responder(view);
-                        let _: () = objc2::msg_send![view, setHidden: true];
-                        let parent: *mut objc2::runtime::AnyObject =
-                            objc2::msg_send![view, superview];
-                        if parent.is_null() {
-                            if owned {
-                                let _ = main_webview.set_focus();
-                            }
-                            return Err(
-                                "workspace_native_unavailable: 브라우저 부모 화면이 없습니다"
-                                    .to_string(),
-                            );
-                        }
-                        (view, parent, owned)
-                    };
-                    #[cfg(target_os = "windows")]
                     let (controller, container, owned) = {
                         let controller = platform.controller();
                         let mut container = windows::Win32::Foundation::HWND::default();
@@ -3204,27 +3110,6 @@ fn place_native_browser(
                             // shown for the person's hand alone.
                             let allowed = placement == crate::browser_workspace::Placement::Control;
                             let visible = shown && allowed;
-                            #[cfg(target_os = "macos")]
-                            unsafe {
-                                displayed = visible;
-                                let flipped: bool = objc2::msg_send![parent, isFlipped];
-                                let parent_bounds: objc2_foundation::NSRect =
-                                    objc2::msg_send![parent, bounds];
-                                let y = if flipped {
-                                    bounds[1]
-                                } else {
-                                    parent_bounds.size.height - bounds[1] - bounds[3]
-                                };
-                                let frame = objc2_foundation::NSRect::new(
-                                    objc2_foundation::NSPoint::new(bounds[0], y),
-                                    objc2_foundation::NSSize::new(bounds[2], bounds[3]),
-                                );
-                                let _: () = objc2::msg_send![view, setFrame: frame];
-                                if visible {
-                                    let _: () = objc2::msg_send![view, setHidden: false];
-                                }
-                            }
-                            #[cfg(target_os = "windows")]
                             unsafe {
                                 displayed = visible;
                                 let left = (bounds[0] * scale).round() as i32;
@@ -3288,28 +3173,9 @@ pub(super) fn hide_browser_pane(
     pane: &BrowserPane,
     main_webview: &tauri::Webview,
 ) -> Result<(), String> {
-    #[cfg(all(target_os = "macos", feature = "chromium-browser"))]
+    #[cfg(target_os = "macos")]
     {
         pane.hide(main_webview.clone())
-    }
-    #[cfg(all(target_os = "macos", not(feature = "chromium-browser")))]
-    {
-        let main_webview = main_webview.clone();
-        let (answer, read) = std::sync::mpsc::sync_channel(1);
-        pane.with_webview(move |platform| {
-            unsafe {
-                let view = platform.inner().cast::<objc2::runtime::AnyObject>();
-                let owned = crate::browser_runtime::browser_view_owns_first_responder(view);
-                let _: () = objc2::msg_send![view, setHidden: true];
-                if owned {
-                    let _ = main_webview.set_focus();
-                }
-            }
-            let _ = answer.send(());
-        })
-        .map_err(|error| error.to_string())?;
-        read.recv_timeout(BROWSER_CALLBACK_DEADLINE)
-            .map_err(|error| format!("browser hide timed out: {error}"))
     }
     #[cfg(target_os = "windows")]
     {
@@ -3398,9 +3264,9 @@ pub(crate) fn browser_devtools(
         super::browser_workspace::begin_person_control(&app, &state, &label, expected_revision)?;
     let result = (|| {
         let pane = browser_pane_of(&app, &state, &label)?;
-        #[cfg(all(target_os = "macos", feature = "chromium-browser"))]
+        #[cfg(target_os = "macos")]
         return pane.toggle_devtools();
-        #[cfg(not(all(target_os = "macos", feature = "chromium-browser")))]
+        #[cfg(not(target_os = "macos"))]
         {
             if pane.is_devtools_open() {
                 pane.close_devtools();
@@ -3794,8 +3660,9 @@ pub(crate) async fn automate_diagnose(
     })
 }
 
-/// Evaluate one synchronous expression in the embedded WKWebView and return
-/// its JSON value. This is the logged-in pane's own JS world, not Chrome CDP.
+/// Evaluate one synchronous expression in the pane's page and return its
+/// JSON value: the logged-in pane's own JS world, reached through CEF's
+/// DevTools on macOS and wry's eval elsewhere.
 #[tauri::command]
 pub(crate) async fn browser_eval(
     app: AppHandle,
@@ -3839,8 +3706,8 @@ pub(crate) async fn automate_eval(
 
 /// The expression INLINED into the privileged script (§2.4).
 ///
-/// `evaluateJavaScript` runs past the page's Content-Security-Policy, but an
-/// indirect page-side eval of the expression string inside it is the PAGE's
+/// The engine's own evaluation runs past the page's Content-Security-Policy,
+/// but an indirect page-side eval of the expression string inside it is the PAGE's
 /// eval and dies on a CSP without `unsafe-eval` — X, GitLab and most modern
 /// sites, where every `eval` answered `evaluation_failed`. Written into the
 /// expression is the privileged script's own text. A newline on each side
@@ -4271,11 +4138,11 @@ async fn press(
 /// A press the page measured moves the shield's mark there, for the person
 /// watching the pane (t-66513).
 fn mark_pressed(pane: &BrowserPane, report: &BrowserInputReport) {
-    #[cfg(all(target_os = "macos", feature = "chromium-browser"))]
+    #[cfg(target_os = "macos")]
     if let (Some(rect), Some(dpr)) = (report.rect, report.dpr) {
         pane.mark_press(rect, dpr);
     }
-    #[cfg(not(all(target_os = "macos", feature = "chromium-browser")))]
+    #[cfg(not(target_os = "macos"))]
     let _ = (pane, report);
 }
 
@@ -5095,7 +4962,7 @@ pub(crate) async fn automate_marks(
 
 /// Chromium(CEF) CDP `Accessibility.getFullAXTree`로 페이지 접근성 트리를
 /// 읽어 간결한 들여쓰기 텍스트로 반환한다 (`zerocode-browser marks <label> --ax`).
-#[cfg(all(target_os = "macos", feature = "chromium-browser"))]
+#[cfg(target_os = "macos")]
 pub(crate) async fn automate_marks_ax(
     app: &AppHandle,
     state: &AppState,
@@ -5159,7 +5026,7 @@ pub(crate) async fn automate_marks_ax(
 /// [`zerocode_core::agent_browser::described_plain`]. All are asked at once
 /// and heard within the door's one wait; a field not described in time, or
 /// past the first 256, stays uncleared — its value unsaid.
-#[cfg(all(target_os = "macos", feature = "chromium-browser"))]
+#[cfg(target_os = "macos")]
 async fn plain_ax_fields(
     pane: &BrowserPane,
     nodes: &[serde_json::Value],
@@ -5194,7 +5061,7 @@ async fn plain_ax_fields(
     plain
 }
 
-#[cfg(not(all(target_os = "macos", feature = "chromium-browser")))]
+#[cfg(not(target_os = "macos"))]
 pub(crate) async fn automate_marks_ax(
     _app: &AppHandle,
     _state: &AppState,
@@ -6007,9 +5874,9 @@ return zcEncode({ ok: true, value: { method, secureField } });
 "#;
 
 /// Wait until a CSS selector names a visible element. The repeated callback
-/// is deliberate: WKWebView's `evaluateJavaScript` callback does not await a
-/// Promise, so Rust owns the clock and the timeout instead of leaving an
-/// unbounded timer behind in the logged-in page.
+/// is deliberate: wry's eval does not await a Promise, so Rust owns the clock
+/// and the timeout on every engine instead of leaving an unbounded timer
+/// behind in the logged-in page.
 pub(crate) async fn automate_wait(
     app: &AppHandle,
     state: &AppState,
@@ -6131,12 +5998,12 @@ pub(crate) async fn browser_menu_take(
 ) -> Result<Option<serde_json::Value>, String> {
     from_the_main_webview(&webview)?;
     let pane = browser_pane_of(&app, &state, &label)?;
-    #[cfg(all(target_os = "macos", feature = "chromium-browser"))]
+    #[cfg(target_os = "macos")]
     {
         let _ = pane;
         Ok(Some(serde_json::json!({ "nativePush": true })))
     }
-    #[cfg(not(all(target_os = "macos", feature = "chromium-browser")))]
+    #[cfg(not(target_os = "macos"))]
     {
         let parsed = page_json(
             &pane,
@@ -6272,7 +6139,7 @@ pub(crate) fn note_webview_error(state: State<'_, AppState>, text: String) {
     }
 }
 
-#[cfg(all(test, target_os = "macos", feature = "chromium-browser"))]
+#[cfg(all(test, target_os = "macos"))]
 mod popup_tests {
     use super::{PopupRoute, agent_popup_stays, popup_labels, popup_route, take_popup_label};
     use crate::browser_workspace::{Mode, Snapshot};

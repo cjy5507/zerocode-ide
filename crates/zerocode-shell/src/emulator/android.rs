@@ -3250,15 +3250,6 @@ pub(crate) async fn shutdown_android_emulator(
     .map_err(|error| error.to_string())?
 }
 
-#[tauri::command]
-pub(crate) async fn android_accessibility_tree(
-    webview: tauri::Webview,
-    serial: String,
-) -> Result<serde_json::Value, String> {
-    crate::from_the_main_webview(&webview)?;
-    android_accessibility_tree_direct(serial).await
-}
-
 pub(crate) async fn android_accessibility_tree_direct(
     serial: String,
 ) -> Result<serde_json::Value, String> {
@@ -3282,57 +3273,6 @@ pub(crate) async fn android_install_app(
     tauri::async_runtime::spawn_blocking(move || {
         let (sdk, _control) = android_control(&serial)?;
         capabilities::install_app(&sdk, &serial, &path, reinstall.unwrap_or(false))
-    })
-    .await
-    .map_err(|error| error.to_string())?
-}
-
-#[tauri::command]
-pub(crate) async fn android_launch_app(
-    webview: tauri::Webview,
-    serial: String,
-    package: String,
-    activity: Option<String>,
-) -> Result<(), String> {
-    crate::from_the_main_webview(&webview)?;
-    tauri::async_runtime::spawn_blocking(move || {
-        let (sdk, control) = android_control(&serial)?;
-        capabilities::launch_app(&sdk, &serial, &package, activity)?;
-        control.notify();
-        Ok(())
-    })
-    .await
-    .map_err(|error| error.to_string())?
-}
-
-#[tauri::command]
-pub(crate) async fn android_set_permission(
-    webview: tauri::Webview,
-    serial: String,
-    operation: String,
-    package: String,
-    permission: Option<String>,
-) -> Result<(), String> {
-    crate::from_the_main_webview(&webview)?;
-    tauri::async_runtime::spawn_blocking(move || {
-        let (sdk, _control) = android_control(&serial)?;
-        capabilities::set_permission(&sdk, &serial, &operation, &package, permission)
-    })
-    .await
-    .map_err(|error| error.to_string())?
-}
-
-#[tauri::command]
-pub(crate) async fn android_logs(
-    webview: tauri::Webview,
-    serial: String,
-    lines: Option<usize>,
-    filters: Option<Vec<String>>,
-) -> Result<super::capability::EmulatorLogBatch, String> {
-    crate::from_the_main_webview(&webview)?;
-    tauri::async_runtime::spawn_blocking(move || {
-        let (sdk, _control) = android_control(&serial)?;
-        capabilities::logs(&sdk, &serial, lines, filters)
     })
     .await
     .map_err(|error| error.to_string())?

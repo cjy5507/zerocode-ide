@@ -101,7 +101,7 @@ mod browser_runtime;
 mod browser_user_agent;
 mod browser_workspace;
 mod checks_runtime;
-#[cfg(all(target_os = "macos", feature = "chromium-browser"))]
+#[cfg(target_os = "macos")]
 mod chromium_browser;
 mod claude_config_lock;
 mod claude_theme_sync;
@@ -319,15 +319,15 @@ use cmd::{
     browser_navigate, browser_place, browser_profiles, browser_reload, browser_snapshot,
     browser_stop, browser_zoom, build_act, build_forget, build_order_draft, build_order_preview,
     build_order_write, build_restore, build_start, build_stop, builtin_decision_definition,
-    busy_census, cancel_folder_panel, cancel_google_login, check_model_connection, choose_paths,
-    choose_project, claude_account_usage, claude_accounts, claude_autoswitch_apply,
-    claude_autoswitch_mode, claude_token_usage, claude_usage, claude_usage_stats,
-    clear_delivered_diff_notes, clear_diff_notes, clear_finish_mark, cli_login_list,
-    cli_login_logout, cli_login_start, cli_login_wait, cli_login_witness, cli_login_witness_drop,
-    clipboard_has_image, clone_repository, clone_target_name, close_browser_pane, close_lane,
-    close_mirror_term, close_onboarding, close_term, codex_account_list, codex_account_switch_plan,
-    codex_token_usage, codex_usage, codex_usage_stats, commit_failure_card, commit_file_diff,
-    commit_files, commit_landings, commit_staged, computer_awake_status, computer_confirm_answer,
+    busy_census, cancel_folder_panel, check_model_connection, choose_paths, choose_project,
+    claude_account_usage, claude_accounts, claude_autoswitch_apply, claude_autoswitch_mode,
+    claude_token_usage, claude_usage, claude_usage_stats, clear_delivered_diff_notes,
+    clear_diff_notes, clear_finish_mark, cli_login_list, cli_login_logout, cli_login_start,
+    cli_login_wait, cli_login_witness, cli_login_witness_drop, clipboard_has_image,
+    clone_repository, clone_target_name, close_browser_pane, close_lane, close_mirror_term,
+    close_onboarding, close_term, codex_account_list, codex_account_switch_plan, codex_token_usage,
+    codex_usage, codex_usage_stats, commit_failure_card, commit_file_diff, commit_files,
+    commit_landings, commit_staged, computer_awake_status, computer_confirm_answer,
     computer_give_back, computer_guard_status, computer_handoff_code, computer_live_reflex_check,
     computer_resume, computer_self_answer, computer_share_hand_over, computer_share_state,
     computer_stop, computer_take_control, computer_use_capabilities,
@@ -352,9 +352,8 @@ use cmd::{
     gitlab_comment_item, gitlab_inline_comment, gitlab_item_detail, gitlab_job_trace,
     gitlab_merge_mr, gitlab_mr_review, gitlab_pipeline_jobs, gitlab_project_members,
     gitlab_retry_job, gitlab_set_item_open, gitlab_set_mr_reviewers, gitlab_status, gitlab_todos,
-    gitlab_token_login, gitlab_update_mr, gitlab_work_items, google_account, google_login_finish,
-    google_login_start, google_logout, grok_usage, harness_status, hooks_report,
-    hosted_review_eligibility, idle_sleep_policy, image_diff, import_browser_cookies,
+    gitlab_token_login, gitlab_update_mr, gitlab_work_items, grok_usage, harness_status,
+    hooks_report, hosted_review_eligibility, idle_sleep_policy, image_diff, import_browser_cookies,
     import_cookie_file, import_external_worktrees, install_bundled_skill, install_hooks, jev_day,
     jev_review, jev_review_outcome, jev_summary, judge_worker_room, key_input, kimi_usage,
     lane_fold, lane_lines, lane_scroll, launch_agent_tab, launch_plan_for_action, launch_recipes,
@@ -407,13 +406,13 @@ use cmd::{
     save_launch_recipe, save_onboarding_step, save_pane_layouts, save_quick_command,
     save_remote_server, save_remote_workspace, save_ssh_host, save_stage_layouts,
     save_type_value_key, save_typesafe_key, save_worktree_prefs, schedule_timeline, scm_fetch,
-    scm_git_blame, scm_multi_repo_status, scm_numstat, scm_observer_dismiss, scm_observer_health,
-    scm_observer_retry, scm_observer_shown, scm_pull, scm_push, scm_status, scm_tree_rows,
-    search_files, search_text, second_brain_export_html, second_brain_graph, second_brain_link,
-    second_brain_open, second_brain_page, second_brain_paths, second_brain_relate,
-    second_brain_seat_recalls, second_brain_setup, second_brain_status, select_antigravity_account,
-    select_claude_account, select_codex_account, select_model_connection, send_prompt,
-    session_info, session_scratch_document, set_active_worktree, set_agent_activity_display,
+    scm_git_blame, scm_numstat, scm_observer_dismiss, scm_observer_health, scm_observer_retry,
+    scm_observer_shown, scm_pull, scm_push, scm_status, scm_tree_rows, search_files, search_text,
+    second_brain_export_html, second_brain_graph, second_brain_link, second_brain_open,
+    second_brain_page, second_brain_paths, second_brain_relate, second_brain_seat_recalls,
+    second_brain_setup, second_brain_status, select_antigravity_account, select_claude_account,
+    select_codex_account, select_model_connection, send_prompt, session_info,
+    session_scratch_document, set_active_worktree, set_agent_activity_display,
     set_agent_pane_first_view, set_agent_permission_mode, set_agent_teams_mode,
     set_antigravity_autoswitch_mode, set_antigravity_usage_enabled, set_app_font_family,
     set_browser_default_profile, set_browser_default_zoom, set_browser_home_page,
@@ -465,10 +464,10 @@ use cmd::{
     upstream_status, use_system_claude_login, vault_sessions, verify_claude_accounts,
     verify_codex_accounts, watch_files, wire_answer, wire_history, wire_image, wire_interrupt,
     wire_log, wire_models, wire_send, wire_set_mode, wire_set_model, wire_start, wire_steer,
-    wire_stop, wire_switch_agent, work_item_seed, worker_screen, workspace_cleanup_scan,
-    workspace_space_cancel, workspace_space_git, workspace_space_scan, worktree_committed_diff,
-    worktree_evidence, worktree_landing_stamp, worktree_last_agent, worktree_loss, worktree_prefs,
-    worktree_stamp, write_primary_selection, write_text_file,
+    wire_stop, work_item_seed, worker_screen, workspace_cleanup_scan, workspace_space_cancel,
+    workspace_space_git, workspace_space_scan, worktree_committed_diff, worktree_evidence,
+    worktree_landing_stamp, worktree_last_agent, worktree_loss, worktree_prefs, worktree_stamp,
+    write_primary_selection, write_text_file,
 };
 use cmd::{
     artifact_bundle, artifact_citations, artifact_copy_path, artifact_counts, artifact_delete,
@@ -502,20 +501,18 @@ use cmd::{
 use cmd::{move_settings_secrets, settings_secret_literals};
 use cmd::{select_coding_model, zo_model_list};
 use emulator::{
-    acknowledge_emulator_payload, android_accessibility_tree, android_accessibility_tree_direct,
-    android_button, android_button_direct, android_emulators, android_emulators_direct,
-    android_install_app, android_launch_app, android_logs, android_rotate, android_rotate_direct,
-    android_screenshot_direct, android_set_permission, android_swipe, android_swipe_direct,
-    android_tap, android_tap_direct, android_text, android_text_direct, choose_emulator_app,
-    emulator_loans, ios_accessibility_tree, ios_accessibility_tree_direct, ios_button,
-    ios_button_direct, ios_install_app, ios_launch_app, ios_logs, ios_multi_touch, ios_rotate,
-    ios_rotate_direct, ios_screenshot_direct, ios_set_permission, ios_swipe, ios_swipe_direct,
-    ios_tap, ios_tap_direct, ios_text, ios_text_direct, ios_touch, mobile_emulators,
-    open_mobile_emulator, phone_awake_phones, phone_awake_sessions, phone_awake_start,
-    phone_awake_stop, phone_wireless_offers, phone_wireless_pair, set_emulator_stream_engaged,
-    set_emulator_stream_paused, set_emulator_stream_viewport, shutdown_android_emulator,
-    shutdown_mobile_emulator, start_android_stream, start_emulator_stream, start_emulator_video,
-    stop_emulator_stream,
+    acknowledge_emulator_payload, android_accessibility_tree_direct, android_button,
+    android_button_direct, android_emulators, android_emulators_direct, android_install_app,
+    android_rotate, android_rotate_direct, android_screenshot_direct, android_swipe,
+    android_swipe_direct, android_tap, android_tap_direct, android_text, android_text_direct,
+    choose_emulator_app, emulator_loans, ios_accessibility_tree_direct, ios_button,
+    ios_button_direct, ios_install_app, ios_multi_touch, ios_rotate, ios_rotate_direct,
+    ios_screenshot_direct, ios_swipe, ios_swipe_direct, ios_tap, ios_tap_direct, ios_text,
+    ios_text_direct, ios_touch, mobile_emulators, open_mobile_emulator, phone_awake_phones,
+    phone_awake_sessions, phone_awake_start, phone_awake_stop, phone_wireless_offers,
+    phone_wireless_pair, set_emulator_stream_engaged, set_emulator_stream_paused,
+    set_emulator_stream_viewport, shutdown_android_emulator, shutdown_mobile_emulator,
+    start_android_stream, start_emulator_stream, start_emulator_video, stop_emulator_stream,
 };
 use pane_runtime::*;
 use pick_runtime::*;
@@ -577,19 +574,19 @@ use zerocode_shell_cmd_jira::{
 };
 use zerocode_shell_cmd_linear::commands::{
     linear_agent_context, linear_comment_issue, linear_connect, linear_create_issue,
-    linear_disconnect, linear_issue_comments, linear_issue_detail, linear_issue_options,
-    linear_issues, linear_search_issues, linear_status,
+    linear_disconnect, linear_issue_comments, linear_issue_detail, linear_issues,
+    linear_search_issues, linear_status,
 };
 use zerocode_shell_cmd_linear::{
     __cmd__linear_agent_context, __cmd__linear_comment_issue, __cmd__linear_connect,
     __cmd__linear_create_issue, __cmd__linear_disconnect, __cmd__linear_issue_comments,
-    __cmd__linear_issue_detail, __cmd__linear_issue_options, __cmd__linear_issues,
-    __cmd__linear_search_issues, __cmd__linear_status, __tauri_command_name_linear_agent_context,
+    __cmd__linear_issue_detail, __cmd__linear_issues, __cmd__linear_search_issues,
+    __cmd__linear_status, __tauri_command_name_linear_agent_context,
     __tauri_command_name_linear_comment_issue, __tauri_command_name_linear_connect,
     __tauri_command_name_linear_create_issue, __tauri_command_name_linear_disconnect,
     __tauri_command_name_linear_issue_comments, __tauri_command_name_linear_issue_detail,
-    __tauri_command_name_linear_issue_options, __tauri_command_name_linear_issues,
-    __tauri_command_name_linear_search_issues, __tauri_command_name_linear_status,
+    __tauri_command_name_linear_issues, __tauri_command_name_linear_search_issues,
+    __tauri_command_name_linear_status,
 };
 
 /// Pump cadence while something is moving. One display frame: fast enough
@@ -2711,7 +2708,7 @@ fn main() -> ExitCode {
             credential_store_policy::DISABLED_MESSAGE
         );
     }
-    #[cfg(all(target_os = "macos", feature = "chromium-browser"))]
+    #[cfg(target_os = "macos")]
     if let Err(error) = chromium_browser::install_application() {
         eprintln!("zerocode-shell: Chromium을 시작할 수 없습니다: {error}");
         return ExitCode::FAILURE;
@@ -2924,7 +2921,6 @@ fn main() -> ExitCode {
             session_info,
             stop_pane_helper,
             scm_status,
-            scm_multi_repo_status,
             scm_observer_health,
             scm_observer_retry,
             scm_observer_shown,
@@ -3148,11 +3144,6 @@ fn main() -> ExitCode {
             set_antigravity_usage_enabled,
             set_antigravity_autoswitch_mode,
             apply_antigravity_account_switch,
-            google_account,
-            google_login_start,
-            google_login_finish,
-            cancel_google_login,
-            google_logout,
             pr_checks,
             pr_check_details,
             open_workspace_in_application,
@@ -3200,12 +3191,8 @@ fn main() -> ExitCode {
             ios_text,
             ios_button,
             ios_rotate,
-            ios_accessibility_tree,
             ios_multi_touch,
             ios_install_app,
-            ios_launch_app,
-            ios_set_permission,
-            ios_logs,
             android_emulators,
             start_android_stream,
             start_emulator_video,
@@ -3214,11 +3201,7 @@ fn main() -> ExitCode {
             android_text,
             android_button,
             android_rotate,
-            android_accessibility_tree,
             android_install_app,
-            android_launch_app,
-            android_set_permission,
-            android_logs,
             shutdown_android_emulator,
             browser_navigate,
             browser_history,
@@ -3389,7 +3372,6 @@ fn main() -> ExitCode {
             wire_start,
             wire_steer,
             wire_stop,
-            wire_switch_agent,
             set_dock_badge,
             open_board_popout,
             open_bots_window,
@@ -3647,7 +3629,6 @@ fn main() -> ExitCode {
             linear_issue_comments,
             linear_comment_issue,
             linear_create_issue,
-            linear_issue_options,
             linear_agent_context,
             set_panel_width,
             pane_layouts,
@@ -3773,7 +3754,7 @@ fn main() -> ExitCode {
             }
             let handle = app.handle().clone();
             let managed = app.state::<AppState>();
-            #[cfg(all(target_os = "macos", feature = "chromium-browser"))]
+            #[cfg(target_os = "macos")]
             {
                 let chromium_root = managed.config_root().join("browser-chromium");
                 // Not started here: the window paints first (t-20078).
@@ -4190,7 +4171,7 @@ fn main() -> ExitCode {
                 if let Some(line) = exit_runtime::door_line(road) {
                     note_window_event(handle.state::<AppState>().local_data_root(), &line);
                 }
-                #[cfg(all(target_os = "macos", feature = "chromium-browser"))]
+                #[cfg(target_os = "macos")]
                 if chromium_browser::defer_exit(handle, code.unwrap_or(0)) {
                     api.prevent_exit();
                     return;
@@ -4375,7 +4356,7 @@ impl exit_runtime::Terminating for ExitSteps<'_> {
     }
 
     fn shut_browser(&self) {
-        #[cfg(all(target_os = "macos", feature = "chromium-browser"))]
+        #[cfg(target_os = "macos")]
         chromium_browser::shutdown();
     }
 

@@ -100,24 +100,16 @@ use crate::seat_triage::Triage;
 /// planning thread and never the other way around.
 type LiveOverrides = Arc<Mutex<Vec<(String, LaunchOverride)>>>;
 
-/// What the window keeps for one runtime revision: the report built from it.
-///
-/// Never the ledger itself (t-81273). The actor lends its own ledger with
-/// every image, and a cache holding that `Arc` would make every write the
-/// actor makes a copy-on-write copy of the whole ledger — the reader it
-/// would be protecting is the cache itself.
-struct CachedLedger {
-    revision: u64,
-    report: Option<Arc<serde_json::Value>>,
-}
-
-/// The per-revision readings shared by every read path in this window. The
-/// cache lives beside the actor rather than globally: a test or a restarted
-/// window can have the same revision number while holding a different
-/// authority.
+/// The revision this window last noted for the crash report
+/// (`crash::note_ledger`), so each revision is noted once. Never the ledger
+/// itself (t-81273): the actor lends its own ledger with every image, and a
+/// cache holding that `Arc` would make every write the actor makes a
+/// copy-on-write copy of the whole ledger. It lives beside the actor rather
+/// than globally: a test or a restarted window can have the same revision
+/// number while holding a different authority.
 #[derive(Default)]
 struct LedgerCache {
-    current: Option<CachedLedger>,
+    noted: Option<u64>,
 }
 
 impl LedgerCache {
@@ -129,11 +121,7 @@ impl LedgerCache {
     fn ledger(&mut self, image: &RuntimeImage) -> Arc<Ledger> {
         let ledger = Arc::clone(image.ledger());
         let revision = image.revision();
-        if self
-            .current
-            .as_ref()
-            .is_none_or(|current| current.revision != revision)
-        {
+        if self.noted != Some(revision) {
             let workers = ledger
                 .runs()
                 .iter()
@@ -146,33 +134,9 @@ impl LedgerCache {
                 .map(|run| run.dispatches.len())
                 .sum::<usize>();
             crate::crash::note_ledger(revision, workers as u64, dispatches as u64);
-            self.current = Some(CachedLedger {
-                revision,
-                report: None,
-            });
+            self.noted = Some(revision);
         }
         ledger
-    }
-
-    fn report(&mut self, revision: u64, ledger: &Ledger) -> Arc<serde_json::Value> {
-        if let Some(report) = self
-            .current
-            .as_ref()
-            .filter(|current| current.revision == revision)
-            .and_then(|current| current.report.as_ref())
-        {
-            return Arc::clone(report);
-        }
-
-        let report = Arc::new(runtime_report_value(revision, ledger));
-        if let Some(current) = self
-            .current
-            .as_mut()
-            .filter(|current| current.revision == revision)
-        {
-            current.report = Some(Arc::clone(&report));
-        }
-        report
     }
 }
 
@@ -306,14 +270,6 @@ fn cached_ledger(held: &LiveRuntime, image: &RuntimeImage) -> Arc<Ledger> {
         .lock()
         .unwrap_or_else(|held| held.into_inner())
         .ledger(image)
-}
-
-/// Reuse the report tree that was built for the cached ledger revision.
-fn cached_report(held: &LiveRuntime, revision: u64, ledger: &Ledger) -> Arc<serde_json::Value> {
-    held.cache
-        .lock()
-        .unwrap_or_else(|held| held.into_inner())
-        .report(revision, ledger)
 }
 
 /// The active assignment carried by one authenticated pane before a lifecycle
@@ -2414,120 +2370,6 @@ pub(crate) fn checkout_is_summoned(checkout: &str) -> bool {
         })
 }
 
-fn runtime_report_value(revision: u64, ledger: &Ledger) -> serde_json::Value {
-    let runs = ledger
-        .runs()
-        .iter()
-        .map(|run| {
-            let tasks: Vec<_> = run
-                .tasks
-                .iter()
-                .map(|task| {
-                    serde_json::json!({
-                        "task_id": task.id,
-                        "name": task.display_name(),
-                        "status": task.status.as_str(),
-                        "deps": task.deps,
-                        "parent": task.parent,
-                        "failures": task.failures,
-                    })
-                })
-                .collect();
-            let workers: Vec<_> = run
-                .workers
-                .iter()
-                .map(|worker| {
-                    let task = worker
-                        .dispatch
-                        .as_deref()
-                        .and_then(|id| run.dispatch(id))
-                        .map(|dispatch| dispatch.task.clone());
-                    /* The name first, the key beside it. A sidebar that
-                     * lists `t-91 t-92 t-93` tells a person which rows exist
-                     * and nothing about what any of them is; the id stays
-                     * because every verb takes it. `null` for a worker with
-                     * no task and for one whose task's row a sweep has
-                     * compacted — a name we no longer hold is not a name to
-                     * guess at. */
-                    let task_name = task
-                        .as_deref()
-                        .and_then(|id| run.task(id))
-                        .map(|held| held.display_name().to_string());
-                    serde_json::json!({
-                        "worker_id": worker.id,
-                        "agent": worker.agent,
-                        "pane": worker.pane,
-                        "state": worker.state.as_str(),
-                        "dispatch_id": worker.dispatch,
-                        "task_name": task_name,
-                        "task_id": task,
-                        "checkout": worker.checkout,
-                        "model": worker.model,
-                        "effort": worker.effort,
-                        "providerPeer": zerocode_core::orchestration::provider_peer(
-                            &worker.agent,
-                            &run.id,
-                            &worker.id,
-                        ),
-                        "taken_over": worker.taken_over,
-                    })
-                })
-                .collect();
-            let gates: Vec<_> = run
-                .gates
-                .iter()
-                .map(|gate| {
-                    serde_json::json!({
-                        "gate_id": gate.id,
-                        "task_id": gate.task,
-                        "status": gate.status.as_str(),
-                        "question": gate.question.as_str(),
-                        "resolution": gate.resolution.as_str(),
-                    })
-                })
-                .collect();
-            serde_json::json!({
-                "run_id": run.id,
-                "name": run.name,
-                "created_ms": run.created_ms,
-                /* Counts and headlines for a run whose rows a sweep took, so
-                 * a roster showing zeroes can say WHY they are zero. Never
-                 * the rows themselves — this report is for status, and a
-                 * summary is counts plus the titles a person wrote. */
-                "summary": run.summary.as_ref().map(|summary| serde_json::json!({
-                    "headlines": summary.headlines,
-                    "tasks": summary.tasks,
-                    "completed": summary.completed,
-                    "failed": summary.failed,
-                    "dispatches": summary.dispatches,
-                    "workers": summary.workers,
-                    "messages": summary.messages,
-                    "gates": summary.gates,
-                    "last_activity_ms": summary.last_activity_ms,
-                    "compacted_ms": summary.compacted_ms,
-                    "sweeps": summary.sweeps,
-                })),
-                "auto": run.auto.as_ref().map(|auto| serde_json::json!({
-                    "agent": auto.agent,
-                    "max": auto.max,
-                    "armed_ms": auto.armed_ms,
-                })),
-                "tasks": tasks,
-                "workers": workers,
-                "gates": gates,
-            })
-        })
-        .collect::<Vec<_>>();
-    serde_json::json!({
-        "revision": revision,
-        "retention": {
-            "days": ledger.retention_days(),
-            "swept_at_ms": ledger.swept_at_ms(),
-        },
-        "runs": runs,
-    })
-}
-
 /// The ledger's own word for every terminal it seated a worker in.
 ///
 /// The board draws a card from what the AGENT last reported about itself. That
@@ -3540,19 +3382,6 @@ fn ledger_states_for_seats(
     }
     found
 }
-
-pub(crate) fn runtime_report() -> Result<Arc<serde_json::Value>, String> {
-    let held = runtime().ok_or_else(|| "orchestration runtime is unavailable".to_string())?;
-    let image = held.actor.view().map_err(|error| error.to_string())?;
-    let ledger = cached_ledger(&held, &image);
-    /* Shared, not copied: the tree is built once per revision, and an
-     * `Arc<Value>` serializes exactly as the `Value` would, so the command
-     * boundary hands the same allocation out until the revision moves. */
-    Ok(cached_report(&held, image.revision(), &ledger))
-}
-
-#[allow(dead_code)]
-const _KEEP_RUNTIME_REPORT: fn() -> Result<Arc<serde_json::Value>, String> = runtime_report;
 
 /// Put a booted runtime where every road finds it.
 fn install_runtime(actor: RuntimeActor, overrides: LiveOverrides, usage: UsageSource) {

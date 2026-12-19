@@ -51540,6 +51540,224 @@ ok(
   JSON.stringify(jiraCard),
 );
 
+/* ---- Jira 동기화: 이슈로 만든 작업 공간이 Jira에 쓰는 것 ----
+ *
+ * 실패한 쓰기는 목록의 행에 표로, 카드에는 다시 보내기로 선다. 답을 잃은 쓰기는 묻고서야
+ * 다시 보내고, 멈춤·설정·연결 끊기는 제 명령으로 간다. 백엔드의 두 사건이 카드를 다시
+ * 그리고, 상태는 색과 말이 함께 서며, 320px 너비에서도 누름은 하나도 밀려나지 않는다. */
+const jiraSync = await page.evaluate(async () => {
+  const wait = (ms) => new Promise((done) => setTimeout(done, ms));
+  const fire = (name, payload) => {
+    for (const handler of window.__LISTENERS__[name] ?? []) handler({ payload });
+  };
+  const seen = {};
+  const asked = { retry: [], pause: [], set: [], unlink: [] };
+  const row = {
+    key: "ABC-9",
+    title: "로그인 리다이렉트가 깨진다",
+    status: "In Progress",
+    category: "doing",
+    priority: null,
+    assignee: null,
+    project: "ABC",
+    updated: "2026-08-12T09:14:02.000+0900",
+    url: "https://acme.atlassian.net/browse/ABC-9",
+    site_id: "s1",
+    site_name: "acme",
+  };
+  const link = {
+    link_id: "jira-link-1",
+    repository_id: "repo-1",
+    worktree_id: "wt-1",
+    worktree_path: "/Users/dev/acme/fix-login",
+    source: {
+      provider: "jira", site_id: "s1", key: "ABC-9", url: row.url,
+      title: row.title, status: row.status, updated: null,
+    },
+    sync: {
+      start_transition_id: "21", success_transition_id: "31", failure_transition_id: null,
+      comment_on_success: true, comment_on_failure: false,
+    },
+    orchestration: { requested: false, run_ids: [], task_ids: [], dispatch_ids: [] },
+    linked_at_ms: 1_000,
+    updated_at_ms: 1_000,
+  };
+  const now = Date.now();
+  const event = (id, trigger, succeeded, transition, comment, at) => ({
+    event_id: id, link_id: link.link_id, trigger, source_id: `source-${id}`, succeeded,
+    summary: "", transition_id: "21", transition, comment, created_at_ms: at, updated_at_ms: at,
+  });
+  let report = {
+    revision: 1,
+    paused: false,
+    links: [link],
+    sync_events: [
+      event("e-start", "work_started", null, { state: "applied" }, { state: "not_requested" }, now - 60_000),
+      event("e-refused", "worker_done", false,
+        { state: "refused", message: "Transition 31 is not valid" }, { state: "not_requested" }, now - 30_000),
+      event("e-lost", "worker_done", true,
+        { state: "not_requested" }, { state: "unknown", message: "connection reset" }, now - 10_000),
+    ],
+  };
+  window.__ANSWER__.jira_issues = () => [row];
+  window.__ANSWER__.jira_issue_detail = () => ({ ...row, labels: [], body: "본문" });
+  window.__ANSWER__.jira_issue_comments = () => [];
+  window.__ANSWER__.jira_issue_options = () => ({
+    transitions: [{ id: "21", name: "Start progress" }, { id: "31", name: "Done" }],
+    priorities: [],
+    users: [],
+  });
+  window.__ANSWER__.work_item_links = () => JSON.parse(JSON.stringify(report));
+  window.__ANSWER__.jira_sync_retry = (args) => (asked.retry.push(args), null);
+  window.__ANSWER__.jira_sync_set_paused = (args) => {
+    asked.pause.push(args);
+    report.paused = args.paused;
+    return args.paused;
+  };
+  window.__ANSWER__.set_jira_link_sync = (args) => {
+    asked.set.push(JSON.parse(JSON.stringify(args)));
+    report.links = [{ ...link, sync: args.sync }];
+    return report.links[0];
+  };
+  window.__ANSWER__.unlink_worktree_item = (args) => {
+    asked.unlink.push(args);
+    report = { ...report, links: [], sync_events: [] };
+    return true;
+  };
+  window.__JIRA_STATUS__ = {
+    connected: true,
+    sites: [{ id: "s1", site_url: "https://acme.atlassian.net", email: "hana@acme.com" }],
+    credential_error: null,
+  };
+  setTaskOpen(true);
+  setTaskSource("jira");
+  await wait(300);
+
+  // ① 실패한 쓰기가 있는 이슈의 행은 표를 단다 — 점과 말이 함께.
+  const mark = () => document.querySelector(".task-jira-row .task-jira-sync-mark");
+  seen.listMark = Boolean(mark()) && !mark().hidden && mark().textContent.includes("동기화 실패") &&
+    getComputedStyle(mark(), "::before").content !== "none";
+
+  // ② 카드의 구역 — 작업 공간, 정한 쓰기의 이름, 쓰기마다의 상태와 Jira가 한 말.
+  document.querySelector(".task-jira-row")?.click();
+  await wait(400);
+  const box = el("jira-item-sync");
+  const text = () => box?.textContent ?? "";
+  seen.section = box?.hidden === false && text().includes("fix-login") &&
+    text().includes("Start progress") && text().includes("Done") && text().includes("성공하면 댓글");
+  seen.states = text().includes("반영됨") && text().includes("거절됨") && text().includes("결과 모름") &&
+    text().includes("Transition 31 is not valid") && text().includes("connection reset");
+  const retryOf = (id) => box.querySelector(`.jira-sync-event[data-event="${id}"] .jira-sync-retry`);
+
+  // ③ 거절된 쓰기는 묻지 않고 다시 보낸다.
+  retryOf("e-refused")?.click();
+  await wait(200);
+  seen.refusedRetries = asked.retry.at(-1)?.event === "e-refused" && el("ask-scrim")?.hidden === true;
+
+  // ④ 답을 잃은 쓰기는 두 번 될 수 있다고 묻고, 아니라고 하면 아무것도 보내지 않는다.
+  const sentBefore = asked.retry.length;
+  retryOf("e-lost")?.click();
+  await wait(200);
+  seen.lostAsks = el("ask-scrim")?.hidden === false && (el("ask-scrim")?.textContent ?? "").includes("두 번");
+  el("ask-no")?.click();
+  await wait(200);
+  seen.denySendsNothing = asked.retry.length === sentBefore && el("ask-scrim")?.hidden === true;
+  retryOf("e-lost")?.click();
+  await wait(200);
+  el("ask-yes")?.click();
+  await wait(200);
+  seen.confirmSends = asked.retry.at(-1)?.event === "e-lost";
+
+  // ⑤ 멈춤은 제 명령으로 가고, 백엔드의 멈춤 사건이 줄을 다시 그린다.
+  el("jira-item-sync-outbox")?.querySelector(".jira-sync-pause")?.click();
+  await wait(200);
+  seen.pauses = asked.pause.at(-1)?.paused === true &&
+    (el("jira-item-sync-outbox")?.textContent ?? "").includes("Jira 쓰기 멈춤");
+  report.paused = false;
+  fire("jira:sync-paused", false);
+  await wait(200);
+  seen.pauseEventRepaints = !(el("jira-item-sync-outbox")?.textContent ?? "").includes("멈춤");
+
+  // ⑥ 쓰기 하나가 끝났다는 사건이 그 쓰기를 다시 그린다 — 반영된 쓰기에는 다시 보내기가 없다.
+  report.sync_events = report.sync_events.map((one) => (one.event_id === "e-refused"
+    ? { ...one, transition: { state: "applied" }, updated_at_ms: now }
+    : one));
+  fire("jira:sync", report.sync_events.find((one) => one.event_id === "e-refused"));
+  await wait(200);
+  seen.syncEventRepaints = !retryOf("e-refused") && Boolean(retryOf("e-lost"));
+
+  // ⑦ 설정은 지금 정한 그대로 열리고, 고친 것이 제 명령으로 간다.
+  box.querySelector(".jira-sync-edit")?.click();
+  await wait(300);
+  const picks = [...box.querySelectorAll(".jira-sync-editor select")];
+  seen.editorOpens = picks.length === 3 && picks[0].value === "21" && picks[1].value === "31" &&
+    picks[2].value === "";
+  if (picks[2]) {
+    picks[2].value = "31";
+    picks[2].dispatchEvent(new Event("change"));
+  }
+  const checks = [...box.querySelectorAll(".jira-sync-editor input[type=checkbox]")];
+  if (checks[1]) {
+    checks[1].checked = true;
+    checks[1].dispatchEvent(new Event("change"));
+  }
+  box.querySelector(".jira-sync-save")?.click();
+  await wait(300);
+  const sent = asked.set.at(-1);
+  seen.saves = sent?.worktree === link.worktree_path && sent?.orchestrationRequested === false &&
+    JSON.stringify(sent?.sync) === JSON.stringify({
+      start_transition_id: "21", success_transition_id: "31", failure_transition_id: "31",
+      comment_on_success: true, comment_on_failure: true,
+    }) &&
+    !box.querySelector(".jira-sync-editor");
+
+  // ⑧ 실패는 멈춤 빨강에 말과 점이 함께 선다.
+  const probe = document.createElement("span");
+  probe.style.color = "var(--signal-halt-ink)";
+  box.appendChild(probe);
+  const halt = getComputedStyle(probe).color;
+  probe.remove();
+  const failed = box.querySelector(".jira-sync-action.is-failed .jira-sync-action-state");
+  seen.failureSaid = Boolean(failed) && getComputedStyle(failed).color === halt &&
+    failed.textContent.trim().length > 0 && getComputedStyle(failed, "::before").content !== "none";
+
+  // ⑨ 320px 너비에서도 누름은 하나도 구역 밖으로 밀려나지 않는다.
+  const width = box.style.width;
+  box.style.width = "320px";
+  await wait(50);
+  const edge = box.getBoundingClientRect();
+  seen.narrowKeepsActions = [...box.querySelectorAll("button")].every((button) => {
+    const at = button.getBoundingClientRect();
+    return at.width > 0 && at.left >= edge.left - 0.5 && at.right <= edge.right + 0.5;
+  }) && box.scrollWidth <= box.clientWidth + 1;
+  box.style.width = width;
+
+  // ⑩ 연결 끊기는 버려질 쓰기의 수를 말하며 묻고, 끊은 뒤에는 구역과 행의 표가 걷힌다.
+  box.querySelector(".jira-sync-unlink")?.click();
+  await wait(200);
+  const askText = el("ask-scrim")?.textContent ?? "";
+  seen.unlinkAsks = el("ask-scrim")?.hidden === false && askText.includes("fix-login") &&
+    askText.includes("ABC-9") && askText.includes("1건");
+  el("ask-yes")?.click();
+  await wait(300);
+  seen.unlinks = asked.unlink.at(-1)?.worktree === link.worktree_path && box.hidden === true &&
+    !mark();
+
+  el("jira-item-shut")?.click();
+  await wait(200);
+  for (const name of ["jira_issues", "jira_issue_detail", "jira_issue_comments", "jira_issue_options",
+    "work_item_links", "jira_sync_retry", "jira_sync_set_paused", "set_jira_link_sync", "unlink_worktree_item"]) {
+    delete window.__ANSWER__[name];
+  }
+  setTaskOpen(false);
+  return seen;
+});
+ok(
+  "a linked issue's Jira writes stand on its row and card — a failed write marks the row, a lost one asks before it is sent again, and pause, settings and unlink go to their own commands",
+  Object.values(jiraSync).length === 16 && Object.values(jiraSync).every(Boolean),
+  JSON.stringify(jiraSync),
+);
+
 /* Jira 패널에서 native 브라우저로 건너가는 문(1-g57b). 작업이 무대를 덮는 페이지였을
  * 때는 작업을 닫아야 새 pane이 보였다. 작업이 탭이 된 뒤(2026-11-06)에는 브라우저가
  * 탭으로 앞에 서고 작업 탭은 그 뒤에 남는다 — 돌아오는 길은 탭 한 번. 활성 워크트리가

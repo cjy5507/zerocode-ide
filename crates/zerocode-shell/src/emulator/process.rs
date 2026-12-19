@@ -1,9 +1,8 @@
-//! Bounded child-process execution for emulator capability commands.
+//! Bounded child-process execution for emulator tool commands.
 //!
-//! Streaming has its own lifetime owner in `session`; short-lived app, permission,
-//! and log commands come through here instead. Both pipes are drained concurrently
-//! so a noisy tool cannot deadlock, while only the newest diagnostic bytes remain
-//! resident.
+//! Streaming has its own lifetime owner in `session`; short-lived tool commands
+//! come through here instead. Both pipes are drained concurrently so a noisy tool
+//! cannot deadlock, while only the newest diagnostic bytes remain resident.
 
 use std::collections::VecDeque;
 use std::io::Read;
@@ -21,7 +20,6 @@ pub(super) struct BoundedOutput {
     pub status: ExitStatus,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
-    pub truncated: bool,
 }
 
 impl BoundedOutput {
@@ -54,11 +52,6 @@ impl BoundedOutput {
             Err(format!("{label}: {}", self.diagnostic()))
         }
     }
-}
-
-struct Captured {
-    bytes: Vec<u8>,
-    truncated: bool,
 }
 
 /// Run one already-argument-separated command with a wall-clock and retained
@@ -195,9 +188,8 @@ fn collect(
     let stderr = join_reader(stderr_reader)?;
     Ok(BoundedOutput {
         status,
-        truncated: stdout.truncated || stderr.truncated,
-        stdout: stdout.bytes,
-        stderr: stderr.bytes,
+        stdout,
+        stderr,
     })
 }
 
@@ -205,7 +197,7 @@ fn spawn_reader<R>(
     name: &str,
     reader: R,
     limit: usize,
-) -> Result<JoinHandle<std::io::Result<Captured>>, String>
+) -> Result<JoinHandle<std::io::Result<Vec<u8>>>, String>
 where
     R: Read + Send + 'static,
 {
@@ -215,33 +207,28 @@ where
         .map_err(|error| format!("에뮬레이터 출력 회수기를 시작하지 못했습니다: {error}"))
 }
 
-fn join_reader(reader: JoinHandle<std::io::Result<Captured>>) -> Result<Captured, String> {
+fn join_reader(reader: JoinHandle<std::io::Result<Vec<u8>>>) -> Result<Vec<u8>, String> {
     reader
         .join()
         .map_err(|_| "에뮬레이터 출력 회수기가 중단됐습니다".to_string())?
         .map_err(|error| format!("에뮬레이터 출력을 읽지 못했습니다: {error}"))
 }
 
-fn read_tail(mut reader: impl Read, limit: usize) -> std::io::Result<Captured> {
+fn read_tail(mut reader: impl Read, limit: usize) -> std::io::Result<Vec<u8>> {
     let mut kept = VecDeque::with_capacity(limit.min(READ_CHUNK_BYTES));
     let mut chunk = [0_u8; READ_CHUNK_BYTES];
-    let mut truncated = false;
     loop {
         let read = reader.read(&mut chunk)?;
         if read == 0 {
             break;
         }
-        retain_tail(&mut kept, &chunk[..read], limit, &mut truncated);
+        retain_tail(&mut kept, &chunk[..read], limit);
     }
-    Ok(Captured {
-        bytes: kept.into_iter().collect(),
-        truncated,
-    })
+    Ok(kept.into_iter().collect())
 }
 
-fn retain_tail(kept: &mut VecDeque<u8>, incoming: &[u8], limit: usize, truncated: &mut bool) {
+fn retain_tail(kept: &mut VecDeque<u8>, incoming: &[u8], limit: usize) {
     if incoming.len() >= limit {
-        *truncated |= !kept.is_empty() || incoming.len() > limit;
         kept.clear();
         kept.extend(&incoming[incoming.len() - limit..]);
         return;
@@ -251,7 +238,6 @@ fn retain_tail(kept: &mut VecDeque<u8>, incoming: &[u8], limit: usize, truncated
         .saturating_add(incoming.len())
         .saturating_sub(limit);
     if overflow > 0 {
-        *truncated = true;
         kept.drain(..overflow);
     }
     kept.extend(incoming);
@@ -264,12 +250,10 @@ mod tests {
     #[test]
     fn capped_reader_keeps_the_newest_bytes_without_growing() {
         let mut kept = VecDeque::from(b"123456".to_vec());
-        let mut truncated = false;
-        retain_tail(&mut kept, b"789", 6, &mut truncated);
+        retain_tail(&mut kept, b"789", 6);
         assert_eq!(kept.iter().copied().collect::<Vec<_>>(), b"456789");
-        assert!(truncated);
 
-        retain_tail(&mut kept, b"abcdefgh", 6, &mut truncated);
+        retain_tail(&mut kept, b"abcdefgh", 6);
         assert_eq!(kept.iter().copied().collect::<Vec<_>>(), b"cdefgh");
         assert!(kept.capacity() >= kept.len());
     }
