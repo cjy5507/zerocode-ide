@@ -159,6 +159,7 @@ final class RequestContext {
 
     func restoreWindow(_ change: () -> Void) throws {
         try requireInput()
+        frontEpoch.advance()
         change()
     }
 
@@ -960,6 +961,7 @@ final class Provider {
     private func giveFrontBack(before: pid_t?, raised: pid_t?) {
         guard DesktopBorrow.givesFrontBack(before: before, raised: raised, now: frontPidNow()),
               let before, let app = NSRunningApplication(processIdentifier: before), !app.isTerminated else { return }
+        frontEpoch.advance()
         _ = app.activate(options: [])
         // A helper in the background is not always let bring an app up. `open` takes a
         // moment, and it does not go over an app the person came to in the meantime.
@@ -5712,6 +5714,28 @@ private func raiseSettled(_ pid: pid_t, timeout: TimeInterval) -> Bool {
     )
 }
 
+/// What the watches of the front stand on (`FrontEpoch`). Whatever brings an app
+/// or window forward on purpose calls `advance` first, so a watch that finds the
+/// front changed finds the helper's own move behind it: the verb that activates
+/// an app (`DesktopApps.activate`), a window put back for an act
+/// (`RequestContext.restoreWindow`), a borrow's give-back (`giveFrontBack`) and a
+/// window's focus action (`DesktopWindows.act`). A watch's own give-back is not
+/// one of them: it would take its own say.
+private let frontEpoch = FrontEpoch()
+
+/// An open or a launch begins here, foreground or behind: it takes the say from
+/// every watch that began before it, and its own watch stands on what holds from
+/// this moment.
+private func beginMovingTheFront() -> FrontEpoch.Standing {
+    frontEpoch.begin(stopRevision: OperatorGuardHost.runningRevision())
+}
+
+/// Whether a watch that began at `begun` has lost its say over the front: the
+/// helper moved it on purpose, a newer open began, or the operator stopped.
+private func frontWatchSuperseded(_ begun: FrontEpoch.Standing) -> Bool {
+    !begun.holds(frontEpoch.standing(stopRevision: OperatorGuardHost.runningRevision()))
+}
+
 private func windowMatchesCapture(
     _ window: AXUIElement,
     windowId: CGWindowID?,
@@ -10120,7 +10144,8 @@ private enum DesktopApps {
         let url = try resolveApplicationURL(query, running: running)
         let args = (params["args"]?.string ?? "").split(whereSeparator: { $0 == " " }).map(String.init)
         let comesUpBehind = params["background"]?.bool == true
-        let front = comesUpBehind ? NSWorkspace.shared.frontmostApplication : nil
+        let standing = beginMovingTheFront()
+        let front = comesUpBehind ? personsFront() : nil
         let launchedAt = ProcessInfo.processInfo.systemUptime
         let launched = try BlockingAsync.run(timeout: launchProcessTimeoutSeconds) {
             // The configuration is built inside the closure: it is not Sendable.
@@ -10130,7 +10155,7 @@ private enum DesktopApps {
             return try await NSWorkspace.shared.openApplication(at: url, configuration: configuration)
         }
         let pid = launched.processIdentifier
-        keepInFront(front, over: pid, launchedAt: launchedAt)
+        keepInFront(front, over: pid, launchedAt: launchedAt, standing: standing)
         let waitReady = try optionalInteger(params, "waitReadyMs") ?? defaultWaitReadyMs
         let deadline = Date().addingTimeInterval(TimeInterval(waitReady) / 1_000)
         var windows = WindowCapture.candidates(pid: pid).filter { $0.layer == 0 }.count
@@ -10155,55 +10180,95 @@ private enum DesktopApps {
     /// all, since an app that connects first (iPhone Mirroring) comes forward when
     /// it has, not at its first window. How late it comes was not measured.
     private static let comesForwardLateSeconds: TimeInterval = launchProcessTimeoutSeconds
+    /// The app the person has in front, read live as a request thread reads it
+    /// (`frontPidNow`): the workspace's value is as old as the main run loop's
+    /// last turn.
+    private static func personsFront() -> NSRunningApplication? {
+        frontPidNow().flatMap { NSRunningApplication(processIdentifier: $0) }
+    }
+
     /// Told to come up behind, an app may still bring itself to the front. What the
     /// person had goes back in front, unless they chose since (`FrontWatch`).
     /// Beside the launch, which answers without waiting for it.
     /// `launchedAt` is the system uptime the launch began at: a press since then
-    /// is the person's say over the front.
-    private static func keepInFront(_ front: NSRunningApplication?, over pid: pid_t, launchedAt: TimeInterval) {
+    /// is the person's say over the front. `standing` is what the launch began on
+    /// (`beginMovingTheFront`): once the helper moved the front itself, a newer
+    /// open began or the operator stopped, nothing is given back.
+    private static func keepInFront(_ front: NSRunningApplication?, over pid: pid_t, launchedAt: TimeInterval, standing: FrontEpoch.Standing) {
         guard let front, front.processIdentifier != pid else { return }
         DispatchQueue.global(qos: .utility).async {
             var watching = FrontWatch(original: front.processIdentifier, launched: pid)
-            _ = watchFront(&watching, of: front, launchedAt: launchedAt, for: comesForwardLateSeconds)
+            _ = watchFront(&watching, of: front, launchedAt: launchedAt, standing: standing, for: comesForwardLateSeconds)
+        }
+    }
+
+    /// An app that was already running takes the front as it takes the address of
+    /// a background open. What the person had goes back in front once, for a short
+    /// while after the open (`OpenBehindWatch`), unless they chose, or anything
+    /// took the say (`standing`) before it. Beside the open, which answers without
+    /// waiting for it. `openedAt` is the system uptime the open began at.
+    private static func keepInFrontAfterOpen(_ front: NSRunningApplication?, over pid: pid_t, openedAt: TimeInterval, standing: FrontEpoch.Standing) {
+        guard let front else { return }
+        // A background act into the opened app is refused while it is in front, so
+        // the give-back is not left to the low-priority queue of the launch watch.
+        DispatchQueue.global(qos: .userInitiated).async {
+            let watching = OpenBehindWatch(original: front.processIdentifier, opened: pid)
+            _ = watching.run(
+                now: { ProcessInfo.processInfo.systemUptime },
+                front: { frontPidNow() },
+                originalAlive: { isAlive(front) },
+                personChose: { personChose(since: openedAt) },
+                superseded: { frontWatchSuperseded(standing) },
+                giveBack: { giveBack(to: front) },
+                sleep: { Thread.sleep(forTimeInterval: $0) }
+            )
         }
     }
 
     /// The buttons going down: a press, by the HID system's table.
     private static let pressEvents: [CGEventType] = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
 
-    private static func watchFront(_ watching: inout FrontWatch, of front: NSRunningApplication, launchedAt: TimeInterval, for seconds: TimeInterval) -> Bool {
+    private static func watchFront(_ watching: inout FrontWatch, of front: NSRunningApplication, launchedAt: TimeInterval, standing: FrontEpoch.Standing, for seconds: TimeInterval) -> Bool {
         let giveUp = Date().addingTimeInterval(seconds)
         return watching.run(
             until: { Date() >= giveUp },
-            front: { NSWorkspace.shared.frontmostApplication?.processIdentifier },
-            // `isTerminated` changes as the main run loop runs, which this helper's
-            // main thread may not be doing: the process itself is asked as well.
-            originalAlive: {
-                let pid = front.processIdentifier
-                return !front.isTerminated && (kill(pid, 0) == 0 || errno == EPERM)
-            },
-            // The HID system's table counts what came through the input devices.
-            // The helper's process input (`HandRoute.process`, CGEventHandPoster)
-            // and window input (WindowEventEncoding, a private source) go by
-            // `postToPid` into one process's queue and never pass the HID system,
-            // so its ages do not count them. Its desktop input is posted at the
-            // HID tap and may count; DesktopBorrowHost stamps each such post and
-            // `personChose` takes a matching age for it. Read from the code, not
-            // measured on a person's machine.
-            personChose: {
-                FrontWatch.personChose(
-                    sinceLaunch: ProcessInfo.processInfo.systemUptime - launchedAt,
-                    reading: DesktopBorrowHost.reading(),
-                    commandHeld: FrontWatch.choosesAnApp(CGEventSource.flagsState(.hidSystemState)),
-                    sinceClick: pressEvents.map { CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: $0) }.min() ?? .infinity
-                )
-            },
-            giveBack: {
-                _ = front.activate(options: [])
-                if !front.isActive, let bundle = front.bundleIdentifier { openBundle(bundle) }
-            },
+            front: { frontPidNow() },
+            originalAlive: { isAlive(front) },
+            personChose: { personChose(since: launchedAt) },
+            superseded: { frontWatchSuperseded(standing) },
+            giveBack: { giveBack(to: front) },
             pause: { usleep(readyPollMs * 1_000) }
         )
+    }
+
+    /// `isTerminated` changes as the main run loop runs, which this helper's
+    /// main thread may not be doing: the process itself is asked as well.
+    private static func isAlive(_ app: NSRunningApplication) -> Bool {
+        let pid = app.processIdentifier
+        return !app.isTerminated && (kill(pid, 0) == 0 || errno == EPERM)
+    }
+
+    /// Whether the person chose what is in front since `launchedAt`, a system
+    /// uptime. The HID system's table counts what came through the input devices.
+    /// The helper's process input (`HandRoute.process`, CGEventHandPoster)
+    /// and window input (WindowEventEncoding, a private source) go by
+    /// `postToPid` into one process's queue and never pass the HID system,
+    /// so its ages do not count them. Its desktop input is posted at the
+    /// HID tap and may count; DesktopBorrowHost stamps each such post and
+    /// `FrontWatch.personChose` takes a matching age for it. Read from the code, not
+    /// measured on a person's machine.
+    private static func personChose(since launchedAt: TimeInterval) -> Bool {
+        FrontWatch.personChose(
+            sinceLaunch: ProcessInfo.processInfo.systemUptime - launchedAt,
+            reading: DesktopBorrowHost.reading(),
+            commandHeld: FrontWatch.choosesAnApp(CGEventSource.flagsState(.hidSystemState)),
+            sinceClick: pressEvents.map { CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: $0) }.min() ?? .infinity
+        )
+    }
+
+    private static func giveBack(to front: NSRunningApplication) {
+        _ = front.activate(options: [])
+        if !front.isActive, let bundle = front.bundleIdentifier { openBundle(bundle) }
     }
 
     static func quit(app: AppDescriptor, force: Bool) throws -> [String: Any] {
@@ -10216,6 +10281,7 @@ private enum DesktopApps {
     }
 
     static func activate(app: AppDescriptor) throws -> [String: Any] {
+        frontEpoch.advance()
         _ = app.app.activate(options: [.activateAllWindows])
         let appElement = AXUIElementCreateApplication(app.pid)
         if let windows = copyArray(appElement, kAXWindowsAttribute as String), let first = windows.first {
@@ -10246,7 +10312,8 @@ private enum DesktopApps {
         let comesUpBehind = params["background"]?.bool == true
         if let with = params["with"]?.string {
             let application = try resolveApplicationURL(with, running: running)
-            let front = comesUpBehind ? NSWorkspace.shared.frontmostApplication : nil
+            let standing = beginMovingTheFront()
+            let front = comesUpBehind ? personsFront() : nil
             let launchedAt = ProcessInfo.processInfo.systemUptime
             let wasRunning = running.contains { $0.app.bundleURL == application }
             let came = try? BlockingAsync.run(timeout: launchProcessTimeoutSeconds) {
@@ -10255,14 +10322,30 @@ private enum DesktopApps {
                 return try await NSWorkspace.shared.open([target], withApplicationAt: application, configuration: configuration)
             }
             opened = came != nil
-            if let came, !wasRunning { keepInFront(front, over: came.processIdentifier, launchedAt: launchedAt) }
+            if let came {
+                // An app that was running takes the front within moments of the
+                // address; one that was not takes as long as a launch.
+                if wasRunning {
+                    keepInFrontAfterOpen(front, over: came.processIdentifier, openedAt: launchedAt, standing: standing)
+                } else {
+                    keepInFront(front, over: came.processIdentifier, launchedAt: launchedAt, standing: standing)
+                }
+            }
         } else if comesUpBehind {
-            opened = (try? BlockingAsync.run(timeout: launchProcessTimeoutSeconds) {
+            let standing = beginMovingTheFront()
+            let front = personsFront()
+            let openedAt = ProcessInfo.processInfo.systemUptime
+            let came = try? BlockingAsync.run(timeout: launchProcessTimeoutSeconds) {
                 let configuration = NSWorkspace.OpenConfiguration()
                 configuration.activates = false
                 return try await NSWorkspace.shared.open(target, configuration: configuration)
-            }) != nil
+            }
+            opened = came != nil
+            if let came {
+                keepInFrontAfterOpen(front, over: came.processIdentifier, openedAt: openedAt, standing: standing)
+            }
         } else {
+            frontEpoch.advance()
             opened = NSWorkspace.shared.open(target)
         }
         guard opened else {
@@ -10380,6 +10463,7 @@ private enum DesktopWindows {
         }
         switch action {
         case .focus:
+            frontEpoch.advance()
             NSRunningApplication(processIdentifier: pid)?.activate(options: [])
             try perform(element, kAXRaiseAction as String)
         case .move:
@@ -10593,6 +10677,15 @@ enum OperatorGuardHost {
         defer { lock.unlock() }
         try checkInput(ledger, since: expected)
         return ledger.stopRevision
+    }
+
+    /// The stop revision a watch of the front stands on (`FrontEpoch`): the
+    /// ledger's while the operator runs, nil while it stands stopped. A stop and
+    /// a resume each move it, so a watch that began before either has lost its say.
+    static func runningRevision() -> UInt64? {
+        lock.lock()
+        defer { lock.unlock() }
+        return ledger.isStopped ? nil : ledger.stopRevision
     }
 
     private static func checkInput(_ ledger: OperatorLedger, since expected: UInt64?) throws {
