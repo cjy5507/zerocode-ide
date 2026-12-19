@@ -96,6 +96,7 @@ fn text_files() -> Value {
 }
 
 #[cfg(unix)]
+#[expect(clippy::too_many_lines, reason = "the fake window is one script, clearer unsplit")]
 fn fake_door(root: &std::path::Path, kind: &str, ok: bool) -> Client {
     use std::os::unix::fs::PermissionsExt;
     let program = root.join("zerocode-orc");
@@ -119,6 +120,14 @@ while at < len(raw):
 with open(base / 'argv.jsonl', 'a') as f: f.write(json.dumps(args) + '\n')
 verb = args[0]
 kind = config['kind']
+down = config.get('unreachable')
+# A window too loaded to answer (run-193637): the shim's own words, and the verb does not run. A read of the attempt counts once a worker has started.
+if down and verb == down['verb'] and (verb == 'check' or (base/'started').exists()):
+    spent = int((base/'unreachable').read_text()) if (base/'unreachable').exists() else 0
+    if down['times'] is None or spent < down['times']:
+        (base/'unreachable').write_text(str(spent + 1))
+        print('orchestration: could not reach the window', file=sys.stderr)
+        sys.exit(1)
 def message(event):
     body = {'ok':config['ok'],'summary':'ledger final answer','workerId':'w-2'}
     # The notice the window's ledger writes when a worker's tab closes under its work (announce_a_death).
@@ -1232,4 +1241,201 @@ fn explore_and_implicit_non_git_error_recover_with_shared_checkout() {
     let manifest_explicit = execute_with_client(explicit, client_explicit, None, None, None).unwrap();
     let results_explicit = super::super::wait_for_agent_completions(std::slice::from_ref(&manifest_explicit.agent_id), Duration::from_secs(10));
     assert_eq!(results_explicit[0].status, "failed", "{results_explicit:?}");
+}
+
+/// Rewrites the fake window's config in one rename, so a call that reads it as it changes sees the old or the new.
+#[cfg(unix)]
+fn edit_door_config(root: &std::path::Path, edit: impl FnOnce(&mut Value)) {
+    let mut config: Value = serde_json::from_str(&std::fs::read_to_string(root.join("config.json")).unwrap()).unwrap();
+    edit(&mut config);
+    let next = root.join("config.json.next");
+    std::fs::write(&next, config.to_string()).unwrap();
+    std::fs::rename(&next, root.join("config.json")).unwrap();
+}
+
+/// Makes the fake window too loaded to answer `verb` (run-193637: load average up to 138 on 12 cores): its next
+/// `times` asks of it — every ask for `None` — fail in the shim's own words and run nothing.
+#[cfg(unix)]
+fn ledger_goes_dark(root: &std::path::Path, verb: &str, times: Option<u32>) {
+    edit_door_config(root, |config| config["unreachable"] = json!({"verb":verb,"times":times}));
+}
+
+/// The fake window answers again.
+#[cfg(unix)]
+fn ledger_answers_again(root: &std::path::Path) {
+    edit_door_config(root, |config| { config.as_object_mut().unwrap().remove("unreachable"); });
+}
+
+/// Waits up to ten seconds for `condition`: the fake window is another process, so a test reads how far it got from
+/// the files it leaves.
+#[cfg(unix)]
+fn wait_until(what: &str, condition: impl Fn() -> bool) {
+    let until = Instant::now() + Duration::from_secs(10);
+    while !condition() && Instant::now() < until { std::thread::sleep(Duration::from_millis(10)); }
+    assert!(condition(), "timed out waiting for {what}");
+}
+
+/// A running manifest and the job its launch handed over, for a watch to be run on by hand.
+#[cfg(unix)]
+fn held_job(root: &std::path::Path) -> (AgentOutput, AgentJob) {
+    let mut input: AgentInput = serde_json::from_value(json!({"description":"survey fixture","prompt":"report the fixture","subagent_type":"general-purpose"})).unwrap();
+    input.registry = Some(super::super::AgentRegistry::at_root_for_tests("ledger-held-job", &root.join("store")));
+    let held = std::sync::Arc::new(Mutex::new(None));
+    let kept = std::sync::Arc::clone(&held);
+    let manifest = super::super::execute_agent_with_spawn_and_parent_model_and_hooks(input, move |job| { *kept.lock().unwrap() = Some(job); Ok(()) }, None, None, None)
+        .unwrap_or_else(|failure| panic!("{failure}"));
+    let job = held.lock().unwrap().take().expect("the launch handed its job over");
+    (manifest, job)
+}
+
+/// How many asks the fake window has refused so far.
+#[cfg(unix)]
+fn refused_asks(root: &std::path::Path) -> u32 {
+    std::fs::read_to_string(root.join("unreachable")).map_or(0, |count| count.trim().parse().unwrap())
+}
+
+/// Every ask the fake window saw, in order, as the words the ledger client sent.
+#[cfg(unix)]
+fn asks_seen(root: &std::path::Path) -> Vec<Vec<String>> {
+    std::fs::read_to_string(root.join("raw.jsonl")).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect()
+}
+
+/// run-193637 (2026-12-19, load average up to 138 on 12 cores): one failed read of the ledger ended three working
+/// workers, because the watch stopped the worker it could not read about. A read that failed is the watch's failure:
+/// it asks again, and the worker's report settles the call when it comes — with no `worker-stop` asked on the way.
+#[cfg(unix)]
+fn a_report_that_follows_refused_reads_settles_the_call(kind: &str, read: &str, times: u32) {
+    let _lock = crate::tests::env_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let root = tempfile::tempdir().unwrap();
+    let client = fake_door(root.path(), kind, true);
+    ledger_goes_dark(root.path(), read, Some(times));
+    let mut input: AgentInput = serde_json::from_value(json!({"description":"survey fixture","prompt":"report the fixture","agent":"codex","model":"exact-model","effort":"low","worktree":true})).unwrap();
+    input.launch.selected = true;
+    input.registry = Some(super::super::AgentRegistry::at_root_for_tests("ledger-dark-window", &root.path().join("store")));
+    let launch = input.launch.clone();
+    let manifest = super::super::execute_agent_with_spawn_and_parent_model_and_hooks(input,
+        move |job| spawn(&client, &launch, Some("exact-model".into()), job), None, None, None)
+        .unwrap_or_else(|failure| panic!("{failure}"));
+    let results = super::super::wait_for_agent_completions(std::slice::from_ref(&manifest.agent_id), Duration::from_secs(30));
+    assert_eq!(results.len(), 1, "{read}: {results:?}");
+    assert_eq!(results[0].status, "completed", "{read}: {results:?}");
+    assert!(results[0].result.as_deref().is_some_and(|report| report.contains("ledger final answer")), "{read}: {results:?}");
+    assert_eq!(refused_asks(root.path()), times, "{read}: the fake did not refuse the reads this test is about");
+    let asks = asks_seen(root.path());
+    assert!(asks.iter().all(|ask| ask[0] != "worker-stop"), "{read}: a failed read stopped the worker: {asks:?}");
+    assert!(!root.path().join("stopped").exists(), "{read}: the worker was stopped");
+}
+
+/// The shape of t-197341 and t-197275: `check` fails, the worker is stopped, and its report goes unread.
+#[cfg(unix)]
+#[test]
+fn a_check_that_fails_three_times_does_not_stop_the_worker_that_then_reports() {
+    a_report_that_follows_refused_reads_settles_the_call("worker_done", "check", 3);
+}
+
+/// The shape of t-197313: the read of the attempt fails, and the attempt is closed behind it with no result.
+#[cfg(unix)]
+#[test]
+fn a_dispatch_show_that_fails_once_does_not_lose_the_report_of_the_worker_that_finished() {
+    a_report_that_follows_refused_reads_settles_the_call("observed_done", "dispatch-show", 1);
+}
+
+/// A ledger that stays unreadable for the whole bound ends the watch — with the worker left running, and words that
+/// name it and say where its report is. The bound is short here; the watch keeps asking, after a longer wait, until
+/// it is spent: two refused asks, a second apart.
+#[cfg(unix)]
+#[test]
+fn a_ledger_that_stays_unreadable_past_the_bound_fails_the_call_and_leaves_the_worker_running() {
+    let _lock = crate::tests::env_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let root = tempfile::tempdir().unwrap();
+    let client = fake_door(root.path(), "running", true);
+    std::fs::write(root.path().join("started"), "yes").unwrap();
+    ledger_goes_dark(root.path(), "check", None);
+    let (manifest, job) = held_job(root.path());
+    let began = Instant::now();
+    watch_within(&client, &seat(), &job, Duration::from_millis(900));
+    let took = began.elapsed();
+    let results = super::super::wait_for_agent_completions(std::slice::from_ref(&manifest.agent_id), Duration::from_secs(10));
+    assert_eq!(results.len(), 1, "{results:?}");
+    assert_eq!(results[0].status, "failed", "{results:?}");
+    let failure = results[0].error.clone().unwrap_or_default();
+    for told in ["was left running", "ledger worker w-2", "task t-4", "dispatch dp-3", "run run-1",
+        "`zerocode-orc check`", "`zerocode-orc dispatch-show --task t-4`", "could not reach the window"] {
+        assert!(failure.contains(told), "{told:?} is missing from: {failure}");
+    }
+    assert_eq!(refused_asks(root.path()), 2, "the watch did not ask again before it gave up");
+    assert!(took >= backoff(1), "the watch gave up before its first wait was over: {took:?}");
+    let asks = asks_seen(root.path());
+    assert!(asks.iter().all(|ask| ask[0] != "worker-stop"), "giving up stopped the worker: {asks:?}");
+    assert!(!root.path().join("stopped").exists(), "giving up stopped the worker");
+}
+
+/// The bound counts reads that failed in a row. A ledger that answered in between starts the count again, so a
+/// window that fails now and then through a long run (run-193637) never adds up to it.
+#[cfg(unix)]
+#[test]
+fn reads_that_failed_before_an_answer_do_not_count_toward_the_bound_after_it() {
+    let _lock = crate::tests::env_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let root = tempfile::tempdir().unwrap();
+    let client = fake_door(root.path(), "running", true);
+    std::fs::write(root.path().join("started"), "yes").unwrap();
+    let bound = Duration::from_secs(2);
+    ledger_goes_dark(root.path(), "check", None);
+    let (manifest, job) = held_job(root.path());
+    let cancel = job.cancel_signal.clone();
+    let watching = std::thread::spawn({ let client = client.clone(); move || watch_within(&client, &seat(), &job, bound) });
+    wait_until("the first failed read", || refused_asks(root.path()) == 1);
+    ledger_answers_again(root.path());
+    wait_until("a read the window answered", || asks_seen(root.path()).iter().filter(|ask| ask[0] == "check").count() >= 2);
+    // It answers for longer than the bound, then fails again: past the bound counted from the first failure, not from the answer.
+    std::thread::sleep(bound + Duration::from_millis(500));
+    ledger_goes_dark(root.path(), "check", None);
+    wait_until("the second failed read", || refused_asks(root.path()) == 2);
+    ledger_answers_again(root.path());
+    std::thread::sleep(Duration::from_millis(300));
+    let still_watching = !watching.is_finished();
+    cancel.abort();
+    watching.join().unwrap();
+    let results = super::super::wait_for_agent_completions(std::slice::from_ref(&manifest.agent_id), Duration::from_secs(10));
+    assert!(still_watching, "the watch gave up on a ledger that had answered since its first failed read: {results:?}");
+    assert_eq!(results[0].status, "stopped", "{results:?}");
+}
+
+/// The parent's cancel signal and its time budget end the watch while the ledger is unreadable as they do while it
+/// answers: the worker is stopped, and the call settles with the parent's reason, not with the failed read.
+#[cfg(unix)]
+#[test]
+fn the_cancel_signal_and_the_time_budget_still_stop_the_worker_while_the_ledger_is_unreadable() {
+    let _lock = crate::tests::env_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    for (ended_by, status, reason) in [("cancel", "stopped", "parent cancelled the ledger worker"), ("budget", "failed", "ledger worker timed out")] {
+        let root = tempfile::tempdir().unwrap();
+        let client = fake_door(root.path(), "running", true);
+        std::fs::write(root.path().join("started"), "yes").unwrap();
+        ledger_goes_dark(root.path(), "check", None);
+        let (manifest, mut job) = held_job(root.path());
+        if ended_by == "budget" { job.time_budget = Some(Duration::from_millis(500)); }
+        let cancel = job.cancel_signal.clone();
+        let watching = std::thread::spawn({ let client = client.clone(); move || watch(&client, &seat(), &job) });
+        if ended_by == "cancel" {
+            wait_until("a failed read", || refused_asks(root.path()) >= 1);
+            cancel.abort();
+        }
+        watching.join().unwrap();
+        let results = super::super::wait_for_agent_completions(std::slice::from_ref(&manifest.agent_id), Duration::from_secs(10));
+        assert_eq!(results.len(), 1, "{ended_by}: {results:?}");
+        assert_eq!(results[0].status, status, "{ended_by}: {results:?}");
+        let failure = results[0].error.clone().unwrap_or_default();
+        assert!(failure.contains(reason), "{ended_by}: {failure}");
+        assert!(!failure.contains("left running"), "{ended_by}: {failure}");
+        assert!(root.path().join("stopped").exists(), "{ended_by}: the worker was left running");
+        assert!(refused_asks(root.path()) >= 1, "{ended_by}: the ledger was never dark for the watch");
+    }
+}
+
+/// The wait after failed reads starts above the watch's usual pause, doubles, and stops at its cap.
+#[test]
+fn the_wait_after_failed_reads_doubles_from_the_pause_up_to_its_cap() {
+    let waits: Vec<Duration> = [1, 2, 3, 4, 5, 100, u32::MAX].into_iter().map(backoff).collect();
+    assert_eq!(waits, [1_000, 2_000, 4_000, 4_000, 4_000, 4_000, 4_000].map(Duration::from_millis));
+    assert!(waits.iter().all(|wait| *wait > WATCH_PAUSE && *wait <= WATCH_BACKOFF_CAP), "{waits:?}");
 }

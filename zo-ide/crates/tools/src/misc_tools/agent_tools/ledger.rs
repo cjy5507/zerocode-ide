@@ -588,6 +588,10 @@ fn observe_dispatch(client: &Client, seat: &Seat) -> Result<Value, ToolError> {
     Ok(observation)
 }
 
+/// Ends the worker's attempt, on a decision: the parent cancelled it or ran out of time, the window said it hit its
+/// quota wall, its receipt is not what the launch pinned, or its binding could not be kept. Never because a read of
+/// the ledger failed: that is the watch's failure, and the worker goes on (t-197407). The attempt is read first, and a
+/// read that fails here ends nothing.
 fn stop(client: &Client, seat: &Seat, reason: &str) -> Result<(), ToolError> {
     if observe_dispatch(client, seat)?["open"] == false { return Ok(()); }
     client.change(&["worker-stop", "--worker", &seat.worker, "--dispatch", &seat.dispatch, "--reason", reason],
@@ -861,12 +865,51 @@ fn collect_report(
     Ok((Some(completion), latest_attempt))
 }
 
+/// How long the watch waits between two reads of the ledger that answered.
+const WATCH_PAUSE: Duration = Duration::from_millis(500);
+
+/// The longest the watch waits between two tries while the ledger does not answer. The wait doubles from
+/// [`WATCH_PAUSE`] with each failed read in a row (1 s, 2 s, 4 s), so a window that cannot answer is asked less often.
+const WATCH_BACKOFF_CAP: Duration = Duration::from_secs(4);
+
+/// How long the ledger may stay unreadable before the watch gives up on the worker's report — and leaves the worker
+/// running. Basis: in run-193637 (2026-12-19, load average up to 138 on 12 cores) three working workers were stopped
+/// for one failed read of the ledger each, and the window answered again within minutes (t-197407); ten minutes
+/// outlasts that. A window that never answers again still ends the watch, with the worker's ids in the failure.
+const LEDGER_UNREADABLE_BOUND: Duration = Duration::from_secs(600);
+
+/// The wait after the `failed`th failed read in a row.
+fn backoff(failed: u32) -> Duration {
+    WATCH_PAUSE.saturating_mul(1 << failed.min(8)).min(WATCH_BACKOFF_CAP)
+}
+
+/// What the main model reads when the ledger stayed unreadable for the whole bound: the worker was not stopped, and
+/// where its report is.
+fn left_running(seat: &Seat, last: &ToolError, unreadable_for: Duration) -> String {
+    format!(
+        "ledger worker {w} (task {t}, dispatch {d}, run {r}) was left running: the ledger could not be read for {secs} seconds, so the Agent tool stopped waiting for its report. It did not stop the worker, and the worker may have reported since. Read its report with `zerocode-orc check` or `zerocode-orc dispatch-show --task {t}`. The last read failed with: {last}",
+        w = seat.worker, t = seat.task, d = seat.dispatch, r = seat.run, secs = unreadable_for.as_secs(), last = last.to_string().trim(),
+    )
+}
+
+/// Watches the worker until it reports, dies, or the parent ends it. The worker is stopped on a decision — the parent's
+/// cancel signal or time budget, or a quota wall the window reports (in [`collect_report`]) — and never because a read
+/// of the ledger failed: that is the watch's failure, not the worker's (run-193637, t-197407). The watch asks again
+/// after a longer wait each time, and when the ledger stays unreadable for [`LEDGER_UNREADABLE_BOUND`] it gives up on
+/// the report and leaves the worker running.
 fn watch(client: &Client, seat: &Seat, job: &AgentJob) {
+    watch_within(client, seat, job, LEDGER_UNREADABLE_BOUND);
+}
+
+/// [`watch`] with the bound on an unreadable ledger given, which the tests shorten.
+fn watch_within(client: &Client, seat: &Seat, job: &AgentJob, unreadable_bound: Duration) {
     static ACTED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
     let acted_lock = ACTED.get_or_init(|| Mutex::new(HashSet::new()));
     let began = Instant::now();
     let mut next_probe = began;
     let mut heard = Heard::default();
+    // The reads that failed in a row: when the first did, and how many there were.
+    let mut unreadable: Option<(Instant, u32)> = None;
     loop {
         let ended = if job.cancel_signal.is_aborted() { Some(("stopped", "parent cancelled the ledger worker")) }
             else if job.time_budget.is_some_and(|budget| began.elapsed() >= budget) { Some(("failed", "ledger worker timed out")) } else { None };
@@ -877,16 +920,22 @@ fn watch(client: &Client, seat: &Seat, job: &AgentJob) {
         }
         match collect_report(client, seat, job, acted_lock, &mut next_probe) {
             Ok((Some(completion), _)) => { notify(job, completion); return; },
-            Err(e) => {
-                let stopped = stop(client, seat, "ledger completion watch failed");
-                fail(job, "failed", &format!("{e}; worker-stop: {stopped:?}"));
-                return;
+            Err(failure) => {
+                let (since, failed) = unreadable.get_or_insert_with(|| (Instant::now(), 0));
+                *failed += 1;
+                let unreadable_for = since.elapsed();
+                if unreadable_for >= unreadable_bound {
+                    fail(job, "failed", &left_running(seat, &failure, unreadable_for));
+                    return;
+                }
+                std::thread::sleep(backoff(*failed));
             }
             Ok((None, attempt)) => {
+                unreadable = None;
                 if let Some(attempt) = attempt.as_ref() {
                     heed_stops_from_attempt(attempt, client, seat, &job.manifest, &mut heard);
                 }
-                std::thread::sleep(Duration::from_millis(500));
+                std::thread::sleep(WATCH_PAUSE);
             }
         }
     }
