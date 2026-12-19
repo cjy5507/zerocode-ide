@@ -1288,7 +1288,12 @@ pub(crate) fn delete_browser_profile(
     id: String,
 ) -> Result<(), String> {
     from_the_main_webview(&webview)?;
-    remove_browser_profile(state.config_root(), &id)
+    let open_tabs = state
+        .browser_records()
+        .values()
+        .filter(|record| record.profile.as_deref() == Some(id.as_str()))
+        .count();
+    remove_browser_profile(state.config_root(), &id, open_tabs)
 }
 
 #[tauri::command(async)]
@@ -2034,7 +2039,7 @@ fn open_webkit_browser_pane(
     #[cfg(target_os = "windows")]
     let builder = match (store, profile.as_deref()) {
         (Some(_), Some(id)) => {
-            builder.data_directory(state.config_root().join("browser-profile-data").join(id))
+            builder.data_directory(webview2_profile_dir(state.config_root(), id))
         }
         _ => builder,
     };
@@ -2204,10 +2209,8 @@ fn open_chromium_browser_pane(
     };
     let effective_agent = reader.clone().or(site);
     // Chromium profiles must be immediate children of its user-data root.
-    let profile_cache = state
-        .config_root()
-        .join("browser-chromium")
-        .join(profile.as_deref().unwrap_or("Default"));
+    let profile_cache =
+        chromium_profile_dir(state.config_root(), profile.as_deref().unwrap_or("Default"));
     std::fs::create_dir_all(&profile_cache)
         .map_err(|error| format!("Chromium 프로필을 만들 수 없습니다: {error}"))?;
     let scripts = chromium_guest_scripts();

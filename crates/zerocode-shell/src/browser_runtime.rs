@@ -426,10 +426,27 @@ pub(super) fn browser_profile_views(config_root: &Path) -> Vec<BrowserProfileVie
         .collect()
 }
 
-/// 프로필 하나를 잊는다 — 목록에서 지우고, 스테이징 파일을 지우고, 그것이
-/// 기본이었으면 기본도 놓는다. 엔진이 그 id 아래 둔 쿠키는 고아로 남지만
-/// 아무 프로필도 그 id를 더는 가리키지 않으므로 닿을 수 없다.
-pub(super) fn remove_browser_profile(config_root: &Path, id: &str) -> Result<(), String> {
+/// CEF's jar for a profile (macOS): an immediate child of the user-data root
+/// `chromium_browser` starts on, named by the profile's id or `Default`.
+pub(super) fn chromium_profile_dir(config_root: &Path, name: &str) -> PathBuf {
+    config_root.join("browser-chromium").join(name)
+}
+
+/// WebView2's user-data directory for a profile (Windows).
+pub(super) fn webview2_profile_dir(config_root: &Path, id: &str) -> PathBuf {
+    config_root.join("browser-profile-data").join(id)
+}
+
+/// 프로필 하나를 잊는다 — 엔진이 그 id 아래 둔 쿠키 단지를 지우고, 목록에서
+/// 지우고, 스테이징 파일을 지우고, 그것이 기본이었으면 기본도 놓는다. 그
+/// 프로필로 열린 탭이 있으면 엔진이 아직 단지를 쥐고 있으므로 거절한다. 단지를
+/// 다 지우지 못하면 프로필을 남겨 다시 지울 수 있게 한다 — 목록에서 먼저
+/// 지우면 단지가 아무도 가리키지 않는 고아로 남는다.
+pub(super) fn remove_browser_profile(
+    config_root: &Path,
+    id: &str,
+    open_tabs: usize,
+) -> Result<(), String> {
     if browser_profile_store(id).is_none() {
         return Err("프로필 id가 아닙니다".to_string());
     }
@@ -438,6 +455,21 @@ pub(super) fn remove_browser_profile(config_root: &Path, id: &str) -> Result<(),
     held.retain(|profile| profile.id != id);
     if held.len() == before {
         return Err("그 프로필이 없습니다".to_string());
+    }
+    if open_tabs > 0 {
+        return Err(format!(
+            "이 프로필로 열린 브라우저 탭 {open_tabs}개를 닫은 뒤 지워 주세요"
+        ));
+    }
+    for store in [
+        chromium_profile_dir(config_root, id),
+        webview2_profile_dir(config_root, id),
+    ] {
+        match std::fs::remove_dir_all(&store) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("쿠키 단지를 지우지 못했습니다: {error}")),
+        }
     }
     save_browser_profiles(config_root, &held)?;
     let _ = std::fs::remove_file(browser_cookie_import::staging_file(config_root, id));
