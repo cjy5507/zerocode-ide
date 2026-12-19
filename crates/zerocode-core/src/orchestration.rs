@@ -1929,7 +1929,9 @@ pub struct Message {
     ///
     /// `default` and the skip keep every message written before this field
     /// existed byte-identical on disk, and `None` simply means "nobody knows",
-    /// which reads as "not mine" everywhere it is asked.
+    /// which reads as "not mine" everywhere it is asked. It also stands for a
+    /// letter no seat wrote: the end of a build line job that its pane bound
+    /// and the line told, which only wears the pane's address (t-197275).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author_seat: Option<String>,
     /// The run whose chair the pane that signed this letter sat in when it
@@ -2023,6 +2025,13 @@ impl Message {
     /// the note does not come back to be answered again; nor is a line the
     /// ledger writes with the seat's name on it (`question-close` signs the
     /// closer's seat).
+    ///
+    /// And the end of a build line job the seat bound (t-197275): the line told
+    /// it, in the seat's environment, and the seat wrote nothing — it is filed
+    /// with no `author_seat` (`line_notify`), so nothing here holds it back. A
+    /// coordinator that put a job in with `--notify run:<its run>` was never
+    /// pointed at the job's end, and `check` never handed it over, though
+    /// `run:<id>` is the one address the exception above cannot reach.
     fn held_back_from(&self, seat: &str, address: &str) -> bool {
         self.author_seat.as_deref() == Some(seat)
             && self.to == address
@@ -22976,12 +22985,17 @@ fn carried_into(
 /// is filed in (t-98182 r3, review t-99153 P3-2), as a letter to that run's
 /// `run:` address does (L1): the sending run's task names nothing there. The
 /// copy is a courtesy, so what is not that run's is left off, not refused.
+///
+/// `by_the_line`: the letter is the end of a build line job the pane bound,
+/// told by the line's waiter in the pane's environment (t-197275). It is filed
+/// with no seat to its name, since the pane did not write it.
 fn send_in_run(
     ledger: &mut Ledger,
     (team, pane): (&Team, &str),
     seat: &str,
     run_id: &str,
     draft: Draft,
+    by_the_line: bool,
     now_ms: i64,
 ) -> Result<Decided, String> {
     /* A room letter for a worker goes to its coordinator instead, and only
@@ -23019,7 +23033,11 @@ fn send_in_run(
             let copy = held_in(ledger, &there, copy);
             (there, copy)
         });
-    let id = ledger.post_acting(run_id, draft, seat, run_id, now_ms)?;
+    let id = if by_the_line {
+        ledger.post_for_the_line(run_id, draft, now_ms)?
+    } else {
+        ledger.post_acting(run_id, draft, seat, run_id, now_ms)?
+    };
     let mut answer = serde_json::json!({ "messageId": id });
     if let Some((there, copy)) = copy {
         let held = ledger
@@ -27061,7 +27079,16 @@ fn plan_inner(
                 let id = ledger.post_acting(&there, filed, &seat, &run_id, now_ms)?;
                 said(serde_json::json!({ "messageId": id, "runId": there }))
             } else {
-                send_in_run(ledger, (&*team, pane), &seat, &run_id, draft, now_ms)?
+                let by_the_line = line_notify::tells_a_bound_end(ledger, &words, &run_id, &draft);
+                send_in_run(
+                    ledger,
+                    (&*team, pane),
+                    &seat,
+                    &run_id,
+                    draft,
+                    by_the_line,
+                    now_ms,
+                )?
             }
         }
 

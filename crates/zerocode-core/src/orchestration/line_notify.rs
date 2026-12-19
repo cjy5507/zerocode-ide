@@ -25,10 +25,21 @@
 //! nothing of whose it is. A window too old to know the verb, a `zo` too old
 //! to ask it, an answer the retention sweep has taken, a binding filed after
 //! the job went in: the end is not told, and its record keeps that it was not.
+//!
+//! The end the line tells itself is the line's word and not the pane's own
+//! (t-197275). The waiter signs it with the pane's seat, so a coordinator that
+//! bound its end to its own run wrote, as far as `check` could tell, a letter
+//! to itself — and a seat is not handed back its own words at `run:<id>`. On
+//! 2026-12-19 four ends of run-193637 stood in its inbox for up to two hours,
+//! never pointed at the chair's pane and never in its `check`, until a window
+//! restart gave the chair another seat. A `send` that tells a bound end
+//! (`tells_a_bound_end`) is therefore filed with no seat to its name
+//! (`Ledger::post_for_the_line`); who it is from, and its words, are as the
+//! line wrote them.
 
 use super::{
-    Ledger, RETRY_REQUEST, RUN_ADDRESS_PREFIX, ServedAnswer, Team, WORKER_ADDRESS_PREFIX, Words,
-    bound, sender,
+    Draft, Ledger, MessageKind, RETRY_REQUEST, RUN_ADDRESS_PREFIX, ServedAnswer, Team,
+    WORKER_ADDRESS_PREFIX, Words, bound, sender,
 };
 
 /// The verb, named once: the table, the plan, the window's boundary and `zo`.
@@ -141,27 +152,85 @@ impl Ledger {
     /// does not hold, or holds with no project, has none.
     #[must_use]
     pub fn line_end_bound(&self, job: &str, to: &str, run: &str, put_ms: i64) -> bool {
-        let Some(project) = self.run(run).and_then(|held| held.project.as_ref()) else {
-            return false;
-        };
+        self.line_end_bindings(job, to, run)
+            .any(|filed| filed.is_some_and(|filed| filed <= put_ms))
+    }
+
+    /// When each answer of `line-notify` that binds build line job `job`'s end
+    /// at `to` in `run` was filed — `None` for one with no filing time: an
+    /// answer under the job's own name for that job, that address and that
+    /// run, by a pane of the project `run` is written down as now. A run this
+    /// ledger does not hold, or holds with no project, has none.
+    fn line_end_bindings<'a>(
+        &'a self,
+        job: &'a str,
+        to: &'a str,
+        run: &'a str,
+    ) -> impl Iterator<Item = Option<i64>> + 'a {
+        let project = self.run(run).and_then(|held| held.project.as_ref());
         let name = crate::line::bound_as(job);
         self.served
             .iter()
-            .filter(|held| {
-                held.request == name
-                    && held.verb.as_deref() == Some(VERB)
-                    && !held.is_tombstone()
-                    && held.filed_ms.is_some_and(|filed| filed <= put_ms)
+            .filter(move |held| {
+                held.request == name && held.verb.as_deref() == Some(VERB) && !held.is_tombstone()
             })
             .filter_map(|held| match &held.answer {
-                ServedAnswer::Inline(said) => serde_json::from_str::<Bound>(said).ok(),
+                ServedAnswer::Inline(said) => serde_json::from_str::<Bound>(said)
+                    .ok()
+                    .map(|binding| (held.filed_ms, binding)),
                 ServedAnswer::Check(_) => None,
             })
-            .any(|binding| {
-                binding.job == job
-                    && binding.to == to
-                    && binding.run == run
-                    && binding.project == project.root
+            .filter(move |(_, binding)| {
+                project.is_some_and(|project| {
+                    binding.job == job
+                        && binding.to == to
+                        && binding.run == run
+                        && binding.project == project.root
+                })
             })
+            .map(|(filed, _)| filed)
     }
+
+    /// File `draft`, a build line job's end the line tells for the pane that
+    /// bound it, in `run_id` with no seat to its name: the line wrote it, and
+    /// the pane did not, so [`Message::held_back_from`] never holds it back
+    /// from the pane as that seat's own words (t-197275). Signed with the
+    /// pane's seat, a coordinator's letter to `run:<its run>` is never news to
+    /// it.
+    pub(super) fn post_for_the_line(
+        &mut self,
+        run_id: &str,
+        draft: Draft,
+        now_ms: i64,
+    ) -> Result<String, String> {
+        self.post_signed(run_id, draft, None, Some(run_id), now_ms)
+    }
+}
+
+/// Whether the `send` of `draft` in `run_id` tells the end of a build line job
+/// its pane bound to the address `draft` goes to (t-197275): a status that
+/// opens no thread, under the end's own name as its retry name and as its
+/// subject — how `zo line` tells it ([`crate::line::told_as`]) — and a binding
+/// that stands for that job at that address, in that run, by a pane of the
+/// run's project. The name alone makes no end: a pane's own letter that wears
+/// it, for a job nobody bound, is still its own.
+pub(super) fn tells_a_bound_end(
+    ledger: &Ledger,
+    words: &Words,
+    run_id: &str,
+    draft: &Draft,
+) -> bool {
+    let Some(name) = words.value(RETRY_REQUEST) else {
+        return false;
+    };
+    let Some(job) = crate::line::told_job(name) else {
+        return false;
+    };
+    draft.kind == MessageKind::Status
+        && draft.thread.is_none()
+        && draft.subject.as_str() == name
+        && ledger
+            .line_end_bindings(job, &draft.to, run_id)
+            .next()
+            .is_some()
 }

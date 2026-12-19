@@ -136,6 +136,13 @@ pub fn told_as(id: &str) -> String {
     format!("zo-line-{id}")
 }
 
+/// The job whose end `name` is told under ([`told_as`] read back): none for a
+/// name that is not one job's end, whatever else it looks like.
+#[must_use]
+pub fn told_job(name: &str) -> Option<&str> {
+    name.strip_prefix("zo-line-").filter(|id| is_job_id(id))
+}
+
 /// The name job `id`'s end is bound to the pane that puts the job in under
 /// (t-131644, F1 of the review t-131831): `zo line add` asks the ledger's
 /// `line-notify` with it as its retry name, and the ledger finds the answer it
@@ -676,6 +683,23 @@ pub fn places(jobs: &[Job], last_end: &dyn Fn(&str) -> i64, turn: u64) -> HashMa
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The name an end is told under reads back as the job it is the end of,
+    /// and nothing else reads as one: not the name the end is bound under, not
+    /// a name with no job id after it.
+    #[test]
+    fn the_name_an_end_is_told_under_reads_back_as_its_job_and_nothing_else_does() {
+        let id = new_id(1_797_653_821_913, 0x199a);
+        assert_eq!(told_job(&told_as(&id)), Some(id.as_str()));
+        for other in [
+            bound_as(&id),
+            "zo-line-".to_string(),
+            "zo-line-x-1".to_string(),
+            id,
+        ] {
+            assert_eq!(told_job(&other), None, "{other}");
+        }
+    }
 
     /// A record v1.1.168 wrote has no `notify_run` and reads as one with none,
     /// and one with none is written without it, as before (t-119309). A record
