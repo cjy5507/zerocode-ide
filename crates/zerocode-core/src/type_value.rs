@@ -567,6 +567,22 @@ pub const CLAUDE_HEADLESS: &[&str] = &[
     "--strict-mcp-config",
 ];
 
+/// The one environment variable every headless Claude one-shot of this
+/// window runs with: Claude Code's own switch for the traffic it does not
+/// need to answer a question — its autoupdater, bug command, error reporting
+/// and telemetry. A one-shot answers one question and exits, so none of that
+/// is wanted, and it was most of the time the CLI spent outside the model's
+/// own: measured 2026-12-19 on the Claude login (Claude Code 2.1.353), four
+/// runs each of the value writer's argv from an empty directory, the time
+/// from asking to answering minus the CLI's own `duration_api_ms` was 1,148 to
+/// 1,544 ms without it and 118 to 330 ms with it, every run answered.
+///
+/// The login renewal ([`crate::login_renewal`]) starts with
+/// [`CLAUDE_HEADLESS`]'s words but not with this: a run that exists to start
+/// the CLI far enough for it to renew its own sign-in is left as the CLI
+/// starts by itself. Codex has no such variable and its runs are unchanged.
+pub const CLAUDE_HEADLESS_ENV: (&str, &str) = ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1");
+
 /// Codex once, headless, with every door a pane's session would open shut: no
 /// session recorded (`--ephemeral`), the person's `config.toml` and rules not
 /// read (so no hook, MCP server or pinned provider of theirs rides along — the

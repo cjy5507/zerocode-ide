@@ -728,11 +728,21 @@ pub(crate) enum OnceFailure {
 /// write behind an ordinary button press. Every name comes back with its
 /// value, an empty value meaning "take it out of the child's environment".
 ///
+/// It is also the environment every headless Claude one-shot of this window
+/// runs with — the value writer's login road, the source-control text
+/// actions, the explanation pages and the bots' drafts — so the one variable
+/// those runs share ([`zerocode_core::type_value::CLAUDE_HEADLESS_ENV`]) is
+/// added here, once. The login renewal builds an environment of its own and
+/// does not take it.
+///
 /// # Errors
 /// The selected account's store could not be prepared.
 pub(crate) fn claude_reading_env(config_root: &Path) -> Result<Vec<(String, String)>, String> {
     accounts::prepare_selected_store(config_root)?;
-    Ok(accounts::reading_env_for(config_root, "claude"))
+    let mut env = accounts::reading_env_for(config_root, "claude");
+    let (name, value) = zerocode_core::type_value::CLAUDE_HEADLESS_ENV;
+    env.push((name.to_string(), value.to_string()));
+    Ok(env)
 }
 
 /// Run an agent's CLI once, headless — `program` with `argv`, under `env`
