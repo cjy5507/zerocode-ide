@@ -1109,10 +1109,16 @@ fn operation_and_all_targets_share_exactly_one_wire_request() {
               "selector": "#destination", "centerX": 120.0, "centerY": 40.0 },
             { "mark": 2, "role": "button", "tag": "button", "label": "Search",
               "selector": "#search", "centerX": 300.0, "centerY": 40.0 },
+            { "mark": 3, "role": "textbox", "tag": "input", "label": "Date",
+              "selector": "#date", "centerX": 210.0, "centerY": 40.0 },
         ],
         (snapshot::EPOCH_KEY): "doc-1",
-        (snapshot::FIELDS_KEY): [{ "mark": 1, "kind": "text", "secret": false,
-            "label": "Destination", "placeholder": "City", "near": "", "value": "London" }],
+        (snapshot::FIELDS_KEY): [
+            { "mark": 1, "kind": "text", "secret": false,
+              "label": "Destination", "placeholder": "City", "near": "", "value": "London" },
+            { "mark": 3, "kind": "text", "secret": false,
+              "label": "Date", "placeholder": "", "near": "", "value": "" },
+        ],
         "containers": [{ "label": "Results", "role": "list", "count": 3, "selector": "#results" }],
         "images": [{ "alt": "London Eye", "width": 200, "height": 120, "selector": "#hero" }],
         "rows": [{ "text": "London — 3 flights", "selector": "#row-1" }],
@@ -1132,13 +1138,13 @@ fn operation_and_all_targets_share_exactly_one_wire_request() {
             .collect();
         json!({ "type": "choice", "choice": choice, "probabilities": probabilities, "confidence": 0.9 })
     };
-    let mut action_options = vec!["mark:1", "mark:2", "type_text", "give_up", "done"];
+    let mut action_options = vec!["mark:1", "mark:2", "mark:3", "type_text", "give_up", "done"];
     action_options.extend(Navigation::PAGE.into_iter().map(Navigation::word));
     let body = json!({
         "model": ANSWERING_VERSION,
         "answers": {
             "action": head("mark:2", &action_options),
-            "type_target": head("mark:1", &["mark:1"]),
+            "type_target": head("mark:1", &["mark:1", "mark:3"]),
             "container": head("container:1", &["container:1", "none"]),
             "image": head("none", &["image:1", "none"]),
             "row": head("row:1", &["row:1", "none"]),
@@ -1206,7 +1212,7 @@ fn operation_and_all_targets_share_exactly_one_wire_request() {
             "walled"
         ]
     );
-    for identity in ["#results", "#hero", "#row-1", "#destination"] {
+    for identity in ["#results", "#hero", "#row-1", "#destination", "#date"] {
         assert!(
             !asked[0].contains(identity),
             "{identity} is the page's, not the question's"

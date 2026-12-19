@@ -1843,10 +1843,13 @@ fn a_field_takes_one_entry_a_walk() {
         panic!("two questions: {:?}", judge.questions);
     };
     assert!(
-        first.get("type_target").is_some(),
+        first.get("type_target").is_none(),
+        "one field is typed into without a head asking which"
+    );
+    assert!(
+        first["action"]["criteria"].get("type_text").is_some(),
         "the first look may type"
     );
-    assert!(first["action"]["criteria"].get("type_text").is_some());
     assert!(
         second["action"]["criteria"]["mark:1"]
             .as_str()
@@ -1925,8 +1928,11 @@ fn a_subscription_login_never_rides_a_value_request() {
 
     let (questions, heard, verbs, walked) = walk(true);
     assert!(
-        questions[0].get("type_target").is_some(),
-        "the entry is offered"
+        questions[0].get("type_target").is_none()
+            && questions[0]["action"]["criteria"]
+                .get("type_text")
+                .is_some(),
+        "the entry is offered: one field, so no head asks which"
     );
     // One value, one request; the road's warm-up before it carries no key;
     // no request carries the subscription login.

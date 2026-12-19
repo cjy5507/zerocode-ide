@@ -1240,6 +1240,101 @@ fn the_answer_speaks_screen_points_and_the_legend_one_line_per_mark() {
     );
 }
 
+/// A browser window's controls are told from its page's by where the web
+/// area is (t-197072): a control whose centre lies inside the area is the
+/// page's, one outside it — a window button, a tab, the toolbar, the address
+/// field — is the browser's. The answer says so with `inPage`, only where it
+/// is true, and nothing else about a mark moves: the number, the element, the
+/// pin. A window with no web area answers exactly what it answered before.
+#[test]
+fn a_marks_item_says_it_is_the_pages_only_inside_a_web_area() {
+    let window = Rect::new(0.0, 0.0, 1000.0, 700.0);
+    let faces = [
+        named(face(1, "AXButton", (12.0, 14.0, 14.0, 14.0)), "Close"),
+        named(face(2, "AXRadioButton", (90.0, 6.0, 200.0, 34.0)), "Shop"),
+        named(
+            face(3, "AXTextField", (136.0, 46.0, 700.0, 36.0)),
+            "Address",
+        ),
+        named(face(4, "AXWebArea", (0.0, 96.0, 1000.0, 604.0)), "Shop"),
+        within(
+            named(face(5, "AXLink", (20.0, 104.0, 100.0, 32.0)), "Home"),
+            "Shop",
+        ),
+        within(
+            named(face(6, "AXButton", (900.0, 102.0, 64.0, 36.0)), "Search"),
+            "Shop",
+        ),
+    ];
+    let input = |faces: &[ElementFace]| {
+        plan(&MarkInput {
+            faces,
+            window,
+            frame: ShotFrame::UNIT,
+            picture: (1000, 700),
+            occluders: Vec::new(),
+        })
+    };
+    let marked = input(&faces);
+    let in_page: Vec<(usize, bool)> = marked
+        .marks
+        .iter()
+        .map(|mark| (mark.element_index, mark.in_page))
+        .collect();
+    assert_eq!(
+        in_page,
+        [(1, false), (2, false), (3, false), (5, true), (6, true)],
+        "the area is never marked, and each control is told by where it is"
+    );
+    let owner = MarkedWindow {
+        look_id: "L1".into(),
+        app: "Google Chrome".into(),
+        pid: 4242,
+        window_id: 91,
+    };
+    let items = answer(&marked, &owner)[ITEMS_KEY]
+        .as_array()
+        .unwrap()
+        .clone();
+    let yes = json!(true);
+    for item in &items {
+        let page = item["elementIndex"].as_u64().unwrap() >= 5;
+        assert_eq!(item.get(IN_PAGE_KEY), page.then_some(&yes), "{item}");
+    }
+
+    // The same controls with no web area in the look: nothing is the page's,
+    // no item carries the key, and every number, centre and pin is the one
+    // it was with the area there.
+    let without: Vec<ElementFace> = faces
+        .iter()
+        .filter(|face| face.role != "AXWebArea")
+        .cloned()
+        .collect();
+    let bare = input(&without);
+    assert!(bare.marks.iter().all(|mark| !mark.in_page));
+    let bare_items = answer(&bare, &owner)[ITEMS_KEY].as_array().unwrap().clone();
+    assert!(
+        bare_items
+            .iter()
+            .all(|item| item.get(IN_PAGE_KEY).is_none())
+    );
+    let strip = |mut item: Value| {
+        item.as_object_mut().unwrap().remove(IN_PAGE_KEY);
+        item
+    };
+    assert_eq!(items.into_iter().map(strip).collect::<Vec<_>>(), bare_items);
+    for (with, without) in marked.marks.iter().zip(&bare.marks) {
+        assert_eq!(
+            with.pin(MARK_PIN_TOLERANCE_POINTS),
+            without.pin(MARK_PIN_TOLERANCE_POINTS)
+        );
+        assert_eq!(
+            (with.mark, with.element_index),
+            (without.mark, without.element_index)
+        );
+    }
+}
+
 /// Two looks read as the same legend when every item says the same line, in
 /// the same order: a centre that moved less than the line rounds is the same
 /// legend; words, a number, a centre, an order or a count that changed is not

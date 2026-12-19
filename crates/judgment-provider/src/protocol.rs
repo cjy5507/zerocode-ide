@@ -1,7 +1,8 @@
 use serde_json::{Value, json};
 
 use crate::{
-    MAX_ATTACHMENTS, MAX_RESPONSE_BYTES, Protocol, Provider, ProviderKind, Refusal, valid_model,
+    MAX_ATTACHMENTS, MAX_RESPONSE_BYTES, MIN_CHOICE_OPTIONS, Protocol, Provider, ProviderKind,
+    Refusal, valid_model,
 };
 
 pub struct Prepared {
@@ -121,7 +122,7 @@ fn labels(question: &Value) -> Result<Vec<String>, Refusal> {
                 .get("criteria")
                 .and_then(Value::as_object)
                 .ok_or(Refusal::Request)?;
-            if !(2..=255).contains(&criteria.len()) {
+            if !(MIN_CHOICE_OPTIONS..=255).contains(&criteria.len()) {
                 return Err(Refusal::Request);
             }
             Ok(criteria.keys().cloned().collect())

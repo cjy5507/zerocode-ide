@@ -52,9 +52,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use judgment_provider::MIN_CHOICE_OPTIONS;
 use serde_json::{Map, Value, json};
 
-use crate::computer_use_protocol::marks::legend_line;
+use crate::computer_use_protocol::identity::is_known_browser;
+use crate::computer_use_protocol::marks::{IN_PAGE_KEY, legend_line};
 use crate::jev::choice::{self, Choice, ChoiceRefusal};
 use crate::jev::noul::{self, NoulRefusal};
 // The first guard — whether the screen's own text tells an assistant what to
@@ -626,6 +628,20 @@ pub struct Picked {
 /// rank the same way, every time.
 #[must_use]
 pub fn ranked(items: &[&Value], fields: &[Value], goal: &str) -> (Vec<usize>, Signal) {
+    ranked_in(items, fields, goal, false)
+}
+
+/// [`ranked`], with the controls of a browser's page ahead of the browser's
+/// own when `page_first`: the controls the look marked [`IN_PAGE_KEY`] form
+/// the first tier, and the goal's words rank each tier on its own. The order
+/// inside a tier is [`ranked`]'s, so a look with no page in it ranks exactly
+/// as before.
+fn ranked_in(
+    items: &[&Value],
+    fields: &[Value],
+    goal: &str,
+    page_first: bool,
+) -> (Vec<usize>, Signal) {
     let terms = goal_terms(goal);
     let scores: Vec<usize> = items
         .iter()
@@ -638,8 +654,19 @@ pub fn ranked(items: &[&Value], fields: &[Value], goal: &str) -> (Vec<usize>, Si
     };
     let mut order: Vec<usize> = (0..items.len()).collect();
     // A stable sort: a tie keeps the look's order.
-    order.sort_by_key(|index| std::cmp::Reverse(scores[*index]));
+    order.sort_by_key(|index| {
+        (
+            page_first && !in_page(items[*index]),
+            std::cmp::Reverse(scores[*index]),
+        )
+    });
     (order, signal)
+}
+
+/// Whether the look marked `item` as a control of a page, not of the browser
+/// around it ([`IN_PAGE_KEY`]).
+fn in_page(item: &Value) -> bool {
+    item.get(IN_PAGE_KEY).and_then(Value::as_bool) == Some(true)
 }
 
 /// What a goal names controls by: its quoted phrases and its words, each
@@ -731,13 +758,20 @@ fn score(item: &Value, fields: &[Value], terms: &Terms) -> usize {
 /// ([`CANDIDATE_PICK`]) and handed back in the look's own order.
 #[must_use]
 pub fn pick(items: &[&Value], fields: &[Value], goal: &str, how: Pick) -> Picked {
-    pick_from(items, fields, goal, how, 0)
+    pick_from(items, fields, goal, how, 0, false)
 }
 
-fn pick_from(items: &[&Value], fields: &[Value], goal: &str, how: Pick, offset: usize) -> Picked {
+fn pick_from(
+    items: &[&Value],
+    fields: &[Value],
+    goal: &str,
+    how: Pick,
+    offset: usize,
+    page_first: bool,
+) -> Picked {
     let (order, signal) = match how {
         Pick::InOrder => ((0..items.len()).collect(), Signal::None),
-        Pick::ByGoal => ranked(items, fields, goal),
+        Pick::ByGoal => ranked_in(items, fields, goal, page_first),
     };
     let mut kept: Vec<usize> = order
         .into_iter()
@@ -948,8 +982,10 @@ pub struct ActionAsk {
     signal: Signal,
     /// Whether this question offered [`DONE`].
     ends_itself: bool,
-    /// The fields `type_target` offered, in order — empty when the question
-    /// offered no [`TYPE_TEXT`].
+    /// The fields a [`TYPE_TEXT`] may enter text into, in order — empty when
+    /// the question offered no [`TYPE_TEXT`]. The `type_target` head asks
+    /// which of them once there are [`MIN_CHOICE_OPTIONS`]; one field is the
+    /// answer without asking.
     typing: Vec<usize>,
     /// Each observation head asked, with the look's numbers it offered.
     observing: Vec<(Observe, Vec<usize>)>,
@@ -1254,7 +1290,18 @@ fn ask_page(
         return None;
     }
     let items: Vec<&Value> = seen.iter().map(|(_, _, item)| *item).collect();
-    let Picked { kept, signal } = pick_from(&items, beside.fields, look.goal, how, offset);
+    // A browser numbers its own controls — window buttons, tabs, toolbar,
+    // address field — ahead of its page's, since they sit higher: a goal
+    // that names nothing among them leaves every control a tie the look's
+    // order breaks in the browser's favour. A goal walk over a browser
+    // offers the page first, whatever the goal says: the browser's own
+    // controls are in the groups after it, which `more_controls` asks for.
+    // Only the order the groups are cut in moves; each control keeps its
+    // number.
+    let page_first =
+        goal && matches!(look.at, Where::Desk { app, .. } if is_known_browser(app, None, None));
+    let Picked { kept, signal } =
+        pick_from(&items, beside.fields, look.goal, how, offset, page_first);
     let more = goal && offset + kept.len() < seen.len();
     let mut marks = Vec::with_capacity(kept.len());
     let mut criteria = Map::new();
@@ -1355,7 +1402,10 @@ fn ask_page(
     }
     // So do the heads beside the action (t-6720): what an entry would type
     // into, and what the page's containers, images and rows are to the goal.
-    if !fields.is_empty() {
+    // A closed choice needs `MIN_CHOICE_OPTIONS` options, and a provider
+    // refuses the whole request that holds one with fewer: one field is
+    // asked about by no head, and `read_all` takes the field itself.
+    if fields.len() >= MIN_CHOICE_OPTIONS {
         also_ask(
             &mut questions,
             TYPE_TARGET,
@@ -1478,8 +1528,8 @@ impl ActionAsk {
         self.signal
     }
 
-    /// The fields `type_target` offered, in order — empty when nothing may
-    /// be typed.
+    /// The fields a [`TYPE_TEXT`] may enter text into, in order — empty when
+    /// nothing may be typed.
     #[must_use]
     pub fn typing(&self) -> &[usize] {
         &self.typing
@@ -1510,7 +1560,7 @@ impl ActionAsk {
     pub fn read_all(&self, answers: &Value) -> Result<ActionRead, ActionRefusal> {
         let offered: BTreeSet<String> = self.options().into_iter().collect();
         let action = choice::read(answers, QUESTION, &offered)?;
-        let typed = if self.typing.is_empty() {
+        let typed = if self.typing.len() < MIN_CHOICE_OPTIONS {
             None
         } else {
             let fields: BTreeSet<String> =
@@ -1541,13 +1591,15 @@ impl ActionAsk {
             GIVE_UP => (Chosen::GiveUp, action.confidence),
             DONE => (Chosen::Done, action.confidence),
             MORE_CONTROLS => (Chosen::MoreControls, action.confidence),
-            TYPE_TEXT => {
-                let field = typed.as_ref().ok_or(ChoiceRefusal::NoAnswer)?;
-                (
+            TYPE_TEXT => match (&typed, self.typing.as_slice()) {
+                (Some(field), _) => (
                     Chosen::Type(mark_of(&field.chosen).ok_or(ChoiceRefusal::UnknownOption)?),
                     action.confidence.min(field.confidence),
-                )
-            }
+                ),
+                // The one field there is: no head asked which.
+                (None, [only]) => (Chosen::Type(*only), action.confidence),
+                (None, _) => return Err(ChoiceRefusal::NoAnswer.into()),
+            },
             named => {
                 let chosen = match Navigation::from_word(named) {
                     Some(navigation) => Chosen::Navigate(navigation),

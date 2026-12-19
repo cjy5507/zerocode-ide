@@ -2260,6 +2260,8 @@ fn cleared_past(report: &Value, was: usize) -> bool {
 }
 
 pub mod branch;
+#[cfg(test)]
+mod chrome_tests;
 pub mod desk;
 #[cfg(test)]
 pub(crate) mod guard_fixtures;

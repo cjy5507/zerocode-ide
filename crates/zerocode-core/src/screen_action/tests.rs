@@ -450,10 +450,11 @@ fn answered_heads(asked: &ActionAsk, chosen: &[(&str, &str)]) -> Value {
 
 /// Only a field the look read, of a kind a keyboard types and not a secret,
 /// is somewhere a walk may type (t-6720): the operation is offered beside
-/// the presses, the field is asked in its own head, and an answer naming a
-/// button, a secret, a field the look never read, a selector or a command is
-/// refused whole. A walk that cannot type, and a stopped walk, ask exactly
-/// what they asked before.
+/// the presses, the fields are asked in their own head, and an answer naming
+/// a button, a secret, a field the look never read, a selector or a command
+/// is refused whole. A walk that cannot type, and a stopped walk, ask exactly
+/// what they asked before. The look holds two plain fields because a head
+/// of one option is not asked at all (`one_field_is_typed_into_without_asking_which`).
 #[test]
 fn type_text_is_a_closed_observed_operation_with_a_compatible_target() {
     let items = [
@@ -465,10 +466,11 @@ fn type_text_is_a_closed_observed_operation_with_a_compatible_target() {
                 "selector": "#cabin", "centerX": 10.0, "centerY": 10.0 }),
         textbox(6, "PIN"),
         textbox(7, "Code"),
+        textbox(8, "Notes"),
     ];
     // Mark 4 is a textbox the look never read as a field; 6 is a text field
     // the page calls secret (a current password in a text box); 7 is one
-    // whose entry says nothing of secrecy at all.
+    // whose entry says nothing of secrecy at all; 8 is a second plain one.
     let mut unsaid = field(7, "text", false);
     unsaid
         .as_object_mut()
@@ -480,6 +482,7 @@ fn type_text_is_a_closed_observed_operation_with_a_compatible_target() {
         field(5, "select", false),
         field(6, "text", true),
         unsaid,
+        field(8, "text", false),
     ];
     let typing = Beside {
         types: true,
@@ -491,17 +494,17 @@ fn type_text_is_a_closed_observed_operation_with_a_compatible_target() {
     assert_eq!(
         asked.options(),
         [
-            "mark:1", "mark:2", "mark:3", "mark:4", "mark:5", "mark:6", "mark:7", TYPE_TEXT,
-            GIVE_UP, DONE
+            "mark:1", "mark:2", "mark:3", "mark:4", "mark:5", "mark:6", "mark:7", "mark:8",
+            TYPE_TEXT, GIVE_UP, DONE
         ]
     );
-    assert_eq!(asked.typing(), [2], "only the read, plain text field");
+    assert_eq!(asked.typing(), [2, 8], "only the read, plain text fields");
     let targets: Vec<&String> = asked.questions["type_target"]["criteria"]
         .as_object()
         .expect("the field is asked in a head of its own")
         .keys()
         .collect();
-    assert_eq!(targets, ["mark:2"]);
+    assert_eq!(targets, ["mark:2", "mark:8"]);
     assert_eq!(asked.questions["type_target"]["type"], json!("choice"));
     assert!(
         asked.questions["action"]["criteria"][TYPE_TEXT].is_string(),
@@ -575,8 +578,152 @@ fn type_text_is_a_closed_observed_operation_with_a_compatible_target() {
     }
     let stopped = ask_with(&a_look(&items, &[]), &typing).expect("asks");
     assert_eq!(Some(stopped), ask(&a_look(&items, &[])));
-    let spent = ask_with(&a_goal(&items, &[2]), &typing).expect("asks");
+    let spent = ask_with(&a_goal(&items, &[2, 8]), &typing).expect("asks");
     assert!(spent.typing().is_empty() && !spent.options().iter().any(|o| o == TYPE_TEXT));
+}
+
+/// One field is no choice. A closed choice of one option is refused whole by
+/// every provider that checks its requests (`judgment_provider::
+/// MIN_CHOICE_OPTIONS`), so the question names no `type_target` head and the
+/// only field there is takes the text (2026-12-19: the walk over a Chrome
+/// window, whose first group of controls held the address bar and no other
+/// field, stopped at its first step before a request was sent). Two fields
+/// ask which; none ask nothing; and a head that was not asked is never read.
+#[test]
+fn one_field_is_typed_into_without_asking_which() {
+    let items = [
+        item(1, "button", "Search"),
+        textbox(2, "Destination"),
+        textbox(3, "Notes"),
+    ];
+    let both = [field(2, "text", false), field(3, "text", false)];
+    let asking = |fields: &[Value]| {
+        let beside = Beside {
+            types: true,
+            fields,
+            ..Beside::default()
+        };
+        ask_with(&a_goal(&items, &[]), &beside).expect("a screen with controls asks")
+    };
+
+    let one = asking(&both[..1]);
+    assert_eq!(one.typing(), [2]);
+    assert!(one.options().iter().any(|option| option == TYPE_TEXT));
+    assert!(
+        one.questions.get("type_target").is_none(),
+        "one option is no choice"
+    );
+    let typed = one
+        .read_all(&answered_heads(&one, &[("action", TYPE_TEXT)]))
+        .expect("the action alone is a whole answer");
+    assert_eq!(typed.choice.chosen, Chosen::Type(2));
+    assert!(typed.typed.is_none());
+    assert!(
+        (typed.choice.confidence - 0.9).abs() < 1e-9,
+        "the action head's own confidence, as no second head lessens it"
+    );
+    // An answer to a head nobody asked, naming a control that is no field,
+    // moves nothing: the field is the one the look read.
+    let mut stray = answered_heads(&one, &[("action", TYPE_TEXT)]);
+    stray["type_target"] = stray["action"].clone();
+    stray["type_target"]["choice"] = json!("mark:1");
+    assert_eq!(
+        one.read_all(&stray).expect("a whole answer").choice.chosen,
+        Chosen::Type(2)
+    );
+
+    let two = asking(&both);
+    assert_eq!(two.typing(), [2, 3]);
+    assert_eq!(
+        two.questions["type_target"]["criteria"]
+            .as_object()
+            .expect("two fields are asked in a head of their own")
+            .len(),
+        2
+    );
+    let named = two
+        .read_all(&answered_heads(
+            &two,
+            &[("action", TYPE_TEXT), ("type_target", "mark:3")],
+        ))
+        .expect("a whole answer");
+    assert_eq!(named.choice.chosen, Chosen::Type(3));
+    assert!(
+        (named.choice.confidence - 0.6).abs() < 1e-9,
+        "the lesser of the two heads' confidences"
+    );
+    assert_eq!(
+        two.read_all(&answered_heads(&two, &[("action", TYPE_TEXT)])),
+        Err(ActionRefusal::Choice(ChoiceRefusal::NoAnswer)),
+        "naming no field of the two is no entry"
+    );
+}
+
+/// No closed choice a question holds has fewer options than a provider
+/// accepts, whatever the screen: one field, no field, one control, every
+/// observation head, a screen that can only wait. A question that did would
+/// be refused whole before a request is sent, whichever provider is chosen.
+#[test]
+fn no_head_of_a_question_has_fewer_options_than_a_provider_accepts() {
+    let containers = [json!({ "label": "Results", "role": "list", "count": 3, "selector": "#r" })];
+    let rows = [json!({ "text": "Row", "selector": "#row" })];
+    let all_items = [
+        item(1, "button", "Search"),
+        textbox(2, "Destination"),
+        textbox(3, "Notes"),
+        textbox(4, "Code"),
+    ];
+    let all_fields = [
+        field(2, "text", false),
+        field(3, "text", false),
+        field(4, "text", false),
+    ];
+    let (mut one_field, mut asked_which) = (0, 0);
+    for controls in 0..=all_items.len() {
+        // The fields are the textboxes after the first control.
+        for fields in 0..=controls.saturating_sub(1) {
+            for navigation in [&[][..], &Navigation::ALL[..]] {
+                for observing in [false, true] {
+                    let beside = Beside {
+                        types: true,
+                        fields: &all_fields[..fields],
+                        navigation,
+                        containers: if observing { &containers } else { &[] },
+                        rows: if observing { &rows } else { &[] },
+                        ..Beside::default()
+                    };
+                    for look in [
+                        a_goal(&all_items[..controls], &[]),
+                        a_look(&all_items[..controls], &[]),
+                    ] {
+                        let Some(question) = ask_with(&look, &beside) else {
+                            continue;
+                        };
+                        match question.typing().len() {
+                            0 => {}
+                            1 => one_field += 1,
+                            _ => asked_which += 1,
+                        }
+                        for (head, body) in question.questions.as_object().expect("heads") {
+                            if body["type"] != "choice" {
+                                continue;
+                            }
+                            let options = body["criteria"].as_object().expect("options").len();
+                            assert!(
+                                options >= judgment_provider::MIN_CHOICE_OPTIONS,
+                                "{head} offers {options} option(s) over {controls} controls, \
+                                 {fields} fields, navigation {navigation:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        one_field > 0 && asked_which > 0,
+        "the shapes on both sides of the boundary were asked"
+    );
 }
 
 /// The observation heads (t-4692) ask which of the containers, images and
@@ -1205,6 +1352,327 @@ fn a_control_scores_by_the_weights_table() {
     // One letter names nothing; an unclosed quote is no phrase.
     assert_eq!(score(&item(6, "button", "a b"), &[], &goal_terms("a b")), 0);
     assert_eq!(goal_terms("open “Save").phrases, Vec::<String>::new());
+}
+
+/// A control of a browser's page, as the planner marks it
+/// ([`IN_PAGE_KEY`]).
+fn of_the_page(mut item: Value) -> Value {
+    item[IN_PAGE_KEY] = json!(true);
+    item
+}
+
+/// A browser window as the planner numbers it: the browser's own sixteen
+/// controls first, since they sit higher — window buttons, three tabs and a
+/// new-tab button, the toolbar with its address field — and then the page's
+/// twenty-one: seven header links, a search field and its button, seven
+/// category links and five footer links. Returns the items, the number of the
+/// page's search button and the number of the address field.
+fn a_browser_window() -> (Vec<Value>, usize, usize) {
+    let own = [
+        ("button", "닫기"),
+        ("button", "최소화"),
+        ("button", "확대/축소"),
+        ("radio button", "Marketplace home"),
+        ("radio button", "받은편지함"),
+        ("radio button", "문서 편집기"),
+        ("button", "새 탭"),
+        ("button", "뒤로"),
+        ("button", "앞으로"),
+        ("button", "새로고침"),
+        ("text field", "주소 및 검색창"),
+        ("button", "이 탭 북마크하기"),
+        ("button", "사이드바 열기"),
+        ("button", "확장 프로그램"),
+        ("button", "프로필"),
+        ("button", "Chrome 맞춤설정 및 제어"),
+    ];
+    let page = [
+        ("link", "홈"),
+        ("link", "스타일"),
+        ("link", "쇼핑"),
+        ("link", "마이"),
+        ("link", "로그인"),
+        ("link", "관심"),
+        ("link", "알림"),
+        ("text field", "검색어를 입력해주세요"),
+        ("button", "검색"),
+        ("link", "여성"),
+        ("link", "남성"),
+        ("link", "신발"),
+        ("link", "가방"),
+        ("link", "지갑"),
+        ("link", "시계"),
+        ("link", "의류"),
+        ("link", "브랜드"),
+        ("link", "랭킹"),
+        ("link", "고객센터"),
+        ("link", "공지사항"),
+        ("link", "이용 안내"),
+    ];
+    let items: Vec<Value> = own
+        .iter()
+        .enumerate()
+        .map(|(at, (role, label))| item(at + 1, role, label))
+        .chain(
+            page.iter()
+                .enumerate()
+                .map(|(at, (role, label))| of_the_page(item(own.len() + at + 1, role, label))),
+        )
+        .collect();
+    (items, own.len() + 9, 11)
+}
+
+/// A walk over a Chrome window, asked from the first group on.
+fn a_walk_over_chrome<'a>(goal: &'a str, items: &'a [Value]) -> ActionLook<'a> {
+    ActionLook {
+        at: Where::Desk {
+            app: "Google Chrome",
+            window: "Marketplace home - Google Chrome",
+        },
+        ..a_goal_of(goal, items)
+    }
+}
+
+/// Every group a walk may ask of one look, in the order it asks them: the
+/// numbers each offers.
+fn every_group(look: &ActionLook<'_>) -> Vec<Vec<usize>> {
+    let mut groups = Vec::new();
+    let mut offset = 0;
+    while let Some(asked) = ask_from(look, &Beside::default(), offset) {
+        groups.push(asked.marks().to_vec());
+        match asked.next_candidate_offset() {
+            Some(next) => offset = next,
+            None => break,
+        }
+    }
+    groups
+}
+
+/// A browser window numbers its own controls ahead of its page's, so with a
+/// goal that names nothing of the page every control tied and the first
+/// group of twelve was all Chrome's — 16 of the window's 37 controls — while
+/// the page's search button stood 26th, in the third (2026-12-19). A goal
+/// walk over a browser offers the page first, whatever the browser's own
+/// controls say of the goal's words — the address field is named "주소 및
+/// 검색창" and the goal says 검색창 — and every control keeps its number.
+#[test]
+fn a_browsers_page_is_offered_before_the_browsers_own_controls() {
+    let (items, search_button, address_field) = a_browser_window();
+    let goal = "Acme 검색창에 여성 반지갑을 입력하고 Return을 눌러 검색 결과를 연다";
+    let look = a_walk_over_chrome(goal, &items);
+
+    let first = ask(&look).expect("asks");
+    assert!(
+        first.marks().contains(&search_button),
+        "the page's search button is in the first group: {:?}",
+        first.marks()
+    );
+    assert!(
+        first.marks().iter().all(|mark| *mark > 16),
+        "no control of the browser is: {:?}",
+        first.marks()
+    );
+    assert!(!first.marks().contains(&address_field));
+    assert_eq!(first.marks().len(), MAX_ACTION_CANDIDATES);
+    assert!(
+        first.marks().windows(2).all(|pair| pair[0] < pair[1]),
+        "a group is shown in the look's own order"
+    );
+
+    // Every control is offered once, by the number the look gave it, and no
+    // control of the browser is offered before the page's last: the cut is
+    // by rank, so the group that holds the page's last nine holds the
+    // browser's first three, the address field — which the goal's words
+    // name — among them.
+    let groups = every_group(&look);
+    let mut once: Vec<usize> = groups.iter().flatten().copied().collect();
+    once.sort_unstable();
+    assert_eq!(once, (1..=37).collect::<Vec<_>>());
+    assert_eq!(
+        groups.iter().map(Vec::len).collect::<Vec<_>>(),
+        [12, 12, 12, 1],
+        "the cap is the one it was"
+    );
+    let holds =
+        |browser: bool| move |group: &Vec<usize>| group.iter().any(|mark| (*mark <= 16) == browser);
+    let last_with_page = groups.iter().rposition(holds(false)).expect("a page");
+    let first_with_browser = groups.iter().position(holds(true)).expect("a browser");
+    assert_eq!(first_with_browser, last_with_page, "{groups:?}");
+    assert!(
+        groups[..last_with_page]
+            .iter()
+            .flatten()
+            .all(|mark| *mark > 16)
+    );
+    assert!(groups[first_with_browser].contains(&address_field));
+
+    // The road back cuts by the look's order alone, as every question
+    // before this one did.
+    let back = ask_by(&look, &Beside::default(), Pick::InOrder).expect("asks");
+    assert_eq!(back.marks(), (1..=12).collect::<Vec<_>>());
+}
+
+/// A goal about the browser's own controls — the address bar, a tab, the
+/// toolbar — is offered the page first like every goal over a browser: no
+/// list of words says which goals are about the browser, so none of a page's
+/// goals is mistaken for one. The browser's controls come after the page's,
+/// in the groups `more_controls` asks for, each by the number the look gave
+/// it, and the control the goal names leads them.
+#[test]
+fn a_goal_about_the_browser_is_offered_the_page_first_and_the_browser_after_it() {
+    let (items, _, address_field) = a_browser_window();
+    let mut browser_first = Vec::new();
+    // Goals that name a part of the browser, then goals that name the page's
+    // controls with words the browser's share.
+    for goal in [
+        "주소창에 acme.test 를 입력하고 Return을 누른다",
+        "주소 표시줄에 acme.test 입력",
+        "새 탭을 열고 acme.test 로 이동한다",
+        "툴바의 북마크 버튼을 누른다",
+        "type acme.test into the address bar and press Return",
+        "open a new tab",
+        "click the toolbar's reload button",
+        "close the other tabs",
+        "Acme 검색창에 여성 반지갑을 입력하고 Return을 눌러 검색 결과를 연다",
+        "In Chrome, search the shop for a wallet",
+        "Chrome에서 Acme 로그인 버튼을 누른다",
+        "add the table to the cart",
+        "enter the shipping address and press Continue",
+        "프로필 사진을 바꾼다",
+    ] {
+        let look = a_walk_over_chrome(goal, &items);
+        let first = ask(&look).expect("asks");
+        if first.marks().iter().any(|mark| *mark <= 16) {
+            browser_first.push(format!("{goal}: {:?}", first.marks()));
+        }
+        assert!(
+            first.options().contains(&MORE_CONTROLS.to_string()),
+            "{goal}: the rest of the window is a request away"
+        );
+        assert_eq!(
+            first.marks(),
+            ask_by(&look, &Beside::default(), Pick::ByGoal)
+                .expect("asks")
+                .marks(),
+            "{goal}"
+        );
+        let mut once: Vec<usize> = every_group(&look).into_iter().flatten().collect();
+        once.sort_unstable();
+        assert_eq!(once, (1..=37).collect::<Vec<_>>(), "{goal}");
+    }
+    assert!(
+        browser_first.is_empty(),
+        "the browser's own controls are offered first:\n{}",
+        browser_first.join("\n")
+    );
+
+    // The path `more_controls` takes asks the next question from where the
+    // first one ended. The address field, which the goal's words name, leads
+    // the browser's controls: it lands in the second group, behind the page's
+    // last nine and with the look's first two.
+    let look = a_walk_over_chrome("주소창에 acme.test 를 입력하고 Return을 누른다", &items);
+    let first = ask(&look).expect("asks");
+    let next = first.next_candidate_offset().expect("more controls remain");
+    let second = ask_from(&look, &Beside::default(), next).expect("asks");
+    let mut landed = vec![1, 2, address_field];
+    landed.extend(29..=37);
+    assert_eq!(second.marks(), landed);
+    assert!(second.options().contains(&MORE_CONTROLS.to_string()));
+}
+
+/// A page names its own controls with the words a browser's carry — a
+/// product's tabs, a shop's favourites and bookmarks, a feed's refresh — and
+/// a goal that names one of them is about the page: it is offered the page
+/// first, and the control it names is in that group.
+#[test]
+fn a_page_goal_that_says_tab_bookmark_or_reload_is_offered_the_page_first() {
+    let cases = [
+        ("상품 탭을 눌러", "tab", "상품"),
+        ("리뷰 탭", "tab", "리뷰"),
+        ("즐겨찾기 버튼을 눌러", "button", "즐겨찾기"),
+        ("북마크 버튼을 눌러", "button", "북마크"),
+        ("새로고침 버튼을 눌러", "button", "새로고침"),
+        ("open the Reviews tab", "tab", "Reviews"),
+    ];
+    let (mut items, _, _) = a_browser_window();
+    let named: Vec<usize> = cases
+        .iter()
+        .map(|(_, role, label)| {
+            let mark = items.len() + 1;
+            items.push(of_the_page(item(mark, role, label)));
+            mark
+        })
+        .collect();
+    let mut missed = Vec::new();
+    for ((goal, ..), control) in cases.iter().zip(named) {
+        let first = ask(&a_walk_over_chrome(goal, &items)).expect("asks");
+        if !first.marks().contains(&control) || first.marks().iter().any(|mark| *mark <= 16) {
+            missed.push(format!("{goal}: {:?}", first.marks()));
+        }
+        assert_eq!(first.marks().len(), MAX_ACTION_CANDIDATES, "{goal}");
+    }
+    assert!(
+        missed.is_empty(),
+        "the first group is not the page's with the control the goal names in it:\n{}",
+        missed.join("\n")
+    );
+}
+
+/// A window that is not a browser is cut by the look's order however the
+/// look flags its controls, and so is a stopped walk: only a goal walk over
+/// a browser offers the page first.
+#[test]
+fn a_window_that_is_no_browser_and_a_stopped_walk_keep_the_looks_order() {
+    let (items, _, _) = a_browser_window();
+    // Not a browser: the same flags move nothing, and a goal that names no
+    // control is cut by the look's order as ever.
+    let elsewhere = ActionLook {
+        at: Where::Desk {
+            app: "카카오톡",
+            window: "채팅",
+        },
+        ..a_goal_of("결제 진행하기", &items)
+    };
+    assert_eq!(
+        ask(&elsewhere).expect("asks").marks(),
+        (1..=MAX_ACTION_CANDIDATES).collect::<Vec<_>>()
+    );
+    let in_order = ask_by(&elsewhere, &Beside::default(), Pick::ByGoal).expect("asks");
+    let unflagged: Vec<Value> = items
+        .iter()
+        .cloned()
+        .map(|mut item| {
+            item.as_object_mut().expect("an item").remove(IN_PAGE_KEY);
+            item
+        })
+        .collect();
+    let plain = ActionLook {
+        items: &unflagged,
+        ..elsewhere
+    };
+    assert_eq!(
+        ask(&elsewhere).expect("asks").marks(),
+        ask(&plain).expect("asks").marks()
+    );
+    assert_eq!(ask(&elsewhere), Some(in_order));
+
+    // A stopped walk is not a goal walk: its goal is a flow's name.
+    let stopped = ActionLook {
+        at: Where::Desk {
+            app: "Google Chrome",
+            window: "Marketplace home - Google Chrome",
+        },
+        ..a_look(&items, &[])
+    };
+    assert_eq!(
+        ask(&stopped).expect("asks").marks(),
+        ask(&ActionLook {
+            items: &unflagged,
+            ..stopped
+        })
+        .expect("asks")
+        .marks()
+    );
 }
 
 /// One case of the regression set (`fixtures/screen-action/README.md`).
