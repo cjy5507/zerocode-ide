@@ -53,11 +53,7 @@ impl NavAnswer {
 /// Chromium's answer to the `Page.navigate` it was sent: an error, an
 /// `errorText`, or no new `loaderId` (a same-document move) ends the
 /// request with no new document.
-#[cfg(any(
-    all(target_os = "macos", feature = "chromium-browser"),
-    target_os = "windows",
-    test
-))]
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
 pub(super) fn page_navigate_answer(succeeded: bool, result: &serde_json::Value) -> NavAnswer {
     let failed = result
         .get("errorText")
@@ -317,7 +313,7 @@ impl NavRecord {
     /// `None` leaves the error document's Finished to end it, and drops a
     /// name an earlier failure left: the name is always the last error's
     /// (t-125903).
-    #[cfg(all(target_os = "macos", feature = "chromium-browser"))]
+    #[cfg(target_os = "macos")]
     pub(super) fn failed(&mut self, kept: Option<&'static str>) {
         self.state = NavState::Dead;
         self.engine_failure = kept;

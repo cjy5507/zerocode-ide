@@ -101,7 +101,7 @@ mod browser_runtime;
 mod browser_user_agent;
 mod browser_workspace;
 mod checks_runtime;
-#[cfg(all(target_os = "macos", feature = "chromium-browser"))]
+#[cfg(target_os = "macos")]
 mod chromium_browser;
 mod claude_config_lock;
 mod claude_theme_sync;
@@ -2708,7 +2708,7 @@ fn main() -> ExitCode {
             credential_store_policy::DISABLED_MESSAGE
         );
     }
-    #[cfg(all(target_os = "macos", feature = "chromium-browser"))]
+    #[cfg(target_os = "macos")]
     if let Err(error) = chromium_browser::install_application() {
         eprintln!("zerocode-shell: Chromium을 시작할 수 없습니다: {error}");
         return ExitCode::FAILURE;
@@ -3754,7 +3754,7 @@ fn main() -> ExitCode {
             }
             let handle = app.handle().clone();
             let managed = app.state::<AppState>();
-            #[cfg(all(target_os = "macos", feature = "chromium-browser"))]
+            #[cfg(target_os = "macos")]
             {
                 let chromium_root = managed.config_root().join("browser-chromium");
                 // Not started here: the window paints first (t-20078).
@@ -4171,7 +4171,7 @@ fn main() -> ExitCode {
                 if let Some(line) = exit_runtime::door_line(road) {
                     note_window_event(handle.state::<AppState>().local_data_root(), &line);
                 }
-                #[cfg(all(target_os = "macos", feature = "chromium-browser"))]
+                #[cfg(target_os = "macos")]
                 if chromium_browser::defer_exit(handle, code.unwrap_or(0)) {
                     api.prevent_exit();
                     return;
@@ -4356,7 +4356,7 @@ impl exit_runtime::Terminating for ExitSteps<'_> {
     }
 
     fn shut_browser(&self) {
-        #[cfg(all(target_os = "macos", feature = "chromium-browser"))]
+        #[cfg(target_os = "macos")]
         chromium_browser::shutdown();
     }
 

@@ -98,11 +98,9 @@ fn visibility_decision_and_bounds_run_together_on_the_native_ui_thread() {
     let wry = block_after(BROWSER, "fn place_native_browser(");
     assert!(wry.contains("pane.with_webview(move |platform|"));
     assert!(wry.contains(".with_placement(&label, revision, watching, |placement|"));
-    assert!(wry.find("setHidden: true").unwrap() < wry.find(".with_placement(").unwrap());
     assert!(wry.find("SetIsVisible(false)").unwrap() < wry.find(".with_placement(").unwrap());
     assert!(wry.contains("SetBounds("));
-    assert!(wry.contains("setFrame: frame"));
-    // No shield stands over a WebKit or WebView2 pane (t-66513): it is shown
+    // No shield stands over a WebView2 pane (t-66513): it is shown
     // for the person's hand alone, and a watch is refused to the snapshots.
     assert!(
         wry.contains("let allowed = placement == crate::browser_workspace::Placement::Control;")
@@ -253,9 +251,8 @@ fn initial_zoom_uses_the_existing_setting_before_the_native_label_is_published()
     );
     let initial = block_after(BROWSER, "fn initialize_workspace_zoom(");
     assert!(initial.contains("pane.with_webview(move |platform|"));
-    assert!(initial.contains("setPageZoom: scale"));
-    assert!(initial.contains("controller.SetZoomFactor(scale)"));
-    assert!(initial.contains("controller.ZoomFactor(&mut actual)"));
+    assert!(initial.contains(".SetZoomFactor(scale)"));
+    assert!(initial.contains(".ZoomFactor(&mut actual)"));
     assert!(initial.contains("workspace_zoom_unconfirmed"));
     assert!(!BROWSER.contains("initial: Option<bool>"));
 }
@@ -770,27 +767,19 @@ fn a_known_navigation_is_sent_inside_its_steps_control_and_answered_by_its_engin
     let observer = block_after(CEF, "fn on_dev_tools_method_result(");
     assert!(observer.contains("self.navigations.borrow_mut().remove(&message_id)"));
     let native = include_str!("../../src/browser_native_nav.rs");
-    for (engine, sends) in [
-        (
-            "#[cfg(all(target_os = \"macos\", not(feature = \"chromium-browser\")))]\nfn send_known_navigation(",
-            "crate::browser_native_nav::webkit::send(",
-        ),
-        (
-            "#[cfg(target_os = \"windows\")]\nfn send_known_navigation(",
-            "crate::browser_native_nav::webview2::send(",
-        ),
-    ] {
-        let send = block_after(BROWSER, engine);
-        let checked = send.find("check.start(").unwrap();
-        let admitted = send
-            .find("navigation_sent(&state, &native_label, number)")
-            .unwrap();
-        let sent = send.find(sends).unwrap();
-        assert!(checked < admitted && admitted < sent, "{engine}");
-        assert!(send.contains("navigation_withdrawn(&state, &native_label, number)"));
-    }
-    let webkit = block_after(native, "pub(crate) unsafe fn send(");
-    assert!(webkit.find("loadRequest(request)").unwrap() < webkit.find("isLoading()").unwrap());
+    let send = block_after(
+        BROWSER,
+        "#[cfg(target_os = \"windows\")]\nfn send_known_navigation(",
+    );
+    let checked = send.find("check.start(").unwrap();
+    let admitted = send
+        .find("navigation_sent(&state, &native_label, number)")
+        .unwrap();
+    let sent = send
+        .find("crate::browser_native_nav::webview2::send(")
+        .unwrap();
+    assert!(checked < admitted && admitted < sent);
+    assert!(send.contains("navigation_withdrawn(&state, &native_label, number)"));
     let watch = block_after(native, "pub(crate) fn watch(");
     for native_event in [
         "add_NavigationStarting(",
@@ -802,7 +791,7 @@ fn a_known_navigation_is_sent_inside_its_steps_control_and_answered_by_its_engin
     }
     assert!(native.contains("\"Page.navigate\""));
     let opening = block_after(BROWSER, "fn open_webkit_browser_pane(");
-    assert!(opening.contains("|| managed"));
+    assert!(opening.contains("let born_blank = managed ||"));
     assert!(
         opening
             .find("watch_native_loads(app, &pane, &label)")

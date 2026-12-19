@@ -660,7 +660,7 @@ async fn snapshot_leased(
     frame: crate::browser_workspace::Frame,
     check: crate::browser_workspace::EvidenceCheck,
 ) -> Result<Vec<u8>, String> {
-    #[cfg(all(target_os = "macos", feature = "chromium-browser"))]
+    #[cfg(target_os = "macos")]
     {
         let (tx, rx) = tokio::sync::oneshot::channel();
         pane.snapshot_png(check, move |answer| {
@@ -672,7 +672,7 @@ async fn snapshot_leased(
             .map_err(|_| "스냅샷 응답 시간이 초과됐습니다".to_string())?
             .map_err(|_| "스냅샷 응답이 끊겼습니다".to_string())?
     }
-    #[cfg(not(all(target_os = "macos", feature = "chromium-browser")))]
+    #[cfg(not(target_os = "macos"))]
     snapshot_webview_png_held(pane, None, Some((Box::new(frame), check))).await
 }
 

@@ -9487,7 +9487,7 @@ mod tests {
         // A profile is a cookie jar joined at birth — and only ids our own
         // mint shaped may name one.
         assert!(
-            opening.contains("data_store_identifier(bytes)")
+            opening.contains("builder.data_directory(")
                 && opening.contains("browser_profile_store(id)"),
             "the pane no longer joins the profile's data store:\n{opening}"
         );
@@ -11011,42 +11011,6 @@ mod tests {
     /// every read walks the automation helpers so the page's word is scrubbed
     /// a second time on this side. The caps agree by number: the page's
     /// `take` budget is the Rust answer cap.
-    #[test]
-    fn browser_guests_remove_host_scripts_before_the_first_remote_navigation() {
-        let shell = shipped_backend();
-        let opening = block_after(shell, "fn open_webkit_browser_pane(");
-        assert!(
-            opening.contains("cfg!(target_os = \"macos\")"),
-            "macOS guests must start blank before their script controller is cleaned"
-        );
-        let prepare = opening
-            .find("prepare_browser_guest(&pane, WEBVIEW_NATIVE_QUERY_TIMEOUT)")
-            .expect("guest isolation is missing");
-        assert!(prepare < opening.find("inject_staged_cookies(").unwrap());
-        assert!(
-            prepare
-                < opening
-                    .find("navigate_known(app, &pane, &label, parsed")
-                    .unwrap()
-        );
-        let runtime = include_str!("../../src/browser_guest_runtime.rs");
-        assert!(runtime.contains(
-            "const BROWSER_GUEST_SCRIPTS: &[&str] = &[BROWSER_CLOAK_JS, BROWSER_RING_JS]"
-        ));
-        let native = block_after(runtime, "fn prepare_browser_guest(");
-        for operation in [
-            "removeAllUserScripts()",
-            "removeAllScriptMessageHandlers()",
-            "BROWSER_GUEST_SCRIPTS",
-            "addUserScript(",
-        ] {
-            assert!(
-                native.contains(operation),
-                "guest isolation is missing {operation}"
-            );
-        }
-    }
-
     #[test]
     fn the_observation_ring_is_planted_once_at_document_start() {
         let runtime = include_str!("../../src/browser_guest_runtime.rs");

@@ -89,9 +89,9 @@ pub(super) fn only_the_main_webview(webview: &tauri::Webview, refused: &str) -> 
 
 /// Engine-neutral handle used by browser commands. On macOS it resolves a
 /// CEF child NSView; other platforms retain Tauri's existing webview.
-#[cfg(all(target_os = "macos", feature = "chromium-browser"))]
+#[cfg(target_os = "macos")]
 pub(super) use crate::chromium_browser::BrowserPane;
-#[cfg(not(all(target_os = "macos", feature = "chromium-browser")))]
+#[cfg(not(target_os = "macos"))]
 pub(super) type BrowserPane = tauri::Webview;
 
 /// Whether this view contains the window's current keyboard receiver.
@@ -127,14 +127,14 @@ pub(super) fn browser_pane_of(
     if !state.browser_panes().contains(label) {
         return Err("이 창이 만든 브라우저 판이 아닙니다".to_string());
     }
-    #[cfg(all(target_os = "macos", feature = "chromium-browser"))]
+    #[cfg(target_os = "macos")]
     {
         let pane = BrowserPane::new(app, label.to_string());
         pane.exists()
             .then_some(pane)
             .ok_or_else(|| "브라우저 판이 이미 닫혔습니다".to_string())
     }
-    #[cfg(not(all(target_os = "macos", feature = "chromium-browser")))]
+    #[cfg(not(target_os = "macos"))]
     app.get_webview(label)
         .ok_or_else(|| "브라우저 판이 이미 닫혔습니다".to_string())
 }
@@ -209,7 +209,7 @@ pub(super) fn claim_label(
 
 /// A popup CEF built (`browser:popup-open`, `browser:agent-open`): the pane is
 /// there already, on its opener's profile and agent, and only needs its tab.
-#[cfg(all(target_os = "macos", feature = "chromium-browser"))]
+#[cfg(target_os = "macos")]
 #[derive(Clone, Serialize)]
 pub(super) struct BrowserPopupBorn {
     pub(super) label: String,
@@ -227,7 +227,7 @@ pub(super) struct BrowserPopupBorn {
 }
 
 /// A page closed its own window (`browser:page-closed`): the tab goes with it.
-#[cfg(all(target_os = "macos", feature = "chromium-browser"))]
+#[cfg(target_os = "macos")]
 #[derive(Clone, Serialize)]
 pub(super) struct BrowserPageClosed {
     pub(super) label: String,
@@ -336,8 +336,8 @@ pub(super) fn load_browser_profiles(config_root: &Path) -> Vec<BrowserProfile> {
 }
 
 /// The sixteen bytes a profile id names, if it is one of ours. The shape
-/// check IS the security check: the id reaches `data_store_identifier`, and
-/// only 32 lowercase hex characters ever leave `create_browser_profile`.
+/// check IS the security check: the id names a cookie jar on disk, and only
+/// 32 lowercase hex characters ever leave `create_browser_profile`.
 pub(super) fn browser_profile_store(id: &str) -> Option<[u8; 16]> {
     if id.len() != 32 || !id.chars().all(|c| c.is_ascii_hexdigit()) {
         return None;
@@ -531,10 +531,7 @@ pub(super) fn remember_file_cookie_source(config_root: &Path, target: &str) {
 // The wry pane seats cookies this way; CEF stages them through
 // `navigate_after_cookies`, so this is compiled-but-unused in the Chromium
 // build (its caller, the wry body, is cfg'd out there — t-3621).
-#[cfg_attr(
-    all(target_os = "macos", feature = "chromium-browser"),
-    allow(dead_code)
-)]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(super) fn inject_staged_cookies(
     local_data_root: &Path,
     pane: &tauri::Webview,
@@ -943,10 +940,7 @@ pub(super) const GRAB_HARVEST_JS: &str = r##"(() => {
 /// the link under the pointer, the selection, the address. Installed on
 /// every main-document load rather than armed, because a right-click is
 /// not a mode the person turns on.
-#[cfg_attr(
-    all(target_os = "macos", feature = "chromium-browser"),
-    allow(dead_code)
-)]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(super) const BROWSER_MENU_JS: &str = r##"(() => {
   const state = window.__GUEST_STATE__;
   if (!state) return "missing";

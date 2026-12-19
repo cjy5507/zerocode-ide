@@ -23,15 +23,19 @@ name = "zerocode-pick"
 path = "src/bin/zerocode-pick.rs"
 
 # CEF subprocess entry point. On macOS the release bundler wraps this binary in
-# the four Chromium helper app bundles under Contents/Frameworks.
+# the four Chromium helper app bundles under Contents/Frameworks. Its feature
+# enables nothing: Tauri's bundler carries a bin beside the window only when
+# every feature it requires was passed with --features, and no package build
+# passes any, so the helper stays out of the window's own folder while cargo,
+# with default features on, still builds it.
 [[bin]]
 name = "zerocode-cef-helper"
 path = "src/bin/zerocode-cef-helper.rs"
-required-features = ["chromium-browser"]
+required-features = ["cef-helper"]
 
 [features]
-default = ["chromium-browser"]
-chromium-browser = ["dep:cef"]
+default = ["cef-helper"]
+cef-helper = []
 
 [build-dependencies]
 base64 = { workspace = true }
@@ -222,7 +226,7 @@ keyring-core = "=1.0.0"
 # The built-in browsing surface uses CEF on macOS. Keep the exact binary
 # distribution pinned: the Rust wrapper, Chromium framework and sandbox helper
 # must all come from the same CEF build.
-cef = { version = "=152.0.0+152.0.5", optional = true, features = ["sandbox"] }
+cef = { version = "=152.0.0+152.0.5", features = ["sandbox"] }
 apple-native-keyring-store = { version = "=1.0.1", default-features = false, features = ["keychain"] }
 # InputSource Services is the native fact behind Terminal → Option as Alt.
 # Keep it target-only: other platforms neither show nor consult that setting.

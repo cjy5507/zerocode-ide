@@ -113,7 +113,7 @@ pub(crate) enum Placement {
 
 /// The native moves of one placement (t-66513), each engine's own; the
 /// window's tests stand a fake here to pin their order ([`stage_pane`]).
-#[cfg(any(all(target_os = "macos", feature = "chromium-browser"), test))]
+#[cfg(any(target_os = "macos", test))]
 pub(crate) trait PaneStage {
     /// Move and size the hidden pane.
     fn bounds(&mut self, bounds: [f64; 4]) -> Result<(), String>;
@@ -129,7 +129,7 @@ pub(crate) trait PaneStage {
 /// pane shown. No frame of a watched pane is ever on screen without the shield
 /// over it, and no pane in the person's hands is under one. Whether the pane
 /// was shown: a pane the decision keeps hidden is the caller's to refuse.
-#[cfg(any(all(target_os = "macos", feature = "chromium-browser"), test))]
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn stage_pane(
     stage: &mut impl PaneStage,
     placement: Placement,
@@ -252,7 +252,7 @@ impl Workspace {
                 .and_then(crate::hooks::term_of_pane_key)
                 .map(|term| term.to_string()),
             snapshot_supported: cfg!(target_os = "macos"),
-            live_supported: cfg!(all(target_os = "macos", feature = "chromium-browser")),
+            live_supported: cfg!(target_os = "macos"),
             regrant: state.regrant,
             resume: (state.mode != Mode::Agent).then(|| resume_of(state)),
         }
@@ -1212,7 +1212,7 @@ impl Workspaces {
     }
 
     /// Who holds this tab, so a popup it opens goes to the same hands.
-    #[cfg(all(target_os = "macos", feature = "chromium-browser"))]
+    #[cfg(target_os = "macos")]
     pub(crate) fn owner_of(&self, label: &str) -> Result<Option<String>, String> {
         let Some(workspace) = self.get(label)? else {
             return Ok(None);

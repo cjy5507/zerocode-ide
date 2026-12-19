@@ -5527,7 +5527,7 @@ mod known_navigation_proof_tests {
         );
     }
 
-    #[cfg(all(target_os = "macos", feature = "chromium-browser"))]
+    #[cfg(target_os = "macos")]
     #[test]
     fn a_late_failure_of_the_page_before_does_not_settle_a_newer_request() {
         let now = Instant::now();
@@ -5763,7 +5763,7 @@ mod known_navigation_proof_tests {
         assert_eq!(waiting.loading(), Some(false));
     }
 
-    #[cfg(all(target_os = "macos", feature = "chromium-browser"))]
+    #[cfg(target_os = "macos")]
     #[test]
     fn a_failed_load_is_never_marked_dead_by_its_clock() {
         let now = Instant::now();
@@ -5783,7 +5783,7 @@ mod known_navigation_proof_tests {
 /// The tab hears every call as 1.1.172 told it, word for word (the fixture's
 /// `before`); only the pane's record keeps a refusal, for `tabs` and `diagnose`
 /// (t-125903).
-#[cfg(all(target_os = "macos", feature = "chromium-browser"))]
+#[cfg(target_os = "macos")]
 mod cef_failed_navigation_tests {
     use super::*;
     use crate::chromium_browser::{KEPT_FAILURES, LoadCall, heard};
