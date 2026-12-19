@@ -632,10 +632,10 @@ pub fn ranked(items: &[&Value], fields: &[Value], goal: &str) -> (Vec<usize>, Si
 }
 
 /// [`ranked`], with the controls of a browser's page ahead of the browser's
-/// own when `page_first` ([`names_the_browser`] says when it should not be):
-/// the controls the look marked [`IN_PAGE_KEY`] form the first tier, and the
-/// goal's words rank each tier on its own. The order inside a tier is
-/// [`ranked`]'s, so a look with no page in it ranks exactly as before.
+/// own when `page_first`: the controls the look marked [`IN_PAGE_KEY`] form
+/// the first tier, and the goal's words rank each tier on its own. The order
+/// inside a tier is [`ranked`]'s, so a look with no page in it ranks exactly
+/// as before.
 fn ranked_in(
     items: &[&Value],
     fields: &[Value],
@@ -667,54 +667,6 @@ fn ranked_in(
 /// around it ([`IN_PAGE_KEY`]).
 fn in_page(item: &Value) -> bool {
     item.get(IN_PAGE_KEY).and_then(Value::as_bool) == Some(true)
-}
-
-/// The parts of a browser's own window a goal may name — its address bar,
-/// tabs, toolbar and the buttons on it. A Latin part matches a word of the
-/// goal, with a plural `s` or a Korean particle after it (`tab에서`); a Hangul
-/// part matches the start of one (`주소창에`, `탭을`). Never the browser's
-/// name: a goal that opens "In Chrome" is still about the page.
-const BROWSER_PARTS: [&str; 13] = [
-    "omnibox",
-    "toolbar",
-    "tab",
-    "bookmark",
-    "reload",
-    "주소창",
-    "표시줄",
-    "툴바",
-    "탭",
-    "북마크",
-    "즐겨찾기",
-    "새로고침",
-    "뒤로가기",
-];
-
-/// The same parts said in more than one word.
-const BROWSER_PHRASES: [&str; 6] = [
-    "address bar",
-    "location bar",
-    "url bar",
-    "tab strip",
-    "도구 모음",
-    "확장 프로그램",
-];
-
-/// Whether the goal is about the browser's own controls — the address bar,
-/// the tabs, the toolbar — rather than the page in front of them.
-fn names_the_browser(goal: &str) -> bool {
-    let goal = goal.to_lowercase();
-    let held = |token: &str, part: &str| {
-        token.strip_prefix(part).is_some_and(|rest| {
-            rest.is_empty()
-                || rest == "s"
-                || rest.chars().all(|letter| ('가'..='힣').contains(&letter))
-        })
-    };
-    BROWSER_PHRASES.iter().any(|phrase| goal.contains(phrase))
-        || goal
-            .split(|character: char| !character.is_alphanumeric())
-            .any(|token| BROWSER_PARTS.iter().any(|part| held(token, part)))
 }
 
 /// What a goal names controls by: its quoted phrases and its words, each
@@ -1342,11 +1294,12 @@ fn ask_page(
     // address field — ahead of its page's, since they sit higher: a goal
     // that names nothing among them leaves every control a tie the look's
     // order breaks in the browser's favour. A goal walk over a browser
-    // offers the page first unless the goal is about the browser. Only the
-    // order the groups are cut in moves; each control keeps its number.
-    let page_first = goal
-        && matches!(look.at, Where::Desk { app, .. } if is_known_browser(app, None, None))
-        && !names_the_browser(look.goal);
+    // offers the page first, whatever the goal says: the browser's own
+    // controls are in the groups after it, which `more_controls` asks for.
+    // Only the order the groups are cut in moves; each control keeps its
+    // number.
+    let page_first =
+        goal && matches!(look.at, Where::Desk { app, .. } if is_known_browser(app, None, None));
     let Picked { kept, signal } =
         pick_from(&items, beside.fields, look.goal, how, offset, page_first);
     let more = goal && offset + kept.len() < seen.len();

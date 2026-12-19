@@ -17,7 +17,7 @@ use zerocode_core::computer_recipe::RecipeTool;
 use zerocode_core::computer_use_protocol::marks::ELEMENTS_KEY;
 use zerocode_core::jev::door::{self, Refused};
 use zerocode_core::jev::{DESKTOP, builtin};
-use zerocode_core::screen_action::{ActionAsk, GIVE_UP};
+use zerocode_core::screen_action::{ActionAsk, GIVE_UP, MORE_CONTROLS};
 use zerocode_hookd::TeamAnswer;
 
 use super::desk::{Aim, GoalWorld};
@@ -378,11 +378,23 @@ fn settings_in(
     path
 }
 
+/// What the judge does with the action it is asked.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Acts {
+    /// Gives up, which ends the walk at its first question.
+    GivesUp,
+    /// Enters text when the question offers it.
+    Types,
+    /// Asks for the next group of controls for as long as the question
+    /// offers it.
+    LooksFurther,
+}
+
 /// What an endpoint of any protocol says to the questions it was sent: the
-/// walk's action is `give_up` — or `type_text`, when the walk is to enter
-/// text and the question offers it — every other head its first option, both
-/// guards a clean screen.
-fn answering(request: &str, enters: bool) -> String {
+/// walk's action is `give_up` — or `type_text` or `more_controls`, when the
+/// judge is to enter text or look further and the question offers it — every
+/// other head its first option, both guards a clean screen.
+fn answering(request: &str, acts: Acts) -> String {
     let sent: Value = request
         .split("\r\n\r\n")
         .nth(1)
@@ -398,8 +410,12 @@ fn answering(request: &str, enters: bool) -> String {
                 .collect();
             let chosen = if name != "action" {
                 options[0]
-            } else if enters && question["criteria"].get("type_text").is_some() {
+            } else if acts == Acts::Types && question["criteria"].get("type_text").is_some() {
                 "type_text"
+            } else if acts == Acts::LooksFurther
+                && question["criteria"].get(MORE_CONTROLS).is_some()
+            {
+                MORE_CONTROLS
             } else {
                 GIVE_UP
             };
@@ -488,25 +504,14 @@ fn first_step(
     registered: Registered,
     consent: Consent,
 ) -> Stepped {
-    first_step_with(GOAL, false, look, judging, registered, consent)
+    first_step_with(GOAL, Acts::GivesUp, look, judging, registered, consent)
 }
 
-/// [`first_step`] for the goal a person wrote.
-fn first_step_of(
-    goal: &str,
-    look: &Chrome,
-    judging: Judging,
-    registered: Registered,
-    consent: Consent,
-) -> Stepped {
-    first_step_with(goal, false, look, judging, registered, consent)
-}
-
-/// [`first_step`] for a goal, with a judge that enters text when it is
-/// offered (`enters`) or gives up.
+/// [`first_step`] for a goal, with a judge that does `acts` with the action
+/// it is asked.
 fn first_step_with(
     goal: &str,
-    enters: bool,
+    acts: Acts,
     look: &Chrome,
     judging: Judging,
     registered: Registered,
@@ -520,7 +525,7 @@ fn first_step_with(
     }
     let endpoint = Endpoint::answering_each(
         "HTTP/1.1 200 OK",
-        move |request: &str| answering(request, enters),
+        move |request: &str| answering(request, acts),
         0,
     );
     let settings = settings_in(home.path(), &endpoint.base(), judging, registered, &work);
@@ -709,7 +714,14 @@ fn a_one_field_entry_types_into_the_pages_search_field_through_every_provider() 
     let field = look.mark("Search brands and products").to_string();
     for judging in Judging::ALL {
         for registered in Registered::ACTING {
-            let step = first_step_with(GOAL, true, &look, judging, registered, Consent::Granted);
+            let step = first_step_with(
+                GOAL,
+                Acts::Types,
+                &look,
+                judging,
+                registered,
+                Consent::Granted,
+            );
             assert_eq!(
                 step.typed,
                 1,
@@ -741,10 +753,11 @@ fn a_one_field_entry_types_into_the_pages_search_field_through_every_provider() 
 /// button stood 26th, in the third group. The page comes first now, whatever
 /// the browser's own controls say of the goal's words (the address field is
 /// named "주소 및 검색창" and the goal says 검색창), and every control keeps
-/// the number the look gave it. A goal that is about the browser keeps the
-/// look's order.
+/// the number the look gave it. A goal that is about the browser is offered
+/// the page first as well, and the walk reaches the browser's own controls
+/// by asking for more: the address field is in the group after the first.
 #[test]
-fn the_first_group_over_chrome_is_the_pages_unless_the_goal_is_about_the_browser() {
+fn the_first_group_over_chrome_is_the_pages_even_when_the_goal_is_about_the_browser() {
     let look = chrome(Labels::Korean);
     let step = first_step(
         &look,
@@ -771,20 +784,35 @@ fn the_first_group_over_chrome_is_the_pages_unless_the_goal_is_about_the_browser
     every.sort_unstable();
     assert_eq!(every, (1..=37).collect::<Vec<_>>());
 
-    let address = first_step_of(
+    // The walk that is about the address bar is shown the page first too,
+    // and asks for more until every control has been offered once: the
+    // address field is in the second group.
+    let address = first_step_with(
         "주소창에 https://acme.test 를 입력하고 Return을 누른다",
+        Acts::LooksFurther,
         &look,
         Judging::Default,
-        Registered::ThroughTheApp,
+        Registered::ByHand,
         Consent::Granted,
     );
+    let groups: Vec<&[usize]> = address.asked.iter().map(ActionAsk::marks).collect();
     assert!(
-        address.asked[0]
-            .marks()
-            .contains(&look.mark("주소 및 검색창")),
-        "a goal about the address bar is offered it: {:?}",
-        address.asked[0].marks()
+        groups.len() >= 2,
+        "the walk asked for the next group: {}",
+        stopped_at(&address)
     );
+    assert!(
+        groups[0].iter().all(|mark| look.page.contains(mark)),
+        "a goal about the address bar is offered the page first: {:?}",
+        groups[0]
+    );
+    assert!(
+        groups[1].contains(&look.mark("주소 및 검색창")),
+        "the address field is in the next group: {groups:?}"
+    );
+    let mut once = groups.concat();
+    once.sort_unstable();
+    assert_eq!(once, (1..=37).collect::<Vec<_>>(), "{groups:?}");
 }
 
 /// A folder that is not a Jev workspace stops the walk at the door, in the

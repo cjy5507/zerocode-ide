@@ -1512,13 +1512,18 @@ fn a_browsers_page_is_offered_before_the_browsers_own_controls() {
     assert_eq!(back.marks(), (1..=12).collect::<Vec<_>>());
 }
 
-/// The same window under a goal that is about the browser keeps what the
-/// browser's own controls earn, so the address field, a tab or the toolbar
-/// is offered first — and the page is not put ahead of them. A window that is
-/// not a browser, and a stopped walk, are cut as they always were.
+/// A goal about the browser's own controls — the address bar, a tab, the
+/// toolbar — is offered the page first like every goal over a browser: no
+/// list of words says which goals are about the browser, so none of a page's
+/// goals is mistaken for one. The browser's controls come after the page's,
+/// in the groups `more_controls` asks for, each by the number the look gave
+/// it, and the control the goal names leads them.
 #[test]
-fn a_goal_about_the_browser_and_a_window_that_is_none_keep_the_looks_order() {
+fn a_goal_about_the_browser_is_offered_the_page_first_and_the_browser_after_it() {
     let (items, _, address_field) = a_browser_window();
+    let mut browser_first = Vec::new();
+    // Goals that name a part of the browser, then goals that name the page's
+    // controls with words the browser's share.
     for goal in [
         "주소창에 acme.test 를 입력하고 Return을 누른다",
         "주소 표시줄에 acme.test 입력",
@@ -1528,13 +1533,21 @@ fn a_goal_about_the_browser_and_a_window_that_is_none_keep_the_looks_order() {
         "open a new tab",
         "click the toolbar's reload button",
         "close the other tabs",
+        "Acme 검색창에 여성 반지갑을 입력하고 Return을 눌러 검색 결과를 연다",
+        "In Chrome, search the shop for a wallet",
+        "Chrome에서 Acme 로그인 버튼을 누른다",
+        "add the table to the cart",
+        "enter the shipping address and press Continue",
+        "프로필 사진을 바꾼다",
     ] {
         let look = a_walk_over_chrome(goal, &items);
         let first = ask(&look).expect("asks");
+        if first.marks().iter().any(|mark| *mark <= 16) {
+            browser_first.push(format!("{goal}: {:?}", first.marks()));
+        }
         assert!(
-            first.marks().iter().any(|mark| *mark <= 16),
-            "{goal}: the browser's own controls are offered: {:?}",
-            first.marks()
+            first.options().contains(&MORE_CONTROLS.to_string()),
+            "{goal}: the rest of the window is a request away"
         );
         assert_eq!(
             first.marks(),
@@ -1543,23 +1556,74 @@ fn a_goal_about_the_browser_and_a_window_that_is_none_keep_the_looks_order() {
                 .marks(),
             "{goal}"
         );
+        let mut once: Vec<usize> = every_group(&look).into_iter().flatten().collect();
+        once.sort_unstable();
+        assert_eq!(once, (1..=37).collect::<Vec<_>>(), "{goal}");
     }
+    assert!(
+        browser_first.is_empty(),
+        "the browser's own controls are offered first:\n{}",
+        browser_first.join("\n")
+    );
+
+    // The path `more_controls` takes asks the next question from where the
+    // first one ended. The address field, which the goal's words name, leads
+    // the browser's controls: it lands in the second group, behind the page's
+    // last nine and with the look's first two.
     let look = a_walk_over_chrome("주소창에 acme.test 를 입력하고 Return을 누른다", &items);
-    assert!(ask(&look).expect("asks").marks().contains(&address_field));
+    let first = ask(&look).expect("asks");
+    let next = first.next_candidate_offset().expect("more controls remain");
+    let second = ask_from(&look, &Beside::default(), next).expect("asks");
+    let mut landed = vec![1, 2, address_field];
+    landed.extend(29..=37);
+    assert_eq!(second.marks(), landed);
+    assert!(second.options().contains(&MORE_CONTROLS.to_string()));
+}
 
-    // The page's words are not the browser's: none of these goals names a
-    // part of the browser, whatever words they share with its controls.
-    for goal in [
-        "Acme 검색창에 여성 반지갑을 입력하고 Return을 눌러 검색 결과를 연다",
-        "In Chrome, search the shop for a wallet",
-        "Chrome에서 Acme 로그인 버튼을 누른다",
-        "add the table to the cart",
-        "enter the shipping address and press Continue",
-        "프로필 사진을 바꾼다",
-    ] {
-        assert!(!names_the_browser(goal), "{goal}");
+/// A page names its own controls with the words a browser's carry — a
+/// product's tabs, a shop's favourites and bookmarks, a feed's refresh — and
+/// a goal that names one of them is about the page: it is offered the page
+/// first, and the control it names is in that group.
+#[test]
+fn a_page_goal_that_says_tab_bookmark_or_reload_is_offered_the_page_first() {
+    let cases = [
+        ("상품 탭을 눌러", "tab", "상품"),
+        ("리뷰 탭", "tab", "리뷰"),
+        ("즐겨찾기 버튼을 눌러", "button", "즐겨찾기"),
+        ("북마크 버튼을 눌러", "button", "북마크"),
+        ("새로고침 버튼을 눌러", "button", "새로고침"),
+        ("open the Reviews tab", "tab", "Reviews"),
+    ];
+    let (mut items, _, _) = a_browser_window();
+    let named: Vec<usize> = cases
+        .iter()
+        .map(|(_, role, label)| {
+            let mark = items.len() + 1;
+            items.push(of_the_page(item(mark, role, label)));
+            mark
+        })
+        .collect();
+    let mut missed = Vec::new();
+    for ((goal, ..), control) in cases.iter().zip(named) {
+        let first = ask(&a_walk_over_chrome(goal, &items)).expect("asks");
+        if !first.marks().contains(&control) || first.marks().iter().any(|mark| *mark <= 16) {
+            missed.push(format!("{goal}: {:?}", first.marks()));
+        }
+        assert_eq!(first.marks().len(), MAX_ACTION_CANDIDATES, "{goal}");
     }
+    assert!(
+        missed.is_empty(),
+        "the first group is not the page's with the control the goal names in it:\n{}",
+        missed.join("\n")
+    );
+}
 
+/// A window that is not a browser is cut by the look's order however the
+/// look flags its controls, and so is a stopped walk: only a goal walk over
+/// a browser offers the page first.
+#[test]
+fn a_window_that_is_no_browser_and_a_stopped_walk_keep_the_looks_order() {
+    let (items, _, _) = a_browser_window();
     // Not a browser: the same flags move nothing, and a goal that names no
     // control is cut by the look's order as ever.
     let elsewhere = ActionLook {
