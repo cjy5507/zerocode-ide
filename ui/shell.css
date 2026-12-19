@@ -17122,22 +17122,11 @@ body.mod-held .term-link,
   cursor: pointer;
 }
 
-/* A step row of zo's compact turns (`zo-task://steps-…`: "▸ Ran 3 commands",
- * and the "▸ Ran <command>" rows under it, zo-ide `tui/tools/steps.rs`). It is a
- * control drawn in zo's own accent, not a path or a URL somebody's output
- * printed, so it never wears the underline a link earns — not on hover, not
- * while ⌘ is held, and not under the triangle or a wide Korean run, whose
- * `::after` draws the line the rules above ask for. What says the pointer is on
- * it is a ground under every run of the row's text at once (`data-link-hover`
- * marks them all, and keeps them while output repaints the row under a
- * resting pointer; `:hover` would mark the one run under it). Only these links
- * change: a URL, a path and any other `zo-task://` row keep the underline above. */
-.term-link[data-href^="zo-task://steps-"] {
-  text-decoration: none;
-  transition: background-color var(--motion-fast) var(--ease-standard);
-}
+/* A zo step row (`zo-task://steps-…`) is lit by a ground under all its runs, never underlined. */
+.term-link[data-href^="zo-task://steps-"],
 .term .term-wide.term-link[data-href^="zo-task://steps-"]::after {
-  text-decoration-line: none;
+  text-decoration: none;
+  transition-property: background-color;
 }
 .term-link[data-href^="zo-task://steps-"][data-link-hover] {
   background-color: color-mix(in srgb, currentColor 16%, transparent);
@@ -19076,13 +19065,6 @@ pre.md-block > .chat-code-deleted { color: var(--syntax-deleted); }
   margin: 0;
   line-height: var(--chat-prose-leading);
   font-size: var(--chat-prose-size);
-  color: var(--ink-chalk);
-}
-
-.helper-tool-name {
-  flex: none;
-  font-weight: 700;
-  font-family: var(--font-ui);
   color: var(--ink-chalk);
 }
 
@@ -59813,9 +59795,6 @@ button.jev-token:hover {
   max-width: 100%;
   padding: 0;
   overflow-x: auto;
-  border: var(--rule-width) solid var(--edge-rule);
-  border-radius: var(--radius-sm);
-  background: var(--surface-well);
 }
 
 .artifacts-tab {
@@ -59825,13 +59804,10 @@ button.jev-token:hover {
   box-sizing: border-box;
   /* 누르는 것은 28px부터(t-36910). */
   min-height: var(--artifact-press-min);
-  padding: 0 var(--space-2);
   border: 0;
   border-radius: calc(var(--radius-sm) - 1px);
   background: none;
   color: var(--ink-mist);
-  font: inherit;
-  font-size: var(--text-xs);
   white-space: nowrap;
   cursor: pointer;
   transition: color var(--motion-fast) var(--ease-standard),
@@ -59843,9 +59819,7 @@ button.jev-token:hover {
 .artifacts-tab:hover { color: var(--ink-chalk); }
 
 .artifacts-tab[aria-selected="true"] {
-  background: var(--surface-raised);
   color: var(--ink-chalk);
-  box-shadow: inset 0 0 0 var(--rule-width) var(--edge-rule);
 }
 
 .artifacts-tab:focus-visible {
