@@ -91,6 +91,15 @@ public enum BackgroundInput {
         return target == foreground ? .inFront : .behind
     }
 
+    /// Which app takes the keys right now. The live answer (accessibility)
+    /// comes first: the workspace's only moves when the main run loop gets a
+    /// turn, which a request thread does not wait for, so it can name the
+    /// target as the app in front after the person left it, or another app
+    /// after they entered it. It answers only when the live read cannot.
+    public static func frontApp(live: () -> Int32?, workspace: () -> Int32?) -> Int32? {
+        live() ?? workspace()
+    }
+
     /// Whether a press may go to the app the person has in front without
     /// their desktop: only the app's own action (`clickAction`) on a control
     /// that is no text field. A field's press asks for its keyboard focus,

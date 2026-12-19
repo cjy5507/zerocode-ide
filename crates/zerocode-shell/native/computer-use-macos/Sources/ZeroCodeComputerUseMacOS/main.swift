@@ -1427,7 +1427,7 @@ final class Provider {
     }
 
     private func actionResult(params: [String: JSONValue], action runAction: () throws -> [String: Any]) throws -> [String: Any] {
-        let foreground = params["background"]?.bool == true ? NSWorkspace.shared.frontmostApplication?.processIdentifier : nil
+        let foreground = params["background"]?.bool == true ? frontPidNow() : nil
         // What the window showed before the act, to tell what the act changed.
         let before = try? cachedSnapshot(params: params)?.snapshot
         let acting = Date()
@@ -1458,7 +1458,7 @@ final class Provider {
         if params["background"]?.bool == true {
             action["background"] = [
                 "requested": true,
-                "foregroundUnchanged": foreground != nil && foreground == NSWorkspace.shared.frontmostApplication?.processIdentifier,
+                "foregroundUnchanged": foreground != nil && foreground == frontPidNow(),
             ]
         }
         if params["deferObservation"]?.bool == true,
@@ -3808,7 +3808,7 @@ final class Provider {
     }
 
     private func isSameForegroundFocus(_ focused: AXUIElement?, in snapshot: Snapshot) -> Bool {
-        let currentFocus = NSWorkspace.shared.frontmostApplication?.processIdentifier == snapshot.app.pid
+        let currentFocus = frontPidNow() == snapshot.app.pid
             ? (appFocusedElement(snapshot.app.pid) ?? systemWideFocusedElement())
             : systemWideFocusedElement()
         guard let focused, let currentFocus else { return false }
@@ -3965,7 +3965,7 @@ final class Provider {
                 }
                 return actual
             }
-            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == snapshot.app.pid else {
+            guard frontPidNow() == snapshot.app.pid else {
                 throw ProviderError.coded("window_not_focused", "the target app is no longer frontmost; no key was sent")
             }
             try requireTargetWindowFocused(snapshot, restoreWindowRequested: false)
@@ -4395,10 +4395,11 @@ final class Provider {
         .coded("requires_foreground", "background input pauses while the person is using the target app or the foreground app is unknown")
     }
 
-    /// Whether a background act's app is the one the person has in front. An
-    /// unknown front app is refused, as it always was.
+    /// Whether a background act's app is the one the person has in front, read
+    /// live (`frontPidNow`): a request thread must not decide on the workspace's
+    /// older answer. An unknown front app is refused, as it always was.
     private func backgroundTargetIsInFront(_ snapshot: Snapshot) throws -> Bool {
-        switch BackgroundInput.admission(target: snapshot.app.pid, foreground: NSWorkspace.shared.frontmostApplication?.processIdentifier) {
+        switch BackgroundInput.admission(target: snapshot.app.pid, foreground: frontPidNow()) {
         case .behind: return false
         case .inFront: return true
         case nil: throw backgroundTargetInUse()
@@ -5694,11 +5695,10 @@ private func recoverWindow(
 /// Which app takes the keys right now. The accessibility answer is live; the
 /// workspace's only moves when the main run loop gets a turn.
 private func frontPidNow() -> pid_t? {
-    if let focused = copyElement(AXUIElementCreateSystemWide(), kAXFocusedApplicationAttribute as String),
-       let pid = pidAttribute(focused) {
-        return pid
-    }
-    return NSWorkspace.shared.frontmostApplication?.processIdentifier
+    BackgroundInput.frontApp(
+        live: { copyElement(AXUIElementCreateSystemWide(), kAXFocusedApplicationAttribute as String).flatMap(pidAttribute) },
+        workspace: { NSWorkspace.shared.frontmostApplication?.processIdentifier }
+    )
 }
 
 /// Whether `pid` came to the front within `timeout`, looking as often as it is cheap to.
@@ -10908,7 +10908,7 @@ enum DesktopBorrowHost {
     }
 
     static func pressPerson() -> PressCertainty.Person? {
-        guard let foreground = NSWorkspace.shared.frontmostApplication?.processIdentifier, foreground > 0 else { return nil }
+        guard let foreground = frontPidNow(), foreground > 0 else { return nil }
         let counts = (pointerEvents + [.keyDown, .keyUp, .flagsChanged]).map {
             CGEventSource.counterForEventType(.hidSystemState, eventType: $0)
         }
@@ -11072,7 +11072,7 @@ enum DesktopSelf {
     }
 
     static func refuseOwnFrontmost() throws {
-        guard let front = NSWorkspace.shared.frontmostApplication, isTrustedZeroCodeApplication(front.processIdentifier) else { return }
+        guard let front = frontPidNow(), isTrustedZeroCodeApplication(front) else { return }
         throw ProviderError.coded("app_blocked", "ZeroCode's own window is frontmost; keys would land in it — activate the app you mean first")
     }
 }
