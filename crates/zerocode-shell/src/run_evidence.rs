@@ -1418,9 +1418,6 @@ mod tests {
         );
     }
 
-    /// Steps are numbered in order across calls, a frame is written under
-    /// the step's number, typed text is kept only as a length, and a refusal
-    /// is a line without a frame.
     /// A walk given the text it will type (`walk --value`, t-197490) is
     /// logged as every typed text is: its count where the text was, the rest
     /// as it was said — and the one table every logger asks
@@ -1493,6 +1490,9 @@ mod tests {
         );
     }
 
+    /// Steps are numbered in order across calls, a frame is written under
+    /// the step's number, typed text is kept only as a length, and a refusal
+    /// is a line without a frame.
     #[test]
     fn steps_are_numbered_framed_and_redacted() {
         let dir = tempfile::tempdir().expect("tempdir");
