@@ -58,6 +58,76 @@ final class BackgroundInputTests: XCTestCase {
         XCTAssertNil(BackgroundInput.admission(target: 0, foreground: 73))
     }
 
+    /// The workspace's front app only moves when the main run loop gets a
+    /// turn, which a request thread does not wait for (t-197076: a background
+    /// Return was refused seven times with ZeroCode in front). Told through
+    /// the live answer first, a target the person left is behind and one they
+    /// are in is in front; the workspace's word counts only when the live
+    /// read cannot be had, and with neither the front app is unknown.
+    func testTheLiveFrontAppDecidesAdmissionAndTheWorkspaceOnlyBacksItUp() {
+        let target: Int32 = 42
+        let other: Int32 = 73
+        func admission(live: Int32?, workspace: Int32?) -> BackgroundInput.Admission? {
+            BackgroundInput.admission(
+                target: target,
+                foreground: BackgroundInput.frontApp(live: { live }, workspace: { workspace })
+            )
+        }
+        XCTAssertEqual(admission(live: other, workspace: target), .behind, "a stale workspace still names the target")
+        XCTAssertEqual(admission(live: target, workspace: other), .inFront, "a stale workspace names the app the person left")
+        XCTAssertEqual(admission(live: target, workspace: target), .inFront)
+        XCTAssertEqual(admission(live: other, workspace: other), .behind)
+        XCTAssertEqual(admission(live: target, workspace: nil), .inFront)
+        XCTAssertEqual(admission(live: other, workspace: nil), .behind)
+        XCTAssertEqual(admission(live: nil, workspace: target), .inFront, "the live read failed: the workspace answers, as it always did")
+        XCTAssertEqual(admission(live: nil, workspace: other), .behind)
+        XCTAssertNil(admission(live: nil, workspace: nil), "an unknown front app is the person's")
+    }
+
+    func testTheWorkspaceIsNotReadWhileTheLiveAnswerIsThere() {
+        var liveReads = 0
+        var workspaceReads = 0
+        let live = BackgroundInput.frontApp(
+            live: { liveReads += 1; return 73 },
+            workspace: { workspaceReads += 1; return 42 }
+        )
+        XCTAssertEqual(live, 73)
+        XCTAssertEqual([liveReads, workspaceReads], [1, 0])
+        let backedUp = BackgroundInput.frontApp(
+            live: { liveReads += 1; return nil },
+            workspace: { workspaceReads += 1; return 42 }
+        )
+        XCTAssertEqual(backedUp, 42)
+        XCTAssertEqual([liveReads, workspaceReads], [2, 1])
+    }
+
+    /// The helper's request threads read the app in front through the one live
+    /// reader (`frontPidNow`: accessibility first, the workspace only as its
+    /// fallback), never through the workspace itself: background admission,
+    /// the press road's look at the person, and the report of whether the
+    /// front moved.
+    func testBackgroundAdmissionReadsTheFrontAppThroughTheOneLiveReader() throws {
+        let source = try helperSource()
+        let admission = try XCTUnwrap(Self.slice(source, from: "private func backgroundTargetIsInFront(", to: "private func standBackInTheirApp()"))
+        XCTAssertTrue(admission.contains("BackgroundInput.admission(target: snapshot.app.pid, foreground: frontPidNow())"))
+        XCTAssertFalse(admission.contains("NSWorkspace"), "the workspace answers only from inside the live reader")
+        XCTAssertTrue(admission.contains("case nil: throw backgroundTargetInUse()"), "an unknown front app is still refused")
+
+        let reader = try XCTUnwrap(Self.slice(source, from: "private func frontPidNow() -> pid_t? {", to: "private func raiseSettled("))
+        let live = try XCTUnwrap(reader.range(of: "live: { copyElement(AXUIElementCreateSystemWide(), kAXFocusedApplicationAttribute as String).flatMap(pidAttribute) }"))
+        let workspace = try XCTUnwrap(reader.range(of: "workspace: { NSWorkspace.shared.frontmostApplication?.processIdentifier }"))
+        XCTAssertTrue(reader.contains("BackgroundInput.frontApp("))
+        XCTAssertLessThan(live.lowerBound, workspace.lowerBound, "accessibility first, the workspace as its fallback")
+
+        let person = try XCTUnwrap(Self.slice(source, from: "static func pressPerson() -> PressCertainty.Person? {", to: "static func reading() -> DesktopBorrow.Reading {"))
+        XCTAssertTrue(person.contains("guard let foreground = frontPidNow(), foreground > 0 else { return nil }"))
+        XCTAssertFalse(person.contains("NSWorkspace"))
+
+        let report = try XCTUnwrap(Self.slice(source, from: "private func actionResult(", to: "if params[\"deferObservation\"]?.bool == true,"))
+        XCTAssertEqual(report.components(separatedBy: "frontPidNow()").count - 1, 2, "the front app before and after a background act is read the same way")
+        XCTAssertFalse(report.contains("NSWorkspace"))
+    }
+
     /// In the app the person has in front only the app's own press of a
     /// control that is no field goes: a field's press would move their
     /// keyboard focus, and a press with no action of the app's own would be a
@@ -212,6 +282,12 @@ final class BackgroundInputTests: XCTestCase {
         let main = here.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("Sources/ZeroCodeComputerUseMacOS/main.swift")
         return try String(contentsOf: main, encoding: .utf8)
+    }
+
+    /// The text between two markers of the helper's source.
+    private static func slice(_ source: String, from start: String, to end: String) -> String? {
+        guard let from = source.range(of: start), let to = source.range(of: end, range: from.upperBound..<source.endIndex) else { return nil }
+        return String(source[from.lowerBound..<to.lowerBound])
     }
 
     func testOneAdvertisedSemanticClickOrNoClick() {
