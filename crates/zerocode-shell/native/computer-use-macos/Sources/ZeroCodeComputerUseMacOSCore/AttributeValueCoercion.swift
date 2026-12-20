@@ -29,14 +29,17 @@ public struct AttributeValueCoercion: Equatable {
     }
 
     public let writeValue: Value
+    public let existingValueDecoded: Bool
 
     public init(existingValue: CFTypeRef?, requested: String) {
         guard let existingValue, let current = Self.decode(existingValue) else {
             writeValue = .string(requested)
+            existingValueDecoded = false
             return
         }
 
         writeValue = Self.coerce(requested, matching: current) ?? .string(requested)
+        existingValueDecoded = true
     }
 
     public func compare(readback: CFTypeRef?) -> ReadbackComparison {
@@ -46,6 +49,22 @@ public struct AttributeValueCoercion: Equatable {
         return actual == writeValue
             ? .match(actualPreview: actual.preview)
             : .mismatch(actualPreview: actual.preview)
+    }
+
+    /// Whether the set-value poll may stop on `comparison`. A match stops it
+    /// and a mismatch does not. A failed read stops it too, except on a text
+    /// field whose value decoded before the write: that field can be read, so
+    /// the failure may be one late answer, and the poll reads again.
+    public func countsAsSettled(_ comparison: ReadbackComparison?, textEntry: Bool) -> Bool {
+        guard let comparison else { return true }
+        switch comparison {
+        case .match:
+            return true
+        case .mismatch:
+            return false
+        case .unsupported:
+            return !(existingValueDecoded && textEntry)
+        }
     }
 
     private static func coerce(_ requested: String, matching current: Value) -> Value? {

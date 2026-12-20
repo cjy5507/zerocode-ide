@@ -143,4 +143,40 @@ final class AttributeValueCoercionTests: XCTestCase {
         XCTAssertEqual(coercion.compare(readback: nil), .unsupported)
         XCTAssertEqual(coercion.compare(readback: ["new"] as CFArray), .unsupported)
     }
+
+    func testExistingValueDecodedSaysWhetherTheFieldReadAsAHandledKindBeforeTheWrite() {
+        let handled: [CFTypeRef] = ["old" as CFString, NSNumber(value: 1), NSNumber(value: 1.5), kCFBooleanFalse]
+        for existing in handled {
+            XCTAssertTrue(AttributeValueCoercion(existingValue: existing, requested: "7").existingValueDecoded)
+        }
+        XCTAssertFalse(AttributeValueCoercion(existingValue: nil, requested: "7").existingValueDecoded)
+        XCTAssertFalse(AttributeValueCoercion(existingValue: [1, 2] as CFArray, requested: "7").existingValueDecoded)
+    }
+
+    func testOnlyAFailedReadbackOfATextFieldThatDecodedBeforeIsNotSettled() {
+        let match = AttributeValueCoercion.ReadbackComparison.match(actualPreview: "new")
+        let mismatch = AttributeValueCoercion.ReadbackComparison.mismatch(actualPreview: "ne")
+        let rows: [(readableBefore: Bool, textEntry: Bool, comparison: AttributeValueCoercion.ReadbackComparison?, settled: Bool)] = [
+            (true, true, match, true),
+            (true, true, mismatch, false),
+            (true, true, .unsupported, false),
+            (true, false, .unsupported, true),
+            (false, true, .unsupported, true),
+            (false, false, .unsupported, true),
+            (true, false, match, true),
+            (true, false, mismatch, false),
+            (false, true, match, true),
+            (false, true, mismatch, false),
+            (true, true, nil, true),
+        ]
+
+        for row in rows {
+            let coercion = AttributeValueCoercion(existingValue: row.readableBefore ? "old" as CFString : nil, requested: "new")
+            XCTAssertEqual(
+                coercion.countsAsSettled(row.comparison, textEntry: row.textEntry),
+                row.settled,
+                "\(row)"
+            )
+        }
+    }
 }
