@@ -5320,7 +5320,6 @@ dependencies = [
  "commands",
  "core-types",
  "crossterm",
- "decision-core",
  "futures-util",
  "image",
  "jsonschema",

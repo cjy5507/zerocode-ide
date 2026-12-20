@@ -216,18 +216,11 @@ tar = "0.4"
 flate2 = "1"
 mimalloc = { version = "=0.1.52", default-features = false }
 
-[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
-# The app selects one native store explicitly instead of relying on keyring's
-# process-global default. This keeps backend choice deterministic and lets
-# tests inject an in-memory implementation without touching a user's vault.
-keyring-core = "=1.0.0"
-
 [target.'cfg(target_os = "macos")'.dependencies]
 # The built-in browsing surface uses CEF on macOS. Keep the exact binary
 # distribution pinned: the Rust wrapper, Chromium framework and sandbox helper
 # must all come from the same CEF build.
 cef = { version = "=152.0.0+152.0.5", features = ["sandbox"] }
-apple-native-keyring-store = { version = "=1.0.1", default-features = false, features = ["keychain"] }
 # InputSource Services is the native fact behind Terminal → Option as Alt.
 # Keep it target-only: other platforms neither show nor consult that setting.
 core-foundation = "0.10"
@@ -381,6 +374,10 @@ arboard = { version = "=3.6.1", default-features = false, features = ["wayland-d
 # memory the machine has, which sets how many conversations the boot wakes on
 # a low-memory one (`low_memory.rs`).
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Power", "Win32_System_Registry", "Win32_System_SystemInformation"] }
+# The app selects one native store explicitly instead of relying on keyring's
+# process-global default. This keeps backend choice deterministic and lets
+# tests inject an in-memory implementation without touching a user's vault.
+keyring-core = "=1.0.0"
 windows-native-keyring-store = "=1.1.0"
 # A handoff's known navigation (t-53155): `Page.navigate` over WebView2's own
 # DevTools call and its NavigationStarting/NavigationCompleted, paired by
