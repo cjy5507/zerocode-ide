@@ -153,8 +153,8 @@ self.phoneWork = function phoneWork(context) {
     if (!rule?.includes("|") || !divider.test(rule) || !rule.includes("-")) return null;
     let end = start + 2;
     while (end < lines.length && lines[end].includes("|") && !FENCE.test(lines[end])) end++;
-    const src = lines.slice(start, end).join("\n");
-    const tokens = self.MDIT.parseBlocks(src);
+    const tableText = lines.slice(start, end).join("\n");
+    const tokens = self.MDIT.parseBlocks(tableText);
     if (tokens[0]?.type !== "table_open" || tokens[0].map[1] !== end - start) return null;
     const rows = [];
     const align = [];
@@ -166,7 +166,7 @@ self.phoneWork = function phoneWork(context) {
         align.push(side === "center" || side === "right" ? side : "left");
       }
     }
-    return { kind: "table", rows, align, src, end };
+    return { kind: "table", rows, align, src: tableText, end };
   }
 
   function blocks(text, open) {
