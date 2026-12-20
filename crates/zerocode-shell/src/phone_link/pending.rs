@@ -316,7 +316,8 @@ impl ZoPrompt {
                 let detail = [reason, target]
                     .into_iter()
                     .filter(|v| !v.is_empty())
-                    .collect::<Vec<_>>()
+                    .map(approval_target)
+                    .collect::<Option<Vec<_>>>()?
                     .join(" · ");
                 Pending::approval(
                     origin,
