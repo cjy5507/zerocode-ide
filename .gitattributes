@@ -6,6 +6,8 @@
 
 # Captured terminal bytes carry their own CR/LF and escapes.
 *.bin binary
+# Cross-reference offsets count exact bytes in the conversation PDF fixture.
+ui/tests/fixtures/conversation-pages.pdf binary
 zo-ide/crates/zo-ide/tests/fixtures/codex-capture-*.txt -text
 
 # A bench task whose whole point is a CRLF file: the model must keep its endings.

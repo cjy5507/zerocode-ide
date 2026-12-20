@@ -222,6 +222,10 @@ pub(crate) const BACKEND_PARTS: &[(&str, &str)] = &[
         include_str!("../../src/cmd/agent_launch.rs"),
     ),
     (
+        "cmd/answer_media.rs",
+        include_str!("../../src/cmd/answer_media.rs"),
+    ),
+    (
         "cmd/api_routers.rs",
         include_str!("../../src/cmd/api_routers.rs"),
     ),

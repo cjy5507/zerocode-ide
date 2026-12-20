@@ -2093,23 +2093,9 @@ function watchCodeBlocks(list) {
   list.addEventListener("focusin", reach);
 }
 
-/* ---- a table in an answer (2026-11-10) ---------------------------------------
- *
- * The person's pick (window artifact p-1c1bbf75726ff227, 「출력 형태」): a table
- * is a frame with a ground under its head, drawn by its own cells so the frame
- * hugs the grid whatever room the table's box takes (shell.css), and it can be
- * taken away as what it is — markdown for a document or an issue, CSV for a
- * sheet. The copy is one mark beside the head row, named twice, shown under
- * the pointer or the keyboard; it opens the two ways as a menu, and says it
- * copied as every copy here does (`copyAndSay`).
- *
- * The mark stands BESIDE the table, in a frame that holds the two — never in
- * a head cell. In the last head cell it covered that cell's words whenever
- * the pointer was on a narrow table (a three-column table lost 「고친 뒤」 to
- * it), it was part of the column header a screen reader names, and on a table
- * wider than its box it scrolled out of sight with the cell. The frame is the
- * block the answer lays out, as a code block's frame is (`dressCodeCopies`);
- * the table inside it is still its own scroll box. */
+/* Keep the existing Markdown/CSV copy beside the table so it stays
+ * available when a wide table scrolls. The optional preview sorts rows
+ * without adding any controls to a cell's text. */
 function dressTables(host) {
   const tables = mdProse !== null ? mdProse.tables : host.querySelectorAll("table.md-table");
   for (const table of tables) {
@@ -2192,9 +2178,15 @@ function tableAsMarkdown(table) {
 
 /* The table as comma-separated values (RFC 4180): a field with a comma, a
  * quote or a line break stands in quotes, its own quotes doubled. */
-function tableAsCsv(table) {
+function tableAsCsv(table, spreadsheet = false) {
+  // A downloaded sheet may interpret a cell as a formula. Plain signed
+  // numbers are data. Keep the original CSV clipboard contract unchanged.
+  const value = (cell) => {
+    const text = cellText(cell);
+    return spreadsheet && /^[=+@-]/.test(text) && !/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)%?$/.test(text) ? "'" + text : text;
+  };
   const field = (text) => (/[",\n\r]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text);
-  return [...table.rows].map((row) => [...row.cells].map((cell) => field(cellText(cell))).join(",")).join("\n");
+  return [...table.rows].map((row) => [...row.cells].map((cell) => field(value(cell))).join(",")).join("\n");
 }
 
 /* ---- the code in a fence wears colours (t-22095) ---------------------------

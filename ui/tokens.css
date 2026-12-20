@@ -2880,6 +2880,17 @@
   --chat-bubble-gap: 4px;
   /* A user-selected conversation size wins. Default sizes follow the pane width in shell.css. */
   --chat-radius-composer: var(--radius-xl);
+  --answer-line: var(--cyan-700);
+  --answer-compare: var(--ink-mist);
+  --answer-tint: color-mix(in srgb, var(--answer-line) 12%, var(--chat-ground));
+  --answer-page: var(--gray-1000);
+  --answer-plot-height: 264px;
+  --answer-plot-min: 180px;
+  --answer-reader-width: 1120px;
+  --answer-focus-figure: 480px;
+  --answer-math-size: 26px;
+  --answer-disabled: 0.45;
+  --answer-zoom-width: 54px;
   --chat-prose-size: var(--chat-prose-pin, var(--term-font-size));
   --chat-prose-leading: 1.65;
   /* Korean characters a line: the measure the reading column was drawn for —
@@ -3633,6 +3644,8 @@
   --chat-composer-edge: var(--edge-rule);
   --chat-sheet-bg: var(--surface-deck);
   --chat-sheet-edge: var(--edge-rule);
+  --answer-line: var(--green-900);
+  --answer-page: var(--background-100);
   --chat-divider: var(--gray-300);
   --chat-work-ink: var(--ink-mist);
   --chat-send-bg: var(--chat-accent);

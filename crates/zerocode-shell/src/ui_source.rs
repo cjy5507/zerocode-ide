@@ -187,6 +187,10 @@ pub(crate) const WINDOW_PARTS: &[(&str, &str)] = &[
     ),
     ("shell-sftp.js", include_str!("../../../ui/shell-sftp.js")),
     (
+        "shell-answer-media.js",
+        include_str!("../../../ui/shell-answer-media.js"),
+    ),
+    (
         "shell-conversation-view.js",
         include_str!("../../../ui/shell-conversation-view.js"),
     ),
