@@ -187,6 +187,19 @@ final class SetValueDeadlineTests: XCTestCase {
         }
     }
 
+    func testSetValuePollReadsAgainOnlyOnATextFieldItsCoercionDecodedBeforeTheWrite() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let code = try String(contentsOf: root.appendingPathComponent("Sources/ZeroCodeComputerUseMacOS/main.swift"), encoding: .utf8)
+        let start = try XCTUnwrap(code.range(of: "private func setValue(params:"))
+        let end = try XCTUnwrap(code.range(of: "private func typeText(params:", range: start.upperBound..<code.endIndex))
+        let setValue = code[start.upperBound..<end.lowerBound]
+        // The poll reads the very element it wrote, and the text-entry flag comes from that record's role.
+        XCTAssertTrue(setValue.contains("AXUIElementSetAttributeValue(record.element, kAXValueAttribute as CFString, value)"))
+        XCTAssertTrue(setValue.contains("coercion.compare(readback: rawAttributeValue(record.element, kAXValueAttribute as String))"))
+        XCTAssertTrue(setValue.contains("matches: { coercion.countsAsSettled($0, textEntry: MarkPin.textEntryRoles.contains(record.role)) }"))
+    }
+
     func testSettlePollAbortsWhenFocusChangesDuringFinalRead() {
         var reads = 0
         var focused = true
