@@ -29,6 +29,10 @@ const FILES = {
   "/phone-assistant.js": ["phone/phone-assistant.js", "text/javascript"],
   "/phone-task.js": ["phone/phone-task.js", "text/javascript"],
   "/markdown.js": ["vendor/markdown.js", "text/javascript"],
+  "/chart.js": ["vendor/chart.js", "text/javascript"],
+  "/diagram.js": ["vendor/diagram.js", "text/javascript"],
+  "/answer-charts.js": ["answer-charts.js", "text/javascript"],
+  "/phone-figures.js": ["phone/phone-figures.js", "text/javascript"],
   "/phone-work.js": ["phone/phone-work.js", "text/javascript"],
   "/tokens.css": ["tokens.css", "text/css"],
 };
@@ -3966,6 +3970,70 @@ export async function testPhonePage(browser, ok) {
           (await page.locator(".work-code-block pre").innerText()).includes("|---|") &&
           (await page.locator(".work-log").innerText()).includes("일반 문장 A | B") &&
           !phone.faults.length, phone.faults.join("\n"));
+      } finally { await phone.close(); }
+    });
+
+    await scene(ok, "offline figures survive streaming, with data, original text and a local PDF preview", async () => {
+      const phone = await appPhone(browser, { bundle, viewport: { width: 350, height: 780 }, colorScheme: "dark" });
+      const { page, answer, sent } = phone;
+      const agent = { id: "direct:gemini", name: "Gemini" };
+      const assistant = { direct: true, key: "figures", scope: "conversation", automation: true,
+        agent: agent.id, providers: [agent] };
+      const update = async (live, events = [], status = "working") => {
+        await answer("/api/assistant", 200, { ...assistant, page: {
+          events, next: status === "idle" ? 2 : 1, status, live,
+        } });
+        await page.clock.runFor(800);
+      };
+      const fence = '~~~chart\n{"type":"area","title":"방문자","labels":["월","화"],"series":[{"name":"명","data":[18,32]}]}';
+      const first = fence + "\n~~~\n\n";
+      const answerText = first + "~~~mermaid\nflowchart TD\nA[수집] --> B[요약]\n~~~\n\n" +
+        "~~~text\n12 ┤   ╭──\n10 ┤ ●─╯\n 8 ┤\n   └───────\n    월   화\n~~~\n\n" +
+        "[보고서](https://example.com/review.pdf?view=1)\n\n~~~chart\n{broken}\n~~~";
+      const plot = page.locator('.work-figure[data-kind="chart"]');
+      try {
+        await answer("/api/status", 200, { name: "PC" });
+        await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, assistant });
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
+        await update(fence, [{ role: "user", text: "비교해 줘" }]);
+        ok("a partial fence does not flash JSON or mount a canvas",
+          await page.locator(".work-drawing").count() === 1 && !await page.locator(".work-log canvas").count() &&
+          !(await page.locator(".work-log").innerText()).includes("labels"));
+        await update(first + "한 줄");
+        await plot.evaluate(el => { window.__plot = el.querySelector("canvas"); });
+        await update(answerText);
+        await update("", [{ role: "assistant", text: answerText }], "idle");
+        ok("the chart draws once and keeps the same canvas through settlement", await plot.evaluate(el =>
+          el.querySelector("canvas") === window.__plot && window.__plot.width > 100 &&
+          window.ZCHART.Chart.getChart(window.__plot)?.data.datasets[0].data.join() === "18,32"));
+        await plot.locator("figcaption button").click();
+        ok("chart data is available without interpreting labels as markup",
+          (await plot.locator("tbody").innerText()).includes("32"));
+        await plot.locator("figcaption button").click();
+        const diagram = page.locator('.work-figure[data-kind="diagram"]');
+        await diagram.locator("img").evaluate(img => img.decode());
+        await diagram.locator("figcaption button").click();
+        ok("diagram is an inert local image and zoom stays in the card",
+          await diagram.evaluate(el => el.querySelector("img").src.startsWith("data:image/svg+xml") &&
+            el.querySelector("answer-plot").scrollWidth > el.clientWidth && document.scrollingElement.scrollWidth <= innerWidth));
+        ok("the old sketch has real size and an invalid chart remains copyable",
+          await page.locator('.work-figure[data-kind="trace"] svg').evaluate(el => el.clientHeight > 60) &&
+          (await page.locator(".work-log").innerText()).includes("{broken}") &&
+          (await page.locator(".work-pdf").innerText()).includes("example.com"));
+        const previews = async () => (await sent()).filter(req => req.path === "previewFigure");
+        await plot.locator(".work-plot-pdf").evaluate(el => el.click());
+        ok("scripts cannot start a preview", (await previews()).length === 0);
+        for (const figure of [plot, diagram, page.locator('.work-figure[data-kind="trace"]')]) {
+          await figure.locator(".work-plot-pdf").click();
+          await answer("previewFigure", 200, null);
+        }
+        const shots = await previews();
+        ok("only the selected image reaches the phone's PDF preview", shots.length === 3 &&
+          shots.every(req => req.method === "DEVICE" && Object.keys(req.body).join() === "jpeg" &&
+            req.body.jpeg.startsWith("/9j/") && req.body.jpeg.length <= 512 * 1024) &&
+          !phone.faults.length, phone.faults.join("\n"));
+        await plot.locator("summary").click();
+        ok("the chart's exact original stays available", (await plot.locator("pre").innerText()) === fence.split("\n")[1]);
       } finally { await phone.close(); }
     });
 

@@ -62,6 +62,36 @@ const ASSETS: &[Asset] = &[
         ),
     },
     Asset {
+        path: "/chart.js",
+        content_type: "text/javascript; charset=utf-8",
+        body: concat!(
+            "/*",
+            include_str!("../../../../ui/vendor/chart-LICENSE"),
+            "*/\n",
+            include_str!("../../../../ui/vendor/chart.js")
+        ),
+    },
+    Asset {
+        path: "/diagram.js",
+        content_type: "text/javascript; charset=utf-8",
+        body: concat!(
+            "/*",
+            include_str!("../../../../ui/vendor/diagram-LICENSE"),
+            "*/\n",
+            include_str!("../../../../ui/vendor/diagram.js")
+        ),
+    },
+    Asset {
+        path: "/answer-charts.js",
+        content_type: "text/javascript; charset=utf-8",
+        body: include_str!("../../../../ui/answer-charts.js"),
+    },
+    Asset {
+        path: "/phone-figures.js",
+        content_type: "text/javascript; charset=utf-8",
+        body: include_str!("../../../../ui/phone/phone-figures.js"),
+    },
+    Asset {
         path: "/phone-work.js",
         content_type: "text/javascript; charset=utf-8",
         body: include_str!("../../../../ui/phone/phone-work.js"),
@@ -2798,6 +2828,10 @@ mod tests {
             "/pair",
             "/phone.js",
             "/markdown.js",
+            "/chart.js",
+            "/diagram.js",
+            "/answer-charts.js",
+            "/phone-figures.js",
             "/phone-work.js",
             "/phone-task.js",
             "/phone-assistant.js",

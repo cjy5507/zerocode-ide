@@ -10,6 +10,7 @@ import 'package:webview_flutter_wkwebview/webview_flutter_wkwebview.dart';
 import 'answer_link.dart';
 import 'bridge.dart';
 import 'device_actions.dart';
+import 'figure_pdf.dart';
 import 'words.dart';
 
 /// The asset bin/bundle_web.dart builds from ui/phone at every build.
@@ -74,6 +75,9 @@ class _PhonePageState extends State<PhonePage> {
     };
     _device = DeviceActions(previewSpeech: _bridge.previewSpeech, openAnswerLink: _openAnswerLink);
     _bridge.onDevice = _device.run;
+    _bridge.previewFigure = (jpeg) async {
+      if (mounted && _shown && !_stopped && !_openingLink) await previewFigurePdf(context, jpeg);
+    };
     // Keep active voice playback alive across app switches (UIBackgroundModes:
     // audio); dispose() still stops all audio when the page closes.
     _lifecycle = AppLifecycleListener(onResume: _bridge.notifyResume);

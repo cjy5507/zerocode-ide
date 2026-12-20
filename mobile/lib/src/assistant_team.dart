@@ -2,6 +2,16 @@ import 'dart:convert';
 
 import 'oauth_flow.dart';
 
+/// Only final answers use the phone's visual vocabulary. Planner tool JSON
+/// and short teammate exchanges keep their own formats.
+const answerFigures =
+    'For trends or numeric comparisons prefer a fenced chart block to ASCII art. '
+    'Use JSON {"type":"line","title":"…","labels":["…"],"series":[{"name":"…","data":[1]}]} '
+    'with line, area, bar, doughnut, pie, radar or scatter. Keep units and exact values, never invent data. '
+    'Clearly label hypothetical scenarios. For processes or relationships use a fenced mermaid block '
+    '(flowchart TD, sequenceDiagram, classDiagram, erDiagram or stateDiagram-v2) with short labels. '
+    'Give the main takeaway in words. Link PDFs by their actual HTTPS address only.';
+
 typedef TeamRequest =
     Future<String> Function(DirectProvider provider, String system, String input, {void Function(String)? onText});
 
@@ -233,7 +243,7 @@ class ResearchTeam {
       changed();
       final result = await ask(
         lead,
-        'Today is $date. $rules $style Synthesize one useful answer from the team reports. '
+        'Today is $date. $rules $style $answerFigures Synthesize one useful answer from the team reports. '
         'Start with the actual answer. Use brief paragraphs, with a compact list only if useful. '
         'For a casual choice, give one recommendation and a short reason. Use tables only for genuine comparisons. '
         'Reflect useful corrections from the discussion and flag unresolved disagreements. '

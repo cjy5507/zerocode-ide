@@ -2472,7 +2472,7 @@ class DirectAssistantService extends ChangeNotifier {
   String _systemFor(List<ToolSpec> offered) {
     final base = _localResults ? _frozenSystem() : (_thread.system ??= _frozenSystem());
     final profile = _personalization(offered);
-    final frozen = profile.isEmpty ? base : '$base $profile';
+    final frozen = [base, answerFigures, if (profile.isNotEmpty) profile].join(' ');
     if (offered.isEmpty) {
       final staleToolHint =
           frozen.contains('You can use the phone through tools') ||

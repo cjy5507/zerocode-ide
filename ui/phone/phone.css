@@ -2669,3 +2669,76 @@ body.kb-open .work-compose:has(.work-entry:focus):has(option[value="follow"]:che
   .work-mode .work-controls { max-height: 56%; }
   .work-log-wrap { min-height: var(--work-hit); }
 }
+
+/* Charts and diagrams stay in the reading column. Only the enlarged
+   diagram scrolls sideways, leaving the rest of the conversation still. */
+.work-figure, .work-drawing, .work-prose a.work-pdf {
+  margin: 0;
+  border: var(--work-keyline);
+  border-radius: 18px;
+  background: var(--surface-deck);
+  padding-inline: var(--space-3);
+  white-space: normal;
+}
+.work-figure { overflow: hidden; position: relative; }
+.work-plot-pdf { position: absolute; right: var(--space-3); bottom: 0; }
+.work-figure:has(.work-plot-source[open]) .work-plot-pdf { display: none; }
+.work-figure > .work-sub:not(:empty) { display: block; margin: 0 0 12px; padding-right: var(--work-hit); }
+.work-figure > .work-sub:empty { display: none; }
+.work-drawing { padding-block: var(--space-4); color: var(--ink-mist); }
+.work-figure figcaption {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 50px;
+  gap: var(--space-2);
+  line-height: 1.4;
+}
+.work-figure figcaption strong { padding-block: 10px; font: var(--type-heading-16); overflow-wrap: anywhere; }
+.work-plot-action, .work-plot-source summary {
+  min-height: var(--work-hit);
+  display: flex;
+  align-items: center;
+  font: var(--type-label-12);
+  color: var(--ink-mist);
+}
+.work-plot-action { min-width: var(--work-hit); justify-content: center; color: var(--signal-you-ink); flex: none; }
+.work-plot-source { border-top: var(--work-keyline); margin-top: 10px; }
+.work-plot-source summary { cursor: pointer; list-style: none; gap: 8px; }
+.work-plot-source summary::-webkit-details-marker { display: none; }
+.work-plot-source summary::before {
+  content: ""; width: 6px; height: 6px; border-right: 1.5px solid; border-bottom: 1.5px solid;
+  transform: rotate(-45deg);
+}
+.work-plot-source[open] summary::before { transform: rotate(45deg); }
+.work-plot-source .work-code-block { margin-bottom: var(--space-3); }
+.work-figure answer-plot { position: relative; display: block; width: 100%; }
+.work-figure[data-kind="chart"] answer-plot { height: clamp(205px, 58vw, 300px); }
+.work-figure .work-md-table { margin-top: var(--space-3); font-variant-numeric: tabular-nums; }
+.work-figure .work-md-table td:not(:first-child) { text-align: end; }
+.work-figure[data-kind="diagram"] answer-plot {
+  overflow: auto;
+  overscroll-behavior: contain;
+  border-radius: 12px;
+  background: radial-gradient(var(--edge-rule) 1px, transparent 1px) 0 0/14px 14px;
+  max-height: 65vh;
+}
+.work-figure img { display: block; width: auto; max-width: 100%; margin: auto; }
+.work-figure .work-plot-large img { width: 175%; max-width: none; }
+.work-log:has(.work-plot-large) { touch-action: pan-x pan-y; }
+.work-figure > svg { display: block; width: 100%; height: auto; stroke: none; fill: var(--signal-you-ink); }
+.work-figure text { fill: var(--ink-mist); font: 12px var(--font-ui); font-variant-numeric: tabular-nums; }
+.work-figure .trace { stroke: var(--signal-you-ink); stroke-width: 2.6; stroke-linecap: round; fill: none; }
+.work-figure .grid { stroke-width: 1; stroke: var(--edge-rule); stroke-dasharray: 3 4; }
+.work-prose a.work-pdf {
+  display: flex; gap: 12px; align-items: center; text-decoration: none;
+  padding-block: 11px; color: var(--ink-chalk); margin-block: 6px; line-height: 1.45;
+}
+.work-pdf b {
+  padding: 13px 6px; border-radius: 8px; background: var(--diff-del-surface);
+  color: var(--signal-halt-ink); font: var(--type-label-12);
+}
+.work-pdf span { flex: 1; min-width: 0; }
+.work-pdf strong { font-weight: 600; }
+.work-pdf small { display: block; color: var(--ink-mist); overflow-wrap: anywhere; }
+.work-pdf svg { width: 18px; height: 18px; fill: none; stroke: var(--ink-mist); stroke-width: 2; }

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'app_input.dart' show isValidJpegBase64;
 import 'proactive_alerts.dart' show osPermissionIds;
 import 'protocol.dart';
 
@@ -117,11 +118,12 @@ class PhoneBridge {
   /// pass credentials or see the result of a login.
   Future<void> Function()? openAccounts;
   Future<void> Function()? openPersonalization;
+  Future<void> Function(String jpeg)? previewFigure;
   Future<bool> Function()? hasUnsentInput;
 
   /// Only a standalone page can return to the start screen.
   void Function()? onHome;
-  bool _settingsOpen = false;
+  bool _panelOpen = false;
 
   bool get isClosed => _closed;
 
@@ -131,6 +133,7 @@ class PhoneBridge {
     _listening = null;
     openAccounts = null;
     openPersonalization = null;
+    previewFigure = null;
     hasUnsentInput = null;
     onHome = null;
     _inFlight.clear();
@@ -162,18 +165,26 @@ class PhoneBridge {
       onHome!();
       return;
     }
+    // A preview is local like settings, with a single bounded picture.
+    // The page cannot specify a destination or trigger a share.
+    final preview = previewFigure;
+    final jpeg = body is Map<String, dynamic> && body.length == 1 ? body['jpeg'] : null;
+    final figure = known && method == 'DEVICE' && path == 'previewFigure' && onDevice != null;
     final open = switch (path) {
+      'previewFigure' when figure && preview != null && jpeg is String && isValidJpegBase64(jpeg) => () => preview(
+        jpeg,
+      ),
       'accounts' => openAccounts,
       'personalization' => openPersonalization,
       _ => null,
     };
-    if (localControl && open != null) {
-      if (_settingsOpen || _inFlight.length >= maxInFlight) {
+    if ((localControl || figure) && open != null) {
+      if (_panelOpen || _inFlight.length >= maxInFlight) {
         _answer(id, 409, null);
         return;
       }
-      _settingsOpen = true;
-      unawaited(Future.sync(open).catchError((Object _) {}).whenComplete(() => _settingsOpen = false));
+      _panelOpen = true;
+      unawaited(Future.sync(open).catchError((Object _) {}).whenComplete(() => _panelOpen = false));
       _answer(id, 200, null);
       return;
     }

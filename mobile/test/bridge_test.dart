@@ -61,6 +61,39 @@ void main() {
     expect(rig.sent, isEmpty);
   });
 
+  test('one preview accepts a bounded picture only and cannot send or share it', () async {
+    final rig = BridgeRig();
+    final showing = Completer<void>();
+    final previews = <String>[];
+    rig.bridge.onDevice = (_, _) => throw StateError('unexpected device action');
+    rig.bridge.previewFigure = (jpeg) {
+      previews.add(jpeg);
+      return showing.future;
+    };
+    void ask(int id, Object? args, [String method = 'DEVICE']) =>
+        rig.post({'id': id, 'method': method, 'path': 'previewFigure', 'body': args});
+    final jpeg = base64Encode([0xff, 0xd8, 0xff, 0xe0, ...List.filled(maxRequestBody, 0)]);
+    final valid = {'jpeg': jpeg};
+    ask(1, {'jpeg': 'plain text'});
+    ask(2, {...valid, 'share': true});
+    ask(3, {'jpeg': jpeg * (maxPhotoBase64 ~/ jpeg.length + 1)});
+    ask(4, valid, 'POST');
+    ask(5, valid);
+    ask(6, valid);
+    expect(previews, [jpeg]);
+    expect(rig.scripts, [
+      for (var id = 1; id <= 4; id++) replyScript(id, 0, null),
+      replyScript(5, 200, null),
+      replyScript(6, 409, null),
+    ]);
+    showing.complete();
+    await settle();
+    rig.bridge.close();
+    ask(7, valid);
+    expect(previews, [jpeg]);
+    expect(rig.sent, isEmpty);
+  });
+
   test('account management is local, takes no data and opens once until closed', () async {
     final rig = BridgeRig();
     final showing = Completer<void>();

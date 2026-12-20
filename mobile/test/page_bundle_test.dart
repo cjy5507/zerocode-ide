@@ -33,7 +33,9 @@ const files = {
 
 /// The inline blocks of a page and the hashes its policy allows, per kind.
 ({List<String> blocks, List<String> allowed}) inline(String page, String tag, String directive) {
-  final blocks = RegExp('<$tag>([\\s\\S]*?)</$tag>').allMatches(page).map((match) => match[1]!).toList();
+  // SVG style strings in the diagram script are not styles in the document.
+  final html = tag == 'style' ? page.replaceAll(RegExp(r'<script>[\s\S]*?</script>'), '') : page;
+  final blocks = RegExp('<$tag>([\\s\\S]*?)</$tag>').allMatches(html).map((match) => match[1]!).toList();
   final policy = RegExp(r'Content-Security-Policy" content="([^"]*)"').firstMatch(page)![1]!;
   final allowed = policy
       .split('; ')

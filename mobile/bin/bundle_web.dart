@@ -37,6 +37,10 @@ const pageFiles = {
   '/phone-assistant.js': 'phone/phone-assistant.js',
   '/phone-task.js': 'phone/phone-task.js',
   '/markdown.js': 'vendor/markdown.js',
+  '/chart.js': 'vendor/chart.js',
+  '/diagram.js': 'vendor/diagram.js',
+  '/answer-charts.js': 'answer-charts.js',
+  '/phone-figures.js': 'phone/phone-figures.js',
   '/phone-work.js': 'phone/phone-work.js',
   '/phone.js': 'phone/phone.js',
 };
@@ -168,7 +172,9 @@ String bundleCheckout({required String ui, bool requireBridge = false}) {
   final marks = Directory('$ui/marks').listSync(followLinks: false).whereType<File>().toList()
     ..sort((a, b) => a.path.compareTo(b.path));
   final tags = StringBuffer()..writeln('<!-- ${read("marks/LICENSE-lobe-icons.txt")} -->');
-  tags.writeln('<!-- ${read("vendor/markdown-LICENSE")} -->');
+  for (final script in pageFiles.values.where((file) => file.startsWith('vendor/'))) {
+    tags.writeln('<!-- ${read(script.replaceFirst('.js', '-LICENSE'))} -->');
+  }
   final template = read('phone/mark.html');
   for (final file in marks) {
     final id = RegExp(r'^([a-z0-9-]+)\.svg$').firstMatch(file.uri.pathSegments.last)?[1];

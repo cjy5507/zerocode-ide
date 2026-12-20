@@ -185,7 +185,7 @@ self.phoneWork = function phoneWork(context) {
       if (fence) {
         let end = i + 1;
         while (end < lines.length && !closes(lines[end], fence[1])) end++;
-        out.push({ kind: "code", lang: fence[2], text: lines.slice(i + 1, end).join("\n"), src: lines.slice(i, end + 1).join("\n"), at: starts[i] });
+        out.push({ kind: "code", lang: fence[2], closed: end < lines.length, text: lines.slice(i + 1, end).join("\n"), src: lines.slice(i, end + 1).join("\n"), at: starts[i] });
         i = end + 1;
         continue;
       }
@@ -253,7 +253,9 @@ self.phoneWork = function phoneWork(context) {
         afterFence = Math.min(at, text.length);
       }
     }
-    if (open) return text + "\n" + open;
+    // blocks() already handles an open fence. A synthetic closing line
+    // would cause a partial diagram to be laid out on every frame.
+    if (open) return text;
     const cut = text.lastIndexOf("\n\n");
     const start = Math.max(cut < 0 ? 0 : cut + 2, afterFence);
     let tail = text.slice(start);
@@ -469,6 +471,14 @@ self.phoneWork = function phoneWork(context) {
   function linkTo(words, href) {
     const link = node("a", "", words);
     link.setAttribute("href", href);
+    const address = safeHttpsUrl(href);
+    if (address && publicAddress(address) && /\.pdf$/i.test(new URL(address).pathname)) {
+      const file = new URL(address);
+      const title = words === href ? file.pathname.split("/").pop() : words;
+      link.className = "work-pdf";
+      link.replaceChildren(node("b", "", "PDF"), node("span", "", node("strong", "", title),
+        node("small", "", file.hostname)), icon("next"));
+    }
     link.target = "_blank";
     link.rel = "noopener noreferrer";
     if (device) {
@@ -624,7 +634,8 @@ self.phoneWork = function phoneWork(context) {
         }));
         head.append(press);
       }
-      return node("div", "work-code-block", head, node("pre", "", node("code", "", block.text)));
+      const raw = node("div", "work-code-block", head, node("pre", "", node("code", "", block.text)));
+      return self.phoneFigures(block, open, raw, { node, button, t, device }) || raw;
     }
     if (block.kind === "hr") return node("hr", "work-md-rule");
     if (block.kind === "h") return node("h3", "work-md-h", ...inline(block.text, open));
@@ -654,7 +665,7 @@ self.phoneWork = function phoneWork(context) {
     const tail = from ? text.slice(from) : text;
     const parts = blocks(streaming && open ? remend(tail) : tail, open);
     const was = drawn.srcs;
-    const live = (i) => open && i === parts.length - 1;
+    const live = (i) => open && !parts[i].closed && i === parts.length - 1;
     const seals = parts.map((part, i) => live(i) ? `${part.src}\u0000` : part.src);
     parts.forEach((part, i) => {
       const at = kept + i;
@@ -662,7 +673,7 @@ self.phoneWork = function phoneWork(context) {
       if (old && was[at] === seals[i]) return;
       const fresh = part.kind === "table" ? drawTable(part, live(i), old) : drawBlock(part, live(i));
       if (old === fresh) return;
-      if (streaming && old && at < was.length && old.tagName === fresh.tagName &&
+      if (streaming && old && at < was.length && old.tagName === fresh.tagName && old.tagName !== "FIGURE" &&
           old.classList.contains("work-md-table") === fresh.classList.contains("work-md-table")) {
         old.replaceChildren(...fresh.childNodes);
         if (old.tagName === "OL") old.start = fresh.start;
