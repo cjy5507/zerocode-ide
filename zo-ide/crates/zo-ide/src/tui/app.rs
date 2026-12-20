@@ -7307,6 +7307,7 @@ impl Ui {
                         },
                         activity.hook_input(summary),
                         input_print.as_deref(),
+                        super::activity::launched_agent(preview),
                         &activity.started_card(),
                         session_id,
                     );
@@ -11922,6 +11923,7 @@ mod tests {
                 "tool_name": bash,
                 "tool_use_id": "toolu_1",
                 "tool_input": "grep",
+                "nested_agent": "",
                 "activity": {
                     "verb": "bash",
                     "target": "grep -n a x",
@@ -11935,6 +11937,43 @@ mod tests {
             posted[1].payload,
             json!({ "tool_name": bash, "tool_use_id": "toolu_1", "session_id": "session-a" })
         );
+    }
+
+    /// The working line shows a command's first word, and by that word
+    /// `agy --help` and a real run are one command: the window drew a probe as
+    /// an agent at work, and never saw it end (2026-12-20). So a shell start
+    /// also says what its whole command launches, read the way the window
+    /// reads a command; a call that is no shell command says none.
+    #[test]
+    fn a_shell_start_says_what_its_whole_command_launches() {
+        let (mut ui, captured) = hooked_ui();
+        let ids = BlockIdGen::default();
+        for (call_id, name, input) in [
+            ("toolu_1", "bash", json!({ "command": "agy --help 2>&1 | head -45" })),
+            ("toolu_2", "bash", json!({ "command": "agy -p 'hi'" })),
+            ("toolu_3", "bash", json!({ "command": "ls -la && codex exec hi" })),
+            ("toolu_4", "read_file", json!({ "path": "/repo/src/a.rs" })),
+        ] {
+            for block in parsed_call(&ids, call_id, name, &input, true) {
+                arrive(&mut ui, block);
+            }
+        }
+
+        let starts = tool_starts(&captured);
+        assert_eq!(starts.len(), 4, "{starts:?}");
+        let launches = zerocode_core::hook::NESTED_AGENT_KEY;
+        assert_eq!(starts[0]["tool_input"], "agy");
+        assert_eq!(starts[0][launches], "");
+        assert_eq!(starts[1]["tool_input"], "agy");
+        assert_eq!(starts[1][launches], "antigravity");
+        assert_eq!(starts[2]["tool_input"], "ls");
+        assert_eq!(starts[2][launches], "codex");
+        assert!(starts[3].get(launches).is_none(), "{:?}", starts[3]);
+        // And the window reads each start the way zo meant it.
+        let read = |at: usize| zerocode_core::hook::nested_agent_in(&starts[at].to_string());
+        assert_eq!(read(0), None);
+        assert_eq!(read(1), Some(zerocode_core::AgentKind::Antigravity));
+        assert_eq!(read(2), Some(zerocode_core::AgentKind::Codex));
     }
 
     #[test]

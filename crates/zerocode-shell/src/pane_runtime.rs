@@ -571,14 +571,21 @@ pub(super) async fn hook_loop(
             // clamp: `cd /<a long path> && codex exec …` named no agent at
             // all, so no page opened and every report that child sent was
             // taken for the pane's own.
+            //
+            // A vendor whose input is not the command says the answer itself:
+            // zo sends the first word its working line shows, where
+            // `agy --help` and a real run are one command, and beside it what
+            // the whole command launches, read with the same classifier.
             let nested = (activity.verb == zerocode_core::hook::Tool::Bash)
-                .then(|| {
-                    zerocode_core::hook::worker_command(&envelope.payload)
-                        .as_deref()
-                        .and_then(zerocode_core::hook::nested_agent_of)
-                })
+                .then(|| zerocode_core::hook::nested_agent_in(&envelope.payload))
                 .flatten()
-                .zip(hooks::term_of_pane_key(&envelope.pane_key));
+                .zip(hooks::term_of_pane_key(&envelope.pane_key))
+                // An END that names no command (zo's says a Bash call's id and
+                // nothing of its input) still ends the run that call opened.
+                .or_else(|| {
+                    let term = hooks::term_of_pane_key(&envelope.pane_key)?;
+                    hooks::run_ended_by_call(&app.state::<AppState>().workers(), term, &activity)
+                });
             crumbs::record(
                 "hook",
                 format_args!("agent={} tool={:?}", envelope.agent.slug(), activity.verb),

@@ -129,6 +129,21 @@ pub fn file_of(preview: &ToolPreview) -> Option<&str> {
     }
 }
 
+/// The agent a shell call's whole command launches, as the window reads a
+/// command (`zerocode_core::hook::nested_agent_of`): that agent's name, or an
+/// empty word for a command that launches none. The hook shows the command's
+/// first word, and by that word `agy --help` and a real run are one command,
+/// so a start says this beside it. No other call launches one.
+#[must_use]
+pub fn launched_agent(preview: &ToolPreview) -> Option<&'static str> {
+    match preview {
+        ToolPreview::Bash { command, .. } => {
+            Some(zerocode_core::hook::nested_agent_of(command).map_or("", zerocode_core::AgentKind::slug))
+        }
+        _ => None,
+    }
+}
+
 /// A tool's name as the person reads it: a core tool's general name in any
 /// spelling (`core_types::tool_names`), any other tool as called.
 fn display_tool(tool: &str) -> String {
@@ -219,8 +234,9 @@ pub(super) fn path_tail(path: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::Activity;
+    use super::{launched_agent, Activity};
     use crate::tui::view::StatusActivity;
+    use runtime::message_stream::ToolPreview;
     use std::time::Duration;
 
     #[test]
@@ -299,5 +315,19 @@ mod tests {
         let fetch = Activity::new("WebFetch", Some("https://example.com"));
         assert_eq!(fetch.wire_verb(), "WebFetch");
         assert_eq!(Activity::new("mcp__docs__search", None).wire_verb(), "mcp__docs__search");
+    }
+
+    /// The word the hook shows is `agy` for a probe and for a run; the whole
+    /// command tells them apart, read the way the window reads a command.
+    #[test]
+    fn a_shell_command_is_read_whole_for_the_agent_it_launches() {
+        let bash = |command: &str| ToolPreview::Bash { command: command.to_string(), description: None };
+        assert_eq!(Activity::from_preview("Bash", &bash("agy --help 2>&1 | head -45")).hook_input(""), "agy");
+        assert_eq!(launched_agent(&bash("agy --help 2>&1 | head -45")), Some(""));
+        assert_eq!(launched_agent(&bash("agy -p 'hi'")), Some("antigravity"));
+        assert_eq!(launched_agent(&bash("ls -la && codex exec hi")), Some("codex"));
+        assert_eq!(launched_agent(&bash("cargo test")), Some(""));
+        let read = ToolPreview::Read { path: "src/a.rs".to_string(), range: None };
+        assert_eq!(launched_agent(&read), None);
     }
 }

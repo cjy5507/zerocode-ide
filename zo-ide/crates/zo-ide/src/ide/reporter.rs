@@ -699,11 +699,16 @@ impl HookReporter {
     /// never the input — sent under [`INPUT_PRINT_KEY`] so that the window's
     /// step gate can tell apart calls this compact `tool_input` draws alike; a
     /// block that carried none sends none.
+    /// `launches` is what a shell call's whole command launches
+    /// (`tui::activity::launched_agent`), sent under the key the window reads
+    /// (`zerocode_core::hook::NESTED_AGENT_KEY`): by the first word alone the
+    /// window drew `agy --help` as an agent's run. No other call says one.
     pub fn pre_tool_use(
         &self,
         call: ToolCallFacts<'_>,
         tool_input: &str,
         input_print: Option<&str>,
+        launches: Option<&str>,
         activity: &crate::ide::channel::state::ActivityCard,
         session_id: &str,
     ) {
@@ -716,6 +721,9 @@ impl HookReporter {
         });
         if let Some(print) = input_print {
             payload[INPUT_PRINT_KEY] = serde_json::Value::from(print);
+        }
+        if let Some(agent) = launches {
+            payload[zerocode_core::hook::NESTED_AGENT_KEY] = serde_json::Value::from(agent);
         }
         self.post("PreToolUse", payload);
     }
@@ -1178,6 +1186,7 @@ mod tests {
             },
             "tui/view.rs",
             None,
+            None,
             &activity,
             "s-activity",
         );
@@ -1209,6 +1218,10 @@ mod tests {
         );
         assert_eq!(envelope.payload["session_id"], "s-activity");
         assert!(envelope.payload.get(INPUT_PRINT_KEY).is_none(), "a start with no print says none");
+        assert!(
+            envelope.payload.get(zerocode_core::hook::NESTED_AGENT_KEY).is_none(),
+            "a start that is no shell command says no agent"
+        );
     }
 
     /// A tool call's start and its end say the same id, in Claude's spelling,
@@ -1235,9 +1248,9 @@ mod tests {
             name: "Bash",
             file: None,
         };
-        reporter.pre_tool_use(edit, "tui/view.rs", None, &card("edit", "tui/view.rs"), "s-1");
+        reporter.pre_tool_use(edit, "tui/view.rs", None, None, &card("edit", "tui/view.rs"), "s-1");
         reporter.post_tool_use(edit, false, "s-1");
-        reporter.pre_tool_use(bash, "cargo", None, &card("bash", "cargo"), "s-1");
+        reporter.pre_tool_use(bash, "cargo", None, Some(""), &card("bash", "cargo"), "s-1");
         reporter.post_tool_use(bash, true, "s-1");
 
         let posted = captured.lock().expect("capture");
@@ -1265,6 +1278,12 @@ mod tests {
         // No file: the compact input as before on the start, nothing on the end.
         assert_eq!(posted[2].payload["tool_input"], "cargo");
         assert!(posted[3].payload.get("tool_input").is_none());
+        // What the shell command launches rides the start alone, as the window
+        // reads it: the end is found by the id the two share.
+        let launches = zerocode_core::hook::NESTED_AGENT_KEY;
+        assert_eq!(posted[2].payload[launches], "");
+        assert!(posted[3].payload.get(launches).is_none());
+        assert_eq!(zerocode_core::hook::nested_agent_in(&posted[2].payload.to_string()), None);
     }
 
     #[test]

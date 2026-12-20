@@ -20,7 +20,7 @@ fn a_tool_start_and_its_end_name_the_tool_the_general_way() {
         name: "read_file",
         file: Some("/repo/src/a.rs"),
     };
-    reporter.pre_tool_use(read, "src/a.rs", None, &card, "s-1");
+    reporter.pre_tool_use(read, "src/a.rs", None, None, &card, "s-1");
     reporter.post_tool_use(read, false, "s-1");
     reporter.permission_request("edit_file", "writes src/a.rs", "s-1");
 

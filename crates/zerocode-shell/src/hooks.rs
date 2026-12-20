@@ -2451,6 +2451,32 @@ pub fn any_helper_running(rows: &[SubagentRow]) -> bool {
     rows.iter().any(|row| row.state == SubagentState::Running)
 }
 
+/// The nested run a tool call's END closes when the end names no command.
+///
+/// A run is discovered by the command that launches it, and its end was found
+/// the same way, by reading the command a second time. zo's `PostToolUse`
+/// says a Bash call's id and nothing of its input, so there was nothing to
+/// read: the run's row stayed running, and a running row holds its pane at
+/// working. The id is on both ends and the start filed the run under it
+/// (`open`, the window's nested runs by call id): an end carrying that id in
+/// the pane that opened the run is the run's end.
+#[must_use]
+pub fn run_ended_by_call(
+    open: &std::collections::HashMap<String, (u32, &'static str)>,
+    term: u32,
+    activity: &zerocode_core::hook::Activity,
+) -> Option<(AgentKind, u32)> {
+    use zerocode_core::hook::Phase;
+    if !matches!(activity.phase, Phase::Finished | Phase::Failed) {
+        return None;
+    }
+    let (seat, vendor) = open.get(activity.call.as_deref()?)?;
+    if *seat != term {
+        return None;
+    }
+    AgentKind::from_slug(vendor).map(|kind| (kind, term))
+}
+
 /// Fold a vendor's WHOLE roster — zo's `subagents` frame names every helper
 /// that is running, and only those — into the rows held for the pane. A
 /// listed id is running (a new row, or the old one with its name and
@@ -4693,6 +4719,56 @@ pub(crate) mod tests {
         assert!(close_helper_row(&mut crowded, "last", false));
         assert_eq!(crowded.len(), MAX_DONE_HELPERS);
         assert_eq!(crowded.last().map(|row| row.id.as_str()), Some("last"));
+    }
+
+    /// zo's tool END says the call's id and, for a Bash call, nothing of its
+    /// input (`a_tool_start_and_its_end_say_the_same_call_id_and_the_whole_path`
+    /// in zo's reporter). The run that call opened is found by the id: read by
+    /// its command alone the end named no agent, the row never finished, and
+    /// its pane stayed at working after the turn ended (2026-12-20: two
+    /// `agy --help` calls, two Antigravity rows running for good).
+    #[test]
+    fn an_end_that_names_no_command_ends_the_run_its_call_opened() {
+        let start =
+            r#"{"tool_name":"Bash","tool_use_id":"call_8","tool_input":"agy","session_id":"s-1"}"#;
+        let end = r#"{"tool_name":"Bash","tool_use_id":"call_8","session_id":"s-1"}"#;
+        let said = |event: &str, payload: &str| {
+            zerocode_core::hook::activity_of(event, payload).expect("a tool event")
+        };
+        // What the end says of its command: nothing, so nothing names an agent.
+        assert_eq!(zerocode_core::hook::worker_command(end), None);
+        let open = std::collections::HashMap::from([
+            ("call_8".to_string(), (19, AgentKind::Antigravity.slug())),
+            ("call_9".to_string(), (7, AgentKind::Codex.slug())),
+        ]);
+        assert_eq!(
+            run_ended_by_call(&open, 19, &said("PostToolUse", end)),
+            Some((AgentKind::Antigravity, 19))
+        );
+        assert_eq!(
+            run_ended_by_call(&open, 19, &said("PostToolUseFailure", end)),
+            Some((AgentKind::Antigravity, 19)),
+            "a failed call is an end too"
+        );
+        // A start opens a run and ends none, whatever id it carries.
+        assert_eq!(
+            run_ended_by_call(&open, 19, &said("PreToolUse", start)),
+            None
+        );
+        // Another pane's run is not this pane's to end, and a call that opened
+        // no run ends none.
+        assert_eq!(run_ended_by_call(&open, 7, &said("PostToolUse", end)), None);
+        let other = r#"{"tool_name":"Bash","tool_use_id":"call_1","session_id":"s-1"}"#;
+        assert_eq!(
+            run_ended_by_call(&open, 19, &said("PostToolUse", other)),
+            None
+        );
+        // An end that names no call cannot be told from any other.
+        let nameless = r#"{"tool_name":"Bash","session_id":"s-1"}"#;
+        assert_eq!(
+            run_ended_by_call(&open, 19, &said("PostToolUse", nameless)),
+            None
+        );
     }
 
     /// A frame is the whole of ITS registry and nobody else's. Two zo sessions
