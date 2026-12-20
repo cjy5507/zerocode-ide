@@ -1044,6 +1044,9 @@ class _AnthropicReader implements _Reader {
         final block = event['content_block'];
         if (block is Map<String, dynamic>) _blocks[index] = Map.of(block);
         if (block is Map && block['type'] == 'tool_use') _inputs[index] = StringBuffer();
+        if (block case {'type': 'text', 'text': final String words} when words.isNotEmpty) {
+          onText(words);
+        }
       case 'content_block_delta':
         final block = _blocks[index];
         final delta = event['delta'];
@@ -3164,10 +3167,11 @@ class DirectAssistantService extends ChangeNotifier {
     final photo = body['photo'];
     if (photo != null && (photo is! String || !_isJpeg(photo))) return _refuse('photo-invalid');
     ResearchTeam? team;
-    if (body.containsKey('team') || body.containsKey('search')) {
+    if (body.containsKey('team') || body.containsKey('search') || body.containsKey('discuss')) {
       if (photo != null ||
           _pending != null ||
           _status == 'asking' ||
+          (body['discuss'] != null && body['discuss'] is! bool) ||
           (body['search'] != null && body['search'] is! bool)) {
         return _invalid;
       }
@@ -3179,6 +3183,7 @@ class DirectAssistantService extends ChangeNotifier {
         members: body['team'],
         turn: _log.length,
         search: search,
+        discuss: body['discuss'] == true,
       );
       if (team == null) return _refuse('team-changed');
     }
@@ -3386,7 +3391,7 @@ class DirectAssistantService extends ChangeNotifier {
     DirectProvider provider, {
     String? system,
     String? input,
-    bool stream = true,
+    void Function(String)? onText,
     bool refreshed = false,
   }) async {
     final epoch = _authEpoch[provider] ?? 0;
@@ -3407,9 +3412,8 @@ class DirectAssistantService extends ChangeNotifier {
         tools: offered,
         onText: (text) {
           started = true;
-          if (!stream || run != _run || abort.cancelled) return;
-          _live += text;
-          _bump();
+          if (run != _run || abort.cancelled) return;
+          onText?.call(text);
         },
         abort: abort,
       );
@@ -3421,12 +3425,17 @@ class DirectAssistantService extends ChangeNotifier {
           credential.canRefresh &&
           (_authEpoch[provider] ?? 0) == epoch &&
           identical(_credentials[provider], credential)) {
-        return _ask(run, provider, system: system, input: input, stream: stream, refreshed: true);
+        return _ask(run, provider, system: system, input: input, onText: onText, refreshed: true);
       }
       rethrow;
     } finally {
       _requests.remove(abort);
     }
+  }
+
+  void _appendLive(String text) {
+    _live += text;
+    _bump();
   }
 
   bool get _canResearchWeb => device != null && pageOpen() && tools.offered().any((spec) => spec.wire == 'web_search');
@@ -3445,8 +3454,9 @@ class DirectAssistantService extends ChangeNotifier {
           final result = await _web.lookup(query);
           return current() && _canResearchWeb ? result : null;
         },
-        ask: (provider, system, input, {required stream}) async {
-          final reply = await _ask(run, provider, system: system, input: input, stream: stream);
+        onSummary: _appendLive,
+        ask: (provider, system, input, {onText}) async {
+          final reply = await _ask(run, provider, system: system, input: input, onText: onText);
           if (reply.calls.isNotEmpty || !reply.runTools) throw const LlmError(0, 'incomplete');
           return reply.text;
         },
@@ -3483,7 +3493,7 @@ class DirectAssistantService extends ChangeNotifier {
     }
     final LlmReply reply;
     try {
-      reply = await _ask(run, provider);
+      reply = await _ask(run, provider, onText: _appendLive);
     } catch (error) {
       if (run != _run) return;
       // Only an actionable category goes to the page, never a provider

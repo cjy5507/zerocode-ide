@@ -28,6 +28,7 @@ const FILES = {
   "/phone-i18n.js": ["phone/phone-i18n.js", "text/javascript"],
   "/phone-assistant.js": ["phone/phone-assistant.js", "text/javascript"],
   "/phone-task.js": ["phone/phone-task.js", "text/javascript"],
+  "/markdown.js": ["vendor/markdown.js", "text/javascript"],
   "/phone-work.js": ["phone/phone-work.js", "text/javascript"],
   "/tokens.css": ["tokens.css", "text/css"],
 };
@@ -3914,8 +3915,60 @@ export async function testPhonePage(browser, ok) {
     });
 
 
+    await scene(ok, "mobile streaming tables keep their rows and final scroll position", async () => {
+      const phone = await appPhone(browser, { bundle, viewport: { width: 390, height: 844 }, colorScheme: "dark" });
+      const { page, answer } = phone;
+      const agent = { id: "direct:gemini", name: "Gemini" };
+      const assistant = { direct: true, key: "local-table", scope: "conversation", automation: true,
+        agent: agent.id, providers: [agent] };
+      const update = async (live, events = [], status = "working") => {
+        await answer("/api/assistant", 200, { ...assistant, page: {
+          events, next: status === "idle" ? 2 : 1, status, live,
+        } });
+        await page.clock.runFor(400);
+      };
+      const begin = "따뜻한 국물이 당긴다면 **만두 우동**을 추천해요.\n\n";
+      const head = "| 메뉴 | 언제 추천해요? | 곁들임 |\n|:---|:---|---:|\n";
+      const first = "| **만두 우동** | 든든하게 | 김치 |\n";
+      const body = "| 순두부찌개 | 얼큰하게 | 계란말이 |\n| 밀푀유나베 | 담백하게 | 폰즈 |\n";
+      const answerText = begin + head + first + body;
+      try {
+        await answer("/api/status", 200, { name: "PC" });
+        await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, assistant });
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
+        await update(begin + head.slice(0, -5), [{ role: "user", text: "저녁 메뉴를 비교해 줘" }]);
+        const box = page.locator(".work-log .work-stream .work-prose");
+        ok("an unfinished separator never flashes literal pipes", !(await box.innerText()).includes("|"));
+        await update(begin + head + first + "| 순두부찌개 | 얼");
+        const table = page.locator(".work-log .work-md-table").first();
+        await table.evaluate((el) => { window.__table = el; window.__firstRow = el.querySelector("tbody tr"); });
+        await update(answerText);
+        ok("growing rows retain completed cells, Markdown and alignment",
+          await table.evaluate((el) => el === window.__table && el.querySelector("tbody tr") === window.__firstRow &&
+            el.querySelectorAll("tbody tr").length === 3 && el.querySelector("th:last-child").dataset.align === "right" &&
+            el.querySelector("td strong").textContent === "만두 우동"));
+        if (process.env.PHONE_SHOTS) await page.screenshot({
+          path: join(process.env.PHONE_SHOTS, "answer-table.png"), animations: "disabled",
+        });
+        const wide = "A | B | C | D | E\n---|---|---|---|---\na\\|b | 2 | 3 | 4 | 5\n";
+        const full = answerText + "\n" + wide + "\n~~~text\n|a|b|\n|---|---|\n~~~\n\n일반 문장 A | B";
+        await page.setViewportSize({ width: 320, height: 620 });
+        await update(full);
+        const second = page.locator(".work-log .work-md-table").nth(1);
+        await second.evaluate((el) => { el.scrollLeft = 45; window.__left = el.scrollLeft; });
+        await update("", [{ role: "assistant", text: full }], "idle");
+        ok("fenced text stays text and wide tables keep their own scroll after commit",
+          await second.evaluate((el) => window.__left > 0 && el.scrollLeft === window.__left &&
+            el.querySelector("td").textContent === "a|b" && document.scrollingElement.scrollWidth <= innerWidth) &&
+          await page.locator(".work-log table").count() === 2 &&
+          (await page.locator(".work-code-block pre").innerText()).includes("|---|") &&
+          (await page.locator(".work-log").innerText()).includes("일반 문장 A | B") &&
+          !phone.faults.length, phone.faults.join("\n"));
+      } finally { await phone.close(); }
+    });
+
     await scene(ok, "team research stays explicit and shows real assignments", async () => {
-      const phone = await appPhone(browser, { bundle, viewport: { width: 390, height: 844 } });
+      const phone = await appPhone(browser, { bundle, viewport: { width: 390, height: 844 }, colorScheme: "dark" });
       const { page, answer, sent } = phone;
       const path = "/api/assistant";
       const members = [{ id: "direct:gemini", name: "Gemini" }, { id: "direct:anthropic", name: "Claude" },
@@ -3935,7 +3988,7 @@ export async function testPhonePage(browser, ok) {
         await reply(agent.key, "idle", [], 0, { styleUpdated: true });
         ok("the person sees that reply preferences were updated",
           (await page.locator(".work-private").innerText()).includes(await said(page, "memory.learned")));
-        const words = "다음 여행 후보지를 비교해 줘";
+        const words = "오늘 저녁은 뭐 먹을까?";
         const input = page.locator(".work-private .work-editor .work-entry");
         await input.fill(words);
         await page.locator(".work-team-pick").click();
@@ -3945,34 +3998,70 @@ export async function testPhonePage(browser, ok) {
           await rows.count() === 2 && await sheet.locator(".work-primary").isDisabled());
         await rows.first().click();
         await rows.last().click();
-        await sheet.locator('[role="switch"]').click();
+        const discuss = sheet.locator('[data-discussion]');
+        ok("the sharing and cost notice is visible before a second peer is selected for discussion",
+          await discuss.isVisible() && await discuss.getAttribute("aria-checked") === "true");
+        await discuss.click();
+        ok("peer review can be turned off without dropping members", await discuss.getAttribute("aria-checked") === "false");
+        await discuss.click();
+        await sheet.locator('[role="switch"]:not([data-discussion])').click();
         await snap("team-choose");
         await sheet.locator(".work-primary").click();
         ok("choosing a team makes no model requests", !(await messages()).length);
         await page.locator(".work-private .work-send").click();
         const [message] = await messages();
         ok("one request names precisely the selected workers and the authorized web option",
-          message.body.team.join() === "direct:anthropic,direct:openai" && message.body.search === true && message.body.text === words);
+          message.body.team.join() === "direct:anthropic,direct:openai" && message.body.search === true && message.body.discuss === true && message.body.text === words);
         await answer(path, 200, { ...agent, key: "team-b" });
-        const team = { turn: 0, lead: "Gemini", phase: "research", jobs: [
-          { name: "Claude", state: "searching", task: "최근 항공편과 이동 시간 비교" },
-          { name: "OpenAI", state: "working", task: "현지 날씨와 여행하기 좋은 시기 확인" },
+        const team = { turn: 0, lead: "Gemini", leadId: agent.agent, phase: "research", discuss: true, jobs: [
+          { id: members[1].id, name: "Claude", state: "working", task: "따뜻한 국물 요리를 골라 주세요.", draft: "순두부찌개가 좋겠어요." },
+          { id: members[2].id, name: "OpenAI", state: "searching", task: "간단하게 먹을 메뉴도 찾아 주세요." },
         ] };
         await reply("team-b", "working", [{ role: "user", text: words }], 1, { team });
         await snap("team-work");
-        ok("assignments appear before any report and no completed report is fabricated",
-          await page.locator(".work-team-job").count() === 2 && !await page.locator(".work-team details").count());
-        team.phase = "partial";
-        Object.assign(team.jobs[0], { state: "done", report: "이동 시간 비교 결과", sources: ["https://example.com/travel"] });
-        team.jobs[1].state = "failed";
+        const panel = page.locator(".work-team");
+        const sources = panel.locator(".work-team-sources");
+        ok("the lead addresses each teammate and the first response streams in its own place",
+          await panel.locator(".work-team-task").count() === 2 &&
+          (await panel.innerText()).includes("@Claude") &&
+          (await panel.innerText()).includes("순두부찌개가 좋겠어요.") &&
+          !await panel.locator(".work-team-reply").count());
+        team.phase = "discussion";
+        const firstJob = team.jobs[0];
+        delete firstJob.draft;
+        Object.assign(firstJob, { state: "done", report: "순두부찌개가 좋겠어요. 속이 따뜻해지고 금방 만들 수 있어요.\n\n재료와 조리 순서를 자세히 정리했어요.",
+          sources: ["https://example.com/menu", "https://example.com/menu"] });
+        Object.assign(team.jobs[1], { state: "done", report: "만두를 넣은 우동이라면 준비가 더 간단해요.",
+          sources: ["https://example.com/menu", "https://example.org/tips"] });
+        Object.assign(firstJob, { replyTo: "OpenAI", reviewState: "reviewing", draft: "우동에 만두를 넣으면" });
         await page.clock.runFor(300);
-        await reply("team-b", "idle", [{ role: "assistant", text: "확인된 이동 시간만 비교했어요." }], 2, { team });
-        await page.locator(".work-team summary").click();
+        await reply("team-b", "working", [], 1, { team });
+        ok("peer deltas do not replace initial reports and duplicate sources are folded",
+          (await panel.innerText()).includes("우동에 만두를 넣으면") &&
+          (await panel.innerText()).includes("속이 따뜻해지고") &&
+          await sources.locator("button").count() === 2 && !await sources.locator("button").first().isVisible());
+        await panel.locator(".work-team-more").first().click();
+        await sources.locator("summary").click();
+        await panel.evaluate((box) => { window.__speaker = box.querySelector(".work-team-job"); });
+        delete firstJob.draft;
+        Object.assign(firstJob, { reviewState: "done", review: "우동에 만두를 넣으면 국물도 있고 든든하겠네요." });
+        Object.assign(team.jobs[1], { replyTo: "Claude", reviewState: "done", review: "맞아요. 얼큰하게 먹고 싶다면 고춧가루를 조금 더해도 좋아요." });
+        team.phase = "combining";
+        await page.clock.runFor(300);
+        await reply("team-b", "working", [], 1, { team });
+        ok("two actual responses preserve disclosure and speaker identity across updates",
+          await panel.locator(".work-team-reply").count() === 2 &&
+          await panel.locator(".work-team-more").first().getAttribute("aria-expanded") === "true" &&
+          await sources.locator("button").first().isVisible() &&
+          await panel.evaluate((box) => box.querySelector(".work-team-job") === window.__speaker));
+        await sources.locator("summary").click();
+        await panel.locator(".work-team-more").first().click();
+        await snap("team-discussion");
+        team.phase = "done";
+        await page.clock.runFor(300);
+        await reply("team-b", "idle", [{ role: "assistant", text: "오늘은 **만두 우동** 어때요? 따뜻한 국물에 만두까지 넣으면 한 그릇으로 든든해요." }], 2, { team });
         await snap("team-results");
-        ok("the source count, report, failed worker and a single final reply stay distinct",
-          await page.locator(".work-team-job[data-state=failed]").count() === 1 &&
-          (await page.locator(".work-team").innerText()).includes("이동 시간 비교 결과") &&
-          await page.locator('.work-log [data-role="assistant"]').count() === 1 &&
+        ok("one final answer follows the exchange", await page.locator('.work-log [data-role="assistant"]').count() === 1 &&
           await page.locator(".work-team-pick").getAttribute("aria-pressed") === "false");
         await page.setViewportSize({ width: 320, height: 568 });
         ok("no team overflow or page errors", await page.evaluate(() => document.scrollingElement.scrollWidth <= innerWidth) &&
@@ -3989,7 +4078,7 @@ export async function testPhonePage(browser, ok) {
         await answer("listen", 200, { text: "기차편도 같이 알아봐 줘" });
         const voice = (await messages()).at(-1).body;
         ok("a spoken team request carries the final words to just the chosen team once",
-          voice.voiceTurn === true && voice.team?.join() === "direct:anthropic" &&
+          voice.voiceTurn === true && !voice.discuss && voice.team?.join() === "direct:anthropic" &&
           voice.text === "기차편도 같이 알아봐 줘" && (await messages()).length === 3);
       } finally { await phone.close(); }
     });

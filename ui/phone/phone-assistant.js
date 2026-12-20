@@ -4431,15 +4431,25 @@ self.phoneAssistant = function phoneAssistant(context) {
     const included = new Set(teamChoice?.ids ?? []);
     const canSearch = toolRows().some((one) => one.wire === "web_search" && one.available && one.on);
     let search = canSearch && teamChoice?.search === true;
+    let discuss = teamChoice?.discuss ?? true;
+    const discussion = button("work-choice", node("span", "work-body", t("team.debate"),
+      node("span", "work-sub", t("team.debateHint"))), () => {
+      discuss = !discuss;
+      discussion.setAttribute("aria-checked", String(discuss));
+    });
+    discussion.dataset.discussion = "true";
+    discussion.setAttribute("role", "switch");
+    discussion.setAttribute("aria-checked", String(discuss));
     const apply = button("work-primary", "", () => {
       if (!apply.isConnected || !included.size) return;
       dismiss();
       if (stamp !== teamStamp() || !binding?.direct) return say("assistant.changed");
-      teamChoice = { ids: [...included], search, stamp };
+      teamChoice = { ids: [...included], search, discuss: included.size > 1 && discuss, stamp };
       paintInput();
       editor.focus();
     });
     function refreshApply() {
+      discussion.hidden = included.size < 2;
       apply.disabled = !included.size;
       apply.textContent = t("team.apply", { n: included.size + 1 });
     }
@@ -4464,7 +4474,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     refreshApply();
     sheet(t("team.title"), title, ...choices,
       ...(canSearch ? [web] : [node("p", "work-sub", t("team.noSearch"))]),
-      node("p", "work-sub", t("team.notice")), apply,
+      discussion, node("p", "work-sub", t("team.notice")), apply,
       ...(teamChoice ? [button("work-choice", t("team.solo"), () => {
         teamChoice = null;
         dismiss();
@@ -4472,33 +4482,102 @@ self.phoneAssistant = function phoneAssistant(context) {
       })] : []));
   }
 
+  // Keep each speaker's node across deltas. Only the spoken text streams.
+  // The plan is private until the whole assignment list has been checked.
   function teamCard(team) {
-    const section = node("section", "work-team");
-    const phase = node("span", "work-sub", t("team." + team.phase));
-    phase.setAttribute("role", "status");
-    section.append(node("div", "work-team-lead", node("strong", "", team.lead), phase));
-    for (const [index, job] of team.jobs.entries()) {
-      const row = node("div", "work-team-lead", node("strong", "", job.name), node("span", "work-sub", t("team." + job.state)));
-      const task = node("p", "work-team-task", job.task);
-      const box = node(job.report ? "details" : "div", "work-team-job");
-      if (job.report) {
-        box.append(node("summary", "", row, task), prose(node("div", "work-prose"), job.report));
-        box.open = !!teamReport?.node.children[index + 1]?.open;
-      } else box.append(row, task);
-      if (Array.isArray(job.sources)) {
-        box.append(node("p", "work-sub", job.sources.length
-          ? t("team.links", { n: job.sources.length }) : t("team.noLinks")));
-        for (const source of job.sources) {
-          let host;
-          try { host = new URL(source).hostname; } catch { continue; }
-          if (host) box.append(button("work-link work-team-source", host, (event) =>
-            void context.openLink(source, event, say), "next"));
-        }
+    const status = node("span", "work-sub");
+    status.setAttribute("role", "status");
+    const header = node("summary", "work-team-heading",
+      node("strong", "", t("team.chat", { n: team.jobs.length + 1 })), status, icon("down"));
+    const thread = node("div", "work-team-thread");
+    const panel = node("details", "work-team", header, thread);
+    panel.open = true;
+    const sources = node("details", "work-team-sources");
+    const members = new Map();
+    const speaker = (key, id, name, replyTo) => {
+      if (!members.has(key)) {
+        const state = node("span", "work-sub");
+        const author = node("div", "work-team-author", node("strong", "", name));
+        if (replyTo) author.append(node("span", "work-team-target", "→ " + replyTo));
+        author.append(state);
+        const content = node("div", "work-team-content", author);
+        const row = node("div", "work-team-job", context.agentMark(id, name), content);
+        const words = node("div", "work-prose");
+        const more = button("work-team-more", t("team.more"), () => {
+          const open = content.classList.toggle("work-team-expanded");
+          more.textContent = t(open ? "team.less" : "team.more");
+          more.setAttribute("aria-expanded", String(open));
+        });
+        more.setAttribute("aria-expanded", "false");
+        more.hidden = true;
+        content.append(words, more);
+        members.set(key, { row, content, words, state, more });
       }
-      box.dataset.state = job.state;
-      section.append(box);
+      return members.get(key);
+    };
+    const lead = speaker("lead", team.leadId, team.lead);
+    let assigned = false;
+    let lastSources = "";
+    function update(data) {
+      panel.dataset.phase = data.phase;
+      status.textContent = t("team." + data.phase);
+      const lines = [];
+      if (data.jobs.some((job) => job.task)) {
+        if (!assigned) {
+          for (const job of data.jobs) {
+            const target = node("span", "work-team-target", "@" + job.name);
+            const request = node("p", "work-team-task", target, " ", job.task);
+            if (job.task.length > 88) {
+              const short = node("summary", "", target.cloneNode(true), " ", [...job.task].slice(0, 70).join("") + "…");
+              lead.words.append(node("details", "work-team-long", short, request));
+            } else lead.words.append(request);
+          }
+          assigned = true;
+        }
+        lines.push(lead.row);
+      }
+      function message(job, i, review) {
+        const state = review ? job.reviewState : job.state;
+        const person = speaker((review ? "reply-" : "job-") + i, job.id, job.name, review && job.replyTo);
+        const pending = state === "working" || state === "reviewing";
+        const text = (review ? job.review : job.report) || (pending && job.draft) || "";
+        person.row.dataset.state = state;
+        person.row.classList.toggle("work-team-reply", review);
+        person.state.textContent = state === "done" ? "" : t("team." + state);
+        if (person.text !== text || person.pending !== pending) {
+          person.text = text;
+          person.pending = pending;
+          smooth(person.words, text, pending, sticky);
+          const long = !review && (text.length > 105 || text.includes("\n"));
+          person.content.classList.toggle("work-team-short", long);
+          person.more.hidden = !long;
+        }
+        lines.push(person.row);
+      }
+      if (assigned) {
+        data.jobs.forEach((job, i) => message(job, i, false));
+        data.jobs.forEach((job, i) => { if (job.reviewState) message(job, i, true); });
+      }
+      place(thread, lines);
+      const urls = new Set(data.jobs.flatMap((job) => job.sources ?? []));
+      const signature = JSON.stringify([...urls]);
+      if (lastSources !== signature) {
+        lastSources = signature;
+        sources.replaceChildren(node("summary", "", t("team.links", { n: urls.size }), icon("down")));
+        let index = 0;
+        for (const url of urls) {
+          let host;
+          try { host = new URL(url).hostname; } catch { continue; }
+          sources.append(button("work-link work-team-source", (++index) + ". " + host, (event) =>
+            void context.openLink(url, event, say), "next"));
+        }
+        if (urls.size) panel.append(sources);
+      }
+      if (!urls.size && data.jobs.some((job) => Array.isArray(job.sources) && job.state === "done")) {
+        if (!panel.querySelector(".work-team-empty")) panel.append(node("p", "work-team-empty work-sub", t("team.noLinks")));
+      } else panel.querySelector(".work-team-empty")?.remove();
     }
-    return section;
+    return { node: panel, update };
   }
 
   function draw() {
@@ -4531,7 +4610,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       return;
     }
     let arrived = 0;
-    const parts = turns.map((item) => {
+    const parts = turns.map((item, index) => {
       if (drawn.has(item)) return drawn.get(item);
       arrived++;
       const mine = item.role === "user";
@@ -4542,12 +4621,29 @@ self.phoneAssistant = function phoneAssistant(context) {
       } else {
         const head = node("div", "work-sub", chosen().name);
         if (device) head.append(button("work-link", t("assistant.play"), () => speak(item.text), "voice"));
-        message = node("article", "work-message", head, prose(node("div", "work-prose"), item.text));
+        if (stream && !waiting && !live && index === turns.length - 1) {
+          // Commit the streamed answer in place, keeping table scroll and selected text.
+          message = stream;
+          stream = null;
+          message.classList.remove("work-stream", "work-thinking");
+          message.firstElementChild.replaceWith(head);
+          message.querySelector(".work-tool-pill")?.remove();
+          smooth(message.lastElementChild, item.text, false, sticky);
+        } else {
+          message = node("article", "work-message", head, prose(node("div", "work-prose"), item.text));
+        }
       }
       message.dataset.role = item.role;
       drawn.set(item, message);
       return message;
     });
+    if (teamReport?.next) {
+      teamReport.update(teamReport.next);
+      teamReport.next = null;
+    }
+    for (let i = turns.length - 1; i >= 0; i--) {
+      if (turns[i].teamNode) parts.splice(i + 1, 0, turns[i].teamNode);
+    }
     if (teamReport) parts.splice(teamReport.turn + 1, 0, teamReport.node);
     if (live || (waiting && !teamReport)) {
       if (!stream) {
@@ -4562,7 +4658,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       // Only the view eases in: live voice reads `live` itself, as it came.
       smooth(stream.lastElementChild, live || (tool ? "" : t("assistant.thinking")), waiting, sticky);
       parts.push(stream);
-    }
+    } else stream = null;
     if (storage && canShowStorage()) {
       const sig = storageKey(storage);
       if (storageNode?.sig !== sig) storageNode = { sig, node: storageCard(storage, "chat") };
@@ -4774,12 +4870,16 @@ self.phoneAssistant = function phoneAssistant(context) {
       text: words,
       ...(photo ? { photo: photo.data } : {}),
       ...(options.voiceTurn === true && binding?.direct ? { voiceTurn: true } : {}),
-      ...(choice ? { team: choice.ids, search: choice.search } : {}),
+      ...(choice ? { team: choice.ids, search: choice.search, discuss: choice.discuss } : {}),
     });
     if (start !== generation) return;
     pending = false;
     if (status === 200 && value.scope === binding.scope) {
       binding.key = value.key;
+      if (teamReport && turns[teamReport.turn]) {
+        teamReport.node.open = false;
+        turns[teamReport.turn].teamNode = teamReport.node;
+      }
       teamReport = teamChoice = null;
       waiting = true;
       if (spoken === "reply") reply = { from: turns.length, said: 0, spoke: false, fenced: false, code: false };
@@ -4835,7 +4935,12 @@ self.phoneAssistant = function phoneAssistant(context) {
       const team = binding.direct && Array.isArray(page.team?.jobs) ? page.team : null;
       const signature = team ? JSON.stringify(team) : null;
       const teamChanged = signature !== (teamReport?.signature ?? null);
-      if (teamChanged) teamReport = team ? { signature, turn: team.turn, node: teamCard(team) } : null;
+      if (!team) teamReport = null;
+      else if (teamChanged) {
+        if (!teamReport || teamReport.turn !== team.turn) teamReport = { ...teamCard(team), turn: team.turn };
+        teamReport.signature = signature;
+        teamReport.next = team;
+      }
       const isAsking = page.status === "asking";
       const ask = isAsking && page.pendingAction?.actionId ? page.pendingAction : null;
       const nextStorage = canShowStorage() && (value.key == null || value.key === key)
@@ -4883,7 +4988,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       failure = "assistant.unknown";
       paintInput();
     }
-    const again = binding?.direct && !teamReport ? pace.directPollMs : reply ? Math.min(pace.pcPollMs, pace.voicePollMs) : pace.pcPollMs;
+    const again = binding?.direct ? pace.directPollMs : reply ? Math.min(pace.pcPollMs, pace.voicePollMs) : pace.pcPollMs;
     // A paired PC can resolve a request independently while this page is open.
     if (visible && (waiting || (asking && !binding?.direct))) {
       timer = setTimeout(() => { timer = null; void read(); }, asking ? pace.retryMs : again);

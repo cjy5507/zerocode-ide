@@ -52,6 +52,16 @@ const ASSETS: &[Asset] = &[
         body: include_str!("../../../../ui/phone/phone-task.js"),
     },
     Asset {
+        path: "/markdown.js",
+        content_type: "text/javascript; charset=utf-8",
+        body: concat!(
+            "/*",
+            include_str!("../../../../ui/vendor/markdown-LICENSE"),
+            "*/\n",
+            include_str!("../../../../ui/vendor/markdown.js")
+        ),
+    },
+    Asset {
         path: "/phone-work.js",
         content_type: "text/javascript; charset=utf-8",
         body: include_str!("../../../../ui/phone/phone-work.js"),
@@ -2787,6 +2797,7 @@ mod tests {
             "/",
             "/pair",
             "/phone.js",
+            "/markdown.js",
             "/phone-work.js",
             "/phone-task.js",
             "/phone-assistant.js",

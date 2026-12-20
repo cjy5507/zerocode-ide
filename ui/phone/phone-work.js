@@ -140,7 +140,36 @@ self.phoneWork = function phoneWork(context) {
     return !!hit && hit[1][0] === mark[0] && hit[1].length >= mark.length;
   };
 
-  function blocks(text) {
+  // Use the same markdown-it block tokens as the desktop. Keep the phone's
+  // inline reader for cells so that links and code obey its normal guards.
+  const divider = /^[ \t|:-]+$/;
+  function tableAt(lines, start, open) {
+    const head = lines[start];
+    if (!head?.includes("|")) return null;
+    const rule = lines[start + 1];
+    // As in Codex's streaming controller, hold back an undecided header.
+    if (open && /^\s*\|/.test(head) && (rule == null ||
+      (start + 2 === lines.length && (!rule || divider.test(rule))))) return { pending: true };
+    if (!rule?.includes("|") || !divider.test(rule) || !rule.includes("-")) return null;
+    let end = start + 2;
+    while (end < lines.length && lines[end].includes("|") && !FENCE.test(lines[end])) end++;
+    const src = lines.slice(start, end).join("\n");
+    const tokens = self.MDIT.parseBlocks(src);
+    if (tokens[0]?.type !== "table_open" || tokens[0].map[1] !== end - start) return null;
+    const rows = [];
+    const align = [];
+    for (const token of tokens) {
+      if (token.type === "tr_open") rows.push([]);
+      if (token.type === "inline") rows[rows.length - 1].push(token.content);
+      if (token.type === "th_open") {
+        const side = token.attrGet("style")?.split(":")[1];
+        align.push(side === "center" || side === "right" ? side : "left");
+      }
+    }
+    return { kind: "table", rows, align, src, end };
+  }
+
+  function blocks(text, open) {
     const lines = text.split("\n");
     const starts = [];
     let pos = 0;
@@ -163,6 +192,13 @@ self.phoneWork = function phoneWork(context) {
         i++;
         continue;
       }
+      const table = tableAt(lines, i, open);
+      if (table?.pending) break;
+      if (table) {
+        out.push({ ...table, at: starts[i] });
+        i = table.end;
+        continue;
+      }
       const heading = HEADING.exec(line);
       if (RULE.test(line) || heading) {
         out.push(heading ? { kind: "h", text: heading[1], src: line, at: starts[i] } : { kind: "hr", src: line, at: starts[i] });
@@ -176,6 +212,7 @@ self.phoneWork = function phoneWork(context) {
       for (; end < lines.length; end++) {
         const next = lines[end];
         if (!next.trim() || FENCE.test(next) || HEADING.test(next) || RULE.test(next)) break;
+        if (tableAt(lines, end, open)) break;
         const nextKind = kindOf(next);
         if (nextKind !== kind && !(nextKind === "p" && (kind === "ul" || kind === "ol"))) break;
       }
@@ -543,6 +580,39 @@ self.phoneWork = function phoneWork(context) {
     navigator.clipboard?.writeText(text).then(done, () => {});
   }
 
+  // Keep the scrolling element, header, and all finished rows in place
+  // when another cell arrives. A table owns its own horizontal scroll.
+  const tableRows = new WeakMap();
+  function drawTable(block, open, old) {
+    let wrap = old;
+    let previous = tableRows.get(wrap);
+    if (!previous) {
+      wrap = node("div", "work-md-table", node("table", "", node("thead"), node("tbody")));
+      wrap.tabIndex = 0;
+      previous = [];
+    }
+    const table = wrap.firstChild;
+    const body = table.tBodies[0];
+    table.classList.toggle("work-md-wide", block.align.length > 3);
+    const next = [];
+    block.rows.forEach((cells, index) => {
+      const live = open && index === block.rows.length - 1;
+      const seal = JSON.stringify([cells, block.align, live]);
+      next.push(seal);
+      if (previous[index] === seal) return;
+      const tr = table.rows[index] || (index ? body : table.tHead).insertRow();
+      tr.replaceChildren(...cells.map((text, column) => {
+        const cell = node(index ? "td" : "th", "", ...inline(text, live && column === cells.length - 1));
+        cell.dataset.align = block.align[column];
+        if (!index) cell.scope = "col";
+        return cell;
+      }));
+    });
+    while (table.rows.length > next.length) table.deleteRow(-1);
+    tableRows.set(wrap, next);
+    return wrap;
+  }
+
   function drawBlock(block, open = false) {
     if (block.kind === "code") {
       const head = node("div", "work-code-head", node("span", "", block.lang));
@@ -581,7 +651,7 @@ self.phoneWork = function phoneWork(context) {
     const from = streaming && drawn.head && text.startsWith(drawn.head) ? drawn.head.length : 0;
     const kept = from ? drawn.kept : 0;
     const tail = from ? text.slice(from) : text;
-    const parts = blocks(streaming ? remend(tail) : tail);
+    const parts = blocks(streaming && open ? remend(tail) : tail, open);
     const was = drawn.srcs;
     const live = (i) => open && i === parts.length - 1;
     const seals = parts.map((part, i) => live(i) ? `${part.src}\u0000` : part.src);
@@ -589,8 +659,10 @@ self.phoneWork = function phoneWork(context) {
       const at = kept + i;
       const old = box.children[at];
       if (old && was[at] === seals[i]) return;
-      const fresh = drawBlock(part, live(i));
-      if (streaming && old && at < was.length && old.tagName === fresh.tagName) {
+      const fresh = part.kind === "table" ? drawTable(part, live(i), old) : drawBlock(part, live(i));
+      if (old === fresh) return;
+      if (streaming && old && at < was.length && old.tagName === fresh.tagName &&
+          old.classList.contains("work-md-table") === fresh.classList.contains("work-md-table")) {
         old.replaceChildren(...fresh.childNodes);
         if (old.tagName === "OL") old.start = fresh.start;
         return;

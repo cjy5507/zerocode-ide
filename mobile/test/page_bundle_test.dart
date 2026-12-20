@@ -127,9 +127,12 @@ void main() {
     expectSealed(page);
     final scripts = inline(page, 'script', 'script-src').blocks;
     expect(scripts, [
-      for (final file in pageFiles.values.where((file) => file.endsWith('.js'))) File('../ui/$file').readAsStringSync(),
+      for (final file in pageFiles.values.where((file) => file.endsWith('.js')))
+        File('../ui/$file').readAsStringSync().replaceAll('<!--', r'\x3c!--'),
     ], reason: 'the page runs its own scripts and nothing of the app');
     expect(page, contains('id="phone-groups"'));
+    expect(page, contains('markdown-it'));
+    expect(page, contains('window.MDIT'));
     for (final agent in ['claude', 'codex', 'gemini', 'antigravity', 'zo']) {
       final data = base64Encode(File('../ui/marks/$agent.svg').readAsBytesSync());
       expect(page.contains('name="mark-$agent" content="data:image/svg+xml;base64,$data"'), isTrue);

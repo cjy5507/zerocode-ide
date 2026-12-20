@@ -1255,7 +1255,32 @@ body.work-mode:is([data-view="assistant"], [data-view="settings"]) #phone-list-e
   border-radius: 20px;
 }
 .work-log > *, .work-prose > * { min-width: 0; max-width: 100%; box-sizing: border-box; }
-.work-prose { display: grid; gap: 10px; min-width: 0; }
+.work-prose { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; min-width: 0; }
+.work-log:has(.work-md-table) { touch-action: pan-x pan-y; }
+.work-md-table {
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  border: var(--work-keyline);
+  border-radius: 12px;
+  scrollbar-width: thin;
+  font-size: .92em;
+  line-height: 1.5;
+}
+.work-md-table table { width: 100%; table-layout: fixed; border-spacing: 0; }
+.work-md-table .work-md-wide { table-layout: auto; }
+.work-md-table .work-md-wide :is(td,th) { min-width: 7em; }
+.work-md-table :is(td,th) {
+  padding: 9px 10px;
+  white-space: normal;
+  text-align: start;
+  vertical-align: top;
+  word-break: keep-all;
+  overflow-wrap: anywhere;
+}
+.work-md-table th { background: var(--work-track); font-weight: 600; }
+.work-md-table td { border-top: var(--work-keyline); }
+.work-md-table [data-align="right"] { text-align: end; }
+.work-md-table [data-align="center"] { text-align: center; }
 /* A block new to a stream fades in once; the live tail breathes a dot
    after its last word while the reply is still being written. Opacity and
    scale only: nothing around it moves. */
@@ -1822,17 +1847,90 @@ body.work-mode:is([data-view="assistant"], [data-view="settings"]) #phone-list-e
 .work-team-member[aria-pressed=true] { box-shadow: inset 0 0 0 var(--rule-width) var(--signal-you-ink); }
 .work-team-member::after { margin-left: auto; content: "○"; }
 .work-team-member[aria-pressed=true]::after { content: "✓"; }
-.work-team { border-radius: 18px; padding: var(--space-3); margin-block: var(--space-2); background: var(--work-bubble); }
-.work-team-lead { display: flex; flex-wrap: wrap; gap: var(--space-1) var(--space-2); align-items: baseline; justify-content: space-between; }
-.work-team-lead strong { font: var(--type-heading-14); overflow-wrap: anywhere; }
-.work-team-job { border-top: var(--rule-width) solid var(--edge-rule); margin-top: var(--space-2); padding-top: var(--space-2); }
-.work-team-job summary { list-style: none; min-height: var(--work-hit); cursor: pointer; }
-.work-team-job summary::-webkit-details-marker { display: none; }
-.work-team-job summary .work-sub::after { content: " ▾"; }
-.work-team-job[open] summary .work-sub::after { content: " ▴"; }
-.work-team-task { font: var(--type-label-14); overflow-wrap: anywhere; margin: var(--space-1) 0; }
+.work-team-lead, .work-team-author, .work-team-heading, .work-team-sources summary {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+.work-team-lead { justify-content: space-between; flex-wrap: wrap; }
+.work-team { min-width: 0; margin-block: 6px 12px; }
+.work-team summary { min-height: var(--work-hit); cursor: pointer; list-style: none; }
+.work-team summary::-webkit-details-marker { display: none; }
+.work-team-heading { border-bottom: var(--work-keyline); }
+.work-team-heading .work-sub { margin-left: auto; }
+.work-team-heading svg, .work-team-sources svg { --work-icon: 16px; color: var(--ink-mist); }
+.work-team[open] > summary svg, .work-team-sources[open] > summary svg { transform: rotate(180deg); }
+.work-team-heading strong, .work-team-lead strong, .work-team-author strong {
+  font: var(--type-heading-14);
+  overflow-wrap: anywhere;
+}
+.work-team-thread { padding-top: 12px; }
+.work-team-job {
+  display: grid;
+  grid-template-columns: 26px minmax(0, 1fr);
+  gap: 10px;
+  position: relative;
+  padding-bottom: 14px;
+}
+.work-team-job:not(:last-child)::before {
+  content: "";
+  position: absolute;
+  left: 12px;
+  top: 30px;
+  bottom: 4px;
+  border-left: var(--work-keyline);
+}
+.work-team-job .work-symbol {
+  --mark: 18px;
+  width: 26px;
+  height: 26px;
+  border: var(--work-keyline);
+  border-radius: 50%;
+  background: var(--work-bubble);
+}
+.work-team-author { min-height: 26px; flex-wrap: wrap; }
+.work-team-author .work-sub { margin-left: auto; font: var(--type-label-12); }
+.work-team-author .work-sub:empty { display: none; }
+.work-team-job:is([data-state="working"], [data-state="searching"], [data-state="reviewing"]) .work-sub::before {
+  content: "";
+  display: inline-block;
+  height: 6px;
+  width: 6px;
+  margin-right: 5px;
+  vertical-align: middle;
+  border-radius: 50%;
+  background: var(--signal-you-ink);
+  animation: dot-breathe var(--dot-breath) ease-in-out infinite;
+}
+.work-team-target { font-weight: 550; color: var(--signal-you-ink); }
+.work-team-author .work-team-target { font: var(--type-label-12); }
+.work-team-job .work-prose {
+  font: var(--work-text);
+  font-size: .9375rem;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+  gap: 5px;
+  margin-top: 2px;
+}
+.work-team-reply .work-prose:not(:empty) {
+  background: var(--work-bubble);
+  padding: 8px 12px;
+  border-radius: 4px 14px 14px;
+}
+.work-team-task { margin: 0; }
+.work-team-long[open] summary { font: var(--type-label-12); color: var(--ink-mist); }
+.work-team-short:not(.work-team-expanded) .work-prose {
+  max-height: 4.65em;
+  overflow: hidden;
+  mask-image: linear-gradient(black 72%, transparent);
+}
+.work-mode .work-team-more, .work-team-sources summary { color: var(--ink-mist); font: var(--type-label-13); }
+.work-mode .work-team-more { min-width: var(--work-hit); justify-content: start; }
+.work-team-sources { margin-left: 36px; border-top: var(--work-keyline); }
 .work-team-job[data-state=failed] .work-sub { color: var(--signal-halt-ink); }
-.work-team-job .work-prose { font: var(--work-text); margin-top: var(--space-2); }
+@media (prefers-reduced-motion: reduce) {
+  .work-team-job:is([data-state]) .work-sub::before { animation: none; }
+}
 .work-thread > .work-choice { flex: 1; min-width: 0; }
 .work-toast {
   position: fixed;

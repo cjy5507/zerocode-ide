@@ -9,7 +9,19 @@ import 'package:zeroide_mobile/src/oauth_flow.dart';
 import 'package:zeroide_mobile/src/proactive_alerts.dart';
 
 import 'direct_assistant_test.dart'
-    show FakeDevice, FakeProvider, geminiCall, geminiReply, googleLogin, hold, later, post, responses, secret, settled;
+    show
+        FakeDevice,
+        FakeProvider,
+        geminiCall,
+        geminiReply,
+        googleLogin,
+        hold,
+        later,
+        post,
+        readUntil,
+        responses,
+        secret,
+        settled;
 import 'fake_google_sign_in.dart';
 import 'fakes.dart';
 
@@ -142,7 +154,7 @@ void main() {
     },
   );
 
-  Future<void> start({bool search = true}) async {
+  Future<void> start({bool search = true, bool discuss = false}) async {
     gemini.replies.add(geminiReply({'text': plan}));
     anthropic.replies.add([hold, ...claudeText('rail takes two hours')]);
     openai.replies.add([hold, ...codexText('ticket costs ten')]);
@@ -151,6 +163,7 @@ void main() {
       'text': 'Compare rail services',
       'team': [a.id, b.id],
       'search': search,
+      'discuss': discuss,
     });
     await Future.wait([anthropic.waitFor(1), openai.waitFor(1)]).timeout(const Duration(seconds: 5));
   }
@@ -187,6 +200,88 @@ void main() {
     expect(combined, isNot(contains('javascript:')));
   });
 
+  test('discussion streams each response to its own speaker and passes the exchange to the lead', () async {
+    await start(search: false, discuss: true);
+    final events = claudeText('');
+    anthropic.replies.add([
+      events.first,
+      jsonEncode({
+        'type': 'content_block_delta',
+        'index': 0,
+        'delta': {'type': 'text_delta', 'text': 'Two hours excludes the transfer.'},
+      }),
+      hold,
+      events.last,
+    ]);
+    openai.replies.add(codexText('Agreed. Add the transfer fee.'));
+    gemini.replies.add(geminiReply({'text': 'Include time and cost of the transfer.'}));
+    openai.release();
+    anthropic.release();
+    await anthropic.waitFor(2).timeout(const Duration(seconds: 5));
+    expect(jsonEncode(anthropic.asked.last.body), contains('ticket costs ten'));
+    expect(anthropic.asked.last.body['tools'] ?? [], isEmpty);
+    expect(openai.asked.length, 1);
+    final reading = await readUntil(direct, (p) => p['team']['jobs'][0]['draft'] != null);
+    expect(reading['team']['phase'], 'discussion');
+    expect(reading['team']['jobs'][0]['replyTo'], b.label);
+    expect(reading['live'], '');
+    anthropic.release();
+    final page = await settled(direct);
+    expect(page['team']['phase'], 'done');
+    expect(page['team']['jobs'][1]['replyTo'], a.label);
+    expect(jsonEncode(openai.asked.last.body), contains('Two hours excludes the transfer.'));
+    final combined = jsonEncode(gemini.asked.last.body);
+    expect(combined, contains('Two hours excludes the transfer.'));
+    expect(combined, contains('Add the transfer fee.'));
+    expect(combined, isNot(contains('private-')));
+    expect(gemini.asked.length, 2);
+    expect(anthropic.asked.length, 2);
+    expect(openai.asked.length, 2);
+  });
+
+  test('a review failure preserves the research, and a stopped discussion never starts the next call', () async {
+    for (final stop in [true, false]) {
+      final team = ResearchTeam(lead: lead, members: [a, b], turn: 0, search: false, discuss: true);
+      var active = true;
+      var reviews = 0;
+      var summaries = 0;
+      final result = await team.run(
+        question: 'Check trains',
+        style: '',
+        now: DateTime.now(),
+        current: () => active,
+        changed: () {},
+        lookup: (_) => throw StateError('unexpected lookup'),
+        ask: (member, system, input, {onText}) async {
+          if (member == lead && team.phase == 'planning') return plan;
+          if (member == lead) {
+            summaries++;
+            expect(input, contains('original finding'));
+            return 'partial';
+          }
+          if (team.phase == 'research') {
+            onText?.call('original');
+            return 'original finding';
+          }
+          reviews++;
+          if (stop) {
+            active = false;
+            team.cancel();
+            onText?.call('late delta');
+            return 'late';
+          }
+          if (member == a) throw StateError('unavailable');
+          return 'correction';
+        },
+      );
+      expect(reviews, stop ? 1 : 2);
+      expect(summaries, stop ? 0 : 1);
+      expect(result, stop ? isNull : 'partial');
+      expect(team.phase, stop ? 'stopped' : 'partial');
+      expect(jsonEncode(team.view), isNot(contains('late delta')));
+    }
+  });
+
   test('stop closes both streams and suppresses late reports and synthesis', () async {
     await start(search: false);
     await post(direct, {'action': 'cancel'});
@@ -211,7 +306,7 @@ void main() {
       current: () => true,
       changed: () {},
       lookup: (_) => throw StateError('no queries allowed'),
-      ask: (member, system, input, {required stream}) async {
+      ask: (member, system, input, {onText}) async {
         if (member == lead) {
           if (leadCalls++ == 0) return plan;
           expect(input, contains('failed'));

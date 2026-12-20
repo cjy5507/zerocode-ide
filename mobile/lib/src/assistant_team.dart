@@ -3,18 +3,24 @@ import 'dart:convert';
 import 'oauth_flow.dart';
 
 typedef TeamRequest =
-    Future<String> Function(DirectProvider provider, String system, String input, {required bool stream});
+    Future<String> Function(DirectProvider provider, String system, String input, {void Function(String)? onText});
 
 /// A one-message assignment. Never deserialize a participant, credential,
 /// authorization, or destination from model output.
 class ResearchTeam {
-  ResearchTeam({required this.lead, required this.members, required this.turn, required this.search})
-    : _jobs = [for (final member in members) _Assignment(member)];
+  ResearchTeam({
+    required this.lead,
+    required this.members,
+    required this.turn,
+    required this.search,
+    this.discuss = false,
+  }) : _jobs = [for (final member in members) _Assignment(member)];
 
   final DirectProvider lead;
   final List<DirectProvider> members;
   final int turn;
   final bool search;
+  final bool discuss;
   final List<_Assignment> _jobs;
   String phase = 'planning';
 
@@ -24,6 +30,7 @@ class ResearchTeam {
     required Object? members,
     required int turn,
     required bool search,
+    bool discuss = false,
   }) {
     if (members is! List || members.isEmpty || members.length >= connected.length) return null;
     final chosen = <DirectProvider>{};
@@ -31,11 +38,14 @@ class ResearchTeam {
       final member = DirectProvider.byId(id);
       if (member == null || member == lead || !connected.containsKey(member) || !chosen.add(member)) return null;
     }
-    return ResearchTeam(lead: lead, members: chosen.toList(), turn: turn, search: search);
+    if (discuss && chosen.length < 2) return null;
+    return ResearchTeam(lead: lead, members: chosen.toList(), turn: turn, search: search, discuss: discuss);
   }
 
   Map<String, Object> get view => {
     'lead': lead.label,
+    'leadId': lead.id,
+    'discuss': discuss,
     'phase': phase,
     'turn': turn,
     'jobs': [for (final job in _jobs) job.view],
@@ -43,8 +53,14 @@ class ResearchTeam {
 
   void cancel() {
     phase = 'stopped';
+    _stopPending();
+  }
+
+  void _stopPending() {
     for (final job in _jobs) {
       if (!job.finished) job.state = 'stopped';
+      if (job.reviewState == 'reviewing') job.reviewState = 'stopped';
+      job.draft.clear();
     }
   }
 
@@ -79,8 +95,8 @@ class ResearchTeam {
     }
   }
 
-  /// Fan out only independent research. Results have fixed seats regardless
-  /// of arrival order. Only the chair sees all reports and writes a conclusion.
+  /// Independent work can run concurrently. A discussion gives each
+  /// successful member one reply to the previous speaker, in selection order.
   Future<String?> run({
     required String question,
     required String style,
@@ -89,6 +105,7 @@ class ResearchTeam {
     required Future<String?> Function(String) lookup,
     required bool Function() current,
     required void Function() changed,
+    void Function(String)? onSummary,
   }) async {
     final date = now.toIso8601String().split('T').first;
     const rules =
@@ -99,7 +116,10 @@ class ResearchTeam {
       final plan = await ask(
         lead,
         'You coordinate a team. Today is $date. $rules Assign a different, independent, concrete research task '
-        'to EACH listed member. You will combine the reports yourself. Do not answer the question yet. '
+        'to EACH listed member. Each task is your own short, polite spoken request addressed to that person. '
+        'Use a single natural sentence without their name, at most 60 characters. No lists, links or internal instructions. '
+        'Match the simplicity of the question. Do not turn a casual choice into a trend survey. '
+        'You will combine the reports yourself. Do not answer the question yet. '
         'Return only JSON {"assignments":[{"member":"exact id","task":"short assignment in the user language","query":""}]}. '
         '${search ? "Include one public search query for each task needing current evidence. Never put private details in a query." : "Leave query empty."}',
         jsonEncode({
@@ -108,12 +128,17 @@ class ResearchTeam {
             for (final p in members) {'id': p.id, 'name': p.label},
           ],
         }),
-        stream: false,
       );
       if (!current()) return null;
       _plan(plan);
       phase = 'research';
       changed();
+      void Function(String) streamTo(_Assignment job, int limit) => (text) {
+        if (!current() || job.draft.length >= limit) return;
+        final remaining = limit - job.draft.length;
+        job.draft.write(text.length <= remaining ? text : String.fromCharCodes(text.runes.take(remaining)));
+        changed();
+      };
       final searches = <String, Future<String?>>{};
       await Future.wait(
         _jobs.map((job) async {
@@ -136,47 +161,91 @@ class ResearchTeam {
             changed();
             final report = await ask(
               job.provider,
-              'Today is $date. $rules Work only on your assignment. Return a short report for the coordinator. '
+              'Today is $date. $rules Respond as a teammate in a group chat. Give your main finding in '
+              'one short sentence on the first line, then a blank line and only essential details if needed. '
+              'No heading, greeting, transcript, table or restatement of the assignment. '
               'Use dates and exact source URLs from the supplied public search results where available. '
               'Flag missing evidence. Do not invent prices, figures or sources.',
               jsonEncode({'question': question, 'assignment': job.task, 'searchResults': evidence}),
-              stream: false,
+              onText: streamTo(job, _Assignment.reportLimit),
             );
             if (!current()) return;
             if (report.trim().isEmpty) throw const FormatException('empty report');
-            job.report = String.fromCharCodes(report.trim().runes.take(4000));
+            job.report = String.fromCharCodes(report.trim().runes.take(_Assignment.reportLimit));
             job.state = 'done';
           } catch (_) {
             if (current()) job.state = 'failed';
           }
-          if (current()) changed();
+          if (current()) {
+            job.draft.clear();
+            changed();
+          }
         }),
       );
       if (!current()) return null;
-      if (!_jobs.any((job) => job.state == 'done')) throw const FormatException('no reports');
+      final completed = _jobs.where((job) => job.report != null).toList();
+      if (completed.isEmpty) throw const FormatException('no reports');
+      if (discuss && completed.length > 1) {
+        phase = 'discussion';
+        var previous = completed.last;
+        for (final job in completed) {
+          if (!current()) return null;
+          job.replyTo = previous.provider.label;
+          job.reviewState = 'reviewing';
+          changed();
+          try {
+            final reply = await ask(
+              job.provider,
+              'Today is $date. $rules You are speaking directly to the previous teammate. '
+              'Compare their finding and latest comment with yours. State a concrete reason to agree, '
+              'correct something, or suggest a better joint choice. No forced disagreement or invented facts. '
+              'One or two short conversational sentences only, no name prefix, links, markdown or stage directions.',
+              jsonEncode({
+                'question': question,
+                'yourFinding': job.report,
+                'teammate': previous.provider.label,
+                'theirFinding': previous.report,
+                'theirReply': ?previous.review,
+              }),
+              onText: streamTo(job, _Assignment.reviewLimit),
+            );
+            if (!current()) return null;
+            if (reply.trim().isEmpty) throw const FormatException('empty reply');
+            job.review = String.fromCharCodes(reply.trim().runes.take(_Assignment.reviewLimit));
+            job.reviewState = 'done';
+          } catch (_) {
+            if (!current()) return null;
+            job.reviewState = 'failed';
+          }
+          job.draft.clear();
+          previous = job;
+          changed();
+        }
+      }
       phase = 'combining';
       changed();
       final result = await ask(
         lead,
         'Today is $date. $rules $style Synthesize one useful answer from the team reports. '
-        'Compare disagreements. Mention failed tasks and missing data. Cite only URLs in the supplied sources, '
+        'Start with the actual answer. Use brief paragraphs, with a compact list only if useful. '
+        'For a casual choice, give one recommendation and a short reason. Use tables only for genuine comparisons. '
+        'Reflect useful corrections from the discussion and flag unresolved disagreements. '
+        'Mention missing evidence where it matters. Avoid piles of links. Cite only URLs in the supplied sources, '
         'not URLs invented in reports. Do not present unverified time-sensitive claims as current or promise returns.',
         jsonEncode({
           'question': question,
           'reports': [for (final job in _jobs) job.view],
         }),
-        stream: true,
+        onText: onSummary,
       );
       if (!current()) return null;
       if (result.trim().isEmpty) throw const FormatException('empty conclusion');
-      phase = _jobs.any((job) => job.state == 'failed') ? 'partial' : 'done';
+      phase = _jobs.any((job) => job.state == 'failed' || job.reviewState == 'failed') ? 'partial' : 'done';
       return result.trim();
     } catch (_) {
       if (!current()) return null;
       phase = 'failed';
-      for (final job in _jobs) {
-        if (!job.finished) job.state = 'stopped';
-      }
+      _stopPending();
       rethrow;
     }
   }
@@ -206,7 +275,13 @@ class ResearchTeam {
 
 class _Assignment {
   _Assignment(this.provider);
+  static const reportLimit = 4000;
+  static const reviewLimit = 600;
   final DirectProvider provider;
+  final draft = StringBuffer();
+  String? reviewState;
+  String? review;
+  String? replyTo;
   String task = '';
   String state = 'waiting';
   String? query;
@@ -214,8 +289,13 @@ class _Assignment {
   List<String> sources = const [];
   bool get finished => state == 'done' || state == 'failed';
   Map<String, Object> get view => {
+    'id': provider.id,
     'name': provider.label,
     'state': state,
+    'replyTo': ?replyTo,
+    'reviewState': ?reviewState,
+    'review': ?review,
+    if (draft.isNotEmpty) 'draft': draft.toString(),
     'task': task,
     if (query != null) 'sources': sources,
     'report': ?report,
