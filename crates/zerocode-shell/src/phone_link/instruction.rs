@@ -271,6 +271,19 @@ pub(crate) fn identity(
     ])
 }
 
+/// Revisit only a stale composer mark. Other blockers take precedence and
+/// the final delivery still checks the session, turn and any new keystrokes.
+pub(crate) fn checked_seat(mut pane: Pane<'_>, recheck: impl FnOnce()) -> Result<Seat, Unready> {
+    match seat_of(&pane) {
+        Err(Unready::Composing) => {
+            recheck();
+            pane.draft = crate::human_input::line_of(pane.term).0;
+            seat_of(&pane)
+        }
+        other => other,
+    }
+}
+
 /// The seat a pane's key is made of, or why it takes no work now. Only an
 /// agent the window launched as the pane's own program, heard at rest, with
 /// nothing on its line or waiting for it, takes work: when that program
@@ -626,6 +639,66 @@ mod tests {
                 "{prompt}"
             );
             assert!(!prompt.chars().any(line_break), "{prompt}");
+        }
+    }
+
+    #[test]
+    fn phone_recheck_recovers_a_cleared_zo_line_and_keeps_a_real_draft() {
+        use crate::human_input;
+        use std::time::{Duration, Instant};
+        const TERM: u32 = 481_109;
+        let input = Pane {
+            term: TERM,
+            agent: "zo",
+            draft: true,
+            ..pane()
+        };
+        for (body, empty) in [
+            ("아직 작성 중", false),
+            ("Ask zo to do anything", false),
+            ("\x1b[2mAsk zo to do anything\x1b[22m", true),
+        ] {
+            human_input::forget_term(TERM);
+            human_input::provider_said(TERM, true, true);
+            human_input::typed(TERM);
+            let screen = crate::composer_empty::fixtures::zo_with_caret("◆", body);
+            let output = Instant::now() + Duration::from_secs(1);
+            let send = checked_seat(input, || {
+                human_input::recheck_grid(
+                    TERM,
+                    input.agent,
+                    screen.grid(),
+                    Some(output),
+                    output + Duration::from_secs(1),
+                );
+            });
+            assert_eq!(send.is_ok(), empty);
+            assert_eq!(human_input::holds_a_draft(TERM), !empty);
+        }
+        human_input::forget_term(TERM);
+        for blocked in [
+            Pane {
+                line_taken: true,
+                ..input
+            },
+            Pane {
+                asking: true,
+                ..input
+            },
+            Pane {
+                launch: None,
+                ..input
+            },
+            Pane {
+                shell_pane: true,
+                ..input
+            },
+            Pane {
+                state: "working",
+                ..input
+            },
+        ] {
+            assert!(checked_seat(blocked, || panic!("a non-composer blocker must stand")).is_err());
         }
     }
 

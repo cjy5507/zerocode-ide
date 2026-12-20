@@ -339,7 +339,7 @@ internal object SharedAppInput {
     const val FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY = 0x00100000
 
     const val MAX_LIFETIME_MS = 120_000L
-    const val MAX_TEXT_UTF8_BYTES = 8_000
+    const val MAX_TEXT_UTF8_BYTES = 64 * 1024
     // Mirrors mobile/lib/src/protocol.dart maxPhotoBase64 and phone_link/assistant.rs MAX_PHOTO_BASE64.
     const val MAX_PHOTO_BASE64 = 512 * 1024
     const val MAX_JPEG_BYTES = (MAX_PHOTO_BASE64 / 4) * 3

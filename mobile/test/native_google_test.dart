@@ -6,105 +6,17 @@ import 'package:google_sign_in/google_sign_in.dart' show GoogleSignInException, 
 import 'package:zeroide_mobile/src/oauth_flow.dart';
 
 import 'fakes.dart';
-
-class FakeGoogleSignInSdk implements GoogleSignInSdk {
-  final calls = <String>[];
-  final initParams = <({String? clientId, String? serverClientId})>[];
-  final scopeHints = <List<String>>[];
-  final silentScopes = <({NativeGoogleUser account, List<String> scopes})>[];
-  final promptScopes = <({NativeGoogleUser account, List<String> scopes})>[];
-  final clearedTokens = <String>[];
-  final cachedAccountIds = <String>{};
-
-  Future<NativeGoogleUser> Function(List<String> scopeHint)? onAuthenticate;
-  Future<NativeGoogleUser?> Function()? onRestore;
-  Future<String?> Function(NativeGoogleUser account, List<String> scopes)? onSilentAuthorize;
-  Future<String> Function(NativeGoogleUser account, List<String> scopes)? onPromptAuthorize;
-  Future<void> Function()? onDisconnect;
-  Future<void> Function()? onSignOut;
-  Future<void> Function(String token)? onClearToken;
-
-  @override
-  Future<void> initialize({String? clientId, String? serverClientId}) async {
-    calls.add('initialize');
-    initParams.add((clientId: clientId, serverClientId: serverClientId));
-  }
-
-  @override
-  bool hasCachedAccount(String accountId) => cachedAccountIds.contains(accountId);
-
-  @override
-  Future<NativeGoogleUser> authenticate({List<String> scopeHint = const []}) async {
-    calls.add('authenticate');
-    scopeHints.add(scopeHint);
-    final user = await (onAuthenticate ?? (_) async => const NativeGoogleUser(id: 'acct-1', email: 'user@example.test'))(
-      scopeHint,
-    );
-    cachedAccountIds.add(user.id);
-    return user;
-  }
-
-  @override
-  Future<NativeGoogleUser?> restoreAccount() async {
-    calls.add('restoreAccount');
-    final user = await (onRestore ?? () async => null)();
-    if (user != null) cachedAccountIds.add(user.id);
-    return user;
-  }
-
-  @override
-  Future<String?> authorizationForScopes({
-    required NativeGoogleUser account,
-    required List<String> scopes,
-  }) async {
-    calls.add('authorizationForScopes');
-    silentScopes.add((account: account, scopes: scopes));
-    return (onSilentAuthorize ?? (_, _) async => null)(account, scopes);
-  }
-
-  @override
-  Future<String> authorizeScopes({
-    required NativeGoogleUser account,
-    required List<String> scopes,
-  }) async {
-    calls.add('authorizeScopes');
-    promptScopes.add((account: account, scopes: scopes));
-    return (onPromptAuthorize ?? (_, _) async => 'ya-native-token')(account, scopes);
-  }
-
-  @override
-  Future<void> clearAuthorizationToken({required String accessToken, String? accountId}) async {
-    calls.add('clearAuthorizationToken');
-    clearedTokens.add(accessToken);
-    await onClearToken?.call(accessToken);
-  }
-
-  @override
-  Future<void> signOut() async {
-    calls.add('signOut');
-    cachedAccountIds.clear();
-    await onSignOut?.call();
-  }
-
-  @override
-  Future<void> disconnect() async {
-    calls.add('disconnect');
-    cachedAccountIds.clear();
-    await onDisconnect?.call();
-  }
-}
+import 'fake_google_sign_in.dart';
 
 Matcher refused(String code) => throwsA(isA<OAuthError>().having((error) => error.code, 'code', code));
 
 void main() {
-  const iosClient = '1234-ios.apps.googleusercontent.com';
   const androidWebClient = '1234-web.apps.googleusercontent.com';
 
   group('NativeGoogleAuth configuration & no-crash guard', () {
     test('unconfigured builds report googleConfigured=false, throw no-client, and never touch the SDK', () async {
       final iosSdk = FakeGoogleSignInSdk();
       final iosUnconfigured = OAuthFlows(
-        googleSecret: '',
         nativeGoogle: NativeGoogleAuth(
           platform: NativeGooglePlatform.ios,
           iosClientIdLoader: () async => null,
@@ -117,7 +29,6 @@ void main() {
 
       final androidSdk = FakeGoogleSignInSdk();
       final androidUnconfigured = OAuthFlows(
-        googleSecret: '',
         nativeGoogle: NativeGoogleAuth(
           platform: NativeGooglePlatform.android,
           androidServerClientId: '',
@@ -130,7 +41,6 @@ void main() {
 
       final placeholderSdk = FakeGoogleSignInSdk();
       final placeholderAndroid = OAuthFlows(
-        googleSecret: '',
         nativeGoogle: NativeGoogleAuth(
           platform: NativeGooglePlatform.android,
           androidServerClientId: 'unconfigured.apps.googleusercontent.com',
@@ -141,16 +51,14 @@ void main() {
       await expectLater(placeholderAndroid.google(), refused('no-client'));
       expect(placeholderSdk.calls, isEmpty);
 
-      final desktopOnly = OAuthFlows(googleSecret: '');
+      final desktopOnly = OAuthFlows();
       expect(desktopOnly.googleConfigured, isFalse);
-      expect(OAuthFlows(googleSecret: 'fake-legacy-secret').googleConfigured, isTrue);
     });
 
     test('iOS async probe resolves googleConfigured from validated Info.plist client id', () async {
       final sdk = FakeGoogleSignInSdk()..onSilentAuthorize = (_, _) async => 'ya-ios-1';
       final probe = Completer<String?>();
       final flows = OAuthFlows(
-        googleSecret: '',
         googleProject: 'proj-ios-test',
         nowMs: () => 5000,
         nativeGoogle: NativeGoogleAuth(
@@ -175,7 +83,7 @@ void main() {
       expect(credential.isNativeGoogle, isTrue);
       expect(credential.isOAuth, isTrue);
       expect(credential.canRefresh, isTrue);
-      expect(credential.isCodeAssist, isFalse);
+      expect(credential.supportsGeminiApi, isTrue);
       expect(credential.scopes, [googleGeminiScope]);
       expect(credential.accountId, 'acct-1');
       expect(credential.accountEmail, 'user@example.test');
@@ -192,7 +100,6 @@ void main() {
       sdk.onSilentAuthorize = (_, _) async => null;
       sdk.onPromptAuthorize = (_, _) async => 'ya-android-1';
       final flows = OAuthFlows(
-        googleSecret: '',
         nativeGoogle: NativeGoogleAuth(
           platform: NativeGooglePlatform.android,
           androidServerClientId: androidWebClient,
@@ -207,7 +114,7 @@ void main() {
       expect(credential.accessToken, 'ya-android-1');
       expect(credential.refreshToken, isNull);
       expect(credential.isNativeGoogle, isTrue);
-      expect(credential.isCodeAssist, isFalse);
+      expect(credential.supportsGeminiApi, isTrue);
       expect(credential.scopes, [googleGeminiScope]);
       expect(credential.project, isNull);
     });
@@ -215,7 +122,6 @@ void main() {
 
   group('NativeGoogleAuth error distinction', () {
     OAuthFlows androidFlows(FakeGoogleSignInSdk sdk) => OAuthFlows(
-      googleSecret: '',
       nativeGoogle: NativeGoogleAuth(
         platform: NativeGooglePlatform.android,
         androidServerClientId: androidWebClient,
@@ -252,7 +158,6 @@ void main() {
       sdk.onSilentAuthorize = (account, scopes) async => 'ya-refreshed-${account.id}';
 
       final flows = OAuthFlows(
-        googleSecret: '',
         nowMs: () => 9000,
         nativeGoogle: NativeGoogleAuth(
           platform: NativeGooglePlatform.ios,
@@ -298,7 +203,6 @@ void main() {
       sdk.cachedAccountIds.add('acct-android');
       sdk.onSilentAuthorize = (account, scopes) async => 'ya-android-fresh';
       final flows = OAuthFlows(
-        googleSecret: '',
         nativeGoogle: NativeGoogleAuth(
           platform: NativeGooglePlatform.android,
           androidServerClientId: androidWebClient,
@@ -347,7 +251,6 @@ void main() {
       sdk.onSilentAuthorize = (_, _) async => 'ya-b-fresh';
 
       final flows = OAuthFlows(
-        googleSecret: '',
         nativeGoogle: NativeGoogleAuth(
           platform: NativeGooglePlatform.android,
           androidServerClientId: androidWebClient,
@@ -377,7 +280,6 @@ void main() {
       final sdk = FakeGoogleSignInSdk()
         ..onRestore = () async => const NativeGoogleUser(id: 'acct-A', email: 'a@example.test');
       final flows = OAuthFlows(
-        googleSecret: '',
         nativeGoogle: NativeGoogleAuth(
           platform: NativeGooglePlatform.ios,
           iosClientId: iosClient,
@@ -413,7 +315,6 @@ void main() {
       // Unconfigured build never touches SDK on revoke.
       final unusedSdk = FakeGoogleSignInSdk();
       final unconfigured = OAuthFlows(
-        googleSecret: '',
         nativeGoogle: NativeGoogleAuth(
           platform: NativeGooglePlatform.android,
           androidServerClientId: '',

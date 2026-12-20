@@ -186,6 +186,7 @@ pub mod workitem;
 pub mod workspace_cleanup;
 pub mod workspace_space;
 pub mod worktree_ownership;
+pub mod zo_composer;
 pub mod zo_project;
 
 pub use account::{

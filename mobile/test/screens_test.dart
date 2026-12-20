@@ -662,6 +662,82 @@ void main() {
     expect(rig.controller.direct!.agent, DirectProvider.openAiApi.id);
   });
 
+  testWidgets('computer picker stays on the saved host, protects drafts and is usable on a narrow screen', (
+    tester,
+  ) async {
+    for (final language in Words.languages) {
+      final words = Words(language);
+      final rig = Rig(direct: phoneAssistant);
+      final saved = PairingStore(rig.vault);
+      await saved.save(SavedPairing({...pc, 'cert': 'MIIA'}, 'test-other-computer-token', name: 'Studio'));
+      await saved.save(SavedPairing(pc, token, name: 'Desk'));
+      await rig.controller.start();
+      await pumpApp(tester, rig, locale: Locale(language), size: const Size(320, 568), textScale: 1.4);
+      final bridge = pageBridge(tester);
+      bridge.hasUnsentInput = () async => true;
+      final picker = find.byKey(const Key('pc-picker'));
+      expect(tester.getSize(picker).height, greaterThanOrEqualTo(44));
+      expect(find.text('Desk'), findsOneWidget);
+      await tester.tap(picker);
+      await slide(tester);
+      expect(find.text('Studio'), findsOneWidget);
+      expect(find.byKey(const Key('add-computer')), findsOneWidget);
+      expect(find.textContaining('192.0.2.'), findsNothing);
+      await tester.tap(find.text('Studio'));
+      await slide(tester);
+      expect(find.text(words('pc.switchTitle')), findsOneWidget);
+      await tester.tap(find.text(words('common.cancel')));
+      await slide(tester);
+      expectSameBridge(tester, bridge, 'cancel keeps the draft in the original page');
+      expect(rig.links, hasLength(1));
+      bridge.hasUnsentInput = () async => false;
+      await tester.tap(picker);
+      await slide(tester);
+      await tester.tap(find.text('Studio'));
+      await slide(tester);
+      expect(bridge.isClosed, isTrue);
+      expect(rig.links.last.pc['cert'], 'MIIA');
+      expect(find.text('Studio'), findsOneWidget);
+      await tester.tap(picker);
+      await slide(tester);
+      await tester.tap(find.byKey(const Key('add-computer')));
+      await slide(tester);
+      expect(rig.controller.phase, isA<Scanning>());
+      await tester.tap(find.byIcon(Icons.close));
+      await slide(tester);
+      expect(find.text('Studio'), findsOneWidget);
+      expect(tester.takeException(), isNull, reason: language);
+      await tester.pumpWidget(const SizedBox.shrink());
+    }
+  });
+
+  testWidgets('PC reconnect help stays in the drawer while the phone assistant keeps its space', (tester) async {
+    final rig = Rig(saved: {PairingStore.key: savedRecord()}, direct: phoneAssistant);
+    await rig.controller.start();
+    await pumpApp(tester, rig, locale: const Locale('ko'), size: const Size(320, 568));
+    final page = find.byKey(const Key('fake-page'));
+    final before = tester.getRect(page);
+    final bridge = pageBridge(tester);
+    final pc = rig.controller.computers.single;
+    expect(find.textContaining(pc.shortId), findsNothing);
+    bridge.receive('{"id":1,"method":"GET","path":"/api/panes"}');
+    rig.links.single.calls.single.answer.completeError(StateError('offline'));
+    await tester.pump();
+    await tester.pump();
+    const words = Words('ko');
+    expect(find.textContaining(words('offline.help')), findsNothing);
+    expect(find.text(words('route.offline')), findsNothing);
+    expect(tester.getRect(page), rectMoreOrLessEquals(before));
+    expectSameBridge(tester, bridge, 'offline assistant');
+    await tester.tap(find.byIcon(Icons.menu));
+    await slide(tester);
+    final list = find.descendant(of: find.byKey(const Key('app-drawer')), matching: find.byType(Scrollable));
+    await tester.scrollUntilVisible(find.textContaining(words('offline.help')), 80, scrollable: list);
+    expect(find.textContaining(words('offline.help')), findsOneWidget);
+    expect(find.text(words('route.offline')), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets(
     'paired, the drawer opens from the edge or the badge at 320 by 480 in every language, and the bar still fits',
     (tester) async {
@@ -1332,6 +1408,8 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.byKey(const Key('direct-google-unconfigured')), findsNothing);
+    expect(find.text(words('direct.geminiNote')), findsOneWidget);
+    expect(find.text(words('direct.googlePrivacy')), findsOneWidget);
     expect(find.byKey(const Key('direct-google')), findsOneWidget);
     expect(tester.widget(find.byKey(const Key('direct-google'))), isA<FilledButton>());
     expect(find.byKey(const Key('direct-via-openrouter')), findsNothing);
@@ -1351,6 +1429,13 @@ void main() {
     expect(readyRig.controller.direct!.agent, DirectProvider.googleGemini.id);
     expect(readyRig.controller.phase, isA<Standalone>());
     expect(find.byType(BottomSheet), findsNothing);
+    readyRig.controller.closeStandalone();
+    await tester.pumpAndSettle();
+    expect(find.descendant(
+      of: find.byKey(const Key('direct-googleGemini')),
+      matching: find.textContaining('mobile@example.test'),
+    ), findsOneWidget);
+    expect(find.textContaining('ya-test'), findsNothing);
     await tester.pumpWidget(const SizedBox.shrink());
 
     final codexRig = Rig(
@@ -1649,6 +1734,39 @@ void main() {
       expect(ordinaryBoard.containsKey('startInSettings'), isFalse);
     },
   );
+
+  testWidgets('a private phone result is visible and dismissible without replacing the standalone chat', (
+    tester,
+  ) async {
+    final rig = Rig(
+      direct: (vault) => DirectAssistantService(store: OAuthCredentialStore(vault), client: _ReadLocationClient()),
+    );
+    await rig.controller.start();
+    final direct = rig.controller.direct!;
+    await direct.connect(
+      const OAuthCredential(
+        provider: DirectProvider.googleGemini,
+        accessToken: 'test-session',
+        nativeGoogle: true,
+        scopes: [googleGeminiScope],
+      ),
+    );
+    rig.controller.openStandalone();
+    await pumpApp(tester, rig, size: const Size(320, 568), textScale: 1.6);
+    final bridge = pageBridge(tester);
+    direct.device = (action, body) async => (status: 200, value: 'example-location');
+    await direct.apply({'key': direct.key, 'action': 'setAutomation', 'on': true});
+    await direct.apply({'key': direct.key, 'action': 'send', 'text': 'show location'});
+    await tester.pumpAndSettle();
+    expect(find.text(const Words('en')('direct.onDevice')), findsOneWidget);
+    expect(find.textContaining('example-location'), findsOneWidget);
+    expect(rig.scripts.join(), isNot(contains('example-location')));
+    await tester.tap(find.byType(CloseButton));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('example-location'), findsNothing);
+    expectSameBridge(tester, bridge, 'a private readout must not reload the conversation');
+    expect(rig.links, isEmpty);
+  });
 
   testWidgets('welcome Settings entry fits narrow screens in dark and light themes across all five languages', (
     tester,
@@ -2530,9 +2648,11 @@ class _SignInFlows extends OAuthFlows {
     return const OAuthCredential(
       provider: DirectProvider.googleGemini,
       accessToken: 'ya-test',
-      refreshToken: 'rt-test',
+      nativeGoogle: true,
+      accountId: 'mobile-user',
+      accountEmail: 'mobile@example.test',
       expiresAtMs: 9,
-      scopes: googleCodeAssistScopes,
+      scopes: [googleGeminiScope],
       project: 'proj-test-1',
     );
   }
@@ -2571,6 +2691,21 @@ class _DeviceFlows extends OAuthFlows {
     this.cancel = cancel;
     return (next = Completer<OAuthCredential>()).future;
   }
+}
+
+class _ReadLocationClient extends DirectLlmClient {
+  @override
+  Future<LlmReply> complete({
+    required OAuthCredential credential,
+    required String system,
+    required List<ChatTurn> turns,
+    required List<ToolSpec> tools,
+    required void Function(String text) onText,
+    required StreamAbort abort,
+    bool createImage = false,
+  }) async => turns.last.role == 'user'
+      ? const LlmReply('', [ToolCall('location', 'location_approx', {})], [])
+      : const LlmReply('Shown on this phone.', [], []);
 }
 
 /// Mocked live OpenAI model catalog client for widget tests.

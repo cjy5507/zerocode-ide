@@ -638,17 +638,62 @@ void main() {
           'key': 'pc-k4',
           'scope': 'pc-s2',
           'agent': 'codex',
-          'page': {'status': 'asking', 'events': <Object>[], 'live': '', 'next': 0},
+          'page': {
+            'status': 'asking',
+            'events': <Object>[],
+            'live': '',
+            'next': 0,
+            'pendingAction': {'actionId': 'approval-1', 'tool': 'Read', 'target': 'README.md'},
+          },
         },
       ));
       final doneAsking = await settled(direct);
       expect(doneAsking['status'], 'idle');
-      expect(lastToolResult(provider), 'The PC agent is waiting for tool approval in the IDE/Work tab.');
+      expect(lastToolResult(provider), contains('Open the waiting PC conversation'));
+      expect(lastToolResult(provider), isNot(contains('README.md')));
+
+      // Resuming a delegation must not select a fresh PC chat or approve any action.
+      bridge.receive(
+        jsonEncode({
+          'id': 4,
+          'method': 'POST',
+          'path': '/api/assistant',
+          'body': {'action': 'resume', 'key': direct.key, 'agent': 'ide:codex'},
+        }),
+      );
+      await settle();
+      expect(link.calls[9].body, {'action': 'read', 'key': 'pc-k4', 'after': 0});
+      link.calls[9].answer.complete((
+        status: 200,
+        value: {
+          'key': 'pc-k4',
+          'scope': 'pc-s2',
+          'agent': 'codex',
+          'page': {
+            'status': 'asking',
+            'events': <Object>[],
+            'next': 0,
+            'pendingAction': {'actionId': 'other', 'tool': 'Read', 'target': 'docs.md'},
+          },
+        },
+      ));
+      await settle();
+      expect(direct.agent, 'direct:openrouter');
+      bridge.receive(
+        jsonEncode({
+          'id': 5,
+          'method': 'POST',
+          'path': '/api/assistant',
+          'body': {'action': 'resume', 'key': direct.key, 'agent': 'ide:codex'},
+        }),
+      );
+      await settle();
+      expect(link.calls.length, 10);
 
       // Board failure clears delegate_to_pc availability.
       bridge.receive(jsonEncode({'id': 3, 'method': 'GET', 'path': '/api/panes'}));
       await settle();
-      link.calls[9].answer.completeError(StateError('offline'));
+      link.calls[10].answer.completeError(StateError('offline'));
       await settle();
       expect(direct.tools.offered().map((t) => t.wire), isNot(contains('delegate_to_pc')));
 

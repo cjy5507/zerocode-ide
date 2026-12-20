@@ -47,9 +47,9 @@ impl EffortTier {
     #[must_use]
     const fn prompt_glyph(self) -> &'static str {
         match self {
-            Self::Max => "›",
-            Self::Ultra => "»",
-            Self::Smart => "◆",
+            Self::Max => CARET,
+            Self::Ultra => zerocode_core::zo_composer::ULTRA_CARET,
+            Self::Smart => zerocode_core::zo_composer::SMART_CARET,
         }
     }
 }
@@ -84,7 +84,7 @@ pub const fn idle_border_style() -> Style {
 /// 굵기와 색은 `›` 에서 **끝난다**. 빈칸까지 한 스팬으로 묶으면 그 칸이 색을
 /// 물려받아 SGR 이 한 칸 길어진다 — 눈에는 같아 보여도 바이트가 다르고,
 /// 그것이 `docs/codex-tui-mechanics.md` 의 잔여 ① 이었다.
-pub const CARET: &str = "›";
+pub use zerocode_core::zo_composer::CARET;
 /// 마커와 본문 사이의 빈칸 — 스타일 없는 스팬 하나. [`CARET`] 참고.
 pub const CARET_GAP: &str = " ";
 /// caret 이 먹는 **칸** 수. `›` 는 UTF-8 3바이트지만 한 칸이고, 뒤 빈칸까지

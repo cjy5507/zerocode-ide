@@ -39,6 +39,26 @@ pub(crate) struct QuestionOptionView {
     pub(crate) description: Option<String>,
 }
 
+pub(super) fn items(prompt: &AskPrompt) -> Vec<QuestionItemView> {
+    prompt
+        .questions
+        .iter()
+        .map(|item| QuestionItemView {
+            question: item.question.clone(),
+            header: item.header.clone(),
+            multi_select: item.multi_select,
+            options: item
+                .options
+                .iter()
+                .map(|opt| QuestionOptionView {
+                    label: opt.label.clone(),
+                    description: opt.description.clone(),
+                })
+                .collect(),
+        })
+        .collect()
+}
+
 /// Maximum byte length accepted for a phone answer's free-text `other` field.
 pub(crate) const MAX_PHONE_OTHER_BYTES: usize = 2048;
 
@@ -167,23 +187,7 @@ pub(crate) fn project(raw: &RawPane<'_>) -> Option<PaneView> {
             .filter(|prompt| !prompt.questions.is_empty())
             .map(|prompt| QuestionView {
                 question_id: question_id(raw.term, raw.agent, prompt, since_ms),
-                questions: prompt
-                    .questions
-                    .iter()
-                    .map(|item| QuestionItemView {
-                        question: item.question.clone(),
-                        header: item.header.clone(),
-                        multi_select: item.multi_select,
-                        options: item
-                            .options
-                            .iter()
-                            .map(|opt| QuestionOptionView {
-                                label: opt.label.clone(),
-                                description: opt.description.clone(),
-                            })
-                            .collect(),
-                    })
-                    .collect(),
+                questions: items(prompt),
             })
     } else {
         None

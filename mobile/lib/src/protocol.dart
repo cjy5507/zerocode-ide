@@ -38,7 +38,9 @@ const maxMiniAppHtmlBytes = 128 * 1024;
 
 /// The longest message the phone's own assistant takes, in UTF-8 bytes. The
 /// page reads it from the binding (`maxTextBytes`); a PC binding names its own.
-const maxAssistantTextBytes = 16 * 1024;
+const maxAssistantTextBytes = 64 * 1024;
+/// PC instructions and direct model input have separate contracts.
+const maxPcAssistantTextBytes = 16 * 1024;
 
 /// That text as it travels at worst: JSON writes a quote or a backslash
 /// twice, and wraps the text in two quotes.
