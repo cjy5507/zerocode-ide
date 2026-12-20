@@ -2981,6 +2981,26 @@ export async function testPhonePage(browser, ok) {
         await answer("/api/panes", 200, desk([{ ...pane, review: { ...pane.review, request: null } }]));
         await page.evaluate(() => window.__oldSubmit.click());
         ok("a resolved request cannot be submitted again", !await form.count() && (await submits(path)).length === 1);
+        const controls = page.locator(".work-controls");
+        ok("a wait without a mobile request still directs the person to the PC",
+          (await controls.innerText()).includes(await said(page, "work.onPc")));
+        const choice = { kind: "question", questionId: "work-shape", allowOther: [true], questions: [
+          { question: "모양을 하나 골라 주세요", multiSelect: false, options: ["원", "별", "달"].map(label => ({ label })) },
+        ] };
+        const waiting = desk([{ ...pane, waiting: "question", review: { ...pane.review, request: choice } }]);
+        await page.clock.runFor(5000);
+        await answer("/api/panes", 200, waiting);
+        ok("the open conversation replaces the PC notice with the choices and free input",
+          await form.locator(".phone-answer-option").count() === 3 && await form.locator(".phone-answer-other").isVisible());
+        await form.locator(".phone-answer-option").nth(1).click();
+        await submit.click();
+        await answer(path, 200, { answered: true });
+        const receipt = await controls.innerText();
+        await answer("/api/panes", 200, waiting);
+        const picks = (await submits(path)).filter((m) => m.body.questionId === choice.questionId);
+        ok("an accepted answer stays sent even while the PC still lists the same question",
+          receipt === await said(page, "answer.sent") && receipt === await controls.innerText() && !await form.count() &&
+          picks.length === 1 && picks[0].body.selections[0].indices[0] === 1);
         await page.locator(".work-back").click();
         await page.locator('.work-nav button[data-tab="assistant"]').click();
         const question = { kind: "question", questionId: "q1", allowOther: [false, true], questions: [

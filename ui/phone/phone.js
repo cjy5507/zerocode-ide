@@ -1294,7 +1294,7 @@
     work.hasUnsentInput() || [...document.querySelectorAll("dialog[open] textarea")].some((box) => box.value.trim());
 
   const work = self.phoneWork({
-    root: el("phone-groups"), t, lang, ago, clock, drafts, orders, keyOf, pollMs: POLL_MS,
+    root: el("phone-groups"), t, lang, ago, clock, drafts, answered, orders, keyOf, pollMs: POLL_MS,
     questionCard, questionForm, answerDraft, hasDraftAnswer, sendOrder, orderFault, instructBytes: INSTRUCT_BYTES, cuTargets, requestId, refresh, supportsWork,
     isOffline: () => !el("phone-list-error").hidden,
     device: bridge ? (action, body, preview) => appApi("DEVICE", action, body, preview) : null,

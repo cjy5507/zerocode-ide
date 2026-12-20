@@ -2052,7 +2052,9 @@ self.phoneWork = function phoneWork(context) {
     const links = panes().filter((p) => p.id === pane.review?.parent || p.review?.parent === pane.id);
     const draft = drafts.get(pane.id);
     const order = orders.get(pane.id);
-    const mark = JSON.stringify([pane.group, pane.waiting, draft?.questionId, board.canAnswer, draft?.error,
+    const notice = !pane.waiting ? "work.readOnly" : !board.canAnswer ? "answer.readOnly"
+      : context.answered.has(pane.id) ? "answer.sent" : "work.onPc";
+    const mark = JSON.stringify([pane.group, pane.waiting, draft?.questionId, notice, draft?.error,
       draft?.submitting, label(pane), detail.model || pane.review?.model, links.map((p) => [p.id, label(p)]), order?.seat, board.canInstruct]);
     if (stamp !== mark) {
       stamp = mark;
@@ -2069,7 +2071,9 @@ self.phoneWork = function phoneWork(context) {
         detail.controls.replaceChildren(questionCard(pane));
         detail.composer = null;
       } else if (!order || pane.waiting) {
-        detail.controls.replaceChildren(node("p", "work-sub", pane.waiting ? t(board.canAnswer ? "work.onPc" : "answer.readOnly") : t("work.readOnly")));
+        const note = node("p", "work-sub", t(notice));
+        note.setAttribute("role", "status");
+        detail.controls.replaceChildren(note);
         detail.composer = null;
       } else if (!detail.composer || detail.order !== order) {
         detail.order = order;
