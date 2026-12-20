@@ -322,7 +322,7 @@ class DirectLlmClient {
       DirectProvider.googleGemini => (
         Uri.parse('${endpoints.gemini}/models/${Uri.encodeComponent(model)}:streamGenerateContent?alt=sse'),
         _geminiHeaders(credential),
-        _geminiRequest(system, turns, tools, level: level),
+        _geminiRequest(system, turns, tools, localResults: credential.isNativeGoogle, level: level),
         _GeminiReader(onText),
       ),
       DirectProvider.anthropicApi => (
@@ -660,6 +660,7 @@ class DirectLlmClient {
     String system,
     List<ChatTurn> turns,
     List<ToolSpec> tools, {
+    required bool localResults,
     String? level,
   }) => {
     'systemInstruction': {
@@ -671,11 +672,11 @@ class DirectLlmClient {
       'generationConfig': {
         'thinkingConfig': {'thinkingLevel': level},
       },
-    'contents': geminiContents(turns),
+    'contents': geminiContents(turns, localResults: localResults),
     if (tools.isNotEmpty)
       'tools': [
         {
-          'functionDeclarations': [for (final tool in tools) tool.gemini],
+          'functionDeclarations': [for (final tool in tools) tool.geminiDeclaration(localResults: localResults)],
         },
       ],
   };
@@ -730,8 +731,10 @@ class DirectLlmClient {
     'detail': 'auto',
   };
 
+  /// An explicit message or choice belongs to the user. Automatic phone
+  /// reads, including images and failures, stay out of native Google requests.
   @visibleForTesting
-  static List<Map<String, dynamic>> geminiContents(List<ChatTurn> turns) => [
+  static List<Map<String, dynamic>> geminiContents(List<ChatTurn> turns, {bool localResults = false}) => [
     for (final turn in turns)
       switch (turn.role) {
         'user' => {
@@ -760,14 +763,17 @@ class DirectLlmClient {
                 'functionResponse': {
                   if (result.call.sentId) 'id': result.call.id,
                   'name': result.call.name,
-                  'response': {'result': result.text},
+                  'response': localResults && (result.call.name != 'clarify' || result.error)
+                      ? {'success': !result.error}
+                      : {'result': result.text},
                 },
               },
-            for (final result in turn.results)
-              if (result.photo != null)
-                {
-                  'inlineData': {'mimeType': 'image/jpeg', 'data': result.photo},
-                },
+            if (!localResults)
+              for (final result in turn.results)
+                if (result.photo != null)
+                  {
+                    'inlineData': {'mimeType': 'image/jpeg', 'data': result.photo},
+                  },
           ],
         },
       },
@@ -1275,6 +1281,15 @@ class DirectAssistantService extends ChangeNotifier {
   String? _tool;
   Map<String, int>? _storage;
   int _storageEpoch = 0;
+
+  // Local readouts live for this turn and page only. They never enter
+  // the WebView, the saved transcript or a later model's conversation.
+  final _localReadouts = ValueNotifier<List<String>>(const []);
+  ValueListenable<List<String>> get localReadouts => _localReadouts;
+  bool get _localResults => _credentials[_agent]?.isNativeGoogle == true;
+
+  void dismissReadouts() => _localReadouts.value = const [];
+
   int _appAccessEpoch = 0;
   bool _mailConfigured = false;
   Object? _activeGmailConnect;
@@ -1446,9 +1461,11 @@ class DirectAssistantService extends ChangeNotifier {
     memory: _memory != null,
     enabled: _book.tools,
     automation: _book.automation,
-    mcpTools: _mcpToolSpecs(),
+    // Private MCP schemas can contain custom server names and file paths.
+    mcpTools: _localResults ? const [] : _mcpToolSpecs(),
     pcAvailable: _hasPcTaskCapability,
-    phoneCuAvailable: _hasPhoneCuDriver,
+    phoneCuAvailable: !_localResults && _hasPhoneCuDriver,
+    localResults: _localResults,
   );
 
   Future<void> load() async {
@@ -2285,14 +2302,17 @@ class DirectAssistantService extends ChangeNotifier {
     _scope = _token();
     _key = _token();
     _thread = thread;
-    _history
-      ..clear()
-      ..addAll([
+    _history.clear();
+    // Saved threads can include a different provider's replies with phone data.
+    // Keep them visible locally without replaying them into a fresh Google login.
+    if (!_localResults) {
+      _history.addAll([
         for (final entry in thread.log)
           entry['role'] == 'user'
               ? ChatTurn.user(entry['text']! as String)
               : ChatTurn.assistant(entry['text']! as String, const [], null),
       ]);
+    }
     _live = '';
     _status = 'idle';
     _tool = null;
@@ -2320,12 +2340,16 @@ class DirectAssistantService extends ChangeNotifier {
   /// before explicit consent.
   String _frozenSystem() {
     final now = _clock();
+    final local = _localResults;
     final name = _book.name;
     final session = tools;
     final offered = {for (final spec in session.offered()) spec.wire};
     return [
       "You are the person's assistant inside ZeroIDE Mobile, on their phone. Answer in the language they write in.",
-      if (name.isNotEmpty) 'The person named you "$name"; use that name when you introduce yourself.',
+      if (local)
+        'Phone reads are displayed only on the device. You receive only success or failure, except for an explicit '
+            'choice. Do not guess results, ask for private data, or repeat a failed action. Never claim to have seen a readout.',
+      if (!local && name.isNotEmpty) 'The person named you "$name"; use that name when you introduce yourself.',
       'Keep replies short and plain: they may be read aloud.',
       if (offered.isNotEmpty)
         'Use only the phone tools provided in this request, and only when they help; if no phone tools are provided, '
@@ -2334,16 +2358,17 @@ class DirectAssistantService extends ChangeNotifier {
         "Phone access requires the person's permission on this phone. Use phone tools only if they are provided in this request; "
             'when no phone tools are provided, do not claim to access phone data or actions and tell the person they can allow phone access on this phone.',
       if (offered.containsAll(const {'contact_pick', 'phone_dial'}))
-        'To phone someone, first call contact_pick so the person chooses the contact, then phone_dial with the number '
-            'it returned; the person confirms on screen.',
-      if (offered.containsAll(const {'skill_install', 'skill_save', 'miniapp_save'}))
-        _skillsAndMiniAppsSystemHint,
+        local
+            ? 'To call someone, use contact_pick first. On success call phone_dial with just the reason. '
+                  'The phone fills in the selected number and asks for confirmation.'
+            : 'To phone someone, first call contact_pick so the person chooses the contact, then phone_dial with the number '
+                  'it returned; the person confirms on screen.',
+      if (offered.containsAll(const {'skill_install', 'skill_save', 'miniapp_save'})) _skillsAndMiniAppsSystemHint,
       if (session.phoneCuAvailable) _phoneCuSystemHint,
-      if (_memorySummary.isNotEmpty)
+      if (!local && _memorySummary.isNotEmpty)
         'Saved personal notes about the person (frozen at session start):\n$_memorySummary',
-      if (_skillIndex.isNotEmpty)
-        'Saved reusable skills (call skill_read before running):\n$_skillIndex',
-      if (_miniAppSummary.isNotEmpty)
+      if (!local && _skillIndex.isNotEmpty) 'Saved reusable skills (call skill_read before running):\n$_skillIndex',
+      if (!local && _miniAppSummary.isNotEmpty)
         'Saved mini-apps in the coding workspace (frozen at session start): $_miniAppSummary',
       'Local time when this conversation began: ${now.toIso8601String()} '
           '(UTC offset ${now.timeZoneOffset.inMinutes} minutes).',
@@ -2388,7 +2413,7 @@ class DirectAssistantService extends ChangeNotifier {
   /// wording, and appends short dynamic notes only while their tools are
   /// currently offered on an active phone.
   String _systemFor(List<ToolSpec> offered) {
-    final frozen = _thread.system ??= _frozenSystem();
+    final frozen = _localResults ? _frozenSystem() : (_thread.system ??= _frozenSystem());
     if (offered.isEmpty) {
       final staleToolHint =
           frozen.contains('You can use the phone through tools') ||
@@ -2451,6 +2476,8 @@ class DirectAssistantService extends ChangeNotifier {
   }
 
   void _invalidateAppAccess() {
+    dismissReadouts();
+    if (_localResults) _picked = null;
     _appAccessEpoch++;
     _activeGmailConnect = null;
     _mail?.invalidate();
@@ -3105,7 +3132,7 @@ class DirectAssistantService extends ChangeNotifier {
     _invalidateAppAccess();
     _key = _token();
     // Turn 1 fixes the conversation's words; it joins the kept list.
-    _thread.system ??= _frozenSystem();
+    if (!_localResults) _thread.system ??= _frozenSystem();
     if (!_book.threads.contains(_thread)) _book.threads.add(_thread);
     _thread.at = _now;
     _log.add({'role': 'user', 'text': words, 'at': _now});
@@ -3401,6 +3428,14 @@ class DirectAssistantService extends ChangeNotifier {
     if (spec == null) throw ToolInputError('there is no tool named ${call.name}.');
     if (!session.isOn(spec)) throw ToolAuthorizationError(spec.wire);
     if (!session.isAvailable(spec)) throw ToolUnavailableError('${spec.wire} is not available on this phone now.');
+    if (_localResults && spec.deviceAction == DeviceAction.dial) {
+      final picked = _picked;
+      if (picked == null || call.args.containsKey('number')) {
+        throw const ToolInputError('Pick a contact on this phone before calling.');
+      }
+      // Bind only the checked local copy. Do not mutate the signed model part.
+      return (spec, spec.check({...call.args, 'number': picked.number}));
+    }
     return (spec, spec.check(call.args));
   }
 
@@ -3471,6 +3506,8 @@ class DirectAssistantService extends ChangeNotifier {
       _ensurePhoneCuBackgroundTask();
     }
     final storageEpoch = _storageEpoch;
+    final accessEpoch = _appAccessEpoch;
+    if (_localResults && spec.deviceAction == DeviceAction.contact) _picked = null;
     _tool = spec.wire;
     _bump();
     ToolOutput? output;
@@ -3517,6 +3554,16 @@ class DirectAssistantService extends ChangeNotifier {
       _clearStorage();
     }
     _bump();
+    if (_localResults) {
+      final current = accessEpoch == _appAccessEpoch && pageOpen() && tools.isOn(spec);
+      if (output == null || !current || (spec.deviceAction == DeviceAction.contact && _picked == null)) {
+        return ToolResult(call, '', error: true);
+      }
+      if (storage == null && (spec.tier == 1 || spec.wire == 'clipboard_read') && output.text.isNotEmpty) {
+        _localReadouts.value = List.unmodifiable([..._localReadouts.value, output.text]);
+      }
+      return ToolResult(call, '');
+    }
     return output == null
         ? ToolResult(call, failure ?? '', error: true)
         : ToolResult(call, output.text, photo: output.photo);
@@ -3525,6 +3572,7 @@ class DirectAssistantService extends ChangeNotifier {
   @override
   void dispose() {
     _stopRun();
+    _localReadouts.dispose();
     super.dispose();
   }
 }
@@ -3700,7 +3748,9 @@ class _Runtime implements ToolRuntime {
   ({String? name, String number})? get picked => _service._picked;
 
   @override
-  set picked(({String? name, String number})? value) => _service._picked = value;
+  set picked(({String? name, String number})? value) {
+    if (allowed) _service._picked = value;
+  }
 
   @override
   Future<List<Map<String, String>>> emailList() async {

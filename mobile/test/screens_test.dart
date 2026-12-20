@@ -1333,6 +1333,7 @@ void main() {
 
     expect(find.byKey(const Key('direct-google-unconfigured')), findsNothing);
     expect(find.text(words('direct.geminiNote')), findsOneWidget);
+    expect(find.text(words('direct.googlePrivacy')), findsOneWidget);
     expect(find.byKey(const Key('direct-google')), findsOneWidget);
     expect(tester.widget(find.byKey(const Key('direct-google'))), isA<FilledButton>());
     expect(find.byKey(const Key('direct-via-openrouter')), findsNothing);
@@ -1657,6 +1658,39 @@ void main() {
       expect(ordinaryBoard.containsKey('startInSettings'), isFalse);
     },
   );
+
+  testWidgets('a private phone result is visible and dismissible without replacing the standalone chat', (
+    tester,
+  ) async {
+    final rig = Rig(
+      direct: (vault) => DirectAssistantService(store: OAuthCredentialStore(vault), client: _ReadLocationClient()),
+    );
+    await rig.controller.start();
+    final direct = rig.controller.direct!;
+    await direct.connect(
+      const OAuthCredential(
+        provider: DirectProvider.googleGemini,
+        accessToken: 'test-session',
+        nativeGoogle: true,
+        scopes: [googleGeminiScope],
+      ),
+    );
+    rig.controller.openStandalone();
+    await pumpApp(tester, rig, size: const Size(320, 568), textScale: 1.6);
+    final bridge = pageBridge(tester);
+    direct.device = (action, body) async => (status: 200, value: 'example-location');
+    await direct.apply({'key': direct.key, 'action': 'setAutomation', 'on': true});
+    await direct.apply({'key': direct.key, 'action': 'send', 'text': 'show location'});
+    await tester.pumpAndSettle();
+    expect(find.text(const Words('en')('direct.onDevice')), findsOneWidget);
+    expect(find.textContaining('example-location'), findsOneWidget);
+    expect(rig.scripts.join(), isNot(contains('example-location')));
+    await tester.tap(find.byType(CloseButton));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('example-location'), findsNothing);
+    expectSameBridge(tester, bridge, 'a private readout must not reload the conversation');
+    expect(rig.links, isEmpty);
+  });
 
   testWidgets('welcome Settings entry fits narrow screens in dark and light themes across all five languages', (
     tester,
@@ -2581,6 +2615,20 @@ class _DeviceFlows extends OAuthFlows {
     this.cancel = cancel;
     return (next = Completer<OAuthCredential>()).future;
   }
+}
+
+class _ReadLocationClient extends DirectLlmClient {
+  @override
+  Future<LlmReply> complete({
+    required OAuthCredential credential,
+    required String system,
+    required List<ChatTurn> turns,
+    required List<ToolSpec> tools,
+    required void Function(String text) onText,
+    required StreamAbort abort,
+  }) async => turns.last.role == 'user'
+      ? const LlmReply('', [ToolCall('location', 'location_approx', {})], [])
+      : const LlmReply('Shown on this phone.', [], []);
 }
 
 /// Mocked live OpenAI model catalog client for widget tests.

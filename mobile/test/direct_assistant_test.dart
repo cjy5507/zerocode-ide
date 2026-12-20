@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:zeroide_mobile/src/assistant_memory.dart';
 import 'package:zeroide_mobile/src/bridge.dart';
 import 'package:zeroide_mobile/src/controller.dart';
 import 'package:zeroide_mobile/src/claude_billing.dart';
@@ -141,6 +142,29 @@ class FakeDevice {
 }
 
 const secret = 'or-test-secret-never-shown';
+
+List<String> geminiReply(Map<String, Object> part) => [
+  jsonEncode({
+    'candidates': [
+      {
+        'content': {
+          'role': 'model',
+          'parts': [part],
+        },
+        'finishReason': 'STOP',
+      },
+    ],
+  }),
+];
+
+List<String> geminiCall(String name, [Map<String, Object> args = const {}]) => geminiReply({
+  'functionCall': {'name': name, 'args': args},
+});
+
+Future<OAuthCredential> googleLogin(FakeGoogleSignInSdk sdk) => OAuthFlows(
+  googleProject: 'phone-project',
+  nativeGoogle: NativeGoogleAuth(platform: NativeGooglePlatform.ios, iosClientId: iosClient, sdkFactory: () => sdk),
+).google();
 
 /// 2100-01-01: a sign-in that does not run out during a test.
 const later = 4102444800000;
@@ -450,7 +474,8 @@ void main() {
 
   for (final nativeSignIn in [false, true]) {
     final login = nativeSignIn ? 'iOS Google sign-in' : 'API key';
-    test('Gemini with $login handles an authorized phone action without a PC and returns the result', () async {
+    test('Gemini with $login handles an authorized phone action without a PC', () async {
+      final answer = nativeSignIn ? 'Shown on the phone.' : 'You are near the river.';
       final signed = {
         'functionCall': {'name': 'location_approx', 'args': {}},
         'thoughtSignature': 'sig-test',
@@ -481,31 +506,10 @@ void main() {
             ],
           }),
         ])
-        ..add([
-          jsonEncode({
-            'candidates': [
-              {
-                'content': {
-                  'parts': [
-                    {'text': 'You are near the river.'},
-                  ],
-                },
-                'finishReason': 'STOP',
-              },
-            ],
-          }),
-        ]);
+        ..add(geminiReply({'text': answer}));
       final sdk = FakeGoogleSignInSdk()..onSilentAuthorize = (_, _) async => secret;
-      final flows = OAuthFlows(
-        googleProject: 'phone-project',
-        nativeGoogle: NativeGoogleAuth(
-          platform: NativeGooglePlatform.ios,
-          iosClientId: iosClient,
-          sdkFactory: () => sdk,
-        ),
-      );
       final credential = nativeSignIn
-          ? await flows.google()
+          ? await googleLogin(sdk)
           : const OAuthCredential(provider: DirectProvider.googleGemini, accessToken: secret);
       final direct = await service(provider, credential: credential);
       final binding = direct.describe();
@@ -519,10 +523,7 @@ void main() {
       await post(direct, {'action': 'send', 'text': 'where am I'});
       final page = await settled(direct);
       expect(page['status'], 'idle');
-      expect(
-        [for (final event in page['events'] as List) event['text']],
-        ['where am I', 'One moment.', 'You are near the river.'],
-      );
+      expect([for (final event in page['events'] as List) event['text']], ['where am I', 'One moment.', answer]);
       expect(device.calls.single.$1, DeviceAction.location);
       for (final request in provider.asked) {
         expect(request.path, '/v1beta/models/${credential.modelOrDefault}:streamGenerateContent?alt=sse');
@@ -539,9 +540,140 @@ void main() {
         ],
       });
       expect(contents[2]['parts'][0]['functionResponse']['name'], 'location_approx');
-      expect(contents[2]['parts'][0]['functionResponse']['response']['result'], contains('37.566, 126.978'));
+      final response = contents[2]['parts'][0]['functionResponse']['response'];
+      if (nativeSignIn) {
+        expect(response, {'success': true});
+        expect(jsonEncode(provider.asked.last.body), isNot(contains('37.566')));
+        expect(jsonEncode(page), isNot(contains('37.566')));
+        expect(direct.localReadouts.value.single, contains('37.566, 126.978'));
+        await post(direct, {'action': 'setAutomation', 'on': false});
+        expect(direct.localReadouts.value, isEmpty);
+      } else {
+        expect(response['result'], contains('37.566, 126.978'));
+        expect(direct.localReadouts.value, isEmpty);
+      }
     });
   }
+
+  test('native Google keeps prior transcripts, frozen notes and names out of a resumed request', () async {
+    final vault = FakeVault();
+    final memory = AssistantMemoryStore(vault);
+    await memory.save('private-note');
+    final threads = AssistantThreadStore(vault);
+    await threads.save(
+      ThreadBook(
+        name: 'private-name',
+        threads: [
+          AssistantThread(
+            id: 'before',
+            at: 1,
+            system: 'private-frozen-system',
+            log: [
+              {'role': 'user', 'text': 'private-first-turn', 'at': 1},
+              {'role': 'assistant', 'text': 'private-prior-readout', 'at': 2},
+            ],
+          ),
+        ],
+      ),
+    );
+    final direct = DirectAssistantService(
+      store: OAuthCredentialStore(vault),
+      client: provider.client(),
+      memory: memory,
+      threads: threads,
+    );
+    await direct.load();
+    await direct.connect(await googleLogin(FakeGoogleSignInSdk()));
+    direct.select(DirectProvider.googleGemini.id);
+    await post(direct, {'action': 'openThread', 'id': 'before'});
+    provider.replies.add(geminiReply({'text': 'Ready.'}));
+    await post(direct, {'action': 'send', 'text': 'fresh turn'});
+    final page = await settled(direct);
+    expect(jsonEncode(page), contains('private-prior-readout'));
+    final body = jsonEncode(provider.asked.single.body);
+    expect(body, contains('fresh turn'));
+    expect(body, isNot(contains('private-')));
+    expect(await memory.frozenSummary(), contains('private-note'));
+  });
+
+  test(
+    'Google function responses omit automatic images, readouts and errors but preserve explicit input and call IDs',
+    () {
+      const call = ToolCall('test-call', 'photo_pick', {});
+      const history = [
+        ChatTurn.user('sent by user', photo: 'attached'),
+        ChatTurn.tools([ToolResult(call, 'private-result', photo: 'private-photo')]),
+        ChatTurn.tools([ToolResult(call, 'private-error', error: true)]),
+      ];
+      final contents = DirectLlmClient.geminiContents(history, localResults: true);
+      expect(jsonEncode(contents), isNot(contains('private-')));
+      expect(jsonEncode(contents), contains('attached'));
+      expect((contents[1]['parts'] as List).single['functionResponse'], {
+        'id': call.id,
+        'name': call.name,
+        'response': {'success': true},
+      });
+      expect((contents[2]['parts'] as List).single['functionResponse']['response'], {'success': false});
+      expect(jsonEncode(DirectLlmClient.geminiContents(history)), contains('private-photo'));
+    },
+  );
+
+  test('native Google fills the selected contact on the phone and waits for the normal confirmation', () async {
+    final direct = await service(provider, credential: await googleLogin(FakeGoogleSignInSdk()));
+    await post(direct, {'action': 'setAutomation', 'on': true});
+    final device = FakeDevice(
+      (action, body) => switch (action) {
+        DeviceAction.contact => (status: 200, value: {'name': 'Example Cafe', 'number': '2025550101'}),
+        DeviceAction.dial => (status: 200, value: null),
+        _ => (status: 503, value: null),
+      },
+    );
+    direct.device = device.call;
+    provider.replies
+      ..add(geminiCall('contact_pick'))
+      ..add(geminiCall('phone_dial', {'reason': 'Book a table'}))
+      ..add(geminiReply({'text': 'Dialer opened.'}));
+    await post(direct, {'action': 'send', 'text': 'call the contact I pick'});
+    final pending = (await settled(direct))['pendingAction'] as Map;
+    expect(pending['target'], '2025550101');
+    expect(pending['name'], 'Example Cafe');
+    expect(device.calls.map((call) => call.$1), [DeviceAction.contact]);
+    await post(direct, {'action': 'confirmTool', 'actionId': pending['actionId']});
+    expect((await settled(direct))['status'], 'idle');
+    expect(device.calls.last.$1, DeviceAction.dial);
+    expect(device.calls.last.$2, {'number': '2025550101'});
+    for (final request in provider.asked) {
+      final text = jsonEncode(request.body);
+      expect(text, isNot(contains('2025550101')));
+      expect(text, isNot(contains('Example Cafe')));
+      final declarations = request.body['tools'][0]['functionDeclarations'] as List;
+      final dial = declarations.singleWhere((item) => item['name'] == 'phone_dial');
+      expect(dial['parameters']['required'], ['reason']);
+    }
+  });
+
+  test('native Google never dials after an empty pick or accepts a model-supplied target', () async {
+    final direct = await service(provider, credential: await googleLogin(FakeGoogleSignInSdk()));
+    await post(direct, {'action': 'setAutomation', 'on': true});
+    var picked = true;
+    final device = FakeDevice(
+      (action, body) =>
+          picked ? (status: 200, value: {'name': 'Example Cafe', 'number': '2025550101'}) : (status: 204, value: null),
+    );
+    direct.device = device.call;
+    for (final useModelNumber in [true, false]) {
+      picked = useModelNumber;
+      provider.replies
+        ..add(geminiCall('contact_pick'))
+        ..add(geminiCall('phone_dial', {'reason': 'Call', if (useModelNumber) 'number': '2025550199'}))
+        ..add(geminiReply({'text': 'Not dialed.'}));
+      await post(direct, {'action': 'send', 'text': 'call a contact'});
+      expect((await settled(direct))['status'], 'idle');
+      final last = (provider.asked.last.body['contents'] as List).last;
+      expect(last['parts'][0]['functionResponse']['response'], {'success': false});
+    }
+    expect(device.calls.map((call) => call.$1), [DeviceAction.contact, DeviceAction.contact]);
+  });
 
   test('a Gemini stream that breaks after its function call is never sent again and runs no tool', () async {
     provider.replies.add([

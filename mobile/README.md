@@ -107,6 +107,16 @@ phone out. The app never imports the PC's rotating tokens.
   account alone does not grant a project access to the Gemini API. If the
   phone says Google sign-in is not enabled in this version, changing phone
   permissions will not help. The publisher must configure the signed build.
+  With the app's Google login, phone reads appear in a temporary panel. Dismiss
+  it or send the next message to clear it. Gemini receives the action status.
+  Your messages, explicit attachments and choices still go to Gemini. Saved
+  notes and reopened history stay local. For calls, pick a contact and check
+  the number on the confirmation card. Automatic photo sharing, custom MCP
+  schemas and screen inspection are unavailable with this login.
+  Follow the [Gemini API terms](https://ai.google.dev/gemini-api/terms).
+  Use this integration for adult professional or development work. Free-tier
+  messages and attachments can be reviewed. Keep personal, confidential
+  and sensitive information out of requests.
 - **Codex:** the ChatGPT browser and device-code options require explicit
   opt-in. Both use the ChatGPT session, not a second API key exchange.
   Only enter a device code you requested yourself, on the OpenAI page.
@@ -528,7 +538,14 @@ Account selection is not proof of Gemini access: check the first reply too.
   with the registered mobile app or provide a Gemini API key. The phone access
   switch and individual OS permissions still apply.
 
-Before distributing, test the signed build on both platforms: cancel at
+For an assistant-only client, select the [AI agent designation](https://support.google.com/cloud/answer/15549257)
+and keep unrelated sign-ins separate. While OAuth is in testing, add only
+the developer accounts that will test the app. Enable the Gemini API and
+declare the SDK's basic sign-in scopes and the Gemini scope requested by
+the app. A quota project requires the tester to have permission to use it.
+Review Google verification, eligible regions and billing before publishing.
+
+Before distributing, test the signed build on both platforms. Cancel at
 account selection, retry, grant Gemini access, send a message, restart,
 and disconnect. Verify that the phone access switch did not change and
 that the Work connection stayed separate. In an unconfigured build, the

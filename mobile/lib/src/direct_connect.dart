@@ -1133,13 +1133,18 @@ class _DirectConnectSheetState extends State<DirectConnectSheet> {
                   ],
                   if (provider == DirectProvider.googleGemini) ...[
                     const SizedBox(height: 12),
-                    if (direct.flows.googleConfigured)
+                    if (direct.flows.googleConfigured) ...[
+                      Text(
+                        words('direct.googlePrivacy'),
+                        style: TextStyle(color: palette.mist, fontSize: 13, height: 1.45),
+                      ),
+                      const SizedBox(height: 8),
                       FilledButton(
                         key: const Key('direct-google'),
                         onPressed: enabled ? () => _run(() => _signedIn(direct.flows.google())) : null,
                         child: Text(words('direct.google')),
-                      )
-                    else
+                      ),
+                    ] else
                       DecoratedBox(
                         key: const Key('direct-google-unconfigured'),
                         decoration: BoxDecoration(
