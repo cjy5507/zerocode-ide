@@ -4088,7 +4088,7 @@ fn build_acp_prompt_blocks(
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
     use zerocode_core::hook::Phase;
 
@@ -6138,3 +6138,6 @@ pub(crate) mod tests {
         assert_eq!(payload["message"]["content"], "hello warm agy");
     }
 }
+
+#[cfg(all(test, unix))]
+pub(crate) use tests::{fake_wire_cli, quiet_news};

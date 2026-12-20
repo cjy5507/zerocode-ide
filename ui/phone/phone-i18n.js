@@ -333,7 +333,7 @@
       "assistant.planCall": "비서와 통화 내용 준비",
       "assistant.callDraft": "전화로 물어볼 내용을 정리해 줘.",
       "pair.heading": "이 폰 연결하기",
-      "pair.help": "PC 설정에서 권한 › 폰 › 새 코드를 누른 뒤, QR 코드를 스캔하거나 아래에 코드를 입력해 주세요.",
+      "pair.help": "PC의 설정 › 권한 › 폰에서 새 코드를 누른 뒤, QR 코드를 스캔하거나 아래에 코드를 입력해 주세요.",
       "pair.code": "연결 코드",
       "pair.submit": "연결",
       "pair.working": "연결 중…",
