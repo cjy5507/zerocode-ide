@@ -106,10 +106,22 @@
   border-radius: 0;
   border-top: var(--rule-width) solid var(--chat-divider);
 }
-.answer-media-body .helper-table {
-  padding-inline: var(--space-2);
-  padding-bottom: var(--space-2);
+.is-chat-page .helper-said .answer-media.helper-table {
+  display: block;
+  container-type: normal;
+  border: 0;
+  border-radius: 0;
 }
+.answer-html-preview {
+  padding: var(--space-1) 0;
+  color: var(--ink-chalk);
+  background: none;
+  border: 0;
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+.answer-html-preview:hover { text-decoration: underline; }
 .answer-media .md-table :is(th, td) { white-space: nowrap; }
 .answer-media th[aria-sort] {
   cursor: pointer;
@@ -324,7 +336,7 @@ zc-answer-plot {
 }
 .answer-points strong { color: var(--ink-chalk); }
 .answer-points > span > span { max-width: 100%; }
-#answer-media-scrim .helper-table {
+#answer-media-scrim .answer-media-body > .helper-table {
   display: flex;
   gap: var(--space-1);
   align-items: flex-start;

@@ -204,6 +204,8 @@ const answerMedia = (() => {
 
   function frameFor(original, make) {
     const frame = elOf("zc-answer-figure", "answer-media");
+    // The reading column sizes its direct child, including a wide table.
+    if (original.classList.contains("helper-table")) frame.classList.add("helper-table");
     frame.dataset.keyboardOwner = "true";
     frame.original = original;
     frame.initial = () => make(frame);
@@ -228,11 +230,12 @@ const answerMedia = (() => {
     return head;
   }
 
-  function present(frame, { name, icon, preview, raw, extras = [], sourceFirst = false, data }) {
+  function present(frame, { name, icon, preview, raw, extras = [], data }) {
     const actions = elOf("div", "answer-media-tools");
     const body = elOf("div", "answer-media-body");
     const head = heading(frame, icon, name, body, actions);
     const choices = new Map();
+    let copySource;
     const choose = (key) => {
       const newBody = key === "source" ? frame.original : key === "data" ? data : preview;
       body.replaceChildren(newBody);
@@ -241,6 +244,8 @@ const answerMedia = (() => {
         if (!data) button.hidden = mode === key;
       }
       for (const b of extras) b.hidden = key !== "preview";
+      // A displayed table already offers Markdown and CSV in its copy menu.
+      if (copySource) copySource.hidden = key !== "source" && preview.classList.contains("helper-table");
     };
     const add = (key, label, symbol = "") => {
       const button = control(symbol, label, () => {
@@ -255,11 +260,12 @@ const answerMedia = (() => {
       if (data) add("data", words.table());
       add("source", words.source(), "code");
       if (!frame.original.classList.contains("helper-code")) {
-        actions.insertBefore(control("copy", t("worker.copyCode", "코드 복사"), (b) => void copyAndSay(b, raw)), actions.lastElementChild);
+        copySource = control("copy", t("worker.copyCode", "코드 복사"), (b) => void copyAndSay(b, raw));
+        actions.insertBefore(copySource, actions.lastElementChild);
       }
     }
     for (const button of extras) actions.insertBefore(button, actions.lastElementChild);
-    choose(sourceFirst ? "source" : "preview");
+    choose("preview");
     frame.replaceChildren(head, body);
   }
 
@@ -530,7 +536,7 @@ const answerMedia = (() => {
     frame.setAttribute("referrerpolicy", "no-referrer");
     frame.title = t("media.example", "HTML 예시 · 스크립트와 외부 통신 차단");
     frame.srcdoc = `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'"><style>body{font: 1rem/1.55 system-ui;overflow-wrap:anywhere}summary{cursor:pointer}</style></head><body>${body}</body></html>`;
-    present(holder, { name: "HTML", icon: "code", raw, preview: frame, sourceFirst: /<(?:script|iframe|form)\b/i.test(raw) });
+    present(holder, { name: "HTML", icon: "code", raw, preview: frame });
   }
 
   async function mathPreview(frame, raw, formula) {
@@ -969,6 +975,24 @@ const answerMedia = (() => {
       if (!code?.classList.contains("helper-code")) continue;
       const kind = node.dataset.language?.toLowerCase();
       if (kind === "mermaid" && !node.__extendedDiagram) continue;
+      // Keep executable examples as code. Offer a static view in the
+      // existing bar without adding a second toolbar or loading a renderer.
+      if (kind === "html" && /<(?:script|iframe|form)\b/i.test(raw)) {
+        const language = code.querySelector(".helper-code-lang");
+        const show = elOf("button", "helper-code-lang answer-html-preview", `HTML · ${words.preview()}`);
+        show.type = "button";
+        show.dataset.keyboardOwner = "true";
+        show.addEventListener("click", () => {
+          const focused = document.activeElement === show;
+          show.replaceWith(language);
+          frameFor(code, async (frame) => {
+            await htmlPreview(frame, raw);
+            if (focused && document.activeElement === document.body) frame.querySelector("button")?.focus({ preventScroll: true });
+          });
+        });
+        language.replaceWith(show);
+        continue;
+      }
       frameFor(code, async (frame) => {
         if (kind === "html") await htmlPreview(frame, raw);
         else if (["math", "latex", "tex"].includes(kind)) await mathPreview(frame, raw, raw);

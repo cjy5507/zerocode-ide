@@ -151,6 +151,11 @@ export async function testConversationMedia(browser, origin, ok) {
     await header.click();
     await header.click();
     ok("the third press returns to source order", await rows() === "Count,20,3,23");
+    const copySource = last.getByRole("button", { name: "코드 복사" });
+    ok("the table has one copy menu and no competing source action", await copySource.count() === 0 && await last.locator(".helper-table-copy").count() === 1);
+    await last.getByRole("button", { name: "원문", exact: true }).click();
+    await copySource.click();
+    ok("the source view copies the original markdown", await page.evaluate(() => window.__CLIPBOARD_TEXT__.startsWith("| Item | Count |")));
 
     await open(fence("mermaid", 'stateDiagram-v2\n  state "답변 완료" as Done\n  [*] --> Open\n  Open --> Done\n  Done --> [*]'));
     await last.locator("svg.answer-diagram").waitFor();
@@ -182,7 +187,11 @@ export async function testConversationMedia(browser, origin, ok) {
     ok("only the workspace image renders", await img.count() === 1 && (await img.getAttribute("src")).startsWith("data:image/png;"));
     const unsafe = '<details open><summary>FAQ</summary>answer</details><script>parent.__RAN__=true</script><img src="https://media.example.test/x" />';
     await open(fence("html", unsafe));
-    await last.getByRole("button", { name: "미리보기", exact: true }).click();
+    const show = last.getByRole("button", { name: "HTML · 미리보기", exact: true });
+    await show.waitFor();
+    ok("active HTML stays in its original code bar until requested",
+      await last.locator("pre").textContent() === unsafe && await last.locator(".answer-media").count() === 0);
+    await show.click();
     const preview = last.locator("iframe.answer-example");
     ok("HTML preview keeps disclosure controls, strips active content and permits no outer navigation",
       await preview.evaluate((node) => node.getAttribute("sandbox") === "" && node.srcdoc.includes("<summary>FAQ") &&
