@@ -1299,8 +1299,9 @@ kbd {
   gap: 2px;
 }
 
-/* One conversation: the project's two letters, its name over its branch and
- * agent, and its clock or its wait on the right. The pin and the put-away
+/* One conversation: its agent's mark, its name over its project and branch,
+ * and at its end what it waits for or how long ago it ended — nothing for one
+ * at work, whose name runs to the row's end. The pin and the put-away
  * stand over the clock while the row is pointed at or holds the focus — the
  * row keeps its width for the name. */
 .chat-row {
@@ -1317,8 +1318,7 @@ kbd {
 }
 
 .chat-row-open {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
+  display: flex;
   align-items: center;
   gap: var(--space-2);
   min-width: 0;
@@ -1330,6 +1330,12 @@ kbd {
   font: inherit;
   text-align: left;
   cursor: pointer;
+}
+
+/* The mark and the word keep their width; the name between them takes what is left. */
+.chat-row-mono,
+.chat-row-word {
+  flex: none;
 }
 
 .chat-row-mono,
@@ -1352,6 +1358,7 @@ kbd {
 
 .chat-row-body {
   display: grid;
+  flex: 1;
   gap: 1px;
   min-width: 0;
 }
