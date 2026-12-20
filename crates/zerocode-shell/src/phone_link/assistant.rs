@@ -1060,7 +1060,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_private_question_and_permission_round_trip_over_the_cli_pipe() {
-        use crate::wire_runtime::{fake_wire_cli, quiet_news};
+        use crate::wire_runtime::test_support::{fake_wire_cli, quiet_news};
         use std::time::{Duration, Instant};
 
         // Only a fixture reads the replies. Deliberately reuse the provider id.

@@ -6139,5 +6139,10 @@ mod tests {
     }
 }
 
+// A module, declared after the tests module: the source contracts read this
+// file's shipped half up to the tests module's fence, and clippy accepts only
+// modules after it.
 #[cfg(all(test, unix))]
-pub(crate) use tests::{fake_wire_cli, quiet_news};
+pub(crate) mod test_support {
+    pub(crate) use super::tests::{fake_wire_cli, quiet_news};
+}
