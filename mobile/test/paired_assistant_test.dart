@@ -58,7 +58,6 @@ class _FakeDirectProvider {
         openAi: '$base/v1',
         chatGpt: '$base/backend-api/codex',
         gemini: '$base/v1beta',
-        codeAssist: '$base/v1internal',
         anthropic: '$base/v1',
       ),
       allow: (uri) => uri.host == '127.0.0.1',

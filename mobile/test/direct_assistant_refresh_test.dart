@@ -54,7 +54,7 @@ class _GeminiServer {
 }
 
 class _ControlledFlows extends OAuthFlows {
-  _ControlledFlows(this.onRefresh) : super(googleSecret: '');
+  _ControlledFlows(this.onRefresh);
 
   final Future<OAuthCredential> Function(OAuthCredential current) onRefresh;
   int refreshCalls = 0;
@@ -274,7 +274,6 @@ void main() {
   test('DirectAssistantService.load waits for iOS Google config probe before notifying listeners', () async {
     final probe = Completer<String?>();
     final flows = OAuthFlows(
-      googleSecret: '',
       nativeGoogle: NativeGoogleAuth(
         platform: NativeGooglePlatform.ios,
         iosClientIdLoader: () => probe.future,

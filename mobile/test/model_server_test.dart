@@ -480,7 +480,7 @@ void main() {
     });
 
     test('OAuthFlows.refresh and TokenRefreshGate refuse model server credentials', () async {
-      final flows = OAuthFlows(googleSecret: '');
+      final flows = OAuthFlows();
       final gate = TokenRefreshGate();
       const creds = [
         OAuthCredential(

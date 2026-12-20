@@ -38,14 +38,21 @@ class ZeroIdeApp extends StatelessWidget {
   final ThemeMode themeMode;
 
   Widget _chat(BuildContext context, int session, VoidCallback onReload) {
-    return page(context, (run) {
+    final direct = controller.direct;
+    final chat = page(context, (run) {
       final bridge = controller.attachPage(session, run);
-      final direct = controller.direct;
       if (direct != null) {
         bridge.openAccounts = () => DirectConnections.show(context, direct);
       }
       return bridge;
     }, onReload);
+    if (direct == null) return chat;
+    return Column(
+      children: [
+        _LocalReadouts(direct: direct),
+        Expanded(child: chat),
+      ],
+    );
   }
 
   @override
@@ -109,6 +116,47 @@ class ZeroIdeApp extends StatelessWidget {
       ),
     );
   }
+}
+
+/// A native, dismissible readout outside the chat transcript and its WebView.
+class _LocalReadouts extends StatelessWidget {
+  const _LocalReadouts({required this.direct});
+
+  final DirectAssistantService direct;
+
+  @override
+  Widget build(BuildContext context) => ValueListenableBuilder<List<String>>(
+    valueListenable: direct.localReadouts,
+    builder: (context, values, _) {
+      if (values.isEmpty) return const SizedBox.shrink();
+      final room = MediaQuery.sizeOf(context).height - MediaQuery.viewInsetsOf(context).bottom;
+      return Material(
+        color: Palette.of(context).deck,
+        child: ConstrainedBox(
+          constraints: BoxConstraints(maxHeight: (room * 0.3).clamp(48.0, 280.0)),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(
+                child: SingleChildScrollView(
+                  padding: const EdgeInsets.all(12),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(Words.of(context)('direct.onDevice'), style: Theme.of(context).textTheme.labelLarge),
+                      const SizedBox(height: 4),
+                      SelectableText(values.join('\n\n')),
+                    ],
+                  ),
+                ),
+              ),
+              CloseButton(onPressed: direct.dismissReadouts),
+            ],
+          ),
+        ),
+      );
+    },
+  );
 }
 
 class _Waiting extends StatelessWidget {

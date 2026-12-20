@@ -85,6 +85,10 @@ class Words {
       'direct.google': 'Google로 로그인',
       'direct.noGoogleClient':
           '이 버전에는 앱 배포자의 Google 로그인 등록이 빠져 있어 Google 로그인을 사용할 수 없습니다(계정이나 권한 문제가 아닙니다). 아래에 Gemini API 키를 입력해 연결하세요.',
+      'direct.geminiNote': '이 폰에서 Gemini API를 사용합니다. 사용량은 Antigravity 구독과 별도로 계산됩니다.',
+      'direct.onDevice': '이 폰에서만 보이는 결과',
+      'direct.googlePrivacy':
+          'Google 로그인은 만 18세 이상 업무·개발용입니다. 무료로 보낸 메시지와 첨부 파일은 Google이 검토할 수 있습니다. 개인정보나 기밀은 보내지 마세요. 폰 조회 결과는 기기에만 표시됩니다.',
       'direct.openRouterNote': 'OpenRouter는 별도 요금이 청구되는 외부 서비스이며, 기존 구독과 무관합니다.',
       'direct.key': 'API 키',
       'direct.keyHint': '키는 이 폰의 키체인에만 저장됩니다.',
@@ -246,6 +250,10 @@ class Words {
       'direct.google': 'Sign in with Google',
       'direct.noGoogleClient':
           'Google sign-in is unavailable in this version because app publisher registration is missing (this is not an account or permission issue). Use a Gemini API key below instead.',
+      'direct.geminiNote': 'This phone uses the Gemini API. Usage is separate from your Antigravity subscription.',
+      'direct.onDevice': 'Only on this phone',
+      'direct.googlePrivacy':
+          'Google sign-in is for work and development, ages 18+. Google may review messages and attachments on the free tier. Keep personal and confidential data out. Phone results stay on this device.',
       'direct.openRouterNote': 'OpenRouter is billed separately and does not use your existing subscription.',
       'direct.key': 'API key',
       'direct.keyHint': 'The key is kept only in this phone\'s keychain.',
@@ -420,6 +428,10 @@ class Words {
       'direct.google': 'Google でログイン',
       'direct.noGoogleClient':
           'このバージョンにはアプリ配布元の Google ログイン登録が含まれていないため、Google ログインは使えません（アカウントや権限の問題ではありません）。下の Gemini API キーで接続してください。',
+      'direct.geminiNote': 'この端末では Gemini API を使います。使用量は Antigravity のサブスクリプションとは別に計算されます。',
+      'direct.onDevice': 'この端末にのみ表示',
+      'direct.googlePrivacy':
+          'Google ログインは 18 歳以上の業務・開発用です。無料枠では Google がメッセージや添付ファイルを確認する場合があります。個人情報や機密情報は送らないでください。端末の照会結果は端末内に留まります。',
       'direct.openRouterNote': 'OpenRouterは別料金の外部サービスであり、既存のサブスクリプションとは無関係です。',
       'direct.key': 'API キー',
       'direct.keyHint': 'キーはこの端末のキーチェーンにだけ保存されます。',
@@ -574,6 +586,9 @@ class Words {
       'direct.codeHint': '浏览器显示的代码',
       'direct.google': '使用 Google 登录',
       'direct.noGoogleClient': '此版本缺少应用发布方的 Google 登录注册，因此无法使用 Google 登录（并非账号或权限问题）。请在下方使用 Gemini API 密钥连接。',
+      'direct.geminiNote': '此手机使用 Gemini API。用量与 Antigravity 订阅分开计算。',
+      'direct.onDevice': '仅在此设备上显示',
+      'direct.googlePrivacy': 'Google 登录仅供年满 18 岁的用户用于工作和开发。Google 可能会审核免费额度下的消息和附件。请勿发送个人信息或机密信息。手机查询结果仅保留在本机。',
       'direct.openRouterNote': 'OpenRouter 单独计费，与你现有的订阅无关。',
       'direct.key': 'API 密钥',
       'direct.keyHint': '密钥只保存在本机钥匙串中。',
@@ -737,6 +752,11 @@ class Words {
       'direct.google': 'Iniciar sesión con Google',
       'direct.noGoogleClient':
           'El inicio de sesión con Google no está disponible en esta versión porque falta el registro del editor de la app (no es un problema de cuenta ni de permisos). Usa una clave de API de Gemini abajo.',
+      'direct.geminiNote':
+          'Este teléfono usa la API de Gemini. Su uso se calcula por separado de la suscripción a Antigravity.',
+      'direct.onDevice': 'Solo en este teléfono',
+      'direct.googlePrivacy':
+          'El acceso con Google es para trabajo y desarrollo a partir de los 18 años. Google puede revisar mensajes y adjuntos del nivel gratuito. Evita datos personales y confidenciales. Los resultados del teléfono se quedan en él.',
       'direct.openRouterNote': 'OpenRouter se factura aparte y no usa tu suscripción existente.',
       'direct.key': 'Clave de API',
       'direct.keyHint': 'La clave se guarda solo en el llavero de este teléfono.',
