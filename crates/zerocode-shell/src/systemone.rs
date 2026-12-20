@@ -82,6 +82,11 @@ pub const MAX_REFUSAL_BYTES: usize = 256;
 /// writes its refusal at once, and a body slower than this names no code.
 pub const MAX_REFUSAL_WAIT: Duration = Duration::from_millis(300);
 
+/// The most of a rate-limited request's body read for the delay its provider
+/// asks (t-198466): Google names it among the error's details, a few hundred
+/// bytes of a body of a kilobyte or two, and a body past this names none.
+const MAX_RETRY_HINT_BYTES: usize = 8 * 1024;
+
 /// How long a warm-up connect may take before it is abandoned — the cold
 /// first ask the bench timed, rounded up; a warm-up that outlives a walk's
 /// first question was no help and is not worth a socket.
@@ -149,6 +154,98 @@ async fn refusal_read(mut answer: reqwest::Response, deadline: Instant) -> Refus
         refusal: said.as_ref().and_then(provider_refusal),
         read: body.len(),
     }
+}
+
+/// The wait a rate-limited request's provider asked for (t-198466), in
+/// milliseconds, as `answer`, its response, says it: `Retry-After` in
+/// delta-seconds, else `retry-after-ms`, else the `retryDelay` of the
+/// `google.rpc.RetryInfo` among its error's details. Anything else is no hint:
+/// an HTTP-date names an instant this wire has no clock to measure against, and
+/// a zero, a malformed number and a delay too long to count are none either.
+///
+/// The headers are read as they stand. The body is read only when they gave no
+/// hint: at most [`MAX_RETRY_HINT_BYTES`] of it, for no longer than
+/// [`MAX_REFUSAL_WAIT`] or what is left until `deadline`, whichever ends first;
+/// a deadline already passed reads none. Only the duration leaves — no word of
+/// the body is kept.
+async fn retry_hint(mut answer: reqwest::Response, deadline: Instant) -> Option<u64> {
+    if let Some(ms) = retry_hint_in(answer.headers()) {
+        return Some(ms);
+    }
+    let left = deadline
+        .checked_duration_since(Instant::now())
+        .filter(|left| !left.is_zero())?;
+    let mut body = Vec::new();
+    let whole = tokio::time::timeout(left.min(MAX_REFUSAL_WAIT), async {
+        while let Some(chunk) = answer.chunk().await.ok()? {
+            body.extend_from_slice(&chunk);
+            if body.len() > MAX_RETRY_HINT_BYTES {
+                return None;
+            }
+        }
+        Some(())
+    })
+    .await;
+    whole.ok().flatten()?;
+    retry_delay_in(&serde_json::from_slice(&body).ok()?)
+}
+
+/// The hint a refused response's headers carry: `Retry-After` in
+/// delta-seconds, else `retry-after-ms`.
+fn retry_hint_in(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    let named = |name: &str| headers.get(name)?.to_str().ok().map(str::trim);
+    named("retry-after")
+        .and_then(whole_number)
+        .and_then(|seconds| seconds.checked_mul(1_000))
+        .filter(|ms| *ms > 0)
+        .or_else(|| {
+            named("retry-after-ms")
+                .and_then(whole_number)
+                .filter(|ms| *ms > 0)
+        })
+}
+
+/// The `retryDelay` of the `google.rpc.RetryInfo` among the `error.details` a
+/// refusal's body names.
+fn retry_delay_in(said: &Value) -> Option<u64> {
+    said.pointer("/error/details")?
+        .as_array()?
+        .iter()
+        .find_map(|detail| {
+            detail
+                .get("@type")?
+                .as_str()?
+                .ends_with("google.rpc.RetryInfo")
+                .then_some(())?;
+            proto_seconds(detail.get("retryDelay")?.as_str()?)
+        })
+}
+
+/// A protobuf JSON duration (`"17s"`, `"0.5s"`) in milliseconds, a part of a
+/// millisecond counted as a whole one: the wait it names is never made shorter.
+fn proto_seconds(text: &str) -> Option<u64> {
+    let seconds = text.strip_suffix('s')?;
+    let (whole, fraction) = match seconds.split_once('.') {
+        Some((whole, fraction)) if (1..=9).contains(&fraction.len()) => (whole, fraction),
+        Some(_) => return None,
+        None => (seconds, ""),
+    };
+    if !fraction.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let nanos: u64 = format!("{fraction:0<9}").parse().ok()?;
+    whole_number(whole)?
+        .checked_mul(1_000)?
+        .checked_add(nanos.div_ceil(1_000_000))
+        .filter(|ms| *ms > 0)
+}
+
+/// `text` when it is nothing but digits — no sign, no fraction, no unit.
+fn whole_number(text: &str) -> Option<u64> {
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
 }
 
 /// The codes a managed server names a refused request with — local-judgment's
@@ -540,6 +637,11 @@ pub struct Spent {
     /// t-55423), read from at most [`MAX_REFUSAL_BYTES`] of the body within
     /// [`MAX_REFUSAL_WAIT`]; `None` for every other answer and refusal.
     pub server_error_code: Option<&'static str>,
+    /// The wait a rate-limited request's provider asked for, in milliseconds
+    /// ([`retry_hint`], t-198466): only the duration it parsed, never a word of
+    /// the body or a header, and not written onto any row by [`Self::stamp`];
+    /// `None` for every other answer and refusal.
+    pub retry_after_ms: Option<u64>,
 }
 
 impl Spent {
@@ -1177,6 +1279,7 @@ impl Wire {
                     version: None,
                     route: None,
                     server_error_code: None,
+                    retry_after_ms: None,
                 },
                 request_bytes,
                 memo,
@@ -1205,12 +1308,14 @@ impl Wire {
         };
         let request_bytes = prepared.body.len();
         let mut server_error_code = None;
+        let mut retry_after_ms = None;
         let (answer, version, attempted) = tauri::async_runtime::block_on(self.send_once(
             &provider,
             key.as_deref(),
             prepared,
             deadline,
             &mut server_error_code,
+            &mut retry_after_ms,
         ));
         if let (Some(review), Ok(body)) = (review, &answer)
             && let Ok(response) = serde_json::from_str::<Value>(body)
@@ -1243,6 +1348,7 @@ impl Wire {
             version,
             route: attempted.then_some(route),
             server_error_code,
+            retry_after_ms,
         };
         // Keep the actual wire usage even when a late reply loses permission.
         let answer = if answer.is_ok() && !self.response_is_current(row, workspace, &allowed, mode)
@@ -1310,7 +1416,7 @@ impl Wire {
         deadline: Instant,
     ) -> (Result<String, String>, Option<String>) {
         let (answer, version, _) = self
-            .send_once(provider, key, prepared, deadline, &mut None)
+            .send_once(provider, key, prepared, deadline, &mut None, &mut None)
             .await;
         (answer, version)
     }
@@ -1322,6 +1428,7 @@ impl Wire {
         mut prepared: Prepared,
         deadline: Instant,
         server_error_code: &mut Option<&'static str>,
+        retry_after_ms: &mut Option<u64>,
     ) -> (Result<String, String>, Option<String>, bool) {
         if Instant::now() >= deadline {
             return (Err(TIMEOUT.to_string()), None, false);
@@ -1390,7 +1497,9 @@ impl Wire {
         let version = Some(version_word(answer.version()));
         let status = answer.status();
         if !status.is_success() {
-            if status == reqwest::StatusCode::SERVICE_UNAVAILABLE {
+            if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                *retry_after_ms = retry_hint(answer, deadline).await;
+            } else if status == reqwest::StatusCode::SERVICE_UNAVAILABLE {
                 *server_error_code = refusal_read(answer, deadline).await.code;
             } else if status == reqwest::StatusCode::BAD_GATEWAY
                 && provider.kind == ProviderKind::Local

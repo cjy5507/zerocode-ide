@@ -653,6 +653,61 @@ fn the_walks_next_step_grades_the_fork() {
     assert!(walked.forks[0].get(AGREED.canonical).is_none());
 }
 
+/// A judge's rate limit between a forked press and the judgment that grades it
+/// (t-198466): the walk waits and asks again from a fresh look, and the answer
+/// after the wait grades the fork — the refusal grades nothing, and the wait
+/// presses nothing again.
+#[test]
+fn a_rate_limit_after_a_forked_press_leaves_the_fork_for_the_question_after_the_wait() {
+    let run_two = |limit: bool| {
+        let (mut world, mut judge) = two_steps(pick(3), compared(1, 0.8));
+        if limit {
+            judge.answers.insert(
+                1,
+                Judged::Refused(crate::systemone::RATE_LIMITED.to_string()),
+            );
+            judge.hints = vec![3_000];
+        }
+        let walked = run_with(
+            Mode::On,
+            true,
+            RAISED,
+            &goal(2),
+            &mut judge,
+            &mut world,
+            Options::default(),
+            None,
+        );
+        (walked, world, judge)
+    };
+    let (plain, plain_world, _) = run_two(false);
+    let (walked, world, judge) = run_two(true);
+
+    assert_eq!(world.pauses, [std::time::Duration::from_secs(3)]);
+    assert_eq!(
+        judge.asked.len(),
+        3,
+        "the step's judgment, the limit, the retry"
+    );
+    assert_eq!(walked.forks.len(), 1);
+    for key in ["chosen", "next", "rescued", AGREED.canonical] {
+        assert_eq!(walked.forks[0][key], plain.forks[0][key], "{key}");
+    }
+    assert_eq!(walked.forks[0]["next"], "moved_on");
+    assert_eq!(
+        world.presses, plain_world.presses,
+        "the wait replays no press"
+    );
+    assert_eq!(world.snapshot_log, plain_world.snapshot_log);
+    assert_eq!(walked.pressed, plain.pressed);
+    let limited: Vec<&Value> = walked
+        .rows
+        .iter()
+        .filter(|row| row["outcome"] == crate::systemone::RATE_LIMITED)
+        .collect();
+    assert_eq!(limited.len(), 1);
+}
+
 #[test]
 fn under_shadow_the_mark_reads_the_comparison_against_todays_press() {
     // The same pick shares today's fate.

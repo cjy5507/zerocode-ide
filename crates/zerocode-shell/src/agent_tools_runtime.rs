@@ -5954,6 +5954,9 @@ pub(super) fn run_goal(
     if let Some(until_before) = until_before {
         answer[words::UNTIL_BEFORE] = serde_json::json!(until_before);
     }
+    if let Some(limit) = &walked.rate_limit {
+        answer[errand::RATE_LIMIT] = limit.said();
+    }
     if command.params.get("background") == Some(&serde_json::Value::Bool(true)) {
         answer["background"] = serde_json::json!({
             "requested": true, "interrupted": world.background_interrupted(),
@@ -6010,7 +6013,31 @@ pub(super) fn goal_text(said: &serde_json::Value) -> String {
         .as_array()
         .and_then(|steps| computer_use::errand::no_press_reason(steps))
         .map_or_else(String::new, |reason| format!(" — {reason}"));
-    format!("{goal}: {got} after {pressed} press(es){why}")
+    format!(
+        "{goal}: {got} after {pressed} press(es){why}{}",
+        rate_limit_text(said)
+    )
+}
+
+/// What a walk's answer says in words of its judge's rate limit (t-198466):
+/// that the walk waited and how long, and the wait the judge asks of whoever
+/// goes on. Nothing for a walk whose judge never said one.
+fn rate_limit_text(said: &serde_json::Value) -> String {
+    use computer_use::errand::{RATE_LIMIT, RETRY_AFTER_MS, WAITED_MS};
+    let Some(limit) = said[RATE_LIMIT].as_object() else {
+        return String::new();
+    };
+    let mut text = " — the judge was rate-limited".to_string();
+    if let Some(waited) = limit.get(WAITED_MS).and_then(serde_json::Value::as_u64) {
+        text.push_str(&format!("; the walk waited {waited} ms"));
+    }
+    if let Some(asked) = limit
+        .get(RETRY_AFTER_MS)
+        .and_then(serde_json::Value::as_u64)
+    {
+        text.push_str(&format!("; it asks {asked} ms before another try"));
+    }
+    text
 }
 
 /// One walk's answer: the report when it walked to its end, else the stop

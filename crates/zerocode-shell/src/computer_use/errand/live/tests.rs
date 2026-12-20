@@ -249,6 +249,45 @@ fn a_refused_status_is_one_call_and_its_word() {
     }
 }
 
+/// The wait a rate-limited provider asked for rides the judge's account of the
+/// question — in turn or begun ahead — as the one number the wire read, and
+/// only for a `429`: any other refusal's account names none. The judge itself
+/// still makes one request and says the same word (t-198466).
+#[test]
+fn a_rate_limited_judgment_carries_the_wait_its_provider_asked_for() {
+    for (status, hinted) in [
+        (
+            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 17",
+            Some(17_000),
+        ),
+        (
+            "HTTP/1.1 429 Too Many Requests\r\nretry-after-ms: 250",
+            Some(250),
+        ),
+        ("HTTP/1.1 429 Too Many Requests", None),
+        ("HTTP/1.1 503 Service Unavailable\r\nRetry-After: 17", None),
+    ] {
+        let endpoint = Endpoint::serving(status, "{}".to_string(), 0);
+        let (_home, mut judge) = consented_judge(&endpoint.base());
+
+        let refused = judge.choose(&asked());
+        let account = judge.spent().expect("the account of the request");
+        assert_eq!(account.retry_after_ms, hinted, "{status}");
+        assert_eq!(account.requests, 1, "{status}");
+        assert!(matches!(refused, Judged::Refused(_)), "{status}");
+
+        let begun = judge.begin(&asked()).expect("a question begun ahead");
+        let refused_ahead = judge.finish(begun.wait());
+        assert_eq!(refused_ahead, refused, "{status}");
+        assert_eq!(
+            judge.spent().map(|account| account.retry_after_ms),
+            Some(hinted),
+            "{status}: begun ahead"
+        );
+        assert_eq!(endpoint.asked().len(), 2, "{status}: one request each");
+    }
+}
+
 #[test]
 fn a_server_slower_than_the_deadline_is_a_timeout_not_a_hang() {
     let past = u64::try_from(ACTION_DEADLINE.as_millis()).unwrap_or(0) + 500;
@@ -406,6 +445,7 @@ fn a_credential_on_the_screen_never_reaches_the_wire() {
             version: Some(version_word(reqwest::Version::HTTP_11)),
             route: crate::systemone::tests::route_of(judge.wire()),
             server_error_code: None,
+            retry_after_ms: None,
         })
     );
 }
@@ -604,6 +644,7 @@ fn a_comparison_is_asked_under_the_branching_row_and_read_by_its_own_question() 
             version: Some(version_word(reqwest::Version::HTTP_11)),
             route: crate::systemone::tests::route_of(judge.wire()),
             server_error_code: None,
+            retry_after_ms: None,
         })
     );
     let heard = endpoint.asked();

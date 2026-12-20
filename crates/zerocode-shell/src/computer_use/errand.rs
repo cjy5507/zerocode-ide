@@ -75,6 +75,16 @@ pub use branch::{Branching, Compared, Saved};
 /// to be reading one number.
 pub const ACTION_DEADLINE: Duration = Duration::from_millis(SCREEN_APPLY_DEADLINE_MS);
 
+/// How long a walk waits for a judge that said it is rate-limited and named no
+/// time (t-198466): one short backoff, taken once.
+pub const RATE_LIMIT_BACKOFF: Duration = Duration::from_secs(2);
+
+/// The longest a walk waits for a judge's rate limit. A judge that asks for
+/// more is not waited for: the walk ends as it always did, its row and its
+/// answer carry the time the judge asked, and the caller decides when to ask
+/// again.
+pub const RATE_LIMIT_WAIT_CAP: Duration = Duration::from_secs(20);
+
 /// How many numbers one walk may spend clearing one stop. Two, because a
 /// third guess on a screen that did not move twice is a loop, not a recovery.
 pub const MAX_RECOVERY_ATTEMPTS: usize = 2;
@@ -538,6 +548,18 @@ pub trait World {
     }
     /// Milliseconds the call has left.
     fn left_ms(&mut self) -> u64;
+    /// Wait `wait` before the walk asks its judge again — a judge that said it
+    /// is rate-limited asked for the time (t-198466) — and answer whether the
+    /// whole of it passed. `false` when something ended it early (the call's
+    /// clock, a stop a person or an agent made) or when this world waits for
+    /// nothing, which is what the default is: the walk then ends where it
+    /// stands, as it did before it ever waited. A world that waits hears a stop
+    /// within a quarter of a second ([`desk`]), and a test's never sleeps — it
+    /// moves the clock it answers [`Self::left_ms`] by.
+    fn pause(&mut self, wait: Duration) -> bool {
+        let _ = wait;
+        false
+    }
     /// Walk the document again from `step`, answering the report. Only a
     /// [`Why::Cleared`] errand asks this, and only a world that HAS a
     /// document can answer it; a goal walk's world has none and keeps the
@@ -1031,6 +1053,23 @@ pub const OVERLAP_DISCARDED: &str = "discarded";
 /// looked at again and asked afresh.
 pub const OVERLAP_CANCELLED: &str = "cancelled";
 
+/// The keys a row says what a judge's rate limit came to under (t-198466): the
+/// wait the judge asked for, the wait the walk planned for it, how long the
+/// walk waited, and why a wait that began did not run to its end. `waitedMs`
+/// also rides the row of the question asked after the wait.
+pub const RETRY_AFTER_MS: &str = "retryAfterMs";
+pub const WAIT_MS: &str = "waitMs";
+pub const WAITED_MS: &str = "waitedMs";
+pub const WAIT_STOPPED: &str = "waitStopped";
+/// The two words a wait that did not run to its end is said by: the call's own
+/// clock ran out, or something else ended it — a stop, a world that waits for
+/// nothing.
+pub const WAIT_STOPPED_DEADLINE: &str = "deadline";
+pub const WAIT_STOPPED_INTERRUPTED: &str = "interrupted";
+/// The key a walk's answer says its judge was rate-limited under
+/// ([`RateLimit::said`]).
+pub const RATE_LIMIT: &str = "rateLimit";
+
 /// The key a row keeps what the second reader said under
 /// ([`Options::rescue`]): its outcome, what it chose, its confidence and
 /// how long it took — beside the seat's own judgment, which stays the row's
@@ -1120,6 +1159,40 @@ pub struct Walked {
     /// Presses that entered a value into a field (t-6720) — counted among
     /// [`Self::pressed`] too, since a hand went out for each.
     pub typed: usize,
+    /// What the judge said of its own rate limit, when it said one
+    /// (t-198466): `None` for a walk whose judge never did.
+    pub rate_limit: Option<RateLimit>,
+}
+
+/// What a walk's judge said of its own rate limit, for the walk's answer
+/// (t-198466).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RateLimit {
+    /// The wait the judge's last refusal asked for, when it said and has not
+    /// answered since.
+    pub retry_after_ms: Option<u64>,
+    /// How long the walk waited for it; `None` when it did not wait.
+    pub waited_ms: Option<u64>,
+}
+
+impl RateLimit {
+    /// The words the walk's answer says it in: that the judge was
+    /// rate-limited, whether the walk waited and how long, and the wait the
+    /// judge asked for.
+    #[must_use]
+    pub fn said(&self) -> Value {
+        let mut said = json!({
+            "why": crate::systemone::RATE_LIMITED,
+            "waited": self.waited_ms.is_some(),
+        });
+        if let Some(ms) = self.waited_ms {
+            said[WAITED_MS] = json!(ms);
+        }
+        if let Some(ms) = self.retry_after_ms {
+            said[RETRY_AFTER_MS] = json!(ms);
+        }
+        said
+    }
 }
 
 /// One row, with the words every ledger of this family uses.
@@ -1327,7 +1400,18 @@ fn walk(
     // Whether the last press's settle cancelled the judgment begun on the page
     // it left (t-9712) — the next row says so.
     let mut cancelled = false;
-    for attempt in 1..=at.steps() {
+    // The field the last entry went into, by the look's own selector for it:
+    // what a Return it earned is held to once a wait stands between them.
+    let mut entry_field: Option<String> = None;
+    // Whether the walk has waited out its judge's rate limit: it waits once.
+    let mut rate_waited = false;
+    // What an attempt a wait cut short hands the attempt that asks again.
+    let mut retry: Option<Retry> = None;
+    // The step the walk is on. A wait is no step, so the attempt it follows
+    // runs again under the same number.
+    let mut attempt = 0;
+    while attempt < at.steps() {
+        attempt += 1;
         if world.left_ms() <= u64::try_from(ACTION_DEADLINE.as_millis()).unwrap_or(u64::MAX) {
             // Out of time with the errand unserved: whatever was pressed on
             // the way here did not get the walk there (§4, decision 2).
@@ -1359,7 +1443,11 @@ fn walk(
             ));
             return walked;
         }
+        let retrying = retry.take();
         match before.as_ref() {
+            // The look after a wait, of a screen the wait left as it was: the
+            // attempt is the same one, so it counts nothing and grades no fork.
+            Some(was) if retrying.is_some() && was.same_as(&screen) => {}
             Some(was) if was.same_as(&screen) => {
                 // A forked step whose pick left the screen where it was is a
                 // step the walk now retries (t-6044).
@@ -1393,8 +1481,17 @@ fn walk(
         waiting = false;
         inspecting = false;
         // The entry the last step made, once: this question may offer the
-        // Return that sends it, and no later one.
+        // Return that sends it, and no later one. After a wait it is offered
+        // again only where the field still holds what it held when the wait
+        // began; whether the window and the document are the same is the
+        // world's own proof, asked either way.
         let entry = just_entered.take();
+        let field = entry_field.take();
+        let entry = entry.filter(|_| {
+            retrying
+                .as_ref()
+                .is_none_or(|retrying| retrying.holds(&screen))
+        });
         let submits = entry.is_some() && world.can_submit();
         // One request asks every head the look can answer: the action, the
         // field when the world can type into one it read, and the containers,
@@ -1465,6 +1562,7 @@ fn walk(
         };
         let judgment_ms = u64::try_from(judging.elapsed().as_millis()).unwrap_or(u64::MAX);
         let spent = judge.spent();
+        let waited_ms = retrying.as_ref().map(|retrying| retrying.waited_ms);
         let ActionRead {
             choice,
             typed,
@@ -1472,29 +1570,99 @@ fn walk(
         } = match judged {
             Judged::Chose(read) => read,
             Judged::Refused(token) => {
-                // A next step nobody judged shows nothing about the fork.
-                branch::settle(&mut walked, fork.take(), NextStep::Unknown);
-                walked.rows.push(row(
-                    mode,
-                    at,
-                    attempt,
-                    overlapped(
-                        stamped(
-                            json!({
-                                "outcome": token,
-                                "candidates": candidates,
-                                CANDIDATES_SEEN.canonical: candidates_seen,
-                                CANDIDATES_SIGNAL.canonical: candidates_signal,
-                                "routeUse": USE_FALLBACK,
-                            }),
-                            spent.as_ref(),
-                            judgment_ms,
-                            crate::project_runtime::now_epoch_ms(),
-                        ),
-                        overlap.as_ref(),
+                let mut said = overlapped(
+                    stamped(
+                        json!({
+                            "outcome": token,
+                            "candidates": candidates,
+                            CANDIDATES_SEEN.canonical: candidates_seen,
+                            CANDIDATES_SIGNAL.canonical: candidates_signal,
+                            "routeUse": USE_FALLBACK,
+                        }),
+                        spent.as_ref(),
+                        judgment_ms,
+                        crate::project_runtime::now_epoch_ms(),
                     ),
-                ));
-                return walked;
+                    overlap.as_ref(),
+                );
+                if let Some(ms) = waited_ms {
+                    note(&mut said, WAITED_MS, json!(ms));
+                }
+                // The judge's own rate limit (t-198466): the walk waits the
+                // time the judge asked for, once, and asks again from a fresh
+                // look. Any other refusal ends the walk where it stands.
+                let limited = token == crate::systemone::RATE_LIMITED;
+                let asks_ms = spent
+                    .as_ref()
+                    .and_then(|spent| spent.retry_after_ms)
+                    .filter(|_| limited);
+                if let Some(ms) = asks_ms {
+                    note(&mut said, RETRY_AFTER_MS, json!(ms));
+                }
+                let wait = if limited {
+                    walked.rate_limit = Some(RateLimit {
+                        retry_after_ms: asks_ms,
+                        waited_ms: walked.rate_limit.as_ref().and_then(|limit| limit.waited_ms),
+                    });
+                    rate_wait(asks_ms, world.left_ms()).filter(|_| !rate_waited)
+                } else {
+                    // What an earlier limit asked for has been waited out.
+                    if let Some(limit) = walked.rate_limit.as_mut() {
+                        limit.retry_after_ms = None;
+                    }
+                    None
+                };
+                let Some(wait) = wait else {
+                    // A next step nobody judged shows nothing about the fork.
+                    branch::settle(&mut walked, fork.take(), NextStep::Unknown);
+                    walked.rows.push(row(mode, at, attempt, said));
+                    return walked;
+                };
+                rate_waited = true;
+                let planned_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX);
+                note(&mut said, WAIT_MS, json!(planned_ms));
+                let limited_at = walked.rows.len();
+                walked.rows.push(row(mode, at, attempt, said));
+                // What the wait leaves behind is the attempt's own: the fork
+                // stays ungraded for the question asked after it, and nothing
+                // begun ahead is carried over it — it asked about a screen the
+                // wait may change.
+                ahead = None;
+                let held = entry.as_ref().and(field.as_deref()).and_then(|field| {
+                    let seen = before.as_ref()?;
+                    Some((field.to_string(), field_value_of(seen, field)?.to_string()))
+                });
+                let left_before = world.left_ms();
+                let finished = world.pause(wait);
+                let left_after = world.left_ms();
+                let mut waited_for = left_before.saturating_sub(left_after);
+                if !finished {
+                    waited_for = waited_for.min(planned_ms);
+                }
+                if let Some(limit) = walked.rate_limit.as_mut() {
+                    // A wait that ran no time is no wait the answer reports.
+                    limit.waited_ms = (finished || waited_for > 0).then_some(waited_for);
+                }
+                if !finished {
+                    let stopped = if left_after == 0 {
+                        WAIT_STOPPED_DEADLINE
+                    } else {
+                        WAIT_STOPPED_INTERRUPTED
+                    };
+                    let limited_row = &mut walked.rows[limited_at];
+                    note(limited_row, WAITED_MS, json!(waited_for));
+                    note(limited_row, WAIT_STOPPED, json!(stopped));
+                    branch::settle(&mut walked, fork.take(), NextStep::Unknown);
+                    return walked;
+                }
+                just_entered = entry;
+                entry_field = field;
+                retry = Some(Retry {
+                    waited_ms: waited_for,
+                    held,
+                });
+                attempt -= 1;
+                continue;
             }
         };
         let mut said = overlapped(
@@ -1515,6 +1683,13 @@ fn walk(
             ),
             overlap.as_ref(),
         );
+        if let Some(ms) = waited_ms {
+            note(&mut said, WAITED_MS, json!(ms));
+            // The judge answered: what it asked for has been waited out.
+            if let Some(limit) = walked.rate_limit.as_mut() {
+                limit.retry_after_ms = None;
+            }
+        }
         // What the heads asked beside the action said (t-6720): the field's
         // head when it was asked, and every observation head — the look's
         // own number of the candidate chosen and that candidate's own
@@ -1912,6 +2087,7 @@ fn walk(
                         return walked;
                     }
                     just_entered = Some(legend);
+                    entry_field = field_identity_of(seen, chosen);
                 }
                 Typed::Refused(token) => {
                     // The walk's own answer says why no value went in
@@ -2354,6 +2530,57 @@ fn field_identity_of(seen: &Screen, mark: usize) -> Option<String> {
         .map(str::to_string)
 }
 
+/// What the field `identity` names holds on `seen` — read by the look's own
+/// selector for it ([`field_identity_of`]), and `None` when the look shows no
+/// such field or reads no value in it.
+fn field_value_of<'a>(seen: &'a Screen, identity: &str) -> Option<&'a str> {
+    seen.snapshot
+        .fields
+        .iter()
+        .find(|field| {
+            field
+                .get("mark")
+                .and_then(Value::as_u64)
+                .and_then(|mark| usize::try_from(mark).ok())
+                .is_some_and(|mark| field_identity_of(seen, mark).as_deref() == Some(identity))
+        })?
+        .get(snapshot::FIELD_VALUE_KEY)?
+        .as_str()
+        .filter(|value| !value.is_empty())
+}
+
+/// What an attempt that waited out its judge's rate limit hands the attempt
+/// that asks again (t-198466).
+struct Retry {
+    /// How long the wait took, in milliseconds of the world's clock.
+    waited_ms: u64,
+    /// The field a Return was pending for, and what it held when the wait
+    /// began; `None` when no Return was pending, or the look read no value.
+    held: Option<(String, String)>,
+}
+
+impl Retry {
+    /// Whether `screen`, the look after the wait, shows the field the pending
+    /// Return was earned in holding what it held before the wait.
+    fn holds(&self, screen: &Screen) -> bool {
+        self.held.as_ref().is_some_and(|(field, value)| {
+            field_value_of(screen, field).is_some_and(|now| now == value)
+        })
+    }
+}
+
+/// How long a walk waits for a judge's rate limit, when it can: what the judge
+/// asked for, never less, or [`RATE_LIMIT_BACKOFF`] when it named nothing.
+/// `None` when that is more than [`RATE_LIMIT_WAIT_CAP`], or when what the call
+/// has left after it would not hold a question — the bar every step is held to
+/// ([`ACTION_DEADLINE`]).
+fn rate_wait(asks_ms: Option<u64>, left_ms: u64) -> Option<Duration> {
+    let wait = asks_ms.map_or(RATE_LIMIT_BACKOFF, Duration::from_millis);
+    let wait_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX);
+    let step_ms = u64::try_from(ACTION_DEADLINE.as_millis()).unwrap_or(u64::MAX);
+    (wait <= RATE_LIMIT_WAIT_CAP && left_ms.saturating_sub(wait_ms) > step_ms).then_some(wait)
+}
+
 /// Whether the control `mark` names on `seen` carries the screen elsewhere.
 fn presses_a_link(seen: &Screen, mark: usize) -> bool {
     seen.items
@@ -2439,6 +2666,8 @@ pub(crate) mod guard_fixtures;
 pub mod live;
 #[cfg(test)]
 mod probe;
+#[cfg(test)]
+mod rate_limit_tests;
 #[cfg(test)]
 mod submit_tests;
 pub mod team;

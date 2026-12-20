@@ -5,7 +5,7 @@
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -103,8 +103,29 @@ impl Endpoint {
         Self::listening(status, Arc::new(answer), hold_ms, true)
     }
 
+    /// An endpoint that answers its requests in turn: the first with the
+    /// first of `heads`, the second with the second, and every one after the
+    /// last with the last — a rate limit that lifts, say (t-198466). The body
+    /// is chosen by the request, as [`Self::answering_each`] chooses it.
+    pub(crate) fn answering_in_turn(
+        heads: &'static [&'static str],
+        answer: impl Fn(&str) -> String + Send + Sync + 'static,
+        hold_ms: u64,
+    ) -> Self {
+        Self::listening_in_turn(heads.to_vec(), Arc::new(answer), hold_ms, true)
+    }
+
     fn listening(
         status: &'static str,
+        body: Arc<dyn Fn(&str) -> String + Send + Sync>,
+        hold_ms: u64,
+        each: bool,
+    ) -> Self {
+        Self::listening_in_turn(vec![status], body, hold_ms, each)
+    }
+
+    fn listening_in_turn(
+        heads: Vec<&'static str>,
         body: Arc<dyn Fn(&str) -> String + Send + Sync>,
         hold_ms: u64,
         each: bool,
@@ -115,6 +136,7 @@ impl Endpoint {
         let heard = Arc::clone(&seen);
         let closed = Arc::new(AtomicBool::new(false));
         let leaving = Arc::clone(&closed);
+        let turns = AtomicUsize::new(0);
         thread::spawn(move || {
             for socket in listener.incoming() {
                 if leaving.load(Ordering::SeqCst) {
@@ -123,6 +145,7 @@ impl Endpoint {
                 let Ok(mut socket) = socket else {
                     return;
                 };
+                let status = heads[turns.fetch_add(1, Ordering::SeqCst).min(heads.len() - 1)];
                 let heard = Arc::clone(&heard);
                 let body = Arc::clone(&body);
                 let mut answer = move || {
@@ -702,6 +725,406 @@ fn a_refused_body_is_read_only_while_the_deadline_lasts() {
             assert_eq!(found, read, "{status}: {left:?} left");
         }
     }
+}
+
+/// A rate-limited reply in the shape Google's API gives one: the error's
+/// details carry an `ErrorInfo` and, among them, the `RetryInfo` that says how
+/// long to wait (t-198466).
+fn google_refusal(retry_delay: &str) -> String {
+    json!({
+        "error": {
+            "code": 429,
+            "message": "the fixture's quota is used up",
+            "status": "RESOURCE_EXHAUSTED",
+            "details": [
+                {
+                    "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                    "reason": "RATE_LIMIT_EXCEEDED",
+                    "domain": "api.example.com",
+                    "retryDelay": "99s",
+                },
+                {
+                    "@type": "type.googleapis.com/google.rpc.RetryInfo",
+                    "retryDelay": retry_delay,
+                },
+            ],
+        }
+    })
+    .to_string()
+}
+
+/// What `status`, answered with `body`, leaves of a question asked through a
+/// wire with the door open: the whole account, for a case to read.
+fn asked_through(status: &'static str, body: String) -> crate::systemone::Asked {
+    use zerocode_core::jev::STALL;
+
+    let home = tempfile::tempdir().expect("a zo home");
+    let workspace = tempfile::tempdir().expect("a workspace");
+    let settings = home.path().join("settings.json");
+    std::fs::write(
+        &settings,
+        zerocode_core::jev::fixtures::with(
+            json!({"smart": {"jev": {"workspaces": [door::resolved_path(workspace.path())]}}}),
+            &[&STALL],
+        )
+        .to_string(),
+    )
+    .expect("settings");
+    let endpoint = Endpoint::serving(status, body, 0);
+    Wire::at(&endpoint.base(), "test-key", Some(settings)).ask(
+        &STALL,
+        Some(workspace.path()),
+        request_body(&json!({"screen": "a quiet pane"}), &json!({})),
+        Duration::from_secs(5),
+    )
+}
+
+const TOO_MANY: &str = "HTTP/1.1 429 Too Many Requests";
+
+/// The headers say how long to wait in two words, tried in the order the wire
+/// names them: `Retry-After` in whole seconds, then `retry-after-ms`. Neither a
+/// date (which names an instant this wire has no clock for), nor a fraction, a
+/// sign, a unit, a zero or a number too large to count is a hint.
+#[test]
+fn a_retry_after_header_is_read_in_whole_seconds_and_a_retry_after_ms_header_in_milliseconds() {
+    use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+
+    let of = |pairs: &[(&'static str, &str)]| {
+        let mut headers = HeaderMap::new();
+        for (name, value) in pairs {
+            headers.insert(
+                HeaderName::from_static(name),
+                HeaderValue::from_str(value).expect("a header value"),
+            );
+        }
+        retry_hint_in(&headers)
+    };
+    let date = "Wed, 21 Oct 2026 07:28:00 GMT";
+    for (headers, wanted) in [
+        (vec![("retry-after", "17")], Some(17_000)),
+        (vec![("retry-after", " 17 ")], Some(17_000)),
+        (vec![("retry-after", "86400")], Some(86_400_000)),
+        (vec![("retry-after-ms", "1500")], Some(1_500)),
+        (vec![("retry-after-ms", "1")], Some(1)),
+        // The seconds come first, then the milliseconds.
+        (
+            vec![("retry-after", "3"), ("retry-after-ms", "1500")],
+            Some(3_000),
+        ),
+        // A date is no hint of its own, and leaves the next word to speak.
+        (vec![("retry-after", date)], None),
+        (
+            vec![("retry-after", date), ("retry-after-ms", "1500")],
+            Some(1_500),
+        ),
+        (vec![], None),
+        (vec![("retry-after", "0")], None),
+        (vec![("retry-after-ms", "0")], None),
+        (vec![("retry-after", "1.5")], None),
+        (vec![("retry-after", "-3")], None),
+        (vec![("retry-after", "+3")], None),
+        (vec![("retry-after", "17s")], None),
+        (vec![("retry-after", "soon")], None),
+        (vec![("retry-after", "")], None),
+        (vec![("retry-after-ms", "1.5")], None),
+        (vec![("retry-after-ms", "-1")], None),
+        // Too large to be counted in milliseconds, or in anything.
+        (vec![("retry-after", "18446744073709551615")], None),
+        (vec![("retry-after", "99999999999999999999999")], None),
+        (vec![("retry-after-ms", "99999999999999999999999")], None),
+    ] {
+        assert_eq!(of(&headers), wanted, "{headers:?}");
+    }
+}
+
+/// Google's `RetryInfo` says it as a protobuf duration — seconds with up to
+/// nine fractional digits and an `s` — and the wire reads it in whole
+/// milliseconds, a part of one counted as a whole one: what it asks is never
+/// made shorter. Only the `RetryInfo` among the details speaks for it.
+#[test]
+fn a_google_retry_delay_is_read_in_milliseconds_and_never_made_shorter() {
+    let of = |delay: &str| retry_delay_in(&serde_json::from_str(&google_refusal(delay)).unwrap());
+    for (delay, wanted) in [
+        ("17s", Some(17_000)),
+        ("0.5s", Some(500)),
+        ("1.5s", Some(1_500)),
+        ("0.001s", Some(1)),
+        ("0.0004s", Some(1)),
+        ("1.2345s", Some(1_235)),
+        ("2.000000001s", Some(2_001)),
+        ("3600s", Some(3_600_000)),
+        ("0s", None),
+        ("0.0s", None),
+        ("17", None),
+        ("17 s", None),
+        ("17m", None),
+        ("-1s", None),
+        ("+1s", None),
+        (".5s", None),
+        ("17.s", None),
+        ("1e3s", None),
+        ("1.2345678901s", None),
+        ("soon", None),
+        ("", None),
+        ("18446744073709551615s", None),
+    ] {
+        assert_eq!(of(delay), wanted, "{delay:?}");
+    }
+
+    let detail = |kind: &str, delay: &str| json!({ "@type": kind, "retryDelay": delay });
+    let said = |details: Value| json!({ "error": { "details": details } });
+    for (body, wanted) in [
+        // A detail of another type says nothing of the wait, however it is shaped.
+        (
+            said(json!([detail(
+                "type.googleapis.com/google.rpc.ErrorInfo",
+                "9s"
+            )])),
+            None,
+        ),
+        (said(json!([])), None),
+        (said(json!({})), None),
+        (said(json!("9s")), None),
+        (json!({ "error": {} }), None),
+        (json!({ "error": "9s" }), None),
+        (
+            json!({ "details": [detail("google.rpc.RetryInfo", "9s")] }),
+            None,
+        ),
+        (json!([]), None),
+        (json!("17s"), None),
+        // The type the way a client library may write it.
+        (
+            said(json!([detail("google.rpc.RetryInfo", "9s")])),
+            Some(9_000),
+        ),
+        // The first of two that reads is the one that counts.
+        (
+            said(json!([
+                detail("type.googleapis.com/google.rpc.RetryInfo", "soon"),
+                detail("type.googleapis.com/google.rpc.RetryInfo", "4s"),
+            ])),
+            Some(4_000),
+        ),
+        (
+            said(json!([{ "@type": "type.googleapis.com/google.rpc.RetryInfo" }])),
+            None,
+        ),
+        (
+            said(json!([{ "@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": 5 }])),
+            None,
+        ),
+        (said(json!([{ "retryDelay": "5s" }])), None),
+    ] {
+        assert_eq!(retry_delay_in(&body), wanted, "{body}");
+    }
+}
+
+/// A rate-limited request carries the wait its provider asked for, and only
+/// that — a number of milliseconds, never a word of the headers or the body:
+/// from `Retry-After`, from `retry-after-ms`, or from Google's `RetryInfo`
+/// when the headers say none. The answer is the same refusal as ever and the
+/// request is still one: the wire does not wait or ask again.
+#[test]
+fn a_rate_limited_request_carries_the_wait_its_provider_asked_for_and_nothing_else() {
+    let limited = token_for(429);
+    let date = "Wed, 21 Oct 2026 07:28:00 GMT";
+    let headed = |head: &str| -> &'static str {
+        Box::leak(format!("{TOO_MANY}\r\n{head}").into_boxed_str())
+    };
+    for (what, status, body, wanted) in [
+        (
+            "Retry-After",
+            headed("Retry-After: 17"),
+            "{}".to_string(),
+            Some(17_000),
+        ),
+        (
+            "retry-after-ms",
+            headed("retry-after-ms: 1500"),
+            "{}".to_string(),
+            Some(1_500),
+        ),
+        (
+            "Google, seconds",
+            TOO_MANY,
+            google_refusal("17s"),
+            Some(17_000),
+        ),
+        (
+            "Google, a fraction",
+            TOO_MANY,
+            google_refusal("0.5s"),
+            Some(500),
+        ),
+        // The headers speak first: the body is not needed for the answer.
+        (
+            "headers over body",
+            headed("Retry-After: 3"),
+            google_refusal("17s"),
+            Some(3_000),
+        ),
+        // A date is no hint, and leaves the body to speak.
+        (
+            "a date",
+            headed(&format!("Retry-After: {date}")),
+            "{}".to_string(),
+            None,
+        ),
+        (
+            "a date, then the body",
+            headed(&format!("Retry-After: {date}")),
+            google_refusal("17s"),
+            Some(17_000),
+        ),
+        (
+            "malformed",
+            headed("Retry-After: soon"),
+            "{}".to_string(),
+            None,
+        ),
+        ("no hint", TOO_MANY, "{}".to_string(), None),
+        (
+            "not JSON",
+            TOO_MANY,
+            "<html>slow down</html>".to_string(),
+            None,
+        ),
+        ("a malformed delay", TOO_MANY, google_refusal("soon"), None),
+    ] {
+        let asked = asked_through(status, body);
+        assert_eq!(asked.answer, Err(limited.clone()), "{what}");
+        assert_eq!(asked.spent.requests, 1, "{what}: one request, no retry");
+        assert_eq!(asked.spent.retry_after_ms, wanted, "{what}");
+        // The ledger's columns are the door's: the wait is the walk's to say.
+        let mut row = json!({ "outcome": limited });
+        asked.spent.stamp(&mut row);
+        assert!(row.to_string().find("etry").is_none(), "{what}: {row}");
+    }
+}
+
+/// The hint is read from at most 8 KiB of the body: one that sits past it is
+/// not found, and a body of exactly the most is read whole.
+#[test]
+fn a_rate_limited_body_past_the_bound_names_no_wait() {
+    // A whole reply of `size` bytes whose `RetryInfo` is in it, padded out.
+    let of_size = |size: usize| {
+        let bare = google_refusal("17s");
+        let mut said: Value = serde_json::from_str(&bare).expect("a reply");
+        said["error"]["pad"] = json!("");
+        let pad = size - said.to_string().len();
+        said["error"]["pad"] = json!("x".repeat(pad));
+        let body = said.to_string();
+        assert_eq!(body.len(), size);
+        body
+    };
+    let asked = asked_through(TOO_MANY, of_size(MAX_RETRY_HINT_BYTES));
+    assert_eq!(
+        asked.spent.retry_after_ms,
+        Some(17_000),
+        "the whole of the most"
+    );
+    let asked = asked_through(TOO_MANY, of_size(MAX_RETRY_HINT_BYTES + 1));
+    assert_eq!(asked.answer, Err(token_for(429)));
+    assert_eq!(asked.spent.retry_after_ms, None, "one byte past it");
+    let asked = asked_through(TOO_MANY, of_size(10 * MAX_RETRY_HINT_BYTES));
+    assert_eq!(asked.spent.retry_after_ms, None, "far past it");
+}
+
+/// Only a rate limit is read for a wait: a refusal of any other status keeps
+/// its word and its code as it did, and names no wait, whatever its headers
+/// and its body say — and an answer that was given names none either.
+#[test]
+fn a_status_other_than_429_reads_no_retry_hint() {
+    let hinting = |head: &str| -> &'static str {
+        Box::leak(format!("{head}\r\nRetry-After: 17\r\nretry-after-ms: 1500").into_boxed_str())
+    };
+    for (status, word) in [
+        ("HTTP/1.1 401 Unauthorized", token_for(401)),
+        ("HTTP/1.1 422 Unprocessable Entity", token_for(422)),
+        ("HTTP/1.1 500 Internal Server Error", token_for(500)),
+        ("HTTP/1.1 503 Service Unavailable", token_for(503)),
+        ("HTTP/1.1 529 Overloaded", token_for(529)),
+    ] {
+        let asked = asked_through(hinting(status), google_refusal("17s"));
+        assert_eq!(asked.answer, Err(word.clone()), "{status}");
+        assert_eq!(asked.spent.retry_after_ms, None, "{status}");
+    }
+    let asked = asked_through(hinting("HTTP/1.1 200 OK"), "{}".to_string());
+    assert_eq!(asked.spent.retry_after_ms, None, "an answer");
+}
+
+/// A rate limit's body is read only while its request's deadline lasts, and
+/// no longer than a refusal's body ever is: with time left the delay it names
+/// is read; with the deadline already passed not a byte of it is, however
+/// promptly it came; and a body held back past [`MAX_REFUSAL_WAIT`] names
+/// none and is not waited out. The headers need no body, and say their word
+/// whatever the deadline.
+#[test]
+fn a_rate_limit_body_is_read_only_while_the_deadline_lasts() {
+    let said = google_refusal("17s");
+    let read = |head: &'static str, body: &str, left: Option<Duration>| {
+        let endpoint = Endpoint::serving(head, body.to_string(), 0);
+        tauri::async_runtime::block_on(async {
+            let answer = reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .expect("a loopback client")
+                .post(endpoint.base())
+                .body("{}")
+                .send()
+                .await
+                .expect("the endpoint answers");
+            let deadline = std::time::Instant::now() + left.unwrap_or_default();
+            retry_hint(answer, deadline).await
+        })
+    };
+    assert_eq!(
+        read(TOO_MANY, &said, Some(Duration::from_secs(5))),
+        Some(17_000)
+    );
+    assert_eq!(read(TOO_MANY, &said, None), None, "no time left");
+    let headed = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 3";
+    assert_eq!(
+        read(headed, &said, None),
+        Some(3_000),
+        "a header needs no time"
+    );
+
+    let held = MAX_REFUSAL_WAIT * 10;
+    let started = std::time::Instant::now();
+    let asked = {
+        use zerocode_core::jev::STALL;
+        let home = tempfile::tempdir().expect("a zo home");
+        let workspace = tempfile::tempdir().expect("a workspace");
+        let settings = home.path().join("settings.json");
+        std::fs::write(
+            &settings,
+            zerocode_core::jev::fixtures::with(
+                json!({"smart": {"jev": {"workspaces": [door::resolved_path(workspace.path())]}}}),
+                &[&STALL],
+            )
+            .to_string(),
+        )
+        .expect("settings");
+        Wire::at(
+            &refusing_brokenly(TOO_MANY, said.clone(), held),
+            "test-key",
+            Some(settings),
+        )
+        .ask(
+            &STALL,
+            Some(workspace.path()),
+            request_body(&json!({"screen": "a quiet pane"}), &json!({})),
+            Duration::from_secs(5),
+        )
+    };
+    assert_eq!(asked.answer, Err(token_for(429)));
+    assert_eq!(asked.spent.retry_after_ms, None, "a body that broke off");
+    assert!(
+        started.elapsed() < held / 2,
+        "a rate limit's body held {held:?} is not waited out"
+    );
 }
 
 #[test]

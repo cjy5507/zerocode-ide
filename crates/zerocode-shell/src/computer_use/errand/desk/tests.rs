@@ -3532,3 +3532,128 @@ fn type_into_preserves_verification_and_drive_options_without_retype_or_enter() 
     assert!(set_val_argv.windows(2).any(|w| w == ["--speed", "fast"]));
     assert!(!sent.iter().any(|a| a[0] == "press-key"));
 }
+
+/// A wait passes in slices of at most a quarter of a second, asks before each
+/// one — and once more when the last ends — whether to go on, and sleeps
+/// exactly the time it was given (t-198466). Here no slice is slept: the
+/// sleeper is a list.
+#[test]
+fn a_wait_passes_in_slices_and_asks_before_each_whether_to_go_on() {
+    let ms = Duration::from_millis;
+    for (wait, slices) in [
+        (0, vec![]),
+        (30, vec![30]),
+        (250, vec![250]),
+        (251, vec![250, 1]),
+        (500, vec![250, 250]),
+        (600, vec![250, 250, 100]),
+        (3_000, vec![250; 12]),
+    ] {
+        let mut slept = Vec::new();
+        let mut asked = 0;
+        let passed = hold(
+            ms(wait),
+            || {
+                asked += 1;
+                true
+            },
+            |slice| slept.push(slice),
+        );
+        assert!(passed, "{wait} ms");
+        let wanted: Vec<Duration> = slices.iter().copied().map(ms).collect();
+        assert_eq!(slept, wanted, "{wait} ms");
+        assert_eq!(slept.iter().sum::<Duration>(), ms(wait), "{wait} ms");
+        assert!(slept.iter().all(|slice| *slice <= PAUSE_SLICE));
+        assert_eq!(
+            asked,
+            slices.len() + 1,
+            "{wait} ms: before each, and at the end"
+        );
+    }
+}
+
+/// A stop ends the wait at the next question, whenever it comes — before the
+/// first slice, between two, or while the last one passed — and no slice is
+/// slept after it.
+#[test]
+fn a_wait_that_is_told_to_stop_ends_before_the_next_slice() {
+    for goes_on_for in 0..=3 {
+        let mut slept = Vec::new();
+        let mut asked = 0;
+        let passed = hold(
+            Duration::from_secs(10),
+            || {
+                asked += 1;
+                asked <= goes_on_for
+            },
+            |slice| slept.push(slice),
+        );
+        assert!(!passed, "told to stop after {goes_on_for} slices");
+        assert_eq!(slept.len(), goes_on_for);
+        assert_eq!(asked, goes_on_for + 1);
+    }
+
+    // A stop that lands during the last slice is a stop: the wait did not
+    // pass whole, and the walk it was holding is not let go on.
+    let mut asked = 0;
+    let passed = hold(
+        Duration::from_millis(250),
+        || {
+            asked += 1;
+            asked < 2
+        },
+        |_| {},
+    );
+    assert!(!passed);
+    assert_eq!(asked, 2);
+}
+
+/// The desk world's wait — what a walk asks for when its judge says it is
+/// rate-limited — passes whole when nothing ends it, and is over at once when
+/// the call has nothing left or a stop stands, whoever made it: nothing is
+/// slept and the walk is told the wait was cut. The guard is the process's
+/// one, so a case that stops it holds the one hand.
+#[test]
+fn the_desk_world_waits_unless_the_call_is_over_or_a_stop_stands() {
+    use crate::computer_use::guard;
+
+    let _hand = crate::tests::computer_desktop_wait::ONE_HAND
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard::lift();
+    let road = Road::new(|_| ok("{}"));
+    let pane = || Aim::Pane {
+        label: "browser-1".into(),
+    };
+    // A wait that is cut must be cut before it sleeps anything of this size.
+    let an_hour = Duration::from_secs(3_600);
+    let promptly = Duration::from_secs(1);
+
+    {
+        let mut send = road.road();
+        let mut world = GoalWorld::new(&mut send, pane(), Seen::default(), None, 60_000, 0);
+        assert!(world.pause(Duration::ZERO), "a wait of nothing passes");
+        let began = Instant::now();
+        assert!(world.pause(Duration::from_millis(5)), "time left, no stop");
+        assert!(began.elapsed() >= Duration::from_millis(5), "it slept");
+    }
+    {
+        let mut send = road.road();
+        let mut world = GoalWorld::new(&mut send, pane(), Seen::default(), None, 60_000, 60_000);
+        assert_eq!(world.left_ms(), 0);
+        let began = Instant::now();
+        assert!(!world.pause(an_hour), "no time left");
+        assert!(began.elapsed() < promptly, "and nothing was slept");
+    }
+    {
+        guard::stop_with("a fixture's stop", || true);
+        let mut send = road.road();
+        let mut world = GoalWorld::new(&mut send, pane(), Seen::default(), None, 60_000, 0);
+        let began = Instant::now();
+        let passed = world.pause(an_hour);
+        guard::lift();
+        assert!(!passed, "a stop stands");
+        assert!(began.elapsed() < promptly, "and nothing was slept");
+    }
+    assert!(road.said.borrow().is_empty(), "a wait sends nothing");
+}

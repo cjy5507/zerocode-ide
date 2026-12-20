@@ -47,7 +47,13 @@ pub(super) struct FakeJudge {
     /// How long one answer takes, in turn or ahead.
     latency: Duration,
     /// What [`ActionJudge::finish`] handed back.
-    finished: usize,
+    pub(super) finished: usize,
+    /// The waits it hands out, in order, one with each `rate_limited` refusal
+    /// it answers — what the wire's account carries as
+    /// [`Spent::retry_after_ms`]; a refusal with none left comes without one.
+    pub(super) hints: Vec<u64>,
+    /// What the last answer cost at the door, when it was a hint's refusal.
+    said: Option<Spent>,
 }
 
 impl FakeJudge {
@@ -67,6 +73,8 @@ impl FakeJudge {
             overlaps: true,
             latency: Duration::ZERO,
             finished: 0,
+            hints: Vec::new(),
+            said: None,
         }
     }
     /// The same judge, each answer taking `ms`.
@@ -75,11 +83,24 @@ impl FakeJudge {
         self
     }
     fn next_answer(&mut self) -> Judged {
-        if self.answers.is_empty() {
+        let judged = if self.answers.is_empty() {
             Judged::Refused("timeout".to_string())
         } else {
             self.answers.remove(0)
-        }
+        };
+        self.said = match &judged {
+            Judged::Refused(token)
+                if token == crate::systemone::RATE_LIMITED && !self.hints.is_empty() =>
+            {
+                Some(Spent {
+                    requests: 1,
+                    retry_after_ms: Some(self.hints.remove(0)),
+                    ..Spent::default()
+                })
+            }
+            _ => None,
+        };
+        judged
     }
 }
 
@@ -123,21 +144,24 @@ impl ActionJudge for FakeJudge {
         self.begun_state.push(ask.state.clone());
         self.questions.push(ask.questions.clone());
         let judged = self.next_answer();
+        let spent = self.said.take();
         let latency = self.latency;
         let (done, waited) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             std::thread::sleep(latency);
-            let _ = done.send(Done {
-                judged,
-                spent: None,
-            });
+            let _ = done.send(Done { judged, spent });
         });
         Some(Pending::new(ask.clone(), waited))
     }
 
     fn finish(&mut self, done: Done) -> Judged {
         self.finished += 1;
+        self.said = done.spent;
         done.judged
+    }
+
+    fn spent(&self) -> Option<Spent> {
+        self.said.clone()
     }
 
     fn compare(&mut self, ask: &zerocode_core::branching::BranchAsk) -> Compared {
@@ -316,6 +340,20 @@ pub(super) struct FakeWorld {
     pub(super) settles_waited: usize,
     /// How many looks the walk took.
     pub(super) looks: usize,
+    /// Every wait the walk asked this world for ([`World::pause`]), in order,
+    /// and how many looks it had taken when each began. A wait moves the
+    /// world's own clock and sleeps for none.
+    pub(super) pauses: Vec<Duration>,
+    pub(super) looks_at_pause: Vec<usize>,
+    /// How much of a wait the world's clock sees before something ends it, as
+    /// a stop would; `None` is a wait that passes whole.
+    pub(super) pause_cut: Option<Duration>,
+    /// Whether the call's own clock runs out during a wait: all that is left
+    /// of it goes, and the wait ends.
+    pub(super) pause_runs_out: bool,
+    /// The screen the world shows from the end of the first wait on — what
+    /// moved while the walk waited.
+    pub(super) screen_after_pause: Option<Screen>,
 }
 
 impl FakeWorld {
@@ -367,6 +405,11 @@ impl FakeWorld {
             settling: false,
             settles_waited: 0,
             looks: 0,
+            pauses: Vec::new(),
+            looks_at_pause: Vec::new(),
+            pause_cut: None,
+            pause_runs_out: false,
+            screen_after_pause: None,
         }
     }
 
@@ -593,6 +636,26 @@ impl World for FakeWorld {
     }
     fn left_ms(&mut self) -> u64 {
         self.left_ms
+    }
+
+    fn pause(&mut self, wait: Duration) -> bool {
+        self.pauses.push(wait);
+        self.looks_at_pause.push(self.looks);
+        let wait_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX);
+        let passed = if self.pause_runs_out {
+            self.left_ms
+        } else {
+            self.pause_cut.map_or(wait_ms, |cut| {
+                u64::try_from(cut.as_millis())
+                    .unwrap_or(u64::MAX)
+                    .min(wait_ms)
+            })
+        };
+        self.spend(passed);
+        if let Some(screen) = self.screen_after_pause.take() {
+            self.screen = Some(screen);
+        }
+        self.pause_cut.is_none() && !self.pause_runs_out
     }
 }
 
@@ -983,6 +1046,7 @@ fn what_asking_cost_at_the_door_is_on_the_row() {
                 version: Some("HTTP/2.0".to_string()),
                 route: None,
                 server_error_code: None,
+                retry_after_ms: None,
             })
         }
     }
@@ -3909,6 +3973,19 @@ pub(super) fn goal_road_given(
     until: Option<[u64; 2]>,
     given: Option<&str>,
 ) -> GoalRoad {
+    goal_road_over(mode, with_key, until, given, &["HTTP/1.1 200 OK"])
+}
+
+/// [`goal_road_given`] over a judge whose endpoint answers its requests with
+/// `heads` in turn, the last for every one after (t-198466): a rate limit is
+/// `429`s and then an answer.
+pub(super) fn goal_road_over(
+    mode: Mode,
+    with_key: bool,
+    until: Option<[u64; 2]>,
+    given: Option<&str>,
+    heads: &'static [&'static str],
+) -> GoalRoad {
     use std::cell::RefCell;
 
     use zerocode_core::computer_recipe::RecipeTool;
@@ -4018,7 +4095,7 @@ pub(super) fn goal_road_given(
         .to_string(),
     )
     .expect("zo's settings");
-    let jev = Endpoint::answering_each("HTTP/1.1 200 OK", judging, 0);
+    let jev = Endpoint::answering_in_turn(heads, judging, 0);
     let value = Endpoint::serving("HTTP/1.1 200 OK", wrote("London"), 0);
     let mut words: Vec<String> = [
         "walk",

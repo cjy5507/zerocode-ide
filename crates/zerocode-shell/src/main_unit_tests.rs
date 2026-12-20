@@ -31010,6 +31010,51 @@ mod walk_answer_words {
         );
     }
 
+    /// A walk whose judge was rate-limited says so in words: that the walk
+    /// waited and how long, and the wait the judge asks of whoever goes on
+    /// (t-198466). A walk whose judge never said it reads as ever.
+    #[test]
+    fn a_walk_whose_judge_was_rate_limited_says_so_and_what_it_asks() {
+        use crate::computer_use::errand::{RATE_LIMIT, RateLimit};
+        let said = |limit: Option<RateLimit>| {
+            let mut said = answered(0, false, json!([{ "outcome": "rate_limited" }]));
+            if let Some(limit) = limit {
+                said[RATE_LIMIT] = limit.said();
+            }
+            goal_text(&said)
+        };
+        let ever = "press Continue: not reached after 0 press(es)";
+        assert_eq!(said(None), ever);
+        assert_eq!(
+            said(Some(RateLimit {
+                retry_after_ms: None,
+                waited_ms: Some(3_004),
+            })),
+            format!("{ever} — the judge was rate-limited; the walk waited 3004 ms")
+        );
+        assert_eq!(
+            said(Some(RateLimit {
+                retry_after_ms: Some(60_000),
+                waited_ms: None,
+            })),
+            format!("{ever} — the judge was rate-limited; it asks 60000 ms before another try")
+        );
+        assert_eq!(
+            said(Some(RateLimit {
+                retry_after_ms: Some(5_000),
+                waited_ms: Some(3_000),
+            })),
+            format!(
+                "{ever} — the judge was rate-limited; the walk waited 3000 ms; \
+                 it asks 5000 ms before another try"
+            )
+        );
+        assert_eq!(
+            said(Some(RateLimit::default())),
+            format!("{ever} — the judge was rate-limited")
+        );
+    }
+
     #[test]
     fn a_walk_whose_rows_gave_no_reason_invents_none() {
         // `off` answers with no steps at all, and a walk that gave up has

@@ -160,7 +160,7 @@ fn judged(chosen: Chosen, confidence: f64) -> Judged {
 }
 
 /// A validated choice to send what the last step entered.
-fn send(confidence: f64) -> Judged {
+pub(super) fn send(confidence: f64) -> Judged {
     judged(Chosen::Submit, confidence)
 }
 
@@ -169,7 +169,7 @@ fn offers_the_return(question: &Value) -> bool {
     question["action"]["criteria"].get(SUBMIT).is_some()
 }
 
-fn offered(judge: &FakeJudge) -> Vec<bool> {
+pub(super) fn offered(judge: &FakeJudge) -> Vec<bool> {
     judge.questions.iter().map(offers_the_return).collect()
 }
 

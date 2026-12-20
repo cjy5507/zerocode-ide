@@ -92,6 +92,33 @@ pub trait Snapshots {
 /// The flag a look takes when nobody will open its picture.
 const NO_PICTURE_FLAG: &str = "--no-screenshot";
 
+/// How long a wait sleeps before it asks again whether to go on (t-198466): a
+/// stop a person makes is heard within this, not after the whole wait.
+const PAUSE_SLICE: Duration = Duration::from_millis(250);
+
+/// Wait `wait`, in slices of at most [`PAUSE_SLICE`], and answer whether all of
+/// it passed. `goes_on` is asked before every slice and once more when the last
+/// one ends; the first `false` ends the wait where it stands. `sleep` is how a
+/// slice passes — a test's moves a clock and sleeps for none.
+fn hold(
+    wait: Duration,
+    mut goes_on: impl FnMut() -> bool,
+    mut sleep: impl FnMut(Duration),
+) -> bool {
+    let mut left = wait;
+    loop {
+        if !goes_on() {
+            return false;
+        }
+        if left.is_zero() {
+            return true;
+        }
+        let slice = left.min(PAUSE_SLICE);
+        sleep(slice);
+        left -= slice;
+    }
+}
+
 /// What a goal walk is aimed at — one surface, named once, for the whole walk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Aim {
@@ -1617,6 +1644,17 @@ where
         let local_left = self.deadline_ms.saturating_sub(spent);
         crate::computer_use::remaining_request_ms()
             .map_or(local_left, |scope_left| local_left.min(scope_left))
+    }
+
+    /// A wait ends the moment the call has nothing left — the caller went away
+    /// or the deadline came — or a stop stands: a person's, their chord
+    /// included, or an agent's.
+    fn pause(&mut self, wait: Duration) -> bool {
+        hold(
+            wait,
+            || self.left_ms() > 0 && crate::computer_use::guard::observe_stop().is_none(),
+            std::thread::sleep,
+        )
     }
 
     fn save(&mut self) -> Option<Saved> {
