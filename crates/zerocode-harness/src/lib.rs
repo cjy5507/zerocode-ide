@@ -82,6 +82,7 @@ pub mod method {
     pub const ROSTER: &str = "session.roster";
     pub const CANCEL_TURN: &str = "session.cancel_turn";
     pub const PERMISSION_RESPOND: &str = "permission.respond";
+    pub const QUESTION_RESPOND: &str = "question.respond";
     /// The IDE chose a different account; the pane resolves credentials again.
     ///
     /// Its params carry VALUES (`provider`, `label`, `claude_config_dir`,
@@ -458,6 +459,19 @@ impl Client {
         self.call(
             method::PERMISSION_RESPOND,
             json!({ "prompt_id": prompt_id, "decision": decision }),
+        )
+        .await
+    }
+
+    /// Submit a structured answer to the current session's question.
+    pub async fn respond_to_question(
+        &mut self,
+        prompt_id: u64,
+        answers: &[String],
+    ) -> Result<Value, HarnessError> {
+        self.call(
+            method::QUESTION_RESPOND,
+            json!({ "prompt_id": prompt_id, "answers": answers }),
         )
         .await
     }

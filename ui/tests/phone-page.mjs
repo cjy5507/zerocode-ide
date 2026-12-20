@@ -2885,6 +2885,101 @@ export async function testPhonePage(browser, ok) {
       } finally { await phone.close(); }
     });
 
+    await scene(ok, "pending requests on a folded project and in a private assistant", async () => {
+      const phone = await appPhone(browser, { bundle, viewport: { width: 320, height: 640 } });
+      const { page, sent, answer } = phone;
+      const assistant = { key: "c1", scope: "private", agent: "first", providers: [{ id: "first", name: "First" }] };
+      const permission = {
+        kind: "approval", questionId: "work-instance", allowOther: [false],
+        questions: [{ header: "Read", question: "README.md 파일을 읽을까요?", multiSelect: false,
+          options: [{ label: "deny" }, { label: "allow_once" }] }],
+      };
+      const pane = { ...running(12), group: "attention", waiting: "permission",
+        review: { seat: "session", title: "문서 검토", request: permission } };
+      const bot = { id: "bot-1", tool: "Search", summary: "릴리스 문서 검색" };
+      const desk = (items, pendingApprovals = []) => ({ ...listOf(NOW, true, items), mobileAccess: true,
+        canReview: true, workVersion: 2, assistant, pendingApprovals });
+      const endpoint = "/api/assistant";
+      const submits = async (path) => (await sent()).filter((m) => m.path === path);
+      const form = page.locator(".phone-answer");
+      const submit = form.locator(".phone-answer-submit");
+      const open = page.locator(".work-request-open");
+      const shots = process.env.PHONE_SHOTS;
+      const snap = async (name) => {
+        if (shots) await page.screenshot({ path: join(shots, name + ".png"), animations: "disabled" });
+      };
+      try {
+        await answer("/api/status", 200, { name: "PC" });
+        await answer("/api/panes", 200, desk([pane], [bot]));
+        ok("the waiting count includes the bot and the request under a closed folder",
+          (await open.innerText()).includes("2") && !await page.locator(".work-card").first().isVisible());
+        await open.click();
+        const botCard = page.locator(".work-request-list article");
+        await page.clock.runFor(350);
+        await snap("pending-list");
+        await botCard.locator(".work-choice").click();
+        const route = "/api/bots/approvals/resolve";
+        const decisions = await submits(route);
+        ok("declining the bot sends only that single-use decision", decisions.length === 1 &&
+          decisions[0].body.approvalId === bot.id && decisions[0].body.decision === "reject_once");
+        await answer(route, 200, { resolved: {} });
+        await answer("/api/panes", 200, desk([pane]));
+        await open.click();
+        await answer("/api/panes/history", 200, { seat: pane.review.seat,
+          page: { events: [{ role: "assistant", text: "설명을 확인하겠습니다." }], live: [], next: 1, start: 0 } });
+        ok("nothing is preselected and an approval never offers arbitrary input",
+          await submit.isDisabled() && await form.locator("input").count() === 0 &&
+          await form.locator(".phone-answer-option").count() === 2);
+        await form.locator(".phone-answer-option").last().click();
+        await snap("pending-work");
+        await submit.evaluate((b) => { window.__oldSubmit = b; b.click(); b.click(); });
+        const path = "/api/panes/answer";
+        const replies = await submits(path);
+        ok("a double press sends one choice bound to this request", replies.length === 1 &&
+          replies[0].body.questionId === permission.questionId && replies[0].body.selections[0].indices[0] === 1);
+        await answer(path, 409, { error: "question-changed" });
+        await answer("/api/panes", 200, desk([{ ...pane, review: { ...pane.review, request: null } }]));
+        await page.evaluate(() => window.__oldSubmit.click());
+        ok("a resolved request cannot be submitted again", !await form.count() && (await submits(path)).length === 1);
+        await page.locator(".work-back").click();
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
+        const question = { kind: "question", questionId: "q1", allowOther: [false, true], questions: [
+          { question: "어떤 항목을 검토할까요?", options: [{ label: "코드" }, { label: "문서" }], multiSelect: true },
+          { question: "추가 요청이 있나요?", options: [], multiSelect: false },
+        ] };
+        const asking = { ...assistant, page: { events: [], next: 0, status: "asking",
+          pendingAction: { actionId: "q1", kind: "question", request: question } } };
+        await answer(endpoint, 200, asking);
+        ok("a first question with an empty log appears above the editor", await form.isVisible() &&
+          await form.locator("input").count() === 1 && !await page.locator(".work-private .work-editor").isVisible());
+        await form.locator(".phone-answer-option").first().click();
+        await form.locator(".phone-answer-option").last().click();
+        ok("one missing required answer still disables send", await submit.isDisabled());
+        await form.locator("input").fill("읽기만 해 주세요");
+        await page.clock.runFor(1250);
+        await answer(endpoint, 200, asking);
+        await snap("pending-assistant");
+        await page.clock.runFor(1250);
+        const before = (await submits(endpoint)).at(-1);
+        await submit.click();
+        const responses = (await submits(endpoint)).filter((m) => m.body.action === "answerQuestion");
+        ok("the PC gets the multi-select and text together after a refresh", responses.length === 1 &&
+          responses[0].body.key === assistant.key && responses[0].body.actionId === "q1" &&
+          responses[0].body.selections[0].indices.join() === "0,1" && responses[0].body.selections[1].other === "읽기만 해 주세요");
+        await page.evaluate((result) => {
+          const one = window.__sent.find((m) => !m.answered && m.body?.action === "answerQuestion");
+          one.answered = true;
+          window.zeroideReply(one.id, 200, result);
+        }, { ...assistant, page: null });
+        await answer(endpoint, 200, asking);
+        ok("an older read cannot restore a card after a successful response", before.body.action === "read" &&
+          !await form.count());
+        await answer(endpoint, 200, { ...assistant, page: { events: [], next: 0, status: "idle" } });
+        ok("the editor returns after a reply", !await form.count() && await page.locator(".work-private .work-editor").isVisible() &&
+          !phone.faults.length, phone.faults.join("\n"));
+      } finally { await phone.close(); }
+    });
+
     await scene(ok, "paired work: session-specific history, read-only sources and revocation", async () => {
       const phone = await appPhone(browser, { bundle, viewport: { width: 320, height: 640 } });
       const { page, sent, answer } = phone;

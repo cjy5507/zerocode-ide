@@ -1294,6 +1294,8 @@ self.phoneWork = function phoneWork(context) {
       (board.canInstruct && !answer.canInstruct) || (board.canStart && !answer.canStart) ||
       (board.canAnswer && !answer.canAnswer));
     board = answer;
+    const openRequests = document.querySelector("dialog[open] .work-request-list");
+    if (openRequests && (isOffline() || openRequests.dataset.version !== requestVersion())) dismiss();
     if (source && !panes().some((p) => sourceOf(p) === source)) source = "";
     assistant.sync(answer);
     callShortcut();
@@ -1365,7 +1367,9 @@ self.phoneWork = function phoneWork(context) {
     list.setAttribute("aria-label", t("work.title"));
     const create = button("work-primary", t("task.new"), newTask, "plus");
     heading.append(node("div", "work-actions", create));
-    const content = node("section", "work-list", heading, search, filters, list);
+    const pending = node("div", "work-pending");
+    pending.setAttribute("aria-live", "polite");
+    const content = node("section", "work-list", heading, search, filters, pending, list);
     root.replaceChildren(content, nav());
     paintList();
     list.scrollTop = scrollTop;
@@ -1685,6 +1689,59 @@ self.phoneWork = function phoneWork(context) {
     return [...projects].map(([key, group]) => projectRow(key, group, searching));
   }
 
+  // Waiting requests stay reachable even in a closed project or a filtered list.
+  const waitingPanes = () => panes().filter((p) => drafts.has(p.id));
+  const botCards = () => board?.mobileAccess && board.canAnswer && Array.isArray(board.pendingApprovals)
+    ? board.pendingApprovals : [];
+  const requestVersion = () => JSON.stringify([
+    waitingPanes().map((p) => [identity(p), drafts.get(p.id).questionId]), botCards(),
+  ]);
+
+  function showRequests() {
+    if (!board || isOffline()) return;
+    const work = waitingPanes();
+    const approvals = botCards();
+    if (work.length === 1 && !approvals.length) return go("detail", work[0]);
+    if (!work.length && !approvals.length) return;
+    const list = node("div", "work-request-list");
+    list.dataset.version = requestVersion();
+    for (const pane of work) {
+      const summary = [agentName(pane), pane.name, t(pane.waiting === "permission" ? "wait.permission" : "wait.question")];
+      const open = button("work-choice", "", () => {
+        if (list.isConnected && !isOffline() && requestVersion() === list.dataset.version) go("detail", pane);
+      });
+      open.append(node("span", "work-body", node("strong", "", summary.filter(Boolean).join(" · ")),
+        node("span", "work-summary", label(pane))), icon("next"));
+      list.append(open);
+    }
+    for (const approval of approvals) {
+      const action = node("div", "work-line work-ask-actions");
+      const note = node("p", "work-sub");
+      note.setAttribute("role", "status");
+      let busy = false;
+      async function resolve(decision) {
+        if (busy || !list.isConnected || isOffline() || list.dataset.version !== requestVersion()) return;
+        busy = true;
+        action.inert = true;
+        note.textContent = t("answer.sending");
+        const { status, value } = await request("/api/bots/approvals/resolve", { approvalId: approval.id, decision });
+        if (!list.isConnected) return;
+        if (status === 200) dismiss();
+        else {
+          note.textContent = value?.error === "real-device-in-use" ? t("answer.busy")
+            : status === 409 || status === 404 ? t("answer.changed") : t("answer.retry");
+          busy = action.inert = false;
+        }
+        void context.refresh();
+      }
+      action.append(button("work-choice", t("answer.deny"), once(() => resolve("reject_once"))),
+        button("work-primary", t("answer.once"), once(() => resolve("allow_once"))));
+      list.append(node("article", "work-message work-ask", node("div", "work-sub", t("answer.bot")),
+        node("strong", "", approval.tool), node("p", "", approval.summary), action, note));
+    }
+    sheet(t("answer.pending"), list);
+  }
+
   function paintList() {
     const rows = visiblePanes();
     const existing = new Set(panes().map(projectKey));
@@ -1694,12 +1751,21 @@ self.phoneWork = function phoneWork(context) {
     const live = new Set(rows.map(identity));
     for (const key of activity.keys()) if (!live.has(key)) activity.delete(key);
     const sources = [...new Set(panes().map(sourceOf))];
-    const mark = JSON.stringify([filter, query, rows, sources, board.canReview, board.canInstruct,
+    const mark = JSON.stringify([filter, query, rows, sources, requestVersion(), board.canReview, board.canInstruct,
       Math.floor(board.now / MINUTE), isOffline()], (key, value) => key === "instructKey" ? !!value : value);
     if (stamp === mark) return;
     stamp = mark;
     const scroll = root.querySelector(".work-items");
     const controls = root.querySelector(".work-tabs");
+    const pending = root.querySelector(".work-pending");
+    const total = waitingPanes().length + botCards().length;
+    pending.hidden = !total;
+    if (total) {
+      const open = button("work-request-open", t("answer.pending") + " · " + total, showRequests);
+      open.append(icon("next"));
+      open.disabled = isOffline();
+      pending.replaceChildren(open);
+    } else pending.replaceChildren();
     const count = rows.filter((p) => p.group === "done").length;
     const filters = [["active", t("work.active"), rows.length - count], ["done", t("group.done"), count]];
     if (canRead()) filters.push(["timeline", t("work.timeline")]);
@@ -1893,7 +1959,7 @@ self.phoneWork = function phoneWork(context) {
     const links = panes().filter((p) => p.id === pane.review?.parent || p.review?.parent === pane.id);
     const draft = drafts.get(pane.id);
     const order = orders.get(pane.id);
-    const mark = JSON.stringify([pane.group, pane.waiting, pane.question?.questionId, draft?.error,
+    const mark = JSON.stringify([pane.group, pane.waiting, draft?.questionId, board.canAnswer, draft?.error,
       draft?.submitting, label(pane), detail.model || pane.review?.model, links.map((p) => [p.id, label(p)]), order?.seat, board.canInstruct]);
     if (stamp !== mark) {
       stamp = mark;
@@ -1904,11 +1970,13 @@ self.phoneWork = function phoneWork(context) {
       detail.links.replaceChildren(...links.map((p) =>
         button("work-link", t(p.id === pane.review?.parent ? "work.parent" : "work.child") + " · " + label(p),
           () => go("detail", p), "next")));
-      if (pane.question && draft) {
+      if (draft) {
+        const existing = detail.controls.querySelector(".phone-answer");
+        if (existing?.dataset.questionId !== draft.questionId) detail.controls.scrollTop = 0;
         detail.controls.replaceChildren(questionCard(pane));
         detail.composer = null;
       } else if (!order || pane.waiting) {
-        detail.controls.replaceChildren(node("p", "work-sub", pane.waiting ? t("work.onPc") : t("work.readOnly")));
+        detail.controls.replaceChildren(node("p", "work-sub", pane.waiting ? t(board.canAnswer ? "work.onPc" : "answer.readOnly") : t("work.readOnly")));
         detail.composer = null;
       } else if (!detail.composer || detail.order !== order) {
         detail.order = order;

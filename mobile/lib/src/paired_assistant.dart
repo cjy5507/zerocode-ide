@@ -100,7 +100,9 @@ class PairedAssistantRouter {
   static const _maxAfter = 9007199254740991;
   static const _maxPageLiveLength = 64 * 1024;
   static const _maxPageEvents = 500;
-  static const _maxPendingTargetLength = 200;
+  static const _maxPendingTargetLength = 2048;
+  static const _maxQuestions = 12;
+  static const _maxChoices = 32;
 
   static final _control = RegExp(r'[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]');
   static final _whitespace = RegExp(r'\s');
@@ -757,6 +759,33 @@ class PairedAssistantRouter {
         if (!body.keys.every(const {'action', 'key'}.contains)) return null;
         return (request: {'action': 'cancel', 'key': active.rawKey}, isWrite: false);
 
+      case 'answerQuestion':
+        if (!body.keys.every(const {'action', 'key', 'actionId', 'selections'}.contains)) return null;
+        final actionId = _cleanPendingText(body['actionId'], maxLength: _maxTokenLength);
+        final selections = body['selections'];
+        if (actionId == null || selections is! List || selections.isEmpty || selections.length > _maxQuestions) {
+          return null;
+        }
+        for (final row in selections) {
+          if (row is! Map || !row.keys.every(const {'indices', 'other'}.contains)) return null;
+          final indices = row['indices'];
+          final other = row['other'];
+          if (indices is! List ||
+              indices.length > _maxChoices ||
+              !indices.every((i) => i is int && i >= 0 && i < _maxChoices) ||
+              indices.toSet().length != indices.length ||
+              other is! String ||
+              _control.hasMatch(other) ||
+              utf8.encode(other).length > _maxPendingTargetLength ||
+              (indices.isEmpty && other.trim().isEmpty)) {
+            return null;
+          }
+        }
+        return (
+          request: {'action': action, 'key': active.rawKey, 'actionId': actionId, 'selections': selections},
+          isWrite: true,
+        );
+
       case 'confirmTool':
         if (!body.keys.every(const {'action', 'key', 'actionId', 'mode'}.contains)) return null;
         final actionId = _cleanPendingText(body['actionId'], maxLength: _maxTokenLength);
@@ -982,14 +1011,74 @@ class PairedAssistantRouter {
     };
   }
 
+  // Only the displayed fields and selection positions cross this bridge.
+  // A malformed question must never turn into a generic tool confirmation.
+  static Map<String, Object>? _question(String actionId, Object? raw) {
+    if (raw is! Map || raw['kind'] != 'question' || raw['questionId'] != actionId) return null;
+    final rows = raw['questions'];
+    final other = raw['allowOther'];
+    if (rows is! List ||
+        rows.isEmpty ||
+        rows.length > _maxQuestions ||
+        other is! List ||
+        other.length != rows.length ||
+        !other.every((value) => value is bool)) {
+      return null;
+    }
+    final questions = <Map<String, Object>>[];
+    for (final row in rows) {
+      if (row is! Map || row['multiSelect'] is! bool || row['isSecret'] == true) return null;
+      final title = _requestText(row['question'], _maxPendingTargetLength);
+      final choices = row['options'];
+      if (title == null ||
+          choices is! List ||
+          choices.length > _maxChoices ||
+          (choices.isEmpty && other[questions.length] != true)) {
+        return null;
+      }
+      final options = <Map<String, String>>[];
+      for (final choice in choices) {
+        if (choice is! Map) return null;
+        final label = _requestText(choice['label'], 512);
+        if (label == null) return null;
+        options.add({'label': label, 'description': ?_requestText(choice['description'], 512)});
+      }
+      questions.add({
+        'header': ?_requestText(row['header'], 96),
+        'question': title,
+        'multiSelect': row['multiSelect'] as bool,
+        'options': options,
+      });
+    }
+    return {
+      'kind': 'question',
+      'actionId': actionId,
+      'request': {'kind': 'question', 'questionId': actionId, 'questions': questions, 'allowOther': other},
+    };
+  }
+
+  static String? _requestText(Object? raw, int max) {
+    if (raw is! String ||
+        raw.trim().isEmpty ||
+        raw.runes.length > max ||
+        _control.hasMatch(raw.replaceAll('\n', '').replaceAll('\t', ''))) {
+      return null;
+    }
+    return raw;
+  }
+
   static Map<String, Object>? _sanitizePendingAction(Object? raw) {
     if (raw is! Map) return null;
     final actionId = _cleanPendingText(raw['actionId'], maxLength: _maxTokenLength);
+    if (actionId == null) return null;
+    if (raw['kind'] == 'question') return _question(actionId, raw['request']);
+    if (raw['kind'] != null || raw.containsKey('request')) return null;
     final tool = _cleanPendingText(raw['tool'], maxLength: _maxNameLength);
-    if (actionId == null || tool == null) return null;
+    if (tool == null) return null;
 
     final label = _cleanPendingText(raw['label'], maxLength: _maxNameLength) ?? tool;
-    final target = _cleanPendingText(raw['target'], maxLength: _maxPendingTargetLength, truncate: true) ?? tool;
+    final target = _requestText(raw['target'], _maxPendingTargetLength);
+    if (target == null) return null;
     final ask = _cleanPendingText(raw['ask'], maxLength: _maxNameLength) ?? 'tool.confirmTitle';
     final rawIcon = raw['icon'];
     final icon = rawIcon is String && _allowedPendingIcons.contains(rawIcon) ? rawIcon : 'ok';
@@ -1005,13 +1094,11 @@ class PairedAssistantRouter {
     };
   }
 
-  static String? _cleanPendingText(Object? value, {required int maxLength, bool truncate = false}) {
+  static String? _cleanPendingText(Object? value, {required int maxLength}) {
     if (value is! String || _control.hasMatch(value)) return null;
     final trimmed = value.trim();
     if (trimmed.isEmpty) return null;
-    if (trimmed.length > maxLength) {
-      return truncate ? trimmed.substring(0, maxLength) : null;
-    }
+    if (trimmed.length > maxLength) return null;
     return trimmed;
   }
 

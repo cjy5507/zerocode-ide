@@ -1300,7 +1300,7 @@ void main() {
       'actionId': 'act-2',
       'tool': 'edit_file',
       'label': 'edit_file',
-      'target': 'x' * 200,
+      'target': 'x' * 250,
       'ask': 'tool.confirmTitle',
       'icon': 'ok',
     });
@@ -1342,6 +1342,84 @@ void main() {
       expect(page['status'], 'asking');
       expect(page.containsKey('pendingAction'), isFalse, reason: 'payload ${malformedPayloads[i]}');
     }
+
+    // The PC can ask multiple questions with different free-text rules.
+    final question = {
+      'kind': 'question',
+      'questionId': 'q',
+      'allowOther': [false, true],
+      'questions': [
+        {
+          'question': 'Pick',
+          'multiSelect': true,
+          'options': [
+            {'label': 'A'},
+            {'label': 'B'},
+          ],
+        },
+        {'question': 'Other?', 'multiSelect': false, 'options': []},
+      ],
+    };
+    _ask(bridge, 80, 'POST', '/api/assistant', {'action': 'read', 'key': pcKey});
+    await settle();
+    link.calls.last.answer.complete((
+      status: 200,
+      value: {
+        'key': 'pc-key-2',
+        'scope': 'pc-scope-2',
+        'agent': 'claude',
+        'page': {
+          'status': 'asking',
+          'events': [],
+          'next': 1,
+          'pendingAction': {
+            'actionId': 'q',
+            'kind': 'question',
+            'request': {...question, 'private': 'hidden'},
+            'tool': 'ignored',
+          },
+        },
+      },
+    ));
+    await settle();
+    expect((_okJson(rig, 80)['page'] as Map)['pendingAction'], {
+      'actionId': 'q',
+      'kind': 'question',
+      'request': question,
+    });
+    final payload = {
+      'action': 'answerQuestion',
+      'key': pcKey,
+      'actionId': 'q',
+      'selections': [
+        {
+          'indices': [0, 1],
+          'other': '',
+        },
+        {'indices': [], 'other': 'Text'},
+      ],
+    };
+    final count = link.calls.length;
+    _ask(bridge, 81, 'POST', '/api/assistant', {
+      ...payload,
+      'selections': [
+        {
+          'indices': [0, 0],
+          'other': '',
+        },
+      ],
+    });
+    _ask(bridge, 82, 'POST', '/api/assistant', {...payload, 'mode': 'always'});
+    await settle();
+    expect(_answer(rig, 81)[1], 400);
+    expect(_answer(rig, 82)[1], 400);
+    expect(link.calls.length, count);
+    _ask(bridge, 83, 'POST', '/api/assistant', payload);
+    await settle();
+    expect(link.calls.last.body, {...payload, 'key': 'pc-key-2'});
+    link.calls.last.answer.complete((status: 409, value: {'error': 'action-changed'}));
+    await settle();
+    expect(_answer(rig, 83)[1], 409);
 
     // 4. Invalid confirmTool/cancelTool payloads fail with 400 and stale keys fail with 409 without hitting PC.
     final callsBeforeBad = link.calls.length;

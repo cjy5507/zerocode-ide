@@ -20,6 +20,7 @@ mod book;
 mod instruction;
 #[cfg(target_os = "macos")]
 mod keychain;
+pub(crate) mod pending;
 mod review;
 mod road;
 mod server;
@@ -1286,6 +1287,15 @@ impl Window for AppWindow {
             }
             Err(error) => server::AnswerOutcome::Failed(error),
         }
+    }
+
+    fn answer_request(
+        &self,
+        pane_id: &str,
+        selections: &[zerocode_core::ask::AskSelection],
+        valid: &dyn Fn(&str) -> bool,
+    ) -> server::AnswerOutcome {
+        review::answer_request(&self.app, pane_id, selections, valid)
     }
 
     fn bot_approvals(&self) -> Vec<crate::bots_runtime::BotApproval> {
