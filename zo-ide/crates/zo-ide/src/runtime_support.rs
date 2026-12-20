@@ -803,7 +803,7 @@ pub struct AccountFacts {
 /// 모르는 것을 "로그인됨" 으로 그리지 않는다.
 #[must_use]
 pub fn account_facts(provider: api::ManagedProvider) -> Option<AccountFacts> {
-    let label = api::managed_account::label(provider);
+    let mut label = api::managed_account::label(provider);
     let origin = match provider {
         api::ManagedProvider::Anthropic => {
             if api::managed_account::claude_config_dir().is_some() {
@@ -831,13 +831,13 @@ pub fn account_facts(provider: api::ManagedProvider) -> Option<AccountFacts> {
             ) => Some(AccountOrigin::Env),
             api::oauth_store::OpenAiAuthSource::OwnLogin => Some(AccountOrigin::OwnLogin),
         },
-        // Google 은 창과 zo 가 **한 파일**을 나눠 쓴다: 창의 로그인이 zo 의
-        // credentials.json 에 직접 쓰므로 "IDE 관리" 와 "자기 로그인" 을 파일만
-        // 보고는 가를 수 없다. 창이 이름을 실어 보냈을 때만 관리로 말한다.
         api::ManagedProvider::Google => {
+            if let Some(account) = api::managed_account::antigravity_account() {
+                label = Some(account.label());
+            }
             if label.is_some() {
                 Some(AccountOrigin::IdeManaged)
-            } else if api::google_code_assist_oauth_present() {
+            } else if api::Antigravity::configured() {
                 Some(AccountOrigin::OwnLogin)
             } else {
                 None
@@ -1051,28 +1051,11 @@ pub(crate) async fn refresh_oauth_if_near_expiry(
 }
 
 async fn refresh_oauth_near_expiry(client: &mut AnthropicRuntimeClient) {
-    // OAuth-backed non-Anthropic clients (Gemini Code Assist, ChatGPT) capture
-    // their bearer at construction and never refresh per-request — unlike the
-    // Anthropic client, whose `set_auth` swaps the bearer in place below. Rotate
-    // them by rebuilding from `build_provider_client`, which re-runs the
-    // provider's own loader (`load_fresh_oauth` / `load_fresh_openai_oauth`);
-    // each loader refreshes and re-persists a near-expiry token. Generic — no
-    // per-provider token handling here, so a stale Gemini token no longer drops
-    // the session mid-run with no recovery.
-    if matches!(
-        &client.client,
-        ProviderClient::GeminiCodeAssist(_) | ProviderClient::ChatGpt(_)
-    ) {
+    // ChatGPT holds a bearer. Antigravity starts in the native login slot on every turn.
+    if matches!(&client.client, ProviderClient::ChatGpt(_)) {
         if client.client.oauth_rebuild_needed() {
             rebuild_oauth_client(client).await;
-            // Cleared only after the rebuild: a swallowed failure leaves the
-            // switch outstanding so the next turn tries again rather than
-            // spending the whole session on the account the person left.
-            let provider = match &client.client {
-                ProviderClient::GeminiCodeAssist(_) => api::ManagedProvider::Google,
-                _ => api::ManagedProvider::OpenAi,
-            };
-            api::managed_account::clear_reload_pending(provider);
+            api::managed_account::clear_reload_pending(api::ManagedProvider::OpenAi);
         }
         return;
     }
@@ -2223,6 +2206,13 @@ impl AnthropicRuntimeClient {
         runtime::model_home::hold(&self.model, built);
     }
 
+    pub(crate) fn antigravity(&self) -> Option<&api::Antigravity> {
+        match &self.client {
+            ProviderClient::Antigravity(cli) => Some(cli),
+            _ => None,
+        }
+    }
+
     pub(crate) fn client(&self) -> ProviderClient {
         self.client.clone()
     }
@@ -3238,122 +3228,6 @@ mod oauth_refresh_tests {
         assert_ne!(after, before);
         assert!(claude_login_look_due(Some(&looked), after.as_ref(), false), "a changed store is looked at again");
         std::fs::remove_dir_all(dir).ok();
-    }
-
-    #[test]
-    fn refresh_oauth_if_near_expiry_skips_non_anthropic_rebuild_for_fresh_saved_token() {
-        let _env_lock = crate::test_env_lock();
-        let config_home = crate::support::temp_dir("fresh-google-oauth");
-        let _config_home = crate::support::EnvVarGuard::set(
-            "ZO_CONFIG_HOME",
-            Some(config_home.to_str().expect("utf8 config home")),
-        );
-        let _zo_home = crate::support::EnvVarGuard::set("ZO_HOME", None);
-        let _adapter_gate = crate::support::EnvVarGuard::set(api::NON_CLAUDE_ADAPTERS_ENV, Some("1"));
-        let _disable_external = crate::support::EnvVarGuard::set("ZO_DISABLE_EXTERNAL_CREDENTIALS", None);
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("time")
-            .as_secs();
-        api::oauth_store::save_google_code_assist_oauth(&core_types::OAuthTokenSet {
-            access_token: "stored-fresh-google-token".to_string(),
-            refresh_token: Some("google-refresh".to_string()),
-            expires_at: Some(now + 3600),
-            scopes: Vec::new(),
-        })
-        .expect("save google oauth");
-
-        let mut client = AnthropicRuntimeClient {
-            connection_name: None,
-            connections_generation: api::provider_reload_generation(),
-            connection_refresh_issue: None,
-            client: ProviderClient::GeminiCodeAssist(api::GeminiCodeAssistClient::new(
-                "live-google-token",
-            )),
-            session_id: "fresh-google-oauth-test".to_string(),
-            model: "gemini-3-flash-preview".to_string(),
-            auth_route: AuthRoute::Auto,
-            enable_tools: false,
-            allowed_tools: None,
-            tool_registry: GlobalToolRegistry::builtin(),
-            thinking: None,
-            named_effort: None,
-            effort_band_ceiling: None,
-            session_tracer: None,
-        };
-        let speaks_with = |client: &AnthropicRuntimeClient, bearer: &str| {
-            matches!(&client.client, ProviderClient::GeminiCodeAssist(live) if live.speaks_with_bearer(bearer))
-        };
-        assert!(speaks_with(&client, "live-google-token"));
-
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("tokio runtime")
-            .block_on(refresh_oauth_if_near_expiry(&mut client, true));
-
-        assert!(
-            speaks_with(&client, "live-google-token"),
-            "fresh non-Anthropic OAuth must not rebuild the live client before every turn"
-        );
-        std::fs::remove_dir_all(config_home).ok();
-    }
-
-    #[test]
-    fn refresh_oauth_if_near_expiry_rebuilds_non_anthropic_when_saved_token_expired() {
-        let _env_lock = crate::test_env_lock();
-        let config_home = crate::support::temp_dir("expired-google-oauth");
-        let _config_home = crate::support::EnvVarGuard::set(
-            "ZO_CONFIG_HOME",
-            Some(config_home.to_str().expect("utf8 config home")),
-        );
-        let _zo_home = crate::support::EnvVarGuard::set("ZO_HOME", None);
-        let _adapter_gate = crate::support::EnvVarGuard::set(api::NON_CLAUDE_ADAPTERS_ENV, Some("1"));
-        let _disable_external = crate::support::EnvVarGuard::set("ZO_DISABLE_EXTERNAL_CREDENTIALS", None);
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("time")
-            .as_secs();
-        api::oauth_store::save_google_code_assist_oauth(&core_types::OAuthTokenSet {
-            access_token: "stored-expired-google-token".to_string(),
-            // No refresh token: provider loader reuses the expired bearer without
-            // network, making this a deterministic call-site test for rebuild.
-            refresh_token: None,
-            expires_at: Some(now.saturating_sub(1)),
-            scopes: Vec::new(),
-        })
-        .expect("save expired google oauth");
-
-        let mut client = AnthropicRuntimeClient {
-            connection_name: None,
-            connections_generation: api::provider_reload_generation(),
-            connection_refresh_issue: None,
-            client: ProviderClient::GeminiCodeAssist(api::GeminiCodeAssistClient::new(
-                "live-google-token",
-            )),
-            session_id: "expired-google-oauth-test".to_string(),
-            model: "gemini-3-flash-preview".to_string(),
-            auth_route: AuthRoute::Auto,
-            enable_tools: false,
-            allowed_tools: None,
-            tool_registry: GlobalToolRegistry::builtin(),
-            thinking: None,
-            named_effort: None,
-            effort_band_ceiling: None,
-            session_tracer: None,
-        };
-
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("tokio runtime")
-            .block_on(refresh_oauth_if_near_expiry(&mut client, true));
-
-        assert!(
-            matches!(&client.client, ProviderClient::GeminiCodeAssist(live) if live.speaks_with_bearer("stored-expired-google-token")),
-            "expired non-Anthropic OAuth should rebuild the live client"
-        );
-        std::fs::remove_dir_all(config_home).ok();
     }
 
     #[test]

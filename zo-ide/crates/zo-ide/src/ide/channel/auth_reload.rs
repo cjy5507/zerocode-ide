@@ -105,12 +105,8 @@ fn reload(provider: ManagedProvider, update: &ManagedAccountUpdate) {
         api::invalidate_claude_code_keychain_cache();
         crate::runtime_support::forget_cached_claude_auth();
     }
-    // OpenAI 와 Google 은 클라이언트를 지을 때마다 파일을 다시 읽는다. 남는
-    // 것은 이미 지어진 클라이언트가 쥔 bearer 하나이고, 그것은 위의
-    // `note_reload` 가 다음 턴에 다시 짓게 한다. Google 의 Code Assist
-    // 프로젝트 기억은 그 bearer 의 계정(grant)에 매여 있어서, 새 계정으로
-    // 지어진 클라이언트는 떠난 계정의 프로젝트를 받지 않는다 — 여기서 비울
-    // 것이 없다.
+    // OpenAI rebuilds its bearer on the next turn. A native Antigravity turn
+    // starts a new process and drops the previous account's conversation id.
 }
 
 #[cfg(test)]

@@ -915,11 +915,8 @@ pub(super) fn announce_account_switch(
 
 /// Tell every live zo pane that this window's Google login changed.
 ///
-/// Google is not in the core provider table on purpose: the window's login
-/// writes into zo's OWN credentials file, so there is no launch environment to
-/// hand over (설계 §2.4 — no second account store). What a running pane still
-/// needs is the nudge: its Gemini client captured a bearer when it was built
-/// and would keep using it until that token expires.
+/// The IDE has switched the native agy slot. The new label and the reload
+/// signal invalidate conversation affinity without sending zo any credential.
 pub(super) fn announce_google_login(state: &AppState, label: Option<&str>) {
     let mut params = json!({ "provider": "google" });
     if let Some(label) = label.map(str::trim) {

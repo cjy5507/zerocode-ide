@@ -553,31 +553,12 @@ fn gh_witness(connected: Option<bool>) -> (AuthState, String) {
 /// matched; nothing else in the log is read out, and the account it names
 /// is not carried.
 fn sign_in_log_witness(home: Option<&Path>, log: &SignInLog) -> (AuthState, String) {
-    use std::io::Read;
     let Some(home) = home else {
         return (AuthState::Unknown, "sign-in log: no home to read".into());
     };
-    let mut head = Vec::new();
-    let read = std::fs::File::open(home.join(log.path)).and_then(|file| {
-        file.take(u64::try_from(log.head_bytes).unwrap_or(u64::MAX))
-            .read_to_end(&mut head)
-    });
-    if read.is_err() {
+    let Ok(last) = log.last_sign_in(home) else {
         return (AuthState::Unknown, "sign-in log: none to read".into());
-    }
-    let says = |line: &str, words: &[&str]| words.iter().any(|word| line.contains(word));
-    let last = String::from_utf8_lossy(&head)
-        .lines()
-        .rev()
-        .find_map(|line| {
-            if says(line, log.signed_in) {
-                Some(true)
-            } else if says(line, log.signed_out) {
-                Some(false)
-            } else {
-                None
-            }
-        });
+    };
     match last {
         Some(true) => (
             AuthState::Authorized,

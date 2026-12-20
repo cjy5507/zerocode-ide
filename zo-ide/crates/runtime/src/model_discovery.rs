@@ -250,8 +250,8 @@ pub const SOURCES: [Source; 6] = [
         key: ANTIGRAVITY_SOURCE,
         credential: "Google (Antigravity)",
         absent: "no Google (Antigravity) login",
-        models_url: antigravity_models_url,
-        configured: api::google_code_assist_oauth_present,
+        models_url: api::Antigravity::model_source,
+        configured: api::Antigravity::configured,
         ask: antigravity_models,
         lists_every_model: true,
         refusals: &[],
@@ -1600,7 +1600,7 @@ pub fn antigravity_list_in(catalog: Option<&DiscoveredCatalog>, login: impl FnOn
 /// [`antigravity_list_in`] over the process snapshot and this process's login.
 #[must_use]
 pub fn antigravity_list() -> AntigravityList {
-    antigravity_list_in(current().as_deref(), api::google_code_assist_oauth_present)
+    antigravity_list_in(current().as_deref(), api::Antigravity::configured)
 }
 
 // ---------------------------------------------------------------------------
@@ -2486,30 +2486,27 @@ pub fn google_rows(document: &Value, source: &str) -> Vec<DiscoveredModel> {
     rows
 }
 
-/// Where the Antigravity backend answers the account's serving registry.
-fn antigravity_models_url() -> String {
-    api::google_code_assist_method_url(api::GOOGLE_CODE_ASSIST_FETCH_AVAILABLE_MODELS)
+/// Translate the CLI list into the existing catalog's release/effort fold.
+/// The CLI is authoritative for ids even when the shipped table is older.
+pub fn antigravity_cli_rows(cli: &api::Antigravity) -> Result<Vec<DiscoveredModel>, String> {
+    let models: serde_json::Map<_, _> = cli.models()?.into_iter()
+        .map(|(id, name)| (id, json!({"displayName": name}))).collect();
+    let rows = antigravity_rows(&json!({"models": models}), ANTIGRAVITY_SOURCE);
+    if rows.is_empty() {
+        return Err(format!("{} listed no Gemini models", api::Antigravity::model_source()));
+    }
+    Ok(rows)
 }
 
 fn antigravity_models() -> SourceAnswer {
-    let source = ANTIGRAVITY_SOURCE.to_string();
     let row = row(ANTIGRAVITY_SOURCE);
-    if !api::google_code_assist_oauth_present() {
+    if !(row.configured)() {
         return Err(row.miss(api::CredentialMiss::Absent));
     }
-    let Some(tokens) = api::google_code_assist_fresh_oauth() else {
-        return Err(row.miss(api::CredentialMiss::Unusable(
-            "the saved Google login could not be read".to_string(),
-        )));
-    };
-    let document = api::sync_bridge::run_blocking(async move {
-        api::GeminiCodeAssistClient::from_oauth(&tokens)
-            .fetch_available_models()
-            .await
-            .map_err(|error| Fault::api(&error))
-    })
-    .map_err(|fault| (source.clone(), fault))?;
-    Ok(live_answer(source, |source| antigravity_rows(&document, source)))
+    let source = row.key.to_owned();
+    let cli = api::Antigravity::resolve().map_err(|error| (source.clone(), Fault::api(&error)))?;
+    let rows = antigravity_cli_rows(&cli).map_err(|error| (source.clone(), Fault::unknown(error)))?;
+    Ok(live_answer(source, |_| rows))
 }
 
 /// Where xAI lists models — under `XAI_BASE_URL` when one is configured, the
@@ -6238,7 +6235,11 @@ mod tests {
             assert!(keys.insert(row.key), "{} is one row", row.key);
             assert!(!row.provider.is_empty() && !row.credential.is_empty() && !row.absent.is_empty(), "{row:?}");
             let url = (row.models_url)();
-            assert!(url.starts_with("https://"), "{}: {url}", row.key);
+            if row.key == super::ANTIGRAVITY_SOURCE {
+                assert_eq!(url, api::Antigravity::model_source());
+            } else {
+                assert!(url.starts_with("https://"), "{}: {url}", row.key);
+            }
             assert!(url.to_ascii_lowercase().contains("models"), "{}: {url}", row.key);
             assert!(!(row.configured)(), "{}: nothing is configured here", row.key);
             let (key, fault) = (row.ask)().expect_err("no credential, no rows");

@@ -3,7 +3,7 @@ use crate::error::ApiError;
 use crate::prompt_cache::{PromptCache, PromptCacheRecord, PromptCacheStats};
 use crate::providers::anthropic::{self, AnthropicClient, AnthropicRetryNotice, AuthSource};
 use crate::providers::chatgpt_backend::{self, ChatGptBackendClient};
-use crate::providers::gemini_code_assist::{self, GeminiCodeAssistClient};
+use crate::providers::antigravity::Antigravity;
 use crate::providers::openai_compat::{self, OpenAiCompatClient, OpenAiCompatConfig};
 use crate::providers::{self, NON_CLAUDE_ADAPTERS_ENV, ProviderKind};
 use crate::sync_bridge::run_blocking;
@@ -81,8 +81,8 @@ pub enum ProviderClient {
     Xai(OpenAiCompatClient),
     OpenAi(OpenAiCompatClient),
     Google(OpenAiCompatClient),
-    /// Gemini CLI-compatible Code Assist backend over Google OAuth.
-    GeminiCodeAssist(GeminiCodeAssistClient),
+    /// Whole turns owned by the native CLI. No raw completions or OAuth bearer.
+    Antigravity(Antigravity),
     Ollama(OpenAiCompatClient),
     /// ChatGPT subscription backend (Responses API over an OAuth access token).
     ChatGpt(ChatGptBackendClient),
@@ -279,29 +279,17 @@ impl ProviderClient {
                 )?)),
             },
             ProviderKind::Google => match auth_route {
-                AuthRoute::Auto => Ok(
-                    if let Some(tokens) = gemini_code_assist::load_fresh_oauth() {
-                        Self::GeminiCodeAssist(GeminiCodeAssistClient::from_oauth(&tokens))
-                    } else {
-                        Self::Google(google_openai_compat_from_env()?)
-                    },
-                ),
-                AuthRoute::OAuth => gemini_code_assist::load_fresh_oauth().map_or_else(
-                    || {
-                        Err(ApiError::missing_auth_route_credentials(
-                            "Google",
-                            auth_route.as_str(),
-                        ))
-                    },
-                    |tokens| {
-                        Ok(Self::GeminiCodeAssist(GeminiCodeAssistClient::from_oauth(
-                            &tokens,
-                        )))
-                    },
-                ),
                 AuthRoute::ApiKey => Ok(Self::Google(openai_compat_api_key_for_route(
                     OpenAiCompatConfig::google(),
                 )?)),
+                AuthRoute::Auto if openai_compat::has_custom_base_url(OpenAiCompatConfig::google()) => {
+                    Ok(Self::Google(google_openai_compat_from_env()?))
+                }
+                _ if Antigravity::configured() => Antigravity::resolve().map(Self::Antigravity),
+                AuthRoute::Auto => Ok(Self::Google(google_openai_compat_from_env()?)),
+                AuthRoute::OAuth => Err(ApiError::missing_auth_route_credentials(
+                    "Google", auth_route.as_str(),
+                )),
             },
             ProviderKind::Ollama => match auth_route {
                 AuthRoute::Auto => Ok(Self::Ollama(
@@ -341,7 +329,7 @@ impl ProviderClient {
             Self::Anthropic(_) => ProviderKind::Anthropic,
             Self::Xai(_) => ProviderKind::Xai,
             Self::OpenAi(_) | Self::ChatGpt(_) => ProviderKind::OpenAi,
-            Self::Google(_) | Self::GeminiCodeAssist(_) => ProviderKind::Google,
+            Self::Google(_) | Self::Antigravity(_) => ProviderKind::Google,
             Self::Ollama(_) => ProviderKind::Ollama,
         }
     }
@@ -395,7 +383,7 @@ impl ProviderClient {
             Self::Xai(_)
             | Self::OpenAi(_)
             | Self::Google(_)
-            | Self::GeminiCodeAssist(_)
+            | Self::Antigravity(_)
             | Self::Ollama(_)
             | Self::ChatGpt(_) => None,
         }
@@ -408,7 +396,7 @@ impl ProviderClient {
             Self::Xai(_)
             | Self::OpenAi(_)
             | Self::Google(_)
-            | Self::GeminiCodeAssist(_)
+            | Self::Antigravity(_)
             | Self::Ollama(_)
             | Self::ChatGpt(_) => None,
         }
@@ -427,13 +415,6 @@ impl ProviderClient {
             // A switch the IDE pushed rebuilds even a token that has not
             // expired: the old bearer is still perfectly valid, it just
             // belongs to the account the person just left.
-            Self::GeminiCodeAssist(_) => {
-                reload_pending(ManagedProvider::Google)
-                    || crate::oauth_store::load_google_code_assist_oauth()
-                        .ok()
-                        .flatten()
-                        .is_some_and(|tokens| gemini_code_assist::token_expired(&tokens))
-            }
             Self::ChatGpt(_) => {
                 reload_pending(ManagedProvider::OpenAi)
                     || crate::oauth_store::load_openai_oauth()
@@ -448,6 +429,7 @@ impl ProviderClient {
             Self::Xai(_)
             | Self::OpenAi(_)
             | Self::Google(_)
+            | Self::Antigravity(_)
             | Self::Ollama(_) => false,
         }
     }
@@ -462,7 +444,7 @@ impl ProviderClient {
             | Self::OpenAi(client)
             | Self::Google(client)
             | Self::Ollama(client) => client.send_message(request).await,
-            Self::GeminiCodeAssist(client) => client.send_message(request).await,
+            Self::Antigravity(_) => Err(Antigravity::requires_native_turn()),
             Self::ChatGpt(client) => client.send_message(request).await,
         }
     }
@@ -499,10 +481,7 @@ impl ProviderClient {
                 .stream_message(request)
                 .await
                 .map(|stream| MessageStream::OpenAiCompat(Box::new(stream))),
-            Self::GeminiCodeAssist(client) => client
-                .stream_message(request)
-                .await
-                .map(|stream| MessageStream::GeminiCodeAssist(Box::new(stream))),
+            Self::Antigravity(_) => Err(Antigravity::requires_native_turn()),
             Self::ChatGpt(client) => client
                 .stream_message(request)
                 .await
@@ -519,7 +498,6 @@ pub enum MessageStream {
     // read through the box transparently via `Deref`.
     Anthropic(Box<anthropic::MessageStream>),
     OpenAiCompat(Box<openai_compat::MessageStream>),
-    GeminiCodeAssist(Box<gemini_code_assist::GeminiCodeAssistStream>),
     ChatGpt(Box<chatgpt_backend::ChatGptStream>),
 }
 
@@ -529,7 +507,6 @@ impl MessageStream {
         match self {
             Self::Anthropic(stream) => stream.request_id(),
             Self::OpenAiCompat(stream) => stream.request_id(),
-            Self::GeminiCodeAssist(stream) => stream.request_id(),
             Self::ChatGpt(_) => None,
         }
     }
@@ -542,7 +519,7 @@ impl MessageStream {
     pub fn rate_limit(&self) -> Option<core_types::RateLimitSnapshot> {
         match self {
             Self::Anthropic(stream) => stream.rate_limit(),
-            Self::OpenAiCompat(_) | Self::GeminiCodeAssist(_) | Self::ChatGpt(_) => None,
+            Self::OpenAiCompat(_) | Self::ChatGpt(_) => None,
         }
     }
 
@@ -550,7 +527,6 @@ impl MessageStream {
         match self {
             Self::Anthropic(stream) => stream.next_event().await,
             Self::OpenAiCompat(stream) => stream.next_event().await,
-            Self::GeminiCodeAssist(stream) => stream.next_event().await,
             Self::ChatGpt(stream) => stream.next_event().await,
         }
     }
@@ -568,8 +544,7 @@ impl MessageStream {
         }
     }
 
-    /// Install a mid-stream retry sink. The `ChatGpt`, `OpenAiCompat`, and
-    /// `GeminiCodeAssist` backends perform internal transparent pre-commit
+    /// Install a mid-stream retry sink. The `ChatGpt`, `OpenAiCompat`, backends perform internal transparent pre-commit
     /// restarts that the establish-time retry layer never sees, so without
     /// this the reconnect pause reads as a freeze. `Anthropic` deliberately
     /// stays silent (see its `restart` doc: transparent recovery must not
@@ -585,9 +560,6 @@ impl MessageStream {
             }
             Self::OpenAiCompat(stream) => {
                 Self::OpenAiCompat(Box::new(stream.with_retry_notice_callback(callback)))
-            }
-            Self::GeminiCodeAssist(stream) => {
-                Self::GeminiCodeAssist(Box::new(stream.with_retry_notice_callback(callback)))
             }
             Self::Anthropic(_) => self,
         }
@@ -1088,7 +1060,7 @@ mod tests {
     }
 
     #[test]
-    fn google_code_assist_oauth_takes_priority_over_custom_base_url() {
+    fn a_retired_code_assist_login_never_overrides_the_public_api() {
         let _lock = crate::test_env_lock();
         let temp_home = std::env::temp_dir().join(format!(
             "zo-google-oauth-priority-{}-{}",
@@ -1104,23 +1076,13 @@ mod tests {
         let _base = EnvVarGuard::set("GOOGLE_BASE_URL", Some("http://localhost:9999/v1"));
         let _key = EnvVarGuard::set("GOOGLE_API_KEY", None);
 
-        let expires_at = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("system clock")
-            .as_secs()
-            + 3600;
-        crate::oauth_store::save_google_code_assist_oauth(&core_types::OAuthTokenSet {
-            access_token: "access-token".to_string(),
-            refresh_token: None,
-            expires_at: Some(expires_at),
-            scopes: Vec::new(),
-        })
-        .expect("save google oauth token");
+        std::fs::create_dir_all(&temp_home).unwrap();
+        std::fs::write(temp_home.join("credentials.json"), r#"{"google_code_assist_oauth":{"accessToken":"obsolete","scopes":[]}}"#).unwrap();
 
         let client =
             super::ProviderClient::from_model_with_anthropic_auth("gemini-3-flash-preview", None)
                 .expect("google client");
-        assert!(matches!(client, super::ProviderClient::GeminiCodeAssist(_)));
+        assert!(matches!(client, super::ProviderClient::Google(_)));
 
         let _ = std::fs::remove_dir_all(&temp_home);
     }
@@ -1224,13 +1186,6 @@ mod tests {
             .unwrap()
             .as_secs()
             + 3600;
-        crate::oauth_store::save_google_code_assist_oauth(&core_types::OAuthTokenSet {
-            access_token: "google-oauth-token".to_string(),
-            refresh_token: None,
-            expires_at: Some(expires_at),
-            scopes: Vec::new(),
-        })
-        .unwrap();
         crate::oauth_store::save_openai_oauth(&core_types::OpenAiOAuthTokens {
             access_token: "openai-oauth-token".to_string(),
             refresh_token: None,
@@ -1260,9 +1215,8 @@ mod tests {
             super::ProviderClient::from_provider_kind_with_auth_route(
                 ProviderKind::Google,
                 super::AuthRoute::OAuth,
-            )
-            .unwrap(),
-            super::ProviderClient::GeminiCodeAssist(_)
+            ),
+            Err(crate::ApiError::MissingAuthRouteCredentials { provider: "Google", route: "oauth" })
         ));
         assert!(matches!(
             super::ProviderClient::from_provider_kind_with_auth_route(
@@ -1326,30 +1280,6 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .expect("system clock")
             .as_secs();
-
-        crate::oauth_store::save_google_code_assist_oauth(&core_types::OAuthTokenSet {
-            access_token: "fresh-google-token".to_string(),
-            refresh_token: Some("google-refresh".to_string()),
-            expires_at: Some(now + 3600),
-            scopes: Vec::new(),
-        })
-        .expect("save fresh google oauth");
-        let google = super::ProviderClient::GeminiCodeAssist(
-            crate::providers::gemini_code_assist::GeminiCodeAssistClient::new("fresh-google-token"),
-        );
-        assert!(
-            !google.oauth_rebuild_needed(),
-            "fresh Code Assist OAuth must not rebuild before every turn"
-        );
-
-        crate::oauth_store::save_google_code_assist_oauth(&core_types::OAuthTokenSet {
-            access_token: "expired-google-token".to_string(),
-            refresh_token: Some("google-refresh".to_string()),
-            expires_at: Some(now.saturating_sub(1)),
-            scopes: Vec::new(),
-        })
-        .expect("save expired google oauth");
-        assert!(google.oauth_rebuild_needed());
 
         crate::oauth_store::save_openai_oauth(&core_types::OpenAiOAuthTokens {
             access_token: "fresh-openai-token".to_string(),

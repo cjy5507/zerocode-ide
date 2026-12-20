@@ -143,7 +143,7 @@ fn the_three_logins_with_a_card_of_their_own_are_not_rows_as_well() {
     // window's Google login is the credential the Antigravity gauge reads.
     assert!(shipped("accounts.rs").contains("\"auth\", \"status\""));
     assert!(shipped("codex_accounts.rs").contains("cli_login::run_login("));
-    assert!(shipped("google_login.rs").contains("google_code_assist_oauth"));
+    assert!(shipped("antigravity_accounts.rs").contains("ProfileIsolation::NativeSlotSwap"));
 }
 
 #[test]

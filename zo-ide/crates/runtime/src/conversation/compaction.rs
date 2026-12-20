@@ -444,6 +444,27 @@ pub struct TurnSummary {
 }
 
 impl TurnSummary {
+    /// A complete reply from a host-managed turn with no local model/tool loop.
+    #[must_use]
+    pub fn host_reply(reply: ConversationMessage, usage: TokenUsage) -> Self {
+        Self {
+            iterations: usize::from(reply.usage.is_some()),
+            turn_output_tokens: reply.usage.map_or(0, |tokens| tokens.output_tokens),
+            assistant_messages: vec![reply],
+            tool_results: Vec::new(),
+            prompt_cache_events: Vec::new(),
+            usage,
+            auto_compaction: None,
+            microcompact: None,
+            deep_verification: None,
+            verification_issues: Vec::new(),
+            deep_verifier_parse: None,
+            deep_verifier_model: None,
+            budget_exhausted: None,
+            unanswered_attempts: None,
+        }
+    }
+
     /// Successful progress-class tool results in this turn (see
     /// `count_progress_tool_results`). Consumed by the auto-continue gate.
     #[must_use]

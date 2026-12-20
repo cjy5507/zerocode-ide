@@ -212,24 +212,14 @@ fn summarize(raw: &str, expected_run: Option<&str>, stop: Option<StopReason>) ->
         notice.push_str("\nThe session token counter saturated; the full charge is recorded in the graph report.");
         Some(BudgetExhausted::OutputTokens)
     } else { None };
-    let summary = TurnSummary {
-        assistant_messages: vec![ConversationMessage::assistant(vec![ContentBlock::Text { text: notice.clone() }])],
-        tool_results: Vec::new(),
-        prompt_cache_events: Vec::new(),
-        iterations: 0,
-        // There was no parent model request. Child spend is charged by the
-        // explicit turn delta rather than attributed to the parent's model.
-        usage: TokenUsage::default(),
-        turn_output_tokens: output_tokens,
-        auto_compaction: None,
-        microcompact: None,
-        deep_verification: None,
-        verification_issues: if report.status == GraphStatus::Completed && stop.is_none() { Vec::new() } else { vec![notice.clone()] },
-        deep_verifier_parse: None,
-        deep_verifier_model: None,
-        budget_exhausted,
-        unanswered_attempts: None,
-    };
+    // Only child spend is charged for a registered graph.
+    let reply = ConversationMessage::assistant(vec![ContentBlock::Text { text: notice.clone() }]);
+    let mut summary = TurnSummary::host_reply(reply, TokenUsage::default());
+    summary.turn_output_tokens = output_tokens;
+    summary.budget_exhausted = budget_exhausted;
+    if report.status != GraphStatus::Completed || stop.is_some() {
+        summary.verification_issues.push(notice.clone());
+    }
     Ok((ScheduledResult { summary, status: status.to_string() }, notice))
 }
 

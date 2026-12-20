@@ -5,7 +5,7 @@
 
 ## 무엇을 하는가
 - **프로바이더**: Anthropic(OAuth·API 키), OpenAI ChatGPT 백엔드(Codex 계정 — WebSocket·SSE, `previous_response_id` 이어 보내기),
-  Google(Gemini Code Assist·Antigravity 레지스트리), OpenAI 호환 게이트웨이.
+  Google(공식 Antigravity CLI 또는 Gemini API), OpenAI 호환 게이트웨이.
 - **계정**: 창이 고른 계정을 `CLAUDE_CONFIG_DIR`/`CODEX_HOME`으로 받고, 전환은 채널 `auth.reload`로 값이 온다. `~/.codex`를 몰래 쓰지 않는다.
 - **모델 카탈로그**: shipped 표 + 발견 계층(codex 캐시·Anthropic `/v1/models`·Google·Antigravity) → 가족 별칭(`fable`·`opus`·`sol`·`gemini-flash`…).
   모델의 사실(effort 목록·fast 티어·capabilities·가족·이름)은 카탈로그 행의 필드이고 코드는 id 문법과 프로바이더 기본값만 안다 — 새 세대
@@ -199,9 +199,11 @@ cargo test -p zo-ide --test tui_bytes       # TUI 바이트 골든 — COLORTERM
 cargo test -p zo-ide --test e2e_hermetic -- --test-threads=1
 cargo build --release -p zo-ide && cp target/release/zo ~/.local/bin/zo.new && mv -f ~/.local/bin/zo.new ~/.local/bin/zo
 ```
-Google 로그인(`/login google`·토큰 갱신)의 내장 OAuth 클라이언트 비밀값은 저장소에 없다 — 발행 레인이 빌드할 때
-`ZEROCODE_GOOGLE_OAUTH_CLIENT_SECRET`으로 넣는다. 직접 지은 `zo`는 내장 클라이언트가 없다고 말하고 요청을 보내지 않으니,
-`ZO_GEMINI_CODE_ASSIST_OAUTH_CLIENT_ID`(비밀값이 있는 클라이언트면 `_SECRET`도)를 주거나 발행된 빌드를 쓴다.
+Antigravity는 ZeroCode 설정에서 선택한 계정으로 공식 `agy`를 실행한다. 모델 목록은
+`agy models`로 확인한다. 계정을 바꾸면 다음 요청부터 새 대화가 열린다. 이전 zo 로그인은 사용하지 않는다.
+Antigravity가 대화와 도구 실행을 담당하며 외부 모델 호출, 이미지 입력, 도구 제한 목록이 필요한 경우에는
+Gemini API 키와 모델 카탈로그의 `api-key` 경로를 사용한다.
+
 실행 중인 `zo`를 제자리에서 덮어쓰지 않는다(코드 서명 무효화). 헤르메틱 시험은 `ZO_CLAUDE_HOME`/`ZO_CODEX_HOME`을 빈 값으로 핀한다.
 
 ## 규율

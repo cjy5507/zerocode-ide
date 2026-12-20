@@ -976,6 +976,19 @@ where
         estimate_session_tokens(&self.session)
     }
 
+    /// Account for an assistant turn completed by a native agent. Its own
+    /// tool loop is opaque and must never be replayed as local tool calls.
+    pub fn record_native_reply(
+        &mut self, message: crate::ConversationMessage,
+    ) -> Result<(), core_types::session::SessionError> {
+        let usage = message.usage;
+        self.session.push_message(message)?;
+        if let Some(usage) = usage {
+            self.usage_tracker.record(usage);
+        }
+        Ok(())
+    }
+
     #[must_use]
     pub fn usage(&self) -> &UsageTracker {
         &self.usage_tracker

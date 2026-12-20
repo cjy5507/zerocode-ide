@@ -453,119 +453,6 @@ pub fn delete_openai_compat_api_key(env_key: &str) -> io::Result<bool> {
     Ok(removed)
 }
 
-const GOOGLE_CODE_ASSIST_OAUTH_KEY: &str = "google_code_assist_oauth";
-
-/// Load saved Gemini Code Assist OAuth tokens, if `/login google` has run.
-pub fn load_google_code_assist_oauth() -> io::Result<Option<OAuthTokenSet>> {
-    load_token_set(GOOGLE_CODE_ASSIST_OAUTH_KEY)
-}
-
-/// Persist Gemini Code Assist OAuth tokens.
-pub fn save_google_code_assist_oauth(tokens: &OAuthTokenSet) -> io::Result<()> {
-    save_token_set(GOOGLE_CODE_ASSIST_OAUTH_KEY, tokens)
-}
-
-/// Remove saved Gemini Code Assist OAuth tokens — and the project resolved
-/// for them, which belongs to that login.
-pub fn clear_google_code_assist_oauth() -> io::Result<()> {
-    clear_token_key(GOOGLE_CODE_ASSIST_PROJECT_KEY)?;
-    clear_token_key(GOOGLE_CODE_ASSIST_OAUTH_KEY)
-}
-
-const GOOGLE_CODE_ASSIST_PROJECT_KEY: &str = "google_code_assist_project";
-
-/// Hex digits of the refresh token's SHA-256 that name a Google grant in the
-/// project record — enough to tell one login from another, never the token.
-const GRANT_FINGERPRINT_LEN: usize = 16;
-
-/// A fingerprint of the Google grant a Code Assist project was resolved for.
-/// Google refresh tokens do not rotate on refresh, so this names the login
-/// across processes without storing anything a reader could use.
-#[must_use]
-pub fn grant_fingerprint(refresh_token: &str) -> String {
-    let digest = format!("{:x}", Sha256::digest(refresh_token.as_bytes()));
-    digest[..GRANT_FINGERPRINT_LEN].to_string()
-}
-
-/// What the store remembers about a grant's Code Assist project.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RememberedProject {
-    /// Nothing for THIS grant — another login's record does not count.
-    NotRemembered,
-    /// The resolution, which may itself be "no project" (free tier).
-    Remembered(Option<String>),
-}
-
-/// The Code Assist project `loadCodeAssist` / `onboardUser` resolved for the
-/// grant `grant` while the configuration named the project `configured`
-/// (`GOOGLE_CLOUD_PROJECT` / `GOOGLE_CLOUD_PROJECT_ID`, or none), remembered
-/// across processes.
-///
-/// The answer depends on both: the configured project is sent to
-/// `loadCodeAssist` and is the answer when the backend names none, so a record
-/// made under another configuration — or before the record said which, as
-/// records written before 2026-09-11 do not — is not this configuration's.
-///
-/// Why a record on disk: the resolution is one or two round-trips to the Code
-/// Assist backend and it was paid before the FIRST request of every zo
-/// process — measured 2026-09-10 as the difference between a session's first
-/// and second request to Gemini (first byte 6.07 s vs 1.83 s).
-pub fn load_google_code_assist_project(
-    grant: &str,
-    configured: Option<&str>,
-) -> io::Result<RememberedProject> {
-    let root = read_credentials_root(&credentials_path()?)?;
-    let Some(record) = root.get(GOOGLE_CODE_ASSIST_PROJECT_KEY) else {
-        return Ok(RememberedProject::NotRemembered);
-    };
-    if record.get("grant").and_then(Value::as_str) != Some(grant) {
-        return Ok(RememberedProject::NotRemembered);
-    }
-    let recorded_configuration = match record.get(CONFIGURED_PROJECT_FIELD) {
-        Some(Value::Null) => None,
-        Some(Value::String(project)) => Some(project.as_str()),
-        _ => return Ok(RememberedProject::NotRemembered),
-    };
-    if recorded_configuration != configured {
-        return Ok(RememberedProject::NotRemembered);
-    }
-    Ok(RememberedProject::Remembered(
-        record
-            .get("project")
-            .and_then(Value::as_str)
-            .filter(|project| !project.is_empty())
-            .map(str::to_string),
-    ))
-}
-
-/// The project record's field naming the configured project it was resolved under.
-const CONFIGURED_PROJECT_FIELD: &str = "configured_project";
-
-/// Remember the project resolved for `grant` under the configured project
-/// `configured`, replacing any other record.
-pub fn save_google_code_assist_project(
-    grant: &str,
-    configured: Option<&str>,
-    project: Option<&str>,
-) -> io::Result<()> {
-    update_credentials_root(&credentials_path()?, |root| {
-        root.insert(
-            GOOGLE_CODE_ASSIST_PROJECT_KEY.to_owned(),
-            serde_json::json!({
-                "grant": grant,
-                CONFIGURED_PROJECT_FIELD: configured,
-                "project": project,
-            }),
-        );
-        Ok(())
-    })
-}
-
-/// Forget the remembered project — the backend rejected it, or the login is gone.
-pub fn clear_google_code_assist_project() -> io::Result<()> {
-    clear_token_key(GOOGLE_CODE_ASSIST_PROJECT_KEY)
-}
-
 /// A saved-OAuth provider whose presence `doctor` reports without reading token
 /// values. Each maps to the top-level credentials key written by its login.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -574,8 +461,7 @@ pub enum SavedOAuthProvider {
     Anthropic,
     /// ChatGPT / OpenAI OAuth (`openai_oauth`).
     OpenAi,
-    /// Gemini Code Assist OAuth (`google_code_assist_oauth`).
-    GoogleCodeAssist,
+
 }
 
 impl SavedOAuthProvider {
@@ -583,7 +469,6 @@ impl SavedOAuthProvider {
         match self {
             Self::Anthropic => OAUTH_KEY,
             Self::OpenAi => OPENAI_OAUTH_KEY,
-            Self::GoogleCodeAssist => GOOGLE_CODE_ASSIST_OAUTH_KEY,
         }
     }
 }
@@ -845,8 +730,15 @@ fn read_lower_roots(file_name: &std::ffi::OsStr) -> io::Result<Map<String, Value
         let candidate = root.join(file_name);
         acc = apply_root(acc, &read_one_credentials_root(&candidate)?);
     }
+    // Retired grants stay in the file the user saved them in. Updating
+    // another provider must not copy a lower login into a new config home.
+    for key in RETIRED_GOOGLE_ENTRIES {
+        acc.remove(key);
+    }
     Ok(acc)
 }
+
+const RETIRED_GOOGLE_ENTRIES: [&str; 2] = ["google_code_assist_oauth", "google_code_assist_project"];
 
 /// Layer `overlay` onto `base`, producing the effective view. Non-collection
 /// keys replace atomically (fields are never combined); collection-map keys
@@ -1188,7 +1080,7 @@ fn base64url_encode(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        GOOGLE_CODE_ASSIST_PROJECT_KEY, GRANT_FINGERPRINT_LEN, OAUTH_KEY, RememberedProject, SavedOAuthProvider, clear_google_code_assist_oauth, clear_oauth_credentials, clear_openai_oauth, codex_auth, credentials_path, grant_fingerprint, load_google_code_assist_oauth, load_google_code_assist_project, load_oauth_credentials, load_openai_compat_api_key, load_openai_oauth, read_one_credentials_root, save_google_code_assist_oauth, save_google_code_assist_project, save_oauth_credentials, save_openai_compat_api_key, save_openai_oauth, saved_oauth_liveness_effective, update_credentials_root,
+        OAUTH_KEY, SavedOAuthProvider, clear_oauth_credentials, clear_openai_oauth, codex_auth, credentials_path, load_oauth_credentials, load_openai_compat_api_key, load_openai_oauth, read_one_credentials_root, save_oauth_credentials, save_openai_compat_api_key, save_openai_oauth, saved_oauth_liveness_effective, update_credentials_root,
     };
     #[cfg(unix)]
     use super::{CredentialFileLock, write_credentials_root};
@@ -1277,79 +1169,6 @@ mod tests {
             Some(std::ffi::OsStr::new(".zo"))
         );
         let _ = fs::remove_file(path);
-    }
-
-    #[test]
-    fn a_code_assist_project_is_remembered_for_its_grant_only() {
-        let _env_lock = crate::test_env_lock();
-        let config_home = unique_config_home();
-        std::env::set_var("ZO_CONFIG_HOME", &config_home);
-        let grant = grant_fingerprint("refresh-token-a");
-        assert_eq!(grant.len(), GRANT_FINGERPRINT_LEN);
-        assert_eq!(
-            load_google_code_assist_project(&grant, None).unwrap(),
-            RememberedProject::NotRemembered
-        );
-        save_google_code_assist_project(&grant, None, Some("projects/abc")).unwrap();
-        assert_eq!(
-            load_google_code_assist_project(&grant, None).unwrap(),
-            RememberedProject::Remembered(Some("projects/abc".to_string()))
-        );
-        // Another login's record is not this login's project.
-        assert_eq!(
-            load_google_code_assist_project(&grant_fingerprint("refresh-token-b"), None).unwrap(),
-            RememberedProject::NotRemembered
-        );
-        // A free-tier resolution ("no project") is remembered as such, not as "unknown".
-        save_google_code_assist_project(&grant, None, None).unwrap();
-        assert_eq!(
-            load_google_code_assist_project(&grant, None).unwrap(),
-            RememberedProject::Remembered(None)
-        );
-        // A resolution under one configured project answers that configuration
-        // only — never an unconfigured process, nor another configured project.
-        save_google_code_assist_project(&grant, Some("proj-env"), Some("proj-env")).unwrap();
-        assert_eq!(
-            load_google_code_assist_project(&grant, Some("proj-env")).unwrap(),
-            RememberedProject::Remembered(Some("proj-env".to_string()))
-        );
-        for other in [None, Some("proj-other")] {
-            assert_eq!(
-                load_google_code_assist_project(&grant, other).unwrap(),
-                RememberedProject::NotRemembered,
-                "{other:?}"
-            );
-        }
-        // A record that does not say which configuration it was made under
-        // (written before it did) is nobody's.
-        update_credentials_root(&credentials_path().unwrap(), |root| {
-            root.insert(
-                GOOGLE_CODE_ASSIST_PROJECT_KEY.to_owned(),
-                serde_json::json!({ "grant": grant, "project": "projects/old" }),
-            );
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(
-            load_google_code_assist_project(&grant, None).unwrap(),
-            RememberedProject::NotRemembered
-        );
-        save_google_code_assist_project(&grant, None, None).unwrap();
-        // Logging the Google account out forgets the project with it.
-        save_google_code_assist_oauth(&OAuthTokenSet {
-            access_token: "a".into(),
-            refresh_token: Some("refresh-token-a".into()),
-            expires_at: None,
-            scopes: Vec::new(),
-        })
-        .unwrap();
-        clear_google_code_assist_oauth().unwrap();
-        assert_eq!(
-            load_google_code_assist_project(&grant, None).unwrap(),
-            RememberedProject::NotRemembered
-        );
-        std::env::remove_var("ZO_CONFIG_HOME");
-        let _ = fs::remove_dir_all(config_home);
     }
 
     #[test]
@@ -1974,6 +1793,7 @@ mod tests {
             r#"{
   "oauth": {"accessToken":"low-anthropic","refreshToken":"low-anthropic-rt","expiresAt":111,"scopes":["user:inference"]},
   "openai_oauth": {"accessToken":"low-openai","refreshToken":"low-openai-rt","expiresAt":222,"scopes":["openid"]},
+  "google_code_assist_project": {"project":"test-project"},
   "google_code_assist_oauth": {"accessToken":"low-google","refreshToken":"low-google-rt","expiresAt":333,"scopes":["cloud"]}
 }
 "#,
@@ -1983,17 +1803,14 @@ mod tests {
         // The merged effective view exposes every lower-root credential.
         assert!(load_oauth_credentials().expect("load anthropic").is_some());
         assert!(load_openai_oauth().expect("load openai").is_some());
-        assert!(load_google_code_assist_oauth().expect("load google").is_some());
 
         // Primary-only logout.
         clear_oauth_credentials().expect("clear anthropic");
         clear_openai_oauth().expect("clear openai");
-        clear_google_code_assist_oauth().expect("clear google");
 
         // A fresh read re-merges the untouched lower root; the deletions stick.
         assert!(load_oauth_credentials().expect("reload anthropic").is_none());
         assert!(load_openai_oauth().expect("reload openai").is_none());
-        assert!(load_google_code_assist_oauth().expect("reload google").is_none());
 
         // The primary file records `null` tombstones (not absence), which is
         // what suppresses the still-present lower-root copies.
@@ -2001,7 +1818,12 @@ mod tests {
             &fs::read_to_string(primary.join("credentials.json")).expect("primary credentials"),
         )
         .expect("primary json");
-        for key in ["oauth", "openai_oauth", "google_code_assist_oauth"] {
+        let lower_json: Value = serde_json::from_slice(&fs::read(lower.join("credentials.json")).unwrap()).unwrap();
+        for key in super::RETIRED_GOOGLE_ENTRIES {
+            assert!(primary_json.get(key).is_none(), "retired login migrated: {key}");
+            assert!(lower_json.get(key).is_some(), "original entry removed: {key}");
+        }
+        for key in ["oauth", "openai_oauth"] {
             assert_eq!(primary_json.get(key), Some(&Value::Null), "{key} tombstone");
         }
 

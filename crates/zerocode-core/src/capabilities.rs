@@ -800,6 +800,31 @@ pub struct SignInLog {
     pub signed_out: &'static [&'static str],
 }
 
+impl SignInLog {
+    /// The newest explicit sign-in/out observation, without opening any credential.
+    pub fn last_sign_in(&self, home: &std::path::Path) -> std::io::Result<Option<bool>> {
+        use std::io::Read;
+        let mut head = Vec::new();
+        std::fs::File::open(home.join(self.path))?
+            .take(u64::try_from(self.head_bytes).unwrap_or(u64::MAX))
+            .read_to_end(&mut head)?;
+        let says = |line: &str, words: &[&str]| words.iter().any(|word| line.contains(word));
+        let last = String::from_utf8_lossy(&head)
+            .lines()
+            .rev()
+            .find_map(|line| {
+                if says(line, self.signed_in) {
+                    Some(true)
+                } else if says(line, self.signed_out) {
+                    Some(false)
+                } else {
+                    None
+                }
+            });
+        Ok(last)
+    }
+}
+
 /// Whether the window can read this agent's login before a launch: the
 /// accounts it materialises and switches for it, and the witnesses its
 /// readiness probe may ask.

@@ -17,13 +17,13 @@ use serde_json::{json, Value};
 use super::ProviderRuntimeClient;
 use crate::misc_tools::agent_tools::SubagentToolExecutor;
 
-/// The four request shapes zo speaks.
+/// The model request routes supporting the zo tool loop.
 #[derive(Debug, Clone, Copy)]
 enum Wire {
     Anthropic,
     ChatCompletions,
     Responses,
-    GeminiCodeAssist,
+    GeminiApi,
 }
 
 impl Wire {
@@ -33,7 +33,7 @@ impl Wire {
         let family = match self {
             Self::Anthropic => api::ProviderKind::Anthropic,
             Self::ChatCompletions | Self::Responses => api::ProviderKind::OpenAi,
-            Self::GeminiCodeAssist => api::ProviderKind::Google,
+            Self::GeminiApi => api::ProviderKind::Google,
         };
         api::builtin_provider_catalog()
             .iter()
@@ -43,8 +43,7 @@ impl Wire {
     }
 
     /// The provider's real client, on the fake server at `base_url`, with a
-    /// synthetic credential. Gemini Code Assist reads its endpoint from the
-    /// environment (`CODE_ASSIST_ENDPOINT`), set by the caller.
+    /// synthetic credential.
     fn client(self, base_url: &str) -> api::ProviderClient {
         match self {
             Self::Anthropic => api::ProviderClient::Anthropic(
@@ -58,9 +57,10 @@ impl Wire {
             Self::Responses => api::ProviderClient::ChatGpt(
                 api::ChatGptBackendClient::new(SYNTHETIC_KEY, None).with_base_url(base_url),
             ),
-            Self::GeminiCodeAssist => {
-                api::ProviderClient::GeminiCodeAssist(api::GeminiCodeAssistClient::new(SYNTHETIC_KEY))
-            }
+            Self::GeminiApi => api::ProviderClient::Google(
+                api::OpenAiCompatClient::new(SYNTHETIC_KEY, api::OpenAiCompatConfig::google())
+                    .with_base_url(base_url),
+            ),
         }
     }
 
@@ -68,9 +68,8 @@ impl Wire {
     fn reply(self, turn: &Turn, at: usize) -> String {
         match self {
             Self::Anthropic => anthropic_reply(turn, at, self.model()),
-            Self::ChatCompletions => chat_completions_reply(turn, at, self.model()),
+            Self::ChatCompletions | Self::GeminiApi => chat_completions_reply(turn, at, self.model()),
             Self::Responses => responses_reply(turn, at, self.model()),
-            Self::GeminiCodeAssist => gemini_reply(turn),
         }
     }
 }
@@ -238,20 +237,6 @@ fn responses_reply(turn: &Turn, at: usize, model: &str) -> String {
     ])
 }
 
-fn gemini_reply(turn: &Turn) -> String {
-    let part = match turn {
-        Turn::Call { name, input } => json!({ "functionCall": { "name": name, "args": input } }),
-        Turn::Say(text) => json!({ "text": text }),
-    };
-    data_frames(&[json!({ "response": {
-        "candidates": [{ "content": { "role": "model", "parts": [part] }, "finishReason": "STOP" }],
-        "usageMetadata": { "promptTokenCount": 1, "candidatesTokenCount": 1, "totalTokenCount": 2 }
-    }})])
-}
-
-/// Gemini Code Assist's account setup answer: a project already chosen.
-const CODE_ASSIST_SETUP: &str = r#"{"currentTier":{"id":"standard-tier"},"cloudaicompanionProject":"wire-names-fixture"}"#;
-
 /// A provider on a local port that answers its N-th model request with the
 /// task's N-th turn (the last one again past the end) and keeps every model
 /// request's body. Each connection is served on a thread of its own.
@@ -268,12 +253,10 @@ fn fake_provider(wire: Wire, script: Vec<Turn>) -> (String, Arc<Mutex<Vec<String
             };
             let (seen, script) = (Arc::clone(&seen), Arc::clone(&script));
             std::thread::spawn(move || {
-                let Some((head, body)) = read_request(&mut connection) else {
+                let Some((_, body)) = read_request(&mut connection) else {
                     return;
                 };
-                let (content_type, answer) = if head.contains(":loadcodeassist") {
-                    ("application/json", CODE_ASSIST_SETUP.to_string())
-                } else {
+                let (content_type, answer) = {
                     let mut seen = seen.lock().expect("bodies");
                     let at = seen.len();
                     seen.push(body);
@@ -322,9 +305,6 @@ fn finish_the_task(wire: Wire, names: Names) {
     std::fs::write(&fixture, "bug\n").expect("the fixture");
     let fixture_text = fixture.display().to_string();
     let (base_url, bodies) = fake_provider(wire, task(&fixture_text, names));
-    // Gemini Code Assist finds its endpoint in the environment; the guard
-    // holds the crate's environment lock for the whole task either way.
-    let _environment = crate::tests::EnvGuard::set("CODE_ASSIST_ENDPOINT", &base_url);
     // The real streaming client also observes process-wide Retry-After.
     let _quota = crate::tests::isolated_quota();
     let driver = tokio::runtime::Builder::new_multi_thread()
@@ -415,8 +395,8 @@ fn responses_finishes_a_task_under_the_general_and_the_handlers_names() {
 }
 
 #[test]
-fn gemini_code_assist_finishes_a_task_under_the_general_and_the_handlers_names() {
+fn gemini_api_finishes_a_task_under_the_general_and_the_handlers_names() {
     for names in [Names::General, Names::Handlers] {
-        finish_the_task(Wire::GeminiCodeAssist, names);
+        finish_the_task(Wire::GeminiApi, names);
     }
 }

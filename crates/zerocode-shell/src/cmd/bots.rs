@@ -1011,16 +1011,17 @@ pub(crate) fn collect_zo_oauth_entries(reader: impl Read) -> Vec<BotSharedOAuthE
         .collect()
 }
 
-fn collect_oauth_connections(google_account_email: String) -> Vec<BotSharedOAuthEntry> {
-    let path = google_login::credentials_path();
-    let now = epoch_ms_now();
-    let standing = google_login::standing(path.as_deref(), Some(google_account_email), now);
+fn collect_oauth_connections(config_root: &Path) -> Vec<BotSharedOAuthEntry> {
+    let path =
+        crate::api_routers::zo_settings_path().map(|path| path.with_file_name("credentials.json"));
+    let store = antigravity_accounts::read_store(config_root);
+    let active = store.active();
     let mut connections = vec![BotSharedOAuthEntry {
         id: "google".to_string(),
         label: "Google".to_string(),
         source: "google".to_string(),
-        signed_in: standing.signed_in,
-        account_hint: standing.email,
+        signed_in: active.is_some(),
+        account_hint: active.map(zerocode_core::antigravity_account::AntigravityAccount::label),
         runnable_in_bots: true,
     }];
     if let Some(file) = path.and_then(|path| std::fs::File::open(path).ok()) {
@@ -1187,7 +1188,7 @@ fn collect_shared_context(state: &AppState, registry: &BotRegistry) -> BotsShare
         saved_api_connections: saved_connections_root()
             .map(|root| collect_saved_api_connections(&root, &EnvOnlyRouterKeys))
             .unwrap_or_default(),
-        oauth_connections: collect_oauth_connections(settings.google_account_email),
+        oauth_connections: collect_oauth_connections(state.config_root()),
         lineup,
         endpoint_key_present: endpoint_key_presence(
             registry,
@@ -2765,7 +2766,7 @@ pub(crate) fn is_forbidden_secret_file(path: &Path) -> bool {
 
 /// Maximum bytes retained per agy stdout line, `live_text`, or `raw_fallback`.
 /// Chosen, not measured: prevents malformed or runaway stream-json output from exhausting memory.
-const AGY_STREAM_CAP_BYTES: usize = 512 * 1024;
+use zerocode_core::agy_wire::AGY_STREAM_CAP_BYTES;
 // chosen, not measured: frequent enough to clear idle wire sessions promptly after TTL without waking CPU unnecessarily
 const WARM_POOL_REAP_INTERVAL: Duration = Duration::from_secs(15);
 
@@ -2870,27 +2871,13 @@ impl AgyStreamAccumulator {
             }
             "result" => {
                 let body = wire_runtime::agy_event_body(&value, "result");
-                self.status = body
-                    .get("status")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_ascii_lowercase());
-                self.finished_reason = body
-                    .get("finished_reason")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string);
-                if let Some(resp) = body.get("response").and_then(|v| v.as_str())
-                    && !resp.trim().is_empty()
-                {
-                    self.final_response = Some(resp.to_string());
-                }
-                if let Some(usage) = body.get("usage") {
-                    self.input_tokens = usage.get("input_tokens").and_then(|v| v.as_u64());
-                    self.output_tokens = usage.get("output_tokens").and_then(|v| v.as_u64());
-                    self.cached_tokens = usage
-                        .get("cache_read_tokens")
-                        .or_else(|| usage.get("cached_tokens"))
-                        .and_then(|v| v.as_u64());
-                }
+                let result = zerocode_core::agy_wire::TurnResult::read(body);
+                self.status = result.status.map(str::to_ascii_lowercase);
+                self.finished_reason = result.finished_reason.map(str::to_string);
+                self.final_response = result.response.map(str::to_string);
+                self.input_tokens = result.input_tokens;
+                self.output_tokens = result.output_tokens;
+                self.cached_tokens = result.cached_tokens;
             }
             _ => {}
         }

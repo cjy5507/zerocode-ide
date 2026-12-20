@@ -24,6 +24,10 @@ const GO_KEYRING_HEX_PREFIX: &str = "go-keyring-encoded:";
 const WEEKLY_WINDOW_MINUTES: u32 = 10_080;
 const SESSION_WINDOW_MINUTES: u32 = 300;
 
+/// Written by the window's opt-in native usage reader.
+pub const USAGE_FILE: &str = "antigravity-usage.json";
+pub const ACCOUNT_STORE_FILE: &str = "antigravity-accounts.json";
+
 /// One saved Antigravity (`agy`) profile record (secrets live in `VerifiedSecretStore`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AntigravityAccount {
@@ -95,6 +99,17 @@ pub struct AntigravityAccountStore {
     pub selection: AntigravitySelection,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verified_login: Option<VerifiedAntigravityLogin>,
+}
+
+impl AntigravityAccountStore {
+    /// Metadata only. The active login itself belongs to the native CLI.
+    #[must_use]
+    pub fn active(&self) -> Option<&AntigravityAccount> {
+        self.selection
+            .selected_account_id
+            .as_deref()
+            .and_then(|id| self.accounts.iter().find(|account| account.id == id))
+    }
 }
 
 /// Attribute-only snapshot of `agy`'s macOS Keychain item (no `-w` secret read).

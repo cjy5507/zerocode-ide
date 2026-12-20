@@ -242,6 +242,9 @@ class LaneCase(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self._tmp, ignore_errors=True)
 
+    def lane_log(self, sha=SHA_A):
+        return (self.lane.home / "out" / f"lane-{sha[:8]}.log").read_text()
+
     def phases(self, st):
         return [p["name"] for p in st["phases"]]
 
@@ -698,9 +701,10 @@ class Syntax(LaneCase):
         # plugins.updater (U-B's section): the local install build turns the key
         # off through --config, the updater phase is the one that needs it.
         self.assertIn('"createUpdaterArtifacts":false', lane)
-        # build-app's tauri run is build_app_release, which run_build calls with the Google client's secret.
-        self.assertIn("--no-sign", lane.split("build_app_release() {")[1].split("\n}\n")[0])
-        self.assertIn('"$BUILD_APP_CONFIG"', lane.split("build_app_release() {")[1].split("\n}\n")[0])
+        # build-app's tauri run is build_app_release.
+        local_build = lane.split("build_app_release() (")[1].split("\n)\n")[0]
+        self.assertIn("--no-sign", local_build)
+        self.assertIn('"$BUILD_APP_CONFIG"', local_build)
         self.assertIn('build_app_release "$target"', lane.split("run_build() {")[1].split("swap_app()")[0])
         just = (REPO / "justfile").read_text()
         self.assertIn('"createUpdaterArtifacts":false', just.split("package-macos:")[1].split("package-windows:")[0])
@@ -1964,9 +1968,6 @@ class Resume(LaneCase):
     def gate_log(self, lane, sha=SHA_A):
         return self.lane.home / "out" / f"gate-{lane}-{sha[:8]}.log"
 
-    def lane_log(self, sha=SHA_A):
-        return (self.lane.home / "out" / f"lane-{sha[:8]}.log").read_text()
-
     def gates_run(self, since):
         """The gates the runs after the stub log's first SINCE lines started."""
         return [l.split(" gate ")[1].split()[0] for l in self.lane.stub_lines()[since:]
@@ -2070,9 +2071,6 @@ class BuildResume(LaneCase):
     def builds(self, since):
         return sorted(e.split()[0] for e in self.events(since) if re.match(r"build-(app|zo|win) target=", e))
 
-    def lane_log(self):
-        return (self.lane.home / "out" / f"lane-{SHA_A[:8]}.log").read_text()
-
     def red_in_bundle_updater(self, **stubs):
         """v1.1.185's first run: every build green, then bundle-updater red."""
         self.lane.enqueue(SHA_A)
@@ -2133,12 +2131,12 @@ class BuildResume(LaneCase):
         self.assertEqual(self.builds(mark), ["build-app", "build-win", "build-zo"])
         self.assertIn("is not kept (the app is signed by another identity now)", self.lane_log())
 
-    def test_builds_without_the_secret_of_now_are_built_again(self):
-        mark = self.red_in_bundle_updater(OAUTH_SECRET="fixture-secret-1")
-        self.again(OAUTH_SECRET="fixture-secret-2")
-        self.assertEqual(self.builds(mark), ["build-app", "build-win", "build-zo"])
-        self.assertIn("carries no built-in Google sign-in client", self.lane_log())
-        self.assertNotIn("fixture-secret", self.lane_log())
+    def test_the_retired_login_secret_cannot_change_a_build(self):
+        mark = self.red_in_bundle_updater()
+        self.lane.extra_env["ZEROCODE_GOOGLE_OAUTH_CLIENT_SECRET"] = "unused-fixture"
+        self.again()
+        self.assertEqual(self.builds(mark), [])
+        self.assertNotIn("unused-fixture", self.lane_log())
 
     def test_another_shas_builds_in_between_build_the_sha_again(self):
         self.red_in_bundle_updater()
@@ -2178,43 +2176,31 @@ class BuildResume(LaneCase):
         self.assertEqual(self.builds(mark), ["build-app", "build-win", "build-zo"])
         self.assertIn("build-app: the build an earlier run", self.lane_log())
 
-    def test_an_empty_secret_keeps_nothing_and_the_builds_are_red_as_new_ones_are(self):
-        # An empty value is a pattern every line matches (grep -f): it is judged usable first, as a new build judges it.
-        self.red_in_bundle_updater()
-        self.lane.enqueue(SHA_A)
-        r = self.lane.run(PLUGIN_PUBKEY=self.pub, OAUTH_SECRET="empty")
-        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        for name in ("build-app", "build-zo"):
-            ph = self.lane.phase(name)
-            self.assertEqual(ph["rc"], 1, ph)
-            self.assertNotIn("skipped", ph)
-        self.assertIn("is missing, empty or unreadable", self.lane_log())
-
     def test_an_installer_is_kept_only_beside_the_app_and_zo_of_its_own_run(self):
-        # Run 1 builds all three and goes red in bundle-updater. Run 2, under another secret, builds app and zo
+        # Run 1 builds all three and goes red in bundle-updater. Run 2, under a different signing identity, builds app and zo
         # again and its installer goes red before it is copied, so run 1's installer still lies under out/.
         # Run 3 keeps run 2's app and zo, and builds the installer again rather than ship run 1's.
-        self.red_in_bundle_updater(OAUTH_SECRET="fixture-secret-1")
+        self.red_in_bundle_updater(SIGNER="fixture-identity-1")
         self.lane.extra_env["WIN_BLOCKS_PUBLISH"] = "1"
         self.lane.enqueue(SHA_A)
-        r = self.lane.run(PLUGIN_PUBKEY=self.pub, OAUTH_SECRET="fixture-secret-2", BUILD_WIN_RC=1)
+        r = self.lane.run(PLUGIN_PUBKEY=self.pub, SIGNER="fixture-identity-2", BUILD_WIN_RC=1)
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("build-win", self.lane.status()["reason"])
         mark = len(self.lane.stub_lines())
-        self.again(OAUTH_SECRET="fixture-secret-2")
+        self.again(SIGNER="fixture-identity-2")
         self.assertEqual(self.builds(mark), ["build-win"])
 
     def test_a_cross_zo_that_failed_leaves_no_file_to_keep_or_publish(self):
         # An earlier build's zo for a triple is never taken for this run's: the sha's next run builds zo again.
         self.lane.extra_env["RELEASE_LEGACY_MANIFEST"] = "1"
         linux = self.lane.target("zo-release") / "x86_64-unknown-linux-gnu" / "release" / "zo"
-        self.red_in_bundle_updater(OAUTH_SECRET="fixture-secret-1")
+        self.red_in_bundle_updater(SIGNER="fixture-identity-1")
         self.assertTrue(linux.exists())
-        self.red_in_bundle_updater(OAUTH_SECRET="fixture-secret-2", ZO_CROSS_MISSING="x86_64-unknown-linux-gnu")
+        self.red_in_bundle_updater(SIGNER="fixture-identity-2", ZO_CROSS_MISSING="x86_64-unknown-linux-gnu")
         self.assertFalse(linux.exists(), "an earlier build's zo stands where the failed triple's would")
         self.assertNotIn(f"{SHA_A}-build-zo", self.records())
         mark = len(self.lane.stub_lines())
-        self.again(OAUTH_SECRET="fixture-secret-2")
+        self.again(SIGNER="fixture-identity-2")
         self.assertIn("build-zo", self.builds(mark))
         self.assertIn("build-zo cross=x86_64-unknown-linux-gnu rc=0", self.events(mark))
 
@@ -2866,9 +2852,6 @@ class WindowsInstaller(LaneCase):
     def feed(self):
         return json.loads((self.lane.out(SHA_A) / "latest.json").read_text())
 
-    def lane_log(self):
-        return (self.lane.home / "out" / f"lane-{SHA_A[:8]}.log").read_text()
-
     def test_an_install_run_builds_no_installer_and_says_so(self):
         self.lane.extra_env["RELEASE_PUBLISH"] = "0"
         self.lane.enqueue(SHA_A)
@@ -2948,14 +2931,13 @@ class WindowsInstaller(LaneCase):
         self.assertFalse([e for e in self.events() if e.startswith("publish ")])
         self.assertEqual(self.lane.installed()["app"]["sha"], SHA_A, "the local install already happened")
 
-    def test_a_windows_build_without_the_google_client_is_never_shipped(self):
+    def test_a_windows_build_with_an_empty_executable_is_never_shipped(self):
         self.lane.enqueue(SHA_A)
-        r = self.lane.run(PLUGIN_PUBKEY=self.pub, BUILD_WIN_DROPS_SECRET=1)
+        r = self.lane.run(PLUGIN_PUBKEY=self.pub, BUILD_WIN_EMPTY_BINARY=1)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.lane.phase("build-win")["rc"], 1)
         log = (self.lane.home / "out" / f"build-win-{SHA_A[:8]}.log").read_text()
-        self.assertIn("Google sign-in client", log)
-        self.assertNotIn("dry-run-google-oauth-client-secret", log + self.lane_log(), "the value is never written")
+        self.assertIn("missing or empty binary", log)
         self.assertEqual(list(self.feed()["platforms"]), ["darwin-aarch64"])
         self.assertFalse([a for a in self.publish_assets() if "-setup.exe" in a])
 
@@ -3167,108 +3149,21 @@ class GateOwed(LaneCase):
         self.assertIn(f"zo tree unchanged since {SHA_C[:8]}", self.lane.phase("gate-zo")["skipped"])
 
 
-# The Google sign-in client's secret, built in by the lane alone (audit 40-26, t-105752). Assembled
-# here so this file carries no whole one; the dry run never calls the keychain, it reads this stub.
-FAKE_OAUTH_SECRET = "GOCSPX" + "-" + "DryLane7" * 3
-OAUTH_ITEM = "dev.zerocode.release.google-oauth-client-secret"
-
-
-class GoogleClient(LaneCase):
-    def built(self):
-        app = self.lane.app_dir / "ZeroCode.app" / "Contents"
-        return [app / "MacOS" / "zerocode-shell", app / "Resources" / "bin" / "zo", self.lane.zo_bin]
-
-    def test_no_keychain_item_is_red_before_any_gate_on_an_install_run_and_a_publish_run(self):
-        for publish in ("0", "1"):
-            with self.subTest(publish=publish):
-                self.lane.extra_env["RELEASE_PUBLISH"] = publish
-                self.lane.enqueue(SHA_A)
-                self.lane.enqueue(SHA_B, mtime=time.time() + 5)
-                r = self.lane.run(OAUTH_SECRET="missing")
-                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-                st = self.lane.status()
-                self.assertEqual(st["outcome"], "red")
-                self.assertIn(OAUTH_ITEM, st["reason"])
-                self.assertIn("security add-generic-password", st["reason"], "the red says how to add it")
-                self.assertEqual(self.phases(st), ["sweep"], "nothing ran before the check")
-                self.assertNotIn("gate root", " ".join(self.lane.stub_lines()))
-                # Each sha left the queue, so the lane ends rather than taking the same sha again.
-                self.assertEqual(self.lane.queue(), [])
-                self.assertIsNone(self.lane.installed())
-
-    def test_an_empty_item_is_red_at_build_and_nothing_is_installed(self):
+class NativeGoogleLogin(LaneCase):
+    def test_builds_do_not_borrow_an_antigravity_client(self):
+        variable = "ZEROCODE_GOOGLE_OAUTH_CLIENT_SECRET"
+        source = (REPO / "tools/release/lane.sh").read_text()
+        self.assertEqual([line.strip() for line in source.splitlines() if variable in line], ["unset " + variable])
+        self.assertNotIn("google-oauth-client-secret", source)
+        self.lane.extra_env[variable] = "obsolete-build-value"
         self.lane.enqueue(SHA_A)
-        r = self.lane.run(OAUTH_SECRET="empty")
-        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        st = self.lane.status()
-        self.assertEqual(st["outcome"], "red")
-        self.assertIn("build-app", st["reason"])
-        self.assertIn("build-zo", st["reason"])
-        self.assertIsNone(self.lane.installed())
-        self.assertFalse((self.lane.app_dir / "ZeroCode.app").exists())
-        self.assertFalse(self.lane.zo_bin.exists())
-        lane_log = (self.lane.home / "out" / f"lane-{SHA_A[:8]}.log").read_text()
-        self.assertIn(f"the keychain item {OAUTH_ITEM} is missing, empty or unreadable", lane_log)
-
-    def test_a_build_without_the_secret_is_red_and_never_installed(self):
-        self.lane.enqueue(SHA_A)
-        r = self.lane.run(OAUTH_SECRET=FAKE_OAUTH_SECRET, BUILD_DROPS_SECRET=1)
-        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        st = self.lane.status()
-        self.assertEqual(st["outcome"], "red")
-        self.assertIn("build-app", st["reason"])
-        self.assertIn("build-zo", st["reason"])
-        self.assertIsNone(self.lane.installed())
-        self.assertFalse((self.lane.app_dir / "ZeroCode.app").exists())
-        self.assertFalse(self.lane.zo_bin.exists())
-        lane_log = (self.lane.home / "out" / f"lane-{SHA_A[:8]}.log").read_text()
-        self.assertIn("carries no built-in Google sign-in client (the keychain value occurs 0 times)", lane_log)
-
-    def test_the_builds_carry_the_keychain_value_and_nothing_else_the_lane_writes_does(self):
-        # A value in the caller's environment is not what a build gets, and no gate gets one.
-        self.lane.extra_env["ZEROCODE_GOOGLE_OAUTH_CLIENT_SECRET"] = "from-the-callers-environment"
-        self.lane.enqueue(SHA_A)
-        r = self.lane.run(OAUTH_SECRET=FAKE_OAUTH_SECRET)
+        r = self.lane.run()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.lane.status()["outcome"], "green")
-        for binary in self.built():
-            text = binary.read_text()
-            self.assertIn(FAKE_OAUTH_SECRET, text, binary)
-            self.assertNotIn("from-the-callers-environment", text, binary)
-        self.assertNotIn(FAKE_OAUTH_SECRET, r.stdout + r.stderr)
-        # Every file the lane keeps but the built binaries themselves: logs, status, records.
-        targets = self.lane.home / "target"
-        for path in [*self.lane.home.rglob("*"), self.lane.stub_log]:
-            if path.is_file() and targets not in path.parents:
-                self.assertNotIn(FAKE_OAUTH_SECRET, path.read_text(errors="replace"), path)
-
-    def test_the_value_is_read_once_per_build_and_given_to_the_release_builds_alone(self):
-        source = LANE.read_text()
-        self.assertEqual(source.count("find-generic-password"), 2, "a presence check and one read")
-        self.assertEqual(source.count('find-generic-password -s "$GOOGLE_OAUTH_SECRET_ITEM" -w'), 1)
-        self.assertNotIn("find-generic-password -g", source)
-        self.assertEqual(source.count('export "$GOOGLE_OAUTH_SECRET_ENV='), 1, "one place puts it in an environment")
-        for build in ("build_app_release", "build_app_signed", "build_zo_release"):
-            calls = [line for line in source.splitlines()
-                     if re.search(rf"\b{build}\b", line) and not line.startswith(f"{build}()")]
-            self.assertTrue(calls, build)
-            for line in calls:
-                self.assertIn("with_oauth_secret", line, f"{build} runs without the secret: {line}")
-        # The release builds are those functions' alone: no other line runs tauri or a cargo build.
-        bodies = source.split("build_app_release() {", 1)[1].split("# build KIND(app|zo)", 1)[0]
-        rest = source.replace(bodies, "")
-        self.assertNotIn("npm run tauri:release", rest)
-        self.assertNotRegex(rest, r"\bcargo (zig)?build\b")
-
-    def test_the_table_names_the_item_and_the_variable_both_builds_read(self):
-        out = subprocess.run([BASH, posix(LANE), "--table"], capture_output=True, text=True, env=self.lane.env())
-        table = {k: v.strip("'") for k, v in (line.split("=", 1) for line in out.stdout.splitlines() if "=" in line)}
-        self.assertEqual(table["GOOGLE_OAUTH_SECRET_ITEM"], OAUTH_ITEM)
-        self.assertEqual(table["GOOGLE_OAUTH_SECRET_ENV"], "ZEROCODE_GOOGLE_OAUTH_CLIENT_SECRET")
-        self.assertEqual(table["SECURITY_BIN"], "/usr/bin/security")
-        for source in (REPO / "crates" / "zerocode-shell" / "src" / "google_login.rs",
-                       REPO / "zo-ide" / "crates" / "api" / "src" / "providers" / "gemini_code_assist.rs"):
-            self.assertIn(f'option_env!("{table["GOOGLE_OAUTH_SECRET_ENV"]}")', source.read_text(), source)
+        app = self.lane.app_dir / "ZeroCode.app" / "Contents"
+        for binary in (app / "MacOS" / "zerocode-shell", app / "Resources" / "bin" / "zo", self.lane.zo_bin):
+            self.assertEqual(binary.read_text().strip(), SHA_A)
+        self.assertNotIn("obsolete-build-value", r.stdout + r.stderr + self.lane_log())
 
 
 class GateOwedOnGit(unittest.TestCase):

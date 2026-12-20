@@ -746,26 +746,15 @@ fn stream_notice_row(notice: &core_types::StreamRetryNotice) -> (SystemLevel, St
     }
 }
 
-/// Recover a fresh provider client after a mid-turn 401, dispatching per
-/// provider. Mirrors the pre-turn refresh in
-/// [`crate::runtime_support::refresh_oauth_if_near_expiry`]: the Anthropic
-/// client swaps its bearer in place from the re-resolved OAuth chain, while
-/// OAuth-backed non-Anthropic clients (Gemini Code Assist / ChatGPT) capture
-/// their bearer at construction and only rotate by rebuilding through the
-/// provider's own loader (`from_model_with_anthropic_auth` re-runs
-/// `load_fresh_oauth` / `load_fresh_openai_oauth`, each of which refreshes and
-/// re-persists a near-expiry token). For those a plain `with_anthropic_auth`
-/// swap is a no-op, so the retry would reuse the identical stale bearer and 401
-/// again. The rebuild runs the provider loader, which may perform a network
-/// OAuth round-trip, so it hops to a blocking thread. Returns the client to
-/// retry the request with, or `None` when no recovery is possible.
+/// A model client can renew a refused bearer. Native Antigravity requests
+/// never take this path. The official CLI owns its own login lifecycle.
 async fn recover_oauth_client_after_401(
     client: &ProviderClient,
     auth_route: AuthRoute,
 ) -> Option<ProviderClient> {
     if matches!(
         client,
-        ProviderClient::GeminiCodeAssist(_) | ProviderClient::ChatGpt(_)
+        ProviderClient::ChatGpt(_)
     ) {
         let provider_kind = client.provider_kind();
         // Carry the session-pinned prompt-cache scope onto the fresh client:
@@ -788,7 +777,7 @@ async fn recover_oauth_client_after_401(
         .flatten();
     }
 
-    if auth_route == AuthRoute::ApiKey {
+    if auth_route == AuthRoute::ApiKey || !matches!(client, ProviderClient::Anthropic(_)) {
         return None;
     }
     let fresh = crate::runtime_support::refresh_claude_oauth().await?;
@@ -1700,74 +1689,6 @@ pub(in crate::session) mod tests {
             block_cache(&blocks[0]),
             Some(&api::CacheControl::ephemeral_1h())
         );
-    }
-
-    fn temp_config_home(name: &str) -> std::path::PathBuf {
-        crate::support::temp_dir(&format!("runtime-bridge-{name}"))
-    }
-
-    /// A mid-turn 401 on an OAuth-backed non-Anthropic provider must rebuild the
-    /// client through the provider loader, not take the Anthropic `with_auth`
-    /// no-op (which would retry with the identical stale bearer and 401 again).
-    /// We seed the Google Code Assist OAuth store with an expired, refresh-less
-    /// token so the loader deterministically reuses the stored bearer with no
-    /// network, then assert the recovered client reflects that store token —
-    /// only the rebuild path can produce it; the no-op would keep the live one.
-    #[test]
-    fn non_anthropic_401_rebuilds_client_not_anthropic_no_op() {
-        let _env_lock = crate::test_env_lock();
-        let config_home = temp_config_home("expired-google-oauth-401");
-        let _config_home = crate::support::EnvVarGuard::set(
-            "ZO_CONFIG_HOME",
-            Some(config_home.to_str().expect("utf8 config home")),
-        );
-        let _zo_home = crate::support::EnvVarGuard::set("ZO_HOME", None);
-        let _adapter_gate = crate::support::EnvVarGuard::set(api::NON_CLAUDE_ADAPTERS_ENV, Some("1"));
-        let _disable_external = crate::support::EnvVarGuard::set("ZO_DISABLE_EXTERNAL_CREDENTIALS", None);
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("time")
-            .as_secs();
-        api::oauth_store::save_google_code_assist_oauth(&core_types::OAuthTokenSet {
-            access_token: "stored-rebuilt-google-token".to_string(),
-            // No refresh token: the loader reuses the expired bearer without a
-            // network round-trip, making this a deterministic, hermetic test.
-            refresh_token: None,
-            expires_at: Some(now.saturating_sub(1)),
-            scopes: Vec::new(),
-        })
-        .expect("save expired google oauth");
-
-        let stale = ProviderClient::GeminiCodeAssist(api::GeminiCodeAssistClient::new(
-            "live-stale-google-token",
-        ));
-        assert!(matches!(
-            &stale,
-            ProviderClient::GeminiCodeAssist(client) if client.speaks_with_bearer("live-stale-google-token")
-        ));
-
-        let recovered = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .expect("tokio runtime")
-            .block_on(recover_oauth_client_after_401(&stale, AuthRoute::Auto))
-            .expect("non-anthropic recovery should rebuild a client");
-
-        assert!(
-            matches!(
-                &recovered,
-                ProviderClient::GeminiCodeAssist(client) if client.speaks_with_bearer("stored-rebuilt-google-token")
-            ),
-            "non-Anthropic 401 must rebuild from the provider loader, not no-op the stale bearer: {recovered:?}"
-        );
-        assert!(
-            !matches!(
-                &recovered,
-                ProviderClient::GeminiCodeAssist(client) if client.speaks_with_bearer("live-stale-google-token")
-            ),
-            "the stale bearer must be dropped by the rebuild: {recovered:?}"
-        );
-        std::fs::remove_dir_all(config_home).ok();
     }
 
     /// The wait's three answers (t-11045): a look that finds a new login at
