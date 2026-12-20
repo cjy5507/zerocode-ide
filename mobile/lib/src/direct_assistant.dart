@@ -2342,6 +2342,16 @@ class DirectAssistantService extends ChangeNotifier {
     return _ok(null, {'threads': _threadList()});
   }
 
+  // Stable across a native token refresh, scoped to this thread and
+  // account. Never use a bearer token, mail address or display name.
+  String? _threadOwner(AssistantThread thread) {
+    final account = _credentials[_agent];
+    if (account == null || (account.accountId ?? '').isEmpty) return null;
+    return sha256.convert(utf8.encode(jsonEncode([
+      thread.id, account.provider.id, account.isNativeGoogle, account.accountId, account.project, account.clientId,
+    ]))).toString();
+  }
+
   /// [thread] on screen from here: the stream and any card of the one
   /// before end, and the page reads it again from its start.
   void _begin(AssistantThread thread) {
@@ -2363,17 +2373,19 @@ class DirectAssistantService extends ChangeNotifier {
     _styleUpdated = false;
     _evidence = WebEvidence();
     _history.clear();
-    _brief = _localResults ? '' : thread.brief;
+    final sameOwner = thread.owner != null && thread.owner == _threadOwner(thread);
+    // Older and foreign threads may contain private phone readouts.
+    // Native Google can resume only text its account has already seen.
+    final replay = !_localResults || sameOwner;
+    _brief = replay ? thread.brief : '';
     _summarized = false;
-    // Saved threads can include a different provider's replies with phone data.
-    // Keep them visible locally without replaying them into a fresh Google login.
-    if (!_localResults) {
-      _history.addAll([
-        for (final entry in thread.log.skip(thread.covered))
-          entry['role'] == 'user'
-              ? ChatTurn.user(entry['text']! as String, teamLead: entry['teamLead'] as String?)
-              : ChatTurn.assistant(entry['text']! as String, const [], null),
-      ]);
+    if (replay) {
+      for (var i = thread.covered; i < thread.log.length; i++) {
+        final entry = thread.log[i];
+        _history.add(entry['role'] == 'user'
+            ? ChatTurn.user(entry['text']! as String, teamLead: entry['teamLead'] as String?)
+            : ChatTurn.assistant(thread.replyAt(i, sameOwner: sameOwner), const [], null));
+      }
     }
     _live = '';
     _status = 'idle';
@@ -3323,6 +3335,13 @@ class DirectAssistantService extends ChangeNotifier {
     if (!_localResults) _thread.system ??= _frozenSystem();
     if (!_book.threads.contains(_thread)) _book.threads.add(_thread);
     _thread.at = _now;
+    final owner = _threadOwner(_thread);
+    if (_log.isEmpty) {
+      _thread.owner = owner;
+    } else if (_thread.owner != owner) {
+      // A mixed-origin log must never be adopted by the last sender.
+      _thread.owner = null;
+    }
     _log.add({'role': 'user', 'text': words, 'at': _now, 'teamLead': ?team?.lead.id});
     _summarized = false;
     _history.add(ChatTurn.user(words, photo: photo as String?, teamLead: team?.lead.id));
@@ -3719,7 +3738,9 @@ class DirectAssistantService extends ChangeNotifier {
       );
       if (!current() || result == null) return;
       _log.add({'role': 'assistant', 'text': result, 'at': _now});
-      _history.add(ChatTurn.assistant(result, const [], null));
+      final index = _log.length - 1;
+      _thread.rememberTeam(index, team.handoff(result));
+      _history.add(ChatTurn.assistant(_thread.replyAt(index, sameOwner: true), const [], null));
       _status = 'idle';
     } catch (_) {
       if (!current()) return;

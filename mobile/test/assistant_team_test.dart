@@ -394,6 +394,98 @@ void main() {
     expect(anthropic.asked, hasLength(6));
   });
 
+  test('removing a teammate then going solo preserves the lead’s evidence without calling removed models', () async {
+    const original = 'Compare compact wallets';
+    const answer = 'My recommendation is the first option.';
+    const finding = 'Option B has a folded cash pocket.';
+    gemini.replies
+      ..add(geminiReply({'text': plan}))
+      ..add(geminiReply({'text': 'Two candidates'}));
+    anthropic.replies.add(claudeText('First report'));
+    openai.replies.add(codexText('Second report'));
+    await post(direct, {'action': 'setTeam', 'team': [a.id, b.id]});
+    await post(direct, {'action': 'send', 'team': [a.id, b.id], 'text': original});
+    await settled(direct);
+    await post(direct, {'action': 'setTeam', 'team': [a.id]});
+    final reduced = jsonEncode({
+      'focus': 'Keep folded bills under the revised budget',
+      'assignments': [{'member': a.id, 'task': 'Compare the cash pocket.'}],
+    });
+    gemini.replies
+      ..add(geminiReply({'text': reduced}))
+      ..add(geminiReply({'text': answer}));
+    anthropic.replies.add(claudeText('$answer\n\n$finding'));
+    await post(direct, {'action': 'send', 'team': [a.id], 'text': 'I fold the bills in half.'});
+    await settled(direct);
+    final scope = direct.describe()['scope'];
+    await post(direct, {'action': 'setTeam', 'team': null});
+    gemini.replies.add(geminiReply({'text': 'Option B.'}));
+    await post(direct, {'action': 'send', 'text': 'What about the second one?'});
+    final page = await settled(direct);
+    expect(direct.describe()['scope'], scope);
+    final body = jsonEncode(gemini.asked.last.body['contents']);
+    expect(body, contains(original));
+    expect(body, contains(answer));
+    expect(body, contains(finding));
+    expect(body, contains('revised budget'));
+    expect(jsonEncode(page['events']), isNot(contains(finding)));
+    expect(body, isNot(contains('private-memory')));
+    expect(gemini.asked, hasLength(5));
+    expect(anthropic.asked, hasLength(2));
+    expect(openai.asked, hasLength(1));
+
+    final id = ((await post(direct, {'action': 'threads'}))['threads'] as List).single['id'];
+    final resumed = DirectAssistantService(
+      store: OAuthCredentialStore(vault),
+      threads: AssistantThreadStore(vault),
+      client: gemini.client(),
+    );
+    addTearDown(resumed.dispose);
+    await resumed.load();
+    resumed.select(lead.id);
+    await post(resumed, {'action': 'openThread', 'id': id});
+    gemini.replies.add(geminiReply({'text': 'Got it.'}));
+    await post(resumed, {'action': 'send', 'text': 'What did the reviewer notice?'});
+    await settled(resumed);
+    expect(jsonEncode(gemini.asked.last.body['contents']), contains(finding));
+    await post(resumed, {'action': 'newThread'});
+    gemini.replies.add(geminiReply({'text': 'A new chat.'}));
+    await post(resumed, {'action': 'send', 'text': 'Start over.'});
+    expect((await settled(resumed))['status'], 'idle');
+    expect(jsonEncode(gemini.asked.last.body), isNot(contains(finding)));
+  });
+
+  test('a Google thread resumes its own dialogue and never another account’s messages', () async {
+    const fact = 'The gift should fit a coat pocket';
+    gemini.replies.add(geminiReply({'text': 'Got it.'}));
+    await post(direct, {'action': 'send', 'text': fact});
+    await settled(direct);
+    final id = ((await post(direct, {'action': 'threads'}))['threads'] as List).single['id'];
+    final resumed = DirectAssistantService(
+      store: OAuthCredentialStore(vault),
+      threads: AssistantThreadStore(vault),
+      client: gemini.client(),
+    );
+    addTearDown(resumed.dispose);
+    await resumed.load();
+    for (final same in [true, false]) {
+      if (!same) {
+        await resumed.connect(await googleLogin(FakeGoogleSignInSdk(
+          user: const NativeGoogleUser(id: 'other', email: 'other@example.test'),
+        )));
+      }
+      resumed.select(lead.id);
+      await post(resumed, {'action': 'openThread', 'id': id});
+      gemini.replies.add(geminiReply({'text': 'Answer'}));
+      await post(resumed, {'action': 'send', 'text': 'What size?'});
+      await settled(resumed);
+      final body = jsonEncode(gemini.asked.last.body);
+      expect(body.contains(fact), same);
+      expect(body, isNot(contains('private-memory')));
+      expect(body, isNot(contains('private-soul')));
+    }
+  });
+
   test('a long conversation compacts once, keeps the latest exchange and resumes from the checkpoint', () async {
     direct.select(a.id);
     const first = 'Budget 700000';

@@ -39,6 +39,30 @@ class ResearchTeam {
   final bool discuss;
   final List<_Assignment> _jobs;
   String phase = 'planning';
+  String? _focus;
+
+  /// Only the lead needs the public findings to resolve later references
+  /// such as "the second suggestion". Never retain searches, drafts or calls.
+  String handoff(String finalAnswer) {
+    final notes = <String>[];
+    final seen = <String>{};
+    void keep(String? text, String label) {
+      if (text == null) return;
+      final missing = text.split('\n').map((line) => line.trim()).where(
+        (line) => line.isNotEmpty && !finalAnswer.contains(line) && seen.add(line),
+      );
+      final excerpt = String.fromCharCodes(missing.join('\n').runes.take(_Assignment.reviewLimit));
+      if (excerpt.isNotEmpty) notes.add('$label: $excerpt');
+    }
+
+    keep(_focus, 'Goal');
+    for (final job in _jobs) {
+      if (job.state != 'done') continue;
+      keep(job.report, job.provider.label);
+      keep(job.review, job.provider.label);
+    }
+    return notes.join('\n');
+  }
 
   static ResearchTeam? select({
     required DirectProvider lead,
@@ -161,7 +185,7 @@ class ResearchTeam {
         }),
       );
       if (!current()) return null;
-      final focus = _plan(plan);
+      final focus = _focus = _plan(plan);
       phase = 'research';
       changed();
       void Function(String) streamTo(_Assignment job, int limit) => (text) {
