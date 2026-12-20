@@ -139,19 +139,16 @@ object SharedAppInputTest {
 
     fun testTextBoundsNoTruncation() {
         val exactAscii = "a".repeat(SharedAppInput.MAX_TEXT_UTF8_BYTES)
-        assertEquals(exactAscii, SharedAppInput.validateText(exactAscii), "exact 8000 ASCII bytes allowed")
+        assertEquals(exactAscii, SharedAppInput.validateText(exactAscii), "exactly the allowed ASCII bytes allowed")
 
         val tooLongAscii = "a".repeat(SharedAppInput.MAX_TEXT_UTF8_BYTES + 1)
-        assertEquals(null, SharedAppInput.validateText(tooLongAscii), "8001 ASCII bytes rejected without truncation")
+        assertEquals(null, SharedAppInput.validateText(tooLongAscii), "oversized ASCII text rejected without truncation")
 
-        // Each Korean Hangul syllable is 3 UTF-8 bytes: 2666 * 3 = 7998 <= 8000; 2667 * 3 = 8001 > 8000.
-        val exactMultibyte = "\uAC00".repeat(2_666) + "ab"
-        assertEquals(8_000, exactMultibyte.toByteArray(Charsets.UTF_8).size, "sanity check 8000 UTF-8 bytes")
-        assertEquals(exactMultibyte, SharedAppInput.validateText(exactMultibyte), "exact 8000 UTF-8 multibyte allowed")
-
-        val overMultibyte = "\uAC00".repeat(2_667)
-        assertTrue(overMultibyte.length < 8_000, "char count below 8000 while UTF-8 bytes exceed 8000")
-        assertEquals(null, SharedAppInput.validateText(overMultibyte), "8001 UTF-8 bytes multibyte rejected")
+        val limit = SharedAppInput.MAX_TEXT_UTF8_BYTES
+        val exactMultibyte = "\uAC00".repeat(limit / 3) + "a".repeat(limit % 3)
+        assertEquals(limit, exactMultibyte.toByteArray(Charsets.UTF_8).size, "exact size in bytes")
+        assertEquals(exactMultibyte, SharedAppInput.validateText(exactMultibyte), "multibyte input")
+        assertEquals(null, SharedAppInput.validateText(exactMultibyte + "x"), "one byte too large")
 
         assertEquals(null, SharedAppInput.validateText(""), "empty text rejected")
         assertEquals(null, SharedAppInput.validateText("   \n\t "), "blank text rejected")

@@ -17,6 +17,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:crypto/crypto.dart';
+import 'package:zeroide_mobile/src/protocol.dart' show maxAssistantTextBytes, maxPhotoBase64;
 
 class BundleError implements Exception {
   BundleError(this.message);
@@ -175,6 +176,8 @@ String bundleCheckout({required String ui, bool requireBridge = false}) {
   for (final script in pageFiles.values.where((file) => file.startsWith('vendor/'))) {
     tags.writeln('<!-- ${read(script.replaceFirst('.js', '-LICENSE'))} -->');
   }
+  tags.writeln('<meta name="assistant-input-bytes" content="$maxAssistantTextBytes">');
+  tags.writeln('<meta name="assistant-photo-limit" content="$maxPhotoBase64">');
   final template = read('phone/mark.html');
   for (final file in marks) {
     final id = RegExp(r'^([a-z0-9-]+)\.svg$').firstMatch(file.uri.pathSegments.last)?[1];

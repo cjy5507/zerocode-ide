@@ -45,6 +45,8 @@ self.phoneWork = function phoneWork(context) {
     stop: "M5 5h14v14H5z", ok: "m4 12 5 5L20 6",
     folder: "M2 6q0-2 2-2h5l2 2h9q2 0 2 2v10q0 2-2 2H4q-2 0-2-2ZM2 10h20",
     plus: "M5 12h14M12 5v14",
+    expand: "M4 10V4h6M14 4h6v6M20 14v6h-6M10 20H4v-6",
+    copy: "M9 8h10v13H9zM15 8V3H4v13h5",
     edit: "m14 5 5 5M4 20l5-1L21 7q1-1 0-2l-2-2q-1-1-2 0L5 15ZM12 20h9",
     terminal: "M4 4h16q2 0 2 2v12q0 2-2 2H4q-2 0-2-2V6q0-2 2-2Zm3 5 3 3-3 3m6 0h4",
     clock: "M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0ZM12 6v6l4 2",
@@ -976,7 +978,7 @@ self.phoneWork = function phoneWork(context) {
     box.autocomplete = "off";
     box.addEventListener("keydown", (event) => {
       // keyCode 229: an IME still composing on WebKits that do not say so.
-      if (event.key === "Enter" && !event.isComposing && event.keyCode !== 229 && !event.repeat) {
+      if (event.key === "Enter" && !(rows && event.shiftKey) && !event.isComposing && event.keyCode !== 229 && !event.repeat) {
         event.preventDefault();
         send();
       }

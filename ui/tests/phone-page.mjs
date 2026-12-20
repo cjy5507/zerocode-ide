@@ -4007,6 +4007,56 @@ export async function testPhonePage(browser, ok) {
       } finally { await phone.close(); }
     });
 
+    await scene(ok, "private paste, image studio, and image-only send do not leak to a team", async () => {
+      const phone = await appPhone(browser, { bundle, viewport: { width: 350, height: 760 }, locale: "ko-KR" });
+      const { page, answer, sent } = phone;
+      const endpoint = "/api/assistant";
+      const agent = { id: "direct:gemini", name: "Gemini" };
+      const assistant = { direct: true, key: "draft-key", scope: "draft-session", imageStudio: true, copyReply: true,
+        agent: agent.id, providers: [agent, { id: "direct:anthropic", name: "Claude" }],
+        teamPreset: { lead: agent.id, enabled: true, ids: ["direct:anthropic"], search: false, discuss: false } };
+      try {
+        await answer("/api/status", 200, { name: "PC" });
+        await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, standalone: true, assistant });
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
+        await answer(endpoint, 200, { ...assistant, page: { events: [{ role: "assistant", text: "긴 답변" }], next: 1, status: "idle" } });
+        const field = page.locator(".work-editor .work-entry");
+        const plus = page.locator(".work-editor .work-icon").first();
+        const send = page.locator(".work-private .work-send");
+        const large = "가나다\n\t😀\\\n".repeat(1300) + "끝";
+        await field.fill(large);
+        const expand = page.locator(".work-expand-draft");
+        const small = await field.evaluate(el => el.clientHeight);
+        await expand.click();
+        ok("a direct draft missing a limit never falls back to the PC limit and expands in place",
+          await send.isEnabled() && await field.inputValue() === large &&
+          await field.evaluate(el => el.clientHeight) > small);
+        await expand.click();
+        await plus.click();
+        await page.locator("[data-create-image]").click();
+        const studio = (await sent()).filter(m => m.path === "imageStudio");
+        ok("the native image sheet gets only the draft and opens without a chat or automatic generation",
+          studio.length === 1 && studio[0].method === "DEVICE" && studio[0].body.text === large &&
+          !(await sent()).some(m => m.body?.action === "send"));
+        await answer("imageStudio", 200, null);
+        await field.fill("");
+        await plus.click();
+        await page.locator(".work-sheet .work-choice").filter({ hasText: await said(page, "assistant.pasteImage") }).click();
+        await answer("pasteImage", 200, { photo: "/9j/4AE=" });
+        await page.locator(".work-attachment img").waitFor({state:"visible"});
+        ok("a pasted photo shows the recipient and is sendable without typing",
+          await send.isEnabled() && (await page.locator(".work-attachment").innerText()).includes("Gemini"));
+        await send.click();
+        const shots = (await sent()).filter(m => m.body?.action === "send");
+        ok("the photo goes to the lead once without enabling any worker or web search",
+          shots.length === 1 && shots[0].body.photo === "/9j/4AE=" && shots[0].body.text === await said(page,"assistant.describePhoto") &&
+          !("team" in shots[0].body) && !("search" in shots[0].body));
+        await answer(endpoint, 200, { ...assistant, key:"next" });
+        await answer(endpoint, 200, { ...assistant, key:"next", page: { events: [], next:1, status:"idle" } });
+        ok("the team comes back for the next text", await page.locator(".work-team-pick").getAttribute("aria-pressed") === "true");
+      } finally { await phone.close(); }
+    });
+
     await scene(ok, "phone web tools show sources and attach only explicit choices to a draft", async () => {
       const phone = await appPhone(browser, { bundle, viewport: { width: 320, height: 660 }, colorScheme: "dark", locale: "ko-KR" });
       const { page, answer, sent } = phone;
@@ -4687,8 +4737,8 @@ export async function testPhonePage(browser, ok) {
           noHorizontal: el.scrollWidth <= el.clientWidth, value: el.value,
         }));
         ok("a long draft wraps, stays bounded and keeps pasted lines separated without an implicit send",
-          wrapped.height > line && wrapped.scroll && wrapped.noHorizontal && !wrapped.value.includes("\n") &&
-          wrapped.value.includes("주세요. 결정") && !(await sends()).length, JSON.stringify({ ...wrapped, value: undefined }));
+          wrapped.height > line && wrapped.scroll && wrapped.noHorizontal && wrapped.value.includes("\n") &&
+          wrapped.value.includes("주세요.\n결정") && !(await sends()).length, JSON.stringify({ ...wrapped, value: undefined }));
         await entry.fill("");
         await (await control("assistant.voice")).click();
         await page.waitForFunction(() => window.__sent.some((one) => one.path === "listen"));
@@ -5882,7 +5932,7 @@ export async function testPhonePage(browser, ok) {
       const input = page.locator(".work-private .work-editor .work-entry");
       const sendButton = page.locator(".work-private .work-send");
       const role = async (key) => page.getByRole("button", { name: await said(page, key), exact: true });
-      const controls = () => page.locator(".work-private .work-editor button").evaluateAll((all) =>
+      const controls = () => page.locator(".work-private .work-editor button:not(.work-expand-draft)").evaluateAll((all) =>
         all.map((one) => one.getAttribute("aria-label")));
       const bytes = (words) => new TextEncoder().encode(words).length;
       try {
@@ -6769,7 +6819,7 @@ export async function testPhonePage(browser, ok) {
         const editor = page.locator(".work-private .work-editor .work-entry");
         await editor.fill("보내기 전 초안");
         // Start dictation so an audio session is active, then leave for Settings.
-        await page.locator(".work-private .work-editor button[aria-label]").filter({ hasText: /^$/ }).nth(1).click();
+        await page.locator(`.work-private .work-editor button[aria-label="${await said(page, "assistant.voice")}"]`).click();
         await page.waitForFunction(() => window.__sent.some((m) => m.method === "DEVICE" && m.path === "listen"));
         await tab("settings").click();
         const cancelled = (await sent()).some((m) => m.method === "DEVICE" && m.path === "cancel");
@@ -7031,7 +7081,7 @@ export async function testPhonePage(browser, ok) {
         // Keep an unsent draft and active voice, blur composer, then swipe left: Assistant -> Settings.
         const editor = page.locator(".work-private .work-editor .work-entry");
         await editor.fill("보내기 전 스와이프 초안");
-        await page.locator(".work-private .work-editor button[aria-label]").filter({ hasText: /^$/ }).nth(1).click();
+        await page.locator(`.work-private .work-editor button[aria-label="${await said(page, "assistant.voice")}"]`).click();
         await page.waitForFunction(() => window.__sent.some((m) => m.method === "DEVICE" && m.path === "listen"));
         await editor.evaluate((el) => el.blur());
         await page.clock.runFor(600);
@@ -7739,9 +7789,9 @@ export async function testPhonePage(browser, ok) {
         await page.clock.runFor(400);
         await sheet.locator('[data-app-action="addToDraft"]').click();
         const mergedDraft = await editor.inputValue();
-        const ctrlFree = !/[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/u.test(mergedDraft);
-        ok("Add to draft normalizes newlines/tabs/bidi controls, retains original draft, and never auto-sends",
-          mergedDraft === "기존 메모: 안건 1 안건 2 확인!" && ctrlFree && (await sendReqs()).length === 0,
+        const ctrlFree = !/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/u.test(mergedDraft);
+        ok("Add to draft preserves tabs and lines but removes bidi controls, retains original draft, and never auto-sends",
+          mergedDraft === "기존 메모: 안건 1\n안건 2\t확인!" && ctrlFree && (await sendReqs()).length === 0,
           JSON.stringify({ mergedDraft, ctrlFree }));
 
         // 5. takeAppInput photo preview -> add to draft (keeps typed draft) -> second photo never overwrites attached photo.
@@ -7757,7 +7807,7 @@ export async function testPhonePage(browser, ok) {
         const draftAfterPhoto = await editor.inputValue();
         const attachedSrc1 = await page.locator(".work-private .work-attachment img").getAttribute("src");
         ok("takeAppInput photo preview attaches photo while keeping typed draft and never auto-sending",
-          photoPreviewShown && draftAfterPhoto === "기존 메모: 안건 1 안건 2 확인!" &&
+          photoPreviewShown && draftAfterPhoto === "기존 메모: 안건 1\n안건 2\t확인!" &&
           attachedSrc1 === "data:image/jpeg;base64,/9j/AAAA" && (await sendReqs()).length === 0);
 
         // Attempt a second photo import while first photo is attached -> blocked, never overwrites.
@@ -7857,7 +7907,7 @@ export async function testPhonePage(browser, ok) {
           gmail: "unconfigured",
           page: {
             next: 1,
-            events: [{ role: "user", text: "기존 메모: 안건 1 안건 2 확인!" }],
+            events: [{ role: "user", text: "기존 메모: 안건 1\n안건 2\t확인!" }],
             status: "asking",
             skipped: false,
             live: "",
@@ -7990,7 +8040,7 @@ export async function testPhonePage(browser, ok) {
         await answer(endpoint, 200, { ...baseAndroid, page: { next: 0, events: [], status: "idle", skipped: false, live: "" } });
         ok("opened from Settings safely routes to Assistant to import multiline text, preserves prior draft, and never auto-sends on import or navigation",
           routeBtnLabel.includes(await said(page, "apps.openAssistantAdd")) &&
-          afterRouteView === "assistant" && afterRouteDraft === "기존 초안 공유 첫줄 공유 둘째줄 메모" &&
+          afterRouteView === "assistant" && afterRouteDraft === "기존 초안 공유 첫줄\n공유 둘째줄\t메모" &&
           (await sendReqs()).length === 0, JSON.stringify({ routeBtnLabel, afterRouteView, afterRouteDraft }));
 
         // Race 1: Stale key reply is rejected and never displayed.

@@ -311,7 +311,7 @@ class AssistantThread {
 
   // A checkpoint only for this thread. The transcript remains readable.
   // The offset counts displayed turns, not hidden provider and tool messages.
-  static const maxBriefBytes = maxAssistantTextBytes ~/ 4;
+  static const maxBriefBytes = 4 * 1024;
   String brief = '';
   int covered = 0;
 
@@ -445,7 +445,10 @@ class AssistantThreadStore {
   static const key = 'zeroide.assistant_threads.v1';
   static const maxThreads = 20;
   static const maxEntries = 40;
-  static const maxThreadBytes = 64 * 1024;
+  // Keep the preceding question alongside a long answer without increasing
+  // the context handed to a model or the total secure-store allowance.
+  static const replayBytes = 64 * 1024;
+  static const maxThreadBytes = maxAssistantTextBytes + replayBytes;
   static const maxBookBytes = 256 * 1024;
   static const maxName = 32;
 

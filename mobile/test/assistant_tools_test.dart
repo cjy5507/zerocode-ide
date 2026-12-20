@@ -279,7 +279,7 @@ void main() {
   });
 
   group('the service runs the table', () {
-    test('a message may be 16 KiB long (5,461 Korean syllables), and one byte more is refused', () async {
+    test('a direct message accepts the full byte limit and refuses one extra byte', () async {
       provider.replies
         ..add(chatText('ok'))
         ..add(chatText('ok'));
@@ -1219,7 +1219,7 @@ void main() {
     test('a long conversation is kept bounded by entries and bytes, and stays whole on screen', () async {
       final vault = FakeVault();
       final store = AssistantThreadStore(vault);
-      final longest = '가' * 6000; // 18,000 bytes: cut to the longest message
+      final longest = '가' * (maxAssistantTextBytes ~/ 3 + 1);
       final thread = AssistantThread(
         id: 't',
         at: 1,
@@ -1237,7 +1237,8 @@ void main() {
       final bytes = log.fold<int>(0, (sum, entry) => sum + utf8.encode(entry['text'] as String).length);
       expect(bytes, lessThanOrEqualTo(AssistantThreadStore.maxThreadBytes));
       expect(log.last['text'], '가' * (maxAssistantTextBytes ~/ 3), reason: 'cut between characters, never inside one');
-      expect(log.first['at'], 41, reason: 'the newest go in until the bytes run out');
+      final recent = (AssistantThreadStore.maxThreadBytes - utf8.encode(log.last['text'] as String).length) ~/ 5000;
+      expect(log.first['at'], 50 - recent, reason: 'the newest go in until the bytes run out');
       expect(jsonEncode(kept), isNot(contains('photo')));
     });
 

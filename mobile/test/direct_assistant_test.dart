@@ -1130,7 +1130,7 @@ void main() {
     final direct = await service(provider);
     Future<Reply> send(Map<String, dynamic> extra) => direct.apply({'action': 'send', 'key': direct.key, ...extra});
     expect((await send({'text': '  '})).value, {'error': 'text-invalid'});
-    expect((await send({'text': 'a\nb'})).value, {'error': 'text-invalid'});
+    expect((await send({'text': 'a\x00b'})).value, {'error': 'text-invalid'});
     expect(
       (await send({
         'text': 'look',

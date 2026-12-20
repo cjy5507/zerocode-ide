@@ -5,7 +5,7 @@ import 'app_input.dart' show isValidJpegBase64;
 import 'bridge.dart';
 import 'direct_assistant.dart';
 import 'oauth_flow.dart' show DirectProvider, randomToken;
-import 'protocol.dart' show maxAssistantTextBytes, maxPhotoBase64;
+import 'protocol.dart' show maxPcAssistantTextBytes, maxPhotoBase64;
 
 /// Prefix separating paired PC provider ids from phone-local `direct:*` ids.
 const ideProviderPrefix = 'ide:';
@@ -153,7 +153,7 @@ class PairedAssistantRouter {
   String? _pcKey;
   ({String agent, String scope, String action})? _delegated;
 
-  int _pcMaxTextBytes = maxAssistantTextBytes;
+  int _pcMaxTextBytes = maxPcAssistantTextBytes;
   List<PairedPcProvider> _pcProviders = const [];
   _ActivePcBinding? _active;
   bool _selectingPc = false;
@@ -254,7 +254,7 @@ class PairedAssistantRouter {
     _grantBridgeId = null;
     _pcKey = null;
     _delegated = null;
-    _pcMaxTextBytes = maxAssistantTextBytes;
+    _pcMaxTextBytes = maxPcAssistantTextBytes;
     _pcProviders = const [];
     _active = null;
     _selectingPc = false;
@@ -972,8 +972,8 @@ class PairedAssistantRouter {
   }
 
   static int _sanitizeMaxTextBytes(Object? raw) {
-    if (raw is! int || raw < 1) return maxAssistantTextBytes;
-    return raw > maxAssistantTextBytes ? maxAssistantTextBytes : raw;
+    if (raw is! int || raw < 1) return maxPcAssistantTextBytes;
+    return raw > maxPcAssistantTextBytes ? maxPcAssistantTextBytes : raw;
   }
 
   static _PcOptions _sanitizeOptions(Map<String, dynamic> raw, {_PcOptions? fallback}) {

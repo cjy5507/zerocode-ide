@@ -2702,6 +2702,7 @@ class _ReadLocationClient extends DirectLlmClient {
     required List<ToolSpec> tools,
     required void Function(String text) onText,
     required StreamAbort abort,
+    bool createImage = false,
   }) async => turns.last.role == 'user'
       ? const LlmReply('', [ToolCall('location', 'location_approx', {})], [])
       : const LlmReply('Shown on this phone.', [], []);

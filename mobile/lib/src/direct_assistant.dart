@@ -189,8 +189,12 @@ class ChatTurn {
   final List<ToolResult> results;
 }
 
+typedef GeneratedPicture = ({Uint8List bytes, String extension});
+
 class LlmReply {
-  const LlmReply(this.text, this.calls, this.raw, {this.runTools = true});
+  const LlmReply(this.text, this.calls, this.raw, {this.runTools = true, this.picture});
+
+  final GeneratedPicture? picture;
 
   final String text;
   final List<ToolCall> calls;
@@ -252,6 +256,8 @@ class DirectLlmClient {
        _customAllow = allow != null;
 
   static const idle = Duration(seconds: 90);
+  static bool supportsPictures(DirectProvider provider) =>
+      provider == DirectProvider.openAiApi || provider == DirectProvider.googleGemini;
   static const _fallbackModels = {'claude-fable-5-2', 'claude-fable-5-1', 'claude-opus-5-5', 'claude-opus-5', 'claude-sonnet-5-5'};
 
   final DirectEndpoints endpoints;
@@ -273,7 +279,12 @@ class DirectLlmClient {
     required List<ToolSpec> tools,
     required void Function(String text) onText,
     required StreamAbort abort,
+    bool createImage = false,
   }) async {
+    if (createImage && (tools.isNotEmpty || turns.length != 1 || turns.single.role != 'user' ||
+        !supportsPictures(credential.provider))) {
+      throw const LlmError(0, 'image-unavailable');
+    }
     final model = credential.modelOrDefault;
     final level = optionsOf(credential).level(chosenEffort(credential));
     late final anthropicFallback = !credential.isOAuth && _fallbackModels.contains(model);
@@ -288,15 +299,17 @@ class DirectLlmClient {
         : claudeBillingHeader(messageText: _claudePromptText(turns), promptId: claudeIds.promptId);
     final (uri, headers, body, reader) = switch (credential.provider) {
       // A ChatGPT sign-in goes to the subscription's Responses backend.
-      DirectProvider.openAiApi when credential.isOAuth => (
-        Uri.parse('${endpoints.chatGpt}/responses'),
+      DirectProvider.openAiApi when credential.isOAuth || createImage => (
+        Uri.parse('${credential.isOAuth ? endpoints.chatGpt : endpoints.openAi}/responses'),
         {
           'authorization': 'Bearer ${credential.accessToken}',
-          'openai-beta': 'responses=experimental',
-          'originator': 'codex_cli_rs',
-          'user-agent': chatGptUserAgent,
-          'session_id': _session,
-          'chatgpt-account-id': ?credential.accountId,
+          if (credential.isOAuth) ...{
+            'openai-beta': 'responses=experimental',
+            'originator': 'codex_cli_rs',
+            'user-agent': chatGptUserAgent,
+            'session_id': _session,
+            'chatgpt-account-id': ?credential.accountId,
+          },
         },
         {
           'model': model,
@@ -306,9 +319,12 @@ class DirectLlmClient {
           'store': false,
           'stream': true,
           if (tools.isNotEmpty) ...{'tools': [for (final tool in tools) tool.responses], 'tool_choice': 'auto'},
-          if (level != null) 'reasoning': {'effort': level},
+          if (createImage) ...{
+            'tools': [const {'type': 'image_generation'}],
+            'tool_choice': const {'type': 'image_generation'},
+          } else if (level != null) 'reasoning': {'effort': level},
         },
-        _ResponsesReader(onText) as _Reader,
+        createImage ? _ImageReader() as _Reader : _ResponsesReader(onText) as _Reader,
       ),
       DirectProvider.openRouter || DirectProvider.openAiApi => (
         Uri.parse(
@@ -331,8 +347,11 @@ class DirectLlmClient {
       DirectProvider.googleGemini => (
         Uri.parse('${endpoints.gemini}/models/${Uri.encodeComponent(model)}:streamGenerateContent?alt=sse'),
         _geminiHeaders(credential),
-        _geminiRequest(system, turns, tools, localResults: credential.isNativeGoogle, level: level),
-        _GeminiReader(onText),
+        createImage ? {
+          'contents': geminiContents(turns, localResults: credential.isNativeGoogle),
+          'generationConfig': {'responseModalities': ['TEXT', 'IMAGE']},
+        } : _geminiRequest(system, turns, tools, localResults: credential.isNativeGoogle, level: level),
+        createImage ? _ImageReader() : _GeminiReader(onText),
       ),
       DirectProvider.anthropicApi => (
         Uri.parse('${endpoints.anthropic}/messages').replace(queryParameters: credential.isOAuth ? {'beta': 'true'} : null),
@@ -844,6 +863,68 @@ class DirectLlmClient {
     'type': 'image',
     'source': {'type': 'base64', 'media_type': 'image/jpeg', 'data': photo},
   };
+}
+
+/// The same Responses and Gemini transports as chat, but only explicit
+/// image requests accept pixels. Ignore partial previews, tool calls and URLs.
+class _ImageReader implements _Reader {
+  static const _maxBytes = 16 * 1024 * 1024;
+  String? _encoded;
+  bool _complete = false;
+
+  void _item(dynamic item) {
+    if (item is Map && item['type'] == 'image_generation_call' && item['result'] is String) {
+      _encoded ??= item['result'] as String;
+    }
+  }
+
+  @override
+  void add(String data) {
+    final event = _json(data);
+    if (event == null) return;
+    switch (event['type']) {
+      case 'response.output_item.done':
+        _item(event['item']);
+      case 'response.image_generation_call.completed':
+        if (event['result'] is String) _encoded ??= event['result'] as String;
+      case 'response.completed':
+        final output = event['response']?['output'];
+        if (output is List) output.forEach(_item);
+        _complete = true;
+      case 'response.failed' || 'response.incomplete' || 'error':
+        throw const LlmError(0, 'image-unavailable');
+    }
+    final candidates = event['candidates'];
+    if (candidates is List && candidates.isNotEmpty && candidates.first is Map) {
+      final candidate = candidates.first as Map;
+      final parts = candidate['content']?['parts'];
+      if (parts is List) {
+        for (final part in parts.whereType<Map>()) {
+          if (part['thought'] == true) continue;
+          final blob = part['inlineData'] ?? part['inline_data'];
+          if (blob is Map && blob['data'] is String) _encoded ??= blob['data'] as String;
+        }
+      }
+      if (candidate['finishReason'] == 'STOP') _complete = true;
+    }
+  }
+
+  @override
+  LlmReply finish() {
+    final data = _encoded;
+    if (!_complete || data == null || data.length > (_maxBytes + 2) ~/ 3 * 4) {
+      throw const LlmError(0, 'image-unavailable');
+    }
+    final bytes = base64Decode(data);
+    final extension = switch (bytes) {
+      [137, 80, 78, 71, 13, 10, 26, 10, ...] => 'png',
+      [255, 216, 255, ...] => 'jpg',
+      [82, 73, 70, 70, _, _, _, _, 87, 69, 66, 80, ...] => 'webp',
+      _ => throw const LlmError(0, 'image-unavailable'),
+    };
+    if (bytes.length > _maxBytes) throw const LlmError(0, 'image-unavailable');
+    return LlmReply('', const [], const [], picture: (bytes: bytes, extension: extension));
+  }
 }
 
 abstract class _Reader {
@@ -1848,6 +1929,53 @@ class DirectAssistantService extends ChangeNotifier {
     }.toList();
   }
 
+  // The image sheet uses the phone's selected OpenAI model, or an image
+  // model from Google's live generateContent catalog. No silent fallback.
+  List<DirectProvider> get pictureProviders =>
+      _credentials.keys.where(DirectLlmClient.supportsPictures).toList();
+
+  List<String> pictureModels(DirectProvider provider) {
+    final current = _credentials[provider];
+    if (current == null || !DirectLlmClient.supportsPictures(provider)) return const [];
+    if (provider == DirectProvider.openAiApi) return [_resolvedCredential(current).modelOrDefault];
+    return modelChoices(current).where((name) =>
+        RegExp(r'(?:^|[-.])(?:image|nano-banana)(?:[-.]|$)').hasMatch(name)).toList();
+  }
+
+  Future<GeneratedPicture> createPicture({
+    required DirectProvider provider,
+    required String model,
+    required String prompt,
+    required StreamAbort abort,
+    String? photo,
+  }) async {
+    if (!pictureModels(provider).contains(model) || validateAppInputText(prompt) == null ||
+        (photo != null && !isValidJpegBase64(photo))) {
+      throw const LlmError(0, 'image-unavailable');
+    }
+    final epoch = _authEpoch[provider];
+    final credential = await _usable(provider);
+    if (credential == null || epoch != _authEpoch[provider] || abort.cancelled) {
+      throw const LlmError(0, 'cancelled');
+    }
+    _requests.add(abort);
+    try {
+      final reply = await _client.complete(
+        credential: credential.copyWith(model: model),
+        system: 'Use the image generation tool once for the requested picture.',
+        turns: [ChatTurn.user(prompt, photo: photo)],
+        tools: const [],
+        onText: (_) {},
+        abort: abort,
+        createImage: true,
+      );
+      if (epoch != _authEpoch[provider] || abort.cancelled) throw const LlmError(0, 'cancelled');
+      return reply.picture ?? (throw const LlmError(0, 'image-unavailable'));
+    } finally {
+      _requests.remove(abort);
+    }
+  }
+
   /// The efforts [credential]'s model takes: what its live list says, else
   /// its road's row.
   List<String> effortChoices(OAuthCredential credential) {
@@ -2165,6 +2293,8 @@ class DirectAssistantService extends ChangeNotifier {
     'name': _book.name,
     'nameMax': AssistantThreadStore.maxName,
     'maxTextBytes': maxAssistantTextBytes,
+    'copyReply': true,
+    'imageStudio': true,
     ..._options(),
   };
 
@@ -2217,6 +2347,19 @@ class DirectAssistantService extends ChangeNotifier {
         return _cancel();
       case 'tools':
         return _ok(null, _access());
+      case 'copyReply':
+        final index = body['index'];
+        if (index is! int || index < 0 || index >= _log.length || _log[index]['role'] != 'assistant' ||
+            body.keys.any((name) => !const {'action', 'key', 'index'}.contains(name))) {
+          return _invalid;
+        }
+        if (!pageOpen()) return _refuse('assistant-unavailable');
+        try {
+          await _phone.clipboardWrite(_log[index]['text']! as String);
+          return _ok(null);
+        } on Exception {
+          return _refuse('clipboard-unavailable');
+        }
       case 'checkWeb':
         return _checkWeb(body);
       case 'storageOverview':
@@ -3311,7 +3454,7 @@ class DirectAssistantService extends ChangeNotifier {
     if (_status == 'working') return _refuse('assistant-busy');
     final text = body['text'];
     final words = text is String ? text.trim() : '';
-    if (words.isEmpty || utf8.encode(words).length > maxAssistantTextBytes || _control.hasMatch(words)) {
+    if (validateAppInputText(words) == null) {
       return _refuse('text-invalid');
     }
     final photo = body['photo'];
@@ -3530,7 +3673,7 @@ class DirectAssistantService extends ChangeNotifier {
   // A boundary is always a user message. Never separate a tool result from
   // its signed call or discard the current request and the exchange before it.
   int _cut({bool overflow = false}) {
-    const budget = AssistantThreadStore.maxThreadBytes;
+    const budget = AssistantThreadStore.replayBytes;
     const entries = AssistantThreadStore.maxEntries;
     var bytes = utf8.encode(_brief).length;
     var cut = 0;

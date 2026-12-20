@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
-import 'app_input.dart' show isValidJpegBase64;
+import 'app_input.dart' show isValidJpegBase64, validateAppInputText;
 import 'proactive_alerts.dart' show osPermissionIds;
 import 'protocol.dart';
 
@@ -120,6 +120,7 @@ class PhoneBridge {
   Future<void> Function()? openAccounts;
   Future<void> Function()? openPersonalization;
   Future<void> Function(String jpeg)? previewFigure;
+  Future<void> Function(String key, String prompt, String? photo)? openImageStudio;
   Future<bool> Function()? hasUnsentInput;
 
   /// Only a standalone page can return to the start screen.
@@ -135,6 +136,7 @@ class PhoneBridge {
     openAccounts = null;
     openPersonalization = null;
     previewFigure = null;
+    openImageStudio = null;
     hasUnsentInput = null;
     onHome = null;
     _inFlight.clear();
@@ -171,7 +173,11 @@ class PhoneBridge {
     final preview = previewFigure;
     final jpeg = body is Map<String, dynamic> && body.length == 1 ? body['jpeg'] : null;
     final figure = known && method == 'DEVICE' && path == 'previewFigure' && onDevice != null;
+    final studio = openImageStudio;
+    final picture = known && method == 'DEVICE' && path == 'imageStudio' && onDevice != null;
     final open = switch (path) {
+      'imageStudio' when picture && studio != null && body is Map<String, dynamic> && _isStudioDraft(body) =>
+        () => studio(body['key'] as String, body['text'] as String, body['photo'] as String?),
       'previewFigure' when figure && preview != null && jpeg is String && isValidJpegBase64(jpeg) => () => preview(
         jpeg,
       ),
@@ -179,7 +185,7 @@ class PhoneBridge {
       'personalization' => openPersonalization,
       _ => null,
     };
-    if ((localControl || figure) && open != null) {
+    if ((localControl || figure || picture) && open != null) {
       if (_panelOpen || _inFlight.length >= maxInFlight) {
         _answer(id, 409, null);
         return;
@@ -286,6 +292,18 @@ class PhoneBridge {
 
   static bool _isOpenLinkBody(Object? body) =>
       body is Map<String, dynamic> && body.length == 1 && body['url'] is String;
+
+  // The bridge can only open an editable local draft. Selection of the
+  // provider, creation and any export remain native user actions.
+  static bool _isStudioDraft(Map<String, dynamic> body) {
+    final key = body['key'];
+    final text = body['text'];
+    final photo = body['photo'];
+    return body.keys.every(const {'key', 'text', 'photo'}.contains) &&
+        key is String && key.isNotEmpty && key.length <= 128 &&
+        text is String && (text.isEmpty || validateAppInputText(text) != null) &&
+        (photo == null || photo is String && isValidJpegBase64(photo));
+  }
 
   static bool _isEmptyBody(Object? body) => body is Map<String, dynamic> && body.isEmpty;
 

@@ -11,6 +11,7 @@ import 'package:zeroide_mobile/src/controller.dart';
 import 'package:zeroide_mobile/src/direct_assistant.dart';
 import 'package:zeroide_mobile/src/oauth_flow.dart';
 import 'package:zeroide_mobile/src/paired_assistant.dart';
+import 'package:zeroide_mobile/src/protocol.dart' show maxPcAssistantTextBytes;
 import 'package:zeroide_mobile/src/store.dart';
 
 import 'fakes.dart';
@@ -1130,7 +1131,7 @@ void main() {
     expect(selected['voice'], isNull);
     expect(selected['inCall'], isFalse);
     expect(selected['hasCall'], isFalse);
-    expect(selected['maxTextBytes'], maxAssistantTextBytes);
+    expect(selected['maxTextBytes'], maxPcAssistantTextBytes);
     expect(selected['models'], ['opus']);
     expect(selected['efforts'], ['high']);
 

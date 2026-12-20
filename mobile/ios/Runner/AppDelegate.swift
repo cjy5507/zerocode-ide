@@ -415,42 +415,15 @@ final class AssistantNative {
   }
 
   private func pasteImage(result: @escaping FlutterResult) {
-    DispatchQueue.main.async {
-      guard let image = UIPasteboard.general.image else {
-        return result(nil)
-      }
-      let pixelWidth = image.size.width * image.scale
-      let pixelHeight = image.size.height * image.scale
-      guard pixelWidth > 0, pixelHeight > 0 else {
-        return result(nil)
-      }
-      let longest = max(pixelWidth, pixelHeight)
-      let scaleRatio = longest > 1024 ? (1024.0 / longest) : 1.0
-      let targetSize = CGSize(
-        width: max(1, (pixelWidth * scaleRatio).rounded()),
-        height: max(1, (pixelHeight * scaleRatio).rounded()))
-      let format = UIGraphicsImageRendererFormat()
-      format.scale = 1.0
-      format.opaque = true
-      let renderer = UIGraphicsImageRenderer(size: targetSize, format: format)
-      let rendered = renderer.image { ctx in
-        UIColor.white.setFill()
-        ctx.fill(CGRect(origin: .zero, size: targetSize))
-        image.draw(in: CGRect(origin: .zero, size: targetSize))
-      }
-      guard var data = rendered.jpegData(compressionQuality: 0.82) else {
-        return result(nil)
-      }
-      if data.count > 2 * 1024 * 1024 {
-        guard let fallback = rendered.jpegData(compressionQuality: 0.6) else {
-          return result(nil)
-        }
-        data = fallback
-      }
-      if data.count > 2_621_440 {
-        return result(nil)
-      }
-      result(data.base64EncodedString())
+    // Only a deliberate paste reads the clipboard. Prefer encoded data so
+    // ImageIO can downsample a screenshot before allocating full pixels.
+    let board = UIPasteboard.general
+    let type = board.types.first { UTType($0)?.conforms(to: .image) == true }
+    guard let data = type.flatMap({ board.data(forPasteboardType: $0) }) ?? board.image?.pngData()
+    else { return result(nil) }
+    DispatchQueue.global(qos: .userInitiated).async {
+      let photo = try? AppInputStaging.preparePhotoBase64(fromData: data)
+      DispatchQueue.main.async { result(photo) }
     }
   }
 
@@ -1289,7 +1262,7 @@ extension AppInputStagingError: CustomLocalizedStringResourceConvertible {
     case .emptyText:
       return "Provide text to open in ZeroIDE."
     case .textTooLarge:
-      return "The text exceeds the 8,000-byte limit."
+      return "The text exceeds the \(AppInputStaging.maxTextBytes)-byte limit."
     }
   }
 }
@@ -1412,7 +1385,7 @@ final class StagedAppInputStore: @unchecked Sendable {
 /// Validates text and safely downscales, orients, and strips one supplied image
 /// into a bounded base64 JPEG matching the mobile photo limit.
 enum AppInputStaging {
-  static let maxTextBytes = 8_000
+  static let maxTextBytes = 64 * 1024
   static let maxPhotoBase64Bytes = 512 * 1024
   static let maxPhotoJpegBytes = (maxPhotoBase64Bytes / 4) * 3
   static let maxPhotoDimension = 1_440
@@ -1669,7 +1642,7 @@ struct OpenTextInZeroIDEIntent: AppIntent {
 
   @Parameter(
     title: "Text",
-    description: "Selected text to stage in ZeroIDE for review (up to 8,000 UTF-8 bytes).",
+    description: "Selected text to review before sending.",
     inputConnectionBehavior: .connectToPreviousIntentResult
   )
   var text: String

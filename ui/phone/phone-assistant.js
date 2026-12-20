@@ -15,6 +15,16 @@ self.phoneAssistant = function phoneAssistant(context) {
   const CLAUSE = /[.!?,;:](?=\s)|[。？！，、；：\n]/g;
   const SENTENCE = /[.!?](?=\s)|[。？！\n]/g;
   const endpoint = "/api/assistant";
+  // The installed page carries the same limits as its Dart bridge. A
+  // partial binding must never turn a local chat into a PC instruction.
+  const nativeLimit = name => Number(document.querySelector(`meta[name="${name}"]`)?.content) || undefined;
+  const inputLimit = nativeLimit("assistant-input-bytes");
+  const photoLimit = nativeLimit("assistant-photo-limit");
+  const draftIssue = words => {
+    const direct = binding?.direct === true;
+    const limit = binding?.maxTextBytes ?? (direct ? inputLimit ?? Infinity : undefined);
+    return issue(words, limit, { allowSlash: direct, multiline: direct });
+  };
   const CALL_REFRESH_MS = 5000; // OpenClaw batches final utterances at this cadence.
   const APP_IDS = Object.freeze([
     "baemin", "coupangeats", "kakaot", "nmap", "kakaomap", "applemaps",
@@ -88,6 +98,8 @@ self.phoneAssistant = function phoneAssistant(context) {
   let talk;
   let optionsPill;
   let turnStatus;
+  let expandDraft;
+  let measuredDraft;
   let compacting = false;
   let activityList = null;
   let activitySteps = [];
@@ -271,7 +283,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     storageNode = null;
     syncSheetStorage = null;
     appSheet = null;
-    root = log = sticky = note = caption = barge = liveBar = voiceGear = editor = send = mic = talk = callView = optionsPill = turnStatus = accessBanner = ideHint = skillBar = hubBtn = title = attachment = null;
+    root = log = sticky = note = caption = barge = liveBar = voiceGear = editor = send = mic = talk = callView = optionsPill = turnStatus = expandDraft = accessBanner = ideHint = skillBar = hubBtn = title = attachment = null;
     skillDismissed = false;
     pickedSkill = "";
   }
@@ -286,6 +298,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     turns = [];
     stream = null;
     drawn = new WeakMap();
+    measuredDraft = null;
     live = text = failure = tool = "";
     compacting = false;
     activitySteps = [];
@@ -933,9 +946,8 @@ self.phoneAssistant = function phoneAssistant(context) {
     editor.enterKeyHint = "send";
     editor.addEventListener("input", () => {
       if (liveVoice) stopAudio();
-      // Pasted paragraphs stay a single request on the wire. Preserve word
-      // boundaries and let the browser wrap them to the available width.
-      if (editor.value.includes("\n")) {
+      // The PC types a single command. Phone models can receive paragraphs.
+      if (!binding.direct && editor.value.includes("\n")) {
         const caret = editor.selectionStart;
         editor.value = editor.value.replaceAll("\n", " ");
         editor.setSelectionRange(caret, caret);
@@ -957,7 +969,15 @@ self.phoneAssistant = function phoneAssistant(context) {
     });
     editor.addEventListener("paste", (event) => {
       const file = findClipboardImageFile(event.clipboardData);
-      if (!file) return;
+      if (!file) {
+        // WebKit may expose an image type without a File. Only an actual
+        // paste may invoke the native fallback, never a keystroke or focus.
+        if (device && event.isTrusted && Array.from(event.clipboardData?.types ?? []).some(type => type.startsWith("image/"))) {
+          event.preventDefault();
+          void pasteClipboardImage();
+        }
+        return;
+      }
       event.preventDefault();
       if (photo) {
         failure = "apps.photoExists";
@@ -987,6 +1007,12 @@ self.phoneAssistant = function phoneAssistant(context) {
     }, "voice", true) : null;
     const options = button("work-icon", t("assistant.actions"), deviceMenu, "plus", true);
     const compose = node("div", "work-editor", options, editor);
+    measuredDraft = null;
+    if (binding.direct) {
+      expandDraft = button("work-expand-draft", t("assistant.editDraft"), editDraft, "expand", true);
+      expandDraft.hidden = true;
+      compose.append(expandDraft);
+    } else expandDraft = null;
     if (device) compose.append(mic, talk);
     compose.append(send);
     ideHint = node("div", "work-ide-hint");
@@ -1295,6 +1321,28 @@ self.phoneAssistant = function phoneAssistant(context) {
     field.focus();
   }
 
+  // Expand the existing field in place, so editing is never a second copy
+  // of a draft and returning to the chat doesn't submit it.
+  function editDraft() {
+    if (!editor || !expandDraft) return;
+    const expanded = editor.classList.toggle("work-draft-expanded");
+    expandDraft.setAttribute("aria-pressed", String(expanded));
+    expandDraft.setAttribute("aria-label", t(expanded ? "assistant.foldDraft" : "assistant.editDraft"));
+    expandDraft.replaceChildren(icon(expanded ? "down" : "expand"));
+    editor.focus({ preventScroll: true });
+  }
+
+  function imageStudio() {
+    if (!device || !binding?.direct || !ready() || waiting || pending || asking) return;
+    dismiss();
+    const key = binding.key;
+    const draft = text.trim();
+    if (draftIssue(draft)) return paintInput();
+    void device("imageStudio", { key, text: draft, ...(photo ? { photo: photo.data } : {}) }).then(({ status }) => {
+      if (binding?.key === key && status !== 200) say("apps.unavailable");
+    });
+  }
+
   function deviceMenu() {
     const items = device
       ? [...numbers(), ...Object.keys(attachments).map(choice), chartChoice(), ...(appPlatform() ? [appConnectChoice()] : [])]
@@ -1320,6 +1368,14 @@ self.phoneAssistant = function phoneAssistant(context) {
       }, "folder");
       document.dataset.fileAction = "open";
       items.unshift(document);
+    }
+    if (device && binding?.direct && binding.imageStudio) {
+      const create = button("work-choice", t("assistant.createImage"), event => {
+        if (event.isTrusted) imageStudio();
+      }, "assistant");
+      create.dataset.createImage = "true";
+      create.disabled = pending || waiting || asking;
+      items.unshift(create);
     }
     sheet(t("assistant.actions"), ...items);
   }
@@ -1551,6 +1607,10 @@ self.phoneAssistant = function phoneAssistant(context) {
   }
 
   function normalizeForDraft(raw) {
+    if (binding?.direct) {
+      return String(raw ?? "").replace(/\r\n?/g, "\n").replace(FORBIDDEN_CTRL, mark =>
+        mark === "\n" || mark === "\t" ? mark : "").trim();
+    }
     return String(raw ?? "")
       .replace(/\r\n|[\r\n\t\v\f\u2028\u2029]+/g, " ")
       .replace(FORBIDDEN_CTRL, "")
@@ -1561,7 +1621,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   function validPhotoData(raw) {
     if (typeof raw !== "string") return "";
     const clean = raw.replace(/\s+/g, "");
-    return clean && BASE64_PATTERN.test(clean) ? clean : "";
+    return clean && (!photoLimit || clean.length <= photoLimit) && BASE64_PATTERN.test(clean) ? clean : "";
   }
 
   function openAssistantView() {
@@ -1571,7 +1631,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     return !!(visible && editor);
   }
 
-  function insertDraftText(rawText) {
+  function insertDraftText(rawText, current = () => true) {
     if (!binding || !chosen() || !ready()) {
       return { ok: false, error: t("settings.assistantAccessPick") };
     }
@@ -1579,11 +1639,12 @@ self.phoneAssistant = function phoneAssistant(context) {
     if (!added) return { ok: false, error: t("apps.emptyResult") };
     const existing = text.trim();
     const merged = existing ? `${existing} ${added}` : added;
-    const problem = issue(merged, binding.maxTextBytes, { allowSlash: binding?.direct === true });
+    const problem = draftIssue(merged);
     if (problem) return { ok: false, error: problem };
     if (!visible || !editor) {
       if (!openAssistantView()) return { ok: false, error: t("apps.routeAssistantFailed") };
     }
+    if (!current()) return { ok: false, error: t("assistant.changed") };
     if (!visible || !editor || !ready()) {
       return { ok: false, error: t("apps.routeAssistantFailed") };
     }
@@ -3124,31 +3185,9 @@ self.phoneAssistant = function phoneAssistant(context) {
   }
 
   function importTextToDraft(rawText, expectedKey, expectedScope, expectedAgent, expectedPlatform) {
-    if (!binding || !chosen() || binding.key !== expectedKey || binding.scope !== expectedScope ||
-        binding.agent !== expectedAgent || appAccessPlatform() !== expectedPlatform) {
-      return { ok: false, error: t("assistant.changed") };
-    }
-    const added = normalizeForDraft(rawText);
-    if (!added) return { ok: false, error: t("apps.emptyResult") };
-    const existing = text.trim();
-    const merged = existing ? `${existing} ${added}` : added;
-    const problem = issue(merged, binding.maxTextBytes, { allowSlash: binding?.direct === true });
-    if (problem) return { ok: false, error: problem };
-    if (!visible || !editor) {
-      if (!openAssistantView()) return { ok: false, error: t("apps.routeAssistantFailed") };
-    }
-    if (!visible || !editor || !ready() || binding.key !== expectedKey ||
-        binding.scope !== expectedScope || binding.agent !== expectedAgent ||
-        appAccessPlatform() !== expectedPlatform) {
-      return { ok: false, error: t("apps.routeAssistantFailed") };
-    }
-    if (liveVoice || listening) stopAudio();
-    dismiss();
-    text = editor.value = merged;
-    failure = "";
-    paintInput();
-    editor.focus();
-    return { ok: true };
+    const current = () => binding && chosen() && binding.key === expectedKey && binding.scope === expectedScope &&
+      binding.agent === expectedAgent && appAccessPlatform() === expectedPlatform;
+    return current() ? insertDraftText(rawText, current) : { ok: false, error: t("assistant.changed") };
   }
 
   function importPhotoToDraft(photoData, expectedKey, expectedScope, expectedAgent, expectedPlatform) {
@@ -4768,6 +4807,23 @@ self.phoneAssistant = function phoneAssistant(context) {
         message.setAttribute("aria-label", t("work.me"));
       } else {
         const head = node("div", "work-sub", node("span", "work-bot-name", speakerName()));
+        if (device && binding?.direct && binding.copyReply) {
+          const copy = button("work-icon work-copy-reply", t("work.copy"), async event => {
+            if (!event.isTrusted || copy.disabled || turns[index] !== item) return;
+            copy.disabled = true;
+            const { status } = await request(endpoint, { action: "copyReply", key: binding.key, index });
+            if (!copy.isConnected) return;
+            copy.disabled = false;
+            if (status !== 200) return say("apps.error");
+            copy.replaceChildren(icon("ok"));
+            copy.setAttribute("aria-label", t("work.copied"));
+            setTimeout(() => {
+              copy.replaceChildren(icon("copy"));
+              copy.setAttribute("aria-label", t("work.copy"));
+            }, 1600);
+          }, "copy", true);
+          head.append(copy);
+        }
         if (device) head.append(button("work-link", t("assistant.play"), () => speak(item.text), "voice"));
         if (stream && !waiting && !live && index === turns.length - 1) {
           // Commit the streamed answer in place, keeping table scroll and selected text.
@@ -4952,8 +5008,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       teamButton.title = label;
       teamButton.lastElementChild.textContent = n ? String(n) : "";
     }
-    const problem = activeTeam() && photo ? t("team.textOnly") :
-      issue(text.trim(), binding?.maxTextBytes, { allowSlash: binding?.direct === true });
+    const problem = draftIssue(text.trim());
     const busy = pending || asking || binding?.inCall || checking === "call";
     if (card) card.node.inert = pending || !ready() || card.key !== binding?.key;
     const delegated = binding?.direct && !asking && !pcUnavailable() && isPairedIdeId(binding.pendingProvider)
@@ -4975,7 +5030,20 @@ self.phoneAssistant = function phoneAssistant(context) {
     const stoppable = !!binding && (waiting || (asking && !card)) && !liveVoice;
     // Live voice listens with the field open: typing there ends it.
     editor.readOnly = busy || listening && !liveVoice;
-    send.disabled = stoppable ? pending : editor.readOnly || waiting || !ready() || !!problem || !text.trim();
+    if (expandDraft && measuredDraft !== text) {
+      // Do not force layout for every streamed token or phone poll.
+      measuredDraft = text;
+      if (!text) {
+        editor.classList.remove("work-draft-expanded");
+        expandDraft.removeAttribute("aria-pressed");
+        expandDraft.setAttribute("aria-label", t("assistant.editDraft"));
+        expandDraft.replaceChildren(icon("expand"));
+      }
+      expandDraft.hidden = !text || (!editor.classList.contains("work-draft-expanded") &&
+        editor.scrollHeight <= editor.clientHeight + 1);
+    }
+    const sendable = !!text.trim() || (!!photo && binding.direct);
+    send.disabled = stoppable ? pending : editor.readOnly || waiting || !ready() || !!problem || !sendable;
     if (send.dataset.stop !== String(stoppable)) {
       send.dataset.stop = String(stoppable);
       send.replaceChildren(icon(stoppable ? "stop" : "up"));
@@ -5021,7 +5089,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     if (!send || send.disabled) return;
     haptic?.("light");
     if (send.dataset.stop === "true") void stopReply();
-    else void post(text.trim());
+    else void post(text.trim() || (photo && binding.direct ? t("assistant.describePhoto") : ""));
   }
 
   // The assistant stops its reply: what it wrote so far stays, and a piece
@@ -5050,9 +5118,9 @@ self.phoneAssistant = function phoneAssistant(context) {
   }
 
   async function post(words, options = {}) {
-    if (pending || waiting || asking || !ready() || !words || issue(words, binding?.maxTextBytes, { allowSlash: binding?.direct === true })) return;
-    const choice = activeTeam();
-    if (choice && photo) return say("assistant.changed");
+    if (pending || waiting || asking || !ready() || !words || draftIssue(words)) return;
+    // Attachments stay with the selected lead. Keep the user's team preset.
+    const choice = photo ? null : activeTeam();
     const start = generation;
     pending = true;
     clearTimeout(timer);
@@ -5469,7 +5537,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     if (run !== audio || start !== generation || !visible) return;
     listening = false;
     const words = status === 200 ? value?.text?.trim() : "";
-    if (!words || issue(words, binding?.maxTextBytes, { allowSlash: binding?.direct === true }) || !canTalk() || pending || waiting) {
+    if (!words || draftIssue(words) || !canTalk() || pending || waiting) {
       stopAudio();
       if (words) text = editor.value = words;
       else if (status === 503) failure = "assistant.noAudio";
@@ -5534,7 +5602,9 @@ self.phoneAssistant = function phoneAssistant(context) {
     const preview = node("img", "");
     preview.alt = t(photo.source === "document" ? "web.document" : actions[photo.source]?.[0] ?? "apps.photoAlt");
     preview.src = "data:image/jpeg;base64," + photo.data;
-    attachment.append(preview, button("work-link", t("assistant.removePhoto"), removePhoto, "close"));
+    attachment.append(preview);
+    if (binding.direct) attachment.append(node("small", "work-sub", t("assistant.photoTo", { name: chosen().name })));
+    attachment.append(button("work-link", t("assistant.removePhoto"), removePhoto, "close"));
   }
 
   function findClipboardImageFile(clipboardData) {
@@ -5574,20 +5644,26 @@ self.phoneAssistant = function phoneAssistant(context) {
       const w = img.naturalWidth || img.width;
       const h = img.naturalHeight || img.height;
       if (!w || !h) return "";
-      const maxEdge = 1024;
-      const scale = Math.max(w, h) > maxEdge ? maxEdge / Math.max(w, h) : 1;
-      const targetW = Math.max(1, Math.round(w * scale));
-      const targetH = Math.max(1, Math.round(h * scale));
       const canvas = document.createElement("canvas");
-      canvas.width = targetW;
-      canvas.height = targetH;
       const ctx = canvas.getContext("2d");
       if (!ctx) return "";
-      ctx.drawImage(img, 0, 0, targetW, targetH);
-      const dataUrl = canvas.toDataURL("image/jpeg", 0.82);
-      const prefix = "data:image/jpeg;base64,";
-      if (!dataUrl.startsWith(prefix)) return "";
-      return dataUrl.slice(prefix.length);
+      // Try a clearer screenshot first. The bridge checks the final base64
+      // length, so a dense photo gets a smaller encoding before preview.
+      for (const edge of [1440, 1024, 768]) {
+        const scale = Math.min(1, edge / Math.max(w, h));
+        canvas.width = Math.max(1, Math.round(w * scale));
+        canvas.height = Math.max(1, Math.round(h * scale));
+        ctx.fillStyle = "white";
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        for (const quality of [.82, .65, .45]) {
+          const data = canvas.toDataURL("image/jpeg", quality);
+          if (!data.startsWith("data:image/jpeg;base64,")) return "";
+          const encoded = data.slice(data.indexOf(",") + 1);
+          if (!photoLimit || encoded.length <= photoLimit) return encoded;
+        }
+      }
+      return "";
     } catch {
       return "";
     } finally {
