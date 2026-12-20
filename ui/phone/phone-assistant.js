@@ -446,6 +446,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       gen: generation,
     };
     const toIde = !!provider && isPairedIdeId(provider.id);
+    const resume = toIde && provider.id === binding?.pendingProvider;
     const hadChat = !!chosen();
     const headingKey = toIde
       ? (hadChat ? "assistant.switchIdeTitle" : "assistant.useIdeTitle")
@@ -463,7 +464,7 @@ self.phoneAssistant = function phoneAssistant(context) {
         say("assistant.changed");
         return;
       }
-      void select(provider?.id ?? null, snap);
+      void select(provider?.id ?? null, snap, resume);
     });
     if (toIde) confirmBtn.dataset.confirmDestination = "ide";
     sheet(t(headingKey), node("p", "work-sub", noteText),
@@ -477,7 +478,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     }, { once: true });
   }
 
-  async function select(agent, snapshot = null) {
+  async function select(agent, snapshot = null, resume = false) {
     // The phone's own conversation starts and ends on the phone, the PC away.
     const local = isDirectId(agent) || (agent === null && !!binding?.direct);
     if (pending || !binding) return;
@@ -501,7 +502,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     const expectedScope = binding.scope;
     pending = true;
     paintInput();
-    const { status, value } = await request(endpoint, { action: "select", key: expectedKey, agent });
+    const { status, value } = await request(endpoint, { action: resume ? "resume" : "select", key: expectedKey, agent });
     if (start !== generation) return;
     pending = false;
     if (!binding || binding.key !== expectedKey || binding.agent !== expectedAgent || binding.scope !== expectedScope) {
@@ -521,8 +522,9 @@ self.phoneAssistant = function phoneAssistant(context) {
         ...(nextPairedIde ? { name: null, nameMax: 0 } : { name: named(value) }),
       };
       render();
+      if (resume) void read();
     } else {
-      say("assistant.changed");
+      say(value?.error === "action-changed" ? "answer.changed" : "assistant.changed");
       paintInput();
     }
     void refresh();
@@ -4566,6 +4568,21 @@ self.phoneAssistant = function phoneAssistant(context) {
     const problem = issue(text.trim(), binding?.maxTextBytes, { allowSlash: binding?.direct === true });
     const busy = pending || asking || binding?.inCall || checking === "call";
     if (card) card.node.inert = pending || !ready() || card.key !== binding?.key;
+    const delegated = binding?.direct && !asking && !pcUnavailable() && isPairedIdeId(binding.pendingProvider)
+      && binding.providers?.find((agent) => agent.id === binding.pendingProvider);
+    let resume = requests.querySelector(".work-request-open");
+    if (resume && resume.dataset.providerId !== delegated?.id) {
+      resume.remove();
+      resume = null;
+    }
+    if (delegated && !resume) {
+      resume = button("work-request-open", t("answer.pending") + " · " + providerDisplayName(delegated),
+        () => { if (binding?.pendingProvider === delegated.id) confirmSwitch(delegated); });
+      resume.dataset.providerId = delegated.id;
+      resume.append(icon("next"));
+      requests.append(resume);
+    }
+    if (resume) resume.disabled = busy || waiting;
     // While the assistant writes, on the phone or on a PC, the send button stops it.
     const stoppable = !!binding && (waiting || (asking && !card)) && !liveVoice;
     // Live voice listens with the field open: typing there ends it.

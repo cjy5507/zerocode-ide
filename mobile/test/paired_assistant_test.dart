@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -9,6 +10,7 @@ import 'package:zeroide_mobile/src/bridge.dart';
 import 'package:zeroide_mobile/src/controller.dart';
 import 'package:zeroide_mobile/src/direct_assistant.dart';
 import 'package:zeroide_mobile/src/oauth_flow.dart';
+import 'package:zeroide_mobile/src/paired_assistant.dart';
 import 'package:zeroide_mobile/src/store.dart';
 
 import 'fakes.dart';
@@ -1210,6 +1212,53 @@ void main() {
       {'id': 'direct:openrouter', 'name': 'OpenRouter'},
     ]);
     expect(rig.links, isEmpty);
+  });
+
+  test('opening a delegated question binds the original conversation without answering it', () async {
+    final direct = (await startPaired(signedIn: true)).direct;
+    final router = PairedAssistantRouter(random: Random(1));
+    final pc = <String, dynamic>{
+      'key': 'private-key',
+      'scope': 'thread',
+      'agent': 'first',
+      'providers': [
+        {'id': 'first', 'name': 'First'},
+      ],
+      'page': {
+        'status': 'asking',
+        'next': 0,
+        'events': [],
+        'pendingAction': {'actionId': 'req', 'tool': 'Read', 'target': 'README.md'},
+      },
+    };
+    router.updateFromBoard(
+      session: 1,
+      bridgeId: 1,
+      startPcStateVersion: router.pcStateVersion,
+      compatible: true,
+      board: {'mobileAccess': true, 'assistant': pc},
+      direct: direct,
+    );
+    expect(router.rememberDelegatedRequest('first', 'private-key', pc), isTrue);
+    final board = router.describe(direct, session: 1, bridgeId: 1, compatible: true);
+    expect(board['pendingProvider'], 'ide:first');
+    expect(board.toString(), isNot(contains('README.md')));
+    final reply = await router.apply(
+      session: 1,
+      bridgeId: 1,
+      direct: direct,
+      body: {'action': 'resume', 'key': direct.key, 'agent': 'ide:first'},
+      canUsePc: () => true,
+      sendToPc: (request) async {
+        expect(request, {'action': 'read', 'key': 'private-key', 'after': 0});
+        return (status: 200, value: pc);
+      },
+      refreshPageOpen: () {},
+    );
+    expect(reply.status, 200);
+    expect((reply.value as Map)['agent'], 'ide:first');
+    expect(router.hasActivePc, isTrue);
+    expect(router.pendingProvider, isNull);
   });
 
   test('PC asking pages sanitize pendingAction and forward confirmTool/cancelTool cleanly', () async {

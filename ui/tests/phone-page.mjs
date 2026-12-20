@@ -2885,6 +2885,36 @@ export async function testPhonePage(browser, ok) {
       } finally { await phone.close(); }
     });
 
+    await scene(ok, "resume a waiting delegation without selecting a new assistant", async () => {
+      const phone = await appPhone(browser, { bundle });
+      const { page, answer, sent } = phone;
+      const endpoint = "/api/assistant";
+      const providers = [{ id: "direct:openrouter", name: "Phone" }, { id: "ide:codex", name: "Codex" }];
+      const local = { key: "dk", scope: "ds", direct: true, providers, agent: providers[0].id, pendingProvider: providers[1].id };
+      const pc = { key: "pk", scope: "ps", pairedIde: true, providers, agent: providers[1].id };
+      const board = (assistant) => ({ ...listOf(NOW, true, []), workVersion: 2, mobileAccess: true, assistant });
+      try {
+        await answer("/api/status", 200, { name: "PC" });
+        await answer("/api/panes", 200, board(local));
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
+        await answer(endpoint, 200, { ...local, page: { events: [], next: 0, status: "idle" } });
+        const open = page.locator(".work-private .work-request-open");
+        ok("the phone offers the waiting PC by name", (await open.innerText()).includes("Codex"));
+        await open.click();
+        await page.locator('[data-confirm-destination="ide"]').click();
+        const calls = (await sent()).filter((one) => one.path === endpoint);
+        ok("explicit resume never sends an approval or starts a fresh chat", calls.length === 2 &&
+          calls[1].body.action === "resume" && calls[1].body.agent === pc.agent);
+        await answer(endpoint, 200, { ...pc, page: null });
+        await answer(endpoint, 200, { ...pc, page: { events: [], next: 0, status: "asking",
+          pendingAction: { actionId: "a1", tool: "Read", target: "README.md", label: "Read" } } });
+        await answer("/api/panes", 200, board(pc));
+        const card = page.locator(".work-requests .work-ask");
+        ok("the original PC request stays pending for an explicit choice", (await card.innerText()).includes("README.md") &&
+          !await open.count() && !(await sent()).some((m) => m.body?.action === "confirmTool") && !phone.faults.length);
+      } finally { await phone.close(); }
+    });
+
     await scene(ok, "pending requests on a folded project and in a private assistant", async () => {
       const phone = await appPhone(browser, { bundle, viewport: { width: 320, height: 640 } });
       const { page, sent, answer } = phone;

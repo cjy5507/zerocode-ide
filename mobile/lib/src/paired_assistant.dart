@@ -151,6 +151,8 @@ class PairedAssistantRouter {
   int? _grantSession;
   int? _grantBridgeId;
   String? _pcKey;
+  ({String agent, String scope, String action})? _delegated;
+
   int _pcMaxTextBytes = maxAssistantTextBytes;
   List<PairedPcProvider> _pcProviders = const [];
   _ActivePcBinding? _active;
@@ -164,10 +166,28 @@ class PairedAssistantRouter {
   bool get hasPcProviders => _pcKey != null && _pcProviders.isNotEmpty;
   String? get pcKey => _pcKey;
 
+  String? get pendingProvider => _delegated == null ? null : '$ideProviderPrefix${_delegated!.agent}';
+
+  // Retain only the routing information. The local model never sees PC
+  // prompts, choices or replies. A person opens them in the PC conversation.
+  bool rememberDelegatedRequest(String agent, String key, Map reply) {
+    if (_active != null || _selectingPc || key != _pcKey || reply['agent'] != agent) return false;
+    final scope = _opaqueToken(reply['scope']);
+    final page = reply['page'];
+    if (scope == null || page is! Map || page['status'] != 'asking') return false;
+    final action = _sanitizePendingAction(page['pendingAction']);
+    if (action == null) return false;
+    _delegated = (agent: agent, scope: scope, action: action['actionId'] as String);
+    _pcStateVersion++;
+    return true;
+  }
+
   /// Updates the cached PC key when a background delegation rotates it while
   /// no full PC chat binding is active.
   void syncPcKey(String nextKey) {
-    if (_active == null && _pcKey != null) {
+    if (_active == null && _pcKey != null && _pcKey != nextKey) {
+      _pcStateVersion++;
+      _delegated = null;
       _pcKey = nextKey;
     }
   }
@@ -218,6 +238,7 @@ class PairedAssistantRouter {
     _lastCredentials = next;
     final localChanged = reconcileLocalSelection(direct);
     if (credsChanged) {
+      _delegated = null;
       _selectingPc = false;
       _selectingGen = null;
       _selectingDirectKey = null;
@@ -232,6 +253,7 @@ class PairedAssistantRouter {
     _grantSession = null;
     _grantBridgeId = null;
     _pcKey = null;
+    _delegated = null;
     _pcMaxTextBytes = maxAssistantTextBytes;
     _pcProviders = const [];
     _active = null;
@@ -279,6 +301,12 @@ class PairedAssistantRouter {
     final maxTextBytes = _sanitizeMaxTextBytes(raw['maxTextBytes']);
     _grantSession = session;
     _grantBridgeId = bridgeId;
+    if (rawKey != _pcKey ||
+        _delegated?.scope != rawScope ||
+        _delegated?.agent != raw['agent'] ||
+        !providers.any((p) => p.rawId == _delegated?.agent)) {
+      _delegated = null;
+    }
     _pcKey = rawKey;
     _pcMaxTextBytes = maxTextBytes;
     _pcProviders = providers;
@@ -336,6 +364,7 @@ class PairedAssistantRouter {
     }
     final local = Map<String, dynamic>.of(direct.describe());
     local['providers'] = providers;
+    if (pendingProvider != null) local['pendingProvider'] = pendingProvider;
     return local;
   }
 
@@ -356,7 +385,7 @@ class PairedAssistantRouter {
     final action = body?['action'];
     if (body == null || action is! String) return _invalid;
 
-    if (action == 'select') {
+    if (action == 'select' || action == 'resume') {
       return _applySelect(
         session: session,
         bridgeId: bridgeId,
@@ -422,6 +451,9 @@ class PairedAssistantRouter {
     final agent = body['agent'];
     if (key is! String || (agent != null && agent is! String)) return _invalid;
 
+    if (body['action'] == 'resume' && (pendingProvider == null || agent != pendingProvider)) {
+      return _refuse('assistant-changed');
+    }
     if (agent is String && agent.startsWith(ideProviderPrefix)) {
       return _selectPc(
         session: session,
@@ -501,6 +533,7 @@ class PairedAssistantRouter {
     final pcKey = _pcKey;
     if (pcKey == null) return _refuse('assistant-unavailable');
 
+    final resume = requestedAgent == pendingProvider ? _delegated : null;
     final directKeyBefore = direct.key;
     final directAgentBefore = direct.agent;
     final wasBlocking = blocksDirectTools(direct);
@@ -513,7 +546,12 @@ class PairedAssistantRouter {
 
     final Reply reply;
     try {
-      reply = await sendToPc({'action': 'select', 'key': pcKey, 'agent': rawId});
+      // Selecting starts a new chat on the PC. Read the waiting one in place.
+      reply = await sendToPc(
+        resume == null
+            ? {'action': 'select', 'key': pcKey, 'agent': rawId}
+            : {'action': 'read', 'key': pcKey, 'after': 0},
+      );
     } finally {
       if (_selectingGen == gen) {
         _selectingPc = false;
@@ -561,6 +599,22 @@ class PairedAssistantRouter {
       _syncPageOpen(direct, wasBlocking, refreshPageOpen);
       return _refuse('assistant-changed');
     }
+
+    if (resume != null) {
+      final page = _sanitizePage(value['page']);
+      final action = page?['pendingAction'];
+      if (resume != _delegated ||
+          pcKey != _pcKey ||
+          nextRawKey != pcKey ||
+          nextRawScope != resume.scope ||
+          action is! Map ||
+          action['actionId'] != resume.action) {
+        if (resume == _delegated) _delegated = null;
+        _syncPageOpen(direct, wasBlocking, refreshPageOpen);
+        return _refuse('action-changed');
+      }
+    }
+    _delegated = null;
 
     // Stop any in-flight direct run or pending tool approval while keeping
     // saved phone conversations, phone access settings, and credentials intact.

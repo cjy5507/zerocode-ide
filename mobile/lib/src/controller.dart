@@ -1043,6 +1043,9 @@ class AppController extends ChangeNotifier {
     if (!_canUsePcAssistant(session, bridgeId)) {
       throw const ToolUnavailableError('Paired PC is not connected.');
     }
+    if (_pairedAssistant.pendingProvider != null) {
+      return 'A PC request needs the person’s reply in Assistant. Do not start another delegation.';
+    }
     final initialKey = _pairedAssistant.pcKey;
     if (initialKey == null) {
       throw const ToolUnavailableError('Paired PC assistant is unavailable.');
@@ -1118,7 +1121,11 @@ class AppController extends ChangeNotifier {
         return replyText.length > 6000 ? replyText.substring(0, 6000) : replyText;
       }
       if (status == 'asking') {
-        return 'The PC agent is waiting for tool approval in the IDE/Work tab.';
+        if (_canUsePcAssistant(session, bridgeId) &&
+            _pairedAssistant.rememberDelegatedRequest(normalized, readKey, body)) {
+          return 'A PC request needs the person’s reply in Assistant. Open the waiting PC conversation on the phone.';
+        }
+        return 'The PC agent is waiting for a request that cannot be answered on this phone.';
       }
       if (status == 'failed' || status == 'ended') {
         final failure = page['failure'];
