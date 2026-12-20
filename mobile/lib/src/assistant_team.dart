@@ -42,6 +42,13 @@ class ResearchTeam {
     return ResearchTeam(lead: lead, members: chosen.toList(), turn: turn, search: search, discuss: discuss);
   }
 
+  Map<String, dynamic> get selection => {
+    'lead': lead.id,
+    'ids': [for (final member in members) member.id],
+    'search': search,
+    'discuss': discuss,
+  };
+
   Map<String, Object> get view => {
     'lead': lead.label,
     'leadId': lead.id,

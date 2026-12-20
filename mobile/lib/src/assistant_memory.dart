@@ -297,7 +297,7 @@ class AssistantMemoryStore {
 /// provider's own blocks. Its system words are fixed by its first message,
 /// so a later rename never changes what a provider cached for it.
 class AssistantThread {
-  AssistantThread({required this.id, required this.at, this.system, List<Map<String, Object?>>? log})
+  AssistantThread({required this.id, required this.at, this.system, this.keptTeam, List<Map<String, Object?>>? log})
     : log = log ?? [];
 
   final String id;
@@ -306,6 +306,10 @@ class AssistantThread {
   /// The words the conversation began with, the assistant's name in them;
   /// null until its first message.
   String? system;
+
+  // Only the stable provider ids and options belong to this conversation.
+  // A new question always starts a fresh run, with a fresh delivery key.
+  Map<String, dynamic>? keptTeam;
   final List<Map<String, Object?>> log;
 
   String get title {
@@ -332,7 +336,7 @@ class AssistantThread {
         kept.add({'role': entry['role'], 'text': cut.text, 'at': entry['at']});
       }
     }
-    return {'id': id, 'at': at, 'system': ?system, 'log': kept.reversed.toList()};
+    return {'id': id, 'at': at, 'system': ?system, 'keptTeam': ?keptTeam, 'log': kept.reversed.toList()};
   }
 
   static AssistantThread? fromJson(Object? json) {
@@ -344,6 +348,7 @@ class AssistantThread {
     return AssistantThread(
       id: json['id'] as String,
       at: json['at'] as int,
+      keptTeam: json['keptTeam'] is Map<String, dynamic> ? json['keptTeam'] as Map<String, dynamic> : null,
       system: system is String && !system.contains('Saved personal notes about the person (frozen at session start):')
           ? system : null,
       log: [

@@ -3969,6 +3969,68 @@ export async function testPhonePage(browser, ok) {
       } finally { await phone.close(); }
     });
 
+    await scene(ok, "keep a team for one conversation across multiple sends", async () => {
+      const phone = await appPhone(browser, { bundle, viewport: { width: 390, height: 844 }, colorScheme: "dark" });
+      const { page, answer, sent } = phone;
+      const path = "/api/assistant";
+      const providers = [{id:"direct:gemini", name:"Gemini"}, {id:"direct:anthropic", name:"Claude"}, {id:"direct:openai", name:"OpenAI"}];
+      const agent = {key:"k0", direct:true, automation:true, scope:"thread", agent:providers[0].id, providers,
+        tools:[{tools:[{wire:"web_search",available:true,on:true}]}]};
+      const board = () => ({ ...listOf(NOW, false, []), workVersion: 2, assistant: agent });
+      const actions = async (action) => (await sent()).filter((m) => m.body?.action === action).map((m) => m.body);
+      const team = page.locator(".work-team-pick");
+      const sheet = page.locator("dialog.work-sheet[open]");
+      const keep = sheet.locator("[data-keep-team]");
+      const member = sheet.locator(".work-team-member");
+      const snap = async (name) => {
+        if (process.env.PHONE_SHOTS) await page.screenshot({ path: join(process.env.PHONE_SHOTS, name + ".png"), animations: "disabled" });
+      };
+      try {
+        await answer("/api/status", 200, { name: "PC" });
+        await answer("/api/panes", 200, board());
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
+        await answer(path,200,{...agent,page:{next:0,events:[],status:"idle"}});
+        await team.click();
+        ok("keeping a team is an explicit choice", await keep.getAttribute("aria-checked") === "false");
+        await member.first().click();
+        await member.last().click();
+        await sheet.locator("[data-team-search]").click();
+        await keep.click();
+        await snap("team-keep");
+        await sheet.locator(".work-primary").click();
+        const [save] = await actions("setTeam");
+        ok("only a saved team configuration crosses the local bridge on Apply", save.team.join() === "direct:anthropic,direct:openai" &&
+          save.search && save.discuss && !(await actions("send")).length);
+        agent.keptTeam = {lead:agent.agent,ids:save.team,search:true,discuss:true};
+        agent.key = "k1";
+        await answer(path,200,{...agent,saved:true,page:null});
+        for (let n=1; n<=2; n++) {
+          const text = n === 1 ? "함께 비교해 줘" : "다른 방법도 찾아줘";
+          await page.locator(".work-editor .work-entry").fill(text);
+          await page.locator(".work-private .work-send").click();
+          agent.key = "k" + (n+1);
+          await answer(path,200,{...agent,page:null});
+          await answer(path,200,{...agent,page:{next:n*2,events:[{role:"user",text},{role:"assistant",text:"정리했어요."}],status:"idle"}});
+        }
+        await page.clock.runFor(5000);
+        await answer("/api/panes",200,board());
+        await snap("team-kept");
+        const asks = await actions("send");
+        ok("both questions use the same team and options with fresh keys", asks.length === 2 &&
+          asks.every((a,i) => a.key === "k" + (i+1) && a.team.join() === save.team.join() && a.discuss && a.search) &&
+          await team.getAttribute("aria-pressed") === "true" && (await team.innerText()).includes("유지"));
+        await team.click();
+        ok("reopening the picker restores participants and all switches", await sheet.locator(".work-team-member[aria-pressed=true]").count() === 2 &&
+          await sheet.locator('[role=switch][aria-checked=true]').count() === 3);
+        await sheet.locator(".work-choice").filter({hasText:await said(page,"team.solo")}).click();
+        await answer(path,200,{...agent,key:"k4",keptTeam:null,saved:true,page:null});
+        await page.locator(".work-editor .work-entry").fill("혼자 답해 줘");
+        await page.locator(".work-private .work-send").click();
+        ok("turning off a saved team keeps the next message with the lead", (await actions("setTeam")).at(-1).team === null &&
+          !("team" in (await actions("send")).at(-1)) && !phone.faults.length, phone.faults.join("\n"));
+      } finally { await phone.close(); }
+    });
+
     await scene(ok, "team research stays explicit and shows real assignments", async () => {
       const phone = await appPhone(browser, { bundle, viewport: { width: 390, height: 844 }, colorScheme: "dark" });
       const { page, answer, sent } = phone;
@@ -4006,7 +4068,7 @@ export async function testPhonePage(browser, ok) {
         await discuss.click();
         ok("peer review can be turned off without dropping members", await discuss.getAttribute("aria-checked") === "false");
         await discuss.click();
-        await sheet.locator('[role="switch"]:not([data-discussion])').click();
+        await sheet.locator('[data-team-search]').click();
         await snap("team-choose");
         await sheet.locator(".work-primary").click();
         ok("choosing a team makes no model requests", !(await messages()).length);

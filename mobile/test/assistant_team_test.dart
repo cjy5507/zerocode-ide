@@ -154,6 +154,83 @@ void main() {
     },
   );
 
+  test('team selection survives key changes and reopening its conversation, but stays out of other chats', () async {
+    final members = [a.id, b.id];
+    final initialKey = direct.key;
+    final saved = await post(direct, {'action': 'setTeam', 'team': members, 'search': true, 'discuss': true});
+    final expected = {'lead': lead.id, 'ids': members, 'search': true, 'discuss': true};
+    expect(saved['keptTeam'], expected);
+    expect(saved['key'], isNot(initialKey));
+    expect(gemini.asked, isEmpty);
+    expect((await direct.apply({'action': 'send', 'key': initialKey, 'text': 'stale', 'team': members})).status, 409);
+    for (final question in ['Compare rail services', 'How about weekends?']) {
+      final key = direct.key;
+      gemini.replies
+        ..add(geminiReply({'text': plan}))
+        ..add(geminiReply({'text': 'Together'}));
+      anthropic.replies
+        ..add(claudeText('schedule'))
+        ..add(claudeText('timing'));
+      openai.replies
+        ..add(codexText('cost'))
+        ..add(codexText('tickets'));
+      await post(direct, {'action': 'send', 'text': question, 'team': members, 'search': true, 'discuss': true});
+      expect((await settled(direct))['team']['phase'], 'done');
+      expect(direct.key, isNot(key));
+      expect(direct.describe()['keptTeam'], expected);
+    }
+    expect(anthropic.asked, hasLength(4));
+    expect(openai.asked, hasLength(4));
+    expect(web.searches, hasLength(4));
+    final id = ((await post(direct, {'action': 'threads'}))['threads'] as List).single['id'];
+    expect((await post(direct, {'action': 'newThread'}))['keptTeam'], isNull);
+    final resumed = DirectAssistantService(
+      store: OAuthCredentialStore(vault),
+      threads: AssistantThreadStore(vault),
+      client: gemini.client(),
+    );
+    addTearDown(resumed.dispose);
+    await resumed.load();
+    resumed.select(a.id);
+    expect((await post(resumed, {'action': 'openThread', 'id': id}))['keptTeam'], isNull);
+    resumed.select(lead.id);
+    expect((await post(resumed, {'action': 'openThread', 'id': id}))['keptTeam'], expected);
+    expect((await post(resumed, {'action': 'setTeam', 'team': null}))['keptTeam'], isNull);
+    expect((await AssistantThreadStore(vault).load()).threads.single.keptTeam, isNull);
+  });
+
+  test('lost access and changed participants do not reuse a saved selection', () async {
+    final select = {
+      'action': 'setTeam',
+      'key': direct.key,
+      'team': [a.id, b.id],
+      'discuss': true,
+    };
+    for (final list in [
+      [a.id, a.id],
+      [a.id, lead.id],
+      ['ide:claude', b.id],
+    ]) {
+      expect((await direct.apply({...select, 'team': list})).status, 409);
+    }
+    await post(direct, {'action': 'setAutomation', 'on': false});
+    expect((await direct.apply({...select, 'search': true})).status, 409);
+    expect((await direct.apply(select)).status, 200);
+    final oldKey = direct.key;
+    await direct.connect(const OAuthCredential(provider: a, accessToken: 'replacement-test-credential'));
+    expect(direct.describe()['keptTeam'], isNull);
+    expect(
+      (await direct.apply({
+        'action': 'send',
+        'text': 'old',
+        'key': oldKey,
+        'team': [a.id, b.id],
+      })).status,
+      409,
+    );
+    expect(gemini.asked, isEmpty);
+  });
+
   Future<void> start({bool search = true, bool discuss = false}) async {
     gemini.replies.add(geminiReply({'text': plan}));
     anthropic.replies.add([hold, ...claudeText('rail takes two hours')]);

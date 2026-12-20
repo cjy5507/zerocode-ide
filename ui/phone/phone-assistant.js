@@ -125,7 +125,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   let asking = false;
   let styleUpdated = false;
   let teamButton;
-  let teamChoice = null;
+  let oneShotTeam = null;
   let teamReport = null;
   let requests;
   let storage = null;
@@ -287,7 +287,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     pickedSkill = "";
     card = null;
     asking = styleUpdated = false;
-    teamChoice = teamReport = null;
+    oneShotTeam = teamReport = null;
     storage = null;
     storageNode = null;
     syncSheetStorage = null;
@@ -4418,6 +4418,29 @@ self.phoneAssistant = function phoneAssistant(context) {
         : button("work-choice", t("device.settings"), access, "settings"));
   }
 
+  const keptTeam = () => binding?.direct && binding.keptTeam?.lead === binding.agent ? binding.keptTeam : null;
+  const activeTeam = () => oneShotTeam ?? keptTeam();
+  const teamPayload = (choice) => ({ team: choice.ids, search: choice.search, discuss: choice.discuss });
+
+  async function applyTeam(choice, keep, stamp) {
+    dismiss();
+    if (!binding?.direct || stamp !== teamStamp()) return say("assistant.changed");
+    if (keep || keptTeam()) {
+      const value = await threadAction({ action: "setTeam", ...(keep ? teamPayload(choice) : { team: null }) });
+      if (!value || !binding?.direct || value.scope !== binding.scope || value.key !== binding.key) return;
+      binding.keptTeam = value.keptTeam ?? null;
+      if (value.saved === false || (keep && !keptTeam())) {
+        failure = "team.saveFailed";
+        paintInput();
+        return;
+      }
+    }
+    failure = "";
+    oneShotTeam = !keep && choice ? { ...choice, stamp: teamStamp() } : null;
+    paintInput();
+    editor?.focus();
+  }
+
   const teammates = () => (binding?.providers || []).filter((p) => isDirectId(p.id) && p.id !== binding.agent);
   const teamStamp = () => JSON.stringify([binding?.key, binding?.scope, binding?.agent, teammates().map((p) => p.id)]);
 
@@ -4428,30 +4451,38 @@ self.phoneAssistant = function phoneAssistant(context) {
     if (!members.length) return sheet(t("team.title"), title, node("p", "work-sub", t("team.connect")),
       button("work-primary", t("assistant.accounts"), () => void accounts()));
     const stamp = teamStamp();
-    const included = new Set(teamChoice?.ids ?? []);
+    const selected = activeTeam();
+    const included = new Set(selected?.ids ?? []);
+    let keep = !!keptTeam();
     const canSearch = toolRows().some((one) => one.wire === "web_search" && one.available && one.on);
-    let search = canSearch && teamChoice?.search === true;
-    let discuss = teamChoice?.discuss ?? true;
-    const discussion = button("work-choice", node("span", "work-body", t("team.debate"),
-      node("span", "work-sub", t("team.debateHint"))), () => {
-      discuss = !discuss;
-      discussion.setAttribute("aria-checked", String(discuss));
-    });
+    let search = canSearch && selected?.search === true;
+    let discuss = selected?.discuss ?? true;
+    function option(label, hint, checked, change) {
+      const control = button("work-choice", node("span", "work-body", t(label),
+        ...(hint ? [node("span", "work-sub", t(hint))] : [])), () => {
+        checked = !checked;
+        control.setAttribute("aria-checked", String(checked));
+        change(checked);
+      });
+      control.setAttribute("role", "switch");
+      control.setAttribute("aria-checked", String(checked));
+      return control;
+    }
+    const discussion = option("team.debate", "team.debateHint", discuss, (on) => { discuss = on; });
     discussion.dataset.discussion = "true";
-    discussion.setAttribute("role", "switch");
-    discussion.setAttribute("aria-checked", String(discuss));
+    const retain = option("team.keep", "team.keepHint", keep, (on) => {
+      keep = on;
+      refreshApply();
+    });
+    retain.dataset.keepTeam = "true";
     const apply = button("work-primary", "", () => {
       if (!apply.isConnected || !included.size) return;
-      dismiss();
-      if (stamp !== teamStamp() || !binding?.direct) return say("assistant.changed");
-      teamChoice = { ids: [...included], search, discuss: included.size > 1 && discuss, stamp };
-      paintInput();
-      editor.focus();
+      void applyTeam({ ids: [...included], search, discuss: included.size > 1 && discuss }, keep, stamp);
     });
     function refreshApply() {
       discussion.hidden = included.size < 2;
       apply.disabled = !included.size;
-      apply.textContent = t("team.apply", { n: included.size + 1 });
+      apply.textContent = t(keep ? "team.keepApply" : "team.apply", { n: included.size + 1 });
     }
     const choices = members.map((member) => {
       const row = button("work-choice work-team-member", member.name, () => {
@@ -4465,21 +4496,13 @@ self.phoneAssistant = function phoneAssistant(context) {
       row.setAttribute("aria-pressed", String(included.has(member.id)));
       return row;
     });
-    const web = button("work-choice", t("team.search"), () => {
-      search = !search;
-      web.setAttribute("aria-checked", String(search));
-    });
-    web.setAttribute("role", "switch");
-    web.setAttribute("aria-checked", String(search));
+    const web = option("team.search", "", search, (on) => { search = on; });
+    web.dataset.teamSearch = "true";
     refreshApply();
     sheet(t("team.title"), title, ...choices,
       ...(canSearch ? [web] : [node("p", "work-sub", t("team.noSearch"))]),
-      discussion, node("p", "work-sub", t("team.notice")), apply,
-      ...(teamChoice ? [button("work-choice", t("team.solo"), () => {
-        teamChoice = null;
-        dismiss();
-        paintInput();
-      })] : []));
+      discussion, retain, node("p", "work-sub", t("team.notice")), apply,
+      ...(selected ? [button("work-choice", t("team.solo"), () => void applyTeam(null, false, stamp))] : []));
   }
 
   // Keep each speaker's node across deltas. Only the spoken text streams.
@@ -4749,15 +4772,17 @@ self.phoneAssistant = function phoneAssistant(context) {
     const starters = log.querySelector(".work-starters");
     if (starters) starters.hidden = !!text.trim() || !!photo || listening || liveVoice;
     if (teamButton) {
-      if (teamChoice && teamChoice.stamp !== teamStamp()) {
-        teamChoice = null;
+      if (oneShotTeam && oneShotTeam.stamp !== teamStamp()) {
+        oneShotTeam = null;
         failure = "assistant.changed";
       }
-      teamButton.disabled = pending || asking || waiting || listening || liveVoice || (!!photo && !teamChoice);
-      teamButton.setAttribute("aria-pressed", String(!!teamChoice));
-      teamButton.textContent = t("team.button") + (teamChoice ? " " + (teamChoice.ids.length + 1) : "");
+      const choice = activeTeam();
+      teamButton.disabled = pending || asking || waiting || listening || liveVoice || (!!photo && !choice);
+      teamButton.setAttribute("aria-pressed", String(!!choice));
+      teamButton.textContent = keptTeam() ? t("team.kept", { n: choice.ids.length + 1 })
+        : t("team.button") + (choice ? " " + (choice.ids.length + 1) : "");
     }
-    const problem = teamChoice && photo ? t("team.textOnly") :
+    const problem = activeTeam() && photo ? t("team.textOnly") :
       issue(text.trim(), binding?.maxTextBytes, { allowSlash: binding?.direct === true });
     const busy = pending || asking || binding?.inCall || checking === "call";
     if (card) card.node.inert = pending || !ready() || card.key !== binding?.key;
@@ -4855,8 +4880,8 @@ self.phoneAssistant = function phoneAssistant(context) {
 
   async function post(words, options = {}) {
     if (pending || waiting || asking || !ready() || !words || issue(words, binding?.maxTextBytes, { allowSlash: binding?.direct === true })) return;
-    const choice = teamChoice;
-    if (choice && (choice.stamp !== teamStamp() || !binding.direct || photo)) return say("assistant.changed");
+    const choice = activeTeam();
+    if (choice && (!binding.direct || photo || (oneShotTeam && oneShotTeam.stamp !== teamStamp()))) return say("assistant.changed");
     const start = generation;
     pending = true;
     clearTimeout(timer);
@@ -4870,7 +4895,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       text: words,
       ...(photo ? { photo: photo.data } : {}),
       ...(options.voiceTurn === true && binding?.direct ? { voiceTurn: true } : {}),
-      ...(choice ? { team: choice.ids, search: choice.search, discuss: choice.discuss } : {}),
+      ...(choice ? teamPayload(choice) : {}),
     });
     if (start !== generation) return;
     pending = false;
@@ -4880,7 +4905,7 @@ self.phoneAssistant = function phoneAssistant(context) {
         teamReport.node.open = false;
         turns[teamReport.turn].teamNode = teamReport.node;
       }
-      teamReport = teamChoice = null;
+      teamReport = oneShotTeam = null;
       waiting = true;
       if (spoken === "reply") reply = { from: turns.length, said: 0, spoke: false, fenced: false, code: false };
       text = editor.value = "";
@@ -5692,7 +5717,7 @@ self.phoneAssistant = function phoneAssistant(context) {
 
   return {
     open, hide, sync, pause, resume, reset,
-    hasUnsentInput: () => !!(text.trim() || photo || pending || waiting || teamChoice || binding?.inCall || stream || (card?.draft && context.hasDraftAnswer(card.draft))),
+    hasUnsentInput: () => !!(text.trim() || photo || pending || waiting || oneShotTeam || binding?.inCall || stream || (card?.draft && context.hasDraftAnswer(card.draft))),
     inCall: () => !!binding?.inCall && !isPairedIde(),
     canAccess: () => !!(device && chosen() && !isPairedIde()),
     openAccess: () => { if (device && chosen() && !isPairedIde()) access(); },

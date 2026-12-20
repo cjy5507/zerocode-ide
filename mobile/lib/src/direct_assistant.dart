@@ -1528,6 +1528,20 @@ class DirectAssistantService extends ChangeNotifier {
 
   final _authEpoch = <DirectProvider, int>{};
 
+  void _forgetTeamsUsing(DirectProvider provider) {
+    var changed = false;
+    for (final thread in {..._book.threads, _thread, ?_deleted?.thread}) {
+      final saved = thread.keptTeam;
+      final members = saved?['ids'];
+      if (saved?['lead'] == provider.id || (members is List && members.contains(provider.id))) {
+        thread.keptTeam = null;
+        if (identical(thread, _thread)) _key = _token();
+        changed = true;
+      }
+    }
+    if (changed) _persist();
+  }
+
   int _bumpAuthEpoch(DirectProvider provider) {
     final team = _team;
     if (team != null && _status == 'working' && (team.lead == provider || team.members.contains(provider))) {
@@ -1592,6 +1606,7 @@ class DirectAssistantService extends ChangeNotifier {
         _listed.remove(road);
       }
     }
+    if (previous == null || switchedEndpoint || !_sameAuth(previous, saved)) _forgetTeamsUsing(saved.provider);
     _credentials = {..._credentials, saved.provider: saved};
     // Switching endpoints ends the open conversation so nothing replays to the
     // new server before explicit selection.
@@ -1612,6 +1627,7 @@ class DirectAssistantService extends ChangeNotifier {
     final credential = _credentials[provider];
     await _store.remove(provider);
     if ((_authEpoch[provider] ?? 0) != epoch) return;
+    _forgetTeamsUsing(provider);
     _credentials = {..._credentials}..remove(provider);
     if (provider == DirectProvider.openAiApi) {
       _resetOpenAiCatalog();
@@ -2109,38 +2125,30 @@ class DirectAssistantService extends ChangeNotifier {
     };
   }
 
-  /// The page's binding, as `/api/panes` carries `assistant`.
-  Map<String, dynamic> describe() => {
+  Map<String, dynamic> _binding() => {
     'direct': true,
-    'providers': providers,
     'scope': _scope,
     'key': _key,
     'agent': _agent?.id,
+    'keptTeam': _keptTeam,
     'name': _book.name,
     'nameMax': AssistantThreadStore.maxName,
     'maxTextBytes': maxAssistantTextBytes,
     ..._options(),
+  };
+
+  /// The page's binding, as the board carries it.
+  Map<String, dynamic> describe() => {
+    ..._binding(),
+    'providers': providers,
     ..._access(),
     'voice': null,
     'inCall': false,
     'hasCall': false,
   };
 
-  Reply _ok(Object? page, [Map<String, Object?> extra = const {}]) => (
-    status: 200,
-    value: {
-      'direct': true,
-      'key': _key,
-      'scope': _scope,
-      'agent': _agent?.id,
-      'name': _book.name,
-      'nameMax': AssistantThreadStore.maxName,
-      'maxTextBytes': maxAssistantTextBytes,
-      ..._options(),
-      ...extra,
-      'page': page,
-    },
-  );
+  Reply _ok(Object? page, [Map<String, Object?> extra = const {}]) =>
+      (status: 200, value: {..._binding(), ...extra, 'page': page});
 
   static Reply _refuse(String reason) => (status: 409, value: {'error': reason});
   static const Reply _invalid = (status: 400, value: {'error': 'invalid-assistant-request'});
@@ -2167,6 +2175,8 @@ class DirectAssistantService extends ChangeNotifier {
         return _ok(null);
       case 'setOptions':
         return _setOptions(body);
+      case 'setTeam':
+        return _setTeam(body);
       case 'send':
         final voiceTurn = body['voiceTurn'] == true;
         return _send(body, voiceTurn: voiceTurn);
@@ -2307,6 +2317,10 @@ class DirectAssistantService extends ChangeNotifier {
     _scope = _token();
     _key = _token();
     _thread = thread;
+    final saved = thread.keptTeam;
+    if (saved != null && saved['lead'] == _agent?.id) {
+      thread.keptTeam = _selectTeam(saved['ids'], saved['search'], saved['discuss'])?.selection;
+    }
     _team = null;
     _styleUpdated = false;
     _history.clear();
@@ -3155,6 +3169,38 @@ class DirectAssistantService extends ChangeNotifier {
 
   static bool _isJpeg(String photo) => isValidJpegBase64(photo);
 
+  Map<String, dynamic>? get _keptTeam => _thread.keptTeam?['lead'] == _agent?.id ? _thread.keptTeam : null;
+
+  ResearchTeam? _selectTeam(Object? ids, Object? search, Object? discuss) {
+    final lead = _agent;
+    if (lead == null || (search != null && search is! bool) || (discuss != null && discuss is! bool)) return null;
+    return ResearchTeam.select(
+      lead: lead,
+      connected: _credentials,
+      members: ids,
+      turn: _log.length,
+      search: search == true,
+      discuss: discuss == true,
+    );
+  }
+
+  Future<Reply> _setTeam(Map<String, dynamic> body) async {
+    if (_agent == null || !body.containsKey('team')) return _invalid;
+    if (_status == 'working' || _pending != null) return _refuse('assistant-busy');
+    final selected = _selectTeam(body['team'], body['search'], body['discuss']);
+    if (body['team'] != null && selected == null) return _refuse('team-changed');
+    if (selected?.search == true && !_canResearchWeb) return _refuse('phone-access-off');
+    final thread = _thread;
+    final previous = thread.keptTeam;
+    thread.keptTeam = selected?.selection;
+    final key = _key = _token();
+    // Empty conversations first join the saved book on their first message.
+    final saved = thread.log.isEmpty || (await _threads?.save(_book) ?? false);
+    if (key != _key || thread != _thread) return _refuse('assistant-changed');
+    if (!saved && selected != null) thread.keptTeam = previous;
+    return _ok(null, {'saved': saved});
+  }
+
   Future<Reply> _send(Map<String, dynamic> body, {bool voiceTurn = false}) async {
     final provider = _agent;
     if (provider == null || !_credentials.containsKey(provider)) return _refuse('assistant-unavailable');
@@ -3168,23 +3214,9 @@ class DirectAssistantService extends ChangeNotifier {
     if (photo != null && (photo is! String || !_isJpeg(photo))) return _refuse('photo-invalid');
     ResearchTeam? team;
     if (body.containsKey('team') || body.containsKey('search') || body.containsKey('discuss')) {
-      if (photo != null ||
-          _pending != null ||
-          _status == 'asking' ||
-          (body['discuss'] != null && body['discuss'] is! bool) ||
-          (body['search'] != null && body['search'] is! bool)) {
-        return _invalid;
-      }
-      final search = body['search'] == true;
-      if (search && !_canResearchWeb) return _refuse('phone-access-off');
-      team = ResearchTeam.select(
-        lead: provider,
-        connected: _credentials,
-        members: body['team'],
-        turn: _log.length,
-        search: search,
-        discuss: body['discuss'] == true,
-      );
+      if (photo != null || _pending != null || _status == 'asking') return _invalid;
+      if (body['search'] == true && !_canResearchWeb) return _refuse('phone-access-off');
+      team = _selectTeam(body['team'], body['search'], body['discuss']);
       if (team == null) return _refuse('team-changed');
     }
     _team = team;
