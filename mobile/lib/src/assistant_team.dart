@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import 'oauth_flow.dart';
+import 'web_evidence.dart';
 
 /// Only final answers use the phone's visual vocabulary. Planner tool JSON
 /// and short teammate exchanges keep their own formats.
@@ -172,7 +173,7 @@ class ResearchTeam {
                 evidence = null;
               }
               if (!current()) return;
-              job.sources = _sources(evidence);
+              job.sources = (WebEvidence()..add(evidence)).urls;
             }
             job.state = 'working';
             changed();
@@ -267,27 +268,6 @@ class ResearchTeam {
     }
   }
 
-  static List<String> _sources(String? raw) {
-    if (raw == null) return const [];
-    try {
-      final data = jsonDecode(raw);
-      if (data is! Map) return const [];
-      final urls = <String>{};
-      for (final group in ['news', 'results']) {
-        final rows = data[group];
-        if (rows is! List) continue;
-        for (final row in rows) {
-          final rawUrl = row is Map ? row['url'] : null;
-          if (rawUrl is! String || rawUrl.length > 512) continue;
-          final uri = Uri.tryParse(rawUrl);
-          if (uri != null && uri.scheme == 'https' && uri.host.isNotEmpty && uri.userInfo.isEmpty) urls.add(rawUrl);
-        }
-      }
-      return urls.take(8).toList();
-    } on FormatException {
-      return const [];
-    }
-  }
 }
 
 class _Assignment {

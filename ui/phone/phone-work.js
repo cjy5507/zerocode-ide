@@ -2416,7 +2416,8 @@ self.phoneWork = function phoneWork(context) {
       if (label && label.textContent !== name) label.textContent = name;
     },
     ...context, node, icon, agentMark, button, entry, issue, sheet, dismiss, empty, permissions, accessHint, pace: PACE,
-    place, prose, smooth, follower, haptic, once, openLink,
+    place, prose, smooth, follower, haptic, once, openLink, publicAddress,
+    newTask,
     seeWork: () => go("list"),
   });
   document.addEventListener("visibilitychange", () => {

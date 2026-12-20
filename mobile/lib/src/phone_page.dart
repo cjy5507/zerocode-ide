@@ -10,6 +10,7 @@ import 'package:webview_flutter_wkwebview/webview_flutter_wkwebview.dart';
 import 'answer_link.dart';
 import 'bridge.dart';
 import 'device_actions.dart';
+import 'document_input.dart';
 import 'figure_pdf.dart';
 import 'words.dart';
 
@@ -73,7 +74,11 @@ class _PhonePageState extends State<PhonePage> {
       final response = await _web.runJavaScriptReturningResult('window.zeroideHasUnsentInput()');
       return response != false && response != 0 && response != 'false';
     };
-    _device = DeviceActions(previewSpeech: _bridge.previewSpeech, openAnswerLink: _openAnswerLink);
+    _device = DeviceActions(
+      previewSpeech: _bridge.previewSpeech,
+      openAnswerLink: _openAnswerLink,
+      pickDocument: () async => mounted && _shown && !_stopped ? pickDocument(context) : null,
+    );
     _bridge.onDevice = _device.run;
     _bridge.previewFigure = (jpeg) async {
       if (mounted && _shown && !_stopped && !_openingLink) await previewFigurePdf(context, jpeg);

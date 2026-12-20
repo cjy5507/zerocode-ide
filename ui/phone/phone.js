@@ -147,7 +147,7 @@
       // A link waits on the person's choice in the app's own dialog, and the app
       // bounds the launch itself and always answers: no deadline here may end that
       // consent early and leave an error on screen after the person cancels.
-      const timer = method === "DEVICE" && path === "openLink" ? null : setTimeout(() => appSettle(id, 0, null), APP_REPLY_MS);
+      const timer = method === "DEVICE" && (path === "openLink" || path === "pickDocument") ? null : setTimeout(() => appSettle(id, 0, null), APP_REPLY_MS);
       appWaiting.set(id, { resolve, preview, timer });
       try {
         bridge.postMessage(JSON.stringify({ id, method, path, body: body ?? null }));

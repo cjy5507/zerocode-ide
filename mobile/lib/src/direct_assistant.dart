@@ -9,6 +9,7 @@ import 'package:flutter/foundation.dart';
 import 'app_catalog.dart';
 import 'app_input.dart';
 import 'assistant_memory.dart';
+import 'answer_link.dart' show parseAnswerLink;
 import 'assistant_team.dart';
 import 'assistant_miniapps.dart';
 import 'assistant_skills.dart';
@@ -23,6 +24,7 @@ import 'oauth_flow.dart';
 import 'openai_models.dart';
 import 'proactive_alerts.dart';
 import 'protocol.dart';
+import 'web_evidence.dart';
 import 'words.dart';
 
 export 'assistant_tools.dart' show ToolSpec, assistantTools, toolByWire;
@@ -1240,6 +1242,8 @@ class DirectAssistantService extends ChangeNotifier {
   AssistantMemoryStore? get memory => _memory;
   bool get localResults => _localResults;
   bool _styleUpdated = false;
+  WebEvidence _evidence = WebEvidence();
+  bool _checkingWeb = false;
   String _skillIndex = '';
   String _miniAppSummary = '';
   List<AssistantSkill> _cachedSkills = const [];
@@ -2187,6 +2191,8 @@ class DirectAssistantService extends ChangeNotifier {
         return _cancel();
       case 'tools':
         return _ok(null, _access());
+      case 'checkWeb':
+        return _checkWeb(body);
       case 'storageOverview':
         return _storageOverview();
       case 'takeAppInput':
@@ -2329,6 +2335,7 @@ class DirectAssistantService extends ChangeNotifier {
     }
     _team = null;
     _styleUpdated = false;
+    _evidence = WebEvidence();
     _history.clear();
     // Saved threads can include a different provider's replies with phone data.
     // Keep them visible locally without replaying them into a fresh Google login.
@@ -2377,6 +2384,7 @@ class DirectAssistantService extends ChangeNotifier {
         'Phone reads are displayed only on the device. You receive only success or failure, except for an explicit '
             'choice. Do not guess results, ask for private data, or repeat a failed action. Never claim to have seen a readout.',
       'Your assistant name is "$name". Use it when you introduce yourself.',
+      answerFigures,
       'Keep replies short and plain: they may be read aloud.',
       if (offered.isNotEmpty)
         'Use only the phone tools provided in this request, and only when they help; if no phone tools are provided, '
@@ -2472,7 +2480,7 @@ class DirectAssistantService extends ChangeNotifier {
   String _systemFor(List<ToolSpec> offered) {
     final base = _localResults ? _frozenSystem() : (_thread.system ??= _frozenSystem());
     final profile = _personalization(offered);
-    final frozen = [base, answerFigures, if (profile.isNotEmpty) profile].join(' ');
+    final frozen = [base, if (!base.contains(answerFigures)) answerFigures, if (profile.isNotEmpty) profile].join(' ');
     if (offered.isEmpty) {
       final staleToolHint =
           frozen.contains('You can use the phone through tools') ||
@@ -3122,6 +3130,45 @@ class DirectAssistantService extends ChangeNotifier {
   /// Reads validated local storage figures for manual on-screen display under
   /// the same authorization and active-page guards as `device_storage`; never
   /// sends values to a model or persists them.
+  /// A manual lookup goes through the same two read tools as the assistant.
+  /// Return it only to the sheet that initiated it. No model call or chat entry.
+  Future<Reply> _checkWeb(Map<String, dynamic> body) async {
+    final wire = body['tool'];
+    final input = body['input'];
+    if ((wire != 'web_search' && wire != 'web_fetch') || input is! String || input.trim().isEmpty) {
+      return _invalid;
+    }
+    if (_checkingWeb || _status == 'working' || _pending != null) return _refuse('assistant-busy');
+    final spec = toolByWire(wire as String);
+    if (spec == null || spec.confirm || spec.tier != 1 || spec.params.length != 1) return _invalid;
+    final key = _key;
+    final scope = _scope;
+    final epoch = _appAccessEpoch;
+    bool permitted() => device != null && pageOpen() && tools.offered().contains(spec);
+    if (!permitted()) return _refuse('phone-access-off');
+    _checkingWeb = true;
+    try {
+      final args = spec.check({spec.params.single.name: input.trim()});
+      final page = spec.wire == 'web_fetch';
+      if (page && parseAnswerLink(input.trim()) == null) return _invalid;
+      final result = await spec.run(args, _Runtime(this, _run), null);
+      if (key != _key || scope != _scope || epoch != _appAccessEpoch) return _refuse('assistant-changed');
+      if (!permitted()) return _refuse('phone-access-off');
+      final sources = WebEvidence()..add(result.text, read: page);
+      return _ok(null, {
+        'sources': sources.rows,
+        'excerpt': ?sources.excerpt,
+        if (sources.truncated) 'truncated': true,
+      });
+    } on ToolInputError {
+      return _invalid;
+    } on Exception {
+      return _refuse('web-unavailable');
+    } finally {
+      _checkingWeb = false;
+    }
+  }
+
   Future<Reply> _storageOverview() async {
     final refusal = _storageRefusal();
     if (refusal != null) {
@@ -3247,6 +3294,7 @@ class DirectAssistantService extends ChangeNotifier {
     _steps = 0;
     _voiceTurn = voiceTurn;
     _styleUpdated = false;
+    _evidence = WebEvidence();
     _bump();
     _persist();
     final run = ++_run;
@@ -3565,7 +3613,15 @@ class DirectAssistantService extends ChangeNotifier {
       _history.add(ChatTurn.assistant(reply.text, reply.calls, reply.raw));
     }
     _live = '';
-    if (reply.text.trim().isNotEmpty) _log.add({'role': 'assistant', 'text': reply.text.trim(), 'at': _now});
+    if (reply.text.trim().isNotEmpty) {
+      final evidence = _evidence.rows;
+      _log.add({
+        'role': 'assistant',
+        'text': reply.text.trim(),
+        'at': _now,
+        if (evidence.isNotEmpty && (reply.calls.isEmpty || !reply.runTools)) 'sources': evidence,
+      });
+    }
     _queue = [...reply.calls];
     _results = [];
     if (_queue.isEmpty || !reply.runTools) {
@@ -3694,6 +3750,10 @@ class DirectAssistantService extends ChangeNotifier {
     if (run != _run) return ToolResult(call, 'Not run: the conversation moved on.', error: true);
     _tool = null;
     if (output != null) {
+      if ((spec.wire == 'web_search' || spec.wire == 'web_fetch') &&
+          accessEpoch == _appAccessEpoch && pageOpen() && tools.isOn(spec)) {
+        _evidence.add(output.text, read: spec.wire == 'web_fetch');
+      }
       if (spec.wire == 'remember_style') _styleUpdated = true;
       if (spec.wire == 'skill_save' || spec.wire == 'skill_install' || spec.wire == 'skill_delete') {
         await _refreshSkillCache();

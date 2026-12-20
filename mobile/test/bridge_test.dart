@@ -61,6 +61,26 @@ void main() {
     expect(rig.sent, isEmpty);
   });
 
+  test('document input opens a picker only and rejects paths and other app arguments', () async {
+    final rig = BridgeRig();
+    var opened = 0;
+    rig.bridge.onDevice = (action, body) async {
+      expect(action, DeviceAction.pickDocument);
+      expect(body, isEmpty);
+      opened++;
+      return (status: 204, value: null);
+    };
+    for (final (index, body) in [
+      {'path': '/document.txt'}, {'url': 'https://example.com/doc.pdf'}, <String, String>{},
+    ].indexed) {
+      rig.post({'id': index + 1, 'method': 'DEVICE', 'path': 'pickDocument', 'body': body});
+    }
+    await settle();
+    expect(opened, 1);
+    expect(rig.sent, isEmpty);
+    expect(rig.scripts, [replyScript(1, 0, null), replyScript(2, 0, null), replyScript(3, 204, null)]);
+  });
+
   test('one preview accepts a bounded picture only and cannot send or share it', () async {
     final rig = BridgeRig();
     final showing = Completer<void>();

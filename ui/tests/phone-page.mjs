@@ -3973,6 +3973,55 @@ export async function testPhonePage(browser, ok) {
       } finally { await phone.close(); }
     });
 
+    await scene(ok, "phone web tools show sources and attach only explicit choices to a draft", async () => {
+      const phone = await appPhone(browser, { bundle, viewport: { width: 320, height: 660 }, colorScheme: "dark", locale: "ko-KR" });
+      const { page, answer, sent } = phone;
+      const agent = { id: "direct:gemini", name: "Gemini" };
+      const assistant = { direct: true, key: "web", scope: "conversation", automation: true, agent: agent.id, providers: [agent],
+        tools: [{ tools: ["web_search", "web_fetch"].map(wire => ({ wire, on: true, available: true })) }] };
+      const endpoint = "/api/assistant";
+      const url = "https://example.com/item";
+      const sources = [{ url, title: "정류장별 시간표", kind: "page" }, { url, kind: "search" }, { url: "javascript:alert(0)" }];
+      try {
+        await answer("/api/status", 200, { name: "PC" });
+        await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, standalone: true, assistant });
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
+        await answer(endpoint, 200, { ...assistant, page: { next: 1, status: "idle", live: "",
+          events: [{ role: "assistant", text: "시간표입니다.", sources }] } });
+        const list = page.locator(".work-message .work-web-sources");
+        await list.locator("summary").click();
+        ok("sources keep the stronger result and reject unsafe destinations", await list.locator("button").count() === 1 &&
+          (await list.innerText()).includes("본문 읽음"));
+        const menu = page.locator(`.work-private button[aria-label="${await said(page, "assistant.actions")}"]`);
+        const editor = page.locator(".work-private .work-editor .work-entry");
+        await editor.fill("초안");
+        await menu.click();
+        await page.locator("[data-web-action]").click();
+        const sheet = page.locator("dialog.work-sheet[open]");
+        const field = sheet.locator("input[type=search]");
+        await field.fill("정류장");
+        await sheet.locator(".work-primary").click();
+        await answer(endpoint, 200, { ...assistant, sources: [{ url, kind: "search", title: "시간표" }] });
+        ok("a manual lookup discloses the query but never the existing draft",
+          JSON.stringify((await sent()).find(m => m.body?.action === "checkWeb")?.body) ===
+          JSON.stringify({ action: "checkWeb", key: "web", tool: "web_search", input: "정류장" }) &&
+          await editor.inputValue() === "초안");
+        await field.fill(url);
+        await sheet.locator(".work-primary").click();
+        await answer(endpoint, 200, { ...assistant, sources, excerpt: "본문 내용" });
+        ok("reading a URL displays extracted text and fits a small phone",
+          (await sheet.innerText()).includes("본문 내용") && await sheet.evaluate(el => el.scrollWidth <= el.clientWidth));
+        await sheet.locator(".work-web-row .work-icon").click();
+        await menu.click();
+        await page.locator("[data-file-action]").click();
+        await answer("pickDocument", 200, { text: "월,방문 / 1월,10" });
+        ok("one explicitly picked document and link enter the input without auto-sending",
+          await editor.inputValue() === `초안 ${url} 월,방문 / 1월,10` &&
+          !(await sent()).some(m => m.body?.action === "send" || m.path === "openLink") && !phone.faults.length,
+          phone.faults.join("\n"));
+      } finally { await phone.close(); }
+    });
+
     await scene(ok, "offline figures survive streaming, with data, original text and a local PDF preview", async () => {
       const phone = await appPhone(browser, { bundle, viewport: { width: 350, height: 780 }, colorScheme: "dark" });
       const { page, answer, sent } = phone;

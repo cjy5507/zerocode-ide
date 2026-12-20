@@ -27,6 +27,14 @@ import 'fakes.dart';
 
 class _Web extends SafeHttp {
   final searches = <String>[];
+  final pages = <Uri>[];
+
+  @override
+  Future<String?> fetchPage(Uri uri, {Future<List<InternetAddress>> Function(String host)? lookupHost}) async {
+    pages.add(uri);
+    return jsonEncode({'title': 'Article', 'url': uri.toString(), 'text': 'Page contents', 'truncated': true});
+  }
+
   @override
   Future<String?> lookup(String query, {String base = '', String? htmlBase, String? newsBase}) async {
     searches.add(query);
@@ -125,6 +133,46 @@ void main() {
       host.release();
       await host.close();
     }
+  });
+
+  test('manual search and read stay in the sheet, scoped to the current access grant', () async {
+    const request = {'action': 'checkWeb', 'tool': 'web_search', 'input': 'public transport'};
+    final result = await post(direct, request);
+    expect(web.searches, ['public transport']);
+    expect(result['sources'], [
+      {'title': 'Public facts', 'url': 'https://example.com/item', 'kind': 'search'},
+    ]);
+    final read = await post(direct, {...request, 'tool': 'web_fetch', 'input': 'https://example.com/item'});
+    expect(read['sources'].single['kind'], 'page');
+    expect(read['excerpt'], 'Page contents');
+    expect(read['truncated'], isTrue);
+    for (final input in ['file:///document', 'https://localhost/', 'http://example.com/']) {
+      expect((await direct.apply({...request, 'tool': 'web_fetch', 'input': input, 'key': direct.key})).status, 400);
+    }
+    expect(web.pages, [Uri.parse('https://example.com/item')]);
+    expect((await direct.apply({...request, 'tool': 'url_open', 'key': direct.key})).status, 400);
+    await post(direct, {'action': 'setAutomation', 'on': false});
+    expect((await direct.apply({...request, 'key': direct.key})).status, 409);
+    expect(web.searches, hasLength(1));
+    expect((await post(direct, {'action': 'read'}))['page']['events'], isEmpty);
+    expect(gemini.asked, isEmpty);
+  });
+
+  test('only a successful tool read upgrades a result, even for a local-only account', () async {
+    const url = 'https://example.com/item';
+    gemini.replies
+      ..add(geminiCall('web_search', {'query': 'public transport'}))
+      ..add(geminiCall('web_fetch', {'url': url}))
+      ..add(geminiReply({'text': 'Here is a different link https://example.org/other'}));
+    await post(direct, {'action': 'send', 'text': 'Compare two routes'});
+    final result = await settled(direct);
+    expect(result['events'].last['sources'], [
+      {'title': 'Article', 'url': url, 'kind': 'page'},
+    ]);
+    expect(jsonEncode(gemini.asked.last.body), isNot(contains('Page contents')));
+    gemini.replies.add(geminiReply({'text': 'hello'}));
+    await post(direct, {'action': 'send', 'text': 'hello'});
+    expect((await settled(direct))['events'].last['sources'], isNull);
   });
 
   test(

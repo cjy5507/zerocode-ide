@@ -2742,3 +2742,18 @@ body.kb-open .work-compose:has(.work-entry:focus):has(option[value="follow"]:che
 .work-pdf strong { font-weight: 600; }
 .work-pdf small { display: block; color: var(--ink-mist); overflow-wrap: anywhere; }
 .work-pdf svg { width: 18px; height: 18px; fill: none; stroke: var(--ink-mist); stroke-width: 2; }
+
+.work-web-results, .work-web-sources { min-width: 0; white-space: normal; }
+.work-web-results:empty { display: none; }
+.work-web-results .work-web-sources, .work-message .work-web-sources { margin: 10px 0 0; }
+.work-web-sources summary { min-height: var(--work-hit); cursor: pointer; list-style: none; }
+.work-web-sources summary::-webkit-details-marker { display: none; }
+.work-web-row { display: flex; align-items: center; border-top: var(--work-keyline); }
+.work-web-source {
+  display: flex; flex: 1; min-width: 0; align-items: center; gap: 10px;
+  padding-block: 9px; text-align: start; line-height: 1.42;
+}
+.work-web-source span { min-width: 0; flex: 1; }
+.work-web-source strong { font-weight: 550; font-size: 14px; }
+.work-web-source small { display: block; color: var(--ink-mist); font: var(--type-label-12); }
+.work-web-excerpt { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.65; }

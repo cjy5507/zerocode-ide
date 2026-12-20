@@ -1201,10 +1201,116 @@ self.phoneAssistant = function phoneAssistant(context) {
     symbol.focus();
   }
 
+  // Both the manual sheet and completed chat turns use the same source
+  // list. Only a link the person picks can leave the app, via openLink.
+  function webSources(rows, attach = false) {
+    const urls = new Map();
+    for (const value of rows) {
+      const row = typeof value === "string" ? { url: value } : value;
+      if (!context.publicAddress(row?.url)) continue;
+      if (urls.has(row.url) && row.kind !== "page") continue;
+      urls.set(row.url, row);
+    }
+    if (!urls.size) return null;
+    const panel = node("details", "work-team-sources work-web-sources",
+      node("summary", "", t("web.sources", { n: urls.size }), icon("down")));
+    panel.open = attach;
+    for (const [url, row] of urls) {
+      const host = new URL(url).hostname;
+      const title = typeof row.title === "string" ? row.title.trim() : "";
+      const open = button("work-team-source work-web-source", "", (event) =>
+        void context.openLink(url, event, say));
+      const badge = t(row.kind === "page" ? "web.read" : "web.result");
+      open.append(node("span", "", node("strong", "", title || host),
+        node("small", "", title ? `${host} · ${badge}` : badge)), icon("next"));
+      const line = node("div", "work-web-row", open);
+      if (attach) {
+        const add = button("work-icon", t("web.add"), () => preview(url), "plus", true);
+        add.setAttribute("aria-label", `${t("web.add")} · ${host}`);
+        line.append(add);
+      }
+      panel.append(line);
+    }
+    return panel;
+  }
+
+  // Explicit lookups keep the chat, any team draft and model context apart.
+  function checkWeb() {
+    const { key, scope } = binding;
+    const start = generation;
+    const field = entry(t("web.query"), () => submit.click());
+    field.type = "search";
+    const result = node("div", "work-web-results");
+    const notice = node("p", "work-sub", t("web.private"));
+    notice.setAttribute("role", "status");
+    const wire = () => /^https?:\/\//i.test(field.value.trim()) ? "web_fetch" : "web_search";
+    function refreshButton() {
+      const type = wire();
+      submit.textContent = t("tool.name." + type);
+      submit.disabled = !field.value.trim() || !canUseTool(type);
+      notice.textContent = field.value.trim() && !canUseTool(type) ? t("device.off") : t("web.private");
+    }
+    const submit = button("work-primary", "", async () => {
+      if (submit.disabled || start !== generation || key !== binding.key) return;
+      const tool = wire();
+      const input = field.value.trim();
+      if (tool === "web_fetch" && !context.publicAddress(input)) {
+        notice.textContent = t("link.unsupported");
+        return;
+      }
+      field.blur();
+      field.disabled = submit.disabled = true;
+      result.replaceChildren();
+      notice.textContent = t("tool.working", { tool: t("tool.name." + tool) });
+      const { status, value } = await request(endpoint, { action: "checkWeb", key, tool, input });
+      if (!field.isConnected || start !== generation || key !== binding.key || scope !== binding.scope) return;
+      field.disabled = false;
+      refreshButton();
+      if (status !== 200 || value?.key !== key || value.scope !== scope) {
+        notice.textContent = t(status === 400 ? "web.invalid" : value?.error === "phone-access-off" ? "device.off" : "web.failed");
+        return;
+      }
+      const links = webSources(value.sources ?? [], true);
+      if (!links) {
+        notice.textContent = t("web.empty");
+        return;
+      }
+      result.append(links);
+      if (value.excerpt) result.append(node("p", "work-web-excerpt", value.excerpt + (value.truncated ? "…" : "")));
+    });
+    field.addEventListener("input", refreshButton);
+    refreshButton();
+    sheet(t("web.title"), field, notice, submit, result);
+    field.focus();
+  }
+
   function deviceMenu() {
     const items = device
       ? [...numbers(), ...Object.keys(attachments).map(choice), chartChoice(), ...(appPlatform() ? [appConnectChoice()] : [])]
       : [empty(t("assistant.appOnly"))];
+    if (device && (canUseTool("web_search") || canUseTool("web_fetch"))) {
+      const search = button("work-choice", t("web.title"), checkWeb, "search");
+      search.dataset.webAction = "open";
+      items.unshift(search);
+    }
+    if (device && binding?.direct && !isPairedIde() && !activeTeam()) {
+      const document = button("work-choice", t("web.document"), async (event) => {
+        if (!event.isTrusted || !ready() || pending || waiting || asking || activeTeam()) return;
+        if (photo) return say("apps.photoExists");
+        const start = generation;
+        const key = binding.key;
+        dismiss();
+        if (listening || liveVoice) stopAudio();
+        const { status, value } = await device("pickDocument", {});
+        if (start !== generation || !visible || !ready() || binding?.key !== key || activeTeam() || status === 204) return;
+        if (status !== 200) return say("web.fileError");
+        if (value?.photo) attach("document", value.photo);
+        else if (!value?.text || !insertDraftText(value.text).ok) say("web.fileError");
+      }, "folder");
+      document.dataset.fileAction = "open";
+      items.unshift(document);
+    }
+    if (!standalone && !isPairedIde()) items.push(button("work-choice", t("task.new"), context.newTask, "terminal"));
     sheet(t("assistant.actions"), ...items);
   }
 
@@ -1232,6 +1338,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   // The phone's own assistant: what the model may use, drawn from the
   // phone's one table of tools, in its sections, each with its tier.
   const toolRows = () => !isPairedIde() && Array.isArray(binding?.tools) ? binding.tools.flatMap((group) => group.tools) : [];
+  const canUseTool = (wire) => toolRows().some(row => row.wire === wire && row.on && row.available);
   const storageTool = () => toolRows().find((row) => row.wire === "device_storage");
   const canShowStorage = () => !!(device && binding?.direct && !isPairedIde() && chosen() && binding.key &&
     binding.automation === true && storageTool()?.available === true && storageTool()?.on === true);
@@ -4470,7 +4577,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     const stamp = teamStamp();
     const selected = roster();
     const included = new Set(selected?.ids ?? []);
-    const canSearch = toolRows().some((one) => one.wire === "web_search" && one.available && one.on);
+    const canSearch = canUseTool("web_search");
     let search = canSearch && selected?.search === true;
     let discuss = selected?.discuss ?? true;
     function option(label, hint, checked, change) {
@@ -4525,7 +4632,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     const thread = node("div", "work-team-thread");
     const panel = node("details", "work-team", header, thread);
     panel.open = true;
-    const sources = node("details", "work-team-sources");
+    let sources = null;
     const members = new Map();
     const speaker = (key, id, name, replyTo) => {
       if (!members.has(key)) {
@@ -4596,15 +4703,13 @@ self.phoneAssistant = function phoneAssistant(context) {
       const signature = JSON.stringify([...urls]);
       if (lastSources !== signature) {
         lastSources = signature;
-        sources.replaceChildren(node("summary", "", t("team.links", { n: urls.size }), icon("down")));
-        let index = 0;
-        for (const url of urls) {
-          let host;
-          try { host = new URL(url).hostname; } catch { continue; }
-          sources.append(button("work-link work-team-source", (++index) + ". " + host, (event) =>
-            void context.openLink(url, event, say), "next"));
+        const expanded = sources?.open;
+        sources?.remove();
+        sources = webSources(urls);
+        if (sources) {
+          sources.open = !!expanded;
+          panel.append(sources);
         }
-        if (urls.size) panel.append(sources);
       }
       if (!urls.size && data.jobs.some((job) => Array.isArray(job.sources) && job.state === "done")) {
         if (!panel.querySelector(".work-team-empty")) panel.append(node("p", "work-team-empty work-sub", t("team.noLinks")));
@@ -4665,6 +4770,10 @@ self.phoneAssistant = function phoneAssistant(context) {
         } else {
           message = node("article", "work-message", head, prose(node("div", "work-prose"), item.text));
         }
+      }
+      if (!mine && Array.isArray(item.sources)) {
+        const list = webSources(item.sources);
+        if (list) message.append(list);
       }
       message.dataset.role = item.role;
       drawn.set(item, message);
@@ -5350,7 +5459,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     paintPlaceholder();
     if (!photo) return;
     const preview = node("img", "");
-    preview.alt = t(actions[photo.source]?.[0] ?? "apps.photoAlt");
+    preview.alt = t(photo.source === "document" ? "web.document" : actions[photo.source]?.[0] ?? "apps.photoAlt");
     preview.src = "data:image/jpeg;base64," + photo.data;
     attachment.append(preview, button("work-link", t("assistant.removePhoto"), removePhoto, "close"));
   }

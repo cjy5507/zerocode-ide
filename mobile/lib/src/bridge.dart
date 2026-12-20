@@ -44,6 +44,7 @@ enum DeviceAction {
   requestPermissions,
   openSettings,
   pasteImage,
+  pickDocument,
   voiceSettings,
   setVoiceSettings,
 }
@@ -197,7 +198,7 @@ class PhoneBridge {
         (action == DeviceAction.openLink && !_isOpenLinkBody(body)) ||
         (action == DeviceAction.permissions && !_isEmptyBody(body)) ||
         (action == DeviceAction.openSettings && !_isEmptyBody(body)) ||
-        (action == DeviceAction.pasteImage && !_isEmptyBody(body)) ||
+        ((action == DeviceAction.pasteImage || action == DeviceAction.pickDocument) && !_isEmptyBody(body)) ||
         (action == DeviceAction.voiceSettings && !_isEmptyBody(body)) ||
         (action == DeviceAction.setVoiceSettings && !_isVoiceSettingsBody(body)) ||
         (action == DeviceAction.requestPermissions && !_isRequestPermissionsBody(body)) ||
