@@ -3635,11 +3635,13 @@ export async function testPhonePage(browser, ok) {
         await read(13, [{ role: "assistant", text: "답을 다 썼습니다." }], "", "idle");
         const settled = await log.evaluate((el) => ({
           turns: window.__turns.every((one, i) => el.children[i] === one),
-          stream: window.__stream.isConnected,
+          committed: window.__stream === el.lastElementChild && !el.querySelector(".work-stream, .work-streaming, .work-tool-pill") &&
+            window.__stream.querySelector(".work-prose")?.innerText === "답을 다 썼습니다.",
+          top: el.scrollTop,
           count: el.children.length,
         }));
-        ok("the finished reply takes the stream's place, earlier turns untouched, and the way down counts it",
-          settled.turns && !settled.stream && settled.count === 13 && await down.innerText() === await said(page, "work.unread", { n: 1 }),
+        ok("the stream becomes a finished reply in place, earlier turns and reading position stay put, and the way down counts it",
+          settled.turns && settled.committed && settled.top === 0 && settled.count === 13 && await down.innerText() === await said(page, "work.unread", { n: 1 }),
           JSON.stringify(settled));
         await down.click();
         ok("the assistant's way down lands on the newest turn and hides", await log.evaluate((el) =>
@@ -4021,6 +4023,7 @@ export async function testPhonePage(browser, ok) {
         await snap("team-work");
         const panel = page.locator(".work-team");
         const sources = panel.locator(".work-team-sources");
+        const more = panel.locator(".work-team-short .work-team-more").first();
         ok("the lead addresses each teammate and the first response streams in its own place",
           await panel.locator(".work-team-task").count() === 2 &&
           (await panel.innerText()).includes("@Claude") &&
@@ -4040,7 +4043,7 @@ export async function testPhonePage(browser, ok) {
           (await panel.innerText()).includes("우동에 만두를 넣으면") &&
           (await panel.innerText()).includes("속이 따뜻해지고") &&
           await sources.locator("button").count() === 2 && !await sources.locator("button").first().isVisible());
-        await panel.locator(".work-team-more").first().click();
+        await more.click();
         await sources.locator("summary").click();
         await panel.evaluate((box) => { window.__speaker = box.querySelector(".work-team-job"); });
         delete firstJob.draft;
@@ -4051,11 +4054,11 @@ export async function testPhonePage(browser, ok) {
         await reply("team-b", "working", [], 1, { team });
         ok("two actual responses preserve disclosure and speaker identity across updates",
           await panel.locator(".work-team-reply").count() === 2 &&
-          await panel.locator(".work-team-more").first().getAttribute("aria-expanded") === "true" &&
+          await more.getAttribute("aria-expanded") === "true" &&
           await sources.locator("button").first().isVisible() &&
           await panel.evaluate((box) => box.querySelector(".work-team-job") === window.__speaker));
         await sources.locator("summary").click();
-        await panel.locator(".work-team-more").first().click();
+        await more.click();
         await snap("team-discussion");
         team.phase = "done";
         await page.clock.runFor(300);
