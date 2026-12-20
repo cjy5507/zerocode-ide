@@ -194,7 +194,7 @@ typedef ComputerChoice = ({String id, String name, bool selected});
 
 extension ComputerLabel on ComputerChoice {
   String get shortId => id.substring(0, 6).toUpperCase();
-  bool needsId(List<ComputerChoice> all) => name.isEmpty || all.any((pc) => pc.id != id && pc.name == name);
+  bool needsId(List<ComputerChoice> all) => all.any((pc) => pc.id != id && pc.name == name);
 }
 
 /// The app's one state: no PC, scanning, pairing, paired, or held by the PC

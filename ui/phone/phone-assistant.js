@@ -4622,7 +4622,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     if (problem) {
       note.textContent = problem;
       note.hidden = false;
-    } else say(failure || (isPairedIde() && pcOffline ? "assistant.unavailable"
+    } else say(failure || (!binding.direct && pcUnavailable() ? "list.offline"
       : liveVoice ? "assistant.liveReady" : listening ? "assistant.listening" : pending ? "instruct.sending"
       : checking === "call" ? "call.starting" : ""));
     const switchBtn = ideHint?.querySelector("[data-switch-phone]");
@@ -4761,16 +4761,10 @@ self.phoneAssistant = function phoneAssistant(context) {
       if (!storage) storageNode = null;
       if (asking && !card) failure = "assistant.blocked";
       else if (["failed", "ended"].includes(page.status)) {
-        const known = ["auth", "rate", "network", "disabled"];
-        const reason = String(page.failure || "");
-        const httpParts = reason.startsWith("http:") ? reason.slice(5).split("|") : [];
-        const code = httpParts[0] || "";
-        const httpDetail = httpParts.slice(1).join("|").trim().slice(0, 180);
+        const reason = String(page.failure || "").split(":", 1)[0];
+        const known = ["auth", "rate", "network", "disabled", "stream", "http"];
         failure = binding.direct
-          ? (reason.startsWith("http:")
-            ? (httpDetail ? `${t("assistant.http", { status: code })}\n${httpDetail}` : t("assistant.http", { status: code }))
-            : reason === "stream" ? t("assistant.stream")
-            : known.includes(reason) ? `assistant.${reason}` : "assistant.phoneUnavailable")
+          ? (known.includes(reason) ? `assistant.${reason}` : "assistant.phoneUnavailable")
           : "assistant.unavailable";
       }
       else if (page.skipped) failure = "work.skipped";

@@ -3914,6 +3914,38 @@ export async function testPhonePage(browser, ok) {
     });
 
 
+    await scene(ok, "offline PC notices follow the current tab", async () => {
+      const phone = await appPhone(browser, { bundle });
+      const { page, answer } = phone;
+      const ai = { id: "direct:gemini", name: "Gemini" };
+      const assistant = { direct: true, automation: true, providers: [ai], key: "local", scope: "mobile", agent: ai.id };
+      const board = { ...listOf(NOW, false, []), workVersion: 2, canReview: true, pcOffline: true, assistant };
+      const notice = page.locator("#phone-list-error");
+      const tab = (id) => page.locator('.work-nav button[data-tab="' + id + '"]');
+      const read = (extra) => answer("/api/assistant", 200, { ...assistant,
+        page: { next: 2, events: [], status: "idle", ...extra } });
+      try {
+        await answer("/api/status", 200, { name: "PC" });
+        await answer("/api/panes", 200, board);
+        ok("Work explains reconnection and keeps new tasks disabled", await notice.isVisible() &&
+          await notice.innerText() === await said(page, "list.offline") &&
+          await page.locator(".work-actions .work-primary").isDisabled());
+        await tab("assistant").click();
+        await read({ events: [{ role: "user", text: "안녕" }, { role: "assistant", text: "안녕하세요. 무엇을 도와드릴까요?" }] });
+        const status = page.locator('.work-private p[role="status"]');
+        ok("a local assistant never inherits the PC warning", await notice.isHidden() && await status.isHidden());
+        if (process.env.PHONE_SHOTS) await page.screenshot({
+          path: join(process.env.PHONE_SHOTS, "assistant-offline.png"), animations: "disabled",
+        });
+        await tab("list").click();
+        ok("switching to Work restores PC status without another poll", await notice.isVisible());
+        await tab("assistant").click();
+        await read({ status: "failed", failure: "http:503|diagnostic payload" });
+        ok("a real assistant failure stays visible in plain language", await notice.isHidden() &&
+          await status.innerText() === await said(page, "assistant.http") && !phone.faults.length);
+      } finally { await phone.close(); }
+    });
+
     await scene(ok, "the phone's own assistant: a switch from the PC, a reply with the PC out of reach, a phone tool shown, and a call placed only on a press", async () => {
       const phone = await appPhone(browser, { bundle });
       const { page, answer, sent } = phone;
@@ -3947,8 +3979,8 @@ export async function testPhonePage(browser, ok) {
         await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, assistant: mine, pcOffline: true });
         const input = page.locator(".work-private .work-editor .work-entry");
         await input.fill("카페에 전화해 줘");
-        ok("with the PC out of reach the page says so and the phone's assistant still takes a message",
-          await page.locator("#phone-list-error").isVisible() && await page.locator(".work-private .work-send").isEnabled());
+        ok("the phone assistant stays usable without a PC reconnect notice",
+          await page.locator("#phone-list-error").isHidden() && await page.locator(".work-private .work-send").isEnabled());
         await page.locator(".work-private .work-send").click();
         await answer(endpoint, 200, { direct: true, key: "d2", scope: "phone-chat", agent: "direct:openrouter" });
         await answer(endpoint, 200, { ...mine, key: "d2", page: pageOf(1, [{ role: "user", text: "카페에 전화해 줘" }], "working", { tool: "contact_pick" }) });
@@ -5312,11 +5344,11 @@ export async function testPhonePage(browser, ok) {
         // The app answers for a PC out of reach with what it still holds.
         await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, pcOffline: true,
           assistant: { ...mobile, name: named, key: "m7", scope: "s3" } });
-        await page.locator("#phone-list-error").waitFor();
+        await page.locator("#phone-list-error").waitFor({ state: "hidden" });
         await send.click();
         await answer(endpoint, 200, { direct: true, key: "m8", scope: "s3", agent: "direct:openrouter" });
         ok("C: with the PC out of reach the phone's own assistant still takes and sends a message",
-          (await actions("send")).at(-1).body.text === "다시 해 줘" && await page.locator("#phone-list-error").isVisible());
+          (await actions("send")).at(-1).body.text === "다시 해 줘" && await page.locator("#phone-list-error").isHidden());
         await answer(endpoint, 200, { ...mobile, name: named, key: "m8", scope: "s3", page: quiet(5) });
 
         ok("B: every control in the Mobile tab and its sheets is at least 44×44, and nothing scrolls sideways at 390 px",
@@ -6213,6 +6245,7 @@ export async function testPhonePage(browser, ok) {
         ok("board refresh with PC offline and revoked PC grants keeps Settings selected and keeps PC status distinct from assistant access",
           afterRefresh.current === "page" &&
           afterRefresh.pcState === await said(page, "settings.offline") &&
+          await page.locator("#phone-list-error").isHidden() &&
           afterRefresh.pcTone === "halt" &&
           afterRefresh.accessState === await said(page, "work.on") &&
           !phone.faults.length, JSON.stringify({ afterRefresh, faults: phone.faults }));
@@ -8653,7 +8686,8 @@ export async function testPhonePage(browser, ok) {
           const afterRevokeIdeChoices = await page.locator('.work-choices [data-provider-id="ide:claude"]').count();
           const afterRevokePhoneChoices = await page.locator('.work-choices [data-provider-id="direct:anthropic"]').count();
           ok("pcOffline blocks pairedIde send with status note, and revoking the IDE provider clears the session without automatic posts",
-            offlineSendDisabled && offlineNote === await said(page, "assistant.unavailable") &&
+            offlineSendDisabled && offlineNote === await said(page, "list.offline") &&
+            await page.locator("#phone-list-error").isHidden() &&
             afterRevokeHasEditor === 0 && afterRevokeIdeChoices === 0 && afterRevokePhoneChoices === 1 &&
             (await actions(sent, "send")).length === 0 && (await actions(sent, "select")).length === 0 &&
             !phone.faults.length,

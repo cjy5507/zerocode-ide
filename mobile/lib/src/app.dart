@@ -644,7 +644,7 @@ class _PairedScreenState extends State<PairedScreen> {
           padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
           child: Note(text: words('paired.incompatible'), problem: true),
         ),
-      if (widget.route == PcRoute.offline || widget.route == PcRoute.untrusted)
+      if (widget.route == PcRoute.untrusted || (widget.route == PcRoute.offline && widget.direct == null))
         Padding(
           padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
           child: Column(
@@ -678,6 +678,7 @@ class _PairedScreenState extends State<PairedScreen> {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   RouteBadge(route: widget.route),
+                  if (widget.route == PcRoute.offline) Text(unreachableWords(context, 'offline.help')),
                   TextButton.icon(
                     onPressed: () {
                       Navigator.of(context).pop();
@@ -715,13 +716,18 @@ class _PairedScreenState extends State<PairedScreen> {
                                 customBorder: const StadiumBorder(),
                                 onTap: () => Scaffold.of(context).openDrawer(),
                                 child: ConstrainedBox(
-                                  constraints: const BoxConstraints(minHeight: kMinInteractiveDimension),
+                                  constraints: const BoxConstraints(
+                                    minWidth: kMinInteractiveDimension,
+                                    minHeight: kMinInteractiveDimension,
+                                  ),
                                   child: Row(
                                     mainAxisSize: MainAxisSize.min,
                                     children: [
                                       const Icon(Icons.menu),
-                                      const SizedBox(width: 6),
-                                      Flexible(child: RouteBadge(route: widget.route)),
+                                      if (widget.route != PcRoute.offline) ...[
+                                        const SizedBox(width: 6),
+                                        Flexible(child: RouteBadge(route: widget.route)),
+                                      ],
                                     ],
                                   ),
                                 ),

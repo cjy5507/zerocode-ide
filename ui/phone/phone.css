@@ -731,6 +731,9 @@ body[data-view="assistant"] .phone-cu-state:not([hidden]) + .phone-cu-dismiss:no
  * may be pressed. On their own: a browser without :has() drops only these. */
 body.work-mode:has(:is(.work-detail, .work-private, .work-settings)):has(#phone-cu[hidden]) .phone-bar { display: none; }
 body.work-mode:has(:is(.work-detail, .work-private, .work-settings)) .phone-machine { display: none; }
+/* PC status belongs to Work. Settings and the PC assistant have their own
+ * status lines. Keep the offline signal intact for the send guards. */
+body.work-mode:is([data-view="assistant"], [data-view="settings"]) #phone-list-error { display: none; }
 .work-mode .phone-title, .work-mode .phone-updated { display: none; }
 .work-mode .phone-machine {
   justify-content: flex-start;

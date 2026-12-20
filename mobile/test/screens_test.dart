@@ -711,6 +711,33 @@ void main() {
     }
   });
 
+  testWidgets('PC reconnect help stays in the drawer while the phone assistant keeps its space', (tester) async {
+    final rig = Rig(saved: {PairingStore.key: savedRecord()}, direct: phoneAssistant);
+    await rig.controller.start();
+    await pumpApp(tester, rig, locale: const Locale('ko'), size: const Size(320, 568));
+    final page = find.byKey(const Key('fake-page'));
+    final before = tester.getRect(page);
+    final bridge = pageBridge(tester);
+    final pc = rig.controller.computers.single;
+    expect(find.textContaining(pc.shortId), findsNothing);
+    bridge.receive('{"id":1,"method":"GET","path":"/api/panes"}');
+    rig.links.single.calls.single.answer.completeError(StateError('offline'));
+    await tester.pump();
+    await tester.pump();
+    const words = Words('ko');
+    expect(find.textContaining(words('offline.help')), findsNothing);
+    expect(find.text(words('route.offline')), findsNothing);
+    expect(tester.getRect(page), rectMoreOrLessEquals(before));
+    expectSameBridge(tester, bridge, 'offline assistant');
+    await tester.tap(find.byIcon(Icons.menu));
+    await slide(tester);
+    final list = find.descendant(of: find.byKey(const Key('app-drawer')), matching: find.byType(Scrollable));
+    await tester.scrollUntilVisible(find.textContaining(words('offline.help')), 80, scrollable: list);
+    expect(find.textContaining(words('offline.help')), findsOneWidget);
+    expect(find.text(words('route.offline')), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets(
     'paired, the drawer opens from the edge or the badge at 320 by 480 in every language, and the bar still fits',
     (tester) async {
