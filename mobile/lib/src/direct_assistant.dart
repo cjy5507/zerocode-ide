@@ -174,13 +174,14 @@ class ToolResult {
 /// reply as the provider sent it (replayed unchanged, thinking blocks and
 /// signatures included), or the tools' results.
 class ChatTurn {
-  const ChatTurn.user(this.text, {this.photo}) : role = 'user', calls = const [], raw = null, results = const [];
+  const ChatTurn.user(this.text, {this.photo, this.teamLead}) : role = 'user', calls = const [], raw = null, results = const [];
 
-  const ChatTurn.assistant(this.text, this.calls, this.raw) : role = 'assistant', photo = null, results = const [];
+  const ChatTurn.assistant(this.text, this.calls, this.raw) : role = 'assistant', teamLead = null, photo = null, results = const [];
 
-  const ChatTurn.tools(this.results) : role = 'tool', text = '', photo = null, calls = const [], raw = null;
+  const ChatTurn.tools(this.results) : role = 'tool', teamLead = null, text = '', photo = null, calls = const [], raw = null;
 
   final String role;
+  final String? teamLead;
   final String text;
   final String? photo;
   final List<ToolCall> calls;
@@ -2370,7 +2371,7 @@ class DirectAssistantService extends ChangeNotifier {
       _history.addAll([
         for (final entry in thread.log.skip(thread.covered))
           entry['role'] == 'user'
-              ? ChatTurn.user(entry['text']! as String)
+              ? ChatTurn.user(entry['text']! as String, teamLead: entry['teamLead'] as String?)
               : ChatTurn.assistant(entry['text']! as String, const [], null),
       ]);
     }
@@ -2412,6 +2413,7 @@ class DirectAssistantService extends ChangeNotifier {
             'choice. Do not guess results, ask for private data, or repeat a failed action. Never claim to have seen a readout.',
       'Your assistant name is "$name". Use it when you introduce yourself.',
       answerFigures,
+      followUpRule,
       'Keep replies short and plain: they may be read aloud.',
       if (offered.isNotEmpty)
         'Use only the phone tools provided in this request, and only when they help; if no phone tools are provided, '
@@ -2507,7 +2509,12 @@ class DirectAssistantService extends ChangeNotifier {
   String _systemFor(List<ToolSpec> offered) {
     final base = _localResults ? _frozenSystem() : (_thread.system ??= _frozenSystem());
     final profile = _personalization(offered);
-    final frozen = [base, if (!base.contains(answerFigures)) answerFigures, if (profile.isNotEmpty) profile].join(' ');
+    final frozen = [
+      base,
+      if (!base.contains(followUpRule)) followUpRule,
+      if (!base.contains(answerFigures)) answerFigures,
+      if (profile.isNotEmpty) profile,
+    ].join(' ');
     if (offered.isEmpty) {
       final staleToolHint =
           frozen.contains('You can use the phone through tools') ||
@@ -3316,9 +3323,9 @@ class DirectAssistantService extends ChangeNotifier {
     if (!_localResults) _thread.system ??= _frozenSystem();
     if (!_book.threads.contains(_thread)) _book.threads.add(_thread);
     _thread.at = _now;
-    _log.add({'role': 'user', 'text': words, 'at': _now});
+    _log.add({'role': 'user', 'text': words, 'at': _now, 'teamLead': ?team?.lead.id});
     _summarized = false;
-    _history.add(ChatTurn.user(words, photo: photo as String?));
+    _history.add(ChatTurn.user(words, photo: photo as String?, teamLead: team?.lead.id));
     _status = 'working';
     _steps = 0;
     _voiceTurn = voiceTurn;
@@ -3528,6 +3535,20 @@ class DirectAssistantService extends ChangeNotifier {
       if (turn.role != 'tool' && turn.calls.isEmpty && turn.text.trim().isNotEmpty) {turn.role: turn.text},
   ];
 
+  // Keep the actual constraints and last question at synthesis, even if
+  // the plan omitted a detail. No private solo turns or raw tool messages.
+  List<Map<String, String>> _teamFollowUp(String lead) {
+    final prior = <Map<String, String>>[];
+    for (var i = _history.length - 2; i > 0; i -= 2) {
+      final reply = _history[i];
+      final user = _history[i - 1];
+      if (reply.role != 'assistant' || user.teamLead != lead) break;
+      if (prior.isEmpty) prior.add({'assistant': reply.text});
+      prior.add({'user': user.text});
+    }
+    return prior.reversed.toList();
+  }
+
   Future<void> _respond(int run, DirectProvider provider, ResearchTeam? team, String words) async {
     final cut = _cut();
     if (cut > 0) await _compact(run, provider, cut);
@@ -3679,6 +3700,7 @@ class DirectAssistantService extends ChangeNotifier {
       final result = await team.run(
         question: words,
         conversation: _dialogue(_history.length - 1),
+        followUp: _teamFollowUp(team.lead.id),
         now: _clock(),
         current: current,
         changed: _bump,

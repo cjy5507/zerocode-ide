@@ -357,6 +357,43 @@ void main() {
     expect(gemini.asked, hasLength(3), reason: 'no extra call on a short follow-up');
   });
 
+  test('synthesis keeps exact prior team constraints even when a new plan omits its focus', () async {
+    direct.select(a.id);
+    final assignment = jsonEncode({
+      'assignments': [
+        {'member': b.id, 'task': 'Compare wallet sizes.'},
+      ],
+    });
+    Future<void> ask(String question, String reply) async {
+      anthropic.replies
+        ..add(claudeText(assignment))
+        ..add(claudeText(reply));
+      openai.replies.add(codexText('A compact wallet fits.'));
+      await post(direct, {
+        'action': 'send', 'text': question, 'team': [b.id], 'search': false,
+      });
+      expect((await settled(direct))['status'], 'idle');
+    }
+
+    const original = '여성용 선물, 예산은 70만 원';
+    const correction = '60만 원으로 바꿀게';
+    const clarifier = '지폐는 어떻게 보관하세요?';
+    const latest = '반 접어서 넣어요';
+    await ask(original, '취향도 알려 주세요.');
+    await ask(correction, clarifier);
+    final saved = (await AssistantThreadStore(vault).load()).threads.first;
+    expect(saved.log.first['teamLead'], a.id);
+    await post(direct, {'action': 'openThread', 'id': saved.id});
+    await ask(latest, '작은 반지갑으로 추천할게요.');
+    final finalInput = jsonEncode(anthropic.asked.last.body['messages']);
+    for (final text in [original, correction, clarifier, latest]) {
+      expect(finalInput, contains(text));
+    }
+    expect(jsonEncode(openai.asked.last.body), isNot(contains(original)));
+    expect(jsonEncode(openai.asked.last.body), isNot(contains(clarifier)));
+    expect(anthropic.asked, hasLength(6));
+  });
+
   test('a long conversation compacts once, keeps the latest exchange and resumes from the checkpoint', () async {
     direct.select(a.id);
     const first = 'Budget 700000';

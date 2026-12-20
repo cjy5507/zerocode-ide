@@ -341,7 +341,7 @@ class AssistantThread {
         if (kept.length == AssistantThreadStore.maxEntries || kept.isNotEmpty && bytes > AssistantThreadStore.maxThreadBytes) {
           break;
         }
-        kept.add({'role': entry['role'], 'text': cut.text, 'at': entry['at']});
+        kept.add({'role': entry['role'], 'text': cut.text, 'at': entry['at'], 'teamLead': ?entry['teamLead']});
       }
     }
     return {
@@ -367,7 +367,10 @@ class AssistantThread {
       log: [
         for (final entry in log)
           if (entry is Map && entry['text'] is String && (entry['role'] == 'user' || entry['role'] == 'assistant'))
-            {'role': entry['role'], 'text': entry['text'], 'at': entry['at'] is int ? entry['at'] : 0},
+            {
+              'role': entry['role'], 'text': entry['text'], 'at': entry['at'] is int ? entry['at'] : 0,
+              if (entry['role'] == 'user' && entry['teamLead'] is String) 'teamLead': entry['teamLead'],
+            },
       ],
     );
     final brief = json['brief'];
