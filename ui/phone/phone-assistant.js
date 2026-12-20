@@ -123,6 +123,10 @@ self.phoneAssistant = function phoneAssistant(context) {
   let tool = "";
   let card = null;
   let asking = false;
+  let styleUpdated = false;
+  let teamButton;
+  let teamChoice = null;
+  let teamReport = null;
   let requests;
   let storage = null;
   let storageNode = null;
@@ -282,7 +286,8 @@ self.phoneAssistant = function phoneAssistant(context) {
     skillDismissed = false;
     pickedSkill = "";
     card = null;
-    asking = false;
+    asking = styleUpdated = false;
+    teamChoice = teamReport = null;
     storage = null;
     storageNode = null;
     syncSheetStorage = null;
@@ -961,6 +966,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     talk = device ? button("work-live-voice", t("assistant.liveVoice"), () => {
       if (!liveVoice) return use("listen", startLive);
       stopAudio();
+      if (teamReport && waiting) void stopReply();
       paintInput();
     }, "voice", true) : null;
     const options = button("work-icon", t("assistant.actions"), deviceMenu, "plus", true);
@@ -974,7 +980,9 @@ self.phoneAssistant = function phoneAssistant(context) {
     optionsPill = button("work-options", "", chooseOptions);
     // Put a phone account beside its model. One thumb reaches both, and
     // neither competes with the conversation name or history in the header.
-    const modelRow = binding.direct ? node("div", "work-line work-models", pick, optionsPill) : optionsPill;
+    teamButton = binding.direct && device ? button("work-team-pick", t("team.button"), chooseTeam) : null;
+    const modelRow = binding.direct
+      ? node("div", "work-line work-models", pick, ...(teamButton ? [teamButton] : []), optionsPill) : optionsPill;
     skillBar = node("div", "work-skill-bar");
     skillBar.hidden = true;
     skillBar.setAttribute("role", "listbox");
@@ -1361,16 +1369,12 @@ self.phoneAssistant = function phoneAssistant(context) {
     return t(automated() ? "device.toolsNote" : "device.off");
   }
 
-  async function forgetAll(forget) {
-    if (forget.disabled || !binding) return;
-    forget.disabled = true;
+  async function personalize() {
+    if (!device) return;
+    dismiss();
     const start = generation;
-    const { status, value } = await request(endpoint, { action: "forgetAll", key: binding.key });
-    forget.disabled = false;
-    if (start !== generation || !binding || status !== 200) return;
-    binding.key = value.key ?? binding.key;
-    binding.memories = value.memories ?? 0;
-    forget.replaceWith(node("p", "work-sub", t("memory.cleared")));
+    const { status } = await device("personalization");
+    if (start === generation && status !== 200) say("memory.openFailed");
   }
 
   async function checkStorage(check, result, storageBox) {
@@ -4213,6 +4217,9 @@ self.phoneAssistant = function phoneAssistant(context) {
     toggle.setAttribute("aria-checked", String(automated()));
     const rows = [toggle, note];
     if (device) {
+      if (binding.direct) rows.push(button("work-choice",
+        node("span", "work-body", t("memory.title"), node("span", "work-sub", t("memory.sub"))),
+        personalize, "assistant"));
       const voiceRow = button("work-choice",
         node("span", "work-body", t("voice.settings"), node("span", "work-sub", t("voice.settingsSub"))),
         () => openVoiceSettings(), "voice");
@@ -4225,11 +4232,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       if (Array.isArray(binding.tools)) {
         details.append(toolList());
         rows.push(details);
-        if (binding.memories > 0) {
-          const forget = button("work-choice", node("span", "work-body", t("memory.clear"),
-            node("span", "work-sub", t("memory.count", { n: binding.memories }))), () => void forgetAll(forget), "close");
-          rows.push(forget);
-        }
+
       }
     }
     if (!standalone && !binding.direct) rows.push(button("work-choice", t("work.permissions"), permissions, "settings"));
@@ -4415,6 +4418,89 @@ self.phoneAssistant = function phoneAssistant(context) {
         : button("work-choice", t("device.settings"), access, "settings"));
   }
 
+  const teammates = () => (binding?.providers || []).filter((p) => isDirectId(p.id) && p.id !== binding.agent);
+  const teamStamp = () => JSON.stringify([binding?.key, binding?.scope, binding?.agent, teammates().map((p) => p.id)]);
+
+  function chooseTeam() {
+    if (!binding?.direct || !chosen() || pending || waiting || asking || liveVoice) return;
+    const members = teammates();
+    const title = node("div", "work-team-lead", node("strong", "", chosen().name), node("span", "work-sub", t("team.lead")));
+    if (!members.length) return sheet(t("team.title"), title, node("p", "work-sub", t("team.connect")),
+      button("work-primary", t("assistant.accounts"), () => void accounts()));
+    const stamp = teamStamp();
+    const included = new Set(teamChoice?.ids ?? []);
+    const canSearch = toolRows().some((one) => one.wire === "web_search" && one.available && one.on);
+    let search = canSearch && teamChoice?.search === true;
+    const apply = button("work-primary", "", () => {
+      if (!apply.isConnected || !included.size) return;
+      dismiss();
+      if (stamp !== teamStamp() || !binding?.direct) return say("assistant.changed");
+      teamChoice = { ids: [...included], search, stamp };
+      paintInput();
+      editor.focus();
+    });
+    function refreshApply() {
+      apply.disabled = !included.size;
+      apply.textContent = t("team.apply", { n: included.size + 1 });
+    }
+    const choices = members.map((member) => {
+      const row = button("work-choice work-team-member", member.name, () => {
+        if (included.has(member.id)) included.delete(member.id);
+        else included.add(member.id);
+        row.setAttribute("aria-pressed", String(included.has(member.id)));
+        refreshApply();
+      });
+      row.prepend(context.agentMark(member.id, member.name));
+      row.dataset.member = member.id;
+      row.setAttribute("aria-pressed", String(included.has(member.id)));
+      return row;
+    });
+    const web = button("work-choice", t("team.search"), () => {
+      search = !search;
+      web.setAttribute("aria-checked", String(search));
+    });
+    web.setAttribute("role", "switch");
+    web.setAttribute("aria-checked", String(search));
+    refreshApply();
+    sheet(t("team.title"), title, ...choices,
+      ...(canSearch ? [web] : [node("p", "work-sub", t("team.noSearch"))]),
+      node("p", "work-sub", t("team.notice")), apply,
+      ...(teamChoice ? [button("work-choice", t("team.solo"), () => {
+        teamChoice = null;
+        dismiss();
+        paintInput();
+      })] : []));
+  }
+
+  function teamCard(team) {
+    const section = node("section", "work-team");
+    const phase = node("span", "work-sub", t("team." + team.phase));
+    phase.setAttribute("role", "status");
+    section.append(node("div", "work-team-lead", node("strong", "", team.lead), phase));
+    for (const [index, job] of team.jobs.entries()) {
+      const row = node("div", "work-team-lead", node("strong", "", job.name), node("span", "work-sub", t("team." + job.state)));
+      const task = node("p", "work-team-task", job.task);
+      const box = node(job.report ? "details" : "div", "work-team-job");
+      if (job.report) {
+        box.append(node("summary", "", row, task), prose(node("div", "work-prose"), job.report));
+        box.open = !!teamReport?.node.children[index + 1]?.open;
+      } else box.append(row, task);
+      if (Array.isArray(job.sources)) {
+        box.append(node("p", "work-sub", job.sources.length
+          ? t("team.links", { n: job.sources.length }) : t("team.noLinks")));
+        for (const source of job.sources) {
+          let host;
+          try { host = new URL(source).hostname; } catch { continue; }
+          if (host) box.append(button("work-link work-team-source", host, (event) =>
+            void context.openLink(source, event, say), "next"));
+        }
+      }
+      box.dataset.state = job.state;
+      section.append(box);
+    }
+    return section;
+  }
+
   function draw() {
     if (!log || !chosen()) return;
     const pinned = sticky.pinned();
@@ -4462,7 +4548,8 @@ self.phoneAssistant = function phoneAssistant(context) {
       drawn.set(item, message);
       return message;
     });
-    if (live || waiting) {
+    if (teamReport) parts.splice(teamReport.turn + 1, 0, teamReport.node);
+    if (live || (waiting && !teamReport)) {
       if (!stream) {
         stream = node("article", "work-message work-stream", node("div", "work-sub", chosen().name),
           node("p", "work-tool-pill"), node("div", "work-prose"));
@@ -4565,7 +4652,17 @@ self.phoneAssistant = function phoneAssistant(context) {
     }
     const starters = log.querySelector(".work-starters");
     if (starters) starters.hidden = !!text.trim() || !!photo || listening || liveVoice;
-    const problem = issue(text.trim(), binding?.maxTextBytes, { allowSlash: binding?.direct === true });
+    if (teamButton) {
+      if (teamChoice && teamChoice.stamp !== teamStamp()) {
+        teamChoice = null;
+        failure = "assistant.changed";
+      }
+      teamButton.disabled = pending || asking || waiting || listening || liveVoice || (!!photo && !teamChoice);
+      teamButton.setAttribute("aria-pressed", String(!!teamChoice));
+      teamButton.textContent = t("team.button") + (teamChoice ? " " + (teamChoice.ids.length + 1) : "");
+    }
+    const problem = teamChoice && photo ? t("team.textOnly") :
+      issue(text.trim(), binding?.maxTextBytes, { allowSlash: binding?.direct === true });
     const busy = pending || asking || binding?.inCall || checking === "call";
     if (card) card.node.inert = pending || !ready() || card.key !== binding?.key;
     const delegated = binding?.direct && !asking && !pcUnavailable() && isPairedIdeId(binding.pendingProvider)
@@ -4624,7 +4721,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       note.hidden = false;
     } else say(failure || (!binding.direct && pcUnavailable() ? "list.offline"
       : liveVoice ? "assistant.liveReady" : listening ? "assistant.listening" : pending ? "instruct.sending"
-      : checking === "call" ? "call.starting" : ""));
+      : checking === "call" ? "call.starting" : styleUpdated && !text.trim() && !waiting ? "memory.learned" : ""));
     const switchBtn = ideHint?.querySelector("[data-switch-phone]");
     if (switchBtn) switchBtn.disabled = pending || !!binding?.inCall;
   }
@@ -4662,9 +4759,12 @@ self.phoneAssistant = function phoneAssistant(context) {
 
   async function post(words, options = {}) {
     if (pending || waiting || asking || !ready() || !words || issue(words, binding?.maxTextBytes, { allowSlash: binding?.direct === true })) return;
+    const choice = teamChoice;
+    if (choice && (choice.stamp !== teamStamp() || !binding.direct || photo)) return say("assistant.changed");
     const start = generation;
     pending = true;
     clearTimeout(timer);
+    styleUpdated = false;
     failure = "";
     clearStorage(true);
     paintInput();
@@ -4674,11 +4774,13 @@ self.phoneAssistant = function phoneAssistant(context) {
       text: words,
       ...(photo ? { photo: photo.data } : {}),
       ...(options.voiceTurn === true && binding?.direct ? { voiceTurn: true } : {}),
+      ...(choice ? { team: choice.ids, search: choice.search } : {}),
     });
     if (start !== generation) return;
     pending = false;
     if (status === 200 && value.scope === binding.scope) {
       binding.key = value.key;
+      teamReport = teamChoice = null;
       waiting = true;
       if (spoken === "reply") reply = { from: turns.length, said: 0, spoke: false, fenced: false, code: false };
       text = editor.value = "";
@@ -4686,7 +4788,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       draw();
       void read();
     } else {
-      failure = value?.error === "photo-unsupported" ? "assistant.photoUnsupported"
+      failure = choice ? "team.failed" : value?.error === "photo-unsupported" ? "assistant.photoUnsupported"
         : value?.error === "photo-invalid" ? "assistant.noPhoto"
         : value?.error === "assistant-unavailable" ? (binding?.direct ? "assistant.phoneUnavailable" : "assistant.unavailable")
         : value?.error === "assistant-busy" ? "assistant.busy"
@@ -4729,11 +4831,16 @@ self.phoneAssistant = function phoneAssistant(context) {
     if (status === 200 && value?.page) {
       if (!optionsDialog?.isConnected) adopt(value);
       const page = value.page;
+      styleUpdated = binding.direct && page.styleUpdated === true && page.status === "idle";
+      const team = binding.direct && Array.isArray(page.team?.jobs) ? page.team : null;
+      const signature = team ? JSON.stringify(team) : null;
+      const teamChanged = signature !== (teamReport?.signature ?? null);
+      if (teamChanged) teamReport = team ? { signature, turn: team.turn, node: teamCard(team) } : null;
       const isAsking = page.status === "asking";
       const ask = isAsking && page.pendingAction?.actionId ? page.pendingAction : null;
       const nextStorage = canShowStorage() && (value.key == null || value.key === key)
         ? parseStorage(page.storage) : null;
-      const changed = page.next !== cursor || live !== (page.live || "") || waiting !== (page.status === "working")
+      const changed = teamChanged || page.next !== cursor || live !== (page.live || "") || waiting !== (page.status === "working")
         || asking !== isAsking || (card && card.key !== binding.key)
         || tool !== (page.tool || "") || (card?.action.actionId ?? "") !== (ask?.actionId ?? "")
         || storageKey(storage) !== storageKey(nextStorage);
@@ -4763,7 +4870,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       else if (["failed", "ended"].includes(page.status)) {
         const reason = String(page.failure || "").split(":", 1)[0];
         const known = ["auth", "rate", "network", "disabled", "stream", "http"];
-        failure = binding.direct
+        failure = reason === "team" ? "team.failed" : binding.direct
           ? (known.includes(reason) ? `assistant.${reason}` : "assistant.phoneUnavailable")
           : "assistant.unavailable";
       }
@@ -4776,7 +4883,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       failure = "assistant.unknown";
       paintInput();
     }
-    const again = binding?.direct ? pace.directPollMs : reply ? Math.min(pace.pcPollMs, pace.voicePollMs) : pace.pcPollMs;
+    const again = binding?.direct && !teamReport ? pace.directPollMs : reply ? Math.min(pace.pcPollMs, pace.voicePollMs) : pace.pcPollMs;
     // A paired PC can resolve a request independently while this page is open.
     if (visible && (waiting || (asking && !binding?.direct))) {
       timer = setTimeout(() => { timer = null; void read(); }, asking ? pace.retryMs : again);
@@ -5480,7 +5587,7 @@ self.phoneAssistant = function phoneAssistant(context) {
 
   return {
     open, hide, sync, pause, resume, reset,
-    hasUnsentInput: () => !!(text.trim() || photo || pending || binding?.inCall || stream || (card?.draft && context.hasDraftAnswer(card.draft))),
+    hasUnsentInput: () => !!(text.trim() || photo || pending || waiting || teamChoice || binding?.inCall || stream || (card?.draft && context.hasDraftAnswer(card.draft))),
     inCall: () => !!binding?.inCall && !isPairedIde(),
     canAccess: () => !!(device && chosen() && !isPairedIde()),
     openAccess: () => { if (device && chosen() && !isPairedIde()) access(); },

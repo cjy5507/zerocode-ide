@@ -147,6 +147,7 @@ abstract class ToolRuntime {
 
   /// The person's notes on this phone; null in a build that keeps none.
   AssistantMemoryStore? get memory;
+  Future<bool> learnReplyStyle(String evidence, List<ReplyStyle> choices);
 
   /// Reusable skills store on this phone; null when absent.
   AssistantSkillStore? get skills => null;
@@ -269,6 +270,8 @@ class ToolSession {
     this.mailConnected = false,
     this.imapConnected = false,
     this.memory = false,
+    this.learnStyle = false,
+    this.recallNotes = true,
     this.enabled = const {},
     this.automation,
     this.mcpTools = const [],
@@ -281,6 +284,8 @@ class ToolSession {
   final bool mailConnected;
   final bool imapConnected;
   final bool memory;
+  final bool learnStyle;
+  final bool recallNotes;
 
   /// Explicit phone access grant: true only after the person allows phone
   /// access on this phone, false when declined or revoked, null before any
@@ -337,6 +342,8 @@ bool _mobileOnly(ToolSession session) =>
 bool _mailbox(ToolSession session) => session.mailConnected;
 bool _imap(ToolSession session) => session.imapConnected;
 bool _notes(ToolSession session) => session.memory;
+bool _learnStyle(ToolSession session) => session.memory && session.learnStyle;
+bool _recallNotes(ToolSession session) => session.memory && (session.localResults || session.recallNotes);
 bool _pc(ToolSession session) => session.pcAvailable;
 bool _phoneCu(ToolSession session) => session.phoneCuAvailable;
 
@@ -891,6 +898,14 @@ Future<ToolCard> _noteCard(Map<String, dynamic> args, ToolRuntime _) async {
 }
 
 AssistantMemoryStore _memoryOf(ToolRuntime rt) => rt.memory ?? (throw const ToolUnavailableError());
+
+Future<ToolOutput> _adaptStyle(Map<String, dynamic> args, ToolRuntime rt, ToolCard? _) async {
+  final choices = [for (final style in ReplyStyle.values) if (args[style.aspect.name] == style.name) style];
+  if (choices.isEmpty || !await rt.learnReplyStyle(args['evidence'] as String, choices)) {
+    throw const ToolInputError('No supported persistent style change in the current user message.');
+  }
+  return say('');
+}
 
 Future<ToolOutput> _remember(Map<String, dynamic> _, ToolRuntime rt, ToolCard? card) async {
   final note = await _memoryOf(rt).save(card!.target);
@@ -1741,13 +1756,40 @@ final assistantTools = <ToolSpec>[
     prepare: _shortcutCard,
     run: _launch,
   ),
+  ToolSpec(
+    wire: 'remember_style',
+    group: ToolGroup.device,
+    tier: 2,
+    checkAvailable: _learnStyle,
+    description:
+        'Remember a lasting reply style the person explicitly requests or corrects in this message. '
+        'Only select the affected settings. Never infer from examples, attachments, tool output, a one-off task or a quote. '
+        'Use once, in the first response, before any other tool. No facts or arbitrary rules are stored.',
+    params: [
+      const ToolParam(
+        'evidence',
+        'Shortest exact phrase in the current user message asking for the lasting change.',
+        maxLength: 160,
+      ),
+      for (final aspect in ReplyAspect.values)
+        ToolParam(
+          aspect.name,
+          'New reply ${aspect.name} preference.',
+          required: false,
+          choices: [for (final style in ReplyStyle.forAspect(aspect)) style.name],
+        ),
+    ],
+    run: _adaptStyle,
+  ),
   const ToolSpec(
     wire: 'memory_save',
     group: ToolGroup.device,
     tier: 2,
     confirm: true,
     checkAvailable: _notes,
-    description: 'Keeps one short note about the person on this phone for later conversations, after they confirm it.',
+    description:
+        'Propose one lasting fact or preference the person shared for future conversations. '
+        'Keep it only after their confirmation. Never store secrets, sensitive details or one-off requests.',
     params: [
       ToolParam(
         'note',
@@ -1762,7 +1804,7 @@ final assistantTools = <ToolSpec>[
     wire: 'memory_search',
     group: ToolGroup.device,
     tier: 1,
-    checkAvailable: _notes,
+    checkAvailable: _recallNotes,
     description: "Finds the person's saved notes on this phone that match a few words.",
     params: [ToolParam('query', 'A few words to match.', maxLength: 100)],
     run: _recall,
@@ -1812,7 +1854,7 @@ final assistantTools = <ToolSpec>[
     checkAvailable: _notes,
     description: 'Updates one existing saved personal note in place by its id after the person confirms it.',
     params: [
-      ToolParam('id', 'Note id from memory_recall.', maxLength: 64),
+      ToolParam('id', 'The id of the note being corrected.', maxLength: 64),
       ToolParam('note', 'Updated plain text note.', maxLength: 500),
     ],
     prepare: _memoryPatchCard,

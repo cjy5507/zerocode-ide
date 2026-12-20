@@ -1375,14 +1375,14 @@ self.phoneWork = function phoneWork(context) {
     list.scrollTop = scrollTop;
   }
 
-  async function openAccounts() {
+  async function openNativeSettings(panel = "accounts") {
     if (!device) return;
     const start = generation;
     settingsNote = "";
     paintSettingsNote();
-    const { status } = await device("accounts");
+    const { status } = await device(panel);
     if (start === generation && mode === "settings" && status !== 200) {
-      settingsNote = "assistant.accountsFailed";
+      settingsNote = panel === "accounts" ? "assistant.accountsFailed" : "memory.openFailed";
       paintSettingsNote();
     }
   }
@@ -1446,7 +1446,7 @@ self.phoneWork = function phoneWork(context) {
         }, "assistant")] : []),
         button(directProviders.length ? "work-choice" : "work-primary", t("assistant.accounts"), () => {
           dismiss();
-          void openAccounts();
+          void openNativeSettings();
         }, "plus"),
         ...(osPermPanel ? [osPermPanel] : []));
       return;
@@ -1462,7 +1462,7 @@ self.phoneWork = function phoneWork(context) {
       node("p", "work-sub", summary.sub),
       button("work-primary", t("assistant.accounts"), () => {
         dismiss();
-        void openAccounts();
+        void openNativeSettings();
       }, "plus"),
       ...(osPermPanel ? [osPermPanel] : []));
   }
@@ -1578,7 +1578,14 @@ self.phoneWork = function phoneWork(context) {
       state: t(directProviders.length ? "settings.connected" : "settings.notSignedIn"),
       tone: directProviders.length ? "ready" : "neutral",
       sub: directProviders.length ? directProviders.map((p) => p.name).join(" · ") : t("settings.accountsNone"),
-      run: () => void openAccounts(),
+      run: () => void openNativeSettings(),
+    });
+    const personality = settingRow({
+      key: "personalization",
+      glyph: "assistant",
+      label: t("memory.title"),
+      sub: t("memory.sub"),
+      run: () => void openNativeSettings("personalization"),
     });
     const accessRow = settingRow({
       key: "assistant-access",
@@ -1607,7 +1614,7 @@ self.phoneWork = function phoneWork(context) {
     });
     body.replaceChildren(
       settingSection("settings.sectionAi", accountsRow),
-      settingSection("settings.sectionAssistant", accessRow, hubRow),
+      settingSection("settings.sectionAssistant", personality, accessRow, hubRow),
       settingSection("settings.sectionPc", pcRow),
     );
     body.scrollTop = y;

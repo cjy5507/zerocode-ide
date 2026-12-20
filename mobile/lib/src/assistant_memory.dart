@@ -77,6 +77,68 @@ class _Serial {
   }
 }
 
+/// The only preferences the model may change automatically. Their wire values,
+/// settings controls and provider-facing instructions come from the same list.
+enum ReplyAspect { tone, length, format }
+
+enum ReplyStyle {
+  warm(ReplyAspect.tone, 'Use a warm, friendly tone.'),
+  formal(ReplyAspect.tone, 'Use a polite, professional tone.'),
+  casual(ReplyAspect.tone, 'Use a relaxed, conversational tone.'),
+  brief(ReplyAspect.length, 'Keep replies concise.'),
+  detailed(ReplyAspect.length, 'Explain in detail when appropriate.'),
+  first(ReplyAspect.format, 'Start with the conclusion.'),
+  steps(ReplyAspect.format, 'Organize instructions in clear steps.');
+
+  const ReplyStyle(this.aspect, this.instruction);
+  final ReplyAspect aspect;
+  final String instruction;
+
+  static Iterable<ReplyStyle> forAspect(ReplyAspect aspect) => values.where((s) => s.aspect == aspect);
+}
+
+/// One profile for the phone, independent of transport, account and thread.
+/// Personal text and the fixed vocabulary of response styles have separate scopes.
+class AssistantPreferences {
+  const AssistantPreferences({
+    this.styles = const {},
+    this.learn = true,
+    this.usePersonal = false,
+    this.useOnPc = false,
+    this.soul = '',
+  });
+
+  final Map<ReplyAspect, ReplyStyle> styles;
+  final bool learn;
+  final bool usePersonal;
+  final bool useOnPc;
+  final String soul;
+
+  String get instructions => [for (final axis in ReplyAspect.values) ?styles[axis]?.instruction].join(' ');
+
+  Map<String, Object> toJson() => {
+    if (!learn) 'learn': false,
+    if (usePersonal) 'usePersonal': true,
+    if (useOnPc) 'useOnPc': true,
+    if (soul.isNotEmpty) 'soul': soul,
+    for (final choice in styles.values) choice.aspect.name: choice.name,
+  };
+
+  static AssistantPreferences fromJson(Object? raw) {
+    if (raw is! Map) return const AssistantPreferences();
+    return AssistantPreferences(
+      styles: Map.unmodifiable({
+        for (final choice in ReplyStyle.values)
+          if (raw[choice.aspect.name] == choice.name) choice.aspect: choice,
+      }),
+      learn: raw['learn'] != false,
+      usePersonal: raw['usePersonal'] == true,
+      useOnPc: raw['useOnPc'] == true,
+      soul: raw['soul'] is String ? sanitizeNote(raw['soul'] as String) : '',
+    );
+  }
+}
+
 /// The person's notes, in the device-only Keychain entry of their own: never
 /// synced, never sent to the page or the PC. At most 100 notes of 500
 /// characters; the oldest goes first. Only the person turns this on, and
@@ -95,30 +157,74 @@ class AssistantMemoryStore {
   final Random _random;
   final _serial = _Serial();
 
-  /// The notes kept, the last count read or written.
-  int count = 0;
+  List<MemoryNote> _notes = const [];
+  List<MemoryNote> get notes => _notes;
+  int get count => _notes.length;
+  AssistantPreferences _preferences = const AssistantPreferences();
+  AssistantPreferences get preferences => _preferences;
 
-  Future<List<MemoryNote>> load() async {
+  Future<List<MemoryNote>> load() => _serial.run(_read);
+
+  Future<List<MemoryNote>> _read() async {
     final record = _decode(await _vault.read(key));
-    final notes = record is Map && record['v'] == 1 && record['notes'] is List
-        ? [for (final one in record['notes'] as List) ?MemoryNote.fromJson(one)]
-        : <MemoryNote>[];
-    count = notes.length;
-    return notes;
+    final saved = record is Map && record['v'] == 1 ? record : const {};
+    _preferences = AssistantPreferences.fromJson(saved['preferences']);
+    _notes = List.unmodifiable([
+      if (saved['notes'] is List)
+        for (final item in saved['notes'] as List) ?MemoryNote.fromJson(item),
+    ]);
+    return _notes;
   }
 
-  Future<void> _write(List<MemoryNote> notes) async {
-    count = notes.length;
-    if (notes.isEmpty) return _vault.delete(key);
-    await _vault.write(key, jsonEncode({'v': 1, 'notes': [for (final note in notes) note.toJson()]}));
+  Future<void> _write(List<MemoryNote> notes, [AssistantPreferences? preferences]) async {
+    final next = preferences ?? _preferences;
+    final profile = next.toJson();
+    if (notes.isEmpty && profile.isEmpty) {
+      await _vault.delete(key);
+    } else {
+      await _vault.write(
+        key,
+        jsonEncode({
+          'v': 1,
+          'notes': [for (final note in notes) note.toJson()],
+          if (profile.isNotEmpty) 'preferences': profile,
+        }),
+      );
+    }
+    _notes = List.unmodifiable(notes);
+    _preferences = next;
   }
+
+  // Re-read inside the same serialized write as note edits. Only the
+  // native settings screen may change free text or permission switches.
+  Future<void> configure(AssistantPreferences value) => _serial.run(() async {
+    await _read();
+    await _write(_notes, AssistantPreferences.fromJson(value.toJson()));
+  });
+
+  Future<bool> learnStyles(Iterable<ReplyStyle> choices, bool Function() current) => _serial.run(() async {
+    await _read();
+    if (!current() || !_preferences.learn || choices.isEmpty) return false;
+    if (choices.every((choice) => _preferences.styles[choice.aspect] == choice)) return true;
+    await _write(
+      _notes,
+      AssistantPreferences.fromJson({
+        ..._preferences.toJson(),
+        for (final choice in choices) choice.aspect.name: choice.name,
+      }),
+    );
+    return true;
+  });
 
   Future<MemoryNote> save(String raw) => _serial.run(() async {
     final text = sanitizeNote(raw);
     if (text.isEmpty) throw const FormatException('empty note');
+    await _read();
+    final existing = _notes.where((n) => n.text == text).firstOrNull;
+    if (existing != null) return existing;
     final id = 'm${_random.nextInt(1 << 32).toRadixString(36)}';
     final note = MemoryNote(id, text, _clock().millisecondsSinceEpoch);
-    final notes = [...await load(), note];
+    final notes = [..._notes, note];
     await _write(notes.sublist(max(0, notes.length - maxNotes)));
     return note;
   });
@@ -136,18 +242,25 @@ class AssistantMemoryStore {
   Future<MemoryNote?> patch(String id, String raw) => _serial.run(() async {
     final text = sanitizeNote(raw);
     if (text.isEmpty) throw const FormatException('empty note');
-    final notes = await load();
+    final notes = await _read();
     final idx = notes.indexWhere((note) => note.id == id);
     if (idx < 0) return null;
     final updated = MemoryNote(id, text, _clock().millisecondsSinceEpoch);
-    final next = [...notes]..[idx] = updated;
+    final next = [...notes]
+      ..removeAt(idx)
+      ..add(updated);
     await _write(next);
     return updated;
   });
 
   /// Compact bulleted summary of saved notes newest-first, capped at [maxChars].
   Future<String> frozenSummary({int maxChars = 2000}) async {
-    final notes = await load();
+    await load();
+    return summary(maxChars: maxChars);
+  }
+
+  String summary({int maxChars = 2000}) {
+    final notes = _notes;
     if (notes.isEmpty || maxChars <= 0) return '';
     final buffer = StringBuffer();
     for (final note in notes.reversed) {
@@ -167,14 +280,17 @@ class AssistantMemoryStore {
   }
 
   Future<bool> delete(String id) => _serial.run(() async {
-    final notes = await load();
+    final notes = await _read();
     final kept = notes.where((note) => note.id != id).toList();
     if (kept.length == notes.length) return false;
     await _write(kept);
     return true;
   });
 
-  Future<void> clearAll() => _serial.run(() => _write(const []));
+  Future<void> clearAll() => _serial.run(() async {
+    await _read();
+    await _write(const []);
+  });
 }
 
 /// One conversation as the phone keeps it: text only, never a photo or a
@@ -222,10 +338,14 @@ class AssistantThread {
   static AssistantThread? fromJson(Object? json) {
     if (json is! Map || json['id'] is! String || json['at'] is! int) return null;
     final log = json['log'] is List ? json['log'] as List : const [];
+    // Pre-profile versions copied notes into a cached prompt. Rebuild
+    // that prefix so an edited or forgotten note cannot reappear on resume.
+    final system = json['system'];
     return AssistantThread(
       id: json['id'] as String,
       at: json['at'] as int,
-      system: json['system'] is String ? json['system'] as String : null,
+      system: system is String && !system.contains('Saved personal notes about the person (frozen at session start):')
+          ? system : null,
       log: [
         for (final entry in log)
           if (entry is Map && entry['text'] is String && (entry['role'] == 'user' || entry['role'] == 'assistant'))

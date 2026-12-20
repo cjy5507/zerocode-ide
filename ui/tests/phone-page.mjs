@@ -3914,6 +3914,86 @@ export async function testPhonePage(browser, ok) {
     });
 
 
+    await scene(ok, "team research stays explicit and shows real assignments", async () => {
+      const phone = await appPhone(browser, { bundle, viewport: { width: 390, height: 844 } });
+      const { page, answer, sent } = phone;
+      const path = "/api/assistant";
+      const members = [{ id: "direct:gemini", name: "Gemini" }, { id: "direct:anthropic", name: "Claude" },
+        { id: "direct:openai", name: "OpenAI" }, { id: "ide:agent", name: "PC" }];
+      const agent = { key: "team-a", direct: true, automation: true, scope: "local", agent: members[0].id,
+        providers: members, tools: [{ tools: [{ wire: "web_search", available: true, on: true }] }] };
+      const messages = async () => (await sent()).filter((m) => m.body?.action === "send");
+      const reply = (key, status, events, next, extra) => answer(path, 200, { ...agent, key,
+        page: { events, next, status, ...extra } });
+      const snap = async (name) => {
+        if (process.env.PHONE_SHOTS) await page.screenshot({ path: join(process.env.PHONE_SHOTS, name + ".png"), animations: "disabled" });
+      };
+      try {
+        await answer("/api/status", 200, { name: "PC" });
+        await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, assistant: agent });
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
+        await reply(agent.key, "idle", [], 0, { styleUpdated: true });
+        ok("the person sees that reply preferences were updated",
+          (await page.locator(".work-private").innerText()).includes(await said(page, "memory.learned")));
+        const words = "다음 여행 후보지를 비교해 줘";
+        const input = page.locator(".work-private .work-editor .work-entry");
+        await input.fill(words);
+        await page.locator(".work-team-pick").click();
+        const sheet = page.locator("dialog.work-sheet[open]");
+        const rows = sheet.locator(".work-team-member");
+        ok("a team offers only the other phone accounts and selects none by default",
+          await rows.count() === 2 && await sheet.locator(".work-primary").isDisabled());
+        await rows.first().click();
+        await rows.last().click();
+        await sheet.locator('[role="switch"]').click();
+        await snap("team-choose");
+        await sheet.locator(".work-primary").click();
+        ok("choosing a team makes no model requests", !(await messages()).length);
+        await page.locator(".work-private .work-send").click();
+        const [message] = await messages();
+        ok("one request names precisely the selected workers and the authorized web option",
+          message.body.team.join() === "direct:anthropic,direct:openai" && message.body.search === true && message.body.text === words);
+        await answer(path, 200, { ...agent, key: "team-b" });
+        const team = { turn: 0, lead: "Gemini", phase: "research", jobs: [
+          { name: "Claude", state: "searching", task: "최근 항공편과 이동 시간 비교" },
+          { name: "OpenAI", state: "working", task: "현지 날씨와 여행하기 좋은 시기 확인" },
+        ] };
+        await reply("team-b", "working", [{ role: "user", text: words }], 1, { team });
+        await snap("team-work");
+        ok("assignments appear before any report and no completed report is fabricated",
+          await page.locator(".work-team-job").count() === 2 && !await page.locator(".work-team details").count());
+        team.phase = "partial";
+        Object.assign(team.jobs[0], { state: "done", report: "이동 시간 비교 결과", sources: ["https://example.com/travel"] });
+        team.jobs[1].state = "failed";
+        await page.clock.runFor(300);
+        await reply("team-b", "idle", [{ role: "assistant", text: "확인된 이동 시간만 비교했어요." }], 2, { team });
+        await page.locator(".work-team summary").click();
+        await snap("team-results");
+        ok("the source count, report, failed worker and a single final reply stay distinct",
+          await page.locator(".work-team-job[data-state=failed]").count() === 1 &&
+          (await page.locator(".work-team").innerText()).includes("이동 시간 비교 결과") &&
+          await page.locator('.work-log [data-role="assistant"]').count() === 1 &&
+          await page.locator(".work-team-pick").getAttribute("aria-pressed") === "false");
+        await page.setViewportSize({ width: 320, height: 568 });
+        ok("no team overflow or page errors", await page.evaluate(() => document.scrollingElement.scrollWidth <= innerWidth) &&
+          !phone.faults.length, phone.faults.join("\n"));
+        await input.fill("고마워");
+        await page.locator(".work-private .work-send").click();
+        ok("a follow-up is private to the lead by default", !("team" in (await messages()).at(-1).body));
+        await answer(path, 200, { ...agent, key: "team-c" });
+        await reply("team-c", "idle", [{ role: "user", text: "고마워" }], 3);
+        await page.locator(".work-team-pick").click();
+        await sheet.locator(".work-team-member").first().click();
+        await sheet.locator(".work-primary").click();
+        await page.locator(".work-live-voice").click();
+        await answer("listen", 200, { text: "기차편도 같이 알아봐 줘" });
+        const voice = (await messages()).at(-1).body;
+        ok("a spoken team request carries the final words to just the chosen team once",
+          voice.voiceTurn === true && voice.team?.join() === "direct:anthropic" &&
+          voice.text === "기차편도 같이 알아봐 줘" && (await messages()).length === 3);
+      } finally { await phone.close(); }
+    });
+
     await scene(ok, "offline PC notices follow the current tab", async () => {
       const phone = await appPhone(browser, { bundle });
       const { page, answer } = phone;
@@ -5228,11 +5308,11 @@ export async function testPhonePage(browser, ok) {
           tiers.length === 9 && (await sheet.locator("[data-tool='phone_dial'] .work-tier").innerText()) === "확인" &&
           (await sheet.locator("[data-tool='web_search'] .work-tier").innerText()) === "읽기", JSON.stringify({ sections, tiers }));
         await shootMobile(page, "grouped-sheet");
-        await sheet.locator(".work-choice").filter({ hasText: await said(page, "memory.clear") }).click();
-        await answer(endpoint, 200, bound("m3", "s3", { tools: mobileTools(true), memories: 0 }));
-        ok("clearing notes is one press and says so", (await actions("forgetAll")).length === 1 &&
-          (await sheet.innerText()).includes(await said(page, "memory.cleared")));
-        await page.keyboard.press("Escape");
+        await sheet.locator(".work-choice").filter({ hasText: await said(page, "memory.title") }).click();
+        await answer("personalization", 200, null);
+        const profile = (await sent()).find((m) => m.path === "personalization");
+        ok("memory management opens a native screen with no text or automatic deletion",
+          profile.method === "DEVICE" && profile.body === null && !(await actions("forgetAll")).length);
         await page.locator("dialog.work-sheet").waitFor({ state: "detached" });
 
         // The PC's stop note is one line that can be put away.
@@ -6194,6 +6274,12 @@ export async function testPhonePage(browser, ok) {
           initial.pcText.includes("desk") && initial.pcText.includes(await said(page, "work.off")),
           JSON.stringify(initial));
 
+        await row("personalization").click();
+        await answer("personalization", 200, null);
+        const profile = (await sent()).find((m) => m.path === "personalization");
+        ok("Settings opens one local personalization screen, with no PC or note payload",
+          profile.method === "DEVICE" && profile.body === null);
+
         // AI accounts row invokes existing native DEVICE accounts sheet.
         await row("accounts").click();
         const acctMsgs = (await sent()).filter((m) => m.method === "DEVICE" && m.path === "accounts");
@@ -6500,7 +6586,7 @@ export async function testPhonePage(browser, ok) {
                 tall: boxes.every((b) => b.width >= 44 && b.height >= 44),
               };
             });
-            if (fit.theme !== colorScheme || fit.wide > 320 || fit.screenWide > 0 || fit.count !== 7 ||
+            if (fit.theme !== colorScheme || fit.wide > 320 || fit.screenWide > 0 || fit.count !== 8 ||
                 fit.bodyOutline !== "none" || !fit.inside || !fit.tall || phone.faults.length) {
               misfits.push({ locale, colorScheme, ...fit, faults: phone.faults });
             }

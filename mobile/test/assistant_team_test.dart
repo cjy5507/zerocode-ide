@@ -1,0 +1,247 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:zeroide_mobile/src/assistant_memory.dart';
+import 'package:zeroide_mobile/src/assistant_team.dart';
+import 'package:zeroide_mobile/src/direct_assistant.dart';
+import 'package:zeroide_mobile/src/oauth_flow.dart';
+import 'package:zeroide_mobile/src/proactive_alerts.dart';
+
+import 'direct_assistant_test.dart'
+    show FakeDevice, FakeProvider, geminiCall, geminiReply, googleLogin, hold, later, post, responses, secret, settled;
+import 'fake_google_sign_in.dart';
+import 'fakes.dart';
+
+class _Web extends SafeHttp {
+  final searches = <String>[];
+  @override
+  Future<String?> lookup(String query, {String base = '', String? htmlBase, String? newsBase}) async {
+    searches.add(query);
+    return jsonEncode({
+      'news': [
+        {'title': 'Public facts', 'url': 'https://example.com/item'},
+        {'title': 'Blocked', 'url': 'javascript:alert(1)'},
+      ],
+    });
+  }
+}
+
+const lead = DirectProvider.googleGemini;
+const a = DirectProvider.anthropicApi;
+const b = DirectProvider.openAiApi;
+const claude = OAuthCredential(provider: a, accessToken: secret, expiresAtMs: later);
+const codex = OAuthCredential(
+  provider: b,
+  accessToken: secret,
+  refreshToken: 'test-refresh',
+  expiresAtMs: later,
+  accountId: 'test-user',
+);
+final plan = jsonEncode({
+  'assignments': [
+    {'member': a.id, 'task': 'Compare travel times', 'query': 'Rail timetable'},
+    {'member': b.id, 'task': 'Compare prices', 'query': 'Ticket prices'},
+  ],
+});
+
+List<String> claudeText(String words) => [
+  jsonEncode({
+    'type': 'content_block_start',
+    'index': 0,
+    'content_block': {'type': 'text', 'text': words},
+  }),
+  jsonEncode({
+    'type': 'message_delta',
+    'delta': {'stop_reason': 'end_turn'},
+  }),
+];
+List<String> codexText(String words) => [
+  responses('response.output_item.done', {
+    'output_index': 0,
+    'item': {
+      'type': 'message',
+      'content': [
+        {'type': 'output_text', 'text': words},
+      ],
+    },
+  }),
+  responses('response.completed'),
+];
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  HttpOverrides.global = null;
+  late FakeProvider gemini, anthropic, openai;
+  late DirectAssistantService direct;
+  late _Web web;
+  late FakeVault vault;
+  setUp(() async {
+    gemini = await FakeProvider.start();
+    anthropic = await FakeProvider.start();
+    openai = await FakeProvider.start();
+    vault = FakeVault();
+    web = _Web();
+    final store = AssistantMemoryStore(vault);
+    await store.configure(const AssistantPreferences(soul: 'private-soul', usePersonal: true));
+    await store.save('private-memory');
+    direct = DirectAssistantService(
+      store: OAuthCredentialStore(vault),
+      memory: store,
+      threads: AssistantThreadStore(vault),
+      web: web,
+      client: DirectLlmClient(
+        endpoints: DirectEndpoints(
+          chatGpt: openai.endpoints.chatGpt,
+          anthropic: anthropic.endpoints.anthropic,
+          gemini: gemini.endpoints.gemini,
+        ),
+        allow: (uri) => uri.host == '127.0.0.1',
+      ),
+    );
+    await direct.load();
+    for (final credential in [await googleLogin(FakeGoogleSignInSdk()), claude, codex]) {
+      await direct.connect(credential);
+    }
+    direct.select(lead.id);
+    direct.device = FakeDevice((_, _) => throw StateError('unexpected phone action')).call;
+    await post(direct, {'action': 'setAutomation', 'on': true});
+  });
+  tearDown(() async {
+    direct.dispose();
+    for (final host in [gemini, anthropic, openai]) {
+      host.release();
+      await host.close();
+    }
+  });
+
+  test(
+    'Google learns a fixed style, Claude and Codex reuse it, and private text never goes to native Google',
+    () async {
+      const words = 'Always put the conclusion first';
+      gemini.replies
+        ..add(geminiCall('remember_style', {'format': 'first', 'evidence': words}))
+        ..add(geminiReply({'text': 'OK'}));
+      await post(direct, {'action': 'send', 'text': words});
+      expect((await settled(direct))['styleUpdated'], true);
+      final instruction = ReplyStyle.first.instruction;
+      expect(jsonEncode(gemini.asked.last.body['systemInstruction']), contains(instruction));
+      expect(gemini.asked.map((one) => jsonEncode(one.body)).join(), isNot(contains('private-')));
+      anthropic.replies.add(claudeText('hello'));
+      openai.replies.add(codexText('hello'));
+      for (final p in [a, b]) {
+        direct.select(p.id);
+        await post(direct, {'action': 'send', 'text': 'hi'});
+        expect((await settled(direct))['status'], 'idle');
+      }
+      for (final system in [anthropic.asked.single.body['system'], openai.asked.single.body['instructions']]) {
+        expect(jsonEncode(system), contains(instruction));
+        expect(jsonEncode(system), contains('private-memory'));
+        expect(jsonEncode(system), contains('private-soul'));
+      }
+    },
+  );
+
+  Future<void> start({bool search = true}) async {
+    gemini.replies.add(geminiReply({'text': plan}));
+    anthropic.replies.add([hold, ...claudeText('rail takes two hours')]);
+    openai.replies.add([hold, ...codexText('ticket costs ten')]);
+    await post(direct, {
+      'action': 'send',
+      'text': 'Compare rail services',
+      'team': [a.id, b.id],
+      'search': search,
+    });
+    await Future.wait([anthropic.waitFor(1), openai.waitFor(1)]).timeout(const Duration(seconds: 5));
+  }
+
+  test('one plan, two concurrent workers, one synthesis, no history or device tools shared', () async {
+    gemini.replies.add(geminiReply({'text': 'private-history'}));
+    await post(direct, {'action': 'send', 'text': 'private-first'});
+    await settled(direct);
+    await start();
+    expect(web.searches, unorderedEquals(['Rail timetable', 'Ticket prices']));
+    final working = (await post(direct, {'action': 'read'}))['page'];
+    expect(working['team']['phase'], 'research');
+    expect(working['team']['jobs'].map((e) => e['state']), ['working', 'working']);
+    for (final host in [anthropic, openai]) {
+      final body = host.asked.single.body;
+      expect(jsonEncode(body), isNot(contains('private-')));
+      expect(body['tools'] ?? const [], isEmpty);
+      expect(jsonEncode(body), contains('Public facts'));
+    }
+    gemini.replies.add(geminiReply({'text': 'Here is the combined answer.'}));
+    openai.release();
+    await Future<void>.delayed(const Duration(milliseconds: 40));
+    expect(gemini.asked.length, 2, reason: 'the slow report is not done');
+    anthropic.release();
+    final page = await settled(direct);
+    expect(page['team']['phase'], 'done');
+    expect(page['team']['jobs'][0]['sources'], ['https://example.com/item']);
+    expect(page['events'].last['text'], 'Here is the combined answer.');
+    expect(gemini.asked.length, 3);
+    final combined = jsonEncode(gemini.asked.last.body);
+    expect(combined, contains('rail takes two hours'));
+    expect(combined, contains('ticket costs ten'));
+    expect(combined, isNot(contains('private-')));
+    expect(combined, isNot(contains('javascript:')));
+  });
+
+  test('stop closes both streams and suppresses late reports and synthesis', () async {
+    await start(search: false);
+    await post(direct, {'action': 'cancel'});
+    openai.release();
+    anthropic.release();
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    final page = await settled(direct);
+    expect(page['status'], 'idle');
+    expect(page['team']['phase'], 'stopped');
+    expect(web.searches, isEmpty);
+    expect(gemini.asked, hasLength(1));
+    expect(jsonEncode(page), isNot(contains('ticket costs ten')));
+  });
+
+  test('a failed worker is counted separately and no plan can add a participant', () async {
+    final team = ResearchTeam(lead: lead, members: [a, b], turn: 0, search: false);
+    var leadCalls = 0;
+    final outcome = await team.run(
+      question: 'Check trains',
+      style: '',
+      now: DateTime.now(),
+      current: () => true,
+      changed: () {},
+      lookup: (_) => throw StateError('no queries allowed'),
+      ask: (member, system, input, {required stream}) async {
+        if (member == lead) {
+          if (leadCalls++ == 0) return plan;
+          expect(input, contains('failed'));
+          expect(input, isNot(contains('private-error')));
+          return 'partial report';
+        }
+        if (member == a) throw StateError('private-error');
+        return 'ten';
+      },
+    );
+    expect(outcome, 'partial report');
+    expect(team.phase, 'partial');
+    expect(leadCalls, 2);
+    for (final members in [
+      [a.id, a.id],
+      [lead.id],
+      ['ide:claude'],
+      ['unknown'],
+      [],
+    ]) {
+      expect((await direct.apply({'action': 'send', 'key': direct.key, 'text': 'x', 'team': members})).status, 409);
+    }
+    gemini.replies.add(geminiReply({'text': plan.replaceAll(a.id, 'unknown')}));
+    await post(direct, {
+      'action': 'send',
+      'text': 'x',
+      'team': [a.id, b.id],
+    });
+    expect((await settled(direct))['status'], 'failed');
+    expect(openai.asked, isEmpty);
+    expect(anthropic.asked, isEmpty);
+  });
+}

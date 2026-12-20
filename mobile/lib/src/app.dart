@@ -5,6 +5,7 @@ import 'computer_picker.dart';
 import 'controller.dart';
 import 'direct_assistant.dart';
 import 'direct_connect.dart';
+import 'personalization.dart';
 import 'phone_page.dart';
 import 'scanner.dart';
 import 'system.dart';
@@ -44,6 +45,9 @@ class ZeroIdeApp extends StatelessWidget {
       final bridge = controller.attachPage(session, run);
       if (direct != null) {
         bridge.openAccounts = () => DirectConnections.show(context, direct);
+        if (direct.memory != null) {
+          bridge.openPersonalization = () => PersonalizationScreen.show(context, direct);
+        }
       }
       return bridge;
     }, onReload);

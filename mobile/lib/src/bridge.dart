@@ -116,11 +116,12 @@ class PhoneBridge {
   /// Opens native account management. The page cannot choose a provider,
   /// pass credentials or see the result of a login.
   Future<void> Function()? openAccounts;
+  Future<void> Function()? openPersonalization;
   Future<bool> Function()? hasUnsentInput;
 
   /// Only a standalone page can return to the start screen.
   void Function()? onHome;
-  bool _accountsOpen = false;
+  bool _settingsOpen = false;
 
   bool get isClosed => _closed;
 
@@ -129,6 +130,7 @@ class PhoneBridge {
     onDevice = null;
     _listening = null;
     openAccounts = null;
+    openPersonalization = null;
     hasUnsentInput = null;
     onHome = null;
     _inFlight.clear();
@@ -160,13 +162,18 @@ class PhoneBridge {
       onHome!();
       return;
     }
-    if (localControl && path == 'accounts' && openAccounts != null) {
-      if (_accountsOpen || _inFlight.length >= maxInFlight) {
+    final open = switch (path) {
+      'accounts' => openAccounts,
+      'personalization' => openPersonalization,
+      _ => null,
+    };
+    if (localControl && open != null) {
+      if (_settingsOpen || _inFlight.length >= maxInFlight) {
         _answer(id, 409, null);
         return;
       }
-      _accountsOpen = true;
-      unawaited(Future.sync(openAccounts!).catchError((Object _) {}).whenComplete(() => _accountsOpen = false));
+      _settingsOpen = true;
+      unawaited(Future.sync(open).catchError((Object _) {}).whenComplete(() => _settingsOpen = false));
       _answer(id, 200, null);
       return;
     }

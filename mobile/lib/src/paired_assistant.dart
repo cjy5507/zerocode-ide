@@ -671,6 +671,10 @@ class PairedAssistantRouter {
     }
 
     if (built.isWrite && active.writeInFlight) return _refuse('assistant-busy');
+    if (action == 'send') {
+      final words = built.request['text'] as String;
+      built.request['text'] = direct.pcMessage(words, active.maxTextBytes);
+    }
 
     final gen = _generation;
     final sentRawKey = active.rawKey;
