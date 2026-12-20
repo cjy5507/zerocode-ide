@@ -522,7 +522,7 @@ fn cli_word(agent: &str, said: &str) -> String {
 /// The word for a run that never finished.
 fn once_word(failure: OnceFailure) -> String {
     match failure {
-        OnceFailure::Spawn(_) => TRANSPORT,
+        OnceFailure::Spawn(_) | OnceFailure::Cancelled => TRANSPORT,
         OnceFailure::TimedOut => TIMEOUT,
     }
     .to_string()
@@ -922,6 +922,7 @@ impl LiveWriter {
             job: None,
             fresh_ms: None,
             requested: false,
+            control: None,
         };
         match run_budgeted(&launch, &program, cwd.as_deref(), argv, &env, stdin, left) {
             Budgeted::Refused(_) => Err(LAUNCH_BUDGET.to_string()),

@@ -675,6 +675,7 @@ pub(super) fn run_text_generation(
         job: Some(&job),
         fresh_ms: None,
         requested: true,
+        control: None,
     };
     let once = match crate::launch_budget_door::run_budgeted(
         &launch,
@@ -692,7 +693,7 @@ pub(super) fn run_text_generation(
     }
     .map_err(|failure| match failure {
         OnceFailure::Spawn(said) => said,
-        OnceFailure::TimedOut => timed_out.to_string(),
+        OnceFailure::TimedOut | OnceFailure::Cancelled => timed_out.to_string(),
     })?;
     if !once.success {
         let said = once.stderr_tail.trim();
@@ -720,6 +721,13 @@ pub(crate) enum OnceFailure {
     Spawn(String),
     /// It outlived its wall, and was ended with every process it started.
     TimedOut,
+    Cancelled,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct OnceControl<'a> {
+    pub(crate) cancel: &'a std::sync::atomic::AtomicBool,
+    pub(crate) started: &'a dyn Fn(),
 }
 
 /// The environment a headless `claude` reads the selected account from, its
@@ -773,8 +781,10 @@ pub(crate) fn run_once(
     env: &[(String, String)],
     prompt: &str,
     wall: Duration,
+    control: Option<OnceControl<'_>>,
 ) -> Result<Once, OnceFailure> {
     use std::io::{Read, Write};
+    let cancelled = || control.is_some_and(|c| c.cancel.load(std::sync::atomic::Ordering::Acquire));
     let deadline = std::time::Instant::now() + wall;
     let mut command = crate::proc::quiet_command_on_path(program, shell_path::hydrated());
     command
@@ -799,20 +809,38 @@ pub(crate) fn run_once(
     }
     #[cfg(unix)]
     crate::codex_queue::prepare_process_group(&mut command);
+    if cancelled() {
+        return Err(OnceFailure::Cancelled);
+    }
+    if wall.is_zero() {
+        return Err(OnceFailure::TimedOut);
+    }
     let mut child = command
         .spawn()
         .map_err(|error| OnceFailure::Spawn(error.to_string()))?;
+    if let Some(control) = control {
+        (control.started)();
+    }
 
     // The whole prompt, then EOF — `-p` reads stdin to the end, and a stdin
     // left open is a generator that never starts.
     if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(prompt.as_bytes());
+        if control.is_some() {
+            // Stop must also work when the CLI stalls before reading a full pipe.
+            let input = prompt.as_bytes().to_owned();
+            std::thread::spawn(move || {
+                let _ = stdin.write_all(&input);
+            });
+        } else {
+            let _ = stdin.write_all(prompt.as_bytes());
+        }
     }
     let mut stdout = child.stdout.take();
     let mut stderr = child.stderr.take();
     // The reader says when the run closed its output, so a run that answers
     // is read the moment it does rather than at the next poll.
-    let (closed, heard) = std::sync::mpsc::channel();
+    let (closed, heard) = std::sync::mpsc::channel::<()>();
+    let stdout_closed = closed.clone();
     let reader = std::thread::spawn(move || {
         let mut held = Vec::new();
         if let Some(pipe) = stdout.as_mut() {
@@ -821,7 +849,7 @@ pub(crate) fn run_once(
                 .take(zerocode_core::commit_message::MAX_OUTPUT_BYTES as u64)
                 .read_to_end(&mut held);
         }
-        let _ = closed.send(());
+        drop(stdout_closed);
         held
     });
     let stderr_drain = std::thread::spawn(move || {
@@ -829,26 +857,51 @@ pub(crate) fn run_once(
         if let Some(pipe) = stderr.as_mut() {
             let _ = pipe.by_ref().take(16 * 1024).read_to_end(&mut tail);
         }
+        drop(closed);
         tail
     });
-    let left = deadline.saturating_duration_since(std::time::Instant::now());
-    let _ = heard.recv_timeout(left);
+    // Neither pipe may keep a cancelled turn waiting for its whole deadline.
+    while !cancelled() {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        let wait = if control.is_some() {
+            left.min(GENERATION_POLL_EVERY)
+        } else {
+            left
+        };
+        if wait.is_zero()
+            || !matches!(
+                heard.recv_timeout(wait),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            )
+        {
+            break;
+        }
+    }
     let status = loop {
-        let failure = match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(GENERATION_POLL_EVERY);
-                continue;
+        let failure = if cancelled() {
+            OnceFailure::Cancelled
+        } else {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(GENERATION_POLL_EVERY);
+                    continue;
+                }
+                Ok(None) => OnceFailure::TimedOut,
+                Err(error) => OnceFailure::Spawn(error.to_string()),
             }
-            Ok(None) => OnceFailure::TimedOut,
-            Err(error) => OnceFailure::Spawn(error.to_string()),
         };
         // The run's process group was made for it alone, so everything it
         // started goes with it.
         #[cfg(unix)]
         let _ = crate::codex_queue::signal_process_group(child.id(), libc::SIGKILL);
-        let _ = child.kill();
-        let _ = child.wait();
+        #[cfg(windows)]
+        zerocode_core::process_tree::end_tree(&mut child);
+        #[cfg(not(windows))]
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
         return Err(failure);
     };
     let held = reader.join().unwrap_or_default();

@@ -451,6 +451,8 @@ pub enum TurnFailure {
     AttachmentAccess,
     InvalidPlan,
     MemberBusy,
+    /// An independent lookup could not be run with the required restrictions.
+    ResearchUnavailable,
     /// The account the bot is bound to was not confirmed as the one its CLI
     /// would run as.
     Account,
@@ -467,6 +469,7 @@ impl TurnFailure {
             Self::AttachmentAccess => "attachment_access",
             Self::InvalidPlan => "invalid_plan",
             Self::MemberBusy => "member_busy",
+            Self::ResearchUnavailable => "research_unavailable",
             Self::Account => "account",
             Self::Run => "run",
         }
@@ -482,6 +485,7 @@ impl TurnFailure {
             Self::AttachmentAccess,
             Self::InvalidPlan,
             Self::MemberBusy,
+            Self::ResearchUnavailable,
             Self::Account,
         ]
         .into_iter()

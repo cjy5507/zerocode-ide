@@ -3166,6 +3166,66 @@ h3.bots-md-h {
   color: var(--signal-ready-ink);
 }
 
+/* Under the chair's card and outside its bubble: why the shares take turns, then a line for each member whose turn
+ * really began. A small face stands in the gutter the chair's face stands in, so each line reads as that bot's own,
+ * and its name and words begin where the card does. */
+.bots-delegation-starts {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  max-width: 64rem;
+  margin-block-start: var(--space-2);
+}
+
+.bots-delegation-starts ul {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.bots-delegation-order {
+  margin: 0;
+  padding-inline-start: calc(var(--control-height-md) + var(--space-1) + var(--space-2));
+  color: var(--ink-mist);
+  font: var(--type-label-12);
+  overflow-wrap: break-word;
+}
+
+.bots-delegation-start {
+  display: grid;
+  grid-template-columns: calc(var(--control-height-md) + var(--space-1)) minmax(0, 1fr);
+  column-gap: var(--space-2);
+}
+
+.bots-delegation-start .bot-avatar {
+  justify-self: end;
+  width: var(--space-5);
+  height: var(--space-5);
+}
+
+.bots-delegation-start p {
+  margin: 0;
+  /* Half of what the 24px face stands over the 18px line: the first line sits level with the face. */
+  padding-block-start: 3px;
+  color: var(--ink-chalk);
+  font: var(--type-copy-13);
+  overflow-wrap: break-word;
+}
+
+.bots-delegation-start strong {
+  color: var(--bot-ink);
+}
+
+.bots-delegation-start time {
+  color: var(--ink-label);
+  font: var(--type-label-12);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
 /* The chair's result of that split: a card of four cells — what came of it, who did what, what is left (and who waits
  * on the person, or did not run) and what to do next. */
 .bots-bubble.bots-result {

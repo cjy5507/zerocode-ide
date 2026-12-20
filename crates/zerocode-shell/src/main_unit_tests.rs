@@ -41480,6 +41480,88 @@ mod bot_turns {
         }
     }
 
+    #[test]
+    fn research_roster_hints_show_compatible_searchers_without_account_values() {
+        use crate::cmd::bots::compact_member_roster;
+        use zerocode_core::bots::{BotRegistry, MAX_COMPACT_ROSTER_BYTES};
+        let config = tempfile::tempdir().unwrap();
+        let mut registry = BotRegistry::default();
+        let mut ids = Vec::new();
+        for (id, provider) in [
+            ("bot-first", BotProvider::Claude),
+            ("bot-second", BotProvider::Claude),
+            ("bot-third", BotProvider::Codex),
+            ("bot-off", BotProvider::Codex),
+            ("bot-backup", BotProvider::Claude),
+            ("bot-bound", BotProvider::Codex),
+        ] {
+            let mut member = bot(
+                id,
+                provider,
+                (id == "bot-bound").then_some("profile-unselected"),
+                None,
+            );
+            member.binding.yolo = id != "bot-off";
+            if id == "bot-backup" {
+                member
+                    .binding
+                    .backup_account_ids
+                    .push("profile-reserve".into());
+            }
+            ensure_bot_docs(config.path(), &member, None).unwrap();
+            ids.push(id.to_string());
+            registry.add_bot(member).unwrap();
+        }
+        for public_input in [true, false] {
+            let roster = compact_member_roster(config.path(), &registry, &ids, public_input);
+            assert!(roster.len() <= MAX_COMPACT_ROSTER_BYTES);
+            assert!(
+                !roster.contains("profile-")
+                    && !roster.contains("Claude")
+                    && !roster.contains("Codex")
+            );
+            for (id, hint) in ids
+                .iter()
+                .zip(["web:A", "web:A", "web:B", "no-web", "web:solo", "no-web"])
+            {
+                let expected = if public_input { hint } else { "no-web" };
+                assert!(
+                    roster.contains(&format!("{id} (Bot {id}): [{expected}]")),
+                    "{roster}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn research_never_inherits_write_access_or_silently_enables_search() {
+        for provider in [BotProvider::Claude, BotProvider::Codex] {
+            let mut binding = bot("bot-research", provider, None, None).binding;
+            for automatic in [false, true] {
+                binding.yolo = automatic;
+                let (_, args) = crate::cmd::bots::research_argv(&binding).unwrap();
+                let has = |word: &str| args.iter().any(|s| s == word);
+                let pair = |a: &str, b: &str| args.windows(2).any(|w| w == [a, b]);
+                assert!(!has("--dangerously-skip-permissions") && !has("workspace-write"));
+                if provider == BotProvider::Claude {
+                    assert!(has("--strict-mcp-config") && has("--safe-mode"));
+                    assert!(pair("--permission-mode", "dontAsk"));
+                    assert!(pair("--tools", if automatic { "WebSearch" } else { "" }));
+                    assert_eq!(has("--allowedTools"), automatic);
+                } else {
+                    assert!(pair("--sandbox", "read-only") && has("--ephemeral"));
+                    assert!(has("--ignore-user-config") && has("--no-subagents"));
+                    assert!(has("features.shell_tool=false") && has("features.unified_exec=false"));
+                    assert_eq!(has("web_search=\"live\""), automatic);
+                    assert_eq!(has("web_search=\"disabled\""), !automatic);
+                    assert_eq!(args.last().unwrap(), "-");
+                }
+            }
+            binding.model = "--bad-flag".into();
+            assert!(crate::cmd::bots::research_argv(&binding).is_err());
+        }
+    }
+
     fn assert_full_peer_history(reply_to_seq: Option<u64>) {
         let root = tempfile::tempdir().unwrap();
         crate::bots_store::create_room(
@@ -42752,7 +42834,8 @@ mod bot_turns {
             triage_false.discussion.expect("chair triage opens").mode,
             RoomMode::Auto
         );
-        let compact = crate::cmd::bots::compact_member_roster(root, &registry, &triage_run.members);
+        let compact =
+            crate::cmd::bots::compact_member_roster(root, &registry, &triage_run.members, true);
         assert!(compact.len() <= zerocode_core::bots::MAX_COMPACT_ROSTER_BYTES);
         let triage_prompt =
             zerocode_core::bots::chair_triage_input(triage_run.topic.as_deref(), &compact, "하이");

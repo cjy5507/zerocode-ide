@@ -48,6 +48,8 @@ pub(crate) struct Launch<'a> {
     /// A person asked for it by pressing a button: counted, never held to the
     /// ceilings.
     pub(crate) requested: bool,
+    /// Only interactive jobs with their own Stop button observe the process lifecycle.
+    pub(crate) control: Option<crate::scm_runtime::OnceControl<'a>>,
 }
 
 /// What a launch came to.
@@ -91,6 +93,18 @@ impl Budgeter {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .counters(now_ms)
+    }
+
+    /// Scheduling hint only. The ledger still admits each process at launch.
+    pub(crate) fn has_room_for_pair(&self) -> bool {
+        let limit = self
+            .limits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .concurrent;
+        limit.is_none_or(|limit| {
+            limit.saturating_sub(self.counters(crate::now_epoch_ms()).active) >= 2
+        })
     }
 
     /// One launch: asked for a place, run, and told how it ended. The ledger's
@@ -175,6 +189,10 @@ fn outcome_of(provider: &str, result: &Result<Once, OnceFailure>, now_ms: i64) -
 /// The window's one ledger, opened at boot.
 static BUDGETER: OnceLock<Budgeter> = OnceLock::new();
 
+pub(crate) fn has_room_for_pair() -> bool {
+    BUDGETER.get().is_none_or(Budgeter::has_room_for_pair)
+}
+
 /// Opens the ledger, kept under `config_root`, with the ceilings a person set.
 pub(crate) fn open(config_root: &Path, limits: Limits) {
     let _ = BUDGETER.set(Budgeter::new(Some(config_root.join(FILE)), limits));
@@ -207,7 +225,7 @@ pub(crate) fn run_budgeted(
     prompt: &str,
     wall: Duration,
 ) -> Budgeted {
-    let ran = || run_once(program, cwd, argv, env, prompt, wall);
+    let ran = || run_once(program, cwd, argv, env, prompt, wall, launch.control);
     match BUDGETER.get() {
         Some(budgeter) => budgeter.run(launch, crate::now_epoch_ms, ran),
         None => Budgeted::Ran(ran()),

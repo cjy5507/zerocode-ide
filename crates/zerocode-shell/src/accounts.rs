@@ -2577,6 +2577,7 @@ pub(crate) fn renew_login(
         job: None,
         fresh_ms: None,
         requested: false,
+        control: None,
     };
     match crate::launch_budget_door::run_budgeted(
         &launch,

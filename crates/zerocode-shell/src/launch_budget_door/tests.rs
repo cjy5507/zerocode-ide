@@ -17,6 +17,7 @@ fn launch(provider: &str, requested: bool) -> Launch<'_> {
         job: None,
         fresh_ms: None,
         requested,
+        control: None,
     }
 }
 
@@ -30,6 +31,73 @@ fn unlimited() -> Limits {
 
 fn ran_ok(budgeted: &Budgeted) -> bool {
     matches!(budgeted, Budgeted::Ran(Ok(once)) if once.success)
+}
+
+#[cfg(unix)]
+#[test]
+fn research_reports_only_real_starts_and_stop_interrupts_a_blocked_input_pipe() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Instant;
+
+    let stop = AtomicBool::new(false);
+    let starts = AtomicUsize::new(0);
+    let note = || {
+        starts.fetch_add(1, Ordering::SeqCst);
+    };
+    let run = |program: &str, args: &[String], input: &str, started: &dyn Fn()| {
+        let launch = Launch {
+            control: Some(crate::scm_runtime::OnceControl {
+                cancel: &stop,
+                started,
+            }),
+            ..launch("fixture", true)
+        };
+        run_budgeted(
+            &launch,
+            program,
+            None,
+            args,
+            &[],
+            input,
+            Duration::from_secs(10),
+        )
+    };
+    assert!(matches!(
+        run("/nonexistent/room-cli", &[], "", &note),
+        Budgeted::Ran(Err(OnceFailure::Spawn(_)))
+    ));
+    assert_eq!(starts.load(Ordering::SeqCst), 0);
+    assert!(
+        matches!(run("/bin/cat", &[], "assigned", &note), Budgeted::Ran(Ok(once)) if once.success && once.stdout == "assigned")
+    );
+    let began = Instant::now();
+    let cancelled = std::thread::scope(|scope| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stop = &stop;
+        scope.spawn(move || {
+            rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            stop.store(true, Ordering::Release);
+        });
+        run(
+            "/bin/sh",
+            &["-c".into(), "exec sleep 10".into()],
+            &"x".repeat(1024 * 1024),
+            &|| {
+                note();
+                tx.send(()).unwrap();
+            },
+        )
+    });
+    assert!(matches!(
+        cancelled,
+        Budgeted::Ran(Err(OnceFailure::Cancelled))
+    ));
+    assert!(began.elapsed() < Duration::from_secs(3));
+    assert!(matches!(
+        run("/bin/cat", &[], "", &note),
+        Budgeted::Ran(Err(OnceFailure::Cancelled))
+    ));
+    assert_eq!(starts.load(Ordering::SeqCst), 2);
 }
 
 #[test]
@@ -188,6 +256,7 @@ fn the_same_job_is_refused_while_it_runs_and_the_lock_is_not_held_meanwhile() {
         job: Some(&job),
         fresh_ms: None,
         requested: true,
+        control: None,
     };
     let outer = budgeter.run(
         &same,
