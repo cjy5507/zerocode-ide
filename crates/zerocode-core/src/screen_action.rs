@@ -256,6 +256,11 @@ const GOAL_NAVIGATION_INSTRUCTIONS: &str = "Someone wants to reach the goal in `
 /// What [`TYPE_TEXT`] means.
 const TYPE_TEXT_MEANS: &str = "Enter text into one of the fields this screen shows — the one `type_target` names — because the goal needs text there that the field does not hold yet.";
 
+/// What [`TYPE_TEXT`] means when the one field it may enter text into already
+/// holds the keyboard focus and holds nothing, so that field is offered for
+/// no press and no `type_target` head names it: the field's own line follows.
+const TYPE_TEXT_FOCUSED_MEANS: &str = "Enter text into the field named at the end of this line — it already holds the keyboard focus and is empty, so it needs no press first — because the goal needs text there that it does not hold yet. The field: ";
+
 /// The words of the question when a goal walk may also type: the goal's own
 /// question, with entering text among the things a person could do next.
 const GOAL_TYPING_INSTRUCTIONS: &str = "Someone wants to reach the goal in `goal` on the screen described by `where`, and they can press things or enter text into a field. The controls that screen is showing right now are the options, each named by the number the screen drew on it; `type_text` means entering text into one of the fields, and `type_target` says which. `shows` is the text the screen displays right now that is not a control — a value, a heading, a message — and `pressed` is what this walk already pressed or typed into, oldest first. Read the two together to tell how far along the goal already is, and choose what a person would do NEXT to get closer to it: never a press or an entry whose effect `shows` or a field's own words already carry, and never the same control again unless the goal itself repeats it.";
@@ -375,6 +380,11 @@ pub mod snapshot {
     /// What the field holds right now. Never sent to a judgment or a model:
     /// it tells a retry of one entry from a new one.
     pub const FIELD_VALUE_KEY: &str = "value";
+    /// Whether the field held the keyboard focus in the very look that read
+    /// it: an explicit `true` only for the one element that look names as
+    /// focused. A look that names none, or whose field record carries no
+    /// such key, says nothing of focus — and nothing is read from it.
+    pub const FIELD_FOCUSED_KEY: &str = "focused";
     /// A numbered control's or an observed candidate's own identity in the
     /// document, as the look wrote it — the only name a walk ever types
     /// into or reports, and never one a walk or a judgment composed.
@@ -849,7 +859,7 @@ impl<'a> Beside<'a> {
 /// ([`Errand::key`]), so evidence is read per errand; what a single version
 /// buys is that neither errand's words can change while the other's evidence
 /// silently keeps its number.
-pub const SCREEN_ACTION_RUBRIC_VERSION: u32 = 9;
+pub const SCREEN_ACTION_RUBRIC_VERSION: u32 = 10;
 
 /// What a walk is asking the screen about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1016,6 +1026,12 @@ pub struct ActionAsk {
     /// which of them once there are [`MIN_CHOICE_OPTIONS`]; one field is the
     /// answer without asking.
     typing: Vec<usize>,
+    /// The fields of `typing` whose press this question does not offer:
+    /// those the look said held the keyboard focus with nothing in them
+    /// ([`focused_empty`]). A press on one does nothing; each is still a
+    /// candidate, still described, and still entered into through
+    /// [`TYPE_TEXT`].
+    withheld: Vec<usize>,
     /// Whether this question offered [`SUBMIT`].
     submitting: bool,
     /// Each observation head asked, with the look's numbers it offered.
@@ -1226,10 +1242,13 @@ pub fn rubric_words() -> String {
     // The typing and observation heads (v6, t-6720): the operation, its
     // field's head, the kinds of field it may enter text into, and each
     // observation head's words. The Return that sends an entry (v9,
-    // t-197295) is the last of the operations' words.
+    // t-197295) is the last of the operations' words, and the entry that
+    // names the focused empty field it is offered for instead of a press
+    // (v10, t-198057) is the one before it.
     for line in [
         TYPE_TEXT,
         TYPE_TEXT_MEANS,
+        TYPE_TEXT_FOCUSED_MEANS,
         GOAL_TYPING_INSTRUCTIONS,
         TYPE_TARGET,
         TYPE_TARGET_INSTRUCTIONS,
@@ -1399,6 +1418,27 @@ fn ask_page(
             Some((option, line))
         })
         .collect();
+    // A press on a field that already holds the keyboard focus with nothing in
+    // it does nothing, so only its entry is offered: the press leaves the
+    // action head, while the field stays a candidate and a field of the head
+    // above. With no head to ask which field, the entry's own words name it by
+    // the line it is told by.
+    let withheld: Vec<usize> = typing
+        .iter()
+        .copied()
+        .filter(|mark| focused_empty(beside.fields, *mark))
+        .collect();
+    let withheld_options: Vec<String> = withheld.iter().map(|mark| option_of(*mark)).collect();
+    criteria.retain(|option, _| !withheld_options.contains(option));
+    if let [only] = withheld.as_slice()
+        && fields.len() < MIN_CHOICE_OPTIONS
+        && let Some(line) = fields.get(&option_of(*only)).and_then(Value::as_str)
+    {
+        criteria.insert(
+            TYPE_TEXT.to_string(),
+            Value::String(format!("{TYPE_TEXT_FOCUSED_MEANS}{line}")),
+        );
+    }
 
     let mut state = Map::new();
     state.insert(STATE_KEYS[0].to_string(), json!(look.goal));
@@ -1511,6 +1551,7 @@ fn ask_page(
         signal,
         ends_itself,
         typing,
+        withheld,
         submitting,
         observing,
         navigation,
@@ -1555,6 +1596,30 @@ pub fn typeable(fields: &[Value], mark: usize) -> bool {
     named.next().is_some_and(&plain) && named.all(plain)
 }
 
+/// Whether the look read `mark` as a field that already holds the keyboard
+/// focus with nothing in it: every entry naming it says an explicit `true`
+/// for [`snapshot::FIELD_FOCUSED_KEY`] and an empty
+/// [`snapshot::FIELD_VALUE_KEY`], and at least one does. A press on such a
+/// field does nothing, so a question that can enter text into it offers the
+/// entry alone. A field whose focus or value the look did not say — a surface
+/// that names no focused element, a page's own fields — is not one.
+fn focused_empty(fields: &[Value], mark: usize) -> bool {
+    let mut named = fields.iter().filter(|field| {
+        field.get(snapshot::FIELD_MARK_KEY).and_then(Value::as_u64) == u64::try_from(mark).ok()
+    });
+    let held = |field: &Value| {
+        field
+            .get(snapshot::FIELD_FOCUSED_KEY)
+            .and_then(Value::as_bool)
+            == Some(true)
+            && field
+                .get(snapshot::FIELD_VALUE_KEY)
+                .and_then(Value::as_str)
+                .is_some_and(str::is_empty)
+    };
+    named.next().is_some_and(&held) && named.all(held)
+}
+
 impl ActionAsk {
     /// The numbers this question offered, in order.
     #[must_use]
@@ -1591,15 +1656,26 @@ impl ActionAsk {
     /// number, [`GIVE_UP`] and — for a goal — [`DONE`]. Never [`TYPE_TEXT`]:
     /// a reader answering one option cannot name the field it would type
     /// into, and a rescue presses or steps back. Never [`SUBMIT`] either: a
-    /// Return that sends an entry is the seat's own answer or nobody's.
+    /// Return that sends an entry is the seat's own answer or nobody's. Never
+    /// the press of a field that already holds the keyboard focus and is
+    /// empty ([`Self::options`]).
     #[must_use]
     pub fn press_options(&self) -> Vec<String> {
-        self.marks
-            .iter()
-            .map(|mark| option_of(*mark))
+        self.pressable()
+            .map(option_of)
             .chain(std::iter::once(GIVE_UP.to_string()))
             .chain(self.ends_itself.then(|| DONE.to_string()))
             .collect()
+    }
+
+    /// The offered numbers whose press is offered: every candidate but the
+    /// focused empty fields this question enters into instead
+    /// ([`Self::withheld`]).
+    fn pressable(&self) -> impl Iterator<Item = usize> + '_ {
+        self.marks
+            .iter()
+            .copied()
+            .filter(|mark| !self.withheld.contains(mark))
     }
 
     /// Every head's answer, each judged against the set its head offered —
@@ -1711,11 +1787,13 @@ impl ActionAsk {
     /// would see them: the numbers, [`TYPE_TEXT`] when a field may be typed
     /// into, [`SUBMIT`] when the last entry may be sent, then the navigation
     /// actions, [`MORE_CONTROLS`], [`GIVE_UP`] and — for a goal — [`DONE`].
+    /// A field that already holds the keyboard focus and is empty is among
+    /// the numbers no more: its text goes in through [`TYPE_TEXT`], and a
+    /// press on it would do nothing.
     #[must_use]
     pub fn options(&self) -> Vec<String> {
-        self.marks
-            .iter()
-            .map(|mark| option_of(*mark))
+        self.pressable()
+            .map(option_of)
             .chain((!self.typing.is_empty()).then(|| TYPE_TEXT.to_string()))
             .chain(self.submitting.then(|| SUBMIT.to_string()))
             .chain(

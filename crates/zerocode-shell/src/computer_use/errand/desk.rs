@@ -833,10 +833,11 @@ impl<'a, Road> GoalWorld<'a, Road> {
 
     /// The same world, holding the text its caller gave it to type
     /// (`walk --value`): the first entry that goes in types exactly it and
-    /// asks no writer, and every later entry asks the writer as ever. An
-    /// entry that is refused enters nothing, so the text is still the next
-    /// one's. A walk's judgment still chooses whether and where to type —
-    /// holding a value types nothing.
+    /// asks no writer — it is offered, and typed, whether or not a person set
+    /// a writer up — and every later entry asks the writer as ever. An entry
+    /// that is refused enters nothing, so the text is still the next one's. A
+    /// walk's judgment still chooses whether and where to type — holding a
+    /// value types nothing.
     #[must_use]
     pub fn given(mut self, value: Option<String>) -> Self {
         self.given = value;
@@ -1281,8 +1282,11 @@ where
         Some(Settled { note, screen })
     }
 
-    /// A surface whose last look read an ordinary field, with a configured
-    /// writer. A surface with no eligible field never touches the key store.
+    /// A surface whose last look read an ordinary field, and a text to enter
+    /// into it: the caller's own, still unspent (`walk --value`), which needs
+    /// no writer, or one a configured writer writes. A surface with no
+    /// eligible field never touches the key store, and neither does a text a
+    /// caller gave.
     fn types(&self) -> bool {
         !matches!(self.aim, Aim::Phone { .. })
             && self.seen.as_ref().is_some_and(|seen| {
@@ -1292,7 +1296,7 @@ where
                     .filter_map(|mark| usize::try_from(mark).ok())
                     .any(|mark| zerocode_core::screen_action::typeable(&seen.snapshot.fields, mark))
             })
-            && self.writer.as_ref().is_some_and(|writer| writer.ready())
+            && (self.given.is_some() || self.writer.as_ref().is_some_and(|writer| writer.ready()))
     }
 
     fn type_into(&mut self, mark: usize, goal: &str) -> Typed {
@@ -1313,16 +1317,17 @@ where
         // The wall a value is written within: its road's own, never more
         // than the call has left.
         let left = Duration::from_millis(self.left_ms());
-        let Some(writer) = self.writer.as_mut() else {
-            return Typed::Refused(NO_TYPING.to_string());
-        };
         let (value, source) = if let Some(value) = self.given.clone() {
-            // The caller's own text (`walk --value`): no writer, and no
-            // memory — the memory below is a model's, so what a caller gave
-            // never goes into it. It stays the caller's until an entry of it
-            // has gone in (below): an entry that was refused entered nothing.
+            // The caller's own text (`walk --value`): no writer, whether or
+            // not a person set one up, and no memory — the memory below is a
+            // model's, so what a caller gave never goes into it. It stays the
+            // caller's until an entry of it has gone in (below): an entry that
+            // was refused entered nothing.
             (value, ValueSource::Given)
         } else {
+            let Some(writer) = self.writer.as_mut() else {
+                return Typed::Refused(NO_TYPING.to_string());
+            };
             let left = left.min(writer.wall());
             let look = FieldLook {
                 goal,

@@ -606,8 +606,9 @@ pub trait World {
     fn forget(&mut self, saved: &Saved) {
         let _ = saved;
     }
-    /// Whether this world can enter a written value into a field its last
-    /// look read (t-6720) — a page's, when the walk was handed a writer.
+    /// Whether this world can enter a value into a field its last look read
+    /// (t-6720) — one its writer writes, or the text its caller gave the
+    /// walk (`walk --value`), which needs no writer.
     /// `false`, the question never offers [`TYPE_TEXT`].
     fn types(&self) -> bool {
         false

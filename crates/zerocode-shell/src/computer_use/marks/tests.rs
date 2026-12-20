@@ -402,6 +402,82 @@ fn identical_pixels_do_not_reuse_a_fields_changed_value() {
     assert_eq!(second.answer["fields"][0]["value"], "after");
 }
 
+/// A field record says whether its element held the keyboard focus in the
+/// same snapshot that read it — the helper's own `focusedElementId` — and says
+/// it of no other look: focus is never carried from one look to the next, not
+/// even by the table kept for identical pixels.
+#[test]
+fn a_field_record_says_whether_its_element_held_the_focus_in_the_look_that_read_it() {
+    let mut query = face(3, "AXTextField", (10.0, 50.0, 130.0, 30.0), "Query");
+    query.plain_input = Some(String::new());
+    let mut notes = face(4, "AXTextField", (10.0, 90.0, 130.0, 30.0), "Notes");
+    notes.plain_input = Some("held".into());
+    let go = face(5, "AXButton", (10.0, 130.0, 60.0, 30.0), "Go");
+    let clean = picture(320, 512, |_, _| [255, 255, 255, 255]);
+    let placed = ShotFrame::new((100.0, 50.0), 1.6).unwrap();
+    let params = json!({"app": "Editor"}).as_object().unwrap().clone();
+    let look = |focused: Option<Value>| {
+        let mut answer = app_answer(&[query.clone(), notes.clone(), go.clone()], "Editor");
+        if let Some(focused) = focused {
+            answer["snapshot"]["focusedElementId"] = focused;
+        }
+        mark_look(
+            &params,
+            &answer,
+            &shot(&clean, 45, placed, "focused-field"),
+            None,
+            &mut no_helper(),
+        )
+        .answer
+    };
+    // Which of the two fields the look says held the focus, by their words.
+    let focused = |answer: &Value| -> Vec<(String, Value)> {
+        answer["fields"]
+            .as_array()
+            .expect("fields")
+            .iter()
+            .map(|field| {
+                (
+                    field["label"].as_str().expect("a label").to_string(),
+                    field["focused"].clone(),
+                )
+            })
+            .collect()
+    };
+    let says = |query: bool, notes: bool| {
+        vec![
+            ("Query".to_string(), json!(query)),
+            ("Notes".to_string(), json!(notes)),
+        ]
+    };
+
+    let on_query = look(Some(json!(3)));
+    assert_eq!(focused(&on_query), says(true, false));
+    let on_notes = look(Some(json!(4)));
+    assert_eq!(focused(&on_notes), says(false, true));
+    assert_ne!(
+        on_query["lookId"], on_notes["lookId"],
+        "identical pixels, another focus: another look, not the table kept for the first"
+    );
+    // The focus is a control that is no field, nothing, or unsaid: no field has it.
+    for elsewhere in [Some(json!(5)), Some(Value::Null), Some(json!(99)), None] {
+        assert_eq!(
+            focused(&look(elsewhere.clone())),
+            says(false, false),
+            "{elsewhere:?}"
+        );
+    }
+    // The focus names the helper's element, not the look's number for a mark:
+    // element 3 is the first field, whose mark is 1 — mark 3 is the button.
+    let marks: Vec<u64> = on_query["fields"]
+        .as_array()
+        .expect("fields")
+        .iter()
+        .map(|field| field["mark"].as_u64().expect("a mark"))
+        .collect();
+    assert_eq!(marks, [1, 2]);
+}
+
 #[test]
 fn an_older_helper_cannot_turn_unpinned_ocr_into_clickable_marks() {
     let clean = picture(320, 512, |_, _| [255, 255, 255, 255]);

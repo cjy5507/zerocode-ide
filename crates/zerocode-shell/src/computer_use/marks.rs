@@ -29,10 +29,16 @@ use zerocode_core::computer_use_protocol::marks::{
 };
 use zerocode_core::computer_use_protocol::render::Rect;
 use zerocode_core::computer_use_protocol::{cache, error_code};
+use zerocode_core::screen_action::snapshot::FIELD_FOCUSED_KEY;
 
 use super::ComputerUseError;
 use super::observe::Kept;
 use super::screenshot_png::RgbaImage;
+
+/// The key a helper's snapshot names the element that holds the keyboard
+/// focus under: that element's number among the snapshot's elements, or
+/// `null` when none does.
+const FOCUSED_ELEMENT_KEY: &str = "focusedElementId";
 
 mod pixels;
 
@@ -377,6 +383,12 @@ fn table(
             .any(|mark| mark.element_index == *index)
     });
     let marked_win = marked_window(snapshot);
+    // The element this same snapshot names as holding the keyboard focus;
+    // each field says whether it is that one, here and in no other look.
+    let focused = snapshot
+        .get(FOCUSED_ELEMENT_KEY)
+        .and_then(Value::as_u64)
+        .and_then(|id| usize::try_from(id).ok());
     let fields = planned
         .marks
         .iter()
@@ -385,7 +397,8 @@ fn table(
             let value = face.plain_input.as_deref()?;
             Some(json!({
                 "mark": mark.mark, "kind": "text", "secret": false,
-                "value": value, "label": face.name, "placeholder": face.placeholder,
+                "value": value, (FIELD_FOCUSED_KEY): focused == Some(face.index),
+                "label": face.name, "placeholder": face.placeholder,
                 "near": face.context, "identity": [face.index, face.signature, face.context],
                 "next": format!("set-value --mark {} --look {} --value <text>", mark.mark, marked_win.look_id),
             }))

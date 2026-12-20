@@ -4266,14 +4266,14 @@ fn a_walk_verb_types_through_run_goal_only_with_a_key_a_person_set() {
 
 /// A walk given the text it will type (`walk --value`, t-197490) through
 /// `run_goal` itself: the CLI's own words, a page, a judge and a value seat
-/// each across a real socket. With the key a person set, the entry is offered
-/// as ever and the walk types exactly the given text — the value seat, whose
-/// endpoint would have answered "London", is never asked — and the walk's row
-/// says where the text came from and how long it was. The text is nowhere in
-/// what the walk answered (the answer is the record the evidence folder
-/// keeps beside its steps), in what the judge was asked, or in the seat's
-/// ledger. With no key, the walk is as it was: no entry offered, nothing
-/// typed — a caller's text does not turn on a typing the person has not.
+/// each across a real socket. The entry is offered as ever and the walk types
+/// exactly the given text — the value seat, whose endpoint would have answered
+/// "London", is never asked — and the walk's row says where the text came
+/// from and how long it was. The text is nowhere in what the walk answered
+/// (the answer is the record the evidence folder keeps beside its steps), in
+/// what the judge was asked, or in the seat's ledger. A person who set no key
+/// up gets the same walk (t-198057): the caller's text needs no writer, so the
+/// entry is offered, typed once and never asked of a seat that has no key.
 #[test]
 fn a_walk_given_its_text_types_it_through_run_goal_without_asking_the_value_seat() {
     use zerocode_core::computer_use::walk_words as words;
@@ -4283,65 +4283,79 @@ fn a_walk_given_its_text_types_it_through_run_goal_without_asking_the_value_seat
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-    let road = goal_road_given(Mode::On, true, None, Some(GIVEN));
-    assert_eq!(road.answer.exit_code, 0, "{}", road.answer.stdout);
-    assert_eq!(road.asked.len(), 1, "one judgment: {:?}", road.asked);
-    assert!(
-        road.asked[0]["questions"]["action"]["criteria"]
-            .get("type_text")
-            .is_some(),
-        "the entry is offered as ever: the judgment still decides whether to type"
-    );
-    // The seat's road is opened ahead of the walk (a bare GET of its origin,
-    // no key, nothing asked); what a question is, is the POST.
-    assert!(
-        !road
-            .values
-            .iter()
-            .any(|request| request.starts_with("POST")),
-        "the value seat was asked for a text the caller gave: {:?}",
-        road.values
-    );
-    let typed: Vec<&Vec<String>> = road.sent.iter().filter(|argv| argv[0] == "type").collect();
-    assert_eq!(
-        typed,
-        [&vec![
-            "type".to_string(),
-            "browser-9".to_string(),
-            "#destination".to_string(),
-            zerocode_core::agent_browser::TYPE_VALUE_FLAG.to_string(),
-            GIVEN.to_string(),
-        ]],
-        "the walk typed exactly the given text, once, into the field the look read"
-    );
-    let said: Value = serde_json::from_str(&road.answer.stdout).expect("a JSON answer");
-    let rows = said["result"][words::ROWS].as_array().expect("rows");
-    assert_eq!(
-        rows[0]["typed"],
-        json!({ "source": "given", "chars": GIVEN.chars().count() }),
-        "{said}"
-    );
-    for (place, text) in [
-        ("the answer", road.answer.stdout.clone()),
-        (
-            "the judge's questions",
-            Value::Array(road.asked.clone()).to_string(),
-        ),
-        (
-            "the seat's ledger",
-            Value::Array(road.ledger.clone()).to_string(),
-        ),
-    ] {
-        assert!(!text.contains(GIVEN), "{place} holds the text: {text}");
+    for with_key in [true, false] {
+        let road = goal_road_given(Mode::On, with_key, None, Some(GIVEN));
+        assert_eq!(road.answer.exit_code, 0, "{}", road.answer.stdout);
+        assert_eq!(road.asked.len(), 1, "one judgment: {:?}", road.asked);
+        assert!(
+            road.asked[0]["questions"]["action"]["criteria"]
+                .get("type_text")
+                .is_some(),
+            "key {with_key}: the entry is offered as ever: the judgment still decides whether to type"
+        );
+        // The seat's road is opened ahead of the walk (a bare GET of its origin,
+        // no key, nothing asked); what a question is, is the POST.
+        assert!(
+            !road
+                .values
+                .iter()
+                .any(|request| request.starts_with("POST")),
+            "key {with_key}: the value seat was asked for a text the caller gave: {:?}",
+            road.values
+        );
+        let typed: Vec<&Vec<String>> = road.sent.iter().filter(|argv| argv[0] == "type").collect();
+        assert_eq!(
+            typed,
+            [&vec![
+                "type".to_string(),
+                "browser-9".to_string(),
+                "#destination".to_string(),
+                zerocode_core::agent_browser::TYPE_VALUE_FLAG.to_string(),
+                GIVEN.to_string(),
+            ]],
+            "key {with_key}: the walk typed exactly the given text, once, into the field the look read"
+        );
+        let said: Value = serde_json::from_str(&road.answer.stdout).expect("a JSON answer");
+        let rows = said["result"][words::ROWS].as_array().expect("rows");
+        assert_eq!(
+            rows[0]["typed"],
+            json!({ "source": "given", "chars": GIVEN.chars().count() }),
+            "key {with_key}: {said}"
+        );
+        for (place, text) in [
+            ("the answer", road.answer.stdout.clone()),
+            (
+                "the judge's questions",
+                Value::Array(road.asked.clone()).to_string(),
+            ),
+            (
+                "the seat's ledger",
+                Value::Array(road.ledger.clone()).to_string(),
+            ),
+        ] {
+            assert!(
+                !text.contains(GIVEN),
+                "key {with_key}: {place} holds the text: {text}"
+            );
+        }
+        if !with_key {
+            assert!(
+                road.values.is_empty(),
+                "no key, no seat to reach: {:?}",
+                road.values
+            );
+        }
     }
 
-    let road = goal_road_given(Mode::On, false, None, Some(GIVEN));
+    // No key and no text: nothing to enter, so no entry is offered and nothing
+    // is typed — the walk is as it always was.
+    let road = goal_road_given(Mode::On, false, None, None);
     assert_eq!(road.answer.exit_code, 0, "{}", road.answer.stdout);
     assert!(
         road.asked[0]["questions"]["action"]["criteria"]
             .get("type_text")
             .is_none(),
-        "without a key, no entry is offered, given text or not"
+        "without a key and without a text, no entry is offered"
     );
     assert!(road.values.is_empty(), "{:?}", road.values);
     assert!(

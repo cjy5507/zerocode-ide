@@ -48,6 +48,9 @@ struct Face {
     at: (f64, f64, f64, f64),
     /// What a plain text field holds — a field is any face that has this.
     holds: Option<String>,
+    /// Whether the element holds the keyboard focus in the look: what the
+    /// helper's snapshot names as its `focusedElementId`.
+    focus: bool,
 }
 
 impl Face {
@@ -57,6 +60,7 @@ impl Face {
             name: name.to_string(),
             at,
             holds: None,
+            focus: false,
         }
     }
 
@@ -65,6 +69,12 @@ impl Face {
             holds: Some(holds.to_string()),
             ..Self::new("AXTextField", name, at)
         }
+    }
+
+    /// The same face, holding the keyboard focus.
+    fn focused(mut self) -> Self {
+        self.focus = true;
+        self
     }
 }
 
@@ -867,6 +877,9 @@ pub(super) const WINDOW_ID: u64 = 91;
 const FIELD: &str = "검색어를 입력해주세요";
 /// The control that opens the field.
 const BUTTON: &str = "검색";
+/// The recent search the opened overlay lists: a link whose words are the
+/// query's own.
+const RECENT: &str = QUERY;
 
 /// Where the page is in the walk.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -935,6 +948,17 @@ fn numbered(page: &[Face], text: &str, window: u64, look: usize) -> Chrome {
         "signature": "AXWebArea/Marketplace home", "context": "Google Chrome",
     }));
     faces.extend(elements(page, browser.len() + 2, "Marketplace home"));
+    // The helper's own number for the element that holds the keyboard focus
+    // in this look, `null` when none does.
+    let focused = browser
+        .iter()
+        .position(|face| face.focus)
+        .map(|at| 1 + at)
+        .or_else(|| {
+            page.iter()
+                .position(|face| face.focus)
+                .map(|at| browser.len() + 2 + at)
+        });
     let frame = json!({
         "snapshot": {
             "id": format!("acme-{look}"),
@@ -942,6 +966,7 @@ fn numbered(page: &[Face], text: &str, window: u64, look: usize) -> Chrome {
             "window": {"id": window, "x": WINDOW.0, "y": WINDOW.1, "width": WINDOW.2, "height": WINDOW.3},
             "treeText": "[1] AXButton 닫기",
             "elementCount": faces.len(),
+            "focusedElementId": focused,
             ELEMENTS_KEY: faces,
         }
     });
@@ -1012,6 +1037,12 @@ pub(super) struct Acme {
     pub(super) completes: bool,
     /// A Return is delivered and its answer never comes back.
     pub(super) loses_answers: bool,
+    /// The field holds the keyboard focus the moment the overlay opens, and
+    /// the look names it as the focused element — the way a search overlay
+    /// that opens on its field does.
+    pub(super) autofocus: bool,
+    /// The opened overlay lists a recent search whose words are the query's.
+    pub(super) recent: bool,
     /// Every command the walk sent its road, in order.
     pub(super) calls: Vec<Vec<String>>,
     /// How many writes asked the helper for the proof of their field.
@@ -1042,6 +1073,8 @@ impl Acme {
             reflows: false,
             completes: false,
             loses_answers: false,
+            autofocus: false,
+            recent: false,
             calls: Vec::new(),
             proofs_asked: 0,
             proved: None,
@@ -1062,10 +1095,20 @@ impl Acme {
             faces.extend(links(&header, 104.0, 100.0));
         }
         let at = (860.0, 102.0, 300.0, 36.0);
+        let field = |holds: &str, focus: bool| {
+            let field = Face::field(FIELD, at, holds);
+            if focus { field.focused() } else { field }
+        };
         match self.stage {
             Stage::Start => {}
-            Stage::Opened => faces.push(Face::field(FIELD, at, "")),
-            Stage::Typed | Stage::Results => faces.push(Face::field(FIELD, at, &self.held)),
+            Stage::Opened => {
+                faces.push(field("", self.autofocus));
+                if self.recent {
+                    faces.push(Face::new("AXLink", RECENT, (860.0, 144.0, 300.0, 28.0)));
+                }
+            }
+            Stage::Typed => faces.push(field(&self.held, self.autofocus && self.focused)),
+            Stage::Results => faces.push(field(&self.held, false)),
         }
         faces.push(Face::new("AXButton", BUTTON, (1170.0, 102.0, 64.0, 36.0)));
         if self.stage == Stage::Results {
@@ -1451,9 +1494,21 @@ pub(super) fn search_walk_given(
     judge: &mut dyn ActionJudge,
     given: Option<&str>,
 ) -> (Walked, usize) {
+    search_walk_in(page, judge, given, true)
+}
+
+/// [`search_walk_given`], over a window whose value writer a person has set
+/// up (`writer`) or has not: a world with none is handed none, as a walk
+/// whose person never set a key up is.
+pub(super) fn search_walk_in(
+    page: &Rc<RefCell<Acme>>,
+    judge: &mut dyn ActionJudge,
+    given: Option<&str>,
+    writer: bool,
+) -> (Walked, usize) {
     let mut road = acme_road(page);
     let (pen, writes, _) = Pen::writing(QUERY);
-    let mut world = GoalWorld::new(
+    let world = GoalWorld::new(
         &mut road,
         Aim::App {
             name: "Google Chrome".into(),
@@ -1465,8 +1520,12 @@ pub(super) fn search_walk_given(
     )
     .background(true)
     .given(given.map(str::to_string))
-    .writing(Box::new(pen))
     .remembering(memory());
+    let mut world = if writer {
+        world.writing(Box::new(pen))
+    } else {
+        world
+    };
     let errand = Errand {
         goal: GOAL,
         why: Why::Goal { steps: 12 },
@@ -1999,4 +2058,930 @@ fn a_phone_and_a_browser_pane_hold_no_return() {
             .all(|verb| matches!(verb.as_str(), "marks" | "click" | "type")),
         "no key went to the page: {verbs:?}"
     );
+}
+
+// ---- A search overlay whose field already holds the focus (t-198057) ----
+//
+// The walk measured on 2026-12-20 pressed the search button and was shown an
+// overlay: one empty plain text field that already held the keyboard focus,
+// and a recent search whose words were the goal's own. The judge split its
+// answer between pressing the field — which does nothing, the focus is
+// already there — and entering the text, and the press floor sat between the
+// two: the walk pressed the field or was barred, and typed nothing. The
+// question offers that field through the entry alone, and everything else it
+// offered is offered as before.
+
+use std::cell::Cell;
+
+use zerocode_core::jev::choice::ChoiceRefusal;
+use zerocode_core::screen_action::{ActionRefusal, Chosen};
+
+use super::{Done, Options, Pending, run_with};
+
+/// What a caller gave the walk to type (`walk --value`).
+const GIVEN: &str = "acme wallet";
+/// Where the overlay's field is, in the window.
+const FIELD_AT: (f64, f64, f64, f64) = (860.0, 102.0, 300.0, 36.0);
+
+impl Acme {
+    /// The page whose search overlay opens on its field, with a recent
+    /// search listed under it.
+    fn overlay() -> Rc<RefCell<Self>> {
+        let page = Self::new();
+        {
+            let mut open = page.borrow_mut();
+            open.autofocus = true;
+            open.recent = true;
+        }
+        page
+    }
+}
+
+/// A judge that answers the way the measured one split once the overlay was
+/// open: it is surer of pressing the field — which already holds the
+/// keyboard focus — than of entering text into it, and presses the field
+/// whenever the question offers that press. Otherwise it enters text, when
+/// the question offers that.
+struct Splitting {
+    page: Rc<RefCell<Acme>>,
+    /// How sure it is of pressing the field, of entering text and of the
+    /// Return.
+    press_field: f64,
+    entry: f64,
+    send: f64,
+    /// Every question it was asked, in order, and the numbers the page's
+    /// field and its recent search had in the look each was asked on.
+    asked: Vec<ActionAsk>,
+    fields: Vec<Option<usize>>,
+    recents: Vec<Option<usize>>,
+}
+
+impl Splitting {
+    fn new(page: &Rc<RefCell<Acme>>) -> Self {
+        Self {
+            page: Rc::clone(page),
+            press_field: 0.55,
+            entry: 0.6,
+            send: 0.9,
+            asked: Vec::new(),
+            fields: Vec::new(),
+            recents: Vec::new(),
+        }
+    }
+
+    /// The same judge, sure of pressing the field to `confidence`.
+    fn pressing_at(mut self, confidence: f64) -> Self {
+        self.press_field = confidence;
+        self
+    }
+
+    /// The same judge, sure of entering text to `confidence`.
+    fn entering_at(mut self, confidence: f64) -> Self {
+        self.entry = confidence;
+        self
+    }
+}
+
+impl ActionJudge for Splitting {
+    fn choose(&mut self, ask: &ActionAsk) -> Judged {
+        let options = ask.options();
+        let has = |word: &str| options.iter().any(|option| option == word);
+        let said = |word: &str| {
+            ask.state["pressed"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .any(|line| line.starts_with(word))
+        };
+        let (stage, button, field, recent) = {
+            let page = self.page.borrow();
+            (
+                page.stage,
+                format!("mark:{}", page.mark(BUTTON)),
+                page.mark_of(FIELD),
+                page.mark_of(RECENT),
+            )
+        };
+        self.asked.push(ask.clone());
+        self.fields.push(field);
+        self.recents.push(recent);
+        let field = field.map(|mark| format!("mark:{mark}"));
+        let press = field.clone().filter(|press| has(press));
+        let (chosen, confidence) = if said(SUBMIT) {
+            (DONE.to_string(), 0.9)
+        } else if has(SUBMIT) {
+            (SUBMIT.to_string(), self.send)
+        } else if stage == Stage::Start {
+            (button, 0.9)
+        } else if let Some(press) = press {
+            (press, self.press_field)
+        } else if has("type_text") {
+            ("type_text".to_string(), self.entry)
+        } else {
+            (GIVE_UP.to_string(), 0.9)
+        };
+        let picks: Vec<(&str, &str)> = field
+            .as_deref()
+            .map(|field| ("type_target", field))
+            .into_iter()
+            .collect();
+        Judged::Chose(
+            ask.read_all(&answers_of(ask, &chosen, confidence, &picks))
+                .expect("the judge answers what the question offered"),
+        )
+    }
+}
+
+/// What the question the walk asked on the open overlay must be: the field's
+/// press is nowhere in it — not among the options, not among the press
+/// options a second reader reads, not in the action head — while the field
+/// is still a candidate, still described, and still the one the entry is
+/// into. The field's number in that look.
+fn assert_the_press_is_withheld(judge: &Splitting, told: &str) -> usize {
+    let overlay = judge
+        .asked
+        .get(1)
+        .unwrap_or_else(|| panic!("the walk asked no question on the overlay: {told}"));
+    let field = judge.fields[1].unwrap_or_else(|| panic!("the overlay showed no field: {told}"));
+    let press = format!("mark:{field}");
+    let offered = overlay.options();
+    assert!(
+        !offered.contains(&press),
+        "the no-op press of the focused empty field is offered: {offered:?}: {told}"
+    );
+    assert!(
+        !overlay.press_options().contains(&press),
+        "and a second reader is offered it: {told}"
+    );
+    assert!(
+        overlay.questions["action"]["criteria"]
+            .get(&press)
+            .is_none(),
+        "and the action head describes it: {told}"
+    );
+    assert!(
+        offered.iter().any(|option| option == "type_text"),
+        "the field is entered into: {offered:?}: {told}"
+    );
+    assert_eq!(overlay.typing(), [field], "{told}");
+    assert!(
+        overlay.marks().contains(&field),
+        "the field is still one of the candidates: {told}"
+    );
+    // Its description stays in the question: among the candidates, and in the
+    // entry's own words, which name it the way its candidate line does.
+    let candidates = overlay.state["candidates"]
+        .as_array()
+        .unwrap_or_else(|| panic!("a question with candidates: {told}"));
+    let line = candidates
+        .iter()
+        .filter_map(Value::as_str)
+        .find(|line| line.contains(FIELD))
+        .unwrap_or_else(|| panic!("the field's line is gone from the candidates: {told}"));
+    let entry = overlay.questions["action"]["criteria"]["type_text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the entry says what it means: {told}"));
+    assert!(
+        entry.contains(line),
+        "the entry does not name the field the way its candidate line does: {entry}: {told}"
+    );
+    // The recent search, and every other control, is offered as ever.
+    let recent =
+        judge.recents[1].unwrap_or_else(|| panic!("the overlay listed no recent search: {told}"));
+    assert!(
+        offered.contains(&format!("mark:{recent}")),
+        "the recent search is offered: {offered:?}: {told}"
+    );
+    // An answer that names the withheld press is an unknown option.
+    assert_eq!(
+        overlay.read_all(&answers_of(overlay, &press, 0.9, &[])),
+        Err(ActionRefusal::Choice(ChoiceRefusal::UnknownOption)),
+        "{told}"
+    );
+    assert_eq!(
+        overlay.choice_of(&press, 0.9),
+        Err(ActionRefusal::Choice(ChoiceRefusal::UnknownOption)),
+        "{told}"
+    );
+    field
+}
+
+/// The measured walk, one judgment later. The overlay's field is empty and
+/// already holds the focus, and the question offers it through the entry
+/// alone: the walk enters the text it was given, once, at or above the
+/// floor, and the question after the entry — and no question before it —
+/// offers the Return that sends it. Whether the judge was surer of pressing
+/// the field than the floor (it pressed a field that was already focused) or
+/// a hair under it (it was barred) is no longer a question it is asked.
+#[test]
+fn a_focused_empty_search_field_is_entered_into_and_its_press_is_never_offered() {
+    for press_field in [0.55, 0.45] {
+        for entry in [0.5, 0.6] {
+            let page = Acme::overlay();
+            let mut judge = Splitting::new(&page)
+                .pressing_at(press_field)
+                .entering_at(entry);
+            let (walked, writes) = search_walk_given(&page, &mut judge, Some(GIVEN));
+            let told = format!(
+                "press {press_field}, entry {entry}: {}",
+                story(&walked, &page.borrow())
+            );
+            assert_the_press_is_withheld(&judge, &told);
+
+            let page = page.borrow();
+            assert_eq!(walked.typed, 1, "the value went in once: {told}");
+            assert_eq!(
+                page.calls
+                    .iter()
+                    .filter(|argv| argv[0] == "set-value")
+                    .count(),
+                1,
+                "{told}"
+            );
+            assert_eq!(page.held, GIVEN, "the given text, nothing else: {told}");
+            assert_eq!(writes, 0, "the writer was asked for a given text: {told}");
+            // The Return is offered once: to the question right after the
+            // verified entry, and to none before it.
+            let offered: Vec<bool> = judge
+                .asked
+                .iter()
+                .map(|ask| ask.options().iter().any(|option| option == SUBMIT))
+                .collect();
+            assert_eq!(offered, [false, false, true], "{told}");
+            assert_eq!(page.stage, Stage::Results, "{told}");
+            assert_eq!(walked.reached, Some(true), "{told}");
+            assert_eq!(page.keys_sent(), 1, "{told}");
+        }
+    }
+}
+
+/// An entry under the press floor is barred as every press is, and nothing is
+/// entered; the field's press was never what stood in its way.
+#[test]
+fn an_entry_into_the_focused_field_under_the_floor_is_barred_and_enters_nothing() {
+    for entry in [0.3, 0.45] {
+        let page = Acme::overlay();
+        let mut judge = Splitting::new(&page).entering_at(entry);
+        let (walked, _) = search_walk_given(&page, &mut judge, Some(GIVEN));
+        let told = format!("entry {entry}: {}", story(&walked, &page.borrow()));
+        assert_the_press_is_withheld(&judge, &told);
+        let page = page.borrow();
+        assert_eq!(walked.typed, 0, "{told}");
+        assert!(
+            page.calls.iter().all(|argv| argv[0] != "set-value"),
+            "nothing reached the field: {told}"
+        );
+        assert_eq!(page.held, "", "{told}");
+        assert_eq!(page.stage, Stage::Opened, "{told}");
+        let row = walked.rows.last().expect("a row for the entry");
+        assert_eq!(row["barred"], "low_confidence", "{told}");
+        assert_eq!(row["operation"], "type_text", "{told}");
+        assert_eq!(row["pressed"], false, "{told}");
+        assert_eq!(judge.asked.len(), 2, "the walk ended at the entry: {told}");
+        assert!(
+            judge
+                .asked
+                .iter()
+                .all(|ask| !ask.options().iter().any(|option| option == SUBMIT)),
+            "no Return is offered before a verified entry: {told}"
+        );
+    }
+}
+
+/// The same overlay without a text from the caller: the writer writes it, once,
+/// and the press of the focused field is withheld here as well.
+#[test]
+fn the_writer_road_withholds_the_press_of_the_focused_empty_field_too() {
+    let page = Acme::overlay();
+    let mut judge = Splitting::new(&page);
+    let (walked, writes) = search_walk_given(&page, &mut judge, None);
+    let told = story(&walked, &page.borrow());
+    assert_the_press_is_withheld(&judge, &told);
+    let page = page.borrow();
+    assert_eq!(writes, 1, "the writer wrote the one value: {told}");
+    assert_eq!(page.held, QUERY, "{told}");
+    assert_eq!(walked.typed, 1, "{told}");
+    assert_eq!(page.stage, Stage::Results, "{told}");
+}
+
+/// A caller's text needs no writer: `walk --value` types it when no value
+/// writer is set up, and the walk sends it as it sends a written one. With
+/// the text spent and no writer, the walk offers no entry at all.
+#[test]
+fn a_given_text_is_typed_without_a_writer_and_sent_with_one_guarded_return() {
+    let page = Acme::overlay();
+    let mut judge = Splitting::new(&page);
+    let (walked, writes) = search_walk_in(&page, &mut judge, Some(GIVEN), false);
+    let told = story(&walked, &page.borrow());
+    assert_the_press_is_withheld(&judge, &told);
+    let page = page.borrow();
+    assert_eq!(writes, 0, "{told}");
+    assert_eq!(page.held, GIVEN, "{told}");
+    assert_eq!(walked.typed, 1, "{told}");
+    assert_eq!(page.guarded.len(), 1, "{told}");
+    assert_eq!(
+        page.guarded[0]["expectedValueSha256"],
+        digest_of(GIVEN),
+        "the Return is held to the given text: {told}"
+    );
+    let typed = walked
+        .rows
+        .iter()
+        .find_map(|row| row.get(TYPED))
+        .unwrap_or_else(|| panic!("a row for the entry: {told}"));
+    assert_eq!(typed, &json!({ "source": "given", "chars": 11 }), "{told}");
+    let rows = serde_json::to_string(&walked.rows).expect("rows");
+    assert!(!rows.contains(GIVEN), "a row holds the text: {rows}");
+
+    // No text and no writer: nothing to enter, so the overlay is asked as it
+    // was — the press of the field is offered, the entry is not.
+    let bare = Acme::overlay();
+    let mut judge = Splitting::new(&bare);
+    let (walked, _) = search_walk_in(&bare, &mut judge, None, false);
+    let told = story(&walked, &bare.borrow());
+    let overlay = &judge.asked[1];
+    let field = judge.fields[1].expect("the overlay's field");
+    assert!(
+        overlay.options().contains(&format!("mark:{field}")),
+        "{told}"
+    );
+    assert!(overlay.typing().is_empty(), "{told}");
+    assert!(
+        !overlay.options().iter().any(|option| option == "type_text"),
+        "{told}"
+    );
+    assert_eq!(walked.typed, 0, "{told}");
+}
+
+/// A judge that only keeps what it was asked and gives up.
+struct Asking {
+    asked: Vec<ActionAsk>,
+}
+
+impl ActionJudge for Asking {
+    fn choose(&mut self, ask: &ActionAsk) -> Judged {
+        self.asked.push(ask.clone());
+        Judged::Chose(
+            ask.read_all(&answers_of(ask, GIVE_UP, 0.9, &[]))
+                .expect("the judge answers what the question offered"),
+        )
+    }
+}
+
+/// The overlay as one look: two links, the faces the case is about, the
+/// recent search and the 검색 button.
+fn overlay_look(faces: Vec<Face>) -> Chrome {
+    let mut page = links(&["홈", "스타일"], 104.0, 100.0);
+    page.extend(faces);
+    page.push(Face::new("AXLink", RECENT, (860.0, 144.0, 300.0, 28.0)));
+    page.push(Face::new("AXButton", BUTTON, (1170.0, 102.0, 64.0, 36.0)));
+    numbered(&page, "Google Chrome\nMarketplace home", WINDOW_ID, 0)
+}
+
+/// The question a goal walk over the one look `look` asks first, given the
+/// text its caller gave it, and a writer a person set up or none.
+fn first_question(look: &Chrome, given: Option<&str>, writer: bool) -> ActionAsk {
+    let mut road = |_: RecipeTool, argv: &[String], _: &[String]| TeamAnswer {
+        exit_code: 0,
+        stdout: if argv[0] == "observe" {
+            look.answer.clone()
+        } else {
+            "{}".to_string()
+        },
+        stderr: String::new(),
+    };
+    let (pen, _, _) = Pen::writing(QUERY);
+    let world = GoalWorld::new(
+        &mut road,
+        Aim::App {
+            name: "Google Chrome".into(),
+        },
+        Seen::default(),
+        Some(RESULTS.into()),
+        60_000,
+        0,
+    )
+    .background(true)
+    .given(given.map(str::to_string))
+    .remembering(memory());
+    let mut world = if writer {
+        world.writing(Box::new(pen))
+    } else {
+        world
+    };
+    let errand = Errand {
+        goal: GOAL,
+        why: Why::Goal { steps: 1 },
+        flow: None,
+        moves_money: false,
+    };
+    let mut judge = Asking { asked: Vec::new() };
+    run(Mode::On, true, &errand, &mut judge, &mut world);
+    judge
+        .asked
+        .into_iter()
+        .next()
+        .expect("the walk asked a question")
+}
+
+/// The press stays where today's walk offers it: on every field that is not
+/// an editable, focused, empty one the walk may type into — an unfocused one,
+/// one that holds text, a focused picker or a secret field the helper reads
+/// no plain input of — and wherever the walk may not type at all: its text
+/// spent and no writer, or a phone.
+#[test]
+fn the_press_stays_wherever_the_field_is_not_a_focused_empty_one_the_walk_may_type_into() {
+    struct Case {
+        why: &'static str,
+        faces: Vec<Face>,
+        /// The control whose press the case is about, by its words.
+        control: &'static str,
+        given: bool,
+        writer: bool,
+        /// Whether the question offers an entry at all.
+        types: bool,
+        /// Whether the control's press is offered.
+        offered: bool,
+    }
+    let field = |holds: &str| Face::field(FIELD, FIELD_AT, holds);
+    let cases = [
+        Case {
+            why: "the measured overlay, for the control",
+            faces: vec![field("").focused()],
+            control: FIELD,
+            given: true,
+            writer: false,
+            types: true,
+            offered: false,
+        },
+        Case {
+            why: "an unfocused empty field",
+            faces: vec![field("")],
+            control: FIELD,
+            given: true,
+            writer: true,
+            types: true,
+            offered: true,
+        },
+        Case {
+            why: "a focused field that holds text",
+            faces: vec![field("acme").focused()],
+            control: FIELD,
+            given: true,
+            writer: true,
+            types: true,
+            offered: true,
+        },
+        Case {
+            why: "a focused read-only picker beside an unfocused field",
+            faces: vec![
+                Face::new("AXPopUpButton", "Sort", (700.0, 102.0, 120.0, 36.0)).focused(),
+                field(""),
+            ],
+            control: "Sort",
+            given: true,
+            writer: true,
+            types: true,
+            offered: true,
+        },
+        Case {
+            why: "a focused secret field beside an unfocused field",
+            faces: vec![
+                Face::new("AXTextField", "Password", (700.0, 102.0, 120.0, 36.0)).focused(),
+                field(""),
+            ],
+            control: "Password",
+            given: true,
+            writer: true,
+            types: true,
+            offered: true,
+        },
+        Case {
+            why: "a focused empty field whose caller's text is spent, and no writer",
+            faces: vec![field("").focused()],
+            control: FIELD,
+            given: false,
+            writer: false,
+            types: false,
+            offered: true,
+        },
+        Case {
+            why: "a focused empty field with a writer and no caller's text",
+            faces: vec![field("").focused()],
+            control: FIELD,
+            given: false,
+            writer: true,
+            types: true,
+            offered: false,
+        },
+    ];
+    for case in cases {
+        let look = overlay_look(case.faces);
+        let asked = first_question(&look, case.given.then_some(GIVEN), case.writer);
+        let press = format!("mark:{}", look.mark(case.control));
+        let options = asked.options();
+        assert_eq!(
+            options.contains(&press),
+            case.offered,
+            "{}: {options:?}",
+            case.why
+        );
+        assert_eq!(
+            asked.press_options().contains(&press),
+            case.offered,
+            "{}",
+            case.why
+        );
+        assert_eq!(
+            options.iter().any(|option| option == "type_text"),
+            case.types,
+            "{}: {options:?}",
+            case.why
+        );
+        // Whatever is withheld, the screen's controls are all still
+        // candidates, and its numbers are the ones the look handed out.
+        assert!(
+            asked.marks().contains(&look.mark(case.control)),
+            "{}",
+            case.why
+        );
+    }
+
+    // A phone is never typed into, a caller's text or not.
+    let mut phone_road = |_: RecipeTool, _: &[String], _: &[String]| TeamAnswer {
+        exit_code: 0,
+        stdout: "{}".to_string(),
+        stderr: String::new(),
+    };
+    let phone = GoalWorld::new(
+        &mut phone_road,
+        Aim::Phone {
+            platform: zerocode_core::computer_use::EmulatorPlatform::Ios,
+            device: "iPhone".into(),
+        },
+        Seen::default(),
+        None,
+        60_000,
+        0,
+    )
+    .given(Some(GIVEN.to_string()));
+    assert!(!phone.types(), "a phone offers no entry");
+}
+
+/// Several fields on the screen — the page's two, and the browser's own
+/// address field — one of them focused and empty: only that one's press is
+/// withheld. The field head still asks which of them the entry is into, with
+/// every one on offer, and the other fields are pressed as before.
+#[test]
+fn with_two_fields_only_the_focused_empty_ones_press_is_withheld() {
+    const OTHER: &str = "Coupon code";
+    let coupon = || Face::field(OTHER, (860.0, 190.0, 300.0, 36.0), "");
+    let look = overlay_look(vec![Face::field(FIELD, FIELD_AT, "").focused(), coupon()]);
+    let (focused, other, address) = (
+        look.mark(FIELD),
+        look.mark(OTHER),
+        look.mark("주소 및 검색창"),
+    );
+    let asked = first_question(&look, Some(GIVEN), true);
+    let options = asked.options();
+    assert!(!options.contains(&format!("mark:{focused}")), "{options:?}");
+    assert!(options.contains(&format!("mark:{other}")), "{options:?}");
+    assert!(options.contains(&format!("mark:{address}")), "{options:?}");
+    assert!(options.iter().any(|option| option == "type_text"));
+    let mut fields = [focused, other, address];
+    fields.sort_unstable();
+    let mut typing = asked.typing().to_vec();
+    typing.sort_unstable();
+    assert_eq!(typing, fields);
+    let mut targets: Vec<&String> = asked.questions["type_target"]["criteria"]
+        .as_object()
+        .expect("fields are asked in a head of their own")
+        .keys()
+        .collect();
+    targets.sort();
+    let mut every: Vec<String> = fields.iter().map(|mark| format!("mark:{mark}")).collect();
+    every.sort();
+    assert_eq!(targets, every.iter().collect::<Vec<_>>());
+    // Each is named by its own candidate line, withheld or not.
+    for mark in fields {
+        let line = asked.questions["type_target"]["criteria"][format!("mark:{mark}")]
+            .as_str()
+            .expect("a line for the field");
+        assert!(
+            asked.state["candidates"]
+                .as_array()
+                .expect("candidates")
+                .iter()
+                .any(|candidate| candidate == line),
+            "{line}"
+        );
+    }
+    // With a head naming the fields, the entry's own words name none.
+    let unfocused = overlay_look(vec![Face::field(FIELD, FIELD_AT, ""), coupon()]);
+    let plain = first_question(&unfocused, Some(GIVEN), true);
+    assert_eq!(
+        asked.questions["action"]["criteria"]["type_text"],
+        plain.questions["action"]["criteria"]["type_text"]
+    );
+    // The entry is into the withheld field when the field head says so.
+    let target = format!("mark:{focused}");
+    let read = asked
+        .read_all(&answers_of(
+            &asked,
+            "type_text",
+            0.9,
+            &[("type_target", target.as_str())],
+        ))
+        .expect("a whole answer");
+    assert_eq!(read.choice.chosen, Chosen::Type(focused));
+}
+
+/// A page of the overlay's controls beside the field: a button that does
+/// nothing to the field, and the recent search.
+fn two_looks(first_has_focus: bool) -> [Chrome; 2] {
+    let page = |focus: bool| {
+        let field = Face::field(FIELD, FIELD_AT, "");
+        overlay_look(vec![
+            if focus { field.focused() } else { field },
+            Face::new("AXButton", "필터", (700.0, 102.0, 120.0, 36.0)),
+        ])
+    };
+    [page(first_has_focus), page(!first_has_focus)]
+}
+
+/// A page that shows its `looks` one after another: each press moves it to
+/// the next, and an entry reads back verified.
+struct Pages {
+    looks: Vec<Chrome>,
+    at: Cell<usize>,
+    /// Whether an entry moves the page on, as a press does.
+    entry_moves: bool,
+}
+
+impl Pages {
+    fn answer(&self, argv: &[String]) -> TeamAnswer {
+        match argv[0].as_str() {
+            "observe" => TeamAnswer {
+                exit_code: 0,
+                stdout: self.looks[self.at.get()].answer.clone(),
+                stderr: String::new(),
+            },
+            verb @ ("click" | "set-value") => {
+                if verb == "click" || self.entry_moves {
+                    self.at.set((self.at.get() + 1).min(self.looks.len() - 1));
+                }
+                Acme::said(&json!({
+                    "action": {
+                        "path": "accessibility", "targetWindowId": WINDOW_ID,
+                        "delivery": "delivered_verified", "verification": { "state": "verified" },
+                        "background": { "requested": true, "foregroundUnchanged": true },
+                    }
+                }))
+            }
+            other => panic!("the page has no answer for {other:?}: {argv:?}"),
+        }
+    }
+}
+
+/// A judge that asks ahead: it presses the control it was told to at its
+/// first question, enters text when a question offers it, and gives up when
+/// none does. What it was asked in turn and what it began ahead are kept.
+struct Ahead {
+    first: usize,
+    asked: Vec<ActionAsk>,
+    begun: Vec<ActionAsk>,
+}
+
+impl Ahead {
+    fn answer(&self, ask: &ActionAsk, first: bool) -> Judged {
+        let chosen = if first {
+            format!("mark:{}", self.first)
+        } else if ask.options().iter().any(|option| option == "type_text") {
+            "type_text".to_string()
+        } else {
+            GIVE_UP.to_string()
+        };
+        Judged::Chose(
+            ask.read_all(&answers_of(ask, &chosen, 0.9, &[]))
+                .expect("the judge answers what the question offered"),
+        )
+    }
+}
+
+impl ActionJudge for Ahead {
+    fn choose(&mut self, ask: &ActionAsk) -> Judged {
+        let first = self.asked.is_empty();
+        self.asked.push(ask.clone());
+        self.answer(ask, first)
+    }
+
+    fn begin(&mut self, ask: &ActionAsk) -> Option<Pending> {
+        self.begun.push(ask.clone());
+        let judged = self.answer(ask, false);
+        let (done, waited) = std::sync::mpsc::channel();
+        done.send(Done {
+            judged,
+            spent: None,
+        })
+        .ok()?;
+        Some(Pending::new(ask.clone(), waited))
+    }
+}
+
+/// Focus is read from the look a question is built on and carried to no other.
+/// A press that moves the focus between the look a question was asked ahead on
+/// and the look the walk takes next leaves the two questions unequal, so the
+/// answer in flight is dropped and the walk asks the fresh look in turn — and
+/// the question begun ahead withheld, or offered, the press by the focus of
+/// the look it was begun on, never the one that came after.
+#[test]
+fn focus_comes_only_from_the_look_the_question_is_built_on_even_when_asking_ahead() {
+    for (gains_focus, ahead_offers, fresh_offers) in [(true, true, false), (false, false, true)] {
+        let looks = two_looks(!gains_focus);
+        let (field, filter) = (looks[0].mark(FIELD), looks[0].mark("필터"));
+        assert_eq!(field, looks[1].mark(FIELD), "the look numbers the same");
+        let pages = Pages {
+            looks: Vec::from(looks),
+            at: Cell::new(0),
+            entry_moves: false,
+        };
+        let mut road = |_: RecipeTool, argv: &[String], _: &[String]| pages.answer(argv);
+        let mut world = GoalWorld::new(
+            &mut road,
+            Aim::App {
+                name: "Google Chrome".into(),
+            },
+            Seen::default(),
+            None,
+            60_000,
+            0,
+        )
+        .background(true)
+        .given(Some(GIVEN.to_string()))
+        .remembering(memory());
+        let errand = Errand {
+            goal: GOAL,
+            why: Why::Goal { steps: 12 },
+            flow: None,
+            moves_money: false,
+        };
+        let mut judge = Ahead {
+            first: filter,
+            asked: Vec::new(),
+            begun: Vec::new(),
+        };
+        let walked = run_with(
+            Mode::On,
+            true,
+            Branching::OFF,
+            &errand,
+            &mut judge,
+            &mut world,
+            Options {
+                overlap: true,
+                ..Options::default()
+            },
+            None,
+        );
+        drop(world);
+        let told = format!(
+            "gains focus {gains_focus}: {}",
+            serde_json::to_string(&walked.rows).expect("rows")
+        );
+        let press = format!("mark:{field}");
+        let ahead = judge
+            .begun
+            .first()
+            .unwrap_or_else(|| panic!("a question was begun ahead: {told}"));
+        assert_eq!(
+            ahead.options().contains(&press),
+            ahead_offers,
+            "the question begun ahead is about the look it was begun on: {told}"
+        );
+        let fresh = judge
+            .asked
+            .get(1)
+            .unwrap_or_else(|| panic!("the walk asked the fresh look in turn: {told}"));
+        assert_eq!(
+            fresh.options().contains(&press),
+            fresh_offers,
+            "the fresh look's question is about the fresh look: {told}"
+        );
+        assert_eq!(
+            (walked.overlapped, walked.discarded),
+            (0, 1),
+            "the answer begun ahead was not used: {told}"
+        );
+        assert_eq!(
+            walked.typed, 1,
+            "the fresh question's answer entered: {told}"
+        );
+        assert_eq!(
+            judge.asked[0].options().contains(&press),
+            gains_focus,
+            "the first question is about the first look: {told}"
+        );
+    }
+}
+
+/// A judge that enters text, into the field it was told to, whenever a
+/// question offers an entry, and gives up when none does. Every question it
+/// was asked is kept.
+struct Entering {
+    field: usize,
+    asked: Vec<ActionAsk>,
+}
+
+impl ActionJudge for Entering {
+    fn choose(&mut self, ask: &ActionAsk) -> Judged {
+        self.asked.push(ask.clone());
+        let chosen = if ask.options().iter().any(|option| option == "type_text") {
+            "type_text"
+        } else {
+            GIVE_UP
+        };
+        let target = format!("mark:{}", self.field);
+        Judged::Chose(
+            ask.read_all(&answers_of(
+                ask,
+                chosen,
+                0.9,
+                &[("type_target", target.as_str())],
+            ))
+            .expect("the judge answers what the question offered"),
+        )
+    }
+}
+
+/// What a caller gave the walk to type is spent by the one entry that goes in,
+/// and with no writer behind the walk nothing is left to enter after it: a
+/// focused empty field the next screen shows is pressed as ever, because the
+/// walk has no text to put in it — withholding its press would leave no way
+/// into it at all.
+#[test]
+fn once_the_given_text_is_spent_a_later_focused_empty_field_is_pressed_as_ever() {
+    const COUPON: &str = "Coupon code";
+    let overlay = overlay_look(vec![
+        Face::field(FIELD, FIELD_AT, "").focused(),
+        Face::new("AXButton", "필터", (700.0, 102.0, 120.0, 36.0)),
+    ]);
+    let next = overlay_look(vec![
+        Face::field(COUPON, (860.0, 190.0, 300.0, 36.0), "").focused(),
+        Face::new("AXButton", "필터", (700.0, 102.0, 120.0, 36.0)),
+    ]);
+    let (field, coupon) = (overlay.mark(FIELD), next.mark(COUPON));
+    let pages = Pages {
+        looks: vec![overlay, next],
+        at: Cell::new(0),
+        entry_moves: true,
+    };
+    let mut road = |_: RecipeTool, argv: &[String], _: &[String]| pages.answer(argv);
+    let mut world = GoalWorld::new(
+        &mut road,
+        Aim::App {
+            name: "Google Chrome".into(),
+        },
+        Seen::default(),
+        None,
+        60_000,
+        0,
+    )
+    .background(true)
+    .given(Some(GIVEN.to_string()))
+    .remembering(memory());
+    let errand = Errand {
+        goal: GOAL,
+        why: Why::Goal { steps: 12 },
+        flow: None,
+        moves_money: false,
+    };
+    let mut judge = Entering {
+        field,
+        asked: Vec::new(),
+    };
+    let walked = run(Mode::On, true, &errand, &mut judge, &mut world);
+    drop(world);
+    let told = serde_json::to_string(&walked.rows).expect("rows");
+    assert_eq!(walked.typed, 1, "the given text went in once: {told}");
+    let [first, second, ..] = judge.asked.as_slice() else {
+        panic!("the walk asked fewer than two questions: {told}");
+    };
+    // While the text is the walk's, the focused empty field is entered into.
+    assert!(
+        !first.options().contains(&format!("mark:{field}")),
+        "{told}"
+    );
+    assert!(first.options().iter().any(|option| option == "type_text"));
+    // Once it is spent, nothing is left to enter: the next field is pressed.
+    assert!(
+        second.options().contains(&format!("mark:{coupon}")),
+        "{:?}: {told}",
+        second.options()
+    );
+    assert!(
+        !second.options().iter().any(|option| option == "type_text"),
+        "{told}"
+    );
+    assert!(second.typing().is_empty(), "{told}");
 }

@@ -379,10 +379,10 @@ fn every_broken_rule_discards_the_answer_whole() {
 fn the_version_is_pinned_to_the_words() {
     // Changing a word of the question without bumping the version turns this
     // red: a judgment read under one wording is not evidence about another.
-    assert_eq!(SCREEN_ACTION_RUBRIC_VERSION, 9);
+    assert_eq!(SCREEN_ACTION_RUBRIC_VERSION, 10);
     assert_eq!(
         crate::jev::rubric_fingerprint(rubric_words),
-        "a3de45c0a80ead04"
+        "268614353042b7d9"
     );
 }
 
@@ -1896,5 +1896,321 @@ fn the_editor_lists_the_return_among_the_actions_it_can_offer() {
     assert!(
         listed.to_string().contains(SUBMIT),
         "the editor's action question lists `{SUBMIT}`: {listed}"
+    );
+}
+
+// ---- A field that already holds the focus (t-198057) ----
+//
+// A press on a plain text field that holds the keyboard focus and nothing
+// else does nothing: the focus is where the press would put it. The question
+// offers such a field through `type_text` alone, and everything else it
+// offered, it offers as before.
+
+/// A plain text field as a desktop look reads it, with whether it held the
+/// keyboard focus in that same look, and what it held.
+fn focus_field(mark: usize, focused: bool, value: &str) -> Value {
+    let mut field = field(mark, "text", false);
+    field[snapshot::FIELD_FOCUSED_KEY] = json!(focused);
+    field[snapshot::FIELD_VALUE_KEY] = json!(value);
+    field
+}
+
+/// The question a goal walk on the desktop asks of `items`, able to type into
+/// `fields`.
+fn asking_with(items: &[Value], fields: &[Value]) -> ActionAsk {
+    let beside = Beside {
+        types: true,
+        fields,
+        ..Beside::default()
+    };
+    ask_with(&a_goal(items, &[]), &beside).expect("a screen with controls asks")
+}
+
+#[test]
+fn a_focused_empty_field_is_offered_through_type_text_and_never_for_a_press() {
+    let items = [
+        item(1, "button", "Search"),
+        textbox(2, "Destination"),
+        item(3, "link", "Recent search"),
+    ];
+    let asked = asking_with(&items, &[focus_field(2, true, "")]);
+
+    // The press that does nothing is an option of no reader: not of the
+    // action head, not of the options an answer is judged against, not of the
+    // press options a second reader chooses among.
+    assert_eq!(
+        asked.options(),
+        ["mark:1", "mark:3", TYPE_TEXT, GIVE_UP, DONE]
+    );
+    assert_eq!(asked.press_options(), ["mark:1", "mark:3", GIVE_UP, DONE]);
+    let criteria = asked.questions["action"]["criteria"]
+        .as_object()
+        .expect("criteria is an object");
+    assert!(!criteria.contains_key("mark:2"));
+    assert!(criteria.contains_key("mark:1") && criteria.contains_key("mark:3"));
+
+    // The field stays what it was: a candidate the question describes, and
+    // the field an entry goes into.
+    assert_eq!(asked.marks(), [1, 2, 3]);
+    assert_eq!(asked.typing(), [2]);
+    assert_eq!(asked.seen(), 3);
+    assert_eq!(asked.next_candidate_offset(), None);
+    let candidates = asked.state["candidates"].as_array().expect("candidates");
+    assert_eq!(candidates.len(), 3);
+    let line = candidates[1].as_str().expect("a line");
+    assert!(line.contains("Destination"), "{line}");
+    // With one field there is no head to ask which, so the entry's own words
+    // name the field the way its candidate line does.
+    assert!(asked.questions.get("type_target").is_none());
+    let means = criteria[TYPE_TEXT]
+        .as_str()
+        .expect("the entry says what it means");
+    assert!(means.contains(line), "{means}");
+
+    // An answer that names the press is refused whole as an unknown option,
+    // by the first reader and by the second.
+    assert_eq!(
+        asked.read_all(&answered(&asked, "mark:2", 0.9)),
+        Err(ActionRefusal::Choice(ChoiceRefusal::UnknownOption))
+    );
+    assert_eq!(
+        asked.choice_of("mark:2", 0.9),
+        Err(ActionRefusal::Choice(ChoiceRefusal::UnknownOption))
+    );
+    // The entry is still the field's.
+    let typed = asked
+        .read_all(&answered(&asked, TYPE_TEXT, 0.9))
+        .expect("a whole answer");
+    assert_eq!(typed.choice.chosen, Chosen::Type(2));
+    assert!(typed.typed.is_none(), "one field is no head to ask");
+}
+
+#[test]
+fn with_two_fields_only_the_focused_empty_ones_press_is_withheld() {
+    let items = [
+        item(1, "button", "Search"),
+        textbox(2, "Destination"),
+        textbox(3, "Notes"),
+    ];
+    let asked = asking_with(
+        &items,
+        &[focus_field(2, true, ""), focus_field(3, false, "")],
+    );
+    assert_eq!(
+        asked.options(),
+        ["mark:1", "mark:3", TYPE_TEXT, GIVE_UP, DONE]
+    );
+    assert_eq!(asked.press_options(), ["mark:1", "mark:3", GIVE_UP, DONE]);
+    assert_eq!(asked.marks(), [1, 2, 3]);
+    assert_eq!(asked.typing(), [2, 3]);
+
+    // The field head lists both, each by the line its candidate is told by.
+    let candidates = asked.state["candidates"].as_array().expect("candidates");
+    let targets = asked.questions["type_target"]["criteria"]
+        .as_object()
+        .expect("two fields are asked in a head of their own");
+    assert_eq!(targets.len(), 2);
+    assert_eq!(targets["mark:2"], candidates[1]);
+    assert_eq!(targets["mark:3"], candidates[2]);
+    // The field head names the fields, so the entry's own words name none:
+    // they are what the same look says with no field focused.
+    let plain = asking_with(
+        &items,
+        &[focus_field(2, false, ""), focus_field(3, false, "")],
+    );
+    assert_eq!(
+        asked.questions["action"]["criteria"][TYPE_TEXT],
+        plain.questions["action"]["criteria"][TYPE_TEXT]
+    );
+    // The entry into the withheld field is an answer like any other.
+    let typed = asked
+        .read_all(&answered_heads(
+            &asked,
+            &[("action", TYPE_TEXT), ("type_target", "mark:2")],
+        ))
+        .expect("a whole answer");
+    assert_eq!(typed.choice.chosen, Chosen::Type(2));
+    assert_eq!(
+        asked.read_all(&answered(&asked, "mark:2", 0.9)),
+        Err(ActionRefusal::Choice(ChoiceRefusal::UnknownOption))
+    );
+}
+
+/// The press is withheld from one kind of field alone: an editable plain text
+/// field the walk may type into, that the same look says holds the focus,
+/// with nothing in it. Anything else the look says, or does not say, keeps it.
+#[test]
+fn the_press_is_kept_unless_the_field_is_a_focused_empty_one_the_walk_may_type_into() {
+    let items = [item(1, "button", "Search"), textbox(2, "Destination")];
+    let offers_the_press = |fields: &[Value], types: bool| {
+        let beside = Beside {
+            types,
+            fields,
+            ..Beside::default()
+        };
+        let asked = ask_with(&a_goal(&items, &[]), &beside).expect("asks");
+        let offered = asked.options().iter().any(|option| option == "mark:2");
+        assert_eq!(
+            offered,
+            asked
+                .press_options()
+                .iter()
+                .any(|option| option == "mark:2")
+        );
+        offered
+    };
+    let unsaid = |key: &str| {
+        let mut said = focus_field(2, true, "");
+        said.as_object_mut().expect("a field").remove(key);
+        said
+    };
+    let said = |key: &str, value: Value| {
+        let mut said = focus_field(2, true, "");
+        said[key] = value;
+        said
+    };
+
+    assert!(!offers_the_press(&[focus_field(2, true, "")], true));
+
+    // The look does not say the field holds the focus: it does not.
+    assert!(offers_the_press(&[focus_field(2, false, "")], true));
+    assert!(offers_the_press(
+        &[unsaid(snapshot::FIELD_FOCUSED_KEY)],
+        true
+    ));
+    assert!(offers_the_press(
+        &[said(snapshot::FIELD_FOCUSED_KEY, json!("true"))],
+        true
+    ));
+    assert!(offers_the_press(
+        &[said(snapshot::FIELD_FOCUSED_KEY, json!(1))],
+        true
+    ));
+    // It holds text, or does not say what it holds.
+    assert!(offers_the_press(&[focus_field(2, true, "acme")], true));
+    assert!(offers_the_press(&[focus_field(2, true, " ")], true));
+    assert!(offers_the_press(&[unsaid(snapshot::FIELD_VALUE_KEY)], true));
+    assert!(offers_the_press(
+        &[said(snapshot::FIELD_VALUE_KEY, Value::Null)],
+        true
+    ));
+    // It is a secret, or not a plain text kind: no entry goes into it.
+    assert!(offers_the_press(
+        &[said(snapshot::FIELD_SECRET_KEY, json!(true))],
+        true
+    ));
+    assert!(offers_the_press(
+        &[unsaid(snapshot::FIELD_SECRET_KEY)],
+        true
+    ));
+    assert!(offers_the_press(
+        &[said(snapshot::FIELD_KIND_KEY, json!("select"))],
+        true
+    ));
+    // The look read no field at all — a read-only picker, a control the
+    // helper gives no plain input of — however the focus stands.
+    assert!(offers_the_press(&[], true));
+    assert!(offers_the_press(&[focus_field(3, true, "")], true));
+    // Every entry that names the number must say it.
+    assert!(offers_the_press(
+        &[focus_field(2, true, ""), focus_field(2, false, "")],
+        true
+    ));
+
+    // The walk may not type — no writer and no text, a phone — so no entry
+    // is offered and the press is the only way in.
+    assert!(offers_the_press(&[focus_field(2, true, "")], false));
+    let stuck = asking_with(&items, &[focus_field(2, true, "")]);
+    assert!(stuck.options().iter().any(|option| option == TYPE_TEXT));
+    let beside = Beside {
+        types: false,
+        fields: &[focus_field(2, true, "")],
+        ..Beside::default()
+    };
+    let cannot = ask_with(&a_goal(&items, &[]), &beside).expect("asks");
+    assert!(!cannot.options().iter().any(|option| option == TYPE_TEXT));
+    assert!(cannot.typing().is_empty());
+
+    // A field this walk spent on this screen is not offered at all, and one
+    // the walk entered into is no longer one of the look's fields to type
+    // into: the press is the walk's again.
+    let spent = ask_with(
+        &a_goal(&items, &[2]),
+        &Beside {
+            types: true,
+            fields: &[focus_field(2, true, "")],
+            ..Beside::default()
+        },
+    )
+    .expect("asks");
+    assert!(!spent.options().iter().any(|option| option == "mark:2"));
+    assert!(spent.typing().is_empty());
+
+    // A walk with no goal types nothing, so it asks what it always asked.
+    let beside = Beside {
+        types: true,
+        fields: &[focus_field(2, true, "")],
+        ..Beside::default()
+    };
+    let stopped = ask_with(&a_look(&items, &[]), &beside).expect("asks");
+    assert_eq!(Some(stopped), ask(&a_look(&items, &[])));
+
+    // A look that says no field is focused asks exactly what a look that
+    // never said so asks, to the byte.
+    let without: Vec<Value> = {
+        let mut field = focus_field(2, false, "");
+        field
+            .as_object_mut()
+            .expect("a field")
+            .remove(snapshot::FIELD_FOCUSED_KEY);
+        vec![field]
+    };
+    assert_eq!(
+        asking_with(&items, &[focus_field(2, false, "")]),
+        asking_with(&items, &without)
+    );
+}
+
+/// What the cut, the paging and the counts say does not depend on the press
+/// that is withheld: the field is as much a candidate as it was.
+#[test]
+fn withholding_the_press_leaves_the_candidates_the_paging_and_the_counts_alone() {
+    let mut items: Vec<Value> = (1..=MAX_ACTION_CANDIDATES + 3)
+        .map(|mark| item(mark, "button", "Item"))
+        .collect();
+    items[1] = textbox(2, "Destination");
+    let held = asking_with(&items, &[focus_field(2, true, "")]);
+    let plain = asking_with(&items, &[focus_field(2, false, "")]);
+
+    assert_eq!(held.marks(), plain.marks());
+    assert_eq!(held.marks().len(), MAX_ACTION_CANDIDATES);
+    assert_eq!(held.seen(), plain.seen());
+    assert_eq!(held.seen(), MAX_ACTION_CANDIDATES + 3);
+    assert_eq!(held.next_candidate_offset(), plain.next_candidate_offset());
+    assert_eq!(held.next_candidate_offset(), Some(MAX_ACTION_CANDIDATES));
+    assert_eq!(held.state, plain.state, "the candidates and their window");
+    assert_eq!(held.signal(), plain.signal());
+    // Of the options, the field's press is the one that is gone.
+    let mut kept = plain.options();
+    kept.retain(|option| option != "mark:2");
+    assert_eq!(held.options(), kept);
+
+    // The next group is read from the same offset and is the same group.
+    let page = |fields: &[Value]| {
+        ask_from(
+            &a_goal(&items, &[]),
+            &Beside {
+                types: true,
+                fields,
+                ..Beside::default()
+            },
+            MAX_ACTION_CANDIDATES,
+        )
+        .expect("a second group")
+    };
+    assert_eq!(
+        page(&[focus_field(2, true, "")]),
+        page(&[focus_field(2, false, "")]),
+        "a group that does not hold the field is asked as it was"
     );
 }
