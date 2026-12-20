@@ -62,7 +62,7 @@ function readList() {
     rows: [...group.querySelectorAll(".chat-row")].map((row) => ({
       term: Number(row.dataset.term),
       title: row.querySelector(".chat-row-title").textContent,
-      word: row.querySelector(".chat-row-word").textContent,
+      word: row.querySelector(".chat-row-word")?.textContent ?? "",
       mono: row.querySelector(".chat-row-mono").textContent,
       face: [...row.querySelector(".chat-row-mono").childNodes].map((child) => child.className ?? "#text").join(","),
       sub: row.querySelector(".chat-row-sub").textContent,
@@ -95,11 +95,53 @@ export async function testChatList(browser, origin, ok) {
         on.groups.find((group) => group.name === "today")?.count === "1" &&
         !on.groups.some((group) => group.rows.some((row) => row.term === terms.worker)),
       JSON.stringify({ on, terms }));
-    ok("chat-list: a row wears its agent's mark where the project's letters stood, says its name, its project and branch, and its wait or its clock",
+    ok("chat-list: a row wears its agent's mark where the project's letters stood, says its name, its project and branch, and what it waits for",
       rowsOf("waiting")[0]?.word === "나를 기다림" && rowsOf("waiting")[0]?.title === "대화 claude needs-attention" &&
         /^agent-ico\b/.test(rowsOf("working")[0]?.face ?? "") && !(rowsOf("working")[0]?.face ?? "").includes(",") &&
-        rowsOf("working")[0]?.sub === "zerocode · main" && /^(now|\d+[mhd])$/.test(rowsOf("working")[0]?.word ?? ""),
+        rowsOf("working")[0]?.sub === "zerocode · main",
       JSON.stringify(on.groups));
+
+    // A pane's clock counts from its birth, not its turn's start: at work it said how old the pane was — every row
+    // the same after a restart. The row at work says none; its name takes the room. An ended row says how long ago.
+    const clock = await page.evaluate(() => {
+      const row = document.querySelector('.chat-group[data-group="working"] .chat-row');
+      const open = row.querySelector(".chat-row-open");
+      const end = open.getBoundingClientRect().right - parseFloat(getComputedStyle(open).paddingRight);
+      return {
+        said: Boolean(row.querySelector(".chat-row-word")),
+        room: Math.round(end - row.querySelector(".chat-row-body").getBoundingClientRect().right),
+        tip: open.dataset.tip,
+        ended: chatListGroups().get("today")[0]?.word ?? null,
+      };
+    });
+    ok("chat-list: a row at work says no clock — its name runs to the row's end — and one that ended says how long ago",
+      !clock.said && clock.room === 0 && clock.tip === "대화 codex working · zerocode · main · Codex" &&
+        /^(now|\d+[mhd])$/.test(clock.ended ?? ""),
+      JSON.stringify(clock));
+
+    // The pin and the put-away take the row's end while it is pointed at: the name and the wait end before them.
+    const reach = async (name) => {
+      await page.hover(`.chat-group[data-group="${name}"] .chat-row`);
+      return page.evaluate((name) => {
+        const row = document.querySelector(`.chat-group[data-group="${name}"] .chat-row`);
+        const pin = row.querySelector(".chat-row-pin").getBoundingClientRect().left;
+        const word = row.querySelector(".chat-row-word");
+        const range = document.createRange();
+        if (word) range.selectNodeContents(word);
+        return {
+          pointed: row.matches(":hover"),
+          name: Math.round(pin - row.querySelector(".chat-row-body").getBoundingClientRect().right),
+          wait: word ? Math.round(pin - range.getBoundingClientRect().right) : null,
+          waitShown: word ? getComputedStyle(word).opacity : null,
+        };
+      }, name);
+    };
+    const reached = { working: await reach("working"), waiting: await reach("waiting") };
+    await page.mouse.move(0, 0);
+    ok("chat-list: a row pointed at gives its end to the pin and the put-away — its name and its wait end before them, and the wait stays said",
+      reached.working.pointed && reached.waiting.pointed && reached.working.name >= 0 && reached.waiting.name >= 0 &&
+        reached.waiting.wait >= 0 && reached.waiting.waitShown === "1",
+      JSON.stringify(reached));
 
     const fold = await page.evaluate(() => {
       const rows = [...document.querySelectorAll(".nav-rows > .nav-row:not([hidden])")];
@@ -488,7 +530,7 @@ export async function testChatListKeyed(browser, origin, ok) {
         scheduleAgentPaint(["cards"]);
         for (let frame = 0; frame < 3; frame += 1) await window.__PAINTED__();
       };
-      const { waiting, working } = window.__TERMS__;
+      const { waiting, working, ended } = window.__TERMS__;
       // 「오늘 끝남」 open too, so three rows stand: the one that moves and two that must not be built again.
       document.querySelector('.chat-group[data-group="today"] .chat-group-head').click();
       for (let frame = 0; frame < 2; frame += 1) await window.__PAINTED__();
@@ -508,23 +550,21 @@ export async function testChatListKeyed(browser, origin, ok) {
         groups: [...groupsBefore].filter(([name]) => groupsAfter.has(name)).map(([name, node]) => groupsAfter.get(name) === node),
         waitingCount: document.querySelector('.chat-group[data-group="waiting"] .chat-group-count')?.textContent ?? null,
       };
-      // Its time alone moves: the row keeps its node, and its words say the new time.
-      const row = rows().get(String(waiting));
+      // Its time alone moves: the row keeps its node, and its words say the new time. The row with a clock is the
+      // one that ended — how long ago; never before today's midnight, where the list would let it go.
+      const row = rows().get(String(ended));
       const wordBefore = row?.querySelector(".chat-row-word")?.textContent ?? null;
-      hookStates.set(waiting, "working");
-      hookStates.observe(waiting, Date.now());
+      const stamp = Math.max(new Date().setHours(0, 0, 1, 0), Date.now() - 5 * 60_000);
+      hookStamps.set(ended, stamp);
       await beat();
-      const working2 = rows().get(String(waiting));
-      paneBorn.set(waiting, Date.now() - 5 * 60_000);
-      await beat();
-      const aged = rows().get(String(waiting));
+      const aged = rows().get(String(ended));
       const time = {
-        sameNode: Boolean(working2) && aged === working2,
+        sameNode: Boolean(row) && aged === row,
         word: aged?.querySelector(".chat-row-word")?.textContent ?? null,
         tip: aged?.querySelector(".chat-row-open")?.dataset.tip ?? "",
         wordBefore,
       };
-      return { moved, time, expected: shortAgo(Date.now() - 5 * 60_000, Date.now()) };
+      return { moved, time, expected: shortAgo(stamp, Date.now()) };
     });
     ok("chat-list-keyed: a pane that comes to ask for the person stands in 「기다림」 on the agents' own beat — nobody called the list — and every other row and every group keeps its node",
       seen.moved.inWaiting && seen.moved.gone && seen.moved.others.length >= 2 && seen.moved.others.every(Boolean) &&
@@ -631,6 +671,8 @@ export async function testNewChat(browser, origin, ok) {
       const seen = {
         recent: [...view.querySelectorAll(".newchat-recent-row")].map((row) => row.dataset.state),
         head: view.querySelector(".newchat-recent-head").textContent,
+        // A row at work says its state and no clock: a pane's clock is its age, not its turn's (`chatRowWord`).
+        atWork: view.querySelector('.newchat-recent-row[data-state="working"] .newchat-recent-word')?.textContent ?? null,
       };
       document.documentElement.dataset.chatList = "on";
       paintNewChatViews();
@@ -638,7 +680,7 @@ export async function testNewChat(browser, origin, ok) {
     });
     ok("new-chat: beside the sidebar's list the page keeps only the conversations that wait for the person; with the list off, the ones going stand waiting first, then at work, then ended",
       start.recentHead === "나를 기다리는 대화" && start.recent.join(",") === "waiting" &&
-        unlisted.head === "이어서 하기" && unlisted.recent.join(",") === "waiting,working,done",
+        unlisted.head === "이어서 하기" && unlisted.recent.join(",") === "waiting,working,done" && unlisted.atWork === "작업 중",
       JSON.stringify({ listed: [start.recentHead, start.recent], unlisted }));
 
     const menus = await page.evaluate(async () => {
