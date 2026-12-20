@@ -35,7 +35,7 @@ ignore = "0.4"
 nucleo = "0.5"
 plugins = { path = "../plugins" }
 regex = "1"
-shlex = "1.3"
+shlex.workspace = true
 reqwest = { workspace = true, features = ["stream"] }
 rusqlite.workspace = true
 serde.workspace = true
@@ -49,7 +49,7 @@ tokio-tungstenite = { version = "0.24", default-features = false, features = ["c
 # LSP `file://` URIs follow the URL rules, so a Windows `\\?\C:\…` path and a
 # path with a space, `#` or `%` reach a language server spelled right
 # (t-98331). Already in the lock through reqwest; no new crate.
-url = "2.5"
+url.workspace = true
 pdf-extract = "0.10.0"
 
 [target.'cfg(unix)'.dependencies]

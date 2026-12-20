@@ -126,7 +126,7 @@ rand = { workspace = true }
 socket2 = { workspace = true }
 # Native vault reads necessarily allocate short-lived byte buffers. Ensure
 # cleanup writes cannot be optimized away after migration/promotion.
-zeroize = "1.9"
+zeroize = { workspace = true }
 uuid = { workspace = true }
 url = { workspace = true }
 # The build card's `zo build` says why it ended at once into a file no one
@@ -183,7 +183,7 @@ rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs"
 # control protocol and its HMAC challenge to the operator's relay.
 bore-cli = "=0.6.0"
 pbkdf2 = "0.13.0"
-sha1 = "0.11.0"
+sha1 = { workspace = true }
 # The import's readers (browser_cookie_import.rs): Chromium and Firefox keep
 # cookies in SQLite. Bundled, because the read must not depend on whichever
 # libsqlite3 a Linux distro shipped — the file format is the contract here.
@@ -212,22 +212,15 @@ semver = "1"
 # The downloaded `.app.tar.gz` is unpacked beside the running bundle by this
 # crate (`update_store::stage_beside`), not by the plugin's `install`. Both
 # are in the lock through the plugin, at the versions it uses.
-tar = "0.4"
-flate2 = "1"
+tar = { workspace = true }
+flate2 = { workspace = true }
 mimalloc = { version = "=0.1.52", default-features = false }
-
-[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
-# The app selects one native store explicitly instead of relying on keyring's
-# process-global default. This keeps backend choice deterministic and lets
-# tests inject an in-memory implementation without touching a user's vault.
-keyring-core = "=1.0.0"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # The built-in browsing surface uses CEF on macOS. Keep the exact binary
 # distribution pinned: the Rust wrapper, Chromium framework and sandbox helper
 # must all come from the same CEF build.
 cef = { version = "=152.0.0+152.0.5", features = ["sandbox"] }
-apple-native-keyring-store = { version = "=1.0.1", default-features = false, features = ["keychain"] }
 # InputSource Services is the native fact behind Terminal → Option as Alt.
 # Keep it target-only: other platforms neither show nor consult that setting.
 core-foundation = "0.10"
@@ -381,6 +374,10 @@ arboard = { version = "=3.6.1", default-features = false, features = ["wayland-d
 # memory the machine has, which sets how many conversations the boot wakes on
 # a low-memory one (`low_memory.rs`).
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Power", "Win32_System_Registry", "Win32_System_SystemInformation"] }
+# The app selects one native store explicitly instead of relying on keyring's
+# process-global default. This keeps backend choice deterministic and lets
+# tests inject an in-memory implementation without touching a user's vault.
+keyring-core = "=1.0.0"
 windows-native-keyring-store = "=1.1.0"
 # A handoff's known navigation (t-53155): `Page.navigate` over WebView2's own
 # DevTools call and its NavigationStarting/NavigationCompleted, paired by
