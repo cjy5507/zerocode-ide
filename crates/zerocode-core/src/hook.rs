@@ -490,15 +490,12 @@ pub fn done_is_held(roster_busy: bool, inventory_busy: bool, interrupted: bool) 
 /// - the lead's own background work or session cron. "Escape/Ctrl+C at Claude's
 ///   idle prompt does not stop provider-owned shells or session crons."
 ///
-/// That doc-comment on `done_is_held` already warned the next reader off
-/// reusing it here, and it named one reason — the breadth of our roster proxy.
-/// This is the other, and it is the load-bearing one: the two gates ask the
-/// same inputs at different moments of the same story.
+/// The two gates ask the same inputs at different moments of the same story,
+/// which is why neither calls the other.
 ///
-/// Our roster proxy asks "is the roster non-empty" where Orca asks "is any
-/// child non-idle", and here that breadth errs SAFE: a gesture refused because
-/// only idle children remain is an interrupt not inferred, never a `done`
-/// invented.
+/// `roster_busy` is a child still at work, as Orca asks it. A finished helper
+/// keeps its row, so "is the roster non-empty" refused every gesture in a
+/// pane that had run one.
 #[must_use]
 pub fn gesture_leaves_work_running(roster_busy: bool, inventory_busy: bool) -> bool {
     roster_busy || inventory_busy

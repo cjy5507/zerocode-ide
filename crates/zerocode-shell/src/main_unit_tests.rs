@@ -10464,9 +10464,11 @@ fn an_agent_that_left_its_shell_behind_stops_being_drawn_as_running() {
          tested function — an inline rule is one only a text gate can \
          keep:\n{holding}"
     );
-    // 그리고 두 사실이 각각 제 출처에서 모아진다.
+    // 그리고 두 사실이 각각 제 출처에서 모아진다. 명부의 절반은 **아직 도는**
+    // 헬퍼다: 끝난 행은 사람이 열어 보라고 명부에 남고, 남은 행을 세면 헬퍼가
+    // 한 번이라도 끝난 판의 Done이 턴마다 세워졌다 풀린다.
     assert!(
-        holding.contains(".is_some_and(|rows| !rows.is_empty())")
+        holding.contains(".is_some_and(|rows| hooks::any_helper_running(rows))")
             && holding.contains("zerocode_core::hook::payload_names_live_background_work(payload)"),
         "a half of the done gate stopped being gathered:\n{holding}"
     );
