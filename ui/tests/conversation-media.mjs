@@ -53,6 +53,8 @@ export async function testConversationMedia(browser, origin, ok) {
     await open(fence("chart", raw));
     const chart = last.locator(".answer-plot canvas");
     await chart.waitFor({ timeout: 6500 });
+    ok("the exported chart keeps its background when opened under the other theme",
+      await chart.evaluate((n) => n.getContext("2d").getImageData(0, 0, 1, 1).data[3] === 255));
     await chart.focus();
     await page.keyboard.press("ArrowRight");
     const points = last.locator(".answer-points");
@@ -115,6 +117,13 @@ export async function testConversationMedia(browser, origin, ok) {
     await open("[external](https://media.example.test/report.pdf)");
     ok("remote PDF links retain their normal browser action and never load a project file",
       await last.locator(".md-link--external").count() === 1 && await last.locator(".answer-pdf-link").count() === 0);
+    await open("[Local](file:///tmp/zerocode-window-test/weekly%20summary.pdf#page=2) and file:///tmp/zerocode-window-test/a.pdf");
+    const local = await last.evaluate((row) => [...row.querySelectorAll(".answer-pdf-link")].map((el) => el.__pdf));
+    ok("local file URLs use the same project gate and decode only once",
+      local.length === 2 && local[0].path.endsWith("/weekly summary.pdf") && local[0].page === 2 && local[1].page === 1, JSON.stringify(local));
+    await open("file://other.test/reports/a.pdf and file:///tmp/a.pdf.txt");
+    ok("nonlocal URLs and longer extensions do not acquire a PDF action",
+      await last.locator(".answer-pdf-link").count() === 0 && await page.evaluate(() => window.__PDF_READS__.length) === before);
     await open("[missing](./missing.pdf)");
     await last.locator(".answer-pdf-link").click();
     await modal.locator(".answer-media-note").waitFor();

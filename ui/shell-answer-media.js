@@ -393,7 +393,18 @@ const answerMedia = (() => {
       options.onHover = hover;
       options.onClick = hover;
       if (round || spec.type === "scatter") options.interaction.mode = "nearest";
-      if (spec.type === "line") config.plugins = [{
+      // Include the surface in PNGs. A light viewer must not wash out
+      // labels exported from a dark conversation.
+      config.plugins = [{
+        id: "answerPaper",
+        beforeDraw({ ctx, width, height }) {
+          ctx.save();
+          ctx.fillStyle = theme.surface;
+          ctx.fillRect(0, 0, width, height);
+          ctx.restore();
+        },
+      }];
+      if (spec.type === "line") config.plugins.push({
         id: "answerCursor",
         beforeDatasetsDraw: ({ ctx, chartArea }) => {
           const active = this.chart?.getDatasetMeta(0).data[this.index];
@@ -408,7 +419,7 @@ const answerMedia = (() => {
           ctx.stroke();
           ctx.restore();
         },
-      }];
+      });
       this.chart = new window.ZCHART.Chart(this.canvas, config);
       this.select(this.index ?? 0);
     }

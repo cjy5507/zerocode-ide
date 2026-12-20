@@ -3724,11 +3724,11 @@ function mdLink(label, href, line = undefined, encoded = false) {
   }
   const pdf = where?.media && !mdInertLinks && !href.startsWith("//")
     && /\.pdf(?:#page=\d+)?$/i.test(href)
-    && (!/^[a-z][a-z0-9+.-]*:/i.test(href) || /^[a-z]:[\\/]/i.test(href) || /^file:\/\/\//i.test(href));
+    && (!/^[a-z][a-z0-9+.-]*:/i.test(href) || /^[a-z]:[\\/]/i.test(href) || /^file:\/\/(?:localhost)?\/(?!\/)/i.test(href));
   if (pdf) {
     const [file, page] = href.split(/#page=/i);
     const path = /^file:/i.test(file) ? fileUrlPath(file) : encoded ? decodeLocalDestination(file) : file;
-    if (path) {
+    if (path && !/^[\\/]{2}/.test(path)) {
       node.classList.add("answer-pdf-link");
       const resolved = /^[a-z]:[\\/]/i.test(path) ? path : resolveDocPath(where.base, path);
       node.__pdf = { path: resolved, page: Number(page) || 1 };
@@ -3957,6 +3957,22 @@ function markdownBlockTokens(text) {
 }
 
 function mdAppendText(into, text) {
+  // The Markdown reader deliberately leaves file: URLs as text. Only a
+  // settled answer can offer the project-bounded PDF action. Do not change
+  // Markdown URL validation or activate other file types and network shares.
+  if (mdProse?.media && text.includes("file://")) {
+    const localPDF = /(?<![\w/:@=])(?:\[([^\]\n]{1,240})\]\()?(file:\/\/(?:localhost)?\/(?!\/)[^\s<>"'()?#]+?\.pdf(?:#page=\d+)?)(?=$|[\s)\],;!?]|\.(?=\s|$))/gi;
+    let at = 0;
+    for (const hit of text.matchAll(localPDF)) {
+      const end = hit.index + hit[0].length;
+      if ((hit[1] && text[end] !== ")") || !fileUrlPath(hit[2])) continue;
+      if (hit.index > at) appendHelperProseText(into, text.slice(at, hit.index));
+      into.appendChild(mdLink(hit[1] ?? hit[2], hit[2]));
+      at = end + (hit[1] ? 1 : 0);
+    }
+    if (at) text = text.slice(at);
+    if (!text) return;
+  }
   if (mdProse !== null) appendHelperProseText(into, text);
   else into.appendChild(document.createTextNode(text));
 }
