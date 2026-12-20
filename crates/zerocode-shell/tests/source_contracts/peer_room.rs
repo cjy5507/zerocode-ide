@@ -152,6 +152,40 @@ fn guide_room_section() -> &'static str {
         .map_or(rest, |(section, _)| section)
 }
 
+/// A pane the person names by a number is found by the row's terminal number:
+/// the row carries it, the window writes it, and the guide's room section
+/// says to match it — and that the `%N` of an address is not that number
+/// (2026-12-21: a person copied a terminal's id with 「터미널 ID 복사」, and
+/// `peers` showed no number but the `%N` of each address).
+#[test]
+fn a_pane_named_by_a_number_is_found_by_the_terminal_number_peers_says() {
+    assert!(
+        CORE_ROOM.contains("    pub term: u32,"),
+        "a `peers` row no longer carries its pane's terminal number"
+    );
+    let rows = block_after(PEER_ROOM, "fn rows_of(");
+    assert!(
+        rows.contains("                    term,\n"),
+        "the window no longer writes the terminal into the row:\n{rows}"
+    );
+    // The guide's words, whatever line each stands on.
+    let room = guide_room_section()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    for said in [
+        "is the row whose `term` is that number",
+        "터미널 ID 복사",
+        "every team's first pane is `%1`",
+        "ask the person which pane they mean",
+    ] {
+        assert!(
+            room.contains(said),
+            "the guide's room section does not say {said:?}"
+        );
+    }
+}
+
 /// How many room letters two panes may write each other is one number, the
 /// ledger's `PAIR_LETTERS`, and the guide says that number (review
 /// t-105808: it said 「a handful each way」 of a limit that counts both ways).
