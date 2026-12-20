@@ -348,6 +348,8 @@ const answerMedia = (() => {
       const spec = this.spec;
       const theme = window.AnswerCharts.readChartTheme(this);
       const css = getComputedStyle(this);
+      // Conversation pages can override the window's default surface.
+      theme.surface = css.getPropertyValue("--chat-ground").trim() || theme.surface;
       theme.palette = ["--answer-line", "--answer-compare", "--amber-900", "--green-900", "--ink-chalk", "--ink-mist"]
         .map((token) => css.getPropertyValue(token).trim());
       const config = window.AnswerCharts.buildChartConfig(spec, theme);

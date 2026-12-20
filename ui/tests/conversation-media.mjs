@@ -53,8 +53,15 @@ export async function testConversationMedia(browser, origin, ok) {
     await open(fence("chart", raw));
     const chart = last.locator(".answer-plot canvas");
     await chart.waitFor({ timeout: 6500 });
-    ok("the exported chart keeps its background when opened under the other theme",
-      await chart.evaluate((n) => n.getContext("2d").getImageData(0, 0, 1, 1).data[3] === 255));
+    ok("the exported chart keeps the surrounding conversation surface, including in dark mode",
+      await chart.evaluate((canvas) => {
+        const paper = document.createElement("canvas").getContext("2d");
+        paper.fillStyle = getComputedStyle(canvas.closest(".answer-media")).backgroundColor;
+        paper.fillRect(0, 0, 1, 1);
+        const expected = paper.getImageData(0, 0, 1, 1).data;
+        const actual = canvas.getContext("2d").getImageData(0, 0, 1, 1).data;
+        return actual[3] === 255 && actual.every((part, i) => part === expected[i]);
+      }));
     await chart.focus();
     await page.keyboard.press("ArrowRight");
     const points = last.locator(".answer-points");
