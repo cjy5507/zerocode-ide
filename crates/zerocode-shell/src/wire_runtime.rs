@@ -107,22 +107,10 @@ const PROTOCOL_NAMES: [(&str, Protocol); 4] = [
     ("app-server", Protocol::AppServer),
     ("acp", Protocol::Acp),
     ("claude-stream", Protocol::ClaudeStream),
-    ("agy-stream", Protocol::AgyStream),
+    (AGY_STREAM_WIRE_ROAD.protocol, Protocol::AgyStream),
 ];
 
-/// Verified bidirectional stream-json wire road for Antigravity CLI when the
-/// installed binary supports `--input-format stream-json`.
-pub(crate) const AGY_STREAM_WIRE_ROAD: zerocode_core::agent::WireRoad =
-    zerocode_core::agent::WireRoad {
-        protocol: "agy-stream",
-        args: &[
-            "--input-format",
-            "stream-json",
-            "--output-format",
-            "stream-json",
-        ],
-        resume: None,
-    };
+pub(crate) use zerocode_core::agy_wire::AGY_STREAM_WIRE_ROAD;
 
 impl Protocol {
     pub(crate) fn named(protocol: &str) -> Option<Self> {
@@ -1971,43 +1959,10 @@ fn help_choices(lines: &[String], flag: &str) -> Vec<String> {
         .collect()
 }
 
-pub(crate) fn agy_event_body<'a>(
-    message: &'a serde_json::Value,
-    key: &str,
-) -> &'a serde_json::Value {
-    message.get(key).unwrap_or(message)
-}
-
-pub(crate) fn agy_step_tool_name(body: &serde_json::Value) -> &str {
-    body.get("tool_name")
-        .or_else(|| body.pointer("/tool_info/tool_name"))
-        .or_else(|| body.pointer("/tool_info/name"))
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or_default()
-}
-
-pub(crate) fn agy_step_is_tool(step_type: &str, tool_name: &str) -> bool {
-    !tool_name.is_empty()
-        || (!step_type.is_empty()
-            && !matches!(
-                step_type,
-                "user_input" | "agent_response" | "text" | "assistant" | "response"
-            ))
-}
-
-pub(crate) fn agy_step_text_delta(body: &serde_json::Value) -> Option<&str> {
-    body.get("text_delta")
-        .or_else(|| body.get("delta"))
-        .and_then(serde_json::Value::as_str)
-        .filter(|s| !s.is_empty())
-}
-
-pub(crate) fn agy_user_message_payload(content: &str) -> serde_json::Value {
-    serde_json::json!({
-        "event": "user",
-        "message": { "role": "user", "content": content }
-    })
-}
+pub(crate) use zerocode_core::agy_wire::{
+    agy_event_body, agy_step_is_tool, agy_step_text_delta, agy_step_tool_name,
+    agy_user_message_payload,
+};
 
 /// Antigravity CLI `--output-format stream-json` NDJSON event adapter.
 fn agy_take(state: &mut WireState, message: &serde_json::Value) -> Vec<Outgoing> {
@@ -2038,9 +1993,11 @@ fn agy_take(state: &mut WireState, message: &serde_json::Value) -> Vec<Outgoing>
             {
                 state.model = Some(model.to_string());
             }
-            state.becomes("working");
+            // The CLI can announce itself while waiting for the first user
+            // message. Leave a ready connection idle and an in-flight one busy.
         }
         Some("step_update") => {
+            state.becomes("working");
             let body = agy_event_body(message, "step_update");
             let step_type = body
                 .get("step_type")
@@ -2097,63 +2054,40 @@ fn agy_take(state: &mut WireState, message: &serde_json::Value) -> Vec<Outgoing>
         }
         Some("result") => {
             let body = agy_event_body(message, "result");
-            if let Some(usage) = body.get("usage") {
-                let input_tokens = usage
-                    .get("input_tokens")
-                    .and_then(serde_json::Value::as_u64);
-                let output_tokens = usage
-                    .get("output_tokens")
-                    .and_then(serde_json::Value::as_u64);
-                let cached_tokens = usage
-                    .get("cache_read_tokens")
-                    .or_else(|| usage.get("cached_tokens"))
-                    .and_then(serde_json::Value::as_u64);
-                if input_tokens.is_some() || output_tokens.is_some() || cached_tokens.is_some() {
-                    state.last_turn_usage = Some(WireTurnUsage {
-                        input_tokens,
-                        output_tokens,
-                        cached_tokens,
+            let result = zerocode_core::agy_wire::TurnResult::read(body);
+            let (input_tokens, output_tokens, cached_tokens) = (
+                result.input_tokens,
+                result.output_tokens,
+                result.cached_tokens,
+            );
+            if input_tokens.is_some() || output_tokens.is_some() || cached_tokens.is_some() {
+                state.last_turn_usage = Some(WireTurnUsage {
+                    input_tokens,
+                    output_tokens,
+                    cached_tokens,
+                });
+                let context_tokens = input_tokens
+                    .unwrap_or(0)
+                    .saturating_add(cached_tokens.unwrap_or(0));
+                if context_tokens > 0 {
+                    state.usage = Some(WireUsage {
+                        tokens: context_tokens,
+                        window: 0,
                     });
-                    let context_tokens = input_tokens
-                        .unwrap_or(0)
-                        .saturating_add(cached_tokens.unwrap_or(0));
-                    if context_tokens > 0 {
-                        state.usage = Some(WireUsage {
-                            tokens: context_tokens,
-                            window: 0,
-                        });
-                    }
                 }
             }
-            let finished_reason = body
-                .get("finished_reason")
-                .and_then(serde_json::Value::as_str);
-            let status = body.get("status").and_then(serde_json::Value::as_str);
-            let failed = finished_reason == Some("print_timeout")
-                || status.is_some_and(|s| {
-                    s.eq_ignore_ascii_case("error") || s.eq_ignore_ascii_case("failed")
-                });
+            let failed = result.failed();
             if failed {
-                let err_msg = body
-                    .get("error")
-                    .and_then(serde_json::Value::as_str)
-                    .or_else(|| body.get("response").and_then(serde_json::Value::as_str))
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| finished_reason.or(status).unwrap_or("agy turn failed"));
-                state.say("system", err_msg);
+                let error = result
+                    .error
+                    .or(result.response)
+                    .or(result.finished_reason)
+                    .or(result.status)
+                    .unwrap_or("agy turn failed");
+                state.say("system", error.trim());
             } else {
                 let streamed = state.take_live("assistant");
-                let final_resp = body
-                    .get("response")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                if let Some(resp) = final_resp {
-                    state.say("assistant", resp);
-                } else if !streamed.trim().is_empty() {
-                    state.say("assistant", streamed.trim());
-                }
+                state.say("assistant", result.response.unwrap_or(&streamed).trim());
             }
             state.live.clear();
             state.open.clear();
@@ -3578,6 +3512,9 @@ impl WireRuntime {
             } else {
                 command.env(key, value);
             }
+        }
+        if protocol == Protocol::AgyStream {
+            zerocode_core::agy_wire::use_native_login(&mut command);
         }
         // Through the sealed door (t-136780): a wire lives for hours, and a
         // pipe end it took from a spawn beside it would hold that pipe open
@@ -5949,7 +5886,20 @@ mod tests {
                 "model": "gemini-3-pro"
             }),
         );
-        assert_eq!(state.status, "working");
+        assert_eq!(
+            state.status, "idle",
+            "an early init must not block the first send"
+        );
+        state.becomes("working");
+        take(
+            Protocol::AgyStream,
+            &mut state,
+            &serde_json::json!({"event":"init"}),
+        );
+        assert_eq!(
+            state.status, "working",
+            "a late init does not finish the pending send"
+        );
         assert_eq!(state.thread.as_deref(), Some("agy-sess-1"));
         assert_eq!(state.model.as_deref(), Some("gemini-3-pro"));
 
@@ -5968,6 +5918,7 @@ mod tests {
                 "init": { "model": "gemini-4-neon" }
             }),
         );
+        assert_eq!(nested_state.status, "idle");
         assert_eq!(nested_state.thread.as_deref(), Some("conv-nested-1"));
         assert_eq!(nested_state.model.as_deref(), Some("gemini-4-neon"));
         take(
@@ -5978,6 +5929,7 @@ mod tests {
                 "step_update": { "step_index": 0, "state": "DONE", "step_type": "user_input" }
             }),
         );
+        assert_eq!(nested_state.status, "working");
         assert!(
             nested_state.turns.is_empty(),
             "user_input is not a tool call"

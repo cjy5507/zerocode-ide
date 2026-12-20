@@ -28969,16 +28969,13 @@ mod tests {
         );
     }
 
-    /// Antigravity has one backend command and one status-bar surface, and
-    /// The Antigravity gauge reads opt-in CLI usage (`agy`) and decoupled from zo's Google card.
+    /// The opt-in gauge is owned by the native CLI.
     #[test]
-    fn the_antigravity_gauge_reads_zo_google_credentials() {
+    fn the_antigravity_gauge_reads_the_native_slot() {
         let backend = shipped_backend();
         let (shipped, _) = backend.split_once("#[cfg(test)]").unwrap_or((backend, ""));
         let fetcher = include_str!("../../src/usage_antigravity.rs");
         let (fetching, _) = fetcher.split_once("#[cfg(test)]").unwrap_or((fetcher, ""));
-        let store = include_str!("../../src/google_login.rs");
-        let (storing, _) = store.split_once("#[cfg(test)]").unwrap_or((store, ""));
         let window = window_source();
         let markup = include_str!("../../../../ui/index.html");
 
@@ -28993,12 +28990,6 @@ mod tests {
                 "`{cmd}` fell out of registration"
             );
         }
-        assert!(
-            storing.contains("google_code_assist_oauth")
-                && storing.contains("ZO_CONFIG_HOME")
-                && storing.contains("home.join(\".zo\")"),
-            "the Google login store stopped naming zo's file"
-        );
         assert!(
             !fetching.contains("google_login::")
                 && !fetching.contains("daily-cloudcode-pa.googleapis.com")
@@ -29054,30 +29045,25 @@ mod tests {
         );
     }
 
-    /// zo's Google login, which this window reads and renews but never writes:
-    /// the Antigravity accounts and the bots' shared OAuth read zo's file, and
-    /// a spent access token is renewed through Antigravity's own client. What
-    /// this pins cannot be seen from the screen — the client is the one zo's
-    /// login was issued to, nothing here writes zo's file, the retired Google
-    /// card stays gone, and no token reaches a log or a sentence.
+    /// The IDE stores profiles locally and lets agy handle sign-in.
     #[test]
-    fn the_window_reads_zos_google_login_and_never_writes_it() {
-        let store = include_str!("../../src/google_login.rs");
+    fn the_native_login_has_no_external_token_client() {
+        let store = include_str!("../../src/antigravity_accounts.rs");
         let (storing, _) = store.split_once("#[cfg(test)]").unwrap_or((store, ""));
         let window = window_source();
         let markup = include_str!("../../../../ui/index.html");
-
-        assert!(
-            storing.contains("1071006060591-tmhssin2h21lcre235vtolojh4g403ep"),
-            "the refresh left Antigravity's own OAuth client, the one zo's \
-             login was issued to"
-        );
-        // Writing the file is zo's: under zo's lock, with every other
-        // credential put back (`zo-ide/crates/api/src/oauth_store.rs`).
-        assert!(
-            !storing.contains("durable_file::"),
-            "the window writes zo's credential file again"
-        );
+        for forbidden in [
+            "google_code_assist_oauth",
+            "oauth2.googleapis.com",
+            "openidconnect.googleapis.com",
+            "usage_http::",
+            "reqwest::",
+        ] {
+            assert!(
+                !storing.contains(forbidden),
+                "native account management used {forbidden}"
+            );
+        }
         assert!(
             !markup.contains(r#"id="google-account-list""#)
                 && !markup.contains(r#"data-i18n="settings.googleAccount.title""#)

@@ -83,19 +83,8 @@ pub use providers::cli_sessions::{
 };
 pub use providers::cloud_gateway::cloud_gateway_active;
 pub use providers::endpoint_capabilities::ceiling_after_refusal;
-pub use providers::gemini_code_assist::{
-    FETCH_AVAILABLE_MODELS as GOOGLE_CODE_ASSIST_FETCH_AVAILABLE_MODELS,
-    GEMINI_CODE_ASSIST_OAUTH_CLIENT_ID_ENV, GEMINI_CODE_ASSIST_OAUTH_CLIENT_SECRET_ENV,
-    GeminiCodeAssistClient, authorize_url as google_code_assist_authorize_url,
-    exchange_code as exchange_google_code_assist_code,
-    load_fresh_oauth as google_code_assist_fresh_oauth,
-    method_url as google_code_assist_method_url,
-    oauth_config as google_code_assist_oauth_config,
-    oauth_present as google_code_assist_oauth_present,
-    redirect_uri as google_code_assist_redirect_uri,
-    refresh_tokens as refresh_google_code_assist_tokens,
-    setup_saved_user as google_code_assist_setup_saved_user,
-};
+pub use providers::antigravity::Antigravity;
+pub use providers::resolve_discovered_wire;
 pub use providers::google_auth::{
     GOOGLE_ACCESS_TOKEN_ENV, GOOGLE_OAUTH_CLIENT_ID_FILE_ENV, GoogleOAuthClientConfig,
     SavedGoogleAdc, default_adc_credentials_path as google_default_adc_credentials_path,
@@ -176,10 +165,10 @@ pub use types::{
 
 
 pub use oauth_store::{
-    clear_google_code_assist_oauth, clear_oauth_credentials, code_challenge_s256, credentials_path,
+    clear_oauth_credentials, code_challenge_s256, credentials_path,
     delete_openai_compat_api_key, generate_pkce_pair, generate_state,
-    load_google_code_assist_oauth, load_oauth_credentials,
-    load_openai_compat_api_key, loopback_redirect_uri, save_google_code_assist_oauth,
+    load_oauth_credentials,
+    load_openai_compat_api_key, loopback_redirect_uri,
     save_oauth_credentials, save_openai_compat_api_key, saved_oauth_present,
     saved_oauth_liveness_effective, saved_oauth_present_effective, SavedOAuthLiveness,
     SavedOAuthProvider,

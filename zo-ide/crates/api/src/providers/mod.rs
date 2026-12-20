@@ -16,7 +16,7 @@ pub mod cli_sessions;
 pub mod endpoint_capabilities;
 pub mod custom_models;
 pub(crate) mod cloud_gateway;
-pub mod gemini_code_assist;
+pub mod antigravity;
 pub(crate) mod google_auth;
 pub mod openai_compat;
 pub mod openai_oauth;
@@ -650,6 +650,13 @@ enum WireIds {
         #[serde(default)]
         max: Option<String>,
     },
+}
+
+/// Resolve a row from a live provider list with the same policy as a
+/// published catalog row. Never substitute a different model family.
+#[must_use]
+pub fn resolve_discovered_wire(wire: &serde_json::Value, effort: EffortLevel) -> Option<String> {
+    serde_json::from_value::<WireIds>(wire.clone()).ok()?.resolve(effort)
 }
 
 fn non_blank_wire_id(value: &str) -> Option<String> {
@@ -2616,19 +2623,8 @@ pub fn refresh_model_registry_from_json(raw: &str) {
     install_router_priors(raw);
 }
 
-/// Diagnostic dump of a provider's wire traffic. When the named environment
-/// variable is set, `content` is written to `/tmp/zo-<provider>-<tag>.txt` so
-/// the exact request or error body can be read beside the provider's own
-/// documentation (`ZO_CHATGPT_DEBUG`, `ZO_GEMINI_DEBUG`). A no-op — and silent
-/// on a write failure — otherwise; it never touches the request itself.
-pub(crate) fn debug_dump(env: &str, provider: &str, tag: &str, content: &str) {
-    debug_dump_with(env, provider, tag, || content);
-}
-
-/// [`debug_dump`] for content that has to be built first — a request body
-/// serialized to text. `content` runs only when the switch is set: handed
-/// over as ready text, every request serialized its whole conversation once
-/// more for a switch nobody had set.
+/// Write the optional diagnostic dump only when its switch is set.
+/// Construct the contents lazily to avoid serializing conversations twice.
 pub(crate) fn debug_dump_with<C: AsRef<[u8]>>(
     env: &str,
     provider: &str,
@@ -3391,7 +3387,7 @@ fn provider_configured(kind: ProviderKind) -> bool {
                 || env_non_empty(kind.metadata().base_url_env)
         }
         ProviderKind::Google => {
-            gemini_code_assist::oauth_present()
+            antigravity::Antigravity::configured()
                 || google_auth::gemini_oauth_available()
                 || env_non_empty(kind.metadata().auth_env)
                 || env_non_empty(kind.metadata().base_url_env)
@@ -3992,7 +3988,7 @@ pub fn detect_provider_kind(model: &str) -> ProviderKind {
         return ProviderKind::Anthropic;
     }
     if non_claude_adapters_enabled() {
-        if gemini_code_assist::oauth_present()
+        if antigravity::Antigravity::configured()
             || openai_compat::has_api_key("GOOGLE_API_KEY")
             || google_auth::gemini_oauth_available()
         {

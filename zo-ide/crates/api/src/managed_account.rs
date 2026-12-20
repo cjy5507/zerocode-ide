@@ -29,7 +29,7 @@ use std::sync::Mutex;
 use serde_json::Value;
 
 /// 계정 자격의 한 갈래. 창의 `zerocode_core::account::Provider` 와 같은 이름을
-/// 쓰되, Google 은 파일 하나를 공유하므로 라벨만 있고 경로가 없다.
+/// 쓰되, Google 은 agy 자체의 로그인 슬롯을 쓰므로 경로가 필요 없다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ManagedProvider {
     Anthropic,
@@ -178,9 +178,15 @@ pub fn reload_pending(provider: ManagedProvider) -> bool {
     RELOAD_PENDING[provider.index()].load(Ordering::SeqCst)
 }
 
+/// Consume a pending switch in one operation. A later notification still
+/// belongs to the next turn even if this one has not finished starting.
+pub fn take_reload_pending(provider: ManagedProvider) -> bool {
+    RELOAD_PENDING[provider.index()].swap(false, Ordering::SeqCst)
+}
+
 /// 다시 지었다.
 pub fn clear_reload_pending(provider: ManagedProvider) {
-    RELOAD_PENDING[provider.index()].store(false, Ordering::SeqCst);
+    let _ = take_reload_pending(provider);
 }
 
 /// 창이 보여 주는 계정 이름. 덮어쓰기가 없으면 `None` 이고, 그때 카드는
@@ -389,7 +395,7 @@ fn ide_codex_runtime_home(app_data_root: &Path) -> PathBuf {
 /// 창은 Tauri 의 플랫폼 폴더를 쓴다 — 설정 뿌리(계정 목록)와 데이터 뿌리(런타임
 /// 홈)는 맥에서 같은 폴더지만 리눅스에서는 다르다. 아직 플랫폼 폴더로 옮기지
 /// 않은 창은 `~/.zerocode/state` 하나에 전부 둔다.
-fn zerocode_app_data_roots() -> Vec<PathBuf> {
+pub(crate) fn zerocode_app_data_roots() -> Vec<PathBuf> {
     let candidates = [
         dirs::config_dir().map(|root| root.join(ZEROCODE_APP_IDENTIFIER)),
         dirs::data_local_dir().map(|root| root.join(ZEROCODE_APP_IDENTIFIER)),
@@ -406,6 +412,21 @@ fn zerocode_app_data_roots() -> Vec<PathBuf> {
         }
     }
     roots
+}
+
+/// The IDE owns this metadata. Only agy can consume the login to which it
+/// points. A terminal opened outside the window sees the same selected row.
+#[must_use]
+pub fn antigravity_account() -> Option<zerocode_core::antigravity_account::AntigravityAccount> {
+    use zerocode_core::antigravity_account::{ACCOUNT_STORE_FILE, AntigravityAccountStore};
+    if external_credentials_disabled() {
+        return None;
+    }
+    let store: AntigravityAccountStore = zerocode_app_data_roots()
+        .into_iter()
+        .find_map(|root| std::fs::read(root.join(ACCOUNT_STORE_FILE)).ok())
+        .and_then(|data| serde_json::from_slice(&data).ok())?;
+    store.active().cloned()
 }
 
 /// 바깥 자격 저장소를 하나도 보지 말라는 선언.

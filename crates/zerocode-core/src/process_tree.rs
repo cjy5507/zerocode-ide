@@ -176,19 +176,26 @@ fn read_beside(pipe: impl std::io::Read + Send + 'static) -> std::sync::mpsc::Re
     heard
 }
 
+/// Start ending a tree owned by an async child guard. The caller still
+/// owns and reaps the child. Never call this after collecting its status.
+pub fn start_ending_tree(pid: u32) {
+    #[cfg(unix)]
+    if let Ok(group) = i32::try_from(pid) {
+        let _ = nix::sys::signal::killpg(
+            nix::unistd::Pid::from_raw(group),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+    }
+    #[cfg(windows)]
+    start_ending_trees(&[pid]);
+}
+
 /// End `child`, started with [`lead_own_tree`], and every process it
 /// started, then collect it. Its pid cannot have been taken by anyone else:
 /// the child is collected only at the end.
 pub fn end_tree(child: &mut Child) {
     #[cfg(unix)]
-    {
-        if let Ok(group) = i32::try_from(child.id()) {
-            let _ = nix::sys::signal::killpg(
-                nix::unistd::Pid::from_raw(group),
-                nix::sys::signal::Signal::SIGKILL,
-            );
-        }
-    }
+    start_ending_tree(child.id());
     #[cfg(windows)]
     end_tree_by_taskkill(child.id());
     let _ = child.kill();

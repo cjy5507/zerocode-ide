@@ -19,6 +19,7 @@ pub mod agent_exit;
 pub mod agent_lineage;
 pub mod agent_shims;
 pub mod agent_teams;
+pub mod agy_wire;
 pub mod antigravity_account;
 pub mod app;
 pub mod artifact;

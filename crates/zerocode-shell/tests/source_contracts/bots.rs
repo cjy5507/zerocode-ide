@@ -972,26 +972,15 @@ fn a_bots_wire_turn_takes_its_answer_where_a_failed_turn_is_told() {
     );
 }
 
-/// agy's login is asked who it is with a bearer from the Google card's own
-/// road (`google_login::usable_token_with`), which renews a spent access
-/// token, and a bot's turn renews through Google itself (review 1.1.200,
-/// round 4, item 1).
+/// The desktop must never exchange the active slot's credentials itself.
 #[test]
-fn an_agy_login_is_asked_who_it_is_with_a_token_the_google_card_renews() {
-    let shipped = AGY_ACCOUNTS
-        .split_once("#[cfg(test)]\nmod tests")
-        .map_or(AGY_ACCOUNTS, |(head, _)| head);
-    let code = strip_rust_comments(shipped);
-    assert!(
-        block_after(&code, "fn resolve_credential_identity(")
-            .contains("google_login::usable_token_with("),
-        "agy's login is asked who it is with a token nothing renews, or renewed on a road of its own"
-    );
-    assert!(
-        block_after(&code, "pub(crate) fn require_signed_in_as(")
-            .contains("&google_login::refreshed_access_token"),
-        "a bot's turn renews agy's spent token with something other than Google"
-    );
+fn an_agy_login_is_matched_locally_without_any_token_exchange() {
+    let code = strip_rust_comments(AGY_ACCOUNTS);
+    for name in ["fn read_current_with(", "fn save_current_with("] {
+        assert!(block_after(&code, name).contains("matching_saved_account("));
+    }
+    assert!(!code.contains("refreshed_access_token"));
+    assert!(!code.contains("USERINFO_URL"));
 }
 
 /// The person's theme and language reach the Bots window the moment they
@@ -2195,7 +2184,8 @@ fn bots_v3_phase1_acp_agy_stream_and_usage_contracts() {
     let wire_shipped = shipped_source(WIRE_RUNTIME);
     assert!(
         wire_shipped.contains("AgyStream,")
-            && wire_shipped.contains("(\"agy-stream\", Protocol::AgyStream)")
+            && wire_shipped.contains("(AGY_STREAM_WIRE_ROAD.protocol, Protocol::AgyStream)")
+            && zerocode_core::agy_wire::AGY_STREAM_WIRE_ROAD.protocol == "agy-stream"
             && wire_shipped.contains("fn agy_take(")
             && wire_shipped.contains("pub(crate) fn start_with_road("),
         "wire_runtime.rs must implement Protocol::AgyStream, agy_take, and start_with_road"

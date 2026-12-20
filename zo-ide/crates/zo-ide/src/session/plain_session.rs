@@ -17,6 +17,8 @@ use core_types::Session;
 use runtime::message_stream::{AgentResultStatus, RenderBlock};
 use runtime::{ConversationRuntime, HookAbortSignal, HookEvent, PermissionMode};
 
+mod antigravity;
+
 use super::agent_completion_pump::{
     register_for_surface, AgentCompletionPump,
 };
@@ -374,7 +376,7 @@ fn steered_words(text: &str) -> Option<Vec<&str>> {
 /// stood then, and a print of the last of them. The print is what lets a
 /// later replay trust the count — a rewind or a compaction changes what
 /// stands at it, and a cut that no longer matches is passed over.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ReplayCut {
     messages: usize,
     print: u64,
@@ -1589,6 +1591,16 @@ impl PlainSession {
             .await
             .inspect_err(|_| self.clear_notice_mark())
             .map_err(TurnAborted::Failed)?;
+        // This is a native agent turn, not a model call for zo's agent loop.
+        // Never send the system prompt, tool definitions, helper requests or
+        // prior transcript across this seam.
+        if let Some(cli) = self.runtime.api_client().antigravity().cloned() {
+            let result = self.run_antigravity_turn(
+                cli, input, &images, sink.tx, &hook_abort_signal, &user_cancel_requested,
+            ).await;
+            self.clear_notice_mark();
+            return result;
+        }
         let origin = self.begin_task_continuity(input, &sink.tx).await;
         self.runtime
             .set_hook_abort_signal(hook_abort_signal.clone());
@@ -1705,6 +1717,10 @@ impl PlainSession {
             if let Some(iterations) = iterations { summary.iterations = iterations; }
             if let Some(tokens) = tokens { summary.turn_output_tokens = summary.turn_output_tokens.max(tokens); }
         }
+        self.finish_answer(summary)
+    }
+
+    fn finish_answer(&mut self, summary: runtime::TurnSummary) -> Result<runtime::TurnSummary, TurnAborted> {
         let record_result = self.invocation.record(&summary).map_err(TurnAborted::Failed);
         self.persist().map_err(|error| TurnAborted::Failed(error.to_string()))?;
         record_result?;

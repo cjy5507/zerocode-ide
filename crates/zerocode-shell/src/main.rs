@@ -142,7 +142,6 @@ mod flow_console;
 mod gh;
 mod ghostty_import;
 mod glab;
-mod google_login;
 mod hang_sample;
 mod hang_watchdog;
 mod harness_settings;

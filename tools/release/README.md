@@ -82,32 +82,12 @@ The lane reads the `.pub` beside the key and the scratch's
 `plugins.updater.pubkey`, writes the key id (`updater_pubkey`) to
 `status.json`, and is red on a mismatch before signing anything.
 
-## The Google sign-in client (once, on the lane machine)
+## Antigravity
 
-The window's Google login and zo's `/login google` use one installed-app OAuth
-client. Its secret left the source (audit 40-26; v1.1.146 and v1.1.147 still shipped
-with the value inside): the window and zo
-read it at compile time from `ZEROCODE_GOOGLE_OAUTH_CLIENT_SECRET`, and only the
-lane's own builds are given it — build-app (with the zo it stages), build-zo,
-the legacy cross builds and the signed updater build. No gate is. Its one home
-is the login keychain, as a generic password (after a build that carries the value,
-the release build folders `$RELEASE_HOME/target/root-release` and `zo-release` still
-hold it as text in their dep-info `.d` and fingerprint files, because rustc writes
-the `option_env!` value on an `# env-dep:` line):
-
-    security add-generic-password -U -a "$USER" -s dev.zerocode.release.google-oauth-client-secret -T /usr/bin/security -w
-
-With `-w` last, `security` asks for the value, so it never sits on a command
-line. `-T /usr/bin/security` lets the lane (a launchd job in the gui domain)
-read it with no prompt while the login keychain is unlocked.
-
-Every run checks that the item exists before any gate, install runs and publish
-runs alike, and is red without it, naming this command. Each build reads the
-value into its own environment only, never a log, `status.json` or an argument;
-an empty item is red at the build. What a build made must carry the value's own
-bytes (`grep -c -F` on the window's executable, the zo inside the app and the
-installed zo), or that build is red and is not installed. A build from source
-without the variable has no built-in Google client and says so.
+The installed Antigravity CLI manages its own login. The release driver
+removes the retired OAuth build variable from the environment. The app,
+bundled CLI, standalone CLI and Windows executables must all be present
+and nonempty before their respective builds can ship.
 
 ## The private values that must not ship (`pii-scan.py`)
 
@@ -235,10 +215,9 @@ identity a build would sign with now, which it only looks up and never makes
 (ensure-local-identity.sh under `CI`).
 The next run of that very sha keeps the build — `build-app rc=0 0s … skipped:
 built in an earlier run of <sha8>, ended <time> in <secs>s — kept, its sha-256
-checked` — while all three are still those and the app and zo still carry the
-Google client's secret of now. App and zo are kept together or built together
-(build-app stages zo into zo's own target); the installer is kept only beside
-them, whose secret check then stands for it. Anything else builds again and
+checked` while the output digest, build environment and signing identity
+still match. The window and its bundled zo are built together. The installer
+is only reused alongside those builds. Otherwise the lane rebuilds and
 says why. The phases and their order stay: the swaps, bundle-updater and
 publish run as ever. The records go with the gates' records.
 `tests/test_lane.py BuildResume` pins the rule.
@@ -634,7 +613,7 @@ it.
   only — and checks that `ZeroCode_<version>_x64-setup.exe` carries the
   window, every `[[bin]]` helper of the shell crate that needs no feature
   (`zerocode-mirror.exe`, `zerocode-pick.exe`) and `bin/zo`. Both binaries
-  must carry the Google sign-in client, as build-app's do. The installer is
+  must be present and nonempty. The installer is
   copied to `out/<sha8>/`, and on a disk under `RECLAIM_BELOW_GB` the target
   goes right after (the lane log names its folder and size first). A red build
   leaves the release macOS-only — the step stays red, the green run carries

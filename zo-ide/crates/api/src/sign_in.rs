@@ -43,12 +43,11 @@ pub const CHATGPT: SignInRoad = SignInRoad {
     road: "the window's Settings › Codex accounts, or `codex login` in a terminal",
 };
 
-/// Gemini: a saved Code Assist login cannot be made in this build, so the
-/// way back is Google's own credentials (`google_auth`) or a key.
+/// The selected native login and independent public Gemini API credentials.
 pub const GEMINI: SignInRoad = SignInRoad {
     provider: "Google",
     account: "Gemini",
-    road: "`gcloud auth application-default login` in a terminal, or GOOGLE_API_KEY in zo's environment",
+    road: "ZeroCode Settings › Antigravity accounts or `agy login`; for the Gemini API use GOOGLE_API_KEY or `gcloud auth application-default login`",
 };
 
 /// Grok: zo reads the session the Grok CLI keeps (`cli_sessions`).

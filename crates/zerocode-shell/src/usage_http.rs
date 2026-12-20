@@ -223,28 +223,6 @@ pub(crate) fn get_json(
     send(request, now_ms)
 }
 
-/// POST a form-encoded body, answering JSON.
-///
-/// The third shape this area needs and the only one that is not a bearer
-/// asking a product API: OAuth token endpoints speak
-/// `application/x-www-form-urlencoded`, so a refresh comes through here.
-///
-/// It follows no redirect. The form carries a refresh token or a sign-in
-/// code and the client's secret, and a 307 or a 308 would send it on, whole,
-/// to wherever the answer points: here a redirect is a failure like any
-/// answer that is not a success (review 1.1.200, round 5, item 2).
-pub(crate) fn post_form(
-    url: &str,
-    form: String,
-    now_ms: i64,
-) -> Result<serde_json::Value, Failure> {
-    let request = client(reqwest::redirect::Policy::none())?
-        .post(url)
-        .header("Content-Type", "application/x-www-form-urlencoded")
-        .body(form);
-    send(request, now_ms)
-}
-
 /// RFC 9110's IMF-fixdate — `Sun, 06 Nov 1994 08:49:37 GMT` — in Unix ms.
 ///
 /// The one form `Retry-After` may take besides a count of seconds. Only the
@@ -349,47 +327,5 @@ mod tests {
         // None of these can name a time to come back at — only a server can.
         assert!(Failure::no_credentials().retry_at_ms.is_none());
         assert!(Failure::transport("boom").retry_at_ms.is_none());
-    }
-
-    /// A token exchange carries a refresh token or a sign-in code, and the
-    /// client's secret, in its form. Answered with a 307 or a 308 — the two
-    /// redirects that send a body on as it was — it fails where it stands,
-    /// and nothing reaches the address the answer names (review 1.1.200,
-    /// round 5, item 2).
-    #[test]
-    fn a_token_exchange_follows_no_redirect() {
-        use crate::systemone::tests::Endpoint;
-
-        for status in ["307 Temporary Redirect", "308 Permanent Redirect"] {
-            let elsewhere = Endpoint::serving(
-                "HTTP/1.1 200 OK",
-                r#"{"access_token":"fake-access-elsewhere"}"#.to_string(),
-                0,
-            );
-            // The endpoint writes the status line it is given as it is: the
-            // redirect's `Location` rides on it.
-            let redirect: &'static str = Box::leak(
-                format!("HTTP/1.1 {status}\r\nLocation: {}/token", elsewhere.base())
-                    .into_boxed_str(),
-            );
-            let token = Endpoint::serving(redirect, String::new(), 0);
-            let exchanged = post_form(
-                &format!("{}/token", token.base()),
-                "grant_type=refresh_token&refresh_token=fake-refresh&client_secret=fake-secret"
-                    .to_string(),
-                0,
-            );
-            assert_eq!(
-                elsewhere.asked(),
-                Vec::<String>::new(),
-                "{status}: the token exchange sent its form on to the address the answer named"
-            );
-            let failure = exchanged.expect_err("a redirected token exchange came back a success");
-            assert_eq!(
-                failure.message,
-                format!("HTTP {}", &status[..3]),
-                "{status}"
-            );
-        }
     }
 }

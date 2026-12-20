@@ -23,12 +23,10 @@ use crate::antigravity_accounts::{self, AgyCredentialPresence};
 use crate::usage::{NamedWindow, ProviderUsage, UsageWindow};
 use crate::{person_home, shell_path};
 
-const AGY_BINARY: &str = "agy";
 const VERSION_TIMEOUT: Duration = Duration::from_secs(5);
 const USAGE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_OUTPUT_BYTES: usize = 512 * 1024;
 const SIGN_IN_HOLD_MS: i64 = 365 * 86_400_000;
-const PROBE_AUTO_UPDATE_ENV: (&str, &str) = ("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
 
 /// Latched per process when an `agy` build turns `/usage` into a billed model turn.
 static UNSUPPORTED_RUNTIME: AtomicBool = AtomicBool::new(false);
@@ -53,38 +51,10 @@ pub(crate) trait AgyUsageWire {
 
 struct LiveAgyWire;
 
-fn augmented_path_string() -> Option<String> {
-    let _ = shell_path::hydrate(false);
-    let mut entries: Vec<PathBuf> = shell_path::launch_path()
-        .map(|os| std::env::split_paths(&os).collect())
-        .unwrap_or_default();
-    if let Some(home) = person_home::person_home() {
-        let local_bin = home.join(".local").join("bin");
-        if !entries.contains(&local_bin) {
-            entries.push(local_bin);
-        }
-    }
-    std::env::join_paths(entries)
-        .ok()
-        .and_then(|joined| joined.into_string().ok())
-}
-
 fn resolve_agy_on_path() -> Option<PathBuf> {
-    let path_str = augmented_path_string()?;
-    #[cfg(windows)]
-    let candidates = ["agy.exe", "agy.cmd", "agy"];
-    #[cfg(not(windows))]
-    let candidates = ["agy"];
-
-    for dir in std::env::split_paths(&path_str) {
-        for name in candidates {
-            let candidate = dir.join(name);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    None
+    let _ = shell_path::hydrate(false);
+    let path = shell_path::launch_path().or_else(|| std::env::var_os("PATH"));
+    zerocode_core::agy_wire::resolve_binary(path.as_deref(), person_home::person_home().as_deref())
 }
 
 fn binary_fingerprint(binary: &Path) -> Option<(String, u64, u128)> {
@@ -116,10 +86,10 @@ fn read_bounded<R: std::io::Read>(mut reader: R) -> String {
 fn exec_agy(binary: &Path, args: &[&str], timeout: Duration) -> Result<AgyExecResult, String> {
     use std::process::Stdio;
 
-    let path_env = augmented_path_string();
+    let path_env = shell_path::launch_path();
     let mut cmd = crate::proc::quiet_command_on_path(binary, path_env.as_deref());
+    zerocode_core::agy_wire::use_native_login(&mut cmd);
     cmd.args(args)
-        .env(PROBE_AUTO_UPDATE_ENV.0, PROBE_AUTO_UPDATE_ENV.1)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -167,8 +137,10 @@ impl AgyUsageWire for LiveAgyWire {
     }
 
     fn resolve_binary(&self) -> Option<PathBuf> {
-        resolve_agy_on_path()
-            .or_else(|| crate::usage_runtime::agent_program(AGY_BINARY).map(PathBuf::from))
+        resolve_agy_on_path().or_else(|| {
+            crate::usage_runtime::agent_program(zerocode_core::AgentKind::Antigravity.command())
+                .map(PathBuf::from)
+        })
     }
 
     fn probe_version(&self, binary: &Path) -> Result<Option<String>, String> {

@@ -73,7 +73,7 @@ pub(crate) mod artifact_file {
     pub(crate) const CODEX_USAGE: &str = "codex-usage.json";
     pub(crate) const CODEX_ACCOUNT_USAGE: &str = "codex-account-usage.json";
     pub(crate) const CODEX_ACCOUNT_PICK: &str = "codex-account-pick.json";
-    pub(crate) const ANTIGRAVITY_USAGE: &str = "antigravity-usage.json";
+    pub(crate) const ANTIGRAVITY_USAGE: &str = zerocode_core::antigravity_account::USAGE_FILE;
     pub(crate) const ANTIGRAVITY_ACCOUNT_USAGE: &str = "antigravity-account-usage.json";
     pub(crate) const ANTIGRAVITY_ACCOUNT_PICK: &str = "antigravity-account-pick.json";
     /// Kimi 게이지의 스냅샷 — 프로바이더마다 자기 파일이다(한 파일을 나눠

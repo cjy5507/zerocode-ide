@@ -201,86 +201,39 @@ async fn probe_codex() -> Option<MeasuredQuota> {
     })
 }
 
-/// Gemini Code Assist's quota endpoint, which the Antigravity sign-in bills
-/// against.
-///
-/// Unlike the other two this reports headroom directly, per model bucket, as a
-/// fraction. The worst bucket is the provider's standing: a model that is out
-/// is out regardless of how much room its siblings have.
+/// The window already asks the native CLI when the person enables its
+/// gauge. Consume only that fresh snapshot, bound to the current selection.
+/// A background refresh must never start an agent, sign in or replay tokens.
 async fn probe_google() -> Option<MeasuredQuota> {
-    // `load_fresh_oauth` may refresh against the network, so it is blocking.
-    let tokens = tokio::task::spawn_blocking(
-        crate::providers::gemini_code_assist::load_fresh_oauth,
-    )
-    .await
-    .ok()
-    .flatten()?;
-    let response = crate::providers::shared_http_client()
-        .post(crate::providers::gemini_code_assist::method_url("retrieveUserQuota"))
-        .bearer_auth(&tokens.access_token)
-        .json(&serde_json::json!({}))
-        .timeout(PROBE_TIMEOUT)
-        .send()
-        .await
-        .ok()?;
-    if !response.status().is_success() {
+    tokio::task::spawn_blocking(|| {
+        let account = crate::managed_account::antigravity_account()?;
+        let data = crate::managed_account::zerocode_app_data_roots()
+            .into_iter()
+            .find_map(|root| std::fs::read(root.join(zerocode_core::antigravity_account::USAGE_FILE)).ok())?;
+        let snapshot = serde_json::from_slice(&data).ok()?;
+        let windows = native_windows(&snapshot, &account.id, crate::quota::now_unix_secs())?;
+        Some(MeasuredQuota { windows, account: Some(account.label()) })
+    }).await.ok()?
+}
+
+fn native_windows(snapshot: &serde_json::Value, selected: &str, now: u64) -> Option<Vec<QuotaWindow>> {
+    let seconds = |value: &serde_json::Value| value.as_u64().map(|ms| ms / 1000);
+    let updated = seconds(&snapshot["updated_at"])?;
+    if snapshot["status"] != "ok" || snapshot["account"] != selected
+        || now.checked_sub(updated)? > crate::quota::QUOTA_SNAPSHOT_FRESH.as_secs()
+    {
         return None;
     }
-    let quota: GoogleQuota = response.json().await.ok()?;
-    let windows = quota.windows();
-    if windows.is_empty() {
-        return None;
-    }
-    Some(MeasuredQuota {
-        windows,
-        account: None,
-    })
-}
-
-/// Gemini's quota payload: either a bare array of buckets or one wrapped in
-/// `buckets`, which is why both shapes are accepted.
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum GoogleQuota {
-    Wrapped { buckets: Vec<GoogleBucket> },
-    Bare(Vec<GoogleBucket>),
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct GoogleBucket {
-    /// Headroom as a fraction of the allowance, already the direction we want.
-    remaining_fraction: f64,
-    reset_time: Option<String>,
-}
-
-impl GoogleQuota {
-    fn windows(&self) -> Vec<QuotaWindow> {
-        let (Self::Wrapped { buckets } | Self::Bare(buckets)) = self;
-        // The tightest bucket is the account's real standing; listing every
-        // model would bury it and none of them are separately actionable here.
-        let Some(worst) = buckets
-            .iter()
-            .filter(|bucket| bucket.remaining_fraction.is_finite())
-            .min_by(|left, right| {
-                left.remaining_fraction
-                    .partial_cmp(&right.remaining_fraction)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
-        else {
-            return Vec::new();
-        };
-        vec![QuotaWindow {
-            label: "quota".to_string(),
-            remaining_percent: remaining_from_utilization(
-                100.0 - worst.remaining_fraction.clamp(0.0, 1.0) * 100.0,
-            ),
-            resets_at_unix: unix_from_rfc3339(worst.reset_time.as_deref()),
-            // The worst bucket already stands for the account; naming its model
-            // would promise a per-model list this fold deliberately collapsed.
+    let windows: Vec<_> = snapshot["buckets"].as_array()?.iter().filter_map(|bucket| {
+        let used = u8::try_from(bucket["used_percent"].as_u64()?).ok()?;
+        Some(QuotaWindow {
+            label: bucket["name"].as_str()?.to_owned(),
+            remaining_percent: 100_u8.checked_sub(used)?,
+            resets_at_unix: seconds(&bucket["resets_at"]),
             model: None,
-        }]
-    }
+        })
+    }).collect();
+    (!windows.is_empty()).then_some(windows)
 }
 
 /// Anthropic's usage payload. Only the fields we render are named; the response
@@ -846,5 +799,23 @@ mod tests {
         assert_eq!(remaining_from_utilization(140.0), 0);
         assert_eq!(remaining_from_utilization(-20.0), 100);
         assert_eq!(remaining_from_utilization(f64::NAN), 0);
+    }
+}
+
+#[cfg(test)]
+mod native_quota_tests {
+    use super::*;
+
+    #[test]
+    fn usage_must_be_fresh_and_match_the_selected_profile() {
+        let snapshot = serde_json::json!({
+            "status":"ok", "account":"active", "updated_at": 100_000,
+            "buckets":[{"name":"weekly","used_percent":27,"resets_at":980_000}]
+        });
+        let windows = native_windows(&snapshot, "active", 101).unwrap();
+        assert_eq!(windows[0].remaining_percent,73);
+        assert_eq!(windows[0].resets_at_unix,Some(980));
+        assert!(native_windows(&snapshot, "another",101).is_none());
+        assert!(native_windows(&snapshot, "active",101+crate::quota::QUOTA_SNAPSHOT_FRESH.as_secs()).is_none());
     }
 }

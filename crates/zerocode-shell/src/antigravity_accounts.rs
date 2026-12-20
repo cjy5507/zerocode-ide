@@ -21,7 +21,7 @@ use zerocode_core::antigravity_account::encode_keychain_value;
 use zerocode_core::antigravity_account::{
     AntigravityAccount, AntigravityAccountStore, KeychainRevision, ParsedAntigravityCredential,
     VerifiedAntigravityLogin, decode_keychain_value, duplicate_of, extract_agy_login_answer,
-    extract_agy_login_url, parse_native_credential, read_google_identity_claims,
+    extract_agy_login_url, parse_native_credential,
 };
 #[cfg(all(target_os = "macos", not(test)))]
 use zerocode_core::antigravity_account::{MAX_CREDENTIAL_BYTES, parse_macos_keychain_attributes};
@@ -30,15 +30,14 @@ use zerocode_core::provider_profile::{ProfileIsolation, ProfileSummary};
 use zeroize::Zeroizing;
 
 use crate::credential_store::VerifiedSecretStore;
-use crate::{durable_file, google_login, hooks, shell_path, usage_http};
+use crate::{durable_file, hooks, shell_path};
 
-pub(crate) const ACCOUNT_STORE_FILE: &str = "antigravity-accounts.json";
+pub(crate) use zerocode_core::antigravity_account::ACCOUNT_STORE_FILE;
 const VAULT_SERVICE: &str = "dev.zerocode.antigravity-accounts";
 #[cfg(not(test))]
 const NATIVE_SERVICE: &str = "gemini";
 #[cfg(not(test))]
 const NATIVE_ACCOUNT: &str = "antigravity";
-const USERINFO_URL: &str = "https://openidconnect.googleapis.com/v1/userinfo";
 
 const LOCK_TRIES: u32 = 50;
 const LOCK_WAIT: Duration = Duration::from_millis(50);
@@ -761,73 +760,67 @@ fn new_account_id() -> String {
     format!("agy-{suffix}")
 }
 
-fn matching_saved_account(
-    accounts: &[AntigravityAccount],
+/// Match a native login without ever spending or renewing its tokens. An
+/// identity embedded by the CLI can survive a fresh sign-in. For an opaque
+/// login only a matching local vault entry proves which profile holds it.
+fn matching_saved_account<'a>(
+    store: &'a AntigravityAccountStore,
     parsed: &ParsedAntigravityCredential,
-) -> Option<String> {
-    duplicate_of(accounts, parsed.subject.as_deref(), parsed.email.as_deref())
-        .map(|account| account.id.clone())
-}
-
-fn fetch_userinfo_email(
-    access_token: &str,
-    now_ms: i64,
-) -> Result<(Option<String>, Option<String>), String> {
-    let bearer = format!("Bearer {access_token}");
-    let body = usage_http::get_json(USERINFO_URL, &[("Authorization", &bearer)], now_ms)
-        .map_err(|failure| format!("Google 사용자 정보를 읽지 못했습니다 ({})", failure.message))?;
-    let Some(claims) = read_google_identity_claims(&body) else {
-        return Ok((None, None));
-    };
-    Ok((Some(claims.subject), claims.email))
-}
-
-#[derive(Debug, Clone)]
-struct ResolvedIdentity {
-    subject: Option<String>,
-    email: Option<String>,
-    parsed: ParsedAntigravityCredential,
-}
-
-type UserinfoLookup = dyn Fn(&str, i64) -> Result<(Option<String>, Option<String>), String>;
-
-fn resolve_credential_identity(
-    raw_secret: &str,
-    now_ms: i64,
-    lookup_userinfo: &UserinfoLookup,
-    refresh: &google_login::Refresher,
-) -> Result<ResolvedIdentity, String> {
-    let parsed = parse_native_credential(raw_secret).map_err(str::to_string)?;
-    let mut subject = parsed.subject.clone();
-    let mut email = parsed.email.clone();
-    // A login with no ID token says who it is only to Google, which refuses a
-    // spent access token: ask with one renewed on the Google card's road
-    // (review 1.1.200, round 4, item 2). The renewed token is not kept.
-    if email.is_none()
-        && let Some(bearer) = google_login::usable_token_with(
-            &google_login::Credentials {
-                access_token: parsed.access_token.clone(),
-                refresh_token: parsed.refresh_token.clone(),
-                expires_at: parsed
-                    .expires_at_ms
-                    .and_then(|ms| u64::try_from(ms / 1_000).ok()),
-                scopes: Vec::new(),
-            },
-            now_ms,
-            refresh,
-        )
-        && let Ok((remote_sub, remote_email)) = lookup_userinfo(&bearer, now_ms)
-    {
-        if subject.is_none() {
-            subject = remote_sub;
-        }
-        email = remote_email;
+    vault: &VerifiedSecretStore,
+) -> Option<&'a AntigravityAccount> {
+    if let Some(account) = duplicate_of(
+        &store.accounts,
+        parsed.subject.as_deref(),
+        parsed.email.as_deref(),
+    ) {
+        return Some(account);
     }
-    Ok(ResolvedIdentity {
-        subject,
-        email,
-        parsed,
+    store.accounts.iter().find(|account| {
+        if parsed.subject.is_some()
+            && account.subject.is_some()
+            && parsed.subject != account.subject
+        {
+            return false;
+        }
+        let Ok(secret) = vault.read(&account.id) else {
+            return false;
+        };
+        let Ok(held) = parse_native_credential(&secret) else {
+            return false;
+        };
+        match (&parsed.refresh_token, &held.refresh_token) {
+            (Some(a), Some(b)) => a == b,
+            (None, None) => parsed.access_token == held.access_token,
+            _ => false,
+        }
     })
+}
+
+/// The same local proof is recorded after a read, a save and a slot swap.
+fn verified_login(
+    revision: Option<&KeychainRevision>,
+    parsed: &ParsedAntigravityCredential,
+    account: Option<&AntigravityAccount>,
+) -> VerifiedAntigravityLogin {
+    VerifiedAntigravityLogin {
+        fingerprint: revision
+            .filter(|rev| rev.settled)
+            .map(|rev| rev.fingerprint.clone())
+            .unwrap_or_default(),
+        created_at: revision.and_then(|rev| rev.created_at.clone()),
+        email: parsed
+            .email
+            .clone()
+            .or_else(|| account.and_then(|row| row.email.clone())),
+        subject: parsed
+            .subject
+            .clone()
+            .or_else(|| account.and_then(|row| row.subject.clone())),
+        auth_method: parsed.auth_method.clone(),
+        account_id: account.map(|row| row.id.clone()),
+        expires_at_ms: parsed.expires_at_ms,
+        cannot_refresh: parsed.refresh_token.is_none(),
+    }
 }
 
 fn verified_login_matches(
@@ -838,11 +831,7 @@ fn verified_login_matches(
 }
 
 pub(crate) fn active_account(store: &AntigravityAccountStore) -> Option<&AntigravityAccount> {
-    store
-        .selection
-        .selected_account_id
-        .as_deref()
-        .and_then(|id| store.accounts.iter().find(|account| account.id == id))
+    store.active()
 }
 
 /// Refuse a turn that would run as an account other than `bound` — a bot
@@ -853,25 +842,14 @@ pub(crate) fn active_account(store: &AntigravityAccountStore) -> Option<&Antigra
 /// nobody can tell is nobody known, and refuses too: a guess would run
 /// someone else's account.
 pub(crate) fn require_signed_in_as(config_root: &Path, bound: &str) -> Result<(), String> {
-    require_signed_in_as_with(
-        config_root,
-        &OsNativeSlot,
-        bound,
-        crate::usage_runtime::epoch_ms_now(),
-        &fetch_userinfo_email,
-        &google_login::refreshed_access_token,
-    )
+    require_signed_in_as_with(config_root, &OsNativeSlot, bound, &default_vault())
 }
 
-/// [`require_signed_in_as`] with the native slot and the identity lookup
-/// handed in, so a test never reaches the machine's own or the network.
 pub(crate) fn require_signed_in_as_with(
     config_root: &Path,
     slot: &dyn NativeSlot,
     bound: &str,
-    now_ms: i64,
-    lookup_userinfo: &UserinfoLookup,
-    refresh: &google_login::Refresher,
+    vault: &VerifiedSecretStore,
 ) -> Result<(), String> {
     let store = read_store(config_root);
     let selected = active_account(&store).map(|account| account.id.as_str());
@@ -881,7 +859,7 @@ pub(crate) fn require_signed_in_as_with(
             selected.map_or("없음".to_string(), |id| format!("`{id}`"))
         )
     } else {
-        match live_login(config_root, &store, slot, now_ms, lookup_userinfo, refresh) {
+        match live_login(config_root, &store, slot, vault) {
             Ok(current) if current.account_id.as_deref() == Some(bound) => return Ok(()),
             Err(error) => format!("agy 로그인을 읽지 못했습니다 ({error})."),
             Ok(current) if !current.signed_in => "agy는 로그아웃 상태입니다.".to_string(),
@@ -909,13 +887,11 @@ fn live_login(
     config_root: &Path,
     store: &AntigravityAccountStore,
     slot: &dyn NativeSlot,
-    now_ms: i64,
-    lookup_userinfo: &UserinfoLookup,
-    refresh: &google_login::Refresher,
+    vault: &VerifiedSecretStore,
 ) -> Result<CurrentAgyLogin, String> {
     match slot.revision()? {
         Some(revision) => Ok(keychain_login(store, &revision)),
-        None => read_current_with(config_root, slot, now_ms, lookup_userinfo, refresh),
+        None => read_current_with(config_root, slot, vault),
     }
 }
 
@@ -1031,9 +1007,7 @@ fn current_login_view(store: &AntigravityAccountStore, slot: &dyn NativeSlot) ->
 pub(crate) fn read_current_with(
     config_root: &Path,
     slot: &dyn NativeSlot,
-    now_ms: i64,
-    lookup_userinfo: &UserinfoLookup,
-    refresh: &google_login::Refresher,
+    vault: &VerifiedSecretStore,
 ) -> Result<CurrentAgyLogin, String> {
     let revision = slot.revision().ok().flatten();
     let Some(secret) = slot.read_secret()? else {
@@ -1049,37 +1023,19 @@ pub(crate) fn read_current_with(
             saved: false,
         });
     };
-    let resolved = resolve_credential_identity(&secret, now_ms, lookup_userinfo, refresh)?;
+    let parsed = parse_native_credential(&secret).map_err(str::to_string)?;
     update_store(config_root, |store| {
-        let matched_id = duplicate_of(
-            &store.accounts,
-            resolved.subject.as_deref(),
-            resolved.email.as_deref(),
-        )
-        .map(|account| account.id.clone());
-        let saved = matched_id.is_some();
-        let fingerprint = revision
-            .as_ref()
-            .filter(|rev| rev.settled)
-            .map(|rev| rev.fingerprint.clone())
-            .unwrap_or_default();
-        store.verified_login = Some(VerifiedAntigravityLogin {
-            fingerprint,
-            created_at: revision.as_ref().and_then(|rev| rev.created_at.clone()),
-            email: resolved.email.clone(),
-            subject: resolved.subject.clone(),
-            auth_method: resolved.parsed.auth_method.clone(),
-            account_id: matched_id.clone(),
-            expires_at_ms: resolved.parsed.expires_at_ms,
-            cannot_refresh: resolved.parsed.refresh_token.is_none(),
-        });
-        Ok(CurrentAgyLogin {
+        let matched = matching_saved_account(store, &parsed, vault);
+        let verified = verified_login(revision.as_ref(), &parsed, matched);
+        let current = CurrentAgyLogin {
             signed_in: true,
             unread: false,
-            email: resolved.email,
-            account_id: matched_id,
-            saved,
-        })
+            email: verified.email.clone(),
+            account_id: verified.account_id.clone(),
+            saved: matched.is_some(),
+        };
+        store.verified_login = Some(verified);
+        Ok(current)
     })
 }
 
@@ -1089,32 +1045,17 @@ pub(crate) fn save_current_with(
     slot: &dyn NativeSlot,
     vault: &VerifiedSecretStore,
     now_ms: i64,
-    lookup_userinfo: &UserinfoLookup,
-    refresh: &google_login::Refresher,
 ) -> Result<AntigravityAccount, String> {
     let revision = slot.revision().ok().flatten();
     let secret = slot
         .read_secret()?
         .ok_or_else(|| "현재 로그인된 agy 계정이 없습니다. 먼저 agy로 로그인하세요.".to_string())?;
-    let resolved = resolve_credential_identity(&secret, now_ms, lookup_userinfo, refresh)?;
-
+    let parsed = parse_native_credential(&secret).map_err(str::to_string)?;
     update_store(config_root, |store| {
-        let existing_id = duplicate_of(
-            &store.accounts,
-            resolved.subject.as_deref(),
-            resolved.email.as_deref(),
-        )
-        .or_else(|| {
-            let candidate_id = matching_saved_account(&store.accounts, &resolved.parsed);
-            candidate_id.and_then(|id| store.accounts.iter().find(|a| a.id == id))
-        })
-        .map(|account| account.id.clone());
-        let account_id = existing_id.unwrap_or_else(new_account_id);
+        let account_id = matching_saved_account(store, &parsed, vault)
+            .map_or_else(new_account_id, |account| account.id.clone());
         vault
-            .write(
-                &account_id,
-                Zeroizing::new(resolved.parsed.contents.clone()),
-            )
+            .write(&account_id, Zeroizing::new(parsed.contents.clone()))
             .map_err(|error| {
                 format!("보안 저장소에 Antigravity 계정을 저장하지 못했습니다 ({error:?}).")
             })?;
@@ -1124,21 +1065,21 @@ pub(crate) fn save_current_with(
             .iter_mut()
             .find(|account| account.id == account_id)
         {
-            if resolved.email.is_some() {
-                account.email = resolved.email.clone();
+            if parsed.email.is_some() {
+                account.email = parsed.email.clone();
             }
-            if resolved.subject.is_some() {
-                account.subject = resolved.subject.clone();
+            if parsed.subject.is_some() {
+                account.subject = parsed.subject.clone();
             }
-            account.auth_method = resolved.parsed.auth_method.clone();
+            account.auth_method = parsed.auth_method.clone();
             account.updated_at = now_ms;
             account.clone()
         } else {
             let created = AntigravityAccount {
                 id: account_id.clone(),
-                email: resolved.email.clone(),
-                subject: resolved.subject.clone(),
-                auth_method: resolved.parsed.auth_method.clone(),
+                email: parsed.email.clone(),
+                subject: parsed.subject.clone(),
+                auth_method: parsed.auth_method.clone(),
                 created_at: now_ms,
                 updated_at: now_ms,
             };
@@ -1146,22 +1087,12 @@ pub(crate) fn save_current_with(
             created
         };
 
-        store.selection.selected_account_id = Some(account_id.clone());
-        let fingerprint = revision
-            .as_ref()
-            .filter(|rev| rev.settled)
-            .map(|rev| rev.fingerprint.clone())
-            .unwrap_or_default();
-        store.verified_login = Some(VerifiedAntigravityLogin {
-            fingerprint,
-            created_at: revision.as_ref().and_then(|rev| rev.created_at.clone()),
-            email: saved_account.email.clone(),
-            subject: saved_account.subject.clone(),
-            auth_method: saved_account.auth_method.clone(),
-            account_id: Some(account_id),
-            expires_at_ms: resolved.parsed.expires_at_ms,
-            cannot_refresh: resolved.parsed.refresh_token.is_none(),
-        });
+        store.selection.selected_account_id = Some(account_id);
+        store.verified_login = Some(verified_login(
+            revision.as_ref(),
+            &parsed,
+            Some(&saved_account),
+        ));
         Ok(saved_account)
     })
 }
@@ -1207,21 +1138,7 @@ pub(crate) fn select_account_with(
     let revision = settled_revision(slot);
     update_store(config_root, |store| {
         store.selection.selected_account_id = Some(id.to_string());
-        let fingerprint = revision
-            .as_ref()
-            .filter(|rev| rev.settled)
-            .map(|rev| rev.fingerprint.clone())
-            .unwrap_or_default();
-        store.verified_login = Some(VerifiedAntigravityLogin {
-            fingerprint,
-            created_at: revision.as_ref().and_then(|rev| rev.created_at.clone()),
-            email: account.email.clone(),
-            subject: account.subject.clone(),
-            auth_method: account.auth_method.clone(),
-            account_id: Some(id.to_string()),
-            expires_at_ms: parsed.expires_at_ms,
-            cannot_refresh: parsed.refresh_token.is_none(),
-        });
+        store.verified_login = Some(verified_login(revision.as_ref(), &parsed, Some(&account)));
         Ok(())
     })?;
     Ok(account)
@@ -1274,15 +1191,7 @@ pub(crate) fn report(
 }
 
 pub(crate) fn save_current(config_root: &Path, now_ms: i64) -> Result<AntigravityAccount, String> {
-    let vault = default_vault();
-    save_current_with(
-        config_root,
-        &OsNativeSlot,
-        &vault,
-        now_ms,
-        &fetch_userinfo_email,
-        &google_login::refreshed_access_token,
-    )
+    save_current_with(config_root, &OsNativeSlot, &default_vault(), now_ms)
 }
 
 pub(crate) fn select_account(config_root: &Path, id: &str) -> Result<AntigravityAccount, String> {
@@ -1682,10 +1591,17 @@ mod tests {
         }
     }
 
-    /// A Google that renews no token — as a build without the client, which
-    /// sends nothing.
-    fn no_renewal(_: &str, _: i64) -> Result<String, google_login::Unrenewed> {
-        Err(google_login::Unrenewed::NoClient)
+    fn labelled_login(access: &str, refresh: &str, subject: &str) -> String {
+        use base64::Engine as _;
+        let claims = serde_json::json!({
+            "iss":"accounts.google.com","sub":subject, "email_verified":true,
+            "email":format!("{subject}@example.com")
+        });
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims.to_string());
+        let mut login: serde_json::Value =
+            serde_json::from_str(&credential_json(access, refresh)).unwrap();
+        login["id_token"] = serde_json::json!(format!("header.{payload}.fixture"));
+        login.to_string()
     }
 
     fn credential_json(access: &str, refresh: &str) -> String {
@@ -1705,17 +1621,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mem = Arc::new(MemorySecretStore::default());
         let vault = vault_with_store(mem);
-        let slot = FakeNativeSlot::new(Some(&credential_json("tok-a", "ref-a")));
+        let slot = FakeNativeSlot::new(Some(&labelled_login("tok-a", "ref-a", "a")));
 
-        let lookup_a = |_: &str, _: i64| Ok((Some("sub-a".into()), Some("a@example.com".into())));
-        let a = save_current_with(dir.path(), &slot, &vault, 1000, &lookup_a, &no_renewal).unwrap();
+        let a = save_current_with(dir.path(), &slot, &vault, 1000).unwrap();
         assert_eq!(a.email.as_deref(), Some("a@example.com"));
 
         // Switch native slot to a second login B and save it too.
         slot.write_secret(&credential_json("tok-bbbb", "ref-b"))
             .unwrap();
-        let lookup_b = |_: &str, _: i64| Ok((Some("sub-b".into()), Some("b@example.com".into())));
-        let b = save_current_with(dir.path(), &slot, &vault, 2000, &lookup_b, &no_renewal).unwrap();
+        let b = save_current_with(dir.path(), &slot, &vault, 2000).unwrap();
         assert_ne!(a.id, b.id);
 
         // Select A back -> native slot receives A's payload.
@@ -1738,8 +1652,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let vault = vault_with_store(Arc::new(MemorySecretStore::default()));
         let slot = FakeNativeSlot::lagging(Some(&credential_json("tok-a", "ref-a")));
-        let lookup = |_: &str, _: i64| Ok((Some("sub-a".into()), Some("a@example.com".into())));
-        let a = save_current_with(dir.path(), &slot, &vault, 1000, &lookup, &no_renewal).unwrap();
+        let a = save_current_with(dir.path(), &slot, &vault, 1000).unwrap();
 
         select_account_with(dir.path(), &slot, &vault, &a.id).unwrap();
 
@@ -1753,16 +1666,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mem = Arc::new(MemorySecretStore::default());
         let vault = vault_with_store(mem);
-        let slot = FakeNativeSlot::new(Some(&credential_json("tok-1", "ref-1")));
-        let lookup =
-            |_: &str, _: i64| Ok((Some("sub-same".into()), Some("same@example.com".into())));
+        let slot = FakeNativeSlot::new(Some(&labelled_login("tok-1", "ref-1", "same")));
 
-        let first =
-            save_current_with(dir.path(), &slot, &vault, 1000, &lookup, &no_renewal).unwrap();
-        slot.write_secret(&credential_json("tok-2", "ref-2"))
+        let first = save_current_with(dir.path(), &slot, &vault, 1000).unwrap();
+        slot.write_secret(&labelled_login("tok-2", "ref-2", "same"))
             .unwrap();
-        let second =
-            save_current_with(dir.path(), &slot, &vault, 2000, &lookup, &no_renewal).unwrap();
+        let second = save_current_with(dir.path(), &slot, &vault, 2000).unwrap();
 
         assert_eq!(first.id, second.id);
         assert_eq!(read_store(dir.path()).accounts.len(), 1);
@@ -1794,14 +1703,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let vault = vault_with_store(Arc::new(MemorySecretStore::default()));
         let slot = FakeNativeSlot::new(Some(&credential_json("tok-a", "ref-a")));
-        let lookup_a = |_: &str, _: i64| Ok((Some("sub-a".into()), Some("a@example.com".into())));
-        let a = save_current_with(dir.path(), &slot, &vault, 1000, &lookup_a, &no_renewal).unwrap();
+        let a = save_current_with(dir.path(), &slot, &vault, 1000).unwrap();
         slot.write_secret(&credential_json("tok-bbbb", "ref-b"))
             .unwrap();
-        let lookup_b = |_: &str, _: i64| Ok((Some("sub-b".into()), Some("b@example.com".into())));
-        let b = save_current_with(dir.path(), &slot, &vault, 2000, &lookup_b, &no_renewal).unwrap();
+        let b = save_current_with(dir.path(), &slot, &vault, 2000).unwrap();
         select_account_with(dir.path(), &slot, &vault, &a.id).unwrap();
-        require_signed_in_as_with(dir.path(), &slot, &a.id, 2500, &lookup_a, &no_renewal)
+        require_signed_in_as_with(dir.path(), &slot, &a.id, &vault)
             .expect("A is selected and agy is signed in as A");
 
         // `agy` signed in as B outside ZeroCode; A stays selected.
@@ -1810,20 +1717,18 @@ mod tests {
         // The keychain item changed since ZeroCode last read it: whose it is
         // cannot be told without a keychain prompt, so the turn waits.
         assert!(
-            require_signed_in_as_with(dir.path(), &slot, &a.id, 2800, &lookup_b, &no_renewal)
-                .is_err(),
+            require_signed_in_as_with(dir.path(), &slot, &a.id, &vault).is_err(),
             "a turn bound to A ran on a login nobody has read since it changed"
         );
         // Read in Settings, the login is B's.
-        read_current_with(dir.path(), &slot, 3000, &lookup_b, &no_renewal).unwrap();
+        read_current_with(dir.path(), &slot, &vault).unwrap();
         assert_eq!(
             active_account(&read_store(dir.path())).map(|account| account.id.clone()),
             Some(a.id.clone()),
             "reading the current login changed the selection"
         );
-        let refused =
-            require_signed_in_as_with(dir.path(), &slot, &a.id, 3500, &lookup_b, &no_renewal)
-                .expect_err("a turn bound to A ran while agy is signed in as B");
+        let refused = require_signed_in_as_with(dir.path(), &slot, &a.id, &vault)
+            .expect_err("a turn bound to A ran while agy is signed in as B");
         assert!(
             refused.contains(&b.id),
             "the refusal does not say whose login agy holds: {refused}"
@@ -1832,8 +1737,7 @@ mod tests {
         // Signed out of agy altogether.
         let signed_out = FakeNativeSlot::new(None);
         assert!(
-            require_signed_in_as_with(dir.path(), &signed_out, &a.id, 4000, &lookup_a, &no_renewal)
-                .is_err(),
+            require_signed_in_as_with(dir.path(), &signed_out, &a.id, &vault).is_err(),
             "a turn bound to A ran while agy is signed out"
         );
     }
@@ -1851,33 +1755,18 @@ mod tests {
             Attributes::None,
             Some(&credential_json("tok-a", "ref-a")),
         );
-        let lookup = |access: &str, _: i64| -> Result<(Option<String>, Option<String>), String> {
-            Ok(if access == "tok-a" {
-                (Some("sub-a".into()), Some("a@example.com".into()))
-            } else {
-                (Some("sub-b".into()), Some("b@example.com".into()))
-            })
-        };
-        let a = save_current_with(dir.path(), &slot, &vault, 1000, &lookup, &no_renewal).unwrap();
+        let a = save_current_with(dir.path(), &slot, &vault, 1000).unwrap();
         slot.write_secret(&credential_json("tok-bbbb", "ref-b"))
             .unwrap();
-        let b = save_current_with(dir.path(), &slot, &vault, 2000, &lookup, &no_renewal).unwrap();
+        let b = save_current_with(dir.path(), &slot, &vault, 2000).unwrap();
         select_account_with(dir.path(), &slot, &vault, &a.id).unwrap();
-        require_signed_in_as_with(dir.path(), &slot, &a.id, 3000, &lookup, &no_renewal)
+        require_signed_in_as_with(dir.path(), &slot, &a.id, &vault)
             .expect("A is selected and agy is signed in as A");
 
         // `agy` signed in as B outside ZeroCode, and nobody read it in Settings.
         slot.write_secret(&credential_json("tok-bbbb", "ref-b"))
             .unwrap();
-        let refused = require_signed_in_as_with(
-            dir.path(),
-            &slot,
-            &a.id,
-            4000,
-            &lookup,
-            &no_renewal,
-        )
-        .expect_err(
+        let refused = require_signed_in_as_with(dir.path(), &slot, &a.id, &vault).expect_err(
             "a turn bound to A ran as B: the login read last stood in for the one agy holds",
         );
         assert!(
@@ -1888,7 +1777,7 @@ mod tests {
         // Signed back in as A, the turn runs again: read, not remembered.
         slot.write_secret(&credential_json("tok-a", "ref-a"))
             .unwrap();
-        require_signed_in_as_with(dir.path(), &slot, &a.id, 5000, &lookup, &no_renewal)
+        require_signed_in_as_with(dir.path(), &slot, &a.id, &vault)
             .expect("agy is signed in as A again");
 
         // A keychain whose attributes cannot be read tells nobody.
@@ -1897,76 +1786,31 @@ mod tests {
             Some(&credential_json("tok-a", "ref-a")),
         );
         assert!(
-            require_signed_in_as_with(dir.path(), &unreadable, &a.id, 6000, &lookup, &no_renewal)
-                .is_err(),
+            require_signed_in_as_with(dir.path(), &unreadable, &a.id, &vault).is_err(),
             "a turn bound to A ran on a keychain nobody could read, as the login read last"
         );
     }
 
-    /// An access token lasts an hour, and a login that carries no ID token
-    /// says who it is only to Google, which refuses a spent token. A turn
-    /// bound to A whose access token is spent asks with a fresh one, renewed
-    /// from its refresh token on the road the Google login card renews by:
-    /// A runs, B does not, and a login nobody can renew is still nobody
-    /// known (review 1.1.200, round 4, item 2).
     #[test]
-    fn a_bound_turn_renews_a_spent_access_token_before_it_asks_who() {
+    fn an_opaque_login_survives_an_access_token_rotation_but_not_a_different_grant() {
         let dir = tempfile::tempdir().unwrap();
         let vault = vault_with_store(Arc::new(MemorySecretStore::default()));
         let slot = FakeNativeSlot::with_attributes(
             Attributes::None,
-            Some(&credential_json("tok-a", "ref-a")),
+            Some(&credential_json("first", "grant-a")),
         );
-        let spent_from = parse_native_credential(&credential_json("tok-a", "ref-a"))
-            .unwrap()
-            .expires_at_ms
-            .expect("the token's expiry");
-        // Google: a stored access token answers until it is spent, a refresh
-        // token is swapped for a fresh access token, and a fresh one answers.
-        type Who = Result<(Option<String>, Option<String>), String>;
-        let userinfo = move |access: &str, now_ms: i64| -> Who {
-            if access.starts_with("tok-") && now_ms >= spent_from {
-                return Err("HTTP 401".to_string());
-            }
-            match access {
-                "tok-a" | "fresh-a" => Ok((Some("sub-a".into()), Some("a@example.com".into()))),
-                "tok-bbbb" | "fresh-b" => Ok((Some("sub-b".into()), Some("b@example.com".into()))),
-                _ => Err("HTTP 401".to_string()),
-            }
-        };
-        let renew = |refresh: &str, _: i64| match refresh {
-            "ref-a" => Ok("fresh-a".to_string()),
-            "ref-b" => Ok("fresh-b".to_string()),
-            _ => Err(google_login::Unrenewed::Failed),
-        };
-        let a = save_current_with(dir.path(), &slot, &vault, 1000, &userinfo, &renew).unwrap();
-        slot.write_secret(&credential_json("tok-bbbb", "ref-b"))
+        let a = save_current_with(dir.path(), &slot, &vault, 1000).unwrap();
+        slot.write_secret(&credential_json("renewed", "grant-a"))
             .unwrap();
-        let b = save_current_with(dir.path(), &slot, &vault, 2000, &userinfo, &renew).unwrap();
-        select_account_with(dir.path(), &slot, &vault, &a.id).unwrap();
-
-        // An hour on, A's access token is spent; its refresh token is not.
-        let later = spent_from + 3_600_000;
-        require_signed_in_as_with(dir.path(), &slot, &a.id, later, &userinfo, &renew)
-            .expect("a turn bound to A was refused because A's access token was spent");
-
-        // `agy` signed in as B outside ZeroCode, B's access token spent too.
-        slot.write_secret(&credential_json("tok-bbbb", "ref-b"))
-            .unwrap();
-        let refused = require_signed_in_as_with(dir.path(), &slot, &a.id, later, &userinfo, &renew)
-            .expect_err("a turn bound to A ran as B");
-        assert!(
-            refused.contains(&b.id),
-            "the refusal does not say whose login agy holds: {refused}"
+        require_signed_in_as_with(dir.path(), &slot, &a.id, &vault).unwrap();
+        assert_eq!(
+            save_current_with(dir.path(), &slot, &vault, 2000)
+                .unwrap()
+                .id,
+            a.id
         );
-
-        // A spent token nobody can renew tells nobody.
-        slot.write_secret(&credential_json("tok-a", "ref-a"))
+        slot.write_secret(&credential_json("other", "grant-b"))
             .unwrap();
-        assert!(
-            require_signed_in_as_with(dir.path(), &slot, &a.id, later, &userinfo, &no_renewal)
-                .is_err(),
-            "a turn bound to A ran on a login nobody could tell"
-        );
+        assert!(require_signed_in_as_with(dir.path(), &slot, &a.id, &vault).is_err());
     }
 }
