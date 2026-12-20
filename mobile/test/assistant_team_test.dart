@@ -2,6 +2,9 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:geocoding/geocoding.dart' show Placemark;
+import 'package:zeroide_mobile/src/bridge.dart' show DeviceAction;
+import 'package:zeroide_mobile/src/device_actions.dart' show DeviceActions;
 import 'package:zeroide_mobile/src/assistant_memory.dart';
 import 'package:zeroide_mobile/src/assistant_team.dart';
 import 'package:zeroide_mobile/src/direct_assistant.dart';
@@ -549,6 +552,118 @@ void main() {
     await settled(direct);
     expect((await AssistantThreadStore(vault).load()).threads.first.brief, isEmpty);
     expect(anthropic.asked, hasLength(3));
+  });
+
+  test('team area excludes street, coordinates, postal code and venue', () {
+    const place = Placemark(locality: 'City', subLocality: 'District', subAdministrativeArea: 'City',
+        name: 'Private venue', postalCode: '00000', street: 'Private road');
+    expect(DeviceActions.areaName(place), 'City District');
+    expect(DeviceActions.areaName(const Placemark(name: 'Venue', street: 'Street')), isNull);
+  });
+
+  test('a team can search near the phone only with the displayed area and once per decision', () async {
+    const area = 'City District';
+    final phone = FakeDevice((_, _) => (status: 200, value: {'area': area}));
+    direct.device = phone.call;
+    gemini.replies
+      ..add(geminiCall('location_approx'))
+      ..add(geminiReply({'text': plan}))
+      ..add(geminiReply({'text': 'Combined'}));
+    anthropic.replies.add(claudeText('First report'));
+    openai.replies.add(codexText('Second report'));
+    await post(direct, {'action': 'send', 'team': [a.id, b.id], 'search': true, 'text': '내 근처 카페 찾아줘'});
+    final card = (await settled(direct))['pendingAction'] as Map;
+    expect(phone.calls.single.$1, DeviceAction.location);
+    expect(phone.calls.single.$2, {'areaOnly': true});
+    expect(card['target'], area);
+    expect(card['ask'], 'team.shareArea');
+    expect(card['allowAlways'], isNull);
+    expect(anthropic.asked, isEmpty);
+    expect(web.searches, isEmpty);
+    expect(jsonEncode(gemini.asked.single.body), isNot(contains(area)));
+    expect(jsonEncode(gemini.asked.single.body['tools']), contains('location_approx'));
+    final confirm = {'action': 'confirmTool', 'actionId': card['actionId']};
+    await post(direct, confirm);
+    expect((await direct.apply({...confirm, 'key': direct.key})).status, 409);
+    final page = await settled(direct);
+    expect(page['team']['phase'], 'done');
+    expect(web.searches, unorderedEquals(['$area Rail timetable', '$area Ticket prices']));
+    for (final provider in [anthropic, openai]) {
+      expect(provider.asked.single.body['tools'] ?? [], isEmpty);
+      expect(jsonEncode(provider.asked.single.body), contains(area));
+    }
+    expect(jsonEncode(gemini.asked.last.body), contains(area));
+  });
+
+  test('declining area sharing stops the request without contacting the team', () async {
+    direct.device = FakeDevice((_, _) => (status: 200, value: {'area': 'District'})).call;
+    gemini.replies.add(geminiCall('location_approx'));
+    await post(direct, {'action': 'send', 'team': [a.id], 'search': true, 'text': 'Nearby?'});
+    final card = (await settled(direct))['pendingAction'] as Map;
+    await post(direct, {'action': 'cancelTool', 'actionId': card['actionId']});
+    expect((await settled(direct))['pendingAction'], isNull);
+    expect(anthropic.asked, isEmpty);
+    expect(web.searches, isEmpty);
+    expect(jsonEncode(gemini.asked.single.body), isNot(contains('District')));
+  });
+
+  test('a phone access change retires a pending area and blocks a late confirmation', () async {
+    direct.device = FakeDevice((_, _) => (status: 200, value: {'area': 'District'})).call;
+    gemini.replies.add(geminiCall('location_approx'));
+    await post(direct, {'action': 'send', 'team': [a.id], 'search': true, 'text': 'Nearby?'});
+    final id = (await settled(direct))['pendingAction']['actionId'];
+    await post(direct, {'action': 'setAutomation', 'on': false});
+    expect((await direct.apply({'action': 'confirmTool', 'key': direct.key, 'actionId': id})).status, 409);
+    expect(anthropic.asked, isEmpty);
+    expect(web.searches, isEmpty);
+  });
+
+  test('a team member cannot issue a phone action in its report', () async {
+    final device = FakeDevice((_, _) => (status: 200, value: null));
+    direct.device = device.call;
+    direct.select(a.id);
+    anthropic.replies.add(claudeText(jsonEncode({
+      'assignments': [{'member': lead.id, 'task': 'Give a summary'}],
+    })));
+    gemini.replies.add(geminiCall('location_approx'));
+    await post(direct, {'action': 'send', 'team': [lead.id], 'text': 'Compare two cities.'});
+    await settled(direct);
+    expect(anthropic.asked.first.body['tools'], isNotEmpty);
+    expect(gemini.asked.single.body['tools'] ?? [], isEmpty);
+    expect(device.calls, isEmpty);
+  });
+
+  test('unavailable area never falls back to coordinates or fabricated location', () async {
+    direct.device = FakeDevice((_, _) => (status: 200, value: '1.123, 2.345')).call;
+    gemini.replies.add(geminiCall('location_approx'));
+    await post(direct, {'action': 'send', 'team': [b.id], 'search': true, 'text': 'What is nearby?'});
+    final page = await settled(direct);
+    expect(page['failure'], 'noLocation');
+    expect(jsonEncode(page), isNot(contains('1.123')));
+    expect(openai.asked, isEmpty);
+  });
+
+  test('phone actions in team mode use the lead’s ordinary one-use confirmation and keep private results local', () async {
+    final phone = FakeDevice((action, _) => switch (action) {
+      DeviceAction.contact => (status: 200, value: {'name': 'Example', 'number': '2025550101'}),
+      DeviceAction.dial => (status: 200, value: null),
+      _ => (status: 503, value: null),
+    });
+    direct.device = phone.call;
+    gemini.replies
+      ..add(geminiCall('contact_pick'))
+      ..add(geminiCall('phone_dial', {'reason': 'Make a call'}))
+      ..add(geminiReply({'text': 'Dialer opened.'}));
+    await post(direct, {'action': 'send', 'team': [a.id, b.id], 'text': 'Call the contact I pick'});
+    final card = (await settled(direct))['pendingAction'] as Map;
+    expect(card['target'], '2025550101');
+    expect(phone.calls.map((r) => r.$1), [DeviceAction.contact]);
+    await post(direct, {'action': 'confirmTool', 'actionId': card['actionId']});
+    expect((await settled(direct))['status'], 'idle');
+    expect(phone.calls.map((r) => r.$1), [DeviceAction.contact, DeviceAction.dial]);
+    expect(anthropic.asked, isEmpty);
+    expect(openai.asked, isEmpty);
+    expect(jsonEncode(gemini.asked.map((r) => r.body).toList()), isNot(contains('2025550101')));
   });
 
   test('one plan, two concurrent workers, one synthesis, no history or device tools shared', () async {

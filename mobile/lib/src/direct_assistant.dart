@@ -1655,7 +1655,7 @@ class DirectAssistantService extends ChangeNotifier {
 
   int _bumpAuthEpoch(DirectProvider provider) {
     final team = _team;
-    if (team != null && _status == 'working' && (team.lead == provider || team.members.contains(provider))) {
+    if (team != null && (_status == 'working' || _status == 'asking') && (team.lead == provider || team.members.contains(provider))) {
       _cancel();
     }
     return _authEpoch[provider] = (_authEpoch[provider] ?? 0) + 1;
@@ -3396,7 +3396,7 @@ class DirectAssistantService extends ChangeNotifier {
       request.cancel();
     }
     _requests.clear();
-    if (_status == 'working') _team?.cancel();
+    if (_status == 'working' || _status == 'asking') _team?.cancel();
   }
 
   void _bump() {
@@ -3503,12 +3503,12 @@ class DirectAssistantService extends ChangeNotifier {
   /// Every call of the model's last reply gets an answer, the one waiting
   /// or running included, so the next request is complete.
   void _closeTools(String why) {
+    _pending = null;
     if (_queue.isEmpty && _results.isEmpty) return;
     _results.addAll([for (final call in _queue) ToolResult(call, why, error: true)]);
     _history.add(ChatTurn.tools(_results));
     _queue = [];
     _results = [];
-    _pending = null;
   }
 
   Future<Reply> _read(Map<String, dynamic> body) async {
@@ -3522,6 +3522,7 @@ class DirectAssistantService extends ChangeNotifier {
     final storage = _storage;
     final from = after < 0 || after > _log.length ? 0 : after;
     final pending = _pending;
+    final sharingArea = _team != null && pending?.spec.deviceAction == DeviceAction.location;
     return _ok({
       'status': _status,
       if (_status == 'failed') 'failure': ?_failure,
@@ -3540,8 +3541,8 @@ class DirectAssistantService extends ChangeNotifier {
           'actionId': pending.actionId,
           'tool': pending.spec.wire,
           'label': pending.spec.labelKey,
-          'ask': pending.spec.wire == 'clarify' ? 'tool.clarifyTitle' : pending.spec.askKey,
-          'runLabel': ?pending.spec.runLabel,
+          'ask': sharingArea ? 'team.shareArea' : pending.spec.wire == 'clarify' ? 'tool.clarifyTitle' : pending.spec.askKey,
+          'runLabel': ?(sharingArea ? 'team.useArea' : pending.spec.runLabel),
           'icon': pending.spec.wire == 'clarify' ? 'ok' : pending.spec.askIcon,
           'tier': pending.spec.tier,
           'target': pending.card.target,
@@ -3574,9 +3575,22 @@ class DirectAssistantService extends ChangeNotifier {
 
   Future<Reply> _decide(Map<String, dynamic> body, {required bool confirm}) async {
     final pending = _pending;
-    if (pending == null || body['actionId'] != pending.actionId || _queue.firstOrNull != pending.call) {
-      return _refuse('action-changed');
+    if (pending == null || body['actionId'] != pending.actionId) return _refuse('action-changed');
+    final team = _team;
+    if (team != null && pending.spec.deviceAction == DeviceAction.location) {
+      if (!confirm) return _cancel();
+      if (device == null || !pageOpen() || !tools.offered().contains(pending.spec) ||
+          (team.search && !_canResearchWeb)) {
+        _cancel();
+        return _refuse('action-changed');
+      }
+      _pending = null;
+      _status = 'working';
+      _bump();
+      unawaited(_research(++_run, team, _log[team.turn]['text'] as String, area: pending.card.target));
+      return _ok(null);
     }
+    if (_queue.firstOrNull != pending.call) return _refuse('action-changed');
     if (confirm && pending.spec.wire == 'clarify') {
       final choice = body['choice'];
       final options = pending.card.data as List<String>? ?? const [];
@@ -3792,6 +3806,7 @@ class DirectAssistantService extends ChangeNotifier {
     void Function(String)? onText,
     bool refreshed = false,
     bool retriedContext = false,
+    List<ToolSpec> planningTools = const [],
   }) async {
     final epoch = _authEpoch[provider] ?? 0;
     if (run != _run) throw const LlmError(0, 'cancelled');
@@ -3801,7 +3816,7 @@ class DirectAssistantService extends ChangeNotifier {
     }
     final abort = StreamAbort();
     _requests.add(abort);
-    final offered = input == null ? tools.offered() : const <ToolSpec>[];
+    final offered = input == null ? tools.offered() : planningTools;
     var started = false;
     try {
       return await _client.complete(
@@ -3841,6 +3856,7 @@ class DirectAssistantService extends ChangeNotifier {
           onText: onText,
           refreshed: true,
           retriedContext: retriedContext,
+          planningTools: planningTools,
         );
       }
       rethrow;
@@ -3856,11 +3872,13 @@ class DirectAssistantService extends ChangeNotifier {
 
   bool get _canResearchWeb => device != null && pageOpen() && tools.offered().any((spec) => spec.wire == 'web_search');
 
-  Future<void> _research(int run, ResearchTeam team, String words) async {
-    bool current() => run == _run && identical(_team, team);
+  Future<void> _research(int run, ResearchTeam team, String words, {String? area}) async {
+    bool ownsTurn() => run == _run && identical(_team, team);
+    bool current() => ownsTurn() && _status == 'working';
     try {
       final result = await team.run(
         question: words,
+        area: area,
         conversation: _dialogue(_history.length - 1),
         followUp: _teamFollowUp(team.lead.id),
         now: _clock(),
@@ -3874,9 +3892,34 @@ class DirectAssistantService extends ChangeNotifier {
         },
         onSummary: _appendLive,
         ask: (provider, system, input, {onText}) async {
-          final reply = await _ask(run, provider, system: system, input: input, onText: onText);
-          if (reply.calls.isNotEmpty || !reply.runTools) throw const LlmError(0, 'incomplete');
-          return reply.text;
+          // Only the lead, before reading any worker or web output, can
+          // choose a phone action. Never give a worker the phone catalog.
+          final planning = team.phase == 'planning' && provider == team.lead && area == null;
+          // The team search switch governs web retrieval through lookup.
+          final offered = planning && device != null && pageOpen()
+              ? tools.offered().where((s) => s.wire != 'web_search' && s.wire != 'web_fetch').toList()
+              : const <ToolSpec>[];
+          final reply = await _ask(run, provider, system: system, input: input, onText: onText, planningTools: offered);
+          if (!current()) return '';
+          if (!reply.runTools) throw const LlmError(0, 'incomplete');
+          if (reply.calls.isEmpty) return reply.text;
+          if (offered.isEmpty || reply.calls.any((call) => !offered.any((s) => s.wire == call.name))) {
+            throw const LlmError(0, 'incomplete');
+          }
+          final location = offered.where((s) => s.deviceAction == DeviceAction.location).firstOrNull;
+          if (location != null && reply.calls.any((c) => c.name == location.wire)) {
+            if (reply.calls.length != 1) throw const LlmError(0, 'incomplete');
+            await _askArea(run, reply.calls.single);
+          } else {
+            // A personal action uses the regular tool/approval loop. The
+            // team preset remains selected for the next question.
+            _team = null;
+            _log[team.turn].remove('teamLead');
+            _history.last = ChatTurn.user(words);
+            _steps = 1;
+            await _acceptReply(run, reply);
+          }
+          return '';
         },
       );
       if (!current() || result == null) return;
@@ -3890,13 +3933,37 @@ class DirectAssistantService extends ChangeNotifier {
       _status = 'failed';
       _failure = 'team';
     } finally {
-      if (current()) {
+      if (ownsTurn() && _status != 'asking') {
         _voiceTurn = false;
         _live = '';
         _bump();
         _persist();
       }
     }
+  }
+
+  Future<void> _askArea(int run, ToolCall call) async {
+    final (spec, args) = _check(call);
+    final rt = _Runtime(this, run);
+    _tool = spec.wire;
+    _bump();
+    final result = await rt.device(DeviceAction.location, const {'areaOnly': true});
+    if (run != _run) return;
+    _tool = null;
+    final area = switch (result.value) {
+      {'area': final String text} => text.trim(),
+      _ => '',
+    };
+    if (!rt.allowed || !tools.offered().contains(spec) || result.status != 200 ||
+        area.isEmpty || area.length > 120 || _control.hasMatch(area)) {
+      _team?.cancel();
+      _status = 'failed';
+      _failure = 'noLocation';
+    } else {
+      _pending = (actionId: _token(), call: call, spec: spec, args: args, card: ToolCard(area));
+      _status = 'asking';
+    }
+    _bump();
   }
 
   /// One model request, then the tools its reply asked for.
@@ -3938,6 +4005,10 @@ class DirectAssistantService extends ChangeNotifier {
       return;
     }
     if (run != _run) return;
+    await _acceptReply(run, reply);
+  }
+
+  Future<void> _acceptReply(int run, LlmReply reply) async {
     // An empty reply is no turn: the providers refuse one in the history.
     if (reply.text.trim().isNotEmpty || reply.calls.isNotEmpty) {
       _history.add(ChatTurn.assistant(reply.text, reply.calls, reply.raw));

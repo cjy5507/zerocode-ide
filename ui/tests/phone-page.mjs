@@ -3103,7 +3103,7 @@ export async function testPhonePage(browser, ok) {
         }));
         ok("a draft-only task explains why the PC cannot accept yet, offers one recheck at 320px and keeps send disabled",
           await status.isVisible() && await status.getAttribute("aria-live") === "polite" &&
-          await status.innerText() === await said(page, "work.draftHelp") &&
+          await status.innerText() === await said(page, "work.blocked.pane-busy") &&
           await recheck.isVisible() && await recheck.innerText() === await said(page, "work.draftCheck") &&
           await send.isDisabled() && pendingFit.height >= 44 && pendingFit.wide <= 320,
           JSON.stringify(pendingFit));
@@ -3155,6 +3155,62 @@ export async function testPhonePage(browser, ok) {
         ok("revocation clears the transcript, late reply, draft and search data",
           !/검토 중|코드 검토|must remain hidden|test.rs/.test(await page.locator("body").innerText()) &&
           await page.locator(".work-compose").count() === 0 && !phone.faults.length, phone.faults.join("\n"));
+      } finally { await phone.close(); }
+    });
+
+    await scene(ok, "a busy terminal can take one explicit follow-up only after it rests", async () => {
+      const phone = await appPhone(browser, { bundle, viewport: {width: 320, height: 640} });
+      const { page, sent, answer } = phone;
+      const busy = { ...running(1), instructSeat: "grant", review: { seat: "session", title: "Task" } };
+      const done = { ...busy, group: "done", instructKey: "ready" };
+      const board = row => answer("/api/panes", 200, { ...instructList(NOW, [row]), workVersion: 2, canReview: true });
+      const refresh = async row => { await page.clock.runFor(5000); await board(row); };
+      const calls = async () => (await sent()).filter(m => m.path === "/api/cu/instruct");
+      const text = page.locator(".work-compose input");
+      const later = page.locator(".work-compose .work-line .work-suggestion");
+      try {
+        await answer("/api/status", 200, { name: "PC" });
+        await board(busy);
+        await expandProjects(page);
+        await page.locator(".work-card").first().click();
+        await answer("/api/panes/history", 200, { seat: busy.review.seat, page: { events: [], live: [], next: 0, start: 0 } });
+        ok("a working IDE shows preparation before a reply arrives",
+          await page.locator(".work-log .work-progress").innerText() === await said(page, "assistant.preparing"));
+        await text.fill("다음 작업");
+        await later.click();
+        await refresh(busy);
+        ok("queueing sends nothing during work and can be cancelled",
+          !await page.locator(".work-compose .work-send").isEnabled() &&
+          await later.innerText() === await said(page, "work.unqueue") && !(await calls()).length);
+        await later.click();
+        await refresh(done);
+        ok("cancelling keeps the words without sending", !(await calls()).length && await text.inputValue() === "다음 작업");
+        await refresh(busy);
+        await later.click();
+        await text.fill("바뀐 작업");
+        await refresh(done);
+        ok("editing disarms a queued turn", !(await calls()).length);
+        await refresh(busy);
+        await later.click();
+        await refresh({ ...busy, waiting: "permission", group: "attention" });
+        await refresh(done);
+        ok("a resting pane no longer suggests work is in progress", !await page.locator(".work-log .work-progress").count());
+        ok("an intervening approval disarms the queue", !(await calls()).length);
+        await refresh(busy);
+        await later.click();
+        await refresh(done);
+        const messages = await calls();
+        ok("the latest key sends the approved follow-up to this chat, never to computer control",
+          messages.length === 1 && messages[0].body.followUp && messages[0].body.instructKey === done.instructKey &&
+          messages[0].body.text === "바뀐 작업");
+        await answer("/api/cu/instruct", 200, {accepted:true});
+        await refresh(done);
+        ok("a refresh cannot repeat the send", (await calls()).length === 1 && !await text.inputValue());
+        await refresh(busy);
+        await text.fill("다른 작업");
+        await later.click();
+        await refresh({ ...done, instructSeat: "renewed" });
+        ok("a change of grant cannot inherit the queue", (await calls()).length === 1 && !phone.faults.length, phone.faults.join());
       } finally { await phone.close(); }
     });
 
@@ -4153,6 +4209,40 @@ export async function testPhonePage(browser, ok) {
       } finally { await phone.close(); }
     });
 
+    await scene(ok, "a masked PC image keeps its caption and the printed values draw a real chart", async () => {
+      const phone = await appPhone(browser, { bundle, viewport: { width: 320, height: 640 } });
+      const { page, answer } = phone;
+      const pane = { ...running(3), group: "done", review: { seat: "session", title: "Usage" } };
+      const values = "이전  12.50 GiB\n████\n\n이후  32.75 GiB\n██████";
+      const fence = body => "~~~text\n" + body + "\n~~~";
+      const text = "**비교**\n![저장 공간 [redacted]\n" + fence(values) + "\n[크게 보기]([redacted])";
+      try {
+        await answer("/api/status", 200, { name: "PC" });
+        await answer("/api/panes", 200, { ...listOf(NOW, false, [pane]), workVersion: 2, canReview: true });
+        await page.locator(".work-list .work-tabs button").nth(1).click();
+        await expandProjects(page);
+        await page.locator(".work-card").first().click();
+        await answer("/api/panes/history", 200, { seat: pane.review.seat, page: {
+          events: [text, fence(values.replace("32.75 GiB", "1.5 MB")), fence("A\n███\nB\n████")].map(text => ({ role: "assistant", text })),
+          live: [], start: 0, next: 3, more: false, folded: false,
+        } });
+        const log = page.locator(".work-log");
+        const figure = log.locator("figure");
+        ok("a paired chart uses the exact values rather than counting block characters",
+          await figure.count() === 1 && await figure.locator("canvas").evaluate(el => {
+            const chart = window.ZCHART.Chart.getChart(el);
+            return chart?.config.type === "bar" && chart.data.labels.join() === "이전,이후" &&
+              chart.data.datasets[0].data.join() === "12.5,32.75";
+          }));
+        ok("data, source and PDF remain available without fetching a private PC image",
+          await figure.locator("table").isVisible() && await figure.locator(".work-plot-pdf").isVisible() &&
+          await figure.locator("pre").textContent() === values && !await log.locator("a,img").count() &&
+          (await log.innerText()).includes("저장 공간") && !(await log.innerText()).includes("[redacted]"));
+        ok("mixed units and unlabeled bars remain literal",
+          await log.locator(".work-code-block:visible").count() === 2 && !phone.faults.length);
+      } finally { await phone.close(); }
+    });
+
     await scene(ok, "offline figures survive streaming, with data, original text and a local PDF preview", async () => {
       const phone = await appPhone(browser, { bundle, viewport: { width: 350, height: 780 }, colorScheme: "dark" });
       const { page, answer, sent } = phone;
@@ -4354,7 +4444,8 @@ export async function testPhonePage(browser, ok) {
         const activity = page.locator(".work-models .work-turn-status");
         const phaseIs = async key => await activity.isVisible() && (await activity.innerText()).trim() === await said(page, key);
         ok("the accepted question immediately shows preparation beside the team picker",
-          await phaseIs("assistant.preparing") && await activity.getAttribute("role") === "status");
+          await phaseIs("assistant.preparing") && await activity.getAttribute("role") === "status" &&
+          await page.locator(".work-private .work-progress").isVisible());
         const team = { turn: 0, lead: "Gemini", leadId: agent.agent, phase: "research", discuss: true, jobs: [
           { id: members[1].id, name: "Claude", state: "working", task: "따뜻한 국물 요리를 골라 주세요.", draft: "순두부찌개가 좋겠어요." },
           { id: members[2].id, name: "OpenAI", state: "searching", task: "간단하게 먹을 메뉴도 찾아 주세요." },

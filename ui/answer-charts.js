@@ -122,6 +122,26 @@ self.AnswerCharts = (() => {
     };
   }
 
+  // A printed value and its bar must form a pair. Never invent values
+  // from the lengths of the glyph runs or compare rows with different units.
+  function parseTextBars(code) {
+    const rows = code.split("\n").map(line => line.trim()).filter(Boolean);
+    if (rows.length < 4 || rows.length % 2 || rows.length > 2 * chartLimits.points) return null;
+    const labels = [];
+    const data = [];
+    let unit;
+    for (let i = 0; i < rows.length; i += 2) {
+      if (rows[i].length > chartLimits.label + chartLimits.axis || !/^[█▉▊▋▌▍▎▏▓■]+$/u.test(rows[i + 1])) return null;
+      const match = /^(.+?)\s+(\d+(?:\.\d+)?)\s*([\p{L}%₩$€¥/]{0,12})$/u.exec(rows[i]);
+      if (!match || match[1].length > chartLimits.label || !Number.isFinite(Number(match[2]))) return null;
+      if (unit !== undefined && match[3] !== unit) return null;
+      unit = match[3];
+      labels.push(match[1]);
+      data.push(Number(match[2]));
+    }
+    return chartSpec({ type: "bar", labels, series: [{ name: unit, data }] });
+  }
+
   function parseBracketList(raw) {
     const inner = raw.trim().replace(/^\[/, "").replace(/\]$/, "");
     const out = [];
@@ -292,5 +312,5 @@ self.AnswerCharts = (() => {
     return table;
   }
 
-  return { parseChartJson, parseMermaidChart, buildChartConfig, readChartTheme, buildDataTable };
+  return { parseChartJson, parseMermaidChart, parseTextBars, buildChartConfig, readChartTheme, buildDataTable };
 })();

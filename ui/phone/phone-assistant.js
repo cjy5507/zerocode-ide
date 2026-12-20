@@ -4828,7 +4828,7 @@ self.phoneAssistant = function phoneAssistant(context) {
           // Commit the streamed answer in place, keeping table scroll and selected text.
           message = stream;
           stream = null;
-          message.classList.remove("work-stream", "work-thinking");
+          message.classList.remove("work-stream");
           message.firstElementChild.replaceWith(head);
           message.querySelector(".work-tool-pill")?.remove();
           smooth(message.lastElementChild, item.text, false, sticky);
@@ -4861,15 +4861,14 @@ self.phoneAssistant = function phoneAssistant(context) {
     if (live || (waiting && !teamReport)) {
       if (!stream) {
         stream = node("article", "work-message work-stream", context.replyHead(speakerName()),
-          node("p", "work-tool-pill"), node("div", "work-prose"));
+          node("p", "work-tool-pill work-progress"), node("div", "work-prose"));
         stream.dataset.role = "assistant";
       }
-      stream.classList.toggle("work-thinking", !live);
       const pill = stream.children[1];
-      pill.hidden = !tool;
-      pill.textContent = tool ? progress(tool) : "";
+      pill.hidden = !!live && !tool;
+      pill.textContent = tool ? progress(tool) : activityLabel() || t("assistant.preparing");
       // Only the view eases in: live voice reads `live` itself, as it came.
-      smooth(stream.lastElementChild, live || (tool ? "" : t("assistant.thinking")), waiting, sticky);
+      smooth(stream.lastElementChild, live, waiting && !!live, sticky);
       parts.push(stream);
     } else stream = null;
     if (storage && canShowStorage()) {
@@ -5261,7 +5260,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       else if (["failed", "ended"].includes(page.status)) {
         const reason = String(page.failure || "").split(":", 1)[0];
         const known = ["auth", "rate", "network", "disabled", "stream", "http"];
-        failure = reason === "team" ? "team.failed" : binding.direct
+        failure = reason === "noLocation" ? "team.noLocation" : reason === "team" ? "team.failed" : binding.direct
           ? (known.includes(reason) ? `assistant.${reason}` : "assistant.phoneUnavailable")
           : "assistant.unavailable";
       }

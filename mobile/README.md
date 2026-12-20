@@ -28,7 +28,10 @@ instead. Switching tabs keeps the draft and stops live voice capture.
    tools and changes. The agent name opens the full title and related tasks.
    A session without a readable structured log still shows its status.
    A running agent that supports steering can receive follow-ups immediately.
-   Other sessions keep a draft until you send it. Selecting a different
+   When a busy conversation cannot accept a follow-up, tap **Send when done**
+   to send it once after the task finishes. Keep the conversation open.
+   Editing, leaving, a new approval or a changed grant cancels the queue.
+   A draft alone never schedules delivery. Selecting a different
    device is explicit. Stopping Computer Use leaves the agents running.
 
 Use the computer name at the top to switch PCs or scan another QR code.
@@ -185,6 +188,13 @@ draft or request an action through the phone’s tool catalog. The confirmation
 card identifies the action and target. **Open draft** leaves final delivery
 to the system app. Cancel discards the request. A photo or a location
 you attach manually stays in the draft until sent.
+
+In a team, only the lead can request enabled phone tools. Personal actions
+use the usual confirmation cards and stay with the lead. For nearby
+research, the phone uses the system location and geocoding services to
+show an area name first. Approving shares that name with the selected team
+and, if enabled, the search service. No coordinates or street address are
+attached by this flow. Cancel to stop the request without sharing the area.
 
 **Phone access** is off until you allow the assistant to use tools on this
 phone. Expand the list to review the supported actions. Neither signing in

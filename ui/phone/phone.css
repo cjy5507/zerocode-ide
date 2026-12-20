@@ -1685,17 +1685,29 @@ body.work-mode:is([data-view="assistant"], [data-view="settings"]) #phone-list-e
 .work-ongoing ~ :is(.work-log-wrap, .work-attachment, .work-editor, .work-voice-barge, .work-voice-live-bar) { display: none; }
 .work-end { color: var(--signal-halt-ink); }
 .work-return { flex: none; font: var(--type-heading-14); background: var(--work-track); color: var(--ink-chalk); }
-.work-thinking .work-prose { color: var(--ink-mist); }
-/* The phone tool the assistant runs now, and a call it waits to be told to place. */
-.work-tool-pill {
-  width: fit-content;
-  max-width: 100%;
-  padding: 2px var(--space-2);
-  border-radius: 999px;
-  background: var(--work-bubble);
+/* A quiet activity mark while the first words are still on the way. */
+.work-progress {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: var(--space-6);
   color: var(--ink-mist);
-  font: var(--type-label-12);
+  font: var(--type-copy-13);
 }
+.work-progress::before {
+  content: "";
+  flex: none;
+  width: 1.1em;
+  height: 1.1em;
+  border-radius: 50%;
+  color: var(--signal-you-ink);
+  background: repeating-conic-gradient(currentColor 0deg 16deg, transparent 16deg 45deg);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .work-progress::before { animation: work-progress 2s linear infinite; }
+}
+@keyframes work-progress { to { transform: rotate(180deg); } }
+.work-mode:has(#phone-list-error:not([hidden])) .work-detail .work-progress { display: none; }
 .work-ask {
   padding: var(--space-3);
   border-radius: 16px;

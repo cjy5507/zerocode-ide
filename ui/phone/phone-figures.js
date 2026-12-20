@@ -156,9 +156,8 @@ self.phoneFigures = (() => {
     if (!block.closed || block.text.length > 48000) return null;
     const code = block.text.trim();
     const mermaid = lang === "mermaid";
-    const trace = /^(?:text|plaintext|ascii)?$/.test(lang) ? sketch(block.text) : null;
-    if (!trace && !VISUAL.test(lang)) return null;
-    const spec = trace ? null : mermaid ? parseMermaidChart(code) : parseChartJson(code);
+    const trace = block.bars === null && sketch(block.text);
+    const spec = block.bars || (mermaid ? parseMermaidChart(code) : VISUAL.test(lang) && parseChartJson(code));
     if (!spec && !trace) {
       // Bound the layout work. Leave unknown dialects and style directives intact as code.
       if (!mermaid || code.length > 4000 || !DIAGRAM.test(code) ||
@@ -181,12 +180,12 @@ self.phoneFigures = (() => {
         if (spec.datasets.length > 2) table.className = "work-md-wide";
         const wrap = node("div", "work-md-table", table);
         wrap.tabIndex = 0;
-        wrap.hidden = true;
+        wrap.hidden = !block.bars;
         const toggle = button("work-plot-action", t("figure.table"), () => {
           wrap.hidden = !wrap.hidden;
           toggle.setAttribute("aria-expanded", String(!wrap.hidden));
         });
-        toggle.setAttribute("aria-expanded", "false");
+        toggle.setAttribute("aria-expanded", String(!wrap.hidden));
         head.append(toggle);
         card.append(wrap);
       } else {

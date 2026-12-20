@@ -8,6 +8,7 @@ import 'package:flutter/services.dart' show HapticFeedback;
 import 'package:flutter_image_compress/flutter_image_compress.dart';
 import 'package:flutter_native_contact_picker/flutter_native_contact_picker.dart';
 import 'package:flutter_tts/flutter_tts.dart';
+import 'package:geocoding/geocoding.dart' as geo;
 import 'package:geolocator/geolocator.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:phone_numbers_parser/phone_numbers_parser.dart';
@@ -153,6 +154,16 @@ class CalendarPermissionGate {
 /// reads raw audio recordings or the full contact list, and does not send data
 /// over the network or to a paired PC itself.
 class DeviceActions {
+  // Only public area names may leave a team lookup. Street, venue, house
+  // number, postal code and coordinates never become a fallback.
+  @visibleForTesting
+  static String? areaName(geo.Placemark place) {
+    final names = [place.administrativeArea, place.subAdministrativeArea, place.locality, place.subLocality]
+        .whereType<String>().map((v) => v.trim()).where((v) => v.isNotEmpty).toSet();
+    final area = names.join(' ');
+    return area.isEmpty || area.length > 120 || _voiceControl.hasMatch(area) ? null : area;
+  }
+
   DeviceActions({
     this.previewSpeech,
     @visibleForTesting DeviceCalendar? calendar,
@@ -882,6 +893,15 @@ class DeviceActions {
           return _unavailable;
         }
         final position = await Geolocator.getCurrentPosition(locationSettings: _locationSettings);
+        if (issued != _generation) return _cancelled;
+        if (body['areaOnly'] == true) {
+          final places = await geo.Geocoding()
+              .placemarkFromCoordinates(position.latitude, position.longitude)
+              .timeout(_locationSettings.timeLimit!);
+          if (issued != _generation) return _cancelled;
+          final area = places.map(areaName).whereType<String>().firstOrNull;
+          return area == null ? _unavailable : (status: 200, value: {'area': area});
+        }
         return (
           status: 200,
           value: '${position.latitude.toStringAsFixed(3)}, ${position.longitude.toStringAsFixed(3)}',

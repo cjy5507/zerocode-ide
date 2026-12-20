@@ -126,6 +126,8 @@ self.phoneWork = function phoneWork(context) {
    * as vercel/streamdown's remend does, so half a fence or a lone backtick
    * never shows as raw marks. A block drawn before stays the same node. */
   const FENCE = /^ {0,3}(`{3,}|~{3,})\s*([^\s`]*)/;
+  // A masked PC attachment has no safe destination to open on the phone.
+  const LOCAL_ATTACHMENT = /^!?\[([^\[\]\n]{1,160}?)(?:\]\(?\s*|\s+)\[redacted\]\)?$/i;
   const BULLET = /^\s*[-*+•]\s+/;
   const NUMBER = /^\s*\d+[.)]\s+/;
   const QUOTE = /^ {0,3}> ?/;
@@ -187,7 +189,18 @@ self.phoneWork = function phoneWork(context) {
       if (fence) {
         let end = i + 1;
         while (end < lines.length && !closes(lines[end], fence[1])) end++;
-        out.push({ kind: "code", lang: fence[2], closed: end < lines.length, text: lines.slice(i + 1, end).join("\n"), src: lines.slice(i, end + 1).join("\n"), at: starts[i] });
+        const block = { kind: "code", lang: fence[2], closed: end < lines.length, text: lines.slice(i + 1, end).join("\n"),
+          src: lines.slice(i, end + 1).join("\n"), at: starts[i] };
+        if (block.closed && /^(?:text|plaintext|ascii)?$/i.test(block.lang)) {
+          block.bars = self.AnswerCharts.parseTextBars(block.text);
+          if (block.bars && out.at(-1)?.image) {
+            const caption = out.pop();
+            block.bars.title = caption.text;
+            block.src = caption.src + "\n" + block.src;
+            block.at = caption.at;
+          }
+        }
+        out.push(block);
         i = end + 1;
         continue;
       }
@@ -202,6 +215,11 @@ self.phoneWork = function phoneWork(context) {
         i = table.end;
         continue;
       }
+      const local = LOCAL_ATTACHMENT.exec(line.trim());
+      if (local) {
+        out.push({ kind: "local", image: line.trimStart().startsWith("!"), text: local[1], src: line, at: starts[i++] });
+        continue;
+      }
       const heading = HEADING.exec(line);
       if (RULE.test(line) || heading) {
         out.push(heading ? { kind: "h", text: heading[1], src: line, at: starts[i] } : { kind: "hr", src: line, at: starts[i] });
@@ -214,7 +232,7 @@ self.phoneWork = function phoneWork(context) {
       let end = i + 1;
       for (; end < lines.length; end++) {
         const next = lines[end];
-        if (!next.trim() || FENCE.test(next) || HEADING.test(next) || RULE.test(next)) break;
+        if (!next.trim() || FENCE.test(next) || HEADING.test(next) || RULE.test(next) || LOCAL_ATTACHMENT.test(next.trim())) break;
         if (tableAt(lines, end, open)) break;
         const nextKind = kindOf(next);
         if (nextKind !== kind && !(nextKind === "p" && (kind === "ul" || kind === "ol"))) break;
@@ -642,6 +660,7 @@ self.phoneWork = function phoneWork(context) {
     if (block.kind === "hr") return node("hr", "work-md-rule");
     if (block.kind === "h") return node("h3", "work-md-h", ...inline(block.text, open));
     if (block.kind === "quote") return node("blockquote", "work-md-quote", node("p", "", ...inline(block.text, open)));
+    if (block.kind === "local") return node("p", "work-sub", block.text, " · ", t("figure.pcOnly"));
     if (block.kind === "p") return node("p", "", ...inline(block.text, open));
     const list = node(block.kind, "work-md-list", ...block.items.map((item, i) =>
       node("li", "", ...inline(item, open && i === block.items.length - 1))));
@@ -1435,6 +1454,16 @@ self.phoneWork = function phoneWork(context) {
         root.querySelector(".work-items")?.prepend(empty(t("work.changed")));
         return;
       }
+      // Only an explicit press can arm this conversation's next turn. An
+      // intervening question, changed grant, offline list or exit disarms it.
+      const queued = flow.queued;
+      if (queued && !canWait(pane, queued)) {
+        flow.queued = null;
+        if (sameDraft(pane, queued) && ["idle", "done"].includes(pane.group) && keyOf(pane)) {
+          void sendOrder(pane.id, queued.seat);
+          return;
+        }
+      }
       updateDetail(pane);
     }
   }
@@ -2077,7 +2106,7 @@ self.phoneWork = function phoneWork(context) {
       const status = stateMark(pane);
       if (writing) status.textContent = t("assistant.writing");
       detail.meta.replaceChildren(agentMark(pane.agent), status, node("span", "", details(pane, sourceOf(pane), pane.name)));
-      if (detail.live.length && detail.group !== pane.group) drawLog();
+      if (detail.group && detail.group !== pane.group) drawLog();
       detail.group = pane.group;
       detail.links.replaceChildren(...links.map((p) =>
         button("work-link", t(p.id === pane.review?.parent ? "work.parent" : "work.child") + " · " + label(p),
@@ -2109,6 +2138,18 @@ self.phoneWork = function phoneWork(context) {
     return words === key ? t("work.draftHelp") : words;
   }
 
+  function sameDraft(pane, draft) {
+    return draft === orders.get(pane.id) && pane.instructSeat === draft.seat && pane.review?.seat &&
+      draft.target === "follow" && !draft.sending && !draft.retry && !draft.note &&
+      !issue(draft.text.trim()) && !pane.waiting && !pane.review.readOnly && !document.hidden && !isOffline();
+  }
+
+  function canWait(pane, draft) {
+    const blocked = pane.review?.instructBlocked;
+    return pane.group === "working" && !keyOf(pane) && (!blocked || blocked === "pane-busy") &&
+      sameDraft(pane, draft);
+  }
+
   function composer(pane, draft) {
     const destination = node("select", "work-target");
     destination.setAttribute("aria-label", t("instruct.target"));
@@ -2125,6 +2166,13 @@ self.phoneWork = function phoneWork(context) {
     let becameReady = false;
     const check = button("work-link", t("work.draftCheck"), recheck);
     check.hidden = true;
+    const later = button("work-suggestion", t("work.queue"), () => {
+      const active = current();
+      if (!active || !later.isConnected || !draft.text.trim() || !canWait(active, draft)) return;
+      flow.queued = flow.queued === draft ? null : draft;
+      paint(active);
+    });
+    const actions = node("div", "work-line", check, later);
     const editor = node("div", "work-editor", box, send);
     const suggestions = node("div", "work-suggestions");
     for (const key of ["work.test", "work.summarize"]) {
@@ -2135,7 +2183,7 @@ self.phoneWork = function phoneWork(context) {
       }));
     }
     flow.controls.replaceChildren(node("div", "work-compose",
-      node("div", "work-line work-target-row", destination, help), editor, note, check, suggestions));
+      node("div", "work-line work-target-row", destination, help), editor, note, actions, suggestions));
 
     function deliver() {
       if (draft.sending || send.disabled || isOffline()) return;
@@ -2160,6 +2208,7 @@ self.phoneWork = function phoneWork(context) {
     }
 
     function sync() {
+      flow.queued = null;
       draft.text = box.value;
       draft.target = destination.value;
       draft.note = "";
@@ -2200,13 +2249,19 @@ self.phoneWork = function phoneWork(context) {
       if (draft.sending || draft.note || error) becameReady = false;
       suggestions.hidden = !!draft.text || draft.target !== "follow" || !!draft.note;
       const state = active.review?.steer ? "work.steer" : "work.ready";
-      help.textContent = ready ? t(state) : t("work.draft");
+      const queued = flow.queued === draft;
+      later.hidden = !canWait(active, draft);
+      later.disabled = !draft.text.trim();
+      later.textContent = t(queued ? "work.unqueue" : "work.queue");
+      help.textContent = t(ready ? state : queued ? "work.queued" : !later.hidden ? "group.working" : "work.draft");
       send.disabled = draft.sending || !draft.target || !draft.text.trim() || !!error || !ready || isOffline();
       check.hidden = !pending || !canRefresh;
+      actions.hidden = check.hidden && later.hidden;
       check.disabled = checking || draft.sending || isOffline();
       check.setAttribute("aria-busy", String(checking));
       const message = error || (draft.note ? t(`instruct.${draft.note}`, { time: clock(draft.at) })
-        : pending ? draftHelp(active.review.instructBlocked)
+        : queued ? t("work.queueHint")
+        : pending ? draftHelp(active.review.instructBlocked || (active.group === "working" ? "pane-busy" : ""))
         : becameReady ? t("work.draftReady")
         : ready && draft.target && draft.target !== "follow" ? t("instruct.targetHelp") : "");
       if (note.textContent !== message) note.textContent = message;
@@ -2381,6 +2436,16 @@ self.phoneWork = function phoneWork(context) {
       const words = t(flow.waiting ? "work.loading" : flow.failed ? "work.readError" : "work.empty");
       extra("empty", words, () => empty(words));
     }
+    // A working PC may have nothing to stream yet. Never infer tool
+    // activity from an old transcript entry or keep it after a request.
+    if (tab === "all" && !flow.waiting && !flow.failed && !flow.more && !isOffline() &&
+        current()?.group === "working" && !hasReply(flow.live) && flow.rows.at(-1)?.role !== "assistant") {
+      extra("preparing", "", () => {
+        const status = node("p", "work-progress", t("assistant.preparing"));
+        status.setAttribute("role", "status");
+        return status;
+      });
+    }
     if (flow.more) extra("later", "", () => button("work-link", t("work.later"), () => readLog()));
     flow.nodes = next;
     place(log, items);
@@ -2466,6 +2531,10 @@ self.phoneWork = function phoneWork(context) {
   });
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) {
+      if (flow?.queued) {
+        flow.queued = null;
+        flow.composer?.(current());
+      }
       clearTimer();
       assistant.pause();
     } else {

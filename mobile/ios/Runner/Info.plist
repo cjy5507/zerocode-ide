@@ -62,7 +62,7 @@
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>Choose one photo to preview before sharing it with your assistant.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
-	<string>Add your approximate location to a draft when you ask for it.</string>
+	<string>Use your approximate location for a draft or to find nearby places on request. You choose whether to share the area name with your team.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Dictate a request and review it before sending it to your selected AI.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
