@@ -1,0 +1,725 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:zeroide_mobile/src/assistant_memory.dart';
+import 'package:zeroide_mobile/src/assistant_team.dart';
+import 'package:zeroide_mobile/src/direct_assistant.dart';
+import 'package:zeroide_mobile/src/oauth_flow.dart';
+import 'package:zeroide_mobile/src/proactive_alerts.dart';
+
+import 'direct_assistant_test.dart'
+    show
+        FakeDevice,
+        FakeProvider,
+        geminiCall,
+        geminiReply,
+        googleLogin,
+        hold,
+        later,
+        post,
+        readUntil,
+        responses,
+        secret,
+        settled;
+import 'fake_google_sign_in.dart';
+import 'fakes.dart';
+
+class _Web extends SafeHttp {
+  final searches = <String>[];
+  final pages = <Uri>[];
+
+  @override
+  Future<String?> fetchPage(Uri uri, {Future<List<InternetAddress>> Function(String host)? lookupHost}) async {
+    pages.add(uri);
+    return jsonEncode({'title': 'Article', 'url': uri.toString(), 'text': 'Page contents', 'truncated': true});
+  }
+
+  @override
+  Future<String?> lookup(String query, {String base = '', String? htmlBase, String? newsBase}) async {
+    searches.add(query);
+    return jsonEncode({
+      'news': [
+        {'title': 'Public facts', 'url': 'https://example.com/item'},
+        {'title': 'Blocked', 'url': 'javascript:alert(1)'},
+      ],
+    });
+  }
+}
+
+const lead = DirectProvider.googleGemini;
+const a = DirectProvider.anthropicApi;
+const b = DirectProvider.openAiApi;
+const claude = OAuthCredential(provider: a, accessToken: secret, expiresAtMs: later);
+const codex = OAuthCredential(
+  provider: b,
+  accessToken: secret,
+  refreshToken: 'test-refresh',
+  expiresAtMs: later,
+  accountId: 'test-user',
+);
+final plan = jsonEncode({
+  'assignments': [
+    {'member': a.id, 'task': 'Compare travel times', 'query': 'Rail timetable'},
+    {'member': b.id, 'task': 'Compare prices', 'query': 'Ticket prices'},
+  ],
+});
+
+List<String> claudeText(String words) => [
+  jsonEncode({
+    'type': 'content_block_start',
+    'index': 0,
+    'content_block': {'type': 'text', 'text': words},
+  }),
+  jsonEncode({
+    'type': 'message_delta',
+    'delta': {'stop_reason': 'end_turn'},
+  }),
+];
+List<String> codexText(String words) => [
+  responses('response.output_item.done', {
+    'output_index': 0,
+    'item': {
+      'type': 'message',
+      'content': [
+        {'type': 'output_text', 'text': words},
+      ],
+    },
+  }),
+  responses('response.completed'),
+];
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  HttpOverrides.global = null;
+  late FakeProvider gemini, anthropic, openai;
+  late DirectAssistantService direct;
+  late _Web web;
+  late FakeVault vault;
+  setUp(() async {
+    gemini = await FakeProvider.start();
+    anthropic = await FakeProvider.start();
+    openai = await FakeProvider.start();
+    vault = FakeVault();
+    web = _Web();
+    final store = AssistantMemoryStore(vault);
+    await store.configure(const AssistantPreferences(soul: 'private-soul', usePersonal: true));
+    await store.save('private-memory');
+    direct = DirectAssistantService(
+      store: OAuthCredentialStore(vault),
+      memory: store,
+      threads: AssistantThreadStore(vault),
+      web: web,
+      client: DirectLlmClient(
+        endpoints: DirectEndpoints(
+          chatGpt: openai.endpoints.chatGpt,
+          anthropic: anthropic.endpoints.anthropic,
+          gemini: gemini.endpoints.gemini,
+        ),
+        allow: (uri) => uri.host == '127.0.0.1',
+      ),
+    );
+    await direct.load();
+    for (final credential in [await googleLogin(FakeGoogleSignInSdk()), claude, codex]) {
+      await direct.connect(credential);
+    }
+    direct.select(lead.id);
+    direct.device = FakeDevice((_, _) => throw StateError('unexpected phone action')).call;
+    await post(direct, {'action': 'setAutomation', 'on': true});
+  });
+  tearDown(() async {
+    direct.dispose();
+    for (final host in [gemini, anthropic, openai]) {
+      host.release();
+      await host.close();
+    }
+  });
+
+  test('manual search and read stay in the sheet, scoped to the current access grant', () async {
+    const request = {'action': 'checkWeb', 'tool': 'web_search', 'input': 'public transport'};
+    final result = await post(direct, request);
+    expect(web.searches, ['public transport']);
+    expect(result['sources'], [
+      {'title': 'Public facts', 'url': 'https://example.com/item', 'kind': 'search'},
+    ]);
+    final read = await post(direct, {...request, 'tool': 'web_fetch', 'input': 'https://example.com/item'});
+    expect(read['sources'].single['kind'], 'page');
+    expect(read['excerpt'], 'Page contents');
+    expect(read['truncated'], isTrue);
+    for (final input in ['file:///document', 'https://localhost/', 'http://example.com/']) {
+      expect((await direct.apply({...request, 'tool': 'web_fetch', 'input': input, 'key': direct.key})).status, 400);
+    }
+    expect(web.pages, [Uri.parse('https://example.com/item')]);
+    expect((await direct.apply({...request, 'tool': 'url_open', 'key': direct.key})).status, 400);
+    await post(direct, {'action': 'setAutomation', 'on': false});
+    expect((await direct.apply({...request, 'key': direct.key})).status, 409);
+    expect(web.searches, hasLength(1));
+    expect((await post(direct, {'action': 'read'}))['page']['events'], isEmpty);
+    expect(gemini.asked, isEmpty);
+  });
+
+  test('only a successful tool read upgrades a result, even for a local-only account', () async {
+    const url = 'https://example.com/item';
+    gemini.replies
+      ..add(geminiCall('web_search', {'query': 'public transport'}))
+      ..add(geminiCall('web_fetch', {'url': url}))
+      ..add(geminiReply({'text': 'Here is a different link https://example.org/other'}));
+    await post(direct, {'action': 'send', 'text': 'Compare two routes'});
+    final result = await settled(direct);
+    expect(result['events'].last['sources'], [
+      {'title': 'Article', 'url': url, 'kind': 'page'},
+    ]);
+    expect(jsonEncode(gemini.asked.last.body), isNot(contains('Page contents')));
+    gemini.replies.add(geminiReply({'text': 'hello'}));
+    await post(direct, {'action': 'send', 'text': 'hello'});
+    expect((await settled(direct))['events'].last['sources'], isNull);
+  });
+
+  test(
+    'Google learns a fixed style, Claude and Codex reuse it, and private text never goes to native Google',
+    () async {
+      const words = 'Always put the conclusion first';
+      gemini.replies
+        ..add(geminiCall('remember_style', {'format': 'first', 'evidence': words}))
+        ..add(geminiReply({'text': 'OK'}));
+      await post(direct, {'action': 'send', 'text': words});
+      expect((await settled(direct))['styleUpdated'], true);
+      final instruction = ReplyStyle.first.instruction;
+      expect(jsonEncode(gemini.asked.last.body['systemInstruction']), contains(instruction));
+      expect(gemini.asked.map((one) => jsonEncode(one.body)).join(), isNot(contains('private-')));
+      anthropic.replies.add(claudeText('hello'));
+      openai.replies.add(codexText('hello'));
+      for (final p in [a, b]) {
+        direct.select(p.id);
+        await post(direct, {'action': 'send', 'text': 'hi'});
+        expect((await settled(direct))['status'], 'idle');
+      }
+      for (final system in [anthropic.asked.single.body['system'], openai.asked.single.body['instructions']]) {
+        expect(jsonEncode(system), contains(instruction));
+        expect(jsonEncode(system), contains('private-memory'));
+        expect(jsonEncode(system), contains('private-soul'));
+      }
+    },
+  );
+
+  test('a previous single-chat choice migrates as a reusable roster without activating new chats', () async {
+    final saved = {
+      'lead': lead.id,
+      'ids': [a.id, b.id],
+      'search': false,
+      'discuss': true,
+    };
+    vault.data[AssistantThreadStore.key] = jsonEncode({
+      'v': 1,
+      'threads': [
+        {'id': 'last', 'at': 1, 'keptTeam': saved, 'log': []},
+      ],
+    });
+    final book = await AssistantThreadStore(vault).load();
+    expect(book.teams[lead.id], {...saved, 'enabled': false});
+    expect(book.threads.single.toJson().containsKey('keptTeam'), isFalse);
+  });
+
+  test('team stays with its lead across chats and disabling retains the setup', () async {
+    final members = [a.id, b.id];
+    final initialKey = direct.key;
+    final saved = await post(direct, {'action': 'setTeam', 'team': members, 'search': true, 'discuss': true});
+    final expected = {'lead': lead.id, 'ids': members, 'search': true, 'discuss': true, 'enabled': true};
+    expect(saved['teamPreset'], expected);
+    expect(saved['key'], isNot(initialKey));
+    expect(gemini.asked, isEmpty);
+    expect((await direct.apply({'action': 'send', 'key': initialKey, 'text': 'stale', 'team': members})).status, 409);
+    for (final question in ['Compare rail services', 'How about weekends?']) {
+      final key = direct.key;
+      gemini.replies
+        ..add(geminiReply({'text': plan}))
+        ..add(geminiReply({'text': 'Together'}));
+      anthropic.replies
+        ..add(claudeText('schedule'))
+        ..add(claudeText('timing'));
+      openai.replies
+        ..add(codexText('cost'))
+        ..add(codexText('tickets'));
+      await post(direct, {'action': 'send', 'text': question, 'team': members, 'search': true, 'discuss': true});
+      expect((await settled(direct))['team']['phase'], 'done');
+      expect(direct.key, isNot(key));
+      expect(direct.describe()['teamPreset'], expected);
+    }
+    expect(anthropic.asked, hasLength(4));
+    expect(openai.asked, hasLength(4));
+    expect(web.searches, hasLength(4));
+    final id = ((await post(direct, {'action': 'threads'}))['threads'] as List).single['id'];
+    expect((await post(direct, {'action': 'newThread'}))['teamPreset'], expected);
+    final resumed = DirectAssistantService(
+      store: OAuthCredentialStore(vault),
+      threads: AssistantThreadStore(vault),
+      client: gemini.client(),
+    );
+    addTearDown(resumed.dispose);
+    await resumed.load();
+    resumed.select(a.id);
+    expect((await post(resumed, {'action': 'openThread', 'id': id}))['teamPreset'], isNull);
+    resumed.select(lead.id);
+    expect((await post(resumed, {'action': 'openThread', 'id': id}))['teamPreset'], expected);
+    final off = {...expected, 'enabled': false};
+    expect((await post(resumed, {'action': 'setTeam', 'team': null}))['teamPreset'], off);
+    expect((await AssistantThreadStore(vault).load()).teams[lead.id], off);
+    expect((await post(resumed, {'action': 'newThread'}))['teamPreset'], off);
+    resumed.device = FakeDevice((_, _) => throw StateError('unexpected device action')).call;
+    expect(
+      (await post(resumed, {'action': 'setTeam', 'team': members, 'search': true, 'discuss': true}))['teamPreset'],
+      expected,
+    );
+  });
+
+  test('lost access and changed participants do not reuse a saved selection', () async {
+    final select = {
+      'action': 'setTeam',
+      'key': direct.key,
+      'team': [a.id, b.id],
+      'discuss': true,
+    };
+    for (final list in [
+      [a.id, a.id],
+      [a.id, lead.id],
+      ['ide:claude', b.id],
+    ]) {
+      expect((await direct.apply({...select, 'team': list})).status, 409);
+    }
+    await post(direct, {'action': 'setAutomation', 'on': false});
+    expect((await direct.apply({...select, 'search': true})).status, 409);
+    expect((await direct.apply(select)).status, 200);
+    final oldKey = direct.key;
+    await direct.connect(const OAuthCredential(provider: a, accessToken: 'replacement-test-credential'));
+    expect(direct.describe()['teamPreset'], isNull);
+    expect(
+      (await direct.apply({
+        'action': 'send',
+        'text': 'old',
+        'key': oldKey,
+        'team': [a.id, b.id],
+      })).status,
+      409,
+    );
+    expect(gemini.asked, isEmpty);
+  });
+
+  Future<void> start({bool search = true, bool discuss = false}) async {
+    gemini.replies.add(geminiReply({'text': plan}));
+    anthropic.replies.add([hold, ...claudeText('rail takes two hours')]);
+    openai.replies.add([hold, ...codexText('ticket costs ten')]);
+    await post(direct, {
+      'action': 'send',
+      'text': 'Compare rail services',
+      'team': [a.id, b.id],
+      'search': search,
+      'discuss': discuss,
+    });
+    await Future.wait([anthropic.waitFor(1), openai.waitFor(1)]).timeout(const Duration(seconds: 5));
+  }
+
+  test('the lead resolves a short clarification in context without forwarding the transcript', () async {
+    const goal = '여성용 지갑 추천, 예산 70만 원';
+    const clarification = '지폐를 접어서 보관해도 괜찮나요?';
+    const answer = '반으로 접어 넣어요';
+    const focus = '70만 원 안에서 지폐를 반으로 접어 넣을 여성용 지갑';
+    gemini.replies.add(geminiReply({'text': clarification}));
+    await post(direct, {'action': 'send', 'text': goal});
+    await settled(direct);
+    final resolved = jsonEncode({
+      'focus': focus,
+      'assignments': [
+        {'member': a.id, 'task': '반으로 접은 지폐를 담는 반지갑을 비교해 주세요.'},
+      ],
+    });
+    gemini.replies
+      ..add(geminiReply({'text': resolved}))
+      ..add(geminiReply({'text': '반지갑으로 좁혀 볼게요.'}));
+    anthropic.replies.add(claudeText('접은 지폐는 반지갑에 들어가요.'));
+    await post(direct, {
+      'action': 'send',
+      'text': answer,
+      'team': [a.id],
+      'search': false,
+    });
+    final page = await settled(direct);
+    expect(page['team']['phase'], 'done');
+    final planning = jsonEncode(gemini.asked[1].body);
+    for (final item in [goal, clarification, answer]) {
+      expect(planning, contains(item));
+    }
+    final worker = jsonEncode(anthropic.asked.single.body);
+    expect(worker, isNot(contains(goal)));
+    expect(worker, isNot(contains(clarification)));
+    expect(worker, isNot(contains('private-memory')));
+    expect(worker, contains('반지갑'));
+    expect(jsonEncode(gemini.asked.last.body), contains(focus));
+    expect(gemini.asked, hasLength(3), reason: 'no extra call on a short follow-up');
+  });
+
+  test('synthesis keeps exact prior team constraints even when a new plan omits its focus', () async {
+    direct.select(a.id);
+    final assignment = jsonEncode({
+      'assignments': [
+        {'member': b.id, 'task': 'Compare wallet sizes.'},
+      ],
+    });
+    Future<void> ask(String question, String reply) async {
+      anthropic.replies
+        ..add(claudeText(assignment))
+        ..add(claudeText(reply));
+      openai.replies.add(codexText('A compact wallet fits.'));
+      await post(direct, {
+        'action': 'send', 'text': question, 'team': [b.id], 'search': false,
+      });
+      expect((await settled(direct))['status'], 'idle');
+    }
+
+    const original = '여성용 선물, 예산은 70만 원';
+    const correction = '60만 원으로 바꿀게';
+    const clarifier = '지폐는 어떻게 보관하세요?';
+    const latest = '반 접어서 넣어요';
+    await ask(original, '취향도 알려 주세요.');
+    await ask(correction, clarifier);
+    final saved = (await AssistantThreadStore(vault).load()).threads.first;
+    expect(saved.log.first['teamLead'], a.id);
+    await post(direct, {'action': 'openThread', 'id': saved.id});
+    await ask(latest, '작은 반지갑으로 추천할게요.');
+    final finalInput = jsonEncode(anthropic.asked.last.body['messages']);
+    for (final text in [original, correction, clarifier, latest]) {
+      expect(finalInput, contains(text));
+    }
+    expect(jsonEncode(openai.asked.last.body), isNot(contains(original)));
+    expect(jsonEncode(openai.asked.last.body), isNot(contains(clarifier)));
+    expect(anthropic.asked, hasLength(6));
+  });
+
+  test('removing a teammate then going solo preserves the lead’s evidence without calling removed models', () async {
+    const original = 'Compare compact wallets';
+    const answer = 'My recommendation is the first option.';
+    const finding = 'Option B has a folded cash pocket.';
+    gemini.replies
+      ..add(geminiReply({'text': plan}))
+      ..add(geminiReply({'text': 'Two candidates'}));
+    anthropic.replies.add(claudeText('First report'));
+    openai.replies.add(codexText('Second report'));
+    await post(direct, {'action': 'setTeam', 'team': [a.id, b.id]});
+    await post(direct, {'action': 'send', 'team': [a.id, b.id], 'text': original});
+    await settled(direct);
+    await post(direct, {'action': 'setTeam', 'team': [a.id]});
+    final reduced = jsonEncode({
+      'focus': 'Keep folded bills under the revised budget',
+      'assignments': [{'member': a.id, 'task': 'Compare the cash pocket.'}],
+    });
+    gemini.replies
+      ..add(geminiReply({'text': reduced}))
+      ..add(geminiReply({'text': answer}));
+    anthropic.replies.add(claudeText('$answer\n\n$finding'));
+    await post(direct, {'action': 'send', 'team': [a.id], 'text': 'I fold the bills in half.'});
+    await settled(direct);
+    final scope = direct.describe()['scope'];
+    await post(direct, {'action': 'setTeam', 'team': null});
+    gemini.replies.add(geminiReply({'text': 'Option B.'}));
+    await post(direct, {'action': 'send', 'text': 'What about the second one?'});
+    final page = await settled(direct);
+    expect(direct.describe()['scope'], scope);
+    final body = jsonEncode(gemini.asked.last.body['contents']);
+    expect(body, contains(original));
+    expect(body, contains(answer));
+    expect(body, contains(finding));
+    expect(body, contains('revised budget'));
+    expect(jsonEncode(page['events']), isNot(contains(finding)));
+    expect(body, isNot(contains('private-memory')));
+    expect(gemini.asked, hasLength(5));
+    expect(anthropic.asked, hasLength(2));
+    expect(openai.asked, hasLength(1));
+
+    final id = ((await post(direct, {'action': 'threads'}))['threads'] as List).single['id'];
+    final resumed = DirectAssistantService(
+      store: OAuthCredentialStore(vault),
+      threads: AssistantThreadStore(vault),
+      client: gemini.client(),
+    );
+    addTearDown(resumed.dispose);
+    await resumed.load();
+    resumed.select(lead.id);
+    await post(resumed, {'action': 'openThread', 'id': id});
+    gemini.replies.add(geminiReply({'text': 'Got it.'}));
+    await post(resumed, {'action': 'send', 'text': 'What did the reviewer notice?'});
+    await settled(resumed);
+    expect(jsonEncode(gemini.asked.last.body['contents']), contains(finding));
+    await post(resumed, {'action': 'newThread'});
+    gemini.replies.add(geminiReply({'text': 'A new chat.'}));
+    await post(resumed, {'action': 'send', 'text': 'Start over.'});
+    expect((await settled(resumed))['status'], 'idle');
+    expect(jsonEncode(gemini.asked.last.body), isNot(contains(finding)));
+  });
+
+  test('a Google thread resumes its own dialogue and never another account’s messages', () async {
+    const fact = 'The gift should fit a coat pocket';
+    gemini.replies.add(geminiReply({'text': 'Got it.'}));
+    await post(direct, {'action': 'send', 'text': fact});
+    await settled(direct);
+    final id = ((await post(direct, {'action': 'threads'}))['threads'] as List).single['id'];
+    final resumed = DirectAssistantService(
+      store: OAuthCredentialStore(vault),
+      threads: AssistantThreadStore(vault),
+      client: gemini.client(),
+    );
+    addTearDown(resumed.dispose);
+    await resumed.load();
+    for (final same in [true, false]) {
+      if (!same) {
+        await resumed.connect(await googleLogin(FakeGoogleSignInSdk(
+          user: const NativeGoogleUser(id: 'other', email: 'other@example.test'),
+        )));
+      }
+      resumed.select(lead.id);
+      await post(resumed, {'action': 'openThread', 'id': id});
+      gemini.replies.add(geminiReply({'text': 'Answer'}));
+      await post(resumed, {'action': 'send', 'text': 'What size?'});
+      await settled(resumed);
+      final body = jsonEncode(gemini.asked.last.body);
+      expect(body.contains(fact), same);
+      expect(body, isNot(contains('private-memory')));
+      expect(body, isNot(contains('private-soul')));
+    }
+  });
+
+  test('a long conversation compacts once, keeps the latest exchange and resumes from the checkpoint', () async {
+    direct.select(a.id);
+    const first = 'Budget 700000';
+    for (var i = 0; i < AssistantThreadStore.maxEntries ~/ 2; i++) {
+      anthropic.replies.add(claudeText('reply-$i'));
+      await post(direct, {'action': 'send', 'text': i == 0 ? first : 'question-$i'});
+      await settled(direct);
+    }
+    final count = anthropic.asked.length;
+    const brief = 'Keep the budget at 700000.';
+    anthropic.replies
+      ..add([hold, ...claudeText(brief)])
+      ..add(claudeText('combined'));
+    await post(direct, {'action': 'send', 'text': 'Which one?'});
+    await anthropic.waitFor(count + 1).timeout(const Duration(seconds: 3));
+    final page = (await post(direct, {'action': 'read'}))['page'];
+    expect(page['compacting'], true);
+    final compress = jsonEncode(anthropic.asked.last.body);
+    expect(compress, contains(first));
+    expect(compress, isNot(contains('Which one?')));
+    expect(compress, isNot(contains('private-memory')));
+    expect(anthropic.asked.last.body['tools'] ?? const [], isEmpty);
+    anthropic.release();
+    final done = await settled(direct);
+    expect(done['summarized'], true);
+    expect(done['events'].first['text'], first, reason: 'visible history stays intact');
+    final request = jsonEncode(anthropic.asked.last.body['messages']);
+    expect(request, contains(brief));
+    expect(request, contains('reply-${count - 1}'));
+    expect(request, contains('Which one?'));
+    expect(request, isNot(contains(first)));
+    final saved = (await AssistantThreadStore(vault).load()).threads.first;
+    expect(saved.brief, brief);
+    expect(saved.covered, greaterThan(0));
+    await post(direct, {'action': 'openThread', 'id': saved.id});
+    anthropic.replies.add(claudeText('kept'));
+    await post(direct, {'action': 'send', 'text': 'continue'});
+    await settled(direct);
+    expect(jsonEncode(anthropic.asked.last.body['messages']), contains(brief));
+    expect(anthropic.asked.length, count + 3);
+    await post(direct, {'action': 'newThread'});
+    anthropic.replies.add(claudeText('clean'));
+    await post(direct, {'action': 'send', 'text': 'fresh'});
+    await settled(direct);
+    expect(jsonEncode(anthropic.asked.last.body), isNot(contains(brief)));
+  });
+
+  test('actual byte pressure compacts short logs and cancellation cannot write a late checkpoint', () async {
+    direct.select(a.id);
+    for (final question in ['first', 'second']) {
+      anthropic.replies.add(claudeText(question * (AssistantThreadStore.maxThreadBytes ~/ 8)));
+      await post(direct, {'action': 'send', 'text': question});
+      await settled(direct);
+    }
+    anthropic.replies.add([hold, ...claudeText('late summary')]);
+    await post(direct, {'action': 'send', 'text': 'follow-up'});
+    await anthropic.waitFor(3).timeout(const Duration(seconds: 3));
+    expect((await post(direct, {'action': 'read'}))['page']['compacting'], true);
+    await post(direct, {'action': 'cancel'});
+    anthropic.release();
+    await settled(direct);
+    expect((await AssistantThreadStore(vault).load()).threads.first.brief, isEmpty);
+    expect(anthropic.asked, hasLength(3));
+  });
+
+  test('one plan, two concurrent workers, one synthesis, no history or device tools shared', () async {
+    gemini.replies.add(geminiReply({'text': 'private-history'}));
+    await post(direct, {'action': 'send', 'text': 'private-first'});
+    await settled(direct);
+    await start();
+    expect(web.searches, unorderedEquals(['Rail timetable', 'Ticket prices']));
+    final working = (await post(direct, {'action': 'read'}))['page'];
+    expect(working['team']['phase'], 'research');
+    expect(working['team']['jobs'].map((e) => e['state']), ['working', 'working']);
+    for (final host in [anthropic, openai]) {
+      final body = host.asked.single.body;
+      expect(jsonEncode(body), isNot(contains('private-')));
+      expect(body['tools'] ?? const [], isEmpty);
+      expect(jsonEncode(body), contains('Public facts'));
+    }
+    gemini.replies.add(geminiReply({'text': 'Here is the combined answer.'}));
+    openai.release();
+    await Future<void>.delayed(const Duration(milliseconds: 40));
+    expect(gemini.asked.length, 2, reason: 'the slow report is not done');
+    anthropic.release();
+    final page = await settled(direct);
+    expect(page['team']['phase'], 'done');
+    expect(page['team']['jobs'][0]['sources'], ['https://example.com/item']);
+    expect(page['events'].last['text'], 'Here is the combined answer.');
+    expect(gemini.asked.length, 3);
+    final combined = jsonEncode(gemini.asked.last.body);
+    expect(combined, contains('rail takes two hours'));
+    expect(combined, contains('ticket costs ten'));
+    expect(combined, isNot(contains('private-')));
+    expect(combined, isNot(contains('javascript:')));
+  });
+
+  test('discussion streams each response to its own speaker and passes the exchange to the lead', () async {
+    await start(search: false, discuss: true);
+    final events = claudeText('');
+    anthropic.replies.add([
+      events.first,
+      jsonEncode({
+        'type': 'content_block_delta',
+        'index': 0,
+        'delta': {'type': 'text_delta', 'text': 'Two hours excludes the transfer.'},
+      }),
+      hold,
+      events.last,
+    ]);
+    openai.replies.add(codexText('Agreed. Add the transfer fee.'));
+    gemini.replies.add(geminiReply({'text': 'Include time and cost of the transfer.'}));
+    openai.release();
+    anthropic.release();
+    await anthropic.waitFor(2).timeout(const Duration(seconds: 5));
+    expect(jsonEncode(anthropic.asked.last.body), contains('ticket costs ten'));
+    expect(anthropic.asked.last.body['tools'] ?? [], isEmpty);
+    expect(openai.asked.length, 1);
+    final reading = await readUntil(direct, (p) => p['team']['jobs'][0]['draft'] != null);
+    expect(reading['team']['phase'], 'discussion');
+    expect(reading['team']['jobs'][0]['replyTo'], b.label);
+    expect(reading['live'], '');
+    anthropic.release();
+    final page = await settled(direct);
+    expect(page['team']['phase'], 'done');
+    expect(page['team']['jobs'][1]['replyTo'], a.label);
+    expect(jsonEncode(openai.asked.last.body), contains('Two hours excludes the transfer.'));
+    final combined = jsonEncode(gemini.asked.last.body);
+    expect(combined, contains('Two hours excludes the transfer.'));
+    expect(combined, contains('Add the transfer fee.'));
+    expect(combined, isNot(contains('private-')));
+    expect(gemini.asked.length, 2);
+    expect(anthropic.asked.length, 2);
+    expect(openai.asked.length, 2);
+  });
+
+  test('a review failure preserves the research, and a stopped discussion never starts the next call', () async {
+    for (final stop in [true, false]) {
+      final team = ResearchTeam(lead: lead, members: [a, b], turn: 0, search: false, discuss: true);
+      var active = true;
+      var reviews = 0;
+      var summaries = 0;
+      final result = await team.run(
+        question: 'Check trains',
+        style: '',
+        now: DateTime.now(),
+        current: () => active,
+        changed: () {},
+        lookup: (_) => throw StateError('unexpected lookup'),
+        ask: (member, system, input, {onText}) async {
+          if (member == lead && team.phase == 'planning') return plan;
+          if (member == lead) {
+            summaries++;
+            expect(input, contains('original finding'));
+            return 'partial';
+          }
+          if (team.phase == 'research') {
+            onText?.call('original');
+            return 'original finding';
+          }
+          reviews++;
+          if (stop) {
+            active = false;
+            team.cancel();
+            onText?.call('late delta');
+            return 'late';
+          }
+          if (member == a) throw StateError('unavailable');
+          return 'correction';
+        },
+      );
+      expect(reviews, stop ? 1 : 2);
+      expect(summaries, stop ? 0 : 1);
+      expect(result, stop ? isNull : 'partial');
+      expect(team.phase, stop ? 'stopped' : 'partial');
+      expect(jsonEncode(team.view), isNot(contains('late delta')));
+    }
+  });
+
+  test('stop closes both streams and suppresses late reports and synthesis', () async {
+    await start(search: false);
+    await post(direct, {'action': 'cancel'});
+    openai.release();
+    anthropic.release();
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    final page = await settled(direct);
+    expect(page['status'], 'idle');
+    expect(page['team']['phase'], 'stopped');
+    expect(web.searches, isEmpty);
+    expect(gemini.asked, hasLength(1));
+    expect(jsonEncode(page), isNot(contains('ticket costs ten')));
+  });
+
+  test('a failed worker is counted separately and no plan can add a participant', () async {
+    final team = ResearchTeam(lead: lead, members: [a, b], turn: 0, search: false);
+    var leadCalls = 0;
+    final outcome = await team.run(
+      question: 'Check trains',
+      style: '',
+      now: DateTime.now(),
+      current: () => true,
+      changed: () {},
+      lookup: (_) => throw StateError('no queries allowed'),
+      ask: (member, system, input, {onText}) async {
+        if (member == lead) {
+          if (leadCalls++ == 0) return plan;
+          expect(input, contains('failed'));
+          expect(input, isNot(contains('private-error')));
+          return 'partial report';
+        }
+        if (member == a) throw StateError('private-error');
+        return 'ten';
+      },
+    );
+    expect(outcome, 'partial report');
+    expect(team.phase, 'partial');
+    expect(leadCalls, 2);
+    for (final members in [
+      [a.id, a.id],
+      [lead.id],
+      ['ide:claude'],
+      ['unknown'],
+      [],
+    ]) {
+      expect((await direct.apply({'action': 'send', 'key': direct.key, 'text': 'x', 'team': members})).status, 409);
+    }
+    gemini.replies.add(geminiReply({'text': plan.replaceAll(a.id, 'unknown')}));
+    await post(direct, {
+      'action': 'send',
+      'text': 'x',
+      'team': [a.id, b.id],
+    });
+    expect((await settled(direct))['status'], 'failed');
+    expect(openai.asked, isEmpty);
+    expect(anthropic.asked, isEmpty);
+  });
+}

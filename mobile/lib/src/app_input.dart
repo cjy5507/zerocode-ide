@@ -2,11 +2,11 @@ import 'dart:convert';
 
 import 'package:flutter/services.dart';
 
-import 'protocol.dart' show maxPhotoBase64;
+import 'protocol.dart' show maxAssistantTextBytes, maxPhotoBase64;
 
 /// Maximum UTF-8 byte length for text brought into the composer from another
 /// app or the clipboard.
-const maxAppInputTextBytes = 8000;
+const maxAppInputTextBytes = maxAssistantTextBytes;
 
 /// Maximum length of an exact iOS Shortcut name typed by the person.
 const maxShortcutNameLength = 100;

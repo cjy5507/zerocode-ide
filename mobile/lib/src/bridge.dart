@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'app_input.dart' show isValidJpegBase64, validateAppInputText;
 import 'proactive_alerts.dart' show osPermissionIds;
 import 'protocol.dart';
 
@@ -43,6 +44,7 @@ enum DeviceAction {
   requestPermissions,
   openSettings,
   pasteImage,
+  pickDocument,
   voiceSettings,
   setVoiceSettings,
 }
@@ -116,10 +118,14 @@ class PhoneBridge {
   /// Opens native account management. The page cannot choose a provider,
   /// pass credentials or see the result of a login.
   Future<void> Function()? openAccounts;
+  Future<void> Function()? openPersonalization;
+  Future<void> Function(String jpeg)? previewFigure;
+  Future<void> Function(String key, String prompt, String? photo)? openImageStudio;
+  Future<bool> Function()? hasUnsentInput;
 
   /// Only a standalone page can return to the start screen.
   void Function()? onHome;
-  bool _accountsOpen = false;
+  bool _panelOpen = false;
 
   bool get isClosed => _closed;
 
@@ -128,6 +134,10 @@ class PhoneBridge {
     onDevice = null;
     _listening = null;
     openAccounts = null;
+    openPersonalization = null;
+    previewFigure = null;
+    openImageStudio = null;
+    hasUnsentInput = null;
     onHome = null;
     _inFlight.clear();
   }
@@ -158,13 +168,30 @@ class PhoneBridge {
       onHome!();
       return;
     }
-    if (localControl && path == 'accounts' && openAccounts != null) {
-      if (_accountsOpen || _inFlight.length >= maxInFlight) {
+    // A preview is local like settings, with a single bounded picture.
+    // The page cannot specify a destination or trigger a share.
+    final preview = previewFigure;
+    final jpeg = body is Map<String, dynamic> && body.length == 1 ? body['jpeg'] : null;
+    final figure = known && method == 'DEVICE' && path == 'previewFigure' && onDevice != null;
+    final studio = openImageStudio;
+    final picture = known && method == 'DEVICE' && path == 'imageStudio' && onDevice != null;
+    final open = switch (path) {
+      'imageStudio' when picture && studio != null && body is Map<String, dynamic> && _isStudioDraft(body) =>
+        () => studio(body['key'] as String, body['text'] as String, body['photo'] as String?),
+      'previewFigure' when figure && preview != null && jpeg is String && isValidJpegBase64(jpeg) => () => preview(
+        jpeg,
+      ),
+      'accounts' => openAccounts,
+      'personalization' => openPersonalization,
+      _ => null,
+    };
+    if ((localControl || figure || picture) && open != null) {
+      if (_panelOpen || _inFlight.length >= maxInFlight) {
         _answer(id, 409, null);
         return;
       }
-      _accountsOpen = true;
-      unawaited(Future.sync(openAccounts!).catchError((Object _) {}).whenComplete(() => _accountsOpen = false));
+      _panelOpen = true;
+      unawaited(Future.sync(open).catchError((Object _) {}).whenComplete(() => _panelOpen = false));
       _answer(id, 200, null);
       return;
     }
@@ -177,7 +204,7 @@ class PhoneBridge {
         (action == DeviceAction.openLink && !_isOpenLinkBody(body)) ||
         (action == DeviceAction.permissions && !_isEmptyBody(body)) ||
         (action == DeviceAction.openSettings && !_isEmptyBody(body)) ||
-        (action == DeviceAction.pasteImage && !_isEmptyBody(body)) ||
+        ((action == DeviceAction.pasteImage || action == DeviceAction.pickDocument) && !_isEmptyBody(body)) ||
         (action == DeviceAction.voiceSettings && !_isEmptyBody(body)) ||
         (action == DeviceAction.setVoiceSettings && !_isVoiceSettingsBody(body)) ||
         (action == DeviceAction.requestPermissions && !_isRequestPermissionsBody(body)) ||
@@ -265,6 +292,18 @@ class PhoneBridge {
 
   static bool _isOpenLinkBody(Object? body) =>
       body is Map<String, dynamic> && body.length == 1 && body['url'] is String;
+
+  // The bridge can only open an editable local draft. Selection of the
+  // provider, creation and any export remain native user actions.
+  static bool _isStudioDraft(Map<String, dynamic> body) {
+    final key = body['key'];
+    final text = body['text'];
+    final photo = body['photo'];
+    return body.keys.every(const {'key', 'text', 'photo'}.contains) &&
+        key is String && key.isNotEmpty && key.length <= 128 &&
+        text is String && (text.isEmpty || validateAppInputText(text) != null) &&
+        (photo == null || photo is String && isValidJpegBase64(photo));
+  }
 
   static bool _isEmptyBody(Object? body) => body is Map<String, dynamic> && body.isEmpty;
 

@@ -602,6 +602,11 @@ class SafeHttp {
     if (raw.status != 200 || bytes == null) return null;
     final body = utf8.decode(bytes, allowMalformed: true);
     final mime = raw.mimeType ?? '';
+    // A binary document isn't a successfully read page. Keep the original
+    // link for the system viewer and never put raw bytes in a prompt.
+    if (mime == 'application/pdf' || mime.startsWith('image/') || body.startsWith('%PDF-') || body.contains('\x00')) {
+      return null;
+    }
     final isHtml =
         mime.contains('html') ||
         (mime.isEmpty && (body.contains('<html') || body.contains('<body') || body.contains('<p') || body.contains('<title')));

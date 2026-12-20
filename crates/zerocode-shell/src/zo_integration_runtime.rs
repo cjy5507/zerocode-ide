@@ -371,6 +371,8 @@ pub(crate) struct Integration {
     pub delivery: Value,
     pub transitions: VecDeque<Transition>,
     #[serde(skip)]
+    phone_prompt: Option<crate::phone_link::pending::ZoPrompt>,
+    #[serde(skip)]
     epoch: u64,
     #[serde(skip)]
     pid: Option<u32>,
@@ -398,6 +400,7 @@ impl Integration {
             installed_changed: None,
             delivery: Value::Null,
             transitions: VecDeque::new(),
+            phone_prompt: None,
             epoch,
             pid,
             file: None,
@@ -712,7 +715,30 @@ pub(crate) fn delivery_refusal(app: &AppHandle, term: TermId) -> Option<String> 
 pub(crate) fn frame(app: &AppHandle, owner: ZoChannelOwner, epoch: u64, frame: &Value) {
     if frame["type"] == "session_capabilities" {
         note(app, owner, epoch, parse_receipt(frame.clone()));
+    } else if matches!(
+        frame["type"].as_str(),
+        Some("permission_prompt" | "user_question_prompt" | "turn" | "prompt_resolved")
+    ) {
+        let state = app.state::<AppState>();
+        if let Some(record) = records(&state).records.get_mut(&owner_key(owner))
+            && record.epoch == epoch
+        {
+            crate::phone_link::pending::ZoPrompt::observe(&mut record.phone_prompt, epoch, frame);
+        }
     }
+}
+
+/// Read the request only from the verified channel belonging to this launch.
+pub(crate) fn phone_prompt(
+    state: &AppState,
+    term: TermId,
+) -> Option<(String, crate::phone_link::pending::ZoPrompt)> {
+    let guard = records(state);
+    let record = guard.records.get(&owner_key(ZoChannelOwner::Term(term)))?;
+    if record.reason != Reason::Verified || record.stale {
+        return None;
+    }
+    Some((record.session.clone()?, record.phone_prompt.clone()?))
 }
 
 pub(crate) fn is_current(state: &AppState, owner: ZoChannelOwner, epoch: u64) -> bool {

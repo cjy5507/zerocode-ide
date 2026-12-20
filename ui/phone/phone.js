@@ -147,7 +147,7 @@
       // A link waits on the person's choice in the app's own dialog, and the app
       // bounds the launch itself and always answers: no deadline here may end that
       // consent early and leave an error on screen after the person cancels.
-      const timer = method === "DEVICE" && path === "openLink" ? null : setTimeout(() => appSettle(id, 0, null), APP_REPLY_MS);
+      const timer = method === "DEVICE" && (path === "openLink" || path === "pickDocument") ? null : setTimeout(() => appSettle(id, 0, null), APP_REPLY_MS);
       appWaiting.set(id, { resolve, preview, timer });
       try {
         bridge.postMessage(JSON.stringify({ id, method, path, body: body ?? null }));
@@ -422,7 +422,7 @@
     sub.className = "phone-row-sub";
     sub.textContent = rowSub(pane, nowMs);
     text.append(title, sub);
-    if (view.canAnswer && pane.group === "attention" && pane.question && drafts.has(pane.id)) {
+    if (view.canAnswer && pane.group === "attention" && drafts.has(pane.id)) {
       text.append(questionCard(pane));
     }
     if (orders.has(pane.id)) text.append(orderPart(pane, view.targets));
@@ -434,6 +434,14 @@
     return draft.selections.some((sel) => sel.indices.length > 0 || sel.other.trim().length > 0);
   }
 
+  const questionOf = (pane) => pane.review?.request ?? pane.question;
+  const answerDraft = (q) => ({
+    questionId: q.questionId,
+    selections: q.questions.map(() => ({ indices: [], other: "" })),
+    submitting: false,
+    error: "",
+  });
+
   function syncDrafts(answer) {
     if (!answer?.canAnswer) {
       drafts.clear();
@@ -442,7 +450,7 @@
     const panes = Array.isArray(answer.panes) ? answer.panes : [];
     const active = new Set();
     for (const pane of panes) {
-      const q = pane.question;
+      const q = questionOf(pane);
       if (pane.group !== "attention" || !q || !Array.isArray(q.questions) || !q.questions.length) {
         continue;
       }
@@ -450,19 +458,14 @@
       active.add(pane.id);
       const held = drafts.get(pane.id);
       if (!held || held.questionId !== q.questionId) {
-        drafts.set(pane.id, {
-          questionId: q.questionId,
-          selections: q.questions.map(() => ({ indices: [], other: "" })),
-          submitting: false,
-          error: "",
-        });
+        drafts.set(pane.id, answerDraft(q));
       }
     }
     for (const id of drafts.keys()) {
       if (!active.has(id)) drafts.delete(id);
     }
     for (const [id, questionId] of answered) {
-      if (!panes.some((pane) => pane.id === id && pane.question?.questionId === questionId)) answered.delete(id);
+      if (!panes.some((pane) => pane.id === id && questionOf(pane)?.questionId === questionId)) answered.delete(id);
     }
   }
 
@@ -482,10 +485,20 @@
 
   function questionCard(pane) {
     const draft = drafts.get(pane.id);
-    const qView = pane.question;
+    const card = questionForm(questionOf(pane), draft, () => submitAnswer(pane, draft));
+    card.dataset.paneId = pane.id;
+    return card;
+  }
+
+  function questionForm(qView, draft, send) {
     const card = document.createElement("div");
     card.className = "phone-answer";
-    card.dataset.paneId = pane.id;
+    const structured = Array.isArray(qView.allowOther);
+    const permission = qView.kind === "approval";
+    const complete = () => structured
+      ? draft.selections.every((sel) => sel.indices.length || sel.other.trim())
+      : hasDraftAnswer(draft);
+    if (permission) card.append(Object.assign(document.createElement("strong"), { textContent: t("wait.permission") }));
     card.dataset.questionId = qView.questionId;
 
     const submit = document.createElement("button");
@@ -496,8 +509,8 @@
     err.setAttribute("role", "alert");
 
     const syncControls = () => {
-      submit.disabled = draft.submitting || !hasDraftAnswer(draft);
-      submit.textContent = draft.submitting ? t("answer.sending") : t("answer.submit");
+      submit.disabled = draft.submitting || !complete();
+      submit.textContent = draft.submitting ? t("answer.sending") : t(permission ? "answer.confirm" : "answer.submit");
       err.textContent = draft.error || "";
       err.hidden = !draft.error;
     };
@@ -518,10 +531,12 @@
         prompt.textContent = item.question;
         block.append(prompt);
       }
+      let input;
+      const optionButtons = [];
       if (Array.isArray(item.options) && item.options.length) {
         const list = document.createElement("div");
         list.className = "phone-answer-options";
-        const optionButtons = [];
+        if (permission) list.classList.add("phone-permission-options");
         item.options.forEach((opt, oi) => {
           const btn = document.createElement("button");
           btn.type = "button";
@@ -530,7 +545,7 @@
           btn.setAttribute("aria-pressed", String(sel.indices.includes(oi)));
           const label = document.createElement("span");
           label.className = "phone-answer-option-label";
-          label.textContent = opt.label;
+          label.textContent = permission ? t(opt.label === "allow_once" ? "answer.once" : "answer.deny") : opt.label;
           btn.append(label);
           if (opt.description) {
             const desc = document.createElement("span");
@@ -550,6 +565,7 @@
               }
             } else {
               sel.indices = sel.indices[0] === oi ? [] : [oi];
+              if (structured && input) input.value = sel.other = "";
             }
             optionButtons.forEach((otherBtn, idx) => {
               otherBtn.setAttribute("aria-pressed", String(sel.indices.includes(idx)));
@@ -561,24 +577,33 @@
         });
         block.append(list);
       }
-      const input = document.createElement("input");
-      input.type = "text";
-      input.className = "phone-answer-other";
-      input.placeholder = t("answer.other");
-      input.value = sel.other;
-      input.disabled = draft.submitting;
-      input.addEventListener("input", () => {
-        sel.other = input.value;
-        draft.error = "";
-        syncControls();
-      });
-      block.append(input);
+      if (!structured || qView.allowOther[qi]) {
+        input = document.createElement("input");
+        input.type = "text";
+        input.className = "phone-answer-other";
+        input.placeholder = t("answer.other");
+        input.setAttribute("aria-label", item.question || input.placeholder);
+        input.value = sel.other;
+        input.disabled = draft.submitting;
+        input.addEventListener("input", () => {
+          sel.other = input.value;
+          if (structured && !item.multiSelect && sel.other.trim()) {
+            sel.indices = [];
+            for (const option of optionButtons) option.setAttribute("aria-pressed", "false");
+          }
+          draft.error = "";
+          syncControls();
+        });
+        block.append(input);
+      }
       card.append(block);
     });
 
     const actions = document.createElement("div");
     actions.className = "phone-answer-actions";
-    submit.addEventListener("click", () => void submitAnswer(pane, draft));
+    submit.addEventListener("click", () => {
+      if (card.isConnected && !draft.submitting && complete()) void send();
+    });
     actions.append(submit);
     card.append(actions, err);
     syncControls();
@@ -586,7 +611,9 @@
   }
 
   async function submitAnswer(pane, draft) {
-    if (draft.submitting || !hasDraftAnswer(draft)) return;
+    if (draft.submitting || !hasDraftAnswer(draft) || drafts.get(pane.id) !== draft ||
+        !lastPanes?.canAnswer || !lastPanes.panes.some((row) =>
+          row.id === pane.id && questionOf(row)?.questionId === draft.questionId)) return;
     const asked = session;
     draft.submitting = true;
     draft.error = "";
@@ -597,7 +624,7 @@
         questionId: draft.questionId,
         selections: draft.selections,
       });
-      if (asked !== session) return;
+      if (asked !== session || drafts.get(pane.id) !== draft) return;
       if (status === 401) {
         writeToken(null);
         showPairing();
@@ -671,8 +698,8 @@
   }
 
   /* What keeps a sentence from going: the PC takes one short line of words. */
-  function orderFault(text, limit = INSTRUCT_BYTES, { allowSlash = false } = {}) {
-    if (CONTROL.test(text)) return "control";
+  function orderFault(text, limit = INSTRUCT_BYTES, { allowSlash = false, multiline = false } = {}) {
+    if (CONTROL.test(multiline ? text.replace(/[\n\r\t]/g, "") : text)) return "control";
     if (/^!/.test(text) || (!allowSlash && /^\//.test(text))) return "slash";
     if (new TextEncoder().encode(text).length > limit) return "long";
     return "";
@@ -1259,9 +1286,16 @@
 
   /* ---- boot ------------------------------------------------------------- */
 
+  // Native host switching asks only whether replacing this view needs
+  // confirmation. No draft or address crosses the bridge.
+  if (bridge) self.zeroideHasUnsentInput = () =>
+    [...orders.values(), ...paused.values()].some((one) => one.sending || one.text.trim()) ||
+    [...drafts.values()].some((one) => one.submitting || hasDraftAnswer(one)) ||
+    work.hasUnsentInput() || [...document.querySelectorAll("dialog[open] textarea")].some((box) => box.value.trim());
+
   const work = self.phoneWork({
-    root: el("phone-groups"), t, lang, ago, clock, drafts, orders, keyOf, pollMs: POLL_MS,
-    questionCard, sendOrder, orderFault, instructBytes: INSTRUCT_BYTES, cuTargets, requestId, refresh, supportsWork,
+    root: el("phone-groups"), t, lang, ago, clock, drafts, answered, orders, keyOf, pollMs: POLL_MS,
+    questionCard, questionForm, answerDraft, hasDraftAnswer, sendOrder, orderFault, instructBytes: INSTRUCT_BYTES, cuTargets, requestId, refresh, supportsWork,
     isOffline: () => !el("phone-list-error").hidden,
     device: bridge ? (action, body, preview) => appApi("DEVICE", action, body, preview) : null,
     invalidate: (pane, revoked) => {

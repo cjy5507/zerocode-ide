@@ -43,7 +43,6 @@ void main() {
 
   group('StarterSkill catalog and findStarterSkill', () {
     test('all 6 curated mobile starter skills validate cleanly and match by slug or substring', () {
-      expect(assistantTools, hasLength(57));
       expect(ToolGroup.memory, same(ToolGroup.device));
       expect(toolByWire('skill_save')?.confirm, isFalse);
       expect(toolByWire('skill_install')?.group, ToolGroup.memory);

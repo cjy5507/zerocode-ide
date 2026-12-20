@@ -190,10 +190,16 @@ class _Line {
   }
 }
 
+typedef ComputerChoice = ({String id, String name, bool selected});
+
+extension ComputerLabel on ComputerChoice {
+  String get shortId => id.substring(0, 6).toUpperCase();
+  bool needsId(List<ComputerChoice> all) => all.any((pc) => pc.id != id && pc.name == name);
+}
+
 /// The app's one state: no PC, scanning, pairing, paired, or held by the PC
-/// until the person there approves the phone again. A new QR code is
-/// read only with no PC saved: a paired phone forgets its PC first, so a
-/// scanned code never replaces a trusted PC on its own.
+/// until the person there approves the phone again. The phone can remember
+/// several PCs. Only an explicit choice or approved pairing selects one.
 class AppController extends ChangeNotifier {
   AppController({
     required PairingStore store,
@@ -255,6 +261,14 @@ class AppController extends ChangeNotifier {
   Phase _phase = const Loading();
   Phase get phase => _phase;
 
+  /// Native picker data only. No addresses, pairing credentials or QR codes.
+  List<ComputerChoice> get computers => [
+    for (final pc in _store.saved) (id: pc.id, name: pc.name, selected: pc.id == _paired?.id),
+  ];
+
+  SavedPairing? _failedRemoval;
+  Phase? _scanOrigin;
+
   int _session = 0;
   int _attempt = 0;
   Link? _pairingLink;
@@ -291,13 +305,13 @@ class AppController extends ChangeNotifier {
     return done;
   }
 
-  /// Erases the pairing holding [token] (any, when null). False when the
-  /// store could not.
-  Future<bool> _erase(String? token) async {
+  Future<bool> _erase(SavedPairing? pc) async {
     try {
-      await _locked(() => token == null ? _store.clear() : _store.clearIf(token));
+      await _locked(() => pc == null ? _store.clear() : _store.remove(pc));
+      _failedRemoval = null;
       return true;
     } catch (_) {
+      _failedRemoval = pc;
       return false;
     }
   }
@@ -343,15 +357,48 @@ class AppController extends ChangeNotifier {
     final phase = _phase;
     if (phase is! Start || (phase.notice != Notice.storeBusy && phase.notice != Notice.eraseFailed)) return;
     _enter(const Loading());
-    _enter(await _erase(null) ? const Start() : const Start(Notice.eraseFailed));
+    _enter(await _erase(_failedRemoval) ? const Start() : const Start(Notice.eraseFailed));
+  }
+
+  /// Explicit host changes retire the old bridge, grants and in-flight work.
+  /// An offline machine or a late reply never selects a different host.
+  Future<void> switchComputer(String id) async {
+    final phase = _phase;
+    if (_disposed || (phase is! Paired && phase is! Reapproval && phase is! Start)) return;
+    final next = _store.find(id);
+    if (next == null || next.id == _paired?.id) return;
+    _closeSession();
+    _enter(const Loading());
+    try {
+      await _locked(() => _store.save(next));
+      if (!_disposed) _open(next);
+    } catch (_) {
+      if (!_disposed) _enter(const Start(Notice.storeBusy));
+    }
+  }
+
+  Future<bool> hasUnsentInput() async {
+    final check = _bridge?.hasUnsentInput;
+    if (check == null) return false;
+    try {
+      return await check();
+    } catch (_) {
+      // If the view is unresponsive, ask before replacing it.
+      return true;
+    }
   }
 
   void scan() {
     final phase = _phase;
-    if (phase is Standalone) _closeStandalone();
-    if (phase is Start || phase is Standalone || (phase is Pairing && phase.problem != null)) {
-      _enter(const Scanning());
+    if (phase is Paired || phase is Reapproval) {
+      _scanOrigin = phase;
+      _closeSession();
+    } else if (phase is Standalone) {
+      _closeStandalone();
+    } else if (phase is! Start && !(phase is Pairing && phase.problem != null)) {
+      return;
     }
+    _enter(const Scanning());
   }
 
   /// The phone's own assistant with no PC, from the start.
@@ -385,7 +432,14 @@ class AppController extends ChangeNotifier {
   void cancel() {
     if (_phase is! Scanning && _phase is! Pairing) return;
     _endAttempt();
-    _enter(const Start());
+    final origin = _scanOrigin;
+    _scanOrigin = null;
+    final previous = _store.selected;
+    if (origin != null && previous != null) {
+      _open(previous, held: origin is Reapproval);
+    } else {
+      _enter(const Start());
+    }
   }
 
   /// A QR code the camera read.
@@ -434,22 +488,17 @@ class AppController extends ChangeNotifier {
       return;
     }
     final pairing = SavedPairing(pc, (reply!.value as Map)['token'] as String);
-    final bool saved;
+    bool current() => !_disposed && attempt == _attempt;
     try {
-      saved = await _locked(() async {
-        if (attempt != _attempt) return false;
-        await _store.save(pairing);
-        return true;
+      await _locked(() async {
+        if (current()) await _store.save(pairing, stillValid: current);
       });
     } catch (_) {
-      if (attempt == _attempt) _enter(Pairing(digits, PairProblem.failed));
+      if (current()) _enter(Pairing(digits, PairProblem.failed));
       return;
     }
-    if (attempt != _attempt) {
-      // Cancelled while it was being saved: no later launch opens it.
-      if (saved) await _erase(pairing.token);
-      return;
-    }
+    if (!current()) return;
+    _scanOrigin = null;
     _open(pairing);
   }
 
@@ -459,19 +508,20 @@ class AppController extends ChangeNotifier {
     _pairingLink = null;
   }
 
-  void _open(SavedPairing pairing) {
+  void _open(SavedPairing pairing, {bool held = false}) {
     final Link link;
     try {
       link = _openLink(pairing.pc);
     } catch (_) {
       _enter(const Loading());
-      unawaited(_erase(pairing.token).then((erased) => _enter(Start(erased ? Notice.unreadable : Notice.eraseFailed))));
+      unawaited(_erase(pairing).then((erased) => _enter(Start(erased ? Notice.unreadable : Notice.eraseFailed))));
       return;
     }
     _paired = pairing;
     _line = _Line(link);
     _compatible = null;
-    _enter(Paired(++_session, PcRoute.connecting));
+    _session++;
+    _enter(held ? Reapproval(_session) : Paired(_session, PcRoute.connecting));
   }
 
   /// The bridge for the page of pairing [session]: it sends with this phone's
@@ -843,7 +893,19 @@ class AppController extends ChangeNotifier {
       _enter(Paired(session, phase.route, incompatible: !compatible));
     }
     if (value is! Map<String, dynamic>) return value;
-    if (compatible) _adoptRoutes(session, pairing, value['appRoutes']);
+    if (compatible) {
+      _adoptRoutes(session, pairing, value['appRoutes']);
+      final label = pcName(value['name']);
+      if (label.isNotEmpty && label != _store.find(pairing.id)?.name) {
+        unawaited(
+          _locked(() async {
+            if (!_isSession(session)) return;
+            await _store.rememberName(pairing, label);
+            if (_isSession(session)) notifyListeners();
+          }).catchError((Object _) {}),
+        );
+      }
+    }
     return Map.of(value)..remove('appRoutes');
   }
 
@@ -958,22 +1020,19 @@ class AppController extends ChangeNotifier {
     _readStatus(session, pairing, value);
   }
 
-  /// The PC answered 401: it removed this phone.
+  /// A 401 and Forget both affect only the selected computer.
   Future<void> _lost(int session) async {
-    if (!_isSession(session) && !_isHeld(session)) return;
-    final token = _paired?.token;
-    _closeSession();
-    _enter(const Loading());
-    _enter(Start(await _erase(token) ? Notice.removed : Notice.eraseFailed));
+    if (_isSession(session) || _isHeld(session)) await _removeSelected(Notice.removed);
   }
 
-  /// The person forgets the PC on this phone.
-  Future<void> forget() async {
-    if (_phase is! Paired && _phase is! Reapproval) return;
-    final token = _paired?.token;
+  Future<void> forget() => _removeSelected(null);
+
+  Future<void> _removeSelected(Notice? notice) async {
+    final pairing = _paired;
+    if (pairing == null || (_phase is! Paired && _phase is! Reapproval)) return;
     _closeSession();
     _enter(const Loading());
-    _enter(await _erase(token) ? const Start() : const Start(Notice.eraseFailed));
+    _enter(await _erase(pairing) ? Start(notice) : const Start(Notice.eraseFailed));
   }
 
   Future<String> _delegateToPc(int session, int bridgeId, String agent, String task) async {
@@ -983,6 +1042,9 @@ class AppController extends ChangeNotifier {
     }
     if (!_canUsePcAssistant(session, bridgeId)) {
       throw const ToolUnavailableError('Paired PC is not connected.');
+    }
+    if (_pairedAssistant.pendingProvider != null) {
+      return 'A PC request needs the person’s reply in Assistant. Do not start another delegation.';
     }
     final initialKey = _pairedAssistant.pcKey;
     if (initialKey == null) {
@@ -1059,7 +1121,11 @@ class AppController extends ChangeNotifier {
         return replyText.length > 6000 ? replyText.substring(0, 6000) : replyText;
       }
       if (status == 'asking') {
-        return 'The PC agent is waiting for tool approval in the IDE/Work tab.';
+        if (_canUsePcAssistant(session, bridgeId) &&
+            _pairedAssistant.rememberDelegatedRequest(normalized, readKey, body)) {
+          return 'A PC request needs the person’s reply in Assistant. Open the waiting PC conversation on the phone.';
+        }
+        return 'The PC agent is waiting for a request that cannot be answered on this phone.';
       }
       if (status == 'failed' || status == 'ended') {
         final failure = page['failure'];

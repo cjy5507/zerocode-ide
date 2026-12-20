@@ -8,80 +8,15 @@ import 'package:zeroide_mobile/src/gmail_preview.dart';
 import 'package:zeroide_mobile/src/oauth_flow.dart';
 import 'package:zeroide_mobile/src/proactive_alerts.dart';
 
+import 'fake_google_sign_in.dart' hide iosClient;
 import 'fakes.dart';
 
-class _FakeGoogleSdk implements GoogleSignInSdk {
-  final calls = <String>[];
-  final scopeHints = <List<String>>[];
-  final silentScopes = <({NativeGoogleUser account, List<String> scopes})>[];
-  final promptScopes = <({NativeGoogleUser account, List<String> scopes})>[];
-  final clearedTokens = <String>[];
-  final cachedAccountIds = <String>{};
-
-  Future<NativeGoogleUser> Function(List<String> scopeHint)? onAuthenticate;
-  Future<NativeGoogleUser?> Function()? onRestore;
-  Future<String?> Function(NativeGoogleUser account, List<String> scopes)? onSilentAuthorize;
-  Future<String> Function(NativeGoogleUser account, List<String> scopes)? onPromptAuthorize;
-  Future<void> Function(String token)? onClearToken;
-
-  @override
-  Future<void> initialize({String? clientId, String? serverClientId}) async {
-    calls.add('initialize');
-  }
-
-  @override
-  bool hasCachedAccount(String accountId) => cachedAccountIds.contains(accountId);
-
-  @override
-  Future<NativeGoogleUser> authenticate({List<String> scopeHint = const []}) async {
-    calls.add('authenticate');
-    scopeHints.add(List.of(scopeHint));
-    final user = await (onAuthenticate ??
-        (_) async => const NativeGoogleUser(id: 'acct-gmail', email: 'reader@example.test'))(scopeHint);
-    cachedAccountIds.add(user.id);
-    return user;
-  }
-
-  @override
-  Future<NativeGoogleUser?> restoreAccount() async {
-    calls.add('restoreAccount');
-    final user = await (onRestore ?? () async => null)();
-    if (user != null) cachedAccountIds.add(user.id);
-    return user;
-  }
-
-  @override
-  Future<String?> authorizationForScopes({required NativeGoogleUser account, required List<String> scopes}) async {
-    calls.add('authorizationForScopes');
-    silentScopes.add((account: account, scopes: List.of(scopes)));
-    return (onSilentAuthorize ?? (_, _) async => null)(account, scopes);
-  }
-
-  @override
-  Future<String> authorizeScopes({required NativeGoogleUser account, required List<String> scopes}) async {
-    calls.add('authorizeScopes');
-    promptScopes.add((account: account, scopes: List.of(scopes)));
-    return (onPromptAuthorize ?? (_, _) async => 'ya-gmail-1')(account, scopes);
-  }
-
-  @override
-  Future<void> clearAuthorizationToken({required String accessToken, String? accountId}) async {
-    calls.add('clearAuthorizationToken');
-    clearedTokens.add(accessToken);
-    await onClearToken?.call(accessToken);
-  }
-
-  @override
-  Future<void> signOut() async {
-    calls.add('signOut');
-    cachedAccountIds.clear();
-  }
-
-  @override
-  Future<void> disconnect() async {
-    calls.add('disconnect');
-    cachedAccountIds.clear();
-  }
+class _FakeGoogleSdk extends FakeGoogleSignInSdk {
+  _FakeGoogleSdk()
+      : super(
+          user: const NativeGoogleUser(id: 'acct-gmail', email: 'reader@example.test'),
+          token: 'ya-gmail-1',
+        );
 }
 
 class _FailingVault extends FakeVault {
@@ -266,7 +201,7 @@ void main() {
           code: GoogleSignInExceptionCode.unknownError,
           description: 'access_denied',
         );
-      final geminiFlows = OAuthFlows(googleSecret: '', nativeGoogle: androidAuth(geminiOnlySdk));
+      final geminiFlows = OAuthFlows(nativeGoogle: androidAuth(geminiOnlySdk));
       await expectLater(geminiFlows.google(), oauthError('denied'));
       expect(geminiOnlySdk.calls, contains('signOut'));
     });

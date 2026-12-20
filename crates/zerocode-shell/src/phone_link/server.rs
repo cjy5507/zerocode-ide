@@ -52,6 +52,46 @@ const ASSETS: &[Asset] = &[
         body: include_str!("../../../../ui/phone/phone-task.js"),
     },
     Asset {
+        path: "/markdown.js",
+        content_type: "text/javascript; charset=utf-8",
+        body: concat!(
+            "/*",
+            include_str!("../../../../ui/vendor/markdown-LICENSE"),
+            "*/\n",
+            include_str!("../../../../ui/vendor/markdown.js")
+        ),
+    },
+    Asset {
+        path: "/chart.js",
+        content_type: "text/javascript; charset=utf-8",
+        body: concat!(
+            "/*",
+            include_str!("../../../../ui/vendor/chart-LICENSE"),
+            "*/\n",
+            include_str!("../../../../ui/vendor/chart.js")
+        ),
+    },
+    Asset {
+        path: "/diagram.js",
+        content_type: "text/javascript; charset=utf-8",
+        body: concat!(
+            "/*",
+            include_str!("../../../../ui/vendor/diagram-LICENSE"),
+            "*/\n",
+            include_str!("../../../../ui/vendor/diagram.js")
+        ),
+    },
+    Asset {
+        path: "/answer-charts.js",
+        content_type: "text/javascript; charset=utf-8",
+        body: include_str!("../../../../ui/answer-charts.js"),
+    },
+    Asset {
+        path: "/phone-figures.js",
+        content_type: "text/javascript; charset=utf-8",
+        body: include_str!("../../../../ui/phone/phone-figures.js"),
+    },
+    Asset {
         path: "/phone-work.js",
         content_type: "text/javascript; charset=utf-8",
         body: include_str!("../../../../ui/phone/phone-work.js"),
@@ -311,6 +351,14 @@ pub(crate) trait Window: Send + Sync {
         _pane_id: &str,
         _question_id: &str,
         _selections: Vec<zerocode_core::ask::AskSelection>,
+    ) -> AnswerOutcome {
+        AnswerOutcome::NotFound
+    }
+    fn answer_request(
+        &self,
+        _pane_id: &str,
+        _selections: &[zerocode_core::ask::AskSelection],
+        _valid: &dyn Fn(&str) -> bool,
     ) -> AnswerOutcome {
         AnswerOutcome::NotFound
     }
@@ -1527,6 +1575,7 @@ impl Core {
         }
         let can_answer = self.device_can_answer(device);
         let grant = self.send_grant(device);
+        let mobile = self.grant(device, Access::Mobile);
         let review = self.grant(device, Access::Review);
         let start = self.grant(device, Access::Start);
         let assistant = self
@@ -1539,10 +1588,25 @@ impl Core {
                 .into_iter()
                 .map(|work| {
                     let mut info = work.info;
+                    info.request = info.request.take().and_then(|mut request| {
+                        if !can_answer || info.read_only || work.pane.group != "attention" {
+                            return None;
+                        }
+                        let stamp = self.keys.seat_tag(
+                            device,
+                            mobile.as_deref()?,
+                            &request.binding(&work.identity),
+                        )?;
+                        request.card.question_id = format!("{}{stamp}", super::pending::PREFIX);
+                        Some(request)
+                    });
                     let seat = self.keys.seat_tag(device, access, &work.identity);
                     // Drafts pin both grants, including when the agent is
                     // busy and there is no live delivery key to issue.
                     let token = grant.as_deref().filter(|_| !info.read_only);
+                    if token.is_none() {
+                        info.instruct_blocked = None;
+                    }
                     let instruct_seat =
                         token.and_then(|token| self.keys.seat_tag(device, token, &work.identity));
                     let instruct_key = token
@@ -1606,21 +1670,35 @@ impl Core {
                 row.pane.question = None;
             }
         }
-        Response::json(
-            200,
-            &json!({
-                "now": window.now_ms(),
-                "mobileAccess": self.grant(device, Access::Mobile).is_some(),
-                "canAnswer": can_answer,
-                "canInstruct": grant.is_some(),
-                "canStart": start.is_some(),
-                "workVersion": 2,
-                "canReview": review.is_some(),
-                "assistant": assistant,
-                "cuTargets": targets,
-                "panes": rows,
-            }),
-        )
+        let mut listing = json!({
+            "now": window.now_ms(),
+            "mobileAccess": mobile.is_some(),
+            "canAnswer": can_answer,
+            "canInstruct": grant.is_some(),
+            "canStart": start.is_some(),
+            "workVersion": 2,
+            "canReview": review.is_some(),
+            "assistant": assistant,
+            "cuTargets": targets,
+            "panes": rows,
+        });
+        if mobile.is_some() && self.device_can_approve_bots(device) {
+            let cards: Vec<_> = window
+                .bot_approvals()
+                .into_iter()
+                .filter(|a| a.kind == crate::bots_runtime::APPROVAL_CARD && a.status == "pending")
+                .filter_map(|a| {
+                    let tool = super::pending::displayed(&a.tool, 96)?;
+                    let summary = super::pending::approval_target(&a.summary)?;
+                    Some(json!({"id":a.id, "tool":tool, "summary":summary}))
+                })
+                .collect();
+            listing["pendingApprovals"] = json!(cards);
+        }
+        if self.grant(device, Access::Mobile) != mobile {
+            return Response::error(403, "review-not-allowed");
+        }
+        Response::json(200, &listing)
     }
 
     fn reserve_request(&self, device: &str, id: &str, now: i64) -> Result<(), Response> {
@@ -1846,7 +1924,20 @@ impl Core {
         if self.closed_since(era) {
             return Response::error(503, "closed");
         }
-        match window.answer_question(&req.pane_id, &req.question_id, req.selections) {
+        let outcome = if let Some(stamp) = req.question_id.strip_prefix(super::pending::PREFIX) {
+            let Some(access) = self.grant(device, Access::Mobile) else {
+                return Response::error(403, "read-only");
+            };
+            window.answer_request(&req.pane_id, &req.selections, &|binding| {
+                !self.closed_since(era)
+                    && !window.real_device_in_use()
+                    && self.grant(device, Access::Mobile).as_ref() == Some(&access)
+                    && self.keys.seat_tag(device, &access, binding).as_deref() == Some(stamp)
+            })
+        } else {
+            window.answer_question(&req.pane_id, &req.question_id, req.selections)
+        };
+        match outcome {
             AnswerOutcome::Answered => Response::json(200, &json!({ "answered": true })),
             AnswerOutcome::NotFound => Response::error(404, "not-found"),
             AnswerOutcome::PermissionExcluded => Response::error(403, "permission-not-allowed"),
@@ -2736,6 +2827,11 @@ mod tests {
             "/",
             "/pair",
             "/phone.js",
+            "/markdown.js",
+            "/chart.js",
+            "/diagram.js",
+            "/answer-charts.js",
+            "/phone-figures.js",
             "/phone-work.js",
             "/phone-task.js",
             "/phone-assistant.js",
@@ -3574,6 +3670,7 @@ mod tests {
 
     /// A window with agents a phone may give work to.
     struct WorkWindow {
+        request: Mutex<Option<super::super::pending::Pending>>,
         now: std::sync::atomic::AtomicI64,
         roots: Mutex<Vec<PathBuf>>,
         started: Mutex<Vec<workspace::Task>>,
@@ -3597,6 +3694,22 @@ mod tests {
     }
 
     impl Window for WorkWindow {
+        fn answer_request(
+            &self,
+            pane: &str,
+            selections: &[zerocode_core::ask::AskSelection],
+            valid: &dyn Fn(&str) -> bool,
+        ) -> AnswerOutcome {
+            let mut current = self.request.lock().unwrap();
+            let Some(prompt) = current.as_ref().filter(|p| valid(&p.binding(pane))) else {
+                return AnswerOutcome::QuestionChanged;
+            };
+            if prompt.answer(selections).is_none() {
+                return AnswerOutcome::InvalidAnswer;
+            }
+            *current = None;
+            AnswerOutcome::Answered
+        }
         fn project_roots(&self) -> Vec<PathBuf> {
             self.roots.lock().unwrap().clone()
         }
@@ -3638,16 +3751,30 @@ mod tests {
             self.panes.clone()
         }
         fn work(&self) -> Vec<review::Work> {
-            self.instructable()
-                .into_iter()
-                .map(|found| review::Work {
-                    identity: found.identity.clone(),
-                    info: review::Info::default(),
-                    pane: found.view,
-                    send: Some(instruction::Seat {
-                        now: found.seat,
-                        identity: found.identity,
-                    }),
+            self.seats
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(pane, result)| {
+                    let mut info = review::Info::default();
+                    let identity = result.as_ref().map_or_else(
+                        |_| pane.id.clone(),
+                        |seat| seat.split('@').next().unwrap_or_default().to_string(),
+                    );
+                    info.instruct_blocked = result.as_ref().err().map(|why| why.word());
+                    if pane.group == "attention" {
+                        info.request = self.request.lock().unwrap().clone();
+                    }
+                    let send = result.as_ref().ok().map(|now| instruction::Seat {
+                        now: now.clone(),
+                        identity: identity.clone(),
+                    });
+                    review::Work {
+                        pane: pane.clone(),
+                        identity,
+                        info,
+                        send,
+                    }
                 })
                 .collect()
         }
@@ -3819,6 +3946,7 @@ mod tests {
 
     fn work_window() -> WorkWindow {
         WorkWindow {
+            request: Mutex::default(),
             roots: Mutex::default(),
             started: Mutex::default(),
             now: std::sync::atomic::AtomicI64::new(1_000),
@@ -3863,22 +3991,46 @@ mod tests {
         serde_json::from_slice(&answer.body).unwrap()
     }
 
-    fn key_of(listed: &serde_json::Value, pane: &str) -> Option<String> {
+    fn row_for<'a>(listed: &'a serde_json::Value, pane: &str) -> Option<&'a serde_json::Value> {
         listed["panes"]
-            .as_array()
-            .unwrap()
+            .as_array()?
             .iter()
             .find(|row| row["id"] == pane)
-            .and_then(|row| row["instructKey"].as_str().map(str::to_string))
+    }
+
+    fn key_of(listed: &serde_json::Value, pane: &str) -> Option<String> {
+        row_for(listed, pane).and_then(|row| row["instructKey"].as_str().map(str::to_string))
     }
 
     fn seat_of_row(listed: &serde_json::Value, pane: &str) -> Option<String> {
-        listed["panes"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|row| row["id"] == pane)
-            .and_then(|row| row["instructSeat"].as_str().map(str::to_string))
+        row_for(listed, pane).and_then(|row| row["instructSeat"].as_str().map(str::to_string))
+    }
+
+    #[test]
+    fn a_blocked_work_row_explains_its_state_only_to_a_phone_with_instruction_access() {
+        let core = core();
+        let win = work_window();
+        let (bearer, id) = work_phone(&core, false);
+        assert!(
+            core.book
+                .lock()
+                .unwrap()
+                .set_access(&id, Access::Review, true)
+        );
+        let list = panes_for(&core, &win, &bearer);
+        assert!(!list.to_string().contains("instructBlocked"));
+        assert!(core.book.lock().unwrap().set_can_instruct(&id, true));
+        let list = panes_for(&core, &win, &bearer);
+        assert!(list["canInstruct"].as_bool().unwrap());
+        let row = |id: &str| row_for(&list, id).unwrap();
+        for (term, why) in [("term-3", "pane-waiting"), ("term-6", "pane-busy")] {
+            assert_eq!(row(term)["review"]["instructBlocked"], why);
+            assert!(key_of(&list, term).is_none());
+            assert!(seat_of_row(&list, term).is_some());
+        }
+        assert!(row("term-4")["review"].get("instructBlocked").is_none());
+        assert!(key_of(&list, "term-4").is_some());
+        assert!(win.sent.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -4168,8 +4320,8 @@ mod tests {
                 .set_access(&id, Access::Review, true)
         );
         let list = panes_for(&core, &window, &token);
-        let seat = &list["panes"][0]["review"]["seat"];
-        let pane = &list["panes"][0]["id"];
+        let pane = "term-4";
+        let seat = &row_for(&list, pane).unwrap()["review"]["seat"];
         assert!(!seat.as_str().unwrap().contains("seat-4"));
         let ask = json!({"pane":pane,"seat":seat});
         assert_eq!(history(ask.clone()), 200);
@@ -4213,7 +4365,9 @@ mod tests {
                 .set_access(&id, Access::Review, true)
         );
         let list = panes_for(&core, &win, &token);
-        let ask = json!({"pane":"term-4","seat":list["panes"][0]["review"]["seat"]});
+        let pane = "term-4";
+        let seat = &row_for(&list, pane).unwrap()["review"]["seat"];
+        let ask = json!({"pane":pane,"seat":seat});
         let gate = Arc::new(std::sync::Barrier::new(2));
         *win.gate.lock().unwrap() = Some(gate.clone());
         std::thread::scope(|scope| {
@@ -4618,6 +4772,126 @@ mod tests {
             )),
             (413, "request".into())
         );
+    }
+
+    #[test]
+    fn an_ide_choice_reaches_the_granted_phone_even_when_the_pane_cannot_take_commands() {
+        use crate::wire_runtime::{Protocol, WireState, take};
+        let core = core();
+        let win = work_window();
+        let (bearer, device) = work_phone(&core, false);
+        assert!(
+            core.book
+                .lock()
+                .unwrap()
+                .set_access(&device, Access::Mobile, true)
+        );
+        let mut state = WireState::default();
+        take(
+            Protocol::AppServer,
+            &mut state,
+            &json!({
+                "id": 7, "method": "item/tool/requestUserInput",
+                "params": {"itemId": "q", "questions": [{
+                    "id": "choice", "header": "Output", "question": "Which format?",
+                    "options": [{"label": "Table", "description": "Compare"}, {"label": "List"}],
+                    "isOther": false
+                }]}
+            }),
+        );
+        *win.request.lock().unwrap() = super::super::pending::Pending::wire(&state.asks[0]);
+        let page = panes_for(&core, &win, &bearer);
+        let row = page["panes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == "term-3")
+            .unwrap();
+        assert!(row["instructKey"].is_null());
+        let card = &row["review"]["request"];
+        assert_eq!(card["kind"], "question");
+        assert_eq!(card["questions"][0]["options"][1]["label"], "List");
+        assert_eq!(card["allowOther"], json!([false]));
+        let reply =
+            |selection| {
+                post(&core, &win, &bearer, "/api/panes/answer", &json!({
+            "paneId": row["id"], "questionId": card["questionId"], "selections": [selection]
+        })).0
+            };
+        assert_eq!(reply(json!({"indices": [], "other": "arbitrary"})), 400);
+        assert_eq!(reply(json!({"indices": [1]})), 200);
+        assert_eq!(reply(json!({"indices": [1]})), 409);
+        assert!(win.sent.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_work_request_is_scoped_to_one_device_grant_pane_and_live_prompt() {
+        let core = core();
+        let win = work_window();
+        let (bearer, id) = work_phone(&core, false);
+        let (second, other) = work_phone(&core, false);
+        let set = |id: &str, on| core.book.lock().unwrap().set_access(id, Access::Mobile, on);
+        let replace = |prompt_id: u64| {
+            let mut live = None;
+            super::super::pending::ZoPrompt::observe(
+                &mut live,
+                1,
+                &json!({
+                    "type":"permission_prompt","prompt_id":prompt_id,"tool_name":"Read","reasoning":"README.md",
+                    "choices":[{"decision":"deny"},{"decision":"allow_once"}]
+                }),
+            );
+            *win.request.lock().unwrap() = Some(live.unwrap().request);
+        };
+        replace(1);
+        let question = || {
+            let page = panes_for(&core, &win, &bearer);
+            page["panes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["id"] == "term-3")
+                .unwrap()["review"]["request"]["questionId"]
+                .as_str()
+                .map(str::to_owned)
+        };
+        let reply = |token: &str, pane: &str, request: &str, index: usize| {
+            post(
+                &core,
+                &win,
+                token,
+                "/api/panes/answer",
+                &json!({
+                    "paneId":pane,"questionId":request,"selections":[{"indices":[index]}]
+                }),
+            )
+            .0
+        };
+        assert!(
+            core.book
+                .lock()
+                .unwrap()
+                .set_access(&id, Access::Review, true)
+        );
+        assert!(core.book.lock().unwrap().set_can_answer(&id, true));
+        assert!(question().is_none());
+        assert!(set(&id, true) && set(&other, true));
+        let first = question().unwrap();
+        assert_eq!(reply(&second, "term-3", &first, 1), 409);
+        assert_eq!(reply(&bearer, "term-4", &first, 1), 409);
+        assert_eq!(reply(&bearer, "term-3", &first, 4), 400);
+        replace(2);
+        assert_eq!(reply(&bearer, "term-3", &first, 1), 409);
+        let prev = question().unwrap();
+        assert!(set(&id, false));
+        assert_eq!(reply(&bearer, "term-3", &prev, 1), 403);
+        assert!(set(&id, true));
+        assert_eq!(reply(&bearer, "term-3", &prev, 1), 409);
+        let current = question().unwrap();
+        assert_eq!(reply(&bearer, "term-3", &current, 0), 200);
+        assert_eq!(reply(&bearer, "term-3", &current, 0), 409);
+        assert!(question().is_none());
+        assert!(win.sent.lock().unwrap().is_empty());
     }
 
     #[test]

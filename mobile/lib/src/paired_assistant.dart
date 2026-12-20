@@ -5,7 +5,7 @@ import 'app_input.dart' show isValidJpegBase64;
 import 'bridge.dart';
 import 'direct_assistant.dart';
 import 'oauth_flow.dart' show DirectProvider, randomToken;
-import 'protocol.dart' show maxAssistantTextBytes, maxPhotoBase64;
+import 'protocol.dart' show maxPcAssistantTextBytes, maxPhotoBase64;
 
 /// Prefix separating paired PC provider ids from phone-local `direct:*` ids.
 const ideProviderPrefix = 'ide:';
@@ -100,7 +100,9 @@ class PairedAssistantRouter {
   static const _maxAfter = 9007199254740991;
   static const _maxPageLiveLength = 64 * 1024;
   static const _maxPageEvents = 500;
-  static const _maxPendingTargetLength = 200;
+  static const _maxPendingTargetLength = 2048;
+  static const _maxQuestions = 12;
+  static const _maxChoices = 32;
 
   static final _control = RegExp(r'[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]');
   static final _whitespace = RegExp(r'\s');
@@ -149,7 +151,9 @@ class PairedAssistantRouter {
   int? _grantSession;
   int? _grantBridgeId;
   String? _pcKey;
-  int _pcMaxTextBytes = maxAssistantTextBytes;
+  ({String agent, String scope, String action})? _delegated;
+
+  int _pcMaxTextBytes = maxPcAssistantTextBytes;
   List<PairedPcProvider> _pcProviders = const [];
   _ActivePcBinding? _active;
   bool _selectingPc = false;
@@ -162,10 +166,28 @@ class PairedAssistantRouter {
   bool get hasPcProviders => _pcKey != null && _pcProviders.isNotEmpty;
   String? get pcKey => _pcKey;
 
+  String? get pendingProvider => _delegated == null ? null : '$ideProviderPrefix${_delegated!.agent}';
+
+  // Retain only the routing information. The local model never sees PC
+  // prompts, choices or replies. A person opens them in the PC conversation.
+  bool rememberDelegatedRequest(String agent, String key, Map reply) {
+    if (_active != null || _selectingPc || key != _pcKey || reply['agent'] != agent) return false;
+    final scope = _opaqueToken(reply['scope']);
+    final page = reply['page'];
+    if (scope == null || page is! Map || page['status'] != 'asking') return false;
+    final action = _sanitizePendingAction(page['pendingAction']);
+    if (action == null) return false;
+    _delegated = (agent: agent, scope: scope, action: action['actionId'] as String);
+    _pcStateVersion++;
+    return true;
+  }
+
   /// Updates the cached PC key when a background delegation rotates it while
   /// no full PC chat binding is active.
   void syncPcKey(String nextKey) {
-    if (_active == null && _pcKey != null) {
+    if (_active == null && _pcKey != null && _pcKey != nextKey) {
+      _pcStateVersion++;
+      _delegated = null;
       _pcKey = nextKey;
     }
   }
@@ -216,6 +238,7 @@ class PairedAssistantRouter {
     _lastCredentials = next;
     final localChanged = reconcileLocalSelection(direct);
     if (credsChanged) {
+      _delegated = null;
       _selectingPc = false;
       _selectingGen = null;
       _selectingDirectKey = null;
@@ -230,7 +253,8 @@ class PairedAssistantRouter {
     _grantSession = null;
     _grantBridgeId = null;
     _pcKey = null;
-    _pcMaxTextBytes = maxAssistantTextBytes;
+    _delegated = null;
+    _pcMaxTextBytes = maxPcAssistantTextBytes;
     _pcProviders = const [];
     _active = null;
     _selectingPc = false;
@@ -277,6 +301,12 @@ class PairedAssistantRouter {
     final maxTextBytes = _sanitizeMaxTextBytes(raw['maxTextBytes']);
     _grantSession = session;
     _grantBridgeId = bridgeId;
+    if (rawKey != _pcKey ||
+        _delegated?.scope != rawScope ||
+        _delegated?.agent != raw['agent'] ||
+        !providers.any((p) => p.rawId == _delegated?.agent)) {
+      _delegated = null;
+    }
     _pcKey = rawKey;
     _pcMaxTextBytes = maxTextBytes;
     _pcProviders = providers;
@@ -334,6 +364,7 @@ class PairedAssistantRouter {
     }
     final local = Map<String, dynamic>.of(direct.describe());
     local['providers'] = providers;
+    if (pendingProvider != null) local['pendingProvider'] = pendingProvider;
     return local;
   }
 
@@ -354,7 +385,7 @@ class PairedAssistantRouter {
     final action = body?['action'];
     if (body == null || action is! String) return _invalid;
 
-    if (action == 'select') {
+    if (action == 'select' || action == 'resume') {
       return _applySelect(
         session: session,
         bridgeId: bridgeId,
@@ -420,6 +451,9 @@ class PairedAssistantRouter {
     final agent = body['agent'];
     if (key is! String || (agent != null && agent is! String)) return _invalid;
 
+    if (body['action'] == 'resume' && (pendingProvider == null || agent != pendingProvider)) {
+      return _refuse('assistant-changed');
+    }
     if (agent is String && agent.startsWith(ideProviderPrefix)) {
       return _selectPc(
         session: session,
@@ -499,6 +533,7 @@ class PairedAssistantRouter {
     final pcKey = _pcKey;
     if (pcKey == null) return _refuse('assistant-unavailable');
 
+    final resume = requestedAgent == pendingProvider ? _delegated : null;
     final directKeyBefore = direct.key;
     final directAgentBefore = direct.agent;
     final wasBlocking = blocksDirectTools(direct);
@@ -511,7 +546,12 @@ class PairedAssistantRouter {
 
     final Reply reply;
     try {
-      reply = await sendToPc({'action': 'select', 'key': pcKey, 'agent': rawId});
+      // Selecting starts a new chat on the PC. Read the waiting one in place.
+      reply = await sendToPc(
+        resume == null
+            ? {'action': 'select', 'key': pcKey, 'agent': rawId}
+            : {'action': 'read', 'key': pcKey, 'after': 0},
+      );
     } finally {
       if (_selectingGen == gen) {
         _selectingPc = false;
@@ -559,6 +599,22 @@ class PairedAssistantRouter {
       _syncPageOpen(direct, wasBlocking, refreshPageOpen);
       return _refuse('assistant-changed');
     }
+
+    if (resume != null) {
+      final page = _sanitizePage(value['page']);
+      final action = page?['pendingAction'];
+      if (resume != _delegated ||
+          pcKey != _pcKey ||
+          nextRawKey != pcKey ||
+          nextRawScope != resume.scope ||
+          action is! Map ||
+          action['actionId'] != resume.action) {
+        if (resume == _delegated) _delegated = null;
+        _syncPageOpen(direct, wasBlocking, refreshPageOpen);
+        return _refuse('action-changed');
+      }
+    }
+    _delegated = null;
 
     // Stop any in-flight direct run or pending tool approval while keeping
     // saved phone conversations, phone access settings, and credentials intact.
@@ -615,6 +671,10 @@ class PairedAssistantRouter {
     }
 
     if (built.isWrite && active.writeInFlight) return _refuse('assistant-busy');
+    if (action == 'send') {
+      final words = built.request['text'] as String;
+      built.request['text'] = direct.pcMessage(words, active.maxTextBytes);
+    }
 
     final gen = _generation;
     final sentRawKey = active.rawKey;
@@ -757,6 +817,33 @@ class PairedAssistantRouter {
         if (!body.keys.every(const {'action', 'key'}.contains)) return null;
         return (request: {'action': 'cancel', 'key': active.rawKey}, isWrite: false);
 
+      case 'answerQuestion':
+        if (!body.keys.every(const {'action', 'key', 'actionId', 'selections'}.contains)) return null;
+        final actionId = _cleanPendingText(body['actionId'], maxLength: _maxTokenLength);
+        final selections = body['selections'];
+        if (actionId == null || selections is! List || selections.isEmpty || selections.length > _maxQuestions) {
+          return null;
+        }
+        for (final row in selections) {
+          if (row is! Map || !row.keys.every(const {'indices', 'other'}.contains)) return null;
+          final indices = row['indices'];
+          final other = row['other'];
+          if (indices is! List ||
+              indices.length > _maxChoices ||
+              !indices.every((i) => i is int && i >= 0 && i < _maxChoices) ||
+              indices.toSet().length != indices.length ||
+              other is! String ||
+              _control.hasMatch(other) ||
+              utf8.encode(other).length > _maxPendingTargetLength ||
+              (indices.isEmpty && other.trim().isEmpty)) {
+            return null;
+          }
+        }
+        return (
+          request: {'action': action, 'key': active.rawKey, 'actionId': actionId, 'selections': selections},
+          isWrite: true,
+        );
+
       case 'confirmTool':
         if (!body.keys.every(const {'action', 'key', 'actionId', 'mode'}.contains)) return null;
         final actionId = _cleanPendingText(body['actionId'], maxLength: _maxTokenLength);
@@ -885,8 +972,8 @@ class PairedAssistantRouter {
   }
 
   static int _sanitizeMaxTextBytes(Object? raw) {
-    if (raw is! int || raw < 1) return maxAssistantTextBytes;
-    return raw > maxAssistantTextBytes ? maxAssistantTextBytes : raw;
+    if (raw is! int || raw < 1) return maxPcAssistantTextBytes;
+    return raw > maxPcAssistantTextBytes ? maxPcAssistantTextBytes : raw;
   }
 
   static _PcOptions _sanitizeOptions(Map<String, dynamic> raw, {_PcOptions? fallback}) {
@@ -982,14 +1069,74 @@ class PairedAssistantRouter {
     };
   }
 
+  // Only the displayed fields and selection positions cross this bridge.
+  // A malformed question must never turn into a generic tool confirmation.
+  static Map<String, Object>? _question(String actionId, Object? raw) {
+    if (raw is! Map || raw['kind'] != 'question' || raw['questionId'] != actionId) return null;
+    final rows = raw['questions'];
+    final other = raw['allowOther'];
+    if (rows is! List ||
+        rows.isEmpty ||
+        rows.length > _maxQuestions ||
+        other is! List ||
+        other.length != rows.length ||
+        !other.every((value) => value is bool)) {
+      return null;
+    }
+    final questions = <Map<String, Object>>[];
+    for (final row in rows) {
+      if (row is! Map || row['multiSelect'] is! bool || row['isSecret'] == true) return null;
+      final title = _requestText(row['question'], _maxPendingTargetLength);
+      final choices = row['options'];
+      if (title == null ||
+          choices is! List ||
+          choices.length > _maxChoices ||
+          (choices.isEmpty && other[questions.length] != true)) {
+        return null;
+      }
+      final options = <Map<String, String>>[];
+      for (final choice in choices) {
+        if (choice is! Map) return null;
+        final label = _requestText(choice['label'], 512);
+        if (label == null) return null;
+        options.add({'label': label, 'description': ?_requestText(choice['description'], 512)});
+      }
+      questions.add({
+        'header': ?_requestText(row['header'], 96),
+        'question': title,
+        'multiSelect': row['multiSelect'] as bool,
+        'options': options,
+      });
+    }
+    return {
+      'kind': 'question',
+      'actionId': actionId,
+      'request': {'kind': 'question', 'questionId': actionId, 'questions': questions, 'allowOther': other},
+    };
+  }
+
+  static String? _requestText(Object? raw, int max) {
+    if (raw is! String ||
+        raw.trim().isEmpty ||
+        raw.runes.length > max ||
+        _control.hasMatch(raw.replaceAll('\n', '').replaceAll('\t', ''))) {
+      return null;
+    }
+    return raw;
+  }
+
   static Map<String, Object>? _sanitizePendingAction(Object? raw) {
     if (raw is! Map) return null;
     final actionId = _cleanPendingText(raw['actionId'], maxLength: _maxTokenLength);
+    if (actionId == null) return null;
+    if (raw['kind'] == 'question') return _question(actionId, raw['request']);
+    if (raw['kind'] != null || raw.containsKey('request')) return null;
     final tool = _cleanPendingText(raw['tool'], maxLength: _maxNameLength);
-    if (actionId == null || tool == null) return null;
+    if (tool == null) return null;
 
     final label = _cleanPendingText(raw['label'], maxLength: _maxNameLength) ?? tool;
-    final target = _cleanPendingText(raw['target'], maxLength: _maxPendingTargetLength, truncate: true) ?? tool;
+    final target = _requestText(raw['target'], _maxPendingTargetLength);
+    if (target == null) return null;
     final ask = _cleanPendingText(raw['ask'], maxLength: _maxNameLength) ?? 'tool.confirmTitle';
     final rawIcon = raw['icon'];
     final icon = rawIcon is String && _allowedPendingIcons.contains(rawIcon) ? rawIcon : 'ok';
@@ -1005,13 +1152,11 @@ class PairedAssistantRouter {
     };
   }
 
-  static String? _cleanPendingText(Object? value, {required int maxLength, bool truncate = false}) {
+  static String? _cleanPendingText(Object? value, {required int maxLength}) {
     if (value is! String || _control.hasMatch(value)) return null;
     final trimmed = value.trim();
     if (trimmed.isEmpty) return null;
-    if (trimmed.length > maxLength) {
-      return truncate ? trimmed.substring(0, maxLength) : null;
-    }
+    if (trimmed.length > maxLength) return null;
     return trimmed;
   }
 

@@ -1,6 +1,7 @@
 /* Rebuild `ui/vendor/chart.js` — tree-shaken Chart.js, vendored as one file.
  *
  *   node ui/vendor/build-chart.mjs
+ *   node ui/vendor/build-chart.mjs diagram
  *
  * The window has no bundler and no network at runtime (see build-markdown.mjs,
  * whose recipe this follows): the npm half happens HERE, once, in a scratch
@@ -19,21 +20,27 @@ import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
 
 const VENDOR = dirname(fileURLToPath(import.meta.url));
-const OUT = join(VENDOR, "chart.js");
-const WORK = join(tmpdir(), "zerocode-chart-build");
+// The small Dagre build of beautiful-mermaid runs offline without workers.
+const diagram = process.argv[2] === "diagram";
+const asset = diagram ? "diagram" : "chart";
+const OUT = join(VENDOR, `${asset}.js`);
+const WORK = join(tmpdir(), `zerocode-${asset}-build`);
 
-const DEPS = {
+const DEPS = diagram ? { "beautiful-mermaid": "0.1.3", esbuild: "0.28.2" } : {
   "chart.js": "4.4.9",
   esbuild: "0.28.2",
 };
 
-const BROUGHT = {
+const BROUGHT = diagram ? { "@dagrejs/dagre": "1.1.8", "@dagrejs/graphlib": "2.2.4" } : {
   "@kurkle/color": "0.3.4",
 };
 
 const isTool = (name) => name === "esbuild" || name.startsWith("@esbuild/");
 
-const ENTRY = String.raw`
+const ENTRY = diagram ? `
+import { renderMermaid } from "beautiful-mermaid";
+self.drawMermaid = renderMermaid;
+` : String.raw`
 import {
   Chart,
   LineController,
@@ -97,7 +104,7 @@ writeFileSync(
 writeFileSync(join(WORK, "entry.mjs"), ENTRY);
 
 console.log(`installing into ${WORK} …`);
-run("npm", ["install", "--no-audit", "--no-fund", "--silent"], WORK);
+run("npm", ["install", "--ignore-scripts", "--no-audit", "--no-fund", "--silent"], WORK);
 
 const lock = JSON.parse(readFileSync(join(WORK, "package-lock.json"), "utf8"));
 const pinned = { ...DEPS, ...BROUGHT };
@@ -117,6 +124,20 @@ if (missing.length) {
   process.exit(1);
 }
 
+if (diagram) {
+  // Use system fonts only. Remove the two imports before bundling, never
+  // rewrite the markup of an answer at runtime.
+  const module = join(WORK, installed.get("beautiful-mermaid").path, "dist/index.js");
+  const original = readFileSync(module, "utf8");
+  const local = original.replace(/const fontImports = \[[\s\S]*?\n  \];/, "const fontImports = [];");
+  if (local === original || local.includes("fonts.googleapis.com")) throw new Error("unexpected font imports");
+  // Its original estimate assumes a Latin alphabet. Full-width labels
+  // need room for a whole em per character in a system font.
+  const measured = local.replace("return text.length * fontSize * widthRatio;",
+    "return Array.from(text).reduce((w, c) => w + (c.codePointAt(0) >= 0x2e80 ? 1 : widthRatio), 0) * fontSize;");
+  if (measured === local) throw new Error("unexpected diagram metrics");
+  writeFileSync(module, measured);
+}
 console.log("bundling …");
 run(
   join(WORK, "node_modules", ".bin", "esbuild"),
@@ -156,14 +177,14 @@ const packages = held.map((name) => {
 });
 
 writeFileSync(
-  join(VENDOR, "chart-LICENSE"),
-  `ui/vendor/chart.js is a tree-shaken build of Chart.js for inline chat charts.\n` +
+  join(VENDOR, `${asset}-LICENSE`),
+  `ui/vendor/${asset}.js is a tree-shaken build of ${diagram ? "beautiful-mermaid for offline diagrams" : "Chart.js for inline chat charts"}.\n` +
     `It contains, in full or in part, the following packages, each under the\n` +
     `notice reproduced beneath its name. Regenerate both this file and the\n` +
-    `bundle with \`node ui/vendor/build-chart.mjs\`.\n\n` +
+    `bundle with \`node ui/vendor/build-chart.mjs${diagram ? " diagram" : ""}\`.\n\n` +
     `${packages.map((one) => `  ${one.name}@${one.version} (${one.licence}) ${one.integrity}`).join("\n")}\n\n` +
     `${packages.map((one) => `${"-".repeat(72)}\n${one.name}@${one.version}\n\n${one.text}\n`).join("\n")}`,
 );
 
 console.log(`\n${OUT}  ${statSync(OUT).size} bytes`);
-console.log(`chart-LICENSE  ${packages.length} packages: ${packages.map((one) => `${one.name} (${one.licence})`).join(", ")}`);
+console.log(`${asset}-LICENSE  ${packages.length} packages: ${packages.map((one) => `${one.name} (${one.licence})`).join(", ")}`);

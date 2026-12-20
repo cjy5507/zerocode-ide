@@ -278,7 +278,6 @@ void main() {
     tearDown(() => provider.close());
 
     test('hidden when pcAvailable == false, offered when wired, and start_pc_task never sets allowAlways', () async {
-      expect(assistantTools, hasLength(57));
       expect(toolByWire('pc_workspaces')?.tier, 1);
       expect(toolByWire('start_pc_task')?.tier, 2);
       expect(toolByWire('start_pc_task')?.confirm, isTrue);

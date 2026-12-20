@@ -20,6 +20,7 @@ mod book;
 mod instruction;
 #[cfg(target_os = "macos")]
 mod keychain;
+pub(crate) mod pending;
 mod review;
 mod road;
 mod server;
@@ -1288,6 +1289,15 @@ impl Window for AppWindow {
         }
     }
 
+    fn answer_request(
+        &self,
+        pane_id: &str,
+        selections: &[zerocode_core::ask::AskSelection],
+        valid: &dyn Fn(&str) -> bool,
+    ) -> server::AnswerOutcome {
+        review::answer_request(&self.app, pane_id, selections, valid)
+    }
+
     fn bot_approvals(&self) -> Vec<crate::bots_runtime::BotApproval> {
         self.app
             .state::<AppState>()
@@ -1906,7 +1916,7 @@ fn seat_now(
         .pane_sessions()
         .get(&term)
         .map(|session| session.id.clone());
-    instruction::seat_of(&instruction::Pane {
+    let pane = instruction::Pane {
         term,
         agent: agent.agent,
         state: &agent.state,
@@ -1920,6 +1930,16 @@ fn seat_now(
         task,
         line_taken: line_taken(state, term),
         draft: crate::human_input::line_of(term).0,
+    };
+    instruction::checked_seat(pane, || {
+        // A cancelled edit can leave a hand mark until a delivery checks
+        // the screen. A phone cannot start that delivery without a key.
+        // Never stall the work list behind a busy terminal.
+        if let Some(held) = state.terminals().handle(term)
+            && let Some(pty) = crate::terminal_registry::lock_pty_within(&held, Duration::ZERO)
+        {
+            crate::human_input::recheck_pty(term, agent.agent, &pty);
+        }
     })
 }
 

@@ -61,6 +61,91 @@ void main() {
     expect(rig.sent, isEmpty);
   });
 
+  test('document input opens a picker only and rejects paths and other app arguments', () async {
+    final rig = BridgeRig();
+    var opened = 0;
+    rig.bridge.onDevice = (action, body) async {
+      expect(action, DeviceAction.pickDocument);
+      expect(body, isEmpty);
+      opened++;
+      return (status: 204, value: null);
+    };
+    for (final (index, body) in [
+      {'path': '/document.txt'}, {'url': 'https://example.com/doc.pdf'}, <String, String>{},
+    ].indexed) {
+      rig.post({'id': index + 1, 'method': 'DEVICE', 'path': 'pickDocument', 'body': body});
+    }
+    await settle();
+    expect(opened, 1);
+    expect(rig.sent, isEmpty);
+    expect(rig.scripts, [replyScript(1, 0, null), replyScript(2, 0, null), replyScript(3, 204, null)]);
+  });
+
+  test('the image studio takes a draft and never authorizes a provider, model, send or export', () async {
+    final rig = BridgeRig();
+    final drafts = <String>[];
+    final showing = Completer<void>();
+    rig.bridge.onDevice = (_, _) => throw StateError('unexpected device action');
+    rig.bridge.openImageStudio = (key, prompt, photo) {
+      drafts.add(prompt);
+      return showing.future;
+    };
+    void tap(int id, Object body, [String method = 'DEVICE']) =>
+        rig.post({'id': id, 'method': method, 'path': 'imageStudio', 'body': body});
+    final draft = {'key': 'chat', 'text': '바다\n' * 5000};
+    tap(1, {...draft, 'provider': 'hidden'});
+    tap(2, {...draft, 'photo': 'bad'});
+    tap(3, {...draft, 'send': true});
+    tap(4, draft, 'POST');
+    tap(5, draft);
+    tap(6, draft);
+    expect(drafts, [draft['text']]);
+    expect(rig.sent, isEmpty);
+    expect(rig.scripts, [
+      for (var id = 1; id <= 4; id++) replyScript(id, 0, null),
+      replyScript(5, 200, null),
+      replyScript(6, 409, null),
+    ]);
+    showing.complete();
+    await settle();
+    rig.bridge.close();
+    tap(7, draft);
+    expect(drafts, hasLength(1));
+  });
+
+  test('one preview accepts a bounded picture only and cannot send or share it', () async {
+    final rig = BridgeRig();
+    final showing = Completer<void>();
+    final previews = <String>[];
+    rig.bridge.onDevice = (_, _) => throw StateError('unexpected device action');
+    rig.bridge.previewFigure = (jpeg) {
+      previews.add(jpeg);
+      return showing.future;
+    };
+    void ask(int id, Object? args, [String method = 'DEVICE']) =>
+        rig.post({'id': id, 'method': method, 'path': 'previewFigure', 'body': args});
+    final jpeg = base64Encode([0xff, 0xd8, 0xff, 0xe0, ...List.filled(maxRequestBody, 0)]);
+    final valid = {'jpeg': jpeg};
+    ask(1, {'jpeg': 'plain text'});
+    ask(2, {...valid, 'share': true});
+    ask(3, {'jpeg': jpeg * (maxPhotoBase64 ~/ jpeg.length + 1)});
+    ask(4, valid, 'POST');
+    ask(5, valid);
+    ask(6, valid);
+    expect(previews, [jpeg]);
+    expect(rig.scripts, [
+      for (var id = 1; id <= 4; id++) replyScript(id, 0, null),
+      replyScript(5, 200, null),
+      replyScript(6, 409, null),
+    ]);
+    showing.complete();
+    await settle();
+    rig.bridge.close();
+    ask(7, valid);
+    expect(previews, [jpeg]);
+    expect(rig.sent, isEmpty);
+  });
+
   test('account management is local, takes no data and opens once until closed', () async {
     final rig = BridgeRig();
     final showing = Completer<void>();

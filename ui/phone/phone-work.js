@@ -29,6 +29,7 @@ self.phoneWork = function phoneWork(context) {
   const SVG = "http://www.w3.org/2000/svg";
   const paths = {
     work: "m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5",
+    people: "M13 8a4 4 0 1 1-8 0 4 4 0 0 1 8 0ZM2 20a7 6 0 0 1 14 0M16 4.5a3.8 3.8 0 0 1 0 7.3M18 14.5q4 1.5 4 5.5",
     assistant: "M10 4q1.5 7.5 9 9-7.5 1.5-9 9-1.5-7.5-9-9 7.5-1.5 9-9ZM19 2v6M16 5h6",
     voice: "M2 10v4m4-8v12m4-16v20m4-15v10m4-12v14m4-9v4",
     mic: "M9 5a3 3 0 0 1 6 0v7a3 3 0 0 1-6 0ZM5 11v1a7 7 0 0 0 14 0v-1M12 19v3",
@@ -44,6 +45,8 @@ self.phoneWork = function phoneWork(context) {
     stop: "M5 5h14v14H5z", ok: "m4 12 5 5L20 6",
     folder: "M2 6q0-2 2-2h5l2 2h9q2 0 2 2v10q0 2-2 2H4q-2 0-2-2ZM2 10h20",
     plus: "M5 12h14M12 5v14",
+    expand: "M4 10V4h6M14 4h6v6M20 14v6h-6M10 20H4v-6",
+    copy: "M9 8h10v13H9zM15 8V3H4v13h5",
     edit: "m14 5 5 5M4 20l5-1L21 7q1-1 0-2l-2-2q-1-1-2 0L5 15ZM12 20h9",
     terminal: "M4 4h16q2 0 2 2v12q0 2-2 2H4q-2 0-2-2V6q0-2 2-2Zm3 5 3 3-3 3m6 0h4",
     clock: "M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0ZM12 6v6l4 2",
@@ -140,7 +143,36 @@ self.phoneWork = function phoneWork(context) {
     return !!hit && hit[1][0] === mark[0] && hit[1].length >= mark.length;
   };
 
-  function blocks(text) {
+  // Use the same markdown-it block tokens as the desktop. Keep the phone's
+  // inline reader for cells so that links and code obey its normal guards.
+  const divider = /^[ \t|:-]+$/;
+  function tableAt(lines, start, open) {
+    const head = lines[start];
+    if (!head?.includes("|")) return null;
+    const rule = lines[start + 1];
+    // As in Codex's streaming controller, hold back an undecided header.
+    if (open && /^\s*\|/.test(head) && (rule == null ||
+      (start + 2 === lines.length && (!rule || divider.test(rule))))) return { pending: true };
+    if (!rule?.includes("|") || !divider.test(rule) || !rule.includes("-")) return null;
+    let end = start + 2;
+    while (end < lines.length && lines[end].includes("|") && !FENCE.test(lines[end])) end++;
+    const tableText = lines.slice(start, end).join("\n");
+    const tokens = self.MDIT.parseBlocks(tableText);
+    if (tokens[0]?.type !== "table_open" || tokens[0].map[1] !== end - start) return null;
+    const rows = [];
+    const align = [];
+    for (const token of tokens) {
+      if (token.type === "tr_open") rows.push([]);
+      if (token.type === "inline") rows[rows.length - 1].push(token.content);
+      if (token.type === "th_open") {
+        const side = token.attrGet("style")?.split(":")[1];
+        align.push(side === "center" || side === "right" ? side : "left");
+      }
+    }
+    return { kind: "table", rows, align, src: tableText, end };
+  }
+
+  function blocks(text, open) {
     const lines = text.split("\n");
     const starts = [];
     let pos = 0;
@@ -155,12 +187,19 @@ self.phoneWork = function phoneWork(context) {
       if (fence) {
         let end = i + 1;
         while (end < lines.length && !closes(lines[end], fence[1])) end++;
-        out.push({ kind: "code", lang: fence[2], text: lines.slice(i + 1, end).join("\n"), src: lines.slice(i, end + 1).join("\n"), at: starts[i] });
+        out.push({ kind: "code", lang: fence[2], closed: end < lines.length, text: lines.slice(i + 1, end).join("\n"), src: lines.slice(i, end + 1).join("\n"), at: starts[i] });
         i = end + 1;
         continue;
       }
       if (!line.trim()) {
         i++;
+        continue;
+      }
+      const table = tableAt(lines, i, open);
+      if (table?.pending) break;
+      if (table) {
+        out.push({ ...table, at: starts[i] });
+        i = table.end;
         continue;
       }
       const heading = HEADING.exec(line);
@@ -176,6 +215,7 @@ self.phoneWork = function phoneWork(context) {
       for (; end < lines.length; end++) {
         const next = lines[end];
         if (!next.trim() || FENCE.test(next) || HEADING.test(next) || RULE.test(next)) break;
+        if (tableAt(lines, end, open)) break;
         const nextKind = kindOf(next);
         if (nextKind !== kind && !(nextKind === "p" && (kind === "ul" || kind === "ol"))) break;
       }
@@ -215,7 +255,9 @@ self.phoneWork = function phoneWork(context) {
         afterFence = Math.min(at, text.length);
       }
     }
-    if (open) return text + "\n" + open;
+    // blocks() already handles an open fence. A synthetic closing line
+    // would cause a partial diagram to be laid out on every frame.
+    if (open) return text;
     const cut = text.lastIndexOf("\n\n");
     const start = Math.max(cut < 0 ? 0 : cut + 2, afterFence);
     let tail = text.slice(start);
@@ -431,6 +473,14 @@ self.phoneWork = function phoneWork(context) {
   function linkTo(words, href) {
     const link = node("a", "", words);
     link.setAttribute("href", href);
+    const address = safeHttpsUrl(href);
+    if (address && publicAddress(address) && /\.pdf$/i.test(new URL(address).pathname)) {
+      const file = new URL(address);
+      const title = words === href ? file.pathname.split("/").pop() : words;
+      link.className = "work-pdf";
+      link.replaceChildren(node("b", "", "PDF"), node("span", "", node("strong", "", title),
+        node("small", "", file.hostname)), icon("next"));
+    }
     link.target = "_blank";
     link.rel = "noopener noreferrer";
     if (device) {
@@ -543,6 +593,39 @@ self.phoneWork = function phoneWork(context) {
     navigator.clipboard?.writeText(text).then(done, () => {});
   }
 
+  // Keep the scrolling element, header, and all finished rows in place
+  // when another cell arrives. A table owns its own horizontal scroll.
+  const tableRows = new WeakMap();
+  function drawTable(block, open, old) {
+    let wrap = old;
+    let previous = tableRows.get(wrap);
+    if (!previous) {
+      wrap = node("div", "work-md-table", node("table", "", node("thead"), node("tbody")));
+      wrap.tabIndex = 0;
+      previous = [];
+    }
+    const table = wrap.firstChild;
+    const body = table.tBodies[0];
+    table.classList.toggle("work-md-wide", block.align.length > 3);
+    const next = [];
+    block.rows.forEach((cells, index) => {
+      const live = open && index === block.rows.length - 1;
+      const seal = JSON.stringify([cells, block.align, live]);
+      next.push(seal);
+      if (previous[index] === seal) return;
+      const tr = table.rows[index] || (index ? body : table.tHead).insertRow();
+      tr.replaceChildren(...cells.map((text, column) => {
+        const cell = node(index ? "td" : "th", "", ...inline(text, live && column === cells.length - 1));
+        cell.dataset.align = block.align[column];
+        if (!index) cell.scope = "col";
+        return cell;
+      }));
+    });
+    while (table.rows.length > next.length) table.deleteRow(-1);
+    tableRows.set(wrap, next);
+    return wrap;
+  }
+
   function drawBlock(block, open = false) {
     if (block.kind === "code") {
       const head = node("div", "work-code-head", node("span", "", block.lang));
@@ -553,7 +636,8 @@ self.phoneWork = function phoneWork(context) {
         }));
         head.append(press);
       }
-      return node("div", "work-code-block", head, node("pre", "", node("code", "", block.text)));
+      const raw = node("div", "work-code-block", head, node("pre", "", node("code", "", block.text)));
+      return self.phoneFigures(block, open, raw, { node, button, t, device }) || raw;
     }
     if (block.kind === "hr") return node("hr", "work-md-rule");
     if (block.kind === "h") return node("h3", "work-md-h", ...inline(block.text, open));
@@ -581,16 +665,18 @@ self.phoneWork = function phoneWork(context) {
     const from = streaming && drawn.head && text.startsWith(drawn.head) ? drawn.head.length : 0;
     const kept = from ? drawn.kept : 0;
     const tail = from ? text.slice(from) : text;
-    const parts = blocks(streaming ? remend(tail) : tail);
+    const parts = blocks(streaming && open ? remend(tail) : tail, open);
     const was = drawn.srcs;
-    const live = (i) => open && i === parts.length - 1;
+    const live = (i) => open && !parts[i].closed && i === parts.length - 1;
     const seals = parts.map((part, i) => live(i) ? `${part.src}\u0000` : part.src);
     parts.forEach((part, i) => {
       const at = kept + i;
       const old = box.children[at];
       if (old && was[at] === seals[i]) return;
-      const fresh = drawBlock(part, live(i));
-      if (streaming && old && at < was.length && old.tagName === fresh.tagName) {
+      const fresh = part.kind === "table" ? drawTable(part, live(i), old) : drawBlock(part, live(i));
+      if (old === fresh) return;
+      if (streaming && old && at < was.length && old.tagName === fresh.tagName && old.tagName !== "FIGURE" &&
+          old.classList.contains("work-md-table") === fresh.classList.contains("work-md-table")) {
         old.replaceChildren(...fresh.childNodes);
         if (old.tagName === "OL") old.start = fresh.start;
         return;
@@ -892,7 +978,7 @@ self.phoneWork = function phoneWork(context) {
     box.autocomplete = "off";
     box.addEventListener("keydown", (event) => {
       // keyCode 229: an IME still composing on WebKits that do not say so.
-      if (event.key === "Enter" && !event.isComposing && event.keyCode !== 229 && !event.repeat) {
+      if (event.key === "Enter" && !(rows && event.shiftKey) && !event.isComposing && event.keyCode !== 229 && !event.repeat) {
         event.preventDefault();
         send();
       }
@@ -923,6 +1009,15 @@ self.phoneWork = function phoneWork(context) {
   let reading = false;
   let generation = 0;
   const activity = new Map();
+  // Only the current PC page owns disclosure state. A search temporarily
+  // opens matches without changing what the person left open in the list.
+  const openProjects = new Set();
+  const foldedMatches = new Set();
+  const projectKey = (pane) => JSON.stringify([sourceOf(pane), pane.name]);
+  function clearProjects() {
+    openProjects.clear();
+    foldedMatches.clear();
+  }
   const group = (pane) => t(`group.${pane.group}`);
   const titled = (pane) => cleanTitle(pane.review?.title);
   const label = (pane) => titled(pane) || (pane.task ? [pane.agent, pane.task].join(" · ") : agentName(pane));
@@ -950,6 +1045,15 @@ self.phoneWork = function phoneWork(context) {
     generation++;
   }
 
+  // One stop button and one grant. Give the bar its button back before
+  // removing a conversation, including on disconnect or revocation.
+  const stopControl = document.getElementById("phone-cu");
+  const stopBar = stopControl.parentElement;
+  function leaveDetail() {
+    if (flow) stopBar.append(stopControl);
+    flow = null;
+  }
+
   function reset() {
     cancelSwipe(true);
     clearTimer();
@@ -957,7 +1061,8 @@ self.phoneWork = function phoneWork(context) {
     assistant.reset();
     board = null;
     mode = "list";
-    selected = flow = null;
+    selected = null;
+    leaveDetail();
     opening = null;
     filter = "active";
     source = "";
@@ -966,6 +1071,7 @@ self.phoneWork = function phoneWork(context) {
     settingsScroll = 0;
     settingsNote = "";
     activity.clear();
+    clearProjects();
     root.replaceChildren();
     document.body.classList.remove("work-mode");
     document.getElementById("phone-machine").disabled = true;
@@ -999,7 +1105,7 @@ self.phoneWork = function phoneWork(context) {
         ];
     tabs.dataset.tabs = String(items.length);
     for (const [id, text, glyph] of items) {
-      const tab = button("", node("span", "", t(text)), once(() => { if (mode !== id) go(id); }), glyph);
+      const tab = button("", node("span", "", id === "assistant" ? assistant.displayName() : t(text)), once(() => { if (mode !== id) go(id); }), glyph);
       tab.dataset.tab = id;
       if (mode === id) tab.setAttribute("aria-current", "page");
       tabs.append(tab);
@@ -1030,7 +1136,7 @@ self.phoneWork = function phoneWork(context) {
     mode = next;
     document.body.dataset.view = next;
     selected = pane ? identity(pane) : null;
-    flow = null;
+    leaveDetail();
     stamp = "";
     if (next === "detail") {
       showDetail(pane, anchor);
@@ -1284,6 +1390,8 @@ self.phoneWork = function phoneWork(context) {
       (board.canInstruct && !answer.canInstruct) || (board.canStart && !answer.canStart) ||
       (board.canAnswer && !answer.canAnswer));
     board = answer;
+    const openRequests = document.querySelector("dialog[open] .work-request-list");
+    if (openRequests && (isOffline() || openRequests.dataset.version !== requestVersion())) dismiss();
     if (source && !panes().some((p) => sourceOf(p) === source)) source = "";
     assistant.sync(answer);
     callShortcut();
@@ -1301,6 +1409,7 @@ self.phoneWork = function phoneWork(context) {
     }
     if (lost) {
       activity.clear();
+      clearProjects();
       query = "";
       if (!canRead()) filter = "active";
       if (mode !== "assistant" && mode !== "settings") go("list");
@@ -1331,13 +1440,14 @@ self.phoneWork = function phoneWork(context) {
   }
 
   function showList() {
-    const heading = node("div", "work-line", node("h2", "work-heading", t("work.title")));
+    const heading = node("div", "work-line work-list-head", node("h2", "work-heading", t("work.title")));
     const search = entry(t("work.search"), () => search.blur());
     search.type = "search";
     search.value = query;
     search.hidden = !query;
     search.addEventListener("input", () => {
       query = search.value;
+      foldedMatches.clear();
       paintList();
     });
     heading.append(button("work-icon", t("work.search"), () => {
@@ -1352,21 +1462,23 @@ self.phoneWork = function phoneWork(context) {
     list.tabIndex = 0;
     list.setAttribute("aria-label", t("work.title"));
     const create = button("work-primary", t("task.new"), newTask, "plus");
-    const content = node("section", "work-list", heading, search, filters, list,
-      node("div", "work-line work-actions", create));
+    heading.append(node("div", "work-actions", create));
+    const pending = node("div", "work-pending");
+    pending.setAttribute("aria-live", "polite");
+    const content = node("section", "work-list", heading, search, filters, pending, list);
     root.replaceChildren(content, nav());
     paintList();
     list.scrollTop = scrollTop;
   }
 
-  async function openAccounts() {
+  async function openNativeSettings(panel = "accounts") {
     if (!device) return;
     const start = generation;
     settingsNote = "";
     paintSettingsNote();
-    const { status } = await device("accounts");
+    const { status } = await device(panel);
     if (start === generation && mode === "settings" && status !== 200) {
-      settingsNote = "assistant.accountsFailed";
+      settingsNote = panel === "accounts" ? "assistant.accountsFailed" : "memory.openFailed";
       paintSettingsNote();
     }
   }
@@ -1430,7 +1542,7 @@ self.phoneWork = function phoneWork(context) {
         }, "assistant")] : []),
         button(directProviders.length ? "work-choice" : "work-primary", t("assistant.accounts"), () => {
           dismiss();
-          void openAccounts();
+          void openNativeSettings();
         }, "plus"),
         ...(osPermPanel ? [osPermPanel] : []));
       return;
@@ -1446,7 +1558,7 @@ self.phoneWork = function phoneWork(context) {
       node("p", "work-sub", summary.sub),
       button("work-primary", t("assistant.accounts"), () => {
         dismiss();
-        void openAccounts();
+        void openNativeSettings();
       }, "plus"),
       ...(osPermPanel ? [osPermPanel] : []));
   }
@@ -1562,7 +1674,14 @@ self.phoneWork = function phoneWork(context) {
       state: t(directProviders.length ? "settings.connected" : "settings.notSignedIn"),
       tone: directProviders.length ? "ready" : "neutral",
       sub: directProviders.length ? directProviders.map((p) => p.name).join(" · ") : t("settings.accountsNone"),
-      run: () => void openAccounts(),
+      run: () => void openNativeSettings(),
+    });
+    const personality = settingRow({
+      key: "personalization",
+      glyph: "assistant",
+      label: t("memory.title"),
+      sub: t("memory.sub"),
+      run: () => void openNativeSettings("personalization"),
     });
     const accessRow = settingRow({
       key: "assistant-access",
@@ -1591,7 +1710,7 @@ self.phoneWork = function phoneWork(context) {
     });
     body.replaceChildren(
       settingSection("settings.sectionAi", accountsRow),
-      settingSection("settings.sectionAssistant", accessRow, hubRow),
+      settingSection("settings.sectionAssistant", personality, accessRow, hubRow),
       settingSection("settings.sectionPc", pcRow),
     );
     body.scrollTop = y;
@@ -1609,7 +1728,7 @@ self.phoneWork = function phoneWork(context) {
         go("list");
         opening = pane;
         const note = button("work-info", t("task.started"), () => { opening = null; note.remove(); }, "close");
-        root.querySelector(".work-actions").before(note);
+        root.querySelector(".work-items").before(note);
         void context.refresh();
       },
     });
@@ -1634,30 +1753,122 @@ self.phoneWork = function phoneWork(context) {
     return open;
   }
 
-  function paneList(rows) {
+  function projectRow(key, rows, searching) {
+    const panel = node("div", "work-project-rows");
+    const attention = rows.filter((row) => row.group === "attention").length;
+    const control = button("work-folder", "", () => {
+      const state = searching ? foldedMatches : openProjects;
+      if (state.has(key)) state.delete(key);
+      else state.add(key);
+      draw();
+    });
+    control.replaceChildren(icon("next"), icon("folder"), node("strong", "", rows[0].name),
+      node("span", "work-count", String(rows.length)));
+    if (attention) {
+      const waiting = stateMark({ group: "attention" });
+      waiting.append(" ", String(attention));
+      control.append(waiting);
+    } else if (rows.some((row) => row.group === "working")) {
+      control.append(stateMark({ group: "working" }));
+    }
+    control.dataset.project = key;
+    function draw() {
+      const open = searching ? !foldedMatches.has(key) : openProjects.has(key);
+      control.setAttribute("aria-expanded", String(open));
+      panel.hidden = !open;
+      panel.replaceChildren(...(open ? rows.map(workRow) : []));
+    }
+    draw();
+    return node("section", "work-project", node("h3", "", control), panel);
+  }
+
+  function paneList(rows, searching) {
     const projects = new Map();
     for (const pane of rows) {
-      const key = JSON.stringify([sourceOf(pane), pane.name]);
+      const key = projectKey(pane);
       if (!projects.has(key)) projects.set(key, []);
       projects.get(key).push(pane);
     }
-    return [...projects.values()].flatMap((group) => [
-      node("h3", "work-folder", icon("folder"), group[0].name, node("span", "", String(group.length))),
-      ...group.map(workRow),
-    ]);
+    return [...projects].map(([key, group]) => projectRow(key, group, searching));
+  }
+
+  // Waiting requests stay reachable even in a closed project or a filtered list.
+  const waitingPanes = () => panes().filter((p) => drafts.has(p.id));
+  const botCards = () => board?.mobileAccess && board.canAnswer && Array.isArray(board.pendingApprovals)
+    ? board.pendingApprovals : [];
+  const requestVersion = () => JSON.stringify([
+    waitingPanes().map((p) => [identity(p), drafts.get(p.id).questionId]), botCards(),
+  ]);
+
+  function showRequests() {
+    if (!board || isOffline()) return;
+    const work = waitingPanes();
+    const approvals = botCards();
+    if (work.length === 1 && !approvals.length) return go("detail", work[0]);
+    if (!work.length && !approvals.length) return;
+    const list = node("div", "work-request-list");
+    list.dataset.version = requestVersion();
+    for (const pane of work) {
+      const summary = [agentName(pane), pane.name, t(pane.waiting === "permission" ? "wait.permission" : "wait.question")];
+      const open = button("work-choice", "", () => {
+        if (list.isConnected && !isOffline() && requestVersion() === list.dataset.version) go("detail", pane);
+      });
+      open.append(node("span", "work-body", node("strong", "", summary.filter(Boolean).join(" · ")),
+        node("span", "work-summary", label(pane))), icon("next"));
+      list.append(open);
+    }
+    for (const approval of approvals) {
+      const action = node("div", "work-line work-ask-actions");
+      const note = node("p", "work-sub");
+      note.setAttribute("role", "status");
+      let busy = false;
+      async function resolve(decision) {
+        if (busy || !list.isConnected || isOffline() || list.dataset.version !== requestVersion()) return;
+        busy = true;
+        action.inert = true;
+        note.textContent = t("answer.sending");
+        const { status, value } = await request("/api/bots/approvals/resolve", { approvalId: approval.id, decision });
+        if (!list.isConnected) return;
+        if (status === 200) dismiss();
+        else {
+          note.textContent = value?.error === "real-device-in-use" ? t("answer.busy")
+            : status === 409 || status === 404 ? t("answer.changed") : t("answer.retry");
+          busy = action.inert = false;
+        }
+        void context.refresh();
+      }
+      action.append(button("work-choice", t("answer.deny"), once(() => resolve("reject_once"))),
+        button("work-primary", t("answer.once"), once(() => resolve("allow_once"))));
+      list.append(node("article", "work-message work-ask", node("div", "work-sub", t("answer.bot")),
+        node("strong", "", approval.tool), node("p", "", approval.summary), action, note));
+    }
+    sheet(t("answer.pending"), list);
   }
 
   function paintList() {
     const rows = visiblePanes();
+    const existing = new Set(panes().map(projectKey));
+    for (const expanded of [openProjects, foldedMatches]) {
+      for (const key of expanded) if (!existing.has(key)) expanded.delete(key);
+    }
     const live = new Set(rows.map(identity));
     for (const key of activity.keys()) if (!live.has(key)) activity.delete(key);
     const sources = [...new Set(panes().map(sourceOf))];
-    const mark = JSON.stringify([filter, query, rows, sources, board.canReview, board.canInstruct,
+    const mark = JSON.stringify([filter, query, rows, sources, requestVersion(), board.canReview, board.canInstruct,
       Math.floor(board.now / MINUTE), isOffline()], (key, value) => key === "instructKey" ? !!value : value);
     if (stamp === mark) return;
     stamp = mark;
     const scroll = root.querySelector(".work-items");
     const controls = root.querySelector(".work-tabs");
+    const pending = root.querySelector(".work-pending");
+    const total = waitingPanes().length + botCards().length;
+    pending.hidden = !total;
+    if (total) {
+      const open = button("work-request-open", t("answer.pending") + " · " + total, showRequests);
+      open.append(icon("next"));
+      open.disabled = isOffline();
+      pending.replaceChildren(open);
+    } else pending.replaceChildren();
     const count = rows.filter((p) => p.group === "done").length;
     const filters = [["active", t("work.active"), rows.length - count], ["done", t("group.done"), count]];
     if (canRead()) filters.push(["timeline", t("work.timeline")]);
@@ -1699,9 +1910,12 @@ self.phoneWork = function phoneWork(context) {
     const visible = sorted.filter((p) => q
       ? [label(p), p.agent, p.id, p.name, p.task, p.review?.model, p.review?.latest].join(" ").toLocaleLowerCase().includes(q)
       : (filter === "done") === (p.group === "done"));
-    const content = visible.length ? paneList(visible) : [empty(t(q ? "work.noMatch" : "list.empty"))];
+    const focus = document.activeElement?.dataset.project;
+    const content = visible.length ? paneList(visible, !!q) : [empty(t(q ? "work.noMatch" : "list.empty"))];
     if (!canRead()) content.unshift(button("work-info", accessHint("work.statusOnly"), permissions, "settings"));
     scroll.replaceChildren(...content);
+    if (focus) [...scroll.querySelectorAll(".work-folder")].find((row) =>
+      row.dataset.project === focus)?.focus({ preventScroll: true });
   }
 
   function paintTimeline() {
@@ -1813,24 +2027,27 @@ self.phoneWork = function phoneWork(context) {
     const log = node("div", "work-log");
     log.tabIndex = 0;
     log.setAttribute("aria-label", t("work.history"));
-    // One row holds the way back, the title and the settings. The title opens
-    // the rest of what is known about the task, and its parent and children.
+    // Keep the prompt out of the folded header. The agent opens the task
+    // title, metadata and related conversations on demand.
     const heading = button("work-title", "", () => {
       const open = heading.getAttribute("aria-expanded") !== "true";
       heading.setAttribute("aria-expanded", String(open));
       screen.dataset.expanded = String(open);
     });
     heading.setAttribute("aria-expanded", "false");
+    const caption = node("span", "work-name");
+    const title = node("span", "work-task-title");
+    heading.replaceChildren(caption, title, icon("down"));
     flow = {
       log, follow: follower(log), tabs, tab: "all", positions: {}, anchor, rows: [], live: [], controls: node("div", "work-controls"),
-      heading, meta: node("div", "work-meta"), nodes: new Map(),
+      heading, caption, title, meta: node("div", "work-meta"), nodes: new Map(),
       start: 0, base: 0, next: null, more: false, folded: false, skipped: false, waiting: !!pane.review, opened: {}, drawn: "",
       failed: false, composer: null, links: node("div", "work-links"),
     };
     tabs.hidden = !pane.review;
     const screen = node("section", "work-detail",
       node("header", "work-line work-head", back,
-        node("div", "work-headline", node("h2", "work-subheading", heading), flow.meta),
+        node("div", "work-headline", node("h2", "work-subheading", heading), flow.meta), stopControl,
         button("work-icon", t("work.permissions"), permissions, "settings", true)),
       flow.links, tabs, node("div", "work-log-wrap", log, flow.follow.down), flow.controls);
     screen.dataset.expanded = "false";
@@ -1840,25 +2057,40 @@ self.phoneWork = function phoneWork(context) {
     back.focus({ preventScroll: true });
   }
 
+  const hasReply = rows => rows.some(row => row.role === "assistant" && row.text);
+
   function updateDetail(pane) {
     const detail = flow;
     const links = panes().filter((p) => p.id === pane.review?.parent || p.review?.parent === pane.id);
     const draft = drafts.get(pane.id);
     const order = orders.get(pane.id);
-    const mark = JSON.stringify([pane.group, pane.waiting, pane.question?.questionId, draft?.error,
+    const notice = !pane.waiting ? "work.readOnly" : !board.canAnswer ? "answer.readOnly"
+      : context.answered.has(pane.id) ? "answer.sent" : "work.onPc";
+    const writing = pane.group === "working" && hasReply(detail.live);
+    const mark = JSON.stringify([pane.group, writing, pane.waiting, draft?.questionId, notice, draft?.error,
       draft?.submitting, label(pane), detail.model || pane.review?.model, links.map((p) => [p.id, label(p)]), order?.seat, board.canInstruct]);
     if (stamp !== mark) {
       stamp = mark;
-      detail.heading.textContent = label(pane);
-      detail.meta.replaceChildren(agentMark(pane.agent), stateMark(pane), node("span", "", details(pane, sourceOf(pane), pane.name)));
+      detail.caption.textContent = agentName(pane);
+      detail.title.textContent = label(pane);
+      detail.heading.setAttribute("aria-label", [t("work.title"), label(pane)].join(" · "));
+      const status = stateMark(pane);
+      if (writing) status.textContent = t("assistant.writing");
+      detail.meta.replaceChildren(agentMark(pane.agent), status, node("span", "", details(pane, sourceOf(pane), pane.name)));
+      if (detail.live.length && detail.group !== pane.group) drawLog();
+      detail.group = pane.group;
       detail.links.replaceChildren(...links.map((p) =>
         button("work-link", t(p.id === pane.review?.parent ? "work.parent" : "work.child") + " · " + label(p),
           () => go("detail", p), "next")));
-      if (pane.question && draft) {
+      if (draft) {
+        const existing = detail.controls.querySelector(".phone-answer");
+        if (existing?.dataset.questionId !== draft.questionId) detail.controls.scrollTop = 0;
         detail.controls.replaceChildren(questionCard(pane));
         detail.composer = null;
       } else if (!order || pane.waiting) {
-        detail.controls.replaceChildren(node("p", "work-sub", pane.waiting ? t("work.onPc") : t("work.readOnly")));
+        const note = node("p", "work-sub", t(notice));
+        note.setAttribute("role", "status");
+        detail.controls.replaceChildren(note);
         detail.composer = null;
       } else if (!detail.composer || detail.order !== order) {
         detail.order = order;
@@ -1868,6 +2100,13 @@ self.phoneWork = function phoneWork(context) {
     if (detail.composer) detail.composer(pane);
     detail.controls.inert = isOffline();
     if (!reading && !timer && !isOffline() && pane.review) void readLog();
+  }
+
+  function draftHelp(reason) {
+    if (!reason) return t("work.draftHelp");
+    const key = `work.blocked.${reason}`;
+    const words = t(key);
+    return words === key ? t("work.draftHelp") : words;
   }
 
   function composer(pane, draft) {
@@ -1967,7 +2206,7 @@ self.phoneWork = function phoneWork(context) {
       check.disabled = checking || draft.sending || isOffline();
       check.setAttribute("aria-busy", String(checking));
       const message = error || (draft.note ? t(`instruct.${draft.note}`, { time: clock(draft.at) })
-        : pending ? t("work.draftHelp")
+        : pending ? draftHelp(active.review.instructBlocked)
         : becameReady ? t("work.draftReady")
         : ready && draft.target && draft.target !== "follow" ? t("instruct.targetHelp") : "");
       if (note.textContent !== message) note.textContent = message;
@@ -1979,16 +2218,32 @@ self.phoneWork = function phoneWork(context) {
     return paint;
   }
 
-  function record(row, streaming = false) {
-    const who = row.role === "user" ? t("work.me") : agentName(current());
+  // Both chats keep the person's text literal. Only replies go through prose().
+  function userMessage(text) {
+    const message = node("article", "work-message", node("p", "", text));
+    message.setAttribute("aria-label", t("work.me"));
+    return message;
+  }
+
+  function replyHead(name) {
+    return node("div", "work-sub", node("span", "work-bot-name", name));
+  }
+
+  function record(row, live = false) {
     const time = row.at ? clock(row.at) : "";
-    if (!row.role.startsWith("tool")) {
-      const text = String(row.text ?? "");
-      // What the person wrote stays as written; an agent's reply is markdown.
-      const message = node("article", "work-message",
-        node("div", "work-sub", [who, time].filter(Boolean).join(" · ")),
-        row.role === "user" ? node("p", "", text) : prose(node("div", "work-prose"), text, streaming));
+    if (row.role === "user") {
+      const message = userMessage(String(row.text ?? ""));
       message.dataset.role = row.role;
+      if (time) message.prepend(node("div", "work-sub", [t("work.me"), time].join(" · ")));
+      return message;
+    }
+    if (!row.role.startsWith("tool")) {
+      const title = replyHead(agentName(current()));
+      title.append(node("time", "", time));
+      const body = node("div", "work-prose");
+      const message = node("article", "work-message", title, body);
+      message.dataset.role = row.role;
+      if (!live) prose(body, row.text);
       return message;
     }
     const head = node("summary", "", icon("terminal"),
@@ -2045,7 +2300,8 @@ self.phoneWork = function phoneWork(context) {
     let target;
     for (const [i, row] of [...flow.rows, ...flow.live].entries()) {
       const live = i >= settled;
-      const key = live ? `live:${i - settled}` : String(flow.base + i);
+      // A reply keeps its place as it moves from the live tail into history.
+      const key = live && row.role !== "assistant" ? `live:${i - settled}` : String(flow.base + i);
       if (tab === "changes") {
         if (row.edits) {
           items.push(...row.edits.map((edit, j) => keyed(was, next, `${key}:${j}`, live ? JSON.stringify(edit) : "",
@@ -2056,9 +2312,13 @@ self.phoneWork = function phoneWork(context) {
       const tool = row.role.startsWith("tool");
       if (tab === "tools" && !tool) continue;
       let item;
-      if (live && !tool && row.role !== "user") {
-        item = keyed(was, next, key, `${row.role}:${row.at}`, () => record(row, true));
-        smooth(item.querySelector(".work-prose"), String(row.text ?? ""), current()?.group === "working", flow.follow);
+      if (row.role === "assistant" && (live || was.get(key)?.sig === "stream")) {
+        item = keyed(was, next, key, "stream", () => record(row, true));
+        if (!live) {
+          next.get(key).sig = "";
+          item.querySelector("time").textContent = row.at ? clock(row.at) : "";
+        }
+        smooth(item.lastElementChild, row.text, live && current()?.group === "working", flow.follow);
       } else {
         item = keyed(was, next, key, live ? JSON.stringify(row) : "", () => {
           const one = record(row);
@@ -2100,11 +2360,12 @@ self.phoneWork = function phoneWork(context) {
       group.dataset.failed = String(failed);
       if (run.some((one) => one.item === target)) group.open = true;
       const head = group.firstElementChild;
+      const count = t("work.toolGroup", { n: run.length });
       const names = [...new Set(run.map((one) => toolName(one.row)))].join(", ");
-      const words = [t("work.toolGroup", { n: run.length }), names].join(" · ");
-      if (head.dataset.words !== words) {
-        head.dataset.words = words;
-        head.replaceChildren(icon("terminal"), node("span", "", words), icon("down"));
+      const words = [count, names].join(" · ");
+      if (head.getAttribute("aria-label") !== words) {
+        head.setAttribute("aria-label", words);
+        head.replaceChildren(icon("terminal"), node("span", "", count), icon("down"));
       }
       head.classList.toggle("work-failure", failed);
       place(group, [head, ...run.map((one) => one.item)]);
@@ -2144,11 +2405,9 @@ self.phoneWork = function phoneWork(context) {
     const cursor = older ? { before: flow.start } : flow.next == null ? {} : { after: flow.next };
     const page = await historyPage(pane, cursor);
     if (start !== generation) return;
-    if (page?.model && !older && page.model !== flow.model) {
-      flow.model = page.model;
-      updateDetail(current());
-    }
-    reading = false;
+    const modelChanged = page?.model && !older && page.model !== flow.model;
+    if (modelChanged) flow.model = page.model;
+    const replyChanged = page && !older && hasReply(flow.live) !== hasReply(page.live);
     const replace = !older && page && page.next < flow.next;
     const changed = flow.waiting || flow.failed !== !page || replace ||
       page && (page.events.length || older || flow.more !== page.more ||
@@ -2189,14 +2448,20 @@ self.phoneWork = function phoneWork(context) {
         flow.follow.settle(follow && !older, older ? 0 : page?.events.length ?? 0);
       }
     }
+    if (modelChanged || replyChanged) updateDetail(current());
+    reading = false;
     if (page && !older) flow.next = page.next;
     const wait = page?.more && !older ? 0 : !page ? PACE.retryMs : pane.group === "working" ? PACE.pcPollMs : context.pollMs;
     timer = setTimeout(() => { timer = null; void readLog(); }, wait);
   }
 
   const assistant = self.phoneAssistant({
+    renameTab: (name) => {
+      const label = root.querySelector('.work-nav [data-tab="assistant"] span');
+      if (label && label.textContent !== name) label.textContent = name;
+    },
     ...context, node, icon, agentMark, button, entry, issue, sheet, dismiss, empty, permissions, accessHint, pace: PACE,
-    place, prose, smooth, follower, haptic, once, openLink,
+    place, prose, smooth, userMessage, replyHead, follower, haptic, once, openLink, publicAddress,
     seeWork: () => go("list"),
   });
   document.addEventListener("visibilitychange", () => {
@@ -2211,5 +2476,5 @@ self.phoneWork = function phoneWork(context) {
     }
   });
 
-  return { update, reset, active: () => !!board };
+  return { update, reset, active: () => !!board, hasUnsentInput: assistant.hasUnsentInput };
 };

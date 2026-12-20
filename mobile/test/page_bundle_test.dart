@@ -33,7 +33,9 @@ const files = {
 
 /// The inline blocks of a page and the hashes its policy allows, per kind.
 ({List<String> blocks, List<String> allowed}) inline(String page, String tag, String directive) {
-  final blocks = RegExp('<$tag>([\\s\\S]*?)</$tag>').allMatches(page).map((match) => match[1]!).toList();
+  // SVG style strings in the diagram script are not styles in the document.
+  final html = tag == 'style' ? page.replaceAll(RegExp(r'<script>[\s\S]*?</script>'), '') : page;
+  final blocks = RegExp('<$tag>([\\s\\S]*?)</$tag>').allMatches(html).map((match) => match[1]!).toList();
   final policy = RegExp(r'Content-Security-Policy" content="([^"]*)"').firstMatch(page)![1]!;
   final allowed = policy
       .split('; ')
@@ -127,9 +129,12 @@ void main() {
     expectSealed(page);
     final scripts = inline(page, 'script', 'script-src').blocks;
     expect(scripts, [
-      for (final file in pageFiles.values.where((file) => file.endsWith('.js'))) File('../ui/$file').readAsStringSync(),
+      for (final file in pageFiles.values.where((file) => file.endsWith('.js')))
+        File('../ui/$file').readAsStringSync().replaceAll('<!--', r'\x3c!--'),
     ], reason: 'the page runs its own scripts and nothing of the app');
     expect(page, contains('id="phone-groups"'));
+    expect(page, contains('markdown-it'));
+    expect(page, contains('window.MDIT'));
     for (final agent in ['claude', 'codex', 'gemini', 'antigravity', 'zo']) {
       final data = base64Encode(File('../ui/marks/$agent.svg').readAsBytesSync());
       expect(page.contains('name="mark-$agent" content="data:image/svg+xml;base64,$data"'), isTrue);

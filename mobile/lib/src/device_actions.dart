@@ -158,6 +158,7 @@ class DeviceActions {
     @visibleForTesting DeviceCalendar? calendar,
     @visibleForTesting CalendarPermissionGate? calendarAccess,
     OpenAnswerLink? openAnswerLink,
+    this.pickDocument,
     @visibleForTesting AssistantNative? native,
     @visibleForTesting Future<void> Function()? openSettings,
     @visibleForTesting Vault? vault,
@@ -177,6 +178,7 @@ class DeviceActions {
   final DeviceCalendar? _calendar;
   final CalendarPermissionGate _calendarAccess;
   final OpenAnswerLink? _openAnswerLink;
+  final Future<Map<String, String>?> Function()? pickDocument;
   final AssistantNative _native;
   final Future<void> Function() _openSettings;
   final Vault _vault;
@@ -891,6 +893,10 @@ class DeviceActions {
         _locationPrompted = false;
         _speechPrompted = false;
         return (status: 200, value: {'permissions': statuses});
+      case DeviceAction.pickDocument:
+        if (body.isNotEmpty || pickDocument == null) return _badRequest;
+        final selected = await pickDocument!();
+        return selected == null ? _cancelled : (status: 200, value: selected);
       case DeviceAction.pasteImage:
         final photo = await _native.pasteImage();
         if (issued != _generation) return _cancelled;

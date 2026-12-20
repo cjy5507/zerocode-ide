@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -9,6 +10,8 @@ import 'package:zeroide_mobile/src/bridge.dart';
 import 'package:zeroide_mobile/src/controller.dart';
 import 'package:zeroide_mobile/src/direct_assistant.dart';
 import 'package:zeroide_mobile/src/oauth_flow.dart';
+import 'package:zeroide_mobile/src/paired_assistant.dart';
+import 'package:zeroide_mobile/src/protocol.dart' show maxPcAssistantTextBytes;
 import 'package:zeroide_mobile/src/store.dart';
 
 import 'fakes.dart';
@@ -58,7 +61,6 @@ class _FakeDirectProvider {
         openAi: '$base/v1',
         chatGpt: '$base/backend-api/codex',
         gemini: '$base/v1beta',
-        codeAssist: '$base/v1internal',
         anthropic: '$base/v1',
       ),
       allow: (uri) => uri.host == '127.0.0.1',
@@ -1129,7 +1131,7 @@ void main() {
     expect(selected['voice'], isNull);
     expect(selected['inCall'], isFalse);
     expect(selected['hasCall'], isFalse);
-    expect(selected['maxTextBytes'], maxAssistantTextBytes);
+    expect(selected['maxTextBytes'], maxPcAssistantTextBytes);
     expect(selected['models'], ['opus']);
     expect(selected['efforts'], ['high']);
 
@@ -1211,6 +1213,53 @@ void main() {
       {'id': 'direct:openrouter', 'name': 'OpenRouter'},
     ]);
     expect(rig.links, isEmpty);
+  });
+
+  test('opening a delegated question binds the original conversation without answering it', () async {
+    final direct = (await startPaired(signedIn: true)).direct;
+    final router = PairedAssistantRouter(random: Random(1));
+    final pc = <String, dynamic>{
+      'key': 'private-key',
+      'scope': 'thread',
+      'agent': 'first',
+      'providers': [
+        {'id': 'first', 'name': 'First'},
+      ],
+      'page': {
+        'status': 'asking',
+        'next': 0,
+        'events': [],
+        'pendingAction': {'actionId': 'req', 'tool': 'Read', 'target': 'README.md'},
+      },
+    };
+    router.updateFromBoard(
+      session: 1,
+      bridgeId: 1,
+      startPcStateVersion: router.pcStateVersion,
+      compatible: true,
+      board: {'mobileAccess': true, 'assistant': pc},
+      direct: direct,
+    );
+    expect(router.rememberDelegatedRequest('first', 'private-key', pc), isTrue);
+    final board = router.describe(direct, session: 1, bridgeId: 1, compatible: true);
+    expect(board['pendingProvider'], 'ide:first');
+    expect(board.toString(), isNot(contains('README.md')));
+    final reply = await router.apply(
+      session: 1,
+      bridgeId: 1,
+      direct: direct,
+      body: {'action': 'resume', 'key': direct.key, 'agent': 'ide:first'},
+      canUsePc: () => true,
+      sendToPc: (request) async {
+        expect(request, {'action': 'read', 'key': 'private-key', 'after': 0});
+        return (status: 200, value: pc);
+      },
+      refreshPageOpen: () {},
+    );
+    expect(reply.status, 200);
+    expect((reply.value as Map)['agent'], 'ide:first');
+    expect(router.hasActivePc, isTrue);
+    expect(router.pendingProvider, isNull);
   });
 
   test('PC asking pages sanitize pendingAction and forward confirmTool/cancelTool cleanly', () async {
@@ -1301,7 +1350,7 @@ void main() {
       'actionId': 'act-2',
       'tool': 'edit_file',
       'label': 'edit_file',
-      'target': 'x' * 200,
+      'target': 'x' * 250,
       'ask': 'tool.confirmTitle',
       'icon': 'ok',
     });
@@ -1343,6 +1392,84 @@ void main() {
       expect(page['status'], 'asking');
       expect(page.containsKey('pendingAction'), isFalse, reason: 'payload ${malformedPayloads[i]}');
     }
+
+    // The PC can ask multiple questions with different free-text rules.
+    final question = {
+      'kind': 'question',
+      'questionId': 'q',
+      'allowOther': [false, true],
+      'questions': [
+        {
+          'question': 'Pick',
+          'multiSelect': true,
+          'options': [
+            {'label': 'A'},
+            {'label': 'B'},
+          ],
+        },
+        {'question': 'Other?', 'multiSelect': false, 'options': []},
+      ],
+    };
+    _ask(bridge, 80, 'POST', '/api/assistant', {'action': 'read', 'key': pcKey});
+    await settle();
+    link.calls.last.answer.complete((
+      status: 200,
+      value: {
+        'key': 'pc-key-2',
+        'scope': 'pc-scope-2',
+        'agent': 'claude',
+        'page': {
+          'status': 'asking',
+          'events': [],
+          'next': 1,
+          'pendingAction': {
+            'actionId': 'q',
+            'kind': 'question',
+            'request': {...question, 'private': 'hidden'},
+            'tool': 'ignored',
+          },
+        },
+      },
+    ));
+    await settle();
+    expect((_okJson(rig, 80)['page'] as Map)['pendingAction'], {
+      'actionId': 'q',
+      'kind': 'question',
+      'request': question,
+    });
+    final payload = {
+      'action': 'answerQuestion',
+      'key': pcKey,
+      'actionId': 'q',
+      'selections': [
+        {
+          'indices': [0, 1],
+          'other': '',
+        },
+        {'indices': [], 'other': 'Text'},
+      ],
+    };
+    final count = link.calls.length;
+    _ask(bridge, 81, 'POST', '/api/assistant', {
+      ...payload,
+      'selections': [
+        {
+          'indices': [0, 0],
+          'other': '',
+        },
+      ],
+    });
+    _ask(bridge, 82, 'POST', '/api/assistant', {...payload, 'mode': 'always'});
+    await settle();
+    expect(_answer(rig, 81)[1], 400);
+    expect(_answer(rig, 82)[1], 400);
+    expect(link.calls.length, count);
+    _ask(bridge, 83, 'POST', '/api/assistant', payload);
+    await settle();
+    expect(link.calls.last.body, {...payload, 'key': 'pc-key-2'});
+    link.calls.last.answer.complete((status: 409, value: {'error': 'action-changed'}));
+    await settle();
+    expect(_answer(rig, 83)[1], 409);
 
     // 4. Invalid confirmTool/cancelTool payloads fail with 400 and stale keys fail with 409 without hitting PC.
     final callsBeforeBad = link.calls.length;

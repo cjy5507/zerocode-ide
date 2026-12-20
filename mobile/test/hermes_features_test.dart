@@ -158,7 +158,7 @@ void main() {
       expect(summary, contains(first.id));
       expect(summary, contains('Prefers black coffee'));
       expect(summary, contains(second.id));
-      expect(summary.indexOf(second.id), lessThan(summary.indexOf(first.id)));
+      expect(summary.indexOf(first.id), lessThan(summary.indexOf(second.id)));
 
       final capped = await store.frozenSummary(maxChars: 35);
       expect(capped.length, lessThanOrEqualTo(35));
@@ -295,11 +295,12 @@ void main() {
     setUp(() async => provider = await FakeProvider.start());
     tearDown(() => provider.close());
 
-    test('auto-injects frozen memory summary and skill index into _frozenSystem and exposes skills in describe()', () async {
+    test('keeps personal notes outside the frozen prompt and exposes skills in describe()', () async {
       final vault = FakeVault();
       final memory = AssistantMemoryStore(vault);
       final skills = AssistantSkillStore(vault);
       await memory.save('Allergic to shellfish');
+      await memory.configure(const AssistantPreferences(usePersonal: true));
       await skills.save(
         const AssistantSkill(
           slug: 'daily-brief',
@@ -310,7 +311,7 @@ void main() {
         ),
       );
 
-      final direct = await phoneService(provider, vault: vault);
+      final direct = await phoneService(provider, vault: vault, grantAccess: true);
       expect(direct.describe()['skills'], [
         {'slug': 'daily-brief', 'name': 'Daily Brief', 'trigger': 'Morning planning'},
       ]);
@@ -320,7 +321,7 @@ void main() {
       await settled(direct);
 
       final systemPrompt = ((provider.asked.last.body['messages'] as List).first as Map)['content'] as String;
-      expect(systemPrompt, contains('Saved personal notes about the person (frozen at session start):'));
+      expect((await AssistantThreadStore(vault).load()).threads.single.system, isNot(contains('Allergic to shellfish')));
       expect(systemPrompt, contains('Allergic to shellfish'));
       expect(systemPrompt, contains('Saved reusable skills (call skill_read before running):'));
       expect(systemPrompt, contains('/daily-brief: Morning planning'));

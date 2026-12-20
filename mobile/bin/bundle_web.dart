@@ -17,6 +17,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:crypto/crypto.dart';
+import 'package:zeroide_mobile/src/protocol.dart' show maxAssistantTextBytes, maxPhotoBase64;
 
 class BundleError implements Exception {
   BundleError(this.message);
@@ -36,6 +37,11 @@ const pageFiles = {
   '/phone-i18n.js': 'phone/phone-i18n.js',
   '/phone-assistant.js': 'phone/phone-assistant.js',
   '/phone-task.js': 'phone/phone-task.js',
+  '/markdown.js': 'vendor/markdown.js',
+  '/chart.js': 'vendor/chart.js',
+  '/diagram.js': 'vendor/diagram.js',
+  '/answer-charts.js': 'answer-charts.js',
+  '/phone-figures.js': 'phone/phone-figures.js',
   '/phone-work.js': 'phone/phone-work.js',
   '/phone.js': 'phone/phone.js',
 };
@@ -87,6 +93,9 @@ String inlineStyle(String css, String name) {
 }
 
 String _inlineScript(String js, String name) {
+  // The vendored reader matches HTML comments in JS strings and regular
+  // expressions. Escape the opening angle bracket before sealing the script.
+  if (name == '/markdown.js') js = js.replaceAll('<!--', r'\x3c!--');
   final lower = js.toLowerCase();
   if (lower.contains('</script') || lower.contains('<!--')) {
     throw BundleError('$name holds markup that would end its inline <script>');
@@ -164,6 +173,11 @@ String bundleCheckout({required String ui, bool requireBridge = false}) {
   final marks = Directory('$ui/marks').listSync(followLinks: false).whereType<File>().toList()
     ..sort((a, b) => a.path.compareTo(b.path));
   final tags = StringBuffer()..writeln('<!-- ${read("marks/LICENSE-lobe-icons.txt")} -->');
+  for (final script in pageFiles.values.where((file) => file.startsWith('vendor/'))) {
+    tags.writeln('<!-- ${read(script.replaceFirst('.js', '-LICENSE'))} -->');
+  }
+  tags.writeln('<meta name="assistant-input-bytes" content="$maxAssistantTextBytes">');
+  tags.writeln('<meta name="assistant-photo-limit" content="$maxPhotoBase64">');
   final template = read('phone/mark.html');
   for (final file in marks) {
     final id = RegExp(r'^([a-z0-9-]+)\.svg$').firstMatch(file.uri.pathSegments.last)?[1];

@@ -9,10 +9,6 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
-import android.graphics.Canvas
-import android.graphics.Color
 import android.media.MediaPlayer
 import android.net.Uri
 import android.os.BatteryManager
@@ -28,7 +24,6 @@ import android.provider.ContactsContract
 import android.provider.Settings
 import android.system.Os
 import android.system.OsConstants
-import android.util.Base64
 import android.view.WindowManager
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -37,7 +32,6 @@ import android.webkit.WebViewClient
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
-import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.ArrayDeque
 import java.util.Locale
@@ -49,7 +43,6 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.max
-import kotlin.math.roundToInt
 
 class MainActivity : FlutterActivity() {
     /** The app left for the browser while a sign-in waits. */
@@ -540,7 +533,7 @@ class MainActivity : FlutterActivity() {
             return
         }
         val scheme = uri.scheme?.lowercase(Locale.ROOT)
-        if (scheme != "content" && scheme != "file") {
+        if (scheme != "content") {
             result.success(null)
             return
         }
@@ -572,7 +565,13 @@ class MainActivity : FlutterActivity() {
         try {
             storageExecutor.execute {
                 val encoded = try {
-                    encodeClipboardImage(resolver, uri)
+                    SharedAppInput.loadSanitizedImage(
+                        context = applicationContext,
+                        uri = uri,
+                        cancelHandle = CancelHandle(),
+                        deadlineMs = SystemClock.elapsedRealtime() + SharedAppInput.MAX_IMAGE_PROCESSING_MS,
+                        nowMs = SystemClock::elapsedRealtime,
+                    )?.jpegBase64
                 } catch (_: Throwable) {
                     null
                 }
@@ -580,76 +579,6 @@ class MainActivity : FlutterActivity() {
             }
         } catch (_: RejectedExecutionException) {
             replyOnce(null)
-        }
-    }
-
-    private fun encodeClipboardImage(
-        resolver: android.content.ContentResolver,
-        uri: Uri,
-    ): String? {
-        val rawBytes = resolver.openInputStream(uri)?.use { stream ->
-            val out = ByteArrayOutputStream()
-            val buf = ByteArray(16 * 1024)
-            var total = 0
-            val maxBytes = SharedAppInput.MAX_INPUT_IMAGE_BYTES
-            while (true) {
-                val read = stream.read(buf)
-                if (read == -1) break
-                if (read == 0) continue
-                if (read > maxBytes - total) return null
-                out.write(buf, 0, read)
-                total += read
-            }
-            if (total == 0) null else out.toByteArray()
-        } ?: return null
-
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, bounds)
-        if (!SharedAppInput.validateDeclaredImageDimensions(bounds.outWidth, bounds.outHeight)) {
-            return null
-        }
-
-        val decodeOpts = BitmapFactory.Options().apply {
-            inSampleSize = SharedAppInput.computeInSampleSize(bounds.outWidth, bounds.outHeight, 1_024)
-            inPreferredConfig = Bitmap.Config.ARGB_8888
-            inMutable = false
-        }
-        val decoded = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, decodeOpts) ?: return null
-        var scaled: Bitmap? = null
-        var opaque: Bitmap? = null
-        try {
-            if (decoded.width <= 0 || decoded.height <= 0) return null
-            val longest = max(decoded.width, decoded.height)
-            val working = if (longest > 1_024) {
-                val scale = 1_024.0 / longest.toDouble()
-                val targetW = (decoded.width * scale).roundToInt().coerceIn(1, 1_024)
-                val targetH = (decoded.height * scale).roundToInt().coerceIn(1, 1_024)
-                val next = Bitmap.createScaledBitmap(decoded, targetW, targetH, true)
-                if (next !== decoded) scaled = next
-                next
-            } else {
-                decoded
-            }
-            opaque = Bitmap.createBitmap(working.width, working.height, Bitmap.Config.ARGB_8888)
-            Canvas(opaque).apply {
-                drawColor(Color.WHITE)
-                drawBitmap(working, 0f, 0f, null)
-            }
-
-            val out = ByteArrayOutputStream()
-            if (!opaque.compress(Bitmap.CompressFormat.JPEG, 82, out)) return null
-            var jpeg = out.toByteArray()
-            if (jpeg.size > 2 * 1024 * 1024) {
-                out.reset()
-                if (!opaque.compress(Bitmap.CompressFormat.JPEG, 60, out)) return null
-                jpeg = out.toByteArray()
-            }
-            if (jpeg.size > 2_621_440) return null
-            return Base64.encodeToString(jpeg, Base64.NO_WRAP)
-        } finally {
-            opaque?.recycle()
-            scaled?.recycle()
-            decoded.recycle()
         }
     }
 

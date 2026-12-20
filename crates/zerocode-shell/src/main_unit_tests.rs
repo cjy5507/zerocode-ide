@@ -44762,6 +44762,7 @@ mod bot_turns {
 
         fn approval_ask(id: i64, options: &[(&str, &str)]) -> WireAsk {
             WireAsk {
+                phone_id: uuid::Uuid::new_v4(),
                 id: serde_json::json!(id),
                 kind: "approval",
                 method: "can_use_tool".to_string(),
@@ -44790,6 +44791,8 @@ mod bot_turns {
                 options: Vec::new(),
                 questions: vec![WireQuestion {
                     id: "colour".to_string(),
+                    secret: false,
+                    multi_select: false,
                     header: "Colour".to_string(),
                     question: "Which colour?".to_string(),
                     options: vec![WireQuestionOption {
@@ -48095,6 +48098,7 @@ mod bots_208_fixes {
         // (a) TakeControl answers the pending ask BEFORE calling interrupt().
         let port = TakeControlPort {
             asks: RefCell::new(vec![WireAsk {
+                phone_id: uuid::Uuid::new_v4(),
                 id: serde_json::json!(1),
                 kind: "approval",
                 method: "can_use_tool".to_string(),

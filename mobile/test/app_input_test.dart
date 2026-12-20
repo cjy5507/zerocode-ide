@@ -314,16 +314,12 @@ void main() {
       nextNative = {'photo': oversizedJpeg};
       expect((await direct.apply({'key': direct.key, 'action': 'takeAppInput'})).status, 409);
 
-      // UTF-8 byte boundary tests (exact 8000 bytes pass; 8001+ fail) for both takeAppInput and pasteAppText.
-      final ascii8000 = 'a' * maxAppInputTextBytes;
-      final ascii8001 = 'a' * (maxAppInputTextBytes + 1);
-      final hangul8000 = '${'가' * 2666}ab'; // 7998 + 2 = 8000 UTF-8 bytes
-      final hangul8001 = '가' * 2667; // 8001 UTF-8 bytes (only 2667 chars)
-      final emoji8000 = '😀' * 2000; // 8000 UTF-8 bytes
-      final emoji8004 = '😀' * 2001; // 8004 UTF-8 bytes
+      final exactAscii = 'a' * maxAppInputTextBytes;
+      final exactHangul = '가' * (maxAppInputTextBytes ~/ 3) + 'a' * (maxAppInputTextBytes % 3);
+      final exactEmoji = '😀' * (maxAppInputTextBytes ~/ 4);
       const multiLine = 'First line\nSecond line\tindented';
 
-      for (final good in [ascii8000, hangul8000, emoji8000, multiLine]) {
+      for (final good in [exactAscii, exactHangul, exactEmoji, multiLine]) {
         nextNative = {'text': good};
         final taken = await post(direct, {'action': 'takeAppInput'});
         expect(taken['text'], good);
@@ -337,9 +333,9 @@ void main() {
         null,
         '',
         '   \n\t  ',
-        ascii8001,
-        hangul8001,
-        emoji8004,
+        '${exactAscii}x',
+        '${exactHangul}x',
+        '$exactEmoji😀',
         'nul\u0000byte',
         'bell\u0007char',
         'bidi\u202eoverride',

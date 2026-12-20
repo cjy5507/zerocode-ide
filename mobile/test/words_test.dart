@@ -2,6 +2,7 @@ import 'dart:io';
 import 'dart:ui';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:zeroide_mobile/src/assistant_memory.dart' show ReplyAspect, ReplyStyle;
 import 'package:zeroide_mobile/src/controller.dart';
 import 'package:zeroide_mobile/src/direct_assistant.dart' show directEfforts;
 import 'package:zeroide_mobile/src/oauth_flow.dart' show DirectProvider;
@@ -43,7 +44,11 @@ void main() {
   });
 
   test('every key the app asks for exists, and every key is asked for', () {
+    final profile = File('lib/src/personalization.dart').readAsStringSync();
     final asked = <String>{
+      for (final key in [...ReplyStyle.values, ...ReplyAspect.values]) 'personal.${key.name}',
+      for (final call in RegExp(r"(?:word|_switch)\(([^)]*)\)").allMatches(profile))
+        for (final arg in RegExp(r"'([a-zA-Z]+)'").allMatches(call[1]!)) 'personal.${arg[1]}',
       for (final problem in PairProblem.values) 'pair.${problem.name}',
       for (final route in PcRoute.values) 'route.${route.name}',
       for (final provider in DirectProvider.values) 'direct.via.${provider.name}',
