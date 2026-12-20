@@ -88,6 +88,9 @@ self.phoneAssistant = function phoneAssistant(context) {
   let talk;
   let optionsPill;
   let turnStatus;
+  let compacting = false;
+  let activityList = null;
+  let activitySteps = [];
   let accessBanner;
   let ideHint;
   let skillBar;
@@ -284,6 +287,9 @@ self.phoneAssistant = function phoneAssistant(context) {
     stream = null;
     drawn = new WeakMap();
     live = text = failure = tool = "";
+    compacting = false;
+    activitySteps = [];
+    activityList = null;
     skillDismissed = false;
     pickedSkill = "";
     card = null;
@@ -988,7 +994,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     ideHint.hidden = true;
     attachment = node("div", "work-line work-attachment");
     optionsPill = button("work-options", "", chooseOptions);
-    turnStatus = node("div", "work-turn-status", node("span"));
+    turnStatus = node("div", "work-turn-status", button("work-activity-open", "", showActivity));
     turnStatus.setAttribute("role", "status");
     turnStatus.setAttribute("aria-atomic", "true");
     turnStatus.hidden = true;
@@ -4775,6 +4781,12 @@ self.phoneAssistant = function phoneAssistant(context) {
           message = node("article", "work-message", head, prose(node("div", "work-prose"), item.text));
         }
       }
+      if (!mine && Array.isArray(item.activities)) {
+        const compacted = item.activities.includes(t("assistant.compacted"));
+        message.append(node("details", "work-turn-log", node("summary", "", icon("clock"),
+          t(compacted ? "assistant.compacted" : "assistant.activity"), icon("down")),
+          activityRows(item.activities)));
+      }
       if (!mine && Array.isArray(item.sources)) {
         const list = webSources(item.sources);
         if (list) message.append(list);
@@ -4879,13 +4891,29 @@ self.phoneAssistant = function phoneAssistant(context) {
     skillBar.hidden = false;
   }
 
+  // Record only labels witnessed in the current reply. No questions,
+  // arguments, hidden model text or separate timer are needed.
+  function recordActivity(label) {
+    if (!label || activitySteps.at(-1) === label) return;
+    activitySteps.push(label);
+    if (activityList?.isConnected) activityList.append(node("li", "", label));
+  }
+
+  const activityRows = steps => node("ol", "work-activity-steps", ...steps.map(label => node("li", "", label)));
+
+  function showActivity() {
+    activityList = activityRows(activitySteps);
+    sheet(t("assistant.activity"), activityList);
+  }
+
   // The model control is unavailable during a turn. Use its space for
   // progress, independent of the transcript's scroll and team disclosure.
   function activityLabel() {
     if (!waiting || asking || binding?.inCall || !ready() || failure === "assistant.unknown") return "";
     if (pending) return t("assistant.stopping");
+    if (compacting) return t("assistant.compacting");
     if (tool) return progress(tool);
-    if (live.trim()) return t("assistant.writing");
+    if (live) return t("assistant.writing");
     return teamReport?.stage || t("assistant.preparing");
   }
 
@@ -4895,6 +4923,8 @@ self.phoneAssistant = function phoneAssistant(context) {
     // Any provider that names its models and efforts offers the same pill.
     const activity = activityLabel();
     if (turnStatus.firstChild.textContent !== activity) {
+      recordActivity(activity);
+      turnStatus.firstChild.setAttribute("aria-label", `${activity} · ${t("assistant.activity")}`);
       turnStatus.firstChild.textContent = activity;
       turnStatus.hidden = !activity;
     }
@@ -5010,7 +5040,8 @@ self.phoneAssistant = function phoneAssistant(context) {
     pending = false;
     if (status === 200) {
       binding.key = value?.key ?? binding.key;
-      waiting = asking = false;
+      waiting = asking = compacting = false;
+      recordActivity(t("team.stopped"));
       failure = live = tool = "";
     } else failure = "assistant.unknown";
     draw();
@@ -5046,6 +5077,9 @@ self.phoneAssistant = function phoneAssistant(context) {
         turns[teamReport.turn].teamNode = teamReport.node;
       }
       teamReport = null;
+      compacting = false;
+      activitySteps = [];
+      activityList = null;
       waiting = true;
       if (spoken === "reply") reply = { from: turns.length, said: 0, spoke: false, fenced: false, code: false };
       text = editor.value = "";
@@ -5117,6 +5151,16 @@ self.phoneAssistant = function phoneAssistant(context) {
         || asking !== isAsking || (card && card.key !== binding.key)
         || tool !== (page.tool || "") || (card?.action.actionId ?? "") !== (ask?.actionId ?? "")
         || storageKey(storage) !== storageKey(nextStorage);
+      if (page.summarized && !activitySteps.includes(t("assistant.compacted"))) {
+        recordActivity(t("assistant.compacted"));
+      }
+      compacting = page.compacting === true;
+      if (isAsking) {
+        recordActivity(t("answer.pending"));
+        if (activityList?.isConnected) dismiss();
+      }
+      if (waiting && page.status === "idle") recordActivity(t("team.done"));
+      if (waiting && ["failed", "ended"].includes(page.status)) recordActivity(t("team.failed"));
       tool = page.tool || "";
       asking = isAsking;
       if (!ask) card = null;
@@ -5134,6 +5178,13 @@ self.phoneAssistant = function phoneAssistant(context) {
         if (reply) stopAudio();
       }
       cursor = page.next;
+      // Keep a short record on the answer, also when a fast summary
+      // finished between polls. A resumed conversation starts a fresh list.
+      const final = page.events.at(-1);
+      if (page.status === "idle" && final?.role === "assistant" && activitySteps.length &&
+          (page.summarized || activitySteps.some(label => ![t("assistant.preparing"), t("assistant.writing"), t("team.done")].includes(label)))) {
+        final.activities = activitySteps.slice();
+      }
       turns.push(...page.events);
       live = page.live || "";
       waiting = page.status === "working";

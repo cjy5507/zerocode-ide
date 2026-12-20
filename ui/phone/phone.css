@@ -2784,3 +2784,27 @@ body.kb-open .work-compose:has(.work-entry:focus):has(option[value="follow"]:che
 .work-web-source strong { font-weight: 550; font-size: 14px; }
 .work-web-source small { display: block; color: var(--ink-mist); font: var(--type-label-12); }
 .work-web-excerpt { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.65; }
+
+.work-turn-status .work-activity-open { flex: 1; color: inherit; font: inherit; text-align: start; }
+.work-turn-log { margin-top: var(--space-2); }
+.work-turn-log summary {
+  display: flex; gap: 6px; align-items: center;
+  color: var(--ink-mist); font: var(--type-label-13); --work-icon: 15px;
+}
+.work-turn-log summary::-webkit-details-marker { display: none; }
+.work-activity-steps {
+  margin: 0; padding-inline-start: 1.8em; font: var(--work-text);
+  line-height: 2; color: var(--ink-figure); white-space: normal;
+}
+.work-activity-steps li::marker { color: var(--signal-you-ink); }
+.work-activity-steps li:last-child { color: var(--ink-chalk); font-weight: 600; }
+.work-activity-open::after {
+  content: "";
+  display: block;
+  flex: none;
+  width: 5px;
+  height: 5px;
+  border: solid currentColor;
+  border-width: 0 1.5px 1.5px 0;
+  transform: rotate(45deg) translateY(-1px);
+}

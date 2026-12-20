@@ -309,6 +309,17 @@ class AssistantThread {
 
   final List<Map<String, Object?>> log;
 
+  // A checkpoint only for this thread. The transcript remains readable.
+  // The offset counts displayed turns, not hidden provider and tool messages.
+  static const maxBriefBytes = maxAssistantTextBytes ~/ 4;
+  String brief = '';
+  int covered = 0;
+
+  void rememberContext(String text, int count) {
+    brief = _cutBytes(text.trim(), maxBriefBytes).text;
+    covered = brief.isEmpty ? 0 : count;
+  }
+
   String get title {
     final first = log.where((entry) => entry['role'] == 'user').firstOrNull?['text'];
     if (first is! String) return '';
@@ -333,7 +344,13 @@ class AssistantThread {
         kept.add({'role': entry['role'], 'text': cut.text, 'at': entry['at']});
       }
     }
-    return {'id': id, 'at': at, 'system': ?system, 'log': kept.reversed.toList()};
+    return {
+      'id': id,
+      'at': at,
+      'system': ?system,
+      if (brief.isNotEmpty) ...{'brief': brief, 'covered': max(0, covered - (log.length - kept.length))},
+      'log': kept.reversed.toList(),
+    };
   }
 
   static AssistantThread? fromJson(Object? json) {
@@ -342,7 +359,7 @@ class AssistantThread {
     // Pre-profile versions copied notes into a cached prompt. Rebuild
     // that prefix so an edited or forgotten note cannot reappear on resume.
     final system = json['system'];
-    return AssistantThread(
+    final thread = AssistantThread(
       id: json['id'] as String,
       at: json['at'] as int,
       system: system is String && !system.contains('Saved personal notes about the person (frozen at session start):')
@@ -353,6 +370,12 @@ class AssistantThread {
             {'role': entry['role'], 'text': entry['text'], 'at': entry['at'] is int ? entry['at'] : 0},
       ],
     );
+    final brief = json['brief'];
+    final covered = json['covered'];
+    if (brief is String && covered is int && covered >= 0 && covered < thread.log.length) {
+      thread.rememberContext(brief, covered);
+    }
+    return thread;
   }
 }
 

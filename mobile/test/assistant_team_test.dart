@@ -318,6 +318,110 @@ void main() {
     await Future.wait([anthropic.waitFor(1), openai.waitFor(1)]).timeout(const Duration(seconds: 5));
   }
 
+  test('the lead resolves a short clarification in context without forwarding the transcript', () async {
+    const goal = '여성용 지갑 추천, 예산 70만 원';
+    const clarification = '지폐를 접어서 보관해도 괜찮나요?';
+    const answer = '반으로 접어 넣어요';
+    const focus = '70만 원 안에서 지폐를 반으로 접어 넣을 여성용 지갑';
+    gemini.replies.add(geminiReply({'text': clarification}));
+    await post(direct, {'action': 'send', 'text': goal});
+    await settled(direct);
+    final resolved = jsonEncode({
+      'focus': focus,
+      'assignments': [
+        {'member': a.id, 'task': '반으로 접은 지폐를 담는 반지갑을 비교해 주세요.'},
+      ],
+    });
+    gemini.replies
+      ..add(geminiReply({'text': resolved}))
+      ..add(geminiReply({'text': '반지갑으로 좁혀 볼게요.'}));
+    anthropic.replies.add(claudeText('접은 지폐는 반지갑에 들어가요.'));
+    await post(direct, {
+      'action': 'send',
+      'text': answer,
+      'team': [a.id],
+      'search': false,
+    });
+    final page = await settled(direct);
+    expect(page['team']['phase'], 'done');
+    final planning = jsonEncode(gemini.asked[1].body);
+    for (final item in [goal, clarification, answer]) {
+      expect(planning, contains(item));
+    }
+    final worker = jsonEncode(anthropic.asked.single.body);
+    expect(worker, isNot(contains(goal)));
+    expect(worker, isNot(contains(clarification)));
+    expect(worker, isNot(contains('private-memory')));
+    expect(worker, contains('반지갑'));
+    expect(jsonEncode(gemini.asked.last.body), contains(focus));
+    expect(gemini.asked, hasLength(3), reason: 'no extra call on a short follow-up');
+  });
+
+  test('a long conversation compacts once, keeps the latest exchange and resumes from the checkpoint', () async {
+    direct.select(a.id);
+    const first = 'Budget 700000';
+    for (var i = 0; i < AssistantThreadStore.maxEntries ~/ 2; i++) {
+      anthropic.replies.add(claudeText('reply-$i'));
+      await post(direct, {'action': 'send', 'text': i == 0 ? first : 'question-$i'});
+      await settled(direct);
+    }
+    final count = anthropic.asked.length;
+    const brief = 'Keep the budget at 700000.';
+    anthropic.replies
+      ..add([hold, ...claudeText(brief)])
+      ..add(claudeText('combined'));
+    await post(direct, {'action': 'send', 'text': 'Which one?'});
+    await anthropic.waitFor(count + 1).timeout(const Duration(seconds: 3));
+    final page = (await post(direct, {'action': 'read'}))['page'];
+    expect(page['compacting'], true);
+    final compress = jsonEncode(anthropic.asked.last.body);
+    expect(compress, contains(first));
+    expect(compress, isNot(contains('Which one?')));
+    expect(compress, isNot(contains('private-memory')));
+    expect(anthropic.asked.last.body['tools'] ?? const [], isEmpty);
+    anthropic.release();
+    final done = await settled(direct);
+    expect(done['summarized'], true);
+    expect(done['events'].first['text'], first, reason: 'visible history stays intact');
+    final request = jsonEncode(anthropic.asked.last.body['messages']);
+    expect(request, contains(brief));
+    expect(request, contains('reply-${count - 1}'));
+    expect(request, contains('Which one?'));
+    expect(request, isNot(contains(first)));
+    final saved = (await AssistantThreadStore(vault).load()).threads.first;
+    expect(saved.brief, brief);
+    expect(saved.covered, greaterThan(0));
+    await post(direct, {'action': 'openThread', 'id': saved.id});
+    anthropic.replies.add(claudeText('kept'));
+    await post(direct, {'action': 'send', 'text': 'continue'});
+    await settled(direct);
+    expect(jsonEncode(anthropic.asked.last.body['messages']), contains(brief));
+    expect(anthropic.asked.length, count + 3);
+    await post(direct, {'action': 'newThread'});
+    anthropic.replies.add(claudeText('clean'));
+    await post(direct, {'action': 'send', 'text': 'fresh'});
+    await settled(direct);
+    expect(jsonEncode(anthropic.asked.last.body), isNot(contains(brief)));
+  });
+
+  test('actual byte pressure compacts short logs and cancellation cannot write a late checkpoint', () async {
+    direct.select(a.id);
+    for (final question in ['first', 'second']) {
+      anthropic.replies.add(claudeText(question * (AssistantThreadStore.maxThreadBytes ~/ 8)));
+      await post(direct, {'action': 'send', 'text': question});
+      await settled(direct);
+    }
+    anthropic.replies.add([hold, ...claudeText('late summary')]);
+    await post(direct, {'action': 'send', 'text': 'follow-up'});
+    await anthropic.waitFor(3).timeout(const Duration(seconds: 3));
+    expect((await post(direct, {'action': 'read'}))['page']['compacting'], true);
+    await post(direct, {'action': 'cancel'});
+    anthropic.release();
+    await settled(direct);
+    expect((await AssistantThreadStore(vault).load()).threads.first.brief, isEmpty);
+    expect(anthropic.asked, hasLength(3));
+  });
+
   test('one plan, two concurrent workers, one synthesis, no history or device tools shared', () async {
     gemini.replies.add(geminiReply({'text': 'private-history'}));
     await post(direct, {'action': 'send', 'text': 'private-first'});

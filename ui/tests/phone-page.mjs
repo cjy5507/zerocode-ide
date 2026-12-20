@@ -3973,6 +3973,40 @@ export async function testPhonePage(browser, ok) {
       } finally { await phone.close(); }
     });
 
+    await scene(ok, "a live activity sheet follows compaction, tools and answer text without private inputs", async () => {
+      const phone = await appPhone(browser, { bundle, viewport: { width: 320, height: 700 }, locale: "ko-KR" });
+      const { page, answer } = phone;
+      const agent = { id: "direct:openai", name: "OpenAI" };
+      const assistant = { direct: true, key: "rollup", scope: "current", agent: agent.id, providers: [agent] };
+      const update = async (extra) => {
+        await answer("/api/assistant", 200, { ...assistant, page: { next: 1, status: "working", events: [], ...extra } });
+        await page.clock.runFor(250);
+      };
+      try {
+        await answer("/api/status", 200, { name: "PC" });
+        await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, assistant });
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
+        await update({ compacting: true, events: [{ role: "user", text: "private question" }] });
+        const pinned = page.locator(".work-activity-open");
+        ok("compression has a distinct live state", await pinned.innerText() === await said(page, "assistant.compacting"));
+        await pinned.click();
+        await update({ summarized: true, tool: "web_search" });
+        await update({ summarized: true, live: "private reply" });
+        const steps = page.locator(".work-sheet .work-activity-steps");
+        const history = await steps.innerText();
+        ok("the open sheet tracks real phases and never echoes conversation data",
+          history.includes("웹 검색") && history.includes(await said(page, "assistant.compacted")) &&
+          history.includes(await said(page, "assistant.writing")) && !history.includes("private"));
+        await page.locator(".work-sheet .work-icon").first().click();
+        await update({ summarized: true, next: 2, status: "idle", events: [{ role: "assistant", text: "private reply" }] });
+        const record = page.locator(".work-turn-log");
+        await record.locator("summary").click();
+        ok("the completed turn retains the notice and the pinned label clears",
+          (await record.innerText()).includes(await said(page, "assistant.compacted")) &&
+          await pinned.isHidden() && !phone.faults.length, phone.faults.join("\n"));
+      } finally { await phone.close(); }
+    });
+
     await scene(ok, "phone web tools show sources and attach only explicit choices to a draft", async () => {
       const phone = await appPhone(browser, { bundle, viewport: { width: 320, height: 660 }, colorScheme: "dark", locale: "ko-KR" });
       const { page, answer, sent } = phone;
