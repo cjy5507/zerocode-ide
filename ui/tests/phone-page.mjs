@@ -2948,6 +2948,11 @@ export async function testPhonePage(browser, ok) {
         await answer("/api/panes", 200, desk([pane], [bot]));
         ok("the waiting count includes the bot and the request under a closed folder",
           (await open.innerText()).includes("2") && !await page.locator(".work-card").first().isVisible());
+        await page.locator(`.work-list button[aria-label="${await said(page, "work.search")}"]`).click();
+        await page.locator(".work-list input[type=search]").fill("no-matching-task");
+        ok("the waiting count keeps the bot and request even when the task is filtered out",
+          (await open.innerText()).includes("2") && !await page.locator(".work-card").first().isVisible());
+        await page.locator(".work-list input[type=search]").blur();
         await open.click();
         const botCard = page.locator(".work-request-list article");
         await page.clock.runFor(350);

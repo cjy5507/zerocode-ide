@@ -3751,8 +3751,9 @@ mod tests {
             self.panes.clone()
         }
         fn work(&self) -> Vec<review::Work> {
-            let seats = self.seats.lock().unwrap();
-            let mut work: Vec<_> = seats
+            self.seats
+                .lock()
+                .unwrap()
                 .iter()
                 .map(|(pane, result)| {
                     let mut info = review::Info::default();
@@ -3775,9 +3776,7 @@ mod tests {
                         send,
                     }
                 })
-                .collect();
-            work.sort_by_key(|row| row.send.is_none());
-            work
+                .collect()
         }
         fn history(&self, _: &str, _: &str, _: LogRead) -> Option<review::Page> {
             if let Some(gate) = self.gate.lock().unwrap().take() {
@@ -3992,22 +3991,19 @@ mod tests {
         serde_json::from_slice(&answer.body).unwrap()
     }
 
-    fn key_of(listed: &serde_json::Value, pane: &str) -> Option<String> {
+    fn row_for<'a>(listed: &'a serde_json::Value, pane: &str) -> Option<&'a serde_json::Value> {
         listed["panes"]
-            .as_array()
-            .unwrap()
+            .as_array()?
             .iter()
             .find(|row| row["id"] == pane)
-            .and_then(|row| row["instructKey"].as_str().map(str::to_string))
+    }
+
+    fn key_of(listed: &serde_json::Value, pane: &str) -> Option<String> {
+        row_for(listed, pane).and_then(|row| row["instructKey"].as_str().map(str::to_string))
     }
 
     fn seat_of_row(listed: &serde_json::Value, pane: &str) -> Option<String> {
-        listed["panes"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|row| row["id"] == pane)
-            .and_then(|row| row["instructSeat"].as_str().map(str::to_string))
+        row_for(listed, pane).and_then(|row| row["instructSeat"].as_str().map(str::to_string))
     }
 
     #[test]
@@ -4026,8 +4022,7 @@ mod tests {
         assert!(core.book.lock().unwrap().set_can_instruct(&id, true));
         let list = panes_for(&core, &win, &bearer);
         assert!(list["canInstruct"].as_bool().unwrap());
-        let rows = list["panes"].as_array().unwrap();
-        let row = |id: &str| rows.iter().find(|v| v["id"] == id).unwrap();
+        let row = |id: &str| row_for(&list, id).unwrap();
         for (term, why) in [("term-3", "pane-waiting"), ("term-6", "pane-busy")] {
             assert_eq!(row(term)["review"]["instructBlocked"], why);
             assert!(key_of(&list, term).is_none());
@@ -4325,8 +4320,8 @@ mod tests {
                 .set_access(&id, Access::Review, true)
         );
         let list = panes_for(&core, &window, &token);
-        let seat = &list["panes"][0]["review"]["seat"];
-        let pane = &list["panes"][0]["id"];
+        let pane = "term-4";
+        let seat = &row_for(&list, pane).unwrap()["review"]["seat"];
         assert!(!seat.as_str().unwrap().contains("seat-4"));
         let ask = json!({"pane":pane,"seat":seat});
         assert_eq!(history(ask.clone()), 200);
@@ -4370,7 +4365,9 @@ mod tests {
                 .set_access(&id, Access::Review, true)
         );
         let list = panes_for(&core, &win, &token);
-        let ask = json!({"pane":"term-4","seat":list["panes"][0]["review"]["seat"]});
+        let pane = "term-4";
+        let seat = &row_for(&list, pane).unwrap()["review"]["seat"];
+        let ask = json!({"pane":pane,"seat":seat});
         let gate = Arc::new(std::sync::Barrier::new(2));
         *win.gate.lock().unwrap() = Some(gate.clone());
         std::thread::scope(|scope| {
@@ -4775,6 +4772,56 @@ mod tests {
             )),
             (413, "request".into())
         );
+    }
+
+    #[test]
+    fn an_ide_choice_reaches_the_granted_phone_even_when_the_pane_cannot_take_commands() {
+        use crate::wire_runtime::{Protocol, WireState, take};
+        let core = core();
+        let win = work_window();
+        let (bearer, device) = work_phone(&core, false);
+        assert!(
+            core.book
+                .lock()
+                .unwrap()
+                .set_access(&device, Access::Mobile, true)
+        );
+        let mut state = WireState::default();
+        take(
+            Protocol::AppServer,
+            &mut state,
+            &json!({
+                "id": 7, "method": "item/tool/requestUserInput",
+                "params": {"itemId": "q", "questions": [{
+                    "id": "choice", "header": "Output", "question": "Which format?",
+                    "options": [{"label": "Table", "description": "Compare"}, {"label": "List"}],
+                    "isOther": false
+                }]}
+            }),
+        );
+        *win.request.lock().unwrap() = super::super::pending::Pending::wire(&state.asks[0]);
+        let page = panes_for(&core, &win, &bearer);
+        let row = page["panes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == "term-3")
+            .unwrap();
+        assert!(row["instructKey"].is_null());
+        let card = &row["review"]["request"];
+        assert_eq!(card["kind"], "question");
+        assert_eq!(card["questions"][0]["options"][1]["label"], "List");
+        assert_eq!(card["allowOther"], json!([false]));
+        let reply =
+            |selection| {
+                post(&core, &win, &bearer, "/api/panes/answer", &json!({
+            "paneId": row["id"], "questionId": card["questionId"], "selections": [selection]
+        })).0
+            };
+        assert_eq!(reply(json!({"indices": [], "other": "arbitrary"})), 400);
+        assert_eq!(reply(json!({"indices": [1]})), 200);
+        assert_eq!(reply(json!({"indices": [1]})), 409);
+        assert!(win.sent.lock().unwrap().is_empty());
     }
 
     #[test]
