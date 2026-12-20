@@ -116,6 +116,7 @@ class PhoneBridge {
   /// Opens native account management. The page cannot choose a provider,
   /// pass credentials or see the result of a login.
   Future<void> Function()? openAccounts;
+  Future<bool> Function()? hasUnsentInput;
 
   /// Only a standalone page can return to the start screen.
   void Function()? onHome;
@@ -128,6 +129,7 @@ class PhoneBridge {
     onDevice = null;
     _listening = null;
     openAccounts = null;
+    hasUnsentInput = null;
     onHome = null;
     _inFlight.clear();
   }

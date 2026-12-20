@@ -662,6 +662,55 @@ void main() {
     expect(rig.controller.direct!.agent, DirectProvider.openAiApi.id);
   });
 
+  testWidgets('computer picker stays on the saved host, protects drafts and is usable on a narrow screen', (
+    tester,
+  ) async {
+    for (final language in Words.languages) {
+      final words = Words(language);
+      final rig = Rig(direct: phoneAssistant);
+      final saved = PairingStore(rig.vault);
+      await saved.save(SavedPairing({...pc, 'cert': 'MIIA'}, 'test-other-computer-token', name: 'Studio'));
+      await saved.save(SavedPairing(pc, token, name: 'Desk'));
+      await rig.controller.start();
+      await pumpApp(tester, rig, locale: Locale(language), size: const Size(320, 568), textScale: 1.4);
+      final bridge = pageBridge(tester);
+      bridge.hasUnsentInput = () async => true;
+      final picker = find.byKey(const Key('pc-picker'));
+      expect(tester.getSize(picker).height, greaterThanOrEqualTo(44));
+      expect(find.text('Desk'), findsOneWidget);
+      await tester.tap(picker);
+      await slide(tester);
+      expect(find.text('Studio'), findsOneWidget);
+      expect(find.byKey(const Key('add-computer')), findsOneWidget);
+      expect(find.textContaining('192.0.2.'), findsNothing);
+      await tester.tap(find.text('Studio'));
+      await slide(tester);
+      expect(find.text(words('pc.switchTitle')), findsOneWidget);
+      await tester.tap(find.text(words('common.cancel')));
+      await slide(tester);
+      expectSameBridge(tester, bridge, 'cancel keeps the draft in the original page');
+      expect(rig.links, hasLength(1));
+      bridge.hasUnsentInput = () async => false;
+      await tester.tap(picker);
+      await slide(tester);
+      await tester.tap(find.text('Studio'));
+      await slide(tester);
+      expect(bridge.isClosed, isTrue);
+      expect(rig.links.last.pc['cert'], 'MIIA');
+      expect(find.text('Studio'), findsOneWidget);
+      await tester.tap(picker);
+      await slide(tester);
+      await tester.tap(find.byKey(const Key('add-computer')));
+      await slide(tester);
+      expect(rig.controller.phase, isA<Scanning>());
+      await tester.tap(find.byIcon(Icons.close));
+      await slide(tester);
+      expect(find.text('Studio'), findsOneWidget);
+      expect(tester.takeException(), isNull, reason: language);
+      await tester.pumpWidget(const SizedBox.shrink());
+    }
+  });
+
   testWidgets(
     'paired, the drawer opens from the edge or the badge at 320 by 480 in every language, and the bar still fits',
     (tester) async {

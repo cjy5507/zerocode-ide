@@ -1259,6 +1259,13 @@
 
   /* ---- boot ------------------------------------------------------------- */
 
+  // Native host switching asks only whether replacing this view needs
+  // confirmation. No draft or address crosses the bridge.
+  if (bridge) self.zeroideHasUnsentInput = () =>
+    [...orders.values(), ...paused.values()].some((one) => one.sending || one.text.trim()) ||
+    [...drafts.values()].some((one) => one.submitting || hasDraftAnswer(one)) ||
+    work.hasUnsentInput() || [...document.querySelectorAll("dialog[open] textarea")].some((box) => box.value.trim());
+
   const work = self.phoneWork({
     root: el("phone-groups"), t, lang, ago, clock, drafts, orders, keyOf, pollMs: POLL_MS,
     questionCard, sendOrder, orderFault, instructBytes: INSTRUCT_BYTES, cuTargets, requestId, refresh, supportsWork,

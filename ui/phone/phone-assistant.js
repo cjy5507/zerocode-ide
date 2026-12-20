@@ -5067,14 +5067,23 @@ self.phoneAssistant = function phoneAssistant(context) {
   }
 
   async function encodePastedImage(file) {
-    const url = URL.createObjectURL(file);
+    // The installed page allows local data images only. Decode clipboard
+    // pixels directly and keep a data URL fallback for older WebViews.
+    let img;
     try {
-      const img = await new Promise((resolve, reject) => {
-        const el = new Image();
-        el.onload = () => resolve(el);
-        el.onerror = () => reject(new Error("image-decode-failed"));
-        el.src = url;
-      });
+      if (typeof createImageBitmap === "function") {
+        img = await createImageBitmap(file).catch(() => null);
+      }
+      if (!img) {
+        img = new Image();
+        img.src = await new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(reader.result);
+          reader.onerror = reader.onabort = () => reject(reader.error);
+          reader.readAsDataURL(file);
+        });
+        await img.decode();
+      }
       const w = img.naturalWidth || img.width;
       const h = img.naturalHeight || img.height;
       if (!w || !h) return "";
@@ -5095,7 +5104,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     } catch {
       return "";
     } finally {
-      URL.revokeObjectURL(url);
+      img?.close?.();
     }
   }
 
@@ -5418,6 +5427,7 @@ self.phoneAssistant = function phoneAssistant(context) {
 
   return {
     open, hide, sync, pause, resume, reset,
+    hasUnsentInput: () => !!(text.trim() || photo || pending || binding?.inCall || stream),
     inCall: () => !!binding?.inCall && !isPairedIde(),
     canAccess: () => !!(device && chosen() && !isPairedIde()),
     openAccess: () => { if (device && chosen() && !isPairedIde()) access(); },

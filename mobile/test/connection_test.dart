@@ -1223,6 +1223,46 @@ void main() {
   });
 
   group('The app over the pinned connection', () {
+    test('two saved PCs sharing one address keep independent TLS pins, status and authorization', () async {
+      final net = Net();
+      final left = await FakePc.start(pcCert);
+      final right = await FakePc.start(otherCert);
+      final app = AppRig(net, saved: savedFor(pcCert));
+      final controller = app.controller;
+      await controller.start();
+      final leftId = controller.computers.single.id;
+      const rightToken = 'second-test-device-token';
+
+      Future<PhoneBridge> readStatus(FakePc host) async {
+        net.routes[direct] = host.port;
+        host.body = jsonEncode(fakes.status());
+        final replies = app.scripts.length;
+        final bridge = controller.attachPage((controller.phase as Paired).session, app.run);
+        bridge.receive('{"id":1,"method":"GET","path":"/api/status"}');
+        await until(() => app.scripts.length > replies);
+        return bridge;
+      }
+
+      final earlier = await readStatus(left);
+      controller.scan();
+      expect(earlier.isClosed, isTrue);
+      net.routes[direct] = right.port;
+      right.body = jsonEncode({'token': rightToken});
+      controller.scanned(jsonEncode(qr(otherCert)));
+      await until(() => controller.phase is Paired);
+      expect(controller.computers, hasLength(2));
+      expect(right.seen.single.header('authorization'), isNull);
+      final second = await readStatus(right);
+      expect(right.seen.last.header('authorization'), 'Bearer $rightToken');
+      await controller.switchComputer(leftId);
+      expect(second.isClosed, isTrue);
+      await readStatus(left);
+      expect(left.seen.map((r) => r.header('authorization')), ['Bearer $token', 'Bearer $token']);
+      expect(right.seen, hasLength(2));
+      expect(app.scripts.join(), isNot(contains(rightToken)));
+      expect(app.scripts.join(), isNot(contains(pcCert.base64Der)));
+    });
+
     test('a pairing whose PC shows another certificate reads untrusted, dials no relay and saves nothing', () async {
       final net = Net();
       final impostor = await FakePc.start(otherCert);

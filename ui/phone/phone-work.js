@@ -923,6 +923,15 @@ self.phoneWork = function phoneWork(context) {
   let reading = false;
   let generation = 0;
   const activity = new Map();
+  // Only the current PC page owns disclosure state. A search temporarily
+  // opens matches without changing what the person left open in the list.
+  const openProjects = new Set();
+  const foldedMatches = new Set();
+  const projectKey = (pane) => JSON.stringify([sourceOf(pane), pane.name]);
+  function clearProjects() {
+    openProjects.clear();
+    foldedMatches.clear();
+  }
   const group = (pane) => t(`group.${pane.group}`);
   const titled = (pane) => cleanTitle(pane.review?.title);
   const label = (pane) => titled(pane) || (pane.task ? [pane.agent, pane.task].join(" · ") : agentName(pane));
@@ -966,6 +975,7 @@ self.phoneWork = function phoneWork(context) {
     settingsScroll = 0;
     settingsNote = "";
     activity.clear();
+    clearProjects();
     root.replaceChildren();
     document.body.classList.remove("work-mode");
     document.getElementById("phone-machine").disabled = true;
@@ -1301,6 +1311,7 @@ self.phoneWork = function phoneWork(context) {
     }
     if (lost) {
       activity.clear();
+      clearProjects();
       query = "";
       if (!canRead()) filter = "active";
       if (mode !== "assistant" && mode !== "settings") go("list");
@@ -1331,13 +1342,14 @@ self.phoneWork = function phoneWork(context) {
   }
 
   function showList() {
-    const heading = node("div", "work-line", node("h2", "work-heading", t("work.title")));
+    const heading = node("div", "work-line work-list-head", node("h2", "work-heading", t("work.title")));
     const search = entry(t("work.search"), () => search.blur());
     search.type = "search";
     search.value = query;
     search.hidden = !query;
     search.addEventListener("input", () => {
       query = search.value;
+      foldedMatches.clear();
       paintList();
     });
     heading.append(button("work-icon", t("work.search"), () => {
@@ -1352,8 +1364,8 @@ self.phoneWork = function phoneWork(context) {
     list.tabIndex = 0;
     list.setAttribute("aria-label", t("work.title"));
     const create = button("work-primary", t("task.new"), newTask, "plus");
-    const content = node("section", "work-list", heading, search, filters, list,
-      node("div", "work-line work-actions", create));
+    heading.append(node("div", "work-actions", create));
+    const content = node("section", "work-list", heading, search, filters, list);
     root.replaceChildren(content, nav());
     paintList();
     list.scrollTop = scrollTop;
@@ -1609,7 +1621,7 @@ self.phoneWork = function phoneWork(context) {
         go("list");
         opening = pane;
         const note = button("work-info", t("task.started"), () => { opening = null; note.remove(); }, "close");
-        root.querySelector(".work-actions").before(note);
+        root.querySelector(".work-items").before(note);
         void context.refresh();
       },
     });
@@ -1634,21 +1646,51 @@ self.phoneWork = function phoneWork(context) {
     return open;
   }
 
-  function paneList(rows) {
+  function projectRow(key, rows, searching) {
+    const panel = node("div", "work-project-rows");
+    const attention = rows.filter((row) => row.group === "attention").length;
+    const control = button("work-folder", "", () => {
+      const state = searching ? foldedMatches : openProjects;
+      if (state.has(key)) state.delete(key);
+      else state.add(key);
+      draw();
+    });
+    control.replaceChildren(icon("next"), icon("folder"), node("strong", "", rows[0].name),
+      node("span", "work-count", String(rows.length)));
+    if (attention) {
+      const waiting = stateMark({ group: "attention" });
+      waiting.append(" ", String(attention));
+      control.append(waiting);
+    } else if (rows.some((row) => row.group === "working")) {
+      control.append(stateMark({ group: "working" }));
+    }
+    control.dataset.project = key;
+    function draw() {
+      const open = searching ? !foldedMatches.has(key) : openProjects.has(key);
+      control.setAttribute("aria-expanded", String(open));
+      panel.hidden = !open;
+      panel.replaceChildren(...(open ? rows.map(workRow) : []));
+    }
+    draw();
+    return node("section", "work-project", node("h3", "", control), panel);
+  }
+
+  function paneList(rows, searching) {
     const projects = new Map();
     for (const pane of rows) {
-      const key = JSON.stringify([sourceOf(pane), pane.name]);
+      const key = projectKey(pane);
       if (!projects.has(key)) projects.set(key, []);
       projects.get(key).push(pane);
     }
-    return [...projects.values()].flatMap((group) => [
-      node("h3", "work-folder", icon("folder"), group[0].name, node("span", "", String(group.length))),
-      ...group.map(workRow),
-    ]);
+    return [...projects].map(([key, group]) => projectRow(key, group, searching));
   }
 
   function paintList() {
     const rows = visiblePanes();
+    const existing = new Set(panes().map(projectKey));
+    for (const expanded of [openProjects, foldedMatches]) {
+      for (const key of expanded) if (!existing.has(key)) expanded.delete(key);
+    }
     const live = new Set(rows.map(identity));
     for (const key of activity.keys()) if (!live.has(key)) activity.delete(key);
     const sources = [...new Set(panes().map(sourceOf))];
@@ -1699,9 +1741,12 @@ self.phoneWork = function phoneWork(context) {
     const visible = sorted.filter((p) => q
       ? [label(p), p.agent, p.id, p.name, p.task, p.review?.model, p.review?.latest].join(" ").toLocaleLowerCase().includes(q)
       : (filter === "done") === (p.group === "done"));
-    const content = visible.length ? paneList(visible) : [empty(t(q ? "work.noMatch" : "list.empty"))];
+    const focus = document.activeElement?.dataset.project;
+    const content = visible.length ? paneList(visible, !!q) : [empty(t(q ? "work.noMatch" : "list.empty"))];
     if (!canRead()) content.unshift(button("work-info", accessHint("work.statusOnly"), permissions, "settings"));
     scroll.replaceChildren(...content);
+    if (focus) [...scroll.querySelectorAll(".work-folder")].find((row) =>
+      row.dataset.project === focus)?.focus({ preventScroll: true });
   }
 
   function paintTimeline() {
@@ -2223,5 +2268,5 @@ self.phoneWork = function phoneWork(context) {
     }
   });
 
-  return { update, reset, active: () => !!board };
+  return { update, reset, active: () => !!board, hasUnsentInput: assistant.hasUnsentInput };
 };

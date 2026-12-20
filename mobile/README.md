@@ -24,11 +24,26 @@ instead. Switching tabs keeps the draft and stops live voice capture.
    time and last four characters of the device ID, especially for two phones
    with the same name. Turn on **Full mobile access** and confirm the scope
    once. Only do this for a phone you trust.
-3. In **Work**, open a task to read its conversation, tools and changes.
+3. In **Work**, tap a project to expand it, then a task to see its conversation,
+   tools and changes. The agent name opens the full title and related tasks.
    A session without a readable structured log still shows its status.
    A running agent that supports steering can receive follow-ups immediately.
    Other sessions keep a draft until you send it. Selecting a different
    device is explicit. Stopping Computer Use leaves the agents running.
+
+Use the computer name at the top to switch PCs or scan another QR code.
+The app remembers each PC separately. Only the selected PC receives requests.
+After switching, check its name and route before approving work. Identical
+names have a short identifier. The QR match number still requires independent
+confirmation. A reconnect never selects a different PC. Losing or forgetting
+one pairing keeps the others, and the phone asks which one to open next.
+
+Projects start collapsed. The count and status show where attention is
+needed. Search opens matches across the selected PC. Clearing search restores
+your open projects. The new task button sits beside search. A phone draft
+remains local while checking the same conversation. Switching computers closes
+the page, so the app asks first when it detects unsent input. A PC restart
+can require a fresh access grant even when the pairing is still saved.
 
 The PC grant covers work history, answers, individual bot approvals,
 instructions, stopping Computer Use, new tasks and available IDE assistants. History may contain

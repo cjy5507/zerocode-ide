@@ -67,6 +67,11 @@ class _PhonePageState extends State<PhonePage> {
     _web = WebViewController.fromPlatformCreationParams(params, onPermissionRequest: (request) => request.deny());
     _bridge = widget.attach(_web.runJavaScript);
     _home = _bridge.onHome;
+    _bridge.hasUnsentInput = () async {
+      if (!_shown || _stopped) return false;
+      final response = await _web.runJavaScriptReturningResult('window.zeroideHasUnsentInput()');
+      return response != false && response != 0 && response != 'false';
+    };
     _device = DeviceActions(previewSpeech: _bridge.previewSpeech, openAnswerLink: _openAnswerLink);
     _bridge.onDevice = _device.run;
     // Keep active voice playback alive across app switches (UIBackgroundModes:
