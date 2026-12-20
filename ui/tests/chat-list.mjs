@@ -671,6 +671,8 @@ export async function testNewChat(browser, origin, ok) {
       const seen = {
         recent: [...view.querySelectorAll(".newchat-recent-row")].map((row) => row.dataset.state),
         head: view.querySelector(".newchat-recent-head").textContent,
+        // A row at work says its state and no clock: a pane's clock is its age, not its turn's (`chatRowWord`).
+        atWork: view.querySelector('.newchat-recent-row[data-state="working"] .newchat-recent-word')?.textContent ?? null,
       };
       document.documentElement.dataset.chatList = "on";
       paintNewChatViews();
@@ -678,7 +680,7 @@ export async function testNewChat(browser, origin, ok) {
     });
     ok("new-chat: beside the sidebar's list the page keeps only the conversations that wait for the person; with the list off, the ones going stand waiting first, then at work, then ended",
       start.recentHead === "나를 기다리는 대화" && start.recent.join(",") === "waiting" &&
-        unlisted.head === "이어서 하기" && unlisted.recent.join(",") === "waiting,working,done",
+        unlisted.head === "이어서 하기" && unlisted.recent.join(",") === "waiting,working,done" && unlisted.atWork === "작업 중",
       JSON.stringify({ listed: [start.recentHead, start.recent], unlisted }));
 
     const menus = await page.evaluate(async () => {
