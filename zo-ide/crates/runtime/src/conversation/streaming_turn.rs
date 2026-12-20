@@ -4104,8 +4104,13 @@ where
         }
         // Enforcer-layer denials surface as tool errors here; fold same-class
         // repeats on the model-facing result like the policy-layer deny arm.
+        // A skill whose text already stands above folds to one line the same
+        // way, after the card on the screen was rendered from the tool's own
+        // answer (`crate::skill_repeat`).
         if is_error {
             output = self.fold_repeated_mode_denial(&told_name, output);
+        } else {
+            output = self.fold_repeated_skill_text(&told_name, output);
         }
         // Append (after rendering, so the user-facing body stays clean) only to
         // the model-facing result, nudging the agent out of a tight
