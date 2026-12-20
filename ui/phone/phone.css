@@ -1836,6 +1836,31 @@ body.work-mode:is([data-view="assistant"], [data-view="settings"]) #phone-list-e
 .work-models { flex: none; gap: var(--space-2); }
 .work-models .work-picker { margin: 0; gap: var(--space-1); max-width: 50%; }
 .work-models .work-options { min-width: var(--work-hit); }
+.work-turn-status {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  flex: none;
+  min-height: var(--work-hit);
+  padding-inline: var(--space-2);
+  font: var(--dot-pill-font);
+  color: var(--signal-you-ink);
+  overflow-wrap: anywhere;
+  word-break: keep-all;
+}
+.work-models .work-turn-status { max-width: 46%; }
+.work-models:has(.work-turn-status:not([hidden])) .work-picker { min-width: var(--work-hit); }
+.work-turn-status::before {
+  content: "";
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .work-turn-status::before { animation: dot-breathe var(--dot-breath) ease-in-out infinite; }
+}
 .work-team-source { margin-inline-end: var(--space-2); max-width: 100%; overflow-wrap: anywhere; }
 .work-team-controls {
   position: relative;

@@ -87,6 +87,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   let mic;
   let talk;
   let optionsPill;
+  let turnStatus;
   let accessBanner;
   let ideHint;
   let skillBar;
@@ -267,7 +268,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     storageNode = null;
     syncSheetStorage = null;
     appSheet = null;
-    root = log = sticky = note = caption = barge = liveBar = voiceGear = editor = send = mic = talk = callView = optionsPill = accessBanner = ideHint = skillBar = hubBtn = title = attachment = null;
+    root = log = sticky = note = caption = barge = liveBar = voiceGear = editor = send = mic = talk = callView = optionsPill = turnStatus = accessBanner = ideHint = skillBar = hubBtn = title = attachment = null;
     skillDismissed = false;
     pickedSkill = "";
   }
@@ -987,6 +988,10 @@ self.phoneAssistant = function phoneAssistant(context) {
     ideHint.hidden = true;
     attachment = node("div", "work-line work-attachment");
     optionsPill = button("work-options", "", chooseOptions);
+    turnStatus = node("div", "work-turn-status", node("span"));
+    turnStatus.setAttribute("role", "status");
+    turnStatus.setAttribute("aria-atomic", "true");
+    turnStatus.hidden = true;
     // Put a phone account beside its model. One thumb reaches both, and
     // neither competes with the conversation name or history in the header.
     teamButton = editTeam = null;
@@ -998,13 +1003,13 @@ self.phoneAssistant = function phoneAssistant(context) {
         editTeam = button("work-team-edit", t("team.edit"), chooseTeam, "down", true);
         modelRow.append(node("div", "work-team-controls", teamButton, editTeam));
       }
-      modelRow.append(optionsPill);
+      modelRow.append(optionsPill, turnStatus);
     }
     skillBar = node("div", "work-skill-bar");
     skillBar.hidden = true;
     skillBar.setAttribute("role", "listbox");
     skillBar.setAttribute("aria-label", t("assistant.skillsHint"));
-    root.append(ideHint, attachment, modelRow, skillBar, compose);
+    root.append(ideHint, attachment, modelRow, ...(binding.direct ? [] : [turnStatus]), skillBar, compose);
     paintPhoto();
     paintCall();
     paintAccess();
@@ -4874,11 +4879,26 @@ self.phoneAssistant = function phoneAssistant(context) {
     skillBar.hidden = false;
   }
 
+  // The model control is unavailable during a turn. Use its space for
+  // progress, independent of the transcript's scroll and team disclosure.
+  function activityLabel() {
+    if (!waiting || asking || binding?.inCall || !ready() || failure === "assistant.unknown") return "";
+    if (pending) return t("assistant.stopping");
+    if (tool) return progress(tool);
+    if (live.trim()) return t("assistant.writing");
+    return teamReport?.stage || t("assistant.preparing");
+  }
+
   function paintInput() {
     if (!editor) return;
     paintSkills();
     // Any provider that names its models and efforts offers the same pill.
-    optionsPill.hidden = !offersOptions();
+    const activity = activityLabel();
+    if (turnStatus.firstChild.textContent !== activity) {
+      turnStatus.firstChild.textContent = activity;
+      turnStatus.hidden = !activity;
+    }
+    optionsPill.hidden = !!activity || !offersOptions();
     if (!optionsPill.hidden) {
       const label = optionsLabel();
       if (optionsPill.firstChild?.textContent !== label) {
@@ -4961,7 +4981,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       note.textContent = problem;
       note.hidden = false;
     } else say(failure || (!binding.direct && pcUnavailable() ? "list.offline"
-      : liveVoice ? "assistant.liveReady" : listening ? "assistant.listening" : pending ? "instruct.sending"
+      : liveVoice ? "assistant.liveReady" : listening ? "assistant.listening" : pending && !waiting ? "instruct.sending"
       : checking === "call" ? "call.starting" : styleUpdated && !text.trim() && !waiting ? "memory.learned" : ""));
     const switchBtn = ideHint?.querySelector("[data-switch-phone]");
     if (switchBtn) switchBtn.disabled = pending || !!binding?.inCall;
@@ -5083,6 +5103,9 @@ self.phoneAssistant = function phoneAssistant(context) {
       if (!team) teamReport = null;
       else if (teamChanged) {
         if (!teamReport || teamReport.turn !== team.turn) teamReport = { ...teamCard(team), turn: team.turn };
+        const searching = team.phase === "research" && team.jobs.some(job => job.state === "searching");
+        teamReport.stage = ["planning", "research", "discussion", "combining"].includes(team.phase)
+          ? t(searching ? "team.searching" : "team." + team.phase) : "";
         teamReport.signature = signature;
         teamReport.next = team;
       }

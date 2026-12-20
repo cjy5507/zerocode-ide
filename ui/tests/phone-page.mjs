@@ -4045,6 +4045,8 @@ export async function testPhonePage(browser, ok) {
         await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, assistant });
         await page.locator('.work-nav button[data-tab="assistant"]').click();
         await update(fence, [{ role: "user", text: "비교해 줘" }]);
+        ok("live answer text changes the pinned indicator to writing",
+          (await page.locator(".work-turn-status").innerText()).trim() === await said(page, "assistant.writing"));
         ok("a partial fence does not flash JSON or mount a canvas",
           await page.locator(".work-drawing").count() === 1 && !await page.locator(".work-log canvas").count() &&
           !(await page.locator(".work-log").innerText()).includes("labels"));
@@ -4218,11 +4220,17 @@ export async function testPhonePage(browser, ok) {
         ok("one request names precisely the selected workers and the authorized web option",
           message.body.team.join() === "direct:anthropic,direct:openai" && message.body.search === true && message.body.discuss === true && message.body.text === words);
         await answer(path, 200, { ...agent, key: "team-b" });
+        const activity = page.locator(".work-models .work-turn-status");
+        const phaseIs = async key => await activity.isVisible() && (await activity.innerText()).trim() === await said(page, key);
+        ok("the accepted question immediately shows preparation beside the team picker",
+          await phaseIs("assistant.preparing") && await activity.getAttribute("role") === "status");
         const team = { turn: 0, lead: "Gemini", leadId: agent.agent, phase: "research", discuss: true, jobs: [
           { id: members[1].id, name: "Claude", state: "working", task: "따뜻한 국물 요리를 골라 주세요.", draft: "순두부찌개가 좋겠어요." },
           { id: members[2].id, name: "OpenAI", state: "searching", task: "간단하게 먹을 메뉴도 찾아 주세요." },
         ] };
         await reply("team-b", "working", [{ role: "user", text: words }], 1, { team });
+        ok("source lookup is shown outside the scrolling conversation", await phaseIs("team.searching") &&
+          await activity.evaluate(el => !el.closest(".work-log") && el.parentElement.scrollWidth <= el.parentElement.clientWidth));
         await snap("team-work");
         const panel = page.locator(".work-team");
         const sources = panel.locator(".work-team-sources");
@@ -4242,6 +4250,7 @@ export async function testPhonePage(browser, ok) {
         Object.assign(firstJob, { replyTo: "OpenAI", reviewState: "reviewing", draft: "우동에 만두를 넣으면" });
         await page.clock.runFor(300);
         await reply("team-b", "working", [], 1, { team });
+        ok("the team discussion has its own current stage", await phaseIs("team.discussion"));
         ok("peer deltas do not replace initial reports and duplicate sources are folded",
           (await panel.innerText()).includes("우동에 만두를 넣으면") &&
           (await panel.innerText()).includes("속이 따뜻해지고") &&
@@ -4255,6 +4264,7 @@ export async function testPhonePage(browser, ok) {
         team.phase = "combining";
         await page.clock.runFor(300);
         await reply("team-b", "working", [], 1, { team });
+        ok("synthesis stays visible outside the conversation", await phaseIs("team.combining"));
         ok("two actual responses preserve disclosure and speaker identity across updates",
           await panel.locator(".work-team-reply").count() === 2 &&
           await more.getAttribute("aria-expanded") === "true" &&
@@ -4266,6 +4276,7 @@ export async function testPhonePage(browser, ok) {
         team.phase = "done";
         await page.clock.runFor(300);
         await reply("team-b", "idle", [{ role: "assistant", text: "오늘은 **만두 우동** 어때요? 따뜻한 국물에 만두까지 넣으면 한 그릇으로 든든해요." }], 2, { team });
+        ok("completed work clears its progress label", await activity.isHidden());
         await snap("team-results");
         ok("one final answer follows the exchange", await page.locator('.work-log [data-role="assistant"]').count() === 1 &&
           await page.locator(".work-team-pick").getAttribute("aria-pressed") === "true");
@@ -4367,6 +4378,8 @@ export async function testPhonePage(browser, ok) {
         const reads = await actions("read");
         ok("a read on the phone's assistant waits for the next piece and carries the new key",
           reads.at(-1).body.waitMs === 120 && reads.at(-1).body.key === "d2", JSON.stringify(reads.at(-1)));
+        ok("while the phone works the fixed indicator names the actual tool",
+          (await page.locator(".work-turn-status").innerText()).trim() === "연락처를 고르는 중…");
         ok("the phone tool at work shows as a pill in the reply's place",
           (await page.locator(".work-stream .work-tool-pill").innerText()) === "연락처를 고르는 중…");
         const stops = (await sent()).filter((m) => m.path === "cancel").length;
