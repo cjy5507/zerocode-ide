@@ -85,6 +85,7 @@ class Words {
       'direct.google': 'Google로 로그인',
       'direct.noGoogleClient':
           '이 버전에는 앱 배포자의 Google 로그인 등록이 빠져 있어 Google 로그인을 사용할 수 없습니다(계정이나 권한 문제가 아닙니다). 아래에 Gemini API 키를 입력해 연결하세요.',
+      'direct.geminiNote': '이 폰에서 Gemini API를 사용합니다. 사용량은 Antigravity 구독과 별도로 계산됩니다.',
       'direct.openRouterNote': 'OpenRouter는 별도 요금이 청구되는 외부 서비스이며, 기존 구독과 무관합니다.',
       'direct.key': 'API 키',
       'direct.keyHint': '키는 이 폰의 키체인에만 저장됩니다.',
@@ -246,6 +247,7 @@ class Words {
       'direct.google': 'Sign in with Google',
       'direct.noGoogleClient':
           'Google sign-in is unavailable in this version because app publisher registration is missing (this is not an account or permission issue). Use a Gemini API key below instead.',
+      'direct.geminiNote': 'This phone uses the Gemini API. Usage is separate from your Antigravity subscription.',
       'direct.openRouterNote': 'OpenRouter is billed separately and does not use your existing subscription.',
       'direct.key': 'API key',
       'direct.keyHint': 'The key is kept only in this phone\'s keychain.',
@@ -420,6 +422,7 @@ class Words {
       'direct.google': 'Google でログイン',
       'direct.noGoogleClient':
           'このバージョンにはアプリ配布元の Google ログイン登録が含まれていないため、Google ログインは使えません（アカウントや権限の問題ではありません）。下の Gemini API キーで接続してください。',
+      'direct.geminiNote': 'この端末では Gemini API を使います。使用量は Antigravity のサブスクリプションとは別に計算されます。',
       'direct.openRouterNote': 'OpenRouterは別料金の外部サービスであり、既存のサブスクリプションとは無関係です。',
       'direct.key': 'API キー',
       'direct.keyHint': 'キーはこの端末のキーチェーンにだけ保存されます。',
@@ -574,6 +577,7 @@ class Words {
       'direct.codeHint': '浏览器显示的代码',
       'direct.google': '使用 Google 登录',
       'direct.noGoogleClient': '此版本缺少应用发布方的 Google 登录注册，因此无法使用 Google 登录（并非账号或权限问题）。请在下方使用 Gemini API 密钥连接。',
+      'direct.geminiNote': '此手机使用 Gemini API。用量与 Antigravity 订阅分开计算。',
       'direct.openRouterNote': 'OpenRouter 单独计费，与你现有的订阅无关。',
       'direct.key': 'API 密钥',
       'direct.keyHint': '密钥只保存在本机钥匙串中。',
@@ -737,6 +741,7 @@ class Words {
       'direct.google': 'Iniciar sesión con Google',
       'direct.noGoogleClient':
           'El inicio de sesión con Google no está disponible en esta versión porque falta el registro del editor de la app (no es un problema de cuenta ni de permisos). Usa una clave de API de Gemini abajo.',
+      'direct.geminiNote': 'Este teléfono usa la API de Gemini. Su uso se calcula por separado de la suscripción a Antigravity.',
       'direct.openRouterNote': 'OpenRouter se factura aparte y no usa tu suscripción existente.',
       'direct.key': 'Clave de API',
       'direct.keyHint': 'La clave se guarda solo en el llavero de este teléfono.',

@@ -39,7 +39,6 @@ export 'protocol.dart' show maxAssistantTextBytes;
 const providerHosts = {
   'openrouter.ai',
   'generativelanguage.googleapis.com',
-  'daily-cloudcode-pa.googleapis.com',
   'api.openai.com',
   'chatgpt.com',
   'api.anthropic.com',
@@ -53,7 +52,6 @@ class DirectEndpoints {
     this.openAi = 'https://api.openai.com/v1',
     this.chatGpt = 'https://chatgpt.com/backend-api/codex',
     this.gemini = 'https://generativelanguage.googleapis.com/v1beta',
-    this.codeAssist = 'https://daily-cloudcode-pa.googleapis.com/v1internal',
     this.anthropic = 'https://api.anthropic.com/v1',
   });
 
@@ -64,8 +62,6 @@ class DirectEndpoints {
   final String chatGpt;
   final String gemini;
 
-  /// Where a Google sign-in is answered (`gemini_code_assist.rs`).
-  final String codeAssist;
   final String anthropic;
 }
 
@@ -73,7 +69,7 @@ class DirectEndpoints {
 const directEfforts = ['low', 'medium', 'high', 'xhigh'];
 
 /// One way the phone reaches a model: a provider, signed in one way.
-enum DirectRoad { chatGpt, openAiKey, openRouter, codeAssist, gemini, anthropic, ollama, homeServer, custom }
+enum DirectRoad { chatGpt, openAiKey, openRouter, gemini, anthropic, ollama, homeServer, custom }
 
 /// How a road lists its models live, each with the efforts it takes (null:
 /// the road's own); null when the list does not answer.
@@ -112,10 +108,7 @@ const directRoads = <DirectRoad, RoadOptions>{
   // Chat completions refuse an effort beside function tools.
   DirectRoad.openAiKey: RoadOptions(efforts: [], list: DirectLlmClient.openAiKeyModels),
   DirectRoad.openRouter: RoadOptions(),
-  // A Code Assist request always names a level.
-  DirectRoad.codeAssist: RoadOptions(levels: _geminiLevels, unset: 'high', list: DirectLlmClient.codeAssistModels),
-  // A key's list names Gemini models older than `thinkingLevel`: its row only.
-  DirectRoad.gemini: RoadOptions(levels: _geminiLevels),
+  DirectRoad.gemini: RoadOptions(levels: _geminiLevels, list: DirectLlmClient.geminiModels),
   // Claude Opus 5.5 thinks at medium unless asked otherwise.
   DirectRoad.anthropic: RoadOptions(
     models: ['claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-fable-5-2'],
@@ -131,7 +124,7 @@ const directRoads = <DirectRoad, RoadOptions>{
 DirectRoad roadOf(OAuthCredential credential) => switch (credential.provider) {
   DirectProvider.openAiApi => credential.isOAuth ? DirectRoad.chatGpt : DirectRoad.openAiKey,
   DirectProvider.openRouter => DirectRoad.openRouter,
-  DirectProvider.googleGemini => credential.isCodeAssist ? DirectRoad.codeAssist : DirectRoad.gemini,
+  DirectProvider.googleGemini => DirectRoad.gemini,
   DirectProvider.anthropicApi => DirectRoad.anthropic,
   DirectProvider.ollama => DirectRoad.ollama,
   DirectProvider.homeServer => DirectRoad.homeServer,
@@ -141,13 +134,7 @@ DirectRoad roadOf(OAuthCredential credential) => switch (credential.provider) {
 /// [credential]'s row in [directRoads].
 RoadOptions optionsOf(OAuthCredential credential) => directRoads[roadOf(credential)]!;
 
-/// The rung a Code Assist id carries (`gemini-3.8-flash-high`).
-final codeAssistTier = RegExp(r'-(low|medium|high|tiered)$');
-
-/// The model as the person picks it: a Code Assist id without its rung,
-/// which follows the effort instead.
-String modelName(OAuthCredential credential) =>
-    credential.isCodeAssist ? credential.modelOrDefault.replaceFirst(codeAssistTier, '') : credential.modelOrDefault;
+String modelName(OAuthCredential credential) => credential.modelOrDefault;
 
 /// The effort the person chose, or null for the road's own.
 String? chosenEffort(OAuthCredential credential) =>
@@ -332,21 +319,6 @@ class DirectLlmClient {
         },
         _ChatReader(onText) as _Reader,
       ),
-      // A Google sign-in goes to Code Assist, its request wrapped as
-      // `build_generate_content_request` wraps it.
-      DirectProvider.googleGemini when credential.isCodeAssist => (
-        Uri.parse('${endpoints.codeAssist}:streamGenerateContent?alt=sse'),
-        codeAssistHeaders(credential.accessToken),
-        {
-          'model': model,
-          'userAgent': 'antigravity',
-          'requestType': 'agent',
-          'requestId': 'zo-${DateTime.now().microsecondsSinceEpoch}',
-          'request': _geminiRequest(system, turns, tools, codeAssist: true, level: codeAssistLevel(model, level)),
-          'project': ?credential.project,
-        },
-        _GeminiReader(onText),
-      ),
       DirectProvider.googleGemini => (
         Uri.parse('${endpoints.gemini}/models/${Uri.encodeComponent(model)}:streamGenerateContent?alt=sse'),
         _geminiHeaders(credential),
@@ -491,15 +463,8 @@ class DirectLlmClient {
       },
   ];
 
-  /// An id with its rung baked in thinks at that rung, as
-  /// `gemini_code_assist.rs` keeps the two in step; any other at [level].
-  @visibleForTesting
-  static String? codeAssistLevel(String model, String? level) {
-    final rung = codeAssistTier.firstMatch(model)?.group(1);
-    return rung != null && rung != 'tiered' ? rung : level;
-  }
-
   static Map<String, String> _geminiHeaders(OAuthCredential credential) {
+    if (!credential.supportsGeminiApi) throw const LlmError(0, 'retired');
     if (!credential.isOAuth) return {'x-goog-api-key': credential.accessToken};
     final project = (credential.project ?? googleProjectId).trim();
     return {
@@ -653,36 +618,34 @@ class DirectLlmClient {
     return models.isEmpty ? null : models;
   }
 
-  /// The Code Assist registry (`fetchAvailableModels`): each Gemini model
-  /// once, without its rung, which follows the effort.
-  static Future<Map<String, List<String>?>?> codeAssistModels(DirectLlmClient client, OAuthCredential credential) async {
-    final listed = await client._json(
-      Uri.parse('${client.endpoints.codeAssist}:fetchAvailableModels'),
-      codeAssistHeaders(credential.accessToken),
-      post: {'project': ?credential.project},
-    );
-    final models = <String, List<String>?>{
-      if (listed case {'models': final Map models})
-        for (final id in models.keys)
-          if (id is String && id.trim().startsWith('gemini-')) id.trim().replaceFirst(codeAssistTier, ''): null,
-    };
+  /// Ask the same public API that serves this credential. Ignore embedding,
+  /// image-only and other models that cannot answer a content request.
+  static Future<Map<String, List<String>?>?> geminiModels(DirectLlmClient client, OAuthCredential credential) async {
+    final listed = await client._json(Uri.parse('${client.endpoints.gemini}/models'), _geminiHeaders(credential));
+    if (listed is! Map || listed['models'] is! List) return null;
+    final models = <String, List<String>?>{};
+    for (final row in (listed['models'] as List).whereType<Map>()) {
+      final name = row['name'];
+      final methods = row['supportedGenerationMethods'];
+      if (name is! String || !name.startsWith('models/') || methods is! List || !methods.contains('generateContent')) {
+        continue;
+      }
+      final id = name.substring('models/'.length);
+      if (isValidModelId(id)) models[id] = null;
+    }
     return models.isEmpty ? null : models;
   }
 
   /// [uri]'s JSON, or null for any answer but one: a list that does not
   /// answer leaves the road's own row.
-  Future<Object?> _json(Uri uri, Map<String, String> headers, {Object? post}) async {
+  Future<Object?> _json(Uri uri, Map<String, String> headers) async {
     if (!_allow(uri)) return null;
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 10);
     try {
-      final request = await (post == null ? client.getUrl(uri) : client.postUrl(uri));
+      final request = await client.getUrl(uri);
       // A redirect never carries the key off the allowed host.
       request.followRedirects = false;
       headers.forEach(request.headers.set);
-      if (post != null) {
-        request.headers.contentType = ContentType.json;
-        request.add(utf8.encode(jsonEncode(post)));
-      }
       final response = await request.close().timeout(const Duration(seconds: 10));
       final text = await response.transform(utf8.decoder).join().timeout(const Duration(seconds: 10));
       return response.statusCode == 200 ? jsonDecode(text) : null;
@@ -693,18 +656,13 @@ class DirectLlmClient {
     }
   }
 
-  /// Code Assist ([codeAssist]) takes the system text as a user part, as
-  /// `gemini_code_assist.rs` sends it, and a thinking [level] always. The
-  /// phone shows no thoughts, so it asks for none.
   static Map<String, dynamic> _geminiRequest(
     String system,
     List<ChatTurn> turns,
     List<ToolSpec> tools, {
-    bool codeAssist = false,
     String? level,
   }) => {
     'systemInstruction': {
-      if (codeAssist) 'role': 'user',
       'parts': [
         {'text': system},
       ],
@@ -1020,9 +978,7 @@ class _GeminiReader implements _Reader {
 
   @override
   void add(String data) {
-    final frame = _json(data);
-    // Code Assist wraps each chunk in `{"response": …}`.
-    final chunk = frame?['response'] is Map<String, dynamic> ? frame!['response'] as Map<String, dynamic> : frame;
+    final chunk = _json(data);
     if (chunk == null) return;
     if (chunk['error'] != null) throw const LlmError(0, 'stream');
     final feedback = chunk['promptFeedback'];
@@ -1560,10 +1516,13 @@ class DirectAssistantService extends ChangeNotifier {
   String get openAiCatalogState =>
       _credentials.containsKey(DirectProvider.openAiApi) ? _openAiCatalogState : openAiCatalogIdle;
 
-  static bool _sameOpenAiAuth(OAuthCredential a, OAuthCredential b) =>
-      a.provider == DirectProvider.openAiApi &&
-      b.provider == DirectProvider.openAiApi &&
+  static bool _sameAuth(OAuthCredential a, OAuthCredential b) =>
+      a.provider == b.provider &&
       roadOf(a) == roadOf(b) &&
+      a.isOAuth == b.isOAuth &&
+      a.isNativeGoogle == b.isNativeGoogle &&
+      a.project == b.project &&
+      a.clientId == b.clientId &&
       a.accessToken == b.accessToken &&
       a.refreshToken == b.refreshToken &&
       a.accountId == b.accountId;
@@ -1580,8 +1539,7 @@ class DirectAssistantService extends ChangeNotifier {
     if (!credential.isValid) throw const FormatException('invalid-credential');
     final epoch = _bumpAuthEpoch(credential.provider);
     final beforeSave = _credentials[credential.provider];
-    if (credential.provider == DirectProvider.openAiApi &&
-        (beforeSave == null || !_sameOpenAiAuth(beforeSave, credential))) {
+    if (credential.provider == DirectProvider.openAiApi && (beforeSave == null || !_sameAuth(beforeSave, credential))) {
       _resetOpenAiCatalog();
     }
     await _store.save(credential);
@@ -1591,7 +1549,7 @@ class DirectAssistantService extends ChangeNotifier {
     final switchedEndpoint = previous != null && previous.baseUrl != saved.baseUrl;
     final road = roadOf(saved);
     if (saved.provider == DirectProvider.openAiApi) {
-      if (previous == null || !_sameOpenAiAuth(previous, saved)) {
+      if (previous == null || !_sameAuth(previous, saved)) {
         _resetOpenAiCatalog();
       }
     } else {
@@ -1599,17 +1557,16 @@ class DirectAssistantService extends ChangeNotifier {
       if (previous != null && roadOf(previous) != road) {
         _listed.remove(roadOf(previous));
       }
-      if (previous == null ||
-          previous.accessToken != saved.accessToken ||
-          switchedEndpoint ||
-          _listed[road]?.isEmpty == true) {
+      if (previous == null || !_sameAuth(previous, saved) || switchedEndpoint || _listed[road]?.isEmpty == true) {
         _listed.remove(road);
       }
     }
     _credentials = {..._credentials, saved.provider: saved};
     // Switching endpoints ends the open conversation so nothing replays to the
     // new server before explicit selection.
-    if (switchedEndpoint && _agent == saved.provider) {
+    final changedGoogle =
+        saved.provider == DirectProvider.googleGemini && previous != null && !_sameAuth(previous, saved);
+    if ((switchedEndpoint || changedGoogle) && _agent == saved.provider) {
       select(null);
     } else if (_agent == saved.provider && (previous == null || previous.accessToken != saved.accessToken)) {
       _clearStorage();
@@ -1637,8 +1594,6 @@ class DirectAssistantService extends ChangeNotifier {
   }
 
   /// The model and effort [provider] answers with from its next request.
-  /// A Code Assist id is looked up again at the chosen rung; a registry it
-  /// cannot read keeps the id it had.
   Future<void> setOptions(DirectProvider provider, {String? model, String? effort}) async {
     final credential = _credentials[provider];
     if (credential == null) return;
@@ -1657,22 +1612,6 @@ class DirectAssistantService extends ChangeNotifier {
     // A model that does not take the effort chosen goes back to its own.
     if (chosenEffort(next) case final chosen? when !effortChoices(next).contains(chosen)) {
       next = next.copyWith(effort: 'auto');
-    }
-    final project = next.project;
-    if (next.isCodeAssist && project != null && (changed || next.effort != credential.effort)) {
-      try {
-        final usable = await _usable(provider) ?? credential;
-        next = usable.copyWith(
-          model: await flows.codeAssistModel(
-            usable.accessToken,
-            project,
-            modelName(next),
-            rung: optionsOf(next).level(chosenEffort(next)) ?? 'high',
-            keep: next.modelOrDefault,
-          ),
-          effort: next.effort,
-        );
-      } catch (_) {}
     }
     await connect(next);
   }
@@ -1778,7 +1717,7 @@ class DirectAssistantService extends ChangeNotifier {
   Map<String, List<String>?>? _openAiListFor(OAuthCredential credential) {
     if (credential.provider != DirectProvider.openAiApi) return null;
     final active = _credentials[DirectProvider.openAiApi];
-    if (active == null || !_sameOpenAiAuth(active, credential)) return null;
+    if (active == null || !_sameAuth(active, credential)) return null;
     final models = _openAiModels;
     return models == null || models.isEmpty ? null : models;
   }
@@ -3151,23 +3090,6 @@ class DirectAssistantService extends ChangeNotifier {
     final provider = _agent;
     if (provider == null || !_credentials.containsKey(provider)) return _refuse('assistant-unavailable');
     if (_status == 'working') return _refuse('assistant-busy');
-    final before = _credentials[provider]!;
-    if (before.isCodeAssist && (before.project ?? '').isEmpty) {
-      // An account connected before project discovery accepted a bare reply
-      // can be repaired once, without asking the person to sign in again.
-      try {
-        final project = await flows.codeAssistProject(before.accessToken);
-        final current = _credentials[provider];
-        if (current != null && current.accessToken == before.accessToken && project.isNotEmpty) {
-          final fresh = current.copyWith(project: project);
-          await _store.save(fresh);
-          if (_credentials[provider]?.accessToken == before.accessToken) {
-            _credentials = {..._credentials, provider: fresh};
-            notifyListeners();
-          }
-        }
-      } catch (_) {}
-    }
     final text = body['text'];
     final words = text is String ? text.trim() : '';
     if (words.isEmpty || utf8.encode(words).length > maxAssistantTextBytes || _control.hasMatch(words)) {

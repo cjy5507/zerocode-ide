@@ -241,7 +241,8 @@ class _DirectConnectionsState extends State<DirectConnections> {
       final saved? => [
         words('direct.connected'),
         if (provider == DirectProvider.anthropicApi && saved.isOAuth) words('direct.via.claudeOAuth'),
-        if (provider == DirectProvider.anthropicApi && saved.isOAuth && (saved.accountEmail ?? '').isNotEmpty) saved.accountEmail!,
+        if (saved.isNativeGoogle) words('direct.google'),
+        if (saved.isOAuth && (saved.accountEmail ?? '').isNotEmpty) saved.accountEmail!,
         widget.direct.effectiveModel(saved),
         if (chosenEffort(saved) case final effort? when widget.direct.effortChoices(saved).contains(effort))
           words('direct.effort.$effort'),
@@ -910,6 +911,12 @@ class _DirectConnectSheetState extends State<DirectConnectSheet> {
     final direct = widget.direct;
     final provider = widget.provider;
     final connected = direct.credentials[provider];
+    final note = switch (provider) {
+      DirectProvider.anthropicApi => (words('direct.claudeNote'), const Key('direct-claude-note')),
+      DirectProvider.googleGemini => (words('direct.geminiNote'), const Key('direct-gemini-note')),
+      DirectProvider.openRouter => (words('direct.openRouterNote'), const Key('direct-openrouter-note')),
+      _ => null,
+    };
     final enabled = !_busy;
     Widget field(TextEditingController controller, String label, {bool secret = false, Key? key}) => Padding(
       padding: const EdgeInsets.only(top: 12),
@@ -941,21 +948,12 @@ class _DirectConnectSheetState extends State<DirectConnectSheet> {
               ),
               const SizedBox(height: 8),
               Text(words('direct.help'), style: TextStyle(color: palette.mist, fontSize: 13, height: 1.5)),
-              if (_isClaude)
+              if (note case (final message, final key))
                 Padding(
                   padding: const EdgeInsets.only(top: 8),
                   child: Text(
-                    words('direct.claudeNote'),
-                    key: const Key('direct-claude-note'),
-                    style: TextStyle(color: palette.mist, fontSize: 13, height: 1.5),
-                  ),
-                ),
-              if (provider == DirectProvider.openRouter)
-                Padding(
-                  padding: const EdgeInsets.only(top: 8),
-                  child: Text(
-                    words('direct.openRouterNote'),
-                    key: const Key('direct-openrouter-note'),
+                    message,
+                    key: key,
                     style: TextStyle(color: palette.mist, fontSize: 13, height: 1.5),
                   ),
                 ),

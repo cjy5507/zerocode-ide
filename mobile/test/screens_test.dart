@@ -1332,6 +1332,7 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.byKey(const Key('direct-google-unconfigured')), findsNothing);
+    expect(find.text(words('direct.geminiNote')), findsOneWidget);
     expect(find.byKey(const Key('direct-google')), findsOneWidget);
     expect(tester.widget(find.byKey(const Key('direct-google'))), isA<FilledButton>());
     expect(find.byKey(const Key('direct-via-openrouter')), findsNothing);
@@ -1351,6 +1352,13 @@ void main() {
     expect(readyRig.controller.direct!.agent, DirectProvider.googleGemini.id);
     expect(readyRig.controller.phase, isA<Standalone>());
     expect(find.byType(BottomSheet), findsNothing);
+    readyRig.controller.closeStandalone();
+    await tester.pumpAndSettle();
+    expect(find.descendant(
+      of: find.byKey(const Key('direct-googleGemini')),
+      matching: find.textContaining('mobile@example.test'),
+    ), findsOneWidget);
+    expect(find.textContaining('ya-test'), findsNothing);
     await tester.pumpWidget(const SizedBox.shrink());
 
     final codexRig = Rig(
@@ -2530,9 +2538,11 @@ class _SignInFlows extends OAuthFlows {
     return const OAuthCredential(
       provider: DirectProvider.googleGemini,
       accessToken: 'ya-test',
-      refreshToken: 'rt-test',
+      nativeGoogle: true,
+      accountId: 'mobile-user',
+      accountEmail: 'mobile@example.test',
       expiresAtMs: 9,
-      scopes: googleCodeAssistScopes,
+      scopes: [googleGeminiScope],
       project: 'proj-test-1',
     );
   }

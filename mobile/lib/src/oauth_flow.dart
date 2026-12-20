@@ -23,8 +23,8 @@ export 'native_google.dart'
 
 /// The phone's own AI sign-ins, each the phone's alone: nothing here is ever
 /// copied from the paired PC, whose rotating refresh tokens would break the
-/// moment two clients used one. ChatGPT and Google sign in as ZeroCode's own
-/// do (`openai_oauth.rs`, `google_login.rs`, `gemini_code_assist.rs`).
+/// moment two clients used one. Paired Antigravity sessions stay on the PC.
+/// The phone's Google credentials are only for the public Gemini API.
 /// Claude subscription sign-in uses Claude Code's public client, not a
 /// registration issued to ZeroCode.
 enum DirectProvider {
@@ -75,40 +75,6 @@ const claudeCodeClient = '9d1c250a-e61b-44d9-88ed-5944d1962f5e';
 const _claudeCodeRedirect = 'https://platform.claude.com/oauth/code/callback';
 const claudeRefreshScopes = 'user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload';
 const claudeScopes = 'org:create_api_key $claudeRefreshScopes';
-
-/// Antigravity's installed-app client, the one ZeroCode signs in with
-/// (`google_login.rs` CLIENT_ID).
-const googleClientId = '1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com';
-
-/// Its secret is given to the build, never written here
-/// (`--dart-define=ZEROCODE_GOOGLE_OAUTH_CLIENT_SECRET=…`, the name ZeroCode's
-/// builds read). A build without it has no built-in Google client.
-const googleBuildSecret = String.fromEnvironment('ZEROCODE_GOOGLE_OAUTH_CLIENT_SECRET');
-
-/// `gemini_code_assist.rs` GEMINI_CODE_ASSIST_SCOPES: what any client asks.
-const googleCodeAssistScopes = [
-  'https://www.googleapis.com/auth/cloud-platform',
-  'https://www.googleapis.com/auth/userinfo.email',
-  'https://www.googleapis.com/auth/userinfo.profile',
-  'https://www.googleapis.com/auth/cclog',
-  'https://www.googleapis.com/auth/experimentsandconfigs',
-];
-
-/// The agent scope the built-in client asks for besides (`google_login.rs`).
-const googleAgentScope = 'https://www.googleapis.com/auth/aicode';
-
-/// `gemini_code_assist.rs` client_metadata(): `PLATFORM_UNSPECIFIED`, as it
-/// says for a host outside its list; the backend refuses an invented value.
-const codeAssistMetadata = {'ideType': 'ANTIGRAVITY', 'platform': 'PLATFORM_UNSPECIFIED', 'pluginType': 'GEMINI'};
-
-/// The Antigravity identity every Code Assist request carries
-/// (`gemini_code_assist.rs` antigravity_headers).
-Map<String, String> codeAssistHeaders(String accessToken) => {
-  'authorization': 'Bearer $accessToken',
-  'user-agent': 'antigravity/cli/1.4.12 darwin/arm64',
-  'x-goog-api-client': 'google-cloud-sdk vscode_cloudshelleditor/0.1',
-  'client-metadata': jsonEncode(codeAssistMetadata),
-};
 
 /// The ChatGPT account an `id_token` names, read from its payload
 /// (`openai_oauth.rs` account_id_from_id_token). The signature is not
@@ -246,8 +212,7 @@ class OAuthCredential {
   /// The Google client that issued the tokens, which also refreshes them.
   final String? clientId;
 
-  /// The person's own Google client's secret, when it has one; the built-in
-  /// client's is the build's and never stored.
+  /// The revocable client configured by this person, if one was supplied.
   final String? clientSecret;
   final List<String> scopes;
   final String? model;
@@ -263,7 +228,7 @@ class OAuthCredential {
   /// The Claude account email or the Google email binding native Android token refreshes.
   final String? accountEmail;
 
-  /// The Code Assist project or optional Gemini `x-goog-user-project`.
+  /// Optional Gemini `x-goog-user-project`.
   final String? project;
 
   /// Whether this credential came from the native mobile Google Sign-In SDK
@@ -280,15 +245,22 @@ class OAuthCredential {
 
   bool get canRefresh => refreshToken != null || isNativeGoogle;
 
-  /// A Google sign-in that reaches Code Assist, as ZeroCode's does; an
-  /// older one with the Generative Language scope keeps that road.
-  bool get isCodeAssist => provider == DirectProvider.googleGemini && scopes.contains(googleCodeAssistScopes.first);
+  /// Older desktop grants must never migrate to the public Gemini API.
+  /// Accept only a direct key, a phone SDK login or an explicitly scoped grant.
+  bool get supportsGeminiApi {
+    if (provider != DirectProvider.googleGemini) return false;
+    if (isNativeGoogle) return scopes.isEmpty || scopes.contains(googleGeminiScope);
+    if (isOAuth) return scopes.contains(googleGeminiScope);
+    return scopes.isEmpty && clientId == null && clientSecret == null;
+  }
+
   String get modelOrDefault => model?.trim().isNotEmpty == true ? model!.trim() : provider.defaultModel;
 
   /// Whether this credential satisfies its provider's storage and routing
   /// invariants. Switching endpoints must build a fresh credential rather than
   /// mutating [baseUrl] via [copyWith].
   bool get isValid {
+    if (provider == DirectProvider.googleGemini && !supportsGeminiApi) return false;
     if (!provider.isModelServer) {
       return accessToken.isNotEmpty && baseUrl == null;
     }
@@ -385,7 +357,7 @@ class OAuthCredential {
       return credential.isValid ? credential : null;
     }
     if (access.isEmpty || json['baseUrl'] != null) return null;
-    return OAuthCredential(
+    final credential = OAuthCredential(
       provider: provider,
       accessToken: access,
       refreshToken: text('refreshToken'),
@@ -403,6 +375,7 @@ class OAuthCredential {
       project: text('project'),
       nativeGoogle: json['nativeGoogle'] == true,
     );
+    return credential.isValid ? credential : null;
   }
 }
 
@@ -556,8 +529,6 @@ class OAuthEndpoints {
     this.claudeAuth = 'https://claude.ai/oauth/authorize',
     this.claudeToken = 'https://platform.claude.com/v1/oauth/token',
     this.openAiCallbackPort = 1455,
-    this.googleCallbackPort = 51121,
-    this.codeAssist = 'https://daily-cloudcode-pa.googleapis.com/v1internal',
   });
 
   final String openRouterAuth;
@@ -571,10 +542,6 @@ class OAuthEndpoints {
 
   /// Each provider checks the redirect against its client's registered port.
   final int openAiCallbackPort;
-  final int googleCallbackPort;
-
-  /// The Code Assist backend Antigravity calls (`gemini_code_assist.rs`).
-  final String codeAssist;
 }
 
 /// The sign-ins themselves. Codes, verifiers and tokens stay in this process
@@ -585,7 +552,6 @@ class OAuthFlows {
     this.endpoints = const OAuthEndpoints(),
     this.callbackTimeout = const Duration(seconds: 180),
     this.deviceTimeout = const Duration(minutes: 15),
-    this.googleSecret = googleBuildSecret,
     this.googleProject = googleProjectId,
     NativeGoogleAuth? nativeGoogle,
     Random? random,
@@ -600,9 +566,6 @@ class OAuthFlows {
   final OAuthEndpoints endpoints;
   final Duration callbackTimeout;
 
-  /// The built-in Google client's secret: this build's, or a test's.
-  final String googleSecret;
-
   /// Optional Google Cloud project sent as `x-goog-user-project` on native
   /// Gemini API OAuth requests.
   final String googleProject;
@@ -614,15 +577,9 @@ class OAuthFlows {
   final int Function() _nowMs;
   final Future<void> Function(Duration) _sleep;
 
-  /// Whether a no-argument [google] sign-in can be attempted on this build:
-  /// native iOS/Android Google Sign-In is configured, or the legacy Antigravity
-  /// build secret is explicitly present.
-  bool get googleConfigured => _nativeGoogle.isConfigured || googleSecret.trim().isNotEmpty;
+  bool get googleConfigured => _nativeGoogle.isConfigured;
 
-  /// Awaits any in-flight iOS native configuration check, then reports whether
-  /// a no-argument [google] sign-in is configured on this build.
-  Future<bool> resolveGoogleConfigured() async =>
-      await _nativeGoogle.resolveConfigured() || googleSecret.trim().isNotEmpty;
+  Future<bool> resolveGoogleConfigured() => _nativeGoogle.resolveConfigured();
 
   /// One sign-in through a one-request loopback listener on [port] (0: any
   /// free one): the auth sheet comes back to `http://[host]:<port>[path]`,
@@ -875,13 +832,8 @@ class OAuthFlows {
     return OAuthCredential(provider: DirectProvider.openRouter, accessToken: key);
   }
 
-  /// Google sign-in on this phone: with no explicit client arguments, uses the
-  /// official native `google_sign_in` SDK when configured for iOS/Android
-  /// (requesting only [googleGeminiScope], with no embedded client secret), or
-  /// falls back to the optional explicitly configured Antigravity Desktop route
-  /// when [googleSecret] is provided at build time. When the person enters a
-  /// Desktop [clientId], runs the legacy explicit loopback flow with its own
-  /// optional [clientSecret].
+  /// Only the native phone SDK or a caller's own OAuth registration can
+  /// request access to the Gemini API. Neither uses the PC's login.
   Future<OAuthCredential> google({String clientId = '', String clientSecret = ''}) async {
     final own = clientId.trim();
     final ownSecret = clientSecret.trim();
@@ -900,22 +852,19 @@ class OAuthFlows {
         nativeGoogle: true,
       );
     }
-    final secret = own.isEmpty ? googleSecret.trim() : ownSecret;
-    if (own.isEmpty && secret.isEmpty) throw const OAuthError('no-client');
-    final id = own.isEmpty ? googleClientId : own;
-    final scopes = [...googleCodeAssistScopes, if (own.isEmpty) googleAgentScope];
+    if (own.isEmpty) throw const OAuthError('no-client');
+    const scopes = [googleGeminiScope];
     final pkce = PkcePair.generate(_random);
     final state = randomToken(16, _random);
     final (code, redirect) = await _loopback(
-      port: own.isEmpty ? endpoints.googleCallbackPort : 0,
-      // The built-in client is registered for exactly this spelling.
-      host: own.isEmpty ? 'localhost' : '127.0.0.1',
-      path: own.isEmpty ? '/oauth-callback' : '/callback',
+      port: 0,
+      host: '127.0.0.1',
+      path: '/callback',
       state: state,
       page: (redirect) => Uri.parse(endpoints.googleAuth).replace(
         queryParameters: {
           'response_type': 'code',
-          'client_id': id,
+          'client_id': own,
           'redirect_uri': redirect,
           'scope': scopes.join(' '),
           'state': state,
@@ -933,8 +882,8 @@ class OAuthFlows {
         'grant_type': 'authorization_code',
         'code': code,
         'redirect_uri': redirect,
-        'client_id': id,
-        if (secret.isNotEmpty) 'client_secret': secret,
+        'client_id': own,
+        if (ownSecret.isNotEmpty) 'client_secret': ownSecret,
         'code_verifier': pkce.verifier,
       },
     );
@@ -944,21 +893,18 @@ class OAuthFlows {
       OAuthCredential(
         provider: DirectProvider.googleGemini,
         accessToken: '',
-        clientId: id,
-        clientSecret: own.isEmpty || secret.isEmpty ? null : secret,
+        clientId: own,
+        clientSecret: ownSecret.isEmpty ? null : ownSecret,
         scopes: scopes,
       ),
     );
     // A login that cannot be renewed is refused, as ZeroCode refuses it.
     if (signedIn.refreshToken == null) throw OAuthError('http', status);
-    final project = await codeAssistProject(signedIn.accessToken);
-    return signedIn.copyWith(
-      project: project,
-      model: await codeAssistModel(signedIn.accessToken, project, signedIn.modelOrDefault),
-    );
+    return signedIn;
   }
 
   Future<OAuthCredential> refreshGoogle(OAuthCredential current) async {
+    if (!current.supportsGeminiApi || !current.canRefresh) throw const OAuthError('retired');
     if (current.isNativeGoogle) {
       final token = await _nativeGoogle.refresh(
         accountId: current.accountId ?? '',
@@ -966,13 +912,9 @@ class OAuthFlows {
         accessToken: current.accessToken,
         scopes: current.scopes.isEmpty ? const [googleGeminiScope] : current.scopes,
       );
-      return current.copyWith(
-        accessToken: token,
-        expiresAtMs: _nowMs() + nativeGoogleTokenLifetime.inMilliseconds,
-      );
+      return current.copyWith(accessToken: token, expiresAtMs: _nowMs() + nativeGoogleTokenLifetime.inMilliseconds);
     }
-    final secret = current.clientId == googleClientId ? googleSecret.trim() : current.clientSecret ?? '';
-    if (current.clientId == googleClientId && secret.isEmpty) throw const OAuthError('no-client');
+    final secret = current.clientSecret ?? '';
     final (status, value) = await _send(
       Uri.parse(endpoints.googleToken),
       form: {
@@ -982,14 +924,7 @@ class OAuthFlows {
         'grant_type': 'refresh_token',
       },
     );
-    final refreshed = _googleCredential(status, value, current);
-    final project = current.project;
-    if (!refreshed.isCodeAssist || project == null) return refreshed;
-    // A saved id the registry stopped serving would fail every request; the
-    // refresh moves it to one Code Assist actually serves.
-    return refreshed.copyWith(
-      model: await codeAssistModel(refreshed.accessToken, project, refreshed.modelOrDefault),
-    );
+    return _googleCredential(status, value, current);
   }
 
   /// Google omits the refresh token and the scope when they do not change,
@@ -1000,7 +935,7 @@ class OAuthFlows {
     final access = body['access_token'];
     if (access is! String || access.isEmpty) throw OAuthError('http', status);
     final seconds = body['expires_in'] is int ? body['expires_in'] as int : 3600;
-    return OAuthCredential(
+    final credential = OAuthCredential(
       provider: DirectProvider.googleGemini,
       accessToken: access,
       refreshToken: body['refresh_token'] is String ? body['refresh_token'] as String : before.refreshToken,
@@ -1012,101 +947,8 @@ class OAuthFlows {
       effort: before.effort,
       project: before.project,
     );
-  }
-
-  /// The account's Code Assist project, asked as ZeroCode's `setup_user`
-  /// asks: `loadCodeAssist`, then `onboardUser` onto the free tier, polled
-  /// every five seconds while it runs. An account with neither is refused.
-  Future<String> codeAssistProject(String accessToken) async {
-    final headers = codeAssistHeaders(accessToken);
-    final (status, load) = await _send(
-      Uri.parse('${endpoints.codeAssist}:loadCodeAssist'),
-      json: {'cloudaicompanionProject': null, 'metadata': codeAssistMetadata},
-      headers: headers,
-    );
-    if (status != 200 || load is! Map) throw OAuthError('http', status);
-    // The release accepts a project before it looks at the tier; requiring a
-    // tier here dropped projects that Code Assist had already granted.
-    final found = _projectId(load);
-    if (found != null) return found;
-    final tiers = load['allowedTiers'] is List ? (load['allowedTiers'] as List).whereType<Map>() : const <Map>[];
-    final tier = tiers.where((one) => one['isDefault'] == true).firstOrNull ?? tiers.firstOrNull;
-    // Any other tier needs a project the person names, which the phone has no place for.
-    if (tier?['id'] != 'free-tier') throw const OAuthError('ineligible');
-    var (onboarded, operation) = await _send(
-      Uri.parse('${endpoints.codeAssist}:onboardUser'),
-      json: {'tierId': 'free-tier', 'cloudaicompanionProject': null, 'metadata': codeAssistMetadata},
-      headers: headers,
-    );
-    for (var polls = 0; polls < 12 && onboarded == 200 && operation is Map && operation['done'] != true; polls++) {
-      final name = operation['name'];
-      if (name is! String) break;
-      await _sleep(const Duration(seconds: 5));
-      (onboarded, operation) = await _send(Uri.parse('${endpoints.codeAssist}/$name'), get: true, headers: headers);
-    }
-    if (onboarded != 200) throw OAuthError('http', onboarded);
-    final response = operation is Map ? operation['response'] : null;
-    final id = response is Map ? _projectId(response) : null;
-    if (id != null) return id;
-    throw const OAuthError('ineligible');
-  }
-
-  String? _projectId(Map<dynamic, dynamic> body) {
-    for (final key in ['cloudaicompanionProject', 'projectId', 'project']) {
-      final value = body[key];
-      if (value is String && value.isNotEmpty) return value;
-      if (value is Map) {
-        final id = value['id'];
-        if (id is String && id.isNotEmpty) return id;
-      }
-    }
-    return null;
-  }
-
-  /// The id Code Assist serves [model] under, from its registry
-  /// (`model_discovery.rs` antigravity_rows): a release is published as its
-  /// tiers (`-low`, `-medium`, `-high`) or one `-tiered` id, seldom bare. The
-  /// phone asks at [rung], the high one unless the person chose another, and
-  /// a missing middle rung goes up as `gemini_thinking_level` takes it; a
-  /// registry it cannot read leaves [keep], or [model].
-  Future<String> codeAssistModel(
-    String accessToken,
-    String project,
-    String model, {
-    String rung = 'high',
-    String? keep,
-  }) async {
-    try {
-      final (status, listed) = await _send(
-        Uri.parse('${endpoints.codeAssist}:fetchAvailableModels'),
-        json: {'project': project},
-        headers: codeAssistHeaders(accessToken),
-      );
-      final models = status == 200 && listed is Map ? listed['models'] : null;
-      if (models is! Map) return keep ?? model;
-      // The asked rung, then the ones above it, then the ones below.
-      const rungs = ['low', 'medium', 'high'];
-      final at = rungs.contains(rung) ? rungs.indexOf(rung) : rungs.length - 1;
-      final order = [...rungs.skip(at), ...rungs.take(at).toList().reversed];
-      final served = models.keys.whereType<String>().toList();
-      final asked = [
-        model,
-        '$model-${order.first}',
-        '$model-tiered',
-        for (final other in order.skip(1)) '$model-$other',
-      ].where(served.contains).firstOrNull;
-      if (asked != null) return asked;
-      // A release the registry does not serve leaves no usable request, so a
-      // fresh sign-in picks a chat model it does serve instead of the default.
-      const families = ['gemini-4-neon', 'gemini-4-pro', 'gemini-3-pro', 'gemini-3-flash'];
-      for (final family in families) {
-        final hit = served.where((id) => id.startsWith(family)).firstOrNull;
-        if (hit != null) return hit;
-      }
-      return keep ?? model;
-    } on OAuthError {
-      return keep ?? model;
-    }
+    if (!credential.supportsGeminiApi) throw const OAuthError('retired');
+    return credential;
   }
 
   /// Renews [current] with the provider that issued it; API-key-only and
@@ -1202,17 +1044,18 @@ class OAuthFlows {
     return _openAiCredential(status, tokens, null);
   }
 
-  /// Best effort: native Google disconnects its matching SDK account; legacy
-  /// Google revokes only the person's own client (never Antigravity's shared
-  /// grant). Other providers' keys are revoked by the person in their dashboard.
+  /// Revoke only a grant issued to this phone. Do not send retired logins.
   Future<void> revoke(OAuthCredential credential) async {
+    if (!credential.supportsGeminiApi || !credential.isOAuth) return;
     if (credential.isNativeGoogle) {
       await _nativeGoogle.disconnect(accountId: credential.accountId, accessToken: credential.accessToken);
       return;
     }
-    if (credential.provider != DirectProvider.googleGemini || credential.clientId == googleClientId) return;
     try {
-      await _send(Uri.parse(endpoints.googleRevoke), form: {'token': credential.refreshToken ?? credential.accessToken});
+      await _send(
+        Uri.parse(endpoints.googleRevoke),
+        form: {'token': credential.refreshToken ?? credential.accessToken},
+      );
     } catch (_) {}
   }
 
