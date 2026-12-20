@@ -92,7 +92,7 @@ import { testWorkspaceBoard } from "./workspace-board.mjs";
 import { testFlowConsole } from "./flow-console.mjs";
 import { testWorktreeEvidence } from "./worktree-evidence.mjs";
 import { testAgentConversation } from "./agent-conversation.mjs";
-import { testConversationAfter, testConversationArchive, testConversationComposerNext, testConversationRecovery, testConversationReviewTests, testConversationReviewUndo, testConversationT3, testConversationBehindTab } from "./conversation-after.mjs";
+import { testConversationAfter, testConversationWeb, testConversationArchive, testConversationComposerNext, testConversationRecovery, testConversationReviewTests, testConversationReviewUndo, testConversationT3, testConversationBehindTab } from "./conversation-after.mjs";
 import { testConversationBudget } from "./conversation-budget.mjs";
 import {
   testConversationCliNotes, testConversationCode, testConversationFailedFold, testConversationFirstAsk, testConversationLongOutput,
@@ -1092,6 +1092,7 @@ suite("conversation-b-wide", ({ browser, origin, ok }) => testConversationWideBl
 /* 대화 안 찾기 ⌘F — 대화가 앞에 서면 대화에서, 알약 안 일치는 펼침, 400턴 한 프레임 (시안 C8, t-82196). */
 suite("conversation-find", ({ browser, origin, ok }) => testConversationFind(browser, origin, ok));
 suite("conversation-find-pane", ({ browser, origin, ok }) => testConversationFindPane(browser, origin, ok));
+suite("conversation-web", ({ browser, origin, ok }) => testConversationWeb(browser, origin, ok));
 suite("conversation-after", ({ browser, origin, ok }) => testConversationAfter(browser, origin, ok));
 // The T3 Code chat view (2026-11-08): bubble, settled-turn folds, prose, composer, head, panel, quote, 「결과만」.
 suite("conversation-t3", ({ browser, origin, ok }) => testConversationT3(browser, origin, ok));
@@ -1114,7 +1115,7 @@ suite("conversation-turn-gap", ({ browser, origin, ok }) => testConversationTurn
 suite("conversation-budget", ({ browser, origin, ok }) => testConversationBudget(browser, origin, ok));
 suite("conversation-archive", ({ browser, origin, ok }) => testConversationArchive(browser, origin, ok));
 suite("conversation-recovery", ({ browser, origin, ok }) => testConversationRecovery(browser, origin, ok));
-/* 검토 패널의 테스트 줄·「이 변경 되돌리기」, 실행 중 입력창의 보낼 시점 안내 (t-95969). */
+/* 검토 패널의 테스트 줄·「파일만 복원」, 실행 중 입력창의 보낼 시점 안내 (t-95969). */
 suite("conversation-review-tests", ({ browser, origin, ok }) => testConversationReviewTests(browser, origin, ok));
 suite("conversation-review-undo", ({ browser, origin, ok }) => testConversationReviewUndo(browser, origin, ok));
 suite("conversation-composer-next", ({ browser, origin, ok }) => testConversationComposerNext(browser, origin, ok));
@@ -38359,8 +38360,7 @@ const chatFace = await page.evaluate(async () => {
     probe(sendStops ? "--chat-send-stop-bg" : "--chat-send-bg", "backgroundColor", composer);
   // The composer wears the token's corners — its top two joined to the
   // conversation's state when that stands over it (t-22100), which wears them.
-  const root = getComputedStyle(document.documentElement);
-  const corner = root.getPropertyValue("--chat-radius-composer").trim();
+  const corner = getComputedStyle(composer).getPropertyValue("--chat-radius-composer").trim();
   const stackOver = composer.previousElementSibling?.matches(".chat-stack:not([hidden])") ? composer.previousElementSibling : null;
   seen.composerRadius = getComputedStyle(composer).borderRadius;
   seen.wantComposerRadius = stackOver ? `0px 0px ${corner} ${corner}` : corner;
@@ -58511,7 +58511,7 @@ suite("composer-chips", async ({ browser, origin, ok }) => {
       const box = composer?.querySelector(".worker-composer-box");
       seen.placeholder = box?.placeholder;
       // A conversation's own box says one sentence, working or resting (t-22100).
-      seen.wantPlaceholder = t("composer.placeholder", "다음 지시를 쓰세요. 일하는 중이면 대기열에 들어갑니다");
+      seen.wantPlaceholder = t("composer.placeholder", "메시지를 입력하세요");
       seen.noDoorOnOwnPane = composer?.querySelector(".worker-composer-door") === null;
       // The tool row, left to right: + · agent chip · effort chip · mode chip … / · send.
       const tools = composer?.querySelector(".worker-composer-tools");
@@ -59504,7 +59504,7 @@ suite("pane-conversation-view", async ({ browser, origin, ok }) => {
       noticeOnPaneChat(paneChats.get(long), "worker.handoverPending", true,
         t("worker.handoverPending", "이 턴이 끝나면 대화가 실시간으로 이어집니다 — 그때부터 답이 낱말 단위로 흐릅니다."));
       noticeOnPaneChat(paneChats.get(long), "worker.wireRefused", true,
-        t("worker.wireRefused", "실시간 대화로 넘기지 못했습니다: {{reason}} — 전사 뷰로 봅니다(답은 턴이 닫힐 때 한 번에). 「대화」를 다시 누르면 다시 시도합니다.", { reason: "시험" }));
+        t("worker.wireRefused", "실시간 연결을 보류했습니다. {{reason}}. 작업이 끝날 때 답을 한 번에 표시합니다.", { reason: "시험" }));
       const pairBox = (key) => longChat?.querySelector(`.pane-chat-notice[data-says="${key}"]`)?.getBoundingClientRect();
       const refused = pairBox("worker.wireRefused");
       const pending = pairBox("worker.handoverPending");
@@ -59632,10 +59632,7 @@ suite("focus-view", async ({ browser, origin, ok }) => {
       const stepRows = () => list.querySelectorAll(".helper-turn:is(.is-tool, .is-thinking)").length;
       const capOf = (group) => group.querySelector(":scope > .helper-group-cap");
       const wordsOf = (group) => capOf(group).querySelector(".helper-group-words").textContent;
-      const liveOf = (group) => {
-        const live = capOf(group).querySelector(".helper-group-live");
-        return live.hidden ? "" : live.textContent;
-      };
+      const liveOf = (group) => capOf(group).querySelector(".helper-group-live")?.textContent ?? "";
       const probe = (name) => {
         const span = document.createElement("span");
         span.style.backgroundColor = `var(${name})`;
@@ -59917,7 +59914,7 @@ suite("composer-under-question", async ({ browser, origin, ok }) => {
     const words = await page.evaluate(() => ({
       here: t("worker.askAnswerHere", "위 질문의 답으로 보냅니다"),
       first: t("worker.askAnswerFirst", "먼저 위 질문에 답하세요"),
-      plain: t("composer.placeholder", "다음 지시를 쓰세요. 일하는 중이면 대기열에 들어갑니다"),
+      plain: t("composer.placeholder", "메시지를 입력하세요"),
     }));
     const firstToasts = (seen) => seen.told.filter((note) => note === words.first).length;
     const asked = await read();
@@ -59976,7 +59973,7 @@ suite("composer-under-question", async ({ browser, origin, ok }) => {
         JSON.stringify(after.sent) === JSON.stringify([["term_paste", "빌드는 지우지 말고 테스트만 돌려"], ["term_key", null]]) && after.value === "",
       JSON.stringify({ after, words }),
     );
-    // 「대신 지시하기」 (t-81786 r2 P2-1): the refusing key goes and the box takes
+    // 「거부 후 지시」 (t-81786 r2 P2-1): the refusing key goes and the box takes
     // the instruction — but the card stands, its buttons quiet, until the hook
     // says the agent moved. Words sent in that stretch wait in the queue.
     await page.evaluate(async () => {
@@ -60012,7 +60009,7 @@ suite("composer-under-question", async ({ browser, origin, ok }) => {
     await page.waitForTimeout(100);
     const flushed = await read();
     ok(
-      "after 「대신 지시하기」 the box says its own sentence — words wait their turn — and Enter before the hook queues them, not refused with 「먼저 위 질문에 답하세요」, the keyboard left in the box (t-81786 r2 P2-1)",
+      "after 「거부 후 지시」 the box says its own sentence — words wait their turn — and Enter before the hook queues them, not refused with 「먼저 위 질문에 답하세요」, the keyboard left in the box (t-81786 r2 P2-1)",
       instead.card && instead.onBox && instead.says === words.plain &&
         JSON.stringify(queued.sent) === JSON.stringify([["answer_approval", false]]) &&
         JSON.stringify(queued.queue) === JSON.stringify(["dist는 두고 lint만 돌려"]) && queued.value === "" &&
@@ -60206,7 +60203,7 @@ suite("question-passed", async ({ browser, origin, ok }) => {
     const words = await page.evaluate(() => ({
       gone: t("board.ask.changed", "이 질문은 이미 지나갔습니다 — 답은 보내지 않았어요"),
       working: t("board.ask.passedWorking", "이 질문은 이미 지나갔습니다 — 판은 이어서 일하는 중"),
-      plain: t("composer.placeholder", "다음 지시를 쓰세요. 일하는 중이면 대기열에 들어갑니다"),
+      plain: t("composer.placeholder", "메시지를 입력하세요"),
     }));
 
     /* ① The hook moves past the question: to work, and to another question. */
@@ -60412,7 +60409,7 @@ suite("question-passed-wire", async ({ browser, origin, ok }) => {
     ok(
       "the words a question the wire took back gives to the box turn its button into 「대기열에 추가」 while the wire works, not the stop that would end the turn (t-84182 P2)",
       asked.send.stop && passed.value !== "" &&
-        !passed.send.stop && passed.send.name === words.queue && passed.send.mark === "#i-arrow-up",
+        !passed.send.stop && passed.send.name === words.queue && passed.send.mark === "#i-clock",
       JSON.stringify({ asked: asked.send, passed: passed.send, value: passed.value, words }),
     );
 
@@ -60727,7 +60724,7 @@ suite("wire-session", async ({ browser, origin, ok }) => {
       seen.wantHead = agentName("codex");
       seen.composer = Boolean(face?.querySelector(".worker-composer"));
       seen.placeholder = face?.querySelector(".worker-composer-box")?.placeholder ?? "";
-      seen.wantPlaceholder = t("composer.placeholder", "다음 지시를 쓰세요. 일하는 중이면 대기열에 들어갑니다");
+      seen.wantPlaceholder = t("composer.placeholder", "메시지를 입력하세요");
       seen.noDoor = !face?.querySelector(".worker-composer-door");
       seen.chipModel = face?.querySelector(".worker-composer-model-words")?.textContent ?? "";
       seen.idleWords = face?.querySelector(".worker-state")?.textContent ?? "";
@@ -61013,7 +61010,7 @@ suite("composer-queue", async ({ browser, origin, ok }) => {
       // 쉬는 동안 상자는 한 문장 — 일하는 중이면 대기열에 든다고 — 을 말하고(t-22100),
       // 실행 중에 끼워 넣기·바로 보내기를 고를 수 있으면 보낼 시점을 고를 수 있다고 말한다(t-95969 G3).
       seen.workingPlaceholder = box?.placeholder;
-      seen.wantWorkingPlaceholder = t("composer.placeholderRunning", "다음 지시를 입력하세요. 실행 중에는 보낼 시점을 고를 수 있습니다.");
+      seen.wantWorkingPlaceholder = t("composer.placeholderRunning", "작업 중 · 보낼 시점 선택 가능");
       const before = calls.length;
       type(box, "첫째");
       await settle();
@@ -61057,7 +61054,7 @@ suite("composer-queue", async ({ browser, origin, ok }) => {
       seen.straightOut = JSON.stringify(calls.slice(straight));
       seen.wantStraightOut = JSON.stringify([["paste", term, "지금"], ["key", term, "Enter"]]);
       seen.idlePlaceholder = box?.placeholder;
-      seen.wantIdlePlaceholder = t("composer.placeholder", "다음 지시를 쓰세요. 일하는 중이면 대기열에 들어갑니다");
+      seen.wantIdlePlaceholder = t("composer.placeholder", "메시지를 입력하세요");
       // 훅만으로 입력줄이 옷을 갈아입는다 — 제출 없이도 중지↔보내기, 자리말도
       // 제 것으로. 상태가 움직인 뒤에 그려야 옛 낱말을 입지 않는다.
       const send = () => composer?.querySelector(".worker-composer-send");
@@ -61915,18 +61912,9 @@ suite("plan-card", async ({ browser, origin, ok }) => {
       seen.planSteps = well?.querySelectorAll("li").length ?? 0;
       seen.planChip = Boolean(well?.querySelector("code"));
       seen.planScrolls = well ? getComputedStyle(well).overflowY === "auto" && getComputedStyle(well).maxHeight !== "none" : false;
-      // The plan wears the conversation's prose measures, not the card's
-      // small print — every length a token.
-      const probe = (name, property) => {
-        const span = document.createElement("span");
-        span.style[property] = `var(${name})`;
-        document.body.appendChild(span);
-        const value = getComputedStyle(span)[property];
-        span.remove();
-        return value;
-      };
+      // The plan reads at the size for this pane, including the user's override.
       seen.planProse = well
-        ? getComputedStyle(well).fontSize === probe("--chat-prose-size", "fontSize") &&
+        ? parseFloat(getComputedStyle(well).fontSize) === window.__READING_SIZE__(face.getBoundingClientRect().width) &&
           getComputedStyle(well).whiteSpace === "normal"
         : false;
       // No summary line beside it — the plan IS what this asks about.

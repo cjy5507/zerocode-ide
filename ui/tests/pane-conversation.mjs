@@ -142,8 +142,7 @@ export async function testPaneConversation(browser, origin, ok) {
       const live = () => flat(list.querySelector('.is-streaming[data-role="assistant"]')?.textContent ?? "");
       seen.answerByNextFrame = live() === "원인은 폴백이 끈적한 것입니다.";
       seen.doneStays = rows().join(",") === "thinking,assistant";
-      seen.tailBeforeStatus = list.lastElementChild?.classList.contains("helper-status") === true &&
-        list.querySelector(":scope > .is-streaming")?.nextElementSibling !== null;
+      seen.tailBeforeStatus = !!list.querySelector(':scope > .is-streaming[data-role="assistant"] + .helper-status + .chat-foot-space:last-child');
       // The transcript brings the turns: the streaming rows go, the turn rows
       // stand, the words once.
       window.__LOG__ = { next: 3, turns: [{ role: "thinking", text: "먼저 파일을 읽고 고친다." }, { role: "assistant", text: "원인은 폴백이 끈적한 것입니다." }] };
@@ -362,7 +361,7 @@ export async function testPaneConversation(browser, origin, ok) {
         // The composer is the dock's last child: the state line stands joined over it (t-81525 C1).
         composerInDock: dock?.lastElementChild?.classList.contains("worker-composer") === true,
         roomUnder: list && dock
-          ? parseFloat(getComputedStyle(list).paddingBottom) >= dock.offsetHeight + parseFloat(read("--chat-list-pad-bottom"))
+          ? list.querySelector(".chat-foot-space").offsetHeight >= dock.offsetHeight + parseFloat(read("--chat-list-pad-bottom"))
           : false,
         // The fade is the dock's own: the floor's colour rising over its top edge (2026-12-06).
         fades: (() => {
@@ -370,10 +369,10 @@ export async function testPaneConversation(browser, origin, ok) {
           return fade !== null && fade.content !== "none" &&
             fade.backgroundImage.startsWith("linear-gradient(") && parseFloat(fade.top) < 0;
         })(),
-        statusLast: list?.lastElementChild?.classList.contains("helper-status") === true,
+        statusLast: !!list?.querySelector(":scope > .helper-status + .chat-foot-space:last-child"),
       };
     });
-    ok("the composer floats in the extension's dock — absolute at the foot, inset by the dock's margin on three sides, no wider than its measure, the list keeping room under its words for it and fading under it, the status row the list's last child",
+    ok("the composer floats in the extension's dock — absolute at the foot, inset by the dock's margin on three sides, no wider than its measure, the list keeping room under its words for it and fading under it, only the dock spacer after the status row",
       dock.floats && dock.inset === dock.wantInset && dock.measure === dock.wantMeasure && dock.composerInDock &&
       dock.roomUnder && dock.fades && dock.statusLast,
       JSON.stringify(dock));

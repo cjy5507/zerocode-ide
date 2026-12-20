@@ -212,7 +212,7 @@ function readPage() {
         below: parseFloat(style.marginBottom),
       };
     }),
-    headAir: { above: space(5), below: space(2), section: space(6) },
+    headAir: { above: box(page).width <= 465 ? space(3) : space(4), below: space(2), compact: space(1), section: space(6) },
     // An inline code chip's size (draft C5), beside the terminal's.
     chip: (() => {
       const code = list.querySelector(".helper-turn.is-assistant .helper-said :not(pre) > code");
@@ -240,8 +240,7 @@ function readPage() {
       };
     })(),
     say,
-    sayWhole: t("composer.placeholder", "다음 지시를 쓰세요. 일하는 중이면 대기열에 들어갑니다"),
-    sayShort: t("composer.placeholderShort", "다음 지시를 쓰세요"),
+    sayWhole: t("composer.placeholder", "메시지를 입력하세요"),
     rowsInView: list.querySelectorAll(":scope > [data-turn]").length,
     listElements: list.getElementsByTagName("*").length,
     stepRows: list.querySelectorAll(".helper-turn:is(.is-tool, .is-thinking)").length,
@@ -317,21 +316,10 @@ export async function testConversationB(browser, origin, ok, { shots = process.e
     const dark = (width) => seen[`dark-${width}`];
     // The steps are the PAGE's width, not the window's: the window's side
     // columns take their share first.
-    const step = (one) => (one.pageWidth < 560 ? "narrow" : one.pageWidth >= 1000 ? "wide" : "middle");
-    // The prose is the terminal's size (2026-11-05, 「우리 화면에 맞게 글짜 크기」):
-    // the same pane reads alike in its two modes, a pixel smaller under 560 px.
-    // A wide page raises it with its column (2026-11-06, 「대화 화면이 실제 화면에
-    // 비해 글자가 작아 보이는데」): the column over `--chat-measure`, to the pixel.
-    ok("B: the reading steps with the page's own width — the terminal's size, a pixel smaller under 560 px but never under 12, raised on a wide page so its column holds the measure, the approved 1.65 line spacing (2026-11-08, decision 3), the column never wider than its measure",
-      B_WIDTHS.every((width) => {
-        const one = dark(width);
-        const want = step(one);
-        return one.columnWidth > 0 && one.columnWidth <= one.measure && one.termSize >= 12 &&
-          (want === "narrow" ? one.proseSize === Math.max(12, one.termSize - 1) : one.proseSize >= one.termSize) &&
-          one.proseSize === one.readingSize && one.proseLeading === 1.65;
-      }) && new Set(B_WIDTHS.map((width) => step(dark(width)))).size >= 2 &&
-        // The widest page reads larger than the terminal; the 1440 px window's does not.
-        dark(2560).proseSize > dark(2560).termSize && dark(1440).proseSize === dark(1440).termSize,
+    ok("B: the page reads at 14, 15 and 16px floors with 1.65 leading, preserving larger terminal settings",
+      all.every((one) => one.columnWidth > 0 && one.columnWidth <= one.measure && one.termSize >= 12 &&
+        one.proseSize >= one.termSize && one.proseSize === one.readingSize && one.proseLeading === 1.65) &&
+        dark(390).proseSize === 14 && dark(2560).proseSize === 16,
       JSON.stringify(B_WIDTHS.map((width) => [width, dark(width).pageWidth, dark(width).proseSize, dark(width).readingSize, dark(width).termSize, dark(width).proseLeading, dark(width).columnWidth])));
     ok("B: a wide page widens its column to the step its width reached — 880, 960, 1040, then at most 1120 px — and the composer follows; under 1000 px the column stays at 760 px (t-81786 P3-16). The fade is the dock's own: a step over its top edge, past its sides by its inset and down to the page's foot, and the page draws none (2026-12-06)",
       all.every((one) => one.measure > 0 && one.dockMax === one.measure &&
@@ -339,9 +327,8 @@ export async function testConversationB(browser, origin, ok, { shots = process.e
         (one.pageWidth >= 1000 ? Math.abs(one.columnWidth - one.measure) <= 1 : one.columnWidth <= one.baseMeasure)) &&
         new Set(B_WIDTHS.map((width) => dark(width).measure)).size >= 3,
       JSON.stringify(B_WIDTHS.map((width) => [width, dark(width).pageWidth, dark(width).measure, dark(width).columnWidth, dark(width).dockMax, dark(width).fade])));
-    ok("B: the empty box's sentence stays on its one line at every width — the whole of it where it fits, its first half on a box too narrow for it, cut short rather than folded under the box",
-      all.every((one) => one.say?.fits && one.say.oneLine) &&
-        all.some((one) => one.say.words === one.sayShort) && dark(1440).say.words === dark(1440).sayWhole,
+    ok("B: one short composer hint fits every width without clipping or switching phrases",
+      all.every((one) => one.say?.fits && one.say.oneLine && one.say.words === one.sayWhole),
       JSON.stringify(Object.fromEntries(Object.entries(seen).map(([key, one]) => [key, one.say]))));
     ok("B: the person's last words flow with the rows — no row sticks to the list's top, none paints a ground over the rows or hangs a fade under them (t-81786 P3-17, the person's call of 10-29)",
       all.every((one) => one.sticky === 0 && one.personFlows && !["sticky", "fixed"].includes(one.personFlows.position) &&
@@ -351,11 +338,11 @@ export async function testConversationB(browser, origin, ok, { shots = process.e
       all.every((one) => one.smoothing.length === 3 && one.smoothing.every((value) => value === "antialiased")),
       JSON.stringify(Object.fromEntries(Object.entries(seen).map(([key, one]) => [key, one.smoothing]))));
     ok("B: a heading in an answer steps by size — 6, 4 and 2 px over the prose for h1, h2 and h3 — at the weight of the window's headings, a wider air over a section's two top levels and a step under each (2026-12-06, window artifact p-a51d4eba58110837; it stepped by weight alone in one size, draft C3, t-82195)",
-      dark(1440).proseSize === dark(1440).termSize &&
+      dark(1440).proseSize === dark(1440).readingSize &&
         all.every((one) => ["h1", "h2", "h3"].every((level) => one.heads.some((head) => head.level === level)) &&
           one.heads.every((head) => head.size === one.proseSize + ({ h1: 6, h2: 4, h3: 2 }[head.level] ?? 0) &&
             head.weight === "600" &&
-            [["h1", "h2"].includes(head.level) ? one.headAir.section : one.headAir.above, 0].includes(head.above) && head.below === one.headAir.below)),
+            [["h1", "h2"].includes(head.level) ? one.headAir.section : one.headAir.above, 0].includes(head.above) && head.below === (one.pageWidth <= 465 && head.level === "h3" && head.above ? one.headAir.compact : one.headAir.below))),
       JSON.stringify(Object.fromEntries(["dark-390", "dark-1440", "light-2000"].map((key) => [key, [seen[key].proseSize, seen[key].heads, seen[key].headAir]]))));
     ok("B: a rule in an answer is one solid line in the page's divider ink with a section's air above and under it — not the browser's two-tone inset box (draft C4, t-82195)",
       all.every((one) => one.rule !== null && one.rule.top[0] === "solid" && one.rule.top[1] === one.rule.width &&
@@ -429,6 +416,7 @@ function readPillTails() {
       const rows = [...tail.children].filter((row) => getComputedStyle(row).display !== "none");
       return {
         last: pill === last,
+        size: parseFloat(getComputedStyle(list.querySelector(".helper-said")).fontSize),
         shown: getComputedStyle(tail).display !== "none",
         hidden: tail.getAttribute("aria-hidden"),
         elements: tail.getElementsByTagName("*").length + 1,
@@ -485,8 +473,8 @@ export async function testConversationBTail(browser, origin, ok) {
         tail.rows[0].when === working.words.took && tail.rows[1].when === working.words.took && tail.rows[2].when === working.words.live &&
         new Set(tail.rows.map((row) => row.mark)).size === 2,
       JSON.stringify(working));
-    ok("C6: a step in the tail reads in the terminal's mono at 13 px, and the tail is for the eye — the pill's own steps are what a screen reader opens",
-      tail !== null && tail.rows.every((row) => row.mono && row.size === 13) && tail.hidden === "true",
+    ok("C6: a step in the tail reads in the terminal's mono one step under the reading text, and the tail is for the eye — the pill's own steps are what a screen reader opens",
+      tail !== null && tail.rows.every((row) => row.mono && row.size === tail.size - 1) && tail.hidden === "true",
       JSON.stringify(tail));
     ok("C6: the tail builds 13 elements at most — itself and three rows of four — and only the last pill wears one",
       tail !== null && tail.elements <= 13 && working.tails.slice(0, -1).every((one) => one === null),

@@ -162,7 +162,7 @@ async function redesignHead(browser, origin, ok) {
       seen.total === seen.want.total && seen.parts === 2 && seen.kinds.startsWith(seen.want.kinds) && seen.failed === seen.want.failed,
       JSON.stringify({ total: seen.total, kinds: seen.kinds, failed: seen.failed }),
     );
-    ok("R1: the head stands on one hairline", seen.hairline === "1px", JSON.stringify({ hairline: seen.hairline }));
+    ok("R1: the header shares the conversation surface without a separator", seen.hairline === "0px", JSON.stringify({ hairline: seen.hairline }));
     ok("R1: the head raised no page errors", faults.length === 0, faults.join("\n"));
   } finally {
     await page.close();
@@ -796,8 +796,8 @@ async function redesignStack(browser, origin, ok) {
       syncWorkerComposers(activeHelperPage().worker);
       await settle();
       seen.restingPlaceholder = box?.getAttribute("placeholder");
-      seen.wantPlaceholder = t("composer.placeholder", "다음 지시를 쓰세요. 일하는 중이면 대기열에 들어갑니다");
-      seen.wantWorkingPlaceholder = t("composer.placeholderRunning", "다음 지시를 입력하세요. 실행 중에는 보낼 시점을 고를 수 있습니다.");
+      seen.wantPlaceholder = t("composer.placeholder", "메시지를 입력하세요");
+      seen.wantWorkingPlaceholder = t("composer.placeholderRunning", "작업 중 · 보낼 시점 선택 가능");
       return seen;
     });
     ok(
@@ -812,7 +812,7 @@ async function redesignStack(browser, origin, ok) {
       JSON.stringify(seen),
     );
     ok(
-      "R10: resting, the composer says 「다음 지시를 쓰세요. 일하는 중이면 대기열에 들어갑니다」; working with a choice of when to send, it says that choice is the person's (t-95969 G3)",
+      "R10: resting, the composer says 「메시지를 입력하세요」; working with a choice of when to send, it says that choice is the person's (t-95969 G3)",
       seen.placeholder === seen.wantWorkingPlaceholder && seen.restingPlaceholder === seen.wantPlaceholder,
       JSON.stringify({ working: seen.placeholder, resting: seen.restingPlaceholder, want: seen.wantPlaceholder, wantWorking: seen.wantWorkingPlaceholder }),
     );

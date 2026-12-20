@@ -566,10 +566,48 @@ kbd {
     calc(var(--chat-turn-rail-w) + var(--helper-gutter, var(--chat-list-pad-x))) 0
     var(--helper-gutter, var(--chat-list-pad-x));
   padding: var(--space-1) var(--space-3);
-  border-radius: var(--radius-pill);
+  border-radius: var(--radius-md);
   background: var(--chat-tool-bg);
   color: var(--ink-mist);
   font-size: var(--text-xs);
+  overflow-wrap: break-word;
+  max-height: 30%;
+  overflow-y: auto;
+}
+
+.pane-chat-notice:has(.pane-chat-notice-actions) {
+  padding: var(--space-3);
+  font: var(--type-copy-13);
+}
+
+.pane-chat-notice-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin-top: var(--space-2);
+}
+
+.pane-chat-notice[data-says="worker.noPaneTranscript"]:only-of-type {
+  margin-top: min(12cqh, var(--space-6) * 3);
+  background: transparent;
+  font-size: var(--text-md);
+  text-align: center;
+}
+
+.pane-chat-notice[data-says="worker.noPaneTranscript"]:only-of-type .pane-chat-notice-actions {
+  justify-content: center;
+}
+
+.pane-chat-notice-actions > button {
+  min-height: var(--control-height-sm);
+  background: var(--chat-ground);
+  color: var(--ink-chalk);
+  font: var(--type-label-12);
+}
+
+.pane-chat-notice:is([data-says="worker.wireRefused"], [data-says="worker.handOverExitTyped"]) {
+  border-inline-start: var(--ring-width) solid var(--signal-wait);
+  color: var(--ink-chalk);
 }
 
 /* The way to the pane a wire's conversation went on in (152): the notice's own
@@ -17232,10 +17270,7 @@ body.mod-held .term-link,
   color: var(--ink-chalk);
 }
 
-/* 헬퍼의 대화 페이지는 판 전체를 기둥으로 쓴다: 머리·문맥 줄·입력줄이
- * 고정이고, 전사만 스크롤한다(Codex Desktop의 자세). 여백은 각 단이 자기
- * 것을 갖는다 — 판이 통째로 굴러가는 명령 실행의 페이지와 다른 점은
- * 이것뿐이다. */
+/* The transcript scrolls between a fixed header and the composer. */
 .worker-view.is-chat-page {
   position: relative;
   display: flex;
@@ -17247,12 +17282,7 @@ body.mod-held .term-link,
   /* The page's face is the platform's, as the panel wears VS Code's
    * (`--vscode-chat-font-family`); every rule below reads `--font-ui`. */
   --font-ui: var(--chat-font-ui);
-  /* Its smoothing is the chat apps' (2026-11-08, the person's decision 3 on the
-   * T3 Code chat view): antialiased, as T3 Code and the Claude app draw their
-   * answers. It replaces t-82195 C1's `auto` — that matched the terminal's
-   * stems (0.99 coverage against 0.76, tools/terminal-fidelity 09-17), and on
-   * a dark page it read bold beside every chat panel compared. The terminal
-   * itself keeps `auto` (`.term`). */
+  /* Keep transcript smoothing independent of the terminal. */
   -webkit-font-smoothing: antialiased;
 }
 
@@ -17323,12 +17353,31 @@ body.mod-held .term-link,
   min-width: 0;
 }
 
-/* The extension's list runs the panel's whole width with 20px at the sides
- * (`messagesContainer`); only the dock has a measure (`--chat-dock-max`).
- * The head and the context line share the list's gutter so the four stand
- * on one axis. */
+/* Header and transcript share an inset. The composer follows the reading column. */
 .worker-view.is-chat-page {
   --helper-gutter: var(--chat-list-pad-x);
+}
+
+.worker-view.is-chat-page:not(.is-helper-page) {
+  container-type: size;
+  --chat-ground: var(--chat-page-ground);
+  --chat-list-pad-bottom: var(--space-6);
+  --chat-divider: var(--chat-page-rule);
+  --chat-sheet-bg: var(--chat-page-sheet);
+  --chat-sheet-edge: var(--chat-page-rule);
+  --chat-person-pad-top: var(--space-2);
+  --chat-send-size: var(--chat-page-send);
+  --chat-radius-composer: var(--chat-page-radius);
+  --chat-result-hover: color-mix(in srgb, var(--ink-mist) 8%, var(--chat-ground));
+}
+
+.worker-view.is-short-chat:not(.is-helper-page) {
+  --chat-turn-rail-w: 0px;
+}
+
+.is-short-chat:not(.is-helper-page) .chat-rail {
+  visibility: hidden;
+  border: 0;
 }
 
 /* The one thing that changes per agent: the accent. The four CLIs the
@@ -17353,30 +17402,23 @@ body.mod-held .term-link,
   padding: var(--space-3) var(--helper-gutter) 0;
 }
 
-/* The head of a conversation's page (t-22100, the approved conversation): one
- * row on one hairline — the agent's mark and name, its model as a chip, a chip
- * that says what the conversation is doing, and on the right what it did. */
+/* Session facts live behind the title. Only the title may yield space
+ * before the controls wrap onto their own line. */
 .is-chat-page .worker-head.chat-head {
-  flex-wrap: nowrap;
+  position: relative;
+  z-index: 2;
+  display: flex;
   align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
   padding: var(--space-2) var(--helper-gutter);
-  border-bottom: var(--rule-width) solid var(--chat-divider);
-}
-
-/* One row however long the name: the name gives way first, then the tally. */
-.chat-head > .worker-name {
-  flex: 0 1 auto;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .chat-head > .worker-meta {
-  flex: 1 1 auto;
-  flex-wrap: nowrap;
+  flex: 0 1 auto;
   align-items: center;
-  margin-left: 0;
+  gap: var(--space-1);
+  margin-left: auto;
 }
 
 .chat-model,
@@ -17603,13 +17645,8 @@ details.worker-command {
   height: var(--space-3);
 }
 
-/* 헬퍼의 대화 — 읽기 중심의 평평한 전사.
- *
- * 카드 더미가 아니라 글의 흐름이다: 에이전트의 말이 주 콘텐츠로 창의
- * 글꼴에 맨몸으로 서고, 사람의 말은 왼쪽 표시선 하나로 조용히 물러나며,
- * 도구 호출은 아이콘·동사·대상 한 줄로 요약된다. 기계의 글자(대상 발췌와
- * 펼친 전문)만 모노를 입는다. 긴 덤프와 브리핑은 접힌다(`foldCardNode`) —
- * 대화가 먼저고, 덤프는 펼치는 사람의 것이다. */
+/* Only the transcript scrolls. Assistant text flows in the reading column, user messages align
+ * right. */
 .helper-turns {
   flex: 1 1 0;
   min-height: 0;
@@ -17619,9 +17656,7 @@ details.worker-command {
    * and the rows off the rail carry their own margins. */
   gap: 0;
   margin: 0;
-  /* Room under the last row for the dock floating over it, beside the
-   * extension's own 40px (`--chat-dock-h` is the dock's watched height). */
-  padding: 0 var(--helper-gutter, var(--chat-list-pad-x)) calc(var(--chat-list-pad-bottom) + var(--chat-dock-h) + var(--chat-pin-room));
+  padding: 0 var(--helper-gutter, var(--chat-list-pad-x));
   overflow-y: auto;
   /* 앵커 보정은 스크립트가 한 벌로 한다(`syncHelperTurns`) — 브라우저의
    * 자동 앵커가 겹치면 한쪽이 거짓말이 된다. */
@@ -17634,6 +17669,18 @@ details.worker-command {
   content: "";
   flex: none;
   height: var(--chat-list-pad-top);
+}
+
+/* A flex scroller in WebKit can lose bottom padding while the last row
+ * fits the viewport but extends under the dock. A real final item always
+ * counts, including after the composer changes height in a split. */
+.is-helper-page .helper-turns {
+  padding-bottom: var(--chat-list-pad-bottom);
+}
+
+.chat-foot-space {
+  flex: none;
+  height: calc(var(--chat-list-pad-bottom) + var(--chat-dock-h) + var(--chat-pin-room, 0px));
 }
 
 /* The way up (`chatEarlierDoorNode`, t-82901): the list's head, centred on
@@ -17710,12 +17757,7 @@ details.worker-command {
   overflow-wrap: break-word;
 }
 
-/* 사람의 말: 본문은 쓰인 줄바꿈을 지킨다. The row flows with the turns —
- * the person's call of 10-29 (t-81786 P3-17): their newest words stuck at
- * the list's top covered the answer under them — padded above and below as
- * the extension's header row is (`stickyHeader`, 2.1.278); the box with the
- * words is its child (`.helper-said`), and a clipped box's door stands in
- * the row's corner (`.helper-expand`). */
+/* User messages scroll with their turn. The row anchors the expand button. */
 .helper-turn.is-user {
   position: relative;
   display: block;
@@ -17726,12 +17768,10 @@ details.worker-command {
 
 .helper-turn.is-user:first-child {
   margin-top: 0;
+  padding-top: 0;
 }
 
-/* 사람의 말 아래 한 줄(2026-11-08, T3 Code 대비): 보낸 시각, 복사, 그리고 목록에
- * 하나뿐인 「여기서 고쳐 보내기」(시안 C10). T3 Code처럼 줄의 자리는 늘 흐름 안에
- * 있고 글만 손이 닿을 때 서므로, 서고 사라져도, 문이 다른 말로 옮겨 가도 줄을 밀지
- * 않는다 — 오른쪽 말풍선 밑, 말풍선의 오른쪽 끝에 맞춘다. */
+/* Reserve the copy, timestamp and edit controls without moving the next reply on hover. */
 .helper-person-foot {
   display: flex;
   justify-content: flex-end;
@@ -18088,6 +18128,7 @@ details.worker-command {
  * steps ride the prose's size, so a wide page's larger words and a size the
  * person picked carry them. A section's two top levels take a wider air. */
 .is-chat-page .helper-said .md-head {
+  margin-top: var(--space-4);
   font-size: var(--chat-prose-size);
   font-weight: 600;
   line-height: 1.3;
@@ -18164,7 +18205,7 @@ details.worker-command {
 .is-chat-page .helper-said .helper-code {
   position: relative;
   margin: var(--space-2) 0;
-  border-radius: var(--chat-panel-radius);
+  border-radius: var(--radius-xl);
   background: var(--chat-code-bg);
   /* `clip`, not `hidden`: the corners are cut, and in an answer the bar can
    * still stay at the list's top while a long block passes under it. */
@@ -18221,7 +18262,7 @@ details.worker-command {
 
 .is-chat-page .helper-said .helper-code > pre {
   margin: 0;
-  padding: var(--space-2) var(--space-3) var(--space-3);
+  padding: var(--space-2) var(--space-4) var(--space-3);
   border-radius: 0;
   background: none;
 }
@@ -18235,8 +18276,8 @@ details.worker-command {
   align-items: center;
   justify-content: space-between;
   gap: var(--space-2);
-  min-height: var(--control-height-sm);
-  padding: 0 var(--space-2) 0 var(--space-3);
+  min-height: var(--control-height-md);
+  padding: 0 var(--space-2) 0 var(--space-4);
   border-bottom: var(--rule-width) solid var(--edge-rule);
   font: var(--type-label-12-mono);
   color: var(--ink-figure);
@@ -18573,20 +18614,13 @@ pre.md-block > .chat-code-deleted { color: var(--syntax-deleted); }
   background: var(--signal-you-ground);
 }
 
-/* The head's two word doors (2026-11-10): 「찾기」 stands quiet beside 「보기」,
- * and 「변경 N +a −d」 keeps the one edge — it is the head's way to what the
- * newest answer changed. */
-.chat-head .chat-head-find {
-  border-color: transparent;
+.chat-head :is(.chat-head-find, .chat-head-review) {
+  width: var(--control-height-md);
+  height: var(--control-height-md);
+  padding: 0;
+  border: 0;
 }
 
-.chat-head .chat-head-review {
-  color: var(--ink-chalk);
-}
-
-/* An answer's action marks (2026-11-10, window artifact p-1c1bbf75726ff227):
- * the copy, the turn's way back and its fork — quiet marks at the window's
- * small control, each named by its tooltip and its label (`labelButton`). */
 .chat-answer-icon {
   display: inline-flex;
   flex: none;
@@ -18613,6 +18647,17 @@ pre.md-block > .chat-code-deleted { color: var(--syntax-deleted); }
   cursor: default;
 }
 
+.is-latest > .helper-actions .chat-answer-icon[data-conversation-control] {
+  width: auto;
+  padding-inline: var(--space-2);
+  gap: var(--space-1);
+  font: var(--type-label-12);
+}
+
+.is-latest > .helper-actions .chat-answer-icon[data-conversation-control]::after {
+  content: attr(data-name);
+}
+
 .chat-answer-icon .icon,
 .chat-answer-action .icon {
   flex: none;
@@ -18626,12 +18671,7 @@ pre.md-block > .chat-code-deleted { color: var(--syntax-deleted); }
   margin-left: var(--space-1);
 }
 
-/* What a turn changed, under its answer (2026-11-10): a card on the reading
- * column — a head that counts, a line a file, the turn's test line. It takes
- * the place of the review panel that stood on the pane's two edges over the
- * composer (1,871px under a 1,120px column on a 2560pt window). `clip`, not
- * `hidden`: the corners are cut, and a file's line can still stick to the
- * list's top while its rows pass under it. */
+/* File changes and test results sit on the answer column. */
 .chat-result {
   margin: var(--space-4) 0 0;
   border: var(--rule-width) solid var(--chat-divider);
@@ -18642,8 +18682,56 @@ pre.md-block > .chat-code-deleted { color: var(--syntax-deleted); }
   line-height: var(--chat-out-leading);
 }
 
+/* A single file needs no second count. Its path is the inline review,
+ * while the existing review control can still open the side panel. */
+.chat-result.is-single {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 0 var(--space-1);
+  padding-top: var(--space-1);
+  border-width: var(--rule-width) 0 0;
+  border-radius: 0;
+}
+
+.chat-result.is-single > .chat-result-head {
+  grid-area: 1 / 2;
+  min-height: var(--control-height-md);
+  gap: var(--space-1);
+  padding: 0;
+  background: var(--chat-ground);
+}
+
+.chat-result.is-single .chat-result-item {
+  display: contents;
+}
+
+.chat-result.is-single .chat-result-file {
+  grid-area: 1 / 1;
+  gap: var(--space-2);
+  min-height: var(--control-height-md);
+  padding: 0;
+}
+
+.chat-result.is-single .chat-result-path {
+  flex: 0 1 auto;
+}
+
+.chat-result.is-single :is(.chat-result-tests, .chat-result-diff) {
+  grid-column: 1 / -1;
+}
+
+.chat-result.is-single .chat-result-tests {
+  border-top: 0;
+  padding: var(--space-1) 0;
+}
+
+.chat-result.is-single .chat-review-undo {
+  padding: 0 var(--space-1);
+}
+
 .chat-result-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--space-2);
   min-height: var(--chat-result-line-h);
@@ -18827,7 +18915,6 @@ pre.md-block > .chat-code-deleted { color: var(--syntax-deleted); }
   max-height: min(var(--chat-result-diff-max), 60dvh);
   border: 0;
   border-radius: 0;
-  background: none;
 }
 
 /* An answer's changes beside the conversation (2026-11-12, window artifact
@@ -18957,7 +19044,7 @@ pre.md-block > .chat-code-deleted { color: var(--syntax-deleted); }
   width: fit-content;
   max-width: var(--chat-said-max);
   margin-left: auto;
-  padding: var(--space-2) var(--space-3);
+  padding: var(--space-2) var(--space-4);
   border: 0;
   border-radius: var(--chat-bubble-radius);
   background: var(--chat-bubble);
@@ -19267,7 +19354,7 @@ pre.md-block > .chat-code-deleted { color: var(--syntax-deleted); }
   padding: var(--space-1) 0;
   border: var(--rule-width) solid var(--edge-rule);
   border-radius: var(--radius-sm);
-  background: var(--chat-bubble);
+  background: var(--surface-raised);
 }
 
 /* A diff taller than the extension's 200px box stops there, its foot fading
@@ -19286,7 +19373,7 @@ pre.md-block > .chat-code-deleted { color: var(--syntax-deleted); }
   bottom: 0;
   left: 0;
   height: var(--chat-diff-clip-fade);
-  background: linear-gradient(to bottom, transparent, var(--chat-bubble));
+  background: linear-gradient(to bottom, transparent, var(--surface-raised));
   pointer-events: none;
 }
 
@@ -19501,7 +19588,18 @@ pre.md-block > .chat-code-deleted { color: var(--syntax-deleted); }
 
 .helper-status-key {
   margin-left: auto;
-  font-size: var(--text-2xs);
+  padding: var(--space-1) var(--space-2);
+  border: var(--rule-width) solid var(--chat-divider);
+  border-radius: var(--radius-md);
+  background: none;
+  color: var(--ink-mist);
+  font: var(--type-label-12);
+  cursor: pointer;
+  transition: background var(--motion-fast) var(--ease-standard);
+}
+
+.helper-status-key:hover:enabled {
+  background: var(--row-hover);
 }
 
 .helper-status-lead {
@@ -20236,10 +20334,6 @@ details[open] > .helper-step-line::after {
   white-space: nowrap;
 }
 
-.helper-group-live[hidden] {
-  display: none;
-}
-
 .helper-group-body {
   /* Painted all the time: its edges are the column's, as a code block's are. */
   margin: var(--space-1) 0 var(--space-2);
@@ -20286,6 +20380,14 @@ details[open] > .helper-step-line::after {
   padding: 0 var(--space-3);
   border-radius: 0;
   background: var(--chat-tool-bg);
+}
+
+.helper-group.is-working:has(.helper-group-tail-row.is-live:not([hidden])) > .helper-group-cap[aria-expanded="false"] .helper-group-live {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  clip-path: inset(50%);
+  overflow: hidden;
 }
 
 .helper-group.is-working > .helper-group-tail {
@@ -20370,10 +20472,9 @@ details[open] > .helper-step-line::after {
   background: var(--row-hover);
 }
 
-.chat-view > .icon {
-  flex: none;
-  width: var(--icon-size);
-  height: var(--icon-size);
+.chat-view.is-default .chat-view-mode,
+.chat-view:not(.is-default) .chat-view-name {
+  display: none;
 }
 
 .chat-view-mode {
@@ -20493,12 +20594,8 @@ details[open] > .helper-cap::after {
   font-family: var(--font-ui);
 }
 
-/* 페이지 밑의 입력줄 — Codex 데스크톱의 그 상자(t-2973): 바닥보다 밝은 큰
- * 둥근 상자 하나에 위는 자라는 textarea, 아래는 도구 줄(왼쪽 문 알약,
- * 오른쪽 에이전트 알약과 원형 보내기). 상자의 좌우 안여백은 0이고 textarea와
- * 도구 줄이 제 안여백을 갖는다 — 그래야 textarea의 상자 왼쪽이 전사의 단과
- * 같은 축에 선다(폭 핀이 재는 것이 그것이다). 초점은 상자 전체의 테두리가
- * 말한다. 명령 실행의 페이지에서는 판이 굴러가므로 바닥에 붙는다. */
+/* New chats and conversations share the editor frame. Only simple conversation drafts fit
+ * their tools inline. */
 .newchat-composer,
 .worker-composer {
   position: sticky;
@@ -20564,25 +20661,6 @@ details[open] > .helper-cap::after {
 
 .chat-dock > .pane-chat-ask {
   margin-bottom: var(--space-2);
-}
-
-/* The dock's watched height (`chatDockNode`), on the two that read it — the
- * list's foot room above and the way back to the foot below. Not inherited:
- * it moves each time a draft wraps, and a value every row of a 400-turn page
- * inherits restyles every row, which made the key that wrapped a 50–85 ms
- * frame (t-22095). A third reader is written by the observer too. */
-@property --chat-dock-h {
-  syntax: "<length>";
-  inherits: false;
-  initial-value: 0px;
-}
-
-/* The room a pinned question keeps under the list's words (`standChatPinRoom`):
- * the list's own, and nothing when no question is pinned. */
-@property --chat-pin-room {
-  syntax: "<length>";
-  inherits: false;
-  initial-value: 0px;
 }
 
 /* The way back to the foot (t-6824, the person's ask — the extension has
@@ -20849,6 +20927,23 @@ details[open] > .helper-cap::after {
   background: var(--chat-sheet-bg);
 }
 
+/* Only the person can answer the permission request. */
+.pane-chat-ask:has(.board-approve) {
+  border-radius: var(--radius-xl);
+  border-color: var(--signal-you);
+  background: var(--signal-you-ground);
+}
+
+.pane-chat-ask .board-approve-title,
+.pane-chat-ask .board-approve-title svg {
+  color: var(--signal-you-ink);
+}
+
+.pane-chat-ask .board-approve-title svg {
+  fill: none;
+  stroke: currentColor;
+}
+
 .pane-chat-ask .board-approve,
 .pane-chat-ask .board-ask {
   padding: 0;
@@ -20931,10 +21026,7 @@ details[open] > .helper-cap::after {
   max-height: var(--chat-composer-max-h);
 }
 
-/* The sentence in the empty box stays on the box's one line (t-81525 r2): a
- * box too narrow says the sentence's first half (`fitComposerSay`), and a box
- * narrower still cuts that with an ellipsis rather than fold it under its
- * foot. */
+/* A placeholder never adds a second line. */
 .newchat-box::placeholder,
 .worker-composer-box::placeholder {
   white-space: nowrap;
@@ -20952,9 +21044,6 @@ details[open] > .helper-cap::after {
   box-shadow: none;
 }
 
-/* The extension's footer (`inputFooter`): the chips five px in and six apart.
- * Its hairline is drawn in no ink (2026-11-10): the box and its chips are one
- * sheet, and the rule's width still holds the row where it stood. */
 .worker-composer-tools {
   display: flex;
   flex-wrap: wrap;
@@ -22271,7 +22360,7 @@ button.helper-sib:hover {
  * 초점을 건넨 답(t-81525 r2)도 목록 안에서 잘리지 않게 안쪽으로 두른다. */
 .helper-turns:focus-visible,
 .worker-view .helper-turn.is-assistant:focus-visible,
-.worker-view :is(.chat-result-file, .chat-result-more):focus-visible {
+.worker-view :is(.chat-result-file, .chat-result-more, .helper-tool-diff-rows, .helper-status-key, .chat-heading):focus-visible {
   outline: 2px solid var(--ink-chalk);
   outline-offset: -2px;
 }
@@ -22333,12 +22422,7 @@ button.helper-sib:hover {
 
 /* 720px: 옆이 접힌 창에서도 전사가 제 폭을 갖는다 — 단의 좌우 여백만 한
  * 단 줄이고, 아무것도 지워지지 않는다. */
-/* The page measures its own width, not the window's (t-81525 ②): a split
- * pane reads the way a window of its width does. A wide page's answers take
- * more air between lines; under 720px the column's sides narrow, and under
- * 560px the prose steps down one size — 390px still holds a phrase a line.
- * The values are set on the page's children, which the rows inherit; they
- * move only when the page crosses a step. */
+/* Measure the pane itself so a split follows the same steps as a narrow window. */
 .worker-view.is-chat-page {
   container-type: inline-size;
 }
@@ -22352,20 +22436,22 @@ button.helper-sib:hover {
   --chat-dock-max: var(--reading-column);
 }
 
-/* The words grow with the column (2026-11-06, the person's 「대화 화면이 실제
- * 화면에 비해 글자가 작아 보이는데」): the steps below widen the column to
- * 1120px, drawn for 70 Korean characters a line at 16px, while the prose had
- * stayed the terminal's 14px — 80 a line. The prose is the column over
- * `--chat-measure`, to the pixel, and never under the terminal's size: 14px up
- * to a 960px column, 15px at 1040px, 16px at 1120px; a step and a thought stay
- * a pixel under it. 15px stands off the 11–16 type scale on purpose — the
- * measure sets it, not the ramp. A size the person picked (`--chat-prose-pin`)
- * stands instead, and a narrow page's step below still wins. An engine without
- * `round()` keeps the terminal's size. */
+.worker-view.is-helper-page > * {
+  --chat-page-type: var(--term-font-size);
+}
+
+/* Preserve explicit font sizes. Otherwise use the larger of the reading size, the terminal
+ * font and the column measure. */
 @supports (width: round(1px, 1px)) {
   .worker-view.is-chat-page > * {
-    --chat-prose-size: var(--chat-prose-pin, max(var(--term-font-size), round(var(--reading-column) / var(--chat-measure), 1px)));
+    --chat-prose-size: var(--chat-prose-pin, max(var(--chat-page-type), var(--term-font-size), round(var(--reading-column) / var(--chat-measure), 1px)));
     --chat-step-size: max(var(--text-xs), calc(var(--chat-prose-size) - 1px));
+  }
+}
+
+@container (min-width: 800px) {
+  .worker-view.is-chat-page:not(.is-helper-page) > * {
+    --chat-page-type: var(--text-lg);
   }
 }
 
@@ -22401,14 +22487,61 @@ button.helper-sib:hover {
   .worker-view.is-chat-page > * {
     --helper-gutter: var(--space-3);
   }
+
+  /* The person's copy/time row is in flow here. No second gap under it. */
+  .is-chat-page .helper-person-foot {
+    margin-top: 0;
+  }
+
+  .is-chat-page .helper-turn.is-user {
+    margin-bottom: 0;
+    padding-bottom: 0;
+  }
 }
 
-@container (max-width: 559px) {
+@container (max-width: 465px) {
   .worker-view.is-chat-page > * {
+    --chat-list-pad-top: var(--space-2);
     --chat-prose-size: var(--chat-read-size-narrow);
     --chat-step-size: var(--chat-step-size-narrow);
   }
 
+  .is-chat-page .helper-turn.is-user > .helper-said {
+    max-width: 90%;
+    padding-inline: var(--space-3);
+    line-height: 1.5;
+  }
+
+  .is-chat-page .helper-turn.is-assistant {
+    padding-top: var(--space-1);
+  }
+
+  .is-chat-page .helper-said .md-head:not(:first-child, h1, h2) {
+    margin-block: var(--space-3) var(--space-1);
+  }
+
+  .is-chat-page .helper-turn.is-assistant .md-para:not(:last-child) {
+    margin-bottom: var(--space-2);
+  }
+
+  .is-chat-page .helper-code-bar {
+    min-height: var(--control-height-sm);
+  }
+
+  .is-chat-page .helper-said .helper-code > pre {
+    padding: var(--space-1) var(--space-2) var(--space-2);
+  }
+
+  .is-chat-page .chat-result {
+    margin-top: var(--space-2);
+  }
+
+  .is-chat-page .helper-group-cap {
+    font-size: var(--text-xs);
+  }
+}
+
+@container (max-width: 559px) {
   /* A line of code longer than a narrow page folds inside its block (t-81525
    * r2): scrolled sideways inside the block, its end read as cut off — the
    * overlay scroll bar shows only once it scrolls. Only the code folds; the
@@ -65490,10 +65623,6 @@ body.sftp-active #ask-scrim { z-index: var(--sftp-confirm-layer); }
   display: none;
 }
 
-.chat-tally:not([hidden]) + .chat-head-pane {
-  margin-left: 0;
-}
-
 .chat-head-pane > .pane-head-line {
   gap: var(--space-2);
 }
@@ -65504,76 +65633,108 @@ body.sftp-active #ask-scrim { z-index: var(--sftp-confirm-layer); }
   display: none;
 }
 
-/* A narrow pane keeps the head on one line: the conversation's line gives way
- * first, the switch says itself by its glyphs (its words stay its name), then
- * the model's pill folds — the composer's chip still says it. */
-@container pane-chat (max-width: 560px) {
-  .chat-head-pane .view-toggle .segment-btn > :not(.view-toggle-glyph) {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    overflow: hidden;
-    clip-path: inset(50%);
-    white-space: nowrap;
+/* In a split, keep both destinations named and move the switch below
+ * the title. No one-pixel jump from a full review tally back to an icon. */
+.chat-head-pane .view-toggle {
+  height: auto;
+  margin: 0;
+  padding: var(--space-1);
+  gap: var(--space-1);
+  border: 0;
+  background: var(--chat-code-bg);
+  border-radius: var(--radius-xl);
+}
+
+.chat-head-pane .view-toggle .segment-btn {
+  flex: auto;
+  justify-content: center;
+  height: var(--control-height-sm);
+  padding: 0 var(--space-2);
+  border: 0;
+  border-radius: var(--radius-md);
+  font-size: var(--text-sm);
+  white-space: nowrap;
+}
+
+.chat-head-pane .view-toggle .segment-btn.is-active {
+  background: var(--chat-sheet-bg);
+  box-shadow: var(--shadow-border-small);
+}
+
+.chat-head-pane .view-toggle-glyph {
+  display: none;
+}
+
+@container pane-chat (max-width: 575px) {
+  .chat-head .chat-heading-branch {
+    display: none;
+  }
+
+  .is-chat-page .worker-head.chat-head {
+    padding-inline: var(--space-3);
+    gap: var(--space-1);
   }
 }
 
-/* At <= 520px keep the conversation title readable by folding non-essential
- * header badges/labels while keeping every control reachable by icon/aria. */
-@container pane-chat (max-width: 520px) {
+@container pane-chat (max-width: 465px) {
   .is-chat-page .worker-head.chat-head {
-    flex-wrap: nowrap;
-    gap: var(--space-1);
-    padding-inline: var(--space-3);
-  }
-
-  .chat-head .chat-heading {
-    flex: 1 1 auto;
-    min-width: 5.5rem;
-  }
-
-  .chat-head .chat-heading-branch,
-  .chat-head .chat-head-review {
-    display: none;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    gap: 0 var(--space-1);
+    padding-block: var(--space-1);
   }
 
   .chat-head > .worker-meta {
-    flex-wrap: nowrap;
-    flex: 0 0 auto;
+    display: contents;
   }
 
-  .chat-head .chat-view > :is(.chat-view-name, .chat-view-mode, .worker-composer-chevron),
-  .chat-head .chat-head-find > span {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    overflow: hidden;
-    clip-path: inset(50%);
-    white-space: nowrap;
+  .chat-head-pane {
+    grid-area: 2 / 1;
+    margin-left: 0;
+    justify-self: start;
   }
-}
 
-@container pane-chat (max-width: 400px) {
-  .chat-head > .worker-meta > .chat-model {
+  .chat-head .chat-view {
+    grid-area: 2 / 2 / auto / -1;
+    justify-self: end;
+  }
+
+  .chat-head-find {
+    grid-area: 1 / 3;
+  }
+
+  .chat-head-review {
+    grid-area: 1 / 2;
+  }
+
+  .chat-result.is-single .chat-result-file {
+    gap: var(--space-1);
+  }
+
+  /* One inline file already opens every change. There is no room for a
+   * second panel at this width, so its duplicate "Review" adds no action. */
+  .chat-result.is-single .chat-result-all {
     display: none;
   }
-}
 
-/* The narrowest lets the state's clock and the wide gutter go. */
-@container pane-chat (max-width: 280px) {
-  .is-chat-page .worker-head.chat-head {
-    padding-inline: var(--space-2);
+  .chat-result.is-single[data-review="waiting"] .chat-result-file > .icon {
+    color: var(--signal-you);
   }
 
-  .chat-head .chat-run > .worker-elapsed {
-    display: none;
+  .chat-result.is-single .chat-result-path {
+    white-space: normal;
+    overflow-wrap: anywhere;
   }
 
-  /* The state's chip gives way after the name; the mark and the switch stay. */
-  .chat-head .chat-run {
-    flex-shrink: 1;
-    min-width: 0;
-    overflow: hidden;
+  .chat-result.is-single .chat-result-head {
+    max-width: 40cqi;
+  }
+
+  .chat-result.is-single .chat-review-undo {
+    max-width: 100%;
+    height: auto;
+    min-height: var(--control-height-sm);
+    white-space: normal;
   }
 }
 
@@ -66708,110 +66869,255 @@ body.sftp-active #ask-scrim { z-index: var(--sftp-confirm-layer); }
   z-index: 1;
   min-height: var(--chat-action-icon);
 }
-.is-chat-page .worker-head.chat-head {
-  position: relative;
-  z-index: 2;
-  flex-wrap: wrap;
-  gap: var(--space-2);
-  padding: var(--space-2) var(--helper-gutter);
-}
-/* One line (2026-11-08, the T3 Code chat view): the conversation's name, then
- * its checkout's branch as a quiet chip — T3's 「project / thread」 line, where
- * the head had stood the agent's name over the branch on two. */
-.chat-heading {
-  display: flex;
+
+.chat-session-inspector {
   flex: 1 1 0;
-  align-items: center;
-  gap: var(--space-2);
   min-width: 0;
 }
+
+.chat-heading {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  width: fit-content;
+  max-width: 100%;
+  min-height: var(--control-height-md);
+  list-style: none;
+  cursor: pointer;
+  border-radius: var(--radius-md);
+  transition: background var(--motion-fast) var(--ease-standard);
+}
+
+.chat-heading:hover {
+  background: var(--row-hover);
+}
+
+.chat-heading::-webkit-details-marker {
+  display: none;
+}
+
 .chat-heading .worker-name {
-  flex: 0 1 auto;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: var(--text-sm);
-  font-weight: 500;
+  font-size: var(--chat-page-type);
+  font-weight: 600;
 }
+
 .chat-heading-branch {
   display: inline-flex;
   flex: 0 1 auto;
   align-items: center;
   gap: var(--space-1);
   min-width: 0;
-  height: var(--chat-pill-height);
-  padding: 0 var(--space-2);
-  border-radius: var(--radius-pill);
-  box-shadow: var(--shadow-border);
+  padding-inline: var(--space-2);
   color: var(--ink-mist);
   font-family: var(--font-mono);
-  font-size: var(--text-2xs);
+  font-size: var(--text-xs);
   white-space: nowrap;
 }
-.chat-heading-branch[hidden] {
-  display: none;
-}
-.chat-heading-branch > .icon {
+
+.chat-heading .icon {
+  flex: none;
   width: var(--icon-size-sm);
   height: var(--icon-size-sm);
+  color: var(--ink-mist);
 }
+
+.chat-heading > .icon {
+  transform: rotate(90deg);
+  transition: transform var(--motion-fast) var(--ease-standard);
+}
+
+.chat-session-inspector[open] .chat-heading > .icon {
+  transform: rotate(-90deg);
+}
+
 .chat-heading-branch-words {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.chat-head > .worker-meta {
-  flex: 0 1 auto;
-  flex-wrap: wrap;
-  gap: var(--space-1);
-  margin-left: auto;
-}
-.chat-session-inspector {
-  position: relative;
-}
-.chat-session-inspector > summary {
-  padding: var(--space-1) var(--space-2);
-  border-radius: var(--radius-md);
-  list-style: none;
-  cursor: pointer;
-  transition: background var(--motion-fast) var(--ease-standard);
-}
-.chat-session-inspector > summary:hover { background: var(--row-hover); }
-.chat-session-inspector > summary::-webkit-details-marker { display: none; }
+
 .chat-session-facts {
   position: absolute;
-  right: 0;
+  left: var(--helper-gutter);
   top: 100%;
   display: flex;
+  align-items: center;
   flex-wrap: wrap;
   gap: var(--space-2);
   width: max-content;
-  max-width: min(var(--reading-column), 80vw);
+  max-width: min(25rem, 100% - 2 * var(--helper-gutter));
+  max-height: min(50dvh, 65cqh);
+  overflow-y: auto;
   padding: var(--space-3);
   border: var(--rule-width) solid var(--chat-divider);
-  border-radius: var(--radius-md);
-  background: var(--surface-raised);
+  border-radius: var(--radius-xl);
+  background: var(--chat-sheet-bg);
   box-shadow: var(--shadow-soft);
 }
+
+.chat-session-facts .chat-model {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.chat-session-note {
+  margin: 0;
+  width: 100%;
+  color: var(--ink-figure);
+  font: var(--type-copy-13);
+}
+
 .helper-actions .explain-open {
   opacity: 0;
   transition: opacity var(--motion-fast) var(--ease-standard);
 }
 .helper-actions:is(:hover, :focus-within) .explain-open { opacity: 1; }
 
-/* The approved conversation keeps routine send chrome neutral. Stop retains
- * its existing state treatment while a turn is running. */
-.worker-view.is-chat-page {
-  --chat-send-bg: var(--chat-sheet-bg);
-  --chat-send-ink: var(--ink-chalk);
+/* The composer grows in its own column. A queue, a permission selector
+ * or a compact pane keeps the full row for editing. */
+.is-chat-page .worker-composer {
+  --chat-send-bg: var(--ink-chalk);
+  --chat-send-ink: var(--surface-deck);
 }
+
+.is-chat-page .worker-composer-box {
+  padding-block: var(--space-2);
+}
+
+@container (max-width: 465px) {
+  .is-chat-page .worker-composer-box {
+    padding-block: var(--space-1);
+  }
+}
+
+@container (max-width: 575px) {
+  .is-chat-page .worker-composer-tools {
+    gap: var(--space-1);
+  }
+
+  .is-chat-page .worker-composer-agent {
+    flex: 1 1 4rem;
+    max-width: max-content;
+  }
+
+  .is-chat-page .worker-composer-agent .worker-composer-pill-words {
+    flex: none;
+  }
+
+  .is-chat-page .worker-composer-model-words {
+    min-width: 0;
+  }
+}
+
+/* Leave the conversation switch reachable even with a long draft and
+ * a pending approval. The slash picker needs to extend above its form. */
+@container (max-height: 540px) {
+  .is-chat-page .chat-dock {
+    --chat-composer-max-h: max(3rem, 25cqh);
+    --chat-queue-max-h: 20cqh;
+  }
+
+  .is-chat-page .chat-dock:has(> .pane-chat-ask) {
+    --chat-composer-max-h: max(2rem, 12cqh);
+  }
+
+  .is-chat-page .composer-queue {
+    max-height: var(--chat-queue-max-h);
+  }
+}
+
+@container (max-height: 360px) {
+  .is-chat-page .chat-dock:not(:has(.composer-slash:not([hidden]))) {
+    max-height: min(66%, 100% - 3 * var(--space-6));
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+
+  .is-chat-page .chat-dock:not(:has(.composer-slash:not([hidden])))::before {
+    inset: 0;
+    background: var(--chat-ground);
+  }
+}
+
+.is-chat-page .worker-composer-box::placeholder {
+  color: var(--ink-mist);
+  opacity: 1;
+}
+
+.is-chat-page .worker-composer .composer-attach-plus,
+.is-chat-page .worker-composer-agent {
+  background: transparent;
+  color: var(--ink-figure);
+  transition: background var(--motion-fast) var(--ease-standard), color var(--motion-fast) var(--ease-standard);
+}
+
+.is-chat-page .worker-composer .composer-attach-plus:is(:hover, [aria-expanded="true"]),
+.is-chat-page .worker-composer-agent:hover {
+  background: var(--row-hover);
+}
+
+.is-chat-page .worker-composer-pill {
+  min-width: 0;
+  max-width: 100%;
+  min-height: var(--control-height-sm);
+}
+
+.is-chat-page :is(.worker-composer-model-words, .worker-composer-pill-words) {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.is-chat-page .worker-composer-agent .worker-composer-mark {
+  display: none;
+}
+
 .is-chat-page .worker-composer-send:not(.is-stop) {
-  border: var(--rule-width) solid var(--chat-divider);
+  flex: none;
   transition: background var(--motion-fast) var(--ease-standard);
 }
-.is-chat-page .worker-composer-send:not(.is-stop):hover {
-  background: var(--row-hover);
+
+.is-chat-page .worker-composer-send:not(.is-stop):hover:enabled {
+  background: color-mix(in srgb, var(--chat-send-bg) 86%, var(--chat-ground));
+}
+
+.worker-composer-send.is-queue {
+  width: auto;
+  padding-inline: var(--space-3);
+  gap: var(--space-1);
+  font: var(--type-label-12);
+  white-space: nowrap;
+}
+
+@container (min-width: 576px) {
+  .is-chat-page:not(.is-helper-page) .worker-composer:not(:has(:is(.worker-composer-mode, .worker-composer-context, .worker-composer-agents, .worker-composer-next, .composer-queue, .composer-attach-row, .worker-delivery):not([hidden]))) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) fit-content(58%);
+    align-items: end;
+    padding: var(--space-2);
+
+    > .worker-composer-box {
+      padding: var(--space-1) var(--space-2) var(--space-1) calc(var(--chat-send-size) + var(--space-2));
+      align-self: center;
+    }
+
+    > .worker-composer-tools {
+      padding: 0;
+      border: 0;
+      min-width: 0;
+    }
+
+    .composer-attach-plus {
+      position: absolute;
+      left: var(--space-2);
+      bottom: var(--space-2);
+    }
+  }
 }
 
 /* ---- 오른쪽 「대화」 (2026-11-08, T3 Code 대비 D6) ----------------------------

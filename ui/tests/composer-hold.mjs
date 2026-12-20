@@ -98,7 +98,8 @@ const LOOK = () => {
     sent: [...window.__HOLD__.sent],
     hands: [...window.__HOLD__.hands],
     wires: window.__HOLD__.wires.length,
-    refused: chat?.querySelector('.pane-chat-notice[data-says="worker.wireRefused"]')?.textContent ?? null,
+    refused: chat?.querySelector('.pane-chat-notice[data-says="worker.wireRefused"]')?.firstChild.textContent ?? null,
+    recovery: [...(chat?.querySelectorAll('.pane-chat-notice[data-says="worker.wireRefused"] button:not([hidden])') ?? [])].map((b) => b.textContent),
     exitTyped: chat?.querySelector('.pane-chat-notice[data-says="worker.handOverExitTyped"]')?.textContent ?? null,
     box: composer?.querySelector(".worker-composer-box")?.value ?? null,
     toasts: [...document.querySelectorAll(".toast")].map((note) => ({ words: note.textContent, tip: note.dataset.tip ?? null })),
@@ -426,7 +427,7 @@ async function testCoordinatorSeatRefused(browser, origin, ok) {
     ["background work refused", "the pane's CLI still runs background work its exit would end: try again once it is done",
       () => t("worker.handOverBackgroundWork", "판의 CLI가 끝나면 멈출 배경 작업이 아직 돌고 있습니다")],
     ["line with words refused", "the pane's input line is not shown empty — words may be written there: nothing was typed",
-      () => t("worker.handOverLineHoldsWords", "판의 입력줄에 글이 있을 수 있어 아무것도 입력하지 않았습니다")],
+      () => t("worker.handOverLineHoldsWords", "터미널에 입력 중인 글이 있을 수 있어 아무것도 보내지 않았습니다")],
     ["unread ledger refused", "the ledger cannot be read now, so this pane may be a coordinator's: it stays a pane",
       () => t("worker.handOverLedgerUnread", "원장을 지금 읽을 수 없어 코디네이터 판인지 알 수 없습니다")],
   ]) await refusedBeforeTyping(browser, origin, ok, name, reason, shown, stays === true);
@@ -440,8 +441,8 @@ async function refusedBeforeTyping(browser, origin, ok, name, reason, shown = nu
   await scene(browser, origin, ok, name, async (page) => {
     const said = shown ? await page.evaluate(`(${shown})()`) : reason;
     const wanted = await page.evaluate(([said, stays]) => stays
-      ? t("worker.paneStays", "{{reason}} — 전사 뷰로 봅니다(답은 턴이 닫힐 때 한 번에).", { reason: said })
-      : t("worker.wireRefused", "실시간 대화로 넘기지 못했습니다: {{reason}} — 전사 뷰로 봅니다(답은 턴이 닫힐 때 한 번에). 「대화」를 다시 누르면 다시 시도합니다.", { reason: said }), [said, stays]);
+      ? t("worker.paneStays", "{{reason}}. 작업이 끝날 때 답을 한 번에 표시합니다.", { reason: said })
+      : t("worker.wireRefused", "실시간 연결을 보류했습니다. {{reason}}. 작업이 끝날 때 답을 한 번에 표시합니다.", { reason: said }), [said, stays]);
     await page.evaluate(async (reason) => {
       window.__ANSWER__.wire_start = (args) => {
         window.__HOLD__.wires.push(args);
@@ -456,7 +457,8 @@ async function refusedBeforeTyping(browser, origin, ok, name, reason, shown = nu
     ok(
       `a_pane_refused_before_typing_keeps_its_conversation_and_the_words_go_straight_to_it (${name}): the hand-over is refused at once — Enter sends the words to the pane straight (paste, then Enter), nothing waits in the queue and no line says the conversation is being continued, and the page says why in the person's language — a pane that keeps its screen for good with no second press offered`,
       seen.wires === 1 && JSON.stringify(seen.sent) === JSON.stringify(["paste:곧바로", ENTER]) && seen.queue.length === 0 &&
-        (seen.why ?? "") === "" && seen.refused === wanted && seen.refused.includes(said) && seen.exitTyped === null,
+        (seen.why ?? "") === "" && seen.refused === wanted && seen.refused.includes(said) && seen.exitTyped === null &&
+        seen.recovery.join("|") === (stays ? "터미널 확인" : "터미널 확인|다시 시도"),
       JSON.stringify({ seen, said, wanted }),
     );
   });

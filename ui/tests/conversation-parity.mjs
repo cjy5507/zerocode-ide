@@ -1243,9 +1243,9 @@ export async function testConversationKeys(browser, origin, ok) {
     );
     const { stop, queue } = seen.queueNames ?? {};
     const stopFace = (one) => one?.stop === true && one.name === stop && one.tip === stop && one.mark === "#i-square";
-    const queueFace = (one) => one?.stop === false && one.name === queue && one.tip === queue && one.mark === "#i-arrow-up";
+    const queueFace = (one) => one?.stop === false && one.name === queue && one.tip === queue && one.mark === "#i-clock";
     ok(
-      "t-83633: while the turn runs, words in the box turn the stop into 「대기열에 추가」 (an up arrow, its name said twice — tooltip and label — with Esc in it) and a press queues them: one held, nothing sent, nothing stopped, the box emptied and the stop back; a chip alone queues too; Esc from a box holding words stops the turn; and a key that keeps the face writes nothing on the button",
+      "t-83633: while the turn runs, words in the box turn the stop into 「대기열에 추가」 (a clock, its name said twice — tooltip and label — with Esc in it) and a press queues them: one held, nothing sent, nothing stopped, the box emptied and the stop back; a chip alone queues too; Esc from a box holding words stops the turn; and a key that keeps the face writes nothing on the button",
       stopFace(seen.queueEmpty) && queueFace(seen.queueTyped) && seen.queueQuiet === 0 &&
         seen.queuePress?.interrupts === 0 && seen.queuePress.sends === 0 &&
         JSON.stringify(seen.queuePress.queue) === JSON.stringify(["ㅇㅇ 다음"]) && seen.queuePress.box === "" &&
@@ -5815,7 +5815,7 @@ export async function testConversationTypingWork(browser, origin, ok) {
       return {
         grew: after - before,
         dock: after,
-        listRoom: px(getComputedStyle(list).paddingBottom) - px(root.getPropertyValue("--chat-list-pad-bottom")),
+        listRoom: list.querySelector(".chat-foot-space").offsetHeight - px(getComputedStyle(list).getPropertyValue("--chat-list-pad-bottom")),
         doorRoom: px(getComputedStyle(door).bottom) - px(root.getPropertyValue("--chat-dock-inset")) - px(root.getPropertyValue("--space-2")),
         rowSees: getComputedStyle(row).getPropertyValue("--chat-dock-h").trim(),
       };

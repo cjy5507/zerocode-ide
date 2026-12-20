@@ -1527,7 +1527,10 @@ function standComposerMenu(menu, chip) {
   menu.style.top = `${overhead ? box.top - MENU_CHIP_GAP - tall : box.bottom + MENU_CHIP_GAP}px`;
   const wide = menu.getBoundingClientRect().width;
   const rightmost = window.innerWidth - wide - MENU_EDGE_KEEP;
-  menu.style.left = `${Math.max(MENU_EDGE_KEEP, Math.min(box.left, rightmost))}px`;
+  // The view control is at the right of a pane. Extending into its neighbour
+  // puts menu rows under the panel resize handle.
+  const start = chip.classList.contains("chat-view") ? box.right - wide : box.left;
+  menu.style.left = `${Math.max(MENU_EDGE_KEEP, Math.min(start, rightmost))}px`;
 }
 
 /* Each open takes a turn, and an open that answers after a newer open or a
@@ -2836,6 +2839,14 @@ function recallComposerHistory(box, run, by) {
   return true;
 }
 
+/* The status bar, the empty composer's stop button and Esc share this
+ * interrupt. No key should reach a terminal that has already gone idle. */
+function interruptComposerTurn(run) {
+  if (run.queueStopped || !composerWorking(run)) return;
+  const spec = installedAgents().find((row) => row.id === run.agent) ?? null;
+  void composerRoad(run, spec).interrupt().catch((error) => showError(error));
+}
+
 /* A plain Esc anywhere on a conversation page interrupts its turn — the
  * extension's own (`zU0`, listening on the whole panel): no modifier, no
  * repeat, no composition, and only while the turn is out. A popup that took
@@ -2871,7 +2882,6 @@ function interruptOnEscape(host) {
     const typing = event.target?.closest?.(".worker-composer-box") !== null && event.target?.closest?.(".worker-composer-box") !== undefined;
     if (host.querySelector(".pane-chat-ask") && !typing) return;
     event.preventDefault();
-    const spec = installedAgents().find((row) => row.id === run.agent) ?? null;
-    void composerRoad(run, spec).interrupt().catch((error) => showError(error));
+    interruptComposerTurn(run);
   });
 }

@@ -2801,27 +2801,22 @@
   --tab-group-split-divider: #71717a;
   --tab-group-split-divider-strong: #a1a1aa;
 
-  /* 에이전트 탭 = Codex 데스크톱 채팅(t-2973, docs/design/agent-tab-codex-
-   * desktop-style.md). 바닥 하나, 라벨 없는 말풍선, 코드 칩, 둥근 입력 상자,
-   * 「동안 작업」 줄 아래 괘선 하나, 흰 원형 보내기 — 헬퍼 페이지의 색은 전부
-   * 이 묶음에서 온다. 값은 이미 있는 역할에서 섞으므로 라이트 블록이 같은
-   * 이름을 제 값으로 다시 맨다. 기하(반경·단 폭·크기·줄간)는 색이 아니라
-   * 여기 한 번만 선다. */
+  /* Conversation colors are scoped separately from the terminal and the new-chat surface. */
   /* 2차 A (시안 10): the floor, so the centre stands one step under the
    * panels around it as Geist's material order has it, not as a lighter slab. */
+  --chat-page-ground: var(--gray-200);
+  --chat-page-sheet: var(--gray-400);
+  --chat-page-rule: var(--gray-alpha-400);
+  --chat-page-radius: 20px;
+  --chat-page-send: 36px;
+  --chat-page-type: 15px;
   --chat-ground: var(--surface-deck);
-  --chat-bubble: var(--surface-raised);
+  --chat-bubble: var(--gray-400);
   --chat-bubble-ink: var(--ink-chalk);
   --chat-chip-bg: color-mix(in srgb, var(--ink-chalk) 10%, transparent);
   --chat-composer-bg: var(--surface-well);
   --chat-composer-edge: var(--edge-glint);
-  /* 2026-11-10 (window artifact p-1c1bbf75726ff227, decisions 3 and 7): the
-   * composer is a sheet one step lighter than the floor — the raised surface,
-   * as ChatGPT's, Claude's and Codex's boxes stand over their pages — with the
-   * window's own edge. It was the well (black) under the agent's accent. What
-   * is joined to it or floats beside it wears the same sheet: the stack over
-   * its top, a question's card, the way back to the foot. The two above stay
-   * what the transcript's own boxes wear — a tool's body, a preview, a todo. */
+  /* The composer, pending answer and jump button share a surface. */
   --chat-sheet-bg: var(--surface-raised);
   --chat-sheet-edge: var(--edge-rule);
   --chat-divider: var(--gray-300);
@@ -2865,10 +2860,10 @@
   --chat-dot-done: #74c991;
   --chat-dot-failed: #c74e39;
   --chat-tool-bg: color-mix(in srgb, var(--ink-chalk) 4%, transparent);
-  --chat-code-bg: color-mix(in srgb, var(--ink-chalk) 8%, transparent);
+  --chat-code-bg: var(--surface-raised);
   /* The code ground as it reads on the page, opaque: a long block's bar stays
    * at the list's top while its code passes under it (2026-11-10). */
-  --chat-code-bar-bg: color-mix(in srgb, var(--ink-chalk) 8%, var(--chat-ground));
+  --chat-code-bar-bg: var(--chat-code-bg);
   /* How tall a long block of code stands before 「전체 보기 (N줄)」: about a
    * screen's third, Streamdown's default. */
   --chat-code-clip: 400px;
@@ -2878,32 +2873,14 @@
    * turn rail's resting tick, a third of the quiet ink. */
   --chat-arg-ink: var(--ink-mist);
   --chat-rail-tick: color-mix(in srgb, var(--ink-mist) 34%, transparent);
-  /* The conversation's grammar is Claude Code's (2026-09-15): a 10px bubble,
-   * 13px prose at 1.5, an 8px composer — and one accent per agent, worn by the
-   * page through `data-agent` (`--chat-accent` is what the rules read). */
-  /* Read off the extension's own stylesheet (2.1.278 webview): the person's
-   * words in a 6px bordered box padded 4×6, every step of the agent's on a
-   * timeline — a 7px dot at x 9 / y 7 inside an 8px row pad, a 1px rail at
-   * x 12 — and a 30px left gutter for the rail (2026-09-20). */
+  /* The small bordered box is still used for plan feedback and tool details. */
   --chat-radius-bubble: 6px;
   --chat-bubble-pad-x: 6px;
   --chat-bubble-pad-y: 4px;
   --chat-bubble-gap: 4px;
-  /* The conversation reads at the size the person reads the same pane's
-   * terminal at (2026-11-05, 「우리 화면에 맞게 글짜 크기 대화창이 지금
-   * 가독성이 너무 떨어져」): the prose is `--term-font-size`, 14px unless the
-   * terminal settings say otherwise — the 「대화 / 터미널」 switch no longer
-   * changes how big the words are. It was 13px prose with 11px steps and
-   * 9.4px paths, a step under everything around it. The 1.8 leading and the
-   * composer's floating outline stay as approved. A size the person picks in
-   * 설정 › 모양 (`--chat-prose-pin`, written by `applyChatFontSize`) stands
-   * instead; until they pick one, the page's own width can raise it
-   * (shell.css, beside the column's steps). */
+  /* A user-selected conversation size wins. Default sizes follow the pane width in shell.css. */
   --chat-radius-composer: var(--radius-xl);
   --chat-prose-size: var(--chat-prose-pin, var(--term-font-size));
-  /* 1.65, the person's pick of 2026-11-08 (the T3 Code chat view, decision 3):
-   * the approved 1.8 of 10-29 read airier than every chat panel compared — T3
-   * reads 1.625 — so a long answer took a screen and a half for one. */
   --chat-prose-leading: 1.65;
   /* Korean characters a line: the measure the reading column was drawn for —
    * its widest step, 1120px, holds 70 at 16px (`--reading-column-wide-4`).
@@ -2911,13 +2888,10 @@
    * person's 「대화 화면이 실제 화면에 비해 글자가 작아 보이는데」: the column
    * had grown with the screen and the words had not, 86 a line at 13px). */
   --chat-measure: 70;
-  /* The reading follows the page's own width (t-81525, the person's 「화면
-   * 크기에 따라 가독성」): a wide page's long lines take a little more air,
-   * a narrow one reads a step smaller so a line still holds a phrase. The
-   * page measures itself (shell.css, `@container`); these are the values it
-   * steps to; both widths keep the one leading (1.65, 2026-11-08). */
+  /* Narrow panes keep the terminal size and the same leading as wide panes.
+   * A size picked explicitly applies at every width. */
   --chat-read-leading-wide: 1.65;
-  --chat-read-size-narrow: max(var(--text-xs), calc(var(--chat-prose-pin, var(--term-font-size)) - 1px));
+  --chat-read-size-narrow: var(--chat-prose-pin, max(var(--text-md), var(--term-font-size)));
   --chat-dot: 7px;
   --chat-dot-halo: 3px;
   --chat-gutter: 30px;
@@ -2967,39 +2941,15 @@
   --chat-meter-dash: 6.25;
   --chat-preview-mark: 36px;
   --chat-fold-max: 360px;
-  /* The extension's page, read off its stylesheet (2.1.278) and worn as
-   * one geometry by every agent's conversation. The dock (`inputContainer`)
-   * floats 16px off the foot and the sides, no wider than 680px, centred;
-   * the list (`messagesContainer`, sticky mode) pads 20px at the sides,
-   * opens with a 20px spacer, keeps 40px under its last row beside the
-   * dock's own height, and fades its last 150px under the dock. The
-   * person's words are a sticky header 14px above the box and 12px below,
-   * the last 12px fading to the ground. The spinner row (`spinnerRow`) is
-   * at least 1.85em tall and fades in over 300ms. An
-   * answer's action row is 16px tall with a 20px copy padded 2px. The
-   * composer's box pads 10×14 and grows to 200px; its footer pads 5px and
-   * gaps 6px. Meta lines (`metaMessage`) pad 8px, sit 4px off their
-   * neighbours and stand at .8 of the ink. Small corners are 4px
-   * (`--corner-radius-small`). The chat's type is the platform's own UI
-   * face, as the panel inherits VS Code's (`--vscode-chat-font-family`) —
-   * a person's chosen face still wins, and the platform's chain stands
-   * AFTER it: a `var()` fallback is taken only while the choice is unset,
-   * so `var(--font-ui-choice, <chain>)` alone was the bare choice whenever
-   * one was set — and the default choice is `Geist`, a name that ships no
-   * file, so a machine without it drew the conversation in the engine's
-   * default face (WebKit: Times, and AppleMyungjo for Hangul — the serif
-   * the person saw on 2026-09-23, t-6323 A0). */
+  /* Reserve the measured dock height below the last row. The system font stack follows the
+   * preferred family even when that font is missing. */
   --chat-dock-inset: 16px;
   --chat-dock-max: var(--reading-column);
-  /* The dock's watched height, written on the page by `chatDockNode`; a page
-   * without a dock keeps the extension's 40px alone. */
+  /* Only the bottom spacer and the jump button receive the dock height. */
   --chat-dock-h: 0px;
   --chat-list-pad-x: 20px;
   --chat-list-pad-top: 20px;
   --chat-list-pad-bottom: 40px;
-  /* The person's row, padded above and below as the extension's header row
-   * is (`stickyHeader`); the row no longer sticks (t-81786 P3-17), so the
-   * names say whose row it is. */
   --chat-person-pad-top: 14px;
   --chat-person-pad-bottom: 12px;
   --chat-status-h: 1.85em;
@@ -3013,17 +2963,10 @@
   --chat-step-body-indent: 38px;
   --chat-status-ring: 12px;
   --chat-status-ring-stroke: 2px;
-  /* The approved conversation (t-22100, read off its mockup): the flat panels
-   * — the person's words, a fence, the live line — round at 10px and the
-   * person's stand within 92% of the list; the turn rail is a 26px column of
-   * 2px ticks 7px apart, 9px wide and the person's 13px; the head's running
-   * dot is 6px; a shell step's first lines stand at a 1.6 leading. */
+  /* Panel and navigation geometry. */
   --chat-panel-radius: 10px;
-  /* The person's words (2026-11-08, the T3 Code chat view, decision 1): a filled
-   * bubble on the right, round as what floats (12px), within 80% of the list —
-   * T3 Code, the Codex app and ChatGPT all stand the person's words there. */
   --chat-said-max: 80%;
-  --chat-bubble-radius: var(--radius-xl);
+  --chat-bubble-radius: var(--chat-page-radius);
   --chat-turn-rail-w: 26px;
   --chat-turn-tick-w: 9px;
   --chat-turn-tick-long: 13px;
@@ -3045,9 +2988,7 @@
   --chat-actions-gap: 2px;
   --chat-recovery-width: 480px; /* Approved recovery dialog. */
   --chat-recovery-title-size: 20px; /* Approved modal title, distinct from prose. */
-  /* An answer's card of what its turn changed (2026-11-10): a line a file at
-   * the window's row for a pressed thing, and a file's rows up to this tall —
-   * or 60% of the screen, whichever is less — before they scroll in the card. */
+  /* The multi-file summary uses a five-block ratio beside signed counts. */
   --chat-action-icon: 28px;
   --chat-result-line-h: 36px;
   --chat-result-diff-max: 520px;
@@ -3068,10 +3009,6 @@
   --chat-action-pad-y: 5px;
   --chat-action-pad-x: 9px;
   --chat-action-size: 11px;
-  /* A step and a thought read one pixel under the prose, never under the
-   * 12px floor — 13px beside 14px prose; one step smaller again in a narrow
-   * page (`--chat-step-size-narrow`, shell.css `@container`). A wide page
-   * that raises its prose raises these with it (shell.css). */
   --chat-step-size: max(var(--text-xs), calc(var(--chat-prose-size) - 1px));
   --chat-step-size-narrow: max(var(--text-xs), calc(var(--chat-read-size-narrow) - 1px));
   --chat-copy-size: 20px;
@@ -3685,6 +3622,9 @@
   /* 채팅 페이지의 색, 종이 위에서(t-2973). 상자는 흰 바닥에 괘선 한 줄, 칩과
    * 알약은 더 옅게, 보내기는 검은 원에 흰 화살 — 기하는 다크 블록의 것을
    * 그대로 물려받는다. */
+  --chat-page-ground: var(--surface-deck);
+  --chat-page-sheet: var(--surface-deck);
+  --chat-page-rule: var(--gray-300);
   --chat-ground: var(--surface-deck);
   --chat-bubble: var(--surface-raised);
   --chat-bubble-ink: var(--ink-chalk);
@@ -3714,8 +3654,8 @@
   --chat-dot-done: #3f9a5f;
   --chat-dot-failed: #c74e39;
   --chat-tool-bg: color-mix(in srgb, var(--ink-chalk) 3%, transparent);
-  --chat-code-bg: color-mix(in srgb, var(--ink-chalk) 6%, transparent);
-  --chat-code-bar-bg: color-mix(in srgb, var(--ink-chalk) 6%, var(--chat-ground));
+  --chat-code-bg: var(--background-200);
+  --chat-code-bar-bg: var(--chat-code-bg);
   --chat-arg-ink: var(--chat-link);
   --chat-rail-tick: color-mix(in srgb, var(--ink-mist) 30%, transparent);
   --chat-accent: var(--ai-accent);

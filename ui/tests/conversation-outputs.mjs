@@ -63,7 +63,7 @@ export async function testConversationCliNotes(browser, origin, ok) {
         notes: notes.map((row) => row.querySelector(".helper-window-note-words").textContent),
         noteIsCli: notes.map((row) => row.classList.contains("is-cli-note")),
         finalAnswers: answers.filter((row) => row.classList.contains("is-turn-answer")).map((row) => row.querySelector(".helper-said").textContent),
-        card: list.querySelector(".helper-turn.is-latest > .chat-result .chat-result-title")?.textContent ?? null,
+        card: list.querySelectorAll(".helper-turn.is-latest > .chat-result .chat-result-file").length,
         cardPath: list.querySelector(".helper-turn.is-latest > .chat-result .chat-result-path")?.textContent ?? null,
       };
     });
@@ -72,12 +72,12 @@ export async function testConversationCliNotes(browser, origin, ok) {
       start.bubbles === 1 && start.rows.join(" ") === "person fold answer note:hook_note answer note:cli_note answer",
       JSON.stringify(start));
     ok("notes: the skill's body folds with the work that read it — the turn is one line, not two with a body between them",
-      start.foldMembers.join(" ") === "tool skill_note tool" && start.foldWords.includes("1개"), JSON.stringify(start));
+      start.foldMembers.join(" ") === "tool skill_note tool" && start.foldWords === "작업 2개", JSON.stringify(start));
     ok("notes: a hook's feedback says its event and a CLI's own line its first words, each with the door to the whole of it",
       start.notes.join(" | ") === "훅 알림 · Stop · 원문 | CLI 알림 · Another Claude session sent a message · 원문" && start.noteIsCli.every(Boolean),
       JSON.stringify(start.notes));
     ok("notes: none of them ends the person's turn — its one final answer is the last, and the card under it counts the file the turn wrote",
-      start.finalAnswers.join("|") === "main 위로 올렸습니다." && start.card === "변경된 파일 1개" && start.cardPath === "page.html",
+      start.finalAnswers.join("|") === "main 위로 올렸습니다." && start.card === 1 && start.cardPath === "page.html",
       JSON.stringify(start));
 
     // The fold opens to its steps, the skill's note among them; the note opens to the body, which scrolls in its own box.

@@ -909,7 +909,7 @@ async function testPressReadsNoSize(browser, origin, ok) {
       let worn = null;
       window.watchChatDock = (host, dock) => {
         const made = watch(host, dock);
-        worn ??= host.querySelector(":scope > .helper-body > .helper-turns")?.style.getPropertyValue("--chat-dock-h") ?? null;
+        worn ??= host.querySelector(":scope > .helper-body > .helper-turns > .chat-foot-space")?.style.getPropertyValue("--chat-dock-h") ?? null;
         return made;
       };
       try {
