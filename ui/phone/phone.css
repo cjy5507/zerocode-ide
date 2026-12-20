@@ -726,11 +726,11 @@ body[data-view="assistant"] .phone-cu-state:not([hidden]) + .phone-cu-dismiss:no
   align-items: center;
   box-shadow: none;
 }
-/* A task's own header names the task, and the assistant's names it, so the
- * PC's bar steps aside in both; the stop brings back only itself whenever it
- * may be pressed. On their own: a browser without :has() drops only these. */
-body.work-mode:has(:is(.work-detail, .work-private, .work-settings)):has(#phone-cu[hidden]) .phone-bar { display: none; }
-body.work-mode:has(:is(.work-detail, .work-private, .work-settings)) .phone-machine { display: none; }
+/* In a task, the stop control travels with its header. Other views keep
+ * the PC bar in reach while the person can stop computer control. */
+body.work-mode[data-view="detail"] .phone-bar,
+body.work-mode:has(:is(.work-private, .work-settings)):has(#phone-cu[hidden]) .phone-bar { display: none; }
+body.work-mode:has(:is(.work-private, .work-settings)) .phone-machine { display: none; }
 /* PC status belongs to Work. Settings and the PC assistant have their own
  * status lines. Keep the offline signal intact for the send guards. */
 body.work-mode:is([data-view="assistant"], [data-view="settings"]) #phone-list-error { display: none; }
@@ -1104,7 +1104,13 @@ body.work-mode:is([data-view="assistant"], [data-view="settings"]) #phone-list-e
 .work-links { flex-wrap: wrap; flex: none; max-height: calc(2 * var(--work-hit)); }
 .work-head { flex: none; justify-content: flex-start; gap: var(--space-1); min-height: var(--work-hit); }
 .work-head .work-back { width: var(--work-hit); justify-content: flex-start; }
+.work-detail .work-head { flex-wrap: wrap; }
+.work-detail[data-expanded="true"] .work-back { margin-inline-end: auto; }
+.work-detail .phone-cu { display: contents; }
+.work-detail .phone-button--halt { font: var(--type-label-13); margin-inline-start: var(--space-2); }
+.work-detail .phone-cu-state { order: 1; }
 .work-headline {
+  container-type: inline-size;
   position: relative;
   flex: 1;
   display: grid;
@@ -1131,7 +1137,7 @@ body.work-mode:is([data-view="assistant"], [data-view="settings"]) #phone-list-e
 .work-title[aria-expanded="true"] .work-name { display: none; }
 .work-title[aria-expanded="true"] > svg { transform: rotate(180deg); }
 .work-task-title { min-width: 0; overflow-wrap: anywhere; }
-.work-detail[data-expanded="true"] .work-headline { max-height: 24vh; overflow-y: auto; }
+.work-detail[data-expanded="true"] .work-headline { flex-basis: 100%; order: 1; max-height: 24vh; overflow-y: auto; }
 .work-title::after { content: ""; position: absolute; inset: 0; }
 .work-head .work-meta {
   flex-wrap: nowrap;
@@ -1145,7 +1151,10 @@ body.work-mode:is([data-view="assistant"], [data-view="settings"]) #phone-list-e
 .work-detail .work-head .work-meta .work-symbol { --mark: var(--space-4); }
 /* A single line for the agent and state, even when the task title is long. */
 .work-detail[data-expanded="false"] .work-headline { grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: var(--space-2); }
-.work-detail[data-expanded="false"] .work-head .work-state { width: var(--space-3); overflow: hidden; }
+.work-detail[data-expanded="false"] .work-head .work-state { overflow: hidden; }
+@container (width < 9rem) {
+  .work-detail[data-expanded="false"] .work-state { width: var(--space-3); }
+}
 .work-detail[data-expanded="false"] .work-head .work-meta > :not(.work-state) {
   position: absolute;
   width: 1px;
@@ -1245,7 +1254,20 @@ body.work-mode:is([data-view="assistant"], [data-view="settings"]) #phone-list-e
 }
 .work-detail .work-subheading { flex: none; }
 .work-message { margin: var(--space-4) 0; font: var(--work-text); white-space: pre-wrap; }
-.work-message > .work-sub { font: var(--type-label-12); margin-bottom: var(--space-1); }
+.work-message > .work-sub {
+  font: var(--type-label-12);
+  margin-bottom: var(--space-1);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.work-detail .work-message time { flex: none; }
+/* Expand the conversation header to see the time on every message. */
+.work-detail[data-expanded="false"] .work-message[data-role="user"] > .work-sub,
+.work-detail[data-expanded="false"] .work-message[data-role="assistant"] + .work-message[data-role="assistant"] > .work-sub,
+.work-detail[data-expanded="false"] .work-message[data-role="assistant"] + :is(.work-tool, .work-tool-group) + .work-message[data-role="assistant"] > .work-sub { display: none; }
+.work-detail .work-message[data-role="assistant"]:has(+ :is(.work-message[data-role="assistant"], .work-tool, .work-tool-group)) { margin-bottom: var(--space-1); }
+.work-detail :is(.work-tool, .work-tool-group, .work-message[data-role="assistant"]) + .work-message[data-role="assistant"] { margin-top: var(--space-2); }
 .work-message[data-role="user"] {
   background: var(--work-track);
   margin-inline-start: auto;
@@ -1643,7 +1665,6 @@ body.work-mode:is([data-view="assistant"], [data-view="settings"]) #phone-list-e
 .work-private[data-audio="speaking"] .work-orb { color: var(--signal-ready-ink); }
 .work-private .work-log { display: flex; flex-direction: column; }
 .work-private .work-log > * { flex: none; }
-.work-private .work-message .work-sub { display: flex; align-items: center; justify-content: space-between; }
 /* Reserve the height of the native Read aloud action before the stream settles. */
 .work-private[data-audio] .work-stream > .work-sub { min-height: var(--work-hit); }
 .work-call {
@@ -1927,7 +1948,8 @@ body.work-mode:is([data-view="assistant"], [data-view="settings"]) #phone-list-e
 }
 .work-models .work-picker { flex: 0 1 auto; }
 .work-models .work-options { flex: 0 1 auto; overflow: hidden; }
-.work-copy-reply { margin-inline-start: auto; margin-inline-end: 6px; --work-icon: 17px; }\n.work-bot-name { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.work-copy-reply { margin-inline-start: auto; margin-inline-end: 6px; --work-icon: 17px; }
+.work-bot-name { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .work-nav button { min-width: 0; }
 .work-nav[data-tabs="2"] button > span { min-width: 0; }
 .work-team-member[aria-pressed=true] { box-shadow: inset 0 0 0 var(--rule-width) var(--signal-you-ink); }
@@ -2712,6 +2734,8 @@ body.kb-open .work-compose:has(.work-entry:focus):has(option[value="follow"]:che
 @media (max-width: 360px), (max-height: 610px) {
   .work-mode { --work-gap: var(--space-3); }
   .work-mode .work-heading { font: var(--type-heading-20); }
+  .work-detail .work-head { gap: 0; }
+  .work-detail .phone-button--halt { margin-inline-start: var(--space-1); }
   .work-links { max-height: var(--work-hit); }
 }
 @media (max-height: 420px) {

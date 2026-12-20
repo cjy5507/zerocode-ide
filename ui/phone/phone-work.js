@@ -1045,6 +1045,15 @@ self.phoneWork = function phoneWork(context) {
     generation++;
   }
 
+  // One stop button and one grant. Give the bar its button back before
+  // removing a conversation, including on disconnect or revocation.
+  const stopControl = document.getElementById("phone-cu");
+  const stopBar = stopControl.parentElement;
+  function leaveDetail() {
+    if (flow) stopBar.append(stopControl);
+    flow = null;
+  }
+
   function reset() {
     cancelSwipe(true);
     clearTimer();
@@ -1052,7 +1061,8 @@ self.phoneWork = function phoneWork(context) {
     assistant.reset();
     board = null;
     mode = "list";
-    selected = flow = null;
+    selected = null;
+    leaveDetail();
     opening = null;
     filter = "active";
     source = "";
@@ -1126,7 +1136,7 @@ self.phoneWork = function phoneWork(context) {
     mode = next;
     document.body.dataset.view = next;
     selected = pane ? identity(pane) : null;
-    flow = null;
+    leaveDetail();
     stamp = "";
     if (next === "detail") {
       showDetail(pane, anchor);
@@ -2037,7 +2047,7 @@ self.phoneWork = function phoneWork(context) {
     tabs.hidden = !pane.review;
     const screen = node("section", "work-detail",
       node("header", "work-line work-head", back,
-        node("div", "work-headline", node("h2", "work-subheading", heading), flow.meta),
+        node("div", "work-headline", node("h2", "work-subheading", heading), flow.meta), stopControl,
         button("work-icon", t("work.permissions"), permissions, "settings", true)),
       flow.links, tabs, node("div", "work-log-wrap", log, flow.follow.down), flow.controls);
     screen.dataset.expanded = "false";
@@ -2047,6 +2057,8 @@ self.phoneWork = function phoneWork(context) {
     back.focus({ preventScroll: true });
   }
 
+  const hasReply = rows => rows.some(row => row.role === "assistant" && row.text);
+
   function updateDetail(pane) {
     const detail = flow;
     const links = panes().filter((p) => p.id === pane.review?.parent || p.review?.parent === pane.id);
@@ -2054,14 +2066,19 @@ self.phoneWork = function phoneWork(context) {
     const order = orders.get(pane.id);
     const notice = !pane.waiting ? "work.readOnly" : !board.canAnswer ? "answer.readOnly"
       : context.answered.has(pane.id) ? "answer.sent" : "work.onPc";
-    const mark = JSON.stringify([pane.group, pane.waiting, draft?.questionId, notice, draft?.error,
+    const writing = pane.group === "working" && hasReply(detail.live);
+    const mark = JSON.stringify([pane.group, writing, pane.waiting, draft?.questionId, notice, draft?.error,
       draft?.submitting, label(pane), detail.model || pane.review?.model, links.map((p) => [p.id, label(p)]), order?.seat, board.canInstruct]);
     if (stamp !== mark) {
       stamp = mark;
       detail.caption.textContent = agentName(pane);
       detail.title.textContent = label(pane);
       detail.heading.setAttribute("aria-label", [t("work.title"), label(pane)].join(" · "));
-      detail.meta.replaceChildren(agentMark(pane.agent), stateMark(pane), node("span", "", details(pane, sourceOf(pane), pane.name)));
+      const status = stateMark(pane);
+      if (writing) status.textContent = t("assistant.writing");
+      detail.meta.replaceChildren(agentMark(pane.agent), status, node("span", "", details(pane, sourceOf(pane), pane.name)));
+      if (detail.live.length && detail.group !== pane.group) drawLog();
+      detail.group = pane.group;
       detail.links.replaceChildren(...links.map((p) =>
         button("work-link", t(p.id === pane.review?.parent ? "work.parent" : "work.child") + " · " + label(p),
           () => go("detail", p), "next")));
@@ -2201,16 +2218,32 @@ self.phoneWork = function phoneWork(context) {
     return paint;
   }
 
-  function record(row, streaming = false) {
-    const who = row.role === "user" ? t("work.me") : agentName(current());
+  // Both chats keep the person's text literal. Only replies go through prose().
+  function userMessage(text) {
+    const message = node("article", "work-message", node("p", "", text));
+    message.setAttribute("aria-label", t("work.me"));
+    return message;
+  }
+
+  function replyHead(name) {
+    return node("div", "work-sub", node("span", "work-bot-name", name));
+  }
+
+  function record(row, live = false) {
     const time = row.at ? clock(row.at) : "";
-    if (!row.role.startsWith("tool")) {
-      const text = String(row.text ?? "");
-      // What the person wrote stays as written; an agent's reply is markdown.
-      const message = node("article", "work-message",
-        node("div", "work-sub", [who, time].filter(Boolean).join(" · ")),
-        row.role === "user" ? node("p", "", text) : prose(node("div", "work-prose"), text, streaming));
+    if (row.role === "user") {
+      const message = userMessage(String(row.text ?? ""));
       message.dataset.role = row.role;
+      if (time) message.prepend(node("div", "work-sub", [t("work.me"), time].join(" · ")));
+      return message;
+    }
+    if (!row.role.startsWith("tool")) {
+      const title = replyHead(agentName(current()));
+      title.append(node("time", "", time));
+      const body = node("div", "work-prose");
+      const message = node("article", "work-message", title, body);
+      message.dataset.role = row.role;
+      if (!live) prose(body, row.text);
       return message;
     }
     const head = node("summary", "", icon("terminal"),
@@ -2267,7 +2300,8 @@ self.phoneWork = function phoneWork(context) {
     let target;
     for (const [i, row] of [...flow.rows, ...flow.live].entries()) {
       const live = i >= settled;
-      const key = live ? `live:${i - settled}` : String(flow.base + i);
+      // A reply keeps its place as it moves from the live tail into history.
+      const key = live && row.role !== "assistant" ? `live:${i - settled}` : String(flow.base + i);
       if (tab === "changes") {
         if (row.edits) {
           items.push(...row.edits.map((edit, j) => keyed(was, next, `${key}:${j}`, live ? JSON.stringify(edit) : "",
@@ -2278,9 +2312,13 @@ self.phoneWork = function phoneWork(context) {
       const tool = row.role.startsWith("tool");
       if (tab === "tools" && !tool) continue;
       let item;
-      if (live && !tool && row.role !== "user") {
-        item = keyed(was, next, key, `${row.role}:${row.at}`, () => record(row, true));
-        smooth(item.querySelector(".work-prose"), String(row.text ?? ""), current()?.group === "working", flow.follow);
+      if (row.role === "assistant" && (live || was.get(key)?.sig === "stream")) {
+        item = keyed(was, next, key, "stream", () => record(row, true));
+        if (!live) {
+          next.get(key).sig = "";
+          item.querySelector("time").textContent = row.at ? clock(row.at) : "";
+        }
+        smooth(item.lastElementChild, row.text, live && current()?.group === "working", flow.follow);
       } else {
         item = keyed(was, next, key, live ? JSON.stringify(row) : "", () => {
           const one = record(row);
@@ -2322,11 +2360,12 @@ self.phoneWork = function phoneWork(context) {
       group.dataset.failed = String(failed);
       if (run.some((one) => one.item === target)) group.open = true;
       const head = group.firstElementChild;
+      const count = t("work.toolGroup", { n: run.length });
       const names = [...new Set(run.map((one) => toolName(one.row)))].join(", ");
-      const words = [t("work.toolGroup", { n: run.length }), names].join(" · ");
-      if (head.dataset.words !== words) {
-        head.dataset.words = words;
-        head.replaceChildren(icon("terminal"), node("span", "", words), icon("down"));
+      const words = [count, names].join(" · ");
+      if (head.getAttribute("aria-label") !== words) {
+        head.setAttribute("aria-label", words);
+        head.replaceChildren(icon("terminal"), node("span", "", count), icon("down"));
       }
       head.classList.toggle("work-failure", failed);
       place(group, [head, ...run.map((one) => one.item)]);
@@ -2366,11 +2405,9 @@ self.phoneWork = function phoneWork(context) {
     const cursor = older ? { before: flow.start } : flow.next == null ? {} : { after: flow.next };
     const page = await historyPage(pane, cursor);
     if (start !== generation) return;
-    if (page?.model && !older && page.model !== flow.model) {
-      flow.model = page.model;
-      updateDetail(current());
-    }
-    reading = false;
+    const modelChanged = page?.model && !older && page.model !== flow.model;
+    if (modelChanged) flow.model = page.model;
+    const replyChanged = page && !older && hasReply(flow.live) !== hasReply(page.live);
     const replace = !older && page && page.next < flow.next;
     const changed = flow.waiting || flow.failed !== !page || replace ||
       page && (page.events.length || older || flow.more !== page.more ||
@@ -2411,6 +2448,8 @@ self.phoneWork = function phoneWork(context) {
         flow.follow.settle(follow && !older, older ? 0 : page?.events.length ?? 0);
       }
     }
+    if (modelChanged || replyChanged) updateDetail(current());
+    reading = false;
     if (page && !older) flow.next = page.next;
     const wait = page?.more && !older ? 0 : !page ? PACE.retryMs : pane.group === "working" ? PACE.pcPollMs : context.pollMs;
     timer = setTimeout(() => { timer = null; void readLog(); }, wait);
@@ -2422,7 +2461,7 @@ self.phoneWork = function phoneWork(context) {
       if (label && label.textContent !== name) label.textContent = name;
     },
     ...context, node, icon, agentMark, button, entry, issue, sheet, dismiss, empty, permissions, accessHint, pace: PACE,
-    place, prose, smooth, follower, haptic, once, openLink, publicAddress,
+    place, prose, smooth, userMessage, replyHead, follower, haptic, once, openLink, publicAddress,
     seeWork: () => go("list"),
   });
   document.addEventListener("visibilitychange", () => {

@@ -3301,11 +3301,13 @@ export async function testPhonePage(browser, ok) {
           drawn.mine === "캐시를 **고쳐** 줘" && !drawn.marks, JSON.stringify(drawn));
         const groups = await log.evaluate((el) => [...el.querySelectorAll("details.work-tool-group")].map((one) => ({
           tools: one.querySelectorAll(":scope > details.work-tool[data-key]").length, open: one.open,
-          words: one.querySelector(":scope > summary").textContent,
+          words: one.querySelector(":scope > summary").getAttribute("aria-label"),
+          count: one.querySelector(":scope > summary").innerText,
         })));
         const loose = await log.locator("details.work-tool").evaluateAll((all) => all.filter((one) => !one.closest(".work-tool-group")).length);
         ok("three tools in a row fold into one closed line naming them, each still inside, while a lone tool stands as it was",
           groups.length === 1 && groups[0].tools === 3 && !groups[0].open &&
+          groups[0].count === await said(page, "work.toolGroup", { n: 3 }) &&
           groups[0].words === `${await said(page, "work.toolGroup", { n: 3 })} · Read, Grep` && loose === 1, JSON.stringify({ groups, loose }));
         ok("a log that opens follows to its newest line with no way down offered", (await ends()).gap < 2 && await down.isHidden());
 
@@ -3349,6 +3351,19 @@ export async function testPhonePage(browser, ok) {
           back.gap < 2 && after.gap < 2 && await down.isHidden() &&
           await log.evaluate((el) => window.__kept.every((one) => one.parentNode === el)), JSON.stringify({ back, after }));
 
+        const table = "| Item | A | B | C |\n|---|---|---|---|\n| " + "wide ".repeat(10) + " | 1 | 2 | 3 |";
+        await poll([], [table], 27);
+        const status = page.locator(".work-head .work-state");
+        const scroll = await log.locator(".work-md-table").evaluate(el => {
+          window.__table = el;
+          el.scrollLeft = el.scrollWidth;
+          return el.scrollLeft;
+        });
+        ok("the task header reports a writing reply", await status.innerText() === await said(page, "assistant.writing"));
+        await poll([say(table)], [], 28);
+        ok("the committed reply keeps its table and horizontal reading position",
+          scroll > 0 && await log.evaluate((el, left) => el.querySelector(".work-md-table") === window.__table &&
+            window.__table.scrollLeft === left && !el.querySelector(".work-streaming"), scroll));
         const space = await page.evaluate(() => {
           const log = document.querySelector(".work-detail .work-log");
           const wrap = log.parentElement;
@@ -3577,7 +3592,7 @@ export async function testPhonePage(browser, ok) {
       }
     });
 
-    await scene(ok, "with Computer Use on, the stop stays above a task whose log still takes over half the phone", async () => {
+    await scene(ok, "with Computer Use on, the stop shares the task header and stays available on return", async () => {
       const phone = await appPhone(browser, { bundle });
       const { page, answer } = phone;
       const title = "릴리스 레인의 빌드 캐시가 자주 깨지는 원인을 찾아 고치고 회귀 시험까지 추가하기";
@@ -3595,11 +3610,12 @@ export async function testPhonePage(browser, ok) {
           const stop = document.getElementById("phone-cu-stop").getBoundingClientRect();
           return {
             share: document.querySelector(".work-detail .work-log").getBoundingClientRect().height / innerHeight,
-            stop: stop.height, inside: stop.top >= 0 && stop.right <= innerWidth,
+            stop: stop.height, inside: stop.top >= 0 && stop.right <= innerWidth &&
+              stop.bottom <= document.querySelector(".work-head").getBoundingClientRect().bottom,
           };
         });
-        ok("the stop keeps a 44px target in reach and the log keeps over 55% of the height beside the composer, under a long title",
-          space.share >= 0.55 && space.stop >= 44 && space.inside && !phone.faults.length, JSON.stringify(space));
+        ok("the stop keeps a 44px target inside the header and the transcript takes over 60% of the phone",
+          space.share >= 0.60 && space.stop >= 44 && space.inside && !phone.faults.length, JSON.stringify(space));
         const targets = await page.evaluate(() => {
           const size = (where) => {
             const box = document.querySelector(where)?.getBoundingClientRect();
@@ -3623,6 +3639,12 @@ export async function testPhonePage(browser, ok) {
           folded === 0 && (await header.innerText()).includes(title) &&
           await links.isVisible() && (await links.innerText()).includes("회귀 시험 추가") &&
           await page.locator(".work-title").getAttribute("aria-expanded") === "true", String(folded));
+        await header.locator("#phone-cu-stop").click();
+        await answer("/api/cu/stop", 200, { stopped: true });
+        ok("the stop still reports its result in the open conversation", await header.locator("#phone-cu-state").isVisible());
+        await page.locator(".work-back").click();
+        ok("the same stop returns to the bar on leaving the task",
+          await page.locator("#phone-cu-stop").count() === 1 && await page.locator(".phone-bar #phone-cu-stop").isVisible());
       } finally { await phone.close(); }
     });
 
@@ -7374,7 +7396,7 @@ export async function testPhonePage(browser, ok) {
       } finally { await phone.close(); }
     });
 
-    await scene(ok, "assistant user bubbles omit the visible self label while preserving VoiceOver authorship, Work headers, play, photo, escaping and live updates", async () => {
+    await scene(ok, "both chats keep user bubbles compact and preserve VoiceOver authorship, times, play, photo, escaping and live updates", async () => {
       const endpoint = "/api/assistant";
       const assistant = { key: "self-label-1", scope: "chat-self", agent: "claude",
         providers: [{ id: "claude", name: "Claude" }], automation: true, direct: true };
@@ -7384,7 +7406,7 @@ export async function testPhonePage(browser, ok) {
       const followText = "사진도 같이 확인해 주세요.";
 
       // 1. Real rendered messages in Assistant (escaped user text, play action, photo attachment, live update)
-      //    and untouched Work messages.
+      //    and the same self label on a task.
       {
         const phone = await appPhone(browser, { bundle, viewport: { width: 390, height: 844 }, colorScheme: "dark", locale: "ko-KR" });
         const { page, answer, sent } = phone;
@@ -7392,7 +7414,7 @@ export async function testPhonePage(browser, ok) {
           await answer("/api/status", 200, { name: "PC" });
           await answer("/api/panes", 200, { ...instructList(NOW, [pane]), workVersion: 2, canReview: true, assistant });
 
-          // Work detail user message must keep its visible `.work-sub` header.
+          // The task header also switches on per-message times.
           await expandProjects(page);
           await page.locator(".work-card").first().click();
           await answer("/api/panes/history", 200, { seat: pane.review.seat, page: {
@@ -7407,14 +7429,19 @@ export async function testPhonePage(browser, ok) {
             const user = document.querySelector('.work-detail .work-message[data-role="user"]');
             const bot = document.querySelector('.work-detail .work-message[data-role="assistant"]');
             return {
-              userSub: user?.querySelector(".work-sub")?.innerText ?? "",
+              mine: user?.getAttribute("aria-label"),
+              compact: !user?.querySelector(".work-sub")?.getClientRects().length,
               userText: user?.querySelector("p")?.innerText ?? "",
               botSub: bot?.querySelector(".work-sub")?.innerText ?? "",
             };
           });
-          ok("Work detail messages keep their visible speaker headers",
-            workState.userSub.includes(meKo) && workState.userText === "작업 확인해 줘" && workState.botSub.toLowerCase().includes("codex"),
-            JSON.stringify(workState));
+          ok("the task keeps the author's name accessible without repeating it above the user's words",
+            workState.mine === meKo && workState.compact && workState.userText === "작업 확인해 줘" &&
+            workState.botSub.toLowerCase().includes("codex"), JSON.stringify(workState));
+          await page.locator(".work-title").click();
+          const stamp = page.locator('.work-detail .work-message[data-role="user"] .work-sub');
+          ok("expanding the heading reveals the time of the user's message",
+            await stamp.isVisible() && (await stamp.innerText()).includes(meKo) && /\d/.test(await stamp.innerText()));
 
           // Switch to Assistant tab.
           await page.locator(".work-back").click();

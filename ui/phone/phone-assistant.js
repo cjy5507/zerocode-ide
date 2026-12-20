@@ -4803,10 +4803,9 @@ self.phoneAssistant = function phoneAssistant(context) {
       const mine = item.role === "user";
       let message;
       if (mine) {
-        message = node("article", "work-message", node("p", "", item.text));
-        message.setAttribute("aria-label", t("work.me"));
+        message = context.userMessage(item.text);
       } else {
-        const head = node("div", "work-sub", node("span", "work-bot-name", speakerName()));
+        const head = context.replyHead(speakerName());
         if (device && binding?.direct && binding.copyReply) {
           const copy = button("work-icon work-copy-reply", t("work.copy"), async event => {
             if (!event.isTrusted || copy.disabled || turns[index] !== item) return;
@@ -4861,7 +4860,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     if (teamReport) parts.splice(teamReport.turn + 1, 0, teamReport.node);
     if (live || (waiting && !teamReport)) {
       if (!stream) {
-        stream = node("article", "work-message work-stream", node("div", "work-sub", node("span", "work-bot-name", speakerName())),
+        stream = node("article", "work-message work-stream", context.replyHead(speakerName()),
           node("p", "work-tool-pill"), node("div", "work-prose"));
         stream.dataset.role = "assistant";
       }
