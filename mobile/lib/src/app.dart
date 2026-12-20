@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 
+import 'computer_picker.dart';
 import 'controller.dart';
 import 'direct_assistant.dart';
 import 'direct_connect.dart';
@@ -38,14 +39,21 @@ class ZeroIdeApp extends StatelessWidget {
   final ThemeMode themeMode;
 
   Widget _chat(BuildContext context, int session, VoidCallback onReload) {
-    return page(context, (run) {
+    final direct = controller.direct;
+    final chat = page(context, (run) {
       final bridge = controller.attachPage(session, run);
-      final direct = controller.direct;
       if (direct != null) {
         bridge.openAccounts = () => DirectConnections.show(context, direct);
       }
       return bridge;
     }, onReload);
+    if (direct == null) return chat;
+    return Column(
+      children: [
+        _LocalReadouts(direct: direct),
+        Expanded(child: chat),
+      ],
+    );
   }
 
   @override
@@ -65,6 +73,9 @@ class ZeroIdeApp extends StatelessWidget {
           Loading() => const _Waiting(),
           Start(:final notice) => StartScreen(
             notice: notice,
+            computers: controller.computers.isNotEmpty && notice != Notice.storeBusy && notice != Notice.eraseFailed
+                ? ComputerPicker(controller: controller)
+                : null,
             direct: controller.direct,
             onScan: controller.scan,
             onStandalone: controller.direct == null ? null : controller.openStandalone,
@@ -86,6 +97,7 @@ class ZeroIdeApp extends StatelessWidget {
           Paired(:final session, :final route, :final incompatible) => PairedScreen(
             key: ValueKey(session),
             route: route,
+            computers: ComputerPicker(controller: controller),
             incompatible: incompatible,
             onForget: controller.forget,
             direct: controller.direct,
@@ -101,6 +113,7 @@ class ZeroIdeApp extends StatelessWidget {
           ),
           Reapproval(:final checking, :final check) => ReapprovalScreen(
             checking: checking,
+            computers: ComputerPicker(controller: controller),
             check: check,
             onCheck: controller.checkApproval,
             onForget: controller.forget,
@@ -109,6 +122,47 @@ class ZeroIdeApp extends StatelessWidget {
       ),
     );
   }
+}
+
+/// A native, dismissible readout outside the chat transcript and its WebView.
+class _LocalReadouts extends StatelessWidget {
+  const _LocalReadouts({required this.direct});
+
+  final DirectAssistantService direct;
+
+  @override
+  Widget build(BuildContext context) => ValueListenableBuilder<List<String>>(
+    valueListenable: direct.localReadouts,
+    builder: (context, values, _) {
+      if (values.isEmpty) return const SizedBox.shrink();
+      final room = MediaQuery.sizeOf(context).height - MediaQuery.viewInsetsOf(context).bottom;
+      return Material(
+        color: Palette.of(context).deck,
+        child: ConstrainedBox(
+          constraints: BoxConstraints(maxHeight: (room * 0.3).clamp(48.0, 280.0)),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(
+                child: SingleChildScrollView(
+                  padding: const EdgeInsets.all(12),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(Words.of(context)('direct.onDevice'), style: Theme.of(context).textTheme.labelLarge),
+                      const SizedBox(height: 4),
+                      SelectableText(values.join('\n\n')),
+                    ],
+                  ),
+                ),
+              ),
+              CloseButton(onPressed: direct.dismissReadouts),
+            ],
+          ),
+        ),
+      );
+    },
+  );
 }
 
 class _Waiting extends StatelessWidget {
@@ -249,6 +303,7 @@ class StartScreen extends StatelessWidget {
   const StartScreen({
     super.key,
     this.notice,
+    this.computers,
     this.direct,
     required this.onScan,
     this.onStandalone,
@@ -258,6 +313,7 @@ class StartScreen extends StatelessWidget {
   });
 
   final Notice? notice;
+  final Widget? computers;
   final DirectAssistantService? direct;
   final VoidCallback onScan;
 
@@ -345,6 +401,7 @@ class StartScreen extends StatelessWidget {
             const SizedBox(height: 20),
             Semantics(header: true, child: Text(words('drawer.pc'), style: Theme.of(context).textTheme.titleSmall)),
             const SizedBox(height: 8),
+            ?computers,
             OutlinedButton.icon(
               onPressed: onScan,
               icon: const Icon(Icons.qr_code_scanner),
@@ -405,6 +462,7 @@ class StartScreen extends StatelessWidget {
               ),
           ],
           const SizedBox(height: 24),
+          ?computers,
           FilledButton.icon(
             onPressed: onScan,
             icon: const Icon(Icons.qr_code_scanner),
@@ -548,6 +606,7 @@ class PairedScreen extends StatefulWidget {
   const PairedScreen({
     super.key,
     required this.route,
+    this.computers,
     this.incompatible = false,
     required this.onForget,
     this.direct,
@@ -556,6 +615,7 @@ class PairedScreen extends StatefulWidget {
   });
 
   final PcRoute route;
+  final Widget? computers;
   final bool incompatible;
   final Future<void> Function() onForget;
 
@@ -572,7 +632,7 @@ class _PairedScreenState extends State<PairedScreen> {
   int _page = 0;
 
   Future<void> _confirmForget() async {
-    if (await confirmForget(context)) await widget.onForget();
+    if (await confirmForget(context) && mounted) await widget.onForget();
   }
 
   @override
@@ -641,27 +701,37 @@ class _PairedScreenState extends State<PairedScreen> {
               backgroundColor: palette.abyss,
               shape: const Border(),
               automaticallyImplyLeading: false,
-              // The badge opens the drawer: no button of its own takes the bar.
-              title: direct == null
-                  ? RouteBadge(route: widget.route)
-                  : Builder(
-                      builder: (context) => Semantics(
-                        button: true,
-                        hint: words('drawer.open'),
-                        child: InkWell(
-                          customBorder: const StadiumBorder(),
-                          onTap: () => Scaffold.of(context).openDrawer(),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              const Icon(Icons.menu),
-                              const SizedBox(width: 8),
-                              Flexible(child: RouteBadge(route: widget.route)),
-                            ],
+              titleSpacing: 12,
+              title: Row(
+                children: [
+                  Flexible(
+                    child: direct == null
+                        ? RouteBadge(route: widget.route)
+                        : Builder(
+                            builder: (context) => Semantics(
+                              button: true,
+                              hint: words('drawer.open'),
+                              child: InkWell(
+                                customBorder: const StadiumBorder(),
+                                onTap: () => Scaffold.of(context).openDrawer(),
+                                child: ConstrainedBox(
+                                  constraints: const BoxConstraints(minHeight: kMinInteractiveDimension),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      const Icon(Icons.menu),
+                                      const SizedBox(width: 6),
+                                      Flexible(child: RouteBadge(route: widget.route)),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ),
                           ),
-                        ),
-                      ),
-                    ),
+                  ),
+                  if (widget.computers != null) Flexible(child: widget.computers!),
+                ],
+              ),
               actions: [
                 if (direct == null)
                   IconButton(
@@ -780,8 +850,16 @@ class _ReloadingState extends State<_Reloading> {
 /// nothing of the page shows here, and the phone asks the PC only when the
 /// person presses to check.
 class ReapprovalScreen extends StatelessWidget {
-  const ReapprovalScreen({super.key, this.checking = false, this.check, required this.onCheck, required this.onForget});
+  const ReapprovalScreen({
+    super.key,
+    this.checking = false,
+    this.check,
+    this.computers,
+    required this.onCheck,
+    required this.onForget,
+  });
 
+  final Widget? computers;
   final bool checking;
   final ApprovalCheck? check;
   final Future<void> Function() onCheck;
@@ -796,6 +874,7 @@ class ReapprovalScreen extends StatelessWidget {
       appBar: AppBar(title: Text(words('app.title'))),
       body: _Sheet(
         children: [
+          if (computers != null && !checking) computers!,
           _Heading(words('reapproval.heading')),
           const SizedBox(height: 12),
           Text(words('reapproval.help'), style: TextStyle(color: palette.mist, fontSize: 14, height: 1.5)),

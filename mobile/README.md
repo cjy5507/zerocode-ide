@@ -24,11 +24,26 @@ instead. Switching tabs keeps the draft and stops live voice capture.
    time and last four characters of the device ID, especially for two phones
    with the same name. Turn on **Full mobile access** and confirm the scope
    once. Only do this for a phone you trust.
-3. In **Work**, open a task to read its conversation, tools and changes.
+3. In **Work**, tap a project to expand it, then a task to see its conversation,
+   tools and changes. The agent name opens the full title and related tasks.
    A session without a readable structured log still shows its status.
    A running agent that supports steering can receive follow-ups immediately.
    Other sessions keep a draft until you send it. Selecting a different
    device is explicit. Stopping Computer Use leaves the agents running.
+
+Use the computer name at the top to switch PCs or scan another QR code.
+The app remembers each PC separately. Only the selected PC receives requests.
+After switching, check its name and route before approving work. Identical
+names have a short identifier. The QR match number still requires independent
+confirmation. A reconnect never selects a different PC. Losing or forgetting
+one pairing keeps the others, and the phone asks which one to open next.
+
+Projects start collapsed. The count and status show where attention is
+needed. Search opens matches across the selected PC. Clearing search restores
+your open projects. The new task button sits beside search. A phone draft
+remains local while checking the same conversation. Switching computers closes
+the page, so the app asks first when it detects unsent input. A PC restart
+can require a fresh access grant even when the pairing is still saved.
 
 The PC grant covers work history, answers, individual bot approvals,
 instructions, stopping Computer Use, new tasks and available IDE assistants. History may contain
@@ -107,6 +122,16 @@ phone out. The app never imports the PC's rotating tokens.
   account alone does not grant a project access to the Gemini API. If the
   phone says Google sign-in is not enabled in this version, changing phone
   permissions will not help. The publisher must configure the signed build.
+  With the app's Google login, phone reads appear in a temporary panel. Dismiss
+  it or send the next message to clear it. Gemini receives the action status.
+  Your messages, explicit attachments and choices still go to Gemini. Saved
+  notes and reopened history stay local. For calls, pick a contact and check
+  the number on the confirmation card. Automatic photo sharing, custom MCP
+  schemas and screen inspection are unavailable with this login.
+  Follow the [Gemini API terms](https://ai.google.dev/gemini-api/terms).
+  Use this integration for adult professional or development work. Free-tier
+  messages and attachments can be reviewed. Keep personal, confidential
+  and sensitive information out of requests.
 - **Codex:** the ChatGPT browser and device-code options require explicit
   opt-in. Both use the ChatGPT session, not a second API key exchange.
   Only enter a device code you requested yourself, on the OpenAI page.
@@ -522,15 +547,20 @@ Account selection is not proof of Gemini access: check the first reply too.
   optional quota project for native OAuth Gemini requests. Only use a project
   the account is allowed to charge. Do not distribute desktop credentials or
   a PC session with the app.
-- **Antigravity route (no registered app client):** passing
-  `--dart-define=ZEROCODE_GOOGLE_OAUTH_CLIENT_SECRET=<secret>` enables the
-  existing desktop-style Google sign-in on the phone. It uses the Antigravity
-  public client `1071006060591-…`, the `http://localhost:51121` loopback
-  callback, and Code Assist, the same path Artex's proxy runs on a PC. The
-  secret must belong to that client, is a build input only, and is never
-  committed. The native registration above stays the preferred route.
+- **Standalone assistant.** Google sign-in and Gemini API keys use the public
+  Gemini API on the phone. No PC, Antigravity credential or relay is required.
+  An old Code Assist login cannot be used for this connection. Sign in again
+  with the registered mobile app or provide a Gemini API key. The phone access
+  switch and individual OS permissions still apply.
 
-Before distributing, test the signed build on both platforms: cancel at
+For an assistant-only client, select the [AI agent designation](https://support.google.com/cloud/answer/15549257)
+and keep unrelated sign-ins separate. While OAuth is in testing, add only
+the developer accounts that will test the app. Enable the Gemini API and
+declare the SDK's basic sign-in scopes and the Gemini scope requested by
+the app. A quota project requires the tester to have permission to use it.
+Review Google verification, eligible regions and billing before publishing.
+
+Before distributing, test the signed build on both platforms. Cancel at
 account selection, retry, grant Gemini access, send a message, restart,
 and disconnect. Verify that the phone access switch did not change and
 that the Work connection stayed separate. In an unconfigured build, the

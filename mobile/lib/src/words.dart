@@ -24,7 +24,7 @@ class Words {
     'ko': {
       'app.title': 'ZeroIDE Mobile',
       'start.heading': 'PC와 연결하기',
-      'start.help': 'PC의 ZeroIDE에서 모바일 앱 연결을 켜고 QR 코드를 스캔하세요.',
+      'start.help': 'PC의 ZeroCode에서 모바일 앱 연결을 켜고 QR 코드를 스캔하세요.',
       'start.intro': 'PC 없이 이 폰에서 쓸 비서를 선택하세요.',
       'start.scan': 'QR 코드 스캔',
       'start.settings': '설정',
@@ -74,6 +74,12 @@ class Words {
       'drawer.pcWork':
           'PC 작업 제어는 작업 탭에서 사용합니다. 이 폰을 PC와 연결해 허용하면 개인 비서에서도 Claude Code 같은 IDE 에이전트를 선택할 수 있으며, PC 연결이 필요하고 활성 계정은 PC에 그대로 남습니다.',
       'drawer.pc': 'PC 연결',
+      'pc.list': '연결한 PC',
+      'pc.add': 'PC 추가',
+      'pc.active': '사용 중',
+      'pc.switchTitle': 'PC를 전환할까요?',
+      'pc.switchBody': '현재 화면을 닫으면 보내지 않은 내용이 사라집니다. 이전 PC의 입력이나 승인은 새 PC에 전달되지 않습니다.',
+      'pc.proceed': '화면 닫고 계속',
       'drawer.newTask': '새 작업',
       'drawer.open': '메뉴 열기',
       'direct.heading': 'AI에 직접 연결하기',
@@ -85,6 +91,10 @@ class Words {
       'direct.google': 'Google로 로그인',
       'direct.noGoogleClient':
           '이 버전에는 앱 배포자의 Google 로그인 등록이 빠져 있어 Google 로그인을 사용할 수 없습니다(계정이나 권한 문제가 아닙니다). 아래에 Gemini API 키를 입력해 연결하세요.',
+      'direct.geminiNote': '이 폰에서 Gemini API를 사용합니다. 사용량은 Antigravity 구독과 별도로 계산됩니다.',
+      'direct.onDevice': '이 폰에서만 보이는 결과',
+      'direct.googlePrivacy':
+          'Google 로그인은 만 18세 이상 업무·개발용입니다. 무료로 보낸 메시지와 첨부 파일은 Google이 검토할 수 있습니다. 개인정보나 기밀은 보내지 마세요. 폰 조회 결과는 기기에만 표시됩니다.',
       'direct.openRouterNote': 'OpenRouter는 별도 요금이 청구되는 외부 서비스이며, 기존 구독과 무관합니다.',
       'direct.key': 'API 키',
       'direct.keyHint': '키는 이 폰의 키체인에만 저장됩니다.',
@@ -167,9 +177,9 @@ class Words {
       'notice.unreadable': '저장된 연결을 읽지 못해 지웠습니다. 다시 연결하세요.',
       'notice.eraseFailed': '저장된 연결을 지우지 못했습니다. 다시 시도하세요.',
       'notice.storeBusy': '저장된 연결을 지금은 읽지 못했습니다. 다시 시도하거나, 이 PC를 잊고 새로 연결하세요.',
-      'paired.incompatible': "PC의 ZeroIDE가 이 앱과 맞지 않아 이 폰에서 보내는 작업을 막았습니다. PC의 ZeroIDE나 이 앱을 업데이트하세요.",
+      'paired.incompatible': "PC의 ZeroCode가 이 앱과 맞지 않아 이 폰에서 보내는 작업을 막았습니다. PC의 ZeroCode나 이 앱을 업데이트하세요.",
       'reapproval.heading': 'PC에서 이 폰을 다시 승인하세요',
-      'reapproval.help': 'PC의 ZeroIDE 설정에서 모바일 앱 연결을 열고 이 폰을 승인한 뒤 다시 확인을 누르세요. 승인하기 전에는 이 폰에 PC의 내용을 보여 주지 않습니다.',
+      'reapproval.help': 'PC의 ZeroCode 설정에서 모바일 앱 연결을 열고 이 폰을 승인한 뒤 다시 확인을 누르세요. 승인하기 전에는 이 폰에 PC의 내용을 보여 주지 않습니다.',
       'reapproval.check': '다시 확인',
       'reapproval.checking': 'PC에 확인하고 있습니다.',
       'reapproval.waiting': 'PC가 아직 이 폰을 다시 승인하지 않았습니다.',
@@ -182,7 +192,7 @@ class Words {
     'en': {
       'app.title': 'ZeroIDE Mobile',
       'start.heading': 'Connect to your PC',
-      'start.help': 'Turn on the mobile app link in ZeroIDE on your PC and scan the QR code.',
+      'start.help': 'Turn on the mobile app link in ZeroCode on your PC and scan the QR code.',
       'start.intro': 'Choose an assistant on this phone. You can chat without a PC.',
       'start.scan': 'Scan QR code',
       'start.settings': 'Settings',
@@ -234,6 +244,13 @@ class Words {
       'drawer.pcWork':
           'Use Work to control PC tasks. Once this phone is paired and allowed on the PC, you can also select IDE agents (such as Claude Code) in Assistant; they require the PC and keep their active account there.',
       'drawer.pc': 'PC connection',
+      'pc.list': 'Paired computers',
+      'pc.add': 'Add computer',
+      'pc.active': 'Selected',
+      'pc.switchTitle': 'Switch computers?',
+      'pc.switchBody':
+          'Closing this view discards unsent drafts. Messages and approvals stay with their original computer.',
+      'pc.proceed': 'Close and continue',
       'drawer.newTask': 'New task',
       'drawer.open': 'Open menu',
       'direct.heading': 'Connect an AI directly',
@@ -246,6 +263,10 @@ class Words {
       'direct.google': 'Sign in with Google',
       'direct.noGoogleClient':
           'Google sign-in is unavailable in this version because app publisher registration is missing (this is not an account or permission issue). Use a Gemini API key below instead.',
+      'direct.geminiNote': 'This phone uses the Gemini API. Usage is separate from your Antigravity subscription.',
+      'direct.onDevice': 'Only on this phone',
+      'direct.googlePrivacy':
+          'Google sign-in is for work and development, ages 18+. Google may review messages and attachments on the free tier. Keep personal and confidential data out. Phone results stay on this device.',
       'direct.openRouterNote': 'OpenRouter is billed separately and does not use your existing subscription.',
       'direct.key': 'API key',
       'direct.keyHint': 'The key is kept only in this phone\'s keychain.',
@@ -343,10 +364,10 @@ class Words {
       'notice.eraseFailed': 'The saved pairing could not be erased. Try again.',
       'notice.storeBusy': 'The saved pairing cannot be read right now. Try again, or forget the PC and pair again.',
       'paired.incompatible':
-          "The PC's ZeroIDE does not match this app, so this phone sends no actions. Update ZeroIDE on the PC or this app.",
+          "The PC's ZeroCode does not match this app, so this phone sends no actions. Update ZeroCode on the PC or this app.",
       'reapproval.heading': 'Approve this phone again on your PC',
       'reapproval.help':
-          'In ZeroIDE Settings on the PC, open the mobile app link, approve this phone, then tap Check again. Until then, this phone shows nothing from the PC.',
+          'In ZeroCode Settings on the PC, open the mobile app link, approve this phone, then tap Check again. Until then, this phone shows nothing from the PC.',
       'reapproval.check': 'Check again',
       'reapproval.checking': 'Asking the PC.',
       'reapproval.waiting': 'The PC has not approved this phone again yet.',
@@ -359,7 +380,7 @@ class Words {
     'ja': {
       'app.title': 'ZeroIDE Mobile',
       'start.heading': 'PCと接続',
-      'start.help': 'PCのZeroIDEでモバイルアプリ接続をオンにしてQRコードを読み取ってください。',
+      'start.help': 'PCのZeroCodeでモバイルアプリ接続をオンにしてQRコードを読み取ってください。',
       'start.intro': 'この端末で使うアシスタントを選んでください。PCなしでも会話できます。',
       'start.scan': 'QRコードを読み取る',
       'start.settings': '設定',
@@ -409,6 +430,12 @@ class Words {
       'drawer.pcWork':
           'PC のタスク操作は作業タブで使います。この端末を PC とペアリングして許可すると、アシスタントでも Claude Code などの IDE エージェントを選択できます（PC が必要で、有効なアカウントは PC 側に残ります）。',
       'drawer.pc': 'PC 接続',
+      'pc.list': '接続済みの PC',
+      'pc.add': 'PC を追加',
+      'pc.active': '選択中',
+      'pc.switchTitle': 'PC を切り替えますか？',
+      'pc.switchBody': 'この画面を閉じると未送信の下書きが消えます。メッセージや承認は別の PC に転送されません。',
+      'pc.proceed': '閉じて続ける',
       'drawer.newTask': '新しい作業',
       'drawer.open': 'メニューを開く',
       'direct.heading': 'AI に直接接続',
@@ -420,6 +447,10 @@ class Words {
       'direct.google': 'Google でログイン',
       'direct.noGoogleClient':
           'このバージョンにはアプリ配布元の Google ログイン登録が含まれていないため、Google ログインは使えません（アカウントや権限の問題ではありません）。下の Gemini API キーで接続してください。',
+      'direct.geminiNote': 'この端末では Gemini API を使います。使用量は Antigravity のサブスクリプションとは別に計算されます。',
+      'direct.onDevice': 'この端末にのみ表示',
+      'direct.googlePrivacy':
+          'Google ログインは 18 歳以上の業務・開発用です。無料枠では Google がメッセージや添付ファイルを確認する場合があります。個人情報や機密情報は送らないでください。端末の照会結果は端末内に留まります。',
       'direct.openRouterNote': 'OpenRouterは別料金の外部サービスであり、既存のサブスクリプションとは無関係です。',
       'direct.key': 'API キー',
       'direct.keyHint': 'キーはこの端末のキーチェーンにだけ保存されます。',
@@ -502,9 +533,9 @@ class Words {
       'notice.unreadable': '保存した接続情報を読み取れなかったため、削除しました。もう一度接続してください。',
       'notice.eraseFailed': '保存した接続情報を削除できませんでした。もう一度試してください。',
       'notice.storeBusy': '保存した接続情報を今は読み取れません。もう一度試すか、このPCの登録を解除して接続し直してください。',
-      'paired.incompatible': "PCのZeroIDEがこのアプリと合わないため、この端末からの操作を止めています。PCのZeroIDEかこのアプリを更新してください。",
+      'paired.incompatible': "PCのZeroCodeがこのアプリと合わないため、この端末からの操作を止めています。PCのZeroCodeかこのアプリを更新してください。",
       'reapproval.heading': 'PCでこの端末をもう一度承認してください',
-      'reapproval.help': 'PCのZeroIDEの設定でモバイルアプリ接続を開いてこの端末を承認し、「もう一度確認」を押してください。承認するまで、この端末にはPCの内容を表示しません。',
+      'reapproval.help': 'PCのZeroCodeの設定でモバイルアプリ接続を開いてこの端末を承認し、「もう一度確認」を押してください。承認するまで、この端末にはPCの内容を表示しません。',
       'reapproval.check': 'もう一度確認',
       'reapproval.checking': 'PCに確認しています。',
       'reapproval.waiting': 'PCはまだこの端末を再承認していません。',
@@ -517,7 +548,7 @@ class Words {
     'zh': {
       'app.title': 'ZeroIDE Mobile',
       'start.heading': '连接电脑',
-      'start.help': '在电脑上的 ZeroIDE 中打开移动应用连接并扫描二维码。',
+      'start.help': '在电脑上的 ZeroCode 中打开移动应用连接并扫描二维码。',
       'start.intro': '选择在这台手机上使用的助手。没有电脑也可以对话。',
       'start.scan': '扫描二维码',
       'start.settings': '设置',
@@ -564,6 +595,12 @@ class Words {
       'drawer.pcWork':
           '电脑任务控制位于“工作”标签页。与电脑配对并获批后，也可在“助手”中选择 Claude Code 等 IDE 代理（需要连接电脑，当前账号仍留在电脑端）。',
       'drawer.pc': 'PC 连接',
+      'pc.list': '已配对的电脑',
+      'pc.add': '添加电脑',
+      'pc.active': '当前选择',
+      'pc.switchTitle': '切换电脑？',
+      'pc.switchBody': '关闭此页面会丢失未发送的草稿。消息和审批不会转发到另一台电脑。',
+      'pc.proceed': '关闭并继续',
       'drawer.newTask': '新任务',
       'drawer.open': '打开菜单',
       'direct.heading': '直接连接 AI',
@@ -574,6 +611,9 @@ class Words {
       'direct.codeHint': '浏览器显示的代码',
       'direct.google': '使用 Google 登录',
       'direct.noGoogleClient': '此版本缺少应用发布方的 Google 登录注册，因此无法使用 Google 登录（并非账号或权限问题）。请在下方使用 Gemini API 密钥连接。',
+      'direct.geminiNote': '此手机使用 Gemini API。用量与 Antigravity 订阅分开计算。',
+      'direct.onDevice': '仅在此设备上显示',
+      'direct.googlePrivacy': 'Google 登录仅供年满 18 岁的用户用于工作和开发。Google 可能会审核免费额度下的消息和附件。请勿发送个人信息或机密信息。手机查询结果仅保留在本机。',
       'direct.openRouterNote': 'OpenRouter 单独计费，与你现有的订阅无关。',
       'direct.key': 'API 密钥',
       'direct.keyHint': '密钥只保存在本机钥匙串中。',
@@ -656,9 +696,9 @@ class Words {
       'notice.unreadable': '无法读取保存的配对信息，已将其删除。请重新连接。',
       'notice.eraseFailed': '无法删除保存的配对信息。请重试。',
       'notice.storeBusy': '暂时无法读取保存的配对信息。请重试，或忘记这台电脑后重新连接。',
-      'paired.incompatible': "电脑上的 ZeroIDE 与本应用不兼容，因此这台手机不会发送操作。请更新电脑上的 ZeroIDE 或本应用。",
+      'paired.incompatible': "电脑上的 ZeroCode 与本应用不兼容，因此这台手机不会发送操作。请更新电脑上的 ZeroCode 或本应用。",
       'reapproval.heading': '请在电脑上重新批准这台手机',
-      'reapproval.help': '请在电脑上的 ZeroIDE 设置中打开移动应用连接，批准这台手机，然后点按“重新检查”。批准之前，这台手机不会显示电脑上的任何内容。',
+      'reapproval.help': '请在电脑上的 ZeroCode 设置中打开移动应用连接，批准这台手机，然后点按“重新检查”。批准之前，这台手机不会显示电脑上的任何内容。',
       'reapproval.check': '重新检查',
       'reapproval.checking': '正在向电脑确认。',
       'reapproval.waiting': '电脑尚未重新批准这台手机。',
@@ -671,7 +711,7 @@ class Words {
     'es': {
       'app.title': 'ZeroIDE Mobile',
       'start.heading': 'Conectar con tu PC',
-      'start.help': 'Activa el enlace con la app móvil en ZeroIDE en tu PC y escanea el código QR.',
+      'start.help': 'Activa el enlace con la app móvil en ZeroCode en tu PC y escanea el código QR.',
       'start.intro': 'Elige un asistente en este teléfono. Puedes chatear sin PC.',
       'start.scan': 'Escanear código QR',
       'start.settings': 'Ajustes',
@@ -725,6 +765,13 @@ class Words {
       'drawer.pcWork':
           'Usa Trabajo para controlar las tareas del PC. Al emparejar y permitir este teléfono en el PC, también puedes elegir agentes del IDE (como Claude Code) en Asistente; requieren el PC y la cuenta activa permanece allí.',
       'drawer.pc': 'Conexión con el PC',
+      'pc.list': 'Ordenadores vinculados',
+      'pc.add': 'Añadir ordenador',
+      'pc.active': 'Seleccionado',
+      'pc.switchTitle': '¿Cambiar de ordenador?',
+      'pc.switchBody':
+          'Al cerrar esta vista se pierden los borradores sin enviar. Los mensajes y permisos se quedan en el equipo original.',
+      'pc.proceed': 'Cerrar y continuar',
       'drawer.newTask': 'Nueva tarea',
       'drawer.open': 'Abrir menú',
       'direct.heading': 'Conecta una IA directamente',
@@ -737,6 +784,11 @@ class Words {
       'direct.google': 'Iniciar sesión con Google',
       'direct.noGoogleClient':
           'El inicio de sesión con Google no está disponible en esta versión porque falta el registro del editor de la app (no es un problema de cuenta ni de permisos). Usa una clave de API de Gemini abajo.',
+      'direct.geminiNote':
+          'Este teléfono usa la API de Gemini. Su uso se calcula por separado de la suscripción a Antigravity.',
+      'direct.onDevice': 'Solo en este teléfono',
+      'direct.googlePrivacy':
+          'El acceso con Google es para trabajo y desarrollo a partir de los 18 años. Google puede revisar mensajes y adjuntos del nivel gratuito. Evita datos personales y confidenciales. Los resultados del teléfono se quedan en él.',
       'direct.openRouterNote': 'OpenRouter se factura aparte y no usa tu suscripción existente.',
       'direct.key': 'Clave de API',
       'direct.keyHint': 'La clave se guarda solo en el llavero de este teléfono.',
@@ -836,10 +888,10 @@ class Words {
       'notice.storeBusy':
           'Ahora no se puede leer la vinculación guardada. Vuelve a intentarlo, u olvida el PC y vincúlalo de nuevo.',
       'paired.incompatible':
-          "El ZeroIDE del PC no es compatible con esta app, así que este teléfono no envía acciones. Actualiza ZeroIDE en el PC o esta app.",
+          "El ZeroCode del PC no es compatible con esta app, así que este teléfono no envía acciones. Actualiza ZeroCode en el PC o esta app.",
       'reapproval.heading': 'Vuelve a aprobar este teléfono en tu PC',
       'reapproval.help':
-          'En los Ajustes de ZeroIDE del PC, abre el enlace con la app móvil, aprueba este teléfono y luego toca Comprobar de nuevo. Hasta entonces, este teléfono no muestra nada del PC.',
+          'En los Ajustes de ZeroCode del PC, abre el enlace con la app móvil, aprueba este teléfono y luego toca Comprobar de nuevo. Hasta entonces, este teléfono no muestra nada del PC.',
       'reapproval.check': 'Comprobar de nuevo',
       'reapproval.checking': 'Consultando al PC.',
       'reapproval.waiting': 'El PC todavía no ha vuelto a aprobar este teléfono.',

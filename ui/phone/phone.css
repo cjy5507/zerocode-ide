@@ -878,27 +878,50 @@ body.work-mode:has(:is(.work-detail, .work-private, .work-settings)) .phone-mach
   padding-block: var(--space-2);
 }
 .work-log { padding-block: var(--work-fade) var(--space-3); }
-.work-folder {
+.work-list-head { flex: none; min-height: var(--work-hit); margin-block: var(--space-1); }
+.work-list-head .work-heading { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.work-actions .work-primary {
+  margin: 0;
+  width: auto;
+  padding: var(--space-2) var(--space-3);
   font: var(--type-heading-14);
-  color: var(--ink-mist);
-  padding-block: var(--space-3) var(--space-1);
+  border-radius: var(--radius-pill);
   --work-icon: var(--space-4);
 }
-.work-folder span { font: var(--type-label-12); }
+.work-project + .work-project { border-top: var(--work-keyline); }
+.work-folder {
+  width: 100%;
+  justify-content: flex-start;
+  font: var(--type-heading-16);
+  gap: var(--space-2);
+  padding-block: var(--space-3);
+  --work-icon: var(--space-4);
+}
+.work-folder > svg { color: var(--ink-mist); }
+.work-folder[aria-expanded="true"] > svg:first-child { transform: rotate(90deg); }
+.work-folder strong {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.work-folder .work-state { flex: none; margin-inline-start: auto; font: var(--type-label-12); white-space: nowrap; }
+.work-count {
+  flex: none;
+  margin-inline-end: auto;
+  color: var(--ink-mist);
+  font: var(--type-label-12);
+  font-variant-numeric: tabular-nums;
+}
 .work-card, .work-activity {
   justify-content: flex-start;
   width: 100%;
   gap: var(--space-3);
   padding: var(--space-3) 0;
-  border-bottom: var(--work-keyline);
 }
-.work-card {
-  padding: 14px var(--space-4);
-  margin-bottom: var(--space-2);
-  border: var(--work-keyline);
-  border-radius: 18px;
-  background: var(--surface-deck);
-}
+.work-activity, .work-card + .work-card { border-top: var(--work-keyline); }
+.work-project-rows { margin-inline-start: var(--space-5); }
+.work-card { align-items: flex-start; padding-inline-end: var(--space-1); }
 .work-card time, .work-activity > svg, .work-meta, .work-sub, .work-activity time {
   color: var(--ink-mist);
   font: var(--type-copy-13);
@@ -913,7 +936,6 @@ body.work-mode:has(:is(.work-detail, .work-private, .work-settings)) .phone-mach
   height: var(--mark);
   flex: none;
 }
-.work-card .work-symbol { align-self: flex-start; }
 [data-theme="dark"] .work-tint { filter: invert(1) hue-rotate(180deg); }
 .work-symbol img, .work-mode .work-symbol svg { width: var(--mark); height: var(--mark); }
 .work-symbol text { font: var(--type-heading-14); fill: currentColor; stroke: none; }
@@ -964,8 +986,6 @@ body.work-mode:has(:is(.work-detail, .work-private, .work-settings)) .phone-mach
   margin: var(--space-2) 0 var(--space-3);
   flex: none;
 }
-.work-actions { flex: none; }
-.work-actions button { flex: 1; width: auto; border-radius: var(--radius-pill); }
 .work-task :is(.work-choice, .work-entry) { margin-top: var(--space-2); }
 .work-task .work-choice > svg:last-child { margin-left: auto; color: var(--ink-mist); }
 .work-task .work-body { overflow-wrap: anywhere; }

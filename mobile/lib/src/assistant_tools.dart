@@ -274,6 +274,7 @@ class ToolSession {
     this.mcpTools = const [],
     this.pcAvailable = false,
     this.phoneCuAvailable = false,
+    this.localResults = false,
   });
 
   final TargetPlatform platform;
@@ -289,6 +290,7 @@ class ToolSession {
   final List<ToolSpec> mcpTools;
   final bool pcAvailable;
   final bool phoneCuAvailable;
+  final bool localResults;
 
   bool get ios => platform == TargetPlatform.iOS;
 
@@ -303,7 +305,14 @@ class ToolSession {
   }
 
   /// Usable now on this phone, whatever the grant switch says.
-  bool isAvailable(ToolSpec spec) => spec.checkAvailable(this) && _needAvailable(spec.needs);
+  bool isAvailable(ToolSpec spec) {
+    // Picker tools exist to show a photo to the model. An explicit attachment
+    // still goes through the normal user message flow.
+    if (localResults && (spec.deviceAction == DeviceAction.camera || spec.deviceAction == DeviceAction.photo)) {
+      return false;
+    }
+    return spec.checkAvailable(this) && _needAvailable(spec.needs);
+  }
 
   bool _needAvailable(String? wire) {
     if (wire == null) return true;
@@ -538,16 +547,16 @@ class ToolSpec {
   /// A card stands before every tier 3 tool and every tier 2 one that asks.
   bool get asks => tier == 3 || confirm;
 
-  Map<String, dynamic> get schema =>
-      rawSchema ??
-      {
-        'type': 'object',
-        'properties': {for (final param in params) param.name: param.schema},
-        'required': [
-          for (final param in params)
-            if (param.required) param.name,
-        ],
-      };
+  Map<String, dynamic> get schema => rawSchema ?? _objectSchema(params);
+
+  static Map<String, dynamic> _objectSchema(Iterable<ToolParam> fields) => {
+    'type': 'object',
+    'properties': {for (final param in fields) param.name: param.schema},
+    'required': [
+      for (final param in fields)
+        if (param.required) param.name,
+    ],
+  };
 
   /// The arguments as the tool reads them; unknown ones are dropped.
   Map<String, dynamic> check(Map<String, dynamic> args) {
@@ -581,7 +590,19 @@ class ToolSpec {
 
   Map<String, dynamic> get anthropic => {'name': wire, 'description': description, 'input_schema': schema};
 
-  Map<String, dynamic> get gemini {
+  Map<String, dynamic> get gemini => geminiDeclaration(localResults: false);
+
+  Map<String, dynamic> geminiDeclaration({required bool localResults}) {
+    if (localResults && deviceAction == DeviceAction.dial) {
+      return {
+        'name': wire,
+        'description': 'Calls the last contact selected on this phone after the person confirms.',
+        'parameters': _objectSchema(params.where((field) => field.name != 'number')),
+      };
+    }
+    if (localResults && deviceAction == DeviceAction.contact) {
+      return {'name': wire, 'description': 'Lets the person choose a contact on this phone. The number stays local.'};
+    }
     final hasParams =
         params.isNotEmpty || (rawSchema?['properties'] is Map && (rawSchema!['properties'] as Map).isNotEmpty);
     return {'name': wire, 'description': description, if (hasParams) 'parameters': schema};

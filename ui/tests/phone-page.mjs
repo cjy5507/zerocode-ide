@@ -441,6 +441,12 @@ async function appString() {
     .replace("</body>", () => `<script>${code.join("</script><script>")}</script></body>`);
 }
 
+async function expandProjects(page) {
+  for (const button of await page.locator(".work-folder").all()) {
+    if (await button.getAttribute("aria-expanded") === "false") await button.click();
+  }
+}
+
 async function appPhone(browser, {
   bundle, string = null, viewport = { width: 390, height: 844 }, colorScheme, channel = true, locale = "ko-KR", busy = false,
   clock = true, touch = false,
@@ -681,6 +687,7 @@ export async function testPhonePage(browser, ok) {
           // Work detail prose link uses the same openLink bridge.
           const draftKept = await editor.inputValue();
           await page.locator('.work-nav button[data-tab="list"]').click();
+          await expandProjects(page);
           await page.locator(".work-card").first().click();
           await answer("/api/panes/history", 200, {
             seat: "seat-31",
@@ -852,6 +859,7 @@ export async function testPhonePage(browser, ok) {
 
           // The same links in a Work detail reply.
           await page.locator('.work-nav button[data-tab="list"]').click();
+          await expandProjects(page);
           await page.locator(".work-card").first().click();
           await answer("/api/panes/history", 200, {
             seat: "seat-32",
@@ -2762,13 +2770,34 @@ export async function testPhonePage(browser, ok) {
       try {
         await answer("/api/status", 200, { version: "test", name: "Desktop" });
         await answer("/api/panes", 200, desk(tasks));
+        const projects = page.locator(".work-folder");
+        const cards = page.locator(".work-card");
+        ok("projects start collapsed with accessible counts and no rendered task bodies",
+          await projects.count() === 2 && await cards.count() === 0 &&
+          await projects.evaluateAll((list) => list.every((row) =>
+            row.getAttribute("aria-expanded") === "false" && row.getBoundingClientRect().height >= 44)));
+        await capture("projects-collapsed");
+        await projects.first().click();
+        ok("opening one project leaves the other folded",
+          await cards.count() === 3 && await projects.last().getAttribute("aria-expanded") === "false");
+        await capture("projects-open");
+        await page.locator(".work-list-head .work-icon").click();
+        await page.locator(".work-list input[type=search]").fill("모바일 연결");
+        ok("search opens a matching task in a folded project",
+          await cards.count() === 1 && (await cards.innerText()).includes("모바일 연결 개선"));
+        await page.locator(".work-list-head .work-icon").click();
+        ok("clearing search restores the expanded project only",
+          await cards.count() === 3 && await projects.last().getAttribute("aria-expanded") === "false");
+        await projects.first().click();
+        ok("collapsing a project removes its older task bodies", await cards.count() === 0);
+        await expandProjects(page);
         const marks = page.locator(".work-card .work-symbol");
         ok("each work row shows its own local mark on a transparent background", await marks.count() === tasks.length &&
           await marks.evaluateAll((items) => items.every((item) => item.offsetWidth && item.querySelector("svg, img") &&
             getComputedStyle(item).backgroundColor === "rgba(0, 0, 0, 0)" && !parseFloat(getComputedStyle(item).borderWidth))));
         ok("interleaved projects each appear once and times sit with the title",
           await page.locator(".work-folder").count() === 2 &&
-          (await page.locator(".work-folder span").allTextContents()).join() === "3,2" &&
+          (await page.locator(".work-folder .work-count").allTextContents()).join() === "3,2" &&
           await page.locator(".work-card .work-line strong + time").count() === tasks.length);
         const ring = () => page.locator('.work-state[data-state=working]').first()
           .evaluate((el) => getComputedStyle(el, "::before").animationName);
@@ -2877,6 +2906,7 @@ export async function testPhonePage(browser, ok) {
       try {
         await answer("/api/status", 200, { version: "test", name: "PC" });
         await answer("/api/panes", 200, desk([pane, other, finished(14)]));
+        await expandProjects(page);
         const rows = page.locator(".work-card");
         ok("work list keeps the project once and puts task titles first", await rows.count() === 2 &&
           await rows.first().locator("strong").innerText() === pane.review.title);
@@ -2907,7 +2937,10 @@ export async function testPhonePage(browser, ok) {
         const status = page.locator('.work-compose [role="status"]');
         const recheck = page.locator(".work-compose .work-link");
         const send = page.locator(".work-send");
+        ok("a computer switch needs no warning before editing", !await page.evaluate(() => window.zeroideHasUnsentInput()));
         await box.fill("코드만 정리해 줘");
+        ok("the native switcher learns only that there is a draft",
+          await page.evaluate(() => window.zeroideHasUnsentInput() === true));
         await box.evaluate((el) => { window.typed = el; });
         const pendingFit = await recheck.evaluate((el) => ({
           height: el.getBoundingClientRect().height,
@@ -2951,6 +2984,7 @@ export async function testPhonePage(browser, ok) {
           delivery.length === 1 && delivery[0].body.instructKey === ready.instructKey &&
             delivery[0].body.followUp === true && delivery[0].body.pane === pane.id);
         await answer("/api/cu/instruct", 200, { accepted:true });
+        ok("sending settles the draft warning", !await page.evaluate(() => window.zeroideHasUnsentInput()));
         await box.fill("이전 권한의 지시");
         await page.clock.runFor(5000);
         await answer("/api/panes", 200, desk([{ ...ready, instructSeat: "renewed" }, other]));
@@ -2992,9 +3026,10 @@ export async function testPhonePage(browser, ok) {
         await answer("/api/panes", 200, desk([pane, plain]));
         const actions = await page.locator(".work-actions button").evaluateAll((items) =>
           items.map((item) => [item.className, item.getBoundingClientRect().height]));
-        ok("the work list ends in one action, a new task, as a 44px target with nothing sideways at 320px",
+        ok("the work header has one new task action with a 44px target with nothing sideways at 320px",
           actions.length === 1 && actions[0][0] === "work-primary" && actions[0][1] >= 44 &&
           await page.evaluate(() => document.scrollingElement.scrollWidth <= 320), JSON.stringify(actions));
+        await expandProjects(page);
         await page.locator(".work-card").filter({ hasText: "코드 검토" }).click();
         await reply([tool, event("검토를 마쳤습니다.")], { folded: true });
         ok("a readable session starts on its own conversation", await target.inputValue() === "follow");
@@ -3036,6 +3071,7 @@ export async function testPhonePage(browser, ok) {
         await page.locator("[data-tab=all]").click();
         ok("each tab keeps its own disclosures", JSON.stringify(await state()) === "[true,false]", JSON.stringify(await state()));
         await page.locator(".work-back").click();
+        await expandProjects(page);
         await page.locator(".work-card").filter({ hasText: "t-13" }).click();
         await box.fill("빌드를 다시 돌려 줘");
         const pick = await target.evaluate((el) => [el.value, el.getBoundingClientRect().height]);
@@ -3045,6 +3081,7 @@ export async function testPhonePage(browser, ok) {
         const reviewed = { ...plain, review: { title: "빌드 확인", latest: "", seat: "work-term-13", at: NOW } };
         await page.clock.runFor(5000);
         await answer("/api/panes", 200, desk([pane, reviewed]));
+        await expandProjects(page);
         await page.locator(".work-card").filter({ hasText: "빌드 확인" }).click();
         ok("a held draft whose pane becomes readable turns to that session's conversation",
           await target.inputValue() === "follow" && await box.inputValue() === "빌드를 다시 돌려 줘" && !phone.faults.length,
@@ -3080,6 +3117,7 @@ export async function testPhonePage(browser, ok) {
       try {
         await answer("/api/status", 200, { name: "PC" });
         await answer("/api/panes", 200, { ...listOf(NOW, false, [pane, zo, clamped, plain]), workVersion: 2, canReview: true });
+        await expandProjects(page);
         const titles = await page.locator(".work-card strong").allTextContents();
         ok("a worker's briefing gives way to its task, and a Zo pane's to its agent and task, while a plain title stays",
           JSON.stringify([...titles].sort()) === JSON.stringify(["Implement the phone's reading view and its…",
@@ -3189,6 +3227,7 @@ export async function testPhonePage(browser, ok) {
         try {
           await answer("/api/status", 200, { name: "PC" });
           await answer("/api/panes", 200, { ...listOf(NOW, false, [pane]), workVersion: 2, canReview: true, canInstruct: true });
+          await expandProjects(page);
           const title = await page.locator(".work-card strong").first().textContent();
           ok(`an orchestration notice is no title: the row reads its agent and task (${at})`, title === "codex · t-12", title);
           let fit = await fits();
@@ -3292,6 +3331,7 @@ export async function testPhonePage(browser, ok) {
         try {
           await answer("/api/status", 200, { name: "PC" });
           await answer("/api/panes", 200, { ...instructList(NOW, [pane]), workVersion: 2, canReview: true });
+          await expandProjects(page);
           await page.locator(".work-card").first().click();
           await answer("/api/panes/history", 200, {
             seat: pane.review.seat,
@@ -3392,6 +3432,7 @@ export async function testPhonePage(browser, ok) {
       try {
         await answer("/api/status", 200, { name: "PC" });
         await answer("/api/panes", 200, { ...instructList(NOW, [pane, child]), workVersion: 2, canReview: true });
+        await expandProjects(page);
         await page.locator(".work-card").filter({ hasText: "빌드 캐시" }).click();
         await answer("/api/panes/history", 200, { seat: pane.review.seat,
           page: { events: [{ role: "assistant", text: "준비됐습니다.", at: NOW }], live: [], start: 0, next: 1, more: false, folded: false } });
@@ -3497,6 +3538,7 @@ export async function testPhonePage(browser, ok) {
       try {
         await answer("/api/status", 200, { name: "PC" });
         await answer("/api/panes", 200, { ...instructList(NOW, [pane]), workVersion: 2, canReview: true, assistant });
+        await expandProjects(page);
         await page.locator(".work-card").first().click();
         await answer("/api/panes/history", 200, { seat: pane.review.seat, page: { events: [
           { role: "user", text: "캐시를 고쳐 줘", at: NOW }, { role: "assistant", text: "고쳤습니다.", at: NOW },
@@ -3618,6 +3660,7 @@ export async function testPhonePage(browser, ok) {
       try {
         await answer("/api/status", 200, { name: "PC" });
         await answer("/api/panes", 200, board(all));
+        await expandProjects(page);
         await page.evaluate(() => { window.__cards = [...document.querySelectorAll(".work-card")]; });
         await page.clock.runFor(5000);
         await answer("/api/panes", 200, board(all));
@@ -4447,6 +4490,7 @@ export async function testPhonePage(browser, ok) {
         await answer("/api/status", 200, { name: "desk", appProtocol: 1 });
         await answer("/api/panes", 200, instructList(NOW, [pane, finished(13)]));
         const warning = await said(page, "work.updatePcWork");
+        await expandProjects(page);
         if (process.env.PHONE_SHOTS) await page.screenshot({ path: join(process.env.PHONE_SHOTS, "phone-old-pc-work.png") });
         ok("the installed UI shows Work, Assistant and Settings tabs with the compact stop on a status-only PC",
           await page.locator(".work-nav button").count() === 3 && await page.locator(".work-card").count() === 1 &&
@@ -4456,6 +4500,7 @@ export async function testPhonePage(browser, ok) {
           await page.locator(".work-card strong").innerText() === [pane.agent, pane.task].join(" · ") &&
           !!(await page.locator(".work-card time").innerText()));
         await page.locator(".work-tabs button").last().click();
+        await expandProjects(page);
         await page.locator(".work-card").click();
         ok("a status-only task explains the required PC upgrade", (await page.locator(".work-log").innerText()).includes(warning));
         await page.locator(".work-back").click();
@@ -4481,6 +4526,7 @@ export async function testPhonePage(browser, ok) {
         await phone.answer("/api/panes", 200, instructList(NOW, [keyed(running(12)), asking(11, "qa")], { canAnswer: true }));
         const first = await phone.sent();
         const seen = await shown(page);
+        await expandProjects(page);
         const opened = await page.evaluate(() => {
           const reply = Object.getOwnPropertyDescriptor(window, "zeroideReply");
           return {
@@ -4597,6 +4643,7 @@ export async function testPhonePage(browser, ok) {
         await phone.answer("/api/status", 200, { version: "test", name: "desk" });
         await phone.answer("/api/panes", 200, listOf(NOW, false, [running(12)]));
         const first = await phone.sent();
+        await expandProjects(phone.page);
         const blank = await phone.page.evaluate(() => ({
           href: location.href,
           rows: document.querySelectorAll("#phone-groups .work-card").length,
@@ -4661,6 +4708,7 @@ export async function testPhonePage(browser, ok) {
             canAnswer: true,
             cuTargets: [{ id: "dev-ios", label: "iPhone 15 Pro Max · 작업용 시험 기기" }, DEVICES[1]],
           }));
+          await expandProjects(page);
           await page.locator(".work-card").filter({ hasText: "t-12" }).click();
           await page.locator(".work-target").selectOption("dev-ios");
           await page.locator(".work-compose input").fill("사진 앱을 열고 가장 최근 사진을 확인해 줘");
@@ -6531,6 +6579,7 @@ export async function testPhonePage(browser, ok) {
           JSON.stringify({ afterDiag, afterShort, afterRightEdge, afterLongPress, afterCancel, afterMulti }));
 
         // 3. Button (work-card), nav button, active search input, and nested task detail all reject swipes.
+        await expandProjects(page);
         const cardBox = await page.locator(".work-card").first().boundingBox();
         await cdpSwipe(cdp, page, { fromX: cardBox.x + cardBox.width - 40, fromY: cardBox.y + cardBox.height / 2, toX: cardBox.x + 40, toY: cardBox.y + cardBox.height / 2 });
         const afterCardBtn = (await currentView(page)).view;
@@ -6678,6 +6727,7 @@ export async function testPhonePage(browser, ok) {
           await answer("/api/panes", 200, { ...instructList(NOW, [pane]), workVersion: 2, canReview: true, assistant });
 
           // Work detail user message must keep its visible `.work-sub` header.
+          await expandProjects(page);
           await page.locator(".work-card").first().click();
           await answer("/api/panes/history", 200, { seat: pane.review.seat, page: {
             events: [
