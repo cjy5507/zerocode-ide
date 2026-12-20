@@ -1099,7 +1099,16 @@ body.work-mode:has(:is(.work-detail, .work-private, .work-settings)) .phone-mach
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-/* The title's target spans the meta under it: the headline is one tap. */
+/* The entire middle of the row opens details without taking a second row. */
+.work-head .work-subheading { min-width: 0; }
+.work-title { width: 100%; justify-content: flex-start; min-height: var(--work-hit); }
+.work-title .work-name { width: auto; min-width: 0; }
+.work-title > svg { flex: none; width: var(--space-4); height: var(--space-4); color: var(--ink-mist); }
+.work-title[aria-expanded="false"] .work-task-title,
+.work-title[aria-expanded="true"] .work-name { display: none; }
+.work-title[aria-expanded="true"] > svg { transform: rotate(180deg); }
+.work-task-title { min-width: 0; overflow-wrap: anywhere; }
+.work-detail[data-expanded="true"] .work-headline { max-height: 24vh; overflow-y: auto; }
 .work-title::after { content: ""; position: absolute; inset: 0; }
 .work-head .work-meta {
   flex-wrap: nowrap;
@@ -1111,8 +1120,7 @@ body.work-mode:has(:is(.work-detail, .work-private, .work-settings)) .phone-mach
 .work-head .work-meta > :not(:last-child) { flex: none; white-space: nowrap; }
 .work-head .work-meta > span:last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .work-detail .work-head .work-meta .work-symbol { --mark: var(--space-4); }
-/* Folded, the header is one row: the title and its state's dot. The rest of
- * what is known stays readable to a screen reader and opens with the title. */
+/* A single line for the agent and state, even when the task title is long. */
 .work-detail[data-expanded="false"] .work-headline { grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: var(--space-2); }
 .work-detail[data-expanded="false"] .work-head .work-state { width: var(--space-3); overflow: hidden; }
 .work-detail[data-expanded="false"] .work-head .work-meta > :not(.work-state) {

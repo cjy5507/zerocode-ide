@@ -2837,7 +2837,11 @@ export async function testPhonePage(browser, ok) {
           UUID.test(launch.requestId));
         await answer(path, 200, { pane: tasks[1].id });
         await answer("/api/panes", 200, desk(tasks));
-        ok("the matching PC session opens directly after creation", await page.locator(".work-detail h2").innerText() === tasks[1].review.title);
+        const opened = page.locator(".work-detail .work-title");
+        ok("the matching PC session opens directly after creation with its title folded",
+          await opened.getAttribute("aria-expanded") === "false" &&
+          (await opened.getAttribute("aria-label")).includes(tasks[1].review.title) &&
+          !(await opened.innerText()).includes(tasks[1].review.title));
         await page.locator(".work-back").click();
         await create();
         await pick("프로젝트");
@@ -2924,7 +2928,10 @@ export async function testPhonePage(browser, ok) {
           duringCheck.filter((m) => m.path === "/api/cu/instruct").length === 0 &&
           await recheck.isDisabled() && await recheck.getAttribute("aria-busy") === "true" &&
           await box.inputValue() === "코드만 정리해 줘");
-        await answer("/api/panes", 200, desk([pane, other]));
+        const composing = { ...pane, review: { ...pane.review, instructBlocked: "pane-composing" } };
+        await answer("/api/panes", 200, desk([composing, other]));
+        ok("the PC can explain a blocked composer without sending the phone draft",
+          await status.innerText() === await said(page, "work.blocked.pane-composing"));
         ok("a recheck that stays pending keeps the draft and send gate unchanged",
           await box.inputValue() === "코드만 정리해 줘" && await send.isDisabled() &&
           !(await recheck.isDisabled()) && (await sent()).filter((m) => m.path === "/api/cu/instruct").length === 0);
@@ -3410,10 +3417,15 @@ export async function testPhonePage(browser, ok) {
         ok("the task header's back, title and settings are each at least a 44px target, and the field is set at 16px so iOS does not zoom into it",
           targets.back.every((side) => side >= 44) && targets.gear.every((side) => side >= 44) && targets.headline[1] >= 44 &&
           targets.input >= 16, JSON.stringify(targets));
+        const header = page.locator(".work-detail .work-head");
+        ok("long task text stays out of the single-line chat header",
+          !(await header.innerText()).includes(title) && (await header.boundingBox()).height <= 48 &&
+          (await header.locator(".work-title").getAttribute("aria-label")).includes(title));
         const folded = await links.evaluate((el) => el.getClientRects().length);
         await page.locator(".work-title").click();
         ok("the title opens the task's links, folded away until then",
-          folded === 0 && await links.isVisible() && (await links.innerText()).includes("회귀 시험 추가") &&
+          folded === 0 && (await header.innerText()).includes(title) &&
+          await links.isVisible() && (await links.innerText()).includes("회귀 시험 추가") &&
           await page.locator(".work-title").getAttribute("aria-expanded") === "true", String(folded));
       } finally { await phone.close(); }
     });

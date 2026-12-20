@@ -1813,17 +1813,20 @@ self.phoneWork = function phoneWork(context) {
     const log = node("div", "work-log");
     log.tabIndex = 0;
     log.setAttribute("aria-label", t("work.history"));
-    // One row holds the way back, the title and the settings. The title opens
-    // the rest of what is known about the task, and its parent and children.
+    // Keep the prompt out of the folded header. The agent opens the task
+    // title, metadata and related conversations on demand.
     const heading = button("work-title", "", () => {
       const open = heading.getAttribute("aria-expanded") !== "true";
       heading.setAttribute("aria-expanded", String(open));
       screen.dataset.expanded = String(open);
     });
     heading.setAttribute("aria-expanded", "false");
+    const caption = node("span", "work-name");
+    const title = node("span", "work-task-title");
+    heading.replaceChildren(caption, title, icon("down"));
     flow = {
       log, follow: follower(log), tabs, tab: "all", positions: {}, anchor, rows: [], live: [], controls: node("div", "work-controls"),
-      heading, meta: node("div", "work-meta"), nodes: new Map(),
+      heading, caption, title, meta: node("div", "work-meta"), nodes: new Map(),
       start: 0, base: 0, next: null, more: false, folded: false, skipped: false, waiting: !!pane.review, opened: {}, drawn: "",
       failed: false, composer: null, links: node("div", "work-links"),
     };
@@ -1849,7 +1852,9 @@ self.phoneWork = function phoneWork(context) {
       draft?.submitting, label(pane), detail.model || pane.review?.model, links.map((p) => [p.id, label(p)]), order?.seat, board.canInstruct]);
     if (stamp !== mark) {
       stamp = mark;
-      detail.heading.textContent = label(pane);
+      detail.caption.textContent = agentName(pane);
+      detail.title.textContent = label(pane);
+      detail.heading.setAttribute("aria-label", [t("work.title"), label(pane)].join(" · "));
       detail.meta.replaceChildren(agentMark(pane.agent), stateMark(pane), node("span", "", details(pane, sourceOf(pane), pane.name)));
       detail.links.replaceChildren(...links.map((p) =>
         button("work-link", t(p.id === pane.review?.parent ? "work.parent" : "work.child") + " · " + label(p),
@@ -1868,6 +1873,13 @@ self.phoneWork = function phoneWork(context) {
     if (detail.composer) detail.composer(pane);
     detail.controls.inert = isOffline();
     if (!reading && !timer && !isOffline() && pane.review) void readLog();
+  }
+
+  function draftHelp(reason) {
+    if (!reason) return t("work.draftHelp");
+    const key = `work.blocked.${reason}`;
+    const words = t(key);
+    return words === key ? t("work.draftHelp") : words;
   }
 
   function composer(pane, draft) {
@@ -1967,7 +1979,7 @@ self.phoneWork = function phoneWork(context) {
       check.disabled = checking || draft.sending || isOffline();
       check.setAttribute("aria-busy", String(checking));
       const message = error || (draft.note ? t(`instruct.${draft.note}`, { time: clock(draft.at) })
-        : pending ? t("work.draftHelp")
+        : pending ? draftHelp(active.review.instructBlocked)
         : becameReady ? t("work.draftReady")
         : ready && draft.target && draft.target !== "follow" ? t("instruct.targetHelp") : "");
       if (note.textContent !== message) note.textContent = message;
