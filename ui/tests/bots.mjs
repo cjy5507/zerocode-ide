@@ -4791,10 +4791,14 @@ async function checkDelegation(page, baseUrl) {
     const before = await untouched();
     const at = Date.UTC(2026, 2, 3, 12, 16, 0);
 
-    await tell(ordered("capacity"));
+    await tell(ordered("a-reason-this-window-does-not-know"));
     let shown = await starts(7);
-    expect(shown?.order === ORDER_WORDS.capacity[1] && shown.lines.length === 0 && shown.label === null && shown.outside,
-      `starts: why some shares wait is said under the card, outside its bubble, before anyone begins: ${JSON.stringify(shown)}`);
+    expect(shown?.order === ORDER_WORDS[""][1] && shown.lines.length === 0 && shown.label === null && shown.outside,
+      `starts: an unknown reason alone shows the general notice before anyone begins: ${JSON.stringify(shown)}`);
+    await tell(ordered("capacity"));
+    shown = await starts(7);
+    expect(shown.order === ORDER_WORDS.capacity[1] && shown.lines.length === 0 && shown.outside,
+      `starts: a known reason replaces the general notice: ${JSON.stringify(shown)}`);
     await tell(started("bot-writer", { started_at_ms: at }));
     shown = await starts(7);
     const first = `문서봇 저는 이 일을 맡겠습니다: <img src=x onerror=alert(1)> {{task}} 안내 글을 쓴다 ${await clock(at)}`;

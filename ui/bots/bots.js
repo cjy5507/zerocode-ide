@@ -1904,8 +1904,8 @@
       told.started.set(botId, Number.isFinite(ev.started_at_ms) ? ev.started_at_ms : null);
       return true;
     }
-    // A reason the window does not know is kept as none: the line still says the shares take turns.
-    const reason = DELEGATION_ORDER_REASONS.includes(ev.delegation_reason) ? ev.delegation_reason : "";
+    // An empty reason would give the row the same signature as no notice at all.
+    const reason = DELEGATION_ORDER_REASONS.includes(ev.delegation_reason) ? ev.delegation_reason : "other";
     if (told.ordered === reason) return false;
     told.ordered = reason;
     return true;
