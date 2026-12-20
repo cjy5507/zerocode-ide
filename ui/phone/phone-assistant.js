@@ -4402,7 +4402,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     const name = displayName();
     context.renameTab(name);
     log?.setAttribute("aria-label", name);
-    if (editor && chosen()) editor.placeholder = t("assistant.placeholder", { name: placeholderName() });
+    if (editor && chosen()) paintPlaceholder();
     for (const label of root.querySelectorAll(".work-bot-name")) label.textContent = speakerName();
     title.firstChild.textContent = name;
     title.setAttribute("aria-label", `${t("assistant.rename")}: ${name}`);
@@ -5338,13 +5338,16 @@ self.phoneAssistant = function phoneAssistant(context) {
     paintInput();
   }
 
+  function paintPlaceholder() {
+    editor.placeholder = photo ? t("assistant.photoRequest") : t("assistant.placeholder", { name: placeholderName() });
+    editor.setAttribute("aria-label", editor.placeholder);
+  }
+
   function paintPhoto() {
     if (!attachment || !editor) return;
     attachment.hidden = !photo;
     attachment.replaceChildren();
-    const targetName = isPairedIde() ? `${chosen().name} (${t("assistant.onIde")})` : chosen().name;
-    editor.placeholder = photo ? t("assistant.photoRequest") : t("assistant.placeholder", { name: targetName });
-    editor.setAttribute("aria-label", editor.placeholder);
+    paintPlaceholder();
     if (!photo) return;
     const preview = node("img", "");
     preview.alt = t(actions[photo.source]?.[0] ?? "apps.photoAlt");
