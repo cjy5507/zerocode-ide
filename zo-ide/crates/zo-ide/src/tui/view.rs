@@ -24,7 +24,7 @@ use super::{activity::Activity, strings};
 use super::wrap::wrap_line;
 
 /// 컴포저 플레이스홀더 — 문안은 zo 답게, 자리와 스타일은 codex 그대로.
-pub const PLACEHOLDER: &str = "Ask zo to do anything";
+pub use zerocode_core::zo_composer::PLACEHOLDER;
 /// 자유 서술 질문이 떠 있을 때의 컴포저 플레이스홀더 — codex
 /// `bottom_pane/request_user_input/mod.rs::ANSWER_PLACEHOLDER` 는
 /// `"Type your answer (optional)"` 이다. 괄호를 뗀 이유는 문장이 거짓이 되기

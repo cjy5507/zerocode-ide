@@ -1543,6 +1543,9 @@ impl Core {
                     // Drafts pin both grants, including when the agent is
                     // busy and there is no live delivery key to issue.
                     let token = grant.as_deref().filter(|_| !info.read_only);
+                    if token.is_none() {
+                        info.instruct_blocked = None;
+                    }
                     let instruct_seat =
                         token.and_then(|token| self.keys.seat_tag(device, token, &work.identity));
                     let instruct_key = token
@@ -3638,18 +3641,30 @@ mod tests {
             self.panes.clone()
         }
         fn work(&self) -> Vec<review::Work> {
-            self.instructable()
-                .into_iter()
-                .map(|found| review::Work {
-                    identity: found.identity.clone(),
-                    info: review::Info::default(),
-                    pane: found.view,
-                    send: Some(instruction::Seat {
-                        now: found.seat,
-                        identity: found.identity,
-                    }),
+            let seats = self.seats.lock().unwrap();
+            let mut work: Vec<_> = seats
+                .iter()
+                .map(|(pane, result)| {
+                    let mut info = review::Info::default();
+                    let identity = result.as_ref().map_or_else(
+                        |_| pane.id.clone(),
+                        |seat| seat.split('@').next().unwrap_or_default().to_string(),
+                    );
+                    info.instruct_blocked = result.as_ref().err().map(|why| why.word());
+                    let send = result.as_ref().ok().map(|now| instruction::Seat {
+                        now: now.clone(),
+                        identity: identity.clone(),
+                    });
+                    review::Work {
+                        pane: pane.clone(),
+                        identity,
+                        info,
+                        send,
+                    }
                 })
-                .collect()
+                .collect();
+            work.sort_by_key(|row| row.send.is_none());
+            work
         }
         fn history(&self, _: &str, _: &str, _: LogRead) -> Option<review::Page> {
             if let Some(gate) = self.gate.lock().unwrap().take() {
@@ -3879,6 +3894,34 @@ mod tests {
             .iter()
             .find(|row| row["id"] == pane)
             .and_then(|row| row["instructSeat"].as_str().map(str::to_string))
+    }
+
+    #[test]
+    fn a_blocked_work_row_explains_its_state_only_to_a_phone_with_instruction_access() {
+        let core = core();
+        let win = work_window();
+        let (bearer, id) = work_phone(&core, false);
+        assert!(
+            core.book
+                .lock()
+                .unwrap()
+                .set_access(&id, Access::Review, true)
+        );
+        let list = panes_for(&core, &win, &bearer);
+        assert!(!list.to_string().contains("instructBlocked"));
+        assert!(core.book.lock().unwrap().set_can_instruct(&id, true));
+        let list = panes_for(&core, &win, &bearer);
+        assert!(list["canInstruct"].as_bool().unwrap());
+        let rows = list["panes"].as_array().unwrap();
+        let row = |id: &str| rows.iter().find(|v| v["id"] == id).unwrap();
+        for (term, why) in [("term-3", "pane-waiting"), ("term-6", "pane-busy")] {
+            assert_eq!(row(term)["review"]["instructBlocked"], why);
+            assert!(key_of(&list, term).is_none());
+            assert!(seat_of_row(&list, term).is_some());
+        }
+        assert!(row("term-4")["review"].get("instructBlocked").is_none());
+        assert!(key_of(&list, "term-4").is_some());
+        assert!(win.sent.lock().unwrap().is_empty());
     }
 
     #[test]

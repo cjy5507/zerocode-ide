@@ -47,6 +47,8 @@ pub(super) struct Info {
     model: Option<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub(super) read_only: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) instruct_blocked: Option<&'static str>,
     title: String,
     latest: String,
     at: i64,
@@ -87,11 +89,10 @@ pub(super) fn list(app: &AppHandle) -> Vec<Work> {
             let (identity, has_session) = pane_identity(&state, &row);
             let steer = steer_seat(&state, &row, &identity);
             let steering = steer.is_some();
-            let send = steer.or_else(|| {
-                seat_now(&state, a, task, heard_of(&state, term))
-                    .ok()
-                    .filter(|s| s.identity == identity)
-            });
+            let available =
+                steer.map_or_else(|| seat_now(&state, a, task, heard_of(&state, term)), Ok);
+            let instruct_blocked = available.as_ref().err().map(|reason| reason.word());
+            let send = available.ok().filter(|s| s.identity == identity);
             let pane = match view::project(&raw) {
                 Some(pane) => pane,
                 None if has_session || send.is_some() => view::resting(&raw),
@@ -108,6 +109,7 @@ pub(super) fn list(app: &AppHandle) -> Vec<Work> {
                 at: a.at,
                 parent: a.parent.map(|p| format!("term-{p}")),
                 steer: steering,
+                instruct_blocked,
                 ..Info::default()
             };
             Some(Work {
@@ -238,6 +240,13 @@ fn wire_work(wire: &WireSession) -> Option<Work> {
         latest: clean(last("assistant").map_or("", |t| &t.text), PREVIEW_CHARS),
         at: pane.since_ms,
         steer,
+        instruct_blocked: send.is_none().then_some(if waiting {
+            Unready::Waiting.word()
+        } else if matches!(state.status, "working" | "starting") {
+            Unready::Busy.word()
+        } else {
+            Unready::Ended.word()
+        }),
         ..Info::default()
     };
     Some(Work {

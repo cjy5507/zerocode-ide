@@ -396,6 +396,18 @@ pub(crate) fn line_of(term: u32) -> (bool, Option<u64>) {
     line_at(term, Instant::now())
 }
 
+/// Both the work list and the ledger read an already locked live terminal.
+pub(crate) fn recheck_pty(term: u32, agent: &str, pty: &zerocode_lane::PtyHandle) {
+    use zerocode_lane::PtyTransport as _;
+    recheck_grid(
+        term,
+        agent,
+        pty.terminal().grid(),
+        pty.last_output_at(),
+        Instant::now(),
+    );
+}
+
 /// Reconcile a pending mark with the pane's own live field. The caller holds
 /// the terminal lock, shared with human writes. A picture older than the
 /// hand, an unfinished redraw, a running provider or an unknown layout proves

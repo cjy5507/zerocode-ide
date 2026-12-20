@@ -1,6 +1,11 @@
 //! Positive evidence that a supported TUI's live input field is empty.
 
+use zerocode_core::zo_composer::{PLACEHOLDER, after_caret};
 use zerocode_pty::{Cell, TerminalGrid};
+
+fn zo_prompt(line: &str) -> Option<&str> {
+    after_caret(line.trim().strip_prefix('│')?)
+}
 
 /// Read only the cursor's field, never a prompt glyph in transcript text.
 /// Unknown layouts, pickers, multiline fields and attachments stay protected.
@@ -52,18 +57,14 @@ pub(crate) fn observed(agent: &str, grid: &TerminalGrid) -> bool {
             {
                 return false;
             }
-            let Some(body) = line
-                .trim()
-                .strip_prefix("│› ")
-                .and_then(|s| s.strip_suffix('│'))
-            else {
+            let Some(body) = zo_prompt(&line).and_then(|s| s.strip_suffix('│')) else {
                 return false;
             };
             // The placeholder is dim. The same words typed by the person
             // are a draft, even with the cursor moved back to its beginning.
             // A blank row alone may be the scrolled end of a long draft.
-            body.trim_end() == "Ask zo to do anything"
-                && (left + 3..left + 3 + "Ask zo to do anything".len())
+            body.trim_end() == PLACEHOLDER
+                && (left + 3..left + 3 + PLACEHOLDER.len())
                     .all(|column| grid.cell(row, column).is_some_and(|cell| cell.style.dim))
         }
         "claude" => {
@@ -302,7 +303,7 @@ pub(crate) fn look(agent: &str, grid: &TerminalGrid) -> String {
         } else {
             "other"
         };
-        let prompt = if grid.line(row).trim().starts_with("│› ") {
+        let prompt = if zo_prompt(&grid.line(row)).is_some() {
             "yes"
         } else {
             "no"
@@ -317,6 +318,19 @@ pub(crate) fn look(agent: &str, grid: &TerminalGrid) -> String {
 #[cfg(test)]
 pub(crate) mod fixtures {
     use zerocode_pty::Terminal;
+
+    pub(crate) fn zo_with_caret(caret: &str, body: &str) -> Terminal {
+        let mut term = Terminal::new(8, 64);
+        term.feed(
+            format!(
+                "\x1b[?2004h\x1b[?25h\x1b[3;1H╭{}╮\r\n│{caret} {body}│\r\n╰{}╯\x1b[4;4H",
+                "─".repeat(58),
+                "─".repeat(58)
+            )
+            .as_bytes(),
+        );
+        term
+    }
 
     pub(crate) const INLINE: &str =
         include_str!("../tests/fixtures/claude-code-2.1.316-queue-inline.reads");
@@ -405,21 +419,32 @@ pub(crate) mod fixtures {
 mod tests {
     use super::fixtures::{
         CARET, DRAFTS, RECORDED_MARKS, WIDTH as RUNNING_WIDTH, hidden, named_rule, recorded,
+        zo_with_caret,
     };
     use super::*;
     use zerocode_pty::Terminal;
 
     fn zo(body: &str) -> Terminal {
-        let mut term = Terminal::new(8, 64);
-        term.feed(
-            format!(
-                "\x1b[?2004h\x1b[?25h\x1b[3;1H╭{}╮\r\n│› {body}│\r\n╰{}╯\x1b[4;4H",
-                "─".repeat(58),
-                "─".repeat(58)
-            )
-            .as_bytes(),
-        );
-        term
+        zo_with_caret("›", body)
+    }
+
+    #[test]
+    fn zo_effort_carets_accept_only_the_dim_empty_field() {
+        for caret in ["›", "»", "◆"] {
+            let term = zo_with_caret(caret, "\x1b[2mAsk zo to do anything\x1b[22m");
+            assert!(observed("zo", term.grid()), "{caret}");
+            assert!(look("zo", term.grid()).contains("prompt=yes"));
+            for draft in [
+                "Ask zo to do anything",
+                "남은 초안",
+                "\x1b[2mOther text\x1b[22m",
+                "",
+            ] {
+                assert!(!observed("zo", zo_with_caret(caret, draft).grid()));
+            }
+        }
+        let other = zo_with_caret("?", "\x1b[2mAsk zo to do anything\x1b[22m");
+        assert!(!observed("zo", other.grid()));
     }
 
     #[test]
