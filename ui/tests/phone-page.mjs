@@ -3969,18 +3969,18 @@ export async function testPhonePage(browser, ok) {
       } finally { await phone.close(); }
     });
 
-    await scene(ok, "keep a team for one conversation across multiple sends", async () => {
+    await scene(ok, "Zero remembers a team with one-tap on and off across multiple sends", async () => {
       const phone = await appPhone(browser, { bundle, viewport: { width: 390, height: 844 }, colorScheme: "dark" });
       const { page, answer, sent } = phone;
       const path = "/api/assistant";
       const providers = [{id:"direct:gemini", name:"Gemini"}, {id:"direct:anthropic", name:"Claude"}, {id:"direct:openai", name:"OpenAI"}];
-      const agent = {key:"k0", direct:true, automation:true, scope:"thread", agent:providers[0].id, providers,
+      const agent = {key:"k0", direct:true, defaultName:"제로", name:"", nameMax:32, automation:true, scope:"thread", agent:providers[0].id, providers,
         tools:[{tools:[{wire:"web_search",available:true,on:true}]}]};
       const board = () => ({ ...listOf(NOW, false, []), workVersion: 2, assistant: agent });
       const actions = async (action) => (await sent()).filter((m) => m.body?.action === action).map((m) => m.body);
       const team = page.locator(".work-team-pick");
       const sheet = page.locator("dialog.work-sheet[open]");
-      const keep = sheet.locator("[data-keep-team]");
+      const edit = page.locator(".work-team-edit");
       const member = sheet.locator(".work-team-member");
       const snap = async (name) => {
         if (process.env.PHONE_SHOTS) await page.screenshot({ path: join(process.env.PHONE_SHOTS, name + ".png"), animations: "disabled" });
@@ -3991,17 +3991,19 @@ export async function testPhonePage(browser, ok) {
         await page.locator('.work-nav button[data-tab="assistant"]').click();
         await answer(path,200,{...agent,page:{next:0,events:[],status:"idle"}});
         await team.click();
-        ok("keeping a team is an explicit choice", await keep.getAttribute("aria-checked") === "false");
+        ok("the initial team action is an icon, not a provider label",
+          await team.locator("svg").count() === 1 && await edit.isHidden() &&
+          (await page.locator(".work-chat-name").innerText()) === "제로" &&
+          await page.locator(".work-entry").getAttribute("placeholder") === "제로에게 부탁하기");
         await member.first().click();
         await member.last().click();
         await sheet.locator("[data-team-search]").click();
-        await keep.click();
         await snap("team-keep");
         await sheet.locator(".work-primary").click();
         const [save] = await actions("setTeam");
         ok("only a saved team configuration crosses the local bridge on Apply", save.team.join() === "direct:anthropic,direct:openai" &&
           save.search && save.discuss && !(await actions("send")).length);
-        agent.keptTeam = {lead:agent.agent,ids:save.team,search:true,discuss:true};
+        agent.teamPreset = {lead:agent.agent,ids:save.team,search:true,discuss:true,enabled:true};
         agent.key = "k1";
         await answer(path,200,{...agent,saved:true,page:null});
         for (let n=1; n<=2; n++) {
@@ -4018,16 +4020,31 @@ export async function testPhonePage(browser, ok) {
         const asks = await actions("send");
         ok("both questions use the same team and options with fresh keys", asks.length === 2 &&
           asks.every((a,i) => a.key === "k" + (i+1) && a.team.join() === save.team.join() && a.discuss && a.search) &&
-          await team.getAttribute("aria-pressed") === "true" && (await team.innerText()).includes("유지"));
-        await team.click();
+          await team.getAttribute("aria-pressed") === "true" && (await team.innerText()).trim() === "3");
+        await edit.click();
         ok("reopening the picker restores participants and all switches", await sheet.locator(".work-team-member[aria-pressed=true]").count() === 2 &&
-          await sheet.locator('[role=switch][aria-checked=true]').count() === 3);
-        await sheet.locator(".work-choice").filter({hasText:await said(page,"team.solo")}).click();
-        await answer(path,200,{...agent,key:"k4",keptTeam:null,saved:true,page:null});
+          await sheet.locator('[role=switch][aria-checked=true]').count() === 2);
+        await page.keyboard.press("Escape");
+        await sheet.waitFor({state:"detached"});
+        await team.click();
+        agent.teamPreset.enabled = false;
+        agent.key = "k4";
+        await answer(path,200,{...agent,saved:true,page:null});
+        ok("one tap turns the team off without reopening settings", await team.getAttribute("aria-pressed") === "false" &&
+          !await sheet.count() && await edit.isVisible());
         await page.locator(".work-editor .work-entry").fill("혼자 답해 줘");
         await page.locator(".work-private .work-send").click();
         ok("turning off a saved team keeps the next message with the lead", (await actions("setTeam")).at(-1).team === null &&
           !("team" in (await actions("send")).at(-1)) && !phone.faults.length, phone.faults.join("\n"));
+        agent.key = "k5";
+        await answer(path,200,{...agent,page:null});
+        await answer(path,200,{...agent,page:{next:5,events:[{role:"user",text:"혼자 답해 줘"}],status:"idle"}});
+        await page.clock.runFor(500);
+        await team.click();
+        const again = (await actions("setTeam")).at(-1);
+        ok("one tap reuses all members, web search and peer discussion without a new request",
+          again.team.join() === save.team.join() && again.search && again.discuss && !await sheet.count() &&
+          (await actions("send")).length === 3);
       } finally { await phone.close(); }
     });
 
@@ -4071,6 +4088,8 @@ export async function testPhonePage(browser, ok) {
         await sheet.locator('[data-team-search]').click();
         await snap("team-choose");
         await sheet.locator(".work-primary").click();
+        agent.teamPreset = {lead:agent.agent,ids:members.slice(1,3).map(m => m.id),search:true,discuss:true,enabled:true};
+        await answer(path,200,{...agent,saved:true,page:null});
         ok("choosing a team makes no model requests", !(await messages()).length);
         await page.locator(".work-private .work-send").click();
         const [message] = await messages();
@@ -4127,18 +4146,23 @@ export async function testPhonePage(browser, ok) {
         await reply("team-b", "idle", [{ role: "assistant", text: "오늘은 **만두 우동** 어때요? 따뜻한 국물에 만두까지 넣으면 한 그릇으로 든든해요." }], 2, { team });
         await snap("team-results");
         ok("one final answer follows the exchange", await page.locator('.work-log [data-role="assistant"]').count() === 1 &&
-          await page.locator(".work-team-pick").getAttribute("aria-pressed") === "false");
+          await page.locator(".work-team-pick").getAttribute("aria-pressed") === "true");
         await page.setViewportSize({ width: 320, height: 568 });
         ok("no team overflow or page errors", await page.evaluate(() => document.scrollingElement.scrollWidth <= innerWidth) &&
           !phone.faults.length, phone.faults.join("\n"));
+        await page.locator(".work-team-pick").click();
+        agent.teamPreset.enabled = false;
+        await answer(path,200,{...agent,key:"team-solo",saved:true,page:null});
         await input.fill("고마워");
         await page.locator(".work-private .work-send").click();
-        ok("a follow-up is private to the lead by default", !("team" in (await messages()).at(-1).body));
+        ok("a follow-up after switching the team off stays with the lead", !("team" in (await messages()).at(-1).body));
         await answer(path, 200, { ...agent, key: "team-c" });
         await reply("team-c", "idle", [{ role: "user", text: "고마워" }], 3);
-        await page.locator(".work-team-pick").click();
-        await sheet.locator(".work-team-member").first().click();
+        await page.locator(".work-team-edit").click();
+        await sheet.locator(".work-team-member").last().click();
         await sheet.locator(".work-primary").click();
+        agent.teamPreset = {lead:agent.agent,ids:[members[1].id],search:true,discuss:false,enabled:true};
+        await answer(path,200,{...agent,key:"team-voice",saved:true,page:null});
         await page.locator(".work-live-voice").click();
         await answer("listen", 200, { text: "기차편도 같이 알아봐 줘" });
         const voice = (await messages()).at(-1).body;
