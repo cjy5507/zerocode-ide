@@ -1310,7 +1310,6 @@ self.phoneAssistant = function phoneAssistant(context) {
       document.dataset.fileAction = "open";
       items.unshift(document);
     }
-    if (!standalone && !isPairedIde()) items.push(button("work-choice", t("task.new"), context.newTask, "terminal"));
     sheet(t("assistant.actions"), ...items);
   }
 

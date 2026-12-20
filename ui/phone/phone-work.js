@@ -2417,7 +2417,6 @@ self.phoneWork = function phoneWork(context) {
     },
     ...context, node, icon, agentMark, button, entry, issue, sheet, dismiss, empty, permissions, accessHint, pace: PACE,
     place, prose, smooth, follower, haptic, once, openLink, publicAddress,
-    newTask,
     seeWork: () => go("list"),
   });
   document.addEventListener("visibilitychange", () => {
