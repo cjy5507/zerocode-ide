@@ -8,6 +8,8 @@ class Words {
 
   final String language;
 
+  String get assistantDefault => language == 'ko' ? '제로' : 'Zero';
+
   static const languages = ['en', 'ko', 'ja', 'zh', 'es'];
   static const locales = [Locale('en'), Locale('ko'), Locale('ja'), Locale('zh'), Locale('es')];
 

@@ -154,12 +154,30 @@ void main() {
     },
   );
 
-  test('team selection survives key changes and reopening its conversation, but stays out of other chats', () async {
+  test('a previous single-chat choice migrates as a reusable roster without activating new chats', () async {
+    final saved = {
+      'lead': lead.id,
+      'ids': [a.id, b.id],
+      'search': false,
+      'discuss': true,
+    };
+    vault.data[AssistantThreadStore.key] = jsonEncode({
+      'v': 1,
+      'threads': [
+        {'id': 'last', 'at': 1, 'keptTeam': saved, 'log': []},
+      ],
+    });
+    final book = await AssistantThreadStore(vault).load();
+    expect(book.teams[lead.id], {...saved, 'enabled': false});
+    expect(book.threads.single.toJson().containsKey('keptTeam'), isFalse);
+  });
+
+  test('team stays with its lead across chats and disabling retains the setup', () async {
     final members = [a.id, b.id];
     final initialKey = direct.key;
     final saved = await post(direct, {'action': 'setTeam', 'team': members, 'search': true, 'discuss': true});
-    final expected = {'lead': lead.id, 'ids': members, 'search': true, 'discuss': true};
-    expect(saved['keptTeam'], expected);
+    final expected = {'lead': lead.id, 'ids': members, 'search': true, 'discuss': true, 'enabled': true};
+    expect(saved['teamPreset'], expected);
     expect(saved['key'], isNot(initialKey));
     expect(gemini.asked, isEmpty);
     expect((await direct.apply({'action': 'send', 'key': initialKey, 'text': 'stale', 'team': members})).status, 409);
@@ -177,13 +195,13 @@ void main() {
       await post(direct, {'action': 'send', 'text': question, 'team': members, 'search': true, 'discuss': true});
       expect((await settled(direct))['team']['phase'], 'done');
       expect(direct.key, isNot(key));
-      expect(direct.describe()['keptTeam'], expected);
+      expect(direct.describe()['teamPreset'], expected);
     }
     expect(anthropic.asked, hasLength(4));
     expect(openai.asked, hasLength(4));
     expect(web.searches, hasLength(4));
     final id = ((await post(direct, {'action': 'threads'}))['threads'] as List).single['id'];
-    expect((await post(direct, {'action': 'newThread'}))['keptTeam'], isNull);
+    expect((await post(direct, {'action': 'newThread'}))['teamPreset'], expected);
     final resumed = DirectAssistantService(
       store: OAuthCredentialStore(vault),
       threads: AssistantThreadStore(vault),
@@ -192,11 +210,18 @@ void main() {
     addTearDown(resumed.dispose);
     await resumed.load();
     resumed.select(a.id);
-    expect((await post(resumed, {'action': 'openThread', 'id': id}))['keptTeam'], isNull);
+    expect((await post(resumed, {'action': 'openThread', 'id': id}))['teamPreset'], isNull);
     resumed.select(lead.id);
-    expect((await post(resumed, {'action': 'openThread', 'id': id}))['keptTeam'], expected);
-    expect((await post(resumed, {'action': 'setTeam', 'team': null}))['keptTeam'], isNull);
-    expect((await AssistantThreadStore(vault).load()).threads.single.keptTeam, isNull);
+    expect((await post(resumed, {'action': 'openThread', 'id': id}))['teamPreset'], expected);
+    final off = {...expected, 'enabled': false};
+    expect((await post(resumed, {'action': 'setTeam', 'team': null}))['teamPreset'], off);
+    expect((await AssistantThreadStore(vault).load()).teams[lead.id], off);
+    expect((await post(resumed, {'action': 'newThread'}))['teamPreset'], off);
+    resumed.device = FakeDevice((_, _) => throw StateError('unexpected device action')).call;
+    expect(
+      (await post(resumed, {'action': 'setTeam', 'team': members, 'search': true, 'discuss': true}))['teamPreset'],
+      expected,
+    );
   });
 
   test('lost access and changed participants do not reuse a saved selection', () async {
@@ -218,7 +243,7 @@ void main() {
     expect((await direct.apply(select)).status, 200);
     final oldKey = direct.key;
     await direct.connect(const OAuthCredential(provider: a, accessToken: 'replacement-test-credential'));
-    expect(direct.describe()['keptTeam'], isNull);
+    expect(direct.describe()['teamPreset'], isNull);
     expect(
       (await direct.apply({
         'action': 'send',

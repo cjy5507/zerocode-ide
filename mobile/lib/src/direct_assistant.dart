@@ -23,6 +23,7 @@ import 'oauth_flow.dart';
 import 'openai_models.dart';
 import 'proactive_alerts.dart';
 import 'protocol.dart';
+import 'words.dart';
 
 export 'assistant_tools.dart' show ToolSpec, assistantTools, toolByWire;
 export 'openai_models.dart'
@@ -1321,6 +1322,8 @@ class DirectAssistantService extends ChangeNotifier {
 
   /// The name the person gave their assistant; empty for the default.
   String get assistantName => _book.name;
+  String get defaultName => Words.forLocale(PlatformDispatcher.instance.locale).assistantDefault;
+  String get displayName => assistantName.isEmpty ? defaultName : assistantName;
 
   /// Names the assistant on this phone, whichever provider answers: the
   /// name is the phone's, so the app answers this one for a PC binding too.
@@ -1529,17 +1532,14 @@ class DirectAssistantService extends ChangeNotifier {
   final _authEpoch = <DirectProvider, int>{};
 
   void _forgetTeamsUsing(DirectProvider provider) {
-    var changed = false;
-    for (final thread in {..._book.threads, _thread, ?_deleted?.thread}) {
-      final saved = thread.keptTeam;
-      final members = saved?['ids'];
-      if (saved?['lead'] == provider.id || (members is List && members.contains(provider.id))) {
-        thread.keptTeam = null;
-        if (identical(thread, _thread)) _key = _token();
-        changed = true;
-      }
-    }
-    if (changed) _persist();
+    final count = _book.teams.length;
+    _book.teams.removeWhere((lead, selection) {
+      final members = selection['ids'];
+      final used = lead == provider.id || (members is List && members.contains(provider.id));
+      if (used && lead == agent) _key = _token();
+      return used;
+    });
+    if (count != _book.teams.length) _persist();
   }
 
   int _bumpAuthEpoch(DirectProvider provider) {
@@ -2130,7 +2130,8 @@ class DirectAssistantService extends ChangeNotifier {
     'scope': _scope,
     'key': _key,
     'agent': _agent?.id,
-    'keptTeam': _keptTeam,
+    'teamPreset': _book.teams[agent],
+    'defaultName': defaultName,
     'name': _book.name,
     'nameMax': AssistantThreadStore.maxName,
     'maxTextBytes': maxAssistantTextBytes,
@@ -2317,9 +2318,14 @@ class DirectAssistantService extends ChangeNotifier {
     _scope = _token();
     _key = _token();
     _thread = thread;
-    final saved = thread.keptTeam;
-    if (saved != null && saved['lead'] == _agent?.id) {
-      thread.keptTeam = _selectTeam(saved['ids'], saved['search'], saved['discuss'])?.selection;
+    final saved = _book.teams[agent];
+    if (saved != null) {
+      final selected = _selectTeam(saved['ids'], saved['search'], saved['discuss']);
+      if (selected == null || selected.lead.id != saved['lead']) {
+        _book.teams.remove(agent);
+      } else {
+        _book.teams[selected.lead.id] = {...selected.selection, 'enabled': saved['enabled'] == true};
+      }
     }
     _team = null;
     _styleUpdated = false;
@@ -2362,7 +2368,7 @@ class DirectAssistantService extends ChangeNotifier {
   String _frozenSystem() {
     final now = _clock();
     final local = _localResults;
-    final name = _book.name;
+    final name = local ? defaultName : displayName;
     final session = tools;
     final offered = {for (final spec in session.offered()) spec.wire};
     return [
@@ -2370,7 +2376,7 @@ class DirectAssistantService extends ChangeNotifier {
       if (local)
         'Phone reads are displayed only on the device. You receive only success or failure, except for an explicit '
             'choice. Do not guess results, ask for private data, or repeat a failed action. Never claim to have seen a readout.',
-      if (!local && name.isNotEmpty) 'The person named you "$name"; use that name when you introduce yourself.',
+      'Your assistant name is "$name". Use it when you introduce yourself.',
       'Keep replies short and plain: they may be read aloud.',
       if (offered.isNotEmpty)
         'Use only the phone tools provided in this request, and only when they help; if no phone tools are provided, '
@@ -3169,8 +3175,6 @@ class DirectAssistantService extends ChangeNotifier {
 
   static bool _isJpeg(String photo) => isValidJpegBase64(photo);
 
-  Map<String, dynamic>? get _keptTeam => _thread.keptTeam?['lead'] == _agent?.id ? _thread.keptTeam : null;
-
   ResearchTeam? _selectTeam(Object? ids, Object? search, Object? discuss) {
     final lead = _agent;
     if (lead == null || (search != null && search is! bool) || (discuss != null && discuss is! bool)) return null;
@@ -3190,14 +3194,20 @@ class DirectAssistantService extends ChangeNotifier {
     final selected = _selectTeam(body['team'], body['search'], body['discuss']);
     if (body['team'] != null && selected == null) return _refuse('team-changed');
     if (selected?.search == true && !_canResearchWeb) return _refuse('phone-access-off');
-    final thread = _thread;
-    final previous = thread.keptTeam;
-    thread.keptTeam = selected?.selection;
+    final lead = agent!;
+    final previous = _book.teams[lead];
+    if (selected == null && previous == null) return _ok(null);
+    _book.teams[lead] = {...(selected?.selection ?? previous!), 'enabled': selected != null};
     final key = _key = _token();
-    // Empty conversations first join the saved book on their first message.
-    final saved = thread.log.isEmpty || (await _threads?.save(_book) ?? false);
-    if (key != _key || thread != _thread) return _refuse('assistant-changed');
-    if (!saved && selected != null) thread.keptTeam = previous;
+    final saved = await _threads?.save(_book) ?? false;
+    if (key != _key) return _refuse('assistant-changed');
+    if (!saved && selected != null) {
+      if (previous == null) {
+        _book.teams.remove(lead);
+      } else {
+        _book.teams[lead] = previous;
+      }
+    }
     return _ok(null, {'saved': saved});
   }
 

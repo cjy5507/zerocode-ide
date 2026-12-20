@@ -388,7 +388,7 @@ class StartScreen extends StatelessWidget {
           children: [
             Semantics(
               header: true,
-              child: Text(words('drawer.assistant'), style: Theme.of(context).textTheme.titleSmall),
+              child: Text(phone.displayName, style: Theme.of(context).textTheme.titleSmall),
             ),
             const SizedBox(height: 8),
             Material(

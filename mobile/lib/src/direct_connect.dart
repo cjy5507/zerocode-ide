@@ -105,7 +105,12 @@ class AppDrawer extends StatelessWidget {
     children: [
       ListTile(
         leading: const Icon(Icons.chat_bubble_outline),
-        title: Text(words('drawer.assistant')),
+        title: Text(
+          direct.displayName,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          semanticsLabel: '${direct.displayName} · ${words('drawer.assistant')}',
+        ),
         onTap: () => show('assistant'),
       ),
       ListTile(

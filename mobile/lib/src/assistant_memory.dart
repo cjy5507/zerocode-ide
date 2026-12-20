@@ -297,7 +297,7 @@ class AssistantMemoryStore {
 /// provider's own blocks. Its system words are fixed by its first message,
 /// so a later rename never changes what a provider cached for it.
 class AssistantThread {
-  AssistantThread({required this.id, required this.at, this.system, this.keptTeam, List<Map<String, Object?>>? log})
+  AssistantThread({required this.id, required this.at, this.system, List<Map<String, Object?>>? log})
     : log = log ?? [];
 
   final String id;
@@ -307,9 +307,6 @@ class AssistantThread {
   /// null until its first message.
   String? system;
 
-  // Only the stable provider ids and options belong to this conversation.
-  // A new question always starts a fresh run, with a fresh delivery key.
-  Map<String, dynamic>? keptTeam;
   final List<Map<String, Object?>> log;
 
   String get title {
@@ -336,7 +333,7 @@ class AssistantThread {
         kept.add({'role': entry['role'], 'text': cut.text, 'at': entry['at']});
       }
     }
-    return {'id': id, 'at': at, 'system': ?system, 'keptTeam': ?keptTeam, 'log': kept.reversed.toList()};
+    return {'id': id, 'at': at, 'system': ?system, 'log': kept.reversed.toList()};
   }
 
   static AssistantThread? fromJson(Object? json) {
@@ -348,7 +345,6 @@ class AssistantThread {
     return AssistantThread(
       id: json['id'] as String,
       at: json['at'] as int,
-      keptTeam: json['keptTeam'] is Map<String, dynamic> ? json['keptTeam'] as Map<String, dynamic> : null,
       system: system is String && !system.contains('Saved personal notes about the person (frozen at session start):')
           ? system : null,
       log: [
@@ -371,10 +367,13 @@ class ThreadBook {
   String name;
   bool? automation;
   final Map<String, bool> tools;
+  // One saved roster per lead. Disabling it preserves the person's choices.
+  final teams = <String, Map<String, dynamic>>{};
 
   Map<String, Object?> toJson() => {
     'v': 1,
     'name': name,
+    if (teams.isNotEmpty) 'teams': teams,
     'automation': ?automation,
     if (tools.isNotEmpty) 'tools': tools,
     'threads': [
@@ -410,7 +409,7 @@ class AssistantThreadStore {
     final record = _decode(text);
     if (record is! Map || record['v'] != 1) return ThreadBook();
     final tools = record['tools'] is Map ? record['tools'] as Map : const {};
-    return ThreadBook(
+    final book = ThreadBook(
       automation: record['automation'] is bool ? record['automation'] as bool : null,
       name: record['name'] is String ? sanitizeAssistantName(record['name'] as String) : '',
       tools: {
@@ -421,6 +420,22 @@ class AssistantThreadStore {
         for (final one in record['threads'] is List ? record['threads'] as List : const []) ?AssistantThread.fromJson(one),
       ],
     );
+    final teams = record['teams'];
+    if (teams is Map) {
+      for (final entry in teams.entries) {
+        if (entry.key is String && entry.value is Map<String, dynamic>) book.teams[entry.key] = entry.value;
+      }
+    } else if (record['threads'] is List) {
+      // The old setting applied to just one conversation. Recover its
+      // participants without silently opting other conversations in.
+      for (final row in (record['threads'] as List).whereType<Map>()) {
+        final prior = row['keptTeam'];
+        if (prior is Map<String, dynamic> && prior['lead'] is String) {
+          book.teams.putIfAbsent(prior['lead'], () => {...prior, 'enabled': false});
+        }
+      }
+    }
+    return book;
   }
 
   /// Keeps [book] to its newest conversations and writes it; each one is
