@@ -1873,7 +1873,7 @@ body.work-mode:is([data-view="assistant"], [data-view="settings"]) #phone-list-e
 .work-models .work-team-controls { grid-column: 2; }
 .work-models:has(.work-team-controls) .work-picker { justify-self: start; max-width: 100%; }
 .work-models :is(.work-turn-status, .work-options) { justify-self: end; max-width: 100%; }
-.work-models .work-turn-status { box-sizing: border-box; padding-inline: 0; }
+.work-models .work-turn-status { box-sizing: border-box; padding-inline: var(--space-1); }
 .work-turn-status .work-activity-open { min-width: 0; }
 .work-turn-status::before {
   content: "";
