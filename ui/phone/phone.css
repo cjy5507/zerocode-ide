@@ -1627,6 +1627,8 @@ body.work-mode:is([data-view="assistant"], [data-view="settings"]) #phone-list-e
 .work-private .work-log { display: flex; flex-direction: column; }
 .work-private .work-log > * { flex: none; }
 .work-private .work-message .work-sub { display: flex; align-items: center; justify-content: space-between; }
+/* Reserve the height of the native Read aloud action before the stream settles. */
+.work-private[data-audio] .work-stream > .work-sub { min-height: var(--work-hit); }
 .work-call {
   padding: var(--space-2) var(--space-3);
   background: var(--work-panel);

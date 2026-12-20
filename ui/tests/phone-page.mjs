@@ -4049,9 +4049,14 @@ export async function testPhonePage(browser, ok) {
           await page.locator(".work-drawing").count() === 1 && !await page.locator(".work-log canvas").count() &&
           !(await page.locator(".work-log").innerText()).includes("labels"));
         await update(first + "한 줄");
-        await plot.evaluate(el => { window.__plot = el.querySelector("canvas"); });
+        await plot.evaluate(el => {
+          window.__plot = el.querySelector("canvas");
+          window.__headHeight = el.closest("article").firstElementChild.offsetHeight;
+        });
         await update(answerText);
         await update("", [{ role: "assistant", text: answerText }], "idle");
+        ok("read-aloud takes the same space before and after the final frame",
+          await plot.evaluate(el => window.__headHeight > 0 && el.closest("article").firstElementChild.offsetHeight === window.__headHeight));
         ok("the chart draws once and keeps the same canvas through settlement", await plot.evaluate(el =>
           el.querySelector("canvas") === window.__plot && window.__plot.width > 100 &&
           window.ZCHART.Chart.getChart(window.__plot)?.data.datasets[0].data.join() === "18,32"));
