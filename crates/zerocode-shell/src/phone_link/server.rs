@@ -3942,22 +3942,19 @@ mod tests {
         serde_json::from_slice(&answer.body).unwrap()
     }
 
-    fn key_of(listed: &serde_json::Value, pane: &str) -> Option<String> {
+    fn row_for<'a>(listed: &'a serde_json::Value, pane: &str) -> Option<&'a serde_json::Value> {
         listed["panes"]
-            .as_array()
-            .unwrap()
+            .as_array()?
             .iter()
             .find(|row| row["id"] == pane)
-            .and_then(|row| row["instructKey"].as_str().map(str::to_string))
+    }
+
+    fn key_of(listed: &serde_json::Value, pane: &str) -> Option<String> {
+        row_for(listed, pane).and_then(|row| row["instructKey"].as_str().map(str::to_string))
     }
 
     fn seat_of_row(listed: &serde_json::Value, pane: &str) -> Option<String> {
-        listed["panes"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|row| row["id"] == pane)
-            .and_then(|row| row["instructSeat"].as_str().map(str::to_string))
+        row_for(listed, pane).and_then(|row| row["instructSeat"].as_str().map(str::to_string))
     }
 
     #[test]
@@ -4247,8 +4244,8 @@ mod tests {
                 .set_access(&id, Access::Review, true)
         );
         let list = panes_for(&core, &window, &token);
-        let seat = &list["panes"][0]["review"]["seat"];
-        let pane = &list["panes"][0]["id"];
+        let pane = "term-4";
+        let seat = &row_for(&list, pane).unwrap()["review"]["seat"];
         assert!(!seat.as_str().unwrap().contains("seat-4"));
         let ask = json!({"pane":pane,"seat":seat});
         assert_eq!(history(ask.clone()), 200);
@@ -4292,7 +4289,9 @@ mod tests {
                 .set_access(&id, Access::Review, true)
         );
         let list = panes_for(&core, &win, &token);
-        let ask = json!({"pane":"term-4","seat":list["panes"][0]["review"]["seat"]});
+        let pane = "term-4";
+        let seat = &row_for(&list, pane).unwrap()["review"]["seat"];
+        let ask = json!({"pane":pane,"seat":seat});
         let gate = Arc::new(std::sync::Barrier::new(2));
         *win.gate.lock().unwrap() = Some(gate.clone());
         std::thread::scope(|scope| {
