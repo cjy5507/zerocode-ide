@@ -490,15 +490,12 @@ pub fn done_is_held(roster_busy: bool, inventory_busy: bool, interrupted: bool) 
 /// - the lead's own background work or session cron. "Escape/Ctrl+C at Claude's
 ///   idle prompt does not stop provider-owned shells or session crons."
 ///
-/// That doc-comment on `done_is_held` already warned the next reader off
-/// reusing it here, and it named one reason — the breadth of our roster proxy.
-/// This is the other, and it is the load-bearing one: the two gates ask the
-/// same inputs at different moments of the same story.
+/// The two gates ask the same inputs at different moments of the same story,
+/// which is why neither calls the other.
 ///
-/// Our roster proxy asks "is the roster non-empty" where Orca asks "is any
-/// child non-idle", and here that breadth errs SAFE: a gesture refused because
-/// only idle children remain is an interrupt not inferred, never a `done`
-/// invented.
+/// `roster_busy` is a child still at work, as Orca asks it. A finished helper
+/// keeps its row, so "is the roster non-empty" refused every gesture in a
+/// pane that had run one.
 #[must_use]
 pub fn gesture_leaves_work_running(roster_busy: bool, inventory_busy: bool) -> bool {
     roster_busy || inventory_busy
@@ -2077,6 +2074,30 @@ pub fn nested_agent_of(command: &str) -> Option<crate::agent::AgentKind> {
     })
 }
 
+/// The key a Bash call's start says the agent its command launches under:
+/// that agent's slug, or an empty word for a command that launches none.
+///
+/// For a vendor whose `tool_input` is not the command. zo sends the first
+/// word its working line shows, and by that word alone `agy --help` and a
+/// real run are the same command. zo holds the whole command, so it reads it
+/// with [`nested_agent_of`] and says the answer beside the word.
+pub const NESTED_AGENT_KEY: &str = "nested_agent";
+
+/// The agent a tool event's command launches, as its payload says it: by the
+/// word its vendor read off the whole command ([`NESTED_AGENT_KEY`]) where
+/// the payload carries one — an empty word, or one that names no agent this
+/// window knows, launches none — and by the command itself where it does not.
+#[must_use]
+pub fn nested_agent_in(payload: &str) -> Option<crate::agent::AgentKind> {
+    let parsed: serde_json::Value = serde_json::from_str(payload).ok()?;
+    match parsed.get(NESTED_AGENT_KEY) {
+        Some(said) => said.as_str().and_then(crate::agent::AgentKind::from_slug),
+        None => worker_command_in(&parsed)
+            .as_deref()
+            .and_then(nested_agent_of),
+    }
+}
+
 /// Whether an agent invocation only asks the binary about itself.
 ///
 /// One definition for both readers of a command line — the nested-run row
@@ -2582,6 +2603,54 @@ mod tests {
         ] {
             assert_eq!(nested_agent_of(command), expected, "command: {command:?}");
         }
+    }
+
+    /// zo's start says a command's first word as its `tool_input`, where a
+    /// probe and a run look alike, and beside it what the whole command
+    /// launches ([`NESTED_AGENT_KEY`]). That word is the answer, an empty one
+    /// too; a payload that says none is read by its command, whole.
+    #[test]
+    fn a_start_says_what_its_command_launches_beside_its_first_word() {
+        use crate::agent::AgentKind;
+        let start = |input: &str, launches: &str| {
+            format!(
+                r#"{{"tool_name":"Bash","tool_use_id":"call_1","tool_input":"{input}","{NESTED_AGENT_KEY}":"{launches}"}}"#
+            )
+        };
+        // `agy --help 2>&1 | head`: the first word is an agent's, the command
+        // a probe. Read by the word alone it launches one.
+        assert_eq!(
+            nested_agent_in(r#"{"tool_name":"Bash","tool_input":"agy"}"#),
+            Some(AgentKind::Antigravity)
+        );
+        assert_eq!(nested_agent_in(&start("agy", "")), None);
+        // `ls -la && codex exec hi`: the first word is not, the command
+        // launches one.
+        assert_eq!(
+            nested_agent_in(&start("ls", "codex")),
+            Some(AgentKind::Codex)
+        );
+        // A word that names no agent this window knows launches none.
+        assert_eq!(nested_agent_in(&start("agy", "nobody")), None);
+        // A payload that says no such word is read by its command, whole: a
+        // launch behind a long `cd` is seen, and a probe is not one.
+        let long = format!("cd /{} && codex exec hi", "a".repeat(400));
+        assert_eq!(
+            nested_agent_in(&format!(
+                r#"{{"tool_name":"Bash","tool_input":{{"command":"{long}"}}}}"#
+            )),
+            Some(AgentKind::Codex)
+        );
+        assert_eq!(
+            nested_agent_in(r#"{"tool_name":"Bash","tool_input":{"command":"claude --help"}}"#),
+            None
+        );
+        // An end that names no input names no agent: zo's, found by its call.
+        assert_eq!(
+            nested_agent_in(r#"{"tool_name":"Bash","tool_use_id":"call_1"}"#),
+            None
+        );
+        assert_eq!(nested_agent_in("not json"), None);
     }
 
     /// The shell reader itself: quotes keep a word whole and mark it, cuts

@@ -18427,8 +18427,10 @@ mod tests {
         // Which agent a nested run IS comes off the whole command, not the
         // row-width clamp — a long `cd … && codex exec …` named no agent, so no
         // page opened and every word that child said was taken for the pane's.
+        // The core's reader takes the payload: the word a vendor read off its
+        // whole command where the payload says one, else the command itself.
         assert!(
-            looping.contains("zerocode_core::hook::worker_command(&envelope.payload)")
+            looping.contains("zerocode_core::hook::nested_agent_in(&envelope.payload)")
                 && !looping.contains("activity\n                        .target"),
             "the nested-run recogniser is reading a clamped row again:\n{looping}"
         );
@@ -34476,8 +34478,10 @@ mod tests {
         let shell = shipped_backend();
         let (shipped, _) = shell.split_once("#[cfg(test)]").unwrap_or((shell, ""));
         for needle in [
-            // The classifier is the core's, fed the Bash command alone.
-            ".and_then(zerocode_core::hook::nested_agent_of)",
+            // The classifier is the core's, fed the Bash call's payload.
+            "zerocode_core::hook::nested_agent_in(&envelope.payload)",
+            // An end that names no command ends the run its call opened.
+            "hooks::run_ended_by_call(&app.state::<AppState>().workers(), term, &activity)",
             // The row is named by the CALL, for finding again when that call
             // ends — never by the vendor alone, which gave two parallel runs
             // one id and let the first finish retire the wrong row.

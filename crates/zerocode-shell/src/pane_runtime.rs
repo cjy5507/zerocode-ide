@@ -571,14 +571,21 @@ pub(super) async fn hook_loop(
             // clamp: `cd /<a long path> && codex exec …` named no agent at
             // all, so no page opened and every report that child sent was
             // taken for the pane's own.
+            //
+            // A vendor whose input is not the command says the answer itself:
+            // zo sends the first word its working line shows, where
+            // `agy --help` and a real run are one command, and beside it what
+            // the whole command launches, read with the same classifier.
             let nested = (activity.verb == zerocode_core::hook::Tool::Bash)
-                .then(|| {
-                    zerocode_core::hook::worker_command(&envelope.payload)
-                        .as_deref()
-                        .and_then(zerocode_core::hook::nested_agent_of)
-                })
+                .then(|| zerocode_core::hook::nested_agent_in(&envelope.payload))
                 .flatten()
-                .zip(hooks::term_of_pane_key(&envelope.pane_key));
+                .zip(hooks::term_of_pane_key(&envelope.pane_key))
+                // An END that names no command (zo's says a Bash call's id and
+                // nothing of its input) still ends the run that call opened.
+                .or_else(|| {
+                    let term = hooks::term_of_pane_key(&envelope.pane_key)?;
+                    hooks::run_ended_by_call(&app.state::<AppState>().workers(), term, &activity)
+                });
             crumbs::record(
                 "hook",
                 format_args!("agent={} tool={:?}", envelope.agent.slug(), activity.verb),
@@ -1440,11 +1447,11 @@ pub(super) fn pane_turn_is_alive(state: &State<'_, AppState>, term: TermId) -> b
 }
 
 /// Whether a pane whose lead reported done still has work running under it:
-/// a live helper row, or the payload's own inventory of background tasks and
-/// session crons. The roster is the working-children proxy — rows leave on
-/// `SubagentStop` — and the inventories are read off the turn-ending payload
-/// itself, both exactly the gates Orca's `resolveClaudePaneState` holds
-/// `done` behind.
+/// a helper still running, or the payload's own inventory of background tasks
+/// and session crons. A row carries its state — a finished helper keeps its
+/// row for its page and holds nothing — and the inventories are read off the
+/// turn-ending payload itself, both exactly the gates Orca's
+/// `resolveClaudePaneState` holds `done` behind.
 ///
 /// **The two halves answer to an interrupt differently, and that asymmetry is
 /// the contract** (`resolveClaudePaneState`, `agent-hook-listener.ts:2641-2655`):
@@ -1465,15 +1472,13 @@ pub(super) fn pane_turn_is_alive(state: &State<'_, AppState>, term: TermId) -> b
 /// interrupted `Stop` carrying a stale inventory parks as `working` forever:
 /// the person pressed Ctrl+C and the card kept spinning.
 ///
-/// **A divergence that stays, named.** Orca's roster half asks for a
-/// non-idle child; ours asks whether the roster is non-empty, because
-/// `hooks::SubagentRow` carries no state (the map's ▲ row). So where Orca lets
-/// an interrupted done through past a roster of idle children, we still hold it
-/// at `working`. That is the pre-existing breadth of this proxy rather than
-/// anything this gate adds, and closing it means giving the row a state — a
-/// different piece. Reusing this predicate as an INFERENCE guard would inherit
-/// the same breadth and refuse too much, which is why the inference door will
-/// ask its own question.
+/// **The roster half asks what Orca's asks**: a child still at work
+/// ([`hooks::any_helper_running`]). It asked whether the roster was non-empty
+/// while `hooks::SubagentRow` carried no state, and a finished helper keeps
+/// its row until the session turns. By that reading every later `done` of a
+/// pane that had run a helper was parked and replayed by the pump a beat
+/// later, and the inference door (`apply_inferred_interrupt`), which gathers
+/// the same half, refused every stop gesture in such a pane.
 pub(super) fn pane_still_working(
     app: &AppHandle,
     term: TermId,
@@ -1486,7 +1491,7 @@ pub(super) fn pane_still_working(
         .state::<AppState>()
         .subagents()
         .get(&term)
-        .is_some_and(|rows| !rows.is_empty());
+        .is_some_and(|rows| hooks::any_helper_running(rows));
     // A build line job that will tell this worker its end is work it left
     // going too (t-158340): the lead's own account, so it bends to an
     // interrupt as the payload's inventory does.
@@ -3226,7 +3231,7 @@ pub(super) fn apply_inferred_interrupt(
     let roster_busy = state
         .subagents()
         .get(&term)
-        .is_some_and(|rows| !rows.is_empty());
+        .is_some_and(|rows| hooks::any_helper_running(rows));
     // The inventory half, through the only record of it this window keeps.
     //
     // Orca holds two registries (`claudeRunningNonAgentTaskPaneKeys`,

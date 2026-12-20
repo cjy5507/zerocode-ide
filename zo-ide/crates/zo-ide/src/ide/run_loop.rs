@@ -2231,6 +2231,7 @@ fn observe_for_reporter(
                             },
                             activity.hook_input(summary),
                             input_print.as_deref(),
+                            crate::tui::activity::launched_agent(preview),
                             &activity.started_card(),
                             session_id,
                         );
