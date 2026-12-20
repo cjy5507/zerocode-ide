@@ -119,6 +119,30 @@ export async function testChatList(browser, origin, ok) {
         /^(now|\d+[mhd])$/.test(clock.ended ?? ""),
       JSON.stringify(clock));
 
+    // The pin and the put-away take the row's end while it is pointed at: the name and the wait end before them.
+    const reach = async (name) => {
+      await page.hover(`.chat-group[data-group="${name}"] .chat-row`);
+      return page.evaluate((name) => {
+        const row = document.querySelector(`.chat-group[data-group="${name}"] .chat-row`);
+        const pin = row.querySelector(".chat-row-pin").getBoundingClientRect().left;
+        const word = row.querySelector(".chat-row-word");
+        const range = document.createRange();
+        if (word) range.selectNodeContents(word);
+        return {
+          pointed: row.matches(":hover"),
+          name: Math.round(pin - row.querySelector(".chat-row-body").getBoundingClientRect().right),
+          wait: word ? Math.round(pin - range.getBoundingClientRect().right) : null,
+          waitShown: word ? getComputedStyle(word).opacity : null,
+        };
+      }, name);
+    };
+    const reached = { working: await reach("working"), waiting: await reach("waiting") };
+    await page.mouse.move(0, 0);
+    ok("chat-list: a row pointed at gives its end to the pin and the put-away — its name and its wait end before them, and the wait stays said",
+      reached.working.pointed && reached.waiting.pointed && reached.working.name >= 0 && reached.waiting.name >= 0 &&
+        reached.waiting.wait >= 0 && reached.waiting.waitShown === "1",
+      JSON.stringify(reached));
+
     const fold = await page.evaluate(() => {
       const rows = [...document.querySelectorAll(".nav-rows > .nav-row:not([hidden])")];
       const tops = new Set(rows.map((row) => Math.round(row.getBoundingClientRect().top)));

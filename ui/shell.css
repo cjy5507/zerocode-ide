@@ -1302,8 +1302,8 @@ kbd {
 /* One conversation: its agent's mark, its name over its project and branch,
  * and at its end what it waits for or how long ago it ended — nothing for one
  * at work, whose name runs to the row's end. The pin and the put-away
- * stand over the clock while the row is pointed at or holds the focus — the
- * row keeps its width for the name. */
+ * take the row's end while it is pointed at or holds the focus: the name is
+ * cut before them, and a wait stays said beside them. */
 .chat-row {
   position: relative;
   display: grid;
@@ -1384,7 +1384,6 @@ kbd {
   font: var(--type-label-12);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
-  transition: opacity var(--motion-fast) var(--ease-standard);
 }
 
 .chat-row[data-said="waiting"] .chat-row-word {
@@ -1435,16 +1434,10 @@ kbd {
   opacity: 1;
 }
 
-.chat-group:not([data-group="waiting"]) .chat-row:hover > .chat-row-open > .chat-row-word,
-.chat-group:not([data-group="waiting"]) .chat-row:focus-within > .chat-row-open > .chat-row-word {
-  opacity: 0;
-}
-
-/* Waiting conversations keep their attention badge readable on hover by shifting
- * left of the revealed pin/away buttons instead of disappearing. */
-.chat-group[data-group="waiting"] .chat-row:hover > .chat-row-open > .chat-row-word,
-.chat-group[data-group="waiting"] .chat-row:focus-within > .chat-row-open > .chat-row-word {
-  padding-right: calc(var(--space-6) * 2 + var(--space-2));
+/* The room the two take, in every group: their inset, the two of them, and a gap before them. */
+.chat-row:hover > .chat-row-open,
+.chat-row:focus-within > .chat-row-open {
+  padding-right: calc(var(--space-1) + var(--space-6) * 2 + var(--space-2));
 }
 
 .chat-row-act:hover,
