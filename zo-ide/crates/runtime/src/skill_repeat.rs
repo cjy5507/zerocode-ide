@@ -181,7 +181,7 @@ mod tests {
         let elsewhere = loaded("release-notes", None, &body).replace(PATH, "/Users/dev/work/.zo/skills/release-notes/SKILL.md");
         assert_eq!(fold_repeated_skill(&history, elsewhere.clone()), elsewhere, "another file");
 
-        let lines: String = body.lines().skip(10).take(25).map(|line| format!("{line}\n")).collect();
+        let lines: String = body.split_inclusive('\n').skip(10).take(25).collect();
         let range = loaded("release-notes#L11-L35", None, &lines);
         assert_eq!(fold_repeated_skill(&history, range.clone()), range, "a range is not the whole");
         let history = [result("load-1", &loaded("release-notes", None, &body)), result("load-2", &range)];
@@ -225,7 +225,7 @@ mod tests {
     /// the trim neither clears it nor counts it among the results it keeps.
     #[test]
     fn the_line_is_under_the_trims_floor() {
-        let name = format!("{}#L476-L1070", "n".repeat(28));
+        let name = format!("{}#L476-L1070", "n".repeat(29));
         assert_eq!(name.len(), 40);
         let body = text(40);
         let history = [result("load-1", &loaded(&name, None, &body))];
