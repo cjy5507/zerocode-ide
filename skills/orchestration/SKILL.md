@@ -384,8 +384,9 @@ dependency on an unverified stage.
 
 The agent panes the person opened in this window write to each other through
 the ledger, whatever CLI each one runs. `zerocode-orc peers` lists the agent
-panes of this project: each one's `pane:<team>/<pane>` address, agent, folder,
-whether it is working, idle or waiting on the person, and the run it sits in.
+panes of this project: each one's `pane:<team>/<pane>` address, terminal number
+(`term`), agent, folder, whether it is working, idle or waiting on the person,
+and the run it sits in.
 A pane no run holds writes with `send --to pane:<team>/<pane> --type
 status|question --body-file <file>` and reads with a plain `check`, then
 `check --ack <deliveryId>` once read; its letters go through the project's
@@ -396,6 +397,11 @@ room, a run nobody coordinates and nobody signs as.
   any other CLI's own messaging either.
 - Facts and findings go straight to the pane that needs them. A decision goes
   to a coordinator or the person.
+- A pane the person names by a number — 「터미널 5」, an id they copied with
+  「터미널 ID 복사」 — is the row whose `term` is that number. The `%N` that
+  ends an address is the pane's place in its own team (every team's first pane
+  is `%1`), never that number, and neither is a tab's place on the strip. When
+  no row's `term` matches, ask the person which pane they mean; do not pick one.
 - Write when there is something to say. Do not reply only to acknowledge a
   letter, and do not keep asking each other back and forth — two panes
   turning each other over is work nobody asked for. Two panes may write each

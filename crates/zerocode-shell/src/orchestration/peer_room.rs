@@ -74,7 +74,20 @@ pub(super) fn note_panes(
     forget_closed(&seats.iter().map(|(_, term)| *term).collect());
     // Which terminal each pane is, for the person's last input by seat.
     *seat_terms().lock().unwrap_or_else(|held| held.into_inner()) = seats.iter().cloned().collect();
-    let rows: PaneRows = seats
+    let rows = rows_of(host, seats, turns, attention);
+    *panes().lock().unwrap_or_else(|held| held.into_inner()) = rows;
+}
+
+/// The `peers` rows of `seats`, each `(team/pane, terminal)`: every pane an
+/// agent runs in — a shell is in no row — with the terminal it is, so a pane
+/// the person names by its number (「터미널 ID 복사」) is found by that number.
+fn rows_of(
+    host: &dyn Host,
+    seats: Vec<(String, u32)>,
+    turns: &HashMap<u32, PaneTurn>,
+    attention: &HashMap<u32, Option<i64>>,
+) -> PaneRows {
+    seats
         .into_iter()
         .filter_map(|(seat, term)| {
             let agent = host.agent_of(term)?;
@@ -92,6 +105,7 @@ pub(super) fn note_panes(
                 root,
                 PeerPane {
                     seat,
+                    term,
                     agent: Some(agent),
                     title: None,
                     folder: folder.map(|path| path.display().to_string()),
@@ -99,8 +113,7 @@ pub(super) fn note_panes(
                 },
             ))
         })
-        .collect();
-    *panes().lock().unwrap_or_else(|held| held.into_inner()) = rows;
+        .collect()
 }
 
 /// Every pane of every team, as `(team/pane, terminal)` — read off the team
@@ -1202,6 +1215,32 @@ mod tests {
         }
     }
 
+    /// A `peers` row says which terminal its pane is — the number the person
+    /// names it by, what 「터미널 ID 복사」 hands them — beside the pane id of
+    /// its address, which is only the pane's place in its own team: here the
+    /// first pane of its team is terminal 71 040. A shell is in no row
+    /// (2026-12-21: a person copied a terminal's id, and no row carried it).
+    #[test]
+    fn a_peers_row_says_which_terminal_its_pane_is() {
+        const AGENT: u32 = 71_040;
+        const SHELL: u32 = 71_041;
+        let host = Panes { agent: AGENT };
+        let seats = vec![
+            ("team-terms/%1".to_string(), AGENT),
+            ("team-terms/%2".to_string(), SHELL),
+        ];
+        let rows = rows_of(&host, seats, &HashMap::new(), &HashMap::new());
+        assert_eq!(rows.len(), 1, "a shell is in no row: {rows:?}");
+        let (_, pane) = &rows[0];
+        assert_eq!(
+            (pane.seat.as_str(), pane.term),
+            ("team-terms/%1", AGENT),
+            "the row names another terminal than its pane's"
+        );
+        let said = serde_json::to_value(pane).expect("a row");
+        assert_eq!(said["term"], AGENT, "{said}");
+    }
+
     /// A room letter to a pane no agent runs in — a shell — is refused, so
     /// the sender never hears 「filed」 for a letter nobody will read; an
     /// agent pane takes it, and a pane this window does not hold is left to
@@ -1271,6 +1310,7 @@ mod tests {
     fn peers_shows_the_panes_of_the_callers_project_only() {
         let pane = |seat: &str| PeerPane {
             seat: seat.to_string(),
+            term: 1,
             agent: Some("codex".to_string()),
             title: None,
             folder: None,

@@ -49,6 +49,7 @@ fn on() -> RoomOn {
         panes: vec![
             PeerPane {
                 seat: format!("team-1/{LONE}"),
+                term: 12,
                 agent: Some("codex".to_string()),
                 title: Some("codex".to_string()),
                 folder: Some("/Users/dev/a".to_string()),
@@ -56,6 +57,7 @@ fn on() -> RoomOn {
             },
             PeerPane {
                 seat: format!("team-1/{OTHER}"),
+                term: 7,
                 agent: Some("agy".to_string()),
                 title: None,
                 folder: None,
@@ -432,6 +434,11 @@ fn peers_lists_the_windows_panes_and_where_each_one_sits() {
     assert_eq!(rows[0]["you"], true);
     assert_eq!(rows[1]["agent"], "agy");
     assert_eq!(rows[1]["state"], "working");
+    // The terminal number the person names a pane by — 「터미널 12」, the id
+    // 「터미널 ID 복사」 hands them — stands in each row, apart from the pane
+    // id of the address: every team's first pane is `%1`.
+    assert_eq!(rows[0]["term"], 12, "{said}");
+    assert_eq!(rows[1]["term"], 7, "{said}");
     let refused_by = typed(
         &mut bench,
         &Catalog(&["claude"]),

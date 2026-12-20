@@ -206,7 +206,8 @@ checkout group's refusal says how many such unreported rows it is not
 counting — absence of the fact is never a fact of absence.
 
 A pane the person opened, with no run, writes to the other agent panes of its
-project through the project's room: `peers` lists them, `send --to
+project through the project's room: `peers` lists them, each with its `pane:`
+address and its terminal number (`term`, the number a person names a pane by), `send --to
 pane:<team>/<pane>` (a status or a question) and `reply` reach one, and a plain
 `check` reads what came. In a room every pane signs as its own `pane:`
 address, a group, a `run:` or a `worker:` address is refused, and a letter to
