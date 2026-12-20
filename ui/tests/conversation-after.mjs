@@ -51,7 +51,7 @@ export async function testConversationAfter(browser, origin, ok, screenshots = n
     await review.click();
     const text = await panel.textContent();
     ok("The answer reviews its own turn, not an earlier turn's edits", text.includes("src/session.rs") && !text.includes("docs.md"), text);
-    ok("The card carries the recorded change tally", (await panel.locator(".chat-result-head").textContent()).includes("+2−1"), await panel.locator(".chat-result-head").textContent());
+    ok("The card carries the recorded change tally", (await panel.locator(".chat-result-file").textContent()).includes("+2−1"), await panel.locator(".chat-result-file").textContent());
     ok("No review panel stands on the pane over the composer", await page.locator(".pane-chat > .chat-review").count() === 0);
     // The card stands over the dock, never under it: the list keeps the dock's height as room at its foot, so a
     // review that read 0 for it sat behind the floating composer (2026-11-08, 「변경버튼 누르면 위치 버그」).
@@ -111,7 +111,7 @@ export async function testConversationAfter(browser, origin, ok, screenshots = n
         radius: getComputedStyle(person).borderRadius, actionSize: getComputedStyle(action).width,
         actionRadius: getComputedStyle(action).borderRadius };
     });
-    ok("The approved prompt axis — the right, a 12px bubble (2026-11-08, decision 1) — and the action marks (2026-11-10: 28px, the card's radius) are drawn", Math.abs(skin.right) < 2 && skin.radius === "12px" && skin.actionSize === "28px" && skin.actionRadius === "6px", JSON.stringify(skin));
+    ok("The approved prompt axis — the right, a 20px bubble (2026-11-08, decision 1) — and the action marks (2026-11-10: 28px, the card's radius) are drawn", Math.abs(skin.right) < 2 && skin.radius === "20px" && skin.actionSize === "28px" && skin.actionRadius === "6px", JSON.stringify(skin));
     for (const theme of ["dark", "light"]) {
       await page.evaluate((theme) => { document.documentElement.dataset.theme = theme; }, theme);
       for (const width of [1280, 360]) {
@@ -142,6 +142,117 @@ export async function testConversationAfter(browser, origin, ok, screenshots = n
     ok("The after-view scene raises no page errors", faults.length === 0, faults.join("\n"));
   } finally { await page.close(); }
 }
+
+/* Exercise the real pane rather than a static copy of the conversation. */
+export async function testConversationWeb(browser, origin, ok) {
+  const { page, faults } = await openWindowTestPage(browser, origin, { context: { viewport: { width: 1680, height: 940 } } });
+  try {
+    await standZo(page);
+    await foldConversations(page);
+    await openPaneConversation(page, afterTurns.slice(4));
+    const sizes = await page.evaluate(async () => {
+      const term = activeTerm();
+      paneSessions.set(term, { agent: "zo", session: { id: "after-session" } });
+      hookStates.set(term, "done");
+      panePrompts.set(term, "한글 검색 중복 실행 수정");
+      await pollHelperPages();
+      paintPaneChat(term);
+      const pane = paneChatOf(term).host;
+      const get = (css) => pane.querySelector(css);
+      const list = get(".helper-turns");
+      const slot = pane.parentElement;
+      const box = get(".worker-composer-box");
+      const seen = [];
+      for (const width of [960, 640, 521, 520, 320, 640]) {
+        slot.style.maxWidth = `${width}px`;
+        slot.style.maxHeight = "720px";
+        await window.__PAINTED__();
+        await window.__PAINTED__();
+        list.scrollTop = list.scrollHeight;
+        const name = get(".worker-name");
+        const toggle = get(".view-toggle");
+        const result = get(".chat-result");
+        const dock = get(".chat-dock");
+        seen.push({
+          width: pane.clientWidth, title: name.clientWidth >= name.scrollWidth,
+          named: [...toggle.querySelectorAll("button > [data-i18n]")].every((n) => n.offsetWidth > 1),
+          // The dock's fade extends to the edge. Measure its controls and the list itself.
+          inside: [list, get(".chat-head"), result, get(".worker-composer")].every((n) => n.scrollWidth <= n.clientWidth + 1),
+          path: get(".chat-result-path").scrollWidth <= get(".chat-result-path").clientWidth + 1,
+          tallies: result.querySelectorAll(".chat-result-added").length,
+          end: get(".helper-actions").getBoundingClientRect().bottom <= dock.getBoundingClientRect().top,
+          rail: get(".chat-rail").offsetWidth,
+          height: dock.offsetHeight, size: parseFloat(getComputedStyle(get(".is-assistant .helper-said")).fontSize),
+          send: get(".worker-composer-send").disabled, text: box.getAttribute("aria-label"),
+        });
+      }
+      return seen;
+    });
+    ok("web: a short exchange keeps one line tally, named switches and the whole title across 520/521px",
+      sizes.map((s) => s.width).join() === "960,640,521,520,320,640" &&
+      sizes.every((s) => s.title && s.named && s.inside && s.path && s.tallies === 1 && s.end && s.send && s.text === "메시지를 입력하세요"),
+      JSON.stringify(sizes));
+    ok("web: the plain composer fits one row at 640px, and a short answer needs no rail",
+      sizes[0].size === 16 && sizes[1].size === 15 && sizes[4].size === 14 &&
+      sizes[1].rail === 0 && sizes[1].height <= 56 && sizes[1].height === sizes.at(-1).height, JSON.stringify(sizes));
+
+    const session = page.locator(".pane-chat .chat-session-inspector");
+    await session.locator("summary").focus();
+    await page.keyboard.press("Enter");
+    await session.locator(".chat-session-note").waitFor();
+    await session.locator("button").click();
+    await page.waitForFunction(() => window.__CLIPBOARD_WRITES__.length > 0);
+    const summary = await page.evaluate(() => window.__CLIPBOARD_WRITES__.at(-1));
+    ok("web: a support copy is a fixed state and next step without the prompt, command, path or session",
+      summary === "기록 보기 · 최근 답변과 변경 내용을 확인하세요.", summary);
+    await page.keyboard.press("Escape");
+    ok("web: Escape returns to the session title", await session.evaluate((d) => !d.open && d.querySelector("summary") === document.activeElement));
+
+    const state = await page.evaluate(async () => {
+      const term = activeTerm();
+      const held = paneChatOf(term);
+      const pane = held.host;
+      const get = (css) => pane.querySelector(css);
+      const list = get(".helper-turns");
+      const box = get(".worker-composer-box");
+      const send = get(".worker-composer-send");
+      pane.parentElement.style.maxHeight = "420px";
+      hookStates.set(term, "working");
+      paintPaneChat(term);
+      const stop = send.classList.contains("is-stop") && !send.disabled;
+      box.value = "보관할 초안\n".repeat(5);
+      box.dispatchEvent(new Event("input", { bubbles: true }));
+      await window.__PAINTED__();
+      await window.__PAINTED__();
+      const queue = send.textContent;
+      const room = list.querySelector(".chat-foot-space").offsetHeight;
+      const dock = get(".chat-dock").offsetHeight;
+      const previous = window.__COUNTS__.term_key ?? 0;
+      get(".helper-status-key").click();
+      await window.__PAINTED__();
+      const stops = (window.__COUNTS__.term_key ?? 0) - previous;
+      const rapid = window.__COUNTS__.wire_start ?? 0;
+      hookStates.set(term, "done");
+      held.state.refuseHandover({ reason: "private-fixture", stays: false });
+      paintPaneChat(term);
+      const buttons = [...get(".pane-chat-notice-actions").querySelectorAll("button")].map((b) => b.textContent);
+      const safe = chatSessionSummary(held.run);
+      const draft = box.value;
+      get(".pane-chat-notice-actions button").click();
+      await setPaneChat(term, true, { wire: false });
+      await window.__PAINTED__();
+      return { stop, stops, queue, room, dock, buttons, safe,
+        kept: draft !== "" && get(".worker-composer-box").value === draft, started: (window.__COUNTS__.wire_start ?? 0) - rapid };
+    });
+    ok("web: typing changes stop to a labelled queue action and reserves the taller dock",
+      state.stop && state.stops === 1 && state.queue === "대기열에 추가" && state.room > state.dock && state.dock > 54, JSON.stringify(state));
+    ok("web: a refused handover explains recovery and the terminal round trip preserves an unsent draft",
+      state.safe.includes("터미널") && !state.safe.includes("private-fixture") && state.buttons.join("|") === "터미널 확인|다시 시도" &&
+      state.kept && state.started === 0, JSON.stringify(state));
+    ok("web: no page errors", faults.length === 0, faults.join("\n"));
+  } finally { await page.close(); }
+}
+
 
 export async function testConversationArchive(browser, origin, ok) {
   const { page, faults } = await openWindowTestPage(browser, origin);
@@ -287,7 +398,7 @@ export async function testConversationReviewTests(browser, origin, ok) {
   } finally { await page.close(); }
 }
 
-/* 「이 변경 되돌리기」 in the card's head opens the one recovery dialog, files preselected — or says why not. It asks
+/* 「파일만 복원」 in the card's head opens the one recovery dialog, files preselected — or says why not. It asks
  * its owner when a hand first reaches the card, not when the card is built (2026-11-10). */
 export async function testConversationReviewUndo(browser, origin, ok) {
   const { page, faults } = await openWindowTestPage(browser, origin);
@@ -307,7 +418,7 @@ export async function testConversationReviewUndo(browser, origin, ok) {
     const card = page.locator(".pane-chat .helper-turn.is-latest > .chat-result");
     const undo = card.locator(".chat-result-head .chat-review-undo");
     await undo.waitFor();
-    ok("The card's head carries 「이 변경 되돌리기」", (await undo.textContent()) === "이 변경 되돌리기");
+    ok("The card's head carries 「파일만 복원」", (await undo.textContent()) === "파일만 복원");
     ok("A card nobody reached has asked its owner nothing", await page.evaluate(() => window.__CONTROLS__.length) === 0);
     await card.hover();
     await page.waitForFunction(() => window.__CONTROLS__.length >= 1 && document.querySelector(".pane-chat .chat-review-undo")?.disabled === false);
@@ -348,7 +459,7 @@ export async function testConversationComposerNext(browser, origin, ok) {
         beside: next?.previousElementSibling?.classList.contains("worker-composer-context") ?? false };
     });
     const idle = await look();
-    ok("Idle, the composer keeps today's sentence", idle.placeholder.startsWith("다음 지시를 쓰세요") && idle.next === null, JSON.stringify(idle));
+    ok("Idle, the composer has a single short prompt", idle.placeholder === "메시지를 입력하세요" && idle.next === null, JSON.stringify(idle));
     await page.evaluate(async () => {
       const zo = agentRows.find((row) => row.id === "zo");
       Object.assign(zo, { steer_road: "channel", stop_door: true, interrupt_key: "Escape" });
@@ -359,7 +470,7 @@ export async function testConversationComposerNext(browser, origin, ok) {
       await window.__PAINTED__();
     });
     const running = await look();
-    ok("Running with a queue/steer choice, the composer says the time to send can be chosen", running.placeholder === "다음 지시를 입력하세요. 실행 중에는 보낼 시점을 고를 수 있습니다." && running.next === null, JSON.stringify(running));
+    ok("Running with a queue/steer choice, the composer says the time to send can be chosen", running.placeholder === "작업 중 · 보낼 시점 선택 가능" && running.next === null, JSON.stringify(running));
     const box = page.locator(".pane-chat .worker-composer-box");
     await box.click();
     await page.keyboard.type("다음 지시");
@@ -376,7 +487,7 @@ export async function testConversationComposerNext(browser, origin, ok) {
  * off the laid-out page on the product's folded view: the person's words a filled bubble on the right; a
  * settled turn keeps its last answer and folds its work and its in-between words into one quiet line that
  * opens to them, while the turn at work stays open; answers antialiased at a 1.65 leading; the composer one
- * card with no checkout band and a round 28px send; the head one line with the branch as a chip; the right
+ * card with no checkout band and a round 36px send; the head one line with the branch as a chip; the right
  * column's 「대화」 panel and its empty sentence; a quote of an answer's words into the composer; and
  * 「결과만」, which hides the work but shows it while find is open. */
 export async function testConversationT3(browser, origin, ok) {
@@ -412,7 +523,7 @@ export async function testConversationT3(browser, origin, ok) {
         }
       }
       return {
-        folds: folds.map((one) => ({ fold: one.classList.contains("is-turn-fold"), words: one.querySelector(".helper-group-words").textContent, members: one.__members.map((turn) => turn.role) })),
+        folds: folds.map((one) => ({ fold: one.classList.contains("is-turn-fold"), words: one.querySelector(".helper-group-words").textContent, tip: one.querySelector(".helper-group-cap").dataset.tip, members: one.__members.map((turn) => turn.role) })),
         answers,
         // How it ended, as a shape before its words (2026-11-10): no painted dot.
         mark: cap ? getComputedStyle(cap, "::before").content : null,
@@ -427,7 +538,7 @@ export async function testConversationT3(browser, origin, ok) {
       settled.folds[1].members.includes("assistant") && settled.folds[1].members.filter((role) => role === "tool").length === 3,
       JSON.stringify(settled));
     ok("A settled turn's line says what the turn did, wears ✓ before its words in place of a painted dot and opens by a chevron, in words at 4.5:1 or more",
-      settled.folds[1].words === "파일 읽기 1개 · 파일 수정 1개 · 외 1개" && settled.mark === '"✓"' && settled.dot === "rgba(0, 0, 0, 0)" &&
+      settled.folds[1].words === "작업 3개" && settled.folds[1].tip === "파일 읽기 1개 · 파일 수정 1개 · 명령 1개" && settled.mark === '"✓"' && settled.dot === "rgba(0, 0, 0, 0)" &&
       settled.chevron && settled.ratio >= 4.5,
       JSON.stringify(settled));
     const opened = await page.evaluate(async () => {
@@ -476,12 +587,12 @@ export async function testConversationT3(browser, origin, ok) {
       };
     });
     ok("The person's words stand as a filled bubble on the right — no outline, the floating radius, within 80% of the row — with their own line under them",
-      skin.right < 2 && skin.leftRoom > 0 && skin.border === "0px" && skin.radius === "12px" && skin.maxWidth === "80%" && skin.foot,
+      skin.right < 2 && skin.leftRoom > 0 && skin.border === "0px" && skin.radius === "20px" && skin.maxWidth === "80%" && skin.foot,
       JSON.stringify(skin));
     ok("An answer reads antialiased at a 1.65 leading (T3 decision 3)",
       skin.smoothing === "antialiased" && Math.abs(skin.leading - 1.65) < 0.02, JSON.stringify(skin));
-    ok("The composer is one card with a round 28px send, and the head is one line with the branch as a chip",
-      !skin.band && !skin.stackShown && skin.sendWidth === 28 && skin.sendRadius >= 14 && skin.oneLine,
+    ok("The composer is one card with a round 36px send, and the head is one line with the branch as a chip",
+      !skin.band && !skin.stackShown && skin.sendWidth === 36 && skin.sendRadius >= 18 && skin.oneLine,
       JSON.stringify(skin));
     // The right column's 「대화」: the conversation in front, then the one sentence with none in front.
     const panel = await page.evaluate(async () => {

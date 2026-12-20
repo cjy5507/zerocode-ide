@@ -232,6 +232,12 @@ function diffClipRows() {
 function diffRowsNode(edit, words) {
   const rows = document.createElement("div");
   rows.className = "helper-tool-diff-rows";
+  // In a split even a short edit may scroll horizontally. Let the arrows
+  // reach the diff without handing them to the terminal behind it.
+  rows.tabIndex = 0;
+  rows.dataset.keyboardOwner = "true";
+  rows.setAttribute("role", "group");
+  rows.setAttribute("aria-label", edit.path || t("worker.resultCard", "이 턴이 바꾼 것"));
   const shown = Math.min(edit.lines.length, diffClipRows());
   const build = (from, to) => {
     for (let at = from; at < to; at += 1) rows.appendChild(diffLineNode(edit.lines[at], words.get(at)));
@@ -758,7 +764,7 @@ function dropChatPin(list) {
   state.pinNext = false;
   if (state.room !== 0) {
     state.room = 0;
-    list.style.removeProperty("--chat-pin-room");
+    list.__space.style.removeProperty("--chat-pin-room");
   }
   // A glide the page began is let go where it stands: the list goes back to
   // its words' foot, where its reader stood before it — nobody moved it — and
@@ -791,8 +797,8 @@ function standChatPinRoom(list, { glide = false } = {}) {
   const room = Math.max(0, Math.ceil(at + list.clientHeight - words));
   if (room !== state.room) {
     state.room = room;
-    if (room === 0) list.style.removeProperty("--chat-pin-room");
-    else list.style.setProperty("--chat-pin-room", `${room}px`);
+    if (room === 0) list.__space.style.removeProperty("--chat-pin-room");
+    else list.__space.style.setProperty("--chat-pin-room", `${room}px`);
   }
   // The height the next move is read against (`noteChatScroll`), without
   // another layout: the words and the room just written.
@@ -4137,6 +4143,15 @@ function askTurnRailScrolled(list) {
 function paintTurnRail(rail) {
   const list = rail.__list;
   const rows = railRows(list);
+  const page = list.closest(".is-chat-page");
+  rail.__short = rows.length <= 3;
+  // Short conversations need the column only when they scroll. A hidden
+  // tab has no measurable viewport and keeps its last layout until it returns.
+  if (page && !page.classList.contains("is-helper-page") && list.clientHeight > 0) {
+    const fits = rail.__short && list.scrollHeight <= list.clientHeight && !rail.contains(document.activeElement);
+    writeClass(page, "is-short-chat", fits);
+    if (fits) return;
+  }
   const room = railRoom(rail);
   const view = railInView(list, rows);
   const seen = view ?? { start: 0, end: -1 };
@@ -4954,23 +4969,8 @@ function answerTestLine(list, answer) {
     : { ok: true, words: t("worker.reviewTestsOk", "✓ 테스트 성공 · {{command}}", { command }) };
 }
 
-/* ---- what a turn changed, under its answer (2026-11-10) ---------------------
- *
- * The person, of a 2560pt window (window artifact p-1c1bbf75726ff227, decision
- * 2): 「diff 위치도 맞지 않음」. The review of an answer's changes was a panel
- * tied to the pane's two edges over the composer — 1,871px under a 1,120px
- * column, 210px tall, its head scrolling away with its rows. What a turn
- * changed stands with the answer that made it now, on the reading column: a
- * card — a head that counts the files and their lines, a line a file, the
- * turn's test line (`answerTestLine`) — and a file's rows (`toolDiffNode`, the
- * one diff this page draws) open inside the card when its line is pressed.
- *
- * One card stands by itself: under the newest answer of a turn that ended
- * (`standNewestResult`). An older answer's is built by a press on its action
- * row's 「변경 N」 and stays while the person keeps it — a 400-turn page holds
- * one card, not one for each of its sixty edits. A file's rows are built by
- * the press that opens them and let go by the press that closes them, as a
- * pill's members are (B2). */
+/* Review belongs to the answer that produced the edits. Show the latest result inline and
+ * older results on request. */
 
 /* An answer's changes by file — an edit made twice is one file, its lines
  * counted together. */
@@ -5045,16 +5045,10 @@ function resultBarNode(added, removed) {
   return bar;
 }
 
-/* The card of `row`'s answer, or null when its turn changed no file and ran no
- * test. The way back (`conversationReviewUndoButton`) asks its owner once the
- * pointer or the keyboard first reaches the card, not when the card is built:
- * a card stands under every turn that ends, and most are never touched.
- * `head: false` builds the card the panel beside the conversation holds
- * (`fillChatBeside`): the panel's head is its head, and the way back stays on
- * the conversation's card. */
-function answerResultNode(list, row, { head: headed = true } = {}) {
+/* Render the same change set inline or beside the transcript. The side panel provides its own
+ * heading. */
+function answerResultNode(list, row, { head: headed = true, facts = answerResultFacts(list, row.__turn) } = {}) {
   const answer = row.__turn;
-  const facts = answerResultFacts(list, answer);
   if (facts.files.length === 0 && !facts.tests) return null;
   const card = document.createElement("section");
   card.className = "chat-result";
@@ -5069,16 +5063,21 @@ function answerResultNode(list, row, { head: headed = true } = {}) {
   if (facts.files.length > 0 && headed) {
     const head = document.createElement("div");
     head.className = "chat-result-head";
-    const title = document.createElement("strong");
-    title.className = "chat-result-title";
-    title.textContent = t("worker.resultFiles", "변경된 파일 {{n}}개", { n: facts.files.length });
+    if (facts.files.length === 1) {
+      card.classList.add("is-single");
+    } else {
+      const title = document.createElement("strong");
+      title.className = "chat-result-title";
+      title.textContent = t("worker.resultFiles", "변경된 파일 {{n}}개", { n: facts.files.length });
+      head.append(iconNode("diff"), title, ...resultTallyNodes(facts.added, facts.removed));
+    }
     const all = document.createElement("button");
     all.type = "button";
     all.className = "chat-result-all";
     all.dataset.keyboardOwner = "true";
     all.setAttribute("aria-expanded", "false");
     all.textContent = t("worker.resultReview", "검토");
-    head.append(iconNode("diff"), title, ...resultTallyNodes(facts.added, facts.removed), all);
+    head.appendChild(all);
     const undo = conversationReviewUndoButton(list, answer);
     if (undo) {
       head.insertBefore(undo, all);
@@ -5109,7 +5108,9 @@ function answerResultNode(list, row, { head: headed = true } = {}) {
       path.className = "chat-result-path";
       path.textContent = shown(file.path);
       // The chevron that says the line opens is the line's own (`::after`), as a step's is.
-      line.append(path, resultBarNode(file.added, file.removed), ...resultTallyNodes(file.added, file.removed));
+      if (headed && facts.files.length === 1) line.append(iconNode("diff"), path);
+      else line.append(path, resultBarNode(file.added, file.removed));
+      line.append(...resultTallyNodes(file.added, file.removed));
       item.appendChild(line);
       return item;
     };
@@ -5177,7 +5178,7 @@ function watchResultPresses(list) {
       if (open) showOpenedResult(list, card, follow);
     } else {
       openResultFile(list, card, hit.parentElement, open);
-      if (open) showOpenedResult(list, hit.parentElement, follow);
+      if (open) showOpenedResult(list, card.classList.contains("is-single") ? card : hit.parentElement, follow);
     }
   });
 }
@@ -5239,7 +5240,7 @@ function showOpenedResult(list, node, follow) {
   const rows = node.getBoundingClientRect();
   // Where the words can be read down to: over the dock's room — and not over
   // the room a pinned question keeps, which is empty list.
-  const foot = box.bottom - ((parseFloat(getComputedStyle(list).paddingBottom) || 0) - (list.__follow?.room ?? 0));
+  const foot = box.bottom - (list.__space?.offsetHeight ?? 0) + (list.__follow?.room ?? 0);
   const beyond = list.scrollHeight - list.scrollTop - list.clientHeight;
   const lead = parseFloat(getComputedStyle(node.closest(".chat-result") ?? node).marginTop) || 0;
   const room = rows.top - box.top - lead;
@@ -5263,7 +5264,7 @@ function standAnswerResult(list, row) {
     card = null;
   }
   if (!card && said !== null) {
-    card = answerResultNode(list, row);
+    card = answerResultNode(list, row, { facts });
     // Before the action row, which stands at the answer's foot.
     row.insertBefore(card, row.querySelector(":scope > .helper-actions"));
   }
@@ -5296,7 +5297,10 @@ function standNewestResult(list, run, settled) {
       if (!card.__kept && card.parentElement !== row) card.remove();
     }
   }
-  if (row?.classList.contains("is-turn-answer")) standAnswerResult(list, row);
+  const card = row?.classList.contains("is-turn-answer") ? standAnswerResult(list, row) : null;
+  // The header follows the actual card, including a late outcome on an existing
+  // tool call. It neither recomputes the diff nor caches another answer.
+  if (list.__review) writeHidden(list.__review, !card?.querySelector(".chat-result-file"));
   syncChatBeside(list);
 }
 
@@ -5588,12 +5592,11 @@ function dressChangesChip(button) {
 function updateConversationActions(actions, list, row) {
   const final = row.classList.contains("is-turn-answer");
   writeClass(actions, "is-intermediate", !final);
-  const facts = final ? answerChangedFiles(list, row.__turn) : null;
   const button = actions.querySelector(".chat-answer-changes");
-  // An answer whose card stands says its changes there.
-  const carded = row.querySelector(":scope > .chat-result") !== null;
-  writeHidden(button, !final || carded || facts.files.length === 0);
-  if (final && facts.files.length > 0) {
+  // An answer whose card stands already shows its changes and line counts.
+  const facts = final && !row.querySelector(":scope > .chat-result") ? answerChangedFiles(list, row.__turn) : null;
+  writeHidden(button, !facts?.files.length);
+  if (facts?.files.length) {
     dressChangesChip(button);
     writeTextContent(button.querySelector(".chat-answer-changes-words"), t("worker.changeCount", "변경 {{n}}", { n: facts.files.length }));
     writeTextContent(button.querySelector(".chat-result-added"), `+${facts.added}`);
@@ -5645,10 +5648,11 @@ function conversationControlButton(actions, intent) {
   button.hidden = true;
   // A mark alone, so it says its name twice — tooltip and name (`labelButton`,
   // worn by `updateConversationActions`, which says why while it waits).
-  button.__name = intent === "restore" ? t("worker.recoveryTurn", "이 턴 되돌리기") : t("worker.forkTurn", "분기");
+  button.__name = intent === "restore" ? t("worker.recoveryTurn", "복원 범위 선택") : t("worker.forkTurn", "분기");
   // The mark itself is drawn when the button is first shown (`updateConversationActions`):
   // most panes have no way back, and their row keeps two hidden buttons with nothing in them.
   button.__mark = intent === "restore" ? "undo-2" : "git-fork";
+  button.dataset.name = button.__name;
   labelButton(button, button.__name);
   button.addEventListener("click", async () => {
     const list = pageTurnsOf(actions.__row);
@@ -5857,7 +5861,7 @@ function conversationReviewUndoButton(list, answer) {
   button.type = "button";
   button.className = "chat-answer-action chat-review-undo";
   button.dataset.keyboardOwner = "true";
-  const words = t("worker.reviewUndo", "이 변경 되돌리기");
+  const words = t("worker.reviewUndo", "파일만 복원");
   button.textContent = words;
   const stand = (problem) => {
     button.disabled = problem !== null;

@@ -23289,7 +23289,8 @@ fn the_helper_page_speaks_from_its_catalogs_and_paints_from_its_tokens() {
         "worker.stackOpen",
         "worker.stackClose",
         "composer.placeholder",
-        "composer.placeholderShort",
+        "composer.queue.short",
+        "worker.workSummary",
         // The T3 Code chat view (2026-11-08): a settled turn's one line, the
         // person's words' own line, the quote button and the conversation's own
         // panel in the right column.
@@ -23459,8 +23460,8 @@ fn the_helper_page_speaks_from_its_catalogs_and_paints_from_its_tokens() {
         ),
         ("function paintChatActivity() {", vec!["chatPanel.empty"]),
         (
-            "function turnFoldWords(span, kinds, calls) {",
-            vec!["worker.turnWorked", "worker.stepRun", "worker.stepMore"],
+            "function turnFoldWords(span, calls) {",
+            vec!["worker.turnWorked", "worker.workSummary"],
         ),
         ("function personFootNode(turn) {", vec!["worker.copyPrompt"]),
         // The head's 「보기」 (2026-11-10): the four readings, where a new answer
@@ -23493,7 +23494,7 @@ fn the_helper_page_speaks_from_its_catalogs_and_paints_from_its_tokens() {
         ),
         // An answer's card of what its turn changed (2026-11-10).
         (
-            "function answerResultNode(list, row, { head: headed = true } = {}) {",
+            "function answerResultNode(list, row, { head: headed = true, facts = answerResultFacts(list, row.__turn) } = {}) {",
             vec![
                 "worker.resultCard",
                 "worker.resultFiles",
@@ -23523,7 +23524,11 @@ fn the_helper_page_speaks_from_its_catalogs_and_paints_from_its_tokens() {
         ("function chatCiteNode() {", vec!["worker.cite"]),
         (
             "function workerComposerNode(run, owner = null) {",
-            vec!["composer.placeholder", "composer.placeholderShort"],
+            vec!["composer.placeholder", "worker.say"],
+        ),
+        (
+            "function paintComposerSend(form, run, standing = standingAskOf(run)) {",
+            vec!["composer.queue.short", "composer.queue.add", "worker.stop"],
         ),
         (
             "function updateHelperPageRole(badge, run) {",

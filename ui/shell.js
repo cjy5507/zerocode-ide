@@ -1342,7 +1342,7 @@ function approvalPanelNode(card, draft) {
   // the refusing key, then the composer takes the words. Only where a
   // composer stands (the conversation view hands the focus road in).
   if (draft.instead) {
-    acts.appendChild(act(t("composer.instead", "대신 지시하기"), false, "is-instead", { then: draft.instead }));
+    acts.appendChild(act(t("composer.instead", "거부 후 지시"), false, "is-instead", { then: draft.instead }));
   }
   panel.appendChild(acts);
   return panel;
@@ -14923,7 +14923,7 @@ const WIRE_PANE_REFUSALS = [
   ["the pane's CLI still runs background work its exit would end: try again once it is done", false,
     () => t("worker.handOverBackgroundWork", "판의 CLI가 끝나면 멈출 배경 작업이 아직 돌고 있습니다")],
   ["the pane's input line is not shown empty — words may be written there: nothing was typed", false,
-    () => t("worker.handOverLineHoldsWords", "판의 입력줄에 글이 있을 수 있어 아무것도 입력하지 않았습니다")],
+    () => t("worker.handOverLineHoldsWords", "터미널에 입력 중인 글이 있을 수 있어 아무것도 보내지 않았습니다")],
   ["this conversation is open in another pane or conversation view: no wire started", false,
     () => t("worker.handOverHeldElsewhere", "이 대화가 다른 터미널이나 대화 화면에서 열려 있어 넘기지 않았습니다")],
 ];
@@ -16069,7 +16069,7 @@ function paintPaneChat(term) {
     held,
     "worker.noPaneTranscript",
     run.helper.found === false,
-    t("worker.noPaneTranscript", "이 판의 대화 기록을 아직 읽을 수 없습니다 — 에이전트가 전사의 자리를 알려 준 뒤에 보입니다."),
+    t("worker.noPaneTranscript", "아직 대화 기록이 없습니다. 에이전트가 기록을 남기면 여기에 표시됩니다."),
   );
   // A conversation asked for mid-turn is handed to the wire when the turn
   // ends (`handPaneToWire`), and the wire then takes it over behind this view
@@ -16096,8 +16096,8 @@ function paintPaneChat(term) {
     "worker.wireRefused",
     typeof held.wireRefusal === "string" && held.wireRefusal !== "",
     held.wireStays === true
-      ? t("worker.paneStays", "{{reason}} — 전사 뷰로 봅니다(답은 턴이 닫힐 때 한 번에).", { reason: held.wireRefusal ?? "" })
-      : t("worker.wireRefused", "실시간 대화로 넘기지 못했습니다: {{reason}} — 전사 뷰로 봅니다(답은 턴이 닫힐 때 한 번에). 「대화」를 다시 누르면 다시 시도합니다.", { reason: held.wireRefusal ?? "" }),
+      ? t("worker.paneStays", "{{reason}}. 작업이 끝날 때 답을 한 번에 표시합니다.", { reason: held.wireRefusal ?? "" })
+      : t("worker.wireRefused", "실시간 연결을 보류했습니다. {{reason}}. 작업이 끝날 때 답을 한 번에 표시합니다.", { reason: held.wireRefusal ?? "" }),
   );
   // Refused after the exit command went to the pane (t-84850 r2): one line,
   // and what waited stands in the box.
@@ -16122,10 +16122,8 @@ function paintPaneChat(term) {
   // elsewhere.
 }
 
-/* One line said where the turns would be, keyed by what it says: each notice
- * stands or goes on its own condition, so two of them never take each other
- * for the one already there. The words arrive translated (`t(key, …)` at the
- * call, where the catalog contract reads them); the key names the line. */
+/* Keep independent notices keyed by their translation ID. Updating a reason must preserve
+ * button focus. */
 function noticeOnPaneChat(held, key, wanted, words, tip = "") {
   const shown = held.host.querySelector(`.pane-chat-notice[data-says="${key}"]`);
   if (!wanted) {
@@ -16135,7 +16133,8 @@ function noticeOnPaneChat(held, key, wanted, words, tip = "") {
   if (shown) {
     // The same line with new words (a refusal's reason): the words change,
     // the line stays.
-    writeTextContent(shown, words);
+    if (shown.firstChild.nodeValue !== words) shown.firstChild.nodeValue = words;
+    if (shown.__retry) writeHidden(shown.__retry, held.wireStays === true);
     if (tip) writeAttribute(shown, "data-tip", tip);
     else shown.removeAttribute("data-tip");
     return shown;
@@ -16144,6 +16143,34 @@ function noticeOnPaneChat(held, key, wanted, words, tip = "") {
   said.className = "pane-chat-notice";
   said.dataset.says = key;
   said.textContent = words;
+  if (key === "worker.wireRefused" || key === "worker.noPaneTranscript" || key === "worker.handOverExitTyped") {
+    const actions = document.createElement("span");
+    actions.className = "pane-chat-notice-actions";
+    said.appendChild(actions);
+    const action = (words, press) => {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "chat-answer-action";
+      button.dataset.keyboardOwner = "true";
+      button.textContent = words;
+      button.addEventListener("click", press);
+      actions.appendChild(button);
+      return button;
+    };
+    const term = held.run.term;
+    action(t("worker.checkTerminal", "터미널 확인"), () => {
+      held.chosen = true;
+      void setPaneChat(term, false);
+    });
+    if (key === "worker.wireRefused") {
+      said.__retry = action(t("worker.retryLive", "다시 시도"), () => {
+        if (!held.wireStays && !held.handing) void setPaneChat(term, true);
+      });
+      said.__retry.hidden = held.wireStays === true;
+    } else if (key === "worker.noPaneTranscript") {
+      action(t("worker.readAgain", "다시 확인"), () => void setPaneChat(term, true, { wire: false }));
+    }
+  }
   if (tip) said.dataset.tip = tip;
   // Above the body, not inside it: the body is the rail | list grid
   // (t-22100), where a line of its own would become a grid cell and fall into
@@ -16915,9 +16942,9 @@ function helperTurnRowNode(run, turn, spoken, cold = false) {
     // every word after it alike. No label node: what it is, the name
     // (aria-label) and the window's tooltip say.
     row.className = briefing ? "helper-turn is-user is-briefing" : "helper-turn is-user";
-    const who = briefing ? t("worker.briefing", "브리핑") : t("board.you", "나");
+    const who = briefing && isHelperPage(run) ? t("worker.briefing", "브리핑") : t("board.you", "나");
     row.setAttribute("aria-label", who);
-    if (briefing) row.dataset.tip = who;
+    if (briefing && isHelperPage(run)) row.dataset.tip = who;
     said.textContent = turn.text;
     // The pictures they sent stand above their words (A8), and a picture sent
     // alone stands with no empty bubble under it.
@@ -17228,12 +17255,21 @@ function helperStatusNode(run) {
   const clock = agentMarkNode("helper-status-clock", "");
   // Esc stops a turn on its own page, never from a helper's (`interruptOnEscape`):
   // a helper's line has no key to say, and builds no node for one.
-  const key = isHelperPage(run) ? null : agentMarkNode("helper-status-key", "");
+  const key = isHelperPage(run) ? null : document.createElement("button");
+  if (key) {
+    key.type = "button";
+    key.className = "helper-status-key";
+    key.dataset.keyboardOwner = "true";
+    key.addEventListener("click", () => {
+      if (!run.queueEdit && !standingAskOf(run)) interruptComposerTurn(run);
+    });
+  }
   // The ring and the words are for the eye; the list is a log a screen reader
   // reads out, so it hears the line once, as one sentence.
-  const seen = key ? [ring, lead, now, clock, key] : [ring, lead, now, clock];
+  const seen = [ring, lead, now, clock];
   for (const node of seen) node.setAttribute("aria-hidden", "true");
   line.append(...seen, agentMarkNode("helper-status-said sr", ""));
+  if (key) line.appendChild(key);
   updateHelperStatus(line, run);
   return line;
 }
@@ -17263,7 +17299,10 @@ function updateHelperStatus(line, run) {
   writeTextContent(line.querySelector(".helper-status-now"), doing);
   writeTextContent(line.querySelector(".helper-status-clock"), workerElapsedWords(run));
   const key = line.querySelector(".helper-status-key");
-  if (key) writeTextContent(key, t("worker.statusKey", "esc로 멈춤"));
+  if (key) {
+    writeTextContent(key, t("worker.statusKey", "중지 · Esc"));
+    writeHidden(key, Boolean(run.queueEdit || standingAskOf(run) || run.queueStopped));
+  }
   writeTextContent(line.querySelector(".helper-status-said"), `${lead} ${doing}`);
 }
 
@@ -17800,18 +17839,7 @@ function paintPillThoughts(group, run) {
   }
 }
 
-/* ---- 「보기」: how much of its work a conversation shows (2026-11-10) ----
- *
- * The head carried two marks with no words — 「결과만 보기」 and 「걸음 모두
- * 펼치기」 — whose meaning a person learned by pressing them (window artifact
- * p-1c1bbf75726ff227, decision 6; NN/g 2024-08: an icon with no label, which
- * no participant understood). One named control says the reading in words and
- * opens the four of them, as Claude Code's desktop names its transcript views:
- * 기본 — a finished turn's work folded to one line; 생각 포함 — the same with
- * each turn's thoughts under its line; 전체 — every step a row
- * (`conversation_timeline_view`); 결과만 — the person's words and the answers
- * alone. Each value stays where it was kept — the timeline in the settings,
- * the other two in this window's storage — so nothing a person chose moves. */
+/* The timeline is persisted in settings. The remaining view choices live in window storage. */
 function chatViewModes() {
   return [
     { id: "normal", word: t("worker.view.normal", "기본"), sub: t("worker.view.normalSub", "끝난 차례의 작업은 한 줄로") },
@@ -17844,12 +17872,11 @@ function paintChatViewButtons() {
   for (const button of document.querySelectorAll(".chat-view")) paintChatViewButton(button, word);
 }
 
-/* One 「보기」 says the reading twice: in its words, and in its name for a
- * screen reader — what the control is for (its tooltip), then what it wears
- * now, which the tooltip's sentence alone would leave unsaid. */
+/* Announce both the control and its current setting, including the implicit default. */
 function paintChatViewButton(button, word) {
   writeTextContent(button.querySelector(".chat-view-mode"), word);
   writeAttribute(button, "aria-label", `${button.dataset.tip} — ${word}`);
+  writeClass(button, "is-default", word === t("worker.view.normal", "기본"));
 }
 
 /* Where a new answer starts (`chatFollowMode`, 2026-11-10): under the question
@@ -17899,7 +17926,7 @@ function chatViewButtonNode() {
   const chevron = document.createElement("span");
   chevron.className = "worker-composer-chevron";
   chevron.textContent = "▾";
-  button.append(iconNode("eye"), name, mode, chevron);
+  button.append(name, mode, chevron);
   button.dataset.tip = t("worker.viewTip", "보기 방식 고르기");
   button.addEventListener("click", () => {
     if (button.getAttribute("aria-expanded") === "true") closeComposerMenu(button);
@@ -17941,14 +17968,11 @@ function activityPillNode() {
   cap.setAttribute("aria-expanded", "false");
   const words = document.createElement("span");
   words.className = "helper-group-words";
-  const live = document.createElement("span");
-  live.className = "helper-group-live";
-  live.hidden = true;
   // The line opens like T3's 「Worked for 20s ›」: one chevron after the words,
   // turned down by its rule while the steps stand (2026-11-08).
   const chevron = iconNode("chevron");
   chevron.classList.add("helper-group-chevron");
-  cap.append(words, live, chevron);
+  cap.append(words, chevron);
   group.appendChild(cap);
   group.__members = [];
   group.__open = false;
@@ -17956,9 +17980,7 @@ function activityPillNode() {
   return group;
 }
 
-/* 머리의 말과 상태 — 구성원의 턴에서 세고, 바뀐 것만 쓴다(조용한 폴은 mutation 0).
- * 한 종류뿐이면 그 종류로(「명령 5개」), 섞였으면 도구로, 생각뿐이면 「생각」.
- * 걸린 시간은 다 돌아온 뒤에만, 실패는 있을 때만 말한다. */
+/* Count calls and failures from the held turns. A quiet poll must leave the DOM unchanged. */
 function paintActivityPill(group, run, spoken) {
   let calls = 0;
   let failed = 0;
@@ -17992,7 +18014,7 @@ function paintActivityPill(group, run, spoken) {
   // A settled turn's one line says the turn: how long it worked and what it did.
   const span = group.__span ?? null;
   const head = span
-    ? turnFoldWords(span, kinds, calls)
+    ? turnFoldWords(span, calls)
     : calls === 0
       ? t("worker.focusThinking", "생각")
       : kinds.size === 1
@@ -18002,10 +18024,21 @@ function paintActivityPill(group, run, spoken) {
   const lost = failed > 0 ? t("worker.tallyFailed", "실패 {{n}}", { n: failed }) : "";
   const cap = group.firstElementChild;
   writeClass(group, "is-turn-fold", span !== null);
+  if (span && kinds.size) {
+    const detail = [...kinds].map(([kind, n]) => t("worker.stepRun", "{{kind}} {{n}}개", { kind: stepLook(kind).word(), n }));
+    writeAttribute(cap, "data-tip", detail.join(" · "));
+  } else if (cap.dataset.tip) cap.removeAttribute("data-tip");
   writeTextContent(cap.querySelector(".helper-group-words"), [head, took, lost].filter(Boolean).join(" · "));
-  const now = cap.querySelector(".helper-group-live");
-  writeHidden(now, live === null);
-  if (live) writeTextContent(now, pillStepWords(live, run));
+  // A completed group needs no empty live label in the transcript.
+  let now = cap.querySelector(".helper-group-live");
+  if (live) {
+    if (!now) {
+      now = document.createElement("span");
+      now.className = "helper-group-live";
+      cap.lastElementChild.before(now);
+    }
+    writeTextContent(now, pillStepWords(live, run));
+  } else now?.remove();
   // 점은 알약의 상태다: 하나라도 나가 있으면 액센트, 아니면 실패가 있으면
   // 멈춤의 잉크, 아니면 초록 — 실패는 말로도 선다(색만으로 말하지 않는다).
   writeClass(group, "is-live", live !== null);
@@ -18037,14 +18070,8 @@ function pillStepWords(turn, run) {
   return `${stepLook(kind).word()} ${stepTitleWords(kind, words.arg, words.whole)}`;
 }
 
-/* 알약의 꼬리(시안 C6, t-82196 — 사람의 질문 2 답): 에이전트가 일하는 동안
- * 알약이 페이지의 마지막 턴이면, 그 마지막 세 걸음이 알약 아래 한 줄씩 선다 —
- * 걸음이 선 모양의 표(✓ 돌아옴, ● 나가 있음, ✕ 실패 — 색만이 아니라 모양),
- * 터미널의 고정폭으로 쓴 걸음, 걸린 시간이나 「진행 중」. VS Code의 compact
- * 진행 표시다. 답이 서거나 에이전트가 멈추거나 알약을 펼치면(몸이 걸음을 다
- * 보인다) 다시 한 줄이다. 세 행과 함께 한 번 짓고, 말이 바뀐 칸만 쓴다. 눈을
- * 위한 것이다 — 화면 읽기에게는 펼친 알약이 있고, 목록은 다시 쓸 때마다 읽어
- * 주는 log다. */
+/* The last active group previews three steps. The expanded group exposes the full, accessible
+ * history. */
 const PILL_TAIL_STEPS = 3;
 const PILL_TAIL_MARKS = Object.freeze({ live: "●", done: "✓", failed: "✕" });
 
@@ -18148,38 +18175,17 @@ function trimActivityPill(group, first) {
   if (group.__open) openActivityPill(group, true);
 }
 
-/* ---- 끝난 차례는 마지막 답만 (2026-11-08, T3 대비 1단계 · 정할 것 2) ----
- *
- * 사람이 고른 것(창 아티팩트 p-86fbaa96b6d0fc7b): 차례가 끝나면 그 차례의 마지막
- * 답만 서고, 도구 일과 중간 해설은 한 줄 「30초 동안 작업 · 파일 읽기 6개 · …」
- * 아래로 접힌다(T3 Code의 「Worked for …」). 아직 일하는 차례 — 마지막 사람의 말
- * 뒤 — 는 지금처럼 알약과 중간 답이 다 서서 무엇을 하는지 보인다.
- *
- * 「마지막 답」은 차례의 마지막 도구 일 뒤에 잇달아 선 답 모두다 — 한 답이 전사에
- * 여러 조각으로 적히기도 하므로 그 조각들을 함께 세운다. 마지막 도구 일이 끝난 뒤
- * 답이 없으면(멈춘 차례) 일 전부가 한 줄이다.
- *
- * 접는 것은 행을 옮기는 일뿐이다. 마지막 답 앞에 잇달아 선 알약과 중간 답을 첫
- * 알약 하나의 구성원으로 모으고(열쇠는 마지막 구성원의 것 — 목록의 회계가 다른
- * 행과 똑같이 닿는다), 나머지 행은 목록을 떠난다. 펼치면 구성원의 행이 그때
- * 선다 — 중간 답은 답의 행으로(`openActivityPill`). 찾기는 장부의 턴에서 찾으므로
- * 접힌 답도 찾고 알약을 연다(`chatFindSpot`). 알약이 없는 차례(말과 답뿐)는 그대로
- * 둔다. 접을 것이 없으면 아무것도 만지지 않는다 — 조용한 폴은 mutation 0. */
-const TURN_FOLD_KINDS = 2;
-
-/* 접힘 줄의 말: 걸린 시간(사람의 말에서 마지막 답까지, 둘 다 파일이 찍은 시각일
- * 때만), 많이 한 종류부터 셋, 나머지는 「외 N개」. 시간을 모르면 종류만 말한다. */
-function turnFoldWords(span, kinds, calls) {
+/* The collapsed row counts the work. The tooltip and expanded rows keep
+ * the names of the tools without ranking or dropping any of them. */
+function turnFoldWords(span, calls) {
   const parts = [];
   const stamped = span.from?.fromClock === false && span.to?.fromClock === false;
   const lasted = stamped ? span.to.at - span.from.at : NaN;
-  if (lasted >= HELPER_SPAN_MIN_MS) parts.push(t("worker.turnWorked", "{{time}} 동안 작업", { time: elapsedWords(lasted) }));
-  const ranked = [...kinds].sort((one, other) => other[1] - one[1]);
-  for (const [kind, n] of ranked.slice(0, TURN_FOLD_KINDS)) {
-    parts.push(t("worker.stepRun", "{{kind}} {{n}}개", { kind: stepLook(kind).word(), n }));
+  if (calls > 0) parts.push(t("worker.workSummary", "작업 {{n}}개", { n: calls }));
+  if (lasted >= HELPER_SPAN_MIN_MS) {
+    const time = elapsedWords(lasted);
+    parts.push(calls ? time : t("worker.turnWorked", "{{time}} 동안 작업", { time }));
   }
-  const rest = ranked.slice(TURN_FOLD_KINDS).reduce((sum, [, n]) => sum + n, 0);
-  if (rest > 0) parts.push(t("worker.stepMore", "외 {{n}}개", { n: rest }));
   if (calls === 0 && parts.length === 0) parts.push(t("worker.focusThinking", "생각"));
   return parts.join(" · ");
 }
@@ -18951,13 +18957,16 @@ function streamingTurnNode(role) {
 /* 한 헬퍼의 대화 — 읽기 중심의 평평한 전사. 페이지에서 스크롤하는 것은 이
  * 목록뿐이라, 이름과 키보드가 닿을 탭 멈춤을 함께 단다(읽어 주는 지역:
  * `role="log"`가 새 턴을 공손히 알린다). */
-function helperTurnsNode(run) {
+function helperTurnsNode(run, review = null) {
   const list = document.createElement("div");
   list.className = "helper-turns";
   list.setAttribute("role", "log");
-  list.setAttribute("aria-label", t("worker.transcript", "헬퍼 대화 기록"));
+  list.setAttribute("aria-label", isHelperPage(run)
+    ? t("worker.transcript", "헬퍼 대화 기록")
+    : t("worker.conversationLog", "이 대화의 기록"));
   list.tabIndex = 0;
   list.__run = run;
+  list.__review = review;
   // The answer's copy follows the pointer and the focus (t-81525 C8), and
   // 「그림·페이지로 설명」 단추는 답변 행에 포인터나 초점이 처음 닿을 때 짓는다(t-32787).
   watchAnswerActions(list);
@@ -19068,23 +19077,6 @@ function workerBodyNode(tab) {
   return box;
 }
 
-/* The page's composer — the Claude Code extension's box (docs/design/
- * agent-conversation-claude-code-grammar-20260915.md §4).
- *
- * An honest door: a helper and a piped run have no stdin of their own, so
- * what is typed here goes to the PARENT agent's pane, and the placeholder
- * says so; a pane's own conversation sends to the pane. Words travel the
- * measured road — paste (bracketed), Orca's submit breath, one Enter — the
- * same road the Rust answer walks (`answer_ask`) and the chips walk
- * (`deliverToPane`).
- *
- * One rounded box: the growing textarea above (Enter sends, Shift+Enter adds
- * a line; an Enter inside a Korean composition belongs to the composition),
- * the tool row below. Left: `+` (attachments), the agent chip — the CLI's
- * mark, name and model, opening the model menu — and the permission-mode
- * chip. Right: `/` (the palette) and the round send. A helper's page has no
- * composer (t-15683): it speaks to its parent through the footer. A command
- * run's page has its own context line, so it calls without `owner`. */
 // Every composer on the page, read from the page each time: a cached list
 // dropped a box that was off the page for a moment (a pane rename, a
 // re-render) and never took it back, so its queued words were not sent.
@@ -19102,16 +19094,10 @@ function workerComposerNode(run, owner = null) {
   // A pane's own conversation sends to the pane; a helper's page sends to the
   // parent that runs it, and says so.
   const ownPane = run.helper?.id === PANE_LOG_ID || Boolean(run.wire);
-  // A conversation's own box says one sentence whether the agent works or
-  // rests — what goes in, and that it waits its turn while the agent works
-  // (t-22100, the approved composer).
   box.placeholder = ownPane
-    ? t("composer.placeholder", "다음 지시를 쓰세요. 일하는 중이면 대기열에 들어갑니다")
+    ? t("composer.placeholder", "메시지를 입력하세요")
     : t("worker.say", "부모 에이전트에게 보내기…");
   form.__composerOwn = ownPane;
-  // The sentence's first half, for a box too narrow for the whole of it on
-  // its one line (`fitComposerSay`).
-  if (ownPane) form.__composerSays = { whole: box.placeholder, short: t("composer.placeholderShort", "다음 지시를 쓰세요") };
   box.setAttribute("aria-label", box.placeholder);
   // 실행 중에는 상자가 「대기열에 추가」라고 말하고 턴 사이에는 제 본래의
   // 말로 돌아온다 — 그 본래의 말은 여기서 한 번 정해지므로, 갈아입히는
@@ -19130,7 +19116,7 @@ function workerComposerNode(run, owner = null) {
     form.__fitLate = box.getClientRects().length === 0;
     if (form.__fitLate) return;
     box.style.height = "auto";
-    box.style.height = `${box.scrollHeight}px`;
+    if (box.value) box.style.height = `${box.scrollHeight}px`;
   };
   form.__workerFit = fit;
   requestAnimationFrame(fit);
@@ -19138,8 +19124,9 @@ function workerComposerNode(run, owner = null) {
   // the turn runs queues them, an empty one stops the turn (t-83633).
   box.addEventListener("input", () => {
     run.draft = box.value;
-    fit();
+    // Queue and send have different widths. Fit the draft to the final one.
     paintComposerSend(form, run);
+    fit();
   });
   const tools = document.createElement("div");
   tools.className = "worker-composer-tools";
@@ -19194,9 +19181,7 @@ function workerComposerNode(run, owner = null) {
       if (run.queueStopped) return;
       // The same interrupt Esc sends: the wire's request, or the key the
       // pane's CLI names (t-6323 A3 — the wire's road had none, and threw).
-      if (run.wire || (run.term !== undefined && run.term !== null)) {
-        void composerRoad(run, spec).interrupt().catch((error) => showError(error));
-      }
+      interruptComposerTurn(run);
       run.status = "idle";
       run.sending = false;
       syncWorkerComposers(run);
@@ -19337,39 +19322,8 @@ function workerComposerNode(run, owner = null) {
   return form;
 }
 
-/* The box's own sentence on one line (t-81525 r2). The box is one row that
- * grows only with what is typed, so a sentence folded to a second line hid
- * that line under the box's foot — at 390 px, 「들어갑니다」 half shown. A box
- * too narrow for the whole sentence says its first half; measured in the
- * box's own font, so every language and every width is asked the same
- * question. Asked when the dock's box changes (`watchChatDock`), and only
- * when the box's width did. */
-let composerPen = null;
-function fitComposerSay(form) {
-  const box = form?.querySelector(".worker-composer-box");
-  if (!form?.__composerSays || !box || box.clientWidth === form.__composerSayWidth) return;
-  form.__composerSayWidth = box.clientWidth;
-  const style = getComputedStyle(box);
-  composerPen ??= document.createElement("canvas").getContext("2d");
-  composerPen.font = `${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
-  const room = box.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
-  const { whole, short } = form.__composerSays;
-  const say = room <= 0 || composerPen.measureText(whole).width <= room ? whole : short;
-  if (say === form.__composerSay) return;
-  form.__composerSay = say;
-  paintWorkerComposerState(form, form.__workerRun);
-}
-
-/* The send's face: what a press does now, by the extension's own rule
- * (2.1.312: `busy && !canSendMessage` stops, else it sends, and
- * `canSendMessage` is words or a chip). While the turn runs, an empty box's
- * button stops it and a box holding words — or a chip — puts them in the
- * queue, so the button never stops the turn the person was writing the next
- * instruction for; Esc stops it from the box all the same
- * (`interruptOnEscape`), and the queue face says so. A question's card still
- * waiting for its answer takes the words as that answer: the face is send.
- * Asked on every key, so each write is guarded and the mark is rebuilt only
- * when the face moves — a key that changes nothing here writes nothing. */
+/* During a run the empty composer stops it. New text and attachments queue unless a question
+ * is active. Editing a queued entry takes priority over both. */
 function paintComposerSend(form, run, standing = standingAskOf(run)) {
   const send = form.querySelector(".worker-composer-send");
   if (!send) return;
@@ -19397,13 +19351,16 @@ function paintComposerSend(form, run, standing = standingAskOf(run)) {
         : waiting
           ? t("worker.askAnswerFirst", "먼저 위 질문에 답하세요")
           : t("worker.send", "보내기");
-  writeDisabled(send, busy || waiting || (face === "stop" && stopLocked));
+  // An attachment alone can be sent. An empty queue edit still belongs to its editor.
+  writeDisabled(send, busy || waiting || (face === "stop" && stopLocked) || (face === "send" && !words));
   writeClass(send, "is-stop", face === "stop");
   writeAttribute(send, "aria-label", name);
   writeAttribute(send, "data-tip", name);
   if (send.__face === face) return;
   send.__face = face;
-  send.replaceChildren(iconNode(face === "stop" ? "square" : face === "save" ? "check" : "arrow-up"));
+  writeClass(send, "is-queue", face === "queue");
+  if (face === "queue") send.replaceChildren(iconNode("clock"), t("composer.queue.short", "대기열에 추가"));
+  else send.replaceChildren(iconNode(face === "stop" ? "square" : face === "save" ? "check" : "arrow-up"));
 }
 
 function paintWorkerComposerState(form, run, delivered = null) {
@@ -19427,9 +19384,9 @@ function paintWorkerComposerState(form, run, delivered = null) {
       : t("worker.askAnswerFirst", "먼저 위 질문에 답하세요")
     : working && !form.__composerOwn
       ? t("composer.queue.placeholder", "다음 메시지 대기열에 추가…")
-      : working && composerOffersTiming(run) && form.__composerSay !== form.__composerSays?.short
+      : working && composerOffersTiming(run)
         // The turn runs and the queue offers 끼워 넣기 or 바로 보내기: when to send is the person's (t-95969 G3).
-        ? t("composer.placeholderRunning", "다음 지시를 입력하세요. 실행 중에는 보낼 시점을 고를 수 있습니다.")
+        ? t("composer.placeholderRunning", "작업 중 · 보낼 시점 선택 가능")
         : form.__composerSay;
   writeAttribute(box, "placeholder", saying);
   writeAttribute(box, "aria-label", saying);
@@ -19566,13 +19523,25 @@ function updateWorkerHead(head, run) {
   state.textContent = workerStatusWords(run);
 }
 
-/* The head of a conversation's page — a pane's own, or a wire session's
- * (t-22100, the approved conversation): the agent's mark and name, the model
- * it runs on as a chip, a chip that says what the conversation is doing —
- * running and for how long, waiting, ended — and on the right what it did,
- * counted (`paintChatTally`), then the Focus view's toggle. One hairline under
- * it (shell.css). The state's words are announced when they change; the clock
- * beside them is outside that region, or it would be read out every second. */
+/* This is also what can be copied for support. Only fixed, translated states:
+ * no session id, tool arguments, prompt, path or backend refusal text. */
+function chatSessionSummary(run) {
+  const pane = run.wire ? null : paneChats.get(run.term);
+  if (run.sendUncertain || pane?.exitTyped) return t("worker.diag.delivery", "전송 미확인 · 다시 보내기 전에 터미널을 확인하세요.");
+  if (pane?.wireRefusal) return pane.wireStays
+    ? t("worker.diag.transcript", "기록 보기 · 실시간 진행은 터미널에서 확인하세요.")
+    : t("worker.diag.retry", "실시간 연결 보류 · 터미널 입력줄과 작업 상태를 확인한 뒤 다시 시도하세요.");
+  if (pane?.handing || pane?.pendingWire) return t("worker.diag.connecting", "실시간 연결 대기 · 연결 상태를 확인하세요.");
+  if (run.helper.found === false) return t("worker.noPaneTranscript", "아직 대화 기록이 없습니다. 에이전트가 기록을 남기면 여기에 표시됩니다.");
+  if (standingAskOf(run)) return t("worker.diag.request", "응답 대기 · 요청 내용과 허용 범위를 확인하세요.");
+  if (run.status === "failed" || helperTally(run).failed > 0) return t("worker.diag.failed", "실패 기록 있음 · 작업 내역에서 실패한 단계와 결과를 확인하세요.");
+  if (run.status === "running") return t("worker.diag.running", "작업 중 · 진행 중인 명령과 대기열을 확인하세요.");
+  return run.wire ? t("worker.diag.live", "실시간 대화 · 최근 답변과 변경 내용을 확인하세요.")
+    : t("worker.diag.ready", "기록 보기 · 최근 답변과 변경 내용을 확인하세요.");
+}
+
+/* A pane keeps its terminal switch. A wire's switch lives in the title bar.
+ * The conversation name opens the session facts in either view. */
 function chatHeadNode(run) {
   const head = document.createElement("header");
   head.className = "worker-head chat-head";
@@ -19601,23 +19570,35 @@ function chatHeadNode(run) {
   tally.hidden = true;
   // What it counts by family stands in its tooltip; a keyboard reaches it as
   // a stop — a focused stop shows its tooltip — and its keys are its own,
-  // not the terminal's behind the page (t-81786 P3-10). It wears no role: a
-  // note is not what a focus stop is, and some readers would say "note" first
-  // (t-81786 r1 P3-4).
+  // not the terminal's behind the page (t-81786 P3-10).
+  tally.setAttribute("role", "group");
   tally.tabIndex = 0;
   tally.dataset.keyboardOwner = "true";
   const details = document.createElement("details");
   details.className = "chat-session-inspector";
   const summary = document.createElement("summary");
-  summary.textContent = "⋯";
+  summary.className = "chat-heading";
   summary.dataset.keyboardOwner = "true";
-  labelButton(summary, t("worker.sessionDetails", "세션 정보"));
   const facts = document.createElement("div");
   facts.className = "chat-session-facts";
-  facts.append(mark, model, chip, tally);
+  const note = document.createElement("p");
+  note.className = "chat-session-note";
+  const copy = document.createElement("button");
+  copy.type = "button";
+  copy.className = "chat-answer-action";
+  copy.dataset.keyboardOwner = "true";
+  copy.textContent = t("worker.copyDiagnostics", "진단 요약 복사");
+  copyOnPress(copy, () => chatSessionSummary(run), { copy: copy.textContent, copied: t("worker.copied", "복사됨") });
+  facts.append(mark, model, chip, tally, note, copy);
+  details.addEventListener("toggle", () => {
+    if (details.open) writeTextContent(note, chatSessionSummary(run));
+  });
+  details.addEventListener("focusout", (event) => {
+    if (event.relatedTarget && !details.contains(event.relatedTarget)) details.open = false;
+  });
   details.append(summary, facts);
   details.addEventListener("keydown", (event) => {
-    if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); details.open = false; summary.focus(); }
+    if (event.key === "Escape" && details.open) { event.preventDefault(); event.stopPropagation(); details.open = false; summary.focus(); }
   });
   // A pane's own conversation: where its tab head's line and switch stand while
   // it is the pane in front, so the two heads read as one (`placePaneHeadLine`).
@@ -19626,9 +19607,7 @@ function chatHeadNode(run) {
   find.type = "button";
   find.className = "chat-answer-action chat-head-find";
   find.dataset.keyboardOwner = "true";
-  const findWords = document.createElement("span");
-  findWords.textContent = t("worker.findShort", "찾기");
-  find.append(iconNode("search"), findWords);
+  find.appendChild(iconNode("search"));
   labelButton(find, t("worker.find", "대화에서 찾기"));
   find.addEventListener("click", () => {
     const page = head.closest(".worker-view")?.__helperPage;
@@ -19637,30 +19616,25 @@ function chatHeadNode(run) {
   const changes = document.createElement("button");
   changes.type = "button";
   changes.className = "chat-answer-action chat-head-review";
+  changes.hidden = true;
   changes.dataset.keyboardOwner = "true";
   // What the newest answer changed, with its lines; a press brings its card
   // before the reader with every file open (`showAnswerResult`).
-  const changeWords = document.createElement("span");
-  changeWords.className = "chat-head-review-words";
-  changes.append(iconNode("diff"), changeWords, ...resultTallyNodes(0, 0));
+  changes.appendChild(iconNode("diff"));
+  labelButton(changes, t("worker.latestChanges", "최근 답변의 변경 검토"));
   changes.addEventListener("click", () => {
     const list = listOfRun(run);
-    const answer = run.helper.turns.findLast((turn) => turn.role === "assistant");
-    if (list && answer) showAnswerResult(list, answer);
+    if (list?.__result) showAnswerResult(list, list.__result.__turn);
   });
-  meta.append(chatViewButtonNode(), find, changes, details);
-  // One line (2026-11-08, the T3 Code chat view): the conversation's name, then
-  // the checkout's branch as a chip — the branch the composer's band said before.
-  const heading = document.createElement("div");
-  heading.className = "chat-heading";
+  meta.append(chatViewButtonNode(), changes, find);
   const branch = document.createElement("span");
   branch.className = "chat-heading-branch";
   branch.hidden = true;
   const branchWords = document.createElement("span");
   branchWords.className = "chat-heading-branch-words";
   branch.append(iconNode("branch"), branchWords);
-  heading.append(name, branch);
-  head.append(heading, meta);
+  summary.append(name, iconNode("chevron"), branch);
+  head.append(details, meta);
   updateChatHead(head, run);
   return head;
 }
@@ -19676,15 +19650,9 @@ function updateChatHead(head, run) {
   const branch = chatGitFacts(run)?.branch ?? "";
   writeHidden(head.querySelector(".chat-heading-branch"), branch === "");
   writeTextContent(head.querySelector(".chat-heading-branch-words"), branch);
-  const answer = run.helper.turns.findLast((turn) => turn.role === "assistant");
-  const changed = answer ? answerChangedFiles({ __run: run }, answer) : null;
-  const review = head.querySelector(".chat-head-review");
-  writeHidden(review, !changed || changed.files.length === 0);
-  if (changed && changed.files.length > 0) {
-    writeTextContent(review.querySelector(".chat-head-review-words"), t("worker.changeCount", "변경 {{n}}", { n: changed.files.length }));
-    writeTextContent(review.querySelector(".chat-result-added"), `+${changed.added}`);
-    writeTextContent(review.querySelector(".chat-result-removed"), `−${changed.removed}`);
-  }
+  const title = head.querySelector(".chat-heading");
+  writeAttribute(title, "aria-label", [run.name, branch, t("worker.sessionDetails", "세션 정보")].filter(Boolean).join(" · "));
+  if (title.parentElement.open) writeTextContent(head.querySelector(".chat-session-note"), chatSessionSummary(run));
   const model = runModelWords(run) ?? "";
   const pill = head.querySelector(".chat-model");
   writeHidden(pill, model === "");
@@ -19696,12 +19664,8 @@ function updateChatHead(head, run) {
   paintChatTally(head.querySelector(".chat-tally"), run);
 }
 
-/* The head's count of what the conversation did: 「도구 20 · 실패 0」 (t-81525
- * C9). Every call the page holds and how many failed stand on the line; each
- * family of them in the order it first came — counted by the steps' own table
- * (`helperTally`, `stepLook`), so the head and the rows say one thing — and the
- * session the pane holds are its tooltip, where the line had them as words.
- * Repainted only when the log or the session moved. */
+/* Session totals and the per-tool tooltip share one count, refreshed only on transcript,
+ * locale or session changes. */
 function paintChatTally(strip, run) {
   // The session is a wire's own or a pane's own conversation's; a helper's
   // page stands in its parent's pane and names no session of the parent's.
@@ -20572,7 +20536,7 @@ function paintHelperPage(host, tab) {
   dropChatBeside(host);
   host.replaceChildren();
   const head = workerHeadNode(run);
-  const turns = helperTurnsNode(run);
+  const turns = helperTurnsNode(run, head.querySelector(".chat-head-review"));
   // The status line is the list's own last row, as the extension's spinner
   // row is (`spinnerRow` under the last message): it scrolls with the words
   // and stands under the last of them.
@@ -20615,6 +20579,14 @@ function paintHelperPage(host, tab) {
 function chatBodyNode(turns) {
   const body = document.createElement("div");
   body.className = "helper-body";
+  // A helper has a separate footer and no overlaid composer to reserve.
+  if (!isHelperPage(turns.__run)) {
+    const space = document.createElement("div");
+    space.className = "chat-foot-space";
+    space.setAttribute("aria-hidden", "true");
+    turns.__space = space;
+    turns.appendChild(space);
+  }
   body.append(turnRailNode(turns), turns, chatFootDoorNode(turns));
   return body;
 }
@@ -20687,33 +20659,34 @@ let chatDockSeen = null;
  * when the dock is built and again when a kept page comes back (t-54304). */
 function watchChatDock(host, dock) {
   if (typeof ResizeObserver !== "function") return null;
-  // The two that read the height, and no further — it is not inherited
-  // (shell.css): written on the page, every row restyled at the key that
-  // wrapped a draft (t-22095). Even on the list alone a new value restyles
-  // every row it holds (Chromium, 2.5 ms for 400 turns; ten times the rows of
-  // a pane's first page at a 4x CPU), so it is written before they stand.
-  const readers = () => host.querySelectorAll(":scope > .helper-body > :is(.helper-turns, .chat-foot-door)");
-  if (chatDockSeen !== null) for (const reader of readers()) reader.style.setProperty("--chat-dock-h", chatDockSeen);
+  // The spacer and the jump button are leaves. A draft wrapping must not
+  // invalidate styles for the entire transcript.
+  const readers = host.querySelectorAll(":scope > .helper-body > .helper-turns > .chat-foot-space, :scope > .helper-body > .chat-foot-door");
+  if (chatDockSeen !== null) for (const reader of readers) reader.style.setProperty("--chat-dock-h", chatDockSeen);
+  let width = 0;
+  const form = dock.querySelector(":scope > .worker-composer");
+  const box = form?.querySelector(".worker-composer-box");
   const watch = new ResizeObserver(() => {
-    // The list's foot moves with the dock (the dock's height is the list's
-    // padding): a list at its foot stays there, as the extension's follows
-    // its input's height (t-6323 A5).
+    // Keep the last line in view only for a reader already following it.
     const list = host.__helperPage?.turns ?? null;
     const follow = chatFollows(list);
     const height = `${dock.offsetHeight}px`;
+    const room = box?.clientWidth ?? 0;
     chatDockSeen = height;
-    for (const reader of readers()) reader.style.setProperty("--chat-dock-h", height);
+    for (const reader of readers) reader.style.setProperty("--chat-dock-h", height);
     if (follow) carryToFoot(list);
     // The dock's height is part of what a pinned question's room is measured against.
     else if (list?.__follow?.pin) standChatPinRoom(list);
-    const form = dock.querySelector(":scope > .worker-composer");
-    fitComposerSay(form);
-    // A box asked to fit while its page stood behind another tab measured nothing and waited (`fit`): now
-    // that the dock has a box it fits, in the next frame — outside this answer, so the height it takes
-    // comes back here as the dock's.
-    if (form?.__fitLate && dock.offsetHeight > 0) requestAnimationFrame(() => form.__workerFit?.());
+    // Refit a draft after a split or a toolbar change. Hidden pages wait
+    // for a real width; changing the height alone never schedules a fit.
+    if (form && room > 0 && (form.__fitLate || width !== room)) {
+      width = room;
+      requestAnimationFrame(form.__workerFit);
+    }
+    if (list?.__rail?.__short) askTurnRail(list);
   });
   watch.observe(dock);
+  if (box) watch.observe(box);
   return watch;
 }
 

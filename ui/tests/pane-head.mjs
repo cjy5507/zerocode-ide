@@ -306,11 +306,11 @@ export async function testPaneHead(browser, origin, ok) {
       JSON.stringify({ quietChat: seen.quietChat, quietReads: seen.quietReads, workingReads: seen.workingReads, endedReads: seen.endedReads }),
     );
     ok(
-      "the answer reads at the terminal's size — raised with a wide page's column (2026-11-06) — in one column of its page's measure — 760 px, wider on a page of 1000 px or more (t-81786 P3-16) — at 1.65 line spacing (2026-11-08, decision 3) — code in a fixed-width chip, and the composer floats under that column",
+      "the answer follows the web reading size without dropping below the terminal size — in one column of its page's measure — 760 px, wider on a page of 1000 px or more (t-81786 P3-16) — at 1.65 line spacing (2026-11-08, decision 3) — code in a fixed-width chip, and the composer floats under that column",
       seen.termSize >= 12 && parseFloat(seen.proseSize) >= seen.termSize && seen.proseSize === `${seen.readingSize}px` &&
         Math.abs(parseFloat(seen.proseLine) - seen.readingSize * 1.65) < 0.05 && seen.turnWidth > 0 &&
         seen.measure > 0 && seen.turnWidth <= seen.measure && seen.columnWidth > seen.measure && /mono|Menlo|SF Mono/i.test(seen.codeFont) && seen.codeGround !== "rgba(0, 0, 0, 0)" &&
-        seen.dockRadius === "12px" && seen.dockAligned,
+        seen.dockRadius === "20px" && seen.dockAligned,
       JSON.stringify(seen),
     );
     ok(
@@ -400,8 +400,8 @@ export async function testPaneHeadReach(browser, origin, ok) {
       return { field: field !== null, focused: field !== null && document.activeElement === field, toTerminal: window.__KEYS_TO_TERM__.length };
     });
     ok(
-      "the conversation's count of what it did is a stop the keyboard reaches, named for a screen reader by its line and every family count its tooltip holds — not only a pointer's tooltip, and with no role of its own: a note is not a role a focus stop wears (t-81786 P3-10, r1 P3-4)",
-      seen.shown && seen.tabStop && seen.owner && seen.focused && seen.role === null &&
+      "the session groups the totals and tool counts under one accessible name that the keyboard reaches",
+      seen.shown && seen.tabStop && seen.owner && seen.focused && seen.role === "group" &&
         seen.tip.split(" · ").length >= 3 && seen.name === `${seen.line} · ${seen.tip}`,
       JSON.stringify(seen),
     );

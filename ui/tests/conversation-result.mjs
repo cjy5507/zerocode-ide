@@ -32,13 +32,13 @@ function readResult() {
     cards: list.querySelectorAll(".chat-result").length,
     panel: host.querySelectorAll(".chat-review").length,
     title: card?.querySelector(".chat-result-title")?.textContent ?? null,
-    added: card?.querySelector(".chat-result-head .chat-result-added")?.textContent ?? null,
-    removed: card?.querySelector(".chat-result-head .chat-result-removed")?.textContent ?? null,
+    added: card?.querySelector(".chat-result-added")?.textContent ?? null,
+    removed: card?.querySelector(".chat-result-removed")?.textContent ?? null,
     files: [...(card?.querySelectorAll(".chat-result-file") ?? [])].map((line) => ({
       path: line.querySelector(".chat-result-path").textContent,
       open: line.getAttribute("aria-expanded"),
       name: line.getAttribute("aria-label"),
-      // Its share of added lines, for the eye only.
+      // A single file should not repeat its line counts as a bar.
       share: line.querySelector(".chat-result-bar")?.style.getPropertyValue("--chat-result-share") ?? null,
       shareSaid: line.querySelector(".chat-result-bar")?.getAttribute("aria-hidden") ?? null,
     })),
@@ -63,9 +63,9 @@ export async function testConversationResult(browser, origin, ok) {
     const term = await page.evaluate(() => activePaneOf(currentTab()));
     const start = await page.evaluate(readResult);
     ok("result: the newest finished answer wears one card of what its turn changed — the files with their lines, and the turn's test line — and no panel stands over the composer",
-      start.cards === 1 && start.latest === true && start.panel === 0 && start.title === "변경된 파일 1개" &&
+      start.cards === 1 && start.latest === true && start.panel === 0 && start.title === null &&
         start.added === "+2" && start.removed === "−1" && start.files.length === 1 && start.files[0].path === "src/session.rs" &&
-        start.files[0].open === "false" && start.files[0].share === "60%" && start.files[0].shareSaid === "true" &&
+        start.files[0].open === "false" && start.files[0].share === null && start.files[0].shareSaid === null && start.files[0].name.includes("+2 −1") &&
         start.tests === "✓ 테스트 3개 통과" && start.command === "cargo test" && start.testsState === "passed",
       JSON.stringify(start));
     ok("result: the card stands on the reading column, under the answer's words and over the composer",
@@ -86,16 +86,16 @@ export async function testConversationResult(browser, origin, ok) {
     const closed = await page.evaluate(readResult);
     ok("result: the same press lets the rows go again", closed.files[0].open === "false" && closed.rows === 0 && closed.all === "검토", JSON.stringify(closed));
 
-    // The head's 「변경 N」 says the files and their lines, and brings the card with every file open.
+    // The shortcut still opens the latest change. Only the file shows its line counts.
     const head = await page.evaluate(() => {
       const chip = document.querySelector(".pane-chat .chat-head-review");
-      return { words: chip.querySelector(".chat-head-review-words").textContent, added: chip.querySelector(".chat-result-added").textContent,
-        removed: chip.querySelector(".chat-result-removed").textContent, hidden: chip.hidden };
+      return { label: chip.getAttribute("aria-label"), tip: chip.dataset.tip, hidden: chip.hidden,
+        tallies: [...document.querySelectorAll(".pane-chat .chat-result-added")].filter((el) => el.offsetWidth).length };
     });
     await page.locator(".pane-chat .chat-head-review").click();
     const fromHead = await page.evaluate(readResult);
-    ok("result: the head's 「변경 1 +2 −1」 opens every file of the newest answer's card",
-      head.words === "변경 1" && head.added === "+2" && head.removed === "−1" && !head.hidden &&
+    ok("result: the header shortcut names and opens every file of the newest answer's card",
+      head.label === "최근 답변의 변경 검토" && head.tip === head.label && head.tallies === 1 && !head.hidden &&
         fromHead.files.every((file) => file.open === "true") && fromHead.rows === 3 && fromHead.panel === 0,
       JSON.stringify({ head, fromHead }));
 
@@ -133,7 +133,7 @@ export async function testConversationResult(browser, origin, ok) {
     const marks = await readMarks();
     ok("result: an answer's actions are marks — the copy, the turn's way back, its fork — each named by its tooltip and its label",
       marks.length === 3 && marks.every((mark) => mark.icon && mark.words === "" && mark.tip !== "" && mark.tip === mark.name && !mark.disabled) &&
-        marks.map((mark) => mark.name).join("|") === "답 복사|이 턴 되돌리기|분기",
+        marks.map((mark) => mark.name).join("|") === "답 복사|복원 범위 선택|분기",
       JSON.stringify(marks));
     // While the pane works the two wait, and say their name before the reason.
     await page.evaluate((term) => {
@@ -148,7 +148,7 @@ export async function testConversationResult(browser, origin, ok) {
       updateConversationActions(list.__actions, list, list.__actions.__row);
     }, term);
     ok("result: a mark that waits is still named — its name first, then why it waits",
-      waitingMarks[1].disabled && waitingMarks[2].disabled && waitingMarks[1].name.startsWith("이 턴 되돌리기 — ") &&
+      waitingMarks[1].disabled && waitingMarks[2].disabled && waitingMarks[1].name.startsWith("복원 범위 선택 — ") &&
         waitingMarks[2].name.startsWith("분기 — ") && waitingMarks.every((mark) => mark.tip === mark.name) && !waitingMarks[0].disabled,
       JSON.stringify(waitingMarks));
 
@@ -378,7 +378,7 @@ export async function testConversationPin(browser, origin, ok) {
         gap: Math.round(list.scrollHeight - list.scrollTop - list.clientHeight - (state?.room ?? 0)),
         under: Math.round(last.getBoundingClientRect().top - list.getBoundingClientRect().top),
         room: state?.room ?? 0,
-        roomWritten: list.style.getPropertyValue("--chat-pin-room"),
+        roomWritten: list.querySelector(".chat-foot-space").style.getPropertyValue("--chat-pin-room"),
         pinned: Boolean(state?.pin),
         gliding: Boolean(state?.pinGlide),
         moved: state?.pinMoved ?? null,
