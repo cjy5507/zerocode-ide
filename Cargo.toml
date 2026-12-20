@@ -99,6 +99,7 @@ base64 = "0.22"
 # (Codex's hook trust hash). Already in the tree transitively; named here so the
 # crate that depends on it says so.
 sha2 = "0.10"
+sha1 = "=0.11.0"
 # Project file search follows ignore files instead of maintaining a second,
 # incomplete list of generated directories.
 ignore = "0.4"
@@ -148,6 +149,8 @@ dirs = "=6.0.0"
 # Windows device names, trailing dots or namespaces.
 dunce = "=1.0.5"
 tempfile = "3"
+flate2 = "=1.1.9"
+tar = "=0.4.46"
 # The performance witnesses. "Rust must outperform" is this product's charter
 # line, and a charter without a measuring stick regresses one refactor at a
 # time — the benches under crates/*/benches are the stick. Reports without

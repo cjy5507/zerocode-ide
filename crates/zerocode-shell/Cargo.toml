@@ -126,7 +126,7 @@ rand = { workspace = true }
 socket2 = { workspace = true }
 # Native vault reads necessarily allocate short-lived byte buffers. Ensure
 # cleanup writes cannot be optimized away after migration/promotion.
-zeroize = "1.9"
+zeroize = { workspace = true }
 uuid = { workspace = true }
 url = { workspace = true }
 # The build card's `zo build` says why it ended at once into a file no one
@@ -183,7 +183,7 @@ rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs"
 # control protocol and its HMAC challenge to the operator's relay.
 bore-cli = "=0.6.0"
 pbkdf2 = "0.13.0"
-sha1 = "0.11.0"
+sha1 = { workspace = true }
 # The import's readers (browser_cookie_import.rs): Chromium and Firefox keep
 # cookies in SQLite. Bundled, because the read must not depend on whichever
 # libsqlite3 a Linux distro shipped — the file format is the contract here.
@@ -212,8 +212,8 @@ semver = "1"
 # The downloaded `.app.tar.gz` is unpacked beside the running bundle by this
 # crate (`update_store::stage_beside`), not by the plugin's `install`. Both
 # are in the lock through the plugin, at the versions it uses.
-tar = "0.4"
-flate2 = "1"
+tar = { workspace = true }
+flate2 = { workspace = true }
 mimalloc = { version = "=0.1.52", default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies]
