@@ -17993,13 +17993,13 @@ for (const mark of navMarks) navMarkShown.observe(mark, { attributes: true, attr
  * conversations the person has open, sorted by the three questions T3 Code's
  * list answers at a glance: what waits for me, what is at work, what ended
  * today. A row is its agent's mark — the project's two letters for one
- * without an agent — ringed in the project's mark colour when it has one,
- * the conversation's name — the ledger's task, the session's name, the
- * agent's (`agentRowPrimary`) — its project and branch, and at its end what
- * it waits for or how long ago it ended (`chatRowWord`). It reads only what
- * the window already holds — the panes' hook states, clocks and names through
- * `worktreeAgentRows`, the questions through `yourTurns` — and repaints on
- * the beat the cards do (`flushAgentPaint`); nothing new is polled.
+ * without an agent —, the conversation's name — the ledger's task, the
+ * session's name, the agent's (`agentRowPrimary`) — its project and branch,
+ * and at its end what it waits for or how long ago it ended (`chatRowWord`).
+ * It reads only what the window already holds — the panes' hook states,
+ * clocks and names through `worktreeAgentRows`, the questions through
+ * `yourTurns` — and repaints on the beat the cards do (`flushAgentPaint`);
+ * nothing new is polled.
  *
  * Only the person's conversations stand here: a pane the ledger seated a task
  * on is a worker its coordinator's card and the board show, and a helper or a
@@ -18160,7 +18160,6 @@ function resolveChatPlace(path, fallbackBranchToBasename = false, cache = null) 
   const worktree = worktreeAt(path);
   const place = {
     project: project?.name ?? (path ? basename(path) : ""),
-    mark: project?.mark_color ?? "",
     branch: worktree ? worktreeDisplayName(worktree) : (fallbackBranchToBasename && path ? basename(path) : ""),
   };
   if (cache) cache.set(cacheKey, place);
@@ -18239,7 +18238,6 @@ function chatListGroups(now = Date.now()) {
         title: agentRowPrimary(row, state),
         agent: row.agent ?? "",
         project: place.project,
-        mark: place.mark,
         branch: place.branch,
         word: chatRowWord(said, waitKind, at, now),
         card,
@@ -18273,7 +18271,6 @@ function chatListGroups(now = Date.now()) {
       title: run.firstLine || first.split("\n", 1)[0] || run.name || agentName(run.agent),
       agent: run.agent ?? "",
       project: place.project,
-      mark: place.mark,
       branch: place.branch,
       word: chatRowWord(said, waitKind, at, now),
       card: null,
@@ -18297,7 +18294,6 @@ function chatListGroups(now = Date.now()) {
       title: card.heading || agentName(card.agent),
       agent: card.agent ?? "",
       project: place.project,
-      mark: place.mark,
       branch: place.branch,
       word: chatListWaitWord(waitKind),
       card,
@@ -18539,7 +18535,6 @@ function chatRowShape(row) {
     row.waitKind ?? "",
     row.agent,
     row.project,
-    row.mark,
     row.branch,
     chatListNotes.pinned.has(row.key) ? "1" : "0",
     row.card ? yourTurnKey(row.card) : "",
@@ -18669,10 +18664,6 @@ function chatRowNode(row) {
     mono.append(agentIcon(reg ?? { id: row.agent, name: agentName(row.agent), favicon_domain: "" }));
   } else {
     mono.textContent = row.project ? initialsOf(row.project) : "";
-  }
-  if (row.mark) {
-    mono.classList.add("is-marked");
-    mono.style.setProperty("--repo-mark", row.mark);
   }
   const body = document.createElement("span");
   body.className = "chat-row-body";

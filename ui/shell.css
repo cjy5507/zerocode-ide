@@ -1352,10 +1352,6 @@ kbd {
   font-weight: 600;
 }
 
-.chat-row-mono.is-marked {
-  box-shadow: inset 0 0 0 calc(var(--rule-width) * 2) var(--repo-mark);
-}
-
 .chat-row-body {
   display: grid;
   flex: 1;
