@@ -9,6 +9,8 @@ use zerocode_core::transcript::{self, TranscriptTurn};
 use zerocode_shell_state::AppState;
 
 use super::instruction::{Seat, Unready};
+use super::pending::{Pending, Reply};
+use super::server::AnswerOutcome;
 use super::server::{InstructOutcome, PaneView};
 use super::{agent_rows, heard_of, raw_of, seat_now, view};
 use crate::ShellStateExt as _;
@@ -47,6 +49,8 @@ pub(super) struct Info {
     model: Option<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub(super) read_only: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) request: Option<Pending>,
     title: String,
     latest: String,
     at: i64,
@@ -92,12 +96,17 @@ pub(super) fn list(app: &AppHandle) -> Vec<Work> {
                     .ok()
                     .filter(|s| s.identity == identity)
             });
-            let pane = match view::project(&raw) {
+            let mut pane = match view::project(&raw) {
                 Some(pane) => pane,
                 None if has_session || send.is_some() => view::resting(&raw),
                 None => return None,
             };
+            let request = zo_request(&state, &row, &pane).map(|(_, prompt)| prompt.request);
+            if let Some(current) = &request {
+                pane.waiting = Some(current.waiting());
+            }
             let info = Info {
+                request,
                 model: row.model.as_deref().map(|id| clean(id, TITLE_CHARS)),
                 title: title(a.you.as_deref()),
                 latest: if a.approval.is_some() || a.ask.is_some() || a.ask_prompt.is_some() {
@@ -205,7 +214,10 @@ fn wire_view(wire: &WireSession, state: &WireState) -> Option<PaneView> {
         name: view::place_of(state.cwd.as_deref().unwrap_or_default()),
         task: None,
         group,
-        waiting: waiting.then_some("permission"),
+        waiting: waiting.then(|| match state.asks.first().map(|ask| ask.kind) {
+            Some("question") => "question",
+            _ => "permission",
+        }),
         since_ms: rows
             .iter()
             .rev()
@@ -233,6 +245,7 @@ fn wire_work(wire: &WireSession) -> Option<Work> {
             .map(|r| &r.turn)
     };
     let info = Info {
+        request: state.asks.first().and_then(Pending::wire),
         model: state.model.as_deref().map(|id| clean(id, TITLE_CHARS)),
         title: title(last("user").map(|t| t.text.as_str())),
         latest: clean(last("assistant").map_or("", |t| &t.text), PREVIEW_CHARS),
@@ -254,6 +267,114 @@ fn wire_of(app: &AppHandle, pane: &str) -> Option<Arc<WireSession>> {
         return None;
     }
     app.state::<AppState>().shell_runtime().wires.get(id).ok()
+}
+
+fn zo_request(
+    state: &AppState,
+    row: &super::AgentRow,
+    pane: &PaneView,
+) -> Option<(String, super::pending::ZoPrompt)> {
+    let agent = &row.agent;
+    if agent.agent != "zo"
+        || pane.group != "attention"
+        || agent.approval.is_some()
+        || pane.question.is_some()
+        || state.shell_panes().contains(&agent.term)
+        || terminal::launch_of(state, agent.term).is_none()
+    {
+        return None;
+    }
+    crate::zo_integration_runtime::phone_prompt(state, agent.term)
+}
+
+pub(super) fn answer_request(
+    app: &AppHandle,
+    pane: &str,
+    selections: &[zerocode_core::ask::AskSelection],
+    valid: &dyn Fn(&str) -> bool,
+) -> AnswerOutcome {
+    use AnswerOutcome::{Answered, InvalidAnswer, QuestionChanged};
+    if let Some(wire) = wire_of(app, pane) {
+        let snapshot = || {
+            let state = wire.state.lock().ok()?;
+            state.work_turns()?;
+            let ask = state.asks.first()?;
+            Some((
+                wire_identity(&wire, &state),
+                ask.id.clone(),
+                ask.phone_id,
+                Pending::wire(ask)?,
+            ))
+        };
+        let Some((identity, id, instance, request)) = snapshot() else {
+            return QuestionChanged;
+        };
+        let stamp = request.binding(&identity);
+        if !valid(&stamp) {
+            return QuestionChanged;
+        }
+        let (decision, answers) = match request.answer(selections) {
+            Some(Reply::Decision(choice)) => (Some(choice), vec![]),
+            Some(Reply::Answers(words)) => (None, words),
+            None => return InvalidAnswer,
+        };
+        let sent = wire.answer_if(&id, decision.as_deref(), &answers, None, |s, ask| {
+            valid(&stamp)
+                && s.work_turns().is_some()
+                && ask.phone_id == instance
+                && s.asks
+                    .first()
+                    .is_some_and(|first| first.phone_id == instance)
+                && wire_identity(&wire, s) == identity
+        });
+        return if sent.is_ok() {
+            Answered
+        } else {
+            QuestionChanged
+        };
+    }
+    let state = app.state::<AppState>();
+    let Ok(row) = super::agent_row_of(app, pane) else {
+        return QuestionChanged;
+    };
+    let raw = raw_of(&row.agent, row.worktree.as_deref(), row.task.as_deref());
+    let Some(view) = view::project(&raw) else {
+        return QuestionChanged;
+    };
+    let Some((session, prompt)) = zo_request(&state, &row, &view) else {
+        return QuestionChanged;
+    };
+    let term = row.agent.term;
+    let owner = crate::ZoChannelOwner::Term(term);
+    let Ok(channel) = crate::shell_runtime::zo_channel(&state, &session) else {
+        return QuestionChanged;
+    };
+    if state.channel_owners().get(&session) != Some(&owner)
+        || !crate::zo_integration_runtime::is_current(&state, owner, prompt.epoch)
+        || !valid(&prompt.request.binding(&pane_identity(&state, &row).0))
+    {
+        return QuestionChanged;
+    }
+    let id = prompt.id;
+    let result = match prompt.request.answer(selections) {
+        Some(Reply::Decision(choice)) => crate::shell_runtime::answer_prompt(channel, id, choice),
+        Some(Reply::Answers(mut replies)) if replies.len() == 1 => {
+            let answers = replies.remove(0);
+            crate::shell_runtime::with_client(channel.addr, channel.token, async move |client| {
+                client
+                    .respond_to_question(id, &answers)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            })
+        }
+        _ => return InvalidAnswer,
+    };
+    if result.is_ok() {
+        Answered
+    } else {
+        QuestionChanged
+    }
 }
 
 /// Detail polls validate just the requested session. In particular they

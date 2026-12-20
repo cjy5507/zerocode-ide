@@ -10,12 +10,14 @@ use serde_json::{Map, Value, json};
 use zerocode_core::{agent, orchestration};
 
 use super::instruction;
+use super::pending::{Pending, Reply, approval_option_id};
 use super::review::{MESSAGE_CHARS, clean};
 use super::server::Window;
 use super::voice;
 use crate::bots_attachments as images;
 use crate::cmd::wire;
 use crate::wire_runtime::{WireNews, WireRuntime, WireSession};
+use zerocode_core::ask::AskSelection;
 
 #[derive(Serialize)]
 pub(crate) struct Provider {
@@ -106,51 +108,32 @@ pub(crate) trait Conversation: Send {
     ) -> Result<(), &'static str> {
         Err("action-changed")
     }
+    fn answer_question(
+        &mut self,
+        _action_id: &str,
+        _selections: &[AskSelection],
+    ) -> Result<(), &'static str> {
+        Err("action-changed")
+    }
 }
 
 fn pending_action(asks: &[crate::wire_runtime::WireAsk]) -> Option<Value> {
-    let ask = asks.first().filter(|ask| ask.kind == "approval")?;
-    let action_id = serde_json::to_string(&ask.id).ok()?;
-    let tool = clean(&ask.tool, 64);
-    let target = clean(ask.summary.as_deref().unwrap_or(&ask.tool), 200);
-    let allow_always = ask.options.iter().any(|opt| opt.kind == "allow_always");
+    let ask = asks.first()?;
+    let mut request = Pending::wire(ask)?;
+    let action_id = ask.phone_id.to_string();
+    if request.kind == "question" {
+        request.card.question_id = action_id.clone();
+        return Some(json!({"actionId":action_id, "kind":"question", "request":request}));
+    }
+    let question = request.card.questions.first()?;
     let mut card = json!({
-        "actionId": action_id,
-        "tool": tool,
-        "label": tool,
-        "target": target,
-        "ask": "tool.confirmTitle",
-        "icon": "ok",
+        "actionId": action_id, "tool":question.header, "label":question.header,
+        "target":question.question, "ask":"tool.confirmTitle", "icon":"ok",
     });
-    if allow_always {
+    if approval_option_id(&ask.options, true, true).is_some() {
         card["allowAlways"] = json!(true);
     }
     Some(card)
-}
-
-fn approval_option_id(
-    options: &[crate::wire_runtime::WireOption],
-    confirm: bool,
-    always: bool,
-) -> &str {
-    if confirm {
-        let preferred = if always { "allow_always" } else { "allow_once" };
-        options
-            .iter()
-            .find(|opt| opt.kind == preferred)
-            .or_else(|| {
-                always
-                    .then(|| options.iter().find(|opt| opt.kind == "allow_once"))
-                    .flatten()
-            })
-            .or_else(|| options.iter().find(|opt| opt.kind.starts_with("allow")))
-            .map_or("allow", |opt| opt.id.as_str())
-    } else {
-        options
-            .iter()
-            .find(|opt| opt.kind.starts_with("reject"))
-            .map_or("deny", |opt| opt.id.as_str())
-    }
 }
 
 struct Chat {
@@ -330,35 +313,49 @@ impl Conversation for Chat {
     }
 
     fn decide(&mut self, action_id: &str, confirm: bool, always: bool) -> Result<(), &'static str> {
-        if action_id.is_empty() || action_id.chars().count() > 128 {
+        let (ask, _) = self.open_ask(action_id, "approval")?;
+        let option = approval_option_id(&ask.options, confirm, always).ok_or("action-changed")?;
+        self.respond(&ask, Some(option), &[])
+    }
+
+    fn answer_question(
+        &mut self,
+        action_id: &str,
+        selections: &[AskSelection],
+    ) -> Result<(), &'static str> {
+        let (ask, request) = self.open_ask(action_id, "question")?;
+        let Some(Reply::Answers(answers)) = request.answer(selections) else {
             return Err("action-changed");
-        }
-        let (ask_id, option_id) = {
-            let state = self.session.state.lock().map_err(|_| "action-changed")?;
-            let ask = state
-                .asks
-                .iter()
-                .find(|ask| {
-                    ask.kind == "approval"
-                        && serde_json::to_string(&ask.id).ok().as_deref() == Some(action_id)
-                })
-                .ok_or("action-changed")?;
-            (
-                ask.id.clone(),
-                approval_option_id(&ask.options, confirm, always).to_owned(),
-            )
         };
+        self.respond(&ask, None, &answers)
+    }
+}
+
+impl Chat {
+    fn open_ask(
+        &self,
+        action_id: &str,
+        kind: &str,
+    ) -> Result<(crate::wire_runtime::WireAsk, Pending), &'static str> {
+        let state = self.session.state.lock().map_err(|_| "action-changed")?;
+        let ask = state
+            .asks
+            .first()
+            .filter(|ask| ask.kind == kind && ask.phone_id.to_string() == action_id)
+            .ok_or("action-changed")?;
+        Ok((ask.clone(), Pending::wire(ask).ok_or("action-changed")?))
+    }
+
+    fn respond(
+        &self,
+        ask: &crate::wire_runtime::WireAsk,
+        option: Option<&str>,
+        answers: &[Vec<String>],
+    ) -> Result<(), &'static str> {
         self.session
-            .answer(
-                &ask_id,
-                Some(&option_id),
-                &[],
-                if confirm {
-                    None
-                } else {
-                    Some("Denied from ZeroIDE Mobile.")
-                },
-            )
+            .answer_if(&ask.id, option, answers, None, |state, current| {
+                state.asks.first() == Some(ask) && current == ask
+            })
             .map_err(|_| "action-changed")
     }
 }
@@ -397,6 +394,12 @@ pub(super) enum Request {
     },
     Cancel {
         key: String,
+    },
+    AnswerQuestion {
+        key: String,
+        #[serde(rename = "actionId")]
+        action_id: String,
+        selections: Vec<AskSelection>,
     },
     ConfirmTool {
         key: String,
@@ -472,6 +475,11 @@ impl Request {
                         .is_some_and(|m| m != "once" && m != "always")
             }
             Self::CancelTool { action_id, .. } => action_id.trim().is_empty(),
+            Self::AnswerQuestion {
+                action_id,
+                selections,
+                ..
+            } => action_id.trim().is_empty() || selections.is_empty(),
             _ => false,
         }
     }
@@ -488,6 +496,7 @@ impl Request {
             | Self::SetOptions { key, .. }
             | Self::Reset { key }
             | Self::Cancel { key }
+            | Self::AnswerQuestion { key, .. }
             | Self::ConfirmTool { key, .. }
             | Self::CancelTool { key, .. }
             | Self::Rename { key, .. } => key,
@@ -768,6 +777,9 @@ impl Slot {
         {
             return Err("real-device-in-use");
         }
+        if !current() {
+            return Err("assistant-changed");
+        }
         let page = match request {
             Request::Select { agent, .. } => {
                 if selected.in_call() {
@@ -861,6 +873,18 @@ impl Slot {
                 {
                     chat.cancel()?;
                 }
+                Value::Null
+            }
+            Request::AnswerQuestion {
+                action_id,
+                selections,
+                ..
+            } => {
+                selected
+                    .chat
+                    .as_mut()
+                    .ok_or("action-changed")?
+                    .answer_question(&action_id, &selections)?;
                 Value::Null
             }
             Request::ConfirmTool {
@@ -1033,6 +1057,98 @@ mod tests {
     use super::*;
     use base64::Engine as _;
 
+    #[cfg(unix)]
+    #[test]
+    fn a_private_question_and_permission_round_trip_over_the_cli_pipe() {
+        use crate::wire_runtime::tests::{fake_wire_cli, quiet_news};
+        use std::time::{Duration, Instant};
+
+        // Only a fixture reads the replies. Deliberately reuse the provider id.
+        let (folder, cli) = fake_wire_cli(
+            r#"
+read -r prompt
+echo '{"type":"control_request","request_id":"repeat","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[{"question":"Colours?","multiSelect":true,"options":[{"label":"Red"},{"label":"Blue"}]}]}}}'
+read -r answer
+printf '%s\n' "$answer" > "$HERE/answer"
+echo '{"type":"control_request","request_id":"repeat","request":{"subtype":"can_use_tool","tool_name":"Read","input":{"file_path":"README.md"}}}'
+read -r decision
+printf '%s\n' "$decision" > "$HERE/decision"
+echo '{"type":"result","subtype":"success","result":"done"}'
+"#,
+        );
+        let runtime = WireRuntime::default();
+        let session = runtime
+            .start(
+                "claude",
+                &cli,
+                folder.path(),
+                "test",
+                None,
+                None,
+                &[],
+                &[],
+                quiet_news(),
+            )
+            .unwrap();
+        let mut chat = Chat {
+            runtime,
+            session,
+            _workspace: folder,
+            photo: None,
+        };
+        chat.send("Test", None).unwrap();
+        let wait_for = |chat: &mut Chat, done: bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let page = chat.read(0).unwrap();
+                if done
+                    && chat._workspace.path().join("decision").is_file()
+                    && page["status"] != "working"
+                {
+                    return Value::Null;
+                }
+                if !done && page["pendingAction"].is_object() {
+                    return page["pendingAction"].clone();
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "missing CLI fixture response {page}"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let q = wait_for(&mut chat, false);
+        assert_eq!(q["request"]["questions"][0]["multiSelect"], true);
+        let first = q["actionId"].as_str().unwrap();
+        assert_eq!(chat.decide(first, true, false), Err("action-changed"));
+        chat.answer_question(
+            first,
+            &[AskSelection {
+                indices: vec![0, 1],
+                other: String::new(),
+            }],
+        )
+        .unwrap();
+        let permission = wait_for(&mut chat, false);
+        let second = permission["actionId"].as_str().unwrap();
+        assert_ne!(first, second);
+        assert_eq!(chat.decide(first, true, false), Err("action-changed"));
+        assert_eq!(chat.decide(second, true, true), Err("action-changed"));
+        chat.decide(second, false, false).unwrap();
+        wait_for(&mut chat, true);
+        let read = |name| {
+            serde_json::from_slice::<Value>(
+                &std::fs::read(chat._workspace.path().join(name)).unwrap(),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            read("answer")["response"]["response"]["updatedInput"]["answers"]["Colours?"],
+            "Red, Blue"
+        );
+        assert_eq!(read("decision")["response"]["response"]["behavior"], "deny");
+    }
+
     #[test]
     fn a_photo_is_one_bounded_jpeg_in_a_temporary_folder() {
         assert!(Photo::from_phone("/files/image.jpg").is_err());
@@ -1172,51 +1288,26 @@ mod tests {
     }
 
     #[test]
-    fn approval_option_selection_prefers_allow_once_and_reject_with_fallbacks() {
-        use crate::wire_runtime::WireOption;
-        let opt = |id: &str, kind: &str| WireOption {
-            id: id.into(),
+    fn a_single_confirmation_cannot_become_a_persistent_grant() {
+        let opt = |kind: &str| crate::wire_runtime::WireOption {
+            id: kind.into(),
             kind: kind.into(),
             label: None,
         };
-
-        let codex = [
-            opt("accept", "allow_once"),
-            opt("acceptForSession", "allow_always"),
-            opt("decline", "reject_once"),
-        ];
-        assert_eq!(approval_option_id(&codex, true, false), "accept");
-        assert_eq!(approval_option_id(&codex, true, true), "acceptForSession");
-        assert_eq!(approval_option_id(&codex, false, false), "decline");
-        assert_eq!(approval_option_id(&codex, false, true), "decline");
-
-        let always_first = [
-            opt("always", "allow_always"),
-            opt("once", "allow_once"),
-            opt("reject_always", "reject_always"),
-        ];
-        assert_eq!(approval_option_id(&always_first, true, false), "once");
-        assert_eq!(approval_option_id(&always_first, true, true), "always");
+        let both = [opt("allow_always"), opt("allow_once"), opt("reject_once")];
+        assert_eq!(approval_option_id(&both, true, false), Some("allow_once"));
+        assert_eq!(approval_option_id(&both, true, true), Some("allow_always"));
+        assert_eq!(approval_option_id(&both, false, false), Some("reject_once"));
+        assert_eq!(approval_option_id(&both[..1], true, false), None);
         assert_eq!(
-            approval_option_id(&always_first, false, false),
-            "reject_always"
+            approval_option_id(&[opt("reject_always")], false, false),
+            None
         );
-
-        let only_once = [opt("once", "allow_once")];
-        assert_eq!(approval_option_id(&only_once, true, true), "once");
-
-        let only_always = [opt("always", "allow_always")];
-        assert_eq!(approval_option_id(&only_always, true, false), "always");
-        assert_eq!(approval_option_id(&only_always, true, true), "always");
-        assert_eq!(approval_option_id(&only_always, false, false), "deny");
-
-        assert_eq!(approval_option_id(&[], true, false), "allow");
-        assert_eq!(approval_option_id(&[], true, true), "allow");
-        assert_eq!(approval_option_id(&[], false, false), "deny");
+        assert_eq!(approval_option_id(&[], true, true), None);
     }
 
     #[test]
-    fn pending_action_formats_only_leading_approval_asks() {
+    fn pending_action_only_projects_safe_requests_and_uses_an_instance_id() {
         use crate::wire_runtime::{WireAsk, WireOption};
         let opt = |id: &str, kind: &str| WireOption {
             id: id.into(),
@@ -1228,6 +1319,7 @@ mod tests {
                    tool: &str,
                    summary: Option<&str>,
                    options: Vec<WireOption>| WireAsk {
+            phone_id: uuid::Uuid::new_v4(),
             id,
             kind,
             method: "can_use_tool".into(),
@@ -1252,53 +1344,48 @@ mod tests {
             None
         );
 
-        let card = pending_action(&[ask(
+        let mut prompt = ask(
             json!(7),
             "approval",
             "Bash",
-            Some("ls -la"),
-            vec![opt("once", "allow_once")],
-        )])
-        .expect("approval card");
-        assert_eq!(
-            card,
-            json!({
-                "actionId": "7",
-                "tool": "Bash",
-                "label": "Bash",
-                "target": "ls -la",
-                "ask": "tool.confirmTitle",
-                "icon": "ok",
-            })
-        );
-        assert!(card.get("allowAlways").is_none());
-
-        let with_always = pending_action(&[ask(
-            json!(8),
-            "approval",
-            "Bash",
             Some("pwd"),
-            vec![opt("once", "allow_once"), opt("always", "allow_always")],
-        )])
-        .expect("approval card with allowAlways");
-        assert_eq!(
-            with_always,
-            json!({
-                "actionId": "8",
-                "tool": "Bash",
-                "label": "Bash",
-                "target": "pwd",
-                "ask": "tool.confirmTitle",
-                "icon": "ok",
-                "allowAlways": true,
-            })
+            vec![
+                opt("yes", "allow_once"),
+                opt("no", "reject_once"),
+                opt("session", "allow_always"),
+            ],
+        );
+        let card = pending_action(std::slice::from_ref(&prompt)).unwrap();
+        assert_eq!(card["actionId"], prompt.phone_id.to_string());
+        assert_eq!(card["target"], "pwd");
+        assert_eq!(card["allowAlways"], true);
+        prompt.options.pop();
+        assert!(
+            pending_action(&[prompt])
+                .unwrap()
+                .get("allowAlways")
+                .is_none()
         );
 
-        let fallback =
-            pending_action(&[ask(json!("req-1"), "approval", "Write", None, Vec::new())])
-                .expect("approval card without summary");
-        assert_eq!(fallback["actionId"], "\"req-1\"");
-        assert_eq!(fallback["target"], "Write");
+        let mut q = ask(json!(7), "question", "AskUserQuestion", None, vec![]);
+        q.questions.push(crate::wire_runtime::WireQuestion {
+            id: "choice".into(),
+            header: "Which".into(),
+            question: "Colour?".into(),
+            options: vec![],
+            other: true,
+            multi_select: false,
+            secret: false,
+        });
+        let question = pending_action(std::slice::from_ref(&q)).unwrap();
+        assert_ne!(question["actionId"], card["actionId"]);
+        assert_eq!(question["request"]["questions"][0]["question"], "Colour?");
+        assert_eq!(question["request"]["allowOther"], json!([true]));
+        q.questions[0].secret = true;
+        assert!(pending_action(&[q]).is_none());
+        assert!(
+            pending_action(&[ask(json!("req-1"), "approval", "Write", None, vec![])]).is_none()
+        );
     }
 
     #[test]

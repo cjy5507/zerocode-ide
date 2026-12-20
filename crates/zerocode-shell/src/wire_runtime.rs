@@ -177,6 +177,10 @@ pub(crate) struct WireQuestion {
     pub(crate) question: String,
     pub(crate) options: Vec<WireQuestionOption>,
     pub(crate) other: bool,
+    #[serde(skip)]
+    pub(crate) secret: bool,
+    #[serde(skip)]
+    pub(crate) multi_select: bool,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -188,6 +192,9 @@ pub(crate) struct WireQuestionOption {
 /// A question the agent asked over the wire, waiting on the person.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub(crate) struct WireAsk {
+    /// Distinguish two identical prompts, even after a provider reuses a request id.
+    #[serde(skip)]
+    pub(crate) phone_id: uuid::Uuid,
     /// The JSON-RPC id of the agent's request — the answer wears it.
     pub(crate) id: serde_json::Value,
     /// `approval` (pick one option) or `question` (answer each question).
@@ -873,6 +880,7 @@ fn codex_take(state: &mut WireState, message: &serde_json::Value) -> Vec<Outgoin
                 let command = text_of(params.get("command"));
                 let reason = text_of(params.get("reason"));
                 state.asks.push(WireAsk {
+                    phone_id: uuid::Uuid::new_v4(),
                     id: id.clone(),
                     kind: "approval",
                     method: method.to_string(),
@@ -892,6 +900,7 @@ fn codex_take(state: &mut WireState, message: &serde_json::Value) -> Vec<Outgoin
                 let item = text_of(params.get("itemId"));
                 let open = state.open.get(&item);
                 state.asks.push(WireAsk {
+                    phone_id: uuid::Uuid::new_v4(),
                     id: id.clone(),
                     kind: "approval",
                     method: method.to_string(),
@@ -912,6 +921,7 @@ fn codex_take(state: &mut WireState, message: &serde_json::Value) -> Vec<Outgoin
                 let reason = text_of(params.get("reason"));
                 let permissions = params.get("permissions").cloned();
                 state.asks.push(WireAsk {
+                    phone_id: uuid::Uuid::new_v4(),
                     id: id.clone(),
                     kind: "approval",
                     method: method.to_string(),
@@ -968,6 +978,8 @@ fn codex_take(state: &mut WireState, message: &serde_json::Value) -> Vec<Outgoin
                                 description: text_of(option.get("description")),
                             })
                             .collect(),
+                        secret: question.get("isSecret").is_some_and(|value| value != false),
+                        multi_select: false,
                         other: question
                             .get("isOther")
                             .and_then(serde_json::Value::as_bool)
@@ -975,6 +987,7 @@ fn codex_take(state: &mut WireState, message: &serde_json::Value) -> Vec<Outgoin
                     })
                     .collect();
                 state.asks.push(WireAsk {
+                    phone_id: uuid::Uuid::new_v4(),
                     id: id.clone(),
                     kind: "question",
                     method: method.to_string(),
@@ -1252,6 +1265,7 @@ fn acp_take(state: &mut WireState, message: &serde_json::Value) -> Vec<Outgoing>
                 let (tool, title) = acp_call_words(call);
                 state.flush_live();
                 state.asks.push(WireAsk {
+                    phone_id: uuid::Uuid::new_v4(),
                     id: id.clone(),
                     kind: "approval",
                     method: method.to_string(),
@@ -1476,6 +1490,7 @@ fn claude_ask(
     let grant = Some(serde_json::json!({ "input": input, "suggestions": suggestions }));
     if let Some(prompt) = zerocode_core::ask::questions_shape(&input) {
         return WireAsk {
+            phone_id: uuid::Uuid::new_v4(),
             id,
             kind: "question",
             method: "can_use_tool".to_string(),
@@ -1489,6 +1504,8 @@ fn claude_ask(
                 .into_iter()
                 .map(|question| WireQuestion {
                     id: question.question.clone(),
+                    secret: false,
+                    multi_select: question.multi_select,
                     header: question.header.unwrap_or_default(),
                     question: question.question,
                     options: question
@@ -1512,6 +1529,7 @@ fn claude_ask(
         .as_ref()
         .map_or(tool, |prompt| prompt.tool.clone());
     WireAsk {
+        phone_id: uuid::Uuid::new_v4(),
         id,
         // The plan the CLI asks approval for, when this IS its plan tool:
         // the catalog's fact, applied by the caller as it is on the hook
@@ -2675,6 +2693,18 @@ impl WireSession {
         answers: &[Vec<String>],
         message: Option<&str>,
     ) -> Result<(), String> {
+        self.answer_if(ask_id, option, answers, message, |_, _| true)
+    }
+
+    /// A delayed remote choice may only consume the exact request it saw.
+    pub(crate) fn answer_if(
+        &self,
+        ask_id: &serde_json::Value,
+        option: Option<&str>,
+        answers: &[Vec<String>],
+        message: Option<&str>,
+        current: impl FnOnce(&WireState, &WireAsk) -> bool,
+    ) -> Result<(), String> {
         let ask = {
             let mut state = self
                 .state
@@ -2686,6 +2716,9 @@ impl WireSession {
                 .iter()
                 .position(|ask| &ask.id == ask_id)
                 .ok_or("that question is no longer open")?;
+            if !current(&state, &state.asks[at]) {
+                return Err("that question changed".into());
+            }
             let ask = state.asks.remove(at);
             if state.asks.is_empty() && state.status == "asking" {
                 state.becomes("working");
@@ -4055,7 +4088,7 @@ fn build_acp_prompt_blocks(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use zerocode_core::hook::Phase;
 
@@ -5525,7 +5558,7 @@ mod tests {
     /// and `--version` probes as Claude Code does, then runs `body` with the
     /// folder it was written to as `$HERE`.
     #[cfg(unix)]
-    fn fake_wire_cli(body: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+    pub(crate) fn fake_wire_cli(body: &str) -> (tempfile::TempDir, std::path::PathBuf) {
         use std::os::unix::fs::PermissionsExt as _;
         let here = tempfile::tempdir().expect("a folder for the stand-in CLI");
         let cli = here.path().join("claude");
@@ -5543,7 +5576,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn quiet_news() -> WireNews {
+    pub(crate) fn quiet_news() -> WireNews {
         WireNews {
             changed: Box::new(|_| {}),
             acted: Box::new(|_, _| {}),

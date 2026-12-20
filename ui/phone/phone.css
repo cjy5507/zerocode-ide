@@ -1147,6 +1147,71 @@ body.work-mode:has(:is(.work-detail, .work-private, .work-settings)) .phone-mach
   padding: var(--space-1) var(--work-gap) 0;
 }
 .work-detail .phone-answer { margin-block: var(--space-2); }
+.work-request-open {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  min-height: var(--work-hit);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-md);
+  background: var(--work-bubble);
+  color: var(--ink-chalk);
+  font: var(--type-label-14);
+}
+.work-request-open svg { width: 18px; height: 18px; }
+.work-requests:empty { display: none; }
+.work-requests, .work-detail .work-controls:has(.phone-answer) {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  max-height: 58%;
+  flex: 0 1 auto;
+  min-height: 0;
+  scroll-padding-bottom: calc(var(--work-hit) + var(--space-3));
+}
+.work-requests .work-ask { margin: 0; }
+.work-requests .phone-answer { margin-top: 0; border: 0; }
+.work-mode .phone-answer, .work-mode .phone-answer-item, .work-mode .phone-answer-options {
+  grid-template-columns: minmax(0, 1fr);
+  overflow-wrap: anywhere;
+}
+.work-mode .phone-answer-other { min-width: 0; font-size: 16px; }
+.work-mode .phone-permission-options { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.phone-permission-options .phone-answer-option { text-align: center; align-items: center; }
+.work-mode .phone-answer-actions {
+  position: sticky;
+  bottom: 0;
+  padding-block: var(--space-1);
+  background: var(--surface-abyss);
+}
+.work-requests .phone-answer-actions { background: var(--work-bubble); }
+.work-mode .phone-answer-submit {
+  min-height: var(--work-hit);
+  border-radius: var(--radius-pill);
+  background: var(--work-fill);
+  color: var(--work-on-fill);
+  font: var(--type-heading-14);
+}
+.work-mode .phone-answer-submit:disabled {
+  opacity: 1;
+  background: var(--work-fill-off);
+  color: var(--work-on-fill-off);
+}
+.work-mode .phone-answer-header { max-width: 100%; }
+@media (max-width: 380px) {
+  .work-chat-head:has(.work-picker) .work-subheading:not(:has(button)) {
+    position: absolute;
+    clip-path: inset(50%);
+    white-space: nowrap;
+    width: 1px;
+    overflow: hidden;
+  }
+  .work-chat-head > .work-picker { margin-inline-end: auto; }
+}
+.work-mode .phone-answer-question, .work-ask p { white-space: pre-wrap; }
+.work-private:has(.work-requests .phone-answer) > :is(.work-editor, .work-models, .work-options, .work-ide-hint, .work-skill-bar) {
+  display: none;
+}
 .work-detail .work-subheading { flex: none; }
 .work-message { margin: var(--space-4) 0; font: var(--work-text); white-space: pre-wrap; }
 .work-message > .work-sub { font: var(--type-label-12); margin-bottom: var(--space-1); }
