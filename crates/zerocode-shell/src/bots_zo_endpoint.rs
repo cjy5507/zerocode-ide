@@ -290,6 +290,7 @@ pub(crate) fn build_endpoint_turn_command(
 pub(crate) fn run_endpoint_bot_turn(
     turn: &EndpointTurn<'_>,
     on_live: Option<&mut dyn FnMut(&str)>,
+    on_started: Option<&dyn Fn()>,
 ) -> Result<String, EndpointRunError> {
     let host = endpoint_host_label(&turn.endpoint.base_url);
     if stop_pressed(turn.cancel) {
@@ -335,6 +336,9 @@ pub(crate) fn run_endpoint_bot_turn(
         });
         let mut running = RunningZo::start(command, tap)?;
         running.feed(turn.prompt);
+        if let Some(started) = on_started {
+            started();
+        }
         running.drive(Instant::now() + turn.timeout, turn.cancel, live)
     };
     match finished {
@@ -927,6 +931,7 @@ mod tests {
                     cancel: None,
                 },
                 None,
+                None,
             )
         }
 
@@ -1175,6 +1180,7 @@ echo done > '@FINISHED@'"#
                     cancel: None,
                 },
                 Some(&mut on_live),
+                Some(&|| assert!(!finished.exists())),
             );
             assert_eq!(
                 answer.as_deref(),
@@ -1309,6 +1315,7 @@ wait"#
                             cancel: Some(&stop),
                         },
                         None,
+                        None,
                     )
                 });
                 // The turn is up and has said its half before the press.
@@ -1354,6 +1361,7 @@ wait"#
                     cancel: Some(&stop),
                 },
                 None,
+                Some(&|| panic!("a cancelled bot cannot announce a start")),
             );
             assert_eq!(outcome, Err(EndpointRunError::Cancelled));
             assert!(!marker.exists(), "the turn's zo was never started");

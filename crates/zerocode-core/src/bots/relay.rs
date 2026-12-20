@@ -995,16 +995,26 @@ fn top_active_memory(memory_md: &str) -> String {
 /// 1-line role summary` and optional top active memory line.
 #[must_use]
 pub fn build_compact_member_roster(members: &[RosterMember<'_>]) -> String {
+    build_compact_member_roster_with_hints(members, &[])
+}
+
+/// Put scheduling hints before role text so a long role cannot crowd them out.
+#[must_use]
+pub fn build_compact_member_roster_with_hints(
+    members: &[RosterMember<'_>],
+    hints: &[&str],
+) -> String {
     let members = &members[..members.len().min(MAX_ROOM_MEMBERS)];
     if members.is_empty() {
         return String::new();
     }
     let each = MAX_COMPACT_ROSTER_BYTES.saturating_sub(COMPACT_ROSTER_HEADER.len()) / members.len();
     let mut roster = String::from(COMPACT_ROSTER_HEADER);
-    for member in members {
+    for (index, member) in members.iter().enumerate() {
         let id = cut_bytes(&one_line(member.id), MAX_BOT_ID_LEN);
         let name = cut_bytes(&one_line(member.name), MAX_BOT_NAME_LEN);
-        let head = format!("\n- {id} ({name}): ");
+        let hint = hints.get(index).copied().unwrap_or_default();
+        let head = format!("\n- {id} ({name}): {hint}");
         let room = each.saturating_sub(head.len());
         if room == 0 {
             break;
@@ -1119,10 +1129,15 @@ pub fn independent_research_plan<'a>(
     .then_some(body)
 }
 
-const RESEARCH_SPLIT: &str = "Only for independent read-only factual lookups, put \
+const RESEARCH_SPLIT: &str = "For two or more independent read-only public research tasks, put \
 INDEPENDENT_RESEARCH alone on the very first line and DELEGATE: on the next line. \
-Assign distinct sources or questions that can each be checked without any other answer. \
-Never use it for examples, dependent steps, changes, shared workspaces or browser sessions. \
+Assign distinct questions or sources that can each be checked without any other answer. \
+For live lookups use only [web:A], [web:B] or [web:solo] members. Prefer one A and one B \
+with suitable roles for parallel work. Solo runs in order. SKIP [no-web] members for these \
+lookups. If fewer than two members can search, do not use INDEPENDENT_RESEARCH. \
+Use short, concrete task descriptions, not first-person announcements. You may take a share. \
+Use ordinary DELEGATE: for dependent steps, changes, local files, shared workspaces, \
+private sources or browser sessions. Never mark an example as research. \
 It grants no access or permissions.\n";
 
 /// A single round of personal replies has neither a rebuttal nor a closing speech.
@@ -1175,7 +1190,7 @@ pub fn chair_triage_input(topic: Option<&str>, roster: &str, person_text: &str) 
     }
     input.push_str(&format!(
         "You are the chair of a shared multi-bot room. The person came to this room to hear from \
-         the team—prefer group participation ({EACH_LABEL}: or unprefixed debate) over {SOLO_LABEL}:. \
+         the team—prefer group participation over {SOLO_LABEL}:. \
          Respond in the person's language using exactly ONE of these formats:\n\
          1. Casual chat, feelings/check-ins, greetings, or group questions where each member should \
          chime in naturally with their own voice: start with {EACH_LABEL}: followed by your own \
@@ -1184,12 +1199,15 @@ pub fn chair_triage_input(topic: Option<&str>, roster: &str, person_text: &str) 
          2. Strictly when the person explicitly addresses only you by name/role (without @) or asks \
          a trivial single-fact lookup that needs zero peer perspective: start with {SOLO_LABEL}: \
          followed by your answer. Do not use {SOLO_LABEL}: for general room chat, opinions, or analysis.\n\
-         3. Concrete work instruction to split among room members: reply with a line {PLAN_LABEL} \
+         3. Prefer delegation over debate for multi-part requests, including research, comparisons \
+         and analysis with separate deliverables, even when phrased as a question. Split the work \
+         by role among at least two members when useful, without duplicating work. You will combine \
+         their findings afterwards. Reply with a line {PLAN_LABEL} \
          and under it one line per member, <bot_id>: <share> or <bot_id>: SKIP <reason> \
          (use only the member ids below, each at most once, at least one assigned; keep DELEGATE: \
          and SKIP in English capitals).\n\
-         4. Any analytical, forecast, technical, design, tradeoff, or multi-perspective topic to \
-         debate together (default for substantive questions): reply directly without any prefix \
+         4. When asked for opinions, tradeoffs or debate rather than distinct work, \
+         reply directly without any prefix \
          with your own concrete view (other members will respond, cross-examine, and you will \
          synthesize a final conclusion; use ```chart JSON or ```mermaid diagrams when visuals help).\n",
     ));
@@ -1573,7 +1591,8 @@ pub fn delegation_split_input(
         "You are the chair of this room, and the person's message below comes to you first. \
          The person selected delegation for this room of {members} members. \
          Split the request among the members listed below, by what each one's role and \
-         memory say it can do. Reply with a line {PLAN_LABEL} and under it one line per member, \
+         memory say it can do. Give distinct tasks to at least two members when useful. \
+         Reply with a line {PLAN_LABEL} and under it one line per member, \
          in the order they should work, each either\n\
          <bot_id>: <one line: that member's share of the work>\n\
          <bot_id>: SKIP <short reason>\n\
@@ -2889,6 +2908,7 @@ mod tests {
             delegation_split_input(None, "", 2, "Q"),
         ] {
             assert!(chair.contains("INDEPENDENT_RESEARCH") && chair.contains("read-only"));
+            assert!(chair.contains("at least two members") && chair.contains("dependent steps"));
         }
         for role in [
             DiscussionRole::Assigned { index: 1, of: 2 },

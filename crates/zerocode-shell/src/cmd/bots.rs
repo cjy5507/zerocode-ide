@@ -19,7 +19,7 @@ use zerocode_core::bots::{
     ComposerAttachmentInput, DiscussionPhase, DiscussionRole, MAX_BOT_ID_LEN, MAX_BOT_NAME_LEN,
     MAX_MEMORY_BYTES, MAX_REBUTTAL_SPEAKERS, MAX_ROLE_BYTES, MemberState, MemoryDocument,
     QueuedHumanMessage, QueuedMessageStatus, RoleDocument, RoomMode, RoomResult, RosterMember,
-    RoutineRecord, RoutineSpec, TurnFailure, TurnHand, build_compact_member_roster,
+    RoutineRecord, RoutineSpec, TurnFailure, TurnHand, build_compact_member_roster_with_hints,
     chair_triage_input, classify_chair_triage_reply, compile_turn_context_for_session,
     delegation_input, delegation_ledger, delegation_member_kind, delegation_outcomes,
     delegation_split_input, discussion_input, discussion_reply, fnv1a_bytes, is_pass_reply,
@@ -37,7 +37,8 @@ use crate::bots_runtime::{
     PendingRelaySummary, PersonMessage, QUESTION_CARD, QueuedHumanTurn, RelayGrant, RelayWindow,
     RoutineSnapshot, RuntimeBudgetSnapshot, TurnAdmissionError, TurnCancel, WarmPoolKey,
     WarmSessionFingerprint, binding_mode_summary, clamp_bounds_to_primary_monitor, delegation_hops,
-    discussion_hops, format_channel_history, room_members,
+    discussion_hops, format_channel_history, research_account_conflict, room_members,
+    supports_isolated_research,
 };
 use crate::bots_store::{
     BotChannelInfo, BotDocsPayload, ChannelPage, MEMORY_HEADINGS, QueueLoadWarning,
@@ -289,6 +290,8 @@ pub(crate) struct BotDeltaEvent {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) trigger_seq: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) delegation_reason: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) discussion_phase: Option<DiscussionPhase>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) discussion_completed: Option<usize>,
@@ -325,6 +328,7 @@ impl BotDeltaEvent {
             activity_target: None,
             error_kind: None,
             trigger_seq: None,
+            delegation_reason: None,
             discussion_phase: None,
             discussion_completed: None,
             discussion_total: None,
@@ -357,6 +361,12 @@ pub(crate) struct TurnResult {
     pub(crate) metrics: BotTurnMetrics,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct Assignment<'a> {
+    isolated_research: bool,
+    started: &'a (dyn Fn() + Sync),
+}
+
 /// The same admitted bytes and history are borrowed by each member of an opening.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct TurnSources<'a> {
@@ -366,9 +376,20 @@ pub(crate) struct TurnSources<'a> {
     pub(crate) room_note: Option<&'a str>,
     pub(crate) history: Option<&'a [ChannelMessage]>,
     pub(crate) fresh: bool,
+    pub(crate) assignment: Option<Assignment<'a>>,
 }
 
 impl TurnSources<'_> {
+    fn permits_isolated_research(&self) -> bool {
+        self.attachments.is_none() && self.images.is_empty() && self.workspace_only.is_empty()
+    }
+
+    fn submitted(&self) {
+        if let Some(assignment) = self.assignment {
+            (assignment.started)();
+        }
+    }
+
     pub(crate) fn allowed_in(&self, workspace: &Path) -> bool {
         self.workspace_only.is_empty()
             || workspace.canonicalize().is_ok_and(|root| {
@@ -1990,6 +2011,7 @@ fn run_autogen(
         job: Some(&job),
         fresh_ms: None,
         requested: true,
+        control: None,
     };
     let once = match run_budgeted(
         &launch,
@@ -2001,7 +2023,9 @@ fn run_autogen(
         AUTOGEN_WALL_TIMEOUT,
     ) {
         Budgeted::Refused(refusal) => return Err(budget_token(&refusal).to_string()),
-        Budgeted::Ran(Err(OnceFailure::Spawn(_))) => return Err(why::CLI_REFUSED.to_string()),
+        Budgeted::Ran(Err(OnceFailure::Spawn(_) | OnceFailure::Cancelled)) => {
+            return Err(why::CLI_REFUSED.to_string());
+        }
         Budgeted::Ran(Err(OnceFailure::TimedOut)) => return Err(why::TIMED_OUT.to_string()),
         Budgeted::Ran(Ok(once)) => once,
     };
@@ -3111,6 +3135,7 @@ impl TurnError {
             TurnFailure::AttachmentAccess => BotTurnErrorKind::AttachmentAccess,
             TurnFailure::InvalidPlan => BotTurnErrorKind::InvalidPlan,
             TurnFailure::MemberBusy => BotTurnErrorKind::TimedOut,
+            TurnFailure::ResearchUnavailable => BotTurnErrorKind::ExecutionFailed,
             TurnFailure::Run | TurnFailure::Account => {
                 BotTurnErrorKind::classify(detail, *failure == TurnFailure::Account)
             }
@@ -3470,6 +3495,7 @@ fn execute_antigravity_turn(
 
     let mut child = std::process::Command::spawn(&mut command)
         .map_err(|error| TurnError::from(format!("failed starting antigravity CLI: {error}")))?;
+    spec.sources.submitted();
     struct ChildReapGuard(Option<std::process::Child>);
     impl Drop for ChildReapGuard {
         fn drop(&mut self) {
@@ -3883,6 +3909,7 @@ fn run_warm_wire_turn(
     }
     wire_runtime::remember_tuning(&session, model_opt, effort_opt);
     session.send_with_images(&prompt_text, spec.sources.images)?;
+    spec.sources.submitted();
 
     let port = LiveWire {
         app,
@@ -4605,6 +4632,147 @@ fn resolve_prompt_text_for_non_wire(
     Ok(prompt)
 }
 
+const RESEARCH_RULES: &str = "Work only on your assigned public research question. Use public search only, never search for private data from the room or its history. Cite sources you actually checked; distinguish anything you could not verify. Do not modify anything or delegate.";
+
+pub(crate) fn research_argv(
+    binding: &BotRuntimeBinding,
+) -> Result<(OneShotRoad, Vec<String>), String> {
+    let agent = wire_agent_for_provider(binding.provider)?;
+    let road = match binding.provider {
+        BotProvider::Claude => OneShotRoad::ClaudePrint,
+        BotProvider::Codex => OneShotRoad::CodexExec,
+        _ => return Err("unsupported research provider".to_string()),
+    };
+    let mut argv = explain::one_shot_argv(road, RESEARCH_RULES);
+    let stdin = match road {
+        OneShotRoad::ClaudePrint => {
+            let tools = argv
+                .windows(2)
+                .position(|pair| pair == ["--tools", ""])
+                .ok_or("missing headless tool restriction")?;
+            argv.extend(["--safe-mode", "--permission-mode", "dontAsk"].map(str::to_string));
+            if binding.yolo {
+                argv[tools + 1] = "WebSearch".to_string();
+                argv.extend(["--allowedTools", "WebSearch"].map(str::to_string));
+            }
+            None
+        }
+        OneShotRoad::CodexExec => {
+            let stdin = argv.pop();
+            argv.push("--no-subagents".to_string());
+            for setting in [
+                "features.shell_tool=false",
+                "features.unified_exec=false",
+                "features.apps=false",
+                "features.hooks=false",
+                "features.multi_agent=false",
+                "features.multi_agent_v2=false",
+                "approval_policy=\"never\"",
+                if binding.yolo {
+                    "web_search=\"live\""
+                } else {
+                    "web_search=\"disabled\""
+                },
+            ] {
+                argv.extend(["-c".to_string(), setting.to_string()]);
+            }
+            stdin
+        }
+    };
+    let model = binding.model.trim();
+    let effort = binding
+        .effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if model.starts_with('-')
+        || effort.is_some_and(|s| !s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'))
+    {
+        return Err("invalid research tuning".to_string());
+    }
+    argv.extend(zerocode_core::orchestration::tuning_words(
+        agent,
+        (model != "auto").then_some(model),
+        effort,
+    )?);
+    argv.extend(stdin);
+    Ok((road, argv))
+}
+
+/// This route never leases a warm wire, consults live auto-approval or retries on a backup login.
+fn execute_isolated_research(
+    root: &Path,
+    bot: &BotSpec,
+    channel_id: &str,
+    spec: &TurnPromptSpec<'_>,
+    deadline: Option<i64>,
+    cancel: &TurnCancel,
+) -> Result<TurnResult, TurnError> {
+    if !spec.sources.permits_isolated_research() || !supports_isolated_research(bot) {
+        return Err(TurnError::reason(TurnFailure::ResearchUnavailable));
+    }
+    let start = Instant::now();
+    let (road, argv) = research_argv(&bot.binding)?;
+    let provider = wire_agent_for_provider(bot.binding.provider)?;
+    let program = agent_program(provider).ok_or_else(|| TurnError::reason(TurnFailure::Run))?;
+    let prompt = OneShotPrompt {
+        system: RESEARCH_RULES.to_string(),
+        user: resolve_prompt_text_for_non_wire(root, channel_id, &bot.id, spec)?,
+    };
+    let stdin = explain::one_shot_stdin(road, &prompt);
+    let cwd = tempfile::tempdir().map_err(|e| e.to_string())?;
+    refuse_unselected_account(root, bot).map_err(TurnError::account)?;
+    let mut env = bot_launch_env(root, bot, provider).map_err(TurnError::account)?;
+    if road == OneShotRoad::ClaudePrint {
+        let (name, value) = zerocode_core::type_value::CLAUDE_HEADLESS_ENV;
+        env.push((name.to_string(), value.to_string()));
+    }
+    let job = zerocode_core::launch_budget::job_key(channel_id, &bot.id, "room-research", &stdin);
+    let started = || spec.sources.submitted();
+    let launch = Launch {
+        provider,
+        job: Some(&job),
+        fresh_ms: None,
+        requested: false,
+        control: Some(crate::scm_runtime::OnceControl {
+            cancel: cancel.flag(),
+            started: &started,
+        }),
+    };
+    let wall = crate::bots_zo_endpoint::turn_timeout(deadline, epoch_ms_now());
+    let once = match run_budgeted(
+        &launch,
+        &program,
+        Some(cwd.path()),
+        &argv,
+        &env,
+        &stdin,
+        wall,
+    ) {
+        Budgeted::Ran(Ok(once)) => once,
+        Budgeted::Ran(Err(OnceFailure::Cancelled)) => return Err(TurnError::cancelled()),
+        Budgeted::Ran(Err(OnceFailure::Spawn(detail))) => return Err(detail.into()),
+        Budgeted::Ran(Err(OnceFailure::TimedOut)) => {
+            return Err(TurnError::reason(TurnFailure::Run));
+        }
+        Budgeted::Refused(reason) => {
+            return Err(crate::launch_budget_door::refusal_said(&reason).into());
+        }
+    };
+    let text = explain::read_one_shot(road, &once.stdout, &once.stderr_tail, once.success)?;
+    if text.trim().is_empty() {
+        return Err(TurnError::reason(TurnFailure::Run));
+    }
+    Ok(TurnResult {
+        text,
+        metrics: BotTurnMetrics {
+            model: bot.binding.model.clone(),
+            duration_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
+            ..BotTurnMetrics::default()
+        },
+    })
+}
+
 fn execute_bot_turn_for_spec(
     app: &AppHandle,
     state: &AppState,
@@ -4639,15 +4807,22 @@ fn execute_bot_turn_for_spec(
         },
         true,
     );
-    let turn = if bot.binding.provider.uses_custom_endpoint() {
-        let prompt_text =
-            resolve_prompt_text_for_non_wire(state.config_root(), channel_id, &bot.id, spec)?;
+    let turn = if spec.sources.assignment.is_some_and(|a| a.isolated_research) {
+        execute_isolated_research(
+            state.config_root(),
+            bot,
+            channel_id,
+            spec,
+            relay_deadline_ms,
+            &cancel,
+        )
+    } else if bot.binding.provider.uses_custom_endpoint() {
         execute_endpoint_turn(
             app,
             state,
             bot,
             channel_id,
-            &prompt_text,
+            spec,
             relay_deadline_ms,
             &cancel,
         )
@@ -4874,11 +5049,13 @@ fn execute_endpoint_turn(
     state: &AppState,
     bot: &BotSpec,
     channel_id: &str,
-    prompt_text: &str,
+    spec: &TurnPromptSpec<'_>,
     relay_deadline_ms: Option<i64>,
     cancel: &TurnCancel,
 ) -> Result<TurnResult, TurnError> {
     let started_at = Instant::now();
+    let prompt_text =
+        resolve_prompt_text_for_non_wire(state.config_root(), channel_id, &bot.id, spec)?;
     let endpoint = bot
         .custom_endpoint
         .as_ref()
@@ -4909,11 +5086,12 @@ fn execute_endpoint_turn(
             parent: &crate::bots_zo_endpoint::bot_zo_parent(),
             endpoint,
             api_key: api_key.as_deref(),
-            prompt: prompt_text,
+            prompt: &prompt_text,
             timeout: crate::bots_zo_endpoint::turn_timeout(relay_deadline_ms, epoch_ms_now()),
             cancel: Some(cancel.flag()),
         },
         Some(&mut on_live),
+        Some(&|| spec.sources.submitted()),
     )
     .map_err(TurnError::endpoint)?;
     let duration_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -5621,6 +5799,7 @@ pub(crate) fn compact_member_roster(
     config_root: &Path,
     registry: &BotRegistry,
     member_ids: &[String],
+    public_input: bool,
 ) -> String {
     let docs: Vec<(&BotSpec, String, String)> = member_ids
         .iter()
@@ -5642,7 +5821,40 @@ pub(crate) fn compact_member_roster(
             memory_md,
         })
         .collect();
-    build_compact_member_roster(&members)
+    // The chair sees capabilities, not the login or the provider. Admission rechecks both.
+    let searchers: Vec<&BotSpec> = docs
+        .iter()
+        .map(|(bot, _, _)| *bot)
+        .filter(|bot| {
+            public_input
+                && bot.binding.yolo
+                && supports_isolated_research(bot)
+                && refuse_unselected_account(config_root, bot).is_ok()
+        })
+        .collect();
+    let hints: Vec<_> = docs
+        .iter()
+        .map(|(bot, _, _)| {
+            if !searchers.iter().any(|candidate| candidate.id == bot.id) {
+                return "[no-web] ";
+            }
+            if !bot.binding.backup_account_ids.is_empty()
+                || !searchers.iter().any(|other| {
+                    other.binding.provider != bot.binding.provider
+                        && other.binding.backup_account_ids.is_empty()
+                        && !research_account_conflict(bot, other)
+                })
+            {
+                return "[web:solo] ";
+            }
+            match bot.binding.provider {
+                BotProvider::Claude => "[web:A] ",
+                BotProvider::Codex => "[web:B] ",
+                _ => "[no-web] ",
+            }
+        })
+        .collect();
+    build_compact_member_roster_with_hints(&members, &hints)
 }
 
 struct HumanMessageTurn<'a> {
@@ -6400,6 +6612,7 @@ fn run_human_message_turn(
         .as_mut()
         .map(|run| std::mem::take(&mut run.memory));
     let sources = TurnSources {
+        assignment: None,
         room_note: note.as_deref(),
         workspace_only,
         attachments: attachments_block,
@@ -6488,7 +6701,12 @@ fn run_human_message_turn(
         primary.ok_or_else(|| TurnError::from("room_recipients_changed".to_string()))?;
     let input_text = if let Some(ref run) = discussion {
         let candidates = run.assignment_roster();
-        let roster = compact_member_roster(state.config_root(), registry, candidates);
+        let roster = compact_member_roster(
+            state.config_root(),
+            registry,
+            candidates,
+            sources.permits_isolated_research(),
+        );
         if run.mode == RoomMode::Delegate {
             delegation_split_input(
                 run.topic.as_deref(),
@@ -6720,7 +6938,9 @@ fn run_human_message_turn(
     };
     schedule_human_queue_drain(app, state, &bot.id);
     let response = if let Some(mut window) = window {
-        window.independent_research = independent_research;
+        if independent_research {
+            window.mark_research(sources.permits_isolated_research());
+        }
         run_relay_hops(app, state, channel_id, window, sources.follow_up())
     } else {
         finish_relay_and_wake_queue(app, state, channel_id, relay.generation);
@@ -6816,13 +7036,14 @@ fn unrun_share_line(
     channel_id: &str,
     peer_bot_id: &str,
     reply_to_seq: u64,
+    reason: TurnFailure,
 ) -> Option<ChannelMessage> {
     let message = append_peer_reply(
         state.config_root(),
         channel_id,
         peer_bot_id,
         ChannelMessageKind::TurnFailed,
-        TurnFailure::Run.word().to_string(),
+        reason.word().to_string(),
         Some(reply_to_seq),
     )
     .ok()?;
@@ -6850,7 +7071,7 @@ fn run_relay_hops(
     sources: TurnSources<'_>,
 ) -> BotsRelayContinueResponse {
     let generation = window.generation;
-    let independent_research = window.independent_research;
+    let independent_research = window.independent_research();
     let append = Mutex::new(());
     // An earlier answer may have taken minutes. Read the current bot and account each time.
     let load = || load_registry(state.config_root());
@@ -6861,7 +7082,19 @@ fn run_relay_hops(
                 {
                     return None;
                 }
-                return unrun_share_line(app, state, channel_id, &peer_bot.id, hop.reply_to_seq);
+                let reason = if grant.isolated_research {
+                    TurnFailure::ResearchUnavailable
+                } else {
+                    TurnFailure::MemberBusy
+                };
+                return unrun_share_line(
+                    app,
+                    state,
+                    channel_id,
+                    &peer_bot.id,
+                    hop.reply_to_seq,
+                    reason,
+                );
             }
             let began_ms = epoch_ms_now();
             let mut finish_guard = TurnFinishGuard {
@@ -6886,10 +7119,38 @@ fn run_relay_hops(
             let turn = {
                 let is_discussion = hop.role.is_some();
                 let exclude_seq = hop.role.map(|_| hop.reply_to_seq);
+                // A wire can be retried after rate limiting. It is still one assignment.
+                let announced = std::sync::Once::new();
+                let started = || {
+                    announced.call_once(|| {
+                        if state.bots().research_is_current(channel_id, generation) {
+                            emit_bots_delta(
+                                app,
+                                state,
+                                BotDeltaEvent {
+                                    channel_id: Some(channel_id.to_string()),
+                                    bot_id: Some(peer_bot.id.clone()),
+                                    trigger_seq: Some(hop.reply_to_seq),
+                                    started_at_ms: Some(epoch_ms_now()),
+                                    ..BotDeltaEvent::new("delegation_started")
+                                },
+                                true,
+                            );
+                        }
+                    })
+                };
+                let assignment = matches!(hop.role, Some(DiscussionRole::Assigned { .. }))
+                    .then_some(Assignment {
+                        isolated_research: grant.isolated_research,
+                        started: &started,
+                    });
                 let prompt_input = TurnPromptSpec {
                     bots: &saved.bots,
                     input_text: &input,
-                    sources,
+                    sources: TurnSources {
+                        assignment,
+                        ..sources
+                    },
                     force_reanchor: false,
                     exclude_seq,
                     is_discussion,
@@ -6998,13 +7259,27 @@ fn run_relay_hops(
             }
             Some(message)
         };
-    state.bots().run_research_batches(
+    if let Some((plan_seq, reason)) = state.bots().run_research_batches(
         &mut window,
+        crate::launch_budget_door::has_room_for_pair,
         epoch_ms_now,
         load,
         |bot| refuse_unselected_account(state.config_root(), bot).is_ok(),
         &run_hop,
-    );
+    ) && state.bots().research_is_current(channel_id, generation)
+    {
+        emit_bots_delta(
+            app,
+            state,
+            BotDeltaEvent {
+                channel_id: Some(channel_id.to_string()),
+                trigger_seq: Some(plan_seq),
+                delegation_reason: Some(reason),
+                ..BotDeltaEvent::new("delegation_ordered")
+            },
+            true,
+        );
+    }
     let response = state
         .bots()
         .run_relay_window(window, epoch_ms_now, load, run_hop);
@@ -7020,7 +7295,14 @@ fn run_relay_hops(
         );
     }
     for (skipped_bot_id, reply_to_seq) in &response.skipped_mentions {
-        unrun_share_line(app, state, channel_id, skipped_bot_id, *reply_to_seq);
+        unrun_share_line(
+            app,
+            state,
+            channel_id,
+            skipped_bot_id,
+            *reply_to_seq,
+            TurnFailure::MemberBusy,
+        );
     }
     if !response.discarded_relay_peers.is_empty() {
         emit_relay_delta(

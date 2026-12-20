@@ -31,6 +31,11 @@
  *    the chair's four-cell result card, a reply with no labels kept whole, one Stop for the whole of it (also between two turns),
  *    what a send costs said as N + 2, a tag still running one bot alone, and the room settings' line on what the chair is told
  *    of its members' soul and memory, the keyboard kept where it stood - each in the five languages where it speaks
+ * 16. A split's real starts: under the chair's card and outside its bubble, a line for each member whose turn the runtime
+ *    says began (its face, its name, the share the plan gave it, the time) and why some shares wait for others - drawn
+ *    from the confirmed plan alone, told once, never for a share left out, another plan or another room, forgotten by
+ *    a rewind or a clear, kept through the result, with no line, count, call, bubble or card of the room moved by them,
+ *    wrapped at 320px, in the five languages
  *
  *   node ui/tests/bots.mjs
  *   BOTS_SHOTS_ONLY=<name> node ui/tests/bots.mjs   (only the pictures of the delegation scene: <name>-{dark,light}-ko.png, and the room's
@@ -4182,7 +4187,8 @@ async function checkDiscussion(page, baseUrl) {
 
 /* The delegation scene as pictures, dark and light, in Korean (1.1.203): a room of five bots, the chair's finished split
  * closed by its four-cell result card, and a second split under way — one member done, one at work, one waiting on the
- * person, one left out — with what a send costs under it; then the room's settings, open, with the line on what the chair
+ * person, one left out, and under its card why some shares wait and the three members' own start lines — with what a
+ * send costs under it; then the room's settings, open, with the line on what the chair
  * is told of its members. `BOTS_SHOTS_ONLY=<name>` takes only these, as <name>-{dark,light}-ko.png and
  * <name>-settings-{dark,light}-ko.png, so one build's window can be set beside another's: a window from before the
  * delegation draws the same fixtures as plain bubbles, with no card and no badge. */
@@ -4193,6 +4199,14 @@ async function shootDelegation(page, baseUrl, name) {
     const frames = () => page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
     // The designer is at work on its share, as the runtime tells the page: the bot's mood, with nothing said yet.
     await page.evaluate(() => window.__TEST_STATE__.deltaListener({ kind: "bot_mood", bot_id: "bot-reviewer", channel_id: "ch-main", mood: "working" }));
+    // And what the runtime said as it ran this split: the shares take turns, and three of them really began.
+    await page.evaluate((at) => {
+      const tell = (delta) => window.__TEST_STATE__.deltaListener({ channel_id: "ch-main", trigger_seq: 7, ...delta });
+      tell({ kind: "delegation_ordered", delegation_reason: "capacity" });
+      tell({ kind: "delegation_started", bot_id: "bot-writer", started_at_ms: at + 325_000 });
+      tell({ kind: "delegation_started", bot_id: "bot-reviewer", started_at_ms: at + 380_000 });
+      tell({ kind: "delegation_started", bot_id: "studio", started_at_ms: at + 395_000 });
+    }, Date.UTC(2026, 2, 3, 12, 10, 0));
     await frames();
     const wear = async (theme) => {
       await page.evaluate((theme) => {
@@ -4263,6 +4277,53 @@ async function checkDelegation(page, baseUrl) {
     };
   }, seq);
   const words = (rows) => rows.map((row) => `${row.who}:${row.word}`).join("|");
+  /* What stands under a plan's card, outside its bubble: why some shares wait, and a line for each member whose turn
+   * really began. */
+  const starts = (seq) => page.evaluate((seq) => {
+    const row = document.querySelector(`#transcript-items .bots-msg[data-seq="${seq}"]`);
+    const box = row?.querySelector(".bots-delegation-starts");
+    if (!box) return null;
+    return {
+      order: box.querySelector(".bots-delegation-order")?.textContent ?? null,
+      label: box.querySelector("ul")?.getAttribute("aria-label") ?? null,
+      lines: [...box.querySelectorAll(".bots-delegation-start")].map((line) => ({
+        who: line.querySelector("strong").textContent,
+        said: line.querySelector("p").textContent,
+        time: line.querySelector("time")?.textContent ?? null,
+        faces: line.querySelectorAll(".bot-avatar svg").length,
+      })),
+      outside: !box.closest(".bots-bubble") && box.getBoundingClientRect().top >= row.querySelector(".bots-bubble").getBoundingClientRect().bottom,
+      images: row.querySelectorAll("img").length,
+    };
+  }, seq);
+  const started = (bot_id, more = {}) => ({ kind: "delegation_started", channel_id: "ch-main", bot_id, trigger_seq: 7, ...more });
+  const ordered = (delegation_reason, more = {}) => ({ kind: "delegation_ordered", channel_id: "ch-main", trigger_seq: 7, delegation_reason, ...more });
+  const ORDER_WORDS = {
+    dependent: ["bots.delegationOrderedDependent", "서로 이어질 수 있는 작업은 차례로 진행합니다"],
+    isolation: ["bots.delegationOrderedIsolation", "이 작업들은 함께 실행할 수 없습니다. 읽기 전용으로 가능한 작업만 차례로 진행합니다"],
+    capacity: ["bots.delegationOrderedCapacity", "실행 자리나 봇이 비어 있지 않아 함께 실행할 수 없는 작업은 차례로 진행합니다"],
+    account: ["bots.delegationOrderedAccount", "계정 설정상 함께 실행할 수 없는 작업은 차례로 진행합니다"],
+    "": ["bots.delegationOrdered", "함께 실행할 수 없는 작업은 차례로 진행합니다"],
+  };
+  /* The page's own clock words for a time, in the language it speaks now. */
+  const clock = (ms) => page.evaluate((ms) => new Intl.DateTimeFormat(document.documentElement.lang, { hour: "numeric", minute: "2-digit" }).format(ms), ms);
+  /* Everything a start or its reason must leave alone: the room's lines, the commands sent, what a turn is told as, the
+   * bubble of a turn being written, the card's own words and count, each bot's mood, the rooms and their unread marks,
+   * the person's cards, Stop and Send. */
+  const untouched = () => page.evaluate(() => JSON.stringify({
+    messages: window.__BOTS_DEBUG__.getMessageCount(),
+    calls: window.__TEST_STATE__.counts,
+    told: document.getElementById("live-stream-status").textContent,
+    live: !document.getElementById("live-stream-banner").hidden,
+    card: document.querySelector('#transcript-items .bots-msg[data-seq="7"] .bots-delegation-card')?.textContent ?? null,
+    done: document.querySelector('#transcript-items .bots-msg[data-seq="7"] .bots-delegation-bar')?.getAttribute("aria-valuenow") ?? null,
+    moods: [...document.querySelectorAll("#bots-list [data-mood]")].map((face) => face.dataset.mood),
+    rooms: document.getElementById("channels-count").textContent,
+    unread: document.querySelectorAll(".bots-unread").length,
+    cards: [...document.getElementById("approvals-strip").children].map((node) => node.textContent),
+    stop: document.getElementById("btn-stop-turn").hidden ? null : document.getElementById("btn-stop-turn").textContent,
+    send: document.getElementById("btn-send").disabled,
+  }));
   /* A result card as the page draws it, and the colours it and its neighbour wear. */
   const result = (seq) => page.evaluate((seq) => {
     const bubble = document.querySelector(`#transcript-items .bots-msg[data-seq="${seq}"] .bots-result`);
@@ -4671,9 +4732,248 @@ async function checkDelegation(page, baseUrl) {
     expect(await note.isVisible(), "delegation: and comes back with a second");
   }, scene);
 
+  await stageB2Case(page, baseUrl, "delegation: a refused lookup leaves a reason, not a start or an answer", async () => {
+    await page.locator('#transcript-items .bots-msg[data-seq="5"]').waitFor();
+    await tell({ kind: "human_message", channel_id: "ch-main", message: person(6, "자료를 나눠서 확인해 주세요.") });
+    await tell({ kind: "turn_completed", bot_id: "bot-research", channel_id: "ch-main", mood: "responded", message: planMessage() });
+    await tell({ kind: "peer_turn_failed", bot_id: "bot-writer", channel_id: "ch-main", trigger_seq: 7,
+      message: bot(8, "bot-writer", "turn_failed", "research_unavailable", 7) });
+    const shown = await card(7);
+    const reason = await page.locator('#transcript-items .bots-msg[data-seq="8"]').innerText();
+    expect(shown?.now === "0" && shown.rows[0].state === "failed" && await starts(7) === null,
+      "a blocked investigation never starts or counts as a reply");
+    expect(reason.includes("읽기 전용 조사") && !reason.includes("research_unavailable"), `blocked: ${reason}`);
+  }, past);
+
+  await stageB2Case(page, baseUrl, "delegation: a plan and two starts in one frame count only actual replies", async () => {
+    await page.locator('#transcript-items .bots-msg[data-seq="5"]').waitFor();
+    const plan = planMessage();
+    plan.delegation_plan.shares[2].skipped = true;
+    const batch = async (events) => {
+      await page.evaluate((events) => events.forEach((ev) => window.__TEST_STATE__.deltaListener(ev)), events);
+      await frames();
+    };
+    const inRoom = (kind, bot_id, mood, message) => ({ kind, bot_id, mood, message, channel_id: "ch-main" });
+    await batch([
+      inRoom("human_message", "person", null, person(6, "두 가지를 함께 확인해 주세요.")),
+      inRoom("turn_completed", "bot-research", "responded", plan),
+      inRoom("turn_streaming", "bot-writer", "working"), started("bot-writer"),
+      inRoom("turn_streaming", "bot-reviewer", "working"), started("bot-reviewer"),
+    ]);
+    const live = await card(7);
+    expect(live?.now === "0" && live.max === "2" && live.rows.filter((share) => share.state === "working").length === 2,
+      `starts: both are working, neither has answered: ${JSON.stringify(live)}`);
+    expect((await starts(7))?.lines.length === 2, "starts: a plan received in the same frame already owns both notices");
+    const reply = (seq, id, text) => inRoom("peer_reply", id, "responded", bot(seq, id, "bot", text, 7));
+    await batch([reply(8, "bot-reviewer", "비교했습니다."), reply(9, "bot-writer", "확인했습니다.")]);
+    expect((await card(7)).now === "2", "starts: only the two answers advance the count");
+    const report = inRoom("peer_reply", "bot-research", "responded", bot(10, "bot-research", "delegation_result", "RESULT: 확인 완료\nWHO: 두 명\nREMAINING: 없음\nNEXT: 없음", 7));
+    await batch([report, report]);
+    expect((await card(7)).phase === "closed" && (await starts(7)).lines.length === 2
+      && await page.locator('#transcript-items .bots-msg[data-seq="10"] .bots-result').count() === 1,
+      "starts: the chair closes once and the two notices remain distinct from replies");
+  }, past);
+
+  await stageB2Case(page, baseUrl, "delegation: a member says what it took on when its turn really begins, and why some shares wait", async () => {
+    await page.locator('#transcript-items .bots-msg[data-seq="5"]').waitFor();
+    await page.evaluate(() => { window.__TEST_STATE__.sendStreamOnly = true; });
+    const asked = "베타 공개 준비도 나눠서 진행해 주세요.";
+    await composer.fill(asked);
+    await page.locator("#btn-send").click();
+    await page.waitForFunction(() => window.__TEST_STATE__.counts.bots_send_message === 1);
+    const plan = planMessage();
+    // Words a chair could write: none of them becomes markup, or a slot of the sentence.
+    plan.delegation_plan.shares[0].text = "<img src=x onerror=alert(1)> {{task}} 안내 글을 쓴다";
+    await tell({ kind: "peer_reply", channel_id: "ch-main", bot_id: "person", message: person(6, asked) });
+    await tell({ kind: "turn_completed", bot_id: "bot-research", channel_id: "ch-main", mood: "responded", message: plan });
+    const states = async () => (await card(7))?.rows.map((row) => row.state).join();
+    expect(await starts(7) === null && await states() === "waiting,waiting,waiting,skipped", `starts: a plan nobody has begun has no line under it: ${await states()}`);
+    const before = await untouched();
+    const at = Date.UTC(2026, 2, 3, 12, 16, 0);
+
+    await tell(ordered("a-reason-this-window-does-not-know"));
+    let shown = await starts(7);
+    expect(shown?.order === ORDER_WORDS[""][1] && shown.lines.length === 0 && shown.label === null && shown.outside,
+      `starts: an unknown reason alone shows the general notice before anyone begins: ${JSON.stringify(shown)}`);
+    await tell(ordered("capacity"));
+    shown = await starts(7);
+    expect(shown.order === ORDER_WORDS.capacity[1] && shown.lines.length === 0 && shown.outside,
+      `starts: a known reason replaces the general notice: ${JSON.stringify(shown)}`);
+    await tell(started("bot-writer", { started_at_ms: at }));
+    shown = await starts(7);
+    const first = `문서봇 저는 이 일을 맡겠습니다: <img src=x onerror=alert(1)> {{task}} 안내 글을 쓴다 ${await clock(at)}`;
+    expect(shown.lines.length === 1 && shown.lines[0].who === "문서봇" && shown.lines[0].said === first && shown.lines[0].time === await clock(at) && shown.lines[0].faces === 1,
+      `starts: the member's own line — its face, its name, the share the plan gave it and when it began: ${JSON.stringify(shown.lines)}`);
+    expect(shown.label === "착수 알림" && shown.outside && shown.images === 0, `starts: the lines are a named list under the card, and a share's words stay text: ${JSON.stringify(shown)}`);
+    expect(await untouched() === before, `starts: a start and its reason add no line to the room, send no command, tell no turn and move no count:\n${await untouched()}\n${before}`);
+
+    const kept = JSON.stringify(shown);
+    for (const stray of [
+      started("bot-qa"), // the share the chair left out
+      started("bot-research"), // the chair, which the plan gave no share
+      started("nobody"),
+      started(null),
+      started("bot-reviewer", { trigger_seq: 2 }), // a split the chair closed
+      ordered("account", { trigger_seq: 2 }),
+      started("bot-reviewer", { trigger_seq: 6 }), // the person's own message
+      started("bot-reviewer", { trigger_seq: 99 }), // no line of this room
+      started("bot-reviewer", { trigger_seq: "7" }),
+      started("bot-reviewer", { channel_id: "ch-design" }), // another room's seventh line
+      started("bot-reviewer", { channel_id: "ch-nowhere" }),
+      started("bot-writer", { started_at_ms: at + 3_600_000 }), // told again: the first stands
+      started("BOT-WRITER", { started_at_ms: at + 7_200_000 }),
+      ordered("capacity"),
+    ]) await tell(stray);
+    expect(JSON.stringify(await starts(7)) === kept && await starts(2) === null,
+      `starts: a share left out, a bot the plan does not name, another plan, another room and a second telling draw nothing: ${JSON.stringify(await starts(7))} / ${JSON.stringify(await starts(2))}`);
+    expect(await untouched() === before, `starts: and none of them adds a room, an unread mark or a call: ${await untouched()}`);
+
+    // Two members whose turns begin in one frame, the plan's third before its second.
+    await page.evaluate((deltas) => deltas.forEach((delta) => window.__TEST_STATE__.deltaListener(delta)),
+      [started("studio", { started_at_ms: at + 60_000 }), started("bot-reviewer", { started_at_ms: at + 120_000 })]);
+    await frames();
+    shown = await starts(7);
+    expect(shown.lines.map((line) => line.who).join("|") === "문서봇|Studio Bot|디자이너" && shown.lines[0].said === first,
+      `starts: members that begin together each get a line, in the order their turns began: ${JSON.stringify(shown.lines)}`);
+    expect(shown.lines[1].said === `Studio Bot 저는 이 일을 맡겠습니다: 시안을 비교한다 ${await clock(at + 60_000)}`
+      && shown.lines[2].said === `디자이너 저는 이 일을 맡겠습니다: 시안을 고친다 ${await clock(at + 120_000)}`, `starts: each says its own share: ${JSON.stringify(shown.lines)}`);
+    expect(await untouched() === before, `starts: three starts on, every share still waits and the count has not moved: ${await untouched()}`);
+
+    for (const reason of ["account", "isolation", "dependent", "capacity"]) {
+      await tell(ordered(reason));
+      expect((await starts(7)).order === ORDER_WORDS[reason][1], `starts: the ${reason} reason in the person's words: ${(await starts(7)).order}`);
+    }
+    for (const unknown of ["<img src=x onerror=alert(1)>", undefined]) {
+      await tell(ordered(unknown));
+      shown = await starts(7);
+      expect(shown.order === ORDER_WORDS[""][1] && shown.images === 0 && shown.lines.length === 3,
+        `starts: a reason the window does not know still says the shares take turns, in the window's words alone: ${JSON.stringify(shown)}`);
+    }
+    expect(await untouched() === before, "starts: a reason moves nothing either");
+
+    await page.evaluate(() => window.__TEST_STATE__.pendingSend.resolve());
+    await page.waitForFunction(() => !document.getElementById("btn-send").disabled);
+    await frames();
+    expect((await card(7)).phase === "stopped" && (await starts(7))?.lines.length === 3, `starts: the lines stay when the send ends with shares unanswered: ${JSON.stringify(await starts(7))}`);
+  }, past);
+
+  await stageB2Case(page, baseUrl, "delegation: the start lines leave a turn's bubble and the person's cards alone, and stay through the result", async () => {
+    await page.locator('#transcript-items .bots-msg[data-seq="8"]').waitFor();
+    const request = page.locator('[data-approval-id="appr-delegation"]');
+    await request.waitFor();
+    const before = await untouched();
+    await tell(started("bot-reviewer"));
+    const alone = await starts(7);
+    expect(alone?.lines.length === 1 && alone.lines[0].said === "디자이너 저는 이 일을 맡겠습니다: 첫 화면 시안을 고친다" && alone.lines[0].time === null && alone.order === null,
+      `starts: a start told with no time is a line with no clock, and with no reason told none is said: ${JSON.stringify(alone)}`);
+    expect(await untouched() === before && (await request.innerText()).includes("시안 두 가지를 비교한다"),
+      `starts: the card that waits for the person, and the share it names, are as they were: ${await untouched()}`);
+
+    const told = () => page.locator("#live-stream-status").textContent();
+    await tell({ kind: "turn_streaming", bot_id: "bot-reviewer", channel_id: "ch-main", mood: "working", live_text: "" });
+    await tell({ kind: "turn_streaming", bot_id: "bot-reviewer", channel_id: "ch-main", mood: "working", live_text: "시안을 고치는 중이에요" });
+    expect((await card(7)).rows.map((row) => row.state).join() === "done,working,waiting_person,skipped" && await told() === "디자이너 쓰는 중…"
+      && (await page.locator("#live-stream-text").textContent()).includes("시안을 고치는 중이에요"), `starts: the member's turn streams as any turn does: ${await told()}`);
+
+    // A start told while the person reads another room is kept for the room it names.
+    await page.locator('[data-channel-id="ch-design"]').click();
+    await page.locator('#transcript-items .bots-msg[data-seq="901"]').waitFor();
+    const unread = await page.locator(".bots-unread").count();
+    await tell(started("studio"));
+    expect(await page.locator(".bots-delegation-starts").count() === 0 && await page.locator(".bots-unread").count() === unread, "starts: another room draws none of them and counts nothing unread");
+    await page.locator('[data-channel-id="ch-main"]').click();
+    await page.locator('#transcript-items .bots-msg[data-seq="7"] .bots-delegation-card').waitFor();
+    expect((await starts(7))?.lines.map((line) => line.who).join("|") === "디자이너|Studio Bot", `starts: back in the room, both lines stand under its plan: ${JSON.stringify(await starts(7))}`);
+
+    await tell({ kind: "peer_reply", bot_id: "bot-research", channel_id: "ch-main", mood: "responded", message: bot(9, "bot-research", "delegation_result", "RESULT: 반만 끝났어요.\nWHO: 문서봇만 끝냈어요.\nREMAINING: 없음\nNEXT: 없음", 7) });
+    const closed = await starts(7);
+    expect((await card(7)).phase === "closed" && closed?.lines.length === 2, `starts: the lines stay under the plan after the chair's result closes it: ${JSON.stringify(closed)}`);
+    // A split that is closed began nothing more: a late start and a late reason are not drawn.
+    await tell(started("bot-writer"));
+    await tell(ordered("account"));
+    expect(JSON.stringify(await starts(7)) === JSON.stringify(closed), `starts: a closed split takes no late start and no late reason: ${JSON.stringify(await starts(7))}`);
+  }, scene);
+
+  await stageB2Case(page, baseUrl, "delegation: a rewound or cleared room forgets its start lines", async () => {
+    await page.locator('#transcript-items .bots-msg[data-seq="8"]').waitFor();
+    await tell(ordered("dependent"));
+    await tell(started("bot-reviewer"));
+    expect((await starts(7))?.lines.length === 1 && (await starts(7)).order === ORDER_WORDS.dependent[1], `starts: a line and a reason to forget: ${JSON.stringify(await starts(7))}`);
+    const read = await page.evaluate(() => window.__TEST_STATE__.counts.bots_channel_page || 0);
+    await tell({ kind: "channel_rewound", channel_id: "ch-main" });
+    await page.waitForFunction((read) => (window.__TEST_STATE__.counts.bots_channel_page || 0) > read, read);
+    await page.locator('#transcript-items .bots-msg[data-seq="7"] .bots-delegation-card').waitFor();
+    expect(await starts(7) === null, `starts: the room was rewound, so the plan its store still holds is drawn without them: ${JSON.stringify(await starts(7))}`);
+    await tell(started("studio"));
+    expect((await starts(7))?.lines.map((line) => line.who).join() === "Studio Bot" && (await starts(7)).order === null, `starts: a turn that begins after the rewind is told as any other: ${JSON.stringify(await starts(7))}`);
+    await tell({ kind: "channel_cleared", channel_id: "ch-main" });
+    await page.waitForFunction(() => window.__BOTS_DEBUG__.getMessageCount() === 0);
+    // The numbers come round again in a cleared room: a new plan numbered 7 inherits nothing.
+    await tell({ kind: "peer_reply", bot_id: "bot-research", channel_id: "ch-main", mood: "responded", message: planMessage() });
+    await page.locator('#transcript-items .bots-msg[data-seq="7"] .bots-delegation-card').waitFor();
+    expect(await starts(7) === null, `starts: a cleared room forgets them too: ${JSON.stringify(await starts(7))}`);
+  }, scene);
+
+  await stageB2Case(page, baseUrl, "delegation: the start lines begin where the card does and wrap in a narrow room", async () => {
+    await page.locator('#transcript-items .bots-msg[data-seq="5"]').waitFor();
+    const plan = planMessage();
+    // Shares with no place to break: one long Korean word, and an address.
+    plan.delegation_plan.shares[1].text = "첫화면시안을고친다".repeat(8);
+    plan.delegation_plan.shares[2].text = `https://example.com/${"a".repeat(90)}`;
+    await tell({ kind: "peer_reply", channel_id: "ch-main", bot_id: "person", message: person(6, "베타 공개 준비도 나눠서 진행해 주세요.") });
+    await tell({ kind: "peer_reply", bot_id: "bot-research", channel_id: "ch-main", mood: "responded", message: plan });
+    const at = Date.UTC(2026, 2, 3, 12, 16, 0);
+    for (const delta of [ordered("isolation"), started("bot-writer", { started_at_ms: at }), started("bot-reviewer", { started_at_ms: at }), started("studio", { started_at_ms: at })]) await tell(delta);
+    const box = page.locator('#transcript-items .bots-msg[data-seq="7"] .bots-delegation-starts');
+    await box.waitFor();
+    const measure = () => page.evaluate(() => {
+      const row = document.querySelector('#transcript-items .bots-msg[data-seq="7"]');
+      const box = row.querySelector(".bots-delegation-starts");
+      const textStart = (node) => {
+        const range = document.createRange();
+        range.selectNodeContents(node);
+        return range.getClientRects()[0].left;
+      };
+      return {
+        overflow: [...document.querySelectorAll(".bots-stage, .bots-delegation-starts, .bots-delegation-order, .bots-delegation-start, .bots-delegation-start p")]
+          .filter((node) => node.scrollWidth > node.clientWidth + 1).map((node) => node.className || node.tagName),
+        end: document.querySelector(".bots-transcript-viewport").getBoundingClientRect().right,
+        card: row.querySelector(".bots-bubble").getBoundingClientRect().left,
+        order: textStart(box.querySelector(".bots-delegation-order")),
+        lines: [...box.querySelectorAll(".bots-delegation-start")].map((line) => {
+          const face = line.querySelector(".bot-avatar").getBoundingClientRect();
+          const said = line.querySelector("p").getBoundingClientRect();
+          return { face: face.width, faceEnd: face.right, name: textStart(line.querySelector("strong")), end: said.right, height: said.height };
+        }),
+      };
+    });
+    try {
+      for (const [width, height, theme] of [[1440, 900, "dark"], [320, 580, "light"], [740, 320, "dark"], [320, 320, "dark"]]) {
+        await page.setViewportSize({ width, height });
+        await page.evaluate((theme) => {
+          window.__TEST_STATE__.settings.theme = theme;
+          window.__TEST_STATE__.settingsListener({ payload: { keys: ["theme"] } });
+        }, theme);
+        await page.locator(`html[data-theme="${theme}"]`).waitFor();
+        await box.scrollIntoViewIfNeeded();
+        await frames();
+        const fit = await measure();
+        expect(!fit.overflow.length && fit.lines.length === 3 && fit.lines.every((line) => line.end <= fit.end + 0.5), `${width}x${height}: the start lines and their reason stay inside the room: ${JSON.stringify(fit)}`);
+        expect(Math.abs(fit.order - fit.card) <= 1 && fit.lines.every((line) => Math.abs(line.name - fit.card) <= 1 && line.face === 24 && line.faceEnd <= line.name),
+          `${width}x${height}: the words begin where the card does, each beside its bot's small face: ${JSON.stringify(fit)}`);
+        if (width === 320) expect(fit.lines[1].height > 36 && fit.lines[2].height > 36, `${width}x${height}: a long share wraps under its own name: ${JSON.stringify(fit.lines)}`);
+        await page.screenshot({ path: join(SCREENSHOT_DIR, `bots-delegation-starts-${width}-${height}.png`), animations: "disabled" });
+      }
+    } finally {
+      await page.setViewportSize({ width: 1440, height: 900 });
+    }
+  }, past);
+
   await stageB2Case(page, baseUrl, "delegation: five languages", async () => {
     await page.locator('#transcript-items .bots-msg[data-seq="8"]').waitFor();
     await tell({ kind: "turn_streaming", bot_id: "bot-reviewer", channel_id: "ch-main", mood: "working", live_text: "" });
+    const begun = Date.UTC(2026, 2, 3, 12, 16, 0);
+    await tell(started("bot-reviewer", { started_at_ms: begun }));
     await page.click("#room-details > summary");
     await page.locator("#btn-room-settings").click();
     await page.locator("#room-modal").waitFor();
@@ -4682,11 +4982,20 @@ async function checkDelegation(page, baseUrl) {
       const live = await card(7);
       const closedCard = await card(2);
       const done = await result(5);
+      const catalog = locale === "ko" ? null : await catalogWords(locale);
+      for (const [reason, [key, korean]] of Object.entries(ORDER_WORDS)) {
+        await tell(ordered(reason));
+        const order = (await starts(7))?.order;
+        expect(order === (catalog ? catalog[key] : korean), `delegation: why shares wait (${reason || "a reason unknown"}) in ${locale}: ${order}`);
+      }
+      const line = await starts(7);
+      const said = catalog ? formatCatalog(catalog, "bots.delegationStartLine", { task: "첫 화면 시안을 고친다" }) : "저는 이 일을 맡겠습니다: 첫 화면 시안을 고친다";
+      expect(line?.lines[0]?.said === `디자이너 ${said} ${await clock(begun)}` && line.label === (catalog ? catalog["bots.delegationStartsLabel"] : "착수 알림"),
+        `delegation: a member's start line in ${locale}: ${JSON.stringify(line)}`);
       if (locale === "ko") {
         expect(live?.title === "업무 분담" && live.caption === "1/3 응답 · 진행 중" && done?.titles.join("|") === "결과|누가 무엇을 했나|남은 것|다음에 할 일", "delegation: the card in Korean");
         continue;
       }
-      const catalog = await catalogWords(locale);
       expect(live?.title === catalog["bots.delegationTitle"] && live.list === catalog["bots.delegationListLabel"], `delegation: the card's title in ${locale}: ${live?.title}`);
       expect(live.caption === formatCatalog(catalog, "bots.delegationProgress", { total: 3, done: 1 }) && closedCard.caption === formatCatalog(catalog, "bots.delegationProgressDone", { total: 2, done: 2 }), `delegation: the bar's words in ${locale}: ${live.caption} / ${closedCard.caption}`);
       expect(live.rows.map((row) => row.word).join("|") === [catalog["bots.delegationDone"], catalog["bots.delegationWorking"], catalog["bots.delegationWaitingPerson"], catalog["bots.delegationSkipped"]].join("|"), `delegation: the four standings in ${locale}: ${live.rows.map((row) => row.word)}`);

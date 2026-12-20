@@ -568,6 +568,7 @@ fn run_once_for(
         job: Some(&job),
         fresh_ms: None,
         requested: true,
+        control: None,
     };
     let cwd = crate::computer_use::errand::value::one_shot_dir();
     let once = match run_budgeted(
@@ -580,7 +581,9 @@ fn run_once_for(
         explain::ONE_SHOT_WALL,
     ) {
         Budgeted::Refused(refusal) => return Err(budget_token(&refusal)),
-        Budgeted::Ran(Err(OnceFailure::Spawn(_))) => return Err(why::CLI_MISSING),
+        Budgeted::Ran(Err(OnceFailure::Spawn(_) | OnceFailure::Cancelled)) => {
+            return Err(why::CLI_MISSING);
+        }
         Budgeted::Ran(Err(OnceFailure::TimedOut)) => return Err(why::TIMED_OUT),
         Budgeted::Ran(Ok(once)) => once,
     };

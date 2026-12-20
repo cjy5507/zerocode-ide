@@ -99,6 +99,7 @@
     liveStreams: new Map(),
     cancelledStreams: new Set(),
     stoppedPlans: new Map(),
+    delegationNotices: new Map(),
     channelClearGen: new Map(),
     discussionProgressByChannel: new Map(),
     activeDiscussionChannels: new Set(),
@@ -1043,7 +1044,9 @@
       return [...shape, msg.text?.length || 0, msg.attachments?.length || 0, attSig, editingSig, afterSig].join("|");
     }
     const sender = state.registry.bots.find((b) => b.id === msg.sender_id);
-    const standing = delegationView(msg)?.signature ?? "";
+    const view = delegationView(msg);
+    const standing = view?.signature ?? "";
+    const started = view && msg.kind === "delegation_plan" ? delegationNotice(msg, view)?.signature ?? "" : "";
     const memorySaved = (msg.kind === "discussion_conclusion" || msg.kind === "delegation_result")
       ? `${isMemorySeqSaved(ch, msg.seq) ? 1 : 0}:${state.savingMemoryKeys.has(memoryKey(ch, msg.seq)) ? 1 : 0}:${state.handedOffIdeKeys.get(memoryKey(ch, msg.seq)) ?? ""}:${state.handingOffIdeKeys.has(memoryKey(ch, msg.seq)) ? 1 : 0}`
       : "";
@@ -1051,7 +1054,7 @@
     const errSig = msg.kind === "turn_failed"
       ? `${msg.error_kind ?? ""}:${msg.trigger_seq ?? ""}`
       : "";
-    return [...shape, sender?.name || msg.sender_id, sender?.binding?.provider || "default", sender?.binding?.yolo ? 1 : 0, sender?.appearance?.shape, sender?.appearance?.palette, standing, memorySaved, metricsSig, errSig, afterSig].join("|");
+    return [...shape, sender?.name || msg.sender_id, sender?.binding?.provider || "default", sender?.binding?.yolo ? 1 : 0, sender?.appearance?.shape, sender?.appearance?.palette, standing, started, memorySaved, metricsSig, errSig, afterSig].join("|");
   }
 
   function renderMessageRow(node, msg) {
@@ -1459,6 +1462,8 @@
       if (mine) line.insertBefore(actions, col);
       else (meta ?? col).appendChild(actions);
     }
+    const notice = plan && delegationNotice(msg, plan);
+    if (notice) node.appendChild(renderDelegationNotice(notice));
   }
 
   // A chair's unlabelled words belong in the first cell. Only the labels of this card start a new cell.
@@ -1873,6 +1878,108 @@
     }
   }
 
+  const DELEGATION_ORDER_REASONS = ["dependent", "isolation", "capacity", "account"];
+
+  /* Keeps what the runtime says while it runs a plan — a member's turn really began (`delegation_started`), or the
+   * shares take turns and why (`delegation_ordered`) — and answers whether anything changed. Neither is a message:
+   * nothing here is saved, counted or sent. In the room on screen it is taken only for the plan that is open there
+   * and, for a start, only for a member that plan gave a share; for another room it waits until that room's plan is
+   * read. Told twice, it is kept once, with the time it was first told. */
+  function recordDelegationNotice(ev) {
+    const seq = ev.trigger_seq;
+    const start = ev.kind === "delegation_started";
+    const botId = typeof ev.bot_id === "string" ? ev.bot_id.toLowerCase() : "";
+    if (!state.channels.includes(ev.channel_id) || !Number.isInteger(seq) || (start && !botId)) return false;
+    if (ev.channel_id === state.activeChannelId && transcriptStatus === "ready") {
+      const open = openDelegationPlan();
+      const plan = open?.seq === seq ? confirmedDelegationPlan(open.delegation_plan) : null;
+      if (!plan || (start && !plan.shares.some((share) => !share.skipped && share.id.toLowerCase() === botId))) return false;
+    }
+    let room = state.delegationNotices.get(ev.channel_id);
+    if (!room) state.delegationNotices.set(ev.channel_id, (room = new Map()));
+    let told = room.get(seq);
+    if (!told) room.set(seq, (told = { ordered: null, started: new Map() }));
+    if (start) {
+      if (told.started.has(botId)) return false;
+      told.started.set(botId, Number.isFinite(ev.started_at_ms) ? ev.started_at_ms : null);
+      return true;
+    }
+    // An empty reason would give the row the same signature as no notice at all.
+    const reason = DELEGATION_ORDER_REASONS.includes(ev.delegation_reason) ? ev.delegation_reason : "other";
+    if (told.ordered === reason) return false;
+    told.ordered = reason;
+    return true;
+  }
+
+  /* What was kept for a plan, read against the confirmed plan each time its row is drawn: the members whose turns
+   * began, in the order they began, and why the shares take turns. A share that was left out, or a bot the plan does
+   * not name, gets no line. */
+  function delegationNotice(planMsg, view) {
+    const told = state.delegationNotices.get(planMsg.channel_id ?? state.activeChannelId)?.get(planMsg.seq);
+    if (!told) return null;
+    const started = [];
+    for (const [id, at] of told.started) {
+      const member = view.members.find((candidate) => !candidate.skipped && candidate.id.toLowerCase() === id);
+      if (member) started.push({ member, at });
+    }
+    if (told.ordered === null && !started.length) return null;
+    return {
+      ordered: told.ordered,
+      started,
+      signature: [told.ordered, ...started.map(({ member, at }) =>
+        [member.id, at, member.name, member.bot?.appearance?.shape, member.bot?.appearance?.palette].join(":"))].join(","),
+    };
+  }
+
+  /* Why some shares wait for others. Each sentence holds whether every share takes a turn or one group ran together
+   * first and only the rest follow in turn, and names its cause as widely as the runtime's reason is. */
+  function delegationOrderWords(reason) {
+    switch (reason) {
+      case "dependent": return t("bots.delegationOrderedDependent", "서로 이어질 수 있는 작업은 차례로 진행합니다");
+      case "isolation": return t("bots.delegationOrderedIsolation", "이 작업들은 함께 실행할 수 없습니다. 읽기 전용으로 가능한 작업만 차례로 진행합니다");
+      case "capacity": return t("bots.delegationOrderedCapacity", "실행 자리나 봇이 비어 있지 않아 함께 실행할 수 없는 작업은 차례로 진행합니다");
+      case "account": return t("bots.delegationOrderedAccount", "계정 설정상 함께 실행할 수 없는 작업은 차례로 진행합니다");
+      default: return t("bots.delegationOrdered", "함께 실행할 수 없는 작업은 차례로 진행합니다");
+    }
+  }
+
+  /* Under the chair's card and outside its bubble: why the shares take turns, then one line for each member whose turn
+   * began — its face, its name, the share it took on and the time. These are the window's lines for the bots, not
+   * replies of their models, and every word is set as text. */
+  function renderDelegationNotice(notice) {
+    const box = document.createElement("div");
+    box.className = "bots-delegation-starts";
+    if (notice.ordered !== null) {
+      const order = document.createElement("p");
+      order.className = "bots-delegation-order";
+      order.textContent = delegationOrderWords(notice.ordered);
+      box.appendChild(order);
+    }
+    if (!notice.started.length) return box;
+    const list = document.createElement("ul");
+    list.setAttribute("aria-label", t("bots.delegationStartsLabel", "착수 알림"));
+    for (const { member, at } of notice.started) {
+      const line = document.createElement("li");
+      line.className = "bots-delegation-start";
+      tintByAvatar(line, member.bot?.appearance);
+      const words = document.createElement("p");
+      const name = document.createElement("strong");
+      name.textContent = member.name;
+      words.append(name, " ", t("bots.delegationStartLine", "저는 이 일을 맡겠습니다: {{task}}", { task: member.text }));
+      const when = new Date(at ?? NaN);
+      if (!Number.isNaN(when.getTime())) {
+        const time = document.createElement("time");
+        time.dateTime = when.toISOString();
+        time.textContent = formatTime("clock", at);
+        words.append(" ", time);
+      }
+      line.append(roomAvatar(member.bot, "responded"), words);
+      list.appendChild(line);
+    }
+    box.appendChild(list);
+    return box;
+  }
+
   function delegationBadge(member) {
     const { glyph, word } = delegationWords(member.state);
     const badge = document.createElement("span");
@@ -2208,6 +2315,9 @@
   }
 
   function turnFailedNote(reason, errorKind = null) {
+    if (reason === "research_unavailable") {
+      return t("bots.researchUnavailable", "이 봇은 현재 조건에서 읽기 전용 조사를 시작할 수 없습니다. 첨부 파일과 봇의 연결 및 작업 폴더 설정을 확인하세요.");
+    }
     if (["image_unsupported", "attachment_access", "invalid_plan", "member_busy"].includes(reason)) return errorKindNote(reason);
     const endpoint = endpointFailureNote(reason);
     if (endpoint) return endpoint;
@@ -3931,6 +4041,7 @@
     state.pendingRelays.delete(channelId);
     state.discardedRelays.delete(channelId);
     state.stoppedPlans.delete(channelId);
+    state.delegationNotices.delete(channelId);
     state.relayDeltaVersions.delete(channelId);
     state.discussionProgressByChannel.delete(channelId);
     state.activeDiscussionChannels.delete(channelId);
@@ -7261,7 +7372,8 @@
     }
     if (activeSnapshot && activeSnapshot.channelId === channelId) {
       if (delta.approval) activeSnapshot.approvalsChanged = true;
-      if (delta.bot_id) activeSnapshot.updatedBots.add(delta.bot_id);
+      // A start names a bot and says nothing of its turn: the snapshot still answers for that.
+      if (delta.bot_id && delta.kind !== "delegation_started") activeSnapshot.updatedBots.add(delta.bot_id);
       if (delta.kind === "discussion_progress" || delta.kind === "turn_cancelled") activeSnapshot = null;
     }
     if (delta.kind === "turn_streaming" && delta.bot_id && delta.channel_id) {
@@ -7300,6 +7412,7 @@
       let queueChanged = false;
       let appended = false;
       let standingChanged = false;
+      let noticesChanged = false;
       let progressChanged = false;
       let approvalsChanged = false;
       let textOnly = !afterDraws.length;
@@ -7356,6 +7469,11 @@
             closeRewindPanel();
             rewoundActiveChanged = true;
           }
+          continue;
+        }
+        // Transient: neither touches a mood, a stream, a count or a line of the room.
+        if (ev.kind === "delegation_started" || ev.kind === "delegation_ordered") {
+          if (recordDelegationNotice(ev) && ev.channel_id === state.activeChannelId) noticesChanged = true;
           continue;
         }
         if (ev.kind === "human_message" || ev.kind === "queued_turn_started" || (ev.kind === "turn_cancelled" && ev.message?.kind === "human")) {
@@ -7545,7 +7663,7 @@
         return;
       }
       vlist.withLayoutClamp(() => {
-        if (appended || (standingChanged && openDelegationPlan())) vlist.refreshNow();
+        if (appended || noticesChanged || (standingChanged && openDelegationPlan())) vlist.refreshNow();
         if (progressChanged) renderDiscussionProgress();
         if (failedStripChanged) renderFailedTurnStrip();
         if (undoBarChanged) renderUndoRewindBar();
