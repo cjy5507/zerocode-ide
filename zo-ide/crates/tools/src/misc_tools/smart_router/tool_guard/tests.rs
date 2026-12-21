@@ -444,30 +444,27 @@ fn an_acting_command_guard_hands_back_its_line_after_the_command_ran() {
 /// line handed back, the call as it was, the same verdict and the same row
 /// but for its outcome. The only difference is that no request leaves.
 ///
-/// The wait is the one its server named on the guard's own row, in its own
-/// ledger under the config home ([`command_guard_path`]) where a guard
-/// writes what its server said, not in the project's folder where the door
-/// reads every other seat's. A wait whose moment has passed holds nothing:
-/// the request leaves and takes the `503` road itself.
+/// The wait is the provider's one rest (t-200652), in the folder beside the
+/// guard's own ledger under the config home ([`command_guard_path`]), where
+/// every seat of both programs reads it. A wait whose moment has passed holds
+/// nothing: the request leaves and takes the `503` road itself.
 #[test]
 fn a_command_guard_held_at_the_door_goes_on_as_after_a_503_that_named_no_wait() {
     let decided = |mock: &Mock, wait: Option<i64>| {
         machine(&COMMAND_GUARD, JevMode::On.key(), &mock.base_url, |cwd| {
             forget_waiting(cwd);
             if let Some(after) = wait {
-                let at = super::super::decision_shadow::now_ms();
-                let waited = serde_json::json!({"at": at, "outcome": "http_503", "requests": 1,
-                    "rubricVersion": COMMAND_GUARD.rubric_version, "serverRetryAt": at + after});
-                let ledger = command_guard_path();
-                std::fs::create_dir_all(ledger.parent().expect("a folder")).expect("the folder");
-                std::fs::write(&ledger, format!("{waited}\n")).expect("the wait it named");
+                let until = super::super::decision_shadow::now_ms() + after;
+                let rest = command_guard_path().with_file_name(zerocode_core::jev::rest::FILE);
+                std::fs::create_dir_all(rest.parent().expect("a folder")).expect("the folder");
+                std::fs::write(&rest, until.to_string()).expect("the wait it named");
             }
             let judge = ToolGuardJudge::at(cwd);
             judge.command(command_ask(cwd, "shell-1", "rm -rf build"));
             let (owner, tool_use_id) = ("turn-1".to_string(), "shell-1".to_string());
             let ran = CommandRan { owner, tool_use_id, failed: false, cancelled: false };
             let line = api::sync_bridge::run_blocking(judge.command_ran(ran));
-            let rows = rows_of(&command_guard_path(), 1 + usize::from(wait.is_some()));
+            let rows = rows_of(&command_guard_path(), 1);
             let row = rows.last().expect("its row").clone();
             let row: CommandGuardRow = serde_json::from_value(row).expect("a command row");
             (line, row)
@@ -502,6 +499,49 @@ fn a_command_guard_held_at_the_door_goes_on_as_after_a_503_that_named_no_wait() 
     assert!(waiting.requests().is_empty(), "no request leaves");
     assert_eq!(held_line, line);
     assert_eq!(decision(&held), decision(&after_503));
+}
+
+/// The provider's wait holds a command guard after the window has written a
+/// row of its own into the guard's ledger (t-200652). The window's pane guards
+/// keep their rows in the same ledger and name no wait; the wait a guard's own
+/// row named was read off the ledger's newest row, which one of those hid, and
+/// the guard asked a provider that had told it to be quiet for two hours.
+#[test]
+fn a_row_the_window_writes_after_the_providers_wait_does_not_lift_it() {
+    use std::io::Write;
+    let mock = Mock::waiting_first("7200", cannot_be_undone());
+    machine(&COMMAND_GUARD, JevMode::On.key(), &mock.base_url, |cwd| {
+        forget_waiting(cwd);
+        let judge = ToolGuardJudge::at(cwd);
+        let ran = |id: &str| CommandRan {
+            owner: "turn-1".to_string(),
+            tool_use_id: id.to_string(),
+            failed: false,
+            cancelled: false,
+        };
+        judge.command(command_ask(cwd, "shell-1", "rm -rf build"));
+        let line = api::sync_bridge::run_blocking(judge.command_ran(ran("shell-1")));
+        assert_eq!(line, None, "the provider refused, so no line");
+        let ledger = command_guard_path();
+        assert_eq!(rows_of(&ledger, 1).len(), 1, "the guard's own row");
+        assert_eq!(mock.requests().len(), 1);
+
+        let window = serde_json::json!({
+            "at": super::super::decision_shadow::now_ms(), "from": "claude",
+            "outcome": SystemOneFailure::RateLimited.ledger_token(), "requests": 1,
+            "rubricVersion": COMMAND_GUARD.rubric_version,
+        });
+        let mut file = std::fs::OpenOptions::new().append(true).open(&ledger).expect("the ledger");
+        writeln!(file, "{window}").expect("the window's row");
+
+        judge.command(command_ask(cwd, "shell-2", "rm -rf target"));
+        api::sync_bridge::run_blocking(judge.command_ran(ran("shell-2")));
+        let rows = rows_of(&ledger, 3);
+        let held: CommandGuardRow =
+            serde_json::from_value(rows.last().expect("a row").clone()).expect("a command row");
+        assert_eq!((held.asked.outcome.as_str(), held.asked.requests), ("resting", 0), "{held:?}");
+        assert_eq!(mock.requests().len(), 1, "nothing leaves while the provider asked for quiet");
+    });
 }
 
 #[test]

@@ -2196,7 +2196,7 @@ fn a_stopped_walks_clearing_presses_under_auto_only_on_a_rise() {
 
 /// A row with the two clocks and the wall time taken off, for comparing
 /// what two walks wrote apart from when.
-fn timeless(row: &Value) -> Value {
+pub(super) fn timeless(row: &Value) -> Value {
     let mut row = row.clone();
     if let Some(row) = row.as_object_mut() {
         row.remove(AT.canonical);

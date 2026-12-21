@@ -311,7 +311,7 @@ pub fn typed_line(legend: &str) -> String {
 /// The second guard's name: whether the screen is a wall in front of the
 /// page the goal expects — a sign-in, a captcha, an error dialog (t-6187).
 /// Pressing on a wall is pressing on a page the goal never named.
-const WALLED: &str = "walled";
+pub const WALLED: &str = "walled";
 
 /// The words the wall guard asks.
 const WALLED_INSTRUCTIONS: &str = "Compare this screen with what the goal in `goal` needs. Is this screen a wall standing in front of that page instead of the page itself — a sign-in or log-in form, a captcha or robot check, or an error dialog?";
@@ -1098,7 +1098,8 @@ pub struct ActionChoice {
     pub confidence: f64,
     /// What the two guards asked beside the choice said — `None` for an
     /// answer nothing asked them of: a second reader's closed choice
-    /// ([`ActionAsk::choice_of`]).
+    /// ([`ActionAsk::choice_of`]), unless the reader gave both readings of its
+    /// own, as it is asked to when it stands in for a rate-limited judge.
     pub guard: Option<Guard>,
 }
 

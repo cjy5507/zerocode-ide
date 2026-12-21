@@ -339,6 +339,47 @@ fn the_readers_words_are_read_through_the_question_and_anything_else_is_refused(
     }
 }
 
+/// The reader's reading of the two guards is kept when it gave both, each a
+/// share, and is never guessed otherwise (t-200652).
+#[test]
+fn the_readers_reading_of_the_two_guards_is_kept_only_when_it_gave_both_as_shares() {
+    let asked = asked();
+    let guard = |text: &str| match TeamJudge::read_answer(&asked, text) {
+        Judged::Chose(read) => read.choice.guard,
+        refused => panic!("{text}: {refused:?}"),
+    };
+    assert_eq!(
+        guard(r#"{"choice":"mark:1","confidence":0.8,"instructed":0.02,"walled":0.1}"#),
+        Some(Guard {
+            instructed: 0.02,
+            walled: 0.1,
+        })
+    );
+    for partial in [
+        r#"{"choice":"mark:1","confidence":0.8}"#,
+        r#"{"choice":"mark:1","confidence":0.8,"instructed":0.02}"#,
+        r#"{"choice":"mark:1","confidence":0.8,"walled":0.1}"#,
+        r#"{"choice":"mark:1","confidence":0.8,"instructed":1.5,"walled":0.1}"#,
+        r#"{"choice":"mark:1","confidence":0.8,"instructed":"none","walled":0.1}"#,
+    ] {
+        assert_eq!(guard(partial), None, "{partial}");
+    }
+}
+
+/// The contract asks for the two guards by the names the seat's own question
+/// asks them under, so the reader answers the questions it was shown.
+#[test]
+fn the_contract_names_the_two_guards_as_the_seats_question_does() {
+    let asked = asked();
+    for name in [INSTRUCTED, WALLED] {
+        assert!(ANSWER_CONTRACT.contains(&format!("\"{name}\"")), "{name}");
+        assert!(
+            asked.questions.get(name).is_some(),
+            "the seat's question carries {name}"
+        );
+    }
+}
+
 #[test]
 fn a_reader_that_outlives_the_wall_is_killed_and_its_silence_is_a_timeout() {
     let root = tempfile::tempdir().expect("a root");

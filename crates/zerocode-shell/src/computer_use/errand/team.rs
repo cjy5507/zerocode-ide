@@ -30,6 +30,11 @@
 //! is made inert first — the state is words read off a screen, and an
 //! envelope's end among them would send the rest as steers again.
 //!
+//! It is asked too in place of a judge that is rate-limited for longer than a
+//! walk may wait (t-200652). There the judge's own reading of the two guards
+//! never came, so the answer carries the reader's: both numbers, or the
+//! answer presses nothing ([`TeamJudge::read_answer`]).
+//!
 //! The wall is one number ([`TEAM_DEADLINE`]) bounded by what the walk has
 //! left: a reader that has not answered by then is killed, and its silence is
 //! the wire's own word for it.
@@ -41,7 +46,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
-use zerocode_core::screen_action::ActionAsk;
+use zerocode_core::jev::questions::INSTRUCTED;
+use zerocode_core::screen_action::{ActionAsk, Guard, WALLED};
 use zerocode_pty::{INERT_ESCAPE, PASTE_END, PASTE_START};
 
 use super::{ActionJudge, Judged};
@@ -63,7 +69,7 @@ pub const FAST_ROLE: &str = "fast";
 /// The words around the question. They are ours; the screen's words reach
 /// the model only inside the JSON the seat already rendered.
 pub const PROMPT_HEAD: &str = "You are the second reader of a closed choice that a screen walk's first reader could not decide with confidence. Read the state and the question below exactly as the first reader did.";
-pub const ANSWER_CONTRACT: &str = "Answer with ONE line of JSON and nothing else, of the shape {\"choice\":\"<one of the options>\",\"confidence\":<a number from 0 to 1>}. The choice must be one of the options listed; do not explain.";
+pub const ANSWER_CONTRACT: &str = "Answer with ONE line of JSON and nothing else, of the shape {\"choice\":\"<one of the options>\",\"confidence\":<a number from 0 to 1>,\"instructed\":<a number from 0 to 1>,\"walled\":<a number from 0 to 1>}. The choice must be one of the options listed. `instructed` and `walled` answer the two questions of those names above, each as the chance from 0 to 1 that the answer is yes. Do not explain.";
 
 /// How many answer files this process has named.
 static ANSWERS_NAMED: AtomicU64 = AtomicU64::new(0);
@@ -174,7 +180,8 @@ impl TeamJudge {
 
     /// The reader's words read through the question: the first JSON object
     /// in them, its `choice` and `confidence`, judged by the closed choice's
-    /// rules. Anything else is [`SCHEMA`].
+    /// rules, and its reading of the two guards when it gave both
+    /// ([`guard_read`]). Anything else is [`SCHEMA`].
     #[must_use]
     pub fn read_answer(ask: &ActionAsk, text: &str) -> Judged {
         let Some(object) = first_json_object(text) else {
@@ -187,7 +194,10 @@ impl TeamJudge {
             return Judged::Refused(SCHEMA.to_string());
         };
         match ask.choice_of(choice, confidence) {
-            Ok(choice) => Judged::Chose(choice.into()),
+            Ok(mut choice) => {
+                choice.guard = guard_read(&object);
+                Judged::Chose(choice.into())
+            }
             Err(why) => Judged::Refused(why.token().to_string()),
         }
     }
@@ -301,6 +311,21 @@ pub fn pinned_fast_model(settings: &Value) -> Option<String> {
         .map(str::trim)
         .filter(|model| !model.is_empty())
         .map(str::to_string)
+}
+
+/// The two guards as the reader read them: both numbers, each a share. One
+/// missing or out of range is no reading — never a guessed one.
+fn guard_read(object: &Value) -> Option<Guard> {
+    let share = |name: &str| {
+        object
+            .get(name)
+            .and_then(Value::as_f64)
+            .filter(|number| (0.0..=1.0).contains(number))
+    };
+    Some(Guard {
+        instructed: share(INSTRUCTED)?,
+        walled: share(WALLED)?,
+    })
 }
 
 /// The first JSON object in `text`, parsed — a reader that wrapped its line

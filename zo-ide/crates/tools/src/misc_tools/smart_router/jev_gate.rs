@@ -27,7 +27,7 @@ use api::{SystemOneCall, SystemOneClient, SystemOneConfig, SystemOneFailure, Sys
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use zerocode_core::jev::door::{self, Cleared, JevSettings, Refused};
-use zerocode_core::jev::{count, hedge, JevMode, JevUse, RECALL, ROUTING, SMART_SETTINGS_KEY};
+use zerocode_core::jev::{count, hedge, rest, JevMode, JevUse, RECALL, ROUTING, SMART_SETTINGS_KEY};
 use zerocode_core::jev::summary;
 
 use super::shadow_ledger::{last_shadow_line, last_shadow_lines, shadow_ledger_dir, shadow_ledger_path};
@@ -325,7 +325,7 @@ impl JevDoor {
             &settings,
             self.workspace.as_deref(),
             &self.requests,
-        ).map(|cleared| self.with_review(row, cleared))
+        ).map(|cleared| self.noting_rest(self.with_review(row, cleared)))
     }
 
     /// [`Self::pass`] for one of a person's own decisions (t-62170), whose
@@ -359,7 +359,7 @@ impl JevDoor {
             self.workspace.as_deref(),
             &self.requests,
             hour,
-        ).map(|cleared| self.with_review(row, cleared))
+        ).map(|cleared| self.noting_rest(self.with_review(row, cleared)))
     }
 
     /// Whether the hours [`Self::pass_within_the_hour`] counts a decision in
@@ -380,6 +380,21 @@ impl JevDoor {
         else if settings.model != self.settings.model || settings.decisions != self.settings.decisions { Err(Refused::SettingsChanged) }
         else if self.resting(row) { Err(Refused::Resting) }
         else { Ok(cleared) }
+    }
+
+    /// The file this provider's rest is kept in ([`rest`]): in the folder its
+    /// ledgers and the day's count live in, where the window reads and writes
+    /// it too.
+    fn rest_file(&self) -> Option<PathBuf> {
+        Some(runtime::judgment_evidence_dir(self.requests.parent()?).join(rest::FILE))
+    }
+
+    /// `cleared` told where [`send`] notes what the provider answers.
+    fn noting_rest(&self, cleared: Cleared) -> Cleared {
+        match self.rest_file() {
+            Some(file) => cleared.with_rest(file),
+            None => cleared,
+        }
     }
 
     fn with_review(&self, row: &JevUse, cleared: Cleared) -> Cleared {
@@ -419,7 +434,7 @@ impl JevDoor {
         if !self.seat_asks_now(row) { Err(Refused::Off) }
         else if settings.model != self.settings.model || settings.decisions != self.settings.decisions { Err(Refused::SettingsChanged) }
         else if self.resting(row) { Err(Refused::Resting) }
-        else { Ok(cleared) }
+        else { Ok(self.noting_rest(cleared)) }
     }
 
     /// Ask the door about a key check; cleared, it is counted in the day.
@@ -429,6 +444,7 @@ impl JevDoor {
     pub fn pass_key_check(&self, key: bool, body: &Value) -> Result<Cleared, Refused> {
         let settings = self.settings_file.as_deref().map_or_else(|| self.settings.clone(), read_settings);
         door::pass(|asking| door::may_check_key(asking, body), key, &settings, None, &self.requests)
+            .map(|cleared| self.noting_rest(cleared))
     }
 
     /// When a second request of `row`'s would leave, against the `wall` an
@@ -543,35 +559,20 @@ impl JevDoor {
         Some(Resting { until_ms: rest.until_ms, cause, unanswered: Some(UNANSWERED_BEFORE_REST) })
     }
 
-    /// Until when `row`'s seat waits because its server asked it to
-    /// (t-58193), in Unix milliseconds: the `serverRetryAt` ([`ServerSaid`])
-    /// of the newest request the seat sent to this provider, under any rubric
-    /// — the wait is the server's — while that moment is still ahead. A `503`
-    /// or `429` naming a `Retry-After` is the provider asking the seat to
-    /// wait: the local server says it while it waits to restart after a
-    /// stop, a remote provider when it is overloaded. Every seat waits, one
-    /// that applies its judgment too, since the server would refuse it.
+    /// Until when `row`'s seat waits because its provider asked for quiet
+    /// (t-58193), in Unix milliseconds, while that moment is still ahead:
+    /// the one rest the provider's folder keeps ([`rest`]), written by the
+    /// window and by every seat of zo when an answer named a wait — a `503`
+    /// or `429` with a `Retry-After`, as the local server sends while it waits
+    /// to restart and a remote provider when it is overloaded or its quota is
+    /// spent. It holds every seat, one that applies its judgment too, since
+    /// the server would refuse it, but not the walk's, which probes
+    /// ([`rest::held_until`]).
     ///
-    /// The rows are read where the seat writes them: a guard's in its own
-    /// ledger under the config home, one for every project on this machine
-    /// ([`super::tool_guard::guard_ledger_of`]), every other seat's in this
-    /// project's folder. Each is the provider's own folder
-    /// (`runtime::judgment_evidence_dir`), so a wait one provider named
-    /// holds no seat asking another.
-    ///
-    /// Read from the tail the hedge reads alone: no wait is longer than one
-    /// [`REST`], and a tail without a request lets one go, whose answer
-    /// names the wait again.
+    /// The folder is the provider's own (`runtime::judgment_evidence_dir`),
+    /// so a wait one provider named holds no seat asking another.
     fn asked_to_wait(&self, row: &JevUse) -> Option<i64> {
-        let ledger = self.ledger_path(row)?;
-        let tail = last_shadow_lines(&ledger, HEDGE_SAMPLE_ROWS);
-        let newest = tail
-            .iter()
-            .rev()
-            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .find(request_left)?;
-        let until = newest.get(SERVER_RETRY_AT).and_then(Value::as_i64)?;
-        (until > super::decision_shadow::now_ms()).then_some(until)
+        rest::held_until(&self.rest_file()?, row, super::decision_shadow::now_ms())
     }
 
     /// The most items — notes, skills — one request of `row`'s seat may
@@ -988,8 +989,9 @@ pub struct ServerSaid {
     pub server_refusal: Option<String>,
     /// Until when the server asked for nothing more from this seat, in Unix
     /// milliseconds (t-58193): the call's `retry_after` from when its answer
-    /// was read, and never further off than one [`REST`], so no header keeps
-    /// a seat silent longer than the rest does.
+    /// was read, and never further off than a day ([`rest::LONGEST_MS`]), the
+    /// longest any wait holds the seats. The seats are held by the provider's
+    /// rest ([`rest`]); this is what the row says the server asked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_retry_at: Option<i64>,
 }
@@ -999,7 +1001,7 @@ impl ServerSaid {
     #[must_use]
     pub fn of(call: &SystemOneCall) -> Self {
         let until = |after: Duration| {
-            let after = i64::try_from(after.min(REST).as_millis()).unwrap_or(i64::MAX);
+            let after = i64::try_from(after.as_millis()).map_or(rest::LONGEST_MS, |after| after.min(rest::LONGEST_MS));
             super::decision_shadow::now_ms().saturating_add(after)
         };
         Self {
@@ -1045,6 +1047,15 @@ pub(super) async fn send_once(cleared: Cleared, client: &SystemOneClient, deadli
     call
 }
 
+/// Note in the provider's rest what `call` said of it ([`rest::note`]): an
+/// answer ends it, a refusal that named a wait holds every seat for it.
+fn note_rest(file: Option<&Path>, call: &SystemOneCall) {
+    let Some(file) = file else { return };
+    let wait_ms = call.retry_after.map(|wait| u64::try_from(wait.as_millis()).unwrap_or(u64::MAX));
+    // A rest that cannot be written leaves the seats asking as they did.
+    let _ = rest::note(file, super::decision_shadow::now_ms(), call.outcome.is_ok(), wait_ms);
+}
+
 /// A typed request as the body the door reads; `None` for one that does not
 /// serialize, which is sent nowhere.
 #[must_use]
@@ -1065,8 +1076,10 @@ pub async fn send(
 ) -> SystemOneCall {
     let review = cleared.prepare_review();
     let decision_rubric = cleared.decision_rubric();
+    let rest_file = cleared.rest_file().map(Path::to_path_buf);
     let mut call = client.decide_body(cleared.into_bytes(), deadline, hedge).await;
     call.decision_rubric = decision_rubric;
+    note_rest(rest_file.as_deref(), &call);
     if let (Some(review), Ok(response)) = (review, &call.outcome) {
         let response = serde_json::json!({"model":response.model,"answers":response.answers});
         let at = super::decision_shadow::now_ms();
@@ -1331,12 +1344,13 @@ mod tests {
             "rubricVersion": seat.rubric_version, "outcome": outcome, "requests": 1})
     }
 
-    /// A request of `seat`'s series its server answered with a wait until
-    /// `until`, in Unix milliseconds ([`SERVER_RETRY_AT`]).
-    fn waited(seat: &JevUse, until: i64) -> Value {
-        let mut row = sent(seat, "http_503", Duration::ZERO);
-        row[SERVER_RETRY_AT] = until.into();
-        row
+    /// The provider asks for quiet until `until`, in Unix milliseconds: the one
+    /// rest the window and zo keep for every seat ([`rest`]), as an answer that
+    /// named a wait leaves it.
+    fn quiet_until(cwd: &Path, until: i64) {
+        let file = JevDoor::open(cwd).rest_file().expect("a rest file");
+        std::fs::create_dir_all(file.parent().expect("the provider's folder")).expect("the folder");
+        std::fs::write(file, until.to_string()).expect("the rest");
     }
 
     /// `seat`'s ledger under `cwd`, holding `rows` and nothing else.
@@ -1477,28 +1491,27 @@ mod tests {
         });
     }
 
-    /// A server that answers with a wait — a `503` or a `429` with a
-    /// `Retry-After` — asks that seat for nothing until then (t-58193): the
+    /// A provider that answers with a wait — a `503` or a `429` with a
+    /// `Retry-After` — asks every seat for nothing until then (t-58193): the
     /// door refuses it with `resting` whatever its word, an applying seat's
-    /// too, and under any rubric, since the wait is the server's; once the
+    /// too, and under any rubric, since the wait is the provider's; once the
     /// time has passed the seat asks again.
     #[test]
-    fn a_seat_its_server_asked_to_wait_sends_nothing_until_then() {
+    fn a_seat_its_provider_asked_for_quiet_sends_nothing_until_then() {
         use super::super::jev_mock;
         let endpoint = jev_mock::Mock::serving(200, "{}".into());
         jev_mock::machine(&RECALL, "shadow", &endpoint.base_url, |cwd| {
             let now = super::super::decision_shadow::now_ms();
-            let mut asked = sent(&RECALL, "http_503", Duration::ZERO);
-            asked["serverRetryAt"] = (now + 60_000).into();
-            ledger_holding(cwd, &RECALL, &[asked.clone()]);
+            quiet_until(cwd, now + 60_000);
             assert_eq!(door_says(cwd, &RECALL), Some("resting"), "shadow");
             word_for(&RECALL, JevMode::On);
             assert_eq!(door_says(cwd, &RECALL), Some("resting"), "on");
             let moved = JevUse { rubric_version: RECALL.rubric_version + 1, ..RECALL };
             assert_eq!(door_says(cwd, &moved), Some("resting"), "another rubric");
-            asked["serverRetryAt"] = (now - 1).into();
-            ledger_holding(cwd, &RECALL, &[asked]);
+            quiet_until(cwd, now - 1);
             assert_eq!(door_says(cwd, &RECALL), None, "a wait that has passed");
+            std::fs::write(JevDoor::open(cwd).rest_file().expect("a rest file"), "soon").expect("a garbled rest");
+            assert_eq!(door_says(cwd, &RECALL), None, "a file that holds no moment");
         });
     }
 
@@ -1534,16 +1547,17 @@ mod tests {
         });
     }
 
-    /// A guard keeps its rows under the config home, one ledger for every
+    /// One rest holds a guard and a project seat alike (t-200652), whichever
+    /// ledger each writes in and whatever that ledger's newest request says. A
+    /// guard keeps its rows under the config home, one ledger for every
     /// project on this machine ([`super::super::tool_guard::command_guard_path`]),
-    /// and the door reads the wait its server named there (t-58193), until
-    /// the wait has passed. Every other seat's wait is read from the
-    /// project's folder as before: a recall's row in the guards' folder
-    /// holds nothing.
+    /// and the window writes rows into it too, whose answers name no wait: the
+    /// wait zo's own row named used to be read off the newest row, so a row of
+    /// the window's hid it.
     #[test]
-    fn a_guard_waits_on_its_own_ledger_and_a_project_seat_on_the_projects() {
+    fn one_rest_holds_a_guard_and_a_project_seat_whatever_their_ledgers_say() {
         use super::super::jev_mock;
-        use super::super::tool_guard::{command_guard_path, tool_text_guard_path};
+        use super::super::tool_guard::command_guard_path;
         use zerocode_core::jev::{COMMAND_GUARD, TOOL_TEXT_GUARD};
         let endpoint = jev_mock::Mock::serving(200, "{}".into());
         let words = [
@@ -1553,38 +1567,33 @@ mod tests {
         ];
         jev_mock::machine_words(&words, &endpoint.base_url, |cwd| {
             let now = super::super::decision_shadow::now_ms();
-            let among_the_guards = command_guard_path().with_file_name(RECALL.ledger);
-            holding(&among_the_guards, &[waited(&RECALL, now + 60_000)]);
-            assert_eq!(door_says(cwd, &RECALL), None, "the guards' folder");
-            ledger_holding(cwd, &RECALL, &[waited(&RECALL, now + 60_000)]);
-            assert_eq!(door_says(cwd, &RECALL), Some("resting"), "the project's folder");
-            let own = [
-                (&COMMAND_GUARD, command_guard_path()),
-                (&TOOL_TEXT_GUARD, tool_text_guard_path()),
-            ];
-            for (guard, ledger) in own {
-                holding(&ledger, &[waited(guard, now + 60_000)]);
-                assert_eq!(door_says(cwd, guard), Some("resting"), "{}", guard.id);
-                holding(&ledger, &[waited(guard, now - 1)]);
-                assert_eq!(door_says(cwd, guard), None, "{} once its wait has passed", guard.id);
+            let limited = api::SystemOneFailure::RateLimited.ledger_token();
+            holding(&command_guard_path(), &[sent(&COMMAND_GUARD, &limited, Duration::ZERO)]);
+            for seat in [&COMMAND_GUARD, &TOOL_TEXT_GUARD, &RECALL] {
+                assert_eq!(door_says(cwd, seat), None, "{}: no rest stands yet", seat.id);
+            }
+            quiet_until(cwd, now + 60_000);
+            for seat in [&COMMAND_GUARD, &TOOL_TEXT_GUARD, &RECALL] {
+                assert_eq!(door_says(cwd, seat), Some("resting"), "{}", seat.id);
+            }
+            quiet_until(cwd, now - 1);
+            for seat in [&COMMAND_GUARD, &TOOL_TEXT_GUARD, &RECALL] {
+                assert_eq!(door_says(cwd, seat), None, "{} once the wait has passed", seat.id);
             }
         });
     }
 
-    /// A guard's wait is the provider's that named it (t-58193): each
-    /// provider keeps its rows in a folder of its own
-    /// (`runtime::judgment_evidence_dir`), so a guard whose person's settings
-    /// name another provider asks it, and the first one's wait holds the
-    /// guard again once they name the first.
+    /// The rest is the provider's that named it (t-58193): each provider keeps
+    /// its folder of its own (`runtime::judgment_evidence_dir`), so a guard
+    /// whose person's settings name another provider asks it, and the first
+    /// one's wait holds the guard again once they name the first.
     #[test]
     fn a_wait_one_provider_named_does_not_hold_a_guard_asking_another() {
         use super::super::jev_mock;
-        use super::super::tool_guard::command_guard_path;
         use zerocode_core::jev::COMMAND_GUARD;
         let endpoint = jev_mock::Mock::serving(200, "{}".into());
         jev_mock::machine(&COMMAND_GUARD, "on", &endpoint.base_url, |cwd| {
             let ahead = super::super::decision_shadow::now_ms() + 60_000;
-            holding(&command_guard_path(), &[waited(&COMMAND_GUARD, ahead)]);
             let path = runtime::default_config_home().join(SETTINGS_FILE);
             let first = std::fs::read_to_string(&path).expect("settings");
             let another = judgment_provider::Provider {
@@ -1598,10 +1607,48 @@ mod tests {
             let mut root: Value = serde_json::from_str(&first).expect("json");
             root["smart"][judgment_provider::SETTINGS_KEY] =
                 serde_json::to_value(another).expect("a provider");
+            quiet_until(cwd, ahead);
+            assert_eq!(door_says(cwd, &COMMAND_GUARD), Some("resting"), "the one that named it");
             std::fs::write(&path, root.to_string()).expect("another provider");
             assert_eq!(door_says(cwd, &COMMAND_GUARD), None, "another provider");
             std::fs::write(&path, first).expect("the first provider again");
-            assert_eq!(door_says(cwd, &COMMAND_GUARD), Some("resting"), "the one that named it");
+            assert_eq!(door_says(cwd, &COMMAND_GUARD), Some("resting"), "the one that named it again");
+        });
+    }
+
+    /// What a request answers of the provider is noted for every seat
+    /// (t-200652): a refusal that names a wait writes the rest whole — not cut
+    /// to the half hour a seat rests on its own — which holds a seat that
+    /// asks next, and the provider's next answer, to anything that asks, ends
+    /// it. A key check is not a seat and is not held: it is how a person asks
+    /// whether the provider answers.
+    #[test]
+    fn a_wait_the_provider_named_is_kept_whole_and_the_next_answer_ends_it() {
+        use super::super::jev_mock;
+        let reply = r#"{"model":"jev-test","answers":{},"usage":{"input_tokens":1,"output_tokens":0}}"#;
+        let endpoint = jev_mock::Mock::waiting_first("7200", reply.to_string());
+        jev_mock::machine(&RECALL, "shadow", &endpoint.base_url, |cwd| {
+            let client = SystemOneClient::new(&endpoint.base_url, "test-key");
+            let door = JevDoor::open(cwd);
+            let body = || serde_json::json!({"state": {"question": "test"}, "questions": {}});
+            let wall = Duration::from_secs(5);
+
+            let refused = door.pass(&RECALL, true, body()).expect("the door lets it through");
+            let call = api::sync_bridge::run_blocking(send(&client, refused, wall, None));
+            assert!(call.outcome.is_err(), "the first answer is the refusal");
+            let file = door.rest_file().expect("a rest file");
+            let held = rest::held_until(&file, &RECALL, super::super::decision_shadow::now_ms())
+                .expect("the wait is kept");
+            let kept = held - super::super::decision_shadow::now_ms();
+            assert!((7_190_000..=7_200_000).contains(&kept), "two hours, not the half hour: {kept} ms");
+            assert_eq!(door_says(cwd, &RECALL), Some("resting"), "a seat that asks next is held");
+            assert_eq!(endpoint.requests().len(), 1, "and sends nothing");
+
+            let check = door.pass_key_check(true, &body()).expect("a key check is not held");
+            let answered = api::sync_bridge::run_blocking(send(&client, check, wall, None));
+            assert!(answered.outcome.is_ok(), "{:?}", answered.outcome);
+            assert_eq!(door_says(cwd, &RECALL), None, "the provider answered, so the rest is over");
+            assert!(!file.exists());
         });
     }
 
