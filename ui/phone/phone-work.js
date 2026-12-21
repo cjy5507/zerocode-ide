@@ -2280,6 +2280,15 @@ self.phoneWork = function phoneWork(context) {
     return message;
   }
 
+  // A single, persistent bubble for both chats. Screen readers hear the
+  // phase once, never the individual beats or each history refresh.
+  function waitingBubble() {
+    const bubble = node("span", "work-progress", node("i"), node("i"), node("i"));
+    bubble.setAttribute("role", "status");
+    bubble.setAttribute("aria-label", t("assistant.preparing"));
+    return bubble;
+  }
+
   function replyHead(name) {
     return node("div", "work-sub", node("span", "work-bot-name", name));
   }
@@ -2427,25 +2436,19 @@ self.phoneWork = function phoneWork(context) {
       items.push(group);
       i = end;
     }
-    if (!flow.rows.length && !flow.live.length && !flow.waiting && !flow.failed && tab === "all") {
+    const pane = current();
+    const preparing = tab === "all" && !flow.waiting && !flow.failed && !flow.more && !isOffline() &&
+      pane?.group === "working" && !pane.waiting && !hasReply(flow.live) && flow.rows.at(-1)?.role !== "assistant";
+    if (!preparing && !flow.rows.length && !flow.live.length && !flow.waiting && !flow.failed && tab === "all") {
       const last = current()?.review?.latest;
       if (last) extra("preview", last, () => node("p", "work-preview", last));
       const words = canRead() ? t("work.noLog") : accessHint("work.statusOnly");
       extra("empty", words, () => empty(words));
-    } else if (flow.waiting || flow.failed || !items.length) {
+    } else if (flow.waiting || flow.failed || (!preparing && !items.length)) {
       const words = t(flow.waiting ? "work.loading" : flow.failed ? "work.readError" : "work.empty");
       extra("empty", words, () => empty(words));
     }
-    // A working PC may have nothing to stream yet. Never infer tool
-    // activity from an old transcript entry or keep it after a request.
-    if (tab === "all" && !flow.waiting && !flow.failed && !flow.more && !isOffline() &&
-        current()?.group === "working" && !hasReply(flow.live) && flow.rows.at(-1)?.role !== "assistant") {
-      extra("preparing", "", () => {
-        const status = node("p", "work-progress", t("assistant.preparing"));
-        status.setAttribute("role", "status");
-        return status;
-      });
-    }
+    if (preparing) extra("preparing", "", waitingBubble);
     if (flow.more) extra("later", "", () => button("work-link", t("work.later"), () => readLog()));
     flow.nodes = next;
     place(log, items);
@@ -2526,7 +2529,7 @@ self.phoneWork = function phoneWork(context) {
       if (label && label.textContent !== name) label.textContent = name;
     },
     ...context, node, icon, agentMark, button, entry, issue, sheet, dismiss, empty, permissions, accessHint, pace: PACE,
-    place, prose, smooth, userMessage, replyHead, follower, haptic, once, openLink, publicAddress,
+    place, prose, smooth, userMessage, replyHead, waitingBubble, follower, haptic, once, openLink, publicAddress,
     seeWork: () => go("list"),
   });
   document.addEventListener("visibilitychange", () => {

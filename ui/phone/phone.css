@@ -1685,28 +1685,39 @@ body.work-mode:is([data-view="assistant"], [data-view="settings"]) #phone-list-e
 .work-ongoing ~ :is(.work-log-wrap, .work-attachment, .work-editor, .work-voice-barge, .work-voice-live-bar) { display: none; }
 .work-end { color: var(--signal-halt-ink); }
 .work-return { flex: none; font: var(--type-heading-14); background: var(--work-track); color: var(--ink-chalk); }
-/* A quiet activity mark while the first words are still on the way. */
+/* Only the dots move. The bubble reserves a single line in the log. */
+.work-tool-pill { color: var(--ink-mist); font: var(--type-copy-13); }
 .work-progress {
   display: flex;
   align-items: center;
-  gap: var(--space-2);
-  min-height: var(--space-6);
-  color: var(--ink-mist);
-  font: var(--type-copy-13);
+  justify-content: center;
+  gap: 5px;
+  width: fit-content;
+  padding-inline: 17px;
+  height: 38px;
+  border-radius: 21px 21px 21px 9px;
+  color: var(--ink-chalk);
+  background: var(--work-track);
+  transform-origin: left bottom;
 }
-.work-progress::before {
-  content: "";
-  flex: none;
-  width: 1.1em;
-  height: 1.1em;
+.work-progress > i {
+  width: 7px;
+  height: 7px;
   border-radius: 50%;
-  color: var(--signal-you-ink);
-  background: repeating-conic-gradient(currentColor 0deg 16deg, transparent 16deg 45deg);
+  background: currentColor;
+  opacity: .55;
 }
 @media (prefers-reduced-motion: no-preference) {
-  .work-progress::before { animation: work-progress 2s linear infinite; }
+  .work-progress { animation: work-bubble-in 190ms ease-out; }
+  .work-progress > i { animation: work-beat 1.2s ease-in-out infinite; }
+  .work-progress > i:nth-child(2) { animation-delay: 140ms; }
+  .work-progress > i:nth-child(3) { animation-delay: 280ms; }
 }
-@keyframes work-progress { to { transform: rotate(180deg); } }
+@keyframes work-bubble-in { from { opacity: 0; transform: translateY(3px) scale(.94); } }
+@keyframes work-beat {
+  0%, 48%, 100% { opacity: .38; transform: translateY(0); }
+  24% { opacity: .88; transform: translateY(-4px); }
+}
 .work-mode:has(#phone-list-error:not([hidden])) .work-detail .work-progress { display: none; }
 .work-ask {
   padding: var(--space-3);

@@ -3174,8 +3174,14 @@ export async function testPhonePage(browser, ok) {
         await expandProjects(page);
         await page.locator(".work-card").first().click();
         await answer("/api/panes/history", 200, { seat: busy.review.seat, page: { events: [], live: [], next: 0, start: 0 } });
-        ok("a working IDE shows preparation before a reply arrives",
-          await page.locator(".work-log .work-progress").innerText() === await said(page, "assistant.preparing"));
+        const bubble = page.locator(".work-log .work-progress");
+        const preparing = await said(page, "assistant.preparing");
+        ok("a working IDE shows one three-dot bubble with an accessible label",
+          await bubble.isVisible() && await bubble.getAttribute("aria-label") === preparing &&
+          await bubble.locator("i").count() === 3 && !(await page.locator(".work-log").innerText()).includes(preparing));
+        await page.emulateMedia({ reducedMotion: "reduce" });
+        ok("reduced motion leaves both the bubble and all three dots still",
+          await bubble.evaluate(el => [el, ...el.children].every(n => getComputedStyle(n).animationName === "none")));
         await text.fill("다음 작업");
         await later.click();
         await refresh(busy);
@@ -4091,7 +4097,8 @@ export async function testPhonePage(browser, ok) {
         await page.locator('.work-nav button[data-tab="assistant"]').click();
         await update({ compacting: true, events: [{ role: "user", text: "private question" }] });
         const pinned = page.locator(".work-activity-open");
-        ok("compression has a distinct live state", await pinned.innerText() === await said(page, "assistant.compacting"));
+        ok("compression has a distinct live state", await pinned.innerText() === await said(page, "assistant.compacting") &&
+          !await page.locator(".work-private .work-progress").count());
         await pinned.click();
         await update({ summarized: true, tool: "web_search" });
         await update({ summarized: true, live: "private reply" });
@@ -4266,7 +4273,8 @@ export async function testPhonePage(browser, ok) {
         await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, assistant });
         await page.locator('.work-nav button[data-tab="assistant"]').click();
         await update(fence, [{ role: "user", text: "비교해 줘" }]);
-        ok("live answer text changes the pinned indicator to writing",
+        ok("live answer text replaces the dots and changes the pinned indicator to writing",
+          !await page.locator(".work-private .work-progress").count() &&
           (await page.locator(".work-turn-status").innerText()).trim() === await said(page, "assistant.writing"));
         ok("a partial fence does not flash JSON or mount a canvas",
           await page.locator(".work-drawing").count() === 1 && !await page.locator(".work-log canvas").count() &&
@@ -4482,15 +4490,24 @@ export async function testPhonePage(browser, ok) {
         await answer(path, 200, { ...agent, key: "team-b" });
         const activity = page.locator(".work-models .work-turn-status");
         const phaseIs = async key => await activity.isVisible() && (await activity.innerText()).trim() === await said(page, key);
-        ok("the accepted question immediately shows preparation beside the team picker",
-          await phaseIs("assistant.preparing") && await activity.getAttribute("role") === "status" &&
-          await page.locator(".work-private .work-progress").isVisible());
+        const bubble = page.locator(".work-private .work-progress");
+        const preparing = await said(page, "assistant.preparing");
+        await page.emulateMedia({ reducedMotion: "no-preference" });
+        ok("the accepted question shows three staggered dots without repeating a waiting message",
+          await bubble.getAttribute("aria-label") === preparing && await bubble.getAttribute("role") === "status" &&
+          await activity.isVisible() && !(await page.locator(".work-private").innerText()).includes(preparing) &&
+          await bubble.evaluate(el => {
+            const dots = [...el.children].map(n => getComputedStyle(n));
+            return dots.length === 3 && dots.every(d => d.animationName !== "none") &&
+              new Set(dots.map(d => d.animationDelay)).size === dots.length;
+          }));
         const team = { turn: 0, lead: "Gemini", leadId: agent.agent, phase: "research", discuss: true, jobs: [
           { id: members[1].id, name: "Claude", state: "working", task: "따뜻한 국물 요리를 골라 주세요.", draft: "순두부찌개가 좋겠어요." },
           { id: members[2].id, name: "OpenAI", state: "searching", task: "간단하게 먹을 메뉴도 찾아 주세요." },
         ] };
         await reply("team-b", "working", [{ role: "user", text: words }], 1, { team });
-        ok("source lookup is shown outside the scrolling conversation", await phaseIs("team.searching") &&
+        ok("source lookup replaces the bubble and remains visible outside the log",
+          !await bubble.count() && await phaseIs("team.searching") &&
           await activity.evaluate(el => !el.closest(".work-log") && el.parentElement.scrollWidth <= el.parentElement.clientWidth));
         await snap("team-work");
         const panel = page.locator(".work-team");

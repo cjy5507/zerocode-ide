@@ -4871,12 +4871,19 @@ self.phoneAssistant = function phoneAssistant(context) {
     if (live || (waiting && !teamReport)) {
       if (!stream) {
         stream = node("article", "work-message work-stream", context.replyHead(speakerName()),
-          node("p", "work-tool-pill work-progress"), node("div", "work-prose"));
+          node("p", "work-tool-pill"), node("div", "work-prose"));
         stream.dataset.role = "assistant";
       }
       const pill = stream.children[1];
-      pill.hidden = !!live && !tool;
-      pill.textContent = tool ? progress(tool) : activityLabel() || t("assistant.preparing");
+      const phase = activityLabel();
+      const preparing = phase === t("assistant.preparing");
+      stream.firstElementChild.hidden = preparing;
+      pill.hidden = !phase || (!!live && !tool);
+      if (preparing) {
+        if (!pill.firstElementChild) pill.replaceChildren(context.waitingBubble());
+      } else {
+        pill.textContent = pill.hidden ? "" : phase;
+      }
       // Only the view eases in: live voice reads `live` itself, as it came.
       smooth(stream.lastElementChild, live, waiting && !!live, sticky);
       parts.push(stream);
@@ -4986,10 +4993,11 @@ self.phoneAssistant = function phoneAssistant(context) {
     paintSkills();
     // Any provider that names its models and efforts offers the same pill.
     const activity = activityLabel();
-    if (turnStatus.firstChild.textContent !== activity) {
+    if (turnStatus.dataset.phase !== activity) {
+      turnStatus.dataset.phase = activity;
       recordActivity(activity);
       turnStatus.firstChild.setAttribute("aria-label", `${activity} · ${t("assistant.activity")}`);
-      turnStatus.firstChild.textContent = activity;
+      turnStatus.firstChild.textContent = activity === t("assistant.preparing") ? t("assistant.activity") : activity;
       turnStatus.hidden = !activity;
     }
     optionsPill.hidden = !!activity || !offersOptions();
