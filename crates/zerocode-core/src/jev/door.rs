@@ -41,7 +41,7 @@
 //! budget, and [`count_a_hedge`] asks that one before the second request may
 //! leave.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use serde_json::{Map, Value};
@@ -500,6 +500,7 @@ pub struct Cleared {
     bytes: Vec<u8>,
     withheld_lines: usize,
     review: Option<super::learning::store::Target>,
+    rest: Option<PathBuf>,
 }
 
 impl Cleared {
@@ -524,6 +525,21 @@ impl Cleared {
             target.bind_origin(namespace, origin);
         }
         self
+    }
+
+    /// Name the file the provider's rest is kept in ([`super::rest`]) for the
+    /// program that sends these bytes, which notes there what the provider
+    /// answers. Never sent.
+    #[must_use]
+    pub fn with_rest(mut self, file: PathBuf) -> Self {
+        self.rest = Some(file);
+        self
+    }
+
+    /// The file [`Self::with_rest`] named.
+    #[must_use]
+    pub fn rest_file(&self) -> Option<&Path> {
+        self.rest.as_deref()
     }
 
     /// Prepare a bounded copy only for a request opted into local review.
@@ -647,6 +663,7 @@ pub fn may_send(row: &JevUse, asking: &Asking<'_>, mut body: Value) -> Result<Cl
         bytes: body.to_string().into_bytes(),
         withheld_lines,
         review: None,
+        rest: None,
     })
 }
 
@@ -667,6 +684,7 @@ pub fn may_check_key(asking: &Asking<'_>, body: &Value) -> Result<Cleared, Refus
         bytes: body.to_string().into_bytes(),
         withheld_lines: 0,
         review: None,
+        rest: None,
     })
 }
 

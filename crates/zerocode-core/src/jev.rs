@@ -47,6 +47,7 @@ pub mod provenance;
 pub mod questions;
 pub mod recent;
 pub mod reflex_decide;
+pub mod rest;
 pub mod score;
 pub mod shard;
 pub mod summary;

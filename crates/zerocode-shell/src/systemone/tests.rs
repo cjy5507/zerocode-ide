@@ -15,6 +15,7 @@ use super::*;
 mod latest_request;
 mod openai_json;
 mod providers;
+mod rest_holds;
 
 #[test]
 fn the_implicit_test_machine_has_no_personal_settings_or_key_source() {

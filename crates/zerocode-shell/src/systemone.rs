@@ -38,7 +38,7 @@ use zerocode_core::jev::door::{
 use zerocode_core::jev::summary::{
     CLIENT_ROUTE, HTTP_VERSION, INPUT_TOKENS, MODEL, SERVER_ERROR_CODE,
 };
-use zerocode_core::jev::{JevUse, count, memo};
+use zerocode_core::jev::{JevUse, count, memo, rest};
 
 use crate::api_routers::{Keychain, RouterKeys};
 
@@ -1030,11 +1030,35 @@ impl Wire {
         self.settings.as_deref().and_then(Path::parent)
     }
 
+    /// The file `provider`'s rest is kept in ([`rest`]): in the folder its
+    /// ledgers and the day's count live in, which zo reads and writes too.
+    fn rest_file(&self, provider: &Provider) -> Option<PathBuf> {
+        Some(
+            provider
+                .evidence_dir(&self.config_home()?.join(count::REQUESTS_DIR))
+                .join(rest::FILE),
+        )
+    }
+
+    /// Whether the provider `root`, the settings the door has read, selects
+    /// asked for quiet that has not passed, and `row` is a seat it holds:
+    /// every seat but the walk's ([`rest::held_until`]).
+    fn rest_holds(&self, row: &JevUse, root: &Value) -> bool {
+        Provider::from_root(root)
+            .ok()
+            .map(|provider| self.routed_provider(provider))
+            .and_then(|provider| self.rest_file(&provider))
+            .is_some_and(|file| {
+                rest::held_until(&file, row, crate::usage_runtime::epoch_ms_now()).is_some()
+            })
+    }
+
     /// Ask the door about one request of `row`'s, its facts read now: the
     /// person's settings, the workspace, the day's count — and, for a
     /// person's decision, its two hours ([`door::pass_within_the_hour`]),
     /// which keep no memo: a decision's every answer is a request its hours
-    /// count.
+    /// count. A seat the provider's rest holds is refused `resting` after the
+    /// door's own questions and before anything is counted.
     fn pass(
         &self,
         row: &JevUse,
@@ -1053,10 +1077,12 @@ impl Wire {
             .unwrap_or_default();
         let ask = |asking: &door::Asking<'_>| {
             let cleared = door::may_send(row, asking, body)?;
-            if row.mode_in(&root).asks() {
-                Ok(cleared)
-            } else {
+            if !row.mode_in(&root).asks() {
                 Err(Refused::Off)
+            } else if self.rest_holds(row, &root) {
+                Err(Refused::Resting)
+            } else {
+                Ok(cleared)
             }
         };
         match hour {
@@ -1317,6 +1343,15 @@ impl Wire {
             &mut server_error_code,
             &mut retry_after_ms,
         ));
+        if let Some(file) = self.rest_file(&provider) {
+            // A rest that cannot be written leaves the seats asking as before.
+            let _ = rest::note(
+                &file,
+                crate::usage_runtime::epoch_ms_now(),
+                answer.is_ok(),
+                retry_after_ms,
+            );
+        }
         if let (Some(review), Ok(body)) = (review, &answer)
             && let Ok(response) = serde_json::from_str::<Value>(body)
         {
