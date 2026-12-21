@@ -1341,7 +1341,7 @@ class DirectAssistantService extends ChangeNotifier {
   bool _voiceTurn = false;
   AssistantMemoryStore? get memory => _memory;
   bool get localResults => _localResults;
-  bool _styleUpdated = false;
+  StyleChange? _styleChange;
   WebEvidence _evidence = WebEvidence();
   bool _checkingWeb = false;
   String _skillIndex = '';
@@ -2002,6 +2002,23 @@ class DirectAssistantService extends ChangeNotifier {
     };
   }
 
+  // Rank only existing commands the person actually typed. This order
+  // belongs to the picker, never to a provider or a separate usage log.
+  List<AssistantSkill> _suggestions(ToolSession session) {
+    if (_cachedSkills.length < 2 || !session.learnStyle || session.automation != true) return _cachedSkills;
+    final uses = <String, int>{};
+    for (final turn in _history) {
+      if (turn.role != 'user' || !turn.text.startsWith('/')) continue;
+      final end = turn.text.indexOf(RegExp(r'\s'));
+      final slug = AssistantSkill.normalizeSlug(turn.text.substring(1, end < 0 ? null : end));
+      if (slug != null) uses[slug] = (uses[slug] ?? 0) + 1;
+    }
+    if (uses.isEmpty) return _cachedSkills;
+    final sorted = _cachedSkills.toList();
+    mergeSort(sorted, compare: (a, b) => (uses[b.slug] ?? 0).compareTo(uses[a.slug] ?? 0));
+    return sorted;
+  }
+
   /// The page's access sheet: the tools in their sections, and how many
   /// notes the phone keeps.
   Map<String, Object?> _access() {
@@ -2017,7 +2034,7 @@ class DirectAssistantService extends ChangeNotifier {
       'tools': permissionGroups(session),
       if (_memory != null) 'memories': _memory.count,
       'skills': [
-        for (final s in _cachedSkills) {'slug': s.slug, 'name': s.name, 'trigger': s.trigger},
+        for (final s in _suggestions(session)) {'slug': s.slug, 'name': s.name, 'trigger': s.trigger},
       ],
       'miniAppCount': _cachedMiniApps.length,
       'miniApps': [
@@ -2037,7 +2054,7 @@ class DirectAssistantService extends ChangeNotifier {
   Future<void> _refreshSkillCache() async {
     try {
       _cachedSkills = await _skills.load();
-      _skillIndex = await _skills.frozenIndex();
+      _skillIndex = AssistantSkillStore.indexFor(_cachedSkills);
     } catch (_) {
       _cachedSkills = const [];
       _skillIndex = '';
@@ -2319,6 +2336,16 @@ class DirectAssistantService extends ChangeNotifier {
     if (body == null || action is! String) return _invalid;
     if (body['key'] != _key) return _refuse('assistant-changed');
     switch (action) {
+      case 'undoStyle':
+        final change = _styleChange;
+        final memory = _memory;
+        if (change == null || memory == null || _status != 'idle' || !pageOpen()) return _refuse('action-changed');
+        final key = _key;
+        final changed = await memory.undoStyles(change, () => _key == key && _styleChange == change && pageOpen());
+        if (_key != key || _styleChange != change) return _refuse('action-changed');
+        _styleChange = null;
+        _bump();
+        return changed ? _ok(null) : _refuse('action-changed');
       case 'read':
         return _read(body);
       case 'select':
@@ -2439,6 +2466,7 @@ class DirectAssistantService extends ChangeNotifier {
     final on = body['on'];
     if (_agent == null || on is! bool) return _invalid;
     _book.automation = on;
+    if (!on) _styleChange = null;
     _book.tools.clear();
     _invalidateAppAccess();
     if (!on) {
@@ -2513,7 +2541,7 @@ class DirectAssistantService extends ChangeNotifier {
       }
     }
     _team = null;
-    _styleUpdated = false;
+    _styleChange = null;
     _evidence = WebEvidence();
     _history.clear();
     final sameOwner = thread.owner != null && thread.owner == _threadOwner(thread);
@@ -2584,7 +2612,6 @@ class DirectAssistantService extends ChangeNotifier {
                   'it returned; the person confirms on screen.',
       if (offered.containsAll(const {'skill_install', 'skill_save', 'miniapp_save'})) _skillsAndMiniAppsSystemHint,
       if (session.phoneCuAvailable) _phoneCuSystemHint,
-      if (!local && _skillIndex.isNotEmpty) 'Saved reusable skills (call skill_read before running):\n$_skillIndex',
       if (!local && _miniAppSummary.isNotEmpty)
         'Saved mini-apps in the coding workspace (frozen at session start): $_miniAppSummary',
       'Local time when this conversation began: ${now.toIso8601String()} '
@@ -2669,6 +2696,12 @@ class DirectAssistantService extends ChangeNotifier {
       if (!base.contains(followUpRule)) followUpRule,
       if (!base.contains(answerFigures)) answerFigures,
       if (profile.isNotEmpty) profile,
+      if (!_localResults && _skillIndex.isNotEmpty && offered.any((s) => s.wire == 'skill_read'))
+        'Saved reusable skills (call skill_read before running):\n$_skillIndex',
+      if (!_localResults && _memory?.preferences.learn == true && _skillIndex.isNotEmpty &&
+          offered.any((s) => s.wire == 'skill_save'))
+        'When the user explicitly corrects a recurring workflow, read the matching skill and propose '
+        'the corrected checklist through skill_save for review. Keep one-off requests and personal data out.',
     ].join(' ');
     if (offered.isEmpty) {
       final staleToolHint =
@@ -3495,7 +3528,7 @@ class DirectAssistantService extends ChangeNotifier {
     _status = 'working';
     _steps = 0;
     _voiceTurn = voiceTurn;
-    _styleUpdated = false;
+    _styleChange = null;
     _evidence = WebEvidence();
     _bump();
     _persist();
@@ -3526,6 +3559,7 @@ class DirectAssistantService extends ChangeNotifier {
     final storage = _storage;
     final from = after < 0 || after > _log.length ? 0 : after;
     final pending = _pending;
+    final change = _styleChange;
     final sharingArea = _team != null && pending?.spec.deviceAction == DeviceAction.location;
     return _ok({
       'status': _status,
@@ -3533,7 +3567,12 @@ class DirectAssistantService extends ChangeNotifier {
       'events': _log.sublist(from),
       if (_compacting) 'compacting': true,
       if (_summarized) 'summarized': true,
-      if (_styleUpdated) 'styleUpdated': true,
+      if (change != null && _status == 'idle') ...{
+        'styleUpdated': true,
+        'styleChanges': [
+          for (final value in change.values) Words.forLocale(PlatformDispatcher.instance.locale)('personal.${value.after.name}'),
+        ],
+      },
       if (_team != null) 'team': _team!.view,
       'live': _live,
       'next': _log.length,
@@ -4087,14 +4126,11 @@ class DirectAssistantService extends ChangeNotifier {
                 _sessionAllowedMcp.contains(spec.wire)) ||
             (_isPhoneCuActionTool(spec.wire) &&
                 (_phoneCuTurnLease || _sessionAllowedMcp.contains(spec.wire)));
-        if (spec.wire == 'clarify') {
+        if (!skipConfirmation && (spec.asks || spec.prepare != null)) {
           _tool = spec.wire;
           _bump();
           card = await spec.prepare?.call(args, _Runtime(this, run));
-        } else if (spec.asks && !skipConfirmation) {
-          _tool = spec.wire;
-          _bump();
-          card = await spec.prepare?.call(args, _Runtime(this, run)) ?? ToolCard(spec.wire);
+          if (spec.asks) card ??= ToolCard(spec.wire);
         }
       } catch (error) {
         refusal = _explain(error);
@@ -4159,7 +4195,6 @@ class DirectAssistantService extends ChangeNotifier {
           accessEpoch == _appAccessEpoch && pageOpen() && tools.isOn(spec)) {
         _evidence.add(output.text, read: spec.wire == 'web_fetch');
       }
-      if (spec.wire == 'remember_style') _styleUpdated = true;
       if (spec.wire == 'skill_save' || spec.wire == 'skill_install' || spec.wire == 'skill_delete') {
         await _refreshSkillCache();
         notifyListeners();
@@ -4269,7 +4304,10 @@ class _Runtime implements ToolRuntime {
     if (store == null || !allowed || _service._steps != 1 || _service._results.isNotEmpty) return false;
     final turn = _service._history.reversed.where((item) => item.role == 'user').firstOrNull;
     if (turn == null || evidence.trim().isEmpty || !turn.text.contains(evidence)) return false;
-    return store.learnStyles(choices, () => allowed);
+    final change = await store.learnStyles(choices, () => allowed);
+    if (!allowed || change == null) return false;
+    if (change.isNotEmpty) _service._styleChange = change;
+    return true;
   }
 
   @override

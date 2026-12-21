@@ -84,6 +84,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   let editor;
   let log;
   let sticky;
+  let readingPosition = null;
   // The reply still arriving: one node, its newest block patched in place.
   let stream = null;
   // Each turn drawn once, for as long as the conversation holds it.
@@ -139,7 +140,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   let tool = "";
   let card = null;
   let asking = false;
-  let styleUpdated = false;
+  let learnedStyle = null;
   let teamButton;
   let editTeam;
   let teamReport = null;
@@ -228,6 +229,24 @@ self.phoneAssistant = function phoneAssistant(context) {
     note.hidden = !key;
   };
 
+  function learningReceipt(labels) {
+    const undo = button("work-link", t("assistant.undo"), async event => {
+      if (!event.isTrusted || !undo.isConnected || undo.disabled || pending ||
+          !binding?.direct || labels !== learnedStyle) return;
+      undo.disabled = true;
+      const restored = await threadAction({ action: "undoStyle" });
+      if (!receipt.isConnected) return;
+      learnedStyle = null;
+      if (!restored) return receipt.remove();
+      haptic?.("light");
+      receipt.replaceChildren(icon("ok"), node("span", "", t("memory.undone")));
+    });
+    const receipt = node("aside", "work-learned", icon("assistant"),
+      node("span", "work-body", t("memory.learned"), node("span", "work-sub", labels)), undo);
+    receipt.setAttribute("role", "status");
+    return receipt;
+  }
+
   // One static voice mark, drawn in the same palette as the work view.
   function voiceMark() {
     const mark = node("div", "work-orb", icon("assistant"));
@@ -274,6 +293,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   }
 
   function hide() {
+    if (turns.length && sticky) readingPosition = sticky.position();
     pause(true);
     closeOptionsSheet();
     closePickerSheet();
@@ -296,6 +316,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     photo = attachment = null;
     cursor = 0;
     turns = [];
+    readingPosition = null;
     stream = null;
     drawn = new WeakMap();
     measuredDraft = null;
@@ -306,7 +327,8 @@ self.phoneAssistant = function phoneAssistant(context) {
     skillDismissed = false;
     pickedSkill = "";
     card = null;
-    asking = styleUpdated = false;
+    asking = false;
+    learnedStyle = null;
     teamReport = null;
     storage = null;
     storageNode = null;
@@ -853,6 +875,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   }
 
   function render() {
+    if (turns.length && sticky && log?.isConnected) readingPosition = sticky.position();
     root.replaceChildren();
     title = null;
     context.renameTab(displayName());
@@ -962,9 +985,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       if (event.key === "Escape" && skillBar && !skillBar.hidden) {
         event.preventDefault();
         skillDismissed = true;
-        skillBar.hidden = true;
-        skillBar.dataset.sig = "";
-        skillBar.replaceChildren();
+        hideSkills();
       }
     });
     editor.addEventListener("paste", (event) => {
@@ -1048,6 +1069,10 @@ self.phoneAssistant = function phoneAssistant(context) {
     paintIdeHint();
     draw();
     paintInput();
+    if (readingPosition) {
+      sticky.restore(readingPosition);
+      readingPosition = null;
+    }
   }
 
   function paintIdeHint() {
@@ -4888,6 +4913,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       smooth(stream.lastElementChild, live, waiting && !!live, sticky);
       parts.push(stream);
     } else stream = null;
+    if (learnedStyle) parts.push(learningReceipt(learnedStyle));
     if (storage && canShowStorage()) {
       const sig = storageKey(storage);
       if (storageNode?.sig !== sig) storageNode = { sig, node: storageCard(storage, "chat") };
@@ -4907,22 +4933,22 @@ self.phoneAssistant = function phoneAssistant(context) {
     return resolved.startsWith("tool.") ? t("assistant.thinking") : t("tool.working", { tool: resolved });
   }
 
+  function hideSkills() {
+    if (!skillBar || skillBar.hidden) return;
+    skillBar.hidden = true;
+    skillBar.dataset.sig = "";
+    skillBar.replaceChildren();
+  }
+
   function paintSkills() {
     if (!skillBar) return;
-    if (pickedSkill && text.startsWith(pickedSkill)) {
-      skillBar.hidden = true;
-      skillBar.dataset.sig = "";
-      skillBar.replaceChildren();
-      return;
-    }
+    if (pickedSkill && text.startsWith(pickedSkill)) return hideSkills();
     if (!text.startsWith("/")) {
       pickedSkill = "";
       skillDismissed = false;
     }
     if (skillDismissed || binding?.direct !== true || !Array.isArray(binding.skills) || !binding.skills.length || !text.startsWith("/")) {
-      skillBar.hidden = true;
-      skillBar.dataset.sig = "";
-      skillBar.replaceChildren();
+      hideSkills();
       return;
     }
     const q = text.slice(1).trim().toLowerCase();
@@ -4932,12 +4958,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       const trigger = String(skill?.trigger ?? "").toLowerCase();
       return slug && (!q || slug.includes(q) || name.includes(q) || trigger.includes(q));
     }).slice(0, 6);
-    if (!matches.length) {
-      skillBar.hidden = true;
-      skillBar.dataset.sig = "";
-      skillBar.replaceChildren();
-      return;
-    }
+    if (!matches.length) return hideSkills();
     const sig = matches.map((skill) => `${skill.slug}\0${skill.name ?? ""}`).join("\n");
     if (skillBar.dataset.sig !== sig) {
       skillBar.dataset.sig = sig;
@@ -4949,9 +4970,7 @@ self.phoneAssistant = function phoneAssistant(context) {
           skillDismissed = true;
           text = editor.value = pickedSkill;
           failure = "";
-          skillBar.hidden = true;
-          skillBar.dataset.sig = "";
-          skillBar.replaceChildren();
+          hideSkills();
           paintInput();
           editor.focus();
         });
@@ -5096,7 +5115,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       note.hidden = false;
     } else say(failure || (!binding.direct && pcUnavailable() ? "list.offline"
       : liveVoice ? "assistant.liveReady" : listening ? "assistant.listening" : pending && !waiting ? "instruct.sending"
-      : checking === "call" ? "call.starting" : styleUpdated && !text.trim() && !waiting ? "memory.learned" : ""));
+      : checking === "call" ? "call.starting" : learnedStyle === "" && !text.trim() && !waiting ? "memory.learned" : ""));
     const switchBtn = ideHint?.querySelector("[data-switch-phone]");
     if (switchBtn) switchBtn.disabled = pending || !!binding?.inCall;
   }
@@ -5140,7 +5159,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     const start = generation;
     pending = true;
     clearTimeout(timer);
-    styleUpdated = false;
+    learnedStyle = null;
     failure = "";
     clearStorage(true);
     paintInput();
@@ -5214,7 +5233,8 @@ self.phoneAssistant = function phoneAssistant(context) {
     if (status === 200 && value?.page) {
       if (!optionsDialog?.isConnected) adopt(value);
       const page = value.page;
-      styleUpdated = binding.direct && page.styleUpdated === true && page.status === "idle";
+      learnedStyle = binding.direct && page.styleUpdated === true && page.status === "idle"
+        ? (Array.isArray(page.styleChanges) ? page.styleChanges.join(" · ") : "") : null;
       const team = binding.direct && Array.isArray(page.team?.jobs) && page.team.jobs.some(job => job.task) ? page.team : null;
       const signature = team ? JSON.stringify(team) : null;
       const teamChanged = signature !== (teamReport?.signature ?? null);
@@ -5990,13 +6010,14 @@ self.phoneAssistant = function phoneAssistant(context) {
     }
   }
 
-  function open() {
+  function open(mount) {
     visible = true;
     root = node("section", "work-private");
+    // Measure the log with its final viewport before restoring the reader.
+    mount(root);
     render();
     void read();
     if (binding?.hasCall && !isPairedIde()) void callAction("callStatus");
-    return root;
   }
 
   function resume() {

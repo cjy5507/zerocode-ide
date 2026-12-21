@@ -7243,6 +7243,107 @@ export async function testPhonePage(browser, ok) {
       return { x: box.left + box.width * 0.5, y: box.top + box.height * 0.78 };
     });
 
+    await scene(ok, "learned preferences are explained and reversible without sending another prompt", async () => {
+      const phone = await appPhone(browser, { bundle, viewport: {width:320,height:640} });
+      const {page,answer,sent} = phone;
+      const agent = {...mobile,automation:true};
+      const endpoint = "/api/assistant";
+      try {
+        await answer("/api/status",200,{name:"PC"});
+        await answer("/api/panes",200,{...listOf(NOW,false,[]),workVersion:2,assistant:agent});
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
+        await answer(endpoint,200,{...agent,page:{...quiet(1,[{role:"assistant",text:"좋아요."}]),
+          styleUpdated:true,styleChanges:["짧게","결론부터"]}});
+        const note = page.locator('.work-private .work-log .work-learned[role="status"]');
+        ok("only the fixed style labels and undo are shown", await note.isVisible() &&
+          (await note.innerText()).includes("짧게 · 결론부터") && await note.locator("button").count()===1);
+        await note.locator("button").click();
+        const calls = (await sent()).filter(m=>m.path===endpoint && m.body.action!=="read");
+        ok("one undo carries only the current key and the action",
+          calls.length===1 && calls[0].body.key===agent.key && calls[0].body.action==="undoStyle" &&
+          Object.keys(calls[0].body).length===2);
+        await answer(endpoint,200,{...agent,page:null});
+        ok("undo keeps the conversation and an acknowledgement in place",
+          !await note.locator("button").count() && (await note.innerText()).includes(await said(page, "memory.undone")) &&
+          (await page.locator(".work-log").innerText()).includes("좋아요.") && !phone.faults.length);
+      } finally { await phone.close(); }
+    });
+
+    await scene(ok, "outside tap closes the current sheet without activating the surface underneath", async () => {
+      const phone = await appPhone(browser, { bundle, viewport: {width:390,height:844} });
+      const {page,answer,sent}=phone;
+      const assistant = { ...mobile, automation:true, providers:[...mobile.providers,{id:"direct:gemini",name:"Gemini"}] };
+      try {
+        await answer("/api/status",200,{name:"PC"});
+        await answer("/api/panes",200,{...listOf(NOW,false,[]),workVersion:2,assistant});
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
+        await answer("/api/assistant",200,{...assistant,page:quiet()});
+        const picker = page.locator(".work-team-pick");
+        const dialog = page.locator("dialog.work-sheet[open]");
+        await picker.click();
+        await dialog.waitFor({state:"visible"});
+        await page.mouse.click(60,12);
+        await dialog.waitFor({state:"detached", timeout:1500}).catch(()=>{});
+        ok("a tap above the sheet dismisses it without a send or changing the team",
+          !await dialog.count() && (await sent()).every(m=>m.body?.action!=="setTeam" && m.body?.action!=="send"));
+        ok("the tab bar remains available and errors stay out of the page",
+          await picker.isVisible() && !phone.faults.length);
+      } finally {await phone.close();}
+    });
+
+    await scene(ok, "reading position and navigation feedback stay local to the visible conversation", async () => {
+      const phone = await appPhone(browser, { bundle, viewport: {width: 390, height: 844} });
+      const { page, answer, sent } = phone;
+      const assistant = { ...mobile, automation:true };
+      const endpoint = "/api/assistant";
+      const read = (events = []) => answer(endpoint, 200, { ...assistant, page: quiet(20, events) });
+      const tab = id => page.locator(`.work-nav button[data-tab="${id}"]`);
+      const log = page.locator(".work-private .work-log");
+      try {
+        await answer("/api/status", 200, {name:"PC"});
+        await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion:2, assistant });
+        await tab("assistant").click();
+        const turns = Array.from({length:20}, (_, i) => ({role:i%2?"assistant":"user", text:`${i+1} · original message\n\nKeep this paragraph in view.`}));
+        await read(turns);
+        await page.clock.runFor(400);
+        await log.evaluate(el => { el.scrollTop = el.clientHeight; });
+        await page.clock.runFor(100);
+        const top = await log.evaluate(el => el.scrollTop);
+        await tab("settings").click();
+        await tab("assistant").click();
+        await read();
+        await page.clock.runFor(400);
+        const returned = await log.evaluate(el => el.scrollTop);
+        ok("switching away and back preserves the paragraph being read", top > 0 && Math.abs(returned-top) <= 1, JSON.stringify({top,returned}));
+        const cdp = await enableTouch(phone);
+        const y = Math.round((await openPoint(page, ".work-log")).y);
+        const drag = (type,x) => cdp.send("Input.dispatchTouchEvent", {type,
+          touchPoints: type==="touchCancel" ? [] : [{x,y,id:0,radiusX:8,radiusY:8,force:1}]});
+        const position = () => page.locator(".work-private").evaluate(el => el.getBoundingClientRect().left);
+        const settle = () => page.locator(".work-private").evaluate(el => Promise.all(el.getAnimations().map(a => a.finished)));
+        await settle();
+        const before = await position();
+        const calls = (await sent()).length;
+        await drag("touchStart",250);
+        await drag("touchMove",200);
+        await page.clock.runFor(32);
+        const during = await position();
+        await drag("touchCancel",200);
+        await settle();
+        const after = await position();
+        ok("a partial swipe follows the finger and cancels without navigation or a request",
+          during < before && Math.abs(after-before) < 1 && (await sent()).length === calls &&
+          (await currentView(page)).view === "assistant", JSON.stringify({before,during,after}));
+        await page.emulateMedia({reducedMotion:"reduce"});
+        await drag("touchStart",250);
+        await drag("touchMove",200);
+        await page.clock.runFor(32);
+        ok("reduced motion keeps the conversation still under the finger", Math.abs(await position()-before)<1);
+        await drag("touchCancel",200);
+        ok("navigation motion does not throw", !phone.faults.length, phone.faults.join());
+      } finally { await phone.close(); }
+    });
+
     await scene(ok, "guarded horizontal swipe: paired Work/Assistant/Settings order, no wrap, draft + voice privacy, zero side effects, and tap/keyboard intact", async () => {
       const phone = await appPhone(browser, { bundle });
       const { page, answer, sent } = phone;

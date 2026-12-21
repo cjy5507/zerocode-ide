@@ -327,6 +327,78 @@ void main() {
       expect(systemPrompt, contains('/daily-brief: Morning planning'));
     });
 
+    test('slash suggestions learn from this chat only while learning is on', () async {
+      final vault = FakeVault();
+      final skills = AssistantSkillStore(vault);
+      for (final slug in ['brief', 'plan']) {
+        await skills.save(AssistantSkill(
+          slug: slug, name: slug, trigger: slug, steps: 'List the actions', updatedAtMs: slug == 'brief' ? 1 : 2,
+        ));
+      }
+      final direct = await phoneService(provider, vault: vault, grantAccess: true);
+      List<String> suggestions() => [for (final row in direct.describe()['skills']) row['slug'] as String];
+      for (final text in ['/plan today', '/brief', '/plan tomorrow']) {
+        provider.replies.add(chatText('/brief'));
+        await post(direct, {'action': 'send', 'text': text});
+        await settled(direct);
+      }
+      expect(suggestions(), ['plan', 'brief']);
+      await direct.memory!.configure(const AssistantPreferences(learn: false));
+      expect(suggestions(), ['brief', 'plan']);
+      await direct.memory!.configure(const AssistantPreferences());
+      await post(direct, {'action': 'newThread'});
+      expect(suggestions(), ['brief', 'plan']);
+    });
+
+    test('a review cannot overwrite a skill edited from the drawer or resurrect one that was deleted', () async {
+      final vault = FakeVault();
+      final skills = AssistantSkillStore(vault);
+      const original = AssistantSkill(slug: 'brief', name: 'Brief', trigger: 'Morning', steps: 'One', updatedAtMs: 1);
+      await skills.save(original);
+      final direct = await phoneService(provider, vault: vault, grantAccess: true);
+      provider.replies
+        ..add(chatCall('edit', 'skill_save', {'slug':'brief','name':'Brief','trigger':'Morning','steps':'Two'}))
+        ..add(chatText('No changes.'));
+      await post(direct, {'action': 'send', 'text': 'Update /brief'});
+      final id = (await settled(direct))['pendingAction']['actionId'];
+      await skills.delete('brief');
+      await post(direct, {'action': 'confirmTool', 'actionId': id});
+      await settled(direct);
+      expect(await skills.get('brief'), isNull);
+    });
+
+    test('a corrected workflow is reviewed and the next prompt uses only the current skill', () async {
+      final vault = FakeVault();
+      final skills = AssistantSkillStore(vault);
+      const original = AssistantSkill(slug: 'brief', name: 'Brief', trigger: 'Old trigger', steps: 'First steps', updatedAtMs: 1);
+      await skills.save(original);
+      final direct = await phoneService(provider, vault: vault, grantAccess: true);
+      const update = {'slug': 'brief', 'name': 'Brief', 'trigger': 'Revised trigger', 'steps': 'Summarize decisions first'};
+      Future<Map> propose() async {
+        provider.replies.add(chatCall('edit', 'skill_save', update));
+        await post(direct, {'action': 'send', 'text': 'Update /brief to lead with decisions'});
+        final pending = await settled(direct);
+        expect(pending['status'], 'asking');
+        expect(pending['pendingAction']['reason'], contains(update['steps']));
+        return pending['pendingAction'] as Map;
+      }
+      final first = await propose();
+      expect((await skills.get('brief'))!.steps, original.steps);
+      provider.replies.add(chatText('Cancelled.'));
+      await post(direct, {'action': 'cancelTool', 'actionId': first['actionId']});
+      await settled(direct);
+      expect((await skills.get('brief'))!.steps, original.steps);
+      final second = await propose();
+      provider.replies.add(chatText('Updated.'));
+      await post(direct, {'action': 'confirmTool', 'actionId': second['actionId']});
+      await settled(direct);
+      expect((await skills.get('brief'))!.steps, update['steps']);
+      final system = provider.asked.last.body['messages'][0]['content'] as String;
+      expect(system, contains('Revised trigger'));
+      expect(system, isNot(contains('Old trigger')));
+      expect((await direct.apply({'action': 'confirmTool', 'actionId': second['actionId'], 'key': direct.key})).status, 409);
+    });
+
     test('clarify pauses with tap options, rejects invalid choice with 400, and resumes on valid choice', () async {
       final direct = await phoneService(provider, grantAccess: true);
       provider.replies

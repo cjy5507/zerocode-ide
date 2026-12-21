@@ -174,7 +174,7 @@ class AssistantSkillStore {
     return skills.where((s) => s.slug == cleanSlug).firstOrNull;
   }
 
-  Future<AssistantSkill> save(AssistantSkill skill) => _serial.run(() async {
+  Future<AssistantSkill> save(AssistantSkill skill, {bool Function(AssistantSkill?)? current}) => _serial.run(() async {
     final validated = AssistantSkill.validated(
       slug: skill.slug,
       name: skill.name,
@@ -186,6 +186,8 @@ class AssistantSkillStore {
       throw const FormatException('invalid skill');
     }
     final existing = await load();
+    final prior = existing.where((one) => one.slug == validated.slug).firstOrNull;
+    if (current != null && !current(prior)) throw StateError('skill changed');
     final next = [
       for (final one in existing)
         if (one.slug != validated.slug) one,
@@ -210,8 +212,9 @@ class AssistantSkillStore {
     return true;
   });
 
-  Future<String> frozenIndex({int maxChars = 1200}) async {
-    final skills = await load();
+  Future<String> frozenIndex({int maxChars = 1200}) async => indexFor(await load(), maxChars: maxChars);
+
+  static String indexFor(List<AssistantSkill> skills, {int maxChars = 1200}) {
     if (skills.isEmpty || maxChars <= 0) return '';
     final buffer = StringBuffer();
     for (final skill in skills.reversed) {

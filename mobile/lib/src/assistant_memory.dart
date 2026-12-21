@@ -97,6 +97,9 @@ enum ReplyStyle {
   static Iterable<ReplyStyle> forAspect(ReplyAspect aspect) => values.where((s) => s.aspect == aspect);
 }
 
+/// The last choice for each changed setting, never conversation text.
+typedef StyleChange = Map<ReplyAspect, ({ReplyStyle? before, ReplyStyle after})>;
+
 /// One profile for the phone, independent of transport, account and thread.
 /// Personal text and the fixed vocabulary of response styles have separate scopes.
 class AssistantPreferences {
@@ -202,19 +205,35 @@ class AssistantMemoryStore {
     await _write(_notes, AssistantPreferences.fromJson(value.toJson()));
   });
 
-  Future<bool> learnStyles(Iterable<ReplyStyle> choices, bool Function() current) => _serial.run(() async {
+  Future<StyleChange?> learnStyles(Iterable<ReplyStyle> choices, bool Function() current) => _serial.run(() async {
     await _read();
-    if (!current() || !_preferences.learn || choices.isEmpty) return false;
-    if (choices.every((choice) => _preferences.styles[choice.aspect] == choice)) return true;
-    await _write(
-      _notes,
-      AssistantPreferences.fromJson({
-        ..._preferences.toJson(),
-        for (final choice in choices) choice.aspect.name: choice.name,
-      }),
-    );
+    if (!current() || !_preferences.learn || choices.isEmpty) return null;
+    final changed = {
+      for (final choice in choices)
+        if (_preferences.styles[choice.aspect] != choice)
+          choice.aspect: (before: _preferences.styles[choice.aspect], after: choice),
+    };
+    if (changed.isNotEmpty) await _applyStyles(changed, undo: false);
+    return changed;
+  });
+
+  Future<bool> undoStyles(StyleChange change, bool Function() current) => _serial.run(() async {
+    await _read();
+    if (!current() || change.entries.any((e) => _preferences.styles[e.key] != e.value.after)) return false;
+    await _applyStyles(change, undo: true);
     return true;
   });
+
+  // Merge just these axes into the latest profile. A later note, permission
+  // switch or unrelated edit must survive an undo.
+  Future<void> _applyStyles(StyleChange change, {required bool undo}) => _write(
+    _notes,
+    AssistantPreferences.fromJson({
+      ..._preferences.toJson(),
+      for (final entry in change.entries)
+        entry.key.name: undo ? entry.value.before?.name : entry.value.after.name,
+    }),
+  );
 
   Future<MemoryNote> save(String raw) => _serial.run(() async {
     final text = sanitizeNote(raw);
@@ -383,7 +402,9 @@ class AssistantThread {
     final thread = AssistantThread(
       id: json['id'] as String,
       at: json['at'] as int,
-      system: system is String && !system.contains('Saved personal notes about the person (frozen at session start):')
+      system: system is String &&
+              !system.contains('Saved personal notes about the person (frozen at session start):') &&
+              !system.contains('Saved reusable skills (call skill_read before running):')
           ? system : null,
       log: [
         for (final entry in log)

@@ -259,7 +259,7 @@ abstract class ToolRuntime {
 }
 
 typedef ToolRun = Future<ToolOutput> Function(Map<String, dynamic> args, ToolRuntime rt, ToolCard? card);
-typedef ToolPrepare = Future<ToolCard> Function(Map<String, dynamic> args, ToolRuntime rt);
+typedef ToolPrepare = Future<ToolCard?> Function(Map<String, dynamic> args, ToolRuntime rt);
 
 /// What decides, per conversation, which tools exist: the platform, an
 /// opted-in mailbox, a notes store, and the person's explicit phone access
@@ -985,8 +985,7 @@ Future<ToolOutput> _skillRead(Map<String, dynamic> args, ToolRuntime rt, ToolCar
   return say(jsonEncode(skill.toJson()));
 }
 
-Future<ToolOutput> _skillSave(Map<String, dynamic> args, ToolRuntime rt, ToolCard? _) async {
-  final store = _skillsOf(rt);
+AssistantSkill _proposedSkill(Map<String, dynamic> args, ToolRuntime rt) {
   final skill = AssistantSkill.validated(
     slug: args['slug'] as String,
     name: args['name'] as String,
@@ -997,7 +996,24 @@ Future<ToolOutput> _skillSave(Map<String, dynamic> args, ToolRuntime rt, ToolCar
   if (skill == null) {
     throw const ToolInputError('slug, name, trigger, and steps must be valid and non-empty.');
   }
-  final saved = await store.save(skill);
+  return skill;
+}
+
+// Creating a requested skill still takes one step. Replacing a workflow
+// always shows the proposed instructions before changing the saved copy.
+Future<ToolCard?> _skillReview(Map<String, dynamic> args, ToolRuntime rt) async {
+  final next = _proposedSkill(args, rt);
+  final prior = await _skillsOf(rt).get(next.slug);
+  if (prior == null) return null;
+  return ToolCard('/${next.slug} · ${next.name}', detail: '${next.trigger}\n\n${next.steps}', data: prior);
+}
+
+Future<ToolOutput> _skillSave(Map<String, dynamic> args, ToolRuntime rt, ToolCard? card) async {
+  final before = card?.data as AssistantSkill?;
+  final saved = await _skillsOf(rt).save(
+    _proposedSkill(args, rt),
+    current: (prior) => rt.allowed && jsonEncode(prior?.toJson()) == jsonEncode(before?.toJson()),
+  );
   return say('Saved skill /${saved.slug}.');
 }
 
@@ -1889,7 +1905,10 @@ final assistantTools = <ToolSpec>[
     group: ToolGroup.device,
     tier: 1,
     confirm: false,
-    description: 'Saves or updates a reusable assistant skill automatically on this phone with a slug, trigger, and checklist.',
+    description: 'Save a reusable skill when requested. An edit to an existing skill requires approval. '
+        'Show the complete revised steps and keep private details and credentials out of them.',
+    prepare: _skillReview,
+    askKey: 'tool.reviewSkill',
     params: [
       ToolParam('slug', 'Short lowercase id like morning-brief.', maxLength: 32),
       ToolParam('name', 'Short human title.', maxLength: 80),

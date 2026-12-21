@@ -13,7 +13,10 @@ grant access. A PC connection adds **Work**; it is not required for chat.
 Tap a tab or swipe across the middle of a top-level screen. Swipe left for
 the next tab and right for the previous one. The tabs stop at either end.
 When entering text, selecting a message or using a sheet, use its controls
-instead. Switching tabs keeps the draft and stops live voice capture.
+instead. Switching tabs keeps the draft and reading position and stops
+live voice capture. Swipe back before letting go to stay where you are.
+Tap outside an unedited sheet to close it. Reduce Motion keeps the gestures
+and skips the sliding animation.
 
 ## Pair and review work
 
@@ -172,6 +175,20 @@ internet. Only use keyless HTTP with a literal local IP on a trusted network:
 it leaves messages and tool results unencrypted in transit. Use HTTPS for
 private data. Whether a model can use tools or images depends on the model
 and server.
+
+### Learning from corrections
+
+When phone access and **Learn from chats** are on, ask for a lasting
+preference, such as shorter replies. The assistant shows the settings it
+changed. Tap **Undo** before your next request to revert that change.
+Other preferences and personal notes stay in place. The phone uses the
+commands you typed in the current conversation to sort the suggestions
+shown when you type \`/\`. It keeps no separate usage log.
+
+To change how a saved skill works, describe the correction. When the
+assistant proposes replacing that skill, review the new steps and approve
+or cancel. After a change the assistant can use the new instructions in
+the same chat. The review itself needs no separate background model call.
 
 ### Voice and phone actions
 
