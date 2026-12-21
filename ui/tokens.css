@@ -2801,15 +2801,15 @@
   --tab-group-split-divider: #71717a;
   --tab-group-split-divider-strong: #a1a1aa;
 
-  /* Conversation colors are scoped separately from the terminal and the new-chat surface. */
-  /* 2차 A (시안 10): the floor, so the centre stands one step under the
-   * panels around it as Geist's material order has it, not as a lighter slab. */
+  /* A page a person talks to an agent on — the start page, the conversation,
+   * a helper's page — binds its ground, sheet and rule to these (shell.css). */
   --chat-page-ground: var(--gray-200);
   --chat-page-sheet: var(--gray-400);
   --chat-page-rule: var(--gray-alpha-400);
   --chat-page-radius: 20px;
   --chat-page-send: 36px;
   --chat-page-type: 15px;
+  /* At the root, what the terminal's screen wears (시안 10, `--term-screen-bg`). */
   --chat-ground: var(--surface-deck);
   --chat-bubble: var(--gray-400);
   --chat-bubble-ink: var(--ink-chalk);
@@ -2821,10 +2821,9 @@
   --chat-sheet-edge: var(--edge-rule);
   --chat-divider: var(--gray-300);
   --chat-work-ink: var(--ink-mist);
-  /* The extension's send button is the agent's own colour with ivory on it;
-   * its dots are one green and one red whatever the theme. */
-  --chat-send-bg: var(--chat-accent);
-  --chat-send-ink: #faf9f5;
+  /* The default send and labelled queue follow the theme's text contrast. */
+  --chat-send-bg: var(--ink-chalk);
+  --chat-send-ink: var(--surface-deck);
   --chat-send-stop-bg: var(--ink-figure);
   --chat-send-stop-ink: var(--surface-abyss);
   --chat-link: var(--ai-accent);
@@ -2861,9 +2860,6 @@
   --chat-dot-failed: #c74e39;
   --chat-tool-bg: color-mix(in srgb, var(--ink-chalk) 4%, transparent);
   --chat-code-bg: var(--surface-raised);
-  /* The code ground as it reads on the page, opaque: a long block's bar stays
-   * at the list's top while its code passes under it (2026-11-10). */
-  --chat-code-bar-bg: var(--chat-code-bg);
   /* How tall a long block of code stands before 「전체 보기 (N줄)」: about a
    * screen's third, Streamdown's default. */
   --chat-code-clip: 400px;
@@ -2896,7 +2892,6 @@
   --chat-dot-halo: 3px;
   --chat-gutter: 30px;
   --chat-row-pad: 8px;
-  --chat-rail-x: 12px;
   --chat-rail-dot-x: 9px;
   --chat-rail-dot-y: 7px;
   /* Round, as T3 Code's and the Claude app's send are (2026-11-08); the
@@ -2915,10 +2910,9 @@
   --chat-focus-ring: 3px;
   --chat-accent: var(--ai-accent);
   --agent-accent-claude: #d97757;
-  /* Claude Code's send is its clay, a shade under its accent, in both
-   * themes (`--app-claude-clay-button-orange`, fixed on the extension's
-   * root); every other agent's send is its accent. */
+  /* Claude's arrow uses the extension's clay and ivory in both themes. */
   --agent-send-claude: #c6613f;
+  --agent-send-ink-claude: #faf9f5;
   --agent-accent-codex: #10a37f;
   --agent-accent-zo: #8b7cf6;
   --agent-accent-antigravity: #4e8cf7;
@@ -2951,7 +2945,6 @@
   --chat-list-pad-top: 20px;
   --chat-list-pad-bottom: 40px;
   --chat-person-pad-top: 14px;
-  --chat-person-pad-bottom: 12px;
   --chat-status-h: 1.85em;
   --chat-status-in: 300ms;
   /* A step is one line (t-15682): a 30px row whose state dot stands centred in
@@ -2964,7 +2957,6 @@
   --chat-status-ring: 12px;
   --chat-status-ring-stroke: 2px;
   /* Panel and navigation geometry. */
-  --chat-panel-radius: 10px;
   --chat-said-max: 80%;
   --chat-bubble-radius: var(--chat-page-radius);
   --chat-turn-rail-w: 26px;
@@ -3012,7 +3004,6 @@
   --chat-step-size: max(var(--text-xs), calc(var(--chat-prose-size) - 1px));
   --chat-step-size-narrow: max(var(--text-xs), calc(var(--chat-read-size-narrow) - 1px));
   --chat-copy-size: 20px;
-  --chat-copy-pad: 2px;
   --chat-composer-pad-y: 10px;
   --chat-composer-pad-x: 14px;
   --chat-composer-max-h: 200px;
@@ -3635,10 +3626,6 @@
   --chat-sheet-edge: var(--edge-rule);
   --chat-divider: var(--gray-300);
   --chat-work-ink: var(--ink-mist);
-  --chat-send-bg: var(--chat-accent);
-  --chat-send-ink: #faf9f5;
-  --chat-send-stop-bg: var(--ink-figure);
-  --chat-send-stop-ink: var(--surface-abyss);
   /* On paper the accent alone read 4.22:1 on the page (t-82195 C11): a link
    * leans 78% of the way the step's argument always did, 5.75:1, and the
    * argument is the link's ink. */
@@ -3655,12 +3642,10 @@
   --chat-dot-failed: #c74e39;
   --chat-tool-bg: color-mix(in srgb, var(--ink-chalk) 3%, transparent);
   --chat-code-bg: var(--background-200);
-  --chat-code-bar-bg: var(--chat-code-bg);
   --chat-arg-ink: var(--chat-link);
   --chat-rail-tick: color-mix(in srgb, var(--ink-mist) 30%, transparent);
   --chat-accent: var(--ai-accent);
   --agent-accent-claude: #c8643a;
-  --agent-send-claude: #c6613f;
   --agent-accent-codex: #0e8a6c;
   --agent-accent-zo: #6b5fd6;
   --agent-accent-antigravity: #2f6fdb;

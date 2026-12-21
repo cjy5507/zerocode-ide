@@ -152,6 +152,7 @@ import { testRightColumnGeist } from "./right-column-geist.mjs";
 import { testDialogShellsGeist } from "./dialog-shells-geist.mjs";
 import { testPhoneAwake } from "./phone-awake.mjs";
 import { testChatList, testChatListKeyed, testNewChat, testNewChatStart } from "./chat-list.mjs";
+import { testConversationSurfaces } from "./conversation-surfaces.mjs";
 import { testSelfAct } from "./self-act.mjs";
 import { testComputerShare } from "./computer-share.mjs";
 import { testExplain } from "./explain.mjs";
@@ -749,6 +750,8 @@ suite("chat-list", ({ browser, origin, ok }) => testChatList(browser, origin, ok
 suite("chat-list-keyed", ({ browser, origin, ok }) => testChatListKeyed(browser, origin, ok));
 suite("new-chat", ({ browser, origin, ok }) => testNewChat(browser, origin, ok));
 suite("new-chat-start", ({ browser, origin, ok }) => testNewChatStart(browser, origin, ok));
+// One ground, one box and one send wherever a person talks to an agent: the start page, the conversation, a helper's page (2026-12-21).
+suite("conversation-surfaces", ({ browser, origin, ok }) => testConversationSurfaces(browser, origin, ok));
 /* IDE design pass 2 B at five widths, in dark and light. */
 suite("pass2-b-fit", ({ browser, origin, ok }) => testPassTwoBFit(browser, origin, ok));
 /* ZeroCode's own window as a Computer Use target: the page's half (t-73906). */
