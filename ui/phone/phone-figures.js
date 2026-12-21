@@ -152,9 +152,11 @@ self.phoneFigures = (() => {
 
   return function figure(block, open, raw, { node, button, t, device }) {
     const lang = block.lang.toLowerCase();
-    if (open && !block.closed && VISUAL.test(lang)) return node("aside", "work-drawing", t("figure.drawing"));
+    const interactive = lang === "comparison" && self.phoneComparison;
+    if (open && !block.closed && (interactive || VISUAL.test(lang))) return node("aside", "work-drawing", t("figure.drawing"));
     if (!block.closed || block.text.length > 48000) return null;
     const code = block.text.trim();
+    if (interactive) return interactive(code, { node, button, t });
     const mermaid = lang === "mermaid";
     const trace = block.bars === null && sketch(block.text);
     const spec = block.bars || (mermaid ? parseMermaidChart(code) : VISUAL.test(lang) && parseChartJson(code));

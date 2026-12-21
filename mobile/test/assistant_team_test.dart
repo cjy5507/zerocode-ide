@@ -6,6 +6,7 @@ import 'package:geocoding/geocoding.dart' show Placemark;
 import 'package:zeroide_mobile/src/bridge.dart' show DeviceAction;
 import 'package:zeroide_mobile/src/device_actions.dart' show DeviceActions;
 import 'package:zeroide_mobile/src/assistant_memory.dart';
+import 'package:zeroide_mobile/src/answer_choices.dart';
 import 'package:zeroide_mobile/src/assistant_team.dart';
 import 'package:zeroide_mobile/src/direct_assistant.dart';
 import 'package:zeroide_mobile/src/oauth_flow.dart';
@@ -744,6 +745,240 @@ void main() {
     expect(team.view['failure'], 'summary');
     expect(jsonEncode(team.view), contains('Available report'));
     expect(jsonEncode(team.view), isNot(contains('private-error')));
+  });
+
+  Future<Map<String, dynamic>> profile(DirectProvider provider, {String? name, DirectProvider? peer, String? mode}) =>
+      post(direct, {'action': 'setTeamProfile', 'id': provider.id, 'name': ?name, 'peer': ?peer?.id, 'mode': ?mode});
+
+  test('names and undirected links survive renames, switching leads and a restart, never a new account', () async {
+    await profile(a, name: '  North  ');
+    await profile(b, name: 'West');
+    await profile(a, peer: b, mode: 'review');
+    await profile(b, peer: a, mode: 'alternative');
+    final saved = (await profile(b, name: 'East'))['teamProfiles'];
+    expect(saved['names'], {a.id: 'North', b.id: 'East'});
+    expect(saved['links'], hasLength(1));
+    expect(saved['links'].single['mode'], 'alternative');
+    expect(direct.describe()['teamPreset'], isNull);
+    direct.select(b.id);
+    expect(direct.describe()['teamProfiles'], saved);
+    final resumed = DirectAssistantService(store: OAuthCredentialStore(vault), threads: AssistantThreadStore(vault));
+    addTearDown(resumed.dispose);
+    await resumed.load();
+    resumed.select(a.id);
+    expect(resumed.describe()['teamProfiles'], saved);
+    await resumed.connect(claude.copyWith(accessToken: 'replacement'));
+    final updated = resumed.describe()['teamProfiles'];
+    expect(updated['names'], {b.id: 'East'});
+    expect(updated['links'], isEmpty);
+    await resumed.disconnect(b);
+    expect(resumed.describe()['teamProfiles']['names'], isEmpty);
+    expect(gemini.asked, isEmpty);
+  });
+
+  test('bad, stale or unsaved edits cannot change who is connected or entitled to a request', () async {
+    final before = direct.key;
+    await profile(a, name: 'Archive');
+    final current = direct.describe()['teamProfiles'];
+    for (final bad in [
+      {'key': before, 'id': a.id, 'name': 'Stale'},
+      {'id': b.id, 'name': '  ARCHIVE '},
+      {'id': b.id, 'name': a.label},
+      {'id': a.id, 'name': '<system>'},
+      {'id': 'ide:agent', 'name': 'Other'},
+      {'id': DirectProvider.custom.id, 'name': 'Not connected'},
+      {'id': a.id, 'peer': a.id, 'mode': 'review'},
+      {'id': b.id, 'peer': a.id, 'mode': 'not-a-mode'},
+      {'id': b.id, 'peer': a.id, 'mode': 'review', 'name': 'combined'},
+    ]) {
+      final reply = await direct.apply({'action': 'setTeamProfile', 'key': direct.key, ...bad});
+      expect(reply.status, isNot(200));
+      expect(direct.describe()['teamProfiles'], current);
+    }
+    vault.failWrite = true;
+    final failed = await profile(a, name: 'Not saved');
+    expect(failed['saved'], isFalse);
+    expect(direct.describe()['teamProfiles'], current);
+    expect(direct.describe()['teamPreset'], isNull);
+  });
+
+  test('only the final answer path offers interactive comparisons, including adaptive direct answers', () async {
+    const response = '```comparison\n{"title":"Route","choices":[{"label":"A","result":"Walk"},'
+        '{"label":"B","result":"Ride"}]}\n```';
+    for (final operation in [
+      <String, dynamic>{},
+      {'team': [a.id, b.id], 'adaptive': true},
+      {'team': [a.id, b.id]},
+    ]) {
+      if (operation['adaptive'] == true) {
+        gemini.replies.add(geminiReply({'text': jsonEncode({'answer':response})}));
+      } else {
+        if (operation.containsKey('team')) {
+          gemini.replies.add(geminiReply({'text':plan}));
+          anthropic.replies.add(claudeText('First report'));
+          openai.replies.add(codexText('Second report'));
+        }
+        gemini.replies.add(geminiReply({'text':response}));
+      }
+      await post(direct, {'action':'send', 'text':'Compare my options', ...operation});
+      expect((await settled(direct))['events'].last['text'], response);
+      expect(jsonEncode(gemini.asked.last.body), contains('fenced comparison block'));
+      for (final id in comparisonArt.keys) {
+        expect(jsonEncode(gemini.asked.last.body), contains(id));
+      }
+    }
+    for (final worker in [anthropic,openai]) {
+      expect(jsonEncode(worker.asked.single.body), isNot(contains('fenced comparison block')));
+      expect(worker.asked.single.body['tools'] ?? [], isEmpty);
+    }
+  });
+
+  test('a solo turn sees its own current nickname, never the directory, even in an existing thread', () async {
+    await profile(a, name: 'PrivateTeammate');
+    await profile(lead, peer: a, mode: 'alternative');
+    for (final nickname in ['Drift', 'Breeze', '']) {
+      await profile(lead, name: nickname);
+      gemini.replies.add(geminiReply({'text': 'Hello'}));
+      await post(direct, {'action': 'send', 'text': 'Hello'});
+      await settled(direct);
+      final text = jsonEncode(gemini.asked.last.body);
+      expect(text, isNot(contains('PrivateTeammate')));
+      expect(text, isNot(contains('Explore a distinct alternative')));
+      for (final candidate in ['Drift', 'Breeze']) {
+        expect(text.contains(candidate), candidate == nickname);
+      }
+    }
+    expect(anthropic.asked, isEmpty);
+  });
+
+  test('a team uses its chosen names and the pair instruction on real partner replies, without extra calls', () async {
+    await profile(lead, name: 'Guide');
+    await profile(a, name: 'North');
+    await profile(b, name: 'East');
+    await profile(a, peer: b, mode: 'review');
+    gemini.replies
+      ..add(geminiReply({'text': plan}))
+      ..add(geminiReply({'text': 'Overall comparison'}));
+    anthropic.replies
+      ..add(claudeText('Two hours'))
+      ..add(claudeText('Check the fare'));
+    openai.replies
+      ..add(codexText('Ten credits'))
+      ..add(codexText('Includes the transfer'));
+    await post(direct, {
+      'action': 'send',
+      'text': 'Compare tickets',
+      'team': [a.id, b.id],
+      'discuss': true,
+    });
+    final team = (await settled(direct))['team'];
+    expect(team['lead'], 'Guide');
+    expect(team['jobs'][0]['name'], 'North');
+    expect(team['jobs'][0]['replyTo'], 'East');
+    expect(team['jobs'][1]['replyTo'], 'North');
+    expect(team['jobs'][0]['id'], a.id);
+    expect(jsonEncode(anthropic.asked.last.body), contains('Ten credits'));
+    expect(jsonEncode(openai.asked.last.body), contains('Check the fare'));
+    for (final host in [anthropic, openai, gemini]) {
+      expect(host.asked, hasLength(2));
+      for (final request in host.asked) {
+        final data = jsonEncode(request.body);
+        for (final name in ['Guide', 'North', 'East', 'review']) {
+          expect(data, contains(name));
+        }
+        expect(data, isNot(contains('private-')));
+      }
+    }
+  });
+
+  test('an adaptive assignment shares only the active roster and no additional assistant history', () async {
+    await profile(a, name: 'Assigned');
+    await profile(b, name: 'Omitted');
+    await profile(a, peer: b, mode: 'alternative');
+    final onlyA = jsonEncode({
+      'assignments': [
+        {'member': a.id, 'task': 'Find an option'},
+      ],
+    });
+    gemini.replies
+      ..add(geminiReply({'text': onlyA}))
+      ..add(geminiReply({'text': 'One option'}));
+    anthropic.replies.add(claudeText('An option'));
+    await post(direct, {
+      'action': 'send',
+      'text': 'Compare tickets',
+      'team': [a.id, b.id],
+      'adaptive': true,
+    });
+    expect((await settled(direct))['status'], 'idle');
+    expect(jsonEncode(gemini.asked.first.body), contains('Omitted'));
+    expect(jsonEncode(anthropic.asked.single.body), isNot(contains('Omitted')));
+    expect(jsonEncode(gemini.asked.last.body), isNot(contains('Omitted')));
+    expect(openai.asked, isEmpty);
+    gemini.replies.add(geminiReply({'text': 'OK'}));
+    await post(direct, {'action': 'send', 'text': 'Hello alone'});
+    await settled(direct);
+    expect(jsonEncode(gemini.asked.last.body), isNot(contains('Omitted')));
+  });
+
+  test('a preferred partner outside the discussion order replies using the other real report', () async {
+    const extra = DirectProvider.custom;
+    final members = [a, b, extra];
+    for (final mode in TeamRelation.values) {
+      final profiles = const TeamProfiles().link(extra, b, mode.name)!;
+      final team = ResearchTeam(
+        lead: lead,
+        members: members,
+        profiles: profiles,
+        turn: 0,
+        search: false,
+        discuss: true,
+      );
+      var calls = 0;
+      final reviews = <DirectProvider, Map>{};
+      final result = await team.run(
+        question: 'Compare the options',
+        style: '',
+        now: DateTime.utc(2026),
+        current: () => true,
+        changed: () {},
+        lookup: (_) async => null,
+        ask: (who, system, input, {onText}) async {
+          calls++;
+          final data = jsonDecode(input) as Map;
+          if (team.phase == 'planning') {
+            return jsonEncode({
+              'assignments': [
+                for (final member in members) {'member': member.id, 'task': 'Report ${member.id}'},
+              ],
+            });
+          }
+          if (team.phase == 'combining') return 'Conclusion';
+          if (team.phase == 'discussion') reviews[who] = data;
+          return 'Finding from ${who.id}';
+        },
+      );
+      expect(result, 'Conclusion');
+      expect(calls, members.length * 2 + 2);
+      expect(reviews[b]!['theirFinding'], 'Finding from ${extra.id}');
+      expect(reviews[extra]!['theirFinding'], 'Finding from ${b.id}');
+      expect(reviews[b]!['team']['relationships'].single['mode'], mode.name);
+      expect(reviews[a]!['team'], isNot(contains('relationships')));
+    }
+  });
+
+  test('resetting names and pair modes removes them without touching the team switch', () async {
+    final chosen = await post(direct, {
+      'action': 'setTeam',
+      'team': [a.id],
+    });
+    await profile(a, name: 'North');
+    await profile(a, peer: lead, mode: 'handoff');
+    await profile(lead, peer: a, mode: '');
+    final cleared = await profile(a, name: '');
+    expect(cleared['teamProfiles'], {'names': {}, 'links': []});
+    expect(cleared['teamPreset'], chosen['teamPreset']);
+    expect(jsonDecode(vault.data[AssistantThreadStore.key]!), isNot(contains('teamProfiles')));
   });
 
   test('one plan, two concurrent workers, one synthesis, no history or device tools shared', () async {

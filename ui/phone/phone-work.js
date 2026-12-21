@@ -16,6 +16,8 @@ self.phoneWork = function phoneWork(context) {
     directPollMs: 16,
     directWaitMs: 120,
     voicePollMs: 250,
+    // Time per scene in the phone home's opt-in conversation replay.
+    replayMs: 3200,
     minCharsPerFrame: 3,
     backlogDivisor: 10,
   });
@@ -28,6 +30,10 @@ self.phoneWork = function phoneWork(context) {
   const MINUTE = 60_000;
   const SVG = "http://www.w3.org/2000/svg";
   const paths = {
+    house: "m3 10 9-7 9 7v9q0 2-2 2h-4v-8H9v8H5q-2 0-2-2Z",
+    more: "M5 12h.15M12 12h.15M19 12h.15",
+    play: "M6 4 20 12 6 20Z",
+    pause: "M6 4h3v16H6ZM15 4h3v16h-3Z",
     work: "m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5",
     people: "M13 8a4 4 0 1 1-8 0 4 4 0 0 1 8 0ZM2 20a7 6 0 0 1 14 0M16 4.5a3.8 3.8 0 0 1 0 7.3M18 14.5q4 1.5 4 5.5",
     assistant: "M10 4q1.5 7.5 9 9-7.5 1.5-9 9-1.5-7.5-9-9 7.5-1.5 9-9ZM19 2v6M16 5h6",
@@ -1148,7 +1154,10 @@ self.phoneWork = function phoneWork(context) {
         ];
     tabs.dataset.tabs = String(items.length);
     for (const [id, text, glyph] of items) {
-      const tab = button("", node("span", "", id === "assistant" ? assistant.displayName() : t(text)), once(() => { if (mode !== id) go(id); }), glyph);
+      const tab = button("", node("span", "", id === "assistant" ? assistant.displayName() : t(text)), once(() => {
+        if (mode !== id) go(id);
+        else if (id === "assistant") assistant.backToChat();
+      }), glyph);
       tab.dataset.tab = id;
       tabs.append(tab);
     }

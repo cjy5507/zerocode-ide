@@ -2021,7 +2021,12 @@ body.work-mode:is([data-view="assistant"], [data-view="settings"]) #phone-list-e
   gap: var(--space-2);
 }
 .work-team-lead { justify-content: space-between; flex-wrap: wrap; }
-.work-team { min-width: 0; margin-block: 6px 12px; }
+.work-team {
+  --portrait: var(--space-6);
+  --speaker-gap: var(--space-3);
+  min-width: 0;
+  margin-block: 6px 12px;
+}
 .work-team summary { min-height: var(--work-hit); cursor: pointer; list-style: none; }
 .work-team summary::-webkit-details-marker { display: none; }
 .work-team-heading { border-bottom: var(--work-keyline); }
@@ -2035,28 +2040,30 @@ body.work-mode:is([data-view="assistant"], [data-view="settings"]) #phone-list-e
 .work-team-thread { padding-top: 12px; }
 .work-team-job {
   display: grid;
-  grid-template-columns: 26px minmax(0, 1fr);
-  gap: 10px;
+  /* The portrait or provider mark sets the first column's actual width. */
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: var(--speaker-gap);
   position: relative;
   padding-bottom: 14px;
 }
 .work-team-job:not(:last-child)::before {
   content: "";
   position: absolute;
-  left: 12px;
-  top: 30px;
-  bottom: 4px;
-  border-left: var(--work-keyline);
+  inset-inline-start: calc((var(--portrait) - var(--rule-width)) / 2);
+  top: calc(var(--portrait) + var(--space-1));
+  bottom: var(--space-1);
+  border-inline-start: var(--work-keyline);
 }
 .work-team-job .work-symbol {
   --mark: 18px;
-  width: 26px;
-  height: 26px;
+  width: var(--portrait);
+  height: var(--portrait);
   border: var(--work-keyline);
   border-radius: 50%;
   background: var(--work-bubble);
 }
-.work-team-author { min-height: 26px; flex-wrap: wrap; }
+.work-team-content { min-width: 0; }
+.work-team-author { min-height: var(--space-5); flex-wrap: wrap; }
 .work-team-author .work-sub { margin-left: auto; font: var(--type-label-12); }
 .work-team-author .work-sub:empty { display: none; }
 .work-team-job:is([data-state="working"], [data-state="searching"], [data-state="reviewing"]) .work-sub::before {
@@ -2087,14 +2094,19 @@ body.work-mode:is([data-view="assistant"], [data-view="settings"]) #phone-list-e
 }
 .work-team-task { margin: 0; }
 .work-team-long[open] summary { font: var(--type-label-12); color: var(--ink-mist); }
-.work-team-short:not(.work-team-expanded) .work-prose {
-  max-height: 4.65em;
+.work-team-content:not(.work-team-expanded) > .work-team-preview {
+  /* Budget four body lines plus the gap between the paragraph and list. */
+  font: var(--work-text);
+  max-height: calc(4lh + var(--space-4));
   overflow: hidden;
+}
+.work-team-short:not(.work-team-expanded) > .work-team-preview {
   mask-image: linear-gradient(black 72%, transparent);
 }
 .work-mode .work-team-more, .work-team-sources summary { color: var(--ink-mist); font: var(--type-label-13); }
 .work-mode .work-team-more { min-width: var(--work-hit); justify-content: start; }
-.work-team-sources { margin-left: 36px; border-top: var(--work-keyline); }
+.work-team-sources { border-top: var(--work-keyline); }
+.work-team > .work-team-sources { margin-inline-start: calc(var(--portrait) + var(--speaker-gap)); }
 .work-team-job[data-state=failed] .work-sub { color: var(--signal-halt-ink); }
 @media (prefers-reduced-motion: reduce) {
   .work-team-job:is([data-state]) .work-sub::before { animation: none; }

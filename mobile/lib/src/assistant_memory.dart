@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
 
+import 'oauth_flow.dart' show DirectProvider;
 import 'protocol.dart' show maxAssistantTextBytes;
 import 'store.dart';
 
@@ -430,8 +431,94 @@ class AssistantThread {
   }
 }
 
-/// Everything the phone keeps of its own assistant besides sign-ins: the
-/// conversations, the assistant's name and the person's automation preference.
+/// A preference for how two members work together, never a routing rule.
+enum TeamRelation { handoff, review, alternative }
+
+typedef _Pair = (DirectProvider, DirectProvider);
+
+/// Immutable per-turn snapshot. Display names can change without changing a
+/// connection, a saved roster, or either end of a relationship.
+class TeamProfiles {
+  const TeamProfiles() : _names = const {}, _links = const {};
+  const TeamProfiles._(this._names, this._links);
+
+  final Map<DirectProvider, String> _names;
+  final Map<_Pair, TeamRelation> _links;
+
+  static _Pair _pair(DirectProvider a, DirectProvider b) => a.id.compareTo(b.id) < 0 ? (a, b) : (b, a);
+  String? nickname(DirectProvider? member) => _names[member];
+  String name(DirectProvider member) => nickname(member) ?? member.label;
+  TeamRelation? relation(DirectProvider a, DirectProvider b) => _links[_pair(a, b)];
+  bool get isEmpty => _names.isEmpty && _links.isEmpty;
+
+  TeamProfiles? rename(DirectProvider member, String raw) {
+    final alias = sanitizeAssistantName(raw);
+    if (raw.trim() != alias) return null;
+    final key = alias.toLowerCase();
+    for (final other in DirectProvider.values) {
+      if (member != other && (name(other).toLowerCase() == key || other.label.toLowerCase() == key)) {
+        return null;
+      }
+    }
+    final names = {..._names}..remove(member);
+    if (alias.isNotEmpty && alias != member.label) names[member] = alias;
+    return TeamProfiles._(names, _links);
+  }
+
+  TeamProfiles? link(DirectProvider member, DirectProvider peer, String mode) {
+    if (member == peer) return null;
+    final relation = TeamRelation.values.where((r) => r.name == mode).firstOrNull;
+    if (mode.isNotEmpty && relation == null) return null;
+    final key = _pair(member, peer);
+    final links = {..._links}..remove(key);
+    if (relation != null) links[key] = relation;
+    return TeamProfiles._(_names, links);
+  }
+
+  TeamProfiles only(Iterable<DirectProvider> providers) {
+    if (isEmpty) return this;
+    final people = providers.toSet();
+    final names = {..._names}..removeWhere((p, _) => !people.contains(p));
+    final links = {..._links}..removeWhere((pair, _) => !people.contains(pair.$1) || !people.contains(pair.$2));
+    if (names.length == _names.length && links.length == _links.length) return this;
+    return TeamProfiles._(names, links);
+  }
+
+  Iterable<({DirectProvider a, DirectProvider b, TeamRelation mode})> get links =>
+      _links.entries.map((entry) => (a: entry.key.$1, b: entry.key.$2, mode: entry.value));
+
+  Map<String, Object> toJson() => {
+    'names': {for (final entry in _names.entries) entry.key.id: entry.value},
+    'links': [
+      for (final edge in links) {'a': edge.a.id, 'b': edge.b.id, 'mode': edge.mode.name},
+    ],
+  };
+
+  static TeamProfiles fromJson(Object? data) {
+    var profiles = const TeamProfiles();
+    if (data is! Map) return profiles;
+    if (data['names'] case final Map names) {
+      for (final entry in names.entries) {
+        final member = DirectProvider.byId(entry.key);
+        if (member != null && entry.value is String) {
+          profiles = profiles.rename(member, entry.value as String) ?? profiles;
+        }
+      }
+    }
+    if (data['links'] case final List links) {
+      for (final edge in links.whereType<Map>()) {
+        final a = DirectProvider.byId(edge['a']);
+        final b = DirectProvider.byId(edge['b']);
+        if (a != null && b != null && edge['mode'] is String) {
+          profiles = profiles.link(a, b, edge['mode'] as String) ?? profiles;
+        }
+      }
+    }
+    return profiles;
+  }
+}
+
+/// The phone's conversations, team settings and preferences, apart from its sign-ins.
 class ThreadBook {
   ThreadBook({List<AssistantThread>? threads, this.name = '', this.automation, Map<String, bool>? tools})
     : threads = threads ?? [],
@@ -443,11 +530,13 @@ class ThreadBook {
   final Map<String, bool> tools;
   // One saved roster per lead. Disabling it preserves the person's choices.
   final teams = <String, Map<String, dynamic>>{};
+  TeamProfiles profiles = const TeamProfiles();
 
   Map<String, Object?> toJson() => {
     'v': 1,
     'name': name,
     if (teams.isNotEmpty) 'teams': teams,
+    if (!profiles.isEmpty) 'teamProfiles': profiles.toJson(),
     'automation': ?automation,
     if (tools.isNotEmpty) 'tools': tools,
     'threads': [
@@ -497,6 +586,7 @@ class AssistantThreadStore {
         for (final one in record['threads'] is List ? record['threads'] as List : const []) ?AssistantThread.fromJson(one),
       ],
     );
+    book.profiles = TeamProfiles.fromJson(record['teamProfiles']);
     final teams = record['teams'];
     if (teams is Map) {
       for (final entry in teams.entries) {

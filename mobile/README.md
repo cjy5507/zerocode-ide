@@ -176,6 +176,41 @@ it leaves messages and tool results unencrypted in transit. Use HTTPS for
 private data. Whether a model can use tools or images depends on the model
 and server.
 
+### Name teammates and choose how they collaborate
+
+Tap the assistant's name above a phone conversation to open its home.
+The bookshelf opens memory and naming settings. The desk shows the latest
+answer, and the table shows the team's exchanges. Use **Replay today** to
+review today's messages in this conversation. Tap the faces above the chat
+to set nicknames, or clear a nickname to use the provider name.
+Tap a connection to choose how the pair works together.
+Larger teams show the selected member's connections in a list.
+
+The phone stores names and pair preferences with its other assistant
+settings. Each AI receives its own nickname. When you send a team question,
+the lead sees your selection and workers see the assigned members and their
+own relationships. Keep personal information out of nicknames. Renaming
+someone keeps their relationships. Disconnecting or replacing an account
+clears its name and links. An edit takes effect on the next question.
+
+Choose a team using the people button above the composer. In Debate,
+a teammate can respond to another member's findings. A configured partner
+with a completed report takes priority. Choosing a relationship neither
+starts a conversation nor changes participants, tool permissions or the
+number of review rounds.
+
+### Try a different option in an answer
+
+When a model returns a comparison card, tap a choice to update the preview
+and see how the value compares with the limit. The same choice appears in
+chat and in the latest answer at the desk. The phone uses built-in
+illustrations or a proportional chart. The model supplies the values and
+descriptions. Check measurements and assumptions before relying on them.
+
+Changing a choice sends no request. A removable quote above the composer
+shows what will accompany your next typed question. Tap the cross to
+remove it. Starting a new conversation clears the selection.
+
 ### Learning from corrections
 
 When phone access and **Learn from chats** are on, ask for a lasting
