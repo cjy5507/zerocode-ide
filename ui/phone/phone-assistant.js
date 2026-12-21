@@ -4717,7 +4717,14 @@ self.phoneAssistant = function phoneAssistant(context) {
       return members.get(key);
     };
     const lead = speaker("lead", team.leadId, team.lead);
-    let assigned = false;
+    for (const job of team.jobs) {
+      const target = node("span", "work-team-target", "@" + job.name);
+      const request = node("p", "work-team-task", target, " ", job.task);
+      if (job.task.length > 88) {
+        const short = node("summary", "", target.cloneNode(true), " ", [...job.task].slice(0, 70).join("") + "…");
+        lead.words.append(node("details", "work-team-long", short, request));
+      } else lead.words.append(request);
+    }
     let lastSources = "";
     function update(data) {
       panel.dataset.phase = data.phase;
@@ -4726,22 +4733,7 @@ self.phoneAssistant = function phoneAssistant(context) {
           !panel.contains(document.activeElement) && !panel.contains(document.getSelection()?.anchorNode)) {
         panel.open = false;
       }
-      status.textContent = t("team." + data.phase);
-      const lines = [];
-      if (data.jobs.some((job) => job.task)) {
-        if (!assigned) {
-          for (const job of data.jobs) {
-            const target = node("span", "work-team-target", "@" + job.name);
-            const request = node("p", "work-team-task", target, " ", job.task);
-            if (job.task.length > 88) {
-              const short = node("summary", "", target.cloneNode(true), " ", [...job.task].slice(0, 70).join("") + "…");
-              lead.words.append(node("details", "work-team-long", short, request));
-            } else lead.words.append(request);
-          }
-          assigned = true;
-        }
-        lines.push(lead.row);
-      }
+      const lines = [lead.row];
       function message(job, i, review) {
         const state = review ? job.reviewState : job.state;
         const person = speaker((review ? "reply-" : "job-") + i, job.id, job.name, review && job.replyTo);
@@ -4760,13 +4752,11 @@ self.phoneAssistant = function phoneAssistant(context) {
         }
         lines.push(person.row);
       }
-      if (assigned) {
-        data.jobs.forEach((job, i) => message(job, i, false));
-        data.jobs.forEach((job, i) => { if (job.reviewState) message(job, i, true); });
-      }
+      data.jobs.forEach((job, i) => message(job, i, false));
+      data.jobs.forEach((job, i) => { if (job.reviewState) message(job, i, true); });
       place(thread, lines);
-      const urls = new Set(data.jobs.flatMap((job) => job.sources ?? []));
-      const signature = JSON.stringify([...urls]);
+      const urls = data.jobs.flatMap(job => job.sources ?? []);
+      const signature = JSON.stringify(urls);
       if (lastSources !== signature) {
         lastSources = signature;
         const expanded = sources?.open;
@@ -4777,7 +4767,10 @@ self.phoneAssistant = function phoneAssistant(context) {
           panel.append(sources);
         }
       }
-      if (!urls.size && data.jobs.some((job) => Array.isArray(job.sources) && job.state === "done")) {
+      const noLinks = !sources && data.jobs.some(job => Array.isArray(job.sources) && job.state === "done");
+      const evidence = sources?.firstElementChild.textContent || (noLinks ? t("team.noLinks") : "");
+      status.textContent = data.phase === "done" && evidence ? evidence : t("team." + data.phase);
+      if (noLinks) {
         if (!panel.querySelector(".work-team-empty")) panel.append(node("p", "work-team-empty work-sub", t("team.noLinks")));
       } else panel.querySelector(".work-team-empty")?.remove();
     }
@@ -5214,7 +5207,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       if (!optionsDialog?.isConnected) adopt(value);
       const page = value.page;
       styleUpdated = binding.direct && page.styleUpdated === true && page.status === "idle";
-      const team = binding.direct && Array.isArray(page.team?.jobs) && page.team.jobs.length ? page.team : null;
+      const team = binding.direct && Array.isArray(page.team?.jobs) && page.team.jobs.some(job => job.task) ? page.team : null;
       const signature = team ? JSON.stringify(team) : null;
       const teamChanged = signature !== (teamReport?.signature ?? null);
       if (!team) teamReport = null;
