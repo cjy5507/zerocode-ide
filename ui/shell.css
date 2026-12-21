@@ -18574,9 +18574,17 @@ pre.md-block > .chat-code-deleted { color: var(--syntax-deleted); }
   transition: opacity var(--motion-fast) var(--ease-standard);
 }
 
-/* Progress messages keep copy/explain on hover without an empty action row. */
+/* Leave only the first line clear for copy and explain. The shared
+ * actions move on hover, so their arrival must not reflow the answer. */
+.helper-turn.is-assistant:not(.is-turn-answer, .is-streaming) > .helper-said > .md-para:first-child::before {
+  content: "";
+  float: inline-end;
+  width: calc(2 * var(--chat-action-icon) + var(--chat-actions-gap) + var(--space-1));
+  height: var(--rule-width);
+}
+
 .helper-actions.is-intermediate {
-  top: 0;
+  top: calc(var(--chat-row-pad) + (var(--chat-prose-size) * var(--chat-prose-leading) - var(--chat-action-icon)) / 2);
   bottom: auto;
   left: auto;
   min-height: 0;
@@ -22509,7 +22517,7 @@ button.helper-sib:hover {
   }
 
   .is-chat-page .helper-turn.is-assistant {
-    padding-top: var(--space-1);
+    --chat-row-pad: var(--space-1);
   }
 
   .is-chat-page .helper-said .md-head:not(:first-child, h1, h2) {

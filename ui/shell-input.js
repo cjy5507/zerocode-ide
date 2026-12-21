@@ -47,6 +47,7 @@ const MODAL_SPECS = Object.freeze({
     owns: (node) => node === keySink,
     cancel: () => closeBoardPeek(),
   },
+  "answer-media-scrim": { initial: "answer-media-close", cancel: () => answerMedia.close() },
   "share-usage-scrim": { initial: "share-usage-copy", cancel: () => closeShareUsage() },
   "commit-blocked-scrim": {
     initial: "commit-blocked-close",

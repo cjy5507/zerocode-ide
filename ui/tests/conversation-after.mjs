@@ -251,6 +251,46 @@ export async function testConversationWeb(browser, origin, ok) {
       state.kept && state.started === 0, JSON.stringify(state));
     ok("web: no page errors", faults.length === 0, faults.join("\n"));
   } finally { await page.close(); }
+
+  // An in-progress paragraph carries its actions on the right of the
+  // first line. The hit box and the text must keep their own space.
+  const progress = await openWindowTestPage(browser, origin, { context: { viewport: { width: 1760, height: 840 } } });
+  try {
+    await standZo(progress.page);
+    await openPaneConversation(progress.page, [
+      { role: "user", text: "진행 상황을 알려 줘." },
+      { role: "assistant", text: "변경 사항을 확인하고 있습니다. ".repeat(12) + "\n\n- 결과를 정리하겠습니다." },
+    ]);
+    const alignment = await progress.page.evaluate(async () => {
+      const pane = document.querySelector(".pane-chat");
+      const row = pane.querySelector(".helper-turn.is-assistant");
+      const paragraph = row.querySelector(".md-para");
+      const results = [];
+      for (const [width, size] of [[320, 14], [465, 16], [466, 16], [640, 15], [1120, 16], [1120, 20]]) {
+        pane.parentElement.style.maxWidth = `${width}px`;
+        document.documentElement.style.setProperty("--chat-prose-pin", `${size}px`);
+        await window.__PAINTED__();
+        const height = row.getBoundingClientRect().height;
+        paragraph.dispatchEvent(new MouseEvent("pointerover", { bubbles: true }));
+        const actions = row.querySelector(".helper-actions.is-intermediate");
+        const button = actions.querySelector(".helper-copy").getBoundingClientRect();
+        const icon = actions.querySelector(".helper-copy .icon").getBoundingClientRect();
+        const first = paragraph.getBoundingClientRect().top + parseFloat(getComputedStyle(paragraph).lineHeight) / 2;
+        const range = document.createRange();
+        range.selectNodeContents(paragraph);
+        results.push({
+          width: pane.clientWidth,
+          offset: Math.abs(icon.top + icon.height / 2 - first),
+          clear: range.getClientRects()[0].right <= actions.getBoundingClientRect().left + 1,
+          stable: row.getBoundingClientRect().height === height && button.width === 28 && button.height === 28,
+        });
+      }
+      return results;
+    });
+    ok("web: progress copy is centered on the first line, does not cover text or reflow on hover, and keeps its hit area",
+      alignment.every((item) => item.offset <= 1 && item.clear && item.stable) && progress.faults.length === 0,
+      JSON.stringify({ alignment, errors: progress.faults.slice(0, 3) }));
+  } finally { await progress.page.close(); }
 }
 
 

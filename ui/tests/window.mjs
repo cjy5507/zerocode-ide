@@ -93,6 +93,7 @@ import { testFlowConsole } from "./flow-console.mjs";
 import { testWorktreeEvidence } from "./worktree-evidence.mjs";
 import { testAgentConversation } from "./agent-conversation.mjs";
 import { testConversationAfter, testConversationWeb, testConversationArchive, testConversationComposerNext, testConversationRecovery, testConversationReviewTests, testConversationReviewUndo, testConversationT3, testConversationBehindTab } from "./conversation-after.mjs";
+import { testConversationMedia } from "./conversation-media.mjs";
 import { testConversationBudget } from "./conversation-budget.mjs";
 import {
   testConversationCliNotes, testConversationCode, testConversationFailedFold, testConversationFirstAsk, testConversationLongOutput,
@@ -1092,6 +1093,7 @@ suite("conversation-b-wide", ({ browser, origin, ok }) => testConversationWideBl
 /* 대화 안 찾기 ⌘F — 대화가 앞에 서면 대화에서, 알약 안 일치는 펼침, 400턴 한 프레임 (시안 C8, t-82196). */
 suite("conversation-find", ({ browser, origin, ok }) => testConversationFind(browser, origin, ok));
 suite("conversation-find-pane", ({ browser, origin, ok }) => testConversationFindPane(browser, origin, ok));
+suite("conversation-media", ({ browser, origin, ok }) => testConversationMedia(browser, origin, ok));
 suite("conversation-web", ({ browser, origin, ok }) => testConversationWeb(browser, origin, ok));
 suite("conversation-after", ({ browser, origin, ok }) => testConversationAfter(browser, origin, ok));
 // The T3 Code chat view (2026-11-08): bubble, settled-turn folds, prose, composer, head, panel, quote, 「결과만」.

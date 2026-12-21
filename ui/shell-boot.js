@@ -579,6 +579,12 @@ function loadShellScript(src, isReady) {
   return loadDynamicScript(src, isReady);
 }
 
+// The ordinary text path loads neither the renderer nor its dependencies.
+function loadAnswerMedia() {
+  return loadShellScript("./shell-answer-media.js", () => typeof answerMedia !== "undefined")
+    .then(() => answerMedia.ready);
+}
+
 function ensureKnowledge3d() {
   return loadShellScript("./shell-knowledge-3d.js", () => typeof makeKnowledgeGlPainter === "function");
 }

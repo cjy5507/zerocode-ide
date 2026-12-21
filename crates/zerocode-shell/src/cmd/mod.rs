@@ -4,6 +4,8 @@
 //! only re-exports bare command names for that one catalog.
 
 pub(crate) mod agent_launch;
+pub(crate) mod answer_media;
+pub(crate) use answer_media::{read_answer_pdf, save_answer_media};
 pub(crate) mod api_routers;
 pub(crate) mod appearance;
 pub(crate) mod artifacts;

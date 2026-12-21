@@ -17104,7 +17104,7 @@ function windowNoteNode(turn) {
  * birth, and again when a row far from view takes its body back (B1). */
 function paintAnswerProse(said, turn, run) {
   const clean = turn.role === "assistant" ? cleanseAssistantText(turn.text) : turn.text;
-  paintHelperProse(said, clean || turn.text, helperBase(run));
+  paintHelperProse(said, clean || turn.text, helperBase(run), { media: turn.role === "assistant" });
 }
 
 /* The extension's inline diff under `● Edit path` / `● Write path`: the rows
@@ -17306,34 +17306,32 @@ function updateHelperStatus(line, run) {
   writeTextContent(line.querySelector(".helper-status-said"), `${lead} ${doing}`);
 }
 
-/* The agent's prose, drawn as the document viewer draws markdown — the one
- * renderer this window has for it. The document behind it is the parent's
- * checkout (`mdWhere.base`), so a relative path in the answer opens the file
- * it names there; an image stays its caption; and a renderer that trips on a
- * line leaves the words standing as text rather than a blank turn. Bare paths
- * and addresses become the same doors a markdown link is (t-2973). Its code
- * takes its colours (`colourCodeIn`, t-22095) and its ```mermaid fences their
- * diagrams (`paintMarkdownDiagrams`, t-58437) — unless `colour` is false: the
- * block still being written, which the next frame draws again. So a fence
- * draws once it has settled, and is laid out once: the settled part is drawn
- * once (`settledCut`). The diagrams come after the doors, which walk the words
- * and would walk a drawing's labels too. */
-function paintHelperProse(host, text, base, { colour = true, clip = true } = {}) {
+/* A settled answer may enhance the document viewer's markdown. A streaming
+ * tail and an approval request remain plain. Links are relative to the
+ * session's checkout, and a failed enhancement must keep the source. */
+function paintHelperProse(host, text, base, { colour = true, clip = true, media = false } = {}) {
   const previous = mdWhere;
   const marked = mdLineMarks;
   const outerProse = mdProse;
-  const prose = { chips: colour ? [] : null, fences: [], tables: [], mermaid: false };
-  mdWhere = { base, page: null };
+  const prose = { chips: colour ? [] : null, fences: [], tables: [], mermaid: false, media: colour && media, text };
+  mdWhere = { base, page: null, media: prose.media };
   // An answer's blocks carry no source lines (`mdLineMarks`), and its links,
   // chips, fences and tables are gathered in one pass (`mdProse`).
   mdLineMarks = false;
   mdProse = prose;
   try {
     paintMarkdown(host, text);
-    if (prose.chips !== null && prose.chips.length > 0) void doorChipsThatAreFiles(prose.chips, base);
+    if (prose.chips !== null && prose.chips.length > 0) void doorChipsThatAreFiles(prose.chips, base, prose.media);
     if (colour && prose.mermaid) paintMarkdownDiagrams(host);
     if (prose.fences.length > 0) dressCodeCopies(host, { clip });
     if (colour && prose.tables.length > 0) dressTables(host);
+    if (prose.media && (prose.figures || prose.tables.length)) {
+      // Keep the original elements. A streamed DocumentFragment is empty
+      // after insertion, and a receiver can leave the DOM before the import.
+      if (host.isConnected && typeof answerMedia === "object") answerMedia.dress(prose);
+      else void loadAnswerMedia().then(() => answerMedia.dress(prose))
+        .catch(() => tellWindowLog("answer media unavailable"));
+    }
   } catch {
     // The words still stand as one paragraph, so the prose rules (the column,
     // 「표·코드는 넓게」's measure) reach them as they reach a drawn answer.
@@ -17413,7 +17411,7 @@ function helperChipPath(words) {
  * 가르지 않는다. 문은 칩을 바깥에서 감싸고 칩 안의 글자는 한 자도 바뀌지 않는다.
  * 답이 오기 전에 페이지가 놓은 칩은 건드리지 않는다. 체크아웃을 모르는 답의
  * 상대 경로는 묻지 않는다. */
-async function doorChipsThatAreFiles(chips, base) {
+async function doorChipsThatAreFiles(chips, base, media = false) {
   const asked = [];
   for (const chip of chips) {
     const path = chip.textContent.replace(HELPER_LINK_LINE_RE, "");
@@ -17428,7 +17426,7 @@ async function doorChipsThatAreFiles(chips, base) {
   }
   // The door is `mdLink`'s, which reads where the words were drawn.
   const previous = mdWhere;
-  mdWhere = { base, page: null };
+  mdWhere = { base, page: null, media };
   try {
     asked.forEach(({ chip }, at) => {
       if (kinds?.[at] !== "file" || !chip.isConnected) return;
@@ -18920,7 +18918,7 @@ function paintLiveAnswerNow(row, text, run) {
   if (cut > row.__settledEnd) {
     const closed = document.createDocumentFragment();
     // The answer being written is read as it comes: none of its code folds.
-    paintHelperProse(closed, text.slice(row.__settledEnd, cut), helperBase(run), { clip: false });
+    paintHelperProse(closed, text.slice(row.__settledEnd, cut), helperBase(run), { clip: false, media: true });
     settled.append(closed);
     row.__settledEnd = cut;
   }

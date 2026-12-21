@@ -529,6 +529,11 @@ listen("tauri://drag-drop", (event) => {
   const y = position.y / scale;
   // 입력줄 위에 떨어지면 칩이 된다(t-2993, shell-attach.js) — 판에 붙는 것이
   // 아니라. 한 리스너가 과녁을 둘 아는 것이지 두 번째 리스너가 아니다.
+  const pdf = document.elementFromPoint(x, y)?.closest(".answer-pdf");
+  if (pdf?.__dropPdf) {
+    if (paths.length === 1) pdf.__dropPdf(paths[0]);
+    return;
+  }
   if (typeof sftpNativeDrop === "function" && sftpNativeDrop(paths, x, y)) return;
   const composer = composerAttachTargetAt(x, y);
   if (composer) {

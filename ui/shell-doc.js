@@ -3722,6 +3722,24 @@ function mdLink(label, href, line = undefined, encoded = false) {
     actsAsButton(node, (event) => routeHttpLink(href, event));
     return node;
   }
+  const pdf = where?.media && !mdInertLinks && !href.startsWith("//")
+    && /\.pdf(?:#page=\d+)?$/i.test(href)
+    && (!/^[a-z][a-z0-9+.-]*:/i.test(href) || /^[a-z]:[\\/]/i.test(href) || /^file:\/\/(?:localhost)?\/(?!\/)/i.test(href));
+  if (pdf) {
+    const [file, page] = href.split(/#page=/i);
+    const path = /^file:/i.test(file) ? fileUrlPath(file) : encoded ? decodeLocalDestination(file) : file;
+    if (path && !/^[\\/]{2}/.test(path)) {
+      node.classList.add("answer-pdf-link");
+      const resolved = /^[a-z]:[\\/]/i.test(path) ? path : resolveDocPath(where.base, path);
+      node.__pdf = { path: resolved, page: Number(page) || 1 };
+      actsAsButton(node, () => {
+        void loadAnswerMedia().then(() => answerMedia.pdf(node, node.__pdf.path, node.__pdf.page))
+          .catch(() => openDocLink(where.base, path));
+      });
+      if (mdProse?.media) (mdProse.figures ??= []).push(node);
+      return node;
+    }
+  }
   if (/^[a-z][a-z0-9+.-]*:/i.test(href) || href.startsWith("//")) {
     node.classList.add("md-link--external");
     return node;
@@ -3863,6 +3881,7 @@ function mdImage(alt, src) {
   node.className = "md-image";
   node.alt = alt;
   node.draggable = false;
+  if (mdProse?.media) (mdProse.figures ??= []).push(node);
   void inlineDocImage(node, resolveDocPath(where.base, target.split("#")[0]));
   return node;
 }
@@ -3938,6 +3957,22 @@ function markdownBlockTokens(text) {
 }
 
 function mdAppendText(into, text) {
+  // The Markdown reader deliberately leaves file: URLs as text. Only a
+  // settled answer can offer the project-bounded PDF action. Do not change
+  // Markdown URL validation or activate other file types and network shares.
+  if (mdProse?.media && text.includes("file://")) {
+    const localPDF = /(?<![\w/:@=])(?:\[([^\]\n]{1,240})\]\()?(file:\/\/(?:localhost)?\/(?!\/)[^\s<>"'()?#]+?\.pdf(?:#page=\d+)?)(?=$|[\s)\],;!?]|\.(?=\s|$))/gi;
+    let at = 0;
+    for (const hit of text.matchAll(localPDF)) {
+      const end = hit.index + hit[0].length;
+      if ((hit[1] && text[end] !== ")") || !fileUrlPath(hit[2])) continue;
+      if (hit.index > at) appendHelperProseText(into, text.slice(at, hit.index));
+      into.appendChild(mdLink(hit[1] ?? hit[2], hit[2]));
+      at = end + (hit[1] ? 1 : 0);
+    }
+    if (at) text = text.slice(at);
+    if (!text) return;
+  }
   if (mdProse !== null) appendHelperProseText(into, text);
   else into.appendChild(document.createTextNode(text));
 }
@@ -3975,7 +4010,12 @@ function paintMarkdownTokens(body, tokens, from = 0, to = tokens.length) {
     const token = tokens[at];
     switch (token.type) {
       case "inline":
-        paintInlineTokens(here, mdTaskMarked(here, token.children));
+        if (mdProse?.media && here.classList?.contains("md-para") &&
+          /^(?:\$\$[\s\S]+\$\$|\\\[[\s\S]+\\\])$/.test(token.content.trim())) {
+          // The inline parser consumes backslashes and underscores in TeX.
+          here.textContent = token.content;
+          (mdProse.figures ??= []).push(here);
+        } else paintInlineTokens(here, mdTaskMarked(here, token.children));
         break;
       case "paragraph_open":
         // A tight item's words are the item's own: no paragraph stands between them.
@@ -4013,7 +4053,13 @@ function paintMarkdownTokens(body, tokens, from = 0, to = tokens.length) {
         break;
       case "table_open": {
         const table = mdStand(here, "table", "md-table", token);
-        if (mdProse !== null) mdProse.tables.push(table);
+        if (mdProse !== null) {
+          mdProse.tables.push(table);
+          if (mdProse.media && token.map) {
+            mdProse.lines ??= mdProse.text.split("\n");
+            table.__source = mdProse.lines.slice(...token.map).join("\n");
+          }
+        }
         here = table;
         open.push(here);
         break;
@@ -4051,7 +4097,12 @@ function paintMarkdownTokens(body, tokens, from = 0, to = tokens.length) {
         block.textContent = code.endsWith("\n") ? code.slice(0, -1) : code;
         if (mdProse !== null) {
           mdProse.fences.push(block);
-          if (said === "mermaid") mdProse.mermaid = true;
+          if (mdProse.media && /^(?:chart(?:js)?|plot|html|math|tex|latex|mermaid)$/i.test(said)) {
+            (mdProse.figures ??= []).push(block);
+            block.__extendedDiagram = /^mermaid$/i.test(said) &&
+              /^(?:\s|%%[^\n]*\n)*(?:pie|xychart(?:-beta)?|classDiagram|stateDiagram(?:-v2)?|erDiagram)\b/i.test(code);
+          }
+          if (said === "mermaid" && !block.__extendedDiagram) mdProse.mermaid = true;
         }
         break;
       }
@@ -4369,45 +4420,17 @@ function paintMermaid(body, source) {
   paintDiagram(block, source);
 }
 
-/* Turn every ```mermaid fence in a painted markdown body into a diagram.
- *
- * A sweep after the fact rather than a branch inside the markdown walker: the
- * walker is synchronous and this is not, and a fence that stays a code block
- * until its diagram arrives is the correct intermediate state — it is what the
- * author typed. So the fence waits inside the block its diagram will fill, and
- * stays there when the layout fails. The block takes the fence's source lines,
- * so a review note on them stands beside the diagram, not inside the code the
- * diagram replaces.
- *
- * The text paints first: the window's one watcher (`lookAtMermaidFences`)
- * answers after the frame that shows it, and the fences on screen are laid out
- * before the rest. A fence whose layout was made before is drawn with the
- * words, for there is no layout to wait for (`MERMAID_LAYOUT.keptMarks`).
- *
- * A drawing wider than its block scrolls in it, and the block wears
- * `mmd-block--wider` while it does, so the stylesheet can fade the edges the
- * drawing is cut at. A ResizeObserver measures it after layout rather than
- * forcing one: whenever the column changes width, and once the drawing lands.
- * The block is observed afresh then, because a block whose size the drawing
- * left as it was reports nothing; Chromium and WebKit ignore `observe` on a
- * block already observed, hence `unobserve` first.
- *
- * The frame a drawing lands in also says how much its block's height changed:
- * the block sends `mmd-landed`, whose `grew` is the change in px, before that
- * frame is painted. A page that keeps its reader's place by hand — the
- * conversation, which turns the browser's own anchoring off — moves by it. The
- * height it stood at is the one this observer read last, so telling measures
- * nothing more.
- *
- * A fence swept already waits inside its block (`.mmd-block > pre`) and is not
- * swept again, so a body that stands in parts is swept after each part and only
- * its new fences turn — the Artifacts reader stands a long report a few blocks a
- * frame, and a fence is watched once it is in the document (t-134792). */
+/* Keep code visible while a drawing waits its turn. Cached drawings must
+ * land synchronously when a virtualized row returns, so the shelf measures
+ * its final height. For a delayed drawing, mmd-landed tells the reader the
+ * exact change. A block already swept must not issue a second layout. */
 function paintMarkdownDiagrams(body) {
   const sources = new Map();
   for (const fence of body.querySelectorAll('pre.md-block[data-language="mermaid"]:not(.mmd-block > pre)')) {
+    if (fence.__extendedDiagram) continue;
     const block = document.createElement("div");
     block.className = "mmd-block mmd-block--inline";
+    if (mdProse?.media) fence.__diagram = block;
     // A fence drawn without its lines (an answer's) hands none on.
     if (fence.dataset.markdownStartLine !== undefined) markMarkdownReviewTarget(block, Number(fence.dataset.markdownStartLine), Number(fence.dataset.markdownLine));
     fence.classList.remove("md-review-target");
