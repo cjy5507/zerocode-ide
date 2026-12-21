@@ -1872,12 +1872,12 @@ const developerPermissionDefinitions = Object.freeze([
   {
     id: "automation",
     title: () => t("settings.permissions.automation", "자동화"),
-    hint: () => t("settings.permissions.automationHint", "Apple Events를 사용하는 도구가 다른 앱을 조종합니다. 판정 대상은 System Events이며, 그 앱이 떠 있지 않으면 물어볼 상대가 없어 「알 수 없음」입니다."),
+    hint: () => t("settings.permissions.automationHint", "System Events를 통해 다른 앱을 제어해요. ‘열고 확인’을 누르면 System Events를 실행하고 필요한 권한을 요청해요."),
   },
   {
     id: "local-network",
     title: () => t("settings.permissions.localNetwork", "로컬 네트워크"),
-    hint: () => t("settings.permissions.localNetworkHint", "LAN의 개발 서버와 기기에 연결합니다. macOS는 이 권한을 조회하는 API를 주지 않으므로, 아래 연결 테스트만이 증거입니다."),
+    hint: () => t("settings.permissions.localNetworkHint", "연결할 기기의 주소와 포트로 테스트해 보세요. macOS는 권한 조회 API를 제공하지 않아 이 Mac만으로는 확인할 수 없어요."),
   },
   {
     id: "usb",
@@ -1892,7 +1892,7 @@ const developerPermissionDefinitions = Object.freeze([
 ]);
 const developerPermissionIds = new Set(developerPermissionDefinitions.map((row) => row.id));
 const developerPermissionStatuses = new Set([
-  "granted", "denied", "unknown", "ready", "unsupported",
+  "granted", "denied", "unknown", "ready", "unsupported", "target-inactive", "needs-test",
 ]);
 const developerPermissionActions = new Set(["open-settings", "trigger-prompt"]);
 let developerPermissionRows = [];
@@ -1923,19 +1923,24 @@ function normalizeDeveloperPermissionStates(value) {
 }
 
 function developerPermissionStatusCopy(status) {
+  if (status === "needs-test" && localNetworkTestResult) {
+    return localNetworkTestResult.ok
+      ? ["connected", () => t("settings.permissions.testPassed", "연결 테스트 성공")]
+      : ["error", () => t("settings.permissions.testFailed", "연결 테스트 실패")];
+  }
   return {
     granted: ["connected", () => t("settings.permissions.granted", "허용됨")],
     denied: ["error", () => t("settings.permissions.denied", "거부됨")],
     unknown: ["unchecked", () => t("settings.permissions.unknown", "알 수 없음")],
     ready: ["available", () => t("settings.permissions.ready", "요청 가능")],
+    "target-inactive": ["unchecked", () => t("settings.permissions.targetInactive", "System Events 꺼짐")],
+    "needs-test": ["unchecked", () => t("settings.permissions.needsTest", "연결 확인 전")],
     unsupported: ["unsupported", () => t("settings.permissions.unsupported", "이 플랫폼에서 지원하지 않음")],
   }[status];
 }
 
-/* The only row with no status API of its own: what stands in for one is the
- * card's own connection test, carried here with the time it ran so a stale
- * success cannot pass for a fresh one. It is not a new status word — the row
- * still says 「알 수 없음」, and this line says what was actually tried. */
+/* A timestamped connection result never grants a permission. Even a loopback
+ * success only describes the specific endpoint the person chose to test. */
 function lastLocalNetworkTestCopy(id) {
   if (id !== "local-network" || !localNetworkTestResult) return null;
   const at = new Date(localNetworkTestResult.testedAt).toLocaleString();
@@ -1959,6 +1964,15 @@ function developerPermissionNode(row) {
   hint.className = "settings-row-desc";
   say(hint, row.hint);
   copy.append(title, hint);
+  if (row.status === "needs-test") {
+    const check = document.createElement("button");
+    check.type = "button";
+    check.className = "btn developer-connection-check";
+    check.disabled = localNetworkTesting;
+    say(check, () => t("settings.permissions.goToTest", "연결 테스트로 이동"));
+    check.addEventListener("click", () => el("local-network-host").focus());
+    copy.append(check);
+  }
 
   const evidence = lastLocalNetworkTestCopy(row.id);
   if (evidence) {
@@ -1979,7 +1993,9 @@ function developerPermissionNode(row) {
   action.className = "btn";
   action.type = "button";
   action.disabled = developerPermissionBusy.has(row.id) || row.status === "unsupported";
-  say(action, row.action === "trigger-prompt"
+  say(action, row.status === "target-inactive"
+    ? () => t("settings.permissions.checkAutomation", "열고 확인")
+    : row.action === "trigger-prompt"
     ? () => t("settings.permissions.triggerPrompt", "권한 요청 표시")
     : () => t("settings.permissions.openSettings", "시스템 설정 열기"));
   action.addEventListener("click", () => void actOnDeveloperPermission(row));
@@ -1997,10 +2013,10 @@ function paintDeveloperPermissions() {
     say(summary, () => t("settings.permissions.checkFailed", "상태를 확인하지 못함"));
   } else {
     const available = developerPermissionRows.filter(
-      (row) => row.status === "granted" || row.status === "ready",
+      (row) => row.status === "granted",
     ).length;
     summary.dataset.state = available > 0 ? "available" : "unchecked";
-    say(summary, () => t("settings.permissions.count", "{{available}} / {{total}} 사용 가능", {
+    say(summary, () => t("settings.permissions.count", "{{available}} / {{total}} 허용 확인", {
       available,
       total: developerPermissionDefinitions.length,
     }));
@@ -2063,7 +2079,7 @@ function localNetworkFailureCopy(failure) {
     timeout: () => t("settings.permissions.timeout", "연결 시간이 초과되었습니다."),
     refused: () => t("settings.permissions.refused", "대상에서 연결을 거부했습니다."),
     unreachable: () => t("settings.permissions.unreachable", "사설 또는 로컬 주소에 연결할 수 없습니다."),
-  }[failure] ?? (() => t("settings.permissions.testFailed", "연결 테스트에 실패했습니다."));
+  }[failure] ?? (() => t("settings.permissions.testFailed", "연결 테스트 실패"));
 }
 
 function paintLocalNetworkTest() {
