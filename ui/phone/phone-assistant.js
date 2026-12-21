@@ -4824,15 +4824,31 @@ self.phoneAssistant = function phoneAssistant(context) {
         const face = hasHome() ? home.portrait(provider ?? {id, name}) : context.agentMark(id, name);
         const row = node("div", "work-team-job", face, content);
         const words = node("div", "work-prose");
-        const more = button("work-team-more", t("team.more"), () => {
-          const open = content.classList.toggle("work-team-expanded");
-          more.textContent = t(open ? "team.less" : "team.more");
-          more.setAttribute("aria-expanded", String(open));
-        });
-        more.setAttribute("aria-expanded", "false");
-        more.hidden = true;
-        content.append(words, more);
-        members.set(key, { row, content, words, state, more });
+        if (key === "lead" || replyTo) {
+          content.append(words);
+        } else {
+          const preview = node("div", "work-team-preview", words);
+          const more = button("work-team-more", t("team.more"), () => {
+            const open = content.classList.toggle("work-team-expanded");
+            more.textContent = t(open ? "team.less" : "team.more");
+            more.setAttribute("aria-expanded", String(open));
+          });
+          more.setAttribute("aria-expanded", "false");
+          more.hidden = true;
+          content.append(preview, more);
+          // Watch the natural answer and its viewport. A line break alone
+          // doesn't imply overflow, and a stream can shrink as it settles.
+          const fit = new ResizeObserver(() => {
+            if (!preview.clientHeight || content.classList.contains("work-team-expanded")) return;
+            const clipped = preview.scrollHeight > preview.clientHeight;
+            if (more.hidden !== clipped) return;
+            content.classList.toggle("work-team-short", clipped);
+            more.hidden = !clipped;
+          });
+          fit.observe(words);
+          fit.observe(preview);
+        }
+        members.set(key, { row, words, state });
       }
       return members.get(key);
     };
@@ -4866,9 +4882,6 @@ self.phoneAssistant = function phoneAssistant(context) {
           person.text = text;
           person.pending = pending;
           smooth(person.words, text, pending, inHome ? null : sticky);
-          const long = !review && (text.length > 105 || text.includes("\n"));
-          person.content.classList.toggle("work-team-short", long);
-          person.more.hidden = !long;
         }
         lines.push(person.row);
       }

@@ -198,18 +198,13 @@
 }
 .work-house-member .work-body { justify-items: start; }
 .work-house-member-status, .work-house-member > svg, .work-house-service { color: var(--ink-mist); font: var(--type-label-13); }
-.work-house-content .work-team-job {
+.work-house-content .work-team {
   --portrait: calc(var(--work-hit) - var(--space-1));
-  grid-template-columns: var(--portrait) minmax(0,1fr);
-  gap: var(--space-3);
+  margin: 0;
 }
-.work-house-content .work-team-job .work-team-content { min-width: 0; }
 .work-house-content .work-team-job .work-prose { font: var(--work-text); }
 .work-house-content .work-team-author strong { color: var(--house-accent); }
-.work-house-content .work-team { margin: 0; }
 .work-house-content .work-team-job::before { display: none; }
-.work-house-content .work-team-job .work-symbol { width: var(--portrait); height: var(--portrait); }
-.work-house-content .work-team-author { min-height: var(--space-5); }
 .work-house-content .work-team-heading { min-height: var(--space-6); }
 .work-house-content .work-team[open] > .work-team-heading:has(.work-sub:empty) { display: none; }
 .work-house-answer { margin-block-start: var(--space-3); }

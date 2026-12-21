@@ -4446,6 +4446,48 @@ export async function testPhonePage(browser, ok) {
       } finally { await phone.close(); }
     });
 
+    await scene(ok, "The expanded team keeps the speaker and the first word clear of each portrait", async () => {
+      const phone = await appPhone(browser, {bundle, viewport:{width:420,height:912},locale:"ko",colorScheme:"light",touch:true});
+      const {page, answer} = phone;
+      const providers = [{id:"direct:anthropic",name:"Claude"},{id:"direct:openai",name:"OpenAI"},{id:"direct:gemini",name:"Gemini"}];
+      const [lead,member] = providers;
+      const names = {[lead.id]:"하루",[member.id]:"나무"};
+      const assistant = {key:"working",direct:true,scope:"thread",automation:true,name:"",defaultName:"제로",nameMax:32,
+        agent:lead.id,providers,teamRelations:[],teamProfiles:{names,links:[]},
+        teamPreset:{lead:lead.id,ids:[member.id],enabled:true,adaptive:true}};
+      const team = {leadId:lead.id,lead:names[lead.id],turn:0,phase:"research",jobs:[
+        {id:member.id,name:names[member.id],state:"working",task:"가까운 산책 코스를 골라 주세요.",
+          draft:"공원에서 출발해 호수를 한 바퀴 돌아보세요.\n\n- 강변을 따라 걷는 코스\n- 그늘이 많은 숲길"}
+      ]};
+      try {
+        await answer("/api/status",200,{name:"PC"});
+        await answer("/api/panes",200,{...listOf(NOW,false,[]),workVersion:2,assistant});
+        await page.locator('.work-nav [data-tab="assistant"]').tap();
+        await answer("/api/assistant",200,{...assistant,page:{events:[{role:"user",text:"어디서 산책할까?",at:NOW}],team,next:1,status:"working"}});
+        for (const [width, colorScheme] of [[420,"light"],[320,"dark"]]) {
+          await page.setViewportSize({width,height:width===420?912:640});
+          await page.emulateMedia({colorScheme});
+          const rows = page.locator(".work-log .work-team-job");
+          await rows.last().waitFor({state:"visible"});
+          if (process.env.PHONE_SHOTS) await page.screenshot({path:join(process.env.PHONE_SHOTS,`team-portraits-${width}.png`),animations:"disabled"});
+          const metrics = await rows.evaluateAll(items => items.map(item => {
+            const face = item.querySelector(".work-house-face").getBoundingClientRect();
+            const label = item.querySelector(".work-team-author").getBoundingClientRect();
+            const body = item.querySelector(".work-prose").getBoundingClientRect();
+            return {width:face.width, gap:Math.min(label.left,body.left)-face.right,
+              spacing:parseFloat(getComputedStyle(item).columnGap), overflow:item.scrollWidth-item.clientWidth};
+          }));
+          ok(`both streaming portraits leave the full grid gap before the name and text at ${width}px`,
+            metrics.length===2 && metrics.every(m=>m.width>0 && m.gap>=m.spacing && m.overflow<=0) && !phone.faults.length,
+            JSON.stringify({metrics,faults:phone.faults}));
+          const preview = rows.last().locator(".work-team-preview");
+          ok(`a short list stays fully legible without a needless disclosure control at ${width}px`,
+            await preview.evaluate(el => el.scrollHeight<=el.clientHeight && getComputedStyle(el).maskImage==="none") &&
+            !await rows.last().locator(".work-team-more").isVisible());
+        }
+      } finally { await phone.close(); }
+    });
+
     await scene(ok, "The room shares the live team transcript and leaves a direct way back to chat", async () => {
       const phone = await appPhone(browser, {bundle, viewport:{width:390,height:844}, locale:"ko", colorScheme:"dark"});
       const {page,answer,sent} = phone;
@@ -4803,7 +4845,7 @@ export async function testPhonePage(browser, ok) {
         team.phase = "discussion";
         const firstJob = team.jobs[0];
         delete firstJob.draft;
-        Object.assign(firstJob, { state: "done", report: "순두부찌개가 좋겠어요. 속이 따뜻해지고 금방 만들 수 있어요.\n\n재료와 조리 순서를 자세히 정리했어요.",
+        Object.assign(firstJob, { state: "done", report: "순두부찌개가 좋겠어요. 속이 따뜻해지고 금방 만들 수 있어요.\n\n재료와 조리 순서를 자세히 정리했어요.\n\n1. 대파를 썰어요.\n2. 기름에 대파와 마늘을 볶아요.\n3. 육수를 부어요.\n4. 순두부를 넣고 끓여요.\n5. 간을 맞춰요.",
           sources: ["https://example.com/menu", "https://example.com/menu"] });
         Object.assign(team.jobs[1], { state: "done", report: "만두를 넣은 우동이라면 준비가 더 간단해요.",
           sources: ["https://example.com/menu", "https://example.org/tips"] });
