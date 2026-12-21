@@ -123,6 +123,20 @@ the file after two missed updates.
 Sign-in and phone access are separate. Forgetting a PC does not sign the
 phone out. The app never imports the PC's rotating tokens.
 
+### Address an AI for one message
+
+In a phone chat, type **@** on the first line or choose **+ → Mention an AI**.
+Pick a connected account or type its name or nickname, then tap **Send**.
+For example, `@Codex` selects your connected OpenAI account. Check the names
+above the draft. A tap on a selected name removes it.
+
+One name asks only that AI. With several names, the first leads the group
+and the others participate. A photo goes to one named account. The next
+untagged message uses the original account and saved team. IDE accounts
+are separate. A guest receives the question without access to the chat
+owner's private memory, tools or history. A consecutive follow-up to the
+same guest can refer to the last exchange.
+
 - **Gemini:** Google sign-in needs a registered client for this app. A Google
   account alone does not grant a project access to the Gemini API. If the
   phone says Google sign-in is not enabled in this version, changing phone

@@ -4337,6 +4337,112 @@ export async function testPhonePage(browser, ok) {
       } finally { await phone.close(); }
     });
 
+    await scene(ok, "Address phone assistants for one message without changing the saved team", async () => {
+      const endpoint = "/api/assistant";
+      const a = "direct:anthropic", b = "direct:openai", c = "direct:gemini";
+      const assistant = {
+        direct: true, key: "tag-1", scope: "thread", agent: c, defaultName: "제로", nameMax: 32, automation: true,
+        providers: [{ id: c, name: "Gemini" }, { id: a, name: "Claude" }, { id: b, name: "OpenAI" },
+          { id: "ide:claude", name: "Claude" }],
+        teamProfiles: { names: { [a]: "나비", [b]: "하늘 별" }, links: [] },
+        mentionAliases: { [a]: ["CC","클로드","Claude Code"], [b]: ["Codex","코덱스"], [c]: ["제미니"] },
+        teamPreset: { lead: c, ids: [a,b], enabled: true, search: true, adaptive: true, discuss: false },
+        skills: [{ slug: "note", name: "메모", trigger: "메모" }],
+      };
+      for (const width of [320, 420]) {
+        const phone = await appPhone(browser, { bundle, viewport: { width, height: 730 },
+          colorScheme: width === 320 ? "light" : "dark", locale: "ko-KR", touch: true });
+        const { page, sent, answer } = phone;
+        const take = async name => {
+          if (process.env.PHONE_SHOTS) await page.screenshot({ path: join(process.env.PHONE_SHOTS, name + "-" + width + ".png"), animations: "disabled" });
+        };
+        const sends = async () => (await sent()).filter(call => call.body?.action === "send").map(call => call.body);
+        try {
+          await answer("/api/status", 200, { name: "PC" });
+          await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, assistant });
+          await page.locator('.work-nav button[data-tab="assistant"]').click();
+          await answer(endpoint, 200, { ...assistant, page: { next: 0, events: [], status: "idle", live: "" } });
+          const editor = page.locator(".work-private .work-editor .work-entry");
+          const send = page.locator(".work-private .work-send");
+          const bar = page.locator(".work-skill-bar");
+          const active = id => bar.locator('[data-recipient="' + id + '"]');
+          const suggest = id => bar.locator('[data-mention="' + id + '"]');
+          await editor.fill("먼저 쓴 글");
+          await page.locator('.work-private button[aria-label="' + await said(page, "assistant.actions") + '"]').tap();
+          await page.locator("[data-mention-open]").tap();
+          await suggest(a).tap();
+          ok(width + " + invites an AI without replacing the draft or sending it",
+            await editor.inputValue() === "@나비 먼저 쓴 글" && !(await sends()).length);
+          await editor.fill("@");
+          await take("mention-open");
+          ok(width + " @ lists every connected phone account, excluding PC accounts and keeping 44px tap targets",
+            await bar.locator("[data-mention]").count() === 3 && !await suggest("ide:claude").count() &&
+            await bar.locator("button").evaluateAll(all => all.every(n => n.getBoundingClientRect().height >= 44 &&
+              n.getBoundingClientRect().right <= innerWidth && n.querySelector("strong").scrollWidth <= n.querySelector("strong").clientWidth)) &&
+            await send.isDisabled() && await page.evaluate(() => document.scrollingElement.scrollWidth <= innerWidth));
+          await editor.fill("@나 점심 추천해 줘");
+          await editor.dispatchEvent("keydown", { key: "Enter", keyCode: 229, isComposing: true, bubbles: true });
+          ok(width + " Korean composition cannot pick or submit early",
+            !(await sends()).length && await editor.inputValue() === "@나 점심 추천해 줘" && await suggest(a).isVisible());
+          await suggest(a).tap();
+          await take("mention-picked");
+          ok(width + " tapping a nickname preserves the question and shows the recipient before sending",
+            await editor.inputValue() === "@나비 점심 추천해 줘" && await active(a).isVisible() &&
+            await send.isEnabled() && !(await sends()).length);
+          await send.click();
+          const selected = (await sends()).at(-1);
+          ok(width + " a mention omits all saved team options and sends a clean question to one ID",
+            selected?.text === "점심 추천해 줘" && JSON.stringify(selected?.mentions) === JSON.stringify([a]) &&
+            !("search" in selected) && !("team" in selected) && selected?.key === assistant.key);
+          const next = { ...assistant, key: "tag-2" };
+          await answer(endpoint, 200, next);
+          await answer(endpoint, 200, { ...next, page: { next: 2, status: "idle", live: "", events: [
+            { role: "user", text: selected.text, mentions: [a], via: a },
+            { role: "assistant", text: "오늘은 국수 어때요?", via: a },
+          ] } });
+          ok(width + " the actual respondent is shown and the team returns after this reply",
+            (await page.locator(".work-private .work-bot-name").last().innerText()).includes("나비") &&
+            await page.locator(".work-team-pick").getAttribute("aria-pressed") === "true");
+          await editor.fill("다음 질문은 함께");
+          await page.clock.runFor(400);
+          await send.click();
+          const untagged = (await sends()).at(-1);
+          ok(width + " an untagged follow-up sends the original team and its options",
+            !("mentions" in untagged) && JSON.stringify(untagged.team) === JSON.stringify([a, b]) &&
+            untagged.adaptive && untagged.search && !untagged.discuss);
+          const continued = { ...assistant, key: "tag-3" };
+          await answer(endpoint, 200, continued);
+          await answer(endpoint, 200, { ...continued, page: { next: 4, status: "idle", live: "", events: [
+            { role: "user", text: untagged.text }, { role: "assistant", text: "팀의 답변" },
+          ] } });
+          await editor.fill("문의 me@example.com @scope/package `@나비`");
+          ok(width + " email, package and quoted examples are literal", await bar.isHidden() && await send.isEnabled());
+          await editor.fill("@모르는사람 부탁해");
+          ok(width + " a mistyped name cannot send to the wrong account", await send.isDisabled());
+          await editor.fill("@나비야");
+          ok(width + " a Korean nickname can be called on its own", await send.isEnabled() && await active(a).isVisible());
+          await editor.fill("@코덱");
+          await editor.press("Enter");
+          ok(width + " Return completes an alias with spaces without sending",
+            (await sends()).length === 2 && await editor.inputValue() === "@하늘 별 " && await active(b).isVisible());
+          await editor.fill("@Codex @CC @클로드 비교해 줘");
+          await take("mention-two");
+          ok(width + " repeated nicknames resolve to two distinct accounts", await bar.locator("[data-recipient]").count() === 2);
+          await active(a).tap();
+          ok(width + " removing a recipient leaves the rest of the draft intact", await editor.inputValue() === "@Codex 비교해 줘");
+          await editor.fill("＠코덱스, @나비 비교해 줘");
+          await send.click();
+          const together = (await sends()).at(-1);
+          ok(width + " full-width @, Korean aliases and multiple recipients preserve the selected order",
+            JSON.stringify(together.mentions) === JSON.stringify([b, a]) && together.text === "비교해 줘");
+          await answer(endpoint, 409, { error: "mention-changed" });
+          ok(width + " a refused mention keeps the draft and never selects another provider",
+            await editor.inputValue() === "＠코덱스, @나비 비교해 줘" && (await sends()).length === 3 &&
+            !(await sent()).some(m => ["setTeam", "select"].includes(m.body?.action)) && !phone.faults.length, phone.faults.join("\n"));
+        } finally { await phone.close(); }
+      }
+    });
+
     await scene(ok, "Phone-only searches keep excerpts local and separate from optional PC screens", async () => {
       for (const platform of ["ios", "android"]) {
         const phone = await appPhone(browser, { bundle, viewport: { width: 320, height: 660 },
