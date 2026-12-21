@@ -4373,7 +4373,16 @@ export async function testPhonePage(browser, ok) {
         await draft.fill("an unfinished question");
         const log = page.locator(".work-private .work-log");
         await page.clock.runFor(500);
-        const before = await log.evaluate(el => {el.scrollTop=100;return el.scrollTop;});
+        // The virtual clock does not flush the browser's ResizeObserver.
+        // Scroll after the log has received its first real size, as a finger would.
+        const before = await log.evaluate(el => new Promise(resolve => {
+          const ready = new ResizeObserver(() => {
+            ready.disconnect();
+            el.scrollTop = 100;
+            resolve(el.scrollTop);
+          });
+          ready.observe(el);
+        }));
         await page.locator(".work-private .work-new").waitFor({state:"visible",timeout:3000});
         await title.tap();
         await snap("home-room");
