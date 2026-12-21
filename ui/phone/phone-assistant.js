@@ -144,6 +144,9 @@ self.phoneAssistant = function phoneAssistant(context) {
   let teamButton;
   let editTeam;
   let teamReport = null;
+  let lastReport = null;
+  let nextChoice = "";
+  let choiceChip;
   let requests;
   let storage = null;
   let storageNode = null;
@@ -334,6 +337,9 @@ self.phoneAssistant = function phoneAssistant(context) {
     asking = false;
     learnedStyle = null;
     teamReport = null;
+    lastReport = null;
+    nextChoice = "";
+    choiceChip = null;
     storage = null;
     storageNode = null;
     syncSheetStorage = null;
@@ -387,6 +393,10 @@ self.phoneAssistant = function phoneAssistant(context) {
       const hasStorage = canShowStorage();
       if (moved || providersChanged || appChanged) closePickerSheet();
       if (moved || providersChanged) home?.close();
+      if (providersChanged && visible && hasHome()) {
+        const stack = root.querySelector(".work-chat-crew .work-house-stack");
+        if (stack) stack.replaceWith(home.crew());
+      }
       if (!hasStorage) clearStorage(true);
       else if (moved) storageSeq++;
       if (hadStorage !== hasStorage || moved || appChanged) syncSheetStorage?.(moved);
@@ -860,7 +870,8 @@ self.phoneAssistant = function phoneAssistant(context) {
   const home = device ? self.phoneTeamHome?.(context, {
     binding: () => binding, people: () => [chosen(), ...teammates()], teamStamp,
     name: displayName, alias, rename, personalize, threads, chooseTeam, accounts, activeTeam: () => activeTeam(),
-    events: () => turns, report: () => teamReport?.data,
+    events: () => turns, report: () => teamReport?.data ?? lastReport, attachComparison,
+    card: data => teamCard(data, true),
     busy: () => pending || waiting || asking || listening || liveVoice,
     save: async (change) => {
       const value = await threadAction({ action: "setTeamProfile", ...change });
@@ -879,13 +890,29 @@ self.phoneAssistant = function phoneAssistant(context) {
     // The keyboard can resize the log before its pending scroll event.
     // Commit the actual position before the sheet takes focus.
     sticky.settle(sticky.pinned());
-    home.open();
+    home.open(root);
+  }
+
+  // Selection is local draft state. Only a typed, explicitly sent follow-up
+  // may carry this visible quote, never an approval, a voice turn or a PC.
+  function attachComparison(box, turn) {
+    if (!binding?.direct || !self.phoneComparison) return;
+    self.phoneComparison.attach(box, turn, root, summary => {
+      if (!binding?.direct || !ready() || !visible || pending || asking || liveVoice) return;
+      nextChoice = t("compare.selected", { choice: summary });
+      haptic?.();
+      paintInput();
+    });
+  }
+  function withChoice(words) {
+    return words && nextChoice && binding?.direct && !photo && !pickedSkill
+      ? words + "\n\n" + nextChoice : words;
   }
   function heading() {
     const name = displayName();
     if (!nameable()) return node("h2", "work-subheading", name);
     title = button("work-chat-name", node("span", "work-options-label", name), hasHome() ? openHome : rename);
-    if (hasHome()) title.append(home.badge());
+    if (hasHome()) title.append(home.badge(), icon("house"));
     title.setAttribute("aria-label", titleAction(name));
     return node("h2", "work-subheading", title);
   }
@@ -905,6 +932,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   }
 
   function render() {
+    home?.close();
     if (turns.length && sticky && log?.isConnected) readingPosition = sticky.position();
     root.replaceChildren();
     title = null;
@@ -928,26 +956,40 @@ self.phoneAssistant = function phoneAssistant(context) {
     const controls = device && agent && !paired ? ["device.settings", access] : ["work.permissions", permissions];
     // One row for one hand: a new conversation, and the ones the phone keeps,
     // sit by the title. A PC keeps no list the phone could show.
-    const threading = agent ? [
-      button("work-icon", t("assistant.newChat"), newChat, "newChat", true),
-      ...binding.direct ? [button("work-icon", t("assistant.threads"), threads, "history", true)] : [],
-    ] : [];
+    const shortcuts = [];
+    if (agent) {
+      shortcuts.push(["assistant.newChat", newChat, "newChat"]);
+      if (binding.direct) shortcuts.push(["assistant.threads", threads, "history"]);
+    }
+    if (device) shortcuts.push(["hub.title", () => openConnectionsHub("mcp"), "hub"]);
+    if (agent || (!standalone && !binding?.direct)) shortcuts.push([...controls, "settings"]);
     const header = node("header", "work-line work-chat-head");
     if (standalone && device) {
       header.append(button("work-icon work-home", t("assistant.home"), () => device("home"), "back", true));
     }
     header.append(heading());
     if (pick && !binding.direct) header.append(pick);
-    header.append(...threading);
-    hubBtn = device ? button("work-icon work-hub-btn", t("hub.title"), () => openConnectionsHub("mcp"), "hub", true) : null;
-    if (hubBtn) {
-      hubBtn.dataset.openHub = "true";
-      updateHubBadge();
-      header.append(hubBtn);
+    hubBtn = null;
+    if (hasHome()) {
+      const crew = button("work-chat-crew", home.crew(), home.edit);
+      crew.append(icon("edit"));
+      crew.setAttribute("aria-label", t("team.profiles"));
+      const menu = () => sheet(t("team.actions"), ...shortcuts.map(([word, run, glyph]) =>
+        button("work-choice", t(word), () => { dismiss(); run(); }, glyph)));
+      hubBtn = button("work-icon work-hub-btn work-chat-more", t("team.actions"), menu, "more", true);
+      header.append(crew, hubBtn);
+    } else {
+      for (const [word, run, glyph] of shortcuts) {
+        const item = button("work-icon", t(word), run, glyph, true);
+        if (glyph === "hub") {
+          hubBtn = item;
+          item.classList.add("work-hub-btn");
+          item.dataset.openHub = "true";
+        }
+        header.append(item);
+      }
     }
-    if (agent || (!standalone && !binding?.direct)) {
-      header.append(button("work-icon", t(controls[0]), controls[1], "settings", true));
-    }
+    updateHubBadge();
     root.append(header);
     accessBanner = node("div", "");
     accessBanner.hidden = true;
@@ -1092,7 +1134,16 @@ self.phoneAssistant = function phoneAssistant(context) {
     skillBar.hidden = true;
     skillBar.setAttribute("role", "listbox");
     skillBar.setAttribute("aria-label", t("assistant.skillsHint"));
-    root.append(ideHint, attachment, modelRow, ...(binding.direct ? [] : [turnStatus]), skillBar, compose);
+    choiceChip = binding.direct ? button("work-comparison-chip", node("span"), () => {
+      nextChoice = "";
+      paintInput();
+    }) : null;
+    if (choiceChip) {
+      choiceChip.append(icon("close"));
+      choiceChip.hidden = true;
+    }
+    root.append(ideHint, attachment, ...(choiceChip ? [choiceChip] : []), modelRow,
+      ...(binding.direct ? [] : [turnStatus]), skillBar, compose);
     paintPhoto();
     paintCall();
     paintAccess();
@@ -4747,7 +4798,7 @@ self.phoneAssistant = function phoneAssistant(context) {
 
   // Keep each speaker's node across deltas. Only the spoken text streams.
   // The plan is private until the whole assignment list has been checked.
-  function teamCard(team) {
+  function teamCard(team, inHome = false) {
     const status = node("span", "work-sub");
     status.setAttribute("role", "status");
     const header = node("summary", "work-team-heading",
@@ -4755,7 +4806,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     const thread = node("div", "work-team-thread");
     const panel = node("details", "work-team", header, thread);
     panel.open = true;
-    let inspected = false;
+    let inspected = inHome;
     panel.addEventListener("click", () => { inspected = true; }, { once: true });
     let sources = null;
     const members = new Map();
@@ -4766,7 +4817,12 @@ self.phoneAssistant = function phoneAssistant(context) {
         if (replyTo) author.append(node("span", "work-team-target", "→ " + replyTo));
         author.append(state);
         const content = node("div", "work-team-content", author);
-        const row = node("div", "work-team-job", context.agentMark(id, name), content);
+        const provider = binding.providers.find(p => p.id === id);
+        if (inHome && provider && provider.name !== name) {
+          author.firstChild.after(node("span", "work-house-service", provider.name));
+        }
+        const face = hasHome() ? home.portrait(provider ?? {id, name}) : context.agentMark(id, name);
+        const row = node("div", "work-team-job", face, content);
         const words = node("div", "work-prose");
         const more = button("work-team-more", t("team.more"), () => {
           const open = content.classList.toggle("work-team-expanded");
@@ -4809,7 +4865,7 @@ self.phoneAssistant = function phoneAssistant(context) {
         if (person.text !== text || person.pending !== pending) {
           person.text = text;
           person.pending = pending;
-          smooth(person.words, text, pending, sticky);
+          smooth(person.words, text, pending, inHome ? null : sticky);
           const long = !review && (text.length > 105 || text.includes("\n"));
           person.content.classList.toggle("work-team-short", long);
           person.more.hidden = !long;
@@ -4909,6 +4965,7 @@ self.phoneAssistant = function phoneAssistant(context) {
         } else {
           message = node("article", "work-message", head, prose(node("div", "work-prose"), item.text));
         }
+        attachComparison(message, item);
       }
       if (!mine && Array.isArray(item.activities)) {
         const compacted = item.activities.includes(t("assistant.compacted"));
@@ -5082,7 +5139,15 @@ self.phoneAssistant = function phoneAssistant(context) {
       teamButton.title = label;
       teamButton.lastElementChild.textContent = choice?.adaptive ? t("team.auto") : n ? String(n) : "";
     }
-    const problem = draftIssue(text.trim());
+    if (choiceChip) {
+      const show = !!nextChoice && !photo && !pickedSkill && !asking && !liveVoice;
+      if (choiceChip.hidden === show) choiceChip.hidden = !show;
+      if (show && choiceChip.firstChild.textContent !== nextChoice) {
+        choiceChip.firstChild.textContent = nextChoice;
+        choiceChip.setAttribute("aria-label", t("compare.remove", { choice: nextChoice }));
+      }
+    }
+    const problem = draftIssue(withChoice(text.trim()));
     const busy = pending || asking || binding?.inCall || checking === "call";
     if (card) card.node.inert = pending || !ready() || card.key !== binding?.key;
     const delegated = binding?.direct && !asking && !pcUnavailable() && isPairedIdeId(binding.pendingProvider)
@@ -5192,6 +5257,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   }
 
   async function post(words, options = {}) {
+    if (options.voiceTurn !== true) words = withChoice(words);
     if (pending || waiting || asking || !ready() || !words || draftIssue(words)) return;
     // Attachments stay with the selected lead. Keep the user's team preset.
     const choice = photo ? null : activeTeam();
@@ -5217,6 +5283,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       if (teamReport && turns[teamReport.turn]) {
         teamReport.node.open = false;
         turns[teamReport.turn].teamNode = teamReport.node;
+        lastReport = teamReport.data;
       }
       teamReport = null;
       compacting = false;
@@ -5225,6 +5292,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       waiting = true;
       if (spoken === "reply") reply = { from: turns.length, said: 0, spoke: false, fenced: false, code: false };
       text = editor.value = "";
+      nextChoice = "";
       removePhoto();
       draw();
       void read();
@@ -5300,6 +5368,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       }
       compacting = page.compacting === true;
       if (isAsking) {
+        home?.close();
         recordActivity(t("answer.pending"));
         if (activityList?.isConnected) dismiss();
       }
@@ -5348,6 +5417,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       else if (page.skipped) failure = "work.skipped";
       else if (failure === "assistant.unknown" || failure === "assistant.blocked") failure = "";
       if (changed) draw();
+      if (!asking && (teamChanged || page.events.length || changed && !waiting)) home?.refresh();
       paintInput();
       if (reply) follow(page.status);
     } else if (status !== 200) {
@@ -6070,6 +6140,7 @@ self.phoneAssistant = function phoneAssistant(context) {
 
   return {
     open, hide, sync, pause, resume, reset, displayName,
+    backToChat: () => home?.close(),
     hasUnsentInput: () => !!(text.trim() || photo || pending || waiting || binding?.inCall || stream || (card?.draft && context.hasDraftAnswer(card.draft))),
     inCall: () => !!binding?.inCall && !isPairedIde(),
     canAccess: () => !!(device && chosen() && !isPairedIde()),

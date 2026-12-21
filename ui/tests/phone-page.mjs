@@ -414,6 +414,7 @@ function oneAtATime() {
 const installedFiles = {
   "/phone-home.css": ["phone/phone-home.css", "text/css"],
   "/phone-home.js": ["phone/phone-home.js", "text/javascript"],
+  "/phone-comparison.js": ["phone/phone-comparison.js", "text/javascript"],
   ...FILES,
 };
 async function installedIndex() {
@@ -4349,6 +4350,7 @@ export async function testPhonePage(browser, ok) {
       const board = () => ({...listOf(NOW, false, []), workVersion:2, assistant:model});
       const requests = async () => (await sent()).filter(row=>row.path === path).map(row=>row.body);
       const dialog = page.locator("dialog.work-house-sheet[open]");
+      const house = page.locator(".work-house-screen");
       const title = page.locator(".work-chat-name");
       const field = dialog.locator(".work-house-edit input");
       const save = dialog.locator(".work-house-edit button");
@@ -4384,12 +4386,15 @@ export async function testPhonePage(browser, ok) {
           ready.observe(el);
         }));
         await page.locator(".work-private .work-new").waitFor({state:"visible",timeout:3000});
+        await snap("home-chat");
         await title.tap();
         await snap("home-room");
-        ok("the house contains the current provider and offline artwork",
-          (await dialog.locator(".work-house-room img").evaluate(img=>img.naturalWidth>0)) &&
-          (await dialog.innerText()).includes("Custom") && await fits());
-        await dialog.locator('[data-place="table"]').tap();
+        ok("the house is a full view above the existing navigation with its offline artwork and real roster",
+          (await house.locator(".work-house-room img").evaluate(img=>img.naturalWidth>0)) &&
+          await house.locator(".work-house-member").count()===3 && (await house.innerText()).includes("Custom") &&
+          await house.locator(".work-house-member .work-house-face").count()===3 &&
+          await page.locator(".work-nav").isVisible() && !await dialog.count());
+        await house.locator(".work-house-heading .work-link").last().tap();
         await snap("home-names");
         ok("the phone never offers a PC as a teammate",await peers.count()===3 && await edges.count()===3 &&
           !(await dialog.innerText()).includes("PC only") && await fits());
@@ -4401,7 +4406,8 @@ export async function testPhonePage(browser, ok) {
         await answer(path,200,{...model,saved:true,page:null});
         ok("a teammate rename keeps its provider id and the global assistant's name",
           rename.action==="setTeamProfile" && rename.key==="home" && rename.id===providers[1].id && rename.name==="North" &&
-          await peers.nth(1).locator(":scope > span:last-child").innerText()==="North" && await title.innerText()==="제로");
+          await peers.nth(1).locator(":scope > span:last-child").innerText()==="North" &&
+          await title.locator(".work-options-label").textContent()==="제로");
         await edges.first().tap();
         await snap("home-link");
         await dialog.locator(".work-house-form .work-choice").nth(2).tap();
@@ -4423,16 +4429,148 @@ export async function testPhonePage(browser, ok) {
         ok("a refused name remains editable and is not committed",await field.inputValue()==="North" &&
           await peers.first().locator(":scope > span:last-child").innerText()==="Custom" && (await dialog.locator('[role="status"]').innerText()).length>0);
         await exit();
-        await title.tap();
-        await dialog.locator('[data-place="today"]').tap();
-        const range = dialog.locator('input[type="range"]');
+        ok("dismissing the editor returns to the updated roster", (await house.innerText()).includes("North"));
+        await house.locator('.work-house-spot[data-place="today"]').tap();
+        ok("the result tab uses the last actual reply",await house.locator(".work-house-answer .work-prose").textContent()==="Conversation 19");
+        await house.locator('.work-house-spot[data-place="memory"]').tap();
+        ok("the memory tab links to device settings without exposing their contents", await house.locator(".work-choice").count()===2);
+        await house.locator(".work-house-play").tap();
+        const range = house.locator('input[type="range"]');
+        await range.press("End");
         await range.press("Home");
-        ok("review uses visible turns from this conversation",await dialog.locator(".work-house-text").textContent()==="Conversation 0");
-        await exit();
+        ok("review uses visible turns from this conversation",await house.locator(".work-house-answer .work-prose").textContent()==="Conversation 0");
+        await house.locator(".work-house-bar .work-icon").first().tap();
         ok("a trip to the house leaves the draft and reading position alone", before>0 &&
           await draft.inputValue()==="an unfinished question" && await log.evaluate((el,y)=>Math.abs(el.scrollTop-y)<2,before) &&
           !phone.faults.length, JSON.stringify({before, after:await log.evaluate(el=>el.scrollTop), draft:await draft.inputValue(),faults:phone.faults}));
       } finally { await phone.close(); }
+    });
+
+    await scene(ok, "The room shares the live team transcript and leaves a direct way back to chat", async () => {
+      const phone = await appPhone(browser, {bundle, viewport:{width:390,height:844}, locale:"ko", colorScheme:"dark"});
+      const {page,answer,sent} = phone;
+      const snap = async name => {
+        if (process.env.PHONE_SHOTS) await page.screenshot({path:join(process.env.PHONE_SHOTS,name+".png"),animations:"disabled"});
+      };
+      try {
+        const people = [{id:"direct:gemini",name:"Gemini"},{id:"direct:openai",name:"OpenAI"},{id:"direct:anthropic",name:"Claude"}];
+        const [lead,first,second]=people;
+        const names = {[lead.id]:"보리",[first.id]:"루카",[second.id]:"모모"};
+        const assistant = {key:"chat",scope:"room",direct:true,automation:true,name:"",defaultName:"제로",nameMax:32,
+          agent:lead.id,providers:people,teamProfiles:{names,links:[]},teamRelations:["handoff","review","alternative"],
+          teamPreset:{lead:lead.id,ids:[first.id,second.id],discuss:true,enabled:true,search:false}};
+        const team={turn:0,leadId:lead.id,lead:names[lead.id],phase:"done",discuss:true,jobs:[
+          {id:first.id,name:names[first.id],task:"치수를 비교해 주세요.",state:"done",report:"펼친 지폐보다 입구가 좁아요.",
+            reviewState:"done",replyTo:names[second.id],review:"모모, 안쪽 깊이도 확인해 볼까요?"},
+          {id:second.id,name:names[second.id],task:"사용감을 확인해 주세요.",state:"done",report:"지폐를 자주 꺼내면 긴 지갑이 편해요.",
+            reviewState:"done",replyTo:names[first.id],review:"루카, 안쪽 깊이는 더 확인해야 해요."}
+        ]};
+        const events=[{role:"user",text:"이 지갑에 지폐 들어가?",at:NOW},{role:"assistant",text:"**폭이 좁아요.** 지폐를 반으로 접어 보세요.",at:NOW}];
+        await answer("/api/status",200,{name:"PC"});
+        await answer("/api/panes",200,{...listOf(NOW,false,[]),workVersion:2,assistant});
+        await page.locator('.work-nav [data-tab="assistant"]').click();
+        await answer("/api/assistant",200,{...assistant,page:{events,team,status:"idle",next:events.length}});
+        const screen=page.locator(".work-house-screen");
+        await snap("chat-dark");
+        await page.locator(".work-chat-name").click();
+        await snap("team-dark");
+        const body=await screen.innerText();
+        ok("the real assignments, findings and replies are expanded under the illustration",
+          team.jobs.every(job=>[job.name,job.task,job.report,job.review].every(value=>body.includes(value))) &&
+          await screen.locator(".work-team-job .work-house-face").count()===5 && !await page.locator(".work-private .work-new").isVisible());
+        await screen.locator(".work-house-play").click();
+        const playback=screen.locator(".work-house-answer");
+        ok("today opens on the actual question", (await playback.innerText()).includes(events[0].text));
+        await screen.locator(".work-house-playback button").click();
+        await page.clock.runFor(4000);
+        ok("pause holds the same line of the conversation", (await playback.innerText()).includes(events[0].text));
+        await screen.locator(".work-house-playback button").click();
+        await page.clock.runFor(4000);
+        ok("replay renders the answer through the same Markdown reader",await playback.locator("strong").last().innerText()==="폭이 좁아요.");
+        await screen.locator(".work-house-play").click();
+        await screen.locator(".work-house-heading .work-link").last().click();
+        await snap("map-dark");
+        await page.locator("dialog.work-house-sheet .work-icon").last().click();
+        await page.locator("dialog.work-house-sheet").waitFor({state:"detached"});
+        await page.locator('.work-nav [data-tab="assistant"]').click();
+        await page.locator(".work-chat-more").click();
+        ok("history, tools, access and new chat stay reachable, no provider is called by the room",
+          !await screen.count() && await page.locator("dialog[open] .work-choice").count()===4 &&
+          !(await sent()).some(row=>row.body?.action==="send") && !phone.faults.length,phone.faults.join("\n"));
+      } finally { await phone.close(); }
+    });
+
+    await scene(ok, "An assistant comparison is local, dynamic and follows the person's next question", async () => {
+      const phone = await appPhone(browser,{bundle,viewport:{width:390,height:844},locale:"ko",colorScheme:"dark",touch:true});
+      const {page,answer,sent}=phone;
+      const path="/api/assistant", provider={id:"direct:custom",name:"Custom"};
+      const agent={key:"choice",agent:provider.id,providers:[provider],direct:true,automation:true,scope:"options",
+        name:"",nameMax:32,defaultName:"제로",teamRelations:[],teamProfiles:{names:{},links:[]}};
+      const calls = async ()=>(await sent()).filter(row=>row.body?.action==="send");
+      const fence = data => ["```comparison",JSON.stringify(data),"```"].join("\n");
+      const answerCard={title:"지폐 넣어보기",unit:"cm",note:"예시 치수",limit:{label:"지갑 입구",value:9},
+        choices:[{label:"그대로",value:14,art:"unfolded-note-above-wallet"},{label:"반 접기",value:7,art:"folded-note-inside-wallet"}]};
+      const snap=async name=>{if(process.env.PHONE_SHOTS)await page.screenshot({path:join(process.env.PHONE_SHOTS,name+".png"),animations:"disabled"})};
+      const chip=page.locator(".work-comparison-chip"), main=page.locator(".work-log .work-comparison");
+      const receive=async events=>answer(path,200,{...agent,page:{events,next:events.length,status:"idle"}});
+      try{
+        await answer("/api/status",200,{name:"PC"});
+        await answer("/api/panes",200,{...listOf(NOW,false,[]),workVersion:2,assistant:agent});
+        await page.locator('.work-nav [data-tab="assistant"]').tap();
+        await receive([{at:NOW,role:"user",text:"이 지갑에 지폐 들어가?"},{at:NOW,role:"assistant",text:fence(answerCard)}]);
+        await snap("compare-flat");
+        const art=main.locator("img");
+        const picture=process.env.PHONE_INDEX ? await art.getAttribute("src") : null;
+        ok("a measured answer computes the difference from the received data",
+          await main.locator(".work-comparison-delta").innerText().then(t=>t.includes("5cm")) &&
+          !await chip.isVisible() && (!picture||picture.startsWith("data:image/webp")));
+        await main.getByRole("button",{name:"반 접기"}).tap();
+        await snap("compare-fold");
+        ok("one tap changes the illustration and the calculation without contacting a provider",
+          (!picture||picture!==await art.getAttribute("src")) && (await main.innerText()).includes("2cm") &&
+          (await chip.innerText()).includes("반 접기") && !(await calls()).length);
+        await page.locator(".work-chat-name").tap();
+        await page.locator('.work-house-tabs [data-place="today"]').tap();
+        const mirrored=page.locator(".work-house-answer .work-comparison");
+        ok("the answer in the house shares the active option", (await mirrored.innerText()).includes("2cm"));
+        await mirrored.getByRole("button",{name:"그대로"}).tap();
+        await page.locator(".work-house-bar .work-icon").first().tap();
+        ok("the chat reflects a change made in the house", (await main.innerText()).includes("5cm") &&
+          (await chip.innerText()).includes("그대로"));
+        await chip.tap();
+        ok("a choice can be removed without sending a message",!await chip.isVisible() && !(await calls()).length);
+        await main.getByRole("button",{name:"반 접기"}).tap();
+        await page.locator(".work-editor textarea").fill("다른 후보도 비교해 줘");
+        await page.locator(".work-private .work-send").tap();
+        const [post]=await calls();
+        ok("only the chosen label and value travel with a manually sent question",
+          post.body.text.includes("다른 후보도") && post.body.text.includes("반 접기") && post.body.text.includes("7cm") &&
+          !post.body.text.includes("그대로") && !post.body.text.includes("art"));
+        agent.key="next";
+        await answer(path,200,{...agent,page:null});
+        const budget={title:"남은 시간",unit:"분",limit:{label:"마감",value:45},
+          choices:[{label:"지하철",value:38,art:"https://example.com/no.webp"},{label:"버스",value:45}]};
+        await receive([{at:NOW,role:"user",text:post.body.text},{at:NOW,role:"assistant",text:fence(budget)}]);
+        const next=main.last();
+        await next.locator("button").last().tap();
+        ok("a different subject draws its own scale and never loads an arbitrary image",
+          (await next.innerText()).includes("딱 맞아요") && await next.locator(".work-comparison-bar").count()===2 &&
+          !await next.locator("img").count() && !phone.faults.length,phone.faults.join("\n"));
+        await page.locator(".work-chat-more").tap();
+        await page.locator("dialog[open] .work-choice").first().tap();
+        agent.scope="fresh";
+        agent.key="fresh";
+        await answer(path,200,{...agent,page:null});
+        const plain={title:"경로 고르기",choices:[{label:"강변",result:"강이 보여요."},{label:"골목",result:"길이 짧아요."}]};
+        const malformed={...budget,choices:[{label:"one",value:null},{label:"two",value:1}]};
+        await receive([{role:"assistant",at:NOW,text:[fence(malformed),fence(plain)].join("\n\n")}]);
+        ok("a new conversation clears the choice and invalid measurements remain source text",
+          !await chip.isVisible() && await main.count()===1 && await page.locator(".work-log .work-code-block").count()===1);
+        await main.getByRole("button",{name:"골목"}).tap();
+        ok("word-only alternatives swap the explanation without inventing numbers",
+          (await main.innerText()).includes("길이 짧아요.") && !await main.locator(".work-comparison-delta").count() &&
+          !(await main.innerText()).includes("강이 보여요.") && (await calls()).length===1);
+      }finally{await phone.close()}
     });
 
     await scene(ok, "The team map adapts to each connected roster and locale", async () => {
@@ -4450,9 +4588,8 @@ export async function testPhonePage(browser, ok) {
           await answer("/api/panes",200,{...listOf(NOW,false,[]),workVersion:2,assistant:agent});
           await page.locator('.work-nav [data-tab="assistant"]').click();
           await answer("/api/assistant",200,{...agent,page:{events:[],next:0,status:"idle"}});
-          await page.locator(".work-chat-name").click();
+          await page.locator(".work-chat-crew").click();
           const sheet=page.locator("dialog.work-house-sheet[open]");
-          await sheet.locator('[data-place="table"]').click();
           const nodes=sheet.locator(".work-house-person"), edges=sheet.locator(".work-house-edge");
           const fits = () => sheet.evaluate(el=>el.scrollWidth<=el.clientWidth);
           await nodes.last().click();

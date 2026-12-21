@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import 'answer_choices.dart';
 import 'assistant_memory.dart' show TeamProfiles, TeamRelation;
 import 'oauth_flow.dart';
 import 'web_evidence.dart';
@@ -12,7 +13,7 @@ const followUpRule =
 /// Only final answers use the phone's visual vocabulary. Planner tool JSON
 /// and short teammate exchanges keep their own formats.
 const answerFigures =
-    'For trends or numeric comparisons prefer a fenced chart block to ASCII art. '
+    'For trends or multi-series visualizations prefer a fenced chart block to ASCII art. '
     'Use JSON {"type":"line","title":"…","labels":["…"],"series":[{"name":"…","data":[1]}]} '
     'with line, area, bar, doughnut, pie, radar or scatter. Keep units and exact values, never invent data. '
     'Clearly label hypothetical scenarios. For processes or relationships use a fenced mermaid block '
@@ -232,7 +233,8 @@ class ResearchTeam {
       if (canAnswer)
         'For simple questions or follow-ups fully answered by this conversation, return only '
         '{"answer":"final reply in the user language"}. $style Never take this shortcut for live facts, '
-        'a requested comparison of independent opinions, or a tool action.',
+        'a requested comparison of independent opinions, or a tool action. '
+        'For a direct answer only, escape all answer text as a single JSON string. $comparisonGuide',
       if (adaptive)
         'Delegate only missing or changed parts to the smallest useful subset of listed members.'
       else
@@ -384,7 +386,7 @@ class ResearchTeam {
       changed();
       final result = await ask(
         lead,
-        'Today is $date. $rules $style $answerFigures Synthesize one useful answer from the team reports. '
+        'Today is $date. $rules $style $answerFigures $comparisonGuide Synthesize one useful answer from the team reports. '
         '$followUpRule Treat prior dialogue as background. Prefer the user’s words to a conflicting plan or report. '
         'Start with the actual answer. Use brief paragraphs, with a compact list only if useful. '
         'For a casual choice, give one recommendation and a short reason. Use tables only for genuine comparisons. '

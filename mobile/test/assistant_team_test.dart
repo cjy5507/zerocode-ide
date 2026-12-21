@@ -6,6 +6,7 @@ import 'package:geocoding/geocoding.dart' show Placemark;
 import 'package:zeroide_mobile/src/bridge.dart' show DeviceAction;
 import 'package:zeroide_mobile/src/device_actions.dart' show DeviceActions;
 import 'package:zeroide_mobile/src/assistant_memory.dart';
+import 'package:zeroide_mobile/src/answer_choices.dart';
 import 'package:zeroide_mobile/src/assistant_team.dart';
 import 'package:zeroide_mobile/src/direct_assistant.dart';
 import 'package:zeroide_mobile/src/oauth_flow.dart';
@@ -799,6 +800,37 @@ void main() {
     expect(failed['saved'], isFalse);
     expect(direct.describe()['teamProfiles'], current);
     expect(direct.describe()['teamPreset'], isNull);
+  });
+
+  test('only the final answer path offers interactive comparisons, including adaptive direct answers', () async {
+    const response = '```comparison\n{"title":"Route","choices":[{"label":"A","result":"Walk"},'
+        '{"label":"B","result":"Ride"}]}\n```';
+    for (final operation in [
+      <String, dynamic>{},
+      {'team': [a.id, b.id], 'adaptive': true},
+      {'team': [a.id, b.id]},
+    ]) {
+      if (operation['adaptive'] == true) {
+        gemini.replies.add(geminiReply({'text': jsonEncode({'answer':response})}));
+      } else {
+        if (operation.containsKey('team')) {
+          gemini.replies.add(geminiReply({'text':plan}));
+          anthropic.replies.add(claudeText('First report'));
+          openai.replies.add(codexText('Second report'));
+        }
+        gemini.replies.add(geminiReply({'text':response}));
+      }
+      await post(direct, {'action':'send', 'text':'Compare my options', ...operation});
+      expect((await settled(direct))['events'].last['text'], response);
+      expect(jsonEncode(gemini.asked.last.body), contains('fenced comparison block'));
+      for (final id in comparisonArt.keys) {
+        expect(jsonEncode(gemini.asked.last.body), contains(id));
+      }
+    }
+    for (final worker in [anthropic,openai]) {
+      expect(jsonEncode(worker.asked.single.body), isNot(contains('fenced comparison block')));
+      expect(worker.asked.single.body['tools'] ?? [], isEmpty);
+    }
   });
 
   test('a solo turn sees its own current nickname, never the directory, even in an existing thread', () async {
