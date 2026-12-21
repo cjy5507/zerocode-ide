@@ -25,6 +25,7 @@ export const EAGER_TOTAL_BUDGET_BYTES = 11157952 + BOOT_BUDGET_HEADROOM_BYTES;
 const FILES = Object.freeze([
   "favicon.ico",
   "favicon.png",
+  "answer-charts.js",
   "bots/bots-i18n.js",
   "bots/bots.css",
   "bots/bots.js",
