@@ -20,19 +20,9 @@ class _FakeGoogleSdk extends FakeGoogleSignInSdk {
 }
 
 class _FailingVault extends FakeVault {
-  bool failWrite = false;
   Object? deleteError;
-  Object? writeError;
   Completer<void>? deleteStarted;
   Completer<void>? holdDelete;
-
-  @override
-  Future<void> write(String key, String value) async {
-    await holdWrite?.future;
-    if (failWrite) throw writeError ?? StateError('raw-keychain-write-detail');
-    writes.add(value);
-    data[key] = value;
-  }
 
   @override
   Future<void> delete(String key) async {

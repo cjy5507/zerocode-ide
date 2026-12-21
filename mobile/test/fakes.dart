@@ -15,6 +15,8 @@ const pc = <String, dynamic>{'v': 1, 'direct': '192.0.2.10:47100', 'cert': 'MIIB
 class FakeVault implements Vault {
   final data = <String, String>{};
   bool failRead = false;
+  bool failWrite = false;
+  Object? writeError;
   bool failDelete = false;
 
   /// A write waits for this before it lands, when set.
@@ -30,6 +32,7 @@ class FakeVault implements Vault {
   @override
   Future<void> write(String key, String value) async {
     await holdWrite?.future;
+    if (failWrite) throw writeError ?? StateError('keychain locked');
     writes.add(value);
     data[key] = value;
   }

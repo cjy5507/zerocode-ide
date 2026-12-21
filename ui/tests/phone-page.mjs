@@ -410,6 +410,21 @@ function oneAtATime() {
   };
 }
 
+// Installed-only resources stay out of the PC listener fixture.
+const installedFiles = {
+  "/phone-home.css": ["phone/phone-home.css", "text/css"],
+  "/phone-home.js": ["phone/phone-home.js", "text/javascript"],
+  ...FILES,
+};
+async function installedIndex() {
+  const [page, extra, room] = await Promise.all([
+    readFile(join(UI, "phone/index.html"), "utf8"),
+    readFile(join(UI, "phone/installed.html"), "utf8"),
+    readFile(join(UI, "phone/room.webp"), "base64"),
+  ]);
+  return page.replace("<!-- phone-marks -->", () => extra.replace("{{room}}", room));
+}
+
 /* The bundle as the app carries it: the page's files side by side, the
  * page's root-absolute addresses made relative so a file:// page finds them.
  * A released page already holds everything inline and stays byte-for-byte. */
@@ -419,11 +434,11 @@ async function appBundle() {
     await writeFile(join(dir, "index.html"), await readFile(process.env.PHONE_INDEX));
     return dir;
   }
-  for (const [path, [file]] of Object.entries(FILES)) {
+  for (const [path, [file]] of Object.entries(installedFiles)) {
     if (path === "/") continue;
     await cp(join(UI, file), join(dir, path.slice(1)));
   }
-  const page = await readFile(join(UI, "phone/index.html"), "utf8");
+  const page = await installedIndex();
   await writeFile(join(dir, "index.html"), page.replace(/(href|src)="\//g, '$1="./'));
   return dir;
 }
@@ -433,14 +448,13 @@ async function appBundle() {
 async function appString() {
   if (process.env.PHONE_INDEX) return readFile(process.env.PHONE_INDEX, "utf8");
   const read = (file) => readFile(join(UI, file), "utf8");
-  const [page, tokens, styles] = await Promise.all([
-    read("phone/index.html"), read("tokens.css"), read("phone/phone.css"),
-  ]);
+  const page = await installedIndex();
+  const sheets = /<link rel="stylesheet" href="([^"]+)" \/>/g;
+  const css = await Promise.all([...page.matchAll(sheets)].map(([, path]) => read(installedFiles[path][0])));
   const scripts = /<script src="([^"]+)" defer><\/script>/g;
-  const code = await Promise.all([...page.matchAll(scripts)].map(([, path]) => read(FILES[path][0])));
+  const code = await Promise.all([...page.matchAll(scripts)].map(([, path]) => read(installedFiles[path][0])));
   return page
-    .replace(/<link rel="stylesheet" href="\/tokens.css" \/>/, () => `<style>${tokens}</style>`)
-    .replace(/<link rel="stylesheet" href="\/phone.css" \/>/, () => `<style>${styles}</style>`)
+    .replace(sheets, () => `<style>${css.shift()}</style>`)
     .replace(/<link rel="(manifest|icon)"[^>]*>/g, "")
     .replace(scripts, "")
     .replace("</body>", () => `<script>${code.join("</script><script>")}</script></body>`);
@@ -4320,6 +4334,128 @@ export async function testPhonePage(browser, ok) {
         await plot.locator("summary").click();
         ok("the chart's exact original stays available", (await plot.locator("pre").innerText()) === fence.split("\n")[1]);
       } finally { await phone.close(); }
+    });
+
+    await scene(ok, "The assistant home edits real team identities and keeps the conversation mounted", async () => {
+      const phone = await appPhone(browser, { bundle, viewport: {width: 390, height: 844}, touch: true });
+      const {page, answer, sent} = phone;
+      const path = "/api/assistant";
+      const providers = [
+        {id:"direct:custom", name:"Custom"}, {id:"direct:anthropic", name:"Claude"},
+        {id:"direct:openai", name:"OpenAI"}, {id:"ide:other", name:"PC only"},
+      ];
+      const model = {key:"home", direct:true, name:"", nameMax:32, defaultName:"제로", scope:"active",
+        agent:providers[0].id, providers, teamProfiles:{names:{}, links:[]}, teamRelations:["handoff","review","alternative"]};
+      const board = () => ({...listOf(NOW, false, []), workVersion:2, assistant:model});
+      const requests = async () => (await sent()).filter(row=>row.path === path).map(row=>row.body);
+      const dialog = page.locator("dialog.work-house-sheet[open]");
+      const title = page.locator(".work-chat-name");
+      const field = dialog.locator(".work-house-edit input");
+      const save = dialog.locator(".work-house-edit button");
+      const peers = dialog.locator(".work-house-person");
+      const edges = dialog.locator(".work-house-edge");
+      const fits = () => dialog.evaluate(el => el.scrollWidth <= el.clientWidth &&
+        Array.from(el.querySelectorAll("button")).filter(b=>b.offsetWidth).every(b => b.getBoundingClientRect().height >= 44));
+      const snap = async name => {
+        if (process.env.PHONE_SHOTS) await page.screenshot({path: join(process.env.PHONE_SHOTS, name+".png"), animations:"disabled"});
+      };
+      const exit = async () => {
+        await dialog.locator("header .work-icon").last().click();
+        await dialog.waitFor({state:"detached"});
+      };
+      try {
+        await answer("/api/status",200,{name:"PC"});
+        await answer("/api/panes",200,board());
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
+        const events = Array.from({length:20},(_,n)=>({at:NOW,role:n%2?"assistant":"user",text:"Conversation "+n}));
+        await answer(path,200,{...model,page:{next:events.length,events,status:"idle"}});
+        const draft = page.locator(".work-private textarea").first();
+        await draft.fill("an unfinished question");
+        const log = page.locator(".work-private .work-log");
+        await page.clock.runFor(500);
+        const before = await log.evaluate(el => {el.scrollTop=100;return el.scrollTop;});
+        await page.locator(".work-private .work-new").waitFor({state:"visible",timeout:3000});
+        await title.tap();
+        await snap("home-room");
+        ok("the house contains the current provider and offline artwork",
+          (await dialog.locator(".work-house-room img").evaluate(img=>img.naturalWidth>0)) &&
+          (await dialog.innerText()).includes("Custom") && await fits());
+        await dialog.locator('[data-place="table"]').tap();
+        await snap("home-names");
+        ok("the phone never offers a PC as a teammate",await peers.count()===3 && await edges.count()===3 &&
+          !(await dialog.innerText()).includes("PC only") && await fits());
+        await peers.nth(1).tap();
+        await field.fill("North");
+        await save.tap();
+        const rename = (await requests()).at(-1);
+        model.key = "changed"; model.teamProfiles.names[providers[1].id]="North";
+        await answer(path,200,{...model,saved:true,page:null});
+        ok("a teammate rename keeps its provider id and the global assistant's name",
+          rename.action==="setTeamProfile" && rename.key==="home" && rename.id===providers[1].id && rename.name==="North" &&
+          await peers.nth(1).locator(":scope > span:last-child").innerText()==="North" && await title.innerText()==="제로");
+        await edges.first().tap();
+        await snap("home-link");
+        await dialog.locator(".work-house-form .work-choice").nth(2).tap();
+        const link = (await requests()).at(-1);
+        model.key="paired";
+        model.teamProfiles.links=[{a:providers[1].id,b:providers[0].id,mode:"review"}];
+        await answer(path,200,{...model,saved:true,page:null});
+        ok("the link is symmetric, uses the current key and does not send or enable a team",
+          link.action==="setTeamProfile" && link.id===providers[0].id && link.peer===providers[1].id &&
+          link.key==="changed" && link.mode==="review" && (await edges.first().innerText())==="서로 검토" &&
+          !(await requests()).some(row=>row.action==="send" || row.action==="setTeam"));
+        await page.setViewportSize({width:320,height:640});
+        await page.emulateMedia({colorScheme:"light",reducedMotion:"reduce"});
+        ok("the small phone fits a pair editor",await fits());
+        await peers.first().tap();
+        await field.fill("North");
+        await save.tap();
+        await answer(path,409,{error:"team-name"});
+        ok("a refused name remains editable and is not committed",await field.inputValue()==="North" &&
+          await peers.first().locator(":scope > span:last-child").innerText()==="Custom" && (await dialog.locator('[role="status"]').innerText()).length>0);
+        await exit();
+        await title.tap();
+        await dialog.locator('[data-place="today"]').tap();
+        const range = dialog.locator('input[type="range"]');
+        await range.press("Home");
+        ok("review uses visible turns from this conversation",await dialog.locator(".work-house-text").textContent()==="Conversation 0");
+        await exit();
+        ok("a trip to the house leaves the draft and reading position alone", before>0 &&
+          await draft.inputValue()==="an unfinished question" && await log.evaluate((el,y)=>Math.abs(el.scrollTop-y)<2,before) &&
+          !phone.faults.length, JSON.stringify({before, after:await log.evaluate(el=>el.scrollTop), draft:await draft.inputValue(),faults:phone.faults}));
+      } finally { await phone.close(); }
+    });
+
+    await scene(ok, "The team map adapts to each connected roster and locale", async () => {
+      const accounts = ["custom", "ollama", "home", "anthropic", "gemini", "openai", "openrouter"];
+      for (const [locale, count] of [["ko",1],["en",2],["es",3],["ja",4],["zh",accounts.length]]) {
+        const phone = await appPhone(browser, {bundle, viewport:{width:320,height:640}, locale, colorScheme:"dark"});
+        try {
+          const {page, answer} = phone;
+          const providers = accounts.slice(0,count).map(name=>({id:"direct:"+name, name}));
+          const key=providers[0].id;
+          const agent = {key:"start",direct:true,scope:"room",name:"",defaultName:"Zero",nameMax:32,
+            providers,agent:key,automation:true,teamRelations:["handoff","review","alternative"],
+            teamProfiles:{names:{[key]:"A deliberately long display name"},links:[]}};
+          await answer("/api/status",200,{name:"PC"});
+          await answer("/api/panes",200,{...listOf(NOW,false,[]),workVersion:2,assistant:agent});
+          await page.locator('.work-nav [data-tab="assistant"]').click();
+          await answer("/api/assistant",200,{...agent,page:{events:[],next:0,status:"idle"}});
+          await page.locator(".work-chat-name").click();
+          const sheet=page.locator("dialog.work-house-sheet[open]");
+          await sheet.locator('[data-place="table"]').click();
+          const nodes=sheet.locator(".work-house-person"), edges=sheet.locator(".work-house-edge");
+          const fits = () => sheet.evaluate(el=>el.scrollWidth<=el.clientWidth);
+          await nodes.last().click();
+          const displayed=await edges.count();
+          const pickerFits=await fits();
+          if (count>1) await edges.first().click();
+          ok(`team profiles fit ${count} connections at 320px in ${locale}`,
+            await nodes.count()===count && displayed===(count>3?count-1:count*(count-1)/2) &&
+            pickerFits && await fits() && !(await sheet.innerText()).includes("team.") && !phone.faults.length,
+            JSON.stringify({count,displayed,pickerFits,overflow:await sheet.evaluate(el=>el.scrollWidth-el.clientWidth),errors:phone.faults}));
+        } finally { await phone.close(); }
+      }
     });
 
     await scene(ok, "Zero remembers a team with one-tap on and off across multiple sends", async () => {
