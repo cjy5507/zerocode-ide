@@ -2454,7 +2454,9 @@ pub fn walk_overlaps(params: &Value) -> bool {
 /// `walk --rescue` / `recipe-run --rescue`: when the screen seat's judgment
 /// is under its press floor, ask a second reader — the frontier, headless —
 /// the same closed choice before handing the walk to the person (the
-/// window's `errand::Options::rescue`, t-6132 S3).
+/// window's `errand::Options::rescue`, t-6132 S3). It is asked too in place
+/// of a judge that is rate-limited for longer than a walk may wait
+/// (t-200652), once for the step.
 pub const WALK_RESCUE_FLAG: &str = "rescue";
 pub const WALK_RESCUE_PARAM: &str = "rescue";
 

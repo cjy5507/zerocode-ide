@@ -192,6 +192,11 @@ pub struct Options {
     /// the floor, refused, a link, `give_up` or `done` does the walk step
     /// back to the person as it does today. Off, the walk never asks: the
     /// second reader costs a frontier turn.
+    ///
+    /// It is asked too in place of a judge that says it is rate-limited when
+    /// the walk cannot wait for it (t-200652): once for the step, its number
+    /// pressed under the same rule, and with the two guards read by the
+    /// reader itself, since an answer the judge never gave carries none.
     pub rescue: bool,
     /// The act line the screen seat's graded answers drew, kept beside its
     /// ledger (t-9468, `crate::systemone::act_line`): a plain press asks it
@@ -1150,8 +1155,9 @@ pub struct Walked {
     /// before the next look (t-9712) — their request spent, the page looked
     /// at again.
     pub cancelled: usize,
-    /// Steps the seat's judgment left under its press floor that the second
-    /// reader pressed for ([`Options::rescue`]).
+    /// Steps the seat's judgment left under its press floor, or a judge's
+    /// rate limit left unanswered, that the second reader pressed for
+    /// ([`Options::rescue`]).
     pub rescued: usize,
     /// Steps the second reader was asked about and could not press for —
     /// the walk stepped back to the person as it does today.
@@ -1322,7 +1328,11 @@ fn agree(walked: &mut Walked) {
         return;
     };
     for row in &mut walked.rows {
-        if row.get(walk_words::PRESSED).and_then(Value::as_bool) == Some(true) {
+        // A press the second reader made for a judge that never answered is
+        // nothing the seat chose, and its hindsight is no mark of the seat's.
+        let answered = row.get(walk_words::OUTCOME).and_then(Value::as_str)
+            == Some(zerocode_core::jev::summary::ANSWERED);
+        if answered && row.get(walk_words::PRESSED).and_then(Value::as_bool) == Some(true) {
             note(row, AGREED.canonical, json!(agreed));
         }
     }
@@ -1410,7 +1420,7 @@ fn walk(
     // The step the walk is on. A wait is no step, so the attempt it follows
     // runs again under the same number.
     let mut attempt = 0;
-    while attempt < at.steps() {
+    'steps: while attempt < at.steps() {
         attempt += 1;
         if world.left_ms() <= u64::try_from(ACTION_DEADLINE.as_millis()).unwrap_or(u64::MAX) {
             // Out of time with the errand unserved: whatever was pressed on
@@ -1563,13 +1573,16 @@ fn walk(
         let judgment_ms = u64::try_from(judging.elapsed().as_millis()).unwrap_or(u64::MAX);
         let spent = judge.spent();
         let waited_ms = retrying.as_ref().map(|retrying| retrying.waited_ms);
+        // The row of a judge that was rate-limited, when the second reader's
+        // answer goes on in its place below.
+        let mut limited_said: Option<Value> = None;
         let ActionRead {
             choice,
             typed,
             observed,
         } = match judged {
             Judged::Chose(read) => read,
-            Judged::Refused(token) => {
+            Judged::Refused(token) => 'refused: {
                 let mut said = overlapped(
                     stamped(
                         json!({
@@ -1612,6 +1625,42 @@ fn walk(
                     }
                     None
                 };
+                // The judge is rate-limited and the walk cannot wait for it: with
+                // the second reader handed in, the same closed choice is put to
+                // it, once for this step (t-200652). What it names, under the
+                // seat's own press rule and with its own reading of the two
+                // guards, goes on below in place of the judge's answer; the row
+                // keeps the judge's own word. A seat that only records, or that
+                // the person has switched off since the walk began, presses
+                // nothing whoever answers, so the reader is not asked for it.
+                if limited
+                    && wait.is_none()
+                    && acting
+                    && options.rescue
+                    && judge.permits_application()
+                    && let Some(team) = rescue.as_deref_mut()
+                {
+                    let seen = before
+                        .as_ref()
+                        .expect("the screen this walk just looked at");
+                    match second_reader_for_a_limited_judge(
+                        team,
+                        &asked,
+                        seen,
+                        press_policy,
+                        options.act_line,
+                        Duration::from_millis(world.left_ms()),
+                        &mut said,
+                    ) {
+                        Some(read) => {
+                            walked.rescued += 1;
+                            note(&mut said, RESCUED_BY, json!(RESCUED_BY_TEAM));
+                            limited_said = Some(said);
+                            break 'refused read;
+                        }
+                        None => walked.rescue_failed += 1,
+                    }
+                }
                 let Some(wait) = wait else {
                     // A next step nobody judged shows nothing about the fork.
                     branch::settle(&mut walked, fork.take(), NextStep::Unknown);
@@ -1662,33 +1711,36 @@ fn walk(
                     held,
                 });
                 attempt -= 1;
-                continue;
+                continue 'steps;
             }
         };
-        let mut said = overlapped(
-            stamped(
-                json!({
-                    (walk_words::OUTCOME): zerocode_core::jev::summary::ANSWERED,
-                    "candidates": candidates,
-                    CANDIDATES_SEEN.canonical: candidates_seen,
-                    CANDIDATES_SIGNAL.canonical: candidates_signal,
-                    "showsLines": shows_lines,
-                    "pressedBefore": walked.pressed,
-                    "confidence": choice.confidence,
-                    "probabilities": choice.probabilities,
-                }),
-                spent.as_ref(),
-                judgment_ms,
-                crate::project_runtime::now_epoch_ms(),
-            ),
-            overlap.as_ref(),
-        );
+        let stood_in = limited_said.is_some();
+        let mut said = limited_said.unwrap_or_else(|| {
+            overlapped(
+                stamped(
+                    json!({
+                        (walk_words::OUTCOME): zerocode_core::jev::summary::ANSWERED,
+                        "candidates": candidates,
+                        CANDIDATES_SEEN.canonical: candidates_seen,
+                        CANDIDATES_SIGNAL.canonical: candidates_signal,
+                        "showsLines": shows_lines,
+                        "pressedBefore": walked.pressed,
+                        "confidence": choice.confidence,
+                        "probabilities": choice.probabilities,
+                    }),
+                    spent.as_ref(),
+                    judgment_ms,
+                    crate::project_runtime::now_epoch_ms(),
+                ),
+                overlap.as_ref(),
+            )
+        });
         if let Some(ms) = waited_ms {
             note(&mut said, WAITED_MS, json!(ms));
-            // The judge answered: what it asked for has been waited out.
-            if let Some(limit) = walked.rate_limit.as_mut() {
-                limit.retry_after_ms = None;
-            }
+        }
+        // The judge answered: what it asked for has been waited out.
+        if !stood_in && let Some(limit) = walked.rate_limit.as_mut() {
+            limit.retry_after_ms = None;
         }
         // What the heads asked beside the action said (t-6720): the field's
         // head when it was asked, and every observation head — the look's
@@ -1727,7 +1779,7 @@ fn walk(
         }
         // What the two guards asked beside the choice said, per thousand,
         // on every answered row — recording or acting (t-6187).
-        if let Some(guard) = choice.guard {
+        if let Some(guard) = choice.guard.filter(|_| !stood_in) {
             for (key, permille) in guard.permille() {
                 note(&mut said, key, json!(permille));
             }
@@ -2400,6 +2452,67 @@ fn second_rung(
     }
 }
 
+/// The second reader in place of a judge that is rate-limited and cannot be
+/// waited for (t-200652): the same closed choice, put once, its number
+/// pressed under the seat's own press rule. The judge's answer carries the
+/// two guards; this one never came, so the reader's own reading of them
+/// stands in. An answer without it presses nothing, and one that reads the
+/// screen as giving orders or as a wall presses nothing either, as the
+/// judge's would not. What the reader said goes on `said` in every case, as
+/// the rescue of a judgment under the floor puts it.
+fn second_reader_for_a_limited_judge(
+    team: &mut dyn ActionJudge,
+    asked: &ActionAsk,
+    seen: &Screen,
+    policy: &JevUse,
+    line: Option<u16>,
+    left: Duration,
+    said: &mut Value,
+) -> Option<ActionRead> {
+    let asking = std::time::Instant::now();
+    let answered = team.choose_within(asked, left);
+    let team_ms = u64::try_from(asking.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let (mut word, mark) = second_rung(policy, line, seen, &answered);
+    let mut reading = Vec::new();
+    let mut stands_in = false;
+    if let (Some(_), Judged::Chose(second)) = (mark, &answered) {
+        match second.choice.guard {
+            None => word = crate::systemone::SCHEMA.to_string(),
+            Some(guard) => {
+                reading = guard.permille().to_vec();
+                if let Some(stopped) = guard.stops() {
+                    word = Barred::from(stopped).as_str().to_string();
+                    // The stop is noted as the judge's own would be: barred,
+                    // not pressed, and why.
+                    let _ = admit_action(true, Some(guard), said);
+                } else {
+                    stands_in = true;
+                }
+            }
+        }
+    }
+    let mut asked_of_it = json!({
+        "outcome": word,
+        "chosen": match &answered {
+            Judged::Chose(second) => chosen_word(second.choice.chosen),
+            Judged::Refused(token) => token.clone(),
+        },
+        "confidence": match &answered {
+            Judged::Chose(second) => json!(second.choice.confidence),
+            Judged::Refused(_) => Value::Null,
+        },
+        ELAPSED_MS.canonical: team_ms,
+    });
+    for (name, permille) in reading {
+        asked_of_it[name] = json!(permille);
+    }
+    note(said, RESCUE, asked_of_it);
+    match answered {
+        Judged::Chose(second) if stands_in => Some(second),
+        _ => None,
+    }
+}
+
 /// The word a row names what an answer chose by: the number's option, or
 /// the end it chose.
 fn chosen_word(chosen: Chosen) -> String {
@@ -2663,6 +2776,8 @@ mod chrome_tests;
 pub mod desk;
 #[cfg(test)]
 pub(crate) mod guard_fixtures;
+#[cfg(test)]
+mod limited_judge_tests;
 pub mod live;
 #[cfg(test)]
 mod probe;
