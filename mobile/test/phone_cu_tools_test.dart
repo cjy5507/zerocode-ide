@@ -6,6 +6,7 @@ import 'dart:math';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:zeroide_mobile/src/assistant_memory.dart';
+import 'package:zeroide_mobile/src/assistant_tools.dart' show ToolInputError;
 import 'package:zeroide_mobile/src/controller.dart';
 import 'package:zeroide_mobile/src/direct_assistant.dart';
 import 'package:zeroide_mobile/src/oauth_flow.dart';
@@ -58,6 +59,11 @@ void main() {
       expect(toolByWire('phone_screen_act')?.confirm, isTrue);
       expect(toolByWire('phone_cu_stop')?.tier, 1);
       expect(toolByWire('phone_cu_stop')?.asks, isFalse);
+      for (final wire in ['phone_screen_read', 'phone_screen_launch', 'phone_screen_act']) {
+        final spec = toolByWire(wire)!;
+        expect(spec.schema['properties'], isNot(contains('target')));
+        expect(() => spec.check({'target': 'phone-ab12'}), throwsA(isA<ToolInputError>()));
+      }
 
       const nativeChannel = MethodChannel('test/assistant_native');
       final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
@@ -78,11 +84,12 @@ void main() {
 
       final driverCalls = <Map<String, Object?>>[];
       direct.setPhoneCuDriver(
-        read: ({filter, target}) async {
+        targets: const {'phone-ab12': 'Test phone'},
+        read: ({filter, required target}) async {
           driverCalls.add({'op': 'read', 'filter': filter, 'target': target});
           return jsonEncode({'ok': true, 'look': 'look-read', 'digest': '치킨 매장 3곳'});
         },
-        launch: ({required app, target}) async {
+        launch: ({required app, required target}) async {
           driverCalls.add({'op': 'launch', 'app': app, 'target': target});
           return jsonEncode({'ok': true, 'look': 'look-1', 'digest': '$app 홈 화면'});
         },
@@ -98,7 +105,7 @@ void main() {
           direction,
           nth,
           steps,
-          target,
+          required target,
         }) async {
           driverCalls.add({
             'op': 'act',
@@ -108,7 +115,7 @@ void main() {
             'look': ?look,
             'direction': ?direction,
             'steps': ?steps,
-            'target': ?target,
+            'target': target,
           });
           return jsonEncode({'ok': true, 'look': 'look-next', 'digest': 'updated screen'});
         },
@@ -118,6 +125,12 @@ void main() {
         },
       );
 
+      expect(direct.tools.phoneCuAvailable, isFalse);
+      expect(
+        (await direct.apply({'key': direct.key, 'action': 'selectScreenTarget', 'target': 'phone-unknown'})).status,
+        409,
+      );
+      await post(direct, {'action': 'selectScreenTarget', 'target': 'phone-ab12'});
       expect(direct.tools.phoneCuAvailable, isTrue);
       expect(direct.describe()['pcAvailable'], isTrue);
       expect(
@@ -160,6 +173,9 @@ void main() {
       expect(pending['target'], '배달의민족');
       expect(pending['allowAlways'], isTrue);
       expect(nativeMethods, isEmpty, reason: 'background task waits until approval');
+      final whileAsking = await direct.apply({'action': 'selectScreenTarget', 'key': direct.key, 'target': null});
+      expect(whileAsking.status, 409);
+      expect(direct.describe()['screenTarget'], 'phone-ab12');
 
       // Single one-time approval unlocks the entire turn lease!
       await post(direct, {'action': 'confirmTool', 'actionId': pending['actionId']});
@@ -170,6 +186,7 @@ void main() {
         contains('가까운 치킨 매장 3곳을 찾았습니다.'),
       );
       expect(driverCalls, hasLength(10));
+      expect(driverCalls.where((c) => c['op'] != 'stop').every((c) => c['target'] == 'phone-ab12'), isTrue);
       expect(nativeMethods, ['beginBackgroundTask', 'endBackgroundTask']);
 
       final systemMsg = (provider.asked.first.body['messages'] as List).first['content'] as String;
@@ -210,6 +227,7 @@ void main() {
       // Clearing driver hides tools and clears session allowlist.
       direct.setPhoneCuDriver(read: null, launch: null, act: null, stop: null);
       expect(direct.tools.phoneCuAvailable, isFalse);
+      expect(direct.describe(), isNot(contains('screenTarget')));
       expect(direct.describe()['pcAvailable'], isFalse);
       expect(
         direct.tools.offered().map((t) => t.wire),
@@ -219,7 +237,7 @@ void main() {
   );
 
   test(
-    'AppController drives POST /api/cu/device (including batch steps), enforces canInstruct Korean guidance, handles 404 & stop, makes ZERO /api/cu/instruct calls, and keeps PairedAssistant untouched',
+    'AppController drives POST /api/cu/device (including batch steps), requires explicit target selection and a live canInstruct grant, handles 404 & stop, makes ZERO /api/cu/instruct calls, and keeps PairedAssistant untouched',
     () async {
       const nativeChannel = MethodChannel('test/phone_cu_native');
       final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
@@ -301,59 +319,83 @@ void main() {
       ));
       await settle();
 
-      expect(
-        direct.tools.offered().map((t) => t.wire),
-        containsAll(['phone_screen_read', 'phone_screen_launch', 'phone_screen_act', 'phone_cu_stop']),
-      );
+      void expectLocalOnly() {
+        final offered = direct.tools.offered().map((tool) => tool.wire);
+        expect(offered, containsAll(['app_open', 'web_search', 'web_fetch']));
+        expect(offered, isNot(contains('phone_screen_read')));
+        expect(offered, isNot(contains('phone_screen_launch')));
+        expect(offered, isNot(contains('phone_screen_act')));
+      }
 
-      // 1. canInstruct: false returns the exact Korean Mac ZeroCode 모바일 전체 권한 guidance!
-      provider.replies
-        ..add(chatCall('k1', 'phone_screen_read', {}))
-        ..add(chatText('모바일 전체 권한을 켜 주세요.'));
-      unawaited(post(direct, {'action': 'send', 'text': '화면 읽어줘'}));
-      await waitForCalls(link, 3, direct, 'step1-panes-recheck');
-      expect(link.calls[2].path, '/api/panes');
-      link.calls[2].answer.complete((
-        status: 200,
-        value: {
-          'workVersion': 2,
-          'mobileAccess': true,
-          'canInstruct': false,
-          'cuTargets': [
-            {'id': 'phone-a1b2c3d4', 'label': 'iOS · c3d4'},
-          ],
-          'panes': <Object>[],
-        },
-      ));
-      await waitTurn(direct, 'step1-canInstruct-false');
-      expect(
-        lastToolResult(provider),
-        'Mac ZeroCode 설정 → 모바일 연결에서 이 iPhone의 "모바일 전체 권한"을 먼저 켜 주세요.',
-      );
+      // Only an explicit choice among the current, granted phones enables remote CU.
+      expectLocalOnly();
+      Future<void> refreshBoard(bool granted, List<Map<String, String>> targets) async {
+        final index = link.calls.length;
+        bridge.receive(jsonEncode({'id': index + 1, 'method': 'GET', 'path': '/api/panes'}));
+        await waitForCalls(link, index + 1, direct, 'update targets');
+        expect(link.calls[index].path, '/api/panes');
+        link.calls[index].answer.complete((
+          status: 200,
+          value: {
+            'workVersion': 2,
+            'mobileAccess': true,
+            'canInstruct': granted,
+            'cuTargets': targets,
+            'panes': <Object>[],
+            'assistant': {
+              'key': 'pc-key-1',
+              'scope': 'pc-scope-1',
+              'agent': 'claude',
+              'providers': [
+                {'id': 'claude', 'name': 'Claude'},
+              ],
+            },
+          },
+        ));
+        await settle();
+      }
 
-      // 2. Empty real-phone cuTargets (only 'pc') returns clear actionable ToolUnavailableError.
-      provider.replies
-        ..add(chatCall('k2', 'phone_screen_read', {}))
-        ..add(chatText('승인된 기기가 없습니다.'));
-      unawaited(post(direct, {'action': 'send', 'text': '다시 읽어줘'}));
-      await waitForCalls(link, 4, direct, 'step2-empty-targets');
-      link.calls[3].answer.complete((
-        status: 200,
-        value: {
-          'workVersion': 2,
-          'mobileAccess': true,
-          'canInstruct': true,
-          'cuTargets': [
-            {'id': 'pc', 'label': 'Mac Desktop'},
-          ],
-          'panes': <Object>[],
-        },
-      ));
-      await waitTurn(direct, 'step2-empty-targets-done');
-      expect(
-        lastToolResult(provider),
-        contains('No real phone is approved for Computer Use on the paired PC yet.'),
+      const target = {'id': 'phone-a1b2c3d4', 'label': 'iOS · c3d4'};
+      await refreshBoard(false, [target]);
+      expectLocalOnly();
+      expect(direct.describe(), isNot(contains('screenTargets')));
+      await refreshBoard(true, [
+        {'id': 'pc', 'label': 'Desktop'},
+        {'id': 'phone-0123456789abcdef0'},
+        {'id': 'phone-secret'},
+        {'id': 'phone-android-ABC'},
+      ]);
+      expectLocalOnly();
+      expect(direct.describe(), isNot(contains('screenTargets')));
+      await refreshBoard(true, [
+        {'id': 'phone-android-aba', 'label': 'Android'},
+        target,
+      ]);
+      expectLocalOnly();
+      expect(direct.describe()['screenTargets'], hasLength(2));
+      final requestsBeforeSearch = link.calls.length;
+      var localReviews = 0;
+      bridge.searchBrowser = (uri, {required active, required draft}) async {
+        expect(uri.host, 'app.catchtable.co.kr');
+        expect(active() && draft, isTrue);
+        localReviews++;
+        return 'Local text';
+      };
+      bridge.receive(
+        jsonEncode({
+          'id': 75,
+          'method': 'POST',
+          'path': '/api/assistant',
+          'body': {'action': 'appSearch', 'key': direct.key, 'app': 'catchtable', 'query': 'lunch'},
+        }),
       );
+      await settle();
+      expect(localReviews, 1);
+      expect(link.calls, hasLength(requestsBeforeSearch));
+      expect(scripts.last, contains('Local text'));
+      await post(direct, {'action': 'selectScreenTarget', 'target': target['id']});
+      expect(direct.tools.phoneCuAvailable, isTrue);
+      expect(provider.asked, isEmpty);
 
       // 3. Multi-step mobile-brain run with ZERO resting PC panes:
       // Approve launch("배달의민족") ONCE -> batch act -> click mark -> read filter -> stop,
@@ -392,23 +434,6 @@ void main() {
       expect(askLaunch['status'], 'asking');
       expect((askLaunch['pendingAction'] as Map)['tool'], 'phone_screen_launch');
       unawaited(post(direct, {'action': 'confirmTool', 'actionId': (askLaunch['pendingAction'] as Map)['actionId']}));
-
-      // Fresh panes fetch sees canInstruct: true + phone-a1b2c3d4 (and panes: [] — zero PC coding tabs!).
-      await waitForCalls(link, 5, direct, 'step3-panes-ok');
-      expect(link.calls[4].path, '/api/panes');
-      link.calls[4].answer.complete((
-        status: 200,
-        value: {
-          'workVersion': 2,
-          'mobileAccess': true,
-          'canInstruct': true,
-          'cuTargets': [
-            {'id': 'pc', 'label': 'Mac Desktop'},
-            {'id': 'phone-a1b2c3d4', 'label': 'iOS · c3d4'},
-          ],
-          'panes': <Object>[],
-        },
-      ));
 
       // Call 5: launch
       await waitForCalls(link, 6, direct, 'step3-launch');
@@ -486,8 +511,9 @@ void main() {
       final doneLoop = await waitTurn(direct, 'step3-done');
       expect(doneLoop['status'], 'idle');
       expect(bgCalls, ['beginBackgroundTask', 'endBackgroundTask']);
-      expect(banners.first, {'title': '미르 · 앱 실행', 'body': '배달의민족'});
-      expect(banners[1], {'title': '미르 · 화면 조작 중', 'body': 'batch (3)'});
+      expect(banners.first, {'title': direct.displayName, 'body': 'Opening an app through your PC'});
+      expect(banners[1], {'title': direct.displayName, 'body': 'Using the selected screen through your PC'});
+      expect(jsonEncode(banners), isNot(contains('치킨')));
       expect(link.calls.where((c) => c.path == '/api/cu/instruct'), isEmpty);
 
       // 4. 404 on POST /api/cu/device returns clear Mac ZeroCode update/restart guidance.
@@ -533,7 +559,18 @@ void main() {
       await post(direct, {'action': 'cancelTool', 'actionId': (askAfterStop['pendingAction'] as Map)['actionId']});
       await waitTurn(direct, 'step5-cancelled');
 
+      // A missing screen must not silently fall back to the remaining one
+      // or resume control when the original target returns.
+      await refreshBoard(true, [
+        {'id': 'phone-android-aba', 'label': 'Android'},
+      ]);
+      expectLocalOnly();
+      await refreshBoard(true, [target]);
+      expectLocalOnly();
+      expect(direct.describe(), isNot(contains('screenTarget')));
+
       // 6. PairedAssistant (IDE assistant) remains 100% untouched!
+      final selecting = link.calls.length;
       bridge.receive(
         jsonEncode({
           'id': 90,
@@ -542,10 +579,10 @@ void main() {
           'body': {'action': 'select', 'key': direct.key, 'agent': 'ide:claude'},
         }),
       );
-      await waitForCalls(link, 14, direct, 'step6-ide-select');
-      expect(link.calls[13].path, '/api/assistant');
-      expect(link.calls[13].body, {'action': 'select', 'key': 'pc-key-1', 'agent': 'claude'});
-      link.calls[13].answer.complete((
+      await waitForCalls(link, selecting + 1, direct, 'step6-ide-select');
+      expect(link.calls[selecting].path, '/api/assistant');
+      expect(link.calls[selecting].body, {'action': 'select', 'key': 'pc-key-1', 'agent': 'claude'});
+      link.calls[selecting].answer.complete((
         status: 200,
         value: {
           'key': 'pc-key-2',

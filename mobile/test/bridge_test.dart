@@ -113,6 +113,38 @@ void main() {
     expect(drafts, hasLength(1));
   });
 
+  test('a mini-app preview accepts one local reference and never an HTML payload or a PC call', () async {
+    final rig = BridgeRig(writes: false);
+    final opened = <(String, int)>[];
+    final showing = Completer<void>();
+    rig.bridge.onDevice = (_, _) => throw StateError('unexpected device action');
+    rig.bridge.previewMiniApp = (slug, revision) {
+      opened.add((slug, revision));
+      return showing.future;
+    };
+    void tap(int id, Object body, [String method = 'DEVICE']) =>
+        rig.post({'id': id, 'method': method, 'path': 'previewMiniApp', 'body': body});
+    const saved = {'slug': 'counter', 'updatedAtMs': 21};
+    tap(1, {...saved, 'html': '<p>other</p>'});
+    tap(2, {...saved, 'slug': 'https://example.com/'});
+    tap(3, {...saved, 'updatedAtMs': -1});
+    tap(4, saved, 'POST');
+    tap(5, saved);
+    tap(6, saved);
+    expect(opened, [('counter', 21)]);
+    expect(rig.sent, isEmpty);
+    expect(rig.scripts, [
+      for (var id = 1; id <= 4; id++) replyScript(id, 0, null),
+      replyScript(5, 200, null),
+      replyScript(6, 409, null),
+    ]);
+    showing.complete();
+    await settle();
+    rig.bridge.close();
+    tap(7, saved);
+    expect(opened, hasLength(1));
+  });
+
   test('one preview accepts a bounded picture only and cannot send or share it', () async {
     final rig = BridgeRig();
     final showing = Completer<void>();

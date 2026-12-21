@@ -47,6 +47,7 @@ dev_dependencies:
 flutter:
   uses-material-design: true
   assets:
+    - assets/miniapp_preview.html
     # Replaced at every build by ui/phone from this checkout; see bin/bundle_web.dart.
     - path: assets/phone_page.html
       transformers:

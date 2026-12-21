@@ -1,7 +1,9 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'app_catalog.dart' show SearchBrowser;
 import 'app_input.dart' show isValidJpegBase64, validateAppInputText;
+import 'assistant_miniapps.dart' show AssistantMiniApp;
 import 'proactive_alerts.dart' show osPermissionIds;
 import 'protocol.dart';
 
@@ -105,6 +107,8 @@ class PhoneBridge {
   final Set<int> _inFlight = {};
   bool _closed = false;
   OnDevice? onDevice;
+  // Native only. A remote document never gets a PhoneBridge.
+  SearchBrowser? searchBrowser;
   int? _listening;
 
   /// An interim transcript belongs only to the outstanding local listen.
@@ -120,6 +124,7 @@ class PhoneBridge {
   Future<void> Function()? openAccounts;
   Future<void> Function()? openPersonalization;
   Future<void> Function(String jpeg)? previewFigure;
+  Future<void> Function(String slug, int revision)? previewMiniApp;
   Future<void> Function(String key, String prompt, String? photo)? openImageStudio;
   Future<bool> Function()? hasUnsentInput;
 
@@ -136,6 +141,8 @@ class PhoneBridge {
     openAccounts = null;
     openPersonalization = null;
     previewFigure = null;
+    previewMiniApp = null;
+    searchBrowser = null;
     openImageStudio = null;
     hasUnsentInput = null;
     onHome = null;
@@ -168,24 +175,27 @@ class PhoneBridge {
       onHome!();
       return;
     }
-    // A preview is local like settings, with a single bounded picture.
-    // The page cannot specify a destination or trigger a share.
+    // These panels are local. Only the native app can retrieve saved code.
+    final devicePanel = known && method == 'DEVICE' && onDevice != null;
     final preview = previewFigure;
-    final jpeg = body is Map<String, dynamic> && body.length == 1 ? body['jpeg'] : null;
-    final figure = known && method == 'DEVICE' && path == 'previewFigure' && onDevice != null;
     final studio = openImageStudio;
-    final picture = known && method == 'DEVICE' && path == 'imageStudio' && onDevice != null;
-    final open = switch (path) {
-      'imageStudio' when picture && studio != null && body is Map<String, dynamic> && _isStudioDraft(body) =>
-        () => studio(body['key'] as String, body['text'] as String, body['photo'] as String?),
-      'previewFigure' when figure && preview != null && jpeg is String && isValidJpegBase64(jpeg) => () => preview(
-        jpeg,
-      ),
-      'accounts' => openAccounts,
-      'personalization' => openPersonalization,
+    final miniApp = previewMiniApp;
+    final open = switch ((path, body)) {
+      ('previewMiniApp', {'slug': String slug, 'updatedAtMs': int at})
+          when devicePanel && miniApp != null && (body as Map).length == 2 &&
+              AssistantMiniApp.normalizeSlug(slug) == slug && at >= 0 =>
+        () => miniApp(slug, at),
+      ('imageStudio', final Map<String, dynamic> draft)
+          when devicePanel && studio != null && _isStudioDraft(draft) =>
+        () => studio(draft['key'] as String, draft['text'] as String, draft['photo'] as String?),
+      ('previewFigure', {'jpeg': String jpeg})
+          when devicePanel && preview != null && (body as Map).length == 1 && isValidJpegBase64(jpeg) =>
+        () => preview(jpeg),
+      ('accounts', null) when localControl => openAccounts,
+      ('personalization', null) when localControl => openPersonalization,
       _ => null,
     };
-    if ((localControl || figure || picture) && open != null) {
+    if (open != null) {
       if (_panelOpen || _inFlight.length >= maxInFlight) {
         _answer(id, 409, null);
         return;

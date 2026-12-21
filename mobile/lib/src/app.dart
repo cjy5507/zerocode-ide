@@ -6,6 +6,7 @@ import 'controller.dart';
 import 'direct_assistant.dart';
 import 'direct_connect.dart';
 import 'image_studio.dart';
+import 'miniapp_preview.dart';
 import 'personalization.dart';
 import 'phone_page.dart';
 import 'scanner.dart';
@@ -46,6 +47,17 @@ class ZeroIdeApp extends StatelessWidget {
       final bridge = controller.attachPage(session, run);
       if (direct != null) {
         bridge.openAccounts = () => DirectConnections.show(context, direct);
+        bridge.previewMiniApp = (slug, revision) async {
+          if (!context.mounted || bridge.isClosed) return;
+          final app = direct.savedMiniApp(slug, revision);
+          if (app == null) {
+            ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(Words.of(context)('miniapp.failed'))));
+            return;
+          }
+          await Navigator.of(context).push<void>(
+            MaterialPageRoute(fullscreenDialog: true, builder: (_) => MiniAppPreview(app: app)),
+          );
+        };
         bridge.openImageStudio = (key, prompt, photo) async {
           if (!context.mounted || direct.key != key || direct.agent == null) return;
           await Navigator.of(context).push<void>(MaterialPageRoute(

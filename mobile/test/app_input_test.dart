@@ -571,7 +571,10 @@ void main() {
       for (final app in appCatalog) {
         final noQuery = app.launch(null);
         expect(noQuery.app.scheme, isNotEmpty, reason: app.id);
-        expect(noQuery.app.scheme, isNot(isIn(const ['http', 'https', 'javascript', 'file', 'data', 'tel', 'sms', 'mailto'])));
+        final universal = noQuery.app == noQuery.web;
+        if (!universal) {
+          expect(noQuery.app.scheme, isNot(isIn(const ['http', 'https', 'javascript', 'file', 'data', 'tel', 'sms', 'mailto'])));
+        }
         expect(noQuery.app.query, isEmpty, reason: '${app.id} openApp must carry no implicit query');
         expect(noQuery.web, isNotNull, reason: app.id);
         expect(noQuery.web!.scheme, 'https', reason: app.id);
@@ -579,6 +582,19 @@ void main() {
         expect(noQuery.web!.userInfo, isEmpty, reason: app.id);
         expect(noQuery.web!.query, isEmpty, reason: '${app.id} web fallback must carry no implicit query');
 
+        // A universal link is handed to the OS only once, even on failure.
+        if (universal) {
+          expect(noQuery.app.scheme, 'https');
+          for (final opened in [true, false]) {
+            phone.launched.clear();
+            phone.onLaunch = (uri) async => opened;
+            final reply = await direct.apply({'key': direct.key, 'action': 'openApp', 'app': app.id});
+            expect(reply.status, opened ? 200 : 409);
+            if (opened) expect((reply.value as Map)['web'], isTrue);
+            expect(phone.launched, [noQuery.app]);
+          }
+          continue;
+        }
         // Native app installed -> web: false, no browser target launched.
         phone.launched.clear();
         phone.onLaunch = (uri) async => uri == noQuery.app;
@@ -601,7 +617,8 @@ void main() {
       expect((await direct.apply({'key': direct.key, 'action': 'openApp', 'app': 'gmail'})).status, 409);
 
       // Explicit search query via AppEntry.launch(query) still works for search-capable apps.
-      expect(appById('googlemaps')!.launch('Seoul Station').web.toString(), 'https://maps.google.com/?q=Seoul%20Station');
+      expect(appById('googlemaps')!.launch('Seoul Station').web.toString(),
+          'https://www.google.com/maps/search/?api=1&query=Seoul%20Station');
       expect(appById('naver')!.launch('coffee').web.toString(), 'https://search.naver.com/search.naver?query=coffee');
     });
 

@@ -139,6 +139,8 @@ class ToolCard {
 
 /// What a tool reaches while it runs. The service builds one per run.
 abstract class ToolRuntime {
+  Future<String?> browse(Uri start);
+
   /// The page's own phone actions, one at a time, retried while busy.
   Future<Reply> device(DeviceAction action, Map<String, dynamic> body);
 
@@ -230,15 +232,15 @@ abstract class ToolRuntime {
     String? createFolder,
   }) => throw const ToolUnavailableError();
 
-  /// Reads the current app and numbered interactive UI elements/text on this phone's screen.
-  Future<String> phoneScreenRead({String? filter, String? target}) =>
+  /// Reads the current app and numbered elements on the user-selected PC-connected phone.
+  Future<String> phoneScreenRead({String? filter}) =>
       throw const ToolUnavailableError();
 
-  /// Opens an installed app directly on this phone for step-by-step inspection and control.
-  Future<String> phoneScreenLaunch({required String app, String? target}) =>
+  /// Opens an app on the phone selected for PC-assisted control.
+  Future<String> phoneScreenLaunch({required String app}) =>
       throw const ToolUnavailableError();
 
-  /// Performs one atomic (or batched) screen interaction directly on this phone.
+  /// Performs a screen interaction on the phone selected for PC-assisted control.
   Future<String> phoneScreenAct({
     required String kind,
     String? text,
@@ -251,7 +253,6 @@ abstract class ToolRuntime {
     String? direction,
     String? nth,
     String? steps,
-    String? target,
   }) => throw const ToolUnavailableError();
 
   /// Immediately stops active mobile Computer-Use screen control on the paired ZeroCode PC.
@@ -277,6 +278,7 @@ class ToolSession {
     this.mcpTools = const [],
     this.pcAvailable = false,
     this.phoneCuAvailable = false,
+    this.browserAvailable = false,
     this.localResults = false,
   });
 
@@ -295,6 +297,7 @@ class ToolSession {
   final List<ToolSpec> mcpTools;
   final bool pcAvailable;
   final bool phoneCuAvailable;
+  final bool browserAvailable;
   final bool localResults;
 
   bool get ios => platform == TargetPlatform.iOS;
@@ -346,6 +349,7 @@ bool _learnStyle(ToolSession session) => session.memory && session.learnStyle;
 bool _recallNotes(ToolSession session) => session.memory && (session.localResults || session.recallNotes);
 bool _pc(ToolSession session) => session.pcAvailable;
 bool _phoneCu(ToolSession session) => session.phoneCuAvailable;
+bool _browser(ToolSession session) => _mobileOnly(session) && session.browserAvailable && !session.localResults;
 
 /// One thing the model may ask the phone to do, declared once: its wire
 /// name, its section and tier, its words for the model and the person, its
@@ -567,6 +571,9 @@ class ToolSpec {
 
   /// The arguments as the tool reads them; unknown ones are dropped.
   Map<String, dynamic> check(Map<String, dynamic> args) {
+    if (wire.startsWith('phone_screen_') && args.containsKey('target')) {
+      throw const ToolInputError('Only the person can choose a screen. Omit target.');
+    }
     final raw = rawSchema;
     if (raw != null) {
       final required = raw['required'];
@@ -834,12 +841,32 @@ Future<ToolOutput> _share(Map<String, dynamic> args, ToolRuntime rt, ToolCard? _
 
 Future<ToolCard> _appCard(Map<String, dynamic> args, ToolRuntime rt) async {
   final app = appById(args['app'] as String)!;
+  if (app.id == 'shortcuts' && rt.phone.platform != TargetPlatform.iOS) {
+    throw const ToolInputError('Shortcuts is only available on iOS.');
+  }
+  final query = args['query'] as String?;
+  if (query != null && query.trim().isNotEmpty && !app.searchable) {
+    throw const ToolInputError('This app only supports opening. Search public sources for the request instead.');
+  }
   return ToolCard(
     app.labelKey,
     targetIsKey: true,
-    detail: (args['query'] as String?) ?? '',
-    data: app.launch(args['query'] as String?),
+    detail: query ?? '',
+    data: app.launch(query),
   );
+}
+
+Future<ToolCard> _searchCard(Map<String, dynamic> args, ToolRuntime rt) async {
+  final card = await _appCard(args, rt);
+  final target = (card.data! as AppLaunch).web!;
+  return ToolCard(card.target, targetIsKey: true, detail: '${target.host} · ${card.detail}', data: target);
+}
+
+Future<ToolOutput> _browse(Map<String, dynamic> _, ToolRuntime rt, ToolCard? card) async {
+  final uri = card!.data! as Uri;
+  final excerpt = await rt.browse(uri);
+  if (excerpt == null) return say('No page text was shared. Do not assume a result or open another page.');
+  return say(jsonEncode({'source': uri.host, 'untrustedPageText': excerpt}));
 }
 
 Future<ToolCard> _mapsCard(Map<String, dynamic> args, ToolRuntime rt) async {
@@ -1407,12 +1434,8 @@ List<Map<String, dynamic>> parsePhoneCuBatchSteps(String? raw) {
   return out;
 }
 
-Future<ToolOutput> _phoneScreenRead(Map<String, dynamic> args, ToolRuntime rt, ToolCard? _) async => say(
-  await rt.phoneScreenRead(
-    filter: args['filter'] as String?,
-    target: args['target'] as String?,
-  ),
-);
+Future<ToolOutput> _phoneScreenRead(Map<String, dynamic> args, ToolRuntime rt, ToolCard? _) async =>
+    say(await rt.phoneScreenRead(filter: args['filter'] as String?));
 
 Future<ToolCard> _phoneScreenLaunchCard(Map<String, dynamic> args, ToolRuntime _) async {
   final app = (args['app'] as String).trim();
@@ -1420,12 +1443,8 @@ Future<ToolCard> _phoneScreenLaunchCard(Map<String, dynamic> args, ToolRuntime _
   return ToolCard(app);
 }
 
-Future<ToolOutput> _phoneScreenLaunch(Map<String, dynamic> args, ToolRuntime rt, ToolCard? _) async => say(
-  await rt.phoneScreenLaunch(
-    app: args['app'] as String,
-    target: args['target'] as String?,
-  ),
-);
+Future<ToolOutput> _phoneScreenLaunch(Map<String, dynamic> args, ToolRuntime rt, ToolCard? _) async =>
+    say(await rt.phoneScreenLaunch(app: args['app'] as String));
 
 Future<ToolCard> _phoneScreenActCard(Map<String, dynamic> args, ToolRuntime _) async {
   final kind = (args['kind'] as String).trim().toLowerCase();
@@ -1474,7 +1493,6 @@ Future<ToolOutput> _phoneScreenAct(Map<String, dynamic> args, ToolRuntime rt, To
     direction: args['direction'] as String?,
     nth: args['nth'] as String?,
     steps: args['steps'] as String?,
-    target: args['target'] as String?,
   ),
 );
 
@@ -1669,14 +1687,32 @@ final assistantTools = <ToolSpec>[
     run: _share,
   ),
   ToolSpec(
+    wire: 'app_search',
+    group: ToolGroup.comms,
+    tier: 2,
+    confirm: true,
+    checkAvailable: _browser,
+    description:
+        'Search a supported public site in the phone browser. The person can review and share visible text. '
+        'Use for interactive results, never purchases, account data, or submitting a reservation.',
+    params: [
+      ToolParam('app', 'Search provider.', choices: searchableApps),
+      const ToolParam('query', 'Search terms, without private information.', maxLength: appQueryLimit),
+    ],
+    prepare: _searchCard,
+    run: _browse,
+  ),
+  ToolSpec(
     wire: 'app_open',
     group: ToolGroup.comms,
     tier: 2,
     confirm: true,
-    description: 'Opens one app from a fixed list on the phone after the person confirms it, or its website when it is not installed.',
+    description:
+        'Open a catalog app or its website on the phone, optionally searching a supported service. '
+        'No computer required. This does not return screen contents.',
     params: [
-      ToolParam('app', 'Which app.', choices: [for (final app in appCatalog) app.id]),
-      const ToolParam('query', 'Optional words to search for in it.', required: false, maxLength: 200),
+      ToolParam('app', 'App ID. Shortcuts requires iOS.', choices: [for (final app in appCatalog) app.id]),
+      ToolParam('query', 'Only for ${searchableApps.join(", ")}.', required: false, maxLength: appQueryLimit),
     ],
     prepare: _appCard,
     run: _launch,
@@ -2179,10 +2215,9 @@ final assistantTools = <ToolSpec>[
     tier: 1,
     checkAvailable: _phoneCu,
     description:
-        "Reads the current app and numbered interactive UI elements/text on this phone's screen so you can decide the next step directly.",
+        'Read numbered elements on the phone the person selected through their PC.',
     params: [
       ToolParam('filter', 'Optional text filter to narrow visible UI elements.', maxLength: 120, required: false),
-      ToolParam('target', 'Optional phone-... device id.', maxLength: 64, required: false),
     ],
     run: _phoneScreenRead,
   ),
@@ -2193,14 +2228,14 @@ final assistantTools = <ToolSpec>[
     confirm: true,
     checkAvailable: _phoneCu,
     description:
-        'Opens an installed app directly on this phone so you (the mobile assistant) can inspect and operate it step-by-step. Payment and password screens stay blocked.',
+        'Open an app on the phone the person selected through their PC for screen control. '
+        'Payment and password screens stay blocked.',
     params: [
       ToolParam(
         'app',
-        'App display name (e.g. 배달의민족, Safari) or bundle ID (e.g. com.jawebs.baedal) to open on this phone.',
+        'App name or bundle ID on the selected device.',
         maxLength: 120,
       ),
-      ToolParam('target', 'Optional phone-... device id.', maxLength: 64, required: false),
     ],
     prepare: _phoneScreenLaunchCard,
     run: _phoneScreenLaunch,
@@ -2212,7 +2247,8 @@ final assistantTools = <ToolSpec>[
     confirm: true,
     checkAvailable: _phoneCu,
     description:
-        'Performs one atomic screen interaction (press, click, tap, type, scroll, swipe, home, enter, apps list, or batch) directly on this phone. Payment, order, and password screens are automatically blocked.',
+        'Interact with the phone the person selected through their PC. '
+        'Payment, order, and password screens stay blocked.',
     params: [
       ToolParam(
         'kind',
@@ -2239,7 +2275,6 @@ final assistantTools = <ToolSpec>[
         maxLength: 2400,
         required: false,
       ),
-      ToolParam('target', 'Optional phone-... device id.', maxLength: 64, required: false),
     ],
     prepare: _phoneScreenActCard,
     run: _phoneScreenAct,

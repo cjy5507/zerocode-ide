@@ -53,9 +53,8 @@ can require a fresh access grant even when the pairing is still saved.
 
 The PC grant covers work history, answers, individual bot approvals,
 instructions, stopping Computer Use, new tasks and available IDE assistants. History may contain
-private project information. Agent activity may incur charges. The installed
-app does not use a PC assistant or a PC grant to operate the phone.
-The phone never receives a terminal screen.
+private project information. Agent activity may incur charges. Pairing alone
+never grants control of a phone. The phone never receives a terminal screen.
 
 Uncheck to withdraw the session grant and any added folders. Turning off the
 link or quitting the PC app also ends the grant. A previously authorized
@@ -285,6 +284,39 @@ select the exchange, and enter the symbol. Check the exchange, symbol and
 time on the TradingView chart. Quotes may be delayed or differ from the
 primary exchange. Choosing a symbol doesn't send the conversation to the
 chart provider, and viewing the chart doesn't give the AI a live price feed.
+
+### Search on this phone
+
+With **Phone access** on, choose **+ → Search or read a page**. Select a
+site, enter a search and tap **Open search on phone**. The site receives
+the search terms. Your draft stays in the conversation. This works on iOS
+and Android without a PC.
+
+Scroll to the result, choose **Review visible text** and remove any private
+details. **Add to draft** appends the text so you can edit it before sending.
+Closing the search discards the preview.
+
+When the assistant asks to search, check the site and query on its card.
+Only **Send to assistant** shares the reviewed excerpt with the active AI.
+In a team, the lead handles this action. With native Google sign-in, use
+the manual draft flow to share an excerpt. Complete bookings and payments
+yourself in the destination app or website.
+
+### Optional screen control through a PC
+
+When the paired PC offers approved phones, open the phone assistant's
+settings and choose **Control other app screens**. The default is **Use
+this phone only**. Select a specific device to allow screen tools through
+the PC. The assistant cannot choose a different device. Losing the connection
+or turning off phone access clears the choice.
+
+### Run a saved mini-app
+
+In **Tools & connections → Mini-App Studio**, tap **Run** or choose **Edit
+code** and **Save & Run**. Close the preview to return to the list. The
+phone opens the saved revision in a separate view. The preview has no
+assistant bridge, and its sandbox allows local scripts while blocking
+external resources. Saving code from chat never starts it automatically.
 
 ### Bring content from another app
 
@@ -722,6 +754,9 @@ simulator needs a signed application identity for Keychain access.
   WebView denies camera, microphone and location requests. Navigation away
   from the page is blocked. An unexpected page load stops the session's
   bridge. Confirmed answer links open outside this WebView.
+- A catalog search opens a separate WebView with no app bridge. Navigation
+  stays on the selected HTTPS origin. Reading an excerpt requires a tap,
+  excludes input fields, and opens an editable native preview.
 - WebView debugging is on in debug builds only.
 - A record the app cannot parse is erased. A store that fails to answer
   keeps the record, and the start screen offers "Try again" and "Forget this

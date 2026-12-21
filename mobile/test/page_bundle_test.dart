@@ -3,6 +3,8 @@ import 'dart:io';
 
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:webview_flutter/webview_flutter.dart';
+import 'package:zeroide_mobile/src/miniapp_preview.dart';
 import 'package:zeroide_mobile/src/phone_page.dart';
 
 import '../bin/bundle_web.dart';
@@ -140,6 +142,30 @@ void main() {
       expect(page.contains('name="mark-$agent" content="data:image/svg+xml;base64,$data"'), isTrue);
     }
     expect(page, contains('Copyright (c) 2023 LobeHub'));
+  });
+
+  test('only a standalone sandbox hosts saved mini-app content', () async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    final shell = await rootBundle.loadString(miniAppAsset);
+    expect(shell, File(miniAppAsset).readAsStringSync());
+    const sample = '<p title="A & B">tip</p></iframe><button>run</button>';
+    final page = miniAppDocument(shell, sample);
+    expect(page, contains('sandbox="allow-scripts"'));
+    expect(page, contains('referrerpolicy="no-referrer"'));
+    expect(page, contains("connect-src 'none'"));
+    expect(page, contains("form-action 'none'"));
+    expect(page, contains('&quot;A &amp; B&quot;'));
+    expect(page, isNot(contains('<button>run</button>')));
+    expect(page, isNot(contains(channelName)));
+    expect(page, isNot(contains('allow-same-origin')));
+    expect(page, isNot(contains('__MINI_APP_DOCUMENT__')));
+    expect(allowsMiniAppNavigation(const NavigationRequest(url: 'about:blank', isMainFrame: true)), isTrue);
+    expect(allowsMiniAppNavigation(const NavigationRequest(url: 'about:srcdoc', isMainFrame: false)), isTrue);
+    for (final url in ['https://example.com/', 'file:///tmp/doc', 'data:text/html,test']) {
+      for (final main in [true, false]) {
+        expect(allowsMiniAppNavigation(NavigationRequest(url: url, isMainFrame: main)), isFalse);
+      }
+    }
   });
 
   test('the asset the app loads is the bundled page, built by the transformer', () async {

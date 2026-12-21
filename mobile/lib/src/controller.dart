@@ -19,6 +19,7 @@ import 'paired_assistant.dart';
 import 'proactive_alerts.dart' show AssistantNative;
 import 'protocol.dart';
 import 'store.dart';
+import 'words.dart';
 
 /// The connection to one paired PC, as lib/connection.dart provides it.
 abstract interface class Link {
@@ -224,6 +225,10 @@ class AppController extends ChangeNotifier {
     // time with the page's, and a dial only to the number a pick returned.
     direct?.device = (action, body) =>
         _bridge?.onDevice?.call(action, body) ?? Future.value((status: 503, value: null));
+    direct?.searchBrowser = (uri, {required active, required draft}) async {
+      final bridge = _bridge;
+      return bridge?.searchBrowser?.call(uri, active: () => _bridge == bridge && active(), draft: draft);
+    };
     // No page is open until a live bridge attaches.
     direct?.pageOpen = () => false;
     if (native != null) direct?.setNativeOverride(native);
@@ -705,10 +710,12 @@ class AppController extends ChangeNotifier {
         board: value,
         direct: direct,
       );
-      if (compatible) {
+      final targets = compatible ? _parseCuTargets(value) : const <String, String>{};
+      if (targets.isNotEmpty) {
         direct.setPhoneCuDriver(
-          read: ({filter, target}) => _phoneScreenRead(session, bridgeId, filter: filter, target: target),
-          launch: ({required app, target}) => _phoneScreenLaunch(session, bridgeId, app: app, target: target),
+          targets: targets,
+          read: ({filter, required target}) => _phoneScreenRead(session, bridgeId, filter: filter, target: target),
+          launch: ({required app, required target}) => _phoneScreenLaunch(session, bridgeId, app: app, target: target),
           act: ({
             required kind,
             text,
@@ -721,7 +728,7 @@ class AppController extends ChangeNotifier {
             direction,
             nth,
             steps,
-            target,
+            required target,
           }) => _phoneScreenAct(
             session,
             bridgeId,
@@ -1352,17 +1359,19 @@ class AppController extends ChangeNotifier {
     return reply;
   }
 
-  static List<Map<String, String>> _parseCuTargets(Map board) {
-    final rawTargets = board['cuTargets'] is List ? board['cuTargets'] as List : const [];
-    final targets = <Map<String, String>>[];
-    for (final item in rawTargets) {
-      if (item is Map && item['id'] is String) {
-        final id = (item['id'] as String).trim();
-        if (id.isEmpty || id == 'pc') continue;
-        final rawLabel = item['label'];
-        final label = rawLabel is String && rawLabel.trim().isNotEmpty ? rawLabel.trim() : id;
-        targets.add({'id': id, 'label': label});
-      }
+  // Only physical handles advertised by this paired, authorized PC are
+  // eligible. The person must still select one on the phone.
+  // Matches the PC's Target::parse limit, including Android's prefix.
+  static final _phoneHandle = RegExp(r'^phone-(?:android-)?[a-f0-9]{1,16}$');
+  static Map<String, String> _parseCuTargets(Map board) {
+    final items = board['cuTargets'];
+    if (board['canInstruct'] != true || items is! List) return const {};
+    final targets = <String, String>{};
+    for (final row in items.whereType<Map>()) {
+      final id = row['id'];
+      if (id is! String || !_phoneHandle.hasMatch(id)) continue;
+      final label = row['label'];
+      targets[id] = label is String && label.trim().isNotEmpty ? label.trim() : id;
     }
     return targets;
   }
@@ -1386,56 +1395,12 @@ class AppController extends ChangeNotifier {
     return ToolUnavailableError('$prefix$detail.');
   }
 
-  Future<String> _resolvePhoneCuTarget(int session, int bridgeId, String? requestedTarget) async {
-    if (!_canUsePcAssistant(session, bridgeId)) {
-      throw const ToolUnavailableError('Paired PC is not connected.');
+  String _resolvePhoneCuTarget(int session, int bridgeId, String target) {
+    final board = _lastBoard;
+    if (!_canUsePcAssistant(session, bridgeId) || board == null || !_parseCuTargets(board).containsKey(target)) {
+      throw const ToolUnavailableError('Screen sharing is unavailable. Use local phone tools for supported tasks.');
     }
-    final cleanTarget = requestedTarget?.trim();
-    Map<String, dynamic> board;
-    List<Map<String, String>> targets;
-    final cached = _lastBoard;
-    final cachedTargets = (cached != null && cached['canInstruct'] == true)
-        ? _parseCuTargets(cached)
-        : const <Map<String, String>>[];
-    final hasCachedMatch = cached != null &&
-        cachedTargets.isNotEmpty &&
-        (cleanTarget == null || cleanTarget.isEmpty || cachedTargets.any((t) => t['id'] == cleanTarget));
-    if (hasCachedMatch) {
-      board = cached;
-      targets = cachedTargets;
-    } else {
-      final boardReply = await _sendPcCall(session, bridgeId, 'GET', '/api/panes', null);
-      if (boardReply.status != 200 || boardReply.value is! Map) {
-        throw _cuFailure(boardReply, 'Could not read paired PC state before Computer Use');
-      }
-      final rawMap = boardReply.value as Map;
-      final fresh = <String, dynamic>{
-        for (final entry in rawMap.entries)
-          if (entry.key is String && entry.key != 'assistant') entry.key as String: entry.value,
-      };
-      _lastBoard = fresh;
-      board = fresh;
-      targets = board['canInstruct'] == true ? _parseCuTargets(board) : const <Map<String, String>>[];
-    }
-    if (board['canInstruct'] != true) {
-      throw const ToolUnavailableError(
-        'Mac ZeroCode 설정 → 모바일 연결에서 이 iPhone의 "모바일 전체 권한"을 먼저 켜 주세요.',
-      );
-    }
-    if (targets.isEmpty) {
-      throw const ToolUnavailableError(
-        'No real phone is approved for Computer Use on the paired PC yet. '
-        'Enable real-device driving on ZeroCode PC first.',
-      );
-    }
-    if (cleanTarget != null && cleanTarget.isNotEmpty) {
-      final matched = targets.where((t) => t['id'] == cleanTarget).firstOrNull;
-      if (matched == null) {
-        throw ToolInputError('Mobile target "$cleanTarget" is not approved for Computer Use on the paired PC.');
-      }
-      return matched['id']!;
-    }
-    return targets.first['id']!;
+    return target;
   }
 
   Future<String> _postCuDevice(
@@ -1487,9 +1452,9 @@ class AppController extends ChangeNotifier {
     int session,
     int bridgeId, {
     String? filter,
-    String? target,
+    required String target,
   }) async {
-    final targetId = await _resolvePhoneCuTarget(session, bridgeId, target);
+    final targetId = _resolvePhoneCuTarget(session, bridgeId, target);
     final cleanFilter = filter?.trim();
     return _postCuDevice(
       session,
@@ -1503,18 +1468,25 @@ class AppController extends ChangeNotifier {
     );
   }
 
+  // Banners can outlive the foreground app. Never copy typed values into them.
+  void _announceScreen({bool launching = false}) {
+    final words = Words.forLocale(PlatformDispatcher.instance.locale);
+    final message = launching ? words('screen.opening') : words('screen.controlling');
+    unawaited(_native.showStatusBanner(_direct?.displayName ?? words.assistantDefault, message));
+  }
+
   Future<String> _phoneScreenLaunch(
     int session,
     int bridgeId, {
     required String app,
-    String? target,
+    required String target,
   }) async {
     final cleanApp = app.trim();
     if (cleanApp.isEmpty) {
       throw const ToolInputError('app is required.');
     }
-    final targetId = await _resolvePhoneCuTarget(session, bridgeId, target);
-    unawaited(_native.showStatusBanner('미르 · 앱 실행', cleanApp));
+    final targetId = _resolvePhoneCuTarget(session, bridgeId, target);
+    _announceScreen(launching: true);
     return _postCuDevice(
       session,
       bridgeId,
@@ -1541,7 +1513,7 @@ class AppController extends ChangeNotifier {
     String? direction,
     String? nth,
     String? steps,
-    String? target,
+    required String target,
   }) async {
     final normalizedKind = kind.trim().toLowerCase();
     if (!allowedPhoneScreenActKinds.contains(normalizedKind)) {
@@ -1551,8 +1523,8 @@ class AppController extends ChangeNotifier {
     }
     if (normalizedKind == 'batch') {
       final parsedSteps = parsePhoneCuBatchSteps(steps);
-      final targetId = await _resolvePhoneCuTarget(session, bridgeId, target);
-      unawaited(_native.showStatusBanner('미르 · 화면 조작 중', 'batch (${parsedSteps.length})'));
+      final targetId = _resolvePhoneCuTarget(session, bridgeId, target);
+      _announceScreen();
       return _postCuDevice(
         session,
         bridgeId,
@@ -1610,15 +1582,8 @@ class AppController extends ChangeNotifier {
         }
     }
 
-    final targetId = await _resolvePhoneCuTarget(session, bridgeId, target);
-    final bannerDetail = (cleanText != null && cleanText.isNotEmpty)
-        ? '$normalizedKind · $cleanText'
-        : (cleanDirection != null && cleanDirection.isNotEmpty)
-        ? '$normalizedKind · $cleanDirection'
-        : (parsedMark != null)
-        ? '$normalizedKind · #$parsedMark'
-        : normalizedKind;
-    unawaited(_native.showStatusBanner('미르 · 화면 조작 중', bannerDetail));
+    final targetId = _resolvePhoneCuTarget(session, bridgeId, target);
+    _announceScreen();
 
     final Map<String, dynamic> payload;
     if (normalizedKind == 'home' || normalizedKind == 'enter') {
