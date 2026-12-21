@@ -22,6 +22,10 @@
     <string>ZeroCode asks on behalf of the developer tools you launch from its terminals, so they can record and transcribe audio.</string>
     <key>NSCameraUsageDescription</key>
     <string>ZeroCode asks on behalf of the developer tools you launch from its terminals, so they can capture video from a camera.</string>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>ZeroCode asks to send Apple events to System Events when you request automation on this Mac.</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>ZeroCode connects to paired devices and development services you select on your local network.</string>
     <key>NSBluetoothAlwaysUsageDescription</key>
     <string>ZeroCode's built-in browser runs Chromium, which may read the Bluetooth devices paired with this Mac.</string>
 </dict>

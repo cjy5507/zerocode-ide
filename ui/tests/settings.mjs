@@ -755,18 +755,15 @@ const GITHUB_ACCOUNTS = Object.freeze([
   },
 ]);
 
-/* What the native side answers once it actually asks macOS (t-5587). Five of
- * the nine are readable facts, two are answers nobody gave yet, and two — the
- * microphone and automation — are the rows a dialog can still be raised for.
- * Camera is granted, so its prompt is spent and the row opens the pane. */
+/* Requests, inactive targets and network tests are distinct from OS grants. */
 const DEVELOPER_PERMISSION_STATES = Object.freeze([
   { id: "microphone", status: "ready", action: "trigger-prompt" },
   { id: "camera", status: "granted", action: "open-settings" },
   { id: "screen", status: "granted", action: "open-settings" },
   { id: "accessibility", status: "denied", action: "open-settings" },
   { id: "full-disk-access", status: "denied", action: "open-settings" },
-  { id: "automation", status: "ready", action: "trigger-prompt" },
-  { id: "local-network", status: "unknown", action: "trigger-prompt" },
+  { id: "automation", status: "target-inactive", action: "trigger-prompt" },
+  { id: "local-network", status: "needs-test", action: "open-settings" },
   { id: "usb", status: "ready", action: "open-settings" },
   { id: "bluetooth", status: "denied", action: "open-settings" },
 ]);
@@ -14283,6 +14280,7 @@ await test("macOS Permissions exposes one closed native inventory and a private-
    * summary counts the same nine — not a constant the page carries. */
   const SAID = {
     granted: "허용됨", denied: "거부됨", unknown: "알 수 없음", ready: "요청 가능",
+    "target-inactive": "System Events 꺼짐", "needs-test": "연결 확인 전",
   };
   assertEqual(
     await pageA.locator("#developer-permission-list .settings-state").evaluateAll(
@@ -14293,7 +14291,7 @@ await test("macOS Permissions exposes one closed native inventory and a private-
   );
   assertEqual(
     await pageA.locator("#developer-permissions-summary").textContent(),
-    "5 / 9 사용 가능",
+    "2 / 9 허용 확인",
     "the availability count was not recounted from the live answers",
   );
 
@@ -14327,6 +14325,9 @@ await test("macOS Permissions exposes one closed native inventory and a private-
   assertEqual(settings.args, { id: "camera" }, "camera opened an arbitrary settings target");
   await backend.waitForCall("A", "developer_permission_statuses", settings.at + 1);
 
+  await pageA.locator(".developer-connection-check").click();
+  assert(await pageA.locator("#local-network-host").evaluate(el => document.activeElement === el),
+    "the network row did not focus the user-selected connection test");
   await pageA.locator("#local-network-host").fill("127.0.0.1");
   await pageA.locator("#local-network-port").fill("43123");
   const localAt = backend.calls.length;
@@ -14346,9 +14347,11 @@ await test("macOS Permissions exposes one closed native inventory and a private-
   );
   assertEqual(
     await pageA.locator('[data-permission-id="local-network"] .settings-state').textContent(),
-    "알 수 없음",
-    "the connection test invented a tenth status word",
+    "연결 테스트 성공",
+    "a successful loopback showed an OS verdict rather than a connection result",
   );
+  assertEqual(await pageA.locator("#developer-permissions-summary").textContent(),
+    "2 / 9 허용 확인", "a loopback connection counted as a permission grant");
 
   await pageA.locator("#local-network-host").fill("8.8.8.8");
   const publicAt = backend.calls.length;
@@ -14366,11 +14369,13 @@ await test("macOS Permissions exposes one closed native inventory and a private-
       .startsWith("최근 연결 테스트 실패 · "),
     "a refused test left the row quoting a stale success",
   );
+  assertEqual(await pageA.locator('[data-permission-id="local-network"] .settings-state').textContent(),
+    "연결 테스트 실패", "a later failure left the earlier success in the badge");
 
   const focusedAt = backend.calls.length;
   await pageA.evaluate(() => window.dispatchEvent(new Event("focus")));
   await backend.waitForCall("A", "developer_permission_statuses", focusedAt);
-  return "9 native IDs + 5/9 counted from live answers + spent prompts open the pane";
+  return "9 native IDs, confirmed grants only, explicit System Events check and a separate LAN test";
 });
 
 await test("Quick Commands settings and the terminal menu mutate one repository", async () => {

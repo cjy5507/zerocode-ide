@@ -40,8 +40,12 @@ pub enum PermissionStatus {
     Granted,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     Denied,
+    #[cfg(any(target_os = "macos", test))]
     Unknown,
     Ready,
+    #[cfg(target_os = "macos")]
+    TargetInactive,
+    NeedsTest,
     #[cfg_attr(
         target_os = "macos",
         expect(dead_code, reason = "serialized for non-macOS clients")
@@ -126,8 +130,6 @@ enum Prompt {
     CaptureDevice(MediaKind),
     /// One Apple Event aimed at System Events.
     Automation,
-    /// One multicast datagram.
-    LocalNetwork,
 }
 
 /// One permission: what macOS is asked, what raises its dialog, and the one
@@ -186,8 +188,8 @@ const PERMISSIONS: [Permission; 9] = [
     // card's own connection test is the only evidence this page can show.
     Permission {
         id: PermissionId::LocalNetwork,
-        judged_by: JudgedBy::NoApi(PermissionStatus::Unknown),
-        prompt: Some(Prompt::LocalNetwork),
+        judged_by: JudgedBy::NoApi(PermissionStatus::NeedsTest),
+        prompt: None,
         settings_url: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_LocalNetwork",
     },
     // No query API either, and nothing standing to read: macOS asks per
@@ -336,7 +338,7 @@ impl Probe {
             Self::ScreenCapture => screen_capture_status(),
             Self::Accessibility => accessibility_status(),
             Self::FullDiskAccess => full_disk_access_status(),
-            Self::Automation => automation_status(),
+            Self::Automation => automation_status(false),
             Self::Bluetooth => bluetooth_status(),
         }
     }
@@ -360,14 +362,15 @@ const fn tcc_authorization(raw: isize) -> PermissionStatus {
 
 /// `AEDeterminePermissionToAutomateTarget`'s `OSStatus`.
 ///
-/// `procNotFound` (−600) means the target is not running — nothing was asked,
-/// so nothing is known; the row's hint says so.
+/// `procNotFound` (−600) identifies an inactive target. No consent
+/// decision has been observed yet.
 #[cfg(target_os = "macos")]
 const fn automation_permission(raw: i32) -> PermissionStatus {
     match raw {
         0 => PermissionStatus::Granted,
         -1743 => PermissionStatus::Denied,
         -1744 => PermissionStatus::Ready,
+        -600 => PermissionStatus::TargetInactive,
         _ => PermissionStatus::Unknown,
     }
 }
@@ -486,10 +489,11 @@ pub(crate) fn tcc_database_access(database: &std::path::Path) -> PermissionStatu
 mod apple_events {
     pub(super) const TYPE_APPLICATION_BUNDLE_ID: u32 = u32::from_be_bytes(*b"bund");
     pub(super) const TYPE_WILDCARD: u32 = u32::from_be_bytes(*b"****");
-    pub(super) const SYSTEM_EVENTS: &[u8] = b"com.apple.systemevents";
+    pub(super) const SYSTEM_EVENTS: &str = "com.apple.systemevents";
 
     /// `AEDesc` — an opaque descriptor handle behind its four-character type.
-    #[repr(C)]
+    // AEDataModel.h declares AEDesc under #pragma pack(push, 2).
+    #[repr(C, packed(2))]
     pub(super) struct AEDesc {
         pub(super) descriptor_type: u32,
         pub(super) data_handle: *mut std::ffi::c_void,
@@ -514,7 +518,7 @@ mod apple_events {
 }
 
 #[cfg(target_os = "macos")]
-fn automation_status() -> PermissionStatus {
+fn automation_status(ask: bool) -> PermissionStatus {
     use apple_events::{
         AECreateDesc, AEDesc, AEDeterminePermissionToAutomateTarget, AEDisposeDesc, SYSTEM_EVENTS,
         TYPE_APPLICATION_BUNDLE_ID, TYPE_WILDCARD,
@@ -540,10 +544,15 @@ fn automation_status() -> PermissionStatus {
     if created != 0 {
         return PermissionStatus::Unknown;
     }
-    // SAFETY: `target` is the descriptor just filled. Asking with
-    // `ask_user_if_needed: 0` reads the standing answer and raises no dialog.
+    // SAFETY: `target` is the descriptor just filled. Background refreshes
+    // pass false. Only the user's explicit request can raise the OS dialog.
     let answer = unsafe {
-        AEDeterminePermissionToAutomateTarget(&raw const target, TYPE_WILDCARD, TYPE_WILDCARD, 0)
+        AEDeterminePermissionToAutomateTarget(
+            &raw const target,
+            TYPE_WILDCARD,
+            TYPE_WILDCARD,
+            u8::from(ask),
+        )
     };
     // SAFETY: disposing the descriptor this function created, exactly once.
     unsafe { AEDisposeDesc(&raw mut target) };
@@ -581,8 +590,7 @@ impl Prompt {
     fn raise(self) -> io::Result<bool> {
         match self {
             Self::CaptureDevice(kind) => Ok(request_capture_device(kind)),
-            Self::Automation => trigger_automation_prompt().map(|()| true),
-            Self::LocalNetwork => trigger_local_network_prompt().map(|()| true),
+            Self::Automation => trigger_automation_prompt(),
         }
     }
 }
@@ -650,34 +658,24 @@ fn request_capture_device(kind: MediaKind) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-fn trigger_automation_prompt() -> io::Result<()> {
-    use std::process::Stdio;
-    use std::thread;
-    use std::time::Instant;
-
-    let mut child = crate::proc::quiet_command("osascript")
-        .args(["-e", "tell application \"System Events\" to return 1"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < deadline {
-        if child.try_wait()?.is_some() {
-            return Ok(());
-        }
-        thread::sleep(Duration::from_millis(25));
+fn trigger_automation_prompt() -> io::Result<bool> {
+    if !bundle_declares("NSAppleEventsUsageDescription") {
+        return Ok(false);
     }
-    let _ = child.kill();
-    let _ = child.wait();
-    Ok(())
-}
-
-#[cfg(target_os = "macos")]
-fn trigger_local_network_prompt() -> io::Result<()> {
-    let socket = std::net::UdpSocket::bind("0.0.0.0:0")?;
-    socket.send_to(&[0], "224.0.0.251:5353")?;
-    Ok(())
+    // Apple requires a running target. Launch only on request, in the
+    // background, and ask from this bundle's own process on the blocking pool.
+    if automation_status(false) == PermissionStatus::TargetInactive
+        && !crate::proc::quiet_command("open")
+            .args(["-gj", "-b", apple_events::SYSTEM_EVENTS])
+            .status()?
+            .success()
+    {
+        return Ok(false);
+    }
+    Ok(matches!(
+        automation_status(true),
+        PermissionStatus::Granted | PermissionStatus::Denied
+    ))
 }
 
 pub async fn request(id: PermissionId) -> io::Result<PermissionRequestResult> {
@@ -876,7 +874,32 @@ mod tests {
         assert_eq!(automation_permission(-1743), PermissionStatus::Denied);
         assert_eq!(automation_permission(-1744), PermissionStatus::Ready);
         // procNotFound: System Events is not running, so nothing was asked.
-        assert_eq!(automation_permission(-600), PermissionStatus::Unknown);
+        assert_eq!(
+            automation_permission(-600),
+            PermissionStatus::TargetInactive
+        );
+        assert_eq!(automation_permission(-1), PermissionStatus::Unknown);
+        assert_eq!(
+            action(
+                permission(PermissionId::Automation),
+                PermissionStatus::TargetInactive
+            ),
+            PermissionAction::TriggerPrompt
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn local_network_needs_evidence_and_both_usage_strings_ship() {
+        let local = permission(PermissionId::LocalNetwork);
+        assert_eq!(status(local), PermissionStatus::NeedsTest);
+        assert_eq!(action(local, status(local)), PermissionAction::OpenSettings);
+        for key in [
+            "NSAppleEventsUsageDescription",
+            "NSLocalNetworkUsageDescription",
+        ] {
+            assert!(bundle_declares(key), "missing {key}");
+        }
     }
 
     /// A prompt row stops offering its trigger once the answer is in, because
