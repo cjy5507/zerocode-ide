@@ -1,17 +1,16 @@
 import 'dart:async';
 
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:webview_flutter/webview_flutter.dart';
-import 'package:webview_flutter_android/webview_flutter_android.dart';
-import 'package:webview_flutter_wkwebview/webview_flutter_wkwebview.dart';
 
 import 'answer_link.dart';
+import 'app_search.dart';
 import 'bridge.dart';
 import 'device_actions.dart';
 import 'document_input.dart';
 import 'figure_pdf.dart';
+import 'phone_webview.dart';
 import 'words.dart';
 
 /// The asset bin/bundle_web.dart builds from ui/phone at every build.
@@ -61,12 +60,7 @@ class _PhonePageState extends State<PhonePage> {
   @override
   void initState() {
     super.initState();
-    final PlatformWebViewControllerCreationParams params = WebViewPlatform.instance is WebKitWebViewPlatform
-        ? WebKitWebViewControllerCreationParams(
-            mediaTypesRequiringUserAction: const {PlaybackMediaTypes.audio, PlaybackMediaTypes.video},
-          )
-        : const PlatformWebViewControllerCreationParams();
-    _web = WebViewController.fromPlatformCreationParams(params, onPermissionRequest: (request) => request.deny());
+    _web = newPhoneWebView();
     _bridge = widget.attach(_web.runJavaScript);
     _home = _bridge.onHome;
     _bridge.hasUnsentInput = () async {
@@ -80,6 +74,21 @@ class _PhonePageState extends State<PhonePage> {
       pickDocument: () async => mounted && _shown && !_stopped ? pickDocument(context) : null,
     );
     _bridge.onDevice = _device.run;
+    _bridge.searchBrowser = (start, {required active, required draft}) async {
+      bool valid() => mounted && _shown && !_stopped && active();
+      if (_openingLink || !valid()) return null;
+      _openingLink = true;
+      try {
+        return await Navigator.of(context).push<String>(
+          MaterialPageRoute(
+            fullscreenDialog: true,
+            builder: (_) => AppSearchPage(start: start, active: valid, draft: draft),
+          ),
+        );
+      } finally {
+        _openingLink = false;
+      }
+    };
     _bridge.previewFigure = (jpeg) async {
       if (mounted && _shown && !_stopped && !_openingLink) await previewFigurePdf(context, jpeg);
     };
@@ -122,7 +131,7 @@ class _PhonePageState extends State<PhonePage> {
   }
 
   Future<void> _lockDown(Color background) async {
-    await _web.setJavaScriptMode(JavaScriptMode.unrestricted);
+    await restrictPhoneWebView(_web);
     await _web.setBackgroundColor(background);
     await _web.setNavigationDelegate(
       NavigationDelegate(
@@ -146,19 +155,6 @@ class _PhonePageState extends State<PhonePage> {
       ),
     );
     await _web.addJavaScriptChannel(channelName, onMessageReceived: (message) => _bridge.receive(message.message));
-    final platform = _web.platform;
-    if (platform is AndroidWebViewController) {
-      await AndroidWebViewController.enableDebugging(kDebugMode);
-      await platform.setAllowFileAccess(false);
-      await platform.setAllowContentAccess(false);
-      await platform.setGeolocationEnabled(false);
-      await platform.setMediaPlaybackRequiresUserGesture(true);
-      await platform.setOnShowFileSelector((_) async => const <String>[]);
-    } else if (platform is WebKitWebViewController) {
-      await platform.setInspectable(kDebugMode);
-      await platform.setAllowsLinkPreview(false);
-      await platform.setAllowsBackForwardNavigationGestures(false);
-    }
   }
 
   void _stop() {

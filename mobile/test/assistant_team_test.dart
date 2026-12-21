@@ -619,6 +619,58 @@ void main() {
     expect(web.searches, isEmpty);
   });
 
+  test('a team lead opens a local site with no PC and never forwards the reviewed text to workers', () async {
+    direct.select(a.id);
+    var reviews = 0;
+    direct.searchBrowser = (uri, {required active, required draft}) async {
+      expect(active(), isTrue);
+      expect(draft, isFalse);
+      expect(uri.host, 'app.catchtable.co.kr');
+      expect(uri.queryParameters['keywordSearch'], 'lunch');
+      reviews++;
+      return 'reviewed text';
+    };
+    anthropic.replies
+      ..add([
+        jsonEncode({
+          'type': 'content_block_start',
+          'index': 0,
+          'content_block': {'type': 'tool_use', 'id': 'toolu_1', 'name': 'app_search', 'input': {}},
+        }),
+        jsonEncode({
+          'type': 'content_block_delta',
+          'index': 0,
+          'delta': {
+            'type': 'input_json_delta',
+            'partial_json': jsonEncode({'app': 'catchtable', 'query': 'lunch'}),
+          },
+        }),
+        jsonEncode({'type': 'content_block_stop', 'index': 0}),
+        jsonEncode({
+          'type': 'message_delta',
+          'delta': {'stop_reason': 'tool_use'},
+        }),
+        jsonEncode({'type': 'message_stop'}),
+      ])
+      ..add(claudeText('Reviewed.'));
+    await post(direct, {
+      'action': 'send',
+      'team': [lead.id, b.id],
+      'text': 'Find lunch on Catchtable',
+    });
+    final card = (await settled(direct))['pendingAction'] as Map;
+    expect(card['tool'], 'app_search');
+    expect(reviews, 0);
+    expect(jsonEncode(anthropic.asked.first.body['tools']), isNot(contains('phone_screen_')));
+    await post(direct, {'action': 'confirmTool', 'actionId': card['actionId']});
+    expect((await settled(direct))['status'], 'idle');
+    expect(reviews, 1);
+    expect(jsonEncode(anthropic.asked.last.body), contains('reviewed text'));
+    expect(gemini.asked, isEmpty);
+    expect(openai.asked, isEmpty);
+    expect(web.searches, isEmpty);
+  });
+
   test('a team member cannot issue a phone action in its report', () async {
     final device = FakeDevice((_, _) => (status: 200, value: null));
     direct.device = device.call;

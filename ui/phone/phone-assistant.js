@@ -26,11 +26,6 @@ self.phoneAssistant = function phoneAssistant(context) {
     return issue(words, limit, { allowSlash: direct, multiline: direct });
   };
   const CALL_REFRESH_MS = 5000; // OpenClaw batches final utterances at this cadence.
-  const APP_IDS = Object.freeze([
-    "baemin", "coupangeats", "kakaot", "nmap", "kakaomap", "applemaps",
-    "kakaotalk", "shortcuts", "youtube", "spotify",
-    "gmail", "googlemaps", "whatsapp", "telegram", "instagram", "naver", "netflix",
-  ]);
   const SHORTCUT_MAX = 100;
   const GMAIL_PREVIEW_BYTES = 8000;
   // Matches DirectAssistantService._send and phone.js CONTROL.
@@ -216,9 +211,13 @@ self.phoneAssistant = function phoneAssistant(context) {
     const state = binding?.gmail;
     return state === "connected" || state === "off" || state === "unconfigured" ? state : "";
   };
-  const appIdsFor = (platform) => platform === "android"
-    ? APP_IDS.filter((id) => id !== "shortcuts")
-    : APP_IDS;
+  // The installed app owns the catalog. Older bindings expose labels only.
+  const appIdsFor = platform => {
+    const ids = Array.isArray(binding?.appIds) ? binding.appIds
+      : Object.keys(self.PHONE_I18N.CATALOG.en).filter(key => key.startsWith("app.")).map(key => key.slice(4));
+    return ids.filter(id => platform !== "android" || id !== "shortcuts");
+  };
+  const searchSites = () => appAccessPlatform() && Array.isArray(binding.searchApps) ? binding.searchApps : [];
   // The name is the phone's: a reply with no name for it (a PC's null) keeps it.
   const named = (value) => typeof value?.name === "string" ? value.name : binding?.name;
   // The phone's own assistant answers with the PC out of reach.
@@ -385,8 +384,9 @@ self.phoneAssistant = function phoneAssistant(context) {
       const accessChanged = next.automation !== binding?.automation;
       const appChanged = next.appPlatform !== binding?.appPlatform ||
         next.appAccess !== binding?.appAccess || next.gmail !== binding?.gmail ||
-        next.direct !== binding?.direct;
-      const hubChanged = next.mcpCount !== binding?.mcpCount || next.imapEmail !== binding?.imapEmail;
+        next.direct !== binding?.direct || next.screenTarget !== binding?.screenTarget ||
+        JSON.stringify(next.screenTargets) !== JSON.stringify(binding?.screenTargets);
+      const hubChanged = appChanged || next.mcpCount !== binding?.mcpCount || next.imapEmail !== binding?.imapEmail;
       const hadStorage = canShowStorage();
       binding = next;
       const hasChosen = !!chosen();
@@ -1201,6 +1201,10 @@ self.phoneAssistant = function phoneAssistant(context) {
   function applyAutomationState(value, on) {
     binding.automation = on;
     binding.tools = value.tools;
+    for (const name of ["appIds", "searchApps", "screenTargets", "screenTarget"]) {
+      if (name in value) binding[name] = value[name];
+      else delete binding[name];
+    }
     if ("appPlatform" in value) {
       if (value.appPlatform === undefined) delete binding.appPlatform;
       else binding.appPlatform = value.appPlatform;
@@ -1381,6 +1385,11 @@ self.phoneAssistant = function phoneAssistant(context) {
   function checkWeb() {
     const { key, scope } = binding;
     const start = generation;
+    const sites = searchSites();
+    const where = node("select", "work-entry");
+    where.setAttribute("aria-label", t("web.where"));
+    if (canUseTool("web_search") || canUseTool("web_fetch")) where.append(new Option(t("web.title"), ""));
+    for (const id of sites) where.append(new Option(t("app." + id), id));
     const field = entry(t("web.query"), () => submit.click());
     field.type = "search";
     const result = node("div", "work-web-results");
@@ -1388,29 +1397,50 @@ self.phoneAssistant = function phoneAssistant(context) {
     notice.setAttribute("role", "status");
     const wire = () => /^https?:\/\//i.test(field.value.trim()) ? "web_fetch" : "web_search";
     function refreshButton() {
+      const app = where.value;
+      field.placeholder = t(app ? "web.siteTerms" : "web.query");
+      field.setAttribute("aria-label", field.placeholder);
+      if (app) {
+        submit.textContent = t("tool.name.app_search");
+        submit.disabled = !field.value.trim() || !searchSites().includes(app) || pending || waiting || asking;
+        notice.textContent = t("web.siteHint");
+        return;
+      }
       const type = wire();
       submit.textContent = t("tool.name." + type);
       submit.disabled = !field.value.trim() || !canUseTool(type);
       notice.textContent = field.value.trim() && !canUseTool(type) ? t("device.off") : t("web.private");
     }
     const submit = button("work-primary", "", async () => {
-      if (submit.disabled || start !== generation || key !== binding.key) return;
+      if (submit.disabled || start !== generation || key !== binding?.key) return;
+      const app = where.value;
       const tool = wire();
       const input = field.value.trim();
-      if (tool === "web_fetch" && !context.publicAddress(input)) {
+      if (app && (!searchSites().includes(app) || pending || waiting || asking)) return;
+      if (!app && tool === "web_fetch" && !context.publicAddress(input)) {
         notice.textContent = t("link.unsupported");
         return;
       }
       field.blur();
-      field.disabled = submit.disabled = true;
+      where.disabled = field.disabled = submit.disabled = true;
       result.replaceChildren();
-      notice.textContent = t("tool.working", { tool: t("tool.name." + tool) });
-      const { status, value } = await request(endpoint, { action: "checkWeb", key, tool, input });
-      if (!field.isConnected || start !== generation || key !== binding.key || scope !== binding.scope) return;
-      field.disabled = false;
+      notice.textContent = t("tool.working", { tool: submit.textContent });
+      if (app && (listening || liveVoice)) stopAudio();
+      const { status, value } = await request(endpoint, app
+        ? { action: "appSearch", key, app, query: input }
+        : { action: "checkWeb", key, tool, input });
+      if (!field.isConnected || start !== generation || key !== binding?.key || scope !== binding.scope) return;
+      where.disabled = field.disabled = false;
       refreshButton();
       if (status !== 200 || value?.key !== key || value.scope !== scope) {
         notice.textContent = t(status === 400 ? "web.invalid" : value?.error === "phone-access-off" ? "device.off" : "web.failed");
+        return;
+      }
+      if (app) {
+        if (value.text && searchSites().includes(app)) {
+          const added = insertDraftText(value.text);
+          if (!added.ok) notice.textContent = added.error;
+        }
         return;
       }
       const links = webSources(value.sources ?? [], true);
@@ -1422,8 +1452,12 @@ self.phoneAssistant = function phoneAssistant(context) {
       if (value.excerpt) result.append(node("p", "work-web-excerpt", value.excerpt + (value.truncated ? "…" : "")));
     });
     field.addEventListener("input", refreshButton);
+    where.addEventListener("change", () => {
+      result.replaceChildren();
+      refreshButton();
+    });
     refreshButton();
-    sheet(t("web.title"), field, notice, submit, result);
+    sheet(t("web.title"), ...(sites.length ? [where] : []), field, notice, submit, result);
     field.focus();
   }
 
@@ -1453,7 +1487,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     const items = device
       ? [...numbers(), ...Object.keys(attachments).map(choice), chartChoice(), ...(appPlatform() ? [appConnectChoice()] : [])]
       : [empty(t("assistant.appOnly"))];
-    if (device && (canUseTool("web_search") || canUseTool("web_fetch"))) {
+    if (device && (searchSites().length || canUseTool("web_search") || canUseTool("web_fetch"))) {
       const search = button("work-choice", t("web.title"), checkWeb, "search");
       search.dataset.webAction = "open";
       items.unshift(search);
@@ -2347,7 +2381,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     function renderMcpTab() {
       if (!mcpLoaded && !mcpLoading) void loadMcp();
       const nodes = [];
-      if (binding?.pcAvailable === true) {
+      if (binding?.screenTargets?.[binding.screenTarget] && canUseTool("phone_screen_read")) {
         const statusPill = node("span", "work-tier work-hub-status-connected", t("settings.connected"));
         statusPill.dataset.hubStatus = "connected";
         const head = node("div", "work-hub-card-head",
@@ -4444,6 +4478,32 @@ self.phoneAssistant = function phoneAssistant(context) {
     })();
   }
 
+  function chooseScreenTarget() {
+    const stamp = teamStamp();
+    const pick = (target, label) => {
+      const selected = (binding.screenTarget ?? null) === target;
+      const item = button("work-choice", label, once(async event => {
+        if (!event.isTrusted) return;
+        if (selected) return access();
+        dismiss();
+        if (!appAccessPlatform() || stamp !== teamStamp() || (target && !binding.screenTargets?.[target])) {
+          return say("assistant.changed");
+        }
+        const value = await threadAction({ action: "selectScreenTarget", target });
+        if (!value || !binding?.direct || value.scope !== binding.scope || value.key !== binding.key) return;
+        applyAutomationState(value, value.automation);
+        access();
+      }));
+      item.setAttribute("aria-pressed", String(selected));
+      if (selected) item.append(icon("ok"));
+      item.disabled = !!(pending || waiting || asking || liveVoice);
+      return item;
+    };
+    sheet(t("screen.choose"), node("p", "work-sub", t("screen.hint")),
+      pick(null, t("screen.local")),
+      ...Object.entries(binding.screenTargets).map(([id, label]) => pick(id, label)));
+  }
+
   function access() {
     if (isPairedIde()) return;
     storageSeq++;
@@ -4452,6 +4512,8 @@ self.phoneAssistant = function phoneAssistant(context) {
     note.setAttribute("role", "status");
     const appBox = node("div");
     appBox.hidden = true;
+    const screenBox = node("div");
+    screenBox.hidden = true;
     const storageBox = node("div");
     storageBox.hidden = true;
     let checkButton = null;
@@ -4466,6 +4528,14 @@ self.phoneAssistant = function phoneAssistant(context) {
       } else if (appBox.hidden || !appBox.firstChild) {
         appBox.replaceChildren(appConnectChoice());
         appBox.hidden = false;
+      }
+      const screens = appAccessPlatform() && binding.screenTargets;
+      screenBox.hidden = !screens || !Object.keys(screens).length;
+      if (!screenBox.hidden) {
+        const label = screens[binding.screenTarget] ?? t("screen.local");
+        screenBox.replaceChildren(button("work-choice",
+          node("span", "work-body", t("screen.choose"), node("span", "work-sub", label)),
+          chooseScreenTarget, "settings"));
       }
       if (!canShowStorage()) {
         storageBox.hidden = true;
@@ -4508,7 +4578,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     }
     if (binding.direct) {
       if (device) rows.push(osPermissionsPanel({ autoLoad: false }));
-      rows.push(appBox, storageBox);
+      rows.push(appBox, screenBox, storageBox);
       if (Array.isArray(binding.tools)) {
         details.append(toolList());
         rows.push(details);

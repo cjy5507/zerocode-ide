@@ -174,7 +174,7 @@ void main() {
       expect(
         where((spec) => spec.asks),
         containsAll([
-          'shortcut_run', 'app_open', 'url_open', 'sms_compose', 'email_compose', 'clipboard_read', //
+          'shortcut_run', 'app_open', 'app_search', 'url_open', 'sms_compose', 'email_compose', 'clipboard_read', //
           'clipboard_write', 'memory_save', 'phone_dial',
         ]),
       );
@@ -382,7 +382,7 @@ void main() {
 
     test('an app opens only after its card, straight to the app and else its website', () async {
       provider.replies
-        ..add(chatCall('o', 'app_open', {'app': 'baemin', 'query': 'chicken'}))
+        ..add(chatCall('o', 'app_open', {'app': 'naver', 'query': 'chicken'}))
         ..add(chatText('Opened.'));
       final phone = FakePhone(opens: {'https'});
       final direct = await phoneService(provider, phone: phone, grantAccess: true);
@@ -397,7 +397,7 @@ void main() {
         'ask': 'tool.confirmTitle',
         'icon': 'ok',
         'tier': 2,
-        'target': 'app.baemin',
+        'target': 'app.naver',
         'targetKey': true,
         'reason': 'chicken',
       });
@@ -405,7 +405,10 @@ void main() {
       expect(phone.launched, isEmpty, reason: 'nothing leaves the app before the press');
       await post(direct, {'action': 'confirmTool', 'actionId': card['actionId']});
       await settled(direct);
-      expect(phone.launched.map((uri) => uri.toString()), ['baemin://', 'https://www.baemin.com/']);
+      expect(phone.launched.map((uri) => uri.toString()), [
+        'naversearchapp://keywordsearch?query=chicken&version=1',
+        'https://search.naver.com/search.naver?query=chicken',
+      ]);
       expect(lastToolResult(provider), 'The app is not installed: opened its website instead.');
     });
 

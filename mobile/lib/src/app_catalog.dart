@@ -10,6 +10,14 @@ class AppEntry {
     this.homeWebFallback,
   });
 
+  /// A verified HTTPS link can open the installed app or the public site
+  /// without guessing a third-party custom scheme.
+  const AppEntry.universal({required this.id, required this.category, required String home, required String search})
+    : schemeTemplate = search,
+      homeScheme = home,
+      webFallbackTemplate = search,
+      homeWebFallback = home;
+
   final String id;
   final String category;
   final String schemeTemplate;
@@ -22,6 +30,7 @@ class AppEntry {
   final String? homeWebFallback;
 
   String get labelKey => 'app.$id';
+  bool get searchable => webFallbackTemplate.contains('{q}');
 
   AppLaunch launch(String? query) {
     final trimmed = query?.trim() ?? '';
@@ -40,6 +49,12 @@ class AppEntry {
 /// a launch is tried directly and its web page opens when it fails, as
 /// `url_launcher` advises, so the 50-scheme query limit never binds.
 const appCatalog = <AppEntry>[
+  AppEntry.universal(
+    id: 'catchtable',
+    category: 'food',
+    home: 'https://app.catchtable.co.kr/',
+    search: 'https://app.catchtable.co.kr/ct/map/search-map?keyword={q}&keywordSearch={q}',
+  ),
   AppEntry(
     id: 'baemin',
     category: 'food',
@@ -120,7 +135,7 @@ const appCatalog = <AppEntry>[
     id: 'googlemaps',
     category: 'maps',
     schemeTemplate: 'comgooglemaps://?q={q}',
-    webFallbackTemplate: 'https://maps.google.com/?q={q}',
+    webFallbackTemplate: 'https://www.google.com/maps/search/?api=1&query={q}',
     homeScheme: 'comgooglemaps://',
     homeWebFallback: 'https://maps.google.com/',
   ),
@@ -160,6 +175,9 @@ const appCatalog = <AppEntry>[
 
 AppEntry? appById(String id) => appCatalog.where((app) => app.id == id).firstOrNull;
 
+const appQueryLimit = 200;
+final searchableApps = List<String>.unmodifiable(appCatalog.where((app) => app.searchable).map((app) => app.id));
+
 /// Opens one address outside the app: true when something took it.
 typedef Launcher = Future<bool> Function(Uri uri);
 
@@ -178,7 +196,12 @@ class AppLaunch {
     if (await _try(launch, app)) return app;
     if (allow != null && !allow()) return null;
     final web = this.web;
-    if (web != null && web.scheme == 'https' && web.host.isNotEmpty && web.userInfo.isEmpty && await _try(launch, web)) {
+    if (web != null &&
+        web != app &&
+        web.scheme == 'https' &&
+        web.host.isNotEmpty &&
+        web.userInfo.isEmpty &&
+        await _try(launch, web)) {
       return web;
     }
     return null;
@@ -192,6 +215,10 @@ class AppLaunch {
     }
   }
 }
+
+/// The native browser accepts only a search from the installed catalog.
+/// The page sees neither the local assistant bridge nor device credentials.
+typedef SearchBrowser = Future<String?> Function(Uri start, {required bool Function() active, required bool draft});
 
 /// Directions in the phone's own maps app: Apple Maps on iOS, Google Maps
 /// elsewhere, both as https addresses the app answers.

@@ -4337,6 +4337,68 @@ export async function testPhonePage(browser, ok) {
       } finally { await phone.close(); }
     });
 
+    await scene(ok, "Phone-only searches keep excerpts local and separate from optional PC screens", async () => {
+      for (const platform of ["ios", "android"]) {
+        const phone = await appPhone(browser, { bundle, viewport: { width: 320, height: 660 },
+          colorScheme: platform === "ios" ? "light" : "dark", locale: "ko-KR" });
+        const { page, answer, sent } = phone;
+        const agent = { id: "direct:claude", name: "Claude" };
+        const assistant = { direct: true, key: "browser", scope: "conversation", agent: agent.id, providers: [agent],
+          automation: true, appPlatform: platform, appAccess: platform, appIds: ["naver", "catchtable"],
+          searchApps: ["naver", "catchtable"], tools: [{ tools: [{ wire: "web_search", on: true, available: true }] }],
+          screenTargets: { "phone-ab12": "iOS", "phone-android-cc22": "Android" } };
+        const endpoint = "/api/assistant";
+        const dialog = page.locator("dialog.work-sheet[open]");
+        try {
+          await answer("/api/status", 200, { name: "PC" });
+          await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, assistant });
+          await page.locator('.work-nav button[data-tab="assistant"]').click();
+          await answer(endpoint, 200, { ...assistant, page: { next: 1, events: [], status: "idle", live: "" } });
+          const editor = page.locator(".work-private .work-editor .work-entry");
+          await editor.fill("기존 초안");
+          await page.locator('.work-private button[aria-label="' + await said(page, "assistant.actions") + '"]').click();
+          await dialog.locator("[data-web-action]").click();
+          const where = dialog.locator("select");
+          const field = dialog.locator("input[type=search]");
+          await where.selectOption("catchtable");
+          await field.fill("한식 & 4명");
+          if (process.env.PHONE_SHOTS) await page.screenshot({ animations: "disabled", path: join(process.env.PHONE_SHOTS, "site-"+platform+".png") });
+          ok(platform + " search shows the chosen site and fits the sheet",
+            await where.locator("option").count() === 3 && await where.inputValue() === "catchtable" &&
+            await dialog.evaluate(el => el.scrollWidth <= el.clientWidth) &&
+            (await dialog.innerText()).includes(await said(page, "web.siteHint")));
+          await dialog.locator(".work-primary").click();
+          await page.clock.fastForward(65000);
+          await answer(endpoint, 200, { ...assistant, text: "선택한 글" });
+          const lookups = (await sent()).filter(m => m.body?.action === "appSearch");
+          ok(platform + " only the query goes to the site, and a long review goes to the draft once",
+            lookups.length === 1 && JSON.stringify(lookups[0].body) ===
+              JSON.stringify({ action: "appSearch", key: assistant.key, app: "catchtable", query: "한식 & 4명" }) &&
+            await editor.inputValue() === "기존 초안 선택한 글" &&
+            !(await sent()).some(m => ["send", "selectScreenTarget"].includes(m.body?.action) || m.path.includes("/cu")));
+          await page.locator('.work-chat-head button[aria-label="' + await said(page, "device.settings") + '"]').click();
+          const choose = dialog.locator("button").filter({ hasText: await said(page, "screen.choose") }).first();
+          await choose.click();
+          const local = dialog.getByRole("button", { name: await said(page, "screen.local") });
+          ok(platform + " defaults to local with two approved remote phones", await local.getAttribute("aria-pressed") === "true");
+          if (process.env.PHONE_SHOTS) await page.screenshot({ animations: "disabled", path: join(process.env.PHONE_SHOTS, "target-"+platform+".png") });
+          await page.clock.runFor(400);
+          await dialog.getByRole("button", { name: "Android" }).click();
+          const selected = { ...assistant, key: "screen-chosen", screenTarget: "phone-android-cc22" };
+          await answer(endpoint, 200, selected);
+          await page.clock.runFor(400);
+          await choose.click();
+          await page.clock.runFor(400);
+          await local.click();
+          await answer(endpoint, 200, { ...assistant, key: "screen-off" });
+          const choices = (await sent()).filter(m => m.body?.action === "selectScreenTarget").map(m => m.body.target);
+          ok(platform + " selects the second approved screen and returns to local, preserving the draft",
+            JSON.stringify(choices) === JSON.stringify([selected.screenTarget, null]) &&
+            await editor.inputValue() === "기존 초안 선택한 글" && !phone.faults.length, phone.faults.join("\n"));
+        } finally { await phone.close(); }
+      }
+    });
+
     await scene(ok, "The assistant home edits real team identities and keeps the conversation mounted", async () => {
       const phone = await appPhone(browser, { bundle, viewport: {width: 390, height: 844}, touch: true });
       const {page, answer, sent} = phone;
@@ -8452,7 +8514,7 @@ export async function testPhonePage(browser, ok) {
           secondDisabled && secondNotice.includes(await said(page, "apps.photoExists")) &&
           attachedSrcStill1 === "data:image/jpeg;base64,/9j/AAAA");
 
-        // 6. Supported App List sub-view (separate tap) on iOS: all 17 apps + opened app / opened web + unavailable/cancel.
+        // 6. Supported App List sub-view (separate tap) on iOS: the catalog + opened app / opened web + unavailable/cancel.
         await page.locator(".work-private .work-editor .work-icon").first().click();
         await sheet.locator('[data-app-action="open"]').click();
         const mainHasGrid = (await sheet.locator('[data-app-list]').count()) === 0;
@@ -8460,7 +8522,7 @@ export async function testPhonePage(browser, ok) {
         await sheet.locator('[data-app-action="openAppList"]').click();
         const iosAppIds = await sheet.locator("[data-app-id]").evaluateAll((els) => els.map((el) => el.dataset.appId));
         const expectedIosIds = [
-          "baemin", "coupangeats", "kakaot", "nmap", "kakaomap", "applemaps",
+          "catchtable", "baemin", "coupangeats", "kakaot", "nmap", "kakaomap", "applemaps",
           "kakaotalk", "shortcuts", "youtube", "spotify",
           "gmail", "googlemaps", "whatsapp", "telegram", "instagram", "naver", "netflix",
         ];
@@ -8487,7 +8549,7 @@ export async function testPhonePage(browser, ok) {
             sheetText: document.querySelector("dialog.work-sheet")?.innerText ?? "",
           };
         });
-        ok("iOS app list opens on separate tap with all 17 fixed IDs, distinguishes app/web/unavailable/409 cancelled",
+        ok("iOS app list opens on separate tap with all fixed IDs, distinguishes app/web/unavailable/409 cancelled",
           mainHasGrid && JSON.stringify(iosAppIds) === JSON.stringify(expectedIosIds) &&
           openedWebText.includes("Google 지도") && openedWebText.includes("웹") &&
           openedAppText.includes("Gmail") && unavailText.includes(await said(page, "apps.unavailable")) &&
@@ -8640,13 +8702,13 @@ export async function testPhonePage(browser, ok) {
         await sheet.locator('[data-app-action="open"]').click();
         const androidMainText = await sheet.innerText();
         const noShortcutBtn = (await sheet.locator('[data-app-action="openShortcut"]').count()) === 0;
-        // Check Android app list omits `shortcuts` (16 apps).
+        // Check Android app list omits `shortcuts`.
         await page.clock.runFor(400);
         await sheet.locator('[data-app-action="openAppList"]').click();
         const androidAppIds = await sheet.locator("[data-app-id]").evaluateAll((els) => els.map((el) => el.dataset.appId));
-        ok("Android sheet explains sharing one item, omits runShortcut, and skips shortcuts in the 16-app list",
+        ok("Android sheet explains sharing one item, omits runShortcut, and skips shortcuts in the app list",
           androidMainText.includes("공유") && noShortcutBtn &&
-          androidAppIds.length === 16 && !androidAppIds.includes("shortcuts") && androidAppIds.includes("gmail"),
+          androidAppIds.length === 17 && androidAppIds.includes("catchtable") && !androidAppIds.includes("shortcuts") && androidAppIds.includes("gmail"),
           JSON.stringify({ noShortcutBtn, androidAppIds }));
 
         // Still opened from Settings (assistant hidden): takeAppInput multiline text -> safe route to Assistant without auto-send!
@@ -9046,13 +9108,13 @@ export async function testPhonePage(browser, ok) {
           const listSmall = await smallControls(page);
           const listSideways = await sideways(page);
           const appCount = await page.locator('dialog.work-sheet[open] [data-app-id]').count();
-          if (connectLabel !== cfg.expectConnect || appCount !== 17 ||
+          if (connectLabel !== cfg.expectConnect || appCount !== 18 ||
               mainSmall.length || mainSideways || listSmall.length || listSideways || phone.faults.length) {
             bad.push({ ...cfg, connectLabel, appCount, mainSmall, mainSideways, listSmall, listSideways, faults: phone.faults });
           }
         } finally { await phone.close(); }
       }
-      ok("App Connect main sheet and 17-app list render cleanly at 320px dark/light in all five locales",
+      ok("App Connect main sheet and app list render cleanly at 320px dark/light in all five locales",
         !bad.length, JSON.stringify(bad));
     });
 
@@ -11047,7 +11109,7 @@ export async function testPhonePage(browser, ok) {
       } finally { await phone.close(); }
     });
 
-    await scene(ok, "Built-in Paired PC Mobile CU status card in Hub MCP tab (pcAvailable true vs absent/false)", async () => {
+    await scene(ok, "Screen control in the hub requires a selected device", async () => {
       const endpoint = "/api/assistant";
       const baseDirect = {
         direct: true,
@@ -11087,13 +11149,13 @@ export async function testPhonePage(browser, ok) {
         await page.keyboard.press("Escape");
         await sheet.waitFor({ state: "detached" });
 
-        // 2. pcAvailable: false -> card hidden in MCP tab.
+        // A paired PC and an available phone alone must not claim access.
         await page.clock.runFor(5000);
         await answer("/api/panes", 200, {
           ...instructList(NOW + 5000, [running(12)], { canAnswer: true }),
           workVersion: 2,
           mobileAccess: true,
-          assistant: { ...baseDirect, pcAvailable: false },
+          assistant: { ...baseDirect, pcAvailable: true, screenTargets: { "phone-ab12": "iOS" } },
         });
         await page.locator("[data-open-hub]").click();
         await answer(endpoint, 200, { servers: [] });
@@ -11101,13 +11163,14 @@ export async function testPhonePage(browser, ok) {
         await page.keyboard.press("Escape");
         await sheet.waitFor({ state: "detached" });
 
-        // 3. pcAvailable: true -> card appears at top of MCP tab with title, green connected pill, description, zero buttons, 320px fit.
+        // Show the card only once a device is chosen and its screen tool is available.
         await page.clock.runFor(5000);
         await answer("/api/panes", 200, {
           ...instructList(NOW + 10_000, [running(12)], { canAnswer: true }),
           workVersion: 2,
           mobileAccess: true,
-          assistant: { ...baseDirect, pcAvailable: true },
+          assistant: { ...baseDirect, pcAvailable: true, screenTargets: { "phone-ab12": "iOS" }, screenTarget: "phone-ab12",
+            tools: [{ tools: [{ wire: "phone_screen_read", on: true, available: true }] }] },
         });
         await page.locator("[data-open-hub]").click();
         await answer(endpoint, 200, { servers: [] });
@@ -11127,8 +11190,8 @@ export async function testPhonePage(browser, ok) {
         const pageOverflowLight = await sideways(page);
         await page.emulateMedia({ colorScheme: "dark" });
 
-        const expectedKoCuDesc = "이 폰의 AI 비서가 IDE 탭 없이 다른 앱 화면을 직접 보고 조작할 수 있습니다(결제 화면 자동 차단).";
-        ok("[data-hub-mobile-cu] appears at top of MCP tab when pcAvailable is true and stays hidden when absent or false",
+        const expectedKoCuDesc = "선택한 기기의 화면을 PC를 통해 읽고 조작해요. 앱 열기와 검색은 이 폰에서 할 수 있어요.";
+        ok("only the chosen device shows an active PC screen connection in the hub",
           omittedCount === 0 && falseCount === 0 && trueVisible &&
           cardDetails.isFirst && cardDetails.hasCardClass && cardDetails.buttons === 0 &&
           cardDetails.title === await said(page, "hub.mobileCuTitle") &&

@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'app_input.dart' show isValidJpegBase64, validateAppInputText;
+import 'app_catalog.dart' show SearchBrowser;
 import 'proactive_alerts.dart' show osPermissionIds;
 import 'protocol.dart';
 
@@ -105,6 +106,8 @@ class PhoneBridge {
   final Set<int> _inFlight = {};
   bool _closed = false;
   OnDevice? onDevice;
+  // Native only. A remote document never gets a PhoneBridge.
+  SearchBrowser? searchBrowser;
   int? _listening;
 
   /// An interim transcript belongs only to the outstanding local listen.
