@@ -72,6 +72,7 @@ pub mod second_brain;
 pub mod secure_fs;
 pub mod session_control;
 pub mod skill_rank;
+pub mod skill_repeat;
 pub mod skill_sources;
 pub mod skills;
 pub mod stale_branch;

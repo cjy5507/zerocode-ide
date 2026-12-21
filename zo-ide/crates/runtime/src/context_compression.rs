@@ -497,7 +497,7 @@ const SKILL_LIST_KEYS: &[&str] = &[
     "rankedBy", "outcome", "installed", "skills", "described", "others", "unknown", "note",
 ];
 /// Every key one skill may carry (`SkillOutput`, `LoadedSkill`).
-const SKILL_KEYS: &[&str] = &[
+pub(crate) const SKILL_KEYS: &[&str] = &[
     "skill", "path", "args", "description", "origin", "reading", "confidence", "prompt",
 ];
 

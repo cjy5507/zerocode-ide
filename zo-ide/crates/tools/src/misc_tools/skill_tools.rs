@@ -1439,4 +1439,37 @@ mod tests {
         let first = range_text(&lines, "x", range(1, 2)).expect("the first answer");
         assert_eq!(first, format!("[zo] lines 1-1 of 2 — the rest: `Skill` with skill=x#L2-L2\n{}\n", "a".repeat(30_000)));
     }
+
+    // ---- the same skill loaded again (runtime::skill_repeat) ---------------
+
+    /// What `Skill` writes is what the runtime reads when the same skill is
+    /// loaded again: the answer here, written by the writer `run_skill` uses,
+    /// is its text the first time and one line the second, whatever the
+    /// second call said in `args`. The runtime leaves alone an envelope with
+    /// a key it has not heard of, so a field added to `SkillOutput` fails
+    /// here instead of quietly sending every skill whole again.
+    #[test]
+    fn the_runtime_reads_a_skill_loaded_again_off_what_skill_writes() {
+        use std::fmt::Write as _;
+        let (root, cwd) = project_with_skills(&[("zqtwice", "A procedure loaded twice")]);
+        let body = (1..=40).fold(String::from("---\nname: zqtwice\ndescription: A procedure loaded twice\n---\n"), |mut body, n| {
+            let _ = writeln!(body, "Step {n}:\tsay \"done\" when it is.");
+            body
+        });
+        std::fs::write(cwd.join(".zo").join("skills").join("zqtwice").join("SKILL.md"), &body).expect("write the skill");
+        let load = |args: Option<&str>| {
+            let input = SkillInput { skill: "zqtwice".to_string(), args: args.map(str::to_string), offset: None, limit: None };
+            execute_skill_at(input, &cwd).and_then(crate::dispatch::to_pretty_json)
+        };
+        let (first, again) = (load(None), load(Some("once more")));
+        let _ = std::fs::remove_dir_all(root);
+
+        let (first, again) = (first.expect("the skill loads"), again.expect("and loads again"));
+        assert!(first.contains("Step 40:") && again.contains("\"args\": \"once more\""), "{again}");
+        assert_eq!(runtime::skill_repeat::fold_repeated_skill(&[], first.clone()), first, "the first load is its text");
+        let stands = [runtime::ConversationMessage::tool_result("load-1", "Skill", first, false)];
+        let line = runtime::skill_repeat::fold_repeated_skill(&stands, again);
+        assert!(line.starts_with("[skill] zqtwice · already loaded: "), "{line}");
+        assert!(!line.contains("Step 40:"), "{line}");
+    }
 }

@@ -3634,9 +3634,9 @@ where
                         );
                         // Enforcer-layer denials surface as tool errors here;
                         // fold same-class repeats like the policy-layer arm.
-                        if is_error {
-                            output = self.fold_repeated_mode_denial(&told_name, output);
-                        }
+                        // A skill whose text already stands above folds to
+                        // one line the same way (`crate::skill_repeat`).
+                        output = self.fold_repeats(&told_name, output, is_error);
                         self.note_surface_execution(
                             &p.tool_name,
                             p.effective_input.as_ref(),

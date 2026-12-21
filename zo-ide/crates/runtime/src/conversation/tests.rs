@@ -11392,6 +11392,132 @@ fn three_single_read_batches_in_a_row_draw_the_batching_nudge_once() {
     assert_eq!(nudged, vec![6]);
 }
 
+/// Where a scripted model loads the `release-notes` skill (one load a
+/// message) and where it answers in words: three loads and an answer, then
+/// two loads and an answer in the turn after.
+const SKILL_LOAD_PLAN: &[bool] = &[true, true, true, false, true, true, false];
+
+/// The `call`th response of [`SKILL_LOAD_PLAN`], counted from one: a load
+/// whose `args` no other load says, or the answer.
+fn loads_the_skill_or_answers(call: usize) -> Vec<AssistantEvent> {
+    if !SKILL_LOAD_PLAN[call - 1] {
+        return vec![AssistantEvent::TextDelta("done.".to_string()), AssistantEvent::MessageStop];
+    }
+    vec![
+        AssistantEvent::ToolUse {
+            id: format!("load-{call}"),
+            name: "Skill".to_string(),
+            input: format!("{{\"skill\":\"release-notes\",\"args\":\"part {call}\"}}"),
+        },
+        AssistantEvent::MessageStop,
+    ]
+}
+
+/// Scripted client that follows [`SKILL_LOAD_PLAN`].
+struct LoadsTheSameSkillClient {
+    calls: usize,
+}
+impl ApiClient for LoadsTheSameSkillClient {
+    fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
+        self.calls += 1;
+        Ok(loads_the_skill_or_answers(self.calls))
+    }
+}
+
+/// What `Skill` answers for `release-notes`: its envelope as the tool writes
+/// it, the call's own `args` in it, around thirty steps of text.
+fn release_notes_skill(input: &str) -> String {
+    use std::fmt::Write as _;
+    let args = serde_json::from_str::<serde_json::Value>(input)
+        .ok()
+        .and_then(|input| input.get("args").cloned())
+        .unwrap_or(serde_json::Value::Null);
+    let text = (1..=30).fold(String::from("# Release notes\n"), |mut text, step| {
+        let _ = writeln!(text, "Step {step}: say what changed for a person, then check it.");
+        text
+    });
+    serde_json::to_string_pretty(&serde_json::json!({
+        "skill": "release-notes", "path": "/Users/dev/.zo/skills/release-notes/SKILL.md", "args": args,
+        "description": "How release notes are written.", "origin": "global-zo", "prompt": text,
+    }))
+    .expect("json")
+}
+
+/// Every `Skill` result the session stores, in order.
+fn stored_skill_results(session: &Session) -> Vec<&str> {
+    session
+        .messages
+        .iter()
+        .flat_map(|message| &message.blocks)
+        .filter_map(|block| match block {
+            ContentBlock::ToolResult { tool_name, output, .. } if tool_name == "Skill" => Some(output.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The first turn of [`SKILL_LOAD_PLAN`] as a session stores it: the first
+/// load is the skill's text, and the two after it — its text still above —
+/// are the one line that says so.
+fn assert_only_the_first_load_is_the_text(loads: &[&str]) {
+    assert_eq!(loads.len(), 3, "{loads:?}");
+    assert!(loads[0].contains("Step 30: say what changed"), "the first load is the skill's text: {}", loads[0]);
+    for again in &loads[1..] {
+        assert!(again.starts_with("[skill] release-notes · already loaded: "), "{again}");
+        assert!(!again.contains("Step 30:"), "the text is not stored again: {again}");
+    }
+}
+
+/// A skill loaded again while its text still stands in the conversation is
+/// stored — and so sent — as one line; once the trim has cleared that text,
+/// the same call is answered whole again, and the load after it is a line
+/// again (2026-12-21: one model family loaded the same skills at nearly
+/// every response, `crate::skill_repeat`).
+#[test]
+fn a_skill_loaded_again_while_its_text_stands_is_stored_as_one_line() {
+    let mut runtime = ConversationRuntime::new(
+        Session::new(),
+        LoadsTheSameSkillClient { calls: 0 },
+        StaticToolExecutor::new().register("Skill", |input| Ok(release_notes_skill(input))),
+        PermissionPolicy::new(PermissionMode::DangerFullAccess),
+        vec!["system".to_string()],
+    );
+    runtime.run_turn("write the release notes", None).expect("turn runs");
+    assert_only_the_first_load_is_the_text(&stored_skill_results(&runtime.session));
+
+    // The trim clears the text; the lines are under its floor and stay.
+    crate::compact::microcompact_session(&mut runtime.session, 0, crate::MICROCOMPACT_MIN_OUTPUT_BYTES)
+        .expect("the trim clears the first load");
+    runtime.run_turn("and the notes for the release after", None).expect("turn runs");
+    let loads = stored_skill_results(&runtime.session);
+    assert_eq!(loads.len(), 5, "{loads:?}");
+    assert_eq!(loads[0], crate::compact::MICROCOMPACT_PLACEHOLDER);
+    assert!(loads[1].starts_with("[skill] release-notes · already loaded: "), "the trim leaves a line: {}", loads[1]);
+    assert_eq!(loads[2], loads[1]);
+    assert!(loads[3].contains("Step 30: say what changed"), "cleared above, so whole again: {}", loads[3]);
+    assert_eq!(loads[4], loads[1], "and a line again after it");
+}
+
+/// The streaming road stores the same: the line is the model-facing result,
+/// whatever the card on the screen was rendered from.
+#[test]
+fn the_streaming_road_stores_a_skill_loaded_again_as_one_line() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut runtime = ConversationRuntime::new(
+        Session::new(),
+        NoopApiClient,
+        StaticToolExecutor::new().register("Skill", |input| Ok(release_notes_skill(input))),
+        PermissionPolicy::new(PermissionMode::DangerFullAccess),
+        vec!["system".to_string()],
+    )
+    .with_async_api_client(Arc::new(ScriptedAsyncApi::new(Arc::clone(&calls), |call, _request| {
+        Box::pin(async move { Ok(loads_the_skill_or_answers(call + 1)) })
+    })));
+    run_streaming_test_turn(&mut runtime, "write the release notes").expect("turn runs");
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    assert_only_the_first_load_is_the_text(&stored_skill_results(runtime.session()));
+}
+
 /// The batching nudge is folded onto a tool-result line already on disk, like
 /// a steer (t-11457): it is published where the model read it, so the
 /// transcript on disk equals the model's view before any turn-end persist.

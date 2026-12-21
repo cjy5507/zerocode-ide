@@ -1392,6 +1392,31 @@ where
         }
     }
 
+    /// Fold a skill loaded again while its text still stands in this
+    /// conversation: the first load keeps the whole `SKILL.md`, a later one
+    /// is the one line that says the text stands above and names the call
+    /// that hands it back ([`crate::skill_repeat`]). A load whose earlier
+    /// copy the trim cleared or a compaction took is left whole. Any other
+    /// tool's result is not looked at.
+    pub(super) fn fold_repeated_skill_text(&self, tool_name: &str, output: String) -> String {
+        if tool_name != crate::tool_output_truncation::SKILL_TOOL {
+            return output;
+        }
+        crate::skill_repeat::fold_repeated_skill(&self.session.messages, output)
+    }
+
+    /// The model-facing result of a call with what repeats in it folded, on
+    /// both roads: a refusal of a class already refused this turn
+    /// ([`Self::fold_repeated_mode_denial`]), an answer that is a skill
+    /// whose text already stands above ([`Self::fold_repeated_skill_text`]).
+    pub(super) fn fold_repeats(&mut self, tool_name: &str, output: String, is_error: bool) -> String {
+        if is_error {
+            self.fold_repeated_mode_denial(tool_name, output)
+        } else {
+            self.fold_repeated_skill_text(tool_name, output)
+        }
+    }
+
     /// After a tool batch: count a batch that was exactly one read-only call,
     /// and at [`SERIAL_READS_NUDGE_AT`] in a row append [`SERIAL_READS_NUDGE`]
     /// to the batch's result message — once per turn. A batch of two or more
