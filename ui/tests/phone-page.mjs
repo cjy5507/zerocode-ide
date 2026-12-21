@@ -11245,8 +11245,7 @@ export async function testPhonePage(browser, ok) {
               "hub.miniappRun",
               "hub.miniappEdit",
               "hub.miniappSaveRun",
-              "hub.miniappCode",
-              "hub.miniappBack",
+              "hub.miniappErrRun",
               "hub.miniappSandboxHint",
             ];
             const langs = ["ko", "en", "ja", "zh", "es"];
@@ -11470,7 +11469,8 @@ export async function testPhonePage(browser, ok) {
           "<script>",
           "let parentBlocked = false;",
           "try { void window.parent.document.cookie; } catch (e) { parentBlocked = true; }",
-          "document.getElementById('out').textContent = parentBlocked ? 'isolated' : 'leaked';",
+          "document.getElementById('out').textContent = parentBlocked && typeof window.ZeroIDEApp === 'undefined' ? 'isolated' : 'leaked';",
+          "document.getElementById('calc').onclick=()=>{document.getElementById('out').textContent='calculated'};",
           "</script></body></html>",
         ].join("");
         await sheet.locator('[data-miniapp-code="true"]').fill(sampleMiniHtml);
@@ -11482,77 +11482,67 @@ export async function testPhonePage(browser, ok) {
           slug: "tip-calc",
           name: "Tip Calculator",
           description: "Offline tip splitter",
-          html: sampleMiniHtml,
+          html: sampleMiniHtml, updatedAtMs: NOW,
         };
         await answer(miniappsEndpoint, 200, { apps: [savedMiniApp] });
 
-        await sheet.locator('[data-miniapp-runner="true"] iframe[data-miniapp-frame]').waitFor({ state: "visible" });
-        const frameChecks = await sheet.locator("iframe[data-miniapp-frame]").evaluate((iframe) => {
-          const sandbox = iframe.getAttribute("sandbox") || "";
-          const referrer = iframe.getAttribute("referrerpolicy") || "";
-          const srcdoc = iframe.srcdoc || "";
-          const cs = getComputedStyle(iframe);
-          return {
-            sandbox,
-            hasSameOrigin: sandbox.includes("allow-same-origin"),
-            hasTopNav: sandbox.includes("allow-top-navigation"),
-            hasPopups: sandbox.includes("allow-popups"),
-            referrer,
-            srcdoc,
-            minHeight: cs.minHeight,
-            borderRadius: cs.borderRadius,
+        await answer("previewMiniApp", 200, null);
+        const previewRequests = async () => requestsTo(sent, "DEVICE", "previewMiniApp");
+        const onlySavedId = req => JSON.stringify(req?.body) === JSON.stringify({ slug: savedMiniApp.slug, updatedAtMs: NOW });
+        const opened = await previewRequests();
+        ok("Save and Run opens only the stored revision without hosting code in chat",
+          JSON.stringify(miniSaveBody) === JSON.stringify({ slug: "tip-calc", name: "Tip Calculator",
+            description: "Offline tip splitter", html: sampleMiniHtml }) && opened.length === 1 &&
+          onlySavedId(opened[0]) && !await sheet.locator("iframe").count() && !phone.faults.length);
+
+        // Render the same standalone, unprivileged wrapper as the native viewer.
+        const shell = await readFile(join(UI, "../mobile/assets/miniapp_preview.html"), "utf8");
+        const escaped = sampleMiniHtml.replaceAll("&", "&amp;").replaceAll('"', "&quot;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+        const preview = await appPhone(browser, { string: shell.replace("__MINI_APP_DOCUMENT__", () => escaped),
+          channel: false, clock: false, colorScheme: "dark", viewport: { width: 320, height: 640 } });
+        try {
+          const frame = preview.page.locator("iframe");
+          const content = preview.page.frameLocator("iframe");
+          await content.locator("#out").filter({ hasText: "isolated" }).waitFor({ timeout: 3000 });
+          const sandbox = await frame.getAttribute("sandbox");
+          const policy = await preview.page.locator('meta[http-equiv="Content-Security-Policy"]').getAttribute("content");
+          const fit = async () => {
+            const box = await frame.boundingBox();
+            return box?.width === 320 && box.height === 640 && !(await sideways(preview.page)) &&
+              (await content.locator("#calc").boundingBox())?.height >= 44;
           };
-        });
-        const expectedCsp = '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'unsafe-inline\'; style-src \'unsafe-inline\'; img-src data:; font-src data:;">';
-        const frameLocator = sheet.frameLocator("iframe[data-miniapp-frame]");
-        await frameLocator.locator("#out").filter({ hasText: "isolated" }).waitFor({ timeout: 3000 });
-        const sandboxedOutput = (await frameLocator.locator("#out").innerText()).trim();
+          const darkFit = await fit();
+          await preview.page.emulateMedia({ colorScheme: "light" });
+          await content.locator("#calc").click();
+          ok("a saved mini-app can run and respond in its isolated screen at 320px in both themes",
+            sandbox === "allow-scripts" && (await frame.getAttribute("referrerpolicy")) === "no-referrer" &&
+            (await frame.getAttribute("srcdoc")) === sampleMiniHtml &&
+            ["default-src 'none'", "connect-src 'none'", "frame-src 'none'", "form-action 'none'", "base-uri 'none'"]
+              .every(rule => policy.includes(rule)) &&
+            (await content.locator("#out").innerText()) === "calculated" &&
+            darkFit && await fit() && !preview.faults.length, JSON.stringify({ sandbox, policy, faults: preview.faults }));
+        } finally { await preview.close(); }
 
-        // Check 320px dark & light overflow and >=44px touch targets on runner and list.
-        const runnerDarkOverflow = await sheet.evaluate((el) => el.scrollWidth - el.clientWidth);
-        const runnerDarkSideways = await sideways(page);
-        const runnerDarkSmall = await smallControls(page);
-
-        await page.emulateMedia({ colorScheme: "light" });
-        const runnerLightOverflow = await sheet.evaluate((el) => el.scrollWidth - el.clientWidth);
-        const runnerLightSideways = await sideways(page);
-        const runnerLightSmall = await smallControls(page);
-        await page.emulateMedia({ colorScheme: "dark" });
-
-        // Close runner -> verify saved card list, edit, and delete.
-        await sheet.locator('[data-miniapp-action="closeRunner"]').click();
-        const cardVisible = await sheet.locator('[data-miniapp-card="tip-calc"]').isVisible();
         const listSmall = await smallControls(page);
+        const fits = !await sideways(page) && await sheet.evaluate(el => el.scrollWidth <= el.clientWidth);
+        await page.emulateMedia({ colorScheme: "light" });
+        await page.clock.runFor(400);
+        await sheet.locator('[data-miniapp-run="tip-calc"]').click();
+        await answer("previewMiniApp", 200, null);
+        const reopens = await previewRequests();
+        await page.clock.runFor(400);
+        await sheet.locator('[data-miniapp-edit="tip-calc"]').click();
+        const savedCode = await sheet.locator('[data-miniapp-code="true"]').inputValue();
+        await page.clock.runFor(400);
         await sheet.locator('[data-miniapp-delete="tip-calc"]').click();
         const miniDelBody = (await requestsTo(sent, "POST", miniappsDeleteEndpoint)).at(-1)?.body;
         await answer(miniappsDeleteEndpoint, 200, { apps: [] });
-        const afterMiniDelCount = await sheet.locator("[data-miniapp-card]").count();
-
-        ok("Mini-Apps Studio saves via POST /api/assistant/miniapps, runs in strict sandbox=\"allow-scripts\" iframe with CSP meta tag and zero parent access, and fits 320px dark & light",
-          miniSaveBody?.slug === "tip-calc" &&
-          miniSaveBody?.name === "Tip Calculator" &&
-          miniSaveBody?.html === sampleMiniHtml &&
-          frameChecks.sandbox === "allow-scripts" &&
-          !frameChecks.hasSameOrigin &&
-          !frameChecks.hasTopNav &&
-          !frameChecks.hasPopups &&
-          frameChecks.referrer === "no-referrer" &&
-          frameChecks.srcdoc.includes(`<head>${expectedCsp}`) &&
-          frameChecks.minHeight === "280px" &&
-          frameChecks.borderRadius === "12px" &&
-          sandboxedOutput === "isolated" &&
-          runnerDarkOverflow <= 0 && !runnerDarkSideways && runnerDarkSmall.length === 0 &&
-          runnerLightOverflow <= 0 && !runnerLightSideways && runnerLightSmall.length === 0 &&
-          cardVisible && listSmall.length === 0 &&
+        ok("the mini-app list stays editable after closing a preview and deleting never re-runs it",
+          reopens.length === 2 && reopens.every(onlySavedId) && (await previewRequests()).length === 2 &&
+          savedCode === sampleMiniHtml && fits && !await sideways(page) && !listSmall.length &&
           JSON.stringify(miniDelBody) === '{"slug":"tip-calc"}' &&
-          afterMiniDelCount === 0 &&
-          !phone.faults.length,
-          JSON.stringify({
-            miniSaveBody, frameChecks, sandboxedOutput,
-            runnerDarkOverflow, runnerDarkSideways, runnerDarkSmall,
-            runnerLightOverflow, runnerLightSideways, runnerLightSmall,
-            cardVisible, listSmall, miniDelBody, afterMiniDelCount, faults: phone.faults,
-          }));
+          !await sheet.locator("[data-miniapp-card]").count() && !phone.faults.length,
+          JSON.stringify({ listSmall, fits, miniDelBody, faults: phone.faults }));
       } finally { await phone.close(); }
     });
   } finally {

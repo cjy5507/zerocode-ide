@@ -310,6 +310,14 @@ this phone only**. Select a specific device to allow screen tools through
 the PC. The assistant cannot choose a different device. Losing the connection
 or turning off phone access clears the choice.
 
+### Run a saved mini-app
+
+In **Tools & connections → Mini-App Studio**, tap **Run** or choose **Edit
+code** and **Save & Run**. Close the preview to return to the list. The
+phone opens the saved revision in a separate view. The preview has no
+assistant bridge, and its sandbox allows local scripts while blocking
+external resources. Saving code from chat never starts it automatically.
+
 ### Bring content from another app
 
 Opening an app does not give the assistant access to its private messages.

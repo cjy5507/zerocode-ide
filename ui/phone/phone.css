@@ -2673,46 +2673,6 @@ body.work-mode:is([data-view="assistant"], [data-view="settings"]) #phone-list-e
   overflow: auto;
   resize: vertical;
 }
-.work-miniapp-runner {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-2);
-  min-width: 0;
-}
-.work-miniapp-runner-head {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-2);
-  min-width: 0;
-}
-.work-miniapp-runner-title {
-  min-width: 0;
-  overflow-wrap: anywhere;
-  font: var(--type-heading-14);
-}
-.work-miniapp-runner-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--space-2);
-}
-.work-miniapp-runner-actions > button {
-  min-width: var(--work-hit);
-  min-height: var(--work-hit);
-  margin-top: 0;
-  padding: 0 var(--space-3);
-  justify-content: center;
-}
-.work-miniapp-frame {
-  display: block;
-  width: 100%;
-  height: 52vh;
-  min-height: 280px;
-  border: 1px solid var(--line);
-  border-radius: 12px;
-  background: #fff;
-}
 .work-choice[data-voice-settings-open="true"] .work-body .work-sub { margin: 0; }
 .work-voice-sheet {
   display: flex;

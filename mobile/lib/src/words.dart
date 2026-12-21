@@ -24,6 +24,7 @@ class Words {
 
   static const catalogs = <String, Map<String, String>>{
     'ko': {
+      'miniapp.failed': '미니앱을 열지 못했어요. 목록에서 다시 선택해 주세요.',
       'screen.opening': 'PC를 통해 앱을 열고 있어요',
       'screen.controlling': 'PC를 통해 선택한 기기를 조작하고 있어요',
       'personal.title': '나만의 비서',
@@ -255,6 +256,7 @@ class Words {
       'page.reload': '다시 불러오기',
     },
     'en': {
+      'miniapp.failed': 'Couldn’t open this mini-app. Choose it again from the list.',
       'screen.opening': 'Opening an app through your PC',
       'screen.controlling': 'Using the selected screen through your PC',
       'personal.title': 'My assistant',
@@ -506,6 +508,7 @@ class Words {
       'page.reload': 'Reload',
     },
     'ja': {
+      'miniapp.failed': 'ミニアプリを開けませんでした。一覧からもう一度選んでください。',
       'screen.opening': 'PC経由でアプリを開いています',
       'screen.controlling': 'PC経由で選択した端末を操作しています',
       'personal.title': '自分だけのアシスタント',
@@ -737,6 +740,7 @@ class Words {
       'page.reload': '再読み込み',
     },
     'zh': {
+      'miniapp.failed': '无法打开小应用，请从列表中重新选择。',
       'screen.opening': '正在通过电脑打开应用',
       'screen.controlling': '正在通过电脑操作所选设备',
       'personal.title': '我的助手',
@@ -963,6 +967,7 @@ class Words {
       'page.reload': '重新加载',
     },
     'es': {
+      'miniapp.failed': 'No se pudo abrir la miniapp. Vuelve a elegirla en la lista.',
       'screen.opening': 'Abriendo una app a través del PC',
       'screen.controlling': 'Usando la pantalla elegida a través del PC',
       'personal.title': 'Mi asistente',

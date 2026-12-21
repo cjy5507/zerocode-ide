@@ -1825,8 +1825,6 @@ self.phoneAssistant = function phoneAssistant(context) {
     { slug: "miniapp", name: "미니앱 바로 만들기", trigger: "오프라인 단일 파일 미니앱 코딩 및 저장" },
   ]);
 
-  const MINIAPP_CSP_META = '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'unsafe-inline\'; style-src \'unsafe-inline\'; img-src data:; font-src data:;">';
-
   const MINIAPP_STARTER_HTML = [
     "<!doctype html>",
     '<html lang="ko"><head><meta charset="utf-8">',
@@ -1848,16 +1846,6 @@ self.phoneAssistant = function phoneAssistant(context) {
     "document.getElementById('dec').onclick=()=>{el.textContent=String(--n)};",
     "<\/script><\/body><\/html>",
   ].join("\n");
-
-  function buildMiniappSrcdoc(rawHtml) {
-    const markup = String(rawHtml ?? "");
-    const headMatch = /<head(?:\s[^>]*)?>/i.exec(markup);
-    if (headMatch) {
-      const at = headMatch.index + headMatch[0].length;
-      return `${markup.slice(0, at)}${MINIAPP_CSP_META}${markup.slice(at)}`;
-    }
-    return `${MINIAPP_CSP_META}${markup}`;
-  }
 
   function openConnectionsHub(initialTab = "mcp") {
     if (liveVoice) {
@@ -1914,8 +1902,6 @@ self.phoneAssistant = function phoneAssistant(context) {
     let miniappDesc = "";
     let miniappHtml = "";
     let miniappFocusCode = false;
-    let runningMiniapp = null;
-    let runnerShowCode = false;
 
     let emailLoaded = false;
     let emailLoading = false;
@@ -2826,8 +2812,6 @@ self.phoneAssistant = function phoneAssistant(context) {
     }
 
     function openNewMiniapp() {
-      runningMiniapp = null;
-      runnerShowCode = false;
       miniappSlug = "quick-counter";
       miniappName = "Quick Counter";
       miniappDesc = "Interactive offline counter";
@@ -2839,8 +2823,6 @@ self.phoneAssistant = function phoneAssistant(context) {
     }
 
     function editMiniapp(app) {
-      runningMiniapp = null;
-      runnerShowCode = false;
       miniappSlug = String(app?.slug || "");
       miniappName = String(app?.name || "");
       miniappDesc = String(app?.description || "");
@@ -2851,20 +2833,17 @@ self.phoneAssistant = function phoneAssistant(context) {
       renderPanel();
     }
 
-    function runMiniapp(app) {
-      runningMiniapp = {
-        slug: String(app?.slug || ""),
-        name: String(app?.name || app?.slug || ""),
-        description: String(app?.description || ""),
-        html: String(app?.html || ""),
-      };
-      runnerShowCode = false;
-      miniappSlug = runningMiniapp.slug;
-      miniappName = runningMiniapp.name;
-      miniappDesc = runningMiniapp.description;
-      miniappHtml = runningMiniapp.html;
-      miniappsError = "";
-      renderPanel();
+    // A stored revision opens in its own native WebView. Keep scripts,
+    // preview frames and device access out of each other's documents.
+    async function runMiniapp(app) {
+      if (!sameHub(seq) || miniappsBusy) return;
+      const { slug, updatedAtMs } = app || {};
+      const reply = device && slug && Number.isSafeInteger(updatedAtMs)
+        ? await device("previewMiniApp", { slug, updatedAtMs }) : null;
+      if (sameHub(seq) && reply?.status !== 200) {
+        miniappsError = t("hub.miniappErrRun");
+        renderPanel();
+      }
     }
 
     async function saveAndRunMiniapp() {
@@ -2889,24 +2868,15 @@ self.phoneAssistant = function phoneAssistant(context) {
       }
       if (!sameHub(seq)) return;
       miniappsBusy = false;
-      if (res.status === 200) {
-        const savedObj = (res.value?.app && typeof res.value.app === "object")
-          ? { slug, name, description, html, ...res.value.app }
-          : { slug, name, description, html };
-        if (!savedObj.html) savedObj.html = html;
-        if (Array.isArray(res.value?.apps)) {
-          miniApps = res.value.apps.map((a) => (a?.slug === slug && !a.html ? { ...a, html } : a));
-          if (!miniApps.some((a) => a?.slug === slug)) miniApps = [...miniApps, savedObj];
-        } else {
-          miniApps = [...miniApps.filter((a) => a?.slug !== slug), savedObj];
-        }
-        miniappEditorOpen = false;
-        runningMiniapp = savedObj;
-        runnerShowCode = false;
-      } else {
+      if (res.status !== 200 || !Array.isArray(res.value?.apps)) {
         miniappsError = t("hub.miniappErrSave");
+        renderPanel();
+        return;
       }
+      miniApps = res.value.apps;
+      miniappEditorOpen = false;
       renderPanel();
+      await runMiniapp(miniApps.find(app => app.slug === slug));
     }
 
     async function deleteMiniapp(slug) {
@@ -2925,10 +2895,6 @@ self.phoneAssistant = function phoneAssistant(context) {
       if (res.status === 200) {
         if (Array.isArray(res.value?.apps)) miniApps = res.value.apps;
         else miniApps = miniApps.filter((a) => a?.slug !== slug);
-        if (runningMiniapp?.slug === slug) {
-          runningMiniapp = null;
-          runnerShowCode = false;
-        }
       } else {
         miniappsError = t("hub.miniappErrSave");
       }
@@ -2945,64 +2911,6 @@ self.phoneAssistant = function phoneAssistant(context) {
         err.dataset.error = "true";
         err.dataset.miniappsError = "true";
         nodes.push(err);
-      }
-
-      if (runningMiniapp) {
-        const titleEl = node("strong", "work-miniapp-runner-title", runningMiniapp.name || runningMiniapp.slug);
-        const codeToggleBtn = button("work-choice", t("hub.miniappCode"), () => {
-          runnerShowCode = !runnerShowCode;
-          renderPanel();
-        });
-        codeToggleBtn.dataset.miniappAction = "toggleCode";
-        codeToggleBtn.setAttribute("aria-pressed", String(runnerShowCode));
-        codeToggleBtn.disabled = miniappsBusy;
-
-        const closeRunnerBtn = button("work-choice", t("hub.miniappBack"), () => {
-          runningMiniapp = null;
-          runnerShowCode = false;
-          renderPanel();
-        });
-        closeRunnerBtn.dataset.miniappAction = "closeRunner";
-        closeRunnerBtn.disabled = miniappsBusy;
-
-        const headBar = node("div", "work-miniapp-runner-head",
-          titleEl,
-          node("div", "work-miniapp-runner-actions", codeToggleBtn, closeRunnerBtn));
-
-        const runnerChildren = [headBar];
-        if (runnerShowCode) {
-          const inlineCode = node("textarea", "work-entry work-miniapp-code");
-          inlineCode.placeholder = t("hub.miniappCodeHint");
-          inlineCode.setAttribute("aria-label", t("hub.miniappCodeHint"));
-          inlineCode.spellcheck = false;
-          inlineCode.autocapitalize = "none";
-          inlineCode.rows = 8;
-          inlineCode.value = miniappHtml;
-          inlineCode.dataset.miniappCode = "true";
-          inlineCode.dataset.miniappField = "html";
-          inlineCode.disabled = miniappsBusy;
-          inlineCode.addEventListener("input", () => { miniappHtml = inlineCode.value; });
-
-          const rerunBtn = button("work-primary", t("hub.miniappSaveRun"), once(() => void saveAndRunMiniapp()), "ok");
-          rerunBtn.dataset.miniappAction = "saveRun";
-          rerunBtn.disabled = miniappsBusy;
-          runnerChildren.push(inlineCode, rerunBtn);
-        }
-
-        const frame = document.createElement("iframe");
-        frame.className = "work-miniapp-frame";
-        frame.dataset.miniappFrame = runningMiniapp.slug || "true";
-        frame.setAttribute("sandbox", "allow-scripts");
-        frame.setAttribute("referrerpolicy", "no-referrer");
-        frame.setAttribute("title", runningMiniapp.name || runningMiniapp.slug || t("hub.tabMiniapps"));
-        frame.srcdoc = buildMiniappSrcdoc(runningMiniapp.html);
-        runnerChildren.push(frame, node("p", "work-sub", t("hub.miniappSandboxHint")));
-
-        const runner = node("section", "work-miniapp-runner", ...runnerChildren);
-        runner.dataset.miniappRunner = "true";
-        nodes.push(runner);
-        panel.replaceChildren(...nodes);
-        return;
       }
 
       if (miniappsLoading) nodes.push(node("p", "work-sub", t("apps.loading")));
@@ -3022,7 +2930,9 @@ self.phoneAssistant = function phoneAssistant(context) {
           const head = node("div", "work-hub-card-head",
             node("strong", "", app.name || slug),
             node("span", "work-tier", slug));
-          const runBtn = button("work-primary", t("hub.miniappRun"), () => runMiniapp(app));
+          const runBtn = button("work-primary", t("hub.miniappRun"), once(event => {
+            if (event.isTrusted) void runMiniapp(app);
+          }));
           runBtn.dataset.miniappRun = slug;
           runBtn.disabled = miniappsBusy;
           const editBtn = button("work-choice", t("hub.miniappEdit"), () => editMiniapp(app));
@@ -3089,7 +2999,7 @@ self.phoneAssistant = function phoneAssistant(context) {
         codeAreaToFocus = codeField;
 
         const saveRunBtn = button("work-primary", t("hub.miniappSaveRun"),
-          once(() => void saveAndRunMiniapp()), "ok");
+          once(event => { if (event.isTrusted) void saveAndRunMiniapp(); }), "ok");
         saveRunBtn.dataset.miniappAction = "saveRun";
         saveRunBtn.disabled = miniappsBusy;
 

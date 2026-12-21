@@ -2107,6 +2107,10 @@ class DirectAssistantService extends ChangeNotifier {
     }
   }
 
+  /// Only the saved revision the person actually tapped can open.
+  AssistantMiniApp? savedMiniApp(String slug, int revision) =>
+      _cachedMiniApps.where((app) => app.slug == slug && app.updatedAtMs == revision).firstOrNull;
+
   Future<void> _refreshMiniAppCache() async {
     try {
       _cachedMiniApps = await _miniApps.list();

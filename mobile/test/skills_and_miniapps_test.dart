@@ -432,6 +432,11 @@ void main() {
       expect(apps, hasLength(1));
       expect((apps.single as Map)['slug'], 'canvas-pad');
       expect((apps.single as Map)['html'], richHtml);
+      final revision = (apps.single as Map)['updatedAtMs'] as int;
+      final service = rig.controller.direct!;
+      expect(service.savedMiniApp('canvas-pad', revision)?.html, richHtml);
+      expect(service.savedMiniApp('canvas-pad', revision - 1), isNull);
+      expect(service.savedMiniApp('other', revision), isNull);
 
       // 7) Oversized > 128 KiB HTML is cleanly rejected with 400 miniapp-too-large.
       final (mBigStatus, mBigBody) = await callBridge(
@@ -458,6 +463,7 @@ void main() {
       expect(mDelStatus, 200);
       expect(mDelBody['deleted'], isTrue);
       expect(mDelBody['apps'], isEmpty);
+      expect(service.savedMiniApp('canvas-pad', revision), isNull);
       expect(rig.links, isEmpty, reason: '100% standalone: zero PC connections opened');
     });
   });
