@@ -1181,3 +1181,200 @@ fn the_agent_goes_on_by_its_own_look_and_hears_who_holds_its_tab() {
         assert!(telling.contains(piece), "{piece}");
     }
 }
+
+/// One bar button's label in one language, read where the window defines it
+/// (t-200592): the Korean in the call's own default in `ui/shell-browser.js`,
+/// the other four in their catalogs. The contracts below keep no copy of any
+/// label, so a renamed button fails them rather than slipping past.
+fn bar_label(language: &str, name: &str) -> String {
+    let key = format!("browser.workspace.{name}Action");
+    if language == "ko" {
+        let browser = include_str!("../../../../ui/shell-browser.js");
+        let site = format!("t(\"{key}\", \"");
+        assert_eq!(
+            browser.matches(&site).count(),
+            1,
+            "`{key}` is no longer said once, with its Korean default, in ui/shell-browser.js"
+        );
+        let (_, rest) = browser.split_once(&site).unwrap();
+        return rest.split('"').next().unwrap().to_string();
+    }
+    let catalog = super::support::catalog_block(super::support::I18N_CATALOGS, language);
+    let (_, rest) = catalog
+        .split_once(&format!("\"{key}\": \""))
+        .unwrap_or_else(|| panic!("`{key}` is not in the {language} catalog"));
+    rest.split('"').next().unwrap().to_string()
+}
+
+/// The handoff card's own button (`computer.handoff.done`), in Korean.
+fn card_done_label() -> String {
+    let computer = include_str!("../../../../ui/shell-computer.js");
+    let site = "t(\"computer.handoff.done\", \"";
+    let (_, rest) = computer
+        .split_once(site)
+        .expect("the handoff card's done button is gone from ui/shell-computer.js");
+    rest.split('"').next().unwrap().to_string()
+}
+
+/// Every language the window speaks (`LOCALES`, ui/shell-i18n.js).
+fn window_languages() -> Vec<&'static str> {
+    let languages: Vec<&str> = super::support::I18N_CATALOGS
+        .split_once("const LOCALES = [")
+        .and_then(|(_, rest)| rest.split_once("];"))
+        .map(|(list, _)| list)
+        .expect("ui/shell-i18n.js no longer lists its LOCALES")
+        .split("{ code: \"")
+        .skip(1)
+        .filter_map(|tail| tail.split('"').next())
+        .filter(|code| *code != "system")
+        .collect();
+    assert!(languages.len() >= 5, "{languages:?}");
+    languages
+}
+
+/// An agent is told to ask the person for a button by name (t-200592), so the
+/// names it is given are the window's: what the refusals and the usage text
+/// quote, and the guide quotes, is what the bar and the card show — the
+/// window's source language here, the other four in the guide's table below.
+#[test]
+fn the_words_an_agent_is_given_for_the_persons_buttons_are_the_windows_own_labels() {
+    let (human, agent, done) = (
+        bar_label("ko", "human"),
+        bar_label("ko", "agent"),
+        card_done_label(),
+    );
+    let refusals = include_str!("../../src/browser_workspace.rs");
+    let button = refusals
+        .lines()
+        .find(|line| line.starts_with("const HAND_BACK_BUTTON"))
+        .expect("the refusals keep one hand-back button phrase");
+    assert!(
+        button.contains(&format!("「{agent}」")),
+        "the refusals quote another name than the bar's `{agent}`: {button}"
+    );
+    let usage = include_str!("../../../zerocode-core/src/agent_browser.rs");
+    for label in [&human, &agent] {
+        assert!(
+            usage.contains(&format!("「{label}」")),
+            "`zerocode-browser`'s usage text does not quote the bar's `{label}`"
+        );
+    }
+    for label in [&human, &agent, &done] {
+        assert!(
+            super::support::COMPUTER_USE_GUIDE.contains(&format!("「{label}」")),
+            "the computer-use guide does not quote the window's `{label}`"
+        );
+    }
+}
+
+/// The guide's table gives the two bar buttons their name in each language
+/// the window speaks, as that language's own catalog says it: a new language,
+/// or a renamed button, fails here until the table follows.
+#[test]
+fn the_guide_names_each_bar_button_in_every_language_the_window_speaks() {
+    let guide = super::support::COMPUTER_USE_GUIDE;
+    for language in window_languages() {
+        let row = guide
+            .lines()
+            .find(|line| line.starts_with(&format!("| {language} |")))
+            .unwrap_or_else(|| panic!("the guide's table has no row for `{language}`"));
+        for name in ["human", "agent"] {
+            let label = bar_label(language, name);
+            assert!(
+                row.contains(&format!("「{label}」")),
+                "the `{language}` row does not say the bar's `{label}`: {row}"
+            );
+        }
+    }
+}
+
+/// How the guide asks for a step by hand: the two buttons by what they do,
+/// and the card that hands the tabs back on its done.
+#[test]
+fn the_guide_tells_an_agent_to_name_both_buttons_and_to_ask_by_the_card() {
+    let guide = super::support::COMPUTER_USE_GUIDE
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    for words in [
+        "name both buttons by what they do",
+        "hands back every working tab of yours that the person took by hand while the card stood",
+        "A request made in your reply alone gets nothing back",
+    ] {
+        assert!(guide.contains(words), "the guide no longer says `{words}`");
+    }
+}
+
+/// The card's 「다 했어요」 returns the tabs the person took, and only that
+/// (t-200592): read when the card is raised, handed back after the person's
+/// answer by the bar's own command — the one road that fences the page — and
+/// only while the agent that asked is still there and no stop stands.
+#[test]
+fn the_handoff_card_hands_tabs_back_only_on_the_persons_done_by_the_bars_own_command() {
+    let asker = block_after(RUNTIME, "pub(super) fn install_confirm_asker(");
+    let read = asker.find("tabs_at_card(").unwrap();
+    let raised = asker.find("\"computer:handoff\"").unwrap();
+    let waited = asker.find("confirm::wait_handed(").unwrap();
+    let closed = asker.find("\"computer:handoff-closed\"").unwrap();
+    let given = asker.find("hand_tabs_back(").unwrap();
+    assert!(
+        read < raised && raised < waited && waited < closed && closed < given,
+        "the card's tabs are read before it is raised and handed back after it closes"
+    );
+    let at_card = block_after(RUNTIME, "fn tabs_at_card(");
+    for piece in [
+        "handoff.reason_key.is_some()",
+        "run_evidence::actor_pane()",
+        "term_of_pane_key(",
+    ] {
+        assert!(at_card.contains(piece), "{piece}");
+    }
+    let giving = block_after(RUNTIME, "fn hand_tabs_back(");
+    for piece in [
+        "persons_stop_stands()",
+        "caller_disconnected()",
+        "request_expired()",
+        "crate::browser_workspace::handed_back_by_turn(",
+        "cmd::set_browser_workspace_mode(",
+        "Mode::Agent",
+    ] {
+        assert!(giving.contains(piece), "{piece}");
+    }
+    assert!(
+        !giving.contains("Some(true)"),
+        "the card is not the bar's 「다시 맡기기」: it turns no regrant on"
+    );
+}
+
+/// A change on a work browser that is cut off, or answered with an outcome it
+/// could not know, leaves one line in the window's log (t-200592): armed only
+/// where the state machine holds the tab the verb names, told the answer the
+/// settles are told, and told it before them — nothing else of the answer.
+#[test]
+fn the_door_logs_a_cut_off_change_on_a_work_browser_and_nothing_it_read() {
+    let answer = block_after(RUNTIME, "async fn answer_browser_command(");
+    let armed = answer
+        .find("crate::browser_workspace::PauseNote::new(")
+        .expect("the door arms a note over the change");
+    let dispatching = answer.find("let dispatching = async {").unwrap();
+    let told = answer
+        .find("note.answered(dispatched, answer.exit_code)")
+        .expect("the note hears how the change settled");
+    let settled = answer.find("operation.settle(dispatched)").unwrap();
+    assert!(
+        armed < dispatching && dispatching < told && told < settled,
+        "the note is armed before the dispatch and told its answer before the settles"
+    );
+    assert!(
+        answer.contains(".filter(|_| operation.is_some())"),
+        "a change on a tab the state machine does not hold pauses nothing, so it logs nothing"
+    );
+    let note = block_after(
+        include_str!("../../src/browser_workspace.rs"),
+        "pub(crate) fn pause_line(",
+    );
+    assert!(
+        !note.contains("answer.stdout") && !note.contains("stderr") && !note.contains("url"),
+        "the line holds the tab, the verb, the cause and the exit code only"
+    );
+}

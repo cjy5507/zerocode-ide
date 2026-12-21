@@ -9,6 +9,8 @@ use zerocode_core::agent_browser::{
     WORKSPACE_PAUSED, WORKSPACE_PERSON_CONTROLLED,
 };
 
+use crate::computer_use::confirm::Decision;
+
 const WORKSPACE_CAP: usize = 128;
 const FRAME_INTERVAL: Duration = Duration::from_secs(1);
 type Notice = Box<dyn Fn(Snapshot) + Send + Sync>;
@@ -454,13 +456,20 @@ fn look_unanswered(label: &str, loading: bool) -> String {
     )
 }
 
+/// The tab's button that hands it back to its agent, as an agent hears of it
+/// (t-200592): by what it does first, then its label in the window's source
+/// language. The window speaks five languages, so the other four are the
+/// computer-use guide's table; a source contract holds every name quoted here
+/// and there to the ones the window defines.
+const HAND_BACK_BUTTON: &str = "탭을 에이전트에게 돌려주는 단추(한국어 화면은 「다시 맡기기」, 다른 화면 언어의 이름은 computer-use 스킬의 표)";
+
 /// A tab the person holds by hand, or is taking into it (t-67064): its
 /// agent neither looks at it nor changes any page nor opens a tab until the
 /// person hands it back, and hears so at once — the tab, the person's
-/// 「다시 맡기기」, and the look to send then.
+/// hand-back button, and the look to send then.
 fn person_controlled(label: &str) -> String {
     format!(
-        "{WORKSPACE_PERSON_CONTROLLED}: 작업 브라우저 {label}: 사람이 조작 중입니다 — 사람이 「다시 맡기기」를 누를 때까지 이 탭은 볼 수 없습니다. 이 판의 다른 변경과 새 탭 열기도 받지 않습니다. 어디까지 했는지 알리고 기다리세요. 맡겨지면 {}로 다시 보고 이어 가세요",
+        "{WORKSPACE_PERSON_CONTROLLED}: 작업 브라우저 {label}: 사람이 조작 중입니다 — 사람이 {HAND_BACK_BUTTON}를 누를 때까지 이 탭은 볼 수 없습니다. 이 판의 다른 변경과 새 탭 열기도 받지 않습니다. 어디까지 했는지 알리고, 그 단추를 눌러 달라고 사람에게 말한 뒤 기다리세요. 맡겨지면 {}로 다시 보고 이어 가세요",
         look_at(label)
     )
 }
@@ -480,7 +489,7 @@ fn paused(label: &str, resume: Resume) -> String {
         Resume::Person => (
             "일시정지됐습니다",
             format!(
-                "사람이 풀면 {}로 다시 보고 이어 가세요. 그전까지 어디까지 했는지 알리고 사람이 풀 때까지 멈추세요",
+                "사람이 {HAND_BACK_BUTTON}를 눌러 풀면 {}로 다시 보고 이어 가세요. 그전까지 어디까지 했는지 알리고, 그 단추를 눌러 달라고 사람에게 말한 뒤 사람이 풀 때까지 멈추세요",
                 look_at(label)
             ),
         ),
@@ -642,6 +651,101 @@ pub(crate) fn handed_back(label: &str, revision: u64) -> (String, String) {
         ),
         format!("browser-handback:{label}:{revision}"),
     )
+}
+
+/// The line the window's log gets when a change of an agent's own sends the
+/// work browser it names out of the agent's hands with nobody having touched
+/// it (t-200592): the tab, the verb, why, and the exit code the agent got —
+/// nothing the page said. `answer` is how the change settled and with what
+/// exit code, or `None` when its caller hung up before any answer. A look, a
+/// change that went through and a change refused before anything was sent
+/// pause nothing, so they leave no line.
+pub(crate) fn pause_line(
+    label: &str,
+    verb: &str,
+    answer: Option<(Dispatch, i32)>,
+) -> Option<String> {
+    if !zerocode_core::agent_browser::browser_verb(verb)?.changes_page {
+        return None;
+    }
+    let (cause, exit) = match answer {
+        None => ("hung-up", "none".to_string()),
+        Some((Dispatch::Uncertain, code)) => ("outcome-unknown", code.to_string()),
+        Some((Dispatch::Completed | Dispatch::NotSent, _)) => return None,
+    };
+    Some(format!(
+        "work browser {label} paused: {verb} {cause} exit={exit}"
+    ))
+}
+
+/// The door's guard over one agent change: armed when the change starts,
+/// told its answer once there is one, and — dropped with the change cut off,
+/// or answered with an outcome it could not know — it leaves
+/// [`pause_line`]'s line through `sink`.
+pub(crate) struct PauseNote {
+    label: String,
+    verb: String,
+    answer: Option<(Dispatch, i32)>,
+    sink: Box<dyn Fn(&str) + Send + Sync>,
+}
+
+impl PauseNote {
+    pub(crate) fn new(
+        label: &str,
+        verb: &str,
+        sink: impl Fn(&str) + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            label: label.to_string(),
+            verb: verb.to_string(),
+            answer: None,
+            sink: Box::new(sink),
+        }
+    }
+
+    pub(crate) fn answered(&mut self, dispatch: Dispatch, exit_code: i32) {
+        self.answer = Some((dispatch, exit_code));
+    }
+}
+
+impl Drop for PauseNote {
+    fn drop(&mut self) {
+        if let Some(line) = pause_line(&self.label, &self.verb, self.answer) {
+            (self.sink)(&line);
+        }
+    }
+}
+
+/// The tabs a person's turn hands back to the agent that asked for it
+/// (t-200592): the card's 「다 했어요」 for the work browsers the person took by
+/// hand while the card stood. `before` is how the agent's tabs stood when the
+/// card was raised, `now` how the window holds every tab when the person
+/// pressed, `owner_term` the asking agent's pane while it is still there to
+/// take them. A tab goes back only if that agent still owns it, it stood in
+/// the agent's hands or paused when the card was raised (not the person's, nor
+/// on its way to them) and is the person's now, and only on the person's word
+/// that the turn is done — a cancel or a silence hands back nothing. Each comes
+/// with the revision it stands at, the one its hand-back must name.
+pub(crate) fn handed_back_by_turn(
+    before: &[Snapshot],
+    now: &[Snapshot],
+    owner_term: Option<&str>,
+    decision: Decision,
+) -> Vec<(String, u64)> {
+    let (Decision::Allowed, Some(owner)) = (decision, owner_term) else {
+        return Vec::new();
+    };
+    now.iter()
+        .filter(|tab| tab.mode == Mode::Human && tab.owner_term.as_deref() == Some(owner))
+        .filter(|tab| {
+            before.iter().any(|then| {
+                then.label == tab.label
+                    && matches!(then.mode, Mode::Agent | Mode::Paused)
+                    && then.owner_term.as_deref() == Some(owner)
+            })
+        })
+        .map(|tab| (tab.label.clone(), tab.revision))
+        .collect()
 }
 
 /// Who lifts a tab's pause (t-66200): its owner's look only for the pause

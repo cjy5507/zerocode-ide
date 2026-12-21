@@ -3244,3 +3244,397 @@ mod live_watch_tests {
         step.finish(true);
     }
 }
+
+/// What an agent is told when a tab is out of its hands for the person to
+/// lift (t-200592): which button, by what it does and by its label, and to
+/// say so — the words a hand-over by reply alone (12-21 05:33) went without.
+#[cfg(test)]
+mod button_words_tests {
+    use super::super::*;
+
+    const TAB: &str = "browser-1";
+
+    /// What every refusal the person lifts says of the hand-back button: what
+    /// it does, the label the window's source language gives it, where the
+    /// other languages' names are, and that the agent says so to the person.
+    const BUTTON_WORDS: [&str; 4] = [
+        "돌려주는 단추",
+        "「다시 맡기기」",
+        "computer-use 스킬의 표",
+        "눌러 달라고 사람에게 말한",
+    ];
+
+    #[test]
+    fn a_tab_in_the_persons_hands_tells_its_agent_which_button_to_ask_for() {
+        let said = person_controlled(TAB);
+        assert!(
+            said.starts_with(&format!(
+                "{WORKSPACE_PERSON_CONTROLLED}: 작업 브라우저 {TAB}: "
+            )),
+            "{said}"
+        );
+        for words in BUTTON_WORDS {
+            assert!(said.contains(words), "no `{words}` in: {said}");
+        }
+        assert_eq!(
+            person_controlled_words(&said).map(|words| words.starts_with("작업 브라우저")),
+            Some(true),
+            "{said}"
+        );
+    }
+
+    #[test]
+    fn a_pause_only_the_person_lifts_tells_its_agent_which_button_to_ask_for() {
+        let said = paused(TAB, Resume::Person);
+        for words in BUTTON_WORDS {
+            assert!(said.contains(words), "no `{words}` in: {said}");
+        }
+        assert!(said.ends_with("사람이 풀 때까지 멈추세요"), "{said}");
+    }
+
+    #[test]
+    fn a_pause_the_agents_own_look_lifts_names_no_button() {
+        let said = paused(TAB, Resume::Observe);
+        assert!(!said.contains("단추") && !said.contains('「'), "{said}");
+    }
+}
+
+/// The log line a tab's cut-off leaves (t-200592): the tab, the verb, why and
+/// the exit code — so a pause nobody caused no longer takes a search through
+/// transcripts to explain.
+#[cfg(test)]
+mod pause_note_tests {
+    use super::super::*;
+    use zerocode_core::agent_browser::BROWSER_VERBS;
+
+    const TAB: &str = "browser-3";
+    const AGENT: &str = "term-1";
+
+    type Lines = Arc<Mutex<Vec<String>>>;
+
+    /// A guard over one change of `verb` on `label`, and the lines it leaves.
+    fn noted(label: &str, verb: &str) -> (PauseNote, Lines) {
+        let lines = Lines::default();
+        let sink = Arc::clone(&lines);
+        let note = PauseNote::new(label, verb, move |line| {
+            sink.lock().unwrap().push(line.to_string());
+        });
+        (note, lines)
+    }
+
+    fn said(lines: &Lines) -> Vec<String> {
+        lines.lock().unwrap().clone()
+    }
+
+    #[test]
+    fn a_change_cut_off_before_its_answer_leaves_a_line_with_no_exit_code() {
+        let (note, lines) = noted(TAB, "click");
+        drop(note);
+        assert_eq!(
+            said(&lines),
+            ["work browser browser-3 paused: click hung-up exit=none"]
+        );
+    }
+
+    #[test]
+    fn a_change_answered_with_an_outcome_it_could_not_know_leaves_a_line_with_its_exit_code() {
+        let (mut note, lines) = noted(TAB, "fill");
+        note.answered(Dispatch::Uncertain, 1);
+        drop(note);
+        assert_eq!(
+            said(&lines),
+            ["work browser browser-3 paused: fill outcome-unknown exit=1"]
+        );
+    }
+
+    #[test]
+    fn a_change_that_went_through_or_was_never_sent_leaves_no_line() {
+        for dispatch in [Dispatch::Completed, Dispatch::NotSent] {
+            let (mut note, lines) = noted(TAB, "click");
+            note.answered(dispatch, 0);
+            drop(note);
+            assert!(said(&lines).is_empty(), "{dispatch:?}: {:?}", said(&lines));
+        }
+    }
+
+    #[test]
+    fn a_look_leaves_no_line_even_when_cut_off() {
+        for verb in ["read", "marks", "fields", "screenshot", "wait"] {
+            let (note, lines) = noted(TAB, verb);
+            drop(note);
+            assert!(said(&lines).is_empty(), "{verb}: {:?}", said(&lines));
+        }
+    }
+
+    #[test]
+    fn a_line_holds_the_tab_the_verb_the_cause_and_the_exit_code_and_nothing_else() {
+        // Whatever an agent or a page might put in a word, only the verb table's
+        // own words and the window's own labels reach the line.
+        for (verb, answer) in [
+            ("click", None),
+            ("click", Some((Dispatch::Uncertain, 2))),
+            ("fill", None),
+        ] {
+            let line = pause_line(TAB, verb, answer).expect("a cut-off change");
+            let words: Vec<&str> = line.split(' ').collect();
+            assert_eq!(&words[..3], ["work", "browser", TAB]);
+            assert_eq!(words[3], "paused:");
+            assert_eq!(words[4], verb);
+            assert!(["hung-up", "outcome-unknown"].contains(&words[5]), "{line}");
+            assert!(words[6].starts_with("exit="), "{line}");
+            assert_eq!(words.len(), 7, "{line}");
+        }
+        assert_eq!(pause_line(TAB, "not-a-verb", None), None);
+    }
+
+    /// The line is left exactly when the state machine paused the tab: every
+    /// verb of the door's table, cut off and settled each way, against what
+    /// the tab's mode says afterwards — so the line cannot say a pause the
+    /// machine did not make, or keep quiet about one it did.
+    #[test]
+    fn the_line_is_left_exactly_when_the_state_machine_paused_the_tab() {
+        let mut checked = 0;
+        for row in BROWSER_VERBS
+            .iter()
+            .filter(|row| !matches!(row.word, "open" | "list" | "tabs" | "eval"))
+        {
+            for answer in [
+                None,
+                Some((Dispatch::Uncertain, 1)),
+                Some((Dispatch::Completed, 0)),
+                Some((Dispatch::NotSent, 1)),
+            ] {
+                let workspaces = Workspaces::default();
+                workspaces.register(TAB, Some(AGENT), false).unwrap();
+                workspaces
+                    .begin_at(TAB, Some(AGENT), "read", None)
+                    .unwrap()
+                    .unwrap()
+                    .finish_observation()
+                    .unwrap();
+                let Ok(Some(operation)) = workspaces.begin_at(TAB, Some(AGENT), row.word, None)
+                else {
+                    continue;
+                };
+                let actor = workspaces
+                    .begin_actor_target(Some(AGENT), row.word, Some(TAB))
+                    .unwrap();
+                if let Some((dispatch, _)) = answer {
+                    operation.settle(dispatch);
+                    if let Some(actor) = actor {
+                        actor.settle(dispatch);
+                    }
+                } else {
+                    drop(operation);
+                    drop(actor);
+                }
+                let paused = workspaces.snapshot(TAB).unwrap().unwrap().mode == Mode::Paused;
+                assert_eq!(
+                    pause_line(TAB, row.word, answer).is_some(),
+                    paused,
+                    "{} {answer:?}",
+                    row.word
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked >= 32, "only {checked} cases reached the machine");
+    }
+}
+
+/// A person's turn hands back the tabs it took (t-200592): the handoff card's
+/// 「다 했어요」 returns, to the agent that asked, the work browsers the person
+/// took by hand while the card stood — the 12-06 and 12-21 hand-overs, where
+/// the agent's next call was refused "사람이 조작 중" after the person had said
+/// they were done.
+#[cfg(test)]
+mod persons_turn_tests {
+    use super::super::*;
+
+    const ASKER: &str = "term-1";
+    const ASKER_TERM: &str = "1";
+    const OTHER_AGENT: &str = "term-2";
+
+    /// Two tabs of the asking agent, one of another agent's, one nobody's.
+    fn registry() -> Workspaces {
+        let workspaces = Workspaces::default();
+        for (label, owner) in [
+            ("browser-1", Some(ASKER)),
+            ("browser-2", Some(ASKER)),
+            ("browser-3", Some(OTHER_AGENT)),
+            ("browser-4", None),
+        ] {
+            workspaces.register(label, owner, false).unwrap();
+        }
+        workspaces
+    }
+
+    fn revision(workspaces: &Workspaces, label: &str) -> u64 {
+        workspaces.snapshot(label).unwrap().unwrap().revision
+    }
+
+    /// The person's 「내가 조작」 on a tab's bar.
+    fn take(workspaces: &Workspaces, label: &str) {
+        let mut transition = workspaces
+            .transition(label, Mode::Human, revision(workspaces, label))
+            .unwrap();
+        transition.confirm_fence().unwrap();
+        transition.finish().unwrap();
+    }
+
+    fn back(
+        before: &[Snapshot],
+        workspaces: &Workspaces,
+        owner: Option<&str>,
+        decision: Decision,
+    ) -> Vec<(String, u64)> {
+        handed_back_by_turn(before, &workspaces.snapshots().unwrap(), owner, decision)
+    }
+
+    #[test]
+    fn a_tab_the_person_took_while_the_card_stood_goes_back_on_done() {
+        let workspaces = registry();
+        let before = workspaces.snapshots().unwrap();
+        take(&workspaces, "browser-1");
+        take(&workspaces, "browser-2");
+        assert_eq!(
+            back(&before, &workspaces, Some(ASKER_TERM), Decision::Allowed),
+            [
+                ("browser-1".to_string(), revision(&workspaces, "browser-1")),
+                ("browser-2".to_string(), revision(&workspaces, "browser-2")),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_tab_the_person_already_held_when_the_card_was_raised_stays_theirs() {
+        let workspaces = registry();
+        take(&workspaces, "browser-1");
+        let before = workspaces.snapshots().unwrap();
+        take(&workspaces, "browser-2");
+        assert_eq!(
+            back(&before, &workspaces, Some(ASKER_TERM), Decision::Allowed),
+            [("browser-2".to_string(), revision(&workspaces, "browser-2"))],
+            "only the tab taken after the card"
+        );
+    }
+
+    #[test]
+    fn a_tab_on_its_way_to_the_person_when_the_card_was_raised_stays_theirs() {
+        let workspaces = registry();
+        // Their 「내가 조작」 was still waiting on the tab's page as the card went up.
+        let mut taking = workspaces
+            .transition("browser-1", Mode::Human, revision(&workspaces, "browser-1"))
+            .unwrap();
+        let before = workspaces.snapshots().unwrap();
+        assert_eq!(before[0].mode, Mode::Pausing);
+        taking.confirm_fence().unwrap();
+        taking.finish().unwrap();
+        assert!(back(&before, &workspaces, Some(ASKER_TERM), Decision::Allowed).is_empty());
+    }
+
+    #[test]
+    fn only_the_asking_agents_tabs_go_back() {
+        let workspaces = registry();
+        let before = workspaces.snapshots().unwrap();
+        for label in ["browser-1", "browser-3", "browser-4"] {
+            take(&workspaces, label);
+        }
+        assert_eq!(
+            back(&before, &workspaces, Some(ASKER_TERM), Decision::Allowed),
+            [("browser-1".to_string(), revision(&workspaces, "browser-1"))],
+            "another agent's tab and a tab nobody owns stay the person's"
+        );
+    }
+
+    #[test]
+    fn a_tab_that_is_no_longer_the_persons_is_left_as_it_is() {
+        let workspaces = registry();
+        let before = workspaces.snapshots().unwrap();
+        take(&workspaces, "browser-1");
+        take(&workspaces, "browser-2");
+        // The person handed one back on its bar, and paused the other, while the card stood.
+        let mut hand_back = workspaces
+            .transition("browser-1", Mode::Agent, revision(&workspaces, "browser-1"))
+            .unwrap();
+        hand_back.confirm_fence().unwrap();
+        hand_back.finish().unwrap();
+        workspaces
+            .transition(
+                "browser-2",
+                Mode::Paused,
+                revision(&workspaces, "browser-2"),
+            )
+            .unwrap()
+            .finish()
+            .unwrap();
+        assert!(back(&before, &workspaces, Some(ASKER_TERM), Decision::Allowed).is_empty());
+    }
+
+    #[test]
+    fn a_cancel_a_silence_or_an_asker_that_is_gone_hands_back_nothing() {
+        let workspaces = registry();
+        let before = workspaces.snapshots().unwrap();
+        take(&workspaces, "browser-1");
+        for decision in [Decision::Refused, Decision::TimedOut] {
+            assert!(
+                back(&before, &workspaces, Some(ASKER_TERM), decision).is_empty(),
+                "{decision:?}"
+            );
+        }
+        assert!(
+            back(&before, &workspaces, None, Decision::Allowed).is_empty(),
+            "no asker left to take it"
+        );
+        assert!(
+            back(&before, &workspaces, Some("9"), Decision::Allowed).is_empty(),
+            "an agent that owns none of them"
+        );
+    }
+
+    /// The hand-back runs the bar's own command, which for the state machine
+    /// is a transition to the agent with no regrant: the tab is the asker's
+    /// again, its session regrant stays as the person's hand left it (off),
+    /// and the agent looks again before it changes anything.
+    #[test]
+    fn handing_a_tab_back_by_the_cards_road_is_the_bars_road_without_the_regrant() {
+        let workspaces = registry();
+        // The person's 「다시 맡기기」 earlier turned the session's regrant on;
+        // taking the tab by hand turns it off again.
+        let mut earlier = workspaces
+            .transition("browser-1", Mode::Agent, revision(&workspaces, "browser-1"))
+            .unwrap()
+            .regranting(true);
+        earlier.confirm_fence().unwrap();
+        assert!(earlier.finish().unwrap().regrant);
+        let before = workspaces.snapshots().unwrap();
+        take(&workspaces, "browser-1");
+        let (label, at) = back(&before, &workspaces, Some(ASKER_TERM), Decision::Allowed)
+            .pop()
+            .expect("the tab the person took");
+        let mut transition = workspaces
+            .transition_owned(&label, Mode::Agent, at, Some(ASKER))
+            .unwrap()
+            .regranting(false);
+        transition.confirm_fence().unwrap();
+        let snapshot = transition.finish().unwrap();
+        assert_eq!(snapshot.mode, Mode::Agent);
+        assert_eq!(snapshot.owner_term.as_deref(), Some(ASKER_TERM));
+        assert!(
+            !snapshot.regrant,
+            "the card is not the bar's 「다시 맡기기」"
+        );
+        let change = workspaces.begin_at(&label, Some(ASKER), "click", None);
+        assert!(
+            change
+                .err()
+                .is_some_and(|error| error.starts_with("workspace_observation_required: ")),
+            "a change waits for a fresh look"
+        );
+        assert!(
+            workspaces
+                .begin_at(&label, Some(ASKER), "read", None)
+                .is_ok()
+        );
+    }
+}

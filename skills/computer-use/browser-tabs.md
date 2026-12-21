@@ -51,12 +51,34 @@ confirmation request. A `workspace_paused` refusal without that word (an
 older window's wording) reads as `resume=person`. A tab the person holds by
 hand answers every request at once with `workspace_person_controlled` (JSON:
 `error.code`, with `error.resume` = `person`): stop, tell the person where
-you are, and wait for their 「다시 맡기기」. Until then that agent's other
-browser changes and new working tabs are refused too, naming the held tab.
+you are, ask for the hand-back button by name (the table below), and wait
+for it. Until then that agent's other browser changes and new working tabs
+are refused too, naming the held tab.
 A look still waiting on that tab's page is answered the same way the moment
 the person takes the tab. Every refusal ends with what to do next, most
 often `zerocode-browser marks <label>`. Never bypass a refusal with another
 surface.
+Asking the person to act in a working tab (a login, a CAPTCHA, a last click
+you may not make): the tab is theirs only once they take it by hand, and
+yours again only once they hand it back, so name both buttons by what they
+do and quote each label in the language the person's window shows (when you
+cannot tell, the language you write to them in):
+
+| Window language | Takes the tab by hand | Hands the tab back to you |
+| --- | --- | --- |
+| ko | 「내가 조작」 | 「다시 맡기기」 |
+| en | 「Take control」 | 「Hand back to agent」 |
+| ja | 「自分で操作」 | 「エージェントに戻す」 |
+| zh | 「由我操作」 | 「交回代理」 |
+| es | 「Tomar el control」 | 「Devolver al agente」 |
+
+Ask through `zerocode-computer handoff --reason "…"` when you can: the card's
+「다 했어요」 also hands back every working tab of yours that the person took by
+hand while the card stood, on that press only — never on a cancel or a
+time-out, and not while the person's stop stands. A request made in your
+reply alone gets nothing back until the person presses the hand-back button;
+every request for that tab is refused with `workspace_person_controlled`
+until then, so say so when you ask.
 When the person hands control back, the window sends the agent holding the
 tab one ledger `status` letter (the tab, its mode, its new revision and
 「이어서 하세요」, nothing the person did on the page); the pane then gets

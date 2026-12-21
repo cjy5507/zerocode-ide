@@ -9536,14 +9536,94 @@ pub(super) fn desktop_recipe(
     }
 }
 
+/// How the asking agent's work browsers stood when its person's-turn card was
+/// raised (t-200592): its terminal, and every tab as the window held it.
+struct TurnTabs {
+    term: String,
+    before: Vec<crate::browser_workspace::Snapshot>,
+}
+
+/// What a person's-turn card remembers of its agent's tabs, read before the
+/// card is shown so what the person takes while it stands is told from what
+/// they already held. Only the agent's own card remembers anything: one the
+/// window raised itself carries its page key, and a card raised outside an
+/// agent's command has no asking agent.
+fn tabs_at_card(app: &AppHandle, handoff: &computer_use::confirm::Handoff) -> Option<TurnTabs> {
+    if handoff.reason_key.is_some() {
+        return None;
+    }
+    let term = crate::hooks::term_of_pane_key(&run_evidence::actor_pane()?)?.to_string();
+    let before = app
+        .state::<AppState>()
+        .shell_runtime()
+        .browser_workspaces
+        .snapshots()
+        .ok()?;
+    Some(TurnTabs { term, before })
+}
+
+/// The person's 「다 했어요」 hands back, to the agent that asked, the work
+/// browsers it owns that the person took by hand while the card stood
+/// (t-200592) — by the bar's own command, the one road that waits for the
+/// tab's requests and fences its page. The agent must still be there to take
+/// them, and no stop of the person's may stand; the card's press is not the
+/// bar's 「다시 맡기기」, so it turns no session regrant on.
+fn hand_tabs_back(app: &AppHandle, tabs: &TurnTabs, decision: computer_use::confirm::Decision) {
+    let state = app.state::<AppState>();
+    let asker_here = !computer_use::caller_disconnected()
+        && !computer_use::request_expired()
+        && !computer_use::guard::persons_stop_stands();
+    let now = state
+        .shell_runtime()
+        .browser_workspaces
+        .snapshots()
+        .unwrap_or_default();
+    let back = crate::browser_workspace::handed_back_by_turn(
+        &tabs.before,
+        &now,
+        asker_here.then_some(tabs.term.as_str()),
+        decision,
+    );
+    let Some(main) = app
+        .get_webview(MAIN_WINDOW_LABEL)
+        .filter(|_| !back.is_empty())
+    else {
+        return;
+    };
+    for (label, revision) in back {
+        let handed = tauri::async_runtime::block_on(crate::cmd::set_browser_workspace_mode(
+            app.clone(),
+            main.clone(),
+            app.state::<AppState>(),
+            label.clone(),
+            crate::browser_workspace::Mode::Agent,
+            revision,
+            Some(tabs.term.clone()),
+            None,
+        ));
+        let line = match handed {
+            Ok(_) => format!(
+                "work browser {label}: handed back to its agent when the person's turn ended"
+            ),
+            Err(error) => format!(
+                "work browser {label}: not handed back when the person's turn ended ({})",
+                error.split(':').next().unwrap_or_default()
+            ),
+        };
+        note_window_event(state.local_data_root(), &line);
+    }
+}
+
 /// The window's way of asking (§1.5): the page shows the question, the
 /// person presses, the command answers by id; the request waits here. The
-/// person's turn (§7.4) goes the same road with its own card.
+/// person's turn (§7.4) goes the same road with its own card, and its done
+/// returns the agent's tabs the person took meanwhile ([`hand_tabs_back`]).
 pub(super) fn install_confirm_asker(app: AppHandle) {
     use computer_use::confirm;
     let handoff_app = app.clone();
     confirm::install_handoff_asker(Box::new(move |handoff| {
         let receiver = confirm::open_handoff(handoff);
+        let tabs = tabs_at_card(&handoff_app, handoff);
         let _ = handoff_app.emit("computer:handoff", handoff);
         let handed = confirm::wait_handed(
             &receiver,
@@ -9554,6 +9634,9 @@ pub(super) fn install_confirm_asker(app: AppHandle) {
             "computer:handoff-closed",
             confirm::closed_said(&handoff.id, handed.decision),
         );
+        if let Some(tabs) = tabs {
+            hand_tabs_back(&handoff_app, &tabs, handed.decision);
+        }
         handed
     }));
     confirm::install_asker(Box::new(move |ask| {
@@ -10896,6 +10979,14 @@ pub(super) async fn answer_browser_command(
         }
     };
     let mut dispatched = crate::browser_workspace::Dispatch::Uncertain;
+    // A change on a work browser cut off before its answer, or answered with an
+    // outcome it could not know, pauses that tab; the window's log says which.
+    let log_root = state.local_data_root().to_path_buf();
+    let mut pause_note = label.filter(|_| operation.is_some()).map(|label| {
+        crate::browser_workspace::PauseNote::new(label, verb, move |line| {
+            note_window_event(&log_root, line)
+        })
+    });
     // A look whose tab leaves its agent's hands while its page is still asked
     // — the person takes it, a pause or their stop holds it — is answered at
     // once with who holds the tab (t-67064); a change is waited for whole.
@@ -10909,6 +11000,9 @@ pub(super) async fn answer_browser_command(
         };
     if answer.exit_code == 0 {
         dispatched = crate::browser_workspace::Dispatch::Completed;
+    }
+    if let Some(note) = pause_note.as_mut() {
+        note.answered(dispatched, answer.exit_code);
     }
     if let Some(operation) = operation {
         if answer.exit_code == 0 && zerocode_core::agent_browser::observes(verb) {
