@@ -17,6 +17,10 @@ Where a paragraph below says "above" or "below", it means the whole guide, which
   the person a card and waits (10 minutes by default) until they press 「다
   했어요」; then look again and go on. A cancelled or unanswered handoff is a
   `confirmation_refused`/`confirmation_timeout` answer: report, do not retry.
+  If the step is in one of your working tabs, the person takes that tab by
+  hand during the card; their 「다 했어요」 then hands it back to you (not on a
+  cancel or a time-out, and never a tab they already held before the card).
+  Run `zerocode-browser marks <label>` before you go on.
 - **A one-time code** (`handoff --ask-code --into`): when the site sent a
   verification code to the person's phone or mailbox, ask for it on the same
   card instead of asking them to type it on their own device. The card gets
