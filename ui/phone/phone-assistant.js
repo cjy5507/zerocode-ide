@@ -84,6 +84,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   let editor;
   let log;
   let sticky;
+  let readingPosition = null;
   // The reply still arriving: one node, its newest block patched in place.
   let stream = null;
   // Each turn drawn once, for as long as the conversation holds it.
@@ -139,7 +140,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   let tool = "";
   let card = null;
   let asking = false;
-  let styleUpdated = false;
+  let learnedStyle = null;
   let teamButton;
   let editTeam;
   let teamReport = null;
@@ -228,6 +229,24 @@ self.phoneAssistant = function phoneAssistant(context) {
     note.hidden = !key;
   };
 
+  function learningReceipt(labels) {
+    const undo = button("work-link", t("assistant.undo"), async event => {
+      if (!event.isTrusted || !undo.isConnected || undo.disabled || pending ||
+          !binding?.direct || labels !== learnedStyle) return;
+      undo.disabled = true;
+      const restored = await threadAction({ action: "undoStyle" });
+      if (!receipt.isConnected) return;
+      learnedStyle = null;
+      if (!restored) return receipt.remove();
+      haptic?.("light");
+      receipt.replaceChildren(icon("ok"), node("span", "", t("memory.undone")));
+    });
+    const receipt = node("aside", "work-learned", icon("assistant"),
+      node("span", "work-body", t("memory.learned"), node("span", "work-sub", labels)), undo);
+    receipt.setAttribute("role", "status");
+    return receipt;
+  }
+
   // One static voice mark, drawn in the same palette as the work view.
   function voiceMark() {
     const mark = node("div", "work-orb", icon("assistant"));
@@ -274,6 +293,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   }
 
   function hide() {
+    if (turns.length && sticky) readingPosition = sticky.position();
     pause(true);
     closeOptionsSheet();
     closePickerSheet();
@@ -296,6 +316,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     photo = attachment = null;
     cursor = 0;
     turns = [];
+    readingPosition = null;
     stream = null;
     drawn = new WeakMap();
     measuredDraft = null;
@@ -306,7 +327,8 @@ self.phoneAssistant = function phoneAssistant(context) {
     skillDismissed = false;
     pickedSkill = "";
     card = null;
-    asking = styleUpdated = false;
+    asking = false;
+    learnedStyle = null;
     teamReport = null;
     storage = null;
     storageNode = null;
@@ -853,6 +875,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   }
 
   function render() {
+    if (turns.length && sticky && log?.isConnected) readingPosition = sticky.position();
     root.replaceChildren();
     title = null;
     context.renameTab(displayName());
@@ -962,9 +985,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       if (event.key === "Escape" && skillBar && !skillBar.hidden) {
         event.preventDefault();
         skillDismissed = true;
-        skillBar.hidden = true;
-        skillBar.dataset.sig = "";
-        skillBar.replaceChildren();
+        hideSkills();
       }
     });
     editor.addEventListener("paste", (event) => {
@@ -1048,6 +1069,10 @@ self.phoneAssistant = function phoneAssistant(context) {
     paintIdeHint();
     draw();
     paintInput();
+    if (readingPosition) {
+      sticky.restore(readingPosition);
+      readingPosition = null;
+    }
   }
 
   function paintIdeHint() {
@@ -4597,7 +4622,9 @@ self.phoneAssistant = function phoneAssistant(context) {
 
   const roster = () => binding?.direct && binding.teamPreset?.lead === binding.agent ? binding.teamPreset : null;
   const activeTeam = () => roster()?.enabled ? roster() : null;
-  const teamPayload = (choice) => ({ team: choice.ids, search: choice.search, discuss: choice.discuss });
+  const teamPayload = ({ ids, search, discuss, adaptive }) => ({
+    team: ids, search, discuss, ...(adaptive ? { adaptive: true } : {}),
+  });
   function toggleTeam() {
     const saved = roster();
     if (!saved) return chooseTeam();
@@ -4628,28 +4655,31 @@ self.phoneAssistant = function phoneAssistant(context) {
     const included = new Set(selected?.ids ?? []);
     const canSearch = canUseTool("web_search");
     let search = canSearch && selected?.search === true;
-    let discuss = selected?.discuss ?? true;
-    function option(label, hint, checked, change) {
-      const control = button("work-choice", node("span", "work-body", t(label),
-        ...(hint ? [node("span", "work-sub", t(hint))] : [])), () => {
-        checked = !checked;
-        control.setAttribute("aria-checked", String(checked));
-        change(checked);
-      });
-      control.setAttribute("role", "switch");
-      control.setAttribute("aria-checked", String(checked));
-      return control;
+    // A saved team keeps the participation the person chose before Auto existed.
+    let mode = !selected || selected.adaptive ? "auto" : selected.discuss ? "debate" : "all";
+    const modes = node("div", "work-tabs work-team-modes");
+    modes.setAttribute("role", "group");
+    modes.setAttribute("aria-label", t("team.mode"));
+    const hint = node("p", "work-sub");
+    hint.setAttribute("aria-live", "polite");
+    for (const name of ["auto", "all", "debate"]) {
+      const pick = button("", t("team." + name), () => { mode = name; refreshApply(); });
+      pick.dataset.mode = name;
+      modes.append(pick);
     }
-    const discussion = option("team.debate", "team.debateHint", discuss, (on) => { discuss = on; });
-    discussion.dataset.discussion = "true";
     const apply = button("work-primary", "", () => {
       if (!apply.isConnected || !included.size) return;
-      void applyTeam({ ids: [...included], search, discuss: included.size > 1 && discuss }, stamp);
+      void applyTeam({ ids: [...included], search, discuss: mode === "debate", adaptive: mode === "auto" }, stamp);
     });
     function refreshApply() {
-      discussion.hidden = included.size < 2;
+      if (included.size < 2 && mode === "debate") mode = "all";
+      for (const pick of modes.children) {
+        pick.hidden = pick.dataset.mode === "debate" && included.size < 2;
+        pick.setAttribute("aria-pressed", String(mode === pick.dataset.mode));
+      }
+      hint.textContent = t(`team.${mode}Hint`);
       apply.disabled = !included.size;
-      apply.textContent = t("team.apply", { n: included.size + 1 });
+      apply.textContent = mode === "auto" ? t("team.applyAuto") : t("team.apply", { n: included.size + 1 });
     }
     const choices = members.map((member) => {
       const row = button("work-choice work-team-member", member.name, () => {
@@ -4663,12 +4693,17 @@ self.phoneAssistant = function phoneAssistant(context) {
       row.setAttribute("aria-pressed", String(included.has(member.id)));
       return row;
     });
-    const web = option("team.search", "", search, (on) => { search = on; });
+    const web = button("work-choice", t("team.search"), () => {
+      search = !search;
+      web.setAttribute("aria-checked", String(search));
+    });
     web.dataset.teamSearch = "true";
+    web.setAttribute("role", "switch");
+    web.setAttribute("aria-checked", String(search));
     refreshApply();
-    sheet(t("team.title"), title, ...choices,
-      ...(canSearch ? [web] : [node("p", "work-sub", t("team.noSearch"))]),
-      discussion, node("p", "work-sub", t("team.notice")), apply);
+    sheet(t("team.title"), title, ...choices, modes, hint,
+      canSearch ? web : node("p", "work-sub", t("team.noSearch")),
+      node("p", "work-sub", t("team.notice")), apply);
   }
 
   // Keep each speaker's node across deltas. Only the spoken text streams.
@@ -4681,6 +4716,8 @@ self.phoneAssistant = function phoneAssistant(context) {
     const thread = node("div", "work-team-thread");
     const panel = node("details", "work-team", header, thread);
     panel.open = true;
+    let inspected = false;
+    panel.addEventListener("click", () => { inspected = true; }, { once: true });
     let sources = null;
     const members = new Map();
     const speaker = (key, id, name, replyTo) => {
@@ -4705,26 +4742,23 @@ self.phoneAssistant = function phoneAssistant(context) {
       return members.get(key);
     };
     const lead = speaker("lead", team.leadId, team.lead);
-    let assigned = false;
+    for (const job of team.jobs) {
+      const target = node("span", "work-team-target", "@" + job.name);
+      const request = node("p", "work-team-task", target, " ", job.task);
+      if (job.task.length > 88) {
+        const short = node("summary", "", target.cloneNode(true), " ", [...job.task].slice(0, 70).join("") + "…");
+        lead.words.append(node("details", "work-team-long", short, request));
+      } else lead.words.append(request);
+    }
     let lastSources = "";
     function update(data) {
       panel.dataset.phase = data.phase;
-      status.textContent = t("team." + data.phase);
-      const lines = [];
-      if (data.jobs.some((job) => job.task)) {
-        if (!assigned) {
-          for (const job of data.jobs) {
-            const target = node("span", "work-team-target", "@" + job.name);
-            const request = node("p", "work-team-task", target, " ", job.task);
-            if (job.task.length > 88) {
-              const short = node("summary", "", target.cloneNode(true), " ", [...job.task].slice(0, 70).join("") + "…");
-              lead.words.append(node("details", "work-team-long", short, request));
-            } else lead.words.append(request);
-          }
-          assigned = true;
-        }
-        lines.push(lead.row);
+      // Leave a reader's inspection, focus and selection alone when the answer arrives.
+      if (data.phase === "done" && !inspected && sticky.pinned() &&
+          !panel.contains(document.activeElement) && !panel.contains(document.getSelection()?.anchorNode)) {
+        panel.open = false;
       }
+      const lines = [lead.row];
       function message(job, i, review) {
         const state = review ? job.reviewState : job.state;
         const person = speaker((review ? "reply-" : "job-") + i, job.id, job.name, review && job.replyTo);
@@ -4743,13 +4777,11 @@ self.phoneAssistant = function phoneAssistant(context) {
         }
         lines.push(person.row);
       }
-      if (assigned) {
-        data.jobs.forEach((job, i) => message(job, i, false));
-        data.jobs.forEach((job, i) => { if (job.reviewState) message(job, i, true); });
-      }
+      data.jobs.forEach((job, i) => message(job, i, false));
+      data.jobs.forEach((job, i) => { if (job.reviewState) message(job, i, true); });
       place(thread, lines);
-      const urls = new Set(data.jobs.flatMap((job) => job.sources ?? []));
-      const signature = JSON.stringify([...urls]);
+      const urls = data.jobs.flatMap(job => job.sources ?? []);
+      const signature = JSON.stringify(urls);
       if (lastSources !== signature) {
         lastSources = signature;
         const expanded = sources?.open;
@@ -4760,7 +4792,10 @@ self.phoneAssistant = function phoneAssistant(context) {
           panel.append(sources);
         }
       }
-      if (!urls.size && data.jobs.some((job) => Array.isArray(job.sources) && job.state === "done")) {
+      const noLinks = !sources && data.jobs.some(job => Array.isArray(job.sources) && job.state === "done");
+      const evidence = sources?.firstElementChild.textContent || (noLinks ? t("team.noLinks") : "");
+      status.textContent = data.phase === "done" && evidence ? evidence : t("team." + data.phase);
+      if (noLinks) {
         if (!panel.querySelector(".work-team-empty")) panel.append(node("p", "work-team-empty work-sub", t("team.noLinks")));
       } else panel.querySelector(".work-team-empty")?.remove();
     }
@@ -4828,7 +4863,7 @@ self.phoneAssistant = function phoneAssistant(context) {
           // Commit the streamed answer in place, keeping table scroll and selected text.
           message = stream;
           stream = null;
-          message.classList.remove("work-stream", "work-thinking");
+          message.classList.remove("work-stream");
           message.firstElementChild.replaceWith(head);
           message.querySelector(".work-tool-pill")?.remove();
           smooth(message.lastElementChild, item.text, false, sticky);
@@ -4864,14 +4899,21 @@ self.phoneAssistant = function phoneAssistant(context) {
           node("p", "work-tool-pill"), node("div", "work-prose"));
         stream.dataset.role = "assistant";
       }
-      stream.classList.toggle("work-thinking", !live);
       const pill = stream.children[1];
-      pill.hidden = !tool;
-      pill.textContent = tool ? progress(tool) : "";
+      const phase = activityLabel();
+      const preparing = phase === t("assistant.preparing");
+      stream.firstElementChild.hidden = preparing;
+      pill.hidden = !phase || (!!live && !tool);
+      if (preparing) {
+        if (!pill.firstElementChild) pill.replaceChildren(context.waitingBubble());
+      } else {
+        pill.textContent = pill.hidden ? "" : phase;
+      }
       // Only the view eases in: live voice reads `live` itself, as it came.
-      smooth(stream.lastElementChild, live || (tool ? "" : t("assistant.thinking")), waiting, sticky);
+      smooth(stream.lastElementChild, live, waiting && !!live, sticky);
       parts.push(stream);
     } else stream = null;
+    if (learnedStyle) parts.push(learningReceipt(learnedStyle));
     if (storage && canShowStorage()) {
       const sig = storageKey(storage);
       if (storageNode?.sig !== sig) storageNode = { sig, node: storageCard(storage, "chat") };
@@ -4891,22 +4933,22 @@ self.phoneAssistant = function phoneAssistant(context) {
     return resolved.startsWith("tool.") ? t("assistant.thinking") : t("tool.working", { tool: resolved });
   }
 
+  function hideSkills() {
+    if (!skillBar || skillBar.hidden) return;
+    skillBar.hidden = true;
+    skillBar.dataset.sig = "";
+    skillBar.replaceChildren();
+  }
+
   function paintSkills() {
     if (!skillBar) return;
-    if (pickedSkill && text.startsWith(pickedSkill)) {
-      skillBar.hidden = true;
-      skillBar.dataset.sig = "";
-      skillBar.replaceChildren();
-      return;
-    }
+    if (pickedSkill && text.startsWith(pickedSkill)) return hideSkills();
     if (!text.startsWith("/")) {
       pickedSkill = "";
       skillDismissed = false;
     }
     if (skillDismissed || binding?.direct !== true || !Array.isArray(binding.skills) || !binding.skills.length || !text.startsWith("/")) {
-      skillBar.hidden = true;
-      skillBar.dataset.sig = "";
-      skillBar.replaceChildren();
+      hideSkills();
       return;
     }
     const q = text.slice(1).trim().toLowerCase();
@@ -4916,12 +4958,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       const trigger = String(skill?.trigger ?? "").toLowerCase();
       return slug && (!q || slug.includes(q) || name.includes(q) || trigger.includes(q));
     }).slice(0, 6);
-    if (!matches.length) {
-      skillBar.hidden = true;
-      skillBar.dataset.sig = "";
-      skillBar.replaceChildren();
-      return;
-    }
+    if (!matches.length) return hideSkills();
     const sig = matches.map((skill) => `${skill.slug}\0${skill.name ?? ""}`).join("\n");
     if (skillBar.dataset.sig !== sig) {
       skillBar.dataset.sig = sig;
@@ -4933,9 +4970,7 @@ self.phoneAssistant = function phoneAssistant(context) {
           skillDismissed = true;
           text = editor.value = pickedSkill;
           failure = "";
-          skillBar.hidden = true;
-          skillBar.dataset.sig = "";
-          skillBar.replaceChildren();
+          hideSkills();
           paintInput();
           editor.focus();
         });
@@ -4977,10 +5012,11 @@ self.phoneAssistant = function phoneAssistant(context) {
     paintSkills();
     // Any provider that names its models and efforts offers the same pill.
     const activity = activityLabel();
-    if (turnStatus.firstChild.textContent !== activity) {
+    if (turnStatus.dataset.phase !== activity) {
+      turnStatus.dataset.phase = activity;
       recordActivity(activity);
       turnStatus.firstChild.setAttribute("aria-label", `${activity} · ${t("assistant.activity")}`);
-      turnStatus.firstChild.textContent = activity;
+      turnStatus.firstChild.textContent = activity === t("assistant.preparing") ? t("assistant.activity") : activity;
       turnStatus.hidden = !activity;
     }
     optionsPill.hidden = !!activity || !offersOptions();
@@ -5005,7 +5041,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       teamButton.setAttribute("aria-pressed", String(!!choice));
       teamButton.setAttribute("aria-label", label);
       teamButton.title = label;
-      teamButton.lastElementChild.textContent = n ? String(n) : "";
+      teamButton.lastElementChild.textContent = choice?.adaptive ? t("team.auto") : n ? String(n) : "";
     }
     const problem = draftIssue(text.trim());
     const busy = pending || asking || binding?.inCall || checking === "call";
@@ -5079,7 +5115,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       note.hidden = false;
     } else say(failure || (!binding.direct && pcUnavailable() ? "list.offline"
       : liveVoice ? "assistant.liveReady" : listening ? "assistant.listening" : pending && !waiting ? "instruct.sending"
-      : checking === "call" ? "call.starting" : styleUpdated && !text.trim() && !waiting ? "memory.learned" : ""));
+      : checking === "call" ? "call.starting" : learnedStyle === "" && !text.trim() && !waiting ? "memory.learned" : ""));
     const switchBtn = ideHint?.querySelector("[data-switch-phone]");
     if (switchBtn) switchBtn.disabled = pending || !!binding?.inCall;
   }
@@ -5123,7 +5159,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     const start = generation;
     pending = true;
     clearTimeout(timer);
-    styleUpdated = false;
+    learnedStyle = null;
     failure = "";
     clearStorage(true);
     paintInput();
@@ -5197,8 +5233,9 @@ self.phoneAssistant = function phoneAssistant(context) {
     if (status === 200 && value?.page) {
       if (!optionsDialog?.isConnected) adopt(value);
       const page = value.page;
-      styleUpdated = binding.direct && page.styleUpdated === true && page.status === "idle";
-      const team = binding.direct && Array.isArray(page.team?.jobs) ? page.team : null;
+      learnedStyle = binding.direct && page.styleUpdated === true && page.status === "idle"
+        ? (Array.isArray(page.styleChanges) ? page.styleChanges.join(" · ") : "") : null;
+      const team = binding.direct && Array.isArray(page.team?.jobs) && page.team.jobs.some(job => job.task) ? page.team : null;
       const signature = team ? JSON.stringify(team) : null;
       const teamChanged = signature !== (teamReport?.signature ?? null);
       if (!team) teamReport = null;
@@ -5249,7 +5286,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       // finished between polls. A resumed conversation starts a fresh list.
       const final = page.events.at(-1);
       if (page.status === "idle" && final?.role === "assistant" && activitySteps.length &&
-          (page.summarized || activitySteps.some(label => ![t("assistant.preparing"), t("assistant.writing"), t("team.done")].includes(label)))) {
+          (page.summarized || !team && activitySteps.some(label => ![t("assistant.preparing"), t("assistant.writing"), t("team.done")].includes(label)))) {
         final.activities = activitySteps.slice();
       }
       turns.push(...page.events);
@@ -5261,7 +5298,10 @@ self.phoneAssistant = function phoneAssistant(context) {
       else if (["failed", "ended"].includes(page.status)) {
         const reason = String(page.failure || "").split(":", 1)[0];
         const known = ["auth", "rate", "network", "disabled", "stream", "http"];
-        failure = reason === "team" ? "team.failed" : binding.direct
+        const stage = page.team?.failure;
+        failure = reason === "noLocation" ? "team.noLocation"
+          : reason === "team" ? (["plan", "reports", "summary"].includes(stage) ? `team.failed.${stage}` : "team.failed")
+          : binding.direct
           ? (known.includes(reason) ? `assistant.${reason}` : "assistant.phoneUnavailable")
           : "assistant.unavailable";
       }
@@ -5970,13 +6010,14 @@ self.phoneAssistant = function phoneAssistant(context) {
     }
   }
 
-  function open() {
+  function open(mount) {
     visible = true;
     root = node("section", "work-private");
+    // Measure the log with its final viewport before restoring the reader.
+    mount(root);
     render();
     void read();
     if (binding?.hasCall && !isPairedIde()) void callAction("callStatus");
-    return root;
   }
 
   function resume() {

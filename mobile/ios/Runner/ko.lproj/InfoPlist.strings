@@ -1,7 +1,7 @@
 "CFBundleDisplayName" = "ZeroIDE Mobile";
 "NSCameraUsageDescription" = "PC 연결 QR을 스캔하거나, 비서에게 보낼 사진을 촬영하고 확인합니다.";
 "NSPhotoLibraryUsageDescription" = "선택한 사진 한 장을 비서에게 보내기 전에 확인합니다.";
-"NSLocationWhenInUseUsageDescription" = "요청할 때만 대략적인 현재 위치를 초안에 넣습니다.";
+"NSLocationWhenInUseUsageDescription" = "요청하면 대략적인 위치를 초안에 넣거나 근처 검색에 쓸 동네 이름을 확인합니다. 팀에 공유하기 전에 물어봅니다.";
 "NSLocalNetworkUsageDescription" = "로컬 네트워크에서 사용자가 선택한 PC 또는 모델 서버에 연결합니다.";
 "NSMicrophoneUsageDescription" = "말로 한 요청을 확인한 뒤 선택한 AI에게 보냅니다.";
 "NSSpeechRecognitionUsageDescription" = "음성으로 한 요청을 수정 가능한 글로 바꿉니다.";

@@ -1,7 +1,7 @@
 "CFBundleDisplayName" = "ZeroIDE Mobile";
 "NSCameraUsageDescription" = "扫描配对二维码，或拍摄照片并在发给助手前进行确认。";
 "NSPhotoLibraryUsageDescription" = "选择一张照片，在发给助手前预览。";
-"NSLocationWhenInUseUsageDescription" = "仅在你请求时将大致位置添加到草稿中。";
+"NSLocationWhenInUseUsageDescription" = "仅在你要求时使用大致位置填写草稿或查找附近的地点。向团队分享地区名称前会征得你的同意。";
 "NSLocalNetworkUsageDescription" = "连接你在本地网络中选择的电脑或模型服务器。";
 "NSMicrophoneUsageDescription" = "听写请求并在发送给所选 AI 之前进行确认。";
 "NSSpeechRecognitionUsageDescription" = "将语音转换为可编辑的请求。";

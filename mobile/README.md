@@ -13,7 +13,10 @@ grant access. A PC connection adds **Work**; it is not required for chat.
 Tap a tab or swipe across the middle of a top-level screen. Swipe left for
 the next tab and right for the previous one. The tabs stop at either end.
 When entering text, selecting a message or using a sheet, use its controls
-instead. Switching tabs keeps the draft and stops live voice capture.
+instead. Switching tabs keeps the draft and reading position and stops
+live voice capture. Swipe back before letting go to stay where you are.
+Tap outside an unedited sheet to close it. Reduce Motion keeps the gestures
+and skips the sliding animation.
 
 ## Pair and review work
 
@@ -28,7 +31,10 @@ instead. Switching tabs keeps the draft and stops live voice capture.
    tools and changes. The agent name opens the full title and related tasks.
    A session without a readable structured log still shows its status.
    A running agent that supports steering can receive follow-ups immediately.
-   Other sessions keep a draft until you send it. Selecting a different
+   When a busy conversation cannot accept a follow-up, tap **Send when done**
+   to send it once after the task finishes. Keep the conversation open.
+   Editing, leaving, a new approval or a changed grant cancels the queue.
+   A draft alone never schedules delivery. Selecting a different
    device is explicit. Stopping Computer Use leaves the agents running.
 
 Use the computer name at the top to switch PCs or scan another QR code.
@@ -170,6 +176,20 @@ it leaves messages and tool results unencrypted in transit. Use HTTPS for
 private data. Whether a model can use tools or images depends on the model
 and server.
 
+### Learning from corrections
+
+When phone access and **Learn from chats** are on, ask for a lasting
+preference, such as shorter replies. The assistant shows the settings it
+changed. Tap **Undo** before your next request to revert that change.
+Other preferences and personal notes stay in place. The phone uses the
+commands you typed in the current conversation to sort the suggestions
+shown when you type \`/\`. It keeps no separate usage log.
+
+To change how a saved skill works, describe the correction. When the
+assistant proposes replacing that skill, review the new steps and approve
+or cancel. After a change the assistant can use the new instructions in
+the same chat. The review itself needs no separate background model call.
+
 ### Voice and phone actions
 
 The microphone dictates editable words. Review them and press **Send**.
@@ -185,6 +205,22 @@ draft or request an action through the phone’s tool catalog. The confirmation
 card identifies the action and target. **Open draft** leaves final delivery
 to the system app. Cancel discards the request. A photo or a location
 you attach manually stays in the draft until sent.
+
+New teams start in **Auto**. The lead can answer from the conversation
+or ask only the selected teammates needed for a question. The saved roster
+stays the same. Choose **Everyone** to give each member a task, or **Discuss**
+to add one peer review per responding teammate when at least two respond.
+Existing teams keep their previous settings. Tap the team icon to turn it
+off or back on, or the arrow to edit it. A finished exchange folds under
+its heading unless you are reading it. Open the heading to check assignments,
+responses and sources. A partial result stays open.
+
+In a team, only the lead can request enabled phone tools. Personal actions
+use the usual confirmation cards and stay with the lead. For nearby
+research, the phone uses the system location and geocoding services to
+show an area name first. Approving shares that name with the selected team
+and, if enabled, the search service. No coordinates or street address are
+attached by this flow. Cancel to stop the request without sharing the area.
 
 **Phone access** is off until you allow the assistant to use tools on this
 phone. Expand the list to review the supported actions. Neither signing in

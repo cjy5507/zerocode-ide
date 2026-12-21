@@ -126,6 +126,8 @@ self.phoneWork = function phoneWork(context) {
    * as vercel/streamdown's remend does, so half a fence or a lone backtick
    * never shows as raw marks. A block drawn before stays the same node. */
   const FENCE = /^ {0,3}(`{3,}|~{3,})\s*([^\s`]*)/;
+  // A masked PC attachment has no safe destination to open on the phone.
+  const LOCAL_ATTACHMENT = /^!?\[([^\[\]\n]{1,160}?)(?:\]\(?\s*|\s+)\[redacted\]\)?$/i;
   const BULLET = /^\s*[-*+•]\s+/;
   const NUMBER = /^\s*\d+[.)]\s+/;
   const QUOTE = /^ {0,3}> ?/;
@@ -187,7 +189,18 @@ self.phoneWork = function phoneWork(context) {
       if (fence) {
         let end = i + 1;
         while (end < lines.length && !closes(lines[end], fence[1])) end++;
-        out.push({ kind: "code", lang: fence[2], closed: end < lines.length, text: lines.slice(i + 1, end).join("\n"), src: lines.slice(i, end + 1).join("\n"), at: starts[i] });
+        const block = { kind: "code", lang: fence[2], closed: end < lines.length, text: lines.slice(i + 1, end).join("\n"),
+          src: lines.slice(i, end + 1).join("\n"), at: starts[i] };
+        if (block.closed && /^(?:text|plaintext|ascii)?$/i.test(block.lang)) {
+          block.bars = self.AnswerCharts.parseTextBars(block.text);
+          if (block.bars && out.at(-1)?.image) {
+            const caption = out.pop();
+            block.bars.title = caption.text;
+            block.src = caption.src + "\n" + block.src;
+            block.at = caption.at;
+          }
+        }
+        out.push(block);
         i = end + 1;
         continue;
       }
@@ -202,6 +215,11 @@ self.phoneWork = function phoneWork(context) {
         i = table.end;
         continue;
       }
+      const local = LOCAL_ATTACHMENT.exec(line.trim());
+      if (local) {
+        out.push({ kind: "local", image: line.trimStart().startsWith("!"), text: local[1], src: line, at: starts[i++] });
+        continue;
+      }
       const heading = HEADING.exec(line);
       if (RULE.test(line) || heading) {
         out.push(heading ? { kind: "h", text: heading[1], src: line, at: starts[i] } : { kind: "hr", src: line, at: starts[i] });
@@ -214,7 +232,7 @@ self.phoneWork = function phoneWork(context) {
       let end = i + 1;
       for (; end < lines.length; end++) {
         const next = lines[end];
-        if (!next.trim() || FENCE.test(next) || HEADING.test(next) || RULE.test(next)) break;
+        if (!next.trim() || FENCE.test(next) || HEADING.test(next) || RULE.test(next) || LOCAL_ATTACHMENT.test(next.trim())) break;
         if (tableAt(lines, end, open)) break;
         const nextKind = kindOf(next);
         if (nextKind !== kind && !(nextKind === "p" && (kind === "ul" || kind === "ol"))) break;
@@ -642,6 +660,7 @@ self.phoneWork = function phoneWork(context) {
     if (block.kind === "hr") return node("hr", "work-md-rule");
     if (block.kind === "h") return node("h3", "work-md-h", ...inline(block.text, open));
     if (block.kind === "quote") return node("blockquote", "work-md-quote", node("p", "", ...inline(block.text, open)));
+    if (block.kind === "local") return node("p", "work-sub", block.text, " · ", t("figure.pcOnly"));
     if (block.kind === "p") return node("p", "", ...inline(block.text, open));
     const list = node(block.kind, "work-md-list", ...block.items.map((item, i) =>
       node("li", "", ...inline(item, open && i === block.items.length - 1))));
@@ -778,6 +797,13 @@ self.phoneWork = function phoneWork(context) {
     return {
       down,
       pinned: () => atBottom(log),
+      position: () => atBottom(log) ? null : { top: log.scrollTop, unread },
+      restore(saved) {
+        log.scrollTop = saved.top;
+        held = atBottom(log);
+        unread = held ? 0 : saved.unread;
+        paint(held);
+      },
       settle(pinned, arrived = 0) {
         if (pinned) {
           log.scrollTop = log.scrollHeight;
@@ -919,10 +945,26 @@ self.phoneWork = function phoneWork(context) {
    * and closes; a reduced-motion setting keeps the gesture, without the slide. */
   function draggable(dialog) {
     let from = null;
+    let edited = false;
+    let outsidePress = false;
+    const outside = event => {
+      if (event.target !== dialog) return false;
+      const rect = dialog.getBoundingClientRect();
+      return event.clientY < rect.top || event.clientY > rect.bottom ||
+        event.clientX < rect.left || event.clientX > rect.right;
+    };
+    // Only a complete tap on the backdrop dismisses an unedited picker.
+    // A drag out of a field, or the release of the opening tap, cannot.
+    dialog.addEventListener("input", () => { edited = true; }, { once: true });
+    dialog.addEventListener("click", event => {
+      if (outsidePress && !edited && outside(event)) leave(dialog);
+      outsidePress = false;
+    });
     const typing = (target) => target.closest?.("input, textarea, select, [contenteditable]");
     const move = (y) => { dialog.style.transform = y > 0 ? `translate3d(0, ${y}px, 0)` : ""; };
     dialog.addEventListener("pointerdown", (event) => {
-      if (event.button !== 0 || dialog.scrollTop > 0 || typing(event.target)) return;
+      outsidePress = event.button === 0 && event.isPrimary && outside(event);
+      if (outsidePress || event.button !== 0 || dialog.scrollTop > 0 || typing(event.target)) return;
       from = { x: event.clientX, y: event.clientY, at: event.timeStamp, id: event.pointerId, dragging: false };
     });
     dialog.addEventListener("pointermove", (event) => {
@@ -942,6 +984,7 @@ self.phoneWork = function phoneWork(context) {
       move(dy);
     });
     const end = (event) => {
+      if (event.type === "pointercancel") outsidePress = false;
       if (!from || event.pointerId !== from.id) return;
       const { dragging, y, at } = from;
       from = null;
@@ -1107,10 +1150,26 @@ self.phoneWork = function phoneWork(context) {
     for (const [id, text, glyph] of items) {
       const tab = button("", node("span", "", id === "assistant" ? assistant.displayName() : t(text)), once(() => { if (mode !== id) go(id); }), glyph);
       tab.dataset.tab = id;
-      if (mode === id) tab.setAttribute("aria-current", "page");
       tabs.append(tab);
     }
+    tabs.style.setProperty("--tabs", items.length);
     return tabs;
+  }
+
+  // Keep the tab bar mounted. A swipe never creates or starts a second
+  // assistant just to draw a preview.
+  function mount(screen) {
+    if (board.standalone && !device) return root.replaceChildren(screen);
+    const existing = root.querySelector(":scope > .work-nav");
+    const bar = existing ?? nav();
+    if (existing) root.querySelector(":scope > section").replaceWith(screen);
+    else root.replaceChildren(screen, bar);
+    for (const [i, tab] of [...bar.children].entries()) {
+      if (tab.dataset.tab === mode) {
+        bar.style.setProperty("--active", i);
+        tab.setAttribute("aria-current", "page");
+      } else tab.removeAttribute("aria-current");
+    }
   }
 
   function callShortcut() {
@@ -1141,7 +1200,7 @@ self.phoneWork = function phoneWork(context) {
     if (next === "detail") {
       showDetail(pane, anchor);
     } else if (next === "assistant") {
-      root.replaceChildren(assistant.open(board), ...(!board.standalone || device ? [nav()] : []));
+      assistant.open(mount);
     } else if (next === "settings") {
       showSettings();
     } else {
@@ -1223,6 +1282,11 @@ self.phoneWork = function phoneWork(context) {
   }
 
   function cancelSwipe(dropGhost = false) {
+    if (swipe?.axis) {
+      swipe.screen.style.removeProperty("transform");
+      swipe.bar.style.removeProperty("--drag");
+      root.classList.remove("work-panning");
+    }
     swipe = null;
     if (dropGhost) clearGhost();
   }
@@ -1274,13 +1338,10 @@ self.phoneWork = function phoneWork(context) {
     activeInput(document.activeElement) || hasSelection();
 
   addEventListener("touchstart", (event) => {
-    clearGhost();
-    if (event.touches.length !== 1 || event.changedTouches.length !== 1) {
-      swipe = null;
-      return;
-    }
-    swipe = null;
-    if (!renderedTabs().length || swipeBlockedByState()) return;
+    cancelSwipe(true);
+    if (event.touches.length !== 1 || event.changedTouches.length !== 1) return;
+    const tabs = renderedTabs();
+    if (!tabs.length || swipeBlockedByState()) return;
     if ((self.visualViewport?.scale ?? 1) > 1.05) return;
     const target = event.target instanceof Element ? event.target : event.target?.parentElement;
     if (!target || !root.contains(target) || target.isContentEditable ||
@@ -1294,6 +1355,10 @@ self.phoneWork = function phoneWork(context) {
       startY: touch.clientY,
       startAt: performance.now(),
       startMode: mode,
+      tabs,
+      screen: root.querySelector(":scope > section"),
+      bar: root.querySelector(":scope > .work-nav"),
+      width: vw,
       axis: null,
       scrollers: scrollAncestors(target),
     };
@@ -1303,12 +1368,12 @@ self.phoneWork = function phoneWork(context) {
     if (!swipe) return;
     if (event.touches.length !== 1 || mode !== swipe.startMode || swipeBlockedByState() ||
         scrolledVertically(swipe.scrollers)) {
-      swipe = null;
+      cancelSwipe();
       return;
     }
     const touch = [...event.touches].find((one) => one.identifier === swipe.id);
     if (!touch) {
-      swipe = null;
+      cancelSwipe();
       return;
     }
     const dx = touch.clientX - swipe.startX;
@@ -1317,29 +1382,32 @@ self.phoneWork = function phoneWork(context) {
     const absY = Math.abs(dy);
     const elapsed = performance.now() - swipe.startAt;
     if (elapsed > SWIPE.maxDurationMs || absY > SWIPE.maxVerticalPx) {
-      swipe = null;
+      cancelSwipe();
       return;
     }
     if (!swipe.axis) {
       if (elapsed >= SWIPE.longPressMs) {
-        swipe = null;
+        cancelSwipe();
         return;
       }
       if (Math.max(absX, absY) < SWIPE.slopPx) return;
-      if (absX >= absY * SWIPE.lockRatio) {
-        swipe.axis = "x";
-      } else {
-        swipe = null;
-      }
+      if (absX < absY * SWIPE.lockRatio) return cancelSwipe();
+      swipe.axis = "x";
     } else if (absY > SWIPE.slopPx && absX < absY * SWIPE.lockRatio) {
-      swipe = null;
+      return cancelSwipe();
     }
+    if (still.matches || !swipe.screen) return;
+    const adjacent = swipe.tabs[swipe.tabs.indexOf(mode) - Math.sign(dx)];
+    const distance = adjacent ? Math.max(-1, Math.min(1, dx / swipe.width)) : 0;
+    root.classList.add("work-panning");
+    swipe.screen.style.transform = `translate3d(${distance * SWIPE.maxMinPx}px,0,0)`;
+    swipe.bar.style.setProperty("--drag", -distance);
   }, { passive: true });
 
   addEventListener("touchend", (event) => {
     if (!swipe) return;
     const currentSwipe = swipe;
-    swipe = null;
+    cancelSwipe();
     if (event.touches.length !== 0 || mode !== currentSwipe.startMode || swipeBlockedByState() ||
         scrolledVertically(currentSwipe.scrollers)) return;
     const touch = [...event.changedTouches].find((one) => one.identifier === currentSwipe.id);
@@ -1365,9 +1433,9 @@ self.phoneWork = function phoneWork(context) {
     }
   }, { passive: true });
 
-  addEventListener("touchcancel", () => { swipe = null; }, { passive: true });
-  addEventListener("contextmenu", () => { swipe = null; }, { passive: true });
-  document.addEventListener("selectionchange", () => { if (swipe && hasSelection()) swipe = null; });
+  addEventListener("touchcancel", () => { cancelSwipe(); }, { passive: true });
+  addEventListener("contextmenu", () => { cancelSwipe(); }, { passive: true });
+  document.addEventListener("selectionchange", () => { if (swipe && hasSelection()) cancelSwipe(); });
   for (const kind of ["pointerdown", "keydown"]) addEventListener(kind, clearGhost, true);
   addEventListener("click", (event) => {
     if (!ghost) return;
@@ -1435,6 +1503,16 @@ self.phoneWork = function phoneWork(context) {
         root.querySelector(".work-items")?.prepend(empty(t("work.changed")));
         return;
       }
+      // Only an explicit press can arm this conversation's next turn. An
+      // intervening question, changed grant, offline list or exit disarms it.
+      const queued = flow.queued;
+      if (queued && !canWait(pane, queued)) {
+        flow.queued = null;
+        if (sameDraft(pane, queued) && ["idle", "done"].includes(pane.group) && keyOf(pane)) {
+          void sendOrder(pane.id, queued.seat);
+          return;
+        }
+      }
       updateDetail(pane);
     }
   }
@@ -1466,7 +1544,7 @@ self.phoneWork = function phoneWork(context) {
     const pending = node("div", "work-pending");
     pending.setAttribute("aria-live", "polite");
     const content = node("section", "work-list", heading, search, filters, pending, list);
-    root.replaceChildren(content, nav());
+    mount(content);
     paintList();
     list.scrollTop = scrollTop;
   }
@@ -1645,7 +1723,7 @@ self.phoneWork = function phoneWork(context) {
     note.setAttribute("role", "status");
     note.hidden = true;
     const screen = node("section", "work-settings", header, body, note);
-    root.replaceChildren(screen, nav());
+    mount(screen);
     paintSettings();
     body.scrollTop = settingsScroll;
   }
@@ -2077,7 +2155,7 @@ self.phoneWork = function phoneWork(context) {
       const status = stateMark(pane);
       if (writing) status.textContent = t("assistant.writing");
       detail.meta.replaceChildren(agentMark(pane.agent), status, node("span", "", details(pane, sourceOf(pane), pane.name)));
-      if (detail.live.length && detail.group !== pane.group) drawLog();
+      if (detail.group && detail.group !== pane.group) drawLog();
       detail.group = pane.group;
       detail.links.replaceChildren(...links.map((p) =>
         button("work-link", t(p.id === pane.review?.parent ? "work.parent" : "work.child") + " · " + label(p),
@@ -2109,6 +2187,18 @@ self.phoneWork = function phoneWork(context) {
     return words === key ? t("work.draftHelp") : words;
   }
 
+  function sameDraft(pane, draft) {
+    return draft === orders.get(pane.id) && pane.instructSeat === draft.seat && pane.review?.seat &&
+      draft.target === "follow" && !draft.sending && !draft.retry && !draft.note &&
+      !issue(draft.text.trim()) && !pane.waiting && !pane.review.readOnly && !document.hidden && !isOffline();
+  }
+
+  function canWait(pane, draft) {
+    const blocked = pane.review?.instructBlocked;
+    return pane.group === "working" && !keyOf(pane) && (!blocked || blocked === "pane-busy") &&
+      sameDraft(pane, draft);
+  }
+
   function composer(pane, draft) {
     const destination = node("select", "work-target");
     destination.setAttribute("aria-label", t("instruct.target"));
@@ -2125,6 +2215,13 @@ self.phoneWork = function phoneWork(context) {
     let becameReady = false;
     const check = button("work-link", t("work.draftCheck"), recheck);
     check.hidden = true;
+    const later = button("work-suggestion", t("work.queue"), () => {
+      const active = current();
+      if (!active || !later.isConnected || !draft.text.trim() || !canWait(active, draft)) return;
+      flow.queued = flow.queued === draft ? null : draft;
+      paint(active);
+    });
+    const actions = node("div", "work-line", check, later);
     const editor = node("div", "work-editor", box, send);
     const suggestions = node("div", "work-suggestions");
     for (const key of ["work.test", "work.summarize"]) {
@@ -2135,7 +2232,7 @@ self.phoneWork = function phoneWork(context) {
       }));
     }
     flow.controls.replaceChildren(node("div", "work-compose",
-      node("div", "work-line work-target-row", destination, help), editor, note, check, suggestions));
+      node("div", "work-line work-target-row", destination, help), editor, note, actions, suggestions));
 
     function deliver() {
       if (draft.sending || send.disabled || isOffline()) return;
@@ -2160,6 +2257,7 @@ self.phoneWork = function phoneWork(context) {
     }
 
     function sync() {
+      flow.queued = null;
       draft.text = box.value;
       draft.target = destination.value;
       draft.note = "";
@@ -2200,13 +2298,19 @@ self.phoneWork = function phoneWork(context) {
       if (draft.sending || draft.note || error) becameReady = false;
       suggestions.hidden = !!draft.text || draft.target !== "follow" || !!draft.note;
       const state = active.review?.steer ? "work.steer" : "work.ready";
-      help.textContent = ready ? t(state) : t("work.draft");
+      const queued = flow.queued === draft;
+      later.hidden = !canWait(active, draft);
+      later.disabled = !draft.text.trim();
+      later.textContent = t(queued ? "work.unqueue" : "work.queue");
+      help.textContent = t(ready ? state : queued ? "work.queued" : !later.hidden ? "group.working" : "work.draft");
       send.disabled = draft.sending || !draft.target || !draft.text.trim() || !!error || !ready || isOffline();
       check.hidden = !pending || !canRefresh;
+      actions.hidden = check.hidden && later.hidden;
       check.disabled = checking || draft.sending || isOffline();
       check.setAttribute("aria-busy", String(checking));
       const message = error || (draft.note ? t(`instruct.${draft.note}`, { time: clock(draft.at) })
-        : pending ? draftHelp(active.review.instructBlocked)
+        : queued ? t("work.queueHint")
+        : pending ? draftHelp(active.review.instructBlocked || (active.group === "working" ? "pane-busy" : ""))
         : becameReady ? t("work.draftReady")
         : ready && draft.target && draft.target !== "follow" ? t("instruct.targetHelp") : "");
       if (note.textContent !== message) note.textContent = message;
@@ -2223,6 +2327,15 @@ self.phoneWork = function phoneWork(context) {
     const message = node("article", "work-message", node("p", "", text));
     message.setAttribute("aria-label", t("work.me"));
     return message;
+  }
+
+  // A single, persistent bubble for both chats. Screen readers hear the
+  // phase once, never the individual beats or each history refresh.
+  function waitingBubble() {
+    const bubble = node("span", "work-progress", node("i"), node("i"), node("i"));
+    bubble.setAttribute("role", "status");
+    bubble.setAttribute("aria-label", t("assistant.preparing"));
+    return bubble;
   }
 
   function replyHead(name) {
@@ -2372,15 +2485,19 @@ self.phoneWork = function phoneWork(context) {
       items.push(group);
       i = end;
     }
-    if (!flow.rows.length && !flow.live.length && !flow.waiting && !flow.failed && tab === "all") {
+    const pane = current();
+    const preparing = tab === "all" && !flow.waiting && !flow.failed && !flow.more && !isOffline() &&
+      pane?.group === "working" && !pane.waiting && !hasReply(flow.live) && flow.rows.at(-1)?.role !== "assistant";
+    if (!preparing && !flow.rows.length && !flow.live.length && !flow.waiting && !flow.failed && tab === "all") {
       const last = current()?.review?.latest;
       if (last) extra("preview", last, () => node("p", "work-preview", last));
       const words = canRead() ? t("work.noLog") : accessHint("work.statusOnly");
       extra("empty", words, () => empty(words));
-    } else if (flow.waiting || flow.failed || !items.length) {
+    } else if (flow.waiting || flow.failed || (!preparing && !items.length)) {
       const words = t(flow.waiting ? "work.loading" : flow.failed ? "work.readError" : "work.empty");
       extra("empty", words, () => empty(words));
     }
+    if (preparing) extra("preparing", "", waitingBubble);
     if (flow.more) extra("later", "", () => button("work-link", t("work.later"), () => readLog()));
     flow.nodes = next;
     place(log, items);
@@ -2461,11 +2578,16 @@ self.phoneWork = function phoneWork(context) {
       if (label && label.textContent !== name) label.textContent = name;
     },
     ...context, node, icon, agentMark, button, entry, issue, sheet, dismiss, empty, permissions, accessHint, pace: PACE,
-    place, prose, smooth, userMessage, replyHead, follower, haptic, once, openLink, publicAddress,
+    place, prose, smooth, userMessage, replyHead, waitingBubble, follower, haptic, once, openLink, publicAddress,
     seeWork: () => go("list"),
   });
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) {
+      cancelSwipe(true);
+      if (flow?.queued) {
+        flow.queued = null;
+        flow.composer?.(current());
+      }
       clearTimer();
       assistant.pause();
     } else {

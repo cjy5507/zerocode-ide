@@ -1341,7 +1341,7 @@ class DirectAssistantService extends ChangeNotifier {
   bool _voiceTurn = false;
   AssistantMemoryStore? get memory => _memory;
   bool get localResults => _localResults;
-  bool _styleUpdated = false;
+  StyleChange? _styleChange;
   WebEvidence _evidence = WebEvidence();
   bool _checkingWeb = false;
   String _skillIndex = '';
@@ -1655,7 +1655,7 @@ class DirectAssistantService extends ChangeNotifier {
 
   int _bumpAuthEpoch(DirectProvider provider) {
     final team = _team;
-    if (team != null && _status == 'working' && (team.lead == provider || team.members.contains(provider))) {
+    if (team != null && (_status == 'working' || _status == 'asking') && (team.lead == provider || team.members.contains(provider))) {
       _cancel();
     }
     return _authEpoch[provider] = (_authEpoch[provider] ?? 0) + 1;
@@ -2002,6 +2002,23 @@ class DirectAssistantService extends ChangeNotifier {
     };
   }
 
+  // Rank only existing commands the person actually typed. This order
+  // belongs to the picker, never to a provider or a separate usage log.
+  List<AssistantSkill> _suggestions(ToolSession session) {
+    if (_cachedSkills.length < 2 || !session.learnStyle || session.automation != true) return _cachedSkills;
+    final uses = <String, int>{};
+    for (final turn in _history) {
+      if (turn.role != 'user' || !turn.text.startsWith('/')) continue;
+      final end = turn.text.indexOf(RegExp(r'\s'));
+      final slug = AssistantSkill.normalizeSlug(turn.text.substring(1, end < 0 ? null : end));
+      if (slug != null) uses[slug] = (uses[slug] ?? 0) + 1;
+    }
+    if (uses.isEmpty) return _cachedSkills;
+    final sorted = _cachedSkills.toList();
+    mergeSort(sorted, compare: (a, b) => (uses[b.slug] ?? 0).compareTo(uses[a.slug] ?? 0));
+    return sorted;
+  }
+
   /// The page's access sheet: the tools in their sections, and how many
   /// notes the phone keeps.
   Map<String, Object?> _access() {
@@ -2017,7 +2034,7 @@ class DirectAssistantService extends ChangeNotifier {
       'tools': permissionGroups(session),
       if (_memory != null) 'memories': _memory.count,
       'skills': [
-        for (final s in _cachedSkills) {'slug': s.slug, 'name': s.name, 'trigger': s.trigger},
+        for (final s in _suggestions(session)) {'slug': s.slug, 'name': s.name, 'trigger': s.trigger},
       ],
       'miniAppCount': _cachedMiniApps.length,
       'miniApps': [
@@ -2037,7 +2054,7 @@ class DirectAssistantService extends ChangeNotifier {
   Future<void> _refreshSkillCache() async {
     try {
       _cachedSkills = await _skills.load();
-      _skillIndex = await _skills.frozenIndex();
+      _skillIndex = AssistantSkillStore.indexFor(_cachedSkills);
     } catch (_) {
       _cachedSkills = const [];
       _skillIndex = '';
@@ -2319,6 +2336,16 @@ class DirectAssistantService extends ChangeNotifier {
     if (body == null || action is! String) return _invalid;
     if (body['key'] != _key) return _refuse('assistant-changed');
     switch (action) {
+      case 'undoStyle':
+        final change = _styleChange;
+        final memory = _memory;
+        if (change == null || memory == null || _status != 'idle' || !pageOpen()) return _refuse('action-changed');
+        final key = _key;
+        final changed = await memory.undoStyles(change, () => _key == key && _styleChange == change && pageOpen());
+        if (_key != key || _styleChange != change) return _refuse('action-changed');
+        _styleChange = null;
+        _bump();
+        return changed ? _ok(null) : _refuse('action-changed');
       case 'read':
         return _read(body);
       case 'select':
@@ -2439,6 +2466,7 @@ class DirectAssistantService extends ChangeNotifier {
     final on = body['on'];
     if (_agent == null || on is! bool) return _invalid;
     _book.automation = on;
+    if (!on) _styleChange = null;
     _book.tools.clear();
     _invalidateAppAccess();
     if (!on) {
@@ -2505,7 +2533,7 @@ class DirectAssistantService extends ChangeNotifier {
     _thread = thread;
     final saved = _book.teams[agent];
     if (saved != null) {
-      final selected = _selectTeam(saved['ids'], saved['search'], saved['discuss']);
+      final selected = _selectTeam(saved['ids'], saved);
       if (selected == null || selected.lead.id != saved['lead']) {
         _book.teams.remove(agent);
       } else {
@@ -2513,7 +2541,7 @@ class DirectAssistantService extends ChangeNotifier {
       }
     }
     _team = null;
-    _styleUpdated = false;
+    _styleChange = null;
     _evidence = WebEvidence();
     _history.clear();
     final sameOwner = thread.owner != null && thread.owner == _threadOwner(thread);
@@ -2584,7 +2612,6 @@ class DirectAssistantService extends ChangeNotifier {
                   'it returned; the person confirms on screen.',
       if (offered.containsAll(const {'skill_install', 'skill_save', 'miniapp_save'})) _skillsAndMiniAppsSystemHint,
       if (session.phoneCuAvailable) _phoneCuSystemHint,
-      if (!local && _skillIndex.isNotEmpty) 'Saved reusable skills (call skill_read before running):\n$_skillIndex',
       if (!local && _miniAppSummary.isNotEmpty)
         'Saved mini-apps in the coding workspace (frozen at session start): $_miniAppSummary',
       'Local time when this conversation began: ${now.toIso8601String()} '
@@ -2669,6 +2696,12 @@ class DirectAssistantService extends ChangeNotifier {
       if (!base.contains(followUpRule)) followUpRule,
       if (!base.contains(answerFigures)) answerFigures,
       if (profile.isNotEmpty) profile,
+      if (!_localResults && _skillIndex.isNotEmpty && offered.any((s) => s.wire == 'skill_read'))
+        'Saved reusable skills (call skill_read before running):\n$_skillIndex',
+      if (!_localResults && _memory?.preferences.learn == true && _skillIndex.isNotEmpty &&
+          offered.any((s) => s.wire == 'skill_save'))
+        'When the user explicitly corrects a recurring workflow, read the matching skill and propose '
+        'the corrected checklist through skill_save for review. Keep one-off requests and personal data out.',
     ].join(' ');
     if (offered.isEmpty) {
       final staleToolHint =
@@ -3396,7 +3429,7 @@ class DirectAssistantService extends ChangeNotifier {
       request.cancel();
     }
     _requests.clear();
-    if (_status == 'working') _team?.cancel();
+    if (_status == 'working' || _status == 'asking') _team?.cancel();
   }
 
   void _bump() {
@@ -3412,23 +3445,27 @@ class DirectAssistantService extends ChangeNotifier {
 
   static bool _isJpeg(String photo) => isValidJpegBase64(photo);
 
-  ResearchTeam? _selectTeam(Object? ids, Object? search, Object? discuss) {
+  ResearchTeam? _selectTeam(Object? ids, Map<String, dynamic> options) {
     final lead = _agent;
-    if (lead == null || (search != null && search is! bool) || (discuss != null && discuss is! bool)) return null;
+    if (lead == null) return null;
+    for (final key in const ['search', 'discuss', 'adaptive']) {
+      if (options[key] != null && options[key] is! bool) return null;
+    }
     return ResearchTeam.select(
       lead: lead,
       connected: _credentials,
       members: ids,
       turn: _log.length,
-      search: search == true,
-      discuss: discuss == true,
+      search: options['search'] == true,
+      discuss: options['discuss'] == true,
+      adaptive: options['adaptive'] == true,
     );
   }
 
   Future<Reply> _setTeam(Map<String, dynamic> body) async {
     if (_agent == null || !body.containsKey('team')) return _invalid;
     if (_status == 'working' || _pending != null) return _refuse('assistant-busy');
-    final selected = _selectTeam(body['team'], body['search'], body['discuss']);
+    final selected = _selectTeam(body['team'], body);
     if (body['team'] != null && selected == null) return _refuse('team-changed');
     if (selected?.search == true && !_canResearchWeb) return _refuse('phone-access-off');
     final lead = agent!;
@@ -3460,10 +3497,10 @@ class DirectAssistantService extends ChangeNotifier {
     final photo = body['photo'];
     if (photo != null && (photo is! String || !_isJpeg(photo))) return _refuse('photo-invalid');
     ResearchTeam? team;
-    if (body.containsKey('team') || body.containsKey('search') || body.containsKey('discuss')) {
+    if (const ['team', 'search', 'discuss', 'adaptive'].any(body.containsKey)) {
       if (photo != null || _pending != null || _status == 'asking') return _invalid;
       if (body['search'] == true && !_canResearchWeb) return _refuse('phone-access-off');
-      team = _selectTeam(body['team'], body['search'], body['discuss']);
+      team = _selectTeam(body['team'], body);
       if (team == null) return _refuse('team-changed');
     }
     _team = team;
@@ -3491,7 +3528,7 @@ class DirectAssistantService extends ChangeNotifier {
     _status = 'working';
     _steps = 0;
     _voiceTurn = voiceTurn;
-    _styleUpdated = false;
+    _styleChange = null;
     _evidence = WebEvidence();
     _bump();
     _persist();
@@ -3503,12 +3540,12 @@ class DirectAssistantService extends ChangeNotifier {
   /// Every call of the model's last reply gets an answer, the one waiting
   /// or running included, so the next request is complete.
   void _closeTools(String why) {
+    _pending = null;
     if (_queue.isEmpty && _results.isEmpty) return;
     _results.addAll([for (final call in _queue) ToolResult(call, why, error: true)]);
     _history.add(ChatTurn.tools(_results));
     _queue = [];
     _results = [];
-    _pending = null;
   }
 
   Future<Reply> _read(Map<String, dynamic> body) async {
@@ -3522,13 +3559,20 @@ class DirectAssistantService extends ChangeNotifier {
     final storage = _storage;
     final from = after < 0 || after > _log.length ? 0 : after;
     final pending = _pending;
+    final change = _styleChange;
+    final sharingArea = _team != null && pending?.spec.deviceAction == DeviceAction.location;
     return _ok({
       'status': _status,
       if (_status == 'failed') 'failure': ?_failure,
       'events': _log.sublist(from),
       if (_compacting) 'compacting': true,
       if (_summarized) 'summarized': true,
-      if (_styleUpdated) 'styleUpdated': true,
+      if (change != null && _status == 'idle') ...{
+        'styleUpdated': true,
+        'styleChanges': [
+          for (final value in change.values) Words.forLocale(PlatformDispatcher.instance.locale)('personal.${value.after.name}'),
+        ],
+      },
       if (_team != null) 'team': _team!.view,
       'live': _live,
       'next': _log.length,
@@ -3540,8 +3584,8 @@ class DirectAssistantService extends ChangeNotifier {
           'actionId': pending.actionId,
           'tool': pending.spec.wire,
           'label': pending.spec.labelKey,
-          'ask': pending.spec.wire == 'clarify' ? 'tool.clarifyTitle' : pending.spec.askKey,
-          'runLabel': ?pending.spec.runLabel,
+          'ask': sharingArea ? 'team.shareArea' : pending.spec.wire == 'clarify' ? 'tool.clarifyTitle' : pending.spec.askKey,
+          'runLabel': ?(sharingArea ? 'team.useArea' : pending.spec.runLabel),
           'icon': pending.spec.wire == 'clarify' ? 'ok' : pending.spec.askIcon,
           'tier': pending.spec.tier,
           'target': pending.card.target,
@@ -3574,9 +3618,22 @@ class DirectAssistantService extends ChangeNotifier {
 
   Future<Reply> _decide(Map<String, dynamic> body, {required bool confirm}) async {
     final pending = _pending;
-    if (pending == null || body['actionId'] != pending.actionId || _queue.firstOrNull != pending.call) {
-      return _refuse('action-changed');
+    if (pending == null || body['actionId'] != pending.actionId) return _refuse('action-changed');
+    final team = _team;
+    if (team != null && pending.spec.deviceAction == DeviceAction.location) {
+      if (!confirm) return _cancel();
+      if (device == null || !pageOpen() || !tools.offered().contains(pending.spec) ||
+          (team.search && !_canResearchWeb)) {
+        _cancel();
+        return _refuse('action-changed');
+      }
+      _pending = null;
+      _status = 'working';
+      _bump();
+      unawaited(_research(++_run, team, _log[team.turn]['text'] as String, area: pending.card.target));
+      return _ok(null);
     }
+    if (_queue.firstOrNull != pending.call) return _refuse('action-changed');
     if (confirm && pending.spec.wire == 'clarify') {
       final choice = body['choice'];
       final options = pending.card.data as List<String>? ?? const [];
@@ -3792,6 +3849,7 @@ class DirectAssistantService extends ChangeNotifier {
     void Function(String)? onText,
     bool refreshed = false,
     bool retriedContext = false,
+    List<ToolSpec> planningTools = const [],
   }) async {
     final epoch = _authEpoch[provider] ?? 0;
     if (run != _run) throw const LlmError(0, 'cancelled');
@@ -3801,7 +3859,7 @@ class DirectAssistantService extends ChangeNotifier {
     }
     final abort = StreamAbort();
     _requests.add(abort);
-    final offered = input == null ? tools.offered() : const <ToolSpec>[];
+    final offered = input == null ? tools.offered() : planningTools;
     var started = false;
     try {
       return await _client.complete(
@@ -3841,6 +3899,7 @@ class DirectAssistantService extends ChangeNotifier {
           onText: onText,
           refreshed: true,
           retriedContext: retriedContext,
+          planningTools: planningTools,
         );
       }
       rethrow;
@@ -3856,11 +3915,13 @@ class DirectAssistantService extends ChangeNotifier {
 
   bool get _canResearchWeb => device != null && pageOpen() && tools.offered().any((spec) => spec.wire == 'web_search');
 
-  Future<void> _research(int run, ResearchTeam team, String words) async {
-    bool current() => run == _run && identical(_team, team);
+  Future<void> _research(int run, ResearchTeam team, String words, {String? area}) async {
+    bool ownsTurn() => run == _run && identical(_team, team);
+    bool current() => ownsTurn() && _status == 'working';
     try {
       final result = await team.run(
         question: words,
+        area: area,
         conversation: _dialogue(_history.length - 1),
         followUp: _teamFollowUp(team.lead.id),
         now: _clock(),
@@ -3874,15 +3935,40 @@ class DirectAssistantService extends ChangeNotifier {
         },
         onSummary: _appendLive,
         ask: (provider, system, input, {onText}) async {
-          final reply = await _ask(run, provider, system: system, input: input, onText: onText);
-          if (reply.calls.isNotEmpty || !reply.runTools) throw const LlmError(0, 'incomplete');
-          return reply.text;
+          // Only the lead, before reading any worker or web output, can
+          // choose a phone action. Never give a worker the phone catalog.
+          final planning = team.phase == 'planning' && provider == team.lead && area == null;
+          // The team search switch governs web retrieval through lookup.
+          final offered = planning && device != null && pageOpen()
+              ? tools.offered().where((s) => s.wire != 'web_search' && s.wire != 'web_fetch').toList()
+              : const <ToolSpec>[];
+          final reply = await _ask(run, provider, system: system, input: input, onText: onText, planningTools: offered);
+          if (!current()) return '';
+          if (!reply.runTools) throw const LlmError(0, 'incomplete');
+          if (reply.calls.isEmpty) return reply.text;
+          if (offered.isEmpty || reply.calls.any((call) => !offered.any((s) => s.wire == call.name))) {
+            throw const LlmError(0, 'incomplete');
+          }
+          final location = offered.where((s) => s.deviceAction == DeviceAction.location).firstOrNull;
+          if (location != null && reply.calls.any((c) => c.name == location.wire)) {
+            if (reply.calls.length != 1) throw const LlmError(0, 'incomplete');
+            await _askArea(run, reply.calls.single);
+          } else {
+            // A personal action uses the regular tool/approval loop. The
+            // team preset remains selected for the next question.
+            _team = null;
+            _log[team.turn].remove('teamLead');
+            _history.last = ChatTurn.user(words);
+            _steps = 1;
+            await _acceptReply(run, reply);
+          }
+          return '';
         },
       );
       if (!current() || result == null) return;
       _log.add({'role': 'assistant', 'text': result, 'at': _now});
       final index = _log.length - 1;
-      _thread.rememberTeam(index, team.handoff(result));
+      if (team.hasAssignments) _thread.rememberTeam(index, team.handoff(result));
       _history.add(ChatTurn.assistant(_thread.replyAt(index, sameOwner: true), const [], null));
       _status = 'idle';
     } catch (_) {
@@ -3890,13 +3976,37 @@ class DirectAssistantService extends ChangeNotifier {
       _status = 'failed';
       _failure = 'team';
     } finally {
-      if (current()) {
+      if (ownsTurn() && _status != 'asking') {
         _voiceTurn = false;
         _live = '';
         _bump();
         _persist();
       }
     }
+  }
+
+  Future<void> _askArea(int run, ToolCall call) async {
+    final (spec, args) = _check(call);
+    final rt = _Runtime(this, run);
+    _tool = spec.wire;
+    _bump();
+    final result = await rt.device(DeviceAction.location, const {'areaOnly': true});
+    if (run != _run) return;
+    _tool = null;
+    final area = switch (result.value) {
+      {'area': final String text} => text.trim(),
+      _ => '',
+    };
+    if (!rt.allowed || !tools.offered().contains(spec) || result.status != 200 ||
+        area.isEmpty || area.length > 120 || _control.hasMatch(area)) {
+      _team?.cancel();
+      _status = 'failed';
+      _failure = 'noLocation';
+    } else {
+      _pending = (actionId: _token(), call: call, spec: spec, args: args, card: ToolCard(area));
+      _status = 'asking';
+    }
+    _bump();
   }
 
   /// One model request, then the tools its reply asked for.
@@ -3938,6 +4048,10 @@ class DirectAssistantService extends ChangeNotifier {
       return;
     }
     if (run != _run) return;
+    await _acceptReply(run, reply);
+  }
+
+  Future<void> _acceptReply(int run, LlmReply reply) async {
     // An empty reply is no turn: the providers refuse one in the history.
     if (reply.text.trim().isNotEmpty || reply.calls.isNotEmpty) {
       _history.add(ChatTurn.assistant(reply.text, reply.calls, reply.raw));
@@ -4012,14 +4126,11 @@ class DirectAssistantService extends ChangeNotifier {
                 _sessionAllowedMcp.contains(spec.wire)) ||
             (_isPhoneCuActionTool(spec.wire) &&
                 (_phoneCuTurnLease || _sessionAllowedMcp.contains(spec.wire)));
-        if (spec.wire == 'clarify') {
+        if (!skipConfirmation && (spec.asks || spec.prepare != null)) {
           _tool = spec.wire;
           _bump();
           card = await spec.prepare?.call(args, _Runtime(this, run));
-        } else if (spec.asks && !skipConfirmation) {
-          _tool = spec.wire;
-          _bump();
-          card = await spec.prepare?.call(args, _Runtime(this, run)) ?? ToolCard(spec.wire);
+          if (spec.asks) card ??= ToolCard(spec.wire);
         }
       } catch (error) {
         refusal = _explain(error);
@@ -4084,7 +4195,6 @@ class DirectAssistantService extends ChangeNotifier {
           accessEpoch == _appAccessEpoch && pageOpen() && tools.isOn(spec)) {
         _evidence.add(output.text, read: spec.wire == 'web_fetch');
       }
-      if (spec.wire == 'remember_style') _styleUpdated = true;
       if (spec.wire == 'skill_save' || spec.wire == 'skill_install' || spec.wire == 'skill_delete') {
         await _refreshSkillCache();
         notifyListeners();
@@ -4194,7 +4304,10 @@ class _Runtime implements ToolRuntime {
     if (store == null || !allowed || _service._steps != 1 || _service._results.isNotEmpty) return false;
     final turn = _service._history.reversed.where((item) => item.role == 'user').firstOrNull;
     if (turn == null || evidence.trim().isEmpty || !turn.text.contains(evidence)) return false;
-    return store.learnStyles(choices, () => allowed);
+    final change = await store.learnStyles(choices, () => allowed);
+    if (!allowed || change == null) return false;
+    if (change.isNotEmpty) _service._styleChange = change;
+    return true;
   }
 
   @override

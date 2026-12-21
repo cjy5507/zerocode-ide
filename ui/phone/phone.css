@@ -587,6 +587,7 @@ body[data-view="assistant"] .phone-cu-state:not([hidden]) + .phone-cu-dismiss:no
   --sheet-handle-w: 32px;
   --sheet-handle-h: 5px;
   --dot-ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --tab-motion: 230ms var(--dot-ease);
   --dot-arrive: 180ms;
   --dot-breath: 1.8s;
   --dot-mark: 0.5em;
@@ -1000,6 +1001,8 @@ body.work-mode:is([data-view="assistant"], [data-view="settings"]) #phone-list-e
 .work-task :is(.work-entry, .work-choice, .work-primary) { scroll-margin-block: var(--space-3); }
 .work-task[aria-busy=true] { opacity: .65; pointer-events: none; }
 .work-nav {
+  isolation: isolate;
+  position: relative;
   flex: none;
   align-self: center;
   width: min(280px, calc(100% - 2 * var(--work-gap)));
@@ -1037,7 +1040,25 @@ body.work-mode:is([data-view="assistant"], [data-view="settings"]) #phone-list-e
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.work-nav button[aria-current] { color: var(--ink-chalk); background: var(--work-track); }
+.work-nav button[aria-current] { color: var(--ink-chalk); }
+.work-nav::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  pointer-events: none;
+  inset: var(--space-1) auto var(--space-1) var(--space-1);
+  width: calc((100% - var(--space-1)) / var(--tabs) - var(--space-1));
+  border-radius: inherit;
+  background: var(--work-track);
+  transform: translateX(calc((var(--active) + var(--drag, 0)) * (100% + var(--space-1))));
+}
+@media (prefers-reduced-motion: no-preference) {
+  #phone-groups:not(.work-panning) > section,
+  #phone-groups:not(.work-panning) > .work-nav::before { transition: transform var(--tab-motion); }
+  /* Keep the hit targets still on entry. The dock carries the direction. */
+  #phone-groups > section { animation: work-enter var(--dot-arrive) var(--dot-ease); }
+}
+@keyframes work-enter { from { opacity: .74; } }
 .work-settings-head { flex: none; min-height: var(--work-hit); }
 .work-settings-body {
   flex: 1;
@@ -1663,6 +1684,21 @@ body.work-mode:is([data-view="assistant"], [data-view="settings"]) #phone-list-e
 }
 .work-private[data-audio="listening"] .work-orb { color: var(--signal-you-ink); }
 .work-private[data-audio="speaking"] .work-orb { color: var(--signal-ready-ink); }
+/* The setting and its undo stay with the response that taught it. */
+.work-learned {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius);
+  background: var(--work-bubble);
+  color: var(--ink-chalk);
+  font: var(--type-copy-13);
+  --work-icon: 18px;
+}
+.work-learned > svg, .work-learned .work-link { color: var(--signal-you-ink); }
+.work-learned .work-link { flex: none; min-height: var(--work-hit); }
+.work-learned .work-sub { display: block; }
 .work-private .work-log { display: flex; flex-direction: column; }
 .work-private .work-log > * { flex: none; }
 /* Reserve the height of the native Read aloud action before the stream settles. */
@@ -1685,17 +1721,40 @@ body.work-mode:is([data-view="assistant"], [data-view="settings"]) #phone-list-e
 .work-ongoing ~ :is(.work-log-wrap, .work-attachment, .work-editor, .work-voice-barge, .work-voice-live-bar) { display: none; }
 .work-end { color: var(--signal-halt-ink); }
 .work-return { flex: none; font: var(--type-heading-14); background: var(--work-track); color: var(--ink-chalk); }
-.work-thinking .work-prose { color: var(--ink-mist); }
-/* The phone tool the assistant runs now, and a call it waits to be told to place. */
-.work-tool-pill {
+/* Only the dots move. The bubble reserves a single line in the log. */
+.work-tool-pill { color: var(--ink-mist); font: var(--type-copy-13); }
+.work-progress {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
   width: fit-content;
-  max-width: 100%;
-  padding: 2px var(--space-2);
-  border-radius: 999px;
-  background: var(--work-bubble);
-  color: var(--ink-mist);
-  font: var(--type-label-12);
+  padding-inline: 17px;
+  height: 38px;
+  border-radius: 21px 21px 21px 9px;
+  color: var(--ink-chalk);
+  background: var(--work-track);
+  transform-origin: left bottom;
 }
+.work-progress > i {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+  opacity: .55;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .work-progress { animation: work-bubble-in 190ms ease-out; }
+  .work-progress > i { animation: work-beat 1.2s ease-in-out infinite; }
+  .work-progress > i:nth-child(2) { animation-delay: 140ms; }
+  .work-progress > i:nth-child(3) { animation-delay: 280ms; }
+}
+@keyframes work-bubble-in { from { opacity: 0; transform: translateY(3px) scale(.94); } }
+@keyframes work-beat {
+  0%, 48%, 100% { opacity: .38; transform: translateY(0); }
+  24% { opacity: .88; transform: translateY(-4px); }
+}
+.work-mode:has(#phone-list-error:not([hidden])) .work-detail .work-progress { display: none; }
 .work-ask {
   padding: var(--space-3);
   border-radius: 16px;
@@ -1952,6 +2011,7 @@ body.work-mode:is([data-view="assistant"], [data-view="settings"]) #phone-list-e
 .work-bot-name { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .work-nav button { min-width: 0; }
 .work-nav[data-tabs="2"] button > span { min-width: 0; }
+.work-team-modes button { padding-inline: var(--space-1); }
 .work-team-member[aria-pressed=true] { box-shadow: inset 0 0 0 var(--rule-width) var(--signal-you-ink); }
 .work-team-member::after { margin-left: auto; content: "○"; }
 .work-team-member[aria-pressed=true]::after { content: "✓"; }

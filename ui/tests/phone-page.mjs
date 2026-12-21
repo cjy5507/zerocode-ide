@@ -3103,7 +3103,7 @@ export async function testPhonePage(browser, ok) {
         }));
         ok("a draft-only task explains why the PC cannot accept yet, offers one recheck at 320px and keeps send disabled",
           await status.isVisible() && await status.getAttribute("aria-live") === "polite" &&
-          await status.innerText() === await said(page, "work.draftHelp") &&
+          await status.innerText() === await said(page, "work.blocked.pane-busy") &&
           await recheck.isVisible() && await recheck.innerText() === await said(page, "work.draftCheck") &&
           await send.isDisabled() && pendingFit.height >= 44 && pendingFit.wide <= 320,
           JSON.stringify(pendingFit));
@@ -3155,6 +3155,68 @@ export async function testPhonePage(browser, ok) {
         ok("revocation clears the transcript, late reply, draft and search data",
           !/검토 중|코드 검토|must remain hidden|test.rs/.test(await page.locator("body").innerText()) &&
           await page.locator(".work-compose").count() === 0 && !phone.faults.length, phone.faults.join("\n"));
+      } finally { await phone.close(); }
+    });
+
+    await scene(ok, "a busy terminal can take one explicit follow-up only after it rests", async () => {
+      const phone = await appPhone(browser, { bundle, viewport: {width: 320, height: 640} });
+      const { page, sent, answer } = phone;
+      const busy = { ...running(1), instructSeat: "grant", review: { seat: "session", title: "Task" } };
+      const done = { ...busy, group: "done", instructKey: "ready" };
+      const board = row => answer("/api/panes", 200, { ...instructList(NOW, [row]), workVersion: 2, canReview: true });
+      const refresh = async row => { await page.clock.runFor(5000); await board(row); };
+      const calls = async () => (await sent()).filter(m => m.path === "/api/cu/instruct");
+      const text = page.locator(".work-compose input");
+      const later = page.locator(".work-compose .work-line .work-suggestion");
+      try {
+        await answer("/api/status", 200, { name: "PC" });
+        await board(busy);
+        await expandProjects(page);
+        await page.locator(".work-card").first().click();
+        await answer("/api/panes/history", 200, { seat: busy.review.seat, page: { events: [], live: [], next: 0, start: 0 } });
+        const bubble = page.locator(".work-log .work-progress");
+        const preparing = await said(page, "assistant.preparing");
+        ok("a working IDE shows one three-dot bubble with an accessible label",
+          await bubble.isVisible() && await bubble.getAttribute("aria-label") === preparing &&
+          await bubble.locator("i").count() === 3 && !(await page.locator(".work-log").innerText()).includes(preparing));
+        await page.emulateMedia({ reducedMotion: "reduce" });
+        ok("reduced motion leaves both the bubble and all three dots still",
+          await bubble.evaluate(el => [el, ...el.children].every(n => getComputedStyle(n).animationName === "none")));
+        await text.fill("다음 작업");
+        await later.click();
+        await refresh(busy);
+        ok("queueing sends nothing during work and can be cancelled",
+          !await page.locator(".work-compose .work-send").isEnabled() &&
+          await later.innerText() === await said(page, "work.unqueue") && !(await calls()).length);
+        await later.click();
+        await refresh(done);
+        ok("cancelling keeps the words without sending", !(await calls()).length && await text.inputValue() === "다음 작업");
+        await refresh(busy);
+        await later.click();
+        await text.fill("바뀐 작업");
+        await refresh(done);
+        ok("editing disarms a queued turn", !(await calls()).length);
+        await refresh(busy);
+        await later.click();
+        await refresh({ ...busy, waiting: "permission", group: "attention" });
+        await refresh(done);
+        ok("a resting pane no longer suggests work is in progress", !await page.locator(".work-log .work-progress").count());
+        ok("an intervening approval disarms the queue", !(await calls()).length);
+        await refresh(busy);
+        await later.click();
+        await refresh(done);
+        const messages = await calls();
+        ok("the latest key sends the approved follow-up to this chat, never to computer control",
+          messages.length === 1 && messages[0].body.followUp && messages[0].body.instructKey === done.instructKey &&
+          messages[0].body.text === "바뀐 작업");
+        await answer("/api/cu/instruct", 200, {accepted:true});
+        await refresh(done);
+        ok("a refresh cannot repeat the send", (await calls()).length === 1 && !await text.inputValue());
+        await refresh(busy);
+        await text.fill("다른 작업");
+        await later.click();
+        await refresh({ ...done, instructSeat: "renewed" });
+        ok("a change of grant cannot inherit the queue", (await calls()).length === 1 && !phone.faults.length, phone.faults.join());
       } finally { await phone.close(); }
     });
 
@@ -4035,7 +4097,8 @@ export async function testPhonePage(browser, ok) {
         await page.locator('.work-nav button[data-tab="assistant"]').click();
         await update({ compacting: true, events: [{ role: "user", text: "private question" }] });
         const pinned = page.locator(".work-activity-open");
-        ok("compression has a distinct live state", await pinned.innerText() === await said(page, "assistant.compacting"));
+        ok("compression has a distinct live state", await pinned.innerText() === await said(page, "assistant.compacting") &&
+          !await page.locator(".work-private .work-progress").count());
         await pinned.click();
         await update({ summarized: true, tool: "web_search" });
         await update({ summarized: true, live: "private reply" });
@@ -4153,6 +4216,40 @@ export async function testPhonePage(browser, ok) {
       } finally { await phone.close(); }
     });
 
+    await scene(ok, "a masked PC image keeps its caption and the printed values draw a real chart", async () => {
+      const phone = await appPhone(browser, { bundle, viewport: { width: 320, height: 640 } });
+      const { page, answer } = phone;
+      const pane = { ...running(3), group: "done", review: { seat: "session", title: "Usage" } };
+      const values = "이전  12.50 GiB\n████\n\n이후  32.75 GiB\n██████";
+      const fence = body => "~~~text\n" + body + "\n~~~";
+      const text = "**비교**\n![저장 공간 [redacted]\n" + fence(values) + "\n[크게 보기]([redacted])";
+      try {
+        await answer("/api/status", 200, { name: "PC" });
+        await answer("/api/panes", 200, { ...listOf(NOW, false, [pane]), workVersion: 2, canReview: true });
+        await page.locator(".work-list .work-tabs button").nth(1).click();
+        await expandProjects(page);
+        await page.locator(".work-card").first().click();
+        await answer("/api/panes/history", 200, { seat: pane.review.seat, page: {
+          events: [text, fence(values.replace("32.75 GiB", "1.5 MB")), fence("A\n███\nB\n████")].map(text => ({ role: "assistant", text })),
+          live: [], start: 0, next: 3, more: false, folded: false,
+        } });
+        const log = page.locator(".work-log");
+        const figure = log.locator("figure");
+        ok("a paired chart uses the exact values rather than counting block characters",
+          await figure.count() === 1 && await figure.locator("canvas").evaluate(el => {
+            const chart = window.ZCHART.Chart.getChart(el);
+            return chart?.config.type === "bar" && chart.data.labels.join() === "이전,이후" &&
+              chart.data.datasets[0].data.join() === "12.5,32.75";
+          }));
+        ok("data, source and PDF remain available without fetching a private PC image",
+          await figure.locator("table").isVisible() && await figure.locator(".work-plot-pdf").isVisible() &&
+          await figure.locator("pre").textContent() === values && !await log.locator("a,img").count() &&
+          (await log.innerText()).includes("저장 공간") && !(await log.innerText()).includes("[redacted]"));
+        ok("mixed units and unlabeled bars remain literal",
+          await log.locator(".work-code-block:visible").count() === 2 && !phone.faults.length);
+      } finally { await phone.close(); }
+    });
+
     await scene(ok, "offline figures survive streaming, with data, original text and a local PDF preview", async () => {
       const phone = await appPhone(browser, { bundle, viewport: { width: 350, height: 780 }, colorScheme: "dark" });
       const { page, answer, sent } = phone;
@@ -4176,7 +4273,8 @@ export async function testPhonePage(browser, ok) {
         await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, assistant });
         await page.locator('.work-nav button[data-tab="assistant"]').click();
         await update(fence, [{ role: "user", text: "비교해 줘" }]);
-        ok("live answer text changes the pinned indicator to writing",
+        ok("live answer text replaces the dots and changes the pinned indicator to writing",
+          !await page.locator(".work-private .work-progress").count() &&
           (await page.locator(".work-turn-status").innerText()).trim() === await said(page, "assistant.writing"));
         ok("a partial fence does not flash JSON or mount a canvas",
           await page.locator(".work-drawing").count() === 1 && !await page.locator(".work-log canvas").count() &&
@@ -4257,8 +4355,8 @@ export async function testPhonePage(browser, ok) {
         await sheet.locator(".work-primary").click();
         const [save] = await actions("setTeam");
         ok("only a saved team configuration crosses the local bridge on Apply", save.team.join() === "direct:anthropic,direct:openai" &&
-          save.search && save.discuss && !(await actions("send")).length);
-        agent.teamPreset = {lead:agent.agent,ids:save.team,search:true,discuss:true,enabled:true};
+          save.search && save.adaptive && !save.discuss && !(await actions("send")).length);
+        agent.teamPreset = {lead:agent.agent,ids:save.team,search:true,adaptive:true,discuss:false,enabled:true};
         agent.key = "k1";
         await answer(path,200,{...agent,saved:true,page:null});
         for (let n=1; n<=2; n++) {
@@ -4274,11 +4372,12 @@ export async function testPhonePage(browser, ok) {
         await snap("team-kept");
         const asks = await actions("send");
         ok("both questions use the same team and options with fresh keys", asks.length === 2 &&
-          asks.every((a,i) => a.key === "k" + (i+1) && a.team.join() === save.team.join() && a.discuss && a.search) &&
-          await team.getAttribute("aria-pressed") === "true" && (await team.innerText()).trim() === "3");
+          asks.every((a,i) => a.key === "k" + (i+1) && a.team.join() === save.team.join() && a.adaptive && !a.discuss && a.search) &&
+          await team.getAttribute("aria-pressed") === "true" && (await team.innerText()).trim() === await said(page, "team.auto"));
         await edit.click();
         ok("reopening the picker restores participants and all switches", await sheet.locator(".work-team-member[aria-pressed=true]").count() === 2 &&
-          await sheet.locator('[role=switch][aria-checked=true]').count() === 2);
+          await sheet.locator('[data-team-search][aria-checked=true]').count() === 1 &&
+          await sheet.locator('[data-mode="auto"]').getAttribute("aria-pressed") === "true");
         await page.keyboard.press("Escape");
         await sheet.waitFor({state:"detached"});
         await team.click();
@@ -4297,9 +4396,44 @@ export async function testPhonePage(browser, ok) {
         await page.clock.runFor(500);
         await team.click();
         const again = (await actions("setTeam")).at(-1);
-        ok("one tap reuses all members, web search and peer discussion without a new request",
-          again.team.join() === save.team.join() && again.search && again.discuss && !await sheet.count() &&
+        ok("one tap reuses the roster, web access and automatic participation without a new request",
+          again.team.join() === save.team.join() && again.search && again.adaptive && !again.discuss && !await sheet.count() &&
           (await actions("send")).length === 3);
+      } finally { await phone.close(); }
+    });
+
+    await scene(ok, "automatic participation shows only actual teammates and keeps the conclusion in view", async () => {
+      const phone = await appPhone(browser, { bundle, viewport: { width: 320, height: 640 } });
+      const { page, answer } = phone;
+      const path = "/api/assistant";
+      const providers = [{id:"direct:gemini", name:"Gemini"}, {id:"direct:anthropic", name:"Claude"}, {id:"direct:openai", name:"OpenAI"}];
+      const agent = {key:"live", direct:true, scope:"chat", agent:providers[0].id, providers,
+        teamPreset:{lead:providers[0].id,ids:providers.slice(1).map(p=>p.id),enabled:true,adaptive:true,discuss:false,search:false}};
+      const team = {turn:0,lead:"Gemini",leadId:agent.agent,phase:"planning",jobs:[]};
+      const panel = page.locator(".work-team");
+      const reply = async (status, events, next) => {
+        await page.clock.runFor(300);
+        await answer(path, 200, { ...agent, page:{ status, events, next, team } });
+      };
+      try {
+        await answer("/api/status",200,{name:"PC"});
+        await answer("/api/panes",200,{...listOf(NOW,false,[]),workVersion:2,assistant:agent});
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
+        await reply("working",[{role:"user",text:"가격만 다시 확인해 줘"}],1);
+        ok("an unassigned roster does not show up as a group conversation", !await panel.count());
+        team.phase = "research";
+        team.jobs.push({id:providers[1].id,name:"Claude",task:"가격을 다시 확인해 주세요.",state:"working"});
+        await reply("working",[],1);
+        ok("the header counts the lead and the one assigned member", (await panel.innerText()).includes(await said(page,"team.chat",{n:2})) &&
+          !(await panel.innerText()).includes("OpenAI"));
+        team.phase = "done";
+        Object.assign(team.jobs[0],{state:"done",report:"가격을 확인했어요."});
+        await reply("idle",[{role:"assistant",text:"두 번째가 더 저렴해요."}],2);
+        ok("completed work folds once without adding a duplicate activity list", !await panel.evaluate(el=>el.open) &&
+          !await page.locator(".work-turn-log").count() && !phone.faults.length);
+        if (process.env.PHONE_SHOTS) await page.screenshot({path:join(process.env.PHONE_SHOTS,"adaptive-result.png")});
+        await panel.locator("summary").first().click();
+        ok("the original reply is one tap away", (await panel.innerText()).includes("가격을 확인했어요."));
       } finally { await phone.close(); }
     });
 
@@ -4334,12 +4468,15 @@ export async function testPhonePage(browser, ok) {
           await rows.count() === 2 && await sheet.locator(".work-primary").isDisabled());
         await rows.first().click();
         await rows.last().click();
-        const discuss = sheet.locator('[data-discussion]');
-        ok("the sharing and cost notice is visible before a second peer is selected for discussion",
-          await discuss.isVisible() && await discuss.getAttribute("aria-checked") === "true");
+        const discuss = sheet.locator('[data-mode="debate"]');
+        ok("new teams start in Auto without silently sharing peer reports",
+          await discuss.isVisible() && await sheet.locator('[data-mode="auto"]').getAttribute("aria-pressed") === "true");
+        await sheet.locator('[data-mode="all"]').click();
+        ok("everyone can contribute without a discussion", await discuss.getAttribute("aria-pressed") === "false" &&
+          await sheet.locator('[data-mode="all"]').getAttribute("aria-pressed") === "true");
         await discuss.click();
-        ok("peer review can be turned off without dropping members", await discuss.getAttribute("aria-checked") === "false");
-        await discuss.click();
+        ok("peer review explains the extra sharing and usage before applying",
+          (await sheet.innerText()).includes(await said(page, "team.debateHint")));
         await sheet.locator('[data-team-search]').click();
         await snap("team-choose");
         await sheet.locator(".work-primary").click();
@@ -4353,14 +4490,24 @@ export async function testPhonePage(browser, ok) {
         await answer(path, 200, { ...agent, key: "team-b" });
         const activity = page.locator(".work-models .work-turn-status");
         const phaseIs = async key => await activity.isVisible() && (await activity.innerText()).trim() === await said(page, key);
-        ok("the accepted question immediately shows preparation beside the team picker",
-          await phaseIs("assistant.preparing") && await activity.getAttribute("role") === "status");
+        const bubble = page.locator(".work-private .work-progress");
+        const preparing = await said(page, "assistant.preparing");
+        await page.emulateMedia({ reducedMotion: "no-preference" });
+        ok("the accepted question shows three staggered dots without repeating a waiting message",
+          await bubble.getAttribute("aria-label") === preparing && await bubble.getAttribute("role") === "status" &&
+          await activity.isVisible() && !(await page.locator(".work-private").innerText()).includes(preparing) &&
+          await bubble.evaluate(el => {
+            const dots = [...el.children].map(n => getComputedStyle(n));
+            return dots.length === 3 && dots.every(d => d.animationName !== "none") &&
+              new Set(dots.map(d => d.animationDelay)).size === dots.length;
+          }));
         const team = { turn: 0, lead: "Gemini", leadId: agent.agent, phase: "research", discuss: true, jobs: [
           { id: members[1].id, name: "Claude", state: "working", task: "따뜻한 국물 요리를 골라 주세요.", draft: "순두부찌개가 좋겠어요." },
           { id: members[2].id, name: "OpenAI", state: "searching", task: "간단하게 먹을 메뉴도 찾아 주세요." },
         ] };
         await reply("team-b", "working", [{ role: "user", text: words }], 1, { team });
-        ok("source lookup is shown outside the scrolling conversation", await phaseIs("team.searching") &&
+        ok("source lookup replaces the bubble and remains visible outside the log",
+          !await bubble.count() && await phaseIs("team.searching") &&
           await activity.evaluate(el => !el.closest(".work-log") && el.parentElement.scrollWidth <= el.parentElement.clientWidth));
         await snap("team-work");
         const panel = page.locator(".work-team");
@@ -4407,7 +4554,8 @@ export async function testPhonePage(browser, ok) {
         team.phase = "done";
         await page.clock.runFor(300);
         await reply("team-b", "idle", [{ role: "assistant", text: "오늘은 **만두 우동** 어때요? 따뜻한 국물에 만두까지 넣으면 한 그릇으로 든든해요." }], 2, { team });
-        ok("completed work clears its progress label", await activity.isHidden());
+        ok("reading a team exchange keeps it open after the final answer",
+          await activity.isHidden() && await panel.evaluate(el => el.open));
         await snap("team-results");
         ok("one final answer follows the exchange", await page.locator('.work-log [data-role="assistant"]').count() === 1 &&
           await page.locator(".work-team-pick").getAttribute("aria-pressed") === "true");
@@ -4423,7 +4571,10 @@ export async function testPhonePage(browser, ok) {
         await answer(path, 200, { ...agent, key: "team-c" });
         await reply("team-c", "idle", [{ role: "user", text: "고마워" }], 3);
         await page.locator(".work-team-edit").click();
+        ok("a saved discussion stays explicit when reopened", await discuss.getAttribute("aria-pressed") === "true");
         await sheet.locator(".work-team-member").last().click();
+        ok("one teammate cannot be asked to debate alone", await discuss.isHidden() &&
+          await sheet.locator('[data-mode="all"]').getAttribute("aria-pressed") === "true");
         await sheet.locator(".work-primary").click();
         agent.teamPreset = {lead:agent.agent,ids:[members[1].id],search:true,discuss:false,enabled:true};
         await answer(path,200,{...agent,key:"team-voice",saved:true,page:null});
@@ -7090,6 +7241,107 @@ export async function testPhonePage(browser, ok) {
     const openPoint = (page, selector) => page.locator(selector).evaluate((el) => {
       const box = el.getBoundingClientRect();
       return { x: box.left + box.width * 0.5, y: box.top + box.height * 0.78 };
+    });
+
+    await scene(ok, "learned preferences are explained and reversible without sending another prompt", async () => {
+      const phone = await appPhone(browser, { bundle, viewport: {width:320,height:640} });
+      const {page,answer,sent} = phone;
+      const agent = {...mobile,automation:true};
+      const endpoint = "/api/assistant";
+      try {
+        await answer("/api/status",200,{name:"PC"});
+        await answer("/api/panes",200,{...listOf(NOW,false,[]),workVersion:2,assistant:agent});
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
+        await answer(endpoint,200,{...agent,page:{...quiet(1,[{role:"assistant",text:"좋아요."}]),
+          styleUpdated:true,styleChanges:["짧게","결론부터"]}});
+        const note = page.locator('.work-private .work-log .work-learned[role="status"]');
+        ok("only the fixed style labels and undo are shown", await note.isVisible() &&
+          (await note.innerText()).includes("짧게 · 결론부터") && await note.locator("button").count()===1);
+        await note.locator("button").click();
+        const calls = (await sent()).filter(m=>m.path===endpoint && m.body.action!=="read");
+        ok("one undo carries only the current key and the action",
+          calls.length===1 && calls[0].body.key===agent.key && calls[0].body.action==="undoStyle" &&
+          Object.keys(calls[0].body).length===2);
+        await answer(endpoint,200,{...agent,page:null});
+        ok("undo keeps the conversation and an acknowledgement in place",
+          !await note.locator("button").count() && (await note.innerText()).includes(await said(page, "memory.undone")) &&
+          (await page.locator(".work-log").innerText()).includes("좋아요.") && !phone.faults.length);
+      } finally { await phone.close(); }
+    });
+
+    await scene(ok, "outside tap closes the current sheet without activating the surface underneath", async () => {
+      const phone = await appPhone(browser, { bundle, viewport: {width:390,height:844} });
+      const {page,answer,sent}=phone;
+      const assistant = { ...mobile, automation:true, providers:[...mobile.providers,{id:"direct:gemini",name:"Gemini"}] };
+      try {
+        await answer("/api/status",200,{name:"PC"});
+        await answer("/api/panes",200,{...listOf(NOW,false,[]),workVersion:2,assistant});
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
+        await answer("/api/assistant",200,{...assistant,page:quiet()});
+        const picker = page.locator(".work-team-pick");
+        const dialog = page.locator("dialog.work-sheet[open]");
+        await picker.click();
+        await dialog.waitFor({state:"visible"});
+        await page.mouse.click(60,12);
+        await dialog.waitFor({state:"detached", timeout:1500}).catch(()=>{});
+        ok("a tap above the sheet dismisses it without a send or changing the team",
+          !await dialog.count() && (await sent()).every(m=>m.body?.action!=="setTeam" && m.body?.action!=="send"));
+        ok("the tab bar remains available and errors stay out of the page",
+          await picker.isVisible() && !phone.faults.length);
+      } finally {await phone.close();}
+    });
+
+    await scene(ok, "reading position and navigation feedback stay local to the visible conversation", async () => {
+      const phone = await appPhone(browser, { bundle, viewport: {width: 390, height: 844} });
+      const { page, answer, sent } = phone;
+      const assistant = { ...mobile, automation:true };
+      const endpoint = "/api/assistant";
+      const read = (events = []) => answer(endpoint, 200, { ...assistant, page: quiet(20, events) });
+      const tab = id => page.locator(`.work-nav button[data-tab="${id}"]`);
+      const log = page.locator(".work-private .work-log");
+      try {
+        await answer("/api/status", 200, {name:"PC"});
+        await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion:2, assistant });
+        await tab("assistant").click();
+        const turns = Array.from({length:20}, (_, i) => ({role:i%2?"assistant":"user", text:`${i+1} · original message\n\nKeep this paragraph in view.`}));
+        await read(turns);
+        await page.clock.runFor(400);
+        await log.evaluate(el => { el.scrollTop = el.clientHeight; });
+        await page.clock.runFor(100);
+        const top = await log.evaluate(el => el.scrollTop);
+        await tab("settings").click();
+        await tab("assistant").click();
+        await read();
+        await page.clock.runFor(400);
+        const returned = await log.evaluate(el => el.scrollTop);
+        ok("switching away and back preserves the paragraph being read", top > 0 && Math.abs(returned-top) <= 1, JSON.stringify({top,returned}));
+        const cdp = await enableTouch(phone);
+        const y = Math.round((await openPoint(page, ".work-log")).y);
+        const drag = (type,x) => cdp.send("Input.dispatchTouchEvent", {type,
+          touchPoints: type==="touchCancel" ? [] : [{x,y,id:0,radiusX:8,radiusY:8,force:1}]});
+        const position = () => page.locator(".work-private").evaluate(el => el.getBoundingClientRect().left);
+        const settle = () => page.locator(".work-private").evaluate(el => Promise.all(el.getAnimations().map(a => a.finished)));
+        await settle();
+        const before = await position();
+        const calls = (await sent()).length;
+        await drag("touchStart",250);
+        await drag("touchMove",200);
+        await page.clock.runFor(32);
+        const during = await position();
+        await drag("touchCancel",200);
+        await settle();
+        const after = await position();
+        ok("a partial swipe follows the finger and cancels without navigation or a request",
+          during < before && Math.abs(after-before) < 1 && (await sent()).length === calls &&
+          (await currentView(page)).view === "assistant", JSON.stringify({before,during,after}));
+        await page.emulateMedia({reducedMotion:"reduce"});
+        await drag("touchStart",250);
+        await drag("touchMove",200);
+        await page.clock.runFor(32);
+        ok("reduced motion keeps the conversation still under the finger", Math.abs(await position()-before)<1);
+        await drag("touchCancel",200);
+        ok("navigation motion does not throw", !phone.faults.length, phone.faults.join());
+      } finally { await phone.close(); }
     });
 
     await scene(ok, "guarded horizontal swipe: paired Work/Assistant/Settings order, no wrap, draft + voice privacy, zero side effects, and tap/keyboard intact", async () => {

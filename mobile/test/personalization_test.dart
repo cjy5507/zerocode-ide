@@ -120,6 +120,49 @@ void main() {
     expect(jsonEncode(direct.describe()), isNot(contains('private-')));
   });
 
+  test('a learned style has a one-use undo that preserves unrelated settings and notes', () async {
+    final provider = await FakeProvider.start();
+    addTearDown(provider.close);
+    final direct = await phoneService(provider, grantAccess: true);
+    final store = direct.memory!;
+    await store.configure(const AssistantPreferences(styles: {ReplyAspect.length: ReplyStyle.detailed}));
+    provider.replies
+      ..add(chatCall('short', 'remember_style', {'length': 'brief', 'format': 'first', 'evidence': 'Always'}))
+      ..add(chatText('OK'));
+    await post(direct, {'action': 'send', 'text': 'Always keep it short, answer first'});
+    final page = await settled(direct);
+    expect(page['styleChanges'], hasLength(2));
+    await store.save('private-note');
+    await store.configure(AssistantPreferences.fromJson({...store.preferences.toJson(), 'tone': 'warm'}));
+    final undo = {'key': direct.key, 'action': 'undoStyle'};
+    expect((await direct.apply(undo)).status, 200);
+    expect(store.preferences.styles, {ReplyAspect.length: ReplyStyle.detailed, ReplyAspect.tone: ReplyStyle.warm});
+    expect(store.notes.single.text, 'private-note');
+    expect((await direct.apply(undo)).status, 409);
+    expect((await settled(direct))['styleUpdated'], isNull);
+    expect(provider.asked, hasLength(2));
+  });
+
+  test('repeated preferences are quiet, later manual changes win over stale undo', () async {
+    final provider = await FakeProvider.start();
+    addTearDown(provider.close);
+    final direct = await phoneService(provider, grantAccess: true);
+    Future<Map<String, dynamic>> teach(String style) async {
+      final request = 'Always $style';
+      provider.replies
+        ..add(chatCall('learn', 'remember_style', {'length': style, 'evidence': request}))
+        ..add(chatText('OK'));
+      await post(direct, {'action': 'send', 'text': request});
+      return settled(direct);
+    }
+    expect((await teach('brief'))['styleUpdated'], true);
+    expect((await teach('brief'))['styleUpdated'], isNull);
+    await teach('detailed');
+    await direct.memory!.configure(const AssistantPreferences());
+    expect((await direct.apply({'action': 'undoStyle', 'key': direct.key})).status, 409);
+    expect(direct.memory!.preferences.styles, isEmpty);
+  });
+
   testWidgets('a small phone can edit personality and manage notes without granting device access', (tester) async {
     final vault = FakeVault();
     final store = AssistantMemoryStore(vault);

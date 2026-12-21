@@ -1,7 +1,7 @@
 "CFBundleDisplayName" = "ZeroIDE Mobile";
 "NSCameraUsageDescription" = "Escanea el código QR de enlace o toma una foto para revisarla antes de enviarla al asistente.";
 "NSPhotoLibraryUsageDescription" = "Elige una foto para revisarla antes de compartirla con tu asistente.";
-"NSLocationWhenInUseUsageDescription" = "Añade tu ubicación aproximada al borrador cuando lo pidas.";
+"NSLocationWhenInUseUsageDescription" = "Usa tu ubicación aproximada para un borrador o para buscar lugares cercanos cuando lo pidas. Tú decides si compartes la zona con el equipo.";
 "NSLocalNetworkUsageDescription" = "ZeroIDE Mobile se conecta al PC o al servidor de modelos que elijas en tu red local.";
 "NSMicrophoneUsageDescription" = "Dicta una solicitud y revísala antes de enviarla a la IA elegida.";
 "NSSpeechRecognitionUsageDescription" = "Convierte tu voz en texto editable para la IA elegida.";
