@@ -38469,10 +38469,10 @@ const helperGrammar = await page.evaluate(async () => {
   seen.listRendered = prose?.querySelectorAll("li").length === 2;
   seen.noAgentLabel = !turns[1]?.querySelector(".helper-who");
   seen.proseFont = prose ? !/mono/i.test(getComputedStyle(prose).fontFamily) : false;
-  const probe = (name, property = "color") => {
+  const probe = (name, property = "color", host = document.body) => {
     const span = document.createElement("span");
     span.style[property] = `var(${name})`;
-    document.body.appendChild(span);
+    host.appendChild(span);
     const value = getComputedStyle(span)[property];
     span.remove();
     return value;
@@ -38505,7 +38505,10 @@ const helperGrammar = await page.evaluate(async () => {
   seen.metaHolds = Boolean(meta?.querySelector(".worker-elapsed")) &&
     Boolean(meta?.querySelector(".worker-uses")) && Boolean(meta?.querySelector(".worker-state"));
   seen.headNoRule = head ? getComputedStyle(head).borderBottomWidth === "0px" : false;
-  seen.ground = getComputedStyle(face).backgroundColor === probe("--chat-ground", "backgroundColor");
+  // The terminal owns the root --chat-ground. A helper inherits the conversation page's ground.
+  const pageGround = probe("--chat-page-ground", "backgroundColor");
+  seen.ground = getComputedStyle(face).backgroundColor === pageGround &&
+    probe("--chat-ground", "backgroundColor", face) === pageGround;
   // Two tool rows under their kind's word, closed by the answer after them:
   // the dot quiet — no result came back to say how they went — and not on the
   // accent (t-22100: a dot where the mark stood), the target in mono beside
