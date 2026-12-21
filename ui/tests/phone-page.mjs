@@ -4347,8 +4347,8 @@ export async function testPhonePage(browser, ok) {
         await sheet.locator(".work-primary").click();
         const [save] = await actions("setTeam");
         ok("only a saved team configuration crosses the local bridge on Apply", save.team.join() === "direct:anthropic,direct:openai" &&
-          save.search && save.discuss && !(await actions("send")).length);
-        agent.teamPreset = {lead:agent.agent,ids:save.team,search:true,discuss:true,enabled:true};
+          save.search && save.adaptive && !save.discuss && !(await actions("send")).length);
+        agent.teamPreset = {lead:agent.agent,ids:save.team,search:true,adaptive:true,discuss:false,enabled:true};
         agent.key = "k1";
         await answer(path,200,{...agent,saved:true,page:null});
         for (let n=1; n<=2; n++) {
@@ -4364,11 +4364,12 @@ export async function testPhonePage(browser, ok) {
         await snap("team-kept");
         const asks = await actions("send");
         ok("both questions use the same team and options with fresh keys", asks.length === 2 &&
-          asks.every((a,i) => a.key === "k" + (i+1) && a.team.join() === save.team.join() && a.discuss && a.search) &&
-          await team.getAttribute("aria-pressed") === "true" && (await team.innerText()).trim() === "3");
+          asks.every((a,i) => a.key === "k" + (i+1) && a.team.join() === save.team.join() && a.adaptive && !a.discuss && a.search) &&
+          await team.getAttribute("aria-pressed") === "true" && (await team.innerText()).trim() === await said(page, "team.auto"));
         await edit.click();
         ok("reopening the picker restores participants and all switches", await sheet.locator(".work-team-member[aria-pressed=true]").count() === 2 &&
-          await sheet.locator('[role=switch][aria-checked=true]').count() === 2);
+          await sheet.locator('[data-team-search][aria-checked=true]').count() === 1 &&
+          await sheet.locator('[data-mode="auto"]').getAttribute("aria-pressed") === "true");
         await page.keyboard.press("Escape");
         await sheet.waitFor({state:"detached"});
         await team.click();
@@ -4387,9 +4388,44 @@ export async function testPhonePage(browser, ok) {
         await page.clock.runFor(500);
         await team.click();
         const again = (await actions("setTeam")).at(-1);
-        ok("one tap reuses all members, web search and peer discussion without a new request",
-          again.team.join() === save.team.join() && again.search && again.discuss && !await sheet.count() &&
+        ok("one tap reuses the roster, web access and automatic participation without a new request",
+          again.team.join() === save.team.join() && again.search && again.adaptive && !again.discuss && !await sheet.count() &&
           (await actions("send")).length === 3);
+      } finally { await phone.close(); }
+    });
+
+    await scene(ok, "automatic participation shows only actual teammates and keeps the conclusion in view", async () => {
+      const phone = await appPhone(browser, { bundle, viewport: { width: 320, height: 640 } });
+      const { page, answer } = phone;
+      const path = "/api/assistant";
+      const providers = [{id:"direct:gemini", name:"Gemini"}, {id:"direct:anthropic", name:"Claude"}, {id:"direct:openai", name:"OpenAI"}];
+      const agent = {key:"live", direct:true, scope:"chat", agent:providers[0].id, providers,
+        teamPreset:{lead:providers[0].id,ids:providers.slice(1).map(p=>p.id),enabled:true,adaptive:true,discuss:false,search:false}};
+      const team = {turn:0,lead:"Gemini",leadId:agent.agent,phase:"planning",jobs:[]};
+      const panel = page.locator(".work-team");
+      const reply = async (status, events, next) => {
+        await page.clock.runFor(300);
+        await answer(path, 200, { ...agent, page:{ status, events, next, team } });
+      };
+      try {
+        await answer("/api/status",200,{name:"PC"});
+        await answer("/api/panes",200,{...listOf(NOW,false,[]),workVersion:2,assistant:agent});
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
+        await reply("working",[{role:"user",text:"가격만 다시 확인해 줘"}],1);
+        ok("an unassigned roster does not show up as a group conversation", !await panel.count());
+        team.phase = "research";
+        team.jobs.push({id:providers[1].id,name:"Claude",task:"가격을 다시 확인해 주세요.",state:"working"});
+        await reply("working",[],1);
+        ok("the header counts the lead and the one assigned member", (await panel.innerText()).includes(await said(page,"team.chat",{n:2})) &&
+          !(await panel.innerText()).includes("OpenAI"));
+        team.phase = "done";
+        Object.assign(team.jobs[0],{state:"done",report:"가격을 확인했어요."});
+        await reply("idle",[{role:"assistant",text:"두 번째가 더 저렴해요."}],2);
+        ok("completed work folds once without adding a duplicate activity list", !await panel.evaluate(el=>el.open) &&
+          !await page.locator(".work-turn-log").count() && !phone.faults.length);
+        if (process.env.PHONE_SHOTS) await page.screenshot({path:join(process.env.PHONE_SHOTS,"adaptive-result.png")});
+        await panel.locator("summary").first().click();
+        ok("the original reply is one tap away", (await panel.innerText()).includes("가격을 확인했어요."));
       } finally { await phone.close(); }
     });
 
@@ -4424,12 +4460,15 @@ export async function testPhonePage(browser, ok) {
           await rows.count() === 2 && await sheet.locator(".work-primary").isDisabled());
         await rows.first().click();
         await rows.last().click();
-        const discuss = sheet.locator('[data-discussion]');
-        ok("the sharing and cost notice is visible before a second peer is selected for discussion",
-          await discuss.isVisible() && await discuss.getAttribute("aria-checked") === "true");
+        const discuss = sheet.locator('[data-mode="debate"]');
+        ok("new teams start in Auto without silently sharing peer reports",
+          await discuss.isVisible() && await sheet.locator('[data-mode="auto"]').getAttribute("aria-pressed") === "true");
+        await sheet.locator('[data-mode="all"]').click();
+        ok("everyone can contribute without a discussion", await discuss.getAttribute("aria-pressed") === "false" &&
+          await sheet.locator('[data-mode="all"]').getAttribute("aria-pressed") === "true");
         await discuss.click();
-        ok("peer review can be turned off without dropping members", await discuss.getAttribute("aria-checked") === "false");
-        await discuss.click();
+        ok("peer review explains the extra sharing and usage before applying",
+          (await sheet.innerText()).includes(await said(page, "team.debateHint")));
         await sheet.locator('[data-team-search]').click();
         await snap("team-choose");
         await sheet.locator(".work-primary").click();
@@ -4498,7 +4537,8 @@ export async function testPhonePage(browser, ok) {
         team.phase = "done";
         await page.clock.runFor(300);
         await reply("team-b", "idle", [{ role: "assistant", text: "오늘은 **만두 우동** 어때요? 따뜻한 국물에 만두까지 넣으면 한 그릇으로 든든해요." }], 2, { team });
-        ok("completed work clears its progress label", await activity.isHidden());
+        ok("reading a team exchange keeps it open after the final answer",
+          await activity.isHidden() && await panel.evaluate(el => el.open));
         await snap("team-results");
         ok("one final answer follows the exchange", await page.locator('.work-log [data-role="assistant"]').count() === 1 &&
           await page.locator(".work-team-pick").getAttribute("aria-pressed") === "true");
@@ -4514,7 +4554,10 @@ export async function testPhonePage(browser, ok) {
         await answer(path, 200, { ...agent, key: "team-c" });
         await reply("team-c", "idle", [{ role: "user", text: "고마워" }], 3);
         await page.locator(".work-team-edit").click();
+        ok("a saved discussion stays explicit when reopened", await discuss.getAttribute("aria-pressed") === "true");
         await sheet.locator(".work-team-member").last().click();
+        ok("one teammate cannot be asked to debate alone", await discuss.isHidden() &&
+          await sheet.locator('[data-mode="all"]').getAttribute("aria-pressed") === "true");
         await sheet.locator(".work-primary").click();
         agent.teamPreset = {lead:agent.agent,ids:[members[1].id],search:true,discuss:false,enabled:true};
         await answer(path,200,{...agent,key:"team-voice",saved:true,page:null});

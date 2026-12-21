@@ -2505,7 +2505,7 @@ class DirectAssistantService extends ChangeNotifier {
     _thread = thread;
     final saved = _book.teams[agent];
     if (saved != null) {
-      final selected = _selectTeam(saved['ids'], saved['search'], saved['discuss']);
+      final selected = _selectTeam(saved['ids'], saved);
       if (selected == null || selected.lead.id != saved['lead']) {
         _book.teams.remove(agent);
       } else {
@@ -3412,23 +3412,27 @@ class DirectAssistantService extends ChangeNotifier {
 
   static bool _isJpeg(String photo) => isValidJpegBase64(photo);
 
-  ResearchTeam? _selectTeam(Object? ids, Object? search, Object? discuss) {
+  ResearchTeam? _selectTeam(Object? ids, Map<String, dynamic> options) {
     final lead = _agent;
-    if (lead == null || (search != null && search is! bool) || (discuss != null && discuss is! bool)) return null;
+    if (lead == null) return null;
+    for (final key in const ['search', 'discuss', 'adaptive']) {
+      if (options[key] != null && options[key] is! bool) return null;
+    }
     return ResearchTeam.select(
       lead: lead,
       connected: _credentials,
       members: ids,
       turn: _log.length,
-      search: search == true,
-      discuss: discuss == true,
+      search: options['search'] == true,
+      discuss: options['discuss'] == true,
+      adaptive: options['adaptive'] == true,
     );
   }
 
   Future<Reply> _setTeam(Map<String, dynamic> body) async {
     if (_agent == null || !body.containsKey('team')) return _invalid;
     if (_status == 'working' || _pending != null) return _refuse('assistant-busy');
-    final selected = _selectTeam(body['team'], body['search'], body['discuss']);
+    final selected = _selectTeam(body['team'], body);
     if (body['team'] != null && selected == null) return _refuse('team-changed');
     if (selected?.search == true && !_canResearchWeb) return _refuse('phone-access-off');
     final lead = agent!;
@@ -3460,10 +3464,10 @@ class DirectAssistantService extends ChangeNotifier {
     final photo = body['photo'];
     if (photo != null && (photo is! String || !_isJpeg(photo))) return _refuse('photo-invalid');
     ResearchTeam? team;
-    if (body.containsKey('team') || body.containsKey('search') || body.containsKey('discuss')) {
+    if (const ['team', 'search', 'discuss', 'adaptive'].any(body.containsKey)) {
       if (photo != null || _pending != null || _status == 'asking') return _invalid;
       if (body['search'] == true && !_canResearchWeb) return _refuse('phone-access-off');
-      team = _selectTeam(body['team'], body['search'], body['discuss']);
+      team = _selectTeam(body['team'], body);
       if (team == null) return _refuse('team-changed');
     }
     _team = team;
@@ -3925,7 +3929,7 @@ class DirectAssistantService extends ChangeNotifier {
       if (!current() || result == null) return;
       _log.add({'role': 'assistant', 'text': result, 'at': _now});
       final index = _log.length - 1;
-      _thread.rememberTeam(index, team.handoff(result));
+      if (team.hasAssignments) _thread.rememberTeam(index, team.handoff(result));
       _history.add(ChatTurn.assistant(_thread.replyAt(index, sameOwner: true), const [], null));
       _status = 'idle';
     } catch (_) {

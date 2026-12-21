@@ -189,6 +189,15 @@ card identifies the action and target. **Open draft** leaves final delivery
 to the system app. Cancel discards the request. A photo or a location
 you attach manually stays in the draft until sent.
 
+New teams start in **Auto**. The lead can answer from the conversation
+or ask only the selected teammates needed for a question. The saved roster
+stays the same. Choose **Everyone** to give each member a task, or **Discuss**
+to add one peer review per responding teammate when at least two respond.
+Existing teams keep their previous settings. Tap the team icon to turn it
+off or back on, or the arrow to edit it. A finished exchange folds under
+its heading unless you are reading it. Open the heading to check assignments,
+responses and sources. A partial result stays open.
+
 In a team, only the lead can request enabled phone tools. Personal actions
 use the usual confirmation cards and stay with the lead. For nearby
 research, the phone uses the system location and geocoding services to

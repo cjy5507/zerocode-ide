@@ -666,6 +666,86 @@ void main() {
     expect(jsonEncode(gemini.asked.map((r) => r.body).toList()), isNot(contains('2025550101')));
   });
 
+  test('auto keeps the roster but calls only the needed worker and answers a correction in one call', () async {
+    final options = {'team': [a.id, b.id], 'adaptive': true, 'search': true};
+    final preset = (await post(direct, {'action': 'setTeam', ...options}))['teamPreset'];
+    expect(preset['adaptive'], true);
+    expect(preset['ids'], [a.id, b.id]);
+    gemini.replies
+      ..add(geminiReply({'text': jsonEncode({'assignments': [
+        {'member': b.id, 'task': 'Compare the two prices.', 'query': 'ticket prices'},
+      ]})}))
+      ..add(geminiReply({'text': 'Two options.'}))
+      ..add(geminiReply({'text': jsonEncode({'answer': 'I kept the first option.'})}));
+    openai.replies.add(codexText('The second option has a fee.'));
+    await post(direct, {'action': 'send', 'text': 'Find two options.', ...options});
+    final first = await settled(direct);
+    expect(first['team']['jobs'].single['id'], b.id);
+    expect(gemini.asked, hasLength(2));
+    expect(openai.asked, hasLength(1));
+    expect(anthropic.asked, isEmpty);
+    await post(direct, {'action': 'send', 'text': 'Remove the second.', ...options});
+    final next = await settled(direct);
+    expect(next['events'].last['text'], 'I kept the first option.');
+    expect(next['team']['jobs'], isEmpty);
+    expect(gemini.asked, hasLength(3));
+    expect(jsonEncode(gemini.asked.last.body), contains('second option has a fee'));
+    expect(openai.asked, hasLength(1));
+    expect(anthropic.asked, isEmpty);
+    expect(web.searches, ['ticket prices']);
+    expect((await post(direct, {'action': 'newThread'}))['teamPreset'], preset);
+  });
+
+  test('full teams stay complete and automatic plans cannot bypass the chosen participants', () async {
+    final members = [a.id, b.id];
+    final one = {'member': a.id, 'task': 'First'};
+    for (final payload in [
+      {'adaptive': true, 'discuss': true},
+      {'adaptive': 'yes'},
+    ]) {
+      expect((await direct.apply({'action': 'setTeam', 'key': direct.key, 'team': members, ...payload})).status, 409);
+    }
+    for (final (adaptive, invalid) in [
+      (false, {'answer': 'skip everyone'}),
+      (false, {'assignments': [one]}),
+      (true, {'assignments': []}),
+      (true, {'answer': 'skip', 'assignments': [one]}),
+      (true, {'assignments': [one, {...one, 'task': 'Second'}]}),
+      (true, {'assignments': [one, {'member': 'other', 'task': 'Second'}]}),
+    ]) {
+      gemini.replies.add(geminiReply({'text': jsonEncode(invalid)}));
+      await post(direct, {'action': 'send', 'text': 'Compare', 'team': members, 'adaptive': adaptive});
+      final page = await settled(direct);
+      expect(page['team']['failure'], 'plan');
+      expect(page['team']['jobs'], isEmpty);
+    }
+    expect(anthropic.asked, isEmpty);
+    expect(openai.asked, isEmpty);
+    expect(web.searches, isEmpty);
+  });
+
+  test('identical search requests are fetched once and reports survive failed synthesis', () async {
+    final team = ResearchTeam(lead: lead, members: [a, b], turn: 0, search: true, adaptive: true);
+    final queries = <String>[];
+    await expectLater(team.run(
+      question: 'Find schedules',
+      style: '',
+      now: DateTime.now(),
+      current: () => true,
+      changed: () {},
+      lookup: (query) async { queries.add(query); return null; },
+      ask: (member, system, input, {onText}) async {
+        if (member != lead) return 'Available report';
+        if (team.phase == 'planning') return plan.replaceFirst('Ticket prices', 'Rail  timetable');
+        throw StateError('private-error');
+      },
+    ), throwsStateError);
+    expect(queries, ['Rail timetable']);
+    expect(team.view['failure'], 'summary');
+    expect(jsonEncode(team.view), contains('Available report'));
+    expect(jsonEncode(team.view), isNot(contains('private-error')));
+  });
+
   test('one plan, two concurrent workers, one synthesis, no history or device tools shared', () async {
     gemini.replies.add(geminiReply({'text': 'private-history'}));
     await post(direct, {'action': 'send', 'text': 'private-first'});

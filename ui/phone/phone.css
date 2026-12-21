@@ -1964,6 +1964,7 @@ body.work-mode:is([data-view="assistant"], [data-view="settings"]) #phone-list-e
 .work-bot-name { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .work-nav button { min-width: 0; }
 .work-nav[data-tabs="2"] button > span { min-width: 0; }
+.work-team-modes button { padding-inline: var(--space-1); }
 .work-team-member[aria-pressed=true] { box-shadow: inset 0 0 0 var(--rule-width) var(--signal-you-ink); }
 .work-team-member::after { margin-left: auto; content: "○"; }
 .work-team-member[aria-pressed=true]::after { content: "✓"; }

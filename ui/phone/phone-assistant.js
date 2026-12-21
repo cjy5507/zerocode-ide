@@ -4597,7 +4597,9 @@ self.phoneAssistant = function phoneAssistant(context) {
 
   const roster = () => binding?.direct && binding.teamPreset?.lead === binding.agent ? binding.teamPreset : null;
   const activeTeam = () => roster()?.enabled ? roster() : null;
-  const teamPayload = (choice) => ({ team: choice.ids, search: choice.search, discuss: choice.discuss });
+  const teamPayload = ({ ids, search, discuss, adaptive }) => ({
+    team: ids, search, discuss, ...(adaptive ? { adaptive: true } : {}),
+  });
   function toggleTeam() {
     const saved = roster();
     if (!saved) return chooseTeam();
@@ -4628,28 +4630,31 @@ self.phoneAssistant = function phoneAssistant(context) {
     const included = new Set(selected?.ids ?? []);
     const canSearch = canUseTool("web_search");
     let search = canSearch && selected?.search === true;
-    let discuss = selected?.discuss ?? true;
-    function option(label, hint, checked, change) {
-      const control = button("work-choice", node("span", "work-body", t(label),
-        ...(hint ? [node("span", "work-sub", t(hint))] : [])), () => {
-        checked = !checked;
-        control.setAttribute("aria-checked", String(checked));
-        change(checked);
-      });
-      control.setAttribute("role", "switch");
-      control.setAttribute("aria-checked", String(checked));
-      return control;
+    // A saved team keeps the participation the person chose before Auto existed.
+    let mode = !selected || selected.adaptive ? "auto" : selected.discuss ? "debate" : "all";
+    const modes = node("div", "work-tabs work-team-modes");
+    modes.setAttribute("role", "group");
+    modes.setAttribute("aria-label", t("team.mode"));
+    const hint = node("p", "work-sub");
+    hint.setAttribute("aria-live", "polite");
+    for (const name of ["auto", "all", "debate"]) {
+      const pick = button("", t("team." + name), () => { mode = name; refreshApply(); });
+      pick.dataset.mode = name;
+      modes.append(pick);
     }
-    const discussion = option("team.debate", "team.debateHint", discuss, (on) => { discuss = on; });
-    discussion.dataset.discussion = "true";
     const apply = button("work-primary", "", () => {
       if (!apply.isConnected || !included.size) return;
-      void applyTeam({ ids: [...included], search, discuss: included.size > 1 && discuss }, stamp);
+      void applyTeam({ ids: [...included], search, discuss: mode === "debate", adaptive: mode === "auto" }, stamp);
     });
     function refreshApply() {
-      discussion.hidden = included.size < 2;
+      if (included.size < 2 && mode === "debate") mode = "all";
+      for (const pick of modes.children) {
+        pick.hidden = pick.dataset.mode === "debate" && included.size < 2;
+        pick.setAttribute("aria-pressed", String(mode === pick.dataset.mode));
+      }
+      hint.textContent = t(`team.${mode}Hint`);
       apply.disabled = !included.size;
-      apply.textContent = t("team.apply", { n: included.size + 1 });
+      apply.textContent = mode === "auto" ? t("team.applyAuto") : t("team.apply", { n: included.size + 1 });
     }
     const choices = members.map((member) => {
       const row = button("work-choice work-team-member", member.name, () => {
@@ -4663,12 +4668,17 @@ self.phoneAssistant = function phoneAssistant(context) {
       row.setAttribute("aria-pressed", String(included.has(member.id)));
       return row;
     });
-    const web = option("team.search", "", search, (on) => { search = on; });
+    const web = button("work-choice", t("team.search"), () => {
+      search = !search;
+      web.setAttribute("aria-checked", String(search));
+    });
     web.dataset.teamSearch = "true";
+    web.setAttribute("role", "switch");
+    web.setAttribute("aria-checked", String(search));
     refreshApply();
-    sheet(t("team.title"), title, ...choices,
-      ...(canSearch ? [web] : [node("p", "work-sub", t("team.noSearch"))]),
-      discussion, node("p", "work-sub", t("team.notice")), apply);
+    sheet(t("team.title"), title, ...choices, modes, hint,
+      canSearch ? web : node("p", "work-sub", t("team.noSearch")),
+      node("p", "work-sub", t("team.notice")), apply);
   }
 
   // Keep each speaker's node across deltas. Only the spoken text streams.
@@ -4681,6 +4691,8 @@ self.phoneAssistant = function phoneAssistant(context) {
     const thread = node("div", "work-team-thread");
     const panel = node("details", "work-team", header, thread);
     panel.open = true;
+    let inspected = false;
+    panel.addEventListener("click", () => { inspected = true; }, { once: true });
     let sources = null;
     const members = new Map();
     const speaker = (key, id, name, replyTo) => {
@@ -4709,6 +4721,11 @@ self.phoneAssistant = function phoneAssistant(context) {
     let lastSources = "";
     function update(data) {
       panel.dataset.phase = data.phase;
+      // Leave a reader's inspection, focus and selection alone when the answer arrives.
+      if (data.phase === "done" && !inspected && sticky.pinned() &&
+          !panel.contains(document.activeElement) && !panel.contains(document.getSelection()?.anchorNode)) {
+        panel.open = false;
+      }
       status.textContent = t("team." + data.phase);
       const lines = [];
       if (data.jobs.some((job) => job.task)) {
@@ -5004,7 +5021,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       teamButton.setAttribute("aria-pressed", String(!!choice));
       teamButton.setAttribute("aria-label", label);
       teamButton.title = label;
-      teamButton.lastElementChild.textContent = n ? String(n) : "";
+      teamButton.lastElementChild.textContent = choice?.adaptive ? t("team.auto") : n ? String(n) : "";
     }
     const problem = draftIssue(text.trim());
     const busy = pending || asking || binding?.inCall || checking === "call";
@@ -5197,7 +5214,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       if (!optionsDialog?.isConnected) adopt(value);
       const page = value.page;
       styleUpdated = binding.direct && page.styleUpdated === true && page.status === "idle";
-      const team = binding.direct && Array.isArray(page.team?.jobs) ? page.team : null;
+      const team = binding.direct && Array.isArray(page.team?.jobs) && page.team.jobs.length ? page.team : null;
       const signature = team ? JSON.stringify(team) : null;
       const teamChanged = signature !== (teamReport?.signature ?? null);
       if (!team) teamReport = null;
@@ -5248,7 +5265,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       // finished between polls. A resumed conversation starts a fresh list.
       const final = page.events.at(-1);
       if (page.status === "idle" && final?.role === "assistant" && activitySteps.length &&
-          (page.summarized || activitySteps.some(label => ![t("assistant.preparing"), t("assistant.writing"), t("team.done")].includes(label)))) {
+          (page.summarized || !team && activitySteps.some(label => ![t("assistant.preparing"), t("assistant.writing"), t("team.done")].includes(label)))) {
         final.activities = activitySteps.slice();
       }
       turns.push(...page.events);
@@ -5260,7 +5277,10 @@ self.phoneAssistant = function phoneAssistant(context) {
       else if (["failed", "ended"].includes(page.status)) {
         const reason = String(page.failure || "").split(":", 1)[0];
         const known = ["auth", "rate", "network", "disabled", "stream", "http"];
-        failure = reason === "noLocation" ? "team.noLocation" : reason === "team" ? "team.failed" : binding.direct
+        const stage = page.team?.failure;
+        failure = reason === "noLocation" ? "team.noLocation"
+          : reason === "team" ? (["plan", "reports", "summary"].includes(stage) ? `team.failed.${stage}` : "team.failed")
+          : binding.direct
           ? (known.includes(reason) ? `assistant.${reason}` : "assistant.phoneUnavailable")
           : "assistant.unavailable";
       }
