@@ -3626,6 +3626,8 @@
   --chat-sheet-edge: var(--edge-rule);
   --chat-divider: var(--gray-300);
   --chat-work-ink: var(--ink-mist);
+  --chat-send-bg: var(--ink-chalk);
+  --chat-send-ink: var(--surface-deck);
   /* On paper the accent alone read 4.22:1 on the page (t-82195 C11): a link
    * leans 78% of the way the step's argument always did, 5.75:1, and the
    * argument is the link's ink. */
