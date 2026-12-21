@@ -17354,17 +17354,27 @@ body.mod-held .term-link,
   --helper-gutter: var(--chat-list-pad-x);
 }
 
-.worker-view.is-chat-page:not(.is-helper-page) {
-  container-type: size;
+/* Scope the shared chat surfaces here. The terminal also reads --chat-ground at the root. */
+.worker-view.is-chat-page,
+.file-view.newchat-view {
   --chat-ground: var(--chat-page-ground);
-  --chat-list-pad-bottom: var(--space-6);
   --chat-divider: var(--chat-page-rule);
   --chat-sheet-bg: var(--chat-page-sheet);
   --chat-sheet-edge: var(--chat-page-rule);
-  --chat-person-pad-top: var(--space-2);
+  --chat-result-hover: color-mix(in srgb, var(--ink-mist) 8%, var(--chat-ground));
+}
+
+/* The box a conversation starts in is the box it goes on in. */
+.worker-view.is-chat-page:not(.is-helper-page),
+.file-view.newchat-view {
   --chat-send-size: var(--chat-page-send);
   --chat-radius-composer: var(--chat-page-radius);
-  --chat-result-hover: color-mix(in srgb, var(--ink-mist) 8%, var(--chat-ground));
+}
+
+.worker-view.is-chat-page:not(.is-helper-page) {
+  container-type: size;
+  --chat-list-pad-bottom: var(--space-6);
+  --chat-person-pad-top: var(--space-2);
 }
 
 .worker-view.is-short-chat:not(.is-helper-page) {
@@ -17376,11 +17386,13 @@ body.mod-held .term-link,
   border: 0;
 }
 
-/* The one thing that changes per agent: the accent. The four CLIs the
- * catalog voices wear their own; every other agent — Kimi, Grok, the next
- * one — wears the window's, so the rest of the page is uniform. */
+/* Agent accents stay local to their pages. Only Claude changes the send arrow. */
 .newchat-view[data-agent="claude"],
-.worker-view[data-agent="claude"] { --chat-accent: var(--agent-accent-claude); --chat-send-bg: var(--agent-send-claude); }
+.worker-view[data-agent="claude"] {
+  --chat-accent: var(--agent-accent-claude);
+  --chat-send-bg: var(--agent-send-claude);
+  --chat-send-ink: var(--agent-send-ink-claude);
+}
 .newchat-view[data-agent="codex"],
 .worker-view[data-agent="codex"] { --chat-accent: var(--agent-accent-codex); }
 .newchat-view[data-agent="zo"],
@@ -18216,7 +18228,7 @@ details.worker-command {
   position: sticky;
   top: 0;
   z-index: 1;
-  background: var(--chat-code-bar-bg);
+  background: var(--chat-code-bg);
 }
 
 /* A long block stands folded at `--chat-code-clip` until its door is pressed;
@@ -21557,21 +21569,25 @@ button.worker-composer-pill:hover {
   color: var(--ink-chalk);
 }
 
-/* 흰 원형 보내기 — 아이콘만, 이름은 aria-label. */
+/* 새 대화와 진행 중인 대화가 같은 전송 버튼을 쓴다. */
 .worker-composer-send {
   display: inline-flex;
+  flex: none;
   align-items: center;
   justify-content: center;
   width: var(--chat-send-size);
   height: var(--chat-send-size);
   padding: 0;
   border: 0;
-  /* The extension's send: a 26px square with 5px corners in the agent's
-   * colour, ivory on it (2.1.278 `sendButton`). */
   border-radius: var(--chat-radius-send);
   background: var(--chat-send-bg);
   color: var(--chat-send-ink);
   cursor: pointer;
+  transition: background var(--motion-fast) var(--ease-standard);
+}
+
+.worker-composer-send:not(.is-stop):hover:where(:enabled) {
+  background: color-mix(in srgb, var(--chat-send-bg) 86%, var(--chat-ground));
 }
 
 /* A send that cannot be pressed says so with its hand and its strength, as the queue's buttons do
@@ -66984,11 +67000,6 @@ body.sftp-active #ask-scrim { z-index: var(--sftp-confirm-layer); }
 
 /* The composer grows in its own column. A queue, a permission selector
  * or a compact pane keeps the full row for editing. */
-.is-chat-page .worker-composer {
-  --chat-send-bg: var(--ink-chalk);
-  --chat-send-ink: var(--surface-deck);
-}
-
 .is-chat-page .worker-composer-box {
   padding-block: var(--space-2);
 }
@@ -67081,16 +67092,10 @@ body.sftp-active #ask-scrim { z-index: var(--sftp-confirm-layer); }
   display: none;
 }
 
-.is-chat-page .worker-composer-send:not(.is-stop) {
-  flex: none;
-  transition: background var(--motion-fast) var(--ease-standard);
-}
-
-.is-chat-page .worker-composer-send:not(.is-stop):hover:enabled {
-  background: color-mix(in srgb, var(--chat-send-bg) 86%, var(--chat-ground));
-}
-
 .worker-composer-send.is-queue {
+  /* Small text needs more contrast than an icon on Claude's clay. */
+  --chat-send-bg: var(--ink-chalk);
+  --chat-send-ink: var(--surface-deck);
   width: auto;
   padding-inline: var(--space-3);
   gap: var(--space-1);

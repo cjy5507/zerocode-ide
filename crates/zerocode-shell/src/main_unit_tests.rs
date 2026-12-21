@@ -23710,7 +23710,6 @@ fn the_helper_page_speaks_from_its_catalogs_and_paints_from_its_tokens() {
         "list-pad-top",
         "list-pad-bottom",
         "person-pad-top",
-        "person-pad-bottom",
         "status-h",
         "status-in",
         // A step is one line (t-15682): the row, the column of its dot and its
@@ -23723,7 +23722,6 @@ fn the_helper_page_speaks_from_its_catalogs_and_paints_from_its_tokens() {
         "actions-h",
         "actions-gap",
         "copy-size",
-        "copy-pad",
         "composer-pad-y",
         "composer-pad-x",
         "composer-max-h",
@@ -23743,10 +23741,8 @@ fn the_helper_page_speaks_from_its_catalogs_and_paints_from_its_tokens() {
         "diff-leading",
         "user-clip-h",
         "user-clip-fade",
-        // The approved conversation (t-22100): its flat panels, the person's
-        // measure, the turn rail, the head's running dot, a shell step's lines,
-        // the stack's box.
-        "panel-radius",
+        // The approved conversation (t-22100): the person's measure, the turn
+        // rail, the head's running dot, a shell step's lines, the stack's box.
         "said-max",
         "turn-rail-w",
         "turn-tick-w",
@@ -24027,7 +24023,6 @@ fn the_conversation_wears_the_extensions_own_measures() {
         ("chat-gutter", rule("timelineMessage", "padding-left")),
         ("chat-rail-dot-x", rule("timelineMessage:before", "left")),
         ("chat-dot", rule("timelineMessage:before", "width")),
-        ("chat-rail-x", rule("timelineMessage:after", "left")),
         ("chat-row-pad", rule("message", "--message-padding-top")),
         ("chat-radius-bubble", var("--corner-radius-medium")),
         ("chat-bubble-pad-y", nth(rule("userMessage", "padding"), 0)),
@@ -24049,10 +24044,6 @@ fn the_conversation_wears_the_extensions_own_measures() {
         (
             "chat-person-pad-top",
             rule("message.stickyHeader", "padding-top"),
-        ),
-        (
-            "chat-person-pad-bottom",
-            rule("message.stickyHeader", "padding-bottom"),
         ),
         ("chat-send-size", rule("sendButton", "width")),
         ("chat-radius-send", rule("sendButton", "border-radius")),
@@ -24078,10 +24069,6 @@ fn the_conversation_wears_the_extensions_own_measures() {
         (
             "chat-copy-size",
             rule("assistantActions copyResponseButton", "width"),
-        ),
-        (
-            "chat-copy-pad",
-            rule("assistantActions copyResponseButton", "padding"),
         ),
         ("chat-radius-small", var("--corner-radius-small")),
         ("chat-radius-composer", var("--corner-radius-large")),
@@ -24146,7 +24133,7 @@ fn the_conversation_wears_the_extensions_own_measures() {
         ),
         ("agent-accent-claude", var("--app-claude-orange")),
         ("agent-send-claude", var("--app-claude-clay-button-orange")),
-        ("chat-send-ink", var("--app-claude-ivory")),
+        ("agent-send-ink-claude", var("--app-claude-ivory")),
     ];
     // A token may name a scale step (`var(--radius-xl)`); it is read at the
     // step's own value, one hop.
