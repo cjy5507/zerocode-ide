@@ -17993,13 +17993,13 @@ for (const mark of navMarks) navMarkShown.observe(mark, { attributes: true, attr
  * conversations the person has open, sorted by the three questions T3 Code's
  * list answers at a glance: what waits for me, what is at work, what ended
  * today. A row is its agent's mark — the project's two letters for one
- * without an agent — ringed in the project's mark colour when it has one,
- * the conversation's name — the ledger's task, the session's name, the
- * agent's (`agentRowPrimary`) — its project and branch, and how long ago,
- * or for a wait, what it waits for. It reads only what the window already
- * holds — the panes' hook states, clocks and names through `worktreeAgentRows`,
- * the questions through `yourTurns` — and repaints on the beat the cards do
- * (`flushAgentPaint`); nothing new is polled.
+ * without an agent —, the conversation's name — the ledger's task, the
+ * session's name, the agent's (`agentRowPrimary`) — its project and branch,
+ * and at its end what it waits for or how long ago it ended (`chatRowWord`).
+ * It reads only what the window already holds — the panes' hook states,
+ * clocks and names through `worktreeAgentRows`, the questions through
+ * `yourTurns` — and repaints on the beat the cards do (`flushAgentPaint`);
+ * nothing new is polled.
  *
  * Only the person's conversations stand here: a pane the ledger seated a task
  * on is a worker its coordinator's card and the board show, and a helper or a
@@ -18145,6 +18145,14 @@ function chatListWaitWord(waitKind) {
   return entry ? t(entry.key, entry.word) : t("chatList.waitYou", "나를 기다림");
 }
 
+/* What stands at a row's end: what it waits for, or how long ago it ended. A row at work says nothing there — its
+ * group's head says it, and a pane's clock counts from the pane's birth, not its turn's (`agentRowAt`): after a
+ * restart every row at work said the same time. */
+function chatRowWord(said, waitKind, at, now) {
+  if (said === "waiting") return chatListWaitWord(waitKind);
+  return said === "working" ? "" : shortAgo(at, now);
+}
+
 function resolveChatPlace(path, fallbackBranchToBasename = false, cache = null) {
   const cacheKey = cache ? `${fallbackBranchToBasename ? "1" : "0"}${CHAT_LIST_SEP}${path ?? ""}` : "";
   if (cache && cache.has(cacheKey)) return cache.get(cacheKey);
@@ -18152,7 +18160,6 @@ function resolveChatPlace(path, fallbackBranchToBasename = false, cache = null) 
   const worktree = worktreeAt(path);
   const place = {
     project: project?.name ?? (path ? basename(path) : ""),
-    mark: project?.mark_color ?? "",
     branch: worktree ? worktreeDisplayName(worktree) : (fallbackBranchToBasename && path ? basename(path) : ""),
   };
   if (cache) cache.set(cacheKey, place);
@@ -18231,9 +18238,8 @@ function chatListGroups(now = Date.now()) {
         title: agentRowPrimary(row, state),
         agent: row.agent ?? "",
         project: place.project,
-        mark: place.mark,
         branch: place.branch,
-        word: waiting ? chatListWaitWord(waitKind) : shortAgo(at, now),
+        word: chatRowWord(said, waitKind, at, now),
         card,
       }, noteState);
       if (card) placed.add(yourTurnKey(card));
@@ -18265,9 +18271,8 @@ function chatListGroups(now = Date.now()) {
       title: run.firstLine || first.split("\n", 1)[0] || run.name || agentName(run.agent),
       agent: run.agent ?? "",
       project: place.project,
-      mark: place.mark,
       branch: place.branch,
-      word: said === "waiting" ? chatListWaitWord(waitKind) : shortAgo(at, now),
+      word: chatRowWord(said, waitKind, at, now),
       card: null,
     }, noteState);
   }
@@ -18289,7 +18294,6 @@ function chatListGroups(now = Date.now()) {
       title: card.heading || agentName(card.agent),
       agent: card.agent ?? "",
       project: place.project,
-      mark: place.mark,
       branch: place.branch,
       word: chatListWaitWord(waitKind),
       card,
@@ -18531,7 +18535,6 @@ function chatRowShape(row) {
     row.waitKind ?? "",
     row.agent,
     row.project,
-    row.mark,
     row.branch,
     chatListNotes.pinned.has(row.key) ? "1" : "0",
     row.card ? yourTurnKey(row.card) : "",
@@ -18588,7 +18591,7 @@ function standChatRow(held, row) {
     held.set(row.key, node);
   }
   node.__row = row;
-  writeTextContent(node.__word, row.word);
+  if (node.__word) writeTextContent(node.__word, row.word);
   writeTextContent(node.__title, row.title);
   if (node.__tipWord !== row.word || node.__tipTitle !== row.title) {
     const tip = chatRowTip(row);
@@ -18662,10 +18665,6 @@ function chatRowNode(row) {
   } else {
     mono.textContent = row.project ? initialsOf(row.project) : "";
   }
-  if (row.mark) {
-    mono.classList.add("is-marked");
-    mono.style.setProperty("--repo-mark", row.mark);
-  }
   const body = document.createElement("span");
   body.className = "chat-row-body";
   const title = document.createElement("span");
@@ -18675,10 +18674,14 @@ function chatRowNode(row) {
   sub.className = "chat-row-sub";
   sub.textContent = [...new Set([row.project, row.branch].filter(Boolean))].join(" · ");
   body.append(title, sub);
-  const word = document.createElement("span");
-  word.className = "chat-row-word";
-  word.textContent = row.word;
-  open.append(mono, body, word);
+  open.append(mono, body);
+  let word = null;
+  if (row.word) {
+    word = document.createElement("span");
+    word.className = "chat-row-word";
+    word.textContent = row.word;
+    open.append(word);
+  }
   open.dataset.tip = chatRowTip(row);
   open.setAttribute("aria-label", open.dataset.tip);
   // What a paint writes in place (`standChatRow`).
@@ -19384,7 +19387,7 @@ function paintNewChatRecent(section) {
     face.classList.add("newchat-recent-face");
     const title = newChatNode("span", "newchat-recent-title", row.title);
     const where = newChatNode("span", "newchat-recent-where", row.project ? `${row.project} · ${row.branch}` : row.branch);
-    const said = state === "working" ? `${t("chatList.working", "작업 중")} · ${row.word}` : row.word;
+    const said = state === "working" ? t("chatList.working", "작업 중") : row.word;
     const word = newChatNode("span", "newchat-recent-word", said);
     // The mark's shape is drawn; its state is read in the row's name.
     const named = state === "done" ? `${t("newChat.ended", "끝남")} · ${row.word}` : said;

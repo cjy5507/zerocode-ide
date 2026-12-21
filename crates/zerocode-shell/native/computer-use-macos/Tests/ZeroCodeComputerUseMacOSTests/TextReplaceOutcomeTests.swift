@@ -464,4 +464,161 @@ final class TextReplaceOutcomeTests: XCTestCase {
             XCTAssertTrue(redacted["actualPreview"] is NSNull, "actualPreview must be redacted on \(failure.rawValue)")
         }
     }
+
+    /// The poll `setValue` runs after a write, as main.swift wires it: each
+    /// read is judged by `compare(readback:)`, each stop by `countsAsSettled`,
+    /// on the keyboard guard's 350 ms settle in 50 ms polls. The clock moves
+    /// only when the poll sleeps or a hook moves it.
+    private final class SetValuePoll {
+        let coercion: AttributeValueCoercion
+        let textEntry: Bool
+        /// What each read of the field finds, `nil` for a read that failed; the last one repeats.
+        let script: [CFTypeRef?]
+        var reads = 0
+        var sleeps: [Int] = []
+        var clockMs = 1_000
+        var windowValid = true
+        var cancelled = false
+        var afterRead: (SetValuePoll) -> Void = { _ in }
+        var afterSleep: (SetValuePoll) -> Void = { _ in }
+
+        init(readableBefore: Bool = true, textEntry: Bool = true, script: [CFTypeRef?]) {
+            coercion = AttributeValueCoercion(existingValue: readableBefore ? "old" as CFString : nil, requested: "new")
+            self.textEntry = textEntry
+            self.script = script
+        }
+
+        func run(deadlineMs: Int? = nil) -> TextReplaceOutcome.SettledPoll<AttributeValueCoercion.ReadbackComparison> {
+            TextReplaceOutcome.settlePoll(
+                settleMs: 350,
+                pollMs: 50,
+                deadlineMs: deadlineMs,
+                read: {
+                    reads += 1
+                    let found = script[min(reads, script.count) - 1]
+                    afterRead(self)
+                    return coercion.compare(readback: found)
+                },
+                matches: { coercion.countsAsSettled($0, textEntry: textEntry) },
+                isWindowValid: { windowValid },
+                isCancelled: { cancelled },
+                nowMs: { clockMs },
+                sleepMs: { step in
+                    sleeps.append(step)
+                    clockMs += step
+                    afterSleep(self)
+                }
+            )
+        }
+    }
+
+    /// 2026-12, a web search field on a busy machine: the first read after
+    /// `AXSetValue` failed, the poll took that failure for its end, and the
+    /// batch withheld its Return.
+    func testSetValuePollReadsAgainWhenTheFirstReadFailsOnATextFieldReadableBefore() {
+        let poll = SetValuePoll(script: [nil, "new" as CFString])
+        let settled = poll.run()
+        XCTAssertEqual(settled.value, .match(actualPreview: "new"))
+        XCTAssertFalse(settled.aborted)
+        XCTAssertEqual(poll.reads, 2)
+        XCTAssertEqual(poll.sleeps, [50])
+    }
+
+    func testSetValuePollEndsUnsupportedWhenEveryReadFailsForTheWholeBudget() {
+        // A failed read, then a value that cannot be decoded for the rest of the budget:
+        // reads at 0, 50, … 350 ms, never a match.
+        let poll = SetValuePoll(script: [nil, ["new"] as CFArray])
+        let settled = poll.run()
+        XCTAssertEqual(settled.value, .unsupported)
+        XCTAssertFalse(settled.aborted)
+        XCTAssertEqual(poll.reads, 8)
+        XCTAssertEqual(poll.sleeps, Array(repeating: 50, count: 7))
+    }
+
+    func testSetValuePollStopsAtTheFirstFailedReadWhenTheFieldWasUnreadableBefore() {
+        let poll = SetValuePoll(readableBefore: false, script: [nil, "new" as CFString])
+        let settled = poll.run()
+        XCTAssertEqual(settled.value, .unsupported)
+        XCTAssertEqual(poll.reads, 1)
+        XCTAssertEqual(poll.sleeps, [])
+    }
+
+    func testSetValuePollStopsAtTheFirstFailedReadOnAFieldThatIsNotTextEntry() {
+        let poll = SetValuePoll(textEntry: false, script: [nil, "new" as CFString])
+        let settled = poll.run()
+        XCTAssertEqual(settled.value, .unsupported)
+        XCTAssertEqual(poll.reads, 1)
+        XCTAssertEqual(poll.sleeps, [])
+    }
+
+    func testSetValuePollReturnsAtOnceWhenTheFirstReadMatches() {
+        for readableBefore in [true, false] {
+            for textEntry in [true, false] {
+                let poll = SetValuePoll(readableBefore: readableBefore, textEntry: textEntry, script: ["new" as CFString])
+                let settled = poll.run()
+                XCTAssertEqual(settled.value, .match(actualPreview: "new"), "readable \(readableBefore), text entry \(textEntry)")
+                XCTAssertEqual(poll.reads, 1)
+                XCTAssertEqual(poll.sleeps, [])
+            }
+        }
+    }
+
+    func testSetValuePollKeepsReadingThroughAMismatchAfterAFailedRead() {
+        let poll = SetValuePoll(script: [nil, "ne" as CFString, "new" as CFString])
+        let settled = poll.run()
+        XCTAssertEqual(settled.value, .match(actualPreview: "new"))
+        XCTAssertEqual(poll.reads, 3)
+        XCTAssertEqual(poll.sleeps, [50, 50])
+    }
+
+    func testSetValuePollEndsMismatchedWhenTheFieldNeverReadsAsWritten() {
+        for readableBefore in [true, false] {
+            for textEntry in [true, false] {
+                let poll = SetValuePoll(readableBefore: readableBefore, textEntry: textEntry, script: ["ne" as CFString])
+                let settled = poll.run()
+                XCTAssertEqual(settled.value, .mismatch(actualPreview: "ne"), "readable \(readableBefore), text entry \(textEntry)")
+                XCTAssertEqual(poll.reads, 8)
+                XCTAssertEqual(poll.sleeps, Array(repeating: 50, count: 7))
+            }
+        }
+    }
+
+    func testSetValuePollNeverVerifiesAMatchThatArrivesAfterTheBudgetOrTheDeadline() {
+        // The second read matches but finishes 400 ms in, past the 350 ms budget.
+        let pastBudget = SetValuePoll(script: [nil, "new" as CFString])
+        pastBudget.afterRead = { if $0.reads == 2 { $0.clockMs += 400 } }
+        let late = pastBudget.run()
+        XCTAssertNil(late.value)
+        XCTAssertFalse(late.aborted)
+        XCTAssertEqual(pastBudget.reads, 2)
+
+        // The deadline is 200 ms out and the second read finishes after it.
+        let pastDeadline = SetValuePoll(script: [nil, "new" as CFString])
+        pastDeadline.afterRead = { if $0.reads == 2 { $0.clockMs += 200 } }
+        let expired = pastDeadline.run(deadlineMs: 1_200)
+        XCTAssertNil(expired.value)
+        XCTAssertFalse(expired.aborted)
+        XCTAssertEqual(pastDeadline.reads, 2)
+    }
+
+    func testSetValuePollClearsTheValueWhenTheWindowChangesOrTheActionIsCancelled() {
+        // The window changes during the read that matches: the match is not kept.
+        let moved = SetValuePoll(script: [nil, "new" as CFString])
+        moved.afterRead = { if $0.reads == 2 { $0.windowValid = false } }
+        let windowChanged = moved.run()
+        XCTAssertTrue(windowChanged.windowChanged)
+        XCTAssertTrue(windowChanged.aborted)
+        XCTAssertNil(windowChanged.value)
+        XCTAssertEqual(moved.reads, 2)
+
+        // The person or the operator stops the action while the poll waits to read again.
+        let stopped = SetValuePoll(script: [nil, "new" as CFString])
+        stopped.afterSleep = { $0.cancelled = true }
+        let cancelled = stopped.run()
+        XCTAssertTrue(cancelled.cancelled)
+        XCTAssertTrue(cancelled.aborted)
+        XCTAssertNil(cancelled.value)
+        XCTAssertEqual(stopped.reads, 1)
+        XCTAssertEqual(stopped.sleeps, [50])
+    }
 }

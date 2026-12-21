@@ -4088,7 +4088,7 @@ fn build_acp_prompt_blocks(
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
     use zerocode_core::hook::Phase;
 
@@ -6137,4 +6137,12 @@ pub(crate) mod tests {
         assert_eq!(payload["message"]["role"], "user");
         assert_eq!(payload["message"]["content"], "hello warm agy");
     }
+}
+
+// A module, declared after the tests module: the source contracts read this
+// file's shipped half up to the tests module's fence, and clippy accepts only
+// modules after it.
+#[cfg(all(test, unix))]
+pub(crate) mod test_support {
+    pub(crate) use super::tests::{fake_wire_cli, quiet_news};
 }

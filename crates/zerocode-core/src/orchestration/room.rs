@@ -82,6 +82,12 @@ pub struct RoomMark {
 pub struct PeerPane {
     /// `team/pane`, as the pane's own `pane:` address carries it.
     pub seat: String,
+    /// The pane's terminal number in the window: the one its messages say
+    /// (「터미널 5」) and 「터미널 ID 복사」 hands the person. A pane the person
+    /// names by a number is found by this one — never by the pane id in
+    /// `seat`, which is the pane's place in its own team: every team's first
+    /// pane is `%1`.
+    pub term: u32,
     /// The catalog id of the agent running there, when the window knows it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,

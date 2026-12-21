@@ -10535,6 +10535,13 @@ fn an_agent_that_left_its_shell_behind_stops_being_drawn_as_running() {
             && dropping.contains(concat!("\"hook", ":subagent\",")),
         "the shared roster door lost the remove or the emit:\n{dropping}"
     );
+    // 그리고 그 행들이 가리키던 중첩 실행도 같은 문에서 잊는다. 행만 지우면
+    // 끝을 말하지 못한 실행이 실행 표에 남아, 그 판에 그 벤더의 실행이 아직
+    // 돈다고 답한다(`speaks_for_its_pane`의 `nested_run_live`).
+    assert!(
+        dropping.contains(".retain(|_, seat| seat.0 != term);"),
+        "the shared roster door drops the rows and keeps their runs:\n{dropping}"
+    );
 
     // Only panes that CLAIM something are asked about — including the one
     // the board draws as working off a live shell alone, which is the

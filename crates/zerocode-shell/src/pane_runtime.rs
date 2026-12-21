@@ -3401,7 +3401,16 @@ pub(super) fn publish_owed_rosters(app: &AppHandle) {
 /// end a roster wholesale — the departed-agent sweep above, and a session
 /// boundary (a new process owns the pane, and the helpers belonged to the
 /// conversation that ended).
+///
+/// And the nested runs those rows stood for. A run is a row here and an entry
+/// in the run table, and a run whose call never said its end (its agent left
+/// in the middle of it) kept the entry after its row went: by that entry the
+/// pane still had a run of that vendor in flight, and the reports of an agent
+/// of that vendor started next in the same shell were taken for the run's.
 pub(super) fn clear_pane_subagents(app: &AppHandle, term: TermId) {
+    app.state::<AppState>()
+        .workers()
+        .retain(|_, seat| seat.0 != term);
     // A parked all-clear goes with the roster that was holding it: the sweep
     // means the agent left, the boundary means a new conversation owns the
     // pane, and replaying a dead turn's Done into either would ring about

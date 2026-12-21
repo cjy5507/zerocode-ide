@@ -21363,9 +21363,10 @@ pub const VERBS: &[(&str, &str, Doing)] = &[
     ),
     (
         room::PEERS_VERB,
-        "· the agent panes open in this project — address, agent, title, folder, \
-         working/idle, and the run each one sits in; a pane no run holds writes to them \
-         through the project's room with send/ask --to pane:<team>/<pane>",
+        "· the agent panes open in this project — address, terminal number (`term`: the \
+         number the person names a pane by, never the %N of its address), agent, title, \
+         folder, working/idle, and the run each one sits in; a pane no run holds writes to \
+         them through the project's room with send/ask --to pane:<team>/<pane>",
         Doing::FreshRead,
     ),
     (

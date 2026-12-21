@@ -3522,11 +3522,7 @@ final class Provider {
             read: {
                 coercion.compare(readback: rawAttributeValue(record.element, kAXValueAttribute as String))
             },
-            matches: { comparison in
-                guard let comparison else { return true }
-                if case .mismatch = comparison { return false }
-                return true
-            },
+            matches: { coercion.countsAsSettled($0, textEntry: MarkPin.textEntryRoles.contains(record.role)) },
             isSameFocus: { true },
             isWindowValid: { (try? self.requireValueWindow(found, in: snapshot)) != nil },
             isCancelled: {
