@@ -581,6 +581,7 @@ fn rejects_unexpected_arguments_for_no_arg_commands() {
     let error = parse_error_message("/help now");
     assert!(error.contains("Unexpected arguments for /help."));
     assert!(error.contains("  Usage            /help"));
+    assert!(error.contains("  Category         Session & visibility"));
 }
 
 #[test]
@@ -626,7 +627,6 @@ fn rejects_missing_required_arguments() {
 
     // then
     assert!(error.contains("Usage: /teleport <symbol-or-path>"));
-    assert!(error.contains("  Category         Discovery & debugging"));
 }
 
 #[test]
@@ -643,7 +643,6 @@ fn rejects_invalid_session_and_plugin_shapes() {
     assert!(session_error.contains("Usage: /session switch <session-id>"));
     assert!(session_error.contains("/session"));
     assert!(plugin_error.contains("Usage: /plugin list"));
-    assert!(plugin_error.contains("Aliases          /plugins, /marketplace"));
 }
 
 #[test]
@@ -763,12 +762,6 @@ fn registers_ship_with_required_verbatim_commit_message() {
         .expect_err("ship requires a commit message")
         .to_string();
     assert!(error.contains("  Usage            /ship <commit-message>"));
-
-    let spec = crate::slash_help::find_slash_command_spec("ship").expect("ship registered");
-    assert_eq!(spec.category, crate::CommandCategory::Workspace);
-    assert_eq!(spec.argument_hint, Some("<commit-message>"));
-    assert_eq!(spec.summary, "Run gates, commit captured changes, and push");
-    assert!(render_slash_command_help().contains("/ship <commit-message>"));
 }
 
 #[test]
@@ -789,19 +782,12 @@ fn registers_hunks_without_changing_review() {
             scope: Some("staged changes".to_string())
         }))
     );
-    let spec = crate::slash_help::find_slash_command_spec("hunks").expect("hunks registered");
-    assert_eq!(spec.category, crate::CommandCategory::Analysis);
-    assert_eq!(spec.argument_hint, None);
-    assert_eq!(
-        spec.summary,
-        "Review hunk attribution and accept/reject changes"
-    );
 }
 
 #[test]
 fn renders_help_from_shared_specs() {
     let help = render_slash_command_help();
-    assert!(help.contains("Start here        /status, /diff, /agents, /skills, /commit"));
+    assert!(help.contains("Start here        /status, /diff"));
     assert!(help.contains("[resume]          also works with --resume SESSION.jsonl"));
     assert!(help.contains("Session & visibility"));
     assert!(help.contains("Workspace & git"));
@@ -809,105 +795,72 @@ fn renders_help_from_shared_specs() {
     assert!(help.contains("Analysis & automation"));
     assert!(help.contains("/help"));
     assert!(help.contains("/status"));
+    assert!(help.contains("aliases: /stats, /summary"));
     assert!(help.contains("/sandbox"));
     assert!(help.contains("/compact"));
-    assert!(help.contains("/bughunter [scope]"));
-    assert!(help.contains("/commit"));
-    assert!(help.contains("/pr [context]"));
-    assert!(help.contains("/issue [context]"));
-    assert!(help.contains("/ultraplan [task]"));
-    assert!(help.contains("/council [task]"));
-    assert!(help.contains("/distill [topic]"));
-    assert!(help.contains("/teleport <symbol-or-path>"));
-    assert!(help.contains("/debug-tool-call"));
     assert!(help.contains("/model [model]"));
     assert!(help.contains("/permissions [read-only|workspace-write|danger-full-access]"));
     assert!(help.contains("/clear [--confirm]"));
-    assert!(help.contains("/cost"));
     assert!(help.contains("/resume <session-path>"));
-    assert!(help.contains("/config [env|hooks|model|plugins]"));
-    assert!(help.contains("/mcp [list|show <server>|auth [list|<server>]|logout <server>|help]"));
-    assert!(help.contains("/memory"));
-    assert!(help.contains("/init"));
     assert!(help.contains("/diff"));
-    assert!(help.contains("/version"));
     assert!(help.contains("/export [file]"));
-    assert!(help.contains("/session [list|switch <session-id>|fork [branch-name]]"));
-    assert!(help.contains("/name [name]"));
-    assert!(help.contains("/sandbox"));
-    assert!(help.contains(
-        "/plugin [list|install <path>|enable <name>|disable <name>|uninstall <id>|update <id>]"
-    ));
-    assert!(help.contains("aliases: /plugins, /marketplace"));
-    assert!(help.contains("/agents [list|help]"));
-    assert!(help.contains("/inbox"));
-    assert!(help.contains("aliases: /teaminbox"));
-    assert!(help.contains("/skills [list|install <path>|help]"));
     assert!(!help.contains("/rename <name>"));
-    assert!(!help.contains("/desktop"));
-    // Lane B added 23 catalog-parity stubs to the spec table.
-    // +1 for the /goal session command.
-    // +1 for the /reload-context command.
-    // +1 for the /council orchestration command.
-    // +1 for the /distill skill draft command.
-    // +1 for the /tools runtime toggle modal.
-    // +1 for the /audit tool-ledger view.
-    // +1 for the /deep deep-lane gate toggle.
-    // +1 for the /auto reactive auto-verify toggle.
-    // +1 for the /loop session-local scheduler command.
-    // +1 for the /dump transcript pager/editor escape hatch.
-    // +1 for the /inbox TeamInbox viewer/report.
-    // +1 for the /hunks attribution review modal.
-    assert!(help.contains("/dump [edit]"));
-    // +1 for the /restart re-exec command (Control category).
-    assert!(help.contains("/restart"));
-    assert!(help.contains("/remote [start|status|qr|rotate|stop|approve <code>|deny <code>]"));
-    // -23 in 2026-07: the never-implemented catalog stubs were removed
-    // (/voice /color /tag /stickers + 16 Lane-B leftovers), /stats and
-    // /summary folded into /status, and /sandbox into /permissions. +1 for
-    // /providers, the register/edit/delete manager split out of /connect.
-    assert!(help.contains("/providers"));
-    // -2 in 2026-12: removed unwired /dream and /refine stubs.
-    assert_eq!(slash_command_specs().len(), 158);
-    assert!(resume_supported_slash_commands().len() >= 25);
+    assert_eq!(slash_command_specs().len(), 20);
+    assert_eq!(resume_supported_slash_commands().len(), 10);
 }
 
 #[test]
 fn renders_per_command_help_detail() {
     // given
-    let command = "plugins";
+    let command = "stats";
 
     // when
     let help = render_slash_command_help_detail(command).expect("detail help should exist");
 
     // then
-    assert!(help.contains("/plugin"));
-    assert!(help.contains("Summary          Manage installed plugins"));
-    assert!(help.contains("Aliases          /plugins, /marketplace"));
-    assert!(help.contains("Category         Workspace & git"));
+    assert!(help.contains("/status"));
+    assert!(help.contains("Summary          Show current session status"));
+    assert!(help.contains("Aliases          /stats, /summary"));
+    assert!(help.contains("Category         Session & visibility"));
     assert!(help.contains("Availability    "));
     assert!(help.contains("Side effect      "));
     assert!(help.contains("Risk             "));
 }
 
 #[test]
-fn renders_per_command_help_detail_for_mcp() {
-    let help = render_slash_command_help_detail("mcp").expect("detail help should exist");
-    assert!(help.contains("/mcp"));
-    assert!(help.contains("Summary          Inspect configured MCP servers"));
-    assert!(help.contains("Category         Discovery & debugging"));
-    assert!(help.contains("Examples         /mcp list, /mcp auth github"));
-    assert!(help.contains("Related          /tools, /config, /doctor"));
+fn renders_per_command_help_detail_for_diff() {
+    let help = render_slash_command_help_detail("diff").expect("detail help should exist");
+    assert!(help.contains("/diff"));
+    assert!(help.contains("Summary          Show git diff for current workspace changes"));
+    assert!(help.contains("Category         Workspace & git"));
+    assert!(help.contains("Examples         /diff"));
+    assert!(help.contains("Related          /rewind"));
     assert!(help.contains("Resume           Supported with --resume SESSION.jsonl"));
 }
 
 #[test]
 fn command_metadata_exposes_risk_examples_and_related_actions() {
-    let metadata = slash_command_metadata("commit").expect("commit metadata");
+    let metadata = slash_command_metadata("rewind").expect("rewind metadata");
 
-    assert!(metadata.risk.contains("git index"));
-    assert_eq!(metadata.examples, &["/commit"]);
-    assert_eq!(metadata.related, &["diff", "review", "pr"]);
+    assert!(metadata.risk.contains("local workspace changes"));
+    assert_eq!(metadata.examples, &["/rewind", "/rewind 12", "/rewind 12 force"]);
+    assert_eq!(metadata.related, &["diff", "status"]);
+}
+
+#[test]
+fn every_related_command_has_an_entry() {
+    for spec in slash_command_specs() {
+        let Some(metadata) = slash_command_metadata(spec.name) else {
+            continue;
+        };
+        for name in metadata.related {
+            assert!(
+                slash_command_specs().iter().any(|entry| entry.name == *name),
+                "/{} relates to /{name}, which has no entry",
+                spec.name
+            );
+        }
+    }
 }
 
 #[test]
@@ -963,8 +916,8 @@ fn suggests_closest_slash_commands_for_typos_and_aliases() {
     let suggestions = suggest_slash_commands("stats", 3);
     assert!(suggestions.contains(&"/status".to_string()));
     assert!(suggestions.len() <= 3);
-    let plugin_suggestions = suggest_slash_commands("/plugns", 3);
-    assert!(plugin_suggestions.contains(&"/plugin".to_string()));
+    let permission_suggestions = suggest_slash_commands("/permisions", 3);
+    assert!(permission_suggestions.contains(&"/permissions".to_string()));
     assert!(!suggest_slash_commands("rename", 5).contains(&"/rename".to_string()));
     assert_eq!(suggest_slash_commands("zzz", 3), Vec::<String>::new());
 }
@@ -972,52 +925,27 @@ fn suggests_closest_slash_commands_for_typos_and_aliases() {
 #[test]
 fn hidden_commands_do_not_render_public_help_detail() {
     assert!(render_slash_command_help_detail("rename").is_none());
-    assert!(render_slash_command_help_detail("share").is_none());
-    assert!(render_slash_command_help_detail("security-review").is_none());
     assert!(render_slash_command_help_detail("copy").is_none());
     assert!(render_slash_command_help_detail("vim").is_none());
-    assert!(render_slash_command_help_detail("upgrade").is_none());
-    assert!(render_slash_command_help_detail("desktop").is_none());
-    assert!(render_slash_command_help_detail("brief").is_none());
 }
 
 #[test]
 fn low_value_deferred_commands_do_not_render_public_help_or_suggestions() {
     let help = render_slash_command_help();
-    assert!(!help.contains("/share"));
     assert!(!help.contains("/copy [last|all]"));
-    assert!(!help.contains("/security-review"));
-    assert!(!help.contains("/privacy-settings"));
     assert!(!help.contains("/vim"));
-    assert!(!help.contains("/upgrade"));
-    assert!(!help.contains("/desktop"));
-    assert!(!help.contains("/brief"));
-    assert!(!help.contains("/advisor"));
     assert!(!help.contains("/stickers"));
-    assert!(!help.contains("/insights"));
-    assert!(!help.contains("/thinkback"));
-    assert!(!help.contains("/release-notes"));
-    assert!(!help.contains("/keybindings"));
-    // Platform-impossible / REPL-only toggles and Lane B parity stubs are kept
-    // out of the default help surface (honest catalog, no over-advertising).
+    // Platform-impossible / REPL-only toggles are kept out of the default help
+    // surface (honest catalog, no over-advertising).
     assert!(!help.contains("/voice"));
     assert!(!help.contains("/color"));
-    assert!(!help.contains("/ant-trace"));
-    assert!(!help.contains("/commit-push-pr"));
     assert!(!help.contains("/install-github-app"));
-    assert!(!help.contains("/statusline"));
 
-    assert!(!suggest_slash_commands("share", 5).contains(&"/share".to_string()));
     assert!(!suggest_slash_commands("copy", 5).contains(&"/copy".to_string()));
     assert!(!suggest_slash_commands("rename", 5).contains(&"/rename".to_string()));
     assert!(!suggest_slash_commands("vim", 5).contains(&"/vim".to_string()));
-    assert!(!suggest_slash_commands("upgrade", 5).contains(&"/upgrade".to_string()));
-    assert!(!suggest_slash_commands("brief", 5).contains(&"/brief".to_string()));
-    assert!(!suggest_slash_commands("advisor", 5).contains(&"/advisor".to_string()));
     assert!(!suggest_slash_commands("voice", 5).contains(&"/voice".to_string()));
     assert!(!suggest_slash_commands("color", 5).contains(&"/color".to_string()));
-    assert!(!suggest_slash_commands("ant-trace", 5).contains(&"/ant-trace".to_string()));
-    assert!(!suggest_slash_commands("commit-push-pr", 5).contains(&"/commit-push-pr".to_string()));
 }
 
 #[test]
