@@ -4927,8 +4927,11 @@ for (let pass = 0; pass < 2 && answer === null; pass += 1) {
   const moved = changes.takeRecords().length > 0 || zcEpoch() !== epoch
     || read.fields.some(([el, digest]) => zcValueDigest(el) !== digest);
   if (!moved) {
+    // A page a script draws is parsed before it shows anything to press.
+    const undrawn = !read.faces.some((face) => face.hit)
+      && Date.now() - performance.timing.domInteractive < request.parseWait;
     answer = { faces: read.faces, viewport: read.viewport, loading: document.readyState === "loading",
-      arriving: zcArriving(roots, document[Symbol.for(request.watch)], request.parseWait),
+      arriving: undrawn || zcArriving(roots, document[Symbol.for(request.watch)], request.parseWait),
       snapshot: { [request.keys.epoch]: epoch, ...read.observed } };
   }
 }
@@ -5067,8 +5070,8 @@ const FACE_VALUE_DIGEST_KEY: &str = "valueDigest";
 const FACE_FIELD_MASKED_KEY: &str = "masked";
 /// The key the page answers what it read beside its numbers under.
 const LOOK_SNAPSHOT_KEY: &str = "snapshot";
-/// Whether the look read a document still being parsed, and whether a frame
-/// on it is still to show its page ([`read_parsed`]).
+/// Whether the look read a document still being parsed, and whether it or a
+/// frame on it is still to show anything to press ([`read_parsed`]).
 const LOOK_LOADING_KEY: &str = "loading";
 const LOOK_ARRIVING_KEY: &str = "arriving";
 
@@ -5368,15 +5371,16 @@ fn still_parsing(page: &serde_json::Value) -> bool {
     page.get(LOOK_LOADING_KEY) == Some(&serde_json::Value::Bool(true))
 }
 
-/// Read a page's look with `read` until its document is parsed and its frames
-/// show their pages, or until [`BROWSER_PARSE_WAIT_MS`] is spent: then the last
-/// page read answers as it stands. A document still being parsed may not have
-/// drawn its controls yet, and a frame on its way still shows its old ones.
-/// `waited` is the document an earlier look already waited out: one that shows
-/// controls is not waited for twice, so a page that streams on and on costs a
-/// walk its wait once. A frame goes from page to page inside one document, and
-/// the page itself says when each has had its wait. Each read is handed the
-/// time it may take, and only a first read that fails is refused.
+/// Read a page's look with `read` until its document is parsed and it and its
+/// frames show their pages, or until [`BROWSER_PARSE_WAIT_MS`] is spent: then
+/// the last page read answers as it stands. A document still being parsed may
+/// not have drawn its controls yet, one its script draws has none right after
+/// it, and a frame on its way still shows its old ones. `waited` is the
+/// document an earlier look already waited out: one that shows controls is not
+/// waited for twice, so a page that streams on and on costs a walk its wait
+/// once. A frame goes from page to page inside one document, and the page
+/// itself says when each has had its wait. Each read is handed the time it may
+/// take, and only a first read that fails is refused.
 pub(crate) async fn read_parsed<R, RF>(
     waited: Option<&str>,
     mut read: R,

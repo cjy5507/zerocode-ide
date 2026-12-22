@@ -709,6 +709,28 @@ await test("a_look_says_when_a_frame_on_screen_is_still_to_show_its_page", async
   }
 });
 
+/* A page a script draws is parsed long before it shows anything: 8 of 24 public pages had nothing to press for 0.8 to
+ * 7 seconds after it. A look at one says it is still arriving, for the wait a page being parsed gets; a page that has
+ * nothing to press, or had its wait, is answered as it stands. */
+await test("a_look_says_when_a_page_just_parsed_has_drawn_nothing_to_press_yet", async () => {
+  const drawn = await browser.newPage();
+  const look = async (wait) => (await evalJson(drawn, script({ ...MARKS_REQUEST, ...(wait ? { parseWait: wait } : {}) }, `${OBSERVE_HELPERS}\n${MARK_HELPERS}\n${MARKS_BODY}`))).value;
+  const open = (body) => drawn.goto(`data:text/html,${encodeURIComponent(`<!doctype html><title>drawn</title>${body}`)}`);
+  try {
+    await open('<div id="root"></div><script>window.draw = () => { root.innerHTML = "<button>Continue</button>"; };</script>');
+    const early = await look();
+    assert(early.arriving === true && early.loading === false && early.faces.length === 0, "a page that has drawn nothing yet did not say so", early);
+    await drawn.evaluate(() => window.draw());
+    const whole = await look();
+    assert(whole.arriving === false && whole.faces.length === 1, "a page that shows its button still said it was arriving", whole);
+    await open("<p>Only words</p>");
+    await drawn.waitForTimeout(80);
+    const words = await look(50);
+    assert(words.arriving === false, "a page with nothing to press was waited for past the wait", words);
+    return "nothing yet, drawn, nothing at all";
+  } finally { await drawn.close(); }
+});
+
 /* A press that leaves its settle for later (t-9712) is answered with a look
  * taken the moment it was made, and the settle is finished by the pane's
  * next look: that first look must read what the press left and must not
