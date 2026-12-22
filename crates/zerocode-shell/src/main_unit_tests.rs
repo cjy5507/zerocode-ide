@@ -17092,8 +17092,9 @@ fn a_restored_zo_pane_reopens_its_private_channel() {
         "a zo lane opened with Cmd+N gets no router keys (and no agent launch env):\n{lane}"
     );
     assert!(
-        lane.contains("account_env_for("),
-        "a zo lane opened with Cmd+N does not run as the chosen account:\n{lane}"
+        lane.contains("account_env_for(") && lane.contains("nothing_chosen("),
+        "a zo lane opened with Cmd+N does not run as the chosen account, or opens signed out \
+         where nobody has chosen one:\n{lane}"
     );
 
     // The socket-pane road is the row's answer (t-3994): the door asks

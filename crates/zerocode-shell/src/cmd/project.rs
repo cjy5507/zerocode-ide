@@ -536,8 +536,14 @@ pub(crate) async fn open_lane(
         observation,
     } = tauri::async_runtime::spawn_blocking(move || {
         // The accounts chosen here, as every other launch of zo gets them: a lane
-        // opened without them ran on the machine's own Claude login.
-        let mut env = account_env_for(&config_root, AgentKind::Zo.slug())?;
+        // opened without them ran on the machine's own Claude login. It still
+        // does where nobody has chosen one, or it would open signed out.
+        let store = accounts::read_store(&config_root);
+        let mut env = if zerocode_core::account::nothing_chosen(&store.accounts, &store.selection) {
+            Vec::new()
+        } else {
+            account_env_for(&config_root, AgentKind::Zo.slug())?
+        };
         env.extend(agent_env);
         open_zo_pane_process(
             &worker,
