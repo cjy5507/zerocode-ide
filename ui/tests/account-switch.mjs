@@ -113,6 +113,15 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
     fetching: false,
   });
   const switching = { kind: "switch", from: "a-fixture", to: "b-fixture", reason: "walled" };
+  // The backend makes a plan under the mode its settings hold, so a case that hands a plan over hands that mode with
+  // it, the way a settings snapshot does, and then reads as the beat reads.
+  await page.evaluate(() => {
+    window.readClaudePlan = () => {
+      const claude = accountProvider("claude");
+      takeAutoSwitchMode(claude, window.__ACCOUNT_USAGE__.plan.mode);
+      return refreshAccountUsage(claude);
+    };
+  });
 
   const asked = await page.evaluate(async ({ report }) => {
     window.__ACCOUNTS__ = { ...window.__ACCOUNTS__, active: "a-fixture" };
@@ -127,11 +136,11 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
     window.__LAUNCHES__ = 0;
     window.__CLOSED__ = [];
     showSettingsPane("provider-accounts");
-    await refreshClaudeAccountUsage(false);
+    await readClaudePlan();
     const note = document.getElementById("account-switch-note");
     const button = document.getElementById("account-switch-now");
     // The same proposal read again offers no second notice.
-    await refreshClaudeAccountUsage(false);
+    await readClaudePlan();
     const notices = [...document.querySelectorAll(".toast")]
       .filter((one) => one.querySelector(".toast-action") && one.textContent.includes("b…ture"));
     const before = {
@@ -184,7 +193,7 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
   const off = await page.evaluate(async ({ report }) => {
     window.__ACCOUNT_USAGE__ = report;
     window.__SWITCH_APPLIES__ = [];
-    await refreshClaudeAccountUsage(false);
+    await readClaudePlan();
     return {
       noteShown: !document.getElementById("account-switch-note").hidden,
       applies: window.__SWITCH_APPLIES__.length,
@@ -202,11 +211,11 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
     window.__SWITCH_APPLIES__ = [];
     window.__LAUNCHES__ = 0;
     window.__CLOSED__ = [];
-    await refreshClaudeAccountUsage(false);
+    await readClaudePlan();
     await new Promise((done) => setTimeout(done, 80));
     const once = window.__SWITCH_APPLIES__.length;
     // The same plan again — the same token — applies nothing more.
-    await refreshClaudeAccountUsage(false);
+    await readClaudePlan();
     await new Promise((done) => setTimeout(done, 80));
     return {
       once,
@@ -227,7 +236,7 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
   const waiting = await page.evaluate(async ({ report }) => {
     window.__ACCOUNT_USAGE__ = report;
     window.__SWITCH_APPLIES__ = [];
-    await refreshClaudeAccountUsage(false);
+    await readClaudePlan();
     await new Promise((done) => setTimeout(done, 50));
     return {
       noteShown: !document.getElementById("account-switch-note").hidden,
@@ -251,7 +260,7 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
     const read = async (report) => {
       window.__ACCOUNT_USAGE__ = report;
       window.__SWITCH_APPLIES__ = [];
-      await refreshClaudeAccountUsage(false);
+      await readClaudePlan();
       return {
         next: document.getElementById("sb-claude-next").textContent,
         shown: !document.getElementById("sb-claude-next").hidden,
@@ -286,7 +295,7 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
     window.__ACCOUNT_USAGE__ = report;
     window.__SWITCH_APPLIES__ = [];
     showSettingsPane("provider-accounts");
-    await refreshClaudeAccountUsage(false);
+    await readClaudePlan();
     return {
       next: document.getElementById("sb-claude-next").textContent,
       noteShown: !document.getElementById("account-switch-note").hidden,
@@ -325,7 +334,7 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
     const read = async (report) => {
       window.__ACCOUNT_USAGE__ = report;
       showSettingsPane("provider-accounts");
-      await refreshClaudeAccountUsage(false);
+      await readClaudePlan();
       const gauge = (id) => document.querySelector(`.account-gauge[data-account="${id}"]`)?.textContent ?? "";
       return { active: gauge("a-fixture"), other: gauge("b-fixture") };
     };
@@ -350,7 +359,7 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
     window.__ACCOUNT_USAGE__ = report;
     window.__SWITCH_APPLIES__ = [];
     window.__SWITCH_REFUSES__ = "상황이 바뀌어 전환하지 않았습니다 — 다시 확인하세요";
-    await refreshClaudeAccountUsage(false);
+    await readClaudePlan();
     document.getElementById("account-switch-now").click();
     await new Promise((done) => setTimeout(done, 80));
     delete window.__SWITCH_REFUSES__;
@@ -378,13 +387,16 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
     const errors = [];
     const showing = window.showError;
     window.showError = (error) => errors.push(String(error));
+    const held = window.__ACCOUNTS__;
+    window.__ACCOUNTS__ = { ...held, accounts: [...held.accounts, { ...held.accounts[1], id: "c-fixture" }] };
+    accountProvider("claude").state.report = window.__ACCOUNTS__;
     try {
       window.__ACCOUNT_USAGE__ = b;
-      await refreshClaudeAccountUsage(false);
+      await readClaudePlan();
       const noticeB = noticeOf("b…ture");
       const buttonB = noticeB?.querySelector(".toast-action") ?? null;
       window.__ACCOUNT_USAGE__ = c;
-      await refreshClaudeAccountUsage(false);
+      await readClaudePlan();
       const noticeC = noticeOf("c…ture");
       const buttonC = noticeC?.querySelector(".toast-action") ?? null;
       const withdrawn = Boolean(noticeB) && !noticeB.isConnected;
@@ -398,7 +410,7 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
       // The mode moves to `off`: C's notice goes, and its button retires too.
       window.__ACCOUNT_USAGE__ = off;
       window.__SWITCH_APPLIES__ = [];
-      await refreshClaudeAccountUsage(false);
+      await readClaudePlan();
       buttonC?.click();
       await new Promise((done) => setTimeout(done, 60));
       return {
@@ -409,6 +421,8 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
       };
     } finally {
       window.showError = showing;
+      window.__ACCOUNTS__ = held;
+      accountProvider("claude").state.report = held;
     }
   }, {
     b: plan("ask", { kind: "switch", from: "a-fixture", to: "b-fixture", reason: "walled" }, "tok-proposal-b"),
@@ -436,7 +450,7 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
     window.__ACCOUNT_USAGE__ = report;
     // Whatever the earlier sections set moving lands first.
     await new Promise((done) => setTimeout(done, 250));
-    await refreshClaudeAccountUsage(false);
+    await readClaudePlan();
     await new Promise((done) => setTimeout(done, 250));
     const watched = ["account-list", "account-count", "account-note", "account-switch-note", "sb-claude-next", "account-add"]
       .map((id) => document.getElementById(id))
@@ -455,15 +469,15 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
     const rowOf = (id) => document.querySelector(`#account-list [data-account-row="${id}"]`);
     const gaugeOf = (id) => document.querySelector(`#account-list .account-gauge[data-account="${id}"]`)?.textContent ?? "";
     const rowsBefore = [rowOf("a-fixture"), rowOf("b-fixture")];
-    await refreshClaudeAccountUsage(false);
-    await refreshClaudeAccountUsage(false);
+    await readClaudePlan();
+    await readClaudePlan();
     const same = await flush();
     window.__ACCOUNT_USAGE__ = moved;
-    await refreshClaudeAccountUsage(false);
+    await readClaudePlan();
     const figure = await flush();
     const figureSaid = gaugeOf("b-fixture");
     window.__ACCOUNT_USAGE__ = sooner;
-    await refreshClaudeAccountUsage(false);
+    await readClaudePlan();
     const countdown = await flush();
     const countdownSaid = gaugeOf("a-fixture");
     watcher.disconnect();
@@ -553,7 +567,7 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
     accountProvider("claude").state.report = window.__ACCOUNTS__;
     window.__ACCOUNT_USAGE__ = report;
     window.__SWITCH_APPLIES__ = [];
-    await refreshClaudeAccountUsage(false);
+    await readClaudePlan();
     claudeUsage = { ...report.accounts[0].usage };
     paintUsageSegments();
     const bar = document.getElementById("sb-claude-account");
@@ -610,7 +624,7 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
       accounts: [{ id: "acct-one-0554" }, { id: "acct-two-0554" }],
     };
     accountProvider("claude").state.report = window.__ACCOUNTS__;
-    accountProvider("claude").state.usage = null;
+    accountProvider("claude").state.usage = {};
     return ["acct-one-0554", "acct-two-0554", "a-1"].map((id) => accountShortId(accountProvider("claude"), id));
   });
   ok(
@@ -634,7 +648,7 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
       key: "switch-1", from: OLD, to: NEW, switched_default: true, default_ms: 3,
       panes: [], census: { moved: 5, at_turn_end: 2, person: 1, left: 0 }, receipts: 6, total_ms: 40,
     };
-    await refreshClaudeAccountUsage(false);
+    await readClaudePlan();
     await new Promise((done) => setTimeout(done, 80));
     const beat = receipts().at(-1) ?? null;
     const button = beat?.querySelector(".toast-action") ?? null;
@@ -714,7 +728,7 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
       accountProvider("claude").state.report = window.__ACCOUNTS__;
       window.__ACCOUNT_USAGE__ = { ...report, plan: { ...report.plan, token: `tok-plain-${code}` } };
       showSettingsPane("provider-accounts");
-      await refreshClaudeAccountUsage(false);
+      await readClaudePlan();
       const plan = accountProvider("claude").state.usage.plan;
       const chip = paneAccountWords(4701);
       for (const one of receipts()) one.remove();
@@ -722,12 +736,12 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
         key: `switch-plain-${code}`, from: "a-fixture", to: "b-fixture", switched_default: false, default_ms: 0,
         panes: [], census: { moved: 1, at_turn_end: 0, person: 0, left: 0 }, receipts: 1, total_ms: 10,
       };
-      await applyAccountSwitch("ask", plan.token);
+      await applyAccountSwitch(accountProvider("claude"), plan.token);
       seen[code] = {
         hint: document.getElementById("account-note").textContent,
         autoHint: document.querySelector('[data-i18n="settings.accounts.autoSwitchHint"]')?.textContent ?? "",
         proposal: document.getElementById("account-switch-said").textContent,
-        panesOnly: accountSwitchProposal({ ...plan, decision: { kind: "stay", why: "off" } }),
+        panesOnly: accountSwitchProposal(accountProvider("claude"), { ...plan, decision: { kind: "stay", why: "off" } }),
         next: document.getElementById("sb-claude-next").textContent,
         chip: chip?.words ?? "",
         chipTip: chip?.tip ?? "",
@@ -1211,7 +1225,7 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
   const next = { id: third, room_percent: 90, unfit: null, next_reset_ms: null };
   await page.evaluate(async (plan) => {
     window.__CODEX_SWITCH_PLAN__ = plan;
-    await refreshCodexSwitchPlan();
+    await refreshAccountUsage(accountProvider("codex"));
     delete window.__ANSWER__.codex_account_list;
     window.__CODEX_VERDICTS__ = [];
   }, codexPlan("ask", { ...codexSwitchDecision, from, to: third }, "offer-third", {

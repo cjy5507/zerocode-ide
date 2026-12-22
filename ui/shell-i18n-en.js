@@ -2247,7 +2247,7 @@ registerI18nCatalog("en", {
     "settings.codexAccounts.systemKey": "API key login — it has no name",
     "settings.codexAccounts.systemNone": "~/.codex has no login in it",
     "settings.codexAccounts.autoSwitchHint": "Reads your active account's usage and, as it nears its limit, switches to the managed account with the most room. After a switch, idle Codex panes continue the same conversation on the new account at once and working panes do so when their turn ends; ledger workers keep their login. In Ask mode, it switches only when you confirm the proposal.",
-    "settings.codexAccounts.dismissProposal": "Dismiss",
+    "settings.accounts.dismissProposal": "Dismiss",
     "settings.accounts.none": "No accounts added. This machine's own login is used as before.",
     "settings.accounts.noProgram": "{{program}} is not on your PATH, so no account can be added",
     "settings.antigravityAccounts.title": "Antigravity accounts",

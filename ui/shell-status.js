@@ -1172,6 +1172,12 @@ function usageProvider(id) {
   return USAGE_PROVIDERS.find((one) => one.id === id) ?? USAGE_PROVIDERS[0];
 }
 
+/* The saved logins behind a segment, where this window keeps several of its
+ * provider (shell-settings.js `ACCOUNT_PROVIDERS`). */
+function usageAccounts(provider) {
+  return typeof accountProvider === "function" ? accountProvider(provider.id) : undefined;
+}
+
 /* Which providers have a sign-in road THIS window can walk, learned from the
  * backend's CLI login table (`cli_login_list`, painted on the accounts pane)
  * rather than written per record above: a provider that gains a row there
@@ -1344,9 +1350,10 @@ function paintUsageShort(figure, spoken) {
 
 function paintProviderSegment(provider) {
   paintProviderGlyph(provider);
-  // Claude's figure says whose it is: the default account's short id before
-  // it, whatever the figure says now (t-46106).
-  if (provider.id === "claude" && typeof paintClaudeBarAccount === "function") paintClaudeBarAccount();
+  // A figure says whose it is: the chosen account's short id before it,
+  // whatever the figure says now (t-46106).
+  const accounts = usageAccounts(provider);
+  if (accounts) paintAccountBar(accounts);
   if (provider.id === "antigravity" && typeof paintAntigravityBarAccount === "function") paintAntigravityBarAccount();
   const { usage, fetching } = provider.read();
   const state = usageRosterState(usage, fetching, providerSections(usage));
@@ -3723,14 +3730,8 @@ async function refreshProviderUsage(provider, force) {
   // The selected account's number just landed: the other accounts' own
   // gauges and the switch table read on the same beat (t-7538). Unforced —
   // the backend's per-account floors decide whether anything goes out.
-  if (provider.id === "claude" && !fetching && typeof refreshClaudeAccountUsage === "function") {
-    void refreshClaudeAccountUsage(false);
-  }
-  if (provider.id === "codex" && !fetching && typeof readAccounts === "function" &&
-      !settingsView.hidden && settingsPane === "provider-accounts") {
-    void readAccounts(accountProvider("codex"));
-    void refreshCodexSwitchPlan();
-  }
+  const accounts = usageAccounts(provider);
+  if (accounts && !fetching) void refreshAccountUsage(accounts);
   // While the backend scans, keep asking — its answer changes once, and the
   // backend's own floor makes the asking free. One timer per provider: two
   // scans run against two different CLIs, and a shared timer would let the

@@ -12,6 +12,9 @@ const CARDS = [
     verify: "verify_claude_accounts",
     figure: "claude_usage",
     usage: "claude_account_usage",
+    strip: "account",
+    apply: "claude_autoswitch_apply",
+    setMode: "set_claude_autoswitch_mode",
     does: {
       add: "add_claude_account",
       relogin: "relogin_claude_account",
@@ -27,6 +30,9 @@ const CARDS = [
     verify: "verify_codex_accounts",
     figure: "codex_usage",
     usage: "codex_account_usage",
+    strip: "codex",
+    apply: "apply_codex_account_switch",
+    setMode: "set_codex_autoswitch_mode",
     does: {
       add: "add_codex_account",
       relogin: "relogin_codex_account",
@@ -348,6 +354,127 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
         after.agents === (done ? 1 : 0) && after.verify === (signedIn ? 1 : 0) && (done || after.list);
     })),
     JSON.stringify(moved),
+  );
+
+  // ---- a proposal to switch is one proposal, whoever's logins they are ------
+  // Said once as a notice wherever the person is, and on the card for as long as it stands. 「닫기」, a login that turns
+  // out dead, a reading that failed and 「끔」 each take it back everywhere at once; a yes that was refused meets the
+  // proposal that stands by then; and a yes that was taken is answered by a receipt and the new login on the card.
+  const proposals = await onEach(async (one) => {
+    const { login, open, rows, settled } = window.__CARD__;
+    const part = (name) => document.getElementById(`${one.strip}-switch-${name}`);
+    const near = { kind: "switch", from: "one", to: "two", reason: { near_limit: { window: "session", used_percent: 93 } } };
+    const plan = (token, active = "one", decision = near) => ({
+      mode: "ask", active, decision, next: null, token, last_switch_ms: null, cooldown_until_ms: null, picked_at_ms: null,
+      fitness: [{ id: "one", room_percent: 7, unfit: null }, { id: "two", room_percent: 90, unfit: null }], now_ms: Date.now(),
+    });
+    let standing;
+    window.__ANSWER__[one.usage] = () => ({ accounts: [], plan: standing, sent: 0, fetching: false });
+    const asks = [];
+    window.__IPC_LOG__ = (command, args) => { asks.push(args?.token ? `${command} ${args.token}` : command); };
+    let words = "";
+    const seen = () => {
+      const strip = part("note").hidden ? "" : part("said").textContent;
+      words ||= strip;
+      const bar = document.getElementById(`${usageProvider(one.id).prefix}-next`);
+      return {
+        strip,
+        answers: ["now", "dismiss"].map((name) => Boolean(part(name) && !part(name).hidden && !part(name).disabled)),
+        notices: [...document.querySelectorAll(".toast .toast-text")].filter((said) => said.textContent === words).length,
+        barWaits: bar ? bar.textContent.includes(t("usage.nextAsk", "확인 기다림")) : null,
+        chosen: rows(one).findIndex((row) => row.chosen),
+      };
+    };
+    const beat = async (next) => {
+      standing = next;
+      await refreshProviderUsage(usageProvider(one.id), false);
+      await settled();
+      return seen();
+    };
+    const dead = async (is) => {
+      window.__ANSWER__[one.verify] = () => [["one", true], ["two", !is]];
+      await open();
+      return seen();
+    };
+    const said = {};
+    // A beat that moved nothing asks for no list — with this machine's own login chosen too, which the plan calls null
+    // and the list does not name at all.
+    window[one.held] = { accounts: [login("one"), login("two")], can_add: true };
+    standing = plan("own", null, { kind: "stay", why: "unknown" });
+    await open();
+    asks.length = 0;
+    await beat(standing);
+    const idleLists = asks.filter((asked) => asked === one.lists).length;
+    window[one.held] = { ...window[one.held], active: "one" };
+    standing = plan("resting", "one", { kind: "stay", why: "room" });
+    await open();
+    setSettingsOpen(false);
+    said.away = await beat(plan("first"));
+    await open();
+    said.card = seen();
+    part("dismiss")?.click();
+    await settled();
+    said.closed = seen();
+    said.sameAgain = await beat(plan("first"));
+    said.newer = await beat(plan("second"));
+    said.dead = await dead(true);
+    said.alive = await dead(false);
+    window.__FAIL__.add(one.usage);
+    await open();
+    window.__FAIL__.delete(one.usage);
+    said.unread = seen();
+    said.read = await beat(plan("third"));
+    window.__ANSWER__[one.apply] = () => {
+      standing = plan("fourth");
+      throw new Error("the proposal moved on");
+    };
+    part("now").click();
+    await settled();
+    said.refused = seen();
+    for (const receipt of document.querySelectorAll(".toast[data-switch-receipt]")) receipt.remove();
+    window.__ANSWER__[one.apply] = () => {
+      window[one.held] = { ...window[one.held], active: "two" };
+      standing = plan("fifth", "two", { kind: "stay", why: "cooldown" });
+      return null;
+    };
+    part("now").click();
+    await settled();
+    said.taken = seen();
+    const receipts = [...document.querySelectorAll(".toast[data-switch-receipt] .toast-text")].map((receipt) => receipt.textContent);
+    const applied = asks.filter((asked) => asked.startsWith(one.apply)).map((asked) => asked.split(" ")[1]);
+    // The backend moves the chosen login by itself too: the card follows on the beat, with nobody opening it again.
+    window[one.held] = { ...window[one.held], active: "one" };
+    said.followed = await beat(plan("sixth"));
+    asks.length = 0;
+    const mode = document.getElementById(`${one.strip}-autoswitch`);
+    const choose = async (value) => {
+      mode.value = value;
+      mode.dispatchEvent(new Event("change", { bubbles: true }));
+      await settled();
+      return seen();
+    };
+    said.off = await choose("off");
+    const reread = asks.filter((asked) => asked === one.usage).length;
+    await choose("ask");
+    delete window.__IPC_LOG__;
+    for (const command of [one.usage, one.verify, one.apply]) delete window.__ANSWER__[command];
+    return { said, words, receipts, applied, reread, idleLists };
+  });
+  ok(
+    "a proposal is one notice wherever the person is and the same sentence with 「지금 바꾸기」 and 「닫기」 on the card, and closing it, a dead login, a failed reading and 「끔」 take it back from the card, the notice and the bar together",
+    every(proposals, ({ said, words }) => words.length > 0 && words === proposals.claude.words &&
+      ["away", "card", "newer", "alive", "read", "refused", "followed"].every((at) => said[at].strip === words &&
+        said[at].answers.every(Boolean) && said[at].notices === 1 && said[at].barWaits !== false) &&
+      ["closed", "sameAgain", "dead", "unread", "taken", "off"].every((at) => said[at].strip === "" &&
+        !said[at].answers.some(Boolean) && said[at].notices === 0 && !said[at].barWaits)),
+    JSON.stringify(proposals),
+  );
+  ok(
+    "a yes carries its own proposal and is asked once: refused, the login stays and the newer proposal stands; taken, the card moves and one receipt says so — and the card follows a login the backend moved by itself, and asks for no list on a beat that moved nothing",
+    every(proposals, ({ said, receipts, applied, reread, idleLists }) => same(applied, ["third", "fourth"]) &&
+      said.refused.chosen === 1 && said.taken.chosen === 2 && said.followed.chosen === 1 && reread === 1 && idleLists === 0 &&
+      receipts.length === 1 && receipts[0].includes("two") && same(receipts, proposals.claude.receipts)),
+    JSON.stringify(proposals),
   );
 
   await page.close();

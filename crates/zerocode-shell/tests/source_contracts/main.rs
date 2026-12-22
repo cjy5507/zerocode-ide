@@ -21691,13 +21691,13 @@ mod tests {
             said.contains("agentRowAccount(row)"),
             "a row's account is not part of what the row says, so it freezes:\n{said}"
         );
-        let bar = block_after(window, "function paintClaudeBarAccount() {");
+        let bar = block_after(window, "function paintAccountBar(provider) {");
         assert!(
-            bar.contains("claudeUsage?.account") && bar.contains("accountShortId("),
+            bar.contains("read().usage?.account") && bar.contains("accountShortId("),
             "the bar names an account other than its reading's own:\n{bar}"
         );
         for road in [
-            "async function applyAccountSwitch(by, token) {",
+            "async function applyAccountSwitch(provider, token, by = \"ask\") {",
             "async function pickAccount(provider, id) {",
         ] {
             let body = block_after(window, road);
@@ -21906,6 +21906,51 @@ mod tests {
         assert!(
             !backend.contains("\"--get-regexp\""),
             "a `git config` process was started for a fact the config file already answers"
+        );
+    }
+
+    /// A login's roads are one for every provider (2026-12-22). They used to
+    /// be written once for Claude and once for Codex, and each copy missed what
+    /// the other had learned: rows with no usage on them, buttons a sign-in
+    /// never gave back, a proposal only one card raised. What a provider does
+    /// differently is its row of `ACCOUNT_PROVIDERS`, so a command of one
+    /// provider's logins asked for outside that table, or a road with the
+    /// provider in its name, is the second copy coming back.
+    #[test]
+    fn a_logins_roads_are_one_for_every_provider() {
+        let of_one_providers_logins = |name: &str| {
+            let name = name.to_lowercase();
+            ["claude", "codex"].iter().any(|one| name.contains(one))
+                && ["account", "login", "switch"]
+                    .iter()
+                    .any(|road| name.contains(road))
+        };
+        let window = window_source();
+        let table = block_after(window, "const ACCOUNT_PROVIDERS = [");
+        let asked = |text: &str| {
+            text.split("invoke(\"")
+                .skip(1)
+                .filter_map(|rest| rest.split('"').next())
+                .filter(|command| of_one_providers_logins(command))
+                .count()
+        };
+        assert!(
+            asked(table) > 0 && asked(window) == asked(table),
+            "a command of one provider's logins is asked for outside `ACCOUNT_PROVIDERS`"
+        );
+        let copies: Vec<&str> = window
+            .lines()
+            .filter_map(|line| {
+                line.strip_prefix("async ")
+                    .unwrap_or(line)
+                    .strip_prefix("function ")
+            })
+            .filter_map(|rest| rest.split('(').next())
+            .filter(|name| of_one_providers_logins(name))
+            .collect();
+        assert!(
+            copies.is_empty(),
+            "a road of one provider's logins alone: {copies:?}"
         );
     }
 

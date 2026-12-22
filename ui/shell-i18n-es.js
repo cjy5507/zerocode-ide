@@ -2251,7 +2251,7 @@ registerI18nCatalog("es", {
     "settings.codexAccounts.systemKey": "Inicio de sesión con clave API — no tiene nombre",
     "settings.codexAccounts.systemNone": "~/.codex no tiene ningún inicio de sesión",
     "settings.codexAccounts.autoSwitchHint": "Lee el uso de la cuenta activa y, al acercarse al límite, cambia a la cuenta administrada con más margen. Tras el cambio, los paneles de Codex inactivos siguen la misma conversación con la cuenta nueva al instante y los que trabajan, al acabar su turno; los trabajadores del registro conservan su sesión. En el modo Preguntar solo cambia cuando confirmas la propuesta.",
-    "settings.codexAccounts.dismissProposal": "Cerrar",
+    "settings.accounts.dismissProposal": "Cerrar",
     "settings.accounts.none": "No hay cuentas añadidas. Se usa el inicio de sesión de esta máquina, como hasta ahora.",
     "settings.accounts.noProgram": "{{program}} no está en tu PATH, así que no se puede añadir ninguna cuenta",
     "settings.antigravityAccounts.title": "Cuentas de Antigravity",

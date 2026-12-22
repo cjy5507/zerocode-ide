@@ -407,13 +407,10 @@ function applyAgentSettingsSnapshot(snapshot) {
     paintClaudeRemoteControl();
   }
   if (hasSetting(snapshot, "claude_autoswitch_mode")) {
-    claudeAccounts.mode = snapshot.claude_autoswitch_mode ?? "ask";
-    el("account-autoswitch").value = claudeAccounts.mode;
+    takeAutoSwitchMode(accountProvider("claude"), snapshot.claude_autoswitch_mode);
   }
   if (hasSetting(snapshot, "codex_autoswitch_mode")) {
-    codexAccounts.mode = snapshot.codex_autoswitch_mode ?? "ask";
-    el("codex-autoswitch").value = codexAccounts.mode;
-    paintCodexSwitchNote();
+    takeAutoSwitchMode(accountProvider("codex"), snapshot.codex_autoswitch_mode);
   }
   if (hasSetting(snapshot, "antigravity_usage_enabled")) {
     antigravityUsageEnabled = snapshot.antigravity_usage_enabled === true;
@@ -5508,21 +5505,18 @@ el("hooks-install").addEventListener("click", async () => {
   paintHooks();
 });
 
-/* ---- more than one Claude account -----------------------------------------
+/* ---- more than one login of one agent --------------------------------------
  *
- * An account IS a config directory. `CLAUDE_CONFIG_DIR` decides which
- * credentials the CLI reads, so two directories are two logins and switching is
- * naming a different one on the next launch. That single fact is the whole
- * mechanism — see crates/zerocode-core/src/account.rs.
+ * An account IS a directory. `CLAUDE_CONFIG_DIR` decides which credentials
+ * claude reads and `CODEX_HOME` names codex's whole home, so two directories are
+ * two logins and switching is naming a different one on the next launch. That
+ * single fact is the whole mechanism — see crates/zerocode-core/src/account.rs
+ * and codex_account.rs.
  *
  * This window never holds a token, and cannot: adding an account runs the CLI's
  * OWN login against a directory the backend made, and the one thing read back
  * out of it is who arrived. There is no endpoint here to log in against, no
  * token in the report, and nothing in this file that could leak one.
- *
- * Claude only. The other agents have no equivalent — a per-agent account list
- * would be four empty sections — so the backend answers with an empty
- * environment for every other id and this section names the one it applies to.
  */
 /* What one provider's card holds between two paints. */
 function accountState() {
@@ -5533,7 +5527,7 @@ function accountState() {
     // whether it still works and, where a day is near, the days it has left.
     verdicts: new Map(),
     // How many times each question has gone out (`newestAnswer`).
-    asked: { list: 0, verify: 0 },
+    asked: { list: 0, verify: 0, usage: 0 },
     // A login in flight. One at a time, because the CLI's browser flow writes
     // into the directory it was given and a second login started on top of the
     // first would race it — and because the person is looking at a browser, not
@@ -5547,34 +5541,34 @@ function accountState() {
     // because the radio itself only moves when the backend has really moved.
     switching: null,
     mode: "ask",
-    // Each account's own usage and the switch the backend's table proposes.
+    // Each account's own usage and the switch the backend's table proposes,
+    // and the question that goes out again while a reading is still on its way.
     usage: {},
-    usageSeq: 0,
     usageAsk: { handle: null, outAt: null },
-    planError: false,
     applying: false,
     // The token the window last applied: the same plan on the next beat is not
     // applied again from here — the backend re-plans and would refuse it too,
     // but a second call for one decision is a second call.
     applied: null,
-    // The proposal the strip's words stand for, the one the person closed, and
-    // the one a notice was last raised for — each by its token.
+    // The proposal the strip's buttons answer, and the one the person closed,
+    // each by its token; and the notice raised for one, with its token.
     offered: null,
     dismissed: null,
-    noticed: null,
     notice: null,
   };
 }
 
 /* The providers this window keeps several logins of: one record each, and one
  * state inside it, so nothing one card holds can stand under another's. What
- * differs between them — the commands, the words — is named here, and every
- * road below is one road. An id of "" is this machine's own login, the one no
- * card put there; `hand` is who asked (shell-boot.js `handNow`). */
+ * differs between them — the commands, the words, the prefixes their elements
+ * wear in index.html — is named here, and every road below is one road. An id
+ * of "" is this machine's own login, the one no card put there; `hand` is who
+ * asked (shell-boot.js `handNow`). */
 const ACCOUNT_PROVIDERS = [
   {
     id: "claude",
     card: "account",
+    strip: "account",
     state: accountState(),
     list: () => invoke("claude_accounts"),
     verify: () => invoke("verify_claude_accounts"),
@@ -5585,8 +5579,12 @@ const ACCOUNT_PROVIDERS = [
     relogin: (id, hand) => invoke("relogin_claude_account", { id }, { hand }),
     resolve: (id, choice, hand) => invoke("resolve_claude_account_identity", { id, choice }, { hand }),
     remove: (id, hand) => invoke("remove_claude_account", { id }, { hand }),
-    readUsage: (force) => refreshClaudeAccountUsage(force),
-    paintSwitch: () => paintAccountSwitchNote(),
+    usage: (force) => invoke("claude_account_usage", { force }),
+    setMode: (mode, hand) => commitSetting("claude_autoswitch_mode", "set_claude_autoswitch_mode", { mode }, { hand }),
+    apply: (token, hand, by) => invoke("claude_autoswitch_apply", { token, by }, { hand }),
+    // An `auto` plan is this window's to carry out. Codex's backend switches as
+    // it reads (`codex_usage`), and takes a yes from nobody but a person.
+    appliesAuto: true,
     // Where a login belongs, as its row says it, and the one word of that its
     // short name wears.
     seat: claudeOrganizationLabel,
@@ -5604,6 +5602,7 @@ const ACCOUNT_PROVIDERS = [
   {
     id: "codex",
     card: "codex-account",
+    strip: "codex",
     state: accountState(),
     list: () => invoke("codex_account_list"),
     verify: () => invoke("verify_codex_accounts"),
@@ -5613,8 +5612,9 @@ const ACCOUNT_PROVIDERS = [
       ? invoke("relogin_codex_account", { id }, { hand })
       : invoke("relogin_codex_login", undefined, { hand }),
     remove: (id, hand) => invoke("remove_codex_account", { id }, { hand }),
-    readUsage: () => refreshCodexSwitchPlan(),
-    paintSwitch: () => paintCodexSwitchNote(),
+    usage: () => invoke("codex_account_usage"),
+    setMode: (mode, hand) => commitSetting("codex_autoswitch_mode", "set_codex_autoswitch_mode", { mode }, { hand }),
+    apply: (token, hand) => invoke("apply_codex_account_switch", { token }, { hand }),
     seat: (row) => row.workspace_label,
     seatWord: (row) => row.workspace_label,
     hint: () => t("settings.codexAccounts.hint", "고른 계정의 CODEX_HOME으로 codex가 실행됩니다 — 새로 여는 터미널부터. 이미 열린 창은 그대로입니다."),
@@ -5652,9 +5652,6 @@ function accountProvider(id) {
   return ACCOUNT_PROVIDERS.find((one) => one.id === id);
 }
 
-const claudeAccounts = accountProvider("claude").state;
-const codexAccounts = accountProvider("codex").state;
-
 /* The answer to `ask`, or `undefined` where a newer question of its kind has
  * gone out since: a slow answer never lands on top of a newer one. A refusal is
  * said, and answers null. */
@@ -5673,7 +5670,7 @@ async function newestAnswer({ asked }, kind, ask) {
  * the CLI still takes them. */
 async function refreshAccounts(provider) {
   await readAccounts(provider);
-  await Promise.all([provider.readUsage(false), verifyAccounts(provider)]);
+  await Promise.all([refreshAccountUsage(provider), verifyAccounts(provider)]);
 }
 
 /* The saved logins as the backend holds them now. A list that could not be read
@@ -5723,6 +5720,8 @@ function accountExpired({ state }, row) {
  * that holds the buttons — is written in place. */
 function paintAccounts(provider) {
   const { card, state } = provider;
+  // The switch is said in the bar too, where no card has been opened yet.
+  paintAccountSwitch(provider);
   const rows = state.report.accounts;
   if (!rows) return;
   writeTextContent(el(`${card}-count`), String(rows.length));
@@ -5750,7 +5749,6 @@ function paintAccounts(provider) {
     ? t("settings.accounts.adding", "브라우저에서 로그인 중…")
     : t("settings.accounts.add", "계정 추가"));
   say(el(`${card}-note`), () => accountNote(provider));
-  provider.paintSwitch();
 }
 
 /* The sentence under the list. Says the thing the list cannot: why there is no
@@ -5828,7 +5826,7 @@ function reloginAction(provider, id) {
 function accountLoginMoved(provider) {
   paintAccounts(provider);
   void refreshProviderUsage(usageProvider(provider.id), true);
-  void provider.readUsage(true);
+  void refreshAccountUsage(provider, true);
   // The agent rows' 「로그인 필요」 was read off the login that just moved;
   // the backend forgot its snapshot, and this is the repaint that reads
   // the new one.
@@ -6069,10 +6067,6 @@ function accountEnding({ state }, row) {
  * `worker_died`로 닿아 워커 다섯이 「끝남」이 되었다(09-24 21:2x, 함정 410) —
  * 그래서 창은 판을 옮기지 않고, 결과를 그리기만 한다. */
 
-/* 계정별 사용량과 자동 전환 계획(t-7538): `claude_account_usage`의 답을 들고
- * 계정 목록의 게이지 칸, 아래의 제안 줄, 상태 바의 「다음」 낱말을 그린다.
- * 판정은 전부 백엔드의 표(`CLAUDE_ACCOUNT_AUTOSWITCH`)가 하고 — 다음 후보도
- * `plan.next`로 온다 — 여기서는 낱말만 고른다. */
 /* 토큰 낭비 막기(t-26583)의 문서 레코드와 창이 센 값. 스냅샷이 처음 오기 전에도 이름이 서 있도록
  * 자동 전환 모드 옆에 둔다. */
 let harnessSettings = null;
@@ -6082,13 +6076,13 @@ let harnessStatus = null;
  * 그것만 따로 읽지 않는다. 고른 동안은 막대가 읽은 것이 곧 그 로그인의 것이고, 막대가
  * 아직 앞 계정의 숫자를 들고 있으면(`usage.account`) 그 숫자는 남의 것이다. */
 function accountReading({ id: provider, state }, id) {
-  if (id) return state.usage?.accounts?.find((row) => row.id === id) ?? null;
+  if (id) return state.usage.accounts?.find((row) => row.id === id) ?? null;
   const bar = usageProvider(provider).read();
   return state.report.active || bar.usage?.account ? null : bar;
 }
 
 function accountFitness({ state }, id) {
-  return state.usage?.plan?.fitness?.find((row) => row.id === id) ?? null;
+  return state.usage.plan?.fitness?.find((row) => row.id === id) ?? null;
 }
 
 /* 새 표면(상태 바·제안 줄·토스트)이 계정을 부르는 이름 — 자리 낱말(요금제, 워크스페이스)과
@@ -6102,7 +6096,7 @@ function accountBadge(provider, id, name = accountShortId(provider, id)) {
 /* 창이 저장된 계정 하나에 대해 아는 것 — 목록과 사용량의 답이 같은 id에 적은 것을 모은다. */
 function accountKnown({ state }, id) {
   return Object.assign({}, ...[state.report, state.usage]
-    .map((held) => held?.accounts?.find((row) => row.id === id)));
+    .map((held) => held.accounts?.find((row) => row.id === id)));
 }
 
 /* 새 표면이 계정을 짧게 부르는 이름(t-46106) — 계정 id의 앞 글자와 끝 몇 글자,
@@ -6124,7 +6118,7 @@ function shortAccountId(id, otherIds) {
 
 function accountShortId({ state }, id) {
   return shortAccountId(id, [state.report, state.usage]
-    .flatMap((held) => held?.accounts ?? []).map((row) => row.id));
+    .flatMap((held) => held.accounts ?? []).map((row) => row.id));
 }
 
 function antigravityShortId(id) {
@@ -6180,28 +6174,29 @@ const PANE_STANCE_WORDS = Object.freeze({
 
 /* 판 하나가 도는 계정과 그 몫(t-46106): 「a…0554 12%」, 기본이 아닌 계정이면
  * 「옛 계정 a…6252 98% — 턴 끝에 옮김」. 행은 그 판의 로그인을, 막대는 기본 계정을
- * 말한다. 계획에 없는 판(Claude가 아닌 판, 헬퍼)은 null — 아무것도 그리지 않는다. */
+ * 말한다. 어느 계획에도 없는 판(헬퍼, 판을 세지 않는 공급자)은 null — 아무것도 그리지 않는다. */
 function paneAccountWords(term) {
-  const plan = claudeAccounts.usage?.plan ?? null;
-  const pane = (plan?.panes ?? []).find((one) => one.term === term) ?? null;
-  if (!pane) return null;
+  const seated = (one) => one.term === term;
+  const provider = ACCOUNT_PROVIDERS.find(({ state }) => state.usage.plan?.panes?.some(seated));
+  if (!provider) return null;
+  const { plan } = provider.state.usage;
+  const pane = plan.panes.find(seated);
   if (!pane.account) {
     return {
       words: t("usage.paneAccountUnknown", "계정 모름"),
       tip: t("usage.paneAccountUnknownTip", "이 판이 어느 계정으로 떴는지 창이 적어 두지 않았습니다 — 계정 전환이 이 판을 옮기지 않습니다"),
     };
   }
-  const claude = accountProvider("claude");
-  const used = accountUsedPercent(claude, pane.account);
+  const used = accountUsedPercent(provider, pane.account);
   const figure = used == null ? t("usage.paneAccountUnread", "읽지 못함") : `${used}%`;
-  const account = accountShortId(claude, pane.account);
+  const account = accountShortId(provider, pane.account);
   const current = pane.account === plan.active;
   const head = current
     ? t("usage.paneAccount", "{{account}} {{figure}}", { account, figure })
     : t("usage.paneAccountOld", "옛 계정 {{account}} {{figure}}", { account, figure });
   const stance = current && pane.stance !== "walled" ? null : PANE_STANCE_WORDS[pane.stance] ?? null;
   const tip = t("usage.paneAccountTip", "이 판의 로그인: {{badge}} · 가장 많이 쓴 창 {{figure}}", {
-    badge: accountBadge(claude, pane.account, pane.account),
+    badge: accountBadge(provider, pane.account, pane.account),
     figure,
   });
   return stance
@@ -6214,22 +6209,26 @@ function paneAccountWords(term) {
     : { words: head, tip, ordinary: current };
 }
 
-/* 상태 막대의 Claude 조각 머리에 그 숫자의 계정(t-46106). 막대의 숫자는 기본 계정
- * 자신의 로그인 — CLI가 갱신하는 저장소 — 으로 읽은 것이고(`usage.account`), 새로
- * 여는 판이 이 계정으로 뜬다. 읽은 계정이 없으면 서지 않는다. */
-function paintClaudeBarAccount() {
-  const id = claudeUsage?.account ?? null;
-  const claude = accountProvider("claude");
+/* 상태 막대의 공급자 조각에 계정이 서는 두 자리: 앞에는 그 숫자의 계정(t-46106), 뒤에는
+ * 다음 계정(t-7538). 막대의 숫자는 고른 계정 자신의 로그인 — CLI가 갱신하는 저장소 —
+ * 으로 읽은 것이고(`usage.account`), 새로 여는 판이 이 계정으로 뜬다. 읽은 계정이 없으면
+ * 서지 않는다. */
+function paintAccountBar(provider) {
+  const { prefix, read } = usageProvider(provider.id);
+  const id = read().usage?.account ?? null;
   paintBarAccountChip(
-    "sb-claude-account",
+    `${prefix}-account`,
     id,
-    id ? accountShortId(claude, id) : "",
-    id
-      ? t("usage.barAccountTip", "기본 계정 {{badge}} — 막대의 숫자는 이 계정의 것이고, 새로 여는 판이 이 계정으로 뜹니다", {
-        badge: accountBadge(claude, id, id),
-      })
-      : "",
+    id && accountShortId(provider, id),
+    id && t("usage.barAccountTip", "기본 계정 {{badge}} — 막대의 숫자는 이 계정의 것이고, 새로 여는 판이 이 계정으로 뜹니다", {
+      badge: accountBadge(provider, id, id),
+    }),
   );
+  const next = document.getElementById(`${prefix}-next`);
+  if (!next) return;
+  const words = accountNextWords(provider);
+  writeHidden(next, !words);
+  writeTextContent(next, words);
 }
 
 /* 한 로그인의 게이지 낱말: 창마다 「이름 N% · 리셋까지」, 뒤에 표의 판정(남은 몫·
@@ -6273,7 +6272,7 @@ function accountGaugeWords(provider, id) {
  * 고른 계정은 90%를 넘어야 상태 바와 안내 줄이 말하므로, 그 아래에서는 이 줄만이 고름이
  * 기억되고 있음을 보인다. 자동 전환이 꺼져 있으면 아무것도 옮기지 않으니 말하지 않는다. */
 function accountPickedWords({ state }, id) {
-  const plan = state.usage?.plan ?? null;
+  const { plan } = state.usage;
   if (!plan || plan.mode === "off" || plan.active !== id || !plan.picked_at_ms) return "";
   return t("settings.accounts.pickedAt", "{{when}}에 직접 고름 · 한도까지 유지", {
     when: pickedMomentWords(plan.picked_at_ms),
@@ -6290,61 +6289,95 @@ function pickedMomentWords(ms) {
     : moment.toLocaleString(tongue, { month: "numeric", day: "numeric", ...clock });
 }
 
-/* 계획이 옮길 벽 판. */
+/* 계획이 옮길, 한도에 닿은 판. */
 function accountSwitchMoves(plan) {
-  return (plan?.walled ?? []).filter((row) => row.verdict?.kind === "switch");
+  return (plan.walled ?? []).filter((row) => row.verdict?.kind === "switch");
 }
 
-/* 제안 줄 — `ask`에서 표가 「바꾸자」거나 벽 판을 옮기자고 할 때만 서고, 단추는
- * 바로 그 계획의 토큰으로만 적용한다. 늦은 「예」는 백엔드가 토큰 비교로
- * 거절한다. `wait`는 어느 모드에서든 그 분(分)을 말하고 단추를 내놓지 않는다. */
-function paintAccountSwitchNote() {
-  const note = el("account-switch-note");
-  const plan = claudeAccounts.usage?.plan ?? null;
-  const decision = plan?.decision ?? null;
-  const said = el("account-switch-said");
-  const button = el("account-switch-now");
-  // Only what moved is written: the note repaints on every usage answer
-  // (t-7538 E1).
-  const paint = (shown, offered, words = "") => {
-    if (note.hidden !== !shown) note.hidden = !shown;
-    if (!shown) return;
-    if (button.hidden !== !offered) button.hidden = !offered;
-    if (said.textContent !== words) said.textContent = words;
-    if (!offered) return;
-    if (button.disabled !== claudeAccounts.applying) button.disabled = claudeAccounts.applying;
-    // The button applies the plan whose words stand beside it, and no
-    // other (astra R1): its token is the one this paint read.
-    if (button.dataset.token !== plan.token) button.dataset.token = plan.token;
-  };
-  if (!plan || !decision || plan.mode === "off") {
-    paint(false, false);
-    return;
+/* Whether carrying the plan out would move anything: the login new terminals run
+ * as, or a pane at its limit. */
+function accountSwitchActs(plan) {
+  return plan.decision.kind === "switch" || accountSwitchMoves(plan).length > 0;
+}
+
+/* The login the plan ends on — for panes that move alone, the one already chosen. */
+function accountSwitchTo(plan) {
+  return plan.decision.kind === "switch" ? plan.decision.to : plan.landing;
+}
+
+/* Whether the plan was made for the login the card shows as chosen. For this
+ * machine's own the plan says null and the list leaves the word out. */
+function planIsOfChosen({ state: { report } }, plan) {
+  return (plan.active ?? null) === (report.active ?? null);
+}
+
+/* The plan a person can say yes to now, or null. It would move something; it was
+ * made in `ask`, and the card still says so; it was made for the login that is
+ * still chosen; the person has not closed it. And the card does not call the
+ * login it ends on unusable: the CLI's verdicts are this window's alone, so the
+ * backend's table cannot have left that one out. */
+function offeredAccountSwitch(provider) {
+  const { state } = provider;
+  const { plan } = state.usage;
+  if (state.mode !== "ask" || plan?.mode !== "ask" || !accountSwitchActs(plan) || plan.token === state.dismissed) return null;
+  // The bar reads plans before any card was opened: nothing yet to hold one against.
+  if (!state.report.accounts) return plan;
+  const to = state.report.accounts.find((row) => row.id === accountSwitchTo(plan));
+  return planIsOfChosen(provider, plan) && to && !accountAlarmed(provider, to) ? plan : null;
+}
+
+/* Why the login stays where it is, said where a person would wonder: its limit
+ * lifts soon, or it is the one they picked (t-78096). */
+function accountSwitchHold(plan) {
+  if (plan?.decision.kind === "wait") {
+    return t("settings.accounts.switchWait", "리셋까지 {{minutes}}분 — 기다립니다", { minutes: plan.decision.minutes });
   }
-  if (decision.kind === "wait") {
-    paint(true, false, t("settings.accounts.switchWait", "리셋까지 {{minutes}}분 — 기다립니다", {
-      minutes: decision.minutes,
-    }));
-    return;
+  if (plan?.decision.why === "picked" && !accountSwitchActs(plan)) {
+    return t("settings.accounts.switchPicked", "직접 고른 계정이라 한도에 닿을 때까지 자동으로 바꾸지 않습니다");
   }
-  const moves = accountSwitchMoves(plan);
-  // 사람이 직접 고른 계정은 한도까지 그대로 둔다(t-78096) — 왜 안 바꾸는지 한 줄로.
-  if (decision.why === "picked" && moves.length === 0) {
-    paint(true, false, t("settings.accounts.switchPicked", "직접 고른 계정이라 한도에 닿을 때까지 자동으로 바꾸지 않습니다"));
-    return;
+  return "";
+}
+
+/* What the plan says, in the three places that say it — the strip under the
+ * card, a notice, the bar — off one judgement, so none of them asks for a yes
+ * another has taken back. Every button answers the plan whose words stand beside
+ * it (astra R1): the strip's by the token this paint read, the notice's by its
+ * own, and a notice goes with the plan that raised it. One plan, one notice. */
+function paintAccountSwitch(provider) {
+  const { strip, state } = provider;
+  const plan = offeredAccountSwitch(provider);
+  const words = plan ? accountSwitchProposal(provider, plan) : accountSwitchHold(state.usage.plan);
+  state.offered = plan?.token ?? null;
+  writeHidden(el(`${strip}-switch-note`), !words);
+  writeTextContent(el(`${strip}-switch-said`), words);
+  for (const button of [el(`${strip}-switch-now`), el(`${strip}-switch-dismiss`)]) {
+    writeHidden(button, !plan);
+    writeDisabled(button, state.applying);
   }
-  if (plan.mode !== "ask" || (decision.kind !== "switch" && moves.length === 0)) {
-    paint(false, false);
-    return;
+  if (state.notice && state.notice.token !== state.offered) {
+    state.notice.toast?.remove();
+    state.notice = null;
   }
-  paint(true, true, accountSwitchProposal(plan));
+  if (plan && !state.notice && !state.applying) {
+    const { token } = plan;
+    state.notice = {
+      token,
+      toast: toast(words, "", {
+        action: {
+          label: t("settings.accounts.switchNow", "지금 바꾸기"),
+          run: () => void applyAccountSwitch(provider, token),
+        },
+      }),
+    };
+  }
+  paintAccountBar(provider);
 }
 
 /* 제안 한 문장 — 설정 화면의 줄과 알림이 같은 말을 한다. */
-function accountSwitchProposal(plan) {
+function accountSwitchProposal(provider, plan) {
   const decision = plan.decision;
   const moves = accountSwitchMoves(plan);
-  const to = accountBadge(accountProvider("claude"), decision.kind === "switch" ? decision.to : plan.landing);
+  const to = accountBadge(provider, accountSwitchTo(plan));
   const parts = [
     decision.kind === "switch"
       ? t("settings.accounts.switchAsk", "계정을 {{to}}(으)로 바꿀까요? {{why}}", {
@@ -6367,36 +6400,6 @@ function accountSwitchProposal(plan) {
   return parts.join(" ");
 }
 
-/* `ask`의 알림 — 상태 바를 보는 사람에게 같은 한 줄과 단추를, 제안(토큰)마다 한 번.
- * 같은 제안에 다시 뜨지 않고, 단추는 **그 알림을 만든 제안의 토큰**으로만 적용한다
- * (astra R1): 누를 때의 최신 계획을 읽지 않는다. 제안이 바뀌거나 사라지면 옛 알림은
- * 걷고, 걷히기 전에 눌린 옛 단추는 새 계획을 고르지 못한다. 설정 화면의 줄과 상태
- * 바의 「확인 기다림」은 알림이 사라진 뒤에도 남는다. */
-function offerAccountSwitch() {
-  const plan = claudeAccounts.usage?.plan ?? null;
-  const decision = plan?.decision ?? null;
-  const proposes =
-    plan?.mode === "ask" &&
-    (decision?.kind === "switch" || accountSwitchMoves(plan).length > 0);
-  if (claudeAccounts.notice && (!proposes || plan.token !== claudeAccounts.noticed)) {
-    claudeAccounts.notice.remove();
-    claudeAccounts.notice = null;
-  }
-  if (!proposes) {
-    claudeAccounts.noticed = null;
-    return;
-  }
-  if (claudeAccounts.applying || plan.token === claudeAccounts.noticed) return;
-  const token = plan.token;
-  claudeAccounts.noticed = token;
-  claudeAccounts.notice = toast(accountSwitchProposal(plan), "", {
-    action: {
-      label: t("settings.accounts.switchNow", "지금 바꾸기"),
-      run: () => void applyAccountSwitch("ask", token),
-    },
-  });
-}
-
 function switchReasonWords(reason) {
   if (!reason) return "";
   if (reason === "walled") return t("settings.accounts.reasonWalled", "판이 사용 한도에 닿았습니다");
@@ -6416,25 +6419,19 @@ function switchReasonWords(reason) {
 
 /* 상태 바: 활성 조각 옆의 「다음 계정 · 남은 몫 · 자동 전환 낱말」. 표의 판정이
  * 숫자를 못 내는 때(후보 없음·쉼·읽지 못함·리셋 대기·확인 기다림)는 그 낱말을
- * 말한다 — 0%나 빈칸으로 감추지 않는다. */
-function paintClaudeNext() {
-  const next = document.getElementById("sb-claude-next");
-  if (!next) return;
-  const plan = claudeAccounts.usage?.plan ?? null;
-  if (!plan || (plan.fitness ?? []).length < 2) {
-    if (!next.hidden) next.hidden = true;
-    return;
-  }
-  const claude = accountProvider("claude");
-  const decision = plan.decision ?? {};
+ * 말한다 — 0%나 빈칸으로 감추지 않는다. 옮겨 갈 다른 계정이 없으면 서지 않는다. */
+function accountNextWords(provider) {
+  const { usage: { plan }, offered } = provider.state;
+  if (!plan || plan.fitness.length < 2) return "";
+  const { decision } = plan;
   const moves = accountSwitchMoves(plan);
   const parts = [];
   if (decision.kind === "wait") {
     parts.push(t("usage.nextWait", "리셋 {{minutes}}분", { minutes: decision.minutes }));
   } else if (decision.kind === "switch") {
     parts.push(t("usage.nextSwitch", "→ {{account}} {{room}}%", {
-      account: accountBadge(claude, decision.to),
-      room: accountFitness(claude, decision.to)?.room_percent ?? "?",
+      account: accountBadge(provider, decision.to),
+      room: accountFitness(provider, decision.to)?.room_percent ?? "?",
     }));
   } else if (decision.why === "unread") {
     parts.push(t("usage.nextUnread", "사용량 읽지 못함"));
@@ -6444,7 +6441,7 @@ function paintClaudeNext() {
     parts.push(t("usage.nextPicked", "직접 고른 계정 · 한도까지 유지"));
   } else if (plan.next) {
     parts.push(t("usage.nextAccount", "다음 {{account}} {{room}}%", {
-      account: accountBadge(claude, plan.next.id),
+      account: accountBadge(provider, plan.next.id),
       room: plan.next.room_percent,
     }));
   } else {
@@ -6465,81 +6462,84 @@ function paintClaudeNext() {
     ask: t("settings.accounts.autoSwitchAsk", "물어보기"),
     auto: t("settings.accounts.autoSwitchAuto", "자동"),
   }[plan.mode] ?? plan.mode);
-  if (plan.mode === "ask" && (decision.kind === "switch" || moves.length > 0)) {
-    parts.push(t("usage.nextAsk", "확인 기다림"));
-  }
-  const words = parts.join(" · ");
-  if (next.textContent !== words) next.textContent = words;
-  if (next.hidden) next.hidden = false;
+  if (offered) parts.push(t("usage.nextAsk", "확인 기다림"));
+  return parts.join(" · ");
 }
 
-async function refreshClaudeAccountUsage(force = false) {
-  let report;
-  try {
-    report = await invoke("claude_account_usage", { force });
-  } catch (error) {
-    showError(error);
-    return;
-  }
-  claudeAccounts.usage = report ?? null;
-  claudeAccounts.mode = report?.plan?.mode ?? claudeAccounts.mode;
-  paintAccounts(accountProvider("claude"));
-  paintClaudeNext();
-  paintClaudeBarAccount();
-  // Each Claude pane's row says its own account and share (t-46106); the
-  // rows repaint only where their words moved.
-  if (typeof paintWorktreeAgents === "function") paintWorktreeAgents();
-  offerAccountSwitch();
-  // 읽기가 나가 있는 동안은 다시 묻는다 — 백엔드의 마루가 물음을 공짜로 만든다.
-  clearTimeout(claudeAccounts.usageAsk.handle);
-  if (report?.fetching) {
-    if (force || claudeAccounts.usageAsk.outAt === null) claudeAccounts.usageAsk.outAt = Date.now();
-    claudeAccounts.usageAsk.handle = setTimeout(
-      () => refreshClaudeAccountUsage(false),
-      usageFollowUpMs(Date.now() - claudeAccounts.usageAsk.outAt),
+/* Each saved login's own usage, and the switch the backend's table makes of it
+ * (t-7538): the gauges on the card, the proposal under it, the bar's words. The
+ * table judges — the next account comes as `plan.next` — and the window only
+ * finds the words. */
+async function refreshAccountUsage(provider, force = false) {
+  const { state } = provider;
+  const report = await newestAnswer(state, "usage", () => provider.usage(force));
+  if (report === undefined) return;
+  // A reading that failed leaves the figures and takes the plan back: nobody
+  // can say it still stands.
+  state.usage = report ?? { ...state.usage, plan: null };
+  const { plan, fetching } = state.usage;
+  paintAccounts(provider);
+  // Each pane's row says its own account and share (t-46106); the rows repaint
+  // only where their words moved.
+  paintWorktreeAgents();
+  // While a reading is out, ask again — the backend's floor makes the asking free.
+  clearTimeout(state.usageAsk.handle);
+  if (fetching) {
+    if (force || state.usageAsk.outAt === null) state.usageAsk.outAt = Date.now();
+    state.usageAsk.handle = setTimeout(
+      () => refreshAccountUsage(provider),
+      usageFollowUpMs(Date.now() - state.usageAsk.outAt),
     );
   } else {
-    claudeAccounts.usageAsk.outAt = null;
+    state.usageAsk.outAt = null;
   }
-  // `auto`: 표가 바꾸자면(기본 계정이든 벽 판이든) 바로 — 그 계획의 토큰으로. 한 번에 하나.
-  const plan = report?.plan;
-  if (plan?.mode === "auto" && (plan.decision?.kind === "switch" || accountSwitchMoves(plan).length > 0)) {
-    void applyAccountSwitch("auto", plan.token);
+  // The backend moves the chosen login by itself too — its own `auto`, a bot —
+  // and the plan is where this window first hears of it.
+  if (plan && state.report.accounts && !planIsOfChosen(provider, plan)) void readAccounts(provider);
+  if (provider.appliesAuto && state.mode === "auto" && plan?.mode === "auto" && accountSwitchActs(plan)) {
+    void applyAccountSwitch(provider, plan.token, "auto");
   }
 }
 
 /* 적용은 늘 **어느 제안의** 토큰으로 한다(astra R1) — 알림 단추는 그 알림의 토큰,
  * 설정 줄의 단추는 그 줄을 그린 계획의 토큰, `auto`는 그 박자의 계획의 토큰. 창이
  * 이미 다른 계획을 들고 있으면 그 옛 토큰은 보내지도 않고 「제안이 바뀌었다」고
- * 말한다. 보낸 토큰도 백엔드가 지금 계획과 다시 대조해 다르면 거절한다. */
-async function applyAccountSwitch(by, token) {
-  if (!token || claudeAccounts.applying || token === claudeAccounts.applied) return;
-  if (token !== claudeAccounts.usage?.plan?.token) {
+ * 말한다. 보낸 토큰도 백엔드가 지금 계획과 다시 대조해 다르면 거절한다. 박자는 한
+ * 토큰을 한 번만 보내고, 사람의 「예」는 쉬고 난 뒤 같은 토큰으로도 다시 받는다. */
+async function applyAccountSwitch(provider, token, by = "ask") {
+  const { state } = provider;
+  if (state.applying || (by === "auto" && token === state.applied)) return;
+  if (token !== state.usage.plan?.token) {
     showError(t("settings.accounts.switchStale", "제안이 바뀌어 그 제안으로는 바꾸지 않았습니다 — 지금 제안을 확인하세요"));
+    await refreshAccountUsage(provider);
     return;
   }
-  claudeAccounts.applying = true;
-  claudeAccounts.applied = token;
-  paintAccountSwitchNote();
-  let applied;
+  state.applying = true;
+  state.applied = token;
+  paintAccountSwitch(provider);
+  let receipt = null;
+  let refused = false;
   try {
-    applied = await invoke("claude_autoswitch_apply", { token, by });
+    receipt = await provider.apply(token, handNow(), by);
   } catch (error) {
     showError(error);
-    claudeAccounts.applying = false;
-    await readAccounts(accountProvider("claude"));
+    refused = true;
+  }
+  state.applying = false;
+  await readAccounts(provider);
+  if (refused) {
+    // A person is standing before the proposal that was refused, so the one that
+    // stands now is read at once; the beat asks again on its own time.
+    if (by === "ask") await refreshAccountUsage(provider);
     return;
-  } finally {
-    claudeAccounts.applying = false;
   }
-  try {
-    claudeAccounts.report = await invoke("claude_accounts");
-  } catch {
-    // The report is re-read below anyway.
-  }
-  accountLoginMoved(accountProvider("claude"));
-  saySwitch(accountProvider("claude"), {
-    to: applied?.to, panesOnly: !applied?.switched_default, census: applied?.census, unrecorded: applied?.receipt_error,
+  state.dismissed = null;
+  accountLoginMoved(provider);
+  saySwitch(provider, {
+    to: receipt?.to ?? state.report.active,
+    panesOnly: receipt?.switched_default === false,
+    census: receipt?.census,
+    unrecorded: receipt?.receipt_error,
   });
 }
 
@@ -6589,14 +6589,22 @@ function saySwitch(provider, { to, panesOnly = false, census = null, unrecorded 
   if (note) note.dataset.switchReceipt = "true";
 }
 
-el("account-switch-now").addEventListener("click", () =>
-  void applyAccountSwitch("ask", el("account-switch-now").dataset.token));
-el("account-autoswitch").addEventListener("change", (event) => {
-  claudeAccounts.mode = event.target.value;
-  void commitSetting("claude_autoswitch_mode", "set_claude_autoswitch_mode", {
-    mode: claudeAccounts.mode,
-  });
-});
+/* The automatic switch as the settings hold it. */
+function takeAutoSwitchMode(provider, mode) {
+  provider.state.mode = mode ?? "ask";
+  el(`${provider.strip}-autoswitch`).value = provider.state.mode;
+  paintAccountSwitch(provider);
+}
+
+/* The person moves it between 끔, 물어보기 and 자동: what stood under the old mode
+ * goes at once, and the table is asked again under the new one. */
+async function setAutoSwitch(provider, mode) {
+  const { state } = provider;
+  state.mode = mode;
+  state.dismissed = null;
+  paintAccountSwitch(provider);
+  if (await provider.setMode(mode, handNow())) await refreshAccountUsage(provider);
+}
 
 /* ---- 토큰 낭비 막기 (t-26583) ---------------------------------------------
  *
@@ -6711,161 +6719,15 @@ for (const id of [
 }
 
 for (const provider of ACCOUNT_PROVIDERS) {
-  el(`${provider.card}-add`).addEventListener("click", () => signIn(provider, provider.add));
+  const { card, strip, state } = provider;
+  el(`${card}-add`).addEventListener("click", () => signIn(provider, provider.add));
+  el(`${strip}-autoswitch`).addEventListener("change", (event) => void setAutoSwitch(provider, event.target.value));
+  el(`${strip}-switch-now`).addEventListener("click", () => void applyAccountSwitch(provider, state.offered));
+  el(`${strip}-switch-dismiss`).addEventListener("click", () => {
+    state.dismissed = state.offered;
+    paintAccountSwitch(provider);
+  });
 }
-
-/* ---- the same for Codex, by its own mechanism ----
- *
- * `CODEX_HOME` rather than `CLAUDE_CONFIG_DIR`, and the variable names a whole
- * HOME: a managed one inherits the person's `config.toml` and `AGENTS.md` so
- * their settings survive the switch, and never `auth.json`, which is the one
- * file that must differ. Orca does the same (`syncCanonicalConfigIntoManagedHome`,
- * out/main/index.js:216018).
- *
- * The list has one row the Claude list does not: the machine's own login. For
- * Codex that is a real choice — Orca keeps `activeAccountId: null` as a state
- * and reads `~/.codex` live to say whose it is (:215812) — so it is drawn as a
- * row a person can pick, not as the absence of one. */
-function codexSwitchPlanValid(plan) {
-  const decision = plan?.decision;
-  if (!plan || !decision || codexAccounts.planError) return false;
-  if (plan.mode !== "ask" || codexAccounts.mode !== "ask" || decision.kind !== "switch") return false;
-  if (!plan.token || (plan.active ?? null) !== (codexAccounts.report.active ?? null)) return false;
-  if (decision.from !== plan.active || !decision.to || decision.to === decision.from) return false;
-  const rows = codexAccounts.report.accounts ?? [];
-  if (rows.length > 0) {
-    const target = rows.find((row) => row.id === decision.to);
-    if (!target || accountAlarmed(accountProvider("codex"), target)) return false;
-  }
-  const sourceFitness = (plan.fitness ?? []).find((row) => row.id === decision.from);
-  if (sourceFitness && ["stale", "unknown", "future_read"].includes(sourceFitness.unfit)) return false;
-  const targetFitness = (plan.fitness ?? []).find((row) => row.id === decision.to);
-  if (targetFitness?.unfit) return false;
-  return true;
-}
-
-function paintCodexSwitchNote() {
-  const note = el("codex-switch-note");
-  const said = el("codex-switch-said");
-  const nowBtn = el("codex-switch-now");
-  const dismissBtn = el("codex-switch-dismiss");
-  const plan = codexAccounts.usage.plan;
-  const decision = plan?.decision ?? null;
-  const paint = (shown, offered, words = "") => {
-    if (note.hidden !== !shown) note.hidden = !shown;
-    if (!shown) {
-      codexAccounts.offered = null;
-      return;
-    }
-    if (nowBtn.hidden !== !offered) nowBtn.hidden = !offered;
-    if (dismissBtn.hidden !== !offered) dismissBtn.hidden = !offered;
-    if (said.textContent !== words) said.textContent = words;
-    if (!offered) {
-      codexAccounts.offered = null;
-      return;
-    }
-    codexAccounts.offered = plan.token;
-    if (nowBtn.disabled !== codexAccounts.applying) nowBtn.disabled = codexAccounts.applying;
-    if (dismissBtn.disabled !== codexAccounts.applying) dismissBtn.disabled = codexAccounts.applying;
-  };
-  if (codexAccounts.planError || !plan || !decision || plan.mode === "off" || codexAccounts.mode === "off") {
-    paint(false, false);
-    return;
-  }
-  if (decision.kind === "wait") {
-    paint(true, false, t("settings.accounts.switchWait", "리셋까지 {{minutes}}분 — 기다립니다", {
-      minutes: decision.minutes,
-    }));
-    return;
-  }
-  if (decision.why === "picked") {
-    paint(true, false, t("settings.accounts.switchPicked", "직접 고른 계정이라 한도에 닿을 때까지 자동으로 바꾸지 않습니다"));
-    return;
-  }
-  if (!codexSwitchPlanValid(plan) || plan.token === codexAccounts.dismissed) {
-    paint(false, false);
-    return;
-  }
-  paint(true, true, t("settings.accounts.switchAsk", "계정을 {{to}}(으)로 바꿀까요? {{why}}", {
-    to: accountBadge(accountProvider("codex"), decision.to),
-    why: switchReasonWords(decision.reason),
-  }));
-}
-
-async function refreshCodexSwitchPlan() {
-  const seq = ++codexAccounts.usageSeq;
-  try {
-    const report = await invoke("codex_account_usage");
-    if (seq !== codexAccounts.usageSeq) return null;
-    codexAccounts.usage = report ?? {};
-    codexAccounts.planError = false;
-  } catch (error) {
-    if (seq !== codexAccounts.usageSeq) return null;
-    codexAccounts.usage.plan = null;
-    codexAccounts.planError = true;
-    showError(String(error));
-  }
-  paintAccounts(accountProvider("codex"));
-  return codexAccounts.usage.plan;
-}
-
-async function applyCodexAccountSwitch(token, hand = handNow()) {
-  // A later plan can have the same token after cooldown. Only block overlapping presses.
-  if (!token || codexAccounts.applying) return;
-  if (token !== codexAccounts.usage.plan?.token) {
-    showError(t("settings.accounts.switchStale", "제안이 바뀌어 그 제안으로는 바꾸지 않았습니다 — 지금 제안을 확인하세요"));
-    await refreshCodexSwitchPlan();
-    return;
-  }
-  codexAccounts.applying = true;
-  paintCodexSwitchNote();
-  let nextPlan;
-  try {
-    nextPlan = await invoke("apply_codex_account_switch", { token }, { hand });
-  } catch (error) {
-    showError(String(error));
-    codexAccounts.applying = false;
-    paintCodexSwitchNote();
-    await readAccounts(accountProvider("codex"));
-    await refreshCodexSwitchPlan();
-    return;
-  }
-  codexAccounts.dismissed = null;
-  if (nextPlan && typeof nextPlan === "object") {
-    codexAccounts.usageSeq += 1;
-    codexAccounts.usage.plan = nextPlan;
-    codexAccounts.planError = false;
-  }
-  try {
-    codexAccounts.report = (await invoke("codex_account_list")) ?? codexAccounts.report;
-  } catch (error) {
-    showError(String(error));
-  }
-  codexAccounts.applying = false;
-  accountLoginMoved(accountProvider("codex"));
-  saySwitch(accountProvider("codex"), { to: nextPlan?.active ?? codexAccounts.report.active });
-}
-
-el("codex-autoswitch").addEventListener("change", async (event) => {
-  codexAccounts.mode = event.target.value;
-  codexAccounts.dismissed = null;
-  paintCodexSwitchNote();
-  const snapshot = await commitSetting("codex_autoswitch_mode", "set_codex_autoswitch_mode", {
-    mode: codexAccounts.mode,
-  }, { hand: handNow() });
-  if (snapshot && !settingsView.hidden && settingsPane === "provider-accounts") {
-    void refreshCodexSwitchPlan();
-  }
-});
-
-el("codex-switch-now").addEventListener("click", () =>
-  void applyCodexAccountSwitch(codexAccounts.offered, handNow()));
-
-el("codex-switch-dismiss").addEventListener("click", () => {
-  if (!codexAccounts.offered) return;
-  codexAccounts.dismissed = codexAccounts.offered;
-  paintCodexSwitchNote();
-});
 
 /* ---- and Antigravity (`agy`): single machine-wide slot, native swap ----
  *
