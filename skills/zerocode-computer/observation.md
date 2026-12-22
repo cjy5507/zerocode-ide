@@ -1,8 +1,6 @@
 # Looking: what a repeated look proves, `observe`, `--diff`, `watch`, marks
 
-Read this when you look at a window, a tab or the screen and must judge what the look shows: the bounds on unchanged looks, the agents' pointers, `--no-screenshot`, OCR, `observe --diff --settle`, `watch`, marks. The text was moved here word for word from the former single-file guide.
-
-Where a paragraph below says "above" or "below", it means the whole guide, which is now split over several files: the table in `SKILL.md` says which file holds what.
+Read this when you look at a window, a tab or the screen and must judge what the look shows: the bounds on unchanged looks, the agents' pointers, `--no-screenshot`, OCR, `observe --diff --settle`, `watch`, marks.
 
 Keep observing the selected app/window or working tab after each action.
 A fresh content revision on that same surface permits another observation.

@@ -18,7 +18,7 @@ list, Xcode's `devicectl` or `adb`, and never click the Simulator or Emulator
 window with `zerocode-computer`: the window already holds the device list and
 the input road.
 
-This is the one place that holds the mobile commands. The `computer-use` skill
+This is the one place that holds the mobile commands. The `zerocode-computer` skill
 points here and keeps no copy.
 
 ## 1. Which device
@@ -201,7 +201,7 @@ the phone. If the person cancels or
 nobody answers, say so, do not ask again. A
 password, a card number or a security code (CVC, PIN) is never asked this way:
 the window shows the plain card for those and takes no value, and the person
-types them on the device themselves. The `computer-use` skill has the whole of
+types them on the device themselves. The `zerocode-computer` skill has the whole of
 it.
 
 ## 4. Show the screen
@@ -324,14 +324,14 @@ drive now. Each row's `reason` says the road the device takes instead.
 
 **A real iPhone** is what "the iPhone is connected" nearly always means. Drive
 it through the Mac's iPhone Mirroring window with `zerocode-computer`, the
-desktop road in the `computer-use` skill. Name the app by its id,
+desktop road in the `zerocode-computer` skill. Name the app by its id,
 `com.apple.ScreenContinuity`: the window is titled "iPhone Mirroring" in
 English and "iPhone 미러링" in Korean, a name that does not match is a window
 that is not found, and the id is the same in every language.
 
 1. Look for the window:
    `zerocode-computer list-windows --app com.apple.ScreenContinuity --json`.
-2. A window is up: look, press and look again as the `computer-use` skill
+2. A window is up: look, press and look again as the `zerocode-computer` skill
    says, always with that `--app`.
 3. No window (`app_not_found` or `window_not_found`, not a sign the app does
    not exist): ask the person once to open iPhone Mirroring on the Mac, then

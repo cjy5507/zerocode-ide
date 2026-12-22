@@ -4567,7 +4567,7 @@ async function computerUseInstall() {
   if (computerUseInstalling || computerUseSkillLoading || !computerUseSkill) return;
   computerUseInstalling = true;
   paintComputerUse();
-  await installBundledSkill("computer-use", el("computer-use-skill-install-note"), refreshComputerUse);
+  await installBundledSkill("zerocode-computer", el("computer-use-skill-install-note"), refreshComputerUse);
   computerUseInstalling = false;
   paintComputerUse();
 }

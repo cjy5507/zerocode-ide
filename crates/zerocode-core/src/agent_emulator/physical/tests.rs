@@ -486,7 +486,7 @@ fn the_mobile_skill_sends_a_real_iphone_through_the_mirroring_window() {
         "iPhone 미러링",
         "ask the person",
         "do not open the app",
-        "the `computer-use` skill",
+        "the `zerocode-computer` skill",
     ] {
         assert!(
             content.contains(words),
@@ -512,16 +512,19 @@ fn the_mobile_skill_sends_a_real_iphone_through_the_mirroring_window() {
     );
 }
 
-/// The `computer-use` skill points to the mobile skill and keeps no copy of the
+/// The `zerocode-computer` skill points to the mobile skill and keeps no copy of the
 /// commands: a table in two places is two tables that drift.
 #[test]
 fn the_computer_use_skill_points_to_the_mobile_skill_and_keeps_no_command_of_its_own() {
-    let skill = bundled_skill("computer-use");
-    assert!(skill.is_some(), "this build carries no computer-use skill");
+    let skill = bundled_skill("zerocode-computer");
+    assert!(
+        skill.is_some(),
+        "this build carries no zerocode-computer skill"
+    );
     let content = skill.map_or("", |skill| skill.content);
     assert!(
         content.contains(&format!("`{MOBILE_SKILL_NAME}` skill")),
-        "computer-use never points to the {MOBILE_SKILL_NAME} skill"
+        "zerocode-computer never points to the {MOBILE_SKILL_NAME} skill"
     );
     let copies: Vec<&str> = content
         .lines()
@@ -529,7 +532,7 @@ fn the_computer_use_skill_points_to_the_mobile_skill_and_keeps_no_command_of_its
         .collect();
     assert!(
         copies.is_empty(),
-        "computer-use still carries mobile commands: {copies:?}"
+        "zerocode-computer still carries mobile commands: {copies:?}"
     );
 }
 

@@ -66,10 +66,16 @@ impl BundledSkill {
 /// earlier release of ours and is replaced; any other text is kept.
 const RELEASES: &str = include_str!("skill_releases.tsv");
 
-/// Skills an earlier build carried and this one does not. Their lines stay in
-/// the release book, which is how [`retire_bundled_skills`] tells a copy an
-/// earlier release wrote from a person's own skill of the same name.
-const RETIRED_SKILLS: &[&str] = &["design"];
+/// Skills an earlier build carried and this one does not, each with the name
+/// it goes by now where it was renamed. Their lines stay in the release book,
+/// which is how [`retire_bundled_skills`] tells a copy an earlier release
+/// wrote from a person's own skill of the same name.
+const RETIRED_SKILLS: &[(&str, Option<&str>)] = &[
+    ("design", None),
+    // Claude Code carries a skill of its own called `computer-use`: a pane
+    // that asked for ours was given that one (measured 2026-12-20 to 22).
+    ("computer-use", Some("zerocode-computer")),
+];
 
 #[must_use]
 pub fn bundled_skill(name: &str) -> Option<&'static BundledSkill> {
@@ -442,12 +448,26 @@ fn install_bundled_into(
 /// window's Claude home — is due only when the store's copy is due too. A
 /// skill folder that is a link to anywhere else is somebody's, and the seed
 /// never writes through it.
+///
+/// A renamed skill (`RETIRED_SKILLS`) stays out where the person took it out
+/// under its old name. So a seed goes before [`retire_bundled_skills`], which
+/// empties the old places itself.
 pub fn seed_bundled_skills(
     home: &Path,
     launched: &[(String, PathBuf)],
     detected: &[(String, String)],
     seeded: &mut BTreeSet<PathBuf>,
 ) -> Vec<SkillInstallOutcome> {
+    for (old, new) in RETIRED_SKILLS {
+        let Some(new) = new else { continue };
+        let taken_out: Vec<PathBuf> = seeded
+            .iter()
+            .filter(|place| !place.exists())
+            .filter_map(|place| place.parent().filter(|dir| dir.ends_with(old)))
+            .map(|dir| dir.with_file_name(new).join(SKILL_FILE))
+            .collect();
+        seeded.extend(taken_out);
+    }
     let mut outcomes = Vec::new();
     for skill in BUNDLED_SKILLS {
         let Ok(copies) = bundled_copies(skill.name, home, launched, detected) else {
@@ -518,7 +538,7 @@ pub fn retire_bundled_skills(
         .map(|home| home.join("skills"))
         .collect();
     let mut gone = Vec::new();
-    for &name in RETIRED_SKILLS {
+    for &(name, _) in RETIRED_SKILLS {
         // Nothing is carried for the name, so only a text the release book
         // holds reads as ours.
         let retired = BundledSkill {
@@ -1307,7 +1327,7 @@ mod tests {
                 skill.name
             );
         }
-        assert!(bundled_skill("computer-use").is_some());
+        assert!(bundled_skill("zerocode-computer").is_some());
         assert!(bundled_skill("orchestration").is_some());
         assert!(bundled_skill("second-brain").is_some());
         assert!(
@@ -1322,7 +1342,7 @@ mod tests {
     fn a_bundled_skill_lands_in_each_agents_own_root_and_only_there() {
         let home = tempfile::tempdir().unwrap();
         let outcomes = install_bundled_skill(
-            "computer-use",
+            "zerocode-computer",
             home.path(),
             &[],
             &detected(&[
@@ -1351,13 +1371,13 @@ mod tests {
                 .path()
                 .join(dir)
                 .join("skills")
-                .join("computer-use")
+                .join("zerocode-computer")
                 .join(SKILL_FILE);
             let row = outcomes.iter().find(|row| row.agent == agent).unwrap();
             assert_eq!(row.path, expected);
             assert_eq!(
                 std::fs::read_to_string(&expected).unwrap(),
-                bundled_skill("computer-use").unwrap().content
+                bundled_skill("zerocode-computer").unwrap().content
             );
         }
         // The shared `.agents` convention is not written: that is somebody
@@ -1368,7 +1388,7 @@ mod tests {
 
         // Again: the same bytes are already there.
         let again = install_bundled_skill(
-            "computer-use",
+            "zerocode-computer",
             home.path(),
             &[],
             &detected(&[("claude", "Claude")]),
@@ -1804,7 +1824,7 @@ mod tests {
             .filter(|skill| !skill.files.is_empty())
             .map(|skill| skill.name)
             .collect();
-        for needed in ["orchestration", "computer-use"] {
+        for needed in ["orchestration", "zerocode-computer"] {
             assert!(
                 with_files.contains(&needed),
                 "{needed} carries no reference files"
@@ -2218,8 +2238,12 @@ mod tests {
     /// carried or retired, never both.
     #[test]
     fn a_retired_skill_keeps_its_lines_in_the_release_book() {
-        for name in RETIRED_SKILLS {
+        for (name, new) in RETIRED_SKILLS {
             assert!(bundled_skill(name).is_none(), "{name} is still carried");
+            assert!(
+                new.is_none_or(|new| bundled_skill(new).is_some()),
+                "{new:?}"
+            );
             assert!(
                 RELEASES
                     .lines()
@@ -2269,6 +2293,84 @@ mod tests {
         assert!(claude_skill_dir(home.path()).join(SKILL_FILE).is_file());
         // Nothing is left for a later look.
         assert!(retire_bundled_skills(home.path(), &launched, &agents).is_empty());
+    }
+
+    /// The `computer-use` copy v1.1.234 wrote: its `SKILL.md` and one of its
+    /// reference files.
+    #[cfg(unix)]
+    fn put_computer_use(dir: &Path) {
+        put_skill(
+            dir,
+            include_str!("../tests/fixtures/computer-use-skill-88eb24376.md"),
+        );
+        std::fs::write(
+            dir.join("terminals.md"),
+            include_str!("../tests/fixtures/computer-use-terminals-9ad2424fe.md"),
+        )
+        .unwrap();
+    }
+
+    /// A renamed skill changes its name wherever its old copy stood — the
+    /// store's, the link that shows it, an agent's own folder — and one seed
+    /// and one retirement leave each agent with the new name alone.
+    #[cfg(unix)]
+    #[test]
+    fn a_renamed_skill_takes_its_old_copys_place() {
+        let home = tempfile::tempdir().unwrap();
+        let store = home.path().join(".agents/skills");
+        put_computer_use(&store.join("computer-use"));
+        let link = home.path().join(".claude/skills/computer-use");
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(store.join("computer-use"), &link).unwrap();
+        let zo = home.path().join(".zo/skills/computer-use");
+        put_computer_use(&zo);
+        let agents = detected(&[("claude", "Claude"), ("codex", "Codex"), ("zo", "ZO")]);
+        let old = [store.join("computer-use"), link, zo];
+        let mut seeded: BTreeSet<PathBuf> = old.iter().map(|dir| dir.join(SKILL_FILE)).collect();
+
+        seed_bundled_skills(home.path(), &[], &agents, &mut seeded);
+        retire_bundled_skills(home.path(), &[], &agents);
+        // A second look finds the places as the first left them.
+        assert!(seed_bundled_skills(home.path(), &[], &agents, &mut seeded).is_empty());
+        for dir in &old {
+            assert!(
+                std::fs::symlink_metadata(dir).is_err(),
+                "{} still stands",
+                dir.display()
+            );
+            assert!(
+                dir.with_file_name("zerocode-computer")
+                    .join(SKILL_FILE)
+                    .is_file(),
+                "nothing took the place of {}",
+                dir.display()
+            );
+        }
+    }
+
+    /// A skill the person took out stays out under its new name, and a copy
+    /// they changed stays beside the new one.
+    #[test]
+    fn a_renamed_skill_stays_out_where_the_person_took_it_out() {
+        let home = tempfile::tempdir().unwrap();
+        let agents = detected(&[("claude", "Claude"), ("codex", "Codex")]);
+        let taken_out = home.path().join(".claude/skills/computer-use");
+        let edited = home.path().join(".codex/skills/computer-use");
+        put_skill(&edited, "---\nname: computer-use\n---\nmine\n");
+        let mut seeded: BTreeSet<PathBuf> =
+            [&taken_out, &edited].map(|dir| dir.join(SKILL_FILE)).into();
+        for _ in 0..2 {
+            seed_bundled_skills(home.path(), &[], &agents, &mut seeded);
+            retire_bundled_skills(home.path(), &[], &agents);
+        }
+        assert!(!taken_out.with_file_name("zerocode-computer").exists());
+        assert!(edited.join(SKILL_FILE).is_file());
+        assert!(
+            edited
+                .with_file_name("zerocode-computer")
+                .join(SKILL_FILE)
+                .is_file()
+        );
     }
 
     /// What a person made of the name stays: an edited copy, a file of theirs

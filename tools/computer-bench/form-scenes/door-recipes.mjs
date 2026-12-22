@@ -1,4 +1,4 @@
-/* What the computer-use skill teaches an agent to do with its own hands where
+/* What the zerocode-computer skill teaches an agent to do with its own hands where
  * the door has no verb for it (t-41592) — written once, so the scripted drivers
  * do exactly what the skill says and a test holds the two together
  * (test-drive.mjs reads the skill and finds the recipe in it).

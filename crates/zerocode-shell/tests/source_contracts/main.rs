@@ -635,7 +635,7 @@ mod tests {
         for kind in zerocode_core::computer_recipe::RecipeStop::ALL {
             assert!(
                 skill.contains(&format!("`{}`", kind.as_str())),
-                "the computer-use skill never names `{}`",
+                "the zerocode-computer skill never names `{}`",
                 kind.as_str()
             );
         }
@@ -10799,7 +10799,7 @@ mod tests {
         for verb in zerocode_core::agent_browser::VERBS {
             assert!(
                 skill.contains(&format!("zerocode-browser {verb}")),
-                "the computer-use skill does not teach `zerocode-browser {verb}`"
+                "the zerocode-computer skill does not teach `zerocode-browser {verb}`"
             );
         }
         // click and type answer through the one sentence writer, which names

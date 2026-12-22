@@ -7277,7 +7277,7 @@ printf '%s
     /// the tool reads as the CLI's walk.
     #[test]
     fn the_skill_names_every_road_by_its_real_words() {
-        let skill = include_str!("../../../../skills/computer-use/SKILL.md");
+        let skill = include_str!("../../../../skills/zerocode-computer/SKILL.md");
         let table = &skill[skill.find("## Choosing a road").expect("the road table")..];
         let table = &table[..table[3..].find("\n## ").map_or(table.len(), |end| end + 3)];
         for road in ["batch", "recipe_run", WALK_ACTION, ComputerMethod::ReflexStart.verb_name()] {
@@ -7381,7 +7381,7 @@ printf '%s
         assert_eq!(listed, read, "STEP_FIELDS is what the step actions read");
     }
 
-    /// What the tool and the computer-use skill both say about a phone the
+    /// What the tool and the zerocode-computer skill both say about a phone the
     /// person named (t-78118).
     const PHONE_SENTENCE: &str = "A phone the person named counts for its presses by words: say in your answer you borrowed the pointer only on its iPhone Mirroring window, nothing when zerocode-emulator answers macPointer false. Do not pick the phone yourself to get a task done.";
 
@@ -7409,8 +7409,8 @@ printf '%s
         // only for a press on the iPhone Mirroring window, and the skill says
         // the same sentence.
         assert!(!spec.description.contains("no background road"), "a phone has a road with no pointer now: {}", spec.description);
-        let skill = include_str!("../../../../skills/computer-use/SKILL.md").split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(skill.contains(PHONE_SENTENCE), "the computer-use skill says {PHONE_SENTENCE:?}");
+        let skill = include_str!("../../../../skills/zerocode-computer/SKILL.md").split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(skill.contains(PHONE_SENTENCE), "the zerocode-computer skill says {PHONE_SENTENCE:?}");
         assert_eq!(spec.input_schema["properties"]["foreground"]["type"], "boolean");
         assert_eq!(spec.input_schema["properties"]["steps"]["items"]["properties"]["foreground"]["type"], "boolean");
     }

@@ -15,7 +15,6 @@ use serde_json::{Map, Value, json};
 use crate::agent_teams::ARGV_SEPARATOR;
 use crate::computer_use_protocol::keys::is_system_chord;
 
-pub const COMPUTER_USE_SKILL_NAME: &str = "computer-use";
 /// The program every Computer Use caller runs — the pane's shim, the name a
 /// recipe line starts with, and zo's road to the window.
 pub const COMPUTER_CLI: &str = "zerocode-computer";
@@ -12747,7 +12746,7 @@ mod tests {
 
     #[test]
     fn the_grid_example_writes_the_formula_as_text_and_only_presses_enter() {
-        let (_, fallback) = include_str!("../../../skills/computer-use/SKILL.md")
+        let (_, fallback) = include_str!("../../../skills/zerocode-computer/SKILL.md")
             .split_once("- `empty_tree`:")
             .expect("the grid fallback");
         let grid = fallback.split("\n- ").next().unwrap();
@@ -12778,9 +12777,9 @@ mod tests {
 
     #[test]
     fn an_unwritten_grid_cell_is_never_retried_as_letter_keys() {
-        let skill = include_str!("../../../skills/computer-use/SKILL.md");
+        let skill = include_str!("../../../skills/zerocode-computer/SKILL.md");
         let grid = skill.split_once("- `empty_tree`:").unwrap().1;
-        let desktop = include_str!("../../../skills/computer-use/app-and-desktop.md");
+        let desktop = include_str!("../../../skills/zerocode-computer/app-and-desktop.md");
         let actions = desktop.split_once("## Actions").unwrap().1;
         let help = usage_for("type-text").expect("type-text help");
         for (place, text) in [
@@ -13116,7 +13115,7 @@ mod tests {
     /// the person's.
     #[test]
     fn the_skills_name_the_app_keys_go_to_and_hand_a_phones_secret_over() {
-        let qa = include_str!("../../../skills/computer-use/batch-hearing-qa.md");
+        let qa = include_str!("../../../skills/zerocode-computer/batch-hearing-qa.md");
         let mobile = include_str!("../../../skills/mobile-device/SKILL.md");
         let example = qa
             .lines()

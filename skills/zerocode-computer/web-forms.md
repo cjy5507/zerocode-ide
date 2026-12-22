@@ -1,8 +1,6 @@
 # Web forms: one read, one fill per step
 
-Read this when a page has a form to fill: `fields`, `fill`, a script step, dates, suggestion lists, dialogs, a read-only field a window picks. The text was moved here word for word from the former single-file guide.
-
-Where a paragraph below says "above" or "below", it means the whole guide, which is now split over several files: the table in `SKILL.md` says which file holds what.
+Read this when a page has a form to fill: `fields`, `fill`, a script step, dates, suggestion lists, dialogs, a read-only field a window picks.
 
 ### Web forms: one read, one fill per step
 

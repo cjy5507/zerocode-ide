@@ -29,7 +29,7 @@ import { madeOfSecrets, secretFacts } from "./scene-kit.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 // The guide as an agent reads it: SKILL.md and the reference files beside it.
-const SKILL_DIR = join(HERE, "../../../skills/computer-use");
+const SKILL_DIR = join(HERE, "../../../skills/zerocode-computer");
 const SKILL = (await Promise.all(
   (await readdir(SKILL_DIR)).filter((file) => file.endsWith(".md")).sort().map((file) => readFile(join(SKILL_DIR, file), "utf8")),
 )).join("\n");

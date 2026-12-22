@@ -1127,8 +1127,8 @@ class StatefulBackend {
     this.liveReflexRefusal = null;
     this.computerUseSkill = {
       installed: false,
-      install_command: "npx skills add https://github.com/cjy5507/zerocode-ide --skill computer-use --global",
-      update_command: "npx skills update computer-use --global",
+      install_command: "npx skills add https://github.com/cjy5507/zerocode-ide --skill zerocode-computer --global",
+      update_command: "npx skills update zerocode-computer --global",
       agents: [{ agent: "codex", label: "Codex", installed: false }],
     };
     this.ghosttyPreview = {
@@ -3171,7 +3171,7 @@ class StatefulBackend {
         };
       case "install_bundled_skill": {
         const rows = (this.computerUseSkill?.agents ?? []).map((row) => ({ ...row, installed: true }));
-        if (args.name === "computer-use") {
+        if (args.name === "zerocode-computer") {
           this.computerUseSkill = { ...this.computerUseSkill, installed: true, agents: rows };
         }
         return rows.map((row) => ({
@@ -5164,7 +5164,7 @@ await test("Computer Use's helper access stands on the Permissions tab, its skil
     "ungranted permissions looked ready",
   );
   assert(
-    (await pageA.locator("#computer-use-skill-command").textContent()).includes("--skill computer-use"),
+    (await pageA.locator("#computer-use-skill-command").textContent()).includes("--skill zerocode-computer"),
     "the skill card lost its install command",
   );
   assert(
@@ -5178,7 +5178,7 @@ await test("Computer Use's helper access stands on the Permissions tab, its skil
     const installedAt = backend.calls.length;
     await pageA.click("#computer-use-skill-install");
     const installed = await backend.waitForCall("A", "install_bundled_skill", installedAt);
-    assertEqual(installed.args.name, "computer-use", "the wrong skill was installed");
+    assertEqual(installed.args.name, "zerocode-computer", "the wrong skill was installed");
     await backend.waitForCall("A", "computer_use_skill_report", installedAt);
     await pageA.waitForFunction(
       () => document.querySelector("#computer-use-skill-pill")?.classList.contains("is-on") === true,
@@ -5236,7 +5236,7 @@ await test("Computer Use's helper access stands on the Permissions tab, its skil
   // Installed a moment ago in-app, so the typed road now offers the update
   // command; either way it names the skill and carries no Enter.
   assert(
-    /npx skills (add .*--skill computer-use|update computer-use)/.test(typed.args.text) &&
+    /npx skills (add .*--skill zerocode-computer|update zerocode-computer)/.test(typed.args.text) &&
       !typed.args.text.includes("\n"),
     "the skill command was run or changed instead of only typed",
   );

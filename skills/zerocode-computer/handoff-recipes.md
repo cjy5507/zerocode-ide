@@ -1,8 +1,6 @@
 # Stuck, undo, the person's turn, recipes, memory
 
-Read this when a look shows no progress, an action must be undone, the person must act (`handoff`, a one-time code), or you save or run a recipe. These are the rest of the list that starts with `observe` in `observation.md`; the text was moved here word for word from the former single-file guide.
-
-Where a paragraph below says "above" or "below", it means the whole guide, which is now split over several files: the table in `SKILL.md` says which file holds what.
+Read this when a look shows no progress, an action must be undone, the person must act (`handoff`, a one-time code), or you save or run a recipe. These are the rest of the list that starts with `observe` in `observation.md`.
 
 - **Stuck** (`observe --diff` answers `stuck: true`, or `status` shows it):
   the same action twice with nothing changing is a loop. Stop, look at the

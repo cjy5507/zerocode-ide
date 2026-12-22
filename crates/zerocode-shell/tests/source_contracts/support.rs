@@ -23,23 +23,23 @@ pub(crate) const ORCHESTRATION_GUIDE: &str = concat!(
 /// The computer-use guide as an agent reads it: `SKILL.md` and the reference
 /// files beside it, which hold the text it points to word for word.
 pub(crate) const COMPUTER_USE_GUIDE: &str = concat!(
-    include_str!("../../../../skills/computer-use/SKILL.md"),
+    include_str!("../../../../skills/zerocode-computer/SKILL.md"),
     "\n",
-    include_str!("../../../../skills/computer-use/app-and-desktop.md"),
+    include_str!("../../../../skills/zerocode-computer/app-and-desktop.md"),
     "\n",
-    include_str!("../../../../skills/computer-use/batch-hearing-qa.md"),
+    include_str!("../../../../skills/zerocode-computer/batch-hearing-qa.md"),
     "\n",
-    include_str!("../../../../skills/computer-use/browser-tabs.md"),
+    include_str!("../../../../skills/zerocode-computer/browser-tabs.md"),
     "\n",
-    include_str!("../../../../skills/computer-use/handoff-recipes.md"),
+    include_str!("../../../../skills/zerocode-computer/handoff-recipes.md"),
     "\n",
-    include_str!("../../../../skills/computer-use/observation.md"),
+    include_str!("../../../../skills/zerocode-computer/observation.md"),
     "\n",
-    include_str!("../../../../skills/computer-use/permissions-windows.md"),
+    include_str!("../../../../skills/zerocode-computer/permissions-windows.md"),
     "\n",
-    include_str!("../../../../skills/computer-use/terminals.md"),
+    include_str!("../../../../skills/zerocode-computer/terminals.md"),
     "\n",
-    include_str!("../../../../skills/computer-use/web-forms.md"),
+    include_str!("../../../../skills/zerocode-computer/web-forms.md"),
 );
 
 /// All of the backend shipped by this window, even after it is split into files.
