@@ -1,7 +1,7 @@
 //! A goal walk reaches a screen only through the roads a step reaches it by,
 //! and it never reaches one it was not aimed at.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use serde_json::json;
 use zerocode_hookd::TeamAnswer;
@@ -627,6 +627,38 @@ fn a_goal_check_does_not_confuse_zero_matches_with_success() {
         0,
     );
     assert_eq!(world.reached(), Some(false));
+}
+
+/// A page's `find` nobody could read is asked once more: read then, its count
+/// answers; unread again, the goal is unknown — never said to be absent.
+#[test]
+fn a_page_check_nobody_could_read_is_asked_once_more_and_then_unknown() {
+    for (answers, reached) in [
+        (vec![None, Some(1)], Some(true)),
+        (vec![None, Some(0)], Some(false)),
+        (vec![None, None], None),
+    ] {
+        let asked = Cell::new(0);
+        let mut send = |_, argv: &[String], _: &[String]| {
+            assert_eq!(argv[0], "find");
+            asked.set(asked.get() + 1);
+            answers[asked.get() - 1].map_or_else(refused, |count: u64| {
+                ok(&json!({ "count": count }).to_string())
+            })
+        };
+        let mut world = GoalWorld::new(
+            &mut send,
+            Aim::Pane {
+                label: "page".into(),
+            },
+            Seen::default(),
+            Some("Done".into()),
+            60_000,
+            0,
+        );
+        assert_eq!(world.reached(), reached, "{answers:?}");
+        assert_eq!(asked.get(), 2, "{answers:?}");
+    }
 }
 
 #[test]

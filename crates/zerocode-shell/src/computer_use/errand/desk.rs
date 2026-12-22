@@ -1716,6 +1716,16 @@ where
         if self.pixels && matches!(self.aim, Aim::App { .. }) {
             argv.extend(["--ocr".into(), JSON_FLAG.into()]);
         }
+        if matches!(self.aim, Aim::Pane { .. }) {
+            // A page being replaced may not answer one `find`: it is asked
+            // once more, and a count nobody read is unknown, not zero.
+            let mut count = || {
+                answer_value(&read_unjudged(self.road, self.aim.tool(), &argv))?
+                    .get("count")?
+                    .as_u64()
+            };
+            return count().or_else(&mut count).map(|count| count > 0);
+        }
         let answer = read_unjudged(self.road, self.aim.tool(), &argv);
         if matches!(self.aim, Aim::App { .. }) {
             if answer.exit_code == 0 {
