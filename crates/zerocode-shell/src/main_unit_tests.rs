@@ -48002,7 +48002,6 @@ mod live_account_switch_tests {
                 "antigravity_account_switched(",
                 [
                     "fn antigravity_picked(",
-                    "pub(crate) async fn antigravity_login_start(",
                     "pub(crate) fn apply_antigravity_account_switch(",
                 ]
                 .as_slice(),
@@ -48010,8 +48009,16 @@ mod live_account_switch_tests {
             (
                 "antigravity_picked(",
                 [
-                    "pub(crate) async fn antigravity_save_current_account(",
+                    "fn antigravity_login_saved(",
                     "pub(crate) async fn select_antigravity_account(",
+                ]
+                .as_slice(),
+            ),
+            (
+                "antigravity_login_saved(",
+                [
+                    "pub(crate) async fn antigravity_save_current_account(",
+                    "pub(crate) async fn antigravity_login_start(",
                 ]
                 .as_slice(),
             ),
@@ -48023,6 +48030,18 @@ mod live_account_switch_tests {
                     "{fn_sig} must notify {tells}:\n{body}"
                 );
             }
+        }
+        // A login the person put in the slot is their pick, whichever way it got
+        // there, and the reading kept under its row was of the login before it.
+        for (fn_sig, kept) in [
+            ("fn antigravity_picked(", "write_pick("),
+            ("fn antigravity_login_saved(", "forget_account_reading("),
+        ] {
+            let body = block_after(usage_cmd, fn_sig);
+            assert!(
+                body.contains(kept),
+                "{fn_sig} no longer calls {kept}:\n{body}"
+            );
         }
 
         let pane_rt = include_str!("pane_runtime.rs");

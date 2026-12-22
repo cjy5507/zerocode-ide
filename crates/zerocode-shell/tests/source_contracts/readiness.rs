@@ -173,6 +173,10 @@ fn every_verb_that_moves_a_login_invalidates_the_snapshot() {
         ("fn remove_codex_account(", "codex_login_moved("),
         ("fn relogin_codex_login(", "codex_login_moved("),
         ("fn logout_codex_login(", "codex_login_moved("),
+        (
+            "fn antigravity_account_switched(",
+            "readiness_runtime::invalidate(AgentKind::Antigravity.slug())",
+        ),
     ] {
         let body = block_after(usage, verb);
         assert!(

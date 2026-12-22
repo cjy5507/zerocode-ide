@@ -601,6 +601,7 @@ fn current_antigravity_report(state: &AppState) -> antigravity_accounts::Antigra
 /// The CLI runs as whoever its one slot names when it starts, so no pane is
 /// moved — the live zo panes hear who it is now.
 fn antigravity_account_switched(app: &AppHandle, account: &AntigravityAccount) {
+    readiness_runtime::invalidate(AgentKind::Antigravity.slug());
     crate::live_account_switch::on_account_switched(
         app,
         zerocode_core::live_account_switch::LiveProvider::Google,
@@ -621,6 +622,13 @@ fn antigravity_picked(app: &AppHandle, local: &Path, account: &AntigravityAccoun
     );
     clear_antigravity_usage_cache(local);
     antigravity_account_switched(app, account);
+}
+
+/// The login in the slot was saved, by a sign-in or by the person's press. Its
+/// row's last reading was of the login before it.
+fn antigravity_login_saved(app: &AppHandle, local: &Path, account: &AntigravityAccount) {
+    forget_account_reading(&antigravity_account_usage_file(local), &account.id);
+    antigravity_picked(app, local, account);
 }
 
 #[tauri::command(async)]
@@ -662,7 +670,7 @@ pub(crate) async fn antigravity_save_current_account(
     })
     .await
     .map_err(|error| error.to_string())??;
-    antigravity_picked(&app, state.local_data_root(), &saved);
+    antigravity_login_saved(&app, state.local_data_root(), &saved);
     Ok(current_antigravity_report(&state))
 }
 
@@ -715,9 +723,10 @@ pub(crate) async fn antigravity_login_start(
 ) -> Result<antigravity_accounts::AntigravityLoginStatus, String> {
     let program = program_of(AgentKind::Antigravity)?;
     let config = state.config_root().to_path_buf();
+    let local = state.local_data_root().to_path_buf();
     tauri::async_runtime::spawn_blocking(move || {
         antigravity_accounts::start_login(config, Path::new(&program), move |saved| {
-            antigravity_account_switched(&app, saved);
+            antigravity_login_saved(&app, &local, saved);
         })
     })
     .await
