@@ -212,6 +212,13 @@ impl CodexAccount {
         login_id(self.provider_account_id.as_deref(), self.email.as_deref())
     }
 
+    /// Name the row after the login it holds.
+    pub fn accept_identity(&mut self, login: CodexIdentity) {
+        self.email = login.email;
+        self.workspace_label = login.workspace_label;
+        self.provider_account_id = login.provider_account_id;
+    }
+
     /// What a row says. An account with no email is named by its workspace, and
     /// failing that by the key it signed in with — never by nothing.
     pub fn label(&self) -> String {

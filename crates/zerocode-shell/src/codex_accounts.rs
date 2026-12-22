@@ -433,8 +433,18 @@ fn put_if_chosen(config_root: &Path, store: &CodexAccountStore, id: &str) {
     }
 }
 
+/// The saved accounts. An older window took a login with a key beside its tokens
+/// for the key alone and saved its row without a name: such a row is named by
+/// the login its home holds. A key alone names nobody.
 pub fn read_store(config_root: &Path) -> CodexAccountStore {
-    account_store::read(&store_file(config_root))
+    let mut store: CodexAccountStore = account_store::read(&store_file(config_root));
+    for row in &mut store.accounts {
+        if row.login_id().is_none() {
+            let (_, login) = identity_in(Path::new(&row.home_dir));
+            row.accept_identity(login);
+        }
+    }
+    store
 }
 
 pub(crate) fn write_store(config_root: &Path, store: &CodexAccountStore) -> Result<(), String> {
@@ -809,9 +819,7 @@ fn take_login(config_root: &Path, id: &str, attempt: &Path) -> Result<CodexAccou
         );
     }
     write_private(&own, &login)?;
-    held.email = identity.email;
-    held.workspace_label = identity.workspace_label;
-    held.provider_account_id = identity.provider_account_id;
+    held.accept_identity(identity);
     write_store(config_root, &store)?;
     Ok(store)
 }
@@ -1150,6 +1158,23 @@ mod tests {
         write_store(root.path(), &store).expect("back to the machine's own login");
         let store = add("acct-2", "account-two");
         assert_eq!((store.accounts.len(), store.selection.active), (2, None));
+    }
+
+    /// A row an older window saved without a name is named by the login its home
+    /// holds, so it is told from the others and is nobody else's to sign in to.
+    #[test]
+    fn a_row_saved_without_a_name_is_named_by_the_login_it_holds() {
+        let root = tempfile::tempdir().expect("a data root");
+        let login = auth_fixture("account-one", "2026-09-17T02:48:26Z", "at-old");
+        let (home, _) = one_selected_account(root.path(), &login);
+        let named = read_store(root.path());
+        let mut nameless = named.clone();
+        nameless.accounts[0].accept_identity(CodexIdentity::default());
+        write_store(root.path(), &nameless).expect("a row without a name");
+        assert_eq!(read_store(root.path()).accounts, named.accounts);
+
+        std::fs::write(home.join(AUTH_FILE), r#"{"OPENAI_API_KEY":"sk-only"}"#).expect("a key");
+        assert_eq!(read_store(root.path()).accounts, nameless.accounts);
     }
 
     /// The chosen account is signed out. Another one is removed all the same.
