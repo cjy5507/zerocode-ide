@@ -259,6 +259,11 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
       land();
       await settled();
       said.own = own(one).used;
+      window.__ANSWER__[one.figure] = () =>
+        ({ usage: { ...reading(null, 47), session: null, status: "error", error: "no answer" }, fetching: false });
+      await refreshProviderUsage(usageProvider(one.id), false);
+      await settled();
+      said.failed = own(one).used;
     }
     delete window.__ANSWER__[one.usage];
     delete window.__ANSWER__[one.figure];
@@ -268,12 +273,13 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
   const partsOf = (one) => drawn.claude.parts.map((row) =>
     row.filter((part) => one.does.relogin || part !== "BUTTON.account-relogin"));
   ok(
-    "a login is one row on every card: its name, its second line, its own usage and its buttons, in the same parts; an account never read says so, and the machine's own login says the bar's figure while it is chosen and never the one of the account that was left",
+    "a login is one row on every card: its name, its second line, its own usage and its buttons, in the same parts; an account never read says so, and the machine's own login says the bar's figure while it is chosen, that it could not be read when it could not, and never the figure of the account that was left",
     every(drawn, ({ used }) => same(used, drawn.claude.used) && used[0].includes("12%") && used[0].includes("88%") &&
       used[1].includes("34%") && used[1].includes("66%") && used[2].length > 0 && !used[2].includes("%")) &&
       CARDS.every((one) => same(drawn[one.id].parts, partsOf(one))) &&
       drawn.claude.parts.every((row) => row.filter((part) => part.includes("account-gauge")).length === 1) &&
-      WITH_OWN.every(({ id }) => drawn[id].idle === "" && drawn[id].left === "" && drawn[id].own.includes("47%")),
+      WITH_OWN.every(({ id }) => drawn[id].idle === "" && drawn[id].left === "" && drawn[id].own.includes("47%") &&
+        drawn[id].failed.length > 0 && drawn[id].failed === drawn.claude.failed && ![drawn[id].own, drawn[id].used[2]].includes(drawn[id].failed)),
     JSON.stringify(drawn),
   );
 
@@ -464,6 +470,70 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
       during[1].says === pressed.claude.during[1].says && during[1].says.length > 0 &&
       chosenRow(before) === 0 && chosenRow(during) === 0 && chosenRow(after) === 1 && after[1].says === before[1].says),
     JSON.stringify(pressed),
+  );
+
+  // The backend has moved the login before the pick has answered, so a beat can land in between with a plan for the new
+  // one. That is the pick's own news, not a switch somebody else made.
+  const crossed = await onEach(async (one) => {
+    const { login, open, lines, settled } = window.__CARD__;
+    const plan = (active, last_switch_ms) => ({
+      mode: "ask", active, decision: { kind: "stay", why: "room" }, fitness: [], next: null, walled: [], panes: [],
+      token: active, last_switch_ms,
+    });
+    let standing = plan("one", null);
+    window.__ANSWER__[one.usage] = () => ({ accounts: [], plan: standing, fetching: false });
+    window[one.held] = { accounts: [login("one"), login("two")], active: "one", can_add: true };
+    await open();
+    let release;
+    const slow = new Promise((done) => { release = done; });
+    window.__ANSWER__[one.does.pick] = ({ id }) =>
+      slow.then(() => (window[one.held] = { ...window[one.held], active: id, switched: { moved: 1 } }));
+    lines(one)[1].querySelector(".account-pick").click();
+    standing = plan("two", 1000);
+    await refreshProviderUsage(usageProvider(one.id), false);
+    await settled();
+    release();
+    await settled();
+    delete window.__ANSWER__[one.does.pick];
+    delete window.__ANSWER__[one.usage];
+    return [...document.querySelectorAll(".toast[data-switch-receipt]")].map((receipt) => {
+      receipt.remove();
+      return receipt.querySelector(".toast-text").textContent;
+    });
+  });
+  ok(
+    "a pick is told by one receipt, though a beat that already names the new login lands before the pick has answered",
+    every(crossed, (receipts) => receipts.length === 1 && receipts[0].includes("two")),
+    JSON.stringify(crossed),
+  );
+
+  // ---- a login made in another terminal --------------------------------------
+  // Nothing tells this window of it. Coming back to the window is when the card is read again.
+  const returned = await onEach(async (one) => {
+    const { login, open, rows, settled } = window.__CARD__;
+    window.__ANSWER__[one.usage] = () => ({ accounts: [], plan: null, fetching: false });
+    window[one.held] = { accounts: [login("one")], active: "one", can_add: true };
+    await open();
+    window[one.held] = { ...window[one.held], accounts: [login("one"), login("two")] };
+    let asks = 0;
+    window.__IPC_LOG__ = (command) => { if (command === one.lists) asks += 1; };
+    const comeBack = async () => {
+      asks = 0;
+      window.dispatchEvent(new Event("focus"));
+      await settled();
+      return asks;
+    };
+    const said = { open: await comeBack(), rows: rows(one).length };
+    setSettingsOpen(false);
+    said.closed = await comeBack();
+    delete window.__IPC_LOG__;
+    delete window.__ANSWER__[one.usage];
+    return said;
+  });
+  ok(
+    "coming back to the window reads the list of every card on screen again, once, and asks for none while the page is closed",
+    every(returned, (said) => same(said, { open: 1, rows: 2, closed: 0 })),
+    JSON.stringify(returned),
   );
 
   // ---- a sign-in that ended gives its buttons back --------------------------
@@ -873,9 +943,18 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
     window[one.held] = { ...window[one.held], current: holds({ email: "new@example.test", saved: false }) };
     await open();
     said.unsaved = note();
+    // Keeping the login the slot holds needs no agy on the PATH: only signing in does.
+    const noProgram = async () => {
+      window[one.held] = { ...window[one.held], can_add: false };
+      await open();
+      window[one.held] = { ...window[one.held], can_add: true };
+      return note();
+    };
+    said.unsavedNoProgram = await noProgram();
     window[one.held] = { ...window[one.held], current: holds({ unread: true, saved: false }) };
     await open();
     said.unread = note();
+    said.unreadNoProgram = await noProgram();
     said.save = part(`${one.card}-save`).textContent;
 
     const forced = [];
@@ -915,7 +994,8 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
     "agy's card says what is true of agy alone: usage reading is off, whose unsaved login the machine holds or that nobody knows whose it is now, and that taking a saved login off leaves the machine's as it is",
     agys.off.length > 0 && agys.off !== drawn.claude.used[2] && agys.pick.includes("agy") &&
       agys.unsaved.includes("new@example.test") && agys.taken.includes("one@example.test") && agys.taken.includes("agy") &&
-      agys.unread.includes(agys.save) && !agys.unread.includes("저장되지 않은"),
+      agys.unread.includes(agys.save) && !agys.unread.includes("저장되지 않은") &&
+      agys.unsavedNoProgram === agys.unsaved && agys.unreadNoProgram === agys.unread,
     JSON.stringify(agys),
   );
   ok(

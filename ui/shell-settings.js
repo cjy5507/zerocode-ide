@@ -5660,7 +5660,7 @@ const ACCOUNT_PROVIDERS = [
       "저장해 둔 {{who}}의 로그인이 지워집니다. agy가 지금 이 계정을 쓰고 있다면 agy의 로그인은 그대로 남습니다.",
       { who },
     ),
-    note: ({ current, accounts }) => {
+    note: ({ current, accounts, can_add: canAdd }) => {
       if (current?.unread) {
         return t(
           "settings.antigravityAccounts.unreadCurrent",
@@ -5674,6 +5674,8 @@ const ACCOUNT_PROVIDERS = [
           { who: current.email ?? current.account_id ?? t("settings.antigravityAccounts.currentUnknown", "현재 agy 로그인") },
         );
       }
+      // Keeping the login agy holds needs no agy on the PATH; what follows does.
+      if (!canAdd) return "";
       if (accounts.length === 0) {
         return t(
           "settings.antigravityAccounts.none",
@@ -5797,11 +5799,11 @@ function paintAccounts(provider) {
  * button, what happens with nothing selected, or what a pick does to the panes
  * already open. */
 function accountNote({ program, note, stays, state: { report } }) {
+  const own = note?.(report);
+  if (own) return own;
   if (!report.can_add) {
     return t("settings.accounts.noProgram", "{{program}}를 PATH에서 찾지 못해 계정을 추가할 수 없습니다", { program });
   }
-  const own = note?.(report);
-  if (own) return own;
   if (report.nothing_chosen) {
     return t("settings.accounts.noneChosen", "아직 고른 로그인이 없어 새 {{program}}가 로그인을 물을 수 있습니다. 이 기계의 로그인을 고르거나 계정을 추가하세요.", { program });
   }
@@ -6303,7 +6305,7 @@ function accountGaugeWords(provider, id) {
   else if (fit?.unfit === "blocked") parts.push(t("settings.accounts.gaugeBlocked", "한도"));
   else if (fit?.unfit === "stale") parts.push(t("settings.accounts.gaugeStale", "오래됨"));
   else if (!usage) parts.push(t("settings.accounts.gaugeUnread", "아직 읽은 기록 없음"));
-  else if (fit?.unfit) parts.push(t("settings.accounts.gaugeUnknown", "읽지 못함"));
+  else if (fit ? fit.unfit : usage.status !== "ok") parts.push(t("settings.accounts.gaugeUnknown", "읽지 못함"));
   else if (typeof fit?.room_percent === "number") {
     parts.push(t("settings.accounts.gaugeRoom", "남은 몫 {{room}}%", { room: fit.room_percent }));
   }
@@ -6548,8 +6550,9 @@ async function refreshAccountUsage(provider, force = false) {
   // The backend moves the chosen login by itself too, on the ledger's own beat
   // or for a bot, and the plan is where this window first hears of it. Where the
   // switch's clock moved with it, the switch was the policy's and is told like
-  // one carried out from here.
-  if (!state.applying && !planIsOfChosen(provider, plan)) {
+  // one carried out from here. While one from here is out, its own answer
+  // brings the list and says what moved.
+  if (!state.applying && state.switching === null && !planIsOfChosen(provider, plan)) {
     if (state.report.accounts) void readAccounts(provider);
     if (stood && plan.last_switch_ms !== stood.last_switch_ms) saySwitch(provider, { to: plan.active });
   }
@@ -6790,6 +6793,13 @@ for (const provider of ACCOUNT_PROVIDERS) {
     paintAccountSwitch(provider);
   });
 }
+
+/* A login made outside this window — `codex login` in another terminal — is told
+ * to nobody here, so the lists are read again when the person comes back. */
+window.addEventListener("focus", () => {
+  if (settingsView.hidden || settingsPane !== "provider-accounts") return;
+  for (const provider of ACCOUNT_PROVIDERS) void readAccounts(provider);
+});
 
 /* ---- what only Antigravity's CLI does ----
  *
