@@ -83,8 +83,12 @@ String pcName(Object? raw) {
 class PairingStore {
   PairingStore(this._vault);
 
-  static const key = 'zeroide.pairing.v1';
+  static const key = 'zeroide.pairing.v1', _placeKey = 'zeroide.place.v1';
   final Vault _vault;
+
+  /// Whether the person was last with the assistant, not with the PC's work.
+  bool get atAssistant => _atAssistant;
+  bool _atAssistant = false;
   Map<String, SavedPairing> _byId = {};
   String? _selected;
   bool _loaded = false;
@@ -95,6 +99,7 @@ class PairingStore {
 
   Future<SavedPairing?> load() async {
     final text = await _vault.read(key);
+    _atAssistant = await _vault.read(_placeKey).catchError((Object _) => null) == 'assistant';
     final items = <String, SavedPairing>{};
     String? selectedId;
     if (text != null) {
@@ -168,6 +173,11 @@ class PairingStore {
     } else {
       _byId = updated;
     }
+  }
+
+  Future<void> rememberPlace({required bool atAssistant}) {
+    _atAssistant = atAssistant;
+    return _vault.write(_placeKey, atAssistant ? 'assistant' : 'list');
   }
 
   Future<void> clear() => _replace({}, null);

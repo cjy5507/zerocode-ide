@@ -133,6 +133,9 @@ class PhoneBridge {
 
   /// Only a standalone page can return to the start screen.
   void Function()? onHome;
+
+  /// Hears whether the person went to the assistant or to the PC's work.
+  void Function(bool atAssistant)? onPlace;
   bool _panelOpen = false;
 
   bool get isClosed => _closed;
@@ -151,6 +154,7 @@ class PhoneBridge {
     openImageStudio = null;
     hasUnsentInput = null;
     onHome = null;
+    onPlace = null;
     _inFlight.clear();
   }
 
@@ -178,6 +182,13 @@ class PhoneBridge {
     if (localControl && path == 'home' && onHome != null) {
       _answer(id, 204, null);
       onHome!();
+      return;
+    }
+    if (known && method == 'DEVICE' && path == 'place' && onPlace != null) {
+      final tab = body is Map && body.length == 1 ? body['tab'] : null;
+      final heard = tab == 'assistant' || tab == 'list';
+      _answer(id, heard ? 204 : 0, null);
+      if (heard) onPlace!(tab == 'assistant');
       return;
     }
     // These panels are local. Only the native app can retrieve saved code.

@@ -398,7 +398,7 @@ function appChannel() {
  * answers those itself, after the action in flight, in the native order. */
 function oneAtATime() {
   const post = window.ZeroIDEApp.postMessage;
-  const free = (one) => one.method !== "DEVICE" || ["cancel", "finish", "haptic"].includes(one.path);
+  const free = (one) => one.method !== "DEVICE" || ["cancel", "finish", "haptic", "place"].includes(one.path);
   window.__refused = [];
   window.ZeroIDEApp.postMessage = (text) => {
     post(text);
@@ -5312,6 +5312,57 @@ export async function testPhonePage(browser, ok) {
       } finally { await phone.close(); }
     });
 
+    await scene(ok, "a PC that is slow or away holds up neither the page nor the phone's assistant", async () => {
+      const phone = await appPhone(browser, { bundle });
+      const { page, answer, sent } = phone;
+      const ai = { id: "direct:gemini", name: "Gemini" };
+      const assistant = { direct: true, automation: true, providers: [ai], key: "local", scope: "mobile", agent: ai.id };
+      const away = { workVersion: 2, panes: [], pcOffline: true, mobileAccess: false, assistant };
+      const asked = async () => (await sent()).filter((one) => one.path === "/api/panes").length;
+      const words = () => page.locator(".work-items").innerText();
+      try {
+        await page.waitForFunction(() => window.__sent.some((one) => one.path === "/api/status"));
+        await page.clock.runFor(990);
+        const early = await asked();
+        await page.clock.runFor(20);
+        ok("a status with no answer holds the list back for a second at most", early === 0 && await asked() === 1);
+        await answer("/api/panes", 200, away);
+        ok("what is not known of the PC is said to be neither no work nor no access",
+          await words() === await said(page, "list.away"), await words());
+        ok("the next list is asked for at once, to come when the PC does", await asked() === 2);
+        await answer("/api/panes", 200, { ...listOf(NOW, false, [running(1)]), workVersion: 2, canReview: true, assistant });
+        ok("the PC's work replaces the notice the moment it answers", await page.locator("#phone-list-error").isHidden() &&
+          (await words()).includes("site-1"), await words());
+        await answer("/api/status", 200, { name: "내 PC" });
+        ok("a late status still names the PC", await page.locator("#phone-machine").innerText() === "내 PC" && !phone.faults.length,
+          phone.faults.join("\n"));
+      } finally { await phone.close(); }
+    });
+
+    await scene(ok, "beside a PC the app opens where its person was last, and hears only where they go", async () => {
+      const ai = { id: "direct:gemini", name: "Gemini" };
+      const assistant = { direct: true, automation: true, providers: [ai], key: "local", scope: "mobile", agent: ai.id };
+      for (const start of [true, undefined]) {
+        const phone = await appPhone(browser, { bundle });
+        const { page, answer, sent } = phone;
+        const tab = (id) => page.locator('.work-nav button[data-tab="' + id + '"]').click();
+        const places = async () => (await sent()).filter((one) => one.path === "place").map((one) => one.body.tab).join();
+        try {
+          await answer("/api/status", 200, { name: "PC" });
+          await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, assistant, startInAssistant: start });
+          const [here, there] = start ? ["assistant", "list"] : ["list", "assistant"];
+          ok(`the app opens on the ${here}`, await page.evaluate(() => document.body.dataset.view) === here && await places() === "",
+            await places());
+          await tab(there);
+          await tab("settings");
+          await tab(there);
+          await tab(here);
+          ok(`leaving the ${here} is told, a look at Settings is not`, await places() === `${there},${here}` && !phone.faults.length,
+            await places());
+        } finally { await phone.close(); }
+      }
+    });
+
     await scene(ok, "offline PC notices follow the current tab", async () => {
       const phone = await appPhone(browser, { bundle });
       const { page, answer } = phone;
@@ -5827,8 +5878,8 @@ export async function testPhonePage(browser, ok) {
       await phone.page.locator('.work-nav button[data-tab="assistant"]').click();
       await phone.answer("/api/assistant", 200, { ...oneVoice, page: first });
       const refused = () => phone.page.evaluate(() => window.__refused);
-      // The actions that hold the phone; a haptic tap holds nothing.
-      const devices = async () => (await phone.sent()).filter((m) => m.method === "DEVICE" && m.path !== "haptic").map((m) => m.path);
+      // The actions that hold the phone; a haptic tap or a word on where the person is holds nothing.
+      const devices = async () => (await phone.sent()).filter((m) => m.method === "DEVICE" && !["haptic", "place"].includes(m.path)).map((m) => m.path);
       // The phone lets go of what it was doing, then confirms the stop.
       const letGo = async (path) => {
         await phone.answer(path, 204, null);
@@ -7527,7 +7578,7 @@ export async function testPhonePage(browser, ok) {
         ok("explicit Allow phone access CTA renders cleanly with existing history, >=44px targets, no overflow, no OS probe",
           await prompt.isVisible() && (await page.locator(".work-private .work-log").innerText()).includes("반갑습니다.") &&
           !small.length && !overflow &&
-          !(await sent()).some((m) => m.method === "DEVICE" && m.path !== "haptic"),
+          !(await sent()).some((m) => m.method === "DEVICE" && !["haptic", "place"].includes(m.path)),
           JSON.stringify({ small, overflow }));
 
         // Declining sends setAutomation=false, preserves chat history, leaves no bar over it, keeps manual attach/voice.
@@ -7552,7 +7603,7 @@ export async function testPhonePage(browser, ok) {
         await page.keyboard.press("Escape");
         await page.locator("dialog.work-sheet").waitFor({ state: "detached" });
         const leftBanner = await page.locator(".work-private [data-access]").count();
-        const deviceCalls = (await sent()).filter((m) => m.method === "DEVICE" && !["haptic", "cancel"].includes(m.path));
+        const deviceCalls = (await sent()).filter((m) => m.method === "DEVICE" && !["haptic", "cancel", "place"].includes(m.path));
         ok("granting phone access hides the CTA and sends no blanket OS permission requests",
           leftBanner === 0 && !deviceCalls.length, JSON.stringify({ leftBanner, deviceCalls }));
 
@@ -7572,7 +7623,7 @@ export async function testPhonePage(browser, ok) {
         const allowBtn = page.locator('.work-private [data-access="prompt"]').getByRole("button", { name: await said(page, "device.allow") });
         await allowBtn.click();
         await answer(endpoint, 200, { ...signedDirect, automation: true, tools: allOn, page: null });
-        const directAllowCalls = (await sent()).filter((m) => m.method === "DEVICE" && !["haptic", "cancel"].includes(m.path));
+        const directAllowCalls = (await sent()).filter((m) => m.method === "DEVICE" && !["haptic", "cancel", "place"].includes(m.path));
         ok("clicking Allow phone access directly on the banner grants access and hides the CTA without OS permission probes",
           (await page.locator(".work-private [data-access]").count()) === 0 && !directAllowCalls.length,
           JSON.stringify({ directAllowCalls }));
@@ -8530,7 +8581,7 @@ export async function testPhonePage(browser, ok) {
         const toAssistantCalls = (await sent()).slice(beforeToAssistant);
         ok("paired swipe left moves Work to Assistant in rendered order without automatic voice or grant calls",
           onAssistant.view === "assistant" && onAssistant.current === "assistant" &&
-          toAssistantCalls.every((m) => m.path === endpoint && m.body?.action === "read"),
+          toAssistantCalls.every((m) => m.path === "place" || m.path === endpoint && m.body?.action === "read"),
           JSON.stringify({ onAssistant, toAssistantCalls }));
 
         // Keep an unsent draft and active voice, blur composer, then swipe left: Assistant -> Settings.
@@ -11640,7 +11691,7 @@ export async function testPhonePage(browser, ok) {
 
         // Open access() via header settings icon: zero DEVICE voiceSettings calls on open or automation toggle.
         await page.locator(`.work-chat-head button[aria-label="${await said(page, "device.settings")}"]`).click();
-        const nonHapticOnAccess = (await sent()).filter((m) => m.method === "DEVICE" && m.path !== "haptic");
+        const nonHapticOnAccess = (await sent()).filter((m) => m.method === "DEVICE" && !["haptic", "place"].includes(m.path));
         await sheet.getByRole("switch").click();
         await answer(endpoint, 200, { ...directVoice, automation: false });
         await answer("cancel", 200, null);

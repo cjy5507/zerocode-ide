@@ -126,7 +126,9 @@ the file after two missed updates.
   the assistant already did for that question, such as reading your calendar,
   is not done twice while the app stays open.
 - **On this phone:** sign in or add an API key. These accounts work even
-  when the paired PC is offline. Use **Work** to control PC tasks.
+  when the paired PC is offline, and the app does not wait for that PC to
+  open them. Use **Work** to control PC tasks. Beside a paired PC the app
+  opens where you were last, on **Work** or on the assistant.
 - **On the paired PC:** after QR pairing and approval on the PC, open the
   account picker in **Assistant**. The IDE's available agents appear beside
   phone accounts. Select one to send a new request through that PC. The

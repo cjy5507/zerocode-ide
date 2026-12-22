@@ -267,7 +267,16 @@ class AppController extends ChangeNotifier {
   /// Sequence counter and last work board (with PC assistant stripped) for
   /// board ordering and offline reads while the phone assistant keeps running.
   int _boardRead = 0;
+  int _boardTaken = 0;
   Map<String, dynamic>? _lastBoard;
+
+  /// The list on its way while nothing is known of the PC yet.
+  Future<Reply>? _firstBoard;
+
+  /// The page that has had a list, and how long a list waits for the PC: the
+  /// first one hardly at all, a later one until the page asks for the next.
+  int _listed = 0;
+  static const _firstList = Duration(seconds: 1), _nextList = Duration(milliseconds: 4800);
 
   Phase _phase = const Loading();
   Phase get phase => _phase;
@@ -566,6 +575,11 @@ class AppController extends ChangeNotifier {
     final live = _isSession(session);
     final attached = _attach(bridge, live: live);
     bridgeId = live ? _bridgeId : 0;
+    if (live && _direct != null) {
+      attached.onPlace = (atAssistant) => unawaited(
+        _locked(() => _store.rememberPlace(atAssistant: atAssistant)).catchError((Object _) {}),
+      );
+    }
     return attached;
   }
 
@@ -577,6 +591,7 @@ class AppController extends ChangeNotifier {
     _bridge?.close();
     _bridge = bridge;
     final id = ++_bridgeId;
+    _firstBoard = null;
     _pairedAssistant.clear();
     // Bind pageOpen to this exact live bridge without capturing the bridge
     // itself, so a replaced or closed WebView is never retained here.
@@ -699,7 +714,61 @@ class AppController extends ChangeNotifier {
     return reply;
   }
 
+  /// The phone's own assistant never waits for a PC that may be away: a list
+  /// past its time is answered with what is known, and the PC's own answer
+  /// counts whenever it comes. While nothing is known one request is enough,
+  /// and the next list goes on waiting for it.
   Future<Reply> _board(int session, int bridgeId, DirectAssistantService direct) async {
+    final Future<Reply> list;
+    if (_lastBoard != null) {
+      list = _pcBoard(session, bridgeId, direct);
+    } else {
+      final first = list = _firstBoard ??= _pcBoard(session, bridgeId, direct);
+      unawaited(first.whenComplete(() {
+        if (_firstBoard == first) _firstBoard = null;
+      }));
+    }
+    final reply = await list.timeout(
+      _listed == bridgeId ? _nextList : _firstList,
+      onTimeout: () => _knownBoard(session, bridgeId, direct),
+    );
+    if (reply.status != 200 || _listed == bridgeId) return reply;
+    _listed = bridgeId;
+    final first = reply.value! as Map<String, dynamic>;
+    return (status: 200, value: {...first, if (_store.atAssistant) 'startInAssistant': true});
+  }
+
+  /// The last board as it was, until the PC is known to be away.
+  Reply _knownBoard(int session, int bridgeId, DirectAssistantService direct) {
+    if (!_isLiveBridge(session, bridgeId)) return (status: 0, value: null);
+    final route = (_phase as Paired).route;
+    if (_lastBoard == null || route == PcRoute.offline || route == PcRoute.untrusted) return _awayBoard(direct);
+    return (
+      status: 200,
+      value: {
+        ..._lastBoard!,
+        'assistant': _pairedAssistant.describe(
+          direct,
+          session: session,
+          bridgeId: bridgeId,
+          compatible: _canUsePcAssistant(session, bridgeId),
+        ),
+      },
+    );
+  }
+
+  /// The last work the PC sent, beside the phone's own assistant.
+  Reply _awayBoard(DirectAssistantService direct) => (
+    status: 200,
+    value: {
+      ...(_lastBoard ?? {'workVersion': 2, 'panes': <Object>[]}),
+      'assistant': direct.describe(),
+      'pcOffline': true,
+      'mobileAccess': false,
+    },
+  );
+
+  Future<Reply> _pcBoard(int session, int bridgeId, DirectAssistantService direct) async {
     final read = ++_boardRead;
     final startPcStateVersion = _pairedAssistant.pcStateVersion;
     Reply? reply;
@@ -714,8 +783,10 @@ class AppController extends ChangeNotifier {
       unawaited(_lost(session));
       return (status: 0, value: null);
     }
-    // A late list must not overwrite a newer board.
-    if (read != _boardRead) return (status: 0, value: null);
+    // A late list must not overwrite a newer board. One that is still on its
+    // way holds nothing back, or a slow PC would never show, nor a lost one.
+    if (read < _boardTaken) return (status: 0, value: null);
+    _boardTaken = read;
     _outcome(session, failure);
     final value = reply?.value;
     final wasBlocking = _pairedAssistant.blocksDirectTools(direct);
@@ -815,15 +886,7 @@ class AppController extends ChangeNotifier {
     direct.setPcTaskHandlers(workspaces: null, startTask: null);
     direct.setPhoneCuDriver(read: null, launch: null, act: null, stop: null);
     if (wasBlocking != _pairedAssistant.blocksDirectTools(direct)) _refreshPageOpen();
-    return (
-      status: 200,
-      value: {
-        ...(_lastBoard ?? {'workVersion': 2, 'panes': <Object>[]}),
-        'assistant': direct.describe(),
-        'pcOffline': true,
-        'mobileAccess': false,
-      },
-    );
+    return _awayBoard(direct);
   }
 
   Future<Reply> _sendFor(int session, String method, String path, Map<String, dynamic>? body) async {
@@ -1675,8 +1738,9 @@ class AppController extends ChangeNotifier {
   }
 
   void _clearBoard() {
-    _boardRead++;
+    _boardTaken = ++_boardRead;
     _lastBoard = null;
+    _firstBoard = null;
     _pairedAssistant.clear();
     _direct?.setPcDelegator(null);
     _direct?.setPcTaskHandlers(workspaces: null, startTask: null);

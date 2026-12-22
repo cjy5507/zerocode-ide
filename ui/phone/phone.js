@@ -20,6 +20,9 @@
   /* How long a request through the app waits for its reply: past the PC's own
    * longest hold — an instruction waits on its delivery, well under a minute. */
   const APP_REPLY_MS = 60_000;
+  /* How long the app's page waits for its PC before it asks for the list:
+   * the app answers that one itself while the PC is out of reach. */
+  const PC_WAIT_MS = 1000;
   const lang = language(navigator.languages?.length ? navigator.languages : [navigator.language]);
   const t = (key, vars) => phoneT(lang, key, vars);
   const el = (id) => document.getElementById(id);
@@ -1275,21 +1278,24 @@
   async function start() {
     const asked = session;
     show("phone-pair", false);
-    const { status, value } = await api("GET", "/api/status").catch(() => ({ status: 0 }));
+    const known = api("GET", "/api/status").catch(() => ({ status: 0 })).then(({ status, value }) => {
+      if (asked !== session) return;
+      if (status === 401) {
+        writeToken(null);
+        showPairing();
+      } else if (status === 200 && value) {
+        el("phone-machine").textContent = value.name || "";
+        vapidKey = value.vapidPublicKey ?? vapidKey;
+      }
+    });
+    await (bridge ? Promise.race([known, new Promise((go) => setTimeout(go, PC_WAIT_MS))]) : known);
     if (asked !== session) return;
-    if (status === 401) {
-      writeToken(null);
-      showPairing();
-      return;
-    }
-    if (status === 200 && value) {
-      el("phone-machine").textContent = value.name || "";
-      vapidKey = value.vapidPublicKey ?? vapidKey;
-    }
     show("phone-list", true);
     await refresh();
     // A first list refused with 401 has shown pairing: no timer, no notification card.
     if (asked !== session) return;
+    // The app answered for a PC still out of reach: this one comes when the PC does.
+    if (bridge && lastPanes?.pcOffline) void refresh();
     startPolling();
     // The app takes no web notification.
     if (!bridge) await paintNotify().catch(() => {});
