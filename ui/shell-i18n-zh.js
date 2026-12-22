@@ -8213,6 +8213,7 @@ registerI18nCatalog("zh", {
     "worker.stepImages": "{{n}} 张图片",
     "worker.stepTodoDone": "已完成 {{done}}/{{total}}",
     "worker.stepFailed": "失败：{{why}}",
+    "worker.stepAsked": "等待批准",
     "worker.stepLive": "进行中",
     "worker.now": "现在",
     "worker.statusKey": "停止 · Esc",

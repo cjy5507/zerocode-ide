@@ -19722,6 +19722,17 @@ details[open] > .helper-step-line::after {
   animation: helper-live-pulse 1s linear infinite;
 }
 
+/* The call a permission asks about does not run: its mark stands still, in the ink of what waits for the person. */
+.helper-turn.is-tool.is-live.is-asked > .helper-step-line > .helper-step-dot {
+  background: var(--signal-you);
+  box-shadow: none;
+  animation: none;
+}
+
+.helper-turn.is-tool.is-asked > .helper-step-line > .helper-step-res {
+  color: var(--signal-you);
+}
+
 /* The chevron of a step that shows no lines of its own comes when the row is
  * pointed at or reached, as the approved rows draw it; a shell step's — its
  * lines say there is more — and an opened row's stand. */
@@ -20443,6 +20454,10 @@ details[open] > .helper-step-line::after {
 
 .helper-group-tail-row.is-live > .helper-group-tail-mark {
   color: var(--chat-accent);
+}
+
+.helper-group-tail-row.is-asked > :is(.helper-group-tail-mark, .helper-group-tail-when) {
+  color: var(--signal-you);
 }
 
 .helper-group-tail-what {

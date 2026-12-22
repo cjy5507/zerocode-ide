@@ -8220,6 +8220,7 @@ registerI18nCatalog("es", {
     "worker.stepImages": "{{n}} imágenes",
     "worker.stepTodoDone": "{{done}}/{{total}} hechas",
     "worker.stepFailed": "falló: {{why}}",
+    "worker.stepAsked": "esperando aprobación",
     "worker.stepLive": "en curso",
     "worker.now": "Ahora",
     "worker.statusKey": "Detener · Esc",

@@ -8214,6 +8214,7 @@ registerI18nCatalog("ja", {
     "worker.stepImages": "画像 {{n}} 枚",
     "worker.stepTodoDone": "{{done}}/{{total}} 完了",
     "worker.stepFailed": "失敗: {{why}}",
+    "worker.stepAsked": "承認待ち",
     "worker.stepLive": "実行中",
     "worker.now": "いま",
     "worker.statusKey": "停止 · Esc",

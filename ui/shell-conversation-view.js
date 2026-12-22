@@ -3252,7 +3252,7 @@ function dressStepLine(row, turn, words, state) {
   writeTextContent(line.querySelector(".helper-step-target"), state.todo ? ""
     : orphan ? resultOnlyTarget(turn.text) : stepTitleWords(row.__kind, words.arg, words.whole));
   let res = "";
-  if (state.live) res = t("worker.stepLive", "진행 중");
+  if (state.out) res = state.out;
   else if (orphan && !state.failed) res = t("worker.stepResultArrived", "결과만 도착");
   else if (state.output !== undefined) res = stepResultWords(row.__kind, turn, state.output, state.failed, row);
   const resNode = line.querySelector(".helper-step-res");
@@ -4901,11 +4901,11 @@ function answerReviewKey(answer) {
   return `${answer.sourceSession ?? ""}|${at}`;
 }
 
-/* The answer of the last turn that ended: while a turn runs, the one before its prompt. */
+/* The answer of the last turn that ended: while a turn runs or asks, the one before its prompt. */
 function lastFinishedAnswer(run) {
   const turns = run.helper?.turns ?? [];
   let end = turns.length;
-  if (composerWorking(run)) {
+  if (composerWorking(run) || turnOpen(run)) {
     end = turns.findLastIndex((turn) => turn.role === "user");
     if (end < 0) return null;
   }
