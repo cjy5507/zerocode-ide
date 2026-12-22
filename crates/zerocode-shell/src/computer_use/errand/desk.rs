@@ -184,7 +184,7 @@ fn earned_by(
     let command = zerocode_core::computer_use::parse_command(argv).ok()?;
     let report = json!({ "result": answer_value(answer)? });
     match pending_edit_from_report(&command, &report, proof)? {
-        PendingFieldEdit::Verified(edit) => Some(Earned {
+        PendingFieldEdit::Verified(edit) => Some(Earned::Proven {
             window: edit.window_id?,
             proof: edit.proof,
             field,
@@ -313,7 +313,7 @@ fn unnumbered(said: &Value) -> Missed {
 
 /// Why a door left a press or an entry unsent: by the clause its sentence
 /// carries — a held control's own words ride in its sentence, so that clause is
-/// read first — or, of a desktop's that answers in JSON, by its code for a
+/// read first — or, of a desktop's that answers in JSON, only by its code for a
 /// control or a window that is not as the look saw it, where it says another
 /// try is safe.
 fn left_unsent(answer: &TeamAnswer) -> Option<&'static str> {
@@ -321,15 +321,17 @@ fn left_unsent(answer: &TeamAnswer) -> Option<&'static str> {
     if said.contains(zerocode_core::computer_use::WALK_HELD_PRESS_SAID) {
         return Some(walk_words::PRESS_HELD);
     }
-    let moved = said.contains(zerocode_core::computer_use_protocol::marks::PIN_BROKEN_SAID)
-        || answer_envelope(&answer.stdout, said).is_some_and(|said| {
+    let moved = match answer_envelope(&answer.stdout, said) {
+        None => said.contains(zerocode_core::computer_use_protocol::marks::PIN_BROKEN_SAID),
+        Some(said) => {
             let word = |at: &str| said.pointer(at).and_then(Value::as_str);
             word("/error/retry") == Some("safe")
                 && matches!(
                     word("/error/code"),
                     Some(error_code::ELEMENT_NOT_FOUND | error_code::WINDOW_STALE)
                 )
-        });
+        }
+    };
     moved.then_some(walk_words::CONTROL_MOVED)
 }
 
@@ -619,16 +621,21 @@ impl Entry {
     }
 }
 
-/// The Return a verified entry earned: the helper's own proof of the field it
-/// wrote (the receiver pinned to its window, and the digest of what it holds
-/// — [`GuardedKeyProof`]), the window the entry was made in and the field's
-/// identity in its document ([`super::field_identity_of`]). Held in memory
-/// for the one step after the entry; it never reaches a row, a log or an
-/// answer.
-struct Earned {
-    proof: GuardedKeyProof,
-    window: u64,
-    field: String,
+/// The Return a verified entry earned, held in memory for the one step after
+/// the entry; it never reaches a row, a log or an answer.
+enum Earned {
+    /// A desktop field's: the helper's own proof of the field it wrote (the
+    /// receiver pinned to its window, and the digest of what it holds —
+    /// [`GuardedKeyProof`]), the window the entry was made in and the field's
+    /// identity in its document ([`super::field_identity_of`]).
+    Proven {
+        proof: GuardedKeyProof,
+        window: u64,
+        field: String,
+    },
+    /// A page's search field's: the look's own selector for it, and the
+    /// document it stands in.
+    Search { selector: String, epoch: String },
 }
 
 /// The roads a goal walk drives, as a world.
@@ -675,7 +682,8 @@ pub struct GoalWorld<'a, Road> {
     seen: Option<Screen>,
     /// The Return the last entry earned, while it stands: set by a desktop
     /// entry that read back verified and came with the helper's guarded-key
-    /// proof, and cleared by anything else the world does.
+    /// proof, or by an entry into a page's search field, and cleared by
+    /// anything else the world does.
     earned: Option<Earned>,
     /// Who writes a value a field needs (t-6720): the value seat's writer,
     /// handed in by the caller that holds the login. `None`, the world
@@ -708,15 +716,15 @@ pub struct GoalWorld<'a, Road> {
     window_lost: bool,
     /// Why the last press or entry was left unsent ([`World::press_refusal`]).
     press_refusal: Option<&'static str>,
-    /// Whether the caller's text has been there since before the walk: it
-    /// shows nothing until a check finds it gone.
+    /// Whether the caller's text has been there since before the walk, or was
+    /// not read then: it shows nothing until a check finds it gone.
     until_stood: bool,
 }
 
 impl<'a, Road> GoalWorld<'a, Road> {
     /// What the caller's own check said before the walk's first look.
     pub fn until_stood(&mut self, before: Option<bool>) {
-        self.until_stood = before == Some(true);
+        self.until_stood = before != Some(false);
     }
 
     pub fn until_before(&self, original: Option<bool>) -> Option<bool> {
@@ -955,20 +963,26 @@ impl<'a, Road> GoalWorld<'a, Road> {
     }
 
     /// Whether the window and the document an entry was made in are the ones
-    /// the last look read — the window by its number, the document by the
-    /// field's identity in it — on an aim that has a guarded key road: a
-    /// desktop app's. The helper pins the receiver again when the key is sent;
-    /// this is the walk refusing, before it asks, a Return for another screen.
+    /// the last look read — an app's window by its number and its document by
+    /// the field's identity in it, a page's document by its epoch — with the
+    /// field still in it. The helper pins the receiver again when an app's key
+    /// is sent; this is the walk refusing, before it asks, a Return for
+    /// another screen.
     fn stands(&self, earned: &Earned) -> bool {
-        matches!(self.aim, Aim::App { .. })
-            && !self.background_interrupted
-            && self
-                .scroll_window
-                .is_some_and(|(window, ..)| window == earned.window)
-            && self
-                .seen
-                .as_ref()
-                .is_some_and(|seen| shows_field(seen, &earned.field))
+        let Some(seen) = self.seen.as_ref() else {
+            return false;
+        };
+        match (&self.aim, earned) {
+            (Aim::App { .. }, Earned::Proven { window, field, .. }) => {
+                !self.background_interrupted
+                    && self.scroll_window.is_some_and(|(at, ..)| at == *window)
+                    && shows_field(seen, field)
+            }
+            (Aim::Pane { .. }, Earned::Search { selector, epoch }) => {
+                seen.snapshot.epoch == *epoch && shows_field(seen, selector)
+            }
+            _ => false,
+        }
     }
 
     /// An input that may have been sent must say that the app in front held.
@@ -1709,19 +1723,27 @@ where
         {
             return Typed::Unverified { source, chars };
         }
-        if tool == RecipeTool::Computer {
-            self.earned = field.and_then(|field| earned_by(&argv, &answer, proof, field));
-        }
+        self.earned = field.and_then(|field| match &self.aim {
+            Aim::App { .. } => earned_by(&argv, &answer, proof, field),
+            _ => self.seen.as_ref().and_then(|seen| {
+                zerocode_core::screen_action::searches(&seen.snapshot.fields, mark).then(|| {
+                    Earned::Search {
+                        selector: field,
+                        epoch: seen.snapshot.epoch.clone(),
+                    }
+                })
+            }),
+        });
         Typed::Entered { source, chars }
     }
 
     /// A Return goes only where the verified entry went: the helper holds
     /// the proof of the field, and the window and document it was made in are
     /// the ones the last look read. A phone is never typed into. A page's own
-    /// key road (`press`) focuses a selector and sends synthetic key events:
-    /// it pins nothing the field holds and refuses nothing when the focus
-    /// moved — so a Return there would be a way round the guards a press
-    /// meets, and a page never holds one.
+    /// key road (`press`) holds no such proof of what the field holds, so a
+    /// page's Return goes to a search field alone, by its selector: what that
+    /// sends is a question. A form whose button pays, transfers or deletes is
+    /// held there as a press on that button is.
     fn can_submit(&self) -> bool {
         self.earned
             .as_ref()
@@ -1734,27 +1756,38 @@ where
         let Some(earned) = self.earned.take() else {
             return Submitted::refused(NO_SUBMIT);
         };
-        let Aim::App { name } = &self.aim else {
-            return Submitted::refused(NO_SUBMIT);
-        };
         if !self.stands(&earned) {
             return Submitted::refused(SUBMIT_MOVED);
         }
-        let name = name.clone();
-        let mut argv: Vec<String> = vec![
-            "press-key".into(),
-            "--app".into(),
-            name,
-            "--window-id".into(),
-            earned.window.to_string(),
-            "--key".into(),
-            "Return".into(),
-            "--no-screenshot".into(),
-            JSON_FLAG.into(),
-        ];
+        let (tool, mut argv): (RecipeTool, Vec<String>) = match (&self.aim, &earned) {
+            (Aim::App { name }, Earned::Proven { window, .. }) => (
+                RecipeTool::Computer,
+                vec![
+                    "press-key".into(),
+                    "--app".into(),
+                    name.clone(),
+                    "--window-id".into(),
+                    window.to_string(),
+                    "--key".into(),
+                    "Return".into(),
+                    "--no-screenshot".into(),
+                    JSON_FLAG.into(),
+                ],
+            ),
+            (Aim::Pane { label }, Earned::Search { selector, .. }) => (
+                RecipeTool::Browser,
+                vec![
+                    "press".into(),
+                    label.clone(),
+                    "enter".into(),
+                    selector.clone(),
+                ],
+            ),
+            _ => return Submitted::refused(NO_SUBMIT),
+        };
         self.background_argv(&mut argv);
         self.drive_argv(&mut argv, false);
-        let tool = RecipeTool::Computer;
+        self.workspace_argv(tool, &mut argv);
         let left = self.left_ms();
         if left == 0 || left < recipe_line_holds_ms(tool, &argv) {
             return Submitted::refused(SUBMIT_REFUSED);
@@ -1767,13 +1800,22 @@ where
         // The proof rides this one key and no other: the door attaches it to
         // the next `pressKey` it sends and drops it when the guard does.
         let scope = guarded_submit::Scope::enter();
-        let outbound = guarded_submit::with_outbound(&earned.proof);
+        let outbound = match &earned {
+            Earned::Proven { proof, .. } => Some(guarded_submit::with_outbound(proof)),
+            Earned::Search { .. } => None,
+        };
         let answer = (self.road)(tool, &argv, &argv);
         drop(outbound);
         drop(scope);
         self.note_background(&answer);
         if answer.exit_code == 0 {
             return Submitted::Sent;
+        }
+        // A page says in words what it held before any key.
+        if tool == RecipeTool::Browser
+            && let Some(reason) = left_unsent(&answer)
+        {
+            return Submitted::refused(reason);
         }
         let said = answer_envelope(&answer.stdout, &answer.stderr);
         let code = said

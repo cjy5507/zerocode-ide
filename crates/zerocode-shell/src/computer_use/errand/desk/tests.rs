@@ -797,30 +797,54 @@ fn a_pages_refused_press_says_whether_its_control_moved_or_was_held() {
     }
 }
 
-/// The caller's text, there before the walk began, shows nothing until a
-/// check finds it gone.
+/// A desktop's door says in fields whether its input went out, so a refusal
+/// that may have been heard is not made unsent by a phrase in its sentence.
+#[test]
+fn a_desktops_refusal_is_unsent_by_its_fields_and_never_by_its_sentence() {
+    let refusal = |code: &str, retry: &str| {
+        left_unsent(&TeamAnswer {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: json!({ "ok": false, "error": {
+                "code": code, "message": "it moved since that look", "retry": retry,
+            } })
+            .to_string(),
+        })
+    };
+    let moved = Some(walk_words::CONTROL_MOVED);
+    assert_eq!(refusal(error_code::ELEMENT_NOT_FOUND, "safe"), moved);
+    assert_eq!(refusal(error_code::WINDOW_STALE, "safe"), moved);
+    assert_eq!(refusal(error_code::ELEMENT_NOT_FOUND, "look"), None);
+    assert_eq!(refusal(error_code::ACTION_TIMEOUT, "look"), None);
+}
+
+/// The caller's text, there before the walk began or read by nobody then,
+/// shows nothing until a check finds it gone.
 #[test]
 fn a_text_that_stood_before_the_walk_shows_nothing_until_it_goes() {
-    let counts = RefCell::new(vec![1u64, 1, 0, 1].into_iter());
-    let mut send = |_, _: &[String], _: &[String]| {
-        ok(&json!({ "count": counts.borrow_mut().next() }).to_string())
-    };
-    let mut world = GoalWorld::new(
-        &mut send,
-        Aim::Pane {
-            label: "page".into(),
-        },
-        Seen::default(),
-        Some("Done".into()),
-        60_000,
-        0,
-    );
-    let before = world.reached();
-    assert_eq!(before, Some(true));
-    world.until_stood(before);
-    assert_eq!(world.reached(), None, "still there: it says nothing");
-    assert_eq!(world.reached(), Some(false));
-    assert_eq!(world.reached(), Some(true), "it went and came back");
+    // A page that does not answer is asked once more, so nobody read it twice.
+    for (first, before) in [(vec![Some(1u64)], Some(true)), (vec![None, None], None)] {
+        let counts = RefCell::new(first.into_iter().chain([Some(1), Some(0), Some(1)]));
+        let mut send = |_, _: &[String], _: &[String]| {
+            ok(&json!({ "count": counts.borrow_mut().next().flatten() }).to_string())
+        };
+        let mut world = GoalWorld::new(
+            &mut send,
+            Aim::Pane {
+                label: "page".into(),
+            },
+            Seen::default(),
+            Some("Done".into()),
+            60_000,
+            0,
+        );
+        let said = world.reached();
+        assert_eq!(said, before);
+        world.until_stood(said);
+        assert_eq!(world.reached(), None, "{before:?}: it says nothing");
+        assert_eq!(world.reached(), Some(false));
+        assert_eq!(world.reached(), Some(true), "it went and came back");
+    }
 }
 
 #[test]

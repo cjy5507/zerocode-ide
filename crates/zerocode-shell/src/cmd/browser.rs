@@ -4672,11 +4672,12 @@ const zcMarkName = (el) => {
   return "";
 };
 const zcMarkSelector = (el) => {
-  if (el.id) return "#" + CSS.escape(el.id);
   const parts = [];
   let node = el;
   while (node && node.nodeType === 1 && parts.length < 20) {
-    if (node.id) { parts.unshift("#" + CSS.escape(node.id)); break; }
+    // A form with a field named id answers that field for `node.id`.
+    const id = node.getAttribute("id");
+    if (id) { parts.unshift("#" + CSS.escape(id)); break; }
     let segment = zcMarkTag(node);
     const parent = node.parentNode;
     if (parent) {
@@ -4753,6 +4754,14 @@ const zcNear = (el, field) => {
     || (el.ownerDocument || document).querySelector("h1");
   return heading ? heading.textContent : "";
 };
+// A field a person searches with: its page declares it, or a one-line field's
+// own name or words say it — a longer one's may be about a search it replies to.
+const zcSearches = (el, says) => {
+  if (el.type === "search" || zcMarkRole(el) === "searchbox" || el.enterKeyHint === "search"
+    || el.closest('search,[role="search"]')) return true;
+  const own = [el.name, el.id, el.getAttribute("placeholder"), zcNameOf(el)].join(" ").toLowerCase().replaceAll("research", "");
+  return zcMarkTag(el) === "input" && (says.names.includes(el.name) || says.words.some((word) => own.includes(word)));
+};
 // A numbered control read as a field — its kind, whether it holds a secret,
 // its words and what it holds (never a secret's) under the question's keys —
 // with the digest the look's pin keeps; `null` for a control that is no field.
@@ -4774,6 +4783,7 @@ const zcFieldFacts = (el, request) => {
       [keys.placeholder]: zcWords(el.getAttribute("placeholder"), request.wordCap),
       [keys.near]: zcWords(zcNear(el, request.field), request.wordCap),
       [keys.value]: secret ? "" : zcCut(held, request.valueCap),
+      [keys.search]: !secret && zcSearches(el, request.field.search),
     },
     digest: zcValueDigest(el),
   };
@@ -5158,7 +5168,7 @@ pub(crate) fn marks_request() -> serde_json::Value {
     use zerocode_core::agent_browser::{
         BROWSER_FIELD_HEADINGS, BROWSER_FIELD_REGIONS, BROWSER_OBSERVED_CHROME,
         BROWSER_OBSERVED_CONTAINERS, BROWSER_OBSERVED_IMAGE_MIN_PX, BROWSER_OBSERVED_IMAGES,
-        BROWSER_OBSERVED_ROWS,
+        BROWSER_OBSERVED_ROWS, BROWSER_SEARCH_NAMES, BROWSER_SEARCH_WORDS,
     };
     use zerocode_core::screen_action::{OBSERVED_CHAR_CAP, Observe, snapshot};
     serde_json::json!({
@@ -5176,6 +5186,7 @@ pub(crate) fn marks_request() -> serde_json::Value {
             "placeholder": snapshot::FIELD_PLACEHOLDER_KEY,
             "near": snapshot::FIELD_NEAR_KEY,
             "value": snapshot::FIELD_VALUE_KEY,
+            "search": snapshot::FIELD_SEARCH_KEY,
             "role": snapshot::ROLE_KEY,
             "count": snapshot::COUNT_KEY,
             "alt": snapshot::ALT_KEY,
@@ -5195,7 +5206,11 @@ pub(crate) fn marks_request() -> serde_json::Value {
             "cap": zerocode_core::jev::SCREEN_CANDIDATE_CAP,
             "imageMinPx": BROWSER_OBSERVED_IMAGE_MIN_PX,
         },
-        "field": { "regions": BROWSER_FIELD_REGIONS, "headings": BROWSER_FIELD_HEADINGS },
+        "field": {
+            "regions": BROWSER_FIELD_REGIONS,
+            "headings": BROWSER_FIELD_HEADINGS,
+            "search": { "names": BROWSER_SEARCH_NAMES, "words": BROWSER_SEARCH_WORDS },
+        },
         "wordCap": OBSERVED_CHAR_CAP,
         "valueCap": zerocode_core::type_value::asked().value_char_cap,
     })
@@ -5670,6 +5685,95 @@ pub(crate) async fn automate_click_mark_later(
     .await;
     report.settle = settle;
     Ok((report, look))
+}
+
+/// `click <label> --text <words> [--nth <n>]`: the press by number
+/// ([`automate_click_mark`]) of the one control so named on the look the door
+/// made for it ([`press_named`]).
+pub(crate) async fn automate_click_named(
+    app: &AppHandle,
+    state: &AppState,
+    label: &str,
+    words: &str,
+    nth: Option<usize>,
+) -> Result<BrowserInputReport, BrowserRefusal> {
+    press_named(
+        || mark_named(label, words, nth),
+        |mark| automate_click_mark(app, state, label, mark),
+        || async { automate_marks(app, state, label).await.map(drop) },
+    )
+    .await
+}
+
+/// A press by name, apart from the window: `choose` names the number to press
+/// on the last look. A control that moved or changed between that look and its
+/// press — a page still arranging itself as it opens — was sent nothing, so
+/// the page is looked at once more and the name chosen again. Any other
+/// answer, a press whose end nobody heard above all, stands as it is.
+pub(crate) async fn press_named<T, P, PF, L, LF>(
+    choose: impl Fn() -> Result<usize, String>,
+    press: P,
+    look: L,
+) -> Result<T, BrowserRefusal>
+where
+    P: Fn(usize) -> PF,
+    PF: std::future::Future<Output = Result<T, BrowserRefusal>>,
+    L: FnOnce() -> LF,
+    LF: std::future::Future<Output = Result<(), String>>,
+{
+    use zerocode_core::computer_use_protocol::marks::PIN_BROKEN_SAID;
+    let named = || choose().map_err(BrowserRefusal::Unsent);
+    match press(named()?).await {
+        Err(BrowserRefusal::Unsent(why)) if why.contains(PIN_BROKEN_SAID) => {}
+        answered => return answered,
+    }
+    look().await.map_err(BrowserRefusal::Unsent)?;
+    press(named()?).await
+}
+
+/// The number a name presses by on the pane's last marks.
+fn mark_named(label: &str, words: &str, nth: Option<usize>) -> Result<usize, String> {
+    let (marks, _) = recall_marks(label)?;
+    zerocode_core::agent_browser::named_mark(&marks, words, nth)
+        .map(|mark| mark.mark)
+        .map_err(|none| not_one_named(label, words, nth, &none))
+}
+
+/// Why a name pressed nothing, and the controls it is about by the numbers
+/// they press by — the page's words, inside the page's fence.
+pub(crate) fn not_one_named(
+    label: &str,
+    words: &str,
+    nth: Option<usize>,
+    none: &zerocode_core::agent_browser::NotOneNamed,
+) -> String {
+    use zerocode_core::agent_browser::{BROWSER_CLI, CLICK_NTH_FLAG};
+    use zerocode_core::computer_use_protocol::marks::legend_line;
+    let named = none.named;
+    let why = match (named, nth) {
+        (0, _) if none.shown.is_empty() => {
+            return format!(
+                "이름이 「{words}」인 컨트롤이 지금 화면에 없어 누르지 않았습니다 — 화면 밖에 있으면 {BROWSER_CLI} scroll {label} page-down 뒤에 다시 보내고, 이름은 {BROWSER_CLI} marks {label}로 보세요"
+            );
+        }
+        (0, _) => format!(
+            "이름이 「{words}」인 컨트롤이 지금 화면에 없어 누르지 않았습니다 — 이 말이 든 것은 아래와 같습니다. 이름 전체를 쓰거나 --mark <n>으로 누르세요"
+        ),
+        (_, Some(nth)) => format!(
+            "이름이 「{words}」인 컨트롤은 {named}개뿐이라 {nth}번째는 누르지 않았습니다 — {CLICK_NTH_FLAG} 1~{named}이나 --mark <n>으로 고르세요"
+        ),
+        (_, None) => format!(
+            "이름이 「{words}」인 컨트롤이 {named}개라 누르지 않았습니다 — {CLICK_NTH_FLAG} 1~{named}이나 --mark <n>으로 고르세요"
+        ),
+    };
+    let lines: Vec<String> = marks_items(&none.shown)
+        .iter()
+        .filter_map(legend_line)
+        .collect();
+    format!(
+        "{why}\n{}",
+        zerocode_core::untrusted::fence(label, &lines.join("\n"), usize::MAX)
+    )
 }
 
 /// What a settle-later press answers with, apart from the window (t-9876):

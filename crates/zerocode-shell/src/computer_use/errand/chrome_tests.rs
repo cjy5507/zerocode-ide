@@ -1961,9 +1961,9 @@ fn a_world_without_what_a_verified_entry_leaves_holds_no_return() {
 }
 
 /// Typing is refused on a phone, so a phone has no verified entry and no
-/// Return; and a browser pane's key road dispatches page events to whatever
-/// has the focus — it reads no digest of what the field holds and is not held
-/// for a control that pays — so a verified entry in a pane earns none either.
+/// Return; and a browser pane's key road reads no digest of what the field
+/// holds, so an entry in a pane earns none either — but for a search field's,
+/// which the look says in so many words (the test after this one).
 #[test]
 fn a_phone_and_a_browser_pane_hold_no_return() {
     use zerocode_core::computer_use::EmulatorPlatform;
@@ -2057,6 +2057,105 @@ fn a_phone_and_a_browser_pane_hold_no_return() {
             .iter()
             .all(|verb| matches!(verb.as_str(), "marks" | "click" | "type")),
         "no key went to the page: {verbs:?}"
+    );
+}
+
+/// A search typed on a page is sent with one Return, to the field it went into
+/// by the look's own selector — and only where the look says the page searches
+/// there: what any other field would send is not a walk's to send. A page that
+/// was replaced after the entry is not the one typed into, a form whose button
+/// the door holds is said as held, and a key whose answer was lost is counted.
+#[test]
+fn a_search_typed_on_a_page_is_sent_with_one_return_from_its_own_field() {
+    use zerocode_core::computer_use::{WALK_HELD_PRESS_SAID, walk_words};
+    use zerocode_core::screen_action::snapshot;
+
+    let run = |search: Option<bool>, after: &str, key: (i32, &str)| {
+        let looks = Cell::new(0);
+        let keys = RefCell::new(Vec::<Vec<String>>::new());
+        let mut road = |_: RecipeTool, argv: &[String], _: &[String]| {
+            let mut answer = TeamAnswer {
+                exit_code: 0,
+                stdout: "{}".into(),
+                stderr: String::new(),
+            };
+            if argv[0] == "marks" {
+                looks.set(looks.get() + 1);
+                let epoch = if looks.get() == 1 { "doc-1" } else { after };
+                let mut field = json!({ "mark": 1, "kind": "text", "secret": false, "value": "",
+                    "label": "검색어", "placeholder": "", "near": "" });
+                if let Some(search) = search {
+                    field[snapshot::FIELD_SEARCH_KEY] = json!(search);
+                }
+                answer.stdout = json!({
+                    "items": [{ "mark": 1, "role": "textbox", "tag": "input", "label": "검색어",
+                                "selector": "#q", "centerX": 120.0, "centerY": 40.0 }],
+                    "count": 1,
+                    (snapshot::EPOCH_KEY): epoch,
+                    (snapshot::FIELDS_KEY): [field],
+                })
+                .to_string();
+            } else if argv[0] == "press" {
+                keys.borrow_mut().push(argv.to_vec());
+                (answer.exit_code, answer.stderr) = (key.0, key.1.into());
+            }
+            answer
+        };
+        let (pen, _, _) = Pen::writing(QUERY);
+        let mut pane = GoalWorld::new(
+            &mut road,
+            Aim::Pane {
+                label: "browser-9".into(),
+            },
+            Seen::default(),
+            None,
+            60_000,
+            0,
+        )
+        .writing(Box::new(pen))
+        .remembering(memory());
+        pane.look().expect("the page");
+        assert!(matches!(pane.type_into(1, GOAL), Typed::Entered { .. }));
+        pane.look().expect("the page after the entry");
+        let offered = pane.can_submit();
+        let sent = pane.submit();
+        assert_eq!(pane.submit(), Submitted::refused(NO_SUBMIT), "one Return");
+        drop(pane);
+        (offered, sent, keys.take())
+    };
+    let one_key = vec![
+        ["press", "browser-9", "enter", "#q"]
+            .map(String::from)
+            .to_vec(),
+    ];
+
+    assert_eq!(
+        run(Some(true), "doc-1", (0, "")),
+        (true, Submitted::Sent, one_key.clone())
+    );
+    for not_said in [Some(false), None] {
+        assert_eq!(
+            run(not_said, "doc-1", (0, "")),
+            (false, Submitted::refused(NO_SUBMIT), vec![]),
+            "{not_said:?}"
+        );
+    }
+    assert_eq!(
+        run(Some(true), "doc-2", (0, "")),
+        (false, Submitted::refused(SUBMIT_MOVED), vec![]),
+        "another page's field of the same selector"
+    );
+    assert_eq!(
+        run(Some(true), "doc-1", (1, WALK_HELD_PRESS_SAID)),
+        (
+            true,
+            Submitted::refused(walk_words::PRESS_HELD),
+            one_key.clone()
+        )
+    );
+    assert_eq!(
+        run(Some(true), "doc-1", (1, "")),
+        (true, Submitted::Unverified, one_key)
     );
 }
 

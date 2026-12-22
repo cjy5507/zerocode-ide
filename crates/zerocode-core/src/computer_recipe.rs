@@ -584,7 +584,8 @@ pub fn recipe_step_holds_ms(step: &[String]) -> u64 {
 /// How long one recipe line may hold a walk, by its door: a desktop line
 /// by its verb's table and its landing's settle (`recipe_step_holds_ms`), a
 /// browser line by its table's row plus the read or form observation it may
-/// need in this run. Cached observations may save work, never this budget.
+/// need in this run, and a press by name plus the look it makes for itself.
+/// Cached observations may save work, never this budget.
 #[must_use]
 pub fn recipe_line_holds_ms(tool: RecipeTool, step: &[String]) -> u64 {
     match tool {
@@ -596,12 +597,8 @@ pub fn recipe_line_holds_ms(tool: RecipeTool, step: &[String]) -> u64 {
             };
             let look = agent_browser::replay_needs_fields(verb)
                 || row.changes_page && browser_tab_target(step).is_some_and(is_tab_alias);
-            row.hold_ms
-                + if look {
-                    agent_browser::BROWSER_CALLBACK_DEADLINE_MS
-                } else {
-                    0
-                }
+            let looks = u64::from(look) + u64::from(agent_browser::presses_by_name(step));
+            row.hold_ms + looks * agent_browser::BROWSER_CALLBACK_DEADLINE_MS
         }
         RecipeTool::Emulator => step
             .first()
@@ -1361,6 +1358,18 @@ mod tests {
             recipe_line_holds_ms(RecipeTool::Browser, &press),
             agent_browser::holds_ms("click").unwrap() + agent_browser::BROWSER_CALLBACK_DEADLINE_MS
         );
+        // A press by name looks for itself, beside the run's own observation.
+        for (tab, looks) in [("browser-1", 1), ("$tab", 2)] {
+            assert_eq!(
+                recipe_line_holds_ms(
+                    RecipeTool::Browser,
+                    &words(&["click", tab, "--text", "Next"])
+                ),
+                agent_browser::holds_ms("click").unwrap()
+                    + looks * agent_browser::BROWSER_CALLBACK_DEADLINE_MS,
+                "{tab}"
+            );
+        }
     }
 
     #[test]

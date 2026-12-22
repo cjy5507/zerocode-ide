@@ -95,7 +95,7 @@ const observeKey = (head) => SCREEN.match(new RegExp(`pub const fn key\\(self\\)
 const KEYS = {
   epoch: snapshotKey("EPOCH_KEY"), kind: snapshotKey("FIELD_KIND_KEY"), secret: snapshotKey("FIELD_SECRET_KEY"),
   label: snapshotKey("LABEL_KEY"), placeholder: snapshotKey("FIELD_PLACEHOLDER_KEY"), near: snapshotKey("FIELD_NEAR_KEY"),
-  value: snapshotKey("FIELD_VALUE_KEY"), role: snapshotKey("ROLE_KEY"), count: snapshotKey("COUNT_KEY"),
+  value: snapshotKey("FIELD_VALUE_KEY"), search: snapshotKey("FIELD_SEARCH_KEY"), role: snapshotKey("ROLE_KEY"), count: snapshotKey("COUNT_KEY"),
   alt: snapshotKey("ALT_KEY"), width: snapshotKey("WIDTH_KEY"), height: snapshotKey("HEIGHT_KEY"),
   text: snapshotKey("TEXT_KEY"), selector: snapshotKey("SELECTOR_KEY"),
   containers: observeKey("Container"), images: observeKey("Image"), rows: observeKey("Row"),
@@ -112,7 +112,8 @@ export const MARKS_REQUEST = {
     images: rustList(CORE, "BROWSER_OBSERVED_IMAGES"), chrome: rustList(CORE, "BROWSER_OBSERVED_CHROME"),
     cap: CANDIDATE_CAP, imageMinPx: rustNumber(CORE, "BROWSER_OBSERVED_IMAGE_MIN_PX"),
   },
-  field: { regions: rustList(CORE, "BROWSER_FIELD_REGIONS"), headings: rustList(CORE, "BROWSER_FIELD_HEADINGS") },
+  field: { regions: rustList(CORE, "BROWSER_FIELD_REGIONS"), headings: rustList(CORE, "BROWSER_FIELD_HEADINGS"),
+    search: { names: rustList(CORE, "BROWSER_SEARCH_NAMES"), words: rustList(CORE, "BROWSER_SEARCH_WORDS") } },
   wordCap: Math.floor(rustNumber(SCREEN, "SHOWS_CHAR_CAP") / CANDIDATE_CAP),
   valueCap: VALUE_QUESTION.valueCharCap,
 };

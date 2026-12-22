@@ -446,6 +446,7 @@ fn a_credential_on_the_screen_never_reaches_the_wire() {
             route: crate::systemone::tests::route_of(judge.wire()),
             server_error_code: None,
             retry_after_ms: None,
+            quota_met: None,
         })
     );
 }
@@ -645,6 +646,7 @@ fn a_comparison_is_asked_under_the_branching_row_and_read_by_its_own_question() 
             route: crate::systemone::tests::route_of(judge.wire()),
             server_error_code: None,
             retry_after_ms: None,
+            quota_met: None,
         })
     );
     let heard = endpoint.asked();

@@ -1004,6 +1004,70 @@ fn a_rate_limited_request_carries_the_wait_its_provider_asked_for_and_nothing_el
     }
 }
 
+/// A rate limit's row says which of the provider's quotas was met — the id
+/// and the limit Google's `QuotaFailure` gives, every one it names — and no
+/// other word of the body: a sentence where an id belongs is left out. The
+/// wait is read beside it as ever.
+#[test]
+fn a_rate_limited_row_names_the_quotas_that_were_met_and_no_other_word_of_the_body() {
+    use zerocode_core::jev::summary::QUOTA_MET;
+
+    let refusal = |violations: Value| {
+        let mut said: Value = serde_json::from_str(&google_refusal("17s")).expect("a reply");
+        said["error"]["details"]
+            .as_array_mut()
+            .expect("its details")
+            .push(json!({
+                "@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                "violations": violations,
+            }));
+        said.to_string()
+    };
+    let met = |id: &str, limit: Value| {
+        json!({
+            "quotaMetric": "api.example.com/the-fixtures-input-tokens",
+            "quotaId": id,
+            "quotaDimensions": {"model": "the-fixtures-model"},
+            "quotaValue": limit,
+        })
+    };
+    let tokens = "InputTokensPerModelPerMinute-Paid_Tier1";
+    for (violations, wanted) in [
+        (
+            json!([met(tokens, json!("50000"))]),
+            Some(format!("{tokens}=50000")),
+        ),
+        (
+            json!([
+                met(tokens, json!("50000")),
+                met("RequestsPerDay", json!("900"))
+            ]),
+            Some(format!("{tokens}=50000,RequestsPerDay=900")),
+        ),
+        (json!([met(tokens, json!(null))]), Some(tokens.to_string())),
+        (
+            json!([met(tokens, json!("the fixture's many"))]),
+            Some(tokens.to_string()),
+        ),
+        (json!([met("the fixture's quota", json!("5"))]), None),
+        (json!([met(&"x".repeat(200), json!("5"))]), None),
+        (json!([met("", json!("5"))]), None),
+        (json!([{ "subject": "the fixture's project" }]), None),
+        (json!([]), None),
+        (json!("the fixture's quota"), None),
+    ] {
+        let what = violations.to_string();
+        let asked = asked_through(TOO_MANY, refusal(violations));
+        assert_eq!(asked.answer, Err(token_for(429)), "{what}");
+        assert_eq!(asked.spent.retry_after_ms, Some(17_000), "{what}");
+        let mut row = json!({ "outcome": token_for(429) });
+        asked.spent.stamp(&mut row);
+        let named = QUOTA_MET.read(&row).and_then(Value::as_str);
+        assert_eq!(named, wanted.as_deref(), "{what}");
+        assert!(!row.to_string().contains("fixture"), "{row}");
+    }
+}
+
 /// The hint is read from at most 8 KiB of the body: one that sits past it is
 /// not found, and a body of exactly the most is read whole.
 #[test]
@@ -1077,7 +1141,7 @@ fn a_rate_limit_body_is_read_only_while_the_deadline_lasts() {
                 .await
                 .expect("the endpoint answers");
             let deadline = std::time::Instant::now() + left.unwrap_or_default();
-            retry_hint(answer, deadline).await
+            limit_read(answer, deadline).await.retry_after_ms
         })
     };
     assert_eq!(

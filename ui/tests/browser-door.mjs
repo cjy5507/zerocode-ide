@@ -3537,6 +3537,18 @@ await test("a_control_inside_a_frame_or_an_open_shadow_root_is_pressed_by_its_pa
   } finally { await inside.close(); }
 });
 
+/* A form hands out its fields as properties of its own: with a field named id, `form.id` is that field, not a word. */
+await test("a_button_in_a_form_with_a_field_named_id_is_pressed_by_the_path_its_look_gives", async () => {
+  const page = await browser.newPage();
+  try {
+    await page.setContent(`<form><input name="id" aria-label="아이디"><button type="button" onclick="window.pressed = true">로그인</button></form>`);
+    const face = (await evalJson(page, lookScript())).value.faces.find((one) => one.label === "로그인");
+    const pressed = await evalJson(page, script({ selector: face.selector }, CLICK_BODY));
+    assert(pressed.ok && await page.evaluate(() => window.pressed === true), "the button its look numbered was not found again", { face, pressed });
+    return face.selector;
+  } finally { await page.close(); }
+});
+
 await test("a_press_by_number_proves_the_control_its_path_names", async () => {
   const inside = await openInside();
   try {
@@ -3593,6 +3605,25 @@ await test("a_field_inside_a_shadow_root_or_a_frame_takes_its_text_and_its_file_
     assert(sent.ok && sent.value.verified === true && await inside.evaluate(() => document.getElementById("main").contentDocument.getElementById("file").files[0].name) === "note.txt", "the frame's file field did not take the file", sent);
     return typed.value.method;
   } finally { await inside.close(); }
+});
+
+/* A walk sends a Return on a page from a search field alone, so the look says which fields those are: the ones the page
+ * declares, and the one-line ones whose own name or words say it. A sign-in, a message to a room named for a search, a
+ * post's keywords, a research topic and a secret are none. */
+await test("a_look_says_which_fields_a_person_searches_with", async () => {
+  const look = await browser.newPage({ viewport: { width: 900, height: 900 } });
+  try {
+    await look.setContent(`<!doctype html><title>search fields</title><input id=typed type=search><input id=roled role=searchbox><input id=hinted enterkeyhint=search>
+      <form role=search><input id=inside aria-label=Where></form><input id=named name=searchWord2><input id=held placeholder="검색어를 입력하세요"><label>Search the docs <input id=labelled></label>
+      <form method=get><input id=mail type=email placeholder="you@example.com"></form><input id=login name=acct><textarea id=note aria-label="Message to search-team"></textarea><input id=tags name=keywords>
+      <input id=topic aria-label="Research topic"><input id=short name=q><form role=search><input id=pw type=password aria-label=Password></form><input id=other>`);
+    const answer = await evalJson(look, lookScript());
+    assert(answer.ok, "the look was refused", answer);
+    const said = answer.value.faces.filter((face) => face.field && face.field[KEYS.search] === true).map((face) => face.selector.slice(1));
+    assert(JSON.stringify(said) === JSON.stringify(["typed", "roled", "hinted", "inside", "named", "held", "labelled", "short"]), "the search fields", said);
+    assert(answer.value.faces.filter((face) => face.field).length === 15, "a field was not read", answer.value.faces.map((face) => face.selector));
+    return `${said.length} of 15`;
+  } finally { await look.close(); }
 });
 
 /* A look numbers what a person sees, wherever the page keeps it: a blog's whole body is a frame of the page's own

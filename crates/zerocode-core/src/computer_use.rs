@@ -471,8 +471,8 @@ pub const FLOW_SHA256_PARAM: &str = "flowSha256";
 /// point — leaves a control that says of itself that it pays, moves money or
 /// deletes unpressed ([`WALK_HELD_PRESS_SAID`]); a goal walk's does too, for
 /// the kinds the person's settings ask about. That is a net of words: a
-/// form sent by Enter, a script the walk evaluates, and a control that says
-/// nothing of itself pass through it.
+/// form Enter sends with no button of its own, a script the walk evaluates,
+/// and a control that says nothing of itself pass through it.
 pub const WALK_UNWATCHED_FLAG: &str = "unwatched";
 /// See [`WALK_UNWATCHED_FLAG`].
 pub const WALK_UNWATCHED_PARAM: &str = "unwatched";
@@ -6357,7 +6357,8 @@ pub fn usage() -> String {
         "  zerocode-computer walk --goal <what to reach> (--app <app> [--window-id N] | --pane <browser pane> | --platform <ios|android> --device <id>) [--until <text on screen when it worked>] [--steps N] [--value <text to type>] [--overlap] [--rescue] [--replay] [--json]",
         "      (hands one goal to the window: it looks, judges, presses and checks each step itself. For finding and opening;",
         "       what saves, posts, sends, pays or deletes stays with you. The answer says reached, or why it stopped, and you go on",
-        "       from that screen. --until shows it got there only if that text was not there before; without it the judge's word is taken)",
+        "       from that screen. --until shows it got there only if that text was not there before; without it the judge's word is taken.",
+        "       Without --json a walk that did not get there exits 1, so `walk … && walk …` stops at the goal it missed)",
         "      (--window-id: after `open`, `wait-for --window <title> --app <app>` answers the window's id in `matches`; hand it to the walk,",
         "       because a walk that names only the app reads whichever window of it is focused)",
         "      (--value: pass it when you already know the text the walk will type — one line, never empty; the walk's first entry types exactly it",

@@ -1062,6 +1062,7 @@ fn what_asking_cost_at_the_door_is_on_the_row() {
                 route: None,
                 server_error_code: None,
                 retry_after_ms: None,
+                quota_met: None,
             })
         }
     }
