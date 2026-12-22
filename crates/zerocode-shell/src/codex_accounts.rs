@@ -96,13 +96,14 @@ pub(crate) fn account_home(local_data_root: &Path, id: &str) -> Option<PathBuf> 
         .map(|own| own.join(MANAGED_HOME_DIR))
 }
 
-/// The person's own Codex home — the one a `codex` with no `CODEX_HOME` uses.
-/// Never under test, where the developer's own login is nobody's fixture.
+/// The person's own Codex home, where the hooks that keep the shared one in step
+/// with it find it: a person who moved theirs with `CODEX_HOME` meant it. Never
+/// under test, where the developer's own login is nobody's fixture.
 pub(crate) fn system_home() -> Option<PathBuf> {
     if cfg!(test) {
         return None;
     }
-    crate::person_home::person_home().map(|home| home.join(SYSTEM_HOME_DIR))
+    crate::person_home::person_home().map(|home| zerocode_hookd::codex_install::system_home(&home))
 }
 
 /// The single shared Codex runtime home every ZeroCode session runs in.
