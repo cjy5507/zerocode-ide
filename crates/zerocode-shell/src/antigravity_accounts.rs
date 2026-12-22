@@ -992,6 +992,14 @@ pub(crate) struct SavedLogin {
     pub(crate) switched: bool,
 }
 
+/// One save or switch at a time. A save waits for `agy`'s entry to settle before
+/// it reads it, and an account switched to meanwhile was the login it then found:
+/// the one just made was written over and kept nowhere.
+fn hold_slot() -> MutexGuard<'static, ()> {
+    static SLOT: Mutex<()> = Mutex::new(());
+    SLOT.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Save the currently signed-in `agy` login into the ZeroCode vault and select it.
 pub(crate) fn save_current_with(
     config_root: &Path,
@@ -999,6 +1007,7 @@ pub(crate) fn save_current_with(
     vault: &VerifiedSecretStore,
     now_ms: i64,
 ) -> Result<SavedLogin, String> {
+    let _held = hold_slot();
     let revision = settled_revision(slot);
     let secret = slot
         .read_secret()?
@@ -1082,6 +1091,7 @@ pub(crate) fn select_account_with(
     vault: &VerifiedSecretStore,
     id: &str,
 ) -> Result<AntigravityAccount, String> {
+    let _held = hold_slot();
     let store = read_store(config_root);
     let account = store
         .accounts
@@ -1603,6 +1613,35 @@ mod tests {
         known("a read");
         select_account_with(dir.path(), &slot, &vault, &a.id).unwrap();
         known("a switch");
+    }
+
+    /// An account picked while a login just made is being saved waits for it.
+    #[test]
+    fn a_pick_waits_for_the_login_being_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = vault_with_store(Arc::new(MemorySecretStore::default()));
+        let slot = FakeNativeSlot::lagging(Some(&labelled_login("tok-a", "ref-a", "a")));
+        let a = saved(dir.path(), &slot, &vault, 1000);
+        slot.write_secret(&labelled_login("tok-b", "ref-b", "b"))
+            .unwrap();
+        let settled = || {
+            let held = slot.state.lock().unwrap();
+            held.2.as_ref().is_some_and(|entry| entry.settled)
+        };
+
+        std::thread::scope(|scope| {
+            let saving = scope.spawn(|| saved(dir.path(), &slot, &vault, 2000));
+            // The save has looked at the entry, and waits before it reads it.
+            while !settled() {
+                std::thread::yield_now();
+            }
+            select_account_with(dir.path(), &slot, &vault, &a.id).unwrap();
+            let kept = saving.join().expect("the save");
+            assert_eq!(kept.email.as_deref(), Some("b@example.com"));
+        });
+        let store = read_store(dir.path());
+        assert_eq!(store.active().map(|account| &account.id), Some(&a.id));
+        assert!(slot.read_secret().unwrap().unwrap().contains("tok-a"));
     }
 
     #[test]
