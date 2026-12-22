@@ -528,6 +528,28 @@ fn a_walk_that_names_only_its_app_reads_its_window_once_between_acts() {
     assert_eq!(desk.script(), lines);
 }
 
+/// A window nothing happened in is the screen it was, though each look writes
+/// its own id into the command it offers for a field, and every Chrome window
+/// has one, its address bar: a press that left it so is not offered again, and
+/// the second such press ends the walk.
+#[test]
+fn a_window_that_stands_still_is_offered_no_press_twice_and_ends_the_walk() {
+    let mut desk = Windows::new(usize::MAX, Comes::Stands);
+    let mark = |link: &str| desk.named.borrow().mark(link).to_string();
+    let (home, style) = (mark("홈"), mark("스타일"));
+    let script = [&home, &home, &style, &style, &home, &style]
+        .map(|mark| format!("mark:{mark}"))
+        .to_vec();
+    let (said, _) = walk(&mut desk, &["--background"], script);
+    let pressed: Vec<&String> = desk.lines("click").map(|sent| &sent.argv[2]).collect();
+    assert_eq!(pressed, [&home, &style], "{said}");
+    assert_eq!(
+        last_row(&said)[walk_words::OUTCOME],
+        walk_words::STUCK,
+        "{said}"
+    );
+}
+
 /// The named window goes at every point it can: before the walk's first look,
 /// before a later one, and between a look and what was judged on it — a
 /// scroll, a press, an entry, a Return. The act that found it gone is the
