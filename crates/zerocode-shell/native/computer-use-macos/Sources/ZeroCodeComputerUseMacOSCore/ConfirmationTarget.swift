@@ -47,4 +47,74 @@ public enum ConfirmationTarget {
         let found = window.flatMap(button)
         return labels(focused: focused.flatMap(label), defaultButton: found.flatMap(label))
     }
+
+    /// What `chord` would press: for a Return or an Enter, `defaultButtonLabels`;
+    /// for a Space, the control the keyboard is on, where it is one a Space
+    /// presses; for any other key, nothing.
+    public static func keyLabels<Element>(
+        _ chord: String, focused: Element?, window: Element?,
+        role: (Element) -> String?, button: (Element) -> Element?, label: (Element) -> String?
+    ) -> String? {
+        if firesDefaultButton(chord) { return defaultButtonLabels(focused: focused, window: window, button: button, label: label) }
+        guard pressesFocusedControl(chord), let focused, spaceRoles.contains(role(focused) ?? "") else { return nil }
+        return label(focused)
+    }
+
+    private static let spaceRoles: Set<String> = [
+        "AXButton", "AXCheckBox", "AXRadioButton", "AXPopUpButton", "AXMenuButton", "AXMenuItem", "AXDisclosureTriangle",
+    ]
+
+    /// One element on the way up from a press: its role, the name it gives
+    /// itself, its words when it is a text, and whether it takes a press.
+    public struct Face {
+        let role: String, name: String?, text: String?, presses: Bool
+
+        public init(role: String, name: String?, text: String?, presses: Bool) {
+            (self.role, self.name, self.text, self.presses) = (role, name, text, presses)
+        }
+    }
+
+    /// The most elements a control holds; one that holds more is an area
+    /// things are pressed in.
+    static let mostInAControl = 24
+
+    /// What a press at a point is read as, a line each: what was hit says for
+    /// itself (`shown`), and the words of the control the press goes to - the
+    /// nearest element from the hit up that takes one. A price beside "Pay" in
+    /// one link says nothing of the paying (2026-12-23). A control is read by
+    /// its name, or, when it gives none, by the texts in it that are in no
+    /// control of their own. A page, a window and a larger area are no control.
+    public static func pressLabels<Element>(
+        hit: Element, shown: String?, read: (Element) -> Face, parent: (Element) -> Element?, children: (Element) -> [Element]
+    ) -> String? {
+        var lines = [shown].compactMap { $0 }
+        for word in controlWords(from: hit, read, parent, children) where !lines.contains(word) { lines.append(word) }
+        return lines.isEmpty ? nil : lines.joined(separator: "\n")
+    }
+
+    private static func controlWords<Element>(
+        from hit: Element, _ read: (Element) -> Face, _ parent: (Element) -> Element?, _ children: (Element) -> [Element]
+    ) -> [String] {
+        var next: Element? = hit
+        for _ in 0..<5 {
+            guard let element = next else { return [] }
+            let face = read(element)
+            if ["AXWebArea", "AXScrollArea", "AXWindow", "AXApplication"].contains(face.role) { return [] }
+            if face.presses {
+                if let name = face.name { return [name] }
+                var words: [String] = [], left = children(element), seen = 0
+                while let inside = left.popLast() {
+                    seen += 1
+                    if seen > mostInAControl { return [] }
+                    let face = read(inside)
+                    if face.presses { continue }
+                    if let word = face.name ?? face.text { words.append(word) }
+                    left += children(inside)
+                }
+                return words.reversed()
+            }
+            next = parent(element)
+        }
+        return []
+    }
 }

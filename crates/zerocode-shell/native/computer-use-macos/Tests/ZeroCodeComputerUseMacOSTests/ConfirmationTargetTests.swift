@@ -1,6 +1,26 @@
 import XCTest
 @testable import ZeroCodeComputerUseMacOSCore
 
+/// An element as the guard reads one, and what is in it.
+private final class Shown {
+    let role: String, name: String?, text: String?, presses: Bool, inside: [Shown]
+    private(set) weak var around: Shown?
+
+    init(_ role: String, name: String? = nil, text: String? = nil, presses: Bool = false, _ inside: [Shown] = []) {
+        (self.role, self.name, self.text, self.presses, self.inside) = (role, name, text, presses, inside)
+        inside.forEach { $0.around = self }
+    }
+
+    /// What a press at `hit`, in this element, is read as.
+    func pressed(at hit: Shown) -> String? {
+        ConfirmationTarget.pressLabels(
+            hit: hit, shown: hit.name ?? hit.text,
+            read: { .init(role: $0.role, name: $0.name, text: $0.text, presses: $0.presses) },
+            parent: \.around, children: \.inside
+        )
+    }
+}
+
 final class ConfirmationTargetTests: XCTestCase {
     func testAnUnreadableBackgroundControlCannotBorrowItsWindowsLabel() {
         XCTAssertNil(ConfirmationTarget.backgroundLabel(role: "AXWindow", actions: ["AXRaise"], label: "Checkout"))
@@ -56,6 +76,55 @@ final class ConfirmationTargetTests: XCTestCase {
         XCTAssertNil(ConfirmationTarget.secondaryActionLabels(action: "AXIncrement", label: nil, defaultButton: "OK"))
         XCTAssertNil(ConfirmationTarget.secondaryActionLabels(action: "AXCancel", label: " \n", defaultButton: nil))
         XCTAssertNil(ConfirmationTarget.secondaryActionLabels(action: "AXConfirm", label: nil, defaultButton: " "))
+    }
+
+    /// A price beside "Pay" in one link is an element of its own, and the press
+    /// on it is the link's: the words of the control around what was hit are
+    /// read with its own, a line each.
+    func testAPressIsReadByTheWordsOfTheControlItGoesTo() {
+        let price = Shown("AXStaticText", text: "$49")
+        let link = Shown("AXLink", presses: true, [Shown("AXGroup", [price]), Shown("AXStaticText", text: "Pay")])
+        XCTAssertEqual(link.pressed(at: price), "$49\nPay")
+        XCTAssertEqual(confirmKind(of: link.pressed(at: price), words: ["payment": ["pay"]]), "payment")
+        // One that names itself is read by that name, not by all that is in it.
+        let named = Shown("AXButton", name: "Order now", presses: true, [Shown("AXStaticText", text: "$49"), Shown("AXStaticText", text: "Free delivery")])
+        XCTAssertEqual(named.pressed(at: named.inside[0]), "$49\nOrder now")
+        XCTAssertEqual(named.pressed(at: named), "Order now", "once")
+    }
+
+    /// A row that is pressed whole and holds a Delete of its own: a press on
+    /// the row's name presses the row, and only one on the Delete deletes.
+    func testAControlInsideAnotherKeepsItsWordsToItself() {
+        let delete = Shown("AXButton", name: "Delete", presses: true), title = Shown("AXStaticText", text: "report.pdf")
+        let row = Shown("AXGroup", presses: true, [title, delete])
+        XCTAssertEqual(row.pressed(at: title), "report.pdf")
+        XCTAssertEqual(row.pressed(at: delete), "Delete")
+    }
+
+    /// Neither the page's words nor a large area's are a control's: what was
+    /// hit answers for itself there, as it did.
+    func testAPageAndALargeAreaAreNotTheControl() {
+        let word = Shown("AXStaticText", text: "Terms")
+        let page = Shown("AXWebArea", name: "Checkout", presses: true, [Shown("AXGroup", [word]), Shown("AXStaticText", text: "Pay")])
+        XCTAssertEqual(page.pressed(at: word), "Terms")
+        let line = Shown("AXStaticText", text: "line 0")
+        let area = Shown("AXGroup", presses: true, [line] + (1...ConfirmationTarget.mostInAControl).map { Shown("AXStaticText", text: "Pay \($0)") })
+        XCTAssertEqual(area.pressed(at: line), "line 0")
+    }
+
+    /// Space presses the button the keyboard is on, and nothing on a field, a
+    /// link or a page.
+    func testSpaceReadsOnlyAControlItPresses() {
+        for role in ["AXButton", "AXCheckBox", "AXRadioButton", "AXPopUpButton", "AXMenuButton", "AXMenuItem", "AXDisclosureTriangle"] {
+            XCTAssertEqual(ConfirmationTarget.keyLabels("space", focused: Shown(role, name: "Delete"), window: nil, role: \.role, button: { _ in nil }, label: \.name), "Delete", role)
+        }
+        for role in ["AXTextField", "AXTextArea", "AXLink", "AXWebArea", "AXRow"] {
+            XCTAssertNil(ConfirmationTarget.keyLabels("space", focused: Shown(role, name: "Delete"), window: nil, role: \.role, button: { _ in nil }, label: \.name), role)
+        }
+        let window = Shown("AXWindow", name: "Order"), pay = Shown("AXButton", name: "Pay")
+        XCTAssertNil(ConfirmationTarget.keyLabels("space", focused: nil, window: window, role: \.role, button: { _ in pay }, label: \.name), "a window's default button is no Space's")
+        XCTAssertEqual(ConfirmationTarget.keyLabels("cmd+return", focused: nil, window: window, role: \.role, button: { _ in pay }, label: \.name), "Pay")
+        XCTAssertNil(ConfirmationTarget.keyLabels("a", focused: pay, window: window, role: \.role, button: { _ in pay }, label: \.name))
     }
 
     func testMissingAndEmptyLabelsDoNotInventTargets() {

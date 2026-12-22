@@ -196,8 +196,8 @@ struct DesktopRunBoundary: ReflexInputBoundary {
     let focused: @Sendable (pid_t, UInt64) -> CGWindowID?
     /// The label of what a press at a point lands on, in a process's windows.
     let labelAt: @Sendable (CGPoint, pid_t) -> String?
-    /// What a Return or an Enter posted to a process would press (`defaultButtonLabels(in:)`).
-    let keyLabelIn: @Sendable (pid_t) -> String?
+    /// What a key posted to a process would press (`keyPressLabels(_:in:)`).
+    let keyLabelIn: @Sendable (String, pid_t) -> String?
 
     init(
         scope: ReflexActingScope,
@@ -206,7 +206,7 @@ struct DesktopRunBoundary: ReflexInputBoundary {
         started: @escaping @Sendable (pid_t) -> UInt64? = { ProcessStart.of($0) },
         focused: (@Sendable (pid_t, UInt64) -> CGWindowID?)? = nil,
         labelAt: @escaping @Sendable (CGPoint, pid_t) -> String? = { faceLabelAtPoint($0, in: $1) },
-        keyLabelIn: @escaping @Sendable (pid_t) -> String? = { defaultButtonLabels(in: $0) }
+        keyLabelIn: @escaping @Sendable (String, pid_t) -> String? = { keyPressLabels($0, in: $1) }
     ) {
         self.scope = scope
         self.owner = owner ?? { DesktopSelf.ownerPid(at: $0, window: scope.window) }
@@ -228,8 +228,8 @@ struct DesktopRunBoundary: ReflexInputBoundary {
     }
 
     /// Read in the run's app too: its keys go to that process alone (`keyRoute`).
-    func keyLabel() -> String? {
-        keyLabelIn(scope.pid)
+    func keyLabel(_ key: String) -> String? {
+        keyLabelIn(key, scope.pid)
     }
 
     /// The run's app's process, while it is the process the run began with —

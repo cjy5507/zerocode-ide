@@ -63,6 +63,14 @@ fn emptying_the_trash_is_a_delete_in_every_language_the_window_speaks() {
     assert_eq!(confirm_kind_of("Put Back"), None);
 }
 
+/// Disk Utility's button that erases a disk, in the same five.
+#[test]
+fn erasing_a_disk_is_a_delete_in_every_language_the_window_speaks() {
+    for label in ["지우기", "Erase…", "消去", "抹掉", "Borrar"] {
+        assert_eq!(confirm_kind_of(label), Some(ConfirmKind::Delete), "{label}");
+    }
+}
+
 /// One table: every word the confirmation gate asks a person about is a
 /// destructive control to a walk, and the commit row the walk adds never
 /// makes the gate ask — a send or a submit asks nobody today, as before.

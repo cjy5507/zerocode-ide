@@ -17,6 +17,15 @@ public func confirmKind(of label: String?, words: [String: [String]]) -> String?
 
 /// Whether a key chord ends on the key that fires a window's default button.
 public func firesDefaultButton(_ chord: String) -> Bool {
-    let last = chord.split(separator: "+").last.map { $0.trimmingCharacters(in: .whitespaces).lowercased() } ?? ""
-    return last == "return" || last == "enter"
+    ["return", "enter"].contains(lastKey(chord))
+}
+
+/// Whether a key chord ends on the key that presses the control the keyboard
+/// is on.
+public func pressesFocusedControl(_ chord: String) -> Bool {
+    lastKey(chord) == "space"
+}
+
+private func lastKey(_ chord: String) -> String {
+    chord.split(separator: "+").last.map { $0.trimmingCharacters(in: .whitespaces).lowercased() } ?? ""
 }

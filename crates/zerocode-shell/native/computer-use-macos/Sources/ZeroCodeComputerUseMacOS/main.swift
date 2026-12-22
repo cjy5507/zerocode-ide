@@ -11182,7 +11182,9 @@ private func faceLabel(_ element: AXUIElement, depth: Int = 0) -> String? {
 }
 
 /// The control under a desktop point, read through its own label or its
-/// nearest labelled ancestor (a button's text is often a child static text).
+/// nearest labelled ancestor (a button's text is often a child static text),
+/// and the words of the control around it that takes the press
+/// (`ConfirmationTarget.pressLabels`).
 /// The label of what a press at a screen point lands on — of the app that
 /// will be pressed when one is named (a window a click raises first may be
 /// covered now), else of whatever shows there. A reflex run's press reads it
@@ -11191,31 +11193,53 @@ func faceLabelAtPoint(_ point: CGPoint, in pid: pid_t? = nil) -> String? {
     var hit: AXUIElement?
     let root = pid.map(AXUIElementCreateApplication) ?? AXUIElementCreateSystemWide()
     guard AXUIElementCopyElementAtPosition(root, Float(point.x), Float(point.y), &hit) == .success,
-          var element = hit
+          let hit
     else { return nil }
-    for _ in 0..<3 {
-        if let label = faceLabel(element) { return label }
-        guard let parent = copyElement(element, kAXParentAttribute as String) else { return nil }
-        element = parent
+    let parent = { (element: AXUIElement) in copyElement(element, kAXParentAttribute as String) }
+    var shown = faceLabel(hit), around = hit
+    for _ in 0..<2 where shown == nil {
+        guard let next = parent(around) else { break }
+        around = next
+        shown = faceLabel(next)
     }
-    return nil
+    return ConfirmationTarget.pressLabels(hit: hit, shown: shown, read: pressFace, parent: parent,
+                                          children: { copyArray($0, kAXChildrenAttribute as String) ?? [] })
 }
 
-/// What a Return or an Enter would press (§1.5), read through accessibility:
-/// the focused control's label and its window's default button's, a line
-/// each — what a verb's key is held by (`confirmTarget`).
-func defaultButtonLabels(focused: AXUIElement?, window: AXUIElement?) -> String? {
-    ConfirmationTarget.defaultButtonLabels(focused: focused, window: window,
-                                           button: { copyElement($0, kAXDefaultButtonAttribute as String) },
-                                           label: { faceLabel($0) })
+private func pressFace(_ element: AXUIElement) -> ConfirmationTarget.Face {
+    func said(_ attribute: String) -> String? {
+        stringAttribute(element, attribute).flatMap { $0.trimmingCharacters(in: .whitespaces).isEmpty ? nil : $0 }
+    }
+    let role = stringAttribute(element, kAXRoleAttribute as String) ?? ""
+    return .init(role: role, name: said(kAXTitleAttribute as String) ?? said(kAXDescriptionAttribute as String),
+                 text: role == kAXStaticTextRole as String ? said(kAXValueAttribute as String) : nil,
+                 presses: BackgroundInput.pressableRoles.contains(role) || actions(element).contains(kAXPressAction as String))
+}
+
+/// What a key would press (§1.5), read through accessibility: for a Return or
+/// an Enter the focused control's label and its window's default button's, a
+/// line each; for a Space the focused control's — what a verb's key is held by
+/// (`confirmTarget`).
+private func keyPressLabels(_ chord: String, focused: AXUIElement?, window: AXUIElement?) -> String? {
+    ConfirmationTarget.keyLabels(chord, focused: focused, window: window,
+                                 role: { stringAttribute($0, kAXRoleAttribute as String) },
+                                 button: { copyElement($0, kAXDefaultButtonAttribute as String) },
+                                 label: { faceLabel($0) })
 }
 
 /// The same for a key posted to `pid`'s process alone — a reflex run's key
 /// (`DesktopRunBoundary`, t-120197): that app's own focused control, and the
 /// window holding it.
-func defaultButtonLabels(in pid: pid_t) -> String? {
+func keyPressLabels(_ chord: String, in pid: pid_t) -> String? {
     let focused = appFocusedElement(pid)
-    return defaultButtonLabels(focused: focused, window: focused.flatMap(containingWindow))
+    return keyPressLabels(chord, focused: focused, window: keyWindow(focused, of: AXUIElementCreateApplication(pid)))
+}
+
+/// The window a key goes to: the one around the control the keyboard is on,
+/// or, where no such control can be read, the one `app` says it has the
+/// keyboard in.
+private func keyWindow(_ focused: AXUIElement?, of app: AXUIElement?) -> AXUIElement? {
+    focused.flatMap(containingWindow) ?? app.flatMap { copyElement($0, kAXFocusedWindowAttribute as String) }
 }
 
 extension Provider {
@@ -11359,7 +11383,7 @@ extension Provider {
                 try checkedPress(press.item, label: press.title, in: snapshot)
                 return press.title
             }
-            guard let chord = params["key"]?.string, firesDefaultButton(chord) else { return nil }
+            guard let chord = params["key"]?.string, firesDefaultButton(chord) || pressesFocusedControl(chord) else { return nil }
             let focused: AXUIElement?
             let window: AXUIElement?
             if method == "pressKey" || method == "hotkey" {
@@ -11372,9 +11396,9 @@ extension Provider {
                 window = snapshot.rootIndex.flatMap { snapshot.elements[$0]?.element }
             } else {
                 focused = systemWideFocusedElement()
-                window = focused.flatMap(containingWindow)
+                window = keyWindow(focused, of: copyElement(AXUIElementCreateSystemWide(), kAXFocusedApplicationAttribute as String))
             }
-            return defaultButtonLabels(focused: focused, window: window)
+            return keyPressLabels(chord, focused: focused, window: window)
         default:
             return nil
         }
