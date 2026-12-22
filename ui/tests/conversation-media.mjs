@@ -153,6 +153,13 @@ export async function testConversationMedia(browser, origin, ok) {
     ok("the third press returns to source order", await rows() === "Count,20,3,23");
     const copySource = last.getByRole("button", { name: "코드 복사" });
     ok("the table has one copy menu and no competing source action", await copySource.count() === 0 && await last.locator(".helper-table-copy").count() === 1);
+    const beside = await last.evaluate((row) => {
+      const box = (css) => row.querySelector(css).getBoundingClientRect();
+      return { table: box("table").right, tools: box(".answer-media-tools").right, copy: box(".helper-table-copy").right, column: row.querySelector(".helper-said").getBoundingClientRect().right };
+    });
+    ok("a narrow table keeps its tools over the table, not at the column's far edge",
+      // Three columns this short are narrower than the head's own buttons: the head may pass the table, never cross the column.
+      beside.tools - beside.copy < 40 && beside.tools < beside.column - 300, JSON.stringify(beside));
     await last.getByRole("button", { name: "원문", exact: true }).click();
     await copySource.click();
     ok("the source view copies the original markdown", await page.evaluate(() => window.__CLIPBOARD_TEXT__.startsWith("| Item | Count |")));

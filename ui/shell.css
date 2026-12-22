@@ -340,9 +340,9 @@ kbd {
  * gradient it was written to accommodate). The right-hand stop is
  * `transparent` so that colour still shows through.
  *
- * No separate bottom rule for the band: Orca gives its left section an
- * `inset 0 -1px 0` because that section is its own element, and the bar
- * beneath already draws the same line across the full width here. */
+ * No rule under it, nor over the status bar, nor around a tab strip
+ * (2026-12-22, window artifact p-bd96c1f016579448): the frame is one quiet
+ * material and the lines belong to what stands in it. */
 .titlebar {
   --titlebar-left-width: var(--sidebar-width);
   display: flex;
@@ -350,7 +350,6 @@ kbd {
   gap: var(--space-3);
   padding-left: var(--traffic-light-inset);
   padding-right: var(--space-4);
-  border-bottom: var(--rule-width) solid var(--edge-rule);
   background-color: var(--surface-glass);
   background-image:
     linear-gradient(
@@ -363,7 +362,6 @@ kbd {
       color-mix(in srgb, var(--ink-chalk) 4%, transparent),
       transparent 72%
     );
-  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--ink-chalk) 5%, transparent);
   /* No backdrop-filter, on purpose. The band is a grid row with nothing
    * behind it but the body's own fill (10% of it shows through the veil),
    * and under blur mode the platform material is the blur (see the glass
@@ -703,6 +701,32 @@ kbd {
 /* Pressed means folded, so the mark loses the panel it stands for. */
 .chrome-toggle[aria-pressed="true"] .chrome-glyph::before {
   background: none;
+}
+
+/* 「집중 보기」, where the window is wide enough to gain by it; on, its way back always stands. */
+#toggle-focus {
+  border-radius: var(--radius-sm);
+  color: var(--ink-mist);
+  transition: color var(--motion-fast) var(--ease-standard);
+}
+
+#toggle-focus:is(:hover, [aria-pressed="true"]) {
+  color: var(--ink-chalk);
+}
+
+#toggle-focus[aria-pressed="true"] {
+  background: var(--row-hover);
+}
+
+#toggle-focus .icon {
+  width: var(--icon-size-sm);
+  height: var(--icon-size-sm);
+}
+
+@media (max-width: 1279px) {
+  #toggle-focus[aria-pressed="false"] {
+    display: none;
+  }
 }
 
 /* -------------------------------------------------------------------- body */
@@ -7773,8 +7797,8 @@ svg.wt-agent-dot {
 }
 
 .pane-title-act .icon {
-  width: 12px;
-  height: 12px;
+  width: var(--pane-act-icon, 12px);
+  height: var(--pane-act-icon, 12px);
 }
 
 /* Untitled, the bar is chromeless — Orca's `data-chromeless`: no strip, no
@@ -7803,6 +7827,42 @@ svg.wt-agent-dot {
 .pane-title-bar[data-chromeless] .pane-title-act,
 .pane-slot.is-named-above > .pane-title-bar .pane-title-act {
   pointer-events: auto;
+}
+
+/* Over a conversation those actions are the end of its head row, at the size of
+ * the controls beside them: in the corner they lay on the head's search. The
+ * head keeps their room (`.pane-slot > .pane-chat .worker-head.chat-head`).
+ * A class and never `:has()`: the terminal's rows stand in the slot too, and
+ * each of its frames would ask the slot again (style work +25%). */
+.pane-slot.is-chat {
+  container: pane-slot / inline-size;
+}
+
+.pane-slot.is-chat > .pane-title-bar:not(:has(> .pane-title-text, > .pane-title-input)),
+.pane-slot.is-chat.is-named-above > .pane-title-bar:not(:has(> .pane-title-input)) {
+  /* The middle of the head's one line; its first of two in a narrow pane. */
+  top: var(--pane-acts-top, 10px);
+  right: var(--space-2);
+}
+
+.pane-slot.is-chat .pane-title-act {
+  /* Not a rule on `.icon`: every icon of the conversation would be asked again when it comes back. */
+  --pane-act-icon: var(--icon-size);
+  width: var(--control-height-md);
+  height: var(--control-height-md);
+  border-radius: var(--radius-md);
+  color: var(--ink-mist);
+}
+
+.pane-slot.is-chat .pane-title-act:hover {
+  background: var(--row-hover);
+  color: var(--ink-chalk);
+}
+
+@container pane-slot (max-width: 465px) {
+  .pane-title-bar {
+    --pane-acts-top: var(--space-1);
+  }
 }
 
 /* Continue-in-new-session stands only on the ACTIVE pane — Orca's
@@ -8248,11 +8308,6 @@ body.is-dragging-pane {
   height: var(--tabstrip-height);
   padding-right: var(--space-2);
   background: var(--surface-deck);
-  /* A rule on BOTH edges. Orca's strip has `border-t border-border` as well as
-   * the bottom one (`getTabStripBorderClasses`), which is what seats the strip
-   * as a band between two surfaces rather than as the top of the document. */
-  border-top: var(--rule-width) solid var(--edge-rule);
-  border-bottom: var(--rule-width) solid var(--edge-rule);
 }
 
 /* The tablist: the tabs' owner for a screen reader and the strip's one
@@ -8326,7 +8381,6 @@ body.is-dragging-pane {
    * was gutter, which is why names truncated here that do not truncate in
    * Orca. */
   padding: 0 var(--tab-inset);
-  border-right: var(--rule-width) solid var(--edge-rule);
   /* 12px, and weight 400. The `font-medium` an older note cited is not in the
    * 1.4.164 bundle — the measured class string is
    * `min-w-0 flex-1 truncate` with no weight at all
@@ -8345,6 +8399,16 @@ body.is-dragging-pane {
  * as wide as the strip allows, whatever its tabs' names measure. */
 .tab-list:is(.is-scrolled, .has-more) .tab {
   max-width: min(var(--tab-max-width), max(var(--tab-min-width), calc(100% - var(--tab-fade) * 2)));
+}
+
+/* Between two tabs, a mark as tall as their words rather than the strip. */
+.tab:not(:last-child)::before {
+  content: "";
+  position: absolute;
+  right: 0;
+  top: calc(50% - 7px);
+  height: 14px;
+  border-right: var(--rule-width) solid var(--edge-rule);
 }
 
 .tab:hover,
@@ -14430,7 +14494,6 @@ body.is-dragging-pane {
   align-items: center;
   gap: var(--space-4);
   padding: 0 var(--space-3);
-  border-top: var(--rule-width) solid var(--edge-rule);
   background: var(--surface-deck);
   /* `text-xs` = 12px (`StatusBar-DJFuQTCI.js:2419`). 11px here made the one
    * strip that is always on screen the smallest type in the window. */
@@ -17383,7 +17446,6 @@ body.mod-held .term-link,
 
 .is-short-chat:not(.is-helper-page) .chat-rail {
   visibility: hidden;
-  border: 0;
 }
 
 /* Agent accents stay local to their pages. Only Claude changes the send arrow. */
@@ -17420,6 +17482,18 @@ body.mod-held .term-link,
   flex-wrap: wrap;
   gap: var(--space-2);
   padding: var(--space-2) var(--helper-gutter);
+}
+
+.pane-slot > .pane-chat .worker-head.chat-head {
+  padding-right: calc(var(--space-3) + var(--pane-acts) * var(--control-height-md));
+}
+
+.pane-slot > .pane-chat {
+  --pane-acts: 2;
+}
+
+.pane-title-bar[data-acts="3"] ~ .pane-chat {
+  --pane-acts: 3;
 }
 
 .chat-head > .worker-meta {
@@ -17890,6 +17964,22 @@ details.worker-command {
   position: relative;
   /* The room under the words is the action row's (`.helper-actions`, C8). */
   padding: var(--chat-row-pad) 0 var(--space-1);
+}
+
+/* The line over a CLI's own error where the answer goes (`refusedAnswerNode`). */
+.helper-refused {
+  margin: 0 0 var(--space-1);
+  color: var(--ink-chalk);
+  font-size: var(--chat-step-size);
+}
+
+.helper-refused > .icon {
+  margin-right: var(--space-1);
+  vertical-align: text-bottom;
+}
+
+.helper-refused > :is(.icon, b) {
+  color: var(--signal-halt-ink);
 }
 
 /* The window's own note to the agent (t-81525 C3): a thin line across the
@@ -18463,24 +18553,19 @@ pre.md-block > .chat-code-deleted { color: var(--syntax-deleted); }
 .helper-preview {
   display: flex;
   align-items: center;
-  gap: var(--space-3);
+  gap: var(--space-2);
+  width: fit-content;
+  max-width: 100%;
   min-width: 0;
-  padding: var(--space-3);
-  border: 1px solid var(--chat-composer-edge);
-  border-radius: var(--radius);
-  background: var(--chat-bubble);
+  padding: var(--space-1) var(--space-1) var(--space-1) var(--space-3);
+  border: var(--rule-width) solid var(--chat-divider);
+  border-radius: var(--radius-pill);
 }
 
 .helper-preview-mark {
   display: inline-flex;
-  align-items: center;
-  justify-content: center;
   flex: none;
-  width: var(--chat-preview-mark);
-  height: var(--chat-preview-mark);
-  border-radius: 50%;
-  background: var(--chat-pill-bg);
-  color: var(--ink-chalk);
+  color: var(--ink-mist);
 }
 
 .helper-preview-mark .icon {
@@ -18491,14 +18576,15 @@ pre.md-block > .chat-code-deleted { color: var(--syntax-deleted); }
 .helper-preview-body {
   display: flex;
   flex: 1;
-  flex-direction: column;
-  gap: var(--space-1);
+  align-items: baseline;
+  gap: var(--space-2);
   min-width: 0;
 }
 
 .helper-preview-title {
+  flex: none;
   font-size: var(--text-sm);
-  font-weight: 600;
+  font-weight: 500;
   color: var(--ink-chalk);
 }
 
@@ -19069,9 +19155,25 @@ pre.md-block > .chat-code-deleted { color: var(--syntax-deleted); }
   line-height: var(--chat-prose-leading);
 }
 
-/* What the person said, taller than the extension's clip: 60px of its words
- * (the box keeps its padding around them), the last 50px fading to the box's
- * fill, the door over the fade (`EV0`). */
+/* What the person said stands up to six of its lines, so a short request is
+ * read without a press (2026-12-22); a narrow page or a low window keeps the
+ * extension's 60px. Registered, so the page reads it as pixels. */
+@property --chat-user-clip-h {
+  syntax: "<length>";
+  inherits: true;
+  initial-value: 60px;
+}
+
+@media (min-height: 541px) {
+  @container (min-width: 466px) {
+    .helper-turn.is-user > .helper-said {
+      --chat-user-clip-h: calc(6em * var(--chat-prose-leading));
+    }
+  }
+}
+
+/* Taller than the clip: the words to it (the box keeps its padding around
+ * them), the last 50px fading to the box's fill, the door over the fade. */
 .helper-turn.is-user > .helper-said.is-clipped:not(.is-open) {
   position: relative;
   /* The bubble wears no outline since 2026-11-08: its padding alone stands around the clip. */
@@ -19235,6 +19337,14 @@ pre.md-block > .chat-code-deleted { color: var(--syntax-deleted); }
   display: none;
 }
 
+/* Under a side the backend cut: how much of it stands here. */
+.helper-tool-cut {
+  margin: 0;
+  padding: 0 var(--space-2) var(--space-1) var(--chat-tool-label);
+  color: var(--ink-mist);
+  font-size: var(--text-xs);
+}
+
 .helper-tool-well:not([hidden]) ~ .helper-tool-well:not([hidden]) {
   border-top: 1px solid var(--chat-composer-edge);
 }
@@ -19261,7 +19371,8 @@ pre.md-block > .chat-code-deleted { color: var(--syntax-deleted); }
 
 /* The door after a clipped thing — 「더 보기」 over the cut while the pointer
  * or the focus is on what it opens (the extension shows its own only then),
- * and 「접기」 under the thing once it is open. */
+ * and 「접기」 under the thing once it is open. What the person said always
+ * shows its door: cut words must say they are cut. */
 .helper-expand {
   display: flex;
   width: fit-content;
@@ -19292,7 +19403,7 @@ pre.md-block > .chat-code-deleted { color: var(--syntax-deleted); }
 
 .helper-tool-well:hover > .is-clipped:not(.is-open) + .helper-expand,
 .helper-tool-diff-file:hover > .is-clipped:not(.is-open) + .helper-expand,
-.helper-turn.is-user:hover > .is-clipped:not(.is-open) + .helper-expand,
+.helper-turn.is-user > .is-clipped:not(.is-open) + .helper-expand,
 .is-clipped:not(.is-open) + .helper-expand:focus-visible {
   opacity: 1;
 }
@@ -19720,6 +19831,17 @@ details[open] > .helper-step-line::after {
   background: var(--chat-accent);
   box-shadow: 0 0 0 var(--chat-dot-halo) color-mix(in srgb, var(--chat-accent) 18%, transparent);
   animation: helper-live-pulse 1s linear infinite;
+}
+
+/* The call a permission asks about does not run: its mark stands still, in the ink of what waits for the person. */
+.helper-turn.is-tool.is-live.is-asked > .helper-step-line > .helper-step-dot {
+  background: var(--signal-you);
+  box-shadow: none;
+  animation: none;
+}
+
+.helper-turn.is-tool.is-asked > .helper-step-line > .helper-step-res {
+  color: var(--signal-you);
 }
 
 /* The chevron of a step that shows no lines of its own comes when the row is
@@ -20376,26 +20498,25 @@ details[open] > .helper-step-line::after {
   display: none;
 }
 
-/* The turn at work (2026-11-10, window artifact p-1c1bbf75726ff227): the pill
- * at the list's foot and its last steps stand as one card on the column — a
- * head that says the work and the call that is out, a line a step with the
- * mark of how it stands. When the turn ends the card is the turn's one line
- * again (`standPillTail`). */
+/* The turn at work: the pill at the list's foot and its last steps under it —
+ * how many so far, then a line a step with the mark of how it stands. It stands
+ * on the page as a turn that ended does, with no box around it (2026-12-22),
+ * and becomes that turn's one line when it ends (`standPillTail`). */
 .helper-group.is-working {
-  margin: var(--space-2) 0 0;
-  border: var(--rule-width) solid var(--chat-divider);
-  border-radius: var(--radius-md);
-  overflow: clip;
+  margin: var(--space-1) 0 0;
 }
 
 .helper-group.is-working > .helper-group-cap {
   display: flex;
   width: 100%;
-  min-height: var(--chat-result-line-h);
+  min-height: var(--space-5);
   margin: 0;
-  padding: 0 var(--space-3);
-  border-radius: 0;
-  background: var(--chat-tool-bg);
+  padding: 0;
+}
+
+/* The step that is out stands under the line with its own mark and words. */
+.helper-group.is-working:has(.helper-group-tail-row.is-live:not([hidden])) > .helper-group-cap[aria-expanded="false"]::before {
+  display: none;
 }
 
 .helper-group.is-working:has(.helper-group-tail-row.is-live:not([hidden])) > .helper-group-cap[aria-expanded="false"] .helper-group-live {
@@ -20408,21 +20529,14 @@ details[open] > .helper-step-line::after {
 
 .helper-group.is-working > .helper-group-tail {
   margin: 0;
-  padding: var(--space-1) var(--space-3);
+  padding: var(--space-1) 0 0 var(--space-4);
   border-left: 0;
-  border-top: var(--rule-width) solid var(--chat-divider);
-}
-
-.helper-group.is-working > .helper-group-body {
-  margin: 0;
-  border-top: var(--rule-width) solid var(--chat-divider);
-  border-radius: 0;
-  background: none;
 }
 
 .helper-group-tail-row {
   display: grid;
-  grid-template-columns: var(--space-3) minmax(0, 1fr) auto;
+  grid-template-columns: var(--space-3) minmax(0, max-content) auto;
+  justify-content: start;
   gap: var(--space-2);
   align-items: baseline;
   min-width: 0;
@@ -20445,14 +20559,21 @@ details[open] > .helper-step-line::after {
   color: var(--chat-accent);
 }
 
+.helper-group-tail-row.is-asked > :is(.helper-group-tail-mark, .helper-group-tail-when) {
+  color: var(--signal-you);
+}
+
 .helper-group-tail-what {
   min-width: 0;
   overflow: hidden;
   font-family: var(--font-mono);
   font-size: var(--chat-step-size);
-  color: var(--ink-chalk);
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.helper-group-tail-row.is-live > .helper-group-tail-what {
+  color: var(--ink-chalk);
 }
 
 .helper-group-tail-when {
@@ -21076,7 +21197,7 @@ details[open] > .helper-cap::after {
   margin-left: auto;
 }
 
-/* 알약 둘: 문(단추)과 에이전트(읽기 전용 span). 같은 옷, 손만 다르다. */
+/* 입력칸의 단추는 모두 한 모양: 바탕 없이 서고, 손이 닿거나 열리면 바탕이 뜬다(2026-12-22). */
 .worker-composer-pill {
   display: inline-flex;
   align-items: center;
@@ -21087,7 +21208,7 @@ details[open] > .helper-cap::after {
   padding: 0 var(--chat-pill-pad-x);
   border: 0;
   border-radius: var(--radius-pill);
-  background: var(--chat-pill-bg);
+  background: none;
   color: var(--ink-chalk);
   font-family: var(--font-ui);
   font-size: var(--text-xs);
@@ -21100,8 +21221,8 @@ details[open] > .helper-cap::after {
     color var(--motion-fast) var(--ease-standard);
 }
 
-.worker-composer-pill:hover {
-  background: var(--chat-pill-hover-bg);
+.worker-composer-pill:is(:hover, [aria-expanded="true"]) {
+  background: var(--row-hover);
 }
 
 .worker-composer-pill .icon {
@@ -21112,14 +21233,17 @@ details[open] > .helper-cap::after {
 /* 턴이 끝나기를 기다리는 글들 — 상자 위, 첨부 칩 줄과 같은 층위. 알약의
  * 옷을 그대로 입고(같은 바탕·같은 높이 감각), 길어지면 이 줄만 구른다. */
 .composer-queue {
-  display: flex;
-  flex-direction: column;
-  gap: var(--chat-queue-gap);
-  /* Its head lines, the note and four 24 px rows (t-86909): the 96 px the items list
-   * above the box scrolls at (`--chat-queue-max-h`) was four 18 px pills. */
-  max-height: calc(var(--space-6) * 5);
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: var(--space-1) var(--space-2);
+  /* Its head line, the note and four rows. */
+  max-height: calc(var(--space-6) * 5.5);
   overflow-y: auto;
-  padding: var(--chat-queue-gap) var(--chat-composer-pad-x);
+  padding: var(--space-2) var(--chat-composer-pad-x) var(--space-1);
+  color: var(--ink-mist);
+  font-family: var(--font-ui);
+  font-size: var(--text-xs);
+  line-height: 1.4;
 }
 
 .composer-queue[hidden] {
@@ -21127,48 +21251,41 @@ details[open] > .helper-cap::after {
 }
 
 .composer-queue-count {
-  flex: none;
-  color: var(--ink-mist);
-  font-family: var(--font-ui);
-  font-size: var(--chat-pill-size);
-  line-height: 1;
+  color: var(--ink-chalk);
 }
 
-/* Why the queue waits, one line under its count (t-84670): the count's voice,
- * cut at the box's width — the whole sentence is its tip. The note under it (t-86909)
- * is the same voice for what the row buttons cannot do or were just refused:
- * one line, the whole sentence its tip. */
+/* Why the queue waits, beside its count (t-84670), cut at the box's width — the
+ * whole sentence is its tip. The note under it (t-86909) is the same voice for
+ * what the row buttons cannot do or were just refused. */
 .composer-queue-why,
 .composer-queue-note {
-  /* Never squeezed out by the rows under it: when they outgrow the box, the box scrolls. */
-  flex: none;
   overflow: hidden;
-  color: var(--ink-mist);
-  font-family: var(--font-ui);
-  font-size: var(--chat-pill-size);
-  line-height: 1;
   white-space: nowrap;
   text-overflow: ellipsis;
+}
+
+.composer-queue-note,
+.composer-queue-item {
+  grid-column: 1 / -1;
 }
 
 .composer-queue-note[hidden] {
   display: none;
 }
 
-/* A row (t-86909): the words and its four buttons. 24 px is the button's target, so the
- * pill stands that tall; a row off the scrolled edge costs neither layout nor paint, so a
- * queue of two hundred is as light as one of four. */
+/* A row (t-86909): the words and its four buttons. A row off the scrolled edge costs
+ * neither layout nor paint, so a queue of two hundred is as light as one of four. */
 .composer-queue-item {
   display: flex;
-  flex: none;
   align-items: center;
   gap: var(--space-1);
-  min-height: var(--space-5);
-  padding: 0 var(--space-1) 0 var(--chat-pill-pad-x);
-  border-radius: var(--radius-pill);
+  min-width: 0;
+  min-height: var(--control-height-sm);
+  padding: 0 var(--space-1) 0 var(--space-3);
+  border-radius: var(--radius-md);
   background: var(--chat-pill-bg);
   content-visibility: auto;
-  contain-intrinsic-block-size: var(--space-5);
+  contain-intrinsic-block-size: var(--control-height-sm);
   transition: background-color var(--motion-fast) var(--ease-standard);
 }
 
@@ -21186,9 +21303,6 @@ details[open] > .helper-cap::after {
   flex: 1;
   overflow: hidden;
   color: var(--ink-chalk);
-  font-family: var(--font-ui);
-  font-size: var(--chat-pill-size);
-  line-height: 1;
   white-space: nowrap;
   text-overflow: ellipsis;
 }
@@ -21209,9 +21323,7 @@ details[open] > .helper-cap::after {
   border-radius: var(--radius-pill);
   background: none;
   color: var(--ink-mist);
-  font-family: var(--font-ui);
-  font-size: var(--chat-pill-size);
-  line-height: 1;
+  font: inherit;
   white-space: nowrap;
   cursor: pointer;
   transition:
@@ -21260,19 +21372,6 @@ details[open] > .helper-cap::after {
  * 그 명령을 나를 수 없는 세션에서는 읽기만 하는 알약으로 선다. */
 .worker-composer-context {
   cursor: pointer;
-}
-
-/* Beside the context chip: a queued message goes with the next turn (t-95969 G3). */
-.worker-composer-next {
-  flex: none;
-  align-self: center;
-  color: var(--ink-mist);
-  font-size: var(--text-2xs);
-  white-space: nowrap;
-}
-
-.worker-composer-next[hidden] {
-  display: none;
 }
 
 .worker-composer-context:disabled {
@@ -21351,7 +21450,6 @@ details[open] > .helper-cap::after {
  * says "shown, not offered" by its shape and its tip, never by a colour. */
 .worker-composer-effort {
   cursor: pointer;
-  transition: color var(--motion-fast) var(--ease-standard);
 }
 
 .worker-composer-effort[hidden] {
@@ -21562,11 +21660,6 @@ details[open] > .helper-cap::after {
 
 button.worker-composer-pill {
   cursor: pointer;
-  transition: color var(--motion-fast) var(--ease-standard);
-}
-
-button.worker-composer-pill:hover {
-  color: var(--ink-chalk);
 }
 
 /* 새 대화와 진행 중인 대화가 같은 전송 버튼을 쓴다. */
@@ -21703,9 +21796,8 @@ button.worker-composer-pill:hover {
   font-size: var(--text-xs);
 }
 
-/* 도구 줄 맨 왼쪽의 「+」(Codex 자리) — 보내기 원과 같은 크기의 원, 알약의
- * 옅은 바닥. 이름은 aria-label 과 창의 툴팁이 말한다. 메뉴는 터미널 메뉴의
- * 옷(.note-pop.term-menu)을 그대로 입는다. */
+/* 도구 줄 맨 왼쪽의 「+」 — 보내기 원과 같은 크기의 원. 이름은 aria-label 과
+ * 창의 툴팁이 말한다. 메뉴는 터미널 메뉴의 옷(.note-pop.term-menu)을 입는다. */
 .composer-attach-plus {
   display: inline-flex;
   align-items: center;
@@ -21716,14 +21808,15 @@ button.worker-composer-pill:hover {
   padding: 0;
   border: 0;
   border-radius: 50%;
-  background: var(--chat-pill-bg);
+  background: none;
   color: var(--ink-label);
   cursor: pointer;
-  transition: color var(--motion-fast) var(--ease-standard);
+  transition: background-color var(--motion-fast) var(--ease-standard), color var(--motion-fast) var(--ease-standard);
 }
 
 .composer-attach-plus:hover,
 .composer-attach-plus[aria-expanded="true"] {
+  background: var(--row-hover);
   color: var(--ink-chalk);
 }
 
@@ -22226,7 +22319,7 @@ button.helper-sib:hover {
 }
 
 /* The turn rail (`turnRailNode`): a tick per row, 2px tall and 7px apart down
- * a column of its own on one hairline — the person's longer and in the
+ * a column of its own — the person's longer and in the
  * quiet ink, the row the rail stands at as long on the agent's accent, a
  * failed step in the failure's ink. The handle lies over the whole column: a press anywhere goes
  * to the nearest tick's row, and the keyboard's ring is drawn inside it. */
@@ -22240,7 +22333,6 @@ button.helper-sib:hover {
   gap: var(--chat-turn-tick-gap);
   min-height: 0;
   padding: var(--chat-list-pad-top) 0;
-  border-left: var(--rule-width) solid var(--chat-divider);
   overflow: hidden;
 }
 
@@ -33928,6 +34020,18 @@ select {
  * One material for the whole chrome, which is what blur mode means. */
 :root[data-blur="on"] .titlebar {
   background-image: none;
+}
+
+/* What stands on that material and covers what passes under it — a leaf's tabs,
+ * a project's pinned header — wears its opaque step instead of the black it has
+ * without the blur; the fields sunk in the side panel let it through. */
+:root[data-blur="on"] .tabstrip,
+:where(:root[data-blur="on"] .threads) .proj-row {
+  background-color: var(--surface-raised);
+}
+
+:root[data-blur="on"] .files :is(.panel-search, .segment:not(.segment--line)) {
+  background-color: transparent;
 }
 
 /* The window's own fill goes with them, or the material has an opaque sheet
@@ -65699,9 +65803,14 @@ body.sftp-active #ask-scrim { z-index: var(--sftp-confirm-layer); }
 @container pane-chat (max-width: 465px) {
   .is-chat-page .worker-head.chat-head {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) auto auto;
+    grid-template-columns: minmax(0, 1fr) auto auto calc((var(--pane-acts, 1) - 1) * var(--control-height-md)) minmax(calc(min(var(--pane-acts, 0), 1) * var(--control-height-md)), max-content);
     gap: 0 var(--space-1);
     padding-block: var(--space-1);
+  }
+
+  /* The pane's actions stand on the first line alone: its last two columns are theirs, and the second line uses them. */
+  .pane-slot > .pane-chat .worker-head.chat-head {
+    padding-right: var(--space-3);
   }
 
   .chat-head > .worker-meta {
@@ -65715,8 +65824,13 @@ body.sftp-active #ask-scrim { z-index: var(--sftp-confirm-layer); }
   }
 
   .chat-head .chat-view {
-    grid-area: 2 / 2 / auto / -1;
+    grid-area: 2 / 2 / auto / 5;
     justify-self: end;
+  }
+
+  /* The name's line keeps the search and the pane's actions; the rest stands under it. */
+  .chat-head > .chat-session-inspector {
+    grid-area: 1 / 1 / auto / 3;
   }
 
   .chat-head-find {
@@ -65724,7 +65838,7 @@ body.sftp-active #ask-scrim { z-index: var(--sftp-confirm-layer); }
   }
 
   .chat-head-review {
-    grid-area: 1 / 2;
+    grid-area: 2 / 5;
   }
 
   .chat-result.is-single .chat-result-file {
@@ -67016,7 +67130,7 @@ body.sftp-active #ask-scrim { z-index: var(--sftp-confirm-layer); }
   }
 
   .is-chat-page .worker-composer-agent {
-    flex: 1 1 4rem;
+    flex: 1 1 8rem;
     max-width: max-content;
   }
 
@@ -67026,6 +67140,22 @@ body.sftp-active #ask-scrim { z-index: var(--sftp-confirm-layer); }
 
   .is-chat-page .worker-composer-model-words {
     min-width: 0;
+  }
+}
+
+/* One line: what the person sets for the turn at the left, what runs it beside
+ * the send. Out of room, a name is cut rather than the line broken. */
+@container (min-width: 640px) {
+  .is-chat-page .worker-composer-tools {
+    flex-wrap: nowrap;
+  }
+
+  .is-chat-page .worker-composer-agent {
+    margin-left: auto;
+  }
+
+  .is-chat-page .worker-composer-agent ~ .worker-composer-right {
+    margin-left: 0;
   }
 }
 
@@ -67064,18 +67194,6 @@ body.sftp-active #ask-scrim { z-index: var(--sftp-confirm-layer); }
   opacity: 1;
 }
 
-.is-chat-page .worker-composer .composer-attach-plus,
-.is-chat-page .worker-composer-agent {
-  background: transparent;
-  color: var(--ink-figure);
-  transition: background var(--motion-fast) var(--ease-standard), color var(--motion-fast) var(--ease-standard);
-}
-
-.is-chat-page .worker-composer .composer-attach-plus:is(:hover, [aria-expanded="true"]),
-.is-chat-page .worker-composer-agent:hover {
-  background: var(--row-hover);
-}
-
 .is-chat-page .worker-composer-pill {
   min-width: 0;
   max-width: 100%;
@@ -67104,7 +67222,7 @@ body.sftp-active #ask-scrim { z-index: var(--sftp-confirm-layer); }
 }
 
 @container (min-width: 576px) {
-  .is-chat-page:not(.is-helper-page) .worker-composer:not(:has(:is(.worker-composer-mode, .worker-composer-context, .worker-composer-agents, .worker-composer-next, .composer-queue, .composer-attach-row, .worker-delivery):not([hidden]))) {
+  .is-chat-page:not(.is-helper-page) .worker-composer:not(:has(:is(.worker-composer-mode, .worker-composer-context, .worker-composer-agents, .composer-queue, .composer-attach-row, .worker-delivery):not([hidden]))) {
     display: grid;
     grid-template-columns: minmax(0, 1fr) fit-content(58%);
     align-items: end;

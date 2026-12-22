@@ -7417,7 +7417,9 @@ function paneTitleBar(tab, term) {
     });
     bar.appendChild(said);
   }
-  bar.appendChild(paneTitleActions(tab, term, paneTitleGiven(tab, term)));
+  const acts = paneTitleActions(tab, term, paneTitleGiven(tab, term));
+  bar.dataset.acts = acts.childElementCount;
+  bar.appendChild(acts);
   return bar;
 }
 

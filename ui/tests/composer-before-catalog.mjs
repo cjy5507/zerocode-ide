@@ -16,10 +16,10 @@ const FRONT = "/tmp/zerocode-window-test";
 const SESSIONS = { claude: "13639500-0000-4000-8000-000000000001", opencode: "13639500-0000-4000-8000-000000000002" };
 
 /* The composer's row when its agent is in the catalog (the `composer-chips` suite reads the same row). */
-const CHIPPED_ROW = ["composer-attach-plus", "worker-composer-agent", "worker-composer-effort", "worker-composer-mode",
-  "worker-composer-context", "worker-composer-next", "worker-composer-agents", "worker-composer-right"];
+const CHIPPED_ROW = ["composer-attach-plus", "worker-composer-mode", "worker-composer-agents", "worker-composer-agent",
+  "worker-composer-effort", "worker-composer-context", "worker-composer-right"];
 /* …and when it is not: no agent chips at all. */
-const BARE_ROW = ["composer-attach-plus", "worker-composer-next", "worker-composer-agents", "worker-composer-right"];
+const BARE_ROW = ["composer-attach-plus", "worker-composer-agents", "worker-composer-right"];
 
 /* The backend before the boot: the stored tab, the wakes, each agent's first report, the held catalog. */
 function standLateCatalog({ front, sessions }) {

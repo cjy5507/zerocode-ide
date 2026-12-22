@@ -106,11 +106,19 @@
   border-radius: 0;
   border-top: var(--rule-width) solid var(--chat-divider);
 }
+/* The head is as wide as the table, so its tools stand over the table and not at
+ * the column's far edge; it leaves the room the copy beside the table takes. */
 .is-chat-page .helper-said .answer-media.helper-table {
-  display: block;
+  display: grid;
+  grid-template-columns: fit-content(100%);
+  justify-content: start;
   container-type: normal;
   border: 0;
   border-radius: 0;
+}
+.is-chat-page .helper-said .answer-media.helper-table > * { min-width: 0; }
+.is-chat-page .helper-said .answer-media.helper-table > .answer-media-head {
+  padding-inline: 0 calc(var(--control-height-sm) + var(--space-1));
 }
 .answer-html-preview {
   padding: var(--space-1) 0;

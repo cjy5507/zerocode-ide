@@ -23316,7 +23316,6 @@ fn the_helper_page_speaks_from_its_catalogs_and_paints_from_its_tokens() {
         // Every row announces what it is (2.1.272): a tool row by its tool.
         "worker.toolRow",
         // The folded page's pill (t-81525 B1): its words.
-        "worker.focusCalls",
         "worker.focusThinking",
         // What a row folds (t-6323): the door's two words.
         "worker.showMore",
@@ -23357,7 +23356,6 @@ fn the_helper_page_speaks_from_its_catalogs_and_paints_from_its_tokens() {
         "worker.stackLabel",
         "worker.stackTodos",
         "worker.stackWork",
-        "worker.stackQueue",
         "worker.stackChanges",
         "worker.stackOpen",
         "worker.stackClose",
@@ -23502,7 +23500,6 @@ fn the_helper_page_speaks_from_its_catalogs_and_paints_from_its_tokens() {
             vec![
                 "worker.stackTodos",
                 "worker.stackWork",
-                "worker.stackQueue",
                 "worker.stackOpen",
                 "worker.stackClose",
             ],
@@ -23634,7 +23631,7 @@ fn the_helper_page_speaks_from_its_catalogs_and_paints_from_its_tokens() {
         (
             "function paintActivityPill(group, run, spoken) {",
             vec![
-                "worker.focusCalls",
+                "worker.workSummary",
                 "worker.focusThinking",
                 "worker.stepRun",
                 "worker.tallyFailed",
@@ -23708,14 +23705,12 @@ fn the_helper_page_speaks_from_its_catalogs_and_paints_from_its_tokens() {
         "pill-size",
         "pill-pad-x",
         // 턴 끝을 기다리는 글들의 줄, 그리고 컨텍스트 고리.
-        "queue-gap",
         "queue-max-h",
         "meter-size",
         "meter-stroke",
         "dot",
         "dot-halo",
         "gutter",
-        "preview-mark",
         // The extension's page geometry (2.1.278), one value each.
         "dock-inset",
         "dock-max",
@@ -24165,7 +24160,12 @@ fn the_conversation_wears_the_extensions_own_measures() {
     // panel on purpose: the reading column is 760px, not the panel's 680px,
     // and the composer's corners are 12px, not 8px. The panel's number stays
     // pinned beside the approved one, so a panel that moves retires the entry.
-    let approved: [(&str, &str, &str); 6] = [
+    let approved: [(&str, &str, &str); 8] = [
+        // One meaning, one colour (2026-12-22, window artifact
+        // p-bd96c1f016579448): a step that went well and one that failed wear
+        // the window's own signals, not a second green and a second red.
+        ("chat-dot-done", "var(--green-900)", "#74c991"),
+        ("chat-dot-failed", "var(--signal-halt)", "#c74e39"),
         ("chat-dock-max", "760px", "680px"),
         ("chat-radius-composer", "12px", "8px"),
         // The prose reads at the person's 1.65 of 2026-11-08 (the T3 Code chat
@@ -35972,6 +35972,7 @@ mod handoff_code_road {
                     at_ms: Some(1),
                     tool: Some(tool.clone()),
                     images: Vec::new(),
+                    api_error: None,
                 },
                 zerocode_core::transcript::TranscriptTurn {
                     role: "tool_result".into(),
@@ -35979,6 +35980,7 @@ mod handoff_code_road {
                     at_ms: Some(2),
                     tool: Some(tool),
                     images: Vec::new(),
+                    api_error: None,
                 },
             ];
             let ask = zerocode_core::worker_transcript::TranscriptAsk::of(None, None, true);
@@ -44918,6 +44920,7 @@ mod bot_turns {
                 at_ms: None,
                 tool: None,
                 images: Vec::new(),
+                api_error: None,
             }
         }
 

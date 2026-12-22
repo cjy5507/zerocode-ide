@@ -99,6 +99,10 @@ import {
   testConversationCliNotes, testConversationCode, testConversationFailedFold, testConversationFirstAsk, testConversationLongOutput,
   testConversationTable, testConversationTurnGap,
 } from "./conversation-outputs.mjs";
+import { testConversationAsk } from "./conversation-ask.mjs";
+import { testConversationRefused } from "./conversation-refused.mjs";
+import { testConversationClipWidth, testConversationCorner } from "./conversation-corner.mjs";
+import { testFocusLayout } from "./focus-layout.mjs";
 import { testConversationPin, testConversationResult, testConversationViewMenu } from "./conversation-result.mjs";
 import { testConversationBeside } from "./conversation-beside.mjs";
 import { testHelperDoors } from "./helper-doors.mjs";
@@ -1098,6 +1102,11 @@ suite("conversation-find", ({ browser, origin, ok }) => testConversationFind(bro
 suite("conversation-find-pane", ({ browser, origin, ok }) => testConversationFindPane(browser, origin, ok));
 suite("conversation-media", ({ browser, origin, ok }) => testConversationMedia(browser, origin, ok));
 suite("conversation-web", ({ browser, origin, ok }) => testConversationWeb(browser, origin, ok));
+suite("conversation-ask", ({ browser, origin, ok }) => testConversationAsk(browser, origin, ok));
+suite("conversation-refused", ({ browser, origin, ok }) => testConversationRefused(browser, origin, ok));
+suite("conversation-corner", ({ browser, origin, ok }) => testConversationCorner(browser, origin, ok));
+suite("conversation-clip-width", ({ browser, origin, ok }) => testConversationClipWidth(browser, origin, ok));
+suite("focus-layout", ({ browser, origin, ok }) => testFocusLayout(browser, origin, ok));
 suite("conversation-after", ({ browser, origin, ok }) => testConversationAfter(browser, origin, ok));
 // The T3 Code chat view (2026-11-08): bubble, settled-turn folds, prose, composer, head, panel, quote, 「결과만」.
 suite("conversation-t3", ({ browser, origin, ok }) => testConversationT3(browser, origin, ok));
@@ -58521,7 +58530,7 @@ suite("composer-chips", async ({ browser, origin, ok }) => {
       // A conversation's own box says one sentence, working or resting (t-22100).
       seen.wantPlaceholder = t("composer.placeholder", "메시지를 입력하세요");
       seen.noDoorOnOwnPane = composer?.querySelector(".worker-composer-door") === null;
-      // The tool row, left to right: + · agent chip · effort chip · mode chip … / · send.
+      // The tool row, left to right: + · mode chip · helpers … agent chip · effort chip · context · / · send.
       const tools = composer?.querySelector(".worker-composer-tools");
       seen.rowOrder = [...(tools?.children ?? [])].map((node) => node.className.split(" ").pop());
       // The agents pill stands in the row but says nothing while no helper
@@ -59095,11 +59104,11 @@ suite("composer-chips", async ({ browser, origin, ok }) => {
       JSON.stringify({ stood: seen.devinFirstStood, hidden: seen.devinFirstWhileHidden, shown: seen.devinFirstShownReads }),
     );
     ok(
-      "the composer wears the extension's row — `+`, the agent chip (mark · name · model), the pane's effort beside it (t-81532), the mode chip, then `/` and send — a pane's own conversation speaks to the pane without a door, and a helper's page has no composer at all: its footer speaks to the parent instead",
+      "the composer wears its row — `+`, the mode chip, the helpers' pill, the agent chip (mark · name · the model's name before its menu was ever opened), the pane's effort beside it (t-81532), the context, then `/` and send — a pane's own conversation speaks to the pane without a door, and a helper's page has no composer at all: its footer speaks to the parent instead",
       seen.placeholder === seen.wantPlaceholder && seen.noDoorOnOwnPane &&
-        JSON.stringify(seen.rowOrder) === JSON.stringify(["composer-attach-plus", "worker-composer-agent", "worker-composer-effort", "worker-composer-mode", "worker-composer-context", "worker-composer-next", "worker-composer-agents", "worker-composer-right"]) &&
+        JSON.stringify(seen.rowOrder) === JSON.stringify(["composer-attach-plus", "worker-composer-mode", "worker-composer-agents", "worker-composer-agent", "worker-composer-effort", "worker-composer-context", "worker-composer-right"]) &&
         seen.agentsPillQuiet &&
-        seen.chipMark === "✻" && seen.chipName === "Claude" && seen.chipModelRaw === " · claude-fable-5-1" &&
+        seen.chipMark === "✻" && seen.chipName === "Claude" && seen.chipModelRaw === " · Fable 5.1" &&
         seen.helperStandsWithoutComposer,
       JSON.stringify(seen),
     );
@@ -59662,7 +59671,7 @@ suite("focus-view", async ({ browser, origin, ok }) => {
       seen.pills = standing.length;
       seen.rowsFolded = stepRows();
       seen.firstWords = standing[0] ? wordsOf(standing[0]) : "";
-      seen.wantFirstWords = `${t("worker.focusCalls", "도구 {{n}}개", { n: 2 })} · ${failed(1)}`;
+      seen.wantFirstWords = `${t("worker.workSummary", "작업 {{n}}개", { n: 2 })} · ${failed(1)}`;
       seen.firstFailed = standing[0]?.classList.contains("is-failed") === true;
       seen.firstDot = standing[0] ? getComputedStyle(capOf(standing[0]), "::before").backgroundColor === probe("--chat-dot-failed") : false;
       seen.secondWords = standing[1] ? wordsOf(standing[1]) : "";
@@ -59693,7 +59702,7 @@ suite("focus-view", async ({ browser, origin, ok }) => {
       paintWorkerView(tab);
       seen.grewSameNode = pills()[1] === secondNode;
       seen.grewWords = wordsOf(secondNode);
-      seen.wantGrewWords = t("worker.focusCalls", "도구 {{n}}개", { n: 3 });
+      seen.wantGrewWords = t("worker.workSummary", "작업 {{n}}개", { n: 3 });
       const watch = new MutationObserver(() => {});
       watch.observe(list, { childList: true, subtree: true, characterData: true, attributes: true });
       paintWorkerView(tab);
@@ -59708,7 +59717,7 @@ suite("focus-view", async ({ browser, origin, ok }) => {
       ]);
       paintWorkerView(tab);
       seen.settledWords = wordsOf(secondNode);
-      seen.wantSettledWords = `${t("worker.focusCalls", "도구 {{n}}개", { n: 3 })} · ${failed(1)}`;
+      seen.wantSettledWords = `${t("worker.workSummary", "작업 {{n}}개", { n: 3 })} · ${failed(1)}`;
       seen.settledLive = secondNode.classList.contains("is-live");
       seen.openRowsSettled = [...secondNode.querySelectorAll(":scope > .helper-group-body > .is-tool")]
         .map((row) => (row.classList.contains("is-live") ? "live" : row.classList.contains("is-failed") ? "failed" : "done")).join(",");

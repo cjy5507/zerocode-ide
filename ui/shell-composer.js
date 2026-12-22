@@ -1414,6 +1414,8 @@ function composerAgentChip(run, spec) {
     if (chip.getAttribute("aria-expanded") === "true") closeComposerMenu(chip);
     else void openComposerMenu(chip, run, spec);
   });
+  // Asked ahead, so the chip says the model's name and not its id before the menu has been opened once.
+  if (!run.wire) void agentModelsFor(run.agent).then((rows) => paintComposerAgentChip(chip, run, rows));
   return chip;
 }
 

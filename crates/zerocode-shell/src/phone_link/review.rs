@@ -641,6 +641,7 @@ mod tests {
             at_ms: Some(42),
             tool: None,
             images: Vec::new(),
+            api_error: None,
         }
     }
 

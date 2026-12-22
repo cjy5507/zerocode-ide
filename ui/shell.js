@@ -114,6 +114,10 @@ const paneNow = paneLifecycle.map("paneNow");
  * question. The conversation view draws it as the extension's card; a
  * question the hook only signalled is on the program's screen alone. */
 const paneAsks = paneLifecycle.map("paneAsks");
+
+/* The panes whose turn had ended when a question came: a helper's, whose wait
+ * displaces the lead's word (`wait_stash`, zerocode-core). */
+const askedAtRest = paneLifecycle.set("askedAtRest");
 /* Why a worker's question is the person's after all (t-82296): a worker's own
  * question goes to its run's coordinator, and comes here only when the
  * coordinator gave it to the person (t-84343), nobody sat in that seat any
@@ -2706,6 +2710,11 @@ function bucketWord(bucket) {
  * a third live word cannot make the picture and restart record disagree. */
 function isMidTurn(state) {
   return state === "working" || state === "streaming";
+}
+
+/* The pane's program stands on a question to the person. */
+function isAskingState(state) {
+  return state === "needs-attention" || state === "awaiting-permission" || state === "waiting";
 }
 
 /* The word a review wears, from the one Rust sends (`gh::review_word`).
@@ -13986,7 +13995,7 @@ listen("hook:agent", (event) => {
   // SIGNALLED is on the program's own screen and nowhere else — a menu, a
   // prompt with no payload — and a conversation standing over it would hide
   // the very thing it asks, so the screen comes back.
-  const asking = state === "needs-attention" || state === "awaiting-permission" || state === "waiting";
+  const asking = isAskingState(state);
   const shaped = asking && Boolean(event.payload.approval || event.payload.ask_prompt);
   const askBefore = paneAsks.get(term)?.sig ?? null;
   if (shaped) {
@@ -14096,6 +14105,8 @@ listen("hook:agent", (event) => {
     return;
   }
   const wasMidTurn = isMidTurn(hookStates.get(term));
+  if (!asking) askedAtRest.delete(term);
+  else if (["done", "idle"].includes(hookStates.get(term))) askedAtRest.add(term);
   hookStates.set(term, state);
   // Whether the agent stands in its pane is read off this very word (`paneWearsAgent`): the switch and the head
   // that were painted above wore the old one (t-84799 B6b).
@@ -14598,6 +14609,7 @@ function holdHelperTurns(held, turns) {
       seq: held.seq, at: stamp ?? now, fromClock, ...(Number.isFinite(turn.line) && { line: turn.line }),
       ...(Number.isSafeInteger(turn.message_index) && { messageIndex: turn.message_index }),
       ...(typeof turn.session_id === "string" && { sourceSession: turn.session_id }),
+      ...(typeof turn.api_error === "string" && { apiError: turn.api_error }),
       ...(turn.images?.length > 0 && { images: turn.images }) });
     held.seq += 1;
   }
@@ -15934,6 +15946,7 @@ function paintShownPaneHeads() {
  * stage's per-slot pass, so a page is shown exactly when its screen would have
  * been and the pane's tab is on stage. The surface that arrives wears the fade. */
 function placePaneChat(term, slot, shown) {
+  writeClass(slot, "is-chat", shown);
   const held = paneChats.get(term);
   if (!held) return;
   if (shown) {
@@ -16306,6 +16319,30 @@ function standingAskOf(run) {
   if (!ask) return null;
   const draft = paneChats.get(run.term)?.askDraft;
   return { card: paneAskShape(run.term, ask), draft: draft?.sig === ask.sig ? draft : null };
+}
+
+/* Whether the run's newest turn is still open: at work, or stopped on a question
+ * it asked. A question ends no turn — folded as an ended one, the page put away
+ * what the agent had just said, where the person needs it to answer (2026-12-22).
+ * A pane is read by its state, not by its card: the card goes when the answer
+ * does, and the state moves only with the program's next word. */
+function turnOpen(run) {
+  if (run.status === "running") return true;
+  if (run.wire) return standingAskOf(run) !== null;
+  return run.helper?.id === PANE_LOG_ID && isAskingState(hookStates.get(run.term)) && !askedAtRest.has(run.term);
+}
+
+/* Whether a call still out is the one the standing permission asks about: the
+ * tool it names, on the words it shows. A call beside it is still running. */
+function stepIsAsked(turn, run) {
+  const approval = standingAskOf(run)?.card.approval;
+  if (!approval || (turn.tool?.name ?? "") !== approval.tool) return false;
+  return !approval.summary || (turn.tool.input ?? "").trim() === approval.summary.trim();
+}
+
+/* What a call still out says of itself. */
+function stepOutWords(turn, run) {
+  return stepIsAsked(turn, run) ? t("worker.stepAsked", "승인 대기") : t("worker.stepLive", "진행 중");
 }
 
 /* Words typed in the composer while a question stands as its card
@@ -16966,6 +17003,7 @@ function helperTurnRowNode(run, turn, spoken, cold = false) {
       // not the window's key sink (`rearmKeySink`).
       row.tabIndex = -1;
       row.dataset.keyboardOwner = "true";
+      if (turn.apiError) row.appendChild(refusedAnswerNode(turn.apiError));
     }
     // An answer born far from view waits for its prose (B1).
     if (cold && turn.role === "assistant") shelveBorn(row);
@@ -16981,6 +17019,23 @@ function helperTurnRowNode(run, turn, spoken, cold = false) {
   // 「그림·페이지로 설명」이 이 답의 대화를 찾는 길(t-32787): 단추는 처음 닿을 때 짓는다.
   row.__run = run;
   return row;
+}
+
+/* The line over a CLI's own error where the answer goes (2026-12-22): that no
+ * answer came, why, and what to do next. The CLI's words stand under it — read
+ * as an answer, a usage limit looked like something the agent had said. */
+function refusedAnswerNode(kind) {
+  const [why, next] = kind === "rate_limit"
+    ? [t("worker.refused.limit", "답변 실패 · 사용량 한도"), t("worker.refused.limitNext", "한도가 풀린 뒤 이어서 보내거나 다른 계정이나 모델로 바꾸세요.")]
+    : kind === "authentication_failed"
+      ? [t("worker.refused.login", "답변 실패 · 로그인 만료"), t("worker.refused.loginNext", "터미널에서 다시 로그인한 뒤 이어서 보내세요.")]
+      : [t("worker.refused.other", "답변 실패 · 모델 응답 오류"), t("worker.refused.otherNext", "아래 내용을 확인하고 다시 보내세요.")];
+  const line = document.createElement("p");
+  line.className = "helper-refused";
+  const state = document.createElement("b");
+  state.textContent = why;
+  line.append(iconNode("alert"), state, " ", next);
+  return line;
 }
 
 /* 사람의 말 아래 한 줄(2026-11-08, T3 Code 대비): 포인터나 초점이 그 말에 닿으면
@@ -17160,11 +17215,12 @@ function dressToolTurn(row, turn, run, spoken) {
   writeAttribute(row, "aria-label", t("worker.toolRow", "{{name}} 도구", { name: words.name || stepLook(row.__kind).word() }));
   const output = turn.role === "tool_result" ? turn.text : turn.output;
   const failed = turn.role === "tool_result" ? turn.tool?.is_error === true : turn.outputError === true;
-  const live = output === undefined && run.status === "running" && turn.seq > spoken;
+  const live = output === undefined && turnOpen(run) && turn.seq > spoken;
   writeClass(row, "is-live", live);
+  writeClass(row, "is-asked", live && stepIsAsked(turn, run));
   writeClass(row, "is-done", output !== undefined && !failed);
   writeClass(row, "is-failed", failed);
-  dressStepLine(row, turn, words, { todo, output, failed, live });
+  dressStepLine(row, turn, words, { todo, output, failed, out: live ? stepOutWords(turn, run) : "" });
   // A body the person opened follows the row from then on: a result that
   // joined after it opened comes into it.
   if (row.__opened) dressStepBody(row, turn, run);
@@ -17950,7 +18006,7 @@ function activityState(turn, run, spoken) {
   if (turn.role === "thinking") return "thought";
   const failed = turn.role === "tool_result" ? turn.tool?.is_error === true : turn.outputError === true;
   if (failed) return "failed";
-  return turn.role === "tool" && turn.output === undefined && run.status === "running" && turn.seq > spoken ? "live" : "done";
+  return turn.role === "tool" && turn.output === undefined && turnOpen(run) && turn.seq > spoken ? "live" : "done";
 }
 
 /* 알약 하나: 머리(누르는 단추)와, 펼쳤을 때만 서는 몸. 머리는 상태의 점(CSS),
@@ -18017,12 +18073,12 @@ function paintActivityPill(group, run, spoken) {
       ? t("worker.focusThinking", "생각")
       : kinds.size === 1
         ? t("worker.stepRun", "{{kind}} {{n}}개", { kind: stepLook([...kinds.keys()][0]).word(), n: calls })
-        : t("worker.focusCalls", "도구 {{n}}개", { n: calls });
+        : t("worker.workSummary", "작업 {{n}}개", { n: calls });
   const took = !span && first && !live ? stepTook(first, last) : "";
   const lost = failed > 0 ? t("worker.tallyFailed", "실패 {{n}}", { n: failed }) : "";
   const cap = group.firstElementChild;
   writeClass(group, "is-turn-fold", span !== null);
-  if (span && kinds.size) {
+  if (span ? kinds.size : kinds.size > 1) {
     const detail = [...kinds].map(([kind, n]) => t("worker.stepRun", "{{kind}} {{n}}개", { kind: stepLook(kind).word(), n }));
     writeAttribute(cap, "data-tip", detail.join(" · "));
   } else if (cap.dataset.tip) cap.removeAttribute("data-tip");
@@ -18111,10 +18167,11 @@ function paintPillTail(group, run, spoken) {
     writeHidden(row, !step);
     if (!step) continue;
     for (const state of ["live", "done", "failed"]) writeClass(row, `is-${state}`, step.state === state);
+    writeClass(row, "is-asked", step.state === "live" && stepIsAsked(step.turn, run));
     const [mark, what, when] = row.children;
     writeTextContent(mark, PILL_TAIL_MARKS[step.state]);
     writeTextContent(what, pillStepWords(step.turn, run));
-    writeTextContent(when, step.state === "live" ? t("worker.stepLive", "진행 중") : stepTook(step.turn, step.turn));
+    writeTextContent(when, step.state === "live" ? stepOutWords(step.turn, run) : stepTook(step.turn, step.turn));
   }
 }
 
@@ -18123,14 +18180,13 @@ function paintPillTail(group, run, spoken) {
 function standPillTail(list, run, spoken) {
   let last = list.lastElementChild;
   while (last && last.dataset.turn === undefined) last = last.previousElementSibling;
-  const owner = run.status === "running" && last?.classList.contains("helper-group") ? last : null;
+  const owner = turnOpen(run) && last?.classList.contains("helper-group") ? last : null;
   if (list.__tailed && list.__tailed !== owner) {
     list.__tailed.querySelector(":scope > .helper-group-tail")?.remove();
     list.__tailed.classList.remove("is-working");
   }
   list.__tailed = owner;
   if (owner) {
-    // The turn at work stands as one card: its line and the steps under it (2026-11-10).
     writeClass(owner, "is-working", true);
     paintPillTail(owner, run, spoken);
   }
@@ -18192,8 +18248,8 @@ function turnFoldWords(span, calls) {
  * 새로 접히거나 말이 바뀔 알약은 `pills`에 들어 이번 그림에서 다시 칠해진다. */
 function foldSettledTurns(list, run, pills) {
   if (!foldedView()) return;
-  // The turn after the person's last words is still at work while the run is.
-  const working = run.status === "running"
+  // The turn after the person's last words is still open while the run works or asks.
+  const working = turnOpen(run)
     ? run.helper.turns.findLast((turn) => turn.role === "user")?.seq ?? -Infinity
     : Infinity;
   let person = null;
@@ -18576,7 +18632,7 @@ function syncHelperTurns(list, run) {
     if (turn.role === "user") { if (answer) answers.add(answer); answer = null; }
     if (turn.role === "assistant") answer = turn;
   }
-  if (answer && run.status !== "running") answers.add(answer);
+  if (answer && !turnOpen(run)) answers.add(answer);
   for (const row of list.querySelectorAll(":scope > .helper-turn.is-assistant")) {
     writeClass(row, "is-turn-answer", answers.has(row.__turn));
   }
@@ -19137,21 +19193,15 @@ function workerComposerNode(run, owner = null) {
   });
   // 턴이 끝나기를 기다리는 글들 — 첨부 칩 줄 위, 상자 바로 위 두 층.
   form.prepend(composerQueueNode());
-  // The extension's row: after `+`, the agent chip (mark · name · model, opening
-  // the model menu) and the permission-mode chip; on the right the `/` and the
-  // send.
+  // The row: `+`, the permission mode and the helpers at work; on the right the
+  // agent and its model, the effort, the context, the `/` and the send.
   const spec = installedAgents().find((row) => row.id === run.agent) ?? null;
   const cwd = owner?.worktree ?? helperBase(run);
-  if (spec) tools.append(...composerAgentChips(run, spec));
-  // Beside the context chip: a message waiting in the queue goes with the next turn (t-95969 G3).
-  const next = document.createElement("span");
-  next.className = "worker-composer-next";
-  next.setAttribute("role", "status");
-  next.hidden = true;
-  tools.appendChild(next);
   // The helpers running inside this pane (the extension's footer pill) —
   // hidden while there are none, which is most of the time.
-  tools.appendChild(composerAgentsChip(run));
+  const helpers = composerAgentsChip(run);
+  tools.appendChild(helpers);
+  if (spec) standComposerChips(helpers, run, spec);
   const right = document.createElement("div");
   right.className = "worker-composer-right";
   const palette = composerSlash(form, box, run, spec ?? { id: run.agent, name: agentName(run.agent) }, cwd);
@@ -19401,19 +19451,10 @@ function paintWorkerComposerState(form, run, delivered = null) {
   if (agentsChip) paintComposerAgentsChip(agentsChip, run);
   const contextChip = form.querySelector(".worker-composer-context");
   if (contextChip && spec) paintComposerContextChip(contextChip, run, spec);
-  const next = form.querySelector(".worker-composer-next");
-  if (next) {
-    const waits = (run.queue?.length ?? 0) > 0;
-    writeHidden(next, !waits);
-    writeTextContent(next, waits ? t("composer.nextTurn", "다음 턴에 전송") : "");
-  }
   // The send and the focus ring wear the permission mode's reach — the
   // extension colours both by it (`[data-permission-mode]`).
   wearReach(form, composerReachOf(run));
   form.querySelector(".worker-delivery").hidden = !run.sendUncertain;
-  // The state over the composer counts what waits (t-22100).
-  const stack = form.parentElement?.querySelector(":scope > .chat-stack");
-  if (stack) paintChatStack(stack, run);
 }
 
 function syncWorkerComposers(run, delivered = null) {
@@ -19422,16 +19463,16 @@ function syncWorkerComposers(run, delivered = null) {
   }
 }
 
-/* The chips a composer wears for its agent's catalog row, in the row's order:
- * the agent chip (mark · name · model), the effort, the permission mode, the
- * context. */
-function composerAgentChips(run, spec) {
+/* The chips a composer wears for its agent's catalog row, around the pill of
+ * its helpers: the permission mode before it, then the agent chip (mark · name
+ * · model), the effort and the context. */
+function standComposerChips(helpers, run, spec) {
+  helpers.before(composerModeChip(run, spec));
   const chips = [composerAgentChip(run, spec)];
   // The effort the pane runs at, beside the model it runs (t-81532) — a
   // pane's own, so a wire's composer, which has no pane, wears none.
   if (!run.wire && run.term !== undefined && run.term !== null) chips.push(composerEffortChip(run));
-  chips.push(composerModeChip(run, spec), composerContextChip(run, spec));
-  return chips;
+  helpers.after(...chips, composerContextChip(run, spec));
 }
 
 /* A composer built before the agent catalog answered has no row to build its
@@ -19445,7 +19486,7 @@ function wearCatalogChips() {
     if (!run || form.querySelector(".worker-composer-agent")) continue;
     const spec = installedAgents().find((row) => row.id === run.agent) ?? null;
     if (!spec) continue;
-    form.querySelector(".worker-composer-next").before(...composerAgentChips(run, spec));
+    standComposerChips(form.querySelector(".worker-composer-agents"), run, spec);
     paintWorkerComposerState(form, run);
   }
 }
@@ -19532,8 +19573,12 @@ function chatSessionSummary(run) {
   if (pane?.handing || pane?.pendingWire) return t("worker.diag.connecting", "실시간 연결 대기 · 연결 상태를 확인하세요.");
   if (run.helper.found === false) return t("worker.noPaneTranscript", "아직 대화 기록이 없습니다. 에이전트가 기록을 남기면 여기에 표시됩니다.");
   if (standingAskOf(run)) return t("worker.diag.request", "응답 대기 · 요청 내용과 허용 범위를 확인하세요.");
+  // Work under way outranks a failure already behind it: the next step is the running command's.
+  if (turnOpen(run)) return t("worker.diag.running", "작업 중 · 진행 중인 명령과 대기열을 확인하세요.");
+  if (run.helper.turns.findLast((turn) => turn.role === "user" || turn.role === "assistant")?.apiError) {
+    return t("worker.diag.refused", "답변 실패 · 마지막 답의 안내를 보고 이어서 보내세요.");
+  }
   if (run.status === "failed" || helperTally(run).failed > 0) return t("worker.diag.failed", "실패 기록 있음 · 작업 내역에서 실패한 단계와 결과를 확인하세요.");
-  if (run.status === "running") return t("worker.diag.running", "작업 중 · 진행 중인 명령과 대기열을 확인하세요.");
   return run.wire ? t("worker.diag.live", "실시간 대화 · 최근 답변과 변경 내용을 확인하세요.")
     : t("worker.diag.ready", "기록 보기 · 최근 답변과 변경 내용을 확인하세요.");
 }
@@ -20680,6 +20725,8 @@ function watchChatDock(host, dock) {
     if (form && room > 0 && (form.__fitLate || width !== room)) {
       width = room;
       requestAnimationFrame(form.__workerFit);
+      const cut = list ? [...list.querySelectorAll(":scope > .is-user > .is-clipped:not(.is-open)")] : [];
+      if (cut.length) requestAnimationFrame(() => clipPersonRows(cut.map((said) => said.parentElement)));
     }
     if (list?.__rail?.__short) askTurnRail(list);
   });

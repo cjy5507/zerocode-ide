@@ -12408,6 +12408,7 @@ function paintRouteWidth() {
   tabstrip.hidden = wide;
   el("run-command").hidden = wide;
   el("toggle-aside").hidden = wide;
+  el("toggle-focus").hidden = wide;
 }
 
 /* 지금 화면에 선 판, 그리고 사람이 고른 소스.

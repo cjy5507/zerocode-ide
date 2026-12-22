@@ -748,7 +748,6 @@ async function redesignStack(browser, origin, ok) {
         wantItems: ["목록 화면 찾기", "폭 상수 찾기", "보고"].join(" · "),
         // A count of nothing is not said (t-81525 C2).
         work: Boolean(stack()?.querySelector(".chat-stack-work")),
-        queue: Boolean(stack()?.querySelector(".chat-stack-queue")),
         // The state is the composer's first line, one box with it (t-81525 C1).
         joined: (() => {
           const composer = document.querySelector(".pane-chat .chat-dock > .worker-composer");
@@ -781,13 +780,14 @@ async function redesignStack(browser, origin, ok) {
       setActiveTab(here);
       await settle();
       seen.keptOpen = stack()?.querySelector(".chat-stack-toggle")?.getAttribute("aria-expanded") === "true";
-      // The queue: a message typed while the agent works waits, and the stack counts it.
+      // The queue: a message typed while the agent works waits, and the queue under the stack says it alone.
       hookStates.set(term, "working");
       queueComposerMessage(activeHelperPage().worker, "다음 것도");
       syncWorkerComposers(activeHelperPage().worker);
       await settle();
-      seen.queued = words(stack()?.querySelector(".chat-stack-queue"));
-      seen.wantQueued = t("worker.stackQueue", "대기 메시지 {{n}}", { n: 1 });
+      seen.queued = words(document.querySelector(".pane-chat .composer-queue-count"));
+      seen.wantQueued = t("composer.queue.count", "대기 {{n}}", { n: 1 });
+      seen.stackQuiet = !words(stack()).includes(seen.wantQueued);
       // Resting, the composer says its one sentence; working, with 끼워 넣기 and 바로 보내기
       // to choose from, it says when to send is the person's (t-95969 G3).
       const box = document.querySelector(".pane-chat .worker-composer-box");
@@ -803,12 +803,12 @@ async function redesignStack(browser, origin, ok) {
     ok(
       "R9: over the composer the conversation's state — 「할 일 2/3」 and the items, no count of nothing (C2), joined to the composer with no gap (C1) — and the checkout's branch in the head, not the band (2026-11-08)",
       seen.shown && seen.todo === seen.wantTodo && seen.items === seen.wantItems && seen.work === false &&
-        seen.queue === false && seen.joined === 0 && seen.git === "" && seen.headBranch === seen.branch,
+        seen.joined === 0 && seen.git === "" && seen.headBranch === seen.branch,
       JSON.stringify(seen),
     );
     ok(
-      "R9: the stack opens to the items by its own button (the keyboard reaches it and its ring shows), keeps that choice for this conversation across tabs, and counts a waiting message",
-      seen.toggleFocus && seen.toggleRing && seen.openItems === 3 && seen.expanded === "true" && seen.focusKept && seen.keptOpen && seen.queued === seen.wantQueued,
+      "R9: the stack opens to the items by its own button (the keyboard reaches it and its ring shows), keeps that choice for this conversation across tabs, and leaves a waiting message to the queue",
+      seen.toggleFocus && seen.toggleRing && seen.openItems === 3 && seen.expanded === "true" && seen.focusKept && seen.keptOpen && seen.queued === seen.wantQueued && seen.stackQuiet,
       JSON.stringify(seen),
     );
     ok(

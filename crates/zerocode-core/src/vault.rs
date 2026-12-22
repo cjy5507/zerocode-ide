@@ -840,6 +840,11 @@ pub struct VaultSession {
     /// its absence ([`Self::hidden_as`]).
     #[serde(default)]
     pub cut_short: bool,
+    /// Whether it opened with this window's briefing to a worker it summoned
+    /// ([`crate::orchestration::BRIEFING_HANDS_OVER`]): work an agent handed
+    /// on, not a conversation the person started.
+    #[serde(default)]
+    pub summoned: bool,
 }
 
 impl VaultSession {
@@ -1231,6 +1236,10 @@ pub struct VaultQuery {
     /// ones a measurement ran.
     #[serde(default)]
     pub hide_empty: bool,
+    /// Leave out the conversations of summoned workers
+    /// ([`VaultSession::summoned`]) — for a list of what the person said.
+    #[serde(default)]
+    pub hide_summoned: bool,
     /// Only sessions under one of these directories. Empty means everywhere.
     #[serde(default)]
     pub scope_paths: Vec<String>,
@@ -1410,6 +1419,7 @@ pub fn view_of(
                 .any(|scope| inside_or_equal(scope, cwd))
         })
         .filter(|session| matches(session, &parsed))
+        .filter(|session| !(query.hide_summoned && session.summoned))
         // Last, so the numbers hidden are of what the query otherwise shows.
         .filter(|session| {
             let Some(why) = session.hidden_as(temporary).filter(|_| query.hide_empty) else {
@@ -2515,6 +2525,7 @@ pub fn card(
         origin: None,
         window_made,
         cut_short: parsed.cut_short,
+        summoned: parsed.summoned,
     };
     if built.depth > 0 {
         child_preview(&mut built);
@@ -2556,6 +2567,8 @@ pub struct Parsed {
     /// person typed ([`Self::wants`]).
     pub(crate) asked: usize,
     pub(crate) window_typed: usize,
+    /// The first of them handed a task to a worker ([`VaultSession::summoned`]).
+    pub(crate) summoned: bool,
     /// The reader stopped before the end of what it read from
     /// ([`VaultSession::cut_short`]). A database row is never this: its
     /// store counted the turns itself.
@@ -2633,6 +2646,9 @@ impl Parsed {
             let Some(asked) = shown_words(&task) else {
                 return;
             };
+            if self.asked == 0 {
+                self.summoned = words.contains(crate::orchestration::BRIEFING_HANDS_OVER);
+            }
             self.asked += 1;
             self.window_typed += usize::from(crate::orchestration::is_window_typed(&asked));
             // Named from the turn as it was said, not as it is shown: a
@@ -2910,6 +2926,7 @@ mod tests {
             origin: None,
             window_made: false,
             cut_short: false,
+            summoned: false,
         }
     }
 
@@ -4856,6 +4873,44 @@ mod tests {
         let parsed = claude_session(&claude_user(worker_prompt(task).into())).expect("parsed");
         let card = built("claude", parsed);
         assert_eq!(says(&card), (task, vec![("user", task)]));
+    }
+
+    /// A list of what the person said leaves a summoned worker's conversation
+    /// out, and keeps one in which a briefing came up later.
+    #[test]
+    fn a_list_without_the_summoned_leaves_a_workers_conversation_out() {
+        let card = |id: &str, turns: &[String]| {
+            let text: Vec<String> = turns
+                .iter()
+                .map(|said| claude_user(said.as_str().into()))
+                .collect();
+            let mut card = built("claude", claude_session(&text.join("\n")).expect("parsed"));
+            card.id = id.into();
+            card
+        };
+        let sessions = [
+            card(
+                "worker",
+                &[worker_prompt("줄 높이를 고친다."), "더 볼 것".into()],
+            ),
+            card(
+                "person",
+                &["이 지시문을 봐줘".into(), worker_prompt("줄 높이")],
+            ),
+        ];
+        let shown = |hide_summoned: bool| -> Vec<String> {
+            let query = VaultQuery {
+                hide_summoned,
+                ..Default::default()
+            };
+            view_of(&sessions, &query, Vec::new(), false, &[], &[])
+                .groups
+                .iter()
+                .flat_map(|group| group.sessions.iter().map(|one| one.id.clone()))
+                .collect()
+        };
+        assert_eq!(shown(true), ["person"]);
+        assert_eq!(shown(false).len(), 2);
     }
 
     /// Records a CLI wrote in the user's role are no line and no name: a

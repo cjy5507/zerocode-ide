@@ -79,6 +79,8 @@ function measure() {
     // 1.1.191: a plain terminal in front wears the 「대화 | 터미널」 switch at home in the title bar's right
     // controls, so their width is judged against a front of the same kind.
     toggleHome: !el("view-toggle").hidden && el("view-toggle-home").contains(el("view-toggle")),
+    // 「집중 보기」 is offered from 1280px: the same judgment, a front with it and one without.
+    focusHome: el("toggle-focus").checkVisibility(),
     rightInside: right.left >= 0 && right.right <= innerWidth,
     pageWidth: document.documentElement.scrollWidth,
     viewport: innerWidth,
@@ -185,7 +187,8 @@ export async function testTabstripOverflow(browser, origin, ok) {
           await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
           const m = await page.evaluate(measure);
           base ??= m;
-          rightBase[m.toggleHome] ??= m;
+          const home = `${m.toggleHome} ${m.focusHome}`;
+          rightBase[home] ??= m;
           const tag = `${theme}, ${count} tabs, ${width}px`;
           ok(`the titlebar and the primary pane's tab strip stay in separate rows (${tag})`,
             m.barHeight === m.titlebarHeight && m.dragWidth >= 24 &&
@@ -193,7 +196,7 @@ export async function testTabstripOverflow(browser, origin, ok) {
               m.firstInPane && m.belowTitlebar && m.stripHeight === m.tabstripHeight,
             JSON.stringify(m));
           ok(`the controls on the right keep their width on screen (${tag})`,
-            m.rightInside && m.rightWidth === rightBase[m.toggleHome].rightWidth, JSON.stringify(m));
+            m.rightInside && m.rightWidth === rightBase[home].rightWidth, JSON.stringify(m));
           ok(`the tab in front is never behind the fade (${tag})`,
             m.shown.last && m.shown.first && m.shown.middle, JSON.stringify(m.shown));
           if (m.menuFold) {

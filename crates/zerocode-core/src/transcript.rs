@@ -1349,6 +1349,26 @@ pub struct TranscriptTurn {
     /// asks for each one when it comes into view.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<TranscriptImage>,
+    /// The words are the CLI's own error where the answer goes, not an
+    /// answer: its kind as the CLI names it (`rate_limit`,
+    /// `authentication_failed`, `server_error`…), `unknown` where it names none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_error: Option<String>,
+}
+
+/// Which error a Claude line is, where it is the CLI's own error in the place
+/// of an answer — a usage limit, an expired login, a refused request. The
+/// transcript marks it `isApiErrorMessage`, the stream `is_api_error_message`.
+fn api_error_in(row: &serde_json::Value) -> Option<String> {
+    ["isApiErrorMessage", "is_api_error_message"]
+        .iter()
+        .any(|key| row.get(key).and_then(serde_json::Value::as_bool) == Some(true))
+        .then(|| {
+            row.get("error")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("unknown")
+                .to_string()
+        })
 }
 
 /// An image a turn carries, as a reference: its kind and where its base64
@@ -2309,6 +2329,7 @@ pub(crate) fn tool_call_turn(
         at_ms,
         tool: Some(transcript_tool(part, false, detail)),
         images: Vec::new(),
+        api_error: None,
     })
 }
 
@@ -2336,6 +2357,7 @@ pub(crate) fn tool_result_turn(
         at_ms,
         tool: Some(transcript_tool(part, true, detail)),
         images: images_in(output),
+        api_error: None,
     }
 }
 
@@ -2477,6 +2499,7 @@ fn step_turns(step: &serde_json::Value, detail: Detail) -> Vec<TranscriptTurn> {
         at_ms,
         tool: None,
         images: Vec::new(),
+        api_error: None,
     };
     let mut turns = Vec::new();
     match step_source(step) {
@@ -2991,6 +3014,7 @@ pub fn pty_block_turns_with(
                 facts: None,
             }),
             images: Vec::new(),
+            api_error: None,
         });
     }
     if has_output || exit_code.is_some() {
@@ -3016,6 +3040,7 @@ pub fn pty_block_turns_with(
                 facts: None,
             }),
             images: Vec::new(),
+            api_error: None,
         });
     }
     turns
@@ -3039,6 +3064,7 @@ fn turns_of(chunk: &str, detail: Detail, meta: Meta) -> Vec<TranscriptTurn> {
                             at_ms,
                             tool: None,
                             images: Vec::new(),
+                            api_error: None,
                         });
                     }
                 }
@@ -3059,6 +3085,7 @@ fn turns_of(chunk: &str, detail: Detail, meta: Meta) -> Vec<TranscriptTurn> {
                             at_ms,
                             tool: None,
                             images: Vec::new(),
+                            api_error: None,
                         });
                     }
                     if let Some(text) = message_text(row.get("content")) {
@@ -3068,6 +3095,7 @@ fn turns_of(chunk: &str, detail: Detail, meta: Meta) -> Vec<TranscriptTurn> {
                             at_ms,
                             tool: None,
                             images: Vec::new(),
+                            api_error: None,
                         });
                     }
                     if let Some(calls) = row.get("tool_calls").and_then(serde_json::Value::as_array)
@@ -3104,6 +3132,7 @@ fn turns_of(chunk: &str, detail: Detail, meta: Meta) -> Vec<TranscriptTurn> {
                             at_ms,
                             tool: Some(transcript_tool(payload, false, detail)),
                             images: Vec::new(),
+                            api_error: None,
                         });
                     }
                     continue;
@@ -3122,6 +3151,7 @@ fn turns_of(chunk: &str, detail: Detail, meta: Meta) -> Vec<TranscriptTurn> {
                             at_ms,
                             tool: None,
                             images: Vec::new(),
+                            api_error: None,
                         });
                     }
                     continue;
@@ -3213,6 +3243,7 @@ fn turns_of(chunk: &str, detail: Detail, meta: Meta) -> Vec<TranscriptTurn> {
                     at_ms,
                     tool: None,
                     images: Vec::new(),
+                    api_error: None,
                 }),
                 // A steer zo stored is the person's words behind a line for
                 // the model: the words stay, the line goes.
@@ -3264,6 +3295,7 @@ fn turns_of(chunk: &str, detail: Detail, meta: Meta) -> Vec<TranscriptTurn> {
                     at_ms,
                     tool: None,
                     images,
+                    api_error: api_error_in(&row),
                 });
             }
         }
@@ -3282,6 +3314,7 @@ fn turns_of(chunk: &str, detail: Detail, meta: Meta) -> Vec<TranscriptTurn> {
                     at_ms,
                     tool: Some(transcript_tool(part, false, detail)),
                     images: Vec::new(),
+                    api_error: None,
                 });
             }
         }
@@ -3305,6 +3338,32 @@ mod tests {
     /// counted from where the bytes began — and the line around it is still
     /// the JSON it was. A short run, a quote escaped inside a string and a
     /// line with nothing to set aside are left as they are.
+    #[test]
+    fn an_error_where_the_answer_goes_says_which_error_it_is() {
+        let line = |marks: &str| {
+            format!(
+                r#"{{"type":"assistant","message":{{"role":"assistant","content":[{{"type":"text","text":"You've hit your session limit"}}]}}{marks}}}"#
+            )
+        };
+        let kind = |marks: &str| turns_in(&line(marks))[0].api_error.clone();
+        assert_eq!(
+            kind(r#","error":"rate_limit","isApiErrorMessage":true"#).as_deref(),
+            Some("rate_limit")
+        );
+        // The stream spells the mark its own way.
+        assert_eq!(
+            kind(r#","error":"authentication_failed","is_api_error_message":true"#).as_deref(),
+            Some("authentication_failed")
+        );
+        assert_eq!(
+            kind(r#","isApiErrorMessage":true"#).as_deref(),
+            Some("unknown")
+        );
+        // The same words said by the model are an answer.
+        assert_eq!(kind(""), None);
+        assert_eq!(kind(r#","error":"rate_limit""#), None);
+    }
+
     #[test]
     fn a_lines_payloads_step_aside_and_leave_their_place_in_the_file() {
         let payload = "iVBORw0KGgo".repeat(40);
@@ -4671,6 +4730,7 @@ mod tests {
                     at_ms: None,
                     tool: None,
                     images: Vec::new(),
+                    api_error: None,
                 },
                 TranscriptTurn {
                     role: "assistant".into(),
@@ -4678,6 +4738,7 @@ mod tests {
                     at_ms: None,
                     tool: None,
                     images: Vec::new(),
+                    api_error: None,
                 },
                 TranscriptTurn {
                     role: "tool".into(),
@@ -4685,6 +4746,7 @@ mod tests {
                     at_ms: None,
                     tool: None,
                     images: Vec::new(),
+                    api_error: None,
                 },
                 TranscriptTurn {
                     role: "tool".into(),
@@ -4692,6 +4754,7 @@ mod tests {
                     at_ms: None,
                     tool: None,
                     images: Vec::new(),
+                    api_error: None,
                 },
             ],
             "the conversation came back with the wire in it, or short of a turn"
@@ -4820,6 +4883,7 @@ mod tests {
                     at_ms: None,
                     tool: None,
                     images: Vec::new(),
+                    api_error: None,
                 },
                 TranscriptTurn {
                     role: "assistant".into(),
@@ -4827,6 +4891,7 @@ mod tests {
                     at_ms: None,
                     tool: None,
                     images: Vec::new(),
+                    api_error: None,
                 },
                 TranscriptTurn {
                     role: "tool".into(),
@@ -4834,6 +4899,7 @@ mod tests {
                     at_ms: None,
                     tool: None,
                     images: Vec::new(),
+                    api_error: None,
                 },
             ],
             "zo's store came back with its wire in it, or short of a turn"

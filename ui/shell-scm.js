@@ -579,6 +579,9 @@ function pressPanelToggle(side) {
 
 el("toggle-sidebar").addEventListener("click", () => pressPanelToggle("sidebar"));
 el("toggle-aside").addEventListener("click", () => pressPanelToggle("aside"));
+el("toggle-focus").addEventListener("click", () => {
+  void loadFocusLayout().then(() => focusLayout.toggle(), (error) => showError(String(error)));
+});
 el("sidebar-rail-open").addEventListener("click", () => openRailSheet("sidebar"));
 
 /* A rail's tab opens its panel; the tab whose panel is up closes it. Its own listener above has run by the time this
@@ -1657,8 +1660,6 @@ async function refreshScm({ uncapped = false } = {}) {
     scmOperation = null;
     conflictCard = null;
     scmCapState = null;
-    // A count nobody holds any more is not said (t-22100).
-    paintChatStacks();
     paintTreeGit();
     // No repository, no commits — the COMMITS head must not stand over a
     // section that can only open to nothing.
@@ -1670,9 +1671,6 @@ async function refreshScm({ uncapped = false } = {}) {
     scmEmpty.hidden = false;
     return;
   }
-  // The conversation's state over its composer counts this checkout's changes
-  // (t-22100) — said the moment they landed, not on that page's next paint.
-  paintChatStacks();
   await refreshConflictCard();
   if (stale()) return;
   // 펼쳐 둔 서브모듈은 부모가 새로고침될 때마다 함께 신선해진다 — 접힌 것은

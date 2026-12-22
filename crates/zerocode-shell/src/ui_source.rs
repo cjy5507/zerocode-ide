@@ -178,6 +178,10 @@ pub(crate) const WINDOW_PARTS: &[(&str, &str)] = &[
     ("shell-inbox.js", include_str!("../../../ui/shell-inbox.js")),
     ("shell-flow.js", include_str!("../../../ui/shell-flow.js")),
     (
+        "shell-focus-layout.js",
+        include_str!("../../../ui/shell-focus-layout.js"),
+    ),
+    (
         "shell-remote.js",
         include_str!("../../../ui/shell-remote.js"),
     ),

@@ -1075,6 +1075,7 @@ mod tests {
                 at_ms: Some(1_000 + at),
                 tool: None,
                 images: Vec::new(),
+                api_error: None,
             });
             records.push(TranscriptTurn {
                 role: "assistant".into(),
@@ -1082,6 +1083,7 @@ mod tests {
                 at_ms: Some(1_001 + at),
                 tool: None,
                 images: Vec::new(),
+                api_error: None,
             });
         }
         let answer = shape("w", "zo", &records, scan(), &ask(TURNS_MAX));
@@ -1111,6 +1113,7 @@ mod tests {
             at_ms: None,
             tool: None,
             images: Vec::new(),
+            api_error: None,
         }];
         for at in 0..400 {
             one.push(TranscriptTurn {
@@ -1128,6 +1131,7 @@ mod tests {
                     facts: None,
                 }),
                 images: Vec::new(),
+                api_error: None,
             });
         }
         let answer = shape("w", "codex", &one, scan(), &ask(1));
