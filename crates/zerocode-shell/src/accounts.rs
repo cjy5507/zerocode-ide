@@ -2861,9 +2861,9 @@ fn select_account_with_probe(
 }
 
 /// Take the login of `gone` out of the one home, when it is the login standing
-/// there: with no account left, that home is what the next launch reads. A
-/// login that home names as anybody else's stays, and so does one that is a
-/// row's in `rest` as well.
+/// there: with no account left, that home is what the next launch reads. The
+/// login that was put there is its account's; one made there since is whoever
+/// that home names, and stays when it is a row's in `rest` as well.
 fn clear_home_of(
     config_root: &Path,
     gone: &ClaudeAccount,
@@ -2872,10 +2872,11 @@ fn clear_home_of(
     let home = runtime_home(config_root);
     let record = read_runtime(config_root);
     let put_for_them = record.holder() == Some(gone.id.as_str());
+    let as_put = record.holder().is_some() && record.written == credentials_at(&home);
     let theirs = match identity_at(&home.join(CLAUDE_SETTINGS_FILE)) {
         // A sign-in inside a pane writes its name here and its login into the
         // account's folder: the login here is still the one that was put.
-        _ if put_for_them && record.written == credentials_at(&home) => true,
+        _ if as_put => put_for_them,
         Some(named) => {
             duplicate_of(std::slice::from_ref(gone), &named).is_some()
                 && duplicate_of(rest, &named).is_none()
@@ -4286,6 +4287,12 @@ JSON
         let b = one_account(root, "b-fixture", "b@example.test", "TOKEN-B");
         materialize(root, &a).expect("A's login in the one home");
 
+        // A pane that was B's from the start signed in again: the name in the
+        // home is B's, and the login is A's still.
+        let theirs = serde_json::json!({ "emailAddress": "b@example.test" });
+        set_oauth_block(&home.join(CLAUDE_SETTINGS_FILE), Some(&theirs));
+        clear_home_of(root, &b, std::slice::from_ref(&a)).expect("nothing of B's there");
+        assert!(credentials_at(&home).is_some_and(|held| held.contains("TOKEN-A")));
         remove_account(root, root, &b.id).expect("remove another account");
         assert!(credentials_at(&home).is_some_and(|held| held.contains("TOKEN-A")));
 
