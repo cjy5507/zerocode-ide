@@ -18577,14 +18577,9 @@ pre.md-block > .chat-code-deleted { color: var(--syntax-deleted); }
   flex: none;
 }
 
-.helper-preview-lid.worker-composer-pill {
-  background: none;
+.helper-preview-lid {
   cursor: pointer;
   list-style: none;
-}
-
-.helper-preview-lid.worker-composer-pill:hover {
-  background: var(--row-hover);
 }
 
 .helper-preview-lid::-webkit-details-marker {
@@ -21176,7 +21171,7 @@ details[open] > .helper-cap::after {
   margin-left: auto;
 }
 
-/* 알약 둘: 문(단추)과 에이전트(읽기 전용 span). 같은 옷, 손만 다르다. */
+/* 입력칸의 단추는 모두 한 모양: 바탕 없이 서고, 손이 닿거나 열리면 바탕이 뜬다(2026-12-22). */
 .worker-composer-pill {
   display: inline-flex;
   align-items: center;
@@ -21187,7 +21182,7 @@ details[open] > .helper-cap::after {
   padding: 0 var(--chat-pill-pad-x);
   border: 0;
   border-radius: var(--radius-pill);
-  background: var(--chat-pill-bg);
+  background: none;
   color: var(--ink-chalk);
   font-family: var(--font-ui);
   font-size: var(--text-xs);
@@ -21200,8 +21195,8 @@ details[open] > .helper-cap::after {
     color var(--motion-fast) var(--ease-standard);
 }
 
-.worker-composer-pill:hover {
-  background: var(--chat-pill-hover-bg);
+.worker-composer-pill:is(:hover, [aria-expanded="true"]) {
+  background: var(--row-hover);
 }
 
 .worker-composer-pill .icon {
@@ -21429,7 +21424,6 @@ details[open] > .helper-cap::after {
  * says "shown, not offered" by its shape and its tip, never by a colour. */
 .worker-composer-effort {
   cursor: pointer;
-  transition: color var(--motion-fast) var(--ease-standard);
 }
 
 .worker-composer-effort[hidden] {
@@ -21640,11 +21634,6 @@ details[open] > .helper-cap::after {
 
 button.worker-composer-pill {
   cursor: pointer;
-  transition: color var(--motion-fast) var(--ease-standard);
-}
-
-button.worker-composer-pill:hover {
-  color: var(--ink-chalk);
 }
 
 /* 새 대화와 진행 중인 대화가 같은 전송 버튼을 쓴다. */
@@ -21781,9 +21770,8 @@ button.worker-composer-pill:hover {
   font-size: var(--text-xs);
 }
 
-/* 도구 줄 맨 왼쪽의 「+」(Codex 자리) — 보내기 원과 같은 크기의 원, 알약의
- * 옅은 바닥. 이름은 aria-label 과 창의 툴팁이 말한다. 메뉴는 터미널 메뉴의
- * 옷(.note-pop.term-menu)을 그대로 입는다. */
+/* 도구 줄 맨 왼쪽의 「+」 — 보내기 원과 같은 크기의 원. 이름은 aria-label 과
+ * 창의 툴팁이 말한다. 메뉴는 터미널 메뉴의 옷(.note-pop.term-menu)을 입는다. */
 .composer-attach-plus {
   display: inline-flex;
   align-items: center;
@@ -21794,14 +21782,15 @@ button.worker-composer-pill:hover {
   padding: 0;
   border: 0;
   border-radius: 50%;
-  background: var(--chat-pill-bg);
+  background: none;
   color: var(--ink-label);
   cursor: pointer;
-  transition: color var(--motion-fast) var(--ease-standard);
+  transition: background-color var(--motion-fast) var(--ease-standard), color var(--motion-fast) var(--ease-standard);
 }
 
 .composer-attach-plus:hover,
 .composer-attach-plus[aria-expanded="true"] {
+  background: var(--row-hover);
   color: var(--ink-chalk);
 }
 
@@ -67115,7 +67104,7 @@ body.sftp-active #ask-scrim { z-index: var(--sftp-confirm-layer); }
   }
 
   .is-chat-page .worker-composer-agent {
-    flex: 1 1 4rem;
+    flex: 1 1 8rem;
     max-width: max-content;
   }
 
@@ -67125,6 +67114,22 @@ body.sftp-active #ask-scrim { z-index: var(--sftp-confirm-layer); }
 
   .is-chat-page .worker-composer-model-words {
     min-width: 0;
+  }
+}
+
+/* One line: what the person sets for the turn at the left, what runs it beside
+ * the send. Out of room, a name is cut rather than the line broken. */
+@container (min-width: 640px) {
+  .is-chat-page .worker-composer-tools {
+    flex-wrap: nowrap;
+  }
+
+  .is-chat-page .worker-composer-agent {
+    margin-left: auto;
+  }
+
+  .is-chat-page .worker-composer-agent ~ .worker-composer-right {
+    margin-left: 0;
   }
 }
 
@@ -67161,18 +67166,6 @@ body.sftp-active #ask-scrim { z-index: var(--sftp-confirm-layer); }
 .is-chat-page .worker-composer-box::placeholder {
   color: var(--ink-mist);
   opacity: 1;
-}
-
-.is-chat-page .worker-composer .composer-attach-plus,
-.is-chat-page .worker-composer-agent {
-  background: transparent;
-  color: var(--ink-figure);
-  transition: background var(--motion-fast) var(--ease-standard), color var(--motion-fast) var(--ease-standard);
-}
-
-.is-chat-page .worker-composer .composer-attach-plus:is(:hover, [aria-expanded="true"]),
-.is-chat-page .worker-composer-agent:hover {
-  background: var(--row-hover);
 }
 
 .is-chat-page .worker-composer-pill {

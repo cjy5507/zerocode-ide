@@ -19193,15 +19193,15 @@ function workerComposerNode(run, owner = null) {
   });
   // 턴이 끝나기를 기다리는 글들 — 첨부 칩 줄 위, 상자 바로 위 두 층.
   form.prepend(composerQueueNode());
-  // The extension's row: after `+`, the agent chip (mark · name · model, opening
-  // the model menu) and the permission-mode chip; on the right the `/` and the
-  // send.
+  // The row: `+`, the permission mode and the helpers at work; on the right the
+  // agent and its model, the effort, the context, the `/` and the send.
   const spec = installedAgents().find((row) => row.id === run.agent) ?? null;
   const cwd = owner?.worktree ?? helperBase(run);
-  if (spec) tools.append(...composerAgentChips(run, spec));
   // The helpers running inside this pane (the extension's footer pill) —
   // hidden while there are none, which is most of the time.
-  tools.appendChild(composerAgentsChip(run));
+  const helpers = composerAgentsChip(run);
+  tools.appendChild(helpers);
+  if (spec) standComposerChips(helpers, run, spec);
   const right = document.createElement("div");
   right.className = "worker-composer-right";
   const palette = composerSlash(form, box, run, spec ?? { id: run.agent, name: agentName(run.agent) }, cwd);
@@ -19463,16 +19463,16 @@ function syncWorkerComposers(run, delivered = null) {
   }
 }
 
-/* The chips a composer wears for its agent's catalog row, in the row's order:
- * the agent chip (mark · name · model), the effort, the permission mode, the
- * context. */
-function composerAgentChips(run, spec) {
+/* The chips a composer wears for its agent's catalog row, around the pill of
+ * its helpers: the permission mode before it, then the agent chip (mark · name
+ * · model), the effort and the context. */
+function standComposerChips(helpers, run, spec) {
+  helpers.before(composerModeChip(run, spec));
   const chips = [composerAgentChip(run, spec)];
   // The effort the pane runs at, beside the model it runs (t-81532) — a
   // pane's own, so a wire's composer, which has no pane, wears none.
   if (!run.wire && run.term !== undefined && run.term !== null) chips.push(composerEffortChip(run));
-  chips.push(composerModeChip(run, spec), composerContextChip(run, spec));
-  return chips;
+  helpers.after(...chips, composerContextChip(run, spec));
 }
 
 /* A composer built before the agent catalog answered has no row to build its
@@ -19486,7 +19486,7 @@ function wearCatalogChips() {
     if (!run || form.querySelector(".worker-composer-agent")) continue;
     const spec = installedAgents().find((row) => row.id === run.agent) ?? null;
     if (!spec) continue;
-    form.querySelector(".worker-composer-agents").before(...composerAgentChips(run, spec));
+    standComposerChips(form.querySelector(".worker-composer-agents"), run, spec);
     paintWorkerComposerState(form, run);
   }
 }
