@@ -52,7 +52,7 @@ const SEALED_SITES: &[(&str, &[&str], &str)] = &[
     ("emulator/process.rs", &["fn run("], "SealedCommand::from("),
     (
         "cli_login.rs",
-        &["fn run_login_within("],
+        &["pub(crate) fn run_login("],
         "SealedCommand::from(",
     ),
 ];

@@ -42,13 +42,11 @@
 //!   would be deleting a credential the CLI still expects to find.
 //!
 //! Three OAuth CLIs of that survey are deliberately NOT rows here, because
-//! each already has a road of its own on the same settings screen and a
-//! second one would be two buttons for one login: `claude` (the Claude
-//! accounts card, which asks `claude auth status` per account with the
-//! overriding variables blanked), `codex` (the Codex accounts card, which
-//! runs on this file's own runner) and `antigravity` (the window's Google
-//! login, which is the credential its gauge reads — `agy`'s own keyring
-//! session is a different login). `amp` is not a row either: the survey
+//! each already has an accounts card on the same settings screen
+//! (`ui/shell-settings.js` `ACCOUNT_PROVIDERS`) and a second road would be two
+//! buttons for one login: `claude` and `codex`, whose cards run on this file's
+//! own runner, and `antigravity`, whose CLI wants a code typed back to it
+//! (`antigravity_accounts::start_login`). `amp` is not a row either: the survey
 //! could not confirm where it keeps its session.
 
 use std::collections::HashMap;
@@ -60,6 +58,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use zerocode_core::process_tree::{Ran, run_bounded};
 
+use crate::proc::{Io, SealedCommand};
 use crate::{usage_grok, usage_kimi};
 
 /// How long a login may take: a browser is waiting for a human.
@@ -1644,66 +1643,19 @@ impl<'a> Witness<'a> {
 /// mid-print and times out looking innocent. The stderr tail is the only
 /// place the CLI says WHY a login failed, so it is what the error carries.
 ///
+/// `command` is the CLI aimed at `home` ([`command`] and what each provider
+/// adds to it). `stdin` is held for as long as the CLI runs: [`Io::Null`] for
+/// one that asks nothing, [`Io::Piped`] for one that takes a closed stdin for
+/// a cancelled login.
+///
 /// Blocking and long: the caller puts it on a pool.
 pub(crate) fn run_login(
-    program: &str,
-    args: &[&str],
-    home_var: &str,
-    home: &Path,
-    witness: Option<Witness<'_>>,
-) -> Result<(), String> {
-    run_login_within(
-        command(program, home_var, home),
-        args,
-        home,
-        witness,
-        LOGIN_TIMEOUT,
-    )
-}
-
-/// The same runner behind one ROW, whose own builder also takes the
-/// variables that would shadow its login off the child.
-fn run_login_with(
-    row: &CliLogin,
-    program: &str,
-    args: &[&str],
-    home: &Path,
-    witness: Option<Witness<'_>>,
-) -> Result<(), String> {
-    run_login_within(
-        row.command(program, home),
-        args,
-        home,
-        witness,
-        LOGIN_TIMEOUT,
-    )
-}
-
-/// Take a started CLI down and wait for it. On Windows a CLI installed by npm is a `.cmd` shim, so
-/// the child is `cmd.exe` and the real program runs under it: `kill` ends `cmd.exe` alone, and the
-/// program goes on holding its pipes and its browser. The whole tree goes there.
-fn take_down(child: &mut impl crate::proc::Ends) {
-    #[cfg(windows)]
-    crate::land_check::kill_group(child.id());
-    let _ = child.kill();
-    let _ = child.wait();
-}
-
-#[cfg(test)]
-thread_local! {
-    /// When the runner on this thread saw its witness land: the notice alone,
-    /// apart from the grace and the take-down after it (t-98320).
-    static NOTICED: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
-}
-
-fn run_login_within(
     mut command: Command,
     args: &[&str],
     home: &Path,
+    stdin: Io,
     witness: Option<Witness<'_>>,
-    timeout: Duration,
 ) -> Result<(), String> {
-    use crate::proc::{Io, SealedCommand};
     use std::io::Read;
     let program = command.get_program().to_string_lossy().into_owned();
     std::fs::create_dir_all(home).map_err(|error| error.to_string())?;
@@ -1712,7 +1664,7 @@ fn run_login_within(
     // door (t-141880): a pipe end it took from a spawn beside it would hold
     // that pipe open as long. The streams are `command`'s, said to the door.
     let mut child = SealedCommand::from(command)
-        .stdin(Io::Null)
+        .stdin(stdin)
         .stdout(Io::Piped)
         .stderr(Io::Piped)
         .spawn()
@@ -1765,7 +1717,7 @@ fn run_login_within(
                     take_down(&mut child);
                     return Ok(());
                 }
-                if began.elapsed() >= timeout {
+                if began.elapsed() >= LOGIN_TIMEOUT {
                     take_down(&mut child);
                     return Err("로그인이 완료되지 않았습니다".into());
                 }
@@ -1774,6 +1726,23 @@ fn run_login_within(
             Err(error) => return Err(error.to_string()),
         }
     }
+}
+
+/// Take a started CLI down and wait for it. On Windows a CLI installed by npm is a `.cmd` shim, so
+/// the child is `cmd.exe` and the real program runs under it: `kill` ends `cmd.exe` alone, and the
+/// program goes on holding its pipes and its browser. The whole tree goes there.
+fn take_down(child: &mut impl crate::proc::Ends) {
+    #[cfg(windows)]
+    crate::land_check::kill_group(child.id());
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[cfg(test)]
+thread_local! {
+    /// When the runner on this thread saw its witness land: the notice alone,
+    /// apart from the grace and the take-down after it (t-98320).
+    static NOTICED: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
 }
 
 /// Wait for a witness to arrive (`signed_in`) or depart (`!signed_in`)
@@ -1879,12 +1848,18 @@ fn login_headless_in(
             // runs nothing (R2c): the old credential, readable again, would
             // otherwise end a login the person is still in the middle of.
             let taken = Witness::read(&file, Box::new(|text| row.login_in_text(text, now_ms)))?;
-            run_login_with(row, program, args, home, Some(taken))?;
+            run_login(
+                row.command(program, home),
+                args,
+                home,
+                Io::Null,
+                Some(taken),
+            )?;
         }
         // A keychain row has no file to watch: the process leaving IS the
         // end of the round trip, and the status command below is the word
         // on whether anybody arrived.
-        None => run_login_with(row, program, args, home, None)?,
+        None => run_login(row.command(program, home), args, home, Io::Null, None)?,
     }
     if row.verdict(Some(program), home, now_ms) == Verdict::Out {
         return Err("로그인이 자격 증명을 남기지 않았습니다".into());

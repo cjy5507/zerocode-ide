@@ -574,10 +574,10 @@ fn run_login(program: &str, home: &Path) -> Result<(), String> {
     let witness = home.join(AUTH_FILE);
     let any_change = |_: &str| true;
     crate::cli_login::run_login(
-        program,
+        codex_command(program, home),
         &["login"],
-        zerocode_core::codex_account::HOME_VAR,
         home,
+        crate::proc::Io::Null,
         Some(crate::cli_login::Witness::taken(&witness, &any_change)),
     )
 }

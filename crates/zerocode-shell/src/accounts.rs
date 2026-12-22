@@ -34,15 +34,12 @@
 //! on it. They are not caution: each one is a way to log somebody out.
 
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 use zerocode_core::account::{AccountSelection, ClaudeAccount, ClaudeIdentity, duplicate_of};
 use zerocode_core::process_tree::{Ran, run_bounded};
 
-/// How long the CLI's login may take. It opens a browser and waits for a human,
-/// so this is minutes rather than seconds — and it is bounded anyway, because a
-/// login nobody finished must not hold a thread forever.
-const LOGIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 pub(crate) const ACCOUNT_STORE_FILE: &str = "claude-accounts.json";
 pub(crate) const MANAGED_ACCOUNTS_DIR: &str = "claude-accounts";
 pub(crate) const CREDENTIALS_FILE: &str = ".credentials.json";
@@ -2177,94 +2174,43 @@ fn owner_dir(config_root: &Path, id: &str) -> Option<PathBuf> {
 /// would have fought the terminal that launched the app. Orca runs the
 /// subcommand (`runClaudeLoginAndCapture`, out/main/index.js:209870, 1.4.164):
 /// it opens the browser flow itself and exits when the person finishes, no
-/// terminal involved. Stdin is held open for it (Orca's `keepStdinOpen`) and
-/// both output pipes are drained — a pipe nobody reads fills, and then the
-/// login blocks on a `println` and times out looking innocent
-/// (`runClaudeCommand`, :210156, pipes all three and reads).
+/// terminal involved.
 ///
-/// Blocking and long: the caller puts it on a pool. The timeout is minutes
-/// because a browser is waiting for a human.
+/// The loop is the shared runner's ([`crate::cli_login::run_login`]). What is
+/// Claude's is the verb; that its login may land in the keychain, so there is no
+/// file to watch and the process ending is the word; and that it takes a closed
+/// stdin for a cancelled session (Orca's `keepStdinOpen`).
 fn run_login(program: &str, dir: &Path) -> Result<(), String> {
-    use std::io::Read;
-    std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
     seed_scoped_keychain(dir)?;
-    // The shell's PATH, when it has answered. `Command` resolves a bare program
-    // name against the CHILD's PATH on unix, and a Finder-launched app's own
-    // PATH has no homebrew and no npm on it — without this line, the add button
-    // works from a terminal and fails from the Dock, which is exactly how the
-    // detection bug shipped. See `shell_path`. The door resolves the name on
-    // that PATH itself, so the spawn never forks the window (t-47141).
-    let mut command = crate::proc::quiet_command_on_path(program, crate::shell_path::hydrated());
-    let mut child = command
-        .args(["auth", "login", "--claudeai"])
-        .env(zerocode_core::CONFIG_DIR_VAR, dir)
-        .env(zerocode_core::SECURE_STORAGE_CONFIG_DIR_VAR, dir)
-        // The overriding variables are cleared here too, for the same reason
-        // they are cleared at launch: an ambient API key makes the CLI ignore
-        // the directory, and then the login would write nothing here and
-        // "succeed".
+    crate::cli_login::run_login(
+        claude_command(program, dir, dir),
+        &["auth", "login", "--claudeai"],
+        dir,
+        crate::proc::Io::Piped,
+        None,
+    )
+}
+
+/// The `claude` process both roads here start, aimed at one account's stores:
+/// the shared builder ([`crate::cli_login::command`]) with the two directories
+/// this CLI reads. The overriding variables are cleared for the reason they are
+/// cleared at launch: an ambient API key makes the CLI ignore the directories,
+/// and then a login would write nothing there and "succeed".
+fn claude_command(program: &str, config_dir: &Path, secure_storage_dir: &Path) -> Command {
+    let mut command = crate::cli_login::command(program, zerocode_core::CONFIG_DIR_VAR, config_dir);
+    command
+        .env(
+            zerocode_core::SECURE_STORAGE_CONFIG_DIR_VAR,
+            secure_storage_dir,
+        )
         .envs(
             zerocode_core::OVERRIDING_AUTH_VARS
                 .iter()
                 .map(|name| (*name, "")),
-        )
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|error| format!("{program}을(를) 실행할 수 없습니다: {error}"))?;
-    // Held, not dropped: dropping the handle closes the CLI's stdin, and the
-    // login treats a closed stdin as a cancelled session.
-    let stdin = child.stdin.take();
-    // Both pipes are drained on their own threads; the stderr tail is the only
-    // place the CLI says WHY a login failed.
-    let stdout = child.stdout.take();
-    let _stdout_drain = std::thread::spawn(move || {
-        let mut text = String::new();
-        if let Some(mut stream) = stdout {
-            let _ = stream.read_to_string(&mut text);
-        }
-    });
-    let stderr = child.stderr.take();
-    let stderr_drain = std::thread::spawn(move || {
-        let mut text = String::new();
-        if let Some(mut stream) = stderr {
-            let _ = stream.read_to_string(&mut text);
-        }
-        text
-    });
-
-    let began = std::time::Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => {
-                drop(stdin);
-                return Ok(());
-            }
-            Ok(Some(_)) => {
-                drop(stdin);
-                let why = stderr_drain
-                    .join()
-                    .ok()
-                    .map(|text| text.trim().lines().last().unwrap_or_default().to_string())
-                    .filter(|line| !line.is_empty());
-                return Err(match why {
-                    Some(line) => format!("로그인이 실패했습니다: {line}"),
-                    None => "로그인이 실패했습니다".into(),
-                });
-            }
-            Ok(None) => {
-                if began.elapsed() >= LOGIN_TIMEOUT {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err("로그인이 완료되지 않았습니다".into());
-                }
-                std::thread::sleep(std::time::Duration::from_millis(200));
-            }
-            Err(error) => return Err(error.to_string()),
-        }
-    }
+        );
+    command
 }
+
 /// Add an account: make a directory, log in against it, and keep it if a real
 /// identity came back.
 ///
@@ -2391,21 +2337,12 @@ fn login_status_in(
     secure_storage_dir: &Path,
 ) -> Option<serde_json::Value> {
     seed_scoped_keychain(secure_storage_dir).ok()?;
-    let mut command = crate::cli_login::command(program, zerocode_core::CONFIG_DIR_VAR, config_dir);
-    command
-        .args(["auth", "status"])
-        .env(
-            zerocode_core::SECURE_STORAGE_CONFIG_DIR_VAR,
-            secure_storage_dir,
-        )
-        .envs(
-            zerocode_core::OVERRIDING_AUTH_VARS
-                .iter()
-                .map(|name| (*name, "")),
-        );
     // "Exits with code 0 if logged in, 1 if not" (its CLI reference): both are
     // the JSON's own answer, and any other end is none.
-    match run_bounded(&mut command, LOGIN_PROBE_DEADLINE) {
+    match run_bounded(
+        claude_command(program, config_dir, secure_storage_dir).args(["auth", "status"]),
+        LOGIN_PROBE_DEADLINE,
+    ) {
         Ran::Ended {
             code: Some(0 | 1),
             stdout: Some(said),
@@ -4172,25 +4109,26 @@ JSON
         );
     }
 
+    /// The CLI is aimed at the account's own stores, with no key of the window's
+    /// to log in by instead, and its stdin stays open while it runs: a closed one
+    /// is a cancelled login to it.
     #[cfg(unix)]
     #[test]
-    fn account_login_writes_the_accounts_secure_store() {
-        use std::os::unix::fs::PermissionsExt as _;
-
+    fn account_login_writes_the_accounts_secure_store_with_its_stdin_open() {
         let root = tempfile::tempdir().expect("no temp dir");
         let account = root.path().join("account");
-        let cli = root.path().join("login-cli");
-        std::fs::write(
-            &cli,
-            "#!/bin/sh\n\
-             [ \"$CLAUDE_CONFIG_DIR\" = \"$CLAUDE_SECURESTORAGE_CONFIG_DIR\" ] || exit 3\n",
-        )
-        .expect("write fake cli");
-        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod fake cli");
+        let cli = crate::test_host::fake_program(
+            root.path(),
+            "login-cli",
+            "[ \"$CLAUDE_CONFIG_DIR\" = \"$CLAUDE_SECURESTORAGE_CONFIG_DIR\" ] || exit 3\n\
+             [ -z \"${ANTHROPIC_API_KEY-unset}\" ] || exit 4\n\
+             exec 3<&0\n\
+             (cat <&3; : > \"$CLAUDE_CONFIG_DIR/closed\") >/dev/null 2>&1 &\n\
+             sleep 0.3\n\
+             [ ! -e \"$CLAUDE_CONFIG_DIR/closed\" ] || exit 5",
+        );
 
-        run_login(&cli.to_string_lossy(), &account)
-            .expect("login pointed its secret at another store");
+        assert_eq!(run_login(&cli.to_string_lossy(), &account), Ok(()));
     }
 
     #[cfg(unix)]

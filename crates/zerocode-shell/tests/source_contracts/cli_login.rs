@@ -31,24 +31,25 @@ fn shipped(name: &str) -> String {
 }
 
 #[test]
-fn codex_logs_in_through_the_shared_runner_and_owns_no_loop_of_its_own() {
-    let codex = shipped("codex_accounts.rs");
-    assert!(
-        codex.contains("cli_login::run_login(") && codex.contains("cli_login::command("),
-        "codex_accounts.rs no longer logs in through the shared runner"
-    );
-    for own in [
-        "try_wait()",
-        "POST_AUTH_GRACE",
-        "AUTH_POLL",
-        "LOGIN_TIMEOUT",
-        "thread::spawn",
-        ".stdout.take()",
-    ] {
+fn every_accounts_card_logs_in_through_the_shared_runner_and_owns_no_loop_of_its_own() {
+    for file in ["accounts.rs", "codex_accounts.rs"] {
+        let card = shipped(file);
         assert!(
-            !codex.contains(own),
-            "codex_accounts.rs grew a login loop of its own again: `{own}`"
+            card.contains("cli_login::run_login(") && card.contains("cli_login::command("),
+            "{file} no longer logs in through the shared runner"
         );
+        for own in [
+            "POST_AUTH_GRACE",
+            "AUTH_POLL",
+            "LOGIN_TIMEOUT",
+            "thread::spawn",
+            ".stdout.take()",
+        ] {
+            assert!(
+                !card.contains(own),
+                "{file} grew a login loop of its own again: `{own}`"
+            );
+        }
     }
     // And the runner is where those live now — once.
     let runner = shipped("cli_login.rs");
@@ -138,11 +139,8 @@ fn the_three_logins_with_a_card_of_their_own_are_not_rows_as_well() {
             "`{owned}` has a card of its own and a row here as well"
         );
     }
-    // And the card each of them is: the Claude accounts card asks the CLI
-    // itself, the Codex card runs on this file's own runner, and the
-    // window's Google login is the credential the Antigravity gauge reads.
-    assert!(shipped("accounts.rs").contains("\"auth\", \"status\""));
-    assert!(shipped("codex_accounts.rs").contains("cli_login::run_login("));
+    // And the card each of them is: the Claude and Codex cards run on this
+    // file's own runner, and the Antigravity card swaps the CLI's one slot.
     assert!(shipped("antigravity_accounts.rs").contains("ProfileIsolation::NativeSlotSwap"));
 }
 

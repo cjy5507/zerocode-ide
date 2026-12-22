@@ -26507,7 +26507,7 @@ mod tests {
 
         // And the half that relies on it, at both the places a config directory
         // is named: the launch, and the login that fills the directory.
-        let clearing = block_after(store, "fn run_login(");
+        let clearing = block_after(store, "fn claude_command(");
         assert!(
             clearing.contains("zerocode_core::CONFIG_DIR_VAR")
                 && clearing.contains("OVERRIDING_AUTH_VARS")
@@ -26896,12 +26896,17 @@ mod tests {
         // The account login spawns `claude` by name too, and `Command` resolves
         // a bare name against the CHILD's PATH — so it gets the hydrated one,
         // through the door that resolves the name on it first (t-47141).
+        let building = block_after(
+            include_str!("../../src/cli_login.rs"),
+            "pub(crate) fn command(",
+        );
         let accounts = include_str!("../../src/accounts.rs");
         let logging_in = block_after(accounts, "fn run_login(");
         assert!(
-            logging_in
-                .contains("proc::quiet_command_on_path(program, crate::shell_path::hydrated())"),
-            "the account login no longer carries the shell's PATH:\n{logging_in}"
+            building
+                .contains("proc::quiet_command_on_path(program, crate::shell_path::hydrated())")
+                && logging_in.contains("claude_command(program, dir, dir)"),
+            "the account login no longer carries the shell's PATH:\n{building}\n{logging_in}"
         );
         // And it runs the SUBCOMMAND, not the REPL. `/login` starts the
         // interactive TUI, which needs a terminal a GUI app does not have — it
@@ -26917,9 +26922,13 @@ mod tests {
         );
         // Both output pipes are drained: a pipe nobody reads fills, and then
         // the login blocks mid-print and times out looking innocent.
+        let running = block_after(
+            include_str!("../../src/cli_login.rs"),
+            "pub(crate) fn run_login(",
+        );
         assert!(
-            logging_in.contains("stdout_drain") && logging_in.contains("stderr_drain"),
-            "a login pipe has nobody reading it:\n{logging_in}"
+            running.contains("stdout_drain") && running.contains("stderr_drain"),
+            "a login pipe has nobody reading it:\n{running}"
         );
 
         // The selected account reaches EVERY shell, not only launched agent
@@ -27337,7 +27346,7 @@ mod tests {
             let seed = body
                 .find(&format!("seed_scoped_keychain({directory})"))
                 .expect("file-era login must be seeded before any CLI reads the store");
-            for starts in [".spawn()", "run_bounded("] {
+            for starts in [".spawn()", "run_bounded(", "cli_login::run_login("] {
                 if let Some(start) = body.find(starts) {
                     assert!(seed < start, "{function} starts the CLI before the seed");
                 }
