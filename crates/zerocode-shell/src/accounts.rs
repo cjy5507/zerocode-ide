@@ -2862,19 +2862,31 @@ fn select_account_with_probe(
 
 /// Take the login of `gone` out of the one home, when it is the login standing
 /// there: with no account left, that home is what the next launch reads. A
-/// login that home names as anybody else's stays. The record of what was put
-/// there holds the login's text too, and forgets it either way.
-fn clear_home_of(config_root: &Path, gone: &ClaudeAccount) -> Result<(), String> {
+/// login that home names as anybody else's stays, and so does one that is a
+/// row's in `rest` as well.
+fn clear_home_of(
+    config_root: &Path,
+    gone: &ClaudeAccount,
+    rest: &[ClaudeAccount],
+) -> Result<(), String> {
     let home = runtime_home(config_root);
+    let record = read_runtime(config_root);
+    let put_for_them = record.holder() == Some(gone.id.as_str());
     let theirs = match identity_at(&home.join(CLAUDE_SETTINGS_FILE)) {
-        Some(named) => duplicate_of(std::slice::from_ref(gone), &named).is_some(),
-        None => read_runtime(config_root).holder() == Some(gone.id.as_str()),
+        // A sign-in inside a pane writes its name here and its login into the
+        // account's folder: the login here is still the one that was put.
+        _ if put_for_them && record.written == credentials_at(&home) => true,
+        Some(named) => {
+            duplicate_of(std::slice::from_ref(gone), &named).is_some()
+                && duplicate_of(rest, &named).is_none()
+        }
+        None => put_for_them,
     };
     if theirs {
         let _putting = HomePut::begin(&home);
         clear_login(&home)?;
     }
-    invalidate_materialized_account(config_root, &gone.id)
+    Ok(())
 }
 
 /// Remove an account, and its credentials with it.
@@ -2893,12 +2905,12 @@ pub fn remove_account(
         return Err("그런 계정이 없습니다".into());
     };
     let gone = store.accounts.remove(at);
+    clear_home_of(config_root, &gone, &store.accounts)?;
     // Only under our own directory, checked rather than trusted: the stored
     // path came off disk and a path outside is not ours to delete.
     if let Some(mine) = account_dir(local_data_root, &gone.id)
         && Path::new(&gone.config_dir) == mine
     {
-        clear_home_of(config_root, &gone)?;
         clear_login(&mine.join(PENDING_LOGIN_DIR))?;
         clear_login(&mine)?;
         let _ = std::fs::remove_dir_all(&mine);
@@ -2907,6 +2919,13 @@ pub fn remove_account(
         store.selection.active = None;
     }
     write_store(config_root, &store)?;
+    // The home is the next account's at once: left empty, it has the window say
+    // that Claude is signed out. Where none can take it, the record of what was
+    // put there still holds the login's text, and forgets it.
+    let next = zerocode_core::active_account(&store.accounts, &store.selection);
+    if next.is_none_or(|next| materialize(config_root, next).is_err()) {
+        invalidate_materialized_account(config_root, id)?;
+    }
     // The pick of the account that is gone (t-80303); another account's pick
     // stays. Not read while the ids differ, so a failure here changes nothing.
     let _ = crate::account_switch::forget_pick_of(local_data_root, id);
@@ -4280,6 +4299,44 @@ JSON
         write_store(root, &store).expect("a login waiting for the person");
         remove_account(root, root, &a.id).expect("remove the account in the home");
         assert_eq!((credentials_at(&home), named()), (None, None));
+
+        // Somebody signed in inside a pane of the account, and its folder is
+        // not one of ours: the login put in the home is still the account's.
+        let c = one_account(root, "c-fixture", "c@example.test", "TOKEN-C");
+        materialize(root, &c).expect("C's login in the one home");
+        let own = serde_json::json!({ "emailAddress": "own@example.test" });
+        set_oauth_block(&home.join(CLAUDE_SETTINGS_FILE), Some(&own));
+        let elsewhere = tempfile::tempdir().unwrap();
+        remove_account(root, elsewhere.path(), &c.id).expect("remove C");
+        assert_eq!((credentials_at(&home), named()), (None, None));
+    }
+
+    /// The account in use after a removal has the one home at once. An empty
+    /// home is what the window calls 「로그인 필요」, with a signed-in account
+    /// marked as the one in use beside it.
+    #[test]
+    fn the_account_in_use_next_has_the_one_home_at_once() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let home = runtime_home(root);
+        let a = one_account(root, "a-fixture", "a@example.test", "TOKEN-A");
+        let b = one_account(root, "b-fixture", "b@example.test", "TOKEN-B");
+        let holds = |dir: &Path, token: &str| {
+            assert!(credentials_at(dir).is_some_and(|held| held.contains(token)));
+            assert_eq!(identity_in(dir).email.as_deref(), Some("b@example.test"));
+        };
+        materialize(root, &a).expect("A's login in the one home");
+        remove_account(root, root, &a.id).expect("remove the one in use");
+        holds(&home, "TOKEN-B");
+
+        // A second row of B's own login goes, and the login B has renewed in
+        // the home since is not the second row's to take along.
+        let spare = one_account(root, "c-fixture", "b@example.test", "TOKEN-C");
+        let renewed = r#"{"claudeAiOauth":{"accessToken":"TOKEN-RENEWED"}}"#;
+        cli_writes_credentials(&home, renewed);
+        remove_account(root, root, &spare.id).expect("remove the spare row");
+        holds(&home, "TOKEN-RENEWED");
+        holds(Path::new(&b.config_dir), "TOKEN-RENEWED");
     }
 
     /// Somebody signed in in the one home as themselves: that login is not the
