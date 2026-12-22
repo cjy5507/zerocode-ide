@@ -27337,8 +27337,10 @@ mod tests {
             let seed = body
                 .find(&format!("seed_scoped_keychain({directory})"))
                 .expect("file-era login must be seeded before any CLI reads the store");
-            if let Some(spawn) = body.find(".spawn()") {
-                assert!(seed < spawn);
+            for starts in [".spawn()", "run_bounded("] {
+                if let Some(start) = body.find(starts) {
+                    assert!(seed < start, "{function} starts the CLI before the seed");
+                }
             }
         }
         let services = block_after(accounts, "fn keychain_services(");

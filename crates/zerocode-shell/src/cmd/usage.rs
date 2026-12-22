@@ -807,18 +807,37 @@ pub(crate) async fn add_codex_account(
     Ok(codex_accounts_report(state.config_root()))
 }
 
+/// Ask the CLI about every account at once and answer in the list's order: each
+/// ask is a CLI start of its own, and a person with four accounts should not
+/// wait four times for one. An ask that died is one that got no answer.
+fn ask_every_account<R: Sync, A: Send + Default>(
+    rows: &[R],
+    ask: impl Fn(&R) -> A + Sync,
+) -> Vec<A> {
+    let ask = &ask;
+    std::thread::scope(|scope| {
+        let asked: Vec<_> = rows
+            .iter()
+            .map(|row| scope.spawn(move || ask(row)))
+            .collect();
+        asked
+            .into_iter()
+            .map(|waiting| waiting.join().unwrap_or_default())
+            .collect()
+    })
+}
+
 /// Whether each Codex account's login is still alive, asked of the CLI.
 ///
 /// The Claude pair is `verify_claude_accounts` and this is the same shape for
 /// the same reason: the store cannot tell a live login from a dead one, and
 /// four dead logins looked perfectly connected until a terminal refused them.
-/// One thread per row, off the paint path, and an empty answer when this
-/// machine has no `codex` at all — a missing CLI is not a verdict about
-/// anybody's credentials.
+/// An empty answer when this machine has no `codex` at all — a missing CLI is
+/// not a verdict about anybody's credentials.
 #[tauri::command]
 pub(crate) async fn verify_codex_accounts(
     state: State<'_, AppState>,
-) -> Result<Vec<(String, bool)>, String> {
+) -> Result<Vec<(String, Option<bool>)>, String> {
     let rows = codex_accounts::read_store(state.config_root()).accounts;
     if rows.is_empty() {
         return Ok(Vec::new());
@@ -827,23 +846,10 @@ pub(crate) async fn verify_codex_accounts(
         return Ok(Vec::new());
     };
     tauri::async_runtime::spawn_blocking(move || {
-        let alive = |home: &str| codex_accounts::login_alive(&program, Path::new(home));
-        if rows.len() == 1 {
-            return rows
-                .into_iter()
-                .map(|row| (row.id, alive(&row.home_dir)))
-                .collect();
-        }
-        std::thread::scope(|scope| {
-            let asked: Vec<_> = rows
-                .into_iter()
-                .map(|row| (row.id, scope.spawn(move || alive(&row.home_dir))))
-                .collect();
-            asked
-                .into_iter()
-                .map(|(id, waiting)| (id, waiting.join().unwrap_or(false)))
-                .collect()
-        })
+        let alive = ask_every_account(&rows, |row| {
+            codex_accounts::login_alive(&program, Path::new(&row.home_dir))
+        });
+        rows.into_iter().map(|row| row.id).zip(alive).collect()
     })
     .await
     .map_err(|error| error.to_string())
@@ -1227,9 +1233,7 @@ type LoginVerdict = (String, Option<bool>, Option<u32>);
 ///
 /// The settings panel calls this AFTER painting from the store: the rows
 /// appear instantly from what the files say, and the truth about the tokens
-/// arrives a moment later and repaints the dead ones. Concurrent because the
-/// answer is per-directory and a person with four accounts should not wait
-/// four times for one.
+/// arrives a moment later and repaints the dead ones.
 ///
 /// Each row answers a [`LoginVerdict`], so an account nobody is using says it
 /// is about to lapse before a switch lands on it dead.
@@ -1247,29 +1251,9 @@ pub(crate) async fn verify_claude_accounts(
     let config = state.config_root().to_path_buf();
     let now = epoch_ms_now();
     tauri::async_runtime::spawn_blocking(move || {
-        let results = if rows.len() == 1 {
-            vec![accounts::probe_login(
-                &program,
-                Path::new(&rows[0].config_dir),
-                now,
-            )]
-        } else {
-            std::thread::scope(|scope| {
-                let asked: Vec<_> = rows
-                    .iter()
-                    .map(|row| {
-                        let program = &program;
-                        scope.spawn(move || {
-                            accounts::probe_login(program, Path::new(&row.config_dir), now)
-                        })
-                    })
-                    .collect();
-                asked
-                    .into_iter()
-                    .map(|waiting| waiting.join().unwrap_or_default())
-                    .collect::<Vec<_>>()
-            })
-        };
+        let results = ask_every_account(&rows, |row| {
+            accounts::probe_login(&program, Path::new(&row.config_dir), now)
+        });
         let observations = rows
             .iter()
             .zip(&results)

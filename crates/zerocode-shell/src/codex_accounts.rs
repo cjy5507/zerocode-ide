@@ -34,6 +34,7 @@ pub use zerocode_core::codex_account::AUTH_FILE;
 use zerocode_core::codex_account::{
     AuthKind, CodexAccount, CodexIdentity, CodexSelection, duplicate_of, identity_from_auth,
 };
+use zerocode_core::process_tree::{Ran, run_bounded};
 
 // The store's name is `zerocode_core`'s: the window writes this file and a zo
 // running outside a pane reads it to follow the chosen account (t-5777).
@@ -545,26 +546,15 @@ pub fn relogin_system(program: &str) -> Result<(), String> {
     run_login(program, &home)
 }
 
-/// Log the machine's own login out, through the CLI's own verb.
+/// Log the machine's own login out, through the CLI's own verb
+/// (`cli_login::run_logout`).
 ///
-/// `codex logout` removes the stored credential; we do not delete the file
-/// ourselves, because the CLI is the one that knows what else it keeps
-/// beside it. The mirror homes follow on their next launch: a system home with
+/// The mirror homes follow on their next launch: a system home with
 /// no login takes back the copy that was planted there (`codex_runtime_auth`).
 pub fn logout_system(program: &str) -> Result<(), String> {
     let home = system_home().ok_or("홈 폴더를 찾을 수 없습니다")?;
-    let output = codex_command(program, &home)
-        .arg("logout")
-        .output()
-        .map_err(|error| format!("{program}을(를) 실행할 수 없습니다: {error}"))?;
-    if output.status.success() || !signed_in(&home) {
-        return Ok(());
-    }
-    let said = String::from_utf8_lossy(&output.stderr).trim().to_string();
-    Err(if said.is_empty() {
-        "로그아웃이 완료되지 않았습니다".to_string()
-    } else {
-        said
+    crate::cli_login::run_logout(program, codex_command(program, &home).arg("logout"), || {
+        !signed_in(&home)
     })
 }
 
@@ -671,29 +661,36 @@ fn add_into(
 /// answers `Not logged in` with exit 1 in a home with no login, and
 /// `Logged in …` with exit 0 in one that has one.
 ///
-/// The verdict is the exit status AND the absence of a signed-out phrase,
-/// through the shared phrase list rather than a second copy of it
-/// (`usage::shows_codex_signed_out`) — the mistake those phrases guard
-/// against is the same mistake here.
-///
-/// Any failure to run counts as "not alive", which is safe because the row is
-/// only marked when the STORE also says it has credentials: a broken CLI
-/// cannot invent an expiry for an account that never had a login.
+/// The same three outcomes as the Claude half, for the same reason: only the
+/// CLI's own words say a login is gone — read through the shared phrase list
+/// (`usage::shows_codex_signed_out`) rather than a second copy of it. A CLI that
+/// could not start, did not answer in time or ended over something else — a
+/// config it cannot read ends with 1 too — has learned nothing: `None`.
 ///
 /// The environment matches `run_login`'s: this home chosen, so an ambient
 /// `CODEX_HOME` cannot make every account answer for the same one.
-pub fn login_alive(program: &str, home: &Path) -> bool {
-    let answered = codex_command(program, home)
-        .args(["login", "status"])
-        .output();
-    let Ok(output) = answered else { return false };
-    if !output.status.success() {
-        return false;
+pub fn login_alive(program: &str, home: &Path) -> Option<bool> {
+    let asked = run_bounded(
+        codex_command(program, home).args(["login", "status"]),
+        crate::accounts::LOGIN_PROBE_DEADLINE,
+    );
+    let Ran::Ended {
+        code: Some(code @ (0 | 1)),
+        stdout,
+        stderr,
+    } = asked
+    else {
+        return None;
+    };
+    let gone = [stdout, stderr]
+        .iter()
+        .flatten()
+        .any(|said| crate::usage::shows_codex_signed_out(said));
+    match (code, gone) {
+        (_, true) => Some(false),
+        (0, false) => Some(true),
+        _ => None,
     }
-    let mut said = String::from_utf8_lossy(&output.stdout).into_owned();
-    said.push('\n');
-    said.push_str(&String::from_utf8_lossy(&output.stderr));
-    !crate::usage::shows_codex_signed_out(&said)
 }
 
 /// Log in again into the home an account already has.
@@ -965,6 +962,38 @@ mod tests {
     }
 
     use super::*;
+
+    /// Only the CLI's own words may accuse a login (the Claude half's rule and
+    /// its test: `only_the_clis_own_no_accuses_a_login_and_everything_else_is_unknown`).
+    ///
+    /// Codex says both answers on stderr and gives the no a 1 — the same 1 it
+    /// ends with over a config it cannot read, so the code alone is no verdict.
+    #[test]
+    fn only_the_clis_own_words_accuse_a_codex_login_and_everything_else_is_unknown() {
+        let root = tempfile::tempdir().expect("no temp dir");
+        let dir = root.path();
+        let said = |name: &str, body: &str| {
+            let program = crate::test_host::fake_program(dir, name, body);
+            login_alive(&program.to_string_lossy(), dir)
+        };
+        for (name, body, answer) in [
+            ("in", "echo 'Logged in using ChatGPT' >&2", Some(true)),
+            ("out", "echo 'Not logged in' >&2; exit 1", Some(false)),
+            (
+                "unread",
+                "echo 'Error checking login status: no permission' >&2; exit 1",
+                None,
+            ),
+            ("angry", "echo 'Not logged in' >&2; exit 3", None),
+        ] {
+            assert_eq!(said(name, body), answer, "{name}: {body}");
+        }
+        assert_eq!(
+            login_alive(&dir.join("not-a-program").to_string_lossy(), dir),
+            None,
+            "a CLI that never started accused a login"
+        );
+    }
 
     /// A store with one account, selected, whose home holds `held`.
     fn one_selected_account(root: &Path, held: &str) -> (PathBuf, PathBuf) {

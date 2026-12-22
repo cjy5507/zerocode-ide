@@ -37,6 +37,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use zerocode_core::account::{AccountSelection, ClaudeAccount, ClaudeIdentity, duplicate_of};
+use zerocode_core::process_tree::{Ran, run_bounded};
 
 /// How long the CLI's login may take. It opens a browser and waits for a human,
 /// so this is minutes rather than seconds — and it is bounded anyway, because a
@@ -2363,8 +2364,9 @@ fn select_first_added(
 /// THREE outcomes, not two. `None` is "the question was not answered", and it
 /// is not a synonym for `Some(false)`: the row this marks wears 「로그인이
 /// 만료되었습니다 — 다시 로그인하세요」, which is a diagnosis, and the only
-/// evidence for it is the CLI's own `loggedIn: false`. A probe that could not
-/// start, exited badly, or printed something that is not its JSON has learned
+/// evidence for it is the CLI's own `loggedIn: false` — with the exit code of 1
+/// its reference gives that answer. A probe that could not start, ended any
+/// other way, or printed something that is not its JSON has learned
 /// nothing about the credential — and this used to fold all three into
 /// `false` and accuse a working login (live report 2026-08-25: "지금 로그인
 /// 계정인데 잘사용하고있는데 로그인 하라고 표시되는 버그"). It is the same
@@ -2389,10 +2391,9 @@ fn login_status_in(
     secure_storage_dir: &Path,
 ) -> Option<serde_json::Value> {
     seed_scoped_keychain(secure_storage_dir).ok()?;
-    let mut command = crate::proc::quiet_command_on_path(program, crate::shell_path::hydrated());
-    let mut child = command
+    let mut command = crate::cli_login::command(program, zerocode_core::CONFIG_DIR_VAR, config_dir);
+    command
         .args(["auth", "status"])
-        .env(zerocode_core::CONFIG_DIR_VAR, config_dir)
         .env(
             zerocode_core::SECURE_STORAGE_CONFIG_DIR_VAR,
             secure_storage_dir,
@@ -2401,42 +2402,17 @@ fn login_status_in(
             zerocode_core::OVERRIDING_AUTH_VARS
                 .iter()
                 .map(|name| (*name, "")),
-        )
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .ok()?;
-    // Read WHILE waiting, or a child that fills the pipe buffer never exits
-    // and the deadline below turns a healthy answer into a kill.
-    let drained = child.stdout.take().map(|mut pipe| {
-        std::thread::spawn(move || {
-            let mut said = Vec::new();
-            let _ = std::io::Read::read_to_end(&mut pipe, &mut said);
-            said
-        })
-    });
-    let deadline = std::time::Instant::now() + LOGIN_PROBE_DEADLINE;
-    let ended = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(25));
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
-        }
-    };
-    let said = drained
-        .and_then(|reader| reader.join().ok())
-        .unwrap_or_default();
-    if !ended.is_some_and(|status| status.success()) {
-        return None;
+        );
+    // "Exits with code 0 if logged in, 1 if not" (its CLI reference): both are
+    // the JSON's own answer, and any other end is none.
+    match run_bounded(&mut command, LOGIN_PROBE_DEADLINE) {
+        Ran::Ended {
+            code: Some(0 | 1),
+            stdout: Some(said),
+            ..
+        } => serde_json::from_str(&said).ok(),
+        _ => None,
     }
-    serde_json::from_slice::<serde_json::Value>(&said).ok()
 }
 
 /// How many days before a stored claude.ai login ends its account row starts
@@ -2617,13 +2593,14 @@ pub(crate) fn renew_login(
     }
 }
 
-/// How long one row's probe may take before it is abandoned as unanswered.
+/// How long one row's probe may take before it is abandoned as unanswered —
+/// Claude's and Codex's alike.
 ///
 /// Every probe is a CLI start, and the settings panel runs one per account at
 /// once. `Command::output()` waits forever, so one wedged start held the whole
 /// verification — and a verification that never returns leaves whatever guess
 /// was on the rows standing.
-const LOGIN_PROBE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(20);
+pub(crate) const LOGIN_PROBE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// Log in again into the directory an account already has.
 ///
@@ -4117,7 +4094,8 @@ JSON
             "account status read a different secure store"
         );
 
-        let said_no = fake("no-cli", "printf '{\"loggedIn\":false}'");
+        // The CLI's reference: "Exits with code 0 if logged in, 1 if not."
+        let said_no = fake("no-cli", "printf '{\"loggedIn\":false}'; exit 1");
         assert_eq!(login_alive(&said_no, dir), Some(false));
 
         // Everything below is a question that was not answered.

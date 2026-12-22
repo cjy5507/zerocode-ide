@@ -58,6 +58,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
+use zerocode_core::process_tree::{Ran, run_bounded};
 
 use crate::{usage_grok, usage_kimi};
 
@@ -94,6 +95,10 @@ pub(crate) const POST_AUTH_GRACE: Duration = Duration::from_secs(2);
 /// after a person pressed something, and a row that could not answer says
 /// 「답하지 않았습니다」 rather than 「로그아웃됨」.
 pub(crate) const STATUS_DEADLINE: Duration = Duration::from_secs(8);
+
+/// How long a CLI's own logout verb may take: it removes what it stored and
+/// may tell its server, and nobody is at a browser for it.
+const LOGOUT_DEADLINE: Duration = Duration::from_secs(20);
 
 /// How a CLI's login is started.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1223,71 +1228,51 @@ fn env_slice(text: &str, name: &str) -> Option<String> {
 
 /// Ask a CLI's own status command, abandoning it at the deadline.
 ///
-/// Its stdout is read WHILE it runs: a child that fills the pipe buffer
-/// never exits, and the deadline below would turn a healthy answer into a
-/// kill (`accounts::login_status_in` learned this first). A command that
-/// could not be started, was killed at the deadline, or printed something
-/// that is not the JSON its row asked for has learned nothing — that is
-/// [`Verdict::Unknown`], never 「로그아웃됨」.
+/// A command that could not be started, was ended at the deadline, or printed
+/// something that is not the JSON its row asked for has learned nothing — that
+/// is [`Verdict::Unknown`], never 「로그아웃됨」.
 fn ask_status(command: &mut Command, says: Says, deadline: Duration) -> Verdict {
-    use std::io::Read as _;
-    let Ok(mut child) = command.spawn() else {
+    let Ran::Ended { code, stdout, .. } = run_bounded(command, deadline) else {
         return Verdict::Unknown;
     };
-    let drained = child.stdout.take().map(|mut pipe| {
-        std::thread::spawn(move || {
-            let mut said = Vec::new();
-            let _ = pipe.read_to_end(&mut said);
-            said
-        })
-    });
-    let until = Instant::now() + deadline;
-    // Backing off rather than one long poll: most of these answer in tens of
-    // milliseconds (a process start and a file read), and a fixed 250 ms
-    // look made every row wait a quarter second for an answer that was
-    // already there. The ceiling keeps a slow one cheap to wait on.
-    let mut look = Duration::from_millis(5);
-    let ended = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) if Instant::now() < until => {
-                std::thread::sleep(look);
-                look = (look * 2).min(WITNESS_POLL);
-            }
-            _ => {
-                take_down(&mut child);
-                break None;
-            }
-        }
-    };
-    let said = drained
-        .and_then(|reader| reader.join().ok())
-        .unwrap_or_default();
-    let Some(ended) = ended else {
-        return Verdict::Unknown;
-    };
-    match says {
-        Says::Exit0 => {
-            if ended.success() {
-                Verdict::In
-            } else {
-                Verdict::Out
-            }
-        }
+    let signed_in = match says {
+        Says::Exit0 => code == Some(0),
         Says::Json(path) => {
-            let Ok(text) = String::from_utf8(said) else {
+            let Some(said) =
+                stdout.filter(|said| serde_json::from_str::<serde_json::Value>(said).is_ok())
+            else {
                 return Verdict::Unknown;
             };
-            if serde_json::from_str::<serde_json::Value>(&text).is_err() {
-                return Verdict::Unknown;
-            }
-            if json_slice(&text, path).is_some() {
-                Verdict::In
-            } else {
-                Verdict::Out
-            }
+            json_slice(&said, path).is_some()
         }
+    };
+    if signed_in { Verdict::In } else { Verdict::Out }
+}
+
+/// Run a CLI's own logout verb — never a file removal by us: the CLI knows what
+/// else it keeps beside the credential. What is left is the verdict: a logout
+/// that ended badly but left no login behind (`gone`) still logged out, and one
+/// that did not end is ended here rather than waited for.
+pub(crate) fn run_logout(
+    program: &str,
+    command: &mut Command,
+    gone: impl FnOnce() -> bool,
+) -> Result<(), String> {
+    let said = match run_bounded(command, LOGOUT_DEADLINE) {
+        Ran::NotStarted(error) => {
+            return Err(format!("{program}을(를) 실행할 수 없습니다: {error}"));
+        }
+        Ran::Ended { code: Some(0), .. } => return Ok(()),
+        Ran::Ended { stderr, .. } => stderr.unwrap_or_default(),
+        Ran::TimedOut => String::new(),
+    };
+    if gone() {
+        return Ok(());
     }
+    Err(match said.trim() {
+        "" => "로그아웃이 완료되지 않았습니다".to_string(),
+        said => said.to_string(),
+    })
 }
 
 /// One shell word, single-quoted unless it needs no quoting at all.
@@ -1913,9 +1898,7 @@ pub(crate) fn logout_headless(row: &CliLogin, program: &str, now_ms: i64) -> Res
     logout_headless_in(row, program, &home, now_ms)
 }
 
-/// The CLI's own verb, never a file removal by us: the CLI knows what else
-/// it keeps beside the credential. The verdict is the proof — a logout that
-/// exited badly but left no login behind still logged out.
+/// [`logout_headless`] against a named home, judged by the row's own proof.
 fn logout_headless_in(
     row: &CliLogin,
     program: &str,
@@ -1940,19 +1923,8 @@ fn logout_headless_in(
             ));
         }
     };
-    let output = row
-        .command(program, home)
-        .args(args)
-        .output()
-        .map_err(|error| format!("{program}을(를) 실행할 수 없습니다: {error}"))?;
-    if output.status.success() || row.verdict(Some(program), home, now_ms) != Verdict::In {
-        return Ok(());
-    }
-    let said = String::from_utf8_lossy(&output.stderr).trim().to_string();
-    Err(if said.is_empty() {
-        "로그아웃이 완료되지 않았습니다".to_string()
-    } else {
-        said
+    run_logout(program, row.command(program, home).args(args), || {
+        row.verdict(Some(program), home, now_ms) != Verdict::In
     })
 }
 
