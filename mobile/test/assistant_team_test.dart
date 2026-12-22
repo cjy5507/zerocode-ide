@@ -1212,6 +1212,28 @@ void main() {
     expect(gemini.asked, isEmpty);
   });
 
+  test('a chosen look is kept past a rename, a restart and a sign-out, and no AI is told of it', () async {
+    final worn = await post(direct, {'action': 'setTeamProfile', 'id': a.id, 'look': 'lilac.cat'});
+    expect(worn['saved'], isTrue);
+    expect(worn['teamProfiles']['looks'], {a.id: 'lilac.cat'});
+    await profile(a, name: 'North');
+    await profile(a, peer: b, mode: 'review');
+    final resumed = DirectAssistantService(store: OAuthCredentialStore(vault), threads: AssistantThreadStore(vault));
+    addTearDown(resumed.dispose);
+    await resumed.load();
+    expect(resumed.describe()['teamProfiles'], direct.describe()['teamProfiles']);
+    await resumed.disconnect(a);
+    expect(resumed.describe()['teamProfiles'], {
+      'names': isEmpty,
+      'links': isEmpty,
+      'looks': {a.id: 'lilac.cat'},
+    });
+    gemini.replies.add(geminiReply({'text': 'Hello'}));
+    await post(direct, {'action': 'send', 'text': 'Hi'});
+    await settled(direct);
+    expect(jsonEncode(gemini.asked.last.body), isNot(contains('lilac')));
+  });
+
   test('bad, stale or unsaved edits cannot change who is connected or entitled to a request', () async {
     final before = direct.key;
     await profile(a, name: 'Archive');
@@ -1226,6 +1248,10 @@ void main() {
       {'id': a.id, 'peer': a.id, 'mode': 'review'},
       {'id': b.id, 'peer': a.id, 'mode': 'not-a-mode'},
       {'id': b.id, 'peer': a.id, 'mode': 'review', 'name': 'combined'},
+      {'id': b.id, 'look': 'lilac.crown'},
+      {'id': b.id, 'look': 'sky.cat"><b>'},
+      {'id': b.id, 'look': 'sky.cat', 'name': 'combined'},
+      {'id': DirectProvider.custom.id, 'look': 'sky.cat'},
     ]) {
       final reply = await direct.apply({'action': 'setTeamProfile', 'key': direct.key, ...bad});
       expect(reply.status, isNot(200));

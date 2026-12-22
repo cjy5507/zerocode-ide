@@ -101,16 +101,12 @@
   font: var(--type-label-12);
   place-content: center;
 }
-/* Each face covers one 210-unit crop of the 1536-unit source illustration. */
-.work-house-face .work-house-art {
-  max-width: none;
-  position: absolute;
-  width: calc(100% * 1536 / 210);
-  height: auto;
-  left: var(--crop-x);
-  top: var(--crop-y);
-  translate: calc(-1 * var(--crop-x)) calc(-1 * var(--crop-y));
-}
+/* A portrait stands still: the mood is of the one who answers. */
+.work-house-face .work-zero { --zero: calc(var(--portrait, var(--work-hit)) * .84); }
+.work-house-face .work-zero :is(.work-zero-head, .work-zero-eyes) { transform: none; animation: none; }
+.work-house-face .work-zero .work-zero-eyes > i { animation: none; }
+.work-house-face .work-zero .work-zero-visor > b, .work-house-face .work-zero .work-zero-eyes > i::before,
+.work-house-face .work-zero .work-zero-eyes > i::after { opacity: 0; }
 .work-house-sheet .work-house-view, .work-house-screen {
   --house-accent: var(--signal-ready-ink);
   overflow-wrap: anywhere;
@@ -275,6 +271,18 @@
   color: var(--house-accent);
   box-shadow: inset 0 0 0 var(--rule-width) var(--house-accent);
 }
+.work-house-looks { display: grid; grid-template-columns: repeat(auto-fit, minmax(var(--work-hit), 1fr)); gap: var(--space-1); }
+.work-house-looks button {
+  min-height: calc(var(--work-hit) + var(--space-2));
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius);
+  background: var(--work-track);
+  --zero: 34px;
+}
+.work-house-looks button[aria-pressed=true] { box-shadow: inset 0 0 0 var(--accent-rule) var(--house-accent); }
 .work-house-modes {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -332,15 +340,6 @@
   white-space: nowrap;
   background: var(--surface-deck);
 }
-.work-house-person .work-symbol {
-  background: var(--work-track);
-  width: var(--work-hit);
-  height: var(--work-hit);
-  border-radius: 50%;
-  display: grid;
-  place-items: center;
-  --mark: var(--space-5);
-}
 .work-house-edge > span:last-child {
   display: block;
   background: var(--work-track);
@@ -348,8 +347,8 @@
   border-radius: var(--radius);
   font: var(--type-label-13);
 }
-.work-house-map [aria-pressed=true] :is(.work-symbol, span:last-child) { color: var(--house-accent); }
-.work-house-map [aria-pressed=true] :is(.work-symbol, .work-house-face, .work-house-edge > span) {
+.work-house-map [aria-pressed=true] > span:last-child { color: var(--house-accent); }
+.work-house-map [aria-pressed=true] :is(.work-house-face, .work-house-edge > span) {
   box-shadow: 0 0 0 var(--rule-width) var(--house-accent);
 }
 .work-house-map.work-house-list {

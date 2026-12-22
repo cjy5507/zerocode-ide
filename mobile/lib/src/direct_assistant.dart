@@ -3990,7 +3990,11 @@ class DirectAssistantService extends ChangeNotifier {
     if (_agent == null || member == null || !_credentials.containsKey(member)) return _invalid;
     final before = _book.profiles;
     final TeamProfiles? next;
-    if (body.containsKey('name')) {
+    if (body.containsKey('look')) {
+      final look = body['look'];
+      if (look is! String || ['name', 'peer', 'mode'].any(body.containsKey)) return _invalid;
+      next = before.dress(member, look);
+    } else if (body.containsKey('name')) {
       final name = body['name'];
       if (name is! String || body.containsKey('peer') || body.containsKey('mode')) return _invalid;
       next = before.rename(member, name);

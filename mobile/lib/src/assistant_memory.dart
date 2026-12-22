@@ -633,17 +633,25 @@ typedef _Pair = (DirectProvider, DirectProvider);
 /// Immutable per-turn snapshot. Display names can change without changing a
 /// connection, a saved roster, or either end of a relationship.
 class TeamProfiles {
-  const TeamProfiles() : _names = const {}, _links = const {};
-  const TeamProfiles._(this._names, this._links);
+  const TeamProfiles() : _names = const {}, _links = const {}, _looks = const {};
+  const TeamProfiles._(this._names, this._links, this._looks);
 
   final Map<DirectProvider, String> _names;
   final Map<_Pair, TeamRelation> _links;
+
+  /// The face the person gave each, as `colour.head`. It says nothing of an
+  /// account, so it outlives one.
+  final Map<DirectProvider, String> _looks;
+  static final _look = RegExp(r'^(sky|sage|peach|lilac|honey|mist)\.(antenna|bunny|cat|bare)$');
 
   static _Pair _pair(DirectProvider a, DirectProvider b) => a.id.compareTo(b.id) < 0 ? (a, b) : (b, a);
   String? nickname(DirectProvider? member) => _names[member];
   String name(DirectProvider member) => nickname(member) ?? member.label;
   TeamRelation? relation(DirectProvider a, DirectProvider b) => _links[_pair(a, b)];
-  bool get isEmpty => _names.isEmpty && _links.isEmpty;
+  bool get isEmpty => _names.isEmpty && _links.isEmpty && _looks.isEmpty;
+
+  TeamProfiles? dress(DirectProvider member, String look) =>
+      _look.hasMatch(look) ? TeamProfiles._(_names, _links, {..._looks, member: look}) : null;
 
   TeamProfiles? rename(DirectProvider member, String raw) {
     final alias = sanitizeAssistantName(raw);
@@ -656,7 +664,7 @@ class TeamProfiles {
     }
     final names = {..._names}..remove(member);
     if (alias.isNotEmpty && alias != member.label) names[member] = alias;
-    return TeamProfiles._(names, _links);
+    return TeamProfiles._(names, _links, _looks);
   }
 
   TeamProfiles? link(DirectProvider member, DirectProvider peer, String mode) {
@@ -666,7 +674,7 @@ class TeamProfiles {
     final key = _pair(member, peer);
     final links = {..._links}..remove(key);
     if (relation != null) links[key] = relation;
-    return TeamProfiles._(_names, links);
+    return TeamProfiles._(_names, links, _looks);
   }
 
   TeamProfiles only(Iterable<DirectProvider> providers) {
@@ -675,7 +683,7 @@ class TeamProfiles {
     final names = {..._names}..removeWhere((p, _) => !people.contains(p));
     final links = {..._links}..removeWhere((pair, _) => !people.contains(pair.$1) || !people.contains(pair.$2));
     if (names.length == _names.length && links.length == _links.length) return this;
-    return TeamProfiles._(names, links);
+    return TeamProfiles._(names, links, _looks);
   }
 
   Iterable<({DirectProvider a, DirectProvider b, TeamRelation mode})> get links =>
@@ -686,6 +694,7 @@ class TeamProfiles {
     'links': [
       for (final edge in links) {'a': edge.a.id, 'b': edge.b.id, 'mode': edge.mode.name},
     ],
+    if (_looks.isNotEmpty) 'looks': {for (final entry in _looks.entries) entry.key.id: entry.value},
   };
 
   static TeamProfiles fromJson(Object? data) {
@@ -696,6 +705,14 @@ class TeamProfiles {
         final member = DirectProvider.byId(entry.key);
         if (member != null && entry.value is String) {
           profiles = profiles.rename(member, entry.value as String) ?? profiles;
+        }
+      }
+    }
+    if (data['looks'] case final Map looks) {
+      for (final entry in looks.entries) {
+        final member = DirectProvider.byId(entry.key);
+        if (member != null && entry.value is String) {
+          profiles = profiles.dress(member, entry.value as String) ?? profiles;
         }
       }
     }

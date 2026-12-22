@@ -235,8 +235,9 @@ and server.
 Tap the assistant's face above a phone conversation to open its home.
 The bookshelf opens memory and naming settings. The desk shows the latest
 answer, and the table shows the team's exchanges. Use **Replay today** to
-review today's messages in this conversation. Use **⋯ › Names & roles**
-to set nicknames, or clear a nickname to use the provider name.
+review today's messages in this conversation. Use **⋯ › Bot style & names**
+to choose a colour and a head for each AI and to set nicknames, or clear a
+nickname to use the provider name. A look stays when its account is signed out.
 Tap a connection to choose how the pair works together.
 Larger teams show the selected member's connections in a list.
 

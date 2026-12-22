@@ -320,14 +320,19 @@ self.phoneAssistant = function phoneAssistant(context) {
   }
 
   // Zero as in the picture of its home, seen from the front and drawn in CSS so
-  // that it can look, nod and speak. What it does is the page's mood alone.
-  function robot(kin) {
+  // that it can look, nod and speak. What it does is the page's mood alone, and
+  // how it looks is what the person chose for that AI.
+  function robot(id) {
     const face = node("span", "work-zero", node("span", "work-zero-head", node("i"),
       node("span", "work-zero-shell", node("span", "work-zero-visor",
         node("span", "work-zero-eyes", node("i"), node("i")), node("b")))));
     face.setAttribute("aria-hidden", "true");
-    if (kin) face.dataset.kin = kin;
+    if (id && hasHome()) dress(face, id);
     return face;
+  }
+  function dress(face, id) {
+    face.dataset.of = id;
+    face.dataset.look = home.look(id);
   }
 
   // Told by what the page already knows. The words for it stay beside it.
@@ -344,7 +349,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   function seatZero() {
     const head = hasHome() && (stream || !unanswered && [...log.querySelectorAll('[data-role="assistant"]')].at(-1))?.firstElementChild;
     if (!head) return zero.remove();
-    zero.dataset.kin = home.kin(head.querySelector(".work-bot-name")?.dataset.via || binding.agent);
+    dress(zero, head.querySelector(".work-bot-name")?.dataset.via || binding.agent);
     if (zero.parentNode !== head) head.prepend(zero);
   }
 
@@ -982,7 +987,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   const placeholderName = () => isPairedIde() ? `${chosen().name} (${t("assistant.onIde")})` : speakerName();
   const home = device ? self.phoneTeamHome?.(context, {
     binding: () => binding, people: () => [chosen(), ...teammates()], teamStamp,
-    name: displayName, alias, rename, personalize: () => personalize(), memoryRow, threads, chooseTeam, accounts, activeTeam: () => activeTeam(),
+    name: displayName, alias, rename, personalize: () => personalize(), memoryRow, threads, chooseTeam, accounts, activeTeam: () => activeTeam(), robot,
     events: () => turns, report: () => teamReport?.data ?? lastReport, attachComparison,
     card: data => teamCard(data, true),
     busy: () => pending || waiting || asking || listening || liveVoice,
@@ -995,6 +1000,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       binding.teamProfiles = value.teamProfiles;
       paintInput();
       if (change.id === binding.agent && "name" in change) paintTitle();
+      if (change.look) for (const face of root.querySelectorAll(".work-zero[data-of]")) dress(face, face.dataset.of);
       return "";
     },
   }) : null;
@@ -1027,7 +1033,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     const name = displayName();
     if (!hasHome() && !nameable()) return node("h2", "work-subheading", name);
     const label = node("span", "work-options-label", name);
-    title = button("work-chat-name", hasHome() ? robot(home.kin(binding.agent)) : label, hasHome() ? openHome : rename);
+    title = button("work-chat-name", hasHome() ? robot(binding.agent) : label, hasHome() ? openHome : rename);
     title.setAttribute("aria-label", titleAction(name));
     if (!hasHome()) return node("h2", "work-subheading", title);
     title.append(icon("house"));
@@ -5138,7 +5144,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   // Under a question no answer came to, or a reply that broke off. Only the
   // person sends it again.
   function unansweredRow() {
-    return node("aside", "work-learned", ...(hasHome() ? [robot(home.kin(binding.agent))] : []), node("span", "work-body", t(unanswered)),
+    return node("aside", "work-learned", ...(hasHome() ? [robot(binding.agent)] : []), node("span", "work-body", t(unanswered)),
       button("work-link", t("assistant.again"), once(askAgain)));
   }
 
@@ -5149,7 +5155,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     place(requests, card ? [card.node] : []);
     if (!turns.length && !live && !waiting && !asking) {
       if (!seen) return log.replaceChildren();
-      const hero = node("div", "work-greeting", robot(hasHome() && home.kin(binding.agent)), node("h3", "", t("assistant.hello")),
+      const hero = node("div", "work-greeting", robot(binding.agent), node("h3", "", t("assistant.hello")),
         node("p", "work-sub", t(device ? "assistant.voiceHint" : "assistant.separate")));
       const shortcuts = node("div", "work-choices");
       // A starter is editable. Only Send requests a tool, and the system

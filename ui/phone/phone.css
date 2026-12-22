@@ -1894,8 +1894,11 @@ body.work-mode:is([data-view="assistant"], [data-view="settings"]) #phone-list-e
   width: var(--zero, var(--space-6));
   aspect-ratio: 1;
 }
-.work-zero[data-kin="sage"] { --zero-skin: #acc6a3; --zero-shade: #748f6d; }
-.work-zero[data-kin="peach"] { --zero-skin: #efb899; --zero-shade: #c07f60; }
+.work-zero[data-look^="sage."] { --zero-skin: #acc6a3; --zero-shade: #748f6d; }
+.work-zero[data-look^="peach."] { --zero-skin: #efb899; --zero-shade: #c07f60; }
+.work-zero[data-look^="lilac."] { --zero-skin: #cbb8ea; --zero-shade: #8d76b8; }
+.work-zero[data-look^="honey."] { --zero-skin: #f1d184; --zero-shade: #bb913f; }
+.work-zero[data-look^="mist."] { --zero-skin: #dcdcd8; --zero-shade: #94948f; }
 .work-zero span, .work-zero i, .work-zero b { position: absolute; display: block; }
 .work-zero-head { inset: 0; transform-origin: 50% 88%; transition: transform 280ms var(--dot-ease); }
 /* Both ear pads in one piece, behind the shell. */
@@ -1906,7 +1909,7 @@ body.work-mode:is([data-view="assistant"], [data-view="settings"]) #phone-list-e
   border-radius: 28% / 50%;
   background: linear-gradient(#f6e2cf, #cfae93);
 }
-/* What grows on its head: an antenna, ears, or nothing. */
+/* What grows on its head: an antenna, a rabbit's or a cat's ears, or nothing. */
 .work-zero-head > i { inset: 0 0 72%; }
 .work-zero-head > i::before { content: ""; position: absolute; inset: 40% 47.5% -20%; background: var(--zero-shade); }
 .work-zero-head > i::after {
@@ -1917,15 +1920,23 @@ body.work-mode:is([data-view="assistant"], [data-view="settings"]) #phone-list-e
   border-radius: 50%;
   background: radial-gradient(circle at 36% 30%, #fff 0, var(--zero-skin) 46%, var(--zero-shade) 115%);
 }
-.work-zero[data-kin="sage"] .work-zero-head > i { display: none; }
-.work-zero[data-kin="peach"] .work-zero-head > i::before, .work-zero[data-kin="peach"] .work-zero-head > i::after {
+.work-zero[data-look$=".bare"] .work-zero-head > i { display: none; }
+.work-zero[data-look$=".bunny"] .work-zero-head > i::before, .work-zero[data-look$=".bunny"] .work-zero-head > i::after {
   inset: -6% 50% -30% 30%;
   aspect-ratio: auto;
   border-radius: 50%;
   background: linear-gradient(100deg, var(--zero-skin) 40%, var(--zero-shade) 130%);
   transform: rotate(-12deg);
 }
-.work-zero[data-kin="peach"] .work-zero-head > i::after { inset-inline: 50% 30%; transform: rotate(20deg); }
+.work-zero[data-look$=".bunny"] .work-zero-head > i::after { inset-inline: 50% 30%; transform: rotate(20deg); }
+.work-zero[data-look$=".cat"] .work-zero-head > i::before, .work-zero[data-look$=".cat"] .work-zero-head > i::after {
+  inset: 22% 60% -62% 11%;
+  aspect-ratio: auto;
+  border-radius: 18% 70% 30% 40%;
+  background: linear-gradient(120deg, var(--zero-skin) 40%, var(--zero-shade) 130%);
+  transform: rotate(-4deg);
+}
+.work-zero[data-look$=".cat"] .work-zero-head > i::after { inset-inline: 60% 11%; border-radius: 70% 18% 40% 30%; transform: rotate(4deg); }
 .work-zero-shell {
   inset: 19% 8% 7%;
   border-radius: 50% 50% 47% 47% / 57% 57% 43% 43%;

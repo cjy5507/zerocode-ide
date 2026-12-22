@@ -4776,7 +4776,7 @@ export async function testPhonePage(browser, ok) {
           const seats = [...root.querySelectorAll(".work-log .work-zero")];
           const eyes = seats[0]?.querySelector(".work-zero-eyes");
           const moving = root.getAnimations({ subtree: true }).filter((one) => one.effect.target.closest(".work-zero"));
-          return { mood: root.dataset.mood, seats: seats.length, kin: seats[0]?.dataset.kin,
+          return { mood: root.dataset.mood, seats: seats.length, look: seats[0]?.dataset.look,
             last: !!seats[0] && [...root.querySelectorAll('.work-log [data-role="assistant"], .work-stream')].at(-1)?.contains(seats[0]),
             pose: eyes && getComputedStyle(eyes).transform, moving: moving.length,
             forever: moving.filter((one) => one.playState === "running" && one.effect.getTiming().iterations === Infinity).length,
@@ -4791,7 +4791,7 @@ export async function testPhonePage(browser, ok) {
           await answer(path, 200, { ...agent, page: { events: [], next: 0, status: "idle", live: "" } });
           const hello = await face();
           ok(says("the greeting shows the face of the AI in use, and nothing of it goes on without end"), hello.mood === "rest" &&
-            hello.seats === 1 && hello.kin === await page.locator(".work-chat-name .work-zero").getAttribute("data-kin") &&
+            hello.seats === 1 && hello.look === await page.locator(".work-chat-name .work-zero").getAttribute("data-look") &&
             hello.forever === 0 && hello.hidden, JSON.stringify(hello));
 
           await page.locator(".work-private .work-entry").fill("점심 추천해 줘");
@@ -4824,6 +4824,54 @@ export async function testPhonePage(browser, ok) {
           ok(says("an answer that did not come leaves one tired face beside the way to ask again"), lost.mood === "trouble" && lost.seats === 1 &&
             await page.locator(".work-learned .work-zero").count() === 1 && lost.forever === 0 && !phone.faults.length,
             JSON.stringify({ lost, faults: phone.faults }));
+        } finally { await phone.close(); }
+      }
+    });
+
+    await scene(ok, "Each AI wears the look its person gave it, everywhere at once", async () => {
+      const path = "/api/assistant";
+      const providers = [{ id: "direct:anthropic", name: "Claude" }, { id: "direct:gemini", name: "Gemini" }, { id: "direct:openai", name: "OpenAI" },
+        { id: "direct:openrouter", name: "OpenRouter" }];
+      const agent = { ...atHome, key: "looks", scope: "looks", direct: true, automation: true, name: "", defaultName: "제로", nameMax: 32,
+        agent: "direct:openai", providers };
+      const talk = [{ role: "user", text: "안녕", at: NOW }, { role: "assistant", text: "안녕하세요.", at: NOW }];
+      for (const [locale, colorScheme] of [["ko-KR", "dark"], ["en-US", "light"], ["ja-JP", "dark"], ["zh-CN", "light"], ["es-ES", "dark"]]) {
+        const phone = await appPhone(browser, { bundle, viewport: { width: 320, height: 640 }, locale, colorScheme, touch: true });
+        const { page, answer, sent } = phone;
+        const sheet = page.locator("dialog.work-house-sheet[open]");
+        const looks = () => page.evaluate(() => Object.fromEntries([".work-chat-name", ".work-log"]
+          .map((one) => [one, document.querySelector(one + " .work-zero")?.dataset.look])));
+        const crew = () => page.locator(".work-chat-crew .work-zero").evaluateAll((all) => all.map((one) => one.dataset.look));
+        const asked = async () => (await sent()).filter((one) => one.body?.action === "setTeamProfile").map((one) => one.body);
+        try {
+          await answer("/api/status", 200, { name: "PC" });
+          await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, assistant: agent });
+          await page.locator('.work-nav button[data-tab="assistant"]').tap();
+          await answer(path, 200, { ...agent, page: { events: talk, next: 2, status: "idle", live: "" } });
+          const first = await crew();
+          ok(locale + " until then each has a face of its own", first.length === 3 && new Set(first).size === 3 &&
+            (await page.locator(".work-chat-crew").innerText()).includes("+1"), JSON.stringify(first));
+          await fromMenu(page, "team.profiles");
+          const colours = sheet.locator(".work-house-looks").first().locator("button"), heads = sheet.locator(".work-house-looks").last().locator("button");
+          ok(locale + " six colours and four heads are named and take a thumb", await colours.count() === 6 && await heads.count() === 4 &&
+            await sheet.evaluate((el) => el.scrollWidth <= el.clientWidth && [...el.querySelectorAll(".work-house-looks button")]
+              .every((one) => one.offsetWidth >= 44 && one.offsetHeight >= 44 && one.getAttribute("aria-label") && !one.getAttribute("aria-label").includes("team."))) &&
+            await sheet.locator('.work-house-looks [aria-pressed="true"]').count() === 2);
+          await sheet.getByRole("button", { name: await said(page, "team.colour.lilac"), exact: true }).tap();
+          const head = (await looks())[".work-chat-name"].split(".")[1];
+          const [change] = await asked();
+          ok(locale + " a colour goes out alone and keeps the head", change.id === agent.agent && change.look === "lilac." + head &&
+            JSON.stringify(Object.keys(change).sort()) === '["action","id","key","look"]', JSON.stringify(change));
+          await answer(path, 200, { ...agent, key: "looks-2", saved: true, page: null, teamProfiles: { names: {}, links: [], looks: { [agent.agent]: change.look } } });
+          const now = await looks();
+          ok(locale + " the header, the chat, the team and the sheet change with it", now[".work-chat-name"] === change.look && now[".work-log"] === change.look &&
+            (await crew())[0] === change.look && await sheet.locator('.work-house-person[aria-pressed="true"] .work-zero').getAttribute("data-look") === change.look &&
+            (await sheet.innerText()).includes(await said(page, "team.lookSaved")), JSON.stringify(now));
+          await sheet.getByRole("button", { name: await said(page, "team.head.cat"), exact: true }).tap();
+          ok(locale + " a head keeps the colour", (await asked()).at(-1).look === "lilac.cat");
+          await answer(path, 200, { ...agent, key: "looks-2", saved: false, page: null, teamProfiles: { names: {}, links: [], looks: { [agent.agent]: change.look } } });
+          ok(locale + " and one that was not kept says so and changes nothing", (await sheet.innerText()).includes(await said(page, "team.saveFailed")) &&
+            (await looks())[".work-chat-name"] === change.look && !phone.faults.length, phone.faults.join("\n"));
         } finally { await phone.close(); }
       }
     });
