@@ -4,7 +4,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   "use strict";
 
   const { t, lang, node, button, entry, issue, sheet, dismiss, empty, device, request,
-    isOffline, pace, seeWork, permissions, clock, refresh, icon, place, prose, smooth, follower, haptic, once } = context;
+    isOffline, pace, seeWork, permissions, clock, when, refresh, icon, place, prose, smooth, follower, haptic, once } = context;
   // A spoken chunk fits well under the native bridge's byte limit and
   // finishes before its reply timeout, including on slow system voices.
   const SPOKEN_CHARS = 140;
@@ -1059,9 +1059,9 @@ self.phoneAssistant = function phoneAssistant(context) {
     if (device) shortcuts.push(["hub.title", () => openConnectionsHub("mcp"), "hub"]);
     if (agent || (!standalone && !binding?.direct)) shortcuts.push([...controls, "settings"]);
     const header = node("header", "work-line work-chat-head");
-    if (standalone && device) {
-      header.append(button("work-icon work-home", t("assistant.home"), () => device("home"), "back", true));
-    }
+    const start = () => device("home");
+    if (hasHome()) header.append(button("work-icon work-past", t("assistant.threads"), threads, "history", true));
+    else if (standalone && device) header.append(button("work-icon work-home", t("assistant.home"), start, "back", true));
     header.append(heading());
     if (pick && !binding.direct) header.append(pick);
     hubBtn = null;
@@ -1070,9 +1070,10 @@ self.phoneAssistant = function phoneAssistant(context) {
       crew.append(icon("edit"));
       crew.setAttribute("aria-label", t("team.profiles"));
       const menu = () => {
-        const rows = shortcuts.map(([word, run, glyph]) => button("work-choice", t(word), () => { dismiss(); run(); }, glyph));
-        rows.splice(2, 0, ...memoryRow());
-        sheet(t("team.actions"), ...rows);
+        const row = ([word, run, glyph]) => button("work-choice", t(word), () => { dismiss(); run(); }, glyph);
+        const [first, ...rest] = shortcuts.filter(([word]) => word !== "assistant.threads");
+        if (standalone) rest.push(["assistant.home", start, "back"]);
+        sheet(t("team.actions"), row(first), ...memoryRow(), ...rest.map(row));
       };
       hubBtn = button("work-icon work-hub-btn work-chat-more", t("team.actions"), menu, "more", true);
       header.append(crew, hubBtn);
@@ -4768,7 +4769,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   async function threads() {
     if (pending) return;
     const list = node("div", "work-threads");
-    sheet(t("assistant.threads"), list, button("work-choice", t("assistant.clearChat"), clearChat, "close"));
+    sheet(t("assistant.threads"), button("work-choice", t("assistant.newChat"), newChat, "newChat"), list);
     const value = await threadAction({ action: "threads" });
     if (value && list.isConnected) fillThreads(list, value.threads ?? []);
   }
@@ -4776,11 +4777,16 @@ self.phoneAssistant = function phoneAssistant(context) {
   function fillThreads(list, rows) {
     if (!rows.length) return list.replaceChildren(empty(t("assistant.noThreads")));
     list.replaceChildren(...rows.map((row) => {
-      const open = button("work-choice", node("span", "work-body", row.title || t("assistant.untitled"),
-        node("span", "work-sub", row.current ? t("assistant.current") : clock(row.at))),
-      () => row.current ? dismiss() : void threadAction({ action: "openThread", id: row.id }), row.current ? "ok" : "assistant");
+      const ai = binding.providers?.find((one) => one.id === row.agent);
+      const about = [ai && teamName(ai), row.last].filter(Boolean).join(" · ");
+      const open = button("work-choice", node("span", "work-body",
+        node("span", "work-line", node("strong", "", row.title || t("assistant.untitled")),
+          node("span", "work-sub", row.current ? t("assistant.current") : when(row.at))),
+        ...about ? [node("span", "work-sub", about)] : []),
+      () => row.current ? dismiss() : void threadAction({ action: "openThread", id: row.id }));
+      if (row.current) open.setAttribute("aria-current", "true");
       const item = node("div", "work-line work-thread", open);
-      item.append(button("work-icon", t("assistant.deleteThread"), once(() => deleteThread(row, list)), "close", true));
+      item.append(button("work-icon", t("assistant.deleteThread"), once(() => deleteThread(row, list)), "trash", true));
       item.dataset.thread = row.id;
       return item;
     }));
@@ -4795,6 +4801,9 @@ self.phoneAssistant = function phoneAssistant(context) {
     if (!value) return;
     haptic?.("light");
     if (list.isConnected) {
+      // The list keeps its height: the rows below move up, nothing drops
+      // under the finger, and the undo bar has the room left at the end.
+      list.style.minHeight = `${list.offsetHeight}px`;
       fillThreads(list, value.threads ?? []);
       const next = list.children[Math.min(at, list.children.length - 1)]?.querySelector("button");
       (next ?? list.closest("dialog")?.querySelector("button"))?.focus();
@@ -4827,13 +4836,6 @@ self.phoneAssistant = function phoneAssistant(context) {
     (open ?? root).append(bar);
     open?.addEventListener("close", move, { once: true });
     dismissToast = end;
-  }
-
-  async function clearChat() {
-    if (pending) return;
-    haptic?.("light");
-    clearStorage(true);
-    await threadAction({ action: "clearThread" });
   }
 
   // The person names their assistant: one line, as long as the phone keeps

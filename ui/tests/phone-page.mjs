@@ -4935,9 +4935,10 @@ export async function testPhonePage(browser, ok) {
         await page.locator("dialog.work-house-sheet .work-icon").last().click();
         await page.locator("dialog.work-house-sheet").waitFor({state:"detached"});
         await page.locator('.work-nav [data-tab="assistant"]').click();
+        const past=await page.locator(".work-chat-head .work-past").isVisible();
         await page.locator(".work-chat-more").click();
         ok("history, tools, access and new chat stay reachable, no provider is called by the room",
-          !await screen.count() && await page.locator("dialog[open] .work-choice").count()===4 &&
+          !await screen.count() && past && await page.locator("dialog[open] .work-choice").count()===3 &&
           !(await sent()).some(row=>row.body?.action==="send") && !phone.faults.length,phone.faults.join("\n"));
       } finally { await phone.close(); }
     });
@@ -6592,11 +6593,11 @@ export async function testPhonePage(browser, ok) {
         const standing = await page.locator(".work-toast").count();
         await page.clock.runFor(5000);
         ok("the undo bar stands for 5 s, then goes", standing === 1 && (await page.locator(".work-toast").count()) === 0);
-        await (await role("assistant.clearChat")).click();
+        await page.locator(".work-sheet").getByRole("button", { name: await said(page, "assistant.newChat"), exact: true }).click();
         await answer(endpoint, 200, bound("m3", "s3"));
         await answer(endpoint, 200, { ...mobile, name: named, key: "m3", scope: "s3", page: quiet() });
-        ok("clearing the chat starts an empty conversation and closes the sheet",
-          (await actions("clearThread")).length === 1 && (await page.locator("dialog.work-sheet").count()) === 0);
+        ok("a new conversation begins from the history as well, and closes it",
+          (await actions("newThread")).length === 2 && (await page.locator("dialog.work-sheet").count()) === 0);
 
         // One control, with supporting detail available on demand.
         await fresh();
@@ -7022,7 +7023,7 @@ export async function testPhonePage(browser, ok) {
 
     /* An undo bar belongs to the last delete: a second delete, a sheet that
      * closes or a conversation that moves never brings an older one back. */
-    await scene(ok, "v1.1.219 Mobile: only the last delete's undo bar stands; closing the sheet, clearing or opening a conversation brings no older one back", async () => {
+    await scene(ok, "v1.1.219 Mobile: only the last delete's undo bar stands; closing the sheet, starting or opening a conversation brings no older one back", async () => {
       const phone = await appPhone(browser, { bundle });
       const { page, answer, sent } = phone;
       const endpoint = "/api/assistant";
@@ -7061,45 +7062,130 @@ export async function testPhonePage(browser, ok) {
         await answer(endpoint, 200, { ...mobile, page: quiet() });
 
         await history("m1", "s1", rows);
-        // Top down: the sheet sits on the bottom edge, so a row above a deleted
-        // one drops into its place, where a second tap that quick is a double tap.
-        await remove("m1", "s1", "t1", pick("t2", "t3", "t4"));
-        await remove("m1", "s1", "t2", pick("t3", "t4"));
+        // Bottom up: the row under a deleted one moves up into its place,
+        // where a second tap that quick is a double tap.
+        const above = () => page.evaluate(() => [...document.querySelectorAll('.work-sheet > .work-choice, [data-thread="t1"]')]
+          .map((el) => el.getBoundingClientRect().top));
+        const stood = await above();
+        await remove("m1", "s1", "t2", pick("t1", "t3", "t4"));
+        ok("a deleted row leaves what stands above it where it was", JSON.stringify(await above()) === JSON.stringify(stood),
+          JSON.stringify({ stood, now: await above() }));
+        await remove("m1", "s1", "t1", pick("t3", "t4"));
         const inSheet = await page.locator(".work-sheet .work-toast").count();
         await page.keyboard.press("Escape");
         await page.locator("dialog.work-sheet").waitFor({ state: "detached" });
         await tasks();
         const afterClose = await bars();
         await page.locator(".work-toast").getByRole("button").click();
-        await answer(endpoint, 200, bound("m1", "s1", { threads: pick("t2", "t3", "t4") }));
+        await answer(endpoint, 200, bound("m1", "s1", { threads: pick("t1", "t3", "t4") }));
         ok("deleting A then B leaves one undo bar, and closing the sheet brings back B's alone",
-          inSheet === 1 && afterClose === 1 && JSON.stringify(await restores()) === '["t2"]',
+          inSheet === 1 && afterClose === 1 && JSON.stringify(await restores()) === '["t1"]',
           JSON.stringify({ inSheet, afterClose, restores: await restores() }));
 
-        await history("m1", "s1", pick("t2", "t3", "t4"));
-        await remove("m1", "s1", "t3", pick("t2", "t4"));
-        const beforeClear = await bars();
-        await (await role("assistant.clearChat")).click();
+        await history("m1", "s1", pick("t1", "t3", "t4"));
+        await remove("m1", "s1", "t3", pick("t1", "t4"));
+        const beforeNew = await bars();
+        await page.locator(".work-sheet").getByRole("button", { name: await said(page, "assistant.newChat"), exact: true }).click();
         await answer(endpoint, 200, bound("m2", "s2"));
         await answer(endpoint, 200, { ...mobile, key: "m2", scope: "s2", page: quiet() });
         await page.locator("dialog.work-sheet").waitFor({ state: "detached" });
         await tasks();
-        ok("a delete, then clearing the chat: no undo bar comes back on the new conversation",
-          beforeClear === 1 && (await bars()) === 0, JSON.stringify({ beforeClear, after: await bars() }));
+        ok("a delete, then a new conversation: no undo bar comes back on it",
+          beforeNew === 1 && (await bars()) === 0, JSON.stringify({ beforeNew, after: await bars() }));
 
-        // The bar stands over the sheet's last row: the one opened is the top one.
         await history("m2", "s2", pick("t4", "t5", "t6"));
         await remove("m2", "s2", "t6", pick("t4", "t5"));
         const beforeOpen = await bars();
-        await list.locator('[data-thread="t4"] .work-choice').click();
+        ok("the undo bar stands over no row", await page.evaluate(() => {
+          const bar = document.querySelector(".work-sheet .work-toast").getBoundingClientRect();
+          return [...document.querySelectorAll(".work-sheet .work-choice")].every((row) => row.getBoundingClientRect().bottom <= bar.top);
+        }));
+        await list.locator('[data-thread="t5"] .work-choice').click();
         await answer(endpoint, 200, bound("m3", "s4"));
         await answer(endpoint, 200, { ...mobile, key: "m3", scope: "s4", page: quiet() });
         await page.locator("dialog.work-sheet").waitFor({ state: "detached" });
         await tasks();
         ok("a delete, then opening another conversation: no undo bar comes back on it",
           beforeOpen === 1 && (await bars()) === 0, JSON.stringify({ beforeOpen, after: await bars() }));
+        // The conversation on screen goes like any other, and comes back the same way.
+        const open = { ...rows[0], current: true };
+        await history("m3", "s4", [open, ...pick("t4", "t5")]);
+        await list.locator('[data-thread="t1"] .work-icon').click();
+        await answer(endpoint, 200, bound("m4", "s5", { threads: pick("t4", "t5") }));
+        await answer(endpoint, 200, { ...mobile, key: "m4", scope: "s5", page: quiet() });
+        await page.locator("dialog.work-sheet").waitFor({ state: "detached" });
+        await tasks();
+        const overEmpty = await bars();
+        await page.locator(".work-toast").getByRole("button").click();
+        await answer(endpoint, 200, bound("m5", "s6", { threads: [open, ...pick("t4", "t5")] }));
+        await answer(endpoint, 200, { ...mobile, key: "m5", scope: "s6",
+          page: { next: 1, events: [{ role: "user", text: "대화 1의 질문" }], status: "idle", skipped: false, live: "" } });
+        ok("deleting the conversation on screen leaves an empty one with its undo, and the undo brings it back",
+          overEmpty === 1 && (await restores()).at(-1) === "t1" && (await bars()) === 0 &&
+          (await page.locator(".work-private .work-log").innerText()).includes("대화 1의 질문"), JSON.stringify({ overEmpty }));
         ok("C: the undo scenes raised no page errors", !phone.faults.length, JSON.stringify(phone.faults));
       } finally { await phone.close(); }
+    });
+
+    /* The phone's own assistant keeps its past chats one tap away: where the
+     * way back to the first screen was, which is now the last row of the menu. */
+    await scene(ok, "past chats are one tap away, and each says what it was about, what was asked last and when", async () => {
+      const day = 86_400_000;
+      const midnight = new Date(NOW).setHours(0, 0, 0, 0);
+      const rows = [
+        { id: "t0", title: "강릉 1박 2일 일정", last: "비 오면 갈 곳도 넣어 줘", at: NOW, count: 4, current: true },
+        { id: "t1", title: "실적 발표일이 언제야?", at: midnight, count: 2, current: false },
+        { id: "t2", title: "감기약 간격", agent: "direct:openai", at: midnight - 1, count: 2, current: false },
+        { id: "t3", title: "회의록 요약", last: "표로 바꿔 줘", agent: "direct:openai", at: midnight - day - 1, count: 4, current: false },
+        { id: "t4", title: "연말정산 서류", at: midnight - 400 * day, count: 2, current: false },
+      ];
+      const mine = { ...mobile, providers: [...mobile.providers, { id: "direct:openai", name: "OpenAI" }],
+        teamProfiles: { names: {}, links: [] }, teamRelations: [] };
+      for (const [width, colorScheme] of [[320, "dark"], [390, "light"]]) {
+        const phone = await appPhone(browser, { bundle, viewport: { width, height: 780 }, colorScheme });
+        const { page, answer, sent } = phone;
+        const endpoint = "/api/assistant";
+        const press = async (key) => (await page.getByRole("button", { name: await said(page, key), exact: true })).click();
+        try {
+          await answer("/api/status", 200, { appProtocol: 1, standalone: true });
+          await answer("/api/panes", 200, { workVersion: 2, now: NOW, panes: [], standalone: true, assistant: mine });
+          await answer(endpoint, 200, { ...mine, page: quiet() });
+          const name = page.locator(".work-chat-name strong, .work-chat-name span").first();
+          ok(`${width}: the name in the header is not cut`, await name.evaluate((el) => el.scrollWidth <= el.clientWidth) &&
+            !await sideways(page), await name.innerText());
+          await press("assistant.threads");
+          await answer(endpoint, 200, { ...mine, threads: rows, page: null });
+          const list = page.locator(".work-sheet .work-threads");
+          const words = await list.locator(".work-thread").evaluateAll((all) => all.map((one) =>
+            [...one.querySelectorAll("strong, .work-sub")].map((el) => el.textContent)));
+          const date = (at, year) => page.evaluate(([ms, more]) => new Date(ms).toLocaleDateString(document.documentElement.lang,
+            { year: more ? "numeric" : undefined, month: "short", day: "numeric" }), [at, year]);
+          const sameYear = new Date(rows[3].at).getFullYear() === new Date(NOW).getFullYear();
+          ok(`${width}: a row holds the title, another AI's name, the last question where there is one, and the time, yesterday or the date`,
+            JSON.stringify(words) === JSON.stringify([
+              [rows[0].title, await said(page, "assistant.current"), rows[0].last],
+              [rows[1].title, await page.evaluate((ms) => new Date(ms).toLocaleTimeString("ko", { hour: "2-digit", minute: "2-digit" }), midnight)],
+              [rows[2].title, "어제", "OpenAI"], [rows[3].title, await date(rows[3].at, !sameYear), "OpenAI · 표로 바꿔 줘"],
+              [rows[4].title, await date(rows[4].at, true)],
+            ]), JSON.stringify(words));
+          ok(`${width}: only the conversation on screen is marked, every target is large enough and nothing runs off the side`,
+            JSON.stringify(await list.locator("[aria-current]").evaluateAll((all) => all.map((one) => one.closest(".work-thread").dataset.thread))) === '["t0"]' &&
+            !(await smallControls(page)).length && !await sideways(page), JSON.stringify(await smallControls(page)));
+          await shootMobile(page, `history-${width}-${colorScheme}`);
+          await list.locator('[data-thread="t0"] .work-choice').click();
+          await page.locator("dialog.work-sheet").waitFor({ state: "detached" });
+          ok(`${width}: the one on screen just closes the list`, !(await sent()).some((m) => m.body?.action === "openThread"));
+
+          await press("team.actions");
+          const menu = page.locator("dialog.work-sheet[open] .work-choice");
+          const listed = await menu.allInnerTexts();
+          ok(`${width}: the menu does not list the history twice, and ends with the way to the first screen`,
+            !listed.some((one) => one.includes("기록")) && listed.at(-1).trim() === await said(page, "assistant.home"), JSON.stringify(listed));
+          await menu.last().click();
+          ok(`${width}: which goes there`, (await sent()).some((m) => m.method === "DEVICE" && m.path === "home"));
+          ok(`${width}: the history raised no page errors`, !phone.faults.length, phone.faults.join("\n"));
+        } finally { await phone.close(); }
+      }
     });
 
     /* One Mobile tab for every provider: a PC's assistant gets the same name,

@@ -1265,9 +1265,9 @@ typedef PhoneCuStopper = Future<String> Function();
 /// and `read` pages of the conversation. A direct binding adds `waitMs` to a
 /// read, `confirmTool` / `cancelTool` for a card, the automation preference
 /// (`tools`, `setAutomation`), the conversations it keeps (`threads`, `newThread`,
-/// `openThread`, `deleteThread`, `restoreThread`, `clearThread`), the
-/// assistant's name (`rename`) and the notes (`forgetAll`). Tokens and keys
-/// never leave this object: no reply to the page carries one.
+/// `openThread`, `deleteThread`, `restoreThread`), the assistant's name
+/// (`rename`) and the notes (`forgetAll`). Tokens and keys never leave this
+/// object: no reply to the page carries one.
 class DirectAssistantService extends ChangeNotifier {
   DirectAssistantService({
     required OAuthCredentialStore store,
@@ -2606,7 +2606,7 @@ class DirectAssistantService extends ChangeNotifier {
         if (thread == null) return _refuse('thread-gone');
         // It goes on with the AI it was with. One whose account is gone is
         // here to be read: only the next question hands it to this AI.
-        _show(_credentials.keys.where((one) => _isWith(thread, one)).firstOrNull ?? _agent, thread);
+        _show(_otherAi(thread) ?? _agent, thread);
         _keepOpen();
         _persist();
         return _ok(null, {..._access(), ..._teamDirectory()});
@@ -2614,18 +2614,21 @@ class DirectAssistantService extends ChangeNotifier {
         return _deleteThread(body['id']);
       case 'restoreThread':
         return _restoreThread(body['id']);
-      case 'clearThread':
-        _book.threads.remove(_thread);
-        _begin(_blank());
-        _persist();
-        return _ok(null);
     }
     return _invalid;
   }
 
   List<Map<String, Object?>> _threadList() => [
     for (final thread in [..._book.threads]..sort((a, b) => b.at.compareTo(a.at)))
-      {'id': thread.id, 'title': thread.title, 'at': thread.at, 'count': thread.log.length, 'current': thread == _thread},
+      {
+        'id': thread.id,
+        'title': thread.title,
+        'last': ?thread.last,
+        'agent': ?_otherAi(thread)?.id,
+        'at': thread.at,
+        'count': thread.log.length,
+        'current': thread == _thread,
+      },
   ];
 
   Future<Reply> _setAutomation(Map<String, dynamic> body) async {
@@ -2724,6 +2727,10 @@ class DirectAssistantService extends ChangeNotifier {
   // Whether [provider]'s account wrote in [thread] last.
   bool _isWith(AssistantThread thread, DirectProvider? provider) =>
       thread.account != null && thread.account == _accountOf(thread, _credentials[provider]);
+
+  // The signed-in AI [thread] goes on with, when that is not the one in use.
+  DirectProvider? _otherAi(AssistantThread thread) =>
+      _credentials.keys.where((one) => one != _agent && _isWith(thread, one)).firstOrNull;
 
   /// [thread] on screen from here: the stream and any card of the one
   /// before end, and the page reads it again from its start.

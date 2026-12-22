@@ -668,6 +668,15 @@
     return new Date(ms).toLocaleTimeString(lang, { hour: "2-digit", minute: "2-digit" });
   }
 
+  // As a messenger dates a chat: the time today, "yesterday", then the date.
+  function when(ms) {
+    const days = Math.round((new Date().setHours(0, 0, 0, 0) - new Date(ms).setHours(0, 0, 0, 0)) / 86_400_000);
+    if (days < 1) return clock(ms);
+    if (days === 1) return new Intl.RelativeTimeFormat(lang, { numeric: "auto" }).format(-1, "day");
+    const year = new Date(ms).getFullYear() === new Date().getFullYear() ? undefined : "numeric";
+    return new Date(ms).toLocaleDateString(lang, { year, month: "short", day: "numeric" });
+  }
+
   function keyOf(pane) {
     return typeof pane?.instructKey === "string" ? pane.instructKey : "";
   }
@@ -1296,7 +1305,7 @@
     work.hasUnsentInput() || [...document.querySelectorAll("dialog[open] textarea")].some((box) => box.value.trim());
 
   const work = self.phoneWork({
-    root: el("phone-groups"), t, lang, ago, clock, drafts, answered, orders, keyOf, pollMs: POLL_MS,
+    root: el("phone-groups"), t, lang, ago, clock, when, drafts, answered, orders, keyOf, pollMs: POLL_MS,
     questionCard, questionForm, answerDraft, hasDraftAnswer, sendOrder, orderFault, instructBytes: INSTRUCT_BYTES, cuTargets, requestId, refresh, supportsWork,
     isOffline: () => !el("phone-list-error").hidden,
     device: bridge ? (action, body, preview) => appApi("DEVICE", action, body, preview) : null,

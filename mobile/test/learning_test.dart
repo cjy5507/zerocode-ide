@@ -561,7 +561,10 @@ void main() {
       }
 
       await say(direct, 'My dog is called Bori');
-      await during(() => post(direct, {'action': 'clearThread'}));
+      await during(() async {
+        final chats = (await post(direct, {'action': 'threads'}))['threads'] as List;
+        await post(direct, {'action': 'deleteThread', 'id': chats.single['id']});
+      });
       await say(direct, 'My dog is called Bori');
       await during(() => direct.memory!.clearAll());
       await say(direct, 'My dog is called Bori');

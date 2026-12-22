@@ -106,9 +106,9 @@ the file after two missed updates.
 ### Start a chat
 
 - On the welcome screen, choose a provider. A successful sign-in opens
-  the conversation. A saved account opens in one tap. **Back to start**
-  leaves the credentials on this phone.
-- With no paired PC the app opens on your last conversation. **Back to
+  the conversation. A saved account opens in one tap. **⋯ › Back to
+  start** leaves the credentials on this phone.
+- With no paired PC the app opens on your last conversation. **⋯ › Back to
   start** leads to the other accounts and to pairing.
 - Opening the app or an account again goes on with the conversation you
   left there. Each account keeps its own, so changing the AI hands nothing
@@ -116,9 +116,11 @@ the file after two missed updates.
   another key, unless the chat is open when you change it. The phone keeps
   the newest 200 messages of a conversation. The model receives the recent
   ones and a summary of the rest.
-- A chat you open from **Chat history** goes on with the account it was
-  with. Once that account is signed out you can read the chat, and your next
-  question in it goes to the account in use.
+- **Chat history** is the first button at the top of the chat. Each row
+  shows what the chat began with, what you asked last and when. A chat with
+  another account names its AI and goes on with it. Once that account is
+  signed out you can read the chat, and your next question in it goes to the
+  account in use.
 - **On this phone:** sign in or add an API key. These accounts work even
   when the paired PC is offline. Use **Work** to control PC tasks.
 - **On the paired PC:** after QR pairing and approval on the PC, open the

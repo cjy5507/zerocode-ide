@@ -509,6 +509,12 @@ class AssistantThread {
     covered = brief.isEmpty ? 0 : count;
   }
 
+  /// What the person asked last, when that is not what it began with.
+  String? get last {
+    final asked = log.where((entry) => entry['role'] == 'user');
+    return asked.length > 1 ? excerpt(asked.last['text']! as String, 80) : null;
+  }
+
   String get title {
     final first = log.where((entry) => entry['role'] == 'user').firstOrNull?['text'];
     if (first is! String) return '';

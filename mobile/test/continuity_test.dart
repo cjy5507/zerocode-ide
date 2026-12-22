@@ -148,7 +148,7 @@ void main() {
       expect(await shown(await restart()), ['First', 'One.']);
     });
 
-    test('a deleted or cleared conversation never comes back, an undone delete does', () async {
+    test('a deleted conversation never comes back, an undone delete does', () async {
       final direct = await signedIn([router]);
       direct.select(DirectProvider.openRouter.id);
       await say(direct, 'Delete me', 'Yes.');
@@ -159,9 +159,6 @@ void main() {
       await post(direct, {'action': 'restoreThread', 'id': id});
       await settle();
       expect(await shown(await restart()), ['Delete me', 'Yes.']);
-      await post(direct, {'action': 'clearThread'});
-      await settle();
-      expect(await shown(await restart()), isEmpty);
     });
 
     test('a question the app was closed on is still there, and the next one goes out with it', () async {
@@ -350,7 +347,13 @@ void main() {
       direct.select(DirectProvider.openAiApi.id);
       await say(direct, 'Told to the second', 'Yes.');
 
+      // Another AI's chat says so in the list.
+      Future<Map> others() async => {
+        for (final row in (await post(direct, {'action': 'threads'}))['threads'] as List) row['title']: row['agent'],
+      };
+      expect(await others(), {'Told to the first': DirectProvider.openRouter.id, 'Told to the second': null});
       final opened = await post(direct, {'action': 'openThread', 'id': id});
+      expect(await others(), {'Told to the first': null, 'Told to the second': DirectProvider.openAiApi.id});
       expect(opened['agent'], DirectProvider.openRouter.id);
       expect(opened, contains('teamProfiles'), reason: 'all the page needs to draw another AI');
       expect(await shown(direct), ['Told to the first', 'Yes.']);
@@ -499,9 +502,10 @@ void main() {
     final after = await restart();
     expect(after.describe()['agent'], DirectProvider.openAiApi.id);
     expect(await shown(after), ['Written before the update']);
-    await post(after, {'action': 'clearThread'});
+    final newest = ((await post(after, {'action': 'threads'}))['threads'] as List).first as Map;
+    await post(after, {'action': 'deleteThread', 'id': newest['id']});
     await settle();
-    expect(await shown(await restart()), isEmpty, reason: 'clearing it brings no older one up');
+    expect(await shown(await restart()), isEmpty, reason: 'deleting it brings no older one up');
 
     // The last one was with an account the book cannot name.
     ((old['threads'] as List).cast<Map>()..sort((a, b) => (b['at'] as int) - (a['at'] as int))).first.remove('owner');
