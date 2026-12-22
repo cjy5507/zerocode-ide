@@ -40,8 +40,12 @@ use serde::{Deserialize, Serialize};
 use zerocode_core::account::{AccountSelection, ClaudeAccount, ClaudeIdentity, duplicate_of};
 use zerocode_core::process_tree::{Ran, run_bounded};
 
+use crate::account_store::{self, write_private};
+
 pub(crate) const ACCOUNT_STORE_FILE: &str = "claude-accounts.json";
 pub(crate) const MANAGED_ACCOUNTS_DIR: &str = "claude-accounts";
+/// What the id of a saved Claude login starts with.
+const ID_LETTER: char = 'a';
 pub(crate) const CREDENTIALS_FILE: &str = ".credentials.json";
 const CLAUDE_SETTINGS_FILE: &str = ".claude.json";
 /// The CLI's own settings in a config directory: hooks, plugins, the status
@@ -66,28 +70,15 @@ fn store_file(config_root: &Path) -> PathBuf {
 /// this window generates — never after the email, which would put an address in
 /// a path and change when somebody's address does.
 pub(crate) fn account_dir(local_data_root: &Path, id: &str) -> Option<PathBuf> {
-    // Guarded even though the ids are ours: the id reaches a filesystem path
-    // and a value that only happens to be safe today is not a check.
-    let safe = !id.is_empty()
-        && id.len() <= 64
-        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
-    safe.then(|| local_data_root.join(MANAGED_ACCOUNTS_DIR).join(id))
+    account_store::folder(&local_data_root.join(MANAGED_ACCOUNTS_DIR), id)
 }
 
 pub fn read_store(config_root: &Path) -> AccountStore {
-    std::fs::read_to_string(store_file(config_root))
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
+    account_store::read(&store_file(config_root))
 }
 
 fn write_store(config_root: &Path, store: &AccountStore) -> Result<(), String> {
-    let file = store_file(config_root);
-    if let Some(parent) = file.parent() {
-        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    }
-    let text = serde_json::to_string_pretty(store).map_err(|error| error.to_string())?;
-    std::fs::write(&file, text).map_err(|error| error.to_string())
+    account_store::write(&store_file(config_root), store)
 }
 
 /// The files inside a config directory that can name who logged in, in Orca's
@@ -221,10 +212,7 @@ fn runtime_file(config_root: &Path) -> PathBuf {
 }
 
 fn read_runtime(config_root: &Path) -> RuntimeAuth {
-    std::fs::read_to_string(runtime_file(config_root))
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
+    account_store::read(&runtime_file(config_root))
 }
 
 fn write_runtime(config_root: &Path, state: &RuntimeAuth) -> Result<(), String> {
@@ -232,9 +220,7 @@ fn write_runtime(config_root: &Path, state: &RuntimeAuth) -> Result<(), String> 
     if record_refused(config_root) {
         return Err("the disk refused the record".to_string());
     }
-    let text = serde_json::to_string_pretty(state).map_err(|error| error.to_string())?;
-    // It carries a copy of a credential, so it wears the same clothes as one.
-    write_private(&runtime_file(config_root), &text)
+    account_store::write(&runtime_file(config_root), state)
         .map_err(|error| format!("계정 런타임 기록을 쓰지 못했습니다: {error}"))
 }
 
@@ -279,20 +265,6 @@ fn external_runtime_home() -> Option<PathBuf> {
     // A suite may exercise materialization hundreds of times in parallel. It
     // must never copy a developer's real conversation store into its fixtures.
     None
-}
-
-/// Write a file only its owner can read.
-///
-/// Through `durable_file`, which already carries the platform difference this
-/// would otherwise have to invent: `0600` is a unix answer and Windows has its
-/// own.
-fn write_private(target: &Path, text: &str) -> Result<(), String> {
-    if let Some(parent) = target.parent() {
-        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    }
-    crate::durable_file::replace_bytes(target, text.as_bytes())
-        .map(|_| ())
-        .map_err(|error| error.to_string())
 }
 
 /// The `oauthAccount` block of a settings file, when it has one.
@@ -2223,7 +2195,7 @@ pub fn add_account(
     program: &str,
     now: i64,
 ) -> Result<AccountStore, String> {
-    let id = new_id(now);
+    let id = account_store::new_id(ID_LETTER, now);
     let dir = account_dir(local_data_root, &id).ok_or("계정을 저장할 위치를 찾지 못했습니다")?;
     let result = add_into(config_root, local_data_root, program, &id, &dir, now);
     if result.is_err() {
@@ -2691,7 +2663,7 @@ pub fn resolve_identity(
         copy_login(source, &dir)?;
         store.accounts[at].accept_identity(pending);
     } else {
-        let new_id = new_id(now);
+        let new_id = account_store::new_id(ID_LETTER, now);
         let target =
             account_dir(local_data_root, &new_id).ok_or("계정을 저장할 위치를 찾지 못했습니다")?;
         copy_login(source, &target)?;
@@ -2720,16 +2692,6 @@ pub fn resolve_identity(
         materialize(config_root, &store.accounts[at])?;
     }
     Ok(store)
-}
-
-/// An id from the clock plus a counter, so two adds in one millisecond cannot
-/// collide. No randomness: this crate has none, and a monotonic suffix is
-/// enough for a list a person edits by hand.
-fn new_id(now: i64) -> String {
-    use std::sync::atomic::{AtomicU32, Ordering};
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    let seq = NEXT.fetch_add(1, Ordering::Relaxed);
-    format!("a{now}-{seq}")
 }
 
 /// Go back to this machine's own Claude login — the original's 「시스템 기본값」.
@@ -4158,8 +4120,8 @@ JSON
     #[test]
     fn an_id_is_a_filesystem_safe_name_and_two_never_collide() {
         let root = tempfile::tempdir().expect("no temp dir");
-        let one = new_id(1_700_000_000_000);
-        let two = new_id(1_700_000_000_000);
+        let one = account_store::new_id(ID_LETTER, 1_700_000_000_000);
+        let two = account_store::new_id(ID_LETTER, 1_700_000_000_000);
         assert_ne!(one, two, "two adds in one millisecond collided");
         for id in [&one, &two] {
             assert!(

@@ -61,6 +61,7 @@ use zerocode_pty::{
 };
 use zerocode_shell_state::AppState;
 
+mod account_store;
 mod account_switch;
 mod accounts;
 mod agent_teams;

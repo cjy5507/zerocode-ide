@@ -104,10 +104,7 @@ fn note_account_reading_moved() {
 
 /// The readings file as it stands on disk.
 pub(super) fn load_account_readings(local_data_root: &Path) -> HashMap<String, AccountReading> {
-    std::fs::read_to_string(claude_account_usage_file(local_data_root))
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
+    account_store::read(&claude_account_usage_file(local_data_root))
 }
 
 /// `account`'s own reading — only while its row still names the login the
@@ -152,12 +149,7 @@ pub(super) fn forget_claude_account_usage(local_data_root: &Path, id: &str) {
 }
 
 fn write_account_usage_file(local_data_root: &Path, held: &HashMap<String, AccountReading>) {
-    if let Ok(text) = serde_json::to_string_pretty(held) {
-        let _ = durable_file::replace_bytes(
-            &claude_account_usage_file(local_data_root),
-            text.as_bytes(),
-        );
-    }
+    let _ = account_store::write(&claude_account_usage_file(local_data_root), held);
 }
 
 /// The backoff key one account's reads are counted under — the provider
@@ -2372,18 +2364,10 @@ fn with_account_readings<T>(file: &Path, visit: impl FnOnce(&mut AccountReadings
         .get_or_init(Mutex::default)
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    visit(held.entry(file.to_path_buf()).or_insert_with(|| {
-        std::fs::read_to_string(file)
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default()
-    }))
-}
-
-fn write_account_readings(file: &Path, held: &AccountReadings) {
-    if let Ok(text) = serde_json::to_string_pretty(held) {
-        let _ = durable_file::replace_bytes(file, text.as_bytes());
-    }
+    visit(
+        held.entry(file.to_path_buf())
+            .or_insert_with(|| account_store::read(file)),
+    )
 }
 
 pub(super) fn account_readings(file: &Path) -> AccountReadings {
@@ -2397,14 +2381,14 @@ pub(super) fn land_account_reading(file: &Path, account_id: &str, fresh: &usage:
             None => fresh.clone(),
         };
         held.insert(account_id.to_string(), landed);
-        write_account_readings(file, held);
+        let _ = account_store::write(file, held);
     });
 }
 
 pub(super) fn forget_account_reading(file: &Path, account_id: &str) {
     with_account_readings(file, |held| {
         if held.remove(account_id).is_some() {
-            write_account_readings(file, held);
+            let _ = account_store::write(file, held);
         }
     });
 }

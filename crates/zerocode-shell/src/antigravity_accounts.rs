@@ -30,7 +30,7 @@ use zerocode_core::provider_profile::{ProfileIsolation, ProfileSummary};
 use zeroize::Zeroizing;
 
 use crate::credential_store::VerifiedSecretStore;
-use crate::{durable_file, hooks, shell_path};
+use crate::{account_store, durable_file, hooks, shell_path};
 
 pub(crate) use zerocode_core::antigravity_account::ACCOUNT_STORE_FILE;
 const VAULT_SERVICE: &str = "dev.zerocode.antigravity-accounts";
@@ -722,11 +722,7 @@ fn hold_store_lock(path: &Path) -> Result<HeldFileLock, String> {
 }
 
 pub(crate) fn read_store(config_root: &Path) -> AntigravityAccountStore {
-    let path = store_file(config_root);
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
+    account_store::read(&store_file(config_root))
 }
 
 fn update_store<T>(
@@ -740,9 +736,7 @@ fn update_store<T>(
     let _lock = hold_store_lock(&path)?;
     let mut store = read_store(config_root);
     let outcome = edit(&mut store)?;
-    let mut rendered = serde_json::to_string_pretty(&store).map_err(|error| error.to_string())?;
-    rendered.push('\n');
-    durable_file::replace_bytes(&path, rendered.as_bytes()).map_err(|error| error.to_string())?;
+    account_store::write(&path, &store)?;
     Ok(outcome)
 }
 

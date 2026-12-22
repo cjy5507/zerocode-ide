@@ -36,10 +36,14 @@ use zerocode_core::codex_account::{
 };
 use zerocode_core::process_tree::{Ran, run_bounded};
 
+use crate::account_store::{self, write_private};
+
 // The store's name is `zerocode_core`'s: the window writes this file and a zo
 // running outside a pane reads it to follow the chosen account (t-5777).
 pub(crate) use zerocode_core::codex_account::STORE_FILE as ACCOUNT_STORE_FILE;
 pub(crate) const MANAGED_ACCOUNTS_DIR: &str = "codex-accounts";
+/// What the id of a saved Codex login starts with.
+const ID_LETTER: char = 'c';
 pub(crate) const MANAGED_HOME_DIR: &str = "home";
 pub(crate) const SYSTEM_HOME_DIR: &str = ".codex";
 const RUNTIME_RECORD_FILE: &str = "codex-runtime-auth.json";
@@ -85,17 +89,8 @@ fn store_file(config_root: &Path) -> PathBuf {
 /// entirely the CLI's, with no chance of a name of ours colliding with a name
 /// of theirs.
 pub(crate) fn account_home(local_data_root: &Path, id: &str) -> Option<PathBuf> {
-    // Guarded even though the ids are ours: the id reaches a filesystem path,
-    // and a value that only happens to be safe today is not a check.
-    let safe = !id.is_empty()
-        && id.len() <= 64
-        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
-    safe.then(|| {
-        local_data_root
-            .join(MANAGED_ACCOUNTS_DIR)
-            .join(id)
-            .join(MANAGED_HOME_DIR)
-    })
+    account_store::folder(&local_data_root.join(MANAGED_ACCOUNTS_DIR), id)
+        .map(|own| own.join(MANAGED_HOME_DIR))
 }
 
 /// The person's own Codex home — the one a `codex` with no `CODEX_HOME` uses.
@@ -181,25 +176,11 @@ pub fn runtime_record_file(runtime_home: &Path) -> PathBuf {
 }
 
 pub fn read_runtime_record(runtime_home: &Path) -> CodexRuntimeAuth {
-    std::fs::read_to_string(runtime_record_file(runtime_home))
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
+    account_store::read(&runtime_record_file(runtime_home))
 }
 
 pub fn write_runtime_record(runtime_home: &Path, record: &CodexRuntimeAuth) {
-    if let Ok(text) = serde_json::to_string_pretty(record) {
-        let _ = write_private(&runtime_record_file(runtime_home), &text);
-    }
-}
-
-fn write_private(target: &Path, text: &str) -> Result<(), String> {
-    if let Some(parent) = target.parent() {
-        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    }
-    crate::durable_file::replace_bytes(target, text.as_bytes())
-        .map(|_| ())
-        .map_err(|error| error.to_string())
+    let _ = account_store::write(&runtime_record_file(runtime_home), record);
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -387,21 +368,11 @@ pub fn materialize_into(config_root: &Path, runtime: &Path) -> Result<(), String
 }
 
 pub fn read_store(config_root: &Path) -> CodexAccountStore {
-    std::fs::read_to_string(store_file(config_root))
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
+    account_store::read(&store_file(config_root))
 }
 
 pub(crate) fn write_store(config_root: &Path, store: &CodexAccountStore) -> Result<(), String> {
-    let file = store_file(config_root);
-    if let Some(parent) = file.parent() {
-        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    }
-    let text = serde_json::to_string_pretty(store).map_err(|error| error.to_string())?;
-    crate::durable_file::replace_bytes(&file, text.as_bytes())
-        .map(|_| ())
-        .map_err(|error| error.to_string())
+    account_store::write(&store_file(config_root), store)
 }
 
 /// Who is signed in inside this home, and how.
@@ -593,7 +564,7 @@ pub fn add_account(
     program: &str,
     now: i64,
 ) -> Result<CodexAccountStore, String> {
-    let id = new_id(now);
+    let id = account_store::new_id(ID_LETTER, now);
     let home = account_home(local_data_root, &id).ok_or("계정을 저장할 위치를 찾지 못했습니다")?;
     let result = add_into(config_root, program, &id, &home, now);
     if result.is_err() {
@@ -723,19 +694,26 @@ pub fn relogin_account(
     program: &str,
     id: &str,
 ) -> Result<CodexAccountStore, String> {
-    let mut store = read_store(config_root);
-    let held = store
+    let home = read_store(config_root)
         .accounts
-        .iter_mut()
+        .into_iter()
         .find(|account| account.id == id)
+        .map(|account| PathBuf::from(account.home_dir))
         .ok_or("그런 계정이 없습니다")?;
-    let home = PathBuf::from(held.home_dir.clone());
     refuse_pinned_provider_in(&home)?;
     run_login(program, &home)?;
     let (kind, identity) = identity_in(&home);
     if matches!(kind, AuthKind::None) {
         return Err("로그인이 계정 정보를 남기지 않았습니다".into());
     }
+    // The list is read again as well: a login waits on a browser for minutes,
+    // and what the other rows did meanwhile stands.
+    let mut store = read_store(config_root);
+    let held = store
+        .accounts
+        .iter_mut()
+        .find(|account| account.id == id)
+        .ok_or("로그인 중 계정이 바뀌었습니다. 계정 목록을 새로 확인하세요")?;
     // Re-read rather than kept: the CLI asks which account to use and nobody
     // promised it would be the same person as before.
     held.email = identity.email;
@@ -762,16 +740,6 @@ fn refuse_pinned_provider_in(home: &Path) -> Result<(), String> {
          그 설정이 남아 있으면 다시 로그인해도 새 OAuth 자격 증명이 쓰이지 않습니다. \
          그 줄을 지우거나 주석 처리한 뒤 다시 시도해 주세요 — 설정 파일은 건드리지 않았습니다."
     ))
-}
-
-/// An id from the clock plus a counter, so two adds in one millisecond cannot
-/// collide. No randomness: this crate has none, and a monotonic suffix is
-/// enough for a list a person edits by hand.
-fn new_id(now: i64) -> String {
-    use std::sync::atomic::{AtomicU32, Ordering};
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    let seq = NEXT.fetch_add(1, Ordering::Relaxed);
-    format!("c{now}-{seq}")
 }
 
 /// Choose an account, or `None` for the machine's own login.
@@ -1017,6 +985,47 @@ mod tests {
         (home, runtime_home(root))
     }
 
+    /// A sign-in waits on a browser for minutes. What the card's other rows did
+    /// to the list meanwhile stands when this one is written.
+    #[cfg(unix)]
+    #[test]
+    fn signing_in_again_keeps_what_the_list_became_while_it_waited() {
+        let root = tempfile::tempdir().expect("a data root");
+        let login = auth_fixture("account-one", "2026-09-17T02:48:26Z", "at-old");
+        one_selected_account(root.path(), &login);
+        let mut meanwhile = read_store(root.path());
+        meanwhile.accounts.push(CodexAccount {
+            id: "acct-2".to_string(),
+            ..meanwhile.accounts[0].clone()
+        });
+        let made = tempfile::tempdir().expect("what the sign-in leaves");
+        write_store(made.path(), &meanwhile).expect("the list by then");
+        std::fs::write(
+            made.path().join(AUTH_FILE),
+            auth_fixture("account-one", "2026-09-18T02:48:26Z", "at-new"),
+        )
+        .expect("the new login");
+        let cli = crate::test_host::fake_program(
+            made.path(),
+            "codex",
+            &format!(
+                "cp '{}' '{}'\ncp '{}' \"$CODEX_HOME/{AUTH_FILE}\"",
+                store_file(made.path()).display(),
+                store_file(root.path()).display(),
+                made.path().join(AUTH_FILE).display(),
+            ),
+        );
+
+        let after = relogin_account(root.path(), &cli.to_string_lossy(), "acct-1")
+            .expect("signed in again");
+        let ids = |store: &CodexAccountStore| {
+            let rows = store.accounts.iter();
+            rows.map(|account| account.id.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&after), ["acct-1", "acct-2"]);
+        assert_eq!(ids(&read_store(root.path())), ids(&after));
+    }
+
     /// The variable a launch names is the one a look names (t-76759): the
     /// window's `zo models` read reads [`reading_env`], a pane is launched
     /// with [`launch_env`], and only the launch carries settings and puts
@@ -1190,7 +1199,7 @@ mod tests {
                 "`{hostile}` was accepted as a directory name"
             );
         }
-        let good = new_id(1_700_000_000_000);
+        let good = account_store::new_id(ID_LETTER, 1_700_000_000_000);
         assert!(account_home(root.path(), &good).is_some());
         // And the home is one level under the account's own directory, so our
         // bookkeeping can never collide with a name the CLI wants.

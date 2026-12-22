@@ -194,8 +194,7 @@ fn pick_file(dir: &Path) -> PathBuf {
 /// cannot be read is no pick: the beat judges the default as it would any
 /// account, and invents nothing.
 pub(crate) fn read_pick(file: &Path) -> Option<PersonPick> {
-    let text = std::fs::read_to_string(file).ok()?;
-    serde_json::from_str(&text).ok()
+    account_store::read(file)
 }
 
 /// Write the person's pick down — or take it away, for `None`: a pick of
@@ -204,10 +203,7 @@ pub(crate) fn write_pick(file: &Path, pick: Option<&PersonPick>) -> Result<(), S
     let Some(pick) = pick else {
         return remove_if_present(file, "고른 계정 기록을");
     };
-    let text = serde_json::to_string_pretty(pick).map_err(|why| why.to_string())?;
-    durable_file::replace_bytes(file, text.as_bytes())
-        .map(|_| ())
-        .map_err(|why| format!("고른 계정을 적지 못했습니다: {why}"))
+    account_store::write(file, pick).map_err(|why| format!("고른 계정을 적지 못했습니다: {why}"))
 }
 
 /// End the pick when it names `account`, an account that has left the store

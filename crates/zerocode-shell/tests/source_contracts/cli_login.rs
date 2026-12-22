@@ -63,6 +63,27 @@ fn every_accounts_card_logs_in_through_the_shared_runner_and_owns_no_loop_of_its
     }
 }
 
+/// Three providers, one way to keep a list of logins. Each had its own copy of
+/// it, and Claude's was the one still written in place: a window that ended in
+/// the middle of it left a list that reads as no saved login.
+#[test]
+fn every_providers_saved_logins_are_kept_by_one_store() {
+    for file in ["accounts.rs", "codex_accounts.rs", "antigravity_accounts.rs"] {
+        let provider = shipped(file);
+        assert!(
+            provider.contains("account_store::read(&store_file(config_root))")
+                && provider.contains("account_store::write("),
+            "{file} no longer keeps its list in the shared store"
+        );
+        for own in ["fn write_private(", "fn new_id(", "from_str(&text).ok())"] {
+            assert!(
+                !provider.contains(own),
+                "{file} has a store of its own again: `{own}`"
+            );
+        }
+    }
+}
+
 #[test]
 fn the_table_borrows_every_provider_fact_from_the_usage_modules() {
     let table = shipped("cli_login.rs");
