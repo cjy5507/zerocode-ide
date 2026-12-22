@@ -233,6 +233,32 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
     JSON.stringify(drawn),
   );
 
+  // ---- nobody chose yet is not this machine's login -------------------------
+  // On a new install claude runs in this app's own empty home until somebody picks. The card marked 「이 기계의
+  // 로그인」 as the one in use, and a press on the row already marked does nothing: it could not be picked at all.
+  const unchosen = await page.evaluate(async (one) => {
+    const { open, rows, list, settled } = window.__CARD__;
+    const seen = () => ({ chosen: rows(one).map((row) => row.chosen), note: document.getElementById(`${one.card}-note`).textContent });
+    window[one.held] = { accounts: [], nothing_chosen: true, can_add: true };
+    let picks = 0;
+    window.__ANSWER__.use_system_claude_login = () => {
+      picks += 1;
+      return (window[one.held] = { accounts: [], can_add: true });
+    };
+    await open();
+    const before = seen();
+    list(one).querySelector(".account-pick").click();
+    await settled();
+    delete window.__ANSWER__.use_system_claude_login;
+    return { before, after: seen(), picks };
+  }, CARDS[0]);
+  ok(
+    "where nobody has chosen a login the card marks none and says so, and 「이 기계의 로그인」 can be picked",
+    unchosen.picks === 1 && same(unchosen.before.chosen, [false]) && same(unchosen.after.chosen, [true]) &&
+      unchosen.before.note.length > 0 && unchosen.before.note !== unchosen.after.note,
+    JSON.stringify(unchosen),
+  );
+
   // ---- a press is seen where it was pressed ---------------------------------
   // The switch behind a pick can take seconds. The pressed row says it is on its way; the mark moves only when the
   // backend has really moved, and a second press in the meantime is not a second switch.

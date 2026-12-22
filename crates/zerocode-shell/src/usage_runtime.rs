@@ -3440,6 +3440,10 @@ pub(super) struct AccountsReport {
     /// an account that has since been removed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) active: Option<String>,
+    /// No login was ever chosen, so none on the card is the one in use
+    /// (`zerocode_core::account::nothing_chosen`). Codex has no such state.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(super) nothing_chosen: bool,
     /// False when this machine has no `claude` to log in with, so the window
     /// can say that instead of offering a button that cannot work.
     pub(super) can_add: bool,
@@ -3529,6 +3533,7 @@ pub(super) fn accounts_report(config_root: &Path, local_data_root: &Path) -> Acc
             })
             .collect(),
         active,
+        nothing_chosen: zerocode_core::account::nothing_chosen(&store.accounts, &store.selection),
         can_add: claude_program().is_some(),
         switch_unrecorded: None,
         switched: None,

@@ -341,6 +341,14 @@ pub fn active_account<'a>(
     named.or_else(|| accounts.first())
 }
 
+/// Whether nobody has chosen anything: no saved account to run as, and nobody
+/// asked for the machine's own login either. Both leave [`active_account`] with
+/// nothing to name, and only this one sends a launch to the app's own empty
+/// home — so a surface that marks the login in use has to tell them apart.
+pub fn nothing_chosen(accounts: &[ClaudeAccount], selection: &AccountSelection) -> bool {
+    !selection.system_default && active_account(accounts, selection).is_none()
+}
+
 /// The environment a launch gets once an account is selected: every overriding
 /// variable cleared, and one caller-chosen runtime config directory.
 ///
@@ -751,6 +759,21 @@ mod tests {
             Some("b")
         );
         assert!(active_account(&[], &chosen).is_none());
+    }
+
+    /// 「이 기계의 로그인」 and a window nobody has set up both name no account,
+    /// and only the second runs in the app's empty home.
+    #[test]
+    fn nothing_chosen_is_not_the_machines_own_login() {
+        let untouched = AccountSelection::default();
+        let own = AccountSelection {
+            active: None,
+            system_default: true,
+        };
+        let held = [account("a", "one@example.com", None)];
+        assert!(nothing_chosen(&[], &untouched));
+        assert!(!nothing_chosen(&[], &own));
+        assert!(!nothing_chosen(&held, &untouched) && !nothing_chosen(&held, &own));
     }
 
     /// Every selected account names the one shared runtime — and clears

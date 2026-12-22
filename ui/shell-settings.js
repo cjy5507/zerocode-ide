@@ -5757,22 +5757,31 @@ function accountNote({ id, hint, state: { report } }) {
   if (!report.can_add) {
     return t("settings.accounts.noProgram", "{{program}}를 PATH에서 찾지 못해 계정을 추가할 수 없습니다", { program: id });
   }
+  if (report.nothing_chosen) {
+    return t("settings.accounts.noneChosen", "아직 고른 로그인이 없어 새 {{program}}가 로그인을 물을 수 있습니다. 이 기계의 로그인을 고르거나 계정을 추가하세요.", { program: id });
+  }
   if (report.accounts.length === 0) {
     return t("settings.accounts.none", "추가된 계정이 없습니다. 이 기계의 로그인이 그대로 쓰입니다.");
   }
   return hint();
 }
 
+/* The login new terminals run as, by its row's id: "" for this machine's own,
+ * and null where nobody has chosen one yet — a row marked then would claim a
+ * login that is not in use, and could not be picked. */
+function chosenLogin({ state: { report } }) {
+  return report.active ?? (report.nothing_chosen ? null : "");
+}
+
 /* This machine's own login, first and always — a ROW, not the absence of one:
  * the way back to it has to be a click, not the deletion of every account until
- * subtraction arrives at it. It is chosen exactly when no saved login is, and it
- * has no 지우기: it is not ours to delete. */
+ * subtraction arrives at it. It has no 지우기: it is not ours to delete. */
 function ownLogin(provider) {
   const { state } = provider;
   return {
     id: "",
     name: t("settings.accounts.ownLogin", "이 기계의 로그인"),
-    chosen: !state.report.active,
+    chosen: chosenLogin(provider) === "",
     switching: state.switching === "",
     ...provider.own(provider),
   };
@@ -5790,7 +5799,7 @@ function savedLogin(provider, row, twin) {
     twin,
     under: accountUnder(provider, row),
     alarmed: accountAlarmed(provider, row),
-    chosen: row.id === state.report.active,
+    chosen: chosenLogin(provider) === row.id,
     switching: row.id === state.switching,
     choices: row.pending ? [
       ["add", t("settings.accounts.identityAdd", "새 계정으로 추가")],
@@ -5876,7 +5885,7 @@ async function signIn(provider, ask, id = "") {
  * it answered that. */
 async function pickAccount(provider, id) {
   const { state } = provider;
-  if (state.switching !== null || id === (state.report.active ?? "")) return;
+  if (state.switching !== null || id === chosenLogin(provider)) return;
   state.switching = id;
   paintAccounts(provider);
   const moved = await askAccounts(provider, (hand) => provider.select(id, hand));
@@ -6075,10 +6084,10 @@ let harnessStatus = null;
 /* 한 로그인의 사용량으로 마지막에 읽은 것. 이 기계의 로그인은 계정별 답에 줄이 없다 —
  * 그것만 따로 읽지 않는다. 고른 동안은 막대가 읽은 것이 곧 그 로그인의 것이고, 막대가
  * 아직 앞 계정의 숫자를 들고 있으면(`usage.account`) 그 숫자는 남의 것이다. */
-function accountReading({ id: provider, state }, id) {
-  if (id) return state.usage.accounts?.find((row) => row.id === id) ?? null;
-  const bar = usageProvider(provider).read();
-  return state.report.active || bar.usage?.account ? null : bar;
+function accountReading(provider, id) {
+  if (id) return provider.state.usage.accounts?.find((row) => row.id === id) ?? null;
+  const bar = usageProvider(provider.id).read();
+  return chosenLogin(provider) === "" && !bar.usage?.account ? bar : null;
 }
 
 function accountFitness({ state }, id) {

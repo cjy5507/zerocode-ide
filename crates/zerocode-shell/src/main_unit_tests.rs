@@ -45915,6 +45915,7 @@ mod bots_shared_context {
                 login_expired: false,
             }],
             active: None,
+            nothing_chosen: false,
             can_add: true,
             switch_unrecorded: None,
             switched: None,

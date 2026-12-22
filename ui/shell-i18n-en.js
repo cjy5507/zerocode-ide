@@ -2249,6 +2249,7 @@ registerI18nCatalog("en", {
     "settings.codexAccounts.autoSwitchHint": "Reads your active account's usage and, as it nears its limit, switches to the managed account with the most room. After a switch, idle Codex panes continue the same conversation on the new account at once and working panes do so when their turn ends; ledger workers keep their login. In Ask mode, it switches only when you confirm the proposal.",
     "settings.accounts.dismissProposal": "Dismiss",
     "settings.accounts.none": "No accounts added. This machine's own login is used as before.",
+    "settings.accounts.noneChosen": "No login is chosen yet, so a new {{program}} may ask you to sign in. Pick this machine's login or add an account.",
     "settings.accounts.noProgram": "{{program}} is not on your PATH, so no account can be added",
     "settings.antigravityAccounts.title": "Antigravity accounts",
     "settings.antigravityAccounts.about": "The agy CLI uses one machine-wide credential slot, so switching profiles swaps that slot to the chosen account.",

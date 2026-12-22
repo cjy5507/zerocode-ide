@@ -29347,7 +29347,7 @@ mod tests {
         // every card, under the id no saved login has.
         let own = block_after(window, "function ownLogin(");
         assert!(
-            own.contains("id: \"\"") && own.contains("chosen: !state.report.active"),
+            own.contains("id: \"\"") && own.contains("chosen: chosenLogin(provider) === \"\""),
             "there is no way back to the machine's own Codex login:\n{own}"
         );
 

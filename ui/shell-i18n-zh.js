@@ -2249,6 +2249,7 @@ registerI18nCatalog("zh", {
     "settings.codexAccounts.autoSwitchHint": "读取当前账号用量，在接近上限时切换到余量最多的托管账号。切换后，空闲的 Codex 窗格立即、工作中的窗格在回合结束后，以同一段对话在新账号上继续；账本中的工作者保留原登录。在询问模式下，仅在点击提案确认后才切换。",
     "settings.accounts.dismissProposal": "关闭",
     "settings.accounts.none": "还没有添加账号。继续用这台机器原来的登录。",
+    "settings.accounts.noneChosen": "还没有选择登录，新开的 {{program}} 可能会要求登录。请选择这台机器的登录，或添加账号。",
     "settings.accounts.noProgram": "PATH 里找不到 {{program}}，无法添加账号",
     "settings.antigravityAccounts.title": "Antigravity 账号",
     "settings.antigravityAccounts.about": "agy CLI 共用本机单一凭据槽位，切换配置文件会把该槽位切换为你选中的账号。",
