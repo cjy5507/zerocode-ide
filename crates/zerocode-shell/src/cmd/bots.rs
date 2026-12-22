@@ -15,15 +15,16 @@ use zerocode_core::bots::relay::{independent_research_plan, personal_view_input}
 use zerocode_core::bots::{
     BotActivityKind, BotAppearance, BotCustomEndpoint, BotMessageAttachmentMeta, BotMood,
     BotProvider, BotRegistry, BotRuntimeBinding, BotSpec, BotTurnErrorKind, BotTurnMetrics,
-    BotWorkspaceBrief, ChairTriageOutcome, ChannelMessage, ChannelMessageKind, ChannelUsageRollup,
-    ComposerAttachmentInput, DiscussionPhase, DiscussionRole, MAX_BOT_ID_LEN, MAX_BOT_NAME_LEN,
-    MAX_MEMORY_BYTES, MAX_REBUTTAL_SPEAKERS, MAX_ROLE_BYTES, MemberState, MemoryDocument,
-    QueuedHumanMessage, QueuedMessageStatus, RoleDocument, RoomMode, RoomResult, RosterMember,
-    RoutineRecord, RoutineSpec, TurnFailure, TurnHand, build_compact_member_roster_with_hints,
-    chair_triage_input, classify_chair_triage_reply, compile_turn_context_for_session,
-    delegation_input, delegation_ledger, delegation_member_kind, delegation_outcomes,
-    delegation_split_input, discussion_input, discussion_reply, fnv1a_bytes, is_pass_reply,
-    parallel_opening_input, parse_delegation_plan, rebuttal_input, select_rebuttal_speakers,
+    BotTurnWork, BotWorkspaceBrief, ChairTriageOutcome, ChannelMessage, ChannelMessageKind,
+    ChannelUsageRollup, ComposerAttachmentInput, DiscussionPhase, DiscussionRole, MAX_BOT_ID_LEN,
+    MAX_BOT_NAME_LEN, MAX_MEMORY_BYTES, MAX_REBUTTAL_SPEAKERS, MAX_ROLE_BYTES, MemberState,
+    MemoryDocument, QueuedHumanMessage, QueuedMessageStatus, RoleDocument, RoomMode, RoomResult,
+    RosterMember, RoutineRecord, RoutineSpec, TurnFailure, TurnHand,
+    build_compact_member_roster_with_hints, chair_triage_input, classify_chair_triage_reply,
+    compile_turn_context_for_session, delegation_input, delegation_ledger, delegation_member_kind,
+    delegation_outcomes, delegation_split_input, discussion_input, discussion_reply, fnv1a_bytes,
+    is_pass_reply, parallel_opening_input, parse_delegation_plan, rebuttal_input,
+    select_rebuttal_speakers,
 };
 use zerocode_core::capabilities::OneShotRoad;
 use zerocode_core::explain::{self, OneShotPrompt};
@@ -3683,6 +3684,7 @@ fn execute_antigravity_turn(
             input_tokens: acc.input_tokens,
             output_tokens: acc.output_tokens,
             cached_tokens: acc.cached_tokens,
+            ..BotTurnMetrics::default()
         },
     })
 }
@@ -3985,7 +3987,7 @@ fn run_warm_wire_turn(
         current_activity: Mutex::new((BotActivityKind::Thinking, None)),
         emitted_output: std::sync::atomic::AtomicBool::new(false),
     };
-    let reply_text = match drive_wire_turn(&port, cancel, WIRE_TURN_LIMIT) {
+    let (reply_text, work) = match drive_wire_turn(&port, cancel, WIRE_TURN_LIMIT) {
         Ok(WireEnd::Finished { status, turns }) => {
             let has_output = port
                 .emitted_output
@@ -3994,8 +3996,9 @@ fn run_warm_wire_turn(
                     turn.tool.is_some()
                         || (turn.role == "assistant" && !turn.text.trim().is_empty())
                 });
-            wire_turn_answer(&bot.id, status, &turns)
-                .map_err(|err| TurnError::from(err).with_emitted_output(has_output))?
+            let answer = wire_turn_answer(&bot.id, status, &turns)
+                .map_err(|err| TurnError::from(err).with_emitted_output(has_output))?;
+            (answer, BotTurnWork::of(&turns))
         }
         // No words of the bot's: the transcript keeps a handoff (`reply_kind`).
         Ok(WireEnd::TakenOver) => {
@@ -4074,6 +4077,7 @@ fn run_warm_wire_turn(
             input_tokens: turn_usage.and_then(|u| u.input_tokens),
             output_tokens: turn_usage.and_then(|u| u.output_tokens),
             cached_tokens: turn_usage.and_then(|u| u.cached_tokens),
+            work,
         },
     })
 }

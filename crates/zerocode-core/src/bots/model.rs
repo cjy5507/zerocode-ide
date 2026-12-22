@@ -5,7 +5,7 @@ use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
 
-use super::{BotsError, SCHEMA_VERSION, zo_isolation};
+use super::{BotTurnWork, BotsError, SCHEMA_VERSION, zo_isolation};
 
 /// Maximum bots permitted in a single workspace/user `BotRegistry`.
 pub const MAX_BOTS: usize = 64;
@@ -724,7 +724,7 @@ pub struct BotMessageAttachmentMeta {
     pub retry_fingerprint: Option<String>,
 }
 
-/// Timing and token metrics recorded for a completed Bot turn.
+/// Timing, tokens and work recorded for a completed Bot turn.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BotTurnMetrics {
     pub duration_ms: u64,
@@ -738,6 +738,10 @@ pub struct BotTurnMetrics {
     pub output_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cached_tokens: Option<u64>,
+    /// What the turn did beside answering. Absent when it did nothing else, and
+    /// on a road that reports no calls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work: Option<BotTurnWork>,
 }
 
 /// Compact workspace snapshot surfaced alongside a Bot channel header.
@@ -1400,6 +1404,7 @@ mod tests {
                 input_tokens: Some(120),
                 output_tokens: Some(45),
                 cached_tokens: Some(80),
+                work: None,
             }),
             attachments: Some(vec![BotMessageAttachmentMeta {
                 display_path: "/Users/dev/acme/src/lib.rs".to_string(),

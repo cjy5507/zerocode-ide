@@ -221,9 +221,21 @@ fn sweep_named(text: &str, found: &mut Found) -> Option<String> {
 /// stays a report.
 #[must_use]
 pub fn mask(text: &str) -> Masked {
+    mask_rows(text, |_| true)
+}
+
+/// `text` with its credentials taken out and every other word as it stands: for
+/// a record the person keeps on this machine, where a folder or an address is
+/// what happened and a key is not.
+#[must_use]
+pub fn mask_credentials(text: &str) -> String {
+    mask_rows(text, |category| category == Category::Credential).text
+}
+
+fn mask_rows(text: &str, takes: impl Fn(Category) -> bool) -> Masked {
     let mut found = Found::default();
     let mut owned: Option<String> = None;
-    for rule in RULES.iter() {
+    for rule in RULES.iter().filter(|rule| takes(rule.category)) {
         let current = owned.as_deref().unwrap_or(text);
         if let Some(next) = sweep(current, rule, &mut found) {
             owned = Some(next);

@@ -3484,10 +3484,25 @@ h3.bots-md-h {
   .bots-msg-bot.is-first :is(.bots-msg-meta, .bots-msg-actions) {
     margin-top: 0;
   }
+  /* Opened, the record is a list: it takes a row of its own. */
+  .bots-msg-bot.is-first .bots-msg-meta:has(details[open]) {
+    flex-basis: 100%;
+  }
 }
 
 .bots-msg-metrics {
   color: var(--ink-label);
+  font: var(--type-label-12-mono);
+}
+
+.bots-msg-did {
+  margin: 0 0 var(--space-1);
+}
+
+.bots-msg-did dd {
+  margin: 0;
+  padding-inline-start: var(--space-3);
+  overflow-wrap: anywhere;
   font: var(--type-label-12-mono);
 }
 

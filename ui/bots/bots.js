@@ -854,6 +854,31 @@
     return target ? `${base} · ${target}` : base;
   }
 
+  /* What a turn did beside answering, as its CLI reported it and not as the bot tells it: each kind's words with how
+   * many, and the calls the record names. */
+  function workLists(work) {
+    return [
+      [work?.files, (count) => t("bots.didFiles", "변경된 파일 {{count}}개", { count })],
+      [work?.commands, (count) => t("bots.didCommands", "명령 {{count}}개 실행", { count })],
+      [work?.tools, (count) => t("bots.didTools", "다른 도구 {{count}}번 사용", { count })],
+      [work?.looked, (count) => t("bots.didLook", "읽기·검색 {{count}}번", { count })],
+      [work?.failed, (count) => t("bots.didFail", "실패·거절 {{count}}개", { count })],
+    ].filter(([list]) => list?.count > 0).map(([list, words]) => ({ words: words(list.count), list }));
+  }
+
+  function workRecord(did) {
+    const record = document.createElement("dl");
+    record.className = "bots-msg-did";
+    const add = (tag, words) => { record.appendChild(document.createElement(tag)).textContent = words; };
+    for (const { words, list } of did) {
+      add("dt", words);
+      for (const what of list.shown) add("dd", what);
+      const rest = list.count - list.shown.length;
+      if (rest > 0) add("dd", t("worker.stepMore", "외 {{n}}개", { n: rest }));
+    }
+    return record;
+  }
+
   function updateLiveSlotActivity(slot, msg) {
     const el = slot?.querySelector(".bots-live-activity");
     if (!el) return;
@@ -1395,6 +1420,8 @@
           parts.push(`${(tenths / 10).toFixed(1)}s`);
         }
         if (msg.metrics.model) parts.push(msg.metrics.model);
+        const did = workLists(msg.metrics.work);
+        parts.push(...did.map((one) => one.words));
         metrics.textContent = parts.join(" · ");
         const diagnostics = [];
         if (msg.metrics.warm === true) diagnostics.push(t("bots.metricsWarm", "빠른 연결"));
@@ -1406,11 +1433,13 @@
             ? t("bots.metricsTokensCachedTooltip", "입력 {{input}} · 출력 {{output}} · 캐시 {{cached}} 토큰", { input, output, cached: cached.toLocaleString() })
             : t("bots.metricsTokensTooltip", "입력 {{input}} · 출력 {{output}} 토큰", { input, output }));
         }
-        if (diagnostics.length) {
+        if (diagnostics.length || did.length) {
           const details = document.createElement("details");
           const summary = document.createElement("summary");
           summary.appendChild(metrics);
-          details.append(summary, diagnostics.join(" · "));
+          details.appendChild(summary);
+          if (did.length) details.appendChild(workRecord(did));
+          details.append(diagnostics.join(" · "));
           meta.appendChild(details);
         } else {
           meta.appendChild(metrics);

@@ -8671,32 +8671,33 @@ async function checkBots210Fixes(page, baseUrl) {
     await page.locator(`.bots-channel-btn[data-channel-id="${channelId}"][aria-current="true"]`).waitFor();
   };
 
+  const row = (seq) => page.locator(`#transcript-items .bots-msg[data-seq="${seq}"]`);
+  const line = (seq, sender_id, kind, text, reply_to_seq = null) => (
+    { seq, channel_id: "ch-main", sender_id, kind, text, reply_to_seq, created_at_ms: Date.now() - 60_000 + seq });
+  const reopen = async (rows) => {
+    await page.evaluate((kept) => sessionStorage.setItem("bots_v3_channel_messages", JSON.stringify({ "ch-main": kept })), rows);
+    await page.reload({ waitUntil: "networkidle" });
+    await page.waitForFunction(() => window.__BOTS_DEBUG__, null, { timeout: slow(3000) });
+    await row(rows.at(-1).seq).waitFor();
+    await frames();
+  };
+  const shoot = async (name) => {
+    for (const theme of ["light", "dark"]) {
+      await page.evaluate((now) => { document.documentElement.dataset.theme = now; }, theme);
+      await page.screenshot({ path: join(SCREENSHOT_DIR, `${name}-${theme}-ko.png`), animations: "disabled" });
+    }
+  };
+
   /* A person's message is never left alone: the room keeps why its turn failed, and the page says so when the turn
    * left nothing at all — the app closed on it. Each has one Retry, and it asks for that message again. */
   await stageB2Case(page, baseUrl, "a message with no answer says why, or that none came, with one Retry", async () => {
     const composer = page.locator("#composer-input");
     const send = page.locator("#btn-send");
     const strip = page.locator("#failed-turn-strip");
-    const row = (seq) => page.locator(`#transcript-items .bots-msg[data-seq="${seq}"]`);
     const retryIn = (place) => place.getByRole("button", { name: "다시 시도", exact: true });
-    const line = (seq, sender_id, kind, text, reply_to_seq = null) => (
-      { seq, channel_id: "ch-main", sender_id, kind, text, reply_to_seq, created_at_ms: Date.now() - 60_000 + seq });
-    const reopen = async (rows) => {
-      await page.evaluate((kept) => sessionStorage.setItem("bots_v3_channel_messages", JSON.stringify({ "ch-main": kept })), rows);
-      await page.reload({ waitUntil: "networkidle" });
-      await page.waitForFunction(() => window.__BOTS_DEBUG__, null, { timeout: slow(3000) });
-      await row(rows.at(-1).seq).waitFor();
-      await frames();
-    };
     const mood = async (word) => {
       await page.evaluate((now) => window.__TEST_STATE__.deltaListener({ kind: "bot_mood", bot_id: "bot-research", channel_id: "ch-main", mood: now }), word);
       await frames();
-    };
-    const shoot = async (name) => {
-      for (const theme of ["light", "dark"]) {
-        await page.evaluate((now) => { document.documentElement.dataset.theme = now; }, theme);
-        await page.screenshot({ path: join(SCREENSHOT_DIR, `${name}-${theme}-ko.png`), animations: "disabled" });
-      }
     };
     const retried = async (count) => {
       await page.waitForFunction((want) => (window.__TEST_STATE__.retryCalls?.length || 0) === want, count);
@@ -8785,6 +8786,58 @@ async function checkBots210Fixes(page, baseUrl) {
       await page.locator("#btn-send:not([disabled])").waitFor();
       await frames();
       expect(await strip.isHidden(), "a turn the person stopped is not said to them again");
+    } finally {
+      await page.evaluate(() => sessionStorage.removeItem("bots_v3_channel_messages"));
+    }
+  }, "&v3-phase1");
+
+  /* A bot allowed to act on its own asks nobody first, so its answer carries what it did, as its CLI reported it:
+   * counted on the line under the reply, and named when the person opens that line. */
+  await stageB2Case(page, baseUrl, "a reply says what its turn did, and names it when opened", async () => {
+    const work = {
+      files: { count: 2, shown: ["ui/bots/bots.js", "<b>notes</b>.md"] },
+      commands: { count: 22, shown: [`cargo test ${"--package=acme-core".repeat(12)}`, ...Array.from({ length: 19 }, (_, n) => `echo ${n + 1}`)] },
+      looked: { count: 1, shown: ["ui/bots/bots.css"] },
+      failed: { count: 1, shown: ["rm -rf build"] },
+    };
+    try {
+      await reopen([
+        line(1, "person", "human", "고쳐 주세요"),
+        { ...line(2, "bot-research", "bot", "고치고 시험했습니다.", 1), metrics: { duration_ms: 41_200, model: "gpt-6.2-sol", output_tokens: 794, work } },
+        line(3, "person", "human", "고맙습니다"),
+        { ...line(4, "bot-research", "bot", "언제든지요.", 3), metrics: { duration_ms: 1500, model: "gpt-6.2-sol" } },
+      ]);
+      const told = row(2).locator(".bots-msg-meta details");
+      const said = await told.locator("summary").innerText();
+      expect(said === "41.2s · gpt-6.2-sol · 변경된 파일 2개 · 명령 22개 실행 · 읽기·검색 1번 · 실패·거절 1개",
+        `the line under a reply counts what its turn did: ${JSON.stringify(said)}`);
+      expect((await row(4).locator(".bots-msg-meta").innerText()).trim() === "1.5s · gpt-6.2-sol", "a reply that only answered says nothing more");
+      await shoot("bots-did");
+      await told.locator("summary").press("Enter");
+      await frames();
+      const named = await told.locator("dl").evaluate((list) => [...list.children].map((one) => `${one.tagName} ${one.textContent}`));
+      const wants = (words, list, rest = []) => [`DT ${words}`, ...list.shown.map((what) => `DD ${what}`), ...rest];
+      expect(JSON.stringify(named) === JSON.stringify([
+        ...wants("변경된 파일 2개", work.files), ...wants("명령 22개 실행", work.commands, ["DD 외 2개"]),
+        ...wants("읽기·검색 1번", work.looked), ...wants("실패·거절 1개", work.failed),
+      ]), `opened, it names each call as words, never as markup: ${JSON.stringify(named)}`);
+      await shoot("bots-did-opened");
+      const was = page.viewportSize();
+      for (const size of [was, { width: 320, height: 640 }]) {
+        await page.setViewportSize(size);
+        await frames();
+        const laid = await told.evaluate((node) => {
+          const list = node.querySelector("dl");
+          const mine = node.closest(".bots-msg");
+          const next = mine.nextElementSibling;
+          return {
+            over: Math.max(0, ...[...list.children].map((one) => one.scrollWidth - one.clientWidth), list.getBoundingClientRect().right - innerWidth),
+            gap: next.getBoundingClientRect().top - mine.getBoundingClientRect().bottom,
+          };
+        });
+        expect(laid.over <= 0 && laid.gap >= -0.5, `and stays inside a ${size.width}px window, clear of the next message: ${JSON.stringify(laid)}`);
+      }
+      await page.setViewportSize(was);
     } finally {
       await page.evaluate(() => sessionStorage.removeItem("bots_v3_channel_messages"));
     }
