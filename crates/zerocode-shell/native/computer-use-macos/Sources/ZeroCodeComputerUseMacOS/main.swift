@@ -1300,7 +1300,8 @@ final class Provider {
         case "type":
             try DesktopBorrowHost.refuseAppLessKeys(agent: RequestContext.current.agent)
             let text = try requiredStringAllowingEmpty(params, "text")
-            let (verification, secureInput, _, _) = try typeWatched(text, pid: 0, receiver: nil, config: keyboardGuardConfig(params))
+            let (verification, secureInput, _, _) = try typeWatched(text, pid: 0, receiver: nil, config: keyboardGuardConfig(params),
+                                                                      guardWords: confirmGuardWords(params["confirmGuard"]))
             return withSecureInput(["path": "synthetic", "verification": verification], secureInput)
         // Apps, windows and the system (§2.2).
         case "launchApp":
@@ -3639,7 +3640,8 @@ final class Provider {
             pid: snapshot.app.pid,
             receiver: snapshot.app.pid,
             config: config,
-            snapshot: snapshot
+            snapshot: snapshot,
+            guardWords: confirmGuardWords(params["confirmGuard"])
         )
         let proof: [String: Any]? = if wantProof,
                                         (verification["state"] as? String) == "verified",
@@ -4240,15 +4242,18 @@ final class Provider {
     /// before every piece — on the focus once it has moved and settled:
     /// `user\tpass` never carries `pass` into a password field. Text that stays
     /// in one field is read back after the settle and judged (the core's
-    /// `judge_typed`). Both need the window's keyboard table. Answers the
-    /// verification, the keyboard's secure mode, and the verified receiver.
+    /// `judge_typed`). Both need the window's keyboard table. A space presses
+    /// a button the keyboard is on: on one that is the person's to press
+    /// (`guardWords`, §1.5) the text stops there. Answers the verification, the
+    /// keyboard's secure mode, and the verified receiver.
     private func typeWatched(
         _ text: String,
         pid: pid_t,
         receiver: pid_t?,
         config: KeyboardGuardConfig?,
         background: Snapshot? = nil,
-        snapshot: Snapshot? = nil
+        snapshot: Snapshot? = nil,
+        guardWords: [String: [String]]? = nil
     ) throws -> ([String: Any], SecureInputState, AXUIElement?, String?) {
         func readFocus() -> AXUIElement? {
             if case .some = background { return appFocusedElement(pid) }
@@ -4281,6 +4286,11 @@ final class Provider {
                 receiver: receiver ?? focus.flatMap(pidAttribute),
                 typed: at > 0 ? (typed, total) : nil
             )
+            if piece.contains(" "), let guardWords, let button = keyPressLabels("space", focused: focus, window: nil),
+               confirmKind(of: button, words: guardWords) != nil {
+                throw ProviderError.coded(at > 0 ? "focus_changed" : "invalid_argument",
+                                          "typed \(typed) of \(total): the keyboard is on '\(button)', no field, and the next space would press it. Click the field, or press it with key --key space")
+            }
             if pieces.count == 1, let config, let focus {
                 landing = TextInput.landingStart(focus, typing: text, maxChars: config.maxChars)
             }
@@ -11211,8 +11221,8 @@ private func pressFace(_ element: AXUIElement) -> ConfirmationTarget.Face {
         stringAttribute(element, attribute).flatMap { $0.trimmingCharacters(in: .whitespaces).isEmpty ? nil : $0 }
     }
     let role = stringAttribute(element, kAXRoleAttribute as String) ?? ""
-    return .init(role: role, name: said(kAXTitleAttribute as String) ?? said(kAXDescriptionAttribute as String),
-                 text: role == kAXStaticTextRole as String ? said(kAXValueAttribute as String) : nil,
+    return .init(role: role, title: said(kAXTitleAttribute as String),
+                 says: said(kAXDescriptionAttribute as String) ?? (role == kAXStaticTextRole as String ? said(kAXValueAttribute as String) : nil),
                  presses: BackgroundInput.pressableRoles.contains(role) || actions(element).contains(kAXPressAction as String))
 }
 

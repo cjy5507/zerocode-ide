@@ -64,13 +64,14 @@ public enum ConfirmationTarget {
         "AXButton", "AXCheckBox", "AXRadioButton", "AXPopUpButton", "AXMenuButton", "AXMenuItem", "AXDisclosureTriangle",
     ]
 
-    /// One element on the way up from a press: its role, the name it gives
-    /// itself, its words when it is a text, and whether it takes a press.
+    /// One element on the way up from a press: its role, its title - which a
+    /// web page makes of all that is in it - what it says for itself (its
+    /// description, or a text's words), and whether it takes a press.
     public struct Face {
-        let role: String, name: String?, text: String?, presses: Bool
+        let role: String, title: String?, says: String?, presses: Bool
 
-        public init(role: String, name: String?, text: String?, presses: Bool) {
-            (self.role, self.name, self.text, self.presses) = (role, name, text, presses)
+        public init(role: String, title: String?, says: String?, presses: Bool) {
+            (self.role, self.title, self.says, self.presses) = (role, title, says, presses)
         }
     }
 
@@ -82,13 +83,14 @@ public enum ConfirmationTarget {
     /// itself (`shown`), and the words of the control the press goes to - the
     /// nearest element from the hit up that takes one. A price beside "Pay" in
     /// one link says nothing of the paying (2026-12-23). A control is read by
-    /// its name, or, when it gives none, by the texts in it that are in no
-    /// control of their own. A page, a window and a larger area are no control.
+    /// what it says for itself, else by its title, else by the texts in it; what
+    /// a control inside it is called is that one's own, and is left out. A page,
+    /// a window and a larger area are no control.
     public static func pressLabels<Element>(
         hit: Element, shown: String?, read: (Element) -> Face, parent: (Element) -> Element?, children: (Element) -> [Element]
     ) -> String? {
         var lines = [shown].compactMap { $0 }
-        for word in controlWords(from: hit, read, parent, children) where !lines.contains(word) { lines.append(word) }
+        for word in controlWords(from: hit, read, parent, children) where !word.isEmpty && !lines.contains(word) { lines.append(word) }
         return lines.isEmpty ? nil : lines.joined(separator: "\n")
     }
 
@@ -101,17 +103,20 @@ public enum ConfirmationTarget {
             let face = read(element)
             if ["AXWebArea", "AXScrollArea", "AXWindow", "AXApplication"].contains(face.role) { return [] }
             if face.presses {
-                if let name = face.name { return [name] }
-                var words: [String] = [], left = children(element), seen = 0
+                if let says = face.says { return [says] }
+                var title = face.title, texts: [String] = [], left = children(element), seen = 0
                 while let inside = left.popLast() {
                     seen += 1
                     if seen > mostInAControl { return [] }
-                    let face = read(inside)
-                    if face.presses { continue }
-                    if let word = face.name ?? face.text { words.append(word) }
-                    left += children(inside)
+                    let face = read(inside), word = face.says ?? face.title
+                    if face.presses {
+                        if let word { title = title?.replacingOccurrences(of: word, with: "") }
+                    } else {
+                        if let word { texts.append(word) }
+                        left += children(inside)
+                    }
                 }
-                return words.reversed()
+                return title.map { [$0.trimmingCharacters(in: .whitespacesAndNewlines)] } ?? texts.reversed()
             }
             next = parent(element)
         }

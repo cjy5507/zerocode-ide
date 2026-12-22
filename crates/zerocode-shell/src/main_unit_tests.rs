@@ -28651,7 +28651,9 @@ pub(crate) mod computer_desktop_wait {
 
     /// Every request that types text as keys carries the keyboard's table —
     /// the helper keeps no numbers of its own and, without it, types no text
-    /// that moves the focus; nothing else carries it.
+    /// that moves the focus; nothing else carries it. It carries the words of
+    /// the person's last step too: a space in the text presses a button the
+    /// keyboard is on.
     #[test]
     fn a_typing_request_carries_the_keyboards_table_and_nothing_else_does() {
         use crate::agent_tools_runtime::call_with_the_persons_last_step;
@@ -28677,8 +28679,13 @@ pub(crate) mod computer_desktop_wait {
                 sent = Some(params);
                 Ok(serde_json::json!({}))
             });
-            let table = sent.expect("called").get(KEYBOARD_GUARD_PARAM).cloned();
+            let sent = sent.expect("called");
+            let table = sent.get(KEYBOARD_GUARD_PARAM).cloned();
             assert_eq!(table, carries.then(keyboard_guard), "{line:?}");
+            assert!(
+                !carries || sent["confirmGuard"]["payment"].is_array(),
+                "{line:?}"
+            );
         }
     }
 
