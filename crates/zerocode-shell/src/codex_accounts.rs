@@ -391,15 +391,13 @@ fn materialize_with(
     // breaks. Its provenance stays what was planted: that is the proof by
     // which `zerocode_hookd::codex_runtime_auth` returns a renewed copy of the
     // machine's own login to `~/.codex`.
-    let renewed = held.filter(|held| record.account == account && runtime_copy_wins(held, &stored));
-    let creds = if let Some(renewed) = renewed {
-        renewed
-    } else {
+    let renewed =
+        held.is_some_and(|held| record.account == account && runtime_copy_wins(&held, &stored));
+    if !renewed {
         write_private(&runtime_auth, &stored)?;
         let planted = crate::artifact_runtime::sha256_hex(stored.as_bytes());
         let _ = write_private(&provenance, &planted);
-        stored
-    };
+    }
 
     if record.account != account || record.version < RUNTIME_MODEL_CACHE_VERSION {
         sync_runtime_model_cache(&home, runtime);
@@ -410,7 +408,9 @@ fn materialize_with(
 
     record.version = RUNTIME_MODEL_CACHE_VERSION;
     record.account = account;
-    record.written = Some(creds);
+    // What its own home holds. A renewed copy kept above has not been returned
+    // there yet, and by this the next put can tell.
+    record.written = Some(stored);
     write_runtime_record(runtime, &record);
     Ok(())
 }
@@ -1545,9 +1545,11 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&own).expect("the login"), renewed);
 
         // An account is chosen instead, the same person's: the renewed login
-        // goes home first, and the account's own takes its place.
+        // goes home first, and the account's own takes its place. The home was
+        // filled once more in between, as it is when another account is removed.
         let renewed = auth_fixture(ACCOUNT, "2026-09-22T06:32:33Z", JWT);
         std::fs::write(mirror.path().join(AUTH_FILE), &renewed).expect("the pane renewed it");
+        put();
         let chosen = auth_fixture(ACCOUNT, "2026-09-18T02:48:26Z", "at-chosen");
         one_selected_account(root.path(), &chosen);
         put();
