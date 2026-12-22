@@ -2010,6 +2010,71 @@ fn a_given_value_is_spent_by_its_entry_and_the_next_entry_asks_the_writer() {
     );
 }
 
+/// A field that moved between the look and its press took nothing: the walk
+/// looks again, once, and types into it where it stands now, as it presses any
+/// control that moved. A second refusal in a row, or any other, ends it.
+#[test]
+fn a_field_that_moved_is_looked_at_once_more_and_typed_into() {
+    let moved = zerocode_core::computer_use_protocol::marks::pin_broken(1).message;
+    let other = "페이지 자동화가 실패했습니다".to_string();
+    for (refusals, clicks, typed, reason) in [
+        (vec![&moved], 2, 1, walk_words::STEPS_SPENT),
+        (vec![&moved, &moved], 2, 0, walk_words::CONTROL_MOVED),
+        (vec![&other], 1, 0, PRESS_REFUSED),
+    ] {
+        let page = a_page_with_a_field("doc-1", "", "#destination");
+        let left = RefCell::new(refusals.iter());
+        let sent = RefCell::new(Vec::<String>::new());
+        let mut send = |_: RecipeTool, argv: &[String], _: &[String]| {
+            let verb = argv[0].as_str();
+            sent.borrow_mut().push(verb.to_string());
+            match verb {
+                "marks" => ok(&page),
+                "click" => match left.borrow_mut().next() {
+                    Some(said) => TeamAnswer {
+                        exit_code: 1,
+                        stdout: String::new(),
+                        stderr: format!("zerocode-browser: {said}\n"),
+                    },
+                    None => ok("{}"),
+                },
+                "type" => ok("{}"),
+                _ => refused(),
+            }
+        };
+        let mut world = GoalWorld::new(
+            &mut send,
+            Aim::Pane {
+                label: "browser-9".into(),
+            },
+            Seen::default(),
+            None,
+            60_000,
+            0,
+        )
+        .given(Some("Reykjavik".into()))
+        .remembering(memory());
+        let mut judge = FakeJudge::saying(vec![entry(1), entry(1)]);
+        let walked = run(Mode::On, true, &goal(2), &mut judge, &mut world);
+        let count = |verb: &str| sent.borrow().iter().filter(|one| *one == verb).count();
+        assert_eq!(
+            (count("click"), count("type"), walked.typed),
+            (clicks, typed, typed),
+            "{refusals:?}"
+        );
+        assert_eq!(
+            super::super::stop_reason(&walked.rows),
+            Some(reason),
+            "{refusals:?}"
+        );
+        assert_eq!(
+            walked.rows[0][TYPED]["outcome"],
+            json!(PRESS_REFUSED),
+            "{refusals:?}"
+        );
+    }
+}
+
 /// An entry that was refused entered nothing, so the caller's text is still
 /// the next entry's: a press that did not land, or a door that did not take
 /// the text, never hands the caller's words over to a model's.

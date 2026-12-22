@@ -2209,6 +2209,7 @@ fn walk(
             let unverified = matches!(&went_in, Typed::Unverified { .. });
             match went_in {
                 Typed::Entered { source, chars } | Typed::Unverified { source, chars } => {
+                    looked_again = false;
                     note(&mut said, TYPED, typed_note(&source, chars));
                     tried.push(chosen);
                     pressed_so_far.push(typed_line(&legend));
@@ -2232,12 +2233,19 @@ fn walk(
                 Typed::Refused(token) => {
                     // The walk's own answer says why no value went in
                     // ([`stop_reason`]): no login, a wire that never
-                    // answered, a value the seat refused, a pin that broke.
-                    note(&mut said, REASON, json!(token));
+                    // answered, a value the seat refused, and for the field's
+                    // own press what its door said, as for any press below.
+                    let refusal = world.press_refusal().filter(|_| token == PRESS_REFUSED);
+                    note(&mut said, REASON, json!(refusal.unwrap_or(&token)));
                     note(&mut said, TYPED, json!({ "outcome": token }));
                     note(&mut said, "routeUse", json!(USE_FALLBACK));
                     note(&mut said, walk_words::PRESSED, json!(false));
                     walked.rows.push(row(mode, at, attempt, said));
+                    if refusal == Some(walk_words::CONTROL_MOVED) && !looked_again {
+                        looked_again = true;
+                        inspecting = true;
+                        continue;
+                    }
                     return walked;
                 }
             }
