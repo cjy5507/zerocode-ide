@@ -4184,14 +4184,11 @@ function railJump(list, row, { focus = false, lead = 0 } = {}) {
  *
  * The approved conversation keeps what a person would otherwise ask about
  * over the composer, in one flat stack joined to it: the agent's todo list
- * (「할 일 2/3」 and its items), the work going on in the background (the
- * helpers at work, `helperTasksOf`), and the messages waiting for the turn to
- * end (the composer's own queue). Only facts the window already holds — the
- * page's turns, the helper roster, the queue — and with nothing to say the
- * stack is not there, so the composer is one card (2026-11-08, the T3 Code
- * chat view: the checkout's branch went up to the head, beside the
- * conversation's name, and how many files changed to the conversation's own
- * panel in the right column, `paintChatActivity`).
+ * (「할 일 2/3」 and its items) and the helpers at work in the background
+ * (`helperTasksOf`) — facts the window already holds. With nothing to say the
+ * stack is not there, so the composer is one card. A message waiting for the
+ * turn to end is the composer's own queue, right under, and is said there
+ * alone (2026-12-22).
  *
  * Its button opens it to the items, one row each with its state, and the
  * choice is the conversation's (`run.stackOpen`): another tab and back, or
@@ -4237,7 +4234,6 @@ function chatStackFacts(run) {
   return {
     todos: latestTodos(run),
     helpers: helperTasksOf(run).map((task) => ({ key: task.key, label: helperTaskLabel(task) })),
-    queued: run.queue?.length ?? 0,
     open: run.stackOpen === true,
   };
 }
@@ -4283,8 +4279,8 @@ function paintChatStack(stack, run) {
   if (stack.__said === said) return;
   stack.__said = said;
   stack.__paints += 1;
-  const { todos, helpers, queued, open } = facts;
-  const shown = todos.length > 0 || helpers.length > 0 || queued > 0;
+  const { todos, helpers, open } = facts;
+  const shown = todos.length > 0 || helpers.length > 0;
   writeHidden(stack, !shown);
   const kept = stack.contains(document.activeElement);
   if (!shown) {
@@ -4306,56 +4302,39 @@ function paintChatStack(stack, run) {
     );
     rows.push(row);
   }
-  // A count of nothing is not said (t-81525 C2): the work in the background
-  // and the waiting messages stand only while there are some.
-  const spoken = [];
-  if (helpers.length > 0) spoken.push(chatStackSpan("chat-stack-work", t("worker.stackWork", "배경 작업 {{n}}", { n: helpers.length })));
-  if (queued > 0) spoken.push(chatStackSpan("chat-stack-queue", t("worker.stackQueue", "대기 메시지 {{n}}", { n: queued })));
-  if (spoken.length > 0) {
-    const factsRow = document.createElement("div");
-    factsRow.className = "chat-stack-row is-facts";
-    spoken.forEach((span, at) => {
-      if (at > 0) factsRow.appendChild(chatStackSpan("chat-stack-sep", "·"));
-      factsRow.appendChild(span);
-    });
-    rows.push(factsRow);
+  // A count of nothing is not said (t-81525 C2).
+  if (helpers.length > 0) {
+    const row = document.createElement("div");
+    row.className = "chat-stack-row";
+    row.appendChild(chatStackSpan("chat-stack-work", t("worker.stackWork", "배경 작업 {{n}}", { n: helpers.length })));
+    rows.push(row);
   }
-  if (todos.length > 0 || helpers.length > 0) {
-    const items = document.createElement("ul");
-    items.className = "chat-stack-items";
-    items.id = stack.__itemsId ??= `chat-stack-items-${++chatStackSeq}`;
-    items.hidden = !open;
-    for (const todo of todos) items.appendChild(chatStackItemNode(todo.content, todo));
-    for (const helper of helpers) items.appendChild(chatStackItemNode(helper.label));
-    const toggle = document.createElement("button");
-    toggle.type = "button";
-    toggle.className = "chat-stack-toggle";
-    toggle.dataset.keyboardOwner = "true";
-    toggle.setAttribute("aria-controls", items.id);
-    toggle.setAttribute("aria-expanded", open ? "true" : "false");
-    toggle.setAttribute("aria-label", open ? t("worker.stackClose", "상태 접기") : t("worker.stackOpen", "상태 펼치기"));
-    // One chevron, turned by the rule for its state (shell.css): up while the
-    // items wait above, down once they stand.
-    toggle.appendChild(iconNode("chevron"));
-    toggle.addEventListener("click", () => {
-      run.stackOpen = run.stackOpen !== true;
-      paintChatStack(stack, run);
-    });
-    rows[0].appendChild(toggle);
-    rows.unshift(items);
-  }
-  stack.replaceChildren(...rows);
+  const items = document.createElement("ul");
+  items.className = "chat-stack-items";
+  items.id = stack.__itemsId ??= `chat-stack-items-${++chatStackSeq}`;
+  items.hidden = !open;
+  for (const todo of todos) items.appendChild(chatStackItemNode(todo.content, todo));
+  for (const helper of helpers) items.appendChild(chatStackItemNode(helper.label));
+  const toggle = document.createElement("button");
+  toggle.type = "button";
+  toggle.className = "chat-stack-toggle";
+  toggle.dataset.keyboardOwner = "true";
+  toggle.setAttribute("aria-controls", items.id);
+  toggle.setAttribute("aria-expanded", open ? "true" : "false");
+  toggle.setAttribute("aria-label", open ? t("worker.stackClose", "상태 접기") : t("worker.stackOpen", "상태 펼치기"));
+  // One chevron, turned by the rule for its state (shell.css): up while the
+  // items wait above, down once they stand.
+  toggle.appendChild(iconNode("chevron"));
+  toggle.addEventListener("click", () => {
+    run.stackOpen = run.stackOpen !== true;
+    paintChatStack(stack, run);
+  });
+  rows[0].appendChild(toggle);
+  stack.replaceChildren(items, ...rows);
   if (kept) stack.querySelector(".chat-stack-toggle")?.focus({ preventScroll: true });
 }
 
 let chatStackSeq = 0;
-
-/* Every stack on screen, again — the checkout's status landed. */
-function paintChatStacks() {
-  for (const stack of document.querySelectorAll(".chat-stack")) {
-    if (stack.__run) paintChatStack(stack, stack.__run);
-  }
-}
 
 /* ---- finding in a conversation (draft C8, t-82196) ---------------------------
  *

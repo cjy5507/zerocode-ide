@@ -19200,12 +19200,6 @@ function workerComposerNode(run, owner = null) {
   const spec = installedAgents().find((row) => row.id === run.agent) ?? null;
   const cwd = owner?.worktree ?? helperBase(run);
   if (spec) tools.append(...composerAgentChips(run, spec));
-  // Beside the context chip: a message waiting in the queue goes with the next turn (t-95969 G3).
-  const next = document.createElement("span");
-  next.className = "worker-composer-next";
-  next.setAttribute("role", "status");
-  next.hidden = true;
-  tools.appendChild(next);
   // The helpers running inside this pane (the extension's footer pill) —
   // hidden while there are none, which is most of the time.
   tools.appendChild(composerAgentsChip(run));
@@ -19458,19 +19452,10 @@ function paintWorkerComposerState(form, run, delivered = null) {
   if (agentsChip) paintComposerAgentsChip(agentsChip, run);
   const contextChip = form.querySelector(".worker-composer-context");
   if (contextChip && spec) paintComposerContextChip(contextChip, run, spec);
-  const next = form.querySelector(".worker-composer-next");
-  if (next) {
-    const waits = (run.queue?.length ?? 0) > 0;
-    writeHidden(next, !waits);
-    writeTextContent(next, waits ? t("composer.nextTurn", "다음 턴에 전송") : "");
-  }
   // The send and the focus ring wear the permission mode's reach — the
   // extension colours both by it (`[data-permission-mode]`).
   wearReach(form, composerReachOf(run));
   form.querySelector(".worker-delivery").hidden = !run.sendUncertain;
-  // The state over the composer counts what waits (t-22100).
-  const stack = form.parentElement?.querySelector(":scope > .chat-stack");
-  if (stack) paintChatStack(stack, run);
 }
 
 function syncWorkerComposers(run, delivered = null) {
@@ -19502,7 +19487,7 @@ function wearCatalogChips() {
     if (!run || form.querySelector(".worker-composer-agent")) continue;
     const spec = installedAgents().find((row) => row.id === run.agent) ?? null;
     if (!spec) continue;
-    form.querySelector(".worker-composer-next").before(...composerAgentChips(run, spec));
+    form.querySelector(".worker-composer-agents").before(...composerAgentChips(run, spec));
     paintWorkerComposerState(form, run);
   }
 }

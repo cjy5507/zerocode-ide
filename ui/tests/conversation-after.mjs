@@ -486,20 +486,25 @@ export async function testConversationReviewUndo(browser, origin, ok) {
   } finally { await page.close(); }
 }
 
-/* While the agent runs the composer says the person can choose when to send, and a waiting message says it goes next turn. */
+/* While the agent runs the composer says the person can choose when to send, and a waiting message is said in the queue alone. */
 export async function testConversationComposerNext(browser, origin, ok) {
   const { page, faults } = await openWindowTestPage(browser, origin);
   try {
     await openAfterScene(page);
     const look = () => page.evaluate(() => {
       const form = document.querySelector(".pane-chat .worker-composer");
-      const next = form.querySelector(".worker-composer-next");
+      const queue = form.querySelector(".composer-queue");
+      const dock = form.closest(".chat-dock");
       return { placeholder: form.querySelector(".worker-composer-box").placeholder,
-        next: next && !next.hidden ? next.textContent : null,
-        beside: next?.previousElementSibling?.classList.contains("worker-composer-context") ?? false };
+        queue: queue.hidden ? null : queue.querySelector(".composer-queue-count").textContent,
+        why: queue.hidden ? null : queue.querySelector(".composer-queue-why").textContent,
+        // Every other count of what waits, over the queue or beside the chips.
+        said: [...dock.querySelectorAll(".chat-stack, .worker-composer-tools")].map((node) => node.hidden ? "" : node.innerText).join(" ").match(/대기|다음 턴/g)?.length ?? 0,
+        words: [...queue.querySelectorAll(".composer-queue-words, .composer-queue-count, .composer-queue-act")].map((node) => Number.parseFloat(getComputedStyle(node).fontSize)),
+        corner: Number.parseFloat(getComputedStyle(form).borderTopLeftRadius) };
     });
     const idle = await look();
-    ok("Idle, the composer has a single short prompt", idle.placeholder === "메시지를 입력하세요" && idle.next === null, JSON.stringify(idle));
+    ok("Idle, the composer has a single short prompt", idle.placeholder === "메시지를 입력하세요" && idle.queue === null, JSON.stringify(idle));
     await page.evaluate(async () => {
       const zo = agentRows.find((row) => row.id === "zo");
       Object.assign(zo, { steer_road: "channel", stop_door: true, interrupt_key: "Escape" });
@@ -510,7 +515,7 @@ export async function testConversationComposerNext(browser, origin, ok) {
       await window.__PAINTED__();
     });
     const running = await look();
-    ok("Running with a queue/steer choice, the composer says the time to send can be chosen", running.placeholder === "작업 중 · 보낼 시점 선택 가능" && running.next === null, JSON.stringify(running));
+    ok("Running with a queue/steer choice, the composer says the time to send can be chosen", running.placeholder === "작업 중 · 보낼 시점 선택 가능" && running.queue === null, JSON.stringify(running));
     const box = page.locator(".pane-chat .worker-composer-box");
     await box.click();
     await page.keyboard.type("다음 지시");
@@ -518,7 +523,9 @@ export async function testConversationComposerNext(browser, origin, ok) {
     await page.waitForFunction(() => (document.querySelector(".pane-chat .worker-composer").__workerRun.queue?.length ?? 0) === 1);
     await page.evaluate(async () => { await window.__PAINTED__(); });
     const queued = await look();
-    ok("A message waiting for the next turn is said beside the context chip", queued.next === "다음 턴에 전송" && queued.beside, JSON.stringify(queued));
+    ok("A waiting message is said once, in the queue, with why it waits, at a size that reads",
+      queued.queue === "대기 1" && queued.why !== "" && queued.said === 0 && Math.min(...queued.words) >= 12, JSON.stringify(queued));
+    ok("With nothing but the queue the composer stays one card", queued.corner === idle.corner && idle.corner > 0, JSON.stringify([idle.corner, queued.corner]));
     ok("The composer's next-turn line raises no page errors", faults.length === 0, faults.join("\n"));
   } finally { await page.close(); }
 }

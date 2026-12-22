@@ -23343,7 +23343,6 @@ fn the_helper_page_speaks_from_its_catalogs_and_paints_from_its_tokens() {
         "worker.stackLabel",
         "worker.stackTodos",
         "worker.stackWork",
-        "worker.stackQueue",
         "worker.stackChanges",
         "worker.stackOpen",
         "worker.stackClose",
@@ -23488,7 +23487,6 @@ fn the_helper_page_speaks_from_its_catalogs_and_paints_from_its_tokens() {
             vec![
                 "worker.stackTodos",
                 "worker.stackWork",
-                "worker.stackQueue",
                 "worker.stackOpen",
                 "worker.stackClose",
             ],
@@ -23694,7 +23692,6 @@ fn the_helper_page_speaks_from_its_catalogs_and_paints_from_its_tokens() {
         "pill-size",
         "pill-pad-x",
         // 턴 끝을 기다리는 글들의 줄, 그리고 컨텍스트 고리.
-        "queue-gap",
         "queue-max-h",
         "meter-size",
         "meter-stroke",

@@ -21199,14 +21199,17 @@ details[open] > .helper-cap::after {
 /* 턴이 끝나기를 기다리는 글들 — 상자 위, 첨부 칩 줄과 같은 층위. 알약의
  * 옷을 그대로 입고(같은 바탕·같은 높이 감각), 길어지면 이 줄만 구른다. */
 .composer-queue {
-  display: flex;
-  flex-direction: column;
-  gap: var(--chat-queue-gap);
-  /* Its head lines, the note and four 24 px rows (t-86909): the 96 px the items list
-   * above the box scrolls at (`--chat-queue-max-h`) was four 18 px pills. */
-  max-height: calc(var(--space-6) * 5);
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: var(--space-1) var(--space-2);
+  /* Its head line, the note and four rows. */
+  max-height: calc(var(--space-6) * 5.5);
   overflow-y: auto;
-  padding: var(--chat-queue-gap) var(--chat-composer-pad-x);
+  padding: var(--space-2) var(--chat-composer-pad-x) var(--space-1);
+  color: var(--ink-mist);
+  font-family: var(--font-ui);
+  font-size: var(--text-xs);
+  line-height: 1.4;
 }
 
 .composer-queue[hidden] {
@@ -21214,48 +21217,41 @@ details[open] > .helper-cap::after {
 }
 
 .composer-queue-count {
-  flex: none;
-  color: var(--ink-mist);
-  font-family: var(--font-ui);
-  font-size: var(--chat-pill-size);
-  line-height: 1;
+  color: var(--ink-chalk);
 }
 
-/* Why the queue waits, one line under its count (t-84670): the count's voice,
- * cut at the box's width — the whole sentence is its tip. The note under it (t-86909)
- * is the same voice for what the row buttons cannot do or were just refused:
- * one line, the whole sentence its tip. */
+/* Why the queue waits, beside its count (t-84670), cut at the box's width — the
+ * whole sentence is its tip. The note under it (t-86909) is the same voice for
+ * what the row buttons cannot do or were just refused. */
 .composer-queue-why,
 .composer-queue-note {
-  /* Never squeezed out by the rows under it: when they outgrow the box, the box scrolls. */
-  flex: none;
   overflow: hidden;
-  color: var(--ink-mist);
-  font-family: var(--font-ui);
-  font-size: var(--chat-pill-size);
-  line-height: 1;
   white-space: nowrap;
   text-overflow: ellipsis;
+}
+
+.composer-queue-note,
+.composer-queue-item {
+  grid-column: 1 / -1;
 }
 
 .composer-queue-note[hidden] {
   display: none;
 }
 
-/* A row (t-86909): the words and its four buttons. 24 px is the button's target, so the
- * pill stands that tall; a row off the scrolled edge costs neither layout nor paint, so a
- * queue of two hundred is as light as one of four. */
+/* A row (t-86909): the words and its four buttons. A row off the scrolled edge costs
+ * neither layout nor paint, so a queue of two hundred is as light as one of four. */
 .composer-queue-item {
   display: flex;
-  flex: none;
   align-items: center;
   gap: var(--space-1);
-  min-height: var(--space-5);
-  padding: 0 var(--space-1) 0 var(--chat-pill-pad-x);
-  border-radius: var(--radius-pill);
+  min-width: 0;
+  min-height: var(--control-height-sm);
+  padding: 0 var(--space-1) 0 var(--space-3);
+  border-radius: var(--radius-md);
   background: var(--chat-pill-bg);
   content-visibility: auto;
-  contain-intrinsic-block-size: var(--space-5);
+  contain-intrinsic-block-size: var(--control-height-sm);
   transition: background-color var(--motion-fast) var(--ease-standard);
 }
 
@@ -21273,9 +21269,6 @@ details[open] > .helper-cap::after {
   flex: 1;
   overflow: hidden;
   color: var(--ink-chalk);
-  font-family: var(--font-ui);
-  font-size: var(--chat-pill-size);
-  line-height: 1;
   white-space: nowrap;
   text-overflow: ellipsis;
 }
@@ -21296,9 +21289,7 @@ details[open] > .helper-cap::after {
   border-radius: var(--radius-pill);
   background: none;
   color: var(--ink-mist);
-  font-family: var(--font-ui);
-  font-size: var(--chat-pill-size);
-  line-height: 1;
+  font: inherit;
   white-space: nowrap;
   cursor: pointer;
   transition:
@@ -21347,19 +21338,6 @@ details[open] > .helper-cap::after {
  * 그 명령을 나를 수 없는 세션에서는 읽기만 하는 알약으로 선다. */
 .worker-composer-context {
   cursor: pointer;
-}
-
-/* Beside the context chip: a queued message goes with the next turn (t-95969 G3). */
-.worker-composer-next {
-  flex: none;
-  align-self: center;
-  color: var(--ink-mist);
-  font-size: var(--text-2xs);
-  white-space: nowrap;
-}
-
-.worker-composer-next[hidden] {
-  display: none;
 }
 
 .worker-composer-context:disabled {
@@ -67212,7 +67190,7 @@ body.sftp-active #ask-scrim { z-index: var(--sftp-confirm-layer); }
 }
 
 @container (min-width: 576px) {
-  .is-chat-page:not(.is-helper-page) .worker-composer:not(:has(:is(.worker-composer-mode, .worker-composer-context, .worker-composer-agents, .worker-composer-next, .composer-queue, .composer-attach-row, .worker-delivery):not([hidden]))) {
+  .is-chat-page:not(.is-helper-page) .worker-composer:not(:has(:is(.worker-composer-mode, .worker-composer-context, .worker-composer-agents, .composer-queue, .composer-attach-row, .worker-delivery):not([hidden]))) {
     display: grid;
     grid-template-columns: minmax(0, 1fr) fit-content(58%);
     align-items: end;
