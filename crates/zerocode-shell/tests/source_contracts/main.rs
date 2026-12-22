@@ -865,6 +865,12 @@ mod tests {
                 "{name} refuses a stopped operator at the door"
             );
         }
+        // A goal walk answers when it has walked: the frame of its last step
+        // and its folder's report are the writer's, behind the answer.
+        let goal = block_after(shell, "fn run_goal(");
+        for held in ["evidence_runtime::written()", "report::write("] {
+            assert!(!goal.contains(held), "run_goal holds its answer for {held}");
+        }
         // One loop walks several commands: both walkers go through core's.
         assert!(batch.contains("walk(") && walk.contains("walk("));
         // The walk's own calls to the helper are looks: every one names its

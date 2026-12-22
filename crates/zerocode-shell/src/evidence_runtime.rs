@@ -1945,6 +1945,35 @@ mod tests {
         written.await.unwrap();
     }
 
+    /// A goal walk has answered by the time its record is written, so its
+    /// folder's report is the writer's to render, behind that record. A
+    /// batch owes none, and a recipe's is rendered by its own run, whose
+    /// answer names the file.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_goal_walks_report_is_rendered_by_the_writer_behind_its_record() {
+        for (kind, rendered) in [("walk", true), ("batch", false), ("recipe-run", false)] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (writer, messages) = unbounded_channel();
+            writer
+                .send(step(dir.path(), "click", fixed("desktop")))
+                .unwrap();
+            writer
+                .send(Message::Walk {
+                    dir: dir.path().to_path_buf(),
+                    report: serde_json::json!({ "kind": kind, "start": 1, "steps": 1 }),
+                })
+                .unwrap();
+            drop(writer);
+            write_in_order(messages, Duration::ZERO).await;
+            assert_eq!(run_evidence::walks_in(dir.path()).len(), 1, "{kind}");
+            assert_eq!(
+                dir.path().join(computer_use::report::REPORT_FILE).exists(),
+                rendered,
+                "{kind}"
+            );
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn flow_retry_identity_follows_the_existing_queue_and_sealed_report() {
         let dir = tempfile::tempdir().unwrap();
