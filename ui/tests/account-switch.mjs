@@ -793,7 +793,7 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
     ];
     setSettingsOpen(true);
     showSettingsPane("agents");
-    await refreshClaudeAccounts();
+    await refreshAccounts(accountProvider("claude"));
     await new Promise((done) => setTimeout(done, 60));
     const read = () => Object.fromEntries([...document.querySelectorAll("#account-list .account-row")].map((one) => [
       one.querySelector(".agent-row-name").textContent.split("@")[0],
@@ -835,53 +835,6 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
       ending.en.tomorrow?.under.endsWith("the login ends in a day — sign in again to renew it") &&
       ending.en.today?.under.endsWith("the login ends within a day — sign in again"),
     JSON.stringify(ending),
-  );
-
-  // ---- 5b. a sign-in that ended gives its buttons back ----------------
-  // 「다시 로그인」 holds its own button and 「계정 추가」 while the browser is
-  // out. However it ended, both are the person's again: a row that keeps its
-  // node keeps a lock nobody takes off.
-  const signInsEnded = await page.evaluate(async () => {
-    const login = (id) => ({ id, email: `${id}@example.test`, label: `${id}@example.test`, signed_in: true, added_at: 1 });
-    window.__ACCOUNTS__ = { accounts: [login("claude-one")], active: "claude-one", can_add: true };
-    window.__CODEX_ACCOUNTS__ = { accounts: [login("codex-one")], active: "codex-one", can_add: true };
-    setSettingsOpen(true);
-    showSettingsPane("provider-accounts");
-    await Promise.all([refreshClaudeAccounts(), refreshCodexAccounts()]);
-    const settled = () => new Promise((done) => setTimeout(done, 60));
-    const said = {};
-    for (const [provider, command, row, add] of [
-      ["claude", "relogin_claude_account", '#account-list [data-account-row="claude-one"]', "account-add"],
-      ["codex", "relogin_codex_account", '#codex-account-list [data-settings-row="codex-one"]', "codex-account-add"],
-    ]) {
-      for (const [ended, answer] of [
-        ["finished", () => structuredClone(provider === "claude" ? window.__ACCOUNTS__ : window.__CODEX_ACCOUNTS__)],
-        ["refused", () => { throw new Error("the browser was closed"); }],
-      ]) {
-        let release;
-        const browserOut = new Promise((done) => { release = done; });
-        window.__ANSWER__[command] = () => browserOut.then(answer);
-        document.querySelector(`${row} .account-relogin`).click();
-        await settled();
-        const locked = document.querySelector(`${row} .account-relogin`).disabled && el(add).disabled;
-        release();
-        await settled();
-        said[`${provider} ${ended}`] = {
-          locked,
-          relogin: !document.querySelector(`${row} .account-relogin`).disabled,
-          add: !el(add).disabled,
-        };
-      }
-      delete window.__ANSWER__[command];
-    }
-    setSettingsOpen(false);
-    return said;
-  });
-  ok(
-    "a sign-in again that finished or was refused gives back its own button and 「계정 추가」, whichever CLI's account it was",
-    Object.keys(signInsEnded).length === 4 &&
-      Object.values(signInsEnded).every((one) => one.locked && one.relogin && one.add),
-    JSON.stringify(signInsEnded),
   );
 
   // ---- 6. Codex auto-switch setting + proposal banner --------------------
@@ -1050,7 +1003,7 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
     window.__ANSWER__.verify_codex_accounts = () => new Promise((resolve) => {
       window.__FINISH_CODEX_VERIFY__ = resolve;
     });
-    window.__PENDING_CODEX_VERIFY__ = verifyCodexAccounts();
+    window.__PENDING_CODEX_VERIFY__ = verifyAccounts(accountProvider("codex"));
   });
   await readCodexUsage("usage-during-verification");
   await page.evaluate(async () => {
@@ -1070,7 +1023,7 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
   // Establish an expired login independently, even if the pending result was lost.
   await page.evaluate(async () => {
     window.__CODEX_VERDICTS__ = [["codex-alpha-1111", true], ["codex-beta-2222", false]];
-    await verifyCodexAccounts();
+    await verifyAccounts(accountProvider("codex"));
     window.__CODEX_ACCOUNTS__.accounts.reverse();
     window.__CODEX_VERDICTS__ = [];
   });
@@ -1085,7 +1038,7 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
   );
   await page.evaluate(async () => {
     window.__CODEX_VERDICTS__ = [["codex-beta-2222", true]];
-    await verifyCodexAccounts();
+    await verifyAccounts(accountProvider("codex"));
     window.__CODEX_VERDICTS__ = [];
     delete window.__ANSWER__.codex_account_list;
     window.__CODEX_ACCOUNTS__.accounts.reverse();
@@ -1144,7 +1097,7 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
   await chooseCodexMode("End", "auto");
   const codexAuto = await page.evaluate(async ({ plan }) => {
     window.__CODEX_SWITCH_PLAN__ = plan;
-    await refreshCodexAccounts();
+    await refreshAccounts(accountProvider("codex"));
     return {
       noteShown: !document.getElementById("codex-switch-note").hidden,
       applies: (window.__CODEX_SWITCH_APPLIES__ ?? []).length,
@@ -1167,17 +1120,17 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
   await page.evaluate(({ plan }) => {
     document.getElementById("codex-autoswitch").removeAttribute("size");
     window.__CODEX_SWITCH_PLAN__ = plan;
-    return refreshCodexAccounts();
+    return refreshAccounts(accountProvider("codex"));
   }, { plan: codexPlan("ask", codexSwitchDecision, "tok-codex-dismiss-1") });
   await page.waitForFunction(() => !document.getElementById("codex-switch-note").hidden);
   await page.click("#codex-switch-dismiss");
   await page.waitForFunction(() => document.getElementById("codex-switch-note").hidden);
   const afterDismissReread = await page.evaluate(async ({ samePlan, freshPlan }) => {
     window.__CODEX_SWITCH_PLAN__ = samePlan;
-    await refreshCodexAccounts();
+    await refreshAccounts(accountProvider("codex"));
     const sameHidden = document.getElementById("codex-switch-note").hidden;
     window.__CODEX_SWITCH_PLAN__ = freshPlan;
-    await refreshCodexAccounts();
+    await refreshAccounts(accountProvider("codex"));
     const freshShown = !document.getElementById("codex-switch-note").hidden;
     return { sameHidden, freshShown, applies: (window.__CODEX_SWITCH_APPLIES__ ?? []).length };
   }, {
@@ -1236,7 +1189,7 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
     window.__ANSWER__.codex_account_list = () => structuredClone(window.__CODEX_ACCOUNTS__);
     window.__CODEX_VERDICTS__ = [[third, false]];
     window.__CODEX_SWITCH_PLAN__ = plan;
-    return refreshCodexAccounts();
+    return refreshAccounts(accountProvider("codex"));
   }, { accounts: codexAccounts, plan: codexPlan("ask", codexSwitchDecision, "tok-codex-accept-2"), third });
   await page.waitForSelector(`#codex-account-list [data-settings-row="${third}"] .account-alarm`);
   const beforeAccept = await expiration(third);
@@ -1278,7 +1231,7 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
     window.__CODEX_ACCOUNTS__ = JSON.parse(JSON.stringify(accounts));
     window.__CODEX_SWITCH_PLAN__ = plan;
     window.__CODEX_PLAN_AFTER_REFUSAL__ = freshPlan;
-    return refreshCodexAccounts();
+    return refreshAccounts(accountProvider("codex"));
   }, {
     accounts: codexAccounts,
     plan: codexPlan("ask", codexSwitchDecision, "tok-codex-fail-1"),
@@ -1315,7 +1268,7 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
   const statesAndNarrow = await page.evaluate(async ({ accounts, waitPlan, pickedPlan, staleActivePlan }) => {
     window.__CODEX_ACCOUNTS__ = accounts;
     window.__CODEX_SWITCH_PLAN__ = waitPlan;
-    await refreshCodexAccounts();
+    await refreshAccounts(accountProvider("codex"));
     const waitSeen = {
       shown: !document.getElementById("codex-switch-note").hidden,
       nowHidden: document.getElementById("codex-switch-now").hidden,
@@ -1323,19 +1276,19 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
       said: document.getElementById("codex-switch-said").textContent,
     };
     window.__CODEX_SWITCH_PLAN__ = pickedPlan;
-    await refreshCodexAccounts();
+    await refreshAccounts(accountProvider("codex"));
     const pickedSeen = {
       shown: !document.getElementById("codex-switch-note").hidden,
       nowHidden: document.getElementById("codex-switch-now").hidden,
       said: document.getElementById("codex-switch-said").textContent,
     };
     window.__CODEX_SWITCH_PLAN__ = staleActivePlan;
-    await refreshCodexAccounts();
+    await refreshAccounts(accountProvider("codex"));
     const staleHidden = document.getElementById("codex-switch-note").hidden;
 
     const prevPlanAnswer = window.__ANSWER__.codex_account_switch_plan;
     window.__ANSWER__.codex_account_switch_plan = () => { throw new Error("plan read failed"); };
-    await refreshCodexAccounts();
+    await refreshAccounts(accountProvider("codex"));
     const errorState = {
       noteHidden: document.getElementById("codex-switch-note").hidden,
       selectEnabled: !document.getElementById("codex-autoswitch").disabled,
@@ -1365,7 +1318,7 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
   await page.evaluate(({ accounts, plan }) => {
     window.__CODEX_ACCOUNTS__ = accounts;
     window.__CODEX_SWITCH_PLAN__ = plan;
-    return refreshCodexAccounts();
+    return refreshAccounts(accountProvider("codex"));
   }, { accounts: codexAccounts, plan: codexPlan("ask", codexSwitchDecision, "tok-codex-narrow-1") });
   await page.waitForFunction(() => !document.getElementById("codex-switch-note").hidden);
   await page.focus("#codex-switch-dismiss");

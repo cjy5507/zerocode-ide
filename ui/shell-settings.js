@@ -1239,8 +1239,7 @@ function showSettingsPane(pane) {
   }
   if (pane === "provider-accounts" && arriving) {
     void refreshHarnessStatus();
-    void refreshClaudeAccounts();
-    void refreshCodexAccounts();
+    for (const provider of ACCOUNT_PROVIDERS) void refreshAccounts(provider);
     void refreshAntigravityAccounts();
     void refreshCliLogins();
   }
@@ -5528,10 +5527,13 @@ el("hooks-install").addEventListener("click", async () => {
 /* What one provider's card holds between two paints. */
 function accountState() {
   return {
-    report: { accounts: [], can_add: false },
-    // Counts what makes an answer still on its way too old for this list: a
-    // newer reading, or a login that moved.
-    revision: 0,
+    // The backend's list; empty until it has been read once.
+    report: {},
+    // What the CLI said of each saved login when it was asked, by account id:
+    // whether it still works and, where a day is near, the days it has left.
+    verdicts: new Map(),
+    // How many times each question has gone out (`newestAnswer`).
+    asked: { list: 0, verify: 0 },
     // A login in flight. One at a time, because the CLI's browser flow writes
     // into the directory it was given and a second login started on top of the
     // first would race it — and because the person is looking at a browser, not
@@ -5570,11 +5572,19 @@ const ACCOUNT_PROVIDERS = [
   {
     id: "claude",
     state: accountState(),
+    list: () => invoke("claude_accounts"),
+    verify: () => invoke("verify_claude_accounts"),
+    paint: () => paintClaudeAccounts(),
+    readUsage: () => refreshClaudeAccountUsage(false),
     seatWord: claudePlanWord,
   },
   {
     id: "codex",
     state: accountState(),
+    list: () => invoke("codex_account_list"),
+    verify: () => invoke("verify_codex_accounts"),
+    paint: () => paintCodexAccounts(),
+    readUsage: () => refreshCodexSwitchPlan(),
     seatWord: (row) => row.workspace_label,
   },
 ];
@@ -5586,65 +5596,67 @@ function accountProvider(id) {
 const claudeAccounts = accountProvider("claude").state;
 const codexAccounts = accountProvider("codex").state;
 
-async function refreshClaudeAccounts() {
+/* The answer to `ask`, or `undefined` where a newer question of its kind has
+ * gone out since: a slow answer never lands on top of a newer one. A refusal is
+ * said, and answers null. */
+async function newestAnswer({ asked }, kind, ask) {
+  const turn = (asked[kind] += 1);
+  let answer = null;
   try {
-    claudeAccounts.report = (await invoke("claude_accounts")) ?? { accounts: [], can_add: false };
+    answer = (await ask()) ?? null;
   } catch (error) {
-    showError(error);
-    claudeAccounts.report = { accounts: [], can_add: false };
+    if (turn === asked[kind]) showError(error);
   }
-  paintClaudeAccounts();
-  if (claudeAccounts.report.accounts?.length) void verifyClaudeAccounts();
+  return turn === asked[kind] ? answer : undefined;
+}
+
+/* What opening a card asks: the saved logins, what each has used, and whether
+ * the CLI still takes them. */
+async function refreshAccounts(provider) {
+  await readAccounts(provider);
+  await Promise.all([provider.readUsage(), verifyAccounts(provider)]);
+}
+
+/* The saved logins as the backend holds them now. A list that could not be read
+ * leaves the one on screen: the failure is said, and an empty card would say
+ * the logins are gone. */
+async function readAccounts(provider) {
+  const report = await newestAnswer(provider.state, "list", provider.list);
+  if (report === undefined) return;
+  if (report) provider.state.report = report;
+  provider.paint();
 }
 
 /* The truth about the TOKENS, asked of the CLI after the rows are already
  * on screen. The store can only say who each directory names; four dead
  * logins looked perfectly connected until a terminal refused them (live
- * report 2026-08-14: "여러 계정이 연결됐음"). Rows repaint only when the
- * verdict changes something, and a report that was replaced while the ask
- * was in flight is left alone — the answer belongs to the rows it was
- * asked about. */
-async function verifyClaudeAccounts() {
-  const asked = claudeAccounts.report;
-  let verdicts;
-  try {
-    verdicts = (await invoke("verify_claude_accounts")) ?? [];
-  } catch {
-    return;
-  }
-  if (claudeAccounts.report !== asked || verdicts.length === 0) return;
-  let refreshed;
-  try { refreshed = await invoke("claude_accounts"); } catch { return; }
-  if (claudeAccounts.report !== asked) return;
-  claudeAccounts.report = refreshed ?? asked;
-  const dead = new Map(verdicts);
-  // The days a login has left, where the CLI named a near day (the third
-  // word of a verdict; Claude Code says when a stored sign-in ends since
-  // 2.1.318, and the backend keeps to its ten-day window).
-  const ending = new Map(verdicts.map(([id, , days]) => [id, Number.isInteger(days) ? days : null]));
-  let moved = claudeAccounts.report !== asked;
-  for (const row of claudeAccounts.report.accounts ?? []) {
-    // `false` is the CLI saying the login is gone. `null` is the probe not
-    // being able to say — a CLI that would not start, a screen that was not
-    // its JSON — and that is NOT evidence of an expiry: it clears the mark
-    // the scan's guess put there rather than confirming it. Only an explicit
-    // `false` puts 「로그인이 만료되었습니다」 under a row.
-    const expired = row.signed_in && dead.get(row.id) === false;
-    if (Boolean(row.login_expired) !== expired) {
-      row.login_expired = expired;
-      moved = true;
-    }
-    const left = row.signed_in && !expired ? ending.get(row.id) ?? null : null;
-    if ((row.login_days_left ?? null) !== left) {
-      row.login_days_left = left;
-      moved = true;
-    }
-  }
-  if (moved) paintClaudeAccounts();
+ * report 2026-08-14: "여러 계정이 연결됐음"). The answer is kept by account,
+ * beside the list and not in it: a pick or a removal brings a newer list and
+ * nothing new about the logins in it, and asking again would start the CLI
+ * once for every account. */
+async function verifyAccounts(provider) {
+  const { state } = provider;
+  if (!state.report.accounts?.length) return;
+  const verdicts = await newestAnswer(state, "verify", provider.verify);
+  if (!verdicts?.length) return;
+  state.verdicts = new Map(verdicts.map(([id, alive, daysLeft]) => [id, { alive, daysLeft }]));
+  // Asking can move what the backend holds — Claude's probe records a login
+  // that changed hands — so the list is read again under the answer.
+  await readAccounts(provider);
+}
+
+/* Whether the CLI no longer takes this login. Its own answer counts where it
+ * was asked: `false` says the login is gone, and `null` — a CLI that would not
+ * start, a screen that was not its JSON — is NOT evidence of an expiry. Where
+ * nobody asked yet, the mark the last usage scan left on the list does. */
+function accountExpired({ state }, row) {
+  const said = state.verdicts.get(row.id);
+  return Boolean(row.signed_in && (said ? said.alive === false : row.login_expired));
 }
 
 function paintClaudeAccounts() {
-  const rows = claudeAccounts.report.accounts ?? [];
+  const rows = claudeAccounts.report.accounts;
+  if (!rows) return;
   const count = el("account-count");
   const total = String(rows.length);
   if (count.textContent !== total) count.textContent = total;
@@ -5677,7 +5689,7 @@ function paintClaudeAccounts() {
       return {
         key: row.id,
         shape: [
-          row, duplicate, row.id === claudeAccounts.report.active,
+          row, claudeAccounts.verdicts.get(row.id), duplicate, row.id === claudeAccounts.report.active,
           row.id === claudeAccounts.switching, claudeAccounts.adding,
         ],
         make: () => accountRow(row, duplicate),
@@ -5771,6 +5783,8 @@ function systemDefaultRow() {
  * 적었을 때 한 손(시스템 로그인)이 강제를 빠뜨렸다: `askEveryProviderUsage` 는
  * 인자를 받지 않는다. */
 function claudeLoginMoved() {
+  // A list still on its way was asked for before this moved.
+  claudeAccounts.asked.list += 1;
   paintClaudeAccounts();
   void refreshClaudeUsage(true);
   void refreshClaudeAccountUsage(true);
@@ -5786,7 +5800,7 @@ async function pickSystemClaudeLogin() {
     claudeAccounts.report = await invoke("use_system_claude_login", undefined, { hand: handNow() });
   } catch (error) {
     showError(String(error));
-    await refreshClaudeAccounts();
+    await readAccounts(accountProvider("claude"));
     return;
   }
   claudeLoginMoved();
@@ -5848,7 +5862,7 @@ function accountRow(row, duplicate = false) {
   } else {
     under.textContent = accountUnder(row);
   }
-  const alarm = paintAccountAlarm(line, accountAlarmed(row));
+  const alarm = paintAccountAlarm(line, accountAlarmed(accountProvider("claude"), row));
   if (alarm) top.appendChild(alarm);
   body.appendChild(under);
   // 이 계정의 제 게이지(t-7538) — 활성 계정만이 아니라 목록의 모든 계정이
@@ -6002,8 +6016,8 @@ function accountMark(chosen) {
  * 이 그쪽 오라클이므로 — Claude 쪽은 섹션 배너 하나로만 말한다, `:1189-1210`).
  * 우리는 두 provider 모두에 행마다 물을 수 있는 오라클을 가지고 있어서
  * (`verify_claude_accounts`/`verify_codex_accounts`) 둘 다 입는다. */
-function accountAlarmed(row) {
-  return !row.signed_in || Boolean(row.login_expired);
+function accountAlarmed(provider, row) {
+  return !row.signed_in || accountExpired(provider, row);
 }
 
 /* 심각도를 한 곳에서 켠다. 행에 표시만 남기고 **배지는 돌려준다**: 배지가 앉을
@@ -6047,7 +6061,7 @@ async function resolveClaudeIdentity(row, choice) {
     claudeAccounts.report = await invoke("resolve_claude_account_identity", { id: row.id, choice }, { hand: handNow() });
   } catch (error) {
     showError(String(error));
-    await refreshClaudeAccounts();
+    await readAccounts(accountProvider("claude"));
   } finally {
     claudeAccounts.adding = false;
     claudeLoginMoved();
@@ -6068,10 +6082,10 @@ function accountUnder(row) {
   // same breath, which is how "로그인이 되어 있는데 안 되어 있다고 나온다" was
   // reported (2026-08-14). Only a scan can know this, so it is said only when
   // one has run as this account.
-  if (row.login_expired) {
+  if (accountExpired(accountProvider("claude"), row)) {
     return t("settings.accounts.expired", "로그인이 만료되었습니다 — 다시 로그인하세요");
   }
-  return [claudeOrganizationLabel(row), accountEnding(row)].filter(Boolean).join(" · ");
+  return [claudeOrganizationLabel(row), accountEnding(accountProvider("claude"), row)].filter(Boolean).join(" · ");
 }
 
 /* A login's last days, said before they run out. An account nobody is using
@@ -6079,8 +6093,8 @@ function accountUnder(row) {
  * row keeps its calm colour — the login still works — and 「다시 로그인」 is
  * already on it. Three sentences rather than one with a number: 「1일 뒤」 and
  * "1 days" read wrong in every language. */
-function accountEnding(row) {
-  const left = row.login_days_left;
+function accountEnding({ state }, row) {
+  const left = state.verdicts.get(row.id)?.daysLeft;
   if (!Number.isInteger(left)) return "";
   // Whole days of time left, not calendar days: with 23 hours to go the
   // login may end tomorrow morning, so the words are "within a day" and "in
@@ -6102,14 +6116,16 @@ async function reloginClaudeAccount(row, button) {
     claudeAccounts.report = await invoke("relogin_claude_account", { id: row.id }, { hand: handNow() });
   } catch (error) {
     showError(String(error));
-    await refreshClaudeAccounts();
+    await readAccounts(accountProvider("claude"));
     return;
   } finally {
     claudeAccounts.adding = false;
     button.disabled = false;
     paintAccountAdd();
   }
+  claudeAccounts.verdicts.delete(row.id);
   claudeLoginMoved();
+  void verifyAccounts(accountProvider("claude"));
 }
 
 async function pickClaudeAccount(id) {
@@ -6121,7 +6137,7 @@ async function pickClaudeAccount(id) {
   } catch (error) {
     showError(String(error));
     claudeAccounts.switching = null;
-    await refreshClaudeAccounts();
+    await readAccounts(accountProvider("claude"));
     return;
   }
   claudeAccounts.switching = null;
@@ -6594,7 +6610,7 @@ async function applyAccountSwitch(by, token) {
   } catch (error) {
     showError(error);
     claudeAccounts.applying = false;
-    await refreshClaudeAccounts();
+    await readAccounts(accountProvider("claude"));
     return;
   } finally {
     claudeAccounts.applying = false;
@@ -6801,7 +6817,7 @@ async function dropClaudeAccount(row) {
     claudeAccounts.report = await invoke("remove_claude_account", { id: row.id }, { hand });
   } catch (error) {
     showError(String(error));
-    await refreshClaudeAccounts();
+    await readAccounts(accountProvider("claude"));
     return;
   }
   // Removing the chosen account moves the choice to another row, and the bar's
@@ -6827,6 +6843,7 @@ el("account-add").addEventListener("click", async () => {
     claudeAccounts.adding = false;
   }
   paintClaudeAccounts();
+  void verifyAccounts(accountProvider("claude"));
 });
 
 /* ---- the same for Codex, by its own mechanism ----
@@ -6850,7 +6867,7 @@ function codexSwitchPlanValid(plan) {
   const rows = codexAccounts.report.accounts ?? [];
   if (rows.length > 0) {
     const target = rows.find((row) => row.id === decision.to);
-    if (!target || !target.signed_in || target.login_expired) return false;
+    if (!target || accountAlarmed(accountProvider("codex"), target)) return false;
   }
   const sourceFitness = (plan.fitness ?? []).find((row) => row.id === decision.from);
   if (sourceFitness && ["stale", "unknown", "future_read"].includes(sourceFitness.unfit)) return false;
@@ -6924,70 +6941,16 @@ async function refreshCodexSwitchPlan() {
   return codexAccounts.usage.plan;
 }
 
-async function refreshCodexAccounts({ verify = true } = {}) {
-  // Usage polls refresh the selection, but only the CLI knows which logins
-  // expired. Keep its verdicts and let a pending check finish across polls.
-  const revision = verify ? ++codexAccounts.revision : codexAccounts.revision;
-  try {
-    const report = (await invoke("codex_account_list")) ?? { accounts: [], can_add: false };
-    if (revision !== codexAccounts.revision) return;
-    if (!verify) {
-      const expired = new Set((codexAccounts.report.accounts ?? []).filter(row => row.login_expired).map(row => row.id));
-      for (const row of report.accounts ?? []) {
-        if (row.signed_in && expired.has(row.id)) row.login_expired = true;
-      }
-    }
-    codexAccounts.report = report;
-  } catch (error) {
-    if (revision !== codexAccounts.revision) return;
-    showError(error);
-    codexAccounts.report = { accounts: [], can_add: false };
-  }
-  paintCodexAccounts();
-  await refreshCodexSwitchPlan();
-  if (verify && revision === codexAccounts.revision && codexAccounts.report.accounts?.length) void verifyCodexAccounts();
-}
-
-/* The truth about the TOKENS, asked of the CLI after the rows are on screen.
- * The Claude pair is `verifyClaudeAccounts` and this is the same shape for the
- * same reason: the store only knows whether `auth.json` has something in it,
- * and a token that has died leaves that file exactly as it was — so a dead
- * account read as a healthy row with a workspace label on it. Rows repaint
- * only when the verdict changes something. A new check or login change
- * supersedes the old answer, even if the same account id is still present. */
-async function verifyCodexAccounts() {
-  const revision = codexAccounts.revision;
-  let verdicts;
-  try {
-    verdicts = (await invoke("verify_codex_accounts")) ?? [];
-  } catch {
-    return;
-  }
-  if (revision !== codexAccounts.revision || verdicts.length === 0) return;
-  const dead = new Map(verdicts);
-  let moved = false;
-  for (const row of codexAccounts.report.accounts ?? []) {
-    // Both facts, not one: the store must say there ARE credentials and the
-    // CLI must say they no longer work. A missing `codex` answers false for
-    // everybody, and that must not condemn an account that never had a login.
-    const expired = row.signed_in && dead.get(row.id) === false;
-    if (Boolean(row.login_expired) !== expired) {
-      row.login_expired = expired;
-      moved = true;
-    }
-  }
-  if (moved) paintCodexAccounts();
-}
-
 function paintCodexAccounts() {
-  const rows = codexAccounts.report.accounts ?? [];
+  const rows = codexAccounts.report.accounts;
+  if (!rows) return;
   writeTextContent(el("codex-account-count"), String(rows.length));
   const host = el("codex-account-list");
   // The machine's own login first, always — it is what runs when nothing is
   // chosen, and a list that only shows the managed homes cannot say that.
   reconcileSettingsRows(host, [
     { key: "", shape: [!codexAccounts.report.active, codexAccounts.report.system_label, codexAccounts.report.system_kind], make: codexSystemRow },
-    ...rows.map(row => ({ key: row.id, shape: [row, row.id === codexAccounts.report.active], make: () => codexAccountRow(row) })),
+    ...rows.map(row => ({ key: row.id, shape: [row, codexAccounts.verdicts.get(row.id), row.id === codexAccounts.report.active], make: () => codexAccountRow(row) })),
   ]);
   paintCodexAccountAdd();
   say(el("codex-account-note"), () => codexAccountNote(rows));
@@ -7051,14 +7014,11 @@ function codexSystemRow() {
  * verbs below all wait for the CLI's browser round trip before they answer, so
  * by the time this runs the new login is on disk. */
 function codexLoginMoved() {
-  codexAccounts.revision += 1;
+  codexAccounts.asked.list += 1;
   paintCodexAccounts();
   void refreshCodexUsage(true);
   void refreshAgents();
-  if (!settingsView.hidden && settingsPane === "provider-accounts") {
-    if (codexAccounts.report.accounts?.length) void verifyCodexAccounts();
-    void refreshCodexSwitchPlan();
-  }
+  if (!settingsView.hidden && settingsPane === "provider-accounts") void refreshCodexSwitchPlan();
 }
 
 async function applyCodexAccountSwitch(token, hand = handNow()) {
@@ -7078,7 +7038,8 @@ async function applyCodexAccountSwitch(token, hand = handNow()) {
     showError(String(error));
     codexAccounts.applying = false;
     paintCodexSwitchNote();
-    await refreshCodexAccounts();
+    await readAccounts(accountProvider("codex"));
+    await refreshCodexSwitchPlan();
     return;
   }
   codexAccounts.dismissed = null;
@@ -7118,7 +7079,7 @@ async function reloginCodexLogin(button) {
     codexAccounts.report = await invoke("relogin_codex_login", undefined, { hand: handNow() });
   } catch (error) {
     showError(String(error));
-    await refreshCodexAccounts();
+    await readAccounts(accountProvider("codex"));
     return;
   } finally {
     codexAccounts.adding = false;
@@ -7150,7 +7111,7 @@ async function logoutCodexLogin() {
     codexAccounts.report = await invoke("logout_codex_login", undefined, { hand });
   } catch (error) {
     showError(String(error));
-    await refreshCodexAccounts();
+    await readAccounts(accountProvider("codex"));
     return;
   }
   codexLoginMoved();
@@ -7199,10 +7160,10 @@ function codexAccountRow(row) {
   // 달고 정상 행으로 앉아 있었다.
   under.textContent = !row.signed_in
     ? t("settings.codexAccounts.signedOut", "로그인이 없습니다 — 지우고 다시 추가하세요")
-    : row.login_expired
+    : accountExpired(accountProvider("codex"), row)
       ? t("settings.codexAccounts.expired", "로그인이 만료되었습니다 — 다시 로그인하세요")
       : (row.workspace_label ?? "");
-  const alarm = paintAccountAlarm(line, accountAlarmed(row));
+  const alarm = paintAccountAlarm(line, accountAlarmed(accountProvider("codex"), row));
   if (alarm) top.appendChild(alarm);
   body.appendChild(under);
   pick.appendChild(body);
@@ -7241,14 +7202,16 @@ async function reloginCodexAccount(row, button) {
     codexAccounts.report = await invoke("relogin_codex_account", { id: row.id }, { hand: handNow() });
   } catch (error) {
     showError(String(error));
-    await refreshCodexAccounts();
+    await readAccounts(accountProvider("codex"));
     return;
   } finally {
     codexAccounts.adding = false;
     button.disabled = false;
     paintCodexAccountAdd();
   }
+  codexAccounts.verdicts.delete(row.id);
   codexLoginMoved();
+  void verifyAccounts(accountProvider("codex"));
 }
 
 async function pickCodexAccount(id) {
@@ -7257,7 +7220,7 @@ async function pickCodexAccount(id) {
     codexAccounts.report = await invoke("select_codex_account", { id }, { hand: handNow() });
   } catch (error) {
     showError(String(error));
-    await refreshCodexAccounts();
+    await readAccounts(accountProvider("codex"));
     return;
   }
   codexLoginMoved();
@@ -7281,7 +7244,7 @@ async function dropCodexAccount(row) {
     codexAccounts.report = await invoke("remove_codex_account", { id: row.id }, { hand });
   } catch (error) {
     showError(String(error));
-    await refreshCodexAccounts();
+    await readAccounts(accountProvider("codex"));
     return;
   }
   // Removing the chosen account is a move back to the machine's own login.
@@ -7300,6 +7263,7 @@ el("codex-account-add").addEventListener("click", async () => {
     codexAccounts.adding = false;
   }
   codexLoginMoved();
+  void verifyAccounts(accountProvider("codex"));
 });
 
 el("codex-autoswitch").addEventListener("change", async (event) => {

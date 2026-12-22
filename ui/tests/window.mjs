@@ -41,6 +41,7 @@ import { testPaletteRecent } from "./palette-recent.mjs";
 import { testPaletteFolder } from "./palette-folder.mjs";
 import { testCreateFlow } from "./create-flow.mjs";
 import { testDesignSystem } from "./design-system.mjs";
+import { testAccountCards } from "./account-cards.mjs";
 import { testAccountSwitch } from "./account-switch.mjs";
 import { testToastClearOfDrawer } from "./toast-clear-of-drawer.mjs";
 import { testSkillsPickers } from "./skills-pickers.mjs";
@@ -731,6 +732,7 @@ suite("usage-refresh", async ({ browser, origin, ok }) => {
  * the bar names the missing login (t-70039). */
 suite("usage-google-login", ({ browser, origin, ok }) => testUsageGoogleLogin(browser, origin, standBackend, ok));
 suite("terminal-door", ({ browser, origin, ok }) => testTerminalDoor(browser, origin, standBackend, ok));
+suite("account-cards", ({ browser, origin, ok }) => testAccountCards(browser, origin, standBackend, ok));
 suite("account-switch", ({ browser, origin, ok }) => testAccountSwitch(browser, origin, standBackend, ok));
 suite("inbox", ({ browser, origin, ok }) => testInbox(browser, origin, standBackend, ok));
 suite("palette-recent", ({ browser, origin, ok }) => testPaletteRecent(browser, origin, standBackend, ok));
@@ -29059,7 +29061,7 @@ const accountList = await page.evaluate(async () => {
   ];
   setSettingsOpen(true);
   showSettingsPane("agents");
-  await refreshClaudeAccounts();
+  await refreshAccounts(accountProvider("claude"));
   await new Promise((done) => setTimeout(done, 60));
   const all = [...document.querySelectorAll("#account-list .account-row")].map((one) => ({
     who: one.querySelector(".agent-row-name").textContent,
@@ -29231,14 +29233,14 @@ const accountAdd = await page.evaluate(async () => {
   const seen = {};
   // No claude: no button, and the note says why rather than leaving a dead one.
   window.__ACCOUNTS__ = { accounts: [], can_add: false };
-  await refreshClaudeAccounts();
+  await refreshAccounts(accountProvider("claude"));
   seen.noClaude = { off: add.disabled, note: document.getElementById("account-note").textContent };
   seen.expectNoClaude = t(
     "settings.accounts.noClaude", "claude를 PATH에서 찾지 못해 계정을 추가할 수 없습니다");
   // An empty list on a machine that CAN add says the login already in use keeps
   // working — an empty section otherwise reads as broken.
   window.__ACCOUNTS__ = { accounts: [], can_add: true };
-  await refreshClaudeAccounts();
+  await refreshAccounts(accountProvider("claude"));
   seen.empty = { off: add.disabled, note: document.getElementById("account-note").textContent };
   seen.expectEmpty = t(
     "settings.accounts.none",
@@ -32292,7 +32294,7 @@ const codexAlarm = await page.evaluate(async () => {
   window.__CODEX_VERDICTS__ = [];
   setSettingsOpen(true);
   showSettingsPane("agents");
-  await refreshCodexAccounts();
+  await refreshAccounts(accountProvider("codex"));
   await new Promise((done) => setTimeout(done, 60));
   const all = [...document.querySelectorAll("#codex-account-list .account-row")].map((one) => ({
     alarmed: one.classList.contains("is-alarmed"),
@@ -32345,7 +32347,7 @@ const codexAccounts = await page.evaluate(async () => {
   };
   setSettingsOpen(true);
   showSettingsPane("agents");
-  await refreshCodexAccounts();
+  await refreshAccounts(accountProvider("codex"));
   const read = () =>
     [...document.querySelectorAll("#codex-account-list .account-row")].map((one) => ({
       who: one.querySelector(".agent-row-name").textContent,

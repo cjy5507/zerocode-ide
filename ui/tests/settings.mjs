@@ -18985,7 +18985,7 @@ await test("Claude pending identity keeps its old label and offers both explicit
     const original = { id: "team", email: "same@example.test", signed_in: true, organization_uuid: "work", organization_name: "Work", organization_type: "claude_team" };
     const pending = { email: "same@example.test", account_uuid: "person", organization_uuid: "personal", organization_name: "Personal", organization_type: "claude_max" };
     backend.claudeAccounts = { can_add: true, accounts: [{ ...original, pending }] };
-    await pageA.evaluate(async () => { await refreshClaudeAccounts(); });
+    await pageA.evaluate(async () => { await refreshAccounts(accountProvider("claude")); });
     const result = await pageA.evaluate(() => {
       const row = document.querySelectorAll("#account-list .account-row")[1];
       return { message: row.querySelector(".agent-row-cmd").textContent,
@@ -19002,7 +19002,7 @@ await test("Claude pending identity keeps its old label and offers both explicit
     assert(backend.claudeAccounts.accounts[0].organization_uuid === (choice === "add" ? "work" : "personal"), "choice overwrote the wrong identity");
   }
   backend.claudeAccounts = { accounts: [], can_add: true };
-  await pageA.evaluate(async () => { await refreshClaudeAccounts(); });
+  await pageA.evaluate(async () => { await refreshAccounts(accountProvider("claude")); });
 });
 
 await test("Settings navigation starts at the heading and filtering does not re-enter the pane", async () => {
@@ -21892,7 +21892,7 @@ await test("a list that grows above the setting a person scrolled down to leaves
   await pageA.setViewportSize({ width: 1280, height: 800 });
   backend.claudeAccounts = { accounts: [], can_add: true };
   await openSettings(pageA, "provider-accounts");
-  await pageA.evaluate(() => refreshClaudeAccounts());
+  await pageA.evaluate(() => refreshAccounts(accountProvider("claude")));
   await renderSettled(pageA);
   // Where the field the person came down for stands in the frame's window.
   const seen = () => pageA.evaluate(() => {
@@ -21920,14 +21920,14 @@ await test("a list that grows above the setting a person scrolled down to leaves
       organization_uuid: `org-${i}`, organization_name: `Org ${i}`, organization_type: "claude_max",
     })),
   };
-  await pageA.evaluate(() => refreshClaudeAccounts());
+  await pageA.evaluate(() => refreshAccounts(accountProvider("claude")));
   await renderSettled(pageA);
   const grown = await seen();
   assert(grown.rows > before.rows, "the late rows were not painted", { before, grown });
   assert(Math.abs(grown.top - before.top) <= 1, "the rows that grew above the field pushed it down the window", { before, grown });
   // And the rows going away again does not pull it up either.
   backend.claudeAccounts = { accounts: [], can_add: true };
-  await pageA.evaluate(() => refreshClaudeAccounts());
+  await pageA.evaluate(() => refreshAccounts(accountProvider("claude")));
   await renderSettled(pageA);
   const shrunk = await seen();
   assert(Math.abs(shrunk.top - before.top) <= 1, "the rows that left above the field pulled it up the window", { before, shrunk });
