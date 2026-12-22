@@ -640,6 +640,16 @@ pub fn copied_answer(rows: usize) -> String {
     format!("copied the last answer ({})", line_count(rows))
 }
 
+/// `/copy` in a remote session. OSC 52 gets no answer, so this claims only
+/// that the answer was sent.
+#[must_use]
+pub fn sent_answer(rows: usize) -> String {
+    format!(
+        "sent the last answer ({}) to your terminal — if a paste does not bring it, the terminal blocks clipboard writes (OSC 52)",
+        line_count(rows)
+    )
+}
+
 pub const TOOL_DONE: &str = "✓";
 pub const TOOL_FAILED: &str = "✗";
 /// A tool row's result when the call did not run or did not succeed.

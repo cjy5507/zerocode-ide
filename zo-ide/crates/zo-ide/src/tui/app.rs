@@ -6416,8 +6416,8 @@ impl Ui {
         if remote {
             let encoded = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
             write_remote(&format!("\u{1b}]52;c;{encoded}\u{7}"));
-        }
-        if local || remote {
+            self.note(SystemLevel::Info, &super::strings::sent_answer(rows));
+        } else if local {
             self.note(SystemLevel::Info, &super::strings::copied_answer(rows));
         } else {
             self.note(SystemLevel::Error, super::strings::COPY_FAILED);
@@ -19517,7 +19517,7 @@ mod tests {
         assert_eq!(decoded, "가나");
         assert!(history(&fixture.ui)
             .iter()
-            .any(|row| row.contains(&crate::tui::strings::copied_answer(1))));
+            .any(|row| row.contains("sent the last answer (1 line) to your terminal")));
 
         let temp_dir = tempfile::tempdir().expect("tempdir");
         let last_message_path = temp_dir.path().join("last-message.txt");
