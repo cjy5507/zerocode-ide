@@ -672,7 +672,7 @@ final class Provider {
                 }
             )
         } catch {
-            throw ProviderError.backgroundRefusal("window_stale", "element \(record.index) cannot be verified in the requested window. Look again")
+            throw ProviderError.backgroundRefusal("window_stale", WindowStaleReason.elementNotInWindow.said("element \(record.index) cannot be verified in the requested window. Look again"))
         }
     }
 
@@ -1842,7 +1842,7 @@ final class Provider {
             focused: {
                 guard let focus = copyElement(AXUIElementCreateApplication(owner.pid), kAXFocusedWindowAttribute as String),
                       pidAttribute(focus) == owner.pid, usableWindow(focus) else { return nil }
-                return windowNumber(focus) ?? uniqueWindowAtFrame(of: focus) { WindowCapture.candidates(pid: owner.pid) }
+                return identifiedWindowNumber(of: focus) { WindowCapture.candidates(pid: owner.pid) }
             }
         ) else { return nil }
         // Check the live owner even for callers that only wait for a
@@ -3441,16 +3441,20 @@ final class Provider {
     /// Check the live container and its window-server identity before each change.
     private func requireValueWindow(_ record: ElementRecord, in snapshot: Snapshot) throws {
         guard !record.onSurface else {
-            throw ProviderError.backgroundRefusal("window_stale", "a menu or surface cannot identify a field in the requested window")
+            throw ProviderError.backgroundRefusal("window_stale", WindowStaleReason.fieldOnSurface.said("a menu or surface cannot identify a field in the requested window"))
         }
         try requireRecordWindow(record, window: snapshot.axWindow, pid: snapshot.app.pid)
-        let id = windowNumber(snapshot.axWindow) ?? uniqueWindowAtFrame(of: snapshot.axWindow) {
+        let id = identifiedWindowNumber(of: snapshot.axWindow) {
             WindowCapture.candidates(pid: snapshot.app.pid)
         }
         let owner = try windowOwner(snapshot.app)
-        guard id == snapshot.windowId, pidAttribute(snapshot.axWindow) == owner.pid,
-              DesktopWindows.visibleBounds(windowId: snapshot.windowId, owner: owner) == snapshot.windowBounds else {
-            throw ProviderError.backgroundRefusal("window_stale", "the field's window or position cannot be verified. Look again")
+        // Where it stands before which one it is: a hidden window is in no
+        // list to be told in, and would be refused as unidentified.
+        guard DesktopWindows.visibleBounds(windowId: snapshot.windowId, owner: owner) == snapshot.windowBounds else {
+            throw ProviderError.backgroundRefusal("window_stale", WindowStaleReason.windowMovedOrHidden.said("the field's window moved, was resized or is not visible. Look again"))
+        }
+        guard id == snapshot.windowId, pidAttribute(snapshot.axWindow) == owner.pid else {
+            throw ProviderError.backgroundRefusal("window_stale", WindowStaleReason.windowUnidentified.said("the field's window cannot be told from the app's other windows. Look again"))
         }
     }
 
@@ -5327,6 +5331,15 @@ private func currentSyntheticClickRecipient(
     }
 }
 
+/// Which of its app's windows an accessibility window is, for a site that only
+/// names one. A site that decides who takes a key or a click asks
+/// `uniqueWindowAtFrame`: the link does not say who receives.
+private func identifiedWindowNumber(of window: AXUIElement, candidates: () -> [WindowCandidate]) -> CGWindowID? {
+    DesktopWindowPick.number(
+        published: windowNumber(window), frame: { absoluteFrame(window) },
+        candidates: candidates, linked: { WindowServerNumber.of(window) })
+}
+
 /// An AX window without a number identifies a window only if exactly one
 /// window of its owner stands at that frame. Focus and hit tests agree.
 private func uniqueWindowAtFrame(of window: AXUIElement, candidates: () -> [WindowCandidate]) -> CGWindowID? {
@@ -5884,8 +5897,8 @@ private func windowNumber(_ element: AXUIElement) -> CGWindowID? {
 
 /// The window-server number the accessibility library links an
 /// accessibility window to (`_AXUIElementGetWindow`). Asked only to tell
-/// apart windows that stand at one frame (`DesktopWindowPick.pick`'s
-/// `linked`): Chrome publishes no `AXWindowNumber`, so two of its windows
+/// apart windows that stand at one frame (`DesktopWindowPick.pick`'s and
+/// `number`'s `linked`): Chrome publishes no `AXWindowNumber`, so two of its windows
 /// at one frame with one title were refused for every act that named either
 /// (CU slowness 11-20, t-121376). Found at run time: a system without the
 /// function answers nil, and the pick is what it was; nothing is linked

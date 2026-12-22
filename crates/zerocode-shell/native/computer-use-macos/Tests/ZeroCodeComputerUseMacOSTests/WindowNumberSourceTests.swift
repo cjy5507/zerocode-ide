@@ -28,8 +28,57 @@ final class WindowNumberSourceTests: XCTestCase {
             own.contains("WindowServerNumber"),
             "the click recipients and every other reader of a window's number read the published one as before")
         XCTAssertEqual(
-            source.components(separatedBy: "WindowServerNumber.of(").count - 1, 6,
-            "asked by the two picks, the twin check, the recovery, and the two refusals' naming of another window of the app (over a control, or at a background point) alone")
+            source.components(separatedBy: "WindowServerNumber.of(").count - 1, 7,
+            "asked by the two picks, the one rule that names a window (`identifiedWindowNumber`), the twin check, the recovery, and the two refusals' naming of another window of the app (over a control, or at a background point) alone")
+    }
+
+    /// t-202069: a field's window, and the window an act that names none is
+    /// for, are only told among the app's own windows in the list, so both ask
+    /// the one rule. Two browser windows at one frame had every entry into
+    /// either refused.
+    func testTheSitesThatOnlyNameAWindowAskTheRule() throws {
+        let source = try helperSource()
+        let rule = try body(of: source, from: "private func identifiedWindowNumber(", to: "\n}\n")
+        for part in ["DesktopWindowPick.number(", "published: windowNumber(window)", "frame: { absoluteFrame(window) }", "linked: { WindowServerNumber.of(window) }"] {
+            XCTAssertTrue(rule.contains(part), part)
+        }
+        let field = try body(of: source, from: "private func requireValueWindow(", to: "\n    }\n")
+        XCTAssertTrue(field.contains("identifiedWindowNumber(of: snapshot.axWindow)"), "the window a value is written in")
+        let kept = try body(of: source, from: "private func cachedSnapshot(", to: "\n    }\n")
+        XCTAssertTrue(kept.contains("identifiedWindowNumber(of: focus)"), "the window whose kept look an act that names none is for")
+        XCTAssertEqual(source.components(separatedBy: "identifiedWindowNumber(of: ").count - 1, 2, "no other site asks it")
+    }
+
+    /// The link says which window an element belongs to. It says nothing about
+    /// which window takes a key or a click, so no proof of that asks it: each
+    /// of these refuses two windows at one frame, or tells them by the element
+    /// itself, as it did before (t-202069).
+    func testNoProofOfWhoTakesAKeyOrAClickAsksTheLink() throws {
+        let source = try helperSource()
+        for (proof, end) in [
+            ("private func focusedSyntheticClickRecipient(", "\n}\n"),
+            ("private func hitTestSyntheticClickRecipient(", "\n}\n"),
+            ("private func currentSyntheticClickRecipient(", "\n}\n"),
+            ("private func uniqueWindowAtFrame(", "\n}\n"),
+            ("private func isTargetWindowFocused(", "\n}\n"),
+            ("static func focusedWindowId(", "\n    }\n"),
+            ("private func requireBackgroundFocus(", "\n    }\n"),
+            ("private func requireBackgroundKeyboard(", "\n    }\n"),
+        ] {
+            let asked = try body(of: source, from: proof, to: end)
+            XCTAssertFalse(asked.contains("WindowServerNumber"), proof)
+            XCTAssertFalse(asked.contains("identifiedWindowNumber"), proof)
+        }
+        // A guarded key's field may stand in one of two such windows now. The
+        // key still goes only where the app's own focus is that very element.
+        let guarded = try body(of: source, from: "private func requireGuardedKeyPrecondition(", to: "private func pressKey(params:")
+        let named = try XCTUnwrap(guarded.range(of: "try requireValueWindow(snapshotRecord, in: snapshot)"))
+        let receiver = try XCTUnwrap(guarded.range(of: "let liveFocus = try currentVerifiedFocus()"))
+        let same = try XCTUnwrap(guarded.range(of: "guard CFEqual(liveFocus, snapshotRecord.element) else {"))
+        XCTAssertLessThan(named.lowerBound, receiver.lowerBound)
+        XCTAssertLessThan(receiver.lowerBound, same.lowerBound)
+        XCTAssertTrue(guarded.contains("try requireBackgroundFocus(actual, in: snapshot)"))
+        XCTAssertTrue(guarded.contains("try requireTargetWindowFocused(snapshot, restoreWindowRequested: false)"))
     }
 
     /// Once two windows at one frame are told apart, a look or a press can

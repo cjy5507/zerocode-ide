@@ -7031,6 +7031,7 @@ mod tests {
             observation: Some(serde_json::json!({ "act_ms": 4 })),
             error: (!ok).then(|| "the selector never showed".to_string()),
             code: None,
+            reason: None,
             acts: true,
             shot: None,
             frame: None,

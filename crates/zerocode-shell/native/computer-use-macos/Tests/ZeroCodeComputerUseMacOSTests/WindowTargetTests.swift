@@ -117,8 +117,75 @@ final class WindowTargetTests: XCTestCase {
         let proof = "try requireRecordWindow(record, window: snapshot.axWindow, pid: snapshot.app.pid)"
         XCTAssertEqual(code.components(separatedBy: proof).count - 1, 2, "a process-table lookup and a field change")
         XCTAssertTrue(code.contains("try self.requireValueWindow(found, in: snapshot)"))
-        XCTAssertTrue(code.contains("windowNumber(snapshot.axWindow) ?? uniqueWindowAtFrame(of: snapshot.axWindow)"))
+        XCTAssertTrue(code.contains("let id = identifiedWindowNumber(of: snapshot.axWindow)"))
         XCTAssertTrue(code.contains("id == snapshot.windowId, pidAttribute(snapshot.axWindow) == owner.pid"))
+    }
+
+    /// The look kept of the window the app is focused in answers an act that
+    /// names no window, also when another window of the app stands at its
+    /// frame (t-202069). One that nothing tells has no kept look: the act
+    /// looks again.
+    func testTheFocusedOfTwoWindowsAtOneFrameFindsItsOwnKeptLook() {
+        let twins = [candidate(111), candidate(112)]
+        var cache = WindowSnapshotCache<String>()
+        for id: CGWindowID in [111, 112] {
+            cache.remember("look \(id)", for: WindowSnapshotKey(namespace: "default", owner: a, windowId: id))
+        }
+        func kept(linked: CGWindowID?) -> String? {
+            WindowSnapshotKey.selection(
+                namespace: "default", owner: a, id: nil, index: nil, candidates: { twins },
+                focused: { DesktopWindowPick.number(published: nil, frame: { bounds }, candidates: { twins }, linked: { linked }) }
+            ).flatMap { cache.lookup($0) }
+        }
+        XCTAssertEqual(kept(linked: 112), "look 112")
+        XCTAssertEqual(kept(linked: 111), "look 111")
+        XCTAssertNil(kept(linked: nil))
+        XCTAssertNil(kept(linked: 113))
+    }
+
+    /// A typed step's line drops the refusal's message, which can carry the
+    /// value, so `window_stale` alone did not say which check refused an entry
+    /// (t-202069). Every way out of the check says a fixed word of its own.
+    func testEachExitOfTheValueWindowCheckRefusesByItsOwnWord() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let code = try String(contentsOf: root.appendingPathComponent("Sources/ZeroCodeComputerUseMacOS/main.swift"), encoding: .utf8)
+        func body(_ start: String) throws -> String {
+            let from = try XCTUnwrap(code.range(of: start), start)
+            let to = try XCTUnwrap(code.range(of: "\n    }\n", range: from.upperBound..<code.endIndex), start)
+            return String(code[from.lowerBound..<to.lowerBound])
+        }
+        func refused(_ reason: WindowStaleReason) -> String {
+            "            throw ProviderError.backgroundRefusal(\"window_stale\", WindowStaleReason.\(reason).said("
+        }
+        let check = try body("private func requireValueWindow(")
+        let record = try body("private func requireRecordWindow(")
+        // In this order: a hidden window is in no list to be told in, so
+        // where it stands is asked before which window it is.
+        var asked = check.startIndex
+        for (exit, reason) in [
+            ("guard !record.onSurface else {\n", WindowStaleReason.fieldOnSurface),
+            ("guard DesktopWindows.visibleBounds(windowId: snapshot.windowId, owner: owner) == snapshot.windowBounds else {\n", .windowMovedOrHidden),
+            ("guard id == snapshot.windowId, pidAttribute(snapshot.axWindow) == owner.pid else {\n", .windowUnidentified),
+        ] {
+            let found = try XCTUnwrap(check.range(of: exit + refused(reason), range: asked..<check.endIndex), "\(reason)")
+            asked = found.upperBound
+        }
+        XCTAssertTrue(check.contains("try requireRecordWindow(record, window: snapshot.axWindow, pid: snapshot.app.pid)"))
+        XCTAssertTrue(record.contains("} catch {\n" + refused(.elementNotInWindow)))
+        XCTAssertEqual(check.components(separatedBy: "throw ").count - 1, 3, "an exit of the check without a word")
+        XCTAssertEqual(record.components(separatedBy: "throw ").count - 1, 1, "an exit of the element's check without a word")
+        XCTAssertEqual(WindowStaleReason.allCases.count, 4)
+    }
+
+    func testAStaleWindowsReasonIsTheFirstWordOfItsRefusal() {
+        var words = Set<String>()
+        for reason in WindowStaleReason.allCases {
+            XCTAssertEqual(reason.said("Look again"), "\(reason.rawValue): Look again")
+            XCTAssertNotNil(reason.rawValue.range(of: "^[a-z]+(_[a-z]+)+$", options: .regularExpression), reason.rawValue)
+            words.insert(reason.rawValue)
+        }
+        XCTAssertEqual(words.count, WindowStaleReason.allCases.count)
     }
 
     func testFocusAndWindowOrderAreResolvedAgain() {

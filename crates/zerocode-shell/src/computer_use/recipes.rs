@@ -1423,6 +1423,7 @@ mod tests {
             ok,
             error: (!ok).then(|| "stopped".to_string()),
             code: None,
+            reason: None,
             acts: false,
             shot: None,
             frame: None,

@@ -1,10 +1,10 @@
 //! The copies of the shared core's tables outside Rust: the macOS helper's
 //! (B3) — the words that mark a secret field, the characters that move the
-//! focus, the reasons an action is unverified, the refusal a password field
-//! answers, the keyboard's table the window sends, the stop and key words,
-//! the marks' press list, pin words and text roles (C1) — and the bench's
-//! command lines (E2). A copy that drifts from the core fails
-//! here, not on a person's desk.
+//! focus, the reasons an action is unverified, the words a field's window is
+//! refused by, the refusal a password field answers, the keyboard's table the
+//! window sends, the stop and key words, the marks' press list, pin words and
+//! text roles (C1) — and the bench's command lines (E2). A copy that drifts
+//! from the core fails here, not on a person's desk.
 
 const HELPER: &str =
     include_str!("../../native/computer-use-macos/Sources/ZeroCodeComputerUseMacOS/main.swift");
@@ -25,6 +25,9 @@ const DESKTOP_APPS: &str = include_str!(
 );
 const BACKGROUND_INPUT: &str = include_str!(
     "../../native/computer-use-macos/Sources/ZeroCodeComputerUseMacOSCore/BackgroundInput.swift"
+);
+const STALE_REASON: &str = include_str!(
+    "../../native/computer-use-macos/Sources/ZeroCodeComputerUseMacOSCore/WindowStaleReason.swift"
 );
 const REQUEST_LANE: &str = include_str!(
     "../../native/computer-use-macos/Sources/ZeroCodeComputerUseMacOSCore/RequestLane.swift"
@@ -181,6 +184,19 @@ fn every_reason_the_helper_reports_is_the_cores() {
             "the helper revokes a hand with `{reason}`, which is not the core's stop code"
         );
     }
+}
+
+/// The words a field's window is refused by are the core's, one for one
+/// (t-202069): a step line keeps only a word the core's table holds, so one
+/// spelled in the helper alone would be dropped without a sound.
+#[test]
+fn the_helpers_stale_window_reasons_are_the_cores() {
+    use zerocode_core::computer_use_protocol::window_stale_reason::ALL;
+    assert_eq!(literals_after(STALE_REASON, " = \""), ALL);
+    assert!(
+        STALE_REASON.contains(r#""\(rawValue): \(sentence)""#),
+        "the word stands first in the refusal, where the core reads it"
+    );
 }
 
 /// A password field's refusal is the core's code, in the words the window

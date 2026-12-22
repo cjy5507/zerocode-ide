@@ -197,6 +197,78 @@ final class DesktopWindowPickTests: XCTestCase {
             "three points off is another frame")
     }
 
+    private let shared = CGRect(x: 40, y: 60, width: 1200, height: 800)
+
+    private func listed(_ id: UInt32, _ frame: CGRect) -> WindowCandidate {
+        WindowCandidate(windowId: id, layer: 0, bounds: frame, title: nil, alpha: 1, isOnScreen: true, sharingState: 1)
+    }
+
+    private func number(among candidates: [WindowCandidate], linked: UInt32?) -> UInt32? {
+        DesktopWindowPick.number(published: nil, frame: { shared }, candidates: { candidates }, linked: { linked })
+    }
+
+    /// The pick asked the other way round (t-202069): which number one
+    /// accessibility window has. A field in the one of two browser windows at
+    /// one frame was refused as in no window that could be verified.
+    func testTheLinkSaysWhichOfTwoWindowsAtOneFrameAWindowIs() {
+        let twins = [listed(101, shared), listed(202, shared)]
+        XCTAssertEqual(number(among: twins, linked: 202), 202)
+        XCTAssertEqual(number(among: twins, linked: 101), 101, "the link decides, not the order")
+        XCTAssertEqual(
+            number(among: [listed(101, shared), listed(202, shared.offsetBy(dx: 2, dy: -2))], linked: 202), 202,
+            "one frame within the two points the window list and the tree may round apart")
+    }
+
+    func testALinkToAWindowThatDoesNotStandAtTheFrameNamesNothing() {
+        let twins = [listed(101, shared), listed(202, shared), listed(303, shared.offsetBy(dx: 3, dy: 0))]
+        XCTAssertNil(number(among: twins, linked: 303), "a candidate that stands elsewhere")
+        XCTAssertNil(number(among: twins, linked: 404), "no candidate of the process")
+    }
+
+    func testTwoWindowsAtOneFrameWithNoLinkAreNotTold() {
+        XCTAssertNil(number(among: [listed(101, shared), listed(202, shared)], linked: nil))
+    }
+
+    func testTheOnlyWindowAtTheFrameIsItAndTheLinkIsNotAsked() {
+        let found = DesktopWindowPick.number(
+            published: nil, frame: { shared },
+            candidates: { [listed(202, shared.offsetBy(dx: 30, dy: 30)), listed(101, shared)] },
+            linked: {
+                XCTFail("one window stands there, so nothing is left to ask")
+                return 202
+            })
+        XCTAssertEqual(found, 101)
+    }
+
+    func testAPublishedNumberIsItAndNothingElseIsAsked() {
+        let found = DesktopWindowPick.number(
+            published: 77,
+            frame: {
+                XCTFail("the frame is not asked")
+                return shared
+            },
+            candidates: {
+                XCTFail("the window list is not asked")
+                return [listed(101, shared), listed(202, shared)]
+            },
+            linked: {
+                XCTFail("the link is not asked")
+                return 202
+            })
+        XCTAssertEqual(found, 77)
+    }
+
+    func testAWindowThatFitsNoCandidateIsNotToldAndTheLinkIsNotAsked() {
+        for frame in [nil, shared.offsetBy(dx: 30, dy: 0)] {
+            XCTAssertNil(DesktopWindowPick.number(
+                published: nil, frame: { frame }, candidates: { [listed(101, shared), listed(202, shared)] },
+                linked: {
+                    XCTFail("a link alone is not where the window stands")
+                    return 202
+                }))
+        }
+    }
+
     func testTheRefusalSaysWhatStandsThereAndWhatToDo() {
         let said = DesktopWindowPick.ambiguousSaid(77)
         XCTAssertTrue(said.contains("window 77"))
