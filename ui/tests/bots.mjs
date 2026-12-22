@@ -8822,13 +8822,15 @@ async function checkBots210Fixes(page, baseUrl) {
       const said = await told.locator("summary").innerText();
       expect(said === "41.2s · gpt-6.2-sol · 변경된 파일 2개 · 명령 22개 실행 · 읽기·검색 1번 · 실패·거절 1개",
         `the line under a reply counts what its turn did: ${JSON.stringify(said)}`);
-      expect((await row(4).locator(".bots-msg-meta").innerText()).trim() === "1.5s · gpt-6.2-sol", "a reply that only answered says nothing more");
+      const bare = await row(4).locator(".bots-msg-meta").evaluate((meta) => [meta.querySelector(".bots-msg-metrics").textContent, meta.querySelectorAll("details").length]);
+      expect(bare[0] === "1.5s · gpt-6.2-sol" && bare[1] === 0, `a reply that only answered says nothing more: ${JSON.stringify(bare)}`);
       const cut = row(6).locator("details");
       expect((await cut.locator("summary").innerText()) === "명령 2개 실행" && !(await cut.innerText()).includes("just upload"),
         `a turn with no answer says what it had done: ${JSON.stringify(await cut.innerText())}`);
       await cut.locator("summary").press("Enter");
       await shoot("bots-did");
-      expect((await cut.innerText()).includes("just upload"), `and names it when opened: ${JSON.stringify(await cut.innerText())}`);
+      const opened = await cut.innerText();
+      expect(opened.includes("just upload") && opened.split("명령 2개 실행").length === 2, `and names it when opened, its one kind once: ${JSON.stringify(opened)}`);
       await told.locator("summary").press("Enter");
       await frames();
       const named = await told.locator("dl").evaluate((list) => [...list.children].map((one) => `${one.tagName} ${one.textContent}`));
@@ -8851,9 +8853,11 @@ async function checkBots210Fixes(page, baseUrl) {
           return {
             over: Math.max(0, ...[...list.children].map((one) => one.scrollWidth - one.clientWidth), list.getBoundingClientRect().right - innerWidth),
             gap: next.getBoundingClientRect().top - mine.getBoundingClientRect().bottom,
+            ring: list.getBoundingClientRect().top - node.querySelector("summary").getBoundingClientRect().bottom,
           };
         });
-        expect(laid.over <= 0 && laid.gap >= -0.5, `and stays inside a ${size.width}px window, clear of the next message: ${JSON.stringify(laid)}`);
+        expect(laid.over <= 0 && laid.gap >= -0.5 && laid.ring >= 3.5,
+          `and stays inside a ${size.width}px window, clear of the next message and of the focus ring: ${JSON.stringify(laid)}`);
       }
       await page.setViewportSize(was);
     } finally {

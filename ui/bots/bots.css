@@ -3495,9 +3495,15 @@ h3.bots-md-h {
   font: var(--type-label-12-mono);
 }
 
+/* The room above is the summary's focus ring. */
 .bots-msg-did {
-  margin: 0 0 var(--space-1);
+  margin: var(--space-1) 0;
   text-align: start;
+}
+
+/* One kind alone: the line that opened has just named it. */
+.bots-msg-did dt:only-of-type {
+  display: none;
 }
 
 .bots-msg-did dd {
