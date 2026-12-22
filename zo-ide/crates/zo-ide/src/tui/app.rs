@@ -4395,12 +4395,14 @@ impl Ui {
         self.overlay = Some(ViewportOverlay::Footer(FooterView::Page(self.warnings.viewer())));
     }
 
-    /// `/help`: the `?` card, under the field as `?` opens it.
+    /// `/help`: the `?` card, printed into the transcript whole, where no
+    /// window height cuts it.
     fn help_card(&mut self) {
         if self.parked.is_some() {
             return;
         }
-        self.set_overlay(ViewportOverlay::Footer(FooterView::Shortcuts));
+        let card = shortcuts::card(self.width(), self.turn_running());
+        self.history(&card);
     }
 
     fn footer_page_key(&mut self, key: KeyEvent) {

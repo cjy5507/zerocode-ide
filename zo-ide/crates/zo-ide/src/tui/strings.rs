@@ -38,11 +38,11 @@ pub const QUESTION_CONFIRM: &str = "enter to confirm";
 pub const QUESTION_CANCEL: &str = "esc to cancel";
 
 pub const SHORTCUTS_TITLE: &str = "Keyboard shortcuts";
-pub const SHORTCUTS_RESIZE: &str = "… resize to see all";
+pub const SHORTCUTS_CUT: &str = "… /help shows all";
 pub const SHORTCUTS_COMPOSE: &str = "Compose";
 pub const SHORTCUTS_SESSION: &str = "Session";
 pub const SHORTCUTS_TRANSCRIPT: &str = "Transcript (open first)";
-pub const SHORTCUTS_GUIDE: &str = "/ to search commands · /result tool evidence · /harness session setup · Esc close";
+pub const SHORTCUTS_GUIDE: &str = "/ to search commands · /result tool evidence · /harness session setup";
 pub const SHORTCUT_COMMANDS: &str = "Commands";
 pub const SHORTCUT_MENTION: &str = "Mention files";
 pub const SHORTCUT_HISTORY: &str = "History";

@@ -19,7 +19,7 @@ const COLUMN_GAP: usize = 4;
 /// action.
 const KEY_GAP: usize = 2;
 /// Codex `shortcut_overlay.rs::render` when the card is taller than its room.
-pub use strings::SHORTCUTS_RESIZE as RESIZE_NOTICE;
+pub use strings::SHORTCUTS_CUT as CUT_NOTICE;
 
 /// The conversation actions offered beside a completed answer, each with the
 /// word the row names it by. Native slash commands, so terminal selection and
@@ -173,7 +173,7 @@ fn columns(groups: &[Vec<Line>], widths: &[usize]) -> Vec<Line> {
 }
 
 /// The card cut to `rows`, its last row saying so — codex keeps the body's
-/// head and ends it with [`RESIZE_NOTICE`].
+/// head and ends it with [`CUT_NOTICE`].
 #[must_use]
 pub fn fit(card: &[Line], rows: usize) -> Vec<Line> {
     if card.len() <= rows {
@@ -183,13 +183,13 @@ pub fn fit(card: &[Line], rows: usize) -> Vec<Line> {
         return Vec::new();
     }
     let mut lines = card[..rows - 1].to_vec();
-    lines.push(Line::new(vec![Span::raw(INDENT), Span::dim(RESIZE_NOTICE)]));
+    lines.push(Line::new(vec![Span::raw(INDENT), Span::dim(CUT_NOTICE)]));
     lines
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{card, fit, RESIZE_NOTICE};
+    use super::{card, fit, CUT_NOTICE};
     use crate::slash::Slash;
     use crate::tui::ansi::{Line, Style};
 
@@ -271,7 +271,7 @@ mod tests {
         let cut = plain(&fit(&lines, 6));
         assert_eq!(cut.len(), 6);
         assert_eq!(cut[0], "  Keyboard shortcuts");
-        assert_eq!(cut[5], format!("  {RESIZE_NOTICE}"));
+        assert_eq!(cut[5], format!("  {CUT_NOTICE}"));
         assert_eq!(fit(&lines, lines.len()).len(), lines.len(), "a card that fits is whole");
         assert!(fit(&lines, 0).is_empty());
     }
