@@ -5863,7 +5863,7 @@ mod known_navigation_proof_tests {
 #[cfg(target_os = "macos")]
 mod cef_failed_navigation_tests {
     use super::*;
-    use crate::chromium_browser::{KEPT_FAILURES, LoadCall, heard};
+    use crate::chromium_browser::{KEPT_FAILURES, LoadCall, heard, moved_in_place};
     use cef::Errorcode;
     use std::time::Instant;
 
@@ -5976,6 +5976,24 @@ mod cef_failed_navigation_tests {
             .iter()
             .map(|word| word.as_str().unwrap())
             .collect()
+    }
+
+    /// `history.pushState` and a fragment load nothing and keep the origin, so
+    /// the address the page says next is the tab's. The page a person is leaving
+    /// for another site does not take the address back.
+    #[test]
+    fn a_page_that_moves_within_itself_takes_its_address_along() {
+        for (kept, url, moved) in [
+            ("https://example.com/", "https://example.com/watch?v=1", true),
+            ("https://example.com/a", "https://example.com/a#part", true),
+            ("https://example.com/a", "https://example.com/a", false),
+            ("https://example.org/", "https://example.com/a", false),
+            ("http://127.0.0.1:3000/", "http://127.0.0.1:3001/", false),
+            ("file:///srv/a.html", "file:///srv/a.html#part", false),
+            ("about:blank", "https://example.com/", false),
+        ] {
+            assert_eq!(moved_in_place(kept, url), moved, "{kept} -> {url}");
+        }
     }
 
     /// Every measured case: the tab hears 1.1.172's words call for call, so the

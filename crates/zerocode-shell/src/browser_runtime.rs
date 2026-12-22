@@ -140,8 +140,9 @@ pub(super) fn browser_pane_of(
 }
 
 /// What a page did, told to the window. `state` is `started` while the wheel
-/// should spin and `finished` when it should stop — the window keeps the
-/// address bar from these rather than asking.
+/// should spin, `finished` when it should stop, and `moved` when the page only
+/// changed its address within its own document — the window keeps the address
+/// bar from these rather than asking.
 #[derive(Clone, Serialize)]
 pub(super) struct BrowserNav {
     pub(super) label: String,

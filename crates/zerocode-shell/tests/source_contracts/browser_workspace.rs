@@ -748,6 +748,16 @@ fn only_the_engines_answer_and_idle_reading_settle_a_known_navigation() {
     assert!(!probe.contains("readyState") && !probe.contains("page_json("));
 }
 
+/// A move within a document is no load: CEF tells it by the address alone, and
+/// the pane's record of its load is not touched.
+#[test]
+fn a_page_that_moves_within_itself_tells_its_address_and_no_load() {
+    assert!(block_after(CEF, "fn on_address_change(").contains("self.inner.moved(frame)"));
+    let moved = block_after(CEF, "fn moved(");
+    assert!(moved.contains("frame.is_main() == 1") && moved.contains("moved_in_place(kept, &url)"));
+    assert!(!moved.contains("browser_records()"));
+}
+
 #[test]
 fn a_known_navigation_is_sent_inside_its_steps_control_and_answered_by_its_engine() {
     let cef_send = block_after(CEF, "fn send_navigation(");

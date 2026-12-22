@@ -4608,6 +4608,12 @@ listen("browser:nav", (event) => {
     browserEarly.set(said.label, { ...browserEarly.get(said.label), nav: said });
     return;
   }
+  // 페이지가 제 문서 안에서 옮겨 갔다(history.pushState, #): 뜨는 것이 없으니 주소만 따라간다.
+  if (said.state === "moved") {
+    tab.url = said.url;
+    if (stillShowing(tab)) paintBrowserView(tab);
+    return;
+  }
   // Only a Started spins. `finished` is the page's word; `dead` is the
   // backend clock's — a Started with no Finished for NAV_DEAD_AFTER_SECS
   // (wry never reports a failed provisional navigation, and a dead dev
