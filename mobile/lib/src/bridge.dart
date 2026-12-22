@@ -125,6 +125,7 @@ class PhoneBridge {
   /// pass credentials or see the result of a login.
   Future<void> Function()? openAccounts;
   Future<void> Function()? openPersonalization;
+  Future<void> Function()? openMemories;
   Future<void> Function(String jpeg)? previewFigure;
   Future<void> Function(String slug, int revision)? previewMiniApp;
   Future<void> Function(String key, String prompt, String? photo)? openImageStudio;
@@ -142,6 +143,7 @@ class PhoneBridge {
     _listening = null;
     openAccounts = null;
     openPersonalization = null;
+    openMemories = null;
     previewFigure = null;
     previewMiniApp = null;
     searchBrowser = null;
@@ -196,6 +198,7 @@ class PhoneBridge {
         () => preview(jpeg),
       ('accounts', null) when localControl => openAccounts,
       ('personalization', null) when localControl => openPersonalization,
+      ('memories', null) when localControl => openMemories,
       _ => null,
     };
     if (open != null) {

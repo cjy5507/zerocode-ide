@@ -6783,6 +6783,132 @@ export async function testPhonePage(browser, ok) {
       } finally { await phone.close(); }
     });
 
+    await scene(ok, "the phone asks once whether to remember the person, never beside another question, and the memories are one tap away", async () => {
+      const phone = await appPhone(browser, { bundle, viewport: { width: 360, height: 780 } });
+      const { page, answer } = phone;
+      const endpoint = "/api/assistant";
+      const role = async (key, inside = page) => inside.getByRole("button", { name: await said(page, key), exact: true });
+      const card = page.locator('.work-private .work-log [data-memory="prompt"]');
+      let state = { ...mobile, automation: null, remember: null, memories: 0, teamProfiles: { names: {}, links: [] }, teamRelations: [] };
+      const talk = [{ role: "user", text: "안녕", at: NOW }, { role: "assistant", text: "안녕하세요.", at: NOW }];
+      let turns = 2;
+      // One question and its finished answer.
+      const turn = async (words) => {
+        await page.locator(".work-private .work-editor .work-entry").fill(words);
+        await page.locator(".work-private .work-send").click();
+        state = { ...state, key: `m${++turns}` };
+        await answer(endpoint, 200, { ...state, page: null });
+        await answer(endpoint, 200, { ...state, page: { ...quiet(turns += 1, [{ role: "user", text: words, at: NOW }]), status: "working" } });
+        const waited = await card.count();
+        await page.clock.runFor(20);
+        await answer(endpoint, 200, { ...state, page: quiet(turns += 1, [{ role: "assistant", text: `${words} 답`, at: NOW }]) });
+        return waited;
+      };
+      try {
+        await answer("/api/status", 200, { name: "PC" });
+        await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, assistant: state });
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
+        await answer(endpoint, 200, { ...state, page: quiet(2, talk) });
+        const access = page.locator('.work-private [data-access="prompt"]');
+        ok("while phone access is being asked, nothing else is", await access.isVisible() && (await card.count()) === 0);
+        await (await role("device.notNow", access)).click();
+        state = { ...state, automation: false };
+        await answer(endpoint, 200, { ...state, page: null });
+        ok("one answer does not bring the next question at once", (await access.count()) === 0 && (await card.count()) === 0);
+
+        const waited = await turn("두 번째");
+        const text = await card.innerText();
+        ok("the question comes under a finished answer, never while one is being written",
+          waited === 0 && await card.isVisible() && text.includes(await said(page, "memory.askTitle")) &&
+          text.includes(await said(page, "memory.askBody")), text);
+        const small = await smallControls(page);
+        ok("it fits a narrow phone with full-size buttons", !small.length && !await sideways(page), JSON.stringify(small));
+        await shootMobile(page, "memory-ask");
+
+        // Going on without an answer is an answer for today.
+        await turn("세 번째");
+        ok("someone who goes on talking is not asked again under every answer", (await card.count()) === 0);
+        await turn("네 번째");
+        ok("nor under the one after that", (await card.count()) === 0);
+
+        ok("no page errors so far", !phone.faults.length, phone.faults.join("\n"));
+      } finally { await phone.close(); }
+
+      const next = await appPhone(browser, { bundle, viewport: { width: 360, height: 780 } });
+      try {
+        const { page, answer, sent } = next;
+        const actions = async (name) => (await sent()).filter((m) => m.path === endpoint && m.body?.action === name);
+        const card = page.locator('.work-private .work-log [data-memory="prompt"]');
+        const line = page.locator('.work-private .work-log [data-memory="answered"]');
+        const again = { ...state, key: "n1", scope: "n1" };
+        await answer("/api/status", 200, { name: "PC" });
+        await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, assistant: again });
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
+        await answer(endpoint, 200, { ...again, page: quiet(2, talk) });
+        ok("a conversation that goes on after a restart asks right away, as no answer was given", await card.isVisible());
+        const yes = page.getByRole("button", { name: await said(page, "memory.askYes"), exact: true });
+        const box = await yes.boundingBox();
+        for (let i = 0; i < 2; i++) await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+        const calls = await actions("setMemory");
+        ok("a yes is one request, and it carries nothing but the yes",
+          calls.length === 1 && JSON.stringify(Object.keys(calls[0].body).sort()) === '["action","key","on"]' && calls[0].body.on === true,
+          JSON.stringify(calls.map((one) => one.body)));
+        await answer(endpoint, 500, { error: "storage-unavailable" });
+        ok("a yes that was not kept says so and leaves the question", await card.isVisible() && await yes.isEnabled() &&
+          (await page.locator('.work-private > p[role="status"]').innerText()) === await said(page, "memory.openFailed"));
+        await page.clock.runFor(1000);
+        await yes.click();
+        await answer(endpoint, 200, { ...again, remember: true, memories: 4, page: null });
+        const done = await line.innerText();
+        ok("a kept yes is one quiet line with the way to the memories", (await card.count()) === 0 &&
+          done.includes(await said(page, "memory.on")), done);
+        await line.getByRole("button", { name: await said(page, "memory.show"), exact: true }).click();
+        await answer("memories", 200, null);
+        const shown = (await sent()).filter((m) => m.method === "DEVICE" && m.path === "memories");
+        ok("the line opens the memories on the phone itself, with nothing of them in the page", shown.length === 1 && shown[0].body === null);
+
+        await page.locator(".work-chat-more").click();
+        const sheet = page.locator("dialog.work-sheet[open]");
+        const row = sheet.locator(".work-choice").filter({ hasText: await said(page, "memory.notes") });
+        ok("the memories have a row in the chat's menu, with how many there are",
+          (await row.innerText()).includes("4"), await row.innerText());
+        await row.click();
+        await page.locator("dialog.work-sheet").waitFor({ state: "detached" });
+        await answer("memories", 200, null);
+        ok("the row opens them too", (await sent()).filter((m) => m.method === "DEVICE" && m.path === "memories").length === 2);
+
+        await page.locator(".work-private .work-editor .work-entry").fill("다음 질문");
+        await page.locator(".work-private .work-send").click();
+        await answer(endpoint, 200, { ...again, key: "n2", remember: true, memories: 4, page: null });
+        ok("the line goes with the next question", (await line.count()) === 0 && (await card.count()) === 0);
+        ok("no page errors around the memory question", !next.faults.length, next.faults.join("\n"));
+      } finally { await next.close(); }
+
+      const third = await appPhone(browser, { bundle, viewport: { width: 360, height: 780 } });
+      try {
+        const { page, answer } = third;
+        const card = page.locator('.work-private .work-log [data-memory="prompt"]');
+        const line = page.locator('.work-private .work-log [data-memory="answered"]');
+        const again = { ...state, key: "p1", scope: "p1" };
+        await answer("/api/status", 200, { name: "PC" });
+        await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, assistant: again });
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
+        await answer(endpoint, 200, { ...again, page: quiet(2, talk) });
+        await card.getByRole("button", { name: await said(page, "device.notNow"), exact: true }).click();
+        await answer(endpoint, 200, { ...again, remember: false, page: null });
+        ok("later says where to find it again, and asks no more", (await card.count()) === 0 &&
+          (await line.innerText()).includes(await said(page, "memory.later")));
+
+        await page.locator(".work-private .work-editor .work-entry").fill("하나 더");
+        await page.locator(".work-private .work-send").click();
+        await answer(endpoint, 200, { ...again, key: "p2", remember: false, page: null });
+        await answer(endpoint, 200, { ...again, key: "p2", remember: false, page: quiet(4, [
+          { role: "user", text: "하나 더", at: NOW }, { role: "assistant", text: "네.", at: NOW }]) });
+        ok("after a later no answer brings it back", (await card.count()) === 0 && (await line.count()) === 0);
+        ok("no page errors after a later", !third.faults.length, third.faults.join("\\n"));
+      } finally { await third.close(); }
+    });
+
     /* An undo bar belongs to the last delete: a second delete, a sheet that
      * closes or a conversation that moves never brings an older one back. */
     await scene(ok, "v1.1.219 Mobile: only the last delete's undo bar stands; closing the sheet, clearing or opening a conversation brings no older one back", async () => {

@@ -39,8 +39,24 @@ String _clean(String raw, int max) {
   return runes.length <= max ? text : String.fromCharCodes(runes.take(max)).trim();
 }
 
+/// [raw] on one line and without markup, cut after [max] characters.
+String excerpt(String raw, int max) {
+  final text = _clean(raw, max + 1);
+  return text.runes.length <= max ? text : '${_clean(raw, max)}…';
+}
+
 /// A note as it is kept: one line, no markup, at most 500 characters.
 String sanitizeNote(String raw) => _clean(raw, AssistantMemoryStore.maxChars);
+
+/// How the person wants their assistant to be, in their own lines: no
+/// markup, at most 1,500 characters.
+String sanitizeSoul(String raw) {
+  const max = AssistantMemoryStore.maxSoul;
+  final lines = [for (final line in raw.split(RegExp(r'\r\n?|\n'))) _clean(line, max)];
+  final text = lines.join('\n').replaceAll(RegExp(r'\n{3,}'), '\n\n').trim();
+  final runes = text.runes;
+  return runes.length <= max ? text : String.fromCharCodes(runes.take(max)).trim();
+}
 
 /// The name the person gave their assistant: one line, no markup, at most
 /// 32 characters; empty for the default.
@@ -110,13 +126,29 @@ class AssistantPreferences {
     this.usePersonal = false,
     this.useOnPc = false,
     this.soul = '',
+    this.remember,
+    this.asked = false,
   });
 
   final Map<ReplyAspect, ReplyStyle> styles;
   final bool learn;
+
+  /// The AI in use is told the [soul].
   final bool usePersonal;
   final bool useOnPc;
   final String soul;
+
+  /// Since when the assistant remembers the person, 0 for not at all. Null
+  /// is a choice made before there was this one: notes then go with the soul.
+  final int? remember;
+
+  /// The person has said yes, no or later to [remember].
+  final bool asked;
+
+  bool get useNotes => remember == null ? usePersonal : remember! > 0;
+
+  /// Null while the chat may still ask.
+  bool? get remembers => (remember ?? 0) > 0 ? true : asked ? false : null;
 
   String get instructions => [for (final axis in ReplyAspect.values) ?styles[axis]?.instruction].join(' ');
 
@@ -125,6 +157,8 @@ class AssistantPreferences {
     if (usePersonal) 'usePersonal': true,
     if (useOnPc) 'useOnPc': true,
     if (soul.isNotEmpty) 'soul': soul,
+    'remember': ?remember,
+    if (asked) 'asked': true,
     for (final choice in styles.values) choice.aspect.name: choice.name,
   };
 
@@ -138,7 +172,9 @@ class AssistantPreferences {
       learn: raw['learn'] != false,
       usePersonal: raw['usePersonal'] == true,
       useOnPc: raw['useOnPc'] == true,
-      soul: raw['soul'] is String ? sanitizeNote(raw['soul'] as String) : '',
+      soul: raw['soul'] is String ? sanitizeSoul(raw['soul'] as String) : '',
+      remember: raw['remember'] is int ? raw['remember'] as int : null,
+      asked: raw['asked'] == true,
     );
   }
 }
@@ -155,6 +191,10 @@ class AssistantMemoryStore {
   static const key = 'zeroide.assistant_memory.v1';
   static const maxNotes = 100;
   static const maxChars = 500;
+  static const maxSoul = 1500;
+
+  /// How much of the notes goes along with a question.
+  static const maxShared = 3000;
 
   final Vault _vault;
   final DateTime Function() _clock;
@@ -199,8 +239,24 @@ class AssistantMemoryStore {
     _preferences = next;
   }
 
-  // Re-read inside the same serialized write as note edits. Only the
-  // native settings screen may change free text or permission switches.
+  /// The one answer the chat may take: yes lets the AI in use know the soul
+  /// and the notes, later leaves all as it was. False once it was answered.
+  Future<bool> answer(bool yes) => _serial.run(() async {
+    await _read();
+    if (_preferences.asked) return false;
+    await _write(
+      _notes,
+      AssistantPreferences.fromJson({
+        ..._preferences.toJson(),
+        'asked': true,
+        if (yes) ...{'remember': _clock().millisecondsSinceEpoch, 'usePersonal': true},
+      }),
+    );
+    return true;
+  });
+
+  // Re-read inside the same serialized write as note edits. Apart from that
+  // one [answer], only the native screen changes free text or the switches.
   Future<void> configure(AssistantPreferences value) => _serial.run(() async {
     await _read();
     await _write(_notes, AssistantPreferences.fromJson(value.toJson()));
@@ -278,6 +334,12 @@ class AssistantMemoryStore {
     await load();
     return summary(maxChars: maxChars);
   }
+
+  /// The notes that go along with a question, newest first.
+  String get sharedNotes => summary(maxChars: maxShared);
+
+  /// How many of them fit.
+  int get shared => sharedNotes.isEmpty ? 0 : '\n'.allMatches(sharedNotes).length + 1;
 
   String summary({int maxChars = 2000}) {
     final notes = _notes;

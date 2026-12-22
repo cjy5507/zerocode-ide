@@ -141,6 +141,9 @@ self.phoneAssistant = function phoneAssistant(context) {
   let card = null;
   let asking = false;
   let learnedStyle = null;
+  // The question whether to remember the person, or the line its answer left;
+  // whether it waits for a later answer or was passed over on this visit.
+  let memoryNode = null, memoryAsk = "";
   let teamButton;
   let editTeam;
   let teamReport = null;
@@ -256,6 +259,49 @@ self.phoneAssistant = function phoneAssistant(context) {
     return receipt;
   }
 
+  // The one question whether the phone may remember the person. It stands
+  // under a finished answer, never beside another question, until it is
+  // answered or the person goes on talking.
+  function memoryPrompt() {
+    if (memoryAsk || !device || !binding?.direct || binding.remember !== null || binding.automation == null ||
+        waiting || asking || live || !turns.some(item => item.role === "assistant")) {
+      if (memoryNode?.dataset.memory === "prompt") memoryNode = null;
+      return memoryNode;
+    }
+    if (memoryNode) return memoryNode;
+    const buttons = [button("work-primary", t("memory.askYes"), once(() => answerMemory(true, buttons)), "ok"),
+      button("work-choice", t("device.notNow"), once(() => answerMemory(false, buttons)))];
+    memoryNode = node("section", "work-call",
+      node("p", "", node("strong", "", t("memory.askTitle"))),
+      node("p", "work-sub", t("memory.askBody")),
+      node("div", "work-line work-ask-actions", ...buttons));
+    memoryNode.dataset.memory = "prompt";
+    return memoryNode;
+  }
+
+  async function answerMemory(on, buttons) {
+    if (!binding || pending || buttons.some(one => one.disabled)) return;
+    const start = generation, key = binding.key;
+    haptic?.();
+    for (const one of buttons) one.disabled = true;
+    const { status, value } = await request(endpoint, { action: "setMemory", key, on });
+    for (const one of buttons) one.disabled = false;
+    if (start !== generation || key !== binding?.key) return;
+    if (status !== 200 || value?.remember !== on) {
+      say("memory.openFailed");
+      void refresh();
+      return;
+    }
+    say("");
+    binding.remember = on;
+    binding.memories = value.memories;
+    memoryNode = node("aside", "work-learned", icon("notes"), node("span", "work-body", t(on ? "memory.on" : "memory.later")),
+      ...on ? [button("work-link", t("memory.show"), memories)] : []);
+    memoryNode.dataset.memory = "answered";
+    memoryNode.setAttribute("role", "status");
+    draw();
+  }
+
   // One static voice mark, drawn in the same palette as the work view.
   function voiceMark() {
     const mark = node("div", "work-orb", icon("assistant"));
@@ -343,6 +389,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     card = null;
     asking = false;
     learnedStyle = null;
+    memoryNode = null;
     teamReport = null;
     lastReport = null;
     nextChoice = "";
@@ -395,6 +442,7 @@ self.phoneAssistant = function phoneAssistant(context) {
         next.direct !== binding?.direct || next.screenTarget !== binding?.screenTarget ||
         JSON.stringify(next.screenTargets) !== JSON.stringify(binding?.screenTargets);
       const hubChanged = appChanged || next.mcpCount !== binding?.mcpCount || next.imapEmail !== binding?.imapEmail;
+      const memoryChanged = next.remember !== binding?.remember;
       const hadStorage = canShowStorage();
       binding = next;
       const hasChosen = !!chosen();
@@ -422,6 +470,7 @@ self.phoneAssistant = function phoneAssistant(context) {
         paintAccess();
         if (!turns.length) draw();
       }
+      if (visible && memoryChanged && turns.length) draw();
       if (visible && (providersChanged || moved) && chosen()) paintIdeHint();
       if (visible && hubChanged) updateHubBadge();
       if (moved && visible && ready()) void read();
@@ -895,7 +944,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   const placeholderName = () => isPairedIde() ? `${chosen().name} (${t("assistant.onIde")})` : speakerName();
   const home = device ? self.phoneTeamHome?.(context, {
     binding: () => binding, people: () => [chosen(), ...teammates()], teamStamp,
-    name: displayName, alias, rename, personalize, threads, chooseTeam, accounts, activeTeam: () => activeTeam(),
+    name: displayName, alias, rename, personalize: () => personalize(), memoryRow, threads, chooseTeam, accounts, activeTeam: () => activeTeam(),
     events: () => turns, report: () => teamReport?.data ?? lastReport, attachComparison,
     card: data => teamCard(data, true),
     busy: () => pending || waiting || asking || listening || liveVoice,
@@ -1001,8 +1050,11 @@ self.phoneAssistant = function phoneAssistant(context) {
       const crew = button("work-chat-crew", home.crew(), home.edit);
       crew.append(icon("edit"));
       crew.setAttribute("aria-label", t("team.profiles"));
-      const menu = () => sheet(t("team.actions"), ...shortcuts.map(([word, run, glyph]) =>
-        button("work-choice", t(word), () => { dismiss(); run(); }, glyph)));
+      const menu = () => {
+        const rows = shortcuts.map(([word, run, glyph]) => button("work-choice", t(word), () => { dismiss(); run(); }, glyph));
+        rows.splice(2, 0, ...memoryRow());
+        sheet(t("team.actions"), ...rows);
+      };
       hubBtn = button("work-icon work-hub-btn work-chat-more", t("team.actions"), menu, "more", true);
       header.append(crew, hubBtn);
     } else {
@@ -1297,6 +1349,8 @@ self.phoneAssistant = function phoneAssistant(context) {
       void refresh();
       return;
     }
+    // One question at a time: the next one waits for another answer.
+    if (binding.automation == null) memoryAsk ||= "later";
     applyAutomationState(value, on);
     if (!canShowStorage()) clearStorage(true);
     else storageSeq++;
@@ -1820,12 +1874,24 @@ self.phoneAssistant = function phoneAssistant(context) {
     return t(automated() ? "device.toolsNote" : "device.off");
   }
 
-  async function personalize() {
+  // The phone's own screens for the soul and the memories: the page is told
+  // how many memories there are, never what they say.
+  async function openPersonal(path) {
     if (!device) return;
     dismiss();
     const start = generation;
-    const { status } = await device("personalization");
+    const { status } = await device(path);
     if (start === generation && status !== 200) say("memory.openFailed");
+  }
+  const personalize = () => openPersonal("personalization");
+  const memories = () => openPersonal("memories");
+
+  // The way to the memories, where the phone keeps any.
+  function memoryRow() {
+    const count = binding?.memories;
+    if (!device || !Number.isInteger(count)) return [];
+    return [button("work-choice", node("span", "work-body", t("memory.notes"),
+      ...count ? [node("span", "work-sub", t("memory.count", { count }))] : []), memories, "notes")];
   }
 
   async function checkStorage(check, result, storageBox) {
@@ -5132,6 +5198,8 @@ self.phoneAssistant = function phoneAssistant(context) {
       parts.push(stream);
     } else stream = null;
     if (learnedStyle) parts.push(learningReceipt(learnedStyle));
+    const asks = memoryPrompt();
+    if (asks) parts.push(asks);
     if (storage && canShowStorage()) {
       const sig = storageKey(storage);
       if (storageNode?.sig !== sig) storageNode = { sig, node: storageCard(storage, "chat") };
@@ -5557,6 +5625,8 @@ self.phoneAssistant = function phoneAssistant(context) {
     pending = true;
     clearTimeout(timer);
     learnedStyle = null;
+    memoryAsk = memoryNode?.dataset.memory === "prompt" ? "passed" : memoryAsk === "later" ? "" : memoryAsk;
+    memoryNode = null;
     failure = "";
     clearStorage(true);
     paintInput();

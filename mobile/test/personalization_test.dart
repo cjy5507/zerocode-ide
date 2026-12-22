@@ -178,7 +178,9 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const ValueKey('style-tone-warm')));
+    final warm = find.byKey(const ValueKey('style-tone-warm'));
+    await tester.scrollUntilVisible(warm, 120, scrollable: find.byType(Scrollable).last);
+    await tester.tap(warm);
     await tester.pumpAndSettle();
     expect(store.preferences.styles[ReplyAspect.tone], ReplyStyle.warm);
     await tester.tap(find.text('Memories'));

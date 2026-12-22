@@ -238,6 +238,26 @@ Changing a choice sends no request. A removable quote above the composer
 shows what will accompany your next typed question. Tap the cross to
 remove it. Starting a new conversation clears the selection.
 
+### Memories and personality
+
+After an answer the phone asks once whether to remember you. Tap
+**Remember me** to carry three things over to every new chat: your saved
+memories, your personality text, and where your last five chats with that
+account began and ended. This works with phone access off and makes no
+extra request. **Not now** changes nothing.
+
+Open **⋯ › Memories** to add, edit or delete a memory and to switch this
+off. While it is off the memories stay on the phone. **Soul** holds what
+you want the assistant to be like, up to 1,500 characters. It goes to the
+AI you use once you save it, and has its own switch. When the memories are
+too long to send, the newest 3,000 characters go along and the screen says
+how many that is.
+
+Memories and personality are yours, not one account's: they go to
+whichever phone account you use. Chats never cross over to another account.
+Google sign-in, guests, teammates and PC agents receive none of this. The
+page shows only how many memories there are, not what they say.
+
 ### Learning from corrections
 
 When phone access and **Learn from chats** are on, ask for a lasting

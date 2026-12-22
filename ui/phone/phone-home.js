@@ -185,6 +185,7 @@ self.phoneTeamHome = function phoneTeamHome(context, assistant) {
         content.replaceChildren(
           node("h3", "", t("memory.title")),
           node("p", "work-sub", t("memory.sub")),
+          ...assistant.memoryRow(),
           button("work-choice", t("team.memoryOpen"), assistant.personalize, "assistant"),
           button("work-choice", t("assistant.rename"), assistant.rename, "edit"));
         return;
