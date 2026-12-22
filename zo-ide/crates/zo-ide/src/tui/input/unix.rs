@@ -625,6 +625,17 @@ fn csi(body: &[u8], last: u8, cursor_row: &mut Option<u16>) -> Option<Event> {
         _ if params.starts_with('?') => return None,
         _ => {}
     }
+    // xterm's modifyOtherKeys, `CSI 27 ; modifier ; code ~`, which Ghostty
+    // sends for Shift+Enter unasked. crossterm drops it, so only a key held
+    // with a modifier is made of it: never a plain Enter.
+    if let (b'~', Some(rest)) = (last, params.strip_prefix("27;")) {
+        let (modifier, code) = rest.split_once(';')?;
+        if !code.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        return csi(format!("{code};{modifier}").as_bytes(), b'u', cursor_row)
+            .filter(|event| matches!(event, Event::Key(key) if !key.modifiers.is_empty()));
+    }
     let mut fields = params.split(';');
     let first = fields.next()?;
     let fallback = if matches!(last, b'~' | b'u') || first.is_empty() { "1" } else { first };
@@ -1827,6 +1838,23 @@ mod tests {
             KeyEvent::new_with_kind_and_state(KeyCode::Enter, KeyModifiers::NONE, KeyEventKind::Press, KeyEventState::KEYPAD),
             KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT)];
         assert_eq!(decode_split(input, 3), expected.map(Event::Key));
+    }
+
+    #[test]
+    fn modify_other_keys_reads_only_a_key_held_with_a_modifier() {
+        let shift_enter = Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+        let bytes = b"\x1b[27;2;13~";
+        for split in 0..=bytes.len() {
+            assert_eq!(decode_split(bytes, split), std::slice::from_ref(&shift_enter), "split at {split}");
+        }
+        let line_feed = Event::Key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL));
+        assert_eq!(decode_split(b"\x1b[27;5;106~", 0), [line_feed]);
+        for bytes in [
+            b"\x1b[27;1;13~".as_slice(), b"\x1b[27;0;13~", b"\x1b[27;65;13~", b"\x1b[27;2;~",
+            b"\x1b[27;2;13;9~",
+        ] {
+            assert!(decode_split(bytes, 0).is_empty(), "{bytes:?}");
+        }
     }
 
     #[test]

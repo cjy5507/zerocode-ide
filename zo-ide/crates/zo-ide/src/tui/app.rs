@@ -3624,7 +3624,7 @@ impl Ui {
                 if self.session_opening.is_some() && (key.code == KeyCode::Esc || keymap::match_shortcut(key, false, false) == Some(Action::InterruptOrQuit)) {
                     return KeyOutcome::CancelOpening;
                 }
-                if self.session_opening.is_some() && key.code == KeyCode::Enter && self.transcript().is_none() {
+                if self.session_opening.is_some() && key.code == KeyCode::Enter && keymap::match_shortcut(key, false, false) != Some(Action::InsertNewLine) && self.transcript().is_none() {
                     return KeyOutcome::Nothing;
                 }
                 if self.parked.is_some() {
@@ -3899,6 +3899,9 @@ impl Ui {
                 self.composer.end();
                 KeyOutcome::Nothing
             }
+            // A Control letter nothing is bound to types nothing. AltGr arrives
+            // on Windows as Control with Alt, so that one still types.
+            KeyCode::Char(_) if control && !key.modifiers.contains(KeyModifiers::ALT) => KeyOutcome::Nothing,
             KeyCode::Char(ch) => {
                 self.last_interrupt = None;
                 self.popup_selected = 0;
@@ -4347,6 +4350,11 @@ impl Ui {
                 if self.composer_popups_closed() {
                     self.open_warnings();
                 }
+            }
+            Some(Action::InsertNewLine) => {
+                self.last_interrupt = None;
+                self.popup_selected = 0;
+                self.composer.insert_char('\n');
             }
             Some(Action::PasteImage) => self.paste_image(),
             Some(Action::StashDraft) => self.stash_or_restore_draft(),
@@ -5350,6 +5358,10 @@ impl Ui {
             return;
         };
         let choice = question.is_review() || (!question.is_freeform() && !question.is_other_input());
+        if !choice && keymap::match_shortcut(&key, false, false) == Some(Action::InsertNewLine) {
+            self.composer.insert_char('\n');
+            return;
+        }
         if (key.code == KeyCode::Enter || (choice && matches!(key.code, KeyCode::Char('0'..='9' | ' '))))
             && (ambiguous || !is_plain_press(key))
         {

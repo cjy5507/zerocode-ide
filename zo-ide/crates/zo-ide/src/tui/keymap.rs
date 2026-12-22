@@ -2,7 +2,7 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
-use super::strings;
+use super::{palette, strings};
 
 pub const KEY_TRANSCRIPT: &str = "ctrl+t";
 pub const KEY_VIEW: &str = "ctrl+o";
@@ -11,6 +11,8 @@ pub const KEY_WARNINGS: &str = "f2";
 pub const KEY_PERMISSIONS: &str = "shift+tab";
 pub const KEY_QUEUE: &str = "tab";
 pub const KEY_EDIT_QUEUED: &str = "⌥ + ↑";
+pub const KEY_NEW_LINE: &str = "ctrl+j";
+pub const KEY_NEW_LINE_IN_WINDOW: &str = "shift+enter";
 pub const KEY_PASTE_IMAGE: &str = "ctrl+v";
 pub const KEY_SHORTCUTS: &str = "?";
 pub const KEY_INTERRUPT: &str = "ctrl+c";
@@ -47,6 +49,7 @@ pub enum Action {
     CyclePermissions,
     QueueMessage,
     EditLastQueued,
+    InsertNewLine,
     PasteImage,
     ShowShortcuts,
     InterruptOrQuit,
@@ -83,6 +86,18 @@ impl BindingSpec {
     #[must_use]
     pub const fn available(&self, running: bool) -> bool {
         if running { self.running } else { self.idle }
+    }
+
+    /// The key the card names. The window sends Shift+Enter as a new line,
+    /// except on Windows, and most other terminals send it as a plain Enter,
+    /// which submits, so everywhere else the card names the key that works in
+    /// every terminal.
+    #[must_use]
+    pub fn key_label(&self) -> &'static str {
+        match self.action {
+            Action::InsertNewLine if !cfg!(windows) && palette::in_window() => KEY_NEW_LINE_IN_WINDOW,
+            _ => self.key_label,
+        }
     }
 
     #[must_use]
@@ -139,11 +154,18 @@ const ALT: KeyModifiers = KeyModifiers::ALT;
 const SHIFT: KeyModifiers = KeyModifiers::SHIFT;
 const ANY: KeyModifiers = KeyModifiers::all();
 
-use Action::{CopyLastAnswer, CyclePermissions, CycleThinking, EditLastQueued, InterruptOrQuit, OpenAgents, OpenAgentsFromEmptyPrompt, OpenTranscript, OpenWarnings, PasteImage, QueueMessage, RedrawScreen, ShowShortcuts, StashDraft, StepEffortDown, StepEffortUp, ToggleView};
+use Action::{CopyLastAnswer, CyclePermissions, CycleThinking, EditLastQueued, InsertNewLine, InterruptOrQuit, OpenAgents, OpenAgentsFromEmptyPrompt, OpenTranscript, OpenWarnings, PasteImage, QueueMessage, RedrawScreen, ShowShortcuts, StashDraft, StepEffortDown, StepEffortUp, ToggleView};
 use Group::{Compose, Session, Transcript};
 use KeyCode::Char;
 
 pub const BINDINGS: &[BindingSpec] = &[
+    BindingSpec::new(InsertNewLine, KEY_NEW_LINE, strings::SHORTCUT_NEW_LINE, Compose, &[
+        Chord::new(KeyCode::Enter, SHIFT).allow(SHIFT.union(ALT).union(CTRL)),
+        Chord::new(KeyCode::Enter, ALT).allow(ALT.union(CTRL)),
+        // A Windows pseudoconsole may hand Ctrl+J on as Ctrl+Enter.
+        Chord::new(KeyCode::Enter, CTRL),
+        Chord::new(Char('j'), CTRL).ignore_ascii_case(),
+    ]),
     BindingSpec::new(PasteImage, KEY_PASTE_IMAGE, strings::SHORTCUT_PASTE_IMAGE, Compose, &[Chord::new(Char('v'), CTRL).allow(ANY).ignore_ascii_case()]),
     BindingSpec::new(StashDraft, KEY_STASH, strings::SHORTCUT_STASH, Compose, &[Chord::new(Char('s'), CTRL).ignore_ascii_case()]),
     BindingSpec::new(CopyLastAnswer, KEY_COPY, strings::SHORTCUT_COPY, Compose, &[Chord::new(Char('y'), CTRL).ignore_ascii_case()]),

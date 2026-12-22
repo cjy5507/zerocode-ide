@@ -55,6 +55,7 @@ pub const SHORTCUT_WARNINGS: &str = "Warnings";
 pub const SHORTCUT_PERMISSIONS: &str = "Cycle permissions";
 pub const SHORTCUT_QUEUE: &str = "Queue message";
 pub const SHORTCUT_EDIT_QUEUED: &str = "Edit last queued message";
+pub const SHORTCUT_NEW_LINE: &str = "New line";
 pub const SHORTCUT_PASTE_IMAGE: &str = "Paste image";
 pub const SHORTCUT_SHOW: &str = "Show shortcuts";
 pub const SHORTCUT_QUIT: &str = "Quit";

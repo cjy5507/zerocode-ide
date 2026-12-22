@@ -70,7 +70,7 @@ fn groups(running: bool) -> [Group; 3] {
     let entries = |group| {
         BINDINGS.iter()
             .filter(move |binding| binding.group == group && binding.available(running))
-            .map(|binding| (binding.key_label, binding.description(running)))
+            .map(|binding| (binding.key_label(), binding.description(running)))
     };
     [
         Group {
@@ -219,6 +219,7 @@ mod tests {
         assert!(rows.iter().any(|row| row.contains("f2         Warnings")), "{rows:#?}");
         assert!(rows.iter().any(|row| row.contains("⌥ + ↑      Edit last queued message")));
         assert!(rows.iter().any(|row| row.contains("ctrl+c     Quit")));
+        assert!(rows.iter().any(|row| row.contains("ctrl+j  New line")), "{rows:#?}");
         assert!(rows.iter().any(|row| row.contains("ctrl+s  Stash / restore draft")));
         assert!(rows.iter().any(|row| row.contains("alt+.      Raise effort")));
         assert!(!rows.iter().any(|row| row.contains("Queue message")), "idle Tab does not queue");
