@@ -475,6 +475,14 @@ impl Aim {
     }
 }
 
+/// Whether a line of a look's tree is a wrapper with no words of its own: its
+/// number, and the word every nameless group is called by.
+fn says_nothing(line: &str) -> bool {
+    line.trim()
+        .trim_start_matches(|digit: char| digit.is_ascii_digit())
+        == " container"
+}
+
 /// The screen a marked look answered with, and the id that look handed out.
 /// Pure: the two surfaces' answers differ in shape and this is the one place
 /// that knows how.
@@ -537,6 +545,7 @@ pub fn screen_of(aim: &Aim, said: &Value) -> Option<(Screen, String)> {
                             .and_then(Value::as_str)
                             .unwrap_or_default()
                             .lines()
+                            .filter(|line| !says_nothing(line))
                             .chain(
                                 marks
                                     .get("text")
