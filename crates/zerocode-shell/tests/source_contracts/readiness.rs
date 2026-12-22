@@ -184,7 +184,7 @@ fn every_verb_that_moves_a_login_invalidates_the_snapshot() {
         );
     }
     let switch = include_str!("../../src/account_switch.rs");
-    let door = block_after(switch, "fn selected(&self, to: Option<&str>, at_ms: i64) {");
+    let door = block_after(switch, "fn selected(&self, at_ms: i64) {");
     assert!(
         door.contains("login_moved(zerocode_core::account::Provider::Anthropic)"),
         "the switch road selects a Claude login without invalidating the snapshot:\n{door}"

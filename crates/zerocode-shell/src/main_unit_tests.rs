@@ -14645,7 +14645,7 @@ fn only_a_reading_that_says_the_login_is_gone_marks_its_account() {
         "fn accounts_report(",
         "fn codex_accounts_report(",
         "fn claude_account_usage(",
-        "fn codex_account_usage_report(",
+        "fn account_usage_report(",
     ] {
         assert!(
             block_after(shipped_backend(), rows).contains(".is_some_and(says_login_is_gone)"),

@@ -26947,7 +26947,7 @@ impl crate::account_switch::SwitchDoors for SwitchWorld {
         }
         super::record_account_switch(receipt, now_ms)
     }
-    fn selected(&self, _to: Option<&str>, at_ms: i64) {
+    fn selected(&self, at_ms: i64) {
         *self.followed.lock().unwrap() += 1;
         *self.last_switch.lock().unwrap() = Some(at_ms);
     }
@@ -27364,9 +27364,8 @@ impl WalledClaude {
     fn near_limit(leader_term: u32, between: usize, working: usize) -> Self {
         assert!(between > 0, "the fixture's first worker is between turns");
         let stood = Self::stand_full(leader_term, working, false, between - 1);
-        let used = zerocode_core::account_autoswitch::CLAUDE_ACCOUNT_AUTOSWITCH
-            .default_moves_at_percent
-            + 2;
+        let used =
+            zerocode_core::account_autoswitch::ACCOUNT_AUTOSWITCH.default_moves_at_percent + 2;
         assert!(used < zerocode_core::orchestration::QUOTA_POLICY.wall_percent);
         stood.host.markers.lock().unwrap().clear();
         stood
@@ -27578,10 +27577,10 @@ fn a_manual_switch_cuts_no_turn_and_its_panes_follow_it() {
 /// ledger's voice like any other; the pick ends with it.
 #[test]
 fn an_account_the_person_picked_is_kept_until_its_wall_even_after_a_restart() {
-    use zerocode_core::account_autoswitch::{CLAUDE_ACCOUNT_AUTOSWITCH, Decision, SwitchReason};
+    use zerocode_core::account_autoswitch::{ACCOUNT_AUTOSWITCH, Decision, SwitchReason};
     let stood = WalledClaude::near_limit(93_400, 1, 0);
     let dir = stood.world.journal.path().to_path_buf();
-    let warned = CLAUDE_ACCOUNT_AUTOSWITCH.default_moves_at_percent + 2;
+    let warned = ACCOUNT_AUTOSWITCH.default_moves_at_percent + 2;
     *stood.world.selected.lock().unwrap() = Some("b-fixture".to_string());
     let at = stood.began + 20_000;
     stood.world.reads(warned, 2, at);
@@ -27598,7 +27597,7 @@ fn an_account_the_person_picked_is_kept_until_its_wall_even_after_a_restart() {
     );
     // ① The cooldown over, the numbers the same: `b-fixture` has far more
     // room, and the beat leaves the person's pick where it is.
-    let later = at + CLAUDE_ACCOUNT_AUTOSWITCH.cooldown_ms + 1;
+    let later = at + ACCOUNT_AUTOSWITCH.cooldown_ms + 1;
     stood.world.reads(warned, 2, later);
     let kept = stood.plan(later);
     assert_eq!(kept.decision, Decision::Stay { why: "picked" }, "{kept:?}");
@@ -27622,7 +27621,7 @@ fn an_account_the_person_picked_is_kept_until_its_wall_even_after_a_restart() {
     assert_eq!(after.picked_at_ms, Some(at));
     // ② The wall: a window of the picked account is full. The beat moves
     // the default, says so in a receipt, and the pick ends with the move.
-    let full = CLAUDE_ACCOUNT_AUTOSWITCH.picked_moves_at_percent;
+    let full = ACCOUNT_AUTOSWITCH.picked_moves_at_percent;
     let walled_at = restarted + 60_000;
     stood.world.reads(full, 2, walled_at);
     let wall = stood.plan(walled_at);
@@ -27731,11 +27730,11 @@ fn the_pick_is_on_disk_before_the_select_and_a_refused_select_leaves_the_earlier
 #[test]
 fn the_system_default_ends_the_pick_and_a_file_that_is_no_pick_blocks_nothing() {
     use crate::account_switch::{PersonPick, person_pick};
-    use zerocode_core::account_autoswitch::{CLAUDE_ACCOUNT_AUTOSWITCH, Decision};
+    use zerocode_core::account_autoswitch::{ACCOUNT_AUTOSWITCH, Decision};
     let stood = WalledClaude::near_limit(93_420, 1, 0);
     let dir = stood.world.journal.path().to_path_buf();
     let file = dir.join(crate::app_paths::artifact_file::CLAUDE_ACCOUNT_PICK);
-    let warned = CLAUDE_ACCOUNT_AUTOSWITCH.default_moves_at_percent + 2;
+    let warned = ACCOUNT_AUTOSWITCH.default_moves_at_percent + 2;
     let at = stood.began + 20_000;
     *stood.world.selected.lock().unwrap() = Some("a-fixture".to_string());
     stood.world.reads(warned, 2, at);
@@ -27796,13 +27795,13 @@ fn the_system_default_ends_the_pick_and_a_file_that_is_no_pick_blocks_nothing() 
 #[test]
 fn with_the_switch_off_a_pick_moves_nothing_by_itself_even_at_its_wall() {
     use crate::account_switch::{PersonPick, person_pick};
-    use zerocode_core::account_autoswitch::{AutoSwitchMode, CLAUDE_ACCOUNT_AUTOSWITCH, Decision};
+    use zerocode_core::account_autoswitch::{ACCOUNT_AUTOSWITCH, AutoSwitchMode, Decision};
     let stood = WalledClaude::near_limit(93_430, 1, 0);
     let dir = stood.world.journal.path().to_path_buf();
     *stood.world.mode.lock().unwrap() = AutoSwitchMode::Off;
     let at = stood.began + 20_000;
     *stood.world.selected.lock().unwrap() = Some("a-fixture".to_string());
-    let full = CLAUDE_ACCOUNT_AUTOSWITCH.picked_moves_at_percent;
+    let full = ACCOUNT_AUTOSWITCH.picked_moves_at_percent;
     stood.world.reads(full, 2, at);
     crate::account_switch::remember_pick(
         &dir,
@@ -28319,7 +28318,7 @@ impl TwoPicks {
         let working = stood.working[0].clone();
         c_reads(
             &stood.world,
-            zerocode_core::account_autoswitch::CLAUDE_ACCOUNT_AUTOSWITCH.blocked_at_percent,
+            zerocode_core::account_autoswitch::ACCOUNT_AUTOSWITCH.blocked_at_percent,
             at,
         );
         stood.host.seating_onto(stood.leader + 100);
@@ -28606,7 +28605,7 @@ fn a_pick_back_to_the_account_a_pane_runs_as_owes_that_pane_nothing() {
 
 /// The table's blocked line — what `c-fixture` reads at when the person
 /// picks it in the t-124254 scenes.
-const BLOCKED: u8 = zerocode_core::account_autoswitch::CLAUDE_ACCOUNT_AUTOSWITCH.blocked_at_percent;
+const BLOCKED: u8 = zerocode_core::account_autoswitch::ACCOUNT_AUTOSWITCH.blocked_at_percent;
 
 /// 2026-11-20 20:20:01 on the fixture (t-124254): the person picks
 /// `c-fixture`, whose session reads at the blocked line, the reading
@@ -28833,7 +28832,7 @@ fn a_working_pane_a_blocked_pick_left_follows_at_a_turn_end_once_its_account_rea
 /// with room: it follows, the same worker on the same attempt.
 #[test]
 fn a_pane_resting_at_its_wall_follows_the_picked_account_only_on_a_newer_reading_with_room() {
-    let max_age = zerocode_core::account_autoswitch::CLAUDE_ACCOUNT_AUTOSWITCH.gauge_max_age_ms;
+    let max_age = zerocode_core::account_autoswitch::ACCOUNT_AUTOSWITCH.gauge_max_age_ms;
     // The pick's reading is all but old already, so a newer one can be old
     // a few minutes later.
     let picked = BlockedPick::stand(WalledClaude::stand(124_600, 0), max_age - 60_000, |_, _| {});

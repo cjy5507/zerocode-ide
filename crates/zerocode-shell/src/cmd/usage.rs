@@ -1,5 +1,6 @@
 //! Usage commands.
 
+use crate::account_switch::{PersonPick, end_pick_of, write_pick};
 use crate::computer_use::self_surface::{Hand, PERSON_HAND};
 use crate::*;
 use zerocode_core::account::Provider;
@@ -259,7 +260,7 @@ pub(crate) fn claude_account_usage(
     app: AppHandle,
     state: State<'_, AppState>,
     force: bool,
-) -> Result<AccountUsageReport<crate::account_switch::SwitchPlan>, String> {
+) -> Result<AccountUsageReport, String> {
     let now_ms = epoch_ms_now();
     let window = TeamWindow { app: app.clone() };
     let first = crate::account_switch::plan(&state, &window, now_ms)?;
@@ -317,23 +318,27 @@ pub(crate) fn claude_account_usage(
     })
 }
 
+/// Whose yes a switch is carried out for. The window's gate lets two hands
+/// through: a person's is their yes, `program` the beat's own move.
+fn switched_by(hand: &Hand<'_>) -> &'static str {
+    if hand.0 == Some(PERSON_HAND) {
+        "ask"
+    } else {
+        "auto"
+    }
+}
+
 /// Apply the plan the window was shown — by its token, so a `yes` given to
-/// a proposal that has since changed is refused (t-7538). The window's gate
-/// lets two hands through: a person's is their yes, `program` the beat's own
-/// move. What each moved pane runs is read off its own transcript by the
-/// backend, never handed over by the page.
+/// a proposal that has since changed is refused (t-7538). What each moved pane
+/// runs is read off its own transcript by the backend, never handed over by
+/// the page.
 #[tauri::command(async)]
 pub(crate) fn claude_autoswitch_apply(
     app: AppHandle,
     hand: Hand<'_>,
     token: String,
 ) -> Result<crate::account_switch::Applied, String> {
-    let by = if hand.0 == Some(PERSON_HAND) {
-        "ask"
-    } else {
-        "auto"
-    };
-    let applied = crate::account_switch::apply(&app, &token, by)?;
+    let applied = crate::account_switch::apply(&app, &token, switched_by(&hand))?;
     if applied.switched_default {
         crate::cmd::bots::emit_bots_accounts_changed(&app);
     }
@@ -413,7 +418,11 @@ pub(crate) fn codex_usage(app: AppHandle, force: bool) -> UsageReport {
         move || {
             let scanned = scan_codex_usage_now(&config_root);
             if let Some(ref id) = scanned.usage.account {
-                land_codex_account_usage(&local_data_root, id, &scanned.usage);
+                land_account_reading(
+                    &codex_account_usage_file(&local_data_root),
+                    id,
+                    &scanned.usage,
+                );
             }
             scanned
         },
@@ -608,7 +617,7 @@ pub(crate) fn antigravity_account_usage(
     app: AppHandle,
     state: State<'_, AppState>,
     force: bool,
-) -> AntigravityAccountUsageReport {
+) -> AccountUsageReport {
     antigravity_account_usage_report(&app, &state, force, || {
         crate::cmd::bots::emit_bots_accounts_changed(&app);
     })
@@ -627,9 +636,9 @@ pub(crate) async fn antigravity_save_current_account(
     })
     .await
     .map_err(|error| error.to_string())??;
-    remember_antigravity_pick(
-        &local,
-        Some(&crate::account_switch::PersonPick {
+    let _ = write_pick(
+        &antigravity_pick_file(&local),
+        Some(&PersonPick {
             account: saved.id,
             at_ms: now,
         }),
@@ -654,9 +663,9 @@ pub(crate) async fn select_antigravity_account(
     .await
     .map_err(|error| error.to_string())??;
     let label = selected.label();
-    remember_antigravity_pick(
-        &local,
-        Some(&crate::account_switch::PersonPick {
+    let _ = write_pick(
+        &antigravity_pick_file(&local),
+        Some(&PersonPick {
             account: id,
             at_ms: epoch_ms_now(),
         }),
@@ -685,10 +694,8 @@ pub(crate) async fn remove_antigravity_account(
     })
     .await
     .map_err(|error| error.to_string())??;
-    forget_antigravity_account_usage(&local, &id);
-    if antigravity_person_pick(&local).is_some_and(|pick| pick.account == id) {
-        remember_antigravity_pick(&local, None);
-    }
+    forget_account_reading(&antigravity_account_usage_file(&local), &id);
+    let _ = end_pick_of(&antigravity_pick_file(&local), &id);
     clear_antigravity_usage_cache(&local);
     crate::cmd::bots::emit_bots_accounts_changed(&app);
     Ok(current_antigravity_report(&state))
@@ -776,7 +783,7 @@ pub(crate) fn apply_antigravity_account_switch(
     app: AppHandle,
     state: State<'_, AppState>,
     token: String,
-) -> Result<AntigravityAccountUsageReport, String> {
+) -> Result<AccountUsageReport, String> {
     usage_runtime::apply_antigravity_account_switch(&app, &state, &token, || {
         crate::cmd::bots::emit_bots_accounts_changed(&app);
     })
@@ -879,7 +886,10 @@ pub(crate) async fn relogin_codex_account(
     })
     .await
     .map_err(|error| error.to_string())??;
-    forget_codex_account_usage(state.local_data_root(), &id_for_usage);
+    forget_account_reading(
+        &codex_account_usage_file(state.local_data_root()),
+        &id_for_usage,
+    );
     clear_codex_usage_cache(state.local_data_root());
     readiness_runtime::login_moved(Provider::OpenAi);
     crate::cmd::bots::emit_bots_accounts_changed(&app);
@@ -931,16 +941,11 @@ pub(crate) async fn select_codex_account(
                 state.local_data_root(),
                 target_id.as_deref(),
             )?;
-            if let Some(ref account) = target_id {
-                usage_runtime::clear_codex_switch_failure(state.config_root(), account);
-            }
-            let pick = target_id
-                .as_ref()
-                .map(|account| crate::account_switch::PersonPick {
-                    account: account.clone(),
-                    at_ms: epoch_ms_now(),
-                });
-            remember_codex_pick(state.local_data_root(), pick.as_ref());
+            let pick = target_id.as_ref().map(|account| PersonPick {
+                account: account.clone(),
+                at_ms: epoch_ms_now(),
+            });
+            let _ = write_pick(&codex_pick_file(state.local_data_root()), pick.as_ref());
             clear_codex_usage_cache(state.local_data_root());
             Ok(codex_accounts_report(
                 state.config_root(),
@@ -961,10 +966,8 @@ pub(crate) fn remove_codex_account(
     id: String,
 ) -> Result<CodexAccountsReport, String> {
     codex_accounts::remove_account(state.config_root(), state.local_data_root(), &id)?;
-    forget_codex_account_usage(state.local_data_root(), &id);
-    if codex_person_pick(state.local_data_root()).is_some_and(|pick| pick.account == id) {
-        remember_codex_pick(state.local_data_root(), None);
-    }
+    forget_account_reading(&codex_account_usage_file(state.local_data_root()), &id);
+    let _ = end_pick_of(&codex_pick_file(state.local_data_root()), &id);
     clear_codex_usage_cache(state.local_data_root());
     readiness_runtime::login_moved(Provider::OpenAi);
     crate::cmd::bots::emit_bots_accounts_changed(&app);
@@ -979,9 +982,7 @@ pub(crate) fn remove_codex_account(
 /// `codex_usage` reads the selected account, and each reading stays under the
 /// account it was read as.
 #[tauri::command(async)]
-pub(crate) fn codex_account_usage(
-    state: State<'_, AppState>,
-) -> AccountUsageReport<CodexSwitchPlan> {
+pub(crate) fn codex_account_usage(state: State<'_, AppState>) -> AccountUsageReport {
     let mode = load_settings_resilient(state.settings())
         .document
         .codex_autoswitch_mode;
@@ -1018,11 +1019,22 @@ pub(crate) fn set_codex_autoswitch_mode(
 pub(crate) fn apply_codex_account_switch(
     app: AppHandle,
     state: State<'_, AppState>,
+    hand: Hand<'_>,
     token: String,
-) -> Result<CodexSwitchPlan, String> {
-    usage_runtime::apply_codex_account_switch(&state, &token, |target| {
-        codex_account_switched(&app, &state, target);
-    })
+) -> Result<(), String> {
+    let mode = load_settings_resilient(state.settings())
+        .document
+        .codex_autoswitch_mode;
+    let to = apply_codex_account_switch_at(
+        state.config_root(),
+        state.local_data_root(),
+        mode,
+        &token,
+        switched_by(&hand),
+        epoch_ms_now(),
+    )?;
+    codex_account_switched(&app, &state, Some(&to));
+    Ok(())
 }
 
 /// Log the machine's own Codex login in again — the row that names no

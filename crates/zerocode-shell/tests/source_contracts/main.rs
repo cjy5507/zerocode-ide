@@ -27626,7 +27626,7 @@ mod tests {
             );
         }
         let switch = include_str!("../../src/account_switch.rs");
-        let door = block_after(switch, "fn selected(&self, to: Option<&str>, at_ms: i64) {");
+        let door = block_after(switch, "fn selected(&self, at_ms: i64) {");
         assert!(
             door.contains(
                 "announce_account_switch(self.state, zerocode_core::account::Provider::Anthropic)"
