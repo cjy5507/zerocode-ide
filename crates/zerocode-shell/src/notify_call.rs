@@ -776,19 +776,30 @@ fn unlabeled_in(ledger: &Path) -> Vec<(String, TermId, i64)> {
         .collect()
 }
 
-/// Posts a non-blocking desktop notification when a Bot waits on the person —
-/// its question, or the tool it wants allowed — while the Bots window is hidden
-/// or unfocused, under the switches and in the words of every other notice.
+/// Posts a non-blocking desktop notification of a Bot — it waits on the person,
+/// or what they asked of it has ended — while the Bots window is hidden or
+/// unfocused, under the switches and in the words of every other notice.
 /// Masks private tokens before display.
-pub(crate) fn notify_bot_ask(app: &AppHandle, bot_name: &str, ask: &str) {
+pub(crate) fn notify_bot(
+    app: &AppHandle,
+    bot_name: &str,
+    ring: Ring,
+    stopped: bool,
+    words: Option<&str>,
+) {
     use tauri_plugin_notification::NotificationExt;
-    let ring = zerocode_core::notify::Ring::Attention;
-    if !crate::pane_runtime::ring_gates_open(app, ring) {
+    let in_front = app
+        .get_webview_window(crate::cmd::bots::BOTS_WINDOW_LABEL)
+        .is_some_and(|w| w.is_visible().unwrap_or(false) && w.is_focused().unwrap_or(false));
+    if in_front || !crate::pane_runtime::ring_gates_open(app, ring) {
         return;
     }
-    let masked = zerocode_core::private_data::mask(ask).text;
-    let zerocode_core::notify::Notice { title, body } =
-        zerocode_core::notify::notice("ZeroCode Bots", bot_name, ring, false, Some(&masked), None);
+    let words = words.map(|words| {
+        zerocode_core::transcript::clamp(&zerocode_core::private_data::mask(words).text)
+    });
+    let words = words.as_deref();
+    let Notice { title, body } =
+        notify::notice("ZeroCode Bots", bot_name, ring, stopped, words, words);
     let app = app.clone();
     let _ = std::thread::Builder::new()
         .name("zerocode-bots-notify".to_string())

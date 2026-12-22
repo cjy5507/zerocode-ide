@@ -28,6 +28,7 @@ use zerocode_core::bots::{
 };
 use zerocode_core::capabilities::OneShotRoad;
 use zerocode_core::explain::{self, OneShotPrompt};
+use zerocode_core::notify::Ring;
 use zerocode_core::provider_profile::{ProfileSummary, short_profile_id};
 use zeroize::Zeroizing;
 
@@ -56,6 +57,7 @@ use crate::bots_zo_endpoint::{EndpointRunError, EndpointTurn};
 use crate::computer_use::self_surface::{Hand, PERSON_HAND};
 use crate::explain_door::{budget_token, refused_token, why};
 use crate::launch_budget_door::{Budgeted, Launch, run_budgeted};
+use crate::notify_call::notify_bot;
 use crate::scm_runtime::OnceFailure;
 use crate::settings_runtime::SettingsDocument;
 use crate::*;
@@ -3251,6 +3253,43 @@ fn tell_failed_turn(
     );
 }
 
+/// What a call back says of what the person asked for: whether it stopped short,
+/// and the reply's own words. A room's stored report is no words, and a turn the
+/// person stopped is no news to them.
+pub(crate) fn ended_words<'a>(
+    end: Result<&'a ChannelMessage, &TurnError>,
+) -> Option<(bool, Option<&'a str>)> {
+    match end {
+        Err(error) if error.is_cancelled() => None,
+        Err(_) => Some((true, None)),
+        Ok(last) => {
+            let said = (last.kind == ChannelMessageKind::Bot).then_some(last.text.as_str());
+            Some((false, said))
+        }
+    }
+}
+
+/// Calls the person back once what they asked for has ended, when it ran as long
+/// as the finishes they chose to be told of (`notify::FinishRing`).
+fn call_person_back(
+    app: &AppHandle,
+    state: &AppState,
+    bot: &BotSpec,
+    began_ms: i64,
+    end: Result<&ChannelMessage, &TurnError>,
+) {
+    let ran = zerocode_core::notify::turn_ms(Some(began_ms), epoch_ms_now());
+    let finishes = load_settings_for_boot(state.settings())
+        .document
+        .notifications
+        .agent_completion;
+    if let Some((stopped, said)) = ended_words(end)
+        && finishes.earns(ran)
+    {
+        notify_bot(app, &bot.name, Ring::Completion, stopped, said);
+    }
+}
+
 /// A routine run that did not go through: its record keeps its fixed reason.
 pub(crate) fn record_routine_failure(
     runtime: &BotsRuntime,
@@ -4548,17 +4587,11 @@ impl WireTurnPort for LiveWire<'_> {
             },
             true,
         );
-        let bots_focused = self
-            .app
-            .get_webview_window(BOTS_WINDOW_LABEL)
-            .is_some_and(|w| w.is_visible().unwrap_or(false) && w.is_focused().unwrap_or(false));
-        if !bots_focused {
-            let ask = approval
-                .questions
-                .first()
-                .map_or(&approval.tool, |first| &first.question);
-            crate::notify_call::notify_bot_ask(self.app, &self.bot.name, ask);
-        }
+        let ask = approval
+            .questions
+            .first()
+            .map_or(&approval.tool, |first| &first.question);
+        notify_bot(self.app, &self.bot.name, Ring::Attention, false, Some(ask));
         let reply = wait_for_person(&waiting, self.cancel, APPROVAL_LIMIT);
         if let Some(expired) = self.state.bots().clear_approval_waiter(&approval.id) {
             emit_bots_delta(
@@ -5718,7 +5751,8 @@ fn send_message_turn(
             .bots()
             .begin_human_turn(verified_hand, &channel_id, bot, epoch_ms_now())?
     };
-    run_human_message_turn(
+    let began_ms = epoch_ms_now();
+    let turn = run_human_message_turn(
         &app,
         &state,
         &registry,
@@ -5735,8 +5769,10 @@ fn send_message_turn(
             queued_human_seq: None,
             discussion,
         },
-    )
-    .map_err(|error| error.detail)
+    );
+    let end = turn.as_ref().map(|done| &done.bot_message);
+    call_person_back(&app, &state, bot, began_ms, end);
+    turn.map_err(|error| error.detail)
 }
 
 /// What a person's message opened in a room of two bots or more: the room's topic
@@ -7546,6 +7582,7 @@ fn drain_human_queue(app: &AppHandle, state: &AppState, bot_id: &str) {
     let RoomTurn { discussion, person } = room_turn;
     let discussion = discussion.filter(|run| run.members.first() == Some(&bot.id));
     let mut saved_human_seq = None;
+    let began_ms = epoch_ms_now();
     let turn = run_human_message_turn(
         app,
         state,
@@ -7567,12 +7604,14 @@ fn drain_human_queue(app: &AppHandle, state: &AppState, bot_id: &str) {
     // A turn the person stopped leaves no failure in the room. Any other is told
     // here as well: nobody waits on a queued send to hear of one that failed
     // before its turn began.
-    if let Err(error) = turn
+    if let Err(error) = &turn
         && !error.is_cancelled()
     {
         let channel_id = &item.channel_id;
-        tell_failed_turn(app, state, channel_id, &bot.id, saved_human_seq, &error);
+        tell_failed_turn(app, state, channel_id, &bot.id, saved_human_seq, error);
     }
+    let end = turn.as_ref().map(|done| &done.bot_message);
+    call_person_back(app, state, bot, began_ms, end);
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -8374,6 +8413,7 @@ pub(crate) async fn bots_retry_turn(
             final_mood: BotMood::Failed,
             primary_relay_generation: Some(relay.generation),
         };
+        let began_ms = epoch_ms_now();
         let prompt_input = TurnPromptSpec {
             bots: &registry.bots,
             input_text: &resolved_input,
@@ -8412,6 +8452,7 @@ pub(crate) async fn bots_retry_turn(
                     // starts from the same place.
                     let trigger = trigger_seq.or(Some(resolved_seq));
                     tell_failed_turn(&app, &state, &channel_id, &bot.id, trigger, &error);
+                    call_person_back(&app, &state, bot, began_ms, Err(&error));
                     return Err(error.into_detail());
                 }
             };
@@ -8468,6 +8509,7 @@ pub(crate) async fn bots_retry_turn(
             true,
         );
         finish_relay_and_wake_queue(&app, &state, &channel_id, relay.generation);
+        call_person_back(&app, &state, bot, began_ms, Ok(&bot_msg));
         Ok(bot_msg)
     })
     .await

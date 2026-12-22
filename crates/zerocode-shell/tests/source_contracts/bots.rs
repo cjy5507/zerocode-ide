@@ -221,7 +221,7 @@ fn bots_human_queue_exposes_controls_and_snapshots() {
     assert!(
         drain.contains("queued_human_seq: Some(&mut saved_human_seq),")
             && drain.contains(
-                "tell_failed_turn(app, state, channel_id, &bot.id, saved_human_seq, &error);"
+                "tell_failed_turn(app, state, channel_id, &bot.id, saved_human_seq, error);"
             ),
         "drain_human_queue must propagate the committed human seq into queued failure reply_to_seq"
     );
@@ -614,6 +614,20 @@ fn a_stopped_turn_keeps_nothing_asks_no_peer_and_starts_nothing_queued() {
         assert!(
             stopped < failed,
             "{what} says a stopped turn failed in the room"
+        );
+    }
+    // Whatever the person pressed calls them back at its end, answered or not.
+    for (ends, calls) in [
+        ("fn send_message_turn(", 1),
+        ("fn drain_human_queue(", 1),
+        ("fn bots_retry_turn(", 2),
+    ] {
+        assert_eq!(
+            block_after(&code, ends)
+                .matches("call_person_back(")
+                .count(),
+            calls,
+            "`{ends}` ends without calling the person back"
         );
     }
     // The person's own message keeps why it got no answer, by every way one fails.

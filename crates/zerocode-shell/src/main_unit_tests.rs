@@ -44554,6 +44554,40 @@ mod bot_turns {
         }
     }
 
+    /// Whoever is called back hears the reply's own words, or that it stopped
+    /// short; a turn they stopped themselves calls nobody.
+    #[test]
+    fn a_call_back_has_the_replys_words_and_nothing_of_a_stop() {
+        use crate::cmd::bots::{TurnError, ended_words};
+
+        let line = |kind| ChannelMessage {
+            seq: 2,
+            channel_id: "ch-main".to_string(),
+            sender_id: "bot-a".to_string(),
+            kind,
+            text: "done".to_string(),
+            reply_to_seq: Some(1),
+            created_at_ms: 1,
+            metrics: None,
+            attachments: None,
+        };
+        assert_eq!(
+            ended_words(Ok(&line(ChannelMessageKind::Bot))),
+            Some((false, Some("done")))
+        );
+        assert_eq!(
+            ended_words(Ok(&line(ChannelMessageKind::RoomResult))),
+            Some((false, None)),
+            "a room's report is a stored record, never words to read out"
+        );
+        assert_eq!(
+            ended_words(Err(&TurnError::from("codex exited".to_string()))),
+            Some((true, None)),
+            "and a failure's own diagnostic is not told"
+        );
+        assert_eq!(ended_words(Err(&TurnError::cancelled())), None);
+    }
+
     /// A person's message that got no answer keeps why under it, in the room and
     /// so past a restart. Trying again and failing the same way is the line
     /// already standing; another reason, another message or a failure after an
