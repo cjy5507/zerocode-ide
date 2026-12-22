@@ -1141,7 +1141,7 @@ fn a_rate_limit_body_is_read_only_while_the_deadline_lasts() {
                 .await
                 .expect("the endpoint answers");
             let deadline = std::time::Instant::now() + left.unwrap_or_default();
-            retry_hint(answer, deadline).await
+            limit_read(answer, deadline).await.retry_after_ms
         })
     };
     assert_eq!(
