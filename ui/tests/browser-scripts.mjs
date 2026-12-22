@@ -182,7 +182,7 @@ export const evalScript = (expression) => expression.includes(`${need("BROWSER_E
 export const clickScript = (selector) => doorScript({ selector, expect: null }, need("CLICK_BODY", CLICK_BODY));
 /* `type`: the keys road, or — for `--value-stdin` — the setter road. */
 export const typeScript = (selector, text, road, expect = null) => {
-  const request = { selector, text, road, frameSeparator: need("BROWSER_FORM_FRAME_SEPARATOR", FORM_REQUEST.frameSeparator) };
+  const request = { selector, text, road };
   // A handle inside a frame is held to the form its agent read, as a fill is: the form helpers stand under the body, with the fingerprint asked for.
   return formScript({ ...FORM_REQUEST, ...request, expect }, need("TYPE_BODY", TYPE_BODY));
 };

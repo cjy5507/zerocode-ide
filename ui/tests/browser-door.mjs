@@ -3375,8 +3375,129 @@ await test("the_typing_body_answers_without_the_value_it_typed_in_the_page_and_i
   const answers = [...TYPE_BODY.matchAll(/zcEncode\(([\s\S]*?)\);/g)].map((one) => one[1]);
   assert(answers.length >= 3, "the typing answers in a few places", answers.length);
   for (const answer of answers) assert(!/request\.text/.test(answer), "an answer of the typing never carries the value it typed", answer);
-  assert(TYPE_BODY.includes("frame_sealed") && TYPE_BODY.includes("form_stale"), "and the two refusals of a field in a frame are in the typing's body");
+  assert(HELPERS.includes("frame_sealed") && TYPE_BODY.includes("form_stale"), "and the two refusals of a field in a frame are the picker's and the typing's");
   return `${answers.length} answers`;
+});
+
+/* A control inside a frame of the page's own origin, or inside an open shadow root, is reached by a path — what holds
+ * it, " >> ", the selector in there — by every verb that takes a selector, and pressed as one on the page is: with the
+ * events of its own window, at a point of its own viewport, and never through what covers it. */
+const INSIDE = `<!doctype html><title>inside</title><style>body{margin:0;font:16px system-ui} iframe{display:block;width:600px;height:260px;border:4px solid;margin:30px 0 0 40px}</style>
+  <a href="#top" id="top" title="Home >> News">Top</a>
+  <iframe id="main" srcdoc='<!doctype html><style>body{margin:0;font:16px system-ui}</style><div style="height:60px">Post</div><button id="go">Open the post</button><button id="late" style="position:absolute;top:900px">Far below</button><my-card id="card">Card words</my-card><script>
+    window.heard = [];
+    for (const type of ["pointerdown", "mousedown", "click"]) document.addEventListener(type, (event) => heard.push([type, event.composedPath()[0].id, event instanceof MouseEvent, event.view === window, Math.round(event.clientX), Math.round(event.clientY)]));
+    card.attachShadow({ mode: "open" }).innerHTML = "<button id=deep><slot></slot></button>";
+  </script>'></iframe>
+  <x-bar id="bar"><b>Pay</b> now</x-bar>
+  <x-list id="list"></x-list>
+  <iframe id="shut" sandbox="allow-scripts" srcdoc="<button id=go>Go</button>"></iframe>
+  <script>
+    window.pressed = [];
+    bar.attachShadow({ mode: "open" }).innerHTML = "<button id=pay><span><slot></slot></span></button><button id=icon><x-icon></x-icon></button>";
+    bar.shadowRoot.querySelector("x-icon").attachShadow({ mode: "open" }).innerHTML = "<i id=mark style='display:inline-block;width:20px;height:20px'></i>";
+    list.attachShadow({ mode: "open" }).innerHTML = "<div><div><button>Deep one</button></div></div><div><button>Second</button></div>";
+    for (const root of [bar.shadowRoot, list.shadowRoot]) root.addEventListener("click", (event) => pressed.push(event.target.textContent || event.target.id));
+  </script>`;
+const openInside = async () => {
+  const inside = await browser.newPage({ viewport: { width: 900, height: 700 } });
+  await inside.setContent(INSIDE);
+  await inside.waitForTimeout(150);
+  return inside;
+};
+await test("a_control_inside_a_frame_or_an_open_shadow_root_is_pressed_by_its_path", async () => {
+  const inside = await openInside();
+  try {
+    const press = (selector, held = undefined) => evalJson(inside, script({ selector, held }, CLICK_BODY));
+    const go = await press("#main >> #go");
+    assert(go.ok, "the button in the frame was not pressed", go);
+    const heard = await inside.evaluate(() => document.getElementById("main").contentWindow.heard);
+    const at = await inside.evaluate(() => { const r = document.getElementById("main").contentDocument.getElementById("go").getBoundingClientRect(); return [Math.round(r.left + r.width / 2), Math.round(r.top + r.height / 2), r.left, r.top]; });
+    assert(JSON.stringify(heard.map((one) => one.slice(0, 4))) === JSON.stringify(["pointerdown", "mousedown", "click"].map((type) => [type, "go", true, true])), "the frame did not hear its own window's press", heard);
+    for (const [type, , , , x, y] of heard.slice(0, 2)) assert(Math.abs(x - at[0]) <= 1 && Math.abs(y - at[1]) <= 1, `${type} stands at another point of the frame's viewport`, { heard, at });
+    // The rectangle answered is where the control stands on the page's own screen.
+    const frame = await inside.evaluate(() => { const r = document.getElementById("main").getBoundingClientRect(); return [r.left + 4, r.top + 4]; });
+    assert(Math.abs(go.value.rect[0] - frame[0] - at[2]) < 1 && Math.abs(go.value.rect[1] - frame[1] - at[3]) < 1, "the rectangle is not on the page's screen", { rect: go.value.rect, frame, at });
+    // One scrolled out of the frame's own window is brought into it first; a component inside the frame is a second step of the path.
+    for (const [path, id] of [["#main >> #late", "late"], ["#main >> #card >> #deep", "deep"]]) {
+      const one = await press(path);
+      assert(one.ok, `${path} was not pressed`, one);
+      assert((await inside.evaluate(() => document.getElementById("main").contentWindow.heard.at(-1)))[1] === id, `${path} pressed something else`);
+    }
+    for (const path of ["#bar >> #icon", "#list >> :host > div:nth-of-type(2) > button"]) assert((await press(path)).ok, `${path} was not pressed`);
+    assert(JSON.stringify(await inside.evaluate(() => window.pressed)) === JSON.stringify(["icon", "Second"]), "the shadow root's button did not hear its press");
+    // What covers it is refused, wherever the cover stands.
+    await inside.evaluate(() => document.body.insertAdjacentHTML("beforeend", '<div id="cover" style="position:fixed;inset:0;background:#fff8"></div>'));
+    assert((await press("#main >> #go")).code === "element_obscured", "a covered frame was pressed through");
+    assert((await press("#bar >> #icon")).code === "element_obscured", "a covered component was pressed through");
+    await inside.evaluate(() => document.getElementById("cover").remove());
+    // Each step that cannot be taken says why, and what is CSS as it stands is no path.
+    const codes = {};
+    for (const path of ["#shut >> #go", "#none >> #go", "#main >> #none", "#main >> <<<", "#top >> #go"]) codes[path] = (await press(path)).code;
+    assert(JSON.stringify(Object.values(codes)) === JSON.stringify(["frame_sealed", "selector_not_found", "selector_not_found", "invalid_selector", "frame_sealed"]), "a step's refusal", codes);
+    assert((await press('a[title="Home >> News"]')).ok, "a selector whose words hold the separator was read as a path");
+    await inside.evaluate(() => { document.getElementById("main").style.display = "none"; });
+    assert((await press("#main >> #go")).code === "element_not_visible", "a hidden frame's button");
+    return JSON.stringify(codes);
+  } finally { await inside.close(); }
+});
+
+await test("a_press_by_number_proves_the_control_its_path_names", async () => {
+  const inside = await openInside();
+  try {
+    for (const [path, label] of [["#main >> #go", "Open the post"], ["#list >> :host > div:nth-of-type(2) > button", "Second"], ["#bar >> #pay", "Pay now"], ["#main >> #card >> #deep", "Card words"]]) {
+      const now = await evalJson(inside, remeasureScript(path));
+      assert(now.ok && now.value.found && now.value.label === label, `${path} was not measured`, now);
+    }
+    const [now, frame, own] = [(await evalJson(inside, remeasureScript("#main >> #go"))).value,
+      ...(await inside.evaluate(() => { const f = document.getElementById("main"); return [f, f.contentDocument.getElementById("go")].map((el) => { const r = el.getBoundingClientRect(); return [r.left, r.top]; }); }))];
+    assert(Math.abs(now.x - frame[0] - 4 - own[0]) < 1 && Math.abs(now.y - frame[1] - 4 - own[1]) < 1, "the pin measures another place", { now, frame, own });
+    assert((await evalJson(inside, remeasureScript("#shut >> #go"))).value.found === false, "a sealed frame's button was found");
+    // The same words in the next page of the frame are another control: what the pin keeps of it differs.
+    const kept = now.valueDigest;
+    await inside.evaluate(() => new Promise((done) => { const f = document.getElementById("main"); f.onload = done; f.srcdoc = f.srcdoc + " "; }));
+    const next = (await evalJson(inside, remeasureScript("#main >> #go"))).value;
+    assert(next.found && next.label === now.label && kept && next.valueDigest !== kept, "the frame's next page holds the same pin", { kept, next });
+    const pressed = await evalJson(inside, pressScript("#main >> #go", { epoch: next.documentEpoch, value: kept, watch: WATCH }));
+    assert(pressed.code === "value_changed", "a control of the frame's earlier page was pressed", pressed);
+    return next.valueDigest;
+  } finally { await inside.close(); }
+});
+
+/* What a component shows is often built in its shadow root and filled from outside it: the button's own text is empty
+ * and its words stand in a slot. A walk's held press reads what a person reads there, on every road that presses. */
+await test("a_walk_holds_a_button_whose_words_stand_in_a_slot_or_around_a_shadow_root", async () => {
+  const inside = await openInside();
+  try {
+    const held = [{ kind: "payment", words: ["pay now"] }];
+    for (const path of ["#bar >> #pay", "#bar"]) {
+      const answer = await evalJson(inside, script({ selector: path, held }, CLICK_BODY));
+      assert(answer.code === "held_press" && answer.said === "Pay now", `${path} pressed a payment`, answer);
+    }
+    // A point inside the button's icon, which is a component of its own, presses the button.
+    await inside.evaluate(() => { document.getElementById("bar").shadowRoot.getElementById("icon").insertAdjacentText("beforeend", "Pay now"); });
+    const point = await inside.evaluate(() => { const r = document.getElementById("bar").shadowRoot.querySelector("x-icon").shadowRoot.getElementById("mark").getBoundingClientRect(); return { x: (r.left + r.width / 2) * devicePixelRatio, y: (r.top + r.height / 2) * devicePixelRatio }; });
+    const answer = await evalJson(inside, script({ ...point, held }, rustText(DOOR, "POINT_PRESS_BODY")));
+    assert(answer.code === "held_press", "a point on the button's icon pressed a payment", answer);
+    assert((await inside.evaluate(() => window.pressed)).length === 0, "the page heard a held press");
+    assert((await evalJson(inside, script({ selector: "#bar >> #icon", held: [{ kind: "delete", words: ["delete"] }] }, CLICK_BODY))).ok, "a button that says no such word was held");
+    return "held";
+  } finally { await inside.close(); }
+});
+
+await test("a_field_inside_a_shadow_root_or_a_frame_takes_its_text_and_its_file_by_its_path", async () => {
+  const inside = await openInside();
+  try {
+    await inside.evaluate(() => { document.getElementById("list").shadowRoot.innerHTML = '<input id="q" aria-label="Search"><input id="pw" type="password">'; });
+    const typed = await evalJson(inside, twin.typeScript("#list >> #q", "first words", "keys"));
+    assert(typed.ok && await inside.evaluate(() => document.getElementById("list").shadowRoot.getElementById("q").value) === "first words", "the words did not go in", typed);
+    const secret = await evalJson(inside, twin.typeScript("#list >> #pw", "first words", "keys"));
+    assert(secret.ok && secret.value.method === "held" && secret.value.secureField === true, "a password field in a shadow root took keys", secret);
+    await inside.evaluate(() => document.getElementById("main").contentDocument.body.insertAdjacentHTML("afterbegin", '<input id="file" type="file">'));
+    const sent = await evalJson(inside, twin.uploadScript("#main >> #file", [{ name: "note.txt", mime: "text/plain", data: "aGk=" }]));
+    assert(sent.ok && sent.value.verified === true && await inside.evaluate(() => document.getElementById("main").contentDocument.getElementById("file").files[0].name) === "note.txt", "the frame's file field did not take the file", sent);
+    return typed.value.method;
+  } finally { await inside.close(); }
 });
 
 /* A canvas grid (t-70755): the scene a person showed — a web spreadsheet written through Computer Use. Its

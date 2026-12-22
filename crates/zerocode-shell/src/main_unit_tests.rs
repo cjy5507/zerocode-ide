@@ -7331,9 +7331,9 @@ fn browser_read_click_and_type_keep_the_sensitive_edges_named() {
     }
     let source = include_str!("cmd/browser.rs");
     assert!(source.contains("element_not_visible"));
-    assert!(source.contains("document.execCommand(\"insertText\""));
+    assert!(source.contains("doc.execCommand(\"insertText\""));
     assert!(source.contains("element.click();"));
-    assert!(source.contains("new PointerEvent(\"pointerdown\""));
+    assert!(source.contains("new view.PointerEvent(\"pointerdown\""));
     assert!(source.contains("from_the_main_webview(&webview)?"));
 }
 
@@ -7613,10 +7613,11 @@ fn a_browser_click_by_mark_refuses_a_mark_that_moved_or_changed() {
         assert_eq!(refusal.code, error_code::ELEMENT_NOT_FOUND);
     }
     // The re-measure reads the control fresh at the mark's selector just
-    // before the press, and answers `found: false` when it is gone.
+    // before the press — by the press's own picker, so the control proved is
+    // the one pressed — and answers `found: false` when it is gone.
     let body = cmd::browser::BROWSER_REMEASURE_BODY;
     assert!(
-        body.contains("document.querySelector(request.selector)")
+        body.contains("zcSelect(request.selector).element")
             && body.contains("found: false")
             && body.contains("face.found = true"),
         "the re-measure re-reads the selector before pressing"
@@ -36268,6 +36269,11 @@ mod browser_form_fill {
             request["frameSeparator"],
             json!(BROWSER_FORM_FRAME_SEPARATOR)
         );
+        assert!(
+            cmd::browser::BROWSER_AUTOMATION_HELPERS
+                .contains(&format!("const zcInto = {BROWSER_FORM_FRAME_SEPARATOR:?};")),
+            "the picker reads another path than the form's handles are written in"
+        );
         // The words of a press that cannot be taken back are the one table the
         // window asks a person with (`guarded`), whole and in its rows' order: a
         // page script never presses, on a guess, a control that says one of them.
@@ -41004,8 +41010,8 @@ fn a_scheduled_flow_with_no_agent_is_walked_through_the_windows_own_door() {
     assert_eq!(
         door.matches("crate::computer_use::confirm::held_on_this_walk()")
             .count(),
-        3,
-        "a press by selector, a press by point and a key each ask what the walk holds"
+        4,
+        "a press by selector, a press by point and a key each ask what the walk holds, and a typing whether it is a walk's"
     );
     let pressing = block_after(shipped_backend(), "fn call_with_confirmation_asker(");
     assert!(

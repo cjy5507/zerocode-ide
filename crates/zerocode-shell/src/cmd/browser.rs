@@ -1108,6 +1108,66 @@ const zcEncode = (answer, cap = zcEncodeCap) => {
   }
 };
 const zcFail = (code) => zcEncode({ ok: false, code });
+// What an element holds on its own ground: its open shadow root, or the
+// document of a frame this page may read; null for anything else.
+const zcInside = (el) => {
+  if (el.shadowRoot || !/^i?frame$/i.test(el.tagName)) return el.shadowRoot;
+  try { return el.contentDocument; } catch (_) { return null; }
+};
+// The element around another as the page draws it — out of a slot, a shadow
+// root and a frame too — and whether one stands in another by it.
+const zcAround = (el) => {
+  const root = el.getRootNode();
+  return el.assignedSlot || el.parentElement || root.host
+    || (root.defaultView && root.defaultView.frameElement) || null;
+};
+const zcStandsIn = (el, outer) => {
+  for (let at = el; at; at = zcAround(at)) if (at === outer) return true;
+  return false;
+};
+// Where an element stands on the page's own screen: inside a frame, moved by
+// where the frame stands.
+const zcBox = (el) => {
+  const { left, top, width, height } = el.getBoundingClientRect();
+  let x = left, y = top;
+  for (let view = el.ownerDocument.defaultView; view && view.frameElement; view = view.parent) {
+    const frame = view.frameElement.getBoundingClientRect();
+    x += frame.left + view.frameElement.clientLeft;
+    y += frame.top + view.frameElement.clientTop;
+  }
+  return { left: x, top: y, right: x + width, bottom: y + height, width, height };
+};
+// What is on top at a point of the page's screen, inside frames and shadow
+// roots too.
+const zcHit = (x, y) => {
+  let hit = document.elementFromPoint(x, y);
+  while (hit) {
+    const inside = zcInside(hit);
+    const at = inside && inside !== hit.shadowRoot ? hit.getBoundingClientRect() : null;
+    if (at) { x -= at.left + hit.clientLeft; y -= at.top + hit.clientTop; }
+    const inner = inside && inside.elementFromPoint(x, y);
+    if (!inner || inner === hit || !zcStandsIn(inner, hit)) break;
+    hit = inner;
+  }
+  return hit;
+};
+// The words an element shows. Its own text counts neither what a shadow root
+// draws nor what fills a slot from outside it, so an element built of those is
+// read as it is drawn.
+const zcSaid = (el) => {
+  const built = (one) => one.shadowRoot || one.tagName === "SLOT";
+  if (!built(el) && ![...el.querySelectorAll("*")].some(built)) return el.innerText || el.textContent;
+  const read = (node) => {
+    if (node.nodeType === 3) return node.nodeValue;
+    if (node.nodeType !== 1 || /^(script|style|template)$/i.test(node.tagName)) return "";
+    const style = getComputedStyle(node);
+    if (style.display === "none" || style.visibility === "hidden") return "";
+    const filled = node.tagName === "SLOT" ? node.assignedNodes() : [];
+    const words = [...(filled.length ? filled : (node.shadowRoot || node).childNodes)].map(read).join("");
+    return /^(inline|contents)/.test(style.display) ? words : ` ${words} `;
+  };
+  return read(el);
+};
 // A walk nobody is watching makes no press that pays, moves money or deletes.
 // `held` is sent only with such a walk's presses: the confirmation gate's
 // rows of words, each with its kind. What the control says of itself — its
@@ -1118,11 +1178,13 @@ const zcFail = (code) => zcEncode({ ok: false, code });
 // this is a net of words, not a proof.
 const zcHeldPress = (element, held) => {
   if (!held || !element) return null;
-  const control = (element.closest && element.closest("button, a, [role=button], input, summary")) || element;
+  let control = element;
+  while (control && !control.matches("button, a, [role=button], input, summary")) control = zcAround(control);
+  control = control || element;
   const named = (node, name) => (node.getAttribute ? node.getAttribute(name) : null);
   const pictures = control.querySelectorAll ? [...control.querySelectorAll("img[alt], [aria-label]")] : [];
   const said = [
-    control.innerText || control.textContent,
+    zcSaid(control),
     /^(button|submit|reset|image)$/i.test(control.type || "") ? control.value : null,
     named(control, "aria-label"), named(control, "title"), named(control, "alt"),
     ...pictures.map((part) => named(part, "alt") || named(part, "aria-label")),
@@ -1147,12 +1209,23 @@ const zcSecretField = (element) => !!element && (
 // that was on screen the whole time (a company admin, 2026-09-15: `button.btn-info`
 // twice, the first `display: none`). When every match is hidden the first one
 // is answered with `hidden`, so a caller can still say "not visible" about it.
-const zcSelect = (selector) => {
+//
+// What is no selector as it stands is read as a path: a frame or a shadow
+// root's host, " >> ", what to find in there.
+const zcInto = " >> ";
+const zcSelect = (selector, root = document) => {
   let matches;
   try {
-    matches = document.querySelectorAll(selector);
+    matches = root.querySelectorAll(selector);
   } catch (_) {
-    return { code: "invalid_selector" };
+    const [outer, ...rest] = String(selector).split(zcInto);
+    if (!rest.length) return { code: "invalid_selector" };
+    const holder = zcSelect(outer, root);
+    if (holder.code) return holder;
+    const inside = zcInside(holder.element);
+    if (!inside) return { code: "frame_sealed" };
+    if (holder.hidden && inside !== holder.element.shadowRoot) return { code: "element_not_visible" };
+    return zcSelect(rest.join(zcInto), inside);
   }
   if (!matches.length) return { code: "selector_not_found" };
   for (const element of matches) {
@@ -4205,33 +4278,35 @@ if (heldPress) return heldPress;
 element.scrollIntoView({ block: "center", inline: "center", behavior: "auto" });
 if (!zcVisible(element)) return zcFail("element_not_visible");
 if (element.matches && element.matches(":disabled")) return zcFail("element_disabled");
-const rect = element.getBoundingClientRect();
-const clientX = rect.left + rect.width / 2;
-const clientY = rect.top + rect.height / 2;
-const hit = document.elementFromPoint(clientX, clientY);
-if (hit && hit !== element && !element.contains(hit)) return zcFail("element_obscured");
+const rect = zcBox(element);
+const hit = zcHit(rect.left + rect.width / 2, rect.top + rect.height / 2);
+// Bare words that fill a slot are hit as their host, which holds the element.
+if (hit && !zcStandsIn(hit, element) && !(hit.shadowRoot && zcStandsIn(element, hit))) return zcFail("element_obscured");
 // The settle's watch stands before the first event, so the press's own
 // changes are the first it sees.
 if (expect) zcSettleWatch(expect.watch);
-const common = { bubbles: true, cancelable: true, composed: true, view: window,
-  clientX, clientY, button: 0, buttons: 0 };
-if (typeof PointerEvent === "function") {
-  element.dispatchEvent(new PointerEvent("pointerover", { ...common, pointerId: 1, pointerType: "mouse" }));
-  element.dispatchEvent(new PointerEvent("pointerenter", { ...common, pointerId: 1, pointerType: "mouse", bubbles: false }));
-  element.dispatchEvent(new PointerEvent("pointerdown", { ...common, buttons: 1, pointerId: 1, pointerType: "mouse" }));
+// The events are the element's own window's, at a point of its own viewport: a frame's are not the page's.
+const view = element.ownerDocument.defaultView;
+const own = element.getBoundingClientRect();
+const common = { bubbles: true, cancelable: true, composed: true, view,
+  clientX: own.left + own.width / 2, clientY: own.top + own.height / 2, button: 0, buttons: 0 };
+if (typeof view.PointerEvent === "function") {
+  element.dispatchEvent(new view.PointerEvent("pointerover", { ...common, pointerId: 1, pointerType: "mouse" }));
+  element.dispatchEvent(new view.PointerEvent("pointerenter", { ...common, pointerId: 1, pointerType: "mouse", bubbles: false }));
+  element.dispatchEvent(new view.PointerEvent("pointerdown", { ...common, buttons: 1, pointerId: 1, pointerType: "mouse" }));
 }
-element.dispatchEvent(new MouseEvent("mouseover", common));
-element.dispatchEvent(new MouseEvent("mouseenter", { ...common, bubbles: false }));
-element.dispatchEvent(new MouseEvent("mousedown", { ...common, buttons: 1 }));
+element.dispatchEvent(new view.MouseEvent("mouseover", common));
+element.dispatchEvent(new view.MouseEvent("mouseenter", { ...common, bubbles: false }));
+element.dispatchEvent(new view.MouseEvent("mousedown", { ...common, buttons: 1 }));
 if (typeof element.focus === "function") element.focus({ preventScroll: true });
-if (typeof PointerEvent === "function") {
-  element.dispatchEvent(new PointerEvent("pointerup", { ...common, buttons: 0, pointerId: 1, pointerType: "mouse" }));
+if (typeof view.PointerEvent === "function") {
+  element.dispatchEvent(new view.PointerEvent("pointerup", { ...common, buttons: 0, pointerId: 1, pointerType: "mouse" }));
 }
-element.dispatchEvent(new MouseEvent("mouseup", { ...common, buttons: 0 }));
+element.dispatchEvent(new view.MouseEvent("mouseup", { ...common, buttons: 0 }));
 if (typeof element.click === "function") {
   element.click();
 } else {
-  element.dispatchEvent(new MouseEvent("click", { ...common, detail: 1 }));
+  element.dispatchEvent(new view.MouseEvent("click", { ...common, detail: 1 }));
 }
 return zcEncode({ ok: true, value: { method: "dom-activation",
   rect: [rect.left, rect.top, rect.width, rect.height], dpr: window.devicePixelRatio,
@@ -4537,7 +4612,7 @@ const zcMarkName = (el) => {
   const secret = zcSecretField(el);
   const aria = el.getAttribute && el.getAttribute("aria-label");
   if (aria && aria.trim()) return aria.trim();
-  const text = secret ? "" : String(el.innerText || el.textContent || "").trim();
+  const text = secret ? "" : String(zcSaid(el) || "").trim();
   if (text) return text;
   // A box's value is the form's code for it, not what a person reads beside it.
   if (zcMarkBox(el)) {
@@ -4574,7 +4649,7 @@ const zcMarkSelector = (el) => {
   return parts.join(" > ");
 };
 const zcMarkFace = (el) => {
-  const r = el.getBoundingClientRect();
+  const r = zcBox(el);
   return { tag: zcMarkTag(el), role: zcMarkRole(el), label: zcMarkName(el),
     selector: zcMarkSelector(el), x: r.left, y: r.top, width: r.width, height: r.height };
 };
@@ -4803,7 +4878,7 @@ return zcEncode({ ok: true, value: answer }, request.answerCap);
 /// document it stands in and the digest of what it holds (t-6721). A
 /// selector that resolves to nothing answers `found: false`.
 pub(crate) const BROWSER_REMEASURE_BODY: &str = r#"
-const el = document.querySelector(request.selector);
+const el = zcSelect(request.selector).element;
 if (!el) return zcEncode({ ok: true, value: { found: false } });
 const face = zcMarkFace(el);
 face.found = true;
@@ -5690,7 +5765,7 @@ return zcEncode({ ok: true, value: zcSettleFacts(zcSettleWatch(request.watch), r
 pub(crate) const BROWSER_OBSERVE_HELPERS: &str = r##"
 // The document a script runs in, by the moment it began: another document is
 // another epoch, a document that only changed is the same one.
-const zcEpoch = () => String(performance.timeOrigin || performance.timing.navigationStart);
+const zcEpoch = (view = window) => String(view.performance.timeOrigin || view.performance.timing.navigationStart);
 // A text's digest: its length and its FNV-1a hash — what a pin and a form's
 // fingerprint compare instead of the text itself.
 const zcDigest = (held) => {
@@ -5703,17 +5778,19 @@ const zcDigest = (held) => {
 };
 // What a field holds, as a pin compares it: a digest of its value — a box's
 // checked state, a select's choice — never a secret's fingerprint, and none at
-// all for a control that holds no value.
-const zcValueDigest = (el) => {
+// all for a control that holds no value. Read by the element's tag, not its
+// realm's class, so a field inside a frame holds what one on the page does.
+const zcHeldDigest = (el) => {
   if (!el || el.nodeType !== 1) return null;
   if (zcSecretField(el)) return "secret";
+  const tag = String(el.tagName).toLowerCase();
   let held;
-  if (el instanceof HTMLInputElement) {
+  if (tag === "input") {
     const type = String(el.type).toLowerCase();
     held = type === "checkbox" || type === "radio" ? (el.checked ? "1:" : "0:") + el.value : String(el.value);
-  } else if (el instanceof HTMLSelectElement) {
+  } else if (tag === "select") {
     held = el.selectedIndex + ":" + String(el.value);
-  } else if (el instanceof HTMLTextAreaElement) {
+  } else if (tag === "textarea") {
     held = String(el.value);
   } else if (el.isContentEditable) {
     held = String(el.textContent || "");
@@ -5721,6 +5798,13 @@ const zcValueDigest = (el) => {
     return null;
   }
   return zcDigest(held);
+};
+// The same, and for a control inside a frame the page the frame shows: the
+// next page's control is another one, though the page around it is the same.
+const zcValueDigest = (el) => {
+  const held = zcHeldDigest(el);
+  const view = el && el.ownerDocument && el.ownerDocument.defaultView;
+  return !view || view === window ? held : zcEpoch(view) + " " + held;
 };
 // The watch a settle reads: when this document last changed, on its own
 // clock, kept on the document itself — another document starts with none, a
@@ -5859,12 +5943,13 @@ pub(crate) async fn automate_type(
                 "selector": selector,
                 "text": text,
                 "road": road.word(),
-                "frameSeparator": zerocode_core::browser_form::BROWSER_FORM_FRAME_SEPARATOR,
             });
             // The form helpers stand under the body: whether a field is secret is what the read says of it (a part of one secret value, a one-time code), not its own facts alone. A field inside a
-            // frame is typed into the form its agent read: when the pane's agent has read one, the page proves it is still that form before anything is written.
+            // frame is typed into the form its agent read: when the pane's agent has read one, the page proves it is still that form before anything is written. A walk
+            // types into a field it has just pressed by its number, whatever form was read here before it.
             request["expect"] = match (
-                selector.contains(zerocode_core::browser_form::BROWSER_FORM_FRAME_SEPARATOR),
+                selector.contains(zerocode_core::browser_form::BROWSER_FORM_FRAME_SEPARATOR)
+                    && crate::computer_use::confirm::held_on_this_walk().is_none(),
                 form::known_form(label),
             ) {
                 (true, Some(known)) => serde_json::Value::String(known),
@@ -5910,48 +5995,14 @@ pub(crate) fn type_checked(selector: &str, text: &str) -> Result<(), String> {
 /// value. The keys road is WebKit's editing command, else the synthetic
 /// events controlled forms listen to.
 pub(crate) const TYPE_BODY: &str = r#"
-// A handle with the frame separator names a field inside a frame of the page's own origin: the part before the separator is the frame, the part after it the field inside. A frame of
-// another origin or a sandboxed one is refused by name, and the field is typed with the frame's own constructors. Held to `expect` — the fingerprint of the form its agent read — when given.
-const separator = request.frameSeparator;
-const framed = Boolean(separator) && String(request.selector).includes(separator);
-let doc = document;
-let win = window;
-let element;
-if (framed) {
-  const visibleIn = (view, one) => {
-    if (!one.isConnected || one.hidden) return false;
-    const style = view.getComputedStyle(one);
-    if (style.display === "none" || style.visibility === "hidden" || Number(style.opacity) === 0) return false;
-    const rect = one.getBoundingClientRect();
-    return rect.width > 0 && rect.height > 0;
-  };
-  const parts = String(request.selector).split(separator);
-  for (const part of parts.slice(0, -1)) {
-    let frames;
-    try { frames = [...doc.querySelectorAll(part)]; } catch (_) { return zcFail("invalid_selector"); }
-    const frame = frames.find((one) => /^(iframe|frame)$/i.test(one.tagName));
-    if (!frame) return zcFail("selector_not_found");
-    if (!visibleIn(win, frame)) return zcFail("element_not_visible");
-    const sandbox = frame.getAttribute("sandbox");
-    if (sandbox !== null && !sandbox.split(/\s+/).includes("allow-same-origin")) return zcFail("frame_sealed");
-    let inner = null;
-    try { inner = frame.contentDocument; } catch (_) {}
-    if (!inner || !inner.defaultView) return zcFail("frame_sealed");
-    doc = inner;
-    win = inner.defaultView;
-  }
-  let matches;
-  try { matches = [...doc.querySelectorAll(parts[parts.length - 1])]; } catch (_) { return zcFail("invalid_selector"); }
-  if (!matches.length) return zcFail("selector_not_found");
-  element = matches.find((one) => visibleIn(win, one)) || matches[0];
-  if (!visibleIn(win, element)) return zcFail("element_not_visible");
-  if (request.expect && zcFormFields(request).print !== request.expect) return zcFail("form_stale");
-} else {
-  const selected = zcSelect(request.selector);
-  if (selected.code) return zcFail(selected.code);
-  element = selected.element;
-  if (!zcVisible(element)) return zcFail("element_not_visible");
-}
+// A field inside a frame of the page's own origin is named by its path (`zcSelect`) and typed with the frame's own constructors. Held to `expect` — the fingerprint of the form its agent read — when given.
+const selected = zcSelect(request.selector);
+if (selected.code) return zcFail(selected.code);
+const element = selected.element;
+if (!zcVisible(element)) return zcFail("element_not_visible");
+const doc = element.ownerDocument;
+const win = doc.defaultView;
+if (doc !== document && request.expect && zcFormFields(request).print !== request.expect) return zcFail("form_stale");
 if (element.matches && element.matches(":disabled")) return zcFail("element_disabled");
 if (element.readOnly) return zcFail("element_read_only");
 const input = element instanceof win.HTMLInputElement;
@@ -6006,7 +6057,7 @@ let edited = false;
 let method = "editing-command";
 try {
   // The editing command of the document the field stands in: the page's own, or the frame's for a field inside a frame.
-  edited = framed ? doc.execCommand("insertText", false, request.text) : document.execCommand("insertText", false, request.text);
+  edited = doc.execCommand("insertText", false, request.text);
 } catch (_) {}
 const current = input || area ? element.value : element.textContent;
 if (!edited || current !== request.text) {

@@ -11117,15 +11117,15 @@ mod tests {
     /// one picker (`zcSelect`) for click, type, read and wait alike. A page
     /// that keeps a hidden twin of its form puts the twin first in the
     /// document; a door that took it clicked nothing and waited for a control
-    /// that was on screen the whole time (a company admin, 2026-09-15). Only the
-    /// click-by-mark re-measure reads the document's first match: a mark's
-    /// selector was minted to name exactly one element.
+    /// that was on screen the whole time (a company admin, 2026-09-15). The
+    /// click-by-mark re-measure reads it too: the control a pin proves is the
+    /// one the press then presses.
     #[test]
     fn the_browser_door_picks_the_first_element_a_person_could_see() {
         let browser = include_str!("../../src/cmd/browser.rs");
-        let picker = block_after(browser, "const zcSelect = (selector) => {");
+        let picker = block_after(browser, "const zcSelect = (selector, root = document) => {");
         assert!(
-            picker.contains("document.querySelectorAll(selector)")
+            picker.contains("root.querySelectorAll(selector)")
                 && picker.contains("if (zcVisible(element)) return { element };")
                 && picker.contains("return { element: matches[0], hidden: true };")
                 && picker.contains("return { code: \"selector_not_found\" };")
@@ -11140,19 +11140,19 @@ mod tests {
                 && !waiting.contains("document.querySelector(request.selector)"),
             "`wait` reads the document's first match instead of the door's picker:\n{waiting}"
         );
-        for body in ["const CLICK_BODY: &str", "const TYPE_BODY: &str"] {
+        for body in [
+            "const CLICK_BODY: &str",
+            "const TYPE_BODY: &str",
+            "const BROWSER_REMEASURE_BODY: &str",
+        ] {
             assert!(
                 block_after(browser, body).contains("zcSelect(request.selector)"),
                 "{body} stopped reading the door's picker"
             );
         }
-        let raw = browser
-            .matches("document.querySelector(request.selector)")
-            .count();
-        let remeasure = block_after(browser, "const BROWSER_REMEASURE_BODY: &str");
         assert!(
-            raw == 1 && remeasure.contains("document.querySelector(request.selector)"),
-            "a verb besides the mark re-measure reads the document's first match ({raw} sites)"
+            !browser.contains("document.querySelector(request.selector)"),
+            "a verb reads the document's first match"
         );
     }
 

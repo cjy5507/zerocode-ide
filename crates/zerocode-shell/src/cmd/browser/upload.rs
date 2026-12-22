@@ -131,9 +131,9 @@ if (!zcVisible(target) && input && !request.drop) {
 }
 if (!target || !zcVisible(target)) return zcFail("element_not_visible");
 target.scrollIntoView({ block: 'center', inline: 'center', behavior: 'auto' });
-const rect = target.getBoundingClientRect();
-const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
-if (!hit || (hit !== target && !target.contains(hit))) return zcFail("element_obscured");
+const rect = zcBox(target);
+const hit = zcHit(rect.left + rect.width / 2, rect.top + rect.height / 2);
+if (!hit || !zcStandsIn(hit, target)) return zcFail("element_obscured");
 const view = element.ownerDocument.defaultView;
 const transfer = new view.DataTransfer();
 for (const file of request.files) {
