@@ -66,6 +66,11 @@ impl BundledSkill {
 /// earlier release of ours and is replaced; any other text is kept.
 const RELEASES: &str = include_str!("skill_releases.tsv");
 
+/// Skills an earlier build carried and this one does not. Their lines stay in
+/// the release book, which is how [`retire_bundled_skills`] tells a copy an
+/// earlier release wrote from a person's own skill of the same name.
+const RETIRED_SKILLS: &[&str] = &["design"];
+
 #[must_use]
 pub fn bundled_skill(name: &str) -> Option<&'static BundledSkill> {
     BUNDLED_SKILLS
@@ -484,6 +489,75 @@ pub fn seed_bundled_skills(
         }
     }
     outcomes
+}
+
+/// Take out the copies of the skills this build no longer carries
+/// (`RETIRED_SKILLS`), and answer the places taken out. Only a copy an
+/// earlier release wrote and nobody touched since goes
+/// (`untouched_earlier_release`), and with it the links of ours that show
+/// it. A copy a person changed, a skill of theirs under the same name, and a
+/// link to anywhere but the common store stay — and so does every link to a
+/// store's copy that stays.
+///
+/// Every home [`agent_homes`] names is looked at, the store standing or not:
+/// an agent that reads the common store may still hold a copy from before the
+/// store was made.
+pub fn retire_bundled_skills(
+    home: &Path,
+    launched: &[(String, PathBuf)],
+    detected: &[(String, String)],
+) -> Vec<PathBuf> {
+    let sources = discovery_sources(home, &[]);
+    let store = sources
+        .iter()
+        .find(|source| source.id == "home-agents")
+        .map(|source| source.path.clone());
+    let roots: BTreeSet<PathBuf> = detected
+        .iter()
+        .flat_map(|(agent, _)| agent_homes(agent, &sources, launched))
+        .map(|home| home.join("skills"))
+        .collect();
+    let mut gone = Vec::new();
+    for &name in RETIRED_SKILLS {
+        // Nothing is carried for the name, so only a text the release book
+        // holds reads as ours.
+        let retired = BundledSkill {
+            name,
+            content: "",
+            files: &[],
+        };
+        let mut take_out = |dir: &Path| {
+            if !live_link(dir)
+                && untouched_earlier_release(&retired, dir)
+                && std::fs::remove_dir_all(dir).is_ok()
+            {
+                gone.push(dir.to_path_buf());
+            }
+        };
+        if let Some(in_store) = store.as_ref().map(|store| store.join(name)) {
+            // The store's copy before the links that show it: a run stopped
+            // between the two leaves dead links, which the next one knows by
+            // where they point.
+            let links: Vec<PathBuf> = roots
+                .iter()
+                .map(|root| root.join(name))
+                .filter(|dir| {
+                    std::fs::read_link(dir)
+                        .is_ok_and(|target| target == in_store || same_folder(dir, &in_store))
+                })
+                .collect();
+            take_out(&in_store);
+            if std::fs::symlink_metadata(&in_store).is_err() {
+                for link in links {
+                    let _ = std::fs::remove_file(link);
+                }
+            }
+        }
+        for root in &roots {
+            take_out(&root.join(name));
+        }
+    }
+    gone
 }
 
 /// Whether the copy in `dir` is one an earlier release wrote and nobody
@@ -2129,6 +2203,160 @@ mod tests {
             bundled_skill("second-brain").unwrap().content
         );
         assert_eq!(std::fs::read_link(&link).unwrap(), in_store);
+    }
+
+    /// The last text `design` shipped with, before it left the bundle.
+    const DESIGN_6365A0010: &str = include_str!("../tests/fixtures/design-skill-6365a0010.md");
+
+    fn put_skill(dir: &Path, text: &str) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join(SKILL_FILE), text).unwrap();
+    }
+
+    /// A skill that left the bundle is known by the release book alone: with
+    /// its lines gone, no copy of it would ever be taken out. And a name is
+    /// carried or retired, never both.
+    #[test]
+    fn a_retired_skill_keeps_its_lines_in_the_release_book() {
+        for name in RETIRED_SKILLS {
+            assert!(bundled_skill(name).is_none(), "{name} is still carried");
+            assert!(
+                RELEASES
+                    .lines()
+                    .any(|line| line.split_once('\t').is_some_and(|(book, _)| book == *name)),
+                "{name} has no line in skill_releases.tsv"
+            );
+        }
+        assert!(released(
+            "design",
+            &git_blob_id(DESIGN_6365A0010.as_bytes())
+        ));
+    }
+
+    /// The copies of a skill that left the bundle go from every home an agent
+    /// reads and from the common store, and nothing beside them does.
+    #[test]
+    fn a_retired_skills_untouched_copies_go_and_the_rest_stay() {
+        let home = tempfile::tempdir().unwrap();
+        let agents = detected(&[
+            ("claude", "Claude"),
+            ("codex", "Codex"),
+            ("zo", "ZO"),
+            ("antigravity", "Antigravity"),
+        ]);
+        seed_bundled_skills(home.path(), &[], &agents, &mut BTreeSet::new());
+        let window = home.path().join("window-codex");
+        let launched = vec![("codex".to_string(), window.clone())];
+        let ours = [
+            home.path().join(".claude/skills/design"),
+            home.path().join(".codex/skills/design"),
+            home.path().join(".zo/skills/design"),
+            home.path().join(".gemini/config/skills/design"),
+            home.path().join(".agents/skills/design"),
+            window.join("skills/design"),
+        ];
+        for dir in &ours {
+            put_skill(dir, DESIGN_6365A0010);
+        }
+        let mut gone = retire_bundled_skills(home.path(), &launched, &agents);
+        gone.sort();
+        let mut wanted = ours.to_vec();
+        wanted.sort();
+        assert_eq!(gone, wanted);
+        for dir in &ours {
+            assert!(!dir.exists(), "{} still stands", dir.display());
+        }
+        assert!(claude_skill_dir(home.path()).join(SKILL_FILE).is_file());
+        // Nothing is left for a later look.
+        assert!(retire_bundled_skills(home.path(), &launched, &agents).is_empty());
+    }
+
+    /// What a person made of the name stays: an edited copy, a file of theirs
+    /// beside our text, a skill of their own, and an empty `SKILL.md` they
+    /// have only begun.
+    #[test]
+    fn a_retired_name_a_person_uses_is_left_alone() {
+        let edited = format!("{DESIGN_6365A0010}\n- 우리 팀 색은 초록이다.\n");
+        for text in [
+            edited.as_str(),
+            "---\nname: design\ndescription: my own\n---\n",
+            "",
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let dir = home.path().join(".claude/skills/design");
+            put_skill(&dir, text);
+            let agents = detected(&[("claude", "Claude")]);
+            assert!(retire_bundled_skills(home.path(), &[], &agents).is_empty());
+            assert_eq!(std::fs::read_to_string(dir.join(SKILL_FILE)).unwrap(), text);
+        }
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join(".claude/skills/design");
+        put_skill(&dir, DESIGN_6365A0010);
+        std::fs::write(dir.join("my-notes.md"), "- 우리 팀 색은 초록이다.\n").unwrap();
+        let agents = detected(&[("claude", "Claude")]);
+        assert!(retire_bundled_skills(home.path(), &[], &agents).is_empty());
+        assert!(dir.join("my-notes.md").is_file() && dir.join(SKILL_FILE).is_file());
+    }
+
+    /// A link of ours goes with the store's copy it shows, a link a stopped
+    /// run left dead goes too, and the window's Claude home — itself a link
+    /// to the store — is no second copy.
+    #[cfg(unix)]
+    #[test]
+    fn a_retired_skills_links_go_with_the_stores_copy() {
+        use std::os::unix::fs::symlink;
+        let home = tempfile::tempdir().unwrap();
+        let store = home.path().join(".agents/skills");
+        put_skill(&store.join("design"), DESIGN_6365A0010);
+        let link = home.path().join(".claude/skills/design");
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        symlink(store.join("design"), &link).unwrap();
+        let window = home.path().join("window-claude");
+        std::fs::create_dir_all(&window).unwrap();
+        symlink(&store, window.join("skills")).unwrap();
+        let launched = vec![("claude".to_string(), window.clone())];
+        let agents = detected(&[("claude", "Claude")]);
+
+        retire_bundled_skills(home.path(), &launched, &agents);
+        assert!(std::fs::symlink_metadata(&link).is_err(), "the link stayed");
+        assert!(!store.join("design").exists());
+        assert!(
+            window.join("skills").is_dir(),
+            "the window's home lost its link"
+        );
+
+        symlink(store.join("design"), &link).unwrap();
+        retire_bundled_skills(home.path(), &launched, &agents);
+        assert!(
+            std::fs::symlink_metadata(&link).is_err(),
+            "a dead link stayed"
+        );
+    }
+
+    /// A store's copy a person changed stays, and so does the link that shows
+    /// it; a link to a folder outside the store is somebody's, whatever text
+    /// that folder holds.
+    #[cfg(unix)]
+    #[test]
+    fn a_retired_skills_link_to_a_copy_that_stays_is_left_alone() {
+        use std::os::unix::fs::symlink;
+        let home = tempfile::tempdir().unwrap();
+        let store = home.path().join(".agents/skills");
+        put_skill(&store.join("design"), "---\nname: design\n---\nmine\n");
+        let theirs = home.path().join("dotfiles/design");
+        put_skill(&theirs, DESIGN_6365A0010);
+        let to_store = home.path().join(".claude/skills/design");
+        let elsewhere = home.path().join(".codex/skills/design");
+        for (target, link) in [(&store.join("design"), &to_store), (&theirs, &elsewhere)] {
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            symlink(target, link).unwrap();
+        }
+        let agents = detected(&[("claude", "Claude"), ("codex", "Codex")]);
+        assert!(retire_bundled_skills(home.path(), &[], &agents).is_empty());
+        for dir in [&to_store, &elsewhere] {
+            assert!(dir.join(SKILL_FILE).is_file(), "{}", dir.display());
+        }
+        assert!(theirs.join(SKILL_FILE).is_file());
     }
 
     /// An agent the window finds later — installed after the first run — is

@@ -2035,7 +2035,7 @@ mod tests {
         }
         // Lengths: the stylesheet block takes its sizes from the tokens. The
         // one pixel value it writes is the focus ring's, which every surface
-        // spells the same way (design skill, "Keyboard focus"), and the widths
+        // spells the same way (`ui/DESIGN.md`, "Keyboard focus"), and the widths
         // at which the page folds, which measure the page and are not design.
         for line in own.lines() {
             let trimmed = line.trim();
@@ -35298,47 +35298,29 @@ mod tests {
         );
     }
 
-    /// The design skill speaks this product's own contract, and cannot drift
+    /// The design guide speaks this product's own contract, and cannot drift
     /// from it.
     ///
-    /// The skill exists so an agent editing this window's UI writes in the
-    /// window's voice (the Stop-Making-TUIs takeaway: platform design skills
-    /// are what keep agent-built UI coherent). Its danger is the same as any
+    /// The guide exists so an agent editing this window's UI writes in the
+    /// window's voice (the Stop-Making-TUIs takeaway: platform design guides
+    /// are what keep agent-built UI coherent). It was a bundled skill until
+    /// 2026-12-22; it is about this repository's own files, so it sits beside
+    /// them and `AGENTS.md` sends an agent to it. Its danger is the same as any
     /// second spelling of a contract — drifting from the first — so nothing
-    /// in it is trusted by assertion alone: every `--token` the skill NAMES
+    /// in it is trusted by assertion alone: every `--token` the guide NAMES
     /// is extracted from its own text and looked up in `ui/tokens.css` /
-    /// `ui/shell.css`, every gate it CITES must be a test that still exists
-    /// in this file, and the invariant spellings it shares with
-    /// `docs/design/direction.md` are required in both, so renaming either
-    /// side turns the light red instead of quietly forking the contract.
+    /// `ui/shell.css`, and every gate it CITES must be a test that still
+    /// exists in this file.
     #[test]
-    fn the_design_skill_speaks_the_contract_and_cannot_drift() {
-        let skill = include_str!("../../../../skills/design/SKILL.md");
-        let (frontmatter, body) = skill
-            .trim_start_matches("---")
-            .split_once("\n---")
-            .expect("the skill's frontmatter");
-
+    fn the_design_guide_speaks_the_contract_and_cannot_drift() {
+        let body = include_str!("../../../../ui/DESIGN.md");
         assert!(
-            frontmatter.contains("name: design"),
-            "the skill lost its name, which is how the installer names its \
-             directory"
-        );
-        // What routes a request here, and what is sent away: the skill is for
-        // THIS window's chrome, not for terminal programs or hosted pages.
-        for pulls in ["ui/shell.css", "\"UI\"", "\"CSS\"", "토큰"] {
-            assert!(
-                frontmatter.contains(pulls),
-                "the description no longer routes `{pulls}` to this skill"
-            );
-        }
-        assert!(
-            frontmatter.contains("Do NOT load it"),
-            "the description stopped sending non-chrome work away"
+            include_str!("../../../../AGENTS.md").contains("`ui/DESIGN.md`"),
+            "AGENTS.md no longer sends an agent to the design guide"
         );
 
-        // Every token the skill names must exist where it says values live.
-        // The list is EXTRACTED from the skill, not kept here a second time.
+        // Every token the guide names must exist where it says values live.
+        // The list is EXTRACTED from the guide, not kept here a second time.
         let tokens = include_str!("../../../../ui/tokens.css");
         let styles = include_str!("../../../../ui/shell.css");
         let mut named = 0;
@@ -35354,18 +35336,18 @@ mod tests {
             let defined = format!("{name}:");
             assert!(
                 tokens.contains(&defined) || styles.contains(&defined),
-                "the skill names `{name}` but neither ui/tokens.css nor \
+                "the guide names `{name}` but neither ui/tokens.css nor \
                  ui/shell.css defines it — a phantom token teaches agents to \
                  invent values"
             );
         }
         assert!(
             named >= 8,
-            "the skill stopped naming the token roles ({named} found) — an \
+            "the guide stopped naming the token roles ({named} found) — an \
              agent left without names will reach for hexes"
         );
 
-        // Every gate the skill cites must still be a test in this file, and
+        // Every gate the guide cites must still be a test in this file, and
         // every repo path it points at must exist in the tree.
         let this_file = include_str!("main.rs");
         for cited in [
@@ -35377,24 +35359,24 @@ mod tests {
         ] {
             assert!(
                 body.contains(cited),
-                "the skill stopped citing `{cited}` — the habit it enforced \
+                "the guide stopped citing `{cited}` — the habit it enforced \
                  is now advice without a light"
             );
             assert!(
                 this_file.contains(&format!("fn {cited}")),
-                "the skill cites `{cited}` but no such gate exists any more — \
-                 rename it in the skill too"
+                "the guide cites `{cited}` but no such gate exists any more — \
+                 rename it in the guide too"
             );
         }
         assert!(
             window_source().contains("function labelButton"),
-            "the skill's named helper `labelButton` left ui/shell.js"
+            "the guide's named helper `labelButton` left ui/shell.js"
         );
 
-        // The spellings an agent reads off the skill and writes into CSS.
+        // The spellings an agent reads off the guide and writes into CSS.
         // They were held against the direction document too, until the design
-        // notes left the tree (2026-09-21); the skill is the copy that ships,
-        // so the skill is the copy that is gated.
+        // notes left the tree (2026-09-21); this guide is the copy that is
+        // gated.
         for shared in [
             "4 / 8 / 12 / 16 / 24 / 32",
             "11 / 12 / 13 / 14 / 16 / 24",
@@ -35404,7 +35386,7 @@ mod tests {
         ] {
             assert!(
                 body.contains(shared),
-                "`{shared}` left skills/design/SKILL.md — an agent without \
+                "`{shared}` left ui/DESIGN.md — an agent without \
                  the scale reaches for a number of its own"
             );
         }

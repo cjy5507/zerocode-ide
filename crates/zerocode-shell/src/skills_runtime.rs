@@ -387,13 +387,16 @@ pub(crate) fn install_bundled_skill(
 /// places looked at before are kept in [`SEEDED_FILE`] under the app's data,
 /// so a skill the person took out stays out. A copy an earlier release
 /// wrote, which nobody touched since, is brought up to this build too
-/// (t-164361). Whether any copy was written.
+/// (t-164361), and one of a skill this build no longer carries is taken out
+/// ([`zerocode_core::skill_install::retire_bundled_skills`]). Whether any
+/// copy was written or taken out.
 pub(crate) fn seed_bundled(
     home: &Path,
     data: &Path,
     launched: &[(String, PathBuf)],
     agents: &[(String, String)],
 ) -> bool {
+    let retired = zerocode_core::skill_install::retire_bundled_skills(home, launched, agents);
     let file = data.join(SEEDED_FILE);
     let mut seeded: BTreeSet<PathBuf> = std::fs::read(&file)
         .ok()
@@ -407,13 +410,14 @@ pub(crate) fn seed_bundled(
     {
         eprintln!("skills seed: {error}");
     }
-    let wrote = outcomes
-        .iter()
-        .any(|outcome| outcome.state == zerocode_core::skill_install::InstallState::Written);
-    if wrote {
+    let changed = !retired.is_empty()
+        || outcomes
+            .iter()
+            .any(|outcome| outcome.state == zerocode_core::skill_install::InstallState::Written);
+    if changed {
         runtime().roots.clear();
     }
-    wrote
+    changed
 }
 
 fn read_bounded(path: &Path, limit: usize) -> Result<String, String> {
@@ -767,6 +771,28 @@ pub(crate) fn reveal_skill(context: Context, path: String) -> Result<(), String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The keeper's first step takes out a copy of a skill that left the
+    /// bundle, says so, and finds nothing to do the next time.
+    #[test]
+    fn a_seed_takes_out_a_skill_this_build_no_longer_carries() {
+        let dir = tempfile::tempdir().unwrap();
+        let (home, data) = (dir.path().join("home"), dir.path().join("data"));
+        std::fs::create_dir_all(&data).unwrap();
+        let agents = vec![("claude".to_string(), "Claude".to_string())];
+        seed_bundled(&home, &data, &[], &agents);
+        let design = home.join(".claude/skills/design");
+        std::fs::create_dir_all(&design).unwrap();
+        std::fs::write(
+            design.join(skill::SKILL_FILE),
+            include_str!("../../zerocode-core/tests/fixtures/design-skill-6365a0010.md"),
+        )
+        .unwrap();
+        assert!(seed_bundled(&home, &data, &[], &agents));
+        assert!(!design.exists());
+        assert!(!seed_bundled(&home, &data, &[], &agents));
+    }
+
     #[test]
     fn skills_list_reports_zo_usage() {
         let dir = tempfile::tempdir().unwrap();
