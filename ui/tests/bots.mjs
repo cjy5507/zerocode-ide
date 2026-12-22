@@ -8792,7 +8792,8 @@ async function checkBots210Fixes(page, baseUrl) {
   }, "&v3-phase1");
 
   /* A bot allowed to act on its own asks nobody first, so its answer carries what it did, as its CLI reported it:
-   * counted on the line under the reply, and named when the person opens that line. */
+   * counted on the line under the reply, and named when the person opens that line. A turn that ended with no answer
+   * says it on the line that says so: Retry would do it again. */
   await stageB2Case(page, baseUrl, "a reply says what its turn did, and names it when opened", async () => {
     const work = {
       files: { count: 2, shown: ["ui/bots/bots.js", "<b>notes</b>.md"] },
@@ -8806,13 +8807,20 @@ async function checkBots210Fixes(page, baseUrl) {
         { ...line(2, "bot-research", "bot", "고치고 시험했습니다.", 1), metrics: { duration_ms: 41_200, model: "gpt-6.2-sol", output_tokens: 794, work } },
         line(3, "person", "human", "고맙습니다"),
         { ...line(4, "bot-research", "bot", "언제든지요.", 3), metrics: { duration_ms: 1500, model: "gpt-6.2-sol" } },
+        line(5, "person", "human", "이제 올려 주세요"),
+        { ...line(6, "bot-research", "turn_failed", "run", 5), metrics: { duration_ms: 0, work: { commands: { count: 2, shown: ["just build", "just upload"] } } } },
       ]);
       const told = row(2).locator(".bots-msg-meta details");
       const said = await told.locator("summary").innerText();
       expect(said === "41.2s · gpt-6.2-sol · 변경된 파일 2개 · 명령 22개 실행 · 읽기·검색 1번 · 실패·거절 1개",
         `the line under a reply counts what its turn did: ${JSON.stringify(said)}`);
       expect((await row(4).locator(".bots-msg-meta").innerText()).trim() === "1.5s · gpt-6.2-sol", "a reply that only answered says nothing more");
+      const cut = row(6).locator("details");
+      expect((await cut.locator("summary").innerText()) === "명령 2개 실행" && !(await cut.innerText()).includes("just upload"),
+        `a turn with no answer says what it had done: ${JSON.stringify(await cut.innerText())}`);
+      await cut.locator("summary").press("Enter");
       await shoot("bots-did");
+      expect((await cut.innerText()).includes("just upload"), `and names it when opened: ${JSON.stringify(await cut.innerText())}`);
       await told.locator("summary").press("Enter");
       await frames();
       const named = await told.locator("dl").evaluate((list) => [...list.children].map((one) => `${one.tagName} ${one.textContent}`));
@@ -8821,6 +8829,8 @@ async function checkBots210Fixes(page, baseUrl) {
         ...wants("변경된 파일 2개", work.files), ...wants("명령 22개 실행", work.commands, ["DD 외 2개"]),
         ...wants("읽기·검색 1번", work.looked), ...wants("실패·거절 1개", work.failed),
       ]), `opened, it names each call as words, never as markup: ${JSON.stringify(named)}`);
+      await row(2).evaluate((node) => node.scrollIntoView({ block: "start" }));
+      await frames();
       await shoot("bots-did-opened");
       const was = page.viewportSize();
       for (const size of [was, { width: 320, height: 640 }]) {

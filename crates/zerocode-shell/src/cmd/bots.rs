@@ -3066,6 +3066,9 @@ pub(crate) struct TurnError {
     /// Whether this turn already streamed text or started a tool/approval ask
     /// before failing (bars automatic account-failover retries).
     emitted_output: bool,
+    /// What the turn had already done: the one account of it, with no answer
+    /// to give another.
+    work: Option<Box<BotTurnWork>>,
 }
 
 /// What the person's own press hears of a turn they stopped, in place of the
@@ -3084,10 +3087,7 @@ impl TurnError {
     pub(crate) fn account(detail: String) -> Self {
         Self {
             failure: TurnFailure::Account,
-            detail,
-            kept: None,
-            cancelled: false,
-            emitted_output: false,
+            ..Self::from(detail)
         }
     }
 
@@ -3097,11 +3097,8 @@ impl TurnError {
             return Self::cancelled();
         }
         Self {
-            failure: TurnFailure::Run,
-            detail: error.words(),
             kept: error.token(),
-            cancelled: false,
-            emitted_output: false,
+            ..Self::from(error.words())
         }
     }
 
@@ -3109,11 +3106,8 @@ impl TurnError {
     /// recorded for it, and nobody is asked to carry on after it.
     pub(crate) fn cancelled() -> Self {
         Self {
-            failure: TurnFailure::Run,
-            detail: TURN_CANCELLED.to_string(),
-            kept: None,
             cancelled: true,
-            emitted_output: false,
+            ..Self::from(TURN_CANCELLED.to_string())
         }
     }
 
@@ -3124,6 +3118,19 @@ impl TurnError {
 
     pub(crate) fn emitted_output(&self) -> bool {
         self.emitted_output
+    }
+
+    pub(crate) fn with_work(mut self, work: Option<BotTurnWork>) -> Self {
+        self.work = work.map(Box::new);
+        self
+    }
+
+    /// What the line of a turn that did not run keeps beside its reason.
+    fn metrics(&self) -> Option<BotTurnMetrics> {
+        self.work.as_deref().map(|work| BotTurnMetrics {
+            work: Some(work.clone()),
+            ..BotTurnMetrics::default()
+        })
     }
 
     pub(crate) fn is_cancelled(&self) -> bool {
@@ -3162,6 +3169,7 @@ impl From<String> for TurnError {
             kept: None,
             cancelled: false,
             emitted_output: false,
+            work: None,
         }
     }
 }
@@ -3195,7 +3203,8 @@ pub(crate) fn failed_turn_line(
 }
 
 /// Keeps in the room why `bot_id` gave no answer to the message `trigger_seq`,
-/// once: a retry that fails the same way is the line already standing.
+/// once: a retry that fails the same way is the line already standing — unless
+/// it did something first, which that line does not say.
 pub(crate) fn keep_failed_turn(
     config_root: &Path,
     local_data_root: &Path,
@@ -3205,7 +3214,7 @@ pub(crate) fn keep_failed_turn(
     error: &TurnError,
 ) -> Result<ChannelMessage, String> {
     let (kind, text) = failed_turn_line(local_data_root, bot_id, error.clone());
-    if trigger_seq.is_some() {
+    if trigger_seq.is_some() && error.work.is_none() {
         let page = read_channel_page(config_root, channel_id, None, HISTORY_MESSAGES)?;
         let standing = page
             .messages
@@ -3216,7 +3225,15 @@ pub(crate) fn keep_failed_turn(
             return Ok(line);
         }
     }
-    append_peer_reply(config_root, channel_id, bot_id, kind, text, trigger_seq)
+    append_peer_reply_with_metrics(
+        config_root,
+        channel_id,
+        bot_id,
+        kind,
+        text,
+        trigger_seq,
+        error.metrics(),
+    )
 }
 
 /// Tells the room a turn failed, with the line it keeps. Never called for a
@@ -4026,7 +4043,12 @@ fn run_warm_wire_turn(
         current_activity: Mutex::new((BotActivityKind::Thinking, None)),
         emitted_output: std::sync::atomic::AtomicBool::new(false),
     };
-    let (reply_text, work) = match drive_wire_turn(&port, cancel, WIRE_TURN_LIMIT) {
+    let ended = drive_wire_turn(&port, cancel, WIRE_TURN_LIMIT);
+    // However the turn ended, its log still says what it did.
+    let work = wire_runtime::log_of(&session, log_after)
+        .ok()
+        .and_then(|log| BotTurnWork::of(&log.turns));
+    let reply_text = match ended {
         Ok(WireEnd::Finished { status, turns }) => {
             let has_output = port
                 .emitted_output
@@ -4035,9 +4057,11 @@ fn run_warm_wire_turn(
                     turn.tool.is_some()
                         || (turn.role == "assistant" && !turn.text.trim().is_empty())
                 });
-            let answer = wire_turn_answer(&bot.id, status, &turns)
-                .map_err(|err| TurnError::from(err).with_emitted_output(has_output))?;
-            (answer, BotTurnWork::of(&turns))
+            wire_turn_answer(&bot.id, status, &turns).map_err(|err| {
+                TurnError::from(err)
+                    .with_emitted_output(has_output)
+                    .with_work(work.clone())
+            })?
         }
         // No words of the bot's: the transcript keeps a handoff (`reply_kind`).
         Ok(WireEnd::TakenOver) => {
@@ -4048,6 +4072,7 @@ fn run_warm_wire_turn(
                         .unwrap_or(u64::MAX),
                     model: bot.binding.model.clone(),
                     warm: is_warm,
+                    work,
                     ..BotTurnMetrics::default()
                 },
             });
@@ -4075,10 +4100,13 @@ fn run_warm_wire_turn(
                     maybe_spawn_warm_reaper(app, state);
                 }
             }
-            return Err(stop.into_turn_error(&bot.id).with_emitted_output(
-                port.emitted_output
-                    .load(std::sync::atomic::Ordering::Relaxed),
-            ));
+            let has_output = port
+                .emitted_output
+                .load(std::sync::atomic::Ordering::Relaxed);
+            return Err(stop
+                .into_turn_error(&bot.id)
+                .with_emitted_output(has_output)
+                .with_work(work));
         }
     };
 
@@ -6157,14 +6185,16 @@ pub(crate) fn run_parallel_discussion_wave_turn_with(
     };
     let fail = |err: TurnError, mood| {
         let error_kind = err.error_kind();
+        let metrics = err.metrics();
         let (kind, text) = failed_turn_line(host.local_data_root, speaker_id, err);
-        let message = append_peer_reply(
+        let message = append_peer_reply_with_metrics(
             host.config_root,
             ctx.channel_id,
             speaker_id,
             kind,
             text,
             Some(ctx.trigger_seq),
+            metrics,
         )
         .ok();
         let seq = message.as_ref().map(|m| m.seq);
@@ -7263,8 +7293,9 @@ fn run_relay_hops(
                 }
                 Err(error) => {
                     let err_kind = error.error_kind();
+                    let metrics = error.metrics();
                     let (k, t) = failed_turn_line(state.local_data_root(), &peer_bot.id, error);
-                    (k, t, None, Some(err_kind))
+                    (k, t, metrics, Some(err_kind))
                 }
             };
             // A share whose turn went on to ask the person for something that was not granted is kept

@@ -3497,6 +3497,7 @@ h3.bots-md-h {
 
 .bots-msg-did {
   margin: 0 0 var(--space-1);
+  text-align: start;
 }
 
 .bots-msg-did dd {

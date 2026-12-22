@@ -44590,13 +44590,13 @@ mod bot_turns {
 
     /// A person's message that got no answer keeps why under it, in the room and
     /// so past a restart. Trying again and failing the same way is the line
-    /// already standing; another reason, another message or a failure after an
-    /// answer is a line of its own.
+    /// already standing; another reason, another message, a failure after an
+    /// answer or one that did something first is a line of its own.
     #[test]
     fn a_message_whose_turn_failed_keeps_one_line_for_each_reason() {
         use crate::bots_runtime::format_channel_history;
         use crate::cmd::bots::{TurnError, WireStop, keep_failed_turn};
-        use zerocode_core::bots::BotTurnErrorKind;
+        use zerocode_core::bots::{BotTurnErrorKind, BotTurnWork, BotWorkList};
 
         let root = tempfile::tempdir().expect("temp root");
         let (config, local) = (root.path().join("config"), root.path().join("local"));
@@ -44635,6 +44635,16 @@ mod bot_turns {
         )
         .expect("an answer");
         keep(Some(8), &unanswered);
+        // Failing the same way after doing something is news: the line says what.
+        let work = BotTurnWork {
+            commands: BotWorkList {
+                count: 1,
+                shown: vec!["cargo test".to_string()],
+            },
+            ..BotTurnWork::default()
+        };
+        let did = keep(Some(8), &unanswered.clone().with_work(Some(work.clone())));
+        assert_eq!(did.metrics.and_then(|kept| kept.work), Some(work));
 
         let page = read_channel_page(&config, "ch-main", None, 24).expect("the room reads");
         let lines: Vec<_> = page
@@ -44649,6 +44659,7 @@ mod bot_turns {
                 ("unanswered", Some(7)),
                 ("unanswered", Some(8)),
                 ("done", Some(8)),
+                ("unanswered", Some(8)),
                 ("unanswered", Some(8)),
             ]
         );

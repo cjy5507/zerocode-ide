@@ -866,17 +866,23 @@
     ].filter(([list]) => list?.count > 0).map(([list, words]) => ({ words: words(list.count), list }));
   }
 
-  function workRecord(did) {
-    const record = document.createElement("dl");
-    record.className = "bots-msg-did";
-    const add = (tag, words) => { record.appendChild(document.createElement(tag)).textContent = words; };
-    for (const { words, list } of did) {
-      add("dt", words);
-      for (const what of list.shown) add("dd", what);
-      const rest = list.count - list.shown.length;
-      if (rest > 0) add("dd", t("worker.stepMore", "외 {{n}}개", { n: rest }));
+  /* One line that opens: `said` stands, and under it the calls by kind and whatever else `rest` holds. */
+  function workDetails(said, did, rest = "") {
+    const details = document.createElement("details");
+    details.appendChild(document.createElement("summary")).appendChild(said);
+    if (did.length) {
+      const record = details.appendChild(document.createElement("dl"));
+      record.className = "bots-msg-did";
+      const add = (tag, words) => { record.appendChild(document.createElement(tag)).textContent = words; };
+      for (const { words, list } of did) {
+        add("dt", words);
+        for (const what of list.shown) add("dd", what);
+        const more = list.count - list.shown.length;
+        if (more > 0) add("dd", t("worker.stepMore", "외 {{n}}개", { n: more }));
+      }
     }
-    return record;
+    details.append(rest);
+    return details;
   }
 
   function updateLiveSlotActivity(slot, msg) {
@@ -1149,6 +1155,13 @@
           ? t("bots.discussionSkip", "덧붙일 말이 없어 넘어갔어요")
           : turnFailedNote(msg.text, failureKind(msg));
       pill.append(name, words);
+      // With no answer to tell it, what the turn had already done is told here.
+      const did = workLists(msg.metrics?.work);
+      if (did.length) {
+        const meta = pill.appendChild(document.createElement("div"));
+        meta.className = "bots-msg-meta";
+        meta.appendChild(workDetails(document.createTextNode(did.map((one) => one.words).join(" · ")), did));
+      }
       if (msg.kind === "turn_failed") {
         const retrySeq = msg.trigger_seq ?? msg.reply_to_seq ?? null;
         const actions = document.createElement("div");
@@ -1433,17 +1446,7 @@
             ? t("bots.metricsTokensCachedTooltip", "입력 {{input}} · 출력 {{output}} · 캐시 {{cached}} 토큰", { input, output, cached: cached.toLocaleString() })
             : t("bots.metricsTokensTooltip", "입력 {{input}} · 출력 {{output}} 토큰", { input, output }));
         }
-        if (diagnostics.length || did.length) {
-          const details = document.createElement("details");
-          const summary = document.createElement("summary");
-          summary.appendChild(metrics);
-          details.appendChild(summary);
-          if (did.length) details.appendChild(workRecord(did));
-          details.append(diagnostics.join(" · "));
-          meta.appendChild(details);
-        } else {
-          meta.appendChild(metrics);
-        }
+        meta.appendChild(diagnostics.length || did.length ? workDetails(metrics, did, diagnostics.join(" · ")) : metrics);
       }
       if (canRegen) {
         const regen = document.createElement("button");
