@@ -379,7 +379,15 @@ class AssistantThread {
         if (kept.length == AssistantThreadStore.maxEntries || kept.isNotEmpty && bytes > AssistantThreadStore.maxThreadBytes) {
           break;
         }
-        kept.add({'role': entry['role'], 'text': cut.text, 'at': entry['at'], 'teamLead': ?entry['teamLead']});
+        kept.add({
+          'role': entry['role'],
+          'text': cut.text,
+          'at': entry['at'],
+          'teamLead': ?entry['teamLead'],
+          'via': ?entry['via'],
+          'mentions': ?entry['mentions'],
+          if (entry['byName'] == true) 'byName': true,
+        });
       }
     }
     return {
@@ -413,6 +421,10 @@ class AssistantThread {
             {
               'role': entry['role'], 'text': entry['text'], 'at': entry['at'] is int ? entry['at'] : 0,
               if (entry['role'] == 'user' && entry['teamLead'] is String) 'teamLead': entry['teamLead'],
+              if (entry['via'] is String) 'via': entry['via'],
+              if (entry['byName'] == true) 'byName': true,
+              if (entry['role'] == 'user' && entry['mentions'] is List)
+                'mentions': (entry['mentions'] as List).whereType<String>().take(DirectProvider.values.length).toList(),
             },
       ],
     );
