@@ -599,23 +599,32 @@ fn current_antigravity_report(state: &AppState) -> antigravity_accounts::Antigra
     )
 }
 
-/// What a moved Antigravity login owes the rest of the window, whichever road
-/// moved it: a pick, an accepted proposal, a sign-in or the current login saved.
-/// The CLI runs as whoever its one slot names when it starts, so no pane is
-/// moved — the live zo panes hear who it is now.
-fn antigravity_account_switched(app: &AppHandle, account: &AntigravityAccount) {
+/// What an Antigravity login that came or was renewed owes the window: whoever
+/// asks whether Antigravity can run looks again, and the bots' list of logins is
+/// drawn again. A switch owes the open panes more
+/// ([`antigravity_account_switched`]).
+fn antigravity_login_moved(app: &AppHandle) {
     readiness_runtime::invalidate(AgentKind::Antigravity.slug());
+    crate::cmd::bots::emit_bots_accounts_changed(app);
+}
+
+/// What an Antigravity account switch owes the rest of the window, whichever
+/// road made it: a pick, an accepted proposal or another account's login saved.
+/// The CLI runs as whoever its one slot names when it starts, so no pane is
+/// moved — the live zo panes hear who it is now, and drop the conversation they
+/// held as the account before.
+fn antigravity_account_switched(app: &AppHandle, account: &AntigravityAccount) {
+    antigravity_login_moved(app);
     crate::live_account_switch::on_account_switched(
         app,
         zerocode_core::live_account_switch::LiveProvider::Google,
         Some(&account.label()),
     );
-    crate::cmd::bots::emit_bots_accounts_changed(app);
 }
 
 /// `account` is in the slot because the person put it there: the switch leaves
 /// it be until its wall, and the gauge is read again as it.
-fn antigravity_picked(app: &AppHandle, local: &Path, account: &AntigravityAccount) {
+fn antigravity_picked(local: &Path, account: &AntigravityAccount) {
     let _ = write_pick(
         &antigravity_pick_file(local),
         Some(&PersonPick {
@@ -624,14 +633,22 @@ fn antigravity_picked(app: &AppHandle, local: &Path, account: &AntigravityAccoun
         }),
     );
     clear_antigravity_usage_cache(local);
-    antigravity_account_switched(app, account);
 }
 
 /// The login in the slot was saved, by a sign-in or by the person's press. Its
 /// row's last reading was of the login before it.
-fn antigravity_login_saved(app: &AppHandle, local: &Path, account: &AntigravityAccount) {
-    forget_account_reading(&antigravity_account_usage_file(local), &account.id);
-    antigravity_picked(app, local, account);
+fn antigravity_login_saved(
+    app: &AppHandle,
+    local: &Path,
+    saved: &antigravity_accounts::SavedLogin,
+) {
+    forget_account_reading(&antigravity_account_usage_file(local), &saved.account.id);
+    antigravity_picked(local, &saved.account);
+    if saved.switched {
+        antigravity_account_switched(app, &saved.account);
+    } else {
+        antigravity_login_moved(app);
+    }
 }
 
 #[tauri::command(async)]
@@ -689,7 +706,8 @@ pub(crate) async fn select_antigravity_account(
     })
     .await
     .map_err(|error| error.to_string())??;
-    antigravity_picked(&app, state.local_data_root(), &selected);
+    antigravity_picked(state.local_data_root(), &selected);
+    antigravity_account_switched(&app, &selected);
     Ok(current_antigravity_report(&state))
 }
 

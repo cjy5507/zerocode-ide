@@ -48033,16 +48033,9 @@ mod live_account_switch_tests {
             (
                 "antigravity_account_switched(",
                 [
-                    "fn antigravity_picked(",
-                    "pub(crate) fn apply_antigravity_account_switch(",
-                ]
-                .as_slice(),
-            ),
-            (
-                "antigravity_picked(",
-                [
                     "fn antigravity_login_saved(",
                     "pub(crate) async fn select_antigravity_account(",
+                    "pub(crate) fn apply_antigravity_account_switch(",
                 ]
                 .as_slice(),
             ),
@@ -48067,7 +48060,14 @@ mod live_account_switch_tests {
         // there, and the reading kept under its row was of the login before it.
         for (fn_sig, kept) in [
             ("fn antigravity_picked(", "write_pick("),
+            (
+                "pub(crate) async fn select_antigravity_account(",
+                "antigravity_picked(",
+            ),
+            ("fn antigravity_login_saved(", "antigravity_picked("),
             ("fn antigravity_login_saved(", "forget_account_reading("),
+            // The same account signed in again is no switch to the open panes.
+            ("fn antigravity_login_saved(", "if saved.switched {"),
         ] {
             let body = block_after(usage_cmd, fn_sig);
             assert!(

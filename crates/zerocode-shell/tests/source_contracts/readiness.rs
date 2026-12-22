@@ -174,9 +174,14 @@ fn every_verb_that_moves_a_login_invalidates_the_snapshot() {
         ("fn relogin_codex_login(", "codex_login_moved("),
         ("fn logout_codex_login(", "codex_login_moved("),
         (
-            "fn antigravity_account_switched(",
+            "fn antigravity_login_moved(",
             "readiness_runtime::invalidate(AgentKind::Antigravity.slug())",
         ),
+        (
+            "fn antigravity_account_switched(",
+            "antigravity_login_moved(",
+        ),
+        ("fn antigravity_login_saved(", "antigravity_login_moved("),
     ] {
         let body = block_after(usage, verb);
         assert!(

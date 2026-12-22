@@ -984,13 +984,21 @@ pub(crate) fn read_current_with(
     })
 }
 
+/// A login saved out of `agy`'s slot.
+pub(crate) struct SavedLogin {
+    pub(crate) account: AntigravityAccount,
+    /// Another account was in use until then. The same one signed in again, or
+    /// the login `agy` already ran as kept for the first time, is no switch.
+    pub(crate) switched: bool,
+}
+
 /// Save the currently signed-in `agy` login into the ZeroCode vault and select it.
 pub(crate) fn save_current_with(
     config_root: &Path,
     slot: &dyn NativeSlot,
     vault: &VerifiedSecretStore,
     now_ms: i64,
-) -> Result<AntigravityAccount, String> {
+) -> Result<SavedLogin, String> {
     let revision = slot.revision().ok().flatten();
     let secret = slot
         .read_secret()?
@@ -1034,13 +1042,16 @@ pub(crate) fn save_current_with(
             created
         };
 
-        store.selection.selected_account_id = Some(account_id);
+        let before = store.selection.selected_account_id.replace(account_id);
         store.verified_login = Some(verified_login(
             revision.as_ref(),
             &parsed,
             Some(&saved_account),
         ));
-        Ok(saved_account)
+        Ok(SavedLogin {
+            switched: before.is_some_and(|before| before != saved_account.id),
+            account: saved_account,
+        })
     })
 }
 
@@ -1130,7 +1141,7 @@ pub(crate) fn report(config_root: &Path, can_add: bool) -> AntigravityAccountsRe
     build_report_with(config_root, &OsNativeSlot, can_add)
 }
 
-pub(crate) fn save_current(config_root: &Path, now_ms: i64) -> Result<AntigravityAccount, String> {
+pub(crate) fn save_current(config_root: &Path, now_ms: i64) -> Result<SavedLogin, String> {
     save_current_with(config_root, &OsNativeSlot, &default_vault(), now_ms)
 }
 
@@ -1194,7 +1205,7 @@ fn observe_login_line(flow_id: &str, line: &str) {
 pub(crate) fn start_login(
     config_root: PathBuf,
     agy_program: &Path,
-    on_saved: impl FnOnce(&AntigravityAccount) + Send + 'static,
+    on_saved: impl FnOnce(&SavedLogin) + Send + 'static,
 ) -> Result<AntigravityLoginStatus, String> {
     if let Some(existing) = login_flow().as_ref().filter(|flow| flow.underway()) {
         return Ok(status_of(Some(existing)));
@@ -1381,6 +1392,17 @@ mod tests {
         VerifiedSecretStore::with_store(store)
     }
 
+    /// The row the login in `slot` is saved under.
+    fn saved(
+        root: &Path,
+        slot: &FakeNativeSlot,
+        vault: &VerifiedSecretStore,
+        now_ms: i64,
+    ) -> AntigravityAccount {
+        let saved = save_current_with(root, slot, vault, now_ms);
+        saved.expect("save the login agy holds").account
+    }
+
     struct FakeNativeSlot {
         state: Mutex<(
             AgyCredentialPresence,
@@ -1518,13 +1540,13 @@ mod tests {
         let vault = vault_with_store(mem);
         let slot = FakeNativeSlot::new(Some(&labelled_login("tok-a", "ref-a", "a")));
 
-        let a = save_current_with(dir.path(), &slot, &vault, 1000).unwrap();
+        let a = saved(dir.path(), &slot, &vault, 1000);
         assert_eq!(a.email.as_deref(), Some("a@example.com"));
 
         // Switch native slot to a second login B and save it too.
         slot.write_secret(&credential_json("tok-bbbb", "ref-b"))
             .unwrap();
-        let b = save_current_with(dir.path(), &slot, &vault, 2000).unwrap();
+        let b = saved(dir.path(), &slot, &vault, 2000);
         assert_ne!(a.id, b.id);
 
         // Select A back -> native slot receives A's payload.
@@ -1554,7 +1576,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let vault = vault_with_store(Arc::new(MemorySecretStore::default()));
         let slot = FakeNativeSlot::lagging(Some(&credential_json("tok-a", "ref-a")));
-        let a = save_current_with(dir.path(), &slot, &vault, 1000).unwrap();
+        let a = saved(dir.path(), &slot, &vault, 1000);
 
         select_account_with(dir.path(), &slot, &vault, &a.id).unwrap();
 
@@ -1575,8 +1597,16 @@ mod tests {
             .unwrap();
         let second = save_current_with(dir.path(), &slot, &vault, 2000).unwrap();
 
-        assert_eq!(first.id, second.id);
+        assert_eq!(first.account.id, second.account.id);
         assert_eq!(read_store(dir.path()).accounts.len(), 1);
+
+        // An open zo pane drops its conversation when it hears of a switch, and
+        // only another account's login is one.
+        assert!(!first.switched && !second.switched);
+        slot.write_secret(&labelled_login("tok-3", "ref-3", "other"))
+            .unwrap();
+        let other = save_current_with(dir.path(), &slot, &vault, 3000).unwrap();
+        assert!(other.switched);
     }
 
     #[test]
@@ -1605,10 +1635,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let vault = vault_with_store(Arc::new(MemorySecretStore::default()));
         let slot = FakeNativeSlot::new(Some(&credential_json("tok-a", "ref-a")));
-        let a = save_current_with(dir.path(), &slot, &vault, 1000).unwrap();
+        let a = saved(dir.path(), &slot, &vault, 1000);
         slot.write_secret(&credential_json("tok-bbbb", "ref-b"))
             .unwrap();
-        let b = save_current_with(dir.path(), &slot, &vault, 2000).unwrap();
+        let b = saved(dir.path(), &slot, &vault, 2000);
         select_account_with(dir.path(), &slot, &vault, &a.id).unwrap();
         require_signed_in_as_with(dir.path(), &slot, &a.id, &vault)
             .expect("A is selected and agy is signed in as A");
@@ -1659,10 +1689,10 @@ mod tests {
             Attributes::None,
             Some(&credential_json("tok-a", "ref-a")),
         );
-        let a = save_current_with(dir.path(), &slot, &vault, 1000).unwrap();
+        let a = saved(dir.path(), &slot, &vault, 1000);
         slot.write_secret(&credential_json("tok-bbbb", "ref-b"))
             .unwrap();
-        let b = save_current_with(dir.path(), &slot, &vault, 2000).unwrap();
+        let b = saved(dir.path(), &slot, &vault, 2000);
         select_account_with(dir.path(), &slot, &vault, &a.id).unwrap();
         require_signed_in_as_with(dir.path(), &slot, &a.id, &vault)
             .expect("A is selected and agy is signed in as A");
@@ -1703,16 +1733,11 @@ mod tests {
             Attributes::None,
             Some(&credential_json("first", "grant-a")),
         );
-        let a = save_current_with(dir.path(), &slot, &vault, 1000).unwrap();
+        let a = saved(dir.path(), &slot, &vault, 1000);
         slot.write_secret(&credential_json("renewed", "grant-a"))
             .unwrap();
         require_signed_in_as_with(dir.path(), &slot, &a.id, &vault).unwrap();
-        assert_eq!(
-            save_current_with(dir.path(), &slot, &vault, 2000)
-                .unwrap()
-                .id,
-            a.id
-        );
+        assert_eq!(saved(dir.path(), &slot, &vault, 2000).id, a.id);
         slot.write_secret(&credential_json("other", "grant-b"))
             .unwrap();
         assert!(require_signed_in_as_with(dir.path(), &slot, &a.id, &vault).is_err());
