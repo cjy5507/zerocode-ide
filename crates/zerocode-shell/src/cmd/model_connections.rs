@@ -173,7 +173,7 @@ pub(crate) struct ReloadStatus {
 pub(crate) async fn sync_model_connections(
     state: tauri::State<'_, crate::AppState>,
 ) -> Result<ReloadStatus, String> {
-    let tasks: Vec<_> = crate::shell_runtime::model_connection_targets(&state)
+    let tasks: Vec<_> = crate::shell_runtime::live_zo_channels(&state)
         .into_iter()
         .map(|(_, channel)| {
             tauri::async_runtime::spawn_blocking(move || {

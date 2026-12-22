@@ -685,38 +685,48 @@ fn answer_unconnected(error: zerocode_harness::HarnessError) -> String {
     }
 }
 
-/// Every live zo pane channel, as `(session, channel)` — each reached the way
+/// Every live zo channel, as `(session, channel)` — each reached the way
 /// [`zo_channel_in`] reaches it, with its own bearer.
 ///
 /// Pure over the three registries so the routing can be asserted without an
-/// app: a session is a target only when this window is holding its channel AND
-/// a pane running `zo` reported it. A Claude or Codex pane never gets an
-/// `auth.reload` — its agent re-reads the account directory at launch, and the
-/// method is not on its wire at all.
+/// app: a channel is a target when a lane holds it, which is always zo, or a
+/// terminal running `zo`. Its holder is asked rather than the session the pane
+/// reported last, which `/new` and `/clear` move on while the channel stays. A
+/// Claude or Codex pane never gets an `auth.reload` — its agent re-reads the
+/// account directory at launch, and the method is not on its wire at all.
 pub(super) fn zo_channel_targets(
     channels: &HashMap<String, ZoChannel>,
-    pane_sessions: &HashMap<TermId, zerocode_core::ProviderSession>,
+    channel_owners: &HashMap<String, ZoChannelOwner>,
     agent_terms: &HashMap<TermId, &'static str>,
     supervisor: Option<&LaneSupervisor>,
 ) -> Vec<(String, ZoChannel)> {
     let mut targets: Vec<(String, ZoChannel)> = channels
         .iter()
-        .filter(|(session, _)| {
-            pane_sessions.iter().any(|(term, held)| {
-                held.id == **session
-                    && agent_terms
-                        .get(term)
-                        .is_some_and(|agent| *agent == AgentKind::Zo.slug())
-            })
+        .filter(|(session, _)| match channel_owners.get(*session) {
+            Some(ZoChannelOwner::Lane(_)) => true,
+            Some(ZoChannelOwner::Term(term)) => agent_terms
+                .get(term)
+                .is_some_and(|agent| *agent == AgentKind::Zo.slug()),
+            None => false,
         })
         .map(|(session, channel)| (session.clone(), zo_channel_reached(channel, supervisor)))
         .collect();
-    // One pane can be reported twice (a restored pane and its adoption), and
-    // the map's order is not stable. Sorting and deduplicating by session
-    // makes the broadcast exactly-once and its test deterministic.
+    // The map's order is not stable.
     targets.sort_by(|(left, _), (right, _)| left.cmp(right));
-    targets.dedup_by(|(left, _), (right, _)| left == right);
     targets
+}
+
+/// [`zo_channel_targets`] over this window's registries. They are read under
+/// their locks and released BEFORE the caller's first socket call: a channel
+/// exchange blocks, and holding the maps across one would stop every other
+/// command in this window.
+pub(super) fn live_zo_channels(state: &AppState) -> Vec<(String, ZoChannel)> {
+    zo_channel_targets(
+        &state.channels(),
+        &state.channel_owners(),
+        &state.agent_terms(),
+        state.supervisor(),
+    )
 }
 
 /// The params one `auth.reload` carries.
@@ -904,19 +914,7 @@ pub(super) fn announce_account_switch(
             }),
         codex_home.as_deref(),
     );
-    // The registries are read under their locks and released BEFORE the first
-    // socket call: a channel exchange blocks its caller, and holding the pane
-    // maps across one would stop every other command in this window.
-    let targets = {
-        let channels = state.channels();
-        let sessions = state.pane_sessions();
-        let agents = state.agent_terms();
-        zo_channel_targets(&channels, &sessions, &agents, state.supervisor())
-    };
-    if targets.is_empty() {
-        return;
-    }
-    broadcast_auth_reload(&targets, &params, reload_on);
+    broadcast_auth_reload(&live_zo_channels(state), &params, reload_on);
 }
 
 /// Tell every live zo pane that this window's Google login changed.
@@ -931,16 +929,7 @@ pub(super) fn announce_google_login(state: &AppState, label: Option<&str>) {
             .expect("a JSON object")
             .insert("label".to_string(), json!(label));
     }
-    let targets = {
-        let channels = state.channels();
-        let sessions = state.pane_sessions();
-        let agents = state.agent_terms();
-        zo_channel_targets(&channels, &sessions, &agents, state.supervisor())
-    };
-    if targets.is_empty() {
-        return;
-    }
-    broadcast_auth_reload(&targets, &params, reload_on);
+    broadcast_auth_reload(&live_zo_channels(state), &params, reload_on);
 }
 
 pub(super) fn zo_pane_terms_for_session(app: &AppHandle, session: &str) -> Vec<TermId> {
@@ -3753,14 +3742,6 @@ pub(super) fn stored_supervisor_token(state_dir: &Path, root: &Path) -> Result<S
             state_dir.display()
         )
     })
-}
-
-/// Snapshot channels while the pane maps are locked, then release all maps before I/O.
-pub(super) fn model_connection_targets(state: &AppState) -> Vec<(String, ZoChannel)> {
-    let channels = state.channels();
-    let sessions = state.pane_sessions();
-    let agents = state.agent_terms();
-    zo_channel_targets(&channels, &sessions, &agents, state.supervisor())
 }
 
 /// A protocol receipt says queued, not applied. Older binaries are distinguished

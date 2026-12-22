@@ -14655,52 +14655,46 @@ fn only_a_reading_that_says_the_login_is_gone_marks_its_account() {
     }
 }
 
-/// A pushed account switch reaches every live zo pane exactly once, and
-/// reaches nothing else. A Claude or Codex pane has no such method on its
-/// wire; a session this window is no longer holding a channel for has no
-/// address to reach.
+/// A pushed account switch reaches every live zo exactly once — a lane too,
+/// and a pane whose `/new` moved it on from the session its channel was opened
+/// with — and reaches nothing else. A Claude or Codex pane has no such method
+/// on its wire; a session this window is no longer holding a channel for has
+/// no address to reach.
 #[test]
 fn an_account_switch_reaches_each_live_zo_pane_once_and_no_other_pane() {
-    let session = |id: &str| zerocode_core::ProviderSession {
-        key: zerocode_core::SessionKey::SessionId,
-        id: id.to_string(),
-        transcript_path: None,
-    };
     let kept =
         |addr: &str, bearer: &str| zo_channel_entry(addr.to_string(), Some(bearer.to_string()));
     let channels = HashMap::from([
-        ("zo-one".to_string(), kept("127.0.0.1:41001", "bearer-one")),
-        ("zo-two".to_string(), kept("127.0.0.1:41002", "bearer-two")),
+        ("zo-lane".to_string(), kept("127.0.0.1:41001", "bearer-one")),
+        ("zo-pane".to_string(), kept("127.0.0.1:41002", "bearer-two")),
         (
             "a-claude-pane".to_string(),
             kept("127.0.0.1:41003", "bearer-three"),
         ),
     ]);
-    let pane_sessions: HashMap<TermId, zerocode_core::ProviderSession> = HashMap::from([
-        (1, session("zo-one")),
-        (2, session("zo-two")),
-        // The same pane, reported twice — a restored pane and its
-        // adoption both land here, and the switch must still go out once.
-        (3, session("zo-two")),
-        (4, session("a-claude-pane")),
+    let owners = HashMap::from([
+        (
+            "zo-lane".to_string(),
+            ZoChannelOwner::Lane(LaneId::random()),
+        ),
+        ("zo-pane".to_string(), ZoChannelOwner::Term(2)),
+        ("a-claude-pane".to_string(), ZoChannelOwner::Term(4)),
         // A zo pane whose channel this window no longer holds.
-        (5, session("zo-detached")),
+        ("zo-detached".to_string(), ZoChannelOwner::Term(5)),
     ]);
     let agent_terms: HashMap<TermId, &'static str> = HashMap::from([
-        (1, AgentKind::Zo.slug()),
         (2, AgentKind::Zo.slug()),
-        (3, AgentKind::Zo.slug()),
         (4, AgentKind::Claude.slug()),
         (5, AgentKind::Zo.slug()),
     ]);
 
-    let targets = zo_channel_targets(&channels, &pane_sessions, &agent_terms, None);
+    let targets = zo_channel_targets(&channels, &owners, &agent_terms, None);
 
     assert_eq!(
         targets,
         vec![
-            ("zo-one".to_string(), kept("127.0.0.1:41001", "bearer-one")),
-            ("zo-two".to_string(), kept("127.0.0.1:41002", "bearer-two")),
+            ("zo-lane".to_string(), kept("127.0.0.1:41001", "bearer-one")),
+            ("zo-pane".to_string(), kept("127.0.0.1:41002", "bearer-two")),
         ],
         "the switch went to the wrong panes, or without their own bearers"
     );
@@ -14984,13 +14978,9 @@ mod zo_channel_bearer {
             "session-typed-into-a-shell".to_string(),
             zo_channel_entry(addr, Some(OWN.to_string())),
         )]);
-        let pane_sessions: HashMap<TermId, zerocode_core::ProviderSession> = HashMap::from([(
-            7,
-            zerocode_core::ProviderSession {
-                key: zerocode_core::SessionKey::SessionId,
-                id: "session-typed-into-a-shell".to_string(),
-                transcript_path: None,
-            },
+        let owners = HashMap::from([(
+            "session-typed-into-a-shell".to_string(),
+            ZoChannelOwner::Term(7),
         )]);
         let agent_terms: HashMap<TermId, &'static str> = HashMap::from([(7, AgentKind::Zo.slug())]);
         let window = window();
@@ -15001,7 +14991,7 @@ mod zo_channel_bearer {
             Some(Path::new("/data/runtime/codex")),
         );
 
-        let targets = zo_channel_targets(&channels, &pane_sessions, &agent_terms, Some(&window));
+        let targets = zo_channel_targets(&channels, &owners, &agent_terms, Some(&window));
         let taken = broadcast_auth_reload(&targets, &params, reload_on);
 
         assert_eq!(taken, 1, "the zo typed into a shell refused the switch");
