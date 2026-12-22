@@ -94,7 +94,11 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
       list,
       lines,
       login: (id, extra = {}) =>
-        ({ id, email: `${id}@example.test`, label: `${id}@example.test`, signed_in: true, added_at: 1, ...extra }),
+        ({ id, email: `${id}@example.test`, label: `${id}@example.test`, signed_in: true, ...extra }),
+      reading: (one, account, used) => ({
+        provider: one.id, session: { used_percent: used, window_minutes: 300, resets_at: null }, weekly: null,
+        fable_weekly: null, updated_at: Date.now(), error: null, status: "ok", account,
+      }),
       // Leaving the pane and coming back is what makes the window read a card again.
       open: async () => {
         setSettingsOpen(true);
@@ -225,10 +229,7 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
   // says the bar's figure while it is the chosen one, never the figure of the account that was just left.
   const drawn = await onEach(async (one) => {
     const { login, open, lines, rows, own, list, settled } = window.__CARD__;
-    const reading = (account, used) => ({
-      provider: one.id, session: { used_percent: used, window_minutes: 300, resets_at: null }, weekly: null,
-      fable_weekly: null, updated_at: Date.now(), error: null, status: "ok", account,
-    });
+    const reading = (account, used) => window.__CARD__.reading(one, account, used);
     const plan = (active) => ({
       mode: "off", active, decision: { kind: "stay", why: "off" }, next: null, walled: [], panes: [], token: "tok",
       fitness: [{ id: "one", room_percent: 88, unfit: null }, { id: "two", room_percent: 66, unfit: null },
@@ -274,6 +275,43 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
       drawn.claude.parts.every((row) => row.filter((part) => part.includes("account-gauge")).length === 1) &&
       WITH_OWN.every(({ id }) => drawn[id].idle === "" && drawn[id].left === "" && drawn[id].own.includes("47%")),
     JSON.stringify(drawn),
+  );
+
+  // ---- the bar says whose figure it shows, and who is next ------------------
+  // A new pane opens as the account whose number stands on the bar, so the number carries its name; the machine's own
+  // login is no saved one, and its number stands alone.
+  const onBar = await onEach(async (one) => {
+    const { login, open, reading, settled } = window.__CARD__;
+    const word = (part) => {
+      const at = document.getElementById(`${usageProvider(one.id).prefix}-${part}`);
+      return at && !at.hidden ? at.textContent : null;
+    };
+    window[one.held] = { accounts: [login("one"), login("two")], active: "one", can_add: true };
+    window.__ANSWER__[one.usage] = () => ({
+      accounts: [], fetching: false,
+      plan: {
+        mode: "ask", active: "one", decision: { kind: "stay", why: "room" }, walled: [], panes: [], token: "tok",
+        next: { id: "two", room_percent: 66, unfit: null },
+        fitness: [{ id: "one", room_percent: 88, unfit: null }, { id: "two", room_percent: 66, unfit: null }],
+      },
+    });
+    const reads = async (account) => {
+      window.__ANSWER__[one.figure] = () => ({ usage: reading(one, account, 12), fetching: false });
+      await refreshProviderUsage(usageProvider(one.id), true);
+      await settled();
+      return { whose: word("account"), next: word("next") };
+    };
+    await open();
+    const said = { saved: await reads("one"), nobodys: await reads(null) };
+    delete window.__ANSWER__[one.usage];
+    delete window.__ANSWER__[one.figure];
+    return said;
+  });
+  ok(
+    "the bar names the saved login its figure belongs to and the one the switch would go to next, in the same words for every provider, and names nobody beside a figure that is no saved login's",
+    every(onBar, ({ saved, nobodys }) => saved.whose === "one" && nobodys.whose === null &&
+      saved.next?.includes("66%") && saved.next === onBar.claude.saved.next),
+    JSON.stringify(onBar),
   );
 
   // ---- a login that ended says so, whoever found out ------------------------
@@ -542,7 +580,7 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
         strip,
         answers: ["now", "dismiss"].map((name) => Boolean(part(name) && !part(name).hidden && !part(name).disabled)),
         notices: [...document.querySelectorAll(".toast .toast-text")].filter((said) => said.textContent === words).length,
-        barWaits: bar ? bar.textContent.includes(t("usage.nextAsk", "확인 기다림")) : null,
+        barWaits: bar?.textContent.includes(t("usage.nextAsk", "확인 기다림")),
         chosen: rows(one).findIndex((row) => row.chosen),
       };
     };
@@ -634,9 +672,9 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
     "a proposal is one notice wherever the person is, naming whose login it is, and the same sentence with 「지금 바꾸기」 and 「닫기」 on the card, and closing it, a dead login, a failed reading and 「끔」 take it back from the card, the notice and the bar together",
     every(proposals, ({ said, words }, one) => alike(words, one, proposals.claude.words) &&
       ["away", "card", "newer", "alive", "read", "refused", "followed"].every((at) => said[at].strip === words &&
-        said[at].answers.every(Boolean) && said[at].notices === 1 && said[at].barWaits !== false) &&
+        said[at].answers.every(Boolean) && said[at].notices === 1 && said[at].barWaits === true) &&
       ["closed", "sameAgain", "dead", "unread", "taken", "off"].every((at) => said[at].strip === "" &&
-        !said[at].answers.some(Boolean) && said[at].notices === 0 && !said[at].barWaits)),
+        !said[at].answers.some(Boolean) && said[at].notices === 0 && said[at].barWaits === false)),
     JSON.stringify(proposals),
   );
   ok(

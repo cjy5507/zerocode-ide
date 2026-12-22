@@ -6270,16 +6270,13 @@ function paneAccountWords(term) {
 function paintAccountBar(provider) {
   const { prefix, read } = usageProvider(provider.id);
   const id = read().usage?.account;
-  const chip = document.getElementById(`${prefix}-account`);
-  if (chip) {
-    writeHidden(chip, !id);
-    writeTextContent(chip, id ? accountShortId(provider, id) : "");
-    writeAttribute(chip, "data-tip", id ? t("usage.barAccountTip", "기본 계정 {{badge}} — 막대의 숫자는 이 계정의 것이고, 새로 여는 판이 이 계정으로 뜹니다", {
-      badge: accountBadge(provider, id, id),
-    }) : "");
-  }
-  const next = document.getElementById(`${prefix}-next`);
-  if (!next) return;
+  const chip = el(`${prefix}-account`);
+  writeHidden(chip, !id);
+  writeTextContent(chip, id ? accountShortId(provider, id) : "");
+  writeAttribute(chip, "data-tip", id ? t("usage.barAccountTip", "기본 계정 {{badge}} — 막대의 숫자는 이 계정의 것이고, 새로 여는 판이 이 계정으로 뜹니다", {
+    badge: accountBadge(provider, id, id),
+  }) : "");
+  const next = el(`${prefix}-next`);
   const words = accountNextWords(provider);
   writeHidden(next, !words);
   writeTextContent(next, words);
