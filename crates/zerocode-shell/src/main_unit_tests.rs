@@ -6263,8 +6263,9 @@ mod browser_dispatch_outcome_tests {
         }
     }
 
-    /// A change cut off after its first send pauses every tab of its owner; a
-    /// `find` cut off the same way is a check to ask again and pauses none.
+    /// A change cut off after its first send pauses the tab it was sent to, or
+    /// every tab of its owner when that tab is none of theirs; a `find` cut off
+    /// the same way is a check to ask again and pauses none.
     #[tokio::test]
     async fn a_refusal_after_the_first_send_stays_uncertain_and_pauses_the_owner() {
         for (verb, label) in MUTATORS {
@@ -6286,12 +6287,12 @@ mod browser_dispatch_outcome_tests {
             });
             assert_eq!(answer.exit_code, 1, "{verb}");
             assert_eq!(dispatched, Dispatch::Uncertain, "{verb}");
-            let left = if verb == "find" {
-                Mode::Agent
-            } else {
-                Mode::Paused
+            let left = match (verb, label) {
+                ("find", _) => [Mode::Agent; 2],
+                (_, "browser-1") => [Mode::Paused, Mode::Agent],
+                _ => [Mode::Paused; 2],
             };
-            assert_eq!(modes(&workspaces), [left; 2], "{verb}");
+            assert_eq!(modes(&workspaces), left, "{verb}");
         }
     }
 
@@ -6377,9 +6378,9 @@ mod browser_dispatch_outcome_tests {
 
     /// A page's failure that may follow its first event (t-66200) — the
     /// script's own throw, an option missing after the focus, an input the
-    /// page cancelled — stays uncertain and pauses the owner, as before.
+    /// page cancelled — stays uncertain and pauses its tab.
     #[tokio::test]
-    async fn a_page_failure_after_its_first_event_still_pauses_the_owner() {
+    async fn a_page_failure_after_its_first_event_still_pauses_its_tab() {
         for code in [
             "evaluation_failed",
             "no_option",
@@ -6401,7 +6402,7 @@ mod browser_dispatch_outcome_tests {
             });
             assert!(!cmd::browser::UNSENT_PAGE_CODES.contains(&code), "{code}");
             assert_eq!(dispatched, Dispatch::Uncertain, "{code}");
-            assert_eq!(modes(&workspaces), [Mode::Paused; 2], "{code}");
+            assert_eq!(modes(&workspaces), [Mode::Paused, Mode::Agent], "{code}");
         }
     }
 
@@ -6446,33 +6447,20 @@ mod browser_dispatch_outcome_tests {
             .begin_at("browser-1", Some("term-1"), "marks", None)
             .err()
             .expect("the person's pause refuses the agent's look");
-        // A tab whose session regrant the person turned on, paused again by a
-        // click of unknown outcome: a look lifts that pause.
+        // A tab paused by a click of unknown outcome: a look lifts that pause.
         let lifting = Workspaces::default();
         lifting
             .register("browser-1", Some("term-1"), false)
             .unwrap();
-        let timed_out = |workspaces: &Workspaces| {
-            let at = workspaces.snapshot("browser-1").unwrap().unwrap().revision;
-            workspaces
-                .begin_at("browser-1", Some("term-1"), "read", Some(at))
-                .unwrap()
-                .unwrap()
-                .finish_observation()
-                .unwrap();
-            settled(workspaces, "click", "browser-1", |_| {
-                browser_refused("zerocode-browser: timed out\n")
-            });
-        };
-        timed_out(&lifting);
-        let at = lifting.snapshot("browser-1").unwrap().unwrap().revision;
-        let mut back = lifting
-            .transition("browser-1", Mode::Agent, at)
+        lifting
+            .begin_at("browser-1", Some("term-1"), "read", Some(1))
             .unwrap()
-            .regranting(true);
-        back.confirm_fence().unwrap();
-        back.finish().unwrap();
-        timed_out(&lifting);
+            .unwrap()
+            .finish_observation()
+            .unwrap();
+        settled(&lifting, "click", "browser-1", |_| {
+            browser_refused("zerocode-browser: timed out\n")
+        });
         let at = lifting.snapshot("browser-1").unwrap().unwrap().revision;
         let observe = lifting
             .begin_at("browser-1", Some("term-1"), "click", Some(at))
@@ -6510,12 +6498,12 @@ mod browser_dispatch_outcome_tests {
     }
 
     /// The person's login scene (t-66200), counted in the person's presses:
-    /// the page refuses a covered login button five times — none; the first
-    /// click of unknown outcome — one, the 「다시 맡기기」 that turns the
-    /// session's regrant on; the next — none, the agent's one look lifts it;
-    /// the person's stop — the person's one press, the agent's look or not.
+    /// the page refuses a covered login button five times — none; a click of
+    /// unknown outcome, the first or a later one — none, the agent's one look
+    /// lifts it; the person's stop — the person's one press, the agent's look
+    /// or not.
     #[test]
-    fn the_login_scene_asks_the_person_once_and_after_their_own_stop() {
+    fn the_login_scene_asks_the_person_only_after_their_own_stop() {
         use zerocode_core::computer_use::STOP_REASON_HOTKEY;
         const COVERED: usize = 5;
         let _hand = crate::tests::computer_desktop_wait::ONE_HAND
@@ -6578,7 +6566,7 @@ mod browser_dispatch_outcome_tests {
         timed_out(&workspaces);
         let first = go_on(&workspaces);
         timed_out(&workspaces);
-        let regranted = go_on(&workspaces);
+        let later = go_on(&workspaces);
         crate::computer_use::guard::adopt(STOP_REASON_HOTKEY);
         workspaces
             .transition("browser-1", Mode::Paused, revision(&workspaces))
@@ -6588,10 +6576,10 @@ mod browser_dispatch_outcome_tests {
         crate::computer_use::guard::lift();
         let stopped = go_on(&workspaces);
         assert_eq!(
-            (covered, first.0, regranted, stopped.0),
-            (0, 1, (0, 1), 1),
-            "the person's presses after {COVERED} covered refusals, after the first click of unknown outcome, \
-             after the next one under the regrant (with the agent's looks), and after the person's stop"
+            (covered, first, later, stopped.0),
+            (0, (0, 1), (0, 1), 1),
+            "the person's presses after {COVERED} covered refusals, after two clicks of unknown outcome \
+             (with the agent's looks), and after the person's stop"
         );
     }
 
@@ -6735,7 +6723,7 @@ mod browser_dispatch_outcome_tests {
     }
 
     #[test]
-    fn a_fill_with_replaced_or_unread_field_stays_uncertain_and_pauses_owned_tabs() {
+    fn a_fill_with_replaced_or_unread_field_stays_uncertain_and_pauses_its_tab() {
         use zerocode_core::browser_form::{FillReport, FillResult, FillStatus, FormValue};
         for status in [FillStatus::Gone, FillStatus::Replaced, FillStatus::Unread] {
             let workspaces = owned_tabs();
@@ -6767,7 +6755,11 @@ mod browser_dispatch_outcome_tests {
             assert_eq!(answer.exit_code, 1, "{status:?}");
             assert!(answer.stdout.is_empty(), "{status:?}");
             assert_eq!(dispatched, Dispatch::Uncertain, "{status:?}");
-            assert_eq!(modes(&workspaces), [Mode::Paused; 2], "{status:?}");
+            assert_eq!(
+                modes(&workspaces),
+                [Mode::Paused, Mode::Agent],
+                "{status:?}"
+            );
         }
     }
 }

@@ -9602,7 +9602,8 @@ fn tabs_at_card(app: &AppHandle, handoff: &computer_use::confirm::Handoff) -> Op
 /// (t-200592) — by the bar's own command, the one road that waits for the
 /// tab's requests and fences its page. The agent must still be there to take
 /// them, and no stop of the person's may stand; the card's press is not the
-/// bar's 「다시 맡기기」, so it turns no session regrant on.
+/// bar's 「다시 맡기기」, so a session regrant the person turned
+/// off stays off.
 fn hand_tabs_back(app: &AppHandle, tabs: &TurnTabs, decision: computer_use::confirm::Decision) {
     let state = app.state::<AppState>();
     let asker_here = !computer_use::caller_disconnected()

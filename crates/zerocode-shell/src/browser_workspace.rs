@@ -27,8 +27,8 @@ pub(crate) enum Mode {
 /// Who lifts a work browser's pause (t-66200) — the word every
 /// `workspace_paused` refusal and the bar carry. `observe`: its owner's own
 /// fresh look (`read`, `marks`, `fields`, `screenshot`) lifts it — a pause
-/// the owner's change of unknown outcome left, on a tab the person handed
-/// back on its bar in this window's session. `person`: only the person does.
+/// the owner's change of unknown outcome left, unless the person turned that
+/// off on the tab's bar. `person`: only the person does.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Resume {
     Observe,
@@ -203,11 +203,11 @@ struct State {
     popup_pending: bool,
     closed: bool,
     person_controlled: bool,
-    /// The person's 「다시 맡기기」 on this tab's bar turned the session's
-    /// regrant on (t-66200): a pause its owner's own change of unknown outcome
-    /// leaves is lifted by that owner's next fresh look. Off at birth, off
-    /// again when the person takes the tab by hand or turns it off on the bar,
-    /// gone with the tab — never kept past this window's session.
+    /// The session's regrant (t-66200): a pause its owner's own change of
+    /// unknown outcome leaves is lifted by that owner's next fresh look. On
+    /// from the tab's birth; off only once the person turns it off on the
+    /// bar, until their 「다시 맡기기」 there; gone with the tab — never kept
+    /// past this window's session.
     regrant: bool,
     /// The revision the pause of the owner's own change of unknown outcome
     /// left (t-66200), the one pause a look may lift: any later move of the
@@ -840,7 +840,7 @@ impl Workspaces {
                 popup_pending: false,
                 closed: false,
                 person_controlled: false,
-                regrant: false,
+                regrant: true,
                 uncertain_at: None,
                 seen: None,
                 handing: None,
@@ -1686,15 +1686,21 @@ impl Drop for ActorOperation {
         }
         if self.leaves_paused() {
             // A change of unknown outcome on one of the actor's own work
-            // browsers (t-66200): a look may lift each pause it leaves on a tab
-            // that stood in the actor's hands — or under the pause its own tab
-            // left — and none it leaves after a change on any other tab.
+            // browsers pauses that tab alone, and a look may lift it where the
+            // tab stood in the actor's hands or under the pause its own request
+            // left (t-66200); the actor's other tabs wait for that look at the
+            // door ([`owner_ready`]). One on any other tab pauses every tab the
+            // actor owns, for the person to lift.
             let own = self.label.as_ref().is_some_and(|label| {
                 self.workspaces
                     .iter()
                     .any(|workspace| workspace.label == *label)
             });
-            for workspace in &self.workspaces {
+            for workspace in self
+                .workspaces
+                .iter()
+                .filter(|workspace| !own || self.label.as_ref() == Some(&workspace.label))
+            {
                 if let Ok(mut state) = workspace.lock()
                     && !state.closed
                 {
@@ -2076,13 +2082,9 @@ impl Transition {
             state.mode = self.target;
             state.handing = None;
             state.person_controlled |= self.target == Mode::Human;
-            // The person's 「다시 맡기기」 turns the session's regrant on, their
-            // hand turns it off (t-66200).
-            match self.target {
-                Mode::Agent => state.regrant |= self.regrant,
-                Mode::Human => state.regrant = false,
-                Mode::Paused | Mode::Pausing => {}
-            }
+            // The person's 「다시 맡기기」 turns the session's regrant back on
+            // where they had turned it off (t-66200).
+            state.regrant |= self.target == Mode::Agent && self.regrant;
             if let Some(owner) = self.owner.take() {
                 // A tab handed to another agent keeps no look of its last
                 // owner's for the new one to go on by (t-67064).

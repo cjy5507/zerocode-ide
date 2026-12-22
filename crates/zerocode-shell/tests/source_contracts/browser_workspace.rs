@@ -1094,12 +1094,12 @@ fn every_paused_refusal_names_who_lifts_it() {
     );
 }
 
-/// The session's regrant is the bar's (t-66200): only the bar's own
-/// 「다시 맡기기」 asks for it — the band's resume hands back without it — the
-/// chip shows what the backend says, its off switch is one command of its
+/// The session's regrant is on from a tab's birth and the bar's to turn off
+/// and on again (t-66200): only the bar's own 「다시 맡기기」 asks for it — the
+/// band's resume hands back without it — the chip shows what the backend says, its off switch is one command of its
 /// own, and the backend keeps it with the tab alone.
 #[test]
-fn the_sessions_regrant_is_turned_on_by_the_bars_hand_back_alone() {
+fn the_sessions_regrant_is_turned_off_and_on_again_on_the_bar_alone() {
     let browser = include_str!("../../../../ui/shell-browser.js");
     let asking = block_after(browser, "async function setBrowserWorkspaceMode(");
     assert!(asking.contains("...(regrant && mode === \"agent\" ? { regrant: true } : {}),"));
@@ -1133,10 +1133,7 @@ fn the_sessions_regrant_is_turned_on_by_the_bars_hand_back_alone() {
         source,
         "pub(crate) fn finish(mut self) -> Result<Snapshot, String> {",
     );
-    assert!(
-        finishing.contains("Mode::Agent => state.regrant |= self.regrant,")
-            && finishing.contains("Mode::Human => state.regrant = false,")
-    );
+    assert!(finishing.contains("state.regrant |= self.target == Mode::Agent && self.regrant;"));
 }
 
 /// The agent goes on by its own look and hears who holds its tab (t-67064):

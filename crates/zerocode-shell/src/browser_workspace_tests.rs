@@ -2538,8 +2538,8 @@ mod capture_start_regressions {
     }
 }
 
-/// The session's regrant (t-66200): the person's one 「다시 맡기기」 on a
-/// work browser's bar lets its agent's own fresh look lift the pause the
+/// The session's regrant (t-66200): unless the person turned it off on a
+/// work browser's bar, its agent's own fresh look lifts the pause the
 /// agent's change of unknown outcome left; every pause the person made — or
 /// that a navigation, a popup or the person's hand stands behind — stays
 /// theirs; and every refusal says, in its token, who lifts it.
@@ -2607,18 +2607,12 @@ mod session_regrant_tests {
         transition.finish().unwrap()
     }
 
-    /// Work browsers whose session regrant the person turned on: the agent's
-    /// first change of unknown outcome paused every one, and the person
-    /// pressed 「다시 맡기기」 on each.
+    /// Work browsers in the agent's hands, their session's regrant on as
+    /// every tab's is from its birth.
     fn regranted_on(labels: &[&str]) -> Workspaces {
         let workspaces = Workspaces::default();
         for label in labels {
             workspaces.register(label, Some(AGENT), false).unwrap();
-        }
-        let seen = look(&workspaces, labels[0]).unwrap();
-        input(&workspaces, labels[0], "click", seen, Dispatch::Uncertain).unwrap();
-        for label in labels {
-            hand_back(&workspaces, label, true);
         }
         workspaces
     }
@@ -2634,11 +2628,10 @@ mod session_regrant_tests {
     const OBSERVE: &str = "workspace_paused[resume=observe]: ";
     const PERSON: &str = "workspace_paused[resume=person]: ";
 
-    /// The login scene's second half: after the person's one 「다시 맡기기」,
-    /// a click of unknown outcome still pauses the tab, and the agent's next
-    /// input is refused saying a look lifts it; the agent's own read lifts it
+    /// With no press of the person's, a click of unknown outcome still
+    /// pauses the tab, and the agent's next input is refused saying a look lifts it; the agent's own read lifts it
     /// at a revision after that change, and the next click quoting it is
-    /// taken — no second press of the person's.
+    /// taken.
     #[test]
     fn under_the_sessions_regrant_the_agents_own_look_lifts_its_uncertain_changes_pause() {
         let _hand = crate::tests::computer_desktop_wait::ONE_HAND
@@ -2649,9 +2642,9 @@ mod session_regrant_tests {
         let granted = state(&workspaces, TAB);
         assert!(
             granted.regrant,
-            "the person's 「다시 맡기기」 turned the session's regrant on: {granted:?}"
+            "a tab is born with the session's regrant on: {granted:?}"
         );
-        let seen = look(&workspaces, TAB).expect("the handed-back tab is looked at");
+        let seen = look(&workspaces, TAB).expect("the tab is looked at");
         input(&workspaces, TAB, "click", seen, Dispatch::Uncertain).unwrap();
         let paused = state(&workspaces, TAB);
         assert_eq!(
@@ -2694,32 +2687,32 @@ mod session_regrant_tests {
         );
     }
 
-    /// Off by default: with no 「다시 맡기기」 on its bar, the pause of the
-    /// agent's change of unknown outcome stays the person's — the agent's look
-    /// is refused, saying so — and a hand-back by another road leaves the
-    /// regrant off.
+    /// Turned off on its bar, the pause of the agent's change of unknown
+    /// outcome is the person's — the agent's look is refused, saying so — a
+    /// hand-back by another road leaves it off, and the bar's 「다시 맡기기」
+    /// turns it on again.
     #[test]
-    fn without_the_sessions_regrant_an_uncertain_changes_pause_stays_the_persons() {
-        let workspaces = Workspaces::default();
-        workspaces.register(TAB, Some(AGENT), false).unwrap();
+    fn with_the_regrant_turned_off_an_uncertain_changes_pause_is_the_persons() {
+        let workspaces = regranted();
+        workspaces.end_regrant(TAB).unwrap();
         let seen = look(&workspaces, TAB).unwrap();
         input(&workspaces, TAB, "click", seen, Dispatch::Uncertain).unwrap();
         let paused = state(&workspaces, TAB);
         let looked = look(&workspaces, TAB);
         let band = hand_back(&workspaces, TAB, false);
+        let bar = hand_back(&workspaces, TAB, true);
         assert_eq!(
             (paused.mode, paused.regrant, paused.resume),
             (Mode::Paused, false, Some(Resume::Person)),
-            "off by default, the pause is the person's"
         );
         assert!(
             says(&looked, PERSON),
             "the agent's look is refused, saying the person lifts the pause: {looked:?}"
         );
         assert_eq!(
-            (band.mode, band.regrant),
-            (Mode::Agent, false),
-            "a hand-back other than the bar's 「다시 맡기기」 leaves the regrant off"
+            (band.mode, band.regrant, bar.regrant),
+            (Mode::Agent, false, true),
+            "only the bar's 「다시 맡기기」 turns the regrant on again"
         );
     }
 
@@ -2760,26 +2753,26 @@ mod session_regrant_tests {
         );
     }
 
-    /// The person's hand ends the session's regrant: 「내가 조작」 turns it
-    /// off, and after the band hands the tab back the next change of unknown
-    /// outcome is the person's to lift again.
+    /// A manual step of the person's — a login by hand — changes nothing
+    /// about the session's regrant: on, it is on when any road hands the tab
+    /// back; turned off, it stays off.
     #[test]
-    fn taking_the_tab_by_hand_ends_the_sessions_regrant() {
-        let workspaces = regranted();
-        let human = person(&workspaces, TAB, Mode::Human);
-        let back = hand_back(&workspaces, TAB, false);
-        let seen = look(&workspaces, TAB).unwrap();
-        input(&workspaces, TAB, "click", seen, Dispatch::Uncertain).unwrap();
-        let paused = state(&workspaces, TAB);
-        assert!(
-            !human.regrant && !back.regrant,
-            "the person's hand turned the regrant off: {human:?} {back:?}"
-        );
-        assert_eq!(
-            paused.resume,
-            Some(Resume::Person),
-            "the next uncertain change waits for the person again"
-        );
+    fn taking_the_tab_by_hand_leaves_the_sessions_regrant_as_it_was() {
+        for on in [true, false] {
+            let workspaces = regranted();
+            if !on {
+                workspaces.end_regrant(TAB).unwrap();
+            }
+            person(&workspaces, TAB, Mode::Human);
+            let back = hand_back(&workspaces, TAB, false);
+            let seen = look(&workspaces, TAB).unwrap();
+            input(&workspaces, TAB, "click", seen, Dispatch::Uncertain).unwrap();
+            assert_eq!(back.regrant, on);
+            assert_eq!(
+                state(&workspaces, TAB).resume,
+                Some(if on { Resume::Observe } else { Resume::Person })
+            );
+        }
     }
 
     /// A popup waiting on the tab keeps its pause the person's.
@@ -2832,42 +2825,39 @@ mod session_regrant_tests {
         assert!(says(&looked, PERSON), "{looked:?}");
     }
 
-    /// The look must come after the change it settles: a read in flight on
-    /// the agent's other tab when the change paused it, or one quoting a
-    /// revision from before the change, does not lift the pause; the next
-    /// look does.
+    /// A change of unknown outcome pauses its own tab alone: a read in
+    /// flight on the agent's other tab completes, and that tab stays in its
+    /// hands. The look must come after the change it settles: one quoting a
+    /// revision from before it does not lift the pause; the next look does.
     #[test]
-    fn a_look_from_before_the_change_does_not_lift_its_pause() {
+    fn an_uncertain_change_pauses_its_own_tab_until_a_look_after_it() {
         let _hand = crate::tests::computer_desktop_wait::ONE_HAND
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard::lift();
         let workspaces = regranted_on(&[TAB, OTHER]);
         let seen = look(&workspaces, TAB).unwrap();
-        let before = state(&workspaces, OTHER).revision;
-        let early = workspaces
-            .begin_at(OTHER, Some(AGENT), "read", Some(before))
+        let reading = workspaces
+            .begin_at(OTHER, Some(AGENT), "read", Some(1))
             .unwrap()
             .unwrap();
         input(&workspaces, TAB, "click", seen, Dispatch::Uncertain).unwrap();
-        let paused = state(&workspaces, OTHER);
-        let early = early.finish_observation();
+        let read = reading.finish_observation();
+        let other = state(&workspaces, OTHER);
         let quoted = workspaces
-            .begin_at(OTHER, Some(AGENT), "read", Some(before))
+            .begin_at(TAB, Some(AGENT), "read", Some(seen))
             .map(|operation| operation.is_some());
-        let lifted = look(&workspaces, OTHER);
+        let paused = state(&workspaces, TAB);
+        let lifted = look(&workspaces, TAB);
+        assert_eq!(read, Ok(1), "the other tab's read is its own");
+        assert_eq!((other.mode, other.revision), (Mode::Agent, 1));
         assert_eq!(
             (paused.mode, paused.resume),
-            (Mode::Paused, Some(Resume::Observe)),
-            "the change on the agent's one tab paused its other tab too, a look to lift it"
-        );
-        assert!(
-            says(&early, "workspace_stale:"),
-            "a look begun before the change does not lift its pause: {early:?}"
+            (Mode::Paused, Some(Resume::Observe))
         );
         assert!(
             says(&quoted, "workspace_stale:"),
-            "nor does one quoting a revision from before it: {quoted:?}"
+            "a look quoting a revision from before the change does not lift it: {quoted:?}"
         );
         assert!(
             lifted.as_ref().is_ok_and(|at| *at > paused.revision),
@@ -2899,7 +2889,7 @@ mod session_regrant_tests {
     }
 
     /// An input waits for every tab its agent owns, and its refusal names the
-    /// tab still paused and who lifts it: the agent's look at that tab, or —
+    /// tab paused and who lifts it: the agent's one look at that tab, or —
     /// once the person's pause stands there — the person.
     #[test]
     fn an_input_waits_for_the_agents_every_tab_and_names_the_one_to_look_at() {
@@ -2909,27 +2899,22 @@ mod session_regrant_tests {
         guard::lift();
         let workspaces = regranted_on(&[TAB, OTHER]);
         let seen = look(&workspaces, TAB).unwrap();
+        let there = look(&workspaces, OTHER).unwrap();
         input(&workspaces, TAB, "click", seen, Dispatch::Uncertain).unwrap();
-        let lifted = look(&workspaces, TAB);
+        let waiting = input(&workspaces, OTHER, "click", there, Dispatch::Completed);
+        look(&workspaces, TAB).expect("the agent's own look lifts the pause its change left");
+        let freed = input(&workspaces, OTHER, "click", there, Dispatch::Completed);
+        person(&workspaces, TAB, Mode::Paused);
+        let persons = input(&workspaces, OTHER, "click", there, Dispatch::Completed);
         assert!(
-            lifted.is_ok(),
-            "the agent's own look lifts the pause its change left on that tab: {lifted:?}"
+            says(&waiting, &format!("{OBSERVE}작업 브라우저 {TAB}: ")),
+            "the input waits for the tab a look lifts, and names it: {waiting:?}"
         );
-        let lifted = lifted.unwrap();
-        let waiting = input(&workspaces, TAB, "click", lifted, Dispatch::Completed);
-        person(&workspaces, OTHER, Mode::Paused);
-        let persons = input(&workspaces, TAB, "click", lifted, Dispatch::Completed);
-        hand_back(&workspaces, OTHER, false);
-        let freed = input(&workspaces, TAB, "click", lifted, Dispatch::Completed);
+        assert!(freed.is_ok(), "one look frees the other tab too: {freed:?}");
         assert!(
-            says(&waiting, &format!("{OBSERVE}작업 브라우저 {OTHER}: ")),
-            "the input waits for the other tab a look lifts, and names it: {waiting:?}"
-        );
-        assert!(
-            says(&persons, &format!("{PERSON}작업 브라우저 {OTHER}: ")),
+            says(&persons, &format!("{PERSON}작업 브라우저 {TAB}: ")),
             "and for the person once their pause stands there: {persons:?}"
         );
-        assert!(freed.is_ok(), "{freed:?}");
     }
 
     /// The refusal's words: the token, the tab, 「자동으로 재시도하지
