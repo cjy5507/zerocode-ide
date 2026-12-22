@@ -74,3 +74,34 @@ export async function testConversationCorner(browser, origin, ok) {
     await page.close();
   }
 }
+
+/* What the person said stands up to six lines where the pane is wide enough, and a message cut in a narrow pane is whole
+ * once the pane has the room (2026-12-22). */
+export async function testConversationClipWidth(browser, origin, ok) {
+  const { page, faults } = await openWindowTestPage(browser, origin);
+  try {
+    await page.setViewportSize({ width: 390, height: 900 });
+    await standZo(page);
+    await openPaneConversation(page, [
+      { role: "user", text: Array.from({ length: 5 }, (_, at) => `${at + 1}. 목록의 폭을 맞춰줘`).join("\n") },
+      { role: "assistant", text: "맞췄습니다." },
+      { role: "user", text: Array.from({ length: 12 }, (_, at) => `${at + 1}. 긴 부탁`).join("\n") },
+      { role: "assistant", text: "끝났습니다." },
+    ]);
+    const read = async () => {
+      await page.evaluate(async () => { for (let beat = 0; beat < 4; beat += 1) await new Promise((done) => requestAnimationFrame(done)); });
+      return page.evaluate(() => [...document.querySelectorAll(".pane-chat .helper-turn.is-user")].map((row) => {
+        const said = row.querySelector(".helper-said");
+        return { cut: said.classList.contains("is-clipped"), door: Boolean(row.querySelector(".helper-expand")), hidden: said.scrollHeight - said.clientHeight };
+      }));
+    };
+    const narrow = await read();
+    await page.setViewportSize({ width: 1440, height: 900 });
+    const wide = await read();
+    ok("A narrow pane cuts five lines, and the same message is whole with no door once the pane is wide", narrow[0].cut && narrow[0].door && !wide[0].cut && !wide[0].door && wide[0].hidden <= 1, JSON.stringify({ narrow, wide }));
+    ok("Twelve lines stay cut with their door in both", narrow[1].cut && wide[1].cut && wide[1].door && wide[1].hidden > 50, JSON.stringify(wide));
+    ok("The page made no fault", faults.length === 0, faults.join("\n"));
+  } finally {
+    await page.close();
+  }
+}

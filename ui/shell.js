@@ -20725,6 +20725,8 @@ function watchChatDock(host, dock) {
     if (form && room > 0 && (form.__fitLate || width !== room)) {
       width = room;
       requestAnimationFrame(form.__workerFit);
+      const cut = list ? [...list.querySelectorAll(":scope > .is-user > .is-clipped:not(.is-open)")] : [];
+      if (cut.length) requestAnimationFrame(() => clipPersonRows(cut.map((said) => said.parentElement)));
     }
     if (list?.__rail?.__short) askTurnRail(list);
   });

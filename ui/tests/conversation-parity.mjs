@@ -215,13 +215,17 @@ export async function testConversationFolds(browser, origin, ok) {
       const long = users[0].querySelector(".helper-said");
       seen.userClipped = long.classList.contains("is-clipped");
       seen.userHeight = Math.round(content(long));
+      const cut = () => parseFloat(getComputedStyle(long).getPropertyValue("--chat-user-clip-h"));
+      seen.userCut = cut();
+      seen.userLines = Math.round((seen.userCut / parseFloat(getComputedStyle(long).lineHeight)) * 100) / 100;
+      seen.userDoorShown = Number(getComputedStyle(expandOf(users[0])).opacity);
       seen.userDoor = expandOf(users[0])?.textContent ?? "";
       // The door is the box's neighbour, never its words: what is copied or
       // read out of the box is what the person said.
       seen.userText = long.textContent.startsWith("브리핑 0:") && !long.textContent.includes(more);
       expandOf(users[0])?.click();
       await window.__PAINTED__();
-      seen.userOpen = long.classList.contains("is-open") && Math.round(content(long)) > seen.userHeight * 5;
+      seen.userOpen = long.classList.contains("is-open") && Math.round(content(long)) > seen.userHeight * 3;
       seen.userDoorOpen = expandOf(users[0])?.textContent ?? "";
       expandOf(users[0])?.click();
       await window.__PAINTED__();
@@ -353,8 +357,8 @@ export async function testConversationFolds(browser, origin, ok) {
       JSON.stringify(seen.signs),
     );
     ok(
-      "A1: what the person said stops at the extension's 60px (a token) with 「더 보기」, opens whole and closes back with 「접기」, and a short message stands whole with no door",
-      seen.tokens.user === 60 && seen.userClipped && near(seen.userHeight, seen.tokens.user) &&
+      "A1: what the person said stops at six of its lines with 「더 보기」 always in view (2026-12-22), opens whole and closes back with 「접기」, and a short message stands whole with no door",
+      seen.userLines === 6 && seen.userDoorShown === 1 && seen.userClipped && near(seen.userHeight, seen.userCut) &&
         seen.userDoor === seen.more && seen.userText && seen.userOpen && seen.userDoorOpen === seen.less &&
         seen.userClosedAgain && seen.shortUser,
       JSON.stringify(seen),

@@ -19134,9 +19134,25 @@ pre.md-block > .chat-code-deleted { color: var(--syntax-deleted); }
   line-height: var(--chat-prose-leading);
 }
 
-/* What the person said, taller than the extension's clip: 60px of its words
- * (the box keeps its padding around them), the last 50px fading to the box's
- * fill, the door over the fade (`EV0`). */
+/* What the person said stands up to six of its lines, so a short request is
+ * read without a press (2026-12-22); a narrow page or a low window keeps the
+ * extension's 60px. Registered, so the page reads it as pixels. */
+@property --chat-user-clip-h {
+  syntax: "<length>";
+  inherits: true;
+  initial-value: 60px;
+}
+
+@media (min-height: 541px) {
+  @container (min-width: 466px) {
+    .helper-turn.is-user > .helper-said {
+      --chat-user-clip-h: calc(6em * var(--chat-prose-leading));
+    }
+  }
+}
+
+/* Taller than the clip: the words to it (the box keeps its padding around
+ * them), the last 50px fading to the box's fill, the door over the fade. */
 .helper-turn.is-user > .helper-said.is-clipped:not(.is-open) {
   position: relative;
   /* The bubble wears no outline since 2026-11-08: its padding alone stands around the clip. */
@@ -19334,7 +19350,8 @@ pre.md-block > .chat-code-deleted { color: var(--syntax-deleted); }
 
 /* The door after a clipped thing — 「더 보기」 over the cut while the pointer
  * or the focus is on what it opens (the extension shows its own only then),
- * and 「접기」 under the thing once it is open. */
+ * and 「접기」 under the thing once it is open. What the person said always
+ * shows its door: cut words must say they are cut. */
 .helper-expand {
   display: flex;
   width: fit-content;
@@ -19365,7 +19382,7 @@ pre.md-block > .chat-code-deleted { color: var(--syntax-deleted); }
 
 .helper-tool-well:hover > .is-clipped:not(.is-open) + .helper-expand,
 .helper-tool-diff-file:hover > .is-clipped:not(.is-open) + .helper-expand,
-.helper-turn.is-user:hover > .is-clipped:not(.is-open) + .helper-expand,
+.helper-turn.is-user > .is-clipped:not(.is-open) + .helper-expand,
 .is-clipped:not(.is-open) + .helper-expand:focus-visible {
   opacity: 1;
 }

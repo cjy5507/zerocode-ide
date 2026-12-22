@@ -417,6 +417,8 @@ function paintDiffSpans(job, clock) {
  * judged by its length alone. */
 function clipPersonRows(rows) {
   const tall = [];
+  // Cut in a narrower pane, whole in this one (`watchChatDock`).
+  const whole = [];
   let clip = null;
   for (const row of rows) {
     const said = row.querySelector(":scope > .helper-said");
@@ -425,7 +427,9 @@ function clipPersonRows(rows) {
     clip ??= parseFloat(style.getPropertyValue("--chat-user-clip-h"));
     const words = said.scrollHeight - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom);
     if (words > clip + 1) tall.push(said);
+    else if (said.classList.contains("is-clipped")) whole.push(said);
   }
+  for (const said of whole) if (!said.classList.contains("is-open")) clipWith(said, false);
   if (tall.length === 0) return;
   // Words cut above a reader who left the foot pull the page up under them —
   // sixty lines become three: the row they read stays where it stood (rows a
