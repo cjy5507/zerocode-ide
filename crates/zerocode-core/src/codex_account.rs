@@ -88,7 +88,24 @@ pub struct CodexIdentity {
     pub workspace_label: Option<String>,
 }
 
+/// Which login this is, for telling two apart: the ChatGPT account it works in
+/// and the address of who signed in. Every member of a workspace has its one
+/// account id, and a person has one address in all their workspaces. `None` is
+/// a key, which names nobody.
+pub fn login_id(account_id: Option<&str>, email: Option<&str>) -> Option<String> {
+    if account_id.is_none() && email.is_none() {
+        return None;
+    }
+    let email = email.unwrap_or_default().to_ascii_lowercase();
+    Some(format!("{}/{email}", account_id.unwrap_or_default()))
+}
+
 impl CodexIdentity {
+    /// [`login_id`] of whoever signed in.
+    pub fn login_id(&self) -> Option<String> {
+        login_id(self.provider_account_id.as_deref(), self.email.as_deref())
+    }
+
     /// The face a row shows (`login_label`).
     pub fn label(&self) -> Option<String> {
         login_label(self.email.as_deref(), self.workspace_label.as_deref())
@@ -163,14 +180,9 @@ pub struct CodexAccount {
 }
 
 impl CodexAccount {
-    /// Whether `who` signed in as this row. The account id tells one person's
-    /// workspaces apart — a token often names none — and the address tells
-    /// apart two people of one workspace. A key login says neither, so a row
-    /// made with a key is matched by any key.
-    pub fn is_login(&self, who: &CodexIdentity) -> bool {
-        let address = |one: &Option<String>| one.as_deref().map(str::to_ascii_lowercase);
-        self.provider_account_id == who.provider_account_id
-            && address(&self.email) == address(&who.email)
+    /// [`login_id`] of the login this row was made with.
+    pub fn login_id(&self) -> Option<String> {
+        login_id(self.provider_account_id.as_deref(), self.email.as_deref())
     }
 
     /// What a row says. An account with no email is named by its workspace, and
@@ -182,16 +194,14 @@ impl CodexAccount {
     }
 }
 
-/// The row this login belongs to ([`CodexAccount::is_login`]). A key login
-/// names nobody, so nothing says it is already here.
+/// The row this login belongs to ([`login_id`]). A key login names nobody, so
+/// nothing says it is already here.
 pub fn duplicate_of<'a>(
     accounts: &'a [CodexAccount],
     identity: &CodexIdentity,
 ) -> Option<&'a CodexAccount> {
-    if identity.email.is_none() && identity.provider_account_id.is_none() {
-        return None;
-    }
-    accounts.iter().find(|account| account.is_login(identity))
+    let login = Some(identity.login_id()?);
+    accounts.iter().find(|account| account.login_id() == login)
 }
 
 /// Which account the next launch runs as.

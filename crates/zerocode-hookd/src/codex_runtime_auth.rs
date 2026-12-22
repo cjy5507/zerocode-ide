@@ -35,6 +35,7 @@ use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
+use zerocode_core::codex_account::{identity_from_auth, login_id};
 
 use crate::codex_mirror::Home;
 
@@ -201,9 +202,11 @@ pub fn monotonically_fresher(candidate: &str, baseline: &str) -> bool {
 
 /// Who this credential belongs to, as far as a comparison needs.
 ///
-/// `tokens.account_id` when the login is OAuth; the API key itself when it is
-/// a key (equality is the identity there). `None` means "cannot tell", which
-/// every caller treats as NOT matching — the conservative reading.
+/// The login's id ([`login_id`]) when it is OAuth: `tokens.account_id` alone
+/// is every member's of a workspace, and a colleague signed in inside a pane
+/// must not land in the person's own home. The API key itself when it is a key
+/// (equality is the identity there). `None` means "cannot tell", which every
+/// caller treats as NOT matching — the conservative reading.
 fn identity(auth_json: &str) -> Option<String> {
     let parsed: serde_json::Value = serde_json::from_str(auth_json).ok()?;
     if let Some(account) = parsed
@@ -212,7 +215,8 @@ fn identity(auth_json: &str) -> Option<String> {
         .and_then(serde_json::Value::as_str)
         .filter(|value| !value.is_empty())
     {
-        return Some(format!("account:{account}"));
+        let (_, named) = identity_from_auth(auth_json);
+        return login_id(Some(account), named.email.as_deref());
     }
     parsed
         .get("OPENAI_API_KEY")
@@ -485,8 +489,15 @@ mod tests {
     const ACCOUNT_TWO: &str = "00000000-0000-0000-0000-000000000002";
 
     fn auth(account: &str, refreshed_at: i64) -> String {
+        auth_of("dev@example.com", account, refreshed_at)
+    }
+
+    /// [`auth`] of the person at `email`.
+    fn auth_of(email: &str, account: &str, refreshed_at: i64) -> String {
+        let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(serde_json::json!({ "email": email }).to_string());
         format!(
-            r#"{{"tokens":{{"account_id":"{account}","access_token":"eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ0ZXN0In0.c2lnbmF0dXJl","refresh_token":"rt-{refreshed_at}"}},"last_refresh":{refreshed_at}}}"#
+            r#"{{"tokens":{{"id_token":"e30.{claims}.c2ln","account_id":"{account}","access_token":"eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ0ZXN0In0.c2lnbmF0dXJl","refresh_token":"rt-{refreshed_at}"}},"last_refresh":{refreshed_at}}}"#
         )
     }
 
@@ -717,19 +728,25 @@ mod tests {
         std::fs::write(system.join(AUTH_FILE), auth(ACCOUNT_ONE, 100)).expect("login");
         sync(&mirror, &system).expect("seed");
 
-        // Somebody signed into a DIFFERENT account inside the pane.
-        std::fs::write(mirror.path().join(AUTH_FILE), auth(ACCOUNT_TWO, 400)).expect("foreign");
-        assert_eq!(sync(&mirror, &system).expect("sync"), AuthSync::ForeignKept);
-        assert_eq!(
-            std::fs::read_to_string(system.join(AUTH_FILE)).expect("read"),
-            auth(ACCOUNT_ONE, 100),
-            "a foreign login hijacked the user's own home"
-        );
-        assert_eq!(
-            std::fs::read_to_string(mirror.path().join(AUTH_FILE)).expect("read"),
+        // Somebody signed into a DIFFERENT account inside the pane, or as a
+        // colleague in the same workspace, whose account id is the same.
+        for foreign in [
             auth(ACCOUNT_TWO, 400),
-            "the login somebody performed in the pane was destroyed"
-        );
+            auth_of("colleague@example.com", ACCOUNT_ONE, 400),
+        ] {
+            std::fs::write(mirror.path().join(AUTH_FILE), &foreign).expect("foreign");
+            assert_eq!(sync(&mirror, &system).expect("sync"), AuthSync::ForeignKept);
+            assert_eq!(
+                std::fs::read_to_string(system.join(AUTH_FILE)).expect("read"),
+                auth(ACCOUNT_ONE, 100),
+                "a foreign login hijacked the user's own home"
+            );
+            assert_eq!(
+                std::fs::read_to_string(mirror.path().join(AUTH_FILE)).expect("read"),
+                foreign,
+                "the login somebody performed in the pane was destroyed"
+            );
+        }
 
         // Same account but STALER than the system copy: the source wins.
         std::fs::write(mirror.path().join(AUTH_FILE), auth(ACCOUNT_ONE, 50)).expect("stale");

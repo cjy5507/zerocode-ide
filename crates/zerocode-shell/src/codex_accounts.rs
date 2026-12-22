@@ -269,7 +269,7 @@ pub(crate) fn take_back(store: &CodexAccountStore, record: &CodexRuntimeAuth, ru
         AuthKind::ApiKey => store
             .accounts
             .iter()
-            .find(|account| account.id == recorded && account.is_login(&who)),
+            .find(|account| account.id == recorded && account.login_id().is_none()),
         AuthKind::None => None,
     };
     let Some(owner) = owner else { return };
@@ -723,7 +723,10 @@ fn take_login(config_root: &Path, id: &str, attempt: &Path) -> Result<CodexAccou
         .find(|account| account.id == id)
         .ok_or("로그인 중 계정이 바뀌었습니다. 계정 목록을 새로 확인하세요")?;
     // A row made with a key names nobody and takes the first name it gets.
-    if held.email.is_some() && !held.is_login(&identity) {
+    if held
+        .login_id()
+        .is_some_and(|own| identity.login_id() != Some(own))
+    {
         return Err(
             "다른 계정으로 로그인해서 이 계정의 로그인은 그대로 두었습니다. 브라우저에서 이 계정으로 \
              바꾼 뒤 다시 로그인하세요. 새 계정이라면 「계정 추가」를 누르세요."
@@ -1109,19 +1112,24 @@ mod tests {
             ),
         );
 
-        let row = read_store(root.path()).accounts;
-        relogin_account(root.path(), &cli.to_string_lossy(), "acct-1")
-            .expect_err("another person's login was taken");
-        assert_eq!(read_store(root.path()).accounts, row);
-        assert_eq!(
-            std::fs::read_to_string(home.join(AUTH_FILE)).expect("the row's login"),
-            mine
-        );
-        assert!(
-            !home
-                .with_file_name(account_store::PENDING_LOGIN_DIR)
-                .exists()
-        );
+        // A token may name no address: the row's account id says whose it is.
+        for address in [Some("person@example.com".to_string()), None] {
+            let mut store = read_store(root.path());
+            store.accounts[0].email = address;
+            write_store(root.path(), &store).expect("the row");
+            relogin_account(root.path(), &cli.to_string_lossy(), "acct-1")
+                .expect_err("another person's login was taken");
+            assert_eq!(read_store(root.path()).accounts, store.accounts);
+            assert_eq!(
+                std::fs::read_to_string(home.join(AUTH_FILE)).expect("the row's login"),
+                mine
+            );
+            assert!(
+                !home
+                    .with_file_name(account_store::PENDING_LOGIN_DIR)
+                    .exists()
+            );
+        }
     }
 
     /// The variable a launch names is the one a look names (t-76759): the

@@ -2820,16 +2820,8 @@ pub(super) fn compute_codex_plan(
         .accounts
         .iter()
         .map(|account| {
-            let identity = account.provider_account_id.clone().or_else(|| {
-                account
-                    .email
-                    .as_ref()
-                    .map(|email| match account.workspace_label.as_deref() {
-                        Some(workspace) => format!("{email}/{workspace}"),
-                        None => email.clone(),
-                    })
-            });
-            let mut gauge = login_gauge(&account.id, None, identity, readings.get(&account.id));
+            let reading = readings.get(&account.id);
+            let mut gauge = login_gauge(&account.id, None, account.login_id(), reading);
             if !codex_accounts::signed_in(Path::new(&account.home_dir)) {
                 gauge.status = usage::SIGNED_OUT_STATUS.to_string();
             }
@@ -3680,6 +3672,32 @@ mod tests {
             std::fs::read_to_string(codex_accounts::runtime_home(local.path()).join(AUTH_FILE))
                 .expect("runtime auth stays intact");
         assert!(runtime_auth.contains("sk-fixture-c1"));
+    }
+
+    /// Two people of one workspace have its one account id and a limit each.
+    #[test]
+    fn a_colleague_of_the_same_workspace_is_another_codex_account_to_switch_to() {
+        let config = tempfile::tempdir().expect("config dir");
+        let local = tempfile::tempdir().expect("local dir");
+        let now = 1_700_000_000_000;
+        let member = |id: &str, email: &str| codex_account(local.path(), id, email, "acct-1", true);
+        seed_codex_accounts(
+            config.path(),
+            vec![
+                member("c1", "first@example.com"),
+                member("c2", "second@example.com"),
+            ],
+            Some("c1"),
+        );
+        land_codex_account_usage(local.path(), "c1", &codex_snapshot("c1", 95, 20, now));
+        land_codex_account_usage(local.path(), "c2", &codex_snapshot("c2", 5, 5, now));
+
+        let plan = compute_codex_plan(config.path(), local.path(), AutoSwitchMode::Ask, now);
+        assert!(
+            matches!(plan.decision, Decision::Switch { ref to, .. } if to == "c2"),
+            "{:?}",
+            plan.decision
+        );
     }
 
     #[test]
