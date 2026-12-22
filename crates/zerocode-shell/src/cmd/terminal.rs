@@ -664,6 +664,7 @@ fn block_to_turns(
             at_ms: Some(block.started_at_ms),
             tool: None,
             images: Vec::new(),
+            api_error: None,
         }];
     }
     let call_id = format!("pty-{}", block.seq);
@@ -683,6 +684,7 @@ fn block_to_turns(
             facts: None,
         }),
         images: Vec::new(),
+        api_error: None,
     }];
     if !output.is_empty() || block.exit_code.is_some() {
         let result_text = if output.is_empty() {
@@ -709,6 +711,7 @@ fn block_to_turns(
                 facts: None,
             }),
             images: Vec::new(),
+            api_error: None,
         });
     }
     turns

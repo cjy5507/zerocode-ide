@@ -14609,6 +14609,7 @@ function holdHelperTurns(held, turns) {
       seq: held.seq, at: stamp ?? now, fromClock, ...(Number.isFinite(turn.line) && { line: turn.line }),
       ...(Number.isSafeInteger(turn.message_index) && { messageIndex: turn.message_index }),
       ...(typeof turn.session_id === "string" && { sourceSession: turn.session_id }),
+      ...(typeof turn.api_error === "string" && { apiError: turn.api_error }),
       ...(turn.images?.length > 0 && { images: turn.images }) });
     held.seq += 1;
   }
@@ -17001,6 +17002,7 @@ function helperTurnRowNode(run, turn, spoken, cold = false) {
       // not the window's key sink (`rearmKeySink`).
       row.tabIndex = -1;
       row.dataset.keyboardOwner = "true";
+      if (turn.apiError) row.appendChild(refusedAnswerNode(turn.apiError));
     }
     // An answer born far from view waits for its prose (B1).
     if (cold && turn.role === "assistant") shelveBorn(row);
@@ -17016,6 +17018,23 @@ function helperTurnRowNode(run, turn, spoken, cold = false) {
   // 「그림·페이지로 설명」이 이 답의 대화를 찾는 길(t-32787): 단추는 처음 닿을 때 짓는다.
   row.__run = run;
   return row;
+}
+
+/* The line over a CLI's own error where the answer goes (2026-12-22): that no
+ * answer came, why, and what to do next. The CLI's words stand under it — read
+ * as an answer, a usage limit looked like something the agent had said. */
+function refusedAnswerNode(kind) {
+  const [why, next] = kind === "rate_limit"
+    ? [t("worker.refused.limit", "답변 실패 · 사용량 한도"), t("worker.refused.limitNext", "한도가 풀린 뒤 이어서 보내거나 다른 계정이나 모델로 바꾸세요.")]
+    : kind === "authentication_failed"
+      ? [t("worker.refused.login", "답변 실패 · 로그인 만료"), t("worker.refused.loginNext", "터미널에서 다시 로그인한 뒤 이어서 보내세요.")]
+      : [t("worker.refused.other", "답변 실패 · 모델 응답 오류"), t("worker.refused.otherNext", "아래 내용을 확인하고 다시 보내세요.")];
+  const line = document.createElement("p");
+  line.className = "helper-refused";
+  const state = document.createElement("b");
+  state.textContent = why;
+  line.append(iconNode("alert"), state, " ", next);
+  return line;
 }
 
 /* 사람의 말 아래 한 줄(2026-11-08, T3 Code 대비): 포인터나 초점이 그 말에 닿으면
@@ -19571,6 +19590,9 @@ function chatSessionSummary(run) {
   if (standingAskOf(run)) return t("worker.diag.request", "응답 대기 · 요청 내용과 허용 범위를 확인하세요.");
   // Work under way outranks a failure already behind it: the next step is the running command's.
   if (turnOpen(run)) return t("worker.diag.running", "작업 중 · 진행 중인 명령과 대기열을 확인하세요.");
+  if (run.helper.turns.findLast((turn) => turn.role === "user" || turn.role === "assistant")?.apiError) {
+    return t("worker.diag.refused", "답변 실패 · 마지막 답의 안내를 보고 이어서 보내세요.");
+  }
   if (run.status === "failed" || helperTally(run).failed > 0) return t("worker.diag.failed", "실패 기록 있음 · 작업 내역에서 실패한 단계와 결과를 확인하세요.");
   return run.wire ? t("worker.diag.live", "실시간 대화 · 최근 답변과 변경 내용을 확인하세요.")
     : t("worker.diag.ready", "기록 보기 · 최근 답변과 변경 내용을 확인하세요.");

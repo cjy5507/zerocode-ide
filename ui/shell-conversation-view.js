@@ -93,11 +93,18 @@ function toolBodyNode() {
     labelButton(copy, kind === "input" ? t("worker.copyCode", "코드 복사") : t("worker.copyOutput", "출력 복사"));
     // The whole of it, also while only its two ends stand (`dressToolOut`).
     copyOnPress(copy, () => words.__said ?? words.textContent);
-    well.append(words, copy);
+    const cut = document.createElement("p");
+    cut.className = "helper-tool-cut";
+    cut.hidden = true;
+    well.append(words, copy, cut);
     body.appendChild(well);
   }
   return body;
 }
+
+/* How much of a call's input or its result the backend hands the page
+ * (`TOOL_DETAIL_CHARS`, zerocode-core); a longer one ends in `…`. */
+const TOOL_DETAIL_CHARS = 16 * 1024;
 
 /* The body's two sides from the words they carry (`""` hides a side), in
  * `row`'s own body — a step's, when it is opened. */
@@ -110,6 +117,11 @@ function dressToolBody(row, input, output) {
   }
   for (const [well, text] of [[body.children[0], input], [body.children[1], output]]) {
     writeHidden(well, text === "");
+    // The page holds no more than this, and neither does the copy: said, where a lone `…` was the only sign.
+    const cut = text.length > TOOL_DETAIL_CHARS && text.endsWith("…");
+    const note = well.querySelector(":scope > .helper-tool-cut");
+    writeHidden(note, !cut);
+    if (cut) writeTextContent(note, t("worker.toolCut", "앞 {{n}}자까지만 표시 · 복사도 여기까지", { n: TOOL_DETAIL_CHARS.toLocaleString(locale) }));
     const words = well.firstElementChild;
     const content = words.querySelector(".helper-tool-text");
     if (words.classList.contains("helper-tool-output")) {

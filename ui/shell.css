@@ -17892,6 +17892,22 @@ details.worker-command {
   padding: var(--chat-row-pad) 0 var(--space-1);
 }
 
+/* The line over a CLI's own error where the answer goes (`refusedAnswerNode`). */
+.helper-refused {
+  margin: 0 0 var(--space-1);
+  color: var(--ink-chalk);
+  font-size: var(--chat-step-size);
+}
+
+.helper-refused > .icon {
+  margin-right: var(--space-1);
+  vertical-align: text-bottom;
+}
+
+.helper-refused > :is(.icon, b) {
+  color: var(--signal-halt-ink);
+}
+
 /* The window's own note to the agent (t-81525 C3): a thin line across the
  * column with its words in the middle, the words it typed behind 「원문」. */
 .helper-turn.is-window-note {
@@ -19233,6 +19249,14 @@ pre.md-block > .chat-code-deleted { color: var(--syntax-deleted); }
 
 .helper-tool-well[hidden] {
   display: none;
+}
+
+/* Under a side the backend cut: how much of it stands here. */
+.helper-tool-cut {
+  margin: 0;
+  padding: 0 var(--space-2) var(--space-1) var(--chat-tool-label);
+  color: var(--ink-mist);
+  font-size: var(--text-xs);
 }
 
 .helper-tool-well:not([hidden]) ~ .helper-tool-well:not([hidden]) {

@@ -2786,6 +2786,7 @@ mod tests {
             at_ms: None,
             tool: None,
             images: Vec::new(),
+            api_error: None,
         }
     }
 

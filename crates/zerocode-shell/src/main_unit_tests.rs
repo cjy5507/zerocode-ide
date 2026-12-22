@@ -35848,6 +35848,7 @@ mod handoff_code_road {
                     at_ms: Some(1),
                     tool: Some(tool.clone()),
                     images: Vec::new(),
+                    api_error: None,
                 },
                 zerocode_core::transcript::TranscriptTurn {
                     role: "tool_result".into(),
@@ -35855,6 +35856,7 @@ mod handoff_code_road {
                     at_ms: Some(2),
                     tool: Some(tool),
                     images: Vec::new(),
+                    api_error: None,
                 },
             ];
             let ask = zerocode_core::worker_transcript::TranscriptAsk::of(None, None, true);
@@ -44794,6 +44796,7 @@ mod bot_turns {
                 at_ms: None,
                 tool: None,
                 images: Vec::new(),
+                api_error: None,
             }
         }
 

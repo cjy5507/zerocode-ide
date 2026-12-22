@@ -517,6 +517,7 @@ impl WireState {
             at_ms: None,
             tool: None,
             images: Vec::new(),
+            api_error: None,
         });
     }
 
@@ -554,6 +555,7 @@ impl WireState {
                 facts: None,
             }),
             images: Vec::new(),
+            api_error: None,
         });
     }
 
@@ -580,6 +582,7 @@ impl WireState {
                 facts: None,
             }),
             images: Vec::new(),
+            api_error: None,
         });
     }
 

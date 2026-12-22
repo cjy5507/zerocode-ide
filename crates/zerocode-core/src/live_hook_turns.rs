@@ -627,6 +627,7 @@ fn said(role: &str, text: String, at_ms: Option<i64>) -> TranscriptTurn {
         at_ms,
         tool: None,
         images: Vec::new(),
+        api_error: None,
     }
 }
 
