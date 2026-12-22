@@ -49,7 +49,7 @@ String learningRules({required bool styles}) => [
   'note: one fact in one short sentence in the language the person writes in, with calendar dates instead of words like tomorrow.',
   'quote: the exact words of the person that say it, copied from one message.',
   'id: the id of the note this corrects or completes, so that nothing is noted twice; empty for a new note. '
-      'Notes marked as written by the person stay as they are.',
+      'Change or drop a note marked as written by the person only when they ask you to.',
   'When the person asks you to forget something, or a note stopped being true and nothing takes its place, give its id with an empty note.',
 ].join('\n');
 
@@ -69,7 +69,7 @@ String _folded(String text) => text.toLowerCase().replaceAll(RegExp('[\\s"\'“�
 
 /// What of the model's [reply] can be believed: at most [maxLearned] changes,
 /// each resting on words the person did write, none holding a secret, and none
-/// touching a note the person wrote.
+/// touching a note the person wrote unless those words ask for it.
 List<Learned> readLearned(String reply, List<Said> said, List<MemoryNote> notes) {
   final start = reply.indexOf('{');
   final end = reply.lastIndexOf('}');
@@ -92,7 +92,7 @@ List<Learned> readLearned(String reply, List<Said> said, List<MemoryNote> notes)
     if (from == null) continue;
     MemoryNote? target;
     if (id is String && id.isNotEmpty) {
-      target = notes.where((one) => one.id == id && one.auto).firstOrNull;
+      target = notes.where((one) => one.id == id && (one.auto || asksToRemember(from.text))).firstOrNull;
       if (target == null || learned.any((one) => one.target?.id == id)) continue;
     }
     final text = note is String ? sanitizeNote(note) : '';
@@ -114,19 +114,23 @@ final _secretWords = RegExp(
   r'\b(contraseña|clave secreta|código de (verificación|seguridad)|número de (tarjeta|cuenta))',
   caseSensitive: false,
 );
+final _codeWords = RegExp(r'\b(code|key|código|clave)\b|코드|도어락|현관|출입|コード|暗号|门禁|門禁|代码', caseSensitive: false);
 
 /// Whether [text] looks like something that must never be noted by itself.
 bool holdsSecret(String text) {
   final bare = text.replaceAll(_dates, ' ');
-  return _secretWords.hasMatch(bare) || _longNumber.hasMatch(bare) || _token.hasMatch(bare);
+  return _secretWords.hasMatch(bare) || _longNumber.hasMatch(bare) || _token.hasMatch(bare) ||
+      _codeWords.hasMatch(bare) && RegExp(r'\d{4}').hasMatch(bare);
 }
 
 final _asks = RegExp(
-  r"기억해|기억하|기억\s?좀|잊지\s?마|잊어|까먹지|외워|\bremember|\bforget|\bkeep in mind|\bdon't forget|"
-  r'覚えて|覚えと|忘れ|记住|记得|記住|忘掉|忘记|别忘|\brecu[eé]rda|\bacu[eé]rda|\bolvid',
+  r'기억해|기억하|기억\s?좀|잊지\s?마|잊어|까먹지|외워|적어\s?[두둬둔놔놓]|지워|삭제|'
+  r'\bremember|\bforget|\bkeep in mind|\bdelete|\berase|'
+  r'覚えて|覚えと|忘れ|消し|削除|记住|记得|記住|忘掉|忘记|别忘|删|'
+  r'\brecu[eé]rda|\bacu[eé]rda|\bolvid|\bborra|\belimina',
   caseSensitive: false,
 );
 
-/// Whether the person may be waiting to see something kept or dropped. It
-/// only decides how soon the look back comes, never what it keeps.
+/// Whether the person may be waiting to see something kept or dropped. The
+/// look back then comes at once, and may touch a note they wrote.
 bool asksToRemember(String text) => _asks.hasMatch(text);

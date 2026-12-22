@@ -112,9 +112,13 @@ the file after two missed updates.
   start** leads to the other accounts and to pairing.
 - Opening the app or an account again goes on with the conversation you
   left there. Each account keeps its own, so changing the AI hands nothing
-  over. Another key, account or server address starts a new conversation.
-  The phone keeps the newest 200 messages of a conversation. The model
-  receives the recent ones and a summary of the rest.
+  over. Another account or server address starts a new conversation. So does
+  another key, unless the chat is open when you change it. The phone keeps
+  the newest 200 messages of a conversation. The model receives the recent
+  ones and a summary of the rest.
+- A chat you open from **Chat history** goes on with the account it was
+  with. Once that account is signed out you can read the chat, and your next
+  question in it goes to the account in use.
 - **On this phone:** sign in or add an API key. These accounts work even
   when the paired PC is offline. Use **Work** to control PC tasks.
 - **On the paired PC:** after QR pairing and approval on the PC, open the
@@ -259,10 +263,11 @@ new chat is told your latest words as you wrote them.
   question cancels it. The account counts it like any other request.
 - **What it keeps:** at most five notes a time, up to 200 characters each.
   Every note has to rest on words you wrote. The phone itself refuses
-  passwords, codes and long numbers. A note you wrote or edited is never
-  changed by it.
+  passwords, codes and long numbers. It changes or drops a note you wrote or
+  edited only when you ask it to.
 - **What it leaves alone:** chats from before you said yes, except the last
-  day's, and chats from while it was off.
+  day's, chats from while it was off, and messages with text from a file,
+  web page, app or mail in them.
 
 Open **⋯ › Memories** to add, edit or delete a memory. Turn off **Learn
 from chats** to stop the notes, or **Remember me** to keep all memories on
@@ -272,7 +277,7 @@ own switch. At most 3,000 characters of memories go along, those you wrote
 first and then the newest. The screen says how many that is.
 
 Memories and personality are yours, not one account's: they go to
-whichever phone account you use. Chats never cross over to another account.
+whichever phone account you use. No chat is told to another account.
 Google sign-in, guests, teammates and PC agents receive none of this. The
 page shows what the phone just noted and how many memories there are, never
 the list.

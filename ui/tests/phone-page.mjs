@@ -4228,6 +4228,37 @@ export async function testPhonePage(browser, ok) {
           await editor.inputValue() === `초안 ${url} 월,방문 / 1월,10` &&
           !(await sent()).some(m => m.body?.action === "send" || m.path === "openLink") && !phone.faults.length,
           phone.faults.join("\n"));
+
+        // What came from a file, page or mail goes out marked: the phone
+        // never takes it for the person's own words.
+        let turn = 1;
+        const send = async (more) => {
+          await page.locator(".work-private .work-send").click();
+          const now = { ...assistant, ...more, key: `web${++turn}` };
+          await answer(endpoint, 200, { ...now, page: null });
+          await answer(endpoint, 200, { ...now, page: { next: turn, status: "idle", live: "", events: [] } });
+          return (await sent()).filter(m => m.body?.action === "send").at(-1).body.imported;
+        };
+        const pickAgain = async () => {
+          await menu.click();
+          await page.locator("[data-file-action]").click();
+          await answer("pickDocument", 200, { text: "남의 글" });
+        };
+        const marks = [await send()];
+        await editor.fill("내 말");
+        marks.push(await send());
+        await pickAgain();
+        await editor.fill("");
+        await editor.fill("지우고 쓴 내 말");
+        marks.push(await send());
+        await pickAgain();
+        await page.getByRole("button", { name: await said(page, "assistant.newChat"), exact: true }).click();
+        const fresh = { ...assistant, key: `web${++turn}`, scope: "another" };
+        await answer(endpoint, 200, { ...fresh, page: null });
+        await answer(endpoint, 200, { ...fresh, page: { next: 0, status: "idle", live: "", events: [] } });
+        marks.push(await editor.inputValue(), await send({ scope: "another" }));
+        ok("a message with a document in it is marked until it is sent or emptied, also when it moves to a new chat",
+          JSON.stringify(marks) === '[true,null,null,"남의 글",true]' && !phone.faults.length, JSON.stringify([marks, phone.faults]));
       } finally { await phone.close(); }
     });
 
@@ -6773,12 +6804,27 @@ export async function testPhonePage(browser, ok) {
         await change("direct:openrouter");
         const asked = await page.locator(".work-sheet").innerText();
         ok("with a message half written the change is asked first, and it says the chat stays",
-          (await actions("select")).length === 2 && asked.includes(await said(page, "assistant.switchNote")), asked);
+          (await actions("select")).length === 2 && asked.includes(await said(page, "assistant.leaveNote")), asked);
         await page.keyboard.press("Escape");
         await page.locator("dialog.work-sheet").waitFor({ state: "detached" });
         await (await role("assistant.newChat")).click();
         await answer(endpoint, 200, { ...other, scope: "s3", key: "k3", page: null });
         ok("a new chat keeps the message half written", (await field.inputValue()) === "쓰다 만 부탁", await field.inputValue());
+
+        // One from the history goes on with the AI it was with.
+        await answer(endpoint, 200, { ...other, scope: "s3", key: "k3", page: quiet() });
+        await (await role("assistant.threads")).click();
+        await answer(endpoint, 200, { ...other, scope: "s3", key: "k3", page: null,
+          threads: [{ id: "t1", title: "금요일 비행기야", at: NOW - 86_400_000, count: 2, current: false }] });
+        const boards = async () => (await sent()).filter((m) => m.path === "/api/panes").length;
+        const read = await boards();
+        await page.locator('[data-thread="t1"] .work-choice').click();
+        const { providers: _, ...reply } = one;
+        await answer(endpoint, 200, { ...reply, scope: "s4", key: "k4", page: null });
+        ok("a chat from the history brings its own AI, the message half written stays, and the board is read at once",
+          (await page.locator(".work-private .work-picker").innerText()).includes("OpenRouter") &&
+          (await field.inputValue()) === "쓰다 만 부탁" && (await boards()) === read + 1,
+          JSON.stringify({ ai: await page.locator(".work-private .work-picker").innerText(), boards: (await boards()) - read }));
         ok("resuming raised no page errors", !phone.faults.length, phone.faults.join("\n"));
       } finally { await phone.close(); }
     });
@@ -7118,6 +7164,9 @@ export async function testPhonePage(browser, ok) {
         // The phone's own assistant: the same tab, its own 16 KiB.
         await page.locator(".work-picker").click();
         await page.locator(".work-sheet .work-choice").nth(1).click();
+        const leaving = await page.locator(".work-sheet").innerText();
+        ok("a PC's chat closes when it is left, and the question says so",
+          leaving.includes(await said(page, "assistant.switchNote")) && !leaving.includes(await said(page, "assistant.leaveNote")), leaving);
         await page.locator(".work-sheet .work-primary").click();
         // A select as the phone answers it: the name and the limit come with it.
         await answer(endpoint, 200, { direct: true, key: "m1", scope: "s1", agent: "direct:openrouter", name: "자비스",

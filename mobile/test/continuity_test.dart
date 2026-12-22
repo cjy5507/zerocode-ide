@@ -342,21 +342,47 @@ void main() {
       expect(await shown(after), isEmpty);
     });
 
-    test('a chat taken on by another AI is no longer the first one\'s to go on with', () async {
+    test('a chat opened from the history goes on with the AI it was with', () async {
       final direct = await signedIn([router, openAi]);
       direct.select(DirectProvider.openRouter.id);
       await say(direct, 'Told to the first', 'Yes.');
       final id = ((await post(direct, {'action': 'threads'}))['threads'] as List).single['id'];
       direct.select(DirectProvider.openAiApi.id);
-      await post(direct, {'action': 'openThread', 'id': id});
       await say(direct, 'Told to the second', 'Yes.');
 
-      direct.select(DirectProvider.openRouter.id);
-      expect(await shown(direct), isEmpty);
-      await say(direct, 'Hello again', 'Yes.');
-      expect(asked(provider), ['Hello again']);
+      final opened = await post(direct, {'action': 'openThread', 'id': id});
+      expect(opened['agent'], DirectProvider.openRouter.id);
+      expect(opened, contains('teamProfiles'), reason: 'all the page needs to draw another AI');
+      expect(await shown(direct), ['Told to the first', 'Yes.']);
+      expect(await shown(await restart()), ['Told to the first', 'Yes.'], reason: 'this is where the person is now');
+      await say(direct, 'Go on', 'Sure.');
+      expect(asked(provider), ['Told to the first', 'Go on']);
       direct.select(DirectProvider.openAiApi.id);
-      expect(await shown(direct), hasLength(4));
+      expect(await shown(direct), ['Told to the second', 'Yes.']);
+    });
+
+    test('one whose account is gone is there to read, and only the next question hands it over', () async {
+      final direct = await signedIn([router, openAi]);
+      direct.select(DirectProvider.openRouter.id);
+      await say(direct, 'Told to the first', 'Yes.');
+      final id = ((await post(direct, {'action': 'threads'}))['threads'] as List).single['id'];
+      direct.select(DirectProvider.openAiApi.id);
+      await say(direct, 'Told to the second', 'Yes.');
+      await direct.disconnect(DirectProvider.openRouter);
+
+      for (final act in [
+        {'action': 'openThread', 'id': id},
+        {'action': 'deleteThread', 'id': id},
+        {'action': 'restoreThread', 'id': id},
+      ]) {
+        expect((await post(direct, act))['agent'], DirectProvider.openAiApi.id);
+      }
+      expect(await shown(direct), ['Told to the first', 'Yes.']);
+      await settle();
+      expect(await shown(await restart()), ['Told to the second', 'Yes.'], reason: 'reading moved nothing');
+      await say(direct, 'Go on', 'Sure.');
+      expect(asked(provider), ['Told to the first', 'Go on']);
+      expect(await shown(await restart()), ['Told to the first', 'Yes.', 'Go on', 'Sure.']);
     });
   });
 
@@ -394,6 +420,15 @@ void main() {
     final kept = await AssistantThreadStore(vault).load();
     expect(kept.threads.map((one) => one.title), unorderedEquals(['Kept from before', 'Written since']));
     expect(((await post(direct, {'action': 'threads'}))['threads'] as List), hasLength(2));
+
+    // A search reads them too, but only for itself.
+    final store = AssistantThreadStore(vault);
+    vault.failRead = true;
+    final started = await store.load();
+    vault.failRead = false;
+    expect(await store.search('Kept'), hasLength(1));
+    await store.save(started);
+    expect((await AssistantThreadStore(vault).load()).threads, hasLength(2));
   });
 
   test('the conversation an AI has open is not the one dropped to make room', () async {
@@ -467,6 +502,14 @@ void main() {
     await post(after, {'action': 'clearThread'});
     await settle();
     expect(await shown(await restart()), isEmpty, reason: 'clearing it brings no older one up');
+
+    // The last one was with an account the book cannot name.
+    ((old['threads'] as List).cast<Map>()..sort((a, b) => (b['at'] as int) - (a['at'] as int))).first.remove('owner');
+    vault.data[AssistantThreadStore.key] = jsonEncode(old);
+    final asks = await restart();
+    expect(asks.describe()['agent'], isNull, reason: 'an older chat does not pass for the last one');
+    asks.select(DirectProvider.openAiApi.id);
+    expect(await shown(asks), ['An older one']);
   });
 
   group('the app opens on the conversation', () {
@@ -573,6 +616,29 @@ void main() {
       unawaited(rig.controller.start());
       await tester.pump(const Duration(milliseconds: 10));
       expect(rig.controller.phase, isA<Start>());
+    });
+
+    testWidgets('a keychain that answers late still brings the sign-ins, the chats and the memories', (tester) async {
+      await tester.runAsync(() async {
+        final before = await signedIn([router]);
+        before.select(DirectProvider.openRouter.id);
+        await say(before, 'Said before', 'Yes.');
+        await before.memory!.save('Vegetarian');
+      });
+      final rig = Rig(saved: vault.data, direct: build);
+      addTearDown(rig.controller.dispose);
+      rig.vault.holdRead = Completer<void>();
+      unawaited(rig.controller.start());
+      await tester.pump(const Duration(seconds: 4));
+      final direct = rig.controller.direct!;
+      expect(direct.credentials.containsKey(DirectProvider.openRouter), isFalse);
+      var told = 0;
+      direct.addListener(() => told++);
+      rig.vault.holdRead!.complete();
+      await tester.runAsync(settle);
+      expect(direct.credentials.containsKey(DirectProvider.openRouter), isTrue);
+      expect(direct.memory!.count, 1);
+      expect(told, greaterThan(0), reason: 'the start screen draws them');
     });
 
     testWidgets('a keychain that never answers does not keep the app from opening', (tester) async {

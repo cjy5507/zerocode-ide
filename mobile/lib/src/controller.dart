@@ -340,9 +340,10 @@ class AppController extends ChangeNotifier {
     // are read before it. A keychain that hangs does not keep the PC waiting.
     final direct = _direct;
     if (direct != null) {
-      try {
-        if (await direct.loadChats().timeout(const Duration(seconds: 3))) unawaited(direct.loadRest());
-      } catch (_) {}
+      final chats = direct.loadChats().catchError((_) => false);
+      // The rest follows, however late the keychain answers.
+      unawaited(chats.then((read) async => read ? await direct.loadRest() : null));
+      await chats.timeout(const Duration(seconds: 3), onTimeout: () => false);
     }
     final SavedPairing? saved;
     try {

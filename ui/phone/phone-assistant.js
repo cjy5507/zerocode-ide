@@ -133,6 +133,8 @@ self.phoneAssistant = function phoneAssistant(context) {
   // one waits until the phone has let go.
   let stopping = Promise.resolve();
   let text = "";
+  // A mail, page or file went into the draft: what goes out is not all theirs.
+  let imported = false;
   let turns = [];
   let live = "";
   let failure = "";
@@ -392,7 +394,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     drawn = new WeakMap();
     measuredDraft = null;
     live = text = failure = tool = "";
-    literalDraft = false;
+    literalDraft = imported = false;
     liveVia = null;
     compacting = false;
     activitySteps = [];
@@ -595,12 +597,14 @@ self.phoneAssistant = function phoneAssistant(context) {
     const toIde = !!provider && isPairedIdeId(provider.id);
     const resume = toIde && provider.id === binding?.pendingProvider;
     const hadChat = !!chosen();
+    // The phone keeps its own chats; a PC begins anew when chosen again.
+    const kept = isDirectId(binding?.agent);
     const headingKey = toIde
       ? (hadChat ? "assistant.switchIdeTitle" : "assistant.useIdeTitle")
-      : "assistant.switch";
+      : kept ? "assistant.leave" : "assistant.switch";
     const noteText = toIde
       ? t(hadChat ? "assistant.switchIdeNote" : "assistant.useIdeNote", { name: provider.name })
-      : t("assistant.switchNote");
+      : t(kept ? "assistant.leaveNote" : "assistant.switchNote");
     const seq = ++pickerSeq;
     const confirmBtn = button("work-primary", providerDisplayName(provider), () => {
       if (seq !== pickerSeq || !binding || snap.gen !== generation ||
@@ -1167,6 +1171,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       if (!text.trim() || (typeof literalDraft === "string" && !text.startsWith(literalDraft)) ||
           (literalDraft === true && !/[@＠]/.test(text))) literalDraft = false;
       if (pickedSkill && !text.startsWith(pickedSkill)) pickedSkill = "";
+      if (!text.trim()) imported = false;
       skillDismissed = false;
       failure = "";
       paintInput();
@@ -1993,6 +1998,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     if (liveVoice || listening) stopAudio();
     dismiss();
     text = editor.value = merged;
+    imported = true;
     failure = "";
     paintInput();
     editor.focus();
@@ -4710,12 +4716,15 @@ self.phoneAssistant = function phoneAssistant(context) {
   function adoptThread(value) {
     const { page: _, threads: __, ...rest } = value;
     // What is half written is the person's: it comes along.
-    const draft = text;
+    const draft = [text, imported];
     clear();
-    text = draft;
-    binding = { ...binding, ...rest, name: named(value) };
+    [text, imported] = draft;
+    // One that was with another AI brings that AI, and what it can do.
+    const { providers, nameMax } = binding, moved = value.agent && value.agent !== binding.agent;
+    binding = { ...(moved ? { providers, nameMax } : binding), ...rest, name: named(value) };
     render();
     void read();
+    if (moved) void refresh();
   }
 
   // One conversation action at a time; a reply that names another
@@ -5650,6 +5659,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       key: binding.key,
       text: words,
       ...(photo ? { photo: photo.data } : {}),
+      ...(imported && binding.direct ? { imported } : {}),
       ...(options.voiceTurn === true && binding?.direct ? { voiceTurn: true } : {}),
       ...(address?.natural ? { byName: true } : {}),
       ...(options.screenUrl ? { screenUrl: options.screenUrl } : {}),
@@ -5671,7 +5681,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       waiting = true;
       if (spoken === "reply") reply = { from: turns.length, said: 0, spoke: false, fenced: false, code: false };
       liveVia = address?.targets[0]?.id;
-      literalDraft = false;
+      literalDraft = imported = false;
       text = editor.value = "";
       nextChoice = "";
       removePhoto();

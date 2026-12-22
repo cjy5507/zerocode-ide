@@ -101,7 +101,7 @@ class _PersonalizationState extends State<PersonalizationScreen> {
           decoration: InputDecoration(
             hintText: word(soul ? 'example' : 'noteHint'),
             hintMaxLines: 4,
-            helperText: soul ? word('soulShare') : null,
+            helperText: soul ? word(initial.isEmpty || preferences.usePersonal ? 'soulShare' : 'soulOff') : null,
             helperMaxLines: 4,
           ),
         ),
@@ -116,7 +116,7 @@ class _PersonalizationState extends State<PersonalizationScreen> {
     );
     if (!mounted || value == null || value == initial) return;
     if (soul) {
-      _set({'soul': value, if (initial.isEmpty) ..._useSoul(true)});
+      _set({'soul': value, if (initial.isEmpty && !preferences.usePersonal) ..._useSoul(true)});
     } else if (value.isNotEmpty) {
       await _save(() async {
         // A note that went away while the person wrote is kept as a new one.

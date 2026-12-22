@@ -334,7 +334,7 @@ class AssistantMemoryStore {
 
   /// Makes the changes that still hold: the person may have switched this off,
   /// emptied the notes or edited one meanwhile, and nothing they wrote makes
-  /// room. What it did comes back, for [unlearn].
+  /// room. A note of theirs stays theirs. What it did comes back, for [unlearn].
   Future<List<NoteChange>> learn(List<Learned> learned, bool Function() current) => _serial.run(() async {
     await _read();
     if (!current() || !_preferences.notices) return const [];
@@ -342,12 +342,12 @@ class AssistantMemoryStore {
     final changes = <NoteChange>[];
     for (final (:target, :text, :at) in learned) {
       if (at <= _preferences.remember! || notes.any((note) => note.text == text)) continue;
-      final place = notes.indexWhere((note) => note.auto && note.id == target?.id && note.text == target?.text);
+      final place = notes.indexWhere((note) => note.id == target?.id && note.text == target?.text);
       if (place < 0 && (target != null || notes.length >= maxNotes)) continue;
       final before = place < 0 ? null : notes.removeAt(place);
       final after = text.isEmpty
           ? null
-          : MemoryNote(before?.id ?? _newId(), text, _clock().millisecondsSinceEpoch, auto: true);
+          : MemoryNote(before?.id ?? _newId(), text, _clock().millisecondsSinceEpoch, auto: before?.auto ?? true);
       if (after != null) notes.add(after);
       changes.add((before: before, after: after));
     }
@@ -538,6 +538,7 @@ class AssistantThread {
           'via': ?entry['via'],
           'mentions': ?entry['mentions'],
           if (entry['byName'] == true) 'byName': true,
+          if (entry['imported'] == true) 'imported': true,
         });
       }
     }
@@ -576,6 +577,7 @@ class AssistantThread {
               if (entry['role'] == 'user' && entry['teamLead'] is String) 'teamLead': entry['teamLead'],
               if (entry['via'] is String) 'via': entry['via'],
               if (entry['byName'] == true) 'byName': true,
+              if (entry['imported'] == true) 'imported': true,
               if (entry['role'] == 'user' && entry['mentions'] is List)
                 'mentions': (entry['mentions'] as List).whereType<String>().take(DirectProvider.values.length).toList(),
             },
@@ -766,13 +768,19 @@ class AssistantThreadStore {
   bool _read = false;
 
   Future<ThreadBook> load() async {
+    final book = await _load();
+    if (book != null) _read = true;
+    return book ?? ThreadBook();
+  }
+
+  /// What the keychain holds, or null while it cannot say.
+  Future<ThreadBook?> _load() async {
     final String? text;
     try {
       text = await _vault.read(key);
     } catch (_) {
-      return ThreadBook();
+      return null;
     }
-    _read = true;
     final record = _decode(text);
     if (record is! Map || record['v'] != 1) return ThreadBook();
     final tools = record['tools'] is Map ? record['tools'] as Map : const {};
@@ -818,8 +826,9 @@ class AssistantThreadStore {
     if (!_read) {
       // A locked keychain is not an empty one: take in what it holds before
       // the first write, and write nothing while it still cannot say.
-      final kept = await load();
-      if (!_read) return false;
+      final kept = await _load();
+      if (kept == null) return false;
+      _read = true;
       book.adopt(kept);
     }
     final open = book.open.values.toSet();
@@ -861,7 +870,7 @@ class AssistantThreadStore {
         .where((token) => token.isNotEmpty)
         .toList();
     if (tokens.isEmpty || limit <= 0) return const [];
-    final book = await load();
+    final book = await _load() ?? ThreadBook();
     final sorted = [...book.threads.where(where ?? (_) => true)]..sort((a, b) => b.at.compareTo(a.at));
     final hits = <Map<String, String>>[];
     for (final thread in sorted) {

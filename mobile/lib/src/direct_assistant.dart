@@ -1738,13 +1738,14 @@ class DirectAssistantService extends ChangeNotifier {
   }
 
   // A book kept before it said what was open: the newest conversation an
-  // account alone wrote says it.
+  // account alone wrote says it, and the newest of all which AI comes up.
   void _findOpen() {
     if (_book.agent != null) return;
-    for (final thread in [..._book.threads]..sort((a, b) => b.at.compareTo(a.at))) {
+    final threads = [..._book.threads]..sort((a, b) => b.at.compareTo(a.at));
+    for (final thread in threads) {
       for (final provider in _credentials.keys) {
         if (thread.owner == null || thread.owner != _threadOwner(thread, provider)) continue;
-        _book.agent ??= provider.id;
+        if (thread == threads.first) _book.agent = provider.id;
         _book.open.putIfAbsent(provider.id, () => thread.id);
         thread.account = _accountOf(thread, _credentials[provider]);
       }
@@ -2603,10 +2604,12 @@ class DirectAssistantService extends ChangeNotifier {
       case 'openThread':
         final thread = _book.threads.where((one) => one.id == body['id']).firstOrNull;
         if (thread == null) return _refuse('thread-gone');
-        _begin(thread);
+        // It goes on with the AI it was with. One whose account is gone is
+        // here to be read: only the next question hands it to this AI.
+        _show(_credentials.keys.where((one) => _isWith(thread, one)).firstOrNull ?? _agent, thread);
         _keepOpen();
         _persist();
-        return _ok(null);
+        return _ok(null, {..._access(), ..._teamDirectory()});
       case 'deleteThread':
         return _deleteThread(body['id']);
       case 'restoreThread':
@@ -2718,6 +2721,10 @@ class DirectAssistantService extends ChangeNotifier {
     ]))).toString();
   }
 
+  // Whether [provider]'s account wrote in [thread] last.
+  bool _isWith(AssistantThread thread, DirectProvider? provider) =>
+      thread.account != null && thread.account == _accountOf(thread, _credentials[provider]);
+
   /// [thread] on screen from here: the stream and any card of the one
   /// before end, and the page reads it again from its start.
   void _begin(AssistantThread thread) {
@@ -2774,13 +2781,13 @@ class DirectAssistantService extends ChangeNotifier {
   /// Google resumes only text its account has already seen.
   AssistantThread? _leftOpen() {
     final thread = _book.threads.where((one) => one.id == _book.open[_agent?.id]).firstOrNull;
-    if (thread == null || thread.account != _accountOf(thread, _credentials[_agent])) return null;
+    if (thread == null || !_isWith(thread, _agent)) return null;
     return _localResults && !_sameOwner(thread) ? null : thread;
   }
 
   void _keepOpen() {
     final agent = _agent;
-    if (agent == null) return;
+    if (agent == null || !_isWith(_thread, agent)) return;
     _book.agent = agent.id;
     _book.open[agent.id] = _thread.id;
   }
@@ -2806,13 +2813,14 @@ class DirectAssistantService extends ChangeNotifier {
   void leave() => _show(null);
 
   // What was on screen ends here, its stream and any card with it.
-  void _show(DirectProvider? provider) {
+  void _show(DirectProvider? provider, [AssistantThread? thread]) {
     if (provider != _agent) {
       _resetScreenTarget();
       _lookingBack?.cancel();
+      _failedFor = 0;
     }
     _agent = provider;
-    _begin(_leftOpen() ?? _blank());
+    _begin(thread ?? _leftOpen() ?? _blank());
   }
 
   /// The words a conversation begins with, fixed at its first message: the
@@ -2958,12 +2966,13 @@ class DirectAssistantService extends ChangeNotifier {
   // None of them moves while this one is open, so the model reads the same
   // words from question to question.
   String _recentTalks() {
-    final account = _credentials[_agent];
-    final unread = _unread().where((one) => one.thread != _thread).toList();
+    final unread = [
+      if (_memory?.preferences.notices == true) ..._unread().where((one) => one.thread != _thread),
+    ];
     final fresh = {for (final one in unread.reversed.take(10)) (one.thread, one.at)};
     final lines = <String>[];
     for (final thread in [..._book.threads]..sort((a, b) => b.at.compareTo(a.at))) {
-      if (thread == _thread || thread.account == null || thread.account != _accountOf(thread, account)) continue;
+      if (thread == _thread || !_isWith(thread, _agent)) continue;
       final asked = _asked(thread).toList();
       if (asked.isEmpty) continue;
       final day = DateTime.fromMillisecondsSinceEpoch(thread.at).toIso8601String().substring(0, 10);
@@ -3787,20 +3796,21 @@ class DirectAssistantService extends ChangeNotifier {
   /// in the order it was said.
   List<Said> _unread() {
     final since = _memory?.preferences.remember ?? 0;
-    final account = _credentials[_agent];
-    if (since == 0 || account == null || _localResults) return const [];
+    if (since == 0 || _localResults) return const [];
     return [
       for (final thread in _book.threads)
-        if (thread.account != null && thread.account == _accountOf(thread, account))
+        if (_isWith(thread, _agent))
           for (final entry in _asked(thread))
             if (entry case {'text': final String text, 'at': final int at} when at > since && at > thread.reviewed)
               (thread: thread, text: text, at: at),
     ]..sort((a, b) => a.at.compareTo(b.at));
   }
 
-  /// What the person said in [thread] to the account it is with, not to a guest.
-  Iterable<Map<String, Object?>> _asked(AssistantThread thread) =>
-      thread.log.where((entry) => entry['role'] == 'user' && !entry.containsKey('via'));
+  /// What the person said in [thread] to the account it is with: not to a
+  /// guest, and not with a mail, page or file they put into the message.
+  Iterable<Map<String, Object?>> _asked(AssistantThread thread) => thread.log.where(
+    (entry) => entry['role'] == 'user' && !entry.containsKey('via') && !entry.containsKey('imported'),
+  );
 
   /// Looks back once the chat has been quiet for a while, or at once when the
   /// person asked to remember something. Their next question ends it.
@@ -3854,11 +3864,13 @@ class DirectAssistantService extends ChangeNotifier {
       // A conversation deleted meanwhile leaves nothing behind.
       said.removeWhere((one) => !_book.threads.contains(one.thread));
       final changes = await memory.learn(readLearned(answer, said, notes), () => !abort.cancelled);
+      if (abort.cancelled && changes.isEmpty) return;
       for (final one in said) {
         one.thread.reviewed = one.at;
       }
       _persist();
-      if (changes.isNotEmpty) _noted = (at: unread.last.at, changes: changes);
+      // One more look back before the next question adds to what it shows.
+      if (changes.isNotEmpty) _noted = (at: said.last.at, changes: [...?_receipt?.changes, ...changes]);
     } catch (_) {
       if (!abort.cancelled) _failedFor = unread.last.at;
     } finally {
@@ -4056,8 +4068,8 @@ class DirectAssistantService extends ChangeNotifier {
     // Turn 1 fixes the conversation's words; it joins the kept list.
     if (!_localResults) _thread.system ??= _frozenSystem();
     if (!_book.threads.contains(_thread)) _book.threads.add(_thread);
-    _keepOpen();
     _thread.account = _accountOf(_thread, _credentials[_agent]);
+    _keepOpen();
     _thread.at = _now;
     final owner = _threadOwner(_thread);
     if (_log.isEmpty) {
@@ -4074,6 +4086,7 @@ class DirectAssistantService extends ChangeNotifier {
       'via': ?guest?.id,
       if (addressed is List) 'mentions': List<String>.of(addressed.cast<String>()),
       if (addressed is List && body['byName'] == true) 'byName': true,
+      if (body['imported'] == true) 'imported': true,
     });
     _summarized = false;
     if (guest == null) _history.add(question);

@@ -467,9 +467,9 @@ void main() {
     addTearDown(resumed.dispose);
     await resumed.load();
     resumed.select(a.id);
-    expect((await post(resumed, {'action': 'openThread', 'id': id}))['teamPreset'], isNull);
-    resumed.select(lead.id);
+    expect((await post(resumed, {'action': 'newThread'}))['teamPreset'], isNull);
     expect((await post(resumed, {'action': 'openThread', 'id': id}))['teamPreset'], expected);
+    expect(resumed.agent, lead.id);
     final off = {...expected, 'enabled': false};
     expect((await post(resumed, {'action': 'setTeam', 'team': null}))['teamPreset'], off);
     expect((await AssistantThreadStore(vault).load()).teams[lead.id], off);

@@ -238,6 +238,19 @@ void main() {
       expect(await told(direct), isNot(anyOf(contains('Jeju'), contains('Moving'))), reason: 'another account');
     });
 
+    test('with learning off a new conversation hears only how the others began and ended', () async {
+      final direct = await start([router]);
+      await decide(direct, true);
+      for (final words in ['Moving house', 'It is on the third floor', 'Which movers are cheap?']) {
+        await say(direct, words);
+      }
+      await post(direct, {'action': 'newThread'});
+      expect(await told(direct), contains('third floor'), reason: 'said since the last look back');
+      await set(direct, {'learn': false});
+      await post(direct, {'action': 'newThread'});
+      expect(await told(direct), allOf(contains('Moving house'), contains('cheap?'), isNot(contains('third floor'))));
+    });
+
     test('a deleted conversation is gone from what the model knows at once', () async {
       final direct = await start([router]);
       await decide(direct, true);
@@ -365,10 +378,24 @@ void main() {
 
       await tester.tap(find.text(word('custom')));
       await tester.pumpAndSettle();
+      expect(find.text(word('soulShare')), findsNothing, reason: 'it goes nowhere while it is off');
       await tester.enterText(find.byType(TextFormField), 'Call me captain.');
       await tester.tap(find.text('Save'));
       await tester.pumpAndSettle();
       expect(store.preferences.usePersonal, isFalse, reason: 'switched off by the person');
+    });
+
+    testWidgets('a first soul leaves the notes going along that went along before', (tester) async {
+      await AssistantMemoryStore(vault).configure(const AssistantPreferences(usePersonal: true));
+      await open(tester, memories: false);
+      expect(store.preferences.useNotes, isTrue);
+      await tester.tap(find.text(word('custom')));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextFormField), 'Be brief.');
+      await tester.tap(find.text('Save'));
+      await tester.pumpAndSettle();
+      expect(store.preferences.soul, 'Be brief.');
+      expect(store.preferences.useNotes, isTrue);
     });
 
     testWidgets('what the person writes is kept even when the note went away meanwhile', (tester) async {
