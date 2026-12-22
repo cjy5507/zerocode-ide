@@ -1081,13 +1081,13 @@ pub(crate) fn apply_codex_account_switch(
 /// after. What a pane renewed goes home first: left there it counts as somebody
 /// else's once the login has changed, and new panes go on running as them. What
 /// the login became is put there at once, because a zo runs on the copy it finds
-/// there and asks nobody to fill it. Where it is the login in use, the bar's figure
-/// is dropped and the zo panes already open are told: a zo holds the login it was
-/// started with until then. A saved account in use has not moved.
+/// there and asks nobody to fill it. The bar's figure is dropped where it was this
+/// login's: a saved account in use has not moved. Answers whether this login is the
+/// one in use.
 fn change_own_codex_login(
     state: &AppState,
     change: impl FnOnce() -> Result<(), String>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let in_step = || {
         let _ = hooks::sync_agent_auth(
             state.config_root(),
@@ -1098,15 +1098,16 @@ fn change_own_codex_login(
     in_step();
     change()?;
     in_step();
-    if active_codex_account_id(state.config_root()).is_none() {
+    let in_use = active_codex_account_id(state.config_root()).is_none();
+    if in_use {
         clear_codex_usage_cache(state.local_data_root());
-        announce_account_switch(state, Provider::OpenAi);
     }
-    Ok(())
+    Ok(in_use)
 }
 
 /// Log the machine's own Codex login in again — the row that names no
-/// managed account. The CLI owns the browser round trip; this side waits.
+/// managed account. The CLI owns the browser round trip; this side waits. The zo
+/// panes already open are told: a zo holds the login it was started with until then.
 #[tauri::command(async)]
 pub(crate) async fn relogin_codex_login(
     app: AppHandle,
@@ -1115,16 +1116,19 @@ pub(crate) async fn relogin_codex_login(
     let program = program_of(AgentKind::Codex)?;
     let handle = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        change_own_codex_login(&handle.state::<AppState>(), || {
-            codex_accounts::relogin_system(&program)
-        })
+        let state = handle.state::<AppState>();
+        if change_own_codex_login(&state, || codex_accounts::relogin_system(&program))? {
+            announce_account_switch(&state, Provider::OpenAi);
+        }
+        Ok::<(), String>(())
     })
     .await
     .map_err(|error| error.to_string())??;
     Ok(codex_login_moved(&app, &state))
 }
 
-/// Log the machine's own Codex login out, through `codex logout`.
+/// Log the machine's own Codex login out, through `codex logout`. No open zo is told:
+/// one that finds no login moves to an API key it holds, and spends it unasked.
 #[tauri::command(async)]
 pub(crate) fn logout_codex_login(
     app: AppHandle,

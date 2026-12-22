@@ -1637,10 +1637,10 @@ const stubBackend = ({ boot, pollers }) => {
     // and one difference that is the point of the surface: `active: null` is a
     // real state here — the machine's own `~/.codex` login — so the mock has to
     // be able to be in it.
-    codex_account_list: () => window.__CODEX_ACCOUNTS__ ?? { accounts: [], can_add: true },
-    add_codex_account: () => window.__CODEX_ACCOUNTS__ ?? { accounts: [], can_add: true },
-    relogin_codex_login: () => window.__CODEX_ACCOUNTS__ ?? { accounts: [], can_add: true },
-    logout_codex_login: () => window.__CODEX_ACCOUNTS__ ?? { accounts: [], can_add: true },
+    codex_account_list: () => window.__CODEX_ACCOUNTS__ ?? { accounts: [], system_home: "~/.codex", can_add: true },
+    add_codex_account: () => window.__CODEX_ACCOUNTS__ ?? { accounts: [], system_home: "~/.codex", can_add: true },
+    relogin_codex_login: () => window.__CODEX_ACCOUNTS__ ?? { accounts: [], system_home: "~/.codex", can_add: true },
+    logout_codex_login: () => window.__CODEX_ACCOUNTS__ ?? { accounts: [], system_home: "~/.codex", can_add: true },
     select_codex_account: (args) => {
       window.__CODEX_ACCOUNTS__ = { ...window.__CODEX_ACCOUNTS__, active: args.id ?? undefined };
       return window.__CODEX_ACCOUNTS__;

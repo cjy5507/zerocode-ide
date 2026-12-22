@@ -2907,7 +2907,7 @@ class StatefulBackend {
       }
       case "verify_claude_accounts": return [];
       case "verify_codex_accounts": return [];
-      case "codex_account_list": return clone(this.codexAccounts ?? { accounts: [], can_add: true });
+      case "codex_account_list": return clone(this.codexAccounts ?? { accounts: [], system_home: "~/.codex", can_add: true });
       case "codex_account_usage":
         return clone({
           accounts: (this.codexAccounts?.accounts ?? []).map((row) => ({
@@ -3096,8 +3096,8 @@ class StatefulBackend {
         }
         return clone(this.cliLogins);
       }
-      case "relogin_codex_login": return { accounts: [], can_add: true };
-      case "logout_codex_login": return { accounts: [], can_add: true };
+      case "relogin_codex_login": return { accounts: [], system_home: "~/.codex", can_add: true };
+      case "logout_codex_login": return { accounts: [], system_home: "~/.codex", can_add: true };
       case "hooks_report": return { enabled: true, listening: true, agents: [] };
       case "skills_list":
       case "skills_rescan": return { families: [], sources: [], agents: [], required: [], policy: { terminal_rows: 24, terminal_cols: 96 }, evidence_scope: "hooks-only" };
