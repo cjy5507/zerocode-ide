@@ -695,7 +695,7 @@ pub(crate) fn collect_codex_options(codex: &CodexAccountsReport) -> Vec<BotAccou
             signed_in: true,
             active: codex.active.is_none(),
             is_system: true,
-            home_label: Some(format!("~/{}", crate::codex_accounts::SYSTEM_HOME_DIR)),
+            home_label: Some(crate::codex_accounts::system_home_label()),
             auth_kind: codex.system_kind.map(str::to_string),
         });
     }

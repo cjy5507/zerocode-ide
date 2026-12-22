@@ -106,6 +106,14 @@ pub(crate) fn system_home() -> Option<PathBuf> {
     crate::person_home::person_home().map(|home| zerocode_hookd::codex_install::system_home(&home))
 }
 
+/// [`system_home`] as the window writes it.
+pub(crate) fn system_home_label() -> String {
+    system_home().map_or_else(
+        || format!("~/{SYSTEM_HOME_DIR}"),
+        |own| crate::cli_login::with_tilde_in(&own, crate::person_home::person_home().as_deref()),
+    )
+}
+
 /// The single shared Codex runtime home every ZeroCode session runs in.
 pub fn runtime_home(local_data_root: &Path) -> PathBuf {
     zerocode_hookd::codex_mirror::Home::under(local_data_root)
@@ -472,9 +480,10 @@ fn refuse_custom_provider_carry() -> Result<(), String> {
         return Ok(());
     };
     Err(format!(
-        "`~/{SYSTEM_HOME_DIR}/config.toml` 이 `model_provider = \"{named}\"` 를 지정하고 있습니다. \
+        "`{}/config.toml` 이 `model_provider = \"{named}\"` 를 지정하고 있습니다. \
          그 설정이 새 계정의 홈으로 함께 옮겨지면 방금 만든 OAuth 자격 증명이 쓰이지 않습니다. \
-         그 줄을 지우거나 주석 처리한 뒤 다시 추가해 주세요 — 설정 파일은 건드리지 않았습니다."
+         그 줄을 지우거나 주석 처리한 뒤 다시 추가해 주세요 — 설정 파일은 건드리지 않았습니다.",
+        system_home_label()
     ))
 }
 

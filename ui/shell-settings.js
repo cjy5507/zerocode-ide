@@ -5626,7 +5626,7 @@ const ACCOUNT_PROVIDERS = [
           title: t("settings.accounts.logoutAsk", "이 기계의 로그인을 로그아웃할까요?"),
           body: t(
             "settings.accounts.logoutBody",
-            "~/.codex의 자격 증명이 지워집니다. 추가한 계정들은 그대로입니다.",
+            "이 기계의 Codex 로그인이 지워져 터미널의 codex도 로그아웃됩니다. 추가한 계정들은 그대로입니다.",
           ),
           confirm: t("settings.accounts.logout", "로그아웃"),
         }, (hand) => invoke("logout_codex_login", undefined, { hand })),
@@ -5634,7 +5634,7 @@ const ACCOUNT_PROVIDERS = [
       return {
         under: signedIn
           ? who || t("settings.codexAccounts.systemKey", "API 키 로그인 — 이름이 없습니다")
-          : t("settings.codexAccounts.systemNone", "~/.codex에 로그인이 없습니다"),
+          : t("settings.codexAccounts.systemNone", "이 기계에 Codex 로그인이 없습니다"),
         alarmed: !signedIn,
         actions: [reloginAction(codex, ""), ...(signedIn ? [logout] : [])],
       };

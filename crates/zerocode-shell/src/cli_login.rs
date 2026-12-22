@@ -2141,7 +2141,7 @@ fn standing(
 
 /// `$HOME/x` as `~/x`, for a caption. Anything not under the home is shown
 /// as it is.
-fn with_tilde_in(path: &Path, home: Option<&Path>) -> String {
+pub(crate) fn with_tilde_in(path: &Path, home: Option<&Path>) -> String {
     let shown = path.display().to_string();
     match home {
         Some(home) => match path.strip_prefix(home) {

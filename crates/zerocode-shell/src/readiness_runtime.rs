@@ -520,8 +520,8 @@ fn openai_witness(
                 AuthKind::None => "none",
             };
             let whose = match whose {
-                codex_accounts::CodexHomeKind::Account => "account home",
-                codex_accounts::CodexHomeKind::System => "~/.codex",
+                codex_accounts::CodexHomeKind::Account => "account home".to_string(),
+                codex_accounts::CodexHomeKind::System => codex_accounts::system_home_label(),
             };
             (
                 if matches!(kind, AuthKind::None) {
