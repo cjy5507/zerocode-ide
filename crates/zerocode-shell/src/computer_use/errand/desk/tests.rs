@@ -349,6 +349,38 @@ fn background_walk_keeps_its_mode_and_stops_after_foreground_changes() {
     }
 }
 
+/// A refused input is not the person changing the app in front: the walk's
+/// answer says `interrupted` of that alone.
+#[test]
+fn a_refused_background_input_does_not_say_the_app_in_front_changed() {
+    let road = Road::new(|verb| match verb {
+        "observe" => ok(&desktop_form_answer().to_string()),
+        _ => refused(),
+    });
+    let mut send = road.road();
+    let mut world = GoalWorld::new(
+        &mut send,
+        Aim::App {
+            name: "Fixture".into(),
+        },
+        Seen::default(),
+        None,
+        60_000,
+        0,
+    )
+    .background(true)
+    .given(Some("query".into()));
+    world.look().unwrap();
+    assert!(!world.press(1));
+    assert!(matches!(world.type_into(1, "Search"), Typed::Refused(_)));
+    assert_eq!(
+        road.said.borrow().len(),
+        3,
+        "both inputs reached their door"
+    );
+    assert!(!world.background_interrupted());
+}
+
 #[test]
 fn background_field_input_keeps_its_pin_and_has_no_focus_click() {
     let road = Road::new(|verb| match verb {

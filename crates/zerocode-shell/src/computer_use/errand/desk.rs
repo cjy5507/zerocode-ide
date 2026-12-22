@@ -951,10 +951,13 @@ impl<'a, Road> GoalWorld<'a, Road> {
                 .is_some_and(|seen| shows_field(seen, &earned.field))
     }
 
-    fn note_background(&mut self, answer: Option<&Value>) {
-        if self.background && !self.may_borrow_desktop {
-            self.background_interrupted |= answer
-                .and_then(|answer| answer.pointer("/action/background/foregroundUnchanged"))
+    /// Asked of an input its door took: a refused one ends the walk and carries
+    /// no receipt, which is no word that the app in front changed.
+    fn note_background(&mut self, answer: &TeamAnswer) {
+        if self.background && !self.may_borrow_desktop && answer.exit_code == 0 {
+            self.background_interrupted |= answer_value(answer)
+                .as_ref()
+                .and_then(|said| said.pointer("/action/background/foregroundUnchanged"))
                 != Some(&Value::Bool(true));
         }
     }
@@ -1067,7 +1070,7 @@ impl<'a, Road> GoalWorld<'a, Road> {
             self.press_refusal = page_left_unpressed(&answer.stderr);
         }
         let said = answer_value(&answer);
-        self.note_background(said.as_ref());
+        self.note_background(&answer);
         self.settled = said.as_ref().and_then(|said| {
             Some(Settled {
                 note: said
@@ -1475,7 +1478,7 @@ where
         let answer = (self.road)(tool, &argv, &argv);
         self.note_window(&answer);
         if action != Navigation::Wait {
-            self.note_background(answer_value(&answer).as_ref());
+            self.note_background(&answer);
         }
         answer.exit_code == 0
     }
@@ -1666,7 +1669,7 @@ where
         drop(proving);
         let proof = scope.as_ref().and_then(|_| guarded_submit::take_captured());
         drop(scope);
-        self.note_background(answer_value(&answer).as_ref());
+        self.note_background(&answer);
         if self.note_window(&answer) {
             return Typed::Refused(walk_words::WINDOW_LOST.to_string());
         }
@@ -1750,7 +1753,7 @@ where
         let answer = (self.road)(tool, &argv, &argv);
         drop(outbound);
         drop(scope);
-        self.note_background(answer_value(&answer).as_ref());
+        self.note_background(&answer);
         if answer.exit_code == 0 {
             return Submitted::Sent;
         }
