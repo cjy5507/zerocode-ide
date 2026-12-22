@@ -5661,7 +5661,8 @@ const ACCOUNT_PROVIDERS = [
       { who },
     ),
     note: ({ current, accounts, can_add: canAdd }) => {
-      if (current?.unread) {
+      // With nothing saved there is no login the one agy holds changed from.
+      if (current?.unread && accounts.length > 0) {
         return t(
           "settings.antigravityAccounts.unreadCurrent",
           "agy의 로그인이 바뀌었습니다. 「현재 계정 저장」을 누르면 누구인지 읽어 목록에 반영합니다.",
@@ -6341,10 +6342,11 @@ function accountSwitchMoves(plan) {
   return (plan.walled ?? []).filter((row) => row.verdict?.kind === "switch");
 }
 
-/* Whether reading this provider's usage could end in a switch: it is left on,
- * and there is another saved login to go to. */
-function accountSwitchStands({ state }) {
-  return state.mode !== "off" && state.usage.accounts?.length > 1;
+/* Whether reading this provider's usage could end in a switch: it is left on, a
+ * saved login is in use, and there is another to go to. What no answer has said
+ * yet may be so — the reading is what brings the answer. */
+function accountSwitchStands({ state: { mode, usage: { accounts, plan } } }) {
+  return mode !== "off" && plan?.active !== null && !(accounts?.length < 2);
 }
 
 /* Whether carrying the plan out would move anything: the login new terminals run
@@ -6473,7 +6475,7 @@ function switchReasonWords(reason) {
  * 저장한 계정이 아니면 서지 않는다. */
 function accountNextWords(provider) {
   const { usage: { plan }, offered } = provider.state;
-  if (!plan || plan.fitness.length < 2 || plan.decision.why === "unknown") return "";
+  if (!plan?.active || plan.fitness.length < 2) return "";
   const { decision } = plan;
   const moves = accountSwitchMoves(plan);
   const parts = [];
@@ -6820,11 +6822,15 @@ let antigravityLoginSeq = 0;
  * is news for the card and for everything read off the one before it. */
 async function takeAntigravityLogin(login) {
   const agy = accountProvider("antigravity");
+  const held = document.activeElement?.closest("#antigravity-login-panel");
   antigravityLoginState = login;
   agy.state.adding = ANTIGRAVITY_LOGIN_UNDERWAY.includes(login?.phase);
   if (!agy.state.adding) stopAntigravityLoginPoll();
   paintAntigravityLoginPanel();
   paintAccounts(agy);
+  // The panel's own buttons leave with the sign-in: the keyboard goes back to
+  // the button that starts another.
+  if (held && !agy.state.adding) el("antigravity-account-add").focus();
   if (login?.phase !== "signed_in") return;
   el("antigravity-login-code").value = "";
   await readAccounts(agy);

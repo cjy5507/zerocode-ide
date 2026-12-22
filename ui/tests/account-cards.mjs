@@ -293,30 +293,32 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
       return at && !at.hidden ? at.textContent : null;
     };
     window[one.held] = { accounts: [login("one"), login("two")], active: "one", can_add: true };
-    window.__ANSWER__[one.usage] = () => ({
-      accounts: [], fetching: false,
-      plan: {
-        mode: "ask", active: "one", decision: { kind: "stay", why: "room" }, walled: [], panes: [], token: "tok",
-        next: { id: "two", room_percent: 66, unfit: null },
-        fitness: [{ id: "one", room_percent: 88, unfit: null }, { id: "two", room_percent: 66, unfit: null }],
-      },
-    });
+    const plan = {
+      mode: "ask", active: "one", decision: { kind: "stay", why: "room" }, walled: [], panes: [], token: "tok",
+      next: { id: "two", room_percent: 66, unfit: null },
+      fitness: [{ id: "one", room_percent: 88, unfit: null }, { id: "two", room_percent: 66, unfit: null }],
+    };
+    const plans = (now) => { window.__ANSWER__[one.usage] = () => ({ accounts: [], fetching: false, plan: now }); };
     const reads = async (account) => {
       window.__ANSWER__[one.figure] = () => ({ usage: reading(one, account, 12), fetching: false });
       await refreshProviderUsage(usageProvider(one.id), true);
       await settled();
       return { whose: word("account"), next: word("next") };
     };
+    plans(plan);
     await open();
     const said = { saved: await reads("one"), nobodys: await reads(null) };
+    // Nothing saved is in use and the switch is off: no login comes after it, and none is missing either.
+    plans({ ...plan, mode: "off", active: null, decision: { kind: "stay", why: "off" }, next: null });
+    said.off = await reads(null);
     delete window.__ANSWER__[one.usage];
     delete window.__ANSWER__[one.figure];
     return said;
   });
   ok(
     "the bar names the saved login its figure belongs to and the one the switch would go to next, in the same words for every provider, and names nobody beside a figure that is no saved login's",
-    every(onBar, ({ saved, nobodys }) => saved.whose === "one" && nobodys.whose === null &&
-      saved.next?.includes("66%") && saved.next === onBar.claude.saved.next),
+    every(onBar, ({ saved, nobodys, off }) => saved.whose === "one" && nobodys.whose === null &&
+      saved.next?.includes("66%") && saved.next === onBar.claude.saved.next && same(off, { whose: null, next: null })),
     JSON.stringify(onBar),
   );
 
@@ -843,10 +845,12 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
     const mode = document.getElementById(`${one.strip}-autoswitch`);
     let asked = 0;
     window.__IPC_LOG__ = (command) => { if (command === one.figure) asked += 1; };
-    const beat = async (value, ...logins) => {
-      window[one.held] = { accounts: logins.map((id) => login(id)), active: "one", can_add: true };
-      window.__ANSWER__[one.usage] = () =>
-        ({ accounts: logins.map((id) => ({ id, usage: null, fetching: false })), plan: null, fetching: false });
+    const beat = async (value, active, ...logins) => {
+      window[one.held] = { accounts: logins.map((id) => login(id)), active, can_add: true };
+      window.__ANSWER__[one.usage] = () => ({
+        accounts: logins.map((id) => ({ id, usage: null, fetching: false })), fetching: false,
+        plan: { mode: value, active, decision: { kind: "stay", why: "room" }, fitness: [], next: null, walled: [], panes: [], token: "tok" },
+      });
       await open();
       mode.value = value;
       mode.dispatchEvent(new Event("change", { bubbles: true }));
@@ -859,7 +863,10 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
     };
     const shown = statusBarItemEnabled(one.id);
     setStatusBarItem(one.id, false);
-    const said = [await beat("auto", "one", "two"), await beat("ask", "one", "two"), await beat("off", "one", "two"), await beat("ask", "one")];
+    const said = [
+      await beat("auto", "one", "one", "two"), await beat("ask", "one", "one", "two"),
+      await beat("off", "one", "one", "two"), await beat("ask", "one", "one"), await beat("ask", null, "one", "two"),
+    ];
     setStatusBarItem(one.id, shown);
     delete window.__IPC_LOG__;
     delete window.__ANSWER__[one.usage];
@@ -867,8 +874,42 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
   });
   ok(
     "taking a gauge off the bar does not stop the switch judged by it: the beat still reads it while there is another login to go to and the switch is on, and not otherwise",
-    every(unseen, (asked) => same(asked, [1, 1, 0, 0])),
+    every(unseen, (asked) => same(asked, [1, 1, 0, 0, 0])),
     JSON.stringify(unseen),
+  );
+  // Whether there is another login to go to is something a window has to be told, and one just opened has asked nobody.
+  const opened = await browser.newPage();
+  await standBackend(opened);
+  await opened.addInitScript((cards) => {
+    for (const one of cards) {
+      window.__ANSWER__[one.usage] = () => ({
+        accounts: ["one", "two"].map((id) => ({ id, usage: null, fetching: false })), fetching: false,
+        plan: { mode: "ask", active: "one", decision: { kind: "stay", why: "room" }, fitness: [], next: null, walled: [], panes: [], token: "tok" },
+      });
+    }
+  }, CARDS);
+  await opened.goto(`${origin}/index.html`);
+  await opened.waitForFunction(() => typeof BOUND !== "undefined" && BOUND.size > 0);
+  const unopened = await opened.evaluate(async (cards) => {
+    const settled = () => new Promise((done) => setTimeout(done, 60));
+    for (const one of cards) setStatusBarItem(one.id, false);
+    await settled();
+    const asked = Object.fromEntries(cards.map((one) => [one.id, 0]));
+    window.__IPC_LOG__ = (command) => {
+      const read = cards.find((one) => one.figure === command);
+      if (read) asked[read.id] += 1;
+    };
+    for (let at = 0; at < 2; at += 1) {
+      askEveryProviderUsage();
+      await settled();
+    }
+    return asked;
+  }, CARDS);
+  await opened.close();
+  ok(
+    "a window whose cards nobody has opened yet reads a hidden gauge on its first beat and goes on reading it",
+    every(unopened, (asked) => asked === 2),
+    JSON.stringify(unopened),
   );
 
   // ---- a yes and the mode are the person's alone ----------------------------
@@ -955,6 +996,12 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
     await open();
     said.unread = note();
     said.unreadNoProgram = await noProgram();
+    const kept = window[one.held].accounts;
+    window[one.held] = { ...window[one.held], accounts: [] };
+    await open();
+    said.neverSaved = note();
+    window[one.held] = { ...window[one.held], accounts: kept };
+    await open();
     said.save = part(`${one.card}-save`).textContent;
 
     const forced = [];
@@ -981,9 +1028,11 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
     add.click();
     await settled();
     said.waits = panel();
+    part("antigravity-login-cancel").focus();
     part("antigravity-login-cancel").click();
     await settled();
     said.dropped = panel();
+    said.focus = document.activeElement.id === add.id;
     delete window.__IPC_LOG__;
     for (const command of [one.usage, "antigravity_login_start", "antigravity_login_complete", "antigravity_login_cancel"]) {
       delete window.__ANSWER__[command];
@@ -995,6 +1044,7 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
     agys.off.length > 0 && agys.off !== drawn.claude.used[2] && agys.pick.includes("agy") &&
       agys.unsaved.includes("new@example.test") && agys.taken.includes("one@example.test") && agys.taken.includes("agy") &&
       agys.unread.includes(agys.save) && !agys.unread.includes("저장되지 않은") &&
+      agys.neverSaved.includes(agys.save) && agys.neverSaved.includes("저장되지 않은") &&
       agys.unsavedNoProgram === agys.unsaved && agys.unreadNoProgram === agys.unread,
     JSON.stringify(agys),
   );
@@ -1004,8 +1054,8 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
     JSON.stringify(agys),
   );
   ok(
-    "agy's sign-in asks for the code and can be called off only while it is under way: one that ended leaves its result, and one called off leaves nothing",
-    same([agys.over, agys.waits, agys.dropped], [[true, false, false], [true, true, true], [false, false, false]]),
+    "agy's sign-in asks for the code and can be called off only while it is under way: one that ended leaves its result, and one called off leaves nothing and hands the keyboard back to 「계정 추가」",
+    same([agys.over, agys.waits, agys.dropped], [[true, false, false], [true, true, true], [false, false, false]]) && agys.focus,
     JSON.stringify(agys),
   );
 
