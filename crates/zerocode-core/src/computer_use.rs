@@ -2512,6 +2512,9 @@ pub mod walk_words {
     pub const REACHED: &str = "reached";
     pub const ROWS: &str = "steps";
     pub const UNTIL_BEFORE: &str = "untilBefore";
+    /// The window a walk was given (`--window-id`), by its number — only when
+    /// it was given one, and never its title, which is the person's.
+    pub const WINDOW_ID: &str = "windowId";
     /// A row's keys: its step (counted from 1), what came of it, the
     /// caller's condition asked after its press, the judgment's own `done`,
     /// and why no hand went out.
@@ -2537,6 +2540,12 @@ pub mod walk_words {
     pub const EMPTY_TREE: &str = "empty_tree";
     pub const LOOK_TIMEOUT: &str = "look_timeout";
     pub const LOOK_REFUSED: &str = "look_refused";
+    /// The window the walk was given (`--window-id`) is not among its app's
+    /// windows on the screen — closed, minimized, on another desktop, or
+    /// another app's — or a look answered for another one. A `no_look` row
+    /// says it, and so does the row of an act refused for it: the walk ends
+    /// there and goes to no other window of the app.
+    pub const WINDOW_LOST: &str = "window_lost";
     /// The key a `look_refused` row carries the door's own code under, as
     /// the door said it (`workspace_actor_required`, `permission_denied`, …),
     /// or the protocol's word for an answer with no envelope.
@@ -5178,6 +5187,7 @@ pub(crate) fn allowed(method: ComputerMethod) -> &'static [&'static str] {
             "json",
             "goal",
             "app",
+            "window-id",
             "pane",
             "platform",
             "device",
@@ -5664,6 +5674,17 @@ fn validate(
                     "a walk looks at one screen: name --app <app>, --pane <browser pane>, or --platform <ios|android> --device <id>"
                         .into(),
                 );
+            }
+            if let Some(window) = params.get("windowId") {
+                if !has("app") {
+                    return Err(
+                        "--window-id names one window of an app: give it with --app <app>, not with --pane or --platform"
+                            .into(),
+                    );
+                }
+                if window.as_u64() == Some(0) {
+                    return Err("--window-id must be a positive whole number".into());
+                }
             }
             if let Some(steps) = params.get("steps").and_then(Value::as_u64)
                 && (steps == 0 || steps > WALK_STEPS_MAX as u64)
@@ -6317,7 +6338,9 @@ pub fn usage() -> String {
         "       A job whose Flow document is changed afterwards waits for the person again. The window cannot tell a job",
         "       somebody wrote straight into its saved file from one it was asked for)",
         "  zerocode-computer recipe-run --name <name> [--params '{\"name\":\"value\"}'] [--tab <browser-label>] [--start N] [--end N] [--confirm <txn>] [--repeat [--until <HH:MM|N>]] [--arena <evidence dir>] [--rescue] [--json]",
-        "  zerocode-computer walk --goal <what to reach> (--app <app> | --pane <browser pane> | --platform <ios|android> --device <id>) [--until <text on screen when it worked>] [--steps N] [--value <text to type>] [--overlap] [--rescue] [--replay] [--json]",
+        "  zerocode-computer walk --goal <what to reach> (--app <app> [--window-id N] | --pane <browser pane> | --platform <ios|android> --device <id>) [--until <text on screen when it worked>] [--steps N] [--value <text to type>] [--overlap] [--rescue] [--replay] [--json]",
+        "      (--window-id: after `open`, `wait-for --window <title> --app <app>` answers the window's id in `matches`; hand it to the walk,",
+        "       because a walk that names only the app reads whichever window of it is focused)",
         "      (--value: pass it when you already know the text the walk will type — one line, never empty; the walk's first entry types exactly it",
         "       and writes nothing itself, and it still types only where its own look chose a field — it never makes the walk type;",
         "       a later entry in the same walk is written as ever. The window logs it as a count of characters, never the text)",
@@ -11793,6 +11816,58 @@ mod tests {
             assert!(parse_command(&words(&invalid)).is_err(), "{invalid:?}");
         }
         assert!(usage().contains("--platform <ios|android> --device <id>"));
+    }
+
+    /// `--window-id` (t-201166) keeps a walk to one window of the app it
+    /// names: a window is an app's, never a pane's or a phone's, and its
+    /// number is a positive one. Each is refused here, before anything is
+    /// looked at, and the manual says where the number comes from.
+    #[test]
+    fn a_walk_may_name_one_window_of_its_app_and_of_nothing_else() {
+        let walk = |extra: &[&str]| {
+            let words: Vec<String> = ["walk", "--goal", "pay"]
+                .iter()
+                .chain(extra)
+                .map(|word| (*word).to_string())
+                .collect();
+            parse_command(&words)
+        };
+        let given = walk(&["--app", "Safari", "--window-id", "41"]).expect("a walk of one window");
+        assert_eq!(given.method, ComputerMethod::Walk);
+        assert_eq!(given.params["windowId"], 41);
+        let plain = walk(&["--app", "Safari"]).expect("a walk of an app");
+        assert!(plain.params.get("windowId").is_none(), "none unless given");
+        let phone = [
+            "--platform",
+            "ios",
+            "--device",
+            "phone",
+            "--window-id",
+            "41",
+        ];
+        for (extra, why) in [
+            (&["--window-id", "41"][..], "missing required --app"),
+            (
+                &["--pane", "browser-13", "--window-id", "41"],
+                "--app <app>",
+            ),
+            (&phone, "--app <app>"),
+            (&["--app", "Safari", "--window-id", "0"], "positive"),
+            (&["--app", "Safari", "--window-id", "-1"], "--window-id"),
+            (&["--app", "Safari", "--window-id", "1.5"], "--window-id"),
+            (&["--app", "Safari", "--window-id", "front"], "--window-id"),
+            (&["--app", "Safari", "--window-id"], "--window-id"),
+        ] {
+            let refused = walk(extra).expect_err("no window of an app's");
+            assert!(refused.contains(why), "{extra:?}: {refused}");
+        }
+        assert!(usage().contains("walk --goal <what to reach> (--app <app> [--window-id N] |"));
+        assert!(
+            usage().contains(
+                "after `open`, `wait-for --window <title> --app <app>` answers the window's id in `matches`"
+            ),
+            "the manual says where a window's number comes from"
+        );
     }
 
     #[test]

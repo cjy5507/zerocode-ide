@@ -31106,6 +31106,33 @@ mod walk_answer_words {
         );
     }
 
+    /// A walk that was given a window says which one it walked, by its number,
+    /// with the reason after it when that window was gone.
+    #[test]
+    fn a_walk_given_a_window_says_which_one_it_walked() {
+        use zerocode_core::computer_use::walk_words;
+        let mut said = answered(
+            1,
+            true,
+            json!([{ "outcome": "answered", "chosen": "mark:1", "routeUse": "applied", "pressed": true }]),
+        );
+        said[walk_words::WINDOW_ID] = json!(72);
+        assert_eq!(
+            goal_text(&said),
+            "press Continue: reached after 1 press(es) in window 72"
+        );
+        let mut said = answered(
+            0,
+            false,
+            json!([{ "outcome": walk_words::NO_LOOK, "reason": walk_words::WINDOW_LOST }]),
+        );
+        said[walk_words::WINDOW_ID] = json!(72);
+        assert_eq!(
+            goal_text(&said),
+            "press Continue: not reached after 0 press(es) in window 72 — window_lost"
+        );
+    }
+
     #[test]
     fn a_walk_whose_rows_gave_no_reason_invents_none() {
         // `off` answers with no steps at all, and a walk that gave up has
