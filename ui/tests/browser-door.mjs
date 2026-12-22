@@ -274,7 +274,7 @@ const KEYS = MARKS_REQUEST.keys;
 /* The settle's watch is kept under the guest's own slot name
  * (`settle_watch`, cmd/browser.rs), read from the one file both sides read. */
 const WATCH = (await readFile(resolve(UI, "browser-guest-key.txt"), "utf8")).trim();
-const SETTLE_REQUEST = { watch: WATCH, busy: (rustList(CORE, "BROWSER_SETTLE_BUSY") || []).join(",") };
+const SETTLE_REQUEST = { watch: WATCH, busy: (rustList(CORE, "BROWSER_SETTLE_BUSY") || []).join(","), parseWait: rustNumber(CORE, "BROWSER_PARSE_WAIT_MS") };
 /* The page says a field holds a secret under the door's own word — the
  * encoder hides every key that names a secret — and the door answers it
  * under the question's key (`look_of`, cmd/browser.rs). */
@@ -631,6 +631,79 @@ await test("a_look_says_when_its_document_is_still_being_parsed", async () => {
     return `${early.value.faces.length} then ${whole.value.faces.length} controls`;
   } finally {
     await slow.close();
+    server.closeAllConnections();
+    await new Promise((done) => server.close(done));
+  }
+});
+
+/* A frame's page arrives on its own: the page around it answers a look at once, with the frame's old page or with
+ * none. So the look says a frame is still to show its page, and the door reads it again (`read_parsed`) — for every
+ * page the frame is sent to, and never longer than the wait: a link to a file says it leaves too, and stays. */
+await test("a_look_says_when_a_frame_on_screen_is_still_to_show_its_page", async () => {
+  const held = new Map();
+  const pages = { "/one": '<a href="/two">To two</a>', "/two": '<a href="/three">To three</a>', "/three": '<a href="/file">The file</a>' };
+  const server = createServer((asked, answer) => {
+    const at = new URL(asked.url, "http://inside.test").pathname;
+    if (at === "/") {
+      answer.setHeader("Content-Type", "text/html; charset=utf-8");
+      answer.end('<!doctype html><title>outer</title><iframe id="main" src="/one" style="width:400px;height:200px"></iframe><iframe src="/never" hidden></iframe>'
+        + '<iframe src="/never" style="position:absolute;top:3000px"></iframe>');
+    } else if (at === "/file") {
+      answer.setHeader("Content-Disposition", "attachment; filename=a.txt");
+      answer.end("a");
+    } else held.set(at, answer);
+  });
+  const begin = async (at) => {
+    while (!held.has(at)) await new Promise((done) => setTimeout(done, 5));
+    held.get(at).setHeader("Content-Type", "text/html; charset=utf-8");
+    held.get(at).write(`<!doctype html><title>${at}</title>${"<!-- -->".repeat(300)}`);
+  };
+  await new Promise((done) => server.listen(0, "127.0.0.1", done));
+  const outer = await browser.newPage();
+  const look = async (request = MARKS_REQUEST) => {
+    const { value } = await evalJson(outer, script(request, `${OBSERVE_HELPERS}\n${MARK_HELPERS}\n${MARKS_BODY}`));
+    return { arriving: value.arriving, loading: value.loading, faces: value.faces };
+  };
+  const says = async (arriving, labels, when) => {
+    const now = await look();
+    assert(now.arriving === arriving && now.loading === false && JSON.stringify(now.faces.map((face) => face.label)) === JSON.stringify(labels), when, now);
+    return now.faces[0];
+  };
+  const until = async (label) => { for (let n = 0; n < 200 && (await look()).faces[0]?.label !== label; n += 1) await new Promise((done) => setTimeout(done, 5)); };
+  const press = async (face) => {
+    const epoch = await outer.evaluate(() => String(performance.timeOrigin));
+    const pressed = await evalJson(outer, pressScript(face.selector, { epoch, value: face.valueDigest, watch: WATCH }));
+    assert(pressed.ok, "the frame's link was not pressed", pressed);
+  };
+  try {
+    await outer.goto(`http://127.0.0.1:${server.address().port}/`, { waitUntil: "commit" });
+    await outer.waitForSelector("#main", { state: "attached" });
+    await outer.waitForFunction(() => document.readyState !== "loading");
+    await says(true, [], "a frame whose page has not come yet");
+    await begin("/one");
+    await says(true, [], "a frame whose page has begun to come");
+    held.get("/one").end(pages["/one"]);
+    await until("To two");
+    // Two slow pages in a row, inside one page that never changes.
+    for (const [at, was, next] of [["/two", "To two", "To three"], ["/three", "To three", "The file"]]) {
+      const link = await says(false, [was], "a frame that shows its page");
+      await press(link);
+      await says(true, [was], `the old page of a frame on its way to ${at}`);
+      const settle = (await evalJson(outer, settleScript())).value;
+      assert(settle.busy === true, "a page whose frame is on its way read as settled", settle);
+      await begin(at);
+      held.get(at).end(pages[at]);
+      await until(next);
+    }
+    const file = await says(false, ["The file"], "the third page");
+    await press(file);
+    await says(true, ["The file"], "a link to a file says it leaves");
+    await new Promise((done) => setTimeout(done, 60));
+    const kept = await look({ ...MARKS_REQUEST, parseWait: 50 });
+    assert(kept.arriving === false && kept.faces.length === 1, "a page that stayed was waited for past the wall", kept);
+    return "blank, being parsed, leaving twice, staying";
+  } finally {
+    await outer.close();
     server.closeAllConnections();
     await new Promise((done) => server.close(done));
   }

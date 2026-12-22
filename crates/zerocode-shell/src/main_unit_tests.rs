@@ -34430,17 +34430,20 @@ mod browser_look_settle_pin {
 
     /// A page that shows controls and never finishes parsing costs its wait
     /// once: the next look at the same document reads it once. Another
-    /// document, or one with nothing on it yet, is waited for.
+    /// document, or one with nothing on it yet, is waited for — and so is a
+    /// frame's page on its way, each time: it is not the document around it.
     #[tokio::test(start_paused = true)]
     async fn a_document_already_waited_out_is_not_waited_for_again() {
-        for (epoch, faces, waits) in [
-            (EPOCH, json!([{}]), false),
-            (EPOCH, json!([]), true),
-            ("another", json!([{}]), true),
+        for (epoch, faces, arriving, waits) in [
+            (EPOCH, json!([{}]), false, false),
+            (EPOCH, json!([]), false, true),
+            ("another", json!([{}]), false, true),
+            (EPOCH, json!([{}]), true, true),
         ] {
             let page = json!({
                 "faces": faces,
                 "loading": true,
+                "arriving": arriving,
                 "snapshot": { (snapshot::EPOCH_KEY): epoch },
             });
             let began = tokio::time::Instant::now();

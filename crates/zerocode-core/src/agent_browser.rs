@@ -1632,9 +1632,10 @@ pub const BROWSER_FIELD_HEADINGS: &[&str] = &["legend", "h1", "h2", "h3", "h4", 
 /// never shortens it.
 pub const BROWSER_SETTLE_MS: u64 = 250;
 
-/// The most a look waits for a document that is still being parsed, before it
-/// answers the page as it stands: a press on a link can be followed into a page
-/// whose controls have not arrived yet. A page already parsed waits nothing.
+/// The most a look waits for a document that is still being parsed, or for a
+/// frame's page still on its way, before it answers the page as it stands: a
+/// press on a link can be followed into a page whose controls have not arrived
+/// yet. A page already parsed waits nothing.
 pub const BROWSER_PARSE_WAIT_MS: u64 = 2_000;
 
 /// How long a page's document must stand still to be settled: fifty

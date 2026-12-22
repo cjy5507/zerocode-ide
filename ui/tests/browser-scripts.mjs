@@ -105,6 +105,7 @@ const KEYS = {
 export const MARKS_REQUEST = {
   selectors: rustList(CORE, "BROWSER_MARKABLE"), scanCap: rustNumber(CORE, "BROWSER_PLAIN_SCAN_CAP"), plainWordCap: rustNumber(CORE, "BROWSER_PLAIN_WORD_CAP"),
   answerCap: rustNumber(DOOR, "BROWSER_CALLBACK_CAP"),
+  watch: GUEST_KEY, parseWait: rustNumber(CORE, "BROWSER_PARSE_WAIT_MS"),
   keys: KEYS,
   observed: {
     containers: rustList(CORE, "BROWSER_OBSERVED_CONTAINERS"), rows: rustList(CORE, "BROWSER_OBSERVED_ROWS"),
@@ -166,7 +167,8 @@ export const fillReadScript = (held, epoch) => formScript({ ...FORM_REQUEST, hel
 export const pressBeforeScript = () => formScript(FORM_REQUEST, need("BROWSER_PRESS_BEFORE_BODY", PRESS_BEFORE_BODY));
 export const pressAfterScript = (before) => formScript({ ...FORM_REQUEST, before }, need("BROWSER_PRESS_AFTER_BODY", PRESS_AFTER_BODY));
 /* `settle_after_press`'s script: what the page says of itself on one settle poll. */
-export const settleScript = () => doorScript({ watch: need("the settle's watch name", GUEST_KEY), busy: need("BROWSER_SETTLE_BUSY", SETTLE_BUSY).join(",") },
+export const settleScript = () => doorScript({ watch: need("the settle's watch name", GUEST_KEY), busy: need("BROWSER_SETTLE_BUSY", SETTLE_BUSY).join(","),
+  parseWait: MARKS_REQUEST.parseWait },
   `${need("BROWSER_OBSERVE_HELPERS", OBSERVE_HELPERS)}\n${need("BROWSER_SETTLE_BODY", SETTLE_BODY)}`);
 /* `inlined_eval_body`: the expression written into the script, a thenable
  * refused, `undefined` said as such. */

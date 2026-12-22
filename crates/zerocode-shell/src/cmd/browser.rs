@@ -4904,6 +4904,7 @@ for (let pass = 0; pass < 2 && answer === null; pass += 1) {
     || read.fields.some(([el, digest]) => zcValueDigest(el) !== digest);
   if (!moved) {
     answer = { faces: read.faces, viewport: read.viewport, loading: document.readyState === "loading",
+      arriving: zcArriving(roots, document[Symbol.for(request.watch)], request.parseWait),
       snapshot: { [request.keys.epoch]: epoch, ...read.observed } };
   }
 }
@@ -5042,8 +5043,10 @@ const FACE_VALUE_DIGEST_KEY: &str = "valueDigest";
 const FACE_FIELD_MASKED_KEY: &str = "masked";
 /// The key the page answers what it read beside its numbers under.
 const LOOK_SNAPSHOT_KEY: &str = "snapshot";
-/// Whether the look read a document still being parsed ([`read_parsed`]).
+/// Whether the look read a document still being parsed, and whether a frame
+/// on it is still to show its page ([`read_parsed`]).
 const LOOK_LOADING_KEY: &str = "loading";
+const LOOK_ARRIVING_KEY: &str = "arriving";
 
 /// Read the page's marks answer into a look: the faces numbered by the core
 /// (`number_marks`), each hittable field's words carried over to the number
@@ -5133,6 +5136,8 @@ pub(crate) fn marks_request() -> serde_json::Value {
         "scanCap": BROWSER_PLAIN_SCAN_CAP,
         "plainWordCap": BROWSER_PLAIN_WORD_CAP,
         "answerCap": BROWSER_CALLBACK_CAP,
+        "watch": settle_watch(),
+        "parseWait": BROWSER_PARSE_WAIT_MS,
         "keys": {
             "epoch": snapshot::EPOCH_KEY,
             "kind": snapshot::FIELD_KIND_KEY,
@@ -5339,13 +5344,15 @@ fn still_parsing(page: &serde_json::Value) -> bool {
     page.get(LOOK_LOADING_KEY) == Some(&serde_json::Value::Bool(true))
 }
 
-/// Read a page's look with `read` until its document is parsed, or until
-/// [`BROWSER_PARSE_WAIT_MS`] is spent: then the last page read answers as it
-/// stands. A document still being parsed may not have drawn its controls yet.
+/// Read a page's look with `read` until its document is parsed and its frames
+/// show their pages, or until [`BROWSER_PARSE_WAIT_MS`] is spent: then the last
+/// page read answers as it stands. A document still being parsed may not have
+/// drawn its controls yet, and a frame on its way still shows its old ones.
 /// `waited` is the document an earlier look already waited out: one that shows
 /// controls is not waited for twice, so a page that streams on and on costs a
-/// walk its wait once. Each read is handed the time it may take, and only a
-/// first read that fails is refused.
+/// walk its wait once. A frame goes from page to page inside one document, and
+/// the page itself says when each has had its wait. Each read is handed the
+/// time it may take, and only a first read that fails is refused.
 pub(crate) async fn read_parsed<R, RF>(
     waited: Option<&str>,
     mut read: R,
@@ -5364,7 +5371,8 @@ where
             && page["faces"]
                 .as_array()
                 .is_some_and(|faces| !faces.is_empty());
-        if spent || !still_parsing(&page) || left().is_zero() {
+        let arriving = page.get(LOOK_ARRIVING_KEY) == Some(&serde_json::Value::Bool(true));
+        if !(arriving || (still_parsing(&page) && !spent)) || left().is_zero() {
             return Ok(page);
         }
         tokio::time::sleep(Duration::from_millis(BROWSER_SETTLE_QUIET_MS).min(left())).await;
@@ -5558,6 +5566,7 @@ async fn settle_after_press(pane: &BrowserPane, epoch: &str, since: Option<f64>)
         &serde_json::json!({
             "watch": settle_watch(),
             "busy": BROWSER_SETTLE_BUSY.join(","),
+            "parseWait": BROWSER_PARSE_WAIT_MS,
         }),
         &format!("{BROWSER_OBSERVE_HELPERS}\n{BROWSER_SETTLE_BODY}"),
     );
@@ -5794,13 +5803,14 @@ pub(crate) fn held_refusal(label: &str) -> String {
 /// The settle's page script (t-6721): what the page says of itself on one
 /// poll — keeping the watch the press set, or setting one.
 pub(crate) const BROWSER_SETTLE_BODY: &str = r#"
-return zcEncode({ ok: true, value: zcSettleFacts(zcSettleWatch(request.watch), request.busy) });
+return zcEncode({ ok: true, value: zcSettleFacts(zcSettleWatch(request.watch), request.busy, request.parseWait) });
 "#;
 
 /// The page-side helpers a look, a re-measure, a settle and a press by number
 /// share (t-6721): the document's epoch, a field's value digest, and the
-/// settle's watch and facts. They read the page; the watch is an observer
-/// kept on the document itself, never an attribute, a style or an event.
+/// settle's watch and facts. They read the page; the watch is an observer and
+/// a listener kept on the document itself and its frames, never an attribute,
+/// a style or an event.
 pub(crate) const BROWSER_OBSERVE_HELPERS: &str = r##"
 // The document a script runs in, by the moment it began: another document is
 // another epoch, a document that only changed is the same one.
@@ -5847,20 +5857,32 @@ const zcValueDigest = (el) => {
 };
 // The watch a settle reads: when this document last changed, on its own
 // clock, kept on the document itself — another document starts with none, a
-// gone one takes its watch along. A MutationObserver runs as a microtask after
-// the change, which a hidden tab still runs when it paints nothing.
+// gone one takes its watch along. It covers every ground a look reads, and
+// hears when a frame's page says it is leaving. A MutationObserver runs as a
+// microtask after the change, which a hidden tab still runs when it paints
+// nothing.
 const zcSettleWatch = (name) => {
   const key = Symbol.for(name);
+  const cover = (watch, observer) => {
+    watch.roots = zcRoots();
+    for (const root of watch.roots) {
+      observer.observe(root, { subtree: true, childList: true, characterData: true, attributes: true });
+      if (root !== document && root.defaultView) root.defaultView.addEventListener("beforeunload", watch.leave);
+    }
+  };
   const held = document[key];
   if (held && held.observer) {
     if (held.observer.takeRecords().length) held.last = performance.now();
+    cover(held, held.observer);
     return held;
   }
-  const watch = { last: performance.now(), observer: null };
+  const left = new WeakMap();
+  const watch = { last: performance.now(), observer: null, roots: [], left,
+    leave: (event) => { left.set(event.currentTarget.document, performance.now()); } };
   let observer = null;
   try {
     observer = new MutationObserver(() => { watch.last = performance.now(); });
-    observer.observe(document, { subtree: true, childList: true, characterData: true, attributes: true });
+    cover(watch, observer);
     Object.defineProperty(document, key, { value: watch });
     watch.observer = observer;
   } catch (_) {
@@ -5868,12 +5890,25 @@ const zcSettleWatch = (name) => {
   }
   return watch;
 };
+// Whether a frame on screen is still to show its page: the page is being
+// parsed, has not come at all — a frame begins with a blank one — or has said
+// since a press that it is leaving. None of it counts for longer than `wait`:
+// a link to a file says it leaves too, and its page stays.
+const zcArriving = (roots, watch, wait) => roots.some((root) => {
+  const view = root.defaultView;
+  if (!view || view === window) return false;
+  const frame = view.frameElement, r = zcBox(frame);
+  if (r.left >= window.innerWidth || r.top >= window.innerHeight || r.left + r.width <= 0 || r.top + r.height <= 0) return false;
+  if (watch && watch.left.has(root) && performance.now() - watch.left.get(root) < wait) return true;
+  const blank = view.location.href === "about:blank" && String(frame.src).startsWith(location.origin + "/");
+  return (blank || root.readyState === "loading") && view.performance.now() < wait;
+});
 // What one settle poll says of the page: its document, its clock, when it
-// last changed, whether it says it is busy — still loading, or an element on
-// screen marked busy — and whether it is hidden, which is reported and never
-// judged.
-const zcSettleFacts = (watch, busy) => {
-  const loading = document.readyState === "loading";
+// last changed, whether it says it is busy — it or a frame of it still
+// loading, or an element on screen marked busy — and whether it is hidden,
+// which is reported and never judged.
+const zcSettleFacts = (watch, busy, wait) => {
+  const loading = document.readyState === "loading" || zcArriving(watch.roots, watch, wait);
   let marked = false;
   if (!loading && busy) {
     for (const el of document.querySelectorAll(busy)) {

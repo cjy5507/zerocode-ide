@@ -34,7 +34,9 @@ use std::process::Stdio;
 use std::time::Instant;
 
 use serde_json::{Value, json};
-use zerocode_core::agent_browser::{BROWSER_SETTLE_BUSY, TYPE_VALUE_FLAG, TYPE_VALUE_STDIN_FLAG};
+use zerocode_core::agent_browser::{
+    BROWSER_PARSE_WAIT_MS, BROWSER_SETTLE_BUSY, TYPE_VALUE_FLAG, TYPE_VALUE_STDIN_FLAG,
+};
 use zerocode_core::branching::BranchAsk;
 use zerocode_core::computer_recipe::RecipeTool;
 use zerocode_core::jev::{BROWSER, JevMode, Run};
@@ -165,7 +167,11 @@ const PRESS_EPOCH: &str = "the-press";
 /// first event is set by that poll here, one CLI round later.
 fn settle_by_eval(pane: &str) -> SettleReport {
     let script = automation_script(
-        &json!({ "watch": WATCH.trim(), "busy": BROWSER_SETTLE_BUSY.join(",") }),
+        &json!({
+            "watch": WATCH.trim(),
+            "busy": BROWSER_SETTLE_BUSY.join(","),
+            "parseWait": BROWSER_PARSE_WAIT_MS,
+        }),
         &format!("{BROWSER_OBSERVE_HELPERS}\n{BROWSER_SETTLE_BODY}"),
     );
     let first: std::cell::RefCell<Option<String>> = std::cell::RefCell::new(None);
