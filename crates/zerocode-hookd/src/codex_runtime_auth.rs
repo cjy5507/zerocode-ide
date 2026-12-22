@@ -41,8 +41,9 @@ use crate::codex_mirror::Home;
 /// Codex's credential file, in either home.
 pub const AUTH_FILE: &str = "auth.json";
 
-/// The mirror-side record of what this module last wrote there.
-const PROVENANCE_FILE: &str = ".zerocode-auth-provenance";
+/// The mirror-side record of what was last written there. Public because the
+/// managed-account half of the window writes the same home.
+pub const PROVENANCE_FILE: &str = ".zerocode-auth-provenance";
 
 /// The inter-process lease held while a Codex mirror launch is prepared.
 ///

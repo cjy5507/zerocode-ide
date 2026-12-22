@@ -29,7 +29,6 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 pub use zerocode_core::codex_account::AUTH_FILE;
 use zerocode_core::codex_account::{
     AuthKind, CodexAccount, CodexIdentity, CodexSelection, duplicate_of, identity_from_auth,
@@ -183,12 +182,6 @@ pub fn write_runtime_record(runtime_home: &Path, record: &CodexRuntimeAuth) {
     let _ = account_store::write(&runtime_record_file(runtime_home), record);
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    format!("{:x}", hasher.finalize())
-}
-
 pub fn signed_in_content(text: &str) -> bool {
     !matches!(identity_from_auth(text).0, AuthKind::None)
 }
@@ -295,84 +288,78 @@ pub fn materialize(config_root: &Path, local_data_root: &Path) -> Result<(), Str
 }
 
 pub fn materialize_into(config_root: &Path, runtime: &Path) -> Result<(), String> {
+    materialize_with(config_root, runtime, system_home())
+}
+
+/// [`materialize_into`] with the machine's own home named rather than read, so
+/// a test can hand it one that is not the developer's.
+fn materialize_with(
+    config_root: &Path,
+    runtime: &Path,
+    system: Option<PathBuf>,
+) -> Result<(), String> {
     std::fs::create_dir_all(runtime).map_err(|error| error.to_string())?;
     let store = read_store(config_root);
     let runtime_auth = runtime.join(AUTH_FILE);
+    let provenance = runtime.join(zerocode_hookd::codex_runtime_auth::PROVENANCE_FILE);
     let mut record = read_runtime_record(runtime);
 
-    // 1. What a pane renewed in the shared home goes back to its account
-    // before that home is written over.
+    // What a pane renewed in the shared home goes back to its account before
+    // that home is written over.
     take_back(&store, &record, runtime);
-    let current_runtime_content = std::fs::read_to_string(&runtime_auth).ok();
 
-    // 2. Materialize the active account.
-    let active = zerocode_core::codex_account::active_account(&store.accounts, &store.selection);
-    if let Some(account) = active {
-        let switched = record.account.as_deref() != Some(account.id.as_str());
-        let account_home = Path::new(&account.home_dir);
-        let stored = std::fs::read_to_string(account_home.join(AUTH_FILE))
-            .map_err(|_| "계정의 자격 증명을 읽지 못했습니다".to_string())?;
-        if !signed_in_content(&stored) {
-            return Err("계정의 자격 증명이 유효하지 않습니다".to_string());
+    // The chosen account's login, or the machine's own.
+    let chosen = zerocode_core::codex_account::active_account(&store.accounts, &store.selection);
+    let source = match chosen {
+        Some(account) => Some(PathBuf::from(&account.home_dir)),
+        None => system.clone(),
+    };
+    let login = source.and_then(|home| {
+        let stored = std::fs::read_to_string(home.join(AUTH_FILE)).ok()?;
+        signed_in_content(&stored).then_some((home, stored))
+    });
+    let account = chosen.map(|account| account.id.clone());
+    let Some((home, stored)) = login else {
+        if account.is_some() {
+            return Err("계정의 자격 증명을 읽지 못했습니다".to_string());
         }
-        // The runtime home may hold a NEWER copy of this same login — a pane
-        // refreshed inside it a moment ago, and step 1 has just saved that copy
-        // into the account's home. Writing the older one back over it would
-        // hand the pane a refresh token the endpoint has already rotated away.
-        let creds = match current_runtime_content.as_deref() {
-            Some(curr) if runtime_copy_wins(curr, &stored) => curr.to_string(),
-            _ => stored,
-        };
-
-        write_private(&runtime_auth, &creds)?;
-        let hash = sha256_hex(creds.as_bytes());
-        let _ = write_private(&runtime.join(".zerocode-auth-provenance"), &hash);
-
-        if switched || record.version < RUNTIME_MODEL_CACHE_VERSION {
-            sync_runtime_model_cache(account_home, runtime);
-        }
-        carry_settings_into(runtime);
-
-        record.version = RUNTIME_MODEL_CACHE_VERSION;
-        record.account = Some(account.id.clone());
-        record.written = Some(creds);
-        write_runtime_record(runtime, &record);
-    } else {
-        // System default: read from ~/.codex if present.
-        if let Some(sys_home) = system_home() {
-            let sys_auth = sys_home.join(AUTH_FILE);
-            if let Ok(stored) = std::fs::read_to_string(&sys_auth)
-                && signed_in_content(&stored)
-            {
-                // Same rule against the machine's own login: a fresher copy in
-                // the runtime home stands. Writing it back into `~/.codex` is
-                // `zerocode_hookd::codex_runtime_auth`'s job — it holds the
-                // provenance that proves the copy started as ours — and it runs
-                // on both the launch and the pane-exit road.
-                let creds = match current_runtime_content.as_deref() {
-                    Some(curr) if runtime_copy_wins(curr, &stored) => curr.to_string(),
-                    _ => stored,
-                };
-                write_private(&runtime_auth, &creds)?;
-                let hash = sha256_hex(creds.as_bytes());
-                let _ = write_private(&runtime.join(".zerocode-auth-provenance"), &hash);
-                if record.account.is_some() || record.version < RUNTIME_MODEL_CACHE_VERSION {
-                    sync_runtime_model_cache(&sys_home, runtime);
-                }
-                carry_settings_into(runtime);
-                record.version = RUNTIME_MODEL_CACHE_VERSION;
-                record.account = None;
-                record.written = Some(creds);
-                write_runtime_record(runtime, &record);
-                return Ok(());
-            }
-        }
-        let _ = std::fs::remove_file(&runtime_auth);
-        let _ = std::fs::remove_file(runtime.join(".zerocode-auth-provenance"));
+        account_store::remove_if_present(&runtime_auth, "공용 홈의 로그인 파일을")?;
+        let _ = std::fs::remove_file(provenance);
         record.account = None;
         record.written = None;
         write_runtime_record(runtime, &record);
+        return Ok(());
+    };
+
+    // The runtime home may hold a NEWER copy of this same login — a pane
+    // refreshed inside it a moment ago. Writing the older one back over it
+    // would hand the pane a refresh token the endpoint has already rotated
+    // away. Its provenance stays what was planted: that is the proof by which
+    // `zerocode_hookd::codex_runtime_auth` returns a renewed copy of the
+    // machine's own login to `~/.codex`.
+    let renewed = std::fs::read_to_string(&runtime_auth)
+        .ok()
+        .filter(|held| runtime_copy_wins(held, &stored));
+    let creds = if let Some(renewed) = renewed {
+        renewed
+    } else {
+        write_private(&runtime_auth, &stored)?;
+        let planted = crate::artifact_runtime::sha256_hex(stored.as_bytes());
+        let _ = write_private(&provenance, &planted);
+        stored
+    };
+
+    if record.account != account || record.version < RUNTIME_MODEL_CACHE_VERSION {
+        sync_runtime_model_cache(&home, runtime);
     }
+    if let Some(system) = &system {
+        carry_settings(system, runtime);
+    }
+
+    record.version = RUNTIME_MODEL_CACHE_VERSION;
+    record.account = account;
+    record.written = Some(creds);
+    write_runtime_record(runtime, &record);
     Ok(())
 }
 
@@ -1310,6 +1297,32 @@ mod tests {
             assert_eq!(read(&home), Some(mine.clone()), "a login was lost");
             assert_eq!(read(&runtime), Some(mine.clone()), "a pane runs as another");
         }
+    }
+
+    /// A pane renewed the machine's own login in the shared home, and something
+    /// about the saved accounts was changed before the pane ended. The renewed
+    /// login still reaches the machine's own home: left behind, the next launch
+    /// put the spent one back, and the login died on both sides.
+    #[test]
+    fn a_renewed_login_of_the_machines_own_still_goes_home() {
+        const JWT: &str = "eyJhbGciOiJub25lIn0.eyJzdWIiOiJ0ZXN0In0.c2lnbmF0dXJl";
+        const ACCOUNT: &str = "00000000-0000-0000-0000-000000000001";
+        let root = tempfile::tempdir().expect("a data root");
+        let system = tempfile::tempdir().expect("the machine's own home");
+        let mirror = zerocode_hookd::codex_mirror::Home::under(root.path());
+        let own = system.path().join(AUTH_FILE);
+        let put = || {
+            materialize_with(root.path(), mirror.path(), Some(system.path().into()))
+                .expect("materialize");
+        };
+        std::fs::write(&own, auth_fixture(ACCOUNT, "2026-09-17T02:48:26Z", JWT)).expect("login");
+        put();
+
+        let renewed = auth_fixture(ACCOUNT, "2026-09-21T06:32:33Z", JWT);
+        std::fs::write(mirror.path().join(AUTH_FILE), &renewed).expect("the pane renewed it");
+        put();
+        zerocode_hookd::codex_runtime_auth::sync(&mirror, system.path()).expect("the pane ended");
+        assert_eq!(std::fs::read_to_string(&own).expect("the login"), renewed);
     }
 
     /// Another account's file is not a fresher copy of this one, whatever its
