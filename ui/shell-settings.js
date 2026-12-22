@@ -6579,6 +6579,7 @@ async function applyAccountSwitch(provider, token, hand = handNow()) {
     await refreshAccountUsage(provider);
     return;
   }
+  const to = accountSwitchTo(state.usage.plan);
   state.applying = true;
   state.applied = token;
   paintAccountSwitch(provider);
@@ -6603,7 +6604,7 @@ async function applyAccountSwitch(provider, token, hand = handNow()) {
   state.dismissed = null;
   accountLoginMoved(provider);
   saySwitch(provider, {
-    to: receipt?.to ?? state.report.active,
+    to: receipt?.to ?? to,
     panesOnly: receipt?.switched_default === false,
     census: receipt?.census,
     unrecorded: receipt?.receipt_error,

@@ -668,6 +668,14 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
       await open();
       return seen();
     };
+    // 「지금 바꾸기」, taken as `answer` takes it: what the receipts say then.
+    const yes = async (answer) => {
+      for (const receipt of document.querySelectorAll(".toast[data-switch-receipt]")) receipt.remove();
+      window.__ANSWER__[one.apply] = answer;
+      part("now").click();
+      await settled();
+      return [...document.querySelectorAll(".toast[data-switch-receipt] .toast-text")].map((receipt) => receipt.textContent);
+    };
     const said = {};
     // A beat that moved nothing asks for no list — with this machine's own login chosen too, which the plan calls null
     // and the list does not name at all.
@@ -698,23 +706,17 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
     window.__FAIL__.delete(one.usage);
     said.unread = seen();
     said.read = await beat(plan("third"));
-    window.__ANSWER__[one.apply] = () => {
+    await yes(() => {
       standing = plan("fourth");
       throw new Error("the proposal moved on");
-    };
-    part("now").click();
-    await settled();
+    });
     said.refused = seen();
-    for (const receipt of document.querySelectorAll(".toast[data-switch-receipt]")) receipt.remove();
-    window.__ANSWER__[one.apply] = () => {
+    const receipts = await yes(() => {
       window[one.held] = { ...window[one.held], active: "two" };
       standing = plan("fifth", "two", { kind: "stay", why: "cooldown" });
       return null;
-    };
-    part("now").click();
-    await settled();
+    });
     said.taken = seen();
-    const receipts = [...document.querySelectorAll(".toast[data-switch-receipt] .toast-text")].map((receipt) => receipt.textContent);
     const applied = asks.filter((asked) => asked.startsWith(one.apply)).map((asked) => asked.split(" ")[1]);
     // The backend moves the chosen login by itself too: the card follows on the beat, with nobody opening it again.
     window[one.held] = { ...window[one.held], active: "one" };
@@ -730,9 +732,15 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
     said.off = await choose("off");
     const reread = asks.filter((asked) => asked === one.usage).length;
     await choose("ask");
+    // The list could not be read after a yes: the receipt still names the login the yes was for.
+    const unlisted = await yes(() => {
+      window.__FAIL__.add(one.lists);
+      return null;
+    });
+    window.__FAIL__.delete(one.lists);
     delete window.__IPC_LOG__;
     for (const command of [one.usage, one.verify, one.apply]) delete window.__ANSWER__[command];
-    return { said, words, receipts, applied, reread, idleLists, unsaved };
+    return { said, words, receipts, unlisted, applied, reread, idleLists, unsaved };
   });
   ok(
     "while the login in use is no saved one the card says the switch waits for one, in the same words on every card, and the bar names no next account",
@@ -749,10 +757,11 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
     JSON.stringify(proposals),
   );
   ok(
-    "a yes carries its own proposal and is asked once: refused, the login stays and the newer proposal stands; taken, the card moves and one receipt says so — and the card follows a login the backend moved by itself, and asks for no list on a beat that moved nothing",
-    every(proposals, ({ said, receipts, applied, reread, idleLists }, one) => same(applied, ["third", "fourth"]) &&
+    "a yes carries its own proposal and is asked once: refused, the login stays and the newer proposal stands; taken, the card moves and one receipt says so, the list read again or not — and the card follows a login the backend moved by itself, and asks for no list on a beat that moved nothing",
+    every(proposals, ({ said, receipts, unlisted, applied, reread, idleLists }, one) => same(applied, ["third", "fourth"]) &&
       said.refused.chosen === 0 && said.taken.chosen === 1 && said.followed.chosen === 0 && reread === 1 && idleLists === 0 &&
-      receipts.length === 1 && receipts[0].includes("two") && alike(receipts[0], one, proposals.claude.receipts[0])),
+      receipts.length === 1 && receipts[0].includes("two") && alike(receipts[0], one, proposals.claude.receipts[0]) &&
+      same(unlisted, receipts)),
     JSON.stringify(proposals),
   );
 
