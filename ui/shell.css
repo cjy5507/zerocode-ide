@@ -18527,24 +18527,19 @@ pre.md-block > .chat-code-deleted { color: var(--syntax-deleted); }
 .helper-preview {
   display: flex;
   align-items: center;
-  gap: var(--space-3);
+  gap: var(--space-2);
+  width: fit-content;
+  max-width: 100%;
   min-width: 0;
-  padding: var(--space-3);
-  border: 1px solid var(--chat-composer-edge);
-  border-radius: var(--radius);
-  background: var(--chat-bubble);
+  padding: var(--space-1) var(--space-1) var(--space-1) var(--space-3);
+  border: var(--rule-width) solid var(--chat-divider);
+  border-radius: var(--radius-pill);
 }
 
 .helper-preview-mark {
   display: inline-flex;
-  align-items: center;
-  justify-content: center;
   flex: none;
-  width: var(--chat-preview-mark);
-  height: var(--chat-preview-mark);
-  border-radius: 50%;
-  background: var(--chat-pill-bg);
-  color: var(--ink-chalk);
+  color: var(--ink-mist);
 }
 
 .helper-preview-mark .icon {
@@ -18555,14 +18550,15 @@ pre.md-block > .chat-code-deleted { color: var(--syntax-deleted); }
 .helper-preview-body {
   display: flex;
   flex: 1;
-  flex-direction: column;
-  gap: var(--space-1);
+  align-items: baseline;
+  gap: var(--space-2);
   min-width: 0;
 }
 
 .helper-preview-title {
+  flex: none;
   font-size: var(--text-sm);
-  font-weight: 600;
+  font-weight: 500;
   color: var(--ink-chalk);
 }
 
@@ -18581,9 +18577,14 @@ pre.md-block > .chat-code-deleted { color: var(--syntax-deleted); }
   flex: none;
 }
 
-.helper-preview-lid {
+.helper-preview-lid.worker-composer-pill {
+  background: none;
   cursor: pointer;
   list-style: none;
+}
+
+.helper-preview-lid.worker-composer-pill:hover {
+  background: var(--row-hover);
 }
 
 .helper-preview-lid::-webkit-details-marker {

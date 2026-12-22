@@ -23697,7 +23697,6 @@ fn the_helper_page_speaks_from_its_catalogs_and_paints_from_its_tokens() {
         "dot",
         "dot-halo",
         "gutter",
-        "preview-mark",
         // The extension's page geometry (2.1.278), one value each.
         "dock-inset",
         "dock-max",

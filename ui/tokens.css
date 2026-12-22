@@ -2942,7 +2942,6 @@
   --chat-meter-size: 12px;
   --chat-meter-stroke: 2px;
   --chat-meter-dash: 6.25;
-  --chat-preview-mark: 36px;
   --chat-fold-max: 360px;
   /* Reserve the measured dock height below the last row. The system font stack follows the
    * preferred family even when that font is missing. */
