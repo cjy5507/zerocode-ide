@@ -68,7 +68,11 @@ fn every_accounts_card_logs_in_through_the_shared_runner_and_owns_no_loop_of_its
 /// the middle of it left a list that reads as no saved login.
 #[test]
 fn every_providers_saved_logins_are_kept_by_one_store() {
-    for file in ["accounts.rs", "codex_accounts.rs", "antigravity_accounts.rs"] {
+    for file in [
+        "accounts.rs",
+        "codex_accounts.rs",
+        "antigravity_accounts.rs",
+    ] {
         let provider = shipped(file);
         assert!(
             provider.contains("account_store::read(&store_file(config_root))")

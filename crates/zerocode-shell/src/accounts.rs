@@ -2243,7 +2243,8 @@ fn add_into(
 }
 
 /// The first account added becomes the selected one; a later one does not
-/// steal the selection out from under a running window.
+/// steal the selection out from under a running window — nor the first row's
+/// place, which is what an empty selection beside saved accounts means.
 ///
 /// A default nobody held cannot have been picked by the person: a pick left
 /// on disk by an account that is gone goes with this selection (t-80303).
@@ -2255,7 +2256,7 @@ fn select_first_added(
     store: &mut AccountStore,
     id: &str,
 ) -> Result<(), String> {
-    let first = store.selection.active.is_none();
+    let first = store.accounts.len() == 1;
     if first {
         store.selection.active = Some(id.to_string());
     }
@@ -4359,6 +4360,17 @@ JSON
             Some(pick_of("a-first")),
             "a later account ended the person's pick"
         );
+
+        // The one in use was removed, so the first row is; a third is no more
+        // the one in use than the second was.
+        store.selection.active = None;
+        store.accounts.push(ClaudeAccount {
+            id: "a-third".into(),
+            ..ClaudeAccount::default()
+        });
+        select_first_added(config.path(), local_data.path(), &mut store, "a-third")
+            .expect("add the third");
+        assert_eq!(store.selection.active, None);
     }
 
     #[test]

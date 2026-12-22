@@ -604,6 +604,16 @@ fn add_into(
     // in, and a home seeded afterwards is a first run that already happened.
     carry_settings_into(home);
     run_login(program, home)?;
+    list_added(config_root, id, home, now)
+}
+
+/// The login this home now holds, as a new row of the list.
+fn list_added(
+    config_root: &Path,
+    id: &str,
+    home: &Path,
+    now: i64,
+) -> Result<CodexAccountStore, String> {
     let (kind, identity) = identity_in(home);
     if matches!(kind, AuthKind::None) {
         return Err("로그인이 계정 정보를 남기지 않았습니다".into());
@@ -620,11 +630,9 @@ fn add_into(
         home_dir: home.to_string_lossy().into_owned(),
         added_at: now,
     });
-    // The first account added becomes the selected one. Unlike the Claude half
-    // this is a real change of state — with no selection, Codex runs as the
-    // machine's own login, and somebody who just added an account meant to use
-    // it.
-    if store.selection.active.is_none() {
+    // Only the first account added is chosen by itself: with others saved, no
+    // selection is the machine's own login, chosen by the person.
+    if store.accounts.len() == 1 {
         store.selection.active = Some(id.to_string());
     }
     write_store(config_root, &store)?;
@@ -808,11 +816,16 @@ pub fn remove_account(
         account_store::remove_if_present(&mine.join(AUTH_FILE), "로그인 파일을")?;
         let _ = std::fs::remove_dir_all(owned);
     }
-    if store.selection.active.as_deref() == Some(id) {
+    let chosen = store.selection.active.as_deref() == Some(id);
+    if chosen {
         store.selection.active = None;
     }
     write_store(config_root, &store)?;
-    materialize(config_root, local_data_root)?;
+    // Another account's login that will not go in is not this removal failing.
+    let shared = materialize(config_root, local_data_root);
+    if chosen {
+        shared?;
+    }
     Ok(store)
 }
 
@@ -1046,6 +1059,46 @@ mod tests {
         assert_eq!(ids(&read_store(root.path())), ids(&after));
     }
 
+    /// The person went back to the machine's own login. One more account saved
+    /// is one more to choose from, and only the very first is chosen by itself.
+    #[test]
+    fn an_added_account_is_chosen_by_itself_only_when_it_is_the_first() {
+        let root = tempfile::tempdir().expect("a data root");
+        let add = |id: &str, account: &str| {
+            let home = account_home(root.path(), id).expect("a safe id");
+            std::fs::create_dir_all(&home).expect("home");
+            let login = auth_fixture(account, "2026-09-17T02:48:26Z", "at-added");
+            std::fs::write(home.join(AUTH_FILE), login).expect("the new login");
+            list_added(root.path(), id, &home, 1).expect("added")
+        };
+        let mut store = add("acct-1", "account-one");
+        assert_eq!(store.selection.active.as_deref(), Some("acct-1"));
+
+        store.selection.active = None;
+        write_store(root.path(), &store).expect("back to the machine's own login");
+        let store = add("acct-2", "account-two");
+        assert_eq!((store.accounts.len(), store.selection.active), (2, None));
+    }
+
+    /// The chosen account is signed out. Another one is removed all the same.
+    #[test]
+    fn an_account_is_removed_while_the_chosen_one_is_signed_out() {
+        let root = tempfile::tempdir().expect("a data root");
+        let login = auth_fixture("account-one", "2026-09-17T02:48:26Z", "at-old");
+        let (home, _) = one_selected_account(root.path(), &login);
+        let mut store = read_store(root.path());
+        store.accounts.push(CodexAccount {
+            id: "acct-2".to_string(),
+            ..store.accounts[0].clone()
+        });
+        write_store(root.path(), &store).expect("store");
+        std::fs::remove_file(home.join(AUTH_FILE)).expect("signed out");
+
+        let left = remove_account(root.path(), root.path(), "acct-2").expect("removed");
+        assert_eq!(left.accounts.len(), 1);
+        assert_eq!(left.selection.active.as_deref(), Some("acct-1"));
+    }
+
     /// The browser was still signed in as somebody else: the row keeps its own
     /// login and name, and nothing of the other is left behind.
     #[cfg(unix)]
@@ -1077,7 +1130,11 @@ mod tests {
             std::fs::read_to_string(home.join(AUTH_FILE)).expect("the row's login"),
             mine
         );
-        assert!(!home.with_file_name(account_store::PENDING_LOGIN_DIR).exists());
+        assert!(
+            !home
+                .with_file_name(account_store::PENDING_LOGIN_DIR)
+                .exists()
+        );
     }
 
     /// The variable a launch names is the one a look names (t-76759): the

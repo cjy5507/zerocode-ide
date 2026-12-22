@@ -397,28 +397,12 @@ pub(crate) fn blocked_ide_worker_accounts(
             }
         }
         zerocode_core::bots::BotProvider::Codex => {
-            let codex_terms: Vec<_> = state
-                .agent_terms()
-                .iter()
-                .filter_map(|(&term, &agent)| (agent == "codex").then_some(term))
-                .collect();
-            if !codex_terms.is_empty() {
-                let pane_accounts = state.pane_accounts();
-                for term in &codex_terms {
-                    if let Some(login) = pane_accounts.get(term)
-                        && !blocked.contains(&login.account)
-                    {
-                        blocked.push(login.account.clone());
-                    }
-                }
-                drop(pane_accounts);
+            if state.agent_terms().values().any(|&agent| agent == "codex") {
                 let store = codex_accounts::read_store(state.config_root());
-                if let Some(active) =
+                blocked.extend(
                     zerocode_core::codex_account::active_account(&store.accounts, &store.selection)
-                    && !blocked.contains(&active.id)
-                {
-                    blocked.push(active.id.clone());
-                }
+                        .map(|active| active.id.clone()),
+                );
             }
         }
         _ => {}
