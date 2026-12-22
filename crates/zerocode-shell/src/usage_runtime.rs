@@ -284,7 +284,7 @@ pub(super) fn scan_claude_account_usage_renewing(
             .map(|tokens| tokens.input + tokens.output),
     };
     let mut second = scan_claude_account_usage_with(account, &mut read_login, &mut ask);
-    if refused_for_its_token(&second.usage) || second.usage.status == "signed_out" {
+    if refused_for_its_token(&second.usage) || second.usage.status == usage::SIGNED_OUT_STATUS {
         second.usage = claude_reading_failed(
             ACCOUNT_LOGIN_EXPIRED,
             "이 계정의 CLI가 로그인을 갱신하지 못했습니다 — 다시 로그인하세요".to_string(),
@@ -329,7 +329,7 @@ pub(super) fn scan_claude_account_usage_with(
         accounts::AccountLogin::Missing => {
             return Scanned {
                 usage: failed(
-                    "signed_out",
+                    usage::SIGNED_OUT_STATUS,
                     "이 계정의 저장소에 로그인이 없습니다".to_string(),
                     None,
                     None,
@@ -416,6 +416,14 @@ pub(super) const ACCOUNT_LOGIN_REFUSED: &str = "denied";
 /// a person's "log in again" brings it back. Held like a refused keychain:
 /// the answer to a failed renewal is never another renewal on a timer.
 pub(super) const ACCOUNT_LOGIN_EXPIRED: &str = "login_expired";
+
+/// Whether a reading says the login it was taken with is gone, which is what
+/// marks an account's row: its CLI drew the signed-out screen, its store held
+/// no login, or its CLI's own renewal did not bring it back. A read that only
+/// FAILED is not a verdict about anybody's credentials (1-g15).
+pub(super) fn says_login_is_gone(reading: &usage::ProviderUsage) -> bool {
+    [usage::SIGNED_OUT_STATUS, ACCOUNT_LOGIN_EXPIRED].contains(&reading.status.as_str())
+}
 
 /// The status of a read whose figures were outside 0–100 (astra R6).
 pub(super) const ACCOUNT_READING_INVALID: &str = "invalid";
@@ -2830,6 +2838,10 @@ pub(crate) struct AccountUsageRow {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) plan_display_name: Option<String>,
     pub(crate) active: bool,
+    /// The list's mark by the list's rule ([`says_login_is_gone`]), as of this
+    /// beat: an open card says a login ended, or came back, without reading the
+    /// list again.
+    pub(crate) login_expired: bool,
     pub(crate) usage: Option<usage::ProviderUsage>,
     pub(crate) fetching: bool,
 }
@@ -3168,7 +3180,7 @@ pub(super) fn compute_codex_plan(
         .map(|account| {
             let mut gauge = codex_gauge_of(account, map.get(&account.id));
             if !codex_accounts::signed_in(Path::new(&account.home_dir)) {
-                gauge.status = "signed_out".to_string();
+                gauge.status = usage::SIGNED_OUT_STATUS.to_string();
             } else if active.as_deref() != Some(account.id.as_str())
                 && codex_switch_failure_active(config_root, &account.id, now_ms)
             {
@@ -3249,13 +3261,17 @@ pub(super) fn codex_account_usage_report(
     let accounts = codex_accounts::read_store(config_root)
         .accounts
         .into_iter()
-        .map(|account| AccountUsageRow {
-            organization_type: None,
-            plan_display_name: None,
-            active: plan.active.as_deref() == Some(account.id.as_str()),
-            usage: readings.remove(&account.id),
-            fetching: false,
-            id: account.id,
+        .map(|account| {
+            let usage = readings.remove(&account.id);
+            AccountUsageRow {
+                organization_type: None,
+                plan_display_name: None,
+                active: plan.active.as_deref() == Some(account.id.as_str()),
+                login_expired: usage.as_ref().is_some_and(says_login_is_gone),
+                usage,
+                fetching: false,
+                id: account.id,
+            }
         })
         .collect();
     AccountUsageReport {
@@ -3481,41 +3497,23 @@ pub(super) struct AccountRow {
     /// stays visible and says so rather than vanishing, because a person who
     /// added an account and cannot find it has no way to fix it.
     pub(super) signed_in: bool,
-    /// True when the last usage scan RAN as this account and met the CLI's
-    /// logged-out screen. `signed_in` asks the directory who it is; only the
-    /// CLI can answer whether the token still works, and a row that looks
+    /// True when this account's own last reading says the login is gone
+    /// ([`says_login_is_gone`]). `signed_in` asks the directory who it is; only
+    /// a use of the token can answer whether it still works, and a row that looks
     /// healthy while every terminal it opens says "Please run /login" is the
     /// bug this reports (live report 2026-08-14, 1-g15).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub(super) login_expired: bool,
 }
 
-/// Which account a usage snapshot says has no login, if it says that at all.
-///
-/// Pure so the decision can be tested without a scan: the two ways to get
-/// this wrong are marking on a snapshot that only FAILED (a read error is
-/// not a verdict about anybody's credentials) and marking a row the scan
-/// never ran as (1-g15).
-pub(super) fn signed_out_account(snapshot: Option<&usage::ProviderUsage>) -> Option<&str> {
-    snapshot
-        .filter(|one| one.status == usage::SIGNED_OUT_STATUS)
-        .and_then(|one| one.account.as_deref())
-}
-
 pub(super) fn accounts_report(config_root: &Path, local_data_root: &Path) -> AccountsReport {
     let store = accounts::read_store(config_root);
     let active =
         zerocode_core::active_account(&store.accounts, &store.selection).map(|one| one.id.clone());
-    // Which account the last scan found logged OUT, if any. One snapshot is
-    // kept, so this can only ever mark the account it ran as — which is the
-    // one the person is using, and the one the sentence is about.
-    let expired = signed_out_account(
-        claude_usage_cache(local_data_root)
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref(),
-    )
-    .map(str::to_string);
+    let readings = claude_account_usage_cache(local_data_root)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
     AccountsReport {
         accounts: store
             .accounts
@@ -3532,7 +3530,7 @@ pub(super) fn accounts_report(config_root: &Path, local_data_root: &Path) -> Acc
                 pending: account.pending.clone(),
                 added_at: account.added_at,
                 signed_in: accounts::signed_in(Path::new(&account.config_dir)),
-                login_expired: expired.as_deref() == Some(account.id.as_str()),
+                login_expired: reading_of(&readings, account).is_some_and(says_login_is_gone),
             })
             .collect(),
         active,
@@ -3567,8 +3565,12 @@ pub(super) fn agent_program(agent: &str) -> Option<String> {
 /// written (Orca's `resolveSystemDefaultIdentity`, out/main/index.js:215812) —
 /// so the window has to be able to draw that as a row a person can choose, and
 /// to say whose login it is.
-pub(super) fn codex_accounts_report(config_root: &Path) -> CodexAccountsReport {
+pub(super) fn codex_accounts_report(
+    config_root: &Path,
+    local_data_root: &Path,
+) -> CodexAccountsReport {
     let store = codex_accounts::read_store(config_root);
+    let readings = read_codex_account_usage_map(local_data_root);
     let active = zerocode_core::codex_account::active_account(&store.accounts, &store.selection)
         .map(|one| one.id.clone());
     let (system_kind, system) = match codex_accounts::system_identity() {
@@ -3586,15 +3588,7 @@ pub(super) fn codex_accounts_report(config_root: &Path) -> CodexAccountsReport {
                 workspace_label: account.workspace_label.clone(),
                 added_at: account.added_at,
                 signed_in: codex_accounts::signed_in(Path::new(&account.home_dir)),
-                // False here, filled by the window from `verify_codex_accounts`
-                // a moment later. The Claude pair also SEEDS this from its
-                // usage snapshot so the first paint can already be right —
-                // deliberately not copied, because that seed can only ever
-                // mark the one account the last scan ran as, while the oracle
-                // answers for every row. The cost is that a dead login shows
-                // one paint late; the gain is that it shows at all for the
-                // rows nobody has run yet.
-                login_expired: false,
+                login_expired: readings.get(&account.id).is_some_and(says_login_is_gone),
             })
             .collect(),
         active,
@@ -3637,10 +3631,9 @@ pub(super) struct CodexAccountRow {
     pub(super) workspace_label: Option<String>,
     pub(super) added_at: i64,
     pub(super) signed_in: bool,
-    /// Set by the window from `verify_codex_accounts`, never by the store.
-    /// `signed_in` only says `auth.json` has something in it, and a token
-    /// that DIED leaves that file untouched — the two facts are independent
-    /// and the row needs both (the Claude pair's `login_expired`, 1-g15).
+    /// The Claude row's mark, by the same rule: `signed_in` only says
+    /// `auth.json` has something in it, and a token that DIED leaves that file
+    /// untouched.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) login_expired: bool,
 }

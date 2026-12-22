@@ -2206,7 +2206,6 @@ registerI18nCatalog("zh", {
     "usage.nextNone": "没有下一个账号",
     "usage.nextSwitch": "→ {{account}} {{room}}%",
     "settings.accounts.gaugeSignedOut": "未登录",
-    "settings.accounts.gaugeLoginExpired": "登录已过期 — 请重新登录",
     "settings.accounts.gaugeDenied": "钥匙串拒绝 — 点击再次询问",
     "settings.accounts.switchPanes": "达到上限的 {{count}} 个窗格将继续同一段对话",
     "settings.accounts.switchAskPanes": "将达到上限的窗格移到 {{to}}？",

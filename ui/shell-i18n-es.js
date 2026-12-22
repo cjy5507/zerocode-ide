@@ -2210,7 +2210,6 @@ registerI18nCatalog("es", {
     "usage.nextNone": "no hay siguiente cuenta",
     "usage.nextSwitch": "→ {{account}} {{room}}%",
     "settings.accounts.gaugeSignedOut": "sin sesión",
-    "settings.accounts.gaugeLoginExpired": "sesión caducada — vuelve a iniciar sesión",
     "settings.accounts.gaugeDenied": "el llavero se negó — pulsa para volver a pedir",
     "settings.accounts.switchPanes": "{{count}} panel(es) en su límite continúan la misma conversación",
     "settings.accounts.switchAskPanes": "¿Mover los paneles en su límite a {{to}}?",

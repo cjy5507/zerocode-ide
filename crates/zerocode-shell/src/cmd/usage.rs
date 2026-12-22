@@ -302,6 +302,7 @@ pub(crate) fn claude_account_usage(
                 organization_type: account.organization_type.clone(),
                 plan_display_name: account.plan_display_name.clone(),
                 active,
+                login_expired: usage.as_ref().is_some_and(says_login_is_gone),
                 usage,
                 fetching: !active && claude_account_scanning_now(&account.id),
             }
@@ -783,7 +784,7 @@ pub(crate) fn apply_antigravity_account_switch(
 
 #[tauri::command(async)]
 pub(crate) fn codex_account_list(state: State<'_, AppState>) -> CodexAccountsReport {
-    codex_accounts_report(state.config_root())
+    codex_accounts_report(state.config_root(), state.local_data_root())
 }
 
 /// Add a Codex account by running the CLI's own login. Long, so it rides the
@@ -804,7 +805,10 @@ pub(crate) async fn add_codex_account(
     .map_err(|error| error.to_string())??;
     readiness_runtime::login_moved(Provider::OpenAi);
     crate::cmd::bots::emit_bots_accounts_changed(&app);
-    Ok(codex_accounts_report(state.config_root()))
+    Ok(codex_accounts_report(
+        state.config_root(),
+        state.local_data_root(),
+    ))
 }
 
 /// Ask the CLI about every account at once and answer in the list's order: each
@@ -879,7 +883,10 @@ pub(crate) async fn relogin_codex_account(
     clear_codex_usage_cache(state.local_data_root());
     readiness_runtime::login_moved(Provider::OpenAi);
     crate::cmd::bots::emit_bots_accounts_changed(&app);
-    Ok(codex_accounts_report(state.config_root()))
+    Ok(codex_accounts_report(
+        state.config_root(),
+        state.local_data_root(),
+    ))
 }
 
 /// What every Codex account switch owes the rest of the window, whoever made
@@ -935,7 +942,10 @@ pub(crate) async fn select_codex_account(
                 });
             remember_codex_pick(state.local_data_root(), pick.as_ref());
             clear_codex_usage_cache(state.local_data_root());
-            Ok(codex_accounts_report(state.config_root()))
+            Ok(codex_accounts_report(
+                state.config_root(),
+                state.local_data_root(),
+            ))
         })
         .await
         .map_err(|error| error.to_string())??;
@@ -958,7 +968,10 @@ pub(crate) fn remove_codex_account(
     clear_codex_usage_cache(state.local_data_root());
     readiness_runtime::login_moved(Provider::OpenAi);
     crate::cmd::bots::emit_bots_accounts_changed(&app);
-    Ok(codex_accounts_report(state.config_root()))
+    Ok(codex_accounts_report(
+        state.config_root(),
+        state.local_data_root(),
+    ))
 }
 
 /// Every managed Codex account's own gauge and what the switch table says
@@ -1025,7 +1038,10 @@ pub(crate) async fn relogin_codex_login(
         .map_err(|error| error.to_string())??;
     readiness_runtime::login_moved(Provider::OpenAi);
     crate::cmd::bots::emit_bots_accounts_changed(&app);
-    Ok(codex_accounts_report(state.config_root()))
+    Ok(codex_accounts_report(
+        state.config_root(),
+        state.local_data_root(),
+    ))
 }
 
 /// Log the machine's own Codex login out, through `codex logout`.
@@ -1038,7 +1054,10 @@ pub(crate) fn logout_codex_login(
     codex_accounts::logout_system(&program)?;
     readiness_runtime::login_moved(Provider::OpenAi);
     crate::cmd::bots::emit_bots_accounts_changed(&app);
-    Ok(codex_accounts_report(state.config_root()))
+    Ok(codex_accounts_report(
+        state.config_root(),
+        state.local_data_root(),
+    ))
 }
 
 /// How this machine names each row's CLI, asked ONCE for the whole card:

@@ -234,6 +234,44 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
     JSON.stringify(drawn),
   );
 
+  // ---- a login that ended says so, whoever found out ------------------------
+  // The CLI answers from what is stored here, so a login its server has ended still looks fine to it: only the last
+  // use of that login knows. The mark comes and goes with the beat's reading while the card is open, and a CLI that
+  // gave no answer is no evidence either way.
+  const ended = await onEach(async (one) => {
+    const { login, open, rows, list, settled } = window.__CARD__;
+    window[one.held] = { accounts: [login("one"), login("two")], active: "one", can_add: true };
+    let gone = false;
+    window.__ANSWER__[one.usage] = () => ({
+      accounts: ["one", "two"].map((id) => (
+        { id, active: id === "one", login_expired: gone && id === "two", usage: null, fetching: false })),
+      plan: { mode: "off", active: "one", decision: { kind: "stay", why: "off" }, fitness: [], next: null, walled: [], panes: [], token: "tok" },
+      sent: 0, fetching: false,
+    });
+    const two = () => ({ ...rows(one)[2], used: list(one).querySelectorAll(".account-gauge")[2].textContent });
+    const beat = async (is) => {
+      gone = is;
+      await refreshProviderUsage(usageProvider(one.id), false);
+      await settled();
+      return two();
+    };
+    const said = {};
+    for (const [name, verdict] of [["alive", true], ["unanswered", null]]) {
+      window.__ANSWER__[one.verify] = () => [["one", true], ["two", verdict]];
+      await open();
+      said[name] = { before: two(), over: await beat(true), back: await beat(false) };
+    }
+    delete window.__ANSWER__[one.verify];
+    delete window.__ANSWER__[one.usage];
+    return said;
+  });
+  ok(
+    "a login its last use found ended says so on its row, with no figure beside it, whatever the CLI answers from what it has stored, and takes that back when a reading works again",
+    every(ended, (said) => Object.values(said).every(({ before, over, back }) =>
+      !before.alarmed && over.alarmed && over.says.length > 0 && over.used === "" && same(before, back))),
+    JSON.stringify(ended),
+  );
+
   // ---- nobody chose yet is not this machine's login -------------------------
   // On a new install claude runs in this app's own empty home until somebody picks. The card marked 「이 기계의
   // 로그인」 as the one in use, and a press on the row already marked does nothing: it could not be picked at all.

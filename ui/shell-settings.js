@@ -5701,13 +5701,14 @@ async function verifyAccounts(provider) {
   await readAccounts(provider);
 }
 
-/* Whether the CLI no longer takes this login. Its own answer counts where it
- * was asked: `false` says the login is gone, and `null` — a CLI that would not
- * start, a screen that was not its JSON — is NOT evidence of an expiry. Where
- * nobody asked yet, the mark the last usage scan left on the list does. */
-function accountExpired({ state }, row) {
-  const said = state.verdicts.get(row.id);
-  return Boolean(row.signed_in && (said ? said.alive === false : row.login_expired));
+/* Whether this login is gone: its last reading found it so, or the CLI just
+ * said so. Neither takes the other back — the CLI answers from what is stored
+ * here, and a login its server has ended still looks fine to it. `null`, a CLI
+ * that would not start or a screen that was not its answer, is NOT evidence of
+ * an expiry. The beat's reading is newer than the list's mark. */
+function accountExpired(provider, row) {
+  const gone = accountReading(provider, row.id)?.login_expired ?? row.login_expired;
+  return Boolean(row.signed_in && (gone || provider.state.verdicts.get(row.id)?.alive === false));
 }
 
 /* The card: how many logins are saved, a row for each, the button, and the
@@ -5733,8 +5734,9 @@ function paintAccounts(provider) {
   ];
   const lines = reconcileSettingsRows(el(`${card}-list`), wanted.map((one) => (
     { key: one.id, shape: one, make: () => accountRow(provider, one) })), "accountRow");
-  for (const [at, { id }] of wanted.entries()) {
-    writeTextContent(lines[at].querySelector(".account-gauge"), accountGaugeWords(provider, id));
+  for (const [at, { id, alarmed }] of wanted.entries()) {
+    // A login that cannot be used says why, and no figure beside it.
+    writeTextContent(lines[at].querySelector(".account-gauge"), alarmed ? "" : accountGaugeWords(provider, id));
     for (const opens of lines[at].querySelectorAll(".account-relogin, .account-identity-choice")) {
       writeDisabled(opens, state.adding);
     }
@@ -6264,10 +6266,6 @@ function accountGaugeWords(provider, id) {
     parts.push(reset ? `${label} ${Math.round(window.used_percent)}% (${reset})` : `${label} ${Math.round(window.used_percent)}%`);
   }
   if (usage?.status === "denied") parts.push(t("settings.accounts.gaugeDenied", "키체인 거절 — 눌러서 다시"));
-  else if (usage?.status === "signed_out") parts.push(t("settings.accounts.gaugeSignedOut", "로그인 없음"));
-  // 그 계정의 CLI가 로그인을 갱신하지 못했다(t-10915) — 일시 오류의 「읽지 못함」과
-  // 달리 사람 몫이다. 행마다 있는 「다시 로그인」 단추가 그 길이다.
-  else if (usage?.status === "login_expired") parts.push(t("settings.accounts.gaugeLoginExpired", "로그인 만료 — 다시 로그인"));
   else if (fit?.unfit === "blocked") parts.push(t("settings.accounts.gaugeBlocked", "한도"));
   else if (fit?.unfit === "stale") parts.push(t("settings.accounts.gaugeStale", "오래됨"));
   else if (!usage) parts.push(t("settings.accounts.gaugeUnread", "아직 읽은 기록 없음"));

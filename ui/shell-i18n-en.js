@@ -2206,7 +2206,6 @@ registerI18nCatalog("en", {
     "usage.nextNone": "no next account",
     "usage.nextSwitch": "→ {{account}} {{room}}%",
     "settings.accounts.gaugeSignedOut": "not signed in",
-    "settings.accounts.gaugeLoginExpired": "login expired — log in again",
     "settings.accounts.gaugeDenied": "keychain refused — press to ask again",
     "settings.accounts.switchPanes": "{{count}} pane(s) at their limit continue the same conversation",
     "settings.accounts.switchAskPanes": "Move the panes at their limit to {{to}}?",

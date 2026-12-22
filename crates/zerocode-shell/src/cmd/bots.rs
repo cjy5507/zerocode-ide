@@ -700,7 +700,7 @@ fn collect_accounts(
     settings: &SettingsDocument,
 ) -> Vec<BotAccountOption> {
     let claude = crate::usage_runtime::accounts_report(config, local);
-    let codex = crate::usage_runtime::codex_accounts_report(config);
+    let codex = crate::usage_runtime::codex_accounts_report(config, local);
     let antigravity = crate::antigravity_accounts::report(
         config,
         agent_program("antigravity").is_some(),

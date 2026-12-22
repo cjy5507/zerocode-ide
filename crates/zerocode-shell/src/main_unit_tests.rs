@@ -14619,46 +14619,39 @@ fn an_env_line_is_parsed_at_the_door_and_refuses_what_it_cannot_read() {
         "a line past the cap was accepted"
     );
 }
-/// Only a logged-OUT verdict marks a row, and only the row it ran as.
+/// Only a reading that says the login is GONE marks its account's row, in
+/// both lists and on every beat.
 ///
-/// A scan that merely failed says nothing about anybody's credentials,
-/// and a snapshot with no owner on it belongs to no row — marking on
-/// either would put "로그인이 만료되었습니다" under an account that is
-/// perfectly fine (1-g15).
+/// A read that merely failed says nothing about anybody's credentials —
+/// marking on it would put "로그인이 만료되었습니다" under an account that is
+/// perfectly fine (1-g15). And the mark is each account's own: read off the
+/// bar's one snapshot it could name only the account in use, while an account
+/// nobody is using, whose CLI could not renew it, looked healthy in the list and
+/// in the bots window.
 #[test]
-fn only_a_logged_out_scan_marks_the_account_it_ran_as() {
-    let snapshot = |status: &str, account: Option<&str>| usage::ProviderUsage {
-        provider: "claude".to_string(),
-        session: None,
-        weekly: None,
-        fable_weekly: None,
-        monthly: None,
-        buckets: None,
-        updated_at: 0,
-        error: None,
-        status: status.to_string(),
-        failure_kind: None,
-        retry_at_ms: None,
-        plan_type: None,
-        reset_credits: None,
-        account: account.map(str::to_string),
-    };
-    let out = snapshot(usage::SIGNED_OUT_STATUS, Some("a2"));
-    assert_eq!(signed_out_account(Some(&out)), Some("a2"));
-    let broke = snapshot("error", Some("a2"));
-    assert_eq!(signed_out_account(Some(&broke)), None);
-    let ok = snapshot("ok", Some("a2"));
-    assert_eq!(signed_out_account(Some(&ok)), None);
-    let nameless = snapshot(usage::SIGNED_OUT_STATUS, None);
-    assert_eq!(signed_out_account(Some(&nameless)), None);
-    assert_eq!(signed_out_account(None), None);
-    // And the row is fed from it rather than from a literal.
-    let reporting = block_after(shipped_backend(), "fn accounts_report(");
-    assert!(
-        reporting.contains("signed_out_account(")
-            && reporting.contains("login_expired: expired.as_deref()"),
-        "the account rows stopped reading the scan's verdict:\n{reporting}"
-    );
+fn only_a_reading_that_says_the_login_is_gone_marks_its_account() {
+    for (status, gone) in [
+        (usage::SIGNED_OUT_STATUS, true),
+        (ACCOUNT_LOGIN_EXPIRED, true),
+        (ACCOUNT_LOGIN_REFUSED, false),
+        (ACCOUNT_READING_INVALID, false),
+        ("error", false),
+        ("ok", false),
+    ] {
+        let reading = claude_reading_failed(status, String::new(), None, None, None);
+        assert_eq!(says_login_is_gone(&reading), gone, "{status}");
+    }
+    for rows in [
+        "fn accounts_report(",
+        "fn codex_accounts_report(",
+        "fn claude_account_usage(",
+        "fn codex_account_usage_report(",
+    ] {
+        assert!(
+            block_after(shipped_backend(), rows).contains(".is_some_and(says_login_is_gone)"),
+            "{rows} marks a login by a rule of its own"
+        );
+    }
 }
 
 /// A pushed account switch reaches every live zo pane exactly once, and

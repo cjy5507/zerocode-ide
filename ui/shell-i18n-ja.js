@@ -2206,7 +2206,6 @@ registerI18nCatalog("ja", {
     "usage.nextNone": "次のアカウントなし",
     "usage.nextSwitch": "→ {{account}} {{room}}%",
     "settings.accounts.gaugeSignedOut": "未ログイン",
-    "settings.accounts.gaugeLoginExpired": "ログイン期限切れ — 再ログイン",
     "settings.accounts.gaugeDenied": "キーチェーンが拒否 — 押すと再確認",
     "settings.accounts.switchPanes": "上限に達したペイン {{count}} 個は同じ会話で続きます",
     "settings.accounts.switchAskPanes": "上限に達したペインを {{to}} へ移しますか？",
