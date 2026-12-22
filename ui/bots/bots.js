@@ -4910,11 +4910,12 @@
           ? t("bots.routineNoBot", "담당 봇이 삭제됨")
           : t("bots.fatiguePaused", "{{count}}회 연속 실패로 정지", { count: r.consecutive_failures });
         li.appendChild(badge);
-        if (!missing && r.last_failure) {
-          const reason = document.createElement("div");
-          reason.textContent = turnFailedNote(r.last_failure);
-          li.appendChild(reason);
-        }
+      }
+      // Said from the first run that failed: nobody watched it, and it takes ten to pause.
+      if (!missing && r.last_failure) {
+        const reason = document.createElement("div");
+        reason.textContent = turnFailedNote(r.last_failure);
+        li.appendChild(reason);
       }
 
       const actions = document.createElement("div");

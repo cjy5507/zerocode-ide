@@ -1170,6 +1170,14 @@ async function checkStageB2QueueAndRoutines(page, baseUrl) {
     expect(await list.locator(".is-fatigued").count() === 0
       && await page.evaluate(() => window.__TEST_STATE__.personHeadersSeen.some(({ cmd, hand }) => cmd === "bots_routine_resume" && hand === "person")),
     "only a person's resume restarts a paused routine");
+    await page.evaluate(() => {
+      const { bootstrap, deltaListener } = window.__TEST_STATE__;
+      deltaListener({ kind: "routines_updated", routines_revision: ++bootstrap.routines_revision,
+        routines: [{ ...bootstrap.routines[0], consecutive_failures: 1, last_failure: "run", paused_for_fatigue: false }] });
+    });
+    const once = await list.innerText();
+    expect(once.includes("답 없이 끝났습니다") && once.includes("다음 실행:") && await list.locator(".bots-routine-badge").count() === 0,
+      `one failed run says why, and the routine goes on: ${JSON.stringify(once)}`);
     const storageChange = (unavailable) => page.evaluate((unavailable) => {
       const { bootstrap, deltaListener } = window.__TEST_STATE__;
       deltaListener({
