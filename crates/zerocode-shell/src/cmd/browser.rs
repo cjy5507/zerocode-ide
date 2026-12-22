@@ -4448,10 +4448,11 @@ return zcEncode({ ok: true, value: { method: "dom-point",
 // than trusting or copying a page's own judgment.
 
 use zerocode_core::agent_browser::{
-    AT_MS_KEY, BROWSER_MARKABLE, BROWSER_PARSE_WAIT_MS, BROWSER_SETTLE_BUSY, BROWSER_SETTLE_MS,
-    BROWSER_SETTLE_QUIET_MS, BrowserFace, BrowserLookPin, BrowserMark, BrowserRemeasure,
-    BrowserRemeasureContext, Settle, SettleFacts, SettleWhy, look_still_holds, number_marks,
-    numbered_faces, settle_verdict, settle_wait_ms,
+    AT_MS_KEY, BROWSER_MARKABLE, BROWSER_PARSE_WAIT_MS, BROWSER_PLAIN_SCAN_CAP,
+    BROWSER_PLAIN_WORD_CAP, BROWSER_SETTLE_BUSY, BROWSER_SETTLE_MS, BROWSER_SETTLE_QUIET_MS,
+    BrowserFace, BrowserLookPin, BrowserMark, BrowserRemeasure, BrowserRemeasureContext, Settle,
+    SettleFacts, SettleWhy, look_still_holds, number_marks, numbered_faces, settle_verdict,
+    settle_wait_ms,
 };
 use zerocode_core::computer_use_protocol::cache;
 
@@ -4463,12 +4464,14 @@ use zerocode_core::computer_use_protocol::cache;
 /// numbers outside the page.
 pub(crate) const BROWSER_MARK_HELPERS: &str = r##"
 const zcMarkTag = (el) => String(el.tagName || "").toLowerCase();
+const zcMarkBox = (el) => zcMarkTag(el) === "input" && /^(checkbox|radio)$/i.test(el.type);
 const zcMarkRole = (el) => {
   const explicit = el.getAttribute && el.getAttribute("role");
   if (explicit && explicit.trim()) return explicit.trim();
   const tag = zcMarkTag(el);
   const type = String((el.getAttribute && el.getAttribute("type")) || "").toLowerCase();
-  if (tag === "a" && el.hasAttribute("href")) return "link";
+  if (tag === "a") return "link";
+  if (tag === "label" && el.control) return zcMarkRole(el.control);
   if (tag === "button") return "button";
   if (tag === "select") return "combobox";
   if (tag === "textarea") return "textbox";
@@ -4487,6 +4490,11 @@ const zcMarkName = (el) => {
   if (aria && aria.trim()) return aria.trim();
   const text = secret ? "" : String(el.innerText || el.textContent || "").trim();
   if (text) return text;
+  // A box's value is the form's code for it, not what a person reads beside it.
+  if (zcMarkBox(el)) {
+    const beside = zcNameOf(el).replace(/\s+/g, " ").trim();
+    if (beside) return beside;
+  }
   if (!secret && "value" in el && el.value) return String(el.value);
   const title = el.getAttribute && el.getAttribute("title");
   if (title && title.trim()) return title.trim();
@@ -4636,7 +4644,8 @@ const zcObserved = (request) => {
 };
 "##;
 
-/// The `marks` walk: every markable control in the viewport, in document
+/// The `marks` walk: every markable control in the viewport — those that
+/// declare a kind, and those that only look pressable — in document
 /// order, with whether a person could hit it — `elementFromPoint` at its
 /// centre is it, a child of it, or an ancestor around it, never a different
 /// control on top (the obscured-element rule of
@@ -4651,8 +4660,50 @@ const zcObserved = (request) => {
 /// moves on every read is refused whole (`document_moving`) rather than
 /// answered in two states.
 pub(crate) const BROWSER_MARKS_BODY: &str = r#"
+const declared = request.selectors.join(",");
+// The controls on screen that declare no kind, by what a person sees of them:
+// the label over a box no press would reach (`CLICK_BODY`'s own test), in that
+// box's place, and the outermost element that shows a pointer its surroundings
+// do not, has words, and neither stands inside a declared control nor holds one.
+const plainControls = () => {
+  const vw = window.innerWidth, vh = window.innerHeight;
+  const pointer = (el) => getComputedStyle(el).cursor === "pointer";
+  const reached = (el) => {
+    const r = el.getBoundingClientRect();
+    const top = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+    return hittable(el) && (top === el || el.contains(top));
+  };
+  const plain = [], replaced = new Set();
+  let scanned = 0;
+  for (const el of document.body ? document.body.querySelectorAll("*") : []) {
+    if ((scanned += 1) > request.scanCap) break;
+    const r = el.getBoundingClientRect();
+    if (!(r.width > 0 && r.height > 0)) continue;
+    if (r.bottom <= 0 || r.right <= 0 || r.top >= vh || r.left >= vw) continue;
+    if (el.matches(declared)) continue;
+    const named = zcMarkTag(el) === "label" ? el.control : null;
+    const wanted = named ? zcMarkBox(named) && !named.matches(":disabled") && !reached(named)
+      : pointer(el) && !pointer(el.parentElement) && !el.closest(declared) && !el.querySelector(declared);
+    if (!wanted || !hittable(el)) continue;
+    const words = zcMarkName(el);
+    if (!words || words.length > request.plainWordCap) continue;
+    plain.push(el);
+    if (named) replaced.add(named);
+  }
+  return { plain, replaced };
+};
+// Whether a person could hit the element at its centre.
+const hittable = (el) => {
+  const r = el.getBoundingClientRect();
+  const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+  if (!(r.width > 0 && r.height > 0 && cx >= 0 && cy >= 0 && cx < window.innerWidth && cy < window.innerHeight)) return false;
+  const top = document.elementFromPoint(cx, cy);
+  return !!top && (top === el || el.contains(top) || top.contains(el));
+};
 const readPass = () => {
-  const seen = document.querySelectorAll(request.selectors.join(","));
+  const { plain, replaced } = plainControls();
+  const seen = [...document.querySelectorAll(declared), ...plain].filter((el) => !replaced.has(el))
+    .sort((one, other) => one.compareDocumentPosition(other) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1);
   const vw = window.innerWidth, vh = window.innerHeight;
   const faces = [];
   const fields = [];
@@ -4662,12 +4713,7 @@ const readPass = () => {
     if (!(r.width > 0 && r.height > 0)) continue;
     if (r.bottom <= 0 || r.right <= 0 || r.top >= vh || r.left >= vw) continue;
     const face = zcMarkFace(el);
-    const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
-    let hit = false;
-    if (cx >= 0 && cy >= 0 && cx < vw && cy < vh) {
-      const top = document.elementFromPoint(cx, cy);
-      hit = !!top && (top === el || el.contains(top) || top.contains(el));
-    }
+    const hit = hittable(el);
     face.hit = hit;
     const field = hit ? zcFieldFacts(el, request) : null;
     if (field) {
@@ -4917,6 +4963,8 @@ pub(crate) fn marks_request() -> serde_json::Value {
     use zerocode_core::screen_action::{OBSERVED_CHAR_CAP, Observe, snapshot};
     serde_json::json!({
         "selectors": BROWSER_MARKABLE,
+        "scanCap": BROWSER_PLAIN_SCAN_CAP,
+        "plainWordCap": BROWSER_PLAIN_WORD_CAP,
         "answerCap": BROWSER_CALLBACK_CAP,
         "keys": {
             "epoch": snapshot::EPOCH_KEY,

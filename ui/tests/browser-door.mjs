@@ -347,6 +347,64 @@ await test("a_secret_field_is_judged_once_for_typing_and_looking", async () => {
   } finally { await judged.close(); }
 });
 
+/* A control that declares no kind — a tree's `<a>` with no address, a filter's
+ * label over a hidden box, an icon a framework listens on — is one a person
+ * presses all the same, and a walk can press only what has a number. Each is
+ * numbered once, in the page's order; what only looks pressable (words inside
+ * a control, a box around a link, a page that shows a pointer everywhere) is
+ * not. */
+const PLAIN_FIXTURE = `<!doctype html><title>plain controls</title>
+<style>body{font:16px system-ui;margin:8px} .p{cursor:pointer} .gone{position:absolute;opacity:0;width:0;height:0} .clipped{position:absolute;width:1px;height:1px;margin:0;overflow:hidden;clip:rect(0,0,0,0)} input,button{font:inherit}</style>
+<button id="first" class="p"><span class="p">First</span></button>
+<ul><li><a id="branch" class="p" data-id="2">Chapter two <b>of six</b></a></li></ul>
+<div><input type="checkbox" class="gone" id="site" value="18"><label for="site" id="site-label">Ruins</label></div>
+<ul><li style="position:relative"><input type="checkbox" class="clipped" id="sent" value="22"><label for="sent" id="sent-label">Tablets</label></li></ul>
+<div><input type="checkbox" id="seen" value="19"><label for="seen" id="seen-label" class="p">Tombs</label></div>
+<div><input type="checkbox" class="gone" id="off" value="20" disabled><label for="off" id="off-label" class="p">Closed</label></div>
+<fieldset disabled><input type="checkbox" class="gone" id="shut" value="21"><label for="shut" id="shut-label" class="p">Shut</label></fieldset>
+<div><i id="glass" title="Find" ng-click="find()">o</i></div>
+<div id="card" class="p"><a href="#inside" id="inside">A linked card</a> with words</div>
+<div id="buy" class="p">지금 결제하기</div>
+<div id="story" class="p">${"A long story in a box that shows a pointer. ".repeat(12)}</div>
+<div id="wordless" class="p" style="width:20px;height:20px"></div>
+<p id="words">Only words</p>
+<button id="last">Last</button>
+<div style="height:2000px"></div><div id="below" class="p">Far below</div>`;
+
+await test("a_look_numbers_the_controls_that_declare_no_kind_once_each_in_the_pages_order", async () => {
+  const look = await browser.newPage({ viewport: { width: 900, height: 700 } });
+  try {
+    await look.setContent(PLAIN_FIXTURE);
+    const answer = await evalJson(look, lookScript());
+    assert(answer.ok, "the look was refused", answer);
+    const said = answer.value.faces.filter((face) => face.hit).map((face) => [face.selector, face.role, face.label].join(" · "));
+    const wanted = ["#first · button · First", "#branch · link · Chapter two of six", "#site-label · checkbox · Ruins", "#sent-label · checkbox · Tablets",
+      "#seen · checkbox · Tombs", "#glass ·  · o", "#inside · link · A linked card", "#buy ·  · 지금 결제하기", "#last · button · Last"];
+    assert(JSON.stringify(said) === JSON.stringify(wanted), "the numbered controls", said);
+
+    // The number presses what the look named: the label's own box, and the
+    // re-measure that proves the pin reads the same face.
+    for (const face of answer.value.faces.filter((one) => one.hit)) {
+      const again = await evalJson(look, remeasureScript(face.selector));
+      assert(["tag", "role", "label"].every((key) => again.value[key] === face[key]), "the pin reads another face", [face, again.value]);
+    }
+    for (const box of ["site", "sent"]) {
+      assert((await evalJson(look, pressScript(`#${box}-label`, undefined))).ok, "the label was not pressed", box);
+      assert(await look.evaluate((id) => document.getElementById(id).checked, box), "the label's box was not ticked", box);
+    }
+
+    // A plain box that pays is held on a walk as a button that pays is.
+    const held = await evalJson(look, script({ selector: "#buy", held: [{ kind: "payment", words: ["결제"] }] }, CLICK_BODY));
+    assert(held.ok === false && held.code === "held_press" && held.kind === "payment", "a plain payment was pressed", held);
+
+    // A page that shows a pointer everywhere says nothing by it.
+    await look.addStyleTag({ content: "body { cursor: pointer }" });
+    const everywhere = await evalJson(look, lookScript());
+    const extra = everywhere.value.faces.filter((face) => ["#words", "#buy", "#card"].includes(face.selector));
+    assert(extra.length === 0, "a pointer over the whole page numbered its words", extra);
+  } finally { await look.close(); }
+});
+
 await test("one_snapshot_contains_controls_values_and_context_from_one_epoch", async () => {
   const look = await browser.newPage({ viewport: { width: 900, height: 700 } });
   try {

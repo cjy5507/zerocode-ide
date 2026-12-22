@@ -485,6 +485,8 @@ fn label_and_json(argv: &[String], verb: &str) -> Result<(String, bool), String>
 /// `marks` page script walks (document order) and the same vocabulary the
 /// desktop marks' `MARK_ROLES` speak, said in the browser's own words. One
 /// list, here and nowhere else: a new markable kind is a row of this table.
+/// A control that declares no kind is numbered beside these by what the page
+/// shows of it (the page script's `plainControls`).
 pub const BROWSER_MARKABLE: &[&str] = &[
     "a[href]",
     "button",
@@ -498,8 +500,18 @@ pub const BROWSER_MARKABLE: &[&str] = &[
     "[role=checkbox]",
     "[role=radio]",
     "[onclick]",
+    "[ng-click]",
+    "[data-ng-click]",
     "[contenteditable]",
 ];
+
+/// The most elements a look goes through for the controls that declare no
+/// kind ([`BROWSER_MARKABLE`] names the ones that do).
+pub const BROWSER_PLAIN_SCAN_CAP: usize = 20_000;
+
+/// The most characters such a control may say: a longer box is something to
+/// read, and its words would crowd a question's other controls out.
+pub const BROWSER_PLAIN_WORD_CAP: usize = 200;
 
 /// How far a mark's control may have shifted between the look and the press
 /// before its pin refuses it (CSS pixels) — the browser's echo of the
