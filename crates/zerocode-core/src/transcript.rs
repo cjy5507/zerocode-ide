@@ -2202,11 +2202,17 @@ fn moment_of(row: &serde_json::Value) -> Option<i64> {
 /// one a terminal transcript shows ([`tool_target`]).
 fn tool_line(part: &serde_json::Value) -> Option<String> {
     let name = part.get("name").and_then(serde_json::Value::as_str)?;
-    let said = tool_input(tool_args(part)).and_then(|input| tool_target(name, &input));
-    Some(match said {
+    Some(match target_in(name, tool_args(part)) {
         Some(said) => format!("{name} · {}", clamp(&said)),
         None => name.to_string(),
     })
+}
+
+/// What a call of the tool `name` is about, by its arguments: the file, the
+/// command, the words sought ([`tool_target`]).
+#[must_use]
+pub fn target_in(name: &str, input: Option<&serde_json::Value>) -> Option<String> {
+    tool_input(input).and_then(|input| tool_target(name, &input))
 }
 
 /// The call's arguments as an object. Claude Code writes them as one; zo's

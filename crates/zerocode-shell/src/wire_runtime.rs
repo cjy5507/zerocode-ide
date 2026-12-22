@@ -1169,6 +1169,20 @@ fn codex_take(state: &mut WireState, message: &serde_json::Value) -> Vec<Outgoin
                     };
                     state.say("thinking", text);
                 }
+                // A search says what it sought only when it ends.
+                Some("webSearch") => {
+                    let query = text_of(item.get("query"));
+                    let found: Vec<String> = item
+                        .get("results")
+                        .and_then(serde_json::Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .map(|result| text_of(result.get("url")))
+                        .filter(|url| !url.is_empty())
+                        .collect();
+                    state.call(&id, "web_search", &query, query.clone(), Vec::new());
+                    state.result(&id, "web_search", found.join("\n"), false, Vec::new());
+                }
                 Some("commandExecution")
                 | Some("fileChange")
                 | Some("mcpToolCall")
@@ -2026,14 +2040,17 @@ fn agy_take(state: &mut WireState, message: &serde_json::Value) -> Vec<Outgoing>
                 .unwrap_or_default();
             let tool_name = agy_step_tool_name(body);
             if agy_step_is_tool(step_type, tool_name) {
+                // agy tells a step by its number, again as it moves: `ACTIVE`,
+                // then `DONE` or `ERROR`.
                 let call_id = body
                     .get("step_id")
                     .or_else(|| body.get("tool_use_id"))
                     .or_else(|| body.get("call_id"))
                     .and_then(serde_json::Value::as_str)
                     .filter(|s| !s.is_empty())
-                    .unwrap_or("agy-step")
-                    .to_string();
+                    .map(str::to_string)
+                    .or_else(|| Some(format!("agy-step-{}", body.get("step_index")?.as_u64()?)))
+                    .unwrap_or_else(|| "agy-step".to_string());
                 let name = if !tool_name.is_empty() {
                     tool_name
                 } else {
@@ -2042,20 +2059,16 @@ fn agy_take(state: &mut WireState, message: &serde_json::Value) -> Vec<Outgoing>
                 let params = body
                     .pointer("/tool_info/parameters")
                     .or_else(|| body.get("parameters"));
-                let target = params
-                    .and_then(|p| {
-                        p.get("path")
-                            .or_else(|| p.get("file_path"))
-                            .or_else(|| p.get("command"))
-                    })
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or_default();
+                let target = zerocode_core::transcript::target_in(name, params).unwrap_or_default();
                 let input = params
                     .map(|p| serde_json::to_string(p).unwrap_or_default())
                     .unwrap_or_default();
                 if !state.open.contains_key(&call_id) {
                     state.open.insert(call_id.clone(), OpenItem::default());
-                    state.call(&call_id, name, target, input, Vec::new());
+                    state.call(&call_id, name, &target, input, Vec::new());
+                }
+                if body.get("state").and_then(serde_json::Value::as_str) == Some("ERROR") {
+                    state.result(&call_id, name, String::new(), true, Vec::new());
                 }
             }
             if let Some(delta) = agy_step_text_delta(body) {
@@ -4251,6 +4264,84 @@ mod tests {
             &serde_json::json!({"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"done"}]},"parent_tool_use_id":null,"session_id":"s1"}),
         );
         assert!(said(&mut state).is_empty());
+    }
+
+    /// What a bot did is read off its wire, whichever CLI is on it: each call
+    /// once, under what it did, and a broken one as broken. Codex says what a
+    /// search sought only as it ends, and agy tells a step by its number alone.
+    #[test]
+    fn every_wire_tells_the_calls_a_bots_record_is_made_of() {
+        use zerocode_core::bots::{BotTurnWork, BotWorkList};
+
+        let list = |shown: &[&str]| BotWorkList {
+            count: shown.len(),
+            shown: shown.iter().map(ToString::to_string).collect(),
+        };
+        let agy = |index: u64, state: &str, path: &str| {
+            serde_json::json!({"event":"step_update","step_update":{
+                "step_index":index,"state":state,"step_type":"tool","tool_name":"read_file",
+                "tool_info":{"name":"read_file","parameters":{"Path":path}}}})
+        };
+        for (protocol, messages, did) in [
+            (
+                Protocol::ClaudeStream,
+                vec![
+                    serde_json::json!({"type":"assistant","message":{"id":"m1","type":"message","role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"cargo test"}},{"type":"tool_use","id":"t2","name":"Bash","input":{"command":"rm -rf build"}}]},"parent_tool_use_id":null,"session_id":"s1"}),
+                    serde_json::json!({"type":"user","message":{"role":"user","content":[{"tool_use_id":"t1","type":"tool_result","content":"ok","is_error":false},{"tool_use_id":"t2","type":"tool_result","content":"refused","is_error":true}]},"parent_tool_use_id":null,"session_id":"s1"}),
+                ],
+                BotTurnWork {
+                    commands: list(&["cargo test"]),
+                    failed: list(&["rm -rf build"]),
+                    ..BotTurnWork::default()
+                },
+            ),
+            (
+                Protocol::AppServer,
+                vec![
+                    serde_json::json!({"method":"item/started","params":{"item":{"type":"commandExecution","id":"c1","command":"/bin/zsh -lc 'cargo test'","status":"inProgress"}}}),
+                    serde_json::json!({"method":"item/completed","params":{"item":{"type":"commandExecution","id":"c1","command":"/bin/zsh -lc 'cargo test'","status":"completed","exitCode":0}}}),
+                    serde_json::json!({"method":"item/started","params":{"item":{"type":"webSearch","id":"w1","query":"","action":null,"results":null}}}),
+                    serde_json::json!({"method":"item/completed","params":{"item":{"type":"webSearch","id":"w1","query":"rust 2024","action":{"type":"search","query":"rust 2024","queries":null},"results":[{"type":"text_result","title":"Rust","url":"https://example.com/rust"},{"type":"time","title":"now"}]}}}),
+                ],
+                BotTurnWork {
+                    commands: list(&["cargo test"]),
+                    looked: list(&["rust 2024"]),
+                    ..BotTurnWork::default()
+                },
+            ),
+            (
+                Protocol::AgyStream,
+                vec![
+                    agy(1, "ACTIVE", "src/a.rs"),
+                    agy(1, "DONE", "src/a.rs"),
+                    agy(2, "ACTIVE", "src/b.rs"),
+                    agy(2, "ERROR", "src/b.rs"),
+                ],
+                BotTurnWork {
+                    looked: list(&["src/a.rs"]),
+                    failed: list(&["src/b.rs"]),
+                    ..BotTurnWork::default()
+                },
+            ),
+        ] {
+            let mut state = WireState::default();
+            for message in &messages {
+                take(protocol, &mut state, message);
+            }
+            let turns: Vec<TranscriptTurn> =
+                state.turns.iter().map(|one| one.turn.clone()).collect();
+            assert_eq!(BotTurnWork::of(&turns), Some(did), "{protocol:?}");
+            // The page counts what a search found by the addresses it brought.
+            if let Some(found) = turns.iter().find(|turn| {
+                turn.role == "tool_result"
+                    && turn
+                        .tool
+                        .as_ref()
+                        .is_some_and(|tool| tool.name == "web_search")
+            }) {
+                assert_eq!(found.text, "https://example.com/rust");
+            }
+        }
     }
 
     #[test]
