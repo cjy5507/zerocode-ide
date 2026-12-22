@@ -81,6 +81,12 @@ pub struct Step {
     /// cut to `ERROR_CHARS` — what a tally counts by, never re-parsed text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
+    /// The fixed word that says which check refused it, when the refusal
+    /// begins with one of its code's table
+    /// (`computer_use_protocol::refusal_reason`): kept beside the code of a
+    /// typed step too, whose `error` drops the message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     /// The step acts on the desktop (core `ComputerMethod::acts`): what "the
     /// first act" of a run means, without a copy of the verb table.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -658,6 +664,10 @@ fn record_with(
         code: outcome
             .err()
             .and_then(zerocode_core::computer_use_protocol::refusal_code),
+        reason: outcome
+            .err()
+            .and_then(zerocode_core::computer_use_protocol::refusal_reason)
+            .map(str::to_string),
         acts: tool == "computer"
             && zerocode_core::computer_use::parse_command(argv)
                 .is_ok_and(|command| command.method.acts()),
@@ -1238,6 +1248,60 @@ mod tests {
         );
         let log = std::fs::read_to_string(dir.path().join(STEPS_FILE)).unwrap();
         assert_eq!(log.matches("\"code\":").count(), 1, "{log}");
+    }
+
+    /// A refused entry keeps its code and the fixed word that says which
+    /// check refused it, and still drops the message, which can carry the
+    /// value (t-202069). A first word the table does not hold is no reason,
+    /// and the line then has no `reason` key at all.
+    #[test]
+    fn a_refused_entry_keeps_its_code_and_reason_and_drops_its_message() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let entry = words(&[
+            "set-value",
+            "--mark",
+            "3",
+            "--look",
+            "look-1",
+            "--value",
+            "hunter2",
+            "--json",
+        ]);
+        for (at, message) in [
+            (1, "window_unidentified: hunter2 cannot be told. Look again"),
+            (2, "hunter2: the field's window. Look again"),
+        ] {
+            let refused = serde_json::json!({
+                "ok": false,
+                "error": {
+                    "code": "window_stale",
+                    "message": message,
+                    "delivery": "not_delivered",
+                    "retry": "safe",
+                },
+            })
+            .to_string();
+            record(
+                dir.path(),
+                at,
+                "computer",
+                &entry,
+                Err(&refused),
+                Framing::None,
+            );
+        }
+        let steps = steps_in(dir.path());
+        for step in &steps {
+            assert_eq!(step.code.as_deref(), Some("window_stale"));
+            assert_eq!(step.error.as_deref(), Some("input failed; values omitted"));
+        }
+        assert_eq!(
+            (steps[0].reason.as_deref(), steps[1].reason.as_deref()),
+            (Some("window_unidentified"), None)
+        );
+        let log = std::fs::read_to_string(dir.path().join(STEPS_FILE)).unwrap();
+        assert!(!log.contains("hunter2"), "{log}");
+        assert_eq!(log.matches("\"reason\":").count(), 1, "{log}");
     }
 
     /// A step says whether it acted, by core's own table — what a run's first

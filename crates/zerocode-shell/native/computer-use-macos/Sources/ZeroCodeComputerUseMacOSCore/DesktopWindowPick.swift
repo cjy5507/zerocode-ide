@@ -73,6 +73,26 @@ public enum DesktopWindowPick {
         }
     }
 
+    /// The same question from the other side: the number one accessibility
+    /// window has among its process's `candidates` in the window list. It is
+    /// the number the window publishes; else the only candidate at its frame;
+    /// else, where two or more stand there, the one `linked` names, if that is
+    /// one of them. Nothing else tells it, and whoever needed it refuses. Each
+    /// is asked only when the one before did not say (t-202069: two browser
+    /// windows at one frame had every entry into either refused).
+    ///
+    /// It says which window an element belongs to, and nothing about which
+    /// window takes a key or a click.
+    public static func number(
+        published: UInt32?, frame: () -> CGRect?, candidates: () -> [WindowCandidate], linked: () -> UInt32?
+    ) -> UInt32? {
+        if let published { return published }
+        guard let frame = frame() else { return nil }
+        let fitting = candidates().filter { framesMatch($0.bounds, frame) }.map(\.windowId)
+        guard fitting.count > 1 else { return fitting.first }
+        return linked().flatMap { fitting.contains($0) ? $0 : nil }
+    }
+
     /// Whether a window standing at `frame`, whose window-server number is
     /// `number` (its own, else the one the accessibility library links it
     /// to; nil when neither says), is a twin of `target` and not `target`:

@@ -98,6 +98,23 @@ pub fn refusal_code(stderr: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// The word a refusal's message begins with (`<word>: <sentence>`), when its
+/// code has a table of them ([`window_stale_reason`]) and the table holds it.
+/// The word answered is the table's own, never a piece of the message: a typed
+/// step's message can carry the value, and is written down nowhere.
+#[must_use]
+pub fn refusal_reason(stderr: &str) -> Option<&'static str> {
+    let said = answer_envelope("", stderr)?;
+    if said.pointer("/error/code")?.as_str()? != error_code::WINDOW_STALE {
+        return None;
+    }
+    let (word, _) = said.pointer("/error/message")?.as_str()?.split_once(": ")?;
+    window_stale_reason::ALL
+        .iter()
+        .copied()
+        .find(|reason| *reason == word)
+}
+
 /// The error codes a provider may answer with. A skill recovers by code, so
 /// the spelling is the contract (`skills/computer-use/SKILL.md` § Recovery).
 pub mod error_code {
@@ -275,6 +292,29 @@ pub mod unverified_reason {
         WINDOW_CHANGED,
         FOCUS_CHANGED,
         PHONE_TEXT_NOT_READ,
+    ];
+}
+
+/// Which check of a field's window refused a change: the first word of that
+/// [`error_code::WINDOW_STALE`] refusal ([`refusal_reason`]). A `window_stale`
+/// that begins with none of them came from another check. One table: the Swift
+/// helper's words are pinned against it by a source contract.
+pub mod window_stale_reason {
+    /// The field sits on a menu or another surface, which names no window.
+    pub const FIELD_ON_SURFACE: &str = "field_on_surface";
+    /// The element is not in the window its look read, or is gone from it.
+    /// A press or a look by an element's number is refused by it too.
+    pub const ELEMENT_NOT_IN_WINDOW: &str = "element_not_in_window";
+    /// Nothing tells the window from the app's others, or it is another one.
+    pub const WINDOW_UNIDENTIFIED: &str = "window_unidentified";
+    /// The window moved, was resized or is not visible.
+    pub const WINDOW_MOVED_OR_HIDDEN: &str = "window_moved_or_hidden";
+    /// Every word, in one list — the table the Swift literals are held to.
+    pub const ALL: &[&str] = &[
+        FIELD_ON_SURFACE,
+        ELEMENT_NOT_IN_WINDOW,
+        WINDOW_UNIDENTIFIED,
+        WINDOW_MOVED_OR_HIDDEN,
     ];
 }
 
@@ -1026,6 +1066,37 @@ mod tests {
                 .unwrap()
                 .get("verification")
                 .is_none()
+        );
+    }
+
+    /// A refusal's reason is a word of the table, read off a `window_stale`
+    /// refusal that begins with it. Whatever else a message holds — a typed
+    /// value among it — is no reason, and no word of it changes what the
+    /// refusal says of delivery (t-202069).
+    #[test]
+    fn a_refusals_reason_is_a_word_of_the_table_or_none() {
+        let refused = |code: &str, message: &str| json!({ "ok": false, "error": { "code": code, "message": message } });
+        let stale = error_code::WINDOW_STALE;
+        for reason in window_stale_reason::ALL {
+            let said = refused(stale, &format!("{reason}: the field's window. Look again"));
+            assert_eq!(refusal_reason(&said.to_string()), Some(*reason));
+            assert_eq!(crate::computer_use::refusal_delivery(&said), NOT_DELIVERED);
+        }
+        for (code, message) in [
+            (stale, "the target app changed while waiting. Look again"),
+            (stale, "hunter2: the field's window. Look again"),
+            (stale, "hunter2 window_unidentified: the field's window"),
+            (stale, "window_unidentified hunter2: the field's window"),
+            (stale, "window_unidentified"),
+            (error_code::ELEMENT_NOT_FOUND, "window_unidentified: gone"),
+        ] {
+            let said = refused(code, message).to_string();
+            assert_eq!(refusal_reason(&said), None, "{said}");
+        }
+        assert_eq!(
+            refusal_reason("zerocode-computer: window_unidentified: the field's window"),
+            None,
+            "a plain sentence says no code to read the word by"
         );
     }
 

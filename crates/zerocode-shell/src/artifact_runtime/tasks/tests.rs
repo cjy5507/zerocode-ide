@@ -91,6 +91,7 @@ fn step(n: usize, task: Option<&str>) -> String {
         observation,
         error: None,
         code: None,
+        reason: None,
         acts: true,
         shot: None,
         frame: None,
