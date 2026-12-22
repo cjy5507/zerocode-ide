@@ -3205,7 +3205,7 @@ pub(crate) mod tests {
 
     /// A data root whose selected Codex account is a managed one — the road on
     /// which the launch door takes the mirror's launch lease.
-    fn select_a_managed_codex_account(root: &Path) {
+    pub(crate) fn select_a_managed_codex_account(root: &Path) {
         let managed =
             crate::codex_accounts::account_home(root, "account-a").expect("managed account home");
         std::fs::create_dir_all(&managed).expect("managed home");

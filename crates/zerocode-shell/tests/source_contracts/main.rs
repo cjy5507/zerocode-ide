@@ -29096,6 +29096,10 @@ mod tests {
             "the opt-in no longer asks:\n{toggling}"
         );
         let reading = block_after(shipped_backend(), "fn antigravity_usage_report(");
+        assert!(
+            block_after(reading, "if !enabled {").contains("return UsageReport {"),
+            "the switch being off ends nothing:\n{reading}"
+        );
         let stops = reading.find("if !enabled {").expect("the switch is read");
         let runs = reading
             .find("usage_antigravity::scan(")

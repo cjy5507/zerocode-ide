@@ -51,6 +51,11 @@ fn every_accounts_card_logs_in_through_the_shared_runner_and_owns_no_loop_of_its
             );
         }
     }
+    // Claude's file waits on another child: the keychain tool's.
+    assert!(
+        !shipped("codex_accounts.rs").contains("try_wait()"),
+        "codex_accounts.rs waits on a child of its own again"
+    );
     // And the runner is where those live now — once.
     let runner = shipped("cli_login.rs");
     for owned in [

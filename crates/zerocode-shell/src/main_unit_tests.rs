@@ -33607,9 +33607,10 @@ mod dock_launched_usage_probes {
     /// A process of its own because the `PATH` under test is the process's:
     /// this test binary inherited the developer's, which has the real `claude`
     /// on it, and Rust 2024 will not let a threaded test rewrite its own.
-    /// Nothing in the stand-in reaches the network or a real login: its config
-    /// root and its `HOME` are empty directories, so both OAuth reads find no
-    /// credentials and fall through to the terminal road under test.
+    /// Nothing in the stand-in reaches the network or a real login: its `HOME`
+    /// is an empty directory and its config root holds one Codex account, made
+    /// with a key, so both OAuth reads find no token to send and fall through
+    /// to the terminal road under test.
     fn scan_in_a_dock_launched_window(
         provider: &str,
         screen: &str,
@@ -33634,15 +33635,8 @@ mod dock_launched_usage_probes {
                 screen_file.display()
             ),
         );
-        // Codex is asked only once a login is on disk; an empty one has no
-        // token for its OAuth road to send.
-        let codex_home = home.join(".codex");
-        std::fs::create_dir_all(&codex_home).expect("make the Codex home");
-        std::fs::write(
-            codex_home.join(zerocode_core::codex_account::AUTH_FILE),
-            "{}",
-        )
-        .expect("write an empty Codex login");
+        // Codex is asked only once a login is on disk.
+        crate::hooks::tests::select_a_managed_codex_account(&config);
         // The login shell the window asks for its PATH (`shell_path`): the
         // CLI's directory in front of the system's, as an installer leaves it.
         let shell = root.path().join("login-shell");

@@ -22360,6 +22360,8 @@ await test("Antigravity multi-profile list supports saving, switching, updating 
     await pageA.locator("#antigravity-account-list .account-row").nth(1).locator(".account-pick").click();
     const picked = await backend.waitForCall("A", "select_antigravity_account", switchStart);
     assertEqual(picked.args, { id: "ag-beta-2222" }, "selecting second profile sent wrong id");
+    // The bar's chip is the account its number was read for, so the pick asks again.
+    await backend.waitForCall("A", "antigravity_usage", switchStart);
     await renderSettled(pageA);
     assertEqual(
       await pageA.evaluate(() => ({
