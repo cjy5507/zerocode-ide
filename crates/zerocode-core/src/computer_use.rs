@@ -472,8 +472,8 @@ pub const FLOW_SHA256_PARAM: &str = "flowSha256";
 /// point — leaves a control that says of itself that it pays, moves money or
 /// deletes unpressed ([`WALK_HELD_PRESS_SAID`]); a goal walk's does too, for
 /// the kinds the person's settings ask about. That is a net of words: a
-/// form sent by Enter, a script the walk evaluates, and a control that says
-/// nothing of itself pass through it.
+/// form Enter sends with no button of its own, a script the walk evaluates,
+/// and a control that says nothing of itself pass through it.
 pub const WALK_UNWATCHED_FLAG: &str = "unwatched";
 /// See [`WALK_UNWATCHED_FLAG`].
 pub const WALK_UNWATCHED_PARAM: &str = "unwatched";

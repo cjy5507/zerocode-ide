@@ -4669,11 +4669,12 @@ const zcMarkName = (el) => {
   return "";
 };
 const zcMarkSelector = (el) => {
-  if (el.id) return "#" + CSS.escape(el.id);
   const parts = [];
   let node = el;
   while (node && node.nodeType === 1 && parts.length < 20) {
-    if (node.id) { parts.unshift("#" + CSS.escape(node.id)); break; }
+    // A form with a field named id answers that field for `node.id`.
+    const id = node.getAttribute("id");
+    if (id) { parts.unshift("#" + CSS.escape(id)); break; }
     let segment = zcMarkTag(node);
     const parent = node.parentNode;
     if (parent) {

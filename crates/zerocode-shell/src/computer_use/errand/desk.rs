@@ -313,7 +313,7 @@ fn unnumbered(said: &Value) -> Missed {
 
 /// Why a door left a press or an entry unsent: by the clause its sentence
 /// carries — a held control's own words ride in its sentence, so that clause is
-/// read first — or, of a desktop's that answers in JSON, by its code for a
+/// read first — or, of a desktop's that answers in JSON, only by its code for a
 /// control or a window that is not as the look saw it, where it says another
 /// try is safe.
 fn left_unsent(answer: &TeamAnswer) -> Option<&'static str> {
@@ -321,15 +321,17 @@ fn left_unsent(answer: &TeamAnswer) -> Option<&'static str> {
     if said.contains(zerocode_core::computer_use::WALK_HELD_PRESS_SAID) {
         return Some(walk_words::PRESS_HELD);
     }
-    let moved = said.contains(zerocode_core::computer_use_protocol::marks::PIN_BROKEN_SAID)
-        || answer_envelope(&answer.stdout, said).is_some_and(|said| {
+    let moved = match answer_envelope(&answer.stdout, said) {
+        None => said.contains(zerocode_core::computer_use_protocol::marks::PIN_BROKEN_SAID),
+        Some(said) => {
             let word = |at: &str| said.pointer(at).and_then(Value::as_str);
             word("/error/retry") == Some("safe")
                 && matches!(
                     word("/error/code"),
                     Some(error_code::ELEMENT_NOT_FOUND | error_code::WINDOW_STALE)
                 )
-        });
+        }
+    };
     moved.then_some(walk_words::CONTROL_MOVED)
 }
 
@@ -714,15 +716,15 @@ pub struct GoalWorld<'a, Road> {
     window_lost: bool,
     /// Why the last press or entry was left unsent ([`World::press_refusal`]).
     press_refusal: Option<&'static str>,
-    /// Whether the caller's text has been there since before the walk: it
-    /// shows nothing until a check finds it gone.
+    /// Whether the caller's text has been there since before the walk, or was
+    /// not read then: it shows nothing until a check finds it gone.
     until_stood: bool,
 }
 
 impl<'a, Road> GoalWorld<'a, Road> {
     /// What the caller's own check said before the walk's first look.
     pub fn until_stood(&mut self, before: Option<bool>) {
-        self.until_stood = before == Some(true);
+        self.until_stood = before != Some(false);
     }
 
     pub fn until_before(&self, original: Option<bool>) -> Option<bool> {
