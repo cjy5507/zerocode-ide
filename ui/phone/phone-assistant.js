@@ -1656,16 +1656,18 @@ self.phoneAssistant = function phoneAssistant(context) {
     (address.value ? goal : address).focus();
   }
 
+  // What people add most comes first and largest; nothing else moves out of
+  // the sheet for it.
   function deviceMenu() {
-    const items = device
-      ? [...numbers(), ...Object.keys(attachments).map(choice), chartChoice(), ...(appPlatform() ? [appConnectChoice()] : [])]
-      : [empty(t("assistant.appOnly"))];
-    if (device && (searchSites().length || canUseTool("web_search") || canUseTool("web_fetch"))) {
+    if (!device) return sheet(t("assistant.actions"), empty(t("assistant.appOnly")));
+    const attach = node("div", "work-attach", choice("photo"), choice("camera"));
+    const items = [attach, ...["pasteImage", "location", "today", "addEvent"].map(choice), ...numbers()];
+    if (searchSites().length || canUseTool("web_search") || canUseTool("web_fetch")) {
       const search = button("work-choice", t("web.title"), checkWeb, "search");
       search.dataset.webAction = "open";
-      items.unshift(search);
+      items.push(search);
     }
-    if (device && binding?.direct && !isPairedIde() && !activeTeam()) {
+    if (binding?.direct && !isPairedIde() && !activeTeam()) {
       const document = button("work-choice", t("web.document"), async (event) => {
         if (!event.isTrusted || !ready() || pending || waiting || asking || activeTeam()) return;
         if (photo) return say("apps.photoExists");
@@ -1680,17 +1682,17 @@ self.phoneAssistant = function phoneAssistant(context) {
         else if (!value?.text || !insertDraftText(value.text).ok) say("web.fileError");
       }, "folder");
       document.dataset.fileAction = "open";
-      items.unshift(document);
+      attach.append(document);
     }
-    if (device && binding?.direct && binding.imageStudio) {
+    if (binding?.direct && binding.imageStudio) {
       const create = button("work-choice", t("assistant.createImage"), event => {
         if (event.isTrusted) imageStudio();
       }, "assistant");
       create.dataset.createImage = "true";
       create.disabled = pending || waiting || asking;
-      items.unshift(create);
+      items.push(create);
     }
-    if (device && binding?.direct && chosen()) {
+    if (binding?.direct && chosen()) {
       const invite = button("work-choice", t("mention.invite"), () => {
         dismiss();
         if (!editor || pending || asking || waiting || !ready()) return;
@@ -1710,15 +1712,15 @@ self.phoneAssistant = function phoneAssistant(context) {
       }, "people");
       invite.disabled = pending || asking || waiting;
       invite.dataset.mentionOpen = "true";
-      items.unshift(invite);
+      items.push(invite);
     }
-    if (device && binding?.direct && binding.screenActions) {
+    if (binding?.direct && binding.screenActions) {
       const screen = button("work-choice", t("screen.task"), startScreenTask, "assistant");
       screen.dataset.screenTask = "true";
       screen.disabled = pending || waiting || asking || !!photo;
-      items.unshift(screen);
+      items.push(screen);
     }
-    sheet(t("assistant.actions"), ...items);
+    sheet(t("assistant.actions"), ...items, chartChoice(), ...(appPlatform() ? [appConnectChoice()] : []));
   }
 
   function appConnectChoice() {

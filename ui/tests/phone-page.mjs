@@ -4009,7 +4009,7 @@ export async function testPhonePage(browser, ok) {
           spoken.length === 1 && spoken[0].method === "DEVICE" && spoken[0].body.text === "시간을 알려 주세요.");
         await answer("speak",200,null);
         await page.locator(".work-private .work-editor .work-icon").first().click();
-        await page.locator(".work-sheet .work-choice").first().click();
+        await page.locator(".work-sheet").getByRole("button", { name: await said(page, "assistant.dial"), exact: true }).click();
         await page.locator(".work-sheet .work-primary").click();
         await answer("contact",200,pick);
         await page.locator(".work-sheet .work-choice").first().click();
@@ -5896,7 +5896,7 @@ export async function testPhonePage(browser, ok) {
         await talk.click();
         await page.locator(".work-sheet .work-primary").click();
         await page.locator(".work-private .work-editor .work-icon").first().click();
-        await page.locator(".work-sheet .work-choice").nth(1).click();
+        await page.locator(".work-sheet").getByRole("button", { name: await said(page, "call.type"), exact: true }).click();
         ok("choosing to type a number turns live voice off", await talk.getAttribute("aria-pressed") === "false");
         await page.locator(".work-sheet input").fill("2025550101");
         await page.locator(".work-sheet .work-primary").click();
@@ -5920,7 +5920,7 @@ export async function testPhonePage(browser, ok) {
         await page.locator(".work-sheet .work-icon").click();
         await talk.click();
         await page.locator(".work-private .work-editor .work-icon").first().click();
-        await page.locator(".work-sheet .work-choice").nth(2).click();
+        await page.locator(".work-sheet").getByRole("button", { name: await said(page, "assistant.today"), exact: true }).click();
         await letGo("listen");
         await answer("today", 200, []);
         const paths = await devices();
@@ -5946,7 +5946,7 @@ export async function testPhonePage(browser, ok) {
         await answer("/api/assistant", 200, { ...oneVoice, key: "b2" });
         await answer("/api/assistant", 200, { ...oneVoice, key: "b2", page: reply });
         await page.locator(".work-private .work-editor .work-icon").first().click();
-        await page.locator(".work-sheet .work-choice").nth(6).click();
+        await page.locator(".work-sheet").getByRole("button", { name: await said(page, "assistant.location"), exact: true }).click();
         await letGo("speak");
         await answer("location", 200, "0.000, 0.000");
         const paths = await devices();
@@ -5986,7 +5986,7 @@ export async function testPhonePage(browser, ok) {
       const talk = page.locator(".work-live-voice");
       try {
         await editor.locator(".work-icon").first().click();
-        await page.locator(".work-sheet .work-choice").nth(4).click();
+        await page.locator(".work-sheet").getByRole("button", { name: await said(page, "assistant.photo"), exact: true }).click();
         await page.locator(".work-sheet .work-primary").click();
         await answer("photo", 200, "/9j/AAAA");
         const attached = await talk.isHidden() && await editor.locator(".work-send").isVisible();
@@ -9114,6 +9114,11 @@ export async function testPhonePage(browser, ok) {
           plusLabels.some((label) => label.includes(locationWord));
         ok("installed DIRECT iOS assistant + menu shows visible '앱 연결' entry and keeps manual photo/calendar/location actions",
           hasConnectInPlus && keepsManual && (await appReqs()).length === 0, JSON.stringify(plusLabels));
+        const first = [photoWord, await said(page, "assistant.camera"), await said(page, "web.document")];
+        const tops = await sheet.locator(".work-attach .work-choice").evaluateAll((all) => all.map((one) => one.getBoundingClientRect().top));
+        ok("photo, camera and document come first in the + sheet, side by side",
+          first.every((word, index) => plusLabels[index].trim() === word) && tops.length === 3 && new Set(tops).size === 1,
+          JSON.stringify({ plusLabels, tops }));
 
         // 2. Open App Connect while access is OFF: honest wording, no actions, one tap to switch, and Gmail unlink still allowed.
         await sheet.locator('[data-app-action="open"]').click();

@@ -1119,6 +1119,16 @@ body.work-mode:is([data-view="assistant"], [data-view="settings"]) #phone-list-e
   padding: var(--space-3);
   margin-top: var(--space-2);
 }
+.work-attach { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: var(--space-2); }
+.work-attach .work-choice {
+  flex-direction: column;
+  justify-content: center;
+  text-align: center;
+  margin-top: 0;
+  padding: var(--space-3) var(--space-1);
+  background: var(--work-track);
+  font: var(--type-heading-14);
+}
 .work-permission { justify-content: space-between; }
 .work-info { font: var(--type-copy-13); color: var(--ink-mist); }
 .work-back, .work-link { font: var(--type-heading-14); }
