@@ -2,21 +2,19 @@
 //!
 //! Three rules meet the operating system here:
 //!
-//! 1. **The session outlives the window.** `zo serve` owns the session pool, so
-//!    the IDE starts it *detached* — never as a child of our pty, never in our
-//!    process group. Closing the IDE must detach a lane, not kill the work.
+//! 1. **A pane's `zo` is its own process.** It owns its session and ends with
+//!    its pane.
 //! 2. **`zo` is optional.** The application discovers the binary before it
 //!    constructs a supervisor; without `zo`, lane surfaces fold away while the
 //!    editor, file tree, diff and terminal keep working.
-//! 3. **Loopback and a shared secret, always.** A session server can run any
-//!    command in the user's project. Before this crate hands anything —
-//!    including the token — to a listening port, it checks the unauthenticated
-//!    session response shape, then verifies that the listener accepts our
-//!    secret. The product assumes a single-user workstation where every local
-//!    loopback listener is trusted.
+//! 3. **Loopback and a shared secret, always.** A pane's events channel can run
+//!    commands in the user's project, so it is on loopback and asks for the
+//!    secret. Before the probe hands the secret to a listening port, it checks
+//!    the unauthenticated session response shape, and only then whether the
+//!    listener accepts it. The product assumes a single-user workstation where
+//!    every local loopback listener is trusted.
 //!
-//! A lane itself is `zo attach <session>` hosted in a pty, so the user sees the
-//! real `zo` TUI rather than a reimplementation of it.
+//! A pane hosts the real `zo` TUI in a pty rather than a reimplementation of it.
 
 pub mod addr;
 pub mod app_paths;
@@ -31,10 +29,9 @@ use std::hash::{BuildHasher, Hasher};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use zerocode_core::host::{PtyCwd, PtySpec};
+use zerocode_core::host::PtySpec;
 use zerocode_pty::{ZO_EVENTS_ADDR_FILE_ENV, ZoBinary};
 
 pub use addr::{default_bind_for, project_port, project_root};
@@ -52,15 +49,12 @@ pub use host_pty::{LocalPty, PtySpawner};
 pub use pty_transport::{PtyHandle, PtyTransport, PtyTransportError};
 pub use registry::{LaneEvent, LaneRegistry, QUIET_PUMPS_BEFORE_IDLE, RegistryError, Removed};
 pub use token::{
-    PlatformTokenError, SERVE_TOKEN_PREFIX, is_canonical_serve_token_name,
-    is_owned_staged_serve_token_name, project_token, project_token_for_platform,
+    SERVE_TOKEN_PREFIX, is_canonical_serve_token_name, is_owned_staged_serve_token_name,
+    project_token,
 };
 
 /// Environment variable the server and its clients use for the shared secret.
 pub const TOKEN_ENV: &str = "ZO_SERVE_TOKEN";
-
-/// How long to wait for a just-started server to answer the protocol.
-pub const DEFAULT_SERVE_READY_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// What an IDE pane asks for: loopback, with the port chosen atomically by the
 /// kernel and reported through [`ZO_EVENTS_ADDR_FILE_ENV`].
@@ -102,20 +96,6 @@ pub enum LaneError {
          commands in your project"
     )]
     NotLoopback { addr: String },
-    #[error("could not start `zo serve`: {0}")]
-    StartServe(#[source] io::Error),
-    #[error("`zo serve` did not answer the session protocol on {addr} within {waited:?}")]
-    ServeNotReady { addr: String, waited: Duration },
-    #[error(
-        "something is listening on {addr} but it is not a session server — refusing to hand it \
-         the token or attach to it"
-    )]
-    PortOccupied { addr: String },
-    #[error(
-        "a session server is running on {addr} but rejected our token; start ZeroCode with the \
-         same {TOKEN_ENV} or stop that server"
-    )]
-    TokenMismatch { addr: String },
     #[error("the zo path is not valid UTF-8: {0}")]
     NonUtf8Path(PathBuf),
     #[error("the pane did not publish its events channel in {file} within {waited:?}")]
@@ -129,8 +109,6 @@ pub enum LaneError {
     PaneExited { code: u32, said: String },
     #[error(transparent)]
     Pty(#[from] PtyTransportError),
-    #[error(transparent)]
-    TokenStorage(#[from] PlatformTokenError),
 }
 
 /// What is on the other end of the bind address.
@@ -146,17 +124,6 @@ pub enum ServeProbe {
     Unauthorized,
     /// A session server that accepts our token.
     Ready,
-}
-
-/// What [`LaneSupervisor::ensure_serve`] had to do.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ServeState {
-    /// A server was already listening and accepted our token — possibly one the
-    /// user started in their own terminal. Sharing it is the point: both sides
-    /// then see the same sessions.
-    AlreadyRunning,
-    /// We started one and it answered the protocol.
-    Started,
 }
 
 /// Runs `zo` for the IDE.
@@ -213,7 +180,7 @@ impl LaneSupervisor {
     ///
     /// A bare TCP connect is not enough: any process can hold a loopback port,
     /// and treating "something answered" as "the session server is up" would
-    /// point a `zo attach` at whatever squatted there.
+    /// hand the secret to whatever squatted there.
     ///
     /// The order matters as much as the check. The **first** exchange carries no
     /// token, so an unknown listener learns nothing but a method name; a real
@@ -227,162 +194,11 @@ impl LaneSupervisor {
         probe_session_server_with_token(addr, self.token.as_deref())
     }
 
-    /// True only when a session server that accepts our token is listening.
-    #[must_use]
-    pub fn serve_is_up(&self) -> bool {
-        self.probe() == ServeProbe::Ready
-    }
-
-    /// Make sure a usable session server is running, starting one if not.
-    ///
-    /// The started process is **detached**: its own process group (and session
-    /// on unix), stdio to null, with the shared secret passed explicitly rather
-    /// than inherited by luck. If the server were our child it would die with
-    /// the IDE and take every lane with it.
-    ///
-    /// Readiness is confirmed by speaking the protocol, not by assuming the
-    /// spawn worked, and an occupied-but-foreign port is an error rather than a
-    /// silent attach attempt.
-    pub fn ensure_serve(&self, ready_timeout: Duration) -> Result<ServeState, LaneError> {
-        match self.probe() {
-            ServeProbe::Ready => return Ok(ServeState::AlreadyRunning),
-            ServeProbe::Unauthorized => {
-                return Err(LaneError::TokenMismatch {
-                    addr: self.bind_addr.clone(),
-                });
-            }
-            ServeProbe::NotSessionServer => {
-                return Err(LaneError::PortOccupied {
-                    addr: self.bind_addr.clone(),
-                });
-            }
-            ServeProbe::NotListening => {}
-        }
-
-        let mut command = Command::new(&self.zo.path);
-        command
-            .args(ZoBinary::serve_args(&self.bind_addr))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        self.apply_token(&mut command);
-        detach(&mut command);
-        // The reaping door rather than a bare spawn: the server is DETACHED —
-        // its own process group — but it is still this process's child, and a
-        // child nobody waits for stands in the process table as a zombie the
-        // day it exits or crashes (zerocode_core::reap).
-        zerocode_core::reap::spawn_forgotten(command).map_err(LaneError::StartServe)?;
-
-        let deadline = Instant::now() + ready_timeout;
-        while Instant::now() < deadline {
-            match self.probe() {
-                ServeProbe::Ready => return Ok(ServeState::Started),
-                ServeProbe::Unauthorized => {
-                    return Err(LaneError::TokenMismatch {
-                        addr: self.bind_addr.clone(),
-                    });
-                }
-                // Still booting: the port may be unbound or half-open.
-                ServeProbe::NotListening | ServeProbe::NotSessionServer => {}
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        Err(LaneError::ServeNotReady {
-            addr: self.bind_addr.clone(),
-            waited: ready_timeout,
-        })
-    }
-
-    /// Open a lane: `zo attach [session]` hosted in a pty.
-    ///
-    /// `session_id` is `None` to start a **new** session. The id is then
-    /// omitted, because that is the only thing that makes the server create
-    /// one; naming a session that does not exist yields a lane that renders
-    /// fine and is owned by nothing.
-    ///
-    /// Closing the returned lane kills only this client. The session stays on
-    /// the server, so calling this again with the same id reattaches to the work
-    /// in progress — and so does a human typing `zo attach <id>` in their own
-    /// terminal.
-    ///
-    /// Refuses to run when the address is not a session server that accepts our
-    /// token: `zo attach` would send the secret as its first request, so a port
-    /// squatter must never get that far.
-    pub fn open_lane(
-        &self,
-        pty: Box<dyn PtySpawner>,
-        session_id: Option<&str>,
-        cwd: Option<PtyCwd>,
-        env: &[(String, String)],
-        rows: u16,
-        cols: u16,
-    ) -> Result<PtyHandle, LaneError> {
-        match self.probe() {
-            ServeProbe::Ready => {}
-            ServeProbe::Unauthorized => {
-                return Err(LaneError::TokenMismatch {
-                    addr: self.bind_addr.clone(),
-                });
-            }
-            ServeProbe::NotSessionServer => {
-                return Err(LaneError::PortOccupied {
-                    addr: self.bind_addr.clone(),
-                });
-            }
-            ServeProbe::NotListening => {
-                return Err(LaneError::ServeNotReady {
-                    addr: self.bind_addr.clone(),
-                    waited: Duration::ZERO,
-                });
-            }
-        }
-        self.spawn_attach(pty, session_id, cwd, env, rows, cols)
-    }
-
-    /// The pty spawn on its own, without the readiness gate. Exposed for the
-    /// caller that has already probed (the app boots by probing once, then
-    /// opening several lanes) — and used by [`Self::open_lane`].
-    pub fn spawn_attach(
-        &self,
-        pty: Box<dyn PtySpawner>,
-        session_id: Option<&str>,
-        cwd: Option<PtyCwd>,
-        env: &[(String, String)],
-        rows: u16,
-        cols: u16,
-    ) -> Result<PtyHandle, LaneError> {
-        let program = self
-            .zo
-            .path
-            .to_str()
-            .ok_or_else(|| LaneError::NonUtf8Path(self.zo.path.clone()))?;
-        let args = ZoBinary::attach_args(session_id, &self.bind_addr);
-
-        // The token travels explicitly, not by ambient inheritance: the lane
-        // must reach the server we vouched for even when ZeroCode itself was
-        // started without one in its environment.
-        let mut env = env.to_vec();
-        if let Some(token) = &self.token {
-            env.retain(|(key, _)| key != TOKEN_ENV);
-            env.push((TOKEN_ENV.to_string(), token.clone()));
-        }
-        let spec = match cwd {
-            None => PtySpec::new(program, &args, None, &env, rows, cols),
-            Some(PtyCwd::Local(path)) => {
-                PtySpec::new(program, &args, Some(&path), &env, rows, cols)
-            }
-            Some(PtyCwd::Remote(path)) => PtySpec::remote(program, &args, path, &env, rows, cols),
-        };
-        Ok(pty.spawn(&spec)?)
-    }
-
     /// Spawn one pane-owned `zo` and wait for its events channel address.
     ///
-    /// This is intentionally separate from [`Self::open_lane`], which remains
-    /// the legacy/shared-server road used by remote lanes. A local IDE pane
-    /// starts no `zo serve` and sends no `session.create`; its own process owns
-    /// the session, and the shell reads that id with `session.info` after this
-    /// function returns its private channel address.
+    /// A pane starts no server and sends no `session.create`; its own process
+    /// owns the session, and the shell reads that id with `session.info` after
+    /// this function returns its private channel address.
     #[allow(clippy::too_many_arguments)]
     pub fn open_pane(
         &self,
@@ -423,12 +239,6 @@ impl LaneSupervisor {
         let addr = waited?;
         validate_loopback_bind(&addr)?;
         Ok(PaneProcess { pty, addr })
-    }
-
-    fn apply_token(&self, command: &mut Command) {
-        if let Some(token) = &self.token {
-            command.env(TOKEN_ENV, token);
-        }
     }
 }
 
@@ -673,8 +483,7 @@ fn handshake(stream: TcpStream, token: Option<&str>) -> io::Result<Reply> {
 }
 
 /// Refuse any bind that could disclose the app-managed bearer to a remote
-/// listener. Headless consumers such as `watch` use this gate without needing
-/// to construct a supervisor or discover a `zo` binary.
+/// listener.
 pub fn validate_loopback_bind(bind: &str) -> Result<SocketAddr, LaneError> {
     let resolved = resolve(bind)?;
     if resolved.ip().is_loopback() {
@@ -695,7 +504,7 @@ fn resolve(bind_addr: &str) -> Result<SocketAddr, LaneError> {
         })
 }
 
-/// Mint a shared secret for a server we are about to start.
+/// Mint a shared secret.
 ///
 /// `RandomState` is seeded by the OS, so two of its hashers give 128 bits
 /// without pulling in a random-number dependency for a loopback secret.
@@ -705,28 +514,6 @@ pub fn generate_token() -> String {
     let low = RandomState::new().build_hasher().finish();
     format!("{high:016x}{low:016x}")
 }
-
-/// Put the child in its own process group so it survives the IDE.
-///
-/// Without this the server shares our group, and a terminal-delivered signal or
-/// the hangup when the IDE's own terminal closes takes it down with us — which
-/// silently converts "detach" into "lose the session".
-#[cfg(unix)]
-fn detach(command: &mut Command) {
-    use std::os::unix::process::CommandExt;
-    command.process_group(0);
-}
-
-#[cfg(windows)]
-fn detach(command: &mut Command) {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
-    command.creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS);
-}
-
-#[cfg(not(any(unix, windows)))]
-fn detach(_command: &mut Command) {}
 
 #[cfg(test)]
 mod tests {

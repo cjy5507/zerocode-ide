@@ -7,9 +7,8 @@ use std::time::Duration;
 use russh::server;
 use russh::{Channel, ChannelId, Pty, Sig};
 use tokio::time::{sleep, timeout};
-use zerocode_core::{HostError, PtyCwd, PtySpec, RemotePath};
-use zerocode_lane::{LaneSupervisor, PtyHandle, PtySpawner, PtyTransport, PtyTransportError};
-use zerocode_pty::ZoBinary;
+use zerocode_core::{HostError, PtySpec, RemotePath};
+use zerocode_lane::{PtyHandle, PtySpawner, PtyTransport, PtyTransportError, TOKEN_ENV};
 use zerocode_ssh::{
     PTY_OUTPUT_BYTE_BUDGET, SshConnection, SshConnector, SshPassword, SshPtySpawner,
 };
@@ -478,34 +477,25 @@ async fn dropping_a_transport_releases_a_worker_blocked_on_output_budget() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn one_shot_spawner_composes_with_the_lane_supervisor_inside_tokio() {
+async fn one_shot_spawner_sends_the_token_as_environment_and_never_in_the_command() {
     const SERVE_TOKEN: &str = "fixture-serve-token-not-for-exec";
 
     let (fixture, observed) = fixture(false).await;
     let connection = connect(&fixture).await;
-    let supervisor = LaneSupervisor::new(
-        ZoBinary {
-            path: "/opt/zo".into(),
-        },
-        "127.0.0.1:43127",
-        Some(SERVE_TOKEN.to_owned()),
-    )
-    .expect("fixture lane supervisor");
-    let mut pty = supervisor
-        .spawn_attach(
-            Box::new(SshPtySpawner::new(
-                connection,
-                tokio::runtime::Handle::current(),
-            )),
-            Some("fixture-session"),
-            Some(PtyCwd::Remote(
-                RemotePath::parse("/srv/work dir").expect("valid remote path"),
-            )),
-            &[],
-            12,
-            40,
-        )
-        .expect("spawn SSH lane through supervisor");
+    let spec = PtySpec::remote(
+        "/opt/zo",
+        &["--resume".to_owned(), "fixture-session".to_owned()],
+        RemotePath::parse("/srv/work dir").expect("valid remote path"),
+        &[(TOKEN_ENV.to_owned(), SERVE_TOKEN.to_owned())],
+        12,
+        40,
+    );
+    let mut pty = Box::new(SshPtySpawner::new(
+        connection,
+        tokio::runtime::Handle::current(),
+    ))
+    .spawn(&spec)
+    .expect("spawn SSH pane inside Tokio");
 
     pty.write_input(b"finish\n").expect("queue remote input");
     pump_until_ended(&mut pty).await;
@@ -528,7 +518,7 @@ async fn one_shot_spawner_composes_with_the_lane_supervisor_inside_tokio() {
         !command
             .windows(SERVE_TOKEN.len())
             .any(|window| window == SERVE_TOKEN.as_bytes()),
-        "the lane token entered SSH exec bytes"
+        "the token entered SSH exec bytes"
     );
 }
 

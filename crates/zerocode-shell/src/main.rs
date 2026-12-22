@@ -1064,8 +1064,7 @@ struct ShellRuntime {
     /// Each pane-owned Zo session's private events channel: its address and the
     /// bearer that channel was opened with.
     ///
-    /// Unlike the retained `zo serve` supervisor used by remote lanes, a local
-    /// IDE pane opens one socket per process. Permission replies, status reads,
+    /// A pane opens one socket per process. Permission replies, status reads,
     /// and subscriptions must all return to that exact address, with that
     /// channel's own bearer — the window's token opens only the zo it started.
     channels: Arc<Mutex<HashMap<String, ZoChannel>>>,

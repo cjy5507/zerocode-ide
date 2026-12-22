@@ -25521,7 +25521,7 @@ mod tests {
         assert!(
             terminal.contains("pub trait PtySpawner: Send {")
                 && terminal.contains("fn spawn(self: Box<Self>, spec: &PtySpec)")
-                && block_after(lane, "    pub fn spawn_attach(").contains("pty.spawn(&spec)"),
+                && block_after(lane, "    pub fn open_pane(").contains("pty.spawn(&spec)"),
             "the lane stopped consuming its selected terminal factory"
         );
 

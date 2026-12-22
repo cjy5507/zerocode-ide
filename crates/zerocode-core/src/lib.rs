@@ -144,7 +144,6 @@ pub mod second_brain_relate;
 pub mod second_brain_related;
 pub mod second_brain_search;
 pub mod secret_prompt;
-pub mod session;
 pub mod settings_file_lock;
 pub mod shell_history;
 pub mod shell_rule;
@@ -247,7 +246,6 @@ pub use provider_session::{
 pub use repo_mark::{REPO_MARK_PALETTE, normalize_repo_mark};
 pub use repo_trust::{TrustStanding, content_hash, standing, trust_content};
 pub use review::DiffNote;
-pub use session::SessionLabel;
 pub use task::{DISPLAY_NAME_MAX_CHARS, TASK_TITLE_MAX_CHARS, WorktreeTask};
 // 스마트 입력의 판정기. `NameSeed`/`WorkItem`은 이 크레이트에 흔한 낱말이 아니라
 // 그대로 올라오고, 종류 열거형만 모듈 이름과 함께 불린다.

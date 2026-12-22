@@ -3716,13 +3716,11 @@ pub(super) const TERM_SEARCH_MAX: usize = 2_000;
 
 /// Build the supervisor the window will run lanes with.
 ///
-/// Token order: the environment when the user exported one (so the window
-/// joins the server their terminals already share), else the project's
-/// **persisted** token. Persistence is what makes closing and reopening the
-/// window land on the same server — the serve outlives us by design, and it
-/// only ever accepts the secret it was started with. If persistence fails the
-/// lane feature stays unavailable while the editor and settings remain usable;
-/// silently minting a replacement would make the detached server reject us.
+/// Token order: the environment when the user exported one, else the project's
+/// **persisted** token, so every window of one project presents the same
+/// secret. If persistence fails the lane feature stays unavailable while the
+/// editor and settings remain usable, rather than running on a secret minted
+/// for this run alone.
 pub(super) fn discover_supervisor(
     root: &std::path::Path,
     state_dir: &Path,

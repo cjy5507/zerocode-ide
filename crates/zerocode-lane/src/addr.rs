@@ -14,11 +14,11 @@ use std::path::{Path, PathBuf};
 /// start at all. Neither is a usable answer for someone with two repositories
 /// open.
 ///
-/// The port is a stable function of the project root, so reattaching finds the
-/// same server tomorrow, and running from a subdirectory finds it too. It sits
-/// in the dynamic range IANA reserves for exactly this. A collision with
-/// unrelated software is still possible and still safe: the probe reports a
-/// foreign listener and refuses rather than attaching.
+/// The port is a stable function of the project root, so tomorrow's run looks
+/// at the same one, and running from a subdirectory does too. It sits in the
+/// dynamic range IANA reserves for exactly this. A collision with unrelated
+/// software is still possible and still safe: the probe reports a foreign
+/// listener and never hands it the token.
 #[must_use]
 pub fn default_bind_for(root: &Path) -> String {
     format!("127.0.0.1:{}", project_port(root))
