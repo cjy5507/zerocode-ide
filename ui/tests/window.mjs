@@ -29081,11 +29081,11 @@ const accountList = await page.evaluate(async () => {
     // read on its own and the count below still counts only them.
     system: all[0],
     rows: all.slice(1),
-    expectSystem: t("settings.accounts.systemDefault", "시스템 기본값"),
+    expectSystem: t("settings.accounts.ownLogin", "이 기계의 로그인"),
     count: document.getElementById("account-count").textContent,
     note: document.getElementById("account-note").textContent,
     expectHint: t("settings.accounts.hint", "고른 계정의 자격 증명으로 claude가 실행됩니다."),
-    expectOut: t("settings.accounts.signedOut", "자격 증명이 없습니다 — 지우고 다시 추가하세요"),
+    expectOut: t("settings.accounts.signedOut", "로그인이 없습니다 — 다시 로그인하세요"),
     expectExpired: t("settings.accounts.expired", "로그인이 만료되었습니다 — 다시 로그인하세요"),
   };
 });
@@ -29236,7 +29236,7 @@ const accountAdd = await page.evaluate(async () => {
   await refreshAccounts(accountProvider("claude"));
   seen.noClaude = { off: add.disabled, note: document.getElementById("account-note").textContent };
   seen.expectNoClaude = t(
-    "settings.accounts.noClaude", "claude를 PATH에서 찾지 못해 계정을 추가할 수 없습니다");
+    "settings.accounts.noProgram", "{{program}}를 PATH에서 찾지 못해 계정을 추가할 수 없습니다", { program: "claude" });
   // An empty list on a machine that CAN add says the login already in use keeps
   // working — an empty section otherwise reads as broken.
   window.__ACCOUNTS__ = { accounts: [], can_add: true };
@@ -29244,7 +29244,7 @@ const accountAdd = await page.evaluate(async () => {
   seen.empty = { off: add.disabled, note: document.getElementById("account-note").textContent };
   seen.expectEmpty = t(
     "settings.accounts.none",
-    "추가된 계정이 없습니다. 지금까지 쓰던 로그인이 그대로 쓰입니다.");
+    "추가된 계정이 없습니다. 이 기계의 로그인이 그대로 쓰입니다.");
   // A login in flight: the button says so, and a second click starts nothing.
   window.__ADD_CALLS__ = 0;
   let release = null;
@@ -32364,7 +32364,7 @@ const codexAccounts = await page.evaluate(async () => {
     expectHint: t("settings.codexAccounts.hint", "고른 계정의 CODEX_HOME으로 codex가 실행됩니다."),
     // The machine's own login leads the list, is named, and cannot be removed
     // — it is not ours to delete.
-    systemFirst: rows[0]?.who === t("settings.codexAccounts.system", "이 기계의 로그인"),
+    systemFirst: rows[0]?.who === t("settings.accounts.ownLogin", "이 기계의 로그인"),
     systemNamed: document.querySelector("#codex-account-list .agent-row-cmd")?.textContent,
     systemUndroppable: rows[0]?.canDrop === false,
     keyRowNamed: rows[3]?.who,

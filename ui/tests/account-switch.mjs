@@ -809,7 +809,7 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
       tomorrow: t("settings.accounts.endsInADay", "로그인이 하루 뒤 만료됩니다 — 다시 로그인하면 연장됩니다"),
       today: t("settings.accounts.endsWithinADay", "로그인이 하루 안에 만료됩니다 — 다시 로그인하세요"),
       expired: t("settings.accounts.expired", "로그인이 만료되었습니다 — 다시 로그인하세요"),
-      signedOut: t("settings.accounts.signedOut", "자격 증명이 없습니다 — 지우고 다시 추가하세요"),
+      signedOut: t("settings.accounts.signedOut", "로그인이 없습니다 — 다시 로그인하세요"),
     };
     const saved = locale;
     setLocale("en", { refresh: false, persist: false });
@@ -994,7 +994,7 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
     const row = document.querySelector(`#codex-account-list [data-settings-row="${id}"]`);
     return {
       alarm: row.classList.contains("is-alarmed") && Boolean(row.querySelector(".account-alarm")),
-      expired: row.querySelector(".agent-row-cmd").textContent === t("settings.codexAccounts.expired", "로그인이 만료되었습니다 — 다시 로그인하세요"),
+      expired: row.querySelector(".agent-row-cmd").textContent === t("settings.accounts.expired", "로그인이 만료되었습니다 — 다시 로그인하세요"),
       hidden: document.getElementById("codex-switch-note").hidden,
     };
   }, id);

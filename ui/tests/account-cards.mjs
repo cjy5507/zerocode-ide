@@ -128,6 +128,38 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
     JSON.stringify(late),
   );
 
+  // ---- one fact, one sentence, in five languages ---------------------------
+  const sentences = await onEach(async (one) => {
+    const { login, open, rows } = window.__CARD__;
+    const note = () => document.getElementById(`${one.card}-note`).textContent;
+    const spoken = locale;
+    const said = {};
+    window.__ANSWER__[one.verify] = () => [["out", null], ["dead", false]];
+    for (const code of ["ko", "en", "ja", "zh", "es"]) {
+      await setLocale(code, { persist: false });
+      window[one.held] = { accounts: [login("out", { signed_in: false }), login("dead")], active: "dead", can_add: true };
+      await open();
+      const [own, out, dead] = rows(one);
+      window[one.held] = { accounts: [], can_add: true };
+      await open();
+      const none = note();
+      window[one.held] = { accounts: [], can_add: false };
+      await open();
+      said[code] = { own: own.name, out: out.says, dead: dead.says, none, noProgram: note().replace(one.id, "…") };
+    }
+    delete window.__ANSWER__[one.verify];
+    await setLocale(spoken, { persist: false });
+    return said;
+  });
+  ok(
+    "the cards call the machine's own login, a missing login, an ended one, an empty list and a missing program by the same sentence in all five languages, and a missing login is answered by the button on its row",
+    every(sentences, (said) => same(said, sentences.claude) &&
+      Object.values(said).every((words) => Object.values(words).every(Boolean))) &&
+      new Set(Object.values(sentences.claude).map((words) => words.out)).size === 5 &&
+      sentences.claude.ko.out.includes("다시 로그인") && !sentences.claude.ko.out.includes("지우"),
+    JSON.stringify(sentences),
+  );
+
   // ---- a sign-in that ended gives its buttons back --------------------------
   // 「다시 로그인」 holds its own button and 「계정 추가」 while the browser is out. However it ended, both are the
   // person's again: a row that keeps its node keeps a lock nobody takes off.

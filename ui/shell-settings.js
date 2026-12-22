@@ -5736,10 +5736,10 @@ function paintAccountAdd() {
  * button, or what happens with nothing selected. */
 function accountNote(rows) {
   if (!claudeAccounts.report.can_add) {
-    return t("settings.accounts.noClaude", "claude를 PATH에서 찾지 못해 계정을 추가할 수 없습니다");
+    return t("settings.accounts.noProgram", "{{program}}를 PATH에서 찾지 못해 계정을 추가할 수 없습니다", { program: "claude" });
   }
   if (rows.length === 0) {
-    return t("settings.accounts.none", "추가된 계정이 없습니다. 지금까지 쓰던 로그인이 그대로 쓰입니다.");
+    return t("settings.accounts.none", "추가된 계정이 없습니다. 이 기계의 로그인이 그대로 쓰입니다.");
   }
   return t("settings.accounts.hint", "고른 계정의 자격 증명으로 새 claude가 실행됩니다 — 즉시 적용됩니다. 이미 떠 있는 판은 제 로그인으로 계속하고, 한도에 닿은 판만 같은 대화로 새 계정에서 이어집니다.");
 }
@@ -5765,7 +5765,7 @@ function systemDefaultRow() {
     // backend resolves it through `active_account` before answering — so the
     // absence of one IS this row, and no search through the rows is needed.
     chosen: !claudeAccounts.report.active,
-    name: t("settings.accounts.systemDefault", "시스템 기본값"),
+    name: t("settings.accounts.ownLogin", "이 기계의 로그인"),
     under: t(
       "settings.accounts.systemDefaultUnder",
       "이 기기의 Claude 로그인을 그대로 씁니다 — 이 창은 건드리지 않습니다",
@@ -6075,7 +6075,7 @@ function accountUnder(row) {
     });
   }
   if (!row.signed_in) {
-    return t("settings.accounts.signedOut", "자격 증명이 없습니다 — 지우고 다시 추가하세요");
+    return t("settings.accounts.signedOut", "로그인이 없습니다 — 다시 로그인하세요");
   }
   // A directory that can still name somebody whose TOKEN has died: the CLI
   // prints the cached identity in its banner and `Please run /login` in the
@@ -6962,17 +6962,17 @@ function paintCodexAccountAdd() {
   writeDisabled(codexAdd, codexAccounts.adding || !codexAccounts.report.can_add);
   say(codexAdd, () =>
     codexAccounts.adding
-      ? t("settings.codexAccounts.adding", "브라우저에서 로그인 중…")
-      : t("settings.codexAccounts.add", "계정 추가"),
+      ? t("settings.accounts.adding", "브라우저에서 로그인 중…")
+      : t("settings.accounts.add", "계정 추가"),
   );
 }
 
 function codexAccountNote(rows) {
   if (!codexAccounts.report.can_add) {
-    return t("settings.codexAccounts.noCodex", "codex를 PATH에서 찾지 못해 계정을 추가할 수 없습니다");
+    return t("settings.accounts.noProgram", "{{program}}를 PATH에서 찾지 못해 계정을 추가할 수 없습니다", { program: "codex" });
   }
   if (rows.length === 0) {
-    return t("settings.codexAccounts.none", "추가된 계정이 없습니다. 이 기계의 로그인이 그대로 쓰입니다.");
+    return t("settings.accounts.none", "추가된 계정이 없습니다. 이 기계의 로그인이 그대로 쓰입니다.");
   }
   return t("settings.codexAccounts.hint", "고른 계정의 CODEX_HOME으로 codex가 실행됩니다 — 새로 여는 터미널부터. 이미 열린 창은 그대로입니다.");
 }
@@ -6983,7 +6983,7 @@ function codexSystemRow() {
   const signedOut = codexSystemSignedOut();
   return ownLoginRow({
     chosen: !codexAccounts.report.active,
-    name: t("settings.codexAccounts.system", "이 기계의 로그인"),
+    name: t("settings.accounts.ownLogin", "이 기계의 로그인"),
     under: codexSystemUnder(),
     alarmed: signedOut,
     pick: () => pickCodexAccount(null),
@@ -7159,9 +7159,9 @@ function codexAccountRow(row) {
   // 살아 있다. 가운데가 이 조각이 낸 것이다 — 죽은 토큰이 워크스페이스 라벨을
   // 달고 정상 행으로 앉아 있었다.
   under.textContent = !row.signed_in
-    ? t("settings.codexAccounts.signedOut", "로그인이 없습니다 — 지우고 다시 추가하세요")
+    ? t("settings.accounts.signedOut", "로그인이 없습니다 — 다시 로그인하세요")
     : accountExpired(accountProvider("codex"), row)
-      ? t("settings.codexAccounts.expired", "로그인이 만료되었습니다 — 다시 로그인하세요")
+      ? t("settings.accounts.expired", "로그인이 만료되었습니다 — 다시 로그인하세요")
       : (row.workspace_label ?? "");
   const alarm = paintAccountAlarm(line, accountAlarmed(accountProvider("codex"), row));
   if (alarm) top.appendChild(alarm);
