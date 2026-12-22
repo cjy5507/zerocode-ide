@@ -37528,6 +37528,59 @@ mod exit_capture {
         assert_eq!(before.len(), 3);
     }
 
+    /// A pane keeps the record of its agent after the agent quit, and an
+    /// editor run there reads ESC CR as the end of its insert mode: only an
+    /// agent in front of its pane, and measured to read it, gets a new line.
+    #[test]
+    fn shift_enter_is_a_new_line_only_while_the_agent_itself_is_in_front() {
+        let registry = TerminalRegistry::default();
+        let names = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        let front = |term: TermId, child: Option<bool>, programs: Vec<String>| {
+            registry.insert(
+                term,
+                PtyHandle::new(Front(
+                    Terminal::new(4, 20),
+                    child,
+                    programs,
+                    GroupPrograms::Whole(Vec::new()),
+                    true,
+                )),
+            );
+        };
+        front(3, Some(false), names(&["vim"]));
+        front(4, Some(true), Vec::new());
+        front(8, Some(false), names(&["2.1.232", "versions", "claude"]));
+        front(11, Some(false), Vec::new());
+        front(12, Some(false), Vec::new());
+        let listens = |term: TermId, shell_pane: bool, agent: Option<&str>| {
+            crate::cmd::terminal::composer_listens(&registry, shell_pane, term, agent)
+        };
+        assert_eq!(
+            [
+                (3, true, Some("claude")),
+                (4, true, Some("claude")),
+                (8, true, Some("claude")),
+                (11, true, Some("claude")),
+                (8, true, None),
+            ]
+            .map(|(term, shell_pane, agent)| listens(term, shell_pane, agent)),
+            [false, false, true, false, false],
+            "vim, the shell and a front that names nothing keep their Enter; claude in \
+             front takes the new line; a pane with none recorded does not"
+        );
+        for (agent, reads) in [
+            ("zo", true),
+            ("claude", true),
+            ("codex", true),
+            ("opencode", true),
+            ("grok", true),
+            ("aider", false),
+            ("a-cli-nobody-measured", false),
+        ] {
+            assert_eq!(listens(12, false, Some(agent)), reads, "{agent}");
+        }
+    }
+
     /// t-76489 r3 ①, the codex review's first finding of r2: a person ends
     /// conversation C in pane A (term 3) and runs `vim` there, and reopens
     /// C in pane B (term 8), which comes after A. A keeps the window's

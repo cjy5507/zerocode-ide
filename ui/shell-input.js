@@ -1023,6 +1023,8 @@ window.addEventListener("blur", () => heldMacOptionLocations.clear());
 
 function macOptionSendsAlt(event) {
   if (!usesCommandModifier || !event.altKey) return event.altKey;
+  // Enter composes no character, so Option on it is always Alt.
+  if (event.key === "Enter") return true;
   // Orca preserves the three readline word-editing gestures even while the
   // rest of Option is composing text.
   if (

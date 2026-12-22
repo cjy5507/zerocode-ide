@@ -351,7 +351,9 @@ pub(super) fn human_write<E>(
     } else {
         crate::human_input::keyed(term);
     }
-    let text = std::str::from_utf8(bytes).ok();
+    // A lone LF is Ctrl+J, or Shift+Enter over a composing Hangul syllable: a
+    // new line in the draft, which closes over nothing.
+    let text = std::str::from_utf8(bytes).ok().filter(|text| *text != "\n");
     if text.is_some_and(zerocode_core::ask::is_potential_submit_input) {
         crate::human_input::entered(term);
     }

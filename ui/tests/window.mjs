@@ -6467,6 +6467,17 @@ const macOption = await macOptionPage.evaluate(async () => {
     functionKey: strikeKey("F2"),
   };
 
+  const strikeEnter = (mode, category, extra) => {
+    termPrefs = { ...termPrefs, mac_option_as_alt: mode };
+    terminalKeyboardLayoutCategory = category;
+    return strikeKey("Enter", extra);
+  };
+  seen.newLine = {
+    optionOff: strikeEnter("false", "us", { altKey: true }),
+    optionAutoNonUs: strikeEnter("auto", "non_us", { altKey: true }),
+    shift: strikeKey("Enter", { shiftKey: true }),
+  };
+
   delete window.__ANSWER__.term_key;
   delete window.__ANSWER__.term_text;
   for (const listener of window.__LISTENERS__["term:exited"] ?? []) {
@@ -6487,6 +6498,16 @@ ok(
     isAltE(macOption.rightChosen) && isComposedE(macOption.rightComposesLeft) &&
     isComposedE(macOption.off),
   JSON.stringify(macOption),
+);
+// Enter composes no character, so the Option mode has nothing to keep for it.
+const newLinePress = (seen, held) => seen.length === 1 && seen[0].key === "Enter" &&
+  seen[0][held] === true;
+ok(
+  "Option+Enter is Alt+Enter where Option composes, and Shift+Enter keeps its Shift",
+  newLinePress(macOption.newLine.optionOff, "alt") &&
+    newLinePress(macOption.newLine.optionAutoNonUs, "alt") &&
+    newLinePress(macOption.newLine.shift, "shift"),
+  JSON.stringify(macOption.newLine),
 );
 ok(
   "Option+B/F/D keep readline Meta gestures, and blur clears a latched Option side",

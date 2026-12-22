@@ -754,4 +754,28 @@ mod tests {
         );
         forget_term(TERM);
     }
+
+    /// A new line typed into a draft — a bare LF, or what an agent's composer
+    /// reads as one — is not the Enter that sends it: the words stay the
+    /// person's and on the line until a real Enter.
+    #[test]
+    fn a_new_line_in_a_draft_neither_sends_nor_settles_it() {
+        const TERM: u32 = 202_692;
+        let long_after = Instant::now() + PROMPT_REPORT_GRACE * 4;
+        let write = |bytes: &[u8]| {
+            crate::prompt_transaction::human_write(TERM, bytes, || Ok::<(), ()>(())).unwrap()
+        };
+        for new_line in [b"\n".as_slice(), zerocode_pty::COMPOSER_NEW_LINE] {
+            forget_term(TERM);
+            provider_said(TERM, true, true);
+            assert!(write(b"first"));
+            assert!(!write(new_line), "{new_line:?} read as sending their words");
+            assert!(holds_own_words(TERM), "{new_line:?} closed over the draft");
+            assert!(line_at(TERM, long_after).0, "{new_line:?} settled the line");
+        }
+        assert!(write(b"\r"), "the Enter sends their words");
+        assert!(!holds_own_words(TERM));
+        assert!(!line_at(TERM, long_after).0);
+        forget_term(TERM);
+    }
 }
