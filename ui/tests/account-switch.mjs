@@ -133,7 +133,7 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
     // The same proposal read again offers no second notice.
     await refreshClaudeAccountUsage(false);
     const notices = [...document.querySelectorAll(".toast")]
-      .filter((one) => one.querySelector(".toast-action") && one.textContent.includes("b-fixture"));
+      .filter((one) => one.querySelector(".toast-action") && one.textContent.includes("b…ture"));
     const before = {
       notices: notices.length,
       noticeSaid: notices[0]?.querySelector(".toast-text")?.textContent ?? "",
@@ -164,20 +164,20 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
   ok(
     "ask mode proposes with the plan's words — in the accounts pane and once as a notice with its button — and applies only on the press, by its token and nothing else (what the panes run is the backend's to read); the window launches and closes nothing",
     asked.before.noteShown && asked.before.buttonShown && asked.before.applies === 0 &&
-      asked.before.said.includes("b-fixture") &&
+      asked.before.said.includes("b…ture") &&
       asked.before.notices === 1 && asked.before.noticeSaid === asked.before.said &&
       asked.before.gaugeB.includes("10%") && asked.before.gaugeB.includes("80%") &&
       asked.before.gaugeA.includes("96%") &&
-      asked.before.nextShown && asked.before.next.includes("b-fixture") && asked.before.next.includes("80%") &&
+      asked.before.nextShown && asked.before.next.includes("b…ture") && asked.before.next.includes("80%") &&
       asked.applies === 1 && asked.by === "ask" && asked.token === "tok-ask-1" &&
       asked.carried === "by,token" &&
       asked.launches === 0 && asked.closed === 0,
     JSON.stringify(asked),
   );
   ok(
-    "the new surfaces name an account by its plan type and id — no address in the proposal, the bar or the gauge line",
-    !asked.before.said.includes("@") && !asked.before.next.includes("@") &&
-      !asked.before.gaugeB.includes("@") && asked.before.said.includes("b-fixture"),
+    "the new surfaces name an account by its plan type and its short id — no address and no whole id in the proposal or the bar, and no address in the gauge line",
+    [asked.before.said, asked.before.next].every((words) => !words.includes("@") && !words.includes("b-fixture")) &&
+      !asked.before.gaugeB.includes("@"),
     JSON.stringify(asked.before),
   );
 
@@ -381,11 +381,11 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
     try {
       window.__ACCOUNT_USAGE__ = b;
       await refreshClaudeAccountUsage(false);
-      const noticeB = noticeOf("b-fixture");
+      const noticeB = noticeOf("b…ture");
       const buttonB = noticeB?.querySelector(".toast-action") ?? null;
       window.__ACCOUNT_USAGE__ = c;
       await refreshClaudeAccountUsage(false);
-      const noticeC = noticeOf("c-fixture");
+      const noticeC = noticeOf("c…ture");
       const buttonC = noticeC?.querySelector(".toast-action") ?? null;
       const withdrawn = Boolean(noticeB) && !noticeB.isConnected;
       buttonB?.click();
@@ -611,7 +611,7 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
     };
     accountProvider("claude").state.report = window.__ACCOUNTS__;
     accountProvider("claude").state.usage = null;
-    return [accountShortId("acct-one-0554"), accountShortId("acct-two-0554"), accountShortId("a-1")];
+    return ["acct-one-0554", "acct-two-0554", "a-1"].map((id) => accountShortId(accountProvider("claude"), id));
   });
   ok(
     "two account ids that end alike get short names that still tell them apart, and a short id is shown whole",

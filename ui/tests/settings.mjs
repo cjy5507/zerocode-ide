@@ -18969,7 +18969,7 @@ await test("a Claude plan's own name goes before the type word in the row and th
     const said = {
       under: rows.map((row) => row.querySelector(".agent-row-cmd").textContent),
       markup: !!rows[3]?.querySelector(".agent-row-cmd b"),
-      badges: ["ultra", "max", "team"].map((id) => accountBadge(id)),
+      badges: ["ultra", "max", "team"].map((id) => accountBadge(accountProvider("claude"), id)),
     };
     accountProvider("claude").state.usage = held;
     return said;

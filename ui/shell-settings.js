@@ -5567,8 +5567,16 @@ function accountState() {
 /* The providers this window keeps several logins of: one record each, and one
  * state inside it, so nothing one card holds can stand under another's. */
 const ACCOUNT_PROVIDERS = [
-  { id: "claude", state: accountState() },
-  { id: "codex", state: accountState() },
+  {
+    id: "claude",
+    state: accountState(),
+    seatWord: claudePlanWord,
+  },
+  {
+    id: "codex",
+    state: accountState(),
+    seatWord: (row) => row.workspace_label,
+  },
 ];
 
 function accountProvider(id) {
@@ -6123,7 +6131,7 @@ async function pickClaudeAccount(id) {
   // (t-46106) — this says what became of them, in the switch's own four
   // counts. The window moves no pane itself (see the block below).
   if (claudeAccounts.report?.switched && !claudeAccounts.report.switch_unrecorded) {
-    saySwitchCensus(t("settings.accounts.switched", "계정을 {{to}}(으)로 바꿨습니다", { to: accountBadge(id) }),
+    saySwitchCensus(t("settings.accounts.switched", "계정을 {{to}}(으)로 바꿨습니다", { to: accountBadge(accountProvider("claude"), id) }),
       claudeAccounts.report.switched);
   }
 }
@@ -6157,13 +6165,13 @@ function accountFitness(id) {
   return claudeAccounts.usage?.plan?.fitness?.find((row) => row.id === id) ?? null;
 }
 
-/* 새 표면(상태 바·제안 줄·토스트)이 계정을 부르는 이름 — 요금제 낱말과 계정 id.
- * 이메일은 사람이 관리하는 계정 목록 줄에만 있다(t-7538: 토큰·이메일은 로그·
- * UI·원장에 싣지 않는다). */
-function accountBadge(id) {
-  const row = [accountUsageRow(id), claudeAccounts.report.accounts?.find((one) => one.id === id)]
-    .find((one) => one?.plan_display_name || one?.organization_type);
-  return [claudePlanWord(row), id].filter(Boolean).join(" ");
+/* 새 표면(상태 바·제안 줄·토스트)이 계정을 부르는 이름 — 자리 낱말(요금제, 워크스페이스)과
+ * 짧은 id. 이메일은 사람이 관리하는 계정 목록 줄에만 있다(t-7538: 토큰·이메일은 로그·
+ * UI·원장에 싣지 않는다). 호버처럼 하나를 정확히 짚는 자리는 `name`으로 id를 통째로 준다. */
+function accountBadge(provider, id, name = accountShortId(provider, id)) {
+  const { report, usage } = provider.state;
+  const known = [report, usage].map((held) => held?.accounts?.find((row) => row.id === id));
+  return [provider.seatWord(Object.assign({}, ...known)), name].filter(Boolean).join(" ");
 }
 
 /* 새 표면이 계정을 짧게 부르는 이름(t-46106) — 계정 id의 앞 글자와 끝 몇 글자,
@@ -6183,11 +6191,9 @@ function shortAccountId(id, otherIds) {
   return whole;
 }
 
-function accountShortId(id) {
-  return shortAccountId(id, [
-    ...(claudeAccounts.report.accounts ?? []).map((row) => row.id),
-    ...(claudeAccounts.usage?.accounts ?? []).map((row) => row.id),
-  ]);
+function accountShortId({ state }, id) {
+  return shortAccountId(id, [state.report, state.usage]
+    .flatMap((held) => held?.accounts ?? []).map((row) => row.id));
 }
 
 function antigravityShortId(id) {
@@ -6256,14 +6262,15 @@ function paneAccountWords(term) {
   }
   const used = accountUsedPercent(pane.account);
   const figure = used == null ? t("usage.paneAccountUnread", "읽지 못함") : `${used}%`;
-  const account = accountShortId(pane.account);
+  const claude = accountProvider("claude");
+  const account = accountShortId(claude, pane.account);
   const current = pane.account === plan.active;
   const head = current
     ? t("usage.paneAccount", "{{account}} {{figure}}", { account, figure })
     : t("usage.paneAccountOld", "옛 계정 {{account}} {{figure}}", { account, figure });
   const stance = current && pane.stance !== "walled" ? null : PANE_STANCE_WORDS[pane.stance] ?? null;
   const tip = t("usage.paneAccountTip", "이 판의 로그인: {{badge}} · 가장 많이 쓴 창 {{figure}}", {
-    badge: accountBadge(pane.account),
+    badge: accountBadge(claude, pane.account, pane.account),
     figure,
   });
   return stance
@@ -6281,13 +6288,14 @@ function paneAccountWords(term) {
  * 여는 판이 이 계정으로 뜬다. 읽은 계정이 없으면 서지 않는다. */
 function paintClaudeBarAccount() {
   const id = claudeUsage?.account ?? null;
+  const claude = accountProvider("claude");
   paintBarAccountChip(
     "sb-claude-account",
     id,
-    id ? accountShortId(id) : "",
+    id ? accountShortId(claude, id) : "",
     id
       ? t("usage.barAccountTip", "기본 계정 {{badge}} — 막대의 숫자는 이 계정의 것이고, 새로 여는 판이 이 계정으로 뜹니다", {
-        badge: accountBadge(id),
+        badge: accountBadge(claude, id, id),
       })
       : "",
   );
@@ -6402,14 +6410,14 @@ function paintAccountSwitchNote() {
 function accountSwitchProposal(plan) {
   const decision = plan.decision;
   const moves = accountSwitchMoves(plan);
-  const to = decision.kind === "switch" ? decision.to : plan.landing;
+  const to = accountBadge(accountProvider("claude"), decision.kind === "switch" ? decision.to : plan.landing);
   const parts = [
     decision.kind === "switch"
       ? t("settings.accounts.switchAsk", "계정을 {{to}}(으)로 바꿀까요? {{why}}", {
-          to: accountBadge(to),
+          to,
           why: switchReasonWords(decision.reason),
         })
-      : t("settings.accounts.switchAskPanes", "한도에 닿은 판을 {{to}}(으)로 옮길까요?", { to: accountBadge(to) }),
+      : t("settings.accounts.switchAskPanes", "한도에 닿은 판을 {{to}}(으)로 옮길까요?", { to }),
   ];
   if (moves.length > 0) {
     parts.push(t("settings.accounts.switchPanes", "한도에 닿은 판 {{count}}개는 같은 대화로 이어집니다", { count: moves.length }));
@@ -6483,6 +6491,7 @@ function paintClaudeNext() {
     if (!next.hidden) next.hidden = true;
     return;
   }
+  const claude = accountProvider("claude");
   const decision = plan.decision ?? {};
   const moves = accountSwitchMoves(plan);
   const parts = [];
@@ -6490,7 +6499,7 @@ function paintClaudeNext() {
     parts.push(t("usage.nextWait", "리셋 {{minutes}}분", { minutes: decision.minutes }));
   } else if (decision.kind === "switch") {
     parts.push(t("usage.nextSwitch", "→ {{account}} {{room}}%", {
-      account: accountBadge(decision.to),
+      account: accountBadge(claude, decision.to),
       room: accountFitness(decision.to)?.room_percent ?? "?",
     }));
   } else if (decision.why === "unread") {
@@ -6501,7 +6510,7 @@ function paintClaudeNext() {
     parts.push(t("usage.nextPicked", "직접 고른 계정 · 한도까지 유지"));
   } else if (plan.next) {
     parts.push(t("usage.nextAccount", "다음 {{account}} {{room}}%", {
-      account: accountBadge(plan.next.id),
+      account: accountBadge(claude, plan.next.id),
       room: plan.next.room_percent,
     }));
   } else {
@@ -6604,10 +6613,11 @@ async function applyAccountSwitch(by, token) {
     }));
     return;
   }
+  const to = accountBadge(accountProvider("claude"), applied?.to ?? "");
   saySwitchCensus(
     applied?.switched_default
-      ? t("settings.accounts.switched", "계정을 {{to}}(으)로 바꿨습니다", { to: accountBadge(applied?.to ?? "") })
-      : t("settings.accounts.switchedPanes", "한도에 닿은 판을 {{to}}(으)로 옮겼습니다", { to: accountBadge(applied?.to ?? "") }),
+      ? t("settings.accounts.switched", "계정을 {{to}}(으)로 바꿨습니다", { to })
+      : t("settings.accounts.switchedPanes", "한도에 닿은 판을 {{to}}(으)로 옮겼습니다", { to }),
     applied?.census ?? null,
   );
 }
@@ -6831,16 +6841,6 @@ el("account-add").addEventListener("click", async () => {
  * Codex that is a real choice — Orca keeps `activeAccountId: null` as a state
  * and reads `~/.codex` live to say whose it is (:215812) — so it is drawn as a
  * row a person can pick, not as the absence of one. */
-function codexShortId(id) {
-  return shortAccountId(id, (codexAccounts.report.accounts ?? []).map((row) => row.id));
-}
-
-function codexAccountBadge(id) {
-  const row = (codexAccounts.report.accounts ?? []).find((one) => one.id === id);
-  const short = codexShortId(id);
-  return [row?.workspace_label, short].filter(Boolean).join(" ") || short;
-}
-
 function codexSwitchPlanValid(plan) {
   const decision = plan?.decision;
   if (!plan || !decision || codexAccounts.planError) return false;
@@ -6902,7 +6902,7 @@ function paintCodexSwitchNote() {
     return;
   }
   paint(true, true, t("settings.accounts.switchAsk", "계정을 {{to}}(으)로 바꿀까요? {{why}}", {
-    to: codexAccountBadge(decision.to),
+    to: accountBadge(accountProvider("codex"), decision.to),
     why: switchReasonWords(decision.reason),
   }));
 }
@@ -7098,7 +7098,7 @@ async function applyCodexAccountSwitch(token, hand = handNow()) {
   if (targetId) {
     toast(
       t("settings.accounts.switched", "계정을 {{to}}(으)로 바꿨습니다", {
-        to: codexAccountBadge(targetId),
+        to: accountBadge(accountProvider("codex"), targetId),
       }),
       "",
     );
