@@ -3537,6 +3537,18 @@ await test("a_control_inside_a_frame_or_an_open_shadow_root_is_pressed_by_its_pa
   } finally { await inside.close(); }
 });
 
+/* A form hands out its fields as properties of its own: with a field named id, `form.id` is that field, not a word. */
+await test("a_button_in_a_form_with_a_field_named_id_is_pressed_by_the_path_its_look_gives", async () => {
+  const page = await browser.newPage();
+  try {
+    await page.setContent(`<form><input name="id" aria-label="아이디"><button type="button" onclick="window.pressed = true">로그인</button></form>`);
+    const face = (await evalJson(page, lookScript())).value.faces.find((one) => one.label === "로그인");
+    const pressed = await evalJson(page, script({ selector: face.selector }, CLICK_BODY));
+    assert(pressed.ok && await page.evaluate(() => window.pressed === true), "the button its look numbered was not found again", { face, pressed });
+    return face.selector;
+  } finally { await page.close(); }
+});
+
 await test("a_press_by_number_proves_the_control_its_path_names", async () => {
   const inside = await openInside();
   try {
