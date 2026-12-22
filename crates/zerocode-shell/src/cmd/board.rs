@@ -1270,11 +1270,14 @@ pub(crate) fn term_pull(
     ))
 }
 
-/// One pull's answer for `label` in the compact wire ([`zerocode_pty::wire`]),
-/// or as [`pulled_bytes`]' JSON when a number in it does not fit that wire —
-/// the window tells the two apart by the first byte (`decodePulledFrames`).
-/// A dense 60×220 screen is a third of its JSON this way, written in one
-/// walk of its cells (t-193402).
+/// One pull's answer for `label`: the whole of [`term_pull`] but the label,
+/// which only the webview knows. A declared shell that is not in the pool is
+/// named in `missing` — for a board card, that is "no live terminal".
+///
+/// It crosses in the compact wire ([`zerocode_pty::wire`]), or as JSON when a
+/// number in it does not fit that wire — the window tells the two apart by the
+/// first byte (`decodePulledFrames`). A dense 60×220 screen is a third of its
+/// JSON this way, written in one walk of its cells (t-193402).
 pub(crate) fn pulled_frames(
     watched: &zerocode_pty::WatchedTerms,
     terminals: &TerminalRegistry,
@@ -1284,20 +1287,6 @@ pub(crate) fn pulled_frames(
     let answer = watched.pull(terminals, label, resync.unwrap_or(false));
     zerocode_pty::wire::encode(&answer)
         .unwrap_or_else(|| serde_json::to_vec(&answer).unwrap_or_default())
-}
-
-/// The bytes of one pull's answer for `label`: the whole of [`term_pull`] but
-/// the label, which only the webview knows. A declared shell that is not in
-/// the pool is named in `missing` — for a board card, that is "no live
-/// terminal".
-pub(crate) fn pulled_bytes(
-    watched: &zerocode_pty::WatchedTerms,
-    terminals: &TerminalRegistry,
-    label: &str,
-    resync: Option<bool>,
-) -> Vec<u8> {
-    let answer = watched.pull(terminals, label, resync.unwrap_or(false));
-    serde_json::to_vec(&answer).unwrap_or_default()
 }
 
 /// 이 창이 지금 **미리보고** 있는 셸들 — 전부, 매번.
@@ -3390,8 +3379,8 @@ mod tests {
 
 /// `term_pull` answers the bytes it answered before the read path became the
 /// engine's (`zerocode_pty::screens`, t-115950) — on the public phase-0
-/// recordings, through this file's own [`pulled_bytes`], against the commands
-/// as they stood at `0a2a4eb65`.
+/// recordings, through the engine's answer spelled as JSON ([`pulled_bytes`]),
+/// against the commands as they stood at `0a2a4eb65`.
 ///
 /// The recordings (`tests/fixtures/phase0/`) are copies of
 /// `reports/native-terminal-166/phase0/recordings-20261119-093328-a`, written
@@ -3409,8 +3398,18 @@ mod pull_before_and_after {
     use zerocode_lane::{PtyHandle, PtyTransport, PtyTransportError};
     use zerocode_pty::{Look, Pumped, Terminal};
 
-    use super::{pulled_bytes, pulled_frames};
+    use super::pulled_frames;
     use crate::terminal_registry::{TerminalRegistry, lock_pty};
+
+    fn pulled_bytes(
+        watched: &zerocode_pty::WatchedTerms,
+        terminals: &TerminalRegistry,
+        label: &str,
+        resync: Option<bool>,
+    ) -> Vec<u8> {
+        let answer = watched.pull(terminals, label, resync.unwrap_or(false));
+        serde_json::to_vec(&answer).unwrap_or_default()
+    }
 
     /// The commands' bodies at `0a2a4eb65`, line for line, with only Tauri's
     /// accessors made plain: `webview.label()` is `label`,

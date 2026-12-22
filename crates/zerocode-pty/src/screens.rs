@@ -16,7 +16,7 @@
 //! frames" ([`tell_dirty`]). What that notice is called on the host's side
 //! (`term:dirty:<label>` for a webview) and how an answer crosses to it (JSON
 //! bytes for a webview) belong to the host's adapter. The engine answers in
-//! Rust types ([`PulledScreens`]), and a native screen reads them as they are.
+//! Rust types ([`PulledScreens`]).
 //!
 //! The terminals stay wherever the host keeps them, behind [`TerminalPool`]:
 //! one call that runs a piece of work on one shell under that shell's own

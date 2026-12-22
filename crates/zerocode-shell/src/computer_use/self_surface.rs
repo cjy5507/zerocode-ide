@@ -240,9 +240,6 @@ pub(crate) const PERSON_ONLY_COMMANDS: &[&str] = &[
     // it reads the common store's (「저장소 것으로 맞추기」, 2026-11-13): a
     // copy a person may have edited, so the person's alone.
     "library_skill_align",
-    // A program the settings name, started on a terminal as a window of its
-    // own (t-124579): the person's open, never an agent's press.
-    "open_native_term",
     // A click on a row of zo's run list asks that zo to open the row
     // (t-167212): the person's click, never an agent's press.
     "pane_open_run",
@@ -433,8 +430,7 @@ pub(crate) fn hand_said(headers: &tauri::http::HeaderMap) -> Option<&str> {
 
 /// The hand a call says made it, as a command's argument (t-124579): Tauri
 /// reads it off the page's call with [`hand_said`], from the same headers
-/// `tauri::ipc::Request` hands a command; the Rust terminal window has no
-/// headers and says it in its own line (`crate::native_screen`).
+/// `tauri::ipc::Request` hands a command.
 #[derive(Clone, Copy)]
 pub(crate) struct Hand<'a>(pub(crate) Option<&'a str>);
 
