@@ -709,6 +709,41 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
     JSON.stringify(beats),
   );
 
+  // ---- a gauge taken off the bar --------------------------------------------
+  // The switch judges by the figures the beat reads, so it reads them for as long as there is a switch to judge.
+  const unseen = await onEach(async (one) => {
+    const { login, open, settled } = window.__CARD__;
+    const mode = document.getElementById(`${one.strip}-autoswitch`);
+    let asked = 0;
+    window.__IPC_LOG__ = (command) => { if (command === one.figure) asked += 1; };
+    const beat = async (value, ...logins) => {
+      window[one.held] = { accounts: logins.map((id) => login(id)), active: "one", can_add: true };
+      window.__ANSWER__[one.usage] = () =>
+        ({ accounts: logins.map((id) => ({ id, active: id === "one", usage: null, fetching: false })), plan: null, sent: 0, fetching: false });
+      await open();
+      mode.value = value;
+      mode.dispatchEvent(new Event("change", { bubbles: true }));
+      await settled();
+      setSettingsOpen(false);
+      asked = 0;
+      askEveryProviderUsage();
+      await settled();
+      return asked;
+    };
+    const shown = statusBarItemEnabled(one.id);
+    setStatusBarItem(one.id, false);
+    const said = [await beat("auto", "one", "two"), await beat("ask", "one", "two"), await beat("off", "one", "two"), await beat("ask", "one")];
+    setStatusBarItem(one.id, shown);
+    delete window.__IPC_LOG__;
+    delete window.__ANSWER__[one.usage];
+    return said;
+  });
+  ok(
+    "taking a gauge off the bar does not stop the switch judged by it: the beat still reads it while there is another login to go to and the switch is on, and not otherwise",
+    every(unseen, (asked) => same(asked, [1, 1, 0, 0])),
+    JSON.stringify(unseen),
+  );
+
   // ---- a yes and the mode are the person's alone ----------------------------
   // The notice stands outside the settings pane, where nothing but its own mark keeps an agent's press off it.
   const hands = {};

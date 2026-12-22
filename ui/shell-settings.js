@@ -6326,6 +6326,12 @@ function accountSwitchMoves(plan) {
   return (plan.walled ?? []).filter((row) => row.verdict?.kind === "switch");
 }
 
+/* Whether reading this provider's usage could end in a switch: it is left on,
+ * and there is another saved login to go to. */
+function accountSwitchStands({ state }) {
+  return state.mode !== "off" && state.usage.accounts?.length > 1;
+}
+
 /* Whether carrying the plan out would move anything: the login new terminals run
  * as, or a pane at its limit. */
 function accountSwitchActs(plan) {
@@ -6510,6 +6516,7 @@ async function refreshAccountUsage(provider, force = false) {
   // A reading that failed leaves the figures and takes the plan back: nobody
   // can say it still stands.
   state.usage = report ?? { ...state.usage, plan: null };
+  usageAmbient.sync();
   const { plan, fetching } = state.usage;
   paintAccounts(provider);
   // Each pane's row says its own account and share (t-46106); the rows repaint

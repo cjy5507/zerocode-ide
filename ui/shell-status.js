@@ -3819,10 +3819,12 @@ function askEveryProviderUsage() {
   for (const provider of usageAmbientTargets()) refreshProviderUsage(provider, false);
 }
 
+/* A gauge taken off the bar is still read while a switch is judged by it. */
 function usageAmbientTargets() {
-  return USAGE_PROVIDERS.filter(
-    (provider) => usagePanelOpen || statusBarItemEnabled(provider.id),
-  );
+  return USAGE_PROVIDERS.filter((provider) => {
+    const accounts = usageAccounts(provider);
+    return usagePanelOpen || statusBarItemEnabled(provider.id) || (accounts && accountSwitchStands(accounts));
+  });
 }
 
 const usageAmbient = idlePoller({
