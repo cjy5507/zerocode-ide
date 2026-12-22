@@ -24,6 +24,11 @@ export const PRIMARY_EVENT = named === "darwin"
   ? Object.freeze({ metaKey: true })
   : Object.freeze({ ctrlKey: true });
 
+/** The worktree finder's chord (`worktree.jump`) as a synthetic-event spread: ⌘J on macOS, Ctrl+Shift+J elsewhere. */
+export const WORKTREE_JUMP_EVENT = named === "darwin"
+  ? Object.freeze({ key: "j", metaKey: true })
+  : Object.freeze({ key: "J", ctrlKey: true, shiftKey: true });
+
 /** The page half of the override. Runs before any page script, so shell.js reads the platform this names:
  * `userAgentData` first, then `navigator.platform`. Pass it to `addInitScript` with the platform as its argument. */
 export function reportedPlatformScript(reported) {

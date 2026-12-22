@@ -8186,6 +8186,9 @@ fn the_backend_keybinding_registry_matches_the_renderer_defaults() {
         // everywhere else on a file that never changed.
         let spelling = match (*action_id, default) {
             ("terminal.newAgentTab", _) => "chord: darwinOnly(\"mod+alt+t\")".to_string(),
+            ("worktree.jump", _) => {
+                "chord: usesCommandModifier ? \"mod+j\" : \"mod+shift+j\"".to_string()
+            }
             (_, []) => "chord: null".to_string(),
             (_, [chord]) => format!("chord: \"{chord}\""),
             (_, many) => format!(
