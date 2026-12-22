@@ -2297,7 +2297,6 @@ mod tests {
 
     /// The `computer-use` copy v1.1.234 wrote: its `SKILL.md` and one of its
     /// reference files.
-    #[cfg(unix)]
     fn put_computer_use(dir: &Path) {
         put_skill(
             dir,
@@ -2459,6 +2458,254 @@ mod tests {
             assert!(dir.join(SKILL_FILE).is_file(), "{}", dir.display());
         }
         assert!(theirs.join(SKILL_FILE).is_file());
+    }
+
+    /// Make `dir` a folder nothing can be written in, or open it again. An
+    /// empty one under a skill's new name is where that copy's write fails
+    /// while the old copy beside it can still be removed.
+    #[cfg(unix)]
+    fn set_writable(dir: &Path, writable: bool) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(dir).unwrap();
+        let mode = if writable { 0o755 } else { 0o555 };
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// The old name goes only where the new one is read (t-202444). A place
+    /// the new copy could not be written keeps what it has, a copy or a link
+    /// to the store's, and the next run writes the new one before the old
+    /// one is taken.
+    #[cfg(unix)]
+    #[test]
+    fn a_renamed_skill_keeps_its_old_copy_until_the_new_one_is_written() {
+        for store_stands in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            let in_store = home.path().join(".agents/skills/computer-use");
+            let old = home.path().join(".claude/skills/computer-use");
+            std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+            if store_stands {
+                put_computer_use(&in_store);
+                std::os::unix::fs::symlink(&in_store, &old).unwrap();
+            } else {
+                put_computer_use(&old);
+            }
+            let new = old.with_file_name("zerocode-computer");
+            set_writable(&new, false);
+            let agents = detected(&[("claude", "Claude")]);
+            let mut seeded: BTreeSet<PathBuf> = [old.join(SKILL_FILE)].into();
+
+            let outcomes = seed_bundled_skills(home.path(), &[], &agents, &mut seeded);
+            assert!(
+                outcomes.iter().any(
+                    |row| row.path == new.join(SKILL_FILE) && row.state == InstallState::Failed
+                ),
+                "{outcomes:?}"
+            );
+            let gone = retire_bundled_skills(home.path(), &[], &agents);
+            assert!(gone.is_empty(), "store stands: {store_stands}: {gone:?}");
+            assert!(old.join(SKILL_FILE).is_file());
+
+            set_writable(&new, true);
+            seed_bundled_skills(home.path(), &[], &agents, &mut seeded);
+            retire_bundled_skills(home.path(), &[], &agents);
+            assert!(new.join(SKILL_FILE).is_file(), "{store_stands}");
+            assert!(std::fs::symlink_metadata(&old).is_err(), "{store_stands}");
+            assert!(!in_store.exists());
+        }
+    }
+
+    /// A first write that failed is no look: the next seed tries it again. A
+    /// place seen before that the person emptied stays empty.
+    #[cfg(unix)]
+    #[test]
+    fn a_first_write_that_failed_is_tried_again_and_a_place_seen_before_stays_empty() {
+        let home = tempfile::tempdir().unwrap();
+        let unwritten = claude_skill_dir(home.path());
+        let taken_out = unwritten.with_file_name("second-brain");
+        set_writable(&unwritten, false);
+        let agents = detected(&[("claude", "Claude")]);
+        let mut seeded: BTreeSet<PathBuf> = [taken_out.join(SKILL_FILE)].into();
+        seed_bundled_skills(home.path(), &[], &agents, &mut seeded);
+        assert!(!seeded.contains(&unwritten.join(SKILL_FILE)));
+        assert!(seeded.contains(&taken_out.join(SKILL_FILE)));
+
+        set_writable(&unwritten, true);
+        seed_bundled_skills(home.path(), &[], &agents, &mut seeded);
+        assert!(unwritten.join(SKILL_FILE).is_file());
+        assert!(seeded.contains(&unwritten.join(SKILL_FILE)));
+        assert!(!taken_out.exists());
+    }
+
+    /// The store's old copy and the links that show it go together: kept
+    /// while the store or one of those links' folders lacks the new name.
+    #[cfg(unix)]
+    #[test]
+    fn a_renamed_skills_store_copy_and_its_links_go_together_or_not_at_all() {
+        let home = tempfile::tempdir().unwrap();
+        let store = home.path().join(".agents/skills");
+        let old = store.join("computer-use");
+        put_computer_use(&old);
+        let links = [".claude/skills", ".zo/skills"].map(|root| {
+            let link = home.path().join(root).join("computer-use");
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&old, &link).unwrap();
+            link
+        });
+        let beside = links
+            .clone()
+            .map(|link| link.with_file_name("zerocode-computer"));
+        let agents = detected(&[("claude", "Claude"), ("zo", "ZO")]);
+        let carried = bundled_skill("zerocode-computer").unwrap();
+        let all_stay = |case: &str| {
+            let gone = retire_bundled_skills(home.path(), &[], &agents);
+            assert!(gone.is_empty(), "{case}: {gone:?}");
+            assert!(old.join(SKILL_FILE).is_file(), "{case}");
+            for link in &links {
+                assert!(link.join(SKILL_FILE).is_file(), "{case}");
+            }
+        };
+        for dir in &beside {
+            copy_of(carried, dir);
+        }
+        all_stay("the store lacks the new name");
+        copy_of(carried, &store.join("zerocode-computer"));
+        std::fs::remove_dir_all(&beside[1]).unwrap();
+        all_stay("one link's folder lacks the new name");
+
+        copy_of(carried, &beside[1]);
+        retire_bundled_skills(home.path(), &[], &agents);
+        assert!(!old.exists());
+        for link in &links {
+            assert!(std::fs::symlink_metadata(link).is_err());
+        }
+    }
+
+    /// A skills folder that is a link to the store — the window's Claude
+    /// home — is the store: an old copy the store keeps is not taken out
+    /// through that folder either.
+    #[cfg(unix)]
+    #[test]
+    fn a_renamed_skills_store_copy_that_stays_is_not_taken_through_a_linked_skills_folder() {
+        let home = tempfile::tempdir().unwrap();
+        let store = home.path().join(".agents/skills");
+        let old = store.join("computer-use");
+        put_computer_use(&old);
+        let window = home.path().join("window-claude");
+        std::fs::create_dir_all(&window).unwrap();
+        std::os::unix::fs::symlink(&store, window.join("skills")).unwrap();
+        let launched = vec![("claude".to_string(), window)];
+        let link = home.path().join(".claude/skills/computer-use");
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&old, &link).unwrap();
+        copy_of(
+            bundled_skill("zerocode-computer").unwrap(),
+            &store.join("zerocode-computer"),
+        );
+        let agents = detected(&[("claude", "Claude")]);
+        let gone = retire_bundled_skills(home.path(), &launched, &agents);
+        assert!(gone.is_empty(), "{gone:?}");
+        assert!(old.join(SKILL_FILE).is_file());
+        assert!(link.join(SKILL_FILE).is_file());
+    }
+
+    /// An agent that reads the store by itself reads the new name there: an
+    /// old copy left in its own folder goes once the store holds the new one.
+    /// An agent that reads only its own folder keeps its copy until then.
+    #[test]
+    fn a_renamed_skills_old_copy_in_a_store_readers_folder_goes_once_the_store_holds_the_new_one() {
+        let home = tempfile::tempdir().unwrap();
+        let store = home.path().join(".agents/skills");
+        std::fs::create_dir_all(&store).unwrap();
+        let old = home.path().join(".codex/skills/computer-use");
+        put_computer_use(&old);
+        let own_folder_only = home.path().join(".zo/skills/computer-use");
+        put_computer_use(&own_folder_only);
+        let agents = detected(&[("codex", "Codex"), ("zo", "ZO")]);
+        assert!(retire_bundled_skills(home.path(), &[], &agents).is_empty());
+        assert!(old.join(SKILL_FILE).is_file());
+
+        put_skill(
+            &store.join("zerocode-computer"),
+            bundled_skill("zerocode-computer").unwrap().content,
+        );
+        assert_eq!(
+            retire_bundled_skills(home.path(), &[], &agents),
+            vec![old.clone()]
+        );
+        assert!(own_folder_only.join(SKILL_FILE).is_file());
+    }
+
+    /// A file under the new name is no copy of the skill, and the old one
+    /// stays.
+    #[test]
+    fn a_file_under_a_renamed_skills_new_name_is_no_copy_of_it() {
+        let home = tempfile::tempdir().unwrap();
+        let old = home.path().join(".claude/skills/computer-use");
+        put_computer_use(&old);
+        std::fs::write(old.with_file_name("zerocode-computer"), "mine").unwrap();
+        let agents = detected(&[("claude", "Claude")]);
+        assert!(retire_bundled_skills(home.path(), &[], &agents).is_empty());
+        assert!(old.join(SKILL_FILE).is_file());
+    }
+
+    /// A skill that left with no new name goes where it stands, asking for no
+    /// other (v1.1.236's road, unchanged).
+    #[test]
+    fn a_retired_skill_with_no_new_name_goes_without_asking_for_one() {
+        let home = tempfile::tempdir().unwrap();
+        let ours = [
+            ".agents/skills/design",
+            ".codex/skills/design",
+            ".zo/skills/design",
+        ]
+        .map(|dir| home.path().join(dir));
+        for dir in &ours {
+            put_skill(dir, DESIGN_6365A0010);
+        }
+        let agents = detected(&[("codex", "Codex"), ("zo", "ZO")]);
+        assert_eq!(
+            retire_bundled_skills(home.path(), &[], &agents).len(),
+            ours.len()
+        );
+        assert!(ours.iter().all(|dir| !dir.exists()));
+    }
+
+    /// The store's place is looked at though no agent that reads the store by
+    /// itself is installed: a skill the person took out of the store stays
+    /// out, when another agent that links to it is found and when the
+    /// window's Claude home, a link to the store, appears.
+    #[cfg(unix)]
+    #[test]
+    fn a_skill_taken_out_of_the_store_stays_out_with_no_agent_that_reads_it() {
+        for window_appears in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            let store = home.path().join(".agents/skills");
+            std::fs::create_dir_all(&store).unwrap();
+            let in_store = store.join("orchestration");
+            let mut seeded = BTreeSet::new();
+            seed_bundled_skills(home.path(), &[], &rows(&["claude"]), &mut seeded);
+            let claude = claude_skill_dir(home.path());
+            assert_eq!(std::fs::read_link(&claude).unwrap(), in_store);
+            std::fs::remove_dir_all(&in_store).unwrap();
+
+            let mut launched = Vec::new();
+            let mut agents = rows(&["claude"]);
+            if window_appears {
+                let window = home.path().join("window-claude");
+                std::fs::create_dir_all(&window).unwrap();
+                std::os::unix::fs::symlink(&store, window.join("skills")).unwrap();
+                launched.push(("claude".to_string(), window));
+            } else {
+                agents = rows(&["claude", "zo"]);
+            }
+            seed_bundled_skills(home.path(), &launched, &agents, &mut seeded);
+            assert!(!in_store.exists(), "window appears: {window_appears}");
+            if !window_appears {
+                // The agent found now is given a copy of its own.
+                let zo = home.path().join(".zo/skills/orchestration");
+                assert!(zo.join(SKILL_FILE).is_file() && !is_link(&zo));
+            }
+        }
     }
 
     /// An agent the window finds later — installed after the first run — is

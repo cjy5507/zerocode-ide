@@ -3245,7 +3245,7 @@ mod button_words_tests {
     const BUTTON_WORDS: [&str; 4] = [
         "돌려주는 단추",
         "「다시 맡기기」",
-        "computer-use 스킬의 표",
+        "zerocode-computer 스킬의 표",
         "눌러 달라고 사람에게 말한",
     ];
 
