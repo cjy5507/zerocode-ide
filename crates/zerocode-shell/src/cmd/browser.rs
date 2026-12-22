@@ -4750,6 +4750,14 @@ const zcNear = (el, field) => {
     || (el.ownerDocument || document).querySelector("h1");
   return heading ? heading.textContent : "";
 };
+// A field a person searches with: its page declares it, or a one-line field's
+// own name or words say it — a longer one's may be about a search it replies to.
+const zcSearches = (el, says) => {
+  if (el.type === "search" || zcMarkRole(el) === "searchbox" || el.enterKeyHint === "search"
+    || el.closest('search,[role="search"]')) return true;
+  const own = [el.name, el.id, el.getAttribute("placeholder"), zcNameOf(el)].join(" ").toLowerCase().replaceAll("research", "");
+  return zcMarkTag(el) === "input" && (says.names.includes(el.name) || says.words.some((word) => own.includes(word)));
+};
 // A numbered control read as a field — its kind, whether it holds a secret,
 // its words and what it holds (never a secret's) under the question's keys —
 // with the digest the look's pin keeps; `null` for a control that is no field.
@@ -4771,6 +4779,7 @@ const zcFieldFacts = (el, request) => {
       [keys.placeholder]: zcWords(el.getAttribute("placeholder"), request.wordCap),
       [keys.near]: zcWords(zcNear(el, request.field), request.wordCap),
       [keys.value]: secret ? "" : zcCut(held, request.valueCap),
+      [keys.search]: !secret && zcSearches(el, request.field.search),
     },
     digest: zcValueDigest(el),
   };
@@ -5155,7 +5164,7 @@ pub(crate) fn marks_request() -> serde_json::Value {
     use zerocode_core::agent_browser::{
         BROWSER_FIELD_HEADINGS, BROWSER_FIELD_REGIONS, BROWSER_OBSERVED_CHROME,
         BROWSER_OBSERVED_CONTAINERS, BROWSER_OBSERVED_IMAGE_MIN_PX, BROWSER_OBSERVED_IMAGES,
-        BROWSER_OBSERVED_ROWS,
+        BROWSER_OBSERVED_ROWS, BROWSER_SEARCH_NAMES, BROWSER_SEARCH_WORDS,
     };
     use zerocode_core::screen_action::{OBSERVED_CHAR_CAP, Observe, snapshot};
     serde_json::json!({
@@ -5173,6 +5182,7 @@ pub(crate) fn marks_request() -> serde_json::Value {
             "placeholder": snapshot::FIELD_PLACEHOLDER_KEY,
             "near": snapshot::FIELD_NEAR_KEY,
             "value": snapshot::FIELD_VALUE_KEY,
+            "search": snapshot::FIELD_SEARCH_KEY,
             "role": snapshot::ROLE_KEY,
             "count": snapshot::COUNT_KEY,
             "alt": snapshot::ALT_KEY,
@@ -5192,7 +5202,11 @@ pub(crate) fn marks_request() -> serde_json::Value {
             "cap": zerocode_core::jev::SCREEN_CANDIDATE_CAP,
             "imageMinPx": BROWSER_OBSERVED_IMAGE_MIN_PX,
         },
-        "field": { "regions": BROWSER_FIELD_REGIONS, "headings": BROWSER_FIELD_HEADINGS },
+        "field": {
+            "regions": BROWSER_FIELD_REGIONS,
+            "headings": BROWSER_FIELD_HEADINGS,
+            "search": { "names": BROWSER_SEARCH_NAMES, "words": BROWSER_SEARCH_WORDS },
+        },
         "wordCap": OBSERVED_CHAR_CAP,
         "valueCap": zerocode_core::type_value::asked().value_char_cap,
     })

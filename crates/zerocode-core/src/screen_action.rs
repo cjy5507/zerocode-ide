@@ -268,7 +268,7 @@ const GOAL_TYPING_INSTRUCTIONS: &str = "Someone wants to reach the goal in `goal
 /// The operation that sends what the walk just entered: Return, delivered to
 /// the field the entry went into. Offered in the `action` head beside the
 /// presses, only to a goal walk whose last step was an entry that read back
-/// verified and whose world has a guarded road for a key ([`Beside::submits`]).
+/// verified and whose world may send a key there ([`Beside::submits`]).
 /// It names no field of its own — the field is the one just entered — and,
 /// like [`TYPE_TEXT`], a second reader never names it ([`ActionAsk::press_options`]).
 pub const SUBMIT: &str = "submit_typed";
@@ -836,8 +836,9 @@ pub struct Beside<'a> {
     pub rows: &'a [Value],
     pub navigation: &'a [Navigation],
     /// Whether the walk's last step entered a value into a field that read
-    /// back verified, and its world has a guarded road to send Return to that
-    /// field: what offers [`SUBMIT`]. Never for a stopped walk.
+    /// back verified, and its world may send Return to that field — a desktop's
+    /// over its guarded road, a page's to a search field alone ([`searches`]):
+    /// what offers [`SUBMIT`]. Never for a stopped walk.
     pub submits: bool,
 }
 

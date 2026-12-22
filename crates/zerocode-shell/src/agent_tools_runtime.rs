@@ -5996,15 +5996,23 @@ impl computer_use::errand::desk::Snapshots for AvdSnapshots {
     }
 }
 
-/// A walk's answer to whoever ran it, in JSON or in words.
+/// A walk's answer to whoever ran it. In words, one that did not arrive fails
+/// its command, so a plan written as `walk … && walk …` stops at the goal it
+/// missed — its words said as a refusal's, the only ones a failed command
+/// carries back; in JSON it answers, and `reached` says it.
 pub(super) fn goal_answer(json: bool, said: &serde_json::Value) -> zerocode_hookd::TeamAnswer {
+    use zerocode_core::computer_use::walk_words::REACHED;
     if json {
         return computer_said(format!(
             "{}\n",
             serde_json::json!({ "ok": true, "result": said })
         ));
     }
-    computer_said(format!("{}\n", goal_text(said)))
+    if said[REACHED] == serde_json::Value::Bool(true) {
+        computer_said(format!("{}\n", goal_text(said)))
+    } else {
+        computer_refused(goal_text(said))
+    }
 }
 
 /// A walk's answer in words, for a caller that did not ask for JSON.
