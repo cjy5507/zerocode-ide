@@ -21698,11 +21698,11 @@ mod tests {
         );
         for road in [
             "async function applyAccountSwitch(by, token) {",
-            "async function pickClaudeAccount(id) {",
+            "async function pickAccount(provider, id) {",
         ] {
             let body = block_after(window, road);
             assert!(
-                body.contains("saySwitchCensus("),
+                body.contains("saySwitch("),
                 "`{road}` no longer says what became of the panes:\n{body}"
             );
         }
@@ -21934,14 +21934,14 @@ mod tests {
             "the Claude system row grew an action this window may not take:\n{claude}"
         );
         for road in [
-            "invoke(\"relogin_codex_login\", undefined, { hand: handNow() })",
+            "invoke(\"relogin_codex_login\", undefined, { hand })",
             "invoke(\"logout_codex_login\", undefined, { hand })",
         ] {
             assert!(window.contains(road), "the window no longer walks {road}");
         }
-        let logging_out = block_after(window, "async function logoutCodexLogin() {");
+        let logging_out = block_after(window, "function logoutCodexLogin() {");
         assert!(
-            logging_out.contains("askConfirm(") && logging_out.contains("danger: true"),
+            logging_out.contains("takeOffLogin("),
             "logging the machine's login out no longer asks first:\n{logging_out}"
         );
         let accounts = include_str!("../../src/codex_accounts.rs");
@@ -26593,14 +26593,19 @@ mod tests {
         // first, and a login already open cannot be started a second time.
         let row = block_after(window, "function accountRow(");
         assert!(
-            row.contains("aria-pressed") && row.contains("pickClaudeAccount(row.id)"),
+            row.contains("aria-pressed")
+                && row.contains("pickAccount(accountProvider(\"claude\"), row.id)"),
             "an account row stopped carrying the choice it represents:\n{row}"
         );
-        let drop = block_after(window, "async function dropClaudeAccount(");
+        let removal = block_after(window, "function removeAccount(");
+        let taking = block_after(window, "async function takeOffLogin(");
         assert!(
-            drop.contains("await askConfirm(") && drop.contains("if (said !== true) return;"),
+            removal.contains("takeOffLogin(")
+                && taking.contains("await askConfirm(")
+                && taking.contains("danger: true")
+                && taking.contains("if (said !== true) return;"),
             "removing an account — which deletes a login off the machine — no \
-             longer asks, or treats an answer that is not yes as yes:\n{drop}"
+             longer asks, or treats an answer that is not yes as yes:\n{removal}\n{taking}"
         );
         let button = block_after(window, "function paintAccountAdd(");
         assert!(
@@ -27442,30 +27447,26 @@ mod tests {
         // The switch asks for that rescan through the one hand every login
         // change goes through. Forced — the rate limit would otherwise hold
         // the previous account's answer for minutes.
-        let picking = block_after(window, "async function pickClaudeAccount(");
+        // One road for every provider: the Codex half once walked its own, and
+        // the bar kept 「로그인 필요」 under a signed-in account until the next
+        // poll (live report 2026-09-02: 「계정 전환시 실시간연동안됨」).
+        for hand in [
+            "async function pickAccount(",
+            "async function signIn(",
+            "async function takeOffLogin(",
+        ] {
+            let moving = block_after(window, hand);
+            assert!(
+                moving.contains("accountLoginMoved(provider)"),
+                "`{hand}` moves a login without re-reading the plan, so the bar \
+                 keeps the old number:\n{moving}"
+            );
+        }
+        let moved = block_after(window, "function accountLoginMoved(");
         assert!(
-            picking.contains("claudeLoginMoved()"),
-            "switching accounts no longer re-reads the plan, so the bar keeps \
-             the old number:\n{picking}"
-        );
-        let moved = block_after(window, "function claudeLoginMoved(");
-        assert!(
-            moved.contains("refreshClaudeUsage(true)"),
+            moved.contains("refreshProviderUsage(usageProvider(provider.id), true)"),
             "a login change re-reads the plan unforced, so the five-minute \
              floor keeps the previous account's figure:\n{moved}"
-        );
-        // And the Codex half walks the same road — it did not, and the bar kept
-        // 「로그인 필요」 under a signed-in account until the next poll (live
-        // report 2026-09-02: 「계정 전환시 실시간연동안됨」).
-        let picking = block_after(window, "async function pickCodexAccount(");
-        assert!(
-            picking.contains("codexLoginMoved()"),
-            "switching Codex accounts no longer re-reads the bar's figure:\n{picking}"
-        );
-        let moved = block_after(window, "function codexLoginMoved(");
-        assert!(
-            moved.contains("refreshCodexUsage(true)"),
-            "a Codex login change re-reads the bar unforced:\n{moved}"
         );
         let ag_pick = block_after(window, "async function selectAntigravityAccount(");
         assert!(
@@ -29301,7 +29302,7 @@ mod tests {
         );
         // And the window draws that state as a row somebody can pick.
         assert!(
-            window.contains("pickCodexAccount(null)"),
+            window.contains("pickAccount(accountProvider(\"codex\"), \"\")"),
             "there is no way back to the machine's own Codex login"
         );
 

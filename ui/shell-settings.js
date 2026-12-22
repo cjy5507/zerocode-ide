@@ -5282,7 +5282,7 @@ function registeredWords(recipe, registered) {
 /* Taking a recipe — a Flow, or one of the second list — away. One question, and
  * it says what is not given back: the document, and when there are some, the
  * Flow's last verdict and the automations that run it, named. The press's hand
- * is carried past the answer (`flowHand`, as `dropClaudeAccount` does): the
+ * is carried past the answer (`flowHand`, as `takeOffLogin` does): the
  * command is the person's, and an agent's press in this window is refused. */
 async function requestFlowDeletion(target) {
   const started = handNow();
@@ -5567,22 +5567,41 @@ function accountState() {
 }
 
 /* The providers this window keeps several logins of: one record each, and one
- * state inside it, so nothing one card holds can stand under another's. */
+ * state inside it, so nothing one card holds can stand under another's. What
+ * differs between them — the commands, the words — is named here, and every
+ * road below is one road. An id of "" is this machine's own login, the one no
+ * card put there; `hand` is who asked (shell-boot.js `handNow`). */
 const ACCOUNT_PROVIDERS = [
   {
     id: "claude",
+    card: "account",
     state: accountState(),
     list: () => invoke("claude_accounts"),
     verify: () => invoke("verify_claude_accounts"),
+    add: (hand) => invoke("add_claude_account", undefined, { hand }),
+    select: (id, hand) => id
+      ? invoke("select_claude_account", { id }, { hand })
+      : invoke("use_system_claude_login", undefined, { hand }),
+    relogin: (id, hand) => invoke("relogin_claude_account", { id }, { hand }),
+    resolve: (id, choice, hand) => invoke("resolve_claude_account_identity", { id, choice }, { hand }),
+    remove: (id, hand) => invoke("remove_claude_account", { id }, { hand }),
     paint: () => paintClaudeAccounts(),
-    readUsage: () => refreshClaudeAccountUsage(false),
+    readUsage: (force) => refreshClaudeAccountUsage(force),
     seatWord: claudePlanWord,
   },
   {
     id: "codex",
+    card: "codex-account",
     state: accountState(),
     list: () => invoke("codex_account_list"),
     verify: () => invoke("verify_codex_accounts"),
+    add: (hand) => invoke("add_codex_account", undefined, { hand }),
+    select: (id, hand) => invoke("select_codex_account", { id: id || null }, { hand }),
+    relogin: (id, hand) => id
+      ? invoke("relogin_codex_account", { id }, { hand })
+      : invoke("relogin_codex_login", undefined, { hand }),
+    remove: (id, hand) => invoke("remove_codex_account", { id }, { hand }),
+    logout: (hand) => invoke("logout_codex_login", undefined, { hand }),
     paint: () => paintCodexAccounts(),
     readUsage: () => refreshCodexSwitchPlan(),
     seatWord: (row) => row.workspace_label,
@@ -5614,7 +5633,7 @@ async function newestAnswer({ asked }, kind, ask) {
  * the CLI still takes them. */
 async function refreshAccounts(provider) {
   await readAccounts(provider);
-  await Promise.all([provider.readUsage(), verifyAccounts(provider)]);
+  await Promise.all([provider.readUsage(false), verifyAccounts(provider)]);
 }
 
 /* The saved logins as the backend holds them now. A list that could not be read
@@ -5770,49 +5789,111 @@ function systemDefaultRow() {
       "settings.accounts.systemDefaultUnder",
       "이 기기의 Claude 로그인을 그대로 씁니다 — 이 창은 건드리지 않습니다",
     ),
-    pick: () => pickSystemClaudeLogin(),
+    pick: () => pickAccount(accountProvider("claude"), ""),
   });
 }
 
-/* 로그인이 움직인 뒤의 한 손 — 골랐든, 이 기계의 로그인으로 돌아갔든, 다시
- * 로그인했든, 지웠든. 목록을 다시 그리고 상태바의 수치를 **강제로** 다시 읽는다.
+/* 로그인이 움직인 뒤의 한 손 — 골랐든, 이 기계의 로그인으로 돌아갔든, 추가하거나
+ * 다시 로그인했든, 지웠든. 목록을 다시 그리고 상태바의 수치를 **강제로** 다시 읽는다.
  * 수치는 로그인 하나의 사실인데, 백엔드의 5분 상한(`usage::MIN_REFETCH`)은
  * 강제가 아니면 옛 로그인의 답을 붙들고, 그 사이 상태바는 옛 수치를 든다. 전환
  * 뒤에도 한 자리의 수치가 그대로인 것이 「계정 체인지를 해도 체인지 안 되는 거
- * 같아」의 정체였다 — 전환은 다른 모든 곳에서 되고 있었다. 손마다 이 둘을 따로
- * 적었을 때 한 손(시스템 로그인)이 강제를 빠뜨렸다: `askEveryProviderUsage` 는
- * 인자를 받지 않는다. */
-function claudeLoginMoved() {
-  // A list still on its way was asked for before this moved.
-  claudeAccounts.asked.list += 1;
-  paintClaudeAccounts();
-  void refreshClaudeUsage(true);
-  void refreshClaudeAccountUsage(true);
+ * 같아」의 정체였다 — 전환은 다른 모든 곳에서 되고 있었다. */
+function accountLoginMoved(provider) {
+  provider.paint();
+  void refreshProviderUsage(usageProvider(provider.id), true);
+  void provider.readUsage(true);
   // The agent rows' 「로그인 필요」 was read off the login that just moved;
   // the backend forgot its snapshot, and this is the repaint that reads
   // the new one.
   void refreshAgents();
 }
 
-async function pickSystemClaudeLogin() {
-  if (!claudeAccounts.report.active) return;
+/* Asks the backend to change a login and takes the list it answers with. Answers
+ * whether it did: a refusal is said here, and the list is the caller's to read
+ * again once it has put down what it held for the wait. */
+async function askAccounts({ state }, ask, hand = handNow()) {
   try {
-    claudeAccounts.report = await invoke("use_system_claude_login", undefined, { hand: handNow() });
+    state.report = (await ask(hand)) ?? state.report;
   } catch (error) {
     showError(String(error));
-    await readAccounts(accountProvider("claude"));
-    return;
+    return false;
   }
-  claudeLoginMoved();
-  sayUnrecordedPick();
+  // A list still on its way was asked for before this moved.
+  state.asked.list += 1;
+  return true;
 }
 
-/* 사람의 전환은 일어났는데 원장이 그 영수증을 거절했다면 — 성공처럼 조용히 넘기지 않고
- * 자동 전환과 같은 말로 알린다(astra R4). 영수증은 일지에 남아 다음 조회가 적는다. */
-function sayUnrecordedPick() {
-  const why = claudeAccounts.report?.switch_unrecorded;
-  if (!why) return;
-  showError(t("settings.accounts.switchUnrecorded", "전환은 했지만 원장에 적지 못했습니다: {{why}}", { why }));
+/* One sign-in in front of the person, in the browser the CLI opened: an account
+ * added, a login made again, a changed identity settled. It can take minutes and
+ * it is not this window doing the work, so the card's buttons stay closed until
+ * it is over — and are the person's again however it ended. Signing in again
+ * keeps the row, its directory and its settings, which 지우기 + 계정 추가 threw
+ * away for what is only a dead credential (1-g15). */
+async function signIn(provider, ask, id = "") {
+  const { state } = provider;
+  if (state.adding) return;
+  state.adding = true;
+  provider.paint();
+  const moved = await askAccounts(provider, ask);
+  state.adding = false;
+  if (!moved) {
+    await readAccounts(provider);
+    return;
+  }
+  // What the CLI said of this login, it said of the one that just ended.
+  state.verdicts.delete(id);
+  accountLoginMoved(provider);
+  void verifyAccounts(provider);
+}
+
+/* Choose the login new terminals run as. The panes already running are the
+ * backend's to move (see the block below); this says what became of them, where
+ * it answered that. */
+async function pickAccount(provider, id) {
+  const { state } = provider;
+  if (state.switching !== null || id === (state.report.active ?? "")) return;
+  state.switching = id;
+  provider.paint();
+  const moved = await askAccounts(provider, (hand) => provider.select(id, hand));
+  state.switching = null;
+  if (!moved) {
+    await readAccounts(provider);
+    return;
+  }
+  accountLoginMoved(provider);
+  const { switched: census, switch_unrecorded: unrecorded } = state.report;
+  if (census || unrecorded) saySwitch(provider, { to: id, census, unrecorded });
+}
+
+/* Taking a login off this machine deletes its credentials with it, so it asks
+ * first. Anything but a plain yes leaves the login alone — the dialog's third
+ * answer and its dismissal both mean "not this". */
+async function takeOffLogin(provider, question, ask) {
+  const started = handNow();
+  const said = await askConfirm({
+    ...question,
+    deny: t("settings.accounts.keep", "그대로 두기"),
+    danger: true,
+  });
+  if (said !== true) return;
+  // The press's hand, joined by the answer's (shell-boot.js `flowHand`).
+  if (!(await askAccounts(provider, ask, flowHand(started)))) {
+    await readAccounts(provider);
+    return;
+  }
+  // Removing the chosen account moves the choice, and the bar's figure with it.
+  accountLoginMoved(provider);
+}
+
+function removeAccount(provider, id) {
+  return takeOffLogin(provider, {
+    title: t("settings.accounts.removeAsk", "이 계정을 지울까요?"),
+    body: t("settings.accounts.removeBody", "{{who}}의 로그인이 이 기계에서 지워집니다.", {
+      who: accountKnown(provider, id).label,
+    }),
+    confirm: t("settings.accounts.remove", "지우기"),
+  }, (hand) => provider.remove(id, hand));
 }
 
 function claudeLoginKey(row) {
@@ -5873,7 +5954,7 @@ function accountRow(row, duplicate = false) {
   gauge.textContent = accountGaugeWords(row.id);
   body.appendChild(gauge);
   pick.appendChild(body);
-  pick.addEventListener("click", () => pickClaudeAccount(row.id));
+  pick.addEventListener("click", () => pickAccount(accountProvider("claude"), row.id));
   line.appendChild(pick);
   /* The repair, on every row — which is the original's answer
    * (`AccountsPane.tsx:1490`: Re-authenticate and Remove stand on a row
@@ -5901,7 +5982,8 @@ function accountRow(row, duplicate = false) {
       button.dataset.choice = choice;
       button.textContent = label;
       button.disabled = claudeAccounts.adding;
-      button.addEventListener("click", () => resolveClaudeIdentity(row, choice));
+      button.addEventListener("click", () => signIn(accountProvider("claude"),
+        (hand) => accountProvider("claude").resolve(row.id, choice, hand), row.id));
       choices.appendChild(button);
     }
     line.appendChild(choices);
@@ -5910,13 +5992,15 @@ function accountRow(row, duplicate = false) {
   again.className = "account-relogin";
   again.type = "button";
   again.textContent = t("settings.accounts.relogin", "다시 로그인");
-  again.addEventListener("click", () => reloginClaudeAccount(row, again));
+  again.disabled = claudeAccounts.adding;
+  again.addEventListener("click", () => signIn(accountProvider("claude"),
+    (hand) => accountProvider("claude").relogin(row.id, hand), row.id));
   line.appendChild(again);
   const drop = document.createElement("button");
   drop.className = "account-drop";
   drop.type = "button";
   drop.textContent = t("settings.accounts.remove", "지우기");
-  drop.addEventListener("click", () => dropClaudeAccount(row));
+  drop.addEventListener("click", () => removeAccount(accountProvider("claude"), row.id));
   line.appendChild(drop);
   return line;
 }
@@ -5974,7 +6058,8 @@ function ownLoginRow({ chosen, name, under, pick: chose, alarmed = false, action
     button.type = "button";
     button.textContent = action.label;
     if (action.hidden) button.hidden = true;
-    button.addEventListener("click", () => action.press(button));
+    if (action.disabled) button.disabled = true;
+    button.addEventListener("click", action.press);
     line.appendChild(button);
   }
   return line;
@@ -6053,21 +6138,6 @@ function claudePlanWord(row) {
   return CLAUDE_ORGANIZATION_TYPES.get(kind)?.() ?? "";
 }
 
-async function resolveClaudeIdentity(row, choice) {
-  if (claudeAccounts.adding) return;
-  claudeAccounts.adding = true;
-  paintClaudeAccounts();
-  try {
-    claudeAccounts.report = await invoke("resolve_claude_account_identity", { id: row.id, choice }, { hand: handNow() });
-  } catch (error) {
-    showError(String(error));
-    await readAccounts(accountProvider("claude"));
-  } finally {
-    claudeAccounts.adding = false;
-    claudeLoginMoved();
-  }
-}
-
 function accountUnder(row) {
   if (row.pending) {
     return t("settings.accounts.identityChanged", "로그인이 바뀌었습니다: {{old}} → {{new}}", {
@@ -6104,54 +6174,6 @@ function accountEnding({ state }, row) {
   return t("settings.accounts.endsIn", "로그인이 {{n}}일 뒤 만료됩니다 — 다시 로그인하면 연장됩니다", { n: left });
 }
 
-/* Log in again into the account's own directory — the repair keeps the row,
- * its settings and its place in the list, which 지우기 + 계정 추가 threw away
- * for what is only a credential problem (1-g15). */
-async function reloginClaudeAccount(row, button) {
-  if (claudeAccounts.adding) return;
-  claudeAccounts.adding = true;
-  button.disabled = true;
-  paintAccountAdd();
-  try {
-    claudeAccounts.report = await invoke("relogin_claude_account", { id: row.id }, { hand: handNow() });
-  } catch (error) {
-    showError(String(error));
-    await readAccounts(accountProvider("claude"));
-    return;
-  } finally {
-    claudeAccounts.adding = false;
-    button.disabled = false;
-    paintAccountAdd();
-  }
-  claudeAccounts.verdicts.delete(row.id);
-  claudeLoginMoved();
-  void verifyAccounts(accountProvider("claude"));
-}
-
-async function pickClaudeAccount(id) {
-  if (id === claudeAccounts.report.active || claudeAccounts.switching !== null) return;
-  claudeAccounts.switching = id;
-  paintClaudeAccounts();
-  try {
-    claudeAccounts.report = await invoke("select_claude_account", { id }, { hand: handNow() });
-  } catch (error) {
-    showError(String(error));
-    claudeAccounts.switching = null;
-    await readAccounts(accountProvider("claude"));
-    return;
-  }
-  claudeAccounts.switching = null;
-  claudeLoginMoved();
-  sayUnrecordedPick();
-  // The workers left on the old account follow the pick in the backend
-  // (t-46106) — this says what became of them, in the switch's own four
-  // counts. The window moves no pane itself (see the block below).
-  if (claudeAccounts.report?.switched && !claudeAccounts.report.switch_unrecorded) {
-    saySwitchCensus(t("settings.accounts.switched", "계정을 {{to}}(으)로 바꿨습니다", { to: accountBadge(accountProvider("claude"), id) }),
-      claudeAccounts.report.switched);
-  }
-}
-
 /* ---- 계정 전환과 산 판 ----
  *
  * 전환의 나머지 반쪽은 백엔드의 것이다(t-7538). 새로 여는 터미널은 이미 새
@@ -6185,9 +6207,14 @@ function accountFitness(id) {
  * 짧은 id. 이메일은 사람이 관리하는 계정 목록 줄에만 있다(t-7538: 토큰·이메일은 로그·
  * UI·원장에 싣지 않는다). 호버처럼 하나를 정확히 짚는 자리는 `name`으로 id를 통째로 준다. */
 function accountBadge(provider, id, name = accountShortId(provider, id)) {
-  const { report, usage } = provider.state;
-  const known = [report, usage].map((held) => held?.accounts?.find((row) => row.id === id));
-  return [provider.seatWord(Object.assign({}, ...known)), name].filter(Boolean).join(" ");
+  if (!id) return t("settings.accounts.ownLogin", "이 기계의 로그인");
+  return [provider.seatWord(accountKnown(provider, id)), name].filter(Boolean).join(" ");
+}
+
+/* 창이 저장된 계정 하나에 대해 아는 것 — 목록과 사용량의 답이 같은 id에 적은 것을 모은다. */
+function accountKnown({ state }, id) {
+  return Object.assign({}, ...[state.report, state.usage]
+    .map((held) => held?.accounts?.find((row) => row.id === id)));
 }
 
 /* 새 표면이 계정을 짧게 부르는 이름(t-46106) — 계정 id의 앞 글자와 끝 몇 글자,
@@ -6620,33 +6647,32 @@ async function applyAccountSwitch(by, token) {
   } catch {
     // The report is re-read below anyway.
   }
-  claudeLoginMoved();
-  // 원장이 영수증을 거절했으면 성공처럼 말하지 않는다 — 전환은 일어났고, 그 사실을
-  // 오류로 알린다.
-  if (applied?.receipt_error) {
-    showError(t("settings.accounts.switchUnrecorded", "전환은 했지만 원장에 적지 못했습니다: {{why}}", {
-      why: applied.receipt_error,
-    }));
-    return;
-  }
-  const to = accountBadge(accountProvider("claude"), applied?.to ?? "");
-  saySwitchCensus(
-    applied?.switched_default
-      ? t("settings.accounts.switched", "계정을 {{to}}(으)로 바꿨습니다", { to })
-      : t("settings.accounts.switchedPanes", "한도에 닿은 판을 {{to}}(으)로 옮겼습니다", { to }),
-    applied?.census ?? null,
-  );
+  accountLoginMoved(accountProvider("claude"));
+  saySwitch(accountProvider("claude"), {
+    to: applied?.to, panesOnly: !applied?.switched_default, census: applied?.census, unrecorded: applied?.receipt_error,
+  });
 }
 
 /* 전환의 영수증 한 줄(t-46106): 무엇을 바꿨는지, 그리고 다른 계정에 있던 판의 네
  * 수 — 지금 옮긴 판, 턴이 끝나면 옮길 판, 사람의 판, 옮기지 못하고 남은 판. 고른
  * 계정이 한도에 막혀 그 계정이 풀리면 옮길 판이 있으면 그 수를 다섯째로 붙인다
  * (t-124254). 수마다 뜻은 호버가 말하고, 단추 하나가 계정 화면을 연다. 박자의
- * 전환과 사람의 선택이 같은 말을 한다. */
-function saySwitchCensus(head, census) {
-  const words = [head];
-  const tips = [t("settings.accounts.switchedCensusTip", "옮긴 판: 지금 새 계정으로 이어진 판 · 턴 끝에 옮길 판: 일하는 중이라 턴이 끝나면 옮길 판 · 사람 판: 사람이 쓰는 판이라 옮기지 않는 판 · 남은 판: 옮길 수 없어 옛 계정에 남은 판")];
+ * 전환과 사람의 선택이 같은 말을 한다.
+ *
+ * 전환은 일어났는데 원장이 그 영수증을 거절했다면 성공처럼 말하지 않고 오류로
+ * 알린다(astra R4). 영수증은 일지에 남아 다음 조회가 적는다. */
+function saySwitch(provider, { to, panesOnly = false, census = null, unrecorded = null }) {
+  if (unrecorded) {
+    showError(t("settings.accounts.switchUnrecorded", "전환은 했지만 원장에 적지 못했습니다: {{why}}", { why: unrecorded }));
+    return;
+  }
+  const badge = { to: accountBadge(provider, to) };
+  const words = [panesOnly
+    ? t("settings.accounts.switchedPanes", "한도에 닿은 판을 {{to}}(으)로 옮겼습니다", badge)
+    : t("settings.accounts.switched", "계정을 {{to}}(으)로 바꿨습니다", badge)];
+  const tips = [];
   if (census) {
+    tips.push(t("settings.accounts.switchedCensusTip", "옮긴 판: 지금 새 계정으로 이어진 판 · 턴 끝에 옮길 판: 일하는 중이라 턴이 끝나면 옮길 판 · 사람 판: 사람이 쓰는 판이라 옮기지 않는 판 · 남은 판: 옮길 수 없어 옛 계정에 남은 판"));
     words.push(t("settings.accounts.switchedCensus", "옮긴 판 {{moved}} · 턴 끝에 옮길 판 {{turnEnd}} · 사람 판 {{person}} · 남은 판 {{left}}", {
       moved: census.moved ?? 0,
       turnEnd: census.at_turn_end ?? 0,
@@ -6671,7 +6697,6 @@ function saySwitchCensus(head, census) {
   // A receipt, not a proposal: its button opens the accounts and applies
   // nothing, and a proposal's notice is never mistaken for it.
   if (note) note.dataset.switchReceipt = "true";
-  return note;
 }
 
 el("account-switch-now").addEventListener("click", () =>
@@ -6795,56 +6820,9 @@ for (const id of [
   el(id).addEventListener("change", commitHarnessSettings);
 }
 
-/* Removing an account deletes its credentials with it, so it asks first.
- *
- * Anything but a plain yes leaves the account alone — the dialog's third answer
- * and its dismissal both mean "not this". */
-async function dropClaudeAccount(row) {
-  const started = handNow();
-  const said = await askConfirm({
-    title: t("settings.accounts.removeAsk", "이 계정을 지울까요?"),
-    body: t("settings.accounts.removeBody", "{{who}}의 로그인이 이 기계에서 지워집니다.", {
-      who: row.label,
-    }),
-    confirm: t("settings.accounts.remove", "지우기"),
-    deny: t("settings.accounts.keep", "그대로 두기"),
-    danger: true,
-  });
-  if (said !== true) return;
-  // The press's hand, joined by the answer's (shell-boot.js `flowHand`).
-  const hand = flowHand(started);
-  try {
-    claudeAccounts.report = await invoke("remove_claude_account", { id: row.id }, { hand });
-  } catch (error) {
-    showError(String(error));
-    await readAccounts(accountProvider("claude"));
-    return;
-  }
-  // Removing the chosen account moves the choice to another row, and the bar's
-  // figure with it.
-  claudeLoginMoved();
+for (const provider of ACCOUNT_PROVIDERS) {
+  el(`${provider.card}-add`).addEventListener("click", () => signIn(provider, provider.add));
 }
-
-/* Add an account: the CLI's login, in front of the person, in a browser.
- *
- * It can take minutes and it is not this window doing the work, so the button
- * says what is happening and stays disabled until it is over. The report is
- * re-read rather than trusted from the call, because a login the person
- * abandoned leaves the list exactly as it was. */
-el("account-add").addEventListener("click", async () => {
-  if (claudeAccounts.adding) return;
-  claudeAccounts.adding = true;
-  paintAccountAdd();
-  try {
-    claudeAccounts.report = await invoke("add_claude_account", undefined, { hand: handNow() });
-  } catch (error) {
-    showError(String(error));
-  } finally {
-    claudeAccounts.adding = false;
-  }
-  paintClaudeAccounts();
-  void verifyAccounts(accountProvider("claude"));
-});
 
 /* ---- the same for Codex, by its own mechanism ----
  *
@@ -6949,8 +6927,8 @@ function paintCodexAccounts() {
   // The machine's own login first, always — it is what runs when nothing is
   // chosen, and a list that only shows the managed homes cannot say that.
   reconcileSettingsRows(host, [
-    { key: "", shape: [!codexAccounts.report.active, codexAccounts.report.system_label, codexAccounts.report.system_kind], make: codexSystemRow },
-    ...rows.map(row => ({ key: row.id, shape: [row, codexAccounts.verdicts.get(row.id), row.id === codexAccounts.report.active], make: () => codexAccountRow(row) })),
+    { key: "", shape: [!codexAccounts.report.active, codexAccounts.report.system_label, codexAccounts.report.system_kind, codexAccounts.adding], make: codexSystemRow },
+    ...rows.map(row => ({ key: row.id, shape: [row, codexAccounts.verdicts.get(row.id), row.id === codexAccounts.report.active, codexAccounts.adding], make: () => codexAccountRow(row) })),
   ]);
   paintCodexAccountAdd();
   say(el("codex-account-note"), () => codexAccountNote(rows));
@@ -6986,7 +6964,7 @@ function codexSystemRow() {
     name: t("settings.accounts.ownLogin", "이 기계의 로그인"),
     under: codexSystemUnder(),
     alarmed: signedOut,
-    pick: () => pickCodexAccount(null),
+    pick: () => pickAccount(accountProvider("codex"), ""),
     // The CLI's own two verbs for its own home, and nothing more: a dead
     // `~/.codex` token used to have no road out of this pane at all
     // ("gpt쪽은 다시 로그인 지우기가 없어").
@@ -6994,7 +6972,8 @@ function codexSystemRow() {
       {
         className: "account-relogin",
         label: t("settings.accounts.relogin", "다시 로그인"),
-        press: (button) => reloginCodexLogin(button),
+        disabled: codexAccounts.adding,
+        press: () => signIn(accountProvider("codex"), (hand) => accountProvider("codex").relogin("", hand)),
       },
       {
         className: "account-logout",
@@ -7004,21 +6983,6 @@ function codexSystemRow() {
       },
     ],
   });
-}
-
-/* The Claude pair is `claudeLoginMoved`, for the same reason: the bar's Codex
- * figure is a fact about ONE login, and without a forced re-read the segment
- * keeps the previous login's word — 「로그인 필요」 standing under an account
- * that is signed in — until an agent stirs or the fifteen-minute poll comes
- * round (live report 2026-09-02: 「계정 전환시 실시간연동안됨」). The login
- * verbs below all wait for the CLI's browser round trip before they answer, so
- * by the time this runs the new login is on disk. */
-function codexLoginMoved() {
-  codexAccounts.asked.list += 1;
-  paintCodexAccounts();
-  void refreshCodexUsage(true);
-  void refreshAgents();
-  if (!settingsView.hidden && settingsPane === "provider-accounts") void refreshCodexSwitchPlan();
 }
 
 async function applyCodexAccountSwitch(token, hand = handNow()) {
@@ -7054,67 +7018,22 @@ async function applyCodexAccountSwitch(token, hand = handNow()) {
     showError(String(error));
   }
   codexAccounts.applying = false;
-  codexLoginMoved();
-  const targetId = nextPlan?.active ?? codexAccounts.report.active;
-  if (targetId) {
-    toast(
-      t("settings.accounts.switched", "계정을 {{to}}(으)로 바꿨습니다", {
-        to: accountBadge(accountProvider("codex"), targetId),
-      }),
-      "",
-    );
-  }
+  accountLoginMoved(accountProvider("codex"));
+  saySwitch(accountProvider("codex"), { to: nextPlan?.active ?? codexAccounts.report.active });
 }
 
-/* Log the machine's own login in again — the same road `reloginCodexAccount`
- * walks for a managed home, on `~/.codex`, and the same one-at-a-time guard:
- * two browser logins racing for one credential file is the mistake the guard
- * exists to prevent, whichever home they aim at. */
-async function reloginCodexLogin(button) {
-  if (codexAccounts.adding) return;
-  codexAccounts.adding = true;
-  button.disabled = true;
-  paintCodexAccounts();
-  try {
-    codexAccounts.report = await invoke("relogin_codex_login", undefined, { hand: handNow() });
-  } catch (error) {
-    showError(String(error));
-    await readAccounts(accountProvider("codex"));
-    return;
-  } finally {
-    codexAccounts.adding = false;
-    button.disabled = false;
-    paintCodexAccountAdd();
-  }
-  codexLoginMoved();
-}
-
-/* Log the machine's own login out. Asked first, the way 지우기 asks: the
- * credential this removes is the one every terminal without a chosen account
- * runs on, and the managed homes stay exactly as they are. */
-async function logoutCodexLogin() {
-  const started = handNow();
-  const said = await askConfirm({
+/* The managed homes stay exactly as they are; what goes is the credential every
+ * terminal without a chosen account runs on. */
+function logoutCodexLogin() {
+  const codex = accountProvider("codex");
+  return takeOffLogin(codex, {
     title: t("settings.accounts.logoutAsk", "이 기계의 로그인을 로그아웃할까요?"),
     body: t(
       "settings.accounts.logoutBody",
       "~/.codex의 자격 증명이 지워집니다. 추가한 계정들은 그대로입니다.",
     ),
     confirm: t("settings.accounts.logout", "로그아웃"),
-    deny: t("settings.accounts.keep", "그대로 두기"),
-    danger: true,
-  });
-  if (said !== true) return;
-  // The press's hand, joined by the answer's (shell-boot.js `flowHand`).
-  const hand = flowHand(started);
-  try {
-    codexAccounts.report = await invoke("logout_codex_login", undefined, { hand });
-  } catch (error) {
-    showError(String(error));
-    await readAccounts(accountProvider("codex"));
-    return;
-  }
-  codexLoginMoved();
+  }, codex.logout);
 }
 
 /* 이 기계의 codex 로그인이 아예 없는가.
@@ -7167,7 +7086,7 @@ function codexAccountRow(row) {
   if (alarm) top.appendChild(alarm);
   body.appendChild(under);
   pick.appendChild(body);
-  pick.addEventListener("click", () => pickCodexAccount(row.id));
+  pick.addEventListener("click", () => pickAccount(accountProvider("codex"), row.id));
   line.appendChild(pick);
   // The same repair as the Claude half, and for the sharper version of the
   // same reason: this provider had NO road out of a dead token at all, so
@@ -7177,94 +7096,18 @@ function codexAccountRow(row) {
   again.className = "account-relogin";
   again.type = "button";
   again.textContent = t("settings.accounts.relogin", "다시 로그인");
-  again.addEventListener("click", () => reloginCodexAccount(row, again));
+  again.disabled = codexAccounts.adding;
+  again.addEventListener("click", () => signIn(accountProvider("codex"),
+    (hand) => accountProvider("codex").relogin(row.id, hand), row.id));
   line.appendChild(again);
   const drop = document.createElement("button");
   drop.className = "account-drop";
   drop.type = "button";
   drop.textContent = t("settings.accounts.remove", "지우기");
-  drop.addEventListener("click", () => dropCodexAccount(row));
+  drop.addEventListener("click", () => removeAccount(accountProvider("codex"), row.id));
   line.appendChild(drop);
   return line;
 }
-
-/* Log in again into the account's own home — the repair that keeps the row,
- * the home and everything carried into it. The Claude pair is
- * `reloginClaudeAccount`; this one has no per-account usage cache to forget,
- * because the Codex half does not keep one keyed by account — the bar's figure
- * is simply read again. */
-async function reloginCodexAccount(row, button) {
-  if (codexAccounts.adding) return;
-  codexAccounts.adding = true;
-  button.disabled = true;
-  paintCodexAccounts();
-  try {
-    codexAccounts.report = await invoke("relogin_codex_account", { id: row.id }, { hand: handNow() });
-  } catch (error) {
-    showError(String(error));
-    await readAccounts(accountProvider("codex"));
-    return;
-  } finally {
-    codexAccounts.adding = false;
-    button.disabled = false;
-    paintCodexAccountAdd();
-  }
-  codexAccounts.verdicts.delete(row.id);
-  codexLoginMoved();
-  void verifyAccounts(accountProvider("codex"));
-}
-
-async function pickCodexAccount(id) {
-  if ((id ?? null) === (codexAccounts.report.active ?? null)) return;
-  try {
-    codexAccounts.report = await invoke("select_codex_account", { id }, { hand: handNow() });
-  } catch (error) {
-    showError(String(error));
-    await readAccounts(accountProvider("codex"));
-    return;
-  }
-  codexLoginMoved();
-}
-
-async function dropCodexAccount(row) {
-  const started = handNow();
-  const said = await askConfirm({
-    title: t("settings.accounts.removeAsk", "이 계정을 지울까요?"),
-    body: t("settings.accounts.removeBody", "{{who}}의 로그인이 이 기계에서 지워집니다.", {
-      who: row.label,
-    }),
-    confirm: t("settings.accounts.remove", "지우기"),
-    deny: t("settings.accounts.keep", "그대로 두기"),
-    danger: true,
-  });
-  if (said !== true) return;
-  // The press's hand, joined by the answer's (shell-boot.js `flowHand`).
-  const hand = flowHand(started);
-  try {
-    codexAccounts.report = await invoke("remove_codex_account", { id: row.id }, { hand });
-  } catch (error) {
-    showError(String(error));
-    await readAccounts(accountProvider("codex"));
-    return;
-  }
-  // Removing the chosen account is a move back to the machine's own login.
-  codexLoginMoved();
-}
-
-el("codex-account-add").addEventListener("click", async () => {
-  if (codexAccounts.adding) return;
-  codexAccounts.adding = true;
-  paintCodexAccountAdd();
-  try {
-    codexAccounts.report = await invoke("add_codex_account", undefined, { hand: handNow() });
-  } catch (error) {
-    showError(String(error));
-  } finally {
-    codexAccounts.adding = false;
-  }
-  codexLoginMoved();
-  void verifyAccounts(accountProvider("codex"));
-});
 
 el("codex-autoswitch").addEventListener("change", async (event) => {
   codexAccounts.mode = event.target.value;

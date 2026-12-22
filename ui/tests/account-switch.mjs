@@ -47,7 +47,7 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
     });
     window.__LAUNCHES__ = 0;
     window.__CLOSED__ = [];
-    await pickClaudeAccount("b-fixture");
+    await pickAccount(accountProvider("claude"), "b-fixture");
     // The done pane's later turns end too — the old road's drain point.
     hookStates.set(terms[0], "done");
     hookStates.set(terms[5], "done");
@@ -502,11 +502,11 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
     try {
       window.__ACCOUNTS__ = { ...accounts, active: "a-fixture", switch_unrecorded: "원장이 전환 영수증을 거절했습니다: NotDurable" };
       accountProvider("claude").state.report = window.__ACCOUNTS__;
-      await pickClaudeAccount("b-fixture");
-      await pickSystemClaudeLogin();
+      await pickAccount(accountProvider("claude"), "b-fixture");
+      await pickAccount(accountProvider("claude"), "");
       window.__ACCOUNTS__ = { ...accounts, active: "a-fixture" };
       accountProvider("claude").state.report = window.__ACCOUNTS__;
-      await pickClaudeAccount("b-fixture");
+      await pickAccount(accountProvider("claude"), "b-fixture");
       return { errors };
     } finally {
       window.showError = showing;
@@ -655,7 +655,7 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
     const picked = window.__ACCOUNTS__;
     window.__ACCOUNTS__ = { ...picked, switched: { moved: 2, at_turn_end: 1, person: 0, left: 1 } };
     accountProvider("claude").state.report = { ...picked };
-    await pickClaudeAccount(NEW);
+    await pickAccount(accountProvider("claude"), NEW);
     const pick = receipts().at(-1) ?? null;
     said.pick = pick?.querySelector(".toast-text")?.textContent ?? "";
     // A pick whose account has no room for some panes says them as a fifth
@@ -663,7 +663,7 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
     for (const one of receipts()) one.remove();
     window.__ACCOUNTS__ = { ...picked, switched: { moved: 0, at_turn_end: 1, person: 0, left: 0, when_free: 2 } };
     accountProvider("claude").state.report = { ...picked };
-    await pickClaudeAccount(NEW);
+    await pickAccount(accountProvider("claude"), NEW);
     const waiting = receipts().at(-1) ?? null;
     said.whenFree = waiting?.querySelector(".toast-text")?.textContent ?? "";
     said.whenFreeTip = waiting?.dataset.tip ?? "";

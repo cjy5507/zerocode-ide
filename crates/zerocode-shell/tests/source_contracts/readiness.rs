@@ -259,11 +259,9 @@ fn agent_list_and_the_window_read_one_snapshot() {
             "`settings.agents.loginNeeded` is missing from the {language} catalog"
         );
     }
-    for hand in ["function claudeLoginMoved(", "function codexLoginMoved("] {
-        let moved = block_after(window, hand);
-        assert!(
-            moved.contains("refreshAgents()"),
-            "`{hand}` moves a login without repainting the agent rows:\n{moved}"
-        );
-    }
+    let moved = block_after(window, "function accountLoginMoved(");
+    assert!(
+        moved.contains("refreshAgents()"),
+        "a login moves without repainting the agent rows:\n{moved}"
+    );
 }

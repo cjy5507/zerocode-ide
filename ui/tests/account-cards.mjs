@@ -10,7 +10,14 @@ const CARDS = [
     held: "__ACCOUNTS__",
     lists: "claude_accounts",
     verify: "verify_claude_accounts",
-    relogin: "relogin_claude_account",
+    figure: "claude_usage",
+    usage: "claude_account_usage",
+    does: {
+      add: "add_claude_account",
+      relogin: "relogin_claude_account",
+      pick: "select_claude_account",
+      remove: "remove_claude_account",
+    },
   },
   {
     id: "codex",
@@ -18,7 +25,14 @@ const CARDS = [
     held: "__CODEX_ACCOUNTS__",
     lists: "codex_account_list",
     verify: "verify_codex_accounts",
-    relogin: "relogin_codex_account",
+    figure: "codex_usage",
+    usage: "codex_account_usage",
+    does: {
+      add: "add_codex_account",
+      relogin: "relogin_codex_account",
+      pick: "select_codex_account",
+      remove: "remove_codex_account",
+    },
   },
 ];
 
@@ -161,14 +175,14 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
   );
 
   // ---- a sign-in that ended gives its buttons back --------------------------
-  // 「다시 로그인」 holds its own button and 「계정 추가」 while the browser is out. However it ended, both are the
-  // person's again: a row that keeps its node keeps a lock nobody takes off.
+  // One browser is out at a time, so while it is, every button of the card that would open another is closed.
+  // However it ended, they are the person's again: a row that keeps its node keeps a lock nobody takes off.
   const signedInAgain = await onEach(async (one) => {
     const { login, open, list, settled } = window.__CARD__;
-    window[one.held] = { accounts: [login("one")], active: "one", can_add: true };
+    window[one.held] = { accounts: [login("one"), login("two")], active: "one", can_add: true };
     await open();
     const again = () => list(one).querySelectorAll(".account-row")[1].querySelector(".account-relogin");
-    const add = document.getElementById(`${one.card}-add`);
+    const opens = () => [...list(one).querySelectorAll(".account-relogin"), document.getElementById(`${one.card}-add`)];
     const said = {};
     for (const [ended, answer] of [
       ["finished", () => structuredClone(window[one.held])],
@@ -176,22 +190,76 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
     ]) {
       let release;
       const browserOut = new Promise((done) => { release = done; });
-      window.__ANSWER__[one.relogin] = () => browserOut.then(answer);
+      window.__ANSWER__[one.does.relogin] = () => browserOut.then(answer);
       again().click();
       await settled();
-      const locked = again().disabled && add.disabled;
+      const closed = opens().map((button) => button.disabled);
       release();
       await settled();
-      said[ended] = { locked, relogin: !again().disabled, add: !add.disabled };
+      said[ended] = { closed, after: opens().map((button) => button.disabled) };
     }
-    delete window.__ANSWER__[one.relogin];
+    delete window.__ANSWER__[one.does.relogin];
     return said;
   });
   ok(
-    "a sign-in again that finished or was refused gives back its own button and 「계정 추가」",
-    every(signedInAgain, (ends) => ["finished", "refused"]
-      .every((ended) => ends[ended].locked && ends[ended].relogin && ends[ended].add)),
+    "while a sign-in is out every 「다시 로그인」 and 「계정 추가」 of its card is closed, and once it finished or was refused they are all open again",
+    every(signedInAgain, (ends) => ["finished", "refused"].every((ended) => ends[ended].closed.length > 2 &&
+      ends[ended].closed.every(Boolean) && !ends[ended].after.some(Boolean))),
     JSON.stringify(signedInAgain),
+  );
+
+  // ---- a login that moved takes along everything that was read off it -------
+  // The bar's figure is one login's, and the agent rows' 「로그인 필요」 was read off the login that just moved. A
+  // refusal moved nothing: the list alone is read again. Only a sign-in is news about a login, so only a sign-in
+  // starts the CLI to ask whether it takes them.
+  const moved = await onEach(async (one) => {
+    const { login, open, list, settled } = window.__CARD__;
+    const asks = [];
+    window.__IPC_LOG__ = (command, args) => { asks.push(args?.force ? `${command} forced` : command); };
+    const asked = (what) => asks.filter((said) => said === what).length;
+    const button = (name) => list(one).querySelectorAll(".account-row")[2].querySelector(name);
+    const presses = {
+      add: () => document.getElementById(`${one.card}-add`).click(),
+      relogin: () => button(".account-relogin").click(),
+      pick: () => button(".account-pick").click(),
+      remove: async () => {
+        button(".account-drop").click();
+        await settled();
+        document.getElementById("ask-yes").click();
+      },
+    };
+    const said = {};
+    for (const [name, press] of Object.entries(presses)) {
+      for (const ended of ["done", "refused"]) {
+        window[one.held] = { accounts: [login("one"), login("two")], active: "one", can_add: true };
+        await open();
+        if (ended === "refused") window.__FAIL__.add(one.does[name]);
+        asks.length = 0;
+        await press();
+        await settled();
+        window.__FAIL__.delete(one.does[name]);
+        said[`${name} ${ended}`] = {
+          did: asked(one.does[name]),
+          figure: asked(`${one.figure} forced`),
+          usage: asks.some((what) => what.startsWith(one.usage)),
+          agents: asked("list_agents"),
+          verify: asked(one.verify),
+          list: asked(one.lists) > 0,
+        };
+      }
+    }
+    delete window.__IPC_LOG__;
+    return said;
+  });
+  ok(
+    "adding, signing in again, picking and removing each read the bar's figure, every account's usage and the agent rows again — once — and a refusal reads only the list; the CLI is asked about its logins after a sign-in alone",
+    every(moved, (said) => Object.entries(said).every(([press, after]) => {
+      const done = press.endsWith("done");
+      const signedIn = done && /^(add|relogin)/.test(press);
+      return after.did === 1 && after.figure === (done ? 1 : 0) && after.usage === done &&
+        after.agents === (done ? 1 : 0) && after.verify === (signedIn ? 1 : 0) && (done || after.list);
+    })),
+    JSON.stringify(moved),
   );
 
   await page.close();
