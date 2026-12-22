@@ -27616,6 +27616,11 @@ mod tests {
                 "pub(crate) fn codex_usage(",
                 "codex_account_switched(&app, &state,",
             ),
+            // Signing the machine's own Codex login in again, or out.
+            (
+                "fn change_own_codex_login(",
+                "announce_account_switch(state, Provider::OpenAi)",
+            ),
         ] {
             let body = block_after(usage, door);
             assert!(

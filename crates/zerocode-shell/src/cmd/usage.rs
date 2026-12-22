@@ -1081,8 +1081,9 @@ pub(crate) fn apply_codex_account_switch(
 /// after. What a pane renewed goes home first: left there it counts as somebody
 /// else's once the login has changed, and new panes go on running as them. What
 /// the login became is put there at once, because a zo runs on the copy it finds
-/// there and asks nobody to fill it. The bar's figure is dropped where it was this
-/// login's: a saved account in use has not moved.
+/// there and asks nobody to fill it. Where it is the login in use, the bar's figure
+/// is dropped and the zo panes already open are told: a zo holds the login it was
+/// started with until then. A saved account in use has not moved.
 fn change_own_codex_login(
     state: &AppState,
     change: impl FnOnce() -> Result<(), String>,
@@ -1099,6 +1100,7 @@ fn change_own_codex_login(
     in_step();
     if active_codex_account_id(state.config_root()).is_none() {
         clear_codex_usage_cache(state.local_data_root());
+        announce_account_switch(state, Provider::OpenAi);
     }
     Ok(())
 }
