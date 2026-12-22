@@ -3958,6 +3958,30 @@ await test("enter_in_a_field_sends_the_form_a_persons_enter_sends_and_a_walks_is
   } finally { await forms.close(); }
 });
 
+/* Every recording saved before the door's Enter sent a form goes on to press the send
+ * button itself. Its page may stay where it is, so both would send it twice. */
+await test("a_recordings_enter_is_its_keys_alone_and_the_button_it_presses_next_sends_the_form_once", async () => {
+  const page = await browser.newPage();
+  try {
+    await page.setContent(`
+      <form id="pay"><input id="amount"><button id="send">송금하기</button></form>
+      <script>
+        window.sent = 0; window.keys = [];
+        for (const kind of ["keydown", "keypress", "keyup"]) document.addEventListener(kind, (event) => window.keys.push(kind + " " + event.key), true);
+        document.addEventListener("submit", (event) => { event.preventDefault(); window.sent += 1; }, true);
+      </script>`);
+    const { writes, ...press } = pagePress("enter");
+    const enter = await evalJson(page, script({ selector: "#amount", writes, press, keysOnly: true }, rustBody("KEY_PRESS_BODY")));
+    const afterEnter = await page.evaluate(() => ({ sent: window.sent, keys: window.keys }));
+    assert(enter.ok && afterEnter.sent === 0, "a recording's Enter sent the form", { enter, afterEnter });
+    assert(JSON.stringify(afterEnter.keys) === JSON.stringify(["keydown Enter", "keypress Enter", "keyup Enter"]), "its keys went unheard", afterEnter);
+    const pressed = await evalJson(page, script({ selector: "#send" }, rustBody("CLICK_BODY")));
+    const sent = await page.evaluate(() => window.sent);
+    assert(pressed.ok && sent === 1, "the recording sent its form twice", { pressed, sent });
+    return "Enter, then the button: sent once";
+  } finally { await page.close(); }
+});
+
 await test("a_key_that_writes_is_held_at_a_password_field_before_its_first_event_and_enter_is_not", async () => {
   const secret = await browser.newPage();
   try {

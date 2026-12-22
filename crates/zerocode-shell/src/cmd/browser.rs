@@ -4379,6 +4379,7 @@ pub(crate) async fn automate_press(
                 "selector": press.selector,
                 "writes": keys.writes.as_str(),
                 "press": keys,
+                "keysOnly": !crate::computer_use::confirm::enter_sends(),
             });
             // As a press by selector (`press`): held on a walk.
             if let Some(held) = crate::computer_use::confirm::held_on_this_walk() {
@@ -4477,11 +4478,13 @@ if (request.writes !== "nothing" && secureField) {
 // a one-line field when the page leaves the key alone is done below: the form's
 // first submit button is pressed, or, with none and no other such field, the
 // form is sent. That button is read before the first key: on a walk, one that
-// says it pays is held as a press on it is (`zcHeldPress`).
+// says it pays is held as a press on it is (`zcHeldPress`). A recording's Enter
+// is its keys alone (`enter_sends`).
 const press = request.press;
 const oneLine = (el) => String(el.tagName).toLowerCase() === "input"
   && /^(text|search|tel|url|email|password|date|month|week|time|datetime-local|number)$/.test(el.type);
-const form = press.key.key === "Enter" && !press.held.length && oneLine(target) ? target.form : null;
+const form = !request.keysOnly && press.key.key === "Enter" && !press.held.length && oneLine(target)
+  ? target.form : null;
 const button = form && [...form.getRootNode().querySelectorAll("button, input")]
   .find((el) => el.form === form && /^(submit|image)$/.test(el.type));
 const heldPress = button && zcHeldPress(button, request.held);

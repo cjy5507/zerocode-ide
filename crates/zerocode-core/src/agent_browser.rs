@@ -2219,7 +2219,7 @@ pub fn usage() -> String {
         "  zerocode-browser type <label> <css> --value-stdin",
         "                                             값은 stdin에서 — 비밀번호 칸에 쓰는 유일한 길 (setter만, 되읽기 없음)",
         "  zerocode-browser press <label> <key> [css]",
-        "                                             키 하나를 keydown→keypress→keyup으로 (이름은 zerocode-computer press-key와 같음: enter·tab·escape·left|right|up|down·shift+tab·cmdorctrl+a·한 글자) — css가 있으면 그 요소에 먼저 초점, 없으면 지금 초점을 가진 요소에; 글자를 쓰는 키는 비밀번호 칸에서 거절. 한 줄 칸의 enter는 사람의 Enter처럼 그 칸의 양식을 제출",
+        "                                             키 하나를 keydown→keypress→keyup으로 (이름은 zerocode-computer press-key와 같음: enter·tab·escape·left|right|up|down·shift+tab·cmdorctrl+a·한 글자) — css가 있으면 그 요소에 먼저 초점, 없으면 지금 초점을 가진 요소에; 글자를 쓰는 키는 비밀번호 칸에서 거절. 한 줄 칸의 enter는 사람의 Enter처럼 그 칸의 양식을 제출(녹화를 다시 걷는 recipe-run에서는 키만)",
         "  zerocode-browser click <label> --at <x>,<y>",
         "                                             screenshot 사진의 픽셀 좌표를 누름 — 번호가 없는 캔버스(웹 스프레드시트의 칸)용; 배율·확대·스크롤은 페이지가 맞춤",
         "  zerocode-browser wait <label> <css> [timeout-ms]",

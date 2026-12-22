@@ -130,6 +130,8 @@ impl Asking {
 tokio::task_local! {
     /// The kinds a walk's browser step leaves unpressed ([`holding`]).
     static HELD: Policy;
+    /// Whether a walk's browser step is a recording's ([`recorded`]).
+    static RECORDED: bool;
 }
 
 /// Run `step` — a browser step of a walk — with a press it makes told the
@@ -138,6 +140,22 @@ tokio::task_local! {
 /// ask, so the page itself reads what the control says before it presses.
 pub async fn holding<T>(held: Policy, step: impl std::future::Future<Output = T>) -> T {
     HELD.scope(held, step).await
+}
+
+/// Run `step` — a browser step of a walk — as a recording's when `replays`
+/// says it is one ([`enter_sends`]).
+pub async fn recorded<T>(replays: bool, step: impl std::future::Future<Output = T>) -> T {
+    RECORDED.scope(replays, step).await
+}
+
+/// Whether an Enter also sends its field's form, as a person's does: every
+/// one but a recording's. A recording saved while the door's Enter was its
+/// keys alone goes on to press the send button itself, so a page that stays
+/// where it is would be sent twice — and a Flow's transfer, before the gate
+/// that stands at its money step.
+#[must_use]
+pub fn enter_sends() -> bool {
+    !RECORDED.try_with(|replays| *replays).unwrap_or(false)
 }
 
 /// What a browser press is told on such a walk: each kind held, with its

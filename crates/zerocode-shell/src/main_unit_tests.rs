@@ -41442,6 +41442,38 @@ fn asked_flow_document(policy: &str) -> String {
     )
 }
 
+/// A recording's Enter is its keys alone: one saved while the door's Enter
+/// sent nothing presses the send button itself next, and a Flow's money gate
+/// stands before that press, not before the Enter. Every other Enter — an
+/// agent's, a goal walk's — sends its field's form.
+#[tokio::test]
+async fn a_recordings_enter_sends_no_form_and_every_other_enter_does() {
+    use crate::computer_use::confirm::{enter_sends, recorded};
+
+    assert!(enter_sends(), "an agent's own Enter");
+    assert!(
+        !recorded(true, async { enter_sends() }).await,
+        "a recording's Enter"
+    );
+    assert!(
+        recorded(false, async { enter_sends() }).await,
+        "a goal walk's Enter"
+    );
+    assert!(enter_sends(), "the step is over");
+
+    let looped = block_after(shipped_backend(), "async fn computer_loop(");
+    let roads = &looped[looped.find("RecipeRoads::new(").expect("the walk's roads")..];
+    let browser = &roads[roads.find("RecipeTool::Browser =>").expect("its browser road")..];
+    let recording = browser
+        .find("computer_use::confirm::recorded(")
+        .expect("a browser step says whether it is a recording's");
+    assert!(
+        recording < browser.find("browser_step(").expect("the step")
+            && browser[recording..].contains("!= zerocode_core::computer_use::ComputerMethod::Walk"),
+        "a recipe's browser step is run as an agent's own"
+    );
+}
+
 /// A browser press of a walk is told the words its kinds are held by — on a
 /// walk nobody is watching a payment, a transfer and a deletion, whatever the
 /// person's settings ask about, and on any other the kinds they ask about —

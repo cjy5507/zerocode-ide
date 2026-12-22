@@ -4017,12 +4017,16 @@ pub(super) async fn computer_loop(
                                     )
                                 }
                                 zerocode_core::computer_recipe::RecipeTool::Browser => {
-                                    let stepping = browser_step(
-                                        &app,
-                                        pane.as_deref(),
-                                        dir.as_deref(),
-                                        step,
-                                        logged,
+                                    let stepping = computer_use::confirm::recorded(
+                                        command.method
+                                            != zerocode_core::computer_use::ComputerMethod::Walk,
+                                        browser_step(
+                                            &app,
+                                            pane.as_deref(),
+                                            dir.as_deref(),
+                                            step,
+                                            logged,
+                                        ),
                                     );
                                     // The browser's presses have no helper
                                     // to hand one back: the page reads the
