@@ -3333,11 +3333,6 @@ mod tests {
             .collect()
     }
 
-    /// A line's inline payloads step aside (t-6323 A8): each base64 run under
-    /// `data` or `base64` becomes a place in the file — `"<offset>:<len>"`
-    /// counted from where the bytes began — and the line around it is still
-    /// the JSON it was. A short run, a quote escaped inside a string and a
-    /// line with nothing to set aside are left as they are.
     #[test]
     fn an_error_where_the_answer_goes_says_which_error_it_is() {
         let line = |marks: &str| {
@@ -3364,6 +3359,11 @@ mod tests {
         assert_eq!(kind(r#","error":"rate_limit""#), None);
     }
 
+    /// A line's inline payloads step aside (t-6323 A8): each base64 run under
+    /// `data` or `base64` becomes a place in the file — `"<offset>:<len>"`
+    /// counted from where the bytes began — and the line around it is still
+    /// the JSON it was. A short run, a quote escaped inside a string and a
+    /// line with nothing to set aside are left as they are.
     #[test]
     fn a_lines_payloads_step_aside_and_leave_their_place_in_the_file() {
         let payload = "iVBORw0KGgo".repeat(40);
