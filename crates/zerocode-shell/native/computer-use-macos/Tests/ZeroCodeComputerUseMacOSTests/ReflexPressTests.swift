@@ -35,6 +35,40 @@ final class KeyRouting: ReflexInputBoundary, @unchecked Sendable {
     }
 }
 
+/// A boundary that allows every point, sends keys to the run's app (pid
+/// 4 242) and answers `shown` for what a Return or an Enter would press
+/// (t-120197), keeping the order it was asked in.
+final class KeyLabelling: ReflexInputBoundary, @unchecked Sendable {
+    private let lock = NSLock()
+    private let shown: String?
+    private var asked: [String] = []
+
+    init(_ shown: String?) { self.shown = shown }
+
+    func refusal(_ input: ReflexLeaseInput, at point: SmoothPointerPath.Point) -> String? { nil }
+
+    func keyRoute(maxWaitNs: UInt64) -> ReflexKeyRoute {
+        lock.lock()
+        defer { lock.unlock() }
+        asked.append("keyRoute")
+        return .process(4_242)
+    }
+
+    func keyLabel() -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        asked.append("keyLabel")
+        return shown
+    }
+
+    /// What it was asked, in order.
+    var calls: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return asked
+    }
+}
+
 extension LeafRig {
     /// The rig's runner with `boundary` in place of one that asks nothing.
     func runner(boundary: any ReflexInputBoundary) throws -> ReflexLeafRunner {
@@ -48,6 +82,14 @@ extension LeafRig {
             boundary: boundary,
             deadlineNs: .max
         )
+    }
+
+    /// A newer capture, just delivered, on which the ball's detector sees nothing.
+    func vacant(_ seq: UInt64) {
+        let frame = ReflexFixtures.frame(capture: seq, capturedNs: clock.nowNs(), deliveredNs: clock.nowNs(), owner: token.id)
+        let nothing = ReflexObservation(detector_id: "ball", frame: ReflexFrameRef(frame)!, unknown: nil, value: 0, target: nil,
+                                        scale: ReflexScale(numerator: 1, denominator: 1), cells: nil, samples: 64)
+        sightings.publish(ReflexFixtures.seen(frame, nothing))
     }
 
     /// Every sleep of the leaf shows the ball on a newer capture, of track
@@ -502,6 +544,228 @@ final class ReflexPressTests: XCTestCase {
         XCTAssertTrue(early.poster.events.allSatisfy { $0.event.kind == .pointerMove })
     }
 
+    // MARK: the last step is the person's (t-120197)
+
+    /// The rig's runner holding its presses to `boundary` and to the words a
+    /// start carries.
+    private func guarded(_ rig: LeafRig, _ boundary: LabelledBoundary) throws -> ReflexLeafRunner {
+        var runner = try rig.runner(boundary: boundary)
+        runner.confirmWords = ReflexFixtures.confirmWords
+        return runner
+    }
+
+    /// (가) A click whose point shows a payment control is held for the
+    /// person: the leaf ends `confirm` before its press — nothing pressed,
+    /// nothing held — and the receipt names the kind and the label, and what
+    /// reading it took.
+    func test_a_click_on_a_payment_control_is_held_for_the_person() throws {
+        let rig = try LeafRig()
+        rig.decide()
+        rig.showBall()
+        let boundary = LabelledBoundary("Place order")
+        boundary.during = { rig.clock.set(rig.clock.nowNs() + 3_000_000) }
+        let receipt = try guarded(rig, boundary).run(LeafRig.click, index: 0)
+        XCTAssertEqual(receipt.outcome, .confirm)
+        XCTAssertFalse(rig.poster.moves.isEmpty, "the glide went")
+        XCTAssertTrue(rig.poster.presses.isEmpty, "nothing pressed")
+        XCTAssertTrue(rig.poster.releases.isEmpty)
+        XCTAssertEqual(rig.hand.snapshot.held, [])
+        XCTAssertNil(receipt.downHostNs)
+        XCTAssertEqual(receipt.confirm, ReflexConfirmHold(kind: "payment", label: "Place order"))
+        XCTAssertEqual(receipt.reason, "payment: Place order")
+        XCTAssertEqual(receipt.confirmReadNs, 3_000_000, "what reading the label took")
+        XCTAssertEqual(boundary.points.count, 1, "read once, where it would press")
+    }
+
+    /// (나) A control a person does not confirm is pressed, where its label
+    /// was read; the receipt says a label was read and nothing was held.
+    func test_a_click_on_an_ordinary_control_is_pressed_where_its_label_was_read() throws {
+        let rig = try LeafRig()
+        rig.decide()
+        rig.showBall()
+        let boundary = LabelledBoundary("Next")
+        let receipt = try guarded(rig, boundary).run(LeafRig.click, index: 0)
+        XCTAssertEqual(receipt.outcome, .done)
+        XCTAssertEqual(rig.poster.presses.count, 1)
+        XCTAssertEqual(rig.poster.releases.count, 1)
+        XCTAssertEqual(boundary.points, rig.poster.presses.map { SmoothPointerPath.Point(x: $0.x, y: $0.y) },
+                       "read where it pressed")
+        XCTAssertNil(receipt.confirm)
+        XCTAssertNil(receipt.reason)
+        XCTAssertEqual(receipt.confirmReadNs, 0, "read, in no time on the rig's clock")
+    }
+
+    /// (다) A drag whose `from` shows a delete control presses nothing — no
+    /// button goes down — and `to` is never read; one whose `to` does is held
+    /// the same way, both ends read before the press.
+    func test_a_drag_onto_or_from_a_delete_control_is_held_for_the_person() throws {
+        let from = try LeafRig()
+        from.decide()
+        from.showBall()
+        let atFrom = LabelledBoundary("Delete")
+        let held = try guarded(from, atFrom).run(box, index: 0)
+        XCTAssertEqual(held.outcome, .confirm)
+        XCTAssertFalse(from.poster.moves.isEmpty, "the glide to `from` went")
+        XCTAssertTrue(from.poster.events.allSatisfy { $0.event.kind == .pointerMove }, "no press")
+        XCTAssertEqual(from.hand.snapshot.held, [])
+        XCTAssertEqual(held.confirm, ReflexConfirmHold(kind: "delete", label: "Delete"))
+        XCTAssertEqual(atFrom.points.count, 1, "held at `from`; `to` not read")
+
+        let to = try LeafRig()
+        to.decide()
+        to.showBall()
+        let atTo = LabelledBoundary("Photo", "Move to the bin — remove")
+        let dropped = try guarded(to, atTo).run(box, index: 0)
+        XCTAssertEqual(dropped.outcome, .confirm)
+        XCTAssertTrue(to.poster.events.allSatisfy { $0.event.kind == .pointerMove }, "no press")
+        XCTAssertEqual(to.hand.snapshot.held, [])
+        XCTAssertEqual(dropped.confirm?.kind, "delete")
+        XCTAssertEqual(atTo.points.count, 2, "both ends read before the press")
+    }
+
+    /// (라) A point whose label cannot be read holds nothing: the press goes,
+    /// as a verb's press does when its point shows none.
+    func test_a_click_whose_label_cannot_be_read_is_pressed() throws {
+        let rig = try LeafRig()
+        rig.decide()
+        rig.showBall()
+        let boundary = LabelledBoundary(nil)
+        let receipt = try guarded(rig, boundary).run(LeafRig.click, index: 0)
+        XCTAssertEqual(receipt.outcome, .done)
+        XCTAssertEqual(rig.poster.presses.count, 1)
+        XCTAssertEqual(boundary.points.count, 1, "it was asked")
+        XCTAssertNil(receipt.confirm)
+    }
+
+    /// The label is read before the boundary is asked where the press goes
+    /// (t-120197): the window server's answer — whose window the click lands
+    /// on — stays the last word before the press, as it was before any label
+    /// was read. A drag reads both its ends first.
+    func test_the_label_is_read_before_the_boundary_is_asked_where_it_presses() throws {
+        let click = try LeafRig()
+        click.decide()
+        click.showBall()
+        let clicked = LabelledBoundary("Next")
+        XCTAssertEqual(try guarded(click, clicked).run(LeafRig.click, index: 0).outcome, .done)
+        XCTAssertEqual(clicked.calls, ["refusal", "label", "refusal"], "where it goes, the label, then where it presses")
+
+        let drag = try LeafRig()
+        drag.decide()
+        drag.showBall()
+        let dragged = LabelledBoundary("Photo", "Album")
+        XCTAssertEqual(try guarded(drag, dragged).run(box, index: 0).outcome, .done)
+        XCTAssertEqual(dragged.calls, ["refusal", "refusal", "label", "label", "refusal"],
+                       "both ends, both labels, then where it presses")
+    }
+
+    /// Return as the helper's key table codes it.
+    private var returnLeaf: ReflexLeaf {
+        ReflexLeaf(ruleId: "assign", actionId: "enter1", kind: .key, detector: "ball",
+                   press: ReflexPress(chord: KeyMapKeyboard().chord(key: "return", modifiers: []), key: "return", modifiers: []))
+    }
+
+    /// The rig's runner holding its keys to `boundary` and to the words a start carries.
+    private func guardedKeys(_ rig: LeafRig, _ boundary: KeyLabelling) throws -> ReflexLeafRunner {
+        var runner = try rig.runner(boundary: boundary)
+        runner.confirmWords = ReflexFixtures.confirmWords
+        return runner
+    }
+
+    /// (가) for a key (t-120197): a Return whose window's default button is a
+    /// payment is held for the person — no key and no modifier go — and the
+    /// receipt names the line that answered. It is held before the capture is
+    /// awaited, and before the last word on where the key goes.
+    func test_a_return_on_a_payment_default_button_is_held_for_the_person() throws {
+        let rig = try LeafRig()
+        rig.decide()
+        rig.showBall()
+        let boundary = KeyLabelling("Search\nPlace order")
+        let receipt = try guardedKeys(rig, boundary).run(returnLeaf, index: 0)
+        XCTAssertEqual(receipt.outcome, .confirm)
+        XCTAssertTrue(rig.poster.events.isEmpty, "no key, no modifier")
+        XCTAssertEqual(rig.hand.snapshot.held, [])
+        XCTAssertEqual(receipt.confirm, ReflexConfirmHold(kind: "payment", label: "Place order"), "the line that answered")
+        XCTAssertEqual(receipt.reason, "payment: Place order")
+        XCTAssertEqual(receipt.kind, .key)
+        XCTAssertEqual(receipt.key, "return")
+        XCTAssertNotNil(receipt.confirmReadNs)
+        XCTAssertEqual(boundary.calls, ["keyRoute", "keyLabel"])
+    }
+
+    /// (나) and (마) for a key: a Return whose default button is an ordinary
+    /// one goes to the run's app, its labels read before the capture and
+    /// where it goes asked last.
+    func test_a_return_on_an_ordinary_default_button_goes() throws {
+        let rig = try LeafRig()
+        rig.decide()
+        rig.showBall()
+        let boundary = KeyLabelling("Search\nNext")
+        let receipt = try guardedKeys(rig, boundary).run(returnLeaf, index: 0)
+        XCTAssertEqual(receipt.outcome, .done)
+        XCTAssertEqual(rig.poster.events.count, 2, "the key down and up")
+        XCTAssertEqual(Set(rig.poster.events.map(\.event.route)), [.process(4_242)])
+        XCTAssertNil(receipt.confirm)
+        XCTAssertEqual(receipt.confirmReadNs, 0, "read, in no time on the rig's clock")
+        XCTAssertEqual(boundary.calls, ["keyRoute", "keyLabel", "keyRoute"], "the labels before the last word on where it goes")
+    }
+
+    /// (다) for a key: a key that presses no default button reads nothing.
+    func test_a_key_that_is_no_return_reads_no_label() throws {
+        let rig = try LeafRig()
+        rig.decide()
+        rig.showBall()
+        let boundary = KeyLabelling("Place order")
+        let receipt = try guardedKeys(rig, boundary).run(keyLeaf(ctrlOne), index: 0)
+        XCTAssertEqual(receipt.outcome, .done)
+        XCTAssertEqual(rig.poster.events.count, 4, "ctrl+1 down and up")
+        XCTAssertEqual(boundary.calls, ["keyRoute", "keyRoute"])
+        XCTAssertNil(receipt.confirmReadNs)
+    }
+
+    /// (라) for a key: a Return whose focus and default button show nothing
+    /// goes, as a verb's key does.
+    func test_a_return_whose_labels_cannot_be_read_goes() throws {
+        let rig = try LeafRig()
+        rig.decide()
+        rig.showBall()
+        let boundary = KeyLabelling(nil)
+        let receipt = try guardedKeys(rig, boundary).run(returnLeaf, index: 0)
+        XCTAssertEqual(receipt.outcome, .done)
+        XCTAssertEqual(rig.poster.events.count, 2)
+        XCTAssertEqual(boundary.calls, ["keyRoute", "keyLabel", "keyRoute"])
+        XCTAssertNil(receipt.confirm)
+    }
+
+    /// A run the window sent no words with guards no kind and reads no label:
+    /// its receipt says none was read.
+    func test_a_run_with_no_words_reads_no_label() throws {
+        let rig = try LeafRig()
+        rig.decide()
+        rig.showBall()
+        let boundary = LabelledBoundary("Place order")
+        let receipt = try rig.runner(boundary: boundary).run(LeafRig.click, index: 0)
+        XCTAssertEqual(receipt.outcome, .done)
+        XCTAssertEqual(rig.poster.presses.count, 1)
+        XCTAssertTrue(boundary.points.isEmpty)
+        XCTAssertNil(receipt.confirmReadNs)
+    }
+
+    /// Reading the label takes its time, as the window server's answer does,
+    /// and what became known meanwhile is read before the press: a capture
+    /// that came while it was read and no longer shows the target presses
+    /// nothing.
+    func test_a_target_gone_while_its_label_was_read_is_not_pressed() throws {
+        let rig = try LeafRig()
+        rig.decide()
+        rig.showBall()
+        let boundary = LabelledBoundary("Next")
+        boundary.during = { rig.vacant(99) }
+        let receipt = try guarded(rig, boundary).run(LeafRig.click, index: 0)
+        XCTAssertEqual(receipt.outcome, .moved)
+        XCTAssertTrue(rig.poster.presses.isEmpty)
+        XCTAssertEqual(boundary.points.count, 1)
+    }
+
     // MARK: the helper's codes
 
     /// The key verbs and a reflex key post one sequence (`KeyChordStroke`): each
@@ -639,6 +903,83 @@ final class ReflexPressTests: XCTestCase {
         XCTAssertEqual(receipt["kind"] as? String, "key")
         XCTAssertEqual(receipt["key"] as? String, "q")
         XCTAssertEqual(receipt["outcome"] as? String, "done")
+    }
+
+    /// The words a start carries reach its run (t-120197): a click on a
+    /// payment control, its label read by the desktop's boundary in the run's
+    /// app, is not pressed; the run ends on `confirmation_required`, and both
+    /// its status and the receipt say the press as `<kind>: <label>`, the
+    /// receipt what reading it took.
+    func test_a_host_run_holds_a_payment_press_for_the_person() throws {
+        let rig = HostRig()
+        defer { rig.restore() }
+        let readIn = Box<pid_t>()
+        ReflexRuntimeHost.parts.boundary = { scope in
+            DesktopRunBoundary(scope: scope, owner: { _ in scope.pid }, isOwn: { _ in false }, started: { _ in 1 },
+                               labelAt: { _, pid in
+                                   readIn.value = pid
+                                   return "Buy now"
+                               })
+        }
+        _ = try HostStart(runId: "held", plan: HostRig.clickWire(maxFires: 1), hand: rig.host.hand,
+                          confirmGuard: ReflexFixtures.confirmWords).start()
+        defer { _ = ReflexRuntimeHost.stop(run: "held", reason: StopReason.request) }
+        rig.show(.ball(track: 5, box: LiveRig.box))
+        XCTAssertTrue(eventually { ReflexRuntimeHost.status(run: "held")["state"] as? String == "stopped" })
+        let status = ReflexRuntimeHost.status(run: "held")
+        XCTAssertEqual(status["reason"] as? String, ReflexRunReason.confirmationRequired)
+        XCTAssertEqual(status["confirm"] as? String, "payment: Buy now")
+        let receipt = try XCTUnwrap((ReflexRuntimeHost.receipts(run: "held", after: 0)["receipts"] as? [[String: Any]])?.first)
+        XCTAssertEqual(receipt["outcome"] as? String, "confirm")
+        XCTAssertEqual(receipt["confirm"] as? String, "payment: Buy now")
+        XCTAssertEqual(receipt["reason"] as? String, "payment: Buy now")
+        XCTAssertNotNil(receipt["confirmReadNs"] as? UInt64, "what reading the label took")
+        XCTAssertEqual(readIn.value, 4_242, "read in the run's app")
+        XCTAssertTrue(rig.host.poster.presses.isEmpty, "nothing pressed")
+    }
+
+    /// Through the helper's host, a Return on a delete default button ends
+    /// the run (t-120197): what it would press is read by the desktop's
+    /// boundary in the run's app, no key goes, and the run stops on
+    /// `confirmation_required`, its status and its receipt naming the press.
+    func test_a_host_run_holds_a_return_on_a_delete_default_button() throws {
+        let rig = HostRig()
+        defer { rig.restore() }
+        let readIn = Box<pid_t>()
+        ReflexRuntimeHost.parts.boundary = { scope in
+            DesktopRunBoundary(scope: scope, owner: { _ in scope.pid }, isOwn: { _ in false }, started: { _ in 1 },
+                               keyLabelIn: { pid in
+                                   readIn.value = pid
+                                   return "Delete"
+                               })
+        }
+        rig.host.sleeper.onSleep = { [weak rig] _, _ in
+            guard let rig else { return }
+            rig.host.clock.set(rig.host.clock.nowNs() + 1_000_000)
+            rig.show(.ball(track: 5, box: LiveRig.box))
+        }
+        let wire = try ReflexFixtures.wire { object in
+            object["macros"] = [["id": "tap", "repeat": 1, "actions": [["id": "enter1", "kind": "key", "target": "ball", "key": "return"]]]]
+            var rules = object["rules"] as! [[String: Any]]
+            rules[0]["max_fires"] = 1
+            rules[0]["cooldown_ms"] = 0
+            rules[0]["predicate"] = ["op": "eq", "value": 1]
+            object["rules"] = rules
+        }
+        _ = try HostStart(runId: "held-key", plan: wire, hand: rig.host.hand, confirmGuard: ReflexFixtures.confirmWords).start()
+        defer { _ = ReflexRuntimeHost.stop(run: "held-key", reason: StopReason.request) }
+        rig.show(.ball(track: 5, box: LiveRig.box))
+        XCTAssertTrue(eventually { ReflexRuntimeHost.status(run: "held-key")["state"] as? String == "stopped" })
+        let status = ReflexRuntimeHost.status(run: "held-key")
+        XCTAssertEqual(status["reason"] as? String, ReflexRunReason.confirmationRequired)
+        XCTAssertEqual(status["confirm"] as? String, "delete: Delete")
+        let receipt = try XCTUnwrap((ReflexRuntimeHost.receipts(run: "held-key", after: 0)["receipts"] as? [[String: Any]])?.first)
+        XCTAssertEqual(receipt["outcome"] as? String, "confirm")
+        XCTAssertEqual(receipt["kind"] as? String, "key")
+        XCTAssertEqual(receipt["confirm"] as? String, "delete: Delete")
+        XCTAssertEqual(readIn.value, 4_242, "read in the run's app")
+        let keys = rig.host.poster.events.filter { if case .key = $0.event.kind { return true } else { return false } }
+        XCTAssertTrue(keys.isEmpty, "no key went")
     }
 
     /// A start whose key the helper's own table cannot code is refused before

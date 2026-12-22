@@ -475,6 +475,14 @@ impl Aim {
     }
 }
 
+/// Whether a line of a look's tree is a wrapper with no words of its own: its
+/// number, and the word every nameless group is called by.
+fn says_nothing(line: &str) -> bool {
+    line.trim()
+        .trim_start_matches(|digit: char| digit.is_ascii_digit())
+        == " container"
+}
+
 /// The screen a marked look answered with, and the id that look handed out.
 /// Pure: the two surfaces' answers differ in shape and this is the one place
 /// that knows how.
@@ -537,6 +545,7 @@ pub fn screen_of(aim: &Aim, said: &Value) -> Option<(Screen, String)> {
                             .and_then(Value::as_str)
                             .unwrap_or_default()
                             .lines()
+                            .filter(|line| !says_nothing(line))
                             .chain(
                                 marks
                                     .get("text")
@@ -673,6 +682,13 @@ pub struct GoalWorld<'a, Road> {
     /// settled on — the walk alone, so a count proves they are there and a
     /// zero proves nothing.
     counted: Option<u64>,
+    /// A window's last look, whole: what the check after a press tells a
+    /// window still showing what the press was made on by.
+    last: Option<Screen>,
+    /// Whether a look of this window says how many of its controls show the
+    /// caller's words. Until one answers without saying, the check for them
+    /// is the look the next step takes ([`Self::counted_look`]).
+    look_counts: bool,
     /// The look a reach check took after a press whose screen settled, kept
     /// for the step that looks next: the screen is still, so one tree read
     /// serves both (t-6385).
@@ -785,6 +801,8 @@ impl<'a, Road> GoalWorld<'a, Road> {
             unsettled: None,
             settling: false,
             counted: None,
+            last: None,
+            look_counts: true,
             kept: None,
             seen: None,
             earned: None,
@@ -1178,6 +1196,18 @@ impl<'a, Road> GoalWorld<'a, Road> {
             self.kept = said.as_ref().and_then(|said| screen_of(&self.aim, said));
             return Some(count.is_some_and(|count| count > 0));
         }
+        if self.look_counts && !self.pixels && matches!(self.aim, Aim::App { .. }) {
+            let counted = self.counted_look();
+            // Words that do not stand cost no read of their own. Words that
+            // do, and a look that did not count them, are `wait-for`'s to say
+            // as ever: its line is the check the run's log keeps. A window
+            // that turned out to have nothing but its pixels to read is
+            // unknown here: the look that takes this one asks them what stood
+            // there before.
+            if counted == Some(false) || self.pixels {
+                return counted;
+            }
+        }
         let mut argv = self.aim.reached_argv(&until);
         self.window_argv(&mut argv);
         self.background_argv(&mut argv);
@@ -1218,6 +1248,140 @@ impl<'a, Road> GoalWorld<'a, Road> {
         }
     }
 
+    /// The caller's words counted in the look the next step takes: one read of
+    /// the window where a `wait-for` and that look read it twice (0.30 s and
+    /// 0.32 s of a 1.14 s step, 2026-12-22). A window that still shows what
+    /// the press was made on is read once more, since its change may be on
+    /// the way. `None` when no look came, or when it did not count.
+    fn counted_look(&mut self) -> Option<bool>
+    where
+        Road: FnMut(RecipeTool, &[String], &[String]) -> TeamAnswer,
+    {
+        let mut read_again = self.last.is_some();
+        loop {
+            self.kept = None;
+            let (screen, look, count) = self.read_screen().ok()?;
+            let as_it_was = self.last.as_ref().is_some_and(|was| was.same_as(&screen));
+            self.kept = Some((screen, look));
+            let stands = count? > 0;
+            if stands || !as_it_was || !std::mem::take(&mut read_again) {
+                return Some(stands);
+            }
+        }
+    }
+
+    /// Take a screen as the walk's look: what a press names, the fields an
+    /// entry may be made in, and what the next check tells a change by.
+    fn looked(&mut self, screen: Screen, look: String) -> Screen
+    where
+        Road: FnMut(RecipeTool, &[String], &[String]) -> TeamAnswer,
+    {
+        self.look = look;
+        self.seen = self.remember_fields(&screen);
+        // The first look that read a field opens the value seat's road, so a
+        // first entry is written over a connection the judgment's own wait
+        // has already paid for.
+        if !self.warmed
+            && self.types()
+            && let Some(writer) = &self.writer
+        {
+            writer.warm();
+            self.warmed = true;
+        }
+        if self.until.is_some() && matches!(self.aim, Aim::App { .. }) {
+            self.last = Some(screen.clone());
+        }
+        screen
+    }
+
+    /// One read of the surface as a look: the screen, the look's id and, when
+    /// it was asked to count them ([`Self::look_counts`]), how many controls
+    /// show the caller's words.
+    fn read_screen(&mut self) -> Result<(Screen, String, Option<u64>), Missed>
+    where
+        Road: FnMut(RecipeTool, &[String], &[String]) -> TeamAnswer,
+    {
+        let (said, mut screen, look, asked) = loop {
+            let mut argv = self.aim.look_argv();
+            self.window_argv(&mut argv);
+            self.background_argv(&mut argv);
+            let counts = self.look_counts && !self.pixels && matches!(self.aim, Aim::App { .. });
+            let until = self.until.clone().filter(|_| counts);
+            if self.pixels {
+                argv.push("--ocr".into());
+            } else if let Some(until) = &until {
+                argv.extend(["--text".to_string(), until.clone()]);
+            }
+            let answer = read_unjudged(self.road, self.aim.tool(), &argv);
+            let Some(said) = answer_value(&answer) else {
+                let missed = missed_of(&answer);
+                if self.drive
+                    && !self.pixels
+                    && matches!(self.aim, Aim::App { .. })
+                    && missed.reason == walk_words::EMPTY_TREE
+                {
+                    self.pixels = true;
+                    continue;
+                }
+                return Err(missed);
+            };
+            self.pixels |= said.pointer("/marks/perception").and_then(Value::as_str)
+                == Some("accessibility+ocr");
+            // A CLI answer is `{ ok, result }` when it went through the door's
+            // envelope and the bare answer when it did not; both are read here so
+            // the walk is not one envelope's prisoner.
+            let screen = screen_of(&self.aim, &said);
+            if self.strayed(&said, screen.is_some()) {
+                return Err(Missed::said(walk_words::WINDOW_LOST));
+            }
+            let Some((screen, look)) = screen else {
+                let missed = unnumbered(&said);
+                if self.drive
+                    && !self.pixels
+                    && matches!(self.aim, Aim::App { .. })
+                    && missed.reason == walk_words::EMPTY_TREE
+                {
+                    self.pixels = true;
+                    continue;
+                }
+                return Err(missed);
+            };
+            break (said, screen, look, until.is_some());
+        };
+        self.scroll_window = (|| {
+            let window = said.pointer("/tree/window")?;
+            let identifier = window.get("id")?.as_u64()?;
+            let width = window.get("width")?.as_f64()?;
+            let height = window.get("height")?.as_f64()?;
+            (identifier > 0
+                && width.is_finite()
+                && height.is_finite()
+                && width > 0.0
+                && height > 0.0)
+                .then_some((identifier, width, height))
+        })();
+        if matches!(self.aim, Aim::Pane { .. }) {
+            screen.at = self.page.clone();
+        }
+        if said.pointer("/tree/text").and_then(Value::as_str).is_none()
+            && screen.shows.is_empty()
+            && let Some(mut argv) = self.aim.shows_argv()
+        {
+            self.window_argv(&mut argv);
+            self.background_argv(&mut argv);
+            let answer = read_unjudged(self.road, self.aim.tool(), &argv);
+            screen.shows = answer_value(&answer)
+                .and_then(|read| Some(shows_of(read.get("text")?.as_str()?)))
+                .unwrap_or_default();
+        }
+        let count = said
+            .get(crate::emulator::checks::COUNT_KEY)
+            .and_then(Value::as_u64)
+            .filter(|_| asked);
+        self.look_counts &= !asked || count.is_some();
+        Ok((screen, look, count))
+    }
+
     /// The same world, able to save and load the device it is aimed at — an
     /// Android AVD's snapshot road, or a test's stand-in. A world aimed at
     /// anything but an Android device keeps no road however it is built: a
@@ -1247,96 +1411,20 @@ where
             self.missed = Some(Missed::refused(walk_words::BACKGROUND_INTERRUPTED));
             return None;
         }
-        if let Some((screen, look)) = self.kept.take() {
-            self.look = look;
-            self.seen = self.remember_fields(&screen);
-            return Some(screen);
-        }
-        self.seen = None;
-        let (said, mut screen, look) = loop {
-            let mut argv = self.aim.look_argv();
-            self.window_argv(&mut argv);
-            self.background_argv(&mut argv);
-            if self.pixels {
-                argv.push("--ocr".into());
-            }
-            let answer = read_unjudged(self.road, self.aim.tool(), &argv);
-            let Some(said) = answer_value(&answer) else {
-                let missed = missed_of(&answer);
-                if self.drive
-                    && !self.pixels
-                    && matches!(self.aim, Aim::App { .. })
-                    && missed.reason == walk_words::EMPTY_TREE
-                {
-                    self.pixels = true;
-                    continue;
+        let (screen, look) = match self.kept.take() {
+            Some(kept) => kept,
+            None => {
+                self.seen = None;
+                match self.read_screen() {
+                    Ok((screen, look, _)) => (screen, look),
+                    Err(missed) => {
+                        self.missed = Some(self.missed_here(missed));
+                        return None;
+                    }
                 }
-                self.missed = Some(self.missed_here(missed));
-                return None;
-            };
-            self.pixels |= said.pointer("/marks/perception").and_then(Value::as_str)
-                == Some("accessibility+ocr");
-            // A CLI answer is `{ ok, result }` when it went through the door's
-            // envelope and the bare answer when it did not; both are read here so
-            // the walk is not one envelope's prisoner.
-            let screen = screen_of(&self.aim, &said);
-            if self.strayed(&said, screen.is_some()) {
-                self.missed = Some(Missed::said(walk_words::WINDOW_LOST));
-                return None;
             }
-            let Some((screen, look)) = screen else {
-                let missed = unnumbered(&said);
-                if self.drive
-                    && !self.pixels
-                    && matches!(self.aim, Aim::App { .. })
-                    && missed.reason == walk_words::EMPTY_TREE
-                {
-                    self.pixels = true;
-                    continue;
-                }
-                self.missed = Some(self.missed_here(missed));
-                return None;
-            };
-            break (said, screen, look);
         };
-        self.scroll_window = (|| {
-            let window = said.pointer("/tree/window")?;
-            let identifier = window.get("id")?.as_u64()?;
-            let width = window.get("width")?.as_f64()?;
-            let height = window.get("height")?.as_f64()?;
-            (identifier > 0
-                && width.is_finite()
-                && height.is_finite()
-                && width > 0.0
-                && height > 0.0)
-                .then_some((identifier, width, height))
-        })();
-        if matches!(self.aim, Aim::Pane { .. }) {
-            screen.at = self.page.clone();
-        }
-        if said.pointer("/tree/text").and_then(Value::as_str).is_none()
-            && screen.shows.is_empty()
-            && let Some(mut argv) = self.aim.shows_argv()
-        {
-            self.window_argv(&mut argv);
-            self.background_argv(&mut argv);
-            let answer = read_unjudged(self.road, self.aim.tool(), &argv);
-            screen.shows = answer_value(&answer)
-                .and_then(|read| Some(shows_of(read.get("text")?.as_str()?)))
-                .unwrap_or_default();
-        }
-        self.look = look;
-        self.seen = self.remember_fields(&screen);
-        // The first look that read a field opens the value seat's road, so a
-        // first entry is written over a connection the judgment's own wait
-        // has already paid for.
-        if !self.warmed
-            && self.types()
-            && let Some(writer) = &self.writer
-        {
-            writer.warm();
-            self.warmed = true;
-        }
+        let screen = self.looked(screen, look);
         if self.pixels && self.pixel_baseline.is_none() {
             self.until_stood = false;
             let before = self.reached();

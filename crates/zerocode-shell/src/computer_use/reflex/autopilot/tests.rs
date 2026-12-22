@@ -28,6 +28,8 @@ struct Held {
     receipts: Vec<Value>,
     acked: u64,
     policy: Value,
+    /// The press the helper ended the run on for the person (t-120197).
+    confirm: Option<String>,
 }
 
 /// A test can advance the clock or deliver Stop inside a helper request.
@@ -162,6 +164,12 @@ impl Helper {
                         "id":7,"pid":9,"started":100,"x":10,"y":10,"width":80,"height":40
                     })
                 );
+                // Every start of an autopilot, a replacement's too, carries the
+                // words a press is held by (t-120197).
+                assert_eq!(
+                    params["confirmGuard"]["transfer"],
+                    json!(zerocode_core::computer_use::ConfirmKind::Transfer.words())
+                );
                 let id = params["runId"].as_str().expect("a run id").to_string();
                 let plan: ReflexPlan =
                     serde_json::from_str(params["plan"].as_str().expect("the plan's wire"))
@@ -179,6 +187,7 @@ impl Helper {
                             params["runPolicy"].as_str().expect("the run's policy"),
                         )
                         .expect("a policy"),
+                        confirm: None,
                     },
                 );
                 json!({ "runId": id, "state": "running" })
@@ -210,6 +219,7 @@ impl Helper {
                     "outcomes": { "done": self.moment },
                     "scene": self.scene,
                     "lastCapture": self.capture_known.then_some(self.moment), "lastCaptureAgeNs": self.age_ns,
+                    "confirm": held.confirm,
                 })
             }
             "reflexAck" => {
@@ -290,6 +300,22 @@ impl Helper {
         let held = self.held.get_mut(run).expect("a run");
         held.state = state;
         held.reason = Some(reason.to_string());
+    }
+
+    /// The helper held a press for the person (t-120197): the leaf's receipt
+    /// says `confirm`, and the run ended on `confirmation_required`, naming
+    /// the press as `<kind>: <label>` as the helper's reading does.
+    fn holds_for_the_person(&mut self, run: &str, confirm: &str) {
+        let held = self.held.get_mut(run).expect("a run");
+        let seq = held.receipts.len() as u64 + 1;
+        held.receipts.push(json!({
+            "seq": seq, "ruleId": "follow", "actionId": "click1", "outcome": "confirm",
+            "reason": confirm, "confirm": confirm,
+        }));
+        held.state = "stopped";
+        held.reason = Some(CONFIRMATION_REQUIRED.to_string());
+        held.confirm = Some(confirm.to_string());
+        self.moment += 1;
     }
 }
 
@@ -1190,6 +1216,48 @@ fn a_persons_hand_or_a_stop_ends_it_and_nothing_replans() {
         Some(json!("hotkey"))
     );
     assert_eq!(stopped.helper.runs.len(), 1);
+}
+
+/// A press the helper held for the person (t-120197) ends the autopilot on
+/// the helper's own word, and nothing re-plans after it whatever the teacher
+/// said — the same plan would reach the same press. The account names the
+/// press as the helper said it and tells the person's part in one sentence.
+#[test]
+fn a_press_held_for_the_person_ends_it_and_nothing_replans() {
+    let mut fake = Fake::new((JevMode::Auto, true), vec![good(), good()]);
+    let (mut autopilot, answer) = fake.start(asked(None)).expect("started");
+    let run = answer["runId"].as_str().expect("a run").to_string();
+    let plans_asked = fake.generator.asked.len();
+    fake.helper
+        .holds_for_the_person(&run, "payment: Place order");
+    fake.teacher.says(REPLAN);
+    for _ in 0..3 {
+        fake.now += REFLEX_COLLECT_MS;
+        fake.tick(&mut autopilot);
+    }
+    let ended = autopilot.ended().cloned().expect("the autopilot ended");
+    assert_eq!(ended["reason"], json!(CONFIRMATION_REQUIRED));
+    assert_eq!(ended["confirm"], json!("payment: Place order"));
+    let said = ended["said"].as_str().expect("what a person is told");
+    for owed in [
+        "'Place order', a payment control",
+        "confirmed by a person only",
+        "tell the person",
+        "do not start the same reflex again",
+    ] {
+        assert!(said.contains(owed), "`{owed}` is not in: {said}");
+    }
+    assert_eq!(fake.helper.runs.len(), 1, "no run started after it");
+    assert_eq!(
+        fake.generator.asked.len(),
+        plans_asked,
+        "no plan asked after it"
+    );
+    assert_eq!(
+        report(&run).expect("the account")["ended"],
+        ended,
+        "the status carries the same end"
+    );
 }
 
 /// No generator set up, no autopilot: the refusal names the word and the

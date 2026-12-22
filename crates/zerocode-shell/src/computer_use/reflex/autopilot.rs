@@ -38,7 +38,7 @@ use zerocode_core::computer_use::{
     REFLEX_APPLY_MAX_AGE_MS, REFLEX_AUTO_L1, REFLEX_COLLECT_MS, REFLEX_COVER_STOP_PERMILLE,
     REFLEX_ESCALATE_AFTER, REFLEX_LABEL_WINDOW_MS, REFLEX_MISSED_OUTCOMES, REFLEX_PLAN_LABEL_MS,
     REFLEX_PLAN_LEDGER, REFLEX_PRESSED_OUTCOME, REFLEX_REPLAN_AFTER_UNKNOWN_PASSES,
-    REFLEX_REPLAN_COMPARE_MS, REFLEX_SETTLE_MS,
+    REFLEX_REPLAN_COMPARE_MS, REFLEX_SETTLE_MS, parse_confirmation_required,
 };
 use zerocode_core::computer_use_protocol::error_code;
 use zerocode_core::computer_use_protocol::reflex::{
@@ -83,6 +83,25 @@ pub(crate) const NO_TIME: &str = "deadline";
 /// The app's window was covered while a run stood, and no move of its own
 /// uncovered it (t-12979): the person's.
 pub(crate) const COVERED: &str = zerocode_core::computer_use_protocol::error_code::COVERED;
+/// The helper held a press for the person (t-120197): the point it would
+/// press showed a payment, a transfer or a deletion, and the helper ended the
+/// run on the verbs' own word — the same plan would reach the same press, so
+/// nothing re-plans after it.
+pub(crate) const CONFIRMATION_REQUIRED: &str = error_code::CONFIRMATION_REQUIRED;
+
+/// What the account says of a press the helper held for the person
+/// (t-120197), from the helper's `<kind>: <label>`: what was not pressed,
+/// that only a person confirms it, and that the same reflex is not started
+/// again. The one place these words live — zo hands them on as they are.
+fn held_for_the_person(confirm: &str) -> String {
+    let pressing = match parse_confirmation_required(confirm) {
+        Some((kind, label)) => format!("'{label}', a {} control", kind.as_str()),
+        None => format!("'{confirm}'"),
+    };
+    format!(
+        "the hand stopped before pressing {pressing}: a payment, a transfer or a deletion is confirmed by a person only — tell the person, and do not start the same reflex again"
+    )
+}
 
 /// The least of the wall a plan is asked for: one second, the unit the run's
 /// policy counts its wall in — with less left there is no run for a plan to
@@ -224,6 +243,9 @@ struct Run {
     blind: u32,
     /// The helper's word once it ended or held the run by itself.
     helper_ended: Option<String>,
+    /// The press it ended the run on, held for the person (t-120197): its
+    /// `<kind>: <label>`, as the helper's reading said it.
+    helper_confirm: Option<String>,
     /// This autopilot stopped it.
     stopped: bool,
     done: bool,
@@ -255,6 +277,7 @@ impl Run {
             snapshot: None,
             blind: 0,
             helper_ended: None,
+            helper_confirm: None,
             stopped: false,
             done: false,
         }
@@ -318,6 +341,10 @@ impl Run {
                     .unwrap_or(state)
                     .to_string(),
             );
+            self.helper_confirm = read
+                .get("confirm")
+                .and_then(Value::as_str)
+                .map(str::to_string);
         }
         let found = !reflex_decide::finds_nothing(&snapshot.state);
         self.snapshot = Some(snapshot);
@@ -1281,6 +1308,18 @@ impl Autopilot {
         }
     }
 
+    /// End the autopilot on a press the helper held for the person
+    /// (t-120197): the account says what was not pressed — `confirm`, the
+    /// helper's `<kind>: <label>` — beside the helper's word and the
+    /// sentence a person is told.
+    fn end_held(&mut self, world: &mut World<'_>, confirm: &str) {
+        let first = self.judge.tally.ended.is_none();
+        self.end(world, CONFIRMATION_REQUIRED, &held_for_the_person(confirm));
+        if first && let Some(ended) = self.judge.tally.ended.as_mut() {
+            ended["confirm"] = json!(confirm);
+        }
+    }
+
     fn check_controls(&mut self, world: &mut World<'_>) {
         if self.judge.tally.ended.is_none() {
             if !(world.enabled)() {
@@ -1313,14 +1352,17 @@ impl Autopilot {
         }
         self.mind_the_cover(world);
         if self.judge.tally.ended.is_none()
-            && let Some(reason) = self
-                .current
-                .as_ref()
-                .and_then(|run| run.helper_ended.clone())
+            && let Some(run) = self.current.as_ref()
+            && let Some(reason) = run.helper_ended.clone()
         {
             // The helper ended or held the run by itself — its wall, a
-            // person's input, a full queue — and nothing re-plans after it.
-            self.end(world, &reason, "the helper ended the run");
+            // person's input, a full queue, a press held for the person —
+            // and nothing re-plans after it.
+            let confirm = run.helper_confirm.clone();
+            match confirm.filter(|_| reason == CONFIRMATION_REQUIRED) {
+                Some(confirm) => self.end_held(world, &confirm),
+                None => self.end(world, &reason, "the helper ended the run"),
+            }
         }
         self.act_on_what_settled(world, true);
         let done = self.judge.tally.ended.is_some()

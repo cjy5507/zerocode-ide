@@ -599,6 +599,13 @@ fn one_hand_remains_owned_after_start_returns() {
             .all(|(method, _)| !matches!(method.as_str(), "reflexStop" | "stop" | "reflexAck")),
         "the start stops nothing it started"
     );
+    // The words a press is held by go with it, from the person's settings
+    // (t-120197) — a transfer is guarded by default, and no test in this
+    // binary turns that kind off.
+    assert_eq!(
+        sent["confirmGuard"]["transfer"],
+        json!(zerocode_core::computer_use::ConfirmKind::Transfer.words())
+    );
 }
 
 /// `reflex-stop --run` carries the run it names to the helper, which compares

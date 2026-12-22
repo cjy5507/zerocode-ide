@@ -289,6 +289,12 @@ fn launch(
     call: Call<'_>,
 ) -> Result<Value, ComputerUseError> {
     params["runPolicy"] = Value::String(String::from_utf8(policy.wire()).unwrap_or_default());
+    // The kinds the person's settings guard, as a verb's press is guarded
+    // (t-120197): every start passes here, and a run has nobody to ask, so the
+    // helper leaves a press on one unpressed and ends the run.
+    if let Some(words) = super::confirm::policy().guard_words() {
+        params["confirmGuard"] = words;
+    }
     let answer = call("reflexStart", params)?;
     if answer["runId"] != id {
         let _ = call("reflexStop", json!({ "run": id }));

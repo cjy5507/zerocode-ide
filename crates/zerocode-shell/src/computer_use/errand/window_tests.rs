@@ -480,10 +480,12 @@ fn a_walk_given_a_window_reads_and_acts_on_that_window_alone() {
     }
 }
 
-/// A walk that names only its app is the walk it always was: these are its
-/// lines, word for word, and its answer names no window.
+/// These are the lines of a walk that names only its app, word for word, and
+/// its answer names no window. The check for its words and the look the next
+/// step takes are one read of the window, read once more after the scroll that
+/// left it as it was; `wait-for` says only that the words stand.
 #[test]
-fn a_walk_that_names_only_its_app_sends_the_lines_it_always_sent() {
+fn a_walk_that_names_only_its_app_reads_its_window_once_between_acts() {
     let mut desk = Windows::new(usize::MAX, Comes::Stands);
     let button = desk.named.borrow().mark(BUTTON);
     let script = searching(&desk)
@@ -493,12 +495,8 @@ fn a_walk_that_names_only_its_app_sends_the_lines_it_always_sent() {
     let (said, _) = walk(&mut desk, &["--background"], script);
     assert_eq!(said[walk_words::REACHED], true, "{said}");
     assert!(said.get("windowId").is_none(), "{said}");
-    let check = format!(
-        "wait-for --app {APP} --text {RESULTS} --timeout-ms {} --background",
-        zerocode_core::computer_use::FLOW_BASELINE_PROBE_MS
-    );
     let look = [
-        format!("observe --app {APP} --marks --no-screenshot --json --background"),
+        format!("observe --app {APP} --marks --no-screenshot --json --background --text {RESULTS}"),
         format!("read --app {APP} --json --background"),
     ];
     let field = desk
@@ -506,29 +504,58 @@ fn a_walk_that_names_only_its_app_sends_the_lines_it_always_sent() {
         .next()
         .and_then(|sent| sent.argv.get(2).cloned())
         .expect("an entry by its mark");
-    let mut lines = vec![check.clone()];
+    let scroll = format!(
+        "scroll --app {APP} --window-id {NAMED} --x 640 --y 400 --direction down --no-screenshot --json --background"
+    );
+    let mut lines = look.to_vec();
+    lines.push(scroll);
+    lines.extend(look.clone());
+    lines.extend(look.clone());
     for act in [
-        format!(
-            "scroll --app {APP} --window-id {NAMED} --x 640 --y 400 --direction down --no-screenshot --json --background"
-        ),
         format!("click --mark {button} --look <look> --json --background"),
         format!("set-value --mark {field} --look <look> --value {QUERY} --json --background"),
         format!(
             "press-key --app {APP} --window-id {NAMED} --key Return --no-screenshot --json --background"
         ),
     ] {
-        lines.extend(look.clone());
         lines.push(act);
-        lines.push(check.clone());
+        lines.extend(look.clone());
     }
+    lines.push(format!(
+        "wait-for --app {APP} --text {RESULTS} --timeout-ms {} --background",
+        zerocode_core::computer_use::FLOW_BASELINE_PROBE_MS
+    ));
     assert_eq!(desk.script(), lines);
+}
+
+/// A window nothing happened in is the screen it was, though each look writes
+/// its own id into the command it offers for a field, and every Chrome window
+/// has one, its address bar: a press that left it so is not offered again, and
+/// the second such press ends the walk.
+#[test]
+fn a_window_that_stands_still_is_offered_no_press_twice_and_ends_the_walk() {
+    let mut desk = Windows::new(usize::MAX, Comes::Stands);
+    let mark = |link: &str| desk.named.borrow().mark(link).to_string();
+    let (home, style) = (mark("홈"), mark("스타일"));
+    let script = [&home, &home, &style, &style, &home, &style]
+        .map(|mark| format!("mark:{mark}"))
+        .to_vec();
+    let (said, _) = walk(&mut desk, &["--background"], script);
+    let pressed: Vec<&String> = desk.lines("click").map(|sent| &sent.argv[2]).collect();
+    assert_eq!(pressed, [&home, &style], "{said}");
+    assert_eq!(
+        last_row(&said)[walk_words::OUTCOME],
+        walk_words::STUCK,
+        "{said}"
+    );
 }
 
 /// The named window goes at every point it can: before the walk's first look,
 /// before a later one, and between a look and what was judged on it — a
-/// scroll, a press, an entry, a Return. The line that found it gone is the
-/// walk's last, the walk says so by a reason of its own, and the person's
-/// window is never the next one.
+/// scroll, a press, an entry, a Return. The act that found it gone is the
+/// walk's last, and a check that did is followed by the look that says so; the
+/// walk says it by a reason of its own, and the person's window is never the
+/// next one.
 #[test]
 fn a_walk_whose_window_closes_ends_there_and_goes_to_no_other() {
     for (method, nth) in [
@@ -546,7 +573,13 @@ fn a_walk_whose_window_closes_ends_there_and_goes_to_no_other() {
         script.retain(|word| word != "focus_next");
         let (said, _) = walk(&mut desk, &["--window-id", "72", "--background"], script);
         desk.kept_to_the_named_window(&case);
-        assert_eq!(desk.lines(verb).count(), nth, "{case}: {:?}", desk.script());
+        let looked = usize::from(method == ComputerMethod::Observe);
+        assert_eq!(
+            desk.lines(verb).count(),
+            nth + looked,
+            "{case}: {:?}",
+            desk.script()
+        );
         let last = desk.sent.last().expect("a line");
         assert_eq!(last.argv[0], verb, "{case}: {:?}", desk.script());
         let row = last_row(&said);
@@ -569,8 +602,8 @@ fn a_walk_whose_window_closes_ends_there_and_goes_to_no_other() {
 /// for one that moved (`window_stale`), so the walk looks at that window once
 /// more before it says which: gone, by the reason of its own, and that look is
 /// the walk's last line. Moved, a press or an entry that sent nothing is chosen
-/// afresh on a new look, once; any other line ends the walk with the refusal it
-/// always gave.
+/// afresh on a new look, once, and a check's look is taken again by the next
+/// step. Any other line ends the walk with the refusal it always gave.
 #[test]
 fn a_window_that_closes_under_a_line_is_told_from_one_that_moved() {
     for under in [
@@ -603,6 +636,10 @@ fn a_window_that_closes_under_a_line_is_told_from_one_that_moved() {
                 assert_eq!(desk.lines(verb).count(), 2, "{case}: {:?}", desk.script());
                 continue;
             }
+            if under == ComputerMethod::Observe && !closed {
+                assert_eq!(said[walk_words::REACHED], true, "{case}: {said}");
+                continue;
+            }
             let refused = desk
                 .sent
                 .iter()
@@ -612,17 +649,18 @@ fn a_window_that_closes_under_a_line_is_told_from_one_that_moved() {
                 .iter()
                 .map(|sent| sent.argv[0].as_str())
                 .collect();
-            assert_eq!(after, ["observe"], "{case}: {:?}", desk.script());
+            // A look the check could not take leaves it to `wait-for`.
+            let want: &[&str] = match under {
+                ComputerMethod::Observe => &["wait-for", "observe"],
+                _ => &["observe"],
+            };
+            assert_eq!(after, want, "{case}: {:?}", desk.script());
             let row = last_row(&said);
             assert_eq!(
                 row[walk_words::REASON] == walk_words::WINDOW_LOST,
                 closed,
                 "{case}: {said}"
             );
-            if under == ComputerMethod::Observe && !closed {
-                assert_eq!(row[walk_words::REASON], walk_words::LOOK_REFUSED, "{case}");
-                assert_eq!(row[walk_words::REFUSAL], "window_stale", "{case}: {said}");
-            }
         }
     }
 }
@@ -653,7 +691,11 @@ fn a_look_of_another_window_ends_the_walk_before_anything_is_pressed() {
         let script = searching(&desk);
         let (said, offered) = walk(&mut desk, &["--window-id", "72", "--background"], script);
         let verbs: Vec<&str> = desk.sent.iter().map(|sent| sent.argv[0].as_str()).collect();
-        assert_eq!(verbs, ["wait-for", "observe"], "{comes:?}: {said}");
+        assert_eq!(
+            verbs,
+            ["observe", "wait-for", "observe"],
+            "{comes:?}: {said}"
+        );
         assert!(
             offered.is_empty(),
             "{comes:?}: nothing is judged on that look"

@@ -602,8 +602,11 @@ fn a_desktop_walk_looks_presses_and_checks_through_the_apps_own_door() {
             "카카오톡",
             "--marks",
             "--no-screenshot",
-            "--json"
-        ]
+            "--json",
+            "--text",
+            "보냈습니다"
+        ],
+        "a look is asked to count the caller's words, and this one does not say"
     );
     // The look's second call: the window's text, by the same app name.
     assert_eq!(road.argv(1), ["read", "--app", "카카오톡", "--json"]);
@@ -626,6 +629,135 @@ fn a_desktop_walk_looks_presses_and_checks_through_the_apps_own_door() {
             "0"
         ]
     );
+}
+
+/// A window's look as a helper that counts the caller's words answers it: one
+/// button by this name, and how many elements show the words.
+fn counted_answer(button: &str, count: Option<u64>) -> String {
+    let mut answer: Value = serde_json::from_str(&desktop_answer()).unwrap();
+    let said = &mut answer["result"];
+    said["tree"]["text"] = json!(button);
+    said["marks"]["items"][0]["label"] = json!(button);
+    if let Some(count) = count {
+        said["count"] = json!(count);
+    }
+    answer.to_string()
+}
+
+/// A walk of the messenger that waits for its words, over looks that answer in
+/// turn — the last one again and again — with every verb it sent kept in order.
+fn waits_for_words(looks: Vec<String>, walk: impl FnOnce(&mut dyn World)) -> Vec<Vec<String>> {
+    let taken = Cell::new(0);
+    let road = Road::new(move |verb| match verb {
+        "observe" => {
+            let at = taken.replace(taken.get() + 1);
+            ok(&looks[at.min(looks.len() - 1)])
+        }
+        "click" | "wait-for" => ok("{}"),
+        _ => refused(),
+    });
+    let mut road_fn = road.road();
+    let mut world = GoalWorld::new(
+        &mut road_fn,
+        Aim::App {
+            name: "카카오톡".into(),
+        },
+        Seen::default(),
+        Some("보냈습니다".into()),
+        60_000,
+        0,
+    );
+    walk(&mut world);
+    drop(world);
+    drop(road_fn);
+    road.said
+        .into_inner()
+        .into_iter()
+        .map(|(_, argv)| argv)
+        .collect()
+}
+
+fn verbs(sent: &[Vec<String>]) -> Vec<&str> {
+    sent.iter().map(|argv| argv[0].as_str()).collect()
+}
+
+/// The check for the caller's words and the next step's look are one read of
+/// the window, before the first press and after it, as a phone's are (t-6350).
+#[test]
+fn a_windows_check_is_the_look_the_next_step_takes() {
+    let sent = waits_for_words(
+        vec![
+            counted_answer("보내기", Some(0)),
+            counted_answer("보내는 중", Some(0)),
+        ],
+        |world| {
+            assert_eq!(world.reached(), Some(false));
+            assert_eq!(world.look().expect("a screen").shows, ["보내기"]);
+            assert!(world.press(1));
+            assert_eq!(world.reached(), Some(false));
+            assert_eq!(world.look().expect("a screen").shows, ["보내는 중"]);
+        },
+    );
+    assert_eq!(verbs(&sent), ["observe", "click", "observe"]);
+    for look in [&sent[0], &sent[2]] {
+        assert!(
+            look.windows(2).any(|pair| pair == ["--text", "보냈습니다"]),
+            "{look:?}"
+        );
+    }
+}
+
+/// A window that still shows what the press was made on is read once more
+/// before the walk goes on — its change may be on the way — and the words are
+/// counted there too, so a walk that got there asks its judge nothing more.
+/// That it got there is `wait-for`'s to say: the log keeps its line.
+#[test]
+fn a_window_a_press_left_as_it_was_is_read_once_more() {
+    let still = counted_answer("보내기", Some(0));
+    let sent = waits_for_words(
+        vec![
+            still.clone(),
+            still.clone(),
+            counted_answer("완료", Some(1)),
+        ],
+        |world| {
+            world.look().expect("a screen");
+            assert!(world.press(1));
+            assert_eq!(world.reached(), Some(true));
+        },
+    );
+    assert_eq!(
+        verbs(&sent),
+        ["observe", "click", "observe", "observe", "wait-for"]
+    );
+
+    // Never a third time: the next step has that second look.
+    let sent = waits_for_words(vec![still], |world| {
+        world.look().expect("a screen");
+        assert!(world.press(1));
+        assert_eq!(world.reached(), Some(false));
+        world.look().expect("a screen");
+    });
+    assert_eq!(verbs(&sent), ["observe", "click", "observe", "observe"]);
+}
+
+/// A look that does not say how often the words stand — another helper's —
+/// leaves the check to `wait-for`, and is asked to count no more.
+#[test]
+fn a_look_that_counts_no_words_leaves_the_check_to_wait_for() {
+    let sent = waits_for_words(vec![counted_answer("보내기", None)], |world| {
+        assert_eq!(world.reached(), Some(true));
+        world.look().expect("a screen");
+        assert!(world.press(1));
+        assert_eq!(world.reached(), Some(true));
+        world.look().expect("a screen");
+    });
+    assert_eq!(
+        verbs(&sent),
+        ["observe", "wait-for", "click", "wait-for", "observe"]
+    );
+    assert!(sent[0].contains(&"--text".to_string()));
+    assert!(!sent[4].contains(&"--text".to_string()), "{:?}", sent[4]);
 }
 
 #[test]
@@ -1301,6 +1433,27 @@ fn desktop_form_answer() -> Value {
                 "value": "", "placeholder": "Words", "near": "Document", "identity": [3, "field", "Document"]}]
         }
     })
+}
+
+/// A look reads every control and every word at its own place, so a page's
+/// wrappers stand between them as lines that say nothing.
+#[test]
+fn a_looks_empty_wrappers_take_no_room_in_what_the_question_shows() {
+    let mut lines: Vec<String> = (0..zerocode_core::screen_action::SHOWS_LINE_CAP)
+        .map(|index| format!("\t\t{} container", 4_000 + index))
+        .collect();
+    lines.push("\t\t\t4100 text Order received".into());
+    lines.push("\t\t4101 container Receipt".into());
+    let mut answer = desktop_form_answer();
+    answer["tree"]["text"] = json!(lines.join("\n"));
+    let aim = Aim::App {
+        name: "Editor".into(),
+    };
+    let (seen, _) = screen_of(&aim, &answer).unwrap();
+    assert_eq!(
+        seen.shows,
+        ["4100 text Order received", "4101 container Receipt"]
+    );
 }
 
 #[test]
