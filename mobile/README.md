@@ -108,6 +108,8 @@ the file after two missed updates.
 - On the welcome screen, choose a provider. A successful sign-in opens
   the conversation. A saved account opens in one tap. **Back to start**
   leaves the credentials on this phone.
+- With no paired PC the app opens on your last conversation. **Back to
+  start** leads to the other accounts and to pairing.
 - Opening the app or an account again goes on with the conversation you
   left there. Each account keeps its own, so changing the AI hands nothing
   over. Another key, account or server address starts a new conversation.

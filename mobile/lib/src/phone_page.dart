@@ -165,7 +165,13 @@ class _PhonePageState extends State<PhonePage> {
           if (!_stopped && isPageUrl(url) && mounted) setState(() => _shown = true);
         },
         onWebResourceError: (error) {
-          if (!_shown && (error.isForMainFrame ?? true)) _stop();
+          if (!_shown) {
+            if (error.isForMainFrame ?? true) _stop();
+          } else if (error.errorType == WebResourceErrorType.webContentProcessTerminated && mounted) {
+            // iOS took the page back while the app was away and left a blank
+            // one. The chat is kept outside it: a new page goes on there.
+            widget.onReload();
+          }
         },
         onHttpAuthRequest: (request) => request.onCancel(),
         onSslAuthError: (error) => error.cancel(),

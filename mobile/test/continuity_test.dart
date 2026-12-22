@@ -449,21 +449,35 @@ void main() {
       return ((replies(rig.scripts).last[2]! as Map)['assistant']) as Map;
     }
 
-    test('from the start screen, with several AIs signed in, it is the last one used', () async {
+    test('with no PC it opens on the last AI used, and the start screen is one step back', () async {
       final before = await signedIn([router, openAi]);
       before.select(DirectProvider.openAiApi.id);
       await say(before, 'Keep this one', 'Yes.');
 
       final rig = await open();
       final app = rig.controller;
-      if (app.phase is Start) app.openStandalone();
       expect((await assistant(rig))['agent'], DirectProvider.openAiApi.id);
       expect(await shown(app.direct!), ['Keep this one', 'Yes.']);
 
       app.closeStandalone();
+      expect(app.phase, isA<Start>());
       app.openStandalone();
       expect((await assistant(rig))['agent'], DirectProvider.openAiApi.id);
       expect(await shown(app.direct!), ['Keep this one', 'Yes.']);
+    });
+
+    test('with no AI in use it opens on the start screen', () async {
+      final direct = await signedIn([router, openAi]);
+      expect((await open()).controller.phase, isA<Start>(), reason: 'none was chosen yet');
+      direct.select(DirectProvider.openAiApi.id);
+      await say(direct, 'Hello', 'Yes.');
+      await direct.disconnect(DirectProvider.openAiApi);
+      expect((await open()).controller.phase, isA<Start>(), reason: 'it is signed out');
+      await direct.connect(openAi);
+      expect((await open()).controller.phase, isA<Standalone>());
+      await post(direct, {'action': 'select', 'agent': null});
+      await settle();
+      expect((await open()).controller.phase, isA<Start>(), reason: 'the person went back to choosing');
     });
 
     test('beside a PC too, unless the person left it for the PC', () async {
@@ -495,7 +509,7 @@ void main() {
       expect((rig.controller.phase as Start).notice, Notice.storeBusy);
       rig.vault.failRead = false;
       await rig.controller.retryLoad();
-      if (rig.controller.phase is Start) rig.controller.openStandalone();
+      expect(rig.controller.phase, isA<Standalone>());
       expect(await shown(rig.controller.direct!), ['Said before', 'Yes.']);
     });
 

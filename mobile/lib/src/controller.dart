@@ -327,7 +327,8 @@ class AppController extends ChangeNotifier {
     }
   }
 
-  /// Reads the saved pairing: a phone paired before opens straight onto its PC.
+  /// Reads what the phone keeps: one paired before opens straight onto its
+  /// PC, any other on the last conversation.
   Future<void> start() async {
     if (_started) return;
     _started = true;
@@ -354,6 +355,9 @@ class AppController extends ChangeNotifier {
     }
     if (saved == null) {
       _enter(const Start());
+      // With no PC, the AI last talked with is what the person comes for.
+      _direct?.resume();
+      if (_direct?.agent != null) openStandalone();
     } else {
       _open(saved);
     }
