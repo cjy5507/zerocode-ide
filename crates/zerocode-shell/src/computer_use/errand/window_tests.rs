@@ -511,7 +511,7 @@ fn a_walk_that_names_only_its_app_sends_the_lines_it_always_sent() {
         format!(
             "scroll --app {APP} --window-id {NAMED} --x 640 --y 400 --direction down --no-screenshot --json --background"
         ),
-        format!("click --mark {button} --look <look> --background"),
+        format!("click --mark {button} --look <look> --json --background"),
         format!("set-value --mark {field} --look <look> --value {QUERY} --json --background"),
         format!(
             "press-key --app {APP} --window-id {NAMED} --key Return --no-screenshot --json --background"
@@ -625,6 +625,21 @@ fn a_window_that_closes_under_a_line_is_told_from_one_that_moved() {
             }
         }
     }
+}
+
+/// A walk that names only its app reads the same refusal by its code: a press
+/// its window moved under is chosen afresh on a new look, too.
+#[test]
+fn a_walk_that_names_only_its_app_chooses_an_unsent_press_afresh() {
+    let under = ComputerMethod::Click;
+    let closed = false;
+    let mut desk = Windows::new(usize::MAX, Comes::Stale { under, closed });
+    let mut script = searching(&desk);
+    script.retain(|word| word != "focus_next");
+    script.insert(1, script[1].clone());
+    let (said, _) = walk(&mut desk, &["--background"], script);
+    assert_eq!(said[walk_words::REACHED], true, "{said}");
+    assert_eq!(desk.lines("click").count(), 2, "{:?}", desk.script());
 }
 
 /// A look that answers for another window than the one asked for, or that

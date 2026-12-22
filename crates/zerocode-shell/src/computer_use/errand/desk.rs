@@ -42,7 +42,7 @@ use zerocode_core::agent_browser::{
 use zerocode_core::computer_recipe::{RecipeTool, recipe_line_holds_ms};
 use zerocode_core::computer_use::{
     DOOR_UNREACHED, EMULATOR_PREVIEW_FLAG, EmulatorPlatform, FLOW_BASELINE_PROBE_MS, WALK_WAIT_MS,
-    walk_words,
+    refusal_delivery, walk_words,
 };
 use zerocode_core::computer_use_protocol::error_code;
 use zerocode_core::computer_use_protocol::marks::{ITEMS_KEY, LOOK_ID_KEY};
@@ -333,6 +333,14 @@ fn left_unsent(answer: &TeamAnswer) -> Option<&'static str> {
     moved.then_some(walk_words::CONTROL_MOVED)
 }
 
+/// Whether a door says of a refusal that it came before any input was sent. A
+/// lost answer, a timeout or a code that does not say may have been heard.
+fn never_sent(answer: &TeamAnswer) -> bool {
+    answer.exit_code != 0
+        && answer_envelope(&answer.stdout, &answer.stderr)
+            .is_some_and(|said| refusal_delivery(&said) == NOT_DELIVERED)
+}
+
 fn read_unjudged(
     road: &mut impl FnMut(RecipeTool, &[String], &[String]) -> TeamAnswer,
     tool: RecipeTool,
@@ -424,13 +432,15 @@ impl Aim {
                 mark.to_string(),
             ],
             // No `--app`: a mark already names its own app, window and
-            // element, and the door refuses a press that names one again.
+            // element, and the door refuses a press that names one again. In
+            // JSON, the only answer that carries a refusal's code.
             Self::App { .. } => vec![
                 "click".to_string(),
                 "--mark".to_string(),
                 mark.to_string(),
                 "--look".to_string(),
                 look.to_string(),
+                JSON_FLAG.to_string(),
             ],
         }
     }
@@ -961,10 +971,10 @@ impl<'a, Road> GoalWorld<'a, Road> {
                 .is_some_and(|seen| shows_field(seen, &earned.field))
     }
 
-    /// Asked of an input its door took: a refused one ends the walk and carries
-    /// no receipt, which is no word that the app in front changed.
+    /// An input that may have been sent must say that the app in front held.
+    /// One its door never sent left that app alone and has no receipt to give.
     fn note_background(&mut self, answer: &TeamAnswer) {
-        if self.background && !self.may_borrow_desktop && answer.exit_code == 0 {
+        if self.background && !self.may_borrow_desktop && !never_sent(answer) {
             self.background_interrupted |= answer_value(answer)
                 .as_ref()
                 .and_then(|said| said.pointer("/action/background/foregroundUnchanged"))
@@ -1048,10 +1058,6 @@ impl<'a, Road> GoalWorld<'a, Road> {
         self.ensure_drive_activated();
         self.background_argv(&mut argv);
         self.drive_argv(&mut argv, true);
-        if self.window.is_some() {
-            // The door says a refusal's code only in JSON.
-            argv.push(JSON_FLAG.into());
-        }
         if let (Aim::Phone { .. }, Some(until)) = (&self.aim, &self.until) {
             argv.extend(["--text".to_string(), until.clone()]);
         }
@@ -1775,13 +1781,8 @@ where
             .and_then(|said| said.pointer("/error/code"))
             .and_then(Value::as_str)
             .map(str::to_string);
-        // Only a refusal the door says came before any key was sent is one;
-        // a lost answer, a timeout or a code that does not say may have been
-        // heard, and is not tried again.
-        let delivery = said
-            .as_ref()
-            .map_or("unverified", zerocode_core::computer_use::refusal_delivery);
-        if delivery == NOT_DELIVERED {
+        // Anything but a key that was never sent is not tried again.
+        if never_sent(&answer) {
             Submitted::Refused {
                 reason: if self.note_window(&answer) {
                     walk_words::WINDOW_LOST

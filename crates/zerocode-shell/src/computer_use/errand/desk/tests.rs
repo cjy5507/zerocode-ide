@@ -349,36 +349,57 @@ fn background_walk_keeps_its_mode_and_stops_after_foreground_changes() {
     }
 }
 
-/// A refused input is not the person changing the app in front: the walk's
-/// answer says `interrupted` of that alone.
+/// An input that was never sent is not the person changing the app in front:
+/// the walk's answer says `interrupted` of that alone. One whose answer was
+/// lost may have been heard, and nothing says the app in front held: the walk
+/// reads and sends nothing more.
 #[test]
-fn a_refused_background_input_does_not_say_the_app_in_front_changed() {
-    let road = Road::new(|verb| match verb {
-        "observe" => ok(&desktop_form_answer().to_string()),
-        _ => refused(),
-    });
-    let mut send = road.road();
-    let mut world = GoalWorld::new(
-        &mut send,
-        Aim::App {
-            name: "Fixture".into(),
-        },
-        Seen::default(),
-        None,
-        60_000,
-        0,
-    )
-    .background(true)
-    .given(Some("query".into()));
-    world.look().unwrap();
-    assert!(!world.press(1));
-    assert!(matches!(world.type_into(1, "Search"), Typed::Refused(_)));
-    assert_eq!(
-        road.said.borrow().len(),
-        3,
-        "both inputs reached their door"
-    );
-    assert!(!world.background_interrupted());
+fn only_a_background_input_that_was_never_sent_is_not_an_interruption() {
+    let unsent = TeamAnswer {
+        exit_code: 1,
+        stdout: String::new(),
+        stderr: json!({ "ok": false, "error": {
+            "code": error_code::ELEMENT_NOT_FOUND, "message": "it moved",
+            "delivery": NOT_DELIVERED, "retry": "safe",
+        } })
+        .to_string(),
+    };
+    let lost = TeamAnswer {
+        exit_code: 1,
+        stdout: String::new(),
+        stderr: String::new(),
+    };
+    for (answer, interrupted, inputs) in [(unsent, false, 2), (lost, true, 1)] {
+        let road = Road::new(move |verb| match verb {
+            "observe" => ok(&desktop_form_answer().to_string()),
+            _ => answer.clone(),
+        });
+        let mut send = road.road();
+        let mut world = GoalWorld::new(
+            &mut send,
+            Aim::App {
+                name: "Fixture".into(),
+            },
+            Seen::default(),
+            None,
+            60_000,
+            0,
+        )
+        .background(true)
+        .given(Some("query".into()));
+        world.look().unwrap();
+        assert!(!world.press(1));
+        assert!(matches!(world.type_into(1, "Search"), Typed::Refused(_)));
+        assert_eq!(world.background_interrupted(), interrupted);
+        assert_eq!(world.look().is_none(), interrupted);
+        let sent = road.said.borrow();
+        let reached = |verbs: [&str; 2]| {
+            sent.iter()
+                .filter(|(_, argv)| verbs.contains(&argv[0].as_str()))
+                .count()
+        };
+        assert_eq!(reached(["click", "set-value"]), inputs, "{sent:?}");
+    }
 }
 
 #[test]
@@ -589,7 +610,7 @@ fn a_desktop_walk_looks_presses_and_checks_through_the_apps_own_door() {
     // By number, never by point: the pin re-measures what it was handed.
     assert_eq!(
         road.argv(2),
-        ["click", "--mark", "1", "--look", "77249.1"],
+        ["click", "--mark", "1", "--look", "77249.1", "--json"],
         "a number is read against the look that drew it, and names no app of its own"
     );
     // The caller's own words, at no wait — the guarded path's own witness.
