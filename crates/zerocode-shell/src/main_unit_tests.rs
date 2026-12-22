@@ -34725,7 +34725,7 @@ mod browser_look_settle_pin {
                 ],
             ),
             (
-                "pub(super) async fn answer_browser_command(",
+                "async fn answer_browser_command(",
                 [
                     "look_for_name(app, argv, pane, expected_revision)",
                     ".begin_agents(",
