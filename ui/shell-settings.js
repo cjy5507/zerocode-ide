@@ -6052,6 +6052,8 @@ async function reloginClaudeAccount(row, button) {
     return;
   } finally {
     addingAccount = false;
+    button.disabled = false;
+    paintAccountAdd();
   }
   claudeLoginMoved();
 }

@@ -837,6 +837,53 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
     JSON.stringify(ending),
   );
 
+  // ---- 5b. a sign-in that ended gives its buttons back ----------------
+  // 「다시 로그인」 holds its own button and 「계정 추가」 while the browser is
+  // out. However it ended, both are the person's again: a row that keeps its
+  // node keeps a lock nobody takes off.
+  const signInsEnded = await page.evaluate(async () => {
+    const login = (id) => ({ id, email: `${id}@example.test`, label: `${id}@example.test`, signed_in: true, added_at: 1 });
+    window.__ACCOUNTS__ = { accounts: [login("claude-one")], active: "claude-one", can_add: true };
+    window.__CODEX_ACCOUNTS__ = { accounts: [login("codex-one")], active: "codex-one", can_add: true };
+    setSettingsOpen(true);
+    showSettingsPane("provider-accounts");
+    await Promise.all([refreshClaudeAccounts(), refreshCodexAccounts()]);
+    const settled = () => new Promise((done) => setTimeout(done, 60));
+    const said = {};
+    for (const [provider, command, row, add] of [
+      ["claude", "relogin_claude_account", '#account-list [data-account-row="claude-one"]', "account-add"],
+      ["codex", "relogin_codex_account", '#codex-account-list [data-settings-row="codex-one"]', "codex-account-add"],
+    ]) {
+      for (const [ended, answer] of [
+        ["finished", () => structuredClone(provider === "claude" ? window.__ACCOUNTS__ : window.__CODEX_ACCOUNTS__)],
+        ["refused", () => { throw new Error("the browser was closed"); }],
+      ]) {
+        let release;
+        const browserOut = new Promise((done) => { release = done; });
+        window.__ANSWER__[command] = () => browserOut.then(answer);
+        document.querySelector(`${row} .account-relogin`).click();
+        await settled();
+        const locked = document.querySelector(`${row} .account-relogin`).disabled && el(add).disabled;
+        release();
+        await settled();
+        said[`${provider} ${ended}`] = {
+          locked,
+          relogin: !document.querySelector(`${row} .account-relogin`).disabled,
+          add: !el(add).disabled,
+        };
+      }
+      delete window.__ANSWER__[command];
+    }
+    setSettingsOpen(false);
+    return said;
+  });
+  ok(
+    "a sign-in again that finished or was refused gives back its own button and 「계정 추가」, whichever CLI's account it was",
+    Object.keys(signInsEnded).length === 4 &&
+      Object.values(signInsEnded).every((one) => one.locked && one.relogin && one.add),
+    JSON.stringify(signInsEnded),
+  );
+
   // ---- 6. Codex auto-switch setting + proposal banner --------------------
   const codexAccounts = {
     can_add: true,
