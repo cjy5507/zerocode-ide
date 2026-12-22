@@ -32,7 +32,7 @@ use crate::computer_use_protocol::ProviderError;
 use crate::computer_use_protocol::keys::{
     ChordWrites, KeyChord, Modifier, Platform, parse_key_spec,
 };
-use crate::computer_use_protocol::marks::{Pin, pin_broken};
+use crate::computer_use_protocol::marks::{PIN_BROKEN_SAID, Pin, pin_broken};
 use crate::computer_use_protocol::render::Rect;
 
 /// The shim's name on every pane's PATH — the word a recipe line starts with
@@ -1879,7 +1879,7 @@ pub fn look_still_holds(
         return Err(ProviderError::new(
             crate::computer_use_protocol::error_code::ELEMENT_NOT_FOUND,
             format!(
-                "element {} was read in another document (the page was replaced since that look); look again with `{BROWSER_CLI} marks`",
+                "element {} was read in another document (the page was replaced {PIN_BROKEN_SAID}); look again with `{BROWSER_CLI} marks`",
                 mark.mark
             ),
         ));
@@ -1890,7 +1890,7 @@ pub fn look_still_holds(
         return Err(ProviderError::new(
             crate::computer_use_protocol::error_code::ELEMENT_NOT_FOUND,
             format!(
-                "element {} holds another value than its look read (it changed since that look); look again with `{BROWSER_CLI} marks`",
+                "element {} holds another value than its look read (it changed {PIN_BROKEN_SAID}); look again with `{BROWSER_CLI} marks`",
                 mark.mark
             ),
         ));

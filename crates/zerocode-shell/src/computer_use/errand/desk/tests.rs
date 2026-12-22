@@ -718,16 +718,59 @@ fn a_page_check_nobody_could_read_is_asked_once_more_and_then_unknown() {
 }
 
 /// A page's refused press says which of the two the walk knows it was, by the
-/// very sentences the door refuses in; anything else stays unexplained.
+/// very sentences the door refuses in; anything else stays unexplained. A page
+/// replaced since the look, or a field holding another value, was left unsent
+/// as a control that moved was: another look may hold.
 #[test]
 fn a_pages_refused_press_says_whether_its_control_moved_or_was_held() {
-    let moved = zerocode_core::computer_use_protocol::marks::pin_broken(2).message;
+    use zerocode_core::agent_browser::{
+        BrowserLookPin, BrowserMark, BrowserRemeasure, BrowserRemeasureContext, look_still_holds,
+    };
+    let mark = BrowserMark {
+        mark: 2,
+        tag: "input".into(),
+        role: "textbox".into(),
+        label: None,
+        selector: "#city".into(),
+        x: 0.0,
+        y: 0.0,
+        width: 90.0,
+        height: 30.0,
+    };
+    let pin = BrowserLookPin {
+        document_epoch: "1.5".into(),
+        value_digest: Some("0:0".into()),
+    };
+    let refusal = |y: f64, epoch: &str, value: &str| {
+        let face = BrowserRemeasure {
+            found: true,
+            tag: "input".into(),
+            role: "textbox".into(),
+            label: None,
+            x: 0.0,
+            y,
+            width: 90.0,
+            height: 30.0,
+        };
+        let now = BrowserRemeasureContext {
+            document_epoch: epoch.into(),
+            value_digest: Some(value.into()),
+        };
+        look_still_holds(&mark, &pin, &face, &now)
+            .expect_err("the look no longer holds")
+            .message
+    };
+    let moved = refusal(300.0, "1.5", "0:0");
+    let replaced = refusal(0.0, "9.5", "0:0");
+    let typed = refusal(0.0, "1.5", "3:9a1f");
     // A held control's own words cannot pass for the other refusal.
     let held = crate::cmd::browser::page_failure(&json!({
         "ok": false, "code": crate::cmd::browser::HELD_PRESS, "kind": "payment", "said": moved,
     }));
     for (said, refusal) in [
         (moved.as_str(), Some(walk_words::CONTROL_MOVED)),
+        (replaced.as_str(), Some(walk_words::CONTROL_MOVED)),
+        (typed.as_str(), Some(walk_words::CONTROL_MOVED)),
         (held.as_str(), Some(walk_words::PRESS_HELD)),
         ("페이지 자동화가 실패했습니다", None),
     ] {
