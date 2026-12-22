@@ -1650,20 +1650,30 @@ class DirectAssistantService extends ChangeNotifier {
   );
 
   Future<void> load() async {
+    if (await loadChats()) await loadRest();
+  }
+
+  /// The sign-ins and the conversations: all that decides the first screen.
+  /// False when the keychain could not say.
+  Future<bool> loadChats() async {
     _clearStorage();
     _invalidateAppAccess();
     _resetOpenAiCatalog();
-    await flows.resolveGoogleConfigured();
-    await _resolveMailConfigured();
     try {
       _credentials = await _store.load();
     } catch (_) {
-      return;
+      return false;
     }
     final threads = _threads;
     if (threads != null) _book = await threads.load();
     _book.profiles = _book.profiles.only(_credentials.keys);
     _findOpen();
+    return true;
+  }
+
+  Future<void> loadRest() async {
+    await flows.resolveGoogleConfigured();
+    await _resolveMailConfigured();
     await _mail?.load();
     try {
       await _memory?.load();
@@ -1711,7 +1721,7 @@ class DirectAssistantService extends ChangeNotifier {
         _book.agent ??= provider.id;
         if (_book.open.containsKey(provider.id)) continue;
         _book.open[provider.id] = thread.id;
-        thread.account = _accountOf(thread, provider);
+        thread.account = _accountOf(thread, _credentials[provider]);
       }
     }
   }
@@ -2650,9 +2660,9 @@ class DirectAssistantService extends ChangeNotifier {
 
   // Unlike the owner it names every kind of sign-in, so a key stands for
   // itself; the hash stays in the keychain, beside the key. Signing in again
-  // or refreshing a token changes nothing, another key or server does.
-  String? _accountOf(AssistantThread thread, DirectProvider? provider) {
-    final account = _credentials[provider];
+  // changes nothing, another key or server does. [_usable] carries it over
+  // to new tokens.
+  String? _accountOf(AssistantThread thread, OAuthCredential? account) {
     if (account == null) return null;
     return sha256.convert(utf8.encode(jsonEncode([
       thread.id, account.provider.id, account.isNativeGoogle, account.baseUrl, account.project, account.clientId,
@@ -2716,7 +2726,7 @@ class DirectAssistantService extends ChangeNotifier {
   /// Google resumes only text its account has already seen.
   AssistantThread? _leftOpen() {
     final thread = _book.threads.where((one) => one.id == _book.open[_agent?.id]).firstOrNull;
-    if (thread == null || thread.account != _accountOf(thread, _agent)) return null;
+    if (thread == null || thread.account != _accountOf(thread, _credentials[_agent])) return null;
     return _localResults && !_sameOwner(thread) ? null : thread;
   }
 
@@ -3852,7 +3862,7 @@ class DirectAssistantService extends ChangeNotifier {
     if (!_localResults) _thread.system ??= _frozenSystem();
     if (!_book.threads.contains(_thread)) _book.threads.add(_thread);
     _keepOpen();
-    _thread.account = _accountOf(_thread, _agent);
+    _thread.account = _accountOf(_thread, _credentials[_agent]);
     _thread.at = _now;
     final owner = _threadOwner(_thread);
     if (_log.isEmpty) {
@@ -4130,6 +4140,13 @@ class DirectAssistantService extends ChangeNotifier {
     if (provider == DirectProvider.openAiApi && fresh.accountId != credential.accountId) {
       _resetOpenAiCatalog();
     }
+    var carried = false;
+    for (final thread in _book.threads) {
+      if (thread.account == null || thread.account != _accountOf(thread, credential)) continue;
+      thread.account = _accountOf(thread, fresh);
+      carried = true;
+    }
+    if (carried) _persist();
     _credentials = {..._credentials, provider: fresh};
     notifyListeners();
     return fresh;
@@ -4924,7 +4941,12 @@ class _Runtime implements ToolRuntime {
     if (!allowed) throw const ToolUnavailableError();
     final threads = _service._threads;
     if (threads == null) return const [];
-    return threads.search(query);
+    // Those kept before a conversation said whose it was are still found.
+    return threads.search(
+      query,
+      where: (thread) =>
+          thread.account == null || thread.account == _service._accountOf(thread, _service._credentials[_service._agent]),
+    );
   }
 
   @override

@@ -450,10 +450,12 @@ self.phoneAssistant = function phoneAssistant(context) {
 
   const accountChoice = () => button("work-choice", t("assistant.accounts"), accounts, "plus");
 
+  const hasUnsentInput = () => !!(text.trim() || photo || pending || waiting || binding?.inCall || stream ||
+    (card?.draft && context.hasDraftAnswer(card.draft)));
+
   // Each AI on the phone keeps its own chat, so going from one to another
-  // loses only what is being written.
-  const losesNothing = (provider) => isDirectId(provider.id) && isDirectId(binding.agent) &&
-    !text.trim() && !photo && !waiting && !asking;
+  // loses only what is being written or waits for an answer.
+  const losesNothing = (provider) => isDirectId(provider.id) && isDirectId(binding.agent) && !asking && !hasUnsentInput();
 
   function providerChoices(snapshot = null) {
     const snap = snapshot ?? {
@@ -5717,7 +5719,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       if (!asking && (teamChanged || page.events.length || changed && !waiting)) home?.refresh();
       paintInput();
       if (reply) follow(page.status);
-    } else {
+    } else if (first || status !== 200) {
       if (status !== 200) failure = "assistant.unknown";
       if (first) draw();
       paintInput();
@@ -6449,7 +6451,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   return {
     open, hide, sync, pause, resume, reset, displayName,
     backToChat: () => home?.close(),
-    hasUnsentInput: () => !!(text.trim() || photo || pending || waiting || binding?.inCall || stream || (card?.draft && context.hasDraftAnswer(card.draft))),
+    hasUnsentInput,
     inCall: () => !!binding?.inCall && !isPairedIde(),
     canAccess: () => !!(device && chosen() && !isPairedIde()),
     openAccess: () => { if (device && chosen() && !isPairedIde()) access(); },

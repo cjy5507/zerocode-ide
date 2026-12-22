@@ -7,9 +7,10 @@ import 'package:zeroide_mobile/src/assistant_memory.dart';
 import 'package:zeroide_mobile/src/controller.dart';
 import 'package:zeroide_mobile/src/direct_assistant.dart';
 import 'package:zeroide_mobile/src/oauth_flow.dart';
+import 'package:zeroide_mobile/src/proactive_alerts.dart';
 import 'package:zeroide_mobile/src/store.dart';
 
-import 'direct_assistant_test.dart' show FakeProvider, chat, chatText, hold, post, readUntil, secret, settled;
+import 'direct_assistant_test.dart' show FakeProvider, chat, chatCall, chatText, hold, post, readUntil, secret, settled;
 import 'fakes.dart';
 
 const router = OAuthCredential(provider: DirectProvider.openRouter, accessToken: secret);
@@ -41,6 +42,7 @@ void main() {
 
   DirectAssistantService build([FakeVault? keychain]) => DirectAssistantService(
     store: OAuthCredentialStore(keychain ?? vault),
+    flows: RotatingFlows(),
     threads: AssistantThreadStore(keychain ?? vault),
     memory: AssistantMemoryStore(keychain ?? vault),
     client: provider.client(),
@@ -302,6 +304,32 @@ void main() {
       expect(((await post(other, {'action': 'threads'}))['threads'] as List), hasLength(1), reason: 'it is in the history');
     });
 
+    test('a sign-in that names no account goes on after its tokens were changed for new ones', () async {
+      // Claude and ChatGPT hand out another refresh token with every new one.
+      final direct = await signedIn([
+        OAuthCredential(
+          provider: DirectProvider.anthropicApi,
+          accessToken: 'sk-ant-oat-example-0',
+          refreshToken: 'rt-0',
+          expiresAtMs: now.add(const Duration(hours: 1)).millisecondsSinceEpoch,
+          scopes: const ['user:inference'],
+        ),
+      ]);
+      direct.select(DirectProvider.anthropicApi.id);
+      Future<void> ask(DirectAssistantService on, String words) async {
+        await on.apply({'action': 'send', 'key': on.key, 'text': words});
+        await provider.waitFor(provider.asked.length + 1).timeout(const Duration(seconds: 2), onTimeout: () {});
+        await settled(on);
+        await settle();
+      }
+
+      await ask(direct, 'Before the tokens changed');
+      now = now.add(const Duration(hours: 2));
+      await ask(direct, 'After they changed');
+      expect(vault.data[OAuthCredentialStore.key], contains('rt-1'));
+      expect(await shown(await restart()), containsAll(['Before the tokens changed', 'After they changed']));
+    });
+
     test('a server changed as the app closed never gets the chat of the one before', () async {
       final direct = await signedIn([server('https://one.example.com/v1')]);
       direct.select(DirectProvider.custom.id);
@@ -330,6 +358,26 @@ void main() {
       direct.select(DirectProvider.openAiApi.id);
       expect(await shown(direct), hasLength(4));
     });
+  });
+
+  test('a search of past conversations finds none that another AI had', () async {
+    final direct = await signedIn([router, openAi]);
+    direct.select(DirectProvider.openRouter.id);
+    await say(direct, 'My passport is in the blue drawer', 'Noted.');
+    direct.select(DirectProvider.openAiApi.id);
+    await say(direct, 'The blue bicycle needs a tyre', 'Noted.');
+    await post(direct, {'action': 'newThread'});
+    await post(direct, {'action': 'setAutomation', 'on': true});
+    direct.pageOpen = () => true;
+    direct.device = (_, _) async => (status: 200, value: null);
+    provider.replies.add(chatCall('find', 'session_search', {'query': 'blue'}));
+    await say(direct, 'What was blue?', 'The bicycle.');
+    final results = [
+      for (final message in provider.asked.last.body['messages'] as List)
+        if (message['role'] == 'tool') message['content'] as String,
+    ].join();
+    expect(results, contains('bicycle'));
+    expect(results, isNot(contains('passport')));
   });
 
   test('conversations the phone could not read at the start are not written over', () async {
@@ -513,6 +561,20 @@ void main() {
       expect(await shown(rig.controller.direct!), ['Said before', 'Yes.']);
     });
 
+    testWidgets('only the sign-ins and the conversations hold up the first screen', (tester) async {
+      final rig = Rig(
+        direct: (vault) => DirectAssistantService(
+          store: OAuthCredentialStore(vault),
+          threads: AssistantThreadStore(vault),
+          mail: GmailSync(StuckVault()),
+        ),
+      );
+      addTearDown(rig.controller.dispose);
+      unawaited(rig.controller.start());
+      await tester.pump(const Duration(milliseconds: 10));
+      expect(rig.controller.phase, isA<Start>());
+    });
+
     testWidgets('a keychain that never answers does not keep the app from opening', (tester) async {
       final rig = Rig(direct: (_) => build(StuckVault()));
       addTearDown(rig.controller.dispose);
@@ -523,6 +585,20 @@ void main() {
       expect(rig.controller.phase, isA<Start>());
     });
   });
+}
+
+class RotatingFlows extends OAuthFlows {
+  int _turn = 0;
+
+  @override
+  Future<OAuthCredential> refresh(OAuthCredential current) async {
+    _turn++;
+    return current.copyWith(
+      accessToken: 'sk-ant-oat-example-$_turn',
+      refreshToken: 'rt-$_turn',
+      expiresAtMs: current.expiresAtMs! + const Duration(days: 1).inMilliseconds,
+    );
+  }
 }
 
 class StuckVault extends FakeVault {

@@ -95,7 +95,18 @@ void main() {
     await tester.pump();
     web.delegate.finished('about:blank');
     await tester.pump();
+    // While the app is away, sound can keep it running: one new page then is
+    // enough, when the person comes back.
+    for (final state in const [AppLifecycleState.inactive, AppLifecycleState.hidden, AppLifecycleState.paused]) {
+      tester.binding.handleAppLifecycleStateChanged(state);
+    }
     web.delegate.failed(takenBack);
+    expect(reloads, 0);
+    for (final state in const [AppLifecycleState.hidden, AppLifecycleState.inactive, AppLifecycleState.resumed]) {
+      tester.binding.handleAppLifecycleStateChanged(state);
+    }
     expect(reloads, 1);
+    web.delegate.failed(takenBack);
+    expect(reloads, 2);
   });
 }

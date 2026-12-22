@@ -121,7 +121,8 @@ the file after two missed updates.
   account picker in **Assistant**. The IDE's available agents appear beside
   phone accounts. Select one to send a new request through that PC. The
   agent uses the login on the PC and may still need you to sign in there.
-  Pairing alone does not select an agent or send it your conversation.
+  Pairing alone selects no agent on the PC and sends it nothing. The phone
+  account you used last stays open beside it.
   If the PC goes offline, messages are not rerouted to a phone account.
 - Use the account and model controls above the phone composer to change
   the provider or its available settings. Use **Chat history** for saved

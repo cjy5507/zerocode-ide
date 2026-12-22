@@ -338,9 +338,12 @@ class AppController extends ChangeNotifier {
   Future<void> _load() async {
     // The first screen goes on with the last conversation, so the phone's own
     // are read before it. A keychain that hangs does not keep the PC waiting.
-    try {
-      await _direct?.load().timeout(const Duration(seconds: 3));
-    } catch (_) {}
+    final direct = _direct;
+    if (direct != null) {
+      try {
+        if (await direct.loadChats().timeout(const Duration(seconds: 3))) unawaited(direct.loadRest());
+      } catch (_) {}
+    }
     final SavedPairing? saved;
     try {
       saved = await _locked(_store.load);

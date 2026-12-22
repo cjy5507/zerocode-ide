@@ -699,7 +699,11 @@ class AssistantThreadStore {
 
   /// Searches saved threads by case-insensitive query tokens against thread
   /// titles and turn texts, returning up to [limit] hits with 240-char excerpts.
-  Future<List<Map<String, String>>> search(String query, {int limit = 8}) async {
+  Future<List<Map<String, String>>> search(
+    String query, {
+    int limit = 8,
+    bool Function(AssistantThread thread)? where,
+  }) async {
     final tokens = query
         .trim()
         .toLowerCase()
@@ -708,7 +712,7 @@ class AssistantThreadStore {
         .toList();
     if (tokens.isEmpty || limit <= 0) return const [];
     final book = await load();
-    final sorted = [...book.threads]..sort((a, b) => b.at.compareTo(a.at));
+    final sorted = [...book.threads.where(where ?? (_) => true)]..sort((a, b) => b.at.compareTo(a.at));
     final hits = <Map<String, String>>[];
     for (final thread in sorted) {
       final title = thread.title;
