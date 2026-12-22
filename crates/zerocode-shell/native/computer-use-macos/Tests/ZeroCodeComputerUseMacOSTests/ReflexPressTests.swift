@@ -47,7 +47,7 @@ final class KeyLabelling: ReflexInputBoundary, @unchecked Sendable {
 
     func refusal(_ input: ReflexLeaseInput, at point: SmoothPointerPath.Point) -> String? { nil }
 
-    func keyRoute() -> ReflexKeyRoute {
+    func keyRoute(maxWaitNs: UInt64) -> ReflexKeyRoute {
         lock.lock()
         defer { lock.unlock() }
         asked.append("keyRoute")
