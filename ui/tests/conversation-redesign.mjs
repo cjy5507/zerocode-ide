@@ -700,6 +700,35 @@ async function redesignRail(browser, origin, ok) {
         scrolled.restsInView,
       JSON.stringify(scrolled),
     );
+    // Where the list happens to rest above depends on the frames that second held (121 of them, and once 119,
+    // v1.1.236's gate). So one rest is chosen: a person's row just gone off the top, the row under it in view.
+    const under = await long.page.evaluate(async () => {
+      const list = document.querySelector("#worker-view .helper-turns");
+      const rail = document.querySelector("#worker-view .chat-rail");
+      const frame = () => new Promise((done) => requestAnimationFrame(() => done()));
+      const rows = railRows(list);
+      const person = rows.filter((row) => row.classList.contains("is-user")).at(-2);
+      const past = () => list.getBoundingClientRect().top - person.getBoundingClientRect().bottom;
+      // Rows that come within reach are dressed and may stand at another height, so the rest is asked for again.
+      for (let turn = 0; turn < 6 && !(past() >= 0 && past() < 4); turn += 1) {
+        list.scrollTop += 1 - past();
+        await new Promise((done) => setTimeout(done, CHAT_RAIL_SCROLL_MS * 2 + 50));
+        await frame();
+        await frame();
+      }
+      const current = rail.querySelector(".chat-rail-tick.is-current")?.__row ?? null;
+      const view = list.getBoundingClientRect();
+      const box = current?.getBoundingClientRect() ?? null;
+      return {
+        past: past(), under: rows.indexOf(current) - rows.indexOf(person),
+        inView: box !== null && box.bottom > view.top && box.top < view.bottom,
+      };
+    });
+    ok(
+      "R8: with a person's row just gone off the top, the rail stands on the row under it — the one in view — not on the row that left",
+      under.past >= 0 && under.past < 4 && under.under === 1 && under.inView,
+      JSON.stringify(under),
+    );
     ok("R8: the long rail raised no page errors", long.faults.length === 0, long.faults.join("\n"));
   } finally {
     await long.page.close();
