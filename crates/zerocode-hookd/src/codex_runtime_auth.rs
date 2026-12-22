@@ -394,9 +394,9 @@ fn validate_system_home_target(mirror: &Home, system_home: &Path) -> std::io::Re
 ///
 /// `codex_install::launch_env_with_lock` keeps the lease alive through the
 /// child spawn. Calling [`sync`] from there would try to lock the same file a
-/// second time, so this private-to-the-crate entry point makes the lock's
-/// ownership explicit without weakening the public `sync` contract.
-pub(crate) fn sync_locked(
+/// second time, so this entry point takes the lease it is called under. So does
+/// a caller that must choose how long it waits for one ([`LeaseWait`]).
+pub fn sync_locked(
     _lock: &LaunchLock,
     mirror: &Home,
     system_home: &Path,

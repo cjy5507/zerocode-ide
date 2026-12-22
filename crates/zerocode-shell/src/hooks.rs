@@ -1895,7 +1895,7 @@ fn take_prepared_launch(agent: &str) -> Option<LaunchEnv> {
 /// How long this thread may wait for the Codex launch lease (t-51380): not at
 /// all from under the team table — a lease holder may be waiting for that
 /// table — and otherwise no longer than the lease's own patience.
-fn launch_lease_wait() -> zerocode_hookd::codex_runtime_auth::LeaseWait {
+pub(crate) fn launch_lease_wait() -> zerocode_hookd::codex_runtime_auth::LeaseWait {
     if crate::agent_teams::launching_under_team_table() {
         zerocode_hookd::codex_runtime_auth::LeaseWait::Never
     } else {

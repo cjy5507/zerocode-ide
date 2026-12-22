@@ -35,7 +35,9 @@ use zerocode_core::codex_account::{
     identity_from_auth,
 };
 use zerocode_core::process_tree::{Ran, run_bounded};
-use zerocode_hookd::codex_runtime_auth::{monotonically_fresher, same_identity};
+use zerocode_hookd::codex_runtime_auth::{
+    acquire_launch_lock_within, monotonically_fresher, same_identity, sync_locked,
+};
 
 use crate::account_store::{self, write_private};
 
@@ -327,8 +329,9 @@ fn materialize_with(
 
     // What a pane renewed in the shared home goes back where it came from
     // before that home is written over: to its account, or to the machine's
-    // own home, by the rules that home is written by. The second waits for a
-    // launch that is under way, so only when there is something to return.
+    // own home, by the rules that home is written by. The second takes the
+    // lease of a launch that is under way, so only when there is something to
+    // return.
     take_back(&store, &record, runtime);
     let chosen = zerocode_core::codex_account::active_account(&store.accounts, &store.selection);
     let held = std::fs::read_to_string(&runtime_auth).ok();
@@ -340,7 +343,8 @@ fn materialize_with(
         && let Some(data_root) = runtime.ancestors().nth(RUNTIME_HOME_SEGMENTS.len())
     {
         let mirror = zerocode_hookd::codex_mirror::Home::under(data_root);
-        let _ = zerocode_hookd::codex_runtime_auth::sync(&mirror, own);
+        let _ = acquire_launch_lock_within(&mirror, crate::hooks::launch_lease_wait())
+            .and_then(|lease| sync_locked(&lease, &mirror, own));
     }
 
     // The chosen account's login, or the machine's own.
@@ -1521,6 +1525,33 @@ mod tests {
         one_selected_account(root.path(), &chosen);
         put();
         assert_eq!(std::fs::read_to_string(&own).expect("the login"), renewed);
+        assert_eq!(
+            std::fs::read_to_string(mirror.path().join(AUTH_FILE)).expect("the shared home"),
+            chosen
+        );
+    }
+
+    /// A split fills the shared home while it holds the window's team table, and
+    /// whoever holds the launch lease may be waiting for that table (t-51380).
+    #[test]
+    fn filling_the_home_from_under_the_team_table_waits_for_no_lease() {
+        use zerocode_hookd::codex_runtime_auth::{LAUNCH_LEASE_PATIENCE, acquire_launch_lock};
+        let root = tempfile::tempdir().expect("a data root");
+        let system = tempfile::tempdir().expect("the machine's own home");
+        let chosen = auth_fixture("account-one", "2026-09-17T02:48:26Z", "at-chosen");
+        one_selected_account(root.path(), &chosen);
+        let mirror = zerocode_hookd::codex_mirror::Home::under(root.path());
+        let lease = acquire_launch_lock(&mirror).expect("another launch holds the lease");
+        let renewed = auth_fixture("account-own", "2026-09-21T06:32:33Z", "at-renewed");
+        std::fs::write(mirror.path().join(AUTH_FILE), renewed).expect("a login to return first");
+
+        let asked = std::time::Instant::now();
+        crate::agent_teams::under_team_table(|| {
+            materialize_with(root.path(), mirror.path(), Some(system.path().into()))
+        })
+        .expect("materialize");
+        assert!(asked.elapsed() < LAUNCH_LEASE_PATIENCE, "it waited");
+        drop(lease);
         assert_eq!(
             std::fs::read_to_string(mirror.path().join(AUTH_FILE)).expect("the shared home"),
             chosen
