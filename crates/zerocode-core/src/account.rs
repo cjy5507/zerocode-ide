@@ -29,6 +29,8 @@
 //! shell would otherwise have every account silently ignored — the key wins over
 //! the config directory, so the person switches accounts and nothing changes.
 
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::sync::LazyLock;
@@ -197,9 +199,29 @@ pub struct ClaudeIdentity {
     pub organization_name: Option<String>,
 }
 
-fn tidy(value: Option<&str>) -> Option<String> {
-    let said = value?.trim();
-    (!said.is_empty()).then(|| said.to_string())
+pub(crate) fn tidy(value: Option<&str>) -> Option<String> {
+    tidy_id(value).map(str::to_string)
+}
+
+/// The claims inside a token a CLI keeps, read without verifying it.
+///
+/// **Unverified on purpose, and safe because of what it is used for.** The CLI
+/// wrote this token into the person's own home, and the only thing taken out of
+/// it is a name to print on a row. Nothing is authorised by it and nothing is
+/// sent anywhere. Verifying it would mean fetching a signing key over the
+/// network to decide what to draw in a list, which is a worse trade in every
+/// direction. Orca reads it the same way (`parseJwtPayload`, :216452 — a
+/// base64url split, no verification).
+pub(crate) fn token_claims(token: &str) -> Option<serde_json::Value> {
+    // A token has three segments; two would be a different thing that happens to
+    // split the same way.
+    let [_, claims, _] = token.split('.').collect::<Vec<_>>()[..] else {
+        return None;
+    };
+    // Padding is not part of base64url, but a token that carries it is still a
+    // token.
+    let claims = URL_SAFE_NO_PAD.decode(claims.trim_end_matches('=')).ok()?;
+    serde_json::from_slice(&claims).ok()
 }
 
 /// The shape the Claude CLI accepts a plan's name in before it writes

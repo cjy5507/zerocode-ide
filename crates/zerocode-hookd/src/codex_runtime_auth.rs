@@ -177,69 +177,9 @@ fn last_refresh(auth_json: &str) -> Option<i64> {
     let parsed: serde_json::Value = serde_json::from_str(auth_json).ok()?;
     match parsed.get("last_refresh")? {
         serde_json::Value::Number(number) => number.as_i64(),
-        serde_json::Value::String(text) => rfc3339_millis(text.trim()),
+        serde_json::Value::String(text) => zerocode_core::civil::epoch_ms_of_iso(text),
         _ => None,
     }
-}
-
-/// `YYYY-MM-DDThh:mm:ss(.frac)?(Z|±hh:mm)` → epoch millis.
-///
-/// Written here rather than pulled in as a crate because this file needs one
-/// comparison, not a calendar: Codex writes the stamp, this module only asks
-/// which of two is later. Days-from-civil is Hinnant's formula.
-fn rfc3339_millis(text: &str) -> Option<i64> {
-    // Split the UTC offset off the tail. The date's own dashes all sit
-    // before index 10, so an offset's `-` is the last one and past the `T`.
-    let (stamp, offset_minutes) = if let Some(head) = text.strip_suffix('Z') {
-        (head, 0i64)
-    } else if let Some((head, tail)) = text.rsplit_once('+') {
-        (head, offset_of(tail)?)
-    } else {
-        let at = text.rfind('-').filter(|&at| at > 10)?;
-        (&text[..at], -offset_of(&text[at + 1..])?)
-    };
-    let (date, time) = stamp.split_once(['T', 't'])?;
-    let mut ymd = date.split('-');
-    let year: i64 = ymd.next()?.parse().ok()?;
-    let month: i64 = ymd.next()?.parse().ok()?;
-    let day: i64 = ymd.next()?.parse().ok()?;
-    if ymd.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
-        return None;
-    }
-    let (clock, frac) = match time.split_once('.') {
-        Some((clock, frac)) => (clock, frac),
-        None => (time, ""),
-    };
-    let mut hms = clock.split(':');
-    let hour: i64 = hms.next()?.parse().ok()?;
-    let minute: i64 = hms.next()?.parse().ok()?;
-    let second: i64 = hms.next()?.parse().ok()?;
-    if hms.next().is_some() || hour > 23 || minute > 59 || second > 60 {
-        return None;
-    }
-    // Fractional seconds to millis: the first three digits, right-padded.
-    let millis: i64 = if frac.is_empty() {
-        0
-    } else {
-        let digits: String = frac.chars().take(3).collect();
-        if !digits.chars().all(|ch| ch.is_ascii_digit()) {
-            return None;
-        }
-        format!("{digits:0<3}").parse().ok()?
-    };
-    // Days from civil (Hinnant): epoch days for year/month/day.
-    let years = if month <= 2 { year - 1 } else { year };
-    let era = if years >= 0 { years } else { years - 399 } / 400;
-    let year_of_era = years - era * 400;
-    let day_of_year = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    let days = era * 146097 + day_of_era - 719468;
-    Some((((days * 24 + hour) * 60 + minute - offset_minutes) * 60 + second) * 1000 + millis)
-}
-
-fn offset_of(tail: &str) -> Option<i64> {
-    let (hours, minutes) = tail.split_once(':')?;
-    Some(hours.parse::<i64>().ok()? * 60 + minutes.parse::<i64>().ok()?)
 }
 
 /// Is `candidate` provably fresher than `baseline`? Unprovable is `false` —
@@ -1021,17 +961,9 @@ mod tests {
             last_refresh(r#"{"last_refresh":"2026-08-14T01:00:00Z"}"#),
             Some(1786669200000)
         );
-        // The two offset spellings mean the same instant.
+        // As Codex writes it: chrono's stamp, to the nanosecond.
         assert_eq!(
-            rfc3339_millis("2026-08-14T02:00:00+01:00"),
-            Some(1786669200000)
-        );
-        assert_eq!(
-            rfc3339_millis("2026-08-13T22:30:00-02:30"),
-            Some(1786669200000)
-        );
-        assert_eq!(
-            rfc3339_millis("2026-08-14T01:00:00.250Z"),
+            last_refresh(r#"{"last_refresh":"2026-08-14T01:00:00.250901337Z"}"#),
             Some(1786669200250)
         );
         assert_eq!(last_refresh(r#"{"last_refresh":"soon"}"#), None);

@@ -34,6 +34,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::account::{tidy, token_claims};
+
 /// The variable that decides which home the Codex CLI uses.
 pub const HOME_VAR: &str = "CODEX_HOME";
 
@@ -103,67 +105,6 @@ impl CodexIdentity {
     }
 }
 
-fn tidy(value: Option<&str>) -> Option<String> {
-    let said = value?.trim();
-    (!said.is_empty()).then(|| said.to_string())
-}
-
-/// Decode a JWT's payload without verifying it.
-///
-/// **Unverified on purpose, and safe because of what it is used for.** This
-/// token was written by the CLI into a file in the person's own home, and the
-/// only thing taken out of it is a string to print on a row. Nothing is
-/// authorised by it and nothing is sent anywhere. Verifying it would mean
-/// fetching a signing key over the network to decide what to draw in a list,
-/// which is a worse trade in every direction. Orca reads it the same way
-/// (`parseJwtPayload`, :216452 — a base64url split, no verification).
-fn jwt_payload(token: &str) -> Option<serde_json::Value> {
-    let mut parts = token.split('.');
-    let _header = parts.next()?;
-    let payload = parts.next()?;
-    // A JWT must have three segments; two would be a different thing that
-    // happens to split the same way.
-    parts.next()?;
-    let bytes = base64url(payload)?;
-    serde_json::from_slice(&bytes).ok()
-}
-
-/// base64url without padding, decoded by hand.
-///
-/// Four characters in, three bytes out, `-` and `_` for `+` and `/`. Written
-/// here rather than pulled in as a dependency: this is the only base64 in the
-/// workspace, and a decoder that refuses anything it does not recognise is
-/// exactly what should be reading a file to print a name from.
-fn base64url(text: &str) -> Option<Vec<u8>> {
-    let value_of = |byte: u8| -> Option<u32> {
-        Some(match byte {
-            b'A'..=b'Z' => u32::from(byte - b'A'),
-            b'a'..=b'z' => u32::from(byte - b'a') + 26,
-            b'0'..=b'9' => u32::from(byte - b'0') + 52,
-            b'-' => 62,
-            b'_' => 63,
-            _ => return None,
-        })
-    };
-    let mut out = Vec::with_capacity(text.len() * 3 / 4);
-    let mut held: u32 = 0;
-    let mut bits = 0u32;
-    for byte in text.bytes() {
-        // Padding is not part of base64url, but a token that carries it is
-        // still a token — and it only ever appears at the end.
-        if byte == b'=' {
-            break;
-        }
-        held = (held << 6) | value_of(byte)?;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push(((held >> bits) & 0xff) as u8);
-        }
-    }
-    Some(out)
-}
-
 fn claim<'a>(payload: &'a serde_json::Value, key: &str) -> Option<&'a str> {
     payload.get(key)?.as_str()
 }
@@ -189,7 +130,7 @@ pub fn identity_from_auth(json: &str) -> (AuthKind, CodexIdentity) {
     let payload = tokens
         .and_then(|held| held.get("id_token"))
         .and_then(|held| held.as_str())
-        .and_then(jwt_payload);
+        .and_then(token_claims);
     let Some(payload) = payload else {
         return (AuthKind::None, CodexIdentity::default());
     };
@@ -322,29 +263,15 @@ pub const API_KEY_VAR: &str = "OPENAI_API_KEY";
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
     /// Build a token the way the CLI's is built: three base64url segments,
     /// claims in the middle. The signature is never looked at, so it is a word.
     fn token(payload: serde_json::Value) -> String {
-        let encode = |bytes: &[u8]| {
-            const ALPHABET: &[u8] =
-                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-            let mut out = String::new();
-            for chunk in bytes.chunks(3) {
-                let mut held = 0u32;
-                for (at, byte) in chunk.iter().enumerate() {
-                    held |= u32::from(*byte) << (16 - 8 * at);
-                }
-                let take = (chunk.len() * 8).div_ceil(6);
-                for at in 0..take {
-                    out.push(ALPHABET[((held >> (18 - 6 * at)) & 0x3f) as usize] as char);
-                }
-            }
-            out
-        };
         format!(
             "eyJhbGciOiJSUzI1NiJ9.{}.signature-not-read",
-            encode(payload.to_string().as_bytes())
+            URL_SAFE_NO_PAD.encode(payload.to_string())
         )
     }
 

@@ -217,22 +217,10 @@ fn sync_runtime_model_cache(source_home: &Path, runtime: &Path) {
 /// stamp this module's direction rule reads.
 #[cfg(test)]
 pub(crate) fn auth_fixture(account: &str, refreshed_at: &str, access: &str) -> String {
-    // base64url, no padding — the three segments `identity_from_auth`
-    // needs before it will call this a login.
-    fn segment(bytes: &[u8]) -> String {
-        const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-        let mut out = String::new();
-        for chunk in bytes.chunks(3) {
-            let mut held = 0u32;
-            for (at, byte) in chunk.iter().enumerate() {
-                held |= u32::from(*byte) << (16 - 8 * at);
-            }
-            for at in 0..(chunk.len() * 8).div_ceil(6) {
-                out.push(ALPHABET[((held >> (18 - 6 * at)) & 0x3f) as usize] as char);
-            }
-        }
-        out
-    }
+    use base64::Engine as _;
+    // The three segments `identity_from_auth` needs before it will call this a
+    // login.
+    let segment = |bytes: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
     let claims = format!(r#"{{"email":"person@example.com","sub":"{account}"}}"#);
     let id_token = format!(
         "{}.{}.{}",

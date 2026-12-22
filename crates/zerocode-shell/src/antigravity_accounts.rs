@@ -808,8 +808,6 @@ fn verified_login(
             .or_else(|| account.and_then(|row| row.subject.clone())),
         auth_method: parsed.auth_method.clone(),
         account_id: account.map(|row| row.id.clone()),
-        expires_at_ms: parsed.expires_at_ms,
-        cannot_refresh: parsed.refresh_token.is_none(),
     }
 }
 
