@@ -12,7 +12,7 @@
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -851,7 +851,7 @@ pub(crate) fn require_signed_in_as_with(
             Err(error) => format!("agy 로그인을 읽지 못했습니다 ({error})."),
             Ok(current) if !current.signed_in => "agy는 로그아웃 상태입니다.".to_string(),
             Ok(current) if current.unread => "agy 로그인이 ZeroCode가 마지막으로 읽은 뒤 바뀌어 \
-                 누구인지 모릅니다. 설정의 Antigravity 계정에서 현재 로그인을 읽어 주세요."
+                 누구인지 모릅니다. 설정의 Antigravity 계정에서 「현재 계정 저장」을 누르세요."
                 .to_string(),
             Ok(current) => match current.account_id {
                 Some(other) => format!("agy에 로그인된 계정: `{other}`"),
@@ -1185,44 +1185,40 @@ struct ActiveLoginFlow {
     stdin_tx: Option<std::sync::mpsc::Sender<String>>,
 }
 
-static LOGIN_FLOW: OnceLock<Mutex<Option<ActiveLoginFlow>>> = OnceLock::new();
-
-fn login_slot() -> &'static Mutex<Option<ActiveLoginFlow>> {
-    LOGIN_FLOW.get_or_init(|| Mutex::new(None))
-}
-
-pub(crate) fn login_status() -> AntigravityLoginStatus {
-    let guard = login_slot()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    match guard.as_ref() {
-        Some(flow) => AntigravityLoginStatus {
-            phase: flow.phase.clone(),
-            flow_id: Some(flow.flow_id.clone()),
-            url: flow.url.clone(),
-            error: flow.error.clone(),
-        },
-        None => AntigravityLoginStatus {
-            phase: "idle".to_string(),
-            flow_id: None,
-            url: None,
-            error: None,
-        },
+impl ActiveLoginFlow {
+    fn underway(&self) -> bool {
+        ["starting", "waiting", "verifying"].contains(&self.phase.as_str())
     }
 }
 
+static LOGIN_FLOW: Mutex<Option<ActiveLoginFlow>> = Mutex::new(None);
+
+/// The one sign-in this window runs at a time, or the last one that ended.
+fn login_flow() -> MutexGuard<'static, Option<ActiveLoginFlow>> {
+    LOGIN_FLOW.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn status_of(flow: Option<&ActiveLoginFlow>) -> AntigravityLoginStatus {
+    AntigravityLoginStatus {
+        phase: flow.map_or("idle", |flow| flow.phase.as_str()).to_string(),
+        flow_id: flow.map(|flow| flow.flow_id.clone()),
+        url: flow.and_then(|flow| flow.url.clone()),
+        error: flow.and_then(|flow| flow.error.clone()),
+    }
+}
+
+pub(crate) fn login_status() -> AntigravityLoginStatus {
+    status_of(login_flow().as_ref())
+}
+
 fn observe_login_line(flow_id: &str, line: &str) {
-    if let Some(url) = extract_agy_login_url(line) {
-        let mut guard = login_slot()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(flow) = guard.as_mut().filter(|f| f.flow_id == flow_id)
-            && flow.url.is_none()
-        {
-            flow.url = Some(url);
-            if flow.phase == "starting" {
-                flow.phase = "waiting".to_string();
-            }
+    if let Some(url) = extract_agy_login_url(line)
+        && let Some(flow) = login_flow().as_mut().filter(|f| f.flow_id == flow_id)
+        && flow.url.is_none()
+    {
+        flow.url = Some(url);
+        if flow.phase == "starting" {
+            flow.phase = "waiting".to_string();
         }
     }
 }
@@ -1232,23 +1228,8 @@ pub(crate) fn start_login(
     agy_program: &Path,
     on_saved: impl FnOnce(&AntigravityAccount) + Send + 'static,
 ) -> Result<AntigravityLoginStatus, String> {
-    {
-        let guard = login_slot()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(existing) = guard.as_ref()
-            && matches!(
-                existing.phase.as_str(),
-                "starting" | "waiting" | "verifying"
-            )
-        {
-            return Ok(AntigravityLoginStatus {
-                phase: existing.phase.clone(),
-                flow_id: Some(existing.flow_id.clone()),
-                url: existing.url.clone(),
-                error: existing.error.clone(),
-            });
-        }
+    if let Some(existing) = login_flow().as_ref().filter(|flow| flow.underway()) {
+        return Ok(status_of(Some(existing)));
     }
 
     let flow_id = uuid::Uuid::new_v4().to_string();
@@ -1267,19 +1248,14 @@ pub(crate) fn start_login(
         .spawn()
         .map_err(|error| format!("`agy acp --login` 실행에 실패했습니다: {error}"))?;
 
-    {
-        let mut guard = login_slot()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = Some(ActiveLoginFlow {
-            flow_id: flow_id.clone(),
-            phase: "starting".to_string(),
-            url: None,
-            error: None,
-            cancelled: Arc::clone(&cancelled),
-            stdin_tx: Some(stdin_tx),
-        });
-    }
+    *login_flow() = Some(ActiveLoginFlow {
+        flow_id: flow_id.clone(),
+        phase: "starting".to_string(),
+        url: None,
+        error: None,
+        cancelled: Arc::clone(&cancelled),
+        stdin_tx: Some(stdin_tx),
+    });
 
     let child_stdin = child.stdin.take();
     let child_stdout = child.stdout.take();
@@ -1364,9 +1340,7 @@ pub(crate) fn start_login(
                 None
             };
 
-            let mut guard = login_slot()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut guard = login_flow();
             if let Some(flow) = guard.as_mut().filter(|f| f.flow_id == flow_id_bg) {
                 if cancelled.load(Ordering::Relaxed) {
                     flow.phase = "cancelled".to_string();
@@ -1401,9 +1375,7 @@ pub(crate) fn complete_login(
     let answer = extract_agy_login_answer(pasted).ok_or_else(|| {
         "Google 로그인 후 받은 인증 코드 또는 리다이렉트 URL을 붙여넣으세요.".to_string()
     })?;
-    let mut guard = login_slot()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut guard = login_flow();
     let flow = guard
         .as_mut()
         .filter(|f| f.flow_id == flow_id)
@@ -1415,37 +1387,18 @@ pub(crate) fn complete_login(
     tx.send(answer)
         .map_err(|_| "agy 로그인 프로세스가 이미 종료되었습니다.".to_string())?;
     flow.phase = "verifying".to_string();
-    Ok(AntigravityLoginStatus {
-        phase: flow.phase.clone(),
-        flow_id: Some(flow.flow_id.clone()),
-        url: flow.url.clone(),
-        error: flow.error.clone(),
-    })
+    Ok(status_of(Some(flow)))
 }
 
+/// Call off the sign-in under way. One that has ended keeps what it ended as.
 pub(crate) fn cancel_login() -> AntigravityLoginStatus {
-    let mut guard = login_slot()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(flow) = guard.as_mut() {
+    let mut guard = login_flow();
+    if let Some(flow) = guard.as_mut().filter(|flow| flow.underway()) {
         flow.cancelled.store(true, Ordering::Relaxed);
         flow.phase = "cancelled".to_string();
         flow.stdin_tx = None;
     }
-    match guard.as_ref() {
-        Some(flow) => AntigravityLoginStatus {
-            phase: flow.phase.clone(),
-            flow_id: Some(flow.flow_id.clone()),
-            url: flow.url.clone(),
-            error: flow.error.clone(),
-        },
-        None => AntigravityLoginStatus {
-            phase: "idle".to_string(),
-            flow_id: None,
-            url: None,
-            error: None,
-        },
-    }
+    status_of(guard.as_ref())
 }
 
 #[cfg(test)]

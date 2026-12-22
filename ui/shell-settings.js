@@ -5662,6 +5662,12 @@ const ACCOUNT_PROVIDERS = [
       { who },
     ),
     note: ({ current, accounts }) => {
+      if (current?.unread) {
+        return t(
+          "settings.antigravityAccounts.unreadCurrent",
+          "agy의 로그인이 바뀌었습니다. 「현재 계정 저장」을 누르면 누구인지 읽어 목록에 반영합니다.",
+        );
+      }
       if (current?.signed_in && !current.saved) {
         return t(
           "settings.antigravityAccounts.unsavedCurrent",
@@ -6286,7 +6292,7 @@ function accountGaugeWords(provider, id) {
     const reset = window.resets_at == null ? null : statusUsageDuration(window.resets_at - Date.now());
     parts.push(reset ? `${label} ${Math.round(window.used_percent)}% (${reset})` : `${label} ${Math.round(window.used_percent)}%`);
   }
-  if (usage?.status === "denied") parts.push(t("settings.accounts.gaugeDenied", "키체인 거절 — 눌러서 다시"));
+  if (usage?.status === "denied") parts.push(t("settings.accounts.gaugeDenied", "키체인 거절 — 이 계정을 고르면 다시 묻습니다"));
   else if (fit?.unfit === "blocked") parts.push(t("settings.accounts.gaugeBlocked", "한도"));
   else if (fit?.unfit === "stale") parts.push(t("settings.accounts.gaugeStale", "오래됨"));
   else if (!usage) parts.push(t("settings.accounts.gaugeUnread", "아직 읽은 기록 없음"));
@@ -6365,13 +6371,17 @@ function offeredAccountSwitch(provider) {
 }
 
 /* Why the login stays where it is, said where a person would wonder: its limit
- * lifts soon, or it is the one they picked (t-78096). */
+ * lifts soon, it is the one they picked (t-78096), or it is no saved login — the
+ * table moves only between those. */
 function accountSwitchHold(plan) {
   if (plan?.decision.kind === "wait") {
     return t("settings.accounts.switchWait", "리셋까지 {{minutes}}분 — 기다립니다", { minutes: plan.decision.minutes });
   }
   if (plan?.decision.why === "picked" && !accountSwitchActs(plan)) {
     return t("settings.accounts.switchPicked", "직접 고른 계정이라 한도에 닿을 때까지 자동으로 바꾸지 않습니다");
+  }
+  if (plan?.decision.why === "unknown" && plan.fitness.length > 1) {
+    return t("settings.accounts.switchSavedOnly", "추가한 계정을 쓰고 있을 때만 다른 계정으로 바꿉니다");
   }
   return "";
 }
@@ -6457,10 +6467,11 @@ function switchReasonWords(reason) {
 
 /* 상태 바: 활성 조각 옆의 「다음 계정 · 남은 몫 · 자동 전환 낱말」. 표의 판정이
  * 숫자를 못 내는 때(후보 없음·쉼·읽지 못함·리셋 대기·확인 기다림)는 그 낱말을
- * 말한다 — 0%나 빈칸으로 감추지 않는다. 옮겨 갈 다른 계정이 없으면 서지 않는다. */
+ * 말한다 — 0%나 빈칸으로 감추지 않는다. 옮겨 갈 다른 계정이 없거나 쓰는 로그인이
+ * 저장한 계정이 아니면 서지 않는다. */
 function accountNextWords(provider) {
   const { usage: { plan }, offered } = provider.state;
-  if (!plan || plan.fitness.length < 2) return "";
+  if (!plan || plan.fitness.length < 2 || plan.decision.why === "unknown") return "";
   const { decision } = plan;
   const moves = accountSwitchMoves(plan);
   const parts = [];
@@ -6810,14 +6821,17 @@ async function takeAntigravityLogin(login) {
   accountLoginMoved(agy);
 }
 
+/* What a sign-in under way asks for. Of one that ended only the result is left,
+ * and nothing of one the person called off. */
 function paintAntigravityLoginPanel() {
   const { phase = "idle", url } = antigravityLoginState ?? {};
-  writeHidden(el("antigravity-login-panel"), phase === "idle");
-  if (phase === "idle") return;
+  const over = phase === "idle" || phase === "cancelled";
+  writeHidden(el("antigravity-login-panel"), over);
+  if (over) return;
   const underway = ANTIGRAVITY_LOGIN_UNDERWAY.includes(phase);
-  writeHidden(el("antigravity-login-open"), !url || !underway);
-  writeDisabled(el("antigravity-login-code"), !underway);
-  writeDisabled(el("antigravity-login-submit"), !underway);
+  writeHidden(el("antigravity-login-actions"), !underway);
+  writeHidden(el("antigravity-login-answer"), !underway);
+  writeHidden(el("antigravity-login-open"), !url);
   say(el("antigravity-login-status"), antigravityLoginWords);
 }
 
@@ -6831,7 +6845,6 @@ function antigravityLoginWords() {
   }
   if (phase === "verifying") return t("settings.antigravityAccounts.loginVerifying", "인증 코드를 확인하고 프로필을 저장하는 중…");
   if (phase === "signed_in") return t("settings.antigravityAccounts.loginDone", "Antigravity 계정을 저장했습니다.");
-  if (phase === "cancelled") return t("settings.antigravityAccounts.loginCancelled", "로그인을 취소했습니다.");
   return error ?? t("settings.antigravityAccounts.loginFailed", "로그인을 완료하지 못했습니다.");
 }
 

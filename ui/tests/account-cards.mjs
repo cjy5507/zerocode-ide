@@ -555,6 +555,8 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
     asks.length = 0;
     await beat(standing);
     const idleLists = asks.filter((asked) => asked === one.lists).length;
+    const unsaved = { strip: words, bar: document.getElementById(`${usageProvider(one.id).prefix}-next`)?.textContent ?? "" };
+    words = "";
     window[one.held] = { ...window[one.held], active: "one" };
     standing = plan("resting", "one", { kind: "stay", why: "room" });
     await open();
@@ -608,8 +610,13 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
     await choose("ask");
     delete window.__IPC_LOG__;
     for (const command of [one.usage, one.verify, one.apply]) delete window.__ANSWER__[command];
-    return { said, words, receipts, applied, reread, idleLists };
+    return { said, words, receipts, applied, reread, idleLists, unsaved };
   });
+  ok(
+    "while the login in use is no saved one the card says the switch waits for one, in the same words on every card, and the bar names no next account",
+    every(proposals, ({ unsaved }) => unsaved.strip.length > 0 && same(unsaved, proposals.claude.unsaved) && unsaved.bar === ""),
+    JSON.stringify(proposals),
+  );
   ok(
     "a proposal is one notice wherever the person is, naming whose login it is, and the same sentence with 「지금 바꾸기」 and 「닫기」 on the card, and closing it, a dead login, a failed reading and 「끔」 take it back from the card, the notice and the bar together",
     every(proposals, ({ said, words }, one) => alike(words, one, proposals.claude.words) &&
@@ -816,6 +823,10 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
     window[one.held] = { ...window[one.held], current: holds({ email: "new@example.test", saved: false }) };
     await open();
     said.unsaved = note();
+    window[one.held] = { ...window[one.held], current: holds({ unread: true, saved: false }) };
+    await open();
+    said.unread = note();
+    said.save = part(`${one.card}-save`).textContent;
 
     const forced = [];
     window.__IPC_LOG__ = (command, args) => { if (command === one.figure && args?.force) forced.push(command); };
@@ -834,19 +845,37 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
     part("antigravity-login-submit").click();
     await settled();
     said.in = { closed: add.disabled, chosen: rows(one).findIndex((row) => row.chosen), forced: forced.length, code: part("antigravity-login-code").value };
+    const seen = (id) => part(id).getClientRects().length > 0;
+    const panel = () => [seen("antigravity-login-status"), seen("antigravity-login-cancel"), seen("antigravity-login-code")];
+    said.over = panel();
+    window.__ANSWER__.antigravity_login_cancel = () => ({ phase: "cancelled", flow_id: "flow" });
+    add.click();
+    await settled();
+    said.waits = panel();
+    part("antigravity-login-cancel").click();
+    await settled();
+    said.dropped = panel();
     delete window.__IPC_LOG__;
-    for (const command of [one.usage, "antigravity_login_start", "antigravity_login_complete"]) delete window.__ANSWER__[command];
+    for (const command of [one.usage, "antigravity_login_start", "antigravity_login_complete", "antigravity_login_cancel"]) {
+      delete window.__ANSWER__[command];
+    }
     return said;
   }, CARDS.find((one) => one.id === "antigravity"));
   ok(
-    "agy's card says what is true of agy alone: usage reading is off, whose unsaved login the machine holds, and that taking a saved login off leaves the machine's as it is",
+    "agy's card says what is true of agy alone: usage reading is off, whose unsaved login the machine holds or that nobody knows whose it is now, and that taking a saved login off leaves the machine's as it is",
     agys.off.length > 0 && agys.off !== drawn.claude.used[2] && agys.pick.includes("agy") &&
-      agys.unsaved.includes("new@example.test") && agys.taken.includes("one@example.test") && agys.taken.includes("agy"),
+      agys.unsaved.includes("new@example.test") && agys.taken.includes("one@example.test") && agys.taken.includes("agy") &&
+      agys.unread.includes(agys.save) && !agys.unread.includes("저장되지 않은"),
     JSON.stringify(agys),
   );
   ok(
     "agy's sign-in closes 「계정 추가」 while it waits for the code, and the login it saved is on the card and in the bar's figure as soon as the CLI took the code",
     agys.out.closed && agys.out.asks && same(agys.in, { closed: false, chosen: 1, forced: 1, code: "" }),
+    JSON.stringify(agys),
+  );
+  ok(
+    "agy's sign-in asks for the code and can be called off only while it is under way: one that ended leaves its result, and one called off leaves nothing",
+    same([agys.over, agys.waits, agys.dropped], [[true, false, false], [true, true, true], [false, false, false]]),
     JSON.stringify(agys),
   );
 
