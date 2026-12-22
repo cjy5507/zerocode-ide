@@ -73,6 +73,29 @@ final class DesktopTextTests: XCTestCase {
         XCTAssertEqual(ElementQuery(text: "Save", role: "button", label: nil).words, "--text «Save» --role button")
     }
 
+    /// A heading as wide as its column is named by the short link in it, and
+    /// was pressed at its middle, beside the link; a link is named by the
+    /// picture in it, and the two were refused as two controls.
+    func testOfTwoThatReadTheSameOneInTheOtherTheControlIsChosen() {
+        let face = { (index: Int, role: String, label: String, inside: Int?) in
+            ElementFace(index: index, role: role, label: label, value: nil, description: nil, inside: inside, offersPress: role == "AXLink")
+        }
+        let faces = [
+            face(4, "AXHeading", "acme / rocket", nil), face(5, "AXLink", "acme / rocket", 4), face(6, "AXImage", "acme", 5),
+            face(8, "AXHeading", "Rocket parts (12)", nil), face(9, "AXLink", "(12)", 8),
+            face(11, "AXGroup", "Reviews", nil), face(12, "AXStaticText", "Reviews (3)", 11),
+            face(14, "AXLink", "Home", nil), face(15, "AXLink", "Home", 14),
+        ]
+        let choose = { ElementQuery(text: $0, role: nil, label: nil).choose(among: faces) }
+        XCTAssertEqual(choose("acme / rocket"), .one(5))
+        XCTAssertEqual(choose("acme"), .one(5), "the picture alone reads it exactly")
+        XCTAssertEqual(choose("Rocket parts"), .one(8), "words the heading alone says are pressed where they stand")
+        XCTAssertEqual(choose("Reviews"), .one(12))
+        XCTAssertEqual(choose("rocket"), .many([faces[1], faces[3]]), "another heading is another thing")
+        XCTAssertEqual(choose("Home"), .many([faces[7], faces[8]]), "two that offer a press are two")
+        XCTAssertEqual(ElementQuery(text: "acme", role: "heading", label: nil).choose(among: faces), .one(4), "asked for by its role")
+    }
+
     func testNormalizedRoleMapsKnownPresentationAliasesWithoutBroadeningUnknownRoles() {
         let buttonQuery = ElementQuery(text: nil, role: "button", label: nil)
         XCTAssertTrue(buttonQuery.matches(role: "AXButton", label: "Save", value: nil, description: nil))

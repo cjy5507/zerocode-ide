@@ -100,7 +100,8 @@ public struct ElementQuery {
             .union(SnapshotRenderHeuristics.compactControlRoles)
             .union(RowSelection.itemRoles)
             .union(MenuBarCommand.menuOpenerRoles)
-            .union(["AXLink", "AXOutlineRow"])
+            .union(SnapshotRenderHeuristics.namedByWhatTheyHold)
+            .union(["AXOutlineRow"])
     )
 
     /// Known AX and presentation role names (`"button"`, `"AXButton"`;
@@ -142,9 +143,18 @@ public struct ElementQuery {
     /// query matches the way a person reads, one that reads *exactly* the
     /// asked words wins — "Save" over "Save As…" — else the match must be
     /// alone. None, or several that tie, is answered as such: the press
-    /// never guesses between two controls.
+    /// never guesses between two controls. One that stands in the other is no
+    /// second one: a heading is named by the link it holds, and a link by the
+    /// picture in it. The one that offers a press is meant, and of two that
+    /// offer none the inner, where the words stand.
     public func choose(among faces: [ElementFace]) -> ElementChoice {
-        let matched = faces.filter { matches(role: $0.role, label: $0.label, value: $0.value, description: $0.description) }
+        let reading = faces.filter { matches(role: $0.role, label: $0.label, value: $0.value, description: $0.description) }
+        var saidTwice: Set<Int> = []
+        for face in reading {
+            guard let holder = reading.first(where: { $0.index == face.inside }) else { continue }
+            if !holder.offersPress { saidTwice.insert(holder.index) } else if !face.offersPress { saidTwice.insert(face.index) }
+        }
+        let matched = reading.filter { !saidTwice.contains($0.index) }
         switch matched.count {
         case 0: return .none
         case 1: return .one(matched[0].index)
@@ -174,8 +184,13 @@ public struct ElementFace: Equatable {
     public let label: String?
     public let value: String?
     public let description: String?
+    /// The nearest named element it stands in, by index.
+    public let inside: Int?
+    public let offersPress: Bool
 
-    public init(index: Int, role: String?, label: String?, value: String?, description: String?) {
+    public init(index: Int, role: String?, label: String?, value: String?, description: String?, inside: Int? = nil, offersPress: Bool = false) {
+        self.inside = inside
+        self.offersPress = offersPress
         self.index = index
         self.role = role
         self.label = label

@@ -155,9 +155,10 @@ public enum SnapshotRenderHeuristics {
         shouldSuppressChildren(SnapshotRenderNode(role: role, title: name))
     }
 
-    /// Whether what stands inside a link is only text its own words (`said`:
-    /// its title, description and value, which a press and a find by words
-    /// read) already say, so that its one line says the whole of it. `read`
+    /// Whether what stands inside a link or a heading is only text its own
+    /// words (`said`: its title, description and value, which a press and a
+    /// find by words read) already say, so that its one line says the whole of
+    /// it: a heading that holds a link or a button shows it. `read`
     /// answers a node's role, its words and its children.
     public static func saysNothingMore<Node>(
         _ inside: [Node],
@@ -330,12 +331,14 @@ public enum SnapshotRenderHeuristics {
         return result
     }
 
+    /// What a browser names by the text in it, which may be all it holds.
+    public static let namedByWhatTheyHold: Set<String> = ["AXLink", "AXHeading"]
+
     static let compactControlRoles: Set<String> = [
         "AXButton",
         "AXCheckBox",
         "AXComboBox",
         "AXDisclosureTriangle",
-        "AXHeading",
         "AXMenuItem",
         "AXPopUpButton",
         "AXRadioButton",

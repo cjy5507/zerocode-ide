@@ -2816,9 +2816,15 @@ final class Provider {
 
     /// What each element of a look reads, as a click by reading chooses among them.
     private func readingFaces(_ snapshot: Snapshot) -> [ElementFace] {
-        snapshot.order.compactMap { index -> ElementFace? in
+        var indexes: [AXUIElement: Int] = [:]
+        return snapshot.order.compactMap { index -> ElementFace? in
             guard let record = snapshot.elements[index] else { return nil }
-            return ElementFace(index: index, role: record.role, label: record.title, value: record.value, description: record.label)
+            indexes[record.element] = index
+            return ElementFace(
+                index: index, role: record.role, label: record.title, value: record.value, description: record.label,
+                inside: record.contextOwner.flatMap { indexes[$0] },
+                offersPress: record.actions.contains(where: Self.pressActions.contains)
+            )
         }
     }
 
@@ -3040,11 +3046,14 @@ final class Provider {
         return lookCut(snapshot).map(ReadingRefusal.Unreadable.notReached) ?? .notAControl
     }
 
+    /// What a click asks a control to do itself, first to last.
+    private static let pressActions = ["AXPress", "AXConfirm", "AXOpen"]
+
     private func performClickAction(record: ElementRecord, mouseButton: MouseButtonSelection) throws -> String? {
         if mouseButton == .right {
             return try performActionChecked(record.element, "AXShowMenu") ? "AXShowMenu" : nil
         }
-        for action in ["AXPress", "AXConfirm", "AXOpen"] {
+        for action in Self.pressActions {
             if try performActionChecked(record.element, action) {
                 return action
             }
@@ -6354,7 +6363,7 @@ private final class TreeRenderer {
         if !readsItsMenu, SnapshotRenderHeuristics.shouldSuppressChildren(node) {
             return
         }
-        if role == "AXLink", SnapshotRenderHeuristics.saysNothingMore(children, than: [title, label, value].compactMap { $0 }, read: reader.reading) {
+        if SnapshotRenderHeuristics.namedByWhatTheyHold.contains(role), SnapshotRenderHeuristics.saysNothingMore(children, than: [title, label, value].compactMap { $0 }, read: reader.reading) {
             return
         }
         if let cutDepth, depth >= cutDepth, !children.isEmpty {
