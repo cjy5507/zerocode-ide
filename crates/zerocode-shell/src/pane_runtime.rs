@@ -3637,7 +3637,7 @@ pub(super) fn ring_held(
 /// own — whether a hook rings or a lane rings, the same door. The lane bell
 /// going straight past these was the second ill of map P0-14, and a gate
 /// standing at each call site was the cause of it.
-fn ring_gates_open(app: &AppHandle, ring: zerocode_core::notify::Ring) -> bool {
+pub(crate) fn ring_gates_open(app: &AppHandle, ring: zerocode_core::notify::Ring) -> bool {
     let state = app.state::<AppState>();
     // 트레이의 주의 점은 어떤 게이트보다도 먼저다 — Orca 자신의 순서
     // (`notifications.ts:113-119`, "before the cooldown/focus/enabled gates

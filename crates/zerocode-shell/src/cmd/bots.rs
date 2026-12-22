@@ -3051,6 +3051,7 @@ fn not_selected(bot: &BotSpec, bound: &str) -> String {
 /// routine's record, the room, the bots' history — and the words it failed
 /// with, which only the person's own press gets back (review 1.1.200, round 3,
 /// item 5).
+#[derive(Clone)]
 pub(crate) struct TurnError {
     failure: TurnFailure,
     detail: String,
@@ -3136,6 +3137,7 @@ impl TurnError {
             TurnFailure::InvalidPlan => BotTurnErrorKind::InvalidPlan,
             TurnFailure::MemberBusy => BotTurnErrorKind::TimedOut,
             TurnFailure::ResearchUnavailable => BotTurnErrorKind::ExecutionFailed,
+            TurnFailure::Unanswered => BotTurnErrorKind::Unanswered,
             TurnFailure::Run | TurnFailure::Account => {
                 BotTurnErrorKind::classify(detail, *failure == TurnFailure::Account)
             }
@@ -3176,9 +3178,9 @@ fn reason_kept(local_data_root: &Path, bot_id: &str, error: &TurnError) -> TurnF
     error.failure
 }
 
-/// The line a collaboration turn that did not run leaves in the room, said by
-/// that bot: of kind `TurnFailed`, holding its fixed reason's word — or, for an
-/// endpoint that did not answer, the fixed words that name its host.
+/// The line a turn that did not run leaves in the room, said by that bot: of
+/// kind `TurnFailed`, holding its fixed reason's word — or, for an endpoint
+/// that did not answer, the fixed words that name its host.
 pub(crate) fn failed_turn_line(
     local_data_root: &Path,
     bot_id: &str,
@@ -3187,6 +3189,65 @@ pub(crate) fn failed_turn_line(
     let failure = reason_kept(local_data_root, bot_id, &error);
     let line = error.kept.unwrap_or_else(|| failure.word().to_string());
     (ChannelMessageKind::TurnFailed, line)
+}
+
+/// Keeps in the room why `bot_id` gave no answer to the message `trigger_seq`,
+/// once: a retry that fails the same way is the line already standing.
+pub(crate) fn keep_failed_turn(
+    config_root: &Path,
+    local_data_root: &Path,
+    channel_id: &str,
+    bot_id: &str,
+    trigger_seq: Option<u64>,
+    error: &TurnError,
+) -> Result<ChannelMessage, String> {
+    let (kind, text) = failed_turn_line(local_data_root, bot_id, error.clone());
+    if trigger_seq.is_some() {
+        let page = read_channel_page(config_root, channel_id, None, HISTORY_MESSAGES)?;
+        let standing = page
+            .messages
+            .into_iter()
+            .rfind(|line| line.reply_to_seq == trigger_seq && line.sender_id == bot_id)
+            .filter(|line| line.kind == kind && line.text == text);
+        if let Some(line) = standing {
+            return Ok(line);
+        }
+    }
+    append_peer_reply(config_root, channel_id, bot_id, kind, text, trigger_seq)
+}
+
+/// Tells the room a turn failed, with the line it keeps. Never called for a
+/// turn the person stopped: that is no failure.
+fn tell_failed_turn(
+    app: &AppHandle,
+    state: &AppState,
+    channel_id: &str,
+    bot_id: &str,
+    trigger_seq: Option<u64>,
+    error: &TurnError,
+) {
+    let message = keep_failed_turn(
+        state.config_root(),
+        state.local_data_root(),
+        channel_id,
+        bot_id,
+        trigger_seq,
+        error,
+    );
+    emit_bots_delta(
+        app,
+        state,
+        BotDeltaEvent {
+            bot_id: Some(bot_id.to_string()),
+            channel_id: Some(channel_id.to_string()),
+            mood: Some(BotMood::Failed),
+            message: message.ok(),
+            error_kind: Some(error.error_kind()),
+            trigger_seq,
+            ..BotDeltaEvent::new("turn_failed")
+        },
+        true,
+    );
 }
 
 /// A routine run that did not go through: its record keeps its fixed reason.
@@ -4061,7 +4122,7 @@ pub(crate) enum WireStop {
     /// The turn ran past its own clock.
     TimedOut { secs: u64 },
     /// The person did not answer a card in time.
-    CardTimedOut { secs: u64 },
+    Unanswered,
     /// The person allowed it, and the request offers no one-time allow:
     /// nothing was allowed.
     NoOneTimeAllow,
@@ -4076,15 +4137,13 @@ impl From<String> for WireStop {
 }
 
 impl WireStop {
-    fn into_turn_error(self, bot_id: &str) -> TurnError {
+    pub(crate) fn into_turn_error(self, bot_id: &str) -> TurnError {
         match self {
             Self::Cancelled => TurnError::cancelled(),
             Self::TimedOut { secs } => {
                 format!("bot `{bot_id}` wire turn timed out after {secs}s").into()
             }
-            Self::CardTimedOut { secs } => {
-                format!("bot `{bot_id}` approval timed out after {secs}s").into()
-            }
+            Self::Unanswered => TurnError::reason(TurnFailure::Unanswered),
             Self::NoOneTimeAllow => {
                 format!("bot `{bot_id}` could not be allowed: the request offers no one-time allow")
                     .into()
@@ -4307,9 +4366,7 @@ pub(crate) fn drive_wire_turn(
                 }
                 PersonReply::Unanswered => {
                     port.interrupt();
-                    return Err(WireStop::CardTimedOut {
-                        secs: APPROVAL_LIMIT.as_secs(),
-                    });
+                    return Err(WireStop::Unanswered);
                 }
             }
         }
@@ -4492,7 +4549,11 @@ impl WireTurnPort for LiveWire<'_> {
             .get_webview_window(BOTS_WINDOW_LABEL)
             .is_some_and(|w| w.is_visible().unwrap_or(false) && w.is_focused().unwrap_or(false));
         if !bots_focused {
-            crate::notify_call::notify_bot_approval(self.app, &self.bot.name, &approval.tool);
+            let ask = approval
+                .questions
+                .first()
+                .map_or(&approval.tool, |first| &first.question);
+            crate::notify_call::notify_bot_ask(self.app, &self.bot.name, ask);
         }
         let reply = wait_for_person(&waiting, self.cancel, APPROVAL_LIMIT);
         if let Some(expired) = self.state.bots().clear_approval_waiter(&approval.id) {
@@ -6757,20 +6818,8 @@ fn run_human_message_turn(
                 return Err(error);
             }
             Err(error) => {
-                let err_kind = error.error_kind();
-                emit_bots_delta(
-                    app,
-                    state,
-                    BotDeltaEvent {
-                        bot_id: Some(bot.id.clone()),
-                        channel_id: Some(channel_id.to_string()),
-                        mood: Some(BotMood::Failed),
-                        error_kind: Some(err_kind),
-                        trigger_seq: Some(human_msg.seq),
-                        ..BotDeltaEvent::new("turn_failed")
-                    },
-                    true,
-                );
+                let trigger = Some(human_msg.seq);
+                tell_failed_turn(app, state, channel_id, &bot.id, trigger, &error);
                 return Err(error);
             }
         };
@@ -6796,19 +6845,8 @@ fn run_human_message_turn(
         && !turn_result.text.trim().is_empty()
     {
         let error = TurnError::reason(TurnFailure::InvalidPlan);
-        emit_bots_delta(
-            app,
-            state,
-            BotDeltaEvent {
-                bot_id: Some(bot.id.clone()),
-                channel_id: Some(channel_id.to_string()),
-                mood: Some(BotMood::Failed),
-                error_kind: Some(error.error_kind()),
-                trigger_seq: Some(human_msg.seq),
-                ..BotDeltaEvent::new("turn_failed")
-            },
-            true,
-        );
+        let trigger = Some(human_msg.seq);
+        tell_failed_turn(app, state, channel_id, &bot.id, trigger, &error);
         return Err(error);
     }
     let research = triage_outcome
@@ -7522,37 +7560,14 @@ fn drain_human_queue(app: &AppHandle, state: &AppState, bot_id: &str) {
             discussion,
         },
     );
-    if let Err(error) = turn {
-        // A turn the person stopped leaves no failure in the room.
-        if error.is_cancelled() {
-            return;
-        }
-        let (kind, text) = failed_turn_line(state.local_data_root(), &bot.id, error);
-        let now_ms = epoch_ms_now();
-        let message = ChannelMessage {
-            seq: next_message_seq(now_ms),
-            channel_id: item.channel_id,
-            sender_id: bot.id.clone(),
-            kind,
-            text,
-            reply_to_seq: saved_human_seq,
-            created_at_ms: now_ms,
-            metrics: None,
-            attachments: None,
-        };
-        let _ = append_channel_message(state.config_root(), &message);
-        emit_bots_delta(
-            app,
-            state,
-            BotDeltaEvent {
-                bot_id: Some(bot.id.clone()),
-                channel_id: Some(message.channel_id.clone()),
-                mood: Some(BotMood::Failed),
-                message: Some(message),
-                ..BotDeltaEvent::new("turn_completed")
-            },
-            true,
-        );
+    // A turn the person stopped leaves no failure in the room. Any other is told
+    // here as well: nobody waits on a queued send to hear of one that failed
+    // before its turn began.
+    if let Err(error) = turn
+        && !error.is_cancelled()
+    {
+        let channel_id = &item.channel_id;
+        tell_failed_turn(app, state, channel_id, &bot.id, saved_human_seq, &error);
     }
 }
 
@@ -8389,20 +8404,10 @@ pub(crate) async fn bots_retry_turn(
                     return Err(TURN_CANCELLED.to_string());
                 }
                 Err(error) => {
-                    let err_kind = error.error_kind();
-                    emit_bots_delta(
-                        &app,
-                        &state,
-                        BotDeltaEvent {
-                            bot_id: Some(bot.id.clone()),
-                            channel_id: Some(channel_id.clone()),
-                            mood: Some(BotMood::Failed),
-                            error_kind: Some(err_kind),
-                            trigger_seq: Some(resolved_seq),
-                            ..BotDeltaEvent::new("turn_failed")
-                        },
-                        true,
-                    );
+                    // Kept under the line the person retried, so trying again
+                    // starts from the same place.
+                    let trigger = trigger_seq.or(Some(resolved_seq));
+                    tell_failed_turn(&app, &state, &channel_id, &bot.id, trigger, &error);
                     return Err(error.into_detail());
                 }
             };

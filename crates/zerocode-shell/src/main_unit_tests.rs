@@ -44376,8 +44376,8 @@ mod bot_turns {
             "the routine's record lost why its run failed: {record}"
         );
         assert!(
-            history.contains("(its turn did not run"),
-            "the bots no longer read that the turn did not run: {history}"
+            history.contains("(its turn gave no answer"),
+            "the bots no longer read that the turn gave no answer: {history}"
         );
         assert!(
             log.contains("`bot-a` did not run (account)")
@@ -44552,6 +44552,83 @@ mod bot_turns {
             }),
             ..bot(id, BotProvider::Codex, None, None)
         }
+    }
+
+    /// A person's message that got no answer keeps why under it, in the room and
+    /// so past a restart. Trying again and failing the same way is the line
+    /// already standing; another reason, another message or a failure after an
+    /// answer is a line of its own.
+    #[test]
+    fn a_message_whose_turn_failed_keeps_one_line_for_each_reason() {
+        use crate::bots_runtime::format_channel_history;
+        use crate::cmd::bots::{TurnError, WireStop, keep_failed_turn};
+        use zerocode_core::bots::BotTurnErrorKind;
+
+        let root = tempfile::tempdir().expect("temp root");
+        let (config, local) = (root.path().join("config"), root.path().join("local"));
+        std::fs::create_dir_all(&local).expect("the window's local folder");
+        let keep = |trigger: Option<u64>, error: &TurnError| {
+            keep_failed_turn(&config, &local, "ch-main", "bot-a", trigger, error)
+                .expect("the room keeps the line")
+        };
+        let run = TurnError::from("codex exited with status 1".to_string());
+        let unanswered = WireStop::Unanswered.into_turn_error("bot-a");
+        assert_eq!(unanswered.error_kind(), BotTurnErrorKind::Unanswered);
+
+        let first = keep(Some(7), &run);
+        assert_eq!(
+            (first.kind, first.text.as_str(), first.reply_to_seq),
+            (ChannelMessageKind::TurnFailed, "run", Some(7))
+        );
+        assert_eq!(
+            keep(Some(7), &run).seq,
+            first.seq,
+            "the same failure is said once"
+        );
+        let card = keep(Some(7), &unanswered);
+        assert_eq!(
+            (card.text.as_str(), card.reply_to_seq),
+            ("unanswered", Some(7))
+        );
+        assert_ne!(keep(Some(8), &unanswered).seq, card.seq);
+        append_peer_reply(
+            &config,
+            "ch-main",
+            "bot-a",
+            ChannelMessageKind::Bot,
+            "done".to_string(),
+            Some(8),
+        )
+        .expect("an answer");
+        keep(Some(8), &unanswered);
+
+        let page = read_channel_page(&config, "ch-main", None, 24).expect("the room reads");
+        let lines: Vec<_> = page
+            .messages
+            .iter()
+            .map(|line| (line.text.as_str(), line.reply_to_seq))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                ("run", Some(7)),
+                ("unanswered", Some(7)),
+                ("unanswered", Some(8)),
+                ("done", Some(8)),
+                ("unanswered", Some(8)),
+            ]
+        );
+        let history = format_channel_history(
+            "ch-main",
+            &page.messages[..2],
+            &[bot("bot-a", BotProvider::Codex, None, None)],
+            12_288,
+        );
+        assert!(
+            history.contains("(its turn gave no answer; work it had begun may already be done)")
+                && history.contains("(its turn stopped: the user did not answer"),
+            "the next bots are told something else than what happened: {history}"
+        );
     }
 
     /// An endpoint that did not answer says which host and, for a late one,
@@ -45570,10 +45647,7 @@ mod bot_turns {
                 vec![asking.clone()],
                 vec![(Duration::from_secs(300), PersonReply::Unanswered)],
             );
-            assert_eq!(
-                stopped_by(drive(&wire)),
-                WireStop::CardTimedOut { secs: 300 }
-            );
+            assert_eq!(stopped_by(drive(&wire)), WireStop::Unanswered);
             assert_eq!(wire.interrupts.get(), 1);
 
             let wire = ScriptedWire::new(

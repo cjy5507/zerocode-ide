@@ -413,8 +413,8 @@ pub enum ChannelMessageKind {
     Clarification,
     Addition,
     SystemHandoff,
-    /// A collaboration turn that did not run: its text is why — its fixed
-    /// reason's word ([`TurnFailure::word`]) — not the bot's words.
+    /// A turn that did not run: its text is why — its fixed reason's word
+    /// ([`TurnFailure::word`]) — not the bot's words.
     TurnFailed,
     /// A member that had nothing new to add in an extra round of a room's
     /// discussion. It keeps no words: the window says who stood aside.
@@ -453,6 +453,8 @@ pub enum TurnFailure {
     MemberBusy,
     /// An independent lookup could not be run with the required restrictions.
     ResearchUnavailable,
+    /// The person did not answer the bot's question or approval in time.
+    Unanswered,
     /// The account the bot is bound to was not confirmed as the one its CLI
     /// would run as.
     Account,
@@ -470,6 +472,7 @@ impl TurnFailure {
             Self::InvalidPlan => "invalid_plan",
             Self::MemberBusy => "member_busy",
             Self::ResearchUnavailable => "research_unavailable",
+            Self::Unanswered => "unanswered",
             Self::Account => "account",
             Self::Run => "run",
         }
@@ -486,6 +489,7 @@ impl TurnFailure {
             Self::InvalidPlan,
             Self::MemberBusy,
             Self::ResearchUnavailable,
+            Self::Unanswered,
             Self::Account,
         ]
         .into_iter()
@@ -599,6 +603,7 @@ pub enum BotTurnErrorKind {
     ImageUnsupported,
     AttachmentAccess,
     InvalidPlan,
+    Unanswered,
     AuthRequired,
     RateLimited,
     CliMissing,
@@ -909,6 +914,7 @@ mod tests {
             TurnFailure::AttachmentAccess,
             TurnFailure::ImageUnsupported,
             TurnFailure::InvalidPlan,
+            TurnFailure::Unanswered,
         ] {
             assert_eq!(
                 serde_json::to_string(&failure).expect("serialize"),

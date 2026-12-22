@@ -776,13 +776,19 @@ fn unlabeled_in(ledger: &Path) -> Vec<(String, TermId, i64)> {
         .collect()
 }
 
-/// Posts a non-blocking desktop notification when a Bot needs approval while
-/// the Bots window is hidden or unfocused. Masks private tokens before display.
-pub(crate) fn notify_bot_approval(app: &AppHandle, bot_name: &str, tool: &str) {
+/// Posts a non-blocking desktop notification when a Bot waits on the person —
+/// its question, or the tool it wants allowed — while the Bots window is hidden
+/// or unfocused, under the switches and in the words of every other notice.
+/// Masks private tokens before display.
+pub(crate) fn notify_bot_ask(app: &AppHandle, bot_name: &str, ask: &str) {
     use tauri_plugin_notification::NotificationExt;
-    let masked_tool = zerocode_core::private_data::mask(tool).text;
-    let title = format!("ZeroCode Bots: {bot_name}");
-    let body = format!("Approval needed: {masked_tool}");
+    let ring = zerocode_core::notify::Ring::Attention;
+    if !crate::pane_runtime::ring_gates_open(app, ring) {
+        return;
+    }
+    let masked = zerocode_core::private_data::mask(ask).text;
+    let zerocode_core::notify::Notice { title, body } =
+        zerocode_core::notify::notice("ZeroCode Bots", bot_name, ring, false, Some(&masked), None);
     let app = app.clone();
     let _ = std::thread::Builder::new()
         .name("zerocode-bots-notify".to_string())
