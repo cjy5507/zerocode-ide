@@ -4822,8 +4822,16 @@ export async function testPhonePage(browser, ok) {
           await show([{ role: "user", text: "또?", at: NOW }], { next: 5, unanswered: true });
           const lost = await face();
           ok(says("an answer that did not come leaves one tired face beside the way to ask again"), lost.mood === "trouble" && lost.seats === 1 &&
-            await page.locator(".work-learned .work-zero").count() === 1 && lost.forever === 0 && !phone.faults.length,
-            JSON.stringify({ lost, faults: phone.faults }));
+            await page.locator(".work-learned .work-zero").count() === 1 && lost.forever === 0, JSON.stringify(lost));
+
+          await page.locator(".work-private .work-entry").fill("앱 열어 줘");
+          await page.locator(".work-private .work-send").tap();
+          await answer(path, 200, { ...agent, page: null });
+          await show([{ role: "user", text: "앱 열어 줘", at: NOW }], { next: 6, status: "asking", pendingAction: { actionId: "p1", tool: "app_open",
+            label: "tool.name.app_open", ask: "tool.confirmTitle", icon: "ok", tier: 2, target: "app.baemin", targetKey: true, reason: "앱 열어 줘" } });
+          const asks = await face();
+          ok(says("while it waits for a yes its face asks too"), asks.mood === "asking" && asks.forever === 0 &&
+            await page.locator(".work-private .work-ask").isVisible() && !phone.faults.length, JSON.stringify({ asks, faults: phone.faults }));
         } finally { await phone.close(); }
       }
     });
