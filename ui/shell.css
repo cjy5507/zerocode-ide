@@ -7771,8 +7771,8 @@ svg.wt-agent-dot {
 }
 
 .pane-title-act .icon {
-  width: 12px;
-  height: 12px;
+  width: var(--pane-act-icon, 12px);
+  height: var(--pane-act-icon, 12px);
 }
 
 /* Untitled, the bar is chromeless — Orca's `data-chromeless`: no strip, no
@@ -7801,6 +7801,42 @@ svg.wt-agent-dot {
 .pane-title-bar[data-chromeless] .pane-title-act,
 .pane-slot.is-named-above > .pane-title-bar .pane-title-act {
   pointer-events: auto;
+}
+
+/* Over a conversation those actions are the end of its head row, at the size of
+ * the controls beside them: in the corner they lay on the head's search. The
+ * head keeps their room (`.pane-slot > .pane-chat .worker-head.chat-head`).
+ * A class and never `:has()`: the terminal's rows stand in the slot too, and
+ * each of its frames would ask the slot again (style work +25%). */
+.pane-slot.is-chat {
+  container: pane-slot / inline-size;
+}
+
+.pane-slot.is-chat > .pane-title-bar:not(:has(> .pane-title-text, > .pane-title-input)),
+.pane-slot.is-chat.is-named-above > .pane-title-bar:not(:has(> .pane-title-input)) {
+  /* The middle of the head's one line; its first of two in a narrow pane. */
+  top: var(--pane-acts-top, 10px);
+  right: var(--space-2);
+}
+
+.pane-slot.is-chat .pane-title-act {
+  /* Not a rule on `.icon`: every icon of the conversation would be asked again when it comes back. */
+  --pane-act-icon: var(--icon-size);
+  width: var(--control-height-md);
+  height: var(--control-height-md);
+  border-radius: var(--radius-md);
+  color: var(--ink-mist);
+}
+
+.pane-slot.is-chat .pane-title-act:hover {
+  background: var(--row-hover);
+  color: var(--ink-chalk);
+}
+
+@container pane-slot (max-width: 465px) {
+  .pane-title-bar {
+    --pane-acts-top: var(--space-1);
+  }
 }
 
 /* Continue-in-new-session stands only on the ACTIVE pane — Orca's
@@ -17420,6 +17456,18 @@ body.mod-held .term-link,
   flex-wrap: wrap;
   gap: var(--space-2);
   padding: var(--space-2) var(--helper-gutter);
+}
+
+.pane-slot > .pane-chat .worker-head.chat-head {
+  padding-right: calc(var(--space-3) + var(--pane-acts) * var(--control-height-md));
+}
+
+.pane-slot > .pane-chat {
+  --pane-acts: 2;
+}
+
+.pane-title-bar[data-acts="3"] ~ .pane-chat {
+  --pane-acts: 3;
 }
 
 .chat-head > .worker-meta {
@@ -65749,9 +65797,14 @@ body.sftp-active #ask-scrim { z-index: var(--sftp-confirm-layer); }
 @container pane-chat (max-width: 465px) {
   .is-chat-page .worker-head.chat-head {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) auto auto;
+    grid-template-columns: minmax(0, 1fr) auto auto calc((var(--pane-acts, 1) - 1) * var(--control-height-md)) minmax(calc(min(var(--pane-acts, 0), 1) * var(--control-height-md)), max-content);
     gap: 0 var(--space-1);
     padding-block: var(--space-1);
+  }
+
+  /* The pane's actions stand on the first line alone: its last two columns are theirs, and the second line uses them. */
+  .pane-slot > .pane-chat .worker-head.chat-head {
+    padding-right: var(--space-3);
   }
 
   .chat-head > .worker-meta {
@@ -65765,8 +65818,13 @@ body.sftp-active #ask-scrim { z-index: var(--sftp-confirm-layer); }
   }
 
   .chat-head .chat-view {
-    grid-area: 2 / 2 / auto / -1;
+    grid-area: 2 / 2 / auto / 5;
     justify-self: end;
+  }
+
+  /* The name's line keeps the search and the pane's actions; the rest stands under it. */
+  .chat-head > .chat-session-inspector {
+    grid-area: 1 / 1 / auto / 3;
   }
 
   .chat-head-find {
@@ -65774,7 +65832,7 @@ body.sftp-active #ask-scrim { z-index: var(--sftp-confirm-layer); }
   }
 
   .chat-head-review {
-    grid-area: 1 / 2;
+    grid-area: 2 / 5;
   }
 
   .chat-result.is-single .chat-result-file {

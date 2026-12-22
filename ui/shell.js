@@ -15946,6 +15946,7 @@ function paintShownPaneHeads() {
  * stage's per-slot pass, so a page is shown exactly when its screen would have
  * been and the pane's tab is on stage. The surface that arrives wears the fade. */
 function placePaneChat(term, slot, shown) {
+  writeClass(slot, "is-chat", shown);
   const held = paneChats.get(term);
   if (!held) return;
   if (shown) {
