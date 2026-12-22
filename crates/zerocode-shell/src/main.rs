@@ -770,7 +770,7 @@ struct Cadence {
 }
 
 impl Cadence {
-    /// Something was sent to a child. Run now.
+    /// Something was sent to a child, or its answer is in. Run now.
     fn wake(&self) {
         let mut stirred = self
             .stirred
@@ -1395,7 +1395,7 @@ struct ShellRuntime {
     commit_failure: Mutex<Option<CommitFailure>>,
     /// The pump's clock. Written to by every command that sends something to
     /// a child, so the loop is running again before the echo comes back.
-    cadence: Cadence,
+    cadence: Arc<Cadence>,
     /// Pending runtime SSH credential questions (P0-20). The connect roads
     /// ask through it and `ssh_submit_credential` answers into it; see
     /// `ssh_prompt` for the ported Orca contract.
@@ -2559,6 +2559,11 @@ fn build_app_state(paths: app_paths::AppPaths, root: PathBuf) -> AppState {
         (hydrated.pruned == 0 && !hydrated.raw.is_empty()).then_some(hydrated.raw);
     let last_statuses = hydrated.entries;
 
+    let cadence = Arc::new(Cadence::default());
+    let terminals = TerminalRegistry::default();
+    let heard = Arc::clone(&cadence);
+    terminals.on_answer(Arc::new(move || heard.wake()));
+
     let runtime = ShellRuntime {
         paths,
         primary_selection: primary_selection::PrimarySelection::default(),
@@ -2570,7 +2575,7 @@ fn build_app_state(paths: app_paths::AppPaths, root: PathBuf) -> AppState {
         supervisor,
         supervisor_unavailable,
         registry: Mutex::new(LaneRegistry::new()),
-        terminals: TerminalRegistry::default(),
+        terminals,
         tree_ops: Mutex::new(file_tree_ops::History::default()),
         tree_hooks: Mutex::new(file_tree_hooks::Pending::default()),
         resource_usage: Mutex::new(resource_usage::ResourceUsageState::default()),
@@ -2644,7 +2649,7 @@ fn build_app_state(paths: app_paths::AppPaths, root: PathBuf) -> AppState {
         native_tray: native_tray::NativeTray::default(),
         awake,
         commit_failure: Mutex::new(None),
-        cadence: Cadence::default(),
+        cadence,
         ssh_credentials: ssh_prompt::CredentialBroker::default(),
         window_blur_active: wants_blur,
         ssh_hosts,
