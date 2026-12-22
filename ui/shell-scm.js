@@ -579,6 +579,9 @@ function pressPanelToggle(side) {
 
 el("toggle-sidebar").addEventListener("click", () => pressPanelToggle("sidebar"));
 el("toggle-aside").addEventListener("click", () => pressPanelToggle("aside"));
+el("toggle-focus").addEventListener("click", () => {
+  void loadFocusLayout().then(() => focusLayout.toggle(), (error) => showError(String(error)));
+});
 el("sidebar-rail-open").addEventListener("click", () => openRailSheet("sidebar"));
 
 /* A rail's tab opens its panel; the tab whose panel is up closes it. Its own listener above has run by the time this

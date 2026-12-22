@@ -1,0 +1,88 @@
+/* 「집중 보기」 (`shell-focus-layout.js`): the web layout a person turns on. Loaded with its script. */
+.focus-title {
+  display: none;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: var(--control-height-sm);
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--ink-mist);
+  font: var(--type-label-12);
+  cursor: pointer;
+  transition: color var(--motion-fast) var(--ease-standard);
+}
+
+.focus-title:hover {
+  color: var(--ink-chalk);
+}
+
+.focus-title .icon {
+  width: var(--icon-size-sm);
+  height: var(--icon-size-sm);
+  transition: transform var(--motion-fast) var(--ease-standard);
+}
+
+.focus-title[aria-expanded="true"] .icon {
+  transform: rotate(90deg);
+}
+
+/* The sidebar is the conversations: the project tree folds under its own name, and the list takes its room and scrolls,
+ * so the marks above and the foot below stay in view. Without the list there is nothing to give the room to. */
+:root[data-focus-layout="on"][data-chat-list="on"] {
+  .focus-title {
+    display: inline-flex;
+  }
+
+  #sidebar-title {
+    display: none;
+  }
+
+  &:not([data-focus-projects]) {
+    #sidebar-scroll {
+      display: none;
+    }
+
+    .threads > .nav-rows {
+      flex: 1 1 auto;
+      min-height: 0;
+      grid-template-rows: auto minmax(0, 1fr);
+    }
+
+    .chat-list {
+      /* The room held for a row a turn hides (`holdChatListHeight`) has no tree under it to keep still. */
+      min-height: 0 !important;
+      overflow-y: auto;
+      scrollbar-width: none;
+    }
+  }
+}
+
+/* A past conversation is one line: its name and when. */
+.chat-row[data-said="past"] .chat-row-sub {
+  display: none;
+}
+
+.chat-row[data-said="past"] .chat-row-open {
+  min-height: var(--control-height-md);
+  padding-block: 0;
+}
+
+/* One stage in a wide window: the tabs stand in the title bar's empty middle. Under 1366px their names would be cut
+ * shorter than below it. */
+@media (min-width: 1366px) {
+  :root[data-focus-layout="on"] #stage > #pane-0 > #tabstrip {
+    position: fixed;
+    top: 0;
+    left: calc(var(--sidebar-width) + var(--space-2));
+    right: 240px;
+    z-index: 5;
+    height: var(--titlebar-height);
+    background: none;
+    pointer-events: none;
+
+    > * {
+      pointer-events: auto;
+    }
+  }
+}

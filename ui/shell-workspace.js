@@ -18303,6 +18303,7 @@ function chatListGroups(now = Date.now()) {
   // The longest wait first: it is the one most owed. The rest, newest first.
   groups.get("waiting").sort((one, two) => one.at - two.at);
   for (const name of ["pinned", "working", "today"]) groups.get(name).sort((one, two) => two.at - one.at);
+  if (typeof focusLayout !== "undefined") focusLayout.fill(groups);
   return groups;
 }
 
@@ -18369,7 +18370,8 @@ function openChatRow(row) {
     openTurnConversation(row.card);
     return;
   }
-  if (row.term !== null) void openPaneFromBoard(row.term);
+  if (row.open) row.open();
+  else if (row.term !== null) void openPaneFromBoard(row.term);
 }
 
 function chatListShown() {
@@ -18692,6 +18694,8 @@ function chatRowNode(row) {
   node.__tipTitle = row.title;
   open.addEventListener("click", () => openChatRow(node.__row));
   node.append(open);
+  // One of before (`focusLayout`) is neither pinned nor put away.
+  if (row.open) return node;
   const pinned = chatListNotes.pinned.has(row.key);
   const pin = document.createElement("button");
   pin.type = "button";

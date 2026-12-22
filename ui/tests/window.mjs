@@ -102,6 +102,7 @@ import {
 import { testConversationAsk } from "./conversation-ask.mjs";
 import { testConversationRefused } from "./conversation-refused.mjs";
 import { testConversationClipWidth, testConversationCorner } from "./conversation-corner.mjs";
+import { testFocusLayout } from "./focus-layout.mjs";
 import { testConversationPin, testConversationResult, testConversationViewMenu } from "./conversation-result.mjs";
 import { testConversationBeside } from "./conversation-beside.mjs";
 import { testHelperDoors } from "./helper-doors.mjs";
@@ -1105,6 +1106,7 @@ suite("conversation-ask", ({ browser, origin, ok }) => testConversationAsk(brows
 suite("conversation-refused", ({ browser, origin, ok }) => testConversationRefused(browser, origin, ok));
 suite("conversation-corner", ({ browser, origin, ok }) => testConversationCorner(browser, origin, ok));
 suite("conversation-clip-width", ({ browser, origin, ok }) => testConversationClipWidth(browser, origin, ok));
+suite("focus-layout", ({ browser, origin, ok }) => testFocusLayout(browser, origin, ok));
 suite("conversation-after", ({ browser, origin, ok }) => testConversationAfter(browser, origin, ok));
 // The T3 Code chat view (2026-11-08): bubble, settled-turn folds, prose, composer, head, panel, quote, 「결과만」.
 suite("conversation-t3", ({ browser, origin, ok }) => testConversationT3(browser, origin, ok));

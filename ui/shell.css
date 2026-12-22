@@ -703,6 +703,32 @@ kbd {
   background: none;
 }
 
+/* 「집중 보기」, where the window is wide enough to gain by it; on, its way back always stands. */
+#toggle-focus {
+  border-radius: var(--radius-sm);
+  color: var(--ink-mist);
+  transition: color var(--motion-fast) var(--ease-standard);
+}
+
+#toggle-focus:is(:hover, [aria-pressed="true"]) {
+  color: var(--ink-chalk);
+}
+
+#toggle-focus[aria-pressed="true"] {
+  background: var(--row-hover);
+}
+
+#toggle-focus .icon {
+  width: var(--icon-size-sm);
+  height: var(--icon-size-sm);
+}
+
+@media (max-width: 1279px) {
+  #toggle-focus[aria-pressed="false"] {
+    display: none;
+  }
+}
+
 /* -------------------------------------------------------------------- body */
 
 .body {

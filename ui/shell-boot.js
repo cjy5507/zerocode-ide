@@ -272,7 +272,9 @@ const GRIP_MISS_SLOP = 8;
 function pressBesideControl(grip, x, y) {
   const titlebar = grip.closest("#titlebar");
   if (!titlebar) return null;
-  for (const child of titlebar.querySelectorAll("button, [role=\"tab\"], input, select, a")) {
+  // In 「집중 보기」 the tabs stand over the title bar.
+  const lifted = document.querySelectorAll("[data-focus-layout] #tabstrip :is(button, [role=\"tab\"])");
+  for (const child of [...titlebar.querySelectorAll("button, [role=\"tab\"], input, select, a"), ...lifted]) {
     const box = child.getBoundingClientRect();
     if (!box.width || !box.height) continue;
     if (
@@ -583,6 +585,11 @@ function loadShellScript(src, isReady) {
 function loadAnswerMedia() {
   return loadShellScript("./shell-answer-media.js", () => typeof answerMedia !== "undefined")
     .then(() => answerMedia.ready);
+}
+
+function loadFocusLayout() {
+  return loadShellScript("./shell-focus-layout.js", () => typeof focusLayout !== "undefined")
+    .then(() => focusLayout.ready);
 }
 
 function ensureKnowledge3d() {
