@@ -3175,6 +3175,14 @@ mod tests {
                 ),
             "a refused window resize must fall through to the webview road:\n{window_nudge}"
         );
+        // `set_size` takes the content's size; handing it a size with the
+        // frame in it grows the window by that frame at every start.
+        let code = strip_comments(window_nudge);
+        assert!(
+            code.contains("window_size_for_webview(&window, &webview)")
+                && !code.contains("outer_size"),
+            "the nudge must read the content size:\n{window_nudge}"
+        );
         let webview_nudge = block_after(source, "pub(super) async fn nudge_main_webview_bounds(");
         for said in [
             "boot nudge skipped ({why}): the webview is gone",

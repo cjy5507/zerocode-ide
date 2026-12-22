@@ -555,14 +555,11 @@ pub(super) fn restore_main_window_bounds(app: &AppHandle) {
         .local_data_root()
         .join(artifact_file::MAIN_WINDOW_BOUNDS);
     let raw = stored_window_bounds(&file);
-    if let Some(saved) = restorable_bounds(raw, &monitor_rects(app), MAIN_MIN_SIZE) {
-        let _ = main.set_size(tauri::LogicalSize::new(saved.width, saved.height));
-        let _ = main.set_position(tauri::LogicalPosition::new(saved.x, saved.y));
-    } else if let Some(area) = first_run_size(app) {
-        // 자리는 주지 않는다 — 크기만. OS 가 새 창을 놓는 규칙이 이 창에도
-        // 그대로 적용되어야 하고, Orca 도 `defaultBounds` 에 width/height 만
-        // 담는다 (`createMainWindow.ts:249-255`).
-        let _ = main.set_size(tauri::LogicalSize::new(area.0, area.1));
+    if let Some(bounds) = restorable_bounds(raw, &monitor_rects(app), MAIN_MIN_SIZE)
+        .or_else(|| first_run_bounds(app, &main))
+    {
+        let _ = main.set_size(tauri::LogicalSize::new(bounds.width, bounds.height));
+        let _ = main.set_position(tauri::LogicalPosition::new(bounds.x, bounds.y));
     }
     if raw.is_some_and(|bounds| bounds.maximized) {
         let _ = main.maximize();
@@ -574,19 +571,49 @@ pub(super) fn restore_main_window_bounds(app: &AppHandle) {
     keep_main_webview_fitted(app, "main");
 }
 
-/// 처음 켠 창이 설 크기 — 주 화면의 작업 영역 전체.
+/// 작업 영역을 테두리째 채우는 창의 자리: 내용은 영역에서 테두리를 뺀
+/// 만큼이고, 왼쪽 위는 영역의 것이다. 남는 것이 없으면 `None`.
+pub(super) fn bounds_filling(area: WindowBounds, frame: (f64, f64)) -> Option<WindowBounds> {
+    let (width, height) = (area.width - frame.0, area.height - frame.1);
+    (width > 0.0 && height > 0.0).then_some(WindowBounds {
+        width,
+        height,
+        ..area
+    })
+}
+
+/// 처음 켠 창이 설 자리 — 주 화면의 작업 영역 전체.
 ///
 /// Orca 의 이유 그대로: *"on first launch fill the primary display work area
 /// so the window feels spacious without maximize(); saved bounds win later"*
 /// (`createMainWindow.ts:248`). 1280×800 로 태어난 창은 27인치 화면에서
 /// 우표만 하고, 사람이 맨 처음 하는 일이 창을 끌어 늘리는 것이 된다.
 ///
-/// 주 화면을 못 읽으면 `None` — 그러면 `tauri.conf.json` 이 말한 크기가 그대로
-/// 선다. 여기서 수를 지어내면 그 수가 두 번째 기본값이 된다.
-pub(super) fn first_run_size(app: &AppHandle) -> Option<(f64, f64)> {
+/// 크기와 함께 자리도 준다. Orca 가 width/height 만 담는 것은 자리를 OS 에
+/// 맡긴다는 뜻이 아니다 — Electron 은 자리를 받지 않은 창을 가운데에 놓고,
+/// 영역을 채우는 창의 가운데는 곧 왼쪽 위다. 여기서 비워 두면 Windows 는
+/// 창을 계단식으로 어긋나게 놓는다.
+///
+/// `set_size` 가 받는 것은 내용의 크기라 창의 테두리를 뺀다. 테두리는 어떤
+/// 크기 변경보다 먼저 읽는다 — macOS 의 `inner_size` 는 웹뷰의 틀이라 창을
+/// 늦게 따라온다.
+///
+/// 주 화면이나 창을 못 읽으면 `None` — 그러면 `tauri.conf.json` 이 말한
+/// 크기가 그대로 선다. 여기서 수를 지어내면 그 수가 두 번째 기본값이 된다.
+pub(super) fn first_run_bounds(
+    app: &AppHandle,
+    window: &tauri::WebviewWindow,
+) -> Option<WindowBounds> {
     let monitor = app.primary_monitor().ok().flatten()?;
-    let area = work_area_of(&monitor);
-    (area.width > 0.0 && area.height > 0.0).then_some((area.width, area.height))
+    let scale = window.scale_factor().ok()?;
+    let outer = window.outer_size().ok()?;
+    let inner = window.inner_size().ok()?;
+    let frame = tauri::PhysicalSize::new(
+        outer.width.saturating_sub(inner.width),
+        outer.height.saturating_sub(inner.height),
+    )
+    .to_logical::<f64>(scale);
+    bounds_filling(work_area_of(&monitor), (frame.width, frame.height))
 }
 
 /// 창의 웹뷰를 창 크기로 되돌려 앉힌다 — 창이 이미 아는 사실의 재선언이라
@@ -888,7 +915,12 @@ pub(super) async fn nudge_main_window_after_boot(app: AppHandle, label: &'static
         nudge_main_webview_bounds(&app, label, "the window is maximized").await;
         return;
     }
-    let Ok(size) = window.outer_size() else {
+    // 내용의 크기를 읽는다. `set_size` 가 받는 것이 그것이라, 테두리까지 잰
+    // 크기를 돌려주면 창이 켤 때마다 테두리만큼 자란다.
+    let Some(size) = app
+        .get_webview(label)
+        .and_then(|webview| window_size_for_webview(&window, &webview).ok())
+    else {
         note_window_event(
             app.state::<AppState>().local_data_root(),
             &format!("window {label} boot nudge skipped: its size could not be read"),
