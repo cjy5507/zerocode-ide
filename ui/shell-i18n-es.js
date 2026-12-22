@@ -7329,7 +7329,7 @@ registerI18nCatalog("es", {
     "settings.terminal.separateLightTheme": "Usar un tema claro distinto",
     "settings.terminal.separateLightThemeHint": "Si se desactiva, el modo claro comparte el tema y el color del divisor del modo oscuro.",
     "settings.terminal.matchClaudeTheme": "Igualar los colores de Claude Code al tema del terminal",
-    "settings.terminal.matchClaudeThemeHint": "Crea los colores de acento, diff y estado de Claude Code a partir de esta paleta del terminal, desde el próximo Claude Code que abras. Un tema que hayas elegido tú (uno para daltonismo, por ejemplo) y la cuenta «Predeterminado del sistema» se quedan como están.",
+    "settings.terminal.matchClaudeThemeHint": "Crea los colores de acento, diff y estado de Claude Code a partir de esta paleta del terminal, desde el próximo Claude Code que abras. Un tema que hayas elegido tú (uno para daltonismo, por ejemplo) y «El inicio de sesión de esta máquina» se quedan como están.",
     "settings.terminal.colorOverrides": "Sustituciones de color",
     "settings.terminal.colorOverridesHint": "Sustituye colores individuales sobre el tema elegido. Un valor vacío sigue el tema.",
     "settings.terminal.resetColorOverrides": "Restablecer todas las sustituciones",

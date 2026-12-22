@@ -7329,7 +7329,7 @@ registerI18nCatalog("ja", {
     "settings.terminal.separateLightTheme": "ライトテーマを個別に使う",
     "settings.terminal.separateLightThemeHint": "オフにすると、ライトモードでもダーク側のターミナルテーマと区切り線色を使います。",
     "settings.terminal.matchClaudeTheme": "Claude Code の配色をターミナルテーマに合わせる",
-    "settings.terminal.matchClaudeThemeHint": "Claude Code のアクセント・差分・状態の色をこのターミナルのパレットから作り、次に開く Claude Code から適用します。自分で選んだテーマ(色覚対応など)と「システム既定」のアカウントは変更しません。",
+    "settings.terminal.matchClaudeThemeHint": "Claude Code のアクセント・差分・状態の色をこのターミナルのパレットから作り、次に開く Claude Code から適用します。自分で選んだテーマ(色覚対応など)と「この機械のログイン」は変更しません。",
     "settings.terminal.colorOverrides": "色の上書き",
     "settings.terminal.colorOverridesHint": "選択したテーマの個別色を上書きします。空欄はテーマの色を使います。",
     "settings.terminal.resetColorOverrides": "色の上書きをすべてリセット",

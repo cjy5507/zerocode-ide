@@ -7329,7 +7329,7 @@ registerI18nCatalog("zh", {
     "settings.terminal.separateLightTheme": "单独使用浅色主题",
     "settings.terminal.separateLightThemeHint": "关闭后，浅色模式也使用深色终端主题和分隔线颜色。",
     "settings.terminal.matchClaudeTheme": "让 Claude Code 的配色跟随终端主题",
-    "settings.terminal.matchClaudeThemeHint": "用此终端调色板生成 Claude Code 的强调色、diff 和状态颜色，从下次打开的 Claude Code 起生效。你自己选的主题（如色觉辅助主题）和“系统默认”账号保持不变。",
+    "settings.terminal.matchClaudeThemeHint": "用此终端调色板生成 Claude Code 的强调色、diff 和状态颜色，从下次打开的 Claude Code 起生效。你自己选的主题（如色觉辅助主题）和“这台机器的登录”保持不变。",
     "settings.terminal.colorOverrides": "颜色覆盖",
     "settings.terminal.colorOverridesHint": "覆盖所选主题中的单个颜色。空值会沿用主题颜色。",
     "settings.terminal.resetColorOverrides": "重置所有颜色覆盖",

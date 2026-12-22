@@ -7340,7 +7340,7 @@ registerI18nCatalog("en", {
     "settings.terminal.separateLightTheme": "Use a separate light theme",
     "settings.terminal.separateLightThemeHint": "When off, light mode shares the dark terminal theme and divider color.",
     "settings.terminal.matchClaudeTheme": "Match Claude Code's colors to the terminal theme",
-    "settings.terminal.matchClaudeThemeHint": "Builds Claude Code's accent, diff, and status colors from this terminal palette, starting with the next Claude Code you open. A theme you picked yourself (a color-blind one, for example) and the System default account are left as they are.",
+    "settings.terminal.matchClaudeThemeHint": "Builds Claude Code's accent, diff, and status colors from this terminal palette, starting with the next Claude Code you open. A theme you picked yourself (a color-blind one, for example) and “This machine's login” are left as they are.",
     "settings.terminal.colorOverrides": "Color overrides",
     "settings.terminal.colorOverridesHint": "Override individual colors on top of the selected theme. An empty value follows the theme.",
     "settings.terminal.resetColorOverrides": "Reset all color overrides",
