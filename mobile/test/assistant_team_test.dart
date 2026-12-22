@@ -139,6 +139,49 @@ void main() {
     }
   });
 
+  test('an account signed in again keeps its chat, its model and its team, and another person\'s keeps none', () async {
+    Future<void> google(String id, String token) async => direct.connect(
+      await googleLogin(FakeGoogleSignInSdk(user: NativeGoogleUser(id: id, email: '$id@example.test'), token: token)),
+    );
+    Future<List<Object?>> shown() async => [
+      for (final event in (await post(direct, {'action': 'read', 'after': 0}))['page']['events'] as List) event['text'],
+    ];
+    Object? team() => direct.describe()['teamPreset'];
+    OAuthCredential chatGpt(String token, String person) => OAuthCredential(
+      provider: b,
+      accessToken: token,
+      refreshToken: 'refresh-$token',
+      expiresAtMs: later,
+      accountId: person,
+    );
+
+    final model = direct.modelChoices(direct.credentials[lead]!).last;
+    await direct.setOptions(lead, model: model);
+    await post(direct, {
+      'action': 'setTeam',
+      'team': [a.id, b.id],
+      'adaptive': false,
+    });
+    await post(direct, {'action': 'setTeam', 'team': null});
+    gemini.replies.add(geminiReply({'text': 'An answer'}));
+    await post(direct, {'action': 'send', 'text': 'A question'});
+    await settled(direct);
+
+    await google('acct-1', 'new-google-token');
+    await direct.connect(chatGpt('new-token', 'test-user'));
+    expect(direct.credentials[lead]!.accessToken, 'new-google-token');
+    expect(direct.effectiveModel(direct.credentials[lead]!), model);
+    expect(direct.describe()['agent'], lead.id);
+    expect(await shown(), ['A question', 'An answer']);
+    expect(team(), isNotNull);
+
+    await direct.connect(chatGpt('other-token', 'someone-else'));
+    expect(team(), isNull, reason: 'the team would send to an account it was not chosen for');
+    expect(await shown(), hasLength(2));
+    await google('acct-2', 'third-google-token');
+    expect(direct.describe()['agent'], isNull, reason: 'what was read for one Google account stays with it');
+  });
+
   test('a mention goes to just the named account and never changes the saved team or shares private context', () async {
     await post(direct, {'action': 'setTeamProfile', 'id': a.id, 'name': '나비'});
     final initial = await post(direct, {

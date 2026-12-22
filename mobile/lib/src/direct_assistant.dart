@@ -1762,6 +1762,11 @@ class DirectAssistantService extends ChangeNotifier {
 
   final _authEpoch = <DirectProvider, int>{};
 
+  /// The accounts whose AI refused their login or key since: they wait for
+  /// their person to connect them again.
+  final _refused = <DirectProvider>{};
+  bool needsReconnect(DirectProvider provider) => _refused.contains(provider);
+
   void _forgetTeamsUsing(DirectProvider provider) {
     final count = _book.teams.length;
     if (_agent == provider) _resetScreenTarget();
@@ -1808,6 +1813,18 @@ class DirectAssistantService extends ChangeNotifier {
       a.refreshToken == b.refreshToken &&
       a.accountId == b.accountId;
 
+  /// A new login to the same person's account, when both say whose they are.
+  static bool _sameAccount(OAuthCredential a, OAuthCredential b) =>
+      _sameAuth(a, b) ||
+      a.isOAuth &&
+          b.isOAuth &&
+          roadOf(a) == roadOf(b) &&
+          a.isNativeGoogle == b.isNativeGoogle &&
+          a.project == b.project &&
+          a.clientId == b.clientId &&
+          a.accountId != null &&
+          a.accountId == b.accountId;
+
   void _resetOpenAiCatalog() {
     _openAiAuthGeneration++;
     _openAiCatalogState = openAiCatalogIdle;
@@ -1820,6 +1837,10 @@ class DirectAssistantService extends ChangeNotifier {
     if (!credential.isValid) throw const FormatException('invalid-credential');
     final epoch = _bumpAuthEpoch(credential.provider);
     final beforeSave = _credentials[credential.provider];
+    // The model chosen for a road stays with it through another login.
+    if (beforeSave != null && credential.model == null && roadOf(beforeSave) == roadOf(credential)) {
+      credential = credential.copyWith(model: beforeSave.model, effort: beforeSave.effort);
+    }
     if (credential.provider == DirectProvider.openAiApi && (beforeSave == null || !_sameAuth(beforeSave, credential))) {
       _resetOpenAiCatalog();
     }
@@ -1842,12 +1863,13 @@ class DirectAssistantService extends ChangeNotifier {
         _listed.remove(road);
       }
     }
-    if (previous == null || switchedEndpoint || !_sameAuth(previous, saved)) _forgetTeamsUsing(saved.provider);
+    if (previous == null || switchedEndpoint || !_sameAccount(previous, saved)) _forgetTeamsUsing(saved.provider);
     _credentials = {..._credentials, saved.provider: saved};
+    _refused.remove(saved.provider);
     // Switching endpoints ends the open conversation so nothing replays to the
     // new server before explicit selection.
     final changedGoogle =
-        saved.provider == DirectProvider.googleGemini && previous != null && !_sameAuth(previous, saved);
+        saved.provider == DirectProvider.googleGemini && previous != null && !_sameAccount(previous, saved);
     if ((switchedEndpoint || changedGoogle) && _agent == saved.provider) {
       leave();
     } else if (_agent == saved.provider && (previous == null || previous.accessToken != saved.accessToken)) {
@@ -1865,6 +1887,7 @@ class DirectAssistantService extends ChangeNotifier {
     if ((_authEpoch[provider] ?? 0) != epoch) return;
     _forgetTeamsUsing(provider);
     _credentials = {..._credentials}..remove(provider);
+    _refused.remove(provider);
     if (provider == DirectProvider.openAiApi) {
       _resetOpenAiCatalog();
     } else if (credential != null) {
@@ -4835,6 +4858,7 @@ class DirectAssistantService extends ChangeNotifier {
         LlmError(:final reason) when reason == 'stream' => 'stream',
         _ => null,
       };
+      if (_failure == 'auth') _refused.add(provider);
       if (_live.trim().isNotEmpty) _recordAnswer(_live.trim());
       _live = '';
       _releasePhoneCuTurnLease();
@@ -4845,6 +4869,7 @@ class DirectAssistantService extends ChangeNotifier {
       return;
     }
     if (run != _run) return;
+    _refused.remove(provider);
     await _acceptReply(run, reply);
   }
 

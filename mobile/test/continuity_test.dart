@@ -282,6 +282,26 @@ void main() {
       expect(await shown(other), isEmpty);
     });
 
+    test('an account waits to be connected again from a refusal until it answers or is', () async {
+      final direct = await signedIn([router]);
+      direct.select(DirectProvider.openRouter.id);
+      Future<bool> refusedAfter(int status) async {
+        provider.responseStatus = status;
+        if (status == 200) provider.replies.add(chatText('Yes.'));
+        await post(direct, {'action': 'send', 'text': 'Hello'});
+        await settled(direct);
+        return direct.needsReconnect(DirectProvider.openRouter);
+      }
+
+      expect(direct.needsReconnect(DirectProvider.openRouter), isFalse);
+      expect(await refusedAfter(500), isFalse, reason: 'a server in trouble is no refusal');
+      expect(await refusedAfter(401), isTrue);
+      expect(await refusedAfter(200), isFalse);
+      expect(await refusedAfter(401), isTrue);
+      await direct.connect(router);
+      expect(direct.needsReconnect(DirectProvider.openRouter), isFalse);
+    });
+
     test('signing in again goes on with the same key and starts afresh with another', () async {
       final direct = await signedIn([router]);
       direct.select(DirectProvider.openRouter.id);

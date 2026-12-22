@@ -129,6 +129,11 @@ the file after two missed updates.
   when the paired PC is offline, and the app does not wait for that PC to
   open them. Use **Work** to control PC tasks. Beside a paired PC the app
   opens where you were last, on **Work** or on the assistant.
+- An account whose login or key was refused says so in the account list, and
+  opens at the ways to sign in. **Reconnect** in an account does the same at
+  any time. Signing in to the same account again keeps its chats, its model
+  and its team. An API key says nothing of whose it is, so a new key keeps
+  the open chat and its model, and you choose its team again.
 - **On the paired PC:** after QR pairing and approval on the PC, open the
   account picker in **Assistant**. The IDE's available agents appear beside
   phone accounts. Select one to send a new request through that PC. The
@@ -229,8 +234,9 @@ The phone stores names and pair preferences with its other assistant
 settings. Each AI receives its own nickname. When you send a team question,
 the lead sees your selection and workers see the assigned members and their
 own relationships. Keep personal information out of nicknames. Renaming
-someone keeps their relationships. Disconnecting or replacing an account
-clears its name and links. An edit takes effect on the next question.
+someone keeps their relationships. Disconnecting an account, or putting
+another in its place, clears its name and links. An edit takes effect on the
+next question.
 
 Choose a team using the people button above the composer. In Debate,
 a teammate can respond to another member's findings. A configured partner
