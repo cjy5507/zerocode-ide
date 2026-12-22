@@ -170,6 +170,18 @@ impl VerifiedSecretStore {
             .delete(account)
             .map_err(|_| VerifiedSecretError::Unavailable)
     }
+
+    /// [`Self::delete`], done only when the store then answers that it holds
+    /// nothing: the macOS one answers as done a delete the keychain refused.
+    pub fn delete_confirmed(&self, account: &str) -> Result<(), VerifiedSecretError> {
+        self.delete(account)?;
+        match self.standing(account) {
+            SecretStanding::Missing => Ok(()),
+            SecretStanding::Available | SecretStanding::Unreadable => {
+                Err(VerifiedSecretError::Unavailable)
+            }
+        }
+    }
 }
 
 impl From<SecretStoreErrorKind> for VerifiedSecretError {

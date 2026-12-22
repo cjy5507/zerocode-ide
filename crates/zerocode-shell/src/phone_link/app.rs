@@ -350,8 +350,7 @@ impl Home {
     /// phones come back waiting for the person at this PC ([`open`]).
     pub(super) fn end_trust(&self) {
         let secrets = (self.secrets)();
-        let unsealed = secrets.delete(SEAL_ACCOUNT).is_ok()
-            && secrets.standing(SEAL_ACCOUNT) == SecretStanding::Missing;
+        let unsealed = secrets.delete_confirmed(SEAL_ACCOUNT).is_ok();
         if !unsealed {
             let _ = secrets.write(SEAL_ACCOUNT, Zeroizing::new(VOID_SEAL.to_string()));
         }

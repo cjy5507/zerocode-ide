@@ -1104,7 +1104,8 @@ pub(crate) fn select_account_with(
 
 /// Remove a saved profile from the vault and metadata store. Both under the
 /// store's lock, as they are saved: a sign-in of the same account finishing in
-/// between left its secret behind with no row to delete it by.
+/// between left its secret behind with no row to delete it by. A secret that may
+/// still be there keeps its row, to be removed again.
 pub(crate) fn remove_account_with(
     config_root: &Path,
     vault: &VerifiedSecretStore,
@@ -1118,7 +1119,7 @@ pub(crate) fn remove_account_with(
                 "저장된 Antigravity 계정 `{id}`를 찾을 수 없습니다."
             ));
         }
-        vault.delete(id).map_err(|error| {
+        vault.delete_confirmed(id).map_err(|error| {
             format!("보안 저장소에서 `{id}` 자격 증명을 지우지 못했습니다 ({error:?}).")
         })?;
         if store.selection.selected_account_id.as_deref() == Some(id) {
@@ -1386,7 +1387,9 @@ pub(crate) fn cancel_login() -> AntigravityLoginStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::credential_store::{MemorySecretStore, SecretStore};
+    use crate::credential_store::{
+        MemorySecretStore, SecretOperation, SecretStore, SecretStoreErrorKind,
+    };
 
     fn vault_with_store(store: Arc<dyn SecretStore>) -> VerifiedSecretStore {
         VerifiedSecretStore::with_store(store)
@@ -1537,7 +1540,7 @@ mod tests {
     fn save_swap_and_remove_multi_profile_accounts_round_trip() {
         let dir = tempfile::tempdir().unwrap();
         let mem = Arc::new(MemorySecretStore::default());
-        let vault = vault_with_store(mem);
+        let vault = vault_with_store(mem.clone());
         let slot = FakeNativeSlot::new(Some(&labelled_login("tok-a", "ref-a", "a")));
 
         let a = saved(dir.path(), &slot, &vault, 1000);
@@ -1559,7 +1562,12 @@ mod tests {
         assert!(report.current.saved);
         assert_eq!(report.current.email.as_deref(), Some("a@example.com"));
 
-        // Remove B -> only A remains, and B's secret goes with its row.
+        // Remove B -> only A remains, and B's secret goes with its row. While
+        // the store will not say it is gone, the row stays to be removed again.
+        mem.fail(SecretOperation::Probe, SecretStoreErrorKind::AccessDenied);
+        remove_account_with(dir.path(), &vault, &b.id).unwrap_err();
+        assert_eq!(read_store(dir.path()).accounts.len(), 2);
+        mem.allow(SecretOperation::Probe);
         remove_account_with(dir.path(), &vault, &b.id).unwrap();
         assert_eq!(read_store(dir.path()).accounts.len(), 1);
         assert!(vault.read(&b.id).is_err());
