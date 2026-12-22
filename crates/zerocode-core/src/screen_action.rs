@@ -385,6 +385,9 @@ pub mod snapshot {
     /// focused. A look that names none, or whose field record carries no
     /// such key, says nothing of focus — and nothing is read from it.
     pub const FIELD_FOCUSED_KEY: &str = "focused";
+    /// The command that writes into a field, as the look that read it spells
+    /// it. It names that look, so it says nothing of the screen.
+    pub const FIELD_NEXT_KEY: &str = "next";
     /// Whether a page's field is one a person searches with ([`super::searches`]):
     /// its page declares it, or its own words say it
     /// (`agent_browser::BROWSER_SEARCH_WORDS`).

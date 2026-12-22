@@ -424,12 +424,18 @@ impl Snapshot {
             Some(Value::Number(number)) => number.to_string(),
             _ => String::new(),
         };
+        // Kept, a field's own command would tell two looks of one screen apart
+        // for ever: it carries the id of the look that wrote it.
+        let mut fields = list(snapshot::FIELDS_KEY);
+        for field in fields.iter_mut().filter_map(Value::as_object_mut) {
+            field.remove(snapshot::FIELD_NEXT_KEY);
+        }
         Self {
             workspace_revision: said
                 .get(zerocode_core::agent_browser::WORKSPACE_REVISION_KEY)
                 .and_then(Value::as_u64),
             epoch,
-            fields: list(snapshot::FIELDS_KEY),
+            fields,
             containers: list(Observe::Container.key()),
             images: list(Observe::Image.key()),
             rows: list(Observe::Row.key()),

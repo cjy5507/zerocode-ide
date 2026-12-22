@@ -29,7 +29,7 @@ use zerocode_core::computer_use_protocol::marks::{
 };
 use zerocode_core::computer_use_protocol::render::Rect;
 use zerocode_core::computer_use_protocol::{cache, error_code};
-use zerocode_core::screen_action::snapshot::FIELD_FOCUSED_KEY;
+use zerocode_core::screen_action::snapshot::{FIELD_FOCUSED_KEY, FIELD_NEXT_KEY};
 
 use super::ComputerUseError;
 use super::observe::Kept;
@@ -400,7 +400,7 @@ fn table(
                 "value": value, (FIELD_FOCUSED_KEY): focused == Some(face.index),
                 "label": face.name, "placeholder": face.placeholder,
                 "near": face.context, "identity": [face.index, face.signature, face.context],
-                "next": format!("set-value --mark {} --look {} --value <text>", mark.mark, marked_win.look_id),
+                (FIELD_NEXT_KEY): format!("set-value --mark {} --look {} --value <text>", mark.mark, marked_win.look_id),
             }))
         })
         .collect();
