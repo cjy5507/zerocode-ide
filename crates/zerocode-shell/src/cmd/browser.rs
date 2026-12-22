@@ -3527,7 +3527,8 @@ pub(crate) fn browser_zoom(
 }
 
 /// Scroll the page — to a selector's middle, to the top or the bottom, or
-/// by a delta — and answer where it stands afterwards.
+/// by a delta — and answer where it stands afterwards. A page with nowhere to
+/// go keeps its content in a box or a frame, and that is scrolled instead.
 pub(crate) async fn automate_scroll(
     app: &AppHandle,
     state: &AppState,
@@ -3578,18 +3579,31 @@ if (request.kind === "selector") {
   const selected = zcSelect(request.selector);
   if (selected.code) return zcFail(selected.code);
   selected.element.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
-} else if (request.kind === "top") {
-  window.scrollTo({ top: 0, left: 0, behavior: "instant" });
+  return zcEncode({ ok: true, value: { x: Math.round(window.scrollX), y: Math.round(window.scrollY) } });
+}
+// The page moves, or — when it has nowhere to go that way — what a wheel over
+// the middle of the screen would move: a box of it, or a frame's own page.
+const sideways = request.kind === "by" && !Number(request.dy);
+const goes = (el) => (sideways ? el.scrollWidth - el.clientWidth : el.scrollHeight - el.clientHeight) > 1;
+const page = document.scrollingElement || document.documentElement;
+let box = null;
+for (let el = goes(page) ? null : zcHit(window.innerWidth / 2, window.innerHeight / 2); el && !box; el = zcAround(el)) {
+  const wheeled = el === el.ownerDocument.scrollingElement || /^(auto|scroll|overlay)$/.test(getComputedStyle(el)[sideways ? "overflowX" : "overflowY"]);
+  if (wheeled && goes(el)) box = el;
+}
+const at = box || window;
+if (request.kind === "top") {
+  at.scrollTo({ top: 0, left: 0, behavior: "instant" });
 } else if (request.kind === "bottom") {
   const body = document.body ? document.body.scrollHeight : 0;
-  window.scrollTo({ top: Math.max(document.documentElement.scrollHeight, body), left: 0, behavior: "instant" });
+  at.scrollTo({ top: box ? box.scrollHeight : Math.max(document.documentElement.scrollHeight, body), left: 0, behavior: "instant" });
 } else if (request.kind === "page") {
   const direction = request.direction === "up" ? -1 : 1;
-  window.scrollBy({ top: direction * Math.max(1, Math.floor(window.innerHeight * request.pagePercent / 100)), behavior: "instant" });
+  at.scrollBy({ top: direction * Math.max(1, Math.floor((box ? box.clientHeight : window.innerHeight) * request.pagePercent / 100)), behavior: "instant" });
 } else {
-  window.scrollBy({ left: Number(request.dx) || 0, top: Number(request.dy) || 0, behavior: "instant" });
+  at.scrollBy({ left: Number(request.dx) || 0, top: Number(request.dy) || 0, behavior: "instant" });
 }
-return zcEncode({ ok: true, value: { x: Math.round(window.scrollX), y: Math.round(window.scrollY) } });
+return zcEncode({ ok: true, value: { x: Math.round(box ? box.scrollLeft : window.scrollX), y: Math.round(box ? box.scrollTop : window.scrollY) } });
 "#;
 
 /// The door's budget for a fact the WINDOW makes true — a pane appearing

@@ -3657,6 +3657,39 @@ await test("a_read_and_a_count_answer_the_text_inside_frames_and_shadow_roots", 
   } finally { await shown.close(); }
 });
 
+/* A page whose content stands in a box or a frame of its own has nowhere to scroll itself, and a page's scroll moved
+ * nothing on it: a scroll moves what a wheel over the middle of the screen would. A page that can scroll does. */
+await test("a_scroll_moves_the_box_or_the_frame_a_wheel_would_when_the_page_has_nowhere_to_go", async () => {
+  const boxed = await browser.newPage({ viewport: { width: 800, height: 600 } });
+  const tall = "<div style='height:3000px'>Tall</div>";
+  const scroll = async (asked) => (await evalJson(boxed, twin.scrollScript(asked))).value;
+  const page = Math.floor(600 * twin.SCROLL_PAGE_PERCENT / 100);
+  try {
+    const said = [];
+    for (const [name, body, stands] of [
+      ["box", `<div id=box style="height:600px;overflow-y:auto">${tall}</div>`, () => document.getElementById("box").scrollTop],
+      ["shadow box", `<x-app></x-app><script>document.querySelector("x-app").attachShadow({ mode: "open" }).innerHTML = "<main style='height:600px;overflow:auto'>${tall}</main>";</script>`, () => document.querySelector("x-app").shadowRoot.querySelector("main").scrollTop],
+      ["frame", `<iframe id=main style="display:block;width:100%;height:600px;border:0" srcdoc="<!doctype html><body style='margin:0'>${tall}"></iframe>`, () => document.getElementById("main").contentWindow.scrollY],
+      ["page", `<div id=box style="height:400px;overflow-y:auto">${tall}</div>${tall}`, () => window.scrollY],
+    ]) {
+      await boxed.setContent(`<!doctype html><style>body{margin:0}</style>${body}`);
+      await boxed.waitForTimeout(100);
+      const steps = [];
+      for (const [asked, y] of [[{ kind: "page", direction: "down" }, page], [{ kind: "by", dx: 0, dy: 40 }, page + 40], [{ kind: "page", direction: "up" }, 40], [{ kind: "bottom" }, null], [{ kind: "top" }, 0]]) {
+        const answer = await scroll(asked);
+        assert(answer.y === await boxed.evaluate(stands) && (y === null ? answer.y > 2000 : answer.y === y), `${name}: ${asked.kind}`, { answer, y });
+        steps.push(answer.y);
+      }
+      said.push(`${name} ${steps.join("/")}`);
+    }
+    // A box a wheel would not move, or one the middle of the screen is not over, stays.
+    await boxed.setContent(`<!doctype html><style>body{margin:0}</style><div style="height:300px;overflow:hidden">${tall}</div><div id=side style="position:absolute;left:0;top:0;width:100px;height:600px;overflow:auto">${tall}</div>`);
+    const still = await scroll({ kind: "page", direction: "down" });
+    assert(still.y === 0 && await boxed.evaluate(() => [...document.querySelectorAll("div")].every((one) => one.scrollTop === 0)), "a box no wheel would move was scrolled", still);
+    return said.join(", ");
+  } finally { await boxed.close(); }
+});
+
 /* A page may ask for smooth scrolling (GitHub, MDN and gov.kr do). A script's scroll then only begins: the scroll
  * answered where the page stood before it, a control off the screen was refused as covered, and the next look
  * numbered a page on the move. Every scroll of the door lands before it answers. */
