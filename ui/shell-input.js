@@ -110,12 +110,6 @@ const MODAL_SPECS = Object.freeze({
       if (remoteWorkspaceMutation === null) closeRemoteWorkspaceDialog();
     },
   },
-  "remote-server-scrim": {
-    initial: "remote-server-name",
-    cancel: () => {
-      if (remoteServerMutation === null) closeRemoteServerDialog();
-    },
-  },
   "ssh-target-scrim": {
     initial: "ssh-target-host",
     cancel: () => {

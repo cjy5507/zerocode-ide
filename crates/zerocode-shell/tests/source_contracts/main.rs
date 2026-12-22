@@ -446,9 +446,9 @@ mod tests {
     ///
     /// Fifteen files in this workspace already have a `#[cfg(test)]` item
     /// standing between shipped functions — `accounts.rs:226`,
-    /// `usage.rs:41`, `ssh_hosts.rs:7`, `remote_servers.rs:9` among them — and
-    /// a gate over one of those went vacuously true this way, in this
-    /// repository, on the day this was written. Every pin that reads one of
+    /// `usage.rs:41`, `ssh_hosts.rs:7` among them — and a gate over one of
+    /// those went vacuously true this way, in this repository, on the day this
+    /// was written. Every pin that reads one of
     /// those files reads it WHOLE, which was checked; this asserts the one
     /// remaining assumption instead of leaving it to luck.
     #[test]

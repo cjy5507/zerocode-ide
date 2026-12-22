@@ -1146,8 +1146,8 @@ pub(crate) fn write_shim_dir(
         std::fs::set_permissions(&emulator, std::fs::Permissions::from_mode(0o755))?;
     }
     // And remote work never falls through to clicking this window either. The
-    // machines ZeroCode can already reach — saved SSH hosts, remote
-    // workspaces, remote servers — and its own local shells answer here, in
+    // machines ZeroCode can already reach — saved SSH hosts and remote
+    // workspaces — and its own local shells answer here, in
     // panes the person can watch and stop (live report 2026-08-25: 컴퓨터
     // 유즈로 "zerocode안에 모든 브라우저 및 기술을 ssh등 사용할수있어야해").
     let ssh = dir.join("zerocode-ssh");

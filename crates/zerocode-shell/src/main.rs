@@ -29,7 +29,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tauri::{AppHandle, Emitter, Manager, State};
 use zerocode_core::conflict::{self, ConflictKind, ConflictOperation};
-use zeroize::Zeroizing;
 
 use crate::computer_use::self_surface::person_only_gate;
 // 호스트 경계. 워크스페이스의 파일과 git이 어느 기계에 있는지는 `Host` 하나가
@@ -199,7 +198,6 @@ mod quota_wall;
 mod readiness_runtime;
 mod remote_landing;
 mod remote_repo;
-mod remote_servers;
 mod remote_workspaces;
 mod resource_usage;
 mod restart_nudge_runtime;
@@ -391,18 +389,17 @@ use cmd::{
     recall_folder_panel, record_archive_trust, record_repo_trust, refresh_summon_lineup,
     release_status, release_untitled_markdown, relogin_claude_account, relogin_codex_account,
     relogin_codex_login, remember_judgment_applied, remember_model_connection_check,
-    remember_model_judgment_check, remembered_model_connection_checks, remote_servers,
-    remote_workspaces, remove_antigravity_account, remove_api_router, remove_claude_account,
-    remove_codex_account, remove_project, remove_remote_server, remove_remote_workspace,
-    remove_ssh_host, remove_type_value_key, remove_typesafe_key, remove_worktree, render_mermaid,
-    reopen_onboarding, reorder_projects, repo_trust_standing, report_terminal_colors,
-    request_developer_permission, reset_agent_launch, reset_computer_use_permissions, resize_lane,
-    resolve_claude_account_identity, resolve_mr_base, resolve_pr_base, resource_snapshot,
-    respond_permission, resume_line, resume_session, resume_vault_session, reveal_board_agent,
-    reveal_run_evidence, reveal_vault_session, run_automation, save_agent_launch,
-    save_agent_launch_env, save_answer_media, save_api_router, save_automation,
-    save_clipboard_image, save_diff_note, save_launch_recipe, save_onboarding_step,
-    save_pane_layouts, save_quick_command, save_remote_server, save_remote_workspace,
+    remember_model_judgment_check, remembered_model_connection_checks, remote_workspaces,
+    remove_antigravity_account, remove_api_router, remove_claude_account, remove_codex_account,
+    remove_project, remove_remote_workspace, remove_ssh_host, remove_type_value_key,
+    remove_typesafe_key, remove_worktree, render_mermaid, reopen_onboarding, reorder_projects,
+    repo_trust_standing, report_terminal_colors, request_developer_permission, reset_agent_launch,
+    reset_computer_use_permissions, resize_lane, resolve_claude_account_identity, resolve_mr_base,
+    resolve_pr_base, resource_snapshot, respond_permission, resume_line, resume_session,
+    resume_vault_session, reveal_board_agent, reveal_run_evidence, reveal_vault_session,
+    run_automation, save_agent_launch, save_agent_launch_env, save_answer_media, save_api_router,
+    save_automation, save_clipboard_image, save_diff_note, save_launch_recipe,
+    save_onboarding_step, save_pane_layouts, save_quick_command, save_remote_workspace,
     save_ssh_host, save_stage_layouts, save_type_value_key, save_typesafe_key, save_worktree_prefs,
     schedule_timeline, scm_fetch, scm_git_blame, scm_numstat, scm_observer_dismiss,
     scm_observer_health, scm_observer_retry, scm_observer_shown, scm_pull, scm_push, scm_status,
@@ -456,17 +453,16 @@ use cmd::{
     term_has_running_process, term_key, term_lines, term_mouse, term_paste, term_pull, term_resize,
     term_scroll, term_search, term_snapshot, term_text, term_view_to_line, terminal_command,
     terminal_command_argv, terminal_prefs, terminal_sessions, terminal_windows_status,
-    test_local_network_permission, test_remote_server, test_remote_workspace,
-    test_router_connection, test_ssh_host, text_input, tip_verdict, tour_decision, tree_selection,
-    turn_failed_retry, type_value_keys, typesafe_settings, unstage_path, unstage_paths,
-    update_builtin_decision, update_check, update_download, update_history, update_install,
-    upstream_status, use_system_claude_login, vault_sessions, verify_claude_accounts,
-    verify_codex_accounts, watch_files, wire_answer, wire_history, wire_image, wire_interrupt,
-    wire_log, wire_models, wire_send, wire_set_mode, wire_set_model, wire_start, wire_steer,
-    wire_stop, work_item_seed, worker_screen, workspace_cleanup_scan, workspace_space_cancel,
-    workspace_space_git, workspace_space_scan, worktree_committed_diff, worktree_evidence,
-    worktree_landing_stamp, worktree_last_agent, worktree_loss, worktree_prefs, worktree_stamp,
-    write_primary_selection, write_text_file,
+    test_local_network_permission, test_remote_workspace, test_router_connection, test_ssh_host,
+    text_input, tip_verdict, tour_decision, tree_selection, turn_failed_retry, type_value_keys,
+    typesafe_settings, unstage_path, unstage_paths, update_builtin_decision, update_check,
+    update_download, update_history, update_install, upstream_status, use_system_claude_login,
+    vault_sessions, verify_claude_accounts, verify_codex_accounts, watch_files, wire_answer,
+    wire_history, wire_image, wire_interrupt, wire_log, wire_models, wire_send, wire_set_mode,
+    wire_set_model, wire_start, wire_steer, wire_stop, work_item_seed, worker_screen,
+    workspace_cleanup_scan, workspace_space_cancel, workspace_space_git, workspace_space_scan,
+    worktree_committed_diff, worktree_evidence, worktree_landing_stamp, worktree_last_agent,
+    worktree_loss, worktree_prefs, worktree_stamp, write_primary_selection, write_text_file,
 };
 use cmd::{
     artifact_bundle, artifact_citations, artifact_copy_path, artifact_counts, artifact_delete,
@@ -1420,9 +1416,6 @@ struct ShellRuntime {
     /// one retires the moment it looks. This is how a background ladder can
     /// never overwrite what a person just asked for.
     ssh_link_epochs: Mutex<HashMap<String, u64>>,
-    /// Remote server metadata shares the settings repository, while bearer
-    /// tokens stay behind this native-credential boundary.
-    remote_servers: remote_servers::RemoteServerService,
     icon_cache: Arc<icon::IconCache>,
     bots: bots_runtime::BotsRuntime,
 }
@@ -1527,10 +1520,6 @@ impl ShellRuntime {
 
     fn ssh_hosts(&self) -> &ssh_hosts::SshHostService {
         &self.ssh_hosts
-    }
-
-    fn remote_servers(&self) -> &remote_servers::RemoteServerService {
-        &self.remote_servers
     }
 
     fn icon_cache(&self) -> &Arc<icon::IconCache> {
@@ -1978,7 +1967,6 @@ trait ShellStateExt {
     fn resource_usage(&self) -> MutexGuard<'_, resource_usage::ResourceUsageState>;
     fn float_seat(&self) -> MutexGuard<'_, Option<String>>;
     fn ssh_hosts(&self) -> &ssh_hosts::SshHostService;
-    fn remote_servers(&self) -> &remote_servers::RemoteServerService;
     fn icon_cache(&self) -> &Arc<icon::IconCache>;
     fn bots(&self) -> &bots_runtime::BotsRuntime;
     fn watched_terms(&self) -> &zerocode_pty::WatchedTerms;
@@ -2105,10 +2093,6 @@ impl ShellStateExt for AppState {
 
     fn ssh_hosts(&self) -> &ssh_hosts::SshHostService {
         self.shell_runtime().ssh_hosts()
-    }
-
-    fn remote_servers(&self) -> &remote_servers::RemoteServerService {
-        self.shell_runtime().remote_servers()
     }
 
     fn icon_cache(&self) -> &Arc<icon::IconCache> {
@@ -2488,7 +2472,6 @@ fn build_app_state(paths: app_paths::AppPaths, root: PathBuf) -> AppState {
     let jira = jira_store::JiraStore::new(settings_root.clone());
     let linear = zerocode_shell_state::linear_store::LinearStore::new(settings_root.clone());
     let ssh_hosts = ssh_hosts::SshHostService::new();
-    let remote_servers = remote_servers::RemoteServerService::new();
     let settings = Arc::new(settings::SettingsRepository::new(settings_root.clone()));
     // Before the first read below waits on the lock with no end (t-73907).
     settle_settings_lock_for_boot(&settings, &local_data_root);
@@ -2654,7 +2637,6 @@ fn build_app_state(paths: app_paths::AppPaths, root: PathBuf) -> AppState {
         ssh_links: Mutex::new(HashMap::new()),
         wires: wire_runtime::WireRuntime::default(),
         ssh_link_epochs: Mutex::new(HashMap::new()),
-        remote_servers,
         icon_cache: Arc::new(icon::IconCache::default()),
         bots,
     };
@@ -2883,10 +2865,6 @@ fn main() -> ExitCode {
             remove_remote_workspace,
             test_remote_workspace,
             open_remote_workspace_terminal,
-            remote_servers,
-            save_remote_server,
-            remove_remote_server,
-            test_remote_server,
             phone_link::phone_link_status,
             phone_link::phone_link_enable,
             phone_link::phone_link_disable,
