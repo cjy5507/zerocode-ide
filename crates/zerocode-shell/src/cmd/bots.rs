@@ -3069,6 +3069,8 @@ pub(crate) struct TurnError {
     /// What the turn had already done: the one account of it, with no answer
     /// to give another.
     work: Option<Box<BotTurnWork>>,
+    /// Whether the room was told of it (`tell_failed_turn`).
+    told: bool,
 }
 
 /// What the person's own press hears of a turn they stopped, in place of the
@@ -3170,6 +3172,7 @@ impl From<String> for TurnError {
             cancelled: false,
             emitted_output: false,
             work: None,
+            told: false,
         }
     }
 }
@@ -3236,16 +3239,20 @@ pub(crate) fn keep_failed_turn(
     )
 }
 
-/// Tells the room a turn failed, with the line it keeps. Never called for a
-/// turn the person stopped: that is no failure.
+/// Tells the room a turn failed, with the line it keeps — once, whoever on the
+/// failure's way out asks. Never called for a turn the person stopped: that is
+/// no failure.
 fn tell_failed_turn(
     app: &AppHandle,
     state: &AppState,
     channel_id: &str,
     bot_id: &str,
     trigger_seq: Option<u64>,
-    error: &TurnError,
+    error: &mut TurnError,
 ) {
+    if std::mem::replace(&mut error.told, true) {
+        return;
+    }
     let message = keep_failed_turn(
         state.config_root(),
         state.local_data_root(),
@@ -6887,9 +6894,9 @@ fn run_human_message_turn(
                 );
                 return Err(error);
             }
-            Err(error) => {
+            Err(mut error) => {
                 let trigger = Some(human_msg.seq);
-                tell_failed_turn(app, state, channel_id, &bot.id, trigger, &error);
+                tell_failed_turn(app, state, channel_id, &bot.id, trigger, &mut error);
                 return Err(error);
             }
         };
@@ -6914,9 +6921,9 @@ fn run_human_message_turn(
             .is_some_and(|run| run.mode == RoomMode::Delegate)
         && !turn_result.text.trim().is_empty()
     {
-        let error = TurnError::reason(TurnFailure::InvalidPlan);
+        let mut error = TurnError::reason(TurnFailure::InvalidPlan);
         let trigger = Some(human_msg.seq);
-        tell_failed_turn(app, state, channel_id, &bot.id, trigger, &error);
+        tell_failed_turn(app, state, channel_id, &bot.id, trigger, &mut error);
         return Err(error);
     }
     let research = triage_outcome
@@ -7614,7 +7621,7 @@ fn drain_human_queue(app: &AppHandle, state: &AppState, bot_id: &str) {
     let discussion = discussion.filter(|run| run.members.first() == Some(&bot.id));
     let mut saved_human_seq = None;
     let began_ms = epoch_ms_now();
-    let turn = run_human_message_turn(
+    let mut turn = run_human_message_turn(
         app,
         state,
         &registry,
@@ -7632,10 +7639,10 @@ fn drain_human_queue(app: &AppHandle, state: &AppState, bot_id: &str) {
             discussion,
         },
     );
-    // A turn the person stopped leaves no failure in the room. Any other is told
-    // here as well: nobody waits on a queued send to hear of one that failed
-    // before its turn began.
-    if let Err(error) = &turn
+    // A turn the person stopped leaves no failure in the room. Any other the
+    // room has not heard of is told here: nobody waits on a queued send to hear
+    // of one that failed before its turn began.
+    if let Err(error) = &mut turn
         && !error.is_cancelled()
     {
         let channel_id = &item.channel_id;
@@ -8478,11 +8485,11 @@ pub(crate) async fn bots_retry_turn(
                     );
                     return Err(TURN_CANCELLED.to_string());
                 }
-                Err(error) => {
+                Err(mut error) => {
                     // Kept under the line the person retried, so trying again
                     // starts from the same place.
                     let trigger = trigger_seq.or(Some(resolved_seq));
-                    tell_failed_turn(&app, &state, &channel_id, &bot.id, trigger, &error);
+                    tell_failed_turn(&app, &state, &channel_id, &bot.id, trigger, &mut error);
                     call_person_back(&app, &state, bot, began_ms, Err(&error));
                     return Err(error.into_detail());
                 }

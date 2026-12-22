@@ -633,11 +633,18 @@ fn a_stopped_turn_keeps_nothing_asks_no_peer_and_starts_nothing_queued() {
     // The person's own message keeps why it got no answer, by every way one fails.
     assert!(
         human
-            .matches("tell_failed_turn(app,state,channel_id,&bot.id,trigger,&error);")
+            .matches("tell_failed_turn(app,state,channel_id,&bot.id,trigger,&muterror);")
             .count()
             == 2
             && !human.contains("BotDeltaEvent::new(\"turn_failed\")"),
         "a person's turn fails with nothing left in the room to say so"
+    );
+    // A queued send asks again after its turn did, for the failures that came before one.
+    assert!(
+        squash(block_after(&code, "fn tell_failed_turn(")).contains(
+            "ifstd::mem::replace(&muterror.told,true){return;}letmessage=keep_failed_turn("
+        ),
+        "a queued message whose turn failed after doing something keeps two lines of it"
     );
     let routines = squash(block_after(&code, "fn spawn_bots_routine_loop("));
     assert!(
