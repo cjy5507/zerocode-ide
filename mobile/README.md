@@ -125,6 +125,9 @@ the file after two missed updates.
   it, also after you close the app. The app never sends it by itself. What
   the assistant already did for that question, such as reading your calendar,
   is not done twice while the app stays open.
+- You can lock the phone or open another app while an answer is on its way:
+  iOS then lets the app go on for a short time. An answer that does not end
+  in it leaves the question there to send again.
 - **On this phone:** sign in or add an API key. These accounts work even
   when the paired PC is offline, and the app does not wait for that PC to
   open them. Use **Work** to control PC tasks. Beside a paired PC the app

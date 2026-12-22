@@ -117,6 +117,9 @@ String _sseDelta(Map<String, dynamic> delta, [String? finish]) => jsonEncode({
 });
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  HttpOverrides.global = null;
+
   setUpAll(_initTestCert);
   tearDownAll(() {
     if (_certDir.existsSync()) _certDir.deleteSync(recursive: true);

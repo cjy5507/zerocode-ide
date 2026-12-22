@@ -35,6 +35,7 @@ void main() {
     deviceName: _deviceName(),
     direct: direct,
   );
+  AppLifecycleListener(onResume: direct.backInFront);
   runApp(ZeroIdeApp(controller: controller));
   unawaited(controller.start());
 }

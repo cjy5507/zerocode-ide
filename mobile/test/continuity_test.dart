@@ -2,8 +2,10 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:zeroide_mobile/src/assistant_memory.dart';
+import 'package:zeroide_mobile/src/bridge.dart' show DeviceAction;
 import 'package:zeroide_mobile/src/controller.dart';
 import 'package:zeroide_mobile/src/direct_assistant.dart';
 import 'package:zeroide_mobile/src/oauth_flow.dart';
@@ -496,6 +498,91 @@ void main() {
       final later = await restart();
       expect(await shown(later), ['What is this?']);
       expect((await settled(later)).containsKey('unanswered'), isFalse);
+    });
+  });
+
+  group('with the app behind another, or the phone locked', () {
+    /// What the phone was asked for: time to finish, and giving it back.
+    late List<String> time;
+    const begin = 'beginBackgroundTask', end = 'endBackgroundTask';
+
+    Future<DirectAssistantService> talking() async {
+      time = [];
+      const channel = MethodChannel('test/in_front');
+      final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        time.add(call.method);
+        return true;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      final direct = await signedIn([router]);
+      direct.setNativeOverride(const AssistantNative(channel));
+      direct.select(DirectProvider.openRouter.id);
+      return direct;
+    }
+
+    test('an answer on its way has time to end, and no longer than that', () async {
+      final direct = await talking();
+      provider.replies.add([
+        chat({'content': 'At'}),
+        hold,
+        ...chatText(' nine.'),
+      ]);
+      await post(direct, {'action': 'send', 'text': 'When does the train leave?'});
+      await readUntil(direct, (page) => page['live'] == 'At');
+      expect(time, [begin]);
+      provider.release();
+      await settled(direct);
+      expect(time, [begin, end]);
+
+      provider.responseStatus = HttpStatus.internalServerError;
+      await post(direct, {'action': 'send', 'text': 'And the next one?'});
+      expect((await settled(direct))['status'], 'failed');
+      expect(time, [begin, end, begin, end], reason: 'an answer that failed holds nothing');
+    });
+
+    test('the place is asked for as before: iOS tells it only to an app in front', () async {
+      final direct = await talking();
+      await post(direct, {'action': 'setAutomation', 'on': true});
+      final device = FakeDevice((action, _) {
+        expect(action, DeviceAction.location);
+        expect(time, [begin, end]);
+        return (status: 200, value: '37.500, 127.000');
+      });
+      direct
+        ..pageOpen = (() => true)
+        ..device = device.call;
+      provider.replies.addAll([chatCall('where', 'location_approx', {}), chatText('Near the river.')]);
+      await post(direct, {'action': 'send', 'text': 'Where am I?'});
+      await settled(direct);
+      expect(device.calls, hasLength(1));
+      expect(time, [begin, end, begin, end]);
+    });
+
+    test('an answer the locked phone could not keep is kept once the app is back', () async {
+      final direct = await talking();
+      provider.replies.add([
+        chat({'content': 'At'}),
+        hold,
+        ...chatText(' nine.'),
+      ]);
+      await post(direct, {'action': 'send', 'text': 'When does the train leave?'});
+      await readUntil(direct, (page) => page['live'] == 'At');
+      await settle();
+      vault.failWrite = true;
+      provider.release();
+      await settled(direct);
+      await settle();
+      vault.failWrite = false;
+      expect(await shown(await restart()), ['When does the train leave?']);
+
+      direct.backInFront();
+      await settle();
+      expect(await shown(await restart()), ['When does the train leave?', 'At nine.']);
+      vault.writes.clear();
+      direct.backInFront();
+      await settle();
+      expect(vault.writes, isEmpty, reason: 'nothing is waiting any more');
     });
   });
 

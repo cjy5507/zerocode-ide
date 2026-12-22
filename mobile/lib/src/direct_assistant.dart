@@ -1361,7 +1361,7 @@ class DirectAssistantService extends ChangeNotifier {
   Map<String, String> _screenTargets = const {};
   String? _screenTarget;
   bool _phoneCuTurnLease = false;
-  bool _phoneCuBgTaskActive = false;
+  bool _holdsAwake = false;
   bool _voiceTurn = false;
   AssistantMemoryStore? get memory => _memory;
   bool get localResults => _localResults;
@@ -1540,25 +1540,22 @@ class DirectAssistantService extends ChangeNotifier {
     _nativeOverride = native;
   }
 
-  void _ensurePhoneCuBackgroundTask() {
-    if (!_phoneCuBgTaskActive) {
-      _phoneCuBgTaskActive = true;
-      unawaited(_effectiveNative.beginBackgroundTask());
-    }
+  /// Asks the phone for time to finish while its person locks it or looks at
+  /// another app: for a reply on its way, and for a look back. Not for the
+  /// place, which iOS tells only an app in front: that waits for the return.
+  void _stayAwake() {
+    final busy = _status == 'working' && _tool != 'location_approx' || _lookingBack?.cancelled == false;
+    if (busy == _holdsAwake) return;
+    _holdsAwake = busy;
+    unawaited(busy ? _effectiveNative.beginBackgroundTask() : _effectiveNative.endBackgroundTask());
   }
 
-  void _acquirePhoneCuTurnLease() {
-    _phoneCuTurnLease = true;
-    _ensurePhoneCuBackgroundTask();
-  }
-
-  void _releasePhoneCuTurnLease({bool forceEndBg = false}) {
-    final shouldEndBg = _phoneCuBgTaskActive || _phoneCuTurnLease || forceEndBg;
-    _phoneCuTurnLease = false;
-    _phoneCuBgTaskActive = false;
-    if (shouldEndBg) {
-      unawaited(_effectiveNative.endBackgroundTask());
-    }
+  /// The app is in front again: a locked phone keeps nothing, so what could
+  /// not be written meanwhile is written now.
+  void backInFront() {
+    if (_unsaved) _persist();
+    _failedFor = 0;
+    _lookBackSoon();
   }
 
   bool get _hasPhoneCuDriver =>
@@ -1626,7 +1623,7 @@ class DirectAssistantService extends ChangeNotifier {
 
   void _resetScreenTarget() {
     _screenTarget = null;
-    _releasePhoneCuTurnLease();
+    _phoneCuTurnLease = false;
     _sessionAllowedMcp
       ..remove('phone_screen_launch')
       ..remove('phone_screen_act');
@@ -1755,9 +1752,11 @@ class DirectAssistantService extends ChangeNotifier {
     }
   }
 
+  bool _unsaved = false;
+
   void _persist() {
     final threads = _threads;
-    if (threads != null) unawaited(threads.save(_book));
+    if (threads != null) unawaited(threads.save(_book).then((saved) => _unsaved = !saved));
   }
 
   final _authEpoch = <DirectProvider, int>{};
@@ -1893,7 +1892,7 @@ class DirectAssistantService extends ChangeNotifier {
     } else if (credential != null) {
       _listed.remove(roadOf(credential));
     }
-    _releasePhoneCuTurnLease();
+    _phoneCuTurnLease = false;
     if (_agent == provider) leave();
     if (credential != null) unawaited(flows.revoke(credential));
     notifyListeners();
@@ -3808,7 +3807,7 @@ class DirectAssistantService extends ChangeNotifier {
     _run++;
     _compacting = false;
     _voiceTurn = false;
-    _releasePhoneCuTurnLease();
+    _phoneCuTurnLease = false;
     _clearStorage();
     _invalidateAppAccess();
     for (final request in _requests.toList()) {
@@ -3824,6 +3823,7 @@ class DirectAssistantService extends ChangeNotifier {
     _changed = null;
     if (changed != null && !changed.isCompleted) changed.complete();
     _lookBackSoon();
+    _stayAwake();
   }
 
   /* ---- what the phone notes by itself ---- */
@@ -3876,6 +3876,7 @@ class DirectAssistantService extends ChangeNotifier {
     if (unread.isEmpty) return;
     _quietTimer?.cancel();
     final abort = _lookingBack = StreamAbort();
+    _stayAwake();
     _lookedFor = unread.last.at;
     try {
       final said = oneLookBack(unread);
@@ -3911,7 +3912,7 @@ class DirectAssistantService extends ChangeNotifier {
       if (!abort.cancelled) _failedFor = unread.last.at;
     } finally {
       if (_lookingBack == abort) _lookingBack = null;
-      if (!abort.cancelled) _bump();
+      abort.cancelled ? _stayAwake() : _bump();
     }
   }
 
@@ -4130,7 +4131,7 @@ class DirectAssistantService extends ChangeNotifier {
     // A new message passes over a card still waiting: the model hears it
     // was not confirmed.
     if (_pending != null) _closeTools(cancelled);
-    _releasePhoneCuTurnLease();
+    _phoneCuTurnLease = false;
     _clearStorage();
     _invalidateAppAccess();
     _key = _token();
@@ -4347,7 +4348,7 @@ class DirectAssistantService extends ChangeNotifier {
       _guest = actor;
       _status = 'working';
       _voiceTurn = false;
-      _releasePhoneCuTurnLease();
+      _phoneCuTurnLease = false;
       unawaited(_workOnScreen(++_run, actor, link, goal));
       return _ok(null);
     }
@@ -4387,7 +4388,7 @@ class DirectAssistantService extends ChangeNotifier {
     }
     if (confirm) {
       if (_isPhoneCuActionTool(pending.spec.wire)) {
-        _acquirePhoneCuTurnLease();
+        _phoneCuTurnLease = true;
         if (body['mode'] == 'always') {
           _sessionAllowedMcp
             ..add('phone_screen_launch')
@@ -4817,7 +4818,7 @@ class DirectAssistantService extends ChangeNotifier {
     final provider = _guest ?? _agent;
     if (provider == null || run != _run) return;
     if (_steps++ >= maxSteps) {
-      _releasePhoneCuTurnLease();
+      _phoneCuTurnLease = false;
       _voiceTurn = false;
       _status = 'idle';
       _bump();
@@ -4861,7 +4862,7 @@ class DirectAssistantService extends ChangeNotifier {
       if (_failure == 'auth') _refused.add(provider);
       if (_live.trim().isNotEmpty) _recordAnswer(_live.trim());
       _live = '';
-      _releasePhoneCuTurnLease();
+      _phoneCuTurnLease = false;
       _voiceTurn = false;
       _status = 'failed';
       _bump();
@@ -4886,7 +4887,7 @@ class DirectAssistantService extends ChangeNotifier {
     _results = [];
     if (_queue.isEmpty || !reply.runTools) {
       _closeTools('Not run: the reply was cut short.');
-      _releasePhoneCuTurnLease();
+      _phoneCuTurnLease = false;
       _voiceTurn = false;
       _status = 'idle';
       _bump();
@@ -4987,9 +4988,6 @@ class DirectAssistantService extends ChangeNotifier {
     final session = tools;
     if (!session.isOn(spec) || !session.isAvailable(spec)) {
       return ToolResult(call, ToolAuthorizationError(spec.wire).message, error: true);
-    }
-    if (_isPhoneCuActionTool(spec.wire)) {
-      _ensurePhoneCuBackgroundTask();
     }
     final storageEpoch = _storageEpoch;
     final accessEpoch = _appAccessEpoch;
@@ -5576,13 +5574,13 @@ class _Runtime implements ToolRuntime {
     if (!allowed) throw const ToolUnavailableError();
     final stopper = _service._phoneCuStopper;
     if (stopper == null) {
-      _service._releasePhoneCuTurnLease(forceEndBg: true);
+      _service._phoneCuTurnLease = false;
       throw const ToolUnavailableError('Paired PC mobile Computer Use is currently unavailable.');
     }
     try {
       return await stopper();
     } finally {
-      _service._releasePhoneCuTurnLease(forceEndBg: true);
+      _service._phoneCuTurnLease = false;
     }
   }
 }

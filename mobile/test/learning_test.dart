@@ -3,12 +3,14 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:zeroide_mobile/src/assistant_learning.dart';
 import 'package:zeroide_mobile/src/assistant_memory.dart';
 import 'package:zeroide_mobile/src/direct_assistant.dart';
 import 'package:zeroide_mobile/src/oauth_flow.dart';
 import 'package:zeroide_mobile/src/personalization.dart';
+import 'package:zeroide_mobile/src/proactive_alerts.dart';
 import 'package:zeroide_mobile/src/theme.dart';
 import 'package:zeroide_mobile/src/words.dart';
 
@@ -533,6 +535,32 @@ void main() {
       provider.responseStatus = 200;
       await direct.lookBack();
       expect(looks(), last, reason: 'words no request can carry do not wait for ever');
+    });
+
+    test('one that failed with the app away comes again on the return', () async {
+      final time = <String>[];
+      const channel = MethodChannel('test/look_back');
+      final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        time.add(call.method);
+        return true;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      final direct = await start(accounts: [router], quiet: const Duration(milliseconds: 40));
+      await say(direct, 'My dog is called Bori');
+      direct.setNativeOverride(const AssistantNative(channel));
+      provider.responseStatus = 503;
+      await until(() => time.length == 2);
+      expect(time, ['beginBackgroundTask', 'endBackgroundTask'], reason: 'it has time to finish, like an answer');
+
+      provider
+        ..responseStatus = 200
+        ..replies.add(keep('Has a dog named Bori', 'dog is called Bori'));
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      expect(looks(), 1, reason: 'not again and again by itself');
+      direct.backInFront();
+      await until(() => notes(direct).isNotEmpty);
+      expect(looks(), 2);
     });
 
     test('an answer nobody can read keeps nothing and is not asked for again', () async {
