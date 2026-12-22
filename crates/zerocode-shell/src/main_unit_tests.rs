@@ -44559,6 +44559,7 @@ mod bot_turns {
     #[test]
     fn a_call_back_has_the_replys_words_and_nothing_of_a_stop() {
         use crate::cmd::bots::{TurnError, ended_words};
+        use zerocode_core::bots::ChannelMessage;
 
         let line = |kind| ChannelMessage {
             seq: 2,
