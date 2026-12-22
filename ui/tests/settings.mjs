@@ -18934,7 +18934,7 @@ await test("Claude rows distinguish organization types and badge only identical 
   await setQualityLocale(pageA, "en");
   const result = await pageA.evaluate(() => {
     const base = { email: "same@example.test", signed_in: true, organization_name: "Organization", account_uuid: "person" };
-    accountReport = { can_add: true, accounts: [
+    accountProvider("claude").state.report = { can_add: true, accounts: [
       { ...base, id: "team", organization_uuid: "work", organization_type: "claude_team" },
       { ...base, id: "max", organization_uuid: "personal", organization_type: "claude_max" },
       { ...base, id: "duplicate", organization_uuid: "personal", organization_type: "claude_max" },
@@ -18956,14 +18956,14 @@ await test("a Claude plan's own name goes before the type word in the row and th
   await setQualityLocale(pageA, "en");
   const result = await pageA.evaluate(() => {
     const base = { email: "same@example.test", signed_in: true, organization_name: "Organization" };
-    accountReport = { can_add: true, accounts: [
+    accountProvider("claude").state.report = { can_add: true, accounts: [
       { ...base, id: "ultra", account_uuid: "one", organization_uuid: "one", organization_type: "claude_max", plan_display_name: "Ultra" },
       { ...base, id: "max", account_uuid: "two", organization_uuid: "two", organization_type: "claude_max" },
       { ...base, id: "team", account_uuid: "three", organization_uuid: "three", organization_type: "claude_team" },
       { ...base, id: "marked", account_uuid: "four", organization_uuid: "four", organization_type: "claude_max", plan_display_name: "<b>Ultra</b>" },
     ] };
-    const held = accountUsageReport;
-    accountUsageReport = { accounts: [{ id: "ultra", organization_type: "claude_max", plan_display_name: "Ultra", active: true, usage: null, fetching: false }] };
+    const held = accountProvider("claude").state.usage;
+    accountProvider("claude").state.usage = { accounts: [{ id: "ultra", organization_type: "claude_max", plan_display_name: "Ultra", active: true, usage: null, fetching: false }] };
     paintClaudeAccounts();
     const rows = [...document.querySelectorAll("#account-list .account-row")].slice(1);
     const said = {
@@ -18971,7 +18971,7 @@ await test("a Claude plan's own name goes before the type word in the row and th
       markup: !!rows[3]?.querySelector(".agent-row-cmd b"),
       badges: ["ultra", "max", "team"].map((id) => accountBadge(id)),
     };
-    accountUsageReport = held;
+    accountProvider("claude").state.usage = held;
     return said;
   });
   assert(result.under[0].includes("Ultra") && !result.under[0].includes("Max")
@@ -18996,7 +18996,7 @@ await test("Claude pending identity keeps its old label and offers both explicit
     assert(result.actions === 2 && result.disabled, JSON.stringify(result));
     const before = backend.count("A", "resolve_claude_account_identity");
     await pageA.evaluate((choice) => document.querySelector(`#account-list [data-choice="${choice}"]`).click(), choice);
-    await pageA.waitForFunction(() => !accountReport.accounts.some((row) => row.pending));
+    await pageA.waitForFunction(() => !accountProvider("claude").state.report.accounts.some((row) => row.pending));
     assert(backend.count("A", "resolve_claude_account_identity") === before + 1, "choice was not a single IPC action");
     assert(backend.claudeAccounts.accounts.length === (choice === "add" ? 2 : 1), "choice lost or duplicated a row");
     assert(backend.claudeAccounts.accounts[0].organization_uuid === (choice === "add" ? "work" : "personal"), "choice overwrote the wrong identity");

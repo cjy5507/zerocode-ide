@@ -407,12 +407,12 @@ function applyAgentSettingsSnapshot(snapshot) {
     paintClaudeRemoteControl();
   }
   if (hasSetting(snapshot, "claude_autoswitch_mode")) {
-    claudeAutoSwitchMode = snapshot.claude_autoswitch_mode ?? "ask";
-    el("account-autoswitch").value = claudeAutoSwitchMode;
+    claudeAccounts.mode = snapshot.claude_autoswitch_mode ?? "ask";
+    el("account-autoswitch").value = claudeAccounts.mode;
   }
   if (hasSetting(snapshot, "codex_autoswitch_mode")) {
-    codexAutoSwitchMode = snapshot.codex_autoswitch_mode ?? "ask";
-    el("codex-autoswitch").value = codexAutoSwitchMode;
+    codexAccounts.mode = snapshot.codex_autoswitch_mode ?? "ask";
+    el("codex-autoswitch").value = codexAccounts.mode;
     paintCodexSwitchNote();
   }
   if (hasSetting(snapshot, "antigravity_usage_enabled")) {
@@ -5525,22 +5525,68 @@ el("hooks-install").addEventListener("click", async () => {
  * would be four empty sections — so the backend answers with an empty
  * environment for every other id and this section names the one it applies to.
  */
-let accountReport = { accounts: [], can_add: false };
-/* A login in flight. One at a time, because the CLI's browser flow writes into
- * the directory it was given and a second login started on top of the first
- * would race it — and because the person is looking at a browser, not at this
- * window, so a second click is an accident rather than a second intent. */
-let addingAccount = false;
+/* What one provider's card holds between two paints. */
+function accountState() {
+  return {
+    report: { accounts: [], can_add: false },
+    // Counts what makes an answer still on its way too old for this list: a
+    // newer reading, or a login that moved.
+    revision: 0,
+    // A login in flight. One at a time, because the CLI's browser flow writes
+    // into the directory it was given and a second login started on top of the
+    // first would race it — and because the person is looking at a browser, not
+    // at this window, so a second click is an accident rather than a second
+    // intent.
+    adding: false,
+    // The switch in flight, by the id it was asked for. The probe behind a pick
+    // can start the CLI twice and take seconds; a click that changes nothing on
+    // screen for that long reads as a click that did not take ("리얼타임으로
+    // 반영"). So the row wears 「전환 중…」 the moment it is pressed — honest,
+    // because the radio itself only moves when the backend has really moved.
+    switching: null,
+    mode: "ask",
+    // Each account's own usage and the switch the backend's table proposes.
+    usage: {},
+    usageSeq: 0,
+    usageAsk: { handle: null, outAt: null },
+    planError: false,
+    applying: false,
+    // The token the window last applied: the same plan on the next beat is not
+    // applied again from here — the backend re-plans and would refuse it too,
+    // but a second call for one decision is a second call.
+    applied: null,
+    // The proposal the strip's words stand for, the one the person closed, and
+    // the one a notice was last raised for — each by its token.
+    offered: null,
+    dismissed: null,
+    noticed: null,
+    notice: null,
+  };
+}
+
+/* The providers this window keeps several logins of: one record each, and one
+ * state inside it, so nothing one card holds can stand under another's. */
+const ACCOUNT_PROVIDERS = [
+  { id: "claude", state: accountState() },
+  { id: "codex", state: accountState() },
+];
+
+function accountProvider(id) {
+  return ACCOUNT_PROVIDERS.find((one) => one.id === id);
+}
+
+const claudeAccounts = accountProvider("claude").state;
+const codexAccounts = accountProvider("codex").state;
 
 async function refreshClaudeAccounts() {
   try {
-    accountReport = (await invoke("claude_accounts")) ?? { accounts: [], can_add: false };
+    claudeAccounts.report = (await invoke("claude_accounts")) ?? { accounts: [], can_add: false };
   } catch (error) {
     showError(error);
-    accountReport = { accounts: [], can_add: false };
+    claudeAccounts.report = { accounts: [], can_add: false };
   }
   paintClaudeAccounts();
-  if (accountReport.accounts?.length) void verifyClaudeAccounts();
+  if (claudeAccounts.report.accounts?.length) void verifyClaudeAccounts();
 }
 
 /* The truth about the TOKENS, asked of the CLI after the rows are already
@@ -5551,25 +5597,25 @@ async function refreshClaudeAccounts() {
  * was in flight is left alone — the answer belongs to the rows it was
  * asked about. */
 async function verifyClaudeAccounts() {
-  const asked = accountReport;
+  const asked = claudeAccounts.report;
   let verdicts;
   try {
     verdicts = (await invoke("verify_claude_accounts")) ?? [];
   } catch {
     return;
   }
-  if (accountReport !== asked || verdicts.length === 0) return;
+  if (claudeAccounts.report !== asked || verdicts.length === 0) return;
   let refreshed;
   try { refreshed = await invoke("claude_accounts"); } catch { return; }
-  if (accountReport !== asked) return;
-  accountReport = refreshed ?? asked;
+  if (claudeAccounts.report !== asked) return;
+  claudeAccounts.report = refreshed ?? asked;
   const dead = new Map(verdicts);
   // The days a login has left, where the CLI named a near day (the third
   // word of a verdict; Claude Code says when a stored sign-in ends since
   // 2.1.318, and the backend keeps to its ten-day window).
   const ending = new Map(verdicts.map(([id, , days]) => [id, Number.isInteger(days) ? days : null]));
-  let moved = accountReport !== asked;
-  for (const row of accountReport.accounts ?? []) {
+  let moved = claudeAccounts.report !== asked;
+  for (const row of claudeAccounts.report.accounts ?? []) {
     // `false` is the CLI saying the login is gone. `null` is the probe not
     // being able to say — a CLI that would not start, a screen that was not
     // its JSON — and that is NOT evidence of an expiry: it clears the mark
@@ -5590,7 +5636,7 @@ async function verifyClaudeAccounts() {
 }
 
 function paintClaudeAccounts() {
-  const rows = accountReport.accounts ?? [];
+  const rows = claudeAccounts.report.accounts ?? [];
   const count = el("account-count");
   const total = String(rows.length);
   if (count.textContent !== total) count.textContent = total;
@@ -5615,7 +5661,7 @@ function paintClaudeAccounts() {
     // to achieve it by subtraction.
     {
       key: "",
-      shape: !accountReport.active,
+      shape: !claudeAccounts.report.active,
       make: () => systemDefaultRow(),
     },
     ...rows.map((row) => {
@@ -5623,8 +5669,8 @@ function paintClaudeAccounts() {
       return {
         key: row.id,
         shape: [
-          row, duplicate, row.id === accountReport.active,
-          row.id === switchingAccount, addingAccount,
+          row, duplicate, row.id === claudeAccounts.report.active,
+          row.id === claudeAccounts.switching, claudeAccounts.adding,
         ],
         make: () => accountRow(row, duplicate),
       };
@@ -5653,14 +5699,14 @@ function paintAccountAdd() {
   // element from being written behind its key matches by VARIABLE NAME across
   // the whole file, so a common local shadows every other one that shares it.
   const accountAdd = el("account-add");
-  const closed = addingAccount || !accountReport.can_add;
+  const closed = claudeAccounts.adding || !claudeAccounts.report.can_add;
   if (accountAdd.disabled !== closed) accountAdd.disabled = closed;
   // Said through `say` rather than written straight in. The words depend on
   // state, so the key in the markup cannot produce them on its own — and a
   // language change redraws a keyed element FROM its key, which would put
   // 계정 추가 back over "signing in" while a browser flow was still open.
   say(accountAdd, () =>
-    addingAccount
+    claudeAccounts.adding
       ? t("settings.accounts.adding", "브라우저에서 로그인 중…")
       : t("settings.accounts.add", "계정 추가"),
   );
@@ -5669,7 +5715,7 @@ function paintAccountAdd() {
 /* The sentence under the list. Says the thing the list cannot: why there is no
  * button, or what happens with nothing selected. */
 function accountNote(rows) {
-  if (!accountReport.can_add) {
+  if (!claudeAccounts.report.can_add) {
     return t("settings.accounts.noClaude", "claude를 PATH에서 찾지 못해 계정을 추가할 수 없습니다");
   }
   if (rows.length === 0) {
@@ -5698,7 +5744,7 @@ function systemDefaultRow() {
     // The report's `active` is an id the list holds or nothing at all — the
     // backend resolves it through `active_account` before answering — so the
     // absence of one IS this row, and no search through the rows is needed.
-    chosen: !accountReport.active,
+    chosen: !claudeAccounts.report.active,
     name: t("settings.accounts.systemDefault", "시스템 기본값"),
     under: t(
       "settings.accounts.systemDefaultUnder",
@@ -5727,9 +5773,9 @@ function claudeLoginMoved() {
 }
 
 async function pickSystemClaudeLogin() {
-  if (!accountReport.active) return;
+  if (!claudeAccounts.report.active) return;
   try {
-    accountReport = await invoke("use_system_claude_login", undefined, { hand: handNow() });
+    claudeAccounts.report = await invoke("use_system_claude_login", undefined, { hand: handNow() });
   } catch (error) {
     showError(String(error));
     await refreshClaudeAccounts();
@@ -5742,7 +5788,7 @@ async function pickSystemClaudeLogin() {
 /* 사람의 전환은 일어났는데 원장이 그 영수증을 거절했다면 — 성공처럼 조용히 넘기지 않고
  * 자동 전환과 같은 말로 알린다(astra R4). 영수증은 일지에 남아 다음 조회가 적는다. */
 function sayUnrecordedPick() {
-  const why = accountReport?.switch_unrecorded;
+  const why = claudeAccounts.report?.switch_unrecorded;
   if (!why) return;
   showError(t("settings.accounts.switchUnrecorded", "전환은 했지만 원장에 적지 못했습니다: {{why}}", { why }));
 }
@@ -5756,7 +5802,7 @@ function claudeLoginKey(row) {
 function accountRow(row, duplicate = false) {
   const line = document.createElement("div");
   line.className = "agent-row account-row";
-  const chosen = row.id === accountReport.active;
+  const chosen = row.id === claudeAccounts.report.active;
   const pick = document.createElement("button");
   pick.className = "account-pick";
   pick.type = "button";
@@ -5788,7 +5834,7 @@ function accountRow(row, duplicate = false) {
   under.className = "agent-row-cmd";
   // 눌린 행은 그 자리에서 「전환 중…」을 입는다 — 라디오는 백엔드가 정말
   // 움직였을 때만 옮겨 가지만, 눌렀다는 사실은 지금 보여야 한다.
-  if (row.id === switchingAccount) {
+  if (row.id === claudeAccounts.switching) {
     line.classList.add("is-switching");
     under.textContent = t("settings.accounts.applying", "전환 중…");
   } else {
@@ -5832,7 +5878,7 @@ function accountRow(row, duplicate = false) {
       button.type = "button";
       button.dataset.choice = choice;
       button.textContent = label;
-      button.disabled = addingAccount;
+      button.disabled = claudeAccounts.adding;
       button.addEventListener("click", () => resolveClaudeIdentity(row, choice));
       choices.appendChild(button);
     }
@@ -5986,16 +6032,16 @@ function claudePlanWord(row) {
 }
 
 async function resolveClaudeIdentity(row, choice) {
-  if (addingAccount) return;
-  addingAccount = true;
+  if (claudeAccounts.adding) return;
+  claudeAccounts.adding = true;
   paintClaudeAccounts();
   try {
-    accountReport = await invoke("resolve_claude_account_identity", { id: row.id, choice }, { hand: handNow() });
+    claudeAccounts.report = await invoke("resolve_claude_account_identity", { id: row.id, choice }, { hand: handNow() });
   } catch (error) {
     showError(String(error));
     await refreshClaudeAccounts();
   } finally {
-    addingAccount = false;
+    claudeAccounts.adding = false;
     claudeLoginMoved();
   }
 }
@@ -6040,53 +6086,45 @@ function accountEnding(row) {
  * its settings and its place in the list, which 지우기 + 계정 추가 threw away
  * for what is only a credential problem (1-g15). */
 async function reloginClaudeAccount(row, button) {
-  if (addingAccount) return;
-  addingAccount = true;
+  if (claudeAccounts.adding) return;
+  claudeAccounts.adding = true;
   button.disabled = true;
   paintAccountAdd();
   try {
-    accountReport = await invoke("relogin_claude_account", { id: row.id }, { hand: handNow() });
+    claudeAccounts.report = await invoke("relogin_claude_account", { id: row.id }, { hand: handNow() });
   } catch (error) {
     showError(String(error));
     await refreshClaudeAccounts();
     return;
   } finally {
-    addingAccount = false;
+    claudeAccounts.adding = false;
     button.disabled = false;
     paintAccountAdd();
   }
   claudeLoginMoved();
 }
 
-/* The switch in flight, by the id it was asked for. The probe behind
- * `select_claude_account` starts the CLI twice and can take seconds; a click
- * that changes nothing on screen for that long reads as a click that did not
- * take ("리얼타임으로 반영"). So the row wears 「전환 중…」 the moment it is
- * pressed — honest, because the radio itself only moves when the backend has
- * really moved. */
-let switchingAccount = null;
-
 async function pickClaudeAccount(id) {
-  if (id === accountReport.active || switchingAccount !== null) return;
-  switchingAccount = id;
+  if (id === claudeAccounts.report.active || claudeAccounts.switching !== null) return;
+  claudeAccounts.switching = id;
   paintClaudeAccounts();
   try {
-    accountReport = await invoke("select_claude_account", { id }, { hand: handNow() });
+    claudeAccounts.report = await invoke("select_claude_account", { id }, { hand: handNow() });
   } catch (error) {
     showError(String(error));
-    switchingAccount = null;
+    claudeAccounts.switching = null;
     await refreshClaudeAccounts();
     return;
   }
-  switchingAccount = null;
+  claudeAccounts.switching = null;
   claudeLoginMoved();
   sayUnrecordedPick();
   // The workers left on the old account follow the pick in the backend
   // (t-46106) — this says what became of them, in the switch's own four
   // counts. The window moves no pane itself (see the block below).
-  if (accountReport?.switched && !accountReport.switch_unrecorded) {
+  if (claudeAccounts.report?.switched && !claudeAccounts.report.switch_unrecorded) {
     saySwitchCensus(t("settings.accounts.switched", "계정을 {{to}}(으)로 바꿨습니다", { to: accountBadge(id) }),
-      accountReport.switched);
+      claudeAccounts.report.switched);
   }
 }
 
@@ -6106,32 +6144,24 @@ async function pickClaudeAccount(id) {
  * 계정 목록의 게이지 칸, 아래의 제안 줄, 상태 바의 「다음」 낱말을 그린다.
  * 판정은 전부 백엔드의 표(`CLAUDE_ACCOUNT_AUTOSWITCH`)가 하고 — 다음 후보도
  * `plan.next`로 온다 — 여기서는 낱말만 고른다. */
-let accountUsageReport = null;
-let claudeAutoSwitchMode = "ask";
 /* 토큰 낭비 막기(t-26583)의 문서 레코드와 창이 센 값. 스냅샷이 처음 오기 전에도 이름이 서 있도록
  * 자동 전환 모드 옆에 둔다. */
 let harnessSettings = null;
 let harnessStatus = null;
-let applyingAccountSwitch = false;
-/* The token the window last applied: the same plan on the next beat is
- * not applied again from here — the backend re-plans and would refuse it
- * too, but a second call for one decision is a second call. */
-let appliedSwitchToken = null;
-const accountUsageAskTimer = { handle: null, outAt: null };
 
 function accountUsageRow(id) {
-  return accountUsageReport?.accounts?.find((row) => row.id === id) ?? null;
+  return claudeAccounts.usage?.accounts?.find((row) => row.id === id) ?? null;
 }
 
 function accountFitness(id) {
-  return accountUsageReport?.plan?.fitness?.find((row) => row.id === id) ?? null;
+  return claudeAccounts.usage?.plan?.fitness?.find((row) => row.id === id) ?? null;
 }
 
 /* 새 표면(상태 바·제안 줄·토스트)이 계정을 부르는 이름 — 요금제 낱말과 계정 id.
  * 이메일은 사람이 관리하는 계정 목록 줄에만 있다(t-7538: 토큰·이메일은 로그·
  * UI·원장에 싣지 않는다). */
 function accountBadge(id) {
-  const row = [accountUsageRow(id), accountReport.accounts?.find((one) => one.id === id)]
+  const row = [accountUsageRow(id), claudeAccounts.report.accounts?.find((one) => one.id === id)]
     .find((one) => one?.plan_display_name || one?.organization_type);
   return [claudePlanWord(row), id].filter(Boolean).join(" ");
 }
@@ -6155,8 +6185,8 @@ function shortAccountId(id, otherIds) {
 
 function accountShortId(id) {
   return shortAccountId(id, [
-    ...(accountReport.accounts ?? []).map((row) => row.id),
-    ...(accountUsageReport?.accounts ?? []).map((row) => row.id),
+    ...(claudeAccounts.report.accounts ?? []).map((row) => row.id),
+    ...(claudeAccounts.usage?.accounts ?? []).map((row) => row.id),
   ]);
 }
 
@@ -6215,7 +6245,7 @@ const PANE_STANCE_WORDS = Object.freeze({
  * 「옛 계정 a…6252 98% — 턴 끝에 옮김」. 행은 그 판의 로그인을, 막대는 기본 계정을
  * 말한다. 계획에 없는 판(Claude가 아닌 판, 헬퍼)은 null — 아무것도 그리지 않는다. */
 function paneAccountWords(term) {
-  const plan = accountUsageReport?.plan ?? null;
+  const plan = claudeAccounts.usage?.plan ?? null;
   const pane = (plan?.panes ?? []).find((one) => one.term === term) ?? null;
   if (!pane) return null;
   if (!pane.account) {
@@ -6301,7 +6331,7 @@ function accountGaugeWords(id) {
  * 고른 계정은 90%를 넘어야 상태 바와 안내 줄이 말하므로, 그 아래에서는 이 줄만이 고름이
  * 기억되고 있음을 보인다. 자동 전환이 꺼져 있으면 아무것도 옮기지 않으니 말하지 않는다. */
 function accountPickedWords(id) {
-  const plan = accountUsageReport?.plan ?? null;
+  const plan = claudeAccounts.usage?.plan ?? null;
   if (!plan || plan.mode === "off" || plan.active !== id || !plan.picked_at_ms) return "";
   return t("settings.accounts.pickedAt", "{{when}}에 직접 고름 · 한도까지 유지", {
     when: pickedMomentWords(plan.picked_at_ms),
@@ -6328,7 +6358,7 @@ function accountSwitchMoves(plan) {
  * 거절한다. `wait`는 어느 모드에서든 그 분(分)을 말하고 단추를 내놓지 않는다. */
 function paintAccountSwitchNote() {
   const note = el("account-switch-note");
-  const plan = accountUsageReport?.plan ?? null;
+  const plan = claudeAccounts.usage?.plan ?? null;
   const decision = plan?.decision ?? null;
   const said = el("account-switch-said");
   const button = el("account-switch-now");
@@ -6340,7 +6370,7 @@ function paintAccountSwitchNote() {
     if (button.hidden !== !offered) button.hidden = !offered;
     if (said.textContent !== words) said.textContent = words;
     if (!offered) return;
-    if (button.disabled !== applyingAccountSwitch) button.disabled = applyingAccountSwitch;
+    if (button.disabled !== claudeAccounts.applying) button.disabled = claudeAccounts.applying;
     // The button applies the plan whose words stand beside it, and no
     // other (astra R1): its token is the one this paint read.
     if (button.dataset.token !== plan.token) button.dataset.token = plan.token;
@@ -6400,27 +6430,24 @@ function accountSwitchProposal(plan) {
  * (astra R1): 누를 때의 최신 계획을 읽지 않는다. 제안이 바뀌거나 사라지면 옛 알림은
  * 걷고, 걷히기 전에 눌린 옛 단추는 새 계획을 고르지 못한다. 설정 화면의 줄과 상태
  * 바의 「확인 기다림」은 알림이 사라진 뒤에도 남는다. */
-let proposedSwitchToken = null;
-let proposedSwitchNote = null;
-
 function offerAccountSwitch() {
-  const plan = accountUsageReport?.plan ?? null;
+  const plan = claudeAccounts.usage?.plan ?? null;
   const decision = plan?.decision ?? null;
   const proposes =
     plan?.mode === "ask" &&
     (decision?.kind === "switch" || accountSwitchMoves(plan).length > 0);
-  if (proposedSwitchNote && (!proposes || plan.token !== proposedSwitchToken)) {
-    proposedSwitchNote.remove();
-    proposedSwitchNote = null;
+  if (claudeAccounts.notice && (!proposes || plan.token !== claudeAccounts.noticed)) {
+    claudeAccounts.notice.remove();
+    claudeAccounts.notice = null;
   }
   if (!proposes) {
-    proposedSwitchToken = null;
+    claudeAccounts.noticed = null;
     return;
   }
-  if (applyingAccountSwitch || plan.token === proposedSwitchToken) return;
+  if (claudeAccounts.applying || plan.token === claudeAccounts.noticed) return;
   const token = plan.token;
-  proposedSwitchToken = token;
-  proposedSwitchNote = toast(accountSwitchProposal(plan), "", {
+  claudeAccounts.noticed = token;
+  claudeAccounts.notice = toast(accountSwitchProposal(plan), "", {
     action: {
       label: t("settings.accounts.switchNow", "지금 바꾸기"),
       run: () => void applyAccountSwitch("ask", token),
@@ -6451,7 +6478,7 @@ function switchReasonWords(reason) {
 function paintClaudeNext() {
   const next = document.getElementById("sb-claude-next");
   if (!next) return;
-  const plan = accountUsageReport?.plan ?? null;
+  const plan = claudeAccounts.usage?.plan ?? null;
   if (!plan || (plan.fitness ?? []).length < 2) {
     if (!next.hidden) next.hidden = true;
     return;
@@ -6511,8 +6538,8 @@ async function refreshClaudeAccountUsage(force = false) {
     showError(error);
     return;
   }
-  accountUsageReport = report ?? null;
-  claudeAutoSwitchMode = report?.plan?.mode ?? claudeAutoSwitchMode;
+  claudeAccounts.usage = report ?? null;
+  claudeAccounts.mode = report?.plan?.mode ?? claudeAccounts.mode;
   paintClaudeAccounts();
   paintAccountSwitchNote();
   paintClaudeNext();
@@ -6522,15 +6549,15 @@ async function refreshClaudeAccountUsage(force = false) {
   if (typeof paintWorktreeAgents === "function") paintWorktreeAgents();
   offerAccountSwitch();
   // 읽기가 나가 있는 동안은 다시 묻는다 — 백엔드의 마루가 물음을 공짜로 만든다.
-  clearTimeout(accountUsageAskTimer.handle);
+  clearTimeout(claudeAccounts.usageAsk.handle);
   if (report?.fetching) {
-    if (force || accountUsageAskTimer.outAt === null) accountUsageAskTimer.outAt = Date.now();
-    accountUsageAskTimer.handle = setTimeout(
+    if (force || claudeAccounts.usageAsk.outAt === null) claudeAccounts.usageAsk.outAt = Date.now();
+    claudeAccounts.usageAsk.handle = setTimeout(
       () => refreshClaudeAccountUsage(false),
-      usageFollowUpMs(Date.now() - accountUsageAskTimer.outAt),
+      usageFollowUpMs(Date.now() - claudeAccounts.usageAsk.outAt),
     );
   } else {
-    accountUsageAskTimer.outAt = null;
+    claudeAccounts.usageAsk.outAt = null;
   }
   // `auto`: 표가 바꾸자면(기본 계정이든 벽 판이든) 바로 — 그 계획의 토큰으로. 한 번에 하나.
   const plan = report?.plan;
@@ -6544,27 +6571,27 @@ async function refreshClaudeAccountUsage(force = false) {
  * 이미 다른 계획을 들고 있으면 그 옛 토큰은 보내지도 않고 「제안이 바뀌었다」고
  * 말한다. 보낸 토큰도 백엔드가 지금 계획과 다시 대조해 다르면 거절한다. */
 async function applyAccountSwitch(by, token) {
-  if (!token || applyingAccountSwitch || token === appliedSwitchToken) return;
-  if (token !== accountUsageReport?.plan?.token) {
+  if (!token || claudeAccounts.applying || token === claudeAccounts.applied) return;
+  if (token !== claudeAccounts.usage?.plan?.token) {
     showError(t("settings.accounts.switchStale", "제안이 바뀌어 그 제안으로는 바꾸지 않았습니다 — 지금 제안을 확인하세요"));
     return;
   }
-  applyingAccountSwitch = true;
-  appliedSwitchToken = token;
+  claudeAccounts.applying = true;
+  claudeAccounts.applied = token;
   paintAccountSwitchNote();
   let applied;
   try {
     applied = await invoke("claude_autoswitch_apply", { token, by });
   } catch (error) {
     showError(error);
-    applyingAccountSwitch = false;
+    claudeAccounts.applying = false;
     await refreshClaudeAccounts();
     return;
   } finally {
-    applyingAccountSwitch = false;
+    claudeAccounts.applying = false;
   }
   try {
-    accountReport = await invoke("claude_accounts");
+    claudeAccounts.report = await invoke("claude_accounts");
   } catch {
     // The report is re-read below anyway.
   }
@@ -6624,9 +6651,9 @@ function saySwitchCensus(head, census) {
 el("account-switch-now").addEventListener("click", () =>
   void applyAccountSwitch("ask", el("account-switch-now").dataset.token));
 el("account-autoswitch").addEventListener("change", (event) => {
-  claudeAutoSwitchMode = event.target.value;
+  claudeAccounts.mode = event.target.value;
   void commitSetting("claude_autoswitch_mode", "set_claude_autoswitch_mode", {
-    mode: claudeAutoSwitchMode,
+    mode: claudeAccounts.mode,
   });
 });
 
@@ -6761,7 +6788,7 @@ async function dropClaudeAccount(row) {
   // The press's hand, joined by the answer's (shell-boot.js `flowHand`).
   const hand = flowHand(started);
   try {
-    accountReport = await invoke("remove_claude_account", { id: row.id }, { hand });
+    claudeAccounts.report = await invoke("remove_claude_account", { id: row.id }, { hand });
   } catch (error) {
     showError(String(error));
     await refreshClaudeAccounts();
@@ -6779,15 +6806,15 @@ async function dropClaudeAccount(row) {
  * re-read rather than trusted from the call, because a login the person
  * abandoned leaves the list exactly as it was. */
 el("account-add").addEventListener("click", async () => {
-  if (addingAccount) return;
-  addingAccount = true;
+  if (claudeAccounts.adding) return;
+  claudeAccounts.adding = true;
   paintAccountAdd();
   try {
-    accountReport = await invoke("add_claude_account", undefined, { hand: handNow() });
+    claudeAccounts.report = await invoke("add_claude_account", undefined, { hand: handNow() });
   } catch (error) {
     showError(String(error));
   } finally {
-    addingAccount = false;
+    claudeAccounts.adding = false;
   }
   paintClaudeAccounts();
 });
@@ -6804,34 +6831,23 @@ el("account-add").addEventListener("click", async () => {
  * Codex that is a real choice — Orca keeps `activeAccountId: null` as a state
  * and reads `~/.codex` live to say whose it is (:215812) — so it is drawn as a
  * row a person can pick, not as the absence of one. */
-let codexAccountReport = { accounts: [], can_add: false };
-let codexLoginRevision = 0;
-let addingCodexAccount = false;
-let codexAutoSwitchMode = "ask";
-let codexSwitchPlan = null;
-let codexSwitchPlanError = false;
-let codexPlanSeq = 0;
-let applyingCodexSwitch = false;
-let offeredCodexSwitchToken = null;
-let dismissedCodexSwitchToken = null;
-
 function codexShortId(id) {
-  return shortAccountId(id, (codexAccountReport.accounts ?? []).map((row) => row.id));
+  return shortAccountId(id, (codexAccounts.report.accounts ?? []).map((row) => row.id));
 }
 
 function codexAccountBadge(id) {
-  const row = (codexAccountReport.accounts ?? []).find((one) => one.id === id);
+  const row = (codexAccounts.report.accounts ?? []).find((one) => one.id === id);
   const short = codexShortId(id);
   return [row?.workspace_label, short].filter(Boolean).join(" ") || short;
 }
 
 function codexSwitchPlanValid(plan) {
   const decision = plan?.decision;
-  if (!plan || !decision || codexSwitchPlanError) return false;
-  if (plan.mode !== "ask" || codexAutoSwitchMode !== "ask" || decision.kind !== "switch") return false;
-  if (!plan.token || (plan.active ?? null) !== (codexAccountReport.active ?? null)) return false;
+  if (!plan || !decision || codexAccounts.planError) return false;
+  if (plan.mode !== "ask" || codexAccounts.mode !== "ask" || decision.kind !== "switch") return false;
+  if (!plan.token || (plan.active ?? null) !== (codexAccounts.report.active ?? null)) return false;
   if (decision.from !== plan.active || !decision.to || decision.to === decision.from) return false;
-  const rows = codexAccountReport.accounts ?? [];
+  const rows = codexAccounts.report.accounts ?? [];
   if (rows.length > 0) {
     const target = rows.find((row) => row.id === decision.to);
     if (!target || !target.signed_in || target.login_expired) return false;
@@ -6848,26 +6864,26 @@ function paintCodexSwitchNote() {
   const said = el("codex-switch-said");
   const nowBtn = el("codex-switch-now");
   const dismissBtn = el("codex-switch-dismiss");
-  const plan = codexSwitchPlan;
+  const plan = codexAccounts.usage.plan;
   const decision = plan?.decision ?? null;
   const paint = (shown, offered, words = "") => {
     if (note.hidden !== !shown) note.hidden = !shown;
     if (!shown) {
-      offeredCodexSwitchToken = null;
+      codexAccounts.offered = null;
       return;
     }
     if (nowBtn.hidden !== !offered) nowBtn.hidden = !offered;
     if (dismissBtn.hidden !== !offered) dismissBtn.hidden = !offered;
     if (said.textContent !== words) said.textContent = words;
     if (!offered) {
-      offeredCodexSwitchToken = null;
+      codexAccounts.offered = null;
       return;
     }
-    offeredCodexSwitchToken = plan.token;
-    if (nowBtn.disabled !== applyingCodexSwitch) nowBtn.disabled = applyingCodexSwitch;
-    if (dismissBtn.disabled !== applyingCodexSwitch) dismissBtn.disabled = applyingCodexSwitch;
+    codexAccounts.offered = plan.token;
+    if (nowBtn.disabled !== codexAccounts.applying) nowBtn.disabled = codexAccounts.applying;
+    if (dismissBtn.disabled !== codexAccounts.applying) dismissBtn.disabled = codexAccounts.applying;
   };
-  if (codexSwitchPlanError || !plan || !decision || plan.mode === "off" || codexAutoSwitchMode === "off") {
+  if (codexAccounts.planError || !plan || !decision || plan.mode === "off" || codexAccounts.mode === "off") {
     paint(false, false);
     return;
   }
@@ -6881,7 +6897,7 @@ function paintCodexSwitchNote() {
     paint(true, false, t("settings.accounts.switchPicked", "직접 고른 계정이라 한도에 닿을 때까지 자동으로 바꾸지 않습니다"));
     return;
   }
-  if (!codexSwitchPlanValid(plan) || plan.token === dismissedCodexSwitchToken) {
+  if (!codexSwitchPlanValid(plan) || plan.token === codexAccounts.dismissed) {
     paint(false, false);
     return;
   }
@@ -6892,44 +6908,44 @@ function paintCodexSwitchNote() {
 }
 
 async function refreshCodexSwitchPlan() {
-  const seq = ++codexPlanSeq;
+  const seq = ++codexAccounts.usageSeq;
   try {
     const plan = await invoke("codex_account_switch_plan");
-    if (seq !== codexPlanSeq) return null;
-    codexSwitchPlan = plan ?? null;
-    codexSwitchPlanError = false;
+    if (seq !== codexAccounts.usageSeq) return null;
+    codexAccounts.usage.plan = plan ?? null;
+    codexAccounts.planError = false;
   } catch (error) {
-    if (seq !== codexPlanSeq) return null;
-    codexSwitchPlan = null;
-    codexSwitchPlanError = true;
+    if (seq !== codexAccounts.usageSeq) return null;
+    codexAccounts.usage.plan = null;
+    codexAccounts.planError = true;
     showError(String(error));
   }
   paintCodexSwitchNote();
-  return codexSwitchPlan;
+  return codexAccounts.usage.plan;
 }
 
 async function refreshCodexAccounts({ verify = true } = {}) {
   // Usage polls refresh the selection, but only the CLI knows which logins
   // expired. Keep its verdicts and let a pending check finish across polls.
-  const revision = verify ? ++codexLoginRevision : codexLoginRevision;
+  const revision = verify ? ++codexAccounts.revision : codexAccounts.revision;
   try {
     const report = (await invoke("codex_account_list")) ?? { accounts: [], can_add: false };
-    if (revision !== codexLoginRevision) return;
+    if (revision !== codexAccounts.revision) return;
     if (!verify) {
-      const expired = new Set((codexAccountReport.accounts ?? []).filter(row => row.login_expired).map(row => row.id));
+      const expired = new Set((codexAccounts.report.accounts ?? []).filter(row => row.login_expired).map(row => row.id));
       for (const row of report.accounts ?? []) {
         if (row.signed_in && expired.has(row.id)) row.login_expired = true;
       }
     }
-    codexAccountReport = report;
+    codexAccounts.report = report;
   } catch (error) {
-    if (revision !== codexLoginRevision) return;
+    if (revision !== codexAccounts.revision) return;
     showError(error);
-    codexAccountReport = { accounts: [], can_add: false };
+    codexAccounts.report = { accounts: [], can_add: false };
   }
   paintCodexAccounts();
   await refreshCodexSwitchPlan();
-  if (verify && revision === codexLoginRevision && codexAccountReport.accounts?.length) void verifyCodexAccounts();
+  if (verify && revision === codexAccounts.revision && codexAccounts.report.accounts?.length) void verifyCodexAccounts();
 }
 
 /* The truth about the TOKENS, asked of the CLI after the rows are on screen.
@@ -6940,17 +6956,17 @@ async function refreshCodexAccounts({ verify = true } = {}) {
  * only when the verdict changes something. A new check or login change
  * supersedes the old answer, even if the same account id is still present. */
 async function verifyCodexAccounts() {
-  const revision = codexLoginRevision;
+  const revision = codexAccounts.revision;
   let verdicts;
   try {
     verdicts = (await invoke("verify_codex_accounts")) ?? [];
   } catch {
     return;
   }
-  if (revision !== codexLoginRevision || verdicts.length === 0) return;
+  if (revision !== codexAccounts.revision || verdicts.length === 0) return;
   const dead = new Map(verdicts);
   let moved = false;
-  for (const row of codexAccountReport.accounts ?? []) {
+  for (const row of codexAccounts.report.accounts ?? []) {
     // Both facts, not one: the store must say there ARE credentials and the
     // CLI must say they no longer work. A missing `codex` answers false for
     // everybody, and that must not condemn an account that never had a login.
@@ -6964,14 +6980,14 @@ async function verifyCodexAccounts() {
 }
 
 function paintCodexAccounts() {
-  const rows = codexAccountReport.accounts ?? [];
+  const rows = codexAccounts.report.accounts ?? [];
   writeTextContent(el("codex-account-count"), String(rows.length));
   const host = el("codex-account-list");
   // The machine's own login first, always — it is what runs when nothing is
   // chosen, and a list that only shows the managed homes cannot say that.
   reconcileSettingsRows(host, [
-    { key: "", shape: [!codexAccountReport.active, codexAccountReport.system_label, codexAccountReport.system_kind], make: codexSystemRow },
-    ...rows.map(row => ({ key: row.id, shape: [row, row.id === codexAccountReport.active], make: () => codexAccountRow(row) })),
+    { key: "", shape: [!codexAccounts.report.active, codexAccounts.report.system_label, codexAccounts.report.system_kind], make: codexSystemRow },
+    ...rows.map(row => ({ key: row.id, shape: [row, row.id === codexAccounts.report.active], make: () => codexAccountRow(row) })),
   ]);
   paintCodexAccountAdd();
   say(el("codex-account-note"), () => codexAccountNote(rows));
@@ -6980,16 +6996,16 @@ function paintCodexAccounts() {
 
 function paintCodexAccountAdd() {
   const codexAdd = el("codex-account-add");
-  writeDisabled(codexAdd, addingCodexAccount || !codexAccountReport.can_add);
+  writeDisabled(codexAdd, codexAccounts.adding || !codexAccounts.report.can_add);
   say(codexAdd, () =>
-    addingCodexAccount
+    codexAccounts.adding
       ? t("settings.codexAccounts.adding", "브라우저에서 로그인 중…")
       : t("settings.codexAccounts.add", "계정 추가"),
   );
 }
 
 function codexAccountNote(rows) {
-  if (!codexAccountReport.can_add) {
+  if (!codexAccounts.report.can_add) {
     return t("settings.codexAccounts.noCodex", "codex를 PATH에서 찾지 못해 계정을 추가할 수 없습니다");
   }
   if (rows.length === 0) {
@@ -7003,7 +7019,7 @@ function codexAccountNote(rows) {
 function codexSystemRow() {
   const signedOut = codexSystemSignedOut();
   return ownLoginRow({
-    chosen: !codexAccountReport.active,
+    chosen: !codexAccounts.report.active,
     name: t("settings.codexAccounts.system", "이 기계의 로그인"),
     under: codexSystemUnder(),
     alarmed: signedOut,
@@ -7035,50 +7051,50 @@ function codexSystemRow() {
  * verbs below all wait for the CLI's browser round trip before they answer, so
  * by the time this runs the new login is on disk. */
 function codexLoginMoved() {
-  codexLoginRevision += 1;
+  codexAccounts.revision += 1;
   paintCodexAccounts();
   void refreshCodexUsage(true);
   void refreshAgents();
   if (!settingsView.hidden && settingsPane === "provider-accounts") {
-    if (codexAccountReport.accounts?.length) void verifyCodexAccounts();
+    if (codexAccounts.report.accounts?.length) void verifyCodexAccounts();
     void refreshCodexSwitchPlan();
   }
 }
 
 async function applyCodexAccountSwitch(token, hand = handNow()) {
   // A later plan can have the same token after cooldown. Only block overlapping presses.
-  if (!token || applyingCodexSwitch) return;
-  if (token !== codexSwitchPlan?.token) {
+  if (!token || codexAccounts.applying) return;
+  if (token !== codexAccounts.usage.plan?.token) {
     showError(t("settings.accounts.switchStale", "제안이 바뀌어 그 제안으로는 바꾸지 않았습니다 — 지금 제안을 확인하세요"));
     await refreshCodexSwitchPlan();
     return;
   }
-  applyingCodexSwitch = true;
+  codexAccounts.applying = true;
   paintCodexSwitchNote();
   let nextPlan;
   try {
     nextPlan = await invoke("apply_codex_account_switch", { token }, { hand });
   } catch (error) {
     showError(String(error));
-    applyingCodexSwitch = false;
+    codexAccounts.applying = false;
     paintCodexSwitchNote();
     await refreshCodexAccounts();
     return;
   }
-  dismissedCodexSwitchToken = null;
+  codexAccounts.dismissed = null;
   if (nextPlan && typeof nextPlan === "object") {
-    codexPlanSeq += 1;
-    codexSwitchPlan = nextPlan;
-    codexSwitchPlanError = false;
+    codexAccounts.usageSeq += 1;
+    codexAccounts.usage.plan = nextPlan;
+    codexAccounts.planError = false;
   }
   try {
-    codexAccountReport = (await invoke("codex_account_list")) ?? codexAccountReport;
+    codexAccounts.report = (await invoke("codex_account_list")) ?? codexAccounts.report;
   } catch (error) {
     showError(String(error));
   }
-  applyingCodexSwitch = false;
+  codexAccounts.applying = false;
   codexLoginMoved();
-  const targetId = nextPlan?.active ?? codexAccountReport.active;
+  const targetId = nextPlan?.active ?? codexAccounts.report.active;
   if (targetId) {
     toast(
       t("settings.accounts.switched", "계정을 {{to}}(으)로 바꿨습니다", {
@@ -7094,18 +7110,18 @@ async function applyCodexAccountSwitch(token, hand = handNow()) {
  * two browser logins racing for one credential file is the mistake the guard
  * exists to prevent, whichever home they aim at. */
 async function reloginCodexLogin(button) {
-  if (addingCodexAccount) return;
-  addingCodexAccount = true;
+  if (codexAccounts.adding) return;
+  codexAccounts.adding = true;
   button.disabled = true;
   paintCodexAccounts();
   try {
-    codexAccountReport = await invoke("relogin_codex_login", undefined, { hand: handNow() });
+    codexAccounts.report = await invoke("relogin_codex_login", undefined, { hand: handNow() });
   } catch (error) {
     showError(String(error));
     await refreshCodexAccounts();
     return;
   } finally {
-    addingCodexAccount = false;
+    codexAccounts.adding = false;
     button.disabled = false;
     paintCodexAccountAdd();
   }
@@ -7131,7 +7147,7 @@ async function logoutCodexLogin() {
   // The press's hand, joined by the answer's (shell-boot.js `flowHand`).
   const hand = flowHand(started);
   try {
-    codexAccountReport = await invoke("logout_codex_login", undefined, { hand });
+    codexAccounts.report = await invoke("logout_codex_login", undefined, { hand });
   } catch (error) {
     showError(String(error));
     await refreshCodexAccounts();
@@ -7146,21 +7162,21 @@ async function logoutCodexLogin() {
  * (`AccountsPane.tsx:1306`) 부제까지 파괴색으로 돌린다(`:1342`) — 관리 계정 행과
  * 같은 대우다. 조건을 두 곳에 쓰면 언젠가 한쪽만 고쳐진다. */
 function codexSystemSignedOut() {
-  return !codexAccountReport.system_label && codexAccountReport.system_kind !== "api-key";
+  return !codexAccounts.report.system_label && codexAccounts.report.system_kind !== "api-key";
 }
 
 function codexSystemUnder() {
   if (codexSystemSignedOut()) {
     return t("settings.codexAccounts.systemNone", "~/.codex에 로그인이 없습니다");
   }
-  if (codexAccountReport.system_label) return codexAccountReport.system_label;
+  if (codexAccounts.report.system_label) return codexAccounts.report.system_label;
   return t("settings.codexAccounts.systemKey", "API 키 로그인 — 이름이 없습니다");
 }
 
 function codexAccountRow(row) {
   const line = document.createElement("div");
   line.className = "agent-row account-row";
-  const chosen = row.id === codexAccountReport.active;
+  const chosen = row.id === codexAccounts.report.active;
   const pick = document.createElement("button");
   pick.className = "account-pick";
   pick.type = "button";
@@ -7217,18 +7233,18 @@ function codexAccountRow(row) {
  * because the Codex half does not keep one keyed by account — the bar's figure
  * is simply read again. */
 async function reloginCodexAccount(row, button) {
-  if (addingCodexAccount) return;
-  addingCodexAccount = true;
+  if (codexAccounts.adding) return;
+  codexAccounts.adding = true;
   button.disabled = true;
   paintCodexAccounts();
   try {
-    codexAccountReport = await invoke("relogin_codex_account", { id: row.id }, { hand: handNow() });
+    codexAccounts.report = await invoke("relogin_codex_account", { id: row.id }, { hand: handNow() });
   } catch (error) {
     showError(String(error));
     await refreshCodexAccounts();
     return;
   } finally {
-    addingCodexAccount = false;
+    codexAccounts.adding = false;
     button.disabled = false;
     paintCodexAccountAdd();
   }
@@ -7236,9 +7252,9 @@ async function reloginCodexAccount(row, button) {
 }
 
 async function pickCodexAccount(id) {
-  if ((id ?? null) === (codexAccountReport.active ?? null)) return;
+  if ((id ?? null) === (codexAccounts.report.active ?? null)) return;
   try {
-    codexAccountReport = await invoke("select_codex_account", { id }, { hand: handNow() });
+    codexAccounts.report = await invoke("select_codex_account", { id }, { hand: handNow() });
   } catch (error) {
     showError(String(error));
     await refreshCodexAccounts();
@@ -7262,7 +7278,7 @@ async function dropCodexAccount(row) {
   // The press's hand, joined by the answer's (shell-boot.js `flowHand`).
   const hand = flowHand(started);
   try {
-    codexAccountReport = await invoke("remove_codex_account", { id: row.id }, { hand });
+    codexAccounts.report = await invoke("remove_codex_account", { id: row.id }, { hand });
   } catch (error) {
     showError(String(error));
     await refreshCodexAccounts();
@@ -7273,25 +7289,25 @@ async function dropCodexAccount(row) {
 }
 
 el("codex-account-add").addEventListener("click", async () => {
-  if (addingCodexAccount) return;
-  addingCodexAccount = true;
+  if (codexAccounts.adding) return;
+  codexAccounts.adding = true;
   paintCodexAccountAdd();
   try {
-    codexAccountReport = await invoke("add_codex_account", undefined, { hand: handNow() });
+    codexAccounts.report = await invoke("add_codex_account", undefined, { hand: handNow() });
   } catch (error) {
     showError(String(error));
   } finally {
-    addingCodexAccount = false;
+    codexAccounts.adding = false;
   }
   codexLoginMoved();
 });
 
 el("codex-autoswitch").addEventListener("change", async (event) => {
-  codexAutoSwitchMode = event.target.value;
-  dismissedCodexSwitchToken = null;
+  codexAccounts.mode = event.target.value;
+  codexAccounts.dismissed = null;
   paintCodexSwitchNote();
   const snapshot = await commitSetting("codex_autoswitch_mode", "set_codex_autoswitch_mode", {
-    mode: codexAutoSwitchMode,
+    mode: codexAccounts.mode,
   }, { hand: handNow() });
   if (snapshot && !settingsView.hidden && settingsPane === "provider-accounts") {
     void refreshCodexSwitchPlan();
@@ -7299,11 +7315,11 @@ el("codex-autoswitch").addEventListener("change", async (event) => {
 });
 
 el("codex-switch-now").addEventListener("click", () =>
-  void applyCodexAccountSwitch(offeredCodexSwitchToken, handNow()));
+  void applyCodexAccountSwitch(codexAccounts.offered, handNow()));
 
 el("codex-switch-dismiss").addEventListener("click", () => {
-  if (!offeredCodexSwitchToken) return;
-  dismissedCodexSwitchToken = offeredCodexSwitchToken;
+  if (!codexAccounts.offered) return;
+  codexAccounts.dismissed = codexAccounts.offered;
   paintCodexSwitchNote();
 });
 
