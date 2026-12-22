@@ -155,15 +155,28 @@ public enum SnapshotRenderHeuristics {
         shouldSuppressChildren(SnapshotRenderNode(role: role, title: name))
     }
 
-    /// Whether what stands inside a link is only text its own words (`said`)
-    /// already say. `read` answers a node's role, its words and its children.
+    /// Whether what stands inside a link is only text its own words (`said`:
+    /// its title, description and value, which a press and a find by words
+    /// read) already say, so that its one line says the whole of it. `read`
+    /// answers a node's role, its words and its children.
     public static func saysNothingMore<Node>(
         _ inside: [Node],
         than said: [String],
         groupsDeep: Int = 4,
         read: (Node) -> (role: String, words: [String], children: [Node])
     ) -> Bool {
-        false
+        inside.allSatisfy { node in
+            let (role, words, children) = read(node)
+            switch role {
+            case "AXStaticText":
+                return words.allSatisfy { word in said.contains { $0.contains(word) } }
+            case "AXGroup", "AXUnknown":
+                return words.isEmpty && groupsDeep > 0
+                    && saysNothingMore(children, than: said, groupsDeep: groupsDeep - 1, read: read)
+            default:
+                return false
+            }
+        }
     }
 
     /// The rows of a list a look reads, by their places in it: its first

@@ -6326,6 +6326,9 @@ private final class TreeRenderer {
         if !readsItsMenu, SnapshotRenderHeuristics.shouldSuppressChildren(node) {
             return
         }
+        if role == "AXLink", SnapshotRenderHeuristics.saysNothingMore(children, than: [title, label, value].compactMap { $0 }, read: reader.reading) {
+            return
+        }
         if let cutDepth, depth >= cutDepth, !children.isEmpty {
             lines[lines.count - 1] += " [\(children.count) inside; --root \(index) reads them]"
             return
@@ -6565,6 +6568,17 @@ private final class AXSnapshotReader {
         let texts = descendantTextSnippets(element, limit: 6, maxDepth: 3)
         guard !texts.isEmpty else { return nil }
         return texts.joined(separator: " ")
+    }
+
+    /// An element's role, the words it says of itself, whole, and what it holds.
+    func reading(_ element: AXUIElement) -> (role: String, words: [String], children: [AXUIElement]) {
+        let role = stringAttribute(element, kAXRoleAttribute as String) ?? ""
+        let words = [
+            valueString(element, role: role),
+            stringAttribute(element, kAXTitleAttribute as String),
+            stringAttribute(element, kAXDescriptionAttribute as String),
+        ]
+        return (role, words.compactMap { $0 }, copyArray(element, kAXChildrenAttribute as String) ?? [])
     }
 
     func descendantTextSnippets(_ element: AXUIElement, limit: Int, maxDepth: Int) -> [String] {
