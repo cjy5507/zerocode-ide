@@ -4113,7 +4113,7 @@ JSON
             &cli,
             "#!/bin/sh\n\
              case \"$CLAUDE_SECURESTORAGE_CONFIG_DIR\" in\n\
-               */stores/a-1) printf '{\"loggedIn\":true}' ;;\n\
+               */a-1) printf '{\"loggedIn\":true}' ;;\n\
                *) printf '{\"loggedIn\":false}' ;;\n\
              esac\n",
         )
