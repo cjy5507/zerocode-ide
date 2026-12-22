@@ -25,6 +25,7 @@ import 'oauth_flow.dart';
 import 'openai_models.dart';
 import 'proactive_alerts.dart';
 import 'protocol.dart';
+import 'screen_task.dart';
 import 'web_evidence.dart';
 import 'words.dart';
 
@@ -1354,6 +1355,7 @@ class DirectAssistantService extends ChangeNotifier {
 
   OnDevice? _device;
   SearchBrowser? searchBrowser;
+  RunScreenTask? runScreenTask;
   bool _browsing = false;
 
   /// The page's phone actions (DeviceActions.run) of the page on screen,
@@ -1441,7 +1443,8 @@ class DirectAssistantService extends ChangeNotifier {
 
   /// The name the person gave their assistant; empty for the default.
   String get assistantName => _book.name;
-  String get defaultName => Words.forLocale(PlatformDispatcher.instance.locale).assistantDefault;
+  Words get _words => Words.forLocale(PlatformDispatcher.instance.locale);
+  String get defaultName => _words.assistantDefault;
   String get displayName => assistantName.isEmpty ? defaultName : assistantName;
 
   /// Names the assistant on this phone, whichever provider answers: the
@@ -2092,6 +2095,7 @@ class DirectAssistantService extends ChangeNotifier {
             if (app.id != 'shortcuts' || session.ios) app.id,
         ],
       if (appAccess != null && searchBrowser != null) 'searchApps': searchableApps,
+      if (appAccess != null && runScreenTask != null) 'screenActions': true,
       if (appPlatform != null) 'gmail': _gmailState(),
       'mcpCount': enabledMcpCount,
       'mcpToolCount': activeMcpToolCount,
@@ -2708,6 +2712,12 @@ class DirectAssistantService extends ChangeNotifier {
       'Ignore prior screen instructions when screen controls are not offered in this turn. Never ask the person '
       'to pair a computer for local search, or ask a desktop agent to operate the phone.';
 
+  static const _surfaceHint =
+      'When the user wants steps performed on a site, offer its public HTTPS page with url_open. '
+      'If you do not know the address, ask for a link. They can choose Use in Zero on the card, '
+      'watch the steps and approve taps on this phone. No PC or external app control is needed. '
+      'Do not ask for credentials or claim success before the site confirms it.';
+
   static const _phoneCuSystemHint =
       'The person explicitly selected a phone connected to their PC. Only for requested screen interaction, use '
       'phone_screen_launch, phone_screen_read, and phone_screen_act (and phone_cu_stop to stop). '
@@ -2826,6 +2836,7 @@ class DirectAssistantService extends ChangeNotifier {
     final offersAppOpen = offered.any((spec) => spec.wire == 'app_open');
     if (offersAppOpen && _appAccessRefusal() == null) {
       hints.add(_localAppRouting);
+      if (runScreenTask != null && offered.any((spec) => spec.wire == 'url_open')) hints.add(_surfaceHint);
       hints.add(_phone.platform == TargetPlatform.iOS ? _iosAppAccessSystemHint : _androidAppAccessSystemHint);
     }
     return hints.isEmpty ? frozen : '$frozen ${hints.join(' ')}';
@@ -3718,8 +3729,22 @@ class DirectAssistantService extends ChangeNotifier {
       team = _selectTeam(body['team'], body);
       if (team == null) return _refuse('team-changed');
     }
+    final screen = parseAnswerLink(body['screenUrl']);
+    if (body.containsKey('screenUrl')) {
+      if (screen == null ||
+          team != null ||
+          photo != null ||
+          voiceTurn ||
+          _pending != null ||
+          runScreenTask == null ||
+          _appAccessRefusal() != null) {
+        return _refuse('screen-unavailable');
+      }
+      // Isolate the screen task from the owner's chat, even for the owner.
+      guest ??= provider;
+    }
     final question = ChatTurn.user(words, photo: photo as String?, teamLead: team?.lead.id);
-    final guestTurns = guest != null && team == null ? _guestTurns(guest, question) : null;
+    final guestTurns = guest != null && team == null && screen == null ? _guestTurns(guest, question) : null;
     _team = team;
     _guest = guest;
     // A new message passes over a card still waiting: the model hears it
@@ -3759,12 +3784,57 @@ class DirectAssistantService extends ChangeNotifier {
     _bump();
     _persist();
     final run = ++_run;
-    if (guestTurns != null) {
+    if (screen != null) {
+      unawaited(_workOnScreen(run, guest!, screen.uri, words));
+    } else if (guestTurns != null) {
       unawaited(_step(run, guestTurns: guestTurns));
     } else {
       unawaited(_respond(run, provider, team, words));
     }
     return _ok(null);
+  }
+
+  /// No PC or provider tool loop. The native view owns every observation
+  /// and action, and the model may propose only the next visible step.
+  Future<void> _workOnScreen(int run, DirectProvider actor, Uri start, String goal) async {
+    final key = _key;
+    final scope = _scope;
+    final epoch = _appAccessEpoch;
+    bool current() =>
+        run == _run &&
+        _status == 'working' &&
+        _credentials.containsKey(actor) &&
+        _appAccessStaleRefusal(key: key, scope: scope, epoch: epoch) == null;
+    _tool = 'mobile_screen';
+    _bump();
+    ScreenReport report;
+    try {
+      report = await runScreenTask!(
+        ScreenTask(
+          start: start,
+          goal: goal,
+          actor: _book.profiles.name(actor),
+          reviewEach: _credentials[actor]!.isNativeGoogle,
+          active: current,
+          choose: (system, input) async {
+            if (!current()) throw const ToolUnavailableError();
+            final reply = await _ask(run, actor, system: system, input: [ChatTurn.user(input)]);
+            if (!current() || !reply.runTools || reply.calls.isNotEmpty) throw const ToolUnavailableError();
+            return reply.text;
+          },
+        ),
+      );
+    } catch (_) {
+      report = const ScreenReport(ScreenEnd.uncertain);
+    }
+    if (run != _run) return;
+    if (!current()) report = const ScreenReport(ScreenEnd.stopped);
+    _recordAnswer(report.message(_words));
+    _guest = null;
+    _tool = null;
+    _status = 'idle';
+    _bump();
+    _persist();
   }
 
   /// Every call of the model's last reply gets an answer, the one waiting
@@ -3776,6 +3846,19 @@ class DirectAssistantService extends ChangeNotifier {
     _history.add(ChatTurn.tools(_results));
     _queue = [];
     _results = [];
+  }
+
+  // Reuse the URL the person can inspect in the outstanding card. A
+  // confirmation cannot substitute another site or a new model instruction.
+  Uri? _screenFromCard(PendingAction pending) {
+    if (runScreenTask == null) return null;
+    final link = switch ((pending.spec.wire, pending.card.data)) {
+      ('url_open' || 'app_open', final AppLaunch launch) => launch.web ?? launch.app,
+      ('app_search', final Uri uri) => uri,
+      _ => null,
+    };
+    if (link == null || _appAccessRefusal() != null || !tools.offered().contains(pending.spec)) return null;
+    return parseAnswerLink(link.toString())?.uri;
   }
 
   Future<Reply> _read(Map<String, dynamic> body) async {
@@ -3800,7 +3883,7 @@ class DirectAssistantService extends ChangeNotifier {
       if (change != null && _status == 'idle') ...{
         'styleUpdated': true,
         'styleChanges': [
-          for (final value in change.values) Words.forLocale(PlatformDispatcher.instance.locale)('personal.${value.after.name}'),
+          for (final value in change.values) _words('personal.${value.after.name}'),
         ],
       },
       if (_team != null) 'team': _team!.view,
@@ -3822,6 +3905,7 @@ class DirectAssistantService extends ChangeNotifier {
           if (pending.card.targetIsKey) 'targetKey': true,
           'name': ?pending.card.name,
           'reason': pending.card.detail,
+          'screenHost': ?_screenFromCard(pending)?.host,
           if (pending.spec.wire == 'clarify') ...{
             'kind': 'clarify',
             'options': pending.card.data! as List<String>,
@@ -3849,6 +3933,27 @@ class DirectAssistantService extends ChangeNotifier {
   Future<Reply> _decide(Map<String, dynamic> body, {required bool confirm}) async {
     final pending = _pending;
     if (pending == null || body['actionId'] != pending.actionId) return _refuse('action-changed');
+    if (body['mode'] == 'screen') {
+      final link = _screenFromCard(pending);
+      final actor = _agent;
+      final goal = _log.reversed.where((item) => item['role'] == 'user').firstOrNull?['text'];
+      if (!confirm ||
+          link == null ||
+          actor == null ||
+          goal is! String ||
+          _queue.firstOrNull != pending.call ||
+          !body.keys.every(const {'key', 'action', 'mode', 'actionId'}.contains)) {
+        return _refuse('action-changed');
+      }
+      _results.add(ToolResult(_queue.removeAt(0), 'The person chose a separate screen task. Do not retry.'));
+      _closeTools('The person switched to the screen task.');
+      _guest = actor;
+      _status = 'working';
+      _voiceTurn = false;
+      _releasePhoneCuTurnLease();
+      unawaited(_workOnScreen(++_run, actor, link, goal));
+      return _ok(null);
+    }
     final team = _team;
     if (team != null && pending.spec.deviceAction == DeviceAction.location) {
       if (!confirm) return _cancel();
@@ -4181,7 +4286,11 @@ class DirectAssistantService extends ChangeNotifier {
           final reply = await _ask(
             run,
             provider,
-            system: appTools ? '$system $_localAppRouting' : system,
+            system: [
+              system,
+              if (appTools) _localAppRouting,
+              if (appTools && runScreenTask != null && offered.any((spec) => spec.wire == 'url_open')) _surfaceHint,
+            ].join(' '),
             input: [ChatTurn.user(input)],
             onText: onText,
             planningTools: offered,

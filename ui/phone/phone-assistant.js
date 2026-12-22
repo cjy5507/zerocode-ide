@@ -1239,7 +1239,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   function applyAutomationState(value, on) {
     binding.automation = on;
     binding.tools = value.tools;
-    for (const name of ["appIds", "searchApps", "screenTargets", "screenTarget"]) {
+    for (const name of ["appIds", "searchApps", "screenActions", "screenTargets", "screenTarget"]) {
       if (name in value) binding[name] = value[name];
       else delete binding[name];
     }
@@ -1521,6 +1521,48 @@ self.phoneAssistant = function phoneAssistant(context) {
     });
   }
 
+  // Keep the site separate from the goal sent to the selected phone AI.
+  function startScreenTask() {
+    if (!device || !binding?.direct || !binding.screenActions || !ready() || pending || waiting || asking || photo) return;
+    const stamp = teamStamp();
+    const address = entry(t("screen.site"), () => goal.focus());
+    address.type = "url";
+    address.autocapitalize = "none";
+    address.spellcheck = false;
+    const goal = entry(t("screen.goal"), () => goal.blur(), 2);
+    const url = text.match(/https:\/\/[^\s<>"`]+/iu)?.[0]?.replace(/[.,!?)]+$/, "");
+    address.value = url || "";
+    goal.value = (url ? text.replace(url, "") : text).trim();
+    const notice = node("p", "work-sub");
+    notice.setAttribute("role", "status");
+    const valid = () => {
+      const plan = addressDraft(goal.value);
+      const actor = plan?.targets[0] || chosen();
+      const problem = plan?.incomplete || plan?.targets.length > 1 ? t("screen.one") :
+        address.value && !context.publicAddress(address.value.trim()) ? t("link.unsupported") :
+        draftIssue(goal.value.trim());
+      notice.textContent = problem || t("screen.explain", { name: actor && teamName(actor) });
+      run.disabled = !goal.value.trim() || !address.value.trim() || !!problem;
+      return !run.disabled;
+    };
+    const run = button("work-primary", t("screen.open"), event => {
+      if (!event.isTrusted || !valid()) return;
+      if (stamp !== teamStamp() || pending || waiting || asking || photo || !binding?.screenActions) {
+        notice.textContent = t("assistant.changed");
+        return;
+      }
+      if (liveVoice || listening) stopAudio();
+      dismiss();
+      text = editor.value = goal.value;
+      void post(text, { screenUrl: address.value.trim() });
+    }, "next");
+    address.addEventListener("input", valid);
+    goal.addEventListener("input", valid);
+    valid();
+    sheet(t("screen.task"), address, goal, notice, run);
+    (address.value ? goal : address).focus();
+  }
+
   function deviceMenu() {
     const items = device
       ? [...numbers(), ...Object.keys(attachments).map(choice), chartChoice(), ...(appPlatform() ? [appConnectChoice()] : [])]
@@ -1576,6 +1618,12 @@ self.phoneAssistant = function phoneAssistant(context) {
       invite.disabled = pending || asking || waiting;
       invite.dataset.mentionOpen = "true";
       items.unshift(invite);
+    }
+    if (device && binding?.direct && binding.screenActions) {
+      const screen = button("work-choice", t("screen.task"), startScreenTask, "assistant");
+      screen.dataset.screenTask = "true";
+      screen.disabled = pending || waiting || asking || !!photo;
+      items.unshift(screen);
     }
     sheet(t("assistant.actions"), ...items);
   }
@@ -5484,10 +5532,10 @@ self.phoneAssistant = function phoneAssistant(context) {
     }
     if (address?.incomplete || (photo && address?.targets.length > 1)) return;
     words = (address?.words ?? words.trim()) || (photo && binding.direct ? t("assistant.describePhoto") : "");
-    if (options.voiceTurn !== true) words = withChoice(words);
+    if (!options.voiceTurn && !options.screenUrl) words = withChoice(words);
     if (pending || waiting || asking || !ready() || !words || draftIssue(words)) return;
     // Attachments stay with the selected lead. Keep the user's team preset.
-    const choice = photo || address ? null : activeTeam();
+    const choice = photo || address || options.screenUrl ? null : activeTeam();
     const start = generation;
     pending = true;
     clearTimeout(timer);
@@ -5502,6 +5550,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       ...(photo ? { photo: photo.data } : {}),
       ...(options.voiceTurn === true && binding?.direct ? { voiceTurn: true } : {}),
       ...(address?.natural ? { byName: true } : {}),
+      ...(options.screenUrl ? { screenUrl: options.screenUrl } : {}),
       ...(address ? { mentions: address.targets.map(p => p.id) } : choice ? teamPayload(choice) : {}),
     });
     if (start !== generation) return;
@@ -5527,7 +5576,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       draw();
       void read();
     } else {
-      failure = address ? "mention.changed" : choice ? "team.failed" : value?.error === "photo-unsupported" ? "assistant.photoUnsupported"
+      failure = options.screenUrl ? "screen.failed" : address ? "mention.changed" : choice ? "team.failed" : value?.error === "photo-unsupported" ? "assistant.photoUnsupported"
         : value?.error === "photo-invalid" ? "assistant.noPhoto"
         : value?.error === "assistant-unavailable" ? (binding?.direct ? "assistant.phoneUnavailable" : "assistant.unavailable")
         : value?.error === "assistant-busy" ? "assistant.busy"
@@ -5699,14 +5748,24 @@ self.phoneAssistant = function phoneAssistant(context) {
     box.dataset.role = "ask";
     box.dataset.tool = action.tool;
     if (action.reason) box.append(node("p", "work-sub", action.reason));
+    const actions = node("div", "work-line work-ask-actions");
+    const screenHost = binding.direct && action.screenHost;
+    if (screenHost) {
+      const operate = button("work-primary", t("screen.runHere", { host: screenHost }),
+        once(() => decide(action, true, "screen")), "assistant");
+      operate.dataset.operateHere = "true";
+      actions.append(operate);
+    }
     const allowAlwaysBtn = action.allowAlways === true
       ? button("work-choice", t("tool.allowAlways"), once(() => decide(action, true, "always")), action.icon || "ok")
       : null;
     if (allowAlwaysBtn) allowAlwaysBtn.dataset.allowAlways = "true";
-    box.append(node("div", "work-line work-ask-actions",
-      button("work-primary", t(action.runLabel || (binding.direct ? "tool.run" : "answer.once")), once(() => decide(action, true)), action.icon || "ok"),
+    const run = screenHost ? button("work-choice", t("screen.openOnly"), once(() => decide(action, true)), "next")
+      : button("work-primary", t(action.runLabel || (binding.direct ? "tool.run" : "answer.once")), once(() => decide(action, true)), action.icon || "ok");
+    actions.append(run,
       ...(allowAlwaysBtn ? [allowAlwaysBtn] : []),
-      button("work-choice", t(binding.direct ? "tool.cancel" : "answer.deny"), () => decide(action, false), "close")));
+      button("work-choice", t(binding.direct ? "tool.cancel" : "answer.deny"), () => decide(action, false), "close"));
+    box.append(actions);
     return box;
   }
 

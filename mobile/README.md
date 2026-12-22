@@ -319,8 +319,25 @@ Closing the search discards the preview.
 When the assistant asks to search, check the site and query on its card.
 Only **Send to assistant** shares the reviewed excerpt with the active AI.
 In a team, the lead handles this action. With native Google sign-in, use
-the manual draft flow to share an excerpt. Complete bookings and payments
-yourself in the destination app or website.
+the manual draft flow to share an excerpt.
+
+### Use a web page with one AI
+
+On iPhone or Android, enable **Phone access** and choose **+ → Use a screen**.
+Enter a public HTTPS address and describe the task. You can name the AI
+in your request. Choose **Open in Zero** or use **Use in Zero** on a
+supported link or search card. Check the site and the selected AI first.
+
+**Start** shares your request, visible page text and control labels with
+that AI. With Google sign-in, tap **Continue** to share each new screen.
+The AI can scroll, expand sections and fill an empty search box. Review
+the highlighted control before approving a button press, selection or
+other input. Touch the page to take over. Keep sign-in, private forms
+and payments under your own control.
+
+This works inside the selected site without a PC. A result in chat quotes
+new text seen on the page after a tap. If the outcome is unclear, check
+the site before trying again to avoid submitting a request twice.
 
 ### Optional screen control through a PC
 

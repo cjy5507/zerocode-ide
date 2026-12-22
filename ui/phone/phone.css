@@ -1763,6 +1763,8 @@ body.work-mode:is([data-view="assistant"], [data-view="settings"]) #phone-list-e
 }
 .work-ask p { margin-top: var(--space-1); overflow-wrap: anywhere; }
 .work-ask-actions { margin-top: var(--space-3); gap: var(--space-2); flex-wrap: wrap; }
+.work-ask-actions > [data-operate-here] { overflow-wrap: anywhere; }
+.work-ask-actions > [data-operate-here] ~ .work-choice { width: auto; }
 .work-ask-actions > button {
   flex: 1 1 auto;
   min-width: var(--work-hit);
