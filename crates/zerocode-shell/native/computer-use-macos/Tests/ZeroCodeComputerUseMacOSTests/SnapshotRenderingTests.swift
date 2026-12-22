@@ -256,6 +256,12 @@ final class SnapshotRenderingTests: XCTestCase {
         XCTAssertNil(SnapshotRenderHeuristics.tabStripCompaction(parent: parent, children: children))
     }
 
+    func testReadsNothingInABoxThatIsNoTabStrip() {
+        var read = false
+        XCTAssertNil(SnapshotRenderHeuristics.tabStripCompaction(parent: SnapshotRenderNode(role: "AXGroup"), children: { read = true; return [] }()))
+        XCTAssertFalse(read)
+    }
+
     func testKeepsSmallTabGroupsExpanded() {
         let parent = SnapshotRenderNode(role: "AXTabGroup", roleDescription: "tab group")
         let children = (0..<3).map { index in

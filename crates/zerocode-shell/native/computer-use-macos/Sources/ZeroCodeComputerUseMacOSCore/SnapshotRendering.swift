@@ -194,11 +194,14 @@ public enum SnapshotRenderHeuristics {
         }
     }
 
+    /// `children` are read only under a box that may be a tab strip: a page's
+    /// boxes hold thousands, and reading them took a third of a long look.
     public static func tabStripCompaction(
         parent: SnapshotRenderNode,
-        children: [SnapshotRenderNode]
+        children: @autoclosure () -> [SnapshotRenderNode]
     ) -> SnapshotTabStripCompaction? {
         guard isBrowserTabStripContainer(parent) else { return nil }
+        let children = children()
         let tabIndexes = Set(children.indices.filter { isBrowserTabLike(children[$0]) })
         guard tabIndexes.count >= 10 else { return nil }
 

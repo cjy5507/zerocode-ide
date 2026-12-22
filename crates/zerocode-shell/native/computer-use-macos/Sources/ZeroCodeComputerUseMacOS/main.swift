@@ -6175,6 +6175,10 @@ private final class TreeRenderer {
     private var metWebArea = false
     private let reader = AXSnapshotReader()
     private var rendered = 0
+    private var room = LookRoom<AXUIElement>(most: TreeRenderer.maxNodes)
+    private var askedThePage = false
+    /// Every element the walk has come to.
+    private var met: Set<AXUIElement> = []
     private let book: ElementIdentityBook<AXUIElement>
     private let rootKey: String
     private let onSurface: Bool
@@ -6186,6 +6190,9 @@ private final class TreeRenderer {
     /// Why the walk stopped early, when it was not the node limit.
     private(set) var cutShort: String?
     static let maxNodes = 1200
+    /// A window this long may not be read whole: its page is asked what it
+    /// shows now, and that is read wherever it stands.
+    static let longWindow = 600
     static let maxDepth = 64
 
     init(
@@ -6218,7 +6225,7 @@ private final class TreeRenderer {
         context: String? = nil,
         contextOwner: AXUIElement? = nil
     ) {
-        guard rendered < Self.maxNodes else {
+        guard room.takes(element, after: rendered) else {
             truncated = true
             return
         }
@@ -6238,6 +6245,7 @@ private final class TreeRenderer {
             return
         }
         guard !ancestors.contains(where: { CFEqual($0, element) }) else { return }
+        met.insert(element)
 
         let role = reader.stringAttribute(element, kAXRoleAttribute as String) ?? "AXUnknown"
         let (children, rowsLeftOut) = reader.primaryChildren(element, role: role, windowBounds: windowBounds, clip: clip)
@@ -6306,6 +6314,11 @@ private final class TreeRenderer {
 
         let index = book.number(for: element, root: rootKey, surfaceWindow: onSurface ? observedWindow : nil)
         rendered += 1
+        if rendered >= Self.longWindow, !askedThePage, let webAreaDepth, webAreaDepth > 0 {
+            askedThePage = true
+            // The outermost page, not one that stands in it.
+            room.keep(ahead(on: ancestors[ancestors.count - webAreaDepth]))
+        }
         order.append(index)
         let line = SnapshotRenderHeuristics.line(index: index, node: node)
         lines.append(String(repeating: "\t", count: depth) + line)
@@ -6370,8 +6383,28 @@ private final class TreeRenderer {
         }
     }
 
+    /// What the page shows now and the walk has not come to, with what holds
+    /// each, so that the walk finds its way down to it.
+    private func ahead(on page: AXUIElement) -> Set<AXUIElement> {
+        let screen = CGRect(origin: .zero, size: windowBounds.size)
+        var ahead: Set<AXUIElement> = []
+        for shown in reader.shown(on: page) {
+            guard !reader.unanswered, Date() < deadline else { break }
+            // A page answers what has no size as shown too: a third of one
+            // page's answer was the empty insides of closed boxes.
+            guard let frame = reader.frame(shown, windowBounds: windowBounds), !frame.intersection(screen).isEmpty else { continue }
+            var next: AXUIElement? = shown
+            while let element = next, !met.contains(element), ahead.insert(element).inserted {
+                next = copyElement(element, kAXParentAttribute as String)
+            }
+        }
+        return ahead
+    }
+
     private func tabStripCompaction(parent: SnapshotRenderNode, children: [AXUIElement]) -> SnapshotTabStripCompaction? {
-        let childNodes = children.map { child in
+        // Why: browsers expose every open tab through AX; retaining only the active
+        // tab keeps snapshots focused on the current page instead of stale tab titles.
+        SnapshotRenderHeuristics.tabStripCompaction(parent: parent, children: children.map { child in
             let role = reader.stringAttribute(child, kAXRoleAttribute as String) ?? "AXUnknown"
             return SnapshotRenderNode(
                 role: role,
@@ -6381,10 +6414,7 @@ private final class TreeRenderer {
                 value: reader.valueString(child, role: role),
                 traits: reader.traitsFor(child, role: role)
             )
-        }
-        // Why: browsers expose every open tab through AX; retaining only the active
-        // tab keeps snapshots focused on the current page instead of stale tab titles.
-        return SnapshotRenderHeuristics.tabStripCompaction(parent: parent, children: childNodes)
+        })
     }
 
     private func compactRenderedBrowserTabs(parent: SnapshotRenderNode, startLine: Int, depth: Int) {
@@ -6531,6 +6561,23 @@ private final class AXSnapshotReader {
             return (read.map { rows[$0] }, rows.count - read.count)
         }
         return (copyArray(element, kAXChildrenAttribute as String) ?? [], 0)
+    }
+
+    /// The controls, words and pictures of a page on the screen now, asked of
+    /// it in one go, as a screen reader asks: Chromium and WebKit answer, and
+    /// a page that does not shows nothing here.
+    func shown(on page: AXUIElement) -> [AXUIElement] {
+        let question: [String: Any] = [
+            "AXSearchKey": ["AXControlSearchKey", "AXLinkSearchKey", "AXHeadingSearchKey", "AXStaticTextSearchKey", "AXGraphicSearchKey"],
+            "AXVisibleOnly": true, "AXDirection": "AXDirectionNext", "AXImmediateDescendantsOnly": false,
+            "AXResultsLimit": TreeRenderer.maxNodes,
+        ]
+        var answer: CFTypeRef?
+        let status = AXUIElementCopyParameterizedAttributeValue(
+            page, "AXUIElementsForSearchPredicate" as CFString, question as CFDictionary, &answer
+        )
+        if status == .cannotComplete { unanswered = true }
+        return status == .success ? answer as? [AXUIElement] ?? [] : []
     }
 
     func valueString(_ element: AXUIElement, role: String) -> String? {
