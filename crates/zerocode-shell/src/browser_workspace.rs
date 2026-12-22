@@ -459,9 +459,9 @@ fn look_unanswered(label: &str, loading: bool) -> String {
 /// The tab's button that hands it back to its agent, as an agent hears of it
 /// (t-200592): by what it does first, then its label in the window's source
 /// language. The window speaks five languages, so the other four are the
-/// computer-use guide's table; a source contract holds every name quoted here
+/// zerocode-computer guide's table; a source contract holds every name quoted here
 /// and there to the ones the window defines.
-const HAND_BACK_BUTTON: &str = "탭을 에이전트에게 돌려주는 단추(한국어 화면은 「다시 맡기기」, 다른 화면 언어의 이름은 computer-use 스킬의 표)";
+const HAND_BACK_BUTTON: &str = "탭을 에이전트에게 돌려주는 단추(한국어 화면은 「다시 맡기기」, 다른 화면 언어의 이름은 zerocode-computer 스킬의 표)";
 
 /// A tab the person holds by hand, or is taking into it (t-67064): its
 /// agent neither looks at it nor changes any page nor opens a tab until the

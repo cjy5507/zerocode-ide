@@ -22,7 +22,7 @@
 //! from a repository not every person can reach, and it needs Node on PATH.
 //! The person asked for the install to happen inside the app ("우리 자체에
 //! 설치 될 수 있게", 2026-09-02). The npx road stays as the typed fallback.
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -434,20 +434,23 @@ fn install_bundled_into(
 /// `seeded` holds every `SKILL.md` place a seed has looked at before, kept
 /// by the caller between runs. An empty place in it is not written here
 /// again, so a skill the person took out stays out, and every place this
-/// seed looks at goes into it. A copy somebody changed is left for the
-/// person, and a text that is not ours is never written over. Until
-/// 2026-12-08 an earlier release's copy waited for the person's press of
-/// 「고쳐 쓰기」 too (t-55424); that day the coordinator chose that the seed
-/// writes it (t-164361). Writes follow [`install_bundled_skill`]'s roads,
-/// the store's links included.
+/// seed looks at goes into it — except one whose first write failed, which
+/// the next seed tries again. The store's place goes in once the skill
+/// stands there, whether or not an agent that reads the store by itself is
+/// installed. A copy somebody changed is left for the person, and a text
+/// that is not ours is never written over. Until 2026-12-08 an earlier
+/// release's copy waited for the person's press of 「고쳐 쓰기」 too
+/// (t-55424); that day the coordinator chose that the seed writes it
+/// (t-164361). Writes follow [`install_bundled_skill`]'s roads, the store's
+/// links included.
 ///
 /// A place is judged by the folder it is (t-164704, the review of
 /// t-164361). The common store's copy, which every link of ours shows, is
 /// judged as a place of its own, and a link's road writes it only when it
 /// is due; a place that reaches the store's folder — a link of ours, the
-/// window's Claude home — is due only when the store's copy is due too. A
-/// skill folder that is a link to anywhere else is somebody's, and the seed
-/// never writes through it.
+/// window's Claude home, though nothing stands there — is due only when the
+/// store's copy is due too. A skill folder that is a link to anywhere else
+/// is somebody's, and the seed never writes through it.
 ///
 /// A renamed skill (`RETIRED_SKILLS`) stays out where the person took it out
 /// under its old name. So a seed goes before [`retire_bundled_skills`], which
@@ -488,7 +491,7 @@ pub fn seed_bundled_skills(
             .iter()
             .filter(|copy| {
                 copy.path.parent().is_some_and(|dir| match &store {
-                    Some((in_store, _, store_due)) if same_folder(dir, in_store) => {
+                    Some((in_store, _, store_due)) if is_the_stores(dir, in_store) => {
                         *store_due && due_at(dir, copy.state, &copy.path)
                     }
                     _ => !live_link(dir) && due_at(dir, copy.state, &copy.path),
@@ -496,17 +499,35 @@ pub fn seed_bundled_skills(
             })
             .map(|copy| copy.path.clone())
             .collect();
-        if let Some((_, place, true)) = store {
-            due.insert(place);
+        if let Some((_, place, true)) = &store {
+            due.insert(place.clone());
         }
-        seeded.extend(copies.into_iter().map(|copy| copy.path));
-        if due.is_empty() {
-            continue;
+        let mut failed = BTreeSet::new();
+        if !due.is_empty() {
+            match install_bundled_into(skill.name, home, launched, detected, Some(&due)) {
+                Ok(written) => {
+                    failed.extend(
+                        written
+                            .iter()
+                            .filter(|outcome| outcome.state == InstallState::Failed)
+                            .map(|outcome| outcome.path.clone()),
+                    );
+                    outcomes.extend(written);
+                }
+                Err(_) => failed.clone_from(&due),
+            }
         }
-        if let Ok(written) = install_bundled_into(skill.name, home, launched, detected, Some(&due))
-        {
-            outcomes.extend(written);
-        }
+        seeded.extend(
+            copies
+                .into_iter()
+                .map(|copy| copy.path)
+                .filter(|place| !failed.contains(place)),
+        );
+        seeded.extend(
+            store
+                .map(|(_, place, _)| place)
+                .filter(|place| place.is_file()),
+        );
     }
     outcomes
 }
@@ -518,6 +539,16 @@ pub fn seed_bundled_skills(
 /// it. A copy a person changed, a skill of theirs under the same name, and a
 /// link to anywhere but the common store stay — and so does every link to a
 /// store's copy that stays.
+///
+/// A renamed skill's old copy goes only where the new name is read: a copy
+/// stands under it in that skills folder (`stands_in`), or the folder's
+/// agents all read the store by themselves and the new copy stands there.
+/// The store's old copy and its links go together, once the store and the
+/// folder of every such link hold the new name, and no other road to the
+/// store's folder takes it out. So one place that cannot be written keeps
+/// the store's old copy until the new name stands there. All of it is read
+/// from what stands, not from what a seed reported: the window may stop
+/// between the two.
 ///
 /// Every home [`agent_homes`] names is looked at, the store standing or not:
 /// an agent that reads the common store may still hold a copy from before the
@@ -532,13 +563,16 @@ pub fn retire_bundled_skills(
         .iter()
         .find(|source| source.id == "home-agents")
         .map(|source| source.path.clone());
-    let roots: BTreeSet<PathBuf> = detected
-        .iter()
-        .flat_map(|(agent, _)| agent_homes(agent, &sources, launched))
-        .map(|home| home.join("skills"))
-        .collect();
+    // Each skills folder, and whether every agent that reads it reads the
+    // common store by itself too.
+    let mut roots: BTreeMap<PathBuf, bool> = BTreeMap::new();
+    for (agent, _) in detected {
+        for home in agent_homes(agent, &sources, launched) {
+            *roots.entry(home.join("skills")).or_insert(true) &= reads_the_store(agent);
+        }
+    }
     let mut gone = Vec::new();
-    for &(name, _) in RETIRED_SKILLS {
+    for &(name, new) in RETIRED_SKILLS {
         // Nothing is carried for the name, so only a text the release book
         // holds reads as ours.
         let retired = BundledSkill {
@@ -546,6 +580,9 @@ pub fn retire_bundled_skills(
             content: "",
             files: &[],
         };
+        let new = new.and_then(bundled_skill);
+        let reads_new = |skills: &Path| new.is_none_or(|new| stands_in(new, skills));
+        let store_reads_new = store.as_deref().is_some_and(reads_new);
         let mut take_out = |dir: &Path| {
             if !live_link(dir)
                 && untouched_earlier_release(&retired, dir)
@@ -554,30 +591,52 @@ pub fn retire_bundled_skills(
                 gone.push(dir.to_path_buf());
             }
         };
-        if let Some(in_store) = store.as_ref().map(|store| store.join(name)) {
+        let in_store = store.as_ref().map(|store| store.join(name));
+        if let Some(in_store) = &in_store {
             // The store's copy before the links that show it: a run stopped
             // between the two leaves dead links, which the next one knows by
             // where they point.
-            let links: Vec<PathBuf> = roots
-                .iter()
-                .map(|root| root.join(name))
-                .filter(|dir| {
+            let links: Vec<(&PathBuf, PathBuf)> = roots
+                .keys()
+                .map(|root| (root, root.join(name)))
+                .filter(|(_, dir)| {
                     std::fs::read_link(dir)
-                        .is_ok_and(|target| target == in_store || same_folder(dir, &in_store))
+                        .is_ok_and(|target| target == *in_store || same_folder(dir, in_store))
                 })
                 .collect();
-            take_out(&in_store);
-            if std::fs::symlink_metadata(&in_store).is_err() {
-                for link in links {
+            if store_reads_new && links.iter().all(|(root, _)| reads_new(root)) {
+                take_out(in_store);
+            }
+            if std::fs::symlink_metadata(in_store).is_err() {
+                for (_, link) in links {
                     let _ = std::fs::remove_file(link);
                 }
             }
         }
-        for root in &roots {
-            take_out(&root.join(name));
+        for (root, &reads_store) in &roots {
+            let dir = root.join(name);
+            // A renamed skill's copy in the store was judged above, with its
+            // links.
+            if new.is_some()
+                && in_store
+                    .as_ref()
+                    .is_some_and(|in_store| same_folder(&dir, in_store))
+            {
+                continue;
+            }
+            if reads_new(root) || (reads_store && store_reads_new) {
+                take_out(&dir);
+            }
         }
     }
     gone
+}
+
+/// Whether the skills folder `skills` holds `skill` under its name: a folder
+/// there, reached through a link or not, with a copy of any text in it.
+fn stands_in(skill: &BundledSkill, skills: &Path) -> bool {
+    let dir = skills.join(skill.name);
+    dir.is_dir() && copy_in(skill, &dir) != CopyState::Missing
 }
 
 /// Whether the copy in `dir` is one an earlier release wrote and nobody
@@ -853,6 +912,17 @@ fn same_folder(a: &Path, b: &Path) -> bool {
         (Ok(a), Ok(b)) => a == b,
         _ => false,
     }
+}
+
+/// Whether a skill's folder `dir` is the store's folder `in_store`: the same
+/// folder, or its name in a skills folder that is the store (the window's
+/// Claude home), where nothing may stand yet.
+fn is_the_stores(dir: &Path, in_store: &Path) -> bool {
+    same_folder(dir, in_store)
+        || dir
+            .parent()
+            .zip(in_store.parent())
+            .is_some_and(|(skills, store)| same_folder(skills, store))
 }
 
 /// Whether `dir` is itself a link that reaches something. On Windows a
