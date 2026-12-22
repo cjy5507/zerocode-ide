@@ -866,10 +866,11 @@
     ].filter(([list]) => list?.count > 0).map(([list, words]) => ({ words: words(list.count), list }));
   }
 
-  /* One line that opens: `said` stands, and under it the calls by kind and whatever else `rest` holds. */
+  /* One line that opens: `said`, then the calls counted by kind; under it each call, and whatever else `rest` holds. */
   function workDetails(said, did, rest = "") {
     const details = document.createElement("details");
-    details.appendChild(document.createElement("summary")).appendChild(said);
+    const counted = did.map((one) => one.words).join(" · ");
+    details.appendChild(document.createElement("summary")).append(said, said && counted ? ` · ${counted}` : counted);
     if (did.length) {
       const record = details.appendChild(document.createElement("dl"));
       record.className = "bots-msg-did";
@@ -1160,7 +1161,7 @@
       if (did.length) {
         const meta = pill.appendChild(document.createElement("div"));
         meta.className = "bots-msg-meta";
-        meta.appendChild(workDetails(document.createTextNode(did.map((one) => one.words).join(" · ")), did));
+        meta.appendChild(workDetails("", did));
       }
       if (msg.kind === "turn_failed") {
         const retrySeq = msg.trigger_seq ?? msg.reply_to_seq ?? null;
@@ -1433,8 +1434,6 @@
           parts.push(`${(tenths / 10).toFixed(1)}s`);
         }
         if (msg.metrics.model) parts.push(msg.metrics.model);
-        const did = workLists(msg.metrics.work);
-        parts.push(...did.map((one) => one.words));
         metrics.textContent = parts.join(" · ");
         const diagnostics = [];
         if (msg.metrics.warm === true) diagnostics.push(t("bots.metricsWarm", "빠른 연결"));
@@ -1446,6 +1445,7 @@
             ? t("bots.metricsTokensCachedTooltip", "입력 {{input}} · 출력 {{output}} · 캐시 {{cached}} 토큰", { input, output, cached: cached.toLocaleString() })
             : t("bots.metricsTokensTooltip", "입력 {{input}} · 출력 {{output}} 토큰", { input, output }));
         }
+        const did = workLists(msg.metrics.work);
         meta.appendChild(diagnostics.length || did.length ? workDetails(metrics, did, diagnostics.join(" · ")) : metrics);
       }
       if (canRegen) {

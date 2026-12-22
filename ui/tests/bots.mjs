@@ -8822,6 +8822,8 @@ async function checkBots210Fixes(page, baseUrl) {
       const said = await told.locator("summary").innerText();
       expect(said === "41.2s · gpt-6.2-sol · 변경된 파일 2개 · 명령 22개 실행 · 읽기·검색 1번 · 실패·거절 1개",
         `the line under a reply counts what its turn did: ${JSON.stringify(said)}`);
+      const readings = await told.locator(".bots-msg-metrics").textContent();
+      expect(readings === "41.2s · gpt-6.2-sol", `only its time and model are set as readings, the counts are words: ${JSON.stringify(readings)}`);
       const bare = await row(4).locator(".bots-msg-meta").evaluate((meta) => [meta.querySelector(".bots-msg-metrics").textContent, meta.querySelectorAll("details").length]);
       expect(bare[0] === "1.5s · gpt-6.2-sol" && bare[1] === 0, `a reply that only answered says nothing more: ${JSON.stringify(bare)}`);
       const cut = row(6).locator("details");
