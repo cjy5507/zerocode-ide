@@ -102,18 +102,20 @@ void main() {
   });
 
   group('the chat asks once', () {
-    test('yes takes the soul and the notes along, with no phone access and no request more', () async {
+    test('yes takes the soul and the notes along, with no phone access', () async {
       final direct = await start([router]);
       await direct.memory!.save('Vegetarian');
       await set(direct, {'soul': 'Be playful'});
       await say(direct, 'Hello');
       final key = direct.key;
+      provider.replies.add(chatText('{"changes":[]}'));
       final answer = await decide(direct, true);
+      await provider.waitFor(2);
       expect(answer.status, 200);
       expect((answer.value! as Map)['remember'], isTrue);
       expect(direct.key, key, reason: 'the page goes on with the conversation it shows');
       expect(await told(direct), allOf(contains('Be playful'), contains('Vegetarian')));
-      expect(provider.asked, hasLength(2));
+      expect(provider.asked, hasLength(3), reason: 'one look back at what was just said');
       expect(provider.asked.last.body['tools'] ?? const [], isEmpty);
       expect((await decide(direct, false)).status, 409, reason: 'the switch is on the memory screen from here');
       expect(remembers(direct), isTrue);
@@ -160,12 +162,14 @@ void main() {
       await decide(direct, true);
       final store = direct.memory!;
       final change = await store.learnStyles([ReplyStyle.brief], () => true);
-      expect(store.preferences.remember, now.millisecondsSinceEpoch);
+      final since = now.subtract(AssistantMemoryStore.yesReaches).millisecondsSinceEpoch;
+      expect(store.preferences.remember, since);
       await store.undoStyles(change!, () => true);
       await store.save('Vegetarian');
+      expect((await start()).memory!.preferences.remember, since);
       await store.clearAll();
       final again = await start();
-      expect(again.memory!.preferences.remember, now.millisecondsSinceEpoch);
+      expect(again.memory!.preferences.remember, now.millisecondsSinceEpoch, reason: 'what was said fills them no more');
       expect(remembers(again), isTrue);
     });
 
@@ -308,22 +312,25 @@ void main() {
     }
 
     String word(String key, [String language = 'en']) => Words.catalogs[language]!['personal.$key']!;
+    Future<void> reach(WidgetTester tester, String text) =>
+        tester.scrollUntilVisible(find.text(text), 120, scrollable: find.byType(Scrollable).last);
 
     testWidgets('one switch says what becomes of the notes, and each note says when it was kept', (tester) async {
       await AssistantMemoryStore(vault, clock: () => now).save('Vegetarian');
       await open(tester);
       expect(find.text(word('rememberOff')), findsOneWidget);
-      expect(find.text('Vegetarian'), findsOneWidget);
-      expect(find.textContaining('Dec 21'), findsOneWidget);
       await tester.tap(find.byKey(const ValueKey('personal-remember')));
       await tester.pumpAndSettle();
       expect(store.preferences.remembers, isTrue);
       expect(find.text(word('rememberOn')), findsOneWidget);
+      expect(find.text(word('learnNotes')), findsOneWidget, reason: 'from now on it notes by itself');
       await tester.tap(find.byKey(const ValueKey('personal-remember')));
       await tester.pumpAndSettle();
       expect(store.preferences.remembers, isFalse, reason: 'decided: the chat asks no more');
       expect(store.preferences.useNotes, isFalse);
       expect(store.count, 1);
+      await reach(tester, 'Vegetarian');
+      expect(find.textContaining('Dec 21'), findsOneWidget);
     });
 
     testWidgets('with nothing kept it says what to write, with too much how many go along', (tester) async {
@@ -336,7 +343,7 @@ void main() {
       await tester.pumpWidget(const SizedBox());
       await open(tester);
       expect(find.text(word('empty')), findsNothing);
-      expect(find.text(word('sharedPart').replaceFirst('{count}', '${store.shared}')), findsOneWidget);
+      await reach(tester, word('sharedPart').replaceFirst('{count}', '${store.shared}'));
     });
 
     testWidgets('a soul is in use once it is written, and its switch keeps it on the phone', (tester) async {
@@ -367,6 +374,7 @@ void main() {
     testWidgets('what the person writes is kept even when the note went away meanwhile', (tester) async {
       final kept = await AssistantMemoryStore(vault, clock: () => now).save('Coffee');
       await open(tester);
+      await reach(tester, 'Coffee');
       await tester.tap(find.text('Coffee'));
       await tester.pumpAndSettle();
       await tester.enterText(find.byType(TextFormField), 'Tea, not coffee');

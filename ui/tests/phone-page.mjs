@@ -6909,6 +6909,71 @@ export async function testPhonePage(browser, ok) {
       } finally { await third.close(); }
     });
 
+    await scene(ok, "what the phone notes by itself shows up while nothing is asked, once, with its undo", async () => {
+      const endpoint = "/api/assistant";
+      const agent = { ...mobile, automation: true, remember: true, memories: 1 };
+      const board = (assistant) => ({ ...listOf(NOW, false, []), workVersion: 2, assistant });
+      const long = "회의는 오전을 좋아하고 점심에는 매운 음식을 피함 ".repeat(4).trim();
+      const phone = await appPhone(browser, { bundle, viewport: { width: 320, height: 640 } });
+      try {
+        const { page, answer, sent } = phone;
+        const asked = async (name) => (await sent()).filter((m) => m.path === endpoint && m.body?.action === name);
+        const receipts = page.locator('.work-private .work-log .work-learned[role="status"]');
+        // The phone's list as it comes every few seconds.
+        const news = async (assistant) => {
+          await page.clock.runFor(5000);
+          await answer("/api/panes", 200, board(assistant));
+        };
+        await answer("/api/status", 200, { name: "PC" });
+        await answer("/api/panes", 200, board(agent));
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
+        await answer(endpoint, 200, { ...agent, page: quiet(2, [
+          { role: "user", text: "땅콩은 못 먹어", at: NOW }, { role: "assistant", text: "알겠어요.", at: NOW }]) });
+        ok("nothing shows while nothing was noted", (await receipts.count()) === 0);
+        await news({ ...agent, noted: "3.3", memories: 2 });
+        await answer(endpoint, 200, { ...agent, page: { ...quiet(2, []), noted: { id: "3.3", kept: ["땅콩 알레르기가 있음", long], dropped: ["커피를 좋아함"] } } });
+        const shown = (await receipts.locator(".work-body").innerText()).split("\n");
+        ok("what was noted and what was dropped are named under one undo", JSON.stringify(shown) === JSON.stringify([
+          await said(page, "memory.noted"), "땅콩 알레르기가 있음", long, await said(page, "memory.dropped"), "커피를 좋아함",
+        ]) && (await receipts.locator("button").count()) === 1, JSON.stringify(shown));
+        const small = await smallControls(page);
+        ok("a long note wraps on the narrowest phone", !small.length && !await sideways(page), JSON.stringify(small));
+        await shootMobile(page, "memory-noted");
+        const reads = (await asked("read")).length;
+        await news({ ...agent, noted: "3.3", memories: 2 });
+        ok("the same news is read once", (await asked("read")).length === reads && (await receipts.count()) === 1);
+        await receipts.locator("button").click();
+        const calls = await asked("undoNoted");
+        ok("the undo names the receipt it is for", calls.length === 1 && calls[0].body.id === "3.3" && calls[0].body.key === agent.key,
+          JSON.stringify(calls.map((one) => one.body)));
+        await answer(endpoint, 200, { ...agent, page: null });
+        ok("it says that it was taken back", (await receipts.innerText()).includes(await said(page, "memory.restored")));
+        await news({ ...agent, memories: 1 });
+        ok("and nothing asks again", (await asked("read")).length === reads);
+
+        await news({ ...agent, noted: "4.1", memories: 2 });
+        await answer(endpoint, 200, { ...agent, page: { ...quiet(2, []), noted: { id: "4.1", kept: ["강아지 이름은 보리"], dropped: [] } } });
+        ok("the next one takes its place", (await receipts.count()) === 1 && (await receipts.innerText()).includes("보리"));
+        await page.locator(".work-private .work-editor .work-entry").fill("고마워");
+        await page.locator(".work-private .work-send").click();
+        await answer(endpoint, 200, { ...agent, key: "noted-2", page: null });
+        ok("it goes with the next question", (await receipts.count()) === 0);
+        ok("no page errors around what the phone noted", !phone.faults.length, phone.faults.join("\n"));
+      } finally { await phone.close(); }
+
+      const fresh = await appPhone(browser, { bundle, viewport: { width: 320, height: 640 } });
+      try {
+        const { page, answer } = fresh;
+        await answer("/api/status", 200, { name: "PC" });
+        await answer("/api/panes", 200, board({ ...agent, noted: "1.1" }));
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
+        await answer(endpoint, 200, { ...agent, page: { ...quiet(0, []), noted: { id: "1.1", kept: ["강아지 이름은 보리"], dropped: [] } } });
+        ok("a new chat shows it too", (await page.locator(".work-private .work-log .work-learned").innerText()).includes("보리") &&
+          await page.locator(".work-private .work-greeting").isVisible());
+        ok("no page errors in the new chat", !fresh.faults.length, fresh.faults.join("\n"));
+      } finally { await fresh.close(); }
+    });
+
     /* An undo bar belongs to the last delete: a second delete, a sheet that
      * closes or a conversation that moves never brings an older one back. */
     await scene(ok, "v1.1.219 Mobile: only the last delete's undo bar stands; closing the sheet, clearing or opening a conversation brings no older one back", async () => {

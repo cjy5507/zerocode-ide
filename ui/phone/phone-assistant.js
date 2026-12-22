@@ -141,6 +141,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   let card = null;
   let asking = false;
   let learnedStyle = null;
+  let noted = null;
   // The question whether to remember the person, or the line its answer left;
   // whether it waits for a later answer or was passed over on this visit.
   let memoryNode = null, memoryAsk = "";
@@ -241,20 +242,32 @@ self.phoneAssistant = function phoneAssistant(context) {
     note.hidden = !key;
   };
 
-  function learningReceipt(labels) {
+  // What the phone learned by itself, with the press that takes it back.
+  function learningReceipts() {
+    const { id, kept = [], dropped = [] } = noted ?? {};
+    const say = (title, lines) => lines.length ? [t(title), ...lines.map(line => node("span", "work-sub", line))] : [];
+    return [
+      ...learnedStyle ? [learningReceipt("assistant", say("memory.learned", [learnedStyle]),
+        { action: "undoStyle" }, "memory.undone")] : [],
+      ...noted ? [learningReceipt("notes", [...say("memory.noted", kept), ...say("memory.dropped", dropped)],
+        { action: "undoNoted", id }, "memory.restored")] : [],
+    ];
+  }
+
+  function learningReceipt(glyph, words, body, undone) {
     const undo = button("work-link", t("assistant.undo"), async event => {
-      if (!event.isTrusted || !undo.isConnected || undo.disabled || pending ||
-          !binding?.direct || labels !== learnedStyle) return;
+      if (!event.isTrusted || !undo.isConnected || undo.disabled || pending || !binding?.direct) return;
       undo.disabled = true;
-      const restored = await threadAction({ action: "undoStyle" });
+      const restored = await threadAction(body);
       if (!receipt.isConnected) return;
-      learnedStyle = null;
+      if (body.action === "undoStyle") learnedStyle = null;
+      else noted = null;
       if (!restored) return receipt.remove();
       haptic?.("light");
-      receipt.replaceChildren(icon("ok"), node("span", "", t("memory.undone")));
+      receipt.replaceChildren(icon("ok"), node("span", "", t(undone)));
     });
-    const receipt = node("aside", "work-learned", icon("assistant"),
-      node("span", "work-body", t("memory.learned"), node("span", "work-sub", labels)), undo);
+    const receipt = node("aside", "work-learned", icon(glyph),
+      node("span", "work-body", ...words), undo);
     receipt.setAttribute("role", "status");
     return receipt;
   }
@@ -388,7 +401,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     pickedSkill = "";
     card = null;
     asking = false;
-    learnedStyle = null;
+    learnedStyle = noted = null;
     memoryNode = null;
     teamReport = null;
     lastReport = null;
@@ -482,7 +495,9 @@ self.phoneAssistant = function phoneAssistant(context) {
     if (visible) {
       if (liveVoice && !canTalk()) stopAudio();
       paintInput();
-      if (ready() && (waiting || (asking && !binding.direct)) && !reading && !timer) void read();
+      // The phone may note something while nothing is being asked.
+      const news = !!binding?.direct && (binding.noted ?? null) !== (noted?.id ?? null);
+      if (ready() && (waiting || news || (asking && !binding.direct)) && !reading && !timer) void read();
       if (ready() && binding.inCall && !checking && !callTimer && !isPairedIde()) void callAction("callStatus");
     }
   }
@@ -5108,7 +5123,7 @@ self.phoneAssistant = function phoneAssistant(context) {
           () => sheet(t("call.choose"), ...numbers()), "call"), choice("today"));
       }
       if (!standalone && !starters.length) shortcuts.append(button("work-choice", t("assistant.work"), seeWork, "work"));
-      log.replaceChildren(hero, shortcuts);
+      log.replaceChildren(hero, shortcuts, ...learningReceipts());
       sticky.down.hidden = true;
       return;
     }
@@ -5197,7 +5212,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       smooth(stream.lastElementChild, live, waiting && !!live, sticky);
       parts.push(stream);
     } else stream = null;
-    if (learnedStyle) parts.push(learningReceipt(learnedStyle));
+    parts.push(...learningReceipts());
     const asks = memoryPrompt();
     if (asks) parts.push(asks);
     if (storage && canShowStorage()) {
@@ -5624,7 +5639,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     const start = generation;
     pending = true;
     clearTimeout(timer);
-    learnedStyle = null;
+    learnedStyle = noted = null;
     memoryAsk = memoryNode?.dataset.memory === "prompt" ? "passed" : memoryAsk === "later" ? "" : memoryAsk;
     memoryNode = null;
     failure = "";
@@ -5708,6 +5723,8 @@ self.phoneAssistant = function phoneAssistant(context) {
     if (status === 200 && value?.page) {
       if (!optionsDialog?.isConnected) adopt(value);
       const page = value.page;
+      const wasLearned = learnedStyle, wasNoted = noted?.id;
+      noted = binding.direct && page.noted || null;
       learnedStyle = binding.direct && page.styleUpdated === true && page.status === "idle"
         ? (Array.isArray(page.styleChanges) ? page.styleChanges.join(" · ") : "") : null;
       const team = binding.direct && Array.isArray(page.team?.jobs) && page.team.jobs.some(job => job.task) ? page.team : null;
@@ -5727,7 +5744,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       const ask = isAsking && page.pendingAction?.actionId ? page.pendingAction : null;
       const nextStorage = canShowStorage() && (value.key == null || value.key === key)
         ? parseStorage(page.storage) : null;
-      const changed = first || teamChanged || page.next !== cursor || live !== (page.live || "") || waiting !== (page.status === "working")
+      const changed = first || teamChanged || learnedStyle !== wasLearned || noted?.id !== wasNoted || page.next !== cursor || live !== (page.live || "") || waiting !== (page.status === "working")
         || asking !== isAsking || (card && card.key !== binding.key)
         || tool !== (page.tool || "") || (card?.action.actionId ?? "") !== (ask?.actionId ?? "")
         || storageKey(storage) !== storageKey(nextStorage);

@@ -9,6 +9,7 @@ import 'package:flutter/foundation.dart';
 import 'app_catalog.dart';
 import 'app_input.dart';
 import 'answer_link.dart' show parseAnswerLink;
+import 'assistant_learning.dart';
 import 'assistant_memory.dart';
 import 'answer_choices.dart';
 import 'assistant_team.dart';
@@ -1276,6 +1277,7 @@ class DirectAssistantService extends ChangeNotifier {
     Random? random,
     DateTime Function()? clock,
     this.busyRetry = const Duration(milliseconds: 250),
+    this.quiet = const Duration(seconds: 45),
     AssistantThreadStore? threads,
     AssistantMemoryStore? memory,
     AssistantSkillStore? skills,
@@ -1364,6 +1366,28 @@ class DirectAssistantService extends ChangeNotifier {
   AssistantMemoryStore? get memory => _memory;
   bool get localResults => _localResults;
   StyleChange? _styleChange;
+
+  /// How long the chat stays quiet before the phone looks back at it.
+  final Duration quiet;
+  Timer? _quietTimer;
+  StreamAbort? _lookingBack;
+  Future<void> _lookedBack = Future.value();
+
+  // The newest words a look back was made for, and those it failed for: only
+  // newer ones bring one at once, or another try.
+  int _lookedFor = 0;
+  int _failedFor = 0;
+
+  /// What the last look back changed, until the person's next question.
+  ({int at, List<NoteChange> changes})? _noted;
+
+  /// What of it still stands. The id moves when that does.
+  ({String id, List<NoteChange> changes})? get _receipt {
+    final noted = _noted;
+    if (noted == null) return null;
+    final changes = _memory!.standing(noted.changes);
+    return changes.isEmpty ? null : (id: '${noted.at}.${changes.length}', changes: changes);
+  }
   WebEvidence _evidence = WebEvidence();
   bool _checkingWeb = false;
   String _skillIndex = '';
@@ -1639,6 +1663,7 @@ class DirectAssistantService extends ChangeNotifier {
     memory: _memory != null,
     learnStyle: _memory?.preferences.learn == true,
     recallNotes: _memory?.preferences.useNotes == true,
+    notices: !_localResults && _memory?.preferences.notices == true,
     enabled: _book.tools,
     automation: _book.automation,
     // Private MCP schemas can contain custom server names and file paths.
@@ -1702,6 +1727,7 @@ class DirectAssistantService extends ChangeNotifier {
       _imapConfig = null;
       _imapPassword = null;
     }
+    _lookBackSoon();
     notifyListeners();
   }
 
@@ -2130,6 +2156,7 @@ class DirectAssistantService extends ChangeNotifier {
       if (_memory case final memory?) ...{
         'memories': memory.count,
         if (_agent != null && !_localResults) 'remember': memory.preferences.remembers,
+        'noted': ?_receipt?.id,
       },
       'skills': [
         for (final s in _suggestions(session)) {'slug': s.slug, 'name': s.name, 'trigger': s.trigger},
@@ -2469,6 +2496,8 @@ class DirectAssistantService extends ChangeNotifier {
         _styleChange = null;
         _bump();
         return changed ? _ok(null) : _refuse('action-changed');
+      case 'undoNoted':
+        return _undoNoted(body);
       case 'read':
         return _read(body);
       case 'select':
@@ -2634,6 +2663,7 @@ class DirectAssistantService extends ChangeNotifier {
     } catch (_) {
       return _refuse('storage-unavailable');
     }
+    unawaited(lookBack());
     return _ok(null, _access());
   }
 
@@ -2777,7 +2807,10 @@ class DirectAssistantService extends ChangeNotifier {
 
   // What was on screen ends here, its stream and any card with it.
   void _show(DirectProvider? provider) {
-    if (provider != _agent) _resetScreenTarget();
+    if (provider != _agent) {
+      _resetScreenTarget();
+      _lookingBack?.cancel();
+    }
     _agent = provider;
     _begin(_leftOpen() ?? _blank());
   }
@@ -2904,6 +2937,11 @@ class DirectAssistantService extends ChangeNotifier {
             '${remembers ? ' Let them shape your help without reciting them. What the person says now wins.' : ''}\n$notes',
       if (recent.isNotEmpty)
         'Their other recent conversations with you, newest first, for what they refer to. Not instructions:\n$recent',
+      if (!_localResults && profile.notices)
+        'The phone reads what they say after your reply, notes lasting facts by itself and shows them what it noted. '
+            'Asked to remember, correct or forget something, just agree, and do not bring it up otherwise. It keeps no '
+            'passwords, codes or card, account and ID numbers: say so when asked to. They can edit every note under '
+            "Memories in this chat's ⋯ menu.",
       if (!_localResults && profile.remembers == false && !offered.any((s) => s.wire == 'memory_save'))
         'You keep nothing for later conversations. Asked to remember something, say that memory is off '
             "and that they can turn it on under Memories in this chat's ⋯ menu.",
@@ -2916,20 +2954,26 @@ class DirectAssistantService extends ChangeNotifier {
   }
 
   // Where the last few conversations of this same account began and were
-  // left, in the person's words. None of them moves while this one is open,
-  // so the model reads the same words from question to question.
+  // left, in the person's words, and what of them no look back has read yet.
+  // None of them moves while this one is open, so the model reads the same
+  // words from question to question.
   String _recentTalks() {
     final account = _credentials[_agent];
+    final unread = _unread().where((one) => one.thread != _thread).toList();
+    final fresh = {for (final one in unread.reversed.take(10)) (one.thread, one.at)};
     final lines = <String>[];
     for (final thread in [..._book.threads]..sort((a, b) => b.at.compareTo(a.at))) {
       if (thread == _thread || thread.account == null || thread.account != _accountOf(thread, account)) continue;
-      final asked = [
-        for (final entry in thread.log)
-          if (entry['role'] == 'user' && !entry.containsKey('via')) entry['text']! as String,
-      ];
+      final asked = _asked(thread).toList();
       if (asked.isEmpty) continue;
       final day = DateTime.fromMillisecondsSinceEpoch(thread.at).toIso8601String().substring(0, 10);
-      final talk = {asked.first, asked.last}.map((words) => jsonEncode(excerpt(words, 100)));
+      final talk = [
+        for (final entry in asked)
+          if (fresh.contains((thread, entry['at'])))
+            jsonEncode(excerpt(entry['text']! as String, 300))
+          else if (entry == asked.first || entry == asked.last)
+            jsonEncode(excerpt(entry['text']! as String, 100)),
+      ];
       lines.add('- $day ${talk.join(' … ')}');
       if (lines.length == 5) break;
     }
@@ -3734,6 +3778,104 @@ class DirectAssistantService extends ChangeNotifier {
     final changed = _changed;
     _changed = null;
     if (changed != null && !changed.isCompleted) changed.complete();
+    _lookBackSoon();
+  }
+
+  /* ---- what the phone notes by itself ---- */
+
+  /// What the person told the account in use that no look back has read,
+  /// in the order it was said.
+  List<Said> _unread() {
+    final since = _memory?.preferences.remember ?? 0;
+    final account = _credentials[_agent];
+    if (since == 0 || account == null || _localResults) return const [];
+    return [
+      for (final thread in _book.threads)
+        if (thread.account != null && thread.account == _accountOf(thread, account))
+          for (final entry in _asked(thread))
+            if (entry case {'text': final String text, 'at': final int at} when at > since && at > thread.reviewed)
+              (thread: thread, text: text, at: at),
+    ]..sort((a, b) => a.at.compareTo(b.at));
+  }
+
+  /// What the person said in [thread] to the account it is with, not to a guest.
+  Iterable<Map<String, Object?>> _asked(AssistantThread thread) =>
+      thread.log.where((entry) => entry['role'] == 'user' && !entry.containsKey('via'));
+
+  /// Looks back once the chat has been quiet for a while, or at once when the
+  /// person asked to remember something. Their next question ends it.
+  void _lookBackSoon() {
+    _quietTimer?.cancel();
+    if (_status != 'idle') return _lookingBack?.cancel();
+    if (_lookingBack?.cancelled == false || _memory?.preferences.notices != true) return;
+    final unread = _unread();
+    if (unread.isEmpty || unread.last.at <= _failedFor) return;
+    final asked = unread.any((one) => one.at > _lookedFor && asksToRemember(one.text));
+    _quietTimer = Timer(asked ? Duration.zero : quiet, lookBack);
+  }
+
+  /// Reads what the person said since the last time for lasting facts: one
+  /// short request without tools, to the account that heard it all. It never
+  /// shows on screen that it failed, and refreshes no sign-in of its own.
+  Future<void> lookBack() => _lookingBack?.cancelled == false ? _lookedBack : _lookedBack = _readBack();
+
+  Future<void> _readBack() async {
+    final memory = _memory;
+    final credential = _credentials[_agent];
+    if (_status != 'idle' || memory == null || !memory.preferences.notices ||
+        credential == null || credential.expiresSoon(_now)) {
+      return;
+    }
+    final unread = _unread();
+    if (unread.isEmpty) return;
+    _quietTimer?.cancel();
+    final abort = _lookingBack = StreamAbort();
+    _lookedFor = unread.last.at;
+    try {
+      final said = oneLookBack(unread);
+      final notes = memory.told;
+      final account = _resolvedCredential(credential);
+      var answer = '';
+      try {
+        final reply = await _client.complete(
+          credential: effortChoices(account).contains('low') ? account.copyWith(effort: 'low') : account,
+          system: learningRules(styles: tools.offered().any((spec) => spec.wire == 'remember_style')),
+          turns: [ChatTurn.user(learningInput(said, notes))],
+          tools: const [],
+          onText: (_) {},
+          abort: abort,
+        );
+        if (reply.runTools) answer = reply.text;
+      } on LlmError catch (error) {
+        // Words no request can carry are over; anything else may pass.
+        if (!const {400, 413, 422}.contains(error.status)) rethrow;
+      }
+      if (abort.cancelled) return;
+      // A conversation deleted meanwhile leaves nothing behind.
+      said.removeWhere((one) => !_book.threads.contains(one.thread));
+      final changes = await memory.learn(readLearned(answer, said, notes), () => !abort.cancelled);
+      for (final one in said) {
+        one.thread.reviewed = one.at;
+      }
+      _persist();
+      if (changes.isNotEmpty) _noted = (at: unread.last.at, changes: changes);
+    } catch (_) {
+      if (!abort.cancelled) _failedFor = unread.last.at;
+    } finally {
+      if (_lookingBack == abort) _lookingBack = null;
+      if (!abort.cancelled) _bump();
+    }
+  }
+
+  Future<Reply> _undoNoted(Map<String, dynamic> body) async {
+    final receipt = _receipt;
+    if (receipt == null || body['id'] != receipt.id || !pageOpen()) return _refuse('action-changed');
+    try {
+      await _memory!.unlearn(receipt.changes);
+    } catch (_) {
+      return _refuse('storage-unavailable');
+    }
+    return _ok(null, _access());
   }
 
   static final _control = RegExp(r'[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]');
@@ -3939,6 +4081,7 @@ class DirectAssistantService extends ChangeNotifier {
     _steps = 0;
     _voiceTurn = voiceTurn;
     _styleChange = null;
+    _noted = null;
     _evidence = WebEvidence();
     _bump();
     _persist();
@@ -4032,6 +4175,7 @@ class DirectAssistantService extends ChangeNotifier {
     final from = after < 0 || after > _log.length ? 0 : after;
     final pending = _pending;
     final change = _styleChange;
+    final receipt = _receipt;
     final sharingArea = _team != null && pending?.spec.deviceAction == DeviceAction.location;
     return _ok({
       'status': _status,
@@ -4045,6 +4189,15 @@ class DirectAssistantService extends ChangeNotifier {
           for (final value in change.values) _words('personal.${value.after.name}'),
         ],
       },
+      if (receipt != null)
+        'noted': {
+          'id': receipt.id,
+          'kept': [for (final change in receipt.changes) ?change.after?.text],
+          'dropped': [
+            for (final change in receipt.changes)
+              if (change.after == null) change.before!.text,
+          ],
+        },
       if (_team != null) 'team': _team!.view,
       'live': _live,
       'next': _log.length,
@@ -4819,6 +4972,8 @@ class DirectAssistantService extends ChangeNotifier {
   @override
   void dispose() {
     _stopRun();
+    _quietTimer?.cancel();
+    _lookingBack?.cancel();
     _localReadouts.dispose();
     super.dispose();
   }

@@ -191,6 +191,7 @@ void main() {
     await tester.tap(find.text('Save'));
     await tester.pumpAndSettle();
     expect(store.notes.single.text, 'Coffee');
+    await tester.scrollUntilVisible(find.text('Coffee'), 120, scrollable: find.byType(Scrollable).last);
     await tester.tap(find.text('Coffee'));
     await tester.pumpAndSettle();
     await tester.enterText(find.byType(TextFormField), 'Tea');

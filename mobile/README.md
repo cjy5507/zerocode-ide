@@ -241,29 +241,48 @@ remove it. Starting a new conversation clears the selection.
 ### Memories and personality
 
 After an answer the phone asks once whether to remember you. Tap
-**Remember me** to carry three things over to every new chat: your saved
+**Remember me** to carry three things over to every new chat: your
 memories, your personality text, and where your last five chats with that
-account began and ended. This works with phone access off and makes no
-extra request. **Not now** changes nothing.
+account began and ended. This works with phone access off. **Not now**
+changes nothing.
 
-Open **⋯ › Memories** to add, edit or delete a memory and to switch this
-off. While it is off the memories stay on the phone. **Soul** holds what
-you want the assistant to be like, up to 1,500 characters. It goes to the
-AI you use once you save it, and has its own switch. When the memories are
-too long to send, the newest 3,000 characters go along and the screen says
-how many that is.
+From then on the phone notes lasting things you tell it by itself, such as
+a name, an allergy or how you like to be helped. A line under the chat
+shows what it noted. **Undo** takes that back until your next question.
+Say "remember this" and it looks at once. Otherwise it waits until the chat
+has been quiet for 45 seconds, or until you open **Memories**. Until then a
+new chat is told your latest words as you wrote them.
+
+- **What it sends:** one short request without tools, to the account you
+  were talking to. It holds only your own messages since the last time, up
+  to 30, and the memories that go along with a question anyway. Your next
+  question cancels it. The account counts it like any other request.
+- **What it keeps:** at most five notes a time, up to 200 characters each.
+  Every note has to rest on words you wrote. The phone itself refuses
+  passwords, codes and long numbers. A note you wrote or edited is never
+  changed by it.
+- **What it leaves alone:** chats from before you said yes, except the last
+  day's, and chats from while it was off.
+
+Open **⋯ › Memories** to add, edit or delete a memory. Turn off **Learn
+from chats** to stop the notes, or **Remember me** to keep all memories on
+the phone. **Soul** holds what you want the assistant to be like, up to
+1,500 characters. It goes to the AI you use once you save it, and has its
+own switch. At most 3,000 characters of memories go along, those you wrote
+first and then the newest. The screen says how many that is.
 
 Memories and personality are yours, not one account's: they go to
 whichever phone account you use. Chats never cross over to another account.
 Google sign-in, guests, teammates and PC agents receive none of this. The
-page shows only how many memories there are, not what they say.
+page shows what the phone just noted and how many memories there are, never
+the list.
 
 ### Learning from corrections
 
 When phone access and **Learn from chats** are on, ask for a lasting
 preference, such as shorter replies. The assistant shows the settings it
 changed. Tap **Undo** before your next request to revert that change.
-Other preferences and personal notes stay in place. The phone uses the
+Other preferences and your memories stay in place. The phone uses the
 commands you typed in the current conversation to sort the suggestions
 shown when you type \`/\`. It keeps no separate usage log.
 

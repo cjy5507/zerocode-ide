@@ -64,23 +64,34 @@ String sanitizeAssistantName(String raw) => _clean(raw, AssistantThreadStore.max
 
 /// One note the person let the assistant keep.
 class MemoryNote {
-  const MemoryNote(this.id, this.text, this.at);
+  const MemoryNote(this.id, this.text, this.at, {this.auto = false});
 
   final String id;
   final String text;
   final int at;
 
+  /// The phone noted it by itself, and the person has not touched it since.
+  final bool auto;
+
   int get savedAtMs => at;
 
-  Map<String, Object> toJson() => {'id': id, 'text': text, 'at': at};
+  Map<String, Object> toJson() => {'id': id, 'text': text, 'at': at, if (auto) 'auto': true};
 
   static MemoryNote? fromJson(Object? json) {
     if (json is! Map || json['id'] is! String || json['text'] is! String || json['at'] is! int) return null;
-    return MemoryNote(json['id'] as String, json['text'] as String, json['at'] as int);
+    return MemoryNote(json['id'] as String, json['text'] as String, json['at'] as int, auto: json['auto'] == true);
   }
 }
 
 typedef AssistantNote = MemoryNote;
+
+/// What the phone would change in the notes by itself: [text] is a new note,
+/// or takes the place of [target], or is empty to drop it. The person said
+/// what it rests on [at].
+typedef Learned = ({MemoryNote? target, String text, int at});
+
+/// A note before and after such a change, for the undo.
+typedef NoteChange = ({MemoryNote? before, MemoryNote? after});
 
 /// Runs writes to one vault key in order, each on the record the one
 /// before it left.
@@ -150,6 +161,9 @@ class AssistantPreferences {
   /// Null while the chat may still ask.
   bool? get remembers => (remember ?? 0) > 0 ? true : asked ? false : null;
 
+  /// The phone may note what the person tells it by itself.
+  bool get notices => learn && remembers == true;
+
   String get instructions => [for (final axis in ReplyAspect.values) ?styles[axis]?.instruction].join(' ');
 
   Map<String, Object> toJson() => {
@@ -180,9 +194,10 @@ class AssistantPreferences {
 }
 
 /// The person's notes, in the device-only Keychain entry of their own: never
-/// synced, never sent to the page or the PC. At most 100 notes of 500
-/// characters; the oldest goes first. Only the person turns this on, and
-/// [clearAll] empties it.
+/// synced, never sent to the PC, and the page sees only what the phone noted
+/// by itself since the last question. At most 100 notes of 500 characters;
+/// the oldest goes first, one the person wrote last. Only the person turns
+/// this on, and [clearAll] empties it.
 class AssistantMemoryStore {
   AssistantMemoryStore(this._vault, {DateTime Function()? clock, Random? random})
     : _clock = clock ?? DateTime.now,
@@ -195,6 +210,9 @@ class AssistantMemoryStore {
 
   /// How much of the notes goes along with a question.
   static const maxShared = 3000;
+
+  /// How far back a yes in the chat reaches, so that what led to it counts.
+  static const yesReaches = Duration(days: 1);
 
   final Vault _vault;
   final DateTime Function() _clock;
@@ -249,7 +267,7 @@ class AssistantMemoryStore {
       AssistantPreferences.fromJson({
         ..._preferences.toJson(),
         'asked': true,
-        if (yes) ...{'remember': _clock().millisecondsSinceEpoch, 'usePersonal': true},
+        if (yes) ...{'remember': _clock().subtract(yesReaches).millisecondsSinceEpoch, 'usePersonal': true},
       }),
     );
     return true;
@@ -259,7 +277,14 @@ class AssistantMemoryStore {
   // one [answer], only the native screen changes free text or the switches.
   Future<void> configure(AssistantPreferences value) => _serial.run(() async {
     await _read();
-    await _write(_notes, AssistantPreferences.fromJson(value.toJson()));
+    await _write(
+      _notes,
+      AssistantPreferences.fromJson({
+        ...value.toJson(),
+        // What was said while the phone noted nothing stays out of the notes.
+        if (value.notices && !_preferences.notices) 'remember': _clock().millisecondsSinceEpoch,
+      }),
+    );
   });
 
   Future<StyleChange?> learnStyles(Iterable<ReplyStyle> choices, bool Function() current) => _serial.run(() async {
@@ -298,11 +323,56 @@ class AssistantMemoryStore {
     await _read();
     final existing = _notes.where((n) => n.text == text).firstOrNull;
     if (existing != null) return existing;
-    final id = 'm${_random.nextInt(1 << 32).toRadixString(36)}';
-    final note = MemoryNote(id, text, _clock().millisecondsSinceEpoch);
+    final note = MemoryNote(_newId(), text, _clock().millisecondsSinceEpoch);
     final notes = [..._notes, note];
-    await _write(notes.sublist(max(0, notes.length - maxNotes)));
+    if (notes.length > maxNotes) notes.removeAt(max(0, notes.indexWhere((one) => one.auto)));
+    await _write(notes);
     return note;
+  });
+
+  String _newId() => 'm${_random.nextInt(1 << 32).toRadixString(36)}';
+
+  /// Makes the changes that still hold: the person may have switched this off,
+  /// emptied the notes or edited one meanwhile, and nothing they wrote makes
+  /// room. What it did comes back, for [unlearn].
+  Future<List<NoteChange>> learn(List<Learned> learned, bool Function() current) => _serial.run(() async {
+    await _read();
+    if (!current() || !_preferences.notices) return const [];
+    final notes = [..._notes];
+    final changes = <NoteChange>[];
+    for (final (:target, :text, :at) in learned) {
+      if (at <= _preferences.remember! || notes.any((note) => note.text == text)) continue;
+      final place = notes.indexWhere((note) => note.auto && note.id == target?.id && note.text == target?.text);
+      if (place < 0 && (target != null || notes.length >= maxNotes)) continue;
+      final before = place < 0 ? null : notes.removeAt(place);
+      final after = text.isEmpty
+          ? null
+          : MemoryNote(before?.id ?? _newId(), text, _clock().millisecondsSinceEpoch, auto: true);
+      if (after != null) notes.add(after);
+      changes.add((before: before, after: after));
+    }
+    if (changes.isNotEmpty) await _write(notes);
+    return changes;
+  });
+
+  /// Those of [changes] that nothing has touched since.
+  List<NoteChange> standing(List<NoteChange> changes) => [
+    for (final change in changes)
+      if (_notes.where((note) => note.id == (change.after ?? change.before)!.id).firstOrNull?.text == change.after?.text)
+        change,
+  ];
+
+  /// Takes back those of [changes] that still stand.
+  Future<void> unlearn(List<NoteChange> changes) => _serial.run(() async {
+    await _read();
+    final notes = [..._notes];
+    for (final (:before, :after) in standing(changes)) {
+      notes.removeWhere((note) => note.id == after?.id);
+      if (before == null) continue;
+      final later = notes.indexWhere((note) => note.at > before.at);
+      notes.insert(later < 0 ? notes.length : later, before);
+    }
+    await _write(notes);
   });
 
   /// Notes holding every word of [query], newest first.
@@ -335,17 +405,23 @@ class AssistantMemoryStore {
     return summary(maxChars: maxChars);
   }
 
-  /// The notes that go along with a question, newest first.
+  /// What the person wrote goes first, then what the phone noted, each
+  /// newest first.
+  List<MemoryNote> get _ranked => [
+    for (final auto in [false, true]) ..._notes.reversed.where((note) => note.auto == auto),
+  ];
+
+  /// The notes that go along with a question.
   String get sharedNotes => summary(maxChars: maxShared);
 
-  /// How many of them fit.
+  /// How many of them fit, and which.
   int get shared => sharedNotes.isEmpty ? 0 : '\n'.allMatches(sharedNotes).length + 1;
+  List<MemoryNote> get told => _ranked.take(shared).toList();
 
   String summary({int maxChars = 2000}) {
-    final notes = _notes;
-    if (notes.isEmpty || maxChars <= 0) return '';
+    if (_notes.isEmpty || maxChars <= 0) return '';
     final buffer = StringBuffer();
-    for (final note in notes.reversed) {
+    for (final note in _ranked) {
       final line = '- [${note.id}] ${note.text}';
       final needed = (buffer.isEmpty ? 0 : 1) + line.length;
       if (buffer.length + needed > maxChars) {
@@ -369,9 +445,16 @@ class AssistantMemoryStore {
     return true;
   });
 
+  /// Empties the notes. What was said until now fills them no more.
   Future<void> clearAll() => _serial.run(() async {
     await _read();
-    await _write(const []);
+    await _write(
+      const [],
+      AssistantPreferences.fromJson({
+        ..._preferences.toJson(),
+        if (_preferences.remembers == true) 'remember': _clock().millisecondsSinceEpoch,
+      }),
+    );
   });
 }
 
@@ -403,6 +486,9 @@ class AssistantThread {
 
   /// The account it goes on with by itself: the last one it was sent to.
   String? account;
+
+  /// Up to when the person's words were read for what to note.
+  int reviewed = 0;
   int _teamAt = -1;
   String _teamNote = '';
 
@@ -461,6 +547,7 @@ class AssistantThread {
       'system': ?system,
       'owner': ?owner,
       'account': ?account,
+      if (reviewed > 0) 'reviewed': reviewed,
       if (owner != null && _teamNote.isNotEmpty && _teamAt >= covered && _teamAt >= log.length - kept.length)
         'teamNote': {'at': _teamAt - (log.length - kept.length), 'text': _teamNote},
       if (brief.isNotEmpty) ...{'brief': brief, 'covered': max(0, covered - (log.length - kept.length))},
@@ -496,6 +583,7 @@ class AssistantThread {
     );
     if (json['owner'] case final String owner) thread.owner = owner;
     if (json['account'] case final String account) thread.account = account;
+    if (json['reviewed'] case final int reviewed) thread.reviewed = reviewed;
     if (json['teamNote'] case {'at': final int index, 'text': final String note}) {
       if (thread.owner != null && index >= 0 && index < thread.log.length && thread.log[index]['role'] == 'assistant') {
         thread.rememberTeam(index, note);

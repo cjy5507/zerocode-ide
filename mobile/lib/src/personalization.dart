@@ -32,11 +32,20 @@ class _PersonalizationState extends State<PersonalizationScreen> {
   bool busy = false;
   bool loaded = false;
   bool failed = false;
+  bool looking = false;
 
   @override
   void initState() {
     super.initState();
-    unawaited(_load());
+    unawaited(_load().then((_) => _lookBack()));
+  }
+
+  // What was just said belongs on this screen, not only after a while.
+  Future<void> _lookBack() async {
+    if (!mounted) return;
+    setState(() => looking = true);
+    await widget.direct.lookBack();
+    if (mounted) setState(() => looking = false);
   }
 
   Future<void> _load() => _save(() async {
@@ -188,7 +197,6 @@ class _PersonalizationState extends State<PersonalizationScreen> {
       for (final aspect in ReplyAspect.values) ...[_heading(aspect.name), _styles(aspect)],
       const SizedBox(height: 12),
       const Divider(),
-      _switch('learn', preferences.learn, widget.direct.tools.automation == true ? 'learnHint' : 'grantHint'),
       _switch('useOnPc', preferences.useOnPc, 'pcHint'),
     ],
   );
@@ -206,11 +214,12 @@ class _PersonalizationState extends State<PersonalizationScreen> {
           value: on,
           onChanged: (on) => _set({'remember': on ? DateTime.now().millisecondsSinceEpoch : 0, 'asked': true}),
         ),
+        _switch('learn', preferences.learn, on ? 'learnNotes' : 'learnHint'),
         if (widget.direct.localResults) _caption(word('localOnly')),
         const SizedBox(height: 12),
         OutlinedButton.icon(icon: const Icon(Icons.add), label: Text(word('add')), onPressed: () => _edit()),
         const SizedBox(height: 12),
-        _caption(word(store.notes.isEmpty ? 'empty' : 'notesHint')),
+        _caption(word(looking ? 'looking' : store.notes.isEmpty ? 'empty' : 'notesHint')),
         if (on && store.shared < store.count) _caption(word('sharedPart').replaceFirst('{count}', '${store.shared}')),
         for (final note in store.notes.reversed)
           ListTile(
@@ -218,7 +227,10 @@ class _PersonalizationState extends State<PersonalizationScreen> {
             contentPadding: EdgeInsets.zero,
             title: Text(note.text),
             subtitle: _caption(
-              MaterialLocalizations.of(context).formatMediumDate(DateTime.fromMillisecondsSinceEpoch(note.at)),
+              [
+                MaterialLocalizations.of(context).formatMediumDate(DateTime.fromMillisecondsSinceEpoch(note.at)),
+                if (note.auto) word('auto'),
+              ].join(' · '),
             ),
             onTap: () => _edit(note: note),
             trailing: IconButton(
