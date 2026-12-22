@@ -27660,6 +27660,7 @@ mod tests {
         assert!(
             sending.contains("reload_on")
                 && transport.contains("method::AUTH_RELOAD")
+                && transport.contains("Some(PANE_RELOAD_DEADLINE)")
                 && sending.contains("account_env_for("),
             "the announcement does not read the launch table it must agree with:\n{sending}\n{transport}"
         );

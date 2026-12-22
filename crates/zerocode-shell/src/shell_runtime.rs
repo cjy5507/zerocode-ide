@@ -797,13 +797,19 @@ pub(super) fn broadcast_auth_reload(
         .count()
 }
 
+/// How long one pane has to say it heard of a new login or connection. A zo
+/// answers at once, so one that stays silent must not hold the settings.
+const PANE_RELOAD_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// One `auth.reload` on one pane's channel, with that channel's bearer — the
 /// transport both account announcements hand [`broadcast_auth_reload`].
 pub(super) fn reload_on(channel: &ZoChannel, params: &serde_json::Value) -> Result<(), String> {
     let params = params.clone();
-    with_client(
+    with_client_deadline(
         channel.addr.clone(),
         channel.token.clone(),
+        |error| error.to_string(),
+        Some(PANE_RELOAD_DEADLINE),
         async move |client| {
             client
                 .call(method::AUTH_RELOAD, params)
@@ -3766,7 +3772,7 @@ pub(super) fn reload_model_connection(channel: ZoChannel) -> Result<bool, String
         channel.addr,
         channel.token,
         |error| error.to_string(),
-        Some(std::time::Duration::from_secs(5)),
+        Some(PANE_RELOAD_DEADLINE),
         async move |client| {
             let capabilities = match client.call("session.capabilities", json!({})).await {
                 Ok(value) => value,
