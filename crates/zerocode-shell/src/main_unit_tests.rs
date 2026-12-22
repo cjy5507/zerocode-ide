@@ -36947,11 +36947,9 @@ mod browser_form_fill {
         assert_eq!(dispatched, Dispatch::Uncertain);
         operation.settle(dispatched);
         actor.settle(dispatched);
-        for label in ["browser-1", "browser-2"] {
-            assert_eq!(
-                workspaces.snapshot(label).unwrap().unwrap().mode,
-                Mode::Paused
-            );
+        // The fill's own tab is paused, and no other.
+        for (label, mode) in [("browser-1", Mode::Paused), ("browser-2", Mode::Agent)] {
+            assert_eq!(workspaces.snapshot(label).unwrap().unwrap().mode, mode);
         }
     }
 }

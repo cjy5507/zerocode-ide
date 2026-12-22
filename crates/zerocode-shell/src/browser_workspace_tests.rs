@@ -3579,19 +3579,12 @@ mod persons_turn_tests {
 
     /// The hand-back runs the bar's own command, which for the state machine
     /// is a transition to the agent with no regrant: the tab is the asker's
-    /// again, its session regrant stays as the person's hand left it (off),
-    /// and the agent looks again before it changes anything.
+    /// again, the session's regrant stays off where the person turned it off
+    /// on the bar, and the agent looks again before it changes anything.
     #[test]
     fn handing_a_tab_back_by_the_cards_road_is_the_bars_road_without_the_regrant() {
         let workspaces = registry();
-        // The person's 「다시 맡기기」 earlier turned the session's regrant on;
-        // taking the tab by hand turns it off again.
-        let mut earlier = workspaces
-            .transition("browser-1", Mode::Agent, revision(&workspaces, "browser-1"))
-            .unwrap()
-            .regranting(true);
-        earlier.confirm_fence().unwrap();
-        assert!(earlier.finish().unwrap().regrant);
+        assert!(!workspaces.end_regrant("browser-1").unwrap().regrant);
         let before = workspaces.snapshots().unwrap();
         take(&workspaces, "browser-1");
         let (label, at) = back(&before, &workspaces, Some(ASKER_TERM), Decision::Allowed)
