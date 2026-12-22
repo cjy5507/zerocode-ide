@@ -6139,6 +6139,12 @@ function accountBadge(provider, id, name = accountShortId(provider, id)) {
   return [provider.seatWord?.(accountKnown(provider, id)), name].filter(Boolean).join(" ");
 }
 
+/* The account a switch speaks of, with whose it is: its notice and its receipt
+ * are read away from the card, and every card sends them. */
+function switchedAccount(provider, id) {
+  return `${usageProvider(provider.id).name} ${accountBadge(provider, id)}`;
+}
+
 /* 창이 저장된 계정 하나에 대해 아는 것 — 목록과 사용량의 답이 같은 id에 적은 것을 모은다. */
 function accountKnown({ state }, id) {
   return Object.assign({}, ...[state.report, state.usage]
@@ -6403,7 +6409,7 @@ function paintAccountSwitch(provider) {
 function accountSwitchProposal(provider, plan) {
   const decision = plan.decision;
   const moves = accountSwitchMoves(plan);
-  const to = accountBadge(provider, accountSwitchTo(plan));
+  const to = switchedAccount(provider, accountSwitchTo(plan));
   const parts = [
     decision.kind === "switch"
       ? t("settings.accounts.switchAsk", "계정을 {{to}}(으)로 바꿀까요? {{why}}", {
@@ -6594,10 +6600,10 @@ function saySwitch(provider, { to, panesOnly = false, census = null, unrecorded 
     showError(t("settings.accounts.switchUnrecorded", "전환은 했지만 원장에 적지 못했습니다: {{why}}", { why: unrecorded }));
     return;
   }
-  const badge = { to: accountBadge(provider, to) };
+  const named = { to: switchedAccount(provider, to) };
   const words = [panesOnly
-    ? t("settings.accounts.switchedPanes", "한도에 닿은 판을 {{to}}(으)로 옮겼습니다", badge)
-    : t("settings.accounts.switched", "계정을 {{to}}(으)로 바꿨습니다", badge)];
+    ? t("settings.accounts.switchedPanes", "한도에 닿은 판을 {{to}}(으)로 옮겼습니다", named)
+    : t("settings.accounts.switched", "계정을 {{to}}(으)로 바꿨습니다", named)];
   const tips = [];
   if (census) {
     tips.push(t("settings.accounts.switchedCensusTip", "옮긴 판: 지금 새 계정으로 이어진 판 · 턴 끝에 옮길 판: 일하는 중이라 턴이 끝나면 옮길 판 · 사람 판: 사람이 쓰는 판이라 제안이나 자동 전환은 옮기지 않는 판(직접 연 판은 계정을 직접 고르면 따라감) · 남은 판: 옮길 수 없어 옛 계정에 남은 판"));

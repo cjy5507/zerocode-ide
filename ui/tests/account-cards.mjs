@@ -9,6 +9,7 @@
 const CARDS = [
   {
     id: "claude",
+    name: "Claude",
     program: "claude",
     own: true,
     card: "account",
@@ -29,6 +30,7 @@ const CARDS = [
   },
   {
     id: "codex",
+    name: "Codex",
     program: "codex",
     own: true,
     card: "codex-account",
@@ -49,6 +51,7 @@ const CARDS = [
   },
   {
     id: "antigravity",
+    name: "Antigravity",
     program: "agy",
     card: "antigravity-account",
     held: "__ANTIGRAVITY_ACCOUNTS__",
@@ -109,7 +112,10 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
     return said;
   };
   // A promise asked of one card alone would be no promise of this file.
-  const every = (said, holds) => Object.keys(said).length > 1 && Object.values(said).every(holds);
+  const every = (said, holds) => Object.keys(said).length > 1 &&
+    CARDS.filter((one) => one.id in said).every((one) => holds(said[one.id], one));
+  // Read away from the card, a sentence says whose login it is; the rest of it is one sentence for every provider.
+  const alike = (sentence, one, claudes) => sentence.includes(one.name) && sentence.replace(one.name, "Claude") === claudes;
   const same = (one, other) => JSON.stringify(one) === JSON.stringify(other);
 
   // ---- what was read of a login stands until something newer is ------------
@@ -605,8 +611,8 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
     return { said, words, receipts, applied, reread, idleLists };
   });
   ok(
-    "a proposal is one notice wherever the person is and the same sentence with 「지금 바꾸기」 and 「닫기」 on the card, and closing it, a dead login, a failed reading and 「끔」 take it back from the card, the notice and the bar together",
-    every(proposals, ({ said, words }) => words.length > 0 && words === proposals.claude.words &&
+    "a proposal is one notice wherever the person is, naming whose login it is, and the same sentence with 「지금 바꾸기」 and 「닫기」 on the card, and closing it, a dead login, a failed reading and 「끔」 take it back from the card, the notice and the bar together",
+    every(proposals, ({ said, words }, one) => alike(words, one, proposals.claude.words) &&
       ["away", "card", "newer", "alive", "read", "refused", "followed"].every((at) => said[at].strip === words &&
         said[at].answers.every(Boolean) && said[at].notices === 1 && said[at].barWaits !== false) &&
       ["closed", "sameAgain", "dead", "unread", "taken", "off"].every((at) => said[at].strip === "" &&
@@ -615,9 +621,9 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
   );
   ok(
     "a yes carries its own proposal and is asked once: refused, the login stays and the newer proposal stands; taken, the card moves and one receipt says so — and the card follows a login the backend moved by itself, and asks for no list on a beat that moved nothing",
-    every(proposals, ({ said, receipts, applied, reread, idleLists }) => same(applied, ["third", "fourth"]) &&
+    every(proposals, ({ said, receipts, applied, reread, idleLists }, one) => same(applied, ["third", "fourth"]) &&
       said.refused.chosen === 0 && said.taken.chosen === 1 && said.followed.chosen === 0 && reread === 1 && idleLists === 0 &&
-      receipts.length === 1 && receipts[0].includes("two") && same(receipts, proposals.claude.receipts)),
+      receipts.length === 1 && receipts[0].includes("two") && alike(receipts[0], one, proposals.claude.receipts[0])),
     JSON.stringify(proposals),
   );
 
@@ -696,8 +702,8 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
   );
   ok(
     "a switch nobody pressed for is told by one receipt that names the new login, whether the window's beat or the backend made it, and a login a bot moved only moves the card",
-    every(beats, (said) => ["carried", "again", "byBackend"].every((at) => said[at].receipts.length === 1 &&
-        said[at].receipts[0].includes("two") && same(said[at].receipts, beats.claude.carried.receipts)) &&
+    every(beats, (said, one) => ["carried", "again", "byBackend"].every((at) => said[at].receipts.length === 1 &&
+        said[at].receipts[0].includes("two") && alike(said[at].receipts[0], one, beats.claude.carried.receipts[0])) &&
       ["stood", "back", "refused", "sameRefused", "toldOnce", "byBot"].every((at) => said[at].receipts.length === 0) &&
       said.byBackend.chosen === 1 && said.byBot.chosen === 0),
     JSON.stringify(beats),
