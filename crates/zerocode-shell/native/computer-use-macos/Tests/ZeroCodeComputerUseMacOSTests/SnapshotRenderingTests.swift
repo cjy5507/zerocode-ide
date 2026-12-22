@@ -55,6 +55,39 @@ final class SnapshotRenderingTests: XCTestCase {
         XCTAssertFalse(SnapshotRenderHeuristics.shouldSuppressChildren(row))
     }
 
+    private struct Part {
+        var role: String
+        var words: [String] = []
+        var inside: [Part] = []
+
+        static func text(_ words: String) -> Part { Part(role: "AXStaticText", words: [words]) }
+        static func group(_ inside: Part...) -> Part { Part(role: "AXGroup", inside: inside) }
+    }
+
+    private func saysNothingMore(_ inside: Part..., than said: String...) -> Bool {
+        SnapshotRenderHeuristics.saysNothingMore(inside, than: said) { ($0.role, $0.words, $0.inside) }
+    }
+
+    /// Chrome names a link by the text inside it and shows that text again
+    /// below it: said twice, a press or a find by those words met two.
+    func testALinkWhoseTextIsItsOwnNameSaysItOnce() {
+        XCTAssertTrue(saysNothingMore(.text("Read the guide"), than: "Read the guide"))
+        XCTAssertTrue(saysNothingMore(.group(.text("Read"), .group(.text("the guide"))), than: "Read the guide"))
+        XCTAssertTrue(saysNothingMore(.text("Start page"), than: "Home", "Start page"), "its description is read too")
+        XCTAssertTrue(saysNothingMore(than: "Read the guide"))
+    }
+
+    func testALinkThatHoldsAnythingElseShowsIt() {
+        XCTAssertFalse(saysNothingMore(.text("Read the guide"), .text("12 min"), than: "Read the guide"))
+        XCTAssertFalse(saysNothingMore(.text("Read the guide")))
+        for role in ["AXImage", "AXButton", "AXHeading", "AXLink"] {
+            XCTAssertFalse(saysNothingMore(Part(role: role, words: ["Read"]), than: "Read"), role)
+        }
+        XCTAssertFalse(saysNothingMore(Part(role: "AXGroup", words: ["Read"], inside: [.text("Read")]), than: "Read"), "a group with a name of its own")
+        // A tree that holds itself ends.
+        XCTAssertFalse(SnapshotRenderHeuristics.saysNothingMore([0], than: ["Read"]) { _ in ("AXGroup", [], [0]) })
+    }
+
     private let window = CGRect(x: 0, y: 0, width: 800, height: 600)
 
     /// `count` rows of `height`, one under another from `top`, window-local.

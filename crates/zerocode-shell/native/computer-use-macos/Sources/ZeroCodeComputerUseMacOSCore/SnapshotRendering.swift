@@ -155,6 +155,17 @@ public enum SnapshotRenderHeuristics {
         shouldSuppressChildren(SnapshotRenderNode(role: role, title: name))
     }
 
+    /// Whether what stands inside a link is only text its own words (`said`)
+    /// already say. `read` answers a node's role, its words and its children.
+    public static func saysNothingMore<Node>(
+        _ inside: [Node],
+        than said: [String],
+        groupsDeep: Int = 4,
+        read: (Node) -> (role: String, words: [String], children: [Node])
+    ) -> Bool {
+        false
+    }
+
     /// The rows of a list a look reads, by their places in it: its first
     /// twenty, and every one that shows in `seen`, the part of the window the
     /// list can show in. The first twenty alone were the rows a scrolled list
