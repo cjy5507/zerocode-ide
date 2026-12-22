@@ -173,6 +173,11 @@ fn every_verb_that_moves_a_login_invalidates_the_snapshot() {
         ("fn remove_codex_account(", "codex_login_moved("),
         ("fn relogin_codex_login(", "codex_login_moved("),
         ("fn logout_codex_login(", "codex_login_moved("),
+        // The bar's figure is of the login that was there until then.
+        ("fn relogin_codex_account(", "clear_codex_usage_cache("),
+        ("fn remove_codex_account(", "clear_codex_usage_cache("),
+        ("fn relogin_codex_login(", "clear_codex_usage_cache("),
+        ("fn logout_codex_login(", "clear_codex_usage_cache("),
         (
             "fn antigravity_login_moved(",
             "readiness_runtime::invalidate(AgentKind::Antigravity.slug())",

@@ -1088,6 +1088,7 @@ pub(crate) async fn relogin_codex_login(
     tauri::async_runtime::spawn_blocking(move || codex_accounts::relogin_system(&program))
         .await
         .map_err(|error| error.to_string())??;
+    clear_codex_usage_cache(state.local_data_root());
     Ok(codex_login_moved(&app, &state))
 }
 
@@ -1099,6 +1100,7 @@ pub(crate) fn logout_codex_login(
 ) -> Result<CodexAccountsReport, String> {
     let program = program_of(AgentKind::Codex)?;
     codex_accounts::logout_system(&program)?;
+    clear_codex_usage_cache(state.local_data_root());
     Ok(codex_login_moved(&app, &state))
 }
 
