@@ -799,12 +799,12 @@ mod tests {
         assert!(looped.contains("run_batch(") && looped.contains("run_recipe("));
         // A batch asks the person about its presses; a walk hands them back —
         // its steps budget no question (review, 2026-09-11). The two walks
-        // the loop owns, a recipe's and a goal's, share ONE set of roads, so
-        // the rule is read off that one block and neither can drift from it.
-        let batched =
-            &looped[looped.find("run_batch(").unwrap()..looped.find("RecipeRoads::new(").unwrap()];
-        let roads =
-            &looped[looped.find("RecipeRoads::new(").unwrap()..looped.find("run_goal(").unwrap()];
+        // the loop owns, a recipe's and a goal's, share ONE set of roads and
+        // who it asks, so the rule is read off that one block and neither can
+        // drift from it.
+        let walks = looped.find("let unwatched = command").unwrap();
+        let batched = &looped[looped.find("run_batch(").unwrap()..walks];
+        let roads = &looped[walks..looped.find("run_goal(").unwrap()];
         assert!(
             batched.contains("Asking::Person") && !batched.contains("Asking::HandBack"),
             "a batch's steps ask the person"
