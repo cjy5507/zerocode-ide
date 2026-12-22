@@ -402,7 +402,12 @@ pub(crate) fn block_after<'a>(source: &'a str, opens: &str) -> &'a str {
 /// each vendor's rules sit on its OWN row: an assertion against the whole
 /// table would pass while a rule sat on the wrong one.
 pub(crate) fn provider_row<'a>(window: &'a str, id: &str) -> &'a str {
-    let table = block_after(window, "const USAGE_STATS_PROVIDERS = [");
+    table_row(window, "const USAGE_STATS_PROVIDERS = [", id)
+}
+
+/// The same row out of whichever of the window's provider tables is named.
+pub(crate) fn table_row<'a>(window: &'a str, table: &str, id: &str) -> &'a str {
+    let table = block_after(window, table);
     let start = table
         .find(&format!("id: \"{id}\","))
         .unwrap_or_else(|| panic!("`{id}` left the usage provider table"));

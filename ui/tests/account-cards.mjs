@@ -174,6 +174,94 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
     JSON.stringify(sentences),
   );
 
+  // ---- a login is drawn the same way whichever provider it is ---------------
+  // Who it is, where it belongs, what it has used, what can be done to it. An account nobody is using says its own
+  // last reading, one that was never read says that, and the machine's own login — read by nothing but the bar —
+  // says the bar's figure while it is the chosen one, never the figure of the account that was just left.
+  const drawn = await onEach(async (one) => {
+    const { login, open, list, settled } = window.__CARD__;
+    const reading = (account, used) => ({
+      provider: one.id, session: { used_percent: used, window_minutes: 300, resets_at: null }, weekly: null,
+      fable_weekly: null, updated_at: Date.now(), error: null, status: "ok", account,
+    });
+    const plan = (active) => ({
+      mode: "off", active, decision: { kind: "stay", why: "off" }, next: null, walled: [], panes: [], token: "tok",
+      fitness: [{ id: "one", room_percent: 88, unfit: null }, { id: "two", room_percent: 66, unfit: null },
+        { id: "new", room_percent: null, unfit: "unknown" }],
+    });
+    const gauges = () => [...list(one).querySelectorAll(".account-gauge")].map((gauge) => gauge.textContent);
+    window[one.held] = { accounts: [login("one"), login("two"), login("new")], active: "one", can_add: true };
+    window.__ANSWER__[one.usage] = () => ({
+      accounts: [["one", reading("one", 12)], ["two", reading("two", 34)], ["new", null]]
+        .map(([id, usage]) => ({ id, active: id === window[one.held].active, usage, fetching: false })),
+      plan: plan(window[one.held].active ?? null), sent: 0, fetching: false,
+    });
+    window.__ANSWER__[one.figure] = () => ({ usage: reading("one", 12), fetching: false });
+    await refreshProviderUsage(usageProvider(one.id), false);
+    await open();
+    const parts = [...list(one).querySelectorAll(".account-row")].map((row) =>
+      [...row.querySelectorAll("*")].filter((node) => !node.closest("svg")).map((node) => `${node.tagName}.${node.className}`));
+    const chosen = gauges();
+
+    // Back to the machine's own login: the bar still holds the account that was left until its new reading lands.
+    let land;
+    const landed = new Promise((done) => { land = done; });
+    window.__ANSWER__[one.figure] = () => landed.then(() => ({ usage: reading(null, 47), fetching: false }));
+    list(one).querySelector(".account-pick").click();
+    await settled();
+    const left = gauges()[0];
+    land();
+    await settled();
+    const own = gauges()[0];
+    delete window.__ANSWER__[one.usage];
+    delete window.__ANSWER__[one.figure];
+    return { parts, chosen, left, own };
+  });
+  ok(
+    "a login is one row on every card: its name, its second line, its own usage and its buttons, in the same parts; an account never read says so, and the machine's own login says the bar's figure while it is chosen and never the one of the account that was left",
+    every(drawn, ({ parts, chosen, left, own }) => same(parts.slice(1), drawn.claude.parts.slice(1)) &&
+      parts.every((row) => row.filter((part) => part.includes("account-gauge")).length === 1) &&
+      same(chosen, drawn.claude.chosen) && chosen[0] === "" && chosen[1].includes("12%") && chosen[1].includes("88%") &&
+      chosen[2].includes("34%") && chosen[2].includes("66%") && chosen[3].length > 0 && !chosen[3].includes("%") &&
+      left === "" && own.includes("47%")),
+    JSON.stringify(drawn),
+  );
+
+  // ---- a press is seen where it was pressed ---------------------------------
+  // The switch behind a pick can take seconds. The pressed row says it is on its way; the mark moves only when the
+  // backend has really moved, and a second press in the meantime is not a second switch.
+  const pressed = await onEach(async (one) => {
+    const { login, open, rows, list, settled } = window.__CARD__;
+    window[one.held] = { accounts: [login("one"), login("two"), login("three")], active: "one", can_add: true };
+    await open();
+    let release;
+    const slow = new Promise((done) => { release = done; });
+    let asks = 0;
+    window.__ANSWER__[one.does.pick] = ({ id }) => {
+      asks += 1;
+      return slow.then(() => (window[one.held] = { ...window[one.held], active: id }));
+    };
+    const pick = (at) => list(one).querySelectorAll(".account-pick")[at].click();
+    const before = rows(one);
+    pick(2);
+    await settled();
+    const during = rows(one);
+    pick(3);
+    release();
+    await settled();
+    delete window.__ANSWER__[one.does.pick];
+    return { before, during, after: rows(one), asks };
+  });
+  const chosenRow = (rows) => rows.findIndex((row) => row.chosen);
+  ok(
+    "the pressed row says it is switching and the others do not, the mark waits for the backend, and a press meanwhile starts nothing",
+    every(pressed, ({ before, during, after, asks }) => asks === 1 &&
+      during.every((row, at) => (row.says !== before[at].says) === (at === 2)) &&
+      during[2].says === pressed.claude.during[2].says && during[2].says.length > 0 &&
+      chosenRow(before) === 1 && chosenRow(during) === 1 && chosenRow(after) === 2 && after[2].says === before[2].says),
+    JSON.stringify(pressed),
+  );
+
   // ---- a sign-in that ended gives its buttons back --------------------------
   // One browser is out at a time, so while it is, every button of the card that would open another is closed.
   // However it ended, they are the person's again: a row that keeps its node keeps a lock nobody takes off.

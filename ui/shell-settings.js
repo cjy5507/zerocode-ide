@@ -5585,9 +5585,21 @@ const ACCOUNT_PROVIDERS = [
     relogin: (id, hand) => invoke("relogin_claude_account", { id }, { hand }),
     resolve: (id, choice, hand) => invoke("resolve_claude_account_identity", { id, choice }, { hand }),
     remove: (id, hand) => invoke("remove_claude_account", { id }, { hand }),
-    paint: () => paintClaudeAccounts(),
     readUsage: (force) => refreshClaudeAccountUsage(force),
+    paintSwitch: () => paintAccountSwitchNote(),
+    // Where a login belongs, as its row says it, and the one word of that its
+    // short name wears.
+    seat: claudeOrganizationLabel,
     seatWord: claudePlanWord,
+    hint: () => t("settings.accounts.hint", "고른 계정의 자격 증명으로 새 claude가 실행됩니다 — 즉시 적용됩니다. 이미 떠 있는 판은 제 로그인으로 계속하고, 한도에 닿은 판만 같은 대화로 새 계정에서 이어집니다."),
+    // Nothing to press: every injury this feature has caused came from writing
+    // that home, so choosing it means the window stays out.
+    own: () => ({
+      under: t(
+        "settings.accounts.systemDefaultUnder",
+        "이 기기의 Claude 로그인을 그대로 씁니다 — 이 창은 건드리지 않습니다",
+      ),
+    }),
   },
   {
     id: "codex",
@@ -5601,10 +5613,38 @@ const ACCOUNT_PROVIDERS = [
       ? invoke("relogin_codex_account", { id }, { hand })
       : invoke("relogin_codex_login", undefined, { hand }),
     remove: (id, hand) => invoke("remove_codex_account", { id }, { hand }),
-    logout: (hand) => invoke("logout_codex_login", undefined, { hand }),
-    paint: () => paintCodexAccounts(),
     readUsage: () => refreshCodexSwitchPlan(),
+    paintSwitch: () => paintCodexSwitchNote(),
+    seat: (row) => row.workspace_label,
     seatWord: (row) => row.workspace_label,
+    hint: () => t("settings.codexAccounts.hint", "고른 계정의 CODEX_HOME으로 codex가 실행됩니다 — 새로 여는 터미널부터. 이미 열린 창은 그대로입니다."),
+    // Named when it can be named, and honest about a key login having no name
+    // to give. The two buttons are the CLI's own verbs for its own home and
+    // nothing more: a dead `~/.codex` token used to have no road out of this
+    // pane at all ("gpt쪽은 다시 로그인 지우기가 없어").
+    own: (codex) => {
+      const { system_label: who, system_kind: kind } = codex.state.report;
+      const signedIn = Boolean(who) || kind === "api-key";
+      const logout = {
+        className: "account-logout",
+        label: t("settings.accounts.logout", "로그아웃"),
+        press: () => takeOffLogin(codex, {
+          title: t("settings.accounts.logoutAsk", "이 기계의 로그인을 로그아웃할까요?"),
+          body: t(
+            "settings.accounts.logoutBody",
+            "~/.codex의 자격 증명이 지워집니다. 추가한 계정들은 그대로입니다.",
+          ),
+          confirm: t("settings.accounts.logout", "로그아웃"),
+        }, (hand) => invoke("logout_codex_login", undefined, { hand })),
+      };
+      return {
+        under: signedIn
+          ? who || t("settings.codexAccounts.systemKey", "API 키 로그인 — 이름이 없습니다")
+          : t("settings.codexAccounts.systemNone", "~/.codex에 로그인이 없습니다"),
+        alarmed: !signedIn,
+        actions: [reloginAction(codex, ""), ...(signedIn ? [logout] : [])],
+      };
+    },
   },
 ];
 
@@ -5643,7 +5683,7 @@ async function readAccounts(provider) {
   const report = await newestAnswer(provider.state, "list", provider.list);
   if (report === undefined) return;
   if (report) provider.state.report = report;
-  provider.paint();
+  paintAccounts(provider);
 }
 
 /* The truth about the TOKENS, asked of the CLI after the rows are already
@@ -5673,124 +5713,110 @@ function accountExpired({ state }, row) {
   return Boolean(row.signed_in && (said ? said.alive === false : row.login_expired));
 }
 
-function paintClaudeAccounts() {
-  const rows = claudeAccounts.report.accounts;
-  if (!rows) return;
-  const count = el("account-count");
-  const total = String(rows.length);
-  if (count.textContent !== total) count.textContent = total;
-  const host = el("account-list");
-  const counts = new Map();
-  for (const row of rows) {
-    const key = claudeLoginKey(row);
-    if (key) counts.set(key, (counts.get(key) ?? 0) + 1);
-  }
-  /* Every row this paint wants, each with the shape it is drawn from. A row
-   * whose shape did not move is the row already standing — kept, not rebuilt:
-   * the usage answer repaints this list on every beat, and the same rows made
-   * again were DOM mutations for nothing and rows whose identity was thrown
-   * away (t-7538 E1). Its gauge line is written in place below, so a figure
-   * or a countdown that moved rewrites that one line and nothing else. */
-  const wanted = [
-    // The original's 「시스템 기본값」, first and always — a ROW, not the
-    // absence of one (설정 → AI 제공자 계정, above the managed list). It is
-    // what makes the managed accounts 선택 사항: this machine's own Claude
-    // login, with this window staying out of it entirely. Somebody who wants
-    // that back should be able to click it rather than delete every account
-    // to achieve it by subtraction.
-    {
-      key: "",
-      shape: !claudeAccounts.report.active,
-      make: () => systemDefaultRow(),
-    },
-    ...rows.map((row) => {
-      const duplicate = (counts.get(claudeLoginKey(row)) ?? 0) > 1;
-      return {
-        key: row.id,
-        shape: [
-          row, claudeAccounts.verdicts.get(row.id), duplicate, row.id === claudeAccounts.report.active,
-          row.id === claudeAccounts.switching, claudeAccounts.adding,
-        ],
-        make: () => accountRow(row, duplicate),
-      };
-    }),
-  ];
-  const lines = reconcileSettingsRows(host, wanted, "accountRow");
-  for (const [i, row] of rows.entries()) {
-    const gauge = lines[i + 1].querySelector(".account-gauge");
-    const words = accountGaugeWords(row.id);
-    if (gauge && gauge.textContent !== words) gauge.textContent = words;
-  }
-  paintAccountAdd();
-  // Also recorded rather than written: which of the three sentences applies is
-  // state, so a language change has to ask again rather than replay one of them.
-  say(el("account-note"), () => accountNote(rows));
-}
-
-/* The button, and what it is allowed to say.
+/* The card: how many logins are saved, a row for each, the button, and the
+ * sentence under them.
  *
- * Three states rather than two: a machine with no `claude` cannot log in at all,
- * and a login already running must not be started twice. Both are the same
- * disabled button wearing different words — the words are the part that stops
- * somebody clicking again. */
-function paintAccountAdd() {
-  // Named for its element rather than `add`: the scanner that stops a keyed
-  // element from being written behind its key matches by VARIABLE NAME across
-  // the whole file, so a common local shadows every other one that shares it.
-  const accountAdd = el("account-add");
-  const closed = claudeAccounts.adding || !claudeAccounts.report.can_add;
-  if (accountAdd.disabled !== closed) accountAdd.disabled = closed;
-  // Said through `say` rather than written straight in. The words depend on
-  // state, so the key in the markup cannot produce them on its own — and a
-  // language change redraws a keyed element FROM its key, which would put
-  // 계정 추가 back over "signing in" while a browser flow was still open.
-  say(accountAdd, () =>
-    claudeAccounts.adding
-      ? t("settings.accounts.adding", "브라우저에서 로그인 중…")
-      : t("settings.accounts.add", "계정 추가"),
-  );
+ * A row whose facts did not move is the row already standing — kept, not
+ * rebuilt: the usage answer repaints this list on every beat, and the same rows
+ * made again were DOM mutations for nothing and rows whose identity was thrown
+ * away (t-7538 E1). What moves on its own — a figure, a countdown, a sign-in
+ * that holds the buttons — is written in place. */
+function paintAccounts(provider) {
+  const { card, state } = provider;
+  const rows = state.report.accounts;
+  if (!rows) return;
+  writeTextContent(el(`${card}-count`), String(rows.length));
+  const logins = rows.map(loginKey);
+  const wanted = [
+    ownLogin(provider),
+    ...rows.map((row, at) => savedLogin(provider, row,
+      logins[at] !== null && logins.filter((key) => key === logins[at]).length > 1)),
+  ];
+  const lines = reconcileSettingsRows(el(`${card}-list`), wanted.map((one) => (
+    { key: one.id, shape: one, make: () => accountRow(provider, one) })), "accountRow");
+  for (const [at, { id }] of wanted.entries()) {
+    writeTextContent(lines[at].querySelector(".account-gauge"), accountGaugeWords(provider, id));
+    for (const opens of lines[at].querySelectorAll(".account-relogin, .account-identity-choice")) {
+      writeDisabled(opens, state.adding);
+    }
+  }
+  // Two reasons to stay closed, a machine without the program and a login
+  // already out, and both words are state: a language change redraws a keyed
+  // element FROM its key, which would put 계정 추가 back over "signing in"
+  // while a browser was still open. So they are said, not written.
+  const accountAdd = el(`${card}-add`);
+  writeDisabled(accountAdd, state.adding || !state.report.can_add);
+  say(accountAdd, () => state.adding
+    ? t("settings.accounts.adding", "브라우저에서 로그인 중…")
+    : t("settings.accounts.add", "계정 추가"));
+  say(el(`${card}-note`), () => accountNote(provider));
+  provider.paintSwitch();
 }
 
 /* The sentence under the list. Says the thing the list cannot: why there is no
  * button, or what happens with nothing selected. */
-function accountNote(rows) {
-  if (!claudeAccounts.report.can_add) {
-    return t("settings.accounts.noProgram", "{{program}}를 PATH에서 찾지 못해 계정을 추가할 수 없습니다", { program: "claude" });
+function accountNote({ id, hint, state: { report } }) {
+  if (!report.can_add) {
+    return t("settings.accounts.noProgram", "{{program}}를 PATH에서 찾지 못해 계정을 추가할 수 없습니다", { program: id });
   }
-  if (rows.length === 0) {
+  if (report.accounts.length === 0) {
     return t("settings.accounts.none", "추가된 계정이 없습니다. 이 기계의 로그인이 그대로 쓰입니다.");
   }
-  return t("settings.accounts.hint", "고른 계정의 자격 증명으로 새 claude가 실행됩니다 — 즉시 적용됩니다. 이미 떠 있는 판은 제 로그인으로 계속하고, 한도에 닿은 판만 같은 대화로 새 계정에서 이어집니다.");
+  return hint();
 }
 
-/* One account: who it is, and the two things that can be done to it.
- *
- * The whole row selects, which is what a list of one-of-many choices should be —
- * so the only button is the destructive one. `aria-pressed` carries the
- * selection to anything not reading the check mark. */
-/* This machine's own login, as a row you can choose.
- *
- * Chosen exactly when no managed account is — a state that used to be
- * unreachable while any account existed, because the backend fell back to the
- * first one and nothing on screen could say otherwise. That is why it needs a
- * name: the way back has to be a click, not the deletion of every account until
- * subtraction arrives at it. The second line says what choosing it means in the
- * plainest terms available: the app stops taking part.
- * Behind it `use_system_claude_login` clears the selection and writes nothing,
- * anywhere; every injury this feature has caused came from writing that home. */
-function systemDefaultRow() {
-  return ownLoginRow({
-    // The report's `active` is an id the list holds or nothing at all — the
-    // backend resolves it through `active_account` before answering — so the
-    // absence of one IS this row, and no search through the rows is needed.
-    chosen: !claudeAccounts.report.active,
+/* This machine's own login, first and always — a ROW, not the absence of one:
+ * the way back to it has to be a click, not the deletion of every account until
+ * subtraction arrives at it. It is chosen exactly when no saved login is, and it
+ * has no 지우기: it is not ours to delete. */
+function ownLogin(provider) {
+  const { state } = provider;
+  return {
+    id: "",
     name: t("settings.accounts.ownLogin", "이 기계의 로그인"),
-    under: t(
-      "settings.accounts.systemDefaultUnder",
-      "이 기기의 Claude 로그인을 그대로 씁니다 — 이 창은 건드리지 않습니다",
-    ),
-    pick: () => pickAccount(accountProvider("claude"), ""),
-  });
+    chosen: !state.report.active,
+    switching: state.switching === "",
+    ...provider.own(provider),
+  };
+}
+
+/* One saved login. Both ways to change it stand on every row, whatever its
+ * state: a repair offered before it is needed costs a button, and one withheld
+ * until the CLI was asked costs the account — 지우기 + 계정 추가 throws away the
+ * directory, its settings and its place in the list (1-g15). */
+function savedLogin(provider, row, twin) {
+  const { state } = provider;
+  return {
+    id: row.id,
+    name: row.email ?? row.label,
+    twin,
+    under: accountUnder(provider, row),
+    alarmed: accountAlarmed(provider, row),
+    chosen: row.id === state.report.active,
+    switching: row.id === state.switching,
+    choices: row.pending ? [
+      ["add", t("settings.accounts.identityAdd", "새 계정으로 추가")],
+      ["apply", t("settings.accounts.identityApply", "이 행에 적용")],
+    ].map(([choice, label]) => ({
+      className: "account-identity-choice",
+      choice,
+      label,
+      press: () => signIn(provider, (hand) => provider.resolve(row.id, choice, hand), row.id),
+    })) : [],
+    actions: [reloginAction(provider, row.id), {
+      className: "account-drop",
+      label: t("settings.accounts.remove", "지우기"),
+      press: () => removeAccount(provider, row.id),
+    }],
+  };
+}
+
+function reloginAction(provider, id) {
+  return {
+    className: "account-relogin",
+    label: t("settings.accounts.relogin", "다시 로그인"),
+    press: () => signIn(provider, (hand) => provider.relogin(id, hand), id),
+  };
 }
 
 /* 로그인이 움직인 뒤의 한 손 — 골랐든, 이 기계의 로그인으로 돌아갔든, 추가하거나
@@ -5800,7 +5826,7 @@ function systemDefaultRow() {
  * 뒤에도 한 자리의 수치가 그대로인 것이 「계정 체인지를 해도 체인지 안 되는 거
  * 같아」의 정체였다 — 전환은 다른 모든 곳에서 되고 있었다. */
 function accountLoginMoved(provider) {
-  provider.paint();
+  paintAccounts(provider);
   void refreshProviderUsage(usageProvider(provider.id), true);
   void provider.readUsage(true);
   // The agent rows' 「로그인 필요」 was read off the login that just moved;
@@ -5834,7 +5860,7 @@ async function signIn(provider, ask, id = "") {
   const { state } = provider;
   if (state.adding) return;
   state.adding = true;
-  provider.paint();
+  paintAccounts(provider);
   const moved = await askAccounts(provider, ask);
   state.adding = false;
   if (!moved) {
@@ -5854,7 +5880,7 @@ async function pickAccount(provider, id) {
   const { state } = provider;
   if (state.switching !== null || id === (state.report.active ?? "")) return;
   state.switching = id;
-  provider.paint();
+  paintAccounts(provider);
   const moved = await askAccounts(provider, (hand) => provider.select(id, hand));
   state.switching = null;
   if (!moved) {
@@ -5896,226 +5922,83 @@ function removeAccount(provider, id) {
   }, (hand) => provider.remove(id, hand));
 }
 
-function claudeLoginKey(row) {
+/* Whose login a row holds, where its provider tells two of them apart by more
+ * than the address: one person in two organisations is two logins. */
+function loginKey(row) {
   const identity = row.pending ?? row;
   if (!identity.account_uuid?.trim() || !identity.organization_uuid?.trim()) return null;
   return JSON.stringify([identity.account_uuid.trim(), identity.organization_uuid.trim()]);
 }
 
-function accountRow(row, duplicate = false) {
-  const line = document.createElement("div");
-  line.className = "agent-row account-row";
-  const chosen = row.id === claudeAccounts.report.active;
-  const pick = document.createElement("button");
-  pick.className = "account-pick";
-  pick.type = "button";
-  pick.disabled = Boolean(row.pending);
-  pick.setAttribute("aria-pressed", chosen ? "true" : "false");
-  if (chosen) pick.classList.add("is-active");
-  pick.appendChild(accountMark(chosen));
-  const body = document.createElement("span");
-  body.className = "agent-row-body";
-  /* 이름과 배지는 **한 줄**이다. `agent-row-body` 는 세로 쌓기라서 배지를 그
-   * 아래 넣으면 제 줄로 떨어진다 — 원본은 이름과 배지들을 한 flex 줄에 둔다
-   * (`AccountsPane.tsx:1430`). 워크트리 카드의 `.wt-topline` 이 같은 모양이지만
-   * 공유하지 않는다: 그 클래스에는 그 카드의 규칙들이 매달려 있고, 둘을 묶으면
-   * 한쪽을 고칠 때마다 다른 쪽을 재야 한다. */
-  const top = document.createElement("span");
-  top.className = "account-topline";
-  const who = document.createElement("span");
-  who.className = "agent-row-name";
-  who.textContent = row.email;
-  top.appendChild(who);
-  if (duplicate) {
-    const badge = document.createElement("span");
-    badge.className = "account-duplicate";
-    badge.textContent = t("settings.accounts.sameLogin", "같은 로그인");
-    top.appendChild(badge);
+/* A login as a row: who it is, what it has used, and what can be done to it.
+ *
+ * The whole row picks it, which is what a list of one-of-many choices should be;
+ * `aria-pressed` carries the choice to anything not reading the check mark. A row
+ * whose directory lost its credentials stays in the list and says so — dropped
+ * silently, it would leave a person with nothing to click and no idea why.
+ *
+ * 만료된 로그인은 문장만이 아니라 **심각도를 입는다** — 원본이 행 하나에 세 번 말한다:
+ * 테두리와 배경, 이름 옆의 배지, 부제의 색(`AccountsPane.tsx:1405-1464`). 목록을
+ * 훑는 사람은 문장이 아니라 색과 모양을 읽는다. 행에는 표시 하나만 남기고 나머지는
+ * CSS가 거기서 읽는다(`.account-row.is-alarmed`). */
+function accountRow(provider, one) {
+  const line = deskElement("div", "agent-row account-row");
+  const pick = accountButton({ className: "account-pick", press: () => pickAccount(provider, one.id) });
+  const top = deskElement("span", "account-topline");
+  const body = deskElement("span", "agent-row-body");
+  const gauge = deskElement("span", "agent-row-cmd account-gauge");
+  gauge.dataset.account = one.id;
+  pick.setAttribute("aria-pressed", String(one.chosen));
+  writeClass(pick, "is-active", one.chosen);
+  top.append(deskElement("span", "agent-row-name", one.name));
+  if (one.twin) top.append(deskElement("span", "account-duplicate", t("settings.accounts.sameLogin", "같은 로그인")));
+  if (one.alarmed) {
+    line.classList.add("is-alarmed");
+    top.append(deskElement("span", "account-alarm", t("settings.accounts.needsReauth", "다시 로그인 필요")));
   }
-  body.appendChild(top);
-  const under = document.createElement("span");
-  under.className = "agent-row-cmd";
-  // 눌린 행은 그 자리에서 「전환 중…」을 입는다 — 라디오는 백엔드가 정말
-  // 움직였을 때만 옮겨 가지만, 눌렀다는 사실은 지금 보여야 한다.
-  if (row.id === claudeAccounts.switching) {
-    line.classList.add("is-switching");
-    under.textContent = t("settings.accounts.applying", "전환 중…");
-  } else {
-    under.textContent = accountUnder(row);
-  }
-  const alarm = paintAccountAlarm(line, accountAlarmed(accountProvider("claude"), row));
-  if (alarm) top.appendChild(alarm);
-  body.appendChild(under);
-  // 이 계정의 제 게이지(t-7538) — 활성 계정만이 아니라 목록의 모든 계정이
-  // 제 로그인으로 읽힌다. 읽은 적 없으면 그렇게 말한다.
-  const gauge = document.createElement("span");
-  gauge.className = "agent-row-cmd account-gauge";
-  gauge.dataset.account = row.id;
-  gauge.textContent = accountGaugeWords(row.id);
-  body.appendChild(gauge);
-  pick.appendChild(body);
-  pick.addEventListener("click", () => pickAccount(accountProvider("claude"), row.id));
-  line.appendChild(pick);
-  /* The repair, on every row — which is the original's answer
-   * (`AccountsPane.tsx:1490`: Re-authenticate and Remove stand on a row
-   * whatever its state) and, measured against the report, the right one.
-   *
-   * It used to appear only where `login_expired` had been set, and that reads
-   * as a smaller promise than it is: the verdict comes from a scan that has to
-   * have RUN, so a person looking at a row the CLI has not been asked about
-   * yet sees a healthy row with no repair on it — and the one road left is
-   * 지우기 + 계정 추가, which throws away the directory, its settings and its
-   * place in the list for what is only a dead credential (1-g15). A repair
-   * offered before it is needed costs a button; a repair withheld until we are
-   * sure costs the account. */
-  if (row.pending) {
+  // The pressed row says so where it was pressed; the radio itself moves only
+  // when the backend has really moved.
+  writeClass(line, "is-switching", one.switching);
+  const under = one.switching ? t("settings.accounts.applying", "전환 중…") : one.under;
+  body.append(top, deskElement("span", "agent-row-cmd", under), gauge);
+  pick.append(accountMark(one.chosen), body);
+  line.append(pick);
+  if (one.choices?.length) {
+    // Which login this is has to be settled before it can be chosen.
+    pick.disabled = true;
     line.classList.add("has-pending-identity");
-    const choices = document.createElement("span");
-    choices.className = "account-identity-choices";
-    for (const [choice, label] of [
-      ["add", t("settings.accounts.identityAdd", "새 계정으로 추가")],
-      ["apply", t("settings.accounts.identityApply", "이 행에 적용")],
-    ]) {
-      const button = document.createElement("button");
-      button.className = "account-identity-choice";
-      button.type = "button";
-      button.dataset.choice = choice;
-      button.textContent = label;
-      button.disabled = claudeAccounts.adding;
-      button.addEventListener("click", () => signIn(accountProvider("claude"),
-        (hand) => accountProvider("claude").resolve(row.id, choice, hand), row.id));
-      choices.appendChild(button);
+    const choices = deskElement("span", "account-identity-choices");
+    for (const choice of one.choices) {
+      const button = accountButton(choice);
+      button.dataset.choice = choice.choice;
+      choices.append(button);
     }
-    line.appendChild(choices);
+    line.append(choices);
   }
-  const again = document.createElement("button");
-  again.className = "account-relogin";
-  again.type = "button";
-  again.textContent = t("settings.accounts.relogin", "다시 로그인");
-  again.disabled = claudeAccounts.adding;
-  again.addEventListener("click", () => signIn(accountProvider("claude"),
-    (hand) => accountProvider("claude").relogin(row.id, hand), row.id));
-  line.appendChild(again);
-  const drop = document.createElement("button");
-  drop.className = "account-drop";
-  drop.type = "button";
-  drop.textContent = t("settings.accounts.remove", "지우기");
-  drop.addEventListener("click", () => removeAccount(accountProvider("claude"), row.id));
-  line.appendChild(drop);
+  line.append(...(one.actions ?? []).map(accountButton));
   return line;
+}
+
+function accountButton({ className, label, press }) {
+  const button = deskElement("button", className, label);
+  button.type = "button";
+  button.addEventListener("click", press);
+  return button;
 }
 
 /* The check on the chosen one — and a hollow ring on the rest, so the row that
  * is not chosen still shows WHERE the mark goes. A list where only one row has
  * a glyph reads as one row with a decoration. */
-/* The machine's own login as a row — for either agent that holds accounts.
- *
- * One shape because it is one idea: a row that names no managed account and
- * is chosen exactly when none of them is. It carries no 지우기 — this login is
- * not ours to delete — and only the repairs its provider's own CLI offers,
- * handed in as `actions` by the caller that knows them: Codex has `login` and
- * `logout` verbs, so its row can offer both; Claude's system login is never
- * written by this window, so its row offers none ("every injury this feature
- * has caused came from writing that home"). The two callers differ only in
- * the words, in what a click means, and in those actions. */
-function ownLoginRow({ chosen, name, under, pick: chose, alarmed = false, actions = [] }) {
-  const line = document.createElement("div");
-  line.className = "agent-row account-row";
-  const pick = document.createElement("button");
-  pick.className = "account-pick";
-  pick.type = "button";
-  pick.setAttribute("aria-pressed", chosen ? "true" : "false");
-  if (chosen) pick.classList.add("is-active");
-  pick.appendChild(accountMark(chosen));
-  const body = document.createElement("span");
-  body.className = "agent-row-body";
-  const who = document.createElement("span");
-  who.className = "agent-row-name";
-  who.textContent = name;
-  body.appendChild(who);
-  const says = document.createElement("span");
-  says.className = "agent-row-cmd";
-  says.textContent = under;
-  // 이 행에도 심각도가 온다 — 원본이 그렇게 한다(`AccountsPane.tsx:1306,1342`).
-  // 행의 표시는 그 손이 남기고(부제의 색은 CSS 가 거기서 읽는다), 배지가 앉을
-  // 이름 줄은 이 행의 모양을 아는 여기서 세운다.
-  const alarm = paintAccountAlarm(line, alarmed);
-  if (alarm) {
-    // 이름이 이미 `body` 안에 있으므로 그 자리에 줄을 세우고 이름을 그 안으로
-    // 옮긴다 — 새로 넣는 것이 아니라 **바꿔 끼우는** 것이라 순서가 그대로다.
-    const top = document.createElement("span");
-    top.className = "account-topline";
-    who.replaceWith(top);
-    top.append(who, alarm);
-  }
-  body.appendChild(says);
-  pick.appendChild(body);
-  pick.addEventListener("click", chose);
-  line.appendChild(pick);
-  for (const action of actions) {
-    const button = document.createElement("button");
-    button.className = action.className;
-    button.type = "button";
-    button.textContent = action.label;
-    if (action.hidden) button.hidden = true;
-    if (action.disabled) button.disabled = true;
-    button.addEventListener("click", action.press);
-    line.appendChild(button);
-  }
-  return line;
-}
-
 function accountMark(chosen) {
-  const mark = document.createElement("span");
-  mark.className = "account-mark";
-  if (chosen) {
-    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-    svg.setAttribute("class", "icon");
-    svg.setAttribute("aria-hidden", "true");
-    const use = document.createElementNS("http://www.w3.org/2000/svg", "use");
-    use.setAttribute("href", "#i-circle-check");
-    svg.appendChild(use);
-    mark.appendChild(svg);
-  }
+  const mark = deskElement("span", "account-mark");
+  if (chosen) mark.append(iconNode("circle-check"));
   return mark;
 }
 
-/* The second line: the organisation, or the reason this row cannot be used.
- *
- * A row whose directory lost its credentials stays in the list and says so.
- * Dropping it silently would leave a person who added an account with nothing
- * to click and no idea why. */
-/* 이 행의 로그인이 지금 쓸 수 없는 상태인가 — 두 목록이 함께 쓰는 한 판정.
- *
- * 원본은 만료된 계정 행에 **심각도를 입힌다**: 파괴색 테두리와 옅은 파괴색 배경
- * (`AccountsPane.tsx:1405-1409`), 이름 옆의 파괴색 배지 'Needs re-auth'
- * (`:1451-1462`), 그리고 부제 줄 자체가 파괴색으로 바뀐다(`:1464`). 우리 행은
- * **문장 하나로만** 말하고 있었고, 이 요구를 낸 보고는 바로 그 문장을 보면서
- * 나왔다 — 목록을 훑는 사람은 문장이 아니라 색과 모양을 읽는다.
- *
- * 두 사실을 하나로 접는다: 자격 증명이 아예 없는 것과 있는데 죽은 것의 구별은
- * 부제가 말하고(`accountUnder`), 배지는 **심각도**만 말한다 — 원본의 배지도
- * 진단이 아니라 표식 하나다.
- *
- * 기록된 발산: 원본에서 이 심각도는 **Codex 행에만** 있다(`getCodexAccountAuthWarning`
- * 이 그쪽 오라클이므로 — Claude 쪽은 섹션 배너 하나로만 말한다, `:1189-1210`).
- * 우리는 두 provider 모두에 행마다 물을 수 있는 오라클을 가지고 있어서
- * (`verify_claude_accounts`/`verify_codex_accounts`) 둘 다 입는다. */
+/* 이 로그인이 지금 쓸 수 없는 상태인가. 자격 증명이 아예 없는 것과 있는데 죽은 것의
+ * 구별은 부제가 말하고(`accountUnder`), 배지는 심각도만 말한다. */
 function accountAlarmed(provider, row) {
   return !row.signed_in || accountExpired(provider, row);
-}
-
-/* 심각도를 한 곳에서 켠다. 행에 표시만 남기고 **배지는 돌려준다**: 배지가 앉을
- * 이름 줄은 부르는 쪽이 알고, 부제의 색은 CSS 가 행의 표시로부터 읽는다
- * (`.account-row.is-alarmed .agent-row-cmd`) — 세 자리 중 둘을 한 판정에 매달아
- * 두는 것이 원본과 같은 모양이다. */
-function paintAccountAlarm(line, alarmed) {
-  if (!alarmed) return null;
-  line.classList.add("is-alarmed");
-  const badge = document.createElement("span");
-  badge.className = "account-alarm";
-  badge.textContent = t("settings.accounts.needsReauth", "다시 로그인 필요");
-  return badge;
 }
 
 // One table owns the provider's organizationType words in every account row.
@@ -6138,10 +6021,11 @@ function claudePlanWord(row) {
   return CLAUDE_ORGANIZATION_TYPES.get(kind)?.() ?? "";
 }
 
-function accountUnder(row) {
+/* The second line: where the login belongs, or the reason it cannot be used. */
+function accountUnder(provider, row) {
   if (row.pending) {
     return t("settings.accounts.identityChanged", "로그인이 바뀌었습니다: {{old}} → {{new}}", {
-      old: claudeOrganizationLabel(row), new: claudeOrganizationLabel(row.pending),
+      old: provider.seat(row), new: provider.seat(row.pending),
     });
   }
   if (!row.signed_in) {
@@ -6150,12 +6034,11 @@ function accountUnder(row) {
   // A directory that can still name somebody whose TOKEN has died: the CLI
   // prints the cached identity in its banner and `Please run /login` in the
   // same breath, which is how "로그인이 되어 있는데 안 되어 있다고 나온다" was
-  // reported (2026-08-14). Only a scan can know this, so it is said only when
-  // one has run as this account.
-  if (accountExpired(accountProvider("claude"), row)) {
+  // reported (2026-08-14).
+  if (accountExpired(provider, row)) {
     return t("settings.accounts.expired", "로그인이 만료되었습니다 — 다시 로그인하세요");
   }
-  return [claudeOrganizationLabel(row), accountEnding(accountProvider("claude"), row)].filter(Boolean).join(" · ");
+  return [provider.seat(row), accountEnding(provider, row)].filter(Boolean).join(" · ");
 }
 
 /* A login's last days, said before they run out. An account nobody is using
@@ -6195,12 +6078,17 @@ function accountEnding({ state }, row) {
 let harnessSettings = null;
 let harnessStatus = null;
 
-function accountUsageRow(id) {
-  return claudeAccounts.usage?.accounts?.find((row) => row.id === id) ?? null;
+/* 한 로그인의 사용량으로 마지막에 읽은 것. 이 기계의 로그인은 계정별 답에 줄이 없다 —
+ * 그것만 따로 읽지 않는다. 고른 동안은 막대가 읽은 것이 곧 그 로그인의 것이고, 막대가
+ * 아직 앞 계정의 숫자를 들고 있으면(`usage.account`) 그 숫자는 남의 것이다. */
+function accountReading({ id: provider, state }, id) {
+  if (id) return state.usage?.accounts?.find((row) => row.id === id) ?? null;
+  const bar = usageProvider(provider).read();
+  return state.report.active || bar.usage?.account ? null : bar;
 }
 
-function accountFitness(id) {
-  return claudeAccounts.usage?.plan?.fitness?.find((row) => row.id === id) ?? null;
+function accountFitness({ state }, id) {
+  return state.usage?.plan?.fitness?.find((row) => row.id === id) ?? null;
 }
 
 /* 새 표면(상태 바·제안 줄·토스트)이 계정을 부르는 이름 — 자리 낱말(요금제, 워크스페이스)과
@@ -6259,8 +6147,8 @@ function paintBarAccountChip(chipId, id, shortWords, tip) {
 /* 한 계정이 지금 쓴 몫 — 그 계정 자신의 로그인으로 읽은 것에서 가장 많이 쓴 창,
  * 막대가 고르는 것과 같은 `tightestUsage`. 읽은 것이 없으면 null: 0%로 감추지
  * 않는다. */
-function accountUsedPercent(id) {
-  const usage = accountUsageRow(id)?.usage ?? null;
+function accountUsedPercent(provider, id) {
+  const usage = accountReading(provider, id)?.usage ?? null;
   const tight = usage ? tightestUsage(usage) : null;
   return tight ? Math.round(tight.window.used_percent) : null;
 }
@@ -6303,9 +6191,9 @@ function paneAccountWords(term) {
       tip: t("usage.paneAccountUnknownTip", "이 판이 어느 계정으로 떴는지 창이 적어 두지 않았습니다 — 계정 전환이 이 판을 옮기지 않습니다"),
     };
   }
-  const used = accountUsedPercent(pane.account);
-  const figure = used == null ? t("usage.paneAccountUnread", "읽지 못함") : `${used}%`;
   const claude = accountProvider("claude");
+  const used = accountUsedPercent(claude, pane.account);
+  const figure = used == null ? t("usage.paneAccountUnread", "읽지 못함") : `${used}%`;
   const account = accountShortId(claude, pane.account);
   const current = pane.account === plan.active;
   const head = current
@@ -6344,12 +6232,14 @@ function paintClaudeBarAccount() {
   );
 }
 
-/* 한 계정의 게이지 낱말: 창마다 「이름 N% · 리셋까지」, 뒤에 표의 판정(남은 몫·
- * 한도·읽지 못함·오래됨·거절). 숫자는 백엔드의 것이고 여기서는 낱말만 고른다. */
-function accountGaugeWords(id) {
-  const held = accountUsageRow(id);
-  const fit = accountFitness(id);
-  const usage = held?.usage ?? null;
+/* 한 로그인의 게이지 낱말: 창마다 「이름 N% · 리셋까지」, 뒤에 표의 판정(남은 몫·
+ * 한도·읽지 못함·오래됨·거절). 숫자는 백엔드의 것이고 여기서는 낱말만 고른다. 읽은 적
+ * 없으면 그렇게 말하고, 물음이 나가 있으면 「…」다. */
+function accountGaugeWords(provider, id) {
+  const held = accountReading(provider, id);
+  if (!held) return id ? "…" : "";
+  const fit = accountFitness(provider, id);
+  const { usage } = held;
   const parts = [];
   for (const [key, label] of [
     ["session", t("settings.accounts.gaugeSession", "세션")],
@@ -6368,21 +6258,22 @@ function accountGaugeWords(id) {
   else if (usage?.status === "login_expired") parts.push(t("settings.accounts.gaugeLoginExpired", "로그인 만료 — 다시 로그인"));
   else if (fit?.unfit === "blocked") parts.push(t("settings.accounts.gaugeBlocked", "한도"));
   else if (fit?.unfit === "stale") parts.push(t("settings.accounts.gaugeStale", "오래됨"));
-  else if (fit?.unfit || !usage) parts.push(t("settings.accounts.gaugeUnknown", "읽지 못함"));
+  else if (!usage) parts.push(t("settings.accounts.gaugeUnread", "아직 읽은 기록 없음"));
+  else if (fit?.unfit) parts.push(t("settings.accounts.gaugeUnknown", "읽지 못함"));
   else if (typeof fit?.room_percent === "number") {
     parts.push(t("settings.accounts.gaugeRoom", "남은 몫 {{room}}%", { room: fit.room_percent }));
   }
-  const picked = accountPickedWords(id);
+  const picked = accountPickedWords(provider, id);
   if (picked) parts.push(picked);
-  if (held?.fetching) parts.push("…");
+  if (held.fetching) parts.push("…");
   return parts.join(" · ");
 }
 
 /* 사람이 직접 고른 계정 행의 한 마디(t-80303): 몇 시에 골랐고 한도까지 그대로 둔다는 것.
  * 고른 계정은 90%를 넘어야 상태 바와 안내 줄이 말하므로, 그 아래에서는 이 줄만이 고름이
  * 기억되고 있음을 보인다. 자동 전환이 꺼져 있으면 아무것도 옮기지 않으니 말하지 않는다. */
-function accountPickedWords(id) {
-  const plan = claudeAccounts.usage?.plan ?? null;
+function accountPickedWords({ state }, id) {
+  const plan = state.usage?.plan ?? null;
   if (!plan || plan.mode === "off" || plan.active !== id || !plan.picked_at_ms) return "";
   return t("settings.accounts.pickedAt", "{{when}}에 직접 고름 · 한도까지 유지", {
     when: pickedMomentWords(plan.picked_at_ms),
@@ -6543,7 +6434,7 @@ function paintClaudeNext() {
   } else if (decision.kind === "switch") {
     parts.push(t("usage.nextSwitch", "→ {{account}} {{room}}%", {
       account: accountBadge(claude, decision.to),
-      room: accountFitness(decision.to)?.room_percent ?? "?",
+      room: accountFitness(claude, decision.to)?.room_percent ?? "?",
     }));
   } else if (decision.why === "unread") {
     parts.push(t("usage.nextUnread", "사용량 읽지 못함"));
@@ -6592,8 +6483,7 @@ async function refreshClaudeAccountUsage(force = false) {
   }
   claudeAccounts.usage = report ?? null;
   claudeAccounts.mode = report?.plan?.mode ?? claudeAccounts.mode;
-  paintClaudeAccounts();
-  paintAccountSwitchNote();
+  paintAccounts(accountProvider("claude"));
   paintClaudeNext();
   paintClaudeBarAccount();
   // Each Claude pane's row says its own account and share (t-46106); the
@@ -6915,74 +6805,8 @@ async function refreshCodexSwitchPlan() {
     codexAccounts.planError = true;
     showError(String(error));
   }
-  paintCodexSwitchNote();
+  paintAccounts(accountProvider("codex"));
   return codexAccounts.usage.plan;
-}
-
-function paintCodexAccounts() {
-  const rows = codexAccounts.report.accounts;
-  if (!rows) return;
-  writeTextContent(el("codex-account-count"), String(rows.length));
-  const host = el("codex-account-list");
-  // The machine's own login first, always — it is what runs when nothing is
-  // chosen, and a list that only shows the managed homes cannot say that.
-  reconcileSettingsRows(host, [
-    { key: "", shape: [!codexAccounts.report.active, codexAccounts.report.system_label, codexAccounts.report.system_kind, codexAccounts.adding], make: codexSystemRow },
-    ...rows.map(row => ({ key: row.id, shape: [row, codexAccounts.verdicts.get(row.id), row.id === codexAccounts.report.active, codexAccounts.adding], make: () => codexAccountRow(row) })),
-  ]);
-  paintCodexAccountAdd();
-  say(el("codex-account-note"), () => codexAccountNote(rows));
-  paintCodexSwitchNote();
-}
-
-function paintCodexAccountAdd() {
-  const codexAdd = el("codex-account-add");
-  writeDisabled(codexAdd, codexAccounts.adding || !codexAccounts.report.can_add);
-  say(codexAdd, () =>
-    codexAccounts.adding
-      ? t("settings.accounts.adding", "브라우저에서 로그인 중…")
-      : t("settings.accounts.add", "계정 추가"),
-  );
-}
-
-function codexAccountNote(rows) {
-  if (!codexAccounts.report.can_add) {
-    return t("settings.accounts.noProgram", "{{program}}를 PATH에서 찾지 못해 계정을 추가할 수 없습니다", { program: "codex" });
-  }
-  if (rows.length === 0) {
-    return t("settings.accounts.none", "추가된 계정이 없습니다. 이 기계의 로그인이 그대로 쓰입니다.");
-  }
-  return t("settings.codexAccounts.hint", "고른 계정의 CODEX_HOME으로 codex가 실행됩니다 — 새로 여는 터미널부터. 이미 열린 창은 그대로입니다.");
-}
-
-/* The machine's own login as a row. Named when it can be named, and honest
- * about a key login having no name to give. */
-function codexSystemRow() {
-  const signedOut = codexSystemSignedOut();
-  return ownLoginRow({
-    chosen: !codexAccounts.report.active,
-    name: t("settings.accounts.ownLogin", "이 기계의 로그인"),
-    under: codexSystemUnder(),
-    alarmed: signedOut,
-    pick: () => pickAccount(accountProvider("codex"), ""),
-    // The CLI's own two verbs for its own home, and nothing more: a dead
-    // `~/.codex` token used to have no road out of this pane at all
-    // ("gpt쪽은 다시 로그인 지우기가 없어").
-    actions: [
-      {
-        className: "account-relogin",
-        label: t("settings.accounts.relogin", "다시 로그인"),
-        disabled: codexAccounts.adding,
-        press: () => signIn(accountProvider("codex"), (hand) => accountProvider("codex").relogin("", hand)),
-      },
-      {
-        className: "account-logout",
-        label: t("settings.accounts.logout", "로그아웃"),
-        hidden: signedOut,
-        press: () => logoutCodexLogin(),
-      },
-    ],
-  });
 }
 
 async function applyCodexAccountSwitch(token, hand = handNow()) {
@@ -7020,93 +6844,6 @@ async function applyCodexAccountSwitch(token, hand = handNow()) {
   codexAccounts.applying = false;
   accountLoginMoved(accountProvider("codex"));
   saySwitch(accountProvider("codex"), { to: nextPlan?.active ?? codexAccounts.report.active });
-}
-
-/* The managed homes stay exactly as they are; what goes is the credential every
- * terminal without a chosen account runs on. */
-function logoutCodexLogin() {
-  const codex = accountProvider("codex");
-  return takeOffLogin(codex, {
-    title: t("settings.accounts.logoutAsk", "이 기계의 로그인을 로그아웃할까요?"),
-    body: t(
-      "settings.accounts.logoutBody",
-      "~/.codex의 자격 증명이 지워집니다. 추가한 계정들은 그대로입니다.",
-    ),
-    confirm: t("settings.accounts.logout", "로그아웃"),
-  }, codex.logout);
-}
-
-/* 이 기계의 codex 로그인이 아예 없는가.
- *
- * 문장과 심각도가 **같은 판정**을 읽어야 한다. 원본도 그 행에 파괴색을 입히고
- * (`AccountsPane.tsx:1306`) 부제까지 파괴색으로 돌린다(`:1342`) — 관리 계정 행과
- * 같은 대우다. 조건을 두 곳에 쓰면 언젠가 한쪽만 고쳐진다. */
-function codexSystemSignedOut() {
-  return !codexAccounts.report.system_label && codexAccounts.report.system_kind !== "api-key";
-}
-
-function codexSystemUnder() {
-  if (codexSystemSignedOut()) {
-    return t("settings.codexAccounts.systemNone", "~/.codex에 로그인이 없습니다");
-  }
-  if (codexAccounts.report.system_label) return codexAccounts.report.system_label;
-  return t("settings.codexAccounts.systemKey", "API 키 로그인 — 이름이 없습니다");
-}
-
-function codexAccountRow(row) {
-  const line = document.createElement("div");
-  line.className = "agent-row account-row";
-  const chosen = row.id === codexAccounts.report.active;
-  const pick = document.createElement("button");
-  pick.className = "account-pick";
-  pick.type = "button";
-  pick.setAttribute("aria-pressed", chosen ? "true" : "false");
-  if (chosen) pick.classList.add("is-active");
-  pick.appendChild(accountMark(chosen));
-  const body = document.createElement("span");
-  body.className = "agent-row-body";
-  const top = document.createElement("span");
-  top.className = "account-topline";
-  const who = document.createElement("span");
-  who.className = "agent-row-name";
-  who.textContent = row.label;
-  top.appendChild(who);
-  body.appendChild(top);
-  const under = document.createElement("span");
-  under.className = "agent-row-cmd";
-  // 세 갈래, `accountUnder` 와 같은 결: 자격 증명이 아예 없다 / 있는데 죽었다 /
-  // 살아 있다. 가운데가 이 조각이 낸 것이다 — 죽은 토큰이 워크스페이스 라벨을
-  // 달고 정상 행으로 앉아 있었다.
-  under.textContent = !row.signed_in
-    ? t("settings.accounts.signedOut", "로그인이 없습니다 — 다시 로그인하세요")
-    : accountExpired(accountProvider("codex"), row)
-      ? t("settings.accounts.expired", "로그인이 만료되었습니다 — 다시 로그인하세요")
-      : (row.workspace_label ?? "");
-  const alarm = paintAccountAlarm(line, accountAlarmed(accountProvider("codex"), row));
-  if (alarm) top.appendChild(alarm);
-  body.appendChild(under);
-  pick.appendChild(body);
-  pick.addEventListener("click", () => pickAccount(accountProvider("codex"), row.id));
-  line.appendChild(pick);
-  // The same repair as the Claude half, and for the sharper version of the
-  // same reason: this provider had NO road out of a dead token at all, so
-  // deleting the account was the only one — and a Codex home carries the
-  // `AGENTS.md` and the settings that were brought into it.
-  const again = document.createElement("button");
-  again.className = "account-relogin";
-  again.type = "button";
-  again.textContent = t("settings.accounts.relogin", "다시 로그인");
-  again.disabled = codexAccounts.adding;
-  again.addEventListener("click", () => signIn(accountProvider("codex"),
-    (hand) => accountProvider("codex").relogin(row.id, hand), row.id));
-  line.appendChild(again);
-  const drop = document.createElement("button");
-  drop.className = "account-drop";
-  drop.type = "button";
-  drop.textContent = t("settings.accounts.remove", "지우기");
-  drop.addEventListener("click", () => removeAccount(accountProvider("codex"), row.id));
-  line.appendChild(drop);
-  return line;
 }
 
 el("codex-autoswitch").addEventListener("change", async (event) => {
@@ -7243,7 +6980,7 @@ function antigravityGaugeWords(row) {
   } else if (!usage) {
     parts.push(
       row.id === antigravityAccountReport.active
-        ? t("settings.antigravityAccounts.gaugeUnread", "아직 읽은 기록 없음")
+        ? t("settings.accounts.gaugeUnread", "아직 읽은 기록 없음")
         : t("settings.antigravityAccounts.gaugeCachedPending", "전환 시 갱신"),
     );
   }
@@ -7729,9 +7466,8 @@ function paintCliLogins() {
 
 /* One provider as a row: the CLI's name, who is signed in (or why nobody
  * is), and the verbs this machine can take. The classes the three cards
- * above wear, so the pane reads as one list. Not `ownLoginRow`: that row is
- * a radio — chosen exactly when no managed account is — and there is
- * nothing to choose here. */
+ * above wear, so the pane reads as one list. Not `accountRow`: that row is
+ * a radio, and there is nothing to choose here. */
 function cliLoginRow(row) {
   const line = document.createElement("div");
   line.className = "agent-row account-row";
@@ -10072,8 +9808,7 @@ function paintLocaleChoice(code, { refresh = true, persist = true } = {}) {
   // `applyLocale` cannot reach their source keys after they exist.
   paintAgents();
   if (!settingsView.hidden && settingsPane === "provider-accounts") {
-    paintClaudeAccounts();
-    paintCodexAccounts();
+    for (const provider of ACCOUNT_PROVIDERS) paintAccounts(provider);
     paintAntigravityAccounts();
     paintCliLogins();
   }

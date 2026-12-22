@@ -21921,14 +21921,14 @@ mod tests {
     #[test]
     fn the_machine_login_row_offers_what_its_cli_offers() {
         let window = window_source();
-        let codex = block_after(window, "function codexSystemRow() {");
+        let codex = table_row(window, "const ACCOUNT_PROVIDERS = [", "codex");
         assert!(
-            codex.contains("className: \"account-relogin\"")
+            codex.contains("reloginAction(codex, \"\")")
                 && codex.contains("className: \"account-logout\"")
                 && !codex.contains("account-drop"),
             "the Codex system row lost a repair or grew a 지우기:\n{codex}"
         );
-        let claude = block_after(window, "function systemDefaultRow() {");
+        let claude = table_row(window, "const ACCOUNT_PROVIDERS = [", "claude");
         assert!(
             !claude.contains("actions:"),
             "the Claude system row grew an action this window may not take:\n{claude}"
@@ -21939,10 +21939,9 @@ mod tests {
         ] {
             assert!(window.contains(road), "the window no longer walks {road}");
         }
-        let logging_out = block_after(window, "function logoutCodexLogin() {");
         assert!(
-            logging_out.contains("takeOffLogin("),
-            "logging the machine's login out no longer asks first:\n{logging_out}"
+            codex.contains("takeOffLogin(codex, {"),
+            "logging the machine's login out no longer asks first:\n{codex}"
         );
         let accounts = include_str!("../../src/codex_accounts.rs");
         assert!(
@@ -26593,8 +26592,7 @@ mod tests {
         // first, and a login already open cannot be started a second time.
         let row = block_after(window, "function accountRow(");
         assert!(
-            row.contains("aria-pressed")
-                && row.contains("pickAccount(accountProvider(\"claude\"), row.id)"),
+            row.contains("aria-pressed") && row.contains("pickAccount(provider, one.id)"),
             "an account row stopped carrying the choice it represents:\n{row}"
         );
         let removal = block_after(window, "function removeAccount(");
@@ -26607,12 +26605,12 @@ mod tests {
             "removing an account — which deletes a login off the machine — no \
              longer asks, or treats an answer that is not yes as yes:\n{removal}\n{taking}"
         );
-        let button = block_after(window, "function paintAccountAdd(");
+        let card = block_after(window, "function paintAccounts(");
         assert!(
-            button.contains("claudeAccounts.adding || !claudeAccounts.report.can_add")
-                && button.contains("say("),
+            card.contains("state.adding || !state.report.can_add")
+                && card.contains("say(accountAdd, "),
             "the add button no longer refuses a second login or a machine with \
-             no claude, or writes its words behind its own key:\n{button}"
+             no claude, or writes its words behind its own key:\n{card}"
         );
     }
 
@@ -29300,10 +29298,12 @@ mod tests {
             "an empty Codex selection falls back to a row instead of meaning \
              the machine's own login:\n{choosing}"
         );
-        // And the window draws that state as a row somebody can pick.
+        // And the window draws that state as a row somebody can pick: first on
+        // every card, under the id no saved login has.
+        let own = block_after(window, "function ownLogin(");
         assert!(
-            window.contains("pickAccount(accountProvider(\"codex\"), \"\")"),
-            "there is no way back to the machine's own Codex login"
+            own.contains("id: \"\"") && own.contains("chosen: !state.report.active"),
+            "there is no way back to the machine's own Codex login:\n{own}"
         );
 
         // A key login is a login. `auth.json` may hold an `OPENAI_API_KEY`

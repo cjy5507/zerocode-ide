@@ -813,7 +813,7 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
     };
     const saved = locale;
     setLocale("en", { refresh: false, persist: false });
-    paintClaudeAccounts();
+    paintAccounts(accountProvider("claude"));
     const en = read();
     setLocale(saved, { refresh: false, persist: false });
     delete window.__ANSWER__.verify_claude_accounts;
@@ -991,7 +991,7 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
     await page.waitForFunction((token) => accountProvider("codex").state.usage.plan?.token === token, token);
   };
   const expiration = (id = "codex-beta-2222") => page.evaluate((id) => {
-    const row = document.querySelector(`#codex-account-list [data-settings-row="${id}"]`);
+    const row = document.querySelector(`#codex-account-list [data-account-row="${id}"]`);
     return {
       alarm: row.classList.contains("is-alarmed") && Boolean(row.querySelector(".account-alarm")),
       expired: row.querySelector(".agent-row-cmd").textContent === t("settings.accounts.expired", "로그인이 만료되었습니다 — 다시 로그인하세요"),
@@ -1191,7 +1191,7 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
     window.__CODEX_SWITCH_PLAN__ = plan;
     return refreshAccounts(accountProvider("codex"));
   }, { accounts: codexAccounts, plan: codexPlan("ask", codexSwitchDecision, "tok-codex-accept-2"), third });
-  await page.waitForSelector(`#codex-account-list [data-settings-row="${third}"] .account-alarm`);
+  await page.waitForSelector(`#codex-account-list [data-account-row="${third}"] .account-alarm`);
   const beforeAccept = await expiration(third);
   await page.click("#codex-switch-now");
   await page.waitForFunction(() => !accountProvider("codex").state.applying &&

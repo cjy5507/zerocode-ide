@@ -7936,7 +7936,7 @@ await test("provider marks share requests, keep offline initials, and leave unch
       const hosts = ["cli-login-list", "codex-account-list", "agent-installed", "agent-available"].map(el);
       const watch = new MutationObserver(() => {});
       for (const host of hosts) watch.observe(host, { childList: true, subtree: true, attributes: true });
-      paintCliLogins(); paintCodexAccounts(); paintAgents();
+      paintCliLogins(); paintAccounts(accountProvider("codex")); paintAgents();
       const mutations = watch.takeRecords().length;
       watch.disconnect();
       return mutations;
@@ -18948,7 +18948,7 @@ await test("Claude rows distinguish organization types and badge only identical 
       { ...base, id: "other", account_uuid: "other-person", organization_uuid: "personal", organization_type: "claude_pro" },
       { ...base, id: "unknown", account_uuid: null, organization_uuid: null, organization_type: "claude_free" },
     ] };
-    paintClaudeAccounts();
+    paintAccounts(accountProvider("claude"));
     return [...document.querySelectorAll("#account-list .account-row")].slice(1).map((row) => ({
       under: row.querySelector(".agent-row-cmd").textContent,
       duplicate: !!row.querySelector(".account-duplicate"),
@@ -18971,7 +18971,7 @@ await test("a Claude plan's own name goes before the type word in the row and th
     ] };
     const held = accountProvider("claude").state.usage;
     accountProvider("claude").state.usage = { accounts: [{ id: "ultra", organization_type: "claude_max", plan_display_name: "Ultra", active: true, usage: null, fetching: false }] };
-    paintClaudeAccounts();
+    paintAccounts(accountProvider("claude"));
     const rows = [...document.querySelectorAll("#account-list .account-row")].slice(1);
     const said = {
       under: rows.map((row) => row.querySelector(".agent-row-cmd").textContent),
