@@ -40,7 +40,7 @@ use serde::{Deserialize, Serialize};
 use zerocode_core::account::{AccountSelection, ClaudeAccount, ClaudeIdentity, duplicate_of};
 use zerocode_core::process_tree::{Ran, run_bounded};
 
-use crate::account_store::{self, write_private};
+use crate::account_store::{self, PENDING_LOGIN_DIR, write_private};
 
 pub(crate) const ACCOUNT_STORE_FILE: &str = "claude-accounts.json";
 pub(crate) const MANAGED_ACCOUNTS_DIR: &str = "claude-accounts";
@@ -2570,8 +2570,6 @@ pub fn relogin_account(
     let _ = std::fs::remove_dir_all(&attempt);
     Ok(current)
 }
-
-const PENDING_LOGIN_DIR: &str = "pending-login";
 
 /// Copy only the login, retaining the target's conversations and settings.
 fn copy_login(from: &Path, into: &Path) -> Result<(), String> {

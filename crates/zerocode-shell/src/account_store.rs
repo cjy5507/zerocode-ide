@@ -23,6 +23,10 @@ pub(crate) fn write(file: &Path, held: &impl Serialize) -> Result<(), String> {
     write_private(file, &text)
 }
 
+/// The folder beside a login's own where signing in again lands, until it is
+/// known whose login came.
+pub(crate) const PENDING_LOGIN_DIR: &str = "pending-login";
+
 /// Write a file only its owner can read, and the folders on the way to it.
 ///
 /// Through `durable_file`, which already carries the platform difference this

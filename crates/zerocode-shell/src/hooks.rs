@@ -2007,34 +2007,11 @@ fn sync_agent_auth_inner(
     let runtime = crate::codex_accounts::runtime_home(local_data_root);
     let record = crate::codex_accounts::read_runtime_record(&runtime);
     let store = crate::codex_accounts::read_store(config_root);
-    let active_id = record.account.as_deref().or_else(|| {
-        zerocode_core::codex_account::active_account(&store.accounts, &store.selection)
-            .map(|a| a.id.as_str())
-    });
-    if let Some(account_id) = active_id {
-        // A managed account is active: any refreshed token inside the runtime
-        // home belongs to THAT account's managed storage, not ~/.codex.
-        // Sync back to the account's home instead of touching ~/.codex.
-        let runtime_auth = runtime.join(crate::codex_accounts::AUTH_FILE);
-        if let Ok(curr) = std::fs::read_to_string(&runtime_auth)
-            && record.written.as_deref() != Some(&curr)
-            && crate::codex_accounts::signed_in_content(&curr)
-            && let Some(managed_home) =
-                crate::codex_accounts::account_home(local_data_root, account_id)
-        {
-            // The same direction rule the launch road keeps: only a provably
-            // fresher stored copy stops this write. A rotating refresh token
-            // has one live branch, and saving the older one over it is a
-            // logout with a delay on it (t-5777).
-            let account_auth = managed_home.join(crate::codex_accounts::AUTH_FILE);
-            let held = std::fs::read_to_string(&account_auth).ok();
-            if !held
-                .as_deref()
-                .is_some_and(|held| crate::codex_accounts::runtime_copy_wins(held, &curr))
-            {
-                let _ = std::fs::write(&account_auth, &curr);
-            }
-        }
+    let chosen = zerocode_core::codex_account::active_account(&store.accounts, &store.selection);
+    if record.account.is_some() || chosen.is_some() {
+        // A managed account is active: a token renewed inside the runtime home
+        // is a managed account's, and `~/.codex` is not touched.
+        crate::codex_accounts::take_back(&store, &record, &runtime);
         return Ok(Some(
             zerocode_hookd::codex_runtime_auth::AuthSync::Unchanged,
         ));
@@ -3512,7 +3489,13 @@ pub(crate) mod tests {
         std::fs::write(
             root.path().join(crate::codex_accounts::ACCOUNT_STORE_FILE),
             serde_json::json!({
-                "accounts": [{ "id": "account-a", "home_dir": managed, "added_at": 0 }],
+                "accounts": [{
+                    "id": "account-a",
+                    "email": "person@example.com",
+                    "provider_account_id": "00000000-0000-0000-0000-00000000000a",
+                    "home_dir": managed,
+                    "added_at": 0
+                }],
                 "active": "account-a"
             })
             .to_string(),

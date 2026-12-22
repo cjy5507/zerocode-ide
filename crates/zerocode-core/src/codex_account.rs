@@ -28,9 +28,9 @@
 //!
 //! This module is the pure part: identity out of an `auth.json`, and which
 //! account is chosen. The directories, the login subprocess, the launch's
-//! environment and the storage are the shell's. **No credential is ever read for anything
-//! but the name** — the access and refresh tokens are not parsed, not kept, and
-//! not returned.
+//! environment and the storage are the shell's. **No credential is ever read
+//! for anything but the name** — the access and refresh tokens are not parsed,
+//! not kept, and not returned.
 
 use serde::{Deserialize, Serialize};
 
@@ -173,6 +173,16 @@ pub struct CodexAccount {
 }
 
 impl CodexAccount {
+    /// Whether `who` signed in as this row. The account id tells one person's
+    /// workspaces apart — a token often names none — and the address tells
+    /// apart two people of one workspace. A key login says neither, so a row
+    /// made with a key is matched by any key.
+    pub fn is_login(&self, who: &CodexIdentity) -> bool {
+        let address = |one: &Option<String>| one.as_deref().map(str::to_ascii_lowercase);
+        self.provider_account_id == who.provider_account_id
+            && address(&self.email) == address(&who.email)
+    }
+
     /// What a row says. An account with no email is named by its workspace, and
     /// failing that by the key it signed in with — never by nothing.
     pub fn label(&self) -> String {
@@ -188,33 +198,16 @@ impl CodexAccount {
     }
 }
 
-/// Is this login already here?
-///
-/// By email AND workspace when there is an email — one person's personal and
-/// work logins share an address, which is the case the second half exists for.
-/// An API-key login has neither, so it is matched by its provider account id
-/// and otherwise treated as new.
+/// The row this login belongs to ([`CodexAccount::is_login`]). A key login
+/// names nobody, so nothing says it is already here.
 pub fn duplicate_of<'a>(
     accounts: &'a [CodexAccount],
     identity: &CodexIdentity,
 ) -> Option<&'a CodexAccount> {
-    let same = |left: Option<&str>, right: Option<&str>| {
-        left.map(|one| one.trim().to_ascii_lowercase())
-            == right.map(|one| one.trim().to_ascii_lowercase())
-    };
-    if let Some(email) = identity.email.as_deref() {
-        return accounts.iter().find(|account| {
-            same(account.email.as_deref(), Some(email))
-                && same(
-                    account.workspace_label.as_deref(),
-                    identity.workspace_label.as_deref(),
-                )
-        });
+    if identity.email.is_none() && identity.provider_account_id.is_none() {
+        return None;
     }
-    let id = identity.provider_account_id.as_deref()?;
-    accounts
-        .iter()
-        .find(|account| same(account.provider_account_id.as_deref(), Some(id)))
+    accounts.iter().find(|account| account.is_login(identity))
 }
 
 /// Which account the next launch runs as.
@@ -372,12 +365,23 @@ mod tests {
             duplicate_of(&held, &same).is_some(),
             "an address is not case-sensitive"
         );
+        // A token often names no workspace; its account id still tells them apart.
         let other = CodexIdentity {
             email: Some("dev@example.com".into()),
-            workspace_label: Some("Personal".into()),
+            workspace_label: None,
             provider_account_id: Some("acct-2".into()),
         };
         assert!(duplicate_of(&held, &other).is_none());
+        let mut nameless = held;
+        nameless[0].workspace_label = None;
+        assert!(duplicate_of(&nameless, &other).is_none());
+        // Two people of one workspace are two logins, and a key is nobody's.
+        let colleague = CodexIdentity {
+            email: Some("other@example.com".into()),
+            ..same.clone()
+        };
+        assert!(duplicate_of(&nameless, &colleague).is_none());
+        assert!(duplicate_of(&nameless, &CodexIdentity::default()).is_none());
     }
 
     #[test]
