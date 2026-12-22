@@ -31148,21 +31148,61 @@ mod walk_answer_words {
     }
 
     #[test]
-    fn a_walk_whose_rows_gave_no_reason_invents_none() {
-        // `off` answers with no steps at all, and a walk that gave up has
-        // rows that say so without a reason on them: neither gets a dash
-        // with nothing after it.
+    fn a_walk_with_no_row_to_read_invents_no_reason() {
         assert_eq!(
             goal_text(&answered(0, false, json!([]))),
             "press Continue: not reached after 0 press(es)"
         );
-        assert_eq!(
-            goal_text(&answered(
-                0,
-                false,
-                json!([{ "outcome": "answered", "chosen": "give_up", "routeUse": "fallback" }]),
-            )),
-            "press Continue: not reached after 0 press(es)"
+    }
+
+    /// A walk that stopped says why in the word its last row gives, and what
+    /// to do about it, so the answer needs no `--json` to go on from. Reasons
+    /// of the steps before the last are not why it stopped.
+    #[test]
+    fn a_walk_that_stopped_says_why_by_its_last_row() {
+        use zerocode_core::computer_use::walk_words as words;
+        let after = |steps: serde_json::Value| {
+            let said = goal_text(&answered(0, false, steps));
+            said.strip_prefix("press Continue: not reached after 0 press(es)")
+                .expect("the count first")
+                .to_string()
+        };
+        for (row, why) in [
+            (
+                json!({ "outcome": "answered", "chosen": "give_up", "routeUse": "fallback" }),
+                " — give_up (the judge saw no way on from this screen)",
+            ),
+            (
+                json!({ "outcome": "answered", "barred": "low_confidence", "pressed": false }),
+                " — low_confidence (the judge was not sure; look and press the next one yourself)",
+            ),
+            (
+                json!({ "outcome": crate::systemone::TIMEOUT }),
+                " — timeout (the judge did not answer; press the next one yourself)",
+            ),
+            (
+                json!({ "outcome": "answered", "reason": words::PRESS_HELD, "pressed": false }),
+                " — press_held (the control says it pays, moves money or deletes; \
+                 the walk leaves it to you and the person)",
+            ),
+            (
+                json!({ "outcome": "answered", "pressed": true, "recheck": false }),
+                " — steps_spent (--steps N allows more)",
+            ),
+        ] {
+            let moved = json!({ "outcome": "answered", "reason": words::CONTROL_MOVED });
+            assert_eq!(after(json!([moved, row])), why);
+        }
+        let mut off = answered(0, false, json!([]));
+        off[words::MODE] = json!("off");
+        assert!(goal_text(&off).ends_with("press(es) — off"), "{off}");
+
+        let mut stood = answered(1, false, json!([{ "outcome": "answered", "chosen": "give_up" }]));
+        stood[words::UNTIL_BEFORE] = json!(true);
+        assert!(
+            goal_text(&stood).contains("the --until text was there before the walk"),
+            "{}",
+            goal_text(&stood)
         );
     }
 }
@@ -40954,23 +40994,28 @@ fn a_scheduled_flow_with_no_agent_is_walked_through_the_windows_own_door() {
     let roads = &looped[looped.find("RecipeRoads::new(").expect("the walk's roads")..];
     assert!(
         looped.contains(".get(zerocode_core::computer_use::WALK_UNWATCHED_PARAM)")
-            && roads.contains("if unwatched {\n")
-            && roads.contains("Asking::Unwatched\n"),
+            && looped.contains("let asking = if unwatched {\n")
+            && roads.contains("                                        asking,\n"),
         "the walk's road does not read that nobody is watching it"
     );
     // The browser's presses have no helper to hand one back: the walk's road
-    // runs each browser step as one nobody is watching, and both press roads
-    // tell the page the words that hold a press back.
+    // holds each browser step by the same rule, a goal walk's as a job's, and
+    // both press roads tell the page the words that hold a press back.
     assert!(
-        roads.contains("computer_use::confirm::unwatched(stepping),"),
-        "a browser step of a job's walk is run as any other"
+        looped.contains("let guards_pages = unwatched\n")
+            && looped.contains(
+                "|| command.method == zerocode_core::computer_use::ComputerMethod::Walk;"
+            )
+            && roads.contains("if guards_pages {\n")
+            && roads.contains("asking.guards(computer_use::confirm::policy()),"),
+        "a browser step of a walk is run as any other"
     );
     let door = include_str!("cmd/browser.rs");
     assert_eq!(
-        door.matches("crate::computer_use::confirm::held_by_an_unwatched_walk()")
+        door.matches("crate::computer_use::confirm::held_on_this_walk()")
             .count(),
         2,
-        "a press by selector and a press by point both ask whether nobody is watching"
+        "a press by selector and a press by point both ask what the walk holds"
     );
     let pressing = block_after(shipped_backend(), "fn call_with_confirmation_asker(");
     assert!(
@@ -41380,23 +41425,39 @@ fn asked_flow_document(policy: &str) -> String {
     )
 }
 
-/// A browser press of a walk nobody is watching is told the words every
-/// kind is held by — a payment, a transfer, a deletion, whatever the person's
-/// settings ask about — and any other press is told nothing. What the page
+/// A browser press of a walk is told the words its kinds are held by — on a
+/// walk nobody is watching a payment, a transfer and a deletion, whatever the
+/// person's settings ask about, and on any other the kinds they ask about —
+/// and a press off a walk is told nothing. What the page
 /// answers for a control that said one of them is said to the person with
 /// the kind and the control's own words, shown by the card's rule.
 #[tokio::test]
-async fn a_browser_press_nobody_watches_is_told_the_words_that_hold_it() {
-    use crate::computer_use::confirm::{held_by_an_unwatched_walk, unwatched};
+async fn a_browser_press_of_a_walk_is_told_the_words_that_hold_it() {
+    use crate::computer_use::confirm::{Asking, Policy, held_on_this_walk, holding};
+
+    let persons = Policy {
+        payment: true,
+        transfer: false,
+        delete: false,
+    };
+    let watched = holding(Asking::HandBack.guards(persons), async {
+        held_on_this_walk()
+    })
+    .await
+    .expect("a walk");
+    assert_eq!(watched.as_array().map(Vec::len), Some(1), "{watched}");
+    assert_eq!(watched[0]["kind"], "payment", "{watched}");
 
     assert_eq!(
-        held_by_an_unwatched_walk(),
+        held_on_this_walk(),
         None,
         "a press somebody asked for"
     );
-    let held = unwatched(async { held_by_an_unwatched_walk() })
-        .await
-        .expect("nobody is watching");
+    let held = holding(Asking::Unwatched.guards(persons), async {
+        held_on_this_walk()
+    })
+    .await
+    .expect("nobody is watching");
     let kinds: Vec<&str> = held
         .as_array()
         .expect("rows")
@@ -41410,7 +41471,7 @@ async fn a_browser_press_nobody_watches_is_told_the_words_that_hold_it() {
             .is_some_and(|words| words.contains(&serde_json::json!("결제"))),
         "{held}"
     );
-    assert_eq!(held_by_an_unwatched_walk(), None, "the step is over");
+    assert_eq!(held_on_this_walk(), None, "the step is over");
 
     let said = cmd::browser::page_failure(&serde_json::json!({
         "ok": false, "code": cmd::browser::HELD_PRESS, "kind": "delete", "said": "계정\u{202E} 삭제",

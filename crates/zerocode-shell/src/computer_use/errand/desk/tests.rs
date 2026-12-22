@@ -661,6 +661,69 @@ fn a_page_check_nobody_could_read_is_asked_once_more_and_then_unknown() {
     }
 }
 
+/// A page's refused press says which of the two the walk knows it was, by the
+/// very sentences the door refuses in; anything else stays unexplained.
+#[test]
+fn a_pages_refused_press_says_whether_its_control_moved_or_was_held() {
+    let moved = zerocode_core::computer_use_protocol::marks::pin_broken(2).message;
+    // A held control's own words cannot pass for the other refusal.
+    let held = crate::cmd::browser::page_failure(&json!({
+        "ok": false, "code": crate::cmd::browser::HELD_PRESS, "kind": "payment", "said": moved,
+    }));
+    for (said, refusal) in [
+        (moved.as_str(), Some(walk_words::CONTROL_MOVED)),
+        (held.as_str(), Some(walk_words::PRESS_HELD)),
+        ("페이지 자동화가 실패했습니다", None),
+    ] {
+        let mut send = |_, argv: &[String], _: &[String]| {
+            assert_eq!(argv[0], "click");
+            TeamAnswer {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: format!("zerocode-browser: {said}\n"),
+            }
+        };
+        let mut world = GoalWorld::new(
+            &mut send,
+            Aim::Pane {
+                label: "page".into(),
+            },
+            Seen::default(),
+            None,
+            60_000,
+            0,
+        );
+        assert!(!world.press(2));
+        assert_eq!(world.press_refusal(), refusal, "{said}");
+    }
+}
+
+/// The caller's text, there before the walk began, shows nothing until a
+/// check finds it gone.
+#[test]
+fn a_text_that_stood_before_the_walk_shows_nothing_until_it_goes() {
+    let counts = RefCell::new(vec![1u64, 1, 0, 1].into_iter());
+    let mut send = |_, _: &[String], _: &[String]| {
+        ok(&json!({ "count": counts.borrow_mut().next() }).to_string())
+    };
+    let mut world = GoalWorld::new(
+        &mut send,
+        Aim::Pane {
+            label: "page".into(),
+        },
+        Seen::default(),
+        Some("Done".into()),
+        60_000,
+        0,
+    );
+    let before = world.reached();
+    assert_eq!(before, Some(true));
+    world.until_stood(before);
+    assert_eq!(world.reached(), None, "still there: it says nothing");
+    assert_eq!(world.reached(), Some(false));
+    assert_eq!(world.reached(), Some(true), "it went and came back");
+}
+
 #[test]
 fn mobile_goal_uses_the_same_device_and_its_look_for_every_road() {
     for platform in [EmulatorPlatform::Ios, EmulatorPlatform::Android] {
@@ -1344,11 +1407,22 @@ fn a_pixel_inspection_adds_ocr_to_the_next_look_and_to_independent_success_check
 #[cfg(target_os = "macos")]
 #[test]
 fn switching_readers_does_not_count_an_existing_pixel_result_as_a_new_success() {
+    let drawn = std::cell::Cell::new(true);
     let mut send = |_, argv: &[String], _: &[String]| {
         if argv[0] == "observe" {
             ok(&desktop_form_answer().to_string())
         } else if argv.iter().any(|word| word == "--ocr") {
-            ok("{}")
+            if drawn.get() {
+                ok("{}")
+            } else {
+                TeamAnswer {
+                    exit_code: 1,
+                    stdout: String::new(),
+                    stderr: json!({ "error": { "code":
+                        zerocode_core::computer_use_protocol::error_code::TIMEOUT } })
+                    .to_string(),
+                }
+            }
         } else {
             refused()
         }
@@ -1374,16 +1448,27 @@ fn switching_readers_does_not_count_an_existing_pixel_result_as_a_new_success() 
     walked.rows.push(earlier);
     assert!(world.navigate(Navigation::ReadPixels));
     world.look().unwrap();
-    let mut current = json!({});
-    assert!(super::super::check_goal(
-        &mut world,
-        &mut walked,
-        &mut current
-    ));
-    assert_eq!(world.until_before(Some(false)), Some(true));
+    assert_eq!(walked.agreed, Some(false));
+    let mut check = |drawn_now: bool, walked: &mut super::super::Walked| {
+        drawn.set(drawn_now);
+        let mut row = json!({});
+        let reached = super::super::check_goal(&mut world, walked, &mut row);
+        (reached, row)
+    };
+    // The text the new reader finds may have stood all along: no arrival, and
+    // the blind reader's "not there" is no mark on the presses either.
+    let (reached, row) = check(true, &mut walked);
+    assert!(!reached);
+    assert!(row.get("recheck").is_none(), "{row}");
+    assert_eq!(walked.agreed, None);
     assert!(walked.rows[0].get("recheck").is_none());
     assert_eq!(walked.rows[0]["priorOracleCheck"]["recheck"], false);
-    assert_eq!(current["checkSource"], "ocr");
+    // Gone and back, it came of the walk.
+    assert!(!check(false, &mut walked).0);
+    let (reached, row) = check(true, &mut walked);
+    assert!(reached);
+    assert_eq!(row["checkSource"], "ocr");
+    assert_eq!(world.until_before(Some(false)), Some(true));
 }
 
 #[cfg(target_os = "macos")]

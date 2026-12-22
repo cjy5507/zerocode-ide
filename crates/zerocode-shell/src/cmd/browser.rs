@@ -4114,9 +4114,9 @@ async fn press(
 ) -> Result<BrowserInputReport, BrowserRefusal> {
     checked_selector(selector).map_err(BrowserRefusal::Unsent)?;
     let mut request = serde_json::json!({ "selector": selector });
-    // On a walk nobody is watching the page is told which words hold a press
-    // back (`confirm::held_by_an_unwatched_walk`); any other press carries none.
-    if let Some(held) = crate::computer_use::confirm::held_by_an_unwatched_walk() {
+    // On a walk the page is told which words hold a press back
+    // (`confirm::held_on_this_walk`); any other press carries none.
+    if let Some(held) = crate::computer_use::confirm::held_on_this_walk() {
         request["held"] = held;
     }
     let body = match expect {
@@ -4263,8 +4263,8 @@ pub(crate) async fn automate_click_at(
                 "x": point.x,
                 "y": point.y,
             });
-            // As a press by selector (`press`): held on a walk nobody watches.
-            if let Some(held) = crate::computer_use::confirm::held_by_an_unwatched_walk() {
+            // As a press by selector (`press`): held on a walk.
+            if let Some(held) = crate::computer_use::confirm::held_on_this_walk() {
                 request["held"] = held;
             }
             let reply = page_json(

@@ -470,7 +470,8 @@ pub const FLOW_SHA256_PARAM: &str = "flowSha256";
 ///
 /// In the browser the same walk's `click` — by selector, by number or by
 /// point — leaves a control that says of itself that it pays, moves money or
-/// deletes unpressed ([`WALK_HELD_PRESS_SAID`]). That is a net of words: a
+/// deletes unpressed ([`WALK_HELD_PRESS_SAID`]); a goal walk's does too, for
+/// the kinds the person's settings ask about. That is a net of words: a
 /// form sent by Enter, a script the walk evaluates, and a control that says
 /// nothing of itself pass through it.
 pub const WALK_UNWATCHED_FLAG: &str = "unwatched";
@@ -482,8 +483,7 @@ pub const WALK_UNWATCHED_PARAM: &str = "unwatched";
 /// at a desktop press handed back: the step is the person's last step, and
 /// the walk goes on after it — never from it, which would press the control
 /// the next time round with nobody's guard on.
-pub const WALK_HELD_PRESS_SAID: &str =
-    "지켜보는 사람 없이 도는 걸음은 결제 · 이체 · 삭제를 누르지 않습니다";
+pub const WALK_HELD_PRESS_SAID: &str = "걷기는 결제 · 이체 · 삭제를 스스로 누르지 않습니다";
 /// How long a hand whose place is covered waits before it lists the windows
 /// again, when what stands in front looks like it is passing — a
 /// notification sliding in or out, a window being dragged (t-12979): a
@@ -2559,6 +2559,15 @@ pub mod walk_words {
     /// the door's name (`curl: (7) Failed to connect …`), whose `curl` is a
     /// program and no code of the window's.
     pub const DOOR_CONNECTION_FAILED: &str = "door_connection_failed";
+    /// Why a page's press was refused with nothing sent, as its row's
+    /// [`REASON`] says it: the control says it pays, moves money or deletes
+    /// ([`super::WALK_HELD_PRESS_SAID`]), or it is not where its look saw it.
+    pub const PRESS_HELD: &str = "press_held";
+    pub const CONTROL_MOVED: &str = "control_moved";
+    /// The walk's own steps ran out with the last one pressed.
+    pub const STEPS_SPENT: &str = "steps_spent";
+    /// The judgment said `done` and the caller's `--until` was not there.
+    pub const UNTIL_ABSENT: &str = "until_absent";
     /// The one barred word that is the judgment's own doubt rather than a
     /// stop: its confidence under the seat's press floor.
     pub const LOW_CONFIDENCE: &str = "low_confidence";
@@ -6338,13 +6347,6 @@ pub fn usage() -> String {
         "       A job whose Flow document is changed afterwards waits for the person again. The window cannot tell a job",
         "       somebody wrote straight into its saved file from one it was asked for)",
         "  zerocode-computer recipe-run --name <name> [--params '{\"name\":\"value\"}'] [--tab <browser-label>] [--start N] [--end N] [--confirm <txn>] [--repeat [--until <HH:MM|N>]] [--arena <evidence dir>] [--rescue] [--json]",
-        "  zerocode-computer walk --goal <what to reach> (--app <app> [--window-id N] | --pane <browser pane> | --platform <ios|android> --device <id>) [--until <text on screen when it worked>] [--steps N] [--value <text to type>] [--overlap] [--rescue] [--replay] [--json]",
-        "      (--window-id: after `open`, `wait-for --window <title> --app <app>` answers the window's id in `matches`; hand it to the walk,",
-        "       because a walk that names only the app reads whichever window of it is focused)",
-        "      (--value: pass it when you already know the text the walk will type — one line, never empty; the walk's first entry types exactly it",
-        "       and writes nothing itself, and it still types only where its own look chose a field — it never makes the walk type;",
-        "       a later entry in the same walk is written as ever. The window logs it as a count of characters, never the text)",
-        "      (--replay: still accepted; it changes nothing now)",
         "      (walks the steps in one call, filling {{name}} from --params; stops at the person's turn or last step,",
         "       a step naming the saved screen's element or window, a check the screen fails, or an act that changed",
         "       nothing — and answers the step to resume from; a guarded Flow's",
@@ -6353,6 +6355,16 @@ pub fn usage() -> String {
         "       until --until (a time of day, or N rounds), a stop, a shared-desktop handoff, or the person's whole turn;",
         "       --arena rehearses the walk against a recorded evidence folder: every step is answered as recorded,",
         "       nothing on a desk moves, and the evidence lands in a folder of its own)",
+        "  zerocode-computer walk --goal <what to reach> (--app <app> [--window-id N] | --pane <browser pane> | --platform <ios|android> --device <id>) [--until <text on screen when it worked>] [--steps N] [--value <text to type>] [--overlap] [--rescue] [--replay] [--json]",
+        "      (hands one goal to the window: it looks, judges, presses and checks each step itself. For finding and opening;",
+        "       what saves, posts, sends, pays or deletes stays with you. The answer says reached, or why it stopped, and you go on",
+        "       from that screen. --until shows it got there only if that text was not there before; without it the judge's word is taken)",
+        "      (--window-id: after `open`, `wait-for --window <title> --app <app>` answers the window's id in `matches`; hand it to the walk,",
+        "       because a walk that names only the app reads whichever window of it is focused)",
+        "      (--value: pass it when you already know the text the walk will type — one line, never empty; the walk's first entry types exactly it",
+        "       and writes nothing itself, and it still types only where its own look chose a field — it never makes the walk type;",
+        "       a later entry in the same walk is written as ever. The window logs it as a count of characters, never the text)",
+        "      (--replay: still accepted; it changes nothing now)",
         "",
         "  a live reflex run — a Flow document's reflex plan, run by the helper's one hand until its deadline;",
         "  macOS only, and only with the live reflex setting on (capabilities and reflex-status say liveReflex",
@@ -12694,6 +12706,24 @@ mod tests {
         ]))
         .expect_err("a value where a bare flag goes");
         assert!(refused.contains("background"), "{refused}");
+    }
+
+    /// `walk --help` says what a walk is for and what its answer means, and
+    /// nothing of a recipe's.
+    #[test]
+    fn a_walks_help_is_its_own() {
+        let walk = help_asked(&words(&["walk", "--help"])).expect("help was asked");
+        assert!(walk.contains("hands one goal to the window"), "{walk}");
+        assert!(walk.contains("deletes stays with you"), "{walk}");
+        for recipes in ["--params", "--repeat", "--arena", "money step"] {
+            assert!(!walk.contains(recipes), "{recipes}: {walk}");
+        }
+        let recipe = help_asked(&words(&["recipe-run", "--help"])).expect("help was asked");
+        assert!(
+            recipe.contains("filling {{name}} from --params"),
+            "{recipe}"
+        );
+        assert!(recipe.contains("--arena rehearses"), "{recipe}");
     }
 
     #[test]

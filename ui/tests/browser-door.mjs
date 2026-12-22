@@ -165,7 +165,7 @@ await test("click presses the visible twin and refuses when every match is hidde
 });
 
 await test("a press told the held words leaves a control that says it pays or deletes unpressed", async () => {
-  // What a walk nobody is watching is told (`confirm::held_by_an_unwatched_walk`).
+  // What a walk's press is told (`confirm::held_on_this_walk`).
   const held = [
     { kind: "payment", words: ["결제", "pay"] },
     { kind: "transfer", words: ["이체", "transfer"] },
