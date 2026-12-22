@@ -387,8 +387,8 @@ void main() {
       const channel = MethodChannel('test/execute_js_native');
       final calls = <MethodCall>[];
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(channel, (call) async {
-        calls.add(call);
         if (call.method == 'executeJs') {
+          calls.add(call);
           return {
             'ok': true,
             'output': 'sum=6',

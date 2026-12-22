@@ -936,7 +936,6 @@ void main() {
         {'action': 'openThread', 'key': pcKey, 'id': 't1'},
         {'action': 'deleteThread', 'key': pcKey, 'id': 't1'},
         {'action': 'restoreThread', 'key': pcKey, 'id': 't1'},
-        {'action': 'clearThread', 'key': pcKey},
         {'action': 'forgetAll', 'key': pcKey},
         {'action': 'openApp', 'key': pcKey, 'app': 'gmail'},
         {'action': 'runShortcut', 'key': pcKey, 'name': 'Test'},

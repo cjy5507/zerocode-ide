@@ -48,6 +48,11 @@
 .work-chat-head .work-chat-more { justify-content: center; }
 .work-chat-more svg { stroke-width: var(--space-1); }
 .work-chat-crew { --work-icon: var(--space-4); flex: none; }
+.work-chat-head .work-chat-crew { min-width: var(--work-hit); }
+/* On the narrowest phones the name keeps the room the two small marks take. */
+@media (max-width: 359px) {
+  .work-chat-name .work-house-art + svg, .work-chat-crew > svg { display: none; }
+}
 .work-house-stack { display: flex; align-items: center; --portrait: var(--space-6); }
 .work-house-stack > span + span { margin-inline-start: calc(-1 * var(--space-2)); }
 .work-house-stack > span { box-shadow: 0 0 0 var(--accent-rule) var(--surface-abyss); }

@@ -76,6 +76,9 @@ Future<Map<String, dynamic>> _waitIdle(DirectAssistantService direct) async {
 }
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  HttpOverrides.global = null;
+
   late _GeminiServer server;
 
   setUp(() async => server = await _GeminiServer.start());

@@ -1119,6 +1119,16 @@ body.work-mode:is([data-view="assistant"], [data-view="settings"]) #phone-list-e
   padding: var(--space-3);
   margin-top: var(--space-2);
 }
+.work-attach { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: var(--space-2); }
+.work-attach .work-choice {
+  flex-direction: column;
+  justify-content: center;
+  text-align: center;
+  margin-top: 0;
+  padding: var(--space-3) var(--space-1);
+  background: var(--work-track);
+  font: var(--type-heading-14);
+}
 .work-permission { justify-content: space-between; }
 .work-info { font: var(--type-copy-13); color: var(--ink-mist); }
 .work-back, .work-link { font: var(--type-heading-14); }
@@ -1701,8 +1711,9 @@ body.work-mode:is([data-view="assistant"], [data-view="settings"]) #phone-list-e
 .work-learned .work-sub { display: block; }
 .work-private .work-log { display: flex; flex-direction: column; }
 .work-private .work-log > * { flex: none; }
-/* Reserve the height of the native Read aloud action before the stream settles. */
-.work-private[data-audio] .work-stream > .work-sub { min-height: var(--work-hit); }
+/* The room of copy and read aloud, which come once the reply is whole. */
+.work-private[data-audio] .work-stream { padding-bottom: var(--work-hit); }
+.work-moment { align-self: center; margin-top: var(--space-4); color: var(--ink-mist); font: var(--type-label-12); }
 .work-call {
   padding: var(--space-2) var(--space-3);
   background: var(--work-panel);
@@ -2041,7 +2052,9 @@ body.work-mode:is([data-view="assistant"], [data-view="settings"]) #phone-list-e
 }
 .work-models .work-picker { flex: 0 1 auto; }
 .work-models .work-options { flex: 0 1 auto; overflow: hidden; }
-.work-copy-reply { margin-inline-start: auto; margin-inline-end: 6px; --work-icon: 17px; }
+.work-reply-tools { justify-content: flex-start; }
+.work-reply-tools > button { color: var(--ink-mist); }
+.work-copy-reply { justify-content: flex-start; --work-icon: 17px; }
 .work-bot-name { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .work-nav button { min-width: 0; }
 .work-nav[data-tabs="2"] button > span { min-width: 0; }
@@ -2145,7 +2158,13 @@ body.work-mode:is([data-view="assistant"], [data-view="settings"]) #phone-list-e
 @media (prefers-reduced-motion: reduce) {
   .work-team-job:is([data-state]) .work-sub::before { animation: none; }
 }
-.work-thread > .work-choice { flex: 1; min-width: 0; }
+.work-thread { margin-top: var(--space-2); }
+.work-thread > .work-choice { flex: 1; min-width: 0; margin: 0; }
+.work-thread .work-line { flex-wrap: nowrap; justify-content: space-between; }
+.work-thread .work-line > .work-sub { flex: none; }
+.work-thread .work-body > .work-sub, .work-thread strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.work-sheet .work-thread .work-sub { margin: 0; }
+.work-thread > [aria-current] { background: var(--work-track); }
 .work-toast {
   position: fixed;
   left: 50%;
@@ -2154,6 +2173,7 @@ body.work-mode:is([data-view="assistant"], [data-view="settings"]) #phone-list-e
   display: flex;
   align-items: center;
   gap: var(--space-3);
+  width: max-content;
   max-width: calc(100vw - 2 * var(--space-4));
   min-height: var(--work-hit);
   padding: 0 var(--space-2) 0 var(--space-4);
@@ -2166,6 +2186,7 @@ body.work-mode:is([data-view="assistant"], [data-view="settings"]) #phone-list-e
   animation: toast-in var(--sheet-open) var(--sheet-ease);
 }
 .work-toast .work-link { color: inherit; font-weight: 600; min-width: var(--work-hit); min-height: var(--work-hit); }
+.work-sheet > .work-toast { bottom: max(env(safe-area-inset-bottom), var(--work-gap)); }
 @keyframes toast-in { from { opacity: 0; transform: translate3d(-50%, 8px, 0); } }
 /* The close is a small round ghost, its × centred; its 44px target stays,
    the circle drawn inside it lines up with the sheet's edge. */

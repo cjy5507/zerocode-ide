@@ -592,6 +592,17 @@ void main() {
     expect(scripts.join(), allOf(isNot(contains('untrusted')), isNot(contains('198.51.100.7'))));
   });
 
+  test('a request the app held back says nothing of the PC', () async {
+    final rig = BridgeRig();
+    rig.post({'id': 1, 'method': 'GET', 'path': '/api/panes'});
+    rig.sent.single.answer.complete((status: 0, value: null));
+    await settle();
+    expect(rig.outcomes, isEmpty);
+    expect(replies(rig.scripts), [
+      [1, 0, null],
+    ]);
+  });
+
   test('a 401 closes the bridge, tells the app once and answers nothing more', () async {
     final rig = BridgeRig();
     rig.post({'id': 1, 'method': 'GET', 'path': '/api/status'});

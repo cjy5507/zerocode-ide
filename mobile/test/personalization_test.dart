@@ -178,7 +178,9 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const ValueKey('style-tone-warm')));
+    final warm = find.byKey(const ValueKey('style-tone-warm'));
+    await tester.scrollUntilVisible(warm, 120, scrollable: find.byType(Scrollable).last);
+    await tester.tap(warm);
     await tester.pumpAndSettle();
     expect(store.preferences.styles[ReplyAspect.tone], ReplyStyle.warm);
     await tester.tap(find.text('Memories'));
@@ -189,6 +191,7 @@ void main() {
     await tester.tap(find.text('Save'));
     await tester.pumpAndSettle();
     expect(store.notes.single.text, 'Coffee');
+    await tester.scrollUntilVisible(find.text('Coffee'), 120, scrollable: find.byType(Scrollable).last);
     await tester.tap(find.text('Coffee'));
     await tester.pumpAndSettle();
     await tester.enterText(find.byType(TextFormField), 'Tea');
@@ -203,5 +206,34 @@ void main() {
     expect(store.notes, isEmpty);
     expect(direct.tools.automation, isNull);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('what the person writes stays through a touch beside it and a save that fails', (tester) async {
+    final vault = FakeVault();
+    final store = AssistantMemoryStore(vault);
+    final direct = DirectAssistantService(store: OAuthCredentialStore(vault), memory: store);
+    addTearDown(direct.dispose);
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildTheme(Brightness.light),
+        home: PersonalizationScreen(direct: direct, memories: true),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Add a memory'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextFormField), 'Allergic to peanuts');
+    await tester.tapAt(const Offset(4, 4));
+    await tester.pumpAndSettle();
+    expect(find.text('Allergic to peanuts'), findsOneWidget);
+    vault.failWrite = true;
+    await tester.tap(find.text('Save'));
+    await tester.pumpAndSettle();
+    expect(store.notes, isEmpty);
+    vault.failWrite = false;
+    await tester.tap(find.text('Try again'));
+    await tester.pumpAndSettle();
+    expect(store.notes.single.text, 'Allergic to peanuts');
+    expect(find.text('Try again'), findsNothing);
   });
 }

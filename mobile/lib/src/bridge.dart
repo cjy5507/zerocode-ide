@@ -125,6 +125,7 @@ class PhoneBridge {
   /// pass credentials or see the result of a login.
   Future<void> Function()? openAccounts;
   Future<void> Function()? openPersonalization;
+  Future<void> Function()? openMemories;
   Future<void> Function(String jpeg)? previewFigure;
   Future<void> Function(String slug, int revision)? previewMiniApp;
   Future<void> Function(String key, String prompt, String? photo)? openImageStudio;
@@ -132,6 +133,9 @@ class PhoneBridge {
 
   /// Only a standalone page can return to the start screen.
   void Function()? onHome;
+
+  /// Hears whether the person went to the assistant or to the PC's work.
+  void Function(bool atAssistant)? onPlace;
   bool _panelOpen = false;
 
   bool get isClosed => _closed;
@@ -142,6 +146,7 @@ class PhoneBridge {
     _listening = null;
     openAccounts = null;
     openPersonalization = null;
+    openMemories = null;
     previewFigure = null;
     previewMiniApp = null;
     searchBrowser = null;
@@ -149,6 +154,7 @@ class PhoneBridge {
     openImageStudio = null;
     hasUnsentInput = null;
     onHome = null;
+    onPlace = null;
     _inFlight.clear();
   }
 
@@ -178,6 +184,13 @@ class PhoneBridge {
       onHome!();
       return;
     }
+    if (known && method == 'DEVICE' && path == 'place' && onPlace != null) {
+      final tab = body is Map && body.length == 1 ? body['tab'] : null;
+      final heard = tab == 'assistant' || tab == 'list';
+      _answer(id, heard ? 204 : 0, null);
+      if (heard) onPlace!(tab == 'assistant');
+      return;
+    }
     // These panels are local. Only the native app can retrieve saved code.
     final devicePanel = known && method == 'DEVICE' && onDevice != null;
     final preview = previewFigure;
@@ -196,6 +209,7 @@ class PhoneBridge {
         () => preview(jpeg),
       ('accounts', null) when localControl => openAccounts,
       ('personalization', null) when localControl => openPersonalization,
+      ('memories', null) when localControl => openMemories,
       _ => null,
     };
     if (open != null) {
@@ -271,7 +285,8 @@ class PhoneBridge {
       _answer(id, reply?.status ?? 0, action == DeviceAction.openLink ? null : reply?.value);
       return;
     }
-    _onOutcome?.call(failure);
+    // One the app held back says nothing of the PC.
+    if (reply?.status != 0) _onOutcome?.call(failure);
     if (reply == null) {
       _answer(id, 0, null);
     } else if (reply.status == 401) {

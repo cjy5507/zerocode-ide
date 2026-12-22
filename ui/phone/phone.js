@@ -20,6 +20,9 @@
   /* How long a request through the app waits for its reply: past the PC's own
    * longest hold — an instruction waits on its delivery, well under a minute. */
   const APP_REPLY_MS = 60_000;
+  /* How long the app's page waits for its PC before it asks for the list:
+   * the app answers that one itself while the PC is out of reach. */
+  const PC_WAIT_MS = 1000;
   const lang = language(navigator.languages?.length ? navigator.languages : [navigator.language]);
   const t = (key, vars) => phoneT(lang, key, vars);
   const el = (id) => document.getElementById(id);
@@ -668,6 +671,15 @@
     return new Date(ms).toLocaleTimeString(lang, { hour: "2-digit", minute: "2-digit" });
   }
 
+  // As a messenger dates a chat: the time today, "yesterday", then the date.
+  function when(ms) {
+    const days = Math.round((new Date().setHours(0, 0, 0, 0) - new Date(ms).setHours(0, 0, 0, 0)) / 86_400_000);
+    if (days < 1) return clock(ms);
+    if (days === 1) return new Intl.RelativeTimeFormat(lang, { numeric: "auto" }).format(-1, "day");
+    const year = new Date(ms).getFullYear() === new Date().getFullYear() ? undefined : "numeric";
+    return new Date(ms).toLocaleDateString(lang, { year, month: "short", day: "numeric" });
+  }
+
   function keyOf(pane) {
     return typeof pane?.instructKey === "string" ? pane.instructKey : "";
   }
@@ -1266,21 +1278,24 @@
   async function start() {
     const asked = session;
     show("phone-pair", false);
-    const { status, value } = await api("GET", "/api/status").catch(() => ({ status: 0 }));
+    const known = api("GET", "/api/status").catch(() => ({ status: 0 })).then(({ status, value }) => {
+      if (asked !== session) return;
+      if (status === 401) {
+        writeToken(null);
+        showPairing();
+      } else if (status === 200 && value) {
+        el("phone-machine").textContent = value.name || "";
+        vapidKey = value.vapidPublicKey ?? vapidKey;
+      }
+    });
+    await (bridge ? Promise.race([known, new Promise((go) => setTimeout(go, PC_WAIT_MS))]) : known);
     if (asked !== session) return;
-    if (status === 401) {
-      writeToken(null);
-      showPairing();
-      return;
-    }
-    if (status === 200 && value) {
-      el("phone-machine").textContent = value.name || "";
-      vapidKey = value.vapidPublicKey ?? vapidKey;
-    }
     show("phone-list", true);
     await refresh();
     // A first list refused with 401 has shown pairing: no timer, no notification card.
     if (asked !== session) return;
+    // The app answered for a PC still out of reach: this one comes when the PC does.
+    if (bridge && lastPanes?.pcOffline) void refresh();
     startPolling();
     // The app takes no web notification.
     if (!bridge) await paintNotify().catch(() => {});
@@ -1296,7 +1311,7 @@
     work.hasUnsentInput() || [...document.querySelectorAll("dialog[open] textarea")].some((box) => box.value.trim());
 
   const work = self.phoneWork({
-    root: el("phone-groups"), t, lang, ago, clock, drafts, answered, orders, keyOf, pollMs: POLL_MS,
+    root: el("phone-groups"), t, lang, ago, clock, when, drafts, answered, orders, keyOf, pollMs: POLL_MS,
     questionCard, questionForm, answerDraft, hasDraftAnswer, sendOrder, orderFault, instructBytes: INSTRUCT_BYTES, cuTargets, requestId, refresh, supportsWork,
     isOffline: () => !el("phone-list-error").hidden,
     device: bridge ? (action, body, preview) => appApi("DEVICE", action, body, preview) : null,

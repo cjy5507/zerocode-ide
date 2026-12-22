@@ -39,8 +39,24 @@ String _clean(String raw, int max) {
   return runes.length <= max ? text : String.fromCharCodes(runes.take(max)).trim();
 }
 
+/// [raw] on one line and without markup, cut after [max] characters.
+String excerpt(String raw, int max) {
+  final text = _clean(raw, max + 1);
+  return text.runes.length <= max ? text : '${_clean(raw, max)}…';
+}
+
 /// A note as it is kept: one line, no markup, at most 500 characters.
 String sanitizeNote(String raw) => _clean(raw, AssistantMemoryStore.maxChars);
+
+/// How the person wants their assistant to be, in their own lines: no
+/// markup, at most 1,500 characters.
+String sanitizeSoul(String raw) {
+  const max = AssistantMemoryStore.maxSoul;
+  final lines = [for (final line in raw.split(RegExp(r'\r\n?|\n'))) _clean(line, max)];
+  final text = lines.join('\n').replaceAll(RegExp(r'\n{3,}'), '\n\n').trim();
+  final runes = text.runes;
+  return runes.length <= max ? text : String.fromCharCodes(runes.take(max)).trim();
+}
 
 /// The name the person gave their assistant: one line, no markup, at most
 /// 32 characters; empty for the default.
@@ -48,23 +64,34 @@ String sanitizeAssistantName(String raw) => _clean(raw, AssistantThreadStore.max
 
 /// One note the person let the assistant keep.
 class MemoryNote {
-  const MemoryNote(this.id, this.text, this.at);
+  const MemoryNote(this.id, this.text, this.at, {this.auto = false});
 
   final String id;
   final String text;
   final int at;
 
+  /// The phone noted it by itself, and the person has not touched it since.
+  final bool auto;
+
   int get savedAtMs => at;
 
-  Map<String, Object> toJson() => {'id': id, 'text': text, 'at': at};
+  Map<String, Object> toJson() => {'id': id, 'text': text, 'at': at, if (auto) 'auto': true};
 
   static MemoryNote? fromJson(Object? json) {
     if (json is! Map || json['id'] is! String || json['text'] is! String || json['at'] is! int) return null;
-    return MemoryNote(json['id'] as String, json['text'] as String, json['at'] as int);
+    return MemoryNote(json['id'] as String, json['text'] as String, json['at'] as int, auto: json['auto'] == true);
   }
 }
 
 typedef AssistantNote = MemoryNote;
+
+/// What the phone would change in the notes by itself: [text] is a new note,
+/// or takes the place of [target], or is empty to drop it. The person said
+/// what it rests on [at].
+typedef Learned = ({MemoryNote? target, String text, int at});
+
+/// A note before and after such a change, for the undo.
+typedef NoteChange = ({MemoryNote? before, MemoryNote? after});
 
 /// Runs writes to one vault key in order, each on the record the one
 /// before it left.
@@ -110,13 +137,36 @@ class AssistantPreferences {
     this.usePersonal = false,
     this.useOnPc = false,
     this.soul = '',
+    this.remember,
+    this.asked = false,
   });
 
   final Map<ReplyAspect, ReplyStyle> styles;
   final bool learn;
+
+  /// The AI in use is told the [soul].
   final bool usePersonal;
   final bool useOnPc;
   final String soul;
+
+  /// Since when the assistant remembers the person, 0 for not at all. Null
+  /// is a choice made before there was this one: notes then go with the soul.
+  final int? remember;
+
+  /// The person has said yes, no or later to [remember].
+  final bool asked;
+
+  bool get useNotes => remember == null ? usePersonal : remember! > 0;
+
+  /// Null while the chat may still ask.
+  bool? get remembers => (remember ?? 0) > 0 ? true : asked ? false : null;
+
+  /// The phone may note what the person tells it by itself.
+  bool get notices => learn && remembers == true;
+
+  /// A note takes a card instead: not with memory off, when no AI would be
+  /// told what the person agreed to keep.
+  bool get noteCards => !notices && (useNotes || remembers == null);
 
   String get instructions => [for (final axis in ReplyAspect.values) ?styles[axis]?.instruction].join(' ');
 
@@ -125,6 +175,8 @@ class AssistantPreferences {
     if (usePersonal) 'usePersonal': true,
     if (useOnPc) 'useOnPc': true,
     if (soul.isNotEmpty) 'soul': soul,
+    'remember': ?remember,
+    if (asked) 'asked': true,
     for (final choice in styles.values) choice.aspect.name: choice.name,
   };
 
@@ -138,15 +190,18 @@ class AssistantPreferences {
       learn: raw['learn'] != false,
       usePersonal: raw['usePersonal'] == true,
       useOnPc: raw['useOnPc'] == true,
-      soul: raw['soul'] is String ? sanitizeNote(raw['soul'] as String) : '',
+      soul: raw['soul'] is String ? sanitizeSoul(raw['soul'] as String) : '',
+      remember: raw['remember'] is int ? raw['remember'] as int : null,
+      asked: raw['asked'] == true,
     );
   }
 }
 
 /// The person's notes, in the device-only Keychain entry of their own: never
-/// synced, never sent to the page or the PC. At most 100 notes of 500
-/// characters; the oldest goes first. Only the person turns this on, and
-/// [clearAll] empties it.
+/// synced, never sent to the PC, and the page sees only what the phone noted
+/// by itself since the last question. At most 100 notes of 500 characters;
+/// the oldest goes first, one the person wrote last. Only the person turns
+/// this on, and [clearAll] empties it.
 class AssistantMemoryStore {
   AssistantMemoryStore(this._vault, {DateTime Function()? clock, Random? random})
     : _clock = clock ?? DateTime.now,
@@ -155,6 +210,13 @@ class AssistantMemoryStore {
   static const key = 'zeroide.assistant_memory.v1';
   static const maxNotes = 100;
   static const maxChars = 500;
+  static const maxSoul = 1500;
+
+  /// How much of the notes goes along with a question.
+  static const maxShared = 3000;
+
+  /// How far back a yes in the chat reaches, so that what led to it counts.
+  static const yesReaches = Duration(days: 1);
 
   final Vault _vault;
   final DateTime Function() _clock;
@@ -199,11 +261,34 @@ class AssistantMemoryStore {
     _preferences = next;
   }
 
-  // Re-read inside the same serialized write as note edits. Only the
-  // native settings screen may change free text or permission switches.
+  /// The one answer the chat may take: yes lets the AI in use know the soul
+  /// and the notes, later leaves all as it was. False once it was answered.
+  Future<bool> answer(bool yes) => _serial.run(() async {
+    await _read();
+    if (_preferences.asked) return false;
+    await _write(
+      _notes,
+      AssistantPreferences.fromJson({
+        ..._preferences.toJson(),
+        'asked': true,
+        if (yes) ...{'remember': _clock().subtract(yesReaches).millisecondsSinceEpoch, 'usePersonal': true},
+      }),
+    );
+    return true;
+  });
+
+  // Re-read inside the same serialized write as note edits. Apart from that
+  // one [answer], only the native screen changes free text or the switches.
   Future<void> configure(AssistantPreferences value) => _serial.run(() async {
     await _read();
-    await _write(_notes, AssistantPreferences.fromJson(value.toJson()));
+    await _write(
+      _notes,
+      AssistantPreferences.fromJson({
+        ...value.toJson(),
+        // What was said while the phone noted nothing stays out of the notes.
+        if (value.notices && !_preferences.notices) 'remember': _clock().millisecondsSinceEpoch,
+      }),
+    );
   });
 
   Future<StyleChange?> learnStyles(Iterable<ReplyStyle> choices, bool Function() current) => _serial.run(() async {
@@ -242,11 +327,56 @@ class AssistantMemoryStore {
     await _read();
     final existing = _notes.where((n) => n.text == text).firstOrNull;
     if (existing != null) return existing;
-    final id = 'm${_random.nextInt(1 << 32).toRadixString(36)}';
-    final note = MemoryNote(id, text, _clock().millisecondsSinceEpoch);
+    final note = MemoryNote(_newId(), text, _clock().millisecondsSinceEpoch);
     final notes = [..._notes, note];
-    await _write(notes.sublist(max(0, notes.length - maxNotes)));
+    if (notes.length > maxNotes) notes.removeAt(max(0, notes.indexWhere((one) => one.auto)));
+    await _write(notes);
     return note;
+  });
+
+  String _newId() => 'm${_random.nextInt(1 << 32).toRadixString(36)}';
+
+  /// Makes the changes that still hold: the person may have switched this off,
+  /// emptied the notes or edited one meanwhile, and nothing they wrote makes
+  /// room. A note of theirs stays theirs. What it did comes back, for [unlearn].
+  Future<List<NoteChange>> learn(List<Learned> learned, bool Function() current) => _serial.run(() async {
+    await _read();
+    if (!current() || !_preferences.notices) return const [];
+    final notes = [..._notes];
+    final changes = <NoteChange>[];
+    for (final (:target, :text, :at) in learned) {
+      if (at <= _preferences.remember! || notes.any((note) => note.text == text)) continue;
+      final place = notes.indexWhere((note) => note.id == target?.id && note.text == target?.text);
+      if (place < 0 && (target != null || notes.length >= maxNotes)) continue;
+      final before = place < 0 ? null : notes.removeAt(place);
+      final after = text.isEmpty
+          ? null
+          : MemoryNote(before?.id ?? _newId(), text, _clock().millisecondsSinceEpoch, auto: before?.auto ?? true);
+      if (after != null) notes.add(after);
+      changes.add((before: before, after: after));
+    }
+    if (changes.isNotEmpty) await _write(notes);
+    return changes;
+  });
+
+  /// Those of [changes] that nothing has touched since.
+  List<NoteChange> standing(List<NoteChange> changes) => [
+    for (final change in changes)
+      if (_notes.where((note) => note.id == (change.after ?? change.before)!.id).firstOrNull?.text == change.after?.text)
+        change,
+  ];
+
+  /// Takes back those of [changes] that still stand.
+  Future<void> unlearn(List<NoteChange> changes) => _serial.run(() async {
+    await _read();
+    final notes = [..._notes];
+    for (final (:before, :after) in standing(changes)) {
+      notes.removeWhere((note) => note.id == after?.id);
+      if (before == null) continue;
+      final later = notes.indexWhere((note) => note.at > before.at);
+      notes.insert(later < 0 ? notes.length : later, before);
+    }
+    await _write(notes);
   });
 
   /// Notes holding every word of [query], newest first.
@@ -279,11 +409,23 @@ class AssistantMemoryStore {
     return summary(maxChars: maxChars);
   }
 
+  /// What the person wrote goes first, then what the phone noted, each
+  /// newest first.
+  List<MemoryNote> get _ranked => [
+    for (final auto in [false, true]) ..._notes.reversed.where((note) => note.auto == auto),
+  ];
+
+  /// The notes that go along with a question.
+  String get sharedNotes => summary(maxChars: maxShared);
+
+  /// How many of them fit, and which.
+  int get shared => sharedNotes.isEmpty ? 0 : '\n'.allMatches(sharedNotes).length + 1;
+  List<MemoryNote> get told => _ranked.take(shared).toList();
+
   String summary({int maxChars = 2000}) {
-    final notes = _notes;
-    if (notes.isEmpty || maxChars <= 0) return '';
+    if (_notes.isEmpty || maxChars <= 0) return '';
     final buffer = StringBuffer();
-    for (final note in notes.reversed) {
+    for (final note in _ranked) {
       final line = '- [${note.id}] ${note.text}';
       final needed = (buffer.isEmpty ? 0 : 1) + line.length;
       if (buffer.length + needed > maxChars) {
@@ -307,9 +449,16 @@ class AssistantMemoryStore {
     return true;
   });
 
+  /// Empties the notes. What was said until now fills them no more.
   Future<void> clearAll() => _serial.run(() async {
     await _read();
-    await _write(const []);
+    await _write(
+      const [],
+      AssistantPreferences.fromJson({
+        ..._preferences.toJson(),
+        if (_preferences.remembers == true) 'remember': _clock().millisecondsSinceEpoch,
+      }),
+    );
   });
 }
 
@@ -338,6 +487,12 @@ class AssistantThread {
   // Only the most recent team answer has a side note. It doesn't enter
   // display, search, personal notes or an unrelated account's replay.
   String? owner;
+
+  /// The account it goes on with by itself: the last one it was sent to.
+  String? account;
+
+  /// Up to when the person's words were read for what to note.
+  int reviewed = 0;
   int _teamAt = -1;
   String _teamNote = '';
 
@@ -356,6 +511,12 @@ class AssistantThread {
   void rememberContext(String text, int count) {
     brief = _cutBytes(text.trim(), maxBriefBytes).text;
     covered = brief.isEmpty ? 0 : count;
+  }
+
+  /// What the person asked last, when that is not what it began with.
+  String? get last {
+    final asked = log.where((entry) => entry['role'] == 'user');
+    return asked.length > 1 ? excerpt(asked.last['text']! as String, 80) : null;
   }
 
   String get title {
@@ -387,6 +548,9 @@ class AssistantThread {
           'via': ?entry['via'],
           'mentions': ?entry['mentions'],
           if (entry['byName'] == true) 'byName': true,
+          if (entry['imported'] == true) 'imported': true,
+          if (entry['photo'] == true) 'photo': true,
+          if (entry['cut'] == true) 'cut': true,
         });
       }
     }
@@ -395,6 +559,8 @@ class AssistantThread {
       'at': at,
       'system': ?system,
       'owner': ?owner,
+      'account': ?account,
+      if (reviewed > 0) 'reviewed': reviewed,
       if (owner != null && _teamNote.isNotEmpty && _teamAt >= covered && _teamAt >= log.length - kept.length)
         'teamNote': {'at': _teamAt - (log.length - kept.length), 'text': _teamNote},
       if (brief.isNotEmpty) ...{'brief': brief, 'covered': max(0, covered - (log.length - kept.length))},
@@ -423,12 +589,17 @@ class AssistantThread {
               if (entry['role'] == 'user' && entry['teamLead'] is String) 'teamLead': entry['teamLead'],
               if (entry['via'] is String) 'via': entry['via'],
               if (entry['byName'] == true) 'byName': true,
+              if (entry['imported'] == true) 'imported': true,
+              if (entry['photo'] == true) 'photo': true,
+              if (entry['cut'] == true) 'cut': true,
               if (entry['role'] == 'user' && entry['mentions'] is List)
                 'mentions': (entry['mentions'] as List).whereType<String>().take(DirectProvider.values.length).toList(),
             },
       ],
     );
     if (json['owner'] case final String owner) thread.owner = owner;
+    if (json['account'] case final String account) thread.account = account;
+    if (json['reviewed'] case final int reviewed) thread.reviewed = reviewed;
     if (json['teamNote'] case {'at': final int index, 'text': final String note}) {
       if (thread.owner != null && index >= 0 && index < thread.log.length && thread.log[index]['role'] == 'assistant') {
         thread.rememberTeam(index, note);
@@ -544,9 +715,38 @@ class ThreadBook {
   final teams = <String, Map<String, dynamic>>{};
   TeamProfiles profiles = const TeamProfiles();
 
+  /// The account last chosen ('' for none, null in a book kept before it said
+  /// so) and the conversation each account left open. Ids only: one deleted or
+  /// dropped since is simply not there.
+  String? agent;
+  final open = <String, String>{};
+
+  /// What [kept] holds that this one, started without it, does not.
+  void adopt(ThreadBook kept) {
+    threads.addAll([
+      for (final one in kept.threads)
+        if (!threads.any((mine) => mine.id == one.id)) one,
+    ]);
+    if (name.isEmpty) name = kept.name;
+    if (automation == null) {
+      automation = kept.automation;
+      tools.addAll({...kept.tools, ...tools});
+    }
+    if (profiles.isEmpty) profiles = kept.profiles;
+    agent ??= kept.agent;
+    for (final MapEntry(:key, :value) in kept.open.entries) {
+      open.putIfAbsent(key, () => value);
+    }
+    for (final MapEntry(:key, :value) in kept.teams.entries) {
+      teams.putIfAbsent(key, () => value);
+    }
+  }
+
   Map<String, Object?> toJson() => {
     'v': 1,
     'name': name,
+    'agent': ?agent,
+    if (open.isNotEmpty) 'open': open,
     if (teams.isNotEmpty) 'teams': teams,
     if (!profiles.isEmpty) 'teamProfiles': profiles.toJson(),
     'automation': ?automation,
@@ -559,30 +759,41 @@ class ThreadBook {
 }
 
 /// [ThreadBook] in its own device-only Keychain entry, bounded: 20
-/// conversations of 40 entries and 64 KiB each, 256 KiB in all, the oldest
-/// going first.
+/// conversations of 200 entries and 128 KiB each, 512 KiB in all, the oldest
+/// going first and those an account has open last.
 class AssistantThreadStore {
   AssistantThreadStore(this._vault);
 
   static const key = 'zeroide.assistant_threads.v1';
   static const maxThreads = 20;
-  static const maxEntries = 40;
+  // One conversation goes on for days, so the phone keeps more of it than a
+  // model is handed: [replayEntries] and [replayBytes] bound that part.
+  static const maxEntries = 200;
+  static const replayEntries = 40;
   // Keep the preceding question alongside a long answer without increasing
-  // the context handed to a model or the total secure-store allowance.
+  // the context handed to a model.
   static const replayBytes = 64 * 1024;
   static const maxThreadBytes = maxAssistantTextBytes + replayBytes;
-  static const maxBookBytes = 256 * 1024;
+  static const maxBookBytes = 512 * 1024;
   static const maxName = 32;
 
   final Vault _vault;
   final _serial = _Serial();
+  bool _read = false;
 
   Future<ThreadBook> load() async {
+    final book = await _load();
+    if (book != null) _read = true;
+    return book ?? ThreadBook();
+  }
+
+  /// What the keychain holds, or null while it cannot say.
+  Future<ThreadBook?> _load() async {
     final String? text;
     try {
       text = await _vault.read(key);
     } catch (_) {
-      return ThreadBook();
+      return null;
     }
     final record = _decode(text);
     if (record is! Map || record['v'] != 1) return ThreadBook();
@@ -599,6 +810,12 @@ class AssistantThreadStore {
       ],
     );
     book.profiles = TeamProfiles.fromJson(record['teamProfiles']);
+    if (record['agent'] case final String agent) book.agent = agent;
+    if (record['open'] case final Map open) {
+      for (final MapEntry(:key, :value) in open.entries) {
+        if (key is String && value is String) book.open[key] = value;
+      }
+    }
     final teams = record['teams'];
     if (teams is Map) {
       for (final entry in teams.entries) {
@@ -620,7 +837,19 @@ class AssistantThreadStore {
   /// Keeps [book] to its newest conversations and writes it; each one is
   /// bounded as it is written (see [AssistantThread.toJson]).
   Future<bool> save(ThreadBook book) => _serial.run(() async {
-    book.threads.sort((a, b) => b.at.compareTo(a.at));
+    if (!_read) {
+      // A locked keychain is not an empty one: take in what it holds before
+      // the first write, and write nothing while it still cannot say.
+      final kept = await _load();
+      if (kept == null) return false;
+      _read = true;
+      book.adopt(kept);
+    }
+    final open = book.open.values.toSet();
+    book.threads.sort((a, b) {
+      final first = (open.contains(b.id) ? 1 : 0) - (open.contains(a.id) ? 1 : 0);
+      return first != 0 ? first : b.at.compareTo(a.at);
+    });
     if (book.threads.length > maxThreads) book.threads.removeRange(maxThreads, book.threads.length);
     // Past the book's bytes the oldest go, from the list on screen too, so
     // what it shows is what comes back.
@@ -643,7 +872,11 @@ class AssistantThreadStore {
 
   /// Searches saved threads by case-insensitive query tokens against thread
   /// titles and turn texts, returning up to [limit] hits with 240-char excerpts.
-  Future<List<Map<String, String>>> search(String query, {int limit = 8}) async {
+  Future<List<Map<String, String>>> search(
+    String query, {
+    int limit = 8,
+    bool Function(AssistantThread thread)? where,
+  }) async {
     final tokens = query
         .trim()
         .toLowerCase()
@@ -651,8 +884,8 @@ class AssistantThreadStore {
         .where((token) => token.isNotEmpty)
         .toList();
     if (tokens.isEmpty || limit <= 0) return const [];
-    final book = await load();
-    final sorted = [...book.threads]..sort((a, b) => b.at.compareTo(a.at));
+    final book = await _load() ?? ThreadBook();
+    final sorted = [...book.threads.where(where ?? (_) => true)]..sort((a, b) => b.at.compareTo(a.at));
     final hits = <Map<String, String>>[];
     for (final thread in sorted) {
       final title = thread.title;

@@ -946,13 +946,9 @@ void main() {
       direct.device = FakeDevice((_, _) => (status: 200, value: null)).call;
       expect(((await post(direct, {'action': 'read', 'after': 0}))['page'] as Map).containsKey('storage'), isFalse);
 
-      // Thread replacement (newThread, clearThread) and account switch (select) clear storage.
+      // Thread replacement (newThread) and account switch (select) clear storage.
       await populate();
       await post(direct, {'action': 'newThread'});
-      expect(((await post(direct, {'action': 'read', 'after': 0}))['page'] as Map).containsKey('storage'), isFalse);
-
-      await populate();
-      await post(direct, {'action': 'clearThread'});
       expect(((await post(direct, {'action': 'read', 'after': 0}))['page'] as Map).containsKey('storage'), isFalse);
 
       await populate();
@@ -1215,8 +1211,11 @@ void main() {
       final page = (await post(direct, {'action': 'read', 'after': 0}))['page'] as Map<String, dynamic>;
       expect((page['events'] as List).first['text'], 'first');
       expect((await direct.apply({'action': 'restoreThread', 'key': direct.key, 'id': id})).status, 409);
-      await post(direct, {'action': 'clearThread'});
-      expect((await post(direct, {'action': 'threads'}))['threads'], isEmpty);
+      provider.replies.add(chatText('two'));
+      await post(direct, {'action': 'send', 'text': 'What came\nlast? ${'x' * 90}'});
+      await settled(direct);
+      final later = ((await post(direct, {'action': 'threads'}))['threads'] as List).single as Map;
+      expect(later, allOf(containsPair('title', 'first'), containsPair('last', 'What came last? ${'x' * 64}…')));
     });
 
     test('a long conversation is kept bounded by entries and bytes, and stays whole on screen', () async {

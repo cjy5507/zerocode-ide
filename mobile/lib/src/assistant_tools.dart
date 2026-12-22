@@ -273,6 +273,7 @@ class ToolSession {
     this.memory = false,
     this.learnStyle = false,
     this.recallNotes = true,
+    this.noteCards = true,
     this.enabled = const {},
     this.automation,
     this.mcpTools = const [],
@@ -288,6 +289,9 @@ class ToolSession {
   final bool memory;
   final bool learnStyle;
   final bool recallNotes;
+
+  /// The model may ask to keep a note: [AssistantPreferences.noteCards].
+  final bool noteCards;
 
   /// Explicit phone access grant: true only after the person allows phone
   /// access on this phone, false when declined or revoked, null before any
@@ -345,6 +349,7 @@ bool _mobileOnly(ToolSession session) =>
 bool _mailbox(ToolSession session) => session.mailConnected;
 bool _imap(ToolSession session) => session.imapConnected;
 bool _notes(ToolSession session) => session.memory;
+bool _noteCards(ToolSession session) => session.memory && session.noteCards;
 bool _learnStyle(ToolSession session) => session.memory && session.learnStyle;
 bool _recallNotes(ToolSession session) => session.memory && (session.localResults || session.recallNotes);
 bool _pc(ToolSession session) => session.pcAvailable;
@@ -1838,7 +1843,9 @@ final assistantTools = <ToolSpec>[
     group: ToolGroup.device,
     tier: 2,
     confirm: true,
-    checkAvailable: _notes,
+    askKey: 'memory.askSave',
+    runLabel: 'memory.keep',
+    checkAvailable: _noteCards,
     description:
         'Propose one lasting fact or preference the person shared for future conversations. '
         'Keep it only after their confirmation. Never store secrets, sensitive details or one-off requests.',

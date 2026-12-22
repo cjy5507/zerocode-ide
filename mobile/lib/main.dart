@@ -25,7 +25,6 @@ void main() {
     memory: AssistantMemoryStore(vault),
     mail: GmailSync(vault),
   );
-  unawaited(direct.load());
   final controller = AppController(
     store: PairingStore(const SecureVault()),
     readInvite: (text) {
@@ -36,6 +35,7 @@ void main() {
     deviceName: _deviceName(),
     direct: direct,
   );
+  AppLifecycleListener(onResume: direct.backInFront);
   runApp(ZeroIdeApp(controller: controller));
   unawaited(controller.start());
 }

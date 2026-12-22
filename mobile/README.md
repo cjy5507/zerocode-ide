@@ -106,15 +106,48 @@ the file after two missed updates.
 ### Start a chat
 
 - On the welcome screen, choose a provider. A successful sign-in opens
-  the conversation. A saved account opens in one tap. **Back to start**
-  leaves the credentials on this phone.
+  the conversation. A saved account opens in one tap. **⋯ › Back to
+  start** leaves the credentials on this phone.
+- With no paired PC the app opens on your last conversation. **⋯ › Back to
+  start** leads to the other accounts and to pairing.
+- Opening the app or an account again goes on with the conversation you
+  left there. Each account keeps its own, so changing the AI hands nothing
+  over. Another account or server address starts a new conversation. So does
+  another key, unless the chat is open when you change it. The phone keeps
+  the newest 200 messages of a conversation. The model receives the recent
+  ones and a summary of the rest.
+- **Chat history** is the first button at the top of the chat. Each row
+  shows what the chat began with, what you asked last and when. A chat with
+  another account names its AI and goes on with it. Once that account is
+  signed out, or its key was changed, the row names no AI: you can read the
+  chat, and your next question in it goes to the account in use.
+- A question that got no answer, or only part of one, stays in the chat with
+  **Send again** under it, also after you close the app. The app never sends
+  it by itself. What the assistant already did for that question, such as
+  reading your calendar, is not done twice while you stay in that chat. A
+  team question starts over. **Send again** is gone for a question with a
+  photo once you leave the chat, and in a chat whose account is gone.
+- You can lock the phone or open another app while an answer is on its way:
+  iOS then lets the app go on for a short time. A question whose answer does
+  not end in it is there to send again.
 - **On this phone:** sign in or add an API key. These accounts work even
-  when the paired PC is offline. Use **Work** to control PC tasks.
+  when the paired PC is offline, and the app does not wait for that PC to
+  open them. Use **Work** to control PC tasks. Beside a paired PC the app
+  opens where you were last, on **Work** or on the assistant.
+- An account whose login or key was refused says so in the account list until
+  you close the app, and opens at the ways to sign in. **Reconnect** in an
+  account does the same at any time. Signing in to the same account again
+  keeps its chats, its model and its team; another person's login starts a
+  new chat. An API key or an OpenRouter sign-in says nothing of whose it is:
+  a new one keeps the model, and clears the account's nickname, its links and
+  every team it is in. The open chat goes on with your next question. If you
+  leave it or close the app before that, it waits in **Chat history**.
 - **On the paired PC:** after QR pairing and approval on the PC, open the
   account picker in **Assistant**. The IDE's available agents appear beside
   phone accounts. Select one to send a new request through that PC. The
   agent uses the login on the PC and may still need you to sign in there.
-  Pairing alone does not select an agent or send it your conversation.
+  Pairing alone selects no agent on the PC and sends it nothing. The phone
+  account you used last stays open beside it.
   If the PC goes offline, messages are not rerouted to a phone account.
 - Use the account and model controls above the phone composer to change
   the provider or its available settings. Use **Chat history** for saved
@@ -206,11 +239,12 @@ Tap a connection to choose how the pair works together.
 Larger teams show the selected member's connections in a list.
 
 The phone stores names and pair preferences with its other assistant
-settings. Each AI receives its own nickname. When you send a team question,
-the lead sees your selection and workers see the assigned members and their
-own relationships. Keep personal information out of nicknames. Renaming
-someone keeps their relationships. Disconnecting or replacing an account
-clears its name and links. An edit takes effect on the next question.
+settings. Each AI receives its own nickname. When you send a team
+question, the lead sees your selection and workers see the assigned
+members and their own relationships. Keep personal information out of
+nicknames. Renaming someone keeps their relationships. Disconnecting an
+account, or putting another account or key in its place, clears its name
+and links. An edit takes effect on the next question.
 
 Choose a team using the people button above the composer. In Debate,
 a teammate can respond to another member's findings. A configured partner
@@ -230,12 +264,52 @@ Changing a choice sends no request. A removable quote above the composer
 shows what will accompany your next typed question. Tap the cross to
 remove it. Starting a new conversation clears the selection.
 
+### Memories and personality
+
+After an answer the phone asks once whether to remember you. Tap
+**Remember me** to carry three things over to every new chat: your
+memories, your personality text, and where your last five chats with that
+account began and ended. This works with phone access off. **Not now**
+changes nothing.
+
+From then on the phone notes lasting things you tell it by itself, such as
+a name, an allergy or how you like to be helped. A line under the chat
+shows what it noted. **Undo** takes that back until your next question.
+Say "remember this" and it looks at once. Otherwise it waits until the chat
+has been quiet for 45 seconds, or until you open **Memories**. Until then a
+new chat is told your latest words as you wrote them.
+
+- **What it sends:** one short request without tools, to the account you
+  were talking to. It holds only your own messages since the last time, up
+  to 30, and the memories that go along with a question anyway. Your next
+  question cancels it. The account counts it like any other request.
+- **What it keeps:** at most five notes a time, up to 200 characters each.
+  Every note has to rest on words you wrote. The phone itself refuses
+  passwords, codes and long numbers. It changes or drops a note you wrote or
+  edited only when you ask it to.
+- **What it leaves alone:** chats from before you said yes, except the last
+  day's, chats from while it was off, and messages with text from a file,
+  web page, app or mail in them.
+
+Open **⋯ › Memories** to add, edit or delete a memory. Turn off **Learn
+from chats** to stop the notes, or **Remember me** to keep all memories on
+the phone. **Soul** holds what you want the assistant to be like, up to
+1,500 characters. It goes to the AI you use once you save it, and has its
+own switch. At most 3,000 characters of memories go along, those you wrote
+first and then the newest. The screen says how many that is.
+
+Memories and personality are yours, not one account's: they go to
+whichever phone account you use. No chat is told to another account.
+Google sign-in, guests, teammates and PC agents receive none of this. The
+page shows what the phone just noted and how many memories there are, never
+the list.
+
 ### Learning from corrections
 
 When phone access and **Learn from chats** are on, ask for a lasting
 preference, such as shorter replies. The assistant shows the settings it
 changed. Tap **Undo** before your next request to revert that change.
-Other preferences and personal notes stay in place. The phone uses the
+Other preferences and your memories stay in place. The phone uses the
 commands you typed in the current conversation to sort the suggestions
 shown when you type \`/\`. It keeps no separate usage log.
 

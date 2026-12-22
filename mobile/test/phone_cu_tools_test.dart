@@ -144,9 +144,9 @@ void main() {
       );
 
       // 10-round multi-step loop (> old 8-step cap!):
-      // User approves phone_screen_launch("배달의민족") ONCE -> unlocks turn lease & calls beginBackgroundTask
-      // -> remaining 9 tool rounds (act/read/scroll/batch) run WITHOUT deadlocking on another confirmation card
-      // -> endBackgroundTask called on turn finish.
+      // User approves phone_screen_launch("배달의민족") ONCE -> unlocks turn lease
+      // -> remaining 9 tool rounds (act/read/scroll/batch) run WITHOUT deadlocking on another confirmation card.
+      // The phone gives background time while the turn works, and has it back while a card waits and at the end.
       provider.replies
         ..add(chatCall('c1', 'phone_screen_launch', {'app': '배달의민족'}))
         ..add(
@@ -172,7 +172,8 @@ void main() {
       expect(pending['tool'], 'phone_screen_launch');
       expect(pending['target'], '배달의민족');
       expect(pending['allowAlways'], isTrue);
-      expect(nativeMethods, isEmpty, reason: 'background task waits until approval');
+      expect(nativeMethods, ['beginBackgroundTask', 'endBackgroundTask'], reason: 'a waiting card holds no time');
+      nativeMethods.clear();
       final whileAsking = await direct.apply({'action': 'selectScreenTarget', 'key': direct.key, 'target': null});
       expect(whileAsking.status, 409);
       expect(direct.describe()['screenTarget'], 'phone-ab12');
@@ -211,6 +212,7 @@ void main() {
       expect(pendingTurn2['allowAlways'], isTrue);
 
       // Approving with mode: 'always' unlocks BOTH phone_screen_launch and phone_screen_act for the session.
+      nativeMethods.clear();
       await post(direct, {'action': 'confirmTool', 'actionId': pendingTurn2['actionId'], 'mode': 'always'});
       await settled(direct);
       expect(nativeMethods, ['beginBackgroundTask', 'endBackgroundTask']);
@@ -400,7 +402,6 @@ void main() {
       // 3. Multi-step mobile-brain run with ZERO resting PC panes:
       // Approve launch("배달의민족") ONCE -> batch act -> click mark -> read filter -> stop,
       // all via POST /api/cu/device with ZERO /api/cu/instruct calls!
-      bgCalls.clear();
       banners.clear();
       provider.replies
         ..add(chatCall('m1', 'phone_screen_launch', {'app': '배달의민족'}))
@@ -433,6 +434,7 @@ void main() {
       final askLaunch = await waitTurn(direct, 'step3-ask-launch');
       expect(askLaunch['status'], 'asking');
       expect((askLaunch['pendingAction'] as Map)['tool'], 'phone_screen_launch');
+      bgCalls.clear();
       unawaited(post(direct, {'action': 'confirmTool', 'actionId': (askLaunch['pendingAction'] as Map)['actionId']}));
 
       // Call 5: launch
@@ -530,8 +532,7 @@ void main() {
         'Paired Mac ZeroCode needs an update/restart to enable direct mobile driver (/api/cu/device).',
       );
 
-      // 5. phone_cu_stop calls POST /api/cu/stop with {}, clears turn lease, and calls endBackgroundTask!
-      bgCalls.clear();
+      // 5. phone_cu_stop calls POST /api/cu/stop with {} and clears the turn lease!
       provider.replies
         ..add(chatCall('s1', 'phone_screen_launch', {'app': 'Safari'}))
         ..add(chatCall('s2', 'phone_cu_stop', {}))
@@ -540,6 +541,7 @@ void main() {
       await post(direct, {'action': 'send', 'text': '사파리 열고 바로 중지한 다음 홈으로 가줘'});
       final askSafari = await waitTurn(direct, 'step5-ask-safari');
       expect(askSafari['status'], 'asking');
+      bgCalls.clear();
       unawaited(post(direct, {'action': 'confirmTool', 'actionId': (askSafari['pendingAction'] as Map)['actionId']}));
 
       await waitForCalls(link, 12, direct, 'step5-launch-safari');

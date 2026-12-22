@@ -235,7 +235,9 @@ class _DirectConnectionsState extends State<DirectConnections> {
     DirectProvider provider,
   ) {
     final credential = credentials[provider];
+    final refused = credential != null && widget.direct.needsReconnect(provider);
     final subtitle = switch (credential) {
+      _ when refused => words('direct.refused'),
       final saved? when provider.isModelServer => [
         words('direct.connected'),
         ?_displayServerHost(saved.baseUrl),
@@ -262,7 +264,7 @@ class _DirectConnectionsState extends State<DirectConnections> {
         onTap: () async {
           final open = widget.openChat;
           final DirectProvider? chosen;
-          if (open != null && credentials.containsKey(provider)) {
+          if (open != null && credential != null && !refused) {
             chosen = provider;
           } else if (provider.isModelServer) {
             chosen = await ModelServerSheet.show(context, widget.direct, provider);
@@ -278,7 +280,10 @@ class _DirectConnectionsState extends State<DirectConnections> {
             child: Row(
               children: [
                 if (credential != null) ...[
-                  Icon(Icons.check_circle_outline, color: palette.chalk),
+                  Icon(
+                    refused ? Icons.error_outline : Icons.check_circle_outline,
+                    color: refused ? palette.halt : palette.chalk,
+                  ),
                   const SizedBox(width: 12),
                 ],
                 Expanded(
@@ -411,7 +416,12 @@ class _DirectConnectSheetState extends State<DirectConnectSheet> {
   ClaudeCodeStart? _claudeStart;
   bool _busy = false;
   String? _problem;
-  bool _deviceOn = false;
+  late bool _deviceOn = _initialConnected?.isOAuth ?? false;
+
+  /// The ways to sign in show over an account that is still kept: once its AI
+  /// refused it, or when the person asks. Nothing of the account goes before
+  /// a new login came.
+  late bool _again = widget.direct.needsReconnect(widget.provider);
   DeviceCode? _device;
   SignInCancel? _cancel;
 
@@ -849,19 +859,31 @@ class _DirectConnectSheetState extends State<DirectConnectSheet> {
           child: Text(words('direct.save')),
         ),
         const SizedBox(height: 8),
-        OutlinedButton(
-          key: const Key('direct-disconnect'),
-          onPressed: enabled
-              ? () => _run(() async {
-                  await direct.disconnect(DirectProvider.openAiApi);
-                  return null;
-                })
-              : null,
-          child: Text(words('direct.disconnect')),
-        ),
+        ..._accountActions(words),
       ],
     );
   }
+
+  List<Widget> _accountActions(Words words) => [
+    if (!_again) ...[
+      OutlinedButton(
+        key: const Key('direct-reconnect'),
+        onPressed: _busy ? null : () => setState(() => _again = true),
+        child: Text(words('direct.reconnect')),
+      ),
+      const SizedBox(height: 8),
+    ],
+    OutlinedButton(
+      key: const Key('direct-disconnect'),
+      onPressed: _busy
+          ? null
+          : () => _run(() async {
+              await widget.direct.disconnect(widget.provider);
+              return null;
+            }),
+      child: Text(words('direct.disconnect')),
+    ),
+  ];
 
   Future<void> _startClaudeSignIn() async {
     if (_busy) return;
@@ -915,7 +937,8 @@ class _DirectConnectSheetState extends State<DirectConnectSheet> {
     final palette = Palette.of(context);
     final direct = widget.direct;
     final provider = widget.provider;
-    final connected = direct.credentials[provider];
+    final saved = direct.credentials[provider];
+    final connected = _again ? null : saved;
     final note = switch (provider) {
       DirectProvider.anthropicApi => (words('direct.claudeNote'), const Key('direct-claude-note')),
       DirectProvider.googleGemini => (words('direct.geminiNote'), const Key('direct-gemini-note')),
@@ -1010,16 +1033,7 @@ class _DirectConnectSheetState extends State<DirectConnectSheet> {
                   child: Text(words('direct.save')),
                 ),
                 const SizedBox(height: 8),
-                OutlinedButton(
-                  key: const Key('direct-disconnect'),
-                  onPressed: enabled
-                      ? () => _run(() async {
-                          await direct.disconnect(provider);
-                          return null;
-                        })
-                      : null,
-                  child: Text(words('direct.disconnect')),
-                ),
+                ..._accountActions(words),
               ] else ...[
                 if (provider == DirectProvider.openRouter) ...[
                   const SizedBox(height: 12),
@@ -1212,6 +1226,7 @@ class _DirectConnectSheetState extends State<DirectConnectSheet> {
                     child: Text(words('direct.save')),
                   ),
                 ],
+                if (saved != null) ...[const SizedBox(height: 8), ..._accountActions(words)],
               ],
               if (_busy && _device == null)
                 Padding(

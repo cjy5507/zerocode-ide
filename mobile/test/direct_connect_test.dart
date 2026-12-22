@@ -10,6 +10,7 @@ import 'fakes.dart';
 
 class _ClaudeFlows extends OAuthFlows {
   bool blocked = false;
+  String? account;
   int calls = 0;
   late String pastedCode;
   late ClaudeCodeStart exchanged;
@@ -20,12 +21,29 @@ class _ClaudeFlows extends OAuthFlows {
     pastedCode = pasted;
     exchanged = start;
     if (blocked) throw const OAuthError('http', 403);
-    return const OAuthCredential(
+    return OAuthCredential(
       provider: DirectProvider.anthropicApi,
       accessToken: 'test-access',
       refreshToken: 'test-refresh',
+      accountId: account,
     );
   }
+}
+
+/// An AI that takes no login, and a phone that reaches nothing else.
+class _Refusing extends DirectLlmClient {
+  _Refusing() : super(allow: (_) => false);
+
+  @override
+  Future<LlmReply> complete({
+    required OAuthCredential credential,
+    required String system,
+    required List<ChatTurn> turns,
+    required List<ToolSpec> tools,
+    required void Function(String text) onText,
+    required StreamAbort abort,
+    bool createImage = false,
+  }) async => throw const LlmError(401, 'http');
 }
 
 void main() {
@@ -40,19 +58,30 @@ void main() {
   late DirectAssistantService direct;
   late MethodCall launch;
 
-  Future<void> openClaude(WidgetTester tester) async {
+  Future<void> openClaude(
+    WidgetTester tester, {
+    OAuthCredential? kept,
+    bool refused = false,
+    void Function(DirectProvider)? openChat,
+  }) async {
     const launcher = MethodChannel('plugins.flutter.io/url_launcher');
     tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(launcher, (call) async {
       launch = call;
       return true;
     });
     flows = _ClaudeFlows();
-    direct = DirectAssistantService(store: OAuthCredentialStore(FakeVault()), flows: flows);
+    direct = DirectAssistantService(store: OAuthCredentialStore(FakeVault()), flows: flows, client: _Refusing());
     addTearDown(direct.dispose);
+    if (kept != null) await direct.connect(kept);
+    if (refused) {
+      direct.select(provider.id);
+      await direct.apply({'action': 'send', 'key': direct.key, 'text': 'Hello'});
+      await tester.pump();
+    }
     await tester.pumpWidget(
       MaterialApp(
         home: Scaffold(
-          body: SingleChildScrollView(child: DirectConnections(direct: direct)),
+          body: SingleChildScrollView(child: DirectConnections(direct: direct, openChat: openChat)),
         ),
       ),
     );
@@ -110,5 +139,60 @@ void main() {
     expect(direct.credentials[provider]!.isOAuth, isFalse);
     expect(subtitle('direct.via.anthropicApi'), findsNothing);
     expect(subtitle('direct.via.claudeOAuth'), findsNothing);
+  });
+
+  testWidgets('an account its AI refused says so, and its sheet opens at the ways to sign in', (tester) async {
+    await openClaude(
+      tester,
+      kept: const OAuthCredential(provider: provider, accessToken: 'refused-key'),
+      refused: true,
+    );
+    expect(subtitle('direct.refused'), findsOneWidget);
+    expect(subtitle('direct.connected'), findsNothing);
+    expect(signIn, findsOneWidget);
+    expect(keyField, findsOneWidget);
+    expect(find.byKey(const Key('direct-disconnect')), findsOneWidget);
+    await pasteCode(tester);
+    expect(subtitle('direct.refused'), findsNothing);
+    expect(subtitle('direct.connected'), findsOneWidget);
+  });
+
+  testWidgets('on the start screen a refused account opens at the ways to sign in, and its chat after', (tester) async {
+    final opened = <DirectProvider>[];
+    await openClaude(
+      tester,
+      kept: const OAuthCredential(provider: provider, accessToken: 'refused-key'),
+      refused: true,
+      openChat: opened.add,
+    );
+    expect(signIn, findsOneWidget);
+    await pasteCode(tester);
+    expect(opened, isEmpty);
+    await tester.tap(row);
+    await tester.pumpAndSettle();
+    expect(opened, [provider], reason: 'one that works opens at one tap');
+  });
+
+  testWidgets('an account is connected again in its own sheet, and is let go only when asked', (tester) async {
+    const kept = OAuthCredential(
+      provider: provider,
+      accessToken: 'old-access',
+      refreshToken: 'old-refresh',
+      accountId: 'person-1',
+    );
+    await openClaude(tester, kept: kept);
+    final again = find.byKey(const Key('direct-reconnect'));
+    expect(signIn, findsNothing);
+    await tester.ensureVisible(again);
+    await tester.tap(again);
+    await tester.pumpAndSettle();
+    expect(direct.credentials[provider]!.accessToken, 'old-access');
+    expect(again, findsNothing);
+    expect(find.byKey(const Key('direct-disconnect')), findsOneWidget);
+    flows.account = 'person-1';
+    await pasteCode(tester);
+    expect(direct.credentials[provider]!.accessToken, 'test-access');
+    expect(find.byType(DirectConnectSheet), findsNothing);
+    expect(subtitle('direct.connected'), findsOneWidget);
   });
 }
