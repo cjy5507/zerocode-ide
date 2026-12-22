@@ -1153,17 +1153,27 @@ const zcHit = (x, y) => {
   }
   return hit;
 };
-// Every ground a person sees at once: the page, and inside it each open shadow
-// root and each frame of its own that is drawn.
-const zcRoots = () => {
-  const roots = [document];
+// Every ground a person sees at once: the page, or one element of it, and
+// inside it each open shadow root and each frame of its own that is drawn.
+const zcRoots = (from = document) => {
+  const roots = [from];
   for (const root of roots) {
-    for (const el of root.querySelectorAll("*")) {
+    for (const el of [...(root.nodeType === 1 ? [root] : []), ...root.querySelectorAll("*")]) {
       const inside = zcInside(el);
       if (inside && (inside === el.shadowRoot || zcVisible(el))) roots.push(inside);
     }
   }
   return roots;
+};
+// The texts an element shows: its own, then each ground's inside it — a
+// frame's, and a shadow root's by its children that are drawn, for innerText
+// answers one that is not with every word it holds.
+const zcShown = (element) => {
+  const words = (node) => String((typeof node.innerText === "string" ? node.innerText : node.textContent) || "");
+  const range = document.createRange();
+  const drawn = (node) => { range.selectNodeContents(node); return range.getClientRects().length > 0; };
+  const inside = zcRoots(element).slice(1).map((root) => root.host ? [...root.childNodes].filter(drawn).map(words).join("\n") : words(root.body || root));
+  return [words(element), ...inside].filter((text) => text.trim());
 };
 // The words an element shows. Its own text counts neither what a shadow root
 // draws nor what fills a slot from outside it, so an element built of those is
@@ -3448,8 +3458,8 @@ pub(crate) fn find_tally(answer: &serde_json::Value) -> Option<serde_json::Value
 const BROWSER_COUNT_BODY: &str = r#"
 const fold = (words) => String(words || "").replace(/\s+/g, " ").toLowerCase();
 const asked = fold(request.text).trim();
-const shown = fold((document.body || document.documentElement).innerText);
-return zcEncode({ ok: true, value: { count: asked ? shown.split(asked).length - 1 : 0, index: 0 } });
+const count = asked ? zcShown(document.body || document.documentElement).reduce((sum, text) => sum + fold(text).split(asked).length - 1, 0) : 0;
+return zcEncode({ ok: true, value: { count, index: 0 } });
 "#;
 
 pub(crate) async fn automate_count(
@@ -4088,7 +4098,8 @@ pub(crate) fn network_lines(take: &RingTake) -> String {
     out
 }
 
-/// Read visible text from the document or a selector. A selector read also
+/// Read visible text from the document or a selector, and after it the text
+/// its frames and open shadow roots show. A selector read also
 /// returns a reduced DOM copy; it never returns live form values or arbitrary
 /// attributes from the logged-in page.
 pub(crate) async fn automate_read(
@@ -4129,8 +4140,7 @@ const selected = request.selector === null
   : zcSelect(request.selector);
 if (selected.code) return zcFail(selected.code);
 const element = selected.element;
-const visibleText = typeof element.innerText === "string" ? element.innerText : element.textContent;
-const whole = String(visibleText || "");
+const whole = zcShown(element).join("\n\n");
 const value = {{
   title: String(document.title || "").slice(0, {BROWSER_TITLE_CAP}),
   url: zcSafeUrl(location.href).slice(0, {BROWSER_URL_CAP}),

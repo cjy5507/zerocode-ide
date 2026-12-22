@@ -3628,6 +3628,35 @@ await test("a_look_numbers_the_controls_inside_the_pages_own_frames_and_open_sha
   } finally { await look.close(); }
 });
 
+/* What a page shows is also what its frames and its open shadow roots show: a read and a count answer all of it,
+ * the page's own text first, and nothing a component keeps folded away. */
+await test("a_read_and_a_count_answer_the_text_inside_frames_and_shadow_roots", async () => {
+  const shown = await browser.newPage({ viewport: { width: 900, height: 700 } });
+  try {
+    await shown.setContent(`<!doctype html><title>words inside</title><p>Outer words</p>
+      <iframe id="main" style="width:300px;height:80px" srcdoc="<style>p{margin:0}</style><p>Post of <b>today</b></p><p style='display:none'>Folded post</p><x-in></x-in><script>document.querySelector('x-in').attachShadow({ mode: 'open' }).innerHTML = '<p>Deep words</p>';</script>"></iframe>
+      <iframe hidden srcdoc="Unseen frame"></iframe>
+      <x-card id="card">Slotted words</x-card><x-shut style="display:none"></x-shut><x-bare></x-bare>
+      <script>
+        card.attachShadow({ mode: "open" }).innerHTML = "<style>p { margin: 0 }</style><p>Card <b>title</b></p><div style='display:contents'><p>Contents words</p></div><slot></slot><div hidden>Folded card</div><p style='visibility:hidden'>Blank card</p>";
+        document.querySelector("x-shut").attachShadow({ mode: "open" }).innerHTML = "<p>Unseen card</p>";
+        document.querySelector("x-bare").attachShadow({ mode: "open" }).append("Bare words");
+      </script>`);
+    await shown.waitForTimeout(200);
+    const said = (await evalJson(shown, twin.readScript())).value.text;
+    const count = async (words) => (await evalJson(shown, twin.countScript(words))).value.count;
+    const seen = ["Outer words", "Slotted words", "Post of today", "Card title", "Contents words", "Bare words", "Deep words"];
+    for (const words of seen) assert(said.replace(/\s+/g, " ").split(words).length === 2 && await count(words) === 1, `"${words}" is not read once`, { said, count: await count(words) });
+    for (const words of ["Unseen", "Folded", "Blank", "margin"]) assert(!said.includes(words) && await count(words) === 0, `"${words}" is not on the screen`, said);
+    assert(said.startsWith("Outer words") && await count("words") === 5, "the page's own text is not first", said);
+    // One element read by its selector says what stands inside it, its own words first; one with nothing inside, as before.
+    const card = (await evalJson(shown, twin.readScript("#card"))).value.text;
+    assert(/^Slotted words\s+Card title\s+Contents words\s*$/.test(card), "a component read by its selector", card);
+    assert((await evalJson(shown, twin.readScript("p"))).value.text === "Outer words", "a plain paragraph is read as it was");
+    return said.replace(/\s+/g, " ");
+  } finally { await shown.close(); }
+});
+
 /* A page may ask for smooth scrolling (GitHub, MDN and gov.kr do). A script's scroll then only begins: the scroll
  * answered where the page stood before it, a control off the screen was refused as covered, and the next look
  * numbered a page on the move. Every scroll of the door lands before it answers. */

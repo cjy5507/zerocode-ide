@@ -204,11 +204,10 @@ const selected = request.selector === null
   : zcSelect(request.selector);
 if (selected.code) return zcFail(selected.code);
 const element = selected.element;
-const visibleText = typeof element.innerText === "string" ? element.innerText : element.textContent;
 return zcEncode({ ok: true, value: {
   title: String(document.title || "").slice(0, ${READ_CAPS.title}),
   url: zcSafeUrl(location.href).slice(0, ${READ_CAPS.url}),
-  text: String(visibleText || "").slice(0, ${READ_CAPS.text}),
+  text: zcShown(element).join("\\n\\n").slice(0, ${READ_CAPS.text}),
   dom: request.selector === null ? null : zcDom(element).slice(0, ${READ_CAPS.dom})
 } });
 `);
