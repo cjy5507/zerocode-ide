@@ -194,11 +194,13 @@ pub(crate) fn read_pick(file: &Path) -> Option<PersonPick> {
 }
 
 /// Write the person's pick down — or take it away, for `None`: a pick of
-/// the machine's own login, or a default some other road moved.
+/// the machine's own login, or a default some other road moved. A refusal the
+/// login met before they chose it no longer counts against it.
 pub(crate) fn write_pick(file: &Path, pick: Option<&PersonPick>) -> Result<(), String> {
     let Some(pick) = pick else {
         return account_store::remove_if_present(file, "고른 계정 기록을");
     };
+    switch_clocks(file, |held| held.failures.remove(&pick.account));
     account_store::write(file, pick).map_err(|why| format!("고른 계정을 적지 못했습니다: {why}"))
 }
 

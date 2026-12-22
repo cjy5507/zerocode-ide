@@ -2592,17 +2592,17 @@ pub(super) fn antigravity_usage_report(state: &State<'_, AppState>, force: bool)
         force,
         move || {
             let mut usage = usage_antigravity::scan(epoch_ms_now());
+            usage.account = account_for_scan;
             // The CLI answers for whoever its one slot names: a login chosen
             // while it ran leaves nobody to keep this figure under.
-            let still_chosen = active_antigravity_account_id(&config_root) == account_for_scan;
-            if let Some(id) = account_for_scan.as_deref().filter(|_| still_chosen) {
+            let still_chosen = active_antigravity_account_id(&config_root) == usage.account;
+            if let Some(id) = usage.account.as_deref().filter(|_| still_chosen) {
                 land_account_reading(
                     &antigravity_account_usage_file(&local_data_root),
                     id,
                     &usage,
                 );
             }
-            usage.account = account_for_scan;
             Scanned {
                 usage,
                 road: UsageRoad::Terminal { oauth: None },
@@ -3900,6 +3900,16 @@ mod tests {
             judged().decision,
             Decision::Switch { ref to, .. } if to == "c1"
         ));
+
+        // And it is a login to go to again once they have moved on.
+        let pick = crate::account_switch::PersonPick {
+            account: "c2".to_string(),
+            at_ms: now,
+        };
+        write_pick(&codex_pick_file(local.path()), Some(&pick)).expect("write the pick");
+        codex_accounts::select_account(config.path(), local.path(), Some("c1"))
+            .expect("the person goes back to c1");
+        assert!(judged().failed_recently.is_empty());
     }
 
     #[test]

@@ -800,7 +800,7 @@ pub(crate) fn apply_antigravity_account_switch(
 ) -> Result<(), String> {
     // A bot's turn runs as the login the slot named when it began; the slot is
     // not taken from under it.
-    let _turn = usage_runtime::hold_unless_busy(state.bots().antigravity_slot()).ok_or(
+    let turn = usage_runtime::hold_unless_busy(state.bots().antigravity_slot()).ok_or(
         "Antigravity 봇이 답하는 중이라 계정을 바꾸지 않았습니다 — 답이 끝난 뒤 다시 누르세요",
     )?;
     let settings = load_settings_resilient(state.settings()).document;
@@ -812,6 +812,8 @@ pub(crate) fn apply_antigravity_account_switch(
         switched_by(&hand),
         epoch_ms_now(),
     )?;
+    // The open panes are told without a time limit, and no bot waits for them.
+    drop(turn);
     antigravity_account_switched(&app, &selected);
     Ok(())
 }

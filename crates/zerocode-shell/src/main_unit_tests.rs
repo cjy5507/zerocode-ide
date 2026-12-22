@@ -48075,6 +48075,15 @@ mod live_account_switch_tests {
                 "{fn_sig} no longer calls {kept}:\n{body}"
             );
         }
+        // Telling the open panes has no time limit, so the bots' slot is let go
+        // before it.
+        let applying = block_after(usage_cmd, "pub(crate) fn apply_antigravity_account_switch(");
+        assert!(
+            applying
+                .split_once("drop(turn);")
+                .is_some_and(|(_, after)| after.contains("antigravity_account_switched(")),
+            "a pane that does not answer holds every Antigravity bot:\n{applying}"
+        );
 
         let pane_rt = include_str!("pane_runtime.rs");
         let note_state = block_after(pane_rt, "pub(super) fn note_pane_state(");
