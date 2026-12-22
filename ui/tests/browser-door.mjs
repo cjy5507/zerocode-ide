@@ -3547,6 +3547,55 @@ await test("a_key_press_reaches_the_page_as_a_keyboard_does_keydown_keypress_key
   } finally { await keys.close(); }
 });
 
+/* The oracle is the browser itself: the same page is given the door's Enter and
+ * a real one, field by field, and must send the same forms by the same buttons. */
+await test("enter_in_a_field_sends_the_form_a_persons_enter_sends_and_a_walks_is_held_at_a_button_that_pays", async () => {
+  const forms = await browser.newPage();
+  try {
+    await forms.setContent(`
+      <form id="search"><input id="q" type="search"><button type="button">Clear</button><button id="go">Go</button><button id="other">Other</button></form>
+      <form id="picture"><input id="word"><input id="lens" type="image" alt="Find"></form>
+      <form id="alone"><input id="only"></form>
+      <form id="pair"><input id="left"><input id="right" type="email"></form>
+      <form id="shut"><input id="closed"><button id="off" disabled>Send</button></form>
+      <form id="own"><input id="mine"><button>Go</button></form>
+      <form id="long"><textarea id="area"></textarea><button>Go</button></form>
+      <form id="away"></form><input id="far" form="away"><button id="farther" form="away">Go</button>
+      <input id="loose">
+      <form id="till"><input id="card"><button id="pay">결제하기</button></form>
+      <script>
+        window.sent = []; window.keys = 0;
+        document.addEventListener("keydown", (event) => { window.keys += 1; if (event.target.id === "mine") event.preventDefault(); }, true);
+        document.addEventListener("submit", (event) => { event.preventDefault(); window.sent.push(event.target.id + " by " + (event.submitter ? event.submitter.id : "itself")); }, true);
+      </script>`);
+    const sentBy = async (id, how) => {
+      await forms.evaluate(() => { window.sent = []; window.keys = 0; });
+      await forms.focus("#" + id);
+      const answer = await how();
+      return { answer, sent: await forms.evaluate(() => window.sent.join(", ")), keys: await forms.evaluate(() => window.keys) };
+    };
+    const said = [];
+    for (const id of ["q", "word", "only", "left", "closed", "mine", "area", "far", "loose", "card"]) {
+      const person = await sentBy(id, () => forms.keyboard.press("Enter"));
+      const door = await sentBy(id, () => evalJson(forms, keyScript("enter")));
+      assert(door.answer.ok && door.sent === person.sent, "Enter sent another form than a person's does", { id, door, person });
+      said.push(id + ":" + (door.sent || "nothing"));
+    }
+    const chord = await sentBy("q", () => evalJson(forms, keyScript("cmdorctrl+enter")));
+    assert(chord.answer.ok && chord.sent === "", "a chord sent the form", chord);
+
+    // On a walk nobody is watching: held before the page hears a key, as a press on that button is.
+    const { writes, ...press } = pagePress("enter");
+    const walk = (selector) => script({ selector, writes, press, held: [{ kind: "payment", words: ["결제"] }] }, rustBody("KEY_PRESS_BODY"));
+    const held = await sentBy("card", () => evalJson(forms, walk(null)));
+    assert(!held.answer.ok && held.answer.code === "held_press" && held.answer.kind === "payment" && held.keys === 0 && held.sent === "",
+      "an Enter paid on a walk nobody is watching", held);
+    const free = await sentBy("only", () => evalJson(forms, walk("#q")));
+    assert(free.answer.ok && free.sent === "search by go", "a walk's Enter that pays nothing was held", free);
+    return said.join(" · ");
+  } finally { await forms.close(); }
+});
+
 await test("a_key_that_writes_is_held_at_a_password_field_before_its_first_event_and_enter_is_not", async () => {
   const secret = await browser.newPage();
   try {

@@ -1698,9 +1698,8 @@ where
     /// the proof of the field, and the window and document it was made in are
     /// the ones the last look read. A phone is never typed into. A page's own
     /// key road (`press`) focuses a selector and sends synthetic key events:
-    /// it pins nothing the field holds, refuses nothing when the focus moved,
-    /// and holds nothing a payment or a send would ask about first, which its
-    /// clicks do — so a Return there would be a way round the guards a press
+    /// it pins nothing the field holds and refuses nothing when the focus
+    /// moved — so a Return there would be a way round the guards a press
     /// meets, and a page never holds one.
     fn can_submit(&self) -> bool {
         self.earned

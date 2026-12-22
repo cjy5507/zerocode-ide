@@ -958,7 +958,7 @@ pub(crate) fn input_report(
         "synthetic-keys" => (
             false,
             Some(
-                "합성 키 이벤트는 isTrusted 검사를 요구하는 페이지에서 거부될 수 있고, 글 넣기·초점 이동·양식 제출 같은 브라우저 기본 동작은 하지 않습니다 — 페이지의 키 처리기만 듣습니다"
+                "합성 키 이벤트는 isTrusted 검사를 요구하는 페이지에서 거부될 수 있고, 글 넣기·초점 이동 같은 브라우저 기본 동작은 하지 않습니다 — 한 줄 칸의 enter만 사람의 Enter처럼 양식을 제출합니다"
                     .to_string(),
             ),
         ),
@@ -4262,11 +4262,15 @@ pub(crate) async fn automate_press(
         checked,
         || browser_pane_of(app, state, label),
         |keys, pane| async move {
-            let request = serde_json::json!({
+            let mut request = serde_json::json!({
                 "selector": press.selector,
                 "writes": keys.writes.as_str(),
                 "press": keys,
             });
+            // As a press by selector (`press`): held on a walk.
+            if let Some(held) = crate::computer_use::confirm::held_on_this_walk() {
+                request["held"] = held;
+            }
             let reply = page_json(
                 &pane,
                 automation_script(&request, KEY_PRESS_BODY),
@@ -4356,6 +4360,19 @@ const secureField = zcSecretField(target);
 if (request.writes !== "nothing" && secureField) {
   return zcEncode({ ok: true, value: { method: "held", secureField } });
 }
+// A key a script sends does nothing by itself, so what a person's Enter does in
+// a one-line field when the page leaves the key alone is done below: the form's
+// first submit button is pressed, or, with none and no other such field, the
+// form is sent. That button is read before the first key: on a walk, one that
+// says it pays is held as a press on it is (`zcHeldPress`).
+const press = request.press;
+const oneLine = (el) => String(el.tagName).toLowerCase() === "input"
+  && /^(text|search|tel|url|email|password|date|month|week|time|datetime-local|number)$/.test(el.type);
+const form = press.key.key === "Enter" && !press.held.length && oneLine(target) ? target.form : null;
+const button = form && [...form.getRootNode().querySelectorAll("button, input")]
+  .find((el) => el.form === form && /^(submit|image)$/.test(el.type));
+const heldPress = button && zcHeldPress(button, request.held);
+if (heldPress) return heldPress;
 if (request.selector !== null) {
   target.scrollIntoView({ block: "center", inline: "center", behavior: "auto" });
   if (typeof target.focus === "function") target.focus({ preventScroll: true });
@@ -4374,13 +4391,13 @@ const send = (type, one, charCode) => {
   }
   return at.dispatchEvent(event);
 };
-const press = request.press;
 for (const held of press.held) {
   flags[held.flag] = true;
   send("keydown", held, 0);
 }
-const heard = send("keydown", press.key, 0);
-if (heard && press.text) send("keypress", press.key, press.text);
+const heard = send("keydown", press.key, 0) && (!press.text || send("keypress", press.key, press.text));
+if (heard && button) button.click();
+else if (heard && form && [...form.elements].filter(oneLine).length === 1) form.requestSubmit();
 send("keyup", press.key, 0);
 for (const held of [...press.held].reverse()) {
   flags[held.flag] = false;

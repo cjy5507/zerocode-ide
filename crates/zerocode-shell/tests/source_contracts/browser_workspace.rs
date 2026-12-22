@@ -979,7 +979,7 @@ fn a_pages_unsent_refusals_come_before_its_first_event() {
         // keydown or the focus its selector asks; a point's, its pointer.
         (
             "pub(crate) const KEY_PRESS_BODY: &str",
-            &["dispatchEvent(", ".focus("][..],
+            &["dispatchEvent(", ".focus(", ".click()", ".requestSubmit("][..],
         ),
         (
             "pub(crate) const POINT_PRESS_BODY: &str",

@@ -41004,8 +41004,8 @@ fn a_scheduled_flow_with_no_agent_is_walked_through_the_windows_own_door() {
     assert_eq!(
         door.matches("crate::computer_use::confirm::held_on_this_walk()")
             .count(),
-        2,
-        "a press by selector and a press by point both ask what the walk holds"
+        3,
+        "a press by selector, a press by point and a key each ask what the walk holds"
     );
     let pressing = block_after(shipped_backend(), "fn call_with_confirmation_asker(");
     assert!(
