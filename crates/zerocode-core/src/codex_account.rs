@@ -42,6 +42,9 @@ pub const HOME_VAR: &str = "CODEX_HOME";
 /// The file the CLI writes its login into, inside that home.
 pub const AUTH_FILE: &str = "auth.json";
 
+/// What that file's `auth_mode` says of a ChatGPT sign-in.
+const CHATGPT_AUTH_MODE: &str = "chatgpt";
+
 /// Where the window remembers the accounts it holds and which one is chosen —
 /// one file in the app's data folder ([`crate::app::IDENTIFIER`]).
 ///
@@ -143,10 +146,14 @@ pub fn identity_from_auth(json: &str) -> (AuthKind, CodexIdentity) {
     let Ok(parsed) = serde_json::from_str::<serde_json::Value>(json) else {
         return (AuthKind::None, CodexIdentity::default());
     };
-    // An API key beats the tokens, exactly as it does inside the CLI — and it
-    // has no email in it, which is a fact about the login and not a failure to
-    // read one.
-    if tidy(parsed.get(API_KEY_VAR).and_then(|one| one.as_str())).is_some() {
+    // The mode a file names says which of the two it is, and a file that names
+    // none is its key's: the CLI's own order (`AuthDotJson::resolved_mode`). A
+    // browser sign-in leaves a key beside its tokens whenever the account can
+    // have one, and runs on the tokens. A key has no email in it, which is a
+    // fact about the login and not a failure to read one.
+    if claim(&parsed, "auth_mode") != Some(CHATGPT_AUTH_MODE)
+        && tidy(claim(&parsed, API_KEY_VAR)).is_some()
+    {
         return (AuthKind::ApiKey, CodexIdentity::default());
     }
     let tokens = parsed.get("tokens");
@@ -342,6 +349,29 @@ mod tests {
             added_at: 0,
         };
         assert!(!account.label().is_empty(), "a nameless row said nothing");
+    }
+
+    /// A browser sign-in leaves an API key beside its tokens whenever the
+    /// account can have one. Read as a key's, that login lost its name, and two
+    /// people's looked like one.
+    #[test]
+    fn a_key_beside_the_tokens_does_not_hide_who_signed_in() {
+        let file = |mode: Option<&str>| {
+            serde_json::json!({
+                "auth_mode": mode,
+                "OPENAI_API_KEY": "sk-abc",
+                "tokens": { "id_token": token(serde_json::json!({ "email": "dev@example.com" })) },
+            })
+            .to_string()
+        };
+        let (kind, identity) = identity_from_auth(&file(Some("chatgpt")));
+        assert_eq!(kind, AuthKind::Oauth);
+        assert_eq!(identity.email.as_deref(), Some("dev@example.com"));
+        // Older CLIs named no mode, and the CLI runs such a file on its key.
+        for mode in [None, Some("apikey")] {
+            let (kind, identity) = identity_from_auth(&file(mode));
+            assert_eq!((kind, identity.email), (AuthKind::ApiKey, None), "{mode:?}");
+        }
     }
 
     #[test]
