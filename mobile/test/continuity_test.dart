@@ -449,13 +449,15 @@ void main() {
     }
 
     test('goes out again in its own bubble, also after the app was closed', () async {
-      await lose(await talking(), {'action': 'send', 'text': 'When does the train leave?'});
+      await lose(await talking(), {'action': 'send', 'text': 'When does the train leave?', 'imported': true});
       final direct = await restart();
       expect((await settled(direct))['unanswered'], isTrue);
 
       provider.replies.add(chatText('At nine.'));
       await post(direct, {'action': 'again'});
-      expect((await settled(direct)).containsKey('unanswered'), isFalse);
+      final page = await settled(direct);
+      expect(page.containsKey('unanswered'), isFalse);
+      expect((page['events'] as List).first['imported'], isTrue, reason: 'still not the words of the person');
       expect(await shown(direct), ['When does the train leave?', 'At nine.']);
       expect(asked(provider), ['When does the train leave?']);
       expect((await direct.apply({'action': 'again', 'key': direct.key})).status, 409, reason: 'it has its answer');

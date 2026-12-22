@@ -155,7 +155,7 @@ void main() {
       accountId: person,
     );
 
-    final model = direct.modelChoices(direct.credentials[lead]!).last;
+    const model = 'gemini-chosen-by-the-person';
     await direct.setOptions(lead, model: model);
     await post(direct, {
       'action': 'setTeam',
