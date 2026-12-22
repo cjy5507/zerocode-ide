@@ -194,6 +194,17 @@ fn every_verb_that_moves_a_login_invalidates_the_snapshot() {
             "`{verb}` moves a login without `{moved}`:\n{body}"
         );
     }
+    for (verb, own_cli) in [
+        ("fn relogin_codex_login(", "codex_accounts::relogin_system("),
+        ("fn logout_codex_login(", "codex_accounts::logout_system("),
+    ] {
+        let body = block_after(usage, verb);
+        assert!(
+            body.split_once(own_cli)
+                .is_some_and(|(before, _)| before.contains("return_renewed_codex_login(")),
+            "`{verb}` replaces a login a pane may have renewed:\n{body}"
+        );
+    }
     let switch = include_str!("../../src/account_switch.rs");
     let door = block_after(switch, "fn selected(&self, at_ms: i64) {");
     assert!(

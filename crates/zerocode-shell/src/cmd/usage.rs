@@ -1077,6 +1077,17 @@ pub(crate) fn apply_codex_account_switch(
     Ok(())
 }
 
+/// What a pane renewed of the machine's own Codex login goes home before that
+/// login is replaced or taken away. Left in the shared home it counts as
+/// somebody else's from then on, and new panes go on running as them.
+fn return_renewed_codex_login(state: &AppState) {
+    let _ = hooks::sync_agent_auth(
+        state.config_root(),
+        state.local_data_root(),
+        AgentKind::Codex.slug(),
+    );
+}
+
 /// Log the machine's own Codex login in again — the row that names no
 /// managed account. The CLI owns the browser round trip; this side waits.
 #[tauri::command(async)]
@@ -1085,9 +1096,13 @@ pub(crate) async fn relogin_codex_login(
     state: State<'_, AppState>,
 ) -> Result<CodexAccountsReport, String> {
     let program = program_of(AgentKind::Codex)?;
-    tauri::async_runtime::spawn_blocking(move || codex_accounts::relogin_system(&program))
-        .await
-        .map_err(|error| error.to_string())??;
+    let handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        return_renewed_codex_login(&handle.state::<AppState>());
+        codex_accounts::relogin_system(&program)
+    })
+    .await
+    .map_err(|error| error.to_string())??;
     clear_codex_usage_cache(state.local_data_root());
     Ok(codex_login_moved(&app, &state))
 }
@@ -1099,6 +1114,7 @@ pub(crate) fn logout_codex_login(
     state: State<'_, AppState>,
 ) -> Result<CodexAccountsReport, String> {
     let program = program_of(AgentKind::Codex)?;
+    return_renewed_codex_login(&state);
     codex_accounts::logout_system(&program)?;
     clear_codex_usage_cache(state.local_data_root());
     Ok(codex_login_moved(&app, &state))

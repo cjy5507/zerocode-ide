@@ -624,6 +624,19 @@ mod tests {
         }
         // And the next sync has nothing to do.
         assert_eq!(sync(&mirror, &system).expect("sync"), AuthSync::Unchanged);
+
+        // Now that the renewed login has come home, a colleague who signs in
+        // there takes the mirror as well.
+        let theirs = auth_of("user-two", "other@example.com", ACCOUNT_ONE, 600);
+        std::fs::write(system.join(AUTH_FILE), &theirs).expect("another login");
+        assert_eq!(
+            sync(&mirror, &system).expect("sync"),
+            AuthSync::MirrorRefreshed
+        );
+        assert_eq!(
+            std::fs::read_to_string(mirror.path().join(AUTH_FILE)).expect("read"),
+            theirs
+        );
     }
 
     /// Four worker summons can arrive on separate blocking tasks. The lease
