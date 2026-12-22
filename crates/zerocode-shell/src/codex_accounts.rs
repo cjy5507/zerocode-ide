@@ -36,7 +36,7 @@ use zerocode_core::codex_account::{
 };
 use zerocode_core::process_tree::{Ran, run_bounded};
 use zerocode_hookd::codex_runtime_auth::{
-    acquire_launch_lock_within, monotonically_fresher, same_identity, sync_locked,
+    AuthSync, acquire_launch_lock_within, monotonically_fresher, same_identity, sync_locked,
 };
 
 use crate::account_store::{self, write_private};
@@ -272,11 +272,6 @@ pub(crate) fn runtime_copy_wins(runtime: &str, stored: &str) -> bool {
 /// when no row does. Filed under the recorded account it replaced that
 /// account's own login while its row kept the first name — what
 /// `accounts::home_owner_dir` stops for Claude.
-///
-/// Only a PROVABLY fresher stored copy stops the save. A file Codex stamped
-/// later is the live branch of a rotating refresh token, and saving an older
-/// one over it logs that account out; anything the stamps cannot decide goes
-/// to the account — the shared home is where the pane just worked (t-5777).
 pub(crate) fn take_back(store: &CodexAccountStore, record: &CodexRuntimeAuth, runtime: &Path) {
     let Some(recorded) = record.account.as_deref() else {
         return;
@@ -295,11 +290,22 @@ pub(crate) fn take_back(store: &CodexAccountStore, record: &CodexRuntimeAuth, ru
     } else {
         duplicate_of(&store.accounts, &who)
     };
-    let Some(owner) = owner else { return };
+    if let Some(owner) = owner {
+        save_to(owner, &renewed);
+    }
+}
+
+/// Save a login the shared home held to the account it is of.
+///
+/// Only a PROVABLY fresher stored copy stops the save. A file Codex stamped
+/// later is the live branch of a rotating refresh token, and saving an older
+/// one over it logs that account out; anything the stamps cannot decide goes
+/// to the account — the shared home is where the pane just worked (t-5777).
+fn save_to(owner: &CodexAccount, login: &str) {
     let own = Path::new(&owner.home_dir).join(AUTH_FILE);
     let held = std::fs::read_to_string(&own).unwrap_or_default();
-    if !runtime_copy_wins(&held, &renewed) {
-        let _ = write_private(&own, &renewed);
+    if !runtime_copy_wins(&held, login) {
+        let _ = write_private(&own, login);
     }
 }
 
@@ -331,20 +337,26 @@ fn materialize_with(
     // before that home is written over: to its account, or to the machine's
     // own home, by the rules that home is written by. The second takes the
     // lease of a launch that is under way, so only when there is something to
-    // return.
+    // return. A login that is not the machine's own either was made inside a
+    // pane, and goes to the row it names.
     take_back(&store, &record, runtime);
     let chosen = zerocode_core::codex_account::active_account(&store.accounts, &store.selection);
     let held = std::fs::read_to_string(&runtime_auth).ok();
     if record.account.is_none()
         && chosen.is_some()
-        && held.is_some()
-        && held != record.written
+        && let Some(held) = &held
+        && record.written.as_ref() != Some(held)
         && let Some(own) = &system
         && let Some(data_root) = runtime.ancestors().nth(RUNTIME_HOME_SEGMENTS.len())
     {
         let mirror = zerocode_hookd::codex_mirror::Home::under(data_root);
-        let _ = acquire_launch_lock_within(&mirror, crate::hooks::launch_lease_wait())
+        let returned = acquire_launch_lock_within(&mirror, crate::hooks::launch_lease_wait())
             .and_then(|lease| sync_locked(&lease, &mirror, own));
+        if matches!(returned, Ok(AuthSync::ForeignKept))
+            && let Some(owner) = duplicate_of(&store.accounts, &identity_from_auth(held).1)
+        {
+            save_to(owner, held);
+        }
     }
 
     // The chosen account's login, or the machine's own.
@@ -867,9 +879,13 @@ pub fn remove_account(
         store.selection.active = None;
     }
     write_store(config_root, &store)?;
-    // The shared home holds the login of the one chosen, or still this one's.
+    // The shared home holds the login of the one chosen, or still this one's:
+    // put there before a switch, or made inside a pane.
     let shared = runtime_home(local_data_root);
-    if chosen || read_runtime_record(&shared).account.as_deref() == Some(id) {
+    let (_, holder) = identity_in(&shared);
+    let theirs = duplicate_of(std::slice::from_ref(&gone), &holder).is_some()
+        && duplicate_of(&store.accounts, &holder).is_none();
+    if chosen || theirs || read_runtime_record(&shared).account.as_deref() == Some(id) {
         materialize_into(config_root, &shared)?;
     }
     Ok(store)
@@ -1147,7 +1163,8 @@ mod tests {
 
     /// With the machine's own login chosen, the shared home can hold one that
     /// somebody made inside a pane, and that login is theirs. Changing an
-    /// account nobody runs as leaves it there.
+    /// account nobody runs as leaves it there; removing the account it is of
+    /// takes it along.
     #[cfg(unix)]
     #[test]
     fn an_account_that_is_not_chosen_changes_without_touching_the_shared_home() {
@@ -1174,6 +1191,12 @@ mod tests {
         assert_eq!(shared(), Some(theirs.clone()));
         remove_account(root.path(), root.path(), "acct-1").expect("removed");
         assert_eq!(shared(), Some(theirs));
+
+        one_selected_account(root.path(), &login);
+        write_store(root.path(), &store).expect("the machine's own login again");
+        std::fs::write(runtime.join(AUTH_FILE), &login).expect("the account's, made in a pane");
+        remove_account(root.path(), root.path(), "acct-1").expect("removed again");
+        assert_eq!(shared(), None, "a removed account's login went on");
     }
 
     /// A login file that will not go keeps its row: with the row gone, nothing
@@ -1492,14 +1515,17 @@ mod tests {
         assert_eq!(read(&home), mine, "another row's login was replaced");
     }
 
+    /// The shapes a sync takes for a credential: an account id and an access
+    /// token.
+    const ACCOUNT: &str = "00000000-0000-0000-0000-000000000001";
+    const JWT: &str = "eyJhbGciOiJub25lIn0.eyJzdWIiOiJ0ZXN0In0.c2lnbmF0dXJl";
+
     /// A pane renewed the machine's own login in the shared home, and something
     /// about the saved accounts was changed before the pane ended. The renewed
     /// login still reaches the machine's own home: left behind, the next launch
     /// put the spent one back, and the login died on both sides.
     #[test]
     fn a_renewed_login_of_the_machines_own_still_goes_home() {
-        const JWT: &str = "eyJhbGciOiJub25lIn0.eyJzdWIiOiJ0ZXN0In0.c2lnbmF0dXJl";
-        const ACCOUNT: &str = "00000000-0000-0000-0000-000000000001";
         let root = tempfile::tempdir().expect("a data root");
         let system = tempfile::tempdir().expect("the machine's own home");
         let mirror = zerocode_hookd::codex_mirror::Home::under(root.path());
@@ -1529,6 +1555,38 @@ mod tests {
             std::fs::read_to_string(mirror.path().join(AUTH_FILE)).expect("the shared home"),
             chosen
         );
+    }
+
+    /// The machine's own login was chosen, and somebody signed in inside a pane
+    /// as a saved account. Choosing that account runs on the login they made
+    /// and not on the older one of its row.
+    #[test]
+    fn a_login_made_beside_the_machines_own_goes_to_the_row_it_names() {
+        const SAVED: &str = "00000000-0000-0000-0000-000000000002";
+        let root = tempfile::tempdir().expect("a data root");
+        let system = tempfile::tempdir().expect("the machine's own home");
+        let runtime = runtime_home(root.path());
+        let read = |home: &Path| std::fs::read_to_string(home.join(AUTH_FILE)).expect("a login");
+        let choose = |active: Option<&str>| {
+            let mut store = read_store(root.path());
+            store.accounts[0].provider_account_id = Some(SAVED.to_string());
+            store.selection.active = active.map(str::to_string);
+            write_store(root.path(), &store).expect("the choice");
+            materialize_with(root.path(), &runtime, Some(system.path().into()))
+                .expect("materialize");
+        };
+        let own = auth_fixture(ACCOUNT, "2026-09-17T02:48:26Z", JWT);
+        std::fs::write(system.path().join(AUTH_FILE), &own).expect("the machine's own login");
+        let old = auth_fixture(SAVED, "2026-09-17T02:48:26Z", JWT);
+        let (home, _) = one_selected_account(root.path(), &old);
+        choose(None);
+        assert_eq!(read(&runtime), own);
+
+        let made = auth_fixture(SAVED, "2026-09-22T06:32:33Z", JWT);
+        std::fs::write(runtime.join(AUTH_FILE), &made).expect("signed in inside a pane");
+        choose(Some("acct-1"));
+        assert_eq!((read(&home), read(&runtime)), (made.clone(), made));
+        assert_eq!(read(system.path()), own);
     }
 
     /// A split fills the shared home while it holds the window's team table, and
