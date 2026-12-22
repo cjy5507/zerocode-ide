@@ -26613,15 +26613,9 @@ mod tests {
         // in order to prove what happens to them, which is the same fact these
         // assert rather than a violation of it.
         //
-        // This is a rule about the ACCOUNT roads, not about the process. One
-        // road in this window does hold a token — the renewal of zo's Google
-        // login — and it is deliberately kept out of these haystacks: it
-        // lives in `google_login.rs`, which is not part of
-        // `shipped_backend()`, and its callers name no credential field
-        // (`usable_token_with`, not the field it reads). So this gate keeps
-        // saying exactly what it always said, and the one place a token
-        // legitimately lives has a gate of its own
-        // (`the_window_reads_zos_google_login_and_never_writes_it`).
+        // This is a rule about the ACCOUNT roads, not about the process: a
+        // usage reading does send an account's token to its own provider, from
+        // `usage_oauth.rs`, which is not in these haystacks.
         for (name, text) in [("main.rs", source), ("account.rs", core)] {
             let shipped = text.split("#[cfg(test)]").next().unwrap_or(text);
             for token in ["accessToken", "refreshToken", "access_token"] {

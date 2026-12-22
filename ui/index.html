@@ -4471,12 +4471,10 @@
           </p>
         </header>
         <div class="settings-card">
-        <!-- More than one Claude account. An account IS a config directory —
-             `CLAUDE_CONFIG_DIR` decides which credentials the CLI uses — so
-             adding one runs the CLI's own login against a directory this window
-             made, and switching names a different one on the next launch. No
-             token is ever held here, and the only thing read back out of a
-             login is who arrived. -->
+        <!-- More than one Claude account. Adding one runs the CLI's own login
+             against a folder this window made; choosing one puts its login in
+             the one home every pane runs in. The page is told who each login
+             is, and never the login. -->
         <div class="settings-subhead settings-subhead--acts">
           <div>
             <h3 class="settings-subhead-title provider-heading" data-provider="claude">
@@ -4494,8 +4492,7 @@
         <!-- The switch the window may make by itself (t-7538): off, ask (a
              line and a button below, for the proposal the beat made), auto
              (it switches and says so). Every account's own gauge is read as
-             that account, and only a pane standing at its quota wall ever
-             moves — a working pane keeps the login it was started with. -->
+             that account. -->
         <label class="settings-field">
           <span class="settings-label" data-i18n="settings.accounts.autoSwitch">한도 앞에서 계정 자동 전환</span>
           <select class="settings-input" id="account-autoswitch" data-person-only>

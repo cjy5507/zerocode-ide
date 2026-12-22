@@ -4,17 +4,13 @@
 //! half — a directory per account, the CLI's own login run against one of them,
 //! and the file that remembers which is selected.
 //!
-//! **This window never sees a credential.** Adding an account is
-//! `CLAUDE_CONFIG_DIR=<ours> claude setup-token`-style login: the CLI opens its
-//! own browser flow and writes its own credentials into the directory we made.
-//! We read exactly one thing back out of that directory — who logged in — and
-//! nothing else is ever parsed, sent, or copied. Removing one is deleting a
-//! directory.
-//!
-//! That shape is not a shortcut around an API; it is the only sound way to do
-//! this. There is no "log me in" endpoint to call, the browser flow belongs to
-//! the CLI, and a window that held tokens of its own would be a window that
-//! could leak them.
+//! **The CLI signs in; this window does not.** Adding an account runs the CLI's
+//! own login against a directory we made: it opens its own browser flow and
+//! writes its own credentials there. There is no "log me in" endpoint to call.
+//! What this window does with a login afterwards is copy the chosen one into
+//! the home every pane runs in ([`materialize`]) and send an account's token to
+//! its own provider when its usage is read (`usage_oauth.rs`). Who logged in is
+//! the only part of it that reaches a page, a log or a report.
 //!
 //! **Switching, though, is not naming a different directory.** It used to be,
 //! and that is the whole of a reported defect: the CLI keeps its CONVERSATIONS
@@ -2940,9 +2936,8 @@ fn runtime_env_for(
     // to run in somebody else's home.
     //
     // Nothing is lost by naming it: the directory exists whether or not an
-    // account is chosen, an agent with no login there simply asks the person to
-    // log in, and a person who set `CLAUDE_CONFIG_DIR` themselves still wins —
-    // `zerocode_core::launch_env` prefers theirs over ours.
+    // account is chosen, and an agent with no login there simply asks the
+    // person to log in.
     let home = runtime_home(config_root);
     let store = read_store(config_root);
     // The system default, and ONLY it, hands back nothing: the person's own
@@ -3427,7 +3422,7 @@ fn require_unattended_login_with_probe(
         // while the parent session in the same home was answering turns and
         // `claude auth status` said loggedIn:true a minute later. When the
         // home durably names a login, that evidence stands in for the answer;
-        // a home that names nobody still goes through the repair road below.
+        // a home that names nobody is refused.
         None if signed_in(runtime) => {
             eprintln!(
                 "zerocode-shell: {agent}의 런타임 로그인 프로브가 답하지 않아 홈의 신원으로 판정했습니다"

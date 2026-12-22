@@ -1259,11 +1259,9 @@ pub(crate) async fn add_claude_account(
     let local = state.local_data_root().to_path_buf();
     tauri::async_runtime::spawn_blocking(move || {
         accounts::add_account(&config, &local, &program, now)?;
-        // The account was just born; its settings.json must carry the hook
-        // BEFORE anything launches under it. Waiting for the next boot's
-        // reconcile is exactly the by-hand gap that was reported ("사용자가
-        // 실제로 설치하면 자동으로 되야하는데") — the person who adds an
-        // account and immediately launches would get a silent agent.
+        // The hooks went in when the window opened, for the agents it found
+        // then. A claude installed since gets them here, before anything
+        // launches ("사용자가 실제로 설치하면 자동으로 되야하는데").
         hooks::reconcile(&config, &local, &installed_agent_slugs());
         Ok::<(), String>(())
     })

@@ -4,11 +4,11 @@
 //! machine's half — a managed home per account, the CLI's own login run against
 //! one of them, and the file that remembers which is selected.
 //!
-//! **This window never sees a credential.** Adding an account is `CODEX_HOME=
-//! <ours> codex login`: the CLI opens its own browser flow and writes its own
-//! `auth.json` into the directory we made. We read one thing back out of it —
-//! who logged in — and the access and refresh tokens beside that name are not
-//! parsed, not kept, and not sent.
+//! **The CLI signs in; this window does not** — `accounts.rs` says the same of
+//! Claude's. Adding an account is `CODEX_HOME=<ours> codex login`: the CLI opens
+//! its own browser flow and writes its own `auth.json` into the directory we
+//! made. The chosen one is copied into the home every pane runs in
+//! ([`materialize`]), and a usage reading sends its token to its own provider.
 //!
 //! Two things here are Codex's own rather than borrowed from the Claude half,
 //! and both are measured (Orca 1.4.164 `CodexAccountService`,
@@ -127,10 +127,10 @@ pub fn resolve_runtime_home(config_root: &Path) -> PathBuf {
 /// The runtime half is t-6583's Codex check. A chosen account's panes run with
 /// `CODEX_HOME` set to the runtime home ([`launch_env`]), so that is where the
 /// CLI refreshes — and rotates — its tokens; the account's own home receives
-/// the fresher copy only at the next launch's read-back ([`materialize_into`],
-/// step 1). A usage read in between asked with the older token. Which copy is
-/// the live one is [`runtime_copy_wins`], the rule the materialize already
-/// judges by, so the two roads cannot come to disagree. A read, never a write.
+/// the fresher copy only at the next launch's read-back ([`take_back`]). A
+/// usage read in between asked with the older token. Which copy is the live one
+/// is [`runtime_copy_wins`], the rule the materialize already judges by, so the
+/// two roads cannot come to disagree. A read, never a write.
 pub fn active_home(config_root: &Path) -> Option<PathBuf> {
     let (home, kind) = active_home_in(config_root, system_home())?;
     if kind == CodexHomeKind::Account {

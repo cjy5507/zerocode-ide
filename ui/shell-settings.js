@@ -5502,16 +5502,14 @@ el("hooks-install").addEventListener("click", async () => {
 
 /* ---- more than one login of one agent --------------------------------------
  *
- * An account IS a directory. `CLAUDE_CONFIG_DIR` decides which credentials
- * claude reads and `CODEX_HOME` names codex's whole home, so two directories are
- * two logins and switching is naming a different one on the next launch. That
- * single fact is the whole mechanism — see crates/zerocode-core/src/account.rs
- * and codex_account.rs.
+ * A saved account is a login the CLI wrote into a folder the backend made for
+ * it, and choosing one puts that login in the one home the CLI runs in, so
+ * every account sees the same conversations — see crates/zerocode-core/src/
+ * account.rs and codex_account.rs. `agy` keeps one login in the machine's own
+ * store instead, and choosing changes which one it holds.
  *
- * This window never holds a token, and cannot: adding an account runs the CLI's
- * OWN login against a directory the backend made, and the one thing read back
- * out of it is who arrived. There is no endpoint here to log in against, no
- * token in the report, and nothing in this file that could leak one.
+ * No token reaches this file: signing in is the CLI's own, and a report says
+ * who each login is and nothing more.
  */
 /* What one provider's card holds between two paints. */
 function accountState() {

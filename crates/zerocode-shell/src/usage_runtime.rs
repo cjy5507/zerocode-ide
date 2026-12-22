@@ -1145,16 +1145,9 @@ pub(super) fn scan_claude_usage_now(config_root: &Path, doors: &dyn SelectedDoor
     )
 }
 
-/// Read Codex's `/status` the way Orca does — a hidden terminal, the command
+/// Read Codex's limits: its own usage address with the login on disk, and
+/// where that gives no answer `/status` in a hidden terminal — the command
 /// typed, the two limit lines parsed.
-///
-/// Deliberately the PTY road and not the other two. Orca has three
-/// (`fetchCodexRateLimits`, out/main/index.js:210593): a JSON-RPC session
-/// against the Codex app-server, a WSL backend, and this. The RPC road is a
-/// protocol this window has not measured, and a client written from a guess
-/// against somebody's account is worse than a screen read slowly. The screen is
-/// the same one the person can open themselves, which also makes a wrong figure
-/// something they can check.
 pub(super) fn scan_codex_usage_now(config_root: &Path) -> Scanned {
     let whose = active_codex_account_id(config_root);
     let done = |status: &str, error: Option<String>, session, weekly| usage::ProviderUsage {
@@ -1177,8 +1170,7 @@ pub(super) fn scan_codex_usage_now(config_root: &Path) -> Scanned {
     // scan (Orca's `probeCodexAuthPresence`, :210596). "There is nothing to
     // read" and "this could not be read" look identical in a status bar and
     // mean opposite things to the person deciding whether to report a bug.
-    let home = codex_accounts::active_home(config_root)
-        .or_else(|| crate::person_home::person_home().map(|home| home.join(".codex")));
+    let home = codex_accounts::active_home(config_root);
     if !home
         .as_deref()
         .is_some_and(|home| home.join(zerocode_core::codex_account::AUTH_FILE).exists())
