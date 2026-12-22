@@ -162,7 +162,7 @@ fn the_three_logins_with_a_card_of_their_own_are_not_rows_as_well() {
     }
     // And the card each of them is: the Claude and Codex cards run on this
     // file's own runner, and the Antigravity card swaps the CLI's one slot.
-    assert!(shipped("antigravity_accounts.rs").contains("ProfileIsolation::NativeSlotSwap"));
+    assert!(shipped("antigravity_accounts.rs").contains("impl NativeSlot for "));
 }
 
 #[test]

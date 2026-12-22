@@ -2664,12 +2664,9 @@ pub(super) struct SettingsDocument {
     /// change; the rule that reads it never looks at the graph's size.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) second_brain_explore: BTreeMap<String, String>,
-    /// Who this machine's Google login belongs to, read once at sign-in.
-    ///
-    /// The TOKENS are never here — they live in the file zo owns
-    /// (`google_login`). This is the name a card shows, cached because the
-    /// only place it can be read from is a network endpoint and the card
-    /// repaints on every settings open.
+    /// The address a retired card showed (v1.1.226), read by nobody since.
+    /// [`Self::normalized`] empties it, so the next write takes the address out
+    /// of a file that has it: a key this type does not know would be kept.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub(super) google_account_email: String,
 }
@@ -2990,7 +2987,7 @@ impl SettingsDocument {
         self.deleted_ssh_config_aliases =
             ssh_store::normalize_aliases(self.deleted_ssh_config_aliases);
         self.second_brain_vault = self.second_brain_vault.trim().to_string();
-        self.google_account_email = self.google_account_email.trim().to_string();
+        self.google_account_email.clear();
         self
     }
 }

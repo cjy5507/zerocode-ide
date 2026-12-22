@@ -26,9 +26,9 @@
 //!    config is a Codex that has lost the person's settings, which is the same
 //!    failure the Claude half had with onboarding.
 //!
-//! This module is the pure part: identity out of an `auth.json`, and the
-//! environment an account resolves to. The directories, the login subprocess
-//! and the storage are the shell's. **No credential is ever read for anything
+//! This module is the pure part: identity out of an `auth.json`, and which
+//! account is chosen. The directories, the login subprocess, the launch's
+//! environment and the storage are the shell's. **No credential is ever read for anything
 //! but the name** — the access and refresh tokens are not parsed, not kept, and
 //! not returned.
 
@@ -239,25 +239,14 @@ pub fn active_account<'a>(
     accounts.iter().find(|account| account.id == named)
 }
 
-/// The environment a launch gets for this account.
-///
-/// One variable. Orca's Codex env patch is `CODEX_HOME` and its own
-/// `ORCA_CODEX_HOME` marker (:33703) — the marker is theirs, for their WSL path
-/// rewriting, and copying a competitor's variable name into our launches would
-/// be putting their trademark in our product for no function.
-///
-/// Deliberately no clearing of `OPENAI_API_KEY`: the Claude half strips the
-/// overriding variables because Orca strips them there, and Orca does not strip
-/// this one here. A key in the person's shell is how a great many Codex setups
-/// work, and removing it because they added an account would break the login
-/// they were using before they touched anything.
-pub fn launch_env(account: &CodexAccount) -> Vec<(String, String)> {
-    vec![(HOME_VAR.to_string(), account.home_dir.clone())]
-}
-
 /// The API-key login's name — the key in `auth.json` and the variable in a
-/// person's shell, which the launch above deliberately leaves standing. The
-/// readiness probe reads the variable as a witness for the same reason.
+/// person's shell. The readiness probe reads the variable as a witness.
+///
+/// A launch deliberately leaves the variable standing: the Claude half strips
+/// the overriding variables because Orca strips them there, and Orca does not
+/// strip this one here. A key in the person's shell is how a great many Codex
+/// setups work, and removing it because they added an account would break the
+/// login they were using before they touched anything.
 pub const API_KEY_VAR: &str = "OPENAI_API_KEY";
 
 #[cfg(test)]
@@ -415,13 +404,6 @@ mod tests {
         assert_eq!(
             active_account(&held, &named).map(|one| one.id.as_str()),
             Some("a")
-        );
-        assert_eq!(
-            launch_env(&held[0]),
-            vec![(
-                "CODEX_HOME".to_string(),
-                "/state/codex-accounts/a/home".to_string()
-            )]
         );
     }
 }

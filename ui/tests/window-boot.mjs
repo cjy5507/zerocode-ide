@@ -1553,7 +1553,6 @@ const stubBackend = ({ boot, pollers }) => {
     // the button's three states.
     claude_accounts: () => window.__ACCOUNTS__ ?? { accounts: [], can_add: true },
     antigravity_accounts: () => window.__ANTIGRAVITY_ACCOUNTS__ ?? {
-      isolation: "native_slot_swap",
       accounts: [],
       current: { signed_in: false, unread: false, email: null, account_id: null, saved: false },
       can_add: true,

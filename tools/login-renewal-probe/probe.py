@@ -2,7 +2,7 @@
 """Does a login renewal row ask a model? (t-10915)
 
 The window renews a login it does not run by starting the vendor's CLI once
-with the words of a `LOGIN_RENEWALS` row (crates/zerocode-core/src/
+with the words of a `LoginRenewal` row (crates/zerocode-core/src/
 login_renewal.rs). A row must be answered by the CLI itself: a row the CLI
 hands to a model spends the person's plan on every renewal. This probe runs
 the row against a fake store and a fake API and counts the model calls:

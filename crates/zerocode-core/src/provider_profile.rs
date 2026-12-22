@@ -8,16 +8,6 @@
 
 use serde::{Deserialize, Serialize};
 
-/// How a provider isolates multiple saved OAuth profiles on this machine.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ProfileIsolation {
-    /// Each profile owns a separate config/home directory selected via env.
-    EnvDirectory,
-    /// The CLI reads one machine-wide credential slot; selecting swaps it.
-    NativeSlotSwap,
-}
-
 /// Provider-agnostic summary of a saved profile for account lists and status chips.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProfileSummary {
@@ -67,17 +57,5 @@ mod tests {
         assert_eq!(short_profile_id("short", &[]), "short");
         assert_eq!(short_profile_id("ag-12345678", &[]), "a…5678");
         assert_eq!(short_profile_id("ag-12345678", &["ag-99995678"]), "a…45678");
-    }
-
-    #[test]
-    fn profile_isolation_serializes_in_snake_case() {
-        assert_eq!(
-            serde_json::to_string(&ProfileIsolation::EnvDirectory).unwrap(),
-            "\"env_directory\""
-        );
-        assert_eq!(
-            serde_json::to_string(&ProfileIsolation::NativeSlotSwap).unwrap(),
-            "\"native_slot_swap\""
-        );
     }
 }

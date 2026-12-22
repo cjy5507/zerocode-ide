@@ -2947,7 +2947,6 @@ class StatefulBackend {
       }
       case "antigravity_accounts":
         return clone(this.antigravityAccounts ?? {
-          isolation: "native_slot_swap",
           accounts: [],
           current: { signed_in: false, unread: false, email: null, account_id: null, saved: false },
           can_add: true,
@@ -2977,7 +2976,6 @@ class StatefulBackend {
         });
       case "antigravity_save_current_account": {
         const held = this.antigravityAccounts ?? {
-          isolation: "native_slot_swap",
           accounts: [],
           active: null,
           current: { signed_in: true, unread: false, email: "ag-first@example.com", account_id: "ag-first", saved: false },
@@ -3006,7 +3004,7 @@ class StatefulBackend {
         return clone(this.antigravityAccounts);
       }
       case "select_antigravity_account": {
-        const held = this.antigravityAccounts ?? { isolation: "native_slot_swap", accounts: [], can_add: true };
+        const held = this.antigravityAccounts ?? { accounts: [], can_add: true };
         const accounts = (held.accounts ?? []).map((row) => ({ ...row, active: row.id === args.id }));
         const chosen = accounts.find((row) => row.id === args.id);
         this.antigravityAccounts = {
@@ -3020,7 +3018,7 @@ class StatefulBackend {
         return clone(this.antigravityAccounts);
       }
       case "remove_antigravity_account": {
-        const held = this.antigravityAccounts ?? { isolation: "native_slot_swap", accounts: [], can_add: true };
+        const held = this.antigravityAccounts ?? { accounts: [], can_add: true };
         const accounts = (held.accounts ?? []).filter((row) => row.id !== args.id);
         const active = held.active === args.id ? undefined : held.active;
         this.antigravityAccounts = { ...held, accounts, active };
@@ -22318,7 +22316,6 @@ await test("Antigravity multi-profile list supports saving, switching, updating 
   const previousAccounts = backend.antigravityAccounts;
   try {
     backend.antigravityAccounts = {
-      isolation: "native_slot_swap",
       accounts: [
         {
           id: "ag-alpha-1111",

@@ -26,7 +26,7 @@ use zerocode_core::antigravity_account::{
 #[cfg(all(target_os = "macos", not(test)))]
 use zerocode_core::antigravity_account::{MAX_CREDENTIAL_BYTES, parse_macos_keychain_attributes};
 use zerocode_core::held_file_lock::HeldFileLock;
-use zerocode_core::provider_profile::{ProfileIsolation, ProfileSummary};
+use zerocode_core::provider_profile::ProfileSummary;
 use zeroize::Zeroizing;
 
 use crate::credential_store::VerifiedSecretStore;
@@ -73,7 +73,6 @@ pub(crate) struct CurrentAgyLogin {
 /// Full report rendered by Settings → AI Provider Accounts → Antigravity.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct AntigravityAccountsReport {
-    pub(crate) isolation: ProfileIsolation,
     pub(crate) accounts: Vec<ProfileSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) active: Option<String>,
@@ -938,7 +937,6 @@ pub(crate) fn build_report_with(
         })
         .collect();
     AntigravityAccountsReport {
-        isolation: ProfileIsolation::NativeSlotSwap,
         accounts,
         active: active_id,
         current,

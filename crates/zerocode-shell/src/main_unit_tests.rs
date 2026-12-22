@@ -24533,6 +24533,13 @@ fn update_prefs_row_defaults_patches_and_normalizes() {
     let mut document = SettingsDocument::default();
     document.update.skipped_version = Some("nope".into());
     assert_eq!(document.normalized().update.skipped_version, None);
+    // The address of a sign-in this window no longer has goes with the write.
+    let retired = SettingsDocument {
+        google_account_email: "dev@example.com".into(),
+        ..SettingsDocument::default()
+    };
+    let written = serde_json::to_value(retired.normalized()).unwrap();
+    assert_eq!(written.get("google_account_email"), None);
 
     let spec = serde_json::to_value(UpdateSpec::default()).unwrap();
     assert_eq!(
