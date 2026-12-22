@@ -5770,12 +5770,6 @@ pub(super) fn run_goal(
         report["kind"] = serde_json::json!("walk");
         report["at_epoch_ms"] = serde_json::json!(now_epoch_ms());
         ended(report);
-        if let Some(dir) = dir {
-            tauri::async_runtime::block_on(evidence_runtime::written());
-            if let Err(why) = computer_use::report::write(dir) {
-                eprintln!("walk: the report was not written: {why}");
-            }
-        }
         if command.json {
             computer_said(format!(
                 "{}\n",

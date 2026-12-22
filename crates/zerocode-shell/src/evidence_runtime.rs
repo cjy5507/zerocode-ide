@@ -37,7 +37,9 @@
 //! A walk (a batch, a recipe) speaks to the same writer (plan D4·D10): it
 //! says when it begins in a folder and whether its steps are framed — its
 //! Flow's evidence level — and hands over its own record at the end, which
-//! lands after the lines it reports as the folder's next `walk-NNN.json`.
+//! lands after the lines it reports as the folder's next `walk-NNN.json` —
+//! with a goal walk's report rendered behind it, since that walk's answer
+//! names no report and waits for none.
 //! A step that has no frame says why on its line (review 19), and a walk's
 //! record that could not be written is said on stderr, not swallowed
 //! (review 7).
@@ -346,6 +348,13 @@ async fn write_in_order<S: Surface>(mut messages: UnboundedReceiver<Message<S>>,
                 let _ = tauri::async_runtime::spawn_blocking(move || {
                     if let Err(why) = run_evidence::record_walk(&dir, &report) {
                         eprintln!("evidence: a walk's record was not written: {why}");
+                    }
+                    // A goal walk has answered by now: its folder's report is
+                    // rendered here, behind the record it shows.
+                    if report["kind"] == ComputerMethod::Walk.verb_name()
+                        && let Err(why) = computer_use::report::write(&dir)
+                    {
+                        eprintln!("evidence: a walk's report was not written: {why}");
                     }
                 })
                 .await;
