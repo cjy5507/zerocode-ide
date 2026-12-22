@@ -29,8 +29,9 @@ use zerocode_core::held_file_lock::HeldFileLock;
 use zerocode_core::provider_profile::ProfileSummary;
 use zeroize::Zeroizing;
 
+use crate::cli_login::LOGIN_TIMEOUT;
 use crate::credential_store::VerifiedSecretStore;
-use crate::{account_store, durable_file, hooks, shell_path};
+use crate::{account_store, durable_file, shell_path};
 
 pub(crate) use zerocode_core::antigravity_account::ACCOUNT_STORE_FILE;
 const VAULT_SERVICE: &str = "dev.zerocode.antigravity-accounts";
@@ -45,7 +46,8 @@ const LOCK_WAIT: Duration = Duration::from_millis(50);
 const ATTRIBUTE_READ_TIMEOUT: Duration = Duration::from_secs(3);
 #[cfg(all(target_os = "macos", not(test)))]
 const SECRET_PROMPT_TIMEOUT: Duration = Duration::from_secs(60);
-const LOGIN_DEADLINE: Duration = Duration::from_secs(300);
+/// What the id of a saved Antigravity login starts with.
+const ID_LETTER: char = 'g';
 
 /// Non-interactive presence verdict for `agy`'s native credential slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,8 +60,9 @@ pub(crate) enum AgyCredentialPresence {
     KeyringToolMissing,
 }
 
-/// Summary of what is currently signed into `agy`'s machine-wide native slot.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// Summary of what is currently signed into `agy`'s machine-wide native slot;
+/// signed out is the default.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub(crate) struct CurrentAgyLogin {
     pub(crate) signed_in: bool,
     pub(crate) unread: bool,
@@ -743,12 +746,6 @@ pub(crate) fn default_vault() -> VerifiedSecretStore {
     VerifiedSecretStore::new(VAULT_SERVICE)
 }
 
-fn new_account_id() -> String {
-    let token = hooks::random_token().unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
-    let suffix: String = token.chars().take(12).collect();
-    format!("agy-{suffix}")
-}
-
 /// Match a native login without ever spending or renewing its tokens. An
 /// identity embedded by the CLI can survive a fresh sign-in. For an opaque
 /// login only a matching local vault entry proves which profile holds it.
@@ -817,8 +814,21 @@ fn verified_login_matches(
     verified.fingerprint == revision.fingerprint && verified.created_at == revision.created_at
 }
 
-pub(crate) fn active_account(store: &AntigravityAccountStore) -> Option<&AntigravityAccount> {
-    store.active()
+/// Who the login last read from the slot is, and whether it is a row.
+fn verified_view(
+    store: &AntigravityAccountStore,
+    verified: &VerifiedAntigravityLogin,
+) -> CurrentAgyLogin {
+    CurrentAgyLogin {
+        signed_in: true,
+        unread: false,
+        email: verified.email.clone(),
+        account_id: verified.account_id.clone(),
+        saved: verified
+            .account_id
+            .as_deref()
+            .is_some_and(|id| store.accounts.iter().any(|account| account.id == id)),
+    }
 }
 
 /// Refuse a turn that would run as an account other than `bound` — a bot
@@ -839,7 +849,7 @@ pub(crate) fn require_signed_in_as_with(
     vault: &VerifiedSecretStore,
 ) -> Result<(), String> {
     let store = read_store(config_root);
-    let selected = active_account(&store).map(|account| account.id.as_str());
+    let selected = store.active().map(|account| account.id.as_str());
     let why = if selected != Some(bound) {
         format!(
             "선택된 계정: {}",
@@ -888,29 +898,15 @@ fn live_login(
 /// and reading that can prompt for the keychain password, which only the
 /// person's own press in Settings may do.
 fn keychain_login(store: &AntigravityAccountStore, revision: &KeychainRevision) -> CurrentAgyLogin {
-    let Some(verified) = store
-        .verified_login
-        .as_ref()
-        .filter(|verified| verified_login_matches(verified, revision))
-    else {
-        return CurrentAgyLogin {
+    match store.verified_login.as_ref() {
+        Some(verified) if verified_login_matches(verified, revision) => {
+            verified_view(store, verified)
+        }
+        _ => CurrentAgyLogin {
             signed_in: true,
             unread: true,
-            email: None,
-            account_id: None,
-            saved: false,
-        };
-    };
-    let saved = verified
-        .account_id
-        .as_deref()
-        .is_some_and(|id| store.accounts.iter().any(|a| a.id == id));
-    CurrentAgyLogin {
-        signed_in: true,
-        unread: false,
-        email: verified.email.clone(),
-        account_id: verified.account_id.clone(),
-        saved,
+            ..CurrentAgyLogin::default()
+        },
     }
 }
 
@@ -920,7 +916,7 @@ pub(crate) fn build_report_with(
     can_add: bool,
 ) -> AntigravityAccountsReport {
     let store = read_store(config_root);
-    let active_id = active_account(&store).map(|account| account.id.clone());
+    let active_id = store.active().map(|account| account.id.clone());
     let current = current_login_view(&store, slot);
     let accounts = store
         .accounts
@@ -929,11 +925,8 @@ pub(crate) fn build_report_with(
             id: account.id.clone(),
             email: account.email.clone(),
             label: Some(account.label()),
-            provider_account_id: account.subject.clone(),
             signed_in: true,
             active: active_id.as_deref() == Some(account.id.as_str()),
-            created_at: account.created_at,
-            updated_at: account.updated_at,
         })
         .collect();
     AntigravityAccountsReport {
@@ -947,13 +940,7 @@ pub(crate) fn build_report_with(
 fn current_login_view(store: &AntigravityAccountStore, slot: &dyn NativeSlot) -> CurrentAgyLogin {
     let presence = slot.presence();
     if presence == AgyCredentialPresence::Absent {
-        return CurrentAgyLogin {
-            signed_in: false,
-            unread: false,
-            email: None,
-            account_id: None,
-            saved: false,
-        };
+        return CurrentAgyLogin::default();
     }
     if cfg!(target_os = "macos")
         && let Ok(Some(revision)) = slot.revision()
@@ -963,24 +950,12 @@ fn current_login_view(store: &AntigravityAccountStore, slot: &dyn NativeSlot) ->
     // Non-macOS stores (file/Linux/Windows) do not trigger a keychain password dialog,
     // or fallback to cached verified_login when locked.
     if let Some(verified) = store.verified_login.as_ref() {
-        let saved = verified
-            .account_id
-            .as_deref()
-            .is_some_and(|id| store.accounts.iter().any(|a| a.id == id));
-        return CurrentAgyLogin {
-            signed_in: true,
-            unread: false,
-            email: verified.email.clone(),
-            account_id: verified.account_id.clone(),
-            saved,
-        };
+        return verified_view(store, verified);
     }
     CurrentAgyLogin {
         signed_in: presence == AgyCredentialPresence::Present,
         unread: presence == AgyCredentialPresence::Present,
-        email: None,
-        account_id: None,
-        saved: false,
+        ..CurrentAgyLogin::default()
     }
 }
 
@@ -996,25 +971,13 @@ pub(crate) fn read_current_with(
             store.verified_login = None;
             Ok(())
         });
-        return Ok(CurrentAgyLogin {
-            signed_in: false,
-            unread: false,
-            email: None,
-            account_id: None,
-            saved: false,
-        });
+        return Ok(CurrentAgyLogin::default());
     };
     let parsed = parse_native_credential(&secret).map_err(str::to_string)?;
     update_store(config_root, |store| {
         let matched = matching_saved_account(store, &parsed, vault);
         let verified = verified_login(revision.as_ref(), &parsed, matched);
-        let current = CurrentAgyLogin {
-            signed_in: true,
-            unread: false,
-            email: verified.email.clone(),
-            account_id: verified.account_id.clone(),
-            saved: matched.is_some(),
-        };
+        let current = verified_view(store, &verified);
         store.verified_login = Some(verified);
         Ok(current)
     })
@@ -1033,8 +996,10 @@ pub(crate) fn save_current_with(
         .ok_or_else(|| "현재 로그인된 agy 계정이 없습니다. 먼저 agy로 로그인하세요.".to_string())?;
     let parsed = parse_native_credential(&secret).map_err(str::to_string)?;
     update_store(config_root, |store| {
-        let account_id = matching_saved_account(store, &parsed, vault)
-            .map_or_else(new_account_id, |account| account.id.clone());
+        let account_id = matching_saved_account(store, &parsed, vault).map_or_else(
+            || account_store::new_id(ID_LETTER, now_ms),
+            |account| account.id.clone(),
+        );
         vault
             .write(&account_id, Zeroizing::new(parsed.contents.clone()))
             .map_err(|error| {
@@ -1302,7 +1267,7 @@ pub(crate) fn start_login(
                 });
             }
 
-            let deadline = Instant::now() + LOGIN_DEADLINE;
+            let deadline = Instant::now() + LOGIN_TIMEOUT;
             let mut expired = false;
             let exit_ok = loop {
                 if cancelled.load(Ordering::Relaxed) {
@@ -1346,7 +1311,10 @@ pub(crate) fn start_login(
                     flow.phase = "cancelled".to_string();
                 } else if expired {
                     flow.phase = "expired".to_string();
-                    flow.error = Some("Google 로그인 제한 시간(5분)이 지났습니다.".to_string());
+                    flow.error = Some(format!(
+                        "Google 로그인 제한 시간({}분)이 지났습니다.",
+                        LOGIN_TIMEOUT.as_secs() / 60
+                    ));
                 } else if let Some(Ok(_)) = &final_save {
                     flow.phase = "signed_in".to_string();
                 } else if let Some(Err(err)) = &final_save {
@@ -1647,7 +1615,9 @@ mod tests {
         // Read in Settings, the login is B's.
         read_current_with(dir.path(), &slot, &vault).unwrap();
         assert_eq!(
-            active_account(&read_store(dir.path())).map(|account| account.id.clone()),
+            read_store(dir.path())
+                .active()
+                .map(|account| account.id.clone()),
             Some(a.id.clone()),
             "reading the current login changed the selection"
         );

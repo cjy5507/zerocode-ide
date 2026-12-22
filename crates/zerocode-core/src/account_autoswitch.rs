@@ -47,24 +47,12 @@ pub enum AutoSwitchMode {
 }
 
 impl AutoSwitchMode {
-    /// Every mode, in the order the settings control lists them.
-    pub const ALL: [Self; 3] = [Self::Off, Self::Ask, Self::Auto];
-
     pub const fn word(self) -> &'static str {
         match self {
             Self::Off => "off",
             Self::Ask => "ask",
             Self::Auto => "auto",
         }
-    }
-
-    /// The mode a word names; `None` for a word the table does not hold, so
-    /// a caller decides its own fallback rather than this table inventing one.
-    #[must_use]
-    pub fn of(word: &str) -> Option<Self> {
-        Self::ALL
-            .into_iter()
-            .find(|mode| mode.word() == word.trim().to_ascii_lowercase())
     }
 
     /// Whether the beat may act at all (propose or switch).
@@ -1396,15 +1384,18 @@ mod tests {
 
     #[test]
     fn the_mode_words_are_the_three_the_setting_offers() {
-        assert_eq!(AutoSwitchMode::of("auto"), Some(AutoSwitchMode::Auto));
-        assert_eq!(AutoSwitchMode::of(" ASK "), Some(AutoSwitchMode::Ask));
-        assert_eq!(AutoSwitchMode::of("off"), Some(AutoSwitchMode::Off));
-        assert_eq!(AutoSwitchMode::of("maybe"), None);
         assert_eq!(AutoSwitchMode::default(), AutoSwitchMode::Ask);
         assert!(!AutoSwitchMode::Off.acts());
         assert!(AutoSwitchMode::Ask.acts());
-        let json = serde_json::to_string(&AutoSwitchMode::Auto).unwrap();
-        assert_eq!(json, "\"auto\"");
+        for (mode, word) in [
+            (AutoSwitchMode::Off, "off"),
+            (AutoSwitchMode::Ask, "ask"),
+            (AutoSwitchMode::Auto, "auto"),
+        ] {
+            assert_eq!(mode.word(), word);
+            assert_eq!(serde_json::to_value(mode).unwrap(), word);
+        }
+        assert!(serde_json::from_str::<AutoSwitchMode>("\"maybe\"").is_err());
     }
 
     /// 2026-10-27, four times: the person picked an account at its warn

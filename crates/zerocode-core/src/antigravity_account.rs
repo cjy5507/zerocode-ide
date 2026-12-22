@@ -49,18 +49,8 @@ impl AntigravityAccount {
     /// Human-readable display label for the account row.
     #[must_use]
     pub fn label(&self) -> String {
-        self.email
-            .as_deref()
-            .map(str::trim)
-            .filter(|text| !text.is_empty())
-            .map(str::to_string)
-            .or_else(|| {
-                self.subject
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|text| !text.is_empty())
-                    .map(str::to_string)
-            })
+        tidy(self.email.as_deref())
+            .or_else(|| tidy(self.subject.as_deref()))
             .unwrap_or_else(|| self.id.clone())
     }
 }

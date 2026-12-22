@@ -16,12 +16,8 @@ pub struct ProfileSummary {
     pub email: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub provider_account_id: Option<String>,
     pub signed_in: bool,
     pub active: bool,
-    pub created_at: i64,
-    pub updated_at: i64,
 }
 
 /// Short non-identifying display handle for a profile id (`a…6252`), disambiguated

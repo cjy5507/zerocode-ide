@@ -45807,9 +45807,12 @@ mod bot_turns {
 }
 
 mod bots_shared_context {
-    use crate::cmd::bots::{collect_codex_options, collect_providers, collect_zo_oauth_entries};
-    use crate::usage_runtime::{CodexAccountRow, CodexAccountsReport};
+    use crate::cmd::bots::{
+        collect_account_options, collect_codex_options, collect_providers, collect_zo_oauth_entries,
+    };
+    use crate::usage_runtime::{AccountRow, AccountsReport, CodexAccountRow, CodexAccountsReport};
     use zerocode_core::bots::{BotProvider, BotWireKind};
+    use zerocode_core::provider_profile::ProfileSummary;
 
     #[test]
     fn codex_options_follow_the_selected_login() {
@@ -45819,7 +45822,6 @@ mod bots_shared_context {
                 label: "Acme".to_string(),
                 email: None,
                 workspace_label: None,
-                added_at: 0,
                 signed_in: true,
                 login_expired: false,
             }],
@@ -45895,10 +45897,6 @@ mod bots_shared_context {
 
     #[test]
     fn bots_provider_metadata_matches_system_login_rows() {
-        use crate::cmd::bots::collect_account_options;
-        use crate::usage_runtime::{AccountRow, AccountsReport};
-        use zerocode_core::provider_profile::ProfileSummary;
-
         let claude = AccountsReport {
             accounts: vec![AccountRow {
                 id: "profile-claude".to_string(),
@@ -45910,7 +45908,6 @@ mod bots_shared_context {
                 organization_type: None,
                 plan_display_name: None,
                 pending: None,
-                added_at: 0,
                 signed_in: true,
                 login_expired: false,
             }],
@@ -45932,11 +45929,8 @@ mod bots_shared_context {
             id: "profile-antigravity".to_string(),
             email: None,
             label: None,
-            provider_account_id: None,
             signed_in: true,
             active: true,
-            created_at: 0,
-            updated_at: 0,
         };
         let accounts = collect_account_options(&claude, &codex, &[antigravity]);
         let providers = collect_providers();
@@ -48007,10 +48001,17 @@ mod live_account_switch_tests {
             (
                 "antigravity_account_switched(",
                 [
-                    "pub(crate) async fn antigravity_save_current_account(",
-                    "pub(crate) async fn select_antigravity_account(",
+                    "fn antigravity_picked(",
                     "pub(crate) async fn antigravity_login_start(",
                     "pub(crate) fn apply_antigravity_account_switch(",
+                ]
+                .as_slice(),
+            ),
+            (
+                "antigravity_picked(",
+                [
+                    "pub(crate) async fn antigravity_save_current_account(",
+                    "pub(crate) async fn select_antigravity_account(",
                 ]
                 .as_slice(),
             ),

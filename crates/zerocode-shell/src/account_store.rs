@@ -64,8 +64,8 @@ pub(crate) fn folder(root: &Path, id: &str) -> Option<PathBuf> {
 }
 
 /// An id from the clock plus a counter, so two adds in one millisecond cannot
-/// collide, after the provider's own letter. No randomness: this crate has none,
-/// and a monotonic suffix is enough for a list a person edits by hand.
+/// collide, after the provider's own letter: enough for a list a person edits by
+/// hand.
 pub(crate) fn new_id(letter: char, now: i64) -> String {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let seq = NEXT.fetch_add(1, Ordering::Relaxed);

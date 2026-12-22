@@ -76,17 +76,13 @@ const PERSON: &str = "person";
 ///
 /// The two buttons on a quota-wall chip end or type at a worker the beat may
 /// be moving to another account at that very moment: a press and a move
-/// converge on one outcome by standing in the same line. It is a `try_lock`,
+/// converge on one outcome by standing in the same line. It is a try,
 /// never a wait — a move can take seconds and holds the ledger and the host
 /// inside it, and a press that queued behind it would answer a wall that has
 /// since been left. The caller says "a move is in flight" and the person asks
 /// again.
 pub(crate) fn unless_switching<T>(act: impl FnOnce() -> T) -> Option<T> {
-    let _line = match SWITCH_LINE.try_lock() {
-        Ok(line) => line,
-        Err(std::sync::TryLockError::Poisoned(line)) => line.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => return None,
-    };
+    let _line = hold_unless_busy(&SWITCH_LINE)?;
     Some(act())
 }
 
@@ -325,7 +321,7 @@ impl SwitchDoors for WindowDoors<'_> {
         let config_root = self.state.config_root();
         match to {
             Some(id) => {
-                let program = claude_program().ok_or("이 기계에서 claude를 찾지 못했습니다")?;
+                let program = program_of(AgentKind::Claude)?;
                 accounts::select_account(config_root, &program, id).map(|_| ())
             }
             None => accounts::use_system_default(config_root).map(|_| ()),
@@ -420,13 +416,7 @@ pub(crate) fn failover_for_bot(
     provider: zerocode_core::bots::BotProvider,
     to_account: &str,
 ) -> Result<(), String> {
-    let line = match SWITCH_LINE.try_lock() {
-        Ok(line) => line,
-        Err(std::sync::TryLockError::Poisoned(line)) => line.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => {
-            return Err("account_switch_in_flight".to_string());
-        }
-    };
+    let line = hold_unless_busy(&SWITCH_LINE).ok_or("account_switch_in_flight")?;
     match provider {
         zerocode_core::bots::BotProvider::Claude => {
             if !crate::orchestration::claude_workers_seated().is_empty() {
@@ -1304,9 +1294,7 @@ fn replace_book(dir: &Path, book: &JournalBook) -> Result<(), String> {
     if book.switches.is_empty() {
         return account_store::remove_if_present(&journal_file(dir), "전환 일지를");
     }
-    let text = serde_json::to_string_pretty(book).map_err(|why| why.to_string())?;
-    durable_file::replace_bytes(&journal_file(dir), text.as_bytes())
-        .map(|_| ())
+    account_store::write(&journal_file(dir), book)
         .map_err(|why| format!("전환 일지를 적지 못했습니다: {why}"))
 }
 
@@ -2464,10 +2452,8 @@ pub(crate) fn follow_with(host: &dyn Host, doors: &dyn SwitchDoors, now_ms: i64)
     if owed_followers(&dir).is_empty() {
         return 0;
     }
-    let _line = match SWITCH_LINE.try_lock() {
-        Ok(held) => held,
-        Err(std::sync::TryLockError::Poisoned(held)) => held.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => return 0,
+    let Some(_line) = hold_unless_busy(&SWITCH_LINE) else {
+        return 0;
     };
     let mut book = match open_book(doors) {
         Ok(book) => book,

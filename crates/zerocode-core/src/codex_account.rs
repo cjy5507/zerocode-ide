@@ -34,7 +34,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::account::{tidy, token_claims};
+use crate::account::{login_label, tidy, token_claims};
 
 /// The variable that decides which home the Codex CLI uses.
 pub const HOME_VAR: &str = "CODEX_HOME";
@@ -89,19 +89,9 @@ pub struct CodexIdentity {
 }
 
 impl CodexIdentity {
-    /// Is this identity enough to put a name on a row?
-    ///
-    /// An API-key login is signed in and has no email, so this is asked only
-    /// where a NAME is needed — never as "is this account usable".
-    pub fn is_namable(&self) -> bool {
-        self.email
-            .as_deref()
-            .is_some_and(|one| !one.trim().is_empty())
-    }
-
-    /// The face a row shows ([`crate::account::login_label`]).
+    /// The face a row shows ([`login_label`]).
     pub fn label(&self) -> Option<String> {
-        crate::account::login_label(self.email.as_deref(), self.workspace_label.as_deref())
+        login_label(self.email.as_deref(), self.workspace_label.as_deref())
     }
 }
 
@@ -186,13 +176,7 @@ impl CodexAccount {
     /// What a row says. An account with no email is named by its workspace, and
     /// failing that by the key it signed in with — never by nothing.
     pub fn label(&self) -> String {
-        let identity = CodexIdentity {
-            email: self.email.clone(),
-            provider_account_id: self.provider_account_id.clone(),
-            workspace_label: self.workspace_label.clone(),
-        };
-        identity
-            .label()
+        login_label(self.email.as_deref(), self.workspace_label.as_deref())
             .or_else(|| self.workspace_label.clone())
             .unwrap_or_else(|| "API 키 로그인".to_string())
     }
@@ -316,7 +300,7 @@ mod tests {
         // The case a reader that demanded an email would call broken.
         let (kind, identity) = identity_from_auth(r#"{"OPENAI_API_KEY":"sk-abc","tokens":null}"#);
         assert_eq!(kind, AuthKind::ApiKey);
-        assert!(!identity.is_namable());
+        assert_eq!(identity.label(), None);
         let account = CodexAccount {
             id: "a".into(),
             email: None,
@@ -342,7 +326,7 @@ mod tests {
         ] {
             let (kind, identity) = identity_from_auth(hopeless);
             assert_eq!(kind, AuthKind::None, "`{hopeless}` was read as a login");
-            assert!(!identity.is_namable(), "`{hopeless}` produced a name");
+            assert_eq!(identity.label(), None, "`{hopeless}` produced a name");
         }
     }
 

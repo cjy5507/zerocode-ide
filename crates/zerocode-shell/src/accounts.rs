@@ -2475,7 +2475,7 @@ pub(crate) fn renew_login(
     // Counted in the window's one launch ledger (t-26583): a renewal nobody
     // pressed is held to the ceilings and not asked of a provider at its wall.
     let launch = crate::launch_budget_door::Launch {
-        provider: "claude",
+        provider: row.agent,
         job: None,
         fresh_ms: None,
         requested: false,
@@ -2909,8 +2909,6 @@ pub fn remove_account(
     Ok(store)
 }
 
-/// The environment a launch of `agent` gets from the selected account, or empty
-/// when accounts do not apply.
 /// Which home a Claude command should read, and the account that owns it.
 ///
 /// The half both doors share. It decides nothing and writes nothing.

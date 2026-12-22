@@ -650,6 +650,35 @@ pub(crate) fn emit_bots_accounts_changed(app: &AppHandle) {
     let _ = app.emit_to(BOTS_WINDOW_LABEL, BOTS_ACCOUNTS_CHANGED_EVENT, ());
 }
 
+/// One saved login as the bot form offers it. `ids` are its provider's, for a
+/// short name no other of them wears; a login that is gone is offered as gone.
+fn saved_login_option(
+    provider: BotProvider,
+    id: &str,
+    ids: &[&str],
+    label: &str,
+    signed_in: bool,
+    active: bool,
+    auth_kind: &str,
+) -> BotAccountOption {
+    let short_id = short_profile_id(id, ids);
+    BotAccountOption {
+        provider,
+        id: id.to_string(),
+        label: if label.trim().is_empty() {
+            short_id.clone()
+        } else {
+            label.to_string()
+        },
+        short_id,
+        signed_in,
+        active,
+        is_system: false,
+        home_label: None,
+        auth_kind: Some(auth_kind.to_string()),
+    }
+}
+
 pub(crate) fn collect_codex_options(codex: &CodexAccountsReport) -> Vec<BotAccountOption> {
     let mut options = Vec::new();
     if provider_reports_system_login(BotProvider::Codex)
@@ -672,23 +701,15 @@ pub(crate) fn collect_codex_options(codex: &CodexAccountsReport) -> Vec<BotAccou
     }
     let ids: Vec<&str> = codex.accounts.iter().map(|a| a.id.as_str()).collect();
     options.extend(codex.accounts.iter().map(|acc| {
-        let short_id = short_profile_id(&acc.id, &ids);
-        let label = if acc.label.trim().is_empty() {
-            short_id.clone()
-        } else {
-            acc.label.clone()
-        };
-        BotAccountOption {
-            provider: BotProvider::Codex,
-            id: acc.id.clone(),
-            short_id,
-            label,
-            signed_in: acc.signed_in && !acc.login_expired,
-            active: codex.active.as_deref() == Some(acc.id.as_str()),
-            is_system: false,
-            home_label: None,
-            auth_kind: Some("oauth".to_string()),
-        }
+        saved_login_option(
+            BotProvider::Codex,
+            &acc.id,
+            &ids,
+            &acc.label,
+            acc.signed_in && !acc.login_expired,
+            codex.active.as_deref() == Some(acc.id.as_str()),
+            "oauth",
+        )
     }));
     options
 }
@@ -706,50 +727,37 @@ pub(crate) fn collect_account_options(
     codex: &CodexAccountsReport,
     antigravity: &[ProfileSummary],
 ) -> Vec<BotAccountOption> {
-    let mut out = Vec::new();
-    let claude_ids: Vec<&str> = claude.accounts.iter().map(|a| a.id.as_str()).collect();
-    for acc in &claude.accounts {
-        let label = if acc.label.trim().is_empty() {
-            short_profile_id(&acc.id, &claude_ids)
-        } else {
-            acc.label.clone()
-        };
-        out.push(BotAccountOption {
-            provider: BotProvider::Claude,
-            id: acc.id.clone(),
-            short_id: short_profile_id(&acc.id, &claude_ids),
-            label,
-            signed_in: acc.signed_in && !acc.login_expired,
-            active: claude.active.as_deref() == Some(acc.id.as_str()),
-            is_system: false,
-            home_label: None,
-            auth_kind: Some("oauth".to_string()),
-        });
-    }
+    let ids: Vec<&str> = claude.accounts.iter().map(|a| a.id.as_str()).collect();
+    let mut out: Vec<_> = claude
+        .accounts
+        .iter()
+        .map(|acc| {
+            saved_login_option(
+                BotProvider::Claude,
+                &acc.id,
+                &ids,
+                &acc.label,
+                acc.signed_in && !acc.login_expired,
+                claude.active.as_deref() == Some(acc.id.as_str()),
+                "oauth",
+            )
+        })
+        .collect();
 
     out.extend(collect_codex_options(codex));
 
-    let antigravity_ids: Vec<&str> = antigravity.iter().map(|a| a.id.as_str()).collect();
-    for acc in antigravity {
-        let short = short_profile_id(&acc.id, &antigravity_ids);
-        let label = acc
-            .label
-            .as_deref()
-            .filter(|text| !text.trim().is_empty())
-            .map_or_else(|| short.clone(), str::to_string);
-        out.push(BotAccountOption {
-            provider: BotProvider::Antigravity,
-            id: acc.id.clone(),
-            short_id: short,
-            label,
-            signed_in: acc.signed_in,
-            active: acc.active,
-            is_system: false,
-            home_label: None,
-            auth_kind: Some("google-oauth".to_string()),
-        });
-    }
-
+    let ids: Vec<&str> = antigravity.iter().map(|a| a.id.as_str()).collect();
+    out.extend(antigravity.iter().map(|acc| {
+        saved_login_option(
+            BotProvider::Antigravity,
+            &acc.id,
+            &ids,
+            acc.label.as_deref().unwrap_or_default(),
+            acc.signed_in,
+            acc.active,
+            "google-oauth",
+        )
+    }));
     out
 }
 
@@ -3001,8 +3009,7 @@ fn selected_account_id(config_root: &Path, provider: BotProvider) -> Option<Stri
                 .map(|account| account.id.clone())
         }
         BotProvider::Antigravity => {
-            let store = crate::antigravity_accounts::read_store(config_root);
-            crate::antigravity_accounts::active_account(&store).map(|account| account.id.clone())
+            crate::usage_runtime::active_antigravity_account_id(config_root)
         }
         BotProvider::Acp | BotProvider::ZoEndpoint => None,
     }
@@ -3394,8 +3401,7 @@ fn execute_antigravity_turn(
             .map_err(TurnError::account)?;
         Some(bound.to_string())
     } else {
-        let store = crate::antigravity_accounts::read_store(state.config_root());
-        crate::antigravity_accounts::active_account(&store).map(|account| account.id.clone())
+        crate::usage_runtime::active_antigravity_account_id(state.config_root())
     };
     let path = shell_path::launch_path();
     let binary = agent_program("antigravity")

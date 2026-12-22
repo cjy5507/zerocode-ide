@@ -14,13 +14,7 @@ pub(super) fn claude_usage_cache(
 ) -> &'static Mutex<Option<usage::ProviderUsage>> {
     static CACHE: std::sync::OnceLock<Mutex<Option<usage::ProviderUsage>>> =
         std::sync::OnceLock::new();
-    CACHE.get_or_init(|| {
-        Mutex::new(
-            std::fs::read_to_string(claude_usage_file(local_data_root))
-                .ok()
-                .and_then(|text| serde_json::from_str(&text).ok()),
-        )
-    })
+    CACHE.get_or_init(|| Mutex::new(account_store::read(&claude_usage_file(local_data_root))))
 }
 
 /// Drop the usage snapshot, cache and file both.
@@ -29,10 +23,18 @@ pub(super) fn claude_usage_cache(
 /// login, say. Without this the row it marked stays marked until the next
 /// scan lands, which is a stale verdict wearing a fresh answer's clothes.
 pub(super) fn forget_claude_usage(local_data_root: &Path) {
-    *claude_usage_cache(local_data_root)
+    drop_usage(
+        claude_usage_cache(local_data_root),
+        &claude_usage_file(local_data_root),
+    );
+}
+
+/// Drop a gauge's last figure, the one held and the one on disk.
+pub(super) fn drop_usage(cache: &Mutex<Option<usage::ProviderUsage>>, file: &Path) {
+    *cache
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-    let _ = std::fs::remove_file(claude_usage_file(local_data_root));
+    let _ = std::fs::remove_file(file);
 }
 
 pub(super) static CLAUDE_USAGE_SCANNING: std::sync::atomic::AtomicBool =
@@ -1447,13 +1449,6 @@ pub(crate) fn account_vars_for(config_root: &Path, agent: &str) -> Vec<(String, 
     env
 }
 
-/// Every agent's chosen account at once.
-///
-/// For a PLAIN shell, which is not a launch of anything and could be a launch
-/// of everything: a person types `claude` in it on Monday and `codex` on
-/// Tuesday, and both have to be the account the picker names. This is the same
-/// argument that put the Claude account in `spawn_shell` in the first place,
-/// carried to the second agent that has accounts.
 /// The file a worktree's history directory keeps its own name in.
 pub(super) const HISTORY_RECORD: &str = "meta.json";
 
@@ -1624,6 +1619,13 @@ pub(super) fn remember_history_dir(
     let _ = durable_file::replace_bytes(&dir.join(HISTORY_RECORD), &bytes);
 }
 
+/// Every agent's chosen account at once.
+///
+/// For a PLAIN shell, which is not a launch of anything and could be a launch
+/// of everything: a person types `claude` in it on Monday and `codex` on
+/// Tuesday, and both have to be the account the picker names. This is the same
+/// argument that put the Claude account in `spawn_shell` in the first place,
+/// carried to the second agent that has accounts.
 pub(super) fn shell_account_env(config_root: &Path) -> Result<Vec<(String, String)>, String> {
     // A plain shell is the repair road as well as a future agent launcher. It
     // names the selected runtime homes but never refuses to open because one
@@ -1882,9 +1884,9 @@ pub(super) fn usage_through_failure(
 /// write, take the cache — and all three carried the same hole: the result
 /// replaced whatever was there, so one dropped packet blanked a good reading
 /// until the next scan came back. The rule that fixes it lives in one place
-/// now because the writing does. The file goes through [`durable_file`] for
-/// the same reason every other record in this window does: a torn snapshot is
-/// a snapshot that will not parse on the next boot.
+/// now because the writing does. The file goes through [`account_store`],
+/// which replaces it whole: a torn snapshot is a snapshot that will not parse
+/// on the next boot.
 pub(super) fn land_usage_scan(
     cache: &'static Mutex<Option<usage::ProviderUsage>>,
     file: &Path,
@@ -1898,9 +1900,7 @@ pub(super) fn land_usage_scan(
         Some(previous) => usage_through_failure(previous, fresh, now),
         None => fresh,
     };
-    if let Ok(text) = serde_json::to_string_pretty(&landed) {
-        let _ = durable_file::replace_bytes(file, text.as_bytes());
-    }
+    let _ = account_store::write(file, &landed);
     note_usage_attempt(&landed.provider, &landed.status, now);
     *held = Some(landed);
 }
@@ -2327,20 +2327,14 @@ pub(super) fn codex_usage_cache(
 ) -> &'static Mutex<Option<usage::ProviderUsage>> {
     static CACHE: std::sync::OnceLock<Mutex<Option<usage::ProviderUsage>>> =
         std::sync::OnceLock::new();
-    CACHE.get_or_init(|| {
-        Mutex::new(
-            std::fs::read_to_string(codex_usage_file(local_data_root))
-                .ok()
-                .and_then(|text| serde_json::from_str(&text).ok()),
-        )
-    })
+    CACHE.get_or_init(|| Mutex::new(account_store::read(&codex_usage_file(local_data_root))))
 }
 
 pub(super) fn clear_codex_usage_cache(local_data_root: &Path) {
-    *codex_usage_cache(local_data_root)
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-    let _ = std::fs::remove_file(codex_usage_file(local_data_root));
+    drop_usage(
+        codex_usage_cache(local_data_root),
+        &codex_usage_file(local_data_root),
+    );
 }
 
 /// A provider's readings by account id.
@@ -2453,13 +2447,7 @@ pub(super) fn opencode_usage_cache(
 ) -> &'static Mutex<Option<usage::ProviderUsage>> {
     static CACHE: std::sync::OnceLock<Mutex<Option<usage::ProviderUsage>>> =
         std::sync::OnceLock::new();
-    CACHE.get_or_init(|| {
-        Mutex::new(
-            std::fs::read_to_string(opencode_usage_file(local_data_root))
-                .ok()
-                .and_then(|text| serde_json::from_str(&text).ok()),
-        )
-    })
+    CACHE.get_or_init(|| Mutex::new(account_store::read(&opencode_usage_file(local_data_root))))
 }
 
 pub(super) static OPENCODE_USAGE_SCANNING: std::sync::atomic::AtomicBool =
@@ -2484,13 +2472,7 @@ pub(super) fn grok_usage_cache(
 ) -> &'static Mutex<Option<usage::ProviderUsage>> {
     static CACHE: std::sync::OnceLock<Mutex<Option<usage::ProviderUsage>>> =
         std::sync::OnceLock::new();
-    CACHE.get_or_init(|| {
-        Mutex::new(
-            std::fs::read_to_string(grok_usage_file(local_data_root))
-                .ok()
-                .and_then(|text| serde_json::from_str(&text).ok()),
-        )
-    })
+    CACHE.get_or_init(|| Mutex::new(account_store::read(&grok_usage_file(local_data_root))))
 }
 
 pub(super) static GROK_USAGE_SCANNING: std::sync::atomic::AtomicBool =
@@ -2505,13 +2487,7 @@ pub(super) fn kimi_usage_cache(
 ) -> &'static Mutex<Option<usage::ProviderUsage>> {
     static CACHE: std::sync::OnceLock<Mutex<Option<usage::ProviderUsage>>> =
         std::sync::OnceLock::new();
-    CACHE.get_or_init(|| {
-        Mutex::new(
-            std::fs::read_to_string(kimi_usage_file(local_data_root))
-                .ok()
-                .and_then(|text| serde_json::from_str(&text).ok()),
-        )
-    })
+    CACHE.get_or_init(|| Mutex::new(account_store::read(&kimi_usage_file(local_data_root))))
 }
 
 pub(super) static KIMI_USAGE_SCANNING: std::sync::atomic::AtomicBool =
@@ -2544,15 +2520,16 @@ pub(super) fn seeded_antigravity_usage(text: &str) -> Option<usage::ProviderUsag
 }
 
 pub(super) fn clear_antigravity_usage_cache(local_data_root: &Path) {
-    *antigravity_usage_cache(local_data_root)
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-    let _ = std::fs::remove_file(antigravity_usage_file(local_data_root));
+    drop_usage(
+        antigravity_usage_cache(local_data_root),
+        &antigravity_usage_file(local_data_root),
+    );
 }
 
 pub(super) fn active_antigravity_account_id(config_root: &Path) -> Option<String> {
-    let store = antigravity_accounts::read_store(config_root);
-    antigravity_accounts::active_account(&store).map(|account| account.id.clone())
+    antigravity_accounts::read_store(config_root)
+        .active()
+        .map(|account| account.id.clone())
 }
 
 pub(super) fn antigravity_account_usage_file(local_data_root: &Path) -> PathBuf {
@@ -2648,7 +2625,6 @@ pub(crate) struct AccountUsageRow {
     pub(crate) organization_type: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) plan_display_name: Option<String>,
-    pub(crate) active: bool,
     /// The list's mark by the list's rule ([`says_login_is_gone`]), as of this
     /// beat: an open card says a login ended, or came back, without reading the
     /// list again.
@@ -2662,8 +2638,6 @@ pub(crate) struct AccountUsageRow {
 pub(crate) struct AccountUsageReport {
     pub(crate) accounts: Vec<AccountUsageRow>,
     pub(crate) plan: SwitchPlan,
-    /// How many reads this ask sent out; the window asks again while any is.
-    pub(crate) sent: usize,
     pub(crate) fetching: bool,
 }
 
@@ -2679,7 +2653,6 @@ fn account_usage_report(plan: SwitchPlan, mut readings: AccountReadings) -> Acco
                 id: account.id.clone(),
                 organization_type: None,
                 plan_display_name: None,
-                active: plan.active.as_deref() == Some(account.id.as_str()),
                 login_expired: usage.as_ref().is_some_and(says_login_is_gone),
                 usage,
                 fetching: false,
@@ -2689,7 +2662,6 @@ fn account_usage_report(plan: SwitchPlan, mut readings: AccountReadings) -> Acco
     AccountUsageReport {
         accounts,
         plan,
-        sent: 0,
         fetching: false,
     }
 }
@@ -2759,7 +2731,7 @@ fn compute_antigravity_plan(
     now_ms: i64,
 ) -> SwitchPlan {
     let store = antigravity_accounts::read_store(config_root);
-    let active = antigravity_accounts::active_account(&store).map(|account| account.id.clone());
+    let active = store.active().map(|account| account.id.clone());
     let readings = account_readings(&antigravity_account_usage_file(local_data_root));
     let gauges = store
         .accounts
@@ -3052,7 +3024,6 @@ pub(super) struct AccountRow {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) plan_display_name: Option<String>,
     pub(super) pending: Option<zerocode_core::account::ClaudeIdentity>,
-    pub(super) added_at: i64,
     /// False when the directory behind this row has lost its credentials —
     /// deleted by hand, or a state directory restored without them. The row
     /// stays visible and says so rather than vanishing, because a person who
@@ -3089,7 +3060,6 @@ pub(super) fn accounts_report(config_root: &Path, local_data_root: &Path) -> Acc
                 organization_type: account.organization_type.clone(),
                 plan_display_name: account.plan_display_name.clone(),
                 pending: account.pending.clone(),
-                added_at: account.added_at,
                 signed_in: accounts::signed_in(Path::new(&account.config_dir)),
                 login_expired: reading_of(&readings, account).is_some_and(says_login_is_gone),
             })
@@ -3118,14 +3088,20 @@ pub(super) fn agent_program(agent: &str) -> Option<String> {
         .and_then(|row| row.found_as)
 }
 
+/// [`agent_program`], or the sentence for a machine that has none, which names
+/// the program to install.
+pub(super) fn program_of(agent: AgentKind) -> Result<String, String> {
+    agent_program(agent.slug())
+        .ok_or_else(|| format!("이 기계에서 {}을(를) 찾지 못했습니다", agent.command()))
+}
+
 /// The Codex accounts panel: the rows, the selection, and who the machine's
 /// own login is.
 ///
-/// The last one is the difference from the Claude report. Codex has a real
-/// system default — selecting no account means `~/.codex`, live and never
-/// written (Orca's `resolveSystemDefaultIdentity`, out/main/index.js:215812) —
-/// so the window has to be able to draw that as a row a person can choose, and
-/// to say whose login it is.
+/// Selecting no account means `~/.codex`, live and never written (Orca's
+/// `resolveSystemDefaultIdentity`, out/main/index.js:215812), so the window has
+/// to be able to draw that as a row a person can choose, and to say whose login
+/// it is.
 pub(super) fn codex_accounts_report(
     config_root: &Path,
     local_data_root: &Path,
@@ -3147,7 +3123,6 @@ pub(super) fn codex_accounts_report(
                 label: account.label(),
                 email: account.email.clone(),
                 workspace_label: account.workspace_label.clone(),
-                added_at: account.added_at,
                 signed_in: codex_accounts::signed_in(Path::new(&account.home_dir)),
                 login_expired: readings.get(&account.id).is_some_and(says_login_is_gone),
             })
@@ -3190,7 +3165,6 @@ pub(super) struct CodexAccountRow {
     pub(super) email: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) workspace_label: Option<String>,
-    pub(super) added_at: i64,
     pub(super) signed_in: bool,
     /// The Claude row's mark, by the same rule: `signed_in` only says
     /// `auth.json` has something in it, and a token that DIED leaves that file
@@ -3592,14 +3566,10 @@ mod tests {
             .iter()
             .map(|row| {
                 let session = row.usage.as_ref().and_then(|held| held.session.as_ref());
-                (
-                    row.id.as_str(),
-                    row.active,
-                    session.map(|window| window.used_percent),
-                )
+                (row.id.as_str(), session.map(|window| window.used_percent))
             })
             .collect();
-        assert_eq!(said, [("c1", true, None), ("c2", false, Some(12))]);
+        assert_eq!(said, [("c1", None), ("c2", Some(12))]);
         assert_eq!(report.plan.active.as_deref(), Some("c1"));
         assert!(!report.fetching);
     }
