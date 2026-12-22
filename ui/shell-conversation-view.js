@@ -481,27 +481,21 @@ function dressToolFile(row, turn, run) {
 
 /* ---- the list keeps to its foot until the person leaves it (t-6323 A5) -----
  *
- * The extension's list (2.1.280 `VG0`, `lF1`): standing within 50px of its
- * foot (`TF`) and not scrolled away, it follows the words as they come.
- * Leaving is an intent, not a distance — an upward wheel, touch or key
- * (ArrowUp, PageUp, Home, Shift+Space) leaves at once however near the foot
- * the list stood, and so does a move up the page did not cause (the thumb
- * dragged); a move back down into the last 50px comes back. A wheel or a
- * touch that a box inside the list can still scroll (a tool's well, a diff,
- * a code block) is that box's. Sending comes back as well and glides home
- * (`scrollToBottomOnSend`, on by default), and while the glide is young
- * (`g25`) new words keep it gliding. The numbers, the keys and what keeps a
- * Space for itself are the panel's own, held to its snapshot by
+ * The extension's list (2.1.280 `VG0`, `lF1`): within 50px of its foot (`TF`)
+ * and not scrolled away, it follows the words as they come. Leaving is an
+ * intent, not a distance — an upward wheel, touch or key (ArrowUp, PageUp,
+ * Home, Shift+Space), or a move up the page did not cause — and a move back
+ * into the last 50px comes back. A wheel or touch a box inside the list can
+ * still scroll is that box's. Sending comes back as well and glides home
+ * (`scrollToBottomOnSend`); while the glide is young (`g25`) new words keep it
+ * gliding. The numbers and the keys are held to the panel's snapshot by
  * `the_conversation_wears_the_extensions_own_measures`.
  *
- * Where this page parts from the panel, because the person asked (t-6824,
- * 2026-09-24: 「대화를 누르면 맨 아래부터 — CC처럼 지금 보던 화면부터. 위쪽에
- * 있으면 맨 아래로 가기가 있음 좋겠어」): a list opens at its foot the first
- * time it has a box — a page built while its leaf was off screen had no
- * height to go to the foot of, and opened at its top — and keeps to it when
- * its box changes size; a conversation looked at again stands on the row its
- * reader left it on; and a reader who is not following gets a button back
- * to the foot (`chatFootDoorNode`). The extension grows no such button. */
+ * Where this page parts from the panel, because the person asked (t-6824): a
+ * list opens at its foot the first time it has a box, and keeps to it when the
+ * box changes size; a conversation looked at again stands on the row its
+ * reader left it on; a reader who is not following gets a button back to the
+ * foot (`chatFootDoorNode`). */
 const CHAT_FOLLOW = Object.freeze({ slack: 50, intent: 300, glide: 2000 });
 const CHAT_FOLLOW_KEYS = Object.freeze({ up: new Set(["ArrowUp", "PageUp", "Home"]), down: new Set(["ArrowDown", "PageDown", "End"]) });
 const CHAT_FOLLOW_CONTROL = "button, [role=\"button\"], input, textarea, [contenteditable]:not([contenteditable=\"false\"])";
@@ -1058,58 +1052,35 @@ function chatPlaceAcross(list, run) {
 
 /* ---- a conversation looked away from is kept aside (t-54304, t-55369) -------
  *
- * A leaf draws one conversation at a time. A press on another conversation's
- * tab let the page go and built the next — and, coming back, built this one
- * again: every row of up to `HELPER_TURN_CAP` turns, 79 ms for 400 in the
- * harness and 360 ms at a 4x CPU (t-22100's open). The desktop apps the
- * person held it against never build a conversation they still hold: Dots
- * keeps a hidden view alive for 600 s (`ttlSeconds:600`, React Activity);
- * Claude's Code tab and Codex keep what a thread looked like when it was left
- * — its rows' heights, the row read and how far into it, whether it followed
- * its foot — and stand it there again (reports/t-54304/findings-*.md).
+ * A leaf draws one conversation at a time, and coming back to one built every
+ * row of it again (79 ms for 400 turns, 360 ms at a 4x CPU). So the one left
+ * LAST stays in the document: its own host keeps the leaf's cell, out of the
+ * flow under the page in front (`.worker-view.is-behind`, shell.css), drawn
+ * nothing, under no pointer, hidden from assistive technology, passed over by
+ * the focus (`passFocusBehind`). Coming back takes that host as the leaf's
+ * view again: nothing is styled or laid out, and the list stands where its
+ * reader left it (7 ms). Out of the document it would lose its computed style
+ * (37 ms); `content-visibility: hidden` lets the layout go on WebKit, and
+ * `inert` or `visibility: hidden` style every element again.
  *
- * The first cut (t-54304) took the page out of the document and put it back
- * as it was: no row built again, but an element out of the document loses its
- * computed style, so the page came back to some 2,800 elements styled and
- * laid out from nothing — 37 ms for 400 turns (127 ms at a 4x CPU, 86 ms on
- * WebKit). The conversation left LAST now stays in the document (t-55369): its
- * own host keeps the leaf's cell, out of the flow under the page in front
- * (`.worker-view.is-behind`, shell.css) — drawn nothing, under no pointer,
- * hidden from assistive technology, the keyboard's focus passing over it
- * (`passFocusBehind`) — and coming back is the leaf taking that host as its
- * view again. No node moves: nothing is styled or laid out again, the list
- * stands where its reader left it, and the press is over before the frame
- * (7 ms; 37 ms at a 4x CPU, 11 ms on WebKit). Hiding it any other way costs
- * the press what it saves: `content-visibility: hidden` keeps the layout on
- * Chromium and not on WebKit, which builds the page again (59–65 ms), and
- * `inert` or `visibility: hidden` style every element again (23 ms; WebKit
- * 37–44 ms) — reports/t-55369.
- *
- * A page standing rendered weighs what the page in front does (11 MB for 400
- * turns, 2.9 MB out of the document), so the keeping has tiers, and these are
- * its only numbers:
- *  - `pages`: a leaf keeps this many conversations aside, the ones looked at
- *    last; the oldest goes.
- *  - `behind`: of the pages behind a leaf's front — conversations set aside,
- *    and its view while it shows another tab (`standStageSurface`) — or behind
- *    a pane's screen (its conversation, `placePaneChat`), this many stand
- *    rendered: the ones left last. A page set aside waits out of the document
- *    as the first cut kept it, the reader's place written on its run
- *    (`keepChatPlace`); a view or a pane's conversation hides as before.
- *  - `leaves`: so many leaves and panes of the window keep pages behind — those
- *    that set one behind last (`sweepBehind`). The window holds at most
- *    `leaves × behind` pages behind (22 MB at 400 turns).
+ * A page standing rendered weighs 11 MB for 400 turns, 2.9 MB out of the
+ * document, so the keeping has tiers, and these are its only numbers:
+ *  - `pages`: a leaf keeps this many conversations aside, the oldest goes.
+ *  - `behind`: of the pages behind a leaf's front (`standStageSurface`) or a
+ *    pane's screen (`placePaneChat`), this many stand rendered: the ones left
+ *    last. A page set aside waits out of the document, the reader's place on
+ *    its run (`keepChatPlace`); a view or a pane's conversation hides.
+ *  - `leaves`: so many leaves and panes keep pages behind — those that set one
+ *    behind last (`sweepBehind`): at most `leaves × behind` in the window.
  *  - `ttlMs`: a page kept longer goes, and a closed tab's goes at once
  *    (`releaseWorkerPage`).
- * When the window must give memory back, `sweepParkedPages(host, now,
- * { tight: true })` takes every page behind out of the document. A kept page's
- * watchers stay with it: behind the front they answer as for a page in view;
- * out of the document they find its list disconnected and wait for it
- * (`judgeShelf`, `imageWatch`, the rail's frame), and the code blocks the
- * colouring let go meanwhile go back in line when it comes back
- * (`colourCodeAgainIn`). What lives only while a page is looked at goes as it
- * would with the page: a helper's stop and the answer still out for it
- * (`leaveHelperPageStop`). */
+ * When memory must be given back, `sweepParkedPages(host, now, { tight: true })`
+ * takes every page behind out of the document. A kept page's watchers stay
+ * with it: out of the document they find its list disconnected and wait
+ * (`judgeShelf`, `imageWatch`, the rail's frame), and code blocks go back in
+ * line for their colours when it returns (`colourCodeAgainIn`). What lives
+ * only while a page is looked at goes as with the page: a helper's stop and
+ * the answer still out for it (`leaveHelperPageStop`). */
 const CHAT_PARK = Object.freeze({ pages: 2, behind: 1, leaves: 2, ttlMs: 600_000 });
 
 /* The host the leaf draws `coming`'s page on: the page standing on `host` is
@@ -2191,59 +2162,37 @@ function tableAsCsv(table, spreadsheet = false) {
 
 /* ---- the code in a fence wears colours (t-22095) ---------------------------
  *
- * A fence's code is coloured the way the editor colours a file: by the
- * editor's own parsers (the vendored table, `CM6.languageFor`) and its own
- * ramp — every colour `editorHighlightStyle` writes is a role
- * (`var(--syntax-keyword)` is `keyword`), and a token of that role stands in
- * a `span.chat-code-<role>` (shell.css), which wears the role's token. A
- * fence in a language the table does not know shows its code as it is.
+ * A fence's code is coloured by the editor's own parsers (`CM6.languageFor`)
+ * and its own ramp: a token of a role stands in a `span.chat-code-<role>`
+ * (shell.css). A fence in a language the table does not know stays plain.
  *
- * Spans, not ranges the engine paints over the words (the CSS Custom
- * Highlight API): an engine that holds a highlight checks its ranges again
- * on each frame in which anything changes. Chromium paid for holding a
- * single range on every key — 0.8 ms, 4 ms on a CPU four times slower — and
- * WebKit paid on every frame of a stream, while spans cost a frame nothing
- * (jobs 1790962540-w-22096-diag-hlcost, 1790962542-w-22096-diag-stream).
- * Only the rows near the view hold a body at all (the shelf), so a 400-turn
- * page holds a few dozen spans.
+ * Spans, not the CSS Custom Highlight API: an engine that holds a highlight
+ * checks its ranges on every key (Chromium) or every frame of a stream
+ * (WebKit), while spans cost a frame nothing — and only the rows near the view
+ * hold a body at all (the shelf).
  *
- * Finding the roles is the work: the parse and the walk over its tree, done
- * in slices that never hold the main thread past `CODE_COLOUR.sliceMs` — when
- * the page is idle, or, where the engine does not say when it is, right after
- * a frame. What a fence's code came to is remembered, and a fence drawn again
- * with the same code (a row back from the shelf, the answer's turn standing
- * where its stream was) wears those spans as it is drawn — no frame in which
- * it stands plain. The fence still being written stands plain (the block
- * being written is repainted every frame) and takes its colours once it has
- * closed. A fence the person's selection reaches keeps its words as they
- * stand until the selection moves: the spans hold the same words, but a node
- * taken from under a selection takes the selection with it. */
+ * The parse and the walk run in slices that never hold the main thread past
+ * `CODE_COLOUR.sliceMs`, when the page is idle or right after a frame. What a
+ * fence came to is remembered, so one drawn again with the same code wears its
+ * spans at once. The fence still being written stands plain until it closes. A
+ * fence the person's selection reaches keeps its nodes until the selection
+ * moves: a node taken from under a selection takes the selection with it. */
 
-/* - `sliceMs`: the most a slice holds the main thread — the rest of a frame
- *   stays the page's, and a key pressed meanwhile waits at most this long.
- *   A unit of work is not begun when the last one of its kind would not fit
- *   in what is left, a kind the page has not timed yet only begins a slice,
- *   and the line is drawn one tick of the page's clock early (a clock that
- *   counts whole milliseconds, WebKit's, reads 4 when nearly 5 have passed;
- *   a page that is not cross-origin isolated counts in tenths), and earlier
- *   again by what the last slices ran past theirs (`overKept`).
- * - A unit is the parser's steps for `stepMs` (a step is microseconds —
- *   below what the clock can tell — but a legacy mode's step is a whole
+/* - `sliceMs`: the most a slice holds the main thread. A unit of work is not
+ *   begun when the last one of its kind would not fit in what is left, a kind
+ *   not timed yet only begins a slice, and the line is drawn one clock tick
+ *   early (WebKit's counts whole milliseconds), and earlier again by what the
+ *   last slices ran past theirs (`overKept`).
+ * - A unit is the parser's steps for `stepMs` (a legacy mode's step is a whole
  *   chunk of lines, and runs alone), `unitChars` characters of the walk,
- *   `unitSpans` spans put in place of the words they hold, or the
- *   highlighter made the first time: the clock is looked at between two.
- * - `overKept`: how much of what a slice ran past its line the next one
- *   still allows for — a collection the engine ran inside a unit is
- *   forgotten in a few slices, a machine that is slow throughout keeps
- *   its due (a 400-turn page's slice ran 0.4 ms past its line, job
- *   1790962547-w-22096-diag-slices).
- * - `waitMs`: a slice asked for while the page stays busy (a long stream)
- *   runs at the latest this long after.
- * - `keptChars`: the code whose roles are remembered, least recently drawn
- *   let go first — the fences a page draws again are a stream's and the
- *   rows near the view, not a long conversation's every one.
- * - `largestChars`: a fence longer than this stands plain — a file pasted
- *   whole would be thousands of spans in one row. */
+ *   `unitSpans` spans put in place, or the highlighter made the first time.
+ * - `overKept`: how much of a slice's overrun the next one still allows for —
+ *   one collection is forgotten in a few slices, a slow machine keeps its due.
+ * - `waitMs`: a slice asked for while the page stays busy runs at the latest
+ *   this long after.
+ * - `keptChars`: the code whose roles are remembered, least recently drawn let
+ *   go first — a stream's fences and the rows near the view.
+ * - `largestChars`: a fence longer than this stands plain. */
 const CODE_COLOUR = Object.freeze({
   sliceMs: 4,
   stepMs: 0.25,
@@ -2706,31 +2655,21 @@ function keepCodeSpans(key, spans, chars) {
 
 /* ---- a row far from view keeps its height, not its body (t-6323 B1) ---------
  *
- * The extension keeps every message's DOM and trims the list instead — past
- * 600 messages it drops back to 500, finished tool rows first (2.1.280 `wf1`,
- * `Of1`, `bf1`). This page keeps 400 turns (`HELPER_TURN_CAP`), and a 400-turn
- * page stood 8,127 elements, half of them the diff rows of edits nobody was
- * looking at (B0). So an answer more than `CHAT_SHELF.screens` screens from
- * the list's view gives up its prose and keeps the height it stood at;
- * coming back within reach, it is dressed again from its turn, the way a
- * folded thought paints its body the first time it opens (t-2973). Nothing is
- * lost: the page's memory is the turns, and a body is only their drawing. A
- * step has nothing to give up: it is one line until a person opens it, and
- * its diff, its IN/OUT box and its pictures are built by that press (t-15682).
+ * A 400-turn page (`HELPER_TURN_CAP`) stood 8,127 elements nobody was looking
+ * at. So an answer more than `CHAT_SHELF.screens` screens from the list's view
+ * gives up its prose and keeps its height; within reach again, it is dressed
+ * from its turn. Nothing is lost: a body is only the turn's drawing. A step has
+ * nothing to give up: its body is built by the press that opens it (t-15682).
  *
- * A batch of rows — a page opening on a long conversation — builds whole only
- * its last `CHAT_SHELF.warm`, which cover the view at the foot and its reach;
- * the rest are born the way a shelved row stands, so the page never builds
- * 400 bodies to give 380 of them up a frame later (the memory that build
- * took is what the renderer keeps).
+ * A batch of rows builds whole only its last `CHAT_SHELF.warm`, which cover
+ * the view at the foot and its reach; the rest are born the way a shelved row
+ * stands, so a page never builds 400 bodies to give 380 up a frame later.
  *
- * What never gives up its body: a row still out (it changes), a row whose
- * door the person opened, a row holding the person's selection, a row holding
- * the keyboard's focus (the control the person stands on is not taken from
- * under them by a wheel), and a row the Focus view folded away (it stands at
- * no height, and will be judged when it stands again). One watcher per list
- * (`root: list`), so it goes with the list; a list that is not laid out (a
- * page behind another tab) answers nothing, and its rows are asked again when
+ * What never gives up its body: a row still out (it changes), one whose door
+ * the person opened, one holding the selection or the keyboard's focus, and
+ * one the Focus view folded away (it stands at no height, and is judged when
+ * it stands again). One watcher per list (`root: list`) goes with the list; a
+ * list that is not laid out answers nothing, and its rows are asked again when
  * it is. */
 const CHAT_SHELF = Object.freeze({ screens: 2, warm: 30, frameMs: 8, gapMs: 100 });
 
