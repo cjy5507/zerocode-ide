@@ -4405,7 +4405,8 @@ fn a_walk_verb_types_through_run_goal_only_with_a_key_a_person_set() {
             Some(vec![
                 "find".to_string(),
                 "browser-9".to_string(),
-                "Results".to_string()
+                "Results".to_string(),
+                zerocode_core::agent_browser::FIND_COUNT_FLAG.to_string(),
             ]),
             "the condition is read before the first look: {sent:?}"
         );

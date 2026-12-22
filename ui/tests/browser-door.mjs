@@ -405,6 +405,32 @@ await test("a_look_numbers_the_controls_that_declare_no_kind_once_each_in_the_pa
   } finally { await look.close(); }
 });
 
+/* A walk asks after every press whether its words are on the page. It asks for
+ * what a person reads, and it leaves the page as it was: a page that keeps its
+ * own text nodes (React, Vue) writes into them later, and the next look
+ * numbers the screen where the walk stands. */
+await test("a count reads the words the page shows and touches nothing", async () => {
+  const shown = await browser.newPage({ viewport: { width: 900, height: 600 } });
+  try {
+    await shown.setContent(`<p>A <a href="#x">hash map</a> stores
+      keys&nbsp;and values.</p><p style="display:none">Shipping details</p>
+      <p>Ready one</p><div style="height:2000px"></div><p id="live">READY two</p>`);
+    const before = await shown.evaluate(() => {
+      window.kept = document.getElementById("live").firstChild;
+      return document.documentElement.outerHTML;
+    });
+    const counts = [];
+    for (const words of ["a hash map stores keys and values", "Shipping details", "Ready", "Ready", " ", "nowhere"]) {
+      counts.push((await evalJson(shown, twin.countScript(words))).value);
+    }
+    assert(JSON.stringify(counts) === JSON.stringify([1, 0, 2, 2, 0, 0].map((count) => ({ count, index: 0 }))), "the words counted", counts);
+    const after = await shown.evaluate(() => ({ html: document.documentElement.outerHTML, y: scrollY }));
+    assert(after.html === before && after.y === 0, "the count changed or moved the page", after);
+    const written = await shown.evaluate(() => { window.kept.nodeValue = "Finished"; return document.getElementById("live").innerText; });
+    assert(written === "Finished", "the page lost the text it keeps", written);
+  } finally { await shown.close(); }
+});
+
 await test("one_snapshot_contains_controls_values_and_context_from_one_epoch", async () => {
   const look = await browser.newPage({ viewport: { width: 900, height: 700 } });
   try {

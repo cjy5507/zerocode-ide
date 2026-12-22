@@ -36,8 +36,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use zerocode_core::agent_browser::{
-    BROWSER_SETTLE_KEY, BROWSER_SETTLE_LATER_FLAG, TYPE_VALUE_FLAG, WORKSPACE_LOOK_UNANSWERED,
-    settle_said_ready, settle_unheard,
+    BROWSER_SETTLE_KEY, BROWSER_SETTLE_LATER_FLAG, FIND_COUNT_FLAG, TYPE_VALUE_FLAG,
+    WORKSPACE_LOOK_UNANSWERED, settle_said_ready, settle_unheard,
 };
 use zerocode_core::computer_recipe::{RecipeTool, recipe_line_holds_ms};
 use zerocode_core::computer_use::{
@@ -434,7 +434,12 @@ impl Aim {
                 argv.extend(["--text".into(), until.into()]);
                 argv
             }
-            Self::Pane { label } => vec!["find".to_string(), label.clone(), until.to_string()],
+            Self::Pane { label } => vec![
+                "find".to_string(),
+                label.clone(),
+                until.to_string(),
+                FIND_COUNT_FLAG.to_string(),
+            ],
             Self::App { name } => vec![
                 "wait-for".to_string(),
                 "--app".to_string(),

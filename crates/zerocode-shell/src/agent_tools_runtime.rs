@@ -11381,6 +11381,10 @@ async fn dispatch_browser_command(
             cmd::browser::automate_find(app, &state, &argv[1], &argv[2], true, false).await,
             dispatched,
         ),
+        ("find", 4) if argv[3] == zerocode_core::agent_browser::FIND_COUNT_FLAG => found_answer(
+            cmd::browser::automate_count(app, &state, &argv[1], &argv[2]).await,
+            dispatched,
+        ),
         ("goto", 3) => {
             let url = match browsable(&argv[2]) {
                 Ok(parsed) => parsed,

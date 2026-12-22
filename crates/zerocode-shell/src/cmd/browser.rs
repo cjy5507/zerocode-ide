@@ -3352,6 +3352,38 @@ pub(crate) fn find_tally(answer: &serde_json::Value) -> Option<serde_json::Value
     Some(serde_json::json!({ "count": count, "index": index }))
 }
 
+/// `find --count`: how often the words stand in what the page shows — the
+/// text `read` answers, so a phrase a link or a line of the source splits is
+/// one phrase, and words the page folds away are not there. It only reads: a
+/// walk asks between its presses, where a highlight would replace the text
+/// nodes a page writes into later, and a scroll would move the screen the
+/// next look numbers.
+const BROWSER_COUNT_BODY: &str = r#"
+const fold = (words) => String(words || "").replace(/\s+/g, " ").toLowerCase();
+const asked = fold(request.text).trim();
+const shown = fold((document.body || document.documentElement).innerText);
+return zcEncode({ ok: true, value: { count: asked ? shown.split(asked).length - 1 : 0, index: 0 } });
+"#;
+
+pub(crate) async fn automate_count(
+    app: &AppHandle,
+    state: &AppState,
+    label: &str,
+    text: &str,
+) -> Result<Option<serde_json::Value>, BrowserRefusal> {
+    send_after_checks(
+        Ok(()),
+        || browser_pane_of(app, state, label),
+        |(), pane| async move {
+            let request = serde_json::json!({ "text": text });
+            let script = automation_script(&request, BROWSER_COUNT_BODY);
+            let reply = page_json(&pane, script, BROWSER_CALLBACK_DEADLINE).await?;
+            Ok::<_, String>(find_tally(&page_value(reply)?))
+        },
+    )
+    .await
+}
+
 #[tauri::command(async)]
 pub(crate) fn browser_find_clear(
     app: AppHandle,

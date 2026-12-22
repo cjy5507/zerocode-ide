@@ -828,6 +828,7 @@ fn an_executors_refusal_before_its_first_send_keeps_control_and_one_after_it_doe
         (BROWSER, "async fn automate_scroll("),
         (BROWSER, "async fn automate_eval("),
         (BROWSER, "async fn automate_find("),
+        (BROWSER, "async fn automate_count("),
         (BROWSER, "async fn press_mark("),
         (form, "async fn automate_fill("),
     ] {

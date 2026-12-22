@@ -211,6 +211,8 @@ return zcEncode({ ok: true, value: {
 } });
 `);
 };
+/* `find --count` (`automate_count`): how often the page shows the words. */
+export const countScript = (text) => doorScript({ text }, need("BROWSER_COUNT_BODY", rustText(DOOR, "BROWSER_COUNT_BODY")));
 /* `wait`: one look at whether the first match a person could see is there
  * (`automate_wait` repeats it on its own clock). */
 export const waitScript = (selector) => doorScript({ selector }, `

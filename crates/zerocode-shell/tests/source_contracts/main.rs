@@ -10776,6 +10776,7 @@ mod tests {
             "automate_network(app, &state",
             "automate_scroll(app, &state",
             "automate_find(app, &state",
+            "automate_count(app, &state",
             "automate_diagnose(app, &state",
             "automate_fields(app, &state",
             "automate_fill(app, &state",
@@ -11193,6 +11194,7 @@ mod tests {
             "automate_network",
             "automate_scroll",
             "automate_find",
+            "automate_count",
             "automate_diagnose",
         ] {
             let execution = block_after(browser, &format!("async fn {executor}("));

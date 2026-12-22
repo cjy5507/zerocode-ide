@@ -609,7 +609,10 @@ fn a_pane_walk_takes_the_browser_door_and_keeps_the_address_it_was_handed() {
     assert_eq!(road.tool(0), RecipeTool::Browser);
     assert_eq!(road.argv(0), ["marks", "browser-5", "--json"]);
     assert_eq!(road.argv(1), ["click", "browser-5", "--mark", "3"]);
-    assert_eq!(road.argv(2), ["find", "browser-5", "보관함"]);
+    assert_eq!(
+        road.argv(2),
+        ["find", "browser-5", "보관함", FIND_COUNT_FLAG]
+    );
 }
 
 #[test]
@@ -2877,7 +2880,7 @@ fn a_page_press_that_settles_later_hands_back_the_page_it_left_and_its_next_look
                 BROWSER_SETTLE_LATER_FLAG
             ]),
             words(&["marks", "browser-9", "--json"]),
-            words(&["find", "browser-9", "Step 4 of 4"]),
+            words(&["find", "browser-9", "Step 4 of 4", FIND_COUNT_FLAG]),
         ],
         "the settled page's look is the next step's: no third read of it"
     );
@@ -3010,7 +3013,7 @@ fn a_page_press_that_left_its_legend_settled_before_it_answered_and_holds_nothin
                 "1",
                 BROWSER_SETTLE_LATER_FLAG
             ]),
-            words(&["find", "browser-9", "Step 4 of 4"]),
+            words(&["find", "browser-9", "Step 4 of 4", FIND_COUNT_FLAG]),
             words(&[
                 "click",
                 "browser-9",

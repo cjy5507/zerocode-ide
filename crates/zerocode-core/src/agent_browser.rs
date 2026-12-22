@@ -391,7 +391,8 @@ pub const BROWSER_VERBS: [BrowserVerb; 22] = [
     changes_page(verb("close", 1, 1, BROWSER_DOOR_BUDGET_MS)),
     changes_page(verb("viewport", 2, 2, BROWSER_CALLBACK_DEADLINE_MS)),
     act_verb("scroll", 2, 2, BROWSER_CALLBACK_DEADLINE_MS),
-    changes_page(check_verb("find", 2, 2, BROWSER_CALLBACK_DEADLINE_MS)),
+    // `find <label> <text> [--count]`.
+    changes_page(check_verb("find", 2, 3, BROWSER_CALLBACK_DEADLINE_MS)),
     verb("diagnose", 1, 2, BROWSER_CALLBACK_DEADLINE_MS),
     // `marks <label> [--ax] [--json]` numbers the controls a person could hit
     // or reads the native Chromium Accessibility Tree (`--ax`); the picture
@@ -1323,6 +1324,10 @@ pub fn page_press(chord: &KeyChord, platform: Platform) -> Option<PagePress> {
     })
 }
 
+/// The flag that has `find` count the words the page shows and touch nothing:
+/// no highlight, no scroll. A walk's `--until` is asked with it.
+pub const FIND_COUNT_FLAG: &str = "--count";
+
 /// The flag that asks for a page whole.
 pub const READ_FULL_FLAG: &str = "--full";
 
@@ -2236,7 +2241,8 @@ pub fn usage() -> String {
         "                                             판 크기: mobile-s|mobile-m|mobile-l|tablet|laptop|laptop-l|desktop 또는 WxH",
         "  zerocode-browser scroll <label> <css|top|bottom|page-up|page-down|dx,dy>",
         "                                             스크롤 뒤 좌표",
-        "  zerocode-browser find <label> <text>  페이지에서 찾기 — {count,index}",
+        "  zerocode-browser find <label> <text> [--count]",
+        "                                             페이지에서 찾아 칠하고 그 자리로 스크롤 — {count,index} (--count: 화면에 보이는 글에서 세기만 — 칠하지도 스크롤하지도 않고, 링크나 줄바꿈으로 나뉜 문장도 셈)",
         "  zerocode-browser diagnose <label> [--json]",
         "                                             왜 안 되는지 한 문단: 죽음 → 문서 4xx/5xx → 이름 게이팅 → 로그인 벽 → API 실패 → 스크립트 오류 → 이상 없음",
         "",
@@ -3132,6 +3138,7 @@ printf 'ok\n200'
             &["read", "b", "main"],
             &["read", "b", READ_FULL_FLAG],
             &["find", "b", "RCPT-"],
+            &["find", "b", "RCPT-", FIND_COUNT_FLAG],
             &["wait", "b", "#done"],
             &["wait", "b", "#done", "500"],
             &["type", "b", "#amount", "10"],
