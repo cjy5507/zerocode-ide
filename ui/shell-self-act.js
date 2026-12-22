@@ -53,9 +53,10 @@ const SELF_ACT_TERMINAL = ".terminal";
 const SELF_ACT_PERSON_ONLY = "[data-person-only]";
 const SELF_ACT_SETTING = ".settings-pane";
 /* A control whose words are the person's own data — a saved address on a
- * browser pane's fill strip (t-79331) — is named by its aria-label alone, the
- * plain name the window wrote for it; the words it shows the person stay on
- * the page. */
+ * browser pane's fill strip (t-79331), the address a login is saved under — is
+ * named by the plain name the window wrote for it: its aria-label, or the
+ * mark's own words where a screen reader should keep what the page shows. The
+ * words it shows the person stay on the page. */
 const SELF_ACT_PRIVATE_WORDS = "[data-private-words]";
 
 const selfActLooks = new Map();
@@ -114,7 +115,8 @@ function selfActName(node) {
   const said = (text) => (text ?? "").replace(/\s+/g, " ").trim().slice(0, 120);
   const aria = said(node.getAttribute("aria-label"));
   if (aria) return aria;
-  if (node.closest(SELF_ACT_PRIVATE_WORDS)) return "";
+  const kept = node.closest(SELF_ACT_PRIVATE_WORDS);
+  if (kept) return said(kept.dataset.privateWords);
   const by = node.getAttribute("aria-labelledby");
   if (by) {
     const text = said(by.split(/\s+/).map((id) => document.getElementById(id)?.textContent ?? "").join(" "));

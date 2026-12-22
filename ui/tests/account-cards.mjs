@@ -278,6 +278,24 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
     JSON.stringify(own),
   );
 
+  // ---- an agent's look at the card hears no address -------------------------
+  // The rows are the one place a whole address stands, for the person who keeps the logins. An agent that looks at
+  // this window still tells the rows apart, by the short name the bar and the notices use.
+  const heard = await onEach(async (one) => {
+    const { login, open, list } = window.__CARD__;
+    window[one.held] = { accounts: [login("one"), login("two")], active: "one", system_label: "own@example.test · Acme", system_kind: "oauth", can_add: true };
+    await open();
+    const { lookId, controls } = selfActLook();
+    const names = (which) => controls.filter(({ id }) => selfActNode(lookId, id).matches(which)).map(({ name }) => name);
+    return { shown: list(one).textContent.includes("one@example.test"), every: names(`#${one.card}-list *`), rows: names(`#${one.card}-list .account-pick`) };
+  });
+  ok(
+    "a look at the card names every login and button on it and carries no address, though the rows show them to the person",
+    every(heard, ({ shown, every: names, rows }) => shown && rows.length === 3 && new Set(rows).size === 3 &&
+      names.length > rows.length && names.every((name) => name && !name.includes("@"))),
+    JSON.stringify(heard),
+  );
+
   // ---- a press is seen where it was pressed ---------------------------------
   // The switch behind a pick can take seconds. The pressed row says it is on its way; the mark moves only when the
   // backend has really moved, and a second press in the meantime is not a second switch.

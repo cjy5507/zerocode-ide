@@ -5957,6 +5957,9 @@ function accountRow(provider, one) {
   const gauge = deskElement("span", "agent-row-cmd account-gauge");
   gauge.dataset.account = one.id;
   pick.setAttribute("aria-pressed", String(one.chosen));
+  // The address is for the person who keeps these logins: an agent's look at
+  // this window hears the short name the bar and the notices use.
+  pick.dataset.privateWords = accountBadge(provider, one.id);
   writeClass(pick, "is-active", one.chosen);
   top.append(deskElement("span", "agent-row-name", one.name));
   if (one.twin) top.append(deskElement("span", "account-duplicate", t("settings.accounts.sameLogin", "같은 로그인")));
