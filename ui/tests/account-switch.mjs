@@ -931,7 +931,7 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
     window.__ANSWER__.apply_codex_account_switch = (args, options) => {
       const hand = options?.headers?.["zerocode-hand"] ?? null;
       window.__CODEX_HAND_LOG__.push(["apply_codex_account_switch", args?.token, hand]);
-      if (hand !== "person") throw new Error("person-only: apply_codex_account_switch");
+      if (hand !== "person" && hand !== "program") throw new Error("person-only: apply_codex_account_switch");
       window.__CODEX_SWITCH_APPLIES__ = [...(window.__CODEX_SWITCH_APPLIES__ ?? []), args];
       if (window.__CODEX_PLAN_AFTER_REFUSAL__) {
         window.__CODEX_SWITCH_PLAN__ = window.__CODEX_PLAN_AFTER_REFUSAL__;
@@ -1114,22 +1114,29 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
   }));
   await chooseCodexMode("End", "auto");
   const codexAuto = await page.evaluate(async ({ plan }) => {
+    const held = window.__CODEX_ACCOUNTS__;
     window.__CODEX_SWITCH_PLAN__ = plan;
     await refreshAccounts(accountProvider("codex"));
-    return {
-      noteShown: !document.getElementById("codex-switch-note").hidden,
-      applies: (window.__CODEX_SWITCH_APPLIES__ ?? []).length,
-      hand: window.__CODEX_HAND_LOG__.at(-1)?.[2],
+    const noteShown = !document.getElementById("codex-switch-note").hidden;
+    await new Promise((done) => setTimeout(done, 80));
+    const seen = {
+      noteShown,
+      chose: window.__CODEX_HAND_LOG__.filter(([cmd, mode]) => cmd === "set_codex_autoswitch_mode" && mode === "auto").at(-1)?.[2],
+      applied: window.__CODEX_HAND_LOG__.filter(([cmd]) => cmd === "apply_codex_account_switch").map(([, token, hand]) => `${token} ${hand}`),
       value: document.getElementById("codex-autoswitch").value,
     };
+    // The scenes below start from the first login again.
+    window.__CODEX_ACCOUNTS__ = held;
+    window.__CODEX_SWITCH_APPLIES__ = [];
+    return seen;
   }, { plan: codexPlan("auto", codexSwitchDecision, "tok-codex-auto-1") });
   ok(
-    "mode select commits via set_codex_autoswitch_mode, and off/auto modes show no ask proposal and apply nothing from UI",
+    "mode select commits via set_codex_autoswitch_mode; off and auto show no ask proposal, and auto is carried out by the beat's own hand, once",
     codexOff.handLog[0]?.[0] === "set_codex_autoswitch_mode" &&
       codexOff.handLog[0]?.[1] === "off" &&
-      codexOff.handLog[0]?.[2] === "person" && codexAuto.hand === "person" &&
-      !codexOff.noteShown && codexOff.value === "off" &&
-      !codexAuto.noteShown && codexAuto.applies === 0 && codexAuto.value === "auto",
+      codexOff.handLog[0]?.[2] === "person" && codexAuto.chose === "person" &&
+      !codexOff.noteShown && codexOff.value === "off" && !codexOff.handLog.some(([cmd]) => cmd === "apply_codex_account_switch") &&
+      !codexAuto.noteShown && codexAuto.applied.join() === "tok-codex-auto-1 program" && codexAuto.value === "auto",
     JSON.stringify({ codexOff, codexAuto }),
   );
 

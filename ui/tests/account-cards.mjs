@@ -578,6 +578,88 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
     JSON.stringify(proposals),
   );
 
+  // ---- 「자동」 is the beat's to carry out -----------------------------------
+  // Nobody presses anything: the beat carries the plan out with the program's hand, once for as long as the plan
+  // stands, and one that went away and is needed again is a new one. A switch the backend made between two beats is
+  // told by the same receipt, once; a login that moved with no switch of the policy's behind it only moves the card.
+  const beats = await onEach(async (one) => {
+    const { login, open, rows, settled } = window.__CARD__;
+    const near = { kind: "switch", from: "one", to: "two", reason: { near_limit: { window: "session", used_percent: 93 } } };
+    const rest = { kind: "stay", why: "cooldown" };
+    const plan = (token, active, decision, switchedAt) => ({
+      mode: "auto", active, decision, next: null, token, last_switch_ms: switchedAt, cooldown_until_ms: null,
+      picked_at_ms: null, now_ms: Date.now(),
+      fitness: [{ id: "one", room_percent: 7, unfit: null }, { id: "two", room_percent: 90, unfit: null }],
+    });
+    let standing = plan("quiet", "one", rest, null);
+    window.__ANSWER__[one.usage] = () => ({ accounts: [], plan: standing, sent: 0, fetching: false });
+    const applies = [];
+    window.__IPC_LOG__ = (command, args, options) => {
+      if (command === one.apply) applies.push(`${args.token} ${options?.headers?.["zerocode-hand"]}`);
+    };
+    const receipts = () => [...document.querySelectorAll(".toast[data-switch-receipt] .toast-text")].map((said) => {
+      said.closest(".toast").remove();
+      return said.textContent;
+    });
+    const on = (active) => { window[one.held] = { accounts: [login("one"), login("two")], active, can_add: true }; };
+    const beat = async (next = standing) => {
+      standing = next;
+      applies.length = 0;
+      await refreshProviderUsage(usageProvider(one.id), false);
+      await settled();
+      return { applies: [...applies], receipts: receipts(), chosen: rows(one).findIndex((row) => row.chosen) };
+    };
+    const mode = document.getElementById(`${one.strip}-autoswitch`);
+    const choose = async (value) => {
+      mode.value = value;
+      mode.dispatchEvent(new Event("change", { bubbles: true }));
+      await settled();
+    };
+    on("one");
+    await open();
+    await choose("auto");
+    receipts();
+    const said = {};
+    window.__ANSWER__[one.apply] = () => {
+      on("two");
+      standing = plan("rested", "two", rest, 1000);
+      return null;
+    };
+    said.carried = await beat(plan("go", "one", near, null));
+    said.stood = await beat();
+    on("one");
+    said.back = await beat(plan("calm", "one", rest, 1000));
+    said.again = await beat(plan("go", "one", near, 1000));
+    window.__ANSWER__[one.apply] = () => { throw new Error("the login would not start"); };
+    on("one");
+    said.refused = await beat(plan("go", "one", near, 1000));
+    said.sameRefused = await beat();
+    on("two");
+    said.byBackend = await beat(plan("ledger", "two", rest, 2000));
+    said.toldOnce = await beat();
+    on("one");
+    said.byBot = await beat(plan("bot", "one", rest, 2000));
+    await choose("ask");
+    delete window.__IPC_LOG__;
+    for (const command of [one.usage, one.apply]) delete window.__ANSWER__[command];
+    return said;
+  });
+  ok(
+    "in 「자동」 the beat carries a plan out by itself on every card, with the program's hand: once while the plan stands, though it was refused, and again when it went away and came back — and nobody's press is claimed",
+    every(beats, (said) => ["carried", "again", "refused"].every((at) => same(said[at].applies, ["go program"])) &&
+      ["stood", "back", "sameRefused", "byBackend", "toldOnce", "byBot"].every((at) => said[at].applies.length === 0) &&
+      said.carried.chosen === 2 && said.again.chosen === 2 && said.refused.chosen === 1),
+    JSON.stringify(beats),
+  );
+  ok(
+    "a switch nobody pressed for is told by one receipt that names the new login, whether the window's beat or the backend made it, and a login a bot moved only moves the card",
+    every(beats, (said) => ["carried", "again", "byBackend"].every((at) => said[at].receipts.length === 1 &&
+        said[at].receipts[0].includes("two") && same(said[at].receipts, beats.claude.carried.receipts)) &&
+      ["stood", "back", "refused", "sameRefused", "toldOnce", "byBot"].every((at) => said[at].receipts.length === 0) &&
+      said.byBackend.chosen === 2 && said.byBot.chosen === 1),
+    JSON.stringify(beats),
+  );
+
   // ---- a yes and the mode are the person's alone ----------------------------
   // The notice stands outside the settings pane, where nothing but its own mark keeps an agent's press off it.
   const hands = {};

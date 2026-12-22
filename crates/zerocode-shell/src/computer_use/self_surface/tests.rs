@@ -616,7 +616,8 @@ fn the_program_road_runs_only_what_no_hand_starts() {
             [
                 "update_download",
                 "update_install",
-                "claude_autoswitch_apply"
+                "claude_autoswitch_apply",
+                "apply_codex_account_switch",
             ]
             .contains(command),
             "{command} for the program road"

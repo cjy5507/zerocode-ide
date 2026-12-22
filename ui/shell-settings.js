@@ -5546,9 +5546,9 @@ function accountState() {
     usage: {},
     usageAsk: { handle: null, outAt: null },
     applying: false,
-    // The token the window last applied: the same plan on the next beat is not
-    // applied again from here — the backend re-plans and would refuse it too,
-    // but a second call for one decision is a second call.
+    // The plan the beat carried out, by its token, for as long as that plan
+    // stands: the backend would refuse it a second time too, but a second call
+    // for one decision is a second call.
     applied: null,
     // The proposal the strip's buttons answer, and the one the person closed,
     // each by its token; and the notice raised for one, with its token.
@@ -5582,9 +5582,6 @@ const ACCOUNT_PROVIDERS = [
     usage: (force) => invoke("claude_account_usage", { force }),
     setMode: (mode, hand) => commitSetting("claude_autoswitch_mode", "set_claude_autoswitch_mode", { mode }, { hand }),
     apply: (token, hand) => invoke("claude_autoswitch_apply", { token }, { hand }),
-    // An `auto` plan is this window's to carry out. Codex's backend switches as
-    // it reads (`codex_usage`).
-    appliesAuto: true,
     // Where a login belongs, as its row says it, and the one word of that its
     // short name wears.
     seat: claudeOrganizationLabel,
@@ -6485,6 +6482,7 @@ async function refreshAccountUsage(provider, force = false) {
   const { state } = provider;
   const report = await newestAnswer(state, "usage", () => provider.usage(force));
   if (report === undefined) return;
+  const stood = state.usage.plan;
   // A reading that failed leaves the figures and takes the plan back: nobody
   // can say it still stands.
   state.usage = report ?? { ...state.usage, plan: null };
@@ -6504,10 +6502,17 @@ async function refreshAccountUsage(provider, force = false) {
   } else {
     state.usageAsk.outAt = null;
   }
-  // The backend moves the chosen login by itself too — its own `auto`, a bot —
-  // and the plan is where this window first hears of it.
-  if (plan && state.report.accounts && !planIsOfChosen(provider, plan)) void readAccounts(provider);
-  if (provider.appliesAuto && state.mode === "auto" && plan?.mode === "auto" && accountSwitchActs(plan)) {
+  if (!plan) return;
+  // The backend moves the chosen login by itself too, on the ledger's own beat
+  // or for a bot, and the plan is where this window first hears of it. Where the
+  // switch's clock moved with it, the switch was the policy's and is told like
+  // one carried out from here.
+  if (!state.applying && !planIsOfChosen(provider, plan)) {
+    if (state.report.accounts) void readAccounts(provider);
+    if (stood && plan.last_switch_ms !== stood.last_switch_ms) saySwitch(provider, { to: plan.active });
+  }
+  if (plan.token !== state.applied) state.applied = null;
+  if (state.mode === "auto" && plan.mode === "auto" && accountSwitchActs(plan)) {
     void applyAccountSwitch(provider, plan.token, "program");
   }
 }
@@ -6538,8 +6543,10 @@ async function applyAccountSwitch(provider, token, hand = handNow()) {
     showError(error);
     refused = true;
   }
-  state.applying = false;
+  // Until the list names the new login too, a reading that lands is not news of
+  // somebody else's switch.
   await readAccounts(provider);
+  state.applying = false;
   if (refused) {
     // A person is standing before the proposal that was refused, so the one that
     // stands now is read at once; the beat asks again on its own time.

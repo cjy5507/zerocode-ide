@@ -393,13 +393,14 @@ pub(crate) const HAND_HEADER: &str = "zerocode-hand";
 pub(crate) const PERSON_HAND: &str = "person";
 
 /// The person-only commands a road no hand starts still runs: the update
-/// clock's quiet download and its staging, and the usage beat's account switch,
-/// which the plan refuses in every mode but the person's 자동. A `program` call
-/// of any other person-only command is refused.
+/// clock's quiet download and its staging, and the usage beat's account
+/// switches, which the plan refuses in every mode but the person's 자동. A
+/// `program` call of any other person-only command is refused.
 const PROGRAM_COMMANDS: &[&str] = &[
     "update_download",
     "update_install",
     "claude_autoswitch_apply",
+    "apply_codex_account_switch",
 ];
 
 /// The refusal the window's invoke handler answers a command with, given the
