@@ -8826,6 +8826,15 @@ async function checkBots210Fixes(page, baseUrl) {
       expect(readings === "41.2s · gpt-6.2-sol", `only its time and model are set as readings, the counts are words: ${JSON.stringify(readings)}`);
       const bare = await row(4).locator(".bots-msg-meta").evaluate((meta) => [meta.querySelector(".bots-msg-metrics").textContent, meta.querySelectorAll("details").length]);
       expect(bare[0] === "1.5s · gpt-6.2-sol" && bare[1] === 0, `a reply that only answered says nothing more: ${JSON.stringify(bare)}`);
+      const was = page.viewportSize();
+      const sizes = [was, { width: 800, height: 640 }, { width: 320, height: 640 }];
+      for (const size of sizes) {
+        await page.setViewportSize(size);
+        await frames();
+        const under = await told.evaluate((node) => Math.max(...[...node.parentElement.children].map((one) => one.getBoundingClientRect().top)) - node.getBoundingClientRect().bottom);
+        expect(under < 0, `its unseen buttons take no empty row under it in a ${size.width}px window: ${under}`);
+      }
+      await page.setViewportSize(was);
       const cut = row(6).locator("details");
       expect((await cut.locator("summary").innerText()) === "명령 2개 실행" && !(await cut.innerText()).includes("just upload"),
         `a turn with no answer says what it had done: ${JSON.stringify(await cut.innerText())}`);
@@ -8844,8 +8853,7 @@ async function checkBots210Fixes(page, baseUrl) {
       await row(2).evaluate((node) => node.scrollIntoView({ block: "start" }));
       await frames();
       await shoot("bots-did-opened");
-      const was = page.viewportSize();
-      for (const size of [was, { width: 320, height: 640 }]) {
+      for (const size of sizes) {
         await page.setViewportSize(size);
         await frames();
         const laid = await told.evaluate((node) => {

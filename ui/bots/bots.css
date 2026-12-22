@@ -3469,6 +3469,21 @@ h3.bots-md-h {
   font: var(--type-label-12);
 }
 
+/* The buttons after a record are unseen until the row is pointed at: a long
+ * one wraps beside them, and leaves them no empty row of their own. */
+.bots-msg-meta:has(> details) {
+  flex-wrap: nowrap;
+  align-items: flex-start;
+}
+
+.bots-msg-meta > details {
+  min-width: 0;
+}
+
+.bots-msg-meta > details ~ * {
+  flex: none;
+}
+
 /* On a wide transcript the name, time and actions can share a row. Keep the
  * narrow layout in reading order, with diagnostics after the reply. */
 @container (width > 40rem) {
