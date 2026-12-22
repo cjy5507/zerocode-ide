@@ -7287,14 +7287,12 @@ el("codex-account-add").addEventListener("click", async () => {
 });
 
 el("codex-autoswitch").addEventListener("change", async (event) => {
-  const hand = handNow();
-  const resolvedHand = hand === "none" && event.isTrusted ? "person" : hand;
   codexAutoSwitchMode = event.target.value;
   dismissedCodexSwitchToken = null;
   paintCodexSwitchNote();
   const snapshot = await commitSetting("codex_autoswitch_mode", "set_codex_autoswitch_mode", {
     mode: codexAutoSwitchMode,
-  }, { hand: resolvedHand });
+  }, { hand: handNow() });
   if (snapshot && !settingsView.hidden && settingsPane === "provider-accounts") {
     void refreshCodexSwitchPlan();
   }

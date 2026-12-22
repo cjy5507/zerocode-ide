@@ -1410,5 +1410,31 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
     JSON.stringify(narrow),
   );
 
+  // ---- 7. Antigravity's automatic switch is the person's to choose ------
+  // Its command is person-only like Codex's: a choice that names no hand is
+  // refused, and the drop-down falls back to what was saved.
+  await page.evaluate(() => {
+    window.__ANTIGRAVITY_HANDS__ = [];
+    window.__ANSWER__.set_antigravity_autoswitch_mode = (args, options) => {
+      const hand = options?.headers?.["zerocode-hand"] ?? null;
+      window.__ANTIGRAVITY_HANDS__.push([args.mode, hand]);
+      if (hand !== "person") throw new Error("person-only: set_antigravity_autoswitch_mode");
+      return { revision: 1, antigravity_autoswitch_mode: args.mode };
+    };
+    const select = document.getElementById("antigravity-autoswitch");
+    select.size = select.options.length;
+  });
+  await page.press("#antigravity-autoswitch", "End");
+  await page.waitForFunction(() => window.__ANTIGRAVITY_HANDS__.length > 0 && settingsMutationsInFlight === 0);
+  const antigravityMode = await page.evaluate(() => ({
+    hands: window.__ANTIGRAVITY_HANDS__,
+    kept: document.getElementById("antigravity-autoswitch").value,
+  }));
+  ok(
+    "the automatic switch the person chose for Antigravity says the person's hand and is kept",
+    JSON.stringify(antigravityMode) === JSON.stringify({ hands: [["auto", "person"]], kept: "auto" }),
+    JSON.stringify(antigravityMode),
+  );
+
   await page.close();
 }

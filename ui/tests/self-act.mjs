@@ -335,7 +335,7 @@ export async function testSelfAct(browser, origin, ok) {
             : true;
       };
       for (const command of ["computer_take_control", "computer_give_back", "answer_ask", "answer_approval",
-        "jira_connect", "update_check", "update_download", "board_columns_probe"]) {
+        "jira_connect", "linear_connect", "update_check", "update_download", "board_columns_probe"]) {
         window.__ANSWER__[command] = said(command);
       }
       let release;
@@ -345,6 +345,7 @@ export async function testSelfAct(browser, origin, ok) {
       fixture.insertAdjacentHTML("beforeend", `
         <button id="hand-agent" type="button">Hand agent</button>
         <input id="hand-check" type="checkbox" aria-label="Hand check">
+        <select id="hand-select" size="3" aria-label="Hand select"><option>a</option><option>b</option><option>c</option></select>
         <button id="hand-person" type="button">Hand person</button>`);
       // A road that awaits carries the hand it started with (t-75209).
       document.getElementById("hand-agent").addEventListener("click", async () => {
@@ -356,17 +357,18 @@ export async function testSelfAct(browser, origin, ok) {
         void invoke("computer_give_back", undefined, { hand: flowHand(started) });
       });
       document.getElementById("hand-check").addEventListener("change", () => void invoke("jira_connect"));
+      document.getElementById("hand-select").addEventListener("change", () => void invoke("linear_connect"));
       document.getElementById("hand-person").addEventListener("click", () => void invoke("answer_approval"));
     });
     const agent = await page.evaluate(async () => {
       const T = window.__SELF_T__;
-      const press = async (name) => {
+      const press = async (name, how = { act: "click" }) => {
         const look = await T.ask({ kind: "look" });
         const control = T.named(look, name);
         const facts = await T.ask({ kind: "facts", lookId: look.ok.lookId, id: control.id });
-        return (await T.ask({ kind: "do", lookId: look.ok.lookId, id: control.id, act: "click", facts: facts.ok.facts }))?.ok?.done ?? null;
+        return (await T.ask({ kind: "do", lookId: look.ok.lookId, id: control.id, ...how, facts: facts.ok.facts }))?.ok?.done ?? null;
       };
-      const pressed = [await press("Hand agent"), await press("Hand check")];
+      const pressed = [await press("Hand agent"), await press("Hand check"), await press("Hand select", { act: "setValue", value: "b" })];
       // The press's last step waits on something only the test ends: no clock
       // decides whose hand it was when it ends.
       T.release();
@@ -375,6 +377,10 @@ export async function testSelfAct(browser, origin, ok) {
       return { pressed, hands: T.hands.splice(0) };
     });
     await page.click("#hand-person");
+    // The browser fires a drop-down's change after the key that chose, when
+    // that key's own event is over.
+    await page.press("#hand-select", "End");
+    await page.waitForFunction(() => window.__SELF_T__.hands.some(([command]) => command === "linear_connect"));
     const person = await page.evaluate(async () => {
       const T = window.__SELF_T__;
       await askUpdateCheck(UPDATE_KNOCK.clock);
@@ -386,7 +392,9 @@ export async function testSelfAct(browser, origin, ok) {
     ok("a command after the press's await says agent", hand(agent.hands, "answer_ask").join() === "agent", JSON.stringify(agent.hands));
     ok("a command after a wait nobody timed says agent", hand(agent.hands, "computer_give_back").join() === "agent", JSON.stringify(agent.hands));
     ok("a command a change the press fired makes says agent", hand(agent.hands, "jira_connect").join() === "agent", JSON.stringify(agent.hands));
+    ok("a command a drop-down the agent filled makes says agent", hand(agent.hands, "linear_connect").join() === "agent", JSON.stringify(agent.hands));
     ok("the person's own click right after says person", hand(person, "answer_approval").join() === "person", JSON.stringify(person));
+    ok("a command the person's own choice in a drop-down makes says person", hand(person, "linear_connect").join() === "person", JSON.stringify(person));
     ok("the update clock's quiet download says program", hand(person, "update_download").join() === "program", JSON.stringify(person));
   });
 
