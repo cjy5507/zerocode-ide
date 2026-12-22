@@ -1080,13 +1080,13 @@ mod tests {
     /// nothing. So these tests assert about the skills they planted, whose
     /// vocabulary no real skill shares, and never about how many there are.
     fn project_with_skills(skills: &[(&str, &str)]) -> (std::path::PathBuf, std::path::PathBuf) {
+        // The clock alone names two projects alike: it ticks in microseconds
+        // here, and this module's tests plant theirs side by side.
+        static PLANTED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let unique = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("clock should be after epoch")
             .as_nanos();
-        // The clock alone names two projects alike: it ticks in microseconds
-        // here, and this module's tests plant theirs side by side.
-        static PLANTED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let planted = PLANTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let root = std::env::temp_dir().join(format!(
             "zo-skill-search-{unique}-{}-{planted}",
