@@ -5914,7 +5914,8 @@ pub(super) fn run_goal(
     // Whether the caller's own condition already held before the walk's
     // first look (t-10311): a walk that ends on it shows an effect of its own
     // only when it did not, or when a check between its presses read it
-    // absent. The one read the walk adds, asked only when `--until` was given.
+    // absent. Asked only when `--until` was given: the one read the walk adds,
+    // and at a window the look its first step takes.
     let until_before = errand::World::reached(&mut world);
     world.until_stood(until_before);
     let walked = errand::run_with(
