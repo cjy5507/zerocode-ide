@@ -130,6 +130,12 @@ Pick a connected account or type its name or nickname, then tap **Send**.
 For example, `@Codex` selects your connected OpenAI account. Check the names
 above the draft. A tap on a selected name removes it.
 
+You can also call someone by name, for example “Gemini, what do you think?”
+or “제미니야, 네 생각은 어때?”. The reply comes from the AI you addressed.
+Tap × to keep your wording and use the usual room instead. During a live
+voice conversation, calling someone outside the selected team leaves a draft
+for you to review before sending.
+
 One name asks only that AI. With several names, the first leads the group
 and the others participate. A photo goes to one named account. The next
 untagged message uses the original account and saved team. IDE accounts

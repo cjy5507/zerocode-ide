@@ -4337,6 +4337,65 @@ export async function testPhonePage(browser, ok) {
       } finally { await phone.close(); }
     });
 
+    await scene(ok, "A name alone calls the right phone assistant, including in a Codex-led room", async () => {
+      const endpoint = "/api/assistant";
+      const lead = "direct:openai", guest = "direct:gemini", other = "direct:anthropic";
+      const room = {
+        direct: true, agent: lead, key: "room-key", scope: "same-room", defaultName: "제로", automation: true,
+        providers: [{ id: lead, name: "OpenAI" }, { id: guest, name: "Gemini" }, { id: other, name: "Claude" }],
+        teamProfiles: { names: { [guest]: "미르", [other]: "모아" }, links: [] },
+        mentionAliases: { [lead]: ["Codex", "코덱스"], [guest]: ["제미니"], [other]: ["CC", "클로드"] },
+        teamPreset: { lead, ids: [guest, other], enabled: true, adaptive: true, search: true },
+      };
+      const phone = await appPhone(browser, { bundle, viewport: { width: 390, height: 720 }, locale: "ko-KR", touch: true });
+      const { page, sent, answer } = phone;
+      try {
+        await answer("/api/status", 200, { name: "PC" });
+        await answer("/api/panes", 200, { ...listOf(NOW, false, []), standalone: true, workVersion: 2, assistant: room });
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
+        await answer(endpoint, 200, { ...room, page: { next: 0, events: [], status: "idle", live: "" } });
+        const editor = page.locator(".work-private .work-editor .work-entry");
+        const recipient = page.locator('[data-recipient="direct:gemini"]');
+        const sends = async () => (await sent()).filter(c => c.body?.action === "send").map(c => c.body);
+        for (const phrase of ["제미니", "미르야", "제미니 야, 안녕", "Gemini, how are you?", "미르 너는 어때?",
+          "제미니한테 의견 물어봐", "제미니 불러줘"]) {
+          await editor.fill(phrase);
+          ok(phrase + " selects Gemini without sending", await recipient.isVisible() && !(await sends()).length);
+        }
+        await recipient.click();
+        ok("dismissing an inferred name keeps the original words",
+          await editor.inputValue() === "제미니 불러줘" && !await recipient.count());
+        for (const phrase of ["제미니랑 코덱스를 비교해 줘", "제미니는 어떻게 써?", "제미니 API 설정", "Gemini vs Claude",
+          "제미니, 클로드 비교해봐", "제미니를 불렀어", "메일은 me@example.com", "제미니보다 더 좋은 모델은?"]) {
+          await editor.fill(phrase);
+          ok("topic stays with the room: " + phrase, !await page.locator("[data-recipient]").count());
+        }
+        const words = "제미니야, 오늘 저녁 뭐 먹을까?";
+        await editor.fill(words);
+        await page.locator(".work-private .work-send").tap();
+        const request = (await sends()).at(-1);
+        ok("a direct address bypasses the leader and team plan",
+          request.text === words && request.byName && request.mentions?.join() === guest && !("team" in request));
+        const next = { ...room, key: "next" };
+        await answer(endpoint, 200, next);
+        await answer(endpoint, 200, { ...next, page: { next: 2, status: "idle", live: "", events: [
+          { role: "user", text: words, via: guest, mentions: [guest], byName: true },
+          { role: "assistant", via: guest, text: "저는 따뜻한 국수가 좋아요." },
+        ] } });
+        ok("Gemini answers in its own name with no artificial tag, relay or duplicate",
+          await page.locator(".work-bot-name").last().innerText() === "미르" &&
+          !((await page.locator('.work-private [data-role="user"]').innerText()).includes("@")) &&
+          await page.locator('.work-private [data-role="assistant"]').count() === 1);
+        if (process.env.PHONE_SHOTS) await page.screenshot({ path: join(process.env.PHONE_SHOTS, "called-by-name.png"), animations: "disabled" });
+        await page.clock.runFor(400);
+        await page.locator(".work-live-voice").click();
+        await answer("listen", 200, { text: "미르야 다른 건?" });
+        const voice = (await sends()).at(-1);
+        ok("the final spoken name reaches one selected guest", voice.voiceTurn && voice.mentions?.join() === guest &&
+          !("team" in voice) && !phone.faults.length, JSON.stringify(voice));
+      } finally { await phone.close(); }
+    });
+
     await scene(ok, "Address phone assistants for one message without changing the saved team", async () => {
       const endpoint = "/api/assistant";
       const a = "direct:anthropic", b = "direct:openai", c = "direct:gemini";

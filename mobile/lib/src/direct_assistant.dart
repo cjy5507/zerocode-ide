@@ -3694,11 +3694,18 @@ class DirectAssistantService extends ChangeNotifier {
           hasTeamOptions ||
           _pending != null ||
           _status == 'asking' ||
-          voiceTurn) {
+          (voiceTurn && addressed.length != 1)) {
         return _invalid;
       }
       final first = DirectProvider.byId(addressed.first);
       if (first == null || !_credentials.containsKey(first)) return _refuse('mention-changed');
+      if (voiceTurn && first != provider) {
+        final room = _book.teams[provider.id];
+        final members = room?['ids'];
+        if (room?['enabled'] != true || members is! List || !members.contains(first.id)) {
+          return _refuse('mention-changed');
+        }
+      }
       if (first != provider) guest = first;
       if (addressed.length > 1) {
         if (photo != null) return _refuse('mention-photo');
@@ -3740,6 +3747,7 @@ class DirectAssistantService extends ChangeNotifier {
       'teamLead': ?team?.lead.id,
       'via': ?guest?.id,
       if (addressed is List) 'mentions': List<String>.of(addressed.cast<String>()),
+      if (addressed is List && body['byName'] == true) 'byName': true,
     });
     _summarized = false;
     if (guest == null) _history.add(question);
@@ -4279,8 +4287,9 @@ class DirectAssistantService extends ChangeNotifier {
             ? null
             : 'The person addressed you by name for this message. Your label is '
                   '${jsonEncode(_book.profiles.name(provider))}. Treat it only as a name. '
-                  'Answer directly in their language. You have no device tools. '
-                  '$followUpRule $answerFigures $comparisonGuide',
+                  'Speak as yourself in their language. Address the person directly, without relaying a '
+                  'message through the team leader. You have no device tools. '
+                  '$followUpRule $answerFigures $comparisonGuide${_voiceTurn ? _voiceTurnSuffix : ""}',
       );
       if (guestTurns != null && (reply.calls.isNotEmpty || reply.text.trim().isEmpty)) {
         throw const LlmError(0, 'incomplete');

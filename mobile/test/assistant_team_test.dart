@@ -201,6 +201,34 @@ void main() {
     expect(anthropic.asked, hasLength(2));
   });
 
+  test('Gemini answers its own spoken name directly in a Codex room and never shares the turn with the leader', () async {
+    direct.select(b.id);
+    final message = {
+      'action': 'send', 'text': '제미니야, 너는 어때?', 'voiceTurn': true, 'byName': true, 'mentions': [lead.id],
+    };
+    final before = await direct.apply({'key': direct.key, ...message});
+    expect(before.status, 409, reason: 'hands-free calls outside a chosen room must be reviewed');
+    expect(gemini.asked, isEmpty);
+    final initial = await post(direct, {'action': 'setTeam', 'team': [a.id, lead.id], 'adaptive': true});
+    gemini.replies.add(geminiReply({'text': '제 생각은 이래요.'}));
+    await post(direct, message);
+    final page = await settled(direct);
+    expect(page['status'], 'idle');
+    expect(page['events'].first['byName'], isTrue);
+    expect(page['events'].last['via'], lead.id);
+    expect(page['events'].last['text'], '제 생각은 이래요.');
+    expect(gemini.asked, hasLength(1));
+    expect(jsonEncode(gemini.asked.single.body), contains('제미니야, 너는 어때?'));
+    expect(gemini.asked.single.body['tools'] ?? [], isEmpty);
+    expect(openai.asked, isEmpty);
+    expect(anthropic.asked, isEmpty);
+    expect(direct.describe()['teamPreset'], initial['teamPreset']);
+    await settle();
+    final saved = (await AssistantThreadStore(vault).load()).threads.single;
+    expect(saved.log.first['byName'], isTrue);
+    expect(saved.log.last['via'], lead.id);
+  });
+
   test('two named recipients use the first as lead and no other provider, even with an adaptive preset', () async {
     await post(direct, {
       'action': 'setTeam',

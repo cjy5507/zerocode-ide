@@ -1084,7 +1084,8 @@ self.phoneAssistant = function phoneAssistant(context) {
         editor.setSelectionRange(caret, caret);
       }
       text = editor.value;
-      if (!text.includes("@") && !text.includes("＠")) literalDraft = false;
+      if (!text.trim() || (typeof literalDraft === "string" && !text.startsWith(literalDraft)) ||
+          (literalDraft === true && !/[@＠]/.test(text))) literalDraft = false;
       if (pickedSkill && !text.startsWith(pickedSkill)) pickedSkill = "";
       skillDismissed = false;
       failure = "";
@@ -4987,7 +4988,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       const mine = item.role === "user";
       let message;
       if (mine) {
-        const names = binding.direct && Array.isArray(item.mentions) && !/^[@＠]/.test(item.text)
+        const names = binding.direct && !item.byName && Array.isArray(item.mentions) && !/^[@＠]/.test(item.text)
           ? item.mentions.map(id => "@" + recipientName(id)) : [];
         message = context.userMessage([...names, item.text].join(" "));
       } else {
@@ -5085,11 +5086,35 @@ self.phoneAssistant = function phoneAssistant(context) {
     return resolved.startsWith("tool.") ? t("assistant.thinking") : t("tool.working", { tool: resolved });
   }
 
-  // Resolve typed labels against this phone's live accounts. This is the
-  // composer's only routing input. Never scan history, replies or tool text.
+  // Listen for a direct address, not a provider discussed as a topic. All
+  // labels are data, including user-chosen names with regex punctuation.
+  function nameCall(line, labels) {
+    const opening = /^\s*(?:(?:안녕|헤이|저기|hi|hey|hello)[\s,!，]+)?/iu.exec(line)[0];
+    const words = line.slice(opening.length);
+    if (!words) return null;
+    const lower = words.slice(0, labels[0].name.length).toLowerCase();
+    for (const { name, person } of labels) {
+      if (!lower.startsWith(name)) continue;
+      const rest = words.slice(name.length);
+      const ending = /^\s*(?:아|야|님|씨)(?=$|[\s,.:;!?，：、。！？~])/u.exec(rest)?.[0] || "";
+      const tail = rest.slice(ending.length);
+      if (!ending && !/^(?:\s*$|\s*[,!:?，：、。！？~]|\s*\.(?:\s|$))/u.test(tail)) {
+        const calling = /^\s+(?:안녕|있니|있어|어디야|나와|너(?:는|가|도|의|$|\s)|넌|네가|니가|네 생각|대답해|답해|답변해|직접|can you\b|could you\b|please\b|what do you\b|are you\b)/iu;
+        const summon = /^(?:를|을)?\s*(?:불러|소환해)(?:\s*줘|\s*주세요)?[.!?~\s]*$/u;
+        const ask = /^(?:한테|에게|보고)\s.*(?:물어봐|물어보자|물어봐\s*줘|답해\s*달라고\s*해)[.!?~\s]*$/u;
+        if (!calling.test(tail) && !summon.test(tail) && !ask.test(tail) && !(opening.trim() && /^\s/.test(rest))) continue;
+      }
+      const continuation = tail.replace(/^[\s,.:;!?，：、。！？~]+/u, "").toLowerCase();
+      if (!ending && labels.some(other => other.person !== person && continuation.startsWith(other.name))) continue;
+      return { person, start: opening.length, end: opening.length + name.length + ending.length };
+    }
+    return null;
+  }
+
+  // Only the current draft may select a recipient. Explicit @ tags win.
   function addressDraft(raw) {
     if (!binding?.direct || isPairedIde() || !chosen() || literalDraft ||
-        !/[@＠]/.test(raw) || raw.trimStart().startsWith("/")) return null;
+        !raw.trim() || raw.trimStart().startsWith("/")) return null;
     const people = [chosen(), ...teammates()].filter(p => isDirectId(p.id));
     if (!people.length) return null;
     const labels = people.flatMap(person => {
@@ -5122,7 +5147,11 @@ self.phoneAssistant = function phoneAssistant(context) {
       tags.push({ start, end, person: found.person });
       if (!targets.includes(found.person)) targets.push(found.person);
     }
-    if (!incomplete && !tags.length) return null;
+    if (!incomplete && !tags.length) {
+      const call = nameCall(line, labels);
+      if (!call) return null;
+      return { targets: [call.person], tags: [call], natural: true, words: raw.trim() };
+    }
     const words = withoutTags(raw, tags).trim();
     return { targets, tags, incomplete, words: words || (!photo && targets.length === 1 ? raw.trim() : "") };
   }
@@ -5149,7 +5178,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     }
     const { targets, tags, incomplete } = plan;
     const candidates = incomplete ? incomplete.matches.filter(p => !targets.includes(p)) : [];
-    const sig = JSON.stringify([tags.map(t => [t.start, t.end, t.person.id]),
+    const sig = JSON.stringify([plan.natural, tags.map(t => [t.start, t.end, t.person.id]),
       incomplete?.start, incomplete?.end, targets.map(teamName), candidates.map(p => [p.id, teamName(p)])]);
     if (skillBar.dataset.sig === sig && !skillBar.hidden) return;
     skillBar.dataset.sig = sig;
@@ -5173,6 +5202,11 @@ self.phoneAssistant = function phoneAssistant(context) {
       if (alias(p)) name.append(node("small", "", p.name));
       const chip = button("work-skill-chip work-mention", name, () => {
         if (active) {
+          if (plan.natural) {
+            literalDraft = text.slice(0, tags[0].end);
+            edit(text, text.length);
+            return;
+          }
           const value = withoutTags(text, tags.filter(tag => tag.person === p));
           edit(value, value.length);
         } else {
@@ -5438,7 +5472,16 @@ self.phoneAssistant = function phoneAssistant(context) {
   }
 
   async function post(words, options = {}) {
-    const address = options.voiceTurn === true ? null : addressDraft(words);
+    const address = addressDraft(words);
+    if (options.voiceTurn && address &&
+        (address.incomplete || address.targets.length !== 1 ||
+          ![binding.agent, ...(activeTeam()?.ids || [])].includes(address.targets[0].id))) {
+      stopAudio();
+      text = editor.value = words;
+      failure = "assistant.review";
+      paintInput();
+      return;
+    }
     if (address?.incomplete || (photo && address?.targets.length > 1)) return;
     words = (address?.words ?? words.trim()) || (photo && binding.direct ? t("assistant.describePhoto") : "");
     if (options.voiceTurn !== true) words = withChoice(words);
@@ -5458,6 +5501,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       text: words,
       ...(photo ? { photo: photo.data } : {}),
       ...(options.voiceTurn === true && binding?.direct ? { voiceTurn: true } : {}),
+      ...(address?.natural ? { byName: true } : {}),
       ...(address ? { mentions: address.targets.map(p => p.id) } : choice ? teamPayload(choice) : {}),
     });
     if (start !== generation) return;
