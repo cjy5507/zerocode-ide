@@ -3146,6 +3146,7 @@ function stepTook(from, to) {
   if (from.fromClock !== false || to.outputFromClock !== false) return "";
   const took = to.outputAt - from.at;
   if (!(took >= STEP_TOOK_MIN_MS)) return "";
+  if (took >= 10_000) return elapsedWords(took);
   return t("worker.elapsedShort", "{{s}}초", { s: (took / 1000).toFixed(1) });
 }
 

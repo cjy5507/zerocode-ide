@@ -8079,7 +8079,6 @@ registerI18nCatalog("zh", {
     "worker.rewindScreen": "终端上有待回答的问题或输入行里有你写了一半的文字，未打开回退 — 请先回答，或发送、清除那些文字后再按",
     "worker.rewindSeat": "这个窗格里有工作者或协调者，未打开回退",
     "worker.rewindLedgerUnread": "暂时无法读取台账，不确定这个窗格是否属于协调者，未打开回退 — 请稍后再按",
-    "worker.focusCalls": "工具调用 {{n}} 次",
     "worker.focusThinking": "思考",
     "worker.thought": "思考",
     "composer.queue.placeholder": "将下一条消息加入队列…",

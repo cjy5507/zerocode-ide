@@ -8080,7 +8080,6 @@ registerI18nCatalog("en", {
     "worker.rewindScreen": "The terminal shows a question or words you started on its input line, so rewind was not opened — answer it, or send or clear the words, then press again",
     "worker.rewindSeat": "A worker or coordinator sits in this pane, so rewind was not opened",
     "worker.rewindLedgerUnread": "The ledger cannot be read right now, so this may be a coordinator's pane and rewind was not opened — press again in a moment",
-    "worker.focusCalls": "{{n}} tool calls",
     "worker.focusThinking": "Thinking",
     "worker.thought": "Thought",
     "composer.queue.placeholder": "Queue another message…",

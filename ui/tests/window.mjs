@@ -59668,7 +59668,7 @@ suite("focus-view", async ({ browser, origin, ok }) => {
       seen.pills = standing.length;
       seen.rowsFolded = stepRows();
       seen.firstWords = standing[0] ? wordsOf(standing[0]) : "";
-      seen.wantFirstWords = `${t("worker.focusCalls", "도구 {{n}}개", { n: 2 })} · ${failed(1)}`;
+      seen.wantFirstWords = `${t("worker.workSummary", "작업 {{n}}개", { n: 2 })} · ${failed(1)}`;
       seen.firstFailed = standing[0]?.classList.contains("is-failed") === true;
       seen.firstDot = standing[0] ? getComputedStyle(capOf(standing[0]), "::before").backgroundColor === probe("--chat-dot-failed") : false;
       seen.secondWords = standing[1] ? wordsOf(standing[1]) : "";
@@ -59699,7 +59699,7 @@ suite("focus-view", async ({ browser, origin, ok }) => {
       paintWorkerView(tab);
       seen.grewSameNode = pills()[1] === secondNode;
       seen.grewWords = wordsOf(secondNode);
-      seen.wantGrewWords = t("worker.focusCalls", "도구 {{n}}개", { n: 3 });
+      seen.wantGrewWords = t("worker.workSummary", "작업 {{n}}개", { n: 3 });
       const watch = new MutationObserver(() => {});
       watch.observe(list, { childList: true, subtree: true, characterData: true, attributes: true });
       paintWorkerView(tab);
@@ -59714,7 +59714,7 @@ suite("focus-view", async ({ browser, origin, ok }) => {
       ]);
       paintWorkerView(tab);
       seen.settledWords = wordsOf(secondNode);
-      seen.wantSettledWords = `${t("worker.focusCalls", "도구 {{n}}개", { n: 3 })} · ${failed(1)}`;
+      seen.wantSettledWords = `${t("worker.workSummary", "작업 {{n}}개", { n: 3 })} · ${failed(1)}`;
       seen.settledLive = secondNode.classList.contains("is-live");
       seen.openRowsSettled = [...secondNode.querySelectorAll(":scope > .helper-group-body > .is-tool")]
         .map((row) => (row.classList.contains("is-live") ? "live" : row.classList.contains("is-failed") ? "failed" : "done")).join(",");

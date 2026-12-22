@@ -8080,7 +8080,6 @@ registerI18nCatalog("ja", {
     "worker.rewindScreen": "ターミナルに質問が出ているか入力行に書きかけの文があるため、巻き戻しを開きませんでした — 答えるか、その文を送るか消してからもう一度押してください",
     "worker.rewindSeat": "ワーカーかコーディネーターがいるペインのため、巻き戻しを開きませんでした",
     "worker.rewindLedgerUnread": "台帳を今は読めず、このペインがコーディネーターのものか分からないため、巻き戻しを開きませんでした — 少ししてからもう一度押してください",
-    "worker.focusCalls": "ツール呼び出し {{n}} 件",
     "worker.focusThinking": "思考",
     "worker.thought": "思考",
     "composer.queue.placeholder": "次のメッセージをキューに追加…",

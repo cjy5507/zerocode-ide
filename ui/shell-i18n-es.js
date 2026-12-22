@@ -8086,7 +8086,6 @@ registerI18nCatalog("es", {
     "worker.rewindScreen": "La terminal muestra una pregunta o texto que empezaste en su línea de entrada, así que no se abrió el rebobinado: respóndela, o envía o borra el texto, y vuelve a pulsar",
     "worker.rewindSeat": "En este panel hay un trabajador o un coordinador, así que no se abrió el rebobinado",
     "worker.rewindLedgerUnread": "Ahora no se puede leer el registro, así que este panel podría ser de un coordinador y no se abrió el rebobinado: vuelve a pulsar en un momento",
-    "worker.focusCalls": "{{n}} llamadas a herramientas",
     "worker.focusThinking": "Pensando",
     "worker.thought": "Razonamiento",
     "composer.queue.placeholder": "Poner en cola otro mensaje…",

@@ -20459,26 +20459,25 @@ details[open] > .helper-step-line::after {
   display: none;
 }
 
-/* The turn at work (2026-11-10, window artifact p-1c1bbf75726ff227): the pill
- * at the list's foot and its last steps stand as one card on the column — a
- * head that says the work and the call that is out, a line a step with the
- * mark of how it stands. When the turn ends the card is the turn's one line
- * again (`standPillTail`). */
+/* The turn at work: the pill at the list's foot and its last steps under it —
+ * how many so far, then a line a step with the mark of how it stands. It stands
+ * on the page as a turn that ended does, with no box around it (2026-12-22),
+ * and becomes that turn's one line when it ends (`standPillTail`). */
 .helper-group.is-working {
-  margin: var(--space-2) 0 0;
-  border: var(--rule-width) solid var(--chat-divider);
-  border-radius: var(--radius-md);
-  overflow: clip;
+  margin: var(--space-1) 0 0;
 }
 
 .helper-group.is-working > .helper-group-cap {
   display: flex;
   width: 100%;
-  min-height: var(--chat-result-line-h);
+  min-height: var(--space-5);
   margin: 0;
-  padding: 0 var(--space-3);
-  border-radius: 0;
-  background: var(--chat-tool-bg);
+  padding: 0;
+}
+
+/* The step that is out stands under the line with its own mark and words. */
+.helper-group.is-working:has(.helper-group-tail-row.is-live:not([hidden])) > .helper-group-cap[aria-expanded="false"]::before {
+  display: none;
 }
 
 .helper-group.is-working:has(.helper-group-tail-row.is-live:not([hidden])) > .helper-group-cap[aria-expanded="false"] .helper-group-live {
@@ -20491,21 +20490,14 @@ details[open] > .helper-step-line::after {
 
 .helper-group.is-working > .helper-group-tail {
   margin: 0;
-  padding: var(--space-1) var(--space-3);
+  padding: var(--space-1) 0 0 var(--space-4);
   border-left: 0;
-  border-top: var(--rule-width) solid var(--chat-divider);
-}
-
-.helper-group.is-working > .helper-group-body {
-  margin: 0;
-  border-top: var(--rule-width) solid var(--chat-divider);
-  border-radius: 0;
-  background: none;
 }
 
 .helper-group-tail-row {
   display: grid;
-  grid-template-columns: var(--space-3) minmax(0, 1fr) auto;
+  grid-template-columns: var(--space-3) minmax(0, max-content) auto;
+  justify-content: start;
   gap: var(--space-2);
   align-items: baseline;
   min-width: 0;
@@ -20537,9 +20529,12 @@ details[open] > .helper-step-line::after {
   overflow: hidden;
   font-family: var(--font-mono);
   font-size: var(--chat-step-size);
-  color: var(--ink-chalk);
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.helper-group-tail-row.is-live > .helper-group-tail-what {
+  color: var(--ink-chalk);
 }
 
 .helper-group-tail-when {

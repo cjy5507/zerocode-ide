@@ -23302,7 +23302,6 @@ fn the_helper_page_speaks_from_its_catalogs_and_paints_from_its_tokens() {
         // Every row announces what it is (2.1.272): a tool row by its tool.
         "worker.toolRow",
         // The folded page's pill (t-81525 B1): its words.
-        "worker.focusCalls",
         "worker.focusThinking",
         // What a row folds (t-6323): the door's two words.
         "worker.showMore",
@@ -23618,7 +23617,7 @@ fn the_helper_page_speaks_from_its_catalogs_and_paints_from_its_tokens() {
         (
             "function paintActivityPill(group, run, spoken) {",
             vec![
-                "worker.focusCalls",
+                "worker.workSummary",
                 "worker.focusThinking",
                 "worker.stepRun",
                 "worker.tallyFailed",

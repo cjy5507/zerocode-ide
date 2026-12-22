@@ -18073,12 +18073,12 @@ function paintActivityPill(group, run, spoken) {
       ? t("worker.focusThinking", "생각")
       : kinds.size === 1
         ? t("worker.stepRun", "{{kind}} {{n}}개", { kind: stepLook([...kinds.keys()][0]).word(), n: calls })
-        : t("worker.focusCalls", "도구 {{n}}개", { n: calls });
+        : t("worker.workSummary", "작업 {{n}}개", { n: calls });
   const took = !span && first && !live ? stepTook(first, last) : "";
   const lost = failed > 0 ? t("worker.tallyFailed", "실패 {{n}}", { n: failed }) : "";
   const cap = group.firstElementChild;
   writeClass(group, "is-turn-fold", span !== null);
-  if (span && kinds.size) {
+  if (span ? kinds.size : kinds.size > 1) {
     const detail = [...kinds].map(([kind, n]) => t("worker.stepRun", "{{kind}} {{n}}개", { kind: stepLook(kind).word(), n }));
     writeAttribute(cap, "data-tip", detail.join(" · "));
   } else if (cap.dataset.tip) cap.removeAttribute("data-tip");
@@ -18187,7 +18187,6 @@ function standPillTail(list, run, spoken) {
   }
   list.__tailed = owner;
   if (owner) {
-    // The turn at work stands as one card: its line and the steps under it (2026-11-10).
     writeClass(owner, "is-working", true);
     paintPillTail(owner, run, spoken);
   }
