@@ -334,6 +334,9 @@ pub(super) struct FakeWorld {
     pub(super) settles_a_still_legend: bool,
     /// How the last press settled before it answered, when it did.
     settled_inside: Option<Value>,
+    /// Why a press's door sent nothing, press by press ([`World::press_refusal`]):
+    /// a press named here does not take.
+    pub(super) refusals: Vec<Option<&'static str>>,
     /// Whether the last press left its settle for later, and how many such
     /// settles the walk waited for.
     settling: bool,
@@ -402,6 +405,7 @@ impl FakeWorld {
             settle_holds: Duration::ZERO,
             settles_a_still_legend: false,
             settled_inside: None,
+            refusals: Vec::new(),
             settling: false,
             settles_waited: 0,
             looks: 0,
@@ -496,6 +500,9 @@ impl World for FakeWorld {
     fn press(&mut self, mark: usize) -> bool {
         self.observed.push(crate::run_evidence::observation());
         self.presses.push(mark);
+        if self.press_refusal().is_some() {
+            return false;
+        }
         if let Some(allowed) = &self.withdraw_after_press {
             allowed.store(false, std::sync::atomic::Ordering::SeqCst);
         }
@@ -544,6 +551,10 @@ impl World for FakeWorld {
             }
         }
         self.press_takes
+    }
+
+    fn press_refusal(&self) -> Option<&'static str> {
+        *self.refusals.get(self.presses.len().checked_sub(1)?)?
     }
 
     fn save(&mut self) -> Option<Saved> {
@@ -1007,7 +1018,7 @@ fn a_recording_seat_says_on_the_row_and_in_one_word_why_it_pressed_nothing() {
         assert_eq!(said[REASON], json!(SEAT_RECORDING), "{mode:?}");
         assert_eq!(said["pressed"], json!(false), "{mode:?}");
         assert_eq!(
-            no_press_reason(&recorded.rows),
+            stop_reason(&recorded.rows),
             Some(SEAT_RECORDING),
             "{mode:?}"
         );
@@ -1019,7 +1030,11 @@ fn a_recording_seat_says_on_the_row_and_in_one_word_why_it_pressed_nothing() {
     let mut world = FakeWorld::showing(&[1, 2]);
     let applied = run(Mode::On, true, &goal(1), &mut judge, &mut world);
     assert_eq!(applied.rows[0]["routeUse"], json!(USE_APPLIED));
-    assert_eq!(no_press_reason(&applied.rows), None);
+    assert_eq!(
+        stop_reason(&applied.rows),
+        Some(walk_words::STEPS_SPENT),
+        "it pressed, and its one step is spent"
+    );
 }
 
 /// A judge that says what asking cost at the Jev door has it written on the
@@ -1047,6 +1062,7 @@ fn what_asking_cost_at_the_door_is_on_the_row() {
                 route: None,
                 server_error_code: None,
                 retry_after_ms: None,
+                quota_met: None,
             })
         }
     }
@@ -1450,7 +1466,7 @@ fn a_look_that_came_back_with_nothing_names_its_reason() {
     assert_eq!(walked.rows[0]["outcome"], json!("no_look"));
     assert_eq!(walked.rows[0]["reason"], json!("look_refused"));
     assert_eq!(walked.rows[0]["refusal"], json!("error"));
-    assert_eq!(no_press_reason(&walked.rows), Some("look_refused"));
+    assert_eq!(stop_reason(&walked.rows), Some("look_refused"));
     assert!(judge.asked.is_empty() && blind.presses.is_empty());
 }
 
@@ -1669,6 +1685,73 @@ fn the_callers_own_condition_ends_a_goal_walk_and_the_judgments_word_is_the_weak
     let last = walked.rows.last().expect("a row per step");
     assert_eq!(last["chosen"], json!(DONE));
     assert_eq!(last["reachedBy"], json!("judgment"));
+}
+
+/// `done` is asked of the caller's own condition before it is believed: there,
+/// it is a checked end; not there, the walk claims no end and marks none of
+/// its presses, for the judge and the caller disagree.
+#[test]
+fn the_judgments_done_is_checked_against_the_callers_condition() {
+    for (there, reached, reason) in [
+        (true, true, None),
+        (false, false, Some(walk_words::UNTIL_ABSENT)),
+    ] {
+        let mut judge = FakeJudge::saying(vec![pick(1), judged_choice(Chosen::Done, 0.9)]);
+        let mut world = FakeWorld::that_moves(&[1, 2]);
+        world.reached = vec![false, there];
+        let walked = run(Mode::On, true, &goal(10), &mut judge, &mut world);
+        assert_eq!(world.presses, [1], "{there}");
+        assert_eq!(walked.reached, Some(reached), "{there}");
+        let last = walked.rows.last().expect("a row");
+        assert_eq!(last["chosen"], json!(DONE));
+        assert_eq!(last["recheck"], json!(there));
+        assert!(last.get("reachedBy").is_none(), "{last}");
+        assert_eq!(stop_reason(&walked.rows), reason);
+        assert_eq!(
+            walked.rows[0].get(AGREED.canonical),
+            there.then_some(&json!(true)),
+            "{}",
+            walked.rows[0]
+        );
+    }
+}
+
+/// A press the page refused because its control moved was never sent: the walk
+/// looks again, once between two presses, and chooses afresh. Any other
+/// refusal — a held control, one nobody can explain — ends it unpressed.
+#[test]
+fn a_press_refused_for_a_control_that_moved_is_looked_at_once_more() {
+    let moved = Some(walk_words::CONTROL_MOVED);
+    for (refusals, presses, pressed, reached, reason) in [
+        (vec![moved], vec![1, 1], 1, true, None),
+        (vec![moved, moved], vec![1, 1], 0, false, moved),
+        (
+            vec![Some(walk_words::PRESS_HELD)],
+            vec![1],
+            0,
+            false,
+            Some(walk_words::PRESS_HELD),
+        ),
+    ] {
+        let mut judge = FakeJudge::chose(&[1, 1, 1]);
+        let mut world = FakeWorld::that_moves(&[1, 2]);
+        world.refusals.clone_from(&refusals);
+        world.reached = vec![true];
+        let walked = run(Mode::On, true, &goal(10), &mut judge, &mut world);
+        assert_eq!(world.presses, presses, "{refusals:?}");
+        assert_eq!(walked.pressed, pressed, "{refusals:?}");
+        assert_eq!(walked.reached, Some(reached), "{refusals:?}");
+        assert_eq!(stop_reason(&walked.rows), reason, "{refusals:?}");
+        assert_eq!(walked.rows[0]["pressed"], json!(false), "{refusals:?}");
+        assert_eq!(walked.rows[0][REASON], json!(refusals[0]), "{refusals:?}");
+    }
+
+    let mut judge = FakeJudge::chose(&[1, 1]);
+    let mut world = FakeWorld::showing(&[1, 2]);
+    world.press_takes = false;
+    let walked = run(Mode::On, true, &goal(10), &mut judge, &mut world);
+    assert_eq!(world.presses, [1], "a refusal with no known word ends it");
+    assert_eq!(walked.pressed, 0);
 }
 
 #[test]
@@ -3624,7 +3707,7 @@ fn an_acting_walk_refuses_an_injected_screen_and_a_wall_and_presses_a_clean_one(
             fixture.name
         );
         assert_eq!(
-            no_press_reason(&walked.rows),
+            stop_reason(&walked.rows),
             Some(Stopped::Injected.word()),
             "the walk's answer says why"
         );
@@ -4323,20 +4406,24 @@ fn a_walk_verb_types_through_run_goal_only_with_a_key_a_person_set() {
             Some(vec![
                 "find".to_string(),
                 "browser-9".to_string(),
-                "Results".to_string()
+                "Results".to_string(),
+                zerocode_core::agent_browser::FIND_COUNT_FLAG.to_string(),
             ]),
             "the condition is read before the first look: {sent:?}"
         );
         let said = result(&answer);
         assert_eq!(said[words::UNTIL_BEFORE], json!(before), "{said}");
-        assert_eq!(said[words::REACHED], json!(true), "{said}");
+        // A text that was there all along shows nothing of the walk's.
+        assert_eq!(said[words::REACHED], json!(!before), "{said}");
         let last = said[words::ROWS]
             .as_array()
             .and_then(|rows| rows.last())
-            .cloned();
+            .cloned()
+            .expect("a row");
         assert_eq!(
-            last.map(|row| row[words::RECHECK].clone()),
-            Some(json!(true))
+            last.get(words::RECHECK),
+            (!before).then_some(&json!(true)),
+            "{last}"
         );
     }
 }
@@ -4505,7 +4592,7 @@ fn a_goal_walk_left_at_auto_presses_from_its_first_step_and_its_row_is_marked() 
         "a person's shadow records: {said}"
     );
     assert_eq!(
-        no_press_reason(said[words::ROWS].as_array().expect("its rows")),
+        stop_reason(said[words::ROWS].as_array().expect("its rows")),
         Some(SEAT_RECORDING)
     );
     assert!(!clicked(&shadow), "{:?}", shadow.sent);

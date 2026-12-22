@@ -15,7 +15,6 @@ use serde_json::{Map, Value, json};
 use crate::agent_teams::ARGV_SEPARATOR;
 use crate::computer_use_protocol::keys::is_system_chord;
 
-pub const COMPUTER_USE_SKILL_NAME: &str = "computer-use";
 /// The program every Computer Use caller runs — the pane's shim, the name a
 /// recipe line starts with, and zo's road to the window.
 pub const COMPUTER_CLI: &str = "zerocode-computer";
@@ -470,9 +469,10 @@ pub const FLOW_SHA256_PARAM: &str = "flowSha256";
 ///
 /// In the browser the same walk's `click` — by selector, by number or by
 /// point — leaves a control that says of itself that it pays, moves money or
-/// deletes unpressed ([`WALK_HELD_PRESS_SAID`]). That is a net of words: a
-/// form sent by Enter, a script the walk evaluates, and a control that says
-/// nothing of itself pass through it.
+/// deletes unpressed ([`WALK_HELD_PRESS_SAID`]); a goal walk's does too, for
+/// the kinds the person's settings ask about. That is a net of words: a
+/// form Enter sends with no button of its own, a script the walk evaluates,
+/// and a control that says nothing of itself pass through it.
 pub const WALK_UNWATCHED_FLAG: &str = "unwatched";
 /// See [`WALK_UNWATCHED_FLAG`].
 pub const WALK_UNWATCHED_PARAM: &str = "unwatched";
@@ -482,8 +482,7 @@ pub const WALK_UNWATCHED_PARAM: &str = "unwatched";
 /// at a desktop press handed back: the step is the person's last step, and
 /// the walk goes on after it — never from it, which would press the control
 /// the next time round with nobody's guard on.
-pub const WALK_HELD_PRESS_SAID: &str =
-    "지켜보는 사람 없이 도는 걸음은 결제 · 이체 · 삭제를 누르지 않습니다";
+pub const WALK_HELD_PRESS_SAID: &str = "걷기는 결제 · 이체 · 삭제를 스스로 누르지 않습니다";
 /// How long a hand whose place is covered waits before it lists the windows
 /// again, when what stands in front looks like it is passing — a
 /// notification sliding in or out, a window being dragged (t-12979): a
@@ -2559,6 +2558,15 @@ pub mod walk_words {
     /// the door's name (`curl: (7) Failed to connect …`), whose `curl` is a
     /// program and no code of the window's.
     pub const DOOR_CONNECTION_FAILED: &str = "door_connection_failed";
+    /// Why a page's press was refused with nothing sent, as its row's
+    /// [`REASON`] says it: the control says it pays, moves money or deletes
+    /// ([`super::WALK_HELD_PRESS_SAID`]), or it is not where its look saw it.
+    pub const PRESS_HELD: &str = "press_held";
+    pub const CONTROL_MOVED: &str = "control_moved";
+    /// The walk's own steps ran out with the last one pressed.
+    pub const STEPS_SPENT: &str = "steps_spent";
+    /// The judgment said `done` and the caller's `--until` was not there.
+    pub const UNTIL_ABSENT: &str = "until_absent";
     /// The one barred word that is the judgment's own doubt rather than a
     /// stop: its confidence under the seat's press floor.
     pub const LOW_CONFIDENCE: &str = "low_confidence";
@@ -5144,6 +5152,7 @@ pub(crate) fn allowed(method: ComputerMethod) -> &'static [&'static str] {
             "viewer",
             "marks",
             "settle",
+            "text",
         ],
         ComputerMethod::Handoff => &["json", "reason", "timeout-ms", "ask-code", "into"],
         ComputerMethod::RecipeSave => &["json", "name", "from", "last", "note", "flow-check"],
@@ -5617,7 +5626,17 @@ fn validate(
                 return Err("a failing verdict needs --reason".into());
             }
         }
-        ComputerMethod::Observe | ComputerMethod::RecipeList => {}
+        ComputerMethod::Observe => {
+            if let Some(text) = params.get("text").and_then(Value::as_str)
+                && (text.trim().is_empty()
+                    || !has("app")
+                    || !has("noScreenshot")
+                    || ["ocr", "diff", "settle"].into_iter().any(has))
+            {
+                return Err("observe --text counts words in an app's tree: give it words, --app and --no-screenshot, without --ocr, --diff or --settle".into());
+            }
+        }
+        ComputerMethod::RecipeList => {}
         ComputerMethod::ListenStart | ComputerMethod::ListenStop | ComputerMethod::SoundRead => {}
         ComputerMethod::Batch | ComputerMethod::Parallel => require(
             params,
@@ -6317,7 +6336,8 @@ pub fn usage() -> String {
         "      (one look: the tree when an app is named, the frame, the text with --ocr, what changed since the last look with --diff;",
         "       --viewer keeps that last look your own when other agents look at the same screen;",
         "       --marks numbers the controls of one window on the picture and answers marks {lookId, items} for click --mark;",
-        "       --settle first waits for what the last act did to finish painting, at most a second)",
+        "       --settle first waits for what the last act did to finish painting, at most a second;",
+        "       --no-screenshot --text <t> with --app also answers count, how many of its controls show those words)",
         "  zerocode-computer watch [--until change|quiet] [--timeout-ms N] [--display N] [--json]",
         "      (waits for the screen to change, or to go still, from the display's repaints — no pictures taken;",
         "       answers where it changed; ZeroCode's own windows and what was already moving do not count)",
@@ -6338,13 +6358,6 @@ pub fn usage() -> String {
         "       A job whose Flow document is changed afterwards waits for the person again. The window cannot tell a job",
         "       somebody wrote straight into its saved file from one it was asked for)",
         "  zerocode-computer recipe-run --name <name> [--params '{\"name\":\"value\"}'] [--tab <browser-label>] [--start N] [--end N] [--confirm <txn>] [--repeat [--until <HH:MM|N>]] [--arena <evidence dir>] [--rescue] [--json]",
-        "  zerocode-computer walk --goal <what to reach> (--app <app> [--window-id N] | --pane <browser pane> | --platform <ios|android> --device <id>) [--until <text on screen when it worked>] [--steps N] [--value <text to type>] [--overlap] [--rescue] [--replay] [--json]",
-        "      (--window-id: after `open`, `wait-for --window <title> --app <app>` answers the window's id in `matches`; hand it to the walk,",
-        "       because a walk that names only the app reads whichever window of it is focused)",
-        "      (--value: pass it when you already know the text the walk will type — one line, never empty; the walk's first entry types exactly it",
-        "       and writes nothing itself, and it still types only where its own look chose a field — it never makes the walk type;",
-        "       a later entry in the same walk is written as ever. The window logs it as a count of characters, never the text)",
-        "      (--replay: still accepted; it changes nothing now)",
         "      (walks the steps in one call, filling {{name}} from --params; stops at the person's turn or last step,",
         "       a step naming the saved screen's element or window, a check the screen fails, or an act that changed",
         "       nothing — and answers the step to resume from; a guarded Flow's",
@@ -6353,6 +6366,17 @@ pub fn usage() -> String {
         "       until --until (a time of day, or N rounds), a stop, a shared-desktop handoff, or the person's whole turn;",
         "       --arena rehearses the walk against a recorded evidence folder: every step is answered as recorded,",
         "       nothing on a desk moves, and the evidence lands in a folder of its own)",
+        "  zerocode-computer walk --goal <what to reach> (--app <app> [--window-id N] | --pane <browser pane> | --platform <ios|android> --device <id>) [--until <text on screen when it worked>] [--steps N] [--value <text to type>] [--overlap] [--rescue] [--replay] [--json]",
+        "      (hands one goal to the window: it looks, judges, presses and checks each step itself. For finding and opening;",
+        "       what saves, posts, sends, pays or deletes stays with you. The answer says reached, or why it stopped, and you go on",
+        "       from that screen. --until shows it got there only if that text was not there before; without it the judge's word is taken.",
+        "       Without --json a walk that did not get there exits 1, so `walk … && walk …` stops at the goal it missed)",
+        "      (--window-id: after `open`, `wait-for --window <title> --app <app>` answers the window's id in `matches`; hand it to the walk,",
+        "       because a walk that names only the app reads whichever window of it is focused)",
+        "      (--value: pass it when you already know the text the walk will type — one line, never empty; the walk's first entry types exactly it",
+        "       and writes nothing itself, and it still types only where its own look chose a field — it never makes the walk type;",
+        "       a later entry in the same walk is written as ever. The window logs it as a count of characters, never the text)",
+        "      (--replay: still accepted; it changes nothing now)",
         "",
         "  a live reflex run — a Flow document's reflex plan, run by the helper's one hand until its deadline;",
         "  macOS only, and only with the live reflex setting on (capabilities and reflex-status say liveReflex",
@@ -8740,6 +8764,63 @@ mod tests {
         );
         assert_eq!(looked.method.provider_name(), None);
         assert!(!looked.method.acts());
+        // The words a walk waits for, counted in the tree it reads anyway: an
+        // app's tree alone, since no other road of a look counts them.
+        let counted = [
+            "observe",
+            "--app",
+            "Safari",
+            "--no-screenshot",
+            "--text",
+            "Sent",
+        ];
+        assert_eq!(
+            parse_command(&words(&counted))
+                .expect("a counted look")
+                .params,
+            json!({ "app": "Safari", "noScreenshot": true, "text": "Sent" })
+        );
+        for refused in [
+            &["observe", "--text", "Sent", "--no-screenshot"][..],
+            &["observe", "--app", "Safari", "--text", "Sent"],
+            &[
+                "observe",
+                "--app",
+                "Safari",
+                "--no-screenshot",
+                "--text",
+                " ",
+            ],
+            &[
+                "observe",
+                "--app",
+                "Safari",
+                "--no-screenshot",
+                "--ocr",
+                "--text",
+                "Sent",
+            ],
+            &[
+                "observe",
+                "--app",
+                "Safari",
+                "--no-screenshot",
+                "--diff",
+                "--text",
+                "Sent",
+            ],
+            &[
+                "observe",
+                "--app",
+                "Safari",
+                "--no-screenshot",
+                "--settle",
+                "--text",
+                "Sent",
+            ],
+        ] {
+            assert!(parse_command(&words(refused)).is_err(), "{refused:?}");
+        }
         let desktop = parse_command(&words(&["observe", "--diff", "--display", "1"]))
             .expect("desktop observe");
         assert_eq!(desktop.params, json!({ "diff": true, "display": 1 }));
@@ -12696,6 +12777,24 @@ mod tests {
         assert!(refused.contains("background"), "{refused}");
     }
 
+    /// `walk --help` says what a walk is for and what its answer means, and
+    /// nothing of a recipe's.
+    #[test]
+    fn a_walks_help_is_its_own() {
+        let walk = help_asked(&words(&["walk", "--help"])).expect("help was asked");
+        assert!(walk.contains("hands one goal to the window"), "{walk}");
+        assert!(walk.contains("deletes stays with you"), "{walk}");
+        for recipes in ["--params", "--repeat", "--arena", "money step"] {
+            assert!(!walk.contains(recipes), "{recipes}: {walk}");
+        }
+        let recipe = help_asked(&words(&["recipe-run", "--help"])).expect("help was asked");
+        assert!(
+            recipe.contains("filling {{name}} from --params"),
+            "{recipe}"
+        );
+        assert!(recipe.contains("--arena rehearses"), "{recipe}");
+    }
+
     #[test]
     fn help_after_a_verb_answers_that_verbs_lines_alone() {
         let said = help_asked(&words(&["parallel", "--help"])).expect("help was asked");
@@ -12717,7 +12816,7 @@ mod tests {
 
     #[test]
     fn the_grid_example_writes_the_formula_as_text_and_only_presses_enter() {
-        let (_, fallback) = include_str!("../../../skills/computer-use/SKILL.md")
+        let (_, fallback) = include_str!("../../../skills/zerocode-computer/SKILL.md")
             .split_once("- `empty_tree`:")
             .expect("the grid fallback");
         let grid = fallback.split("\n- ").next().unwrap();
@@ -12748,9 +12847,9 @@ mod tests {
 
     #[test]
     fn an_unwritten_grid_cell_is_never_retried_as_letter_keys() {
-        let skill = include_str!("../../../skills/computer-use/SKILL.md");
+        let skill = include_str!("../../../skills/zerocode-computer/SKILL.md");
         let grid = skill.split_once("- `empty_tree`:").unwrap().1;
-        let desktop = include_str!("../../../skills/computer-use/app-and-desktop.md");
+        let desktop = include_str!("../../../skills/zerocode-computer/app-and-desktop.md");
         let actions = desktop.split_once("## Actions").unwrap().1;
         let help = usage_for("type-text").expect("type-text help");
         for (place, text) in [
@@ -13086,7 +13185,7 @@ mod tests {
     /// the person's.
     #[test]
     fn the_skills_name_the_app_keys_go_to_and_hand_a_phones_secret_over() {
-        let qa = include_str!("../../../skills/computer-use/batch-hearing-qa.md");
+        let qa = include_str!("../../../skills/zerocode-computer/batch-hearing-qa.md");
         let mobile = include_str!("../../../skills/mobile-device/SKILL.md");
         let example = qa
             .lines()

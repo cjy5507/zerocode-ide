@@ -774,7 +774,8 @@ async function refreshBrowserWorkspace(tab, { keepError = false } = {}) {
  * leaves whether the person watches the browser as it was: the stop's pause
  * and the band's resume are not the person opening its bar. `regrant: true`
  * is the bar's own 「다시 맡기기」 (t-66200): handing the tab back, it turns
- * the session's regrant on; the band's resume hands back without it. */
+ * the session's regrant on again where the person had turned it off; the
+ * band's resume leaves it as it is. */
 async function setBrowserWorkspaceMode(tab, mode, { view = true, regrant = false } = {}) {
   if (!browserWorkspaceLive(tab) || !tab.agentWorkspace || !tab.workspace
     || tab.workspacePending || tab.workspaceError || !["agent", "paused", "human"].includes(mode)) return null;
@@ -1194,8 +1195,8 @@ function buildBrowserWorkspaceBar() {
   stopNote.className = "browser-workspace-stop-note";
   stopNote.setAttribute("role", "status");
   stopNote.hidden = true;
-  // The session's regrant (t-66200): what the person's one 「다시 맡기기」
-  // turned on, said in words, with its off switch beside it.
+  // The session's regrant (t-66200), said in words, with its off switch
+  // beside it.
   const regrant = document.createElement("div");
   regrant.className = "browser-workspace-regrant";
   regrant.setAttribute("role", "status");
@@ -1283,15 +1284,14 @@ function paintBrowserWorkspaceStopHold(host, tab) {
 }
 
 /* The session's regrant on a work browser's bar (t-66200): shown while the
- * backend says it is on — the person's one 「다시 맡기기」 turned it on —
- * with its own off switch. Nothing keeps it: it ends with the tab, with the
- * person's ‘내가 조작’, or here. */
+ * backend says it is on, as it is from a tab's start, with its own off
+ * switch. Nothing keeps it: it ends with the tab, or here. */
 function paintBrowserWorkspaceRegrant(host, tab) {
   const row = host.querySelector(".browser-workspace-regrant");
   row.hidden = tab.workspace?.regrant !== true;
   const chip = row.querySelector(".browser-workspace-regrant-chip");
   writeTextContent(chip, t("browser.workspace.regrant", "자동 재위임 · 이 세션"));
-  chip.dataset.tip = t("browser.workspace.regrantHint", "결과를 모르는 변경 뒤에도 에이전트가 새로 보면 이어 갑니다. 탭을 닫거나 ‘내가 조작’을 누르면 꺼집니다.");
+  chip.dataset.tip = t("browser.workspace.regrantHint", "결과를 모르는 변경 뒤에도 에이전트가 새로 보면 이어 갑니다.");
   const off = row.querySelector(".browser-workspace-regrant-off");
   writeTextContent(off, t("browser.workspace.regrantOff", "끄기"));
   off.setAttribute("aria-label", t("browser.workspace.regrantOffName", "자동 재위임 끄기"));
@@ -1984,7 +1984,7 @@ function wireBrowserHost(host) {
       else if (name === "collapse") collapseBrowserWorkspace(tab);
       else if (name === "refresh") void refreshBrowserWorkspace(tab);
       // The bar's 「다시 맡기기」 is the press that turns the session's
-      // regrant on (t-66200).
+      // regrant on again (t-66200).
       else void setBrowserWorkspaceMode(tab, name === "pause" ? "paused" : name, { regrant: name === "agent" });
     });
   }
@@ -4606,6 +4606,12 @@ listen("browser:nav", (event) => {
   const tab = tabs.find((one) => one.kind === "browser" && one.label === said.label);
   if (!tab) {
     browserEarly.set(said.label, { ...browserEarly.get(said.label), nav: said });
+    return;
+  }
+  // 페이지가 제 문서 안에서 옮겨 갔다(history.pushState, #): 뜨는 것이 없으니 주소만 따라간다.
+  if (said.state === "moved") {
+    tab.url = said.url;
+    if (stillShowing(tab)) paintBrowserView(tab);
     return;
   }
   // Only a Started spins. `finished` is the page's word; `dead` is the

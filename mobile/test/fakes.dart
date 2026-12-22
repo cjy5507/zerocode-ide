@@ -19,12 +19,14 @@ class FakeVault implements Vault {
   Object? writeError;
   bool failDelete = false;
 
-  /// A write waits for this before it lands, when set.
+  /// A write waits for this before it lands, when set; a read before it answers.
   Completer<void>? holdWrite;
+  Completer<void>? holdRead;
   final writes = <String>[];
 
   @override
   Future<String?> read(String key) async {
+    await holdRead?.future;
     if (failRead) throw StateError('keychain locked');
     return data[key];
   }

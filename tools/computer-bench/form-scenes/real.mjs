@@ -2,7 +2,7 @@
  * bench's own Chromium behind the stand-in window (door-desk.mjs), and
  * `claude -p` — the official CLI — handed the launch prompt the product builds (the person's task and card
  * values, then the paragraphs `with_agent_selection_contract` adds), the
- * computer-use skill as the window installs it, and nothing else
+ * zerocode-computer skill as the window installs it, and nothing else
  * (agent-box.mjs holds the rules). It measures wall time, the model's requests
  * and tokens, the door's round trips and the oracle's verdict on what the page
  * took, and leaves the run's own folder for a reader.
@@ -98,8 +98,8 @@ if (existsSync(out) && readdirSync(out).length) { console.log("REFUSED: --out is
 // The box: the run's own folders, the stand-in's names and manuals, the skill.
 const dirs = { bin: join(out, "bin"), work: join(out, "work"), home: join(out, "home"), tmp: join(out, "tmp"), config: join(out, "config") };
 for (const folder of Object.values(dirs)) await mkdir(folder, { recursive: true });
-await mkdir(join(dirs.config, "skills", "computer-use"), { recursive: true });
-await copyFile(join(ROOT, "skills", "computer-use", "SKILL.md"), join(dirs.config, "skills", "computer-use", "SKILL.md"));
+await mkdir(join(dirs.config, "skills", "zerocode-computer"), { recursive: true });
+await copyFile(join(ROOT, "skills", "zerocode-computer", "SKILL.md"), join(dirs.config, "skills", "zerocode-computer", "SKILL.md"));
 await installStandIn({ bin: dirs.bin, doorText });
 const argv = claudeArgs({ model: options.model, maxTurns: options.maxTurns });
 const env = (desk) => boxEnv({ ...dirs, bin: dirs.bin, desk, user: process.env.USER || "" });

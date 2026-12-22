@@ -33,6 +33,9 @@ class FakeProvider {
   final HttpServer _server;
   final asked = <Asked>[];
   int responseStatus = HttpStatus.ok;
+
+  /// What it answers in place of a stream, as an AI words an error.
+  Map<String, Object?>? error;
   final replies = <List<String>>[];
   var _held = Completer<void>();
   final _waiting = <Completer<void>>[];
@@ -77,6 +80,7 @@ class FakeProvider {
     // A buffered response keeps a flushed event from the client.
     request.response.bufferOutput = false;
     try {
+      if (error != null) request.response.write(jsonEncode({'error': error}));
       for (final data in reply) {
         if (data == hold) {
           await request.response.flush();
@@ -962,7 +966,8 @@ void main() {
     await post(direct, {'action': 'send', 'text': 'again'});
     await settled(direct);
     final messages = provider.asked.last.body['messages'] as List;
-    expect([for (final message in messages) message['role']], ['system', 'user', 'user']);
+    expect([for (final message in messages) message['role']], ['system', 'user']);
+    expect((messages.last as Map)['content'], 'hello\n\nagain', reason: 'the two sides still take turns');
   });
 
   group('tier 3', () {
@@ -1258,6 +1263,104 @@ void main() {
         expect(direct.tools.automation, isNull);
       },
     );
+
+    testWidgets('a PC that is slow or away never keeps the phone\'s own assistant from the page', (tester) async {
+      final rig = (await tester.runAsync(paired))!;
+      final bridge = rig.controller.attachPage((rig.controller.phase as Paired).session, rig.run);
+      final link = rig.links.single;
+      List<Call> lists() => [...link.calls.where((call) => call.path == '/api/panes')];
+      Future<Map<String, dynamic>> listed(int id, Duration after) async {
+        ask(bridge, id, 'GET', '/api/panes');
+        await tester.pump(after);
+        return board(rig, id);
+      }
+
+      final first = await listed(1, const Duration(milliseconds: 1200));
+      expect(first['assistant']['direct'], isTrue, reason: 'the first list hardly waits');
+      expect([first['pcOffline'], first['mobileAccess'], first['panes']], [true, false, isEmpty]);
+
+      // The next list waits for that same answer and has it the moment it comes.
+      ask(bridge, 2, 'GET', '/api/panes');
+      await tester.pump(const Duration(seconds: 2));
+      expect(lists(), hasLength(1));
+      lists().last.answer.complete((status: 200, value: pcBoard));
+      await tester.pump();
+      expect(board(rig, 2)['panes'], hasLength(1));
+      expect(board(rig, 2).containsKey('pcOffline'), isFalse);
+
+      // Slow is not away: the work stays as it was until the PC is known to be gone.
+      final slow = await listed(3, const Duration(seconds: 5));
+      expect(slow['panes'], hasLength(1));
+      expect(slow.containsKey('pcOffline'), isFalse);
+      lists().last.answer.completeError(StateError('no route'));
+      final gone = await listed(4, const Duration(seconds: 5));
+      expect([gone['pcOffline'], gone['panes']], [true, hasLength(1)]);
+      expect((rig.controller.phase as Paired).route, PcRoute.offline);
+
+      // An answer later than the page's next question still brings the PC back.
+      link.route = 'relay';
+      lists().last.answer.complete((status: 200, value: {...pcBoard, 'now': 9}));
+      final back = await listed(5, const Duration(seconds: 5));
+      expect([back['now'], back['pcOffline']], [9, null]);
+      bridge.close();
+    });
+
+    testWidgets('a page iOS took back does not wait on the list its last one asked for', (tester) async {
+      final rig = (await tester.runAsync(paired))!;
+      final session = (rig.controller.phase as Paired).session;
+      ask(rig.controller.attachPage(session, rig.run), 1, 'GET', '/api/panes');
+      await tester.pump(const Duration(milliseconds: 100));
+      final bridge = rig.controller.attachPage(session, rig.run);
+      ask(bridge, 2, 'GET', '/api/panes');
+      await tester.pump();
+      rig.links.single.calls.last.answer.complete((status: 200, value: pcBoard));
+      await tester.pump(const Duration(seconds: 1));
+      expect(board(rig, 2)['panes'], hasLength(1));
+      bridge.close();
+    });
+
+    test('the app opens where its person was last', () async {
+      var rig = await paired();
+      Future<Map<String, dynamic>> opened() async {
+        final bridge = rig.controller.attachPage((rig.controller.phase as Paired).session, rig.run);
+        for (final id in [1, 2]) {
+          ask(bridge, id, 'GET', '/api/panes');
+          rig.links.last.calls.last.answer.complete((status: 200, value: pcBoard));
+          await settle();
+        }
+        expect(board(rig, 2).containsKey('startInAssistant'), isFalse, reason: 'only as the page opens');
+        return board(rig, 1);
+      }
+
+      Future<Object?> go(Object? body, {int id = 3}) async {
+        final bridge = rig.controller.attachPage((rig.controller.phase as Paired).session, rig.run);
+        bridge.receive(jsonEncode({'id': id, 'method': 'DEVICE', 'path': 'place', 'body': body}));
+        await settle();
+        return answer(rig, id)[1];
+      }
+
+      Future<void> relaunch() async {
+        final kept = Map.of(rig.vault.data);
+        rig = Rig(
+          saved: kept,
+          direct: (vault) => DirectAssistantService(store: OAuthCredentialStore(vault), client: provider.client()),
+        );
+        await rig.controller.start();
+      }
+
+      expect((await opened()).containsKey('startInAssistant'), isFalse);
+      expect(await go({'tab': 'assistant'}), 204);
+      await relaunch();
+      expect((await opened())['startInAssistant'], isTrue);
+      for (final wrong in [null, {'tab': 'settings'}, {'tab': 'list', 'more': 1}]) {
+        expect(await go(wrong), 0);
+      }
+      await relaunch();
+      expect((await opened())['startInAssistant'], isTrue);
+      expect(await go({'tab': 'list'}), 204);
+      await relaunch();
+      expect((await opened()).containsKey('startInAssistant'), isFalse);
+    });
 
     test('the phone\'s tools run only while its page is open: none before it opens or after it closes', () async {
       final rig = await paired();
@@ -2262,6 +2365,8 @@ void main() {
       // Stale choice from Account A is refused on Account B by both native setOptions and web _setOptions.
       await direct.setOptions(DirectProvider.openAiApi, model: 'gpt-account-a-only');
       expect(direct.credentials[DirectProvider.openAiApi]!.model, isNull);
+      expect(direct.describe()['agent'], isNull, reason: 'the chat of Account A stays with it');
+      direct.select(DirectProvider.openAiApi.id);
       expect((await direct.apply({'key': direct.key, 'action': 'setOptions', 'model': 'gpt-account-a-only'})).status, 400);
 
       codexGate.complete();

@@ -56,6 +56,7 @@ class _PhonePageState extends State<PhonePage> {
   bool _shown = false;
   bool _stopped = false;
   bool _openingLink = false;
+  bool _takenBack = false;
   VoidCallback? _home;
 
   @override
@@ -111,7 +112,7 @@ class _PhonePageState extends State<PhonePage> {
     };
     // Keep active voice playback alive across app switches (UIBackgroundModes:
     // audio); dispose() still stops all audio when the page closes.
-    _lifecycle = AppLifecycleListener(onResume: _bridge.notifyResume);
+    _lifecycle = AppLifecycleListener(onResume: () => _takenBack ? widget.onReload() : _bridge.notifyResume());
     unawaited(_device.warmUpSpeech());
   }
 
@@ -165,7 +166,14 @@ class _PhonePageState extends State<PhonePage> {
           if (!_stopped && isPageUrl(url) && mounted) setState(() => _shown = true);
         },
         onWebResourceError: (error) {
-          if (!_shown && (error.isForMainFrame ?? true)) _stop();
+          if (!_shown) {
+            if (error.isForMainFrame ?? true) _stop();
+          } else if (error.errorType == WebResourceErrorType.webContentProcessTerminated && mounted) {
+            // iOS took the page back and left a blank one. The chat is kept
+            // outside it: a new page goes on there once the person is back.
+            final state = WidgetsBinding.instance.lifecycleState ?? AppLifecycleState.resumed;
+            state == AppLifecycleState.resumed ? widget.onReload() : _takenBack = true;
+          }
         },
         onHttpAuthRequest: (request) => request.onCancel(),
         onSslAuthError: (error) => error.cancel(),

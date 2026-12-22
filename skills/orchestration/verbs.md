@@ -102,7 +102,7 @@ The shape of a session is always the same:
    never answers from the screen, and a worker whose agent reports no
    transcript says `transcript unavailable` instead.
 
-When verification needs pixels, use the computer-use skill's
+When verification needs pixels, use the `zerocode-computer` skill's
 `zerocode-browser screenshot` or `zerocode-emulator screenshot`; both commands
 are already on every launched worker pane's PATH and return a local PNG path.
 

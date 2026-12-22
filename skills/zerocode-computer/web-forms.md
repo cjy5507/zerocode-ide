@@ -1,8 +1,6 @@
 # Web forms: one read, one fill per step
 
-Read this when a page has a form to fill: `fields`, `fill`, a script step, dates, suggestion lists, dialogs, a read-only field a window picks. The text was moved here word for word from the former single-file guide.
-
-Where a paragraph below says "above" or "below", it means the whole guide, which is now split over several files: the table in `SKILL.md` says which file holds what.
+Read this when a page has a form to fill: `fields`, `fill`, a script step, dates, suggestion lists, dialogs, a read-only field a window picks.
 
 ### Web forms: one read, one fill per step
 
@@ -174,7 +172,7 @@ A read-only field is picked, not written, when the page fills it from a window a
 opens it, `(직접 못 씀 — 열 단추: <handle> 「…」)` in a read and `(열 단추: <handle> 「…」)` in the answer of a `fill`. `click` that button, then `fields` again —
 a window with a frame of its own may need a moment to load, so read again when nothing new is there. `fill` the words the value holds into the window's
 search field (a field inside a frame is `<frame> >> <inner>`), then press the window's search button and read again for the results (the page may answer after a moment).
-A button inside a frame is pressed with an `eval`, `String.raw` keeping a handle's backslashes: ``document.querySelector(String.raw`<frame>`).contentDocument.querySelector(String.raw`<inner>`).click()``.
+A button inside a frame is pressed by its handle too: `click <label> '<frame> >> <inner>'`.
 Press the result whose words hold the value whole — `North Gate 9` is held by `Gate 9 · open` and not by `North Gate 90` — then `fields` to check that the field holds it.
 
 A line `종류를 모르는 조작: …` names what a person can press there that the

@@ -1287,7 +1287,7 @@ pub fn orchestration_report(
  * CLI. It deliberately follows the orchestration card's measured discovery
  * rules so two feature cards cannot disagree about the same skill roots. */
 
-pub const COMPUTER_USE_SKILL_NAME: &str = "computer-use";
+pub const COMPUTER_USE_SKILL_NAME: &str = "zerocode-computer";
 
 #[must_use]
 pub fn is_computer_use_skill(skill: &Skill) -> bool {
@@ -2256,14 +2256,14 @@ mod tests {
     #[test]
     fn computer_use_coverage_uses_the_same_real_agent_roots() {
         let shared = vec![held_skill(
-            "Computer Use",
-            "/h/.agents/skills/computer-use",
+            "ZeroCode Computer",
+            "/h/.agents/skills/zerocode-computer",
             "home-agents",
             SourceKind::Home,
         )];
         let repo = held_skill(
-            "computer-use",
-            "/r/.agents/skills/computer-use",
+            "zerocode-computer",
+            "/r/.agents/skills/zerocode-computer",
             "repo-agents-0",
             SourceKind::Repo,
         );
@@ -2279,10 +2279,10 @@ mod tests {
             ],
         );
         assert!(report.installed);
-        assert!(report.install_command.contains("--skill computer-use"));
+        assert!(report.install_command.contains("--skill zerocode-computer"));
         assert_eq!(
             report.update_command,
-            "npx skills update computer-use --global"
+            "npx skills update zerocode-computer --global"
         );
         assert!(report.agents.iter().all(|agent| agent.installed));
     }

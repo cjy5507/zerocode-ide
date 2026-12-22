@@ -2202,6 +2202,14 @@ pub(crate) fn heard(
     }
 }
 
+/// Whether an address the page says it has now is a move within its own
+/// document: a new address of the origin the tab's has. A page being left for
+/// another origin says nothing of where the tab is going.
+pub(crate) fn moved_in_place(kept: &str, url: &str) -> bool {
+    let origin = |url: &str| tauri::Url::parse(url).ok().map(|url| url.origin());
+    kept != url && origin(kept).is_some_and(|kept| kept.is_tuple() && Some(kept) == origin(url))
+}
+
 #[derive(Clone)]
 struct HandlerState {
     /// The tab that opened this pane, when CEF built it as a popup.
@@ -2247,6 +2255,34 @@ impl HandlerState {
                 label: self.label.clone(),
                 url,
                 state: "finished",
+            },
+        );
+    }
+
+    /// A page that moves within its own document — `history.pushState`, a
+    /// fragment — loads nothing: its address is told, and nothing else of the
+    /// tab changes.
+    fn moved(&self, frame: Option<&mut Frame>) {
+        let Some(frame) = frame.filter(|frame| frame.is_main() == 1) else {
+            return;
+        };
+        let url = cef_owned_string(frame.url());
+        match self
+            .app
+            .state::<AppState>()
+            .browser_urls()
+            .get_mut(&self.label)
+        {
+            Some(kept) if moved_in_place(kept, &url) => kept.clone_from(&url),
+            _ => return,
+        }
+        let _ = self.app.emit_to(
+            "main",
+            "browser:nav",
+            BrowserNav {
+                label: self.label.clone(),
+                url,
+                state: "moved",
             },
         );
     }
@@ -2456,6 +2492,9 @@ wrap_display_handler! {
         inner: HandlerState,
     }
     impl DisplayHandler {
+        fn on_address_change(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>, _url: Option<&CefString>) {
+            self.inner.moved(frame);
+        }
         fn on_title_change(&self, _browser: Option<&mut Browser>, title: Option<&CefString>) {
             let title = title.map(CefString::to_string).unwrap_or_default();
             if let Some(record) = self.inner.app.state::<AppState>().browser_records().get_mut(&self.inner.label) {

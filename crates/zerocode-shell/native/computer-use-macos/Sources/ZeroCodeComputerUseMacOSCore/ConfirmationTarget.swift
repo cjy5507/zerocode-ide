@@ -35,4 +35,16 @@ public enum ConfirmationTarget {
         let first = raw.split(separator: "\n", maxSplits: 1).first.map(String.init) ?? raw
         return first.hasPrefix("Name:") ? String(first.dropFirst("Name:".count)) : first
     }
+
+    /// What a Return or an Enter would press (§1.5): the focused control and
+    /// its window's default button, a line each — the default button found
+    /// through `button` first, then the focused control's label and the
+    /// button's through `label`, in that order. A verb's key and a reflex
+    /// run's key are read alike (t-120197).
+    public static func defaultButtonLabels<Element>(
+        focused: Element?, window: Element?, button: (Element) -> Element?, label: (Element) -> String?
+    ) -> String? {
+        let found = window.flatMap(button)
+        return labels(focused: focused.flatMap(label), defaultButton: found.flatMap(label))
+    }
 }

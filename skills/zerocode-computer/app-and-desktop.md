@@ -1,8 +1,6 @@
 # One app's window and the whole desktop: every `zerocode-computer` verb
 
-Read this when you act in one app's window (the core loop, `set-value`, `type-text`, `paste-text`, verification) or on the whole desktop with no app named (screen points, `launch`, `window-*`, `clipboard-*`, `find`, `wait-for`, `read`). The text was moved here word for word from the former single-file guide.
-
-Where a paragraph below says "above" or "below", it means the whole guide, which is now split over several files: the table in `SKILL.md` says which file holds what.
+Read this when you act in one app's window (the core loop, `set-value`, `type-text`, `paste-text`, verification) or on the whole desktop with no app named (screen points, `launch`, `window-*`, `clipboard-*`, `find`, `wait-for`, `read`).
 
 ## Core loop
 
@@ -84,7 +82,7 @@ stops there) or `unread` — see `batch-hearing-qa.md`.
 Everything above addresses one app's window. A person also has the whole
 screen, the mouse and the keys wherever they are: launching what is not
 running yet, dragging between two apps, a dialog no app claims. Those are the
-desktop verbs (design: `docs/design/computer-use-full-operator.md`). They
+desktop verbs. They
 work in screen points — the desktop's coordinates, origin at the main
 display's top-left — and a screenshot's `origin` and `scale` say how to read
 a point off the picture (`desktop = origin + pixel / scale`). Inside zo, the

@@ -1,8 +1,6 @@
 # Batch, a window with no tree, hearing, QA scenarios
 
-Read this when you send several known hand steps as one `batch`, drive a window that shows only pixels (a mirrored phone, a remote desktop), listen for a sound, or walk a QA scenario to a `verdict`. The text was moved here word for word from the former single-file guide.
-
-Where a paragraph below says "above" or "below", it means the whole guide, which is now split over several files: the table in `SKILL.md` says which file holds what.
+Read this when you send several known hand steps as one `batch`, drive a window that shows only pixels (a mirrored phone, a remote desktop), listen for a sound, or walk a QA scenario to a `verdict`.
 
 ## Batch — one judgement, many actions
 
@@ -22,8 +20,8 @@ zerocode-computer batch --commands '[["mouse-click","--x","640","--y","412","--f
   `sound-wait` with `--timeout-ms` — gate on what the next step needs, so a
   miss stops the batch. No looks, no launch/quit/open/run, no batch inside.
 - The batch stops at the first refusal and answers every step (`steps`,
-  `refusedAt`, and the refused step's own code — the Recovery list below
-  applies unchanged). Then `observe --diff` and decide from what you see.
+  `refusedAt`, and the refused step's own code — the Recovery list in
+  `SKILL.md` applies unchanged). Then `observe --diff` and decide from what you see.
 - On macOS an element's number lasts until the app removes that control, so a
   step may name one after any other step. On Windows numbers follow the walk: after
   an action or a `wait-for` that looks through an app's elements, name places by
@@ -170,7 +168,7 @@ Recording permission the screenshots use — no new prompt.
 ## QA automation
 
 A QA scenario is a person's sentence (「로그인 → 장바구니 → 결제 직전까지」) and
-you walk it with the verbs above: the built-in browser for web apps, the
+you walk it with the verbs of the surface it is on: the built-in browser for web apps, the
 emulator for mobile, this operator for the desktop — one scenario may mix all
 three. Every action already leaves a step and a frame in the run's evidence
 folder. Assert with `wait-for`/`find`/`read` (their exit code is the

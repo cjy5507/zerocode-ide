@@ -1,5 +1,5 @@
 ---
-name: computer-use
+name: zerocode-computer
 description: Inspect and operate local desktop app windows through ZeroCode when the user asks for computer use, visible app state, clicks, typing, scrolling, or dragging. Route websites to ZeroCode's built-in browser, iOS/Android to its built-in emulator, and terminals, SSH hosts and remote workspaces to its own panes instead of desktop automation.
 ---
 
@@ -84,7 +84,7 @@ naming it (`app_unresponsive`, after about a second).
 
 ## Reference files — open one when its row says so
 
-This file is the short form: the routing above, the roads, the command names, the safety rules and the recovery codes. The long form — procedures, answers, traps — sits in files beside it, moved word for word from the former single-file guide. The safety rules below hold whichever file you open.
+This file is the short form: the routing above, the roads, the command names, the safety rules and the recovery codes. The long form — procedures, answers, traps — sits in files beside it. The safety rules below hold whichever file you open.
 
 | File | Open it when |
 |---|---|
@@ -243,8 +243,10 @@ ladder.
   answer each value comes from. When a door refused the look at a pane, the
   one road is that pane's own door, and `ladder.report` names the code to
   report as a defect.
-- `stopped`: the person stopped it, a guard refused a screen, or the budget
-  ran out (`stepsLeft`). Stop and report as any stop. After `no_look` it is
+- `stopped`: the person stopped it, a guard refused a screen, the next press
+  pays, moves money or deletes (`press_held`: ask the person, never press it
+  by another road), or the budget ran out (`stepsLeft`). Stop and report as
+  any stop. After `no_look` it is
   also a door that refused the look at an app: `ladder.report` names the
   door's code; report it as a defect. When the person took the foreground
   from a background walk (`ladder.refusal` is `background_interrupted`), it
@@ -256,6 +258,11 @@ ladder.
   `ladder.relooked` (press by `element_index`, or by label and role). When
   `ladder.cause` is `window_lost`, zo looked at no other window: find the
   window's id again and walk with it.
+
+A walk's `reason`, in its one-line answer too: `press_held` is above;
+`control_moved` is a control that moved twice before its press, which was not
+sent, so look again and press it yourself; `until_absent` is a judge that said
+done while the `--until` text was not there, so look before you go on.
 
 Without zo's ladder — a device's walk, or `zerocode-computer walk --json`
 called directly — a look that came back with nothing ends the walk on a row
@@ -327,6 +334,7 @@ zerocode-browser click <pane-label> <css>
 zerocode-browser marks <pane-label> [--json]            # number the controls a person could hit (picture: screenshot --marks)
 zerocode-browser click <pane-label> --mark <n>          # use the last marks' revision and pinned number
 zerocode-browser click <pane-label> --mark <n> --settle-later # the next marks finishes the settle
+zerocode-browser click <pane-label> --text <words> [--nth <n>] # the control whose whole name these words are; it looks for itself, so no marks before it; none or several: nothing is pressed and the answer numbers them
 zerocode-browser type <pane-label> <css> <text>
 zerocode-browser type <pane-label> <css> --value-stdin # the value stays on stdin
 zerocode-browser press <pane-label> <key> [css]         # one key, press-key's names (enter, tab, escape, left, shift+tab, cmdorctrl+a, a character), to the focus or to css focused first
@@ -601,7 +609,8 @@ zerocode-computer verdict --pass | verdict --fail --reason "…"        # the QA
 - `screenshot_failed`: grant Screen Recording or retry with `--no-screenshot`.
 - `permission_denied` / `accessibility_error`: use the window's recovery card or
   `permissions --id <id>`, grant the named helper permission, then check again and
-  retry. For a row already on but still denied, use the targeted `--reset` flow above.
+  retry. For a row already on but still denied, use the targeted `--reset` flow in
+  `permissions-windows.md`.
 - `unsupported_capability`: use an advertised action or the built-in browser /
   emulator route where applicable.
 - `secure_input`: a password field — hand it to the person (`handoff`), then

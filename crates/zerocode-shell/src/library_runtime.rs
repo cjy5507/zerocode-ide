@@ -5526,7 +5526,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
         let shipped = |name: &str| zerocode_core::skill_install::bundled_skill(name).unwrap();
-        for name in ["computer-use", "dataviz"] {
+        for name in ["zerocode-computer", "dataviz"] {
             for root in [".agents/skills", ".gemini/skills"] {
                 let dir = home.path().join(root).join(name);
                 std::fs::create_dir_all(&dir).unwrap();
@@ -5537,7 +5537,7 @@ mod tests {
                 .unwrap();
             }
         }
-        let added = home.path().join(".gemini/skills/computer-use");
+        let added = home.path().join(".gemini/skills/zerocode-computer");
         std::fs::write(added.join("notes.md"), "mine").unwrap();
         let ctx = context_of(home.path(), data.path(), &["gemini"]);
         look(&ctx).unwrap();
@@ -5546,7 +5546,7 @@ mod tests {
             "mine",
             "a folder with the person's file went"
         );
-        let asked = &read_ledger(&ctx).skills["computer-use"].pick;
+        let asked = &read_ledger(&ctx).skills["zerocode-computer"].pick;
         assert_eq!(asked.len(), 1, "{asked:?}");
         assert_eq!(asked[0].agent, "gemini");
         assert!(

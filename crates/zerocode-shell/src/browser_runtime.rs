@@ -140,8 +140,9 @@ pub(super) fn browser_pane_of(
 }
 
 /// What a page did, told to the window. `state` is `started` while the wheel
-/// should spin and `finished` when it should stop — the window keeps the
-/// address bar from these rather than asking.
+/// should spin, `finished` when it should stop, and `moved` when the page only
+/// changed its address within its own document — the window keeps the address
+/// bar from these rather than asking.
 #[derive(Clone, Serialize)]
 pub(super) struct BrowserNav {
     pub(super) label: String,
@@ -625,7 +626,7 @@ highlight:function(q,cs){this.clear();if(!q)return;this.query=q;this.cs=cs;var n
 var walker=document.createTreeWalker(document.body||document.documentElement,NodeFilter.SHOW_TEXT,{acceptNode:function(n){if(!n.nodeValue||!n.nodeValue.trim())return NodeFilter.FILTER_REJECT;var pp=n.parentNode;if(!pp)return NodeFilter.FILTER_REJECT;var tg=pp.nodeName;if(tg==='SCRIPT'||tg==='STYLE'||tg==='NOSCRIPT'||tg==='MARK')return NodeFilter.FILTER_REJECT;return NodeFilter.FILTER_ACCEPT;}});
 var nodes=[],n;while((n=walker.nextNode()))nodes.push(n);var cap=2000;
 for(var i=0;i<nodes.length&&this.marks.length<cap;i++){var node=nodes[i],text=node.nodeValue,hay=cs?text:text.toLowerCase();var positions=[],from=0,pos;while((pos=hay.indexOf(needle,from))!==-1&&this.marks.length+positions.length<cap){positions.push(pos);from=pos+needle.length;}if(!positions.length)continue;var parent=node.parentNode;if(!parent)continue;var f=document.createDocumentFragment(),cursor=0;for(var k=0;k<positions.length;k++){var start=positions[k];if(start>cursor)f.appendChild(document.createTextNode(text.slice(cursor,start)));var mk=document.createElement('mark');mk.setAttribute('data-zc-find','');mk.style.cssText='background:#ffe066;color:#000';mk.textContent=text.slice(start,start+needle.length);f.appendChild(mk);this.marks.push(mk);cursor=start+needle.length;}if(cursor<text.length)f.appendChild(document.createTextNode(text.slice(cursor)));parent.replaceChild(f,node);}var self=this;if(!this.observer)this.observer=new MutationObserver(function(){self.dirty=true;});this.observer.observe(document,{subtree:true,childList:true,characterData:true});},
-run:function(q,fwd,cs){if(q!==this.query||cs!==this.cs||this.dirty||(this.observer&&this.observer.takeRecords().length)){this.highlight(q,cs);this.idx=this.marks.length?0:-1;}else if(this.marks.length){this.idx=fwd?(this.idx+1)%this.marks.length:(this.idx-1+this.marks.length)%this.marks.length;}for(var i=0;i<this.marks.length;i++){this.marks[i].style.background=(i===this.idx)?'#ff9f1c':'#ffe066';}if(this.idx>=0){try{this.marks[this.idx].scrollIntoView({block:'center',inline:'nearest'});}catch(e){}}return{count:this.marks.length,index:this.idx>=0?this.idx+1:0};}};}"##;
+run:function(q,fwd,cs){if(q!==this.query||cs!==this.cs||this.dirty||(this.observer&&this.observer.takeRecords().length)){this.highlight(q,cs);this.idx=this.marks.length?0:-1;}else if(this.marks.length){this.idx=fwd?(this.idx+1)%this.marks.length:(this.idx-1+this.marks.length)%this.marks.length;}for(var i=0;i<this.marks.length;i++){this.marks[i].style.background=(i===this.idx)?'#ff9f1c':'#ffe066';}if(this.idx>=0){try{this.marks[this.idx].scrollIntoView({block:'center',inline:'nearest',behavior:'instant'});}catch(e){}}return{count:this.marks.length,index:this.idx>=0?this.idx+1:0};}};}"##;
 
 /// The element-grab installer, injected into a guest page (1-g5).
 ///

@@ -1,8 +1,6 @@
 # Permissions and the Windows differences
 
-Read this when a permission is missing or reads `not-granted`, a helper was rebuilt, or the machine runs Windows. The text was moved here word for word from the former single-file guide.
-
-Where a paragraph below says "above" or "below", it means the whole guide, which is now split over several files: the table in `SKILL.md` says which file holds what.
+Read this when a permission is missing or reads `not-granted`, a helper was rebuilt, or the machine runs Windows.
 
 Use `permissions --id accessibility` or `permissions --id screenshots` to
 request that OS permission and open its exact System Settings list. The person

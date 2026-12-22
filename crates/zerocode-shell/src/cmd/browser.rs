@@ -958,7 +958,7 @@ pub(crate) fn input_report(
         "synthetic-keys" => (
             false,
             Some(
-                "합성 키 이벤트는 isTrusted 검사를 요구하는 페이지에서 거부될 수 있고, 글 넣기·초점 이동·양식 제출 같은 브라우저 기본 동작은 하지 않습니다 — 페이지의 키 처리기만 듣습니다"
+                "합성 키 이벤트는 isTrusted 검사를 요구하는 페이지에서 거부될 수 있고, 글 넣기·초점 이동 같은 브라우저 기본 동작은 하지 않습니다 — 한 줄 칸의 enter만 사람의 Enter처럼 양식을 제출합니다"
                     .to_string(),
             ),
         ),
@@ -1108,23 +1108,109 @@ const zcEncode = (answer, cap = zcEncodeCap) => {
   }
 };
 const zcFail = (code) => zcEncode({ ok: false, code });
+// What an element holds on its own ground: its open shadow root, or the
+// document of a frame this page may read; null for anything else.
+const zcInside = (el) => {
+  if (el.shadowRoot || !/^i?frame$/i.test(el.tagName)) return el.shadowRoot;
+  try { return el.contentDocument; } catch (_) { return null; }
+};
+// What holds the ground an element stands on: its shadow root's host, or the
+// frame that shows its document; null on the page itself.
+const zcHolder = (el) => {
+  const root = el.getRootNode();
+  return root.host || (root.defaultView && root.defaultView.frameElement) || null;
+};
+// The element around another as the page draws it — out of a slot, a shadow
+// root and a frame too — and whether one stands in another by it.
+const zcAround = (el) => el.assignedSlot || el.parentElement || zcHolder(el);
+const zcStandsIn = (el, outer) => {
+  for (let at = el; at; at = zcAround(at)) if (at === outer) return true;
+  return false;
+};
+// Where an element stands on the page's own screen: inside a frame, moved by
+// where the frame stands.
+const zcBox = (el) => {
+  const { left, top, width, height } = el.getBoundingClientRect();
+  let x = left, y = top;
+  for (let view = el.ownerDocument.defaultView; view && view.frameElement; view = view.parent) {
+    const frame = view.frameElement.getBoundingClientRect();
+    x += frame.left + view.frameElement.clientLeft;
+    y += frame.top + view.frameElement.clientTop;
+  }
+  return { left: x, top: y, right: x + width, bottom: y + height, width, height };
+};
+// What is on top at a point of the page's screen, inside frames and shadow
+// roots too.
+const zcHit = (x, y) => {
+  let hit = document.elementFromPoint(x, y);
+  while (hit) {
+    const inside = zcInside(hit);
+    const at = inside && inside !== hit.shadowRoot ? hit.getBoundingClientRect() : null;
+    if (at) { x -= at.left + hit.clientLeft; y -= at.top + hit.clientTop; }
+    const inner = inside && inside.elementFromPoint(x, y);
+    if (!inner || inner === hit || !zcStandsIn(inner, hit)) break;
+    hit = inner;
+  }
+  return hit;
+};
+// Every ground a person sees at once: the page, or one element of it, and
+// inside it each open shadow root and each frame of its own that is drawn.
+const zcRoots = (from = document) => {
+  const roots = [from];
+  for (const root of roots) {
+    for (const el of [...(root.nodeType === 1 ? [root] : []), ...root.querySelectorAll("*")]) {
+      const inside = zcInside(el);
+      if (inside && (inside === el.shadowRoot || zcVisible(el))) roots.push(inside);
+    }
+  }
+  return roots;
+};
+// The texts an element shows: its own, then each ground's inside it — a
+// frame's, and a shadow root's by its children that are drawn, for innerText
+// answers one that is not with every word it holds.
+const zcShown = (element) => {
+  const words = (node) => String((typeof node.innerText === "string" ? node.innerText : node.textContent) || "");
+  const range = document.createRange();
+  const drawn = (node) => { range.selectNodeContents(node); return range.getClientRects().length > 0; };
+  const inside = zcRoots(element).slice(1).map((root) => root.host ? [...root.childNodes].filter(drawn).map(words).join("\n") : words(root.body || root));
+  return [words(element), ...inside].filter((text) => text.trim());
+};
+// The words an element shows. Its own text counts neither what a shadow root
+// draws nor what fills a slot from outside it, so an element built of those is
+// read as it is drawn.
+const zcSaid = (el) => {
+  const built = (one) => one.shadowRoot || one.tagName === "SLOT";
+  if (!built(el) && ![...el.querySelectorAll("*")].some(built)) return el.innerText || el.textContent;
+  const read = (node) => {
+    if (node.nodeType === 3) return node.nodeValue;
+    if (node.nodeType !== 1 || /^(script|style|template)$/i.test(node.tagName)) return "";
+    const style = getComputedStyle(node);
+    if (style.display === "none" || style.visibility === "hidden") return "";
+    const filled = node.tagName === "SLOT" ? node.assignedNodes() : [];
+    const words = [...(filled.length ? filled : (node.shadowRoot || node).childNodes)].map(read).join("");
+    return /^(inline|contents)/.test(style.display) ? words : ` ${words} `;
+  };
+  return read(el);
+};
 // A walk nobody is watching makes no press that pays, moves money or deletes.
 // `held` is sent only with such a walk's presses: the confirmation gate's
 // rows of words, each with its kind. What the control says of itself — its
-// text, a button's value, its label, its title, the alt of a picture in it —
+// text, a button's value, its label, its title, the alt of a picture it is or holds —
 // is read before anything moves, off the button or the link the pressed
 // element stands in; one that says such a word is answered unpressed, with
 // the kind and the words it said. A control that says nothing is not held:
 // this is a net of words, not a proof.
 const zcHeldPress = (element, held) => {
   if (!held || !element) return null;
-  const control = (element.closest && element.closest("button, a, [role=button], input, summary")) || element;
+  let control = element;
+  while (control && !control.matches("button, a, [role=button], input, summary")) control = zcAround(control);
+  control = control || element;
   const named = (node, name) => (node.getAttribute ? node.getAttribute(name) : null);
   const pictures = control.querySelectorAll ? [...control.querySelectorAll("img[alt], [aria-label]")] : [];
   const said = [
-    control.innerText || control.textContent,
+    zcSaid(control),
     /^(button|submit|reset|image)$/i.test(control.type || "") ? control.value : null,
-    named(control, "aria-label"), named(control, "title"),
+    named(control, "aria-label"), named(control, "title"), named(control, "alt"),
     ...pictures.map((part) => named(part, "alt") || named(part, "aria-label")),
   ].filter((words) => typeof words === "string").join(" ").replace(/\s+/g, " ").trim();
   const folded = said.toLowerCase();
@@ -1147,12 +1233,23 @@ const zcSecretField = (element) => !!element && (
 // that was on screen the whole time (a company admin, 2026-09-15: `button.btn-info`
 // twice, the first `display: none`). When every match is hidden the first one
 // is answered with `hidden`, so a caller can still say "not visible" about it.
-const zcSelect = (selector) => {
+//
+// What is no selector as it stands is read as a path: a frame or a shadow
+// root's host, " >> ", what to find in there.
+const zcInto = " >> ";
+const zcSelect = (selector, root = document) => {
   let matches;
   try {
-    matches = document.querySelectorAll(selector);
+    matches = root.querySelectorAll(selector);
   } catch (_) {
-    return { code: "invalid_selector" };
+    const [outer, ...rest] = String(selector).split(zcInto);
+    if (!rest.length) return { code: "invalid_selector" };
+    const holder = zcSelect(outer, root);
+    if (holder.code) return holder;
+    const inside = zcInside(holder.element);
+    if (!inside) return { code: "frame_sealed" };
+    if (holder.hidden && inside !== holder.element.shadowRoot) return { code: "element_not_visible" };
+    return zcSelect(rest.join(zcInto), inside);
   }
   if (!matches.length) return { code: "selector_not_found" };
   for (const element of matches) {
@@ -3352,6 +3449,38 @@ pub(crate) fn find_tally(answer: &serde_json::Value) -> Option<serde_json::Value
     Some(serde_json::json!({ "count": count, "index": index }))
 }
 
+/// `find --count`: how often the words stand in what the page shows — the
+/// text `read` answers, so a phrase a link or a line of the source splits is
+/// one phrase, and words the page folds away are not there. It only reads: a
+/// walk asks between its presses, where a highlight would replace the text
+/// nodes a page writes into later, and a scroll would move the screen the
+/// next look numbers.
+const BROWSER_COUNT_BODY: &str = r#"
+const fold = (words) => String(words || "").replace(/\s+/g, " ").toLowerCase();
+const asked = fold(request.text).trim();
+const count = asked ? zcShown(document.body || document.documentElement).reduce((sum, text) => sum + fold(text).split(asked).length - 1, 0) : 0;
+return zcEncode({ ok: true, value: { count, index: 0 } });
+"#;
+
+pub(crate) async fn automate_count(
+    app: &AppHandle,
+    state: &AppState,
+    label: &str,
+    text: &str,
+) -> Result<Option<serde_json::Value>, BrowserRefusal> {
+    send_after_checks(
+        Ok(()),
+        || browser_pane_of(app, state, label),
+        |(), pane| async move {
+            let request = serde_json::json!({ "text": text });
+            let script = automation_script(&request, BROWSER_COUNT_BODY);
+            let reply = page_json(&pane, script, BROWSER_CALLBACK_DEADLINE).await?;
+            Ok::<_, String>(find_tally(&page_value(reply)?))
+        },
+    )
+    .await
+}
+
 #[tauri::command(async)]
 pub(crate) fn browser_find_clear(
     app: AppHandle,
@@ -3398,7 +3527,8 @@ pub(crate) fn browser_zoom(
 }
 
 /// Scroll the page — to a selector's middle, to the top or the bottom, or
-/// by a delta — and answer where it stands afterwards.
+/// by a delta — and answer where it stands afterwards. A page with nowhere to
+/// go keeps its content in a box or a frame, and that is scrolled instead.
 pub(crate) async fn automate_scroll(
     app: &AppHandle,
     state: &AppState,
@@ -3448,19 +3578,32 @@ const BROWSER_SCROLL_BODY: &str = r#"
 if (request.kind === "selector") {
   const selected = zcSelect(request.selector);
   if (selected.code) return zcFail(selected.code);
-  selected.element.scrollIntoView({ block: "center", inline: "center", behavior: "auto" });
-} else if (request.kind === "top") {
-  window.scrollTo(0, 0);
+  selected.element.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+  return zcEncode({ ok: true, value: { x: Math.round(window.scrollX), y: Math.round(window.scrollY) } });
+}
+// The page moves, or — when it has nowhere to go that way — what a wheel over
+// the middle of the screen would move: a box of it, or a frame's own page.
+const sideways = request.kind === "by" && !Number(request.dy);
+const goes = (el) => (sideways ? el.scrollWidth - el.clientWidth : el.scrollHeight - el.clientHeight) > 1;
+const page = document.scrollingElement || document.documentElement;
+let box = null;
+for (let el = goes(page) ? null : zcHit(window.innerWidth / 2, window.innerHeight / 2); el && !box; el = zcAround(el)) {
+  const wheeled = el === el.ownerDocument.scrollingElement || /^(auto|scroll|overlay)$/.test(getComputedStyle(el)[sideways ? "overflowX" : "overflowY"]);
+  if (wheeled && goes(el)) box = el;
+}
+const at = box || window;
+if (request.kind === "top") {
+  at.scrollTo({ top: 0, left: 0, behavior: "instant" });
 } else if (request.kind === "bottom") {
   const body = document.body ? document.body.scrollHeight : 0;
-  window.scrollTo(0, Math.max(document.documentElement.scrollHeight, body));
+  at.scrollTo({ top: box ? box.scrollHeight : Math.max(document.documentElement.scrollHeight, body), left: 0, behavior: "instant" });
 } else if (request.kind === "page") {
   const direction = request.direction === "up" ? -1 : 1;
-  window.scrollBy(0, direction * Math.max(1, Math.floor(window.innerHeight * request.pagePercent / 100)));
+  at.scrollBy({ top: direction * Math.max(1, Math.floor((box ? box.clientHeight : window.innerHeight) * request.pagePercent / 100)), behavior: "instant" });
 } else {
-  window.scrollBy(Number(request.dx) || 0, Number(request.dy) || 0);
+  at.scrollBy({ left: Number(request.dx) || 0, top: Number(request.dy) || 0, behavior: "instant" });
 }
-return zcEncode({ ok: true, value: { x: Math.round(window.scrollX), y: Math.round(window.scrollY) } });
+return zcEncode({ ok: true, value: { x: Math.round(box ? box.scrollLeft : window.scrollX), y: Math.round(box ? box.scrollTop : window.scrollY) } });
 "#;
 
 /// The door's budget for a fact the WINDOW makes true — a pane appearing
@@ -3969,7 +4112,8 @@ pub(crate) fn network_lines(take: &RingTake) -> String {
     out
 }
 
-/// Read visible text from the document or a selector. A selector read also
+/// Read visible text from the document or a selector, and after it the text
+/// its frames and open shadow roots show. A selector read also
 /// returns a reduced DOM copy; it never returns live form values or arbitrary
 /// attributes from the logged-in page.
 pub(crate) async fn automate_read(
@@ -4010,8 +4154,7 @@ const selected = request.selector === null
   : zcSelect(request.selector);
 if (selected.code) return zcFail(selected.code);
 const element = selected.element;
-const visibleText = typeof element.innerText === "string" ? element.innerText : element.textContent;
-const whole = String(visibleText || "");
+const whole = zcShown(element).join("\n\n");
 const value = {{
   title: String(document.title || "").slice(0, {BROWSER_TITLE_CAP}),
   url: zcSafeUrl(location.href).slice(0, {BROWSER_URL_CAP}),
@@ -4114,9 +4257,9 @@ async fn press(
 ) -> Result<BrowserInputReport, BrowserRefusal> {
     checked_selector(selector).map_err(BrowserRefusal::Unsent)?;
     let mut request = serde_json::json!({ "selector": selector });
-    // On a walk nobody is watching the page is told which words hold a press
-    // back (`confirm::held_by_an_unwatched_walk`); any other press carries none.
-    if let Some(held) = crate::computer_use::confirm::held_by_an_unwatched_walk() {
+    // On a walk the page is told which words hold a press back
+    // (`confirm::held_on_this_walk`); any other press carries none.
+    if let Some(held) = crate::computer_use::confirm::held_on_this_walk() {
         request["held"] = held;
     }
     let body = match expect {
@@ -4170,36 +4313,38 @@ if (expect && expect.value !== null && zcValueDigest(element) !== expect.value) 
 // watching (`zcHeldPress`) — judged before the control is so much as scrolled to.
 const heldPress = zcHeldPress(element, request.held);
 if (heldPress) return heldPress;
-element.scrollIntoView({ block: "center", inline: "center", behavior: "auto" });
+element.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
 if (!zcVisible(element)) return zcFail("element_not_visible");
 if (element.matches && element.matches(":disabled")) return zcFail("element_disabled");
-const rect = element.getBoundingClientRect();
-const clientX = rect.left + rect.width / 2;
-const clientY = rect.top + rect.height / 2;
-const hit = document.elementFromPoint(clientX, clientY);
-if (hit && hit !== element && !element.contains(hit)) return zcFail("element_obscured");
+const rect = zcBox(element);
+const hit = zcHit(rect.left + rect.width / 2, rect.top + rect.height / 2);
+// Bare words that fill a slot are hit as their host, which holds the element.
+if (hit && !zcStandsIn(hit, element) && !(hit.shadowRoot && zcStandsIn(element, hit))) return zcFail("element_obscured");
 // The settle's watch stands before the first event, so the press's own
 // changes are the first it sees.
 if (expect) zcSettleWatch(expect.watch);
-const common = { bubbles: true, cancelable: true, composed: true, view: window,
-  clientX, clientY, button: 0, buttons: 0 };
-if (typeof PointerEvent === "function") {
-  element.dispatchEvent(new PointerEvent("pointerover", { ...common, pointerId: 1, pointerType: "mouse" }));
-  element.dispatchEvent(new PointerEvent("pointerenter", { ...common, pointerId: 1, pointerType: "mouse", bubbles: false }));
-  element.dispatchEvent(new PointerEvent("pointerdown", { ...common, buttons: 1, pointerId: 1, pointerType: "mouse" }));
+// The events are the element's own window's, at a point of its own viewport: a frame's are not the page's.
+const view = element.ownerDocument.defaultView;
+const own = element.getBoundingClientRect();
+const common = { bubbles: true, cancelable: true, composed: true, view,
+  clientX: own.left + own.width / 2, clientY: own.top + own.height / 2, button: 0, buttons: 0 };
+if (typeof view.PointerEvent === "function") {
+  element.dispatchEvent(new view.PointerEvent("pointerover", { ...common, pointerId: 1, pointerType: "mouse" }));
+  element.dispatchEvent(new view.PointerEvent("pointerenter", { ...common, pointerId: 1, pointerType: "mouse", bubbles: false }));
+  element.dispatchEvent(new view.PointerEvent("pointerdown", { ...common, buttons: 1, pointerId: 1, pointerType: "mouse" }));
 }
-element.dispatchEvent(new MouseEvent("mouseover", common));
-element.dispatchEvent(new MouseEvent("mouseenter", { ...common, bubbles: false }));
-element.dispatchEvent(new MouseEvent("mousedown", { ...common, buttons: 1 }));
+element.dispatchEvent(new view.MouseEvent("mouseover", common));
+element.dispatchEvent(new view.MouseEvent("mouseenter", { ...common, bubbles: false }));
+element.dispatchEvent(new view.MouseEvent("mousedown", { ...common, buttons: 1 }));
 if (typeof element.focus === "function") element.focus({ preventScroll: true });
-if (typeof PointerEvent === "function") {
-  element.dispatchEvent(new PointerEvent("pointerup", { ...common, buttons: 0, pointerId: 1, pointerType: "mouse" }));
+if (typeof view.PointerEvent === "function") {
+  element.dispatchEvent(new view.PointerEvent("pointerup", { ...common, buttons: 0, pointerId: 1, pointerType: "mouse" }));
 }
-element.dispatchEvent(new MouseEvent("mouseup", { ...common, buttons: 0 }));
+element.dispatchEvent(new view.MouseEvent("mouseup", { ...common, buttons: 0 }));
 if (typeof element.click === "function") {
   element.click();
 } else {
-  element.dispatchEvent(new MouseEvent("click", { ...common, detail: 1 }));
+  element.dispatchEvent(new view.MouseEvent("click", { ...common, detail: 1 }));
 }
 return zcEncode({ ok: true, value: { method: "dom-activation",
   rect: [rect.left, rect.top, rect.width, rect.height], dpr: window.devicePixelRatio,
@@ -4230,11 +4375,16 @@ pub(crate) async fn automate_press(
         checked,
         || browser_pane_of(app, state, label),
         |keys, pane| async move {
-            let request = serde_json::json!({
+            let mut request = serde_json::json!({
                 "selector": press.selector,
                 "writes": keys.writes.as_str(),
                 "press": keys,
+                "keysOnly": !crate::computer_use::confirm::enter_sends(),
             });
+            // As a press by selector (`press`): held on a walk.
+            if let Some(held) = crate::computer_use::confirm::held_on_this_walk() {
+                request["held"] = held;
+            }
             let reply = page_json(
                 &pane,
                 automation_script(&request, KEY_PRESS_BODY),
@@ -4263,8 +4413,8 @@ pub(crate) async fn automate_click_at(
                 "x": point.x,
                 "y": point.y,
             });
-            // As a press by selector (`press`): held on a walk nobody watches.
-            if let Some(held) = crate::computer_use::confirm::held_by_an_unwatched_walk() {
+            // As a press by selector (`press`): held on a walk.
+            if let Some(held) = crate::computer_use::confirm::held_on_this_walk() {
                 request["held"] = held;
             }
             let reply = page_json(
@@ -4324,8 +4474,23 @@ const secureField = zcSecretField(target);
 if (request.writes !== "nothing" && secureField) {
   return zcEncode({ ok: true, value: { method: "held", secureField } });
 }
+// A key a script sends does nothing by itself, so what a person's Enter does in
+// a one-line field when the page leaves the key alone is done below: the form's
+// first submit button is pressed, or, with none and no other such field, the
+// form is sent. That button is read before the first key: on a walk, one that
+// says it pays is held as a press on it is (`zcHeldPress`). A recording's Enter
+// is its keys alone (`enter_sends`).
+const press = request.press;
+const oneLine = (el) => String(el.tagName).toLowerCase() === "input"
+  && /^(text|search|tel|url|email|password|date|month|week|time|datetime-local|number)$/.test(el.type);
+const form = !request.keysOnly && press.key.key === "Enter" && !press.held.length && oneLine(target)
+  ? target.form : null;
+const button = form && [...form.getRootNode().querySelectorAll("button, input")]
+  .find((el) => el.form === form && /^(submit|image)$/.test(el.type));
+const heldPress = button && zcHeldPress(button, request.held);
+if (heldPress) return heldPress;
 if (request.selector !== null) {
-  target.scrollIntoView({ block: "center", inline: "center", behavior: "auto" });
+  target.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
   if (typeof target.focus === "function") target.focus({ preventScroll: true });
 }
 const pinned = request.selector !== null && zcFocused().element !== target;
@@ -4342,13 +4507,13 @@ const send = (type, one, charCode) => {
   }
   return at.dispatchEvent(event);
 };
-const press = request.press;
 for (const held of press.held) {
   flags[held.flag] = true;
   send("keydown", held, 0);
 }
-const heard = send("keydown", press.key, 0);
-if (heard && press.text) send("keypress", press.key, press.text);
+const heard = send("keydown", press.key, 0) && (!press.text || send("keypress", press.key, press.text));
+if (heard && button) button.click();
+else if (heard && form && [...form.elements].filter(oneLine).length === 1) form.requestSubmit();
 send("keyup", press.key, 0);
 for (const held of [...press.held].reverse()) {
   flags[held.flag] = false;
@@ -4448,10 +4613,11 @@ return zcEncode({ ok: true, value: { method: "dom-point",
 // than trusting or copying a page's own judgment.
 
 use zerocode_core::agent_browser::{
-    AT_MS_KEY, BROWSER_MARKABLE, BROWSER_PARSE_WAIT_MS, BROWSER_SETTLE_BUSY, BROWSER_SETTLE_MS,
-    BROWSER_SETTLE_QUIET_MS, BrowserFace, BrowserLookPin, BrowserMark, BrowserRemeasure,
-    BrowserRemeasureContext, Settle, SettleFacts, SettleWhy, look_still_holds, number_marks,
-    numbered_faces, settle_verdict, settle_wait_ms,
+    AT_MS_KEY, BROWSER_MARKABLE, BROWSER_PARSE_WAIT_MS, BROWSER_PLAIN_SCAN_CAP,
+    BROWSER_PLAIN_WORD_CAP, BROWSER_SETTLE_BUSY, BROWSER_SETTLE_MS, BROWSER_SETTLE_QUIET_MS,
+    BrowserFace, BrowserLookPin, BrowserMark, BrowserRemeasure, BrowserRemeasureContext, Settle,
+    SettleFacts, SettleWhy, look_still_holds, number_marks, numbered_faces, settle_verdict,
+    settle_wait_ms,
 };
 use zerocode_core::computer_use_protocol::cache;
 
@@ -4463,12 +4629,14 @@ use zerocode_core::computer_use_protocol::cache;
 /// numbers outside the page.
 pub(crate) const BROWSER_MARK_HELPERS: &str = r##"
 const zcMarkTag = (el) => String(el.tagName || "").toLowerCase();
+const zcMarkBox = (el) => zcMarkTag(el) === "input" && /^(checkbox|radio)$/i.test(el.type);
 const zcMarkRole = (el) => {
   const explicit = el.getAttribute && el.getAttribute("role");
   if (explicit && explicit.trim()) return explicit.trim();
   const tag = zcMarkTag(el);
   const type = String((el.getAttribute && el.getAttribute("type")) || "").toLowerCase();
-  if (tag === "a" && el.hasAttribute("href")) return "link";
+  if (tag === "a") return "link";
+  if (tag === "label" && el.control) return zcMarkRole(el.control);
   if (tag === "button") return "button";
   if (tag === "select") return "combobox";
   if (tag === "textarea") return "textbox";
@@ -4485,37 +4653,53 @@ const zcMarkName = (el) => {
   const secret = zcSecretField(el);
   const aria = el.getAttribute && el.getAttribute("aria-label");
   if (aria && aria.trim()) return aria.trim();
-  const text = secret ? "" : String(el.innerText || el.textContent || "").trim();
+  const text = secret ? "" : String(zcSaid(el) || "").trim();
   if (text) return text;
+  // A box's value is the form's code for it, not what a person reads beside it.
+  if (zcMarkBox(el)) {
+    const beside = zcNameOf(el).replace(/\s+/g, " ").trim();
+    if (beside) return beside;
+  }
   if (!secret && "value" in el && el.value) return String(el.value);
   const title = el.getAttribute && el.getAttribute("title");
   if (title && title.trim()) return title.trim();
+  // A control that shows only a picture says what the picture says: the words `zcHeldPress` reads too.
+  const pictured = [el, ...el.querySelectorAll("img[alt], [aria-label]")]
+    .map((part) => part.getAttribute("alt") || part.getAttribute("aria-label") || "").join(" ").replace(/\s+/g, " ").trim();
+  if (pictured) return pictured;
   const placeholder = el.getAttribute && el.getAttribute("placeholder");
   if (placeholder && placeholder.trim()) return placeholder.trim();
   return "";
 };
 const zcMarkSelector = (el) => {
-  if (el.id) return "#" + CSS.escape(el.id);
   const parts = [];
   let node = el;
   while (node && node.nodeType === 1 && parts.length < 20) {
-    if (node.id) { parts.unshift("#" + CSS.escape(node.id)); break; }
+    // A form with a field named id answers that field for `node.id`.
+    const id = node.getAttribute("id");
+    if (id) { parts.unshift("#" + CSS.escape(id)); break; }
     let segment = zcMarkTag(node);
-    const parent = node.parentElement;
+    const parent = node.parentNode;
     if (parent) {
       const siblings = [...parent.children].filter((child) => child.tagName === node.tagName);
       if (siblings.length > 1) segment += ":nth-of-type(" + (siblings.indexOf(node) + 1) + ")";
     }
     parts.unshift(segment);
-    if (!parent || node === document.body) break;
-    node = parent;
+    if (parent && parent.host) parts.unshift(":host");
+    if (node === document.body) break;
+    node = node.parentElement;
   }
   return parts.join(" > ");
 };
+// The path `zcSelect` finds a control by: through what holds it to its selector.
+const zcMarkPath = (el) => {
+  const holder = zcHolder(el);
+  return (holder ? zcMarkPath(holder) + zcInto : "") + zcMarkSelector(el);
+};
 const zcMarkFace = (el) => {
-  const r = el.getBoundingClientRect();
+  const r = zcBox(el);
   return { tag: zcMarkTag(el), role: zcMarkRole(el), label: zcMarkName(el),
-    selector: zcMarkSelector(el), x: r.left, y: r.top, width: r.width, height: r.height };
+    selector: zcMarkPath(el), x: r.left, y: r.top, width: r.width, height: r.height };
 };
 // ---- What a look reads beside its numbers (t-6721) ----
 // A text cut at `cap` on a whole character — never half a surrogate pair,
@@ -4543,11 +4727,13 @@ const zcLabelWords = (label) => {
 };
 // An element's name in the order a reader takes it: the elements it is
 // labelled by, its own label, the labels that name it, a table's caption,
-// its title — each looked up in the element's own document (a frame's).
+// its title — each looked up on the element's own ground (a frame's document,
+// a shadow root).
 const zcNameOf = (el) => {
   const by = el.getAttribute("aria-labelledby");
   if (by) {
-    const words = by.split(/\s+/).map((id) => (el.ownerDocument || document).getElementById(id)).filter(Boolean)
+    const ground = el.isConnected ? el.getRootNode() : document;
+    const words = by.split(/\s+/).map((id) => ground.getElementById(id)).filter(Boolean)
       .map((node) => node.textContent).join(" ");
     if (words.trim()) return words;
   }
@@ -4568,13 +4754,19 @@ const zcNear = (el, field) => {
     || (el.ownerDocument || document).querySelector("h1");
   return heading ? heading.textContent : "";
 };
+// A field a person searches with: its page declares it, or a one-line field's
+// own name or words say it — a longer one's may be about a search it replies to.
+const zcSearches = (el, says) => {
+  if (el.type === "search" || zcMarkRole(el) === "searchbox" || el.enterKeyHint === "search"
+    || el.closest('search,[role="search"]')) return true;
+  const own = [el.name, el.id, el.getAttribute("placeholder"), zcNameOf(el)].join(" ").toLowerCase().replaceAll("research", "");
+  return zcMarkTag(el) === "input" && (says.names.includes(el.name) || says.words.some((word) => own.includes(word)));
+};
 // A numbered control read as a field — its kind, whether it holds a secret,
 // its words and what it holds (never a secret's) under the question's keys —
 // with the digest the look's pin keeps; `null` for a control that is no field.
 const zcFieldFacts = (el, request) => {
-  const input = el instanceof HTMLInputElement;
-  const area = el instanceof HTMLTextAreaElement;
-  const select = el instanceof HTMLSelectElement;
+  const [input, area, select] = ["input", "textarea", "select"].map((tag) => zcMarkTag(el) === tag);
   const editable = !input && !area && !select && el.isContentEditable;
   if ((!input && !area && !select && !editable) || zcMarkRole(el) === "button") return null;
   const keys = request.keys;
@@ -4591,6 +4783,7 @@ const zcFieldFacts = (el, request) => {
       [keys.placeholder]: zcWords(el.getAttribute("placeholder"), request.wordCap),
       [keys.near]: zcWords(zcNear(el, request.field), request.wordCap),
       [keys.value]: secret ? "" : zcCut(held, request.valueCap),
+      [keys.search]: !secret && zcSearches(el, request.field.search),
     },
     digest: zcValueDigest(el),
   };
@@ -4598,16 +4791,16 @@ const zcFieldFacts = (el, request) => {
 // The containers, pictures and rows on screen a goal may be about — none
 // inside the page's chrome — each by its own words and the selector a caller
 // finds it by, at most the question's cap of each, in document order.
-const zcObserved = (request) => {
+const zcObserved = (request, roots) => {
   const keys = request.keys, table = request.observed, cap = request.wordCap;
   const vw = window.innerWidth, vh = window.innerHeight;
   const chrome = table.chrome.join(",");
   const rowsOf = table.rows.join(",");
   const gather = (selectors, read) => {
     const found = [];
-    for (const el of document.querySelectorAll(selectors.join(","))) {
+    for (const el of roots.flatMap((root) => [...root.querySelectorAll(selectors.join(","))])) {
       if (found.length >= table.cap) break;
-      const r = el.getBoundingClientRect();
+      const r = zcBox(el);
       if (!(r.width > 0 && r.height > 0)) continue;
       if (r.bottom <= 0 || r.right <= 0 || r.top >= vh || r.left >= vw) continue;
       if (el.closest(chrome) || !zcVisible(el)) continue;
@@ -4622,24 +4815,26 @@ const zcObserved = (request) => {
       const count = el.querySelectorAll(rowsOf).length;
       return count ? { [keys.label]: zcWords(zcNameOf(el), cap),
         [keys.role]: el.getAttribute("role") || implicit[zcMarkTag(el)] || zcMarkTag(el),
-        [keys.count]: count, [keys.selector]: zcMarkSelector(el) } : null;
+        [keys.count]: count, [keys.selector]: zcMarkPath(el) } : null;
     }),
     [keys.images]: gather(table.images, (el, r) => Math.min(r.width, r.height) < table.imageMinPx ? null
       : { [keys.alt]: zcWords(el.getAttribute("alt") || zcNameOf(el), cap),
         [keys.width]: Math.round(r.width), [keys.height]: Math.round(r.height),
-        [keys.selector]: zcMarkSelector(el) }),
+        [keys.selector]: zcMarkPath(el) }),
     [keys.rows]: gather(table.rows, (el) => {
       const text = zcWords(el.innerText, cap);
-      return text ? { [keys.text]: text, [keys.selector]: zcMarkSelector(el) } : null;
+      return text ? { [keys.text]: text, [keys.selector]: zcMarkPath(el) } : null;
     }),
   };
 };
 "##;
 
-/// The `marks` walk: every markable control in the viewport, in document
-/// order, with whether a person could hit it — `elementFromPoint` at its
+/// The `marks` walk: every markable control in the viewport — those that
+/// declare a kind, and those that only look pressable — in document
+/// order, inside the frames of the page's own origin and its open shadow
+/// roots too, with whether a person could hit it — what is on top at its
 /// centre is it, a child of it, or an ancestor around it, never a different
-/// control on top (the obscured-element rule of
+/// control (the obscured-element rule of
 /// [[a-mark-presses-only-what-a-person-could-hit]]) — and, in the same pass
 /// (t-6721), each hittable field's words and value and the containers,
 /// images and rows on screen, with the document they were all read in.
@@ -4651,46 +4846,105 @@ const zcObserved = (request) => {
 /// moves on every read is refused whole (`document_moving`) rather than
 /// answered in two states.
 pub(crate) const BROWSER_MARKS_BODY: &str = r#"
-const readPass = () => {
-  const seen = document.querySelectorAll(request.selectors.join(","));
+const declared = request.selectors.join(",");
+// The controls on screen that declare no kind, by what a person sees of them:
+// the label over a box no press would reach (`CLICK_BODY`'s own test), in that
+// box's place, and the outermost element that shows a pointer its surroundings
+// do not, has words, and neither stands inside a declared control nor holds one.
+const plainControls = (roots, controls) => {
+  const vw = window.innerWidth, vh = window.innerHeight;
+  const pointer = (el) => getComputedStyle(el).cursor === "pointer";
+  const reached = (el) => {
+    const r = zcBox(el);
+    return hittable(el) && zcStandsIn(zcHit(r.left + r.width / 2, r.top + r.height / 2), el);
+  };
+  const holders = new Set();
+  for (const one of controls) for (let at = zcAround(one); at && !holders.has(at); at = zcAround(at)) holders.add(at);
+  const within = (el) => {
+    for (let at = zcAround(el); at; at = zcAround(at)) if (at.matches(declared)) return true;
+    return false;
+  };
+  const plain = [], replaced = new Set();
+  let scanned = 0;
+  for (const el of roots.flatMap((root) => root === document && !root.body ? [] : [...(root.body || root).querySelectorAll("*")])) {
+    if ((scanned += 1) > request.scanCap) break;
+    const r = zcBox(el);
+    if (!(r.width > 0 && r.height > 0)) continue;
+    if (r.bottom <= 0 || r.right <= 0 || r.top >= vh || r.left >= vw) continue;
+    if (el.matches(declared)) continue;
+    const named = zcMarkTag(el) === "label" ? el.control : null;
+    const wanted = named ? zcMarkBox(named) && !named.matches(":disabled") && !reached(named)
+      : pointer(el) && !pointer(zcAround(el)) && !within(el) && !holders.has(el);
+    if (!wanted || !hittable(el)) continue;
+    const words = zcMarkName(el);
+    if (!words || words.length > request.plainWordCap) continue;
+    plain.push(el);
+    if (named) replaced.add(named);
+  }
+  return { plain, replaced };
+};
+// Whether a person could hit the element at its centre.
+const hittable = (el) => {
+  const r = zcBox(el);
+  const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+  if (!(r.width > 0 && r.height > 0 && cx >= 0 && cy >= 0 && cx < window.innerWidth && cy < window.innerHeight)) return false;
+  // What is around a frame is on top where the frame's own edge cuts the element off.
+  const top = zcHit(cx, cy);
+  return !!top && (zcStandsIn(top, el) || (top.ownerDocument === el.ownerDocument && zcStandsIn(el, top)));
+};
+// The page's order: on one ground the document's own, and what a host or a
+// frame holds stands right after it.
+const inOrder = (one, other) => {
+  const path = (el) => { const at = [el]; for (let up = zcHolder(el); up; up = zcHolder(up)) at.unshift(up); return at; };
+  const [a, b] = one.getRootNode() === other.getRootNode() ? [[one], [other]] : [path(one), path(other)];
+  let at = 0;
+  while (a[at] && a[at] === b[at]) at += 1;
+  if (!a[at] || !b[at]) return a.length - b.length;
+  return a[at].compareDocumentPosition(b[at]) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1;
+};
+const readPass = (roots) => {
+  const controls = roots.flatMap((root) => [...root.querySelectorAll(declared)]);
+  const { plain, replaced } = plainControls(roots, controls);
+  const seen = [...controls, ...plain].filter((el) => !replaced.has(el)).sort(inOrder);
   const vw = window.innerWidth, vh = window.innerHeight;
   const faces = [];
   const fields = [];
   for (const el of seen) {
     if (el.matches && el.matches('[contenteditable="false"]')) continue;
-    const r = el.getBoundingClientRect();
+    const r = zcBox(el);
     if (!(r.width > 0 && r.height > 0)) continue;
     if (r.bottom <= 0 || r.right <= 0 || r.top >= vh || r.left >= vw) continue;
     const face = zcMarkFace(el);
-    const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
-    let hit = false;
-    if (cx >= 0 && cy >= 0 && cx < vw && cy < vh) {
-      const top = document.elementFromPoint(cx, cy);
-      hit = !!top && (top === el || el.contains(top) || top.contains(el));
-    }
+    const hit = hittable(el);
     face.hit = hit;
     const field = hit ? zcFieldFacts(el, request) : null;
-    if (field) {
-      face.field = field.facts;
-      face.valueDigest = field.digest;
-      fields.push([el, field.digest]);
+    if (field) face.field = field.facts;
+    // Inside a frame every control is pinned to the frame's page.
+    if (field || (hit && el.ownerDocument !== document)) {
+      face.valueDigest = zcValueDigest(el);
+      fields.push([el, face.valueDigest]);
     }
     faces.push(face);
   }
-  return { faces, fields, observed: zcObserved(request),
+  return { faces, fields, observed: zcObserved(request, roots),
     viewport: { width: vw, height: vh, dpr: window.devicePixelRatio || 1 } };
 };
 const changes = new MutationObserver(() => {});
-changes.observe(document, { subtree: true, childList: true, characterData: true, attributes: true });
 let answer = null;
 for (let pass = 0; pass < 2 && answer === null; pass += 1) {
+  const roots = zcRoots();
+  for (const root of roots) changes.observe(root, { subtree: true, childList: true, characterData: true, attributes: true });
   changes.takeRecords();
   const epoch = zcEpoch();
-  const read = readPass();
+  const read = readPass(roots);
   const moved = changes.takeRecords().length > 0 || zcEpoch() !== epoch
     || read.fields.some(([el, digest]) => zcValueDigest(el) !== digest);
   if (!moved) {
+    // A page a script draws is parsed before it shows anything to press.
+    const undrawn = !read.faces.some((face) => face.hit)
+      && Date.now() - performance.timing.domInteractive < request.parseWait;
     answer = { faces: read.faces, viewport: read.viewport, loading: document.readyState === "loading",
+      arriving: undrawn || zcArriving(roots, document[Symbol.for(request.watch)], request.parseWait),
       snapshot: { [request.keys.epoch]: epoch, ...read.observed } };
   }
 }
@@ -4704,7 +4958,7 @@ return zcEncode({ ok: true, value: answer }, request.answerCap);
 /// document it stands in and the digest of what it holds (t-6721). A
 /// selector that resolves to nothing answers `found: false`.
 pub(crate) const BROWSER_REMEASURE_BODY: &str = r#"
-const el = document.querySelector(request.selector);
+const el = zcSelect(request.selector).element;
 if (!el) return zcEncode({ ok: true, value: { found: false } });
 const face = zcMarkFace(el);
 face.found = true;
@@ -4829,8 +5083,10 @@ const FACE_VALUE_DIGEST_KEY: &str = "valueDigest";
 const FACE_FIELD_MASKED_KEY: &str = "masked";
 /// The key the page answers what it read beside its numbers under.
 const LOOK_SNAPSHOT_KEY: &str = "snapshot";
-/// Whether the look read a document still being parsed ([`read_parsed`]).
+/// Whether the look read a document still being parsed, and whether it or a
+/// frame on it is still to show anything to press ([`read_parsed`]).
 const LOOK_LOADING_KEY: &str = "loading";
+const LOOK_ARRIVING_KEY: &str = "arriving";
 
 /// Read the page's marks answer into a look: the faces numbered by the core
 /// (`number_marks`), each hittable field's words carried over to the number
@@ -4912,12 +5168,16 @@ pub(crate) fn marks_request() -> serde_json::Value {
     use zerocode_core::agent_browser::{
         BROWSER_FIELD_HEADINGS, BROWSER_FIELD_REGIONS, BROWSER_OBSERVED_CHROME,
         BROWSER_OBSERVED_CONTAINERS, BROWSER_OBSERVED_IMAGE_MIN_PX, BROWSER_OBSERVED_IMAGES,
-        BROWSER_OBSERVED_ROWS,
+        BROWSER_OBSERVED_ROWS, BROWSER_SEARCH_NAMES, BROWSER_SEARCH_WORDS,
     };
     use zerocode_core::screen_action::{OBSERVED_CHAR_CAP, Observe, snapshot};
     serde_json::json!({
         "selectors": BROWSER_MARKABLE,
+        "scanCap": BROWSER_PLAIN_SCAN_CAP,
+        "plainWordCap": BROWSER_PLAIN_WORD_CAP,
         "answerCap": BROWSER_CALLBACK_CAP,
+        "watch": settle_watch(),
+        "parseWait": BROWSER_PARSE_WAIT_MS,
         "keys": {
             "epoch": snapshot::EPOCH_KEY,
             "kind": snapshot::FIELD_KIND_KEY,
@@ -4926,6 +5186,7 @@ pub(crate) fn marks_request() -> serde_json::Value {
             "placeholder": snapshot::FIELD_PLACEHOLDER_KEY,
             "near": snapshot::FIELD_NEAR_KEY,
             "value": snapshot::FIELD_VALUE_KEY,
+            "search": snapshot::FIELD_SEARCH_KEY,
             "role": snapshot::ROLE_KEY,
             "count": snapshot::COUNT_KEY,
             "alt": snapshot::ALT_KEY,
@@ -4945,7 +5206,11 @@ pub(crate) fn marks_request() -> serde_json::Value {
             "cap": zerocode_core::jev::SCREEN_CANDIDATE_CAP,
             "imageMinPx": BROWSER_OBSERVED_IMAGE_MIN_PX,
         },
-        "field": { "regions": BROWSER_FIELD_REGIONS, "headings": BROWSER_FIELD_HEADINGS },
+        "field": {
+            "regions": BROWSER_FIELD_REGIONS,
+            "headings": BROWSER_FIELD_HEADINGS,
+            "search": { "names": BROWSER_SEARCH_NAMES, "words": BROWSER_SEARCH_WORDS },
+        },
         "wordCap": OBSERVED_CHAR_CAP,
         "valueCap": zerocode_core::type_value::asked().value_char_cap,
     })
@@ -5124,13 +5389,16 @@ fn still_parsing(page: &serde_json::Value) -> bool {
     page.get(LOOK_LOADING_KEY) == Some(&serde_json::Value::Bool(true))
 }
 
-/// Read a page's look with `read` until its document is parsed, or until
-/// [`BROWSER_PARSE_WAIT_MS`] is spent: then the last page read answers as it
-/// stands. A document still being parsed may not have drawn its controls yet.
-/// `waited` is the document an earlier look already waited out: one that shows
-/// controls is not waited for twice, so a page that streams on and on costs a
-/// walk its wait once. Each read is handed the time it may take, and only a
-/// first read that fails is refused.
+/// Read a page's look with `read` until its document is parsed and it and its
+/// frames show their pages, or until [`BROWSER_PARSE_WAIT_MS`] is spent: then
+/// the last page read answers as it stands. A document still being parsed may
+/// not have drawn its controls yet, one its script draws has none right after
+/// it, and a frame on its way still shows its old ones. `waited` is the
+/// document an earlier look already waited out: one that shows controls is not
+/// waited for twice, so a page that streams on and on costs a walk its wait
+/// once. A frame goes from page to page inside one document, and the page
+/// itself says when each has had its wait. Each read is handed the time it may
+/// take, and only a first read that fails is refused.
 pub(crate) async fn read_parsed<R, RF>(
     waited: Option<&str>,
     mut read: R,
@@ -5149,7 +5417,8 @@ where
             && page["faces"]
                 .as_array()
                 .is_some_and(|faces| !faces.is_empty());
-        if spent || !still_parsing(&page) || left().is_zero() {
+        let arriving = page.get(LOOK_ARRIVING_KEY) == Some(&serde_json::Value::Bool(true));
+        if !(arriving || (still_parsing(&page) && !spent)) || left().is_zero() {
             return Ok(page);
         }
         tokio::time::sleep(Duration::from_millis(BROWSER_SETTLE_QUIET_MS).min(left())).await;
@@ -5343,6 +5612,7 @@ async fn settle_after_press(pane: &BrowserPane, epoch: &str, since: Option<f64>)
         &serde_json::json!({
             "watch": settle_watch(),
             "busy": BROWSER_SETTLE_BUSY.join(","),
+            "parseWait": BROWSER_PARSE_WAIT_MS,
         }),
         &format!("{BROWSER_OBSERVE_HELPERS}\n{BROWSER_SETTLE_BODY}"),
     );
@@ -5415,6 +5685,95 @@ pub(crate) async fn automate_click_mark_later(
     .await;
     report.settle = settle;
     Ok((report, look))
+}
+
+/// `click <label> --text <words> [--nth <n>]`: the press by number
+/// ([`automate_click_mark`]) of the one control so named on the look the door
+/// made for it ([`press_named`]).
+pub(crate) async fn automate_click_named(
+    app: &AppHandle,
+    state: &AppState,
+    label: &str,
+    words: &str,
+    nth: Option<usize>,
+) -> Result<BrowserInputReport, BrowserRefusal> {
+    press_named(
+        || mark_named(label, words, nth),
+        |mark| automate_click_mark(app, state, label, mark),
+        || async { automate_marks(app, state, label).await.map(drop) },
+    )
+    .await
+}
+
+/// A press by name, apart from the window: `choose` names the number to press
+/// on the last look. A control that moved or changed between that look and its
+/// press — a page still arranging itself as it opens — was sent nothing, so
+/// the page is looked at once more and the name chosen again. Any other
+/// answer, a press whose end nobody heard above all, stands as it is.
+pub(crate) async fn press_named<T, P, PF, L, LF>(
+    choose: impl Fn() -> Result<usize, String>,
+    press: P,
+    look: L,
+) -> Result<T, BrowserRefusal>
+where
+    P: Fn(usize) -> PF,
+    PF: std::future::Future<Output = Result<T, BrowserRefusal>>,
+    L: FnOnce() -> LF,
+    LF: std::future::Future<Output = Result<(), String>>,
+{
+    use zerocode_core::computer_use_protocol::marks::PIN_BROKEN_SAID;
+    let named = || choose().map_err(BrowserRefusal::Unsent);
+    match press(named()?).await {
+        Err(BrowserRefusal::Unsent(why)) if why.contains(PIN_BROKEN_SAID) => {}
+        answered => return answered,
+    }
+    look().await.map_err(BrowserRefusal::Unsent)?;
+    press(named()?).await
+}
+
+/// The number a name presses by on the pane's last marks.
+fn mark_named(label: &str, words: &str, nth: Option<usize>) -> Result<usize, String> {
+    let (marks, _) = recall_marks(label)?;
+    zerocode_core::agent_browser::named_mark(&marks, words, nth)
+        .map(|mark| mark.mark)
+        .map_err(|none| not_one_named(label, words, nth, &none))
+}
+
+/// Why a name pressed nothing, and the controls it is about by the numbers
+/// they press by — the page's words, inside the page's fence.
+pub(crate) fn not_one_named(
+    label: &str,
+    words: &str,
+    nth: Option<usize>,
+    none: &zerocode_core::agent_browser::NotOneNamed,
+) -> String {
+    use zerocode_core::agent_browser::{BROWSER_CLI, CLICK_NTH_FLAG};
+    use zerocode_core::computer_use_protocol::marks::legend_line;
+    let named = none.named;
+    let why = match (named, nth) {
+        (0, _) if none.shown.is_empty() => {
+            return format!(
+                "이름이 「{words}」인 컨트롤이 지금 화면에 없어 누르지 않았습니다 — 화면 밖에 있으면 {BROWSER_CLI} scroll {label} page-down 뒤에 다시 보내고, 이름은 {BROWSER_CLI} marks {label}로 보세요"
+            );
+        }
+        (0, _) => format!(
+            "이름이 「{words}」인 컨트롤이 지금 화면에 없어 누르지 않았습니다 — 이 말이 든 것은 아래와 같습니다. 이름 전체를 쓰거나 --mark <n>으로 누르세요"
+        ),
+        (_, Some(nth)) => format!(
+            "이름이 「{words}」인 컨트롤은 {named}개뿐이라 {nth}번째는 누르지 않았습니다 — {CLICK_NTH_FLAG} 1~{named}이나 --mark <n>으로 고르세요"
+        ),
+        (_, None) => format!(
+            "이름이 「{words}」인 컨트롤이 {named}개라 누르지 않았습니다 — {CLICK_NTH_FLAG} 1~{named}이나 --mark <n>으로 고르세요"
+        ),
+    };
+    let lines: Vec<String> = marks_items(&none.shown)
+        .iter()
+        .filter_map(legend_line)
+        .collect();
+    format!(
+        "{why}\n{}",
+        zerocode_core::untrusted::fence(label, &lines.join("\n"), usize::MAX)
+    )
 }
 
 /// What a settle-later press answers with, apart from the window (t-9876):
@@ -5579,17 +5938,18 @@ pub(crate) fn held_refusal(label: &str) -> String {
 /// The settle's page script (t-6721): what the page says of itself on one
 /// poll — keeping the watch the press set, or setting one.
 pub(crate) const BROWSER_SETTLE_BODY: &str = r#"
-return zcEncode({ ok: true, value: zcSettleFacts(zcSettleWatch(request.watch), request.busy) });
+return zcEncode({ ok: true, value: zcSettleFacts(zcSettleWatch(request.watch), request.busy, request.parseWait) });
 "#;
 
 /// The page-side helpers a look, a re-measure, a settle and a press by number
 /// share (t-6721): the document's epoch, a field's value digest, and the
-/// settle's watch and facts. They read the page; the watch is an observer
-/// kept on the document itself, never an attribute, a style or an event.
+/// settle's watch and facts. They read the page; the watch is an observer and
+/// a listener kept on the document itself and its frames, never an attribute,
+/// a style or an event.
 pub(crate) const BROWSER_OBSERVE_HELPERS: &str = r##"
 // The document a script runs in, by the moment it began: another document is
 // another epoch, a document that only changed is the same one.
-const zcEpoch = () => String(performance.timeOrigin || performance.timing.navigationStart);
+const zcEpoch = (view = window) => String(view.performance.timeOrigin || view.performance.timing.navigationStart);
 // A text's digest: its length and its FNV-1a hash — what a pin and a form's
 // fingerprint compare instead of the text itself.
 const zcDigest = (held) => {
@@ -5602,17 +5962,19 @@ const zcDigest = (held) => {
 };
 // What a field holds, as a pin compares it: a digest of its value — a box's
 // checked state, a select's choice — never a secret's fingerprint, and none at
-// all for a control that holds no value.
-const zcValueDigest = (el) => {
+// all for a control that holds no value. Read by the element's tag, not its
+// realm's class, so a field inside a frame holds what one on the page does.
+const zcHeldDigest = (el) => {
   if (!el || el.nodeType !== 1) return null;
   if (zcSecretField(el)) return "secret";
+  const tag = String(el.tagName).toLowerCase();
   let held;
-  if (el instanceof HTMLInputElement) {
+  if (tag === "input") {
     const type = String(el.type).toLowerCase();
     held = type === "checkbox" || type === "radio" ? (el.checked ? "1:" : "0:") + el.value : String(el.value);
-  } else if (el instanceof HTMLSelectElement) {
+  } else if (tag === "select") {
     held = el.selectedIndex + ":" + String(el.value);
-  } else if (el instanceof HTMLTextAreaElement) {
+  } else if (tag === "textarea") {
     held = String(el.value);
   } else if (el.isContentEditable) {
     held = String(el.textContent || "");
@@ -5621,22 +5983,41 @@ const zcValueDigest = (el) => {
   }
   return zcDigest(held);
 };
+// The same, and for a control inside a frame the page the frame shows: the
+// next page's control is another one, though the page around it is the same.
+const zcValueDigest = (el) => {
+  const held = zcHeldDigest(el);
+  const view = el && el.ownerDocument && el.ownerDocument.defaultView;
+  return !view || view === window ? held : zcEpoch(view) + " " + held;
+};
 // The watch a settle reads: when this document last changed, on its own
 // clock, kept on the document itself — another document starts with none, a
-// gone one takes its watch along. A MutationObserver runs as a microtask after
-// the change, which a hidden tab still runs when it paints nothing.
+// gone one takes its watch along. It covers every ground a look reads, and
+// hears when a frame's page says it is leaving. A MutationObserver runs as a
+// microtask after the change, which a hidden tab still runs when it paints
+// nothing.
 const zcSettleWatch = (name) => {
   const key = Symbol.for(name);
+  const cover = (watch, observer) => {
+    watch.roots = zcRoots();
+    for (const root of watch.roots) {
+      observer.observe(root, { subtree: true, childList: true, characterData: true, attributes: true });
+      if (root !== document && root.defaultView) root.defaultView.addEventListener("beforeunload", watch.leave);
+    }
+  };
   const held = document[key];
   if (held && held.observer) {
     if (held.observer.takeRecords().length) held.last = performance.now();
+    cover(held, held.observer);
     return held;
   }
-  const watch = { last: performance.now(), observer: null };
+  const left = new WeakMap();
+  const watch = { last: performance.now(), observer: null, roots: [], left,
+    leave: (event) => { left.set(event.currentTarget.document, performance.now()); } };
   let observer = null;
   try {
     observer = new MutationObserver(() => { watch.last = performance.now(); });
-    observer.observe(document, { subtree: true, childList: true, characterData: true, attributes: true });
+    cover(watch, observer);
     Object.defineProperty(document, key, { value: watch });
     watch.observer = observer;
   } catch (_) {
@@ -5644,12 +6025,25 @@ const zcSettleWatch = (name) => {
   }
   return watch;
 };
+// Whether a frame on screen is still to show its page: the page is being
+// parsed, has not come at all — a frame begins with a blank one — or has said
+// since a press that it is leaving. None of it counts for longer than `wait`:
+// a link to a file says it leaves too, and its page stays.
+const zcArriving = (roots, watch, wait) => roots.some((root) => {
+  const view = root.defaultView;
+  if (!view || view === window) return false;
+  const frame = view.frameElement, r = zcBox(frame);
+  if (r.left >= window.innerWidth || r.top >= window.innerHeight || r.left + r.width <= 0 || r.top + r.height <= 0) return false;
+  if (watch && watch.left.has(root) && performance.now() - watch.left.get(root) < wait) return true;
+  const blank = view.location.href === "about:blank" && String(frame.src).startsWith(location.origin + "/");
+  return (blank || root.readyState === "loading") && view.performance.now() < wait;
+});
 // What one settle poll says of the page: its document, its clock, when it
-// last changed, whether it says it is busy — still loading, or an element on
-// screen marked busy — and whether it is hidden, which is reported and never
-// judged.
-const zcSettleFacts = (watch, busy) => {
-  const loading = document.readyState === "loading";
+// last changed, whether it says it is busy — it or a frame of it still
+// loading, or an element on screen marked busy — and whether it is hidden,
+// which is reported and never judged.
+const zcSettleFacts = (watch, busy, wait) => {
+  const loading = document.readyState === "loading" || zcArriving(watch.roots, watch, wait);
   let marked = false;
   if (!loading && busy) {
     for (const el of document.querySelectorAll(busy)) {
@@ -5758,12 +6152,13 @@ pub(crate) async fn automate_type(
                 "selector": selector,
                 "text": text,
                 "road": road.word(),
-                "frameSeparator": zerocode_core::browser_form::BROWSER_FORM_FRAME_SEPARATOR,
             });
             // The form helpers stand under the body: whether a field is secret is what the read says of it (a part of one secret value, a one-time code), not its own facts alone. A field inside a
-            // frame is typed into the form its agent read: when the pane's agent has read one, the page proves it is still that form before anything is written.
+            // frame is typed into the form its agent read: when the pane's agent has read one, the page proves it is still that form before anything is written. A walk
+            // types into a field it has just pressed by its number, whatever form was read here before it.
             request["expect"] = match (
-                selector.contains(zerocode_core::browser_form::BROWSER_FORM_FRAME_SEPARATOR),
+                selector.contains(zerocode_core::browser_form::BROWSER_FORM_FRAME_SEPARATOR)
+                    && crate::computer_use::confirm::held_on_this_walk().is_none(),
                 form::known_form(label),
             ) {
                 (true, Some(known)) => serde_json::Value::String(known),
@@ -5809,48 +6204,14 @@ pub(crate) fn type_checked(selector: &str, text: &str) -> Result<(), String> {
 /// value. The keys road is WebKit's editing command, else the synthetic
 /// events controlled forms listen to.
 pub(crate) const TYPE_BODY: &str = r#"
-// A handle with the frame separator names a field inside a frame of the page's own origin: the part before the separator is the frame, the part after it the field inside. A frame of
-// another origin or a sandboxed one is refused by name, and the field is typed with the frame's own constructors. Held to `expect` — the fingerprint of the form its agent read — when given.
-const separator = request.frameSeparator;
-const framed = Boolean(separator) && String(request.selector).includes(separator);
-let doc = document;
-let win = window;
-let element;
-if (framed) {
-  const visibleIn = (view, one) => {
-    if (!one.isConnected || one.hidden) return false;
-    const style = view.getComputedStyle(one);
-    if (style.display === "none" || style.visibility === "hidden" || Number(style.opacity) === 0) return false;
-    const rect = one.getBoundingClientRect();
-    return rect.width > 0 && rect.height > 0;
-  };
-  const parts = String(request.selector).split(separator);
-  for (const part of parts.slice(0, -1)) {
-    let frames;
-    try { frames = [...doc.querySelectorAll(part)]; } catch (_) { return zcFail("invalid_selector"); }
-    const frame = frames.find((one) => /^(iframe|frame)$/i.test(one.tagName));
-    if (!frame) return zcFail("selector_not_found");
-    if (!visibleIn(win, frame)) return zcFail("element_not_visible");
-    const sandbox = frame.getAttribute("sandbox");
-    if (sandbox !== null && !sandbox.split(/\s+/).includes("allow-same-origin")) return zcFail("frame_sealed");
-    let inner = null;
-    try { inner = frame.contentDocument; } catch (_) {}
-    if (!inner || !inner.defaultView) return zcFail("frame_sealed");
-    doc = inner;
-    win = inner.defaultView;
-  }
-  let matches;
-  try { matches = [...doc.querySelectorAll(parts[parts.length - 1])]; } catch (_) { return zcFail("invalid_selector"); }
-  if (!matches.length) return zcFail("selector_not_found");
-  element = matches.find((one) => visibleIn(win, one)) || matches[0];
-  if (!visibleIn(win, element)) return zcFail("element_not_visible");
-  if (request.expect && zcFormFields(request).print !== request.expect) return zcFail("form_stale");
-} else {
-  const selected = zcSelect(request.selector);
-  if (selected.code) return zcFail(selected.code);
-  element = selected.element;
-  if (!zcVisible(element)) return zcFail("element_not_visible");
-}
+// A field inside a frame of the page's own origin is named by its path (`zcSelect`) and typed with the frame's own constructors. Held to `expect` — the fingerprint of the form its agent read — when given.
+const selected = zcSelect(request.selector);
+if (selected.code) return zcFail(selected.code);
+const element = selected.element;
+if (!zcVisible(element)) return zcFail("element_not_visible");
+const doc = element.ownerDocument;
+const win = doc.defaultView;
+if (doc !== document && request.expect && zcFormFields(request).print !== request.expect) return zcFail("form_stale");
 if (element.matches && element.matches(":disabled")) return zcFail("element_disabled");
 if (element.readOnly) return zcFail("element_read_only");
 const input = element instanceof win.HTMLInputElement;
@@ -5868,7 +6229,7 @@ if (request.road === "keys" && secureField) {
   return zcEncode({ ok: true, value: { method: "held", secureField } });
 }
 if (select && request.road !== "setter") return zcFail("element_not_editable");
-element.scrollIntoView({ block: "center", inline: "center", behavior: "auto" });
+element.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
 element.focus({ preventScroll: true });
 if (request.road === "setter") {
   if (select) {
@@ -5905,7 +6266,7 @@ let edited = false;
 let method = "editing-command";
 try {
   // The editing command of the document the field stands in: the page's own, or the frame's for a field inside a frame.
-  edited = framed ? doc.execCommand("insertText", false, request.text) : document.execCommand("insertText", false, request.text);
+  edited = doc.execCommand("insertText", false, request.text);
 } catch (_) {}
 const current = input || area ? element.value : element.textContent;
 if (!edited || current !== request.text) {

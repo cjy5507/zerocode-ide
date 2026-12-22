@@ -88,13 +88,19 @@ const claudeScopes = 'org:create_api_key $claudeRefreshScopes';
 /// The ChatGPT account an `id_token` names, read from its payload
 /// (`openai_oauth.rs` account_id_from_id_token). The signature is not
 /// checked: the token just came over TLS from the token endpoint.
-String? chatGptAccountId(Object? idToken) {
+String? chatGptAccountId(Object? idToken) => _chatGptClaim(idToken, 'chatgpt_account_id');
+
+/// Who signed in there: everyone in a workspace names the same account.
+String? chatGptUserId(Object? idToken) =>
+    _chatGptClaim(idToken, 'chatgpt_user_id') ?? _chatGptClaim(idToken, 'user_id');
+
+String? _chatGptClaim(Object? idToken, String claim) {
   final parts = idToken is String ? idToken.split('.') : const <String>[];
   if (parts.length < 2) return null;
   try {
     final claims = jsonDecode(utf8.decode(base64Url.decode(base64Url.normalize(parts[1]))));
     final auth = claims is Map ? claims[openAiAuthClaim] : null;
-    final id = auth is Map ? auth['chatgpt_account_id'] : null;
+    final id = auth is Map ? auth[claim] : null;
     return id is String && id.isNotEmpty ? id : null;
   } on FormatException {
     return null;
@@ -207,6 +213,7 @@ class OAuthCredential {
     this.model,
     this.effort,
     this.accountId,
+    this.userId,
     this.accountEmail,
     this.project,
     this.nativeGoogle = false,
@@ -233,6 +240,12 @@ class OAuthCredential {
   /// The ChatGPT account, sent as `chatgpt-account-id`, or the Google account
   /// ID binding native Google Sign-In refreshes.
   final String? accountId;
+
+  /// The ChatGPT user in a workspace whose [accountId] all its members share.
+  final String? userId;
+
+  /// Whose login this is, or null for one that does not say, as a key.
+  String? get person => accountId == null || userId == null ? accountId : jsonEncode([accountId, userId]);
 
   /// The Claude account email or the Google email binding native Android token refreshes.
   final String? accountEmail;
@@ -279,6 +292,7 @@ class OAuthCredential {
         clientSecret != null ||
         scopes.isNotEmpty ||
         accountId != null ||
+        userId != null ||
         accountEmail != null ||
         project != null ||
         nativeGoogle) {
@@ -311,6 +325,7 @@ class OAuthCredential {
     model: model ?? this.model,
     effort: effort ?? this.effort,
     accountId: accountId,
+    userId: userId,
     accountEmail: accountEmail,
     project: project ?? this.project,
     nativeGoogle: nativeGoogle,
@@ -327,6 +342,7 @@ class OAuthCredential {
     'model': ?model,
     'effort': ?effort,
     'accountId': ?accountId,
+    'userId': ?userId,
     'accountEmail': ?accountEmail,
     'project': ?project,
     if (nativeGoogle) 'nativeGoogle': true,
@@ -347,6 +363,7 @@ class OAuthCredential {
         'clientSecret',
         'scopes',
         'accountId',
+        'userId',
         'accountEmail',
         'project',
         'nativeGoogle',
@@ -380,6 +397,7 @@ class OAuthCredential {
       model: text('model'),
       effort: text('effort'),
       accountId: text('accountId'),
+      userId: text('userId'),
       accountEmail: text('accountEmail'),
       project: text('project'),
       nativeGoogle: json['nativeGoogle'] == true,
@@ -746,6 +764,7 @@ class OAuthFlows {
       model: before?.model,
       effort: before?.effort,
       accountId: chatGptAccountId(body['id_token']) ?? before?.accountId,
+      userId: chatGptUserId(body['id_token']) ?? before?.userId,
     );
   }
 

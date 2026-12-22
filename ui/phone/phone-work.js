@@ -59,7 +59,9 @@ self.phoneWork = function phoneWork(context) {
     // A chat bubble with a plus: a new conversation, not the composer's actions.
     newChat: "M4 4h16q1 0 1 1v11q0 1-1 1H9l-5 4V5q0-1 1-1ZM12 7.5v6M9 10.5h6",
     history: "M3 12a9 9 0 1 0 3-6.7M3 4v4h4M12 7v5l3 2",
+    trash: "M4 7h16M9 7V4h6v3M6 7l1 13q0 1 1 1h8q1 0 1-1l1-13M10 11v6M14 11v6",
     hub: "M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM17 14v6M14 17h6",
+    notes: "M7 3h12q1 0 1 1v16q0 1-1 1H7zM4 7h3M4 12h3M4 17h3M11 8h5M11 12h5",
   };
   // A drag on a sheet follows the finger 1:1 and lets go past a quarter of
   // the sheet or a flick (emilkowalski/vaul); its curve and times are CSS's.
@@ -1044,6 +1046,7 @@ self.phoneWork = function phoneWork(context) {
 
   let board = null;
   let mode = "list";
+  let lastPlace = null;
   let filter = "active";
   let source = "";
   let query = "";
@@ -1110,6 +1113,7 @@ self.phoneWork = function phoneWork(context) {
     assistant.reset();
     board = null;
     mode = "list";
+    lastPlace = null;
     selected = null;
     leaveDetail();
     opening = null;
@@ -1127,7 +1131,11 @@ self.phoneWork = function phoneWork(context) {
     document.getElementById("phone-machine").onclick = null;
   }
 
+  // What a PC out of reach allows is not known now, or not yet at all.
+  const away = () => board.pcOffline === true && t(board.now ? "list.offline" : "list.away");
+
   function permissions() {
+    if (away()) return sheet(t("work.permissions"), node("p", "work-sub", away()));
     const permission = (what, allowed) => node("div", "work-line work-permission",
       node("span", "", t(what)), node("strong", allowed ? "work-ready" : "", t(allowed ? "work.on" : "work.off")));
     const directApp = !!(device && board.assistant?.direct);
@@ -1202,6 +1210,12 @@ self.phoneWork = function phoneWork(context) {
     }
     if (mode === "assistant" && next !== mode) assistant.hide();
     mode = next;
+    // Beside a PC the app opens where its person was last, so it hears a change.
+    const at = next === "settings" ? lastPlace : next === "assistant" ? next : "list";
+    if (device && !board.standalone && at !== lastPlace) {
+      if (lastPlace) void device("place", { tab: at });
+      lastPlace = at;
+    }
     document.body.dataset.view = next;
     selected = pane ? identity(pane) : null;
     leaveDetail();
@@ -1481,7 +1495,7 @@ self.phoneWork = function phoneWork(context) {
       machine.onclick = permissions;
       const start = device && answer.standalone === true && answer.startInSettings === true
         ? "settings"
-        : answer.standalone ? "assistant" : "list";
+        : answer.standalone || device && answer.startInAssistant === true ? "assistant" : "list";
       go(start);
     }
     if (lost) {
@@ -1806,7 +1820,8 @@ self.phoneWork = function phoneWork(context) {
 
   function newTask() {
     if (!board.canStart) {
-      return sheet(t("task.new"), node("p", "work-sub", board.canStart == null ? t("task.update") : accessHint("task.grant")));
+      return sheet(t("task.new"), node("p", "work-sub",
+        away() || (board.canStart == null ? t("task.update") : accessHint("task.grant"))));
     }
     self.phoneTask({ ...context, node, icon, agentMark, button, entry, issue, sheet, dismiss,
       opened(pane) {
@@ -1998,8 +2013,11 @@ self.phoneWork = function phoneWork(context) {
       ? [label(p), p.agent, p.id, p.name, p.task, p.review?.model, p.review?.latest].join(" ").toLocaleLowerCase().includes(q)
       : (filter === "done") === (p.group === "done"));
     const focus = document.activeElement?.dataset.project;
-    const content = visible.length ? paneList(visible, !!q) : [empty(t(q ? "work.noMatch" : "list.empty"))];
-    if (!canRead()) content.unshift(button("work-info", accessHint("work.statusOnly"), permissions, "settings"));
+    // Nothing known of a PC out of reach is neither no work nor no access.
+    const unknown = board.pcOffline === true && !panes().length;
+    const content = visible.length ? paneList(visible, !!q)
+      : [empty(t(unknown ? "list.away" : q ? "work.noMatch" : "list.empty"))];
+    if (!canRead() && !unknown) content.unshift(button("work-info", accessHint("work.statusOnly"), permissions, "settings"));
     scroll.replaceChildren(...content);
     if (focus) [...scroll.querySelectorAll(".work-folder")].find((row) =>
       row.dataset.project === focus)?.focus({ preventScroll: true });

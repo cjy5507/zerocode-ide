@@ -541,7 +541,7 @@ fn only_a_refusal_before_dispatch_is_known_to_have_no_effect() {
     }
     let click = arm(
         dispatch,
-        "(\"click\", 3) | (\"click\", 4) | (\"click\", 5) =>",
+        "(\"click\", 3) | (\"click\", 4) | (\"click\", 5) | (\"click\", 6) =>",
         "(\"type\", 4) =>",
     );
     assert_eq!(click.matches("refused_unsent(").count(), 1);
@@ -748,6 +748,16 @@ fn only_the_engines_answer_and_idle_reading_settle_a_known_navigation() {
     assert!(!probe.contains("readyState") && !probe.contains("page_json("));
 }
 
+/// A move within a document is no load: CEF tells it by the address alone, and
+/// the pane's record of its load is not touched.
+#[test]
+fn a_page_that_moves_within_itself_tells_its_address_and_no_load() {
+    assert!(block_after(CEF, "fn on_address_change(").contains("self.inner.moved(frame)"));
+    let moved = block_after(CEF, "fn moved(");
+    assert!(moved.contains("frame.is_main() == 1") && moved.contains("moved_in_place(kept, &url)"));
+    assert!(!moved.contains("browser_records()"));
+}
+
 #[test]
 fn a_known_navigation_is_sent_inside_its_steps_control_and_answered_by_its_engine() {
     let cef_send = block_after(CEF, "fn send_navigation(");
@@ -828,6 +838,7 @@ fn an_executors_refusal_before_its_first_send_keeps_control_and_one_after_it_doe
         (BROWSER, "async fn automate_scroll("),
         (BROWSER, "async fn automate_eval("),
         (BROWSER, "async fn automate_find("),
+        (BROWSER, "async fn automate_count("),
         (BROWSER, "async fn press_mark("),
         (form, "async fn automate_fill("),
     ] {
@@ -864,7 +875,7 @@ fn an_executors_refusal_before_its_first_send_keeps_control_and_one_after_it_doe
             "(\"read\", 2) | (\"read\", 3) =>",
         ),
         (
-            "(\"click\", 3) | (\"click\", 4) | (\"click\", 5) =>",
+            "(\"click\", 3) | (\"click\", 4) | (\"click\", 5) | (\"click\", 6) =>",
             "(\"type\", 4) =>",
         ),
         ("(\"fill\", _) =>", "(\"screenshot\", _) =>"),
@@ -978,7 +989,7 @@ fn a_pages_unsent_refusals_come_before_its_first_event() {
         // keydown or the focus its selector asks; a point's, its pointer.
         (
             "pub(crate) const KEY_PRESS_BODY: &str",
-            &["dispatchEvent(", ".focus("][..],
+            &["dispatchEvent(", ".focus(", ".click()", ".requestSubmit("][..],
         ),
         (
             "pub(crate) const POINT_PRESS_BODY: &str",
@@ -1094,12 +1105,12 @@ fn every_paused_refusal_names_who_lifts_it() {
     );
 }
 
-/// The session's regrant is the bar's (t-66200): only the bar's own
-/// 「다시 맡기기」 asks for it — the band's resume hands back without it — the
-/// chip shows what the backend says, its off switch is one command of its
+/// The session's regrant is on from a tab's birth and the bar's to turn off
+/// and on again (t-66200): only the bar's own 「다시 맡기기」 asks for it — the
+/// band's resume hands back without it — the chip shows what the backend says, its off switch is one command of its
 /// own, and the backend keeps it with the tab alone.
 #[test]
-fn the_sessions_regrant_is_turned_on_by_the_bars_hand_back_alone() {
+fn the_sessions_regrant_is_turned_off_and_on_again_on_the_bar_alone() {
     let browser = include_str!("../../../../ui/shell-browser.js");
     let asking = block_after(browser, "async function setBrowserWorkspaceMode(");
     assert!(asking.contains("...(regrant && mode === \"agent\" ? { regrant: true } : {}),"));
@@ -1133,10 +1144,7 @@ fn the_sessions_regrant_is_turned_on_by_the_bars_hand_back_alone() {
         source,
         "pub(crate) fn finish(mut self) -> Result<Snapshot, String> {",
     );
-    assert!(
-        finishing.contains("Mode::Agent => state.regrant |= self.regrant,")
-            && finishing.contains("Mode::Human => state.regrant = false,")
-    );
+    assert!(finishing.contains("state.regrant |= self.target == Mode::Agent && self.regrant;"));
 }
 
 /// The agent goes on by its own look and hears who holds its tab (t-67064):

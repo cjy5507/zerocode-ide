@@ -396,7 +396,6 @@ pub(crate) fn seed_bundled(
     launched: &[(String, PathBuf)],
     agents: &[(String, String)],
 ) -> bool {
-    let retired = zerocode_core::skill_install::retire_bundled_skills(home, launched, agents);
     let file = data.join(SEEDED_FILE);
     let mut seeded: BTreeSet<PathBuf> = std::fs::read(&file)
         .ok()
@@ -405,6 +404,8 @@ pub(crate) fn seed_bundled(
     let before = seeded.clone();
     let outcomes =
         zerocode_core::skill_install::seed_bundled_skills(home, launched, agents, &mut seeded);
+    // After the seed, which reads an empty old place as one the person emptied.
+    let retired = zerocode_core::skill_install::retire_bundled_skills(home, launched, agents);
     if seeded != before
         && let Err(error) = save_json(&file, &seeded)
     {

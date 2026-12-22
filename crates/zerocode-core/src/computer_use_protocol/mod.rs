@@ -116,7 +116,7 @@ pub fn refusal_reason(stderr: &str) -> Option<&'static str> {
 }
 
 /// The error codes a provider may answer with. A skill recovers by code, so
-/// the spelling is the contract (`skills/computer-use/SKILL.md` § Recovery).
+/// the spelling is the contract (`skills/zerocode-computer/SKILL.md` § Recovery).
 pub mod error_code {
     /// A mobile mark no longer names the same pressable control on that look.
     pub const PIN_BROKEN: &str = "pin_broken";

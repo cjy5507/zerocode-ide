@@ -32,7 +32,7 @@ use crate::computer_use_protocol::ProviderError;
 use crate::computer_use_protocol::keys::{
     ChordWrites, KeyChord, Modifier, Platform, parse_key_spec,
 };
-use crate::computer_use_protocol::marks::{Pin, pin_broken};
+use crate::computer_use_protocol::marks::{PIN_BROKEN_SAID, Pin, pin_broken};
 use crate::computer_use_protocol::render::Rect;
 
 /// The shim's name on every pane's PATH — the word a recipe line starts with
@@ -370,12 +370,13 @@ pub const BROWSER_VERBS: [BrowserVerb; 22] = [
     // `read <label> [css]` or `read <label> --full` — the same read, whole
     // when the agent says so (`parse_read`).
     verb("read", 1, 2, BROWSER_CALLBACK_DEADLINE_MS),
-    // `click <label> <css>`, `click <label> --mark <n> [--settle-later]` or
-    // `click <label> --at <x>,<y>` — the same press named by a selector, by a
-    // number the pane's last `marks` handed out, or by a point of its picture
-    // (t-70755); a press by number may leave its settle to the pane's next
-    // `marks` (t-9712).
-    act_verb("click", 2, 4, BROWSER_CALLBACK_DEADLINE_MS),
+    // `click <label> <css>`, `click <label> --mark <n> [--settle-later]`,
+    // `click <label> --at <x>,<y>` or `click <label> --text <words> [--nth
+    // <n>]` — the same press named by a selector, by a number the pane's last
+    // `marks` handed out, by a point of its picture (t-70755), or by the
+    // control's own name; a press by number may leave its settle to the pane's
+    // next `marks` (t-9712).
+    act_verb("click", 2, 5, BROWSER_CALLBACK_DEADLINE_MS),
     act_verb("type", 3, 4, BROWSER_CALLBACK_DEADLINE_MS),
     // `press <label> <key> [css]` — one key, in the desktop's own key names,
     // to the element that has the focus, or to the one a selector names,
@@ -391,7 +392,8 @@ pub const BROWSER_VERBS: [BrowserVerb; 22] = [
     changes_page(verb("close", 1, 1, BROWSER_DOOR_BUDGET_MS)),
     changes_page(verb("viewport", 2, 2, BROWSER_CALLBACK_DEADLINE_MS)),
     act_verb("scroll", 2, 2, BROWSER_CALLBACK_DEADLINE_MS),
-    changes_page(check_verb("find", 2, 2, BROWSER_CALLBACK_DEADLINE_MS)),
+    // `find <label> <text> [--count]`.
+    changes_page(check_verb("find", 2, 3, BROWSER_CALLBACK_DEADLINE_MS)),
     verb("diagnose", 1, 2, BROWSER_CALLBACK_DEADLINE_MS),
     // `marks <label> [--ax] [--json]` numbers the controls a person could hit
     // or reads the native Chromium Accessibility Tree (`--ax`); the picture
@@ -485,6 +487,8 @@ fn label_and_json(argv: &[String], verb: &str) -> Result<(String, bool), String>
 /// `marks` page script walks (document order) and the same vocabulary the
 /// desktop marks' `MARK_ROLES` speak, said in the browser's own words. One
 /// list, here and nowhere else: a new markable kind is a row of this table.
+/// A control that declares no kind is numbered beside these by what the page
+/// shows of it (the page script's `plainControls`).
 pub const BROWSER_MARKABLE: &[&str] = &[
     "a[href]",
     "button",
@@ -498,8 +502,18 @@ pub const BROWSER_MARKABLE: &[&str] = &[
     "[role=checkbox]",
     "[role=radio]",
     "[onclick]",
+    "[ng-click]",
+    "[data-ng-click]",
     "[contenteditable]",
 ];
+
+/// The most elements a look goes through for the controls that declare no
+/// kind ([`BROWSER_MARKABLE`] names the ones that do).
+pub const BROWSER_PLAIN_SCAN_CAP: usize = 20_000;
+
+/// The most characters such a control may say: a longer box is something to
+/// read, and its words would crowd a question's other controls out.
+pub const BROWSER_PLAIN_WORD_CAP: usize = 200;
 
 /// How far a mark's control may have shifted between the look and the press
 /// before its pin refuses it (CSS pixels) — the browser's echo of the
@@ -997,9 +1011,9 @@ pub fn parse_upload(argv: &[String]) -> Result<UploadCommand, String> {
     })
 }
 
-/// What `click` names its control by: a CSS selector, or a number on the
-/// pane's last marked look — never both, and a mark is a positive whole
-/// number.
+/// What `click` names its control by: a CSS selector, a number on the pane's
+/// last marked look, a point of its picture, or the control's own name — one
+/// of them, and a mark is a positive whole number.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClickTarget {
     Css(String),
@@ -1013,10 +1027,21 @@ pub enum ClickTarget {
     /// `--at <x>,<y>` (t-70755): a point of the pane's picture, for what no
     /// look numbers — a canvas grid's cells are pixels.
     At(PicturePoint),
+    /// `--text <words> [--nth <n>]`: the control whose whole name these words
+    /// are, on a look the door makes for the press ([`named_mark`]).
+    Named {
+        words: String,
+        nth: Option<usize>,
+    },
 }
 
 /// The flag that names a press by a point of the pane's picture.
 pub const CLICK_AT_FLAG: &str = "--at";
+
+/// The flag that names a press by the control's own name, and the one that
+/// says which of several so named.
+pub const CLICK_TEXT_FLAG: &str = "--text";
+pub const CLICK_NTH_FLAG: &str = "--nth";
 
 /// A point of a pane's picture (`screenshot`), in its whole pixels from its
 /// top left corner — the page reads it as its own CSS pixels by its device
@@ -1045,22 +1070,24 @@ fn parse_point(word: &str) -> Result<PicturePoint, String> {
         })
 }
 
-/// Read `click <label> <css>`, `click <label> --mark <n> [--settle-later]` or
-/// `click <label> --at <x>,<y>` — the arity is already checked, so this only
-/// tells the shapes apart and refuses a number that is not one, a word after
-/// the number that is not the settle's, a point that is not two whole pixels,
-/// or a selector shaped like a flag.
+/// Read `click <label> <css>`, `click <label> --mark <n> [--settle-later]`,
+/// `click <label> --at <x>,<y>` or `click <label> --text <words> [--nth <n>]`
+/// — the arity is already checked, so this only tells the shapes apart and
+/// refuses a number that is not one, a word after the number that is not the
+/// settle's, a point that is not two whole pixels, a blank name, or a selector
+/// shaped like a flag.
 pub fn parse_click(argv: &[String]) -> Result<ClickTarget, String> {
     if argv.first().map(String::as_str) != Some("click") {
         return Err(usage());
     }
-    let mark = |number: &String| {
+    let count = |number: &String, what: &str| {
         number
             .parse::<usize>()
             .ok()
-            .filter(|mark| *mark >= 1)
-            .ok_or_else(|| "a mark is a positive whole number".to_string())
+            .filter(|count| *count >= 1)
+            .ok_or_else(|| format!("{what} is a positive whole number"))
     };
+    let mark = |number: &String| count(number, "a mark");
     match (
         argv.get(2).map(String::as_str),
         argv.get(3),
@@ -1081,13 +1108,37 @@ pub fn parse_click(argv: &[String]) -> Result<ClickTarget, String> {
         (Some(CLICK_AT_FLAG), _, _) => Err(format!(
             "click {CLICK_AT_FLAG} takes one point ({BROWSER_CLI} click <label> {CLICK_AT_FLAG} <x>,<y>)"
         )),
+        (Some(CLICK_TEXT_FLAG), Some(words), None) if !words.trim().is_empty() => {
+            Ok(ClickTarget::Named {
+                words: words.clone(),
+                nth: None,
+            })
+        }
+        (Some(CLICK_TEXT_FLAG), Some(words), Some(CLICK_NTH_FLAG))
+            if !words.trim().is_empty() && argv.len() == 6 =>
+        {
+            Ok(ClickTarget::Named {
+                words: words.clone(),
+                nth: Some(count(&argv[5], CLICK_NTH_FLAG)?),
+            })
+        }
+        (Some(CLICK_TEXT_FLAG), _, _) => Err(format!(
+            "click {CLICK_TEXT_FLAG} takes the control's name, then {CLICK_NTH_FLAG} <n> or nothing ({BROWSER_CLI} click <label> {CLICK_TEXT_FLAG} <words> [{CLICK_NTH_FLAG} <n>])"
+        )),
         (Some(css), None, None) if !css.is_empty() && !css.starts_with("--") => {
             Ok(ClickTarget::Css(css.to_string()))
         }
         _ => Err(format!(
-            "click takes a css selector, --mark <n> or {CLICK_AT_FLAG} <x>,<y> ({BROWSER_CLI} click <label> <css> | --mark <n> | {CLICK_AT_FLAG} <x>,<y>)"
+            "click takes a css selector, --mark <n>, {CLICK_AT_FLAG} <x>,<y> or {CLICK_TEXT_FLAG} <words> ({BROWSER_CLI} click <label> <css> | --mark <n> | {CLICK_AT_FLAG} <x>,<y> | {CLICK_TEXT_FLAG} <words>)"
         )),
     }
+}
+
+/// Whether a line is a press by name: the door looks before it, so the press
+/// has a look to find the name on.
+#[must_use]
+pub fn presses_by_name(argv: &[String]) -> bool {
+    matches!(parse_click(argv), Ok(ClickTarget::Named { .. }))
 }
 
 /// `press <label> <key> [css]` (t-70755): the key in the desktop's own
@@ -1311,6 +1362,10 @@ pub fn page_press(chord: &KeyChord, platform: Platform) -> Option<PagePress> {
     })
 }
 
+/// The flag that has `find` count the words the page shows and touch nothing:
+/// no highlight, no scroll. A walk's `--until` is asked with it.
+pub const FIND_COUNT_FLAG: &str = "--count";
+
 /// The flag that asks for a page whole.
 pub const READ_FULL_FLAG: &str = "--full";
 
@@ -1483,6 +1538,60 @@ pub fn numbered_faces(
         .map(|(at, (place, face))| (place, at + 1, face))
 }
 
+/// A name as two of them are compared: one normal form, any run of spaces and
+/// line breaks one space, no case — the ways a page writes the same words.
+fn name_key(name: &str) -> String {
+    use unicode_normalization::UnicodeNormalization as _;
+    let plain = name.nfkc().collect::<String>().to_lowercase();
+    plain.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Why a name chose no control of a look.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NotOneNamed {
+    /// How many controls have exactly this name.
+    pub named: usize,
+    /// Those — or, when none has, the ones whose names only hold the words.
+    pub shown: Vec<BrowserMark>,
+}
+
+/// The one control of a look whose whole name is `words`, or the `nth` of
+/// several, counted from 1 in the look's order. A name that only holds the
+/// words is never chosen for them: 「삭제」 is not 「삭제 취소」.
+pub fn named_mark<'a>(
+    marks: &'a [BrowserMark],
+    words: &str,
+    nth: Option<usize>,
+) -> Result<&'a BrowserMark, NotOneNamed> {
+    let wanted = name_key(words);
+    let those = |fits: &dyn Fn(&str) -> bool| -> Vec<&'a BrowserMark> {
+        marks
+            .iter()
+            .filter(|mark| {
+                mark.label
+                    .as_deref()
+                    .is_some_and(|name| fits(&name_key(name)))
+            })
+            .collect()
+    };
+    let named = those(&|name| name == wanted);
+    let chosen = match nth {
+        Some(nth) => nth.checked_sub(1).and_then(|at| named.get(at)),
+        None => named.first().filter(|_| named.len() == 1),
+    };
+    chosen.copied().ok_or_else(|| {
+        let shown = if named.is_empty() {
+            those(&|name| name.contains(&wanted))
+        } else {
+            named.clone()
+        };
+        NotOneNamed {
+            named: named.len(),
+            shown: shown.into_iter().cloned().collect(),
+        }
+    })
+}
+
 /// The control re-measured at a mark's selector, as the click's page script
 /// answers it just before pressing.
 #[derive(Debug, Clone, PartialEq, Default, Deserialize)]
@@ -1608,6 +1717,18 @@ pub const BROWSER_FIELD_REGIONS: &[&str] = &[
     "[role=dialog]",
 ];
 pub const BROWSER_FIELD_HEADINGS: &[&str] = &["legend", "h1", "h2", "h3", "h4", "[role=heading]"];
+/// What makes a one-line field a search field when its page does not declare it
+/// one: its whole name, or a word in its name, id, placeholder or label.
+pub const BROWSER_SEARCH_NAMES: &[&str] = &["q", "query", "keyword"];
+pub const BROWSER_SEARCH_WORDS: &[&str] = &[
+    "search",
+    "검색",
+    "検索",
+    "搜索",
+    "搜尋",
+    "buscar",
+    "búsqueda",
+];
 
 /// The most a press by number waits for its page to settle before it
 /// answers: a quarter second on the wall, hidden tab or not. The door's
@@ -1615,9 +1736,10 @@ pub const BROWSER_FIELD_HEADINGS: &[&str] = &["legend", "h1", "h2", "h3", "h4", 
 /// never shortens it.
 pub const BROWSER_SETTLE_MS: u64 = 250;
 
-/// The most a look waits for a document that is still being parsed, before it
-/// answers the page as it stands: a press on a link can be followed into a page
-/// whose controls have not arrived yet. A page already parsed waits nothing.
+/// The most a look waits for a document that is still being parsed, or for a
+/// frame's page still on its way, before it answers the page as it stands: a
+/// press on a link can be followed into a page whose controls have not arrived
+/// yet. A page already parsed waits nothing.
 pub const BROWSER_PARSE_WAIT_MS: u64 = 2_000;
 
 /// How long a page's document must stand still to be settled: fifty
@@ -1862,7 +1984,7 @@ pub fn look_still_holds(
         return Err(ProviderError::new(
             crate::computer_use_protocol::error_code::ELEMENT_NOT_FOUND,
             format!(
-                "element {} was read in another document (the page was replaced since that look); look again with `{BROWSER_CLI} marks`",
+                "element {} was read in another document (the page was replaced {PIN_BROKEN_SAID}); look again with `{BROWSER_CLI} marks`",
                 mark.mark
             ),
         ));
@@ -1873,7 +1995,7 @@ pub fn look_still_holds(
         return Err(ProviderError::new(
             crate::computer_use_protocol::error_code::ELEMENT_NOT_FOUND,
             format!(
-                "element {} holds another value than its look read (it changed since that look); look again with `{BROWSER_CLI} marks`",
+                "element {} holds another value than its look read (it changed {PIN_BROKEN_SAID}); look again with `{BROWSER_CLI} marks`",
                 mark.mark
             ),
         ));
@@ -2196,12 +2318,14 @@ pub fn usage() -> String {
         "  zerocode-browser click <label> <css>  보이는 첫 요소를 클릭",
         "  zerocode-browser click <label> --mark <n> [--settle-later]",
         "                                             마지막 marks의 번호 n을 누름 (움직였거나 바뀌었으면 거절; --settle-later: 누름이 범례를 바꿨으면 즉시 그 자리의 marks --json으로 답하고 정착은 판의 다음 marks가 끝냄, 범례가 그대로면 정착까지 마치고 답함)",
+        "  zerocode-browser click <label> --text <words> [--nth N]",
+        "                                             이름이 정확히 이 말인 컨트롤을 직접 찾아 누름 — marks를 먼저 볼 필요 없음. 지금 화면에 하나일 때만 누르고, 없거나 여럿이면 누르지 않고 번호와 함께 답함 (--nth: 여럿 중 N번째)",
         "  zerocode-browser type <label> <css> <text>",
         "                                             요소 내용을 바꾸고 입력 이벤트 (비밀번호 칸은 거절)",
         "  zerocode-browser type <label> <css> --value-stdin",
         "                                             값은 stdin에서 — 비밀번호 칸에 쓰는 유일한 길 (setter만, 되읽기 없음)",
         "  zerocode-browser press <label> <key> [css]",
-        "                                             키 하나를 keydown→keypress→keyup으로 (이름은 zerocode-computer press-key와 같음: enter·tab·escape·left|right|up|down·shift+tab·cmdorctrl+a·한 글자) — css가 있으면 그 요소에 먼저 초점, 없으면 지금 초점을 가진 요소에; 글자를 쓰는 키는 비밀번호 칸에서 거절",
+        "                                             키 하나를 keydown→keypress→keyup으로 (이름은 zerocode-computer press-key와 같음: enter·tab·escape·left|right|up|down·shift+tab·cmdorctrl+a·한 글자) — css가 있으면 그 요소에 먼저 초점, 없으면 지금 초점을 가진 요소에; 글자를 쓰는 키는 비밀번호 칸에서 거절. 한 줄 칸의 enter는 사람의 Enter처럼 그 칸의 양식을 제출(녹화를 다시 걷는 recipe-run에서는 키만)",
         "  zerocode-browser click <label> --at <x>,<y>",
         "                                             screenshot 사진의 픽셀 좌표를 누름 — 번호가 없는 캔버스(웹 스프레드시트의 칸)용; 배율·확대·스크롤은 페이지가 맞춤",
         "  zerocode-browser wait <label> <css> [timeout-ms]",
@@ -2224,7 +2348,8 @@ pub fn usage() -> String {
         "                                             판 크기: mobile-s|mobile-m|mobile-l|tablet|laptop|laptop-l|desktop 또는 WxH",
         "  zerocode-browser scroll <label> <css|top|bottom|page-up|page-down|dx,dy>",
         "                                             스크롤 뒤 좌표",
-        "  zerocode-browser find <label> <text>  페이지에서 찾기 — {count,index}",
+        "  zerocode-browser find <label> <text> [--count]",
+        "                                             페이지에서 찾아 칠하고 그 자리로 스크롤 — {count,index} (--count: 화면에 보이는 글에서 세기만 — 칠하지도 스크롤하지도 않고, 링크나 줄바꿈으로 나뉜 문장도 셈)",
         "  zerocode-browser diagnose <label> [--json]",
         "                                             왜 안 되는지 한 문단: 죽음 → 문서 4xx/5xx → 이름 게이팅 → 로그인 벽 → API 실패 → 스크립트 오류 → 이상 없음",
         "",
@@ -3120,6 +3245,7 @@ printf 'ok\n200'
             &["read", "b", "main"],
             &["read", "b", READ_FULL_FLAG],
             &["find", "b", "RCPT-"],
+            &["find", "b", "RCPT-", FIND_COUNT_FLAG],
             &["wait", "b", "#done"],
             &["wait", "b", "#done", "500"],
             &["type", "b", "#amount", "10"],
@@ -3133,6 +3259,7 @@ printf 'ok\n200'
             &["marks", "b", "--ax", "--json"],
             &["click", "b", "--mark", "3"],
             &["click", "b", "--mark", "3", BROWSER_SETTLE_LATER_FLAG],
+            &["click", "b", CLICK_TEXT_FLAG, "Reply", CLICK_NTH_FLAG, "2"],
         ] {
             assert_eq!(arity_ok(&argv(ok)), Ok(()), "{ok:?}");
         }
@@ -3147,7 +3274,15 @@ printf 'ok\n200'
             &["click", "b"],
             &["marks"],
             &["marks", "b", "x", "y", "z"],
-            &["click", "b", "--mark", "3", BROWSER_SETTLE_LATER_FLAG, "x"],
+            &[
+                "click",
+                "b",
+                CLICK_TEXT_FLAG,
+                "Reply",
+                CLICK_NTH_FLAG,
+                "2",
+                "x",
+            ],
         ] {
             assert!(arity_ok(&argv(refused)).is_err(), "{refused:?}");
         }
@@ -3183,10 +3318,11 @@ printf 'ok\n200'
         assert_eq!(marks.hold_ms, BROWSER_CALLBACK_DEADLINE_MS);
         assert!(!marks.check && !marks.acts);
         assert!(VERBS.contains(&"marks"));
-        // `click` still presses, and takes a third word for `--mark <n>` and
-        // a fourth for `--settle-later` (t-9712).
+        // `click` still presses, and takes a third word for `--mark <n>`, a
+        // fourth for `--settle-later` (t-9712) and a fifth for a name's
+        // `--nth <n>`.
         let click = browser_verb("click").expect("click is a verb");
-        assert_eq!(click.arity, Arity { min: 2, max: 4 });
+        assert_eq!(click.arity, Arity { min: 2, max: 5 });
         assert!(click.acts);
 
         let argv = |line: &[&str]| line.iter().map(|w| (*w).to_string()).collect::<Vec<_>>();
@@ -3236,6 +3372,106 @@ printf 'ok\n200'
         assert!(parse_click(&argv(&["click", "b", "--mark", "x"])).is_err());
         assert!(parse_click(&argv(&["click", "b", "--mark"])).is_err());
         assert!(parse_click(&argv(&["click", "b", "--other"])).is_err());
+    }
+
+    /// `click --text` names a control by its own name: the words alone, or the
+    /// words and which of several — nothing blank, nothing else beside them.
+    /// The door looks before such a press, and before no other.
+    #[test]
+    fn a_press_by_name_takes_the_words_then_which_of_several_or_nothing() {
+        let argv = |line: &[&str]| line.iter().map(|w| (*w).to_string()).collect::<Vec<_>>();
+        let named = |words: &str, nth: Option<usize>| {
+            Ok(ClickTarget::Named {
+                words: words.to_string(),
+                nth,
+            })
+        };
+        for (line, read) in [
+            (
+                &["click", "b", "--text", "로그인"][..],
+                named("로그인", None),
+            ),
+            (
+                &["click", "b", "--text", "-- 선택 --"],
+                named("-- 선택 --", None),
+            ),
+            (
+                &["click", "b", "--text", "Reply", "--nth", "2"],
+                named("Reply", Some(2)),
+            ),
+        ] {
+            assert_eq!(parse_click(&argv(line)), read, "{line:?}");
+            assert!(presses_by_name(&argv(line)), "{line:?}");
+        }
+        for refused in [
+            &["click", "b", "--text"][..],
+            &["click", "b", "--text", " "],
+            &["click", "b", "--text", "Reply", "--nth"],
+            &["click", "b", "--text", "Reply", "--nth", "0"],
+            &["click", "b", "--text", "Reply", "--nth", "x"],
+            &["click", "b", "--text", "Reply", "--mark", "2"],
+            &["click", "b", "--text", "Reply", "2"],
+            &["click", "b", "--nth", "2"],
+        ] {
+            assert!(parse_click(&argv(refused)).is_err(), "{refused:?}");
+        }
+        for other in [
+            &["click", "b", "#save"][..],
+            &["click", "b", "--mark", "2"],
+            &["find", "b", "--text"],
+        ] {
+            assert!(!presses_by_name(&argv(other)), "{other:?}");
+        }
+        assert!(usage().contains("zerocode-browser click <label> --text <words> [--nth N]"));
+    }
+
+    /// A name chooses the one control called exactly that, however the page
+    /// spaces, cases or composes it, and never one whose name only holds the
+    /// words. A look with none so named, or several, says what it saw instead.
+    #[test]
+    fn a_name_chooses_the_one_control_called_exactly_that() {
+        let look: Vec<BrowserMark> = [
+            Some("삭제 취소"),
+            Some("Sign\n\u{a0} in"),
+            Some("답글"),
+            None,
+            Some("\u{1103}\u{1161}\u{11b8}\u{1100}\u{1173}\u{11af}"),
+            Some(" "),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(at, label)| BrowserMark {
+            mark: at + 1,
+            tag: "button".into(),
+            role: "button".into(),
+            label: label.map(str::to_string),
+            selector: format!("#b{at}"),
+            x: 0.0,
+            y: 0.0,
+            width: 10.0,
+            height: 10.0,
+        })
+        .collect();
+        let pressed = |words, nth| named_mark(&look, words, nth).map(|mark| mark.mark);
+        let kept_from = |words, nth| {
+            pressed(words, nth)
+                .map_err(|none| {
+                    let shown: Vec<_> = none.shown.iter().map(|mark| mark.mark).collect();
+                    (none.named, shown)
+                })
+                .expect_err("nothing is chosen")
+        };
+        assert_eq!(pressed("sign in", None), Ok(2));
+        assert_eq!(pressed("답글", Some(2)), Ok(5), "one name, composed or not");
+        assert_eq!(kept_from("답글", None), (2, vec![3, 5]));
+        assert_eq!(kept_from("답글", Some(3)), (2, vec![3, 5]));
+        assert_eq!(
+            kept_from("삭제", None),
+            (0, vec![1]),
+            "a deletion's undo is not the deletion"
+        );
+        assert_eq!(kept_from("삭제", Some(1)), (0, vec![1]));
+        assert_eq!(kept_from("결제", None), (0, vec![]));
     }
 
     /// A canvas grid (t-70755): its cells are pixels and commit on Enter, so
@@ -3467,6 +3703,7 @@ printf 'ok\n200'
             &["click", "b", "--mark", "0", BROWSER_SETTLE_LATER_FLAG][..],
             &["click", "b", "--mark", "7", "--json"],
             &["click", "b", "--mark", BROWSER_SETTLE_LATER_FLAG, "7"],
+            &["click", "b", "--mark", "7", BROWSER_SETTLE_LATER_FLAG, "x"],
             &["click", "b", "#save", BROWSER_SETTLE_LATER_FLAG],
             &["click", "b", BROWSER_SETTLE_LATER_FLAG],
         ] {

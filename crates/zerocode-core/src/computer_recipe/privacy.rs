@@ -44,7 +44,7 @@ pub fn value_positions(tool: &str, argv: &[String]) -> Vec<usize> {
     let needle = matches!(
         method,
         Some(ComputerMethod::Click | ComputerMethod::Find | ComputerMethod::WaitFor)
-    );
+    ) || tool == "browser" && argv.first().is_some_and(|word| word == "click");
     let browser_text = tool == "browser"
         && argv
             .first()
@@ -315,6 +315,18 @@ mod tests {
         for word in ["$file_", "$file", "file_3", "$files_3", "$file_a b"] {
             assert!(!is_file_parameter(word), "{word}");
         }
+    }
+
+    /// What a press is aimed at is the screen's own text, in the page as on
+    /// the desktop: a log keeps it and a recording replays it. What is typed
+    /// is still a value.
+    #[test]
+    fn the_name_a_browser_press_is_aimed_at_is_kept_and_typed_text_is_not() {
+        let argv = |list: &[&str]| list.iter().map(|w| (*w).to_string()).collect::<Vec<_>>();
+        let press = argv(&["click", "browser-1", "--text", "다음", "--nth", "2"]);
+        assert!(value_positions("browser", &press).is_empty());
+        let typed = argv(&["type", "browser-1", "#name", "hunter2"]);
+        assert_eq!(value_positions("browser", &typed), [3]);
     }
 
     #[test]

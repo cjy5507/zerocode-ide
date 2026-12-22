@@ -29,6 +29,7 @@ use zerocode_core::computer_use_protocol::marks::ITEMS_KEY;
 use zerocode_hookd::TeamAnswer;
 
 use super::{Missed, Screen, Seen, Snapshot, World};
+use crate::computer_use::confirm;
 
 /// The pane's host and path among the pages a desk sees (`Desk::pages`), or
 /// two empty strings when no page answers to that label. The query is
@@ -148,7 +149,10 @@ where
         if left == 0 || left < holds {
             return false;
         }
-        (self.road)(RecipeTool::Browser, &argv, &argv).exit_code == 0
+        // The recording did not write this press down; the judge chose it.
+        confirm::holding_here(confirm::policy(), || {
+            (self.road)(RecipeTool::Browser, &argv, &argv).exit_code == 0
+        })
     }
 
     fn walk_from(&mut self, step: usize) -> Option<Value> {

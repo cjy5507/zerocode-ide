@@ -183,7 +183,8 @@ extension ReflexActingScope.Window {
 /// only a window of the app the run was started for. Whose window is under a
 /// point is the window server's answer (`DesktopSelf.ownerPid`); a test hands
 /// its own. A key goes to that app's process alone, and only while it is the
-/// very process the run resolved (`keyRoute`).
+/// very process the run resolved (`keyRoute`). The label under a point is the
+/// one a verb's press reads (`faceLabelAtPoint`), in that app.
 struct DesktopRunBoundary: ReflexInputBoundary {
     let scope: ReflexActingScope
     let owner: @Sendable (CGPoint) -> pid_t?
@@ -193,13 +194,19 @@ struct DesktopRunBoundary: ReflexInputBoundary {
     /// When the scope's process started, read as the run began.
     let scopeStarted: UInt64?
     let focused: @Sendable (pid_t, UInt64) -> CGWindowID?
+    /// The label of what a press at a point lands on, in a process's windows.
+    let labelAt: @Sendable (CGPoint, pid_t) -> String?
+    /// What a Return or an Enter posted to a process would press (`defaultButtonLabels(in:)`).
+    let keyLabelIn: @Sendable (pid_t) -> String?
 
     init(
         scope: ReflexActingScope,
         owner: (@Sendable (CGPoint) -> pid_t?)? = nil,
         isOwn: @escaping @Sendable (pid_t) -> Bool = { DesktopSelf.isOwn($0) },
         started: @escaping @Sendable (pid_t) -> UInt64? = { ProcessStart.of($0) },
-        focused: (@Sendable (pid_t, UInt64) -> CGWindowID?)? = nil
+        focused: (@Sendable (pid_t, UInt64) -> CGWindowID?)? = nil,
+        labelAt: @escaping @Sendable (CGPoint, pid_t) -> String? = { faceLabelAtPoint($0, in: $1) },
+        keyLabelIn: @escaping @Sendable (pid_t) -> String? = { defaultButtonLabels(in: $0) }
     ) {
         self.scope = scope
         self.owner = owner ?? { DesktopSelf.ownerPid(at: $0, window: scope.window) }
@@ -209,7 +216,20 @@ struct DesktopRunBoundary: ReflexInputBoundary {
         }
         self.isOwn = isOwn
         self.started = started
+        self.labelAt = labelAt
+        self.keyLabelIn = keyLabelIn
         scopeStarted = scope.window?.started ?? started(scope.pid)
+    }
+
+    /// Read in the run's app: the press only goes where its window is
+    /// (`refusal`), so what it lands on is that app's.
+    func label(at point: SmoothPointerPath.Point) -> String? {
+        labelAt(CGPoint(x: point.x, y: point.y), scope.pid)
+    }
+
+    /// Read in the run's app too: its keys go to that process alone (`keyRoute`).
+    func keyLabel() -> String? {
+        keyLabelIn(scope.pid)
     }
 
     /// The run's app's process, while it is the process the run began with —
@@ -329,7 +349,9 @@ enum ReflexRuntimeHost {
     /// key and modifier's code from its own key table, resolves what it acts on
     /// (`actingScope`: the plan's own target, never ZeroCode itself), holds the
     /// hand for the run, reads the display at the table's rate and proves its
-    /// monitor hears. The run's one deadline counts from the moment this start
+    /// monitor hears. A press of the run is matched against the words the
+    /// window sent with it (`confirmGuard`, as a verb's press is; t-120197).
+    /// The run's one deadline counts from the moment this start
     /// was first accepted. The same start asked again — its answer lost on the
     /// way — answers the run it started, whatever became of it, and starts
     /// nothing.
@@ -347,6 +369,7 @@ enum ReflexRuntimeHost {
         admit: @escaping @Sendable () -> GuardAdmission,
         standing: @escaping @Sendable () -> GuardAdmission,
         actingScope: (ReflexScope) throws -> ReflexActingScope,
+        confirmGuard: [String: [String]]? = nil,
         benchPressAim: String? = nil
     ) throws -> [String: Any] {
         let pressAim: ReflexPressAim
@@ -452,6 +475,7 @@ enum ReflexRuntimeHost {
             var settings = ReflexSession.Settings(runId: runId, plan: plan, limits: limits, perception: perception, planEpoch: epoch,
                                                    policy: policy, deadlineNs: deadlineNs, presses: presses)
             settings.pressAim = pressAim
+            settings.confirmWords = confirmGuard
             let session = ReflexSession(
                 settings: settings,
                 hand: hand,
@@ -696,6 +720,10 @@ enum ReflexRuntimeHost {
             "monitor": monitor,
             "echoes": status.echoes,
             "othersHeard": status.othersHeard,
+            // `<kind>: <label>` of the press the run ended on for the person.
+            "confirm": nullable(status.confirm?.words),
+            // The kinds it holds a press for, from the words its start carried.
+            "confirmKinds": nullable(status.confirmKinds),
         ]
     }
 
@@ -728,6 +756,8 @@ enum ReflexRuntimeHost {
             "button": receipt.button.map { $0.rawValue as Any } ?? NSNull(),
             "modifiers": receipt.modifiers,
             "reason": receipt.reason.map { $0 as Any } ?? NSNull(),
+            "confirmReadNs": time(receipt.confirmReadNs),
+            "confirm": receipt.confirm.map { $0.words as Any } ?? NSNull(),
         ]
     }
 }

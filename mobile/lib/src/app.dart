@@ -66,6 +66,7 @@ class ZeroIdeApp extends StatelessWidget {
         };
         if (direct.memory != null) {
           bridge.openPersonalization = () => PersonalizationScreen.show(context, direct);
+          bridge.openMemories = () => PersonalizationScreen.show(context, direct, memories: true);
         }
       }
       return bridge;

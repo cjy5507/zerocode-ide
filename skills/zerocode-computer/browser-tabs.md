@@ -1,8 +1,6 @@
 # Built-in browser tabs: the person's control, revisions, upload, diagnosis
 
-Read this when you work in a built-in browser tab: opening one, what the person's pause or hand does to your requests, the revision a mutation carries, `upload`, `diagnose`, `tabs`, `console` and `network`. The text was moved here word for word from the former single-file guide.
-
-Where a paragraph below says "above" or "below", it means the whole guide, which is now split over several files: the table in `SKILL.md` says which file holds what.
+Read this when you work in a built-in browser tab: opening one, what the person's pause or hand does to your requests, the revision a mutation carries, `upload`, `diagnose`, `tabs`, `console` and `network`.
 
 For websites, open a dedicated working tab with `zerocode-browser open <url>`.
 This is a real page in the window's browser, not another Chrome or Safari

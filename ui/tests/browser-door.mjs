@@ -165,7 +165,7 @@ await test("click presses the visible twin and refuses when every match is hidde
 });
 
 await test("a press told the held words leaves a control that says it pays or deletes unpressed", async () => {
-  // What a walk nobody is watching is told (`confirm::held_by_an_unwatched_walk`).
+  // What a walk's press is told (`confirm::held_on_this_walk`).
   const held = [
     { kind: "payment", words: ["결제", "pay"] },
     { kind: "transfer", words: ["이체", "transfer"] },
@@ -274,7 +274,7 @@ const KEYS = MARKS_REQUEST.keys;
 /* The settle's watch is kept under the guest's own slot name
  * (`settle_watch`, cmd/browser.rs), read from the one file both sides read. */
 const WATCH = (await readFile(resolve(UI, "browser-guest-key.txt"), "utf8")).trim();
-const SETTLE_REQUEST = { watch: WATCH, busy: (rustList(CORE, "BROWSER_SETTLE_BUSY") || []).join(",") };
+const SETTLE_REQUEST = { watch: WATCH, busy: (rustList(CORE, "BROWSER_SETTLE_BUSY") || []).join(","), parseWait: rustNumber(CORE, "BROWSER_PARSE_WAIT_MS") };
 /* The page says a field holds a secret under the door's own word — the
  * encoder hides every key that names a secret — and the door answers it
  * under the question's key (`look_of`, cmd/browser.rs). */
@@ -345,6 +345,118 @@ await test("a_secret_field_is_judged_once_for_typing_and_looking", async () => {
     assert(JSON.stringify(looked) === JSON.stringify(expected), "the look judges another way than the typing", looked);
     return JSON.stringify(typed);
   } finally { await judged.close(); }
+});
+
+/* A control that declares no kind — a tree's `<a>` with no address, a filter's
+ * label over a hidden box, an icon a framework listens on — is one a person
+ * presses all the same, and a walk can press only what has a number. Each is
+ * numbered once, in the page's order; what only looks pressable (words inside
+ * a control, a box around a link, a page that shows a pointer everywhere) is
+ * not. */
+const PLAIN_FIXTURE = `<!doctype html><title>plain controls</title>
+<style>body{font:16px system-ui;margin:8px} .p{cursor:pointer} .gone{position:absolute;opacity:0;width:0;height:0} .clipped{position:absolute;width:1px;height:1px;margin:0;overflow:hidden;clip:rect(0,0,0,0)} input,button{font:inherit}</style>
+<button id="first" class="p"><span class="p">First</span></button>
+<ul><li><a id="branch" class="p" data-id="2">Chapter two <b>of six</b></a></li></ul>
+<div><input type="checkbox" class="gone" id="site" value="18"><label for="site" id="site-label">Ruins</label></div>
+<ul><li style="position:relative"><input type="checkbox" class="clipped" id="sent" value="22"><label for="sent" id="sent-label">Tablets</label></li></ul>
+<div><input type="checkbox" id="seen" value="19"><label for="seen" id="seen-label" class="p">Tombs</label></div>
+<div><input type="checkbox" class="gone" id="off" value="20" disabled><label for="off" id="off-label" class="p">Closed</label></div>
+<fieldset disabled><input type="checkbox" class="gone" id="shut" value="21"><label for="shut" id="shut-label" class="p">Shut</label></fieldset>
+<div><i id="glass" title="Find" ng-click="find()">o</i></div>
+<div id="card" class="p"><a href="#inside" id="inside">A linked card</a> with words</div>
+<div id="buy" class="p">지금 결제하기</div>
+<div id="story" class="p">${"A long story in a box that shows a pointer. ".repeat(12)}</div>
+<div id="wordless" class="p" style="width:20px;height:20px"></div>
+<p id="words">Only words</p>
+<button id="last">Last</button>
+<div style="height:2000px"></div><div id="below" class="p">Far below</div>`;
+
+await test("a_look_numbers_the_controls_that_declare_no_kind_once_each_in_the_pages_order", async () => {
+  const look = await browser.newPage({ viewport: { width: 900, height: 700 } });
+  try {
+    await look.setContent(PLAIN_FIXTURE);
+    const answer = await evalJson(look, lookScript());
+    assert(answer.ok, "the look was refused", answer);
+    const said = answer.value.faces.filter((face) => face.hit).map((face) => [face.selector, face.role, face.label].join(" · "));
+    const wanted = ["#first · button · First", "#branch · link · Chapter two of six", "#site-label · checkbox · Ruins", "#sent-label · checkbox · Tablets",
+      "#seen · checkbox · Tombs", "#glass ·  · o", "#inside · link · A linked card", "#buy ·  · 지금 결제하기", "#last · button · Last"];
+    assert(JSON.stringify(said) === JSON.stringify(wanted), "the numbered controls", said);
+
+    // The number presses what the look named: the label's own box, and the
+    // re-measure that proves the pin reads the same face.
+    for (const face of answer.value.faces.filter((one) => one.hit)) {
+      const again = await evalJson(look, remeasureScript(face.selector));
+      assert(["tag", "role", "label"].every((key) => again.value[key] === face[key]), "the pin reads another face", [face, again.value]);
+    }
+    for (const box of ["site", "sent"]) {
+      assert((await evalJson(look, pressScript(`#${box}-label`, undefined))).ok, "the label was not pressed", box);
+      assert(await look.evaluate((id) => document.getElementById(id).checked, box), "the label's box was not ticked", box);
+    }
+
+    // A plain box that pays is held on a walk as a button that pays is.
+    const held = await evalJson(look, script({ selector: "#buy", held: [{ kind: "payment", words: ["결제"] }] }, CLICK_BODY));
+    assert(held.ok === false && held.code === "held_press" && held.kind === "payment", "a plain payment was pressed", held);
+
+    // A page that shows a pointer everywhere says nothing by it.
+    await look.addStyleTag({ content: "body { cursor: pointer }" });
+    const everywhere = await evalJson(look, lookScript());
+    const extra = everywhere.value.faces.filter((face) => ["#words", "#buy", "#card"].includes(face.selector));
+    assert(extra.length === 0, "a pointer over the whole page numbered its words", extra);
+  } finally { await look.close(); }
+});
+
+/* A walk asks after every press whether its words are on the page. It asks for
+ * what a person reads, and it leaves the page as it was: a page that keeps its
+ * own text nodes (React, Vue) writes into them later, and the next look
+ * numbers the screen where the walk stands. */
+await test("a count reads the words the page shows and touches nothing", async () => {
+  const shown = await browser.newPage({ viewport: { width: 900, height: 600 } });
+  try {
+    await shown.setContent(`<p>A <a href="#x">hash map</a> stores
+      keys&nbsp;and values.</p><p style="display:none">Shipping details</p>
+      <p>Ready one</p><div style="height:2000px"></div><p id="live">READY two</p>`);
+    const before = await shown.evaluate(() => {
+      window.kept = document.getElementById("live").firstChild;
+      return document.documentElement.outerHTML;
+    });
+    const counts = [];
+    for (const words of ["a hash map stores keys and values", "Shipping details", "Ready", "Ready", " ", "nowhere"]) {
+      counts.push((await evalJson(shown, twin.countScript(words))).value);
+    }
+    assert(JSON.stringify(counts) === JSON.stringify([1, 0, 2, 2, 0, 0].map((count) => ({ count, index: 0 }))), "the words counted", counts);
+    const after = await shown.evaluate(() => ({ html: document.documentElement.outerHTML, y: scrollY }));
+    assert(after.html === before && after.y === 0, "the count changed or moved the page", after);
+    const written = await shown.evaluate(() => { window.kept.nodeValue = "Finished"; return document.getElementById("live").innerText; });
+    assert(written === "Finished", "the page lost the text it keeps", written);
+  } finally { await shown.close(); }
+});
+
+/* A control that shows only a picture says what the picture says — the words
+ * a held press already reads — so a judge that reads names can choose it. */
+await test("a_control_that_shows_only_a_picture_is_named_by_it", async () => {
+  const look = await browser.newPage({ viewport: { width: 900, height: 700 } });
+  try {
+    const dot = 'width="24" height="24" src="data:image/gif;base64,R0lGODlhAQABAAAAACw="';
+    await look.setContent(`
+      <button id="find"><img alt="Search" ${dot}></button>
+      <a id="cart" href="#cart"><i aria-label="Cart" style="display:inline-block;width:24px;height:24px"></i></a>
+      <input id="send" type="image" alt="Send" ${dot}>
+      <div id="card" style="cursor:pointer;width:80px"><img alt="Blue bowl" ${dot}></div>
+      <button id="own" aria-label="Close"><img alt="x" ${dot}></button>
+      <button id="words"><img alt="star" ${dot}> Save</button>
+      <button id="bare"><img alt="" ${dot}></button>
+      <button id="drop"><img alt="삭제" ${dot}></button>`);
+    const answer = await evalJson(look, lookScript());
+    const said = answer.value.faces.filter((face) => face.hit).map((face) => face.selector + " · " + face.label);
+    const wanted = ["#find · Search", "#cart · Cart", "#send · Send", "#card · Blue bowl", "#own · Close", "#words · Save", "#bare · ", "#drop · 삭제"];
+    assert(JSON.stringify(said) === JSON.stringify(wanted), "the names", said);
+    // What a look can name, a held press reads: a picture's words hold as the control's own do.
+    const words = { delete: "삭제", transfer: "send" };
+    for (const [selector, kind] of [["#drop", "delete"], ["#send", "transfer"]]) {
+      const held = await evalJson(look, script({ selector, held: [{ kind, words: [words[kind]] }] }, CLICK_BODY));
+      assert(held.ok === false && held.code === "held_press" && held.kind === kind, "a control named by its picture was pressed", [selector, held]);
+    }
+  } finally { await look.close(); }
 });
 
 await test("one_snapshot_contains_controls_values_and_context_from_one_epoch", async () => {
@@ -522,6 +634,101 @@ await test("a_look_says_when_its_document_is_still_being_parsed", async () => {
     server.closeAllConnections();
     await new Promise((done) => server.close(done));
   }
+});
+
+/* A frame's page arrives on its own: the page around it answers a look at once, with the frame's old page or with
+ * none. So the look says a frame is still to show its page, and the door reads it again (`read_parsed`) — for every
+ * page the frame is sent to, and never longer than the wait: a link to a file says it leaves too, and stays. */
+await test("a_look_says_when_a_frame_on_screen_is_still_to_show_its_page", async () => {
+  const held = new Map();
+  const pages = { "/one": '<a href="/two">To two</a>', "/two": '<a href="/three">To three</a>', "/three": '<a href="/file">The file</a>' };
+  const server = createServer((asked, answer) => {
+    const at = new URL(asked.url, "http://inside.test").pathname;
+    if (at === "/") {
+      answer.setHeader("Content-Type", "text/html; charset=utf-8");
+      answer.end('<!doctype html><title>outer</title><iframe id="main" src="/one" style="width:400px;height:200px"></iframe><iframe src="/never" hidden></iframe>'
+        + '<iframe src="/never" style="position:absolute;top:3000px"></iframe>');
+    } else if (at === "/file") {
+      answer.setHeader("Content-Disposition", "attachment; filename=a.txt");
+      answer.end("a");
+    } else held.set(at, answer);
+  });
+  const begin = async (at) => {
+    while (!held.has(at)) await new Promise((done) => setTimeout(done, 5));
+    held.get(at).setHeader("Content-Type", "text/html; charset=utf-8");
+    held.get(at).write(`<!doctype html><title>${at}</title>${"<!-- -->".repeat(300)}`);
+  };
+  await new Promise((done) => server.listen(0, "127.0.0.1", done));
+  const outer = await browser.newPage();
+  const look = async (request = MARKS_REQUEST) => {
+    const { value } = await evalJson(outer, script(request, `${OBSERVE_HELPERS}\n${MARK_HELPERS}\n${MARKS_BODY}`));
+    return { arriving: value.arriving, loading: value.loading, faces: value.faces };
+  };
+  const says = async (arriving, labels, when) => {
+    const now = await look();
+    assert(now.arriving === arriving && now.loading === false && JSON.stringify(now.faces.map((face) => face.label)) === JSON.stringify(labels), when, now);
+    return now.faces[0];
+  };
+  const until = async (label) => { for (let n = 0; n < 200 && (await look()).faces[0]?.label !== label; n += 1) await new Promise((done) => setTimeout(done, 5)); };
+  const press = async (face) => {
+    const epoch = await outer.evaluate(() => String(performance.timeOrigin));
+    const pressed = await evalJson(outer, pressScript(face.selector, { epoch, value: face.valueDigest, watch: WATCH }));
+    assert(pressed.ok, "the frame's link was not pressed", pressed);
+  };
+  try {
+    await outer.goto(`http://127.0.0.1:${server.address().port}/`, { waitUntil: "commit" });
+    await outer.waitForSelector("#main", { state: "attached" });
+    await outer.waitForFunction(() => document.readyState !== "loading");
+    await says(true, [], "a frame whose page has not come yet");
+    await begin("/one");
+    await says(true, [], "a frame whose page has begun to come");
+    held.get("/one").end(pages["/one"]);
+    await until("To two");
+    // Two slow pages in a row, inside one page that never changes.
+    for (const [at, was, next] of [["/two", "To two", "To three"], ["/three", "To three", "The file"]]) {
+      const link = await says(false, [was], "a frame that shows its page");
+      await press(link);
+      await says(true, [was], `the old page of a frame on its way to ${at}`);
+      const settle = (await evalJson(outer, settleScript())).value;
+      assert(settle.busy === true, "a page whose frame is on its way read as settled", settle);
+      await begin(at);
+      held.get(at).end(pages[at]);
+      await until(next);
+    }
+    const file = await says(false, ["The file"], "the third page");
+    await press(file);
+    await says(true, ["The file"], "a link to a file says it leaves");
+    await new Promise((done) => setTimeout(done, 60));
+    const kept = await look({ ...MARKS_REQUEST, parseWait: 50 });
+    assert(kept.arriving === false && kept.faces.length === 1, "a page that stayed was waited for past the wall", kept);
+    return "blank, being parsed, leaving twice, staying";
+  } finally {
+    await outer.close();
+    server.closeAllConnections();
+    await new Promise((done) => server.close(done));
+  }
+});
+
+/* A page a script draws is parsed long before it shows anything: 8 of 24 public pages had nothing to press for 0.8 to
+ * 7 seconds after it. A look at one says it is still arriving, for the wait a page being parsed gets; a page that has
+ * nothing to press, or had its wait, is answered as it stands. */
+await test("a_look_says_when_a_page_just_parsed_has_drawn_nothing_to_press_yet", async () => {
+  const drawn = await browser.newPage();
+  const look = async (wait) => (await evalJson(drawn, script({ ...MARKS_REQUEST, ...(wait ? { parseWait: wait } : {}) }, `${OBSERVE_HELPERS}\n${MARK_HELPERS}\n${MARKS_BODY}`))).value;
+  const open = (body) => drawn.goto(`data:text/html,${encodeURIComponent(`<!doctype html><title>drawn</title>${body}`)}`);
+  try {
+    await open('<div id="root"></div><script>window.draw = () => { root.innerHTML = "<button>Continue</button>"; };</script>');
+    const early = await look();
+    assert(early.arriving === true && early.loading === false && early.faces.length === 0, "a page that has drawn nothing yet did not say so", early);
+    await drawn.evaluate(() => window.draw());
+    const whole = await look();
+    assert(whole.arriving === false && whole.faces.length === 1, "a page that shows its button still said it was arriving", whole);
+    await open("<p>Only words</p>");
+    await drawn.waitForTimeout(80);
+    const words = await look(50);
+    assert(words.arriving === false, "a page with nothing to press was waited for past the wait", words);
+    return "nothing yet, drawn, nothing at all";
+  } finally { await drawn.close(); }
 });
 
 /* A press that leaves its settle for later (t-9712) is answered with a look
@@ -3263,8 +3470,306 @@ await test("the_typing_body_answers_without_the_value_it_typed_in_the_page_and_i
   const answers = [...TYPE_BODY.matchAll(/zcEncode\(([\s\S]*?)\);/g)].map((one) => one[1]);
   assert(answers.length >= 3, "the typing answers in a few places", answers.length);
   for (const answer of answers) assert(!/request\.text/.test(answer), "an answer of the typing never carries the value it typed", answer);
-  assert(TYPE_BODY.includes("frame_sealed") && TYPE_BODY.includes("form_stale"), "and the two refusals of a field in a frame are in the typing's body");
+  assert(HELPERS.includes("frame_sealed") && TYPE_BODY.includes("form_stale"), "and the two refusals of a field in a frame are the picker's and the typing's");
   return `${answers.length} answers`;
+});
+
+/* A control inside a frame of the page's own origin, or inside an open shadow root, is reached by a path — what holds
+ * it, " >> ", the selector in there — by every verb that takes a selector, and pressed as one on the page is: with the
+ * events of its own window, at a point of its own viewport, and never through what covers it. */
+const INSIDE = `<!doctype html><title>inside</title><style>body{margin:0;font:16px system-ui} iframe{display:block;width:600px;height:260px;border:4px solid;margin:30px 0 0 40px}</style>
+  <a href="#top" id="top" title="Home >> News">Top</a>
+  <iframe id="main" srcdoc='<!doctype html><style>body{margin:0;font:16px system-ui}</style><div style="height:60px">Post</div><button id="go">Open the post</button><button id="late" style="position:absolute;top:900px">Far below</button><my-card id="card">Card words</my-card><script>
+    window.heard = [];
+    for (const type of ["pointerdown", "mousedown", "click"]) document.addEventListener(type, (event) => heard.push([type, event.composedPath()[0].id, event instanceof MouseEvent, event.view === window, Math.round(event.clientX), Math.round(event.clientY)]));
+    card.attachShadow({ mode: "open" }).innerHTML = "<button id=deep><slot></slot></button>";
+  </script>'></iframe>
+  <x-bar id="bar"><b>Pay</b> now</x-bar>
+  <x-list id="list"></x-list>
+  <iframe id="shut" sandbox="allow-scripts" srcdoc="<button id=go>Go</button>"></iframe>
+  <script>
+    window.pressed = [];
+    bar.attachShadow({ mode: "open" }).innerHTML = "<button id=pay><span><slot></slot></span></button><button id=icon><x-icon></x-icon></button>";
+    bar.shadowRoot.querySelector("x-icon").attachShadow({ mode: "open" }).innerHTML = "<i id=mark style='display:inline-block;width:20px;height:20px'></i>";
+    list.attachShadow({ mode: "open" }).innerHTML = "<div><div><button>Deep one</button></div></div><div><button>Second</button></div>";
+    for (const root of [bar.shadowRoot, list.shadowRoot]) root.addEventListener("click", (event) => pressed.push(event.target.textContent || event.target.id));
+  </script>`;
+const openInside = async () => {
+  const inside = await browser.newPage({ viewport: { width: 900, height: 700 } });
+  await inside.setContent(INSIDE);
+  await inside.waitForTimeout(150);
+  return inside;
+};
+await test("a_control_inside_a_frame_or_an_open_shadow_root_is_pressed_by_its_path", async () => {
+  const inside = await openInside();
+  try {
+    const press = (selector, held = undefined) => evalJson(inside, script({ selector, held }, CLICK_BODY));
+    const go = await press("#main >> #go");
+    assert(go.ok, "the button in the frame was not pressed", go);
+    const heard = await inside.evaluate(() => document.getElementById("main").contentWindow.heard);
+    const at = await inside.evaluate(() => { const r = document.getElementById("main").contentDocument.getElementById("go").getBoundingClientRect(); return [Math.round(r.left + r.width / 2), Math.round(r.top + r.height / 2), r.left, r.top]; });
+    assert(JSON.stringify(heard.map((one) => one.slice(0, 4))) === JSON.stringify(["pointerdown", "mousedown", "click"].map((type) => [type, "go", true, true])), "the frame did not hear its own window's press", heard);
+    for (const [type, , , , x, y] of heard.slice(0, 2)) assert(Math.abs(x - at[0]) <= 1 && Math.abs(y - at[1]) <= 1, `${type} stands at another point of the frame's viewport`, { heard, at });
+    // The rectangle answered is where the control stands on the page's own screen.
+    const frame = await inside.evaluate(() => { const r = document.getElementById("main").getBoundingClientRect(); return [r.left + 4, r.top + 4]; });
+    assert(Math.abs(go.value.rect[0] - frame[0] - at[2]) < 1 && Math.abs(go.value.rect[1] - frame[1] - at[3]) < 1, "the rectangle is not on the page's screen", { rect: go.value.rect, frame, at });
+    // One scrolled out of the frame's own window is brought into it first; a component inside the frame is a second step of the path.
+    for (const [path, id] of [["#main >> #late", "late"], ["#main >> #card >> #deep", "deep"]]) {
+      const one = await press(path);
+      assert(one.ok, `${path} was not pressed`, one);
+      assert((await inside.evaluate(() => document.getElementById("main").contentWindow.heard.at(-1)))[1] === id, `${path} pressed something else`);
+    }
+    for (const path of ["#bar >> #icon", "#list >> :host > div:nth-of-type(2) > button"]) assert((await press(path)).ok, `${path} was not pressed`);
+    assert(JSON.stringify(await inside.evaluate(() => window.pressed)) === JSON.stringify(["icon", "Second"]), "the shadow root's button did not hear its press");
+    // What covers it is refused, wherever the cover stands.
+    await inside.evaluate(() => document.body.insertAdjacentHTML("beforeend", '<div id="cover" style="position:fixed;inset:0;background:#fff8"></div>'));
+    assert((await press("#main >> #go")).code === "element_obscured", "a covered frame was pressed through");
+    assert((await press("#bar >> #icon")).code === "element_obscured", "a covered component was pressed through");
+    await inside.evaluate(() => document.getElementById("cover").remove());
+    // Each step that cannot be taken says why, and what is CSS as it stands is no path.
+    const codes = {};
+    for (const path of ["#shut >> #go", "#none >> #go", "#main >> #none", "#main >> <<<", "#top >> #go"]) codes[path] = (await press(path)).code;
+    assert(JSON.stringify(Object.values(codes)) === JSON.stringify(["frame_sealed", "selector_not_found", "selector_not_found", "invalid_selector", "frame_sealed"]), "a step's refusal", codes);
+    assert((await press('a[title="Home >> News"]')).ok, "a selector whose words hold the separator was read as a path");
+    await inside.evaluate(() => { document.getElementById("main").style.display = "none"; });
+    assert((await press("#main >> #go")).code === "element_not_visible", "a hidden frame's button");
+    return JSON.stringify(codes);
+  } finally { await inside.close(); }
+});
+
+/* A form hands out its fields as properties of its own: with a field named id, `form.id` is that field, not a word. */
+await test("a_button_in_a_form_with_a_field_named_id_is_pressed_by_the_path_its_look_gives", async () => {
+  const page = await browser.newPage();
+  try {
+    await page.setContent(`<form><input name="id" aria-label="아이디"><button type="button" onclick="window.pressed = true">로그인</button></form>`);
+    const face = (await evalJson(page, lookScript())).value.faces.find((one) => one.label === "로그인");
+    const pressed = await evalJson(page, script({ selector: face.selector }, CLICK_BODY));
+    assert(pressed.ok && await page.evaluate(() => window.pressed === true), "the button its look numbered was not found again", { face, pressed });
+    return face.selector;
+  } finally { await page.close(); }
+});
+
+await test("a_press_by_number_proves_the_control_its_path_names", async () => {
+  const inside = await openInside();
+  try {
+    for (const [path, label] of [["#main >> #go", "Open the post"], ["#list >> :host > div:nth-of-type(2) > button", "Second"], ["#bar >> #pay", "Pay now"], ["#main >> #card >> #deep", "Card words"]]) {
+      const now = await evalJson(inside, remeasureScript(path));
+      assert(now.ok && now.value.found && now.value.label === label, `${path} was not measured`, now);
+    }
+    const [now, frame, own] = [(await evalJson(inside, remeasureScript("#main >> #go"))).value,
+      ...(await inside.evaluate(() => { const f = document.getElementById("main"); return [f, f.contentDocument.getElementById("go")].map((el) => { const r = el.getBoundingClientRect(); return [r.left, r.top]; }); }))];
+    assert(Math.abs(now.x - frame[0] - 4 - own[0]) < 1 && Math.abs(now.y - frame[1] - 4 - own[1]) < 1, "the pin measures another place", { now, frame, own });
+    assert((await evalJson(inside, remeasureScript("#shut >> #go"))).value.found === false, "a sealed frame's button was found");
+    // The same words in the next page of the frame are another control: what the pin keeps of it differs.
+    const kept = now.valueDigest;
+    await inside.evaluate(() => new Promise((done) => { const f = document.getElementById("main"); f.onload = done; f.srcdoc = f.srcdoc + " "; }));
+    const next = (await evalJson(inside, remeasureScript("#main >> #go"))).value;
+    assert(next.found && next.label === now.label && kept && next.valueDigest !== kept, "the frame's next page holds the same pin", { kept, next });
+    const pressed = await evalJson(inside, pressScript("#main >> #go", { epoch: next.documentEpoch, value: kept, watch: WATCH }));
+    assert(pressed.code === "value_changed", "a control of the frame's earlier page was pressed", pressed);
+    return next.valueDigest;
+  } finally { await inside.close(); }
+});
+
+/* What a component shows is often built in its shadow root and filled from outside it: the button's own text is empty
+ * and its words stand in a slot. A walk's held press reads what a person reads there, on every road that presses. */
+await test("a_walk_holds_a_button_whose_words_stand_in_a_slot_or_around_a_shadow_root", async () => {
+  const inside = await openInside();
+  try {
+    const held = [{ kind: "payment", words: ["pay now"] }];
+    for (const path of ["#bar >> #pay", "#bar"]) {
+      const answer = await evalJson(inside, script({ selector: path, held }, CLICK_BODY));
+      assert(answer.code === "held_press" && answer.said === "Pay now", `${path} pressed a payment`, answer);
+    }
+    // A point inside the button's icon, which is a component of its own, presses the button.
+    await inside.evaluate(() => { document.getElementById("bar").shadowRoot.getElementById("icon").insertAdjacentText("beforeend", "Pay now"); });
+    const point = await inside.evaluate(() => { const r = document.getElementById("bar").shadowRoot.querySelector("x-icon").shadowRoot.getElementById("mark").getBoundingClientRect(); return { x: (r.left + r.width / 2) * devicePixelRatio, y: (r.top + r.height / 2) * devicePixelRatio }; });
+    const answer = await evalJson(inside, script({ ...point, held }, rustText(DOOR, "POINT_PRESS_BODY")));
+    assert(answer.code === "held_press", "a point on the button's icon pressed a payment", answer);
+    assert((await inside.evaluate(() => window.pressed)).length === 0, "the page heard a held press");
+    assert((await evalJson(inside, script({ selector: "#bar >> #icon", held: [{ kind: "delete", words: ["delete"] }] }, CLICK_BODY))).ok, "a button that says no such word was held");
+    return "held";
+  } finally { await inside.close(); }
+});
+
+await test("a_field_inside_a_shadow_root_or_a_frame_takes_its_text_and_its_file_by_its_path", async () => {
+  const inside = await openInside();
+  try {
+    await inside.evaluate(() => { document.getElementById("list").shadowRoot.innerHTML = '<input id="q" aria-label="Search"><input id="pw" type="password">'; });
+    const typed = await evalJson(inside, twin.typeScript("#list >> #q", "first words", "keys"));
+    assert(typed.ok && await inside.evaluate(() => document.getElementById("list").shadowRoot.getElementById("q").value) === "first words", "the words did not go in", typed);
+    const secret = await evalJson(inside, twin.typeScript("#list >> #pw", "first words", "keys"));
+    assert(secret.ok && secret.value.method === "held" && secret.value.secureField === true, "a password field in a shadow root took keys", secret);
+    await inside.evaluate(() => document.getElementById("main").contentDocument.body.insertAdjacentHTML("afterbegin", '<input id="file" type="file">'));
+    const sent = await evalJson(inside, twin.uploadScript("#main >> #file", [{ name: "note.txt", mime: "text/plain", data: "aGk=" }]));
+    assert(sent.ok && sent.value.verified === true && await inside.evaluate(() => document.getElementById("main").contentDocument.getElementById("file").files[0].name) === "note.txt", "the frame's file field did not take the file", sent);
+    return typed.value.method;
+  } finally { await inside.close(); }
+});
+
+/* A walk sends a Return on a page from a search field alone, so the look says which fields those are: the ones the page
+ * declares, and the one-line ones whose own name or words say it. A sign-in, a message to a room named for a search, a
+ * post's keywords, a research topic and a secret are none. */
+await test("a_look_says_which_fields_a_person_searches_with", async () => {
+  const look = await browser.newPage({ viewport: { width: 900, height: 900 } });
+  try {
+    await look.setContent(`<!doctype html><title>search fields</title><input id=typed type=search><input id=roled role=searchbox><input id=hinted enterkeyhint=search>
+      <form role=search><input id=inside aria-label=Where></form><input id=named name=searchWord2><input id=held placeholder="검색어를 입력하세요"><label>Search the docs <input id=labelled></label>
+      <form method=get><input id=mail type=email placeholder="you@example.com"></form><input id=login name=acct><textarea id=note aria-label="Message to search-team"></textarea><input id=tags name=keywords>
+      <input id=topic aria-label="Research topic"><input id=short name=q><form role=search><input id=pw type=password aria-label=Password></form><input id=other>`);
+    const answer = await evalJson(look, lookScript());
+    assert(answer.ok, "the look was refused", answer);
+    const said = answer.value.faces.filter((face) => face.field && face.field[KEYS.search] === true).map((face) => face.selector.slice(1));
+    assert(JSON.stringify(said) === JSON.stringify(["typed", "roled", "hinted", "inside", "named", "held", "labelled", "short"]), "the search fields", said);
+    assert(answer.value.faces.filter((face) => face.field).length === 15, "a field was not read", answer.value.faces.map((face) => face.selector));
+    return `${said.length} of 15`;
+  } finally { await look.close(); }
+});
+
+/* A look numbers what a person sees, wherever the page keeps it: a blog's whole body is a frame of the page's own
+ * origin, a site's buttons are components whose own button stands in a shadow root. Each is numbered once, where it
+ * stands on the page's screen and in the page's order, by the words it shows; what the frame's own edge cuts off, what
+ * something covers and what a frame of another origin holds is not. */
+const NUMBERED_INSIDE = `<!doctype html><title>numbered inside</title><style>body{margin:0;font:16px system-ui} x-save,x-find{cursor:pointer} iframe{display:block;border:0} .p{cursor:pointer}</style>
+  <button id="first">First</button>
+  <iframe id="body" style="width:700px;height:300px;margin-left:50px" srcdoc='<!doctype html><style>body{margin:0;font:16px system-ui} .p{cursor:pointer}</style><h1>Today</h1><a href="#post" onclick="return false">Read the post</a> <div class=p style="width:90px">Like it</div>
+    <label>Search <input id=q value=tea></label><input id=pw type=password value=hidden aria-label=Password><ul><li>One row of the list</li></ul><x-more id=more>More posts</x-more>
+    <button style="position:absolute;top:290px;height:60px">Cut by the edge</button><button style="position:absolute;top:1200px">Far below</button>
+    <iframe style="width:200px;height:60px;border:0" srcdoc="<button>Inner of inner</button>"></iframe>
+    <script>more.attachShadow({ mode: "open" }).innerHTML = "<p>Heading</p><p><button><slot></slot></button></p>";</script>'></iframe>
+  <x-save id="save">Save <b>this</b></x-save>
+  <x-find><input aria-label="Slotted"></x-find>
+  <button id="under" style="position:absolute;left:720px;top:10px;width:80px;height:40px">Under</button><x-cover id="cover" style="position:absolute;left:720px;top:10px;width:80px;height:40px"></x-cover>
+  <iframe id="shut" sandbox="allow-scripts" style="width:200px;height:50px" srcdoc="<button>Sealed</button>"></iframe>
+  <button id="last">Last</button>
+  <script>
+    save.attachShadow({ mode: "open" }).innerHTML = "<button><span><slot></slot></span></button><div role=button style='display:inline-block'>Menu</div>";
+    document.querySelector("x-find").attachShadow({ mode: "open" }).innerHTML = "<div><button>Before</button><slot></slot></div>";
+    cover.attachShadow({ mode: "open" }).innerHTML = "<a href='#over' style='position:absolute;inset:0;background:#fff'>Over</a>";
+  </script>`;
+await test("a_look_numbers_the_controls_inside_the_pages_own_frames_and_open_shadow_roots", async () => {
+  const look = await browser.newPage({ viewport: { width: 900, height: 700 } });
+  try {
+    await look.setContent(NUMBERED_INSIDE);
+    await look.waitForTimeout(250);
+    const answer = await evalJson(look, lookScript());
+    assert(answer.ok, "the look was refused", answer);
+    const faces = answer.value.faces.filter((face) => face.hit);
+    const wanted = ["button · First", "link · Read the post", " · Like it", "textbox · tea", "textbox · Password", "button · More posts", "button · Inner of inner",
+      "button · Save this", "button · Menu", "button · Before", "textbox · Slotted", "link · Over", "button · Last"];
+    const said = faces.map((face) => face.role + " · " + face.label.replace(/\s+/g, " "));
+    assert(JSON.stringify(said) === JSON.stringify(wanted), "the numbered controls", said);
+    // Each number finds its own control again, at its place on the page's screen, and presses it.
+    for (const face of faces) {
+      const again = await evalJson(look, remeasureScript(face.selector));
+      assert(again.value.found && ["tag", "role", "label", "x", "y"].every((key) => again.value[key] === face[key]), "the pin reads another face", [face, again.value]);
+      assert((face.valueDigest ?? null) === again.value.valueDigest, "the pin holds something the look did not read", [face, again.value]);
+    }
+    for (const face of faces) {
+      const pressed = await evalJson(look, pressScript(face.selector, { epoch: answer.value.snapshot[KEYS.epoch], value: face.valueDigest ?? null, watch: WATCH }));
+      assert(pressed.ok, "a numbered control was not pressed", [face, pressed]);
+    }
+    const [post, frame] = [faces[1], await look.evaluate(() => { const r = document.getElementById("body").getBoundingClientRect(); return { x: r.left, y: r.top }; })];
+    assert(post.x >= frame.x && post.y > frame.y, "the frame's link stands off the page's screen", { post, frame });
+    // A field in there is read as one on the page is, a secret never.
+    const fields = faces.filter((face) => face.field).map((face) => [face.field[KEYS.label], face.field.masked, face.field[KEYS.value], face.field[KEYS.near]]);
+    assert(JSON.stringify(fields) === JSON.stringify([["Search", false, "tea", "Today"], ["Password", true, "", "Today"], ["Slotted", false, "", ""]]), "the fields", fields);
+    assert(!JSON.stringify(answer).includes("hidden") && faces[4].valueDigest.endsWith(" secret"), "a secret in a frame left its page", faces[4]);
+    const rows = answer.value.snapshot[KEYS.rows].map((row) => row[KEYS.text]);
+    assert(rows.includes("One row of the list"), "the frame's rows are not in the look", answer.value.snapshot);
+    return `${faces.length} numbered`;
+  } finally { await look.close(); }
+});
+
+/* What a page shows is also what its frames and its open shadow roots show: a read and a count answer all of it,
+ * the page's own text first, and nothing a component keeps folded away. */
+await test("a_read_and_a_count_answer_the_text_inside_frames_and_shadow_roots", async () => {
+  const shown = await browser.newPage({ viewport: { width: 900, height: 700 } });
+  try {
+    await shown.setContent(`<!doctype html><title>words inside</title><p>Outer words</p>
+      <iframe id="main" style="width:300px;height:80px" srcdoc="<style>p{margin:0}</style><p>Post of <b>today</b></p><p style='display:none'>Folded post</p><x-in></x-in><script>document.querySelector('x-in').attachShadow({ mode: 'open' }).innerHTML = '<p>Deep words</p>';</script>"></iframe>
+      <iframe hidden srcdoc="Unseen frame"></iframe>
+      <x-card id="card">Slotted words</x-card><x-shut style="display:none"></x-shut><x-bare></x-bare>
+      <script>
+        card.attachShadow({ mode: "open" }).innerHTML = "<style>p { margin: 0 }</style><p>Card <b>title</b></p><div style='display:contents'><p>Contents words</p></div><slot></slot><div hidden>Folded card</div><p style='visibility:hidden'>Blank card</p>";
+        document.querySelector("x-shut").attachShadow({ mode: "open" }).innerHTML = "<p>Unseen card</p>";
+        document.querySelector("x-bare").attachShadow({ mode: "open" }).append("Bare words");
+      </script>`);
+    await shown.waitForTimeout(200);
+    const said = (await evalJson(shown, twin.readScript())).value.text;
+    const count = async (words) => (await evalJson(shown, twin.countScript(words))).value.count;
+    const seen = ["Outer words", "Slotted words", "Post of today", "Card title", "Contents words", "Bare words", "Deep words"];
+    for (const words of seen) assert(said.replace(/\s+/g, " ").split(words).length === 2 && await count(words) === 1, `"${words}" is not read once`, { said, count: await count(words) });
+    for (const words of ["Unseen", "Folded", "Blank", "margin"]) assert(!said.includes(words) && await count(words) === 0, `"${words}" is not on the screen`, said);
+    assert(said.startsWith("Outer words") && await count("words") === 5, "the page's own text is not first", said);
+    // One element read by its selector says what stands inside it, its own words first; one with nothing inside, as before.
+    const card = (await evalJson(shown, twin.readScript("#card"))).value.text;
+    assert(/^Slotted words\s+Card title\s+Contents words\s*$/.test(card), "a component read by its selector", card);
+    assert((await evalJson(shown, twin.readScript("p"))).value.text === "Outer words", "a plain paragraph is read as it was");
+    return said.replace(/\s+/g, " ");
+  } finally { await shown.close(); }
+});
+
+/* A page whose content stands in a box or a frame of its own has nowhere to scroll itself, and a page's scroll moved
+ * nothing on it: a scroll moves what a wheel over the middle of the screen would. A page that can scroll does. */
+await test("a_scroll_moves_the_box_or_the_frame_a_wheel_would_when_the_page_has_nowhere_to_go", async () => {
+  const boxed = await browser.newPage({ viewport: { width: 800, height: 600 } });
+  const tall = "<div style='height:3000px'>Tall</div>";
+  const scroll = async (asked) => (await evalJson(boxed, twin.scrollScript(asked))).value;
+  const page = Math.floor(600 * twin.SCROLL_PAGE_PERCENT / 100);
+  try {
+    const said = [];
+    for (const [name, body, stands] of [
+      ["box", `<div id=box style="height:600px;overflow-y:auto">${tall}</div>`, () => document.getElementById("box").scrollTop],
+      ["shadow box", `<x-app></x-app><script>document.querySelector("x-app").attachShadow({ mode: "open" }).innerHTML = "<main style='height:600px;overflow:auto'>${tall}</main>";</script>`, () => document.querySelector("x-app").shadowRoot.querySelector("main").scrollTop],
+      ["frame", `<iframe id=main style="display:block;width:100%;height:600px;border:0" srcdoc="<!doctype html><body style='margin:0'>${tall}"></iframe>`, () => document.getElementById("main").contentWindow.scrollY],
+      ["page", `<div id=box style="height:400px;overflow-y:auto">${tall}</div>${tall}`, () => window.scrollY],
+    ]) {
+      await boxed.setContent(`<!doctype html><style>body{margin:0}</style>${body}`);
+      await boxed.waitForTimeout(100);
+      const steps = [];
+      for (const [asked, y] of [[{ kind: "page", direction: "down" }, page], [{ kind: "by", dx: 0, dy: 40 }, page + 40], [{ kind: "page", direction: "up" }, 40], [{ kind: "bottom" }, null], [{ kind: "top" }, 0]]) {
+        const answer = await scroll(asked);
+        assert(answer.y === await boxed.evaluate(stands) && (y === null ? answer.y > 2000 : answer.y === y), `${name}: ${asked.kind}`, { answer, y });
+        steps.push(answer.y);
+      }
+      said.push(`${name} ${steps.join("/")}`);
+    }
+    // A box a wheel would not move, or one the middle of the screen is not over, stays.
+    await boxed.setContent(`<!doctype html><style>body{margin:0}</style><div style="height:300px;overflow:hidden">${tall}</div><div id=side style="position:absolute;left:0;top:0;width:100px;height:600px;overflow:auto">${tall}</div>`);
+    const still = await scroll({ kind: "page", direction: "down" });
+    assert(still.y === 0 && await boxed.evaluate(() => [...document.querySelectorAll("div")].every((one) => one.scrollTop === 0)), "a box no wheel would move was scrolled", still);
+    return said.join(", ");
+  } finally { await boxed.close(); }
+});
+
+/* A page may ask for smooth scrolling (GitHub, MDN and gov.kr do). A script's scroll then only begins: the scroll
+ * answered where the page stood before it, a control off the screen was refused as covered, and the next look
+ * numbered a page on the move. Every scroll of the door lands before it answers. */
+await test("a_page_that_scrolls_smoothly_is_where_the_door_scrolled_it_at_once", async () => {
+  const smooth = await browser.newPage({ viewport: { width: 800, height: 600 } });
+  try {
+    await smooth.setContent(`<style>html { scroll-behavior: smooth }</style><p id="top">Top</p><div style="height: 4000px"></div>
+      <button id="go" onclick="this.textContent = 'Went'">Go</button><input id="who"><input id="file" type="file"><div style="height: 4000px"></div>`);
+    const stands = () => smooth.evaluate(() => Math.round(window.scrollY));
+    const home = () => smooth.evaluate(() => window.scrollTo({ top: 0, behavior: "instant" }));
+    for (const [asked, lands] of [[{ kind: "page", direction: "down" }, Math.floor(600 * twin.SCROLL_PAGE_PERCENT / 100)], [{ kind: "by", dx: 0, dy: 300 }, 300], [{ kind: "top" }, 0], [{ kind: "selector", selector: "#go" }, null], [{ kind: "bottom" }, null]]) {
+      await home();
+      if (asked.kind === "top") await smooth.evaluate(() => window.scrollTo({ top: 900, behavior: "instant" }));
+      const answer = await evalJson(smooth, twin.scrollScript(asked));
+      assert(answer.ok && answer.value.y === await stands() && (lands === null ? answer.value.y > 3000 : answer.value.y === lands), "the scroll answered before it landed", { asked, answer });
+    }
+    await home();
+    const pressed = await evalJson(smooth, pressScript("#go", null));
+    assert(pressed.ok && await smooth.evaluate(() => document.getElementById("go").textContent) === "Went", "a control off the screen was not pressed", pressed);
+    await home();
+    const typed = await evalJson(smooth, twin.typeScript("#who", "Kim", "setter"));
+    assert(typed.ok && await stands() > 3000 && await smooth.evaluate(() => document.getElementById("who").value) === "Kim", "a field off the screen was not typed into", typed);
+    await home();
+    const sent = await evalJson(smooth, twin.uploadScript("#file", [{ name: "note.txt", mime: "text/plain", data: "aGk=" }]));
+    assert(sent.ok && sent.value.verified === true, "a file field off the screen took no file", sent);
+    return "scroll, press, type, upload";
+  } finally { await smooth.close(); }
 });
 
 /* A canvas grid (t-70755): the scene a person showed — a web spreadsheet written through Computer Use. Its
@@ -3433,6 +3938,79 @@ await test("a_key_press_reaches_the_page_as_a_keyboard_does_keydown_keypress_key
     assert(chord.length === 4 && chord.every((line) => !line.startsWith("keypress")), "a chord with the primary modifier writes nothing", chord);
     return `${enter.length + tab.length + letter.length + chord.length} events in order`;
   } finally { await keys.close(); }
+});
+
+/* The oracle is the browser itself: the same page is given the door's Enter and
+ * a real one, field by field, and must send the same forms by the same buttons. */
+await test("enter_in_a_field_sends_the_form_a_persons_enter_sends_and_a_walks_is_held_at_a_button_that_pays", async () => {
+  const forms = await browser.newPage();
+  try {
+    await forms.setContent(`
+      <form id="search"><input id="q" type="search"><button type="button">Clear</button><button id="go">Go</button><button id="other">Other</button></form>
+      <form id="picture"><input id="word"><input id="lens" type="image" alt="Find"></form>
+      <form id="alone"><input id="only"></form>
+      <form id="pair"><input id="left"><input id="right" type="email"></form>
+      <form id="shut"><input id="closed"><button id="off" disabled>Send</button></form>
+      <form id="own"><input id="mine"><button>Go</button></form>
+      <form id="long"><textarea id="area"></textarea><button>Go</button></form>
+      <form id="away"></form><input id="far" form="away"><button id="farther" form="away">Go</button>
+      <input id="loose">
+      <form id="till"><input id="card"><button id="pay">결제하기</button></form>
+      <script>
+        window.sent = []; window.keys = 0;
+        document.addEventListener("keydown", (event) => { window.keys += 1; if (event.target.id === "mine") event.preventDefault(); }, true);
+        document.addEventListener("submit", (event) => { event.preventDefault(); window.sent.push(event.target.id + " by " + (event.submitter ? event.submitter.id : "itself")); }, true);
+      </script>`);
+    const sentBy = async (id, how) => {
+      await forms.evaluate(() => { window.sent = []; window.keys = 0; });
+      await forms.focus("#" + id);
+      const answer = await how();
+      return { answer, sent: await forms.evaluate(() => window.sent.join(", ")), keys: await forms.evaluate(() => window.keys) };
+    };
+    const said = [];
+    for (const id of ["q", "word", "only", "left", "closed", "mine", "area", "far", "loose", "card"]) {
+      const person = await sentBy(id, () => forms.keyboard.press("Enter"));
+      const door = await sentBy(id, () => evalJson(forms, keyScript("enter")));
+      assert(door.answer.ok && door.sent === person.sent, "Enter sent another form than a person's does", { id, door, person });
+      said.push(id + ":" + (door.sent || "nothing"));
+    }
+    const chord = await sentBy("q", () => evalJson(forms, keyScript("cmdorctrl+enter")));
+    assert(chord.answer.ok && chord.sent === "", "a chord sent the form", chord);
+
+    // On a walk nobody is watching: held before the page hears a key, as a press on that button is.
+    const { writes, ...press } = pagePress("enter");
+    const walk = (selector) => script({ selector, writes, press, held: [{ kind: "payment", words: ["결제"] }] }, rustBody("KEY_PRESS_BODY"));
+    const held = await sentBy("card", () => evalJson(forms, walk(null)));
+    assert(!held.answer.ok && held.answer.code === "held_press" && held.answer.kind === "payment" && held.keys === 0 && held.sent === "",
+      "an Enter paid on a walk nobody is watching", held);
+    const free = await sentBy("only", () => evalJson(forms, walk("#q")));
+    assert(free.answer.ok && free.sent === "search by go", "a walk's Enter that pays nothing was held", free);
+    return said.join(" · ");
+  } finally { await forms.close(); }
+});
+
+/* Every recording saved before the door's Enter sent a form goes on to press the send
+ * button itself. Its page may stay where it is, so both would send it twice. */
+await test("a_recordings_enter_is_its_keys_alone_and_the_button_it_presses_next_sends_the_form_once", async () => {
+  const page = await browser.newPage();
+  try {
+    await page.setContent(`
+      <form id="pay"><input id="amount"><button id="send">송금하기</button></form>
+      <script>
+        window.sent = 0; window.keys = [];
+        for (const kind of ["keydown", "keypress", "keyup"]) document.addEventListener(kind, (event) => window.keys.push(kind + " " + event.key), true);
+        document.addEventListener("submit", (event) => { event.preventDefault(); window.sent += 1; }, true);
+      </script>`);
+    const { writes, ...press } = pagePress("enter");
+    const enter = await evalJson(page, script({ selector: "#amount", writes, press, keysOnly: true }, rustBody("KEY_PRESS_BODY")));
+    const afterEnter = await page.evaluate(() => ({ sent: window.sent, keys: window.keys }));
+    assert(enter.ok && afterEnter.sent === 0, "a recording's Enter sent the form", { enter, afterEnter });
+    assert(JSON.stringify(afterEnter.keys) === JSON.stringify(["keydown Enter", "keypress Enter", "keyup Enter"]), "its keys went unheard", afterEnter);
+    const pressed = await evalJson(page, script({ selector: "#send" }, rustBody("CLICK_BODY")));
+    const sent = await page.evaluate(() => window.sent);
+    assert(pressed.ok && sent === 1, "the recording sent its form twice", { pressed, sent });
+    return "Enter, then the button: sent once";
+  } finally { await page.close(); }
 });
 
 await test("a_key_that_writes_is_held_at_a_password_field_before_its_first_event_and_enter_is_not", async () => {

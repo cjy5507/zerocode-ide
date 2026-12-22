@@ -451,7 +451,7 @@ fn the_field_is_labelled_wired_for_a_code_and_drawn_from_the_tokens() {
 fn the_manuals_teach_the_code_road_and_keep_a_password_the_persons() {
     for (name, shapes) in [
         (
-            "computer-use",
+            "zerocode-computer",
             &["\"set-value\"", "\"browser\",\"type\""][..],
         ),
         ("mobile-device", &["\"emulator\",\"text\""][..]),

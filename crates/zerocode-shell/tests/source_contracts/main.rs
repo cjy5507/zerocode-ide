@@ -635,7 +635,7 @@ mod tests {
         for kind in zerocode_core::computer_recipe::RecipeStop::ALL {
             assert!(
                 skill.contains(&format!("`{}`", kind.as_str())),
-                "the computer-use skill never names `{}`",
+                "the zerocode-computer skill never names `{}`",
                 kind.as_str()
             );
         }
@@ -798,12 +798,12 @@ mod tests {
         assert!(looped.contains("run_batch(") && looped.contains("run_recipe("));
         // A batch asks the person about its presses; a walk hands them back —
         // its steps budget no question (review, 2026-09-11). The two walks
-        // the loop owns, a recipe's and a goal's, share ONE set of roads, so
-        // the rule is read off that one block and neither can drift from it.
-        let batched =
-            &looped[looped.find("run_batch(").unwrap()..looped.find("RecipeRoads::new(").unwrap()];
-        let roads =
-            &looped[looped.find("RecipeRoads::new(").unwrap()..looped.find("run_goal(").unwrap()];
+        // the loop owns, a recipe's and a goal's, share ONE set of roads and
+        // who it asks, so the rule is read off that one block and neither can
+        // drift from it.
+        let walks = looped.find("let unwatched = command").unwrap();
+        let batched = &looped[looped.find("run_batch(").unwrap()..walks];
+        let roads = &looped[walks..looped.find("run_goal(").unwrap()];
         assert!(
             batched.contains("Asking::Person") && !batched.contains("Asking::HandBack"),
             "a batch's steps ask the person"
@@ -863,6 +863,12 @@ mod tests {
                 name == "recipe_run.rs" || walker.contains("refused_at_the_door("),
                 "{name} refuses a stopped operator at the door"
             );
+        }
+        // A goal walk answers when it has walked: the frame of its last step
+        // and its folder's report are the writer's, behind the answer.
+        let goal = block_after(shell, "fn run_goal(");
+        for held in ["evidence_runtime::written()", "report::write("] {
+            assert!(!goal.contains(held), "run_goal holds its answer for {held}");
         }
         // One loop walks several commands: both walkers go through core's.
         assert!(batch.contains("walk(") && walk.contains("walk("));
@@ -10781,6 +10787,7 @@ mod tests {
             "automate_network(app, &state",
             "automate_scroll(app, &state",
             "automate_find(app, &state",
+            "automate_count(app, &state",
             "automate_diagnose(app, &state",
             "automate_fields(app, &state",
             "automate_fill(app, &state",
@@ -10798,7 +10805,7 @@ mod tests {
         for verb in zerocode_core::agent_browser::VERBS {
             assert!(
                 skill.contains(&format!("zerocode-browser {verb}")),
-                "the computer-use skill does not teach `zerocode-browser {verb}`"
+                "the zerocode-computer skill does not teach `zerocode-browser {verb}`"
             );
         }
         // click and type answer through the one sentence writer, which names
@@ -11121,15 +11128,15 @@ mod tests {
     /// one picker (`zcSelect`) for click, type, read and wait alike. A page
     /// that keeps a hidden twin of its form puts the twin first in the
     /// document; a door that took it clicked nothing and waited for a control
-    /// that was on screen the whole time (a company admin, 2026-09-15). Only the
-    /// click-by-mark re-measure reads the document's first match: a mark's
-    /// selector was minted to name exactly one element.
+    /// that was on screen the whole time (a company admin, 2026-09-15). The
+    /// click-by-mark re-measure reads it too: the control a pin proves is the
+    /// one the press then presses.
     #[test]
     fn the_browser_door_picks_the_first_element_a_person_could_see() {
         let browser = include_str!("../../src/cmd/browser.rs");
-        let picker = block_after(browser, "const zcSelect = (selector) => {");
+        let picker = block_after(browser, "const zcSelect = (selector, root = document) => {");
         assert!(
-            picker.contains("document.querySelectorAll(selector)")
+            picker.contains("root.querySelectorAll(selector)")
                 && picker.contains("if (zcVisible(element)) return { element };")
                 && picker.contains("return { element: matches[0], hidden: true };")
                 && picker.contains("return { code: \"selector_not_found\" };")
@@ -11144,19 +11151,19 @@ mod tests {
                 && !waiting.contains("document.querySelector(request.selector)"),
             "`wait` reads the document's first match instead of the door's picker:\n{waiting}"
         );
-        for body in ["const CLICK_BODY: &str", "const TYPE_BODY: &str"] {
+        for body in [
+            "const CLICK_BODY: &str",
+            "const TYPE_BODY: &str",
+            "const BROWSER_REMEASURE_BODY: &str",
+        ] {
             assert!(
                 block_after(browser, body).contains("zcSelect(request.selector)"),
                 "{body} stopped reading the door's picker"
             );
         }
-        let raw = browser
-            .matches("document.querySelector(request.selector)")
-            .count();
-        let remeasure = block_after(browser, "const BROWSER_REMEASURE_BODY: &str");
         assert!(
-            raw == 1 && remeasure.contains("document.querySelector(request.selector)"),
-            "a verb besides the mark re-measure reads the document's first match ({raw} sites)"
+            !browser.contains("document.querySelector(request.selector)"),
+            "a verb reads the document's first match"
         );
     }
 
@@ -11198,6 +11205,7 @@ mod tests {
             "automate_network",
             "automate_scroll",
             "automate_find",
+            "automate_count",
             "automate_diagnose",
         ] {
             let execution = block_after(browser, &format!("async fn {executor}("));

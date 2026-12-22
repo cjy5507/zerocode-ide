@@ -52,7 +52,7 @@ async function standIn(name, body) {
   return path;
 }
 const event = (line) => `printf '%s\\n' '${line}'`;
-const INIT = event('{"type":"system","subtype":"init","tools":["Bash","Skill"],"mcp_servers":[],"model":"fake","apiKeySource":"none","permissionMode":"default","slash_commands":["a","b"],"plugins":[],"skills":["computer-use"]}');
+const INIT = event('{"type":"system","subtype":"init","tools":["Bash","Skill"],"mcp_servers":[],"model":"fake","apiKeySource":"none","permissionMode":"default","slash_commands":["a","b"],"plugins":[],"skills":["zerocode-computer"]}');
 const turn = (id, command) => event(`{"type":"assistant","message":{"id":"${id}","content":[{"type":"tool_use","id":"use-${id}","name":"Bash","input":{"command":"${command}"}}]}}`);
 const RESULT = event('{"type":"result","subtype":"success","num_turns":3,"duration_ms":1000,"duration_api_ms":800,"total_cost_usd":0.01,"usage":{"input_tokens":100,"output_tokens":20,"cache_read_input_tokens":5,"cache_creation_input_tokens":7},"permission_denials":[]}');
 
@@ -134,7 +134,7 @@ await test("a run hands the agent the product's launch prompt, an environment fr
     "PWD", "SHLVL", "_", "OLDPWD", "__CF_USER_TEXT_ENCODING", "COMMAND_MODE"].includes(name)), "nothing is inherited", names);
   assert(env.includes(`PATH=${join(done.out, "bin")}:/usr/bin:/bin:/usr/sbin:/sbin`), "the stand-in's folder and the system's own on PATH", env.find((line) => line.startsWith("PATH=")));
   assert(env.includes(`CLAUDE_CONFIG_DIR=${join(done.out, "config")}`) && !names.some((name) => /SECURESTORAGE|API_KEY|TOKEN/.test(name)), "a config folder of its own, and no login named");
-  assert(existsSync(join(done.out, "config", "skills", "computer-use", "SKILL.md")), "the computer-use skill is installed in that folder");
+  assert(existsSync(join(done.out, "config", "skills", "zerocode-computer", "SKILL.md")), "the zerocode-computer skill is installed in that folder");
   const row = done.row;
   assert(row.modelCalls === 3 && row.turns === 3 && row.tokens.input === 100 && row.tokens.output === 20 && row.tokens.cacheRead === 5 && row.tokens.cacheWrite === 7 && row.costUsd === 0.01,
     "model calls, tokens and cost are read from the stream", row);

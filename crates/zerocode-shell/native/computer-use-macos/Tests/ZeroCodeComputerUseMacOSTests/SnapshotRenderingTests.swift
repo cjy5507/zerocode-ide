@@ -1,3 +1,4 @@
+import CoreGraphics
 import XCTest
 @testable import ZeroCodeComputerUseMacOSCore
 
@@ -52,6 +53,89 @@ final class SnapshotRenderingTests: XCTestCase {
         let row = SnapshotRenderNode(role: "AXRow", roleDescription: "row", childCount: 3, rowSummary: "Liked Songs")
 
         XCTAssertFalse(SnapshotRenderHeuristics.shouldSuppressChildren(row))
+    }
+
+    private struct Part {
+        var role: String
+        var words: [String] = []
+        var inside: [Part] = []
+
+        static func text(_ words: String) -> Part { Part(role: "AXStaticText", words: [words]) }
+        static func group(_ inside: Part...) -> Part { Part(role: "AXGroup", inside: inside) }
+    }
+
+    private func saysNothingMore(_ inside: Part..., than said: String...) -> Bool {
+        SnapshotRenderHeuristics.saysNothingMore(inside, than: said) { ($0.role, $0.words, $0.inside) }
+    }
+
+    /// Chrome names a link by the text inside it and shows that text again
+    /// below it: said twice, a press or a find by those words met two.
+    func testALinkWhoseTextIsItsOwnNameSaysItOnce() {
+        XCTAssertTrue(saysNothingMore(.text("Read the guide"), than: "Read the guide"))
+        XCTAssertTrue(saysNothingMore(.group(.text("Read"), .group(.text("the guide"))), than: "Read the guide"))
+        XCTAssertTrue(saysNothingMore(.text("Start page"), than: "Home", "Start page"), "its description is read too")
+        XCTAssertTrue(saysNothingMore(than: "Read the guide"))
+    }
+
+    func testALinkThatHoldsAnythingElseShowsIt() {
+        XCTAssertFalse(saysNothingMore(.text("Read the guide"), .text("12 min"), than: "Read the guide"))
+        XCTAssertFalse(saysNothingMore(.text("Read the guide")))
+        for role in ["AXImage", "AXButton", "AXHeading", "AXLink"] {
+            XCTAssertFalse(saysNothingMore(Part(role: role, words: ["Read"]), than: "Read"), role)
+        }
+        XCTAssertFalse(saysNothingMore(Part(role: "AXGroup", words: ["Read"], inside: [.text("Read")]), than: "Read"), "a group with a name of its own")
+        // A tree that holds itself ends.
+        XCTAssertFalse(SnapshotRenderHeuristics.saysNothingMore([0], than: ["Read"]) { _ in ("AXGroup", [], [0]) })
+    }
+
+    private let window = CGRect(x: 0, y: 0, width: 800, height: 600)
+
+    /// `count` rows of `height`, one under another from `top`, window-local.
+    private func rows(_ count: Int, height: CGFloat = 30, from top: CGFloat) -> [CGRect?] {
+        (0..<count).map { CGRect(x: 0, y: top + CGFloat($0) * height, width: 800, height: height) }
+    }
+
+    func testAScrolledListReadsTheRowsItShowsBesideItsFirstTwenty() {
+        // Two hundred rows scrolled to the hundredth: 100 to 119 stand in the window.
+        let whole = CGRect(x: 0, y: -3000, width: 800, height: 6000)
+
+        XCTAssertEqual(
+            SnapshotRenderHeuristics.rowsToRead(rows(200, from: -3000), list: whole, seen: window),
+            Array(0..<20) + Array(100..<120)
+        )
+        // An app that gives a list the frame it shows in, not its whole length.
+        XCTAssertEqual(
+            SnapshotRenderHeuristics.rowsToRead(rows(200, from: -3000), list: window, seen: window),
+            Array(100..<120)
+        )
+    }
+
+    func testAListThatShowsMoreThanTwentyRowsReadsEveryOneItShows() {
+        XCTAssertEqual(
+            SnapshotRenderHeuristics.rowsToRead(rows(92, height: 10, from: 0), list: window, seen: window),
+            Array(0..<60)
+        )
+    }
+
+    func testAListsRowsUnderAScrollAreasEdgeAreNotShown() {
+        // The list's scroll area starts 90 below the window's top: rows 30 to 32 are scrolled under what is above it.
+        let area = CGRect(x: 0, y: 90, width: 800, height: 60)
+
+        XCTAssertEqual(
+            SnapshotRenderHeuristics.rowsToRead(rows(200, from: -900), list: CGRect(x: 0, y: -900, width: 800, height: 6000), seen: area),
+            Array(0..<20) + [33, 34]
+        )
+    }
+
+    func testAListOffTheScreenOrWithoutFramesReadsItsFirstTwenty() {
+        let below = CGRect(x: 0, y: 700, width: 800, height: 6000)
+
+        XCTAssertEqual(SnapshotRenderHeuristics.rowsToRead(rows(200, from: 700), list: below, seen: window), Array(0..<20))
+        XCTAssertEqual(SnapshotRenderHeuristics.rowsToRead(Array(repeating: nil, count: 200), list: below, seen: window), Array(0..<20))
+        XCTAssertEqual(SnapshotRenderHeuristics.rowsToRead(Array(repeating: nil, count: 3), list: nil, seen: window), [0, 1, 2])
+        // A row with no height at the window's edge shows nothing.
+        let edge = rows(20, from: 700) + [CGRect(x: 0, y: 600, width: 800, height: 0), CGRect(x: 0, y: 0, width: 800, height: 0)]
+        XCTAssertEqual(SnapshotRenderHeuristics.rowsToRead(edge, list: below, seen: window), Array(0..<20))
     }
 
     func testFiltersNoisyActionsAndFormatsSecondaryActions() {

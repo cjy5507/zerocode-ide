@@ -292,13 +292,18 @@ impl Pin {
     }
 }
 
+/// The clause every refusal of a pin says it by, a page's too: a walk whose
+/// door answers in sentences knows by it that nothing was pressed and that
+/// another look may hold.
+pub const PIN_BROKEN_SAID: &str = "since that look";
+
 /// The refusal a pin that no longer holds answers with.
 #[must_use]
 pub fn pin_broken(index: usize) -> ProviderError {
     ProviderError::new(
         error_code::ELEMENT_NOT_FOUND,
         format!(
-            "element {index} is no longer the control its mark was drawn on (it moved or changed since that look); look again with --marks"
+            "element {index} is no longer the control its mark was drawn on (it moved or changed {PIN_BROKEN_SAID}); look again with --marks"
         ),
     )
 }

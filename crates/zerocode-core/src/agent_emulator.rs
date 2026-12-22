@@ -19,7 +19,7 @@ pub mod real_android;
 pub mod real_phone;
 
 /// The skill that teaches the mobile road (`skills/mobile-device`): the one
-/// place that holds the command table. The `computer-use` skill points to it,
+/// place that holds the command table. The `zerocode-computer` skill points to it,
 /// and a test holds both files to this name.
 pub const MOBILE_SKILL_NAME: &str = "mobile-device";
 

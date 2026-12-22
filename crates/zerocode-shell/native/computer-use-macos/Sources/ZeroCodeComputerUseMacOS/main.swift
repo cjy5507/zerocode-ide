@@ -1150,6 +1150,7 @@ final class Provider {
                 admit: { OperatorGuardHost.admission() },
                 standing: { OperatorGuardHost.standing() },
                 actingScope: { try actingScope($0, window: params["reflexWindow"]) },
+                confirmGuard: confirmGuardWords(params["confirmGuard"]),
                 benchPressAim: params["benchPressAim"]?.string
             )
         case "resume":
@@ -1169,6 +1170,10 @@ final class Provider {
             let snapshot = try observe(params: params)
             let faces = params[MarkPin.elementFramesKey]?.bool == true
             var answer = renderSnapshot(snapshot, elementFrames: faces, ifChangedSince: params["ifChangedSince"]?.string)
+            // The words a walk waits for, counted in this reading as
+            // `findElements` counts them in its own.
+            let words = ElementQuery(text: params["text"]?.string, role: nil, label: nil)
+            if !words.isEmpty { answer["count"] = matching(words, in: snapshot).count }
             // A marked look needs pixels for OCR when there are no controls.
             // Keep the window from this walk, without walking it a second time.
             if faces, params["captureIfEmpty"]?.bool == true,
@@ -6017,7 +6022,7 @@ private func frame(_ element: AXUIElement, windowBounds: CGRect) -> CGRect? {
 
 private func elementSignature(_ node: SnapshotRenderNode) -> String {
     // Why: cached element validation should prove identity, not reject text
-    // controls because their value/placeholder/summary changed after focus.
+    // controls because their value/placeholder changed after focus.
     [
         node.role,
         node.roleDescription ?? "",
@@ -6225,7 +6230,7 @@ private final class TreeRenderer {
         guard !ancestors.contains(where: { CFEqual($0, element) }) else { return }
 
         let role = reader.stringAttribute(element, kAXRoleAttribute as String) ?? "AXUnknown"
-        let children = reader.primaryChildren(element, role: role, windowBounds: windowBounds)
+        let (children, rowsLeftOut) = reader.primaryChildren(element, role: role, windowBounds: windowBounds, clip: clip)
         let value = reader.valueString(element, role: role)
         let placeholder = reader.placeholderString(element)
         let rawActions = reader.actions(element)
@@ -6250,7 +6255,6 @@ private final class TreeRenderer {
             rowSummary: rowSummary
         )
         let name = SnapshotRenderHeuristics.displayName(baseNode)
-        let meaningful = SnapshotRenderHeuristics.meaningfulActions(rawActions, role: role)
         let localFrame = reader.frame(element, windowBounds: windowBounds)
         let traits = reader.traitsFor(element, role: role)
         let webAreaDepth = reader.webAreaDepth(role: role, ancestors: ancestors)
@@ -6260,7 +6264,6 @@ private final class TreeRenderer {
             metWebArea = true
             firstWebAreaURL = url
         }
-        let summary = reader.genericTextSummary(element, role: role, name: name, actions: meaningful, traits: traits)
         let node = SnapshotRenderNode(
             role: role,
             roleDescription: roleDescription,
@@ -6273,7 +6276,6 @@ private final class TreeRenderer {
             traits: traits,
             rawActions: rawActions,
             childCount: children.count,
-            summary: summary,
             rowSummary: rowSummary,
             webAreaDepth: webAreaDepth
         )
@@ -6326,7 +6328,10 @@ private final class TreeRenderer {
         // reads that menu's items as they stand, closed: nothing opens over
         // the person's app (t-125705).
         let readsItsMenu = ancestors.isEmpty && MenuBarCommand.menuOwnerRoles.contains(role)
-        if !readsItsMenu, summary != nil || SnapshotRenderHeuristics.shouldSuppressChildren(node) {
+        if !readsItsMenu, SnapshotRenderHeuristics.shouldSuppressChildren(node) {
+            return
+        }
+        if role == "AXLink", SnapshotRenderHeuristics.saysNothingMore(children, than: [title, label, value].compactMap { $0 }, read: reader.reading) {
             return
         }
         if let cutDepth, depth >= cutDepth, !children.isEmpty {
@@ -6349,6 +6354,9 @@ private final class TreeRenderer {
         }
         if compactBrowserTabs {
             compactRenderedBrowserTabs(parent: node, startLine: childLineStart, depth: depth + 1)
+        }
+        if rowsLeftOut > 0 {
+            lines.append(String(repeating: "\t", count: depth + 1) + "... \(rowsLeftOut) rows off the screen omitted")
         }
     }
 
@@ -6498,11 +6506,21 @@ private final class AXSnapshotReader {
         )
     }
 
-    func primaryChildren(_ element: AXUIElement, role: String, windowBounds: CGRect) -> [AXUIElement] {
+    func primaryChildren(
+        _ element: AXUIElement,
+        role: String,
+        windowBounds: CGRect,
+        clip: CGRect?
+    ) -> (read: [AXUIElement], rowsLeftOut: Int) {
         if usesRowsAsPrimaryChildren(role: role), let rows = copyArray(element, kAXRowsAttribute as String), !rows.isEmpty {
-            return visibleRows(rows, parent: element, windowBounds: windowBounds)
+            let read = SnapshotRenderHeuristics.rowsToRead(
+                rows.map { frame($0, windowBounds: windowBounds) },
+                list: frame(element, windowBounds: windowBounds),
+                seen: MarkPin.clipped(CGRect(origin: .zero, size: windowBounds.size), by: clip)
+            )
+            return (read.map { rows[$0] }, rows.count - read.count)
         }
-        return copyArray(element, kAXChildrenAttribute as String) ?? []
+        return (copyArray(element, kAXChildrenAttribute as String) ?? [], 0)
     }
 
     func valueString(_ element: AXUIElement, role: String) -> String? {
@@ -6550,33 +6568,22 @@ private final class AXSnapshotReader {
         return traits
     }
 
-    func genericTextSummary(
-        _ element: AXUIElement,
-        role: String,
-        name: String?,
-        actions: [String],
-        traits: [String]
-    ) -> String? {
-        guard (role == kAXGroupRole as String || role == kAXUnknownRole as String),
-              name == nil,
-              actions.isEmpty,
-              traits.isEmpty,
-              isPlainTextSubtree(element, maxDepth: 4)
-        else {
-            return nil
-        }
-        let texts = descendantTextSnippets(element, limit: 8, maxDepth: 4)
-        guard texts.count >= 2 else { return nil }
-        let summary = texts.joined(separator: " ")
-        guard summary.count <= 220 else { return nil }
-        return summary
-    }
-
     func rowTextSummary(_ element: AXUIElement, role: String) -> String? {
         guard ["AXRow", "AXCell", "AXOutlineRow"].contains(role) else { return nil }
         let texts = descendantTextSnippets(element, limit: 6, maxDepth: 3)
         guard !texts.isEmpty else { return nil }
         return texts.joined(separator: " ")
+    }
+
+    /// An element's role, the words it says of itself, whole, and what it holds.
+    func reading(_ element: AXUIElement) -> (role: String, words: [String], children: [AXUIElement]) {
+        let role = stringAttribute(element, kAXRoleAttribute as String) ?? ""
+        let words = [
+            valueString(element, role: role),
+            stringAttribute(element, kAXTitleAttribute as String),
+            stringAttribute(element, kAXDescriptionAttribute as String),
+        ]
+        return (role, words.compactMap { $0 }, copyArray(element, kAXChildrenAttribute as String) ?? [])
     }
 
     func descendantTextSnippets(_ element: AXUIElement, limit: Int, maxDepth: Int) -> [String] {
@@ -6717,17 +6724,6 @@ private final class AXSnapshotReader {
         return CGRect(origin: point, size: size)
     }
 
-    private func visibleRows(_ rows: [AXUIElement], parent: AXUIElement, windowBounds: CGRect) -> [AXUIElement] {
-        guard let parentFrame = frame(parent, windowBounds: windowBounds) else {
-            return Array(rows.prefix(20))
-        }
-        let visible = rows.filter { row in
-            guard let rowFrame = frame(row, windowBounds: windowBounds) else { return false }
-            return rowFrame.intersects(parentFrame)
-        }
-        return Array((visible.isEmpty ? rows : visible).prefix(20))
-    }
-
     private func isSecureTextElement(_ element: AXUIElement, role: String) -> Bool {
         guard SnapshotRenderHeuristics.shouldProbeSecureTextMetadata(role: role) else {
             return false
@@ -6740,33 +6736,6 @@ private final class AXSnapshotReader {
             placeholderString(element) ?? "",
         ].joined(separator: " ")
         return SnapshotRenderHeuristics.looksLikeSecureText(haystack)
-    }
-
-    private func isPlainTextSubtree(_ element: AXUIElement, maxDepth: Int) -> Bool {
-        var sawText = false
-        let allowedContainerRoles: Set<String> = [
-            kAXGroupRole as String,
-            kAXUnknownRole as String,
-            kAXStaticTextRole as String,
-            "AXLink",
-            "AXImage",
-        ]
-
-        func visit(_ node: AXUIElement, depth: Int) -> Bool {
-            guard depth <= maxDepth else { return false }
-            let role = stringAttribute(node, kAXRoleAttribute as String) ?? "AXUnknown"
-            guard allowedContainerRoles.contains(role) else { return false }
-            if role == kAXStaticTextRole as String || role == "AXLink" {
-                sawText = true
-            }
-            guard SnapshotRenderHeuristics.meaningfulActions(actions(node), role: role).isEmpty else { return false }
-            for child in copyArray(node, kAXChildrenAttribute as String) ?? [] {
-                guard visit(child, depth: depth + 1) else { return false }
-            }
-            return true
-        }
-
-        return visit(element, depth: 0) && sawText
     }
 
     private func cache(for element: AXUIElement) -> ElementCache {
@@ -9807,6 +9776,14 @@ extension Provider {
         }
     }
 
+    /// The elements a query names, by index, in reading order.
+    private func matching(_ query: ElementQuery, in snapshot: Snapshot) -> [Int] {
+        snapshot.order.filter { index in
+            guard let record = snapshot.elements[index] else { return false }
+            return query.matches(role: record.role, label: record.title, value: record.value, description: record.label)
+        }
+    }
+
     func findElements(params: [String: JSONValue]) throws -> [String: Any] {
         let query = ElementQuery(text: params["text"]?.string, role: params["role"]?.string, label: params["label"]?.string)
         guard !query.isEmpty else {
@@ -9831,13 +9808,10 @@ extension Provider {
         var quiet = params
         quiet["noScreenshot"] = .bool(true)
         let snapshot = try observe(params: quiet)
+        let found = matching(query, in: snapshot)
         var matches: [[String: Any]] = []
-        var seen = 0
-        for index in snapshot.order {
+        for index in found.prefix(Self.findMatchLimit) {
             guard let record = snapshot.elements[index] else { continue }
-            guard query.matches(role: record.role, label: record.title, value: record.value, description: record.label) else { continue }
-            seen += 1
-            guard matches.count < Self.findMatchLimit else { continue }
             let frame = absoluteFrame(record.element)
             matches.append([
                 "index": index,
@@ -9857,7 +9831,7 @@ extension Provider {
             "appBundleId": jsonNullable(snapshot.app.bundleId),
             "window": namedWindow(snapshot),
             "matches": matches,
-            "truncated": seen > Self.findMatchLimit || snapshot.incompleteTree,
+            "truncated": found.count > Self.findMatchLimit || snapshot.incompleteTree,
             "elementCount": snapshot.elements.count,
         ]
     }
@@ -11211,8 +11185,9 @@ private func faceLabel(_ element: AXUIElement, depth: Int = 0) -> String? {
 /// nearest labelled ancestor (a button's text is often a child static text).
 /// The label of what a press at a screen point lands on — of the app that
 /// will be pressed when one is named (a window a click raises first may be
-/// covered now), else of whatever shows there.
-private func faceLabelAtPoint(_ point: CGPoint, in pid: pid_t? = nil) -> String? {
+/// covered now), else of whatever shows there. A reflex run's press reads it
+/// too (`DesktopRunBoundary`).
+func faceLabelAtPoint(_ point: CGPoint, in pid: pid_t? = nil) -> String? {
     var hit: AXUIElement?
     let root = pid.map(AXUIElementCreateApplication) ?? AXUIElementCreateSystemWide()
     guard AXUIElementCopyElementAtPosition(root, Float(point.x), Float(point.y), &hit) == .success,
@@ -11224,6 +11199,23 @@ private func faceLabelAtPoint(_ point: CGPoint, in pid: pid_t? = nil) -> String?
         element = parent
     }
     return nil
+}
+
+/// What a Return or an Enter would press (§1.5), read through accessibility:
+/// the focused control's label and its window's default button's, a line
+/// each — what a verb's key is held by (`confirmTarget`).
+func defaultButtonLabels(focused: AXUIElement?, window: AXUIElement?) -> String? {
+    ConfirmationTarget.defaultButtonLabels(focused: focused, window: window,
+                                           button: { copyElement($0, kAXDefaultButtonAttribute as String) },
+                                           label: { faceLabel($0) })
+}
+
+/// The same for a key posted to `pid`'s process alone — a reflex run's key
+/// (`DesktopRunBoundary`, t-120197): that app's own focused control, and the
+/// window holding it.
+func defaultButtonLabels(in pid: pid_t) -> String? {
+    let focused = appFocusedElement(pid)
+    return defaultButtonLabels(focused: focused, window: focused.flatMap(containingWindow))
 }
 
 extension Provider {
@@ -11382,8 +11374,7 @@ extension Provider {
                 focused = systemWideFocusedElement()
                 window = focused.flatMap(containingWindow)
             }
-            let button = window.flatMap { copyElement($0, kAXDefaultButtonAttribute as String) }
-            return ConfirmationTarget.labels(focused: focused.flatMap { faceLabel($0) }, defaultButton: button.flatMap { faceLabel($0) })
+            return defaultButtonLabels(focused: focused, window: window)
         default:
             return nil
         }

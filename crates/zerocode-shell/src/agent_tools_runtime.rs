@@ -3990,6 +3990,16 @@ pub(super) async fn computer_loop(
                             .get(zerocode_core::computer_use::WALK_UNWATCHED_PARAM)
                             .and_then(serde_json::Value::as_bool)
                             .unwrap_or(false);
+                        let asking = if unwatched {
+                            Asking::Unwatched
+                        } else {
+                            Asking::HandBack
+                        };
+                        // A goal walk chooses its own presses: its page's are
+                        // guarded as its desktop's are. A recipe's were
+                        // written down, and only a job's are.
+                        let guards_pages = unwatched
+                            || command.method == zerocode_core::computer_use::ComputerMethod::Walk;
                         // One set of roads for both walks: a recipe's steps
                         // and a goal walk's presses reach a screen the same
                         // way, so neither can acquire a road of its own.
@@ -4002,29 +4012,32 @@ pub(super) async fn computer_loop(
                                         evidence.as_deref(),
                                         step,
                                         logged,
-                                        if unwatched {
-                                            Asking::Unwatched
-                                        } else {
-                                            Asking::HandBack
-                                        },
+                                        asking,
                                         cwd.as_deref().map(Path::new),
                                     )
                                 }
                                 zerocode_core::computer_recipe::RecipeTool::Browser => {
-                                    let stepping = browser_step(
-                                        &app,
-                                        pane.as_deref(),
-                                        dir.as_deref(),
-                                        step,
-                                        logged,
+                                    let stepping = computer_use::confirm::recorded(
+                                        command.method
+                                            != zerocode_core::computer_use::ComputerMethod::Walk,
+                                        browser_step(
+                                            &app,
+                                            pane.as_deref(),
+                                            dir.as_deref(),
+                                            step,
+                                            logged,
+                                        ),
                                     );
                                     // The browser's presses have no helper
-                                    // to hand one back: on a walk nobody is
-                                    // watching the page reads the control
-                                    // before it presses (`confirm::unwatched`).
-                                    if unwatched {
+                                    // to hand one back: the page reads the
+                                    // control before it presses
+                                    // (`confirm::holding`).
+                                    if guards_pages {
                                         tauri::async_runtime::block_on(
-                                            computer_use::confirm::unwatched(stepping),
+                                            computer_use::confirm::holding(
+                                                asking.guards(computer_use::confirm::policy()),
+                                                stepping,
+                                            ),
                                         )
                                     } else {
                                         tauri::async_runtime::block_on(stepping)
@@ -5761,20 +5774,7 @@ pub(super) fn run_goal(
         report["kind"] = serde_json::json!("walk");
         report["at_epoch_ms"] = serde_json::json!(now_epoch_ms());
         ended(report);
-        if let Some(dir) = dir {
-            tauri::async_runtime::block_on(evidence_runtime::written());
-            if let Err(why) = computer_use::report::write(dir) {
-                eprintln!("walk: the report was not written: {why}");
-            }
-        }
-        if command.json {
-            computer_said(format!(
-                "{}\n",
-                serde_json::json!({ "ok": true, "result": value })
-            ))
-        } else {
-            computer_said(format!("{}\n", goal_text(&value)))
-        }
+        goal_answer(command.json, &value)
     };
     // A stopped operator refuses a walk exactly as it refuses one press.
     if let Some(door) = refused_at_the_door(command) {
@@ -5914,8 +5914,10 @@ pub(super) fn run_goal(
     // Whether the caller's own condition already held before the walk's
     // first look (t-10311): a walk that ends on it shows an effect of its own
     // only when it did not, or when a check between its presses read it
-    // absent. The one read the walk adds, asked only when `--until` was given.
+    // absent. Asked only when `--until` was given: the one read the walk adds,
+    // and at a window the look its first step takes.
     let until_before = errand::World::reached(&mut world);
+    world.until_stood(until_before);
     let walked = errand::run_with(
         mode,
         acting,
@@ -5999,12 +6001,31 @@ impl computer_use::errand::desk::Snapshots for AvdSnapshots {
     }
 }
 
+/// A walk's answer to whoever ran it. In words, one that did not arrive fails
+/// its command, so a plan written as `walk … && walk …` stops at the goal it
+/// missed — its words said as a refusal's, the only ones a failed command
+/// carries back; in JSON it answers, and `reached` says it.
+pub(super) fn goal_answer(json: bool, said: &serde_json::Value) -> zerocode_hookd::TeamAnswer {
+    use zerocode_core::computer_use::walk_words::REACHED;
+    if json {
+        return computer_said(format!(
+            "{}\n",
+            serde_json::json!({ "ok": true, "result": said })
+        ));
+    }
+    if said[REACHED] == serde_json::Value::Bool(true) {
+        computer_said(format!("{}\n", goal_text(said)))
+    } else {
+        computer_refused(goal_text(said))
+    }
+}
+
 /// A walk's answer in words, for a caller that did not ask for JSON.
 ///
-/// The count carries a reason after it when one of the rows gave one: read
-/// alone, `0 press(es)` says "nothing on that screen was worth pressing",
-/// which is exactly what a walk under a recording seat does not mean
-/// (t-5455).
+/// The count carries after it why the walk ended there, and what to do about
+/// it: read alone, `0 press(es)` says "nothing on that screen was worth
+/// pressing", which is exactly what a walk under a recording seat does not
+/// mean (t-5455).
 pub(super) fn goal_text(said: &serde_json::Value) -> String {
     use zerocode_core::computer_use::walk_words as words;
     let pressed = said[words::PRESSED].as_u64().unwrap_or_default();
@@ -6016,10 +6037,24 @@ pub(super) fn goal_text(said: &serde_json::Value) -> String {
         .map_or_else(String::new, |window| format!(" in window {window}"));
     let why = said[words::ROWS]
         .as_array()
-        .and_then(|steps| computer_use::errand::no_press_reason(steps))
-        .map_or_else(String::new, |reason| format!(" — {reason}"));
+        .and_then(|steps| computer_use::errand::stop_reason(steps))
+        .or_else(|| {
+            let off = zerocode_core::jev::JevMode::Off.key();
+            (said[words::MODE] == off).then_some(off)
+        })
+        .filter(|reason| !reached || *reason != words::STEPS_SPENT)
+        .map_or_else(String::new, |reason| {
+            let next = computer_use::errand::stop_words(reason)
+                .map_or_else(String::new, |next| format!(" ({next})"));
+            format!(" — {reason}{next}")
+        });
+    let stood = if !reached && said[words::UNTIL_BEFORE] == serde_json::Value::Bool(true) {
+        " — the --until text was there before the walk, so it shows nothing"
+    } else {
+        ""
+    };
     format!(
-        "{goal}: {got} after {pressed} press(es){place}{why}{}",
+        "{goal}: {got} after {pressed} press(es){place}{why}{stood}{}",
         rate_limit_text(said)
     )
 }
@@ -9578,7 +9613,8 @@ fn tabs_at_card(app: &AppHandle, handoff: &computer_use::confirm::Handoff) -> Op
 /// (t-200592) — by the bar's own command, the one road that waits for the
 /// tab's requests and fences its page. The agent must still be there to take
 /// them, and no stop of the person's may stand; the card's press is not the
-/// bar's 「다시 맡기기」, so it turns no session regrant on.
+/// bar's 「다시 맡기기」, so a session regrant the person turned
+/// off stays off.
 fn hand_tabs_back(app: &AppHandle, tabs: &TurnTabs, decision: computer_use::confirm::Decision) {
     let state = app.state::<AppState>();
     let asker_here = !computer_use::caller_disconnected()
@@ -10892,6 +10928,30 @@ pub(super) fn found_answer(
     }
 }
 
+/// The look a press by name (`click --text`) is found on, made by the door's
+/// own `marks` where the tab stands as its agent left it (`admits_a_name`):
+/// its agent sends one command, and the press is proved against that look as
+/// any press by number is. The refusal, when there is no look to press on.
+async fn look_for_name(
+    app: &AppHandle,
+    argv: &[String],
+    pane: Option<&str>,
+    expected_revision: Option<u64>,
+) -> Option<zerocode_hookd::TeamAnswer> {
+    let state = app.state::<AppState>();
+    let workspaces = &state.shell_runtime().browser_workspaces;
+    let revision = match workspaces.admits_a_name(&argv[1], pane) {
+        Ok(admitted) => expected_revision.or(admitted),
+        Err(error) => return Some(door_refused(argv, &error)),
+    };
+    let look = ["marks".to_string(), argv[1].clone()];
+    let looked = Box::pin(answer_browser_command(
+        app, &look, pane, revision, &mut None,
+    ))
+    .await;
+    (looked.exit_code != 0).then_some(looked)
+}
+
 pub(super) async fn answer_browser_command(
     app: &AppHandle,
     argv: &[String],
@@ -10952,6 +11012,11 @@ pub(super) async fn answer_browser_command(
             Err(error) => return browser_refused(format!("zerocode-browser: {error}\n")),
             Ok(None) => {}
         }
+    }
+    if zerocode_core::agent_browser::presses_by_name(argv)
+        && let Some(refused) = look_for_name(app, argv, pane, expected_revision).await
+    {
+        return refused;
     }
     let notify_app = app.clone();
     let operation = match label {
@@ -11356,6 +11421,10 @@ async fn dispatch_browser_command(
             cmd::browser::automate_find(app, &state, &argv[1], &argv[2], true, false).await,
             dispatched,
         ),
+        ("find", 4) if argv[3] == zerocode_core::agent_browser::FIND_COUNT_FLAG => found_answer(
+            cmd::browser::automate_count(app, &state, &argv[1], &argv[2]).await,
+            dispatched,
+        ),
         ("goto", 3) => {
             let url = match browsable(&argv[2]) {
                 Ok(parsed) => parsed,
@@ -11456,10 +11525,12 @@ async fn dispatch_browser_command(
         // pane's last `marks`, pinned so a moved or changed control is refused;
         // `click <label> --at <x>,<y>` presses a point of the pane's picture,
         // what no look numbers (t-70755: a canvas grid's cell);
+        // `click <label> --text <words> [--nth <n>]` presses the control so
+        // named, by its number on the look the door just made;
         // `--settle-later` answers at once with the page the press changed, its
         // settle finished by the pane's next `marks` (t-9712) — a press that
         // left the legend as it was settles first, as a plain one does (t-9876).
-        ("click", 3) | ("click", 4) | ("click", 5) => {
+        ("click", 3) | ("click", 4) | ("click", 5) | ("click", 6) => {
             use zerocode_core::agent_browser::ClickTarget;
             let pressed = match zerocode_core::agent_browser::parse_click(argv) {
                 Ok(ClickTarget::Css(css)) => {
@@ -11470,6 +11541,9 @@ async fn dispatch_browser_command(
                 }
                 Ok(ClickTarget::At(point)) => {
                     cmd::browser::automate_click_at(app, &state, &argv[1], point).await
+                }
+                Ok(ClickTarget::Named { words, nth }) => {
+                    cmd::browser::automate_click_named(app, &state, &argv[1], &words, nth).await
                 }
                 Ok(ClickTarget::MarkSettleLater(mark)) => {
                     let later =

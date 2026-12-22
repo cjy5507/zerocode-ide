@@ -4016,34 +4016,24 @@ function railRoom(rail) {
 }
 
 /* The rows in view, as a stretch of `rows`: the first whose box reaches below
- * the list's top and the last whose box starts above its foot, found by halving
- * (a person's row stuck at the top stands in its turn's first rows' place, and
- * is not looked at). `null` while the list has no box. */
+ * the list's top and the last whose box starts above its foot, found by
+ * halving. `null` while the list has no box. */
 function railInView(list, rows) {
   const view = list.getBoundingClientRect();
   if (view.height === 0 || rows.length === 0) return null;
-  const plain = rows.filter((row) => !row.classList.contains("is-user"));
   const firstBelow = (top) => {
     let low = 0;
-    let high = plain.length;
+    let high = rows.length - 1;
     while (low < high) {
       const mid = (low + high) >> 1;
-      if (plain[mid].getBoundingClientRect().bottom > top) high = mid;
+      if (rows[mid].getBoundingClientRect().bottom > top) high = mid;
       else low = mid + 1;
     }
     return low;
   };
-  const from = plain.length > 0 ? firstBelow(view.top) : 0;
-  const to = plain.length > 0 ? firstBelow(view.bottom) : 0;
-  const first = plain[Math.min(from, plain.length - 1)];
-  const last = plain[Math.max(0, Math.min(to, plain.length - 1))];
-  let start = first ? rows.indexOf(first) : 0;
-  let end = last ? rows.indexOf(last) : rows.length - 1;
-  if (last && last.getBoundingClientRect().top >= view.bottom) end -= 1;
-  // The person's row that heads the first row in view stands at the top.
-  while (start > 0 && rows[start - 1].classList.contains("is-user")) start -= 1;
-  if (plain.length === 0) end = rows.length - 1;
-  return { start, end: Math.max(start, end) };
+  const start = firstBelow(view.top);
+  const end = firstBelow(view.bottom);
+  return { start, end: end > start && rows[end].getBoundingClientRect().top >= view.bottom ? end - 1 : end };
 }
 
 /* The row the handle stands on — the one tick the rail wears on the accent:

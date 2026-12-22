@@ -2697,7 +2697,7 @@ const SEAT_OFF: &str = "seat_off";
 const NO_JUDGE: &str = "no_judge";
 const UNTIL_HELD_BEFORE: &str = "until_held_before";
 const PRESS_FAILED: &str = "press_failed";
-const STEPS_SPENT: &str = "steps_spent";
+const STEPS_SPENT: &str = walk_words::STEPS_SPENT;
 /// How a verified walk got there: the caller's `until`, by the field's name.
 const REACHED_BY_UNTIL: &str = "until";
 
@@ -2789,7 +2789,9 @@ pub(crate) fn read_walk(answer: &Value, budget: u64) -> WalkRead {
             let status = if barred == walk_words::LOW_CONFIDENCE { WalkStatus::NeedsFallback } else { WalkStatus::Stopped };
             (status, Some(why.unwrap_or(barred)))
         } else if let Some(why) = why {
-            (WalkStatus::NeedsFallback, Some(why))
+            // A press its page held for the person is no other road's to make.
+            let status = if why == walk_words::PRESS_HELD { WalkStatus::Stopped } else { WalkStatus::NeedsFallback };
+            (status, Some(why))
         } else if let Some(outcome) = outcome.filter(|outcome| outcome != zerocode_core::jev::summary::ANSWERED) {
             (WalkStatus::NeedsFallback, Some(outcome))
         } else if word(row, walk_words::CHOSEN).as_deref() == Some(GIVE_UP) {
@@ -6694,6 +6696,10 @@ printf '%s
                 WalkStatus::NeedsFallback, Some(GIVE_UP)),
             ("a guard's refusal", walk_answer(on, 0, false, None, &[walk_row(1, json!({ (walk_words::PRESSED): false, (barred): "injected", (walk_words::REASON): "injected" }))]),
                 WalkStatus::Stopped, Some("injected")),
+            ("a press held for the person", walk_answer(on, 0, false, None, &[walk_row(1, json!({ (walk_words::PRESSED): false, (walk_words::REASON): walk_words::PRESS_HELD }))]),
+                WalkStatus::Stopped, Some(walk_words::PRESS_HELD)),
+            ("done, and the until text not there", walk_answer(on, 1, false, Some(false), &[pressed(1, Some(false)), walk_row(2, json!({ (walk_words::CHOSEN): "done", (walk_words::RECHECK): false, (walk_words::REASON): walk_words::UNTIL_ABSENT }))]),
+                WalkStatus::NeedsFallback, Some(walk_words::UNTIL_ABSENT)),
             ("the clock spent", walk_answer(on, 1, false, None, &[pressed(1, None), json!({ (walk_words::ATTEMPT): 2, (walk_words::OUTCOME): "barred", (barred): "no_budget" })]),
                 WalkStatus::Stopped, Some("no_budget")),
             ("every step spent", walk_answer(on, 2, false, Some(false), &[pressed(1, Some(false)), pressed(2, Some(false))]),
@@ -7271,7 +7277,7 @@ printf '%s
     /// the tool reads as the CLI's walk.
     #[test]
     fn the_skill_names_every_road_by_its_real_words() {
-        let skill = include_str!("../../../../skills/computer-use/SKILL.md");
+        let skill = include_str!("../../../../skills/zerocode-computer/SKILL.md");
         let table = &skill[skill.find("## Choosing a road").expect("the road table")..];
         let table = &table[..table[3..].find("\n## ").map_or(table.len(), |end| end + 3)];
         for road in ["batch", "recipe_run", WALK_ACTION, ComputerMethod::ReflexStart.verb_name()] {
@@ -7375,7 +7381,7 @@ printf '%s
         assert_eq!(listed, read, "STEP_FIELDS is what the step actions read");
     }
 
-    /// What the tool and the computer-use skill both say about a phone the
+    /// What the tool and the zerocode-computer skill both say about a phone the
     /// person named (t-78118).
     const PHONE_SENTENCE: &str = "A phone the person named counts for its presses by words: say in your answer you borrowed the pointer only on its iPhone Mirroring window, nothing when zerocode-emulator answers macPointer false. Do not pick the phone yourself to get a task done.";
 
@@ -7403,8 +7409,8 @@ printf '%s
         // only for a press on the iPhone Mirroring window, and the skill says
         // the same sentence.
         assert!(!spec.description.contains("no background road"), "a phone has a road with no pointer now: {}", spec.description);
-        let skill = include_str!("../../../../skills/computer-use/SKILL.md").split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(skill.contains(PHONE_SENTENCE), "the computer-use skill says {PHONE_SENTENCE:?}");
+        let skill = include_str!("../../../../skills/zerocode-computer/SKILL.md").split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(skill.contains(PHONE_SENTENCE), "the zerocode-computer skill says {PHONE_SENTENCE:?}");
         assert_eq!(spec.input_schema["properties"]["foreground"]["type"], "boolean");
         assert_eq!(spec.input_schema["properties"]["steps"]["items"]["properties"]["foreground"]["type"], "boolean");
     }
