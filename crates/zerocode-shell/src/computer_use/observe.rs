@@ -33,6 +33,7 @@ use zerocode_core::computer_use_protocol::render::Rect;
 use super::ComputerUseError;
 use super::compare::{Diff, changed_regions, decode_png, diff};
 use super::screenshot_png::RgbaImage;
+use crate::emulator::checks::COUNT_KEY;
 
 /// The file beside the session's steps that holds one line of numbers per
 /// look.
@@ -816,6 +817,9 @@ fn structured_look(
 ) -> Result<Structured, ComputerUseError> {
     let began = std::time::Instant::now();
     ask.insert("noScreenshot".into(), true.into());
+    if let Some(text) = params.get("text") {
+        ask.insert("text".into(), text.clone());
+    }
     if params.get("marks") == Some(&Value::Bool(true)) {
         ask.insert(ELEMENT_FRAMES_KEY.into(), true.into());
         ask.insert(
@@ -884,7 +888,7 @@ fn tree_look(
     if invalidated {
         own(seq, || Seen::Tree);
     }
-    Ok(Some(serde_json::json!({
+    let mut answer = serde_json::json!({
         "app": frame.pointer("/snapshot/app"),
         "screenshot": null,
         "origin": {
@@ -898,7 +902,13 @@ fn tree_look(
         "changedShare": null,
         "marks": marked,
         "perception": "accessibility",
-    })))
+    });
+    // How many elements show the words the look was asked to count (`--text`),
+    // as the helper counted them in this reading.
+    if let Some(count) = frame.get(COUNT_KEY) {
+        answer[COUNT_KEY] = count.clone();
+    }
+    Ok(Some(answer))
 }
 
 /// An app's look the helper answered with its tree and no picture (t-66753

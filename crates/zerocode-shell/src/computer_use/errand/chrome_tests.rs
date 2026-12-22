@@ -1253,9 +1253,18 @@ impl Acme {
                 if self.completes && self.stage == Stage::Typed && self.held == QUERY {
                     self.held = format!("{QUERY} 추천");
                 }
+                let mut answer = self.look().answer;
+                // The helper counts the words the look was asked to in the
+                // page it reads.
+                if let Some(words) = flag("--text") {
+                    let mut said: Value = serde_json::from_str(&answer).expect("a look");
+                    let shown = self.stage == Stage::Results && words == RESULTS;
+                    said["result"]["count"] = json!(u64::from(shown));
+                    answer = said.to_string();
+                }
                 TeamAnswer {
                     exit_code: 0,
-                    stdout: self.look().answer,
+                    stdout: answer,
                     stderr: String::new(),
                 }
             }

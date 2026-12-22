@@ -5153,6 +5153,7 @@ pub(crate) fn allowed(method: ComputerMethod) -> &'static [&'static str] {
             "viewer",
             "marks",
             "settle",
+            "text",
         ],
         ComputerMethod::Handoff => &["json", "reason", "timeout-ms", "ask-code", "into"],
         ComputerMethod::RecipeSave => &["json", "name", "from", "last", "note", "flow-check"],
@@ -5626,7 +5627,17 @@ fn validate(
                 return Err("a failing verdict needs --reason".into());
             }
         }
-        ComputerMethod::Observe | ComputerMethod::RecipeList => {}
+        ComputerMethod::Observe => {
+            if let Some(text) = params.get("text").and_then(Value::as_str)
+                && (text.trim().is_empty()
+                    || !has("app")
+                    || !has("noScreenshot")
+                    || ["ocr", "diff", "settle"].into_iter().any(has))
+            {
+                return Err("observe --text counts words in an app's tree: give it words, --app and --no-screenshot, without --ocr, --diff or --settle".into());
+            }
+        }
+        ComputerMethod::RecipeList => {}
         ComputerMethod::ListenStart | ComputerMethod::ListenStop | ComputerMethod::SoundRead => {}
         ComputerMethod::Batch | ComputerMethod::Parallel => require(
             params,
@@ -6326,7 +6337,8 @@ pub fn usage() -> String {
         "      (one look: the tree when an app is named, the frame, the text with --ocr, what changed since the last look with --diff;",
         "       --viewer keeps that last look your own when other agents look at the same screen;",
         "       --marks numbers the controls of one window on the picture and answers marks {lookId, items} for click --mark;",
-        "       --settle first waits for what the last act did to finish painting, at most a second)",
+        "       --settle first waits for what the last act did to finish painting, at most a second;",
+        "       --no-screenshot --text <t> with --app also answers count, how many of its controls show those words)",
         "  zerocode-computer watch [--until change|quiet] [--timeout-ms N] [--display N] [--json]",
         "      (waits for the screen to change, or to go still, from the display's repaints — no pictures taken;",
         "       answers where it changed; ZeroCode's own windows and what was already moving do not count)",

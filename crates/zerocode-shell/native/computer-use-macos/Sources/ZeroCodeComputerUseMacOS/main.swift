@@ -1169,6 +1169,10 @@ final class Provider {
             let snapshot = try observe(params: params)
             let faces = params[MarkPin.elementFramesKey]?.bool == true
             var answer = renderSnapshot(snapshot, elementFrames: faces, ifChangedSince: params["ifChangedSince"]?.string)
+            // The words a walk waits for, counted in this reading as
+            // `findElements` counts them in its own.
+            let words = ElementQuery(text: params["text"]?.string, role: nil, label: nil)
+            if !words.isEmpty { answer["count"] = matching(words, in: snapshot).count }
             // A marked look needs pixels for OCR when there are no controls.
             // Keep the window from this walk, without walking it a second time.
             if faces, params["captureIfEmpty"]?.bool == true,
@@ -9807,6 +9811,14 @@ extension Provider {
         }
     }
 
+    /// The elements a query names, by index, in reading order.
+    private func matching(_ query: ElementQuery, in snapshot: Snapshot) -> [Int] {
+        snapshot.order.filter { index in
+            guard let record = snapshot.elements[index] else { return false }
+            return query.matches(role: record.role, label: record.title, value: record.value, description: record.label)
+        }
+    }
+
     func findElements(params: [String: JSONValue]) throws -> [String: Any] {
         let query = ElementQuery(text: params["text"]?.string, role: params["role"]?.string, label: params["label"]?.string)
         guard !query.isEmpty else {
@@ -9831,13 +9843,10 @@ extension Provider {
         var quiet = params
         quiet["noScreenshot"] = .bool(true)
         let snapshot = try observe(params: quiet)
+        let found = matching(query, in: snapshot)
         var matches: [[String: Any]] = []
-        var seen = 0
-        for index in snapshot.order {
+        for index in found.prefix(Self.findMatchLimit) {
             guard let record = snapshot.elements[index] else { continue }
-            guard query.matches(role: record.role, label: record.title, value: record.value, description: record.label) else { continue }
-            seen += 1
-            guard matches.count < Self.findMatchLimit else { continue }
             let frame = absoluteFrame(record.element)
             matches.append([
                 "index": index,
@@ -9857,7 +9866,7 @@ extension Provider {
             "appBundleId": jsonNullable(snapshot.app.bundleId),
             "window": namedWindow(snapshot),
             "matches": matches,
-            "truncated": seen > Self.findMatchLimit || snapshot.incompleteTree,
+            "truncated": found.count > Self.findMatchLimit || snapshot.incompleteTree,
             "elementCount": snapshot.elements.count,
         ]
     }
