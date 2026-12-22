@@ -966,7 +966,7 @@ pub(crate) fn read_current_with(
     slot: &dyn NativeSlot,
     vault: &VerifiedSecretStore,
 ) -> Result<CurrentAgyLogin, String> {
-    let revision = slot.revision().ok().flatten();
+    let revision = settled_revision(slot);
     let Some(secret) = slot.read_secret()? else {
         let _ = update_store(config_root, |store| {
             store.verified_login = None;
@@ -999,7 +999,7 @@ pub(crate) fn save_current_with(
     vault: &VerifiedSecretStore,
     now_ms: i64,
 ) -> Result<SavedLogin, String> {
-    let revision = slot.revision().ok().flatten();
+    let revision = settled_revision(slot);
     let secret = slot
         .read_secret()?
         .ok_or_else(|| "현재 로그인된 agy 계정이 없습니다. 먼저 agy로 로그인하세요.".to_string())?;
@@ -1055,9 +1055,10 @@ pub(crate) fn save_current_with(
     })
 }
 
-/// Read the slot's revision right after a write. A fresh macOS keychain entry reports
-/// `settled: false` for its first second, and an unsettled read would store no fingerprint
-/// (the card would then call the account just chosen "not saved"), so wait it out once.
+/// Read the slot's revision for a login about to be recorded. A fresh macOS keychain entry
+/// reports `settled: false` for its first second — `agy`'s own sign-in or a switch has just
+/// written it — and an unsettled read would store no fingerprint (the card would then call
+/// that login changed since it was read, and refuse a bot bound to it), so wait it out once.
 fn settled_revision(slot: &dyn NativeSlot) -> Option<KeychainRevision> {
     let mut revision = slot.revision().ok().flatten()?;
     for _ in 0..2 {
@@ -1579,18 +1580,29 @@ mod tests {
         assert!(vault.read("unlisted").is_ok());
     }
 
+    /// `agy` writes its keychain entry when somebody signs in, and a switch
+    /// writes it too. The card knows whose the login is from then on, not a
+    /// second later.
     #[test]
-    fn card_reads_the_account_just_switched_to_as_saved_even_if_the_keychain_entry_is_fresh() {
+    fn card_knows_a_login_saved_read_or_switched_to_while_the_keychain_entry_is_fresh() {
         let dir = tempfile::tempdir().unwrap();
         let vault = vault_with_store(Arc::new(MemorySecretStore::default()));
-        let slot = FakeNativeSlot::lagging(Some(&credential_json("tok-a", "ref-a")));
+        let slot = FakeNativeSlot::lagging(None);
+        let known = |after: &str| {
+            let current = build_report_with(dir.path(), &slot, true).current;
+            assert!(current.saved && !current.unread, "{after}: {current:?}");
+        };
+
+        slot.write_secret(&credential_json("tok-a", "ref-a"))
+            .unwrap();
         let a = saved(dir.path(), &slot, &vault, 1000);
-
+        known("a save");
+        slot.write_secret(&credential_json("tok-renewed", "ref-a"))
+            .unwrap();
+        read_current_with(dir.path(), &slot, &vault).unwrap();
+        known("a read");
         select_account_with(dir.path(), &slot, &vault, &a.id).unwrap();
-
-        let report = build_report_with(dir.path(), &slot, true);
-        assert!(report.current.saved, "{:?}", report.current);
-        assert!(!report.current.unread);
+        known("a switch");
     }
 
     #[test]
