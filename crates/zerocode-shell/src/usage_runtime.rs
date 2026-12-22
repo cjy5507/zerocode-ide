@@ -3147,6 +3147,7 @@ pub(super) fn codex_accounts_report(
             zerocode_core::codex_account::AuthKind::ApiKey => "api-key",
             zerocode_core::codex_account::AuthKind::None => "none",
         }),
+        system_home: codex_accounts::system_home_label(),
         can_add: agent_program("codex").is_some(),
     }
 }
@@ -3157,12 +3158,16 @@ pub(super) struct CodexAccountsReport {
     /// `None` means the machine's own login — a state, not a gap.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) active: Option<String>,
-    /// Who `~/.codex` is signed in as, when it can be named.
+    /// Who [`Self::system_home`] is signed in as, when it can be named.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) system_label: Option<String>,
-    /// `oauth`, `api-key`, or absent when the machine has no Codex login.
+    /// `oauth`, `api-key`, or absent when that folder has no Codex login.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) system_kind: Option<&'static str>,
+    /// The folder this login is read from and signed out of. What the card says
+    /// of the login is said of this folder: a pane or a terminal may run codex
+    /// on another.
+    pub(super) system_home: String,
     pub(super) can_add: bool,
 }
 

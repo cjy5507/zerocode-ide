@@ -45820,6 +45820,7 @@ mod bots_shared_context {
             active: None,
             system_label: Some("dev@example.com".to_string()),
             system_kind: Some("oauth"),
+            system_home: "~/.codex".to_string(),
             can_add: true,
         };
         let options = collect_codex_options(&report);
@@ -45923,6 +45924,7 @@ mod bots_shared_context {
             active: None,
             system_label: None,
             system_kind: Some("oauth"),
+            system_home: "~/.codex".to_string(),
             can_add: true,
         };
         let antigravity = ProfileSummary {

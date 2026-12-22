@@ -75,8 +75,8 @@ const WITH_OWN = CARDS.filter((one) => one.own);
 const givePlans = () => {
   window.__PLAN__ = ({ mode = "ask", ...moved } = {}) => ({
     mode, active: "one", decision: { kind: "stay", why: mode === "off" ? "off" : "room" }, fitness: [], next: null,
-    walled: [], panes: [], token: "tok", last_switch_ms: null, cooldown_until_ms: null, picked_at_ms: null,
-    now_ms: Date.now(), ...moved,
+    walled: [], landing: "one", panes: [], token: "tok", last_switch_ms: null, cooldown_until_ms: null,
+    failed_recently: [], picked_at_ms: null, now_ms: Date.now(), ...moved,
   });
 };
 
@@ -403,6 +403,28 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
     "「이 기계의 로그인」 says whose login it is on every card, chosen or not: it is one of the logins to choose between",
     every(own, (row) => row.name === own.claude.name && row.says === "own@example.test · Acme" && !row.chosen && !row.alarmed),
     JSON.stringify(own),
+  );
+
+  // `CODEX_HOME` can name another folder than `~/.codex`, and a pane or a terminal may run codex on one of its own: said
+  // of the whole machine, both sentences would be wrong there.
+  const folder = await page.evaluate(async (one) => {
+    const { ofMachine, open, own, list, settled } = window.__CARD__;
+    const report = { accounts: [], can_add: true, system_home: "~/work/.codex" };
+    window[one.held] = report;
+    await open();
+    const { says, alarmed } = own(one);
+    window[one.held] = { ...report, ...ofMachine };
+    await open();
+    list(one).querySelector(".account-logout").click();
+    await settled();
+    const asked = document.getElementById("ask-body").textContent;
+    document.getElementById("ask-no").click();
+    return { says, alarmed, asked };
+  }, CARDS.find((one) => one.id === "codex"));
+  ok(
+    "Codex's own login is the one in the folder it was read from: the row that has none and the question before signing out name that folder",
+    folder.alarmed && folder.says.includes("~/work/.codex") && folder.asked.includes("~/work/.codex"),
+    JSON.stringify(folder),
   );
   const follow = (one) => own[one.id].note.replaceAll(one.program, "·");
   ok(

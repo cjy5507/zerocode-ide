@@ -5617,7 +5617,7 @@ const ACCOUNT_PROVIDERS = [
     // nothing more: a dead `~/.codex` token used to have no road out of this
     // pane at all ("gpt쪽은 다시 로그인 지우기가 없어").
     own: (codex) => {
-      const { system_label: who, system_kind: kind } = codex.state.report;
+      const { system_label: who, system_kind: kind, system_home: home } = codex.state.report;
       const signedIn = Boolean(who) || kind === "api-key";
       const logout = {
         className: "account-logout",
@@ -5626,7 +5626,8 @@ const ACCOUNT_PROVIDERS = [
           title: t("settings.accounts.logoutAsk", "이 기계의 로그인을 로그아웃할까요?"),
           body: t(
             "settings.accounts.logoutBody",
-            "이 기계의 Codex 로그인이 지워져 터미널의 codex도 로그아웃됩니다. 추가한 계정들은 그대로입니다.",
+            "{{home}}의 로그인이 지워집니다. 이 폴더를 쓰는 터미널의 codex도 로그아웃됩니다. 추가한 계정들은 그대로입니다.",
+            { home },
           ),
           confirm: t("settings.accounts.logout", "로그아웃"),
         }, (hand) => invoke("logout_codex_login", undefined, { hand })),
@@ -5634,7 +5635,7 @@ const ACCOUNT_PROVIDERS = [
       return {
         under: signedIn
           ? who || t("settings.codexAccounts.systemKey", "API 키 로그인 — 이름이 없습니다")
-          : t("settings.codexAccounts.systemNone", "이 기계에 Codex 로그인이 없습니다"),
+          : t("settings.codexAccounts.systemNone", "{{home}}에 로그인이 없습니다", { home }),
         alarmed: !signedIn,
         actions: [reloginAction(codex, ""), ...(signedIn ? [logout] : [])],
       };

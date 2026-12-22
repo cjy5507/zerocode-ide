@@ -32336,6 +32336,7 @@ const codexAccounts = await page.evaluate(async () => {
     active: "c2",
     system_label: "home@example.com",
     system_kind: "oauth",
+    system_home: "~/.codex",
     accounts: [
       { id: "c1", label: "one@example.com · Work", email: "one@example.com",
         workspace_label: "Work", added_at: 1, signed_in: true },

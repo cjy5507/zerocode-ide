@@ -861,6 +861,7 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
     active: "codex-alpha-1111",
     system_label: "system@example.com",
     system_kind: "oauth",
+    system_home: "~/.codex",
     accounts: [
       {
         id: "codex-alpha-1111",
