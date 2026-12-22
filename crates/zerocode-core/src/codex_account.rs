@@ -89,7 +89,7 @@ pub struct CodexIdentity {
 }
 
 impl CodexIdentity {
-    /// The face a row shows ([`login_label`]).
+    /// The face a row shows (`login_label`).
     pub fn label(&self) -> Option<String> {
         login_label(self.email.as_deref(), self.workspace_label.as_deref())
     }

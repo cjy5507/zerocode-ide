@@ -165,7 +165,7 @@ impl ClaudeAccount {
         self.pending = None;
     }
 
-    /// The name a row shows ([`login_label`]).
+    /// The name a row shows (`login_label`).
     pub fn label(&self) -> String {
         login_label(Some(&self.email), self.organization_name.as_deref()).unwrap_or_default()
     }
@@ -277,7 +277,7 @@ impl ClaudeIdentity {
             .is_some_and(|one| !one.trim().is_empty())
     }
 
-    /// The face a row shows ([`login_label`]).
+    /// The face a row shows (`login_label`).
     pub fn label(&self) -> Option<String> {
         login_label(self.email.as_deref(), self.organization_name.as_deref())
     }

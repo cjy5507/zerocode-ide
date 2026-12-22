@@ -72,13 +72,12 @@ pub(crate) fn new_id(letter: char, now: i64) -> String {
     format!("{letter}{now}-{seq}")
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
     /// Whoever holds the list open while it is written keeps the list they
     /// opened: a new one takes its name, and the old one is never cut short.
-    #[cfg(unix)]
     #[test]
     fn a_list_is_replaced_whole_and_is_its_owners_alone() {
         use std::io::Read as _;
