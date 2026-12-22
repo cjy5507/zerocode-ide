@@ -70,9 +70,20 @@ const CARDS = [
 const VERIFIED = CARDS.filter((one) => one.verify);
 const WITH_OWN = CARDS.filter((one) => one.own);
 
+// A plan carries every field the backend always sends; a scene names only what it moves. One that left the switch's
+// clock out would read as a switch somebody had just made.
+const givePlans = () => {
+  window.__PLAN__ = ({ mode = "ask", ...moved } = {}) => ({
+    mode, active: "one", decision: { kind: "stay", why: mode === "off" ? "off" : "room" }, fitness: [], next: null,
+    walled: [], panes: [], token: "tok", last_switch_ms: null, cooldown_until_ms: null, picked_at_ms: null,
+    now_ms: Date.now(), ...moved,
+  });
+};
+
 export async function testAccountCards(browser, origin, standBackend, ok) {
   const page = await browser.newPage();
   await standBackend(page);
+  await page.addInitScript(givePlans);
   await page.goto(`${origin}/index.html`);
   await page.waitForFunction(() => typeof BOUND !== "undefined" && BOUND.size > 0);
 
@@ -95,6 +106,7 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
       lines,
       login: (id, extra = {}) =>
         ({ id, email: `${id}@example.test`, label: `${id}@example.test`, signed_in: true, ...extra }),
+      ofMachine: { system_label: "own@example.test · Acme", system_kind: "oauth" },
       reading: (one, account, used) => ({
         provider: one.id, session: { used_percent: used, window_minutes: 300, resets_at: null }, weekly: null,
         fable_weekly: null, updated_at: Date.now(), error: null, status: "ok", account,
@@ -228,18 +240,15 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
   // last reading, one that was never read says that, and the machine's own login — read by nothing but the bar —
   // says the bar's figure while it is the chosen one, never the figure of the account that was just left.
   const drawn = await onEach(async (one) => {
-    const { login, open, lines, rows, own, list, settled } = window.__CARD__;
+    const { login, ofMachine, open, lines, rows, own, list, settled } = window.__CARD__;
     const reading = (account, used) => window.__CARD__.reading(one, account, used);
-    const plan = (active) => ({
-      mode: "off", active, decision: { kind: "stay", why: "off" }, next: null, walled: [], panes: [], token: "tok",
-      fitness: [{ id: "one", room_percent: 88, unfit: null }, { id: "two", room_percent: 66, unfit: null },
-        { id: "new", room_percent: null, unfit: "unknown" }],
-    });
-    window[one.held] = { accounts: [login("one"), login("two"), login("new")], active: "one", can_add: true };
+    const fitness = [{ id: "one", room_percent: 88, unfit: null }, { id: "two", room_percent: 66, unfit: null },
+      { id: "new", room_percent: null, unfit: "unknown" }];
+    window[one.held] = { accounts: [login("one"), login("two"), login("new")], active: "one", ...ofMachine, can_add: true };
     window.__ANSWER__[one.usage] = () => ({
       accounts: [["one", reading("one", 12)], ["two", reading("two", 34)], ["new", null]]
         .map(([id, usage]) => ({ id, usage, fetching: false })),
-      plan: plan(window[one.held].active ?? null), fetching: false,
+      plan: window.__PLAN__({ mode: "off", active: window[one.held].active ?? null, fitness }), fetching: false,
     });
     window.__ANSWER__[one.figure] = () => ({ usage: reading("one", 12), fetching: false });
     await refreshProviderUsage(usageProvider(one.id), false);
@@ -293,23 +302,22 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
       return at && !at.hidden ? at.textContent : null;
     };
     window[one.held] = { accounts: [login("one"), login("two")], active: "one", can_add: true };
-    const plan = {
-      mode: "ask", active: "one", decision: { kind: "stay", why: "room" }, walled: [], panes: [], token: "tok",
-      next: { id: "two", room_percent: 66, unfit: null },
-      fitness: [{ id: "one", room_percent: 88, unfit: null }, { id: "two", room_percent: 66, unfit: null }],
+    const next = { id: "two", room_percent: 66, unfit: null };
+    const fitness = [{ id: "one", room_percent: 88, unfit: null }, next];
+    const plans = (moved) => {
+      window.__ANSWER__[one.usage] = () => ({ accounts: [], fetching: false, plan: window.__PLAN__({ fitness, ...moved }) });
     };
-    const plans = (now) => { window.__ANSWER__[one.usage] = () => ({ accounts: [], fetching: false, plan: now }); };
     const reads = async (account) => {
       window.__ANSWER__[one.figure] = () => ({ usage: reading(one, account, 12), fetching: false });
       await refreshProviderUsage(usageProvider(one.id), true);
       await settled();
       return { whose: word("account"), next: word("next") };
     };
-    plans(plan);
+    plans({ next });
     await open();
     const said = { saved: await reads("one"), nobodys: await reads(null) };
     // Nothing saved is in use and the switch is off: no login comes after it, and none is missing either.
-    plans({ ...plan, mode: "off", active: null, decision: { kind: "stay", why: "off" }, next: null });
+    plans({ mode: "off", active: null });
     said.off = await reads(null);
     delete window.__ANSWER__[one.usage];
     delete window.__ANSWER__[one.figure];
@@ -332,7 +340,7 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
     let gone = false;
     window.__ANSWER__[one.usage] = () => ({
       accounts: ["one", "two"].map((id) => ({ id, login_expired: gone && id === "two", usage: null, fetching: false })),
-      plan: { mode: "off", active: "one", decision: { kind: "stay", why: "off" }, fitness: [], next: null, walled: [], panes: [], token: "tok" },
+      plan: window.__PLAN__({ mode: "off" }),
       fetching: false,
     });
     const two = () => rows(one)[1];
@@ -386,8 +394,8 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
   );
 
   const own = await onEach(async (one) => {
-    const { login, open, own } = window.__CARD__;
-    window[one.held] = { accounts: [login("one")], active: "one", system_label: "own@example.test · Acme", system_kind: "oauth", can_add: true };
+    const { login, ofMachine, open, own } = window.__CARD__;
+    window[one.held] = { accounts: [login("one")], active: "one", ...ofMachine, can_add: true };
     await open();
     return { ...own(one), note: document.getElementById(`${one.card}-note`).textContent };
   }, WITH_OWN);
@@ -420,8 +428,8 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
   // The rows are the one place a whole address stands, for the person who keeps the logins. An agent that looks at
   // this window still tells the rows apart, by the short name the bar and the notices use.
   const heard = await onEach(async (one) => {
-    const { login, open, list } = window.__CARD__;
-    window[one.held] = { accounts: [login("one"), login("two")], active: "one", system_label: "own@example.test · Acme", system_kind: "oauth", can_add: true };
+    const { login, ofMachine, open, list } = window.__CARD__;
+    window[one.held] = { accounts: [login("one"), login("two")], active: "one", ...ofMachine, can_add: true };
     await open();
     const { lookId, controls } = selfActLook();
     const names = (which) => controls.filter(({ id }) => selfActNode(lookId, id).matches(which)).map(({ name }) => name);
@@ -478,11 +486,7 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
   // one. That is the pick's own news, not a switch somebody else made.
   const crossed = await onEach(async (one) => {
     const { login, open, lines, settled } = window.__CARD__;
-    const plan = (active, last_switch_ms) => ({
-      mode: "ask", active, decision: { kind: "stay", why: "room" }, fitness: [], next: null, walled: [], panes: [],
-      token: active, last_switch_ms,
-    });
-    let standing = plan("one", null);
+    let standing = window.__PLAN__();
     window.__ANSWER__[one.usage] = () => ({ accounts: [], plan: standing, fetching: false });
     window[one.held] = { accounts: [login("one"), login("two")], active: "one", can_add: true };
     await open();
@@ -491,7 +495,7 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
     window.__ANSWER__[one.does.pick] = ({ id }) =>
       slow.then(() => (window[one.held] = { ...window[one.held], active: id, switched: { moved: 1 } }));
     lines(one)[1].querySelector(".account-pick").click();
-    standing = plan("two", 1000);
+    standing = window.__PLAN__({ active: "two", token: "two", last_switch_ms: 1000 });
     await refreshProviderUsage(usageProvider(one.id), false);
     await settled();
     release();
@@ -634,10 +638,8 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
     const { login, open, rows, settled } = window.__CARD__;
     const part = (name) => document.getElementById(`${one.strip}-switch-${name}`);
     const near = { kind: "switch", from: "one", to: "two", reason: { near_limit: { window: "session", used_percent: 93 } } };
-    const plan = (token, active = "one", decision = near) => ({
-      mode: "ask", active, decision, next: null, token, last_switch_ms: null, cooldown_until_ms: null, picked_at_ms: null,
-      fitness: [{ id: "one", room_percent: 7, unfit: null }, { id: "two", room_percent: 90, unfit: null }], now_ms: Date.now(),
-    });
+    const fitness = [{ id: "one", room_percent: 7, unfit: null }, { id: "two", room_percent: 90, unfit: null }];
+    const plan = (token, active = "one", decision = near) => window.__PLAN__({ token, active, decision, fitness });
     let standing;
     window.__ANSWER__[one.usage] = () => ({ accounts: [], plan: standing, fetching: false });
     const asks = [];
@@ -773,11 +775,9 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
     const { login, open, rows, settled } = window.__CARD__;
     const near = { kind: "switch", from: "one", to: "two", reason: { near_limit: { window: "session", used_percent: 93 } } };
     const rest = { kind: "stay", why: "cooldown" };
-    const plan = (token, active, decision, switchedAt) => ({
-      mode: "auto", active, decision, next: null, token, last_switch_ms: switchedAt, cooldown_until_ms: null,
-      picked_at_ms: null, now_ms: Date.now(),
-      fitness: [{ id: "one", room_percent: 7, unfit: null }, { id: "two", room_percent: 90, unfit: null }],
-    });
+    const fitness = [{ id: "one", room_percent: 7, unfit: null }, { id: "two", room_percent: 90, unfit: null }];
+    const plan = (token, active, decision, switchedAt) =>
+      window.__PLAN__({ mode: "auto", token, active, decision, last_switch_ms: switchedAt, fitness });
     let standing = plan("quiet", "one", rest, null);
     window.__ANSWER__[one.usage] = () => ({ accounts: [], plan: standing, fetching: false });
     const applies = [];
@@ -858,7 +858,7 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
       window[one.held] = { accounts: logins.map((id) => login(id)), active, can_add: true };
       window.__ANSWER__[one.usage] = () => ({
         accounts: logins.map((id) => ({ id, usage: null, fetching: false })), fetching: false,
-        plan: { mode: value, active, decision: { kind: "stay", why: "room" }, fitness: [], next: null, walled: [], panes: [], token: "tok" },
+        plan: window.__PLAN__({ mode: value, active }),
       });
       await open();
       mode.value = value;
@@ -889,11 +889,12 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
   // Whether there is another login to go to is something a window has to be told, and one just opened has asked nobody.
   const opened = await browser.newPage();
   await standBackend(opened);
+  await opened.addInitScript(givePlans);
   await opened.addInitScript((cards) => {
     for (const one of cards) {
       window.__ANSWER__[one.usage] = () => ({
         accounts: ["one", "two"].map((id) => ({ id, usage: null, fetching: false })), fetching: false,
-        plan: { mode: "ask", active: "one", decision: { kind: "stay", why: "room" }, fitness: [], next: null, walled: [], panes: [], token: "tok" },
+        plan: window.__PLAN__(),
       });
     }
   }, CARDS);
@@ -928,11 +929,8 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
     await page.evaluate(async (one) => {
       const { login, open } = window.__CARD__;
       const near = { kind: "switch", from: "one", to: "two", reason: { near_limit: { window: "session", used_percent: 93 } } };
-      const plan = {
-        mode: "ask", active: "one", decision: near, next: null, token: "whose", last_switch_ms: null, cooldown_until_ms: null,
-        picked_at_ms: null, now_ms: Date.now(),
-        fitness: [{ id: "one", room_percent: 7, unfit: null }, { id: "two", room_percent: 90, unfit: null }],
-      };
+      const fitness = [{ id: "one", room_percent: 7, unfit: null }, { id: "two", room_percent: 90, unfit: null }];
+      const plan = window.__PLAN__({ token: "whose", decision: near, fitness });
       window[one.held] = { accounts: [login("one"), login("two")], active: "one", can_add: true };
       window.__ANSWER__[one.usage] = () => ({ accounts: [], plan, fetching: false });
       window.__HANDS__ = [];
@@ -980,7 +978,7 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
     const unread = { provider: one.id, session: null, weekly: null, updated_at: Date.now(), error: null, status: "disabled", account: null };
     window.__ANSWER__[one.usage] = () => ({
       accounts: window[one.held].accounts.map(({ id }) => ({ id, active: false, usage: unread, fetching: false })),
-      plan: { mode: "off", active: "one", decision: { kind: "stay", why: "off" }, fitness: [], next: null, walled: [], panes: [], token: "off" },
+      plan: window.__PLAN__({ mode: "off", token: "off" }),
       fetching: false,
     });
     await open();
