@@ -4243,6 +4243,7 @@ export async function testPhonePage(browser, ok) {
           await menu.click();
           await page.locator("[data-file-action]").click();
           await answer("pickDocument", 200, { text: "남의 글" });
+          await page.waitForFunction((el) => el.value.includes("남의 글"), await editor.elementHandle());
         };
         const marks = [await send()];
         await editor.fill("내 말");
