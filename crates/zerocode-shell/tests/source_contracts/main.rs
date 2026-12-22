@@ -27513,12 +27513,6 @@ mod tests {
             "a login change re-reads the plan unforced, so the five-minute \
              floor keeps the previous account's figure:\n{moved}"
         );
-        let ag_pick = block_after(window, "async function selectAntigravityAccount(");
-        assert!(
-            ag_pick.contains("select_antigravity_account")
-                && ag_pick.contains("refreshProviderUsage(usageProvider(\"antigravity\"), true)"),
-            "selecting an Antigravity profile no longer refreshes the gauge:\n{ag_pick}"
-        );
 
         // A scheduled run is the same agent as a typed one. This one fires when
         // nobody is watching, which is exactly why it cannot be the road that
@@ -29084,18 +29078,27 @@ mod tests {
         );
     }
 
-    /// The opt-in toggle and profile selection only force-refresh Antigravity
-    /// usage while `antigravityUsageEnabled` is true.
+    /// The gauge runs the person's CLI, so turning it on asks first — and while
+    /// it is off the backend answers before that CLI could start, whichever road
+    /// of the window asked.
     #[test]
-    fn the_card_rereads_the_gauge_only_while_the_gauge_is_switched_on() {
-        let window = window_source();
-        let selecting = block_after(window, "async function selectAntigravityAccount(");
-        let toggling = block_after(window, "async function requestAntigravityUsageToggle(");
+    fn a_gauge_that_is_off_never_starts_its_cli() {
+        let toggling = block_after(
+            window_source(),
+            "async function requestAntigravityUsageToggle(",
+        );
         assert!(
-            selecting.contains("if (antigravityUsageEnabled)")
-                && toggling.contains("askConfirm(")
-                && toggling.contains("set_antigravity_usage_enabled"),
-            "Antigravity selection or opt-in toggle lost its guard:\n{selecting}\n{toggling}"
+            toggling.contains("askConfirm(") && toggling.contains("set_antigravity_usage_enabled"),
+            "the opt-in no longer asks:\n{toggling}"
+        );
+        let reading = block_after(shipped_backend(), "fn antigravity_usage_report(");
+        let stops = reading.find("if !enabled {").expect("the switch is read");
+        let runs = reading
+            .find("usage_antigravity::scan(")
+            .expect("the CLI is run");
+        assert!(
+            stops < runs,
+            "the CLI is run before the switch is read:\n{reading}"
         );
     }
 

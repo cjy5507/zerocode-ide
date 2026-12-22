@@ -618,6 +618,7 @@ fn the_program_road_runs_only_what_no_hand_starts() {
                 "update_install",
                 "claude_autoswitch_apply",
                 "apply_codex_account_switch",
+                "apply_antigravity_account_switch",
             ]
             .contains(command),
             "{command} for the program road"

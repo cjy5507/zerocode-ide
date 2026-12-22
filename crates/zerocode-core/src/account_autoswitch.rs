@@ -349,7 +349,8 @@ pub enum Decision {
     /// `picked` (an account the person picked themselves, past the warn
     /// line and short of its wall, t-78096), `blocked` (a follower whose
     /// landing has no room for its model: a window that limits the model
-    /// stands at the blocked line there, t-124254).
+    /// stands at the blocked line there, t-124254), `in_use` (a turn still
+    /// runs on the login the move would take away).
     Stay { why: &'static str },
     /// Every window that crossed the line resets within the table's near
     /// window: wait for it rather than move.

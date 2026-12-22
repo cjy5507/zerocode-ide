@@ -47977,7 +47977,7 @@ mod live_account_switch_tests {
     fn account_switch_callers_and_pane_lifecycle_hooks_are_wired() {
         let usage_cmd = include_str!("cmd/usage.rs");
         for fn_sig in [
-            "pub(crate) async fn select_antigravity_account(",
+            "fn antigravity_account_switched(",
             "fn codex_account_switched(",
             "async fn person_switched(",
         ] {
@@ -47987,24 +47987,35 @@ mod live_account_switch_tests {
                 "{fn_sig} must notify live_account_switch::on_account_switched:\n{body}"
             );
         }
-        for fn_sig in [
-            "pub(crate) fn codex_usage(",
-            "pub(crate) async fn select_codex_account(",
-            "pub(crate) fn apply_codex_account_switch(",
+        for (tells, fn_sigs) in [
+            (
+                "codex_account_switched(",
+                [
+                    "pub(crate) fn codex_usage(",
+                    "pub(crate) async fn select_codex_account(",
+                    "pub(crate) fn apply_codex_account_switch(",
+                ]
+                .as_slice(),
+            ),
+            (
+                "antigravity_account_switched(",
+                [
+                    "pub(crate) async fn antigravity_save_current_account(",
+                    "pub(crate) async fn select_antigravity_account(",
+                    "pub(crate) async fn antigravity_login_start(",
+                    "pub(crate) fn apply_antigravity_account_switch(",
+                ]
+                .as_slice(),
+            ),
         ] {
-            let body = block_after(usage_cmd, fn_sig);
-            assert!(
-                body.contains("codex_account_switched("),
-                "{fn_sig} must notify codex_account_switched:\n{body}"
-            );
+            for fn_sig in fn_sigs {
+                let body = block_after(usage_cmd, fn_sig);
+                assert!(
+                    body.contains(tells),
+                    "{fn_sig} must notify {tells}:\n{body}"
+                );
+            }
         }
-
-        let usage_rt = include_str!("usage_runtime.rs");
-        let apply_agy = block_after(usage_rt, "pub(super) fn apply_antigravity_account_switch(");
-        assert!(
-            apply_agy.contains("live_account_switch::on_account_switched("),
-            "apply_antigravity_account_switch must notify live_account_switch::on_account_switched"
-        );
 
         let pane_rt = include_str!("pane_runtime.rs");
         let note_state = block_after(pane_rt, "pub(super) fn note_pane_state(");
@@ -48065,14 +48076,6 @@ mod live_account_switch_tests {
             live_src.contains("forget_term_state(")
                 && live_src.contains("announce_retired_terminal("),
             "live_account_switch.rs must retire failed relaunches cleanly"
-        );
-
-        let usage_rt = include_str!("usage_runtime.rs");
-        let auto_report = block_after(usage_rt, "pub(super) fn antigravity_account_usage_report(");
-        assert!(
-            auto_report.contains("live_account_switch::on_account_switched(")
-                && !auto_report.contains("announce_google_login("),
-            "Google auto-switch must route through live_account_switch::on_account_switched"
         );
 
         let wire_src = include_str!("wire_runtime.rs");

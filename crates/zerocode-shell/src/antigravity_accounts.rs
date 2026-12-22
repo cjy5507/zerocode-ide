@@ -79,10 +79,6 @@ pub(crate) struct AntigravityAccountsReport {
     pub(crate) active: Option<String>,
     pub(crate) current: CurrentAgyLogin,
     pub(crate) can_add: bool,
-    pub(crate) usage_enabled: bool,
-    pub(crate) autoswitch_mode: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) vault_error: Option<String>,
 }
 
 /// Live status of an in-flight `agy acp --login` flow.
@@ -931,8 +927,6 @@ pub(crate) fn build_report_with(
     config_root: &Path,
     slot: &dyn NativeSlot,
     can_add: bool,
-    usage_enabled: bool,
-    autoswitch_mode: &str,
 ) -> AntigravityAccountsReport {
     let store = read_store(config_root);
     let active_id = active_account(&store).map(|account| account.id.clone());
@@ -957,9 +951,6 @@ pub(crate) fn build_report_with(
         active: active_id,
         current,
         can_add,
-        usage_enabled,
-        autoswitch_mode: autoswitch_mode.to_string(),
-        vault_error: None,
     }
 }
 
@@ -1175,19 +1166,8 @@ pub(crate) fn remove_account_with(
     })
 }
 
-pub(crate) fn report(
-    config_root: &Path,
-    can_add: bool,
-    usage_enabled: bool,
-    autoswitch_mode: &str,
-) -> AntigravityAccountsReport {
-    build_report_with(
-        config_root,
-        &OsNativeSlot,
-        can_add,
-        usage_enabled,
-        autoswitch_mode,
-    )
+pub(crate) fn report(config_root: &Path, can_add: bool) -> AntigravityAccountsReport {
+    build_report_with(config_root, &OsNativeSlot, can_add)
 }
 
 pub(crate) fn save_current(config_root: &Path, now_ms: i64) -> Result<AntigravityAccount, String> {
@@ -1258,7 +1238,7 @@ fn observe_login_line(flow_id: &str, line: &str) {
 pub(crate) fn start_login(
     config_root: PathBuf,
     agy_program: &Path,
-    on_saved: impl FnOnce() + Send + 'static,
+    on_saved: impl FnOnce(&AntigravityAccount) + Send + 'static,
 ) -> Result<AntigravityLoginStatus, String> {
     {
         let guard = login_slot()
@@ -1391,7 +1371,6 @@ pub(crate) fn start_login(
             } else {
                 None
             };
-            let saved = matches!(&final_save, Some(Ok(_)));
 
             let mut guard = login_slot()
                 .lock()
@@ -1402,11 +1381,11 @@ pub(crate) fn start_login(
                 } else if expired {
                     flow.phase = "expired".to_string();
                     flow.error = Some("Google 로그인 제한 시간(5분)이 지났습니다.".to_string());
-                } else if let Some(Ok(_)) = final_save {
+                } else if let Some(Ok(_)) = &final_save {
                     flow.phase = "signed_in".to_string();
-                } else if let Some(Err(err)) = final_save {
+                } else if let Some(Err(err)) = &final_save {
                     flow.phase = "failed".to_string();
-                    flow.error = Some(err);
+                    flow.error = Some(err.clone());
                 } else {
                     flow.phase = "failed".to_string();
                     flow.error = Some("agy 로그인이 완료되지 않았습니다.".to_string());
@@ -1414,8 +1393,8 @@ pub(crate) fn start_login(
                 flow.stdin_tx = None;
             }
             drop(guard);
-            if saved {
-                on_saved();
+            if let Some(Ok(saved)) = &final_save {
+                on_saved(saved);
             }
         })
         .map_err(|error| error.to_string())?;
@@ -1636,7 +1615,7 @@ mod tests {
         select_account_with(dir.path(), &slot, &vault, &a.id).unwrap();
         assert!(slot.read_secret().unwrap().unwrap().contains("tok-a"));
 
-        let report = build_report_with(dir.path(), &slot, true, false, "ask");
+        let report = build_report_with(dir.path(), &slot, true);
         assert_eq!(report.accounts.len(), 2);
         assert_eq!(report.active.as_deref(), Some(a.id.as_str()));
         assert!(report.current.saved);
@@ -1656,7 +1635,7 @@ mod tests {
 
         select_account_with(dir.path(), &slot, &vault, &a.id).unwrap();
 
-        let report = build_report_with(dir.path(), &slot, true, false, "ask");
+        let report = build_report_with(dir.path(), &slot, true);
         assert!(report.current.saved, "{:?}", report.current);
         assert!(!report.current.unread);
     }

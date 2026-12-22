@@ -1,6 +1,7 @@
 use super::*;
 use crate::account_switch::{Situation, SwitchPlan, plan_of, read_pick, switch_clocks, write_pick};
 use zerocode_core::account_autoswitch::{AccountGauge, AutoSwitchMode, GaugeWindow};
+use zerocode_core::antigravity_account::AntigravityAccount;
 
 pub(super) fn claude_usage_file(local_data_root: &Path) -> PathBuf {
     local_data_root.join(artifact_file::CLAUDE_USAGE)
@@ -2430,9 +2431,15 @@ pub(crate) fn lock_codex_switch_line() -> std::sync::MutexGuard<'static, ()> {
 /// [`lock_codex_switch_line`] without the wait, for a road that refuses while
 /// a Codex switch is in flight instead of queueing behind it.
 pub(crate) fn try_lock_codex_switch_line() -> Option<std::sync::MutexGuard<'static, ()>> {
-    match CODEX_SWITCH_LINE.try_lock() {
-        Ok(line) => Some(line),
-        Err(std::sync::TryLockError::Poisoned(line)) => Some(line.into_inner()),
+    hold_unless_busy(&CODEX_SWITCH_LINE)
+}
+
+/// The lock now, or `None` while somebody holds it; one whose holder panicked is
+/// held like any other.
+pub(crate) fn hold_unless_busy<T>(lock: &Mutex<T>) -> Option<std::sync::MutexGuard<'_, T>> {
+    match lock.try_lock() {
+        Ok(held) => Some(held),
+        Err(std::sync::TryLockError::Poisoned(held)) => Some(held.into_inner()),
         Err(std::sync::TryLockError::WouldBlock) => None,
     }
 }
@@ -2583,7 +2590,8 @@ pub(super) fn antigravity_pick_file(local_data_root: &Path) -> PathBuf {
 pub(super) static ANTIGRAVITY_USAGE_SCANNING: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-fn disabled_antigravity_usage(whose: Option<String>, now: i64) -> usage::ProviderUsage {
+/// The reading of a gauge that is switched off: no figure, and so nobody's.
+fn disabled_antigravity_usage(now: i64) -> usage::ProviderUsage {
     usage::ProviderUsage {
         provider: "antigravity".to_string(),
         session: None,
@@ -2598,7 +2606,7 @@ fn disabled_antigravity_usage(whose: Option<String>, now: i64) -> usage::Provide
         retry_at_ms: None,
         plan_type: None,
         reset_credits: None,
-        account: whose,
+        account: None,
     }
 }
 
@@ -2608,15 +2616,15 @@ pub(super) fn antigravity_usage_report(state: &State<'_, AppState>, force: bool)
     let enabled = load_settings_resilient(state.settings())
         .document
         .antigravity_usage_enabled;
-    let config_root = state.config_root().to_path_buf();
-    let local_data_root = state.local_data_root().to_path_buf();
-    let whose = active_antigravity_account_id(&config_root);
     if !enabled {
         return UsageReport {
-            usage: Some(disabled_antigravity_usage(whose, epoch_ms_now())),
+            usage: Some(disabled_antigravity_usage(epoch_ms_now())),
             fetching: false,
         };
     }
+    let config_root = state.config_root().to_path_buf();
+    let local_data_root = state.local_data_root().to_path_buf();
+    let whose = active_antigravity_account_id(&config_root);
     let account_for_cache = whose.clone();
     let account_for_scan = whose.clone();
     usage_report(
@@ -2631,14 +2639,17 @@ pub(super) fn antigravity_usage_report(state: &State<'_, AppState>, force: bool)
         force,
         move || {
             let mut usage = usage_antigravity::scan(epoch_ms_now());
-            usage.account = account_for_scan.clone();
-            if let Some(ref id) = account_for_scan {
+            // The CLI answers for whoever its one slot names: a login chosen
+            // while it ran leaves nobody to keep this figure under.
+            let still_chosen = active_antigravity_account_id(&config_root) == account_for_scan;
+            if let Some(id) = account_for_scan.as_deref().filter(|_| still_chosen) {
                 land_account_reading(
                     &antigravity_account_usage_file(&local_data_root),
                     id,
                     &usage,
                 );
             }
+            usage.account = account_for_scan;
             Scanned {
                 usage,
                 road: UsageRoad::Terminal { oauth: None },
@@ -2682,8 +2693,7 @@ pub(crate) struct AccountUsageReport {
 
 /// Each login's last reading beside the plan made from them, for a provider
 /// whose own gauge reads the chosen login and no other: nothing is sent here.
-fn account_usage_report(plan: SwitchPlan, readings_file: &Path) -> AccountUsageReport {
-    let mut readings = account_readings(readings_file);
+fn account_usage_report(plan: SwitchPlan, mut readings: AccountReadings) -> AccountUsageReport {
     let accounts = plan
         .fitness
         .iter()
@@ -2796,76 +2806,56 @@ fn compute_antigravity_plan(
     )
 }
 
-pub(super) fn antigravity_account_usage_report(
-    app: &AppHandle,
-    state: &State<'_, AppState>,
-    force: bool,
-    on_switched: impl FnOnce(),
-) -> AccountUsageReport {
-    let settings = load_settings_resilient(state.settings()).document;
-    let usage_enabled = settings.antigravity_usage_enabled;
-    let mode = settings.antigravity_autoswitch_mode;
-    if usage_enabled && force {
-        let _ = antigravity_usage_report(state, true);
+/// The mode Antigravity's switch runs under. Its gauge is off until somebody
+/// turns it on, and there is nothing to switch by while it is.
+fn antigravity_switch_mode(settings: &SettingsDocument) -> AutoSwitchMode {
+    if settings.antigravity_usage_enabled {
+        settings.antigravity_autoswitch_mode
+    } else {
+        AutoSwitchMode::Off
     }
-    let config_root = state.config_root();
-    let local_data_root = state.local_data_root();
-    let now_ms = epoch_ms_now();
-    let mut plan = compute_antigravity_plan(config_root, local_data_root, mode, now_ms);
-    if usage_enabled
-        && mode == AutoSwitchMode::Auto
-        && let Ok(selected) = carry_out(
-            &antigravity_pick_file(local_data_root),
-            &plan,
-            &plan.token,
-            "auto",
-            |to| antigravity_accounts::select_account(config_root, to),
-        )
-    {
-        clear_antigravity_usage_cache(local_data_root);
-        crate::live_account_switch::on_account_switched(
-            app,
-            zerocode_core::live_account_switch::LiveProvider::Google,
-            Some(selected.label().as_str()),
-        );
-        plan = compute_antigravity_plan(config_root, local_data_root, mode, now_ms);
-        on_switched();
-    }
-    account_usage_report(plan, &antigravity_account_usage_file(local_data_root))
 }
 
-pub(super) fn apply_antigravity_account_switch(
-    app: &AppHandle,
-    state: &State<'_, AppState>,
+/// Each saved Antigravity login's last reading beside the plan made from them;
+/// every row says so while the gauge is off.
+pub(super) fn antigravity_account_usage_report(
+    config_root: &Path,
+    local_data_root: &Path,
+    settings: &SettingsDocument,
+    now_ms: i64,
+) -> AccountUsageReport {
+    let mode = antigravity_switch_mode(settings);
+    let plan = compute_antigravity_plan(config_root, local_data_root, mode, now_ms);
+    let readings = if settings.antigravity_usage_enabled {
+        account_readings(&antigravity_account_usage_file(local_data_root))
+    } else {
+        plan.fitness
+            .iter()
+            .map(|account| (account.id.clone(), disabled_antigravity_usage(now_ms)))
+            .collect()
+    };
+    account_usage_report(plan, readings)
+}
+
+/// Carry out the plan the window was shown, for a yes to `token`; the login it
+/// moved to is the answer. Telling the window is the command's part
+/// (`antigravity_account_switched`).
+pub(super) fn apply_antigravity_account_switch_at(
+    config_root: &Path,
+    local_data_root: &Path,
+    settings: &SettingsDocument,
     token: &str,
-    on_switched: impl FnOnce(),
-) -> Result<AccountUsageReport, String> {
-    let settings = load_settings_resilient(state.settings()).document;
-    let config_root = state.config_root();
-    let local_data_root = state.local_data_root();
-    let plan = compute_antigravity_plan(
-        config_root,
-        local_data_root,
-        settings.antigravity_autoswitch_mode,
-        epoch_ms_now(),
-    );
-    let selected = carry_out(
-        &antigravity_pick_file(local_data_root),
-        &plan,
-        token,
-        "ask",
-        |to| antigravity_accounts::select_account(config_root, to),
-    )?;
+    by: &str,
+    now_ms: i64,
+) -> Result<AntigravityAccount, String> {
+    let mode = antigravity_switch_mode(settings);
+    let plan = compute_antigravity_plan(config_root, local_data_root, mode, now_ms);
+    let pick_file = antigravity_pick_file(local_data_root);
+    let selected = carry_out(&pick_file, &plan, token, by, |to| {
+        antigravity_accounts::select_account(config_root, to)
+    })?;
     clear_antigravity_usage_cache(local_data_root);
-    crate::live_account_switch::on_account_switched(
-        app,
-        zerocode_core::live_account_switch::LiveProvider::Google,
-        Some(selected.label().as_str()),
-    );
-    let report =
-        antigravity_account_usage_report(app, state, settings.antigravity_usage_enabled, || {});
-    on_switched();
-    Ok(report)
+    Ok(selected)
 }
 
 pub(super) fn compute_codex_plan(
@@ -2916,7 +2906,7 @@ pub(super) fn codex_account_usage_report(
 ) -> AccountUsageReport {
     account_usage_report(
         compute_codex_plan(config_root, local_data_root, mode, now_ms),
-        &codex_account_usage_file(local_data_root),
+        account_readings(&codex_account_usage_file(local_data_root)),
     )
 }
 
@@ -3849,6 +3839,75 @@ mod tests {
             evaluate_codex_autoswitch(config.path(), local.path(), AutoSwitchMode::Auto, after);
         assert!(switched_after);
         assert_eq!(recovered.active.as_deref(), Some("c2"));
+    }
+
+    /// Antigravity's gauge is off until a person turns it on: every row says so,
+    /// the figures kept from before switch nothing, and a yes held from then is
+    /// refused. While a turn still runs on the login the plan moves nothing, by a
+    /// token of its own.
+    #[test]
+    fn antigravity_switches_by_no_gauge_that_is_off_and_under_no_running_turn() {
+        use zerocode_core::antigravity_account::{AntigravityAccountStore, AntigravitySelection};
+        let config = tempfile::tempdir().expect("config dir");
+        let local = tempfile::tempdir().expect("local dir");
+        let now = 1_700_000_000_000;
+        let saved = |id: &str| AntigravityAccount {
+            id: id.to_string(),
+            email: Some(format!("{id}@example.com")),
+            subject: None,
+            auth_method: String::new(),
+            created_at: now,
+            updated_at: now,
+        };
+        let store = AntigravityAccountStore {
+            accounts: vec![saved("a1"), saved("a2")],
+            selection: AntigravitySelection {
+                selected_account_id: Some("a1".to_string()),
+            },
+            verified_login: None,
+        };
+        std::fs::write(
+            config.path().join(antigravity_accounts::ACCOUNT_STORE_FILE),
+            serde_json::to_vec(&store).expect("render the store"),
+        )
+        .expect("write the store");
+        let readings = antigravity_account_usage_file(local.path());
+        land_account_reading(&readings, "a1", &codex_snapshot("a1", 95, 20, now));
+        land_account_reading(&readings, "a2", &codex_snapshot("a2", 5, 5, now));
+        let set_to = |enabled| SettingsDocument {
+            antigravity_usage_enabled: enabled,
+            antigravity_autoswitch_mode: AutoSwitchMode::Auto,
+            ..SettingsDocument::default()
+        };
+        let report = |settings: &SettingsDocument| {
+            antigravity_account_usage_report(config.path(), local.path(), settings, now)
+        };
+
+        let on = report(&set_to(true));
+        assert!(on.plan.acts());
+        assert_eq!(on.plan.landing.as_deref(), Some("a2"));
+
+        let off = report(&set_to(false));
+        assert!(!off.plan.acts());
+        for row in &off.accounts {
+            let usage = row.usage.as_ref().expect("a row says why it has no figure");
+            assert_eq!((usage.status.as_str(), &usage.account), ("disabled", &None));
+        }
+        let late = apply_antigravity_account_switch_at(
+            config.path(),
+            local.path(),
+            &set_to(false),
+            &on.plan.token,
+            "auto",
+            now,
+        );
+        assert!(late.is_err());
+
+        let token = on.plan.token.clone();
+        let held = on.plan.held();
+        assert!(!held.acts());
+        assert_eq!(held.landing, held.active);
+        assert_ne!(held.token, token);
     }
 
     /// A login that would not be chosen sits out one cooldown as a candidate,

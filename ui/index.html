@@ -4563,7 +4563,7 @@
           </div>
           <div class="settings-subhead-actions">
             <button class="btn" id="antigravity-account-save" type="button" data-i18n="settings.antigravityAccounts.saveCurrent">현재 계정 저장</button>
-            <button class="btn" id="antigravity-account-add" type="button" data-i18n="settings.antigravityAccounts.add">계정 추가</button>
+            <button class="btn" id="antigravity-account-add" type="button" data-i18n="settings.accounts.add">계정 추가</button>
           </div>
         </div>
         <div class="antigravity-login-panel" id="antigravity-login-panel" hidden>
@@ -4584,16 +4584,17 @@
         <p class="settings-hint" id="antigravity-account-note"></p>
         <label class="settings-field">
           <span class="settings-label" data-i18n="settings.accounts.autoSwitch">한도 앞에서 계정 자동 전환</span>
-          <select class="settings-input" id="antigravity-autoswitch">
+          <select class="settings-input" id="antigravity-autoswitch" data-person-only>
             <option value="off" data-i18n="settings.accounts.autoSwitchOff">끔</option>
             <option value="ask" data-i18n="settings.accounts.autoSwitchAsk">물어보기</option>
             <option value="auto" data-i18n="settings.accounts.autoSwitchAuto">자동</option>
           </select>
         </label>
-        <p class="settings-hint" data-i18n="settings.antigravityAccounts.autoSwitchHint">활성 계정의 최근 사용량과 저장된 계정의 마지막 기록을 비교해 새 agy 실행 전 기본 계정을 바꿉니다. 비활성 계정은 전환 전까지 백그라운드에서 키체인을 바꾸지 않습니다.</p>
-        <p class="settings-hint account-switch-note" id="antigravity-switch-note" hidden>
+        <p class="settings-hint"><span data-i18n="settings.accounts.autoSwitchHint">고른 계정이 한도에 가까워지면 남은 몫이 가장 큰 계정으로 바꿉니다. 물어보기에서는 「지금 바꾸기」를 누를 때만 바꿉니다.</span> <span data-i18n="settings.antigravityAccounts.autoSwitchFollow">바꾸면 다음에 여는 agy부터 새 계정을 씁니다. 사용량 읽기가 꺼져 있으면 비교할 숫자가 없어 바꾸지 않습니다.</span></p>
+        <p class="settings-hint account-switch-note" id="antigravity-switch-note" role="status" aria-live="polite" hidden>
           <span id="antigravity-switch-said"></span>
-          <button class="btn" id="antigravity-switch-now" type="button" data-i18n="settings.accounts.switchNow">지금 바꾸기</button>
+          <button class="btn" id="antigravity-switch-now" type="button" data-person-only data-i18n="settings.accounts.switchNow">지금 바꾸기</button>
+          <button class="btn" id="antigravity-switch-dismiss" type="button" data-i18n="settings.accounts.dismissProposal">닫기</button>
         </p>
         <div class="settings-option-row settings-option-row--copy">
           <label class="settings-check" for="antigravity-usage-enabled">

@@ -3,9 +3,14 @@
 // Each scene runs once per row of `CARDS` and works through what a person sees and presses and what the backend is
 // asked — never through the window's own functions, so the same scene runs on any version of the window. A promise
 // only one card keeps is the bug this file is for: what was written twice was fixed once.
+//
+// What a card has no command for is something its CLI cannot do, and the scene about it is not asked of that card.
+// `own` is the row for the machine's own login, which agy has none of: it keeps one login for the whole machine.
 const CARDS = [
   {
     id: "claude",
+    program: "claude",
+    own: true,
     card: "account",
     held: "__ACCOUNTS__",
     lists: "claude_accounts",
@@ -24,6 +29,8 @@ const CARDS = [
   },
   {
     id: "codex",
+    program: "codex",
+    own: true,
     card: "codex-account",
     held: "__CODEX_ACCOUNTS__",
     lists: "codex_account_list",
@@ -40,7 +47,25 @@ const CARDS = [
       remove: "remove_codex_account",
     },
   },
+  {
+    id: "antigravity",
+    program: "agy",
+    card: "antigravity-account",
+    held: "__ANTIGRAVITY_ACCOUNTS__",
+    lists: "antigravity_accounts",
+    figure: "antigravity_usage",
+    usage: "antigravity_account_usage",
+    strip: "antigravity",
+    apply: "apply_antigravity_account_switch",
+    setMode: "set_antigravity_autoswitch_mode",
+    does: {
+      pick: "select_antigravity_account",
+      remove: "remove_antigravity_account",
+    },
+  },
 ];
+const VERIFIED = CARDS.filter((one) => one.verify);
+const WITH_OWN = CARDS.filter((one) => one.own);
 
 export async function testAccountCards(browser, origin, standBackend, ok) {
   const page = await browser.newPage();
@@ -48,13 +73,23 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
   await page.goto(`${origin}/index.html`);
   await page.waitForFunction(() => typeof BOUND !== "undefined" && BOUND.size > 0);
 
-  // What every scene reads and does on a card. `rows` leads with the machine's own login.
+  // What every scene reads and does on a card. `lines` are the saved logins in their order; the machine's own login
+  // stands above them, on the cards that have one.
   await page.evaluate(() => {
     const settled = () => new Promise((done) => setTimeout(done, 60));
     const list = (one) => document.getElementById(`${one.card}-list`);
+    const lines = (one) => [...list(one).querySelectorAll(".account-row")].slice(one.own ? 1 : 0);
+    const read = (row) => ({
+      name: row.querySelector(".agent-row-name").textContent,
+      says: row.querySelector(".agent-row-cmd").textContent,
+      used: row.querySelector(".account-gauge").textContent,
+      alarmed: row.classList.contains("is-alarmed"),
+      chosen: row.querySelector(".account-pick").getAttribute("aria-pressed") === "true",
+    });
     window.__CARD__ = {
       settled,
       list,
+      lines,
       login: (id, extra = {}) =>
         ({ id, email: `${id}@example.test`, label: `${id}@example.test`, signed_in: true, added_at: 1, ...extra }),
       // Leaving the pane and coming back is what makes the window read a card again.
@@ -64,26 +99,22 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
         showSettingsPane("provider-accounts");
         await settled();
       },
-      rows: (one) => [...list(one).querySelectorAll(".account-row")].map((row) => ({
-        name: row.querySelector(".agent-row-name").textContent,
-        says: row.querySelector(".agent-row-cmd").textContent,
-        alarmed: row.classList.contains("is-alarmed"),
-        chosen: row.querySelector(".account-pick").getAttribute("aria-pressed") === "true",
-      })),
+      rows: (one) => lines(one).map(read),
+      own: (one) => read(list(one).querySelector(".account-row")),
     };
   });
-  const onEach = async (scene) => {
+  const onEach = async (scene, cards = CARDS) => {
     const said = {};
-    for (const card of CARDS) said[card.id] = await page.evaluate(scene, card);
+    for (const card of cards) said[card.id] = await page.evaluate(scene, card);
     return said;
   };
-  // `said` is kept in the order of `CARDS`, so `holds` may take a card by its place.
-  const every = (said, holds) => Object.keys(said).length === CARDS.length && Object.values(said).every(holds);
+  // A promise asked of one card alone would be no promise of this file.
+  const every = (said, holds) => Object.keys(said).length > 1 && Object.values(said).every(holds);
   const same = (one, other) => JSON.stringify(one) === JSON.stringify(other);
 
   // ---- what was read of a login stands until something newer is ------------
   const picked = await onEach(async (one) => {
-    const { login, open, rows, list, settled } = window.__CARD__;
+    const { login, open, rows, lines, settled } = window.__CARD__;
     window[one.held] = { accounts: [login("one"), login("two"), login("dead")], active: "one", can_add: true };
     let checks = 0;
     window.__ANSWER__[one.verify] = () => {
@@ -92,18 +123,18 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
     };
     await open();
     const before = rows(one);
-    list(one).querySelectorAll(".account-pick")[2].click();
+    lines(one)[1].querySelector(".account-pick").click();
     await settled();
     const after = rows(one);
     delete window.__ANSWER__[one.verify];
     return { before, after, checks };
-  });
+  }, VERIFIED);
   ok(
     "picking an account keeps what the CLI said of every login on its row, and does not start the CLI again for each of them",
-    every(picked, ({ before, after, checks }) => checks === 1 && before.length === 4 &&
-      same(before.map((row) => row.chosen), [false, true, false, false]) &&
-      same(after.map((row) => row.chosen), [false, false, true, false]) &&
-      same(before.map((row) => row.alarmed).slice(1), [false, false, true]) &&
+    every(picked, ({ before, after, checks }) => checks === 1 &&
+      same(before.map((row) => row.chosen), [true, false, false]) &&
+      same(after.map((row) => row.chosen), [false, true, false]) &&
+      same(before.map((row) => row.alarmed), [false, false, true]) &&
       before.every((row, at) => after[at].says === row.says && after[at].alarmed === row.alarmed)),
     JSON.stringify(picked),
   );
@@ -120,7 +151,7 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
   });
   ok(
     "a list that could not be read leaves the rows and 「계정 추가」 as they stood: an empty card would say the logins are gone",
-    every(unread, ({ before, after, add }) => before.length === 3 && same(before, after) && add),
+    every(unread, ({ before, after, add }) => before.length === 2 && same(before, after) && add),
     JSON.stringify(unread),
   );
 
@@ -145,37 +176,38 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
   });
   ok(
     "a list that was asked for first and answers last does not land on the newer one",
-    every(late, ({ before, after }) => before.length === 3 && same(before, after)),
+    every(late, ({ before, after }) => before.length === 2 && same(before, after)),
     JSON.stringify(late),
   );
 
   // ---- one fact, one sentence, in five languages ---------------------------
   const sentences = await onEach(async (one) => {
-    const { login, open, rows } = window.__CARD__;
+    const { login, open, rows, own } = window.__CARD__;
     const note = () => document.getElementById(`${one.card}-note`).textContent;
     const spoken = locale;
     const said = {};
-    window.__ANSWER__[one.verify] = () => [["out", null], ["dead", false]];
     for (const code of ["ko", "en", "ja", "zh", "es"]) {
       await setLocale(code, { persist: false });
-      window[one.held] = { accounts: [login("out", { signed_in: false }), login("dead")], active: "dead", can_add: true };
+      window[one.held] = {
+        accounts: [login("out", { signed_in: false }), login("dead", { login_expired: true })], active: "dead", can_add: true,
+      };
       await open();
-      const [own, out, dead] = rows(one);
+      const [out, dead] = rows(one);
+      said[code] = { out: out.says, dead: dead.says, ...(one.own && { own: own(one).name }) };
       window[one.held] = { accounts: [], can_add: true };
       await open();
-      const none = note();
+      said[code].none = note();
       window[one.held] = { accounts: [], can_add: false };
       await open();
-      said[code] = { own: own.name, out: out.says, dead: dead.says, none, noProgram: note().replace(one.id, "…") };
+      said[code].noProgram = note().replace(one.program, "…");
     }
-    delete window.__ANSWER__[one.verify];
     await setLocale(spoken, { persist: false });
     return said;
   });
   ok(
     "the cards call the machine's own login, a missing login, an ended one, an empty list and a missing program by the same sentence in all five languages, and a missing login is answered by the button on its row",
-    every(sentences, (said) => same(said, sentences.claude) &&
-      Object.values(said).every((words) => Object.values(words).every(Boolean))) &&
+    every(sentences, (said) => Object.entries(said).every(([code, words]) =>
+      Object.entries(words).every(([fact, sentence]) => sentence && sentence === sentences.claude[code][fact]))) &&
       new Set(Object.values(sentences.claude).map((words) => words.out)).size === 5 &&
       sentences.claude.ko.out.includes("다시 로그인") && !sentences.claude.ko.out.includes("지우"),
     JSON.stringify(sentences),
@@ -186,7 +218,7 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
   // last reading, one that was never read says that, and the machine's own login — read by nothing but the bar —
   // says the bar's figure while it is the chosen one, never the figure of the account that was just left.
   const drawn = await onEach(async (one) => {
-    const { login, open, list, settled } = window.__CARD__;
+    const { login, open, lines, rows, own, list, settled } = window.__CARD__;
     const reading = (account, used) => ({
       provider: one.id, session: { used_percent: used, window_minutes: 300, resets_at: null }, weekly: null,
       fable_weekly: null, updated_at: Date.now(), error: null, status: "ok", account,
@@ -196,7 +228,6 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
       fitness: [{ id: "one", room_percent: 88, unfit: null }, { id: "two", room_percent: 66, unfit: null },
         { id: "new", room_percent: null, unfit: "unknown" }],
     });
-    const gauges = () => [...list(one).querySelectorAll(".account-gauge")].map((gauge) => gauge.textContent);
     window[one.held] = { accounts: [login("one"), login("two"), login("new")], active: "one", can_add: true };
     window.__ANSWER__[one.usage] = () => ({
       accounts: [["one", reading("one", 12)], ["two", reading("two", 34)], ["new", null]]
@@ -206,31 +237,36 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
     window.__ANSWER__[one.figure] = () => ({ usage: reading("one", 12), fetching: false });
     await refreshProviderUsage(usageProvider(one.id), false);
     await open();
-    const parts = [...list(one).querySelectorAll(".account-row")].map((row) =>
+    const parts = lines(one).map((row) =>
       [...row.querySelectorAll("*")].filter((node) => !node.closest("svg")).map((node) => `${node.tagName}.${node.className}`));
-    const chosen = gauges();
-
-    // Back to the machine's own login: the bar still holds the account that was left until its new reading lands.
-    let land;
-    const landed = new Promise((done) => { land = done; });
-    window.__ANSWER__[one.figure] = () => landed.then(() => ({ usage: reading(null, 47), fetching: false }));
-    list(one).querySelector(".account-pick").click();
-    await settled();
-    const left = gauges()[0];
-    land();
-    await settled();
-    const own = gauges()[0];
+    const said = { parts, used: rows(one).map((row) => row.used) };
+    if (one.own) {
+      // Back to the machine's own login: the bar still holds the account that was left until its new reading lands.
+      let land;
+      const landed = new Promise((done) => { land = done; });
+      window.__ANSWER__[one.figure] = () => landed.then(() => ({ usage: reading(null, 47), fetching: false }));
+      said.idle = own(one).used;
+      list(one).querySelector(".account-pick").click();
+      await settled();
+      said.left = own(one).used;
+      land();
+      await settled();
+      said.own = own(one).used;
+    }
     delete window.__ANSWER__[one.usage];
     delete window.__ANSWER__[one.figure];
-    return { parts, chosen, left, own };
+    return said;
   });
+  // A CLI that cannot sign one login in again has no button for it, and no other difference.
+  const partsOf = (one) => drawn.claude.parts.map((row) =>
+    row.filter((part) => one.does.relogin || part !== "BUTTON.account-relogin"));
   ok(
     "a login is one row on every card: its name, its second line, its own usage and its buttons, in the same parts; an account never read says so, and the machine's own login says the bar's figure while it is chosen and never the one of the account that was left",
-    every(drawn, ({ parts, chosen, left, own }) => same(parts.slice(1), drawn.claude.parts.slice(1)) &&
-      parts.every((row) => row.filter((part) => part.includes("account-gauge")).length === 1) &&
-      same(chosen, drawn.claude.chosen) && chosen[0] === "" && chosen[1].includes("12%") && chosen[1].includes("88%") &&
-      chosen[2].includes("34%") && chosen[2].includes("66%") && chosen[3].length > 0 && !chosen[3].includes("%") &&
-      left === "" && own.includes("47%")),
+    every(drawn, ({ used }) => same(used, drawn.claude.used) && used[0].includes("12%") && used[0].includes("88%") &&
+      used[1].includes("34%") && used[1].includes("66%") && used[2].length > 0 && !used[2].includes("%")) &&
+      CARDS.every((one) => same(drawn[one.id].parts, partsOf(one))) &&
+      drawn.claude.parts.every((row) => row.filter((part) => part.includes("account-gauge")).length === 1) &&
+      WITH_OWN.every(({ id }) => drawn[id].idle === "" && drawn[id].left === "" && drawn[id].own.includes("47%")),
     JSON.stringify(drawn),
   );
 
@@ -239,7 +275,7 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
   // use of that login knows. The mark comes and goes with the beat's reading while the card is open, and a CLI that
   // gave no answer is no evidence either way.
   const ended = await onEach(async (one) => {
-    const { login, open, rows, list, settled } = window.__CARD__;
+    const { login, open, rows, settled } = window.__CARD__;
     window[one.held] = { accounts: [login("one"), login("two")], active: "one", can_add: true };
     let gone = false;
     window.__ANSWER__[one.usage] = () => ({
@@ -248,7 +284,7 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
       plan: { mode: "off", active: "one", decision: { kind: "stay", why: "off" }, fitness: [], next: null, walled: [], panes: [], token: "tok" },
       sent: 0, fetching: false,
     });
-    const two = () => ({ ...rows(one)[2], used: list(one).querySelectorAll(".account-gauge")[2].textContent });
+    const two = () => rows(one)[1];
     const beat = async (is) => {
       gone = is;
       await refreshProviderUsage(usageProvider(one.id), false);
@@ -256,12 +292,12 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
       return two();
     };
     const said = {};
-    for (const [name, verdict] of [["alive", true], ["unanswered", null]]) {
-      window.__ANSWER__[one.verify] = () => [["one", true], ["two", verdict]];
+    for (const [name, verdict] of one.verify ? [["alive", true], ["unanswered", null]] : [["unasked"]]) {
+      if (one.verify) window.__ANSWER__[one.verify] = () => [["one", true], ["two", verdict]];
       await open();
       said[name] = { before: two(), over: await beat(true), back: await beat(false) };
     }
-    delete window.__ANSWER__[one.verify];
+    if (one.verify) delete window.__ANSWER__[one.verify];
     delete window.__ANSWER__[one.usage];
     return said;
   });
@@ -276,8 +312,8 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
   // On a new install claude runs in this app's own empty home until somebody picks. The card marked 「이 기계의
   // 로그인」 as the one in use, and a press on the row already marked does nothing: it could not be picked at all.
   const unchosen = await page.evaluate(async (one) => {
-    const { open, rows, list, settled } = window.__CARD__;
-    const seen = () => ({ chosen: rows(one).map((row) => row.chosen), note: document.getElementById(`${one.card}-note`).textContent });
+    const { open, own, list, settled } = window.__CARD__;
+    const seen = () => ({ chosen: own(one).chosen, note: document.getElementById(`${one.card}-note`).textContent });
     window[one.held] = { accounts: [], nothing_chosen: true, can_add: true };
     let picks = 0;
     window.__ANSWER__.use_system_claude_login = () => {
@@ -293,26 +329,26 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
   }, CARDS[0]);
   ok(
     "where nobody has chosen a login the card marks none and says so, and 「이 기계의 로그인」 can be picked",
-    unchosen.picks === 1 && same(unchosen.before.chosen, [false]) && same(unchosen.after.chosen, [true]) &&
+    unchosen.picks === 1 && !unchosen.before.chosen && unchosen.after.chosen &&
       unchosen.before.note.length > 0 && unchosen.before.note !== unchosen.after.note,
     JSON.stringify(unchosen),
   );
 
   const own = await onEach(async (one) => {
-    const { login, open, rows } = window.__CARD__;
+    const { login, open, own } = window.__CARD__;
     window[one.held] = { accounts: [login("one")], active: "one", system_label: "own@example.test · Acme", system_kind: "oauth", can_add: true };
     await open();
-    return { ...rows(one)[0], note: document.getElementById(`${one.card}-note`).textContent };
-  });
+    return { ...own(one), note: document.getElementById(`${one.card}-note`).textContent };
+  }, WITH_OWN);
   ok(
     "「이 기계의 로그인」 says whose login it is on every card, chosen or not: it is one of the logins to choose between",
     every(own, (row) => row.name === own.claude.name && row.says === "own@example.test · Acme" && !row.chosen && !row.alarmed),
     JSON.stringify(own),
   );
   ok(
-    "what a pick does to the panes already open is one sentence under every card, with the program's own name in it",
-    every(own, (row, at) => row.note.includes(CARDS[at].id)) &&
-      new Set(Object.entries(own).map(([id, row]) => row.note.replace(id, "·"))).size === 1,
+    "what a pick does to the panes already open is one sentence under every card whose panes follow it, with the program's own name in it",
+    WITH_OWN.every((one) => own[one.id].note.includes(one.program)) &&
+      new Set(WITH_OWN.map((one) => own[one.id].note.replace(one.program, "·"))).size === 1,
     JSON.stringify(own),
   );
 
@@ -325,12 +361,17 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
     await open();
     const { lookId, controls } = selfActLook();
     const names = (which) => controls.filter(({ id }) => selfActNode(lookId, id).matches(which)).map(({ name }) => name);
-    return { shown: list(one).textContent.includes("one@example.test"), every: names(`#${one.card}-list *`), rows: names(`#${one.card}-list .account-pick`) };
+    return {
+      shown: list(one).textContent.includes("one@example.test"),
+      every: names(`#${one.card}-list *`),
+      rows: names(`#${one.card}-list .account-pick`),
+      drawn: list(one).childElementCount,
+    };
   });
   ok(
     "a look at the card names every login and button on it and carries no address, though the rows show them to the person",
-    every(heard, ({ shown, every: names, rows }) => shown && rows.length === 3 && new Set(rows).size === 3 &&
-      names.length > rows.length && names.every((name) => name && !name.includes("@"))),
+    every(heard, ({ shown, every: names, rows, drawn }) => shown && drawn > 1 && rows.length === drawn &&
+      new Set(rows).size === drawn && names.length > drawn && names.every((name) => name && !name.includes("@"))),
     JSON.stringify(heard),
   );
 
@@ -338,7 +379,7 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
   // The switch behind a pick can take seconds. The pressed row says it is on its way; the mark moves only when the
   // backend has really moved, and a second press in the meantime is not a second switch.
   const pressed = await onEach(async (one) => {
-    const { login, open, rows, list, settled } = window.__CARD__;
+    const { login, open, rows, lines, settled } = window.__CARD__;
     window[one.held] = { accounts: [login("one"), login("two"), login("three")], active: "one", can_add: true };
     await open();
     let release;
@@ -348,12 +389,12 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
       asks += 1;
       return slow.then(() => (window[one.held] = { ...window[one.held], active: id }));
     };
-    const pick = (at) => list(one).querySelectorAll(".account-pick")[at].click();
+    const pick = (at) => lines(one)[at].querySelector(".account-pick").click();
     const before = rows(one);
-    pick(2);
+    pick(1);
     await settled();
     const during = rows(one);
-    pick(3);
+    pick(2);
     release();
     await settled();
     delete window.__ANSWER__[one.does.pick];
@@ -363,9 +404,9 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
   ok(
     "the pressed row says it is switching and the others do not, the mark waits for the backend, and a press meanwhile starts nothing",
     every(pressed, ({ before, during, after, asks }) => asks === 1 &&
-      during.every((row, at) => (row.says !== before[at].says) === (at === 2)) &&
-      during[2].says === pressed.claude.during[2].says && during[2].says.length > 0 &&
-      chosenRow(before) === 1 && chosenRow(during) === 1 && chosenRow(after) === 2 && after[2].says === before[2].says),
+      during.every((row, at) => (row.says !== before[at].says) === (at === 1)) &&
+      during[1].says === pressed.claude.during[1].says && during[1].says.length > 0 &&
+      chosenRow(before) === 0 && chosenRow(during) === 0 && chosenRow(after) === 1 && after[1].says === before[1].says),
     JSON.stringify(pressed),
   );
 
@@ -373,10 +414,10 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
   // One browser is out at a time, so while it is, every button of the card that would open another is closed.
   // However it ended, they are the person's again: a row that keeps its node keeps a lock nobody takes off.
   const signedInAgain = await onEach(async (one) => {
-    const { login, open, list, settled } = window.__CARD__;
+    const { login, open, lines, list, settled } = window.__CARD__;
     window[one.held] = { accounts: [login("one"), login("two")], active: "one", can_add: true };
     await open();
-    const again = () => list(one).querySelectorAll(".account-row")[1].querySelector(".account-relogin");
+    const again = () => lines(one)[0].querySelector(".account-relogin");
     const opens = () => [...list(one).querySelectorAll(".account-relogin"), document.getElementById(`${one.card}-add`)];
     const said = {};
     for (const [ended, answer] of [
@@ -395,7 +436,7 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
     }
     delete window.__ANSWER__[one.does.relogin];
     return said;
-  });
+  }, CARDS.filter((one) => one.does.relogin));
   ok(
     "while a sign-in is out every 「다시 로그인」 and 「계정 추가」 of its card is closed, and once it finished or was refused they are all open again",
     every(signedInAgain, (ends) => ["finished", "refused"].every((ended) => ends[ended].closed.length > 2 &&
@@ -408,11 +449,11 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
   // refusal moved nothing: the list alone is read again. Only a sign-in is news about a login, so only a sign-in
   // starts the CLI to ask whether it takes them.
   const moved = await onEach(async (one) => {
-    const { login, open, list, settled } = window.__CARD__;
+    const { login, open, lines, settled } = window.__CARD__;
     const asks = [];
     window.__IPC_LOG__ = (command, args) => { asks.push(args?.force ? `${command} forced` : command); };
     const asked = (what) => asks.filter((said) => said === what).length;
-    const button = (name) => list(one).querySelectorAll(".account-row")[2].querySelector(name);
+    const button = (name) => lines(one)[1].querySelector(name);
     const presses = {
       add: () => document.getElementById(`${one.card}-add`).click(),
       relogin: () => button(".account-relogin").click(),
@@ -424,13 +465,13 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
       },
     };
     const said = {};
-    for (const [name, press] of Object.entries(presses)) {
+    for (const name of Object.keys(one.does)) {
       for (const ended of ["done", "refused"]) {
         window[one.held] = { accounts: [login("one"), login("two")], active: "one", can_add: true };
         await open();
         if (ended === "refused") window.__FAIL__.add(one.does[name]);
         asks.length = 0;
-        await press();
+        await presses[name]();
         await settled();
         window.__FAIL__.delete(one.does[name]);
         said[`${name} ${ended}`] = {
@@ -492,8 +533,10 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
       await settled();
       return seen();
     };
+    // The CLI said so when it was asked, or — where it cannot be asked — the last use of that login did.
     const dead = async (is) => {
-      window.__ANSWER__[one.verify] = () => [["one", true], ["two", !is]];
+      if (one.verify) window.__ANSWER__[one.verify] = () => [["one", true], ["two", !is]];
+      else window[one.held] = { ...window[one.held], accounts: [login("one"), login("two", { login_expired: is })] };
       await open();
       return seen();
     };
@@ -573,7 +616,7 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
   ok(
     "a yes carries its own proposal and is asked once: refused, the login stays and the newer proposal stands; taken, the card moves and one receipt says so — and the card follows a login the backend moved by itself, and asks for no list on a beat that moved nothing",
     every(proposals, ({ said, receipts, applied, reread, idleLists }) => same(applied, ["third", "fourth"]) &&
-      said.refused.chosen === 1 && said.taken.chosen === 2 && said.followed.chosen === 1 && reread === 1 && idleLists === 0 &&
+      said.refused.chosen === 0 && said.taken.chosen === 1 && said.followed.chosen === 0 && reread === 1 && idleLists === 0 &&
       receipts.length === 1 && receipts[0].includes("two") && same(receipts, proposals.claude.receipts)),
     JSON.stringify(proposals),
   );
@@ -648,7 +691,7 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
     "in 「자동」 the beat carries a plan out by itself on every card, with the program's hand: once while the plan stands, though it was refused, and again when it went away and came back — and nobody's press is claimed",
     every(beats, (said) => ["carried", "again", "refused"].every((at) => same(said[at].applies, ["go program"])) &&
       ["stood", "back", "sameRefused", "byBackend", "toldOnce", "byBot"].every((at) => said[at].applies.length === 0) &&
-      said.carried.chosen === 2 && said.again.chosen === 2 && said.refused.chosen === 1),
+      said.carried.chosen === 1 && said.again.chosen === 1 && said.refused.chosen === 0),
     JSON.stringify(beats),
   );
   ok(
@@ -656,7 +699,7 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
     every(beats, (said) => ["carried", "again", "byBackend"].every((at) => said[at].receipts.length === 1 &&
         said[at].receipts[0].includes("two") && same(said[at].receipts, beats.claude.carried.receipts)) &&
       ["stood", "back", "refused", "sameRefused", "toldOnce", "byBot"].every((at) => said[at].receipts.length === 0) &&
-      said.byBackend.chosen === 2 && said.byBot.chosen === 1),
+      said.byBackend.chosen === 1 && said.byBot.chosen === 0),
     JSON.stringify(beats),
   );
 
@@ -688,7 +731,7 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
     ].map((control) => Boolean(control?.closest("[data-person-only]"))), one);
     await page.evaluate((one) => asAgentPress(() => document.getElementById(`${one.strip}-switch-now`).click()), one);
     await page.evaluate(() => window.__CARD__.settled());
-    await page.click(`#${one.strip}-switch-now`);
+    if (await page.isVisible(`#${one.strip}-switch-now`)) await page.click(`#${one.strip}-switch-now`);
     await page.evaluate(() => window.__CARD__.settled());
     hands[one.id] = await page.evaluate((one) => {
       delete window.__IPC_LOG__;
@@ -702,6 +745,68 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
     "the mode, the card's 「지금 바꾸기」 and the notice's each carry the mark that keeps an agent's press off, and a press says whose hand it was",
     every(hands, ({ marked, said }) => same(marked, [true, true, true]) && same(said, ["agent", "person"])),
     JSON.stringify(hands),
+  );
+
+  // ---- what only agy's CLI does ---------------------------------------------
+  // It keeps one login for the whole machine: the one it holds may never have been saved here, taking a saved one off
+  // leaves it as it is, and no pane follows a pick. Its usage is read by running it, so while that is off a row says
+  // so and not that nothing was ever read. Its sign-in wants a code back — and ends on the card like any other.
+  const agys = await page.evaluate(async (one) => {
+    const { login, open, rows, lines, settled } = window.__CARD__;
+    const part = (id) => document.getElementById(id);
+    const note = () => part(`${one.card}-note`).textContent;
+    const holds = (current) => ({ signed_in: true, unread: false, account_id: null, ...current });
+    window[one.held] = {
+      accounts: [login("one")], active: "one", can_add: true, current: holds({ email: "one@example.test", saved: true }),
+    };
+    const unread = { provider: one.id, session: null, weekly: null, updated_at: Date.now(), error: null, status: "disabled", account: null };
+    window.__ANSWER__[one.usage] = () => ({
+      accounts: window[one.held].accounts.map(({ id }) => ({ id, active: false, usage: unread, fetching: false })),
+      plan: { mode: "off", active: "one", decision: { kind: "stay", why: "off" }, fitness: [], next: null, walled: [], panes: [], token: "off" },
+      sent: 0, fetching: false,
+    });
+    await open();
+    const said = { off: rows(one)[0].used, pick: note() };
+    lines(one)[0].querySelector(".account-drop").click();
+    await settled();
+    said.taken = part("ask-body").textContent;
+    part("ask-no").click();
+    await settled();
+    window[one.held] = { ...window[one.held], current: holds({ email: "new@example.test", saved: false }) };
+    await open();
+    said.unsaved = note();
+
+    const forced = [];
+    window.__IPC_LOG__ = (command, args) => { if (command === one.figure && args?.force) forced.push(command); };
+    const add = part(`${one.card}-add`);
+    window.__ANSWER__.antigravity_login_start = () => ({ phase: "waiting", flow_id: "flow", url: "https://example.test/sign-in" });
+    window.__ANSWER__.antigravity_login_complete = ({ pasted }) => {
+      window[one.held] = {
+        accounts: [login("one"), login("new")], active: "new", can_add: true, current: holds({ email: "new@example.test", saved: true }),
+      };
+      return { phase: pasted === "code" ? "signed_in" : "failed", flow_id: "flow" };
+    };
+    add.click();
+    await settled();
+    said.out = { closed: add.disabled, asks: !part("antigravity-login-panel").hidden && !part("antigravity-login-open").hidden };
+    part("antigravity-login-code").value = "code";
+    part("antigravity-login-submit").click();
+    await settled();
+    said.in = { closed: add.disabled, chosen: rows(one).findIndex((row) => row.chosen), forced: forced.length, code: part("antigravity-login-code").value };
+    delete window.__IPC_LOG__;
+    for (const command of [one.usage, "antigravity_login_start", "antigravity_login_complete"]) delete window.__ANSWER__[command];
+    return said;
+  }, CARDS.find((one) => one.id === "antigravity"));
+  ok(
+    "agy's card says what is true of agy alone: usage reading is off, whose unsaved login the machine holds, and that taking a saved login off leaves the machine's as it is",
+    agys.off.length > 0 && agys.off !== drawn.claude.used[2] && agys.pick.includes("agy") &&
+      agys.unsaved.includes("new@example.test") && agys.taken.includes("one@example.test") && agys.taken.includes("agy"),
+    JSON.stringify(agys),
+  );
+  ok(
+    "agy's sign-in closes 「계정 추가」 while it waits for the code, and the login it saved is on the card and in the bar's figure as soon as the CLI took the code",
+    agys.out.closed && agys.out.asks && same(agys.in, { closed: false, chosen: 1, forced: 1, code: "" }),
+    JSON.stringify(agys),
   );
 
   await page.close();

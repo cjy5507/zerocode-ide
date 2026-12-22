@@ -27609,8 +27609,9 @@ progress:indeterminate::-webkit-progress-bar {
 }
 
 /* The account's own gauge under its name (t-7538): the same quiet line the
- * subtitle uses, so the row reads name → state → numbers. */
-.account-gauge:empty {
+ * subtitle uses, so the row reads name → state → numbers, and a line with
+ * nothing to say takes no room. */
+.account-row .agent-row-cmd:empty {
   display: none;
 }
 

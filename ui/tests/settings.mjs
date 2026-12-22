@@ -2383,9 +2383,20 @@ class StatefulBackend {
       }
       // 모든 게이지가 한 문으로 물어 온다 — 창을 보는 순간과 에이전트가 조용해진
       // 뒤에. 넷만 정의해 두면 나머지가 "정의되지 않은 IPC"로 잡힌다.
+      case "antigravity_usage":
+        // Switched on, a figure says whose it is; off, there is none, like the others here.
+        if (this.settings.antigravity_usage_enabled === true) {
+          return {
+            usage: {
+              provider: "antigravity", session: { used_percent: 12, window_minutes: 300, resets_at: null }, weekly: null,
+              updated_at: Date.now(), error: null, status: "ok", account: this.antigravityAccounts?.active ?? null,
+            },
+            fetching: false,
+          };
+        }
+      // falls through
       case "claude_usage":
       case "codex_usage":
-      case "antigravity_usage":
       case "kimi_usage":
       case "grok_usage":
         return this.grokUsage ? clone(this.grokUsage) : { usage: null, fetching: false };
@@ -2938,12 +2949,8 @@ class StatefulBackend {
         return clone(this.antigravityAccounts ?? {
           isolation: "native_slot_swap",
           accounts: [],
-          active: null,
           current: { signed_in: false, unread: false, email: null, account_id: null, saved: false },
           can_add: true,
-          usage_enabled: this.settings.antigravity_usage_enabled === true,
-          autoswitch_mode: this.settings.antigravity_autoswitch_mode ?? "ask",
-          vault_error: null,
         });
       case "antigravity_account_usage":
         return clone(this.antigravityAccountUsage ?? {
@@ -2956,7 +2963,7 @@ class StatefulBackend {
           plan: {
             mode: this.settings.antigravity_autoswitch_mode ?? "ask",
             active: this.antigravityAccounts?.active ?? null,
-            decision: { kind: "stay", why: "only_one" },
+            decision: { kind: "stay", why: "alone" },
             fitness: [],
             next: null,
             last_switch_ms: null,
@@ -2965,8 +2972,8 @@ class StatefulBackend {
             token: "",
             now_ms: Date.now(),
           },
+          sent: 0,
           fetching: false,
-          usage_enabled: this.settings.antigravity_usage_enabled === true,
         });
       case "antigravity_save_current_account": {
         const held = this.antigravityAccounts ?? {
@@ -2995,8 +3002,6 @@ class StatefulBackend {
           accounts,
           active: savedRow.id,
           current: { ...held.current, signed_in: true, saved: true, account_id: savedRow.id, email: savedRow.email },
-          usage_enabled: this.settings.antigravity_usage_enabled === true,
-          autoswitch_mode: this.settings.antigravity_autoswitch_mode ?? "ask",
         };
         return clone(this.antigravityAccounts);
       }
@@ -3011,22 +3016,14 @@ class StatefulBackend {
           current: chosen
             ? { signed_in: true, unread: false, email: chosen.email, account_id: chosen.id, saved: true }
             : (held.current ?? { signed_in: false, unread: false, email: null, account_id: null, saved: false }),
-          usage_enabled: this.settings.antigravity_usage_enabled === true,
-          autoswitch_mode: this.settings.antigravity_autoswitch_mode ?? "ask",
         };
         return clone(this.antigravityAccounts);
       }
       case "remove_antigravity_account": {
         const held = this.antigravityAccounts ?? { isolation: "native_slot_swap", accounts: [], can_add: true };
         const accounts = (held.accounts ?? []).filter((row) => row.id !== args.id);
-        const active = held.active === args.id ? (accounts[0]?.id ?? null) : held.active;
-        this.antigravityAccounts = {
-          ...held,
-          accounts: accounts.map((row) => ({ ...row, active: row.id === active })),
-          active,
-          usage_enabled: this.settings.antigravity_usage_enabled === true,
-          autoswitch_mode: this.settings.antigravity_autoswitch_mode ?? "ask",
-        };
+        const active = held.active === args.id ? undefined : held.active;
+        this.antigravityAccounts = { ...held, accounts, active };
         return clone(this.antigravityAccounts);
       }
       case "antigravity_login_status": return clone(this.antigravityLogin ?? { phase: "idle" });
@@ -3039,24 +3036,7 @@ class StatefulBackend {
       case "antigravity_login_cancel":
         this.antigravityLogin = { phase: "cancelled" };
         return clone(this.antigravityLogin);
-      case "apply_antigravity_account_switch":
-        return clone(this.antigravityAccountUsage ?? {
-          accounts: [],
-          plan: {
-            mode: this.settings.antigravity_autoswitch_mode ?? "ask",
-            active: this.antigravityAccounts?.active ?? null,
-            decision: { kind: "stay", why: "only_one" },
-            fitness: [],
-            next: null,
-            last_switch_ms: null,
-            cooldown_until_ms: null,
-            picked_at_ms: null,
-            token: "",
-            now_ms: Date.now(),
-          },
-          fetching: false,
-          usage_enabled: this.settings.antigravity_usage_enabled === true,
-        });
+      case "apply_antigravity_account_switch": return null;
       case "cli_login_list": {
         // What the read found as it began: a read held in flight answers the
         // table as it stood then, however the table moved while it was out —
@@ -22370,9 +22350,6 @@ await test("Antigravity multi-profile list supports saving, switching, updating 
         saved: true,
       },
       can_add: true,
-      usage_enabled: true,
-      autoswitch_mode: "ask",
-      vault_error: null,
     };
     await backend.externalPatch({ antigravity_usage_enabled: true }, ["antigravity_usage_enabled"]);
     await openSettings(pageA, "general");

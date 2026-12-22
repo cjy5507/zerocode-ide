@@ -4,6 +4,8 @@ use crate::account_switch::{PersonPick, end_pick_of, write_pick};
 use crate::computer_use::self_surface::{Hand, PERSON_HAND};
 use crate::*;
 use zerocode_core::account::Provider;
+use zerocode_core::account_autoswitch::AutoSwitchMode;
+use zerocode_core::antigravity_account::AntigravityAccount;
 
 /// What Claude spent, counted off its own transcripts.
 ///
@@ -592,17 +594,21 @@ pub(crate) fn antigravity_usage(state: State<'_, AppState>, force: bool) -> Usag
     antigravity_usage_report(&state, force)
 }
 
-fn current_antigravity_report(
-    state: &State<'_, AppState>,
-) -> antigravity_accounts::AntigravityAccountsReport {
-    let settings = load_settings_resilient(state.settings()).document;
-    let can_add = agent_program("antigravity").is_some();
-    antigravity_accounts::report(
-        state.config_root(),
-        can_add,
-        settings.antigravity_usage_enabled,
-        settings.antigravity_autoswitch_mode.word(),
-    )
+fn current_antigravity_report(state: &AppState) -> antigravity_accounts::AntigravityAccountsReport {
+    antigravity_accounts::report(state.config_root(), agent_program("antigravity").is_some())
+}
+
+/// What a moved Antigravity login owes the rest of the window, whichever road
+/// moved it: a pick, an accepted proposal, a sign-in or the current login saved.
+/// The CLI runs as whoever its one slot names when it starts, so no pane is
+/// moved — the live zo panes hear who it is now.
+fn antigravity_account_switched(app: &AppHandle, account: &AntigravityAccount) {
+    crate::live_account_switch::on_account_switched(
+        app,
+        zerocode_core::live_account_switch::LiveProvider::Google,
+        Some(&account.label()),
+    );
+    crate::cmd::bots::emit_bots_accounts_changed(app);
 }
 
 #[tauri::command(async)]
@@ -612,15 +618,25 @@ pub(crate) fn antigravity_accounts(
     current_antigravity_report(&state)
 }
 
+/// Every saved Antigravity login's own gauge and what the switch table says
+/// about them: `codex_account_usage`'s answer, for the CLI's one slot. While a
+/// bot's turn runs on that slot the automatic switch waits its end out; a
+/// proposal still stands, and a yes to it is told why it was not carried out.
 #[tauri::command(async)]
-pub(crate) fn antigravity_account_usage(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    force: bool,
-) -> AccountUsageReport {
-    antigravity_account_usage_report(&app, &state, force, || {
-        crate::cmd::bots::emit_bots_accounts_changed(&app);
-    })
+pub(crate) fn antigravity_account_usage(state: State<'_, AppState>) -> AccountUsageReport {
+    let settings = load_settings_resilient(state.settings()).document;
+    let mut report = antigravity_account_usage_report(
+        state.config_root(),
+        state.local_data_root(),
+        &settings,
+        epoch_ms_now(),
+    );
+    if report.plan.mode == AutoSwitchMode::Auto
+        && usage_runtime::hold_unless_busy(state.bots().antigravity_slot()).is_none()
+    {
+        report.plan = report.plan.held();
+    }
+    report
 }
 
 #[tauri::command]
@@ -639,12 +655,12 @@ pub(crate) async fn antigravity_save_current_account(
     let _ = write_pick(
         &antigravity_pick_file(&local),
         Some(&PersonPick {
-            account: saved.id,
+            account: saved.id.clone(),
             at_ms: now,
         }),
     );
     clear_antigravity_usage_cache(&local);
-    crate::cmd::bots::emit_bots_accounts_changed(&app);
+    antigravity_account_switched(&app, &saved);
     Ok(current_antigravity_report(&state))
 }
 
@@ -662,7 +678,6 @@ pub(crate) async fn select_antigravity_account(
     })
     .await
     .map_err(|error| error.to_string())??;
-    let label = selected.label();
     let _ = write_pick(
         &antigravity_pick_file(&local),
         Some(&PersonPick {
@@ -671,12 +686,7 @@ pub(crate) async fn select_antigravity_account(
         }),
     );
     clear_antigravity_usage_cache(&local);
-    crate::live_account_switch::on_account_switched(
-        &app,
-        zerocode_core::live_account_switch::LiveProvider::Google,
-        Some(label.as_str()),
-    );
-    crate::cmd::bots::emit_bots_accounts_changed(&app);
+    antigravity_account_switched(&app, &selected);
     Ok(current_antigravity_report(&state))
 }
 
@@ -715,8 +725,8 @@ pub(crate) async fn antigravity_login_start(
         .ok_or_else(|| "이 기계에서 agy CLI를 찾지 못했습니다.".to_string())?;
     let config = state.config_root().to_path_buf();
     tauri::async_runtime::spawn_blocking(move || {
-        antigravity_accounts::start_login(config, Path::new(&program), move || {
-            crate::cmd::bots::emit_bots_accounts_changed(&app);
+        antigravity_accounts::start_login(config, Path::new(&program), move |saved| {
+            antigravity_account_switched(&app, saved);
         })
     })
     .await
@@ -782,11 +792,25 @@ pub(crate) fn set_antigravity_autoswitch_mode(
 pub(crate) fn apply_antigravity_account_switch(
     app: AppHandle,
     state: State<'_, AppState>,
+    hand: Hand<'_>,
     token: String,
-) -> Result<AccountUsageReport, String> {
-    usage_runtime::apply_antigravity_account_switch(&app, &state, &token, || {
-        crate::cmd::bots::emit_bots_accounts_changed(&app);
-    })
+) -> Result<(), String> {
+    // A bot's turn runs as the login the slot named when it began; the slot is
+    // not taken from under it.
+    let _turn = usage_runtime::hold_unless_busy(state.bots().antigravity_slot()).ok_or(
+        "Antigravity 봇이 답하는 중이라 계정을 바꾸지 않았습니다 — 답이 끝난 뒤 다시 누르세요",
+    )?;
+    let settings = load_settings_resilient(state.settings()).document;
+    let selected = apply_antigravity_account_switch_at(
+        state.config_root(),
+        state.local_data_root(),
+        &settings,
+        &token,
+        switched_by(&hand),
+        epoch_ms_now(),
+    )?;
+    antigravity_account_switched(&app, &selected);
+    Ok(())
 }
 
 #[tauri::command(async)]

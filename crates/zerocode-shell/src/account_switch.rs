@@ -757,6 +757,18 @@ impl SwitchPlan {
             .filter(|row| matches!(row.verdict, Decision::Switch { .. }))
     }
 
+    /// This plan while something still runs on the login it would leave: it
+    /// moves nothing until that is over, and by a token of its own, so the
+    /// window's beat carries the plan out once it stands again.
+    pub(crate) fn held(self) -> Self {
+        Self {
+            decision: Decision::Stay { why: "in_use" },
+            landing: self.active.clone(),
+            token: String::new(),
+            ..self
+        }
+    }
+
     /// Whether applying it would do anything at all.
     pub(crate) fn acts(&self) -> bool {
         self.mode.acts()

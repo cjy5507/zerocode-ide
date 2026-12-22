@@ -56,7 +56,6 @@ use crate::computer_use::self_surface::{Hand, PERSON_HAND};
 use crate::explain_door::{budget_token, refused_token, why};
 use crate::launch_budget_door::{Budgeted, Launch, run_budgeted};
 use crate::scm_runtime::OnceFailure;
-use crate::settings_runtime::SettingsDocument;
 use crate::*;
 
 pub(crate) const BOTS_WINDOW_LABEL: &str = "bots";
@@ -694,19 +693,11 @@ pub(crate) fn collect_codex_options(codex: &CodexAccountsReport) -> Vec<BotAccou
     options
 }
 
-fn collect_accounts(
-    config: &Path,
-    local: &Path,
-    settings: &SettingsDocument,
-) -> Vec<BotAccountOption> {
+fn collect_accounts(config: &Path, local: &Path) -> Vec<BotAccountOption> {
     let claude = crate::usage_runtime::accounts_report(config, local);
     let codex = crate::usage_runtime::codex_accounts_report(config, local);
-    let antigravity = crate::antigravity_accounts::report(
-        config,
-        agent_program("antigravity").is_some(),
-        settings.antigravity_usage_enabled,
-        settings.antigravity_autoswitch_mode.word(),
-    );
+    let antigravity =
+        crate::antigravity_accounts::report(config, agent_program("antigravity").is_some());
     collect_account_options(&claude, &codex, &antigravity.accounts)
 }
 
@@ -1196,8 +1187,7 @@ fn collect_shared_context(state: &AppState, registry: &BotRegistry) -> BotsShare
         registry,
         state.bots().routines_snapshot().routines,
     );
-    let settings = load_settings_resilient(state.settings()).document;
-    let accounts = collect_accounts(state.config_root(), state.local_data_root(), &settings);
+    let accounts = collect_accounts(state.config_root(), state.local_data_root());
     let lineup = collect_lineup();
     let agents = scm_runtime::detected_agents_past_shims();
     let providers = collect_providers();
@@ -2052,7 +2042,7 @@ pub(crate) async fn bots_auto_generate_draft(
         let registry = load_registry(&config_root).map_err(|_| "generation_failed")?;
         let existing_ids = reserved_bot_ids_from_store_or_empty(&config_root, &registry, routines);
         let settings = load_settings_resilient(&settings).document;
-        let accounts = collect_accounts(&config_root, &local_data_root, &settings);
+        let accounts = collect_accounts(&config_root, &local_data_root);
         let lineup = collect_lineup();
         let mut route = resolve_autogen_main_route(
             settings.default_agent.agent_id(),

@@ -1354,7 +1354,6 @@ function paintProviderSegment(provider) {
   // whatever the figure says now (t-46106).
   const accounts = usageAccounts(provider);
   if (accounts) paintAccountBar(accounts);
-  if (provider.id === "antigravity" && typeof paintAntigravityBarAccount === "function") paintAntigravityBarAccount();
   const { usage, fetching } = provider.read();
   const state = usageRosterState(usage, fetching, providerSections(usage));
   const signedOut = state.kind === "sign-in";

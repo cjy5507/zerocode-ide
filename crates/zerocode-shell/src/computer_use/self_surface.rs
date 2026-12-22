@@ -401,6 +401,7 @@ const PROGRAM_COMMANDS: &[&str] = &[
     "update_install",
     "claude_autoswitch_apply",
     "apply_codex_account_switch",
+    "apply_antigravity_account_switch",
 ];
 
 /// The refusal the window's invoke handler answers a command with, given the
