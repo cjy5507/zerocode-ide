@@ -2209,7 +2209,7 @@ fn tool_line(part: &serde_json::Value) -> Option<String> {
 }
 
 /// What a call of the tool `name` is about, by its arguments: the file, the
-/// command, the words sought ([`tool_target`]).
+/// command, the words sought.
 #[must_use]
 pub fn target_in(name: &str, input: Option<&serde_json::Value>) -> Option<String> {
     tool_input(input).and_then(|input| tool_target(name, &input))
