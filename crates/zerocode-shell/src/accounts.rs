@@ -2604,11 +2604,7 @@ fn clear_login(dir: &Path) -> Result<(), String> {
         }
     }
     for name in [CREDENTIALS_FILE, OAUTH_ACCOUNT_FILE] {
-        match std::fs::remove_file(dir.join(name)) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.to_string()),
-        }
+        account_store::remove_if_present(&dir.join(name), "로그인 파일을")?;
     }
     for name in [CLAUDE_SETTINGS_FILE, CLAUDE_CONFIG_FILE] {
         if dir.join(name).is_file() {
@@ -2865,6 +2861,21 @@ fn select_account_with_probe(
     Ok(store)
 }
 
+/// Take the login of the account kept in `dir` out of the one home, when it is
+/// the login standing there: with no account left, that home is what the next
+/// launch reads. A login that home names as anybody else's stays.
+fn clear_home_of(config_root: &Path, id: &str, dir: &Path) -> Result<(), String> {
+    let home = runtime_home(config_root);
+    let settings = home.join(CLAUDE_SETTINGS_FILE);
+    let record = read_runtime(config_root);
+    if home_owner_dir(config_root, &settings, record.holder()).as_deref() != Some(dir) {
+        return Ok(());
+    }
+    let _putting = HomePut::begin(&home);
+    clear_login(&home)?;
+    invalidate_materialized_account(config_root, id)
+}
+
 /// Remove an account, and its credentials with it.
 ///
 /// The directory goes too — leaving it behind would keep a login this window
@@ -2886,6 +2897,7 @@ pub fn remove_account(
     if let Some(mine) = account_dir(local_data_root, &gone.id)
         && Path::new(&gone.config_dir) == mine
     {
+        clear_home_of(config_root, id, &mine)?;
         clear_login(&mine.join(PENDING_LOGIN_DIR))?;
         clear_login(&mine)?;
         let _ = std::fs::remove_dir_all(&mine);
@@ -4245,6 +4257,36 @@ JSON
         }
     }
 
+    /// 「지우기」 takes every copy of the login. The one home held the removed
+    /// account's, and with no account left a launch reads that home.
+    #[test]
+    fn removing_an_account_takes_its_login_out_of_the_one_home() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let home = runtime_home(root);
+        let named = || oauth_block(&home.join(CLAUDE_SETTINGS_FILE));
+        let a = one_account(root, "a-fixture", "a@example.test", "TOKEN-A");
+        let b = one_account(root, "b-fixture", "b@example.test", "TOKEN-B");
+        materialize(root, &a).expect("A's login in the one home");
+
+        remove_account(root, root, &b.id).expect("remove another account");
+        assert!(credentials_at(&home).is_some_and(|held| held.contains("TOKEN-A")));
+
+        remove_account(root, root, &a.id).expect("remove the account in the home");
+        assert_eq!((credentials_at(&home), named()), (None, None));
+
+        // Somebody signed in there as themselves: that login is not the
+        // removed account's.
+        let c = one_account(root, "c-fixture", "c@example.test", "TOKEN-C");
+        materialize(root, &c).expect("C's login in the one home");
+        cli_writes_credentials(&home, r#"{"claudeAiOauth":{"accessToken":"TOKEN-OWN"}}"#);
+        let own = serde_json::json!({ "emailAddress": "own@example.test" });
+        set_oauth_block(&home.join(CLAUDE_SETTINGS_FILE), Some(&own));
+        remove_account(root, root, &c.id).expect("remove C");
+        assert!(credentials_at(&home).is_some_and(|held| held.contains("TOKEN-OWN")));
+        assert_eq!(named(), Some(own));
+    }
+
     #[test]
     fn removing_the_picked_account_takes_the_pick_with_it_and_another_leaves_it() {
         let config = tempfile::tempdir().expect("no config dir");
@@ -4460,7 +4502,7 @@ JSON
 
     /// A store with one account in it, and the account's own directory.
     fn one_account(config_root: &Path, id: &str, email: &str, token: &str) -> ClaudeAccount {
-        let dir = config_root.join("stores").join(id);
+        let dir = account_dir(config_root, id).expect("safe id");
         std::fs::create_dir_all(&dir).expect("store dir");
         std::fs::write(
             dir.join(CREDENTIALS_FILE),

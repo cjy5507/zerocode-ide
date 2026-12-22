@@ -27,6 +27,17 @@ pub(crate) fn write(file: &Path, held: &impl Serialize) -> Result<(), String> {
 /// known whose login came.
 pub(crate) const PENDING_LOGIN_DIR: &str = "pending-login";
 
+/// Take a file away, one that is not there being as good: `what` (with its
+/// particle) names it in the refusal when the disk will not let it go.
+pub(crate) fn remove_if_present(file: &Path, what: &str) -> Result<(), String> {
+    match std::fs::remove_file(file) {
+        Err(why) if why.kind() != std::io::ErrorKind::NotFound => {
+            Err(format!("{what} 지우지 못했습니다: {why}"))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Write a file only its owner can read, and the folders on the way to it.
 ///
 /// Through `durable_file`, which already carries the platform difference this

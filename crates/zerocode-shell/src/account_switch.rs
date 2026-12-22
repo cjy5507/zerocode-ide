@@ -201,7 +201,7 @@ pub(crate) fn read_pick(file: &Path) -> Option<PersonPick> {
 /// the machine's own login, or a default some other road moved.
 pub(crate) fn write_pick(file: &Path, pick: Option<&PersonPick>) -> Result<(), String> {
     let Some(pick) = pick else {
-        return remove_if_present(file, "고른 계정 기록을");
+        return account_store::remove_if_present(file, "고른 계정 기록을");
     };
     account_store::write(file, pick).map_err(|why| format!("고른 계정을 적지 못했습니다: {why}"))
 }
@@ -230,17 +230,6 @@ pub(crate) fn remember_pick(dir: &Path, pick: Option<&PersonPick>) -> Result<(),
 /// [`end_pick_of`] for Claude.
 pub(crate) fn forget_pick_of(dir: &Path, account: &str) -> Result<(), String> {
     end_pick_of(&pick_file(dir), account)
-}
-
-/// A file taken away, one that is not there being as good: `what` (with its
-/// particle) names it in the refusal when the disk will not let it go.
-fn remove_if_present(path: &Path, what: &str) -> Result<(), String> {
-    match std::fs::remove_file(path) {
-        Err(why) if why.kind() != std::io::ErrorKind::NotFound => {
-            Err(format!("{what} 지우지 못했습니다: {why}"))
-        }
-        _ => Ok(()),
-    }
 }
 
 /// The doors a switch walks through: everything it does to the world
@@ -1329,7 +1318,7 @@ fn replace_book(dir: &Path, book: &JournalBook) -> Result<(), String> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .remove(dir);
     if book.switches.is_empty() {
-        return remove_if_present(&journal_file(dir), "전환 일지를");
+        return account_store::remove_if_present(&journal_file(dir), "전환 일지를");
     }
     let text = serde_json::to_string_pretty(book).map_err(|why| why.to_string())?;
     durable_file::replace_bytes(&journal_file(dir), text.as_bytes())

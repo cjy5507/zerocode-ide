@@ -804,6 +804,8 @@ pub fn remove_account(
         && Path::new(&gone.home_dir) == mine
         && let Some(owned) = mine.parent()
     {
+        // A login that would not go keeps its row, and the refusal says so.
+        account_store::remove_if_present(&mine.join(AUTH_FILE), "로그인 파일을")?;
         let _ = std::fs::remove_dir_all(owned);
     }
     if store.selection.active.as_deref() == Some(id) {

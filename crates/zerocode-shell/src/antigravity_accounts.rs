@@ -1131,7 +1131,9 @@ pub(crate) fn remove_account_with(
     vault: &VerifiedSecretStore,
     id: &str,
 ) -> Result<(), String> {
-    let _ = vault.delete(id);
+    vault.delete(id).map_err(|error| {
+        format!("보안 저장소에서 `{id}` 자격 증명을 지우지 못했습니다 ({error:?}).")
+    })?;
     update_store(config_root, |store| {
         let before = store.accounts.len();
         store.accounts.retain(|account| account.id != id);
