@@ -130,7 +130,7 @@ if (!zcVisible(target) && input && !request.drop) {
   target = Array.from(element.labels || []).find((label) => zcVisible(label));
 }
 if (!target || !zcVisible(target)) return zcFail("element_not_visible");
-target.scrollIntoView({ block: 'center', inline: 'center', behavior: 'auto' });
+target.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
 const rect = zcBox(target);
 const hit = zcHit(rect.left + rect.width / 2, rect.top + rect.height / 2);
 if (!hit || !zcStandsIn(hit, target)) return zcFail("element_obscured");

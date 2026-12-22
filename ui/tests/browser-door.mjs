@@ -3628,6 +3628,35 @@ await test("a_look_numbers_the_controls_inside_the_pages_own_frames_and_open_sha
   } finally { await look.close(); }
 });
 
+/* A page may ask for smooth scrolling (GitHub, MDN and gov.kr do). A script's scroll then only begins: the scroll
+ * answered where the page stood before it, a control off the screen was refused as covered, and the next look
+ * numbered a page on the move. Every scroll of the door lands before it answers. */
+await test("a_page_that_scrolls_smoothly_is_where_the_door_scrolled_it_at_once", async () => {
+  const smooth = await browser.newPage({ viewport: { width: 800, height: 600 } });
+  try {
+    await smooth.setContent(`<style>html { scroll-behavior: smooth }</style><p id="top">Top</p><div style="height: 4000px"></div>
+      <button id="go" onclick="this.textContent = 'Went'">Go</button><input id="who"><input id="file" type="file"><div style="height: 4000px"></div>`);
+    const stands = () => smooth.evaluate(() => Math.round(window.scrollY));
+    const home = () => smooth.evaluate(() => window.scrollTo({ top: 0, behavior: "instant" }));
+    for (const [asked, lands] of [[{ kind: "page", direction: "down" }, Math.floor(600 * twin.SCROLL_PAGE_PERCENT / 100)], [{ kind: "by", dx: 0, dy: 300 }, 300], [{ kind: "top" }, 0], [{ kind: "selector", selector: "#go" }, null], [{ kind: "bottom" }, null]]) {
+      await home();
+      if (asked.kind === "top") await smooth.evaluate(() => window.scrollTo({ top: 900, behavior: "instant" }));
+      const answer = await evalJson(smooth, twin.scrollScript(asked));
+      assert(answer.ok && answer.value.y === await stands() && (lands === null ? answer.value.y > 3000 : answer.value.y === lands), "the scroll answered before it landed", { asked, answer });
+    }
+    await home();
+    const pressed = await evalJson(smooth, pressScript("#go", null));
+    assert(pressed.ok && await smooth.evaluate(() => document.getElementById("go").textContent) === "Went", "a control off the screen was not pressed", pressed);
+    await home();
+    const typed = await evalJson(smooth, twin.typeScript("#who", "Kim", "setter"));
+    assert(typed.ok && await stands() > 3000 && await smooth.evaluate(() => document.getElementById("who").value) === "Kim", "a field off the screen was not typed into", typed);
+    await home();
+    const sent = await evalJson(smooth, twin.uploadScript("#file", [{ name: "note.txt", mime: "text/plain", data: "aGk=" }]));
+    assert(sent.ok && sent.value.verified === true, "a file field off the screen took no file", sent);
+    return "scroll, press, type, upload";
+  } finally { await smooth.close(); }
+});
+
 /* A canvas grid (t-70755): the scene a person showed — a web spreadsheet written through Computer Use. Its
  * cells are pixels on a canvas, and its name box and formula bar commit on Enter alone, as the real ones do;
  * the page says what it holds in its title (`grid B3=42`). The fixture is the one the window's own walk was

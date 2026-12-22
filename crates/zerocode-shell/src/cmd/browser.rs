@@ -3567,17 +3567,17 @@ const BROWSER_SCROLL_BODY: &str = r#"
 if (request.kind === "selector") {
   const selected = zcSelect(request.selector);
   if (selected.code) return zcFail(selected.code);
-  selected.element.scrollIntoView({ block: "center", inline: "center", behavior: "auto" });
+  selected.element.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
 } else if (request.kind === "top") {
-  window.scrollTo(0, 0);
+  window.scrollTo({ top: 0, left: 0, behavior: "instant" });
 } else if (request.kind === "bottom") {
   const body = document.body ? document.body.scrollHeight : 0;
-  window.scrollTo(0, Math.max(document.documentElement.scrollHeight, body));
+  window.scrollTo({ top: Math.max(document.documentElement.scrollHeight, body), left: 0, behavior: "instant" });
 } else if (request.kind === "page") {
   const direction = request.direction === "up" ? -1 : 1;
-  window.scrollBy(0, direction * Math.max(1, Math.floor(window.innerHeight * request.pagePercent / 100)));
+  window.scrollBy({ top: direction * Math.max(1, Math.floor(window.innerHeight * request.pagePercent / 100)), behavior: "instant" });
 } else {
-  window.scrollBy(Number(request.dx) || 0, Number(request.dy) || 0);
+  window.scrollBy({ left: Number(request.dx) || 0, top: Number(request.dy) || 0, behavior: "instant" });
 }
 return zcEncode({ ok: true, value: { x: Math.round(window.scrollX), y: Math.round(window.scrollY) } });
 "#;
@@ -4289,7 +4289,7 @@ if (expect && expect.value !== null && zcValueDigest(element) !== expect.value) 
 // watching (`zcHeldPress`) — judged before the control is so much as scrolled to.
 const heldPress = zcHeldPress(element, request.held);
 if (heldPress) return heldPress;
-element.scrollIntoView({ block: "center", inline: "center", behavior: "auto" });
+element.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
 if (!zcVisible(element)) return zcFail("element_not_visible");
 if (element.matches && element.matches(":disabled")) return zcFail("element_disabled");
 const rect = zcBox(element);
@@ -4463,7 +4463,7 @@ const button = form && [...form.getRootNode().querySelectorAll("button, input")]
 const heldPress = button && zcHeldPress(button, request.held);
 if (heldPress) return heldPress;
 if (request.selector !== null) {
-  target.scrollIntoView({ block: "center", inline: "center", behavior: "auto" });
+  target.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
   if (typeof target.focus === "function") target.focus({ preventScroll: true });
 }
 const pinned = request.selector !== null && zcFocused().element !== target;
@@ -6094,7 +6094,7 @@ if (request.road === "keys" && secureField) {
   return zcEncode({ ok: true, value: { method: "held", secureField } });
 }
 if (select && request.road !== "setter") return zcFail("element_not_editable");
-element.scrollIntoView({ block: "center", inline: "center", behavior: "auto" });
+element.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
 element.focus({ preventScroll: true });
 if (request.road === "setter") {
   if (select) {
