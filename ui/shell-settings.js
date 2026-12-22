@@ -406,12 +406,6 @@ function applyAgentSettingsSnapshot(snapshot) {
     claudeRemoteControl = normalizedClaudeRemoteControl(snapshot.claude_remote_control);
     paintClaudeRemoteControl();
   }
-  if (hasSetting(snapshot, "claude_autoswitch_mode")) {
-    takeAutoSwitchMode(accountProvider("claude"), snapshot.claude_autoswitch_mode);
-  }
-  if (hasSetting(snapshot, "codex_autoswitch_mode")) {
-    takeAutoSwitchMode(accountProvider("codex"), snapshot.codex_autoswitch_mode);
-  }
   if (hasSetting(snapshot, "antigravity_usage_enabled")) {
     antigravityUsageEnabled = snapshot.antigravity_usage_enabled === true;
     const toggle = el("antigravity-usage-enabled");
@@ -419,8 +413,9 @@ function applyAgentSettingsSnapshot(snapshot) {
     if (typeof paintUsageSegments === "function") paintUsageSegments();
     if (typeof paintUsagePanel === "function") paintUsagePanel();
   }
-  if (hasSetting(snapshot, "antigravity_autoswitch_mode")) {
-    takeAutoSwitchMode(accountProvider("antigravity"), snapshot.antigravity_autoswitch_mode);
+  for (const provider of ACCOUNT_PROVIDERS) {
+    const key = `${provider.id}_autoswitch_mode`;
+    if (hasSetting(snapshot, key)) takeAutoSwitchMode(provider, snapshot[key]);
   }
   // 토큰 낭비 막기(t-26583): 워커 계속 판정과 호출 한도는 문서의 한 레코드라, 권위 있는
   // 스냅샷이 올 때마다 칸들이 그 값을 따라간다.
@@ -6132,8 +6127,7 @@ function accountEnding({ state }, row) {
  * `worker_died`로 닿아 워커 다섯이 「끝남」이 되었다(09-24 21:2x, 함정 410) —
  * 그래서 창은 판을 옮기지 않고, 결과를 그리기만 한다. */
 
-/* 토큰 낭비 막기(t-26583)의 문서 레코드와 창이 센 값. 스냅샷이 처음 오기 전에도 이름이 서 있도록
- * 자동 전환 모드 옆에 둔다. */
+/* 토큰 낭비 막기(t-26583)의 문서 레코드와 창이 센 값. 스냅샷이 처음 오기 전에는 비어 있다. */
 let harnessSettings = null;
 let harnessStatus = null;
 
@@ -6282,6 +6276,13 @@ function paintAccountBar(provider) {
   writeTextContent(next, words);
 }
 
+/* The windows a login's usage is counted in, by the name the backend gives them. */
+const ACCOUNT_GAUGE_WINDOWS = new Map([
+  ["session", () => t("settings.accounts.gaugeSession", "세션")],
+  ["weekly", () => t("settings.accounts.gaugeWeekly", "주")],
+  ["fable_weekly", () => t("settings.accounts.gaugeFable", "Fable")],
+]);
+
 /* 한 로그인의 게이지 낱말: 창마다 「이름 N% · 리셋까지」, 뒤에 표의 판정(남은 몫·
  * 한도·읽지 못함·오래됨·거절). 숫자는 백엔드의 것이고 여기서는 낱말만 고른다. 읽은 적
  * 없으면 그렇게 말하고, 물음이 나가 있으면 「…」다. */
@@ -6292,15 +6293,11 @@ function accountGaugeWords(provider, id) {
   const { usage } = held;
   if (usage?.status === USAGE_ROSTER_DISABLED) return t("settings.accounts.gaugeOff", "사용량 읽기 꺼짐");
   const parts = [];
-  for (const [key, label] of [
-    ["session", t("settings.accounts.gaugeSession", "세션")],
-    ["weekly", t("settings.accounts.gaugeWeekly", "주")],
-    ["fable_weekly", t("settings.accounts.gaugeFable", "Fable")],
-  ]) {
+  for (const [key, label] of ACCOUNT_GAUGE_WINDOWS) {
     const window = usage?.[key];
     if (!window) continue;
     const reset = window.resets_at == null ? null : statusUsageDuration(window.resets_at - Date.now());
-    parts.push(reset ? `${label} ${Math.round(window.used_percent)}% (${reset})` : `${label} ${Math.round(window.used_percent)}%`);
+    parts.push(`${label()} ${Math.round(window.used_percent)}%${reset ? ` (${reset})` : ""}`);
   }
   if (usage?.status === "denied") parts.push(t("settings.accounts.gaugeDenied", "키체인 거절 — 이 계정을 고르면 다시 묻습니다"));
   else if (fit?.unfit === "blocked") parts.push(t("settings.accounts.gaugeBlocked", "한도"));
@@ -6461,17 +6458,10 @@ function accountSwitchProposal(provider, plan) {
 function switchReasonWords(reason) {
   if (!reason) return "";
   if (reason === "walled") return t("settings.accounts.reasonWalled", "판이 사용 한도에 닿았습니다");
-  const windowName = reason.near_limit?.window;
-  const windowLabel = windowName === "session"
-    ? t("settings.accounts.gaugeSession", "세션")
-    : windowName === "weekly"
-      ? t("settings.accounts.gaugeWeekly", "주")
-      : windowName === "fable_weekly"
-        ? t("settings.accounts.gaugeFable", "Fable")
-        : (windowName ?? "");
+  const { window = "", used_percent: used = "" } = reason.near_limit ?? {};
   return t("settings.accounts.reasonNearLimit", "{{window}} {{used}}% 사용", {
-    window: windowLabel,
-    used: reason.near_limit?.used_percent ?? "",
+    window: ACCOUNT_GAUGE_WINDOWS.get(window)?.() ?? window,
+    used,
   });
 }
 
@@ -7066,31 +7056,16 @@ function paintCliLogins() {
  * above wear, so the pane reads as one list. Not `accountRow`: that row is
  * a radio, and there is nothing to choose here. */
 function cliLoginRow(row) {
-  const line = document.createElement("div");
-  line.className = "agent-row account-row";
-  line.appendChild(agentIcon({ id: row.agent, name: row.name, favicon_domain: row.favicon_domain }, true));
-  const body = document.createElement("span");
-  body.className = "agent-row-body account-body";
-  const top = document.createElement("span");
-  top.className = "account-topline";
-  const who = document.createElement("span");
-  who.className = "agent-row-name";
-  who.textContent = row.name;
-  top.appendChild(who);
-  body.appendChild(top);
-  const under = document.createElement("span");
-  under.className = "agent-row-cmd";
-  under.textContent = cliLoginUnder(row);
-  body.appendChild(under);
-  line.appendChild(body);
+  const line = deskElement("div", "agent-row account-row");
+  const body = deskElement("span", "agent-row-body account-body");
+  const top = deskElement("span", "account-topline");
+  top.append(deskElement("span", "agent-row-name", row.name));
+  body.append(top, deskElement("span", "agent-row-cmd", cliLoginUnder(row)));
+  line.append(agentIcon({ id: row.agent, name: row.name, favicon_domain: row.favicon_domain }, true), body);
   for (const action of cliLoginActions(row)) {
-    const button = document.createElement("button");
-    button.className = action.className;
-    button.type = "button";
-    button.textContent = action.label;
+    const button = accountButton({ ...action, press: () => action.press(button) });
     button.disabled = Boolean(action.disabled);
-    button.addEventListener("click", () => action.press(button));
-    line.appendChild(button);
+    line.append(button);
   }
   return line;
 }
@@ -7454,7 +7429,7 @@ async function logoutCliLogin(row) {
   cliLoginMoved(row);
 }
 
-/* The Claude, Codex and Google cards each have this hand, for the same
+/* The Claude, Codex and Antigravity cards each have this hand, for the same
  * reason: the bar's figure for this provider is a fact about ONE login, and
  * without a forced re-read the segment keeps the previous login's word until
  * the fifteen-minute poll comes round. The rows are already fresh — every

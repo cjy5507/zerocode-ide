@@ -1067,9 +1067,9 @@ function tightestUsage(usage = claudeUsage) {
 /* The providers this bar can carry, in Orca's own order — `claude`, `codex`
  * (`DEFAULT_STATUS_BAR_ITEMS`, I18nProvider-4EBrmTGg.js:21360).
  *
- * A table rather than a second copy of the segment code: the two segments are
- * the same anatomy against different screens, and the moment they were written
- * twice is the moment one of them stops getting the next fix. What differs is
+ * A table rather than a copy of the segment code each: the segments are the
+ * same anatomy against different screens, and the moment one was written twice
+ * is the moment one of them stops getting the next fix. What differs is
  * named here — the command, the state, the element prefix — and everything
  * else is shared by construction. */
 const USAGE_PROVIDERS = [
@@ -1111,6 +1111,12 @@ const USAGE_PROVIDERS = [
       antigravityFetching = fetching;
     },
     alwaysShown: false,
+    // Reading it starts the person's own CLI, so it waits until they turn it on.
+    optIn: {
+      tip: () => t("usage.antigravityTip", "현재 활성 Antigravity(agy) 계정의 사용량을 agy CLI로 읽습니다."),
+      on: () => antigravityUsageEnabled,
+      ask: (on) => requestAntigravityUsageToggle(on),
+    },
   },
   // Kimi reads a credentials file the CLI owns and never writes it back
   // (`kimi-fetcher.ts:298-301`), so there is no opt-in to wait for and no
@@ -1257,17 +1263,13 @@ function usageProgramName(provider) {
  * 2026-09-02 「가독성이 떨어짐」)는 교훈이 여기 모든 낱말에 든다. */
 function usageSegmentWord(provider, usage, state) {
   const vars = { provider: provider.name, program: usageProgramName(provider) };
-  const word = (held, named = vars) => t(held.key, held.said, named);
+  const word = (held) => t(held.key, held.said, vars);
   switch (state.kind) {
     case "loading":
       return { said: state.says, tip: state.says };
     case "sign-in":
-      // 왜인지는 호버가 말한다. 스캔이 읽은 화면의 문장을 그대로 옮긴다. 낱말이
-      // 부르는 것은 빠진 로그인이다 — 공급자 기록이 그 이름을 들면 그것(`login`).
-      return {
-        said: word(USAGE_SIGNED_OUT_WORD, { ...vars, provider: provider.login ?? provider.name }),
-        tip: usage.error ?? t("usage.signedOut", "로그인 필요"),
-      };
+      // 왜인지는 호버가 말한다. 스캔이 읽은 화면의 문장을 그대로 옮긴다.
+      return { said: word(USAGE_SIGNED_OUT_WORD), tip: usage.error ?? t("usage.signedOut", "로그인 필요") };
     case "error":
       return {
         said: word(
@@ -1360,7 +1362,7 @@ function paintProviderSegment(provider) {
   segment.hidden =
     !statusBarItemEnabled(provider.id) ||
     (!provider.alwaysShown &&
-      ((!usage && !fetching) || usage?.status === "unavailable" || usage?.status === "disabled"));
+      ((!usage && !fetching) || [USAGE_ROSTER_UNAVAILABLE, USAGE_ROSTER_DISABLED].includes(usage?.status)));
   el(`${provider.prefix}-bar`).hidden = state.kind !== "usage" || statusBarUsageMode === "compact";
   // 숫자가 없어도 낱말은 있다: 수치가 서는 그 자리에 낱말이 선다 — 읽는 중이거나
   // 아직 아무 것도 읽지 않은 조각(「···」 글리프 하나는 「표시가 안 된다」로
@@ -1434,12 +1436,7 @@ function paintProviderSegment(provider) {
   delete figure.dataset.tone;
   // 로그인이 돌아오면 호버도 돌아온다: 위 갈래가 세그먼트의 말을 바꿔 두므로,
   // 수치가 서는 이 갈래가 그것을 되돌리지 않으면 고쳐진 뒤에도 옛 이유가 남는다.
-  segment.dataset.tip = provider.id === "antigravity"
-    ? t(
-      "usage.antigravityTip",
-      "현재 활성 Antigravity(agy) 계정의 사용량을 agy CLI로 읽습니다.",
-    )
-    : t("usage.title", "플랜 사용량");
+  segment.dataset.tip = provider.optIn?.tip() ?? t("usage.title", "플랜 사용량");
 }
 
 /* Every segment the bar carries. Named for what it does now: it painted only
@@ -1765,12 +1762,11 @@ function usageRosterRow(provider) {
   if (offer !== null && signIn) {
     addAction(offer, () => signIn());
   }
-  if (provider.id === "antigravity" && typeof requestAntigravityUsageToggle === "function") {
-    if (state.kind === "disabled") {
-      addAction(t("usage.antigravityEnable", "사용량 켜기…"), () => void requestAntigravityUsageToggle(true));
-    } else if (typeof antigravityUsageEnabled === "boolean" && antigravityUsageEnabled) {
-      addAction(t("usage.antigravityDisable", "사용량 끄기"), () => void requestAntigravityUsageToggle(false));
-    }
+  const { optIn } = provider;
+  if (optIn && state.kind === "disabled") {
+    addAction(t("usage.antigravityEnable", "사용량 켜기…"), () => void optIn.ask(true));
+  } else if (optIn?.on()) {
+    addAction(t("usage.antigravityDisable", "사용량 끄기"), () => void optIn.ask(false));
   }
   const hasAction = actions.length > 0;
   if (actions.length > 1) {

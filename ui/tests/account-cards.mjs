@@ -238,8 +238,8 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
     window[one.held] = { accounts: [login("one"), login("two"), login("new")], active: "one", can_add: true };
     window.__ANSWER__[one.usage] = () => ({
       accounts: [["one", reading("one", 12)], ["two", reading("two", 34)], ["new", null]]
-        .map(([id, usage]) => ({ id, active: id === window[one.held].active, usage, fetching: false })),
-      plan: plan(window[one.held].active ?? null), sent: 0, fetching: false,
+        .map(([id, usage]) => ({ id, usage, fetching: false })),
+      plan: plan(window[one.held].active ?? null), fetching: false,
     });
     window.__ANSWER__[one.figure] = () => ({ usage: reading("one", 12), fetching: false });
     await refreshProviderUsage(usageProvider(one.id), false);
@@ -323,10 +323,9 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
     window[one.held] = { accounts: [login("one"), login("two")], active: "one", can_add: true };
     let gone = false;
     window.__ANSWER__[one.usage] = () => ({
-      accounts: ["one", "two"].map((id) => (
-        { id, active: id === "one", login_expired: gone && id === "two", usage: null, fetching: false })),
+      accounts: ["one", "two"].map((id) => ({ id, login_expired: gone && id === "two", usage: null, fetching: false })),
       plan: { mode: "off", active: "one", decision: { kind: "stay", why: "off" }, fitness: [], next: null, walled: [], panes: [], token: "tok" },
-      sent: 0, fetching: false,
+      fetching: false,
     });
     const two = () => rows(one)[1];
     const beat = async (is) => {
@@ -568,7 +567,7 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
       fitness: [{ id: "one", room_percent: 7, unfit: null }, { id: "two", room_percent: 90, unfit: null }], now_ms: Date.now(),
     });
     let standing;
-    window.__ANSWER__[one.usage] = () => ({ accounts: [], plan: standing, sent: 0, fetching: false });
+    window.__ANSWER__[one.usage] = () => ({ accounts: [], plan: standing, fetching: false });
     const asks = [];
     window.__IPC_LOG__ = (command, args) => { asks.push(args?.token ? `${command} ${args.token}` : command); };
     let words = "";
@@ -699,7 +698,7 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
       fitness: [{ id: "one", room_percent: 7, unfit: null }, { id: "two", room_percent: 90, unfit: null }],
     });
     let standing = plan("quiet", "one", rest, null);
-    window.__ANSWER__[one.usage] = () => ({ accounts: [], plan: standing, sent: 0, fetching: false });
+    window.__ANSWER__[one.usage] = () => ({ accounts: [], plan: standing, fetching: false });
     const applies = [];
     window.__IPC_LOG__ = (command, args, options) => {
       if (command === one.apply) applies.push(`${args.token} ${options?.headers?.["zerocode-hand"]}`);
@@ -777,7 +776,7 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
     const beat = async (value, ...logins) => {
       window[one.held] = { accounts: logins.map((id) => login(id)), active: "one", can_add: true };
       window.__ANSWER__[one.usage] = () =>
-        ({ accounts: logins.map((id) => ({ id, active: id === "one", usage: null, fetching: false })), plan: null, sent: 0, fetching: false });
+        ({ accounts: logins.map((id) => ({ id, usage: null, fetching: false })), plan: null, fetching: false });
       await open();
       mode.value = value;
       mode.dispatchEvent(new Event("change", { bubbles: true }));
@@ -815,7 +814,7 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
         fitness: [{ id: "one", room_percent: 7, unfit: null }, { id: "two", room_percent: 90, unfit: null }],
       };
       window[one.held] = { accounts: [login("one"), login("two")], active: "one", can_add: true };
-      window.__ANSWER__[one.usage] = () => ({ accounts: [], plan, sent: 0, fetching: false });
+      window.__ANSWER__[one.usage] = () => ({ accounts: [], plan, fetching: false });
       window.__HANDS__ = [];
       window.__IPC_LOG__ = (command, args, options) => {
         if ([one.apply, one.setMode].includes(command)) window.__HANDS__.push(options?.headers?.["zerocode-hand"] ?? null);
@@ -862,7 +861,7 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
     window.__ANSWER__[one.usage] = () => ({
       accounts: window[one.held].accounts.map(({ id }) => ({ id, active: false, usage: unread, fetching: false })),
       plan: { mode: "off", active: "one", decision: { kind: "stay", why: "off" }, fitness: [], next: null, walled: [], panes: [], token: "off" },
-      sent: 0, fetching: false,
+      fetching: false,
     });
     await open();
     const said = { off: rows(one)[0].used, pick: note() };
