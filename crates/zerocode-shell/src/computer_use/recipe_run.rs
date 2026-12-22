@@ -345,6 +345,10 @@ impl Phases {
     }
 }
 
+/// What the person does about a transaction left `acting`: its hand went out
+/// and no outcome was read, so the ledger holds it spent until they look.
+const MONEY_UNREAD: &str = "nobody read whether this money moved: the person looks at the account — if it did not move, run the Flow again with a new transaction id";
+
 /// What stands before a Flow's money step (design §1–§4), bound before the
 /// walk from the words the run was given: the transaction, who confirmed it
 /// (or nobody yet), the Flow's ledger — and, once the gate let the hand
@@ -357,6 +361,8 @@ struct MoneyGate {
     by: Option<By>,
     ledger: Ledger,
     evidence: Option<String>,
+    /// The lines watching the money whose baseline could not be read.
+    unread: Vec<usize>,
     acting: Cell<Option<By>>,
 }
 
@@ -396,6 +402,7 @@ impl MoneyGate {
             by,
             ledger: Ledger::beside(Path::new(run.file)),
             evidence: run.evidence_dir.map(|dir| dir.display().to_string()),
+            unread: Vec::new(),
             acting: Cell::new(None),
         })
     }
@@ -424,7 +431,8 @@ impl MoneyGate {
 
     /// The gate before the money step, in the design's order (§2–§4): a
     /// rehearsal ends here; a guarded step needs its confirmation, a
-    /// transaction the ledger has not seen spent, a page that agrees — then
+    /// transaction the ledger has not seen spent, a baseline for every line
+    /// that watches the money, a page that agrees — then
     /// its `confirmed` and `acting` lines, on disk before the hand. `probe`
     /// is the walk's own check road, asked at no wait.
     fn before(
@@ -461,10 +469,15 @@ impl MoneyGate {
             (
                 error_code::FLOW_TXN_SEEN,
                 format!(
-                    "{} is already {} in {}: a transaction moves once",
+                    "{} is already {} in {}: a transaction moves once{}",
                     self.said(),
                     state.as_str(),
-                    self.ledger.path().display()
+                    self.ledger.path().display(),
+                    if state == State::Acting {
+                        format!(" — unless another run is at it now, {MONEY_UNREAD}")
+                    } else {
+                        String::new()
+                    }
                 ),
                 RecipeStop::StepFailed,
             )
@@ -487,6 +500,23 @@ impl MoneyGate {
         {
             return Err(seen(state));
         }
+        // An event with no baseline cannot be told from one that already
+        // stood: the press would go out with nobody able to say it landed.
+        if !self.unread.is_empty() {
+            return Err((
+                error_code::FLOW_PAGE_DISAGREES,
+                format!(
+                    "check {} could not be read before the walk, so nobody could say whether {} moved: run the Flow again",
+                    self.unread
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    self.said()
+                ),
+                RecipeStop::StepFailed,
+            ));
+        }
         guarded::page_agrees(line, &self.txn, probe)
             .map_err(|why| (error_code::FLOW_PAGE_DISAGREES, why, RecipeStop::StepFailed))?;
         // Who let the hand through, then the hand: two lines in one durable
@@ -506,12 +536,16 @@ impl MoneyGate {
 
     /// After the oracle: the outcome line of a transaction the gate let
     /// through — `acted` when every line watching the money passed, else
-    /// `failed` — and what the report says of it. A ledger that cannot take
-    /// the outcome is said so, never silently.
+    /// `failed` — and what the report says of it. A line that could not be
+    /// judged writes no outcome: the transaction stays `acting`, spent, and is
+    /// not pressed a second time. A ledger that cannot take the outcome is
+    /// said so, never silently.
     fn after(&self, record: &FlowRecord, at_epoch_ms: i64) -> Option<Value> {
         let by = self.acting.get()?;
         let state = if record.spec.money_acted(&record.verdict) {
             State::Acted
+        } else if record.spec.money_unknown(&record.verdict) {
+            State::Acting
         } else {
             State::Failed
         };
@@ -521,7 +555,9 @@ impl MoneyGate {
             "by": by,
             "ledger": self.ledger.path().display().to_string(),
         });
-        if let Err(refusal) = self.ledger.record(&[self.line(state, by, at_epoch_ms)]) {
+        if state == State::Acting {
+            said["next"] = json!(MONEY_UNREAD);
+        } else if let Err(refusal) = self.ledger.record(&[self.line(state, by, at_epoch_ms)]) {
             said["unwritten"] = json!(refusal.to_string());
         }
         Some(said)
@@ -633,7 +669,7 @@ pub fn run(
     }
     // The money gate binds before the preflight: a transaction missing its
     // values is `flow_money_unbound`, not a parameter the preflight lists.
-    let gate = flow
+    let mut gate = flow
         .as_ref()
         .and_then(|spec| spec.money.as_ref().map(|money| (spec, money)))
         .map(|(spec, money)| MoneyGate::bind(spec, money, run))
@@ -744,6 +780,13 @@ pub fn run(
             if let Observed::Seen(presence) = seen {
                 baseline.insert(id, presence);
             }
+        }
+        if let Some(gate) = &mut gate {
+            gate.unread = spec
+                .money_lines()
+                .map(|check| check.id)
+                .filter(|id| !baseline.contains_key(id))
+                .collect();
         }
         phases["baseline"] = json!(elapsed().saturating_sub(probing));
     }
@@ -1668,10 +1711,15 @@ pub fn text(report: &Value) -> String {
     }
     if let Some(money) = report["money"].as_object() {
         out.push(format!(
-            "money: transaction {} {} (ledger {})",
+            "money: transaction {} {} (ledger {}){}",
             money["txn"].as_str().unwrap_or_default(),
             money["state"].as_str().unwrap_or_default(),
-            money["ledger"].as_str().unwrap_or_default()
+            money["ledger"].as_str().unwrap_or_default(),
+            money
+                .get("next")
+                .and_then(Value::as_str)
+                .map(|next| format!(" — {next}"))
+                .unwrap_or_default()
         ));
     }
     match report["stop"].as_object() {
@@ -3833,6 +3881,10 @@ mod tests {
     struct Bank {
         agrees: bool,
         completes: bool,
+        /// The transfer line's finds, by their order, that the page does not
+        /// answer: sent, and unread.
+        unread: Option<usize>,
+        watched: Cell<usize>,
         sent: RefCell<Vec<Vec<String>>>,
         pressed: Cell<bool>,
         ledger_at_press: RefCell<Option<String>>,
@@ -3844,6 +3896,8 @@ mod tests {
             Self {
                 agrees,
                 completes,
+                unread: None,
+                watched: Cell::new(0),
                 sent: RefCell::new(Vec::new()),
                 pressed: Cell::new(false),
                 ledger_at_press: RefCell::new(None),
@@ -3861,6 +3915,16 @@ mod tests {
                     browser_said("클릭 이벤트를 보냈습니다")
                 }
                 "find" => {
+                    if argv[2] == "송금이 완료되었습니다" {
+                        self.watched.set(self.watched.get() + 1);
+                        if self.unread == Some(self.watched.get()) {
+                            return zerocode_hookd::TeamAnswer {
+                                stdout: String::new(),
+                                stderr: "zerocode-browser: 찾기 결과를 읽을 수 없습니다\n".into(),
+                                exit_code: 1,
+                            };
+                        }
+                    }
                     let count = match argv[2].as_str() {
                         "송금이 완료되었습니다" => {
                             usize::from(self.pressed.get() && self.completes)
@@ -4097,6 +4161,159 @@ mod tests {
         );
         assert_eq!(report["ran"][2]["ok"], false);
         assert_eq!(verdict_of(&report).map(|(pass, _)| pass), Some(false));
+    }
+
+    /// The line watching the money must be read on both sides of the press.
+    /// Unread before it, the press does not go out and the ledger stays empty;
+    /// unread after it, nobody knows whether the money moved, so the
+    /// transaction stays `acting` and a second run of it is refused.
+    #[test]
+    fn a_money_step_whose_event_line_could_not_be_read_is_never_open_to_a_second_press() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("pay.md").display().to_string();
+        let text = money_doc(&money_flow(Policy::Guarded, Confirm::Person));
+        let bench = Bench::new().showing(&[("browser-1", "https://stg.example/pay")]);
+        let given = bench::command(&["--params", PARAMS, "--confirm", "TXN-1"]);
+        let walk = |bank: &Bank| {
+            run(
+                &pay(&given, &text, &file, dir.path()),
+                |_, argv, _| bank.road(argv),
+                |_, _, _| {},
+                |_| {},
+                bench.desk(false, None),
+                || true,
+            )
+            .expect("walked")
+        };
+
+        let before = Bank {
+            unread: Some(1),
+            ..Bank::new(dir.path(), true, true)
+        };
+        let report = walk(&before);
+        assert_eq!(
+            report["stop"]["code"],
+            error_code::FLOW_PAGE_DISAGREES,
+            "{report}"
+        );
+        assert!(!before.pressed.get(), "{:?}", before.verbs());
+        assert!(before.ledger_lines().is_empty(), "nothing moved");
+
+        let after = Bank {
+            unread: Some(2),
+            ..Bank::new(dir.path(), true, true)
+        };
+        let report = walk(&after);
+        assert!(after.pressed.get(), "{report}");
+        assert_eq!(report["money"]["state"], "acting", "{}", report["money"]);
+        assert_eq!(report["money"]["next"], MONEY_UNREAD);
+        assert_eq!(
+            after
+                .ledger_lines()
+                .iter()
+                .map(|row| row.state)
+                .collect::<Vec<_>>(),
+            [State::Confirmed, State::Acting],
+        );
+
+        let again = Bank::new(dir.path(), true, true);
+        let report = walk(&again);
+        assert_eq!(
+            report["stop"]["code"],
+            error_code::FLOW_TXN_SEEN,
+            "{report}"
+        );
+        assert!(
+            report["stop"]["message"]
+                .as_str()
+                .is_some_and(|said| said.contains(MONEY_UNREAD)),
+            "the refusal says what the person does: {}",
+            report["stop"]
+        );
+        assert!(!again.pressed.get());
+    }
+
+    /// The same at the desktop door: an app whose event line the helper could
+    /// not read. A wait that timed out is read — the line is not there — and
+    /// still says `failed`.
+    #[test]
+    fn an_app_money_step_whose_event_line_could_not_be_read_is_never_open_to_a_second_press() {
+        let refused = |code: &str| zerocode_hookd::TeamAnswer {
+            stdout: String::new(),
+            stderr: format!(
+                "{}\n",
+                json!({ "ok": false, "error": { "code": code, "message": "no answer" } })
+            ),
+            exit_code: 1,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("pay.md").display().to_string();
+        let spec = FlowSpec {
+            checks: vec![check(
+                1,
+                CheckKind::Event,
+                true,
+                RecipeTool::Computer,
+                &["wait-for", "--app", "Mail", "--text", "Sent"],
+            )],
+            ..money_flow(Policy::Guarded, Confirm::Person)
+        };
+        let text = format!(
+            "# Pay\n\n{RECIPE_HEADING_STEPS}\n\n\
+             1. `zerocode-computer type-text --app Mail --text {{{{recipient}}}}`\n\
+             2. `zerocode-computer type-text --app Mail --text {{{{amount}}}}`\n\
+             3. `zerocode-computer click --app Mail --x 1 --y 1`{RECIPE_MARK_SEPARATOR}{RECIPE_MARK_MONEY}\n\n{}",
+            spec.written()
+        );
+        let bench = Bench::new();
+        // One run of `txn`: how its event line answers before and after the
+        // press. Whether the press went out, and the report.
+        let walk = |txn: &str, before: &str, after: &str| {
+            let params = format!(r#"{{"txn":"{txn}","amount":"50000","recipient":"Kim"}}"#);
+            let given = bench::command(&["--params", &params, "--confirm", txn]);
+            let pressed = Cell::new(false);
+            let report = run(
+                &pay(&given, &text, &file, dir.path()),
+                |_, argv, _| match argv[0].as_str() {
+                    "click" => {
+                        pressed.set(true);
+                        ok()
+                    }
+                    "wait-for" if argv.iter().any(|word| word == "Sent") => {
+                        match if pressed.get() { after } else { before } {
+                            "seen" => ok(),
+                            code => refused(code),
+                        }
+                    }
+                    _ => ok(),
+                },
+                |_, _, _| {},
+                |_| {},
+                bench.desk(false, None),
+                || true,
+            )
+            .expect("walked");
+            (pressed.get(), report)
+        };
+        let (absent, unread) = (error_code::TIMEOUT, error_code::ACCESSIBILITY_ERROR);
+
+        let (pressed, report) = walk("TXN-1", unread, "seen");
+        assert!(!pressed, "{report}");
+        assert_eq!(report["stop"]["code"], error_code::FLOW_PAGE_DISAGREES);
+
+        let (pressed, report) = walk("TXN-1", absent, unread);
+        assert!(pressed, "{report}");
+        assert_eq!(report["money"]["state"], "acting", "{report}");
+        let (pressed, report) = walk("TXN-1", absent, "seen");
+        assert!(!pressed, "{report}");
+        assert_eq!(report["stop"]["code"], error_code::FLOW_TXN_SEEN);
+
+        let (pressed, report) = walk("TXN-2", absent, absent);
+        assert!(pressed, "{report}");
+        assert_eq!(report["money"]["state"], "failed", "{report}");
+        let (pressed, report) = walk("TXN-3", absent, "seen");
+        assert!(pressed, "{report}");
+        assert_eq!(report["money"]["state"], "acted", "{report}");
     }
 
     /// The ledger line comes before the hand: `acting` is on disk when the

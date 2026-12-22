@@ -705,6 +705,18 @@ impl FlowSpec {
             })
     }
 
+    /// Whether a line watching the money could not be judged: nobody can say
+    /// the money moved, and nobody can say it did not.
+    #[must_use]
+    pub fn money_unknown(&self, verdict: &FlowVerdict) -> bool {
+        self.money_lines().any(|check| {
+            verdict
+                .lines
+                .iter()
+                .any(|line| line.id == check.id && line.status == LineStatus::NotEvaluable)
+        })
+    }
+
     /// The two sections as a recipe document carries them, after its steps —
     /// what `parse_flow` reads back to this same spec.
     #[must_use]

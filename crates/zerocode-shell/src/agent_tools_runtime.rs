@@ -10885,7 +10885,9 @@ pub(super) fn found_answer(
 ) -> zerocode_hookd::TeamAnswer {
     match found {
         Ok(Some(found)) => browser_said(format!("{found}\n")),
-        Ok(None) => browser_refused("zerocode-browser: 찾기 결과를 읽을 수 없습니다\n"),
+        Ok(None) => browser_refused(
+            "zerocode-browser: 찾기 결과를 읽을 수 없습니다 — 같은 찾기를 다시 보내세요\n",
+        ),
         Err(refusal) => executor_refused(dispatched, refusal),
     }
 }

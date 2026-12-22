@@ -4448,10 +4448,10 @@ return zcEncode({ ok: true, value: { method: "dom-point",
 // than trusting or copying a page's own judgment.
 
 use zerocode_core::agent_browser::{
-    AT_MS_KEY, BROWSER_MARKABLE, BROWSER_SETTLE_BUSY, BROWSER_SETTLE_MS, BROWSER_SETTLE_QUIET_MS,
-    BrowserFace, BrowserLookPin, BrowserMark, BrowserRemeasure, BrowserRemeasureContext, Settle,
-    SettleFacts, SettleWhy, look_still_holds, number_marks, numbered_faces, settle_verdict,
-    settle_wait_ms,
+    AT_MS_KEY, BROWSER_MARKABLE, BROWSER_PARSE_WAIT_MS, BROWSER_SETTLE_BUSY, BROWSER_SETTLE_MS,
+    BROWSER_SETTLE_QUIET_MS, BrowserFace, BrowserLookPin, BrowserMark, BrowserRemeasure,
+    BrowserRemeasureContext, Settle, SettleFacts, SettleWhy, look_still_holds, number_marks,
+    numbered_faces, settle_verdict, settle_wait_ms,
 };
 use zerocode_core::computer_use_protocol::cache;
 
@@ -4690,7 +4690,7 @@ for (let pass = 0; pass < 2 && answer === null; pass += 1) {
   const moved = changes.takeRecords().length > 0 || zcEpoch() !== epoch
     || read.fields.some(([el, digest]) => zcValueDigest(el) !== digest);
   if (!moved) {
-    answer = { faces: read.faces, viewport: read.viewport,
+    answer = { faces: read.faces, viewport: read.viewport, loading: document.readyState === "loading",
       snapshot: { [request.keys.epoch]: epoch, ...read.observed } };
   }
 }
@@ -4723,6 +4723,9 @@ struct BrowserMarkTable {
     viewport_width: f64,
     epoch: String,
     values: std::collections::BTreeMap<usize, String>,
+    /// Whether the document was still being parsed when the look answered: its
+    /// wait is spent ([`read_parsed`]).
+    parsing: bool,
     made: std::time::Instant,
 }
 
@@ -4753,7 +4756,7 @@ pub(crate) fn forget_workspace_observation(label: &str) {
     form::forget_form(label);
 }
 
-fn remember_marks(label: &str, look: &BrowserLook) {
+fn remember_marks(label: &str, look: &BrowserLook, parsing: bool) {
     browser_marks_store()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -4764,6 +4767,7 @@ fn remember_marks(label: &str, look: &BrowserLook) {
                 viewport_width: look.viewport_width,
                 epoch: look.epoch.clone(),
                 values: look.values.clone(),
+                parsing,
                 made: std::time::Instant::now(),
             },
         );
@@ -4825,6 +4829,8 @@ const FACE_VALUE_DIGEST_KEY: &str = "valueDigest";
 const FACE_FIELD_MASKED_KEY: &str = "masked";
 /// The key the page answers what it read beside its numbers under.
 const LOOK_SNAPSHOT_KEY: &str = "snapshot";
+/// Whether the look read a document still being parsed ([`read_parsed`]).
+const LOOK_LOADING_KEY: &str = "loading";
 
 /// Read the page's marks answer into a look: the faces numbered by the core
 /// (`number_marks`), each hittable field's words carried over to the number
@@ -5113,6 +5119,48 @@ where
     Ok(look)
 }
 
+/// Whether a look's page says its document is still being parsed.
+fn still_parsing(page: &serde_json::Value) -> bool {
+    page.get(LOOK_LOADING_KEY) == Some(&serde_json::Value::Bool(true))
+}
+
+/// Read a page's look with `read` until its document is parsed, or until
+/// [`BROWSER_PARSE_WAIT_MS`] is spent: then the last page read answers as it
+/// stands. A document still being parsed may not have drawn its controls yet.
+/// `waited` is the document an earlier look already waited out: one that shows
+/// controls is not waited for twice, so a page that streams on and on costs a
+/// walk its wait once. Each read is handed the time it may take, and only a
+/// first read that fails is refused.
+pub(crate) async fn read_parsed<R, RF>(
+    waited: Option<&str>,
+    mut read: R,
+) -> Result<serde_json::Value, String>
+where
+    R: FnMut(Duration) -> RF,
+    RF: std::future::Future<Output = Result<serde_json::Value, String>>,
+{
+    use zerocode_core::screen_action::snapshot::EPOCH_KEY;
+    let began = tokio::time::Instant::now();
+    let left = || Duration::from_millis(BROWSER_PARSE_WAIT_MS).saturating_sub(began.elapsed());
+    let mut page = read(BROWSER_CALLBACK_DEADLINE).await?;
+    loop {
+        let spent = waited.is_some()
+            && page[LOOK_SNAPSHOT_KEY][EPOCH_KEY].as_str() == waited
+            && page["faces"]
+                .as_array()
+                .is_some_and(|faces| !faces.is_empty());
+        if spent || !still_parsing(&page) || left().is_zero() {
+            return Ok(page);
+        }
+        tokio::time::sleep(Duration::from_millis(BROWSER_SETTLE_QUIET_MS).min(left())).await;
+        if !left().is_zero()
+            && let Ok(later) = read(left()).await
+        {
+            page = later;
+        }
+    }
+}
+
 /// One look at `pane`, numbered by the core and remembered under `label` —
 /// what `marks` reads, and what a settle-later press answers with.
 async fn read_look(pane: &BrowserPane, label: &str) -> Result<BrowserLook, String> {
@@ -5120,9 +5168,16 @@ async fn read_look(pane: &BrowserPane, label: &str) -> Result<BrowserLook, Strin
         &marks_request(),
         &format!("{BROWSER_OBSERVE_HELPERS}\n{BROWSER_MARK_HELPERS}\n{BROWSER_MARKS_BODY}"),
     );
-    let reply = page_json(pane, script, BROWSER_CALLBACK_DEADLINE).await?;
-    let look = look_of(&page_value(reply)?, epoch_ms_now())?;
-    remember_marks(label, &look);
+    let waited = recall_table(label, |table| table.parsing.then(|| table.epoch.clone()))
+        .ok()
+        .flatten();
+    let page = read_parsed(waited.as_deref(), |left| {
+        let script = script.clone();
+        async move { page_value(page_json(pane, script, left).await?) }
+    })
+    .await?;
+    let look = look_of(&page, epoch_ms_now())?;
+    remember_marks(label, &look, still_parsing(&page));
     Ok(look)
 }
 

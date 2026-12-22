@@ -6263,6 +6263,8 @@ mod browser_dispatch_outcome_tests {
         }
     }
 
+    /// A change cut off after its first send pauses every tab of its owner; a
+    /// `find` cut off the same way is a check to ask again and pauses none.
     #[tokio::test]
     async fn a_refusal_after_the_first_send_stays_uncertain_and_pauses_the_owner() {
         for (verb, label) in MUTATORS {
@@ -6284,12 +6286,20 @@ mod browser_dispatch_outcome_tests {
             });
             assert_eq!(answer.exit_code, 1, "{verb}");
             assert_eq!(dispatched, Dispatch::Uncertain, "{verb}");
-            assert_eq!(modes(&workspaces), [Mode::Paused; 2], "{verb}");
+            let left = if verb == "find" {
+                Mode::Agent
+            } else {
+                Mode::Paused
+            };
+            assert_eq!(modes(&workspaces), [left; 2], "{verb}");
         }
     }
 
+    /// A `find` whose tally could not be read — its page was being replaced —
+    /// is refused, and the tab and the agent's other tab stay in its hands at
+    /// the same revision: there is nothing for the person to look at.
     #[test]
-    fn a_find_answer_without_a_whole_tally_is_refused_and_stays_uncertain() {
+    fn a_find_answer_without_a_whole_tally_is_refused_and_keeps_every_owned_tab() {
         for malformed in [
             json!({ "count": "invalid", "index": 0 }),
             json!({ "index": 0 }),
@@ -6299,6 +6309,7 @@ mod browser_dispatch_outcome_tests {
             json!(null),
         ] {
             let workspaces = owned_tabs();
+            let before = workspaces.snapshot("browser-1").unwrap().unwrap();
             let found = cmd::browser::find_tally(&malformed);
             let (answer, dispatched) = settled(&workspaces, "find", "browser-1", |dispatched| {
                 found_answer(Ok(found), dispatched)
@@ -6306,7 +6317,10 @@ mod browser_dispatch_outcome_tests {
             assert_eq!(answer.exit_code, 1, "{malformed}");
             assert!(answer.stdout.is_empty(), "{malformed}");
             assert_eq!(dispatched, Dispatch::Uncertain, "{malformed}");
-            assert_eq!(modes(&workspaces), [Mode::Paused; 2], "{malformed}");
+            assert_eq!(modes(&workspaces), [Mode::Agent; 2], "{malformed}");
+            let after = workspaces.snapshot("browser-1").unwrap().unwrap();
+            assert_eq!(after.revision, before.revision, "{malformed}");
+            assert!(!after.needs_observation, "{malformed}");
         }
         let workspaces = owned_tabs();
         let found = cmd::browser::find_tally(&json!({ "count": 0, "index": 0 }));
@@ -33822,12 +33836,13 @@ mod browser_look_settle_pin {
         BROWSER_SETTLE_BODY, BrowserLook, CLICK_SAID, CLICK_SAID_KEY, HeldSettle, PAGE_SEND_FAILED,
         PAGE_TIMED_OUT, SettleReport, held_refusal, hold_settle, input_report, input_said,
         look_after_held_settle, look_after_press, look_of, marks_json, marks_lines, page_failure,
-        pressed_rect, settle_held, settle_later_json, settle_with, take_held_settle,
+        pressed_rect, read_parsed, settle_held, settle_later_json, settle_with, take_held_settle,
     };
     use serde_json::json;
     use std::time::Duration;
     use zerocode_core::agent_browser::{
-        AT_MS_KEY, BROWSER_SETTLE_MS, BROWSER_SETTLE_QUIET_MS, Settle, SettleWhy,
+        AT_MS_KEY, BROWSER_PARSE_WAIT_MS, BROWSER_SETTLE_MS, BROWSER_SETTLE_QUIET_MS, Settle,
+        SettleWhy,
     };
     use zerocode_core::screen_action::{Observe, snapshot};
 
@@ -34134,6 +34149,7 @@ mod browser_look_settle_pin {
         for road in [
             "pub(crate) async fn automate_marks(",
             "async fn read_look(",
+            "pub(crate) async fn read_parsed<",
             "pub(crate) async fn settle_with<",
             "async fn settle_after_press(",
         ] {
@@ -34352,6 +34368,87 @@ mod browser_look_settle_pin {
             Err("document_moving (settle=ready, settle-why=quiet, settle-ms=52)".to_string())
         );
         assert!(!settle_held(label));
+    }
+
+    /// A look at a document still being parsed reads it again until it is
+    /// whole, so a press that led to another page is not answered with a page
+    /// that has nothing on it yet; a parsed page is read once, and a page that
+    /// never finishes is answered as it stands when the wait is spent.
+    #[tokio::test(start_paused = true)]
+    async fn a_look_waits_for_a_document_still_being_parsed_and_no_longer_than_its_wall() {
+        let page = |loading: bool| json!({ "faces": [], "loading": loading });
+        for (unparsed, reads) in [(0, 1), (3, 4)] {
+            let asked = std::cell::Cell::new(0);
+            let read = read_parsed(None, |_| {
+                asked.set(asked.get() + 1);
+                let answer = page(asked.get() <= unparsed);
+                async { Ok(answer) }
+            })
+            .await;
+            assert_eq!(read, Ok(page(false)), "{unparsed}");
+            assert_eq!(asked.get(), reads, "{unparsed}");
+        }
+
+        let began = tokio::time::Instant::now();
+        let stuck = read_parsed(None, |_| async { Ok(page(true)) }).await;
+        assert_eq!(stuck, Ok(page(true)), "answered as it stands");
+        assert_eq!(began.elapsed(), Duration::from_millis(BROWSER_PARSE_WAIT_MS));
+    }
+
+    /// A page that shows controls and never finishes parsing costs its wait
+    /// once: the next look at the same document reads it once. Another
+    /// document, or one with nothing on it yet, is waited for.
+    #[tokio::test(start_paused = true)]
+    async fn a_document_already_waited_out_is_not_waited_for_again() {
+        for (epoch, faces, waits) in [
+            (EPOCH, json!([{}]), false),
+            (EPOCH, json!([]), true),
+            ("another", json!([{}]), true),
+        ] {
+            let page = json!({
+                "faces": faces,
+                "loading": true,
+                "snapshot": { (snapshot::EPOCH_KEY): epoch },
+            });
+            let began = tokio::time::Instant::now();
+            let read = read_parsed(Some(EPOCH), |_| async { Ok(page.clone()) }).await;
+            assert_eq!(read, Ok(page.clone()));
+            assert_eq!(!began.elapsed().is_zero(), waits, "{page}");
+        }
+    }
+
+    /// A first read that fails is refused at once; a later one that fails
+    /// leaves the page already read, and is handed only the wait still left.
+    #[tokio::test(start_paused = true)]
+    async fn a_later_read_that_fails_leaves_the_page_already_read() {
+        let asked = std::cell::Cell::new(0);
+        let gone = read_parsed(None, |_| {
+            asked.set(asked.get() + 1);
+            async { Err("document_moving".to_string()) }
+        })
+        .await;
+        assert_eq!(gone, Err("document_moving".to_string()));
+        assert_eq!(asked.get(), 1);
+
+        let page = json!({ "faces": [{}], "loading": true });
+        let asked = std::cell::Cell::new(0);
+        let began = tokio::time::Instant::now();
+        let kept = read_parsed(None, |left| {
+            asked.set(asked.get() + 1);
+            let first = asked.get() == 1;
+            let page = page.clone();
+            async move {
+                if first {
+                    return Ok(page);
+                }
+                tokio::time::sleep(left).await;
+                Err(cmd::browser::PAGE_TIMED_OUT.to_string())
+            }
+        })
+        .await;
+        assert_eq!(kept, Ok(page));
+        assert_eq!(asked.get(), 2, "the second read spent the wait that was left");
+        assert_eq!(began.elapsed(), Duration::from_millis(BROWSER_PARSE_WAIT_MS));
     }
 
     /// One button, one document, the button saying `words` at `x`: a page a
