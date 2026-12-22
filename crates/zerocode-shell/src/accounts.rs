@@ -2182,9 +2182,10 @@ fn claude_command(program: &str, config_dir: &Path, secure_storage_dir: &Path) -
 /// Add an account: make a directory, log in against it, and keep it if a real
 /// identity came back.
 ///
-/// The directory is removed again on every failure path. A half-made account is
-/// worse than none — it would sit in the list with no name and switch a launch
-/// to credentials that do not exist.
+/// The login and its directory are removed again on every failure path. A
+/// half-made account is worse than none — it would sit in the list with no name
+/// and switch a launch to credentials that do not exist — and a refused login
+/// left in the keychain is one no row can ever delete.
 pub fn add_account(
     config_root: &Path,
     local_data_root: &Path,
@@ -2195,6 +2196,7 @@ pub fn add_account(
     let dir = account_dir(local_data_root, &id).ok_or("계정을 저장할 위치를 찾지 못했습니다")?;
     let result = add_into(config_root, local_data_root, program, &id, &dir, now);
     if result.is_err() {
+        let _ = clear_login(&dir);
         let _ = std::fs::remove_dir_all(&dir);
     }
     result
@@ -2858,19 +2860,21 @@ fn select_account_with_probe(
     Ok(store)
 }
 
-/// Take the login of the account kept in `dir` out of the one home, when it is
-/// the login standing there: with no account left, that home is what the next
-/// launch reads. A login that home names as anybody else's stays.
-fn clear_home_of(config_root: &Path, id: &str, dir: &Path) -> Result<(), String> {
+/// Take the login of `gone` out of the one home, when it is the login standing
+/// there: with no account left, that home is what the next launch reads. A
+/// login that home names as anybody else's stays. The record of what was put
+/// there holds the login's text too, and forgets it either way.
+fn clear_home_of(config_root: &Path, gone: &ClaudeAccount) -> Result<(), String> {
     let home = runtime_home(config_root);
-    let settings = home.join(CLAUDE_SETTINGS_FILE);
-    let record = read_runtime(config_root);
-    if home_owner_dir(config_root, &settings, record.holder()).as_deref() != Some(dir) {
-        return Ok(());
+    let theirs = match identity_at(&home.join(CLAUDE_SETTINGS_FILE)) {
+        Some(named) => duplicate_of(std::slice::from_ref(gone), &named).is_some(),
+        None => read_runtime(config_root).holder() == Some(gone.id.as_str()),
+    };
+    if theirs {
+        let _putting = HomePut::begin(&home);
+        clear_login(&home)?;
     }
-    let _putting = HomePut::begin(&home);
-    clear_login(&home)?;
-    invalidate_materialized_account(config_root, id)
+    invalidate_materialized_account(config_root, &gone.id)
 }
 
 /// Remove an account, and its credentials with it.
@@ -2894,7 +2898,7 @@ pub fn remove_account(
     if let Some(mine) = account_dir(local_data_root, &gone.id)
         && Path::new(&gone.config_dir) == mine
     {
-        clear_home_of(config_root, id, &mine)?;
+        clear_home_of(config_root, &gone)?;
         clear_login(&mine.join(PENDING_LOGIN_DIR))?;
         clear_login(&mine)?;
         let _ = std::fs::remove_dir_all(&mine);
@@ -4266,19 +4270,68 @@ JSON
         remove_account(root, root, &b.id).expect("remove another account");
         assert!(credentials_at(&home).is_some_and(|held| held.contains("TOKEN-A")));
 
+        // Signed in again as somebody else, and not chosen between yet: the
+        // login in the home is still A's.
+        let mut store = read_store(root);
+        store.accounts[0].pending = Some(ClaudeIdentity {
+            email: Some("other@example.test".to_string()),
+            ..ClaudeIdentity::default()
+        });
+        write_store(root, &store).expect("a login waiting for the person");
         remove_account(root, root, &a.id).expect("remove the account in the home");
         assert_eq!((credentials_at(&home), named()), (None, None));
+    }
 
-        // Somebody signed in there as themselves: that login is not the
-        // removed account's.
-        let c = one_account(root, "c-fixture", "c@example.test", "TOKEN-C");
-        materialize(root, &c).expect("C's login in the one home");
+    /// Somebody signed in in the one home as themselves: that login is not the
+    /// removed account's and stays. The record still held the text of the login
+    /// that was put there before, and lets go of it.
+    #[test]
+    fn a_login_made_in_the_one_home_outlives_the_account_it_replaced() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let home = runtime_home(root);
+        let a = one_account(root, "a-fixture", "a@example.test", "TOKEN-A");
+        materialize(root, &a).expect("A's login in the one home");
         cli_writes_credentials(&home, r#"{"claudeAiOauth":{"accessToken":"TOKEN-OWN"}}"#);
         let own = serde_json::json!({ "emailAddress": "own@example.test" });
         set_oauth_block(&home.join(CLAUDE_SETTINGS_FILE), Some(&own));
-        remove_account(root, root, &c.id).expect("remove C");
+
+        remove_account(root, root, &a.id).expect("remove A");
         assert!(credentials_at(&home).is_some_and(|held| held.contains("TOKEN-OWN")));
-        assert_eq!(named(), Some(own));
+        assert_eq!(oauth_block(&home.join(CLAUDE_SETTINGS_FILE)), Some(own));
+        let record = std::fs::read_to_string(runtime_file(root)).expect("the record");
+        assert!(!record.contains("TOKEN-A"), "a removed login was kept");
+    }
+
+    /// A refused 「계정 추가」 takes back the login it made. On macOS that login
+    /// is a keychain item named by the folder it ran in, and once the folder is
+    /// gone nothing here can name it again.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_refused_add_deletes_the_login_it_made() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        one_account(root, "a-fixture", "a@example.test", "TOKEN-A");
+        let cli = crate::test_host::fake_program(
+            root,
+            "claude",
+            &format!(
+                "printf '{{\"oauthAccount\":{{\"emailAddress\":\"a@example.test\"}}}}' \
+                 > \"$CLAUDE_CONFIG_DIR/{CLAUDE_SETTINGS_FILE}\""
+            ),
+        );
+
+        SECURITY_ARGV_SEEN.with(|seen| seen.borrow_mut().clear());
+        let refused = add_account(root, root, &cli.to_string_lossy(), 1)
+            .expect_err("one login was added twice");
+        assert_eq!(refused, account_store::ALREADY_ADDED);
+        let asked = SECURITY_ARGV_SEEN.with(std::cell::RefCell::take);
+        assert!(
+            asked
+                .iter()
+                .any(|argv| argv[0] == "delete-generic-password"),
+            "{asked:?}"
+        );
     }
 
     #[test]

@@ -1091,15 +1091,14 @@ pub(crate) fn select_account_with(
     Ok(account)
 }
 
-/// Remove a saved profile from the vault and metadata store.
+/// Remove a saved profile from the vault and metadata store. Both under the
+/// store's lock, as they are saved: a sign-in of the same account finishing in
+/// between left its secret behind with no row to delete it by.
 pub(crate) fn remove_account_with(
     config_root: &Path,
     vault: &VerifiedSecretStore,
     id: &str,
 ) -> Result<(), String> {
-    vault.delete(id).map_err(|error| {
-        format!("보안 저장소에서 `{id}` 자격 증명을 지우지 못했습니다 ({error:?}).")
-    })?;
     update_store(config_root, |store| {
         let before = store.accounts.len();
         store.accounts.retain(|account| account.id != id);
@@ -1108,6 +1107,9 @@ pub(crate) fn remove_account_with(
                 "저장된 Antigravity 계정 `{id}`를 찾을 수 없습니다."
             ));
         }
+        vault.delete(id).map_err(|error| {
+            format!("보안 저장소에서 `{id}` 자격 증명을 지우지 못했습니다 ({error:?}).")
+        })?;
         if store.selection.selected_account_id.as_deref() == Some(id) {
             store.selection.selected_account_id = None;
         }
@@ -1535,9 +1537,16 @@ mod tests {
         assert!(report.current.saved);
         assert_eq!(report.current.email.as_deref(), Some("a@example.com"));
 
-        // Remove B -> only A remains.
+        // Remove B -> only A remains, and B's secret goes with its row.
         remove_account_with(dir.path(), &vault, &b.id).unwrap();
         assert_eq!(read_store(dir.path()).accounts.len(), 1);
+        assert!(vault.read(&b.id).is_err());
+
+        // A removal that finds no row takes no secret.
+        let secret = Zeroizing::new(credential_json("tok-c", "ref-c"));
+        vault.write("unlisted", secret).unwrap();
+        remove_account_with(dir.path(), &vault, "unlisted").unwrap_err();
+        assert!(vault.read("unlisted").is_ok());
     }
 
     #[test]
