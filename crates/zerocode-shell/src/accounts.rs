@@ -2195,9 +2195,21 @@ pub fn add_account(
     let id = account_store::new_id(ID_LETTER, now);
     let dir = account_dir(local_data_root, &id).ok_or("계정을 저장할 위치를 찾지 못했습니다")?;
     let result = add_into(config_root, local_data_root, program, &id, &dir, now);
-    if result.is_err() {
-        let _ = clear_login(&dir);
-        let _ = std::fs::remove_dir_all(&dir);
+    match &result {
+        // The first account is in use at once, and so its login is in the one
+        // home at once: left empty, that home has the window say that Claude is
+        // signed out.
+        Ok(store) => {
+            if let Some(chosen) = zerocode_core::active_account(&store.accounts, &store.selection)
+                && chosen.id == id
+            {
+                let _ = materialize(config_root, chosen);
+            }
+        }
+        Err(_) => {
+            let _ = clear_login(&dir);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
     result
 }
@@ -4365,6 +4377,31 @@ JSON
         assert_eq!(oauth_block(&home.join(CLAUDE_SETTINGS_FILE)), Some(own));
         let record = std::fs::read_to_string(runtime_file(root)).expect("the record");
         assert!(!record.contains("TOKEN-A"), "a removed login was kept");
+    }
+
+    /// 「계정 추가」 for the first time: the account is in use, and the one home
+    /// says so before anything has been launched. A later one leaves the home to
+    /// the account in use.
+    #[test]
+    fn the_first_account_added_has_the_one_home_at_once() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        for who in ["first@example.test", "later@example.test"] {
+            let cli = crate::test_host::fake_program(
+                root,
+                "claude",
+                &format!(
+                    "printf '{{\"oauthAccount\":{{\"emailAddress\":\"{who}\"}}}}' \
+                     > \"$CLAUDE_CONFIG_DIR/{CLAUDE_SETTINGS_FILE}\"\n\
+                     printf '{{\"claudeAiOauth\":{{\"accessToken\":\"TOKEN\"}}}}' \
+                     > \"$CLAUDE_CONFIG_DIR/{CREDENTIALS_FILE}\""
+                ),
+            );
+            add_account(root, root, &cli.to_string_lossy(), 1).expect("add an account");
+            let named = identity_in(&runtime_home(root)).email;
+            assert_eq!(named.as_deref(), Some("first@example.test"));
+        }
+        assert_eq!(read_store(root).accounts.len(), 2);
     }
 
     /// A refused 「계정 추가」 takes back the login it made. On macOS that login
