@@ -164,6 +164,10 @@ class AssistantPreferences {
   /// The phone may note what the person tells it by itself.
   bool get notices => learn && remembers == true;
 
+  /// A note takes a card instead: not with memory off, when no AI would be
+  /// told what the person agreed to keep.
+  bool get noteCards => !notices && (useNotes || remembers == null);
+
   String get instructions => [for (final axis in ReplyAspect.values) ?styles[axis]?.instruction].join(' ');
 
   Map<String, Object> toJson() => {
@@ -546,6 +550,7 @@ class AssistantThread {
           if (entry['byName'] == true) 'byName': true,
           if (entry['imported'] == true) 'imported': true,
           if (entry['photo'] == true) 'photo': true,
+          if (entry['cut'] == true) 'cut': true,
         });
       }
     }
@@ -586,6 +591,7 @@ class AssistantThread {
               if (entry['byName'] == true) 'byName': true,
               if (entry['imported'] == true) 'imported': true,
               if (entry['photo'] == true) 'photo': true,
+              if (entry['cut'] == true) 'cut': true,
               if (entry['role'] == 'user' && entry['mentions'] is List)
                 'mentions': (entry['mentions'] as List).whereType<String>().take(DirectProvider.values.length).toList(),
             },

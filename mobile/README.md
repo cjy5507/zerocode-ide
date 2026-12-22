@@ -119,24 +119,29 @@ the file after two missed updates.
 - **Chat history** is the first button at the top of the chat. Each row
   shows what the chat began with, what you asked last and when. A chat with
   another account names its AI and goes on with it. Once that account is
-  signed out you can read the chat, and your next question in it goes to the
-  account in use.
-- A question that got no answer stays in the chat with **Send again** under
-  it, also after you close the app. The app never sends it by itself. What
-  the assistant already did for that question, such as reading your calendar,
-  is not done twice while the app stays open.
+  signed out, or its key was changed, the row names no AI: you can read the
+  chat, and your next question in it goes to the account in use.
+- A question that got no answer, or only part of one, stays in the chat with
+  **Send again** under it, also after you close the app. The app never sends
+  it by itself. What the assistant already did for that question, such as
+  reading your calendar, is not done twice while you stay in that chat. A
+  team question starts over. **Send again** is gone for a question with a
+  photo once you leave the chat, and in a chat whose account is gone.
 - You can lock the phone or open another app while an answer is on its way:
-  iOS then lets the app go on for a short time. An answer that does not end
-  in it leaves the question there to send again.
+  iOS then lets the app go on for a short time. A question whose answer does
+  not end in it is there to send again.
 - **On this phone:** sign in or add an API key. These accounts work even
   when the paired PC is offline, and the app does not wait for that PC to
   open them. Use **Work** to control PC tasks. Beside a paired PC the app
   opens where you were last, on **Work** or on the assistant.
-- An account whose login or key was refused says so in the account list, and
-  opens at the ways to sign in. **Reconnect** in an account does the same at
-  any time. Signing in to the same account again keeps its chats, its model
-  and its team. An API key says nothing of whose it is, so a new key keeps
-  the open chat and its model, and you choose its team again.
+- An account whose login or key was refused says so in the account list until
+  you close the app, and opens at the ways to sign in. **Reconnect** in an
+  account does the same at any time. Signing in to the same account again
+  keeps its chats, its model and its team; another person's login starts a
+  new chat. An API key or an OpenRouter sign-in says nothing of whose it is:
+  a new one keeps the model, and clears the account's nickname, its links and
+  every team it is in. The open chat goes on with your next question. If you
+  leave it or close the app before that, it waits in **Chat history**.
 - **On the paired PC:** after QR pairing and approval on the PC, open the
   account picker in **Assistant**. The IDE's available agents appear beside
   phone accounts. Select one to send a new request through that PC. The
@@ -234,12 +239,12 @@ Tap a connection to choose how the pair works together.
 Larger teams show the selected member's connections in a list.
 
 The phone stores names and pair preferences with its other assistant
-settings. Each AI receives its own nickname. When you send a team question,
-the lead sees your selection and workers see the assigned members and their
-own relationships. Keep personal information out of nicknames. Renaming
-someone keeps their relationships. Disconnecting an account, or putting
-another in its place, clears its name and links. An edit takes effect on the
-next question.
+settings. Each AI receives its own nickname. When you send a team
+question, the lead sees your selection and workers see the assigned
+members and their own relationships. Keep personal information out of
+nicknames. Renaming someone keeps their relationships. Disconnecting an
+account, or putting another account or key in its place, clears its name
+and links. An edit takes effect on the next question.
 
 Choose a team using the people button above the composer. In Debate,
 a teammate can respond to another member's findings. A configured partner

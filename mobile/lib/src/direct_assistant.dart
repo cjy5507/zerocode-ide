@@ -1663,7 +1663,7 @@ class DirectAssistantService extends ChangeNotifier {
     memory: _memory != null,
     learnStyle: _memory?.preferences.learn == true,
     recallNotes: _memory?.preferences.useNotes == true,
-    notices: !_localResults && _memory?.preferences.notices == true,
+    noteCards: _localResults || _memory?.preferences.noteCards == true,
     enabled: _book.tools,
     automation: _book.automation,
     // Private MCP schemas can contain custom server names and file paths.
@@ -1864,16 +1864,26 @@ class DirectAssistantService extends ChangeNotifier {
     }
     if (previous == null || switchedEndpoint || !_sameAccount(previous, saved)) _forgetTeamsUsing(saved.provider);
     _credentials = {..._credentials, saved.provider: saved};
-    _refused.remove(saved.provider);
-    // Switching endpoints ends the open conversation so nothing replays to the
-    // new server before explicit selection.
-    final changedGoogle =
-        saved.provider == DirectProvider.googleGemini && previous != null && !_sameAccount(previous, saved);
-    if ((switchedEndpoint || changedGoogle) && _agent == saved.provider) {
+    final refused = _refused.remove(saved.provider);
+    // Switching endpoints or persons ends the open conversation so nothing
+    // replays to the new one before explicit selection. A key says nothing of
+    // whose it is; one beside a Google login counts as another's.
+    final another =
+        previous != null &&
+        !_sameAccount(previous, saved) &&
+        (saved.provider == DirectProvider.googleGemini
+            ? previous.isOAuth || saved.isOAuth
+            : previous.accountId != null && saved.accountId != null);
+    if ((switchedEndpoint || another) && _agent == saved.provider) {
       leave();
     } else if (_agent == saved.provider && (previous == null || previous.accessToken != saved.accessToken)) {
       _clearStorage();
       _invalidateAppAccess();
+      if (refused && _status == 'failed' && _failure == 'auth') {
+        _status = 'idle';
+        // The page reads the chat again, without the refusal.
+        _key = _token();
+      }
     }
     notifyListeners();
   }
@@ -2751,6 +2761,10 @@ class DirectAssistantService extends ChangeNotifier {
     ]))).toString();
   }
 
+  /// The open conversation was with an account that is not here: it is there
+  /// to be read until the person asks this one something.
+  bool _borrowed = false;
+
   // Whether [provider]'s account wrote in [thread] last.
   bool _isWith(AssistantThread thread, DirectProvider? provider) =>
       thread.account != null && thread.account == _accountOf(thread, _credentials[provider]);
@@ -2770,6 +2784,7 @@ class DirectAssistantService extends ChangeNotifier {
     _scope = _token();
     _key = _token();
     _thread = thread;
+    _borrowed = thread.log.isNotEmpty && !_isWith(thread, _agent);
     final saved = _book.teams[agent];
     if (saved != null) {
       final selected = _selectTeam(saved['ids'], saved);
@@ -4015,7 +4030,9 @@ class DirectAssistantService extends ChangeNotifier {
   // Only a consecutive message to the same guest can use the preceding
   // exchange. _begin and account replacement both clear the guest.
   List<ChatTurn> _guestTurns(DirectProvider guest, ChatTurn question) {
-    if (_guest != guest || _team != null || _status != 'idle' || _log.length < 2) return [question];
+    if (_guest != guest || _team != null || (_status != 'idle' && _status != 'failed') || _log.length < 2) {
+      return [question];
+    }
     final before = _log[_log.length - 2];
     final answer = _log.last;
     if (before['role'] != 'user' ||
@@ -4031,23 +4048,40 @@ class DirectAssistantService extends ChangeNotifier {
     ];
   }
 
-  /// The question no answer came to, when it can go out again as it was.
+  /// The question no answer came to, or one that broke off, when it can go
+  /// out again as it was.
   Map<String, Object?>? get _unanswered {
     final last = _log.lastOrNull;
-    if (last?['role'] != 'user' || (_status != 'idle' && _status != 'failed')) return null;
-    return last!['photo'] == true && _photo == null ? null : last;
+    if (last == null || _borrowed || (_status != 'idle' && _status != 'failed')) return null;
+    if (last['role'] != 'user' && last['cut'] != true) return null;
+    final asked = _log.where((entry) => entry['role'] == 'user').lastOrNull;
+    // Only a screen task makes the chat's own AI its guest, and the site it
+    // was for is not kept.
+    if (asked == null || asked['via'] == _agent?.id) return null;
+    return asked['photo'] == true && _photo == null ? null : asked;
   }
 
   /// That question once more, in its own bubble and to the AIs it was for.
-  /// What its tools did before the reply broke off stays done.
+  /// What its tools did before the reply broke off stays done, with what was
+  /// said up to there; what broke off makes room.
   Future<Reply> _again() async {
     final asked = _unanswered;
     if (asked == null) return _refuse('assistant-changed');
-    _log.removeLast();
+    final forTeam = asked.containsKey('teamLead') && !asked.containsKey('mentions');
+    final team = forTeam ? _book.teams[agent] : null;
+    if (forTeam && team == null) return _refuse('team-changed');
+    final log = _log.sublist(_log.lastIndexOf(asked));
+    _log.length -= log.length;
     // A guest's question was never part of the conversation's own turns.
-    final last = asked.containsKey('via') ? null : _history.lastOrNull;
-    if (last?.role == 'user') _history.removeLast();
-    final team = asked.containsKey('teamLead') && !asked.containsKey('mentions') ? _book.teams[agent] : null;
+    final own = !asked.containsKey('via');
+    final turns = <ChatTurn>[];
+    while (own && _history.lastOrNull?.role == 'assistant') {
+      turns.insert(0, _history.removeLast());
+    }
+    final said = own && _history.lastOrNull?.role == 'tool'
+        ? [for (final entry in log.sublist(1, log.length - turns.length)) {...entry}..remove('cut')]
+        : null;
+    if (own && _history.lastOrNull?.role == 'user') turns.insert(0, _history.removeLast());
     final reply = await _send({
       'text': asked['text'],
       'photo': ?_photo,
@@ -4055,16 +4089,21 @@ class DirectAssistantService extends ChangeNotifier {
       'byName': ?asked['byName'],
       'imported': ?asked['imported'],
       if (team != null) ...{...team, 'team': team['ids']},
-    }, goesOn: last?.role == 'tool');
+    }, said: said);
     if (reply.status != 200) {
-      _log.add(asked);
-      if (last?.role == 'user') _history.add(last!);
+      _log.addAll(log);
+      _history.addAll(turns);
     }
     return reply;
   }
 
-  /// [goesOn]: the question is in [_history] already, with what its tools did.
-  Future<Reply> _send(Map<String, dynamic> body, {bool voiceTurn = false, bool goesOn = false}) async {
+  /// With [said] the question is in [_history] already, with what its tools
+  /// did and what was said until then.
+  Future<Reply> _send(
+    Map<String, dynamic> body, {
+    bool voiceTurn = false,
+    List<Map<String, Object?>>? said,
+  }) async {
     final provider = _agent;
     if (provider == null || !_credentials.containsKey(provider)) return _refuse('assistant-unavailable');
     if (_savingTeam || _status == 'working') return _refuse('assistant-busy');
@@ -4132,13 +4171,19 @@ class DirectAssistantService extends ChangeNotifier {
     // was not confirmed.
     if (_pending != null) _closeTools(cancelled);
     _phoneCuTurnLease = false;
-    _clearStorage();
-    _invalidateAppAccess();
+    // What its tools showed the person stays with a question that goes on.
+    if (said == null) {
+      _clearStorage();
+      _invalidateAppAccess();
+      _styleChange = null;
+      _evidence = WebEvidence();
+    }
     _key = _token();
     // Turn 1 fixes the conversation's words; it joins the kept list.
     if (!_localResults) _thread.system ??= _frozenSystem();
     if (!_book.threads.contains(_thread)) _book.threads.add(_thread);
     _thread.account = _accountOf(_thread, _credentials[_agent]);
+    _borrowed = false;
     _keepOpen();
     _thread.at = _now;
     final owner = _threadOwner(_thread);
@@ -4159,15 +4204,14 @@ class DirectAssistantService extends ChangeNotifier {
       if (body['imported'] == true) 'imported': true,
       if (photo != null) 'photo': true,
     });
+    _log.addAll(said ?? const []);
     _photo = photo;
     _summarized = false;
-    if (guest == null && !goesOn) _history.add(question);
+    if (guest == null && said == null) _history.add(question);
     _status = 'working';
     _steps = 0;
     _voiceTurn = voiceTurn;
-    _styleChange = null;
     _noted = null;
-    _evidence = WebEvidence();
     _bump();
     _persist();
     final run = ++_run;
@@ -4226,10 +4270,19 @@ class DirectAssistantService extends ChangeNotifier {
 
   /// Every call of the model's last reply gets an answer, the one waiting
   /// or running included, so the next request is complete.
-  void _closeTools(String why) {
+  void _closeTools(String why, {bool underWay = false}) {
     _pending = null;
     if (_queue.isEmpty && _results.isEmpty) return;
-    _results.addAll([for (final call in _queue) ToolResult(call, why, error: true)]);
+    _results.addAll([
+      for (final (at, call) in _queue.indexed)
+        ToolResult(
+          call,
+          underWay && at == 0
+              ? 'Stopped while it ran: it may have been done. Check, or ask the person, before doing it again.'
+              : why,
+          error: true,
+        ),
+    ]);
     _history.add(ChatTurn.tools(_results));
     _queue = [];
     _results = [];
@@ -4265,7 +4318,7 @@ class DirectAssistantService extends ChangeNotifier {
     return _ok({
       'status': _status,
       if (_status == 'failed') 'failure': ?_failure,
-      if (_unanswered != null) 'unanswered': true,
+      if (_unanswered != null) ...{'unanswered': true, if (_log.last['cut'] == true) 'cut': true},
       'events': _log.sublist(from),
       if (_compacting) 'compacting': true,
       if (_summarized) 'summarized': true,
@@ -4317,11 +4370,12 @@ class DirectAssistantService extends ChangeNotifier {
   }
 
   Reply _cancel({bool persist = true}) {
+    final underWay = _tool != null && _pending == null;
     _stopRun();
     if (_live.trim().isNotEmpty) _recordAnswer(_live.trim());
     _live = '';
     _tool = null;
-    _closeTools('Not run: the person stopped the reply.');
+    _closeTools('Not run: the person stopped the reply.', underWay: underWay);
     _status = 'idle';
     _bump();
     if (persist) _persist();
@@ -4615,9 +4669,39 @@ class DirectAssistantService extends ChangeNotifier {
     return copy;
   }
 
+  /// Whether an AI turned down the login or key itself. Gemini does so with
+  /// a 400 or 403 that names the key.
+  static bool _isRefusal(Object error) => switch (error) {
+    OAuthError(:final code, :final status) =>
+      status == 401 || const {'invalid_grant', 'retired', 'denied', 'no-client'}.contains(code),
+    LlmError(status: 401) || LlmError(reason: 'signed-out') => true,
+    LlmError(status: 400 || 403, detail: final String detail) => detail.contains('API key'),
+    _ => false,
+  };
+
+  /// One request to [provider], and what it says of the account.
+  Future<LlmReply> _ask(
+    int run,
+    DirectProvider provider, {
+    String? system,
+    List<ChatTurn>? input,
+    void Function(String)? onText,
+    List<ToolSpec> planningTools = const [],
+  }) async {
+    try {
+      final reply = await _request(run, provider,
+          system: system, input: input, onText: onText, planningTools: planningTools);
+      _refused.remove(provider);
+      return reply;
+    } catch (error) {
+      if (run == _run && _isRefusal(error)) _refused.add(provider);
+      rethrow;
+    }
+  }
+
   /// All calls, including parallel team members, share the same account,
   /// refresh and cancellation checks. Each stream owns its own abort handle.
-  Future<LlmReply> _ask(
+  Future<LlmReply> _request(
     int run,
     DirectProvider provider, {
     String? system,
@@ -4657,7 +4741,7 @@ class DirectAssistantService extends ChangeNotifier {
         final cut = _cut(overflow: true);
         if (cut > 0) {
           await _compact(run, provider, cut);
-          return _ask(run, provider, onText: onText, refreshed: refreshed, retriedContext: true);
+          return _request(run, provider, onText: onText, refreshed: refreshed, retriedContext: true);
         }
       }
       if (error.status == 401 &&
@@ -4667,7 +4751,7 @@ class DirectAssistantService extends ChangeNotifier {
           credential.canRefresh &&
           (_authEpoch[provider] ?? 0) == epoch &&
           identical(_credentials[provider], credential)) {
-        return _ask(
+        return _request(
           run,
           provider,
           system: system,
@@ -4848,8 +4932,7 @@ class DirectAssistantService extends ChangeNotifier {
       // Only an actionable category goes to the page, never a provider
       // response, credential, prompt or exception message.
       _failure = switch (error) {
-        OAuthError(:final code) when const {'invalid_grant', 'retired', 'denied', 'no-client'}.contains(code) => 'auth',
-        LlmError(status: 401) || LlmError(reason: 'signed-out') || OAuthError(status: 401) => 'auth',
+        _ when _isRefusal(error) => 'auth',
         LlmError(status: 429) || LlmError(status: 429) || OAuthError(status: 429) || OAuthError(code: 'cooling') => 'rate',
         LlmError(reason: 'network') || OAuthError(code: 'network' || 'timeout') => 'network',
         LlmError(status: 403, :final detail)
@@ -4859,8 +4942,12 @@ class DirectAssistantService extends ChangeNotifier {
         LlmError(:final reason) when reason == 'stream' => 'stream',
         _ => null,
       };
-      if (_failure == 'auth') _refused.add(provider);
-      if (_live.trim().isNotEmpty) _recordAnswer(_live.trim());
+      final part = _live.trim();
+      if (part.isNotEmpty) {
+        _recordAnswer(part);
+        if (_guest == null) _history.add(ChatTurn.assistant(part, const [], null));
+      }
+      if (_log.last['role'] == 'assistant') _log.last['cut'] = true;
       _live = '';
       _phoneCuTurnLease = false;
       _voiceTurn = false;
@@ -4870,7 +4957,6 @@ class DirectAssistantService extends ChangeNotifier {
       return;
     }
     if (run != _run) return;
-    _refused.remove(provider);
     await _acceptReply(run, reply);
   }
 
@@ -4885,7 +4971,10 @@ class DirectAssistantService extends ChangeNotifier {
     }
     _queue = [...reply.calls];
     _results = [];
-    if (_queue.isEmpty || !reply.runTools) {
+    final done = _queue.isEmpty || !reply.runTools;
+    // What it says before its tools ran is not yet the answer.
+    if (_log.last['role'] == 'assistant') done ? _log.last.remove('cut') : _log.last['cut'] = true;
+    if (done) {
       _closeTools('Not run: the reply was cut short.');
       _phoneCuTurnLease = false;
       _voiceTurn = false;

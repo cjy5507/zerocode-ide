@@ -33,6 +33,9 @@ class FakeProvider {
   final HttpServer _server;
   final asked = <Asked>[];
   int responseStatus = HttpStatus.ok;
+
+  /// What it answers in place of a stream, as an AI words an error.
+  Map<String, Object?>? error;
   final replies = <List<String>>[];
   var _held = Completer<void>();
   final _waiting = <Completer<void>>[];
@@ -77,6 +80,7 @@ class FakeProvider {
     // A buffered response keeps a flushed event from the client.
     request.response.bufferOutput = false;
     try {
+      if (error != null) request.response.write(jsonEncode({'error': error}));
       for (final data in reply) {
         if (data == hold) {
           await request.response.flush();

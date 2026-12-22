@@ -264,7 +264,7 @@ class _DirectConnectionsState extends State<DirectConnections> {
         onTap: () async {
           final open = widget.openChat;
           final DirectProvider? chosen;
-          if (open != null && credentials.containsKey(provider)) {
+          if (open != null && credential != null && !refused) {
             chosen = provider;
           } else if (provider.isModelServer) {
             chosen = await ModelServerSheet.show(context, widget.direct, provider);

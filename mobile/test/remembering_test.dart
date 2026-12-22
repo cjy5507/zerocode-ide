@@ -132,6 +132,24 @@ void main() {
       expect(remembers(await start()), isFalse, reason: 'asked once, also after a restart');
     });
 
+    test('a card to keep a note comes only where a new chat would hear of it', () async {
+      final direct = await start([router]);
+      await post(direct, {'action': 'setAutomation', 'on': true});
+      bool offered() => direct.tools.offered().any((tool) => tool.wire == 'memory_save');
+      expect(offered(), isTrue, reason: 'not asked yet');
+      await decide(direct, false);
+      expect(offered(), isFalse);
+      expect(await told(direct), contains('memory is off'));
+      await set(direct, {'usePersonal': true});
+      expect(offered(), isTrue, reason: 'a choice from before still shares the notes');
+      await set(direct, {'remember': 1});
+      expect(offered(), isFalse, reason: 'the phone notes by itself');
+      await set(direct, {'learn': false});
+      expect(offered(), isTrue);
+      await set(direct, {'remember': 0});
+      expect(offered(), isFalse);
+    });
+
     test('only a plain yes or later from the open page counts', () async {
       final direct = await start([router]);
       expect((await decide(direct, 'yes')).status, 400);

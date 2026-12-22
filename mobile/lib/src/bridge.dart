@@ -285,7 +285,8 @@ class PhoneBridge {
       _answer(id, reply?.status ?? 0, action == DeviceAction.openLink ? null : reply?.value);
       return;
     }
-    _onOutcome?.call(failure);
+    // One the app held back says nothing of the PC.
+    if (reply?.status != 0) _onOutcome?.call(failure);
     if (reply == null) {
       _answer(id, 0, null);
     } else if (reply.status == 401) {

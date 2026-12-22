@@ -4259,6 +4259,12 @@ export async function testPhonePage(browser, ok) {
         marks.push(await editor.inputValue(), await send({ scope: "another" }));
         ok("a message with a document in it is marked until it is sent or emptied, also when it moves to a new chat",
           JSON.stringify(marks) === '[true,null,null,"남의 글",true]' && !phone.faults.length, JSON.stringify([marks, phone.faults]));
+
+        await menu.click();
+        await page.locator("[data-file-action]").click();
+        await answer("pickDocument", 200, { photo: "/9j/AAAA" });
+        ok("a document that is a picture is attached as one", await page.locator(".work-private .work-attachment img").isVisible() &&
+          !phone.faults.length, phone.faults.join("\n"));
       } finally { await phone.close(); }
     });
 
@@ -5329,6 +5335,16 @@ export async function testPhonePage(browser, ok) {
         await answer("/api/panes", 200, away);
         ok("what is not known of the PC is said to be neither no work nor no access",
           await words() === await said(page, "list.away"), await words());
+        const sheet = page.locator("dialog.work-sheet[open]");
+        for (const open of [page.locator("#phone-machine"), page.locator(".work-actions .work-primary")]) {
+          if (await open.isDisabled()) continue;
+          await open.click();
+          const text = await sheet.innerText();
+          ok("nor does a sheet about the PC make up what it allows", text.includes(await said(page, "list.away")) &&
+            !text.includes(await said(page, "work.off")) && !text.includes("Invalid"), text);
+          await page.keyboard.press("Escape");
+          await sheet.waitFor({ state: "detached" });
+        }
         ok("the next list is asked for at once, to come when the PC does", await asked() === 2);
         await answer("/api/panes", 200, { ...listOf(NOW, false, [running(1)]), workVersion: 2, canReview: true, assistant });
         ok("the PC's work replaces the notice the moment it answers", await page.locator("#phone-list-error").isHidden() &&
@@ -5379,6 +5395,12 @@ export async function testPhonePage(browser, ok) {
         ok("Work explains reconnection and keeps new tasks disabled", await notice.isVisible() &&
           await notice.innerText() === await said(page, "list.offline") &&
           await page.locator(".work-actions .work-primary").isDisabled());
+        await page.locator("#phone-machine").click();
+        const access = await page.locator("dialog.work-sheet[open]").innerText();
+        ok("its access sheet says the PC is out of reach, not what to switch on there",
+          access.includes(await said(page, "list.offline")) && !access.includes(await said(page, "work.pcGrant")), access);
+        await page.keyboard.press("Escape");
+        await page.locator("dialog.work-sheet").waitFor({ state: "detached" });
         await tab("assistant").click();
         await read({ events: [{ role: "user", text: "안녕" }, { role: "assistant", text: "안녕하세요. 무엇을 도와드릴까요?" }] });
         const status = page.locator('.work-private p[role="status"]');
@@ -6859,9 +6881,18 @@ export async function testPhonePage(browser, ok) {
           (await actions("select")).length === 2 && asked.includes(await said(page, "assistant.leaveNote")), asked);
         await page.keyboard.press("Escape");
         await page.locator("dialog.work-sheet").waitFor({ state: "detached" });
+        await (await role("assistant.actions")).click();
+        await page.locator(".work-sheet").getByRole("button", { name: await said(page, "assistant.photo"), exact: true }).click();
+        await page.locator(".work-sheet .work-primary").click();
+        // The camera waits for the microphone that each change of AI let go.
+        for (const one of await sent()) if (one.path === "cancel") await answer("cancel", 200, null);
+        await answer("photo", 200, "/9j/AAAA");
+        const photo = page.locator(".work-private .work-attachment img");
+        await photo.waitFor();
         await (await role("assistant.newChat")).click();
         await answer(endpoint, 200, { ...other, scope: "s3", key: "k3", page: null });
-        ok("a new chat keeps the message half written", (await field.inputValue()) === "쓰다 만 부탁", await field.inputValue());
+        ok("a new chat keeps the message half written, with its photo",
+          (await field.inputValue()) === "쓰다 만 부탁" && await photo.isVisible(), await field.inputValue());
 
         // One from the history goes on with the AI it was with.
         await answer(endpoint, 200, { ...other, scope: "s3", key: "k3", page: quiet() });
@@ -7271,7 +7302,9 @@ export async function testPhonePage(browser, ok) {
         const reply = log.locator('[data-role="assistant"]');
         ok("copy and read aloud stand under the answer", await reply.evaluate((el) => {
           const [text, tools] = [el.querySelector(".work-prose"), el.querySelector(".work-reply-tools")].map((one) => one.getBoundingClientRect());
-          return tools.top >= text.bottom && el.querySelectorAll(".work-reply-tools button").length === 2;
+          const log = el.closest(".work-log").getBoundingClientRect();
+          return tools.top >= text.bottom && el.querySelectorAll(".work-reply-tools button").length === 2 &&
+            [...el.querySelectorAll(".work-reply-tools button")].every((one) => one.getBoundingClientRect().left >= log.left);
         }));
         const small = await smallControls(page);
         ok("it fits the narrowest phone", !small.length && !await sideways(page), JSON.stringify(small));
@@ -7282,8 +7315,15 @@ export async function testPhonePage(browser, ok) {
         ok("one press is one request, and the page repeats nothing of the question",
           JSON.stringify(await asked()) === JSON.stringify([{ action: "again", key: mine.key }]), JSON.stringify(await asked()));
         await answer(endpoint, 409, { error: "assistant-unavailable" });
+        const note = page.locator('.work-private > p[role="status"]');
         ok("refused, it says why and stays", await again.isVisible() &&
-          (await page.locator('.work-private > p[role="status"]').innerText()) === await said(page, "assistant.phoneUnavailable"));
+          (await note.innerText()) === await said(page, "assistant.phoneUnavailable"));
+        await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, assistant: mine });
+        await page.clock.runFor(1000);
+        await again.click();
+        await answer(endpoint, 409, { error: "team-changed" });
+        ok("one that cannot go out as it was says so", await again.isVisible() &&
+          (await note.innerText()) === await said(page, "assistant.againGone"), await note.innerText());
         await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, assistant: mine });
         await page.clock.runFor(1000);
         await again.click();
@@ -7304,11 +7344,39 @@ export async function testPhonePage(browser, ok) {
         await answer(endpoint, 200, { ...mine, key: "a4", page: { ...quiet(5, []), unanswered: true } });
         ok("a reply stopped before its first word can be asked for again", await again.isVisible());
 
+        // One that broke off makes room for the whole one, which grows in place.
+        const bubbles = async () => (await log.locator("[data-role]").allInnerTexts()).length;
+        await again.click();
+        await answer(endpoint, 200, { ...mine, key: "a6", page: null });
+        await answer(endpoint, 200, { ...mine, key: "a6", page: { ...quiet(6, [{ role: "assistant", text: "역 안에", at: NOW, cut: true }]),
+          status: "failed", failure: "auth", unanswered: true, cut: true } });
+        const half = await bubbles();
+        ok("a reply that broke off says so and can be asked for again", await again.isVisible() &&
+          (await log.innerText()).includes(await said(page, "assistant.cut")) &&
+          (await note.innerText()).includes(await said(page, "assistant.auth")), await log.innerText());
+        await page.clock.runFor(5000);
+        await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, assistant: { ...mine, key: "a7" } });
+        await answer(endpoint, 200, { ...mine, key: "a7", page: { ...quiet(6), unanswered: true, cut: true } });
+        ok("signed in again, the refusal is gone and the question still there", await again.isVisible() && await note.isHidden());
+        await again.click();
+        await answer(endpoint, 200, { ...mine, key: "a8", page: null });
+        ok("sent again, what had come of it is gone", await bubbles() === half && !(await log.innerText()).includes("역 안에"), await log.innerText());
+        const whole = "역 안에 있는 보관함에 맡기면 돼요.";
+        await answer(endpoint, 200, { ...mine, key: "a8", page: { ...quiet(5), status: "working", live: whole } });
+        await page.clock.runFor(3000);
+        const tall = () => reply.last().evaluate((el) => el.getBoundingClientRect().height);
+        const growing = await tall();
+        await answer(endpoint, 200, { ...mine, key: "a8", page: quiet(6, [{ role: "assistant", text: whole, at: NOW }]) });
+        await page.clock.runFor(1000);
+        ok("the whole answer takes its place, and copy and read aloud push nothing up",
+          await bubbles() === half && (await reply.last().innerText()).includes(whole) && Math.abs(await tall() - growing) < 1,
+          JSON.stringify({ growing, whole: await tall() }));
+
         // A card waiting for a choice says so in the field that does not take words.
         await editor.fill("짐 보관소 기억해 줘");
         await page.locator(".work-private .work-send").click();
-        await answer(endpoint, 200, { ...mine, key: "a5", page: null });
-        await answer(endpoint, 200, { ...mine, key: "a5", page: { ...quiet(6, [{ role: "user", text: "짐 보관소 기억해 줘", at: NOW }]), status: "asking",
+        await answer(endpoint, 200, { ...mine, key: "a9", page: null });
+        await answer(endpoint, 200, { ...mine, key: "a9", page: { ...quiet(7, [{ role: "user", text: "짐 보관소 기억해 줘", at: NOW }]), status: "asking",
           pendingAction: { actionId: "s1", tool: "memory_save", label: "tool.name.memory_save", ask: "memory.askSave", runLabel: "memory.keep",
             icon: "ok", tier: 2, target: "짐은 역 보관소에 맡김", reason: "" } } });
         const card = page.locator('.work-private .work-ask[data-tool="memory_save"]');
@@ -7316,6 +7384,12 @@ export async function testPhonePage(browser, ok) {
           (await card.innerText()).includes(await said(page, "memory.askSave")) &&
           await card.getByRole("button", { name: await said(page, "memory.keep"), exact: true }).isVisible() &&
           await editor.getAttribute("placeholder") === await said(page, "assistant.cardFirst"), await card.innerText());
+        ok("the field shows the whole of it on the narrowest phone", await editor.evaluate((el) => {
+          const pen = document.createElement("canvas").getContext("2d");
+          const style = getComputedStyle(el);
+          pen.font = style.font;
+          return pen.measureText(el.placeholder).width <= el.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+        }));
         ok("sending again raised no page errors", !phone.faults.length, phone.faults.join("\n"));
       } finally { await phone.close(); }
     });
@@ -7640,6 +7714,30 @@ export async function testPhonePage(browser, ok) {
         const disabledText = await page.locator('.work-private > p[role="status"]').innerText();
         ok("a Google account barred from Gemini gets the account sentence, not a generic failure",
           disabledText === disabled && disabledText.includes("Google"), disabledText);
+      } finally { await phone.close(); }
+    });
+
+    await scene(ok, "declined phone access is offered again in an empty chat alone", async () => {
+      const phone = await appPhone(browser, { bundle, viewport: { width: 320, height: 780 } });
+      const { page, answer } = phone;
+      const endpoint = "/api/assistant";
+      const mine = { ...mobile, automation: false, remember: null, teamProfiles: { names: {}, links: [] }, teamRelations: [] };
+      const offer = page.locator('.work-private [data-access="off"]');
+      try {
+        await answer("/api/status", 200, { name: "PC" });
+        await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, assistant: mine });
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
+        await answer(endpoint, 200, { ...mine, page: quiet() });
+        const small = await smallControls(page);
+        ok("an empty chat offers it, and every control fits the narrowest phone", await offer.isVisible() && !small.length, JSON.stringify(small));
+        await offer.click();
+        const sheet = page.locator("dialog.work-sheet[open]");
+        await page.clock.runFor(400);
+        await sheet.getByRole("switch").click();
+        await answer(endpoint, 200, { ...mine, automation: true, page: null });
+        await page.keyboard.press("Escape");
+        await page.locator("dialog.work-sheet").waitFor({ state: "detached" });
+        ok("it opens the switch, and is gone once that is on", !(await offer.count()) && !phone.faults.length, phone.faults.join("\n"));
       } finally { await phone.close(); }
     });
 

@@ -34,6 +34,9 @@ class _PersonalizationState extends State<PersonalizationScreen> {
   bool failed = false;
   bool looking = false;
 
+  /// What could not be kept, to try once more as it was.
+  Future<void> Function()? lost;
+
   @override
   void initState() {
     super.initState();
@@ -61,8 +64,10 @@ class _PersonalizationState extends State<PersonalizationScreen> {
     });
     try {
       await write();
+      lost = null;
     } catch (_) {
       failed = true;
+      lost = write;
     } finally {
       if (mounted) setState(() => busy = false);
     }
@@ -80,6 +85,8 @@ class _PersonalizationState extends State<PersonalizationScreen> {
     var text = initial;
     final value = await showDialog<String>(
       context: context,
+      // A touch beside it would throw away what is being written.
+      barrierDismissible: false,
       builder: (context) => AlertDialog(
         scrollable: true,
         title: Text(
@@ -265,7 +272,10 @@ class _PersonalizationState extends State<PersonalizationScreen> {
             if (failed)
               ListTile(
                 title: Text(word('error')),
-                trailing: TextButton(onPressed: _load, child: Text(Words.of(context)('common.retry'))),
+                trailing: TextButton(
+                  onPressed: () => _save(lost!),
+                  child: Text(Words.of(context)('common.retry')),
+                ),
               ),
             if (loaded)
               Expanded(

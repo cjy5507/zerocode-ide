@@ -32,10 +32,12 @@ import 'fakes.dart';
 class _Web extends SafeHttp {
   final searches = <String>[];
   final pages = <Uri>[];
+  void Function()? onFetch;
 
   @override
   Future<String?> fetchPage(Uri uri, {Future<List<InternetAddress>> Function(String host)? lookupHost}) async {
     pages.add(uri);
+    onFetch?.call();
     return jsonEncode({'title': 'Article', 'url': uri.toString(), 'text': 'Page contents', 'truncated': true});
   }
 
@@ -180,6 +182,17 @@ void main() {
     expect(await shown(), hasLength(2));
     await google('acct-2', 'third-google-token');
     expect(direct.describe()['agent'], isNull, reason: 'what was read for one Google account stays with it');
+
+    direct.select(b.id);
+    openai.replies.add(codexText('ten'));
+    await post(direct, {'action': 'send', 'text': 'For this person'});
+    await settled(direct);
+    await direct.connect(chatGpt('renewed-token', 'someone-else'));
+    expect(await shown(), ['For this person', 'ten']);
+    await direct.connect(chatGpt('last-token', 'a-third'));
+    expect(direct.describe()['agent'], isNull, reason: 'nor does a chat go to another person of any AI');
+    direct.select(b.id);
+    expect(await shown(), isEmpty);
   });
 
   test('a mention goes to just the named account and never changes the saved team or shares private context', () async {
@@ -356,7 +369,14 @@ void main() {
       'Take the train.',
     ]);
 
-    // Refused, it is still there to ask.
+    // One that followed up what a guest said takes that along again.
+    anthropic.replies.add(claudeText('Two hours.'));
+    await post(direct, {
+      'action': 'send',
+      'text': 'How long by train?',
+      'mentions': [a.id],
+    });
+    await settled(direct);
     anthropic.responseStatus = HttpStatus.internalServerError;
     await post(direct, {
       'action': 'send',
@@ -364,11 +384,52 @@ void main() {
       'mentions': [a.id],
     });
     await settled(direct);
+    await post(direct, {'action': 'again'});
+    await settled(direct);
+    expect(jsonEncode(anthropic.asked.last.body), allOf(contains('How long by train?'), contains('Two hours.')));
+
+    // Refused, it is still there to ask.
     await direct.disconnect(a);
     expect((await direct.apply({'action': 'again', 'key': direct.key})).value, {'error': 'mention-changed'});
     page = await settled(direct);
     expect((page['events'] as List).last['text'], 'And back?');
     expect(page['unanswered'], isTrue);
+  });
+
+  test('a team question never goes again to its lead alone', () async {
+    await post(direct, {
+      'action': 'setTeam',
+      'team': [a.id, b.id],
+    });
+    gemini.responseStatus = HttpStatus.internalServerError;
+    await post(direct, {
+      'action': 'send',
+      'text': 'Compare the ways there',
+      'team': [a.id, b.id],
+    });
+    await settled(direct);
+    await direct.connect(const OAuthCredential(provider: a, accessToken: 'another-key'));
+    expect((await direct.apply({'action': 'again', 'key': direct.key})).value, {'error': 'team-changed'});
+    expect((await settled(direct))['events'], hasLength(1));
+  });
+
+  test('a question that goes on keeps what its tools found', () async {
+    const url = 'https://example.com/item';
+    gemini.replies.add(geminiCall('web_fetch', {'url': url}));
+    web.onFetch = () => gemini.responseStatus = HttpStatus.internalServerError;
+    await post(direct, {'action': 'send', 'text': 'What does it say?'});
+    expect((await settled(direct))['unanswered'], isTrue);
+    web.onFetch = null;
+    gemini
+      ..responseStatus = HttpStatus.ok
+      ..replies.clear()
+      ..replies.add(geminiReply({'text': 'It is an article.'}));
+    await post(direct, {'action': 'again'});
+    final page = await settled(direct);
+    expect(web.pages, hasLength(1));
+    expect(page['events'].last['sources'], [
+      {'title': 'Article', 'url': url, 'kind': 'page'},
+    ]);
   });
 
   test('stale, PC, duplicate and contradictory mentions never fall back to the regular recipient', () async {
@@ -1469,6 +1530,15 @@ void main() {
     expect(web.searches, isEmpty);
     expect(gemini.asked, hasLength(1));
     expect(jsonEncode(page), isNot(contains('ticket costs ten')));
+  });
+
+  test('a member whose login is refused waits to be connected again, and nobody else does', () async {
+    gemini.replies.addAll([geminiReply({'text': plan}), geminiReply({'text': 'Ten.'})]);
+    anthropic.responseStatus = HttpStatus.unauthorized;
+    openai.replies.add(codexText('ten'));
+    await post(direct, {'action': 'send', 'text': 'Check trains', 'team': [a.id, b.id]});
+    expect((await settled(direct))['status'], 'idle');
+    expect([for (final one in [lead, a, b]) direct.needsReconnect(one)], [false, true, false]);
   });
 
   test('a failed worker is counted separately and no plan can add a participant', () async {

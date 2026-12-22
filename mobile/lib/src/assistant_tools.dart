@@ -273,7 +273,7 @@ class ToolSession {
     this.memory = false,
     this.learnStyle = false,
     this.recallNotes = true,
-    this.notices = false,
+    this.noteCards = true,
     this.enabled = const {},
     this.automation,
     this.mcpTools = const [],
@@ -290,8 +290,8 @@ class ToolSession {
   final bool learnStyle;
   final bool recallNotes;
 
-  /// The phone notes lasting facts by itself: no card for one is needed.
-  final bool notices;
+  /// The model may ask to keep a note: [AssistantPreferences.noteCards].
+  final bool noteCards;
 
   /// Explicit phone access grant: true only after the person allows phone
   /// access on this phone, false when declined or revoked, null before any
@@ -349,7 +349,7 @@ bool _mobileOnly(ToolSession session) =>
 bool _mailbox(ToolSession session) => session.mailConnected;
 bool _imap(ToolSession session) => session.imapConnected;
 bool _notes(ToolSession session) => session.memory;
-bool _noteCards(ToolSession session) => session.memory && !session.notices;
+bool _noteCards(ToolSession session) => session.memory && session.noteCards;
 bool _learnStyle(ToolSession session) => session.memory && session.learnStyle;
 bool _recallNotes(ToolSession session) => session.memory && (session.localResults || session.recallNotes);
 bool _pc(ToolSession session) => session.pcAvailable;

@@ -5,7 +5,7 @@ import 'dart:io';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:zeroide_mobile/src/assistant_memory.dart';
-import 'package:zeroide_mobile/src/bridge.dart' show DeviceAction;
+import 'package:zeroide_mobile/src/bridge.dart' show DeviceAction, Reply;
 import 'package:zeroide_mobile/src/controller.dart';
 import 'package:zeroide_mobile/src/direct_assistant.dart';
 import 'package:zeroide_mobile/src/oauth_flow.dart';
@@ -304,6 +304,30 @@ void main() {
       expect(direct.needsReconnect(DirectProvider.openRouter), isFalse);
     });
 
+    test('Gemini turns a wrong key down in its own way, and a new one goes on with the chat', () async {
+      OAuthCredential gemini(String key) => OAuthCredential(provider: DirectProvider.googleGemini, accessToken: key);
+      final direct = await signedIn([gemini('example-old-key')]);
+      direct.select(DirectProvider.googleGemini.id);
+      Future<Object?> refused(String message) async {
+        provider
+          ..responseStatus = HttpStatus.badRequest
+          ..error = {'code': 400, 'message': message, 'status': 'INVALID_ARGUMENT'};
+        await post(direct, {'action': 'send', 'text': 'Hello'});
+        return (await settled(direct))['failure'];
+      }
+
+      expect(await refused('Request contains an invalid argument.'), startsWith('http:400'));
+      expect(direct.needsReconnect(DirectProvider.googleGemini), isFalse);
+      expect(await refused('API key not valid. Please pass a valid API key.'), 'auth');
+      expect(direct.needsReconnect(DirectProvider.googleGemini), isTrue);
+      await direct.connect(gemini('example-new-key'));
+      expect(direct.needsReconnect(DirectProvider.googleGemini), isFalse);
+      expect(direct.describe()['agent'], DirectProvider.googleGemini.id, reason: 'as with a key of any other AI');
+      expect(await shown(direct), ['Hello', 'Hello']);
+      final page = await settled(direct);
+      expect([page['status'], page['failure'], page['unanswered']], ['idle', null, true], reason: 'the refusal is over');
+    });
+
     test('signing in again goes on with the same key and starts afresh with another', () async {
       final direct = await signedIn([router]);
       direct.select(DirectProvider.openRouter.id);
@@ -404,6 +428,7 @@ void main() {
         expect((await post(direct, act))['agent'], DirectProvider.openAiApi.id);
       }
       expect(await shown(direct), ['Told to the first', 'Yes.']);
+      expect((await settled(direct)).containsKey('unanswered'), isFalse);
       await settle();
       expect(await shown(await restart()), ['Told to the second', 'Yes.'], reason: 'reading moved nothing');
       await say(direct, 'Go on', 'Sure.');
@@ -473,20 +498,89 @@ void main() {
       direct
         ..pageOpen = (() => true)
         ..device = calendar.call;
-      provider.replies.add(chatCall('today', 'calendar_list_today', {}));
+      provider.replies.add([chat({'content': 'Let me look.'}), ...chatCall('today', 'calendar_list_today', {})]);
       await post(direct, {'action': 'send', 'text': 'What is on today?'});
-      expect((await settled(direct))['unanswered'], isTrue);
+      expect(await settled(direct), allOf(containsPair('unanswered', true), containsPair('cut', true)));
 
       provider
         ..responseStatus = HttpStatus.ok
         ..replies.clear()
         ..replies.add(chatText('Nothing.'));
       await post(direct, {'action': 'again'});
-      await settled(direct);
-      expect(await shown(direct), ['What is on today?', 'Nothing.']);
+      expect((await settled(direct)).containsKey('unanswered'), isFalse);
+      expect(await shown(direct), ['What is on today?', 'Let me look.', 'Nothing.'], reason: 'nothing said is taken back');
       expect(calendar.calls, hasLength(1));
       final sent = provider.asked.last.body['messages'] as List;
       expect([for (final message in sent.skip(1)) message['role']], ['user', 'assistant', 'tool']);
+    });
+
+    test('or one that broke off goes out again whole, and the part that came makes room', () async {
+      final gone = jsonEncode({'error': {'message': 'gone'}});
+      final before = await talking();
+      provider.replies.add([chat({'content': 'It leaves at'}), gone]);
+      await post(before, {'action': 'send', 'text': 'When does the train leave?'});
+      expect(
+        await settled(before),
+        allOf(containsPair('status', 'failed'), containsPair('unanswered', true), containsPair('cut', true)),
+      );
+      await settle();
+      final direct = await restart();
+      expect(await shown(direct), ['When does the train leave?', 'It leaves at']);
+      expect((await settled(direct))['cut'], isTrue, reason: 'also after the app was closed');
+
+      provider.replies.add([chat({'content': 'It leaves at ni'}), gone]);
+      await post(direct, {'action': 'again'});
+      expect((await settled(direct))['cut'], isTrue);
+      provider.replies.add(chatText('It leaves at nine.'));
+      await post(direct, {'action': 'again'});
+      expect((await settled(direct)).keys, isNot(anyOf(contains('unanswered'), contains('cut'))));
+      expect(await shown(direct), ['When does the train leave?', 'It leaves at nine.']);
+      expect((provider.asked.last.body['messages'] as List).skip(1), hasLength(1), reason: 'the question alone');
+
+      // The person may as well go on from the part that came.
+      provider.replies.add([chat({'content': 'Platform'}), gone]);
+      await post(direct, {'action': 'send', 'text': 'Which platform?'});
+      await settled(direct);
+      await say(direct, 'Go on', 'Platform 3.');
+      expect([for (final one in (provider.asked.last.body['messages'] as List).skip(1)) one['content']], [
+        'When does the train leave?', 'It leaves at nine.', 'Which platform?', 'Platform', 'Go on',
+      ]);
+    });
+
+    test('is not offered to another AI than the one it was for', () async {
+      final direct = await signedIn([router, openAi]);
+      direct.select(DirectProvider.openRouter.id);
+      await lose(direct, {'action': 'send', 'text': 'Only for the first'});
+      final id = ((await post(direct, {'action': 'threads'}))['threads'] as List).single['id'];
+      await direct.connect(const OAuthCredential(provider: DirectProvider.openRouter, accessToken: 'sk-example-another'));
+      expect((await settled(direct))['unanswered'], isTrue, reason: 'the chat was open as the key changed');
+
+      direct.select(DirectProvider.openAiApi.id);
+      expect((await post(direct, {'action': 'openThread', 'id': id}))['agent'], DirectProvider.openAiApi.id);
+      expect(await shown(direct), ['Only for the first']);
+      expect((await settled(direct)).containsKey('unanswered'), isFalse);
+      expect((await direct.apply({'action': 'again', 'key': direct.key})).status, 409);
+      await lose(direct, {'action': 'send', 'text': 'Asked here'});
+    });
+
+    test('stopped while a tool ran, the model hears that it may have been done', () async {
+      final direct = await talking();
+      await post(direct, {'action': 'setAutomation', 'on': true});
+      direct
+        ..pageOpen = (() => true)
+        ..device = (_, _) => Completer<Reply>().future;
+      provider.replies.add([chat({'content': 'Let me look.'}), ...chatCall('today', 'calendar_list_today', {})]);
+      await post(direct, {'action': 'send', 'text': 'What is on today?'});
+      await readUntil(direct, (page) => page['tool'] == 'calendar_list_today');
+      await post(direct, {'action': 'cancel'});
+      expect(await settled(direct), allOf(containsPair('status', 'idle'), containsPair('cut', true)));
+
+      // Nothing more to say after a tool is an answer all the same.
+      provider.replies.add(chatText(''));
+      await post(direct, {'action': 'again'});
+      expect((await settled(direct)).containsKey('unanswered'), isFalse);
+      expect(jsonEncode(provider.asked.last.body), contains('it may have been done'));
+      expect(await shown(direct), ['What is on today?', 'Let me look.']);
     });
 
     test('takes its photo along, and is no longer offered once that is gone', () async {

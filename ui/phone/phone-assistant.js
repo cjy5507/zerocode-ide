@@ -515,6 +515,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     paintInput();
     const { status } = await device("accounts");
     if (start === generation && visible && status !== 200) say("assistant.accountsFailed");
+    void refresh();
   }
 
   const accountChoice = () => button("work-choice", t("assistant.accounts"), accounts, "plus");
@@ -1660,8 +1661,8 @@ self.phoneAssistant = function phoneAssistant(context) {
   // the sheet for it.
   function deviceMenu() {
     if (!device) return sheet(t("assistant.actions"), empty(t("assistant.appOnly")));
-    const attach = node("div", "work-attach", choice("photo"), choice("camera"));
-    const items = [attach, ...["pasteImage", "location", "today", "addEvent"].map(choice), ...numbers()];
+    const pictures = node("div", "work-attach", choice("photo"), choice("camera"));
+    const items = [pictures, ...["pasteImage", "location", "today", "addEvent"].map(choice), ...numbers()];
     if (searchSites().length || canUseTool("web_search") || canUseTool("web_fetch")) {
       const search = button("work-choice", t("web.title"), checkWeb, "search");
       search.dataset.webAction = "open";
@@ -1682,7 +1683,7 @@ self.phoneAssistant = function phoneAssistant(context) {
         else if (!value?.text || !insertDraftText(value.text).ok) say("web.fileError");
       }, "folder");
       document.dataset.fileAction = "open";
-      attach.append(document);
+      pictures.append(document);
     }
     if (binding?.direct && binding.imageStudio) {
       const create = button("work-choice", t("assistant.createImage"), event => {
@@ -4724,9 +4725,9 @@ self.phoneAssistant = function phoneAssistant(context) {
   function adoptThread(value) {
     const { page: _, threads: __, ...rest } = value;
     // What is half written is the person's: it comes along.
-    const draft = [text, imported];
+    const draft = [text, imported, photo];
     clear();
-    [text, imported] = draft;
+    [text, imported, photo] = draft;
     // One that was with another AI brings that AI, and what it can do.
     const { providers, nameMax } = binding, moved = value.agent && value.agent !== binding.agent;
     binding = { ...(moved ? { providers, nameMax } : binding), ...rest, name: named(value) };
@@ -5125,9 +5126,10 @@ self.phoneAssistant = function phoneAssistant(context) {
     return node("time", "work-moment", date ? `${date} ${clock(at)}` : clock(at));
   }
 
-  // Under a question no answer came to. Only the person sends it again.
+  // Under a question no answer came to, or a reply that broke off. Only the
+  // person sends it again.
   function unansweredRow() {
-    return node("aside", "work-learned", icon("clock"), node("span", "work-body", t("assistant.unanswered")),
+    return node("aside", "work-learned", node("span", "work-body", t(unanswered)),
       button("work-link", t("assistant.again"), once(askAgain)));
   }
 
@@ -5137,7 +5139,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     const pinned = sticky.pinned();
     place(requests, card ? [card.node] : []);
     if (!turns.length && !live && !waiting && !asking) {
-      if (!seen && binding.direct) return log.replaceChildren();
+      if (!seen) return log.replaceChildren();
       const hero = node("div", "work-greeting", voiceMark(), node("h3", "", t("assistant.hello")),
         node("p", "work-sub", t(device ? "assistant.voiceHint" : "assistant.separate")));
       const shortcuts = node("div", "work-choices");
@@ -5754,12 +5756,15 @@ self.phoneAssistant = function phoneAssistant(context) {
     pending = false;
     if (status === 200 && value.scope === binding.scope) {
       binding.key = value.key;
+      // What had come of the reply makes room for the new one.
+      const kept = turns.findLastIndex((item) => item.role === "user") + 1;
+      cursor -= turns.length - kept;
+      turns.length = kept;
       onItsWay();
       draw();
       void read();
     } else {
-      failure = value?.error === "assistant-unavailable" ? "assistant.phoneUnavailable"
-        : ["mention-changed", "team-changed"].includes(value?.error) ? "mention.changed" : "assistant.unknown";
+      failure = value?.error === "assistant-unavailable" ? "assistant.phoneUnavailable" : "assistant.againGone";
       void refresh();
     }
     paintInput();
@@ -5796,7 +5801,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       if (!optionsDialog?.isConnected) adopt(value);
       const page = value.page;
       const wasLearned = learnedStyle, wasNoted = noted?.id, wasUnanswered = unanswered;
-      unanswered = page.unanswered === true;
+      unanswered = page.unanswered === true && (page.cut === true ? "assistant.cut" : "assistant.unanswered");
       noted = binding.direct && page.noted || null;
       learnedStyle = binding.direct && page.styleUpdated === true && page.status === "idle"
         ? (Array.isArray(page.styleChanges) ? page.styleChanges.join(" · ") : "") : null;
@@ -5875,7 +5880,7 @@ self.phoneAssistant = function phoneAssistant(context) {
           : "assistant.unavailable";
       }
       else if (page.skipped) failure = "work.skipped";
-      else if (failure === "assistant.unknown" || failure === "assistant.blocked") failure = "";
+      else if (["assistant.unknown", "assistant.blocked", "assistant.auth"].includes(failure)) failure = "";
       if (changed) draw();
       if (!asking && (teamChanged || page.events.length || changed && !waiting)) home?.refresh();
       paintInput();

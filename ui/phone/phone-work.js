@@ -1131,7 +1131,11 @@ self.phoneWork = function phoneWork(context) {
     document.getElementById("phone-machine").onclick = null;
   }
 
+  // What a PC out of reach allows is not known now, or not yet at all.
+  const away = () => board.pcOffline === true && t(board.now ? "list.offline" : "list.away");
+
   function permissions() {
+    if (away()) return sheet(t("work.permissions"), node("p", "work-sub", away()));
     const permission = (what, allowed) => node("div", "work-line work-permission",
       node("span", "", t(what)), node("strong", allowed ? "work-ready" : "", t(allowed ? "work.on" : "work.off")));
     const directApp = !!(device && board.assistant?.direct);
@@ -1816,7 +1820,8 @@ self.phoneWork = function phoneWork(context) {
 
   function newTask() {
     if (!board.canStart) {
-      return sheet(t("task.new"), node("p", "work-sub", board.canStart == null ? t("task.update") : accessHint("task.grant")));
+      return sheet(t("task.new"), node("p", "work-sub",
+        away() || (board.canStart == null ? t("task.update") : accessHint("task.grant"))));
     }
     self.phoneTask({ ...context, node, icon, agentMark, button, entry, issue, sheet, dismiss,
       opened(pane) {

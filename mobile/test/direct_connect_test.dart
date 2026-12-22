@@ -58,7 +58,12 @@ void main() {
   late DirectAssistantService direct;
   late MethodCall launch;
 
-  Future<void> openClaude(WidgetTester tester, {OAuthCredential? kept, bool refused = false}) async {
+  Future<void> openClaude(
+    WidgetTester tester, {
+    OAuthCredential? kept,
+    bool refused = false,
+    void Function(DirectProvider)? openChat,
+  }) async {
     const launcher = MethodChannel('plugins.flutter.io/url_launcher');
     tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(launcher, (call) async {
       launch = call;
@@ -76,7 +81,7 @@ void main() {
     await tester.pumpWidget(
       MaterialApp(
         home: Scaffold(
-          body: SingleChildScrollView(child: DirectConnections(direct: direct)),
+          body: SingleChildScrollView(child: DirectConnections(direct: direct, openChat: openChat)),
         ),
       ),
     );
@@ -150,6 +155,22 @@ void main() {
     await pasteCode(tester);
     expect(subtitle('direct.refused'), findsNothing);
     expect(subtitle('direct.connected'), findsOneWidget);
+  });
+
+  testWidgets('on the start screen a refused account opens at the ways to sign in, and its chat after', (tester) async {
+    final opened = <DirectProvider>[];
+    await openClaude(
+      tester,
+      kept: const OAuthCredential(provider: provider, accessToken: 'refused-key'),
+      refused: true,
+      openChat: opened.add,
+    );
+    expect(signIn, findsOneWidget);
+    await pasteCode(tester);
+    expect(opened, isEmpty);
+    await tester.tap(row);
+    await tester.pumpAndSettle();
+    expect(opened, [provider], reason: 'one that works opens at one tap');
   });
 
   testWidgets('an account is connected again in its own sheet, and is let go only when asked', (tester) async {
