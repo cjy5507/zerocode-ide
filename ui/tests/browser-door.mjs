@@ -3500,6 +3500,61 @@ await test("a_field_inside_a_shadow_root_or_a_frame_takes_its_text_and_its_file_
   } finally { await inside.close(); }
 });
 
+/* A look numbers what a person sees, wherever the page keeps it: a blog's whole body is a frame of the page's own
+ * origin, a site's buttons are components whose own button stands in a shadow root. Each is numbered once, where it
+ * stands on the page's screen and in the page's order, by the words it shows; what the frame's own edge cuts off, what
+ * something covers and what a frame of another origin holds is not. */
+const NUMBERED_INSIDE = `<!doctype html><title>numbered inside</title><style>body{margin:0;font:16px system-ui} x-save,x-find{cursor:pointer} iframe{display:block;border:0} .p{cursor:pointer}</style>
+  <button id="first">First</button>
+  <iframe id="body" style="width:700px;height:300px;margin-left:50px" srcdoc='<!doctype html><style>body{margin:0;font:16px system-ui} .p{cursor:pointer}</style><h1>Today</h1><a href="#post" onclick="return false">Read the post</a> <div class=p style="width:90px">Like it</div>
+    <label>Search <input id=q value=tea></label><input id=pw type=password value=hidden aria-label=Password><ul><li>One row of the list</li></ul><x-more id=more>More posts</x-more>
+    <button style="position:absolute;top:290px;height:60px">Cut by the edge</button><button style="position:absolute;top:1200px">Far below</button>
+    <iframe style="width:200px;height:60px;border:0" srcdoc="<button>Inner of inner</button>"></iframe>
+    <script>more.attachShadow({ mode: "open" }).innerHTML = "<p>Heading</p><p><button><slot></slot></button></p>";</script>'></iframe>
+  <x-save id="save">Save <b>this</b></x-save>
+  <x-find><input aria-label="Slotted"></x-find>
+  <button id="under" style="position:absolute;left:720px;top:10px;width:80px;height:40px">Under</button><x-cover id="cover" style="position:absolute;left:720px;top:10px;width:80px;height:40px"></x-cover>
+  <iframe id="shut" sandbox="allow-scripts" style="width:200px;height:50px" srcdoc="<button>Sealed</button>"></iframe>
+  <button id="last">Last</button>
+  <script>
+    save.attachShadow({ mode: "open" }).innerHTML = "<button><span><slot></slot></span></button><div role=button style='display:inline-block'>Menu</div>";
+    document.querySelector("x-find").attachShadow({ mode: "open" }).innerHTML = "<div><button>Before</button><slot></slot></div>";
+    cover.attachShadow({ mode: "open" }).innerHTML = "<a href='#over' style='position:absolute;inset:0;background:#fff'>Over</a>";
+  </script>`;
+await test("a_look_numbers_the_controls_inside_the_pages_own_frames_and_open_shadow_roots", async () => {
+  const look = await browser.newPage({ viewport: { width: 900, height: 700 } });
+  try {
+    await look.setContent(NUMBERED_INSIDE);
+    await look.waitForTimeout(250);
+    const answer = await evalJson(look, lookScript());
+    assert(answer.ok, "the look was refused", answer);
+    const faces = answer.value.faces.filter((face) => face.hit);
+    const wanted = ["button · First", "link · Read the post", " · Like it", "textbox · tea", "textbox · Password", "button · More posts", "button · Inner of inner",
+      "button · Save this", "button · Menu", "button · Before", "textbox · Slotted", "link · Over", "button · Last"];
+    const said = faces.map((face) => face.role + " · " + face.label.replace(/\s+/g, " "));
+    assert(JSON.stringify(said) === JSON.stringify(wanted), "the numbered controls", said);
+    // Each number finds its own control again, at its place on the page's screen, and presses it.
+    for (const face of faces) {
+      const again = await evalJson(look, remeasureScript(face.selector));
+      assert(again.value.found && ["tag", "role", "label", "x", "y"].every((key) => again.value[key] === face[key]), "the pin reads another face", [face, again.value]);
+      assert((face.valueDigest ?? null) === again.value.valueDigest, "the pin holds something the look did not read", [face, again.value]);
+    }
+    for (const face of faces) {
+      const pressed = await evalJson(look, pressScript(face.selector, { epoch: answer.value.snapshot[KEYS.epoch], value: face.valueDigest ?? null, watch: WATCH }));
+      assert(pressed.ok, "a numbered control was not pressed", [face, pressed]);
+    }
+    const [post, frame] = [faces[1], await look.evaluate(() => { const r = document.getElementById("body").getBoundingClientRect(); return { x: r.left, y: r.top }; })];
+    assert(post.x >= frame.x && post.y > frame.y, "the frame's link stands off the page's screen", { post, frame });
+    // A field in there is read as one on the page is, a secret never.
+    const fields = faces.filter((face) => face.field).map((face) => [face.field[KEYS.label], face.field.masked, face.field[KEYS.value], face.field[KEYS.near]]);
+    assert(JSON.stringify(fields) === JSON.stringify([["Search", false, "tea", "Today"], ["Password", true, "", "Today"], ["Slotted", false, "", ""]]), "the fields", fields);
+    assert(!JSON.stringify(answer).includes("hidden") && faces[4].valueDigest.endsWith(" secret"), "a secret in a frame left its page", faces[4]);
+    const rows = answer.value.snapshot[KEYS.rows].map((row) => row[KEYS.text]);
+    assert(rows.includes("One row of the list"), "the frame's rows are not in the look", answer.value.snapshot);
+    return `${faces.length} numbered`;
+  } finally { await look.close(); }
+});
+
 /* A canvas grid (t-70755): the scene a person showed — a web spreadsheet written through Computer Use. Its
  * cells are pixels on a canvas, and its name box and formula bar commit on Enter alone, as the real ones do;
  * the page says what it holds in its title (`grid B3=42`). The fixture is the one the window's own walk was

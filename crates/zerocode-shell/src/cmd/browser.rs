@@ -1114,13 +1114,15 @@ const zcInside = (el) => {
   if (el.shadowRoot || !/^i?frame$/i.test(el.tagName)) return el.shadowRoot;
   try { return el.contentDocument; } catch (_) { return null; }
 };
+// What holds the ground an element stands on: its shadow root's host, or the
+// frame that shows its document; null on the page itself.
+const zcHolder = (el) => {
+  const root = el.getRootNode();
+  return root.host || (root.defaultView && root.defaultView.frameElement) || null;
+};
 // The element around another as the page draws it — out of a slot, a shadow
 // root and a frame too — and whether one stands in another by it.
-const zcAround = (el) => {
-  const root = el.getRootNode();
-  return el.assignedSlot || el.parentElement || root.host
-    || (root.defaultView && root.defaultView.frameElement) || null;
-};
+const zcAround = (el) => el.assignedSlot || el.parentElement || zcHolder(el);
 const zcStandsIn = (el, outer) => {
   for (let at = el; at; at = zcAround(at)) if (at === outer) return true;
   return false;
@@ -1150,6 +1152,18 @@ const zcHit = (x, y) => {
     hit = inner;
   }
   return hit;
+};
+// Every ground a person sees at once: the page, and inside it each open shadow
+// root and each frame of its own that is drawn.
+const zcRoots = () => {
+  const roots = [document];
+  for (const root of roots) {
+    for (const el of root.querySelectorAll("*")) {
+      const inside = zcInside(el);
+      if (inside && (inside === el.shadowRoot || zcVisible(el))) roots.push(inside);
+    }
+  }
+  return roots;
 };
 // The words an element shows. Its own text counts neither what a shadow root
 // draws nor what fills a slot from outside it, so an element built of those is
@@ -4637,21 +4651,27 @@ const zcMarkSelector = (el) => {
   while (node && node.nodeType === 1 && parts.length < 20) {
     if (node.id) { parts.unshift("#" + CSS.escape(node.id)); break; }
     let segment = zcMarkTag(node);
-    const parent = node.parentElement;
+    const parent = node.parentNode;
     if (parent) {
       const siblings = [...parent.children].filter((child) => child.tagName === node.tagName);
       if (siblings.length > 1) segment += ":nth-of-type(" + (siblings.indexOf(node) + 1) + ")";
     }
     parts.unshift(segment);
-    if (!parent || node === document.body) break;
-    node = parent;
+    if (parent && parent.host) parts.unshift(":host");
+    if (node === document.body) break;
+    node = node.parentElement;
   }
   return parts.join(" > ");
+};
+// The path `zcSelect` finds a control by: through what holds it to its selector.
+const zcMarkPath = (el) => {
+  const holder = zcHolder(el);
+  return (holder ? zcMarkPath(holder) + zcInto : "") + zcMarkSelector(el);
 };
 const zcMarkFace = (el) => {
   const r = zcBox(el);
   return { tag: zcMarkTag(el), role: zcMarkRole(el), label: zcMarkName(el),
-    selector: zcMarkSelector(el), x: r.left, y: r.top, width: r.width, height: r.height };
+    selector: zcMarkPath(el), x: r.left, y: r.top, width: r.width, height: r.height };
 };
 // ---- What a look reads beside its numbers (t-6721) ----
 // A text cut at `cap` on a whole character — never half a surrogate pair,
@@ -4679,11 +4699,13 @@ const zcLabelWords = (label) => {
 };
 // An element's name in the order a reader takes it: the elements it is
 // labelled by, its own label, the labels that name it, a table's caption,
-// its title — each looked up in the element's own document (a frame's).
+// its title — each looked up on the element's own ground (a frame's document,
+// a shadow root).
 const zcNameOf = (el) => {
   const by = el.getAttribute("aria-labelledby");
   if (by) {
-    const words = by.split(/\s+/).map((id) => (el.ownerDocument || document).getElementById(id)).filter(Boolean)
+    const ground = el.isConnected ? el.getRootNode() : document;
+    const words = by.split(/\s+/).map((id) => ground.getElementById(id)).filter(Boolean)
       .map((node) => node.textContent).join(" ");
     if (words.trim()) return words;
   }
@@ -4708,9 +4730,7 @@ const zcNear = (el, field) => {
 // its words and what it holds (never a secret's) under the question's keys —
 // with the digest the look's pin keeps; `null` for a control that is no field.
 const zcFieldFacts = (el, request) => {
-  const input = el instanceof HTMLInputElement;
-  const area = el instanceof HTMLTextAreaElement;
-  const select = el instanceof HTMLSelectElement;
+  const [input, area, select] = ["input", "textarea", "select"].map((tag) => zcMarkTag(el) === tag);
   const editable = !input && !area && !select && el.isContentEditable;
   if ((!input && !area && !select && !editable) || zcMarkRole(el) === "button") return null;
   const keys = request.keys;
@@ -4734,16 +4754,16 @@ const zcFieldFacts = (el, request) => {
 // The containers, pictures and rows on screen a goal may be about — none
 // inside the page's chrome — each by its own words and the selector a caller
 // finds it by, at most the question's cap of each, in document order.
-const zcObserved = (request) => {
+const zcObserved = (request, roots) => {
   const keys = request.keys, table = request.observed, cap = request.wordCap;
   const vw = window.innerWidth, vh = window.innerHeight;
   const chrome = table.chrome.join(",");
   const rowsOf = table.rows.join(",");
   const gather = (selectors, read) => {
     const found = [];
-    for (const el of document.querySelectorAll(selectors.join(","))) {
+    for (const el of roots.flatMap((root) => [...root.querySelectorAll(selectors.join(","))])) {
       if (found.length >= table.cap) break;
-      const r = el.getBoundingClientRect();
+      const r = zcBox(el);
       if (!(r.width > 0 && r.height > 0)) continue;
       if (r.bottom <= 0 || r.right <= 0 || r.top >= vh || r.left >= vw) continue;
       if (el.closest(chrome) || !zcVisible(el)) continue;
@@ -4758,15 +4778,15 @@ const zcObserved = (request) => {
       const count = el.querySelectorAll(rowsOf).length;
       return count ? { [keys.label]: zcWords(zcNameOf(el), cap),
         [keys.role]: el.getAttribute("role") || implicit[zcMarkTag(el)] || zcMarkTag(el),
-        [keys.count]: count, [keys.selector]: zcMarkSelector(el) } : null;
+        [keys.count]: count, [keys.selector]: zcMarkPath(el) } : null;
     }),
     [keys.images]: gather(table.images, (el, r) => Math.min(r.width, r.height) < table.imageMinPx ? null
       : { [keys.alt]: zcWords(el.getAttribute("alt") || zcNameOf(el), cap),
         [keys.width]: Math.round(r.width), [keys.height]: Math.round(r.height),
-        [keys.selector]: zcMarkSelector(el) }),
+        [keys.selector]: zcMarkPath(el) }),
     [keys.rows]: gather(table.rows, (el) => {
       const text = zcWords(el.innerText, cap);
-      return text ? { [keys.text]: text, [keys.selector]: zcMarkSelector(el) } : null;
+      return text ? { [keys.text]: text, [keys.selector]: zcMarkPath(el) } : null;
     }),
   };
 };
@@ -4774,9 +4794,10 @@ const zcObserved = (request) => {
 
 /// The `marks` walk: every markable control in the viewport — those that
 /// declare a kind, and those that only look pressable — in document
-/// order, with whether a person could hit it — `elementFromPoint` at its
+/// order, inside the frames of the page's own origin and its open shadow
+/// roots too, with whether a person could hit it — what is on top at its
 /// centre is it, a child of it, or an ancestor around it, never a different
-/// control on top (the obscured-element rule of
+/// control (the obscured-element rule of
 /// [[a-mark-presses-only-what-a-person-could-hit]]) — and, in the same pass
 /// (t-6721), each hittable field's words and value and the containers,
 /// images and rows on screen, with the document they were all read in.
@@ -4793,25 +4814,30 @@ const declared = request.selectors.join(",");
 // the label over a box no press would reach (`CLICK_BODY`'s own test), in that
 // box's place, and the outermost element that shows a pointer its surroundings
 // do not, has words, and neither stands inside a declared control nor holds one.
-const plainControls = () => {
+const plainControls = (roots, controls) => {
   const vw = window.innerWidth, vh = window.innerHeight;
   const pointer = (el) => getComputedStyle(el).cursor === "pointer";
   const reached = (el) => {
-    const r = el.getBoundingClientRect();
-    const top = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
-    return hittable(el) && (top === el || el.contains(top));
+    const r = zcBox(el);
+    return hittable(el) && zcStandsIn(zcHit(r.left + r.width / 2, r.top + r.height / 2), el);
+  };
+  const holders = new Set();
+  for (const one of controls) for (let at = zcAround(one); at && !holders.has(at); at = zcAround(at)) holders.add(at);
+  const within = (el) => {
+    for (let at = zcAround(el); at; at = zcAround(at)) if (at.matches(declared)) return true;
+    return false;
   };
   const plain = [], replaced = new Set();
   let scanned = 0;
-  for (const el of document.body ? document.body.querySelectorAll("*") : []) {
+  for (const el of roots.flatMap((root) => root === document && !root.body ? [] : [...(root.body || root).querySelectorAll("*")])) {
     if ((scanned += 1) > request.scanCap) break;
-    const r = el.getBoundingClientRect();
+    const r = zcBox(el);
     if (!(r.width > 0 && r.height > 0)) continue;
     if (r.bottom <= 0 || r.right <= 0 || r.top >= vh || r.left >= vw) continue;
     if (el.matches(declared)) continue;
     const named = zcMarkTag(el) === "label" ? el.control : null;
     const wanted = named ? zcMarkBox(named) && !named.matches(":disabled") && !reached(named)
-      : pointer(el) && !pointer(el.parentElement) && !el.closest(declared) && !el.querySelector(declared);
+      : pointer(el) && !pointer(zcAround(el)) && !within(el) && !holders.has(el);
     if (!wanted || !hittable(el)) continue;
     const words = zcMarkName(el);
     if (!words || words.length > request.plainWordCap) continue;
@@ -4822,45 +4848,58 @@ const plainControls = () => {
 };
 // Whether a person could hit the element at its centre.
 const hittable = (el) => {
-  const r = el.getBoundingClientRect();
+  const r = zcBox(el);
   const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
   if (!(r.width > 0 && r.height > 0 && cx >= 0 && cy >= 0 && cx < window.innerWidth && cy < window.innerHeight)) return false;
-  const top = document.elementFromPoint(cx, cy);
-  return !!top && (top === el || el.contains(top) || top.contains(el));
+  // What is around a frame is on top where the frame's own edge cuts the element off.
+  const top = zcHit(cx, cy);
+  return !!top && (zcStandsIn(top, el) || (top.ownerDocument === el.ownerDocument && zcStandsIn(el, top)));
 };
-const readPass = () => {
-  const { plain, replaced } = plainControls();
-  const seen = [...document.querySelectorAll(declared), ...plain].filter((el) => !replaced.has(el))
-    .sort((one, other) => one.compareDocumentPosition(other) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1);
+// The page's order: on one ground the document's own, and what a host or a
+// frame holds stands right after it.
+const inOrder = (one, other) => {
+  const path = (el) => { const at = [el]; for (let up = zcHolder(el); up; up = zcHolder(up)) at.unshift(up); return at; };
+  const [a, b] = one.getRootNode() === other.getRootNode() ? [[one], [other]] : [path(one), path(other)];
+  let at = 0;
+  while (a[at] && a[at] === b[at]) at += 1;
+  if (!a[at] || !b[at]) return a.length - b.length;
+  return a[at].compareDocumentPosition(b[at]) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1;
+};
+const readPass = (roots) => {
+  const controls = roots.flatMap((root) => [...root.querySelectorAll(declared)]);
+  const { plain, replaced } = plainControls(roots, controls);
+  const seen = [...controls, ...plain].filter((el) => !replaced.has(el)).sort(inOrder);
   const vw = window.innerWidth, vh = window.innerHeight;
   const faces = [];
   const fields = [];
   for (const el of seen) {
     if (el.matches && el.matches('[contenteditable="false"]')) continue;
-    const r = el.getBoundingClientRect();
+    const r = zcBox(el);
     if (!(r.width > 0 && r.height > 0)) continue;
     if (r.bottom <= 0 || r.right <= 0 || r.top >= vh || r.left >= vw) continue;
     const face = zcMarkFace(el);
     const hit = hittable(el);
     face.hit = hit;
     const field = hit ? zcFieldFacts(el, request) : null;
-    if (field) {
-      face.field = field.facts;
-      face.valueDigest = field.digest;
-      fields.push([el, field.digest]);
+    if (field) face.field = field.facts;
+    // Inside a frame every control is pinned to the frame's page.
+    if (field || (hit && el.ownerDocument !== document)) {
+      face.valueDigest = zcValueDigest(el);
+      fields.push([el, face.valueDigest]);
     }
     faces.push(face);
   }
-  return { faces, fields, observed: zcObserved(request),
+  return { faces, fields, observed: zcObserved(request, roots),
     viewport: { width: vw, height: vh, dpr: window.devicePixelRatio || 1 } };
 };
 const changes = new MutationObserver(() => {});
-changes.observe(document, { subtree: true, childList: true, characterData: true, attributes: true });
 let answer = null;
 for (let pass = 0; pass < 2 && answer === null; pass += 1) {
+  const roots = zcRoots();
+  for (const root of roots) changes.observe(root, { subtree: true, childList: true, characterData: true, attributes: true });
   changes.takeRecords();
   const epoch = zcEpoch();
-  const read = readPass();
+  const read = readPass(roots);
   const moved = changes.takeRecords().length > 0 || zcEpoch() !== epoch
     || read.fields.some(([el, digest]) => zcValueDigest(el) !== digest);
   if (!moved) {

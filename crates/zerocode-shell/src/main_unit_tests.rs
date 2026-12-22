@@ -7532,7 +7532,7 @@ fn browser_marks_number_only_what_a_person_could_hit_in_document_order() {
         "only the hittable controls are numbered, in document order"
     );
     // The page-side walk reads the core's markable selectors, tests each
-    // centre against elementFromPoint (the obscured-element rule of
+    // centre against what is on top there (the obscured-element rule of
     // a-mark-presses-only-what-a-person-could-hit), and marks the hit flag.
     let body = cmd::browser::BROWSER_MARKS_BODY;
     assert!(
@@ -7540,8 +7540,8 @@ fn browser_marks_number_only_what_a_person_could_hit_in_document_order() {
         "the walk queries the selectors it was handed"
     );
     assert!(
-        body.contains("document.elementFromPoint(cx, cy)")
-            && body.contains("top === el || el.contains(top) || top.contains(el)"),
+        body.contains("const top = zcHit(cx, cy);")
+            && body.contains("return !!top && (zcStandsIn(top, el) || "),
         "the walk keeps only what a person could hit at the centre"
     );
     assert!(body.contains("face.hit = hit"));
