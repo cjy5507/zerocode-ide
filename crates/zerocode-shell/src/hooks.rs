@@ -1942,13 +1942,14 @@ fn agent_launch_env_with_lock_inner(
     };
     let runtime = crate::codex_accounts::runtime_home(local_data_root);
     let mut record = crate::codex_accounts::read_runtime_record(&runtime);
-    if record.account.is_none() {
-        let store = crate::codex_accounts::read_store(config_root);
-        if zerocode_core::codex_account::active_account(&store.accounts, &store.selection).is_some()
-        {
-            let _ = crate::codex_accounts::materialize(config_root, local_data_root);
-            record = crate::codex_accounts::read_runtime_record(&runtime);
-        }
+    let store = crate::codex_accounts::read_store(config_root);
+    let chosen = zerocode_core::codex_account::active_account(&store.accounts, &store.selection);
+    // The list is written before the login is put in the shared home. Where the
+    // two part — the app ended in between, or that home could not be written —
+    // the launch goes by the list.
+    if record.account.as_ref() != chosen.map(|account| &account.id) {
+        let _ = crate::codex_accounts::materialize(config_root, local_data_root);
+        record = crate::codex_accounts::read_runtime_record(&runtime);
     }
     if record.account.is_some() {
         // A managed account is active. Its auth was already materialized into
@@ -3246,6 +3247,39 @@ pub(crate) mod tests {
         assert!(
             env.iter().any(|(key, _)| key == "CODEX_HOME"),
             "the picked Codex account did not reach the launch: {env:?}"
+        );
+    }
+
+    /// The app ended after the list took a new choice and before its login was
+    /// put in the shared home. The next launch puts it there: it ran as the
+    /// account of before for as long as nobody chose again.
+    #[test]
+    fn a_launch_goes_by_the_chosen_codex_account_and_not_by_the_last_one_put() {
+        let root = tempfile::tempdir().expect("local data root");
+        let system_home = tempfile::tempdir().expect("system home");
+        select_a_managed_codex_account(root.path());
+        let runtime = crate::codex_accounts::runtime_home(root.path());
+        let before = r#"{"OPENAI_API_KEY":"before"}"#;
+        crate::codex_accounts::write_runtime_record(
+            &runtime,
+            &crate::codex_accounts::CodexRuntimeAuth {
+                version: 1,
+                account: Some("account-before".to_string()),
+                written: Some(before.to_string()),
+            },
+        );
+        let held = runtime.join(crate::codex_accounts::AUTH_FILE);
+        std::fs::write(&held, before).expect("the last account's login");
+
+        drop(agent_launch_env_with_lock_inner(
+            root.path(),
+            root.path(),
+            "codex",
+            Some(system_home.path()),
+        ));
+        assert_eq!(
+            std::fs::read_to_string(&held).expect("the shared home"),
+            r#"{"OPENAI_API_KEY":"selected"}"#
         );
     }
 

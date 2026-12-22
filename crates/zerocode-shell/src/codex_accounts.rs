@@ -386,6 +386,16 @@ fn materialize_with(
     Ok(())
 }
 
+/// Put the login of the account `id`, just made or signed in to again, in the
+/// shared home when that account is the chosen one. That home is otherwise not
+/// touched: with the machine's own login chosen it can hold one somebody made
+/// inside a pane, which is theirs.
+fn put_if_chosen(config_root: &Path, store: &CodexAccountStore, id: &str) {
+    if store.selection.active.as_deref() == Some(id) {
+        let _ = materialize_into(config_root, &resolve_runtime_home(config_root));
+    }
+}
+
 pub fn read_store(config_root: &Path) -> CodexAccountStore {
     account_store::read(&store_file(config_root))
 }
@@ -586,11 +596,12 @@ pub fn add_account(
     let id = account_store::new_id(ID_LETTER, now);
     let home = account_home(local_data_root, &id).ok_or("계정을 저장할 위치를 찾지 못했습니다")?;
     let result = add_into(config_root, program, &id, &home, now);
-    if result.is_err() {
+    match &result {
+        Ok(store) => put_if_chosen(config_root, store, &id),
         // The account directory, not just the home inside it.
-        let _ = std::fs::remove_dir_all(home.parent().unwrap_or(&home));
-    } else {
-        let _ = materialize(config_root, local_data_root);
+        Err(_) => {
+            let _ = std::fs::remove_dir_all(home.parent().unwrap_or(&home));
+        }
     }
     result
 }
@@ -726,7 +737,7 @@ pub fn relogin_account(
     let taken = run_login(program, &attempt).and_then(|()| take_login(config_root, id, &attempt));
     let _ = std::fs::remove_dir_all(&attempt);
     let store = taken?;
-    let _ = materialize_into(config_root, &resolve_runtime_home(config_root));
+    put_if_chosen(config_root, &store, id);
     Ok(store)
 }
 
@@ -825,8 +836,11 @@ pub fn remove_account(
         && Path::new(&gone.home_dir) == mine
         && let Some(owned) = mine.parent()
     {
-        // A login that would not go keeps its row, and the refusal says so.
-        account_store::remove_if_present(&mine.join(AUTH_FILE), "로그인 파일을")?;
+        // A login that would not go keeps its row, and the refusal says so. The
+        // app may have ended before a sign-in again was taken in.
+        for login in [&mine, &owned.join(account_store::PENDING_LOGIN_DIR)] {
+            account_store::remove_if_present(&login.join(AUTH_FILE), "로그인 파일을")?;
+        }
         let _ = std::fs::remove_dir_all(owned);
     }
     let chosen = store.selection.active.as_deref() == Some(id);
@@ -834,10 +848,10 @@ pub fn remove_account(
         store.selection.active = None;
     }
     write_store(config_root, &store)?;
-    // Another account's login that will not go in is not this removal failing.
-    let shared = materialize(config_root, local_data_root);
-    if chosen {
-        shared?;
+    // The shared home holds the login of the one chosen, or still this one's.
+    let shared = runtime_home(local_data_root);
+    if chosen || read_runtime_record(&shared).account.as_deref() == Some(id) {
+        materialize_into(config_root, &shared)?;
     }
     Ok(store)
 }
@@ -1110,6 +1124,55 @@ mod tests {
         let left = remove_account(root.path(), root.path(), "acct-2").expect("removed");
         assert_eq!(left.accounts.len(), 1);
         assert_eq!(left.selection.active.as_deref(), Some("acct-1"));
+    }
+
+    /// With the machine's own login chosen, the shared home can hold one that
+    /// somebody made inside a pane, and that login is theirs. Changing an
+    /// account nobody runs as leaves it there.
+    #[cfg(unix)]
+    #[test]
+    fn an_account_that_is_not_chosen_changes_without_touching_the_shared_home() {
+        let root = tempfile::tempdir().expect("a data root");
+        let login = auth_fixture("account-one", "2026-09-17T02:48:26Z", "at-old");
+        let (home, runtime) = one_selected_account(root.path(), &login);
+        let mut store = read_store(root.path());
+        store.selection.active = None;
+        write_store(root.path(), &store).expect("the machine's own login");
+        let theirs = auth_fixture("account-three", "2026-09-18T02:48:26Z", "at-theirs");
+        std::fs::create_dir_all(&runtime).expect("runtime home");
+        std::fs::write(runtime.join(AUTH_FILE), &theirs).expect("a login made in a pane");
+        let shared = || std::fs::read_to_string(runtime.join(AUTH_FILE)).ok();
+
+        let cli = crate::test_host::fake_program(
+            root.path(),
+            "codex",
+            &format!(
+                "cp '{}' \"$CODEX_HOME/{AUTH_FILE}\"",
+                home.join(AUTH_FILE).display()
+            ),
+        );
+        relogin_account(root.path(), &cli.to_string_lossy(), "acct-1").expect("signed in again");
+        assert_eq!(shared(), Some(theirs.clone()));
+        remove_account(root.path(), root.path(), "acct-1").expect("removed");
+        assert_eq!(shared(), Some(theirs));
+    }
+
+    /// A login file that will not go keeps its row: with the row gone, nothing
+    /// says the login is still there.
+    #[test]
+    fn a_login_that_will_not_go_keeps_its_row() {
+        for held in [MANAGED_HOME_DIR, account_store::PENDING_LOGIN_DIR] {
+            let root = tempfile::tempdir().expect("a data root");
+            let login = auth_fixture("account-one", "2026-09-17T02:48:26Z", "at-old");
+            let (home, _) = one_selected_account(root.path(), &login);
+            let stuck = home.with_file_name(held).join(AUTH_FILE);
+            let _ = std::fs::remove_file(&stuck);
+            // A folder is what removing a file never takes, on any system.
+            std::fs::create_dir_all(&stuck).expect("in the login's place");
+
+            remove_account(root.path(), root.path(), "acct-1").expect_err(held);
+            assert_eq!(read_store(root.path()).accounts.len(), 1, "{held}");
+        }
     }
 
     /// The browser was still signed in as somebody else: the row keeps its own
