@@ -49,6 +49,9 @@
 //!    its colour read to its insert. Code holding a terminal lock must not
 //!    reach the palette — the pump never does.
 //!
+//! 5. **The answer ring is called under no lock** — on a shell's reader
+//!    thread — and `Cadence::wake` takes only its own.
+//!
 //! # Exit removal
 //!
 //! Removal on exit goes through [`TerminalRegistry::remove_exact`], which
@@ -60,7 +63,7 @@
 //! replacement's entry with a dead shell's evidence.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use zerocode_lane::{PtyHandle, PtyTransport};
 
@@ -110,6 +113,9 @@ const LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(1);
 #[derive(Default)]
 pub struct TerminalRegistry {
     held: Mutex<HashMap<TermId, HeldTerminal>>,
+    /// Whom each shell tells when the answer to a write is in
+    /// ([`PtyTransport::on_answer`]).
+    answered: OnceLock<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl TerminalRegistry {
@@ -119,10 +125,19 @@ impl TerminalRegistry {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Set the callback every shell taken in from now on is given. The first
+    /// one set is the one kept.
+    pub fn on_answer(&self, ring: Arc<dyn Fn() + Send + Sync>) {
+        let _ = self.answered.set(ring);
+    }
+
     /// Take a shell into the pool. A previous holder of the same id — the
     /// float's respawn — is replaced, and the replaced shell ends when its
     /// last observer lets go of it.
-    pub fn insert(&self, term: TermId, pty: PtyHandle) {
+    pub fn insert(&self, term: TermId, mut pty: PtyHandle) {
+        if let Some(ring) = self.answered.get() {
+            pty.on_answer(Arc::clone(ring));
+        }
         self.map().insert(term, Arc::new(Mutex::new(pty)));
     }
 
@@ -293,6 +308,7 @@ impl TerminalPalette {
 #[cfg(test)]
 mod tests {
     use super::{TerminalPalette, TerminalRegistry, lock_pty};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc::{Receiver, Sender, channel};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -379,6 +395,12 @@ mod tests {
         fn write_input(&mut self, bytes: &[u8]) -> Result<(), PtyTransportError> {
             self.written.lock().unwrap().push(bytes.to_vec());
             Ok(())
+        }
+
+        /// Rings as soon as it is given the callback, so a test counts the
+        /// shells that were given it.
+        fn on_answer(&mut self, ring: Arc<dyn Fn() + Send + Sync>) {
+            ring();
         }
 
         fn resize(&mut self, _rows: u16, _cols: u16) -> Result<(), PtyTransportError> {
@@ -566,6 +588,25 @@ mod tests {
             capacity,
             "the refill handed the buffer's capacity back, so every round pays \
              for a fresh one"
+        );
+    }
+
+    #[test]
+    fn every_shell_taken_into_the_pool_is_given_the_answer_ring() {
+        let registry = TerminalRegistry::default();
+        let given = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&given);
+        registry.on_answer(Arc::new(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+        }));
+
+        let _ = FakeTransport::quiet(&registry, 1);
+        assert_eq!(given.load(Ordering::SeqCst), 1, "a new shell got no ring");
+        let _ = FakeTransport::quiet(&registry, 1);
+        assert_eq!(
+            given.load(Ordering::SeqCst),
+            2,
+            "the shell that took another's id got no ring"
         );
     }
 

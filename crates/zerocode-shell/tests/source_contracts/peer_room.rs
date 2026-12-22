@@ -30,9 +30,9 @@ fn the_mail_pass_asks_the_rooms_budget_before_any_road_points() {
 
 /// Each command the person's typing, committed text and paste arrive by
 /// renews the room's budget through the one door, with the hand its own call
-/// says made it — read off the page's headers by Tauri, or said by the Rust
-/// terminal window's line (t-124579); that door asks whose hand it was before
-/// it renews — so an agent's press of a window button renews nothing.
+/// says made it, read off the page's headers by Tauri; that door asks whose
+/// hand it was before it renews — so an agent's press of a window button
+/// renews nothing.
 #[test]
 fn the_persons_input_commands_renew_the_room_only_for_the_persons_hand() {
     for command in [

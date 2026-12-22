@@ -35,7 +35,6 @@ mod jev_pane_seats;
 mod keys_tauri_reads;
 mod land_batch;
 mod launch_limits;
-mod native_screen;
 mod peer_room;
 mod plain_words;
 mod pre_handin;
@@ -3175,6 +3174,14 @@ mod tests {
                 ),
             "a refused window resize must fall through to the webview road:\n{window_nudge}"
         );
+        // `set_size` takes the content's size; handing it a size with the
+        // frame in it grows the window by that frame at every start.
+        let code = strip_comments(window_nudge);
+        assert!(
+            code.contains("window_size_for_webview(&window, &webview)")
+                && !code.contains("outer_size"),
+            "the nudge must read the content size:\n{window_nudge}"
+        );
         let webview_nudge = block_after(source, "pub(super) async fn nudge_main_webview_bounds(");
         for said in [
             "boot nudge skipped ({why}): the webview is gone",
@@ -4739,12 +4746,10 @@ mod tests {
         // The bytes are the compact wire (`zerocode_pty::wire`, t-193402),
         // and JSON when a number does not fit it — the window reads both.
         let pulling = block_after(backend, "fn term_pull(");
-        let answering = block_after(backend, "fn pulled_bytes(");
         let compact = block_after(backend, "fn pulled_frames(");
         assert!(
             pulling.contains("webview.label()")
                 && pulling.contains("tauri::ipc::Response::new(pulled_frames(")
-                && answering.contains("serde_json::to_vec(&answer)")
                 && compact.contains("zerocode_pty::wire::encode(&answer)")
                 && compact.contains("serde_json::to_vec(&answer)"),
             "the pull does not answer this window's own share as bytes:\n{pulling}\n{compact}"

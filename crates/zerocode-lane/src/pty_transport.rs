@@ -5,6 +5,8 @@
 //! future SSH implementation can own its channel and terminal parser without
 //! making the registry branch on local versus remote execution.
 
+use std::sync::Arc;
+
 use zerocode_core::host::HostError;
 use zerocode_pty::{GroupPrograms, PtyError, PtyLane, Pumped, Terminal};
 
@@ -44,6 +46,11 @@ pub trait PtyTransport: Send {
 
     /// Send bytes to the hosted program.
     fn write_input(&mut self, bytes: &[u8]) -> Result<(), PtyTransportError>;
+
+    /// Call `ring` when the answer to a write is ready to pump
+    /// ([`PtyLane::on_answer`]). A transport that hears its output nowhere but
+    /// in [`Self::pump`] never calls it.
+    fn on_answer(&mut self, _ring: Arc<dyn Fn() + Send + Sync>) {}
 
     /// Resize both the hosted terminal and its parsed screen.
     fn resize(&mut self, rows: u16, cols: u16) -> Result<(), PtyTransportError>;
@@ -174,6 +181,10 @@ impl PtyTransport for PtyHandle {
         self.transport.write_input(bytes)
     }
 
+    fn on_answer(&mut self, ring: Arc<dyn Fn() + Send + Sync>) {
+        self.transport.on_answer(ring);
+    }
+
     fn resize(&mut self, rows: u16, cols: u16) -> Result<(), PtyTransportError> {
         self.transport.resize(rows, cols)
     }
@@ -246,6 +257,10 @@ impl PtyTransport for PtyLane {
 
     fn write_input(&mut self, bytes: &[u8]) -> Result<(), PtyTransportError> {
         PtyLane::write_input(self, bytes).map_err(PtyTransportError::from)
+    }
+
+    fn on_answer(&mut self, ring: Arc<dyn Fn() + Send + Sync>) {
+        PtyLane::on_answer(self, ring);
     }
 
     fn resize(&mut self, rows: u16, cols: u16) -> Result<(), PtyTransportError> {

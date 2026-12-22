@@ -12188,6 +12188,46 @@ fn the_board_popout_is_one_window_of_one_document_tied_to_the_main_one() {
     );
 }
 
+/// 처음 켠 창의 내용은 작업 영역에서 창의 테두리를 뺀 크기다. `set_size` 가
+/// 받는 것이 내용이라, 작업 영역만 한 내용에 테두리가 붙으면 창이 화면보다
+/// 커진다.
+#[test]
+fn the_first_window_fills_the_work_area_with_its_frame_inside_it() {
+    let area = WindowBounds {
+        x: 0.0,
+        y: 0.0,
+        width: 1920.0,
+        height: 1032.0,
+        maximized: false,
+    };
+    assert_eq!(
+        bounds_filling(area, (16.0, 39.0)),
+        Some(WindowBounds {
+            width: 1904.0,
+            height: 993.0,
+            ..area
+        })
+    );
+    // 작업 영역이 원점에서 시작하지 않으면 그 모서리에 선다.
+    let offset = WindowBounds {
+        x: 64.0,
+        y: 40.0,
+        ..area
+    };
+    assert_eq!(
+        bounds_filling(offset, (16.0, 39.0)),
+        Some(WindowBounds {
+            width: 1904.0,
+            height: 993.0,
+            ..offset
+        })
+    );
+    // 남는 것이 없으면 크기를 지어내지 않는다.
+    assert_eq!(bounds_filling(area, (1920.0, 39.0)), None);
+    assert_eq!(bounds_filling(area, (16.0, 1032.0)), None);
+    assert_eq!(bounds_filling(area, (1920.0, 1032.0)), None);
+}
+
 /// 저장된 자리는 쓸 수 있을 때만 되살아난다.
 ///
 /// 이 검사가 막는 것은 하나다: 모니터를 뽑고 온 사람에게 보이지 않는
@@ -12363,7 +12403,7 @@ fn the_main_window_comes_back_to_where_it_was_and_how_it_was() {
     );
     let restoring = block_after(shipped, "fn restore_main_window_bounds(");
     assert!(
-        restoring.contains("if let Some(saved) = restorable_bounds(raw,")
+        restoring.contains("restorable_bounds(raw,")
             && restoring.contains("raw.is_some_and(|bounds| bounds.maximized)")
             && restoring.contains("main.maximize()"),
         "the maximised flag rides on the rectangle passing its screen \
@@ -12376,23 +12416,31 @@ fn the_main_window_comes_back_to_where_it_was_and_how_it_was() {
             && restoring.contains("watch_window_bounds(&main, file, MAIN_MIN_SIZE);"),
         "the main window is restored once and never watched again:\n{restoring}"
     );
-    // 적힌 자리가 없으면 주 화면의 작업 영역을 채운다 — 크기만, 자리는
-    // OS 의 것 (Orca `createMainWindow.ts:248-255`).
+    // 적힌 자리가 없으면 주 화면의 작업 영역을 채운다 — 크기와 자리를 함께,
+    // 저장된 자리와 같은 길로.
     assert!(
-        restoring.contains("} else if let Some(area) = first_run_size(app) {")
-            && restoring.contains("main.set_size(tauri::LogicalSize::new(area.0, area.1))")
-            && !restoring.contains("set_position(tauri::LogicalPosition::new(area"),
-        "the first launch either ignores the display it is on, or pins a \
-         position the OS should be choosing:\n{restoring}"
+        restoring.contains(".or_else(|| first_run_bounds(app, &main))")
+            && restoring.matches(".set_size(").count() == 1
+            && restoring
+                .contains("main.set_size(tauri::LogicalSize::new(bounds.width, bounds.height))")
+            && restoring.matches(".set_position(").count() == 1
+            && restoring
+                .contains("main.set_position(tauri::LogicalPosition::new(bounds.x, bounds.y))"),
+        "the first launch either ignores the display it is on, or leaves a \
+         window that fills it wherever the OS cascades it:\n{restoring}"
     );
-    // 그 크기는 지어내지 않는다 — 주 화면을 못 읽으면 conf 가 말한 크기다.
-    let filling = block_after(shipped, "fn first_run_size(");
+    // 그 크기는 지어내지 않는다 — 테두리는 창에게 묻고, 주 화면을 못 읽으면
+    // conf 가 말한 크기다.
+    let filling = block_after(shipped, "fn first_run_bounds(");
     assert!(
         filling.contains("app.primary_monitor().ok().flatten()?")
-            && filling.contains("work_area_of(&monitor)")
+            && filling.contains("window.outer_size().ok()?")
+            && filling.contains("window.inner_size().ok()?")
+            && filling.contains("window.scale_factor().ok()?")
+            && filling.contains("bounds_filling(work_area_of(&monitor),")
             && !filling.contains("1200.0"),
-        "the first-run size invented a number instead of reading the \
-         screen or standing aside:\n{filling}"
+        "the first-run bounds invented a number instead of reading the \
+         screen and the window, or standing aside:\n{filling}"
     );
 
     // 화면은 **작업 영역**으로 잰다. 전체 화면으로 재면 메뉴 바와 독이

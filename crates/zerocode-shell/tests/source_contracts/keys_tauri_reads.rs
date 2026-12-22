@@ -361,8 +361,6 @@ fn every_backend_command_is_one_a_window_calls() {
         strip_comments(include_str!("../../../../ui/bots/bots.js")),
     ]
     .concat();
-    // The native terminal window's door, which the person keeps for it.
-    let kept = ["open_native_term"];
     let templated = code.contains("invoke(`${prefix}_${verb}`");
     let called = |name: &str| {
         ['"', '\'', '`']
@@ -386,7 +384,7 @@ fn every_backend_command_is_one_a_window_calls() {
     let mut uncalled: Vec<&str> = commands
         .keys()
         .map(String::as_str)
-        .filter(|name| !kept.contains(name) && !called(name))
+        .filter(|name| !called(name))
         .collect();
     uncalled.sort_unstable();
     assert!(
@@ -394,12 +392,6 @@ fn every_backend_command_is_one_a_window_calls() {
         "backend commands no window calls — call them or delete them:\n{}",
         uncalled.join("\n")
     );
-    for name in kept {
-        assert!(
-            commands.contains_key(name) && !called(name),
-            "`{name}` is kept as uncalled, but it is gone or a window calls it now — drop it from `kept`"
-        );
-    }
 }
 
 /// Every event the backend sends by a fixed name is one a window listens

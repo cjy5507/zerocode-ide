@@ -13,9 +13,9 @@
 
 use std::io::{ErrorKind, Read, Write};
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel, sync_channel};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
 #[cfg(not(target_os = "macos"))]
@@ -356,6 +356,34 @@ pub const INHERITED_COLOUR_OVERRIDES: &[&str] = &[
 /// type or paste and far less than a window can afford to keep per lane.
 const PENDING_INPUT_BUDGET: usize = 4 * 1024 * 1024;
 
+/// What a lane shares with its reader thread, so that the thread which hears a
+/// write's answer can say so at once rather than leave it to the next pump.
+#[derive(Default)]
+struct Answering {
+    /// The writes no queued chunk has answered. [`PtyLane::unanswered`] counts
+    /// the same writes by what has been parsed.
+    unanswered: Mutex<Unanswered>,
+    /// Whom to tell ([`PtyLane::on_answer`]).
+    ring: OnceLock<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl Answering {
+    fn unanswered(&self) -> MutexGuard<'_, Unanswered> {
+        self.unanswered
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// A chunk that arrived at `at` is queued: ring if it answers a write. The
+    /// ring runs with the lock let go.
+    fn arrived(&self, at: Instant) {
+        let answers = self.unanswered().arrived(at);
+        if answers && let Some(ring) = self.ring.get() {
+            ring();
+        }
+    }
+}
+
 /// A running child plus the screen it is drawing on.
 pub struct PtyLane {
     master: Box<dyn MasterPty + Send>,
@@ -387,6 +415,8 @@ pub struct PtyLane {
     last_output_epoch_ms: Option<i64>,
     /// The writes the child has not answered yet ([`crate::answer`]).
     unanswered: Unanswered,
+    /// The reader thread's half of the same question.
+    answering: Arc<Answering>,
     /// Every test-owned write, including automatic terminal replies.
     #[cfg(test)]
     input_tape: Vec<Vec<u8>>,
@@ -509,11 +539,18 @@ impl PtyLane {
         // A receiver that went away — the lane was dropped mid-flood — fails
         // the send and ends the thread, exactly as the closed pty does.
         let (tx, output) = sync_channel::<(Instant, Vec<u8>)>(LOCAL_OUTPUT_QUEUE_CHUNKS);
+        let answering = Arc::new(Answering::default());
+        let heard = Arc::clone(&answering);
         std::thread::spawn(move || {
             let mut buffer = [0u8; PTY_READ_CHUNK_BYTES];
             while let Some(chunk) = read_chunk(&mut reader, || waiting.now(), &mut buffer) {
                 let read = chunk.filled;
-                if tx.send((chunk.arrived, buffer[..read].to_vec())).is_err() || chunk.ended {
+                if tx.send((chunk.arrived, buffer[..read].to_vec())).is_err() {
+                    break;
+                }
+                // After the send, so a pump this wakes finds the chunk queued.
+                heard.arrived(chunk.arrived);
+                if chunk.ended {
                     break;
                 }
             }
@@ -553,6 +590,7 @@ impl PtyLane {
             last_output_at: None,
             last_output_epoch_ms: None,
             unanswered: Unanswered::default(),
+            answering,
             #[cfg(test)]
             input_tape: Vec::new(),
         })
@@ -645,9 +683,21 @@ impl PtyLane {
     /// and every write after that reports it.
     pub fn write_input(&mut self, bytes: &[u8]) -> Result<(), PtyError> {
         let sent = Instant::now();
+        // Before the bytes can leave: the reader thread may queue their answer
+        // before this call returns.
+        self.answering.unanswered().sent(sent);
         self.queue_input(bytes)?;
         self.unanswered.sent(sent);
         Ok(())
+    }
+
+    /// Call `ring` on the reader thread once the first output to arrive after a
+    /// write ([`Self::write_input`]) is queued for [`Self::pump`]: once for
+    /// each such answer, not for each chunk, so output nobody wrote for rings
+    /// nothing. The thread reads nothing while `ring` runs, so it must not
+    /// block. The first callback given is the one kept.
+    pub fn on_answer(&mut self, ring: Arc<dyn Fn() + Send + Sync>) {
+        let _ = self.answering.ring.set(ring);
     }
 
     /// Hand bytes to the writer thread: a person's write
@@ -2438,6 +2488,60 @@ mod answer_tests {
             None,
             "an answered write is still waiting"
         );
+    }
+
+    fn pump_until(lane: &mut PtyLane, text: &str) {
+        let deadline = Instant::now() + PATIENCE;
+        while !shows(lane, text) && Instant::now() < deadline {
+            lane.pump();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(shows(lane, text), "the child never printed {text}");
+    }
+
+    /// The reader thread rings when a write's answer is queued — before any
+    /// pump has looked — once however many chunks follow, again for the next
+    /// write, and never for output nobody wrote for.
+    #[test]
+    fn an_answered_write_rings_once_and_output_nobody_wrote_for_rings_nothing() {
+        let mut lane = spawned(
+            "stty raw -echo; printf EARLY; head -c 1; \
+             for i in 1 2 3; do sleep 0.2; printf more$i; done; head -c 1; sleep 5",
+        );
+        let (ring, rings) = std::sync::mpsc::channel();
+        lane.on_answer(std::sync::Arc::new(move || {
+            let _ = ring.send(());
+        }));
+        pump_until(&mut lane, "EARLY");
+        assert!(rings.try_recv().is_err(), "output nobody wrote for rang");
+
+        lane.write_input(b"k").expect("the child takes input");
+        rings
+            .recv_timeout(PATIENCE)
+            .expect("the answer to a write never rang");
+        assert!(
+            lane.pump().answered,
+            "the ring came before the answer was queued for the pump"
+        );
+        pump_until(&mut lane, "more3");
+        assert!(
+            rings.try_recv().is_err(),
+            "output after the answer rang for the same write again"
+        );
+
+        lane.write_input(b"j").expect("the child takes input");
+        rings
+            .recv_timeout(PATIENCE)
+            .expect("the next write's answer never rang");
+    }
+
+    #[test]
+    fn a_lane_nobody_listens_to_answers_as_before() {
+        let mut lane = spawned("stty raw -echo; printf EARLY; head -c 1; sleep 5");
+        pump_until(&mut lane, "EARLY");
+        lane.write_input(b"k").expect("the child takes input");
+        pump_until(&mut lane, "EARLYk");
+        assert_eq!(lane.pump().unanswered_since, None);
     }
 
     /// The terminal answers a program's own questions by writing to it — here

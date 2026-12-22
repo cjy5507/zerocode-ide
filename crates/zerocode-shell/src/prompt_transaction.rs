@@ -370,9 +370,8 @@ pub(crate) fn renews_the_room(hand: Option<&str>, bytes: &[u8]) -> bool {
 }
 
 /// The one door the person's input commands renew a project's room through
-/// (`term_key`, `term_text`, `term_paste`): the hand the call says made it —
-/// read off the page's own headers, or said by the Rust terminal window's
-/// line (`crate::native_screen`) — and the bytes it wrote.
+/// (`term_key`, `term_text`, `term_paste`): the hand the call says made it,
+/// read off the page's own headers, and the bytes it wrote.
 pub(crate) fn renew_the_room(
     hand: crate::computer_use::self_surface::Hand<'_>,
     term: TermId,
