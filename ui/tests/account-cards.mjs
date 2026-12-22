@@ -202,7 +202,7 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
       said[code] = { out: out.says, dead: dead.says, ...(one.own && { own: own(one).name }) };
       window[one.held] = { accounts: [], can_add: true };
       await open();
-      said[code].none = note();
+      if (one.own) said[code].none = note();
       window[one.held] = { accounts: [], can_add: false };
       await open();
       said[code].noProgram = note().replace(one.program, "…");
@@ -351,11 +351,24 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
     every(own, (row) => row.name === own.claude.name && row.says === "own@example.test · Acme" && !row.chosen && !row.alarmed),
     JSON.stringify(own),
   );
+  const follow = (one) => own[one.id].note.replaceAll(one.program, "·");
   ok(
-    "what a pick does to the panes already open is one sentence under every card whose panes follow it, with the program's own name in it",
-    WITH_OWN.every((one) => own[one.id].note.includes(one.program)) &&
-      new Set(WITH_OWN.map((one) => own[one.id].note.replace(one.program, "·"))).size === 1,
+    "what a pick does to the panes already open is one sentence under every card whose panes follow it, with the program's own name in it, and Codex's says what its own home keeps back",
+    WITH_OWN.every((one) => own[one.id].note.includes(one.program) && follow(one).startsWith(own.claude.note.replaceAll("claude", "·"))) &&
+      own.codex.note.includes("이 기계의 로그인") && !own.claude.note.includes("이 기계의 로그인"),
     JSON.stringify(own),
+  );
+
+  const empty = await onEach(async (one) => {
+    window[one.held] = { accounts: [], can_add: true };
+    await window.__CARD__.open();
+    return document.getElementById(`${one.card}-note`).textContent;
+  });
+  ok(
+    "an empty list says this machine's own login goes on being used only on a card that has one: agy's says how the first login is kept",
+    WITH_OWN.every((one) => empty[one.id] === empty.claude) && empty.claude.includes("이 기계의 로그인") &&
+      empty.antigravity.includes("계정 추가") && !empty.antigravity.includes("이 기계의 로그인"),
+    JSON.stringify(empty),
   );
 
   // ---- an agent's look at the card hears no address -------------------------

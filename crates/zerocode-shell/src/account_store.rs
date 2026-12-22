@@ -23,6 +23,10 @@ pub(crate) fn write(file: &Path, held: &impl Serialize) -> Result<(), String> {
     write_private(file, &text)
 }
 
+/// Refuses a login that is a row already. It names nobody: a refusal is said in
+/// a notice, and a login's address stands only in its own row.
+pub(crate) const ALREADY_ADDED: &str = "이미 추가된 계정입니다";
+
 /// The folder beside a login's own where signing in again lands, until it is
 /// known whose login came.
 pub(crate) const PENDING_LOGIN_DIR: &str = "pending-login";

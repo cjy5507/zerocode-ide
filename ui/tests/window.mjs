@@ -32361,7 +32361,10 @@ const codexAccounts = await page.evaluate(async () => {
     rows,
     count: document.getElementById("codex-account-count").textContent,
     note: document.getElementById("codex-account-note").textContent,
-    expectHint: t("settings.accounts.hint", "고른 로그인으로 새 {{program}}가 열립니다.", { program: "codex" }),
+    expectHint: [
+      t("settings.accounts.hint", "고른 로그인으로 새 {{program}}가 열립니다.", { program: "codex" }),
+      t("settings.codexAccounts.stays", "저장한 계정과 「이 기계의 로그인」 사이를 바꾸면 열려 있는 codex 판은 그대로일 수 있습니다."),
+    ].join(" "),
     // The machine's own login leads the list, is named, and cannot be removed
     // — it is not ours to delete.
     systemFirst: rows[0]?.who === t("settings.accounts.ownLogin", "이 기계의 로그인"),

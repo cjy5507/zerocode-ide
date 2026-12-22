@@ -21697,7 +21697,7 @@ mod tests {
             "the bar names an account other than its reading's own:\n{bar}"
         );
         for road in [
-            "async function applyAccountSwitch(provider, token, by = \"ask\") {",
+            "async function applyAccountSwitch(provider, token, hand = handNow()) {",
             "async function pickAccount(provider, id) {",
         ] {
             let body = block_after(window, road);
@@ -26940,10 +26940,11 @@ mod tests {
         // And the panel says when a switch takes effect — the other half of
         // the same report was a person switching accounts and testing in a
         // pane that already existed.
+        let saying = block_after(window, "function accountNote(");
         assert!(
-            window.contains("새로 여는 터미널부터"),
-            "the accounts panel stopped saying that a switch applies to new \
-             terminals only"
+            saying.contains("새 {{program}}가 열립니다")
+                && saying.contains("터미널에 입력해 켠 {{program}}는 그대로입니다"),
+            "the accounts panel stopped saying which panes a switch reaches:\n{saying}"
         );
     }
 

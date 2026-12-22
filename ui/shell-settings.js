@@ -5611,6 +5611,12 @@ const ACCOUNT_PROVIDERS = [
     apply: (token, hand) => invoke("apply_codex_account_switch", { token }, { hand }),
     seat: (row) => row.workspace_label,
     seatWord: (row) => row.workspace_label,
+    // Codex finds a conversation only in the home it was had in, and this
+    // machine's own login lives in a home of its own.
+    stays: () => t(
+      "settings.codexAccounts.stays",
+      "저장한 계정과 「이 기계의 로그인」 사이를 바꾸면 열려 있는 codex 판은 그대로일 수 있습니다.",
+    ),
     // Named when it can be named, and honest about a key login having no name
     // to give. The two buttons are the CLI's own verbs for its own home and
     // nothing more: a dead `~/.codex` token used to have no road out of this
@@ -5673,7 +5679,13 @@ const ACCOUNT_PROVIDERS = [
           { who: current.email ?? current.account_id ?? t("settings.antigravityAccounts.currentUnknown", "현재 agy 로그인") },
         );
       }
-      return accounts.length === 0 ? "" : t(
+      if (accounts.length === 0) {
+        return t(
+          "settings.antigravityAccounts.none",
+          "저장된 계정이 없습니다.「계정 추가」로 agy에 로그인하면 여기에 저장됩니다.",
+        );
+      }
+      return t(
         "settings.antigravityAccounts.hint",
         "고른 계정을 agy의 기본 자격 증명 슬롯으로 전환합니다 — 전환 이후 실행하는 agy와 사용량 읽기에 적용됩니다.",
       );
@@ -5789,7 +5801,7 @@ function paintAccounts(provider) {
 /* The sentence under the list. Says the thing the list cannot: why there is no
  * button, what happens with nothing selected, or what a pick does to the panes
  * already open. */
-function accountNote({ program, note, state: { report } }) {
+function accountNote({ program, note, stays, state: { report } }) {
   if (!report.can_add) {
     return t("settings.accounts.noProgram", "{{program}}를 PATH에서 찾지 못해 계정을 추가할 수 없습니다", { program });
   }
@@ -5801,7 +5813,10 @@ function accountNote({ program, note, state: { report } }) {
   if (report.accounts.length === 0) {
     return t("settings.accounts.none", "추가된 계정이 없습니다. 이 기계의 로그인이 그대로 쓰입니다.");
   }
-  return t("settings.accounts.hint", "고른 로그인으로 새 {{program}}가 열립니다. 직접 연 판도 같은 대화로 따라갑니다(쉬는 판은 바로, 일하는 판은 턴이 끝난 뒤).", { program });
+  return [
+    t("settings.accounts.hint", "고른 로그인으로 새 {{program}}가 열립니다. 직접 연 {{program}} 판도 같은 대화로 따라갑니다(쉬는 판은 바로, 일하는 판은 턴이 끝난 뒤). 터미널에 입력해 켠 {{program}}는 그대로입니다.", { program }),
+    stays?.(),
+  ].filter(Boolean).join(" ");
 }
 
 /* The login new terminals run as, by its row's id: "" for this machine's own,

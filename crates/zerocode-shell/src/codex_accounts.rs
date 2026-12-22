@@ -606,8 +606,8 @@ fn list_added(
         return Err("로그인이 계정 정보를 남기지 않았습니다".into());
     }
     let mut store = read_store(config_root);
-    if let Some(held) = duplicate_of(&store.accounts, &identity) {
-        return Err(format!("{}은(는) 이미 추가된 계정입니다", held.label()));
+    if duplicate_of(&store.accounts, &identity).is_some() {
+        return Err(account_store::ALREADY_ADDED.into());
     }
     store.accounts.push(CodexAccount {
         id: id.to_string(),
