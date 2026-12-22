@@ -7598,7 +7598,7 @@ registerI18nCatalog("en", {
     "browser.workspace.personsStop": "Computer Use is stopped · the agent waits until you press ‘Resume’",
     "browser.workspace.pausedObserve": "Task paused · the agent continues after a fresh look",
     "browser.workspace.regrant": "Auto hand-back · this session",
-    "browser.workspace.regrantHint": "After a change with an unknown outcome, the agent continues once it looks at the page again. Closing the tab or choosing ‘Take control’ turns this off.",
+    "browser.workspace.regrantHint": "After a change with an unknown outcome, the agent continues once it looks at the page again.",
     "browser.workspace.regrantOff": "Turn off",
     "browser.workspace.regrantOffName": "Turn off auto hand-back",
     "browser.workspace.observation": "Agent control · a fresh page observation is required before input",

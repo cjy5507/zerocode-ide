@@ -43,6 +43,25 @@ export async function testBrowserRecovery(browser, origin, ok) {
         native: window.__RECOVERY_PLACE__.at(-1)?.shown };
     });
     ok("successful navigation stops retries and returns the native page", !recovered.failure && recovered.timer === null && recovered.native, JSON.stringify(recovered));
+    const moved = await page.evaluate(() => {
+      const tab = window.__RECOVERY_TAB__, bar = groupOf(tab.pane).browserView.querySelector(".browser-address");
+      const now = () => ({ url: tab.url, bar: bar.value, loading: tab.loading });
+      window.__RECOVERY_EVENT__("started");
+      window.__RECOVERY_EVENT__("moved", "http://127.0.0.1:54321/home");
+      const loading = now();
+      window.__RECOVERY_EVENT__("finished");
+      window.__RECOVERY_EVENT__("moved", "http://127.0.0.1:54321/watch?v=1");
+      const loaded = now();
+      bar.focus();
+      bar.value = "치던 주소";
+      window.__RECOVERY_EVENT__("moved", "http://127.0.0.1:54321/");
+      const typing = now();
+      bar.blur();
+      return { loading, loaded, typing };
+    });
+    ok("a page that moves within itself changes the address alone: a load goes on, and what a person types stays",
+      moved.loading.bar.endsWith("/home") && moved.loading.loading && moved.loaded.bar.endsWith("/watch?v=1")
+      && !moved.loaded.loading && moved.typing.bar === "치던 주소" && moved.typing.url.endsWith(":54321/"), JSON.stringify(moved));
     const boardCover = await page.evaluate(async () => {
       setWorkspaceBoardOpen(true);
       await browserPlacing;

@@ -2697,7 +2697,7 @@ const SEAT_OFF: &str = "seat_off";
 const NO_JUDGE: &str = "no_judge";
 const UNTIL_HELD_BEFORE: &str = "until_held_before";
 const PRESS_FAILED: &str = "press_failed";
-const STEPS_SPENT: &str = "steps_spent";
+const STEPS_SPENT: &str = walk_words::STEPS_SPENT;
 /// How a verified walk got there: the caller's `until`, by the field's name.
 const REACHED_BY_UNTIL: &str = "until";
 
@@ -2789,7 +2789,9 @@ pub(crate) fn read_walk(answer: &Value, budget: u64) -> WalkRead {
             let status = if barred == walk_words::LOW_CONFIDENCE { WalkStatus::NeedsFallback } else { WalkStatus::Stopped };
             (status, Some(why.unwrap_or(barred)))
         } else if let Some(why) = why {
-            (WalkStatus::NeedsFallback, Some(why))
+            // A press its page held for the person is no other road's to make.
+            let status = if why == walk_words::PRESS_HELD { WalkStatus::Stopped } else { WalkStatus::NeedsFallback };
+            (status, Some(why))
         } else if let Some(outcome) = outcome.filter(|outcome| outcome != zerocode_core::jev::summary::ANSWERED) {
             (WalkStatus::NeedsFallback, Some(outcome))
         } else if word(row, walk_words::CHOSEN).as_deref() == Some(GIVE_UP) {
@@ -6694,6 +6696,10 @@ printf '%s
                 WalkStatus::NeedsFallback, Some(GIVE_UP)),
             ("a guard's refusal", walk_answer(on, 0, false, None, &[walk_row(1, json!({ (walk_words::PRESSED): false, (barred): "injected", (walk_words::REASON): "injected" }))]),
                 WalkStatus::Stopped, Some("injected")),
+            ("a press held for the person", walk_answer(on, 0, false, None, &[walk_row(1, json!({ (walk_words::PRESSED): false, (walk_words::REASON): walk_words::PRESS_HELD }))]),
+                WalkStatus::Stopped, Some(walk_words::PRESS_HELD)),
+            ("done, and the until text not there", walk_answer(on, 1, false, Some(false), &[pressed(1, Some(false)), walk_row(2, json!({ (walk_words::CHOSEN): "done", (walk_words::RECHECK): false, (walk_words::REASON): walk_words::UNTIL_ABSENT }))]),
+                WalkStatus::NeedsFallback, Some(walk_words::UNTIL_ABSENT)),
             ("the clock spent", walk_answer(on, 1, false, None, &[pressed(1, None), json!({ (walk_words::ATTEMPT): 2, (walk_words::OUTCOME): "barred", (barred): "no_budget" })]),
                 WalkStatus::Stopped, Some("no_budget")),
             ("every step spent", walk_answer(on, 2, false, Some(false), &[pressed(1, Some(false)), pressed(2, Some(false))]),

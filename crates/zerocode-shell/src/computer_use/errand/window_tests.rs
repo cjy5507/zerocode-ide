@@ -511,7 +511,7 @@ fn a_walk_that_names_only_its_app_sends_the_lines_it_always_sent() {
         format!(
             "scroll --app {APP} --window-id {NAMED} --x 640 --y 400 --direction down --no-screenshot --json --background"
         ),
-        format!("click --mark {button} --look <look> --background"),
+        format!("click --mark {button} --look <look> --json --background"),
         format!("set-value --mark {field} --look <look> --value {QUERY} --json --background"),
         format!(
             "press-key --app {APP} --window-id {NAMED} --key Return --no-screenshot --json --background"
@@ -567,8 +567,10 @@ fn a_walk_whose_window_closes_ends_there_and_goes_to_no_other() {
 
 /// The helper's word for a window that closed under a request is also its word
 /// for one that moved (`window_stale`), so the walk looks at that window once
-/// more before it says which: gone, by the reason of its own; moved, by the
-/// refusal it always gave. That look is the walk's last line either way.
+/// more before it says which: gone, by the reason of its own, and that look is
+/// the walk's last line. Moved, a press or an entry that sent nothing is chosen
+/// afresh on a new look, once; any other line ends the walk with the refusal it
+/// always gave.
 #[test]
 fn a_window_that_closes_under_a_line_is_told_from_one_that_moved() {
     for under in [
@@ -584,8 +586,23 @@ fn a_window_that_closes_under_a_line_is_told_from_one_that_moved() {
             let mut desk = Windows::new(0, Comes::Stale { under, closed });
             let mut script = searching(&desk);
             script.retain(|word| word != "focus_next");
+            // Scroll, the button, the entry, the Return: the refused one is
+            // answered again on the new look.
+            let again = match under {
+                ComputerMethod::Click => Some(1),
+                ComputerMethod::SetValue => Some(2),
+                _ => None,
+            };
+            if let Some(at) = again {
+                script.insert(at, script[at].clone());
+            }
             let (said, _) = walk(&mut desk, &["--window-id", "72", "--background"], script);
             desk.kept_to_the_named_window(&case);
+            if again.is_some() && !closed {
+                assert_eq!(said[walk_words::REACHED], true, "{case}: {said}");
+                assert_eq!(desk.lines(verb).count(), 2, "{case}: {:?}", desk.script());
+                continue;
+            }
             let refused = desk
                 .sent
                 .iter()
@@ -608,6 +625,21 @@ fn a_window_that_closes_under_a_line_is_told_from_one_that_moved() {
             }
         }
     }
+}
+
+/// A walk that names only its app reads the same refusal by its code: a press
+/// its window moved under is chosen afresh on a new look, too.
+#[test]
+fn a_walk_that_names_only_its_app_chooses_an_unsent_press_afresh() {
+    let under = ComputerMethod::Click;
+    let closed = false;
+    let mut desk = Windows::new(usize::MAX, Comes::Stale { under, closed });
+    let mut script = searching(&desk);
+    script.retain(|word| word != "focus_next");
+    script.insert(1, script[1].clone());
+    let (said, _) = walk(&mut desk, &["--background"], script);
+    assert_eq!(said[walk_words::REACHED], true, "{said}");
+    assert_eq!(desk.lines("click").count(), 2, "{:?}", desk.script());
 }
 
 /// A look that answers for another window than the one asked for, or that
@@ -638,8 +670,8 @@ fn a_look_of_another_window_ends_the_walk_before_anything_is_pressed() {
 /// The page changes inside the named window, and the guards a walk always had
 /// hold: a Return is not offered once the field the entry was made in is not
 /// the one now showing, and a press the door refuses because its mark is no
-/// longer that control ends the walk. The window is still there, so neither
-/// is said to be a window that is gone.
+/// longer that control is chosen afresh once, and refused again ends the walk.
+/// The window is still there, so neither is said to be a window that is gone.
 #[test]
 fn a_page_that_changes_in_the_named_window_refuses_what_was_judged_on_the_old_one() {
     let given = ["--window-id", "72", "--background"];
@@ -656,13 +688,14 @@ fn a_page_that_changes_in_the_named_window_refuses_what_was_judged_on_the_old_on
     assert_ne!(last_row(&said)[walk_words::REASON], walk_words::WINDOW_LOST);
 
     let mut desk = Windows::new(0, Comes::ChangesUnderAPress);
-    let script = searching(&desk);
-    let (said, _) = walk(&mut desk, &given, script);
+    let button = searching(&desk).remove(1);
+    let (said, _) = walk(&mut desk, &given, vec![button; 3]);
     desk.kept_to_the_named_window("changed under a press");
+    assert_eq!(desk.lines("click").count(), 2, "{:?}", desk.script());
     assert_eq!(desk.sent.last().expect("a line").argv[0], "click");
     let row = last_row(&said);
     assert_eq!(row[walk_words::PRESSED], false, "{said}");
-    assert_ne!(row[walk_words::REASON], walk_words::WINDOW_LOST, "{said}");
+    assert_eq!(row[walk_words::REASON], walk_words::CONTROL_MOVED, "{said}");
 }
 
 /// `--drive` brings the app forward with `activate`, which takes no window

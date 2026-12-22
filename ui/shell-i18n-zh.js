@@ -7587,7 +7587,7 @@ registerI18nCatalog("zh", {
     "browser.workspace.personsStop": "电脑操作已停止 · 代理会等到你按下“继续”",
     "browser.workspace.pausedObserve": "任务已暂停 · 代理重新查看页面后继续",
     "browser.workspace.regrant": "自动交回 · 本次会话",
-    "browser.workspace.regrantHint": "即使变更结果不明，代理重新查看页面后也会继续。关闭标签页或选择“由我操作”会关闭此功能。",
+    "browser.workspace.regrantHint": "即使变更结果不明，代理重新查看页面后也会继续。",
     "browser.workspace.regrantOff": "关闭",
     "browser.workspace.regrantOffName": "关闭自动交回",
     "browser.workspace.observation": "代理控制 · 输入前需要重新观察页面",

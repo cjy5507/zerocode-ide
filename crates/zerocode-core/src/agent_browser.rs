@@ -32,7 +32,7 @@ use crate::computer_use_protocol::ProviderError;
 use crate::computer_use_protocol::keys::{
     ChordWrites, KeyChord, Modifier, Platform, parse_key_spec,
 };
-use crate::computer_use_protocol::marks::{Pin, pin_broken};
+use crate::computer_use_protocol::marks::{PIN_BROKEN_SAID, Pin, pin_broken};
 use crate::computer_use_protocol::render::Rect;
 
 /// The shim's name on every pane's PATH — the word a recipe line starts with
@@ -391,7 +391,8 @@ pub const BROWSER_VERBS: [BrowserVerb; 22] = [
     changes_page(verb("close", 1, 1, BROWSER_DOOR_BUDGET_MS)),
     changes_page(verb("viewport", 2, 2, BROWSER_CALLBACK_DEADLINE_MS)),
     act_verb("scroll", 2, 2, BROWSER_CALLBACK_DEADLINE_MS),
-    changes_page(check_verb("find", 2, 2, BROWSER_CALLBACK_DEADLINE_MS)),
+    // `find <label> <text> [--count]`.
+    changes_page(check_verb("find", 2, 3, BROWSER_CALLBACK_DEADLINE_MS)),
     verb("diagnose", 1, 2, BROWSER_CALLBACK_DEADLINE_MS),
     // `marks <label> [--ax] [--json]` numbers the controls a person could hit
     // or reads the native Chromium Accessibility Tree (`--ax`); the picture
@@ -485,6 +486,8 @@ fn label_and_json(argv: &[String], verb: &str) -> Result<(String, bool), String>
 /// `marks` page script walks (document order) and the same vocabulary the
 /// desktop marks' `MARK_ROLES` speak, said in the browser's own words. One
 /// list, here and nowhere else: a new markable kind is a row of this table.
+/// A control that declares no kind is numbered beside these by what the page
+/// shows of it (the page script's `plainControls`).
 pub const BROWSER_MARKABLE: &[&str] = &[
     "a[href]",
     "button",
@@ -498,8 +501,18 @@ pub const BROWSER_MARKABLE: &[&str] = &[
     "[role=checkbox]",
     "[role=radio]",
     "[onclick]",
+    "[ng-click]",
+    "[data-ng-click]",
     "[contenteditable]",
 ];
+
+/// The most elements a look goes through for the controls that declare no
+/// kind ([`BROWSER_MARKABLE`] names the ones that do).
+pub const BROWSER_PLAIN_SCAN_CAP: usize = 20_000;
+
+/// The most characters such a control may say: a longer box is something to
+/// read, and its words would crowd a question's other controls out.
+pub const BROWSER_PLAIN_WORD_CAP: usize = 200;
 
 /// How far a mark's control may have shifted between the look and the press
 /// before its pin refuses it (CSS pixels) — the browser's echo of the
@@ -1311,6 +1324,10 @@ pub fn page_press(chord: &KeyChord, platform: Platform) -> Option<PagePress> {
     })
 }
 
+/// The flag that has `find` count the words the page shows and touch nothing:
+/// no highlight, no scroll. A walk's `--until` is asked with it.
+pub const FIND_COUNT_FLAG: &str = "--count";
+
 /// The flag that asks for a page whole.
 pub const READ_FULL_FLAG: &str = "--full";
 
@@ -1615,9 +1632,10 @@ pub const BROWSER_FIELD_HEADINGS: &[&str] = &["legend", "h1", "h2", "h3", "h4", 
 /// never shortens it.
 pub const BROWSER_SETTLE_MS: u64 = 250;
 
-/// The most a look waits for a document that is still being parsed, before it
-/// answers the page as it stands: a press on a link can be followed into a page
-/// whose controls have not arrived yet. A page already parsed waits nothing.
+/// The most a look waits for a document that is still being parsed, or for a
+/// frame's page still on its way, before it answers the page as it stands: a
+/// press on a link can be followed into a page whose controls have not arrived
+/// yet. A page already parsed waits nothing.
 pub const BROWSER_PARSE_WAIT_MS: u64 = 2_000;
 
 /// How long a page's document must stand still to be settled: fifty
@@ -1862,7 +1880,7 @@ pub fn look_still_holds(
         return Err(ProviderError::new(
             crate::computer_use_protocol::error_code::ELEMENT_NOT_FOUND,
             format!(
-                "element {} was read in another document (the page was replaced since that look); look again with `{BROWSER_CLI} marks`",
+                "element {} was read in another document (the page was replaced {PIN_BROKEN_SAID}); look again with `{BROWSER_CLI} marks`",
                 mark.mark
             ),
         ));
@@ -1873,7 +1891,7 @@ pub fn look_still_holds(
         return Err(ProviderError::new(
             crate::computer_use_protocol::error_code::ELEMENT_NOT_FOUND,
             format!(
-                "element {} holds another value than its look read (it changed since that look); look again with `{BROWSER_CLI} marks`",
+                "element {} holds another value than its look read (it changed {PIN_BROKEN_SAID}); look again with `{BROWSER_CLI} marks`",
                 mark.mark
             ),
         ));
@@ -2201,7 +2219,7 @@ pub fn usage() -> String {
         "  zerocode-browser type <label> <css> --value-stdin",
         "                                             값은 stdin에서 — 비밀번호 칸에 쓰는 유일한 길 (setter만, 되읽기 없음)",
         "  zerocode-browser press <label> <key> [css]",
-        "                                             키 하나를 keydown→keypress→keyup으로 (이름은 zerocode-computer press-key와 같음: enter·tab·escape·left|right|up|down·shift+tab·cmdorctrl+a·한 글자) — css가 있으면 그 요소에 먼저 초점, 없으면 지금 초점을 가진 요소에; 글자를 쓰는 키는 비밀번호 칸에서 거절",
+        "                                             키 하나를 keydown→keypress→keyup으로 (이름은 zerocode-computer press-key와 같음: enter·tab·escape·left|right|up|down·shift+tab·cmdorctrl+a·한 글자) — css가 있으면 그 요소에 먼저 초점, 없으면 지금 초점을 가진 요소에; 글자를 쓰는 키는 비밀번호 칸에서 거절. 한 줄 칸의 enter는 사람의 Enter처럼 그 칸의 양식을 제출(녹화를 다시 걷는 recipe-run에서는 키만)",
         "  zerocode-browser click <label> --at <x>,<y>",
         "                                             screenshot 사진의 픽셀 좌표를 누름 — 번호가 없는 캔버스(웹 스프레드시트의 칸)용; 배율·확대·스크롤은 페이지가 맞춤",
         "  zerocode-browser wait <label> <css> [timeout-ms]",
@@ -2224,7 +2242,8 @@ pub fn usage() -> String {
         "                                             판 크기: mobile-s|mobile-m|mobile-l|tablet|laptop|laptop-l|desktop 또는 WxH",
         "  zerocode-browser scroll <label> <css|top|bottom|page-up|page-down|dx,dy>",
         "                                             스크롤 뒤 좌표",
-        "  zerocode-browser find <label> <text>  페이지에서 찾기 — {count,index}",
+        "  zerocode-browser find <label> <text> [--count]",
+        "                                             페이지에서 찾아 칠하고 그 자리로 스크롤 — {count,index} (--count: 화면에 보이는 글에서 세기만 — 칠하지도 스크롤하지도 않고, 링크나 줄바꿈으로 나뉜 문장도 셈)",
         "  zerocode-browser diagnose <label> [--json]",
         "                                             왜 안 되는지 한 문단: 죽음 → 문서 4xx/5xx → 이름 게이팅 → 로그인 벽 → API 실패 → 스크립트 오류 → 이상 없음",
         "",
@@ -3120,6 +3139,7 @@ printf 'ok\n200'
             &["read", "b", "main"],
             &["read", "b", READ_FULL_FLAG],
             &["find", "b", "RCPT-"],
+            &["find", "b", "RCPT-", FIND_COUNT_FLAG],
             &["wait", "b", "#done"],
             &["wait", "b", "#done", "500"],
             &["type", "b", "#amount", "10"],

@@ -3990,6 +3990,16 @@ pub(super) async fn computer_loop(
                             .get(zerocode_core::computer_use::WALK_UNWATCHED_PARAM)
                             .and_then(serde_json::Value::as_bool)
                             .unwrap_or(false);
+                        let asking = if unwatched {
+                            Asking::Unwatched
+                        } else {
+                            Asking::HandBack
+                        };
+                        // A goal walk chooses its own presses: its page's are
+                        // guarded as its desktop's are. A recipe's were
+                        // written down, and only a job's are.
+                        let guards_pages = unwatched
+                            || command.method == zerocode_core::computer_use::ComputerMethod::Walk;
                         // One set of roads for both walks: a recipe's steps
                         // and a goal walk's presses reach a screen the same
                         // way, so neither can acquire a road of its own.
@@ -4002,29 +4012,32 @@ pub(super) async fn computer_loop(
                                         evidence.as_deref(),
                                         step,
                                         logged,
-                                        if unwatched {
-                                            Asking::Unwatched
-                                        } else {
-                                            Asking::HandBack
-                                        },
+                                        asking,
                                         cwd.as_deref().map(Path::new),
                                     )
                                 }
                                 zerocode_core::computer_recipe::RecipeTool::Browser => {
-                                    let stepping = browser_step(
-                                        &app,
-                                        pane.as_deref(),
-                                        dir.as_deref(),
-                                        step,
-                                        logged,
+                                    let stepping = computer_use::confirm::recorded(
+                                        command.method
+                                            != zerocode_core::computer_use::ComputerMethod::Walk,
+                                        browser_step(
+                                            &app,
+                                            pane.as_deref(),
+                                            dir.as_deref(),
+                                            step,
+                                            logged,
+                                        ),
                                     );
                                     // The browser's presses have no helper
-                                    // to hand one back: on a walk nobody is
-                                    // watching the page reads the control
-                                    // before it presses (`confirm::unwatched`).
-                                    if unwatched {
+                                    // to hand one back: the page reads the
+                                    // control before it presses
+                                    // (`confirm::holding`).
+                                    if guards_pages {
                                         tauri::async_runtime::block_on(
-                                            computer_use::confirm::unwatched(stepping),
+                                            computer_use::confirm::holding(
+                                                asking.guards(computer_use::confirm::policy()),
+                                                stepping,
+                                            ),
                                         )
                                     } else {
                                         tauri::async_runtime::block_on(stepping)
@@ -5916,6 +5929,7 @@ pub(super) fn run_goal(
     // only when it did not, or when a check between its presses read it
     // absent. The one read the walk adds, asked only when `--until` was given.
     let until_before = errand::World::reached(&mut world);
+    world.until_stood(until_before);
     let walked = errand::run_with(
         mode,
         acting,
@@ -6001,10 +6015,10 @@ impl computer_use::errand::desk::Snapshots for AvdSnapshots {
 
 /// A walk's answer in words, for a caller that did not ask for JSON.
 ///
-/// The count carries a reason after it when one of the rows gave one: read
-/// alone, `0 press(es)` says "nothing on that screen was worth pressing",
-/// which is exactly what a walk under a recording seat does not mean
-/// (t-5455).
+/// The count carries after it why the walk ended there, and what to do about
+/// it: read alone, `0 press(es)` says "nothing on that screen was worth
+/// pressing", which is exactly what a walk under a recording seat does not
+/// mean (t-5455).
 pub(super) fn goal_text(said: &serde_json::Value) -> String {
     use zerocode_core::computer_use::walk_words as words;
     let pressed = said[words::PRESSED].as_u64().unwrap_or_default();
@@ -6016,10 +6030,24 @@ pub(super) fn goal_text(said: &serde_json::Value) -> String {
         .map_or_else(String::new, |window| format!(" in window {window}"));
     let why = said[words::ROWS]
         .as_array()
-        .and_then(|steps| computer_use::errand::no_press_reason(steps))
-        .map_or_else(String::new, |reason| format!(" — {reason}"));
+        .and_then(|steps| computer_use::errand::stop_reason(steps))
+        .or_else(|| {
+            let off = zerocode_core::jev::JevMode::Off.key();
+            (said[words::MODE] == off).then_some(off)
+        })
+        .filter(|reason| !reached || *reason != words::STEPS_SPENT)
+        .map_or_else(String::new, |reason| {
+            let next = computer_use::errand::stop_words(reason)
+                .map_or_else(String::new, |next| format!(" ({next})"));
+            format!(" — {reason}{next}")
+        });
+    let stood = if !reached && said[words::UNTIL_BEFORE] == serde_json::Value::Bool(true) {
+        " — the --until text was there before the walk, so it shows nothing"
+    } else {
+        ""
+    };
     format!(
-        "{goal}: {got} after {pressed} press(es){place}{why}{}",
+        "{goal}: {got} after {pressed} press(es){place}{why}{stood}{}",
         rate_limit_text(said)
     )
 }
@@ -9578,7 +9606,8 @@ fn tabs_at_card(app: &AppHandle, handoff: &computer_use::confirm::Handoff) -> Op
 /// (t-200592) — by the bar's own command, the one road that waits for the
 /// tab's requests and fences its page. The agent must still be there to take
 /// them, and no stop of the person's may stand; the card's press is not the
-/// bar's 「다시 맡기기」, so it turns no session regrant on.
+/// bar's 「다시 맡기기」, so a session regrant the person turned
+/// off stays off.
 fn hand_tabs_back(app: &AppHandle, tabs: &TurnTabs, decision: computer_use::confirm::Decision) {
     let state = app.state::<AppState>();
     let asker_here = !computer_use::caller_disconnected()
@@ -11354,6 +11383,10 @@ async fn dispatch_browser_command(
         }
         ("find", 3) => found_answer(
             cmd::browser::automate_find(app, &state, &argv[1], &argv[2], true, false).await,
+            dispatched,
+        ),
+        ("find", 4) if argv[3] == zerocode_core::agent_browser::FIND_COUNT_FLAG => found_answer(
+            cmd::browser::automate_count(app, &state, &argv[1], &argv[2]).await,
             dispatched,
         ),
         ("goto", 3) => {

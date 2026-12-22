@@ -7587,7 +7587,7 @@ registerI18nCatalog("es", {
     "browser.workspace.personsStop": "Uso del ordenador detenido · el agente espera hasta que pulses «Reanudar»",
     "browser.workspace.pausedObserve": "Tarea en pausa · el agente continúa tras volver a mirar la página",
     "browser.workspace.regrant": "Devolución automática · esta sesión",
-    "browser.workspace.regrantHint": "Tras un cambio de resultado incierto, el agente continúa en cuanto vuelve a mirar la página. Se desactiva al cerrar la pestaña o al elegir «Tomar el control».",
+    "browser.workspace.regrantHint": "Tras un cambio de resultado incierto, el agente continúa en cuanto vuelve a mirar la página.",
     "browser.workspace.regrantOff": "Desactivar",
     "browser.workspace.regrantOffName": "Desactivar la devolución automática",
     "browser.workspace.observation": "Control del agente · se requiere una nueva observación antes de introducir datos",

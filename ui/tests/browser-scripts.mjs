@@ -103,8 +103,9 @@ const KEYS = {
 /* The request `automate_marks` hands the page (cmd/browser.rs
  * `marks_request`), from the same tables. */
 export const MARKS_REQUEST = {
-  selectors: rustList(CORE, "BROWSER_MARKABLE"),
+  selectors: rustList(CORE, "BROWSER_MARKABLE"), scanCap: rustNumber(CORE, "BROWSER_PLAIN_SCAN_CAP"), plainWordCap: rustNumber(CORE, "BROWSER_PLAIN_WORD_CAP"),
   answerCap: rustNumber(DOOR, "BROWSER_CALLBACK_CAP"),
+  watch: GUEST_KEY, parseWait: rustNumber(CORE, "BROWSER_PARSE_WAIT_MS"),
   keys: KEYS,
   observed: {
     containers: rustList(CORE, "BROWSER_OBSERVED_CONTAINERS"), rows: rustList(CORE, "BROWSER_OBSERVED_ROWS"),
@@ -166,7 +167,8 @@ export const fillReadScript = (held, epoch) => formScript({ ...FORM_REQUEST, hel
 export const pressBeforeScript = () => formScript(FORM_REQUEST, need("BROWSER_PRESS_BEFORE_BODY", PRESS_BEFORE_BODY));
 export const pressAfterScript = (before) => formScript({ ...FORM_REQUEST, before }, need("BROWSER_PRESS_AFTER_BODY", PRESS_AFTER_BODY));
 /* `settle_after_press`'s script: what the page says of itself on one settle poll. */
-export const settleScript = () => doorScript({ watch: need("the settle's watch name", GUEST_KEY), busy: need("BROWSER_SETTLE_BUSY", SETTLE_BUSY).join(",") },
+export const settleScript = () => doorScript({ watch: need("the settle's watch name", GUEST_KEY), busy: need("BROWSER_SETTLE_BUSY", SETTLE_BUSY).join(","),
+  parseWait: MARKS_REQUEST.parseWait },
   `${need("BROWSER_OBSERVE_HELPERS", OBSERVE_HELPERS)}\n${need("BROWSER_SETTLE_BODY", SETTLE_BODY)}`);
 /* `inlined_eval_body`: the expression written into the script, a thenable
  * refused, `undefined` said as such. */
@@ -182,7 +184,7 @@ export const evalScript = (expression) => expression.includes(`${need("BROWSER_E
 export const clickScript = (selector) => doorScript({ selector, expect: null }, need("CLICK_BODY", CLICK_BODY));
 /* `type`: the keys road, or — for `--value-stdin` — the setter road. */
 export const typeScript = (selector, text, road, expect = null) => {
-  const request = { selector, text, road, frameSeparator: need("BROWSER_FORM_FRAME_SEPARATOR", FORM_REQUEST.frameSeparator) };
+  const request = { selector, text, road };
   // A handle inside a frame is held to the form its agent read, as a fill is: the form helpers stand under the body, with the fingerprint asked for.
   return formScript({ ...FORM_REQUEST, ...request, expect }, need("TYPE_BODY", TYPE_BODY));
 };
@@ -202,15 +204,16 @@ const selected = request.selector === null
   : zcSelect(request.selector);
 if (selected.code) return zcFail(selected.code);
 const element = selected.element;
-const visibleText = typeof element.innerText === "string" ? element.innerText : element.textContent;
 return zcEncode({ ok: true, value: {
   title: String(document.title || "").slice(0, ${READ_CAPS.title}),
   url: zcSafeUrl(location.href).slice(0, ${READ_CAPS.url}),
-  text: String(visibleText || "").slice(0, ${READ_CAPS.text}),
+  text: zcShown(element).join("\\n\\n").slice(0, ${READ_CAPS.text}),
   dom: request.selector === null ? null : zcDom(element).slice(0, ${READ_CAPS.dom})
 } });
 `);
 };
+/* `find --count` (`automate_count`): how often the page shows the words. */
+export const countScript = (text) => doorScript({ text }, need("BROWSER_COUNT_BODY", rustText(DOOR, "BROWSER_COUNT_BODY")));
 /* `wait`: one look at whether the first match a person could see is there
  * (`automate_wait` repeats it on its own clock). */
 export const waitScript = (selector) => doorScript({ selector }, `

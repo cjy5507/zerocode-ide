@@ -243,8 +243,10 @@ ladder.
   answer each value comes from. When a door refused the look at a pane, the
   one road is that pane's own door, and `ladder.report` names the code to
   report as a defect.
-- `stopped`: the person stopped it, a guard refused a screen, or the budget
-  ran out (`stepsLeft`). Stop and report as any stop. After `no_look` it is
+- `stopped`: the person stopped it, a guard refused a screen, the next press
+  pays, moves money or deletes (`press_held`: ask the person, never press it
+  by another road), or the budget ran out (`stepsLeft`). Stop and report as
+  any stop. After `no_look` it is
   also a door that refused the look at an app: `ladder.report` names the
   door's code; report it as a defect. When the person took the foreground
   from a background walk (`ladder.refusal` is `background_interrupted`), it
@@ -256,6 +258,11 @@ ladder.
   `ladder.relooked` (press by `element_index`, or by label and role). When
   `ladder.cause` is `window_lost`, zo looked at no other window: find the
   window's id again and walk with it.
+
+A walk's `reason`, in its one-line answer too: `press_held` is above;
+`control_moved` is a control that moved twice before its press, which was not
+sent, so look again and press it yourself; `until_absent` is a judge that said
+done while the `--until` text was not there, so look before you go on.
 
 Without zo's ladder — a device's walk, or `zerocode-computer walk --json`
 called directly — a look that came back with nothing ends the walk on a row

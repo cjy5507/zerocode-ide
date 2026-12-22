@@ -544,9 +544,17 @@ pub trait World {
     fn window_lost(&self) -> bool {
         false
     }
+    /// Why the last press or entry was refused with nothing sent, when its door
+    /// says so in words this walk knows: [`walk_words::PRESS_HELD`] or
+    /// [`walk_words::CONTROL_MOVED`]. A page's or a desktop app's.
+    fn press_refusal(&self) -> Option<&'static str> {
+        None
+    }
     /// Press one number down the ordinary door. `true` when the door took it;
     /// a stale pin, a host outside the recording and a shut door are all
-    /// `false`, and none of them is retried.
+    /// `false`. The press is never sent again: only a press refused for a
+    /// control that moved ([`World::press_refusal`]) has the walk look again,
+    /// once, and choose afresh.
     fn press(&mut self, mark: usize) -> bool;
     fn navigation(&self) -> &'static [Navigation] {
         &[]
@@ -1038,7 +1046,7 @@ const USE_FALLBACK: &str = zerocode_core::jev::ROUTE_USE_FALLBACK;
 
 /// The key a row carries its reason under, beside `routeUse`: why the hand
 /// never went out although the judgment named a number. Written here and read
-/// by [`no_press_reason`] alone, so the walk's rows and the words it answers
+/// by [`stop_reason`] alone, so the walk's rows and the words it answers
 /// in cannot come to spell it differently.
 pub(crate) const REASON: &str = walk_words::REASON;
 
@@ -1112,16 +1120,66 @@ const SELECTOR_KEY: &str = snapshot::SELECTOR_KEY;
 /// come to spell it two ways.
 pub const SETTLE: &str = zerocode_core::agent_emulator::EMULATOR_SETTLE_KEY;
 
-/// Why this walk pressed nothing, when one of its rows says why.
+/// Why a walk ended where it did, by its last row: the reason that row gives,
+/// else the gate that barred it, the outcome that was no answer, the
+/// judgment's own `give_up`, or its steps spent.
 ///
 /// The caller asks here rather than reading `pressed: 0` and guessing. A walk
 /// under a seat that only records is indistinguishable, from the outside,
 /// from one that found nothing to press — the shape that cost the v1.1.3
 /// measurement thirteen walks before anyone looked at the seat (t-5455).
 #[must_use]
-pub fn no_press_reason(rows: &[Value]) -> Option<&str> {
-    rows.iter()
-        .find_map(|row| row.get(REASON).and_then(Value::as_str))
+pub fn stop_reason(rows: &[Value]) -> Option<&str> {
+    let row = rows.last()?;
+    let word = |key: &str| row.get(key).and_then(Value::as_str);
+    word(REASON)
+        .or_else(|| word(BARRED))
+        .or_else(|| {
+            // A rate limit is said beside the answer, with its wait
+            // ([`RATE_LIMIT`]).
+            word(walk_words::OUTCOME).filter(|outcome| {
+                ![
+                    zerocode_core::jev::summary::ANSWERED,
+                    crate::systemone::RATE_LIMITED,
+                ]
+                .contains(outcome)
+            })
+        })
+        .or_else(|| {
+            word(walk_words::CHOSEN)
+                .filter(|chosen| *chosen == zerocode_core::screen_action::GIVE_UP)
+        })
+        .or_else(|| {
+            (row.get(walk_words::PRESSED) == Some(&Value::Bool(true))
+                && row.get(walk_words::RECHECK) != Some(&Value::Bool(true)))
+            .then_some(walk_words::STEPS_SPENT)
+        })
+}
+
+/// What the caller does about a walk that stopped for `reason`, for the ones
+/// whose word alone does not say it.
+#[must_use]
+pub fn stop_words(reason: &str) -> Option<&'static str> {
+    use crate::systemone as judge;
+    Some(match reason {
+        walk_words::PRESS_HELD => {
+            "the control says it pays, moves money or deletes; the walk leaves it to you and the person"
+        }
+        walk_words::CONTROL_MOVED => "the control kept moving; look again and press it yourself",
+        walk_words::UNTIL_ABSENT => "the judge said done, but the --until text is not there",
+        walk_words::LOW_CONFIDENCE => {
+            "the judge was not sure; look and press the next one yourself"
+        }
+        walk_words::STEPS_SPENT => "--steps N allows more",
+        walk_words::STUCK => "the screen stopped changing",
+        zerocode_core::screen_action::GIVE_UP => "the judge saw no way on from this screen",
+        judge::UNAUTHORIZED
+        | judge::INVALID_REQUEST
+        | judge::OVERLOADED
+        | judge::TRANSPORT
+        | judge::TIMEOUT => "the judge did not answer; press the next one yourself",
+        _ => return None,
+    })
 }
 
 /// What a walk came to: the rows it wrote, the report of the document's
@@ -1421,6 +1479,9 @@ fn walk(
     // The field the last entry went into, by the look's own selector for it:
     // what a Return it earned is held to once a wait stands between them.
     let mut entry_field: Option<String> = None;
+    // Whether the walk is looking again after a press refused for a control
+    // that moved: once between two presses.
+    let mut looked_again = false;
     // Whether the walk has waited out its judge's rate limit: it waits once.
     let mut rate_waited = false;
     // What an attempt a wait cut short hands the attempt that asks again.
@@ -1991,18 +2052,32 @@ fn walk(
                 note(&mut said, walk_words::CHOSEN, json!(ended));
                 note(&mut said, "routeUse", json!(USE_FALLBACK));
                 // Giving up is the judgment saying the presses so far led
-                // nowhere; `done` is it saying the opposite about a screen
-                // nothing checked, which §4 leaves out of the agreement
-                // rather than counting on the judgment's own word.
+                // nowhere; `done` is it saying the opposite, which §4 leaves
+                // out of the agreement where nothing checked it, rather than
+                // counting on the judgment's own word.
                 if choice.chosen == Chosen::GiveUp {
                     walked.agreed = Some(false);
                 }
                 if choice.chosen == Chosen::Done {
-                    // The weaker of the two ends: nothing was checked, the
-                    // judgment simply says it is there. The row says which
-                    // end it was, so evidence never reads one as the other.
-                    note(&mut said, walk_words::REACHED_BY, json!("judgment"));
-                    walked.reached = Some(true);
+                    // The caller's own condition is asked before the
+                    // judgment's word is taken: there, the walk got there;
+                    // not there, the two disagree and the walk claims
+                    // neither the end nor a mark on its presses.
+                    check_goal(world, &mut walked, &mut said);
+                    match said.get(walk_words::RECHECK).and_then(Value::as_bool) {
+                        Some(true) => {}
+                        Some(false) => {
+                            note(&mut said, REASON, json!(walk_words::UNTIL_ABSENT));
+                            walked.agreed = None;
+                        }
+                        // The weaker of the two ends: nothing was checked, the
+                        // judgment simply says it is there. The row says which
+                        // end it was, so evidence never reads one as the other.
+                        None => {
+                            note(&mut said, walk_words::REACHED_BY, json!("judgment"));
+                            walked.reached = Some(true);
+                        }
+                    }
                 }
                 walked.rows.push(row(mode, at, attempt, said));
                 return walked;
@@ -2134,6 +2209,7 @@ fn walk(
             let unverified = matches!(&went_in, Typed::Unverified { .. });
             match went_in {
                 Typed::Entered { source, chars } | Typed::Unverified { source, chars } => {
+                    looked_again = false;
                     note(&mut said, TYPED, typed_note(&source, chars));
                     tried.push(chosen);
                     pressed_so_far.push(typed_line(&legend));
@@ -2156,13 +2232,20 @@ fn walk(
                 }
                 Typed::Refused(token) => {
                     // The walk's own answer says why no value went in
-                    // ([`no_press_reason`]): no login, a wire that never
-                    // answered, a value the seat refused, a pin that broke.
-                    note(&mut said, REASON, json!(token));
+                    // ([`stop_reason`]): no login, a wire that never
+                    // answered, a value the seat refused, and of a door that
+                    // sent nothing what it said, as for any press below.
+                    let refusal = world.press_refusal();
+                    note(&mut said, REASON, json!(refusal.unwrap_or(&token)));
                     note(&mut said, TYPED, json!({ "outcome": token }));
                     note(&mut said, "routeUse", json!(USE_FALLBACK));
                     note(&mut said, walk_words::PRESSED, json!(false));
                     walked.rows.push(row(mode, at, attempt, said));
+                    if refusal == Some(walk_words::CONTROL_MOVED) && !looked_again {
+                        looked_again = true;
+                        inspecting = true;
+                        continue;
+                    }
                     return walked;
                 }
             }
@@ -2268,14 +2351,24 @@ fn walk(
                 ),
             };
             if !pressed {
+                let refusal = world.press_refusal();
                 if world.window_lost() {
                     note(&mut said, REASON, json!(walk_words::WINDOW_LOST));
+                } else if let Some(refusal) = refusal {
+                    note(&mut said, REASON, json!(refusal));
                 }
                 note(&mut said, "routeUse", json!(USE_FALLBACK));
                 note(&mut said, walk_words::PRESSED, json!(false));
                 walked.rows.push(row(mode, at, attempt, said));
+                if refusal == Some(walk_words::CONTROL_MOVED) && !looked_again {
+                    looked_again = true;
+                    // No press was made here for the next look to show nothing of.
+                    inspecting = true;
+                    continue;
+                }
                 return walked;
             }
+            looked_again = false;
             tried.push(chosen);
             pressed_so_far.push(legend);
             walked.pressed += 1;
@@ -2417,18 +2510,24 @@ fn admit_action(acting: bool, guard: Option<Guard>, said: &mut Value) -> bool {
 
 fn check_goal(world: &mut dyn World, walked: &mut Walked, said: &mut Value) -> bool {
     let reached = world.reached();
-    if let Some(reached) = reached {
-        if let Some(source) = world.check_source() {
-            for row in &mut walked.rows {
-                if row.get("checkSource").and_then(Value::as_str) != Some(source)
-                    && let Some(previous) = row
-                        .as_object_mut()
-                        .and_then(|row| row.remove(walk_words::RECHECK))
-                {
-                    row["priorOracleCheck"] =
-                        json!({ "source": row.get("checkSource"), "recheck": previous });
-                }
+    let source = world.check_source();
+    if let Some(source) = source {
+        // Another reader's verdict is set aside whatever this one answers:
+        // the walk left that reader because it could not see the screen.
+        for row in &mut walked.rows {
+            if row.get("checkSource").and_then(Value::as_str) != Some(source)
+                && let Some(previous) = row
+                    .as_object_mut()
+                    .and_then(|row| row.remove(walk_words::RECHECK))
+            {
+                row["priorOracleCheck"] =
+                    json!({ "source": row.get("checkSource"), "recheck": previous });
+                walked.agreed = None;
             }
+        }
+    }
+    if let Some(reached) = reached {
+        if let Some(source) = source {
             note(said, "checkSource", json!(source));
         }
         note(said, walk_words::RECHECK, json!(reached));

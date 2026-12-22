@@ -7587,7 +7587,7 @@ registerI18nCatalog("ja", {
     "browser.workspace.personsStop": "コンピュータ操作 停止中 · 「再開」を押すまでエージェントは待ちます",
     "browser.workspace.pausedObserve": "作業を一時停止中 · エージェントが改めて画面を確認してから続けます",
     "browser.workspace.regrant": "自動で再委任 · このセッション",
-    "browser.workspace.regrantHint": "結果の分からない変更のあとでも、エージェントが画面を改めて確認すれば続けます。タブを閉じるか「自分で操作」を選ぶとオフになります。",
+    "browser.workspace.regrantHint": "結果の分からない変更のあとでも、エージェントが画面を改めて確認すれば続けます。",
     "browser.workspace.regrantOff": "オフにする",
     "browser.workspace.regrantOffName": "自動の再委任をオフにする",
     "browser.workspace.observation": "エージェントが制御 · 入力前に新しい画面の確認が必要",

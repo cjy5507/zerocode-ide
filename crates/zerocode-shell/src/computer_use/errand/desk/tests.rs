@@ -349,6 +349,59 @@ fn background_walk_keeps_its_mode_and_stops_after_foreground_changes() {
     }
 }
 
+/// An input that was never sent is not the person changing the app in front:
+/// the walk's answer says `interrupted` of that alone. One whose answer was
+/// lost may have been heard, and nothing says the app in front held: the walk
+/// reads and sends nothing more.
+#[test]
+fn only_a_background_input_that_was_never_sent_is_not_an_interruption() {
+    let unsent = TeamAnswer {
+        exit_code: 1,
+        stdout: String::new(),
+        stderr: json!({ "ok": false, "error": {
+            "code": error_code::ELEMENT_NOT_FOUND, "message": "it moved",
+            "delivery": NOT_DELIVERED, "retry": "safe",
+        } })
+        .to_string(),
+    };
+    let lost = TeamAnswer {
+        exit_code: 1,
+        stdout: String::new(),
+        stderr: String::new(),
+    };
+    for (answer, interrupted, inputs) in [(unsent, false, 2), (lost, true, 1)] {
+        let road = Road::new(move |verb| match verb {
+            "observe" => ok(&desktop_form_answer().to_string()),
+            _ => answer.clone(),
+        });
+        let mut send = road.road();
+        let mut world = GoalWorld::new(
+            &mut send,
+            Aim::App {
+                name: "Fixture".into(),
+            },
+            Seen::default(),
+            None,
+            60_000,
+            0,
+        )
+        .background(true)
+        .given(Some("query".into()));
+        world.look().unwrap();
+        assert!(!world.press(1));
+        assert!(matches!(world.type_into(1, "Search"), Typed::Refused(_)));
+        assert_eq!(world.background_interrupted(), interrupted);
+        assert_eq!(world.look().is_none(), interrupted);
+        let sent = road.said.borrow();
+        let reached = |verbs: [&str; 2]| {
+            sent.iter()
+                .filter(|(_, argv)| verbs.contains(&argv[0].as_str()))
+                .count()
+        };
+        assert_eq!(reached(["click", "set-value"]), inputs, "{sent:?}");
+    }
+}
+
 #[test]
 fn background_field_input_keeps_its_pin_and_has_no_focus_click() {
     let road = Road::new(|verb| match verb {
@@ -557,7 +610,7 @@ fn a_desktop_walk_looks_presses_and_checks_through_the_apps_own_door() {
     // By number, never by point: the pin re-measures what it was handed.
     assert_eq!(
         road.argv(2),
-        ["click", "--mark", "1", "--look", "77249.1"],
+        ["click", "--mark", "1", "--look", "77249.1", "--json"],
         "a number is read against the look that drew it, and names no app of its own"
     );
     // The caller's own words, at no wait — the guarded path's own witness.
@@ -609,7 +662,10 @@ fn a_pane_walk_takes_the_browser_door_and_keeps_the_address_it_was_handed() {
     assert_eq!(road.tool(0), RecipeTool::Browser);
     assert_eq!(road.argv(0), ["marks", "browser-5", "--json"]);
     assert_eq!(road.argv(1), ["click", "browser-5", "--mark", "3"]);
-    assert_eq!(road.argv(2), ["find", "browser-5", "보관함"]);
+    assert_eq!(
+        road.argv(2),
+        ["find", "browser-5", "보관함", FIND_COUNT_FLAG]
+    );
 }
 
 #[test]
@@ -659,6 +715,112 @@ fn a_page_check_nobody_could_read_is_asked_once_more_and_then_unknown() {
         assert_eq!(world.reached(), reached, "{answers:?}");
         assert_eq!(asked.get(), 2, "{answers:?}");
     }
+}
+
+/// A page's refused press says which of the two the walk knows it was, by the
+/// very sentences the door refuses in; anything else stays unexplained. A page
+/// replaced since the look, or a field holding another value, was left unsent
+/// as a control that moved was: another look may hold.
+#[test]
+fn a_pages_refused_press_says_whether_its_control_moved_or_was_held() {
+    use zerocode_core::agent_browser::{
+        BrowserLookPin, BrowserMark, BrowserRemeasure, BrowserRemeasureContext, look_still_holds,
+    };
+    let mark = BrowserMark {
+        mark: 2,
+        tag: "input".into(),
+        role: "textbox".into(),
+        label: None,
+        selector: "#city".into(),
+        x: 0.0,
+        y: 0.0,
+        width: 90.0,
+        height: 30.0,
+    };
+    let pin = BrowserLookPin {
+        document_epoch: "1.5".into(),
+        value_digest: Some("0:0".into()),
+    };
+    let refusal = |y: f64, epoch: &str, value: &str| {
+        let face = BrowserRemeasure {
+            found: true,
+            tag: "input".into(),
+            role: "textbox".into(),
+            label: None,
+            x: 0.0,
+            y,
+            width: 90.0,
+            height: 30.0,
+        };
+        let now = BrowserRemeasureContext {
+            document_epoch: epoch.into(),
+            value_digest: Some(value.into()),
+        };
+        look_still_holds(&mark, &pin, &face, &now)
+            .expect_err("the look no longer holds")
+            .message
+    };
+    let moved = refusal(300.0, "1.5", "0:0");
+    let replaced = refusal(0.0, "9.5", "0:0");
+    let typed = refusal(0.0, "1.5", "3:9a1f");
+    // A held control's own words cannot pass for the other refusal.
+    let held = crate::cmd::browser::page_failure(&json!({
+        "ok": false, "code": crate::cmd::browser::HELD_PRESS, "kind": "payment", "said": moved,
+    }));
+    for (said, refusal) in [
+        (moved.as_str(), Some(walk_words::CONTROL_MOVED)),
+        (replaced.as_str(), Some(walk_words::CONTROL_MOVED)),
+        (typed.as_str(), Some(walk_words::CONTROL_MOVED)),
+        (held.as_str(), Some(walk_words::PRESS_HELD)),
+        ("페이지 자동화가 실패했습니다", None),
+    ] {
+        let mut send = |_, argv: &[String], _: &[String]| {
+            assert_eq!(argv[0], "click");
+            TeamAnswer {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: format!("zerocode-browser: {said}\n"),
+            }
+        };
+        let mut world = GoalWorld::new(
+            &mut send,
+            Aim::Pane {
+                label: "page".into(),
+            },
+            Seen::default(),
+            None,
+            60_000,
+            0,
+        );
+        assert!(!world.press(2));
+        assert_eq!(world.press_refusal(), refusal, "{said}");
+    }
+}
+
+/// The caller's text, there before the walk began, shows nothing until a
+/// check finds it gone.
+#[test]
+fn a_text_that_stood_before_the_walk_shows_nothing_until_it_goes() {
+    let counts = RefCell::new(vec![1u64, 1, 0, 1].into_iter());
+    let mut send = |_, _: &[String], _: &[String]| {
+        ok(&json!({ "count": counts.borrow_mut().next() }).to_string())
+    };
+    let mut world = GoalWorld::new(
+        &mut send,
+        Aim::Pane {
+            label: "page".into(),
+        },
+        Seen::default(),
+        Some("Done".into()),
+        60_000,
+        0,
+    );
+    let before = world.reached();
+    assert_eq!(before, Some(true));
+    world.until_stood(before);
+    assert_eq!(world.reached(), None, "still there: it says nothing");
+    assert_eq!(world.reached(), Some(false));
+    assert_eq!(world.reached(), Some(true), "it went and came back");
 }
 
 #[test]
@@ -1344,11 +1506,22 @@ fn a_pixel_inspection_adds_ocr_to_the_next_look_and_to_independent_success_check
 #[cfg(target_os = "macos")]
 #[test]
 fn switching_readers_does_not_count_an_existing_pixel_result_as_a_new_success() {
+    let drawn = std::cell::Cell::new(true);
     let mut send = |_, argv: &[String], _: &[String]| {
         if argv[0] == "observe" {
             ok(&desktop_form_answer().to_string())
         } else if argv.iter().any(|word| word == "--ocr") {
-            ok("{}")
+            if drawn.get() {
+                ok("{}")
+            } else {
+                TeamAnswer {
+                    exit_code: 1,
+                    stdout: String::new(),
+                    stderr: json!({ "error": { "code":
+                        zerocode_core::computer_use_protocol::error_code::TIMEOUT } })
+                    .to_string(),
+                }
+            }
         } else {
             refused()
         }
@@ -1374,16 +1547,27 @@ fn switching_readers_does_not_count_an_existing_pixel_result_as_a_new_success() 
     walked.rows.push(earlier);
     assert!(world.navigate(Navigation::ReadPixels));
     world.look().unwrap();
-    let mut current = json!({});
-    assert!(super::super::check_goal(
-        &mut world,
-        &mut walked,
-        &mut current
-    ));
-    assert_eq!(world.until_before(Some(false)), Some(true));
+    assert_eq!(walked.agreed, Some(false));
+    let mut check = |drawn_now: bool, walked: &mut super::super::Walked| {
+        drawn.set(drawn_now);
+        let mut row = json!({});
+        let reached = super::super::check_goal(&mut world, walked, &mut row);
+        (reached, row)
+    };
+    // The text the new reader finds may have stood all along: no arrival, and
+    // the blind reader's "not there" is no mark on the presses either.
+    let (reached, row) = check(true, &mut walked);
+    assert!(!reached);
+    assert!(row.get("recheck").is_none(), "{row}");
+    assert_eq!(walked.agreed, None);
     assert!(walked.rows[0].get("recheck").is_none());
     assert_eq!(walked.rows[0]["priorOracleCheck"]["recheck"], false);
-    assert_eq!(current["checkSource"], "ocr");
+    // Gone and back, it came of the walk.
+    assert!(!check(false, &mut walked).0);
+    let (reached, row) = check(true, &mut walked);
+    assert!(reached);
+    assert_eq!(row["checkSource"], "ocr");
+    assert_eq!(world.until_before(Some(false)), Some(true));
 }
 
 #[cfg(target_os = "macos")]
@@ -1920,6 +2104,71 @@ fn a_given_value_is_spent_by_its_entry_and_the_next_entry_asks_the_writer() {
         memory.contains("London") && !memory.contains("Reykjavik"),
         "{memory}"
     );
+}
+
+/// A field that moved between the look and its press took nothing: the walk
+/// looks again, once, and types into it where it stands now, as it presses any
+/// control that moved. A second refusal in a row, or any other, ends it.
+#[test]
+fn a_field_that_moved_is_looked_at_once_more_and_typed_into() {
+    let moved = zerocode_core::computer_use_protocol::marks::pin_broken(1).message;
+    let other = "페이지 자동화가 실패했습니다".to_string();
+    for (refusals, clicks, typed, reason) in [
+        (vec![&moved], 2, 1, walk_words::STEPS_SPENT),
+        (vec![&moved, &moved], 2, 0, walk_words::CONTROL_MOVED),
+        (vec![&other], 1, 0, PRESS_REFUSED),
+    ] {
+        let page = a_page_with_a_field("doc-1", "", "#destination");
+        let left = RefCell::new(refusals.iter());
+        let sent = RefCell::new(Vec::<String>::new());
+        let mut send = |_: RecipeTool, argv: &[String], _: &[String]| {
+            let verb = argv[0].as_str();
+            sent.borrow_mut().push(verb.to_string());
+            match verb {
+                "marks" => ok(&page),
+                "click" => match left.borrow_mut().next() {
+                    Some(said) => TeamAnswer {
+                        exit_code: 1,
+                        stdout: String::new(),
+                        stderr: format!("zerocode-browser: {said}\n"),
+                    },
+                    None => ok("{}"),
+                },
+                "type" => ok("{}"),
+                _ => refused(),
+            }
+        };
+        let mut world = GoalWorld::new(
+            &mut send,
+            Aim::Pane {
+                label: "browser-9".into(),
+            },
+            Seen::default(),
+            None,
+            60_000,
+            0,
+        )
+        .given(Some("Reykjavik".into()))
+        .remembering(memory());
+        let mut judge = FakeJudge::saying(vec![entry(1), entry(1)]);
+        let walked = run(Mode::On, true, &goal(2), &mut judge, &mut world);
+        let count = |verb: &str| sent.borrow().iter().filter(|one| *one == verb).count();
+        assert_eq!(
+            (count("click"), count("type"), walked.typed),
+            (clicks, typed, typed),
+            "{refusals:?}"
+        );
+        assert_eq!(
+            super::super::stop_reason(&walked.rows),
+            Some(reason),
+            "{refusals:?}"
+        );
+        assert_eq!(
+            walked.rows[0][TYPED]["outcome"],
+            json!(PRESS_REFUSED),
+            "{refusals:?}"
+        );
+    }
 }
 
 /// An entry that was refused entered nothing, so the caller's text is still
@@ -2792,7 +3041,7 @@ fn a_page_press_that_settles_later_hands_back_the_page_it_left_and_its_next_look
                 BROWSER_SETTLE_LATER_FLAG
             ]),
             words(&["marks", "browser-9", "--json"]),
-            words(&["find", "browser-9", "Step 4 of 4"]),
+            words(&["find", "browser-9", "Step 4 of 4", FIND_COUNT_FLAG]),
         ],
         "the settled page's look is the next step's: no third read of it"
     );
@@ -2925,7 +3174,7 @@ fn a_page_press_that_left_its_legend_settled_before_it_answered_and_holds_nothin
                 "1",
                 BROWSER_SETTLE_LATER_FLAG
             ]),
-            words(&["find", "browser-9", "Step 4 of 4"]),
+            words(&["find", "browser-9", "Step 4 of 4", FIND_COUNT_FLAG]),
             words(&[
                 "click",
                 "browser-9",

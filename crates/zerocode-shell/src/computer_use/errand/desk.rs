@@ -36,13 +36,13 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use zerocode_core::agent_browser::{
-    BROWSER_SETTLE_KEY, BROWSER_SETTLE_LATER_FLAG, TYPE_VALUE_FLAG, WORKSPACE_LOOK_UNANSWERED,
-    settle_said_ready, settle_unheard,
+    BROWSER_SETTLE_KEY, BROWSER_SETTLE_LATER_FLAG, FIND_COUNT_FLAG, TYPE_VALUE_FLAG,
+    WORKSPACE_LOOK_UNANSWERED, settle_said_ready, settle_unheard,
 };
 use zerocode_core::computer_recipe::{RecipeTool, recipe_line_holds_ms};
 use zerocode_core::computer_use::{
     DOOR_UNREACHED, EMULATOR_PREVIEW_FLAG, EmulatorPlatform, FLOW_BASELINE_PROBE_MS, WALK_WAIT_MS,
-    walk_words,
+    refusal_delivery, walk_words,
 };
 use zerocode_core::computer_use_protocol::error_code;
 use zerocode_core::computer_use_protocol::marks::{ITEMS_KEY, LOOK_ID_KEY};
@@ -311,6 +311,36 @@ fn unnumbered(said: &Value) -> Missed {
     }
 }
 
+/// Why a door left a press or an entry unsent: by the clause its sentence
+/// carries — a held control's own words ride in its sentence, so that clause is
+/// read first — or, of a desktop's that answers in JSON, by its code for a
+/// control or a window that is not as the look saw it, where it says another
+/// try is safe.
+fn left_unsent(answer: &TeamAnswer) -> Option<&'static str> {
+    let said = &answer.stderr;
+    if said.contains(zerocode_core::computer_use::WALK_HELD_PRESS_SAID) {
+        return Some(walk_words::PRESS_HELD);
+    }
+    let moved = said.contains(zerocode_core::computer_use_protocol::marks::PIN_BROKEN_SAID)
+        || answer_envelope(&answer.stdout, said).is_some_and(|said| {
+            let word = |at: &str| said.pointer(at).and_then(Value::as_str);
+            word("/error/retry") == Some("safe")
+                && matches!(
+                    word("/error/code"),
+                    Some(error_code::ELEMENT_NOT_FOUND | error_code::WINDOW_STALE)
+                )
+        });
+    moved.then_some(walk_words::CONTROL_MOVED)
+}
+
+/// Whether a door says of a refusal that it came before any input was sent. A
+/// lost answer, a timeout or a code that does not say may have been heard.
+fn never_sent(answer: &TeamAnswer) -> bool {
+    answer.exit_code != 0
+        && answer_envelope(&answer.stdout, &answer.stderr)
+            .is_some_and(|said| refusal_delivery(&said) == NOT_DELIVERED)
+}
+
 fn read_unjudged(
     road: &mut impl FnMut(RecipeTool, &[String], &[String]) -> TeamAnswer,
     tool: RecipeTool,
@@ -402,13 +432,15 @@ impl Aim {
                 mark.to_string(),
             ],
             // No `--app`: a mark already names its own app, window and
-            // element, and the door refuses a press that names one again.
+            // element, and the door refuses a press that names one again. In
+            // JSON, the only answer that carries a refusal's code.
             Self::App { .. } => vec![
                 "click".to_string(),
                 "--mark".to_string(),
                 mark.to_string(),
                 "--look".to_string(),
                 look.to_string(),
+                JSON_FLAG.to_string(),
             ],
         }
     }
@@ -422,7 +454,12 @@ impl Aim {
                 argv.extend(["--text".into(), until.into()]);
                 argv
             }
-            Self::Pane { label } => vec!["find".to_string(), label.clone(), until.to_string()],
+            Self::Pane { label } => vec![
+                "find".to_string(),
+                label.clone(),
+                until.to_string(),
+                FIND_COUNT_FLAG.to_string(),
+            ],
             Self::App { name } => vec![
                 "wait-for".to_string(),
                 "--app".to_string(),
@@ -669,9 +706,19 @@ pub struct GoalWorld<'a, Road> {
     window: Option<u64>,
     /// Whether the last act was refused because that window was not found.
     window_lost: bool,
+    /// Why the last press or entry was left unsent ([`World::press_refusal`]).
+    press_refusal: Option<&'static str>,
+    /// Whether the caller's text has been there since before the walk: it
+    /// shows nothing until a check finds it gone.
+    until_stood: bool,
 }
 
 impl<'a, Road> GoalWorld<'a, Road> {
+    /// What the caller's own check said before the walk's first look.
+    pub fn until_stood(&mut self, before: Option<bool>) {
+        self.until_stood = before == Some(true);
+    }
+
     pub fn until_before(&self, original: Option<bool>) -> Option<bool> {
         if self.pixels {
             self.pixel_baseline.flatten()
@@ -749,6 +796,8 @@ impl<'a, Road> GoalWorld<'a, Road> {
             missed: None,
             window: None,
             window_lost: false,
+            press_refusal: None,
+            until_stood: false,
         }
     }
 
@@ -922,10 +971,13 @@ impl<'a, Road> GoalWorld<'a, Road> {
                 .is_some_and(|seen| shows_field(seen, &earned.field))
     }
 
-    fn note_background(&mut self, answer: Option<&Value>) {
-        if self.background && !self.may_borrow_desktop {
-            self.background_interrupted |= answer
-                .and_then(|answer| answer.pointer("/action/background/foregroundUnchanged"))
+    /// An input that may have been sent must say that the app in front held.
+    /// One its door never sent left that app alone and has no receipt to give.
+    fn note_background(&mut self, answer: &TeamAnswer) {
+        if self.background && !self.may_borrow_desktop && !never_sent(answer) {
+            self.background_interrupted |= answer_value(answer)
+                .as_ref()
+                .and_then(|said| said.pointer("/action/background/foregroundUnchanged"))
                 != Some(&Value::Bool(true));
         }
     }
@@ -999,16 +1051,13 @@ impl<'a, Road> GoalWorld<'a, Road> {
         // in the screen it settles on, so a walk that got there looks no more.
         let mut argv = self.aim.press_argv(mark, &self.look);
         self.earned = None;
+        self.press_refusal = None;
         if self.background_interrupted {
             return false;
         }
         self.ensure_drive_activated();
         self.background_argv(&mut argv);
         self.drive_argv(&mut argv, true);
-        if self.window.is_some() {
-            // The door says a refusal's code only in JSON.
-            argv.push(JSON_FLAG.into());
-        }
         if let (Aim::Phone { .. }, Some(until)) = (&self.aim, &self.until) {
             argv.extend(["--text".to_string(), until.clone()]);
         }
@@ -1032,9 +1081,12 @@ impl<'a, Road> GoalWorld<'a, Road> {
         self.kept = None;
         self.unsettled = None;
         let answer = (self.road)(self.aim.tool(), &argv, &argv);
-        self.note_window(&answer);
+        let lost = self.note_window(&answer);
+        if answer.exit_code != 0 && !lost && !matches!(self.aim, Aim::Phone { .. }) {
+            self.press_refusal = left_unsent(&answer);
+        }
         let said = answer_value(&answer);
-        self.note_background(said.as_ref());
+        self.note_background(&answer);
         self.settled = said.as_ref().and_then(|said| {
             Some(Settled {
                 note: said
@@ -1077,6 +1129,79 @@ impl<'a, Road> GoalWorld<'a, Road> {
             }
         }
         answer.exit_code == 0
+    }
+
+    /// Whether the caller's text is on the screen now, whenever it came there.
+    fn until_seen(&mut self) -> Option<bool>
+    where
+        Road: FnMut(RecipeTool, &[String], &[String]) -> TeamAnswer,
+    {
+        if self.background_interrupted {
+            return None;
+        }
+        let until = self.until.clone()?;
+        // A page's press that settled before it answered (t-9876) counted no
+        // words: a page asks `find`, as ever.
+        if self.settled.is_some() && matches!(self.aim, Aim::Phone { .. }) {
+            // The press waited for its screen to stop changing and counted
+            // the caller's words in the tree it stopped on: found there, the
+            // walk got there and looks no more.
+            if self.counted.is_some_and(|count| count > 0) {
+                return Some(true);
+            }
+            // Not found in the walk alone: the look the next step takes is
+            // the screen to count them in — only its grid finds some
+            // elements — so it is taken now, counted by the check's own rule
+            // and kept for that step: one tree read where a `find` read the
+            // same screen again (946 ms a step, t-6350).
+            let mut argv = self.aim.look_argv();
+            argv.extend(["--text".to_string(), until]);
+            let answer = read_unjudged(self.road, self.aim.tool(), &argv);
+            let said = answer_value(&answer);
+            let count = said
+                .as_ref()
+                .and_then(|said| said.get(crate::emulator::checks::COUNT_KEY)?.as_u64());
+            self.kept = said.as_ref().and_then(|said| screen_of(&self.aim, said));
+            return Some(count.is_some_and(|count| count > 0));
+        }
+        let mut argv = self.aim.reached_argv(&until);
+        self.window_argv(&mut argv);
+        self.background_argv(&mut argv);
+        self.workspace_argv(self.aim.tool(), &mut argv);
+        if self.pixels && matches!(self.aim, Aim::App { .. }) {
+            argv.extend(["--ocr".into(), JSON_FLAG.into()]);
+        }
+        if matches!(self.aim, Aim::Pane { .. }) {
+            // A page being replaced may not answer one `find`: it is asked
+            // once more, and a count nobody read is unknown, not zero.
+            let mut count = || {
+                answer_value(&read_unjudged(self.road, self.aim.tool(), &argv))?
+                    .get("count")?
+                    .as_u64()
+            };
+            return count().or_else(&mut count).map(|count| count > 0);
+        }
+        let answer = read_unjudged(self.road, self.aim.tool(), &argv);
+        if matches!(self.aim, Aim::App { .. }) {
+            if answer.exit_code == 0 {
+                Some(true)
+            } else if self.pixels {
+                let error = serde_json::from_str::<Value>(answer.stderr.trim())
+                    .or_else(|_| serde_json::from_str::<Value>(answer.stdout.trim()))
+                    .ok()?;
+                (error.pointer("/error/code").and_then(Value::as_str)
+                    == Some(zerocode_core::computer_use_protocol::error_code::TIMEOUT))
+                .then_some(false)
+            } else {
+                Some(false)
+            }
+        } else {
+            Some(
+                answer_value(&answer)
+                    .and_then(|value| value.get("count").and_then(Value::as_u64))
+                    .is_some_and(|count| count > 0),
+            )
+        }
     }
 
     /// The same world, able to save and load the device it is aimed at — an
@@ -1199,13 +1324,20 @@ where
             self.warmed = true;
         }
         if self.pixels && self.pixel_baseline.is_none() {
-            self.pixel_baseline = Some(self.reached());
+            self.until_stood = false;
+            let before = self.reached();
+            self.until_stood(before);
+            self.pixel_baseline = Some(before);
         }
         Some(screen)
     }
 
     fn window_lost(&self) -> bool {
         self.window_lost
+    }
+
+    fn press_refusal(&self) -> Option<&'static str> {
+        self.press_refusal
     }
 
     fn missed(&mut self) -> Missed {
@@ -1362,7 +1494,7 @@ where
         let answer = (self.road)(tool, &argv, &argv);
         self.note_window(&answer);
         if action != Navigation::Wait {
-            self.note_background(answer_value(&answer).as_ref());
+            self.note_background(&answer);
         }
         answer.exit_code == 0
     }
@@ -1425,6 +1557,7 @@ where
 
     fn type_into(&mut self, mark: usize, goal: &str) -> Typed {
         self.earned = None;
+        self.press_refusal = None;
         if self.background_interrupted {
             return Typed::Refused(TYPE_REFUSED.to_string());
         }
@@ -1553,11 +1686,12 @@ where
         drop(proving);
         let proof = scope.as_ref().and_then(|_| guarded_submit::take_captured());
         drop(scope);
-        self.note_background(answer_value(&answer).as_ref());
+        self.note_background(&answer);
         if self.note_window(&answer) {
             return Typed::Refused(walk_words::WINDOW_LOST.to_string());
         }
         if answer.exit_code != 0 {
+            self.press_refusal = left_unsent(&answer);
             return Typed::Refused(TYPE_REFUSED.to_string());
         }
         if matches!(source, ValueSource::Given) {
@@ -1585,9 +1719,8 @@ where
     /// the proof of the field, and the window and document it was made in are
     /// the ones the last look read. A phone is never typed into. A page's own
     /// key road (`press`) focuses a selector and sends synthetic key events:
-    /// it pins nothing the field holds, refuses nothing when the focus moved,
-    /// and holds nothing a payment or a send would ask about first, which its
-    /// clicks do — so a Return there would be a way round the guards a press
+    /// it pins nothing the field holds and refuses nothing when the focus
+    /// moved — so a Return there would be a way round the guards a press
     /// meets, and a page never holds one.
     fn can_submit(&self) -> bool {
         self.earned
@@ -1638,7 +1771,7 @@ where
         let answer = (self.road)(tool, &argv, &argv);
         drop(outbound);
         drop(scope);
-        self.note_background(answer_value(&answer).as_ref());
+        self.note_background(&answer);
         if answer.exit_code == 0 {
             return Submitted::Sent;
         }
@@ -1648,13 +1781,8 @@ where
             .and_then(|said| said.pointer("/error/code"))
             .and_then(Value::as_str)
             .map(str::to_string);
-        // Only a refusal the door says came before any key was sent is one;
-        // a lost answer, a timeout or a code that does not say may have been
-        // heard, and is not tried again.
-        let delivery = said
-            .as_ref()
-            .map_or("unverified", zerocode_core::computer_use::refusal_delivery);
-        if delivery == NOT_DELIVERED {
+        // Anything but a key that was never sent is not tried again.
+        if never_sent(&answer) {
             Submitted::Refused {
                 reason: if self.note_window(&answer) {
                     walk_words::WINDOW_LOST
@@ -1681,72 +1809,13 @@ where
     }
 
     fn reached(&mut self) -> Option<bool> {
-        if self.background_interrupted {
-            return None;
+        let seen = self.until_seen();
+        match seen {
+            Some(true) if self.until_stood => return None,
+            Some(false) => self.until_stood = false,
+            _ => {}
         }
-        let until = self.until.clone()?;
-        // A page's press that settled before it answered (t-9876) counted no
-        // words: a page asks `find`, as ever.
-        if self.settled.is_some() && matches!(self.aim, Aim::Phone { .. }) {
-            // The press waited for its screen to stop changing and counted
-            // the caller's words in the tree it stopped on: found there, the
-            // walk got there and looks no more.
-            if self.counted.is_some_and(|count| count > 0) {
-                return Some(true);
-            }
-            // Not found in the walk alone: the look the next step takes is
-            // the screen to count them in — only its grid finds some
-            // elements — so it is taken now, counted by the check's own rule
-            // and kept for that step: one tree read where a `find` read the
-            // same screen again (946 ms a step, t-6350).
-            let mut argv = self.aim.look_argv();
-            argv.extend(["--text".to_string(), until]);
-            let answer = read_unjudged(self.road, self.aim.tool(), &argv);
-            let said = answer_value(&answer);
-            let count = said
-                .as_ref()
-                .and_then(|said| said.get(crate::emulator::checks::COUNT_KEY)?.as_u64());
-            self.kept = said.as_ref().and_then(|said| screen_of(&self.aim, said));
-            return Some(count.is_some_and(|count| count > 0));
-        }
-        let mut argv = self.aim.reached_argv(&until);
-        self.window_argv(&mut argv);
-        self.background_argv(&mut argv);
-        self.workspace_argv(self.aim.tool(), &mut argv);
-        if self.pixels && matches!(self.aim, Aim::App { .. }) {
-            argv.extend(["--ocr".into(), JSON_FLAG.into()]);
-        }
-        if matches!(self.aim, Aim::Pane { .. }) {
-            // A page being replaced may not answer one `find`: it is asked
-            // once more, and a count nobody read is unknown, not zero.
-            let mut count = || {
-                answer_value(&read_unjudged(self.road, self.aim.tool(), &argv))?
-                    .get("count")?
-                    .as_u64()
-            };
-            return count().or_else(&mut count).map(|count| count > 0);
-        }
-        let answer = read_unjudged(self.road, self.aim.tool(), &argv);
-        if matches!(self.aim, Aim::App { .. }) {
-            if answer.exit_code == 0 {
-                Some(true)
-            } else if self.pixels {
-                let error = serde_json::from_str::<Value>(answer.stderr.trim())
-                    .or_else(|_| serde_json::from_str::<Value>(answer.stdout.trim()))
-                    .ok()?;
-                (error.pointer("/error/code").and_then(Value::as_str)
-                    == Some(zerocode_core::computer_use_protocol::error_code::TIMEOUT))
-                .then_some(false)
-            } else {
-                Some(false)
-            }
-        } else {
-            Some(
-                answer_value(&answer)
-                    .and_then(|value| value.get("count").and_then(Value::as_u64))
-                    .is_some_and(|count| count > 0),
-            )
-        }
+        seen
     }
 
     fn left_ms(&mut self) -> u64 {
