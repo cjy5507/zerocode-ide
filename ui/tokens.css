@@ -2856,8 +2856,8 @@
    * extension's plan preview is drawn by its React card, not by a rule its
    * stylesheet carries (2.1.278 has none), so this is the window's scale. */
   --chat-plan-max-h: 240px;
-  --chat-dot-done: #74c991;
-  --chat-dot-failed: #c74e39;
+  --chat-dot-done: var(--signal-ready);
+  --chat-dot-failed: var(--signal-halt-ink);
   --chat-tool-bg: color-mix(in srgb, var(--ink-chalk) 4%, transparent);
   --chat-code-bg: var(--surface-raised);
   /* How tall a long block of code stands before 「전체 보기 (N줄)」: about a
@@ -3653,8 +3653,6 @@
   --chat-reach-edits-ink: var(--surface-deck);
   --chat-reach-plan: var(--ai-accent);
   --chat-reach-plan-ink: var(--surface-abyss);
-  --chat-dot-done: #3f9a5f;
-  --chat-dot-failed: #c74e39;
   --chat-tool-bg: color-mix(in srgb, var(--ink-chalk) 3%, transparent);
   --chat-code-bg: var(--background-200);
   --chat-arg-ink: var(--chat-link);

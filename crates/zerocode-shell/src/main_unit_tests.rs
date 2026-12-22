@@ -24151,7 +24151,12 @@ fn the_conversation_wears_the_extensions_own_measures() {
     // panel on purpose: the reading column is 760px, not the panel's 680px,
     // and the composer's corners are 12px, not 8px. The panel's number stays
     // pinned beside the approved one, so a panel that moves retires the entry.
-    let approved: [(&str, &str, &str); 6] = [
+    let approved: [(&str, &str, &str); 8] = [
+        // One meaning, one colour (2026-12-22, window artifact
+        // p-bd96c1f016579448): a step that went well and one that failed wear
+        // the window's own signals, not a second green and a second red.
+        ("chat-dot-done", "var(--green-900)", "#74c991"),
+        ("chat-dot-failed", "var(--signal-halt)", "#c74e39"),
         ("chat-dock-max", "760px", "680px"),
         ("chat-radius-composer", "12px", "8px"),
         // The prose reads at the person's 1.65 of 2026-11-08 (the T3 Code chat
