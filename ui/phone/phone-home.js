@@ -44,6 +44,12 @@ self.phoneTeamHome = function phoneTeamHome(context, assistant) {
     return face;
   }
 
+  // Which of the picture's three someone is, so Zero can be drawn as them.
+  function kin(id) {
+    assignPortraits();
+    return ["peach", "sage", "sky"][crops.indexOf(portraitSlots.get(id))] || "sky";
+  }
+
   function crew() {
     assignPortraits();
     const people = assistant.people();
@@ -404,5 +410,5 @@ self.phoneTeamHome = function phoneTeamHome(context, assistant) {
     draw();
   }
 
-  return { open, edit, close, badge, crew, portrait, refresh: () => room?.refresh() };
+  return { open, edit, close, kin, crew, portrait, refresh: () => room?.refresh() };
 };

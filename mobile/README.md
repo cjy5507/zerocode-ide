@@ -151,8 +151,8 @@ the file after two missed updates.
   Pairing alone selects no agent on the PC and sends it nothing. The phone
   account you used last stays open beside it.
   If the PC goes offline, messages are not rerouted to a phone account.
-- Use the account and model controls above the phone composer to change
-  the provider or its available settings. Use **Chat history** for saved
+- Tap the line under the assistant's name to change the provider or its
+  available settings. Use **Chat history** for saved
   phone conversations. Provider quotas and retention policies apply.
 
 Sign-in and phone access are separate. Forgetting a PC does not sign the
@@ -195,7 +195,7 @@ same guest can refer to the last exchange.
 - **Codex:** the ChatGPT browser and device-code options require explicit
   opt-in. Both use the ChatGPT session, not a second API key exchange.
   Only enter a device code you requested yourself, on the OpenAI page.
-  Open the model control above the composer to see the account's choices.
+  Tap the line under the assistant's name to see the account's choices.
   ChatGPT uses the Codex catalog. An OpenAI API key uses the OpenAI API
   catalog instead. Selecting a model does not send a chat message.
 - **Claude:** use an Anthropic API key on the phone. [Signing in with
@@ -232,10 +232,10 @@ and server.
 
 ### Name teammates and choose how they collaborate
 
-Tap the assistant's name above a phone conversation to open its home.
+Tap the assistant's face above a phone conversation to open its home.
 The bookshelf opens memory and naming settings. The desk shows the latest
 answer, and the table shows the team's exchanges. Use **Replay today** to
-review today's messages in this conversation. Tap the faces above the chat
+review today's messages in this conversation. Use **⋯ › Names & roles**
 to set nicknames, or clear a nickname to use the provider name.
 Tap a connection to choose how the pair works together.
 Larger teams show the selected member's connections in a list.
@@ -248,7 +248,8 @@ nicknames. Renaming someone keeps their relationships. Disconnecting an
 account, or putting another account or key in its place, clears its name
 and links. An edit takes effect on the next question.
 
-Choose a team using the people button above the composer. In Debate,
+Tap the faces above the chat to choose a team, and later to turn it on or
+off. **⋯ › Edit team** changes who is in it. In Debate,
 a teammate can respond to another member's findings. A configured partner
 with a completed report takes priority. Choosing a relationship neither
 starts a conversation nor changes participants, tool permissions or the
