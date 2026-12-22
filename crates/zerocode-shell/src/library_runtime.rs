@@ -2170,9 +2170,10 @@ fn inputs_stamp(ctx: &Context) -> Option<u64> {
 /// nobody touched since up to this build ([`skills_runtime::seed_bundled`],
 /// t-113689, t-164361), so a fresh install has them without a press, before
 /// the look that follows takes them where it keeps skills — and each present
-/// agent's team ([`seed_team`]). Under the look's own lock, so it never runs
-/// beside a look a page action started, and not while the person has paused
-/// the keeper. Whether it wrote anything.
+/// agent's team ([`seed_team`]). A copy of a skill this build no longer
+/// carries goes, unless a person changed it. Under the look's own lock, so it
+/// never runs beside a look a page action started, and not while the person
+/// has paused the keeper. Whether it changed anything.
 fn seed_bundled_skills(ctx: &Context, state: &AppState) -> bool {
     let launched = skills_runtime::window_agent_homes(state.config_root(), state.local_data_root());
     let agents = skills_runtime::installed_agents();
@@ -3827,6 +3828,51 @@ mod tests {
         std::fs::create_dir_all(&at).unwrap();
         std::fs::write(at.join("SKILL.md"), format!("---\nname: {name}\n---\n")).unwrap();
         at
+    }
+
+    /// A skill that left the bundle leaves the store before the look
+    /// ([`skills_runtime::seed_bundled`]), and the look only writes that down:
+    /// one line, no question, and a copy the person changed in an agent's own
+    /// folder neither goes nor comes back into the store.
+    #[test]
+    fn a_look_after_a_bundled_skill_was_retired_says_it_left_and_asks_nothing() {
+        const DESIGN: &str =
+            include_str!("../../zerocode-core/tests/fixtures/design-skill-6365a0010.md");
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let ctx = context_of(home.path(), data.path(), &["zo"]);
+        let store = ctx.store_skills().join("design");
+        let edited = home.path().join(".zo/skills/design");
+        for (dir, text) in [
+            (&store, DESIGN.to_string()),
+            (&edited, format!("{DESIGN}\nmine\n")),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("SKILL.md"), text).unwrap();
+        }
+        look(&ctx).unwrap();
+        assert!(read_ledger(&ctx).skills.contains_key("design"));
+        let said = read_log(&ctx).len();
+
+        let agents = vec![("zo".to_string(), "ZO".to_string())];
+        assert!(skills_runtime::seed_bundled(
+            &ctx.home,
+            &ctx.data,
+            &[],
+            &agents
+        ));
+        look(&ctx).unwrap();
+        look(&ctx).unwrap();
+        assert!(!store.exists(), "the store holds the retired skill");
+        assert!(edited.join("SKILL.md").is_file());
+        let log = read_log(&ctx);
+        let new: Vec<(&str, &str)> = log[..log.len() - said]
+            .iter()
+            .filter(|line| line.name == "design")
+            .map(|line| (line.kind.as_str(), line.who.as_str()))
+            .collect();
+        assert_eq!(new, vec![("removed", "store")]);
+        assert!(!read_ledger(&ctx).skills.contains_key("design"));
     }
 
     /// The review of v1.1.128 (P2-3): a skill folder that is a link — a

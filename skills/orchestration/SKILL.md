@@ -33,10 +33,9 @@ product.
   state or builds always gets `--worktree`; a reader that only reads gets
   `--shared` and is told not to change git state and not to build. With
   neither, `worker-start` is refused while another agent works in the team
-  leader's checkout. Count the
-  disk before you summon: one worktree that runs this repo's gate measured
-  about 10 GB, and a full disk stops the ledger itself until the window
-  restarts.
+  leader's checkout. Count the disk before you summon: a worktree that
+  builds a large Rust workspace can grow to about 10 GB, and a full disk
+  stops the ledger itself until the window restarts.
 - **Panes are where agents live.** A worker runs in a terminal pane of this
   window, and the sidebar draws the parent/child lineage.
 - **The window IS a channel.** There is a run, there are tasks, dispatch ids
@@ -61,13 +60,9 @@ calls for them.
 
 Each line is the short form of a paragraph below or in a reference file.
 
-1. **A verb's text goes in as a file** (`--prompt-file`, `--body-file`,
-   `--spec-file`, `--question-file`, `--resolution-file`, `--reason-file`,
-   `--why-file`),
-   written with a quoted heredoc. No backtick, `$(…)` or `$VAR` inside an inline
-   double-quoted text: the shell runs it before the verb sees a word.
-   A retry (the same `--retry-request`)
-   reads the file again, so do not delete the file before the answer has come.
+1. **A verb's text goes in as a file**, written with a quoted heredoc, never
+   inside double quotes. A retry (the same `--retry-request`) reads the file
+   again, so do not delete it before the answer has come.
 2. **Every verb that changes anything needs `--retry-request <name>`**, the
    same name on a retry and a new one for a new request.
 3. **Ack a delivery, then wait.** `check --ack <deliveryId>` before the next
@@ -178,11 +173,12 @@ a delivery and waits to be told it arrived; until you `--ack` it, every later
 `check` answers with that same delivery — including `check --wait`, which comes
 back instantly instead of waiting, holding a message you have already read.
 Two ways that misleads you: an old message looks like news, and real news
-queued behind it stays invisible. Ack each delivery by its id before you wait
-again. And when the ledger answers with an ERROR rather than a list, that is
-not an empty run — a watcher that parses the error as "no workers" will report
-that everyone finished at the moment the ledger died. Read the failure as a
-failure.
+queued behind it stays invisible. Once you have acted on a delivery — never
+before — `check --ack <deliveryId> --retry-request ack-<deliveryId>`, and only
+then wait again. And when the ledger answers with an ERROR rather than a list,
+that is not an empty run — a watcher that parses the error as "no workers"
+will report that everyone finished at the moment the ledger died. Read the
+failure as a failure.
 
 **Give a verb its text as a file, never inside double quotes.** `--prompt`,
 `--body`, `--spec`, `--question`, `--resolution`, `--reason` and `--why` each have a
@@ -241,15 +237,10 @@ survived, look before you re-run a mutation: `run-list`, `task-list` and
 `worker-list` cost nothing and are the difference between resuming a run and
 starting a second copy of it.
 
-## Five rules that are not optional
+## Four rules that are not optional
 
 These are the ones that cost you a run when you get them wrong.
 
-- **Acknowledge what you read.** `check` hands you a batch and hands you the
-  SAME batch again until you `check --ack <deliveryId> --retry-request
-  ack-<deliveryId>`. That is what makes a
-  coordinator recoverable — but it also means an unacknowledged batch is an
-  infinite loop. Ack after you have acted, never before.
 - **Report finishing; do not announce it twice.** As a worker, `send --type
   worker_done --retry-request done-<your task id> --body-file <file>` (the file holds
   `{"ok":true,"summary":"…"}`)
@@ -352,10 +343,10 @@ All of it is in `landing.md`.
 
 ## Worker gates and briefing template
 
-For code changes in a Rust workspace, the worker gate must include
-`cargo clippy --all-targets -- -D warnings` from the repository root, including
-test targets across the workspace. Report each gate exit code without hiding it
-behind a pipe. A package-only clippy run does not cover this gate.
+Name the project's own gate in the briefing, and have each exit code reported
+without hiding it behind a pipe. In a Rust workspace the gate includes
+`cargo clippy --all-targets -- -D warnings` from the repository root; a
+package-only run does not cover the other packages' tests.
 
 How to write a worker's briefing — the acceptance first, `zerocode-find`, the
 template to copy, and plain reports — is in `briefing.md`.

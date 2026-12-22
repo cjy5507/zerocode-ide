@@ -2,10 +2,7 @@
 
 Read this before you stop or reap a pane, when a seat is held by somebody
 else, when a worker died in a checkout of its own, and after a window
-restart. The text was moved here word for word from the former single-file
-guide.
-
-Where a paragraph below says "above" or "below", it means the whole guide, which is now split over several files: the table in `SKILL.md` says which file holds what.
+restart.
 
 ## Panes, seats and deaths
 

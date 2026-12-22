@@ -92,6 +92,12 @@ worktree, without stashing or committing another pane's changes.
 Exception: update the main checkout's release lane driver from the landed commit
 when the lane needs it; replace the file atomically (git checkout or temp + rename).
 
+# Drawing this window
+
+Read `ui/DESIGN.md` before you touch `ui/shell.css`, `ui/index.html`,
+`ui/tokens.css` or any pixel the window draws. It holds the tokens, the scales
+and the gates a change is judged by.
+
 # Windows is a build target, not a hope
 
 `cfg(windows)` / `cfg(not(unix))` code compiles nowhere on this Mac unless

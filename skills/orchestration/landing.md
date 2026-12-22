@@ -3,10 +3,7 @@
 Read this when work is neither done nor failed (folded, handed over,
 outdated), when the coordinator did a task by hand or took one over, when
 you write landing records after a merge, or when a decision has to hold a
-task. The text was moved here word for word from the former single-file
-guide.
-
-Where a paragraph below says "above" or "below", it means the whole guide, which is now split over several files: the table in `SKILL.md` says which file holds what.
+task.
 
 ## Closing work that is neither done nor failed
 

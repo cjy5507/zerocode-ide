@@ -2,10 +2,7 @@
 
 Read this before you summon: whether a worker gets a worktree, what the disk
 can bear, how zo's delegation tools reach the ledger, and how to choose the
-agent, model and effort. The text was moved here word for word from the
-former single-file guide.
-
-Where a paragraph below says "above" or "below", it means the whole guide, which is now split over several files: the table in `SKILL.md` says which file holds what.
+agent, model and effort.
 
 ## What this product actually gives you
 
@@ -30,8 +27,7 @@ nothing in the product is advice for some other product.
     `--worktree`.** This is the one that bites. Exclusive file ranges do not
     protect it: a worker given a slice of files still runs `git checkout -b`
     in the tree it is standing in, and the shared checkout moves under
-    everyone. That is a real accident from 2026-08-28, and the file ranges
-    were exclusive when it happened.
+    everyone.
   - **Builds — `cargo`, `npm` — always `--worktree`.** Not for isolation but
     for the lock and the disk: a build in the shared tree contends with your
     own on cargo's lock, and its `target/` is tens of gigabytes over a day.
@@ -39,8 +35,8 @@ nothing in the product is advice for some other product.
     `target/` inside the worktree, and `git worktree remove` takes it along.
     A target directory outside the worktree is an orphan nobody sweeps.)
   - **Count the disk in worktrees, not in workers, and count before you
-    summon.** A worktree that runs this repo's gate measured about **10 GB**
-    on 2026-08-29 — mostly `target/debug` — so two parallel builders want
+    summon.** A worktree that builds a large Rust workspace can grow to
+    about **10 GB** — mostly `target/debug` — so two parallel builders want
     20 GB that nobody warned you about. Run `df` first and multiply — and
     the ledger now does the first half of that for you: a `--worktree`
     summons is refused, before anything is written, when the volume the
