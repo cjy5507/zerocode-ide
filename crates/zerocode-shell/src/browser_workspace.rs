@@ -766,6 +766,9 @@ fn resume_of(state: &State) -> Resume {
     }
 }
 
+/// The control revision a tab opens at: nothing has moved it yet.
+const OPENED_REVISION: u64 = 1;
+
 fn next_revision(state: &mut State) -> Result<(), String> {
     state.revision = state
         .revision
@@ -832,7 +835,7 @@ impl Workspaces {
                 } else {
                     Mode::Agent
                 },
-                revision: 1,
+                revision: OPENED_REVISION,
                 in_flight: 0,
                 capturing: 0,
                 needs_observation: true,
@@ -1148,8 +1151,23 @@ impl Workspaces {
         label: &str,
         actor: Option<&str>,
     ) -> Result<Option<u64>, String> {
-        let _ = (label, actor);
-        Ok(None)
+        let (Some(workspace), Some(actor)) = (self.get(label)?, actor) else {
+            return Ok(None);
+        };
+        crate::computer_use::guard::unless_persons_stop(|| {
+            let state = workspace.lock()?;
+            if state.owner.as_deref() != Some(actor) {
+                return Err(owner_mismatch());
+            }
+            if state.mode != Mode::Agent {
+                return Err(out_of_hands(label, &state));
+            }
+            if state.seen.is_some() || state.revision != OPENED_REVISION {
+                own_look(&state, actor, label)?;
+            }
+            Ok(Some(state.revision))
+        })
+        .unwrap_or_else(|| Err(PERSONS_STOPPED.to_string()))
     }
 
     /// What the agent does after its look at a work browser came back

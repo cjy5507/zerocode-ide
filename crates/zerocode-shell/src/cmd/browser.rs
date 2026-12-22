@@ -5683,6 +5683,24 @@ pub(crate) async fn automate_click_mark_later(
     Ok((report, look))
 }
 
+/// `click <label> --text <words> [--nth <n>]`: the press by number
+/// ([`automate_click_mark`]) of the one control so named on the look the door
+/// made for it ([`press_named`]).
+pub(crate) async fn automate_click_named(
+    app: &AppHandle,
+    state: &AppState,
+    label: &str,
+    words: &str,
+    nth: Option<usize>,
+) -> Result<BrowserInputReport, BrowserRefusal> {
+    press_named(
+        || mark_named(label, words, nth),
+        |mark| automate_click_mark(app, state, label, mark),
+        || async { automate_marks(app, state, label).await.map(drop) },
+    )
+    .await
+}
+
 /// A press by name, apart from the window: `choose` names the number to press
 /// on the last look. A control that moved or changed between that look and its
 /// press — a page still arranging itself as it opens — was sent nothing, so
@@ -5699,8 +5717,22 @@ where
     L: FnOnce() -> LF,
     LF: std::future::Future<Output = Result<(), String>>,
 {
-    let _ = look;
-    press(choose().map_err(BrowserRefusal::Unsent)?).await
+    use zerocode_core::computer_use_protocol::marks::PIN_BROKEN_SAID;
+    let named = || choose().map_err(BrowserRefusal::Unsent);
+    match press(named()?).await {
+        Err(BrowserRefusal::Unsent(why)) if why.contains(PIN_BROKEN_SAID) => {}
+        answered => return answered,
+    }
+    look().await.map_err(BrowserRefusal::Unsent)?;
+    press(named()?).await
+}
+
+/// The number a name presses by on the pane's last marks.
+fn mark_named(label: &str, words: &str, nth: Option<usize>) -> Result<usize, String> {
+    let (marks, _) = recall_marks(label)?;
+    zerocode_core::agent_browser::named_mark(&marks, words, nth)
+        .map(|mark| mark.mark)
+        .map_err(|none| not_one_named(label, words, nth, &none))
 }
 
 /// Why a name pressed nothing, and the controls it is about by the numbers
@@ -5711,8 +5743,33 @@ pub(crate) fn not_one_named(
     nth: Option<usize>,
     none: &zerocode_core::agent_browser::NotOneNamed,
 ) -> String {
-    let _ = (label, words, nth, none);
-    String::new()
+    use zerocode_core::agent_browser::{BROWSER_CLI, CLICK_NTH_FLAG};
+    use zerocode_core::computer_use_protocol::marks::legend_line;
+    let named = none.named;
+    let why = match (named, nth) {
+        (0, _) if none.shown.is_empty() => {
+            return format!(
+                "이름이 「{words}」인 컨트롤이 지금 화면에 없어 누르지 않았습니다 — 화면 밖에 있으면 {BROWSER_CLI} scroll {label} page-down 뒤에 다시 보내고, 이름은 {BROWSER_CLI} marks {label}로 보세요"
+            );
+        }
+        (0, _) => format!(
+            "이름이 「{words}」인 컨트롤이 지금 화면에 없어 누르지 않았습니다 — 이 말이 든 것은 아래와 같습니다. 이름 전체를 쓰거나 --mark <n>으로 누르세요"
+        ),
+        (_, Some(nth)) => format!(
+            "이름이 「{words}」인 컨트롤은 {named}개뿐이라 {nth}번째는 누르지 않았습니다 — {CLICK_NTH_FLAG} 1~{named}이나 --mark <n>으로 고르세요"
+        ),
+        (_, None) => format!(
+            "이름이 「{words}」인 컨트롤이 {named}개라 누르지 않았습니다 — {CLICK_NTH_FLAG} 1~{named}이나 --mark <n>으로 고르세요"
+        ),
+    };
+    let lines: Vec<String> = marks_items(&none.shown)
+        .iter()
+        .filter_map(legend_line)
+        .collect();
+    format!(
+        "{why}\n{}",
+        zerocode_core::untrusted::fence(label, &lines.join("\n"), usize::MAX)
+    )
 }
 
 /// What a settle-later press answers with, apart from the window (t-9876):

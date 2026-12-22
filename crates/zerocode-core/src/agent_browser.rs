@@ -370,12 +370,13 @@ pub const BROWSER_VERBS: [BrowserVerb; 22] = [
     // `read <label> [css]` or `read <label> --full` — the same read, whole
     // when the agent says so (`parse_read`).
     verb("read", 1, 2, BROWSER_CALLBACK_DEADLINE_MS),
-    // `click <label> <css>`, `click <label> --mark <n> [--settle-later]` or
-    // `click <label> --at <x>,<y>` — the same press named by a selector, by a
-    // number the pane's last `marks` handed out, or by a point of its picture
-    // (t-70755); a press by number may leave its settle to the pane's next
-    // `marks` (t-9712).
-    act_verb("click", 2, 4, BROWSER_CALLBACK_DEADLINE_MS),
+    // `click <label> <css>`, `click <label> --mark <n> [--settle-later]`,
+    // `click <label> --at <x>,<y>` or `click <label> --text <words> [--nth
+    // <n>]` — the same press named by a selector, by a number the pane's last
+    // `marks` handed out, by a point of its picture (t-70755), or by the
+    // control's own name; a press by number may leave its settle to the pane's
+    // next `marks` (t-9712).
+    act_verb("click", 2, 5, BROWSER_CALLBACK_DEADLINE_MS),
     act_verb("type", 3, 4, BROWSER_CALLBACK_DEADLINE_MS),
     // `press <label> <key> [css]` — one key, in the desktop's own key names,
     // to the element that has the focus, or to the one a selector names,
@@ -1069,22 +1070,24 @@ fn parse_point(word: &str) -> Result<PicturePoint, String> {
         })
 }
 
-/// Read `click <label> <css>`, `click <label> --mark <n> [--settle-later]` or
-/// `click <label> --at <x>,<y>` — the arity is already checked, so this only
-/// tells the shapes apart and refuses a number that is not one, a word after
-/// the number that is not the settle's, a point that is not two whole pixels,
-/// or a selector shaped like a flag.
+/// Read `click <label> <css>`, `click <label> --mark <n> [--settle-later]`,
+/// `click <label> --at <x>,<y>` or `click <label> --text <words> [--nth <n>]`
+/// — the arity is already checked, so this only tells the shapes apart and
+/// refuses a number that is not one, a word after the number that is not the
+/// settle's, a point that is not two whole pixels, a blank name, or a selector
+/// shaped like a flag.
 pub fn parse_click(argv: &[String]) -> Result<ClickTarget, String> {
     if argv.first().map(String::as_str) != Some("click") {
         return Err(usage());
     }
-    let mark = |number: &String| {
+    let count = |number: &String, what: &str| {
         number
             .parse::<usize>()
             .ok()
-            .filter(|mark| *mark >= 1)
-            .ok_or_else(|| "a mark is a positive whole number".to_string())
+            .filter(|count| *count >= 1)
+            .ok_or_else(|| format!("{what} is a positive whole number"))
     };
+    let mark = |number: &String| count(number, "a mark");
     match (
         argv.get(2).map(String::as_str),
         argv.get(3),
@@ -1105,11 +1108,28 @@ pub fn parse_click(argv: &[String]) -> Result<ClickTarget, String> {
         (Some(CLICK_AT_FLAG), _, _) => Err(format!(
             "click {CLICK_AT_FLAG} takes one point ({BROWSER_CLI} click <label> {CLICK_AT_FLAG} <x>,<y>)"
         )),
+        (Some(CLICK_TEXT_FLAG), Some(words), None) if !words.trim().is_empty() => {
+            Ok(ClickTarget::Named {
+                words: words.clone(),
+                nth: None,
+            })
+        }
+        (Some(CLICK_TEXT_FLAG), Some(words), Some(CLICK_NTH_FLAG))
+            if !words.trim().is_empty() && argv.len() == 6 =>
+        {
+            Ok(ClickTarget::Named {
+                words: words.clone(),
+                nth: Some(count(&argv[5], CLICK_NTH_FLAG)?),
+            })
+        }
+        (Some(CLICK_TEXT_FLAG), _, _) => Err(format!(
+            "click {CLICK_TEXT_FLAG} takes the control's name, then {CLICK_NTH_FLAG} <n> or nothing ({BROWSER_CLI} click <label> {CLICK_TEXT_FLAG} <words> [{CLICK_NTH_FLAG} <n>])"
+        )),
         (Some(css), None, None) if !css.is_empty() && !css.starts_with("--") => {
             Ok(ClickTarget::Css(css.to_string()))
         }
         _ => Err(format!(
-            "click takes a css selector, --mark <n> or {CLICK_AT_FLAG} <x>,<y> ({BROWSER_CLI} click <label> <css> | --mark <n> | {CLICK_AT_FLAG} <x>,<y>)"
+            "click takes a css selector, --mark <n>, {CLICK_AT_FLAG} <x>,<y> or {CLICK_TEXT_FLAG} <words> ({BROWSER_CLI} click <label> <css> | --mark <n> | {CLICK_AT_FLAG} <x>,<y> | {CLICK_TEXT_FLAG} <words>)"
         )),
     }
 }
@@ -1117,8 +1137,8 @@ pub fn parse_click(argv: &[String]) -> Result<ClickTarget, String> {
 /// Whether a line is a press by name: the door looks before it, so the press
 /// has a look to find the name on.
 #[must_use]
-pub fn presses_by_name(_argv: &[String]) -> bool {
-    false
+pub fn presses_by_name(argv: &[String]) -> bool {
+    matches!(parse_click(argv), Ok(ClickTarget::Named { .. }))
 }
 
 /// `press <label> <key> [css]` (t-70755): the key in the desktop's own
@@ -1518,6 +1538,14 @@ pub fn numbered_faces(
         .map(|(at, (place, face))| (place, at + 1, face))
 }
 
+/// A name as two of them are compared: one normal form, any run of spaces and
+/// line breaks one space, no case — the ways a page writes the same words.
+fn name_key(name: &str) -> String {
+    use unicode_normalization::UnicodeNormalization as _;
+    let plain = name.nfkc().collect::<String>().to_lowercase();
+    plain.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// Why a name chose no control of a look.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NotOneNamed {
@@ -1535,10 +1563,32 @@ pub fn named_mark<'a>(
     words: &str,
     nth: Option<usize>,
 ) -> Result<&'a BrowserMark, NotOneNamed> {
-    let _ = (marks, words, nth);
-    Err(NotOneNamed {
-        named: 0,
-        shown: Vec::new(),
+    let wanted = name_key(words);
+    let those = |fits: &dyn Fn(&str) -> bool| -> Vec<&'a BrowserMark> {
+        marks
+            .iter()
+            .filter(|mark| {
+                mark.label
+                    .as_deref()
+                    .is_some_and(|name| fits(&name_key(name)))
+            })
+            .collect()
+    };
+    let named = those(&|name| name == wanted);
+    let chosen = match nth {
+        Some(nth) => nth.checked_sub(1).and_then(|at| named.get(at)),
+        None => named.first().filter(|_| named.len() == 1),
+    };
+    chosen.copied().ok_or_else(|| {
+        let shown = if named.is_empty() {
+            those(&|name| name.contains(&wanted))
+        } else {
+            named.clone()
+        };
+        NotOneNamed {
+            named: named.len(),
+            shown: shown.into_iter().cloned().collect(),
+        }
     })
 }
 
@@ -2268,6 +2318,8 @@ pub fn usage() -> String {
         "  zerocode-browser click <label> <css>  보이는 첫 요소를 클릭",
         "  zerocode-browser click <label> --mark <n> [--settle-later]",
         "                                             마지막 marks의 번호 n을 누름 (움직였거나 바뀌었으면 거절; --settle-later: 누름이 범례를 바꿨으면 즉시 그 자리의 marks --json으로 답하고 정착은 판의 다음 marks가 끝냄, 범례가 그대로면 정착까지 마치고 답함)",
+        "  zerocode-browser click <label> --text <words> [--nth N]",
+        "                                             이름이 정확히 이 말인 컨트롤을 직접 찾아 누름 — marks를 먼저 볼 필요 없음. 지금 화면에 하나일 때만 누르고, 없거나 여럿이면 누르지 않고 번호와 함께 답함 (--nth: 여럿 중 N번째)",
         "  zerocode-browser type <label> <css> <text>",
         "                                             요소 내용을 바꾸고 입력 이벤트 (비밀번호 칸은 거절)",
         "  zerocode-browser type <label> <css> --value-stdin",

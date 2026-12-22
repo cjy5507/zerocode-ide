@@ -44,7 +44,7 @@ pub fn value_positions(tool: &str, argv: &[String]) -> Vec<usize> {
     let needle = matches!(
         method,
         Some(ComputerMethod::Click | ComputerMethod::Find | ComputerMethod::WaitFor)
-    );
+    ) || tool == "browser" && argv.first().is_some_and(|word| word == "click");
     let browser_text = tool == "browser"
         && argv
             .first()
