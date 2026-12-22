@@ -578,8 +578,8 @@ pub fn relogin_system(program: &str) -> Result<(), String> {
 /// Log the machine's own login out, through the CLI's own verb
 /// (`cli_login::run_logout`).
 ///
-/// The mirror homes follow on their next launch: a system home with
-/// no login takes back the copy that was planted there (`codex_runtime_auth`).
+/// The shared home follows: a system home with no login takes back the copy that
+/// was planted there (`codex_runtime_auth`).
 pub fn logout_system(program: &str) -> Result<(), String> {
     let home = system_home().ok_or("홈 폴더를 찾을 수 없습니다")?;
     crate::cli_login::run_logout(program, codex_command(program, &home).arg("logout"), || {

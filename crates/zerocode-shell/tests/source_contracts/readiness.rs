@@ -176,8 +176,7 @@ fn every_verb_that_moves_a_login_invalidates_the_snapshot() {
         // The bar's figure is of the login that was there until then.
         ("fn relogin_codex_account(", "clear_codex_usage_cache("),
         ("fn remove_codex_account(", "clear_codex_usage_cache("),
-        ("fn relogin_codex_login(", "clear_codex_usage_cache("),
-        ("fn logout_codex_login(", "clear_codex_usage_cache("),
+        ("fn change_own_codex_login(", "clear_codex_usage_cache("),
         (
             "fn antigravity_login_moved(",
             "readiness_runtime::invalidate(AgentKind::Antigravity.slug())",
@@ -200,11 +199,19 @@ fn every_verb_that_moves_a_login_invalidates_the_snapshot() {
     ] {
         let body = block_after(usage, verb);
         assert!(
-            body.split_once(own_cli)
-                .is_some_and(|(before, _)| before.contains("return_renewed_codex_login(")),
+            body.split_once("change_own_codex_login(")
+                .is_some_and(|(_, change)| change.contains(own_cli)),
             "`{verb}` replaces a login a pane may have renewed:\n{body}"
         );
     }
+    let own = block_after(usage, "fn change_own_codex_login(");
+    assert!(
+        own.contains("hooks::sync_agent_auth(")
+            && own.split_once("change()?;").is_some_and(|(before, after)| {
+                before.contains("in_step();") && after.contains("in_step();")
+            }),
+        "the shared home is out of step with the machine's own Codex login:\n{own}"
+    );
     let switch = include_str!("../../src/account_switch.rs");
     let door = block_after(switch, "fn selected(&self, at_ms: i64) {");
     assert!(
