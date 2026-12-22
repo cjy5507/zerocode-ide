@@ -7188,6 +7188,87 @@ export async function testPhonePage(browser, ok) {
       }
     });
 
+    await scene(ok, "a question no answer came to waits under its bubble and goes out again only when the person sends it", async () => {
+      const hour = 3_600_000;
+      const endpoint = "/api/assistant";
+      const talk = [
+        { role: "user", text: "기차 언제 떠나?", at: NOW - 26 * hour }, { role: "assistant", text: "아홉 시예요.", at: NOW - 26 * hour + 5000 },
+        { role: "user", text: "몇 번 승강장이야?", at: NOW - 1000 },
+      ];
+      const mine = { ...mobile, automation: false, remember: null, copyReply: true };
+      const phone = await appPhone(browser, { bundle, viewport: { width: 320, height: 780 } });
+      const { page, answer, sent } = phone;
+      const log = page.locator(".work-private .work-log");
+      const again = log.getByRole("button", { name: await said(page, "assistant.again"), exact: true });
+      const editor = page.locator(".work-private .work-editor .work-entry");
+      const asked = async () => (await sent()).filter((m) => m.path === endpoint && m.body?.action !== "read").map((m) => m.body);
+      try {
+        await answer("/api/status", 200, { name: "PC" });
+        await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, assistant: mine });
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
+        ok("nothing is offered before the conversation is read", !(await page.locator(".work-private [data-access]").count()));
+        await answer(endpoint, 200, { ...mine, page: { ...quiet(3, talk), unanswered: true } });
+        ok("the last question has a way to send it again, and nothing else is asked under it",
+          await again.isVisible() && (await log.innerText()).includes(await said(page, "assistant.unanswered")) &&
+          (await page.locator('[data-memory="prompt"], [data-access]').count()) === 0 && !(await asked()).length, await log.innerText());
+
+        const day = (at) => page.evaluate((ms) => new Date(ms).toLocaleDateString("ko", { month: "long", day: "numeric", weekday: "short" }), at);
+        const order = await log.evaluate((el) => [...el.children].map((one) => one.matches("time") ? one.textContent : one.dataset.role ?? one.className));
+        ok("each day is named once over its first turn", order.length === 6 && order[0].startsWith(await day(talk[0].at)) &&
+          order[3].startsWith(await day(talk[2].at)) && order.filter((_, i) => i !== 0 && i !== 3).join() === "user,assistant,user,work-learned",
+          JSON.stringify(order));
+        const reply = log.locator('[data-role="assistant"]');
+        ok("copy and read aloud stand under the answer", await reply.evaluate((el) => {
+          const [text, tools] = [el.querySelector(".work-prose"), el.querySelector(".work-reply-tools")].map((one) => one.getBoundingClientRect());
+          return tools.top >= text.bottom && el.querySelectorAll(".work-reply-tools button").length === 2;
+        }));
+        const small = await smallControls(page);
+        ok("it fits the narrowest phone", !small.length && !await sideways(page), JSON.stringify(small));
+        await shootMobile(page, "unanswered");
+
+        await editor.fill("쓰다 만 글");
+        await again.click();
+        ok("one press is one request, and the page repeats nothing of the question",
+          JSON.stringify(await asked()) === JSON.stringify([{ action: "again", key: mine.key }]), JSON.stringify(await asked()));
+        await answer(endpoint, 409, { error: "assistant-unavailable" });
+        ok("refused, it says why and stays", await again.isVisible() &&
+          (await page.locator('.work-private > p[role="status"]').innerText()) === await said(page, "assistant.phoneUnavailable"));
+        await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, assistant: mine });
+        await page.clock.runFor(1000);
+        await again.click();
+        await answer(endpoint, 200, { ...mine, key: "a2", page: null });
+        ok("on its way, the offer is gone and what is being typed stays", (await again.count()) === 0 &&
+          await editor.inputValue() === "쓰다 만 글" && (await log.locator('[data-role="user"]').count()) === 2);
+        await answer(endpoint, 200, { ...mine, key: "a2", page: quiet(4, [{ role: "assistant", text: "3번이에요.", at: NOW }]) });
+        ok("the answer comes under the same bubble", (await log.locator('[data-role="user"]').count()) === 2 &&
+          (await reply.last().innerText()).includes("3번이에요.") && (await again.count()) === 0 && (await log.locator("time").count()) === 2);
+
+        // A reply the person stopped before it said anything.
+        await editor.fill("짐은 어디에 맡겨?");
+        await page.locator(".work-private .work-send").click();
+        await answer(endpoint, 200, { ...mine, key: "a3", page: null });
+        await answer(endpoint, 200, { ...mine, key: "a3", page: { ...quiet(5, [{ role: "user", text: "짐은 어디에 맡겨?", at: NOW }]), status: "working" } });
+        await page.locator(".work-private .work-send").click();
+        await answer(endpoint, 200, { ...mine, key: "a4", page: null });
+        await answer(endpoint, 200, { ...mine, key: "a4", page: { ...quiet(5, []), unanswered: true } });
+        ok("a reply stopped before its first word can be asked for again", await again.isVisible());
+
+        // A card waiting for a choice says so in the field that does not take words.
+        await editor.fill("짐 보관소 기억해 줘");
+        await page.locator(".work-private .work-send").click();
+        await answer(endpoint, 200, { ...mine, key: "a5", page: null });
+        await answer(endpoint, 200, { ...mine, key: "a5", page: { ...quiet(6, [{ role: "user", text: "짐 보관소 기억해 줘", at: NOW }]), status: "asking",
+          pendingAction: { actionId: "s1", tool: "memory_save", label: "tool.name.memory_save", ask: "memory.askSave", runLabel: "memory.keep",
+            icon: "ok", tier: 2, target: "짐은 역 보관소에 맡김", reason: "" } } });
+        const card = page.locator('.work-private .work-ask[data-tool="memory_save"]');
+        ok("saving a memory is asked in its own words, and the field says to choose first",
+          (await card.innerText()).includes(await said(page, "memory.askSave")) &&
+          await card.getByRole("button", { name: await said(page, "memory.keep"), exact: true }).isVisible() &&
+          await editor.getAttribute("placeholder") === await said(page, "assistant.cardFirst"), await card.innerText());
+        ok("sending again raised no page errors", !phone.faults.length, phone.faults.join("\n"));
+      } finally { await phone.close(); }
+    });
+
     /* One Mobile tab for every provider: a PC's assistant gets the same name,
      * new chat, composer and options pill as the phone's own, within what the
      * PC takes; each side's byte limit comes from its binding. */
@@ -7449,19 +7530,18 @@ export async function testPhonePage(browser, ok) {
           !(await sent()).some((m) => m.method === "DEVICE" && m.path !== "haptic"),
           JSON.stringify({ small, overflow }));
 
-        // Declining sends setAutomation=false, preserves chat history, collapses banner to off CTA, keeps manual attach/voice.
+        // Declining sends setAutomation=false, preserves chat history, leaves no bar over it, keeps manual attach/voice.
         await prompt.getByRole("button", { name: await said(page, "device.notNow") }).click();
         await answer(endpoint, 200, { ...signedDirect, automation: false, tools: allOff, page: null });
-        const offCta = page.locator('.work-private [data-access="off"]');
-        ok("declining phone access preserves history, collapses to quiet allow button, and keeps manual controls",
-          (await prompt.count()) === 0 && await offCta.isVisible() &&
+        ok("declining phone access preserves history, leaves no bar over it, and keeps manual controls",
+          (await page.locator(".work-private [data-access]").count()) === 0 &&
           (await page.locator(".work-private .work-log").innerText()).includes("반갑습니다.") &&
           await page.locator(`.work-private button[aria-label="${await said(page, "assistant.actions")}"]`).isVisible() &&
           await page.locator(`.work-private button[aria-label="${await said(page, "assistant.voice")}"]`).isVisible() &&
           (await sent()).some((m) => m.path === endpoint && m.body?.action === "setAutomation" && m.body?.on === false));
 
-        // Opening phone access settings from the collapsed CTA never shows PC work.permissions row, and toggling on hides CTA.
-        await offCta.click();
+        // Opening phone access settings from the header never shows PC work.permissions row, and toggling on asks nothing more.
+        await page.locator(".work-chat-head").getByRole("button", { name: await said(page, "device.settings"), exact: true }).click();
         const sheet = page.locator("dialog.work-sheet[open]");
         ok("direct phone access sheet omits PC work.permissions row",
           await sheet.isVisible() && !(await sheet.innerText()).includes(await said(page, "work.permissions")),
@@ -8206,14 +8286,14 @@ export async function testPhonePage(browser, ok) {
         const stayedSettings = await page.locator(".work-settings").isVisible() &&
           await tab("settings").getAttribute("aria-current") === "page";
 
-        // Return to Assistant: fresh DOM shows collapsed off CTA (never detached node), photo cleared by revoke, draft & chat preserved.
+        // Return to Assistant: fresh DOM leaves the conversation without a bar, photo cleared by revoke, draft & chat preserved.
         await tab("assistant").click();
         await answer(endpoint, 200, { ...undecided, key: "g1", automation: false, tools: allOff, page: quiet(1, []) });
         const returned = {
           draft: await page.locator(".work-private .work-editor .work-entry").inputValue(),
           log: await page.locator(".work-private .work-log").innerText(),
           photoShown: await page.locator(".work-private .work-attachment img").count(),
-          offCta: await page.locator('.work-private [data-access="off"]').isVisible(),
+          offCta: await page.locator('.work-private [data-access="off"]').count(),
           promptCount: await page.locator('.work-private [data-access="prompt"]').count(),
         };
         const toolCalls = (await sent()).slice(beforeSettings).filter((m) => m.method === "DEVICE" && !["haptic", "cancel"].includes(m.path));
@@ -8222,7 +8302,7 @@ export async function testPhonePage(browser, ok) {
           undecidedBadge === await said(page, "work.off") && openChecked === "false" &&
           badgeAfterRevoke === await said(page, "work.off") && stayedSettings &&
           returned.draft === "설정 다녀와도 남을 초안" && returned.log.includes("먼저 묻겠습니다.") &&
-          returned.photoShown === 0 && returned.offCta && returned.promptCount === 0 &&
+          returned.photoShown === 0 && returned.offCta === 0 && returned.promptCount === 0 &&
           toolCalls.length === 0 && !phone.faults.length,
           JSON.stringify({ hadPhotoAndPrompt, dockShown, afterSettings, onOpenCalls, undecidedBadge, openChecked, badgeAfterRevoke, stayedSettings, returned, toolCalls, faults: phone.faults }));
       } finally { await phone.close(); }
@@ -8807,7 +8887,7 @@ export async function testPhonePage(browser, ok) {
               padBottom: msgStyle ? parseFloat(msgStyle.paddingBottom) : -1,
               pMarginTop: pStyle ? parseFloat(pStyle.marginTop) : -1,
               botSubText: botSub?.innerText ?? "",
-              botHasPlay: !!bot?.querySelector(".work-sub .work-link"),
+              botHasPlay: !!bot?.querySelector(".work-reply-tools .work-link"),
             };
           });
           const ariaTree = await userBubble.ariaSnapshot();

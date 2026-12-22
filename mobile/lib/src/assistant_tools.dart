@@ -1843,6 +1843,8 @@ final assistantTools = <ToolSpec>[
     group: ToolGroup.device,
     tier: 2,
     confirm: true,
+    askKey: 'memory.askSave',
+    runLabel: 'memory.keep',
     checkAvailable: _noteCards,
     description:
         'Propose one lasting fact or preference the person shared for future conversations. '

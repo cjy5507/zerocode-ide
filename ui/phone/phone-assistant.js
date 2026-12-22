@@ -84,6 +84,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   let stream = null;
   // Each turn drawn once, for as long as the conversation holds it.
   let drawn = new WeakMap();
+  const moments = new WeakMap();
   let note;
   let caption;
   let barge;
@@ -144,6 +145,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   let asking = false;
   let learnedStyle = null;
   let noted = null;
+  let unanswered = false;
   // The question whether to remember the person, or the line its answer left;
   // whether it waits for a later answer or was passed over on this visit.
   let memoryNode = null, memoryAsk = "";
@@ -279,7 +281,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   // answered or the person goes on talking.
   function memoryPrompt() {
     if (memoryAsk || !device || !binding?.direct || binding.remember !== null || binding.automation == null ||
-        waiting || asking || live || !turns.some(item => item.role === "assistant")) {
+        waiting || asking || live || unanswered || !turns.some(item => item.role === "assistant")) {
       if (memoryNode?.dataset.memory === "prompt") memoryNode = null;
       return memoryNode;
     }
@@ -404,6 +406,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     card = null;
     asking = false;
     learnedStyle = noted = null;
+    unanswered = false;
     memoryNode = null;
     teamReport = null;
     lastReport = null;
@@ -1300,7 +1303,9 @@ self.phoneAssistant = function phoneAssistant(context) {
 
   function paintAccess() {
     if (!accessBanner) return;
-    if (!device || !binding?.direct || !chosen() || binding.automation === true) {
+    // Once declined, only an empty chat still offers it; the menu always does.
+    if (!device || !binding?.direct || !chosen() || binding.automation === true ||
+        binding.automation === false && (!seen || turns.length)) {
       accessBanner.hidden = true;
       accessBanner.replaceChildren();
       return;
@@ -5108,8 +5113,25 @@ self.phoneAssistant = function phoneAssistant(context) {
     return { node: panel, update };
   }
 
+  // The day once, then only the time: over the first turn, over a new day's
+  // and over one that comes an hour or more after the turn before it.
+  function moment(at, before) {
+    const day = new Date(at).toDateString() !== new Date(before || 0).toDateString();
+    if (!at || !day && at - before < 3_600_000) return null;
+    const date = day && new Date(at).toLocaleDateString(lang, { month: "long", day: "numeric", weekday: "short",
+      year: new Date(at).getFullYear() === new Date().getFullYear() ? undefined : "numeric" });
+    return node("time", "work-moment", date ? `${date} ${clock(at)}` : clock(at));
+  }
+
+  // Under a question no answer came to. Only the person sends it again.
+  function unansweredRow() {
+    return node("aside", "work-learned", icon("clock"), node("span", "work-body", t("assistant.unanswered")),
+      button("work-link", t("assistant.again"), once(askAgain)));
+  }
+
   function draw() {
     if (!log || !chosen()) return;
+    if (binding.automation === false) paintAccess();
     const pinned = sticky.pinned();
     place(requests, card ? [card.node] : []);
     if (!turns.length && !live && !waiting && !asking) {
@@ -5143,6 +5165,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       if (drawn.has(item)) return drawn.get(item);
       arrived++;
       const mine = item.role === "user";
+      const after = [];
       let message;
       if (mine) {
         const names = binding.direct && !item.byName && Array.isArray(item.mentions) && !/^[@＠]/.test(item.text)
@@ -5165,9 +5188,9 @@ self.phoneAssistant = function phoneAssistant(context) {
               copy.setAttribute("aria-label", t("work.copy"));
             }, 1600);
           }, "copy", true);
-          head.append(copy);
+          after.push(copy);
         }
-        if (device) head.append(button("work-link", t("assistant.play"), () => speak(item.text), "voice"));
+        if (device) after.push(button("work-link", t("assistant.play"), () => speak(item.text), "voice"));
         if (stream && !waiting && !live && index === turns.length - 1) {
           // Commit the streamed answer in place, keeping table scroll and selected text.
           message = stream;
@@ -5191,8 +5214,11 @@ self.phoneAssistant = function phoneAssistant(context) {
         const list = webSources(item.sources);
         if (list) message.append(list);
       }
+      if (after.length) message.append(node("div", "work-line work-reply-tools", ...after));
       message.dataset.role = item.role;
       drawn.set(item, message);
+      const mark = moment(item.at, turns[index - 1]?.at);
+      if (mark) moments.set(message, mark);
       return message;
     });
     if (teamReport?.next) {
@@ -5223,6 +5249,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       smooth(stream.lastElementChild, live, waiting && !!live, sticky);
       parts.push(stream);
     } else stream = null;
+    if (unanswered && !waiting && !asking) parts.push(unansweredRow());
     parts.push(...learningReceipts());
     const asks = memoryPrompt();
     if (asks) parts.push(asks);
@@ -5231,7 +5258,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       if (storageNode?.sig !== sig) storageNode = { sig, node: storageCard(storage, "chat") };
       parts.push(storageNode.node);
     }
-    place(log, parts);
+    place(log, parts.flatMap(part => moments.has(part) ? [moments.get(part), part] : [part]));
     sticky.settle(pinned, arrived);
   }
 
@@ -5474,6 +5501,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     if (!editor) return;
     const address = addressDraft(text);
     paintAddresses(address);
+    paintPlaceholder();
     // Any provider that names its models and efforts offers the same pill.
     const activity = activityLabel();
     if (turnStatus.dataset.phase !== activity) {
@@ -5676,11 +5704,7 @@ self.phoneAssistant = function phoneAssistant(context) {
         turns[teamReport.turn].teamNode = teamReport.node;
         lastReport = teamReport.data;
       }
-      teamReport = null;
-      compacting = false;
-      activitySteps = [];
-      activityList = null;
-      waiting = true;
+      onItsWay();
       if (spoken === "reply") reply = { from: turns.length, said: 0, spoke: false, fenced: false, code: false };
       liveVia = address?.targets[0]?.id;
       literalDraft = imported = false;
@@ -5700,6 +5724,40 @@ self.phoneAssistant = function phoneAssistant(context) {
         stopAudio();
         text = editor.value = words;
       }
+      void refresh();
+    }
+    paintInput();
+  }
+
+  function onItsWay() {
+    teamReport = null;
+    compacting = false;
+    activitySteps = [];
+    activityList = null;
+    waiting = true;
+  }
+
+  // The last question once more, in the bubble it has. The phone knows what
+  // was asked and of whom; what is being typed stays.
+  async function askAgain() {
+    if (pending || waiting || asking || !ready()) return;
+    const start = generation;
+    pending = true;
+    clearTimeout(timer);
+    learnedStyle = noted = null;
+    failure = "";
+    paintInput();
+    const { status, value } = await request(endpoint, { action: "again", key: binding.key });
+    if (start !== generation) return;
+    pending = false;
+    if (status === 200 && value.scope === binding.scope) {
+      binding.key = value.key;
+      onItsWay();
+      draw();
+      void read();
+    } else {
+      failure = value?.error === "assistant-unavailable" ? "assistant.phoneUnavailable"
+        : ["mention-changed", "team-changed"].includes(value?.error) ? "mention.changed" : "assistant.unknown";
       void refresh();
     }
     paintInput();
@@ -5735,7 +5793,8 @@ self.phoneAssistant = function phoneAssistant(context) {
     if (status === 200 && value?.page) {
       if (!optionsDialog?.isConnected) adopt(value);
       const page = value.page;
-      const wasLearned = learnedStyle, wasNoted = noted?.id;
+      const wasLearned = learnedStyle, wasNoted = noted?.id, wasUnanswered = unanswered;
+      unanswered = page.unanswered === true;
       noted = binding.direct && page.noted || null;
       learnedStyle = binding.direct && page.styleUpdated === true && page.status === "idle"
         ? (Array.isArray(page.styleChanges) ? page.styleChanges.join(" · ") : "") : null;
@@ -5756,7 +5815,8 @@ self.phoneAssistant = function phoneAssistant(context) {
       const ask = isAsking && page.pendingAction?.actionId ? page.pendingAction : null;
       const nextStorage = canShowStorage() && (value.key == null || value.key === key)
         ? parseStorage(page.storage) : null;
-      const changed = first || teamChanged || learnedStyle !== wasLearned || noted?.id !== wasNoted || page.next !== cursor || live !== (page.live || "") || waiting !== (page.status === "working")
+      const changed = first || teamChanged || learnedStyle !== wasLearned || noted?.id !== wasNoted ||
+        unanswered !== wasUnanswered || page.next !== cursor || live !== (page.live || "") || waiting !== (page.status === "working")
         || asking !== isAsking || (card && card.key !== binding.key)
         || tool !== (page.tool || "") || (card?.action.actionId ?? "") !== (ask?.actionId ?? "")
         || storageKey(storage) !== storageKey(nextStorage);
@@ -6147,8 +6207,11 @@ self.phoneAssistant = function phoneAssistant(context) {
   }
 
   function paintPlaceholder() {
-    editor.placeholder = photo ? t("assistant.photoRequest") : t("assistant.placeholder", { name: placeholderName() });
-    editor.setAttribute("aria-label", editor.placeholder);
+    const words = card ? t("assistant.cardFirst") : photo ? t("assistant.photoRequest")
+      : t("assistant.placeholder", { name: placeholderName() });
+    if (editor.placeholder === words) return;
+    editor.placeholder = words;
+    editor.setAttribute("aria-label", words);
   }
 
   function paintPhoto() {

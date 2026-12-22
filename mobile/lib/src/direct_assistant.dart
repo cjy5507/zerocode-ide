@@ -1435,6 +1435,9 @@ class DirectAssistantService extends ChangeNotifier {
   ({AssistantThread thread, bool open})? _deleted;
   List<Map<String, Object?>> get _log => _thread.log;
   final _history = <ChatTurn>[];
+
+  /// The photo sent with the last question, held only to ask that again.
+  String? _photo;
   String _brief = '';
   bool _compacting = false;
   bool _summarized = false;
@@ -2525,6 +2528,8 @@ class DirectAssistantService extends ChangeNotifier {
       case 'send':
         final voiceTurn = body['voiceTurn'] == true;
         return _send(body, voiceTurn: voiceTurn);
+      case 'again':
+        return _again();
       case 'confirmTool' || 'cancelTool':
         return _decide(body, confirm: action == 'confirmTool');
       case 'cancel':
@@ -2753,6 +2758,7 @@ class DirectAssistantService extends ChangeNotifier {
       }
     }
     _team = null;
+    _photo = null;
     _styleChange = null;
     _evidence = WebEvidence();
     _history.clear();
@@ -4001,7 +4007,40 @@ class DirectAssistantService extends ChangeNotifier {
     ];
   }
 
-  Future<Reply> _send(Map<String, dynamic> body, {bool voiceTurn = false}) async {
+  /// The question no answer came to, when it can go out again as it was.
+  Map<String, Object?>? get _unanswered {
+    final last = _log.lastOrNull;
+    if (last?['role'] != 'user' || (_status != 'idle' && _status != 'failed')) return null;
+    return last!['photo'] == true && _photo == null ? null : last;
+  }
+
+  /// That question once more, in its own bubble and to the AIs it was for.
+  /// What its tools did before the reply broke off stays done.
+  Future<Reply> _again() async {
+    final asked = _unanswered;
+    if (asked == null) return _refuse('assistant-changed');
+    _log.removeLast();
+    // A guest's question was never part of the conversation's own turns.
+    final last = asked.containsKey('via') ? null : _history.lastOrNull;
+    if (last?.role == 'user') _history.removeLast();
+    final team = asked.containsKey('teamLead') && !asked.containsKey('mentions') ? _book.teams[agent] : null;
+    final reply = await _send({
+      'text': asked['text'],
+      'photo': ?_photo,
+      'mentions': ?asked['mentions'],
+      'byName': ?asked['byName'],
+      'imported': ?asked['imported'],
+      if (team != null) ...{...team, 'team': team['ids']},
+    }, goesOn: last?.role == 'tool');
+    if (reply.status != 200) {
+      _log.add(asked);
+      if (last?.role == 'user') _history.add(last!);
+    }
+    return reply;
+  }
+
+  /// [goesOn]: the question is in [_history] already, with what its tools did.
+  Future<Reply> _send(Map<String, dynamic> body, {bool voiceTurn = false, bool goesOn = false}) async {
     final provider = _agent;
     if (provider == null || !_credentials.containsKey(provider)) return _refuse('assistant-unavailable');
     if (_savingTeam || _status == 'working') return _refuse('assistant-busy');
@@ -4094,9 +4133,11 @@ class DirectAssistantService extends ChangeNotifier {
       if (addressed is List) 'mentions': List<String>.of(addressed.cast<String>()),
       if (addressed is List && body['byName'] == true) 'byName': true,
       if (body['imported'] == true) 'imported': true,
+      if (photo != null) 'photo': true,
     });
+    _photo = photo;
     _summarized = false;
-    if (guest == null) _history.add(question);
+    if (guest == null && !goesOn) _history.add(question);
     _status = 'working';
     _steps = 0;
     _voiceTurn = voiceTurn;
@@ -4200,6 +4241,7 @@ class DirectAssistantService extends ChangeNotifier {
     return _ok({
       'status': _status,
       if (_status == 'failed') 'failure': ?_failure,
+      if (_unanswered != null) 'unanswered': true,
       'events': _log.sublist(from),
       if (_compacting) 'compacting': true,
       if (_summarized) 'summarized': true,

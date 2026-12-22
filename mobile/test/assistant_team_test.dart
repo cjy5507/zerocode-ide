@@ -266,6 +266,68 @@ void main() {
     expect(direct.describe()['teamPreset']['adaptive'], isTrue);
   });
 
+  test('a question that got no answer goes again to the AIs it was for', () async {
+    anthropic.responseStatus = HttpStatus.internalServerError;
+    await post(direct, {
+      'action': 'send',
+      'text': 'Is it far?',
+      'mentions': [a.id],
+    });
+    expect((await settled(direct))['unanswered'], isTrue);
+    anthropic
+      ..responseStatus = HttpStatus.ok
+      ..replies.clear()
+      ..replies.add(claudeText('Not far.'));
+    await post(direct, {'action': 'again'});
+    var page = await settled(direct);
+    expect([for (final event in page['events'] as List) (event['text'], event['via'])], [
+      ('Is it far?', a.id),
+      ('Not far.', a.id),
+    ]);
+    expect(gemini.asked, isEmpty);
+
+    await post(direct, {
+      'action': 'setTeam',
+      'team': [a.id, b.id],
+    });
+    gemini.responseStatus = HttpStatus.internalServerError;
+    await post(direct, {
+      'action': 'send',
+      'text': 'Compare the ways there',
+      'team': [a.id, b.id],
+    });
+    page = await settled(direct);
+    expect([page['failure'], page['unanswered']], ['team', true]);
+    gemini
+      ..responseStatus = HttpStatus.ok
+      ..replies.clear()
+      ..replies.add(geminiReply({'text': plan}))
+      ..replies.add(geminiReply({'text': 'Take the train.'}));
+    anthropic.replies.add(claudeText('The train is faster.'));
+    openai.replies.add(codexText('The bus is cheaper.'));
+    await post(direct, {'action': 'again'});
+    page = await settled(direct);
+    expect(page['team']['turn'], 2);
+    expect([for (final event in (page['events'] as List).skip(2)) event['text']], [
+      'Compare the ways there',
+      'Take the train.',
+    ]);
+
+    // Refused, it is still there to ask.
+    anthropic.responseStatus = HttpStatus.internalServerError;
+    await post(direct, {
+      'action': 'send',
+      'text': 'And back?',
+      'mentions': [a.id],
+    });
+    await settled(direct);
+    await direct.disconnect(a);
+    expect((await direct.apply({'action': 'again', 'key': direct.key})).value, {'error': 'mention-changed'});
+    page = await settled(direct);
+    expect((page['events'] as List).last['text'], 'And back?');
+    expect(page['unanswered'], isTrue);
+  });
+
   test('stale, PC, duplicate and contradictory mentions never fall back to the regular recipient', () async {
     final key = direct.key;
     for (final arguments in [

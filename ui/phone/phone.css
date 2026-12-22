@@ -1701,8 +1701,7 @@ body.work-mode:is([data-view="assistant"], [data-view="settings"]) #phone-list-e
 .work-learned .work-sub { display: block; }
 .work-private .work-log { display: flex; flex-direction: column; }
 .work-private .work-log > * { flex: none; }
-/* Reserve the height of the native Read aloud action before the stream settles. */
-.work-private[data-audio] .work-stream > .work-sub { min-height: var(--work-hit); }
+.work-moment { align-self: center; margin-top: var(--space-4); color: var(--ink-mist); font: var(--type-label-12); }
 .work-call {
   padding: var(--space-2) var(--space-3);
   background: var(--work-panel);
@@ -2041,7 +2040,9 @@ body.work-mode:is([data-view="assistant"], [data-view="settings"]) #phone-list-e
 }
 .work-models .work-picker { flex: 0 1 auto; }
 .work-models .work-options { flex: 0 1 auto; overflow: hidden; }
-.work-copy-reply { margin-inline-start: auto; margin-inline-end: 6px; --work-icon: 17px; }
+.work-reply-tools { justify-content: flex-start; }
+.work-reply-tools > button { color: var(--ink-mist); }
+.work-copy-reply { margin-inline-start: calc((var(--work-icon) - var(--work-hit)) / 2); --work-icon: 17px; }
 .work-bot-name { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .work-nav button { min-width: 0; }
 .work-nav[data-tabs="2"] button > span { min-width: 0; }

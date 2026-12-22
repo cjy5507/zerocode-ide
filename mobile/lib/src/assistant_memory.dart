@@ -545,6 +545,7 @@ class AssistantThread {
           'mentions': ?entry['mentions'],
           if (entry['byName'] == true) 'byName': true,
           if (entry['imported'] == true) 'imported': true,
+          if (entry['photo'] == true) 'photo': true,
         });
       }
     }
@@ -584,6 +585,7 @@ class AssistantThread {
               if (entry['via'] is String) 'via': entry['via'],
               if (entry['byName'] == true) 'byName': true,
               if (entry['imported'] == true) 'imported': true,
+              if (entry['photo'] == true) 'photo': true,
               if (entry['role'] == 'user' && entry['mentions'] is List)
                 'mentions': (entry['mentions'] as List).whereType<String>().take(DirectProvider.values.length).toList(),
             },

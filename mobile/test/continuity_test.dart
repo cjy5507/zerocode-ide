@@ -10,7 +10,8 @@ import 'package:zeroide_mobile/src/oauth_flow.dart';
 import 'package:zeroide_mobile/src/proactive_alerts.dart';
 import 'package:zeroide_mobile/src/store.dart';
 
-import 'direct_assistant_test.dart' show FakeProvider, chat, chatCall, chatText, hold, post, readUntil, secret, settled;
+import 'direct_assistant_test.dart'
+    show FakeDevice, FakeProvider, chat, chatCall, chatText, hold, post, readUntil, secret, settled;
 import 'fakes.dart';
 
 const router = OAuthCredential(provider: DirectProvider.openRouter, accessToken: secret);
@@ -407,6 +408,75 @@ void main() {
     ].join();
     expect(results, contains('bicycle'));
     expect(results, isNot(contains('passport')));
+  });
+
+  group('a question no answer came to', () {
+    Future<DirectAssistantService> talking() async {
+      final direct = await signedIn([router]);
+      direct.select(DirectProvider.openRouter.id);
+      return direct;
+    }
+
+    Future<void> lose(DirectAssistantService direct, Map<String, Object?> question) async {
+      provider.responseStatus = HttpStatus.internalServerError;
+      await post(direct, question);
+      final page = await settled(direct);
+      expect([page['status'], page['unanswered']], ['failed', true]);
+      provider.responseStatus = HttpStatus.ok;
+      await settle();
+    }
+
+    test('goes out again in its own bubble, also after the app was closed', () async {
+      await lose(await talking(), {'action': 'send', 'text': 'When does the train leave?'});
+      final direct = await restart();
+      expect((await settled(direct))['unanswered'], isTrue);
+
+      provider.replies.add(chatText('At nine.'));
+      await post(direct, {'action': 'again'});
+      expect((await settled(direct)).containsKey('unanswered'), isFalse);
+      expect(await shown(direct), ['When does the train leave?', 'At nine.']);
+      expect(asked(provider), ['When does the train leave?']);
+      expect((await direct.apply({'action': 'again', 'key': direct.key})).status, 409, reason: 'it has its answer');
+    });
+
+    test('does not repeat what its tools did', () async {
+      final direct = await talking();
+      await post(direct, {'action': 'setAutomation', 'on': true});
+      final calendar = FakeDevice((_, _) {
+        provider.responseStatus = HttpStatus.internalServerError;
+        return (status: 200, value: <Object>[]);
+      });
+      direct
+        ..pageOpen = (() => true)
+        ..device = calendar.call;
+      provider.replies.add(chatCall('today', 'calendar_list_today', {}));
+      await post(direct, {'action': 'send', 'text': 'What is on today?'});
+      expect((await settled(direct))['unanswered'], isTrue);
+
+      provider
+        ..responseStatus = HttpStatus.ok
+        ..replies.clear()
+        ..replies.add(chatText('Nothing.'));
+      await post(direct, {'action': 'again'});
+      await settled(direct);
+      expect(await shown(direct), ['What is on today?', 'Nothing.']);
+      expect(calendar.calls, hasLength(1));
+      final sent = provider.asked.last.body['messages'] as List;
+      expect([for (final message in sent.skip(1)) message['role']], ['user', 'assistant', 'tool']);
+    });
+
+    test('takes its photo along, and is no longer offered once that is gone', () async {
+      final direct = await talking();
+      final photo = base64Encode([0xFF, 0xD8, 0xFF, 0xE0, 1]);
+      await lose(direct, {'action': 'send', 'text': 'What is this?', 'photo': photo});
+      await lose(direct, {'action': 'again'});
+      expect(jsonEncode(provider.asked.last.body), contains(photo));
+      expect(await shown(direct), ['What is this?']);
+
+      final later = await restart();
+      expect(await shown(later), ['What is this?']);
+      expect((await settled(later)).containsKey('unanswered'), isFalse);
+    });
   });
 
   test('conversations the phone could not read at the start are not written over', () async {

@@ -121,6 +121,10 @@ the file after two missed updates.
   another account names its AI and goes on with it. Once that account is
   signed out you can read the chat, and your next question in it goes to the
   account in use.
+- A question that got no answer stays in the chat with **Send again** under
+  it, also after you close the app. The app never sends it by itself. What
+  the assistant already did for that question, such as reading your calendar,
+  is not done twice while the app stays open.
 - **On this phone:** sign in or add an API key. These accounts work even
   when the paired PC is offline. Use **Work** to control PC tasks.
 - **On the paired PC:** after QR pairing and approval on the PC, open the
