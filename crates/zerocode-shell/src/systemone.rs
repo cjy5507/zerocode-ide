@@ -36,7 +36,7 @@ use zerocode_core::jev::door::{
     self, JevSettings, Memo, Memoed, Passed, REDACTED_LINES_KEY, REQUESTS_KEY, Refused,
 };
 use zerocode_core::jev::summary::{
-    CLIENT_ROUTE, HTTP_VERSION, INPUT_TOKENS, MODEL, SERVER_ERROR_CODE,
+    CLIENT_ROUTE, HTTP_VERSION, INPUT_TOKENS, MODEL, QUOTA_MET, SERVER_ERROR_CODE,
 };
 use zerocode_core::jev::{JevUse, count, memo, rest};
 
@@ -642,6 +642,9 @@ pub struct Spent {
     /// the body or a header, and not written onto any row by [`Self::stamp`];
     /// `None` for every other answer and refusal.
     pub retry_after_ms: Option<u64>,
+    /// The quotas a rate-limited request's refusal says were met
+    /// ([`QUOTA_MET`]); `None` for every other answer and refusal.
+    pub quota_met: Option<String>,
 }
 
 impl Spent {
@@ -685,6 +688,9 @@ impl Spent {
         }
         if let Some(code) = self.server_error_code {
             fields.insert(SERVER_ERROR_CODE.canonical.to_string(), json!(code));
+        }
+        if let Some(met) = self.quota_met.as_deref() {
+            fields.insert(QUOTA_MET.canonical.to_string(), json!(met));
         }
         stamp_route(row, self.route.as_deref());
     }
@@ -1306,6 +1312,7 @@ impl Wire {
                     route: None,
                     server_error_code: None,
                     retry_after_ms: None,
+                    quota_met: None,
                 },
                 request_bytes,
                 memo,
@@ -1384,6 +1391,7 @@ impl Wire {
             route: attempted.then_some(route),
             server_error_code,
             retry_after_ms,
+            quota_met: None,
         };
         // Keep the actual wire usage even when a late reply loses permission.
         let answer = if answer.is_ok() && !self.response_is_current(row, workspace, &allowed, mode)
