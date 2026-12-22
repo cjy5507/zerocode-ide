@@ -153,6 +153,8 @@ class Signing(unittest.TestCase):
         (framework / 'Resources').mkdir(parents=True)
         (framework / 'Chromium Embedded Framework').write_text('fixture')
         (framework / 'Resources/Info.plist').write_text('fixture')
+        (framework / 'Resources/en.lproj').mkdir()
+        (framework / 'Resources/en.lproj/locale.pak').write_text('fixture')
         (cef / 'CREDITS.html').write_text('fixture')
         (cef / 'include/cef_version.h').write_text('// Redistribution and use; DISCLAIMERS\n// ---------------------------------------------------------------------------\n#define CEF_VERSION "1.2.3+fixture"\n'.replace('DISCLAIMERS', 'DISCLAIMED'))
         helper = self.root / 'helper'
