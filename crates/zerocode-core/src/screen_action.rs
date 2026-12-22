@@ -385,6 +385,10 @@ pub mod snapshot {
     /// focused. A look that names none, or whose field record carries no
     /// such key, says nothing of focus — and nothing is read from it.
     pub const FIELD_FOCUSED_KEY: &str = "focused";
+    /// Whether a page's field is one a person searches with ([`super::searches`]):
+    /// its page declares it, or its own words say it
+    /// (`agent_browser::BROWSER_SEARCH_WORDS`).
+    pub const FIELD_SEARCH_KEY: &str = "search";
     /// A numbered control's or an observed candidate's own identity in the
     /// document, as the look wrote it — the only name a walk ever types
     /// into or reports, and never one a walk or a judgment composed.
@@ -1595,6 +1599,17 @@ pub fn typeable(fields: &[Value], mark: usize) -> bool {
                 })
     };
     named.next().is_some_and(&plain) && named.all(plain)
+}
+
+/// Whether the look read `mark` as a page's search field — the one field of a
+/// page a walk sends a Return from: what it sends is a question, never a
+/// message, an order or a sign-in. Only an explicit `true` says so.
+#[must_use]
+pub fn searches(fields: &[Value], mark: usize) -> bool {
+    fields.iter().any(|field| {
+        field.get(snapshot::FIELD_MARK_KEY).and_then(Value::as_u64) == u64::try_from(mark).ok()
+            && field.get(snapshot::FIELD_SEARCH_KEY) == Some(&Value::Bool(true))
+    })
 }
 
 /// Whether the look read `mark` as a field that already holds the keyboard

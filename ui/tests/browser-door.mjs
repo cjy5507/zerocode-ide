@@ -3595,6 +3595,25 @@ await test("a_field_inside_a_shadow_root_or_a_frame_takes_its_text_and_its_file_
   } finally { await inside.close(); }
 });
 
+/* A walk sends a Return on a page from a search field alone, so the look says which fields those are: the ones the page
+ * declares, and the one-line ones whose own name or words say it. A sign-in, a message to a room named for a search, a
+ * post's keywords, a research topic and a secret are none. */
+await test("a_look_says_which_fields_a_person_searches_with", async () => {
+  const look = await browser.newPage({ viewport: { width: 900, height: 900 } });
+  try {
+    await look.setContent(`<!doctype html><title>search fields</title><input id=typed type=search><input id=roled role=searchbox><input id=hinted enterkeyhint=search>
+      <form role=search><input id=inside aria-label=Where></form><input id=named name=searchWord2><input id=held placeholder="검색어를 입력하세요"><label>Search the docs <input id=labelled></label>
+      <form method=get><input id=mail type=email placeholder="you@example.com"></form><input id=login name=acct><textarea id=note aria-label="Message to search-team"></textarea><input id=tags name=keywords>
+      <input id=topic aria-label="Research topic"><input id=short name=q><form role=search><input id=pw type=password aria-label=Password></form><input id=other>`);
+    const answer = await evalJson(look, lookScript());
+    assert(answer.ok, "the look was refused", answer);
+    const said = answer.value.faces.filter((face) => face.field && face.field[KEYS.search] === true).map((face) => face.selector.slice(1));
+    assert(JSON.stringify(said) === JSON.stringify(["typed", "roled", "hinted", "inside", "named", "held", "labelled", "short"]), "the search fields", said);
+    assert(answer.value.faces.filter((face) => face.field).length === 15, "a field was not read", answer.value.faces.map((face) => face.selector));
+    return `${said.length} of 15`;
+  } finally { await look.close(); }
+});
+
 /* A look numbers what a person sees, wherever the page keeps it: a blog's whole body is a frame of the page's own
  * origin, a site's buttons are components whose own button stands in a shadow root. Each is numbered once, where it
  * stands on the page's screen and in the page's order, by the words it shows; what the frame's own edge cuts off, what

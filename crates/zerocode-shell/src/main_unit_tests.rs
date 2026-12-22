@@ -31043,7 +31043,7 @@ pub(crate) mod computer_desktop_wait {
 /// The count alone reads as "there was nothing worth pressing", which is the
 /// one thing a walk under a recording seat does not mean (t-5455).
 mod walk_answer_words {
-    use crate::agent_tools_runtime::goal_text;
+    use crate::agent_tools_runtime::{goal_answer, goal_text};
     use serde_json::json;
     use zerocode_core::jev::promote::SEAT_RECORDING;
 
@@ -31069,6 +31069,33 @@ mod walk_answer_words {
             )),
             "press Continue: reached after 1 press(es)"
         );
+    }
+
+    /// A plan written as `walk … && walk …` stops at the goal it missed: in
+    /// words a walk that did not arrive fails its command, and says why where a
+    /// failed command is heard — the bridge carries a failure's stderr alone.
+    /// In JSON it answers as ever, and `reached` says it.
+    #[test]
+    fn a_walk_in_words_that_did_not_arrive_fails_its_command() {
+        for (json_asked, reached, code) in [
+            (false, true, 0),
+            (false, false, 1),
+            (true, true, 0),
+            (true, false, 0),
+        ] {
+            let said = answered(1, reached, json!([{ "outcome": "answered" }]));
+            let answer = goal_answer(json_asked, &said);
+            assert_eq!(answer.exit_code, code, "json {json_asked}, reached {reached}");
+            let words = format!("{}\n", goal_text(&said));
+            let (stdout, stderr) = if code == 0 { (words, "".into()) } else { ("".into(), words) };
+            if json_asked {
+                assert_eq!(answer.stderr, "");
+                let told: serde_json::Value = serde_json::from_str(&answer.stdout).unwrap();
+                assert_eq!(told["result"], said);
+            } else {
+                assert_eq!((answer.stdout, answer.stderr), (stdout, stderr));
+            }
+        }
     }
 
     #[test]

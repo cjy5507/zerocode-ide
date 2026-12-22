@@ -5770,14 +5770,7 @@ pub(super) fn run_goal(
         report["kind"] = serde_json::json!("walk");
         report["at_epoch_ms"] = serde_json::json!(now_epoch_ms());
         ended(report);
-        if command.json {
-            computer_said(format!(
-                "{}\n",
-                serde_json::json!({ "ok": true, "result": value })
-            ))
-        } else {
-            computer_said(format!("{}\n", goal_text(&value)))
-        }
+        goal_answer(command.json, &value)
     };
     // A stopped operator refuses a walk exactly as it refuses one press.
     if let Some(door) = refused_at_the_door(command) {
@@ -6001,6 +5994,17 @@ impl computer_use::errand::desk::Snapshots for AvdSnapshots {
             eprintln!("walk: a fork's snapshot was left on the device: {why}");
         }
     }
+}
+
+/// A walk's answer to whoever ran it, in JSON or in words.
+pub(super) fn goal_answer(json: bool, said: &serde_json::Value) -> zerocode_hookd::TeamAnswer {
+    if json {
+        return computer_said(format!(
+            "{}\n",
+            serde_json::json!({ "ok": true, "result": said })
+        ));
+    }
+    computer_said(format!("{}\n", goal_text(said)))
 }
 
 /// A walk's answer in words, for a caller that did not ask for JSON.

@@ -1625,6 +1625,18 @@ pub const BROWSER_FIELD_REGIONS: &[&str] = &[
     "[role=dialog]",
 ];
 pub const BROWSER_FIELD_HEADINGS: &[&str] = &["legend", "h1", "h2", "h3", "h4", "[role=heading]"];
+/// What makes a one-line field a search field when its page does not declare it
+/// one: its whole name, or a word in its name, id, placeholder or label.
+pub const BROWSER_SEARCH_NAMES: &[&str] = &["q", "query", "keyword"];
+pub const BROWSER_SEARCH_WORDS: &[&str] = &[
+    "search",
+    "검색",
+    "検索",
+    "搜索",
+    "搜尋",
+    "buscar",
+    "búsqueda",
+];
 
 /// The most a press by number waits for its page to settle before it
 /// answers: a quarter second on the wall, hidden tab or not. The door's

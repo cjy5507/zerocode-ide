@@ -1299,6 +1299,20 @@ fn the_same_look_and_goal_cut_the_same_way() {
     assert!(first.kept.windows(2).all(|pair| pair[0] < pair[1]));
 }
 
+/// A page's search field is one the look says so of in so many words: any other
+/// field, another number's word and a word that is no `true` are not one.
+#[test]
+fn a_search_field_is_one_the_look_said_so_of() {
+    let fields = [
+        json!({ "mark": 1, "search": true }),
+        json!({ "mark": 2, "search": false }),
+        json!({ "mark": 3 }),
+        json!({ "mark": 4, "search": "true" }),
+    ];
+    let said: Vec<usize> = (0..6).filter(|mark| searches(&fields, *mark)).collect();
+    assert_eq!(said, [1]);
+}
+
 /// What a field holds is never read: a value equal to the goal's words,
 /// secret or not, moves nothing — only a field's label, placeholder and the
 /// words beside it count.
