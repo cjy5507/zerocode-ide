@@ -2,10 +2,7 @@
 
 Read this when you write the first verbs of a run, read a report, answer a
 question, or use `delegate`, a `send` group, `dispatch --inject` or a remote
-worker. The text was moved here word for word from the former single-file
-guide.
-
-Where a paragraph below says "above" or "below", it means the whole guide, which is now split over several files: the table in `SKILL.md` says which file holds what.
+worker.
 
 ## The shape of a session
 
@@ -17,7 +14,8 @@ The shape of a session is always the same:
    window, come back, and `run-current` still answers the run you were in.
    `run-use <run>` moves you; nothing else does, and a retry of an old request
    never moves you back. Binding and sitting are two facts: `run-use` answers
-   `"seated": true` only when the chair was empty (see the seat rule above).
+   `"seated": true` only when the chair was empty (the seat rule is in
+   `recovery.md`).
 2. `task-create --spec-file <file> --retry-request task-<run>-1` — write each
    slice down BEFORE summoning anyone. A task carries its own spec, and
    `--deps` holds a slice back until the slices it needs have finished.
@@ -61,9 +59,9 @@ The shape of a session is always the same:
    worker's worktree, which means `worker-release` and `git worktree remove`
    destroy it. Read it, and copy anything worth keeping somewhere that
    outlives the worker, BEFORE you retire the seat. A worker that packs a
-   whole analysis into one summary line has lost most of it; that happened
-   here on 2026-08-28 and the only recovery was scraping the pane.
-   The window now keeps a copy itself (t-32798): when a `worker_done` names a
+   whole analysis into one summary line has lost most of it, and the only
+   recovery is scraping the pane.
+   The window keeps a copy itself: when a `worker_done` names a
    `reportPath` (with `"reportKind"` — report, review, brief, handover or proposal —
    when it is one of the last four), or files and folders under
    `"evidencePaths":["/abs/file","/abs/dir"]` (an entry may be
@@ -176,8 +174,8 @@ reply's `quotaNotice.redirected` says both; without the flag a walled
 summons is refused by name, and nothing is written). The same flag is the
 standing order for THAT worker's wall later on: it is written on the worker
 row (`worker-show.onQuotaWall`), and if the worker is witnessed at its
-wall the beat hands its task to exactly that alternative — see the
-handover paragraph below. For auditing there are `run-show`, `inbox`
+wall the beat hands its task to exactly that alternative — see
+`handover.md`. For auditing there are `run-show`, `inbox`
 (this project's runs' mail, nothing moves; `--since <ms>` and `--cursor
 <nextCursor>` walk a whole day page by page) and `reset` (exactly one scope,
 refused if it would touch another project's runs; receipts survive it).

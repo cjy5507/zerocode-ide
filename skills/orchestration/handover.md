@@ -2,10 +2,7 @@
 
 Read this when a worker is at its provider's quota wall or was declined by
 a safety classifier and you want the work to go on elsewhere, or when you
-want the run to keep itself fed with `run-auto`. The text was moved here
-word for word from the former single-file guide.
-
-Where a paragraph below says "above" or "below", it means the whole guide, which is now split over several files: the table in `SKILL.md` says which file holds what.
+want the run to keep itself fed with `run-auto`.
 
 ## Placement, `run-auto`, walls and declines
 

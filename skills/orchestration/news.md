@@ -3,10 +3,7 @@
 Read this when a notice arrives (`went_quiet`, `worker_died`,
 `quota_walled`, a `resumed` receipt, `classifier_declined`) or a pane was
 touched by the person. These are the rest of the rules list that starts in
-`SKILL.md`; the text was moved here word for word from the former
-single-file guide.
-
-Where a paragraph below says "above" or "below", it means the whole guide, which is now split over several files: the table in `SKILL.md` says which file holds what.
+`SKILL.md`.
 
 ## The rest of the rules
 
