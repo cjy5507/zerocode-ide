@@ -8753,6 +8753,63 @@ mod tests {
         );
         assert_eq!(looked.method.provider_name(), None);
         assert!(!looked.method.acts());
+        // The words a walk waits for, counted in the tree it reads anyway: an
+        // app's tree alone, since no other road of a look counts them.
+        let counted = [
+            "observe",
+            "--app",
+            "Safari",
+            "--no-screenshot",
+            "--text",
+            "Sent",
+        ];
+        assert_eq!(
+            parse_command(&words(&counted))
+                .expect("a counted look")
+                .params,
+            json!({ "app": "Safari", "noScreenshot": true, "text": "Sent" })
+        );
+        for refused in [
+            &["observe", "--text", "Sent", "--no-screenshot"][..],
+            &["observe", "--app", "Safari", "--text", "Sent"],
+            &[
+                "observe",
+                "--app",
+                "Safari",
+                "--no-screenshot",
+                "--text",
+                " ",
+            ],
+            &[
+                "observe",
+                "--app",
+                "Safari",
+                "--no-screenshot",
+                "--ocr",
+                "--text",
+                "Sent",
+            ],
+            &[
+                "observe",
+                "--app",
+                "Safari",
+                "--no-screenshot",
+                "--diff",
+                "--text",
+                "Sent",
+            ],
+            &[
+                "observe",
+                "--app",
+                "Safari",
+                "--no-screenshot",
+                "--settle",
+                "--text",
+                "Sent",
+            ],
+        ] {
+            assert!(parse_command(&words(refused)).is_err(), "{refused:?}");
+        }
         let desktop = parse_command(&words(&["observe", "--diff", "--display", "1"]))
             .expect("desktop observe");
         assert_eq!(desktop.params, json!({ "diff": true, "display": 1 }));

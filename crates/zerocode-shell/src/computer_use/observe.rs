@@ -1954,6 +1954,32 @@ mod tests {
         }
     }
 
+    /// The words a walk waits for go to the helper with a look of the tree
+    /// alone, and how many elements show them comes back beside it. A look
+    /// that asked for none says none.
+    #[test]
+    fn a_look_of_the_tree_answers_how_often_the_words_stand() {
+        let mut call = |method: &str, ask: Value| -> Result<Value, ComputerUseError> {
+            assert_eq!(method, "getAppState");
+            let mut frame = serde_json::json!({ "snapshot": {
+                "app": { "name": "Mail" }, "window": { "id": 7 }, "treeText": "1 text Sent", "elementCount": 1,
+            }});
+            if ask["text"] == "Sent" {
+                frame["count"] = 1.into();
+            }
+            Ok(frame)
+        };
+        let memory = super::super::eye::Memory::new();
+        let mut params = Map::new();
+        params.insert("app".into(), "Mail".into());
+        params.insert("noScreenshot".into(), true.into());
+        let plain = observe_with(&params, &memory, &mut call, &mut |_| {}).unwrap();
+        assert!(plain.get("count").is_none(), "{plain}");
+        params.insert("text".into(), "Sent".into());
+        let counted = observe_with(&params, &memory, &mut call, &mut |_| {}).unwrap();
+        assert_eq!(counted["count"], 1, "{counted}");
+    }
+
     /// The measurement: every look leaves one line of numbers — how many
     /// rectangles changed and what share, the frame's and the last act's
     /// stamps, the picture's size and scale — and nothing it saw: no
