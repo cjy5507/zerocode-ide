@@ -9406,6 +9406,23 @@ function writeDisabled(node, disabled) {
   if (node.disabled !== disabled) node.disabled = disabled;
 }
 
+/* A class that is set only when it changes — a poll that brings nothing must
+ * leave the DOM untouched, and a same-value toggle still records a mutation. */
+function writeClass(node, name, on) {
+  if (node.classList.contains(name) !== on) node.classList.toggle(name, on);
+}
+
+function writeHidden(node, hidden) {
+  if (node.hidden !== hidden) node.hidden = hidden;
+}
+
+function deskElement(tag, className, text = "") {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text) node.textContent = text;
+  return node;
+}
+
 function reconcileElementOrder(host, wanted) {
   if (host.children.length === 0) {
     host.append(...wanted);

@@ -6535,8 +6535,9 @@ async function refreshAccountUsage(provider, force = false) {
   const { plan, fetching } = state.usage;
   paintAccounts(provider);
   // Each pane's row says its own account and share (t-46106); the rows repaint
-  // only where their words moved.
-  paintWorktreeAgents();
+  // only where their words moved. The page's first reading can answer before the
+  // script that draws them has loaded.
+  if (typeof paintWorktreeAgents === "function") paintWorktreeAgents();
   // While a reading is out, ask again — the backend's floor makes the asking free.
   clearTimeout(state.usageAsk.handle);
   if (fetching) {
