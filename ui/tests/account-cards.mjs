@@ -503,5 +503,49 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
     JSON.stringify(proposals),
   );
 
+  // ---- a yes and the mode are the person's alone ----------------------------
+  // The notice stands outside the settings pane, where nothing but its own mark keeps an agent's press off it.
+  const hands = {};
+  for (const one of CARDS) {
+    await page.evaluate(async (one) => {
+      const { login, open } = window.__CARD__;
+      const near = { kind: "switch", from: "one", to: "two", reason: { near_limit: { window: "session", used_percent: 93 } } };
+      const plan = {
+        mode: "ask", active: "one", decision: near, next: null, token: "whose", last_switch_ms: null, cooldown_until_ms: null,
+        picked_at_ms: null, now_ms: Date.now(),
+        fitness: [{ id: "one", room_percent: 7, unfit: null }, { id: "two", room_percent: 90, unfit: null }],
+      };
+      window[one.held] = { accounts: [login("one"), login("two")], active: "one", can_add: true };
+      window.__ANSWER__[one.usage] = () => ({ accounts: [], plan, sent: 0, fetching: false });
+      window.__HANDS__ = [];
+      window.__IPC_LOG__ = (command, args, options) => {
+        if ([one.apply, one.setMode].includes(command)) window.__HANDS__.push(options?.headers?.["zerocode-hand"] ?? null);
+      };
+      window.__ANSWER__[one.apply] = () => { throw new Error("the proposal moved on"); };
+      await open();
+    }, one);
+    const marked = await page.evaluate((one) => [
+      document.getElementById(`${one.strip}-autoswitch`),
+      document.getElementById(`${one.strip}-switch-now`),
+      [...document.querySelectorAll(".toast .toast-action")].at(-1),
+    ].map((control) => Boolean(control?.closest("[data-person-only]"))), one);
+    await page.evaluate((one) => asAgentPress(() => document.getElementById(`${one.strip}-switch-now`).click()), one);
+    await page.evaluate(() => window.__CARD__.settled());
+    await page.click(`#${one.strip}-switch-now`);
+    await page.evaluate(() => window.__CARD__.settled());
+    hands[one.id] = await page.evaluate((one) => {
+      delete window.__IPC_LOG__;
+      delete window.__ANSWER__[one.usage];
+      delete window.__ANSWER__[one.apply];
+      return window.__HANDS__;
+    }, one);
+    hands[one.id] = { marked, said: hands[one.id] };
+  }
+  ok(
+    "the mode, the card's 「지금 바꾸기」 and the notice's each carry the mark that keeps an agent's press off, and a press says whose hand it was",
+    every(hands, ({ marked, said }) => same(marked, [true, true, true]) && same(said, ["agent", "person"])),
+    JSON.stringify(hands),
+  );
+
   await page.close();
 }

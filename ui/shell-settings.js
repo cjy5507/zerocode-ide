@@ -5581,9 +5581,9 @@ const ACCOUNT_PROVIDERS = [
     remove: (id, hand) => invoke("remove_claude_account", { id }, { hand }),
     usage: (force) => invoke("claude_account_usage", { force }),
     setMode: (mode, hand) => commitSetting("claude_autoswitch_mode", "set_claude_autoswitch_mode", { mode }, { hand }),
-    apply: (token, hand, by) => invoke("claude_autoswitch_apply", { token, by }, { hand }),
+    apply: (token, hand) => invoke("claude_autoswitch_apply", { token }, { hand }),
     // An `auto` plan is this window's to carry out. Codex's backend switches as
-    // it reads (`codex_usage`), and takes a yes from nobody but a person.
+    // it reads (`codex_usage`).
     appliesAuto: true,
     // Where a login belongs, as its row says it, and the one word of that its
     // short name wears.
@@ -6364,20 +6364,20 @@ function paintAccountSwitch(provider) {
     writeDisabled(button, state.applying);
   }
   if (state.notice && state.notice.token !== state.offered) {
-    state.notice.toast?.remove();
+    state.notice.toast.remove();
     state.notice = null;
   }
   if (plan && !state.notice && !state.applying) {
     const { token } = plan;
-    state.notice = {
-      token,
-      toast: toast(words, "", {
-        action: {
-          label: t("settings.accounts.switchNow", "지금 바꾸기"),
-          run: () => void applyAccountSwitch(provider, token),
-        },
-      }),
-    };
+    const asking = toast(words, "", {
+      action: {
+        label: t("settings.accounts.switchNow", "지금 바꾸기"),
+        run: () => void applyAccountSwitch(provider, token),
+      },
+    });
+    // The yes is the person's alone here too (shell-self-act.js).
+    asking.dataset.personOnly = "";
+    state.notice = { token, toast: asking };
   }
   paintAccountBar(provider);
 }
@@ -6506,7 +6506,7 @@ async function refreshAccountUsage(provider, force = false) {
   // and the plan is where this window first hears of it.
   if (plan && state.report.accounts && !planIsOfChosen(provider, plan)) void readAccounts(provider);
   if (provider.appliesAuto && state.mode === "auto" && plan?.mode === "auto" && accountSwitchActs(plan)) {
-    void applyAccountSwitch(provider, plan.token, "auto");
+    void applyAccountSwitch(provider, plan.token, "program");
   }
 }
 
@@ -6514,10 +6514,12 @@ async function refreshAccountUsage(provider, force = false) {
  * 설정 줄의 단추는 그 줄을 그린 계획의 토큰, `auto`는 그 박자의 계획의 토큰. 창이
  * 이미 다른 계획을 들고 있으면 그 옛 토큰은 보내지도 않고 「제안이 바뀌었다」고
  * 말한다. 보낸 토큰도 백엔드가 지금 계획과 다시 대조해 다르면 거절한다. 박자는 한
- * 토큰을 한 번만 보내고, 사람의 「예」는 쉬고 난 뒤 같은 토큰으로도 다시 받는다. */
-async function applyAccountSwitch(provider, token, by = "ask") {
+ * 토큰을 한 번만 보내고, 사람의 「예」는 쉬고 난 뒤 같은 토큰으로도 다시 받는다.
+ * 누가 바꾸는지는 `hand` 하나가 말한다: 박자는 아무도 누르지 않은 `program`이다. */
+async function applyAccountSwitch(provider, token, hand = handNow()) {
   const { state } = provider;
-  if (state.applying || (by === "auto" && token === state.applied)) return;
+  const beat = hand === "program";
+  if (state.applying || (beat && token === state.applied)) return;
   if (token !== state.usage.plan?.token) {
     showError(t("settings.accounts.switchStale", "제안이 바뀌어 그 제안으로는 바꾸지 않았습니다 — 지금 제안을 확인하세요"));
     await refreshAccountUsage(provider);
@@ -6529,7 +6531,7 @@ async function applyAccountSwitch(provider, token, by = "ask") {
   let receipt = null;
   let refused = false;
   try {
-    receipt = await provider.apply(token, handNow(), by);
+    receipt = await provider.apply(token, hand);
   } catch (error) {
     showError(error);
     refused = true;
@@ -6539,7 +6541,7 @@ async function applyAccountSwitch(provider, token, by = "ask") {
   if (refused) {
     // A person is standing before the proposal that was refused, so the one that
     // stands now is read at once; the beat asks again on its own time.
-    if (by === "ask") await refreshAccountUsage(provider);
+    if (!beat) await refreshAccountUsage(provider);
     return;
   }
   state.dismissed = null;

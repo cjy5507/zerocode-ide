@@ -4498,7 +4498,7 @@
              moves — a working pane keeps the login it was started with. -->
         <label class="settings-field">
           <span class="settings-label" data-i18n="settings.accounts.autoSwitch">한도 앞에서 계정 자동 전환</span>
-          <select class="settings-input" id="account-autoswitch">
+          <select class="settings-input" id="account-autoswitch" data-person-only>
             <option value="off" data-i18n="settings.accounts.autoSwitchOff">끔</option>
             <option value="ask" data-i18n="settings.accounts.autoSwitchAsk">물어보기</option>
             <option value="auto" data-i18n="settings.accounts.autoSwitchAuto">자동</option>
@@ -4507,7 +4507,7 @@
         <p class="settings-hint" data-i18n="settings.accounts.autoSwitchHint">계정마다 사용량을 따로 읽어, 고른 계정이 한도에 가까워지면 남은 몫이 가장 큰 계정으로 다음 소환을 보냅니다. 일하는 판은 제 로그인으로 계속하고, 한도에 닿은 판만 같은 대화·같은 자리로 새 계정에서 이어집니다.</p>
         <p class="settings-hint account-switch-note" id="account-switch-note" role="status" aria-live="polite" hidden>
           <span id="account-switch-said"></span>
-          <button class="btn" id="account-switch-now" type="button" data-i18n="settings.accounts.switchNow">지금 바꾸기</button>
+          <button class="btn" id="account-switch-now" type="button" data-person-only data-i18n="settings.accounts.switchNow">지금 바꾸기</button>
           <button class="btn" id="account-switch-dismiss" type="button" data-i18n="settings.accounts.dismissProposal">닫기</button>
         </p>
 

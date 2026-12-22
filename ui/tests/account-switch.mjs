@@ -161,7 +161,6 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
     return {
       before,
       applies: window.__SWITCH_APPLIES__.length,
-      by: applied?.by ?? null,
       token: applied?.token ?? null,
       carried: Object.keys(applied ?? {}).sort().join(","),
       launches: window.__LAUNCHES__,
@@ -178,8 +177,8 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
       asked.before.gaugeB.includes("10%") && asked.before.gaugeB.includes("80%") &&
       asked.before.gaugeA.includes("96%") &&
       asked.before.nextShown && asked.before.next.includes("b…ture") && asked.before.next.includes("80%") &&
-      asked.applies === 1 && asked.by === "ask" && asked.token === "tok-ask-1" &&
-      asked.carried === "by,token" &&
+      asked.applies === 1 && asked.token === "tok-ask-1" &&
+      asked.carried === "token" &&
       asked.launches === 0 && asked.closed === 0,
     JSON.stringify(asked),
   );
@@ -211,16 +210,21 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
     window.__SWITCH_APPLIES__ = [];
     window.__LAUNCHES__ = 0;
     window.__CLOSED__ = [];
+    const hands = [];
+    window.__IPC_LOG__ = (command, args, options) => {
+      if (command === "claude_autoswitch_apply") hands.push(options?.headers?.["zerocode-hand"] ?? null);
+    };
     await readClaudePlan();
     await new Promise((done) => setTimeout(done, 80));
     const once = window.__SWITCH_APPLIES__.length;
     // The same plan again — the same token — applies nothing more.
     await readClaudePlan();
     await new Promise((done) => setTimeout(done, 80));
+    delete window.__IPC_LOG__;
     return {
       once,
       twice: window.__SWITCH_APPLIES__.length,
-      by: window.__SWITCH_APPLIES__[0]?.by ?? null,
+      hands,
       noteShown: !document.getElementById("account-switch-note").hidden,
       launches: window.__LAUNCHES__,
       closed: window.__CLOSED__.length,
@@ -228,7 +232,7 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
   }, { report: plan("auto", switching, "tok-auto-1") });
   ok(
     "auto mode applies the plan once per token without a press, proposes nothing, and the window still launches and closes nothing",
-    auto.once === 1 && auto.twice === 1 && auto.by === "auto" && !auto.noteShown &&
+    auto.once === 1 && auto.twice === 1 && auto.hands.join() === "program" && !auto.noteShown &&
       auto.launches === 0 && auto.closed === 0,
     JSON.stringify(auto),
   );

@@ -1,5 +1,6 @@
 //! Usage commands.
 
+use crate::computer_use::self_surface::{Hand, PERSON_HAND};
 use crate::*;
 use zerocode_core::account::Provider;
 
@@ -316,22 +317,22 @@ pub(crate) fn claude_account_usage(
 }
 
 /// Apply the plan the window was shown — by its token, so a `yes` given to
-/// a proposal that has since changed is refused (t-7538). `by` is `auto`
-/// for the beat's own move and `ask` for a person's acceptance. What each
-/// moved pane runs is read off its own transcript by the backend, never
-/// handed over by the page.
+/// a proposal that has since changed is refused (t-7538). The window's gate
+/// lets two hands through: a person's is their yes, `program` the beat's own
+/// move. What each moved pane runs is read off its own transcript by the
+/// backend, never handed over by the page.
 #[tauri::command(async)]
 pub(crate) fn claude_autoswitch_apply(
     app: AppHandle,
+    hand: Hand<'_>,
     token: String,
-    by: String,
 ) -> Result<crate::account_switch::Applied, String> {
-    if by != "auto" && by != "ask" {
-        return Err(format!(
-            "{by}는 전환의 주체로 아는 낱말이 아닙니다 (auto|ask)"
-        ));
-    }
-    let applied = crate::account_switch::apply(&app, &token, &by)?;
+    let by = if hand.0 == Some(PERSON_HAND) {
+        "ask"
+    } else {
+        "auto"
+    };
+    let applied = crate::account_switch::apply(&app, &token, by)?;
     if applied.switched_default {
         crate::cmd::bots::emit_bots_accounts_changed(&app);
     }
