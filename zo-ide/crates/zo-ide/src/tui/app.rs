@@ -18364,7 +18364,7 @@ mod tests {
 
     #[test]
     fn permission_dialog_and_mode_picker_require_a_plain_press() {
-        use crossterm::event::KeyCode;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         use runtime::message_stream::PermissionDecision;
         use tokio::sync::oneshot::error::TryRecvError;
 
@@ -18372,7 +18372,8 @@ mod tests {
         let mut ui = test_ui();
         let (prompt, mut decision) = permission_prompt(&ids, "toolu_guard", "bash");
         ui.block(prompt);
-        for key in [KeyCode::Char('1'), KeyCode::Enter].into_iter().flat_map(non_decision_keys) {
+        let line_feed = KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL);
+        for key in [KeyCode::Char('1'), KeyCode::Enter].into_iter().flat_map(non_decision_keys).chain([line_feed]) {
             ui.parked_key_on(key, None);
             assert_eq!(decision.try_recv(), Err(TryRecvError::Empty), "{key:?}");
         }
@@ -18398,13 +18399,173 @@ mod tests {
         for ch in "한글 1".chars() {
             ui.parked_key_on(KeyCode::Char(ch).into(), None);
         }
+        let mut draft = "한글 1".to_string();
         for key in non_decision_keys(KeyCode::Enter) {
+            if new_line_keys().contains(&key) {
+                draft.push('\n');
+            }
             ui.parked_key_on(key, None);
             assert_eq!(answer.try_recv(), Err(TryRecvError::Empty), "{key:?}");
-            assert_eq!(ui.composer.text(), "한글 1");
+            assert_eq!(ui.composer.text(), draft, "{key:?}");
         }
         ui.parked_key_on(KeyCode::Enter.into(), None);
         assert_eq!(answer.try_recv(), Ok(vec!["한글 1".to_string()]));
+    }
+
+    /// The keys that start a new line in a draft, as a terminal delivers them.
+    fn new_line_keys() -> [crossterm::event::KeyEvent; 5] {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        [
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT),
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT),
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL),
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT | KeyModifiers::ALT),
+            KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL),
+        ]
+    }
+
+    /// `key` on an idle screen, and the words it sent, if it sent any.
+    fn sent_by(ui: &mut super::Ui, key: crossterm::event::KeyEvent) -> Option<String> {
+        match ui.idle_event(&crossterm::event::Event::Key(key)) {
+            super::KeyOutcome::Submitted(submission) => Some(submission.text),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_new_line_key_adds_a_line_and_enter_sends_the_draft_once() {
+        use crossterm::event::{KeyCode, KeyEvent};
+
+        for new_line in new_line_keys() {
+            let mut ui = test_ui();
+            for key in [KeyEvent::from(KeyCode::Char('한')), new_line, KeyEvent::from(KeyCode::Char('글'))] {
+                assert_eq!(sent_by(&mut ui, key), None, "{new_line:?}");
+            }
+            assert_eq!(ui.composer.text(), "한\n글", "{new_line:?}");
+            assert_eq!(sent_by(&mut ui, KeyCode::Enter.into()).as_deref(), Some("한\n글"), "{new_line:?}");
+            assert!(ui.composer.is_empty(), "{new_line:?}");
+        }
+    }
+
+    #[test]
+    fn a_new_line_key_mid_turn_neither_steers_nor_queues() {
+        use crossterm::event::{KeyCode, KeyEvent};
+
+        for new_line in new_line_keys() {
+            let mut ui = test_ui();
+            let control = ClosingTurnControl::default();
+            let mut exit_after = false;
+            for key in [KeyEvent::from(KeyCode::Char('한')), new_line, KeyEvent::from(KeyCode::Char('글'))] {
+                ui.turn_key_input(&key, false, &control, &mut exit_after, None);
+            }
+            assert!(control.steers.borrow().is_empty(), "{new_line:?} steered");
+            assert!(ui.pending_input.lines(80).is_empty(), "{new_line:?} queued");
+            assert_eq!(ui.composer.text(), "한\n글", "{new_line:?}");
+
+            ui.turn_key_input(&KeyCode::Enter.into(), false, &control, &mut exit_after, None);
+            assert_eq!(control.steers.borrow().as_slice(), ["한\n글"], "{new_line:?}");
+        }
+    }
+
+    #[test]
+    fn shift_enter_over_the_slash_popup_picks_and_sends_nothing() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let mut ui = test_ui();
+        ui.callables = Some(Vec::new());
+        for ch in "/mo".chars() {
+            assert_eq!(sent_by(&mut ui, KeyCode::Char(ch).into()), None);
+        }
+        assert!(ui.popup().is_some(), "the popup the key goes over is up");
+        assert_eq!(sent_by(&mut ui, KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT)), None);
+        assert_eq!(ui.composer.text(), "/mo\n");
+    }
+
+    #[test]
+    fn shift_enter_over_the_mention_popup_picks_and_sends_nothing() {
+        use super::mention::{Candidate, MentionType, Selection};
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let mut ui = test_ui();
+        ui.skill_catalog = Some(vec![Candidate {
+            display_name: "release".to_string(),
+            description: None,
+            search_terms: vec!["release".to_string()],
+            mention_type: MentionType::Skill,
+            selection: Selection::Tool { insert_text: "$release".to_string() },
+        }]);
+        assert_eq!(sent_by(&mut ui, KeyCode::Char('@').into()), None);
+        assert!(ui.mentions.is_open(), "the popup the key goes over is up");
+        assert_eq!(sent_by(&mut ui, KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT)), None);
+        assert_eq!(ui.composer.text(), "@\n");
+    }
+
+    #[test]
+    fn a_new_line_key_lands_in_a_freeform_answer() {
+        use crossterm::event::{Event, KeyCode, KeyEvent};
+        use tokio::sync::oneshot::error::TryRecvError;
+
+        for new_line in new_line_keys() {
+            let mut ui = test_ui();
+            let (prompt, mut answer) = freeform_question_prompt(&BlockIdGen::default(), "Why?");
+            ui.block(prompt);
+            for key in [KeyEvent::from(KeyCode::Char('한')), new_line, KeyEvent::from(KeyCode::Char('글'))] {
+                ui.idle_event(&Event::Key(key));
+                assert_eq!(answer.try_recv(), Err(TryRecvError::Empty), "{new_line:?}");
+            }
+            assert_eq!(ui.composer.text(), "한\n글", "{new_line:?}");
+            ui.idle_event(&Event::Key(KeyCode::Enter.into()));
+            assert_eq!(answer.try_recv(), Ok(vec!["한\n글".to_string()]), "{new_line:?}");
+        }
+    }
+
+    #[test]
+    fn a_new_line_key_lands_in_the_own_answer_row() {
+        use crossterm::event::{Event, KeyCode, KeyEvent};
+        use runtime::message_stream::{QuestionOption, UserQuestionPrompt};
+        use tokio::sync::oneshot::error::TryRecvError;
+
+        for new_line in new_line_keys() {
+            let mut ui = test_ui();
+            let (responder, mut answer) = tokio::sync::oneshot::channel();
+            ui.block(RenderBlock::UserQuestionPrompt(UserQuestionPrompt {
+                id: BlockIdGen::default().next(),
+                question: "Which store?".to_string(),
+                header: None,
+                options: vec![QuestionOption::plain("Redis"), QuestionOption::plain("Disk")],
+                multi_select: false,
+                step: None,
+                moves: None,
+                responder,
+            }));
+            for _ in 0..2 {
+                ui.idle_event(&Event::Key(KeyCode::Down.into()));
+            }
+            assert!(ui.parked_question().is_some_and(super::view::Question::is_other_input));
+            for key in [KeyEvent::from(KeyCode::Char('한')), new_line, KeyEvent::from(KeyCode::Char('글'))] {
+                ui.idle_event(&Event::Key(key));
+                assert_eq!(answer.try_recv(), Err(TryRecvError::Empty), "{new_line:?}");
+            }
+            assert_eq!(ui.composer.text(), "한\n글", "{new_line:?}");
+            ui.idle_event(&Event::Key(KeyCode::Enter.into()));
+            assert_eq!(answer.try_recv(), Ok(vec!["한\n글".to_string()]), "{new_line:?}");
+        }
+    }
+
+    #[test]
+    fn an_unbound_control_letter_types_nothing_and_altgr_still_types() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let mut ui = test_ui();
+        ui.skill_catalog = Some(Vec::new());
+        for letter in ['g', 'b', 'x'] {
+            sent_by(&mut ui, KeyEvent::new(KeyCode::Char(letter), KeyModifiers::CONTROL));
+        }
+        assert_eq!(ui.composer.text(), "");
+        // AltGr reaches Windows as Control with Alt.
+        sent_by(&mut ui, KeyEvent::new(KeyCode::Char('@'), KeyModifiers::CONTROL | KeyModifiers::ALT));
+        assert_eq!(ui.composer.text(), "@");
     }
 
     fn check_cancelled_permission_digits(keys: &[crossterm::event::KeyEvent]) {
