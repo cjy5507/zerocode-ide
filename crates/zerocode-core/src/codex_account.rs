@@ -83,6 +83,9 @@ pub struct CodexIdentity {
     /// `chatgpt_account_id` claim).
     #[serde(default)]
     pub provider_account_id: Option<String>,
+    /// The user the token was made for (`chatgpt_user_id`, as the CLI reads it).
+    #[serde(default)]
+    pub user_id: Option<String>,
     /// The workspace's display name, when the token names one.
     #[serde(default)]
     pub workspace_label: Option<String>,
@@ -104,6 +107,19 @@ impl CodexIdentity {
     /// [`login_id`] of whoever signed in.
     pub fn login_id(&self) -> Option<String> {
         login_id(self.provider_account_id.as_deref(), self.email.as_deref())
+    }
+
+    /// Whether `other` is this same person in this same ChatGPT account. Two
+    /// tokens that both carry a user number are told apart by it, as the CLI
+    /// does: an address can change, and the login is still theirs. Two keys
+    /// name nobody and are not told apart here.
+    pub fn same_login(&self, other: &Self) -> bool {
+        match (&self.user_id, &other.user_id) {
+            (Some(mine), Some(theirs)) => {
+                mine == theirs && self.provider_account_id == other.provider_account_id
+            }
+            _ => self.login_id() == other.login_id(),
+        }
     }
 
     /// The face a row shows (`login_label`).
@@ -154,6 +170,10 @@ pub fn identity_from_auth(json: &str) -> (AuthKind, CodexIdentity) {
                 .and_then(|held| held.as_str())
                 .or_else(|| from_block(auth_claims, "chatgpt_account_id"))
                 .or_else(|| claim(&payload, "chatgpt_account_id")),
+        ),
+        user_id: tidy(
+            from_block(auth_claims, "chatgpt_user_id")
+                .or_else(|| from_block(auth_claims, "user_id")),
         ),
         workspace_label: tidy(
             from_block(auth_claims, "workspace_name")
@@ -259,6 +279,7 @@ mod tests {
                     "email": "dev@example.com",
                     "https://api.openai.com/auth": {
                         "chatgpt_account_id": "acct-1",
+                        "chatgpt_user_id": "user-1",
                         "workspace_name": "Example Inc",
                     },
                 })),
@@ -272,6 +293,7 @@ mod tests {
         assert_eq!(kind, AuthKind::Oauth);
         assert_eq!(identity.email.as_deref(), Some("dev@example.com"));
         assert_eq!(identity.provider_account_id.as_deref(), Some("acct-1"));
+        assert_eq!(identity.user_id.as_deref(), Some("user-1"));
         assert_eq!(identity.workspace_label.as_deref(), Some("Example Inc"));
         assert_eq!(
             identity.label().as_deref(),
@@ -354,6 +376,7 @@ mod tests {
             email: Some("DEV@example.com".into()),
             workspace_label: Some("Work".into()),
             provider_account_id: Some("acct-1".into()),
+            user_id: None,
         };
         assert!(
             duplicate_of(&held, &same).is_some(),
@@ -361,9 +384,9 @@ mod tests {
         );
         // A token often names no workspace; its account id still tells them apart.
         let other = CodexIdentity {
-            email: Some("dev@example.com".into()),
-            workspace_label: None,
             provider_account_id: Some("acct-2".into()),
+            workspace_label: None,
+            ..same.clone()
         };
         assert!(duplicate_of(&held, &other).is_none());
         let mut nameless = held;
@@ -376,6 +399,30 @@ mod tests {
         };
         assert!(duplicate_of(&nameless, &colleague).is_none());
         assert!(duplicate_of(&nameless, &CodexIdentity::default()).is_none());
+    }
+
+    /// The user number tells two logins apart where both name one, for a person
+    /// can change their address and an address can pass to somebody else. Where
+    /// either names none, the address does.
+    #[test]
+    fn a_login_is_its_users_whatever_their_address_is_now() {
+        let login = |account: &str, user: Option<&str>, email: &str| CodexIdentity {
+            email: Some(email.into()),
+            provider_account_id: Some(account.into()),
+            user_id: user.map(str::to_string),
+            workspace_label: None,
+        };
+        let mine = login("acct-1", Some("user-1"), "old@example.com");
+        for (other, same) in [
+            (login("acct-1", Some("user-1"), "new@example.com"), true),
+            (login("acct-1", Some("user-2"), "old@example.com"), false),
+            (login("acct-2", Some("user-1"), "old@example.com"), false),
+            (login("acct-1", None, "OLD@example.com"), true),
+            (login("acct-1", None, "new@example.com"), false),
+        ] {
+            assert_eq!(mine.same_login(&other), same, "{other:?}");
+            assert_eq!(other.same_login(&mine), same, "{other:?}");
+        }
     }
 
     #[test]

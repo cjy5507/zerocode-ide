@@ -35,6 +35,7 @@ use zerocode_core::codex_account::{
     identity_from_auth,
 };
 use zerocode_core::process_tree::{Ran, run_bounded};
+use zerocode_hookd::codex_runtime_auth::{monotonically_fresher, same_identity};
 
 use crate::account_store::{self, write_private};
 
@@ -213,19 +214,31 @@ fn sync_runtime_model_cache(source_home: &Path, runtime: &Path) {
 /// [`auth_fixture_of`] one person, whose rows the tests make.
 #[cfg(test)]
 pub(crate) fn auth_fixture(account: &str, refreshed_at: &str, access: &str) -> String {
-    auth_fixture_of("person@example.com", account, refreshed_at, access)
+    auth_fixture_of(
+        ("user-person", "person@example.com"),
+        account,
+        refreshed_at,
+        access,
+    )
 }
 
 /// One `auth.json` the way the CLI writes one: an `id_token` whose payload
-/// carries the email, the account id beside it, and the `last_refresh`
-/// stamp this module's direction rule reads.
+/// carries the user's number and address, the account id beside it, and the
+/// `last_refresh` stamp this module's direction rule reads.
 #[cfg(test)]
-fn auth_fixture_of(email: &str, account: &str, refreshed_at: &str, access: &str) -> String {
+fn auth_fixture_of(
+    (user, email): (&str, &str),
+    account: &str,
+    refreshed_at: &str,
+    access: &str,
+) -> String {
     use base64::Engine as _;
     // The three segments `identity_from_auth` needs before it will call this a
     // login.
     let segment = |bytes: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
-    let claims = format!(r#"{{"email":"{email}","sub":"{account}"}}"#);
+    let claims = format!(
+        r#"{{"email":"{email}","https://api.openai.com/auth":{{"chatgpt_user_id":"{user}"}}}}"#
+    );
     let id_token = format!(
         "{}.{}.{}",
         segment(br#"{"alg":"none"}"#),
@@ -246,8 +259,7 @@ fn auth_fixture_of(email: &str, account: &str, refreshed_at: &str, access: &str)
 /// live branch, and a second copy of the rule is a second answer waiting to
 /// disagree (t-5777).
 pub(crate) fn runtime_copy_wins(runtime: &str, stored: &str) -> bool {
-    zerocode_hookd::codex_runtime_auth::same_identity(runtime, stored)
-        && zerocode_hookd::codex_runtime_auth::monotonically_fresher(runtime, stored)
+    same_identity(runtime, stored) && monotonically_fresher(runtime, stored)
 }
 
 /// Save the login a pane renewed in the shared home to the account it is of.
@@ -276,7 +288,7 @@ pub(crate) fn take_back(store: &CodexAccountStore, record: &CodexRuntimeAuth, ru
         return;
     }
     let (put_kind, put_who) = identity_from_auth(put);
-    let owner = if (kind, who.login_id()) == (put_kind, put_who.login_id()) {
+    let owner = if kind == put_kind && who.same_login(&put_who) {
         store.accounts.iter().find(|account| account.id == recorded)
     } else {
         duplicate_of(&store.accounts, &who)
@@ -756,18 +768,21 @@ fn take_login(config_root: &Path, id: &str, attempt: &Path) -> Result<CodexAccou
         .iter_mut()
         .find(|account| account.id == id)
         .ok_or("로그인 중 계정이 바뀌었습니다. 계정 목록을 새로 확인하세요")?;
-    // A row made with a key names nobody and takes the first name it gets.
-    if held
+    let own = Path::new(&held.home_dir).join(AUTH_FILE);
+    // A row made with a key names nobody and takes the first name it gets. One
+    // whose person has changed their address knows them by the login it holds.
+    let theirs = held
         .login_id()
-        .is_some_and(|own| identity.login_id() != Some(own))
-    {
+        .is_none_or(|row| identity.login_id() == Some(row))
+        || std::fs::read_to_string(&own).is_ok_and(|stored| same_identity(&login, &stored));
+    if !theirs {
         return Err(
             "다른 계정으로 로그인해서 이 계정의 로그인은 그대로 두었습니다. 브라우저에서 이 계정으로 \
              바꾼 뒤 다시 로그인하세요. 새 계정이라면 「계정 추가」를 누르세요."
                 .into(),
         );
     }
-    write_private(&Path::new(&held.home_dir).join(AUTH_FILE), &login)?;
+    write_private(&own, &login)?;
     held.email = identity.email;
     held.workspace_label = identity.workspace_label;
     held.provider_account_id = identity.provider_account_id;
@@ -1218,6 +1233,33 @@ mod tests {
         }
     }
 
+    /// Somebody whose ChatGPT address has changed signs in again: the login is
+    /// theirs, and the row takes the new address.
+    #[test]
+    fn signing_in_again_under_a_new_address_is_the_same_person() {
+        let root = tempfile::tempdir().expect("a data root");
+        let mine = auth_fixture("account-one", "2026-09-17T02:48:26Z", "at-mine");
+        let (home, _) = one_selected_account(root.path(), &mine);
+        let attempt = tempfile::tempdir().expect("what the sign-in leaves");
+        let renamed = auth_fixture_of(
+            ("user-person", "renamed@example.com"),
+            "account-one",
+            "2026-09-18T02:48:26Z",
+            "at-renamed",
+        );
+        std::fs::write(attempt.path().join(AUTH_FILE), &renamed).expect("their new login");
+
+        let store = take_login(root.path(), "acct-1", attempt.path()).expect("their own login");
+        assert_eq!(
+            store.accounts[0].email.as_deref(),
+            Some("renamed@example.com")
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.join(AUTH_FILE)).expect("the row's login"),
+            renamed
+        );
+    }
+
     /// The variable a launch names is the one a look names (t-76759): the
     /// window's `zo models` read reads [`reading_env`], a pane is launched
     /// with [`launch_env`], and only the launch carries settings and puts
@@ -1383,11 +1425,12 @@ mod tests {
         materialize_into(root.path(), &runtime).expect("materialize");
         let read = |home: &Path| std::fs::read_to_string(home.join(AUTH_FILE)).ok();
 
+        let person = ("user-person", "person@example.com");
         for (who, account, kept) in [
-            ("person@example.com", "account-three", false),
+            (person, "account-three", false),
             // A colleague in the same workspace.
-            ("other@example.com", "account-one", false),
-            ("person@example.com", "account-two", true),
+            (("user-other", "other@example.com"), "account-one", false),
+            (person, "account-two", true),
         ] {
             let theirs = auth_fixture_of(who, account, "2026-09-22T00:00:00Z", "at-theirs");
             std::fs::write(runtime.join(AUTH_FILE), &theirs).expect("another login");
@@ -1419,14 +1462,28 @@ mod tests {
         write_store(root.path(), &store).expect("two rows of one name");
         let read = |home: &Path| std::fs::read_to_string(home.join(AUTH_FILE)).expect("a login");
 
-        for held in ["account-one", "account-no-row-names"] {
+        for (held, address) in [
+            ("account-one", "person@example.com"),
+            ("account-no-row-names", "person@example.com"),
+            // They changed their address, and the renewed token says so.
+            ("account-one", "renamed@example.com"),
+        ] {
             let put = auth_fixture(held, "2026-09-18T02:48:26Z", "at-put");
             std::fs::write(second.join(AUTH_FILE), put).expect("the row's login");
             materialize_into(root.path(), &runtime).expect("materialize");
-            let renewed = auth_fixture(held, "2026-09-21T06:32:33Z", "at-renewed");
+            let renewed = auth_fixture_of(
+                ("user-person", address),
+                held,
+                "2026-09-21T06:32:33Z",
+                "at-renewed",
+            );
             std::fs::write(runtime.join(AUTH_FILE), &renewed).expect("a pane renewed it");
             materialize_into(root.path(), &runtime).expect("materialize");
-            assert_eq!(read(&second), renewed, "{held}: the row kept a spent login");
+            assert_eq!(
+                read(&second),
+                renewed,
+                "{held}, {address}: the row kept a spent login"
+            );
         }
         assert_eq!(read(&home), mine, "another row's login was replaced");
     }

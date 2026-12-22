@@ -35,7 +35,7 @@ use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
-use zerocode_core::codex_account::{identity_from_auth, login_id};
+use zerocode_core::codex_account::{CodexIdentity, identity_from_auth};
 
 use crate::codex_mirror::Home;
 
@@ -200,14 +200,20 @@ pub fn monotonically_fresher(candidate: &str, baseline: &str) -> bool {
     }
 }
 
-/// Who this credential belongs to, as far as a comparison needs.
-///
-/// The login's id ([`login_id`]) when it is OAuth: `tokens.account_id` alone
-/// is every member's of a workspace, and a colleague signed in inside a pane
-/// must not land in the person's own home. The API key itself when it is a key
-/// (equality is the identity there). `None` means "cannot tell", which every
+/// Who a credential belongs to, as far as a comparison needs.
+enum Owner {
+    /// Whoever signed in to ChatGPT ([`CodexIdentity::same_login`]):
+    /// `tokens.account_id` alone is every member's of a workspace, and a
+    /// colleague signed in inside a pane must not land in the person's own
+    /// home.
+    Login(CodexIdentity),
+    /// An API key, whose equality is its identity.
+    Key(String),
+}
+
+/// The [`Owner`] of this credential. `None` means "cannot tell", which every
 /// caller treats as NOT matching — the conservative reading.
-fn identity(auth_json: &str) -> Option<String> {
+fn owner(auth_json: &str) -> Option<Owner> {
     let parsed: serde_json::Value = serde_json::from_str(auth_json).ok()?;
     if let Some(account) = parsed
         .get("tokens")
@@ -215,22 +221,25 @@ fn identity(auth_json: &str) -> Option<String> {
         .and_then(serde_json::Value::as_str)
         .filter(|value| !value.is_empty())
     {
-        let (_, named) = identity_from_auth(auth_json);
-        return login_id(Some(account), named.email.as_deref());
+        return Some(Owner::Login(CodexIdentity {
+            provider_account_id: Some(account.to_string()),
+            ..identity_from_auth(auth_json).1
+        }));
     }
     parsed
         .get("OPENAI_API_KEY")
         .and_then(serde_json::Value::as_str)
         .filter(|value| !value.is_empty())
-        .map(|key| format!("key:{key}"))
+        .map(|key| Owner::Key(key.to_string()))
 }
 
 /// Are these two files the same login? Unknown on either side is NOT the same
 /// one — the conservative reading, and the guard that keeps one account's
 /// tokens out of another's home.
 pub fn same_identity(left: &str, right: &str) -> bool {
-    match (identity(left), identity(right)) {
-        (Some(mine), Some(theirs)) => mine == theirs,
+    match (owner(left), owner(right)) {
+        (Some(Owner::Login(mine)), Some(Owner::Login(theirs))) => mine.same_login(&theirs),
+        (Some(Owner::Key(mine)), Some(Owner::Key(theirs))) => mine == theirs,
         _ => false,
     }
 }
@@ -489,13 +498,16 @@ mod tests {
     const ACCOUNT_TWO: &str = "00000000-0000-0000-0000-000000000002";
 
     fn auth(account: &str, refreshed_at: i64) -> String {
-        auth_of("dev@example.com", account, refreshed_at)
+        auth_of("user-one", "dev@example.com", account, refreshed_at)
     }
 
-    /// [`auth`] of the person at `email`.
-    fn auth_of(email: &str, account: &str, refreshed_at: i64) -> String {
-        let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .encode(serde_json::json!({ "email": email }).to_string());
+    /// [`auth`] of the ChatGPT user `user`, whose address is `email`.
+    fn auth_of(user: &str, email: &str, account: &str, refreshed_at: i64) -> String {
+        let claims = serde_json::json!({
+            "email": email,
+            "https://api.openai.com/auth": { "chatgpt_user_id": user },
+        });
+        let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims.to_string());
         format!(
             r#"{{"tokens":{{"id_token":"e30.{claims}.c2ln","account_id":"{account}","access_token":"eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ0ZXN0In0.c2lnbmF0dXJl","refresh_token":"rt-{refreshed_at}"}},"last_refresh":{refreshed_at}}}"#
         )
@@ -593,17 +605,23 @@ mod tests {
         std::fs::write(system.join(AUTH_FILE), auth(ACCOUNT_ONE, 100)).expect("login");
         sync(&mirror, &system).expect("seed");
 
-        // Codex refreshed in the pane: same account, fresher stamp.
-        std::fs::write(mirror.path().join(AUTH_FILE), auth(ACCOUNT_ONE, 300)).expect("rotate");
-        assert_eq!(
-            sync(&mirror, &system).expect("sync"),
-            AuthSync::SystemWrittenBack
-        );
-        assert_eq!(
-            std::fs::read_to_string(system.join(AUTH_FILE)).expect("read"),
+        // Codex refreshed in the pane: same account, fresher stamp. The second
+        // time its token carries the address the person has changed to.
+        for rotated in [
             auth(ACCOUNT_ONE, 300),
-            "the rotated tokens never reached the user's own home"
-        );
+            auth_of("user-one", "renamed@example.com", ACCOUNT_ONE, 500),
+        ] {
+            std::fs::write(mirror.path().join(AUTH_FILE), &rotated).expect("rotate");
+            assert_eq!(
+                sync(&mirror, &system).expect("sync"),
+                AuthSync::SystemWrittenBack
+            );
+            assert_eq!(
+                std::fs::read_to_string(system.join(AUTH_FILE)).expect("read"),
+                rotated,
+                "the rotated tokens never reached the user's own home"
+            );
+        }
         // And the next sync has nothing to do.
         assert_eq!(sync(&mirror, &system).expect("sync"), AuthSync::Unchanged);
     }
@@ -732,7 +750,7 @@ mod tests {
         // colleague in the same workspace, whose account id is the same.
         for foreign in [
             auth(ACCOUNT_TWO, 400),
-            auth_of("colleague@example.com", ACCOUNT_ONE, 400),
+            auth_of("user-two", "colleague@example.com", ACCOUNT_ONE, 400),
         ] {
             std::fs::write(mirror.path().join(AUTH_FILE), &foreign).expect("foreign");
             assert_eq!(sync(&mirror, &system).expect("sync"), AuthSync::ForeignKept);
