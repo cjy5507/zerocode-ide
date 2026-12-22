@@ -365,6 +365,11 @@ final class ElementRecord {
     let onSurface: Bool
     /// The AX window selected when this element was read.
     let observedWindow: AXUIElement?
+    /// The words of its card, when the look read another control of its name
+    /// (`Beside`).
+    var near: String?
+    /// The elements that show them, when nothing else tells the two apart.
+    var card: [(element: AXUIElement, words: String)] = []
 
     init(
         index: Int,
@@ -411,15 +416,24 @@ final class ElementRecord {
     /// The words a mark's pin holds to: the name, else the placeholder.
     var words: String? { name ?? placeholder }
 
+    /// Where a mark's pin holds it to stand: in the named element above it,
+    /// and in its card.
+    var place: String? { card.isEmpty ? context : (context ?? "") + "\u{1f}" + Beside.place(near ?? "") }
+
+    /// What a look can tell it by without its card.
+    var identity: [String] { [signature, words ?? "", context ?? ""] }
+
     /// The same element as it stands now: `actions` and `frame` read just now.
     func standing(actions: [String], frame: CGRect?) -> ElementRecord {
         let moved = frame.map { new in localFrame.map { !Actionability.framesAgree($0, new) } ?? true } ?? false
-        return ElementRecord(
+        let standing = ElementRecord(
             index: index, element: element, localFrame: frame ?? localFrame, actions: actions, signature: signature,
             role: role, name: name, placeholder: placeholder, plainInput: plainInput, traits: traits,
             visible: moved ? frame : visible, context: context, contextOwner: contextOwner, line: line,
             title: title, label: label, value: value, onSurface: onSurface, observedWindow: observedWindow
         )
+        (standing.near, standing.card) = (near, card)
+        return standing
     }
 }
 
@@ -1640,16 +1654,20 @@ final class Provider {
     /// The window's last look brought up to now by reading only what this request
     /// touches: the window's place, the focus and the named elements. Reading the
     /// whole window for every press cost one tree walk per act, in the app being
-    /// driven. Nil when only a walk can answer: no look yet, a press by words, or
-    /// a focus the last look never saw.
+    /// driven. Nil when only a walk can answer: no look yet, a press by words, a
+    /// focus the last look never saw, or a mark beside other words than it had.
     private func standingSnapshot(params: [String: JSONValue], cached: Snapshot, bounds: CGRect) throws -> Snapshot? {
         guard readingQuery(params).isEmpty, params["restoreWindow"]?.bool != true else { return nil }
         let requested = try requestedNumbers(params)
         let isMarkPin = try markPin(params) != nil
         if !isMarkPin { try requireShownToThisAgent(requested, pid: cached.app.pid, namespace: cached.namespace) }
         var live: [Int: ElementRecord] = [:]
+        let reader = AXSnapshotReader()
         for index in requested {
             guard let record = try knownRecord(in: cached, index: index) else { return nil }
+            // A list can draw another thing under the same button. Where the
+            // words that told whose it was read otherwise, a walk tells again.
+            if isMarkPin, record.card.contains(where: { Beside.place(reader.shownWords($0.element) ?? "") != Beside.place($0.words) }) { return nil }
             do {
                 live[index] = try liveRecord(record, windowBounds: bounds)
             } catch let error as ProviderError where isMarkPin && error.code == "element_not_found" {
@@ -1876,7 +1894,7 @@ final class Provider {
                 expectedFrame: pin.frame,
                 actualSignature: record?.signature,
                 actualName: record?.words,
-                actualContext: record?.context,
+                actualContext: record?.place,
                 actualFrame: record?.localFrame,
                 tolerance: pin.tolerance
             ) else {
@@ -2383,6 +2401,7 @@ final class Provider {
                     deadline: Date().addingTimeInterval(LookShape.walkBudgetSeconds)
                 )
                 renderer.render(startsAt)
+                renderer.tellApart()
                 let wholeWalk = shape.complete && !renderer.truncated
                 fileRecords(pid: app.pid, namespace: namespace, records: renderer.records, gone: wholeWalk ? book.endCompleteWalk(root: rootKey) : book.endCutWalk())
                 return renderer
@@ -2528,7 +2547,8 @@ final class Provider {
             if let name = record.name { face["name"] = name }
             if let placeholder = record.placeholder { face["placeholder"] = placeholder }
             if let plainInput = record.plainInput { face["plainInput"] = plainInput }
-            if let context = record.context { face["context"] = context }
+            if let place = record.place { face["context"] = place }
+            if let near = record.near { face["near"] = near }
             if let visible = record.visible {
                 face["visible"] = ["x": visible.origin.x, "y": visible.origin.y, "width": visible.width, "height": visible.height]
             }
@@ -3047,7 +3067,7 @@ final class Provider {
     }
 
     /// What a click asks a control to do itself, first to last.
-    private static let pressActions = ["AXPress", "AXConfirm", "AXOpen"]
+    fileprivate static let pressActions = ["AXPress", "AXConfirm", "AXOpen"]
 
     private func performClickAction(record: ElementRecord, mouseButton: MouseButtonSelection) throws -> String? {
         if mouseButton == .right {
@@ -6039,6 +6059,12 @@ private func frame(_ element: AXUIElement, windowBounds: CGRect) -> CGRect? {
     return CGRect(x: point.x - windowBounds.minX, y: point.y - windowBounds.minY, width: size.width, height: size.height)
 }
 
+/// The words an element shows beside others: its own, or a text's. Never what
+/// a field holds.
+private func shownWords(role: String, title: String?, label: String?, value: String?) -> String? {
+    [title, label, role == kAXStaticTextRole as String ? value : nil].compactMap { $0 }.first { !$0.isEmpty }
+}
+
 private func elementSignature(_ node: SnapshotRenderNode) -> String {
     // Why: cached element validation should prove identity, not reject text
     // controls because their value/placeholder changed after focus.
@@ -6188,6 +6214,9 @@ private final class TreeRenderer {
     private var askedThePage = false
     /// Every element the walk has come to.
     private var met: Set<AXUIElement> = []
+    /// What holds each element a record was made of, outermost first, and
+    /// whether a page does.
+    private var above: [Int: (holders: [AXUIElement], inPage: Bool)] = [:]
     private let book: ElementIdentityBook<AXUIElement>
     private let rootKey: String
     private let onSurface: Bool
@@ -6329,6 +6358,7 @@ private final class TreeRenderer {
             room.keep(ahead(on: ancestors[ancestors.count - webAreaDepth]))
         }
         order.append(index)
+        above[index] = (ancestors, webAreaDepth ?? 0 > 0)
         let line = SnapshotRenderHeuristics.line(index: index, node: node)
         lines.append(String(repeating: "\t", count: depth) + line)
         records[index] = ElementRecord(
@@ -6389,6 +6419,36 @@ private final class TreeRenderer {
         }
         if rowsLeftOut > 0 {
             lines.append(String(repeating: "\t", count: depth + 1) + "... \(rowsLeftOut) rows off the screen omitted")
+        }
+    }
+
+    /// Say of each control that shares its name what tells whose it is.
+    func tellApart() {
+        let read = order.compactMap { records[$0] }
+        let look = read.map { record in
+            let (holders, inPage) = above[record.index] ?? ([], false)
+            let says = shownWords(role: record.role, title: record.title, label: record.label, value: record.value)
+            // A page that has only just come does not yet say what can be
+            // pressed in it: whatever has a name of its own may be.
+            let called = says ?? record.words
+            let control = called != nil || MarkPin.textEntryRoles.contains(record.role) || !Set(record.actions).isDisjoint(with: Provider.pressActions)
+            return Beside.Read(
+                path: (holders + [record.element]).map { Int(bitPattern: ObjectIdentifier($0)) },
+                // A page's own are told apart among themselves, not from the
+                // browser's around it.
+                control: control && record.role != kAXStaticTextRole as String ? [inPage ? "page" : "", record.role, called ?? ""].joined(separator: "\u{1f}") : nil,
+                says: says,
+                picture: record.role == kAXImageRole as String,
+                frame: record.localFrame
+            )
+        }
+        let whose = Beside.whose(look), shared = Set(whose.keys.map { look[$0].control })
+        var times: [[String]: Int] = [:]
+        for (at, one) in look.enumerated() where shared.contains(one.control) { times[read[at].identity, default: 0] += 1 }
+        for (at, places) in whose {
+            let shown = places.map { (element: read[$0].element, words: look[$0].says ?? "") }
+            read[at].near = String(SnapshotRenderHeuristics.sanitize(shown.map(\.words).joined(separator: " ")).prefix(Beside.most))
+            if times[read[at].identity]! > 1 { read[at].card = shown }
         }
     }
 
@@ -6639,6 +6699,17 @@ private final class AXSnapshotReader {
         let texts = descendantTextSnippets(element, limit: 6, maxDepth: 3)
         guard !texts.isEmpty else { return nil }
         return texts.joined(separator: " ")
+    }
+
+    /// The words an element shows where it stands, read now.
+    func shownWords(_ element: AXUIElement) -> String? {
+        let role = stringAttribute(element, kAXRoleAttribute as String) ?? ""
+        return ZeroCodeComputerUseMacOS.shownWords(
+            role: role,
+            title: stringAttribute(element, kAXTitleAttribute as String),
+            label: stringAttribute(element, kAXDescriptionAttribute as String),
+            value: valueString(element, role: role)
+        )
     }
 
     /// An element's role, the words it says of itself, whole, and what it holds.

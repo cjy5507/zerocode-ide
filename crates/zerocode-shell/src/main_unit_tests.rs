@@ -7533,6 +7533,8 @@ fn browser_marks_number_only_what_a_person_could_hit_in_document_order() {
         width: 24.0,
         height: 24.0,
         hit,
+        near: String::new(),
+        near_up: 0,
     };
     // Document order, with an obscured control between two hittable ones.
     let faces = vec![
@@ -7594,6 +7596,8 @@ fn a_browser_click_by_mark_refuses_a_mark_that_moved_or_changed() {
         y: 34.0,
         width: 80.0,
         height: 28.0,
+        near: String::new(),
+        near_up: 0,
     };
     let same = BrowserRemeasure {
         found: true,
@@ -7604,6 +7608,7 @@ fn a_browser_click_by_mark_refuses_a_mark_that_moved_or_changed() {
         y: 34.0,
         width: 80.0,
         height: 28.0,
+        near: String::new(),
     };
     assert!(
         mark_still_holds(&mark, &same).is_ok(),
@@ -7664,6 +7669,8 @@ fn a_marked_screenshot_badges_the_last_marks_answer() {
         y: 20.0,
         width: 100.0,
         height: 40.0,
+        near: String::new(),
+        near_up: 0,
     }];
     cmd::browser::paint_browser_marks(&mut image, &marks, 1.0);
     let pixel = |x: u32, y: u32| {

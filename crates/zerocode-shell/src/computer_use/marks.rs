@@ -399,7 +399,7 @@ fn table(
                 "mark": mark.mark, "kind": "text", "secret": false,
                 "value": value, (FIELD_FOCUSED_KEY): focused == Some(face.index),
                 "label": face.name, "placeholder": face.placeholder,
-                "near": face.context, "identity": [face.index, face.signature, face.context],
+                "near": face.near.as_ref().or(face.context.as_ref()), "identity": [face.index, face.signature, face.context],
                 (FIELD_NEXT_KEY): format!("set-value --mark {} --look {} --value <text>", mark.mark, marked_win.look_id),
             }))
         })

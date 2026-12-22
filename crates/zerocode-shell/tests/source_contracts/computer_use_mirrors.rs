@@ -811,6 +811,7 @@ fn the_helpers_element_faces_are_the_cores() {
             height: 1.0,
         }),
         context: Some("c".into()),
+        near: Some("w".into()),
     };
     let mut keys: Vec<String> = serde_json::to_value(&face)
         .unwrap()

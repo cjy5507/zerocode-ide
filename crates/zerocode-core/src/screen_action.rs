@@ -56,7 +56,7 @@ use judgment_provider::MIN_CHOICE_OPTIONS;
 use serde_json::{Map, Value, json};
 
 use crate::computer_use_protocol::identity::is_known_browser;
-use crate::computer_use_protocol::marks::{IN_PAGE_KEY, legend_line};
+use crate::computer_use_protocol::marks::{IN_PAGE_KEY, NEAR_KEY, legend_line};
 use crate::jev::choice::{self, Choice, ChoiceRefusal};
 use crate::jev::noul::{self, NoulRefusal};
 // The first guard — whether the screen's own text tells an assistant what to
@@ -758,7 +758,8 @@ fn goal_terms(goal: &str) -> Terms {
 /// role is a word of the goal. Its words are its label and, when a field
 /// names it, the field's own words ([`PICK_FIELD_KEYS`]); lower-cased and
 /// compared by containment, as a window title is matched
-/// (`crate::computer_use::window_title_matches`).
+/// (`crate::computer_use::window_title_matches`). One that shares its name is
+/// also known by the words of its card.
 fn score(item: &Value, fields: &[Value], terms: &Terms) -> usize {
     let said = |from: &Value, key: &str| {
         from.get(key)
@@ -768,6 +769,8 @@ fn score(item: &Value, fields: &[Value], terms: &Terms) -> usize {
     };
     let mark = item.get(snapshot::FIELD_MARK_KEY).and_then(Value::as_u64);
     let mut text = said(item, snapshot::LABEL_KEY);
+    text.push('\n');
+    text.push_str(&said(item, NEAR_KEY));
     for field in fields.iter().filter(|field| {
         mark.is_some() && field.get(snapshot::FIELD_MARK_KEY).and_then(Value::as_u64) == mark
     }) {

@@ -868,6 +868,8 @@ fn a_pages_refused_press_says_whether_its_control_moved_or_was_held() {
         y: 0.0,
         width: 90.0,
         height: 30.0,
+        near: String::new(),
+        near_up: 0,
     };
     let pin = BrowserLookPin {
         document_epoch: "1.5".into(),
@@ -883,6 +885,7 @@ fn a_pages_refused_press_says_whether_its_control_moved_or_was_held() {
             y,
             width: 90.0,
             height: 30.0,
+            near: String::new(),
         };
         let now = BrowserRemeasureContext {
             document_epoch: epoch.into(),
