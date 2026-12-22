@@ -149,12 +149,13 @@ void main() {
       for (final event in (await post(direct, {'action': 'read', 'after': 0}))['page']['events'] as List) event['text'],
     ];
     Object? team() => direct.describe()['teamPreset'];
-    OAuthCredential chatGpt(String token, String person) => OAuthCredential(
+    OAuthCredential chatGpt(String token, String person, [String? user]) => OAuthCredential(
       provider: b,
       accessToken: token,
       refreshToken: 'refresh-$token',
       expiresAtMs: later,
       accountId: person,
+      userId: user,
     );
 
     const model = 'gemini-chosen-by-the-person';
@@ -191,6 +192,18 @@ void main() {
     expect(await shown(), ['For this person', 'ten']);
     await direct.connect(chatGpt('last-token', 'a-third'));
     expect(direct.describe()['agent'], isNull, reason: 'nor does a chat go to another person of any AI');
+    direct.select(b.id);
+    expect(await shown(), isEmpty);
+
+    await direct.connect(chatGpt('first-seat', 'the-workspace', 'one'));
+    direct.select(b.id);
+    openai.replies.add(codexText('ten'));
+    await post(direct, {'action': 'send', 'text': 'Only for me'});
+    await settled(direct);
+    await direct.connect(chatGpt('first-seat-again', 'the-workspace', 'one'));
+    expect(await shown(), ['Only for me', 'ten']);
+    await direct.connect(chatGpt('second-seat', 'the-workspace', 'two'));
+    expect(direct.describe()['agent'], isNull, reason: 'a colleague shares the workspace, not the chat');
     direct.select(b.id);
     expect(await shown(), isEmpty);
   });

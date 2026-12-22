@@ -4725,9 +4725,9 @@ self.phoneAssistant = function phoneAssistant(context) {
   function adoptThread(value) {
     const { page: _, threads: __, ...rest } = value;
     // What is half written is the person's: it comes along.
-    const draft = [text, imported, photo];
+    const draft = [text, imported, photo, literalDraft];
     clear();
-    [text, imported, photo] = draft;
+    [text, imported, photo, literalDraft] = draft;
     // One that was with another AI brings that AI, and what it can do.
     const { providers, nameMax } = binding, moved = value.agent && value.agent !== binding.agent;
     binding = { ...(moved ? { providers, nameMax } : binding), ...rest, name: named(value) };

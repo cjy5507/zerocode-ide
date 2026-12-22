@@ -4656,6 +4656,16 @@ export async function testPhonePage(browser, ok) {
           ok(width + " email, package and quoted examples are literal", await bar.isHidden() && await send.isEnabled());
           await editor.fill("@모르는사람 부탁해");
           ok(width + " a mistyped name cannot send to the wrong account", await send.isDisabled());
+          await bar.getByRole("button", { name: await said(page, "mention.literal"), exact: true }).tap();
+          const plain = await send.isEnabled();
+          await page.locator(".work-past").tap();
+          await answer(endpoint, 200, { ...assistant, threads: [], page: null });
+          await page.locator("dialog.work-sheet[open]").getByRole("button", { name: await said(page, "assistant.newChat"), exact: true }).tap();
+          await answer(endpoint, 200, { ...assistant, key: "tag-new", scope: "mentions-new", page: null });
+          await answer(endpoint, 200, { ...assistant, key: "tag-new", scope: "mentions-new", page: { next: 0, events: [], status: "idle", live: "" } });
+          ok(width + " a name meant as a word stays one in the draft a new conversation takes along", plain &&
+            await editor.inputValue() === "@모르는사람 부탁해" && await send.isEnabled() && await bar.isHidden());
+          await editor.fill("");
           await editor.fill("@나비야");
           ok(width + " a Korean nickname can be called on its own", await send.isEnabled() && await active(a).isVisible());
           await editor.fill("@코덱");
@@ -5337,8 +5347,12 @@ export async function testPhonePage(browser, ok) {
         ok("what is not known of the PC is said to be neither no work nor no access",
           await words() === await said(page, "list.away"), await words());
         const sheet = page.locator("dialog.work-sheet[open]");
+        const doors = [];
         for (const open of [page.locator("#phone-machine"), page.locator(".work-actions .work-primary")]) {
-          if (await open.isDisabled()) continue;
+          if (await open.isEnabled()) doors.push(open);
+        }
+        ok("the PC can be asked about while it is away", doors.length > 0);
+        for (const open of doors) {
           await open.click();
           const text = await sheet.innerText();
           ok("nor does a sheet about the PC make up what it allows", text.includes(await said(page, "list.away")) &&
@@ -6995,7 +7009,7 @@ export async function testPhonePage(browser, ok) {
         await line.getByRole("button", { name: await said(page, "memory.show"), exact: true }).click();
         await answer("memories", 200, null);
         const shown = (await sent()).filter((m) => m.method === "DEVICE" && m.path === "memories");
-        ok("the line opens the memories on the phone itself, with nothing of them in the page", shown.length === 1 && shown[0].body === null);
+        ok("the line asks the phone to open its own memories, and says nothing of them", shown.length === 1 && shown[0].body === null);
 
         await page.locator(".work-chat-more").click();
         const sheet = page.locator("dialog.work-sheet[open]");

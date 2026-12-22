@@ -138,10 +138,12 @@ the file after two missed updates.
   you close the app, and opens at the ways to sign in. **Reconnect** in an
   account does the same at any time. Signing in to the same account again
   keeps its chats, its model and its team; another person's login starts a
-  new chat. An API key or an OpenRouter sign-in says nothing of whose it is:
-  a new one keeps the model, and clears the account's nickname, its links and
-  every team it is in. The open chat goes on with your next question. If you
-  leave it or close the app before that, it waits in **Chat history**.
+  new chat, also for a colleague in your ChatGPT workspace, and the app shares
+  neither memories nor soul again until you say yes. An API key or an
+  OpenRouter sign-in says nothing of whose it is: a new one keeps the model,
+  and clears the account's nickname, its links and every team it is in. The
+  open chat goes on with your next question. If you leave it or close the app
+  before that, it waits in **Chat history**.
 - **On the paired PC:** after QR pairing and approval on the PC, open the
   account picker in **Assistant**. The IDE's available agents appear beside
   phone accounts. Select one to send a new request through that PC. The

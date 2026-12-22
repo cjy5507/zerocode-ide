@@ -277,6 +277,17 @@ class AssistantMemoryStore {
     return true;
   });
 
+  /// What the person let the AI know was for the login they had: with another
+  /// person's nothing of it goes out until the chat has asked anew.
+  Future<void> askAgain() => _serial.run(() async {
+    await _read();
+    if (!_preferences.useNotes && !_preferences.usePersonal) return;
+    await _write(
+      _notes,
+      AssistantPreferences.fromJson({..._preferences.toJson(), 'remember': 0, 'usePersonal': false, 'asked': false}),
+    );
+  });
+
   // Re-read inside the same serialized write as note edits. Apart from that
   // one [answer], only the native screen changes free text or the switches.
   Future<void> configure(AssistantPreferences value) => _serial.run(() async {
@@ -721,6 +732,9 @@ class ThreadBook {
   String? agent;
   final open = <String, String>{};
 
+  /// Whose login each provider had when it was signed out, as a hash.
+  final left = <String, String>{};
+
   /// What [kept] holds that this one, started without it, does not.
   void adopt(ThreadBook kept) {
     threads.addAll([
@@ -737,6 +751,9 @@ class ThreadBook {
     for (final MapEntry(:key, :value) in kept.open.entries) {
       open.putIfAbsent(key, () => value);
     }
+    for (final MapEntry(:key, :value) in kept.left.entries) {
+      left.putIfAbsent(key, () => value);
+    }
     for (final MapEntry(:key, :value) in kept.teams.entries) {
       teams.putIfAbsent(key, () => value);
     }
@@ -747,6 +764,7 @@ class ThreadBook {
     'name': name,
     'agent': ?agent,
     if (open.isNotEmpty) 'open': open,
+    if (left.isNotEmpty) 'left': left,
     if (teams.isNotEmpty) 'teams': teams,
     if (!profiles.isEmpty) 'teamProfiles': profiles.toJson(),
     'automation': ?automation,
@@ -811,9 +829,11 @@ class AssistantThreadStore {
     );
     book.profiles = TeamProfiles.fromJson(record['teamProfiles']);
     if (record['agent'] case final String agent) book.agent = agent;
-    if (record['open'] case final Map open) {
-      for (final MapEntry(:key, :value) in open.entries) {
-        if (key is String && value is String) book.open[key] = value;
+    for (final (name, ids) in [('open', book.open), ('left', book.left)]) {
+      if (record[name] case final Map kept) {
+        for (final MapEntry(:key, :value) in kept.entries) {
+          if (key is String && value is String) ids[key] = value;
+        }
       }
     }
     final teams = record['teams'];
