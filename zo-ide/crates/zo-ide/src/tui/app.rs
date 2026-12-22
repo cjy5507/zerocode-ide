@@ -15055,6 +15055,25 @@ mod tests {
         (local_copy, remote_copy)
     }
 
+    /// OSC 52 gets no answer, so a remote session says the answer was sent,
+    /// whatever its own clipboard did; on this machine it was copied.
+    #[test]
+    fn a_remote_copy_says_sent_and_a_local_one_says_copied() {
+        for local in [true, false] {
+            let mut ui = test_ui();
+            ui.last_answer = "done".to_string();
+            ui.copy_last_answer_with(|_| local, true, |_| {});
+            let said = history(&ui).join("\n");
+            assert!(said.contains("sent the last answer (1 line) to your terminal"), "local write {local}: {said}");
+            assert!(!said.contains("copied the last answer"), "local write {local}: {said}");
+        }
+        let mut ui = test_ui();
+        ui.last_answer = "done".to_string();
+        ui.copy_last_answer_with(|_| true, false, |_| {});
+        let said = history(&ui).join("\n");
+        assert!(said.contains("copied the last answer (1 line)"), "{said}");
+    }
+
     #[test]
     fn tui_mid_turn_exit_dismisses_late_permission_and_question_without_escalation() {
         use runtime::message_stream::PermissionDecision;
@@ -25219,6 +25238,20 @@ mod footer_key_tests {
         let mut ui = test_ui();
         ui.turn_slash("warnings");
         assert!(viewer_open(&ui));
+    }
+
+    /// `/help` prints the card into the transcript, where no window height
+    /// cuts it.
+    #[test]
+    fn slash_help_prints_the_whole_card_into_the_transcript() {
+        let mut ui = test_ui();
+        ui.help_card();
+        let history: Vec<String> = ui.pending_history.iter().map(super::Line::plain).collect();
+        for row in crate::tui::shortcuts::card(ui.width(), false) {
+            let row = row.plain();
+            assert!(history.contains(&row), "{row:?} missing: {history:#?}");
+        }
+        assert!(ui.footer_view().is_none(), "no card under the field");
     }
 }
 

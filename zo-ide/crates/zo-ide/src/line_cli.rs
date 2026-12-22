@@ -2446,4 +2446,47 @@ mod tests {
         assert!(note.contains("zo line wait <job>") && note.contains("--history"), "{note}");
         assert!(USAGE.contains("--all every job of every project"), "{USAGE}");
     }
+
+    /// `zo line log` reads a log whatever byte its tail starts at, and leaves
+    /// out the line the tail starts in unless that is all it has.
+    #[cfg(unix)]
+    #[test]
+    fn a_log_is_read_though_its_tail_starts_inside_a_character() {
+        let home = tempfile::tempdir().expect("a zo home");
+        let cwd = tempfile::tempdir().expect("a folder");
+        let line = Line::at(home.path());
+        line.make().expect("folders");
+        let job = put(&line, cwd.path(), "w-1", &["true"]);
+        // `가` is three bytes, and the tail is counted from the end: the ASCII
+        // bytes after the run are what move where it starts.
+        for ascii in 0..3 {
+            let log = format!("{}{}\nlast line\n", "가".repeat(30_000), "x".repeat(ascii));
+            std::fs::write(line.log_path(&job.id), log).expect("a log");
+            let Ok(Ended::Said(tail)) = log_tail(&line, &job.id) else {
+                panic!("{ascii} ASCII bytes: no tail");
+            };
+            assert_eq!(tail, "last line", "{ascii} ASCII bytes");
+        }
+        std::fs::write(line.log_path(&job.id), "가".repeat(30_000)).expect("a log of one line");
+        let Ok(Ended::Said(tail)) = log_tail(&line, &job.id) else {
+            panic!("one long line: no tail");
+        };
+        assert!(tail.ends_with('가'), "the one line stays: {} bytes", tail.len());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_log_that_holds_bytes_no_character_has_is_read() {
+        let home = tempfile::tempdir().expect("a zo home");
+        let cwd = tempfile::tempdir().expect("a folder");
+        let line = Line::at(home.path());
+        line.make().expect("folders");
+        let job = put(&line, cwd.path(), "w-1", &["true"]);
+        std::fs::write(line.log_path(&job.id), b"a \xff\xfe b\nlast line\n").expect("a log");
+        let Ok(Ended::Said(tail)) = log_tail(&line, &job.id) else {
+            panic!("no tail");
+        };
+        assert!(tail.starts_with("a "), "a short log keeps its first line: {tail:?}");
+        assert_eq!(tail.lines().last(), Some("last line"));
+    }
 }

@@ -13954,6 +13954,43 @@ async fn e2e_footer_keys_open_their_views_at_120x30() {
     footer_keys_open_their_views(30, 120).await;
 }
 
+/// `/help` prints the whole card, so a window too short to hold it still has
+/// every row: what leaves the screen is in the scrollback.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_help_in_a_short_window_prints_the_whole_card() {
+    const ROWS: u16 = 16;
+    let layout = Layout::new();
+    layout.set_preference("startScreen", serde_json::json!("line"));
+    let service = ScriptedAnthropicService::text("unused\n")
+        .await
+        .expect("start provider");
+    let args = interactive_args();
+    let mut run = PtyRun::spawn_controlling_sized(
+        ROWS,
+        80,
+        &layout.cwd,
+        &layout.home,
+        &layout.sessions,
+        &layout.state,
+        service.base_url(),
+        &args,
+        &[],
+    )
+    .expect("spawn zo in PTY");
+    run.send(b"\x1b[1;1R").expect("answer cursor position query");
+    run.wait_for(READY, TEST_TIMEOUT);
+    run.send(b"/help\r").expect("ask for help");
+    // The card's last row, which 80 columns cut at the right edge.
+    run.wait_until(0, TEST_TIMEOUT, |bytes| {
+        settled_screen(bytes, ROWS)
+            .transcript()
+            .iter()
+            .any(|row| row.contains("@name") && row.contains("mention a file, skill or vault page"))
+    });
+    let _ = run.finish();
+    assert!(service.request_bodies().await.is_empty(), "/help reaches no model");
+}
+
 /// t-81312 — the person's deny rule in Claude Code's spelling, `Bash(rm:*)`,
 /// stops the model's `rm` on zo's own `bash` tool. The rule used to compare
 /// `Bash` with `bash` letter by letter, never matched, and the file was gone
