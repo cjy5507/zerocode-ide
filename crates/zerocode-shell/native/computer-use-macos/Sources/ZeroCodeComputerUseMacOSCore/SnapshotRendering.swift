@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 public struct SnapshotRenderNode: Equatable {
@@ -156,6 +157,15 @@ public enum SnapshotRenderHeuristics {
 
     public static func shouldSuppressChildren(role: String, name: String? = nil) -> Bool {
         shouldSuppressChildren(SnapshotRenderNode(role: role, title: name))
+    }
+
+    /// The rows of a list a look reads, by their places in it.
+    public static func rowsToRead(_ rows: [CGRect?], list: CGRect?, seen: CGRect) -> [Int] {
+        let within = rows.indices.filter { index in
+            guard let list else { return true }
+            return rows[index].map(list.intersects) ?? false
+        }
+        return Array((within.isEmpty ? Array(rows.indices) : within).prefix(20))
     }
 
     public static func tabStripCompaction(

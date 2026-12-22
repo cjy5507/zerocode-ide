@@ -1117,6 +1117,27 @@ fn desktop_form_answer() -> Value {
     })
 }
 
+/// A look reads every control and every word at its own place, so a page's
+/// wrappers stand between them as lines that say nothing.
+#[test]
+fn a_looks_empty_wrappers_take_no_room_in_what_the_question_shows() {
+    let mut lines: Vec<String> = (0..zerocode_core::screen_action::SHOWS_LINE_CAP)
+        .map(|index| format!("\t\t{} container", 4_000 + index))
+        .collect();
+    lines.push("\t\t\t4100 text Order received".into());
+    lines.push("\t\t4101 container Receipt".into());
+    let mut answer = desktop_form_answer();
+    answer["tree"]["text"] = json!(lines.join("\n"));
+    let aim = Aim::App {
+        name: "Editor".into(),
+    };
+    let (seen, _) = screen_of(&aim, &answer).unwrap();
+    assert_eq!(
+        seen.shows,
+        ["4100 text Order received", "4101 container Receipt"]
+    );
+}
+
 #[test]
 fn a_desktop_field_is_not_entered_twice_when_its_mark_number_changes() {
     let mut answer = desktop_form_answer();
