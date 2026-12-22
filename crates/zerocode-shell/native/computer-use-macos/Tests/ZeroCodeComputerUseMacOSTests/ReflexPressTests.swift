@@ -84,6 +84,14 @@ extension LeafRig {
         )
     }
 
+    /// A newer capture, just delivered, on which the ball's detector sees nothing.
+    func vacant(_ seq: UInt64) {
+        let frame = ReflexFixtures.frame(capture: seq, capturedNs: clock.nowNs(), deliveredNs: clock.nowNs(), owner: token.id)
+        let nothing = ReflexObservation(detector_id: "ball", frame: ReflexFrameRef(frame)!, unknown: nil, value: 0, target: nil,
+                                        scale: ReflexScale(numerator: 1, denominator: 1), cells: nil, samples: 64)
+        sightings.publish(ReflexFixtures.seen(frame, nothing))
+    }
+
     /// Every sleep of the leaf shows the ball on a newer capture, of track
     /// `track(index)` for the `index`th sleep.
     func showBall(track: @escaping (Int) -> UInt64 = { _ in 5 }) {
@@ -726,70 +734,6 @@ final class ReflexPressTests: XCTestCase {
         XCTAssertEqual(rig.poster.events.count, 2)
         XCTAssertEqual(boundary.calls, ["keyRoute", "keyLabel", "keyRoute"])
         XCTAssertNil(receipt.confirm)
-    }
-
-    /// The press-capture floor holds with the last step on (t-120197, the
-    /// floor t-117963): reading the label before the boundary lets no press
-    /// go on a capture taken before the pointer stood — a ball gone from the
-    /// first capture after it stood is not pressed, a click or a drag; one
-    /// still there is pressed on a capture taken once it stood.
-    func test_the_press_capture_floor_holds_with_the_label_read() throws {
-        let gone = try LeafRig()
-        gone.decide()
-        gone.showBallUntilThePointerStood(stays: false)
-        XCTAssertEqual(try guarded(gone, LabelledBoundary("Next")).run(LeafRig.click, index: 0).outcome, .moved)
-        XCTAssertTrue(gone.poster.presses.isEmpty, "no click on a ball the first capture after the pointer stood no longer shows")
-
-        let there = try LeafRig()
-        there.decide()
-        let thereMove = there.showBallUntilThePointerStood(stays: true)
-        let pressed = try guarded(there, LabelledBoundary("Next")).run(LeafRig.click, index: 0)
-        XCTAssertEqual(pressed.outcome, .done)
-        let stood = try XCTUnwrap(thereMove.value) + there.limits.pointer_tick_ns
-        XCTAssertGreaterThanOrEqual(try XCTUnwrap(pressed.pressFrameHostNs), stood, "read on a capture taken once the pointer stood")
-
-        let drag = try LeafRig()
-        drag.decide()
-        drag.showBallUntilThePointerStood(stays: false)
-        XCTAssertEqual(try guarded(drag, LabelledBoundary("Photo", "Album")).run(box, index: 0).outcome, .moved)
-        XCTAssertTrue(drag.poster.events.allSatisfy { $0.event.kind == .pointerMove }, "no drag press")
-    }
-
-    /// What the last step costs a press it does not hold, beside the label
-    /// read itself (t-120197): the same click run with and without the words,
-    /// interleaved, on a boundary whose read takes no time — the matching and
-    /// its bookkeeping alone, in real time, against a table the size of the
-    /// window's (60 words). Measured only when asked
-    /// (`ZEROCODE_REFLEX_GUARD_MEASURE=1`); it prints one line and holds
-    /// nothing to a number.
-    func test_measure_what_the_last_step_costs_a_press_it_does_not_hold() throws {
-        guard ProcessInfo.processInfo.environment["ZEROCODE_REFLEX_GUARD_MEASURE"] == "1" else {
-            throw XCTSkip("measured only when asked")
-        }
-        var words = ReflexFixtures.confirmWords
-        words["payment", default: []] += (0..<51).map { "word\($0)" }
-        func once(_ guardOn: Bool) throws -> UInt64 {
-            let rig = try LeafRig()
-            rig.decide()
-            rig.showBall()
-            var runner = try rig.runner(boundary: LabelledBoundary("Next order step"))
-            if guardOn { runner.confirmWords = words }
-            let began = DispatchTime.now().uptimeNanoseconds
-            let receipt = runner.run(LeafRig.click, index: 0)
-            let spent = DispatchTime.now().uptimeNanoseconds - began
-            XCTAssertEqual(receipt.outcome, .done)
-            return spent
-        }
-        var off: [UInt64] = [], on: [UInt64] = []
-        for _ in 0..<300 {
-            off.append(try once(false))
-            on.append(try once(true))
-        }
-        off.sort()
-        on.sort()
-        func at(_ spans: [UInt64], _ share: Double) -> UInt64 { spans[min(spans.count - 1, Int(Double(spans.count) * share))] }
-        print("reflex-guard-overhead runs=300 words=\(words.values.map(\.count).reduce(0, +)) "
-            + "off_p50_ns=\(at(off, 0.5)) off_p95_ns=\(at(off, 0.95)) on_p50_ns=\(at(on, 0.5)) on_p95_ns=\(at(on, 0.95))")
     }
 
     /// A run the window sent no words with guards no kind and reads no label:

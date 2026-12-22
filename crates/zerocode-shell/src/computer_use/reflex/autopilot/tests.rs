@@ -164,6 +164,12 @@ impl Helper {
                         "id":7,"pid":9,"started":100,"x":10,"y":10,"width":80,"height":40
                     })
                 );
+                // Every start of an autopilot, a replacement's too, carries the
+                // words a press is held by (t-120197).
+                assert_eq!(
+                    params["confirmGuard"]["transfer"],
+                    json!(zerocode_core::computer_use::ConfirmKind::Transfer.words())
+                );
                 let id = params["runId"].as_str().expect("a run id").to_string();
                 let plan: ReflexPlan =
                     serde_json::from_str(params["plan"].as_str().expect("the plan's wire"))
