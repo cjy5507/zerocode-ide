@@ -17095,10 +17095,15 @@ fn a_restored_zo_pane_reopens_its_private_channel() {
     );
     // A Cmd+N lane is a zo launch like any other: it takes the launch env
     // through the one door, or the routers connected in settings are keyless
-    // there while the same model works in a launcher-opened zo tab.
+    // there while the same model works in a launcher-opened zo tab. The chosen
+    // accounts come through theirs, or it runs as the machine's own login.
     assert!(
         lane.contains("hooks::agent_launch_env("),
         "a zo lane opened with Cmd+N gets no router keys (and no agent launch env):\n{lane}"
+    );
+    assert!(
+        lane.contains("account_env_for("),
+        "a zo lane opened with Cmd+N does not run as the chosen account:\n{lane}"
     );
 
     // The socket-pane road is the row's answer (t-3994): the door asks
