@@ -1084,7 +1084,14 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .expect("clock should be after epoch")
             .as_nanos();
-        let root = std::env::temp_dir().join(format!("zo-skill-search-{unique}"));
+        // The clock alone names two projects alike: it ticks in microseconds
+        // here, and this module's tests plant theirs side by side.
+        static PLANTED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let planted = PLANTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "zo-skill-search-{unique}-{}-{planted}",
+            std::process::id()
+        ));
         let cwd = root.join("project");
         for (name, description) in skills {
             let dir = cwd.join(".zo").join("skills").join(name);
