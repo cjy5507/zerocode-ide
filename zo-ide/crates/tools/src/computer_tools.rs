@@ -615,7 +615,7 @@ fn action_properties(actions: &[&str], kinds: &[&str], fields: Option<&[&str]>, 
         "label": { "type": "string" },
         "ocr": { "type": "boolean" },
         "window": { "type": "string", "description": "Unscoped wait_for title only; no app/window selectors" },
-        "window_id": { "type": "integer", "minimum": 1, "description": "Keep the observed app window; batch defaults need app too" },
+        "window_id": { "type": "integer", "minimum": 1, "description": "Keep the observed window; batch defaults need app too" },
         "kind": { "type": "string", "enum": kinds },
         "x": { "type": "number" },
         "y": { "type": "number" },
@@ -696,13 +696,13 @@ pub(crate) fn tool_specs() -> Vec<ToolSpec> {
             zoom keeps that frame. Actions wait for repaint and observe the same target; unchanged \
             pixels are omitted. observe {app} shows the accessibility tree; left_click {app, window_id, \
             element_index} presses its control. label/role resolve a fresh control in that window. \
-            list_windows {app} keeps that app's windows (all if none match); \"true\"/\"250\" strings work. \
+            list_windows {app} keeps that app's windows (else all); \"true\"/\"250\" strings work. \
             Batch familiar steps once with one final look; see steps for scope/waits. listen_start hears machine/app; \
             sound_wait {text: \"alarm_clock,siren\"} waits, sound_read reads, listen_stop ends. watch waits \
             for change or quiet without pictures. recipe_save keeps successful steps; recipe_run substitutes \
             params for {{names}}, reports where it stopped and start for resuming. walk {goal: one sentence, \
-            app|pane|(platform,device), until: success text, max_steps, value: the text to type when you already know it} runs the window's judgment loop and \
-            returns status; after no_look/stuck its ladder looks again: continue from relooked, else take its \
+            app (focused window, or window_id)|pane|platform+device, until: success text, max_steps, value: the text to type when you already know it} runs the judgment loop, \
+            returns status; after no_look/stuck its ladder looks again: continue from relooked, else its \
             roads in order, the person last. CAPTCHA/password (secure_input): handoff {text: what the person must do}. \
             One-time code: handoff {ask_code: true, into: input command words, e.g. \
             [\"set-value\",\"--app\",\"A\",\"--element-index\",\"3\"]}: the window types it, you never receive it, \
@@ -984,7 +984,7 @@ fn validate_scope(input: &ComputerInput) -> Result<(), ToolError> {
         return Err(ToolError::InvalidInput(ZOOM_IS_THE_DESKTOPS.into()));
     }
     if let Some(window_id) = input.window_id {
-        if window_id == 0 || (action != "window" && !app_scoped_action(action) && !timer) {
+        if window_id == 0 || (!matches!(action, "window" | WALK_ACTION) && !app_scoped_action(action) && !timer) {
             return Err(ToolError::InvalidInput("window_id needs a supported app-scoped action and a positive window ID; this selector cannot be ignored".into()));
         }
         if action != "window" && input.app.as_deref().is_none_or(|app| app.trim().is_empty()) {
@@ -2821,11 +2821,12 @@ fn run_computer_walk(input: &ComputerInput, ctx: &ToolContext, road: &ComputerRo
     let mut walked = read_walk(&answer, budget);
     let ladder = climb(input, &mut walked, ctx, road);
     let relooked = ladder.as_ref().is_some_and(|ladder| ladder.get(RELOOKED).is_some());
+    let window_lost = ladder.as_ref().is_some_and(|ladder| ladder["cause"] == walk_words::WINDOW_LOST);
     let (surface, target) = [("app", &input.app), ("pane", &input.pane), ("device", &input.device)]
         .into_iter()
         .find_map(|(surface, target)| target.as_deref().map(|target| (surface, target)))
         .unwrap_or_default();
-    let looked_after = (LOOK_AFTER_ACT && walked.pressed > 0 && walked.status.leaves_an_unread_screen() && input.app.is_some() && !relooked)
+    let looked_after = (LOOK_AFTER_ACT && walked.pressed > 0 && walked.status.leaves_an_unread_screen() && input.app.is_some() && !relooked && !window_lost)
         .then(|| look_after(road, ctx, settle, target_of(input).as_ref()));
     let mut result = answer.get("result").cloned().unwrap_or(Value::Null);
     let last = result.get(walk_words::ROWS).and_then(Value::as_array).and_then(|rows| rows.last()).cloned();
@@ -2867,6 +2868,9 @@ const LADDER_CONTINUE: &str =
     "zo looked once more and read the window's tree: continue from relooked — press by element_index, or by label and role";
 const LADDER_ROADS: &str = "take the roads in order; asking the person is the last";
 const LADDER_STOP: &str = "a second look meets the same door: stop and report it";
+const WINDOW_LOST_WHY: &str = "the window this walk was given is not among this app's windows on the screen";
+const LADDER_WINDOW_LOST: &str =
+    "no other window was looked at: find its id again with wait_for {window: its title} or list_windows {app}, then walk with that window_id; when neither shows it, open the page again — another window may be the person's own";
 const LADDER_DOOR_ROAD: &str = "the pane's own door may still look and press: take its road, and report the refusal";
 const PERSON_TOOK_OVER: &str = "the person took the foreground; the background walk stopped";
 const LADDER_PERSONS_TURN: &str = "the screen is the person's now: ask them with handoff before going on";
@@ -2884,8 +2888,19 @@ const ASK_TO_GO_ON: &str = "<ask the person to let the walk go on, or to finish 
 /// already said to be empty — and a look that reads the window's tree is
 /// the model's to continue from; otherwise the roads, in order, the person
 /// last. A device's walk keeps its answer: no look of zo's reaches it, and
-/// it has no desktop app to be opened in. `None`: no ladder to climb.
+/// it has no desktop app to be opened in. A walk that was given a window is
+/// looked after at that window alone: when it is gone, nothing is looked at
+/// in its place. `None`: no ladder to climb.
 fn climb(input: &ComputerInput, walked: &mut WalkRead, ctx: &ToolContext, road: &ComputerRoad) -> Option<Value> {
+    if [&walked.reason, &walked.cause].iter().any(|said| said.as_deref() == Some(walk_words::WINDOW_LOST)) {
+        walked.status = WalkStatus::Failed;
+        return Some(json!({
+            "after": walked.reason,
+            "cause": walk_words::WINDOW_LOST,
+            "why": WINDOW_LOST_WHY,
+            "next": LADDER_WINDOW_LOST,
+        }));
+    }
     let after = walked
         .reason
         .clone()
@@ -2926,7 +2941,7 @@ fn climb(input: &ComputerInput, walked: &mut WalkRead, ctx: &ToolContext, road: 
         return Some(ladder);
     }
     let app = input.app.as_deref()?;
-    let mut window_id = None;
+    let mut window_id = input.window_id;
     if cause.as_deref() == Some(walk_words::NO_WINDOW) {
         let refound = refind(app, ctx, road);
         window_id = refound.pointer("/windows/0/id").and_then(Value::as_u64);
@@ -4019,7 +4034,7 @@ pub(crate) mod tests {
             json!({"action": "left_click", "app": "Fixture", "window_id": 0, "label": "Save"}),
             json!({"action": "cursor_position", "app": "Fixture"}),
             json!({"action": "hold_key", "app": "Fixture", "window_id": 41, "text": "Tab", "duration": 0.1}),
-            json!({"action": "walk", "app": "Fixture", "window_id": 41, "goal": "Read the target document"}),
+            json!({"action": "walk", "pane": "browser-13", "window_id": 41, "goal": "Read the target document"}),
         ] {
             assert!(argv_for(&input(fields.clone())).is_err(), "unsupported scope was silently ignored: {fields}");
         }
@@ -6590,6 +6605,8 @@ printf '%s
         let cases: Vec<(Value, Vec<&str>)> = vec![
             (json!({ "action": "walk", "goal": "g", "app": "Fixture", "background": true }),
                 vec!["walk", "--app", "Fixture", "--goal", "g", "--background", "--json"]),
+            (json!({ "action": "walk", "goal": "g", "app": "Fixture", "window_id": 41, "background": true }),
+                vec!["walk", "--app", "Fixture", "--window-id", "41", "--goal", "g", "--background", "--json"]),
             (json!({ "action": "walk", "goal": "g", "pane": "browser-13", "until": "u", "max_steps": 6, "overlap": true }),
                 vec!["walk", "--pane", "browser-13", "--goal", "g", "--steps", "6", "--until", "u", "--overlap", "--json"]),
             (json!({ "action": "walk", "goal": "g", "app": "Calculator", "rescue": true, "replay": true }),
@@ -6614,6 +6631,10 @@ printf '%s
             (json!({ "action": "walk", "goal": "g" }), "one screen"),
             (json!({ "action": "walk", "goal": "g", "app": "A", "pane": "browser-1" }), "only one screen"),
             (json!({ "action": "walk", "goal": "g", "device": "d" }), "a device with its platform"),
+            (json!({ "action": "walk", "goal": "g", "window_id": 41 }), "a window with its app"),
+            (json!({ "action": "walk", "goal": "g", "window_id": 41, "pane": "browser-1" }), "a window is an app's, not a pane's"),
+            (json!({ "action": "walk", "goal": "g", "window_id": 41, "platform": "ios", "device": "d" }), "nor a phone's"),
+            (json!({ "action": "walk", "goal": "g", "app": "A", "window_id": 0 }), "a window's own number"),
             (json!({ "action": "walk", "goal": "g", "app": "A", "max_steps": WALK_STEPS_MAX + 1 }), "the core's ceiling"),
             (json!({ "action": "walk", "goal": "g", "app": "A", "until": "" }), "a condition that says something"),
             (json!({ "action": "walk", "goal": "x".repeat(GOAL_CHAR_CAP + 1), "app": "A" }), "a sentence, not a plan"),
@@ -7135,6 +7156,84 @@ printf '%s
         pane_roads_are_the_browser_doors(&said);
     }
 
+    /// The photo scene's walk, given the window it is to stay on.
+    #[cfg(unix)]
+    fn windowed_walk() -> Value {
+        let mut fields = photo_walk();
+        fields["window_id"] = json!(PHOTO_WINDOW);
+        fields
+    }
+
+    /// A walk that was given a window hands it to the window's own walk, and
+    /// zo's one more look after it — no look back, a screen that did not move,
+    /// or its steps spent on a press — is at that window: the app alone would
+    /// be whichever window of it the person has focused.
+    #[cfg(unix)]
+    #[test]
+    fn a_walk_given_a_window_is_looked_after_at_that_window() {
+        let window = PHOTO_WINDOW.to_string();
+        let pressed = walk_row(1, json!({ (walk_words::PRESSED): true }));
+        let stuck = json!({ (walk_words::ATTEMPT): 2, (walk_words::OUTCOME): walk_words::STUCK, (walk_words::PRESSED): 1 });
+        let tree = "AXButton «Continue»";
+        for (ended, rows, text) in [
+            ("no_look", vec![], tree),
+            ("no_look", vec![], ""),
+            ("stuck", vec![pressed.clone(), stuck], tree),
+            ("spent", vec![pressed], tree),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (road, _) = fake_shim(dir.path());
+            let ctx = crate::tests::tool_context_outside_cwd_windows();
+            if rows.is_empty() {
+                no_look_walk(dir.path(), Some(walk_words::LOOK_TIMEOUT), None);
+            } else {
+                std::fs::write(dir.path().join("walk"), walk_answer(JevMode::On.key(), 1, false, None, &rows).to_string()).unwrap();
+            }
+            helper_look(dir.path(), 1, "tree", &photo_window(None), text, u64::from(!text.is_empty()));
+            let said = walked(&ctx, &road, &windowed_walk());
+            assert_eq!(said["looked_after"].is_null(), ended != "spent", "{ended}: {said}");
+            let case = format!("{ended}, a second look of {text:?}");
+            assert!(names(&shim_words(dir.path(), "walk", 1), "--window-id", &window), "{case}: the walk is given its window");
+            assert_eq!(calls(dir.path()), ["walk", "observe"], "{case}: {said}");
+            assert!(names(&shim_words(dir.path(), "observe", 1), "--window-id", &window), "{case}: the look is at the walk's window");
+            if text.is_empty() {
+                assert_eq!(said["ladder"]["roads"][0]["calls"][0]["window_id"], json!(PHOTO_WINDOW), "{case}: so are the roads: {said}");
+            }
+        }
+    }
+
+    /// The window a walk was given is gone, said by its look or by a press
+    /// refused for it: zo looks at no other window of the app — not even to
+    /// find one — and says to find the window's id again. No door failed, so
+    /// nothing is reported as a defect.
+    #[cfg(unix)]
+    #[test]
+    fn a_walk_whose_window_is_gone_is_followed_by_no_look_at_another() {
+        let refused = walk_answer(JevMode::On.key(), 1, false, None, &[
+            walk_row(1, json!({ (walk_words::PRESSED): true })),
+            walk_row(2, json!({ (walk_words::PRESSED): false, (walk_words::REASON): walk_words::WINDOW_LOST })),
+        ]);
+        for pressed in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (road, _) = fake_shim(dir.path());
+            let ctx = crate::tests::tool_context_outside_cwd_windows();
+            if pressed {
+                std::fs::write(dir.path().join("walk"), refused.to_string()).unwrap();
+            } else {
+                no_look_walk(dir.path(), Some(walk_words::WINDOW_LOST), None);
+            }
+            let said = walked(&ctx, &road, &windowed_walk());
+            assert_eq!(calls(dir.path()), ["walk"], "nothing looked at after it: {said}");
+            assert_eq!(said["status"], WalkStatus::Failed.word(), "{said}");
+            assert_eq!(said["ladder"]["cause"], walk_words::WINDOW_LOST, "{said}");
+            assert!(said["ladder"]["next"].as_str().is_some_and(|next| next.contains("window_id")), "{said}");
+            for absent in ["report", "roads", "refound", "relooked"] {
+                assert!(said["ladder"][absent].is_null(), "no `{absent}`: {said}");
+            }
+            assert!(said["looked_after"].is_null(), "{said}");
+        }
+    }
+
     /// The words of a `no_look` row zo climbs by, letter for letter as the
     /// window writes them: the core's walk words (t-70425), and the one
     /// refusal zo names before the core does (t-70855) — so a word renamed
@@ -7147,11 +7246,12 @@ printf '%s
                 walk_words::EMPTY_TREE,
                 walk_words::LOOK_TIMEOUT,
                 walk_words::LOOK_REFUSED,
+                walk_words::WINDOW_LOST,
                 walk_words::REFUSAL,
                 walk_words::BACKGROUND_INTERRUPTED,
                 DOOR_CONNECTION_FAILED,
             ],
-            ["no_window", "empty_tree", "look_timeout", "look_refused", "refusal", "background_interrupted", "door_connection_failed"]
+            ["no_window", "empty_tree", "look_timeout", "look_refused", "window_lost", "refusal", "background_interrupted", "door_connection_failed"]
         );
     }
 

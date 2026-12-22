@@ -628,6 +628,15 @@ fn every_bench_command_is_one_the_cli_accepts() {
         // browser walk was unreachable and its ledger stayed empty
         // (2026-09-19).
         vec!["walk", "--goal", "pay", "--app", "Safari"],
+        vec![
+            "walk",
+            "--goal",
+            "pay",
+            "--app",
+            "Safari",
+            "--window-id",
+            "41",
+        ],
         vec!["walk", "--goal", "pay", "--pane", "browser-13"],
         vec!["read", "--app", "Calculator"],
         vec!["read", "--app", "Calculator", "--ocr"],
@@ -997,7 +1006,7 @@ fn the_skill_says_a_look_that_cannot_be_compared_is_unknown_not_nothing() {
     );
 }
 
-/// t-70425: a walk that ends at `no_look` says which of four reasons on its
+/// t-70425: a walk that ends at `no_look` says which of five reasons on its
 /// row, a door's refusal with its own code beside, in the core's words
 /// (`walk_words`). The skill names each where it teaches what a `failed`
 /// walk means, in the order a caller takes them, and puts the person's
@@ -1020,6 +1029,7 @@ fn the_skill_names_every_no_look_reason_in_the_order_they_are_taken() {
     let mut at = 0;
     for reason in [
         walk_words::NO_WINDOW,
+        walk_words::WINDOW_LOST,
         walk_words::EMPTY_TREE,
         walk_words::LOOK_TIMEOUT,
         walk_words::LOOK_REFUSED,
@@ -1038,7 +1048,7 @@ fn the_skill_names_every_no_look_reason_in_the_order_they_are_taken() {
     }
     assert!(
         teaching[at..].contains("desktop app comes last"),
-        "the skill does not put the person's desktop app after the four: {teaching}"
+        "the skill does not put the person's desktop app after the five: {teaching}"
     );
 }
 
