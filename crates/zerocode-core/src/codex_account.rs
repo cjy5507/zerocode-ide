@@ -97,22 +97,9 @@ impl CodexIdentity {
             .is_some_and(|one| !one.trim().is_empty())
     }
 
-    /// The face a row shows: the email, with the workspace when there is one —
-    /// because that is exactly the case where two rows share an address.
+    /// The face a row shows ([`crate::account::login_label`]).
     pub fn label(&self) -> Option<String> {
-        let email = self.email.as_deref()?.trim();
-        if email.is_empty() {
-            return None;
-        }
-        match self
-            .workspace_label
-            .as_deref()
-            .map(str::trim)
-            .filter(|one| !one.is_empty())
-        {
-            Some(workspace) => Some(format!("{email} · {workspace}")),
-            None => Some(email.to_string()),
-        }
+        crate::account::login_label(self.email.as_deref(), self.workspace_label.as_deref())
     }
 }
 

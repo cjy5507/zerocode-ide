@@ -45916,6 +45916,7 @@ mod bots_shared_context {
             }],
             active: None,
             nothing_chosen: false,
+            system_label: None,
             can_add: true,
             switch_unrecorded: None,
             switched: None,

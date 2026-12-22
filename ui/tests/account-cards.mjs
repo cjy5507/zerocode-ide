@@ -259,6 +259,18 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
     JSON.stringify(unchosen),
   );
 
+  const own = await onEach(async (one) => {
+    const { login, open, rows } = window.__CARD__;
+    window[one.held] = { accounts: [login("one")], active: "one", system_label: "own@example.test · Acme", system_kind: "oauth", can_add: true };
+    await open();
+    return rows(one)[0];
+  });
+  ok(
+    "「이 기계의 로그인」 says whose login it is on every card, chosen or not: it is one of the logins to choose between",
+    every(own, (row) => row.name === own.claude.name && row.says === "own@example.test · Acme" && !row.chosen && !row.alarmed),
+    JSON.stringify(own),
+  );
+
   // ---- a press is seen where it was pressed ---------------------------------
   // The switch behind a pick can take seconds. The pressed row says it is on its way; the mark moves only when the
   // backend has really moved, and a second press in the meantime is not a second switch.

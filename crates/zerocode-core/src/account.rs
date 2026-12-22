@@ -163,18 +163,21 @@ impl ClaudeAccount {
         self.pending = None;
     }
 
-    /// The name a row shows: the email, with the organisation when there is
-    /// one — because that is exactly the case where two rows share an email.
+    /// The name a row shows ([`login_label`]).
     pub fn label(&self) -> String {
-        match self
-            .organization_name
-            .as_deref()
-            .filter(|one| !one.is_empty())
-        {
-            Some(org) => format!("{} · {org}", self.email),
-            None => self.email.clone(),
-        }
+        login_label(Some(&self.email), self.organization_name.as_deref()).unwrap_or_default()
     }
+}
+
+/// The face of a login: its address, with the place it belongs to — an
+/// organisation, a workspace — when it names one, because that is exactly the
+/// case where two logins share an address.
+pub(crate) fn login_label(email: Option<&str>, place: Option<&str>) -> Option<String> {
+    let email = tidy_id(email)?;
+    Some(match tidy_id(place) {
+        Some(place) => format!("{email} · {place}"),
+        None => email.to_string(),
+    })
 }
 
 /// Identity as the CLI reported it, before it becomes an account.
@@ -250,6 +253,11 @@ impl ClaudeIdentity {
         self.email
             .as_deref()
             .is_some_and(|one| !one.trim().is_empty())
+    }
+
+    /// The face a row shows ([`login_label`]).
+    pub fn label(&self) -> Option<String> {
+        login_label(self.email.as_deref(), self.organization_name.as_deref())
     }
 }
 

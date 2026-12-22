@@ -210,7 +210,7 @@ impl Drop for ClaudeConfigLock {
 /// `CLAUDE_CONFIG_DIR` is the launch's word when the launch names it (an
 /// empty value is the lane's removal) and this process's otherwise, since the
 /// child inherits it.
-fn claude_config_of(env: &[(String, String)]) -> Option<PathBuf> {
+pub(crate) fn claude_config_of(env: &[(String, String)]) -> Option<PathBuf> {
     let var = zerocode_core::account::CONFIG_DIR_VAR;
     let named = env
         .iter()

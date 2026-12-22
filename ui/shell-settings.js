@@ -5591,9 +5591,11 @@ const ACCOUNT_PROVIDERS = [
     seatWord: claudePlanWord,
     hint: () => t("settings.accounts.hint", "고른 계정의 자격 증명으로 새 claude가 실행됩니다 — 즉시 적용됩니다. 이미 떠 있는 판은 제 로그인으로 계속하고, 한도에 닿은 판만 같은 대화로 새 계정에서 이어집니다."),
     // Nothing to press: every injury this feature has caused came from writing
-    // that home, so choosing it means the window stays out.
-    own: () => ({
-      under: t(
+    // that home, so choosing it means the window stays out. A login the file does
+    // not name may still work — a key in the environment — so it is not called
+    // signed out.
+    own: ({ state }) => ({
+      under: state.report.system_label || t(
         "settings.accounts.systemDefaultUnder",
         "이 기기의 Claude 로그인을 그대로 씁니다 — 이 창은 건드리지 않습니다",
       ),

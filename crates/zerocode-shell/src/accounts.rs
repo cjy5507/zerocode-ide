@@ -120,10 +120,30 @@ fn identity_files(dir: &Path) -> [PathBuf; 3] {
 fn identity_in(dir: &Path) -> ClaudeIdentity {
     identity_files(dir)
         .iter()
-        .filter_map(|file| std::fs::read_to_string(file).ok())
-        .map(|text| ClaudeIdentity::from_credentials(&text))
-        .find(ClaudeIdentity::is_namable)
+        .find_map(|file| identity_at(file))
         .unwrap_or_default()
+}
+
+/// Who one file of the CLI's names, where it names somebody.
+pub(crate) fn identity_at(file: &Path) -> Option<ClaudeIdentity> {
+    let text = std::fs::read_to_string(file).ok()?;
+    Some(ClaudeIdentity::from_credentials(&text)).filter(ClaudeIdentity::is_namable)
+}
+
+/// The file the person's own `claude` says who it is signed in as in. It stands
+/// beside `~/.claude`, not in it, unless they named a config directory of their
+/// own. Read, never written — and never under test, where the developer's own
+/// login is nobody's fixture.
+pub(crate) fn system_config() -> Option<PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
+    crate::agent_trust_presets::claude_config_of(&[])
+}
+
+/// The login the machine already had, read live and never written.
+pub(crate) fn system_identity() -> Option<ClaudeIdentity> {
+    identity_at(&system_config()?)
 }
 
 /// Does this directory still hold a login?
@@ -3400,17 +3420,16 @@ pub(crate) enum LoginLook {
     /// own login, so this is what a launch reads — and the one home whose
     /// keychain item this window may ask about, because it seeded it.
     Managed(PathBuf),
-    /// The person's own login, in the person's own home; `None` where there
-    /// is no such home to read (a process with no `HOME`, or a test — see
-    /// [`external_runtime_home`]). Its keychain item is never asked about.
-    System(Option<PathBuf>),
+    /// The person's own login, named by [`system_config`]. Its keychain item is
+    /// never asked about.
+    System,
 }
 
 /// The home the readiness probe reads the Claude login from. Nothing is
 /// written: the same line [`reading_env_for`] draws, said as a place.
 pub(crate) fn login_look(config_root: &Path) -> LoginLook {
     if read_store(config_root).selection.system_default {
-        LoginLook::System(external_runtime_home())
+        LoginLook::System
     } else {
         LoginLook::Managed(runtime_home(config_root))
     }
