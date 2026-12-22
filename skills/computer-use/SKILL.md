@@ -334,6 +334,7 @@ zerocode-browser click <pane-label> <css>
 zerocode-browser marks <pane-label> [--json]            # number the controls a person could hit (picture: screenshot --marks)
 zerocode-browser click <pane-label> --mark <n>          # use the last marks' revision and pinned number
 zerocode-browser click <pane-label> --mark <n> --settle-later # the next marks finishes the settle
+zerocode-browser click <pane-label> --text <words> [--nth <n>] # the control whose whole name these words are; it looks for itself, so no marks before it; none or several: nothing is pressed and the answer numbers them
 zerocode-browser type <pane-label> <css> <text>
 zerocode-browser type <pane-label> <css> --value-stdin # the value stays on stdin
 zerocode-browser press <pane-label> <key> [css]         # one key, press-key's names (enter, tab, escape, left, shift+tab, cmdorctrl+a, a character), to the focus or to css focused first
