@@ -4337,6 +4337,311 @@ export async function testPhonePage(browser, ok) {
       } finally { await phone.close(); }
     });
 
+    await scene(ok, "A phone screen task is explicit, scoped to one actor and keeps a visible result in chat", async () => {
+      const endpoint = "/api/assistant";
+      const lead = "direct:openai", guest = "direct:gemini";
+      const room = {
+        direct: true, agent: lead, key: "task-key", scope: "screen-room", defaultName: "제로", automation: true,
+        screenActions: true, appPlatform: "ios", appAccess: "ios",
+        providers: [{id:lead, name:"OpenAI"}, {id:guest, name:"Gemini"}], mentionAliases:{[guest]:["제미니"]},
+        teamPreset: { lead, ids:[guest], enabled:true, adaptive:true, search:true, discuss:false },
+      };
+      const phone = await appPhone(browser, { bundle, viewport: { width: 320, height: 660 }, touch: true, locale:"ko-KR" });
+      const {page,sent,answer} = phone;
+      try {
+        await answer("/api/status",200,{ name:"PC" });
+        await answer("/api/panes",200,{...listOf(NOW, false, []), workVersion:2, assistant:room});
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
+        await answer(endpoint,200,{...room,page:{next:0,events:[],status:"idle",live:""}});
+        const field = page.locator(".work-private .work-editor .work-entry");
+        const form = page.locator("dialog.work-sheet[open]");
+        const goal = "제미니야, 한식 검색해 줘";
+        const site = "https://example.com/search";
+        await field.fill(goal + " " + site);
+        await page.locator('.work-private button[aria-label="' + await said(page,"assistant.actions") + '"]').tap();
+        await form.locator("[data-screen-task]").tap();
+        const url = form.locator('input[type=url]');
+        const run = form.locator(".work-primary");
+        ok("the task names the site and actual AI, without starting early", await url.inputValue() === site &&
+          await form.locator("textarea").inputValue() === goal && (await form.innerText()).includes("Gemini") &&
+          !(await sent()).some(m=>m.body?.action === "send"));
+        await url.fill("file:///tmp/blocked");
+        ok("non-web pages cannot start a task", await run.isDisabled());
+        await url.fill(site);
+        if (process.env.PHONE_SHOTS) await page.screenshot({path:join(process.env.PHONE_SHOTS,"screen-task.png"),animations:"disabled"});
+        await run.tap();
+        const actions = (await sent()).filter(m=>m.body?.action === "send");
+        const request = actions.at(-1)?.body;
+        ok("the native page receives one goal, one phone account and no PC or saved team request",
+          actions.length === 1 && request?.text === goal && request.screenUrl === site &&
+          request.mentions?.join() === guest && !request.team && !request.search &&
+          !(await sent()).some(m=>m.path.includes("/cu/")), JSON.stringify(request));
+        const next = {...room,key:"updated"};
+        await answer(endpoint,200,next);
+        await answer(endpoint, 200, { ...next, page: { next: 0, status: "working", live: "", events: [], tool: "mobile_screen" } });
+        ok("activity describes screen control in natural language",
+          (await page.locator(".work-turn-status").innerText()).trim() === "화면 확인 중…");
+        await page.clock.runFor(1000);
+        await answer(endpoint,200,{...next,page:{next:2,status:"idle",live:"",events:[
+          {role:"user",text:goal,via:guest,mentions:[guest],byName:true},
+          {role:"assistant",text:"화면 결과\n\n> 선택을 확인했습니다.",via:guest},
+        ]}});
+        ok("the result appears under the selected AI and the next turn retains the room",
+          (await page.locator(".work-log").last().innerText()).includes("선택을 확인했습니다.") &&
+          await page.locator(".work-team-pick").getAttribute("aria-pressed") === "true" &&
+          !phone.faults.length,phone.faults.join("\n"));
+        await field.fill("저녁 시간 골라 줘");
+        await page.locator(".work-private .work-send").tap();
+        await answer(endpoint, 200, next);
+        await answer(endpoint, 200, { ...next, page: { next: 3, status: "asking", live: "",
+          events: [{ role: "user", text: "저녁 시간 골라 줘" }],
+          pendingAction: { actionId: "one", tool: "url_open", target: site, screenHost: "example.com" },
+        } });
+        const here = page.locator("[data-operate-here]");
+        ok("the local screen option shows the site before any action", (await here.innerText()).includes("example.com") &&
+          await here.evaluate(el => el.matches(".work-primary") && el.scrollWidth <= el.clientWidth) &&
+          await page.getByRole("button", { name: "직접 열기", exact: true }).isVisible() &&
+          !(await sent()).some(m => m.body?.action === "confirmTool"));
+        await here.tap();
+        const decisions = (await sent()).filter(m => m.body?.action === "confirmTool");
+        ok("the action card authorizes just this verified target without forwarding a replacement URL or goal",
+          decisions.length === 1 && JSON.stringify(decisions[0].body) ===
+            JSON.stringify({ key: next.key, actionId: "one", action: "confirmTool", mode: "screen" }));
+      } finally {await phone.close();}
+    });
+
+    await scene(ok, "The mobile surface uses current visible controls, without selectors supplied by the model", async () => {
+      const script = await readFile(join(UI, "../mobile/assets/mobile_surface.js"), "utf8");
+      const fixture = '<meta name="viewport" content="width=device-width"><p>좌석을 골라 주세요</p>' +
+        '<input aria-label="검색어" type="search"><button id="change">검색</button>' +
+        '<button id="choose" onclick="document.querySelector(\'output\').textContent=\'선택 완료\'">4인석</button>' +
+        '<a href="https://example.net/page">다른 사이트</a>' +
+        '<button hidden>숨긴 버튼</button><button disabled>없는 버튼</button><output></output>';
+      const phone = await appPhone(browser,{ string:fixture,channel:false,clock:false,viewport:{width:390,height:780}});
+      const {page} = phone;
+      const step = async args => JSON.parse(await page.evaluate(script+"("+JSON.stringify({
+        key:"_testSurface",page:"about:blank",...args,
+      })+")"));
+      const read = () => step({action:"read"});
+      try {
+        const before = await read();
+        ok("only visible enabled controls are addressable", before.state==="ready" &&
+          before.controls.map(item=>item.title).join() === "검색어,검색,4인석" &&
+          !await page.evaluate(()=>!!window.ZeroIDEApp), JSON.stringify(before));
+        const action = (kind,ref) => ({action:kind,ref,...before.controls[ref]});
+        const filled = await step({...action("fill",0),text:"한식"});
+        ok("text is entered on the real field without exposing its value on the next screen",
+          filled.state==="acted" && await page.locator("input").inputValue()==="한식" && !JSON.stringify(await read()).includes("한식"));
+        await step(action("preview",1));
+        await page.locator("#change").evaluate(el=>el.replaceWith(el.cloneNode(true)));
+        ok("a replaced button with the exact same name cannot consume an earlier approval",
+          (await step(action("tap",1))).state==="changed");
+        await read();
+        const preview = await step(action("preview",2));
+        ok("a preview does not click or complete",preview.state==="preview" && !await page.locator("output").textContent());
+        const tapped = await step(action("tap",2));
+        const replay = await step(action("tap",2));
+        ok("one tap updates the screen and the same instruction cannot be replayed", tapped.state==="acted" &&
+          replay.state==="changed" && (await read()).lines.includes("선택 완료"));
+        await page.setContent('<select aria-label="인원"><option>2명</option><option disabled>3명</option><option>4명</option></select>');
+        const pick = await read();
+        const option = await step({action:"tap",ref:0,...pick.controls[0]});
+        ok("native dropdown choices skip disabled entries and update the real selection",
+          pick.controls.length === 1 && pick.controls[0].title === "인원 · 4명" && option.state === "acted" &&
+          await page.locator("select").inputValue() === "4명");
+        const changed = await read();
+        await page.locator("option").first().evaluate(el => { el.value = "new"; });
+        ok("a changed dropdown value cannot consume approval for an identical caption",
+          (await step({action:"tap",ref:0,...changed.controls[0]})).state === "changed");
+        await page.setContent('<label><input type="radio" name="slot" checked>12시</label>' +
+          '<label><input type="radio" name="slot">13시</label><label><input type="radio" disabled>14시</label>');
+        const times = await read();
+        ok("a time choice is selected on the actual form and selected or disabled alternatives stay out",
+          times.controls.length === 1 && times.controls[0].title === "13시" &&
+          (await step({action:"tap",ref:0,...times.controls[0]})).state === "acted" &&
+          await page.locator("input").nth(1).isChecked());
+        await page.setContent('<form action="/one"><input type="submit" value="완료"></form>');
+        const submit = await read();
+        await page.locator("form").evaluate(el => { el.action = "https://example.com/two"; });
+        ok("a submit control shows its caption and pauses if its destination changes", submit.controls[0].title === "완료" &&
+          (await step({action:"preview",ref:0,...submit.controls[0]})).state === "changed");
+        await page.setContent('<main style="height:90vh;overflow:auto"><div style="height:130vh">Results</div></main>');
+        await read();
+        const down = () => step({ action: "scroll", direction: "down" });
+        ok("a list under a fixed header scrolls without moving the outer page", (await down()).state === "acted" &&
+          await page.locator("main").evaluate(el => el.scrollTop > 0 && window.scrollY === 0));
+        await read();
+        ok("reaching the end of a list stops repeated model requests", (await down()).state === "changed");
+        await page.setContent('<input type="password" value="sample"><button>Sign in</button>');
+        ok("a login form pauses without disclosing any text or controls",JSON.stringify(await read())==='{"state":"private"}');
+      } finally {await phone.close();}
+    });
+
+    await scene(ok, "A name alone calls the right phone assistant, including in a Codex-led room", async () => {
+      const endpoint = "/api/assistant";
+      const lead = "direct:openai", guest = "direct:gemini", other = "direct:anthropic";
+      const room = {
+        direct: true, agent: lead, key: "room-key", scope: "same-room", defaultName: "제로", automation: true,
+        providers: [{ id: lead, name: "OpenAI" }, { id: guest, name: "Gemini" }, { id: other, name: "Claude" }],
+        teamProfiles: { names: { [guest]: "미르", [other]: "모아" }, links: [] },
+        mentionAliases: { [lead]: ["Codex", "코덱스"], [guest]: ["제미니"], [other]: ["CC", "클로드"] },
+        teamPreset: { lead, ids: [guest, other], enabled: true, adaptive: true, search: true },
+      };
+      const phone = await appPhone(browser, { bundle, viewport: { width: 390, height: 720 }, locale: "ko-KR", touch: true });
+      const { page, sent, answer } = phone;
+      try {
+        await answer("/api/status", 200, { name: "PC" });
+        await answer("/api/panes", 200, { ...listOf(NOW, false, []), standalone: true, workVersion: 2, assistant: room });
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
+        await answer(endpoint, 200, { ...room, page: { next: 0, events: [], status: "idle", live: "" } });
+        const editor = page.locator(".work-private .work-editor .work-entry");
+        const recipient = page.locator('[data-recipient="direct:gemini"]');
+        const sends = async () => (await sent()).filter(c => c.body?.action === "send").map(c => c.body);
+        for (const phrase of ["제미니", "미르야", "제미니 야, 안녕", "Gemini, how are you?", "미르 너는 어때?",
+          "제미니한테 의견 물어봐", "제미니 불러줘"]) {
+          await editor.fill(phrase);
+          ok(phrase + " selects Gemini without sending", await recipient.isVisible() && !(await sends()).length);
+        }
+        await recipient.click();
+        ok("dismissing an inferred name keeps the original words",
+          await editor.inputValue() === "제미니 불러줘" && !await recipient.count());
+        for (const phrase of ["제미니랑 코덱스를 비교해 줘", "제미니는 어떻게 써?", "제미니 API 설정", "Gemini vs Claude",
+          "제미니, 클로드 비교해봐", "제미니를 불렀어", "메일은 me@example.com", "제미니보다 더 좋은 모델은?"]) {
+          await editor.fill(phrase);
+          ok("topic stays with the room: " + phrase, !await page.locator("[data-recipient]").count());
+        }
+        const words = "제미니야, 오늘 저녁 뭐 먹을까?";
+        await editor.fill(words);
+        await page.locator(".work-private .work-send").tap();
+        const request = (await sends()).at(-1);
+        ok("a direct address bypasses the leader and team plan",
+          request.text === words && request.byName && request.mentions?.join() === guest && !("team" in request));
+        const next = { ...room, key: "next" };
+        await answer(endpoint, 200, next);
+        await answer(endpoint, 200, { ...next, page: { next: 2, status: "idle", live: "", events: [
+          { role: "user", text: words, via: guest, mentions: [guest], byName: true },
+          { role: "assistant", via: guest, text: "저는 따뜻한 국수가 좋아요." },
+        ] } });
+        ok("Gemini answers in its own name with no artificial tag, relay or duplicate",
+          await page.locator(".work-bot-name").last().innerText() === "미르" &&
+          !((await page.locator('.work-private [data-role="user"]').innerText()).includes("@")) &&
+          await page.locator('.work-private [data-role="assistant"]').count() === 1);
+        if (process.env.PHONE_SHOTS) await page.screenshot({ path: join(process.env.PHONE_SHOTS, "called-by-name.png"), animations: "disabled" });
+        await page.clock.runFor(400);
+        await page.locator(".work-live-voice").click();
+        await answer("listen", 200, { text: "미르야 다른 건?" });
+        const voice = (await sends()).at(-1);
+        ok("the final spoken name reaches one selected guest", voice.voiceTurn && voice.mentions?.join() === guest &&
+          !("team" in voice) && !phone.faults.length, JSON.stringify(voice));
+      } finally { await phone.close(); }
+    });
+
+    await scene(ok, "Address phone assistants for one message without changing the saved team", async () => {
+      const endpoint = "/api/assistant";
+      const a = "direct:anthropic", b = "direct:openai", c = "direct:gemini";
+      const assistant = {
+        direct: true, key: "tag-1", scope: "thread", agent: c, defaultName: "제로", nameMax: 32, automation: true,
+        providers: [{ id: c, name: "Gemini" }, { id: a, name: "Claude" }, { id: b, name: "OpenAI" },
+          { id: "ide:claude", name: "Claude" }],
+        teamProfiles: { names: { [a]: "나비", [b]: "하늘 별" }, links: [] },
+        mentionAliases: { [a]: ["CC","클로드","Claude Code"], [b]: ["Codex","코덱스"], [c]: ["제미니"] },
+        teamPreset: { lead: c, ids: [a,b], enabled: true, search: true, adaptive: true, discuss: false },
+        skills: [{ slug: "note", name: "메모", trigger: "메모" }],
+      };
+      for (const width of [320, 420]) {
+        const phone = await appPhone(browser, { bundle, viewport: { width, height: 730 },
+          colorScheme: width === 320 ? "light" : "dark", locale: "ko-KR", touch: true });
+        const { page, sent, answer } = phone;
+        const take = async name => {
+          if (process.env.PHONE_SHOTS) await page.screenshot({ path: join(process.env.PHONE_SHOTS, name + "-" + width + ".png"), animations: "disabled" });
+        };
+        const sends = async () => (await sent()).filter(call => call.body?.action === "send").map(call => call.body);
+        try {
+          await answer("/api/status", 200, { name: "PC" });
+          await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, assistant });
+          await page.locator('.work-nav button[data-tab="assistant"]').click();
+          await answer(endpoint, 200, { ...assistant, page: { next: 0, events: [], status: "idle", live: "" } });
+          const editor = page.locator(".work-private .work-editor .work-entry");
+          const send = page.locator(".work-private .work-send");
+          const bar = page.locator(".work-skill-bar");
+          const active = id => bar.locator('[data-recipient="' + id + '"]');
+          const suggest = id => bar.locator('[data-mention="' + id + '"]');
+          await editor.fill("먼저 쓴 글");
+          await page.locator('.work-private button[aria-label="' + await said(page, "assistant.actions") + '"]').tap();
+          await page.locator("[data-mention-open]").tap();
+          await suggest(a).tap();
+          ok(width + " + invites an AI without replacing the draft or sending it",
+            await editor.inputValue() === "@나비 먼저 쓴 글" && !(await sends()).length);
+          await editor.fill("@");
+          await take("mention-open");
+          ok(width + " @ lists every connected phone account, excluding PC accounts and keeping 44px tap targets",
+            await bar.locator("[data-mention]").count() === 3 && !await suggest("ide:claude").count() &&
+            await bar.locator("button").evaluateAll(all => all.every(n => n.getBoundingClientRect().height >= 44 &&
+              n.getBoundingClientRect().right <= innerWidth && n.querySelector("strong").scrollWidth <= n.querySelector("strong").clientWidth)) &&
+            await send.isDisabled() && await page.evaluate(() => document.scrollingElement.scrollWidth <= innerWidth));
+          await editor.fill("@나 점심 추천해 줘");
+          await editor.dispatchEvent("keydown", { key: "Enter", keyCode: 229, isComposing: true, bubbles: true });
+          ok(width + " Korean composition cannot pick or submit early",
+            !(await sends()).length && await editor.inputValue() === "@나 점심 추천해 줘" && await suggest(a).isVisible());
+          await suggest(a).tap();
+          await take("mention-picked");
+          ok(width + " tapping a nickname preserves the question and shows the recipient before sending",
+            await editor.inputValue() === "@나비 점심 추천해 줘" && await active(a).isVisible() &&
+            await send.isEnabled() && !(await sends()).length);
+          await send.click();
+          const selected = (await sends()).at(-1);
+          ok(width + " a mention omits all saved team options and sends a clean question to one ID",
+            selected?.text === "점심 추천해 줘" && JSON.stringify(selected?.mentions) === JSON.stringify([a]) &&
+            !("search" in selected) && !("team" in selected) && selected?.key === assistant.key);
+          const next = { ...assistant, key: "tag-2" };
+          await answer(endpoint, 200, next);
+          await answer(endpoint, 200, { ...next, page: { next: 2, status: "idle", live: "", events: [
+            { role: "user", text: selected.text, mentions: [a], via: a },
+            { role: "assistant", text: "오늘은 국수 어때요?", via: a },
+          ] } });
+          ok(width + " the actual respondent is shown and the team returns after this reply",
+            (await page.locator(".work-private .work-bot-name").last().innerText()).includes("나비") &&
+            await page.locator(".work-team-pick").getAttribute("aria-pressed") === "true");
+          await editor.fill("다음 질문은 함께");
+          await page.clock.runFor(400);
+          await send.click();
+          const untagged = (await sends()).at(-1);
+          ok(width + " an untagged follow-up sends the original team and its options",
+            !("mentions" in untagged) && JSON.stringify(untagged.team) === JSON.stringify([a, b]) &&
+            untagged.adaptive && untagged.search && !untagged.discuss);
+          const continued = { ...assistant, key: "tag-3" };
+          await answer(endpoint, 200, continued);
+          await answer(endpoint, 200, { ...continued, page: { next: 4, status: "idle", live: "", events: [
+            { role: "user", text: untagged.text }, { role: "assistant", text: "팀의 답변" },
+          ] } });
+          await editor.fill("문의 me@example.com @scope/package `@나비`");
+          ok(width + " email, package and quoted examples are literal", await bar.isHidden() && await send.isEnabled());
+          await editor.fill("@모르는사람 부탁해");
+          ok(width + " a mistyped name cannot send to the wrong account", await send.isDisabled());
+          await editor.fill("@나비야");
+          ok(width + " a Korean nickname can be called on its own", await send.isEnabled() && await active(a).isVisible());
+          await editor.fill("@코덱");
+          await editor.press("Enter");
+          ok(width + " Return completes an alias with spaces without sending",
+            (await sends()).length === 2 && await editor.inputValue() === "@하늘 별 " && await active(b).isVisible());
+          await editor.fill("@Codex @CC @클로드 비교해 줘");
+          await take("mention-two");
+          ok(width + " repeated nicknames resolve to two distinct accounts", await bar.locator("[data-recipient]").count() === 2);
+          await active(a).tap();
+          ok(width + " removing a recipient leaves the rest of the draft intact", await editor.inputValue() === "@Codex 비교해 줘");
+          await editor.fill("＠코덱스, @나비 비교해 줘");
+          await send.click();
+          const together = (await sends()).at(-1);
+          ok(width + " full-width @, Korean aliases and multiple recipients preserve the selected order",
+            JSON.stringify(together.mentions) === JSON.stringify([b, a]) && together.text === "비교해 줘");
+          await answer(endpoint, 409, { error: "mention-changed" });
+          ok(width + " a refused mention keeps the draft and never selects another provider",
+            await editor.inputValue() === "＠코덱스, @나비 비교해 줘" && (await sends()).length === 3 &&
+            !(await sent()).some(m => ["setTeam", "select"].includes(m.body?.action)) && !phone.faults.length, phone.faults.join("\n"));
+        } finally { await phone.close(); }
+      }
+    });
+
     await scene(ok, "Phone-only searches keep excerpts local and separate from optional PC screens", async () => {
       for (const platform of ["ios", "android"]) {
         const phone = await appPhone(browser, { bundle, viewport: { width: 320, height: 660 },
@@ -4418,8 +4723,10 @@ export async function testPhonePage(browser, ok) {
       const save = dialog.locator(".work-house-edit button");
       const peers = dialog.locator(".work-house-person");
       const edges = dialog.locator(".work-house-edge");
+      // Measure the hit area in layout pixels. The sheet's fractional
+      // translation during entry can turn a 44 px DOMRect into 43.99994.
       const fits = () => dialog.evaluate(el => el.scrollWidth <= el.clientWidth &&
-        Array.from(el.querySelectorAll("button")).filter(b=>b.offsetWidth).every(b => b.getBoundingClientRect().height >= 44));
+        Array.from(el.querySelectorAll("button")).filter(b=>b.offsetWidth).every(b => b.offsetHeight >= 44));
       const snap = async name => {
         if (process.env.PHONE_SHOTS) await page.screenshot({path: join(process.env.PHONE_SHOTS, name+".png"), animations:"disabled"});
       };

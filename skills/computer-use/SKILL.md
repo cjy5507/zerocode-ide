@@ -108,7 +108,7 @@ command every other agent runs.
 | The one next press or key | `zerocode-computer click …` / `key …` (or `zerocode-browser click`, `zerocode-emulator tap`) | `left_click`, `key`, `type` |
 | Several hand steps, none needing a look between | `zerocode-computer batch --commands '[…]'` | `batch` with `steps: […]` |
 | A procedure that worked before | `zerocode-computer recipe-run --name <n>` | `recipe_run` |
-| Only the goal: the next press depends on what the screen shows | `zerocode-computer walk --goal "<one sentence>" (--app <a> \| --pane <browser-N> \| --platform ios\|android --device <id>) [--until "<text on screen when it worked>"] [--steps N] [--value "<text to type>"]` | `walk` |
+| Only the goal: the next press depends on what the screen shows | `zerocode-computer walk --goal "<one sentence>" (--app <a> [--window-id N] \| --pane <browser-N> \| --platform ios\|android --device <id>) [--until "<text on screen when it worked>"] [--steps N] [--value "<text to type>"]` | `walk` |
 | Independent apps | `zerocode-computer parallel --commands '<groups>'` | CLI only |
 | Live control on macOS with live reflex enabled and the shared desktop authorized | `zerocode-computer reflex-start --flow <file> --display N --seconds N` or `reflex-auto --goal <goal> --app <app> --display N --seconds N` | CLI only |
 | Cells of a spreadsheet to fill or read | `zerocode-computer sheet-write --path <file.xlsx\|file.csv> --cells '{…}'` (or `--app Numbers\|Excel --document <name>`) | none — the CLI only |
@@ -116,7 +116,12 @@ command every other agent runs.
 A `walk` runs the window's own loop — look at the screen's numbered controls,
 choose, act, check — in one call, up to `--steps` steps (30 by default, 40
 at most) under the call's own deadline. Name the screen by the id a look
-gave you. Give `--until` whenever success shows as text: it is the only check
+gave you. A walk that names only the app reads whichever window of it is
+focused, which may be the person's own. For a page you opened there, take the
+window's id from `matches` in the answer of
+`wait-for --window <title> --app <app>` and pass it as `--window-id N` (zo's
+`walk` takes `window_id`): the walk stays on that window, and ends when it is
+gone. Give `--until` whenever success shows as text: it is the only check
 that proves the walk got there. When you already know the text the walk will
 type — the search words, the name, the number — pass it as `--value "<text>"`
 (zo's `walk` takes `value`): the walk's first entry types exactly that text and
@@ -212,9 +217,9 @@ zo's `walk` answers one `status` beside what the window said — never the
 presses, an `ok` or the judgment's own `done` alone. A walk at an app or a
 pane that ends `no_look` or `stuck` does not come back bare: zo climbs a
 ladder first and the answer carries it as `ladder` — at an app zo looks
-once more (finding a window that was not found first; never again at a tree
-said to be empty, nor at a look a door refused, which answers `stopped` at
-once), and `ladder.why` says what ended the walk. A device's walk has no
+once more, at the walk's own window when you gave one (finding a window that
+was not found first; never again at a tree said to be empty, nor at a look a
+door refused, which answers `stopped` at once), and `ladder.why` says what ended the walk. A device's walk has no
 ladder.
 
 - `verified`: the `until` text was read on the screen, and read as the walk's
@@ -248,15 +253,24 @@ ladder.
 - `failed`: a press or a look failed, or the screen would not move. `at.step`
   names where; recover from there. At an app, after `no_look` or `stuck`, it
   means zo's second look read the window's tree: continue from
-  `ladder.relooked` (press by `element_index`, or by label and role).
+  `ladder.relooked` (press by `element_index`, or by label and role). When
+  `ladder.cause` is `window_lost`, zo looked at no other window: find the
+  window's id again and walk with it.
 
 Without zo's ladder — a device's walk, or `zerocode-computer walk --json`
 called directly — a look that came back with nothing ends the walk on a row
 whose `outcome` is `no_look` (`lastRow`; the last of `steps`), and the
-row's `reason` says which of four. Take them in this order:
+row's `reason` says which of five. Take them in this order:
 
 - `no_window`: the app, window or pane was not found. Find it again first
   (`list-windows`, `zerocode-browser tabs`), then walk again.
+- `window_lost`: the window you gave the walk (`--window-id`) is not among that
+  app's windows on the screen: it is closed, minimized or on another desktop,
+  or it is another app's. The walk went to no other window. Look for its id
+  again (`list-windows --app <app>`), then walk with it. When the list does not
+  show it, open your page again: a window the list does show may be the
+  person's own. A press or key refused for this says the same `reason` on its
+  own row.
 - `empty_tree`: a canvas grid or remote screen may have no numbered controls.
   Use `observe --app <app> --ocr`, then `click --mark N --look <id>` on an
   OCR mark or `click --app <app> --x X --y Y` at the point. For a desktop

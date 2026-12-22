@@ -5895,7 +5895,12 @@ pub(super) fn run_goal(
     // Start warming the value-writer connection before the first look so setup
     // overlaps with observation and the first judgment call.
     computer_use::errand::value::ValueWriter::warm(&writer);
+    let window = command
+        .params
+        .get("windowId")
+        .and_then(serde_json::Value::as_u64);
     let mut world = desk::GoalWorld::new(&mut road, aim, page, word("until"), live_deadline_ms, 0)
+        .window(window)
         .background(command.params.get("background") == Some(&serde_json::Value::Bool(true)))
         .drive(command.params.get("drive") == Some(&serde_json::Value::Bool(true)))
         .speed(word("speed"))
@@ -5947,6 +5952,9 @@ pub(super) fn run_goal(
     });
     if let Some(until_before) = until_before {
         answer[words::UNTIL_BEFORE] = serde_json::json!(until_before);
+    }
+    if let Some(window) = window {
+        answer[words::WINDOW_ID] = serde_json::json!(window);
     }
     if let Some(limit) = &walked.rate_limit {
         answer[errand::RATE_LIMIT] = limit.said();
@@ -6003,12 +6011,15 @@ pub(super) fn goal_text(said: &serde_json::Value) -> String {
     let reached = said[words::REACHED] == serde_json::Value::Bool(true);
     let goal = said["goal"].as_str().unwrap_or_default();
     let got = if reached { "reached" } else { "not reached" };
+    let place = said[words::WINDOW_ID]
+        .as_u64()
+        .map_or_else(String::new, |window| format!(" in window {window}"));
     let why = said[words::ROWS]
         .as_array()
         .and_then(|steps| computer_use::errand::no_press_reason(steps))
         .map_or_else(String::new, |reason| format!(" — {reason}"));
     format!(
-        "{goal}: {got} after {pressed} press(es){why}{}",
+        "{goal}: {got} after {pressed} press(es){place}{why}{}",
         rate_limit_text(said)
     )
 }
@@ -10874,7 +10885,9 @@ pub(super) fn found_answer(
 ) -> zerocode_hookd::TeamAnswer {
     match found {
         Ok(Some(found)) => browser_said(format!("{found}\n")),
-        Ok(None) => browser_refused("zerocode-browser: 찾기 결과를 읽을 수 없습니다\n"),
+        Ok(None) => browser_refused(
+            "zerocode-browser: 찾기 결과를 읽을 수 없습니다 — 같은 찾기를 다시 보내세요\n",
+        ),
         Err(refusal) => executor_refused(dispatched, refusal),
     }
 }

@@ -21,9 +21,11 @@
 //!   (`type <pane> <selector> --value`, the shape the stdin road sends), with
 //!   the log keeping `[n chars]` in its place.
 //! - It stays where it was aimed. A desktop walk names one app and looks only
-//!   at that app's tree; a pane walk names one pane. A press that carries the
-//!   screen somewhere else shows up as a screen that changed, which the walk
-//!   reads, and never as a second surface quietly joining the walk.
+//!   at that app's tree — at one window of it when it was given one, and it
+//!   ends when that window is gone; a pane walk names one pane. A press that
+//!   carries the screen somewhere else shows up as a screen that changed,
+//!   which the walk reads, and never as a second surface quietly joining the
+//!   walk.
 //! - It verifies with the caller's words, never its own. [`Aim::reached`]
 //!   asks the check verb for a piece of text the CALLER wrote down before the
 //!   walk started; no screen's text is compiled in here, and the judgment's
@@ -662,6 +664,11 @@ pub struct GoalWorld<'a, Road> {
     may_borrow_desktop: bool,
     /// Why the last look came back with nothing (t-70425).
     missed: Option<Missed>,
+    /// The one window of its app this walk was given (`walk --window-id`).
+    /// Without one, a look is of whichever window the app holds focused.
+    window: Option<u64>,
+    /// Whether the last act was refused because that window was not found.
+    window_lost: bool,
 }
 
 impl<'a, Road> GoalWorld<'a, Road> {
@@ -740,7 +747,17 @@ impl<'a, Road> GoalWorld<'a, Road> {
             background_interrupted: false,
             may_borrow_desktop: false,
             missed: None,
+            window: None,
+            window_lost: false,
         }
+    }
+
+    /// The same world, kept to one window of its app: every line that looks,
+    /// reads or checks names it, and the walk ends when it is gone.
+    #[must_use]
+    pub fn window(mut self, given: Option<u64>) -> Self {
+        self.window = given.filter(|_| matches!(self.aim, Aim::App { .. }));
+        self
     }
 
     #[must_use]
@@ -780,6 +797,66 @@ impl<'a, Road> GoalWorld<'a, Road> {
         }
     }
 
+    fn window_argv(&self, argv: &mut Vec<String>) {
+        if let Some(window) = self.window {
+            argv.extend(["--window-id".into(), window.to_string()]);
+        }
+    }
+
+    /// Why a look came back with nothing or an act was refused, as this walk
+    /// says it: a window that was not found is the one the walk was given, when
+    /// it was given one. The helper says `window_stale` both of a window that
+    /// closed under a request and of one that only moved, so that window is
+    /// looked at once more, and it is gone only when that look finds none.
+    fn missed_here(&mut self, missed: Missed) -> Missed
+    where
+        Road: FnMut(RecipeTool, &[String], &[String]) -> TeamAnswer,
+    {
+        if self.window.is_none() {
+            return missed;
+        }
+        let mut reason = missed.reason;
+        if missed.refusal.as_deref() == Some(error_code::WINDOW_STALE) {
+            let mut argv = self.aim.look_argv();
+            self.window_argv(&mut argv);
+            self.background_argv(&mut argv);
+            let left = self.left_ms();
+            if left > 0 && left >= recipe_line_holds_ms(self.aim.tool(), &argv) {
+                reason = missed_of(&read_unjudged(self.road, self.aim.tool(), &argv)).reason;
+            }
+        }
+        if reason == walk_words::NO_WINDOW {
+            Missed::said(walk_words::WINDOW_LOST)
+        } else {
+            missed
+        }
+    }
+
+    /// Whether a look's answer is of another window than the one this walk was
+    /// given: an id in it is another's, or it numbered controls and says no
+    /// window at all.
+    fn strayed(&self, said: &Value, numbered: bool) -> bool {
+        let Some(given) = self.window else {
+            return false;
+        };
+        let mut ids = ["/marks/windowId", "/tree/window/id"]
+            .into_iter()
+            .filter_map(|id| said.pointer(id))
+            .peekable();
+        (numbered && ids.peek().is_none()) || ids.any(|id| id.as_u64() != Some(given))
+    }
+
+    /// Note whether an act was refused because the window this walk was given
+    /// is gone, and answer whether it was.
+    fn note_window(&mut self, answer: &TeamAnswer) -> bool
+    where
+        Road: FnMut(RecipeTool, &[String], &[String]) -> TeamAnswer,
+    {
+        self.window_lost = answer.exit_code != 0
+            && self.missed_here(missed_of(answer)).reason == walk_words::WINDOW_LOST;
+        self.window_lost
+    }
+
     fn drive_argv(&self, argv: &mut Vec<String>, accepts_speed: bool) {
         if self.drive && matches!(self.aim, Aim::App { .. }) {
             argv.push("--drive".into());
@@ -794,7 +871,10 @@ impl<'a, Road> GoalWorld<'a, Road> {
     where
         Road: FnMut(RecipeTool, &[String], &[String]) -> TeamAnswer,
     {
-        if !self.drive || self.drive_activated {
+        // `activate` takes no window and raises the one its app lists first; a
+        // driven press brings its own window forward, so a walk that was given
+        // a window sends none.
+        if !self.drive || self.drive_activated || self.window.is_some() {
             return;
         }
         let Aim::App { name } = &self.aim else {
@@ -925,6 +1005,10 @@ impl<'a, Road> GoalWorld<'a, Road> {
         self.ensure_drive_activated();
         self.background_argv(&mut argv);
         self.drive_argv(&mut argv, true);
+        if self.window.is_some() {
+            // The door says a refusal's code only in JSON.
+            argv.push(JSON_FLAG.into());
+        }
         if let (Aim::Phone { .. }, Some(until)) = (&self.aim, &self.until) {
             argv.extend(["--text".to_string(), until.clone()]);
         }
@@ -948,6 +1032,7 @@ impl<'a, Road> GoalWorld<'a, Road> {
         self.kept = None;
         self.unsettled = None;
         let answer = (self.road)(self.aim.tool(), &argv, &argv);
+        self.note_window(&answer);
         let said = answer_value(&answer);
         self.note_background(said.as_ref());
         self.settled = said.as_ref().and_then(|said| {
@@ -1031,6 +1116,7 @@ where
         self.seen = None;
         let (said, mut screen, look) = loop {
             let mut argv = self.aim.look_argv();
+            self.window_argv(&mut argv);
             self.background_argv(&mut argv);
             if self.pixels {
                 argv.push("--ocr".into());
@@ -1046,7 +1132,7 @@ where
                     self.pixels = true;
                     continue;
                 }
-                self.missed = Some(missed);
+                self.missed = Some(self.missed_here(missed));
                 return None;
             };
             self.pixels |= said.pointer("/marks/perception").and_then(Value::as_str)
@@ -1054,7 +1140,12 @@ where
             // A CLI answer is `{ ok, result }` when it went through the door's
             // envelope and the bare answer when it did not; both are read here so
             // the walk is not one envelope's prisoner.
-            let Some((screen, look)) = screen_of(&self.aim, &said) else {
+            let screen = screen_of(&self.aim, &said);
+            if self.strayed(&said, screen.is_some()) {
+                self.missed = Some(Missed::said(walk_words::WINDOW_LOST));
+                return None;
+            }
+            let Some((screen, look)) = screen else {
                 let missed = unnumbered(&said);
                 if self.drive
                     && !self.pixels
@@ -1064,7 +1155,7 @@ where
                     self.pixels = true;
                     continue;
                 }
-                self.missed = Some(missed);
+                self.missed = Some(self.missed_here(missed));
                 return None;
             };
             break (said, screen, look);
@@ -1088,6 +1179,7 @@ where
             && screen.shows.is_empty()
             && let Some(mut argv) = self.aim.shows_argv()
         {
+            self.window_argv(&mut argv);
             self.background_argv(&mut argv);
             let answer = read_unjudged(self.road, self.aim.tool(), &argv);
             screen.shows = answer_value(&answer)
@@ -1110,6 +1202,10 @@ where
             self.pixel_baseline = Some(self.reached());
         }
         Some(screen)
+    }
+
+    fn window_lost(&self) -> bool {
+        self.window_lost
     }
 
     fn missed(&mut self) -> Missed {
@@ -1264,6 +1360,7 @@ where
         self.settling = false;
         self.counted = None;
         let answer = (self.road)(tool, &argv, &argv);
+        self.note_window(&answer);
         if action != Navigation::Wait {
             self.note_background(answer_value(&answer).as_ref());
         }
@@ -1457,6 +1554,9 @@ where
         let proof = scope.as_ref().and_then(|_| guarded_submit::take_captured());
         drop(scope);
         self.note_background(answer_value(&answer).as_ref());
+        if self.note_window(&answer) {
+            return Typed::Refused(walk_words::WINDOW_LOST.to_string());
+        }
         if answer.exit_code != 0 {
             return Typed::Refused(TYPE_REFUSED.to_string());
         }
@@ -1556,7 +1656,11 @@ where
             .map_or("unverified", zerocode_core::computer_use::refusal_delivery);
         if delivery == NOT_DELIVERED {
             Submitted::Refused {
-                reason: SUBMIT_REFUSED,
+                reason: if self.note_window(&answer) {
+                    walk_words::WINDOW_LOST
+                } else {
+                    SUBMIT_REFUSED
+                },
                 code,
             }
         } else {
@@ -1606,10 +1710,21 @@ where
             return Some(count.is_some_and(|count| count > 0));
         }
         let mut argv = self.aim.reached_argv(&until);
+        self.window_argv(&mut argv);
         self.background_argv(&mut argv);
         self.workspace_argv(self.aim.tool(), &mut argv);
         if self.pixels && matches!(self.aim, Aim::App { .. }) {
             argv.extend(["--ocr".into(), JSON_FLAG.into()]);
+        }
+        if matches!(self.aim, Aim::Pane { .. }) {
+            // A page being replaced may not answer one `find`: it is asked
+            // once more, and a count nobody read is unknown, not zero.
+            let mut count = || {
+                answer_value(&read_unjudged(self.road, self.aim.tool(), &argv))?
+                    .get("count")?
+                    .as_u64()
+            };
+            return count().or_else(&mut count).map(|count| count > 0);
         }
         let answer = read_unjudged(self.road, self.aim.tool(), &argv);
         if matches!(self.aim, Aim::App { .. }) {

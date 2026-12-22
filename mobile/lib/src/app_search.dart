@@ -6,9 +6,11 @@ import 'package:webview_flutter/webview_flutter.dart';
 import 'answer_link.dart';
 import 'app_input.dart';
 import 'phone_webview.dart';
+import 'screen_controls.dart';
+import 'screen_task.dart';
 import 'words.dart';
 
-/// Only the origin of the chosen catalog entry can stay in this view.
+/// Only the origin of the chosen site can stay in this view.
 bool allowsSearchPage(Uri start, String? url) {
   final link = parseAnswerLink(url);
   return link != null && link.uri.origin == start.origin;
@@ -66,11 +68,12 @@ String? decodeSearchText(Object result, Uri start, String? current) {
 }
 
 class AppSearchPage extends StatefulWidget {
-  const AppSearchPage({super.key, required this.start, required this.active, required this.draft});
+  const AppSearchPage({super.key, required this.start, required this.active, required this.draft, this.task});
 
   final Uri start;
   final bool Function() active;
   final bool draft;
+  final ScreenTask? task;
 
   @override
   State<AppSearchPage> createState() => _AppSearchPageState();
@@ -78,6 +81,7 @@ class AppSearchPage extends StatefulWidget {
 
 class _AppSearchPageState extends State<AppSearchPage> {
   final _web = newPhoneWebView();
+  final _controls = GlobalKey<ScreenControlsState>();
   bool _loading = true;
   bool _failed = false;
   bool _reading = false;
@@ -102,7 +106,7 @@ class _AppSearchPageState extends State<AppSearchPage> {
         NavigationDelegate(
           onNavigationRequest: (request) {
             if (_allowed(request.url)) return NavigationDecision.navigate;
-            if (request.isMainFrame && _loading) _fail();
+            if (request.isMainFrame && (_loading || widget.task != null)) _fail();
             return NavigationDecision.prevent;
           },
           onPageStarted: (url) {
@@ -170,23 +174,24 @@ class _AppSearchPageState extends State<AppSearchPage> {
       appBar: AppBar(
         title: Text(widget.start.host, style: Theme.of(context).textTheme.titleMedium),
         actions: [
-          IconButton(
-            tooltip: words('page.reload'),
-            icon: const Icon(Icons.refresh),
-            onPressed: _reading
-                ? null
-                : () {
-                    setState(() {
-                      _loading = true;
-                      _failed = false;
-                    });
-                    _open();
-                  },
-          ),
+          if (widget.task == null)
+            IconButton(
+              tooltip: words('page.reload'),
+              icon: const Icon(Icons.refresh),
+              onPressed: _reading
+                  ? null
+                  : () {
+                      setState(() {
+                        _loading = true;
+                        _failed = false;
+                      });
+                      _open();
+                    },
+            ),
         ],
       ),
       body: SafeArea(
-        child: _failed
+        child: _failed && widget.task == null
             ? Center(
                 child: Padding(
                   padding: const EdgeInsets.all(24),
@@ -195,16 +200,31 @@ class _AppSearchPageState extends State<AppSearchPage> {
               )
             : Column(
                 children: [
-                  if (_loading) LinearProgressIndicator(semanticsLabel: words('page.loading')),
-                  Expanded(child: WebViewWidget(controller: _web)),
-                  Padding(
-                    padding: const EdgeInsets.all(12),
-                    child: FilledButton.icon(
-                      onPressed: _loading || _reading ? null : _review,
-                      icon: const Icon(Icons.text_snippet_outlined),
-                      label: Text(words('search.read')),
-                    ),
+                  if (_loading && !_failed) LinearProgressIndicator(semanticsLabel: words('page.loading')),
+                  Expanded(
+                    child: _failed
+                        ? const Center(child: Icon(Icons.link_off))
+                        : Listener(
+                            onPointerDown: (_) => _controls.currentState?.pause(),
+                            child: WebViewWidget(controller: _web),
+                          ),
                   ),
+                  if (widget.task case final task?)
+                    ConstrainedBox(
+                      constraints: BoxConstraints(
+                        maxHeight: (MediaQuery.sizeOf(context).height - MediaQuery.viewInsetsOf(context).bottom) * .42,
+                      ),
+                      child: ScreenControls(key: _controls, task: task, web: _web, loading: _loading, failed: _failed),
+                    )
+                  else
+                    Padding(
+                      padding: const EdgeInsets.all(12),
+                      child: FilledButton.icon(
+                        onPressed: _loading || _reading ? null : _review,
+                        icon: const Icon(Icons.text_snippet_outlined),
+                        label: Text(words('search.read')),
+                      ),
+                    ),
                 ],
               ),
       ),

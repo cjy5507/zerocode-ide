@@ -100,7 +100,9 @@ Where a paragraph below says "above" or "below", it means the whole guide, which
     transaction the card names — `recipe-run --name <n> --start <next>
     --confirm <txn> --params …`; the Flow's ledger beside the recipe keeps
     every transaction, and one already acting or acted is refused
-    `flow_txn_seen`). Do that step with a lone command (or wait for the
+    `flow_txn_seen`; one left `acting` was pressed and nobody read whether it
+    moved — the person looks at the account, never press it again yourself).
+    Do that step with a lone command (or wait for the
     person), look, then `recipe-run --name <n> --start <next>`.
     If the answer never comes (the call timed out), `evidence --json` lists
     the steps it ran — resume after the last one, never from the start.

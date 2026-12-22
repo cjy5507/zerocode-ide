@@ -537,6 +537,13 @@ pub trait World {
     fn missed(&mut self) -> Missed {
         Missed::refused(zerocode_core::computer_use_protocol::error_code::UNANSWERED)
     }
+
+    /// Whether the last press or navigation was refused because the window
+    /// this world was given is gone ([`walk_words::WINDOW_LOST`]). A world
+    /// that was given none never says so.
+    fn window_lost(&self) -> bool {
+        false
+    }
     /// Press one number down the ordinary door. `true` when the door took it;
     /// a stale pin, a host outside the recording and a shut door are all
     /// `false`, and none of them is retried.
@@ -680,9 +687,10 @@ pub const SUBMIT_REFUSED: &str = "submit_refused";
 pub const SUBMIT_UNVERIFIED: &str = "submit_unverified";
 
 /// Why a look came back with nothing (t-70425): the surface's own reason —
-/// no window, nothing to number, out of time — or a door's refusal, with the
-/// door's own code (`walk_words`: `NO_WINDOW`, `EMPTY_TREE`, `LOOK_TIMEOUT`,
-/// `LOOK_REFUSED` and `REFUSAL`).
+/// no window, the window the walk was given gone, nothing to number, out of
+/// time — or a door's refusal, with the door's own code (`walk_words`:
+/// `NO_WINDOW`, `WINDOW_LOST`, `EMPTY_TREE`, `LOOK_TIMEOUT`, `LOOK_REFUSED`
+/// and `REFUSAL`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Missed {
     pub reason: &'static str,
@@ -1859,7 +1867,12 @@ fn walk(
                     || world.navigate(action),
                 );
                 if !performed {
-                    note(&mut said, REASON, json!("navigation_refused"));
+                    let reason = if world.window_lost() {
+                        walk_words::WINDOW_LOST
+                    } else {
+                        "navigation_refused"
+                    };
+                    note(&mut said, REASON, json!(reason));
                     note(&mut said, walk_words::PRESSED, json!(false));
                     note(&mut said, "routeUse", json!(USE_FALLBACK));
                     walked.rows.push(row(mode, at, attempt, said));
@@ -2255,6 +2268,9 @@ fn walk(
                 ),
             };
             if !pressed {
+                if world.window_lost() {
+                    note(&mut said, REASON, json!(walk_words::WINDOW_LOST));
+                }
                 note(&mut said, "routeUse", json!(USE_FALLBACK));
                 note(&mut said, walk_words::PRESSED, json!(false));
                 walked.rows.push(row(mode, at, attempt, said));
@@ -2788,6 +2804,8 @@ mod submit_tests;
 pub mod team;
 pub mod value;
 pub mod walk;
+#[cfg(test)]
+mod window_tests;
 
 #[cfg(test)]
 mod tests;

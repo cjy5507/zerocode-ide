@@ -6,6 +6,7 @@ import 'app_input.dart' show isValidJpegBase64, validateAppInputText;
 import 'assistant_miniapps.dart' show AssistantMiniApp;
 import 'proactive_alerts.dart' show osPermissionIds;
 import 'protocol.dart';
+import 'screen_task.dart';
 
 export 'protocol.dart' show allowedRequests;
 
@@ -109,6 +110,7 @@ class PhoneBridge {
   OnDevice? onDevice;
   // Native only. A remote document never gets a PhoneBridge.
   SearchBrowser? searchBrowser;
+  RunScreenTask? runScreenTask;
   int? _listening;
 
   /// An interim transcript belongs only to the outstanding local listen.
@@ -143,6 +145,7 @@ class PhoneBridge {
     previewFigure = null;
     previewMiniApp = null;
     searchBrowser = null;
+    runScreenTask = null;
     openImageStudio = null;
     hasUnsentInput = null;
     onHome = null;

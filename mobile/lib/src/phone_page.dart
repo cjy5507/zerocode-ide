@@ -11,6 +11,7 @@ import 'device_actions.dart';
 import 'document_input.dart';
 import 'figure_pdf.dart';
 import 'phone_webview.dart';
+import 'screen_task.dart';
 import 'words.dart';
 
 /// The asset bin/bundle_web.dart builds from ui/phone at every build.
@@ -74,6 +75,22 @@ class _PhonePageState extends State<PhonePage> {
       pickDocument: () async => mounted && _shown && !_stopped ? pickDocument(context) : null,
     );
     _bridge.onDevice = _device.run;
+    _bridge.runScreenTask = (task) async {
+      bool valid() => mounted && _shown && !_stopped && !_bridge.isClosed && task.active();
+      if (!valid() || _openingLink) return const ScreenReport(ScreenEnd.blocked);
+      _openingLink = true;
+      try {
+        return await Navigator.of(context).push<ScreenReport>(
+              MaterialPageRoute(
+                fullscreenDialog: true,
+                builder: (_) => AppSearchPage(start: task.start, active: valid, draft: false, task: task),
+              ),
+            ) ??
+            const ScreenReport(ScreenEnd.stopped);
+      } finally {
+        _openingLink = false;
+      }
+    };
     _bridge.searchBrowser = (start, {required active, required draft}) async {
       bool valid() => mounted && _shown && !_stopped && active();
       if (_openingLink || !valid()) return null;

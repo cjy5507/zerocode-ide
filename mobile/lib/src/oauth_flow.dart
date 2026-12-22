@@ -42,6 +42,15 @@ enum DirectProvider {
   final String id;
   final String label;
 
+  /// Common ways people address a service. Account IDs and custom names
+  /// come from the live phone directory, never from a model's response.
+  List<String> get mentionAliases => switch (this) {
+    openAiApi => const ['Codex', 'ChatGPT', '코덱스', '챗GPT'],
+    anthropicApi => const ['CC', 'Claude Code', '클로드', '클로드 코드'],
+    googleGemini => const ['제미니'],
+    _ => const [],
+  };
+
   /// Used until the person names another model in the connect sheet.
   final String defaultModel;
 

@@ -658,14 +658,14 @@ pub(crate) fn handed_back(label: &str, revision: u64) -> (String, String) {
 /// it (t-200592): the tab, the verb, why, and the exit code the agent got —
 /// nothing the page said. `answer` is how the change settled and with what
 /// exit code, or `None` when its caller hung up before any answer. A look, a
-/// change that went through and a change refused before anything was sent
-/// pause nothing, so they leave no line.
+/// check, a change that went through and a change refused before anything was
+/// sent pause nothing, so they leave no line.
 pub(crate) fn pause_line(
     label: &str,
     verb: &str,
     answer: Option<(Dispatch, i32)>,
 ) -> Option<String> {
-    if !zerocode_core::agent_browser::browser_verb(verb)?.changes_page {
+    if !zerocode_core::agent_browser::unknown_outcome_pauses(verb) {
         return None;
     }
     let (cause, exit) = match answer {
@@ -969,6 +969,7 @@ impl Workspaces {
             activity,
             label: label.map(str::to_string),
             workspaces,
+            pauses: zerocode_core::agent_browser::unknown_outcome_pauses(verb),
             completed: false,
             notice: None,
         }))
@@ -1054,6 +1055,7 @@ impl Workspaces {
             revision,
             owner: Some(actor.to_string()),
             changes_page: row.changes_page,
+            pauses: zerocode_core::agent_browser::unknown_outcome_pauses(verb),
             observes,
             navigates: zerocode_core::agent_browser::navigates(verb),
             resumes,
@@ -1186,6 +1188,7 @@ impl Workspaces {
             revision,
             owner: None,
             changes_page: true,
+            pauses: true,
             observes: false,
             navigates: false,
             resumes: false,
@@ -1648,6 +1651,9 @@ pub(crate) struct ActorOperation {
     activity: Arc<ActorActivity>,
     label: Option<String>,
     workspaces: Vec<Arc<Workspace>>,
+    /// Whether an unknown outcome pauses the actor's tabs
+    /// (`unknown_outcome_pauses`).
+    pauses: bool,
     completed: bool,
     notice: Option<Notice>,
 }
@@ -1661,19 +1667,24 @@ impl ActorOperation {
     pub(crate) fn settle(mut self, dispatch: Dispatch) {
         self.completed = dispatch != Dispatch::Uncertain;
     }
+
+    /// Whether this request ends with its tabs out of the actor's hands.
+    fn leaves_paused(&self) -> bool {
+        !self.completed && self.pauses
+    }
 }
 
 impl Drop for ActorOperation {
     fn drop(&mut self) {
         if let Ok(mut state) = self.activity.state.lock() {
             state.in_flight = state.in_flight.saturating_sub(1);
-            if !self.completed
+            if self.leaves_paused()
                 && let Some(label) = &self.label
             {
                 state.uncertain.insert(label.clone());
             }
         }
-        if !self.completed {
+        if self.leaves_paused() {
             // A change of unknown outcome on one of the actor's own work
             // browsers (t-66200): a look may lift each pause it leaves on a tab
             // that stood in the actor's hands — or under the pause its own tab
@@ -1722,6 +1733,8 @@ pub(crate) struct Operation {
     revision: u64,
     owner: Option<String>,
     changes_page: bool,
+    /// Whether an unknown outcome pauses the tab (`unknown_outcome_pauses`).
+    pauses: bool,
     observes: bool,
     /// A navigation the window must see settle before the tab changes hands
     /// (`navigates`): a pause it leaves is the person's to lift (t-66200).
@@ -1867,7 +1880,7 @@ impl Operation {
                 next = Some(state.revision);
             }
         }
-        self.completed = dispatch != Dispatch::Uncertain || !self.changes_page;
+        self.completed = dispatch != Dispatch::Uncertain || !self.pauses;
         next
     }
 }
@@ -1904,7 +1917,7 @@ impl Drop for Operation {
             {
                 state.needs_observation = true;
             }
-            if !state.closed && !self.completed && self.changes_page {
+            if !state.closed && !self.completed && self.pauses {
                 // The owner's own change of unknown outcome (t-66200): a look
                 // may lift the pause it leaves — unless the person's handoff
                 // was already on its way, the change was a navigation, or the

@@ -18,6 +18,7 @@ import 'direct_assistant.dart';
 import 'paired_assistant.dart';
 import 'proactive_alerts.dart' show AssistantNative;
 import 'protocol.dart';
+import 'screen_task.dart';
 import 'store.dart';
 import 'words.dart';
 
@@ -228,6 +229,11 @@ class AppController extends ChangeNotifier {
     direct?.searchBrowser = (uri, {required active, required draft}) async {
       final bridge = _bridge;
       return bridge?.searchBrowser?.call(uri, active: () => _bridge == bridge && active(), draft: draft);
+    };
+    direct?.runScreenTask = (task) async {
+      final open = _bridge?.runScreenTask;
+      if (open == null) return const ScreenReport(ScreenEnd.blocked);
+      return open(task);
     };
     // No page is open until a live bridge attaches.
     direct?.pageOpen = () => false;

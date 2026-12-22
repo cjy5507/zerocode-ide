@@ -139,6 +139,211 @@ void main() {
     }
   });
 
+  test('a mention goes to just the named account and never changes the saved team or shares private context', () async {
+    await post(direct, {'action': 'setTeamProfile', 'id': a.id, 'name': '나비'});
+    final initial = await post(direct, {
+      'action': 'setTeam',
+      'team': [a.id, b.id],
+      'adaptive': true,
+      'search': true,
+    });
+    expect(direct.describe()['mentionAliases'][b.id], containsAll(['Codex', '코덱스']));
+    gemini.replies.add(geminiReply({'text': 'Previous result'}));
+    await post(direct, {'action': 'send', 'text': 'private-owner-question'});
+    await settled(direct);
+
+    anthropic.replies
+      ..add(claudeText('First answer'))
+      ..add(claudeText('Second answer'));
+    final turn = await post(direct, {
+      'action': 'send',
+      'text': 'guest-question',
+      'mentions': [a.id],
+    });
+    final result = await settled(direct);
+    expect(result['status'], 'idle');
+    expect(result['events'].last['via'], a.id);
+    expect(result['events'][2]['mentions'], [a.id]);
+    expect(turn['scope'], initial['scope']);
+    expect(turn['teamPreset'], initial['teamPreset']);
+    expect(turn['agent'], lead.id);
+    final first = anthropic.asked.single.body;
+    expect(jsonEncode(first), contains('guest-question'));
+    expect(jsonEncode(first), contains('나비'));
+    expect(jsonEncode(first), isNot(contains('private-')));
+    expect(first['tools'] ?? [], isEmpty);
+    expect(gemini.asked, hasLength(1));
+    expect(openai.asked, isEmpty);
+
+    await post(direct, {
+      'action': 'send',
+      'text': 'say more',
+      'mentions': [a.id],
+    });
+    await settled(direct);
+    expect(jsonEncode(anthropic.asked.last.body), contains('First answer'));
+    expect(jsonEncode(anthropic.asked.last.body), contains('guest-question'));
+    await settle();
+    final saved = (await AssistantThreadStore(vault).load()).threads.single;
+    expect(saved.log.last['via'], a.id);
+    expect(saved.log[2]['mentions'], [a.id]);
+    await post(direct, {'action': 'openThread', 'id': saved.id});
+    gemini.replies.add(geminiReply({'text': 'Back to normal'}));
+    await post(direct, {
+      'action': 'send',
+      'text': 'continue',
+      'mentions': [lead.id],
+    });
+    await settled(direct);
+    expect(jsonEncode(gemini.asked.last.body), contains('private-owner-question'));
+    expect(jsonEncode(gemini.asked.last.body), isNot(contains('guest-question')));
+    expect(direct.describe()['teamPreset'], initial['teamPreset']);
+    expect(anthropic.asked, hasLength(2));
+  });
+
+  test('Gemini answers its own spoken name directly in a Codex room and never shares the turn with the leader', () async {
+    direct.select(b.id);
+    final message = {
+      'action': 'send', 'text': '제미니야, 너는 어때?', 'voiceTurn': true, 'byName': true, 'mentions': [lead.id],
+    };
+    final before = await direct.apply({'key': direct.key, ...message});
+    expect(before.status, 409, reason: 'hands-free calls outside a chosen room must be reviewed');
+    expect(gemini.asked, isEmpty);
+    final initial = await post(direct, {'action': 'setTeam', 'team': [a.id, lead.id], 'adaptive': true});
+    gemini.replies.add(geminiReply({'text': '제 생각은 이래요.'}));
+    await post(direct, message);
+    final page = await settled(direct);
+    expect(page['status'], 'idle');
+    expect(page['events'].first['byName'], isTrue);
+    expect(page['events'].last['via'], lead.id);
+    expect(page['events'].last['text'], '제 생각은 이래요.');
+    expect(gemini.asked, hasLength(1));
+    expect(jsonEncode(gemini.asked.single.body), contains('제미니야, 너는 어때?'));
+    expect(gemini.asked.single.body['tools'] ?? [], isEmpty);
+    expect(openai.asked, isEmpty);
+    expect(anthropic.asked, isEmpty);
+    expect(direct.describe()['teamPreset'], initial['teamPreset']);
+    await settle();
+    final saved = (await AssistantThreadStore(vault).load()).threads.single;
+    expect(saved.log.first['byName'], isTrue);
+    expect(saved.log.last['via'], lead.id);
+  });
+
+  test('two named recipients use the first as lead and no other provider, even with an adaptive preset', () async {
+    await post(direct, {
+      'action': 'setTeam',
+      'team': [b.id],
+      'adaptive': true,
+    });
+    openai.replies
+      ..add(
+        codexText(
+          jsonEncode({
+            'assignments': [
+              {'member': a.id, 'task': 'Check one detail'},
+            ],
+          }),
+        ),
+      )
+      ..add(codexText('Combined answer'));
+    anthropic.replies.add(claudeText('One detail'));
+    await post(direct, {
+      'action': 'send',
+      'text': 'Compare two options',
+      'mentions': [b.id, a.id],
+    });
+    final page = await settled(direct);
+    expect(page['status'], 'idle');
+    expect(page['team']['leadId'], b.id);
+    expect(page['team']['jobs'].single['id'], a.id);
+    expect(page['events'].last['via'], b.id);
+    expect(page['events'].last['text'], 'Combined answer');
+    expect(openai.asked, hasLength(2));
+    expect(anthropic.asked, hasLength(1));
+    expect(gemini.asked, isEmpty);
+    expect(web.searches, isEmpty);
+    expect(direct.describe()['teamPreset']['lead'], lead.id);
+    expect(direct.describe()['teamPreset']['adaptive'], isTrue);
+  });
+
+  test('stale, PC, duplicate and contradictory mentions never fall back to the regular recipient', () async {
+    final key = direct.key;
+    for (final arguments in [
+      {'mentions': []},
+      {'mentions': null},
+      {
+        'mentions': ['ide:claude'],
+      },
+      {
+        'mentions': ['direct:custom'],
+      },
+      {
+        'mentions': [a.id, a.id],
+      },
+      {
+        'mentions': [a.id, 1],
+      },
+      {
+        'mentions': [a.id],
+        'team': [b.id],
+      },
+      {
+        'mentions': [b.id],
+        'search': true,
+      },
+      {
+        'mentions': [a.id, b.id],
+        'photo': '/9j/4AE=',
+      },
+    ]) {
+      final result = await direct.apply({'action': 'send', 'key': key, 'text': 'test', ...arguments});
+      expect(result.status, isNot(200));
+      expect(direct.key, key);
+    }
+    expect((await settled(direct))['events'], isEmpty);
+    expect([...anthropic.asked, ...openai.asked, ...gemini.asked], isEmpty);
+  });
+
+  test('a guest tool request cannot operate this phone', () async {
+    direct.select(a.id);
+    final phone = FakeDevice((_, _) => (status: 200, value: null));
+    direct.device = phone.call;
+    gemini.replies.add(geminiCall('contact_pick'));
+    await post(direct, {
+      'action': 'send',
+      'text': 'hello',
+      'mentions': [lead.id],
+    });
+    final failed = await settled(direct);
+    expect(failed['status'], 'failed');
+    expect(failed['pendingAction'], isNull);
+    expect(phone.calls, isEmpty);
+    expect(anthropic.asked, isEmpty);
+    expect(gemini.asked, hasLength(1));
+  });
+
+  test('a photo goes only to the named account and a disconnect stops its stream', () async {
+    const photo = '/9j/4AE=';
+    anthropic.replies.add([hold, ...claudeText('late guest answer')]);
+    await post(direct, {
+      'action': 'send',
+      'mentions': [a.id],
+      'text': 'Look at this',
+      'photo': photo,
+    });
+    await anthropic.waitFor(1).timeout(const Duration(seconds: 3));
+    expect(jsonEncode(anthropic.asked.single.body), contains(photo));
+    await direct.disconnect(a);
+    anthropic.release();
+    await settle();
+    final page = await settled(direct);
+    expect(page['status'], 'idle');
+    expect(page['events'], hasLength(1));
+    expect(gemini.asked, isEmpty);
+    expect(openai.asked, isEmpty);
+    expect(jsonEncode(page), isNot(contains(photo)));
+  });
+
   test('manual search and read stay in the sheet, scoped to the current access grant', () async {
     const request = {'action': 'checkWeb', 'tool': 'web_search', 'input': 'public transport'};
     final result = await post(direct, request);

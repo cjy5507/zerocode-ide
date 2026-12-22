@@ -176,6 +176,15 @@ pub fn reads_history(verb: &str) -> bool {
     matches!(verb, "console" | "network" | "diagnose")
 }
 
+/// Whether a verb of unknown outcome takes its tab out of its agent's hands.
+/// A change does: nobody can say what it left. A check does not, though it
+/// draws on the page (`find`): it leaves the window's own highlights at most,
+/// and asking it again answers.
+#[must_use]
+pub fn unknown_outcome_pauses(verb: &str) -> bool {
+    browser_verb(verb).is_some_and(|row| row.changes_page && !row.check)
+}
+
 /// Whether a verb sends its tab a navigation the window must see settle
 /// before the tab changes hands (t-66200): a work browser's pause after one
 /// of unknown outcome is the person's to lift.
@@ -1605,6 +1614,11 @@ pub const BROWSER_FIELD_HEADINGS: &[&str] = &["legend", "h1", "h2", "h3", "h4", 
 /// explicit `wait` keeps its own ceiling ([`BROWSER_WAIT_MAX_MS`]); a settle
 /// never shortens it.
 pub const BROWSER_SETTLE_MS: u64 = 250;
+
+/// The most a look waits for a document that is still being parsed, before it
+/// answers the page as it stands: a press on a link can be followed into a page
+/// whose controls have not arrived yet. A page already parsed waits nothing.
+pub const BROWSER_PARSE_WAIT_MS: u64 = 2_000;
 
 /// How long a page's document must stand still to be settled: fifty
 /// milliseconds, the short settle `jev-ultrafast` gives an ordinary action

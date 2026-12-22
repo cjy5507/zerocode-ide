@@ -1763,6 +1763,8 @@ body.work-mode:is([data-view="assistant"], [data-view="settings"]) #phone-list-e
 }
 .work-ask p { margin-top: var(--space-1); overflow-wrap: anywhere; }
 .work-ask-actions { margin-top: var(--space-3); gap: var(--space-2); flex-wrap: wrap; }
+.work-ask-actions > [data-operate-here] { overflow-wrap: anywhere; }
+.work-ask-actions > [data-operate-here] ~ .work-choice { width: auto; }
 .work-ask-actions > button {
   flex: 1 1 auto;
   min-width: var(--work-hit);
@@ -1837,6 +1839,38 @@ body.work-mode:is([data-view="assistant"], [data-view="settings"]) #phone-list-e
   transform: none;
   background: var(--work-track);
 }
+/* The recipients replace the usual model controls for this draft. */
+.work-private:has(.work-skill-bar[data-mentions]) .work-models { display: none; }
+.work-skill-bar[data-mentions] { margin-top: 0; }
+.work-skill-bar[data-mentions] > .work-sub { flex: none; margin: 0; white-space: nowrap; }
+.work-mode .work-mention {
+  --portrait: 28px;
+  display: inline-flex;
+  flex: 0 1 auto;
+  min-width: min(28%, 104px);
+  max-width: min(72%, 260px);
+  gap: var(--space-1);
+  align-items: center;
+  padding-inline: var(--space-2);
+  box-sizing: border-box;
+}
+.work-mention-name { min-width: 0; display: grid; gap: 1px; }
+.work-mention-name > * { overflow: hidden; text-overflow: ellipsis; }
+.work-mention-name small { color: var(--ink-mist); font: var(--type-label-12); }
+.work-skill-bar[data-mentions="pick"] .work-mention { flex: 1 1 0; min-width: min(31%, 126px); }
+.work-mention .work-symbol { --mark: 22px; }
+.work-mention[data-recipient] > svg { width: 15px; height: 15px; flex: none; }
+.work-private:has(.work-skill-bar[data-mentions]) .work-choices { display: none; }
+@media (max-width: 374px) {
+  .work-skill-bar[data-mentions] { gap: var(--space-1); }
+  .work-mode .work-mention { --portrait: 24px; padding-inline: var(--space-1); }
+}
+.work-mention[data-recipient], .work-mention[data-active] {
+  color: var(--signal-you-ink);
+  background: var(--work-track);
+  border-color: currentColor;
+}
+.work-mention > .work-symbol, .work-mention > .work-icon { flex: none; }
 .work-greeting, .work-empty { text-align: center; margin: auto; padding-block: var(--space-4); }
 .work-empty { color: var(--ink-mist); }
 .work-greeting h3 { font: var(--type-heading-24); margin-bottom: var(--space-2); }

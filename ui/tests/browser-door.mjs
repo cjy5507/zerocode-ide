@@ -19,6 +19,7 @@
 
 import { endRun } from "./end-run.mjs";
 import { readFile } from "node:fs/promises";
+import { createServer } from "node:http";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium } from "./playwright-chromium.mjs";
@@ -491,6 +492,36 @@ await test("hidden_surface_short_settle_has_a_wall_deadline", async () => {
     assert(replaced.value.documentEpoch !== epoch, "a replaced document names another epoch", replaced.value);
     return `still after ${Math.round(later.value.now - pressed.value.pressedAt)} ms; moving ${moving}/${stills.length} polls (stillest ${Math.round(quietest)} ms)`;
   } finally { await hidden.close(); }
+});
+
+/* A link's page can commit long before its controls arrive. The look says the
+ * document is still being parsed, so the door reads it again (`read_parsed`)
+ * instead of answering a page with nothing on it. */
+await test("a_look_says_when_its_document_is_still_being_parsed", async () => {
+  let finish;
+  const server = createServer((_, answer) => {
+    answer.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+    answer.write(`<!doctype html><title>next</title>${"<!-- -->".repeat(300)}`);
+    finish = () => answer.end("<h1>Arrived</h1><button>Continue</button>");
+  });
+  await new Promise((done) => server.listen(0, "127.0.0.1", done));
+  const slow = await browser.newPage();
+  try {
+    await slow.goto(`http://127.0.0.1:${server.address().port}/`, { waitUntil: "commit" });
+    const early = await evalJson(slow, lookScript());
+    assert(early.ok && early.value.loading === true && early.value.faces.length === 0,
+      "a page still arriving did not say so", early);
+    finish();
+    await slow.waitForLoadState("domcontentloaded");
+    const whole = await evalJson(slow, lookScript());
+    assert(whole.ok && whole.value.loading === false && whole.value.faces.length === 1,
+      "a parsed page still said it was arriving", whole);
+    return `${early.value.faces.length} then ${whole.value.faces.length} controls`;
+  } finally {
+    await slow.close();
+    server.closeAllConnections();
+    await new Promise((done) => server.close(done));
+  }
 });
 
 /* A press that leaves its settle for later (t-9712) is answered with a look
