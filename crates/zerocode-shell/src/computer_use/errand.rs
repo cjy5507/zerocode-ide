@@ -544,9 +544,9 @@ pub trait World {
     fn window_lost(&self) -> bool {
         false
     }
-    /// Why the last press was refused with nothing sent, when its door says so
-    /// in words this walk knows: [`walk_words::PRESS_HELD`] or
-    /// [`walk_words::CONTROL_MOVED`]. A page's alone.
+    /// Why the last press or entry was refused with nothing sent, when its door
+    /// says so in words this walk knows: [`walk_words::PRESS_HELD`] or
+    /// [`walk_words::CONTROL_MOVED`]. A page's or a desktop app's.
     fn press_refusal(&self) -> Option<&'static str> {
         None
     }
@@ -2233,9 +2233,9 @@ fn walk(
                 Typed::Refused(token) => {
                     // The walk's own answer says why no value went in
                     // ([`stop_reason`]): no login, a wire that never
-                    // answered, a value the seat refused, and for the field's
-                    // own press what its door said, as for any press below.
-                    let refusal = world.press_refusal().filter(|_| token == PRESS_REFUSED);
+                    // answered, a value the seat refused, and of a door that
+                    // sent nothing what it said, as for any press below.
+                    let refusal = world.press_refusal();
                     note(&mut said, REASON, json!(refusal.unwrap_or(&token)));
                     note(&mut said, TYPED, json!({ "outcome": token }));
                     note(&mut said, "routeUse", json!(USE_FALLBACK));

@@ -311,16 +311,26 @@ fn unnumbered(said: &Value) -> Missed {
     }
 }
 
-/// Why a page's door left a press unsent, by the clause its sentence carries.
-/// A held control's own words ride in its sentence, so that clause is read
-/// first.
-fn page_left_unpressed(said: &str) -> Option<&'static str> {
+/// Why a door left a press or an entry unsent: by the clause its sentence
+/// carries — a held control's own words ride in its sentence, so that clause is
+/// read first — or, of a desktop's that answers in JSON, by its code for a
+/// control or a window that is not as the look saw it, where it says another
+/// try is safe.
+fn left_unsent(answer: &TeamAnswer) -> Option<&'static str> {
+    let said = &answer.stderr;
     if said.contains(zerocode_core::computer_use::WALK_HELD_PRESS_SAID) {
-        Some(walk_words::PRESS_HELD)
-    } else {
-        said.contains(zerocode_core::computer_use_protocol::marks::PIN_BROKEN_SAID)
-            .then_some(walk_words::CONTROL_MOVED)
+        return Some(walk_words::PRESS_HELD);
     }
+    let moved = said.contains(zerocode_core::computer_use_protocol::marks::PIN_BROKEN_SAID)
+        || answer_envelope(&answer.stdout, said).is_some_and(|said| {
+            let word = |at: &str| said.pointer(at).and_then(Value::as_str);
+            word("/error/retry") == Some("safe")
+                && matches!(
+                    word("/error/code"),
+                    Some(error_code::ELEMENT_NOT_FOUND | error_code::WINDOW_STALE)
+                )
+        });
+    moved.then_some(walk_words::CONTROL_MOVED)
 }
 
 fn read_unjudged(
@@ -686,7 +696,7 @@ pub struct GoalWorld<'a, Road> {
     window: Option<u64>,
     /// Whether the last act was refused because that window was not found.
     window_lost: bool,
-    /// Why the page left the last press unsent ([`World::press_refusal`]).
+    /// Why the last press or entry was left unsent ([`World::press_refusal`]).
     press_refusal: Option<&'static str>,
     /// Whether the caller's text has been there since before the walk: it
     /// shows nothing until a check finds it gone.
@@ -1065,9 +1075,9 @@ impl<'a, Road> GoalWorld<'a, Road> {
         self.kept = None;
         self.unsettled = None;
         let answer = (self.road)(self.aim.tool(), &argv, &argv);
-        self.note_window(&answer);
-        if matches!(self.aim, Aim::Pane { .. }) && answer.exit_code != 0 {
-            self.press_refusal = page_left_unpressed(&answer.stderr);
+        let lost = self.note_window(&answer);
+        if answer.exit_code != 0 && !lost && !matches!(self.aim, Aim::Phone { .. }) {
+            self.press_refusal = left_unsent(&answer);
         }
         let said = answer_value(&answer);
         self.note_background(&answer);
@@ -1541,6 +1551,7 @@ where
 
     fn type_into(&mut self, mark: usize, goal: &str) -> Typed {
         self.earned = None;
+        self.press_refusal = None;
         if self.background_interrupted {
             return Typed::Refused(TYPE_REFUSED.to_string());
         }
@@ -1674,6 +1685,7 @@ where
             return Typed::Refused(walk_words::WINDOW_LOST.to_string());
         }
         if answer.exit_code != 0 {
+            self.press_refusal = left_unsent(&answer);
             return Typed::Refused(TYPE_REFUSED.to_string());
         }
         if matches!(source, ValueSource::Given) {
