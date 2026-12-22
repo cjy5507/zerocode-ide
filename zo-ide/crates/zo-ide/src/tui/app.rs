@@ -3946,6 +3946,14 @@ impl Ui {
                 self.composer.right();
                 KeyOutcome::Nothing
             }
+            KeyCode::Home if control => {
+                self.composer.set_cursor(0);
+                KeyOutcome::Nothing
+            }
+            KeyCode::End if control => {
+                self.composer.set_cursor(self.composer.text().len());
+                KeyOutcome::Nothing
+            }
             KeyCode::Home => {
                 self.composer.home();
                 KeyOutcome::Nothing
@@ -3959,7 +3967,7 @@ impl Ui {
                     self.popup_selected = self.popup_selected.saturating_sub(1);
                     return KeyOutcome::Nothing;
                 }
-                self.composer.history_prev();
+                self.composer.up();
                 KeyOutcome::Nothing
             }
             KeyCode::Down => {
@@ -3968,7 +3976,7 @@ impl Ui {
                         (self.popup_selected + 1).min(popup.rows.len().saturating_sub(1));
                     return KeyOutcome::Nothing;
                 }
-                self.composer.history_next();
+                self.composer.down();
                 KeyOutcome::Nothing
             }
             KeyCode::Esc => {
@@ -18578,6 +18586,24 @@ mod tests {
         // AltGr reaches Windows as Control with Alt.
         sent_by(&mut ui, KeyEvent::new(KeyCode::Char('@'), KeyModifiers::CONTROL | KeyModifiers::ALT));
         assert_eq!(ui.composer.text(), "@");
+    }
+
+    #[test]
+    fn ctrl_home_and_ctrl_end_reach_the_ends_of_a_draft_of_several_lines() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let mut ui = test_ui();
+        ui.composer.insert_str("one\ntwo\nthree");
+        ui.composer.set_cursor("one\nt".len());
+        for (code, modifiers, at) in [
+            (KeyCode::Home, KeyModifiers::NONE, "one\n".len()),
+            (KeyCode::Home, KeyModifiers::CONTROL, 0),
+            (KeyCode::End, KeyModifiers::NONE, "one".len()),
+            (KeyCode::End, KeyModifiers::CONTROL, "one\ntwo\nthree".len()),
+        ] {
+            sent_by(&mut ui, KeyEvent::new(code, modifiers));
+            assert_eq!(ui.composer.cursor(), at, "{code:?} {modifiers:?}");
+        }
     }
 
     fn check_cancelled_permission_digits(keys: &[crossterm::event::KeyEvent]) {

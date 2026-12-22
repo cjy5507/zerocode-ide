@@ -192,11 +192,11 @@ enum Place {
 fn put_caret(composer: &mut Composer, draft_rows: usize, place: Place) -> usize {
     match place {
         Place::Start => {
-            composer.home();
+            composer.set_cursor(0);
             1
         }
         Place::End => {
-            composer.end();
+            composer.set_cursor(composer.text().len());
             draft_rows
         }
         Place::Middle => {
@@ -420,7 +420,7 @@ fn the_draft_stays_put_while_the_caret_moves_inside_the_rows_it_can_see() {
     let (lines, (_, row)) = render(&composer, 40, 6);
     assert!(top_row(&lines).contains("row 56 of the draft"), "{:#?}", plain(&lines));
     assert_eq!(row, 4);
-    composer.end();
+    composer.set_cursor(composer.text().len());
     let (lines, (_, row)) = render(&composer, 40, 6);
     assert!(top_row(&lines).contains("row 57 of the draft"), "{:#?}", plain(&lines));
     assert_eq!(row, 4);
