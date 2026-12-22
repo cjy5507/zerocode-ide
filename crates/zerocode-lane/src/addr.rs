@@ -1,9 +1,7 @@
 //! Which session server a project talks to.
 //!
-//! Shared by every entry point — the terminal CLI and the window must derive
-//! the **same** address from the same project, or a lane opened in one is
-//! invisible to the other and "the window and the terminal share a session
-//! pool" quietly stops being true.
+//! One project must derive the **same** address on every run, from whichever of
+//! its directories it was opened.
 
 use std::path::{Path, PathBuf};
 
