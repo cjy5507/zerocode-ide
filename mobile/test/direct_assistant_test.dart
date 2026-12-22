@@ -2365,6 +2365,8 @@ void main() {
       // Stale choice from Account A is refused on Account B by both native setOptions and web _setOptions.
       await direct.setOptions(DirectProvider.openAiApi, model: 'gpt-account-a-only');
       expect(direct.credentials[DirectProvider.openAiApi]!.model, isNull);
+      expect(direct.describe()['agent'], isNull, reason: 'the chat of Account A stays with it');
+      direct.select(DirectProvider.openAiApi.id);
       expect((await direct.apply({'key': direct.key, 'action': 'setOptions', 'model': 'gpt-account-a-only'})).status, 400);
 
       codexGate.complete();
