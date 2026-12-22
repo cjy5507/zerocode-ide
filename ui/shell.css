@@ -340,9 +340,9 @@ kbd {
  * gradient it was written to accommodate). The right-hand stop is
  * `transparent` so that colour still shows through.
  *
- * No separate bottom rule for the band: Orca gives its left section an
- * `inset 0 -1px 0` because that section is its own element, and the bar
- * beneath already draws the same line across the full width here. */
+ * No rule under it, nor over the status bar, nor around a tab strip
+ * (2026-12-22, window artifact p-bd96c1f016579448): the frame is one quiet
+ * material and the lines belong to what stands in it. */
 .titlebar {
   --titlebar-left-width: var(--sidebar-width);
   display: flex;
@@ -350,7 +350,6 @@ kbd {
   gap: var(--space-3);
   padding-left: var(--traffic-light-inset);
   padding-right: var(--space-4);
-  border-bottom: var(--rule-width) solid var(--edge-rule);
   background-color: var(--surface-glass);
   background-image:
     linear-gradient(
@@ -363,7 +362,6 @@ kbd {
       color-mix(in srgb, var(--ink-chalk) 4%, transparent),
       transparent 72%
     );
-  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--ink-chalk) 5%, transparent);
   /* No backdrop-filter, on purpose. The band is a grid row with nothing
    * behind it but the body's own fill (10% of it shows through the veil),
    * and under blur mode the platform material is the blur (see the glass
@@ -8248,11 +8246,6 @@ body.is-dragging-pane {
   height: var(--tabstrip-height);
   padding-right: var(--space-2);
   background: var(--surface-deck);
-  /* A rule on BOTH edges. Orca's strip has `border-t border-border` as well as
-   * the bottom one (`getTabStripBorderClasses`), which is what seats the strip
-   * as a band between two surfaces rather than as the top of the document. */
-  border-top: var(--rule-width) solid var(--edge-rule);
-  border-bottom: var(--rule-width) solid var(--edge-rule);
 }
 
 /* The tablist: the tabs' owner for a screen reader and the strip's one
@@ -8326,7 +8319,6 @@ body.is-dragging-pane {
    * was gutter, which is why names truncated here that do not truncate in
    * Orca. */
   padding: 0 var(--tab-inset);
-  border-right: var(--rule-width) solid var(--edge-rule);
   /* 12px, and weight 400. The `font-medium` an older note cited is not in the
    * 1.4.164 bundle — the measured class string is
    * `min-w-0 flex-1 truncate` with no weight at all
@@ -8345,6 +8337,16 @@ body.is-dragging-pane {
  * as wide as the strip allows, whatever its tabs' names measure. */
 .tab-list:is(.is-scrolled, .has-more) .tab {
   max-width: min(var(--tab-max-width), max(var(--tab-min-width), calc(100% - var(--tab-fade) * 2)));
+}
+
+/* Between two tabs, a mark as tall as their words rather than the strip. */
+.tab:not(:last-child)::before {
+  content: "";
+  position: absolute;
+  right: 0;
+  top: calc(50% - 7px);
+  height: 14px;
+  border-right: var(--rule-width) solid var(--edge-rule);
 }
 
 .tab:hover,
@@ -14430,7 +14432,6 @@ body.is-dragging-pane {
   align-items: center;
   gap: var(--space-4);
   padding: 0 var(--space-3);
-  border-top: var(--rule-width) solid var(--edge-rule);
   background: var(--surface-deck);
   /* `text-xs` = 12px (`StatusBar-DJFuQTCI.js:2419`). 11px here made the one
    * strip that is always on screen the smallest type in the window. */
@@ -17383,7 +17384,6 @@ body.mod-held .term-link,
 
 .is-short-chat:not(.is-helper-page) .chat-rail {
   visibility: hidden;
-  border: 0;
 }
 
 /* Agent accents stay local to their pages. Only Claude changes the send arrow. */
@@ -22265,7 +22265,7 @@ button.helper-sib:hover {
 }
 
 /* The turn rail (`turnRailNode`): a tick per row, 2px tall and 7px apart down
- * a column of its own on one hairline — the person's longer and in the
+ * a column of its own — the person's longer and in the
  * quiet ink, the row the rail stands at as long on the agent's accent, a
  * failed step in the failure's ink. The handle lies over the whole column: a press anywhere goes
  * to the nearest tick's row, and the keyboard's ring is drawn inside it. */
@@ -22279,7 +22279,6 @@ button.helper-sib:hover {
   gap: var(--chat-turn-tick-gap);
   min-height: 0;
   padding: var(--chat-list-pad-top) 0;
-  border-left: var(--rule-width) solid var(--chat-divider);
   overflow: hidden;
 }
 
@@ -33967,6 +33966,18 @@ select {
  * One material for the whole chrome, which is what blur mode means. */
 :root[data-blur="on"] .titlebar {
   background-image: none;
+}
+
+/* What stands on that material and covers what passes under it — a leaf's tabs,
+ * a project's pinned header — wears its opaque step instead of the black it has
+ * without the blur; the fields sunk in the side panel let it through. */
+:root[data-blur="on"] .tabstrip,
+:where(:root[data-blur="on"] .threads) .proj-row {
+  background-color: var(--surface-raised);
+}
+
+:root[data-blur="on"] .files :is(.panel-search, .segment:not(.segment--line)) {
+  background-color: transparent;
 }
 
 /* The window's own fill goes with them, or the material has an opaque sheet
