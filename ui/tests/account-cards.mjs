@@ -77,6 +77,7 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
     for (const card of CARDS) said[card.id] = await page.evaluate(scene, card);
     return said;
   };
+  // `said` is kept in the order of `CARDS`, so `holds` may take a card by its place.
   const every = (said, holds) => Object.keys(said).length === CARDS.length && Object.values(said).every(holds);
   const same = (one, other) => JSON.stringify(one) === JSON.stringify(other);
 
@@ -263,11 +264,17 @@ export async function testAccountCards(browser, origin, standBackend, ok) {
     const { login, open, rows } = window.__CARD__;
     window[one.held] = { accounts: [login("one")], active: "one", system_label: "own@example.test · Acme", system_kind: "oauth", can_add: true };
     await open();
-    return rows(one)[0];
+    return { ...rows(one)[0], note: document.getElementById(`${one.card}-note`).textContent };
   });
   ok(
     "「이 기계의 로그인」 says whose login it is on every card, chosen or not: it is one of the logins to choose between",
     every(own, (row) => row.name === own.claude.name && row.says === "own@example.test · Acme" && !row.chosen && !row.alarmed),
+    JSON.stringify(own),
+  );
+  ok(
+    "what a pick does to the panes already open is one sentence under every card, with the program's own name in it",
+    every(own, (row, at) => row.note.includes(CARDS[at].id)) &&
+      new Set(Object.entries(own).map(([id, row]) => row.note.replace(id, "·"))).size === 1,
     JSON.stringify(own),
   );
 

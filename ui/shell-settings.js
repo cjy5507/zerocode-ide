@@ -5589,7 +5589,6 @@ const ACCOUNT_PROVIDERS = [
     // short name wears.
     seat: claudeOrganizationLabel,
     seatWord: claudePlanWord,
-    hint: () => t("settings.accounts.hint", "고른 계정의 자격 증명으로 새 claude가 실행됩니다 — 즉시 적용됩니다. 이미 떠 있는 판은 제 로그인으로 계속하고, 한도에 닿은 판만 같은 대화로 새 계정에서 이어집니다."),
     // Nothing to press: every injury this feature has caused came from writing
     // that home, so choosing it means the window stays out. A login the file does
     // not name may still work — a key in the environment — so it is not called
@@ -5597,7 +5596,7 @@ const ACCOUNT_PROVIDERS = [
     own: ({ state }) => ({
       under: state.report.system_label || t(
         "settings.accounts.systemDefaultUnder",
-        "이 기기의 Claude 로그인을 그대로 씁니다 — 이 창은 건드리지 않습니다",
+        "이 기계의 Claude 로그인을 그대로 씁니다 — 이 창은 건드리지 않습니다",
       ),
     }),
   },
@@ -5619,7 +5618,6 @@ const ACCOUNT_PROVIDERS = [
     apply: (token, hand) => invoke("apply_codex_account_switch", { token }, { hand }),
     seat: (row) => row.workspace_label,
     seatWord: (row) => row.workspace_label,
-    hint: () => t("settings.codexAccounts.hint", "고른 계정의 CODEX_HOME으로 codex가 실행됩니다 — 새로 여는 터미널부터. 이미 열린 창은 그대로입니다."),
     // Named when it can be named, and honest about a key login having no name
     // to give. The two buttons are the CLI's own verbs for its own home and
     // nothing more: a dead `~/.codex` token used to have no road out of this
@@ -5754,8 +5752,9 @@ function paintAccounts(provider) {
 }
 
 /* The sentence under the list. Says the thing the list cannot: why there is no
- * button, or what happens with nothing selected. */
-function accountNote({ id, hint, state: { report } }) {
+ * button, what happens with nothing selected, or what a pick does to the panes
+ * already open. */
+function accountNote({ id, state: { report } }) {
   if (!report.can_add) {
     return t("settings.accounts.noProgram", "{{program}}를 PATH에서 찾지 못해 계정을 추가할 수 없습니다", { program: id });
   }
@@ -5765,7 +5764,7 @@ function accountNote({ id, hint, state: { report } }) {
   if (report.accounts.length === 0) {
     return t("settings.accounts.none", "추가된 계정이 없습니다. 이 기계의 로그인이 그대로 쓰입니다.");
   }
-  return hint();
+  return t("settings.accounts.hint", "고른 로그인으로 새 {{program}}가 열립니다. 직접 연 판도 같은 대화로 따라갑니다(쉬는 판은 바로, 일하는 판은 턴이 끝난 뒤).", { program: id });
 }
 
 /* The login new terminals run as, by its row's id: "" for this machine's own,
@@ -6072,8 +6071,8 @@ function accountEnding({ state }, row) {
  * 계정이다 — `launch_env_for`가 launch마다 materialize한다. 이미 떠 있는 claude
  * 워커 판은 백엔드가 새 계정으로 옮긴다(t-46106): 턴 사이의 판은 전환하는 그
  * 자리에서, 일하는 판은 턴이 끝나는 첫 틈에, 원장이 워커를 먼저 재운 뒤 같은
- * worker id·dispatch·대화로 다시 앉힌다. 사람이 넘겨받은 판과 워커가 아닌 사람의
- * 판은 옮기지 않는다. 옛 길은 창이 모든 claude 판을 큐에 넣고 `done`에 닿는
+ * worker id·dispatch·대화로 다시 앉힌다. 사람이 연 판은 사람이 직접 골랐을 때만
+ * 따라간다(백엔드 `live_account_switch`). 옛 길은 창이 모든 claude 판을 큐에 넣고 `done`에 닿는
  * 숨마다 `--resume`으로 다시 세우며 옛 셸을 닫았는데, 그 닫힘이 원장에
  * `worker_died`로 닿아 워커 다섯이 「끝남」이 되었다(09-24 21:2x, 함정 410) —
  * 그래서 창은 판을 옮기지 않고, 결과를 그리기만 한다. */
@@ -6171,7 +6170,7 @@ const PANE_STANCE_WORDS = Object.freeze({
   },
   person: {
     said: { key: "usage.panePerson", word: "사람이 쓰는 중" },
-    tip: { key: "usage.panePersonTip", word: "사람이 쓰는 판이라 옮기지 않습니다 — 새 계정으로 쓰려면 판을 새로 여세요" },
+    tip: { key: "usage.panePersonTip", word: "사람이 쓰는 판이라 제안이나 자동 전환은 옮기지 않습니다 — 직접 연 판은 계정을 직접 고르면 따라갑니다" },
   },
   walled: {
     said: { key: "usage.paneWalled", word: "한도 도달" },
@@ -6575,7 +6574,7 @@ function saySwitch(provider, { to, panesOnly = false, census = null, unrecorded 
     : t("settings.accounts.switched", "계정을 {{to}}(으)로 바꿨습니다", badge)];
   const tips = [];
   if (census) {
-    tips.push(t("settings.accounts.switchedCensusTip", "옮긴 판: 지금 새 계정으로 이어진 판 · 턴 끝에 옮길 판: 일하는 중이라 턴이 끝나면 옮길 판 · 사람 판: 사람이 쓰는 판이라 옮기지 않는 판 · 남은 판: 옮길 수 없어 옛 계정에 남은 판"));
+    tips.push(t("settings.accounts.switchedCensusTip", "옮긴 판: 지금 새 계정으로 이어진 판 · 턴 끝에 옮길 판: 일하는 중이라 턴이 끝나면 옮길 판 · 사람 판: 사람이 쓰는 판이라 제안이나 자동 전환은 옮기지 않는 판(직접 연 판은 계정을 직접 고르면 따라감) · 남은 판: 옮길 수 없어 옛 계정에 남은 판"));
     words.push(t("settings.accounts.switchedCensus", "옮긴 판 {{moved}} · 턴 끝에 옮길 판 {{turnEnd}} · 사람 판 {{person}} · 남은 판 {{left}}", {
       moved: census.moved ?? 0,
       turnEnd: census.at_turn_end ?? 0,

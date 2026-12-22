@@ -1350,7 +1350,7 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
     for (const code of ["ko", "en", "ja", "zh", "es"]) {
       setLocale(code, { refresh: false, persist: false });
       locales[code] = {
-        hint: document.querySelector('[data-i18n="settings.codexAccounts.autoSwitchHint"]')?.textContent ?? "",
+        hint: document.querySelector('[data-i18n="settings.codexAccounts.autoSwitchFollow"]')?.textContent ?? "",
         dismiss: document.getElementById("codex-switch-dismiss")?.textContent ?? "",
         said: document.getElementById("codex-switch-said")?.textContent ?? "",
       };

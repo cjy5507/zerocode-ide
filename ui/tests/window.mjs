@@ -29084,7 +29084,7 @@ const accountList = await page.evaluate(async () => {
     expectSystem: t("settings.accounts.ownLogin", "이 기계의 로그인"),
     count: document.getElementById("account-count").textContent,
     note: document.getElementById("account-note").textContent,
-    expectHint: t("settings.accounts.hint", "고른 계정의 자격 증명으로 claude가 실행됩니다."),
+    expectHint: t("settings.accounts.hint", "고른 로그인으로 새 {{program}}가 열립니다.", { program: "claude" }),
     expectOut: t("settings.accounts.signedOut", "로그인이 없습니다 — 다시 로그인하세요"),
     expectExpired: t("settings.accounts.expired", "로그인이 만료되었습니다 — 다시 로그인하세요"),
   };
@@ -32361,7 +32361,7 @@ const codexAccounts = await page.evaluate(async () => {
     rows,
     count: document.getElementById("codex-account-count").textContent,
     note: document.getElementById("codex-account-note").textContent,
-    expectHint: t("settings.codexAccounts.hint", "고른 계정의 CODEX_HOME으로 codex가 실행됩니다."),
+    expectHint: t("settings.accounts.hint", "고른 로그인으로 새 {{program}}가 열립니다.", { program: "codex" }),
     // The machine's own login leads the list, is named, and cannot be removed
     // — it is not ours to delete.
     systemFirst: rows[0]?.who === t("settings.accounts.ownLogin", "이 기계의 로그인"),
