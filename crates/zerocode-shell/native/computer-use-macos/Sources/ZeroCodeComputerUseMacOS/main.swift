@@ -6017,7 +6017,7 @@ private func frame(_ element: AXUIElement, windowBounds: CGRect) -> CGRect? {
 
 private func elementSignature(_ node: SnapshotRenderNode) -> String {
     // Why: cached element validation should prove identity, not reject text
-    // controls because their value/placeholder/summary changed after focus.
+    // controls because their value/placeholder changed after focus.
     [
         node.role,
         node.roleDescription ?? "",
@@ -6225,7 +6225,7 @@ private final class TreeRenderer {
         guard !ancestors.contains(where: { CFEqual($0, element) }) else { return }
 
         let role = reader.stringAttribute(element, kAXRoleAttribute as String) ?? "AXUnknown"
-        let children = reader.primaryChildren(element, role: role, windowBounds: windowBounds)
+        let (children, rowsLeftOut) = reader.primaryChildren(element, role: role, windowBounds: windowBounds, clip: clip)
         let value = reader.valueString(element, role: role)
         let placeholder = reader.placeholderString(element)
         let rawActions = reader.actions(element)
@@ -6250,7 +6250,6 @@ private final class TreeRenderer {
             rowSummary: rowSummary
         )
         let name = SnapshotRenderHeuristics.displayName(baseNode)
-        let meaningful = SnapshotRenderHeuristics.meaningfulActions(rawActions, role: role)
         let localFrame = reader.frame(element, windowBounds: windowBounds)
         let traits = reader.traitsFor(element, role: role)
         let webAreaDepth = reader.webAreaDepth(role: role, ancestors: ancestors)
@@ -6260,7 +6259,6 @@ private final class TreeRenderer {
             metWebArea = true
             firstWebAreaURL = url
         }
-        let summary = reader.genericTextSummary(element, role: role, name: name, actions: meaningful, traits: traits)
         let node = SnapshotRenderNode(
             role: role,
             roleDescription: roleDescription,
@@ -6273,7 +6271,6 @@ private final class TreeRenderer {
             traits: traits,
             rawActions: rawActions,
             childCount: children.count,
-            summary: summary,
             rowSummary: rowSummary,
             webAreaDepth: webAreaDepth
         )
@@ -6326,7 +6323,7 @@ private final class TreeRenderer {
         // reads that menu's items as they stand, closed: nothing opens over
         // the person's app (t-125705).
         let readsItsMenu = ancestors.isEmpty && MenuBarCommand.menuOwnerRoles.contains(role)
-        if !readsItsMenu, summary != nil || SnapshotRenderHeuristics.shouldSuppressChildren(node) {
+        if !readsItsMenu, SnapshotRenderHeuristics.shouldSuppressChildren(node) {
             return
         }
         if let cutDepth, depth >= cutDepth, !children.isEmpty {
@@ -6349,6 +6346,9 @@ private final class TreeRenderer {
         }
         if compactBrowserTabs {
             compactRenderedBrowserTabs(parent: node, startLine: childLineStart, depth: depth + 1)
+        }
+        if rowsLeftOut > 0 {
+            lines.append(String(repeating: "\t", count: depth + 1) + "... \(rowsLeftOut) rows off the screen omitted")
         }
     }
 
@@ -6498,11 +6498,21 @@ private final class AXSnapshotReader {
         )
     }
 
-    func primaryChildren(_ element: AXUIElement, role: String, windowBounds: CGRect) -> [AXUIElement] {
+    func primaryChildren(
+        _ element: AXUIElement,
+        role: String,
+        windowBounds: CGRect,
+        clip: CGRect?
+    ) -> (read: [AXUIElement], rowsLeftOut: Int) {
         if usesRowsAsPrimaryChildren(role: role), let rows = copyArray(element, kAXRowsAttribute as String), !rows.isEmpty {
-            return visibleRows(rows, parent: element, windowBounds: windowBounds)
+            let read = SnapshotRenderHeuristics.rowsToRead(
+                rows.map { frame($0, windowBounds: windowBounds) },
+                list: frame(element, windowBounds: windowBounds),
+                seen: MarkPin.clipped(CGRect(origin: .zero, size: windowBounds.size), by: clip)
+            )
+            return (read.map { rows[$0] }, rows.count - read.count)
         }
-        return copyArray(element, kAXChildrenAttribute as String) ?? []
+        return (copyArray(element, kAXChildrenAttribute as String) ?? [], 0)
     }
 
     func valueString(_ element: AXUIElement, role: String) -> String? {
@@ -6548,28 +6558,6 @@ private final class AXSnapshotReader {
         if boolAttribute(element, kAXEnabledAttribute as String) == false { traits.append("disabled") }
         if valueSettableRoles.contains(role), isSettable(element, kAXValueAttribute as String) { traits.append("settable") }
         return traits
-    }
-
-    func genericTextSummary(
-        _ element: AXUIElement,
-        role: String,
-        name: String?,
-        actions: [String],
-        traits: [String]
-    ) -> String? {
-        guard (role == kAXGroupRole as String || role == kAXUnknownRole as String),
-              name == nil,
-              actions.isEmpty,
-              traits.isEmpty,
-              isPlainTextSubtree(element, maxDepth: 4)
-        else {
-            return nil
-        }
-        let texts = descendantTextSnippets(element, limit: 8, maxDepth: 4)
-        guard texts.count >= 2 else { return nil }
-        let summary = texts.joined(separator: " ")
-        guard summary.count <= 220 else { return nil }
-        return summary
     }
 
     func rowTextSummary(_ element: AXUIElement, role: String) -> String? {
@@ -6717,17 +6705,6 @@ private final class AXSnapshotReader {
         return CGRect(origin: point, size: size)
     }
 
-    private func visibleRows(_ rows: [AXUIElement], parent: AXUIElement, windowBounds: CGRect) -> [AXUIElement] {
-        guard let parentFrame = frame(parent, windowBounds: windowBounds) else {
-            return Array(rows.prefix(20))
-        }
-        let visible = rows.filter { row in
-            guard let rowFrame = frame(row, windowBounds: windowBounds) else { return false }
-            return rowFrame.intersects(parentFrame)
-        }
-        return Array((visible.isEmpty ? rows : visible).prefix(20))
-    }
-
     private func isSecureTextElement(_ element: AXUIElement, role: String) -> Bool {
         guard SnapshotRenderHeuristics.shouldProbeSecureTextMetadata(role: role) else {
             return false
@@ -6740,33 +6717,6 @@ private final class AXSnapshotReader {
             placeholderString(element) ?? "",
         ].joined(separator: " ")
         return SnapshotRenderHeuristics.looksLikeSecureText(haystack)
-    }
-
-    private func isPlainTextSubtree(_ element: AXUIElement, maxDepth: Int) -> Bool {
-        var sawText = false
-        let allowedContainerRoles: Set<String> = [
-            kAXGroupRole as String,
-            kAXUnknownRole as String,
-            kAXStaticTextRole as String,
-            "AXLink",
-            "AXImage",
-        ]
-
-        func visit(_ node: AXUIElement, depth: Int) -> Bool {
-            guard depth <= maxDepth else { return false }
-            let role = stringAttribute(node, kAXRoleAttribute as String) ?? "AXUnknown"
-            guard allowedContainerRoles.contains(role) else { return false }
-            if role == kAXStaticTextRole as String || role == "AXLink" {
-                sawText = true
-            }
-            guard SnapshotRenderHeuristics.meaningfulActions(actions(node), role: role).isEmpty else { return false }
-            for child in copyArray(node, kAXChildrenAttribute as String) ?? [] {
-                guard visit(child, depth: depth + 1) else { return false }
-            }
-            return true
-        }
-
-        return visit(element, depth: 0) && sawText
     }
 
     private func cache(for element: AXUIElement) -> ElementCache {

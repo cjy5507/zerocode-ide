@@ -13,7 +13,6 @@ public struct SnapshotRenderNode: Equatable {
     public var traits: [String]
     public var rawActions: [String]
     public var childCount: Int
-    public var summary: String?
     public var rowSummary: String?
     public var webAreaDepth: Int?
 
@@ -29,7 +28,6 @@ public struct SnapshotRenderNode: Equatable {
         traits: [String] = [],
         rawActions: [String] = [],
         childCount: Int = 0,
-        summary: String? = nil,
         rowSummary: String? = nil,
         webAreaDepth: Int? = nil
     ) {
@@ -44,7 +42,6 @@ public struct SnapshotRenderNode: Equatable {
         self.traits = traits
         self.rawActions = rawActions
         self.childCount = childCount
-        self.summary = summary
         self.rowSummary = rowSummary
         self.webAreaDepth = webAreaDepth
     }
@@ -132,8 +129,7 @@ public enum SnapshotRenderHeuristics {
         guard node.role == "AXGroup" || node.role == "AXUnknown" else { return false }
         guard displayName(node) == nil,
               node.traits.isEmpty,
-              meaningfulActions(node.rawActions, role: node.role).isEmpty,
-              clean(node.summary) == nil
+              meaningfulActions(node.rawActions, role: node.role).isEmpty
         else {
             return false
         }
@@ -151,7 +147,7 @@ public enum SnapshotRenderHeuristics {
         if node.role == "AXLink" && name?.hasPrefix("[") == true {
             return true
         }
-        let hasCompactLabel = name != nil || clean(node.value) != nil || clean(node.summary) != nil
+        let hasCompactLabel = name != nil || clean(node.value) != nil
         return hasCompactLabel && compactControlRoles.contains(node.role)
     }
 
@@ -159,13 +155,19 @@ public enum SnapshotRenderHeuristics {
         shouldSuppressChildren(SnapshotRenderNode(role: role, title: name))
     }
 
-    /// The rows of a list a look reads, by their places in it.
+    /// The rows of a list a look reads, by their places in it: its first
+    /// twenty, and every one that shows in `seen`, the part of the window the
+    /// list can show in. The first twenty alone were the rows a scrolled list
+    /// no longer shows.
     public static func rowsToRead(_ rows: [CGRect?], list: CGRect?, seen: CGRect) -> [Int] {
         let within = rows.indices.filter { index in
             guard let list else { return true }
             return rows[index].map(list.intersects) ?? false
         }
-        return Array((within.isEmpty ? Array(rows.indices) : within).prefix(20))
+        let first = Set((within.isEmpty ? Array(rows.indices) : within).prefix(20))
+        return rows.indices.filter { index in
+            first.contains(index) || rows[index].map { !$0.intersection(seen).isEmpty } ?? false
+        }
     }
 
     public static func tabStripCompaction(
@@ -202,9 +204,7 @@ public enum SnapshotRenderHeuristics {
         if let placeholder = clean(node.placeholder), placeholder != name, placeholder != node.value {
             line += name == nil && clean(node.value) == nil ? " Placeholder: \(sanitize(placeholder))" : ", Placeholder: \(sanitize(placeholder))"
         }
-        if let summary = clean(node.summary), summary != name {
-            line += ", Text: \(sanitize(summary))"
-        } else if let rowSummary = clean(node.rowSummary), rowSummary != name {
+        if let rowSummary = clean(node.rowSummary), rowSummary != name {
             line += ", Text: \(sanitize(rowSummary))"
         }
         if !meaningful.isEmpty {
