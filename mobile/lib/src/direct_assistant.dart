@@ -1821,8 +1821,16 @@ class DirectAssistantService extends ChangeNotifier {
           a.isNativeGoogle == b.isNativeGoogle &&
           a.project == b.project &&
           a.clientId == b.clientId &&
-          a.accountId != null &&
-          a.accountId == b.accountId;
+          a.person != null &&
+          a.person == b.person;
+
+  // A key says nothing of whose it is; one beside a Google login counts as
+  // another's.
+  static bool _isAnothers(OAuthCredential before, OAuthCredential now) =>
+      !_sameAccount(before, now) &&
+      (now.provider == DirectProvider.googleGemini
+          ? before.isOAuth || now.isOAuth
+          : before.accountId != null && now.accountId != null);
 
   void _resetOpenAiCatalog() {
     _openAiAuthGeneration++;
@@ -1842,6 +1850,14 @@ class DirectAssistantService extends ChangeNotifier {
     }
     if (credential.provider == DirectProvider.openAiApi && (beforeSave == null || !_sameAuth(beforeSave, credential))) {
       _resetOpenAiCatalog();
+    }
+    // What the phone remembers goes to nobody who came after its person,
+    // straight or by way of a sign-out, before a new yes.
+    final left = _book.left[credential.provider.id];
+    if (beforeSave != null
+        ? _isAnothers(beforeSave, credential)
+        : left != null && credential.person != null && left != _whose(credential)) {
+      await _memory?.askAgain();
     }
     await _store.save(credential);
     if ((_authEpoch[credential.provider] ?? 0) != epoch) return;
@@ -1866,14 +1882,8 @@ class DirectAssistantService extends ChangeNotifier {
     _credentials = {..._credentials, saved.provider: saved};
     final refused = _refused.remove(saved.provider);
     // Switching endpoints or persons ends the open conversation so nothing
-    // replays to the new one before explicit selection. A key says nothing of
-    // whose it is; one beside a Google login counts as another's.
-    final another =
-        previous != null &&
-        !_sameAccount(previous, saved) &&
-        (saved.provider == DirectProvider.googleGemini
-            ? previous.isOAuth || saved.isOAuth
-            : previous.accountId != null && saved.accountId != null);
+    // replays to the new one before explicit selection.
+    final another = previous != null && _isAnothers(previous, saved);
     if ((switchedEndpoint || another) && _agent == saved.provider) {
       leave();
     } else if (_agent == saved.provider && (previous == null || previous.accessToken != saved.accessToken)) {
@@ -1894,6 +1904,10 @@ class DirectAssistantService extends ChangeNotifier {
     final credential = _credentials[provider];
     await _store.remove(provider);
     if ((_authEpoch[provider] ?? 0) != epoch) return;
+    if (credential?.person != null) {
+      _book.left[provider.id] = _whose(credential!);
+      _persist();
+    }
     _forgetTeamsUsing(provider);
     _credentials = {..._credentials}..remove(provider);
     _refused.remove(provider);
@@ -2743,7 +2757,7 @@ class DirectAssistantService extends ChangeNotifier {
     final account = _credentials[provider ?? _agent];
     if (account == null || (account.accountId ?? '').isEmpty) return null;
     return sha256.convert(utf8.encode(jsonEncode([
-      thread.id, account.provider.id, account.isNativeGoogle, account.accountId, account.project, account.clientId,
+      thread.id, account.provider.id, account.isNativeGoogle, account.person, account.project, account.clientId,
     ]))).toString();
   }
 
@@ -2753,11 +2767,14 @@ class DirectAssistantService extends ChangeNotifier {
   // itself; the hash stays in the keychain, beside the key. Signing in again
   // changes nothing, another key or server does. [_usable] carries it over
   // to new tokens.
-  String? _accountOf(AssistantThread thread, OAuthCredential? account) {
+  String? _accountOf(AssistantThread thread, OAuthCredential? account) => _hashOf(thread.id, account);
+  String _whose(OAuthCredential account) => _hashOf('left', account)!;
+
+  String? _hashOf(String salt, OAuthCredential? account) {
     if (account == null) return null;
     return sha256.convert(utf8.encode(jsonEncode([
-      thread.id, account.provider.id, account.isNativeGoogle, account.baseUrl, account.project, account.clientId,
-      account.accountId ?? account.refreshToken ?? account.accessToken,
+      salt, account.provider.id, account.isNativeGoogle, account.baseUrl, account.project, account.clientId,
+      account.person ?? account.refreshToken ?? account.accessToken,
     ]))).toString();
   }
 
@@ -3973,7 +3990,11 @@ class DirectAssistantService extends ChangeNotifier {
     if (_agent == null || member == null || !_credentials.containsKey(member)) return _invalid;
     final before = _book.profiles;
     final TeamProfiles? next;
-    if (body.containsKey('name')) {
+    if (body.containsKey('look')) {
+      final look = body['look'];
+      if (look is! String || ['name', 'peer', 'mode'].any(body.containsKey)) return _invalid;
+      next = before.dress(member, look);
+    } else if (body.containsKey('name')) {
       final name = body['name'];
       if (name is! String || body.containsKey('peer') || body.containsKey('mode')) return _invalid;
       next = before.rename(member, name);
@@ -4613,8 +4634,6 @@ class DirectAssistantService extends ChangeNotifier {
     _bump();
   }
 
-  static const _days = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
-
   /// The first words after a pause say when they were sent: a conversation
   /// goes on for days, and its opening fixed only the time it began. The same
   /// message reads the same in every request, so a provider's cache holds.
@@ -4627,7 +4646,7 @@ class DirectAssistantService extends ChangeNotifier {
       if (before != null && at - before >= const Duration(minutes: 30).inMilliseconds) {
         final sent = DateTime.fromMillisecondsSinceEpoch(at);
         turns[i] = ChatTurn.user(
-          '[Sent ${_days[sent.weekday - 1]} ${sent.toIso8601String().substring(0, 16).replaceFirst('T', ' ')}]\n'
+          '[Sent ${weekdays[sent.weekday - 1]} ${sent.toIso8601String().substring(0, 16).replaceFirst('T', ' ')}]\n'
           '${turn.text}',
           photo: turn.photo,
         );

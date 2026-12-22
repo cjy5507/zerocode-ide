@@ -12,11 +12,11 @@ const _maxSaid = 30;
 const _maxSaidChars = 1000;
 const _maxSaidTotal = 12000;
 
-const _days = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
+const weekdays = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
 
 String _day(int at) {
   final day = DateTime.fromMillisecondsSinceEpoch(at);
-  return '${_days[day.weekday - 1]} ${day.toIso8601String().substring(0, 10)}';
+  return '${weekdays[day.weekday - 1]} ${day.toIso8601String().substring(0, 10)}';
 }
 
 /// The first of [all] that go into one look back; the rest wait for the next.
@@ -92,7 +92,7 @@ List<Learned> readLearned(String reply, List<Said> said, List<MemoryNote> notes)
     if (from == null) continue;
     MemoryNote? target;
     if (id is String && id.isNotEmpty) {
-      target = notes.where((one) => one.id == id && (one.auto || asksToRemember(from.text))).firstOrNull;
+      target = notes.where((one) => one.id == id && (one.auto || _asksOfMemory(from.text))).firstOrNull;
       if (target == null || learned.any((one) => one.target?.id == id)) continue;
     }
     final text = note is String ? sanitizeNote(note) : '';
@@ -108,13 +108,13 @@ final _dates = RegExp(
 final _longNumber = RegExp(r'\d(?:[\s.\-–()]?\d){6,}');
 final _token = RegExp(r'(?=\S*\d)(?=\S*[A-Za-z])[A-Za-z0-9_\-+/=.]{20,}');
 final _secretWords = RegExp(
-  r'비밀\s?번호|비번|패스워드|암호|인증\s?번호|보안\s?코드|주민\s?(등록)?\s?번호|계좌\s?번호|카드\s?번호|여권\s?번호|'
-  r'\b(password|passcode|passphrase|pin( code)?|otp|cvc|cvv|security code|api key|secret key|access token|social security|ssn)\b|'
+  r'비밀\s?번호|핀\s?번호|비번|패스워드|암호|인증\s?번호|보안\s?코드|주민\s?(등록)?\s?번호|계좌\s?번호|카드\s?번호|여권\s?번호|'
+  r'\b(password|passwd|passcode|passphrase|pin( code)?|otp|cvc|cvv|security code|api key|secret key|access token|social security|ssn)\b|'
   r'パスワード|暗証番号|認証コード|口座番号|マイナンバー|密码|口令|验证码|身份证号|银行账号|'
   r'\b(contraseña|clave secreta|código de (verificación|seguridad)|número de (tarjeta|cuenta))',
   caseSensitive: false,
 );
-final _codeWords = RegExp(r'\b(code|key|código|clave)\b|코드|도어락|현관|출입|コード|暗号|门禁|門禁|代码', caseSensitive: false);
+final _codeWords = RegExp(r'\b(code|key|código|clave)\b|코드|도어락|금고|현관|출입|コード|暗号|门禁|門禁|代码', caseSensitive: false);
 
 /// Whether [text] looks like something that must never be noted by itself.
 bool holdsSecret(String text) {
@@ -124,13 +124,18 @@ bool holdsSecret(String text) {
 }
 
 final _asks = RegExp(
-  r'기억해|기억하|기억\s?좀|잊지\s?마|잊어|까먹지|외워|적어\s?[두둬둔놔놓]|지워|삭제|'
-  r'\bremember|\bforget|\bkeep in mind|\bdelete|\berase|'
-  r'覚えて|覚えと|忘れ|消し|削除|记住|记得|記住|忘掉|忘记|别忘|删|'
-  r'\brecu[eé]rda|\bacu[eé]rda|\bolvid|\bborra|\belimina',
+  r'기억해|기억하|기억\s?좀|잊지\s?마|잊어|까먹지|외워|적어\s?[두둬둔놔놓]|'
+  r'\bremember|\bforget|\bkeep in mind|覚えて|覚えと|忘れ|记住|记得|記住|忘掉|忘记|别忘|'
+  r'\brecu[eé]rda|\bacu[eé]rda|\bolvid',
   caseSensitive: false,
 );
+final _erases = RegExp(r'지워|삭제|\bdelete|\berase|消し|削除|删|\bborra|\belimina', caseSensitive: false);
+final _memories = RegExp(r'기억|메모|노트|\bnote|\bmemor|記憶|メモ|记忆|笔记|\bnotas?\b|\brecuerdo', caseSensitive: false);
 
 /// Whether the person may be waiting to see something kept or dropped. The
-/// look back then comes at once, and may touch a note they wrote.
-bool asksToRemember(String text) => _asks.hasMatch(text);
+/// look back then comes at once.
+bool asksToRemember(String text) => _asks.hasMatch(text) || _erases.hasMatch(text);
+
+/// Whether a note they wrote may change for it. "Delete that sentence" is of
+/// a text far more often than of a note.
+bool _asksOfMemory(String text) => _asks.hasMatch(text) || _erases.hasMatch(text) && _memories.hasMatch(text);

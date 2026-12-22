@@ -98,6 +98,18 @@ void main() {
       );
     });
 
+    test('a word to delete something else leaves the notes the person wrote alone', () {
+      List<String> after(String words) => [
+        for (final one in readLearned(reply([{'id': 'own', 'note': '', 'quote': words}]), [say(words)], [own])) one.target!.id,
+      ];
+      for (final words in ['이 문장은 지워 줘', 'Delete that line please', '那句话删掉吧']) {
+        expect(after(words), isEmpty, reason: words);
+      }
+      for (final words in ['커피 메모는 지워 줘', 'Delete the note on coffee', '커피는 잊어 줘']) {
+        expect(after(words), ['own'], reason: words);
+      }
+    });
+
     test('at most five short notes', () {
       expect(kept(reply([for (var i = 0; i < 9; i++) {'note': '사실 $i', 'quote': '땅콩 알레르기'}])), hasLength(maxLearned));
       expect(kept(reply([{'note': '가' * (maxLearnedChars + 1), 'quote': '땅콩 알레르기'}])), isEmpty);
@@ -116,6 +128,9 @@ void main() {
     for (final text in [
       '와이파이 비밀번호는 hunter2',
       '비번은 1234',
+      '핀번호는 4821',
+      '금고 번호 4821',
+      'my passwd is hunter2',
       'The door PIN is 4821',
       'Password: correct horse',
       '전화번호는 010-1234-5678',

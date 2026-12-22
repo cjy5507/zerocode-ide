@@ -2,16 +2,18 @@
  * conversation mounted and inert until the person comes back. */
 self.phoneTeamHome = function phoneTeamHome(context, assistant) {
   "use strict";
-  const { t, node, icon, button, entry, agentMark, sheet, dismiss, clock, haptic, prose, place } = context;
+  const { t, node, icon, button, entry, sheet, dismiss, clock, haptic, prose, place } = context;
   const artwork = document.querySelector('meta[name="assistant-room"]');
-  const crops = artwork.dataset.portraits.split(",");
+  const COLOURS = ["sky", "sage", "peach", "lilac", "honey", "mist"], HEADS = ["antenna", "bunny", "cat", "bare"];
+  // The three of the picture first.
+  const LOOKS = ["sky.antenna", "peach.bunny", "sage.bare", "lilac.cat", "honey.antenna", "mist.bunny"];
   const profiles = () => assistant.binding().teamProfiles;
   const label = person => assistant.alias(person) || person.name;
   const relationship = (a, b) => profiles().links.find(link =>
     (a.id === link.a && b.id === link.b) || (a.id === link.b && b.id === link.a))?.mode || "";
   const modeName = mode => t(mode ? "team.relation." + mode : "team.relationDefault");
   const still = matchMedia("(prefers-reduced-motion: reduce)");
-  const portraitSlots = new Map();
+  const looks = new Map();
   let current, room;
 
   function badge() {
@@ -21,34 +23,26 @@ self.phoneTeamHome = function phoneTeamHome(context, assistant) {
     return art;
   }
 
-  // Portraits are illustration crops, not provider IDs. Switching leads and
-  // renaming a member leave their seat alone. Additional accounts keep their
-  // own service mark. Destinations always retain their actual provider name.
-  function assignPortraits() {
+  // Each AI has a face of its own until the person gives it another.
+  // Switching leads and renaming a member leave it alone.
+  function look(id) {
     const ids = assistant.people().map(p => p.id).sort();
-    for (const id of portraitSlots.keys()) if (!ids.includes(id)) portraitSlots.delete(id);
-    const free = crops.filter(crop => ![...portraitSlots.values()].includes(crop));
-    for (const id of ids) if (!portraitSlots.has(id) && free.length) portraitSlots.set(id, free.shift());
+    for (const one of looks.keys()) if (!ids.includes(one)) looks.delete(one);
+    for (const one of ids) if (!looks.has(one)) looks.set(one, LOOKS.find(value => ![...looks.values()].includes(value)) ?? LOOKS[0]);
+    return profiles().looks?.[id] ?? looks.get(id) ?? LOOKS[0];
   }
 
   function portrait(person) {
-    const crop = portraitSlots.get(person.id);
-    if (!crop) return agentMark(person.id, person.name);
-    const art = badge();
-    const [x, y] = crop.split(" ");
-    art.style.setProperty("--crop-x", x);
-    art.style.setProperty("--crop-y", y);
-    const face = node("span", "work-house-face", art);
+    const face = node("span", "work-house-face", assistant.robot(person.id));
     face.setAttribute("aria-hidden", "true");
     face.title = person.name;
     return face;
   }
 
   function crew() {
-    assignPortraits();
     const people = assistant.people();
     const row = node("span", "work-house-stack");
-    const shown = people.filter(p => portraitSlots.has(p.id));
+    const shown = people.slice(0, 3);
     row.append(...shown.map(portrait));
     if (shown.length < people.length) row.append(node("span", "work-house-extra", "+" + (people.length - shown.length)));
     return row;
@@ -74,7 +68,6 @@ self.phoneTeamHome = function phoneTeamHome(context, assistant) {
 
   function open(root) {
     if (room || !root.isConnected) return;
-    assignPortraits();
     const previous = document.activeElement;
     const siblings = [...root.children].filter(child => !child.inert);
     const homeName = t("team.home", { name: assistant.name() });
@@ -270,7 +263,6 @@ self.phoneTeamHome = function phoneTeamHome(context, assistant) {
   }
 
   function edit(initial) {
-    assignPortraits();
     const people = assistant.people();
     const actions = assistant.binding().teamRelations;
     let stamp = assistant.teamStamp();
@@ -351,7 +343,7 @@ self.phoneTeamHome = function phoneTeamHome(context, assistant) {
       }
     }
 
-    async function save(change) {
+    async function save(change, row) {
       if (!dialog.isConnected || busy()) return;
       saving = true;
       form.inert = map.inert = true;
@@ -367,7 +359,8 @@ self.phoneTeamHome = function phoneTeamHome(context, assistant) {
       }
       haptic?.("light");
       draw();
-      status.textContent = t("team.profileSaved");
+      form.querySelector(`[data-of="${row}"] [aria-pressed="true"]`)?.focus({preventScroll: true});
+      status.textContent = t(change.look ? "team.lookSaved" : "team.profileSaved");
       room?.refresh();
     }
 
@@ -398,11 +391,33 @@ self.phoneTeamHome = function phoneTeamHome(context, assistant) {
       field.addEventListener("input", update);
       field.disabled = locked;
       update();
-      form.replaceChildren(node("strong", "", t("team.nickname", { name: selected.name })),
+      form.replaceChildren(node("strong", "", t("team.look", { name: label(selected) })), ...lookChoices(locked),
+        node("strong", "", t("team.nickname", { name: selected.name })),
         node("div", "work-house-edit", field, submit), node("p", "work-sub", t("assistant.renameHint")));
+    }
+
+    // The colours, then the heads, each on the face as it would become.
+    function lookChoices(locked) {
+      const now = look(selected.id), [colour, head] = now.split(".");
+      return [["team.colour", COLOURS, value => value + "." + head], ["team.head", HEADS, value => colour + "." + value]]
+        .map(([title, values, made]) => {
+          const row = node("div", "work-house-looks", ...values.map(value => {
+            const face = assistant.robot();
+            face.dataset.look = made(value);
+            const choice = button("", face, () => made(value) === now || save({ id: selected.id, look: made(value) }, title));
+            choice.setAttribute("aria-label", t(title + "." + value));
+            choice.setAttribute("aria-pressed", String(made(value) === now));
+            choice.disabled = locked;
+            return choice;
+          }));
+          row.dataset.of = title;
+          row.setAttribute("role", "group");
+          row.setAttribute("aria-label", t(title));
+          return row;
+        });
     }
     draw();
   }
 
-  return { open, edit, close, badge, crew, portrait, refresh: () => room?.refresh() };
+  return { open, edit, close, look, crew, portrait, refresh: () => room?.refresh() };
 };

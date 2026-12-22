@@ -218,6 +218,58 @@ void main() {
     });
   });
 
+  group('another person\'s login', () {
+    OAuthCredential seat(String user, [String token = 'a']) => OAuthCredential(
+      provider: DirectProvider.openAiApi,
+      accessToken: '$secret-$user-$token',
+      refreshToken: 'refresh-$user-$token',
+      expiresAtMs: now.add(const Duration(days: 9)).millisecondsSinceEpoch,
+      accountId: 'the-workspace',
+      userId: user,
+    );
+    Future<DirectAssistantService> remembering() async {
+      final direct = await start([router, seat('one')]);
+      await direct.memory!.save('Vegetarian');
+      await set(direct, {'soul': 'Be playful'});
+      await decide(direct, true);
+      return direct;
+    }
+
+    test('is told nothing of the person before, straight or after a sign-out, until a new yes', () async {
+      for (final signOut in [false, true]) {
+        vault.data.clear();
+        var direct = await remembering();
+        expect(await told(direct), allOf(contains('Be playful'), contains('Vegetarian')));
+        if (signOut) {
+          await direct.disconnect(DirectProvider.openAiApi);
+          await settle();
+          direct = await start();
+        }
+        await direct.connect(seat('two'));
+        direct.select(router.provider.id);
+        await post(direct, {'action': 'setAutomation', 'on': true});
+        expect(remembers(direct), isNull, reason: 'the chat asks again');
+        expect(await told(direct), allOf(isNot(contains('Be playful')), isNot(contains('Vegetarian'))));
+        expect(direct.memory!.notes.single.text, 'Vegetarian', reason: 'the notes stay on the phone');
+        await decide(direct, true);
+        expect(await told(direct), allOf(contains('Be playful'), contains('Vegetarian')));
+      }
+    });
+
+    test('the same person signing in again is not asked twice, nor is a no', () async {
+      final direct = await remembering();
+      await direct.connect(seat('one', 'b'));
+      expect(remembers(direct), isTrue);
+      await direct.disconnect(DirectProvider.openAiApi);
+      await direct.connect(seat('one', 'c'));
+      expect(remembers(direct), isTrue);
+
+      await set(direct, {'remember': 0, 'usePersonal': false});
+      await direct.connect(seat('two'));
+      expect(remembers(direct), isFalse);
+    });
+  });
+
   group('while it remembers', () {
     test('switched off on the memory screen, the notes stay on the phone and the soul keeps its own switch', () async {
       final direct = await start([router]);

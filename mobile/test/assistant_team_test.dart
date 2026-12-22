@@ -149,12 +149,13 @@ void main() {
       for (final event in (await post(direct, {'action': 'read', 'after': 0}))['page']['events'] as List) event['text'],
     ];
     Object? team() => direct.describe()['teamPreset'];
-    OAuthCredential chatGpt(String token, String person) => OAuthCredential(
+    OAuthCredential chatGpt(String token, String person, [String? user]) => OAuthCredential(
       provider: b,
       accessToken: token,
       refreshToken: 'refresh-$token',
       expiresAtMs: later,
       accountId: person,
+      userId: user,
     );
 
     const model = 'gemini-chosen-by-the-person';
@@ -191,6 +192,18 @@ void main() {
     expect(await shown(), ['For this person', 'ten']);
     await direct.connect(chatGpt('last-token', 'a-third'));
     expect(direct.describe()['agent'], isNull, reason: 'nor does a chat go to another person of any AI');
+    direct.select(b.id);
+    expect(await shown(), isEmpty);
+
+    await direct.connect(chatGpt('first-seat', 'the-workspace', 'one'));
+    direct.select(b.id);
+    openai.replies.add(codexText('ten'));
+    await post(direct, {'action': 'send', 'text': 'Only for me'});
+    await settled(direct);
+    await direct.connect(chatGpt('first-seat-again', 'the-workspace', 'one'));
+    expect(await shown(), ['Only for me', 'ten']);
+    await direct.connect(chatGpt('second-seat', 'the-workspace', 'two'));
+    expect(direct.describe()['agent'], isNull, reason: 'a colleague shares the workspace, not the chat');
     direct.select(b.id);
     expect(await shown(), isEmpty);
   });
@@ -1199,6 +1212,28 @@ void main() {
     expect(gemini.asked, isEmpty);
   });
 
+  test('a chosen look is kept past a rename, a restart and a sign-out, and no AI is told of it', () async {
+    final worn = await post(direct, {'action': 'setTeamProfile', 'id': a.id, 'look': 'lilac.cat'});
+    expect(worn['saved'], isTrue);
+    expect(worn['teamProfiles']['looks'], {a.id: 'lilac.cat'});
+    await profile(a, name: 'North');
+    await profile(a, peer: b, mode: 'review');
+    final resumed = DirectAssistantService(store: OAuthCredentialStore(vault), threads: AssistantThreadStore(vault));
+    addTearDown(resumed.dispose);
+    await resumed.load();
+    expect(resumed.describe()['teamProfiles'], direct.describe()['teamProfiles']);
+    await resumed.disconnect(a);
+    expect(resumed.describe()['teamProfiles'], {
+      'names': isEmpty,
+      'links': isEmpty,
+      'looks': {a.id: 'lilac.cat'},
+    });
+    gemini.replies.add(geminiReply({'text': 'Hello'}));
+    await post(direct, {'action': 'send', 'text': 'Hi'});
+    await settled(direct);
+    expect(jsonEncode(gemini.asked.last.body), isNot(contains('lilac')));
+  });
+
   test('bad, stale or unsaved edits cannot change who is connected or entitled to a request', () async {
     final before = direct.key;
     await profile(a, name: 'Archive');
@@ -1213,6 +1248,10 @@ void main() {
       {'id': a.id, 'peer': a.id, 'mode': 'review'},
       {'id': b.id, 'peer': a.id, 'mode': 'not-a-mode'},
       {'id': b.id, 'peer': a.id, 'mode': 'review', 'name': 'combined'},
+      {'id': b.id, 'look': 'lilac.crown'},
+      {'id': b.id, 'look': 'sky.cat"><b>'},
+      {'id': b.id, 'look': 'sky.cat', 'name': 'combined'},
+      {'id': DirectProvider.custom.id, 'look': 'sky.cat'},
     ]) {
       final reply = await direct.apply({'action': 'setTeamProfile', 'key': direct.key, ...bad});
       expect(reply.status, isNot(200));

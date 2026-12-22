@@ -277,6 +277,17 @@ class AssistantMemoryStore {
     return true;
   });
 
+  /// What the person let the AI know was for the login they had: with another
+  /// person's nothing of it goes out until the chat has asked anew.
+  Future<void> askAgain() => _serial.run(() async {
+    await _read();
+    if (!_preferences.useNotes && !_preferences.usePersonal) return;
+    await _write(
+      _notes,
+      AssistantPreferences.fromJson({..._preferences.toJson(), 'remember': 0, 'usePersonal': false, 'asked': false}),
+    );
+  });
+
   // Re-read inside the same serialized write as note edits. Apart from that
   // one [answer], only the native screen changes free text or the switches.
   Future<void> configure(AssistantPreferences value) => _serial.run(() async {
@@ -622,17 +633,25 @@ typedef _Pair = (DirectProvider, DirectProvider);
 /// Immutable per-turn snapshot. Display names can change without changing a
 /// connection, a saved roster, or either end of a relationship.
 class TeamProfiles {
-  const TeamProfiles() : _names = const {}, _links = const {};
-  const TeamProfiles._(this._names, this._links);
+  const TeamProfiles() : _names = const {}, _links = const {}, _looks = const {};
+  const TeamProfiles._(this._names, this._links, this._looks);
 
   final Map<DirectProvider, String> _names;
   final Map<_Pair, TeamRelation> _links;
+
+  /// The face the person gave each, as `colour.head`. It says nothing of an
+  /// account, so it outlives one.
+  final Map<DirectProvider, String> _looks;
+  static final _look = RegExp(r'^(sky|sage|peach|lilac|honey|mist)\.(antenna|bunny|cat|bare)$');
 
   static _Pair _pair(DirectProvider a, DirectProvider b) => a.id.compareTo(b.id) < 0 ? (a, b) : (b, a);
   String? nickname(DirectProvider? member) => _names[member];
   String name(DirectProvider member) => nickname(member) ?? member.label;
   TeamRelation? relation(DirectProvider a, DirectProvider b) => _links[_pair(a, b)];
-  bool get isEmpty => _names.isEmpty && _links.isEmpty;
+  bool get isEmpty => _names.isEmpty && _links.isEmpty && _looks.isEmpty;
+
+  TeamProfiles? dress(DirectProvider member, String look) =>
+      _look.hasMatch(look) ? TeamProfiles._(_names, _links, {..._looks, member: look}) : null;
 
   TeamProfiles? rename(DirectProvider member, String raw) {
     final alias = sanitizeAssistantName(raw);
@@ -645,7 +664,7 @@ class TeamProfiles {
     }
     final names = {..._names}..remove(member);
     if (alias.isNotEmpty && alias != member.label) names[member] = alias;
-    return TeamProfiles._(names, _links);
+    return TeamProfiles._(names, _links, _looks);
   }
 
   TeamProfiles? link(DirectProvider member, DirectProvider peer, String mode) {
@@ -655,7 +674,7 @@ class TeamProfiles {
     final key = _pair(member, peer);
     final links = {..._links}..remove(key);
     if (relation != null) links[key] = relation;
-    return TeamProfiles._(_names, links);
+    return TeamProfiles._(_names, links, _looks);
   }
 
   TeamProfiles only(Iterable<DirectProvider> providers) {
@@ -664,7 +683,7 @@ class TeamProfiles {
     final names = {..._names}..removeWhere((p, _) => !people.contains(p));
     final links = {..._links}..removeWhere((pair, _) => !people.contains(pair.$1) || !people.contains(pair.$2));
     if (names.length == _names.length && links.length == _links.length) return this;
-    return TeamProfiles._(names, links);
+    return TeamProfiles._(names, links, _looks);
   }
 
   Iterable<({DirectProvider a, DirectProvider b, TeamRelation mode})> get links =>
@@ -675,6 +694,7 @@ class TeamProfiles {
     'links': [
       for (final edge in links) {'a': edge.a.id, 'b': edge.b.id, 'mode': edge.mode.name},
     ],
+    if (_looks.isNotEmpty) 'looks': {for (final entry in _looks.entries) entry.key.id: entry.value},
   };
 
   static TeamProfiles fromJson(Object? data) {
@@ -685,6 +705,14 @@ class TeamProfiles {
         final member = DirectProvider.byId(entry.key);
         if (member != null && entry.value is String) {
           profiles = profiles.rename(member, entry.value as String) ?? profiles;
+        }
+      }
+    }
+    if (data['looks'] case final Map looks) {
+      for (final entry in looks.entries) {
+        final member = DirectProvider.byId(entry.key);
+        if (member != null && entry.value is String) {
+          profiles = profiles.dress(member, entry.value as String) ?? profiles;
         }
       }
     }
@@ -721,6 +749,9 @@ class ThreadBook {
   String? agent;
   final open = <String, String>{};
 
+  /// Whose login each provider had when it was signed out, as a hash.
+  final left = <String, String>{};
+
   /// What [kept] holds that this one, started without it, does not.
   void adopt(ThreadBook kept) {
     threads.addAll([
@@ -737,6 +768,9 @@ class ThreadBook {
     for (final MapEntry(:key, :value) in kept.open.entries) {
       open.putIfAbsent(key, () => value);
     }
+    for (final MapEntry(:key, :value) in kept.left.entries) {
+      left.putIfAbsent(key, () => value);
+    }
     for (final MapEntry(:key, :value) in kept.teams.entries) {
       teams.putIfAbsent(key, () => value);
     }
@@ -747,6 +781,7 @@ class ThreadBook {
     'name': name,
     'agent': ?agent,
     if (open.isNotEmpty) 'open': open,
+    if (left.isNotEmpty) 'left': left,
     if (teams.isNotEmpty) 'teams': teams,
     if (!profiles.isEmpty) 'teamProfiles': profiles.toJson(),
     'automation': ?automation,
@@ -811,9 +846,11 @@ class AssistantThreadStore {
     );
     book.profiles = TeamProfiles.fromJson(record['teamProfiles']);
     if (record['agent'] case final String agent) book.agent = agent;
-    if (record['open'] case final Map open) {
-      for (final MapEntry(:key, :value) in open.entries) {
-        if (key is String && value is String) book.open[key] = value;
+    for (final (name, ids) in [('open', book.open), ('left', book.left)]) {
+      if (record[name] case final Map kept) {
+        for (final MapEntry(:key, :value) in kept.entries) {
+          if (key is String && value is String) ids[key] = value;
+        }
       }
     }
     final teams = record['teams'];

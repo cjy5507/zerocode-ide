@@ -503,6 +503,13 @@ async function appPhone(browser, {
   return { context, page, faults, answer, sent, touched, close: () => context.close() };
 }
 
+// What the app always says of its own assistant: it has a home and a team.
+const atHome = { teamProfiles: { names: {}, links: [] }, teamRelations: ["handoff", "review", "alternative"] };
+const fromMenu = async (page, key) => {
+  await page.locator(".work-chat-more").click();
+  await page.locator("dialog.work-sheet[open] .work-choice").filter({ hasText: await said(page, key) }).click();
+};
+
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
 export async function testPhonePage(browser, ok) {
@@ -3838,10 +3845,10 @@ export async function testPhonePage(browser, ok) {
           log.dispatchEvent(new Event("scroll"));
           const hidden = log.parentElement.querySelector(".work-new").hidden;
           log.style.paddingBottom = "";
-          return { hidden, orb: !!log.querySelector(".work-orb")?.getClientRects().length };
+          return { hidden, face: !!log.querySelector(".work-zero")?.getClientRects().length };
         });
         ok("in an empty assistant, focus on the composer folds the dock and the mark away, offers no way down over the greeting, and keeps the log over 340px above one slim row",
-          empty.kb && empty.same && !empty.nav && !empty.machine && empty.log >= 340 && empty.editor < 64 && down.hidden && !down.orb &&
+          empty.kb && empty.same && !empty.nav && !empty.machine && empty.log >= 340 && empty.editor < 64 && down.hidden && !down.face &&
           !phone.faults.length, JSON.stringify({ empty, down, faults: phone.faults }));
       } finally { await phone.close(); }
     });
@@ -4137,7 +4144,7 @@ export async function testPhonePage(browser, ok) {
       const { page, answer, sent } = phone;
       const endpoint = "/api/assistant";
       const agent = { id: "direct:gemini", name: "Gemini" };
-      const assistant = { direct: true, key: "draft-key", scope: "draft-session", imageStudio: true, copyReply: true,
+      const assistant = { ...atHome, direct: true, key: "draft-key", scope: "draft-session", imageStudio: true, copyReply: true,
         agent: agent.id, providers: [agent, { id: "direct:anthropic", name: "Claude" }],
         teamPreset: { lead: agent.id, enabled: true, ids: ["direct:anthropic"], search: false, discuss: false } };
       try {
@@ -4379,7 +4386,7 @@ export async function testPhonePage(browser, ok) {
       const endpoint = "/api/assistant";
       const lead = "direct:openai", guest = "direct:gemini";
       const room = {
-        direct: true, agent: lead, key: "task-key", scope: "screen-room", defaultName: "제로", automation: true,
+        ...atHome, direct: true, agent: lead, key: "task-key", scope: "screen-room", defaultName: "제로", automation: true,
         screenActions: true, appPlatform: "ios", appAccess: "ios",
         providers: [{id:lead, name:"OpenAI"}, {id:guest, name:"Gemini"}], mentionAliases:{[guest]:["제미니"]},
         teamPreset: { lead, ids:[guest], enabled:true, adaptive:true, search:true, discuss:false },
@@ -4656,6 +4663,16 @@ export async function testPhonePage(browser, ok) {
           ok(width + " email, package and quoted examples are literal", await bar.isHidden() && await send.isEnabled());
           await editor.fill("@모르는사람 부탁해");
           ok(width + " a mistyped name cannot send to the wrong account", await send.isDisabled());
+          await bar.getByRole("button", { name: await said(page, "mention.literal"), exact: true }).tap();
+          const plain = await send.isEnabled();
+          await page.locator(".work-past").tap();
+          await answer(endpoint, 200, { ...assistant, threads: [], page: null });
+          await page.locator("dialog.work-sheet[open]").getByRole("button", { name: await said(page, "assistant.newChat"), exact: true }).tap();
+          await answer(endpoint, 200, { ...assistant, key: "tag-new", scope: "mentions-new", page: null });
+          await answer(endpoint, 200, { ...assistant, key: "tag-new", scope: "mentions-new", page: { next: 0, events: [], status: "idle", live: "" } });
+          ok(width + " a name meant as a word stays one in the draft a new conversation takes along", plain &&
+            await editor.inputValue() === "@모르는사람 부탁해" && await send.isEnabled() && await bar.isHidden());
+          await editor.fill("");
           await editor.fill("@나비야");
           ok(width + " a Korean nickname can be called on its own", await send.isEnabled() && await active(a).isVisible());
           await editor.fill("@코덱");
@@ -4742,6 +4759,206 @@ export async function testPhonePage(browser, ok) {
       }
     });
 
+    await scene(ok, "Zero's face goes by what the page already says, and comes to rest", async () => {
+      const agent = { ...atHome, key: "face", scope: "faces", direct: true, automation: true, name: "", defaultName: "제로", nameMax: 32,
+        agent: "direct:openai", providers: [{ id: "direct:openai", name: "OpenAI" }, { id: "direct:gemini", name: "Gemini" }] };
+      const path = "/api/assistant";
+      for (const reducedMotion of ["no-preference", "reduce"]) {
+        const phone = await appPhone(browser, { bundle, viewport: { width: 390, height: 844 }, touch: true });
+        const { page, answer } = phone;
+        const says = (what) => reducedMotion + ": " + what;
+        const show = async (events, more = {}) => {
+          await page.clock.runFor(1000);
+          await answer(path, 200, { ...agent, page: { events, next: 0, status: "idle", live: "", ...more } });
+        };
+        // The mood, where the faces are, how the eyes stand and what of them never stops.
+        const face = () => page.locator(".work-private").evaluate((root) => {
+          const seats = [...root.querySelectorAll(".work-log .work-zero")];
+          const eyes = seats[0]?.querySelector(".work-zero-eyes");
+          const moving = root.getAnimations({ subtree: true }).filter((one) => one.effect.target.closest(".work-zero"));
+          return { mood: root.dataset.mood, seats: seats.length, look: seats[0]?.dataset.look,
+            last: !!seats[0] && [...root.querySelectorAll('.work-log [data-role="assistant"], .work-stream')].at(-1)?.contains(seats[0]),
+            pose: eyes && getComputedStyle(eyes).transform, moving: moving.length,
+            forever: moving.filter((one) => one.playState === "running" && one.effect.getTiming().iterations === Infinity).length,
+            hidden: [...root.querySelectorAll(".work-zero")].every((one) => one.getAttribute("aria-hidden") === "true") };
+        });
+        const still = reducedMotion === "reduce";
+        try {
+          await page.emulateMedia({ reducedMotion });
+          await answer("/api/status", 200, { name: "PC" });
+          await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, assistant: agent });
+          await page.locator('.work-nav button[data-tab="assistant"]').tap();
+          await answer(path, 200, { ...agent, page: { events: [], next: 0, status: "idle", live: "" } });
+          const hello = await face();
+          ok(says("the greeting shows the face of the AI in use, and nothing of it goes on without end"), hello.mood === "rest" &&
+            hello.seats === 1 && hello.look === await page.locator(".work-chat-name .work-zero").getAttribute("data-look") &&
+            hello.forever === 0 && hello.hidden, JSON.stringify(hello));
+
+          await page.locator(".work-private .work-entry").fill("점심 추천해 줘");
+          await page.locator(".work-private .work-send").tap();
+          await answer(path, 200, { ...agent, page: null });
+          const asked = { role: "user", text: "점심 추천해 줘", at: NOW };
+          const before = [{ role: "user", text: "안녕", at: NOW }, { role: "assistant", text: "안녕하세요.", at: NOW }, asked];
+          await show(before, { status: "working", next: 3 });
+          const thinking = await face();
+          const line = page.locator(".work-nameplate .work-turn-status");
+          ok(says("while an answer is prepared it looks up, beside the words that say so"), thinking.mood === "thinking" && thinking.last &&
+            thinking.seats === 1 && !["none", hello.pose].includes(thinking.pose) && thinking.forever > 0 !== still &&
+            (await line.innerText()).trim() === await said(page, "assistant.preparing"), JSON.stringify(thinking));
+          await show([], { status: "working", next: 3, live: "국수는 " });
+          const writing = await face();
+          ok(says("and it follows the words as they come"), writing.mood === "writing" && writing.seats === 1 && writing.last &&
+            (await line.innerText()).trim() === await said(page, "assistant.writing"), JSON.stringify(writing));
+          await show([{ role: "assistant", text: "국수는 어때요?", at: NOW }], { next: 4 });
+          const done = await face();
+          const heads = await page.locator('.work-log [data-role="assistant"] > .work-sub').evaluateAll((all) => all.map((one) => one.offsetHeight));
+          ok(says("a finished answer has the one face, which comes to rest and moves no line"), done.mood === "done" && done.seats === 1 && done.last &&
+            done.forever === 0 && heads.length === 2 && heads[0] === heads[1] && await line.isHidden(), JSON.stringify({ done, heads }));
+          if (still) ok(says("nothing of any face moves"), [hello, thinking, writing, done].every((one) => one.moving === 0));
+
+          await page.locator(".work-private .work-entry").fill("또?");
+          await page.locator(".work-private .work-send").tap();
+          await answer(path, 200, { ...agent, page: null });
+          await show([{ role: "user", text: "또?", at: NOW }], { next: 5, unanswered: true });
+          const lost = await face();
+          ok(says("an answer that did not come leaves one tired face beside the way to ask again"), lost.mood === "trouble" && lost.seats === 1 &&
+            await page.locator(".work-learned .work-zero").count() === 1 && lost.forever === 0, JSON.stringify(lost));
+
+          await page.locator(".work-private .work-entry").fill("앱 열어 줘");
+          await page.locator(".work-private .work-send").tap();
+          await answer(path, 200, { ...agent, page: null });
+          await show([{ role: "user", text: "앱 열어 줘", at: NOW }], { next: 6, status: "asking", pendingAction: { actionId: "p1", tool: "app_open",
+            label: "tool.name.app_open", ask: "tool.confirmTitle", icon: "ok", tier: 2, target: "app.baemin", targetKey: true, reason: "앱 열어 줘" } });
+          const asks = await face();
+          ok(says("while it waits for a yes its face asks too"), asks.mood === "asking" && asks.forever === 0 &&
+            await page.locator(".work-private .work-ask").isVisible() && !phone.faults.length, JSON.stringify({ asks, faults: phone.faults }));
+        } finally { await phone.close(); }
+      }
+    });
+
+    await scene(ok, "Each AI wears the look its person gave it, everywhere at once", async () => {
+      const path = "/api/assistant";
+      const providers = [{ id: "direct:anthropic", name: "Claude" }, { id: "direct:gemini", name: "Gemini" }, { id: "direct:openai", name: "OpenAI" },
+        { id: "direct:openrouter", name: "OpenRouter" }];
+      const agent = { ...atHome, key: "looks", scope: "looks", direct: true, automation: true, name: "", defaultName: "제로", nameMax: 32,
+        agent: "direct:openai", providers };
+      const talk = [{ role: "user", text: "안녕", at: NOW }, { role: "assistant", text: "안녕하세요.", at: NOW }];
+      for (const [locale, colorScheme] of [["ko-KR", "dark"], ["en-US", "light"], ["ja-JP", "dark"], ["zh-CN", "light"], ["es-ES", "dark"]]) {
+        const phone = await appPhone(browser, { bundle, viewport: { width: 320, height: 640 }, locale, colorScheme, touch: true });
+        const { page, answer, sent } = phone;
+        const sheet = page.locator("dialog.work-house-sheet[open]");
+        const looks = () => page.evaluate(() => Object.fromEntries([".work-chat-name", ".work-log"]
+          .map((one) => [one, document.querySelector(one + " .work-zero")?.dataset.look])));
+        const crew = () => page.locator(".work-chat-crew .work-zero").evaluateAll((all) => all.map((one) => one.dataset.look));
+        const asked = async () => (await sent()).filter((one) => one.body?.action === "setTeamProfile").map((one) => one.body);
+        try {
+          await answer("/api/status", 200, { name: "PC" });
+          await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, assistant: agent });
+          await page.locator('.work-nav button[data-tab="assistant"]').tap();
+          await answer(path, 200, { ...agent, page: { events: talk, next: 2, status: "idle", live: "" } });
+          const first = await crew();
+          ok(locale + " until then each has a face of its own", first.length === 3 && new Set(first).size === 3 &&
+            (await page.locator(".work-chat-crew").innerText()).includes("+1"), JSON.stringify(first));
+          await fromMenu(page, "team.profiles");
+          const colours = sheet.locator(".work-house-looks").first().locator("button"), heads = sheet.locator(".work-house-looks").last().locator("button");
+          ok(locale + " six colours and four heads are named and take a thumb", await colours.count() === 6 && await heads.count() === 4 &&
+            await sheet.evaluate((el) => el.scrollWidth <= el.clientWidth && [...el.querySelectorAll(".work-house-looks button")]
+              .every((one) => one.offsetWidth >= 44 && one.offsetHeight >= 44 && one.getAttribute("aria-label") && !one.getAttribute("aria-label").includes("team."))) &&
+            await sheet.locator('.work-house-looks [aria-pressed="true"]').count() === 2);
+          await sheet.getByRole("button", { name: await said(page, "team.colour.lilac"), exact: true }).tap();
+          const head = (await looks())[".work-chat-name"].split(".")[1];
+          const [change] = await asked();
+          ok(locale + " a colour goes out alone and keeps the head", change.id === agent.agent && change.look === "lilac." + head &&
+            JSON.stringify(Object.keys(change).sort()) === '["action","id","key","look"]', JSON.stringify(change));
+          await answer(path, 200, { ...agent, key: "looks-2", saved: true, page: null, teamProfiles: { names: {}, links: [], looks: { [agent.agent]: change.look } } });
+          const now = await looks();
+          ok(locale + " the header, the chat, the team and the sheet change with it", now[".work-chat-name"] === change.look && now[".work-log"] === change.look &&
+            (await crew())[0] === change.look && await sheet.locator('.work-house-person[aria-pressed="true"] .work-zero').getAttribute("data-look") === change.look &&
+            (await sheet.innerText()).includes(await said(page, "team.lookSaved")), JSON.stringify(now));
+          await sheet.getByRole("button", { name: await said(page, "team.head.cat"), exact: true }).tap();
+          ok(locale + " a head keeps the colour", (await asked()).at(-1).look === "lilac.cat");
+          await answer(path, 200, { ...agent, key: "looks-2", saved: false, page: null, teamProfiles: { names: {}, links: [], looks: { [agent.agent]: change.look } } });
+          ok(locale + " and one that was not kept says so and changes nothing", (await sheet.innerText()).includes(await said(page, "team.saveFailed")) &&
+            (await looks())[".work-chat-name"] === change.look && !phone.faults.length, phone.faults.join("\n"));
+        } finally { await phone.close(); }
+      }
+    });
+
+    await scene(ok, "The assistant's header holds its AI, model and team, and leaves the chat the row above the composer", async () => {
+      const path = "/api/assistant";
+      const providers = [{ id: "direct:openai", name: "OpenAI" }, { id: "direct:gemini", name: "Gemini" }];
+      const agent = { ...atHome, key: "head", scope: "heads", direct: true, automation: true, name: "", defaultName: "제로", nameMax: 32,
+        agent: providers[0].id, providers, model: "gpt-5.6", models: ["gpt-5.6", "gpt-5.6-mini"], effort: "auto", efforts: ["low", "high"],
+        teamPreset: { lead: providers[0].id, ids: [providers[1].id], enabled: true, adaptive: false } };
+      const talk = [{ role: "user", text: "안녕", at: NOW }, { role: "assistant", text: "안녕하세요.", at: NOW }];
+      for (const [width, locale] of [[320, "es-ES"], [390, "ko-KR"]]) {
+        const phone = await appPhone(browser, { bundle, viewport: { width, height: 640 }, locale, touch: true });
+        const { page, answer, sent } = phone;
+        const page0 = { events: talk, next: 2, status: "idle", live: "" };
+        const line = page.locator(".work-nameplate .work-options");
+        const sheet = page.locator("dialog.work-sheet[open]");
+        const fits = () => page.evaluate(() => ({ side: document.scrollingElement.scrollWidth - innerWidth,
+          small: [...document.querySelectorAll(".work-private .work-chat-head button")].filter((one) => one.offsetWidth &&
+            (one.offsetWidth < 44 || one.offsetHeight < 44)).map((one) => one.className),
+          gap: document.querySelector(".work-private .work-editor").getBoundingClientRect().top -
+            document.querySelector(".work-private .work-log").getBoundingClientRect().bottom }));
+        try {
+          await answer("/api/status", 200, { name: "PC" });
+          await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, assistant: agent });
+          await page.locator('.work-nav button[data-tab="assistant"]').tap();
+          await answer(path, 200, { ...agent, page: page0 });
+          const idle = await fits();
+          ok(width + " every control of the header takes a thumb and nothing stands between the chat and the composer",
+            idle.side <= 0 && !idle.small.length && idle.gap < 24, JSON.stringify(idle));
+          ok(width + " the line under the name says whose AI answers and with which model",
+            (await line.getAttribute("aria-label")).endsWith("OpenAI · gpt-5.6"), await line.getAttribute("aria-label"));
+          await line.tap();
+          // The list of models is asked for anew as the sheet opens.
+          await answer(path, 200, { ...agent, page: null });
+          const words = await sheet.innerText();
+          ok(width + " one press opens the other AIs and this one's models together", await sheet.count() === 1 &&
+            ["Gemini", "gpt-5.6-mini", await said(page, "effort.high")].every((one) => words.includes(one)), words);
+          await sheet.getByRole("button", { name: "gpt-5.6-mini" }).tap();
+          const chosen = (await sent()).filter((one) => one.body?.action === "setOptions").at(-1)?.body;
+          ok(width + " and a model is chosen there as before", chosen?.model === "gpt-5.6-mini", JSON.stringify(chosen));
+          await answer(path, 200, { ...agent, model: "gpt-5.6-mini", key: "head-2", page: null });
+          await page.keyboard.press("Escape");
+          await sheet.waitFor({ state: "detached" });
+
+          const team = page.locator(".work-team-pick");
+          ok(width + " lit faces and their number say the team answers", await team.getAttribute("aria-pressed") === "true" &&
+            (await team.innerText()).trim() === "2" && await team.locator(".work-house-face").count() === 2);
+          await team.tap();
+          await answer(path, 200, { ...agent, model: "gpt-5.6-mini", key: "head-3", teamPreset: { ...agent.teamPreset, enabled: false }, saved: true, page: null });
+          ok(width + " one press lets one AI answer, and the number goes", await team.getAttribute("aria-pressed") === "false" &&
+            !(await team.innerText()).trim() && await team.getAttribute("aria-label") === await said(page, "team.enable", { n: 2 }));
+
+          await page.locator(".work-private .work-entry").fill("다음은?");
+          await page.locator(".work-private .work-send").tap();
+          await answer(path, 200, { ...agent, key: "head-4", page: null });
+          await answer(path, 200, { ...agent, key: "head-4", page: { events: [{ role: "user", text: "다음은?", at: NOW }], next: 3, status: "working", live: "" } });
+          const busy = await fits();
+          ok(width + " while it works the header keeps its size", busy.side <= 0 && !busy.small.length && Math.abs(busy.gap - idle.gap) < 1 &&
+            await line.isHidden() && !phone.faults.length, JSON.stringify({ busy, faults: phone.faults }));
+        } finally { await phone.close(); }
+      }
+
+      const phone = await appPhone(browser, { bundle, touch: true });
+      const { page, answer } = phone;
+      try {
+        const bare = { ...agent, model: undefined, models: undefined, efforts: undefined, providers: providers.slice(0, 1), teamPreset: undefined };
+        await answer("/api/status", 200, { name: "PC" });
+        await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, assistant: bare });
+        await page.locator('.work-nav button[data-tab="assistant"]').tap();
+        await answer(path, 200, { ...bare, page: { events: talk, next: 2, status: "idle", live: "" } });
+        ok("alone, an AI has people to add in place of faces", await page.locator(".work-team-pick svg").count() === 1 &&
+          !await page.locator(".work-team-pick .work-house-face").count());
+        await page.locator(".work-nameplate .work-options").tap();
+        ok("and one that offers no models still opens the list of AIs",
+          (await page.locator("dialog.work-sheet[open]").innerText()).includes(await said(page, "assistant.pick")) && !phone.faults.length);
+      } finally { await phone.close(); }
+    });
+
     await scene(ok, "The assistant home edits real team identities and keeps the conversation mounted", async () => {
       const phone = await appPhone(browser, { bundle, viewport: {width: 390, height: 844}, touch: true });
       const {page, answer, sent} = phone;
@@ -4814,7 +5031,7 @@ export async function testPhonePage(browser, ok) {
         ok("a teammate rename keeps its provider id and the global assistant's name",
           rename.action==="setTeamProfile" && rename.key==="home" && rename.id===providers[1].id && rename.name==="North" &&
           await peers.nth(1).locator(":scope > span:last-child").innerText()==="North" &&
-          await title.locator(".work-options-label").textContent()==="제로");
+          await page.locator(".work-nameplate .work-subheading").textContent()==="제로");
         await edges.first().tap();
         await snap("home-link");
         await dialog.locator(".work-house-form .work-choice").nth(2).tap();
@@ -4945,7 +5162,7 @@ export async function testPhonePage(browser, ok) {
         const past=await page.locator(".work-chat-head .work-past").isVisible();
         await page.locator(".work-chat-more").click();
         ok("history, tools, access and new chat stay reachable, no provider is called by the room",
-          !await screen.count() && past && await page.locator("dialog[open] .work-choice").count()===3 &&
+          !await screen.count() && past && await page.locator("dialog[open] .work-choice").count()===5 &&
           !(await sent()).some(row=>row.body?.action==="send") && !phone.faults.length,phone.faults.join("\n"));
       } finally { await phone.close(); }
     });
@@ -5038,7 +5255,7 @@ export async function testPhonePage(browser, ok) {
           await answer("/api/panes",200,{...listOf(NOW,false,[]),workVersion:2,assistant:agent});
           await page.locator('.work-nav [data-tab="assistant"]').click();
           await answer("/api/assistant",200,{...agent,page:{events:[],next:0,status:"idle"}});
-          await page.locator(".work-chat-crew").click();
+          await fromMenu(page, "team.profiles");
           const sheet=page.locator("dialog.work-house-sheet[open]");
           const nodes=sheet.locator(".work-house-person"), edges=sheet.locator(".work-house-edge");
           const fits = () => sheet.evaluate(el=>el.scrollWidth<=el.clientWidth);
@@ -5059,13 +5276,12 @@ export async function testPhonePage(browser, ok) {
       const { page, answer, sent } = phone;
       const path = "/api/assistant";
       const providers = [{id:"direct:gemini", name:"Gemini"}, {id:"direct:anthropic", name:"Claude"}, {id:"direct:openai", name:"OpenAI"}];
-      const agent = {key:"k0", direct:true, defaultName:"제로", name:"", nameMax:32, automation:true, scope:"thread", agent:providers[0].id, providers,
+      const agent = {...atHome, key:"k0", direct:true, defaultName:"제로", name:"", nameMax:32, automation:true, scope:"thread", agent:providers[0].id, providers,
         tools:[{tools:[{wire:"web_search",available:true,on:true}]}]};
       const board = () => ({ ...listOf(NOW, false, []), workVersion: 2, assistant: agent });
       const actions = async (action) => (await sent()).filter((m) => m.body?.action === action).map((m) => m.body);
       const team = page.locator(".work-team-pick");
       const sheet = page.locator("dialog.work-sheet[open]");
-      const edit = page.locator(".work-team-edit");
       const member = sheet.locator(".work-team-member");
       const snap = async (name) => {
         if (process.env.PHONE_SHOTS) await page.screenshot({ path: join(process.env.PHONE_SHOTS, name + ".png"), animations: "disabled" });
@@ -5076,9 +5292,9 @@ export async function testPhonePage(browser, ok) {
         await page.locator('.work-nav button[data-tab="assistant"]').click();
         await answer(path,200,{...agent,page:{next:0,events:[],status:"idle"}});
         await team.click();
-        ok("the initial team action is an icon, not a provider label",
-          await team.locator("svg").count() === 1 && await edit.isHidden() &&
-          (await page.locator(".work-chat-name").innerText()) === "제로" &&
+        ok("the initial team action is the faces of those here, not a provider label",
+          await team.locator(".work-house-face").count() === 3 && !(await team.innerText()).trim() &&
+          (await page.locator(".work-nameplate .work-subheading").innerText()) === "제로" &&
           await page.locator(".work-entry").getAttribute("placeholder") === "제로에게 부탁하기");
         await member.first().click();
         await member.last().click();
@@ -5106,7 +5322,7 @@ export async function testPhonePage(browser, ok) {
         ok("both questions use the same team and options with fresh keys", asks.length === 2 &&
           asks.every((a,i) => a.key === "k" + (i+1) && a.team.join() === save.team.join() && a.adaptive && !a.discuss && a.search) &&
           await team.getAttribute("aria-pressed") === "true" && (await team.innerText()).trim() === await said(page, "team.auto"));
-        await edit.click();
+        await fromMenu(page, "team.edit");
         ok("reopening the picker restores participants and all switches", await sheet.locator(".work-team-member[aria-pressed=true]").count() === 2 &&
           await sheet.locator('[data-team-search][aria-checked=true]').count() === 1 &&
           await sheet.locator('[data-mode="auto"]').getAttribute("aria-pressed") === "true");
@@ -5117,7 +5333,7 @@ export async function testPhonePage(browser, ok) {
         agent.key = "k4";
         await answer(path,200,{...agent,saved:true,page:null});
         ok("one tap turns the team off without reopening settings", await team.getAttribute("aria-pressed") === "false" &&
-          !await sheet.count() && await edit.isVisible());
+          !await sheet.count());
         await page.locator(".work-editor .work-entry").fill("혼자 답해 줘");
         await page.locator(".work-private .work-send").click();
         ok("turning off a saved team keeps the next message with the lead", (await actions("setTeam")).at(-1).team === null &&
@@ -5175,7 +5391,7 @@ export async function testPhonePage(browser, ok) {
       const path = "/api/assistant";
       const members = [{ id: "direct:gemini", name: "Gemini" }, { id: "direct:anthropic", name: "Claude" },
         { id: "direct:openai", name: "OpenAI" }, { id: "ide:agent", name: "PC" }];
-      const agent = { key: "team-a", direct: true, automation: true, scope: "local", agent: members[0].id,
+      const agent = { ...atHome, key: "team-a", direct: true, automation: true, scope: "local", agent: members[0].id,
         providers: members, tools: [{ tools: [{ wire: "web_search", available: true, on: true }] }] };
       const messages = async () => (await sent()).filter((m) => m.body?.action === "send");
       const reply = (key, status, events, next, extra) => answer(path, 200, { ...agent, key,
@@ -5220,14 +5436,14 @@ export async function testPhonePage(browser, ok) {
         ok("one request names precisely the selected workers and the authorized web option",
           message.body.team.join() === "direct:anthropic,direct:openai" && message.body.search === true && message.body.discuss === true && message.body.text === words);
         await answer(path, 200, { ...agent, key: "team-b" });
-        const activity = page.locator(".work-models .work-turn-status");
+        const activity = page.locator(".work-chat-head .work-turn-status");
         const phaseIs = async key => await activity.isVisible() && (await activity.innerText()).trim() === await said(page, key);
         const bubble = page.locator(".work-private .work-progress");
         const preparing = await said(page, "assistant.preparing");
         await page.emulateMedia({ reducedMotion: "no-preference" });
-        ok("the accepted question shows three staggered dots without repeating a waiting message",
-          await bubble.getAttribute("aria-label") === preparing && await bubble.getAttribute("role") === "status" &&
-          await activity.isVisible() && !(await page.locator(".work-private").innerText()).includes(preparing) &&
+        ok("the accepted question shows three staggered dots, and one line alone says what is being waited for",
+          await bubble.getAttribute("aria-hidden") === "true" && await phaseIs("assistant.preparing") &&
+          (await page.locator(".work-private").innerText()).split(preparing).length === 2 &&
           await bubble.evaluate(el => {
             const dots = [...el.children].map(n => getComputedStyle(n));
             return dots.length === 3 && dots.every(d => d.animationName !== "none") &&
@@ -5302,7 +5518,7 @@ export async function testPhonePage(browser, ok) {
         ok("a follow-up after switching the team off stays with the lead", !("team" in (await messages()).at(-1).body));
         await answer(path, 200, { ...agent, key: "team-c" });
         await reply("team-c", "idle", [{ role: "user", text: "고마워" }], 3);
-        await page.locator(".work-team-edit").click();
+        await fromMenu(page, "team.edit");
         ok("a saved discussion stays explicit when reopened", await discuss.getAttribute("aria-pressed") === "true");
         await sheet.locator(".work-team-member").last().click();
         ok("one teammate cannot be asked to debate alone", await discuss.isHidden() &&
@@ -5337,8 +5553,12 @@ export async function testPhonePage(browser, ok) {
         ok("what is not known of the PC is said to be neither no work nor no access",
           await words() === await said(page, "list.away"), await words());
         const sheet = page.locator("dialog.work-sheet[open]");
+        const doors = [];
         for (const open of [page.locator("#phone-machine"), page.locator(".work-actions .work-primary")]) {
-          if (await open.isDisabled()) continue;
+          if (await open.isEnabled()) doors.push(open);
+        }
+        ok("the PC can be asked about while it is away", doors.length > 0);
+        for (const open of doors) {
           await open.click();
           const text = await sheet.innerText();
           ok("nor does a sheet about the PC make up what it allows", text.includes(await said(page, "list.away")) &&
@@ -6995,7 +7215,7 @@ export async function testPhonePage(browser, ok) {
         await line.getByRole("button", { name: await said(page, "memory.show"), exact: true }).click();
         await answer("memories", 200, null);
         const shown = (await sent()).filter((m) => m.method === "DEVICE" && m.path === "memories");
-        ok("the line opens the memories on the phone itself, with nothing of them in the page", shown.length === 1 && shown[0].body === null);
+        ok("the line asks the phone to open its own memories, and says nothing of them", shown.length === 1 && shown[0].body === null);
 
         await page.locator(".work-chat-more").click();
         const sheet = page.locator("dialog.work-sheet[open]");
@@ -8578,7 +8798,7 @@ export async function testPhonePage(browser, ok) {
     await scene(ok, "outside tap closes the current sheet without activating the surface underneath", async () => {
       const phone = await appPhone(browser, { bundle, viewport: {width:390,height:844} });
       const {page,answer,sent}=phone;
-      const assistant = { ...mobile, automation:true, providers:[...mobile.providers,{id:"direct:gemini",name:"Gemini"}] };
+      const assistant = { ...mobile, ...atHome, automation:true, providers:[...mobile.providers,{id:"direct:gemini",name:"Gemini"}] };
       try {
         await answer("/api/status",200,{name:"PC"});
         await answer("/api/panes",200,{...listOf(NOW,false,[]),workVersion:2,assistant});

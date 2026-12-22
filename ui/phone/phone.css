@@ -1280,7 +1280,7 @@ body.work-mode:is([data-view="assistant"], [data-view="settings"]) #phone-list-e
   .work-chat-head > .work-picker { margin-inline-end: auto; }
 }
 .work-mode .phone-answer-question, .work-ask p { white-space: pre-wrap; }
-.work-private:has(.work-requests .phone-answer) > :is(.work-editor, .work-models, .work-options, .work-ide-hint, .work-skill-bar) {
+.work-private:has(.work-requests .phone-answer) > :is(.work-editor, .work-options, .work-ide-hint, .work-skill-bar) {
   display: none;
 }
 .work-detail .work-subheading { flex: none; }
@@ -1692,8 +1692,6 @@ body.work-mode:is([data-view="assistant"], [data-view="settings"]) #phone-list-e
   white-space: nowrap;
   --work-icon: var(--space-4);
 }
-.work-private[data-audio="listening"] .work-orb { color: var(--signal-you-ink); }
-.work-private[data-audio="speaking"] .work-orb { color: var(--signal-ready-ink); }
 /* The setting and its undo stay with the response that taught it. */
 .work-learned {
   display: flex;
@@ -1851,7 +1849,6 @@ body.work-mode:is([data-view="assistant"], [data-view="settings"]) #phone-list-e
   background: var(--work-track);
 }
 /* The recipients replace the usual model controls for this draft. */
-.work-private:has(.work-skill-bar[data-mentions]) .work-models { display: none; }
 .work-skill-bar[data-mentions] { margin-top: 0; }
 .work-skill-bar[data-mentions] > .work-sub { flex: none; margin: 0; white-space: nowrap; }
 .work-mode .work-mention {
@@ -1885,20 +1882,151 @@ body.work-mode:is([data-view="assistant"], [data-view="settings"]) #phone-list-e
 .work-greeting, .work-empty { text-align: center; margin: auto; padding-block: var(--space-4); }
 .work-empty { color: var(--ink-mist); }
 .work-greeting h3 { font: var(--type-heading-24); margin-bottom: var(--space-2); }
-.work-orb {
-  --work-icon: 100%;
-  width: clamp(calc(2 * var(--space-6)), 17vh, calc(4 * var(--space-6)));
+/* Zero is one of the three in the picture of its home, seen from the front.
+   Only transform and opacity move. A pose alone says the mood when motion is
+   reduced, and an idle face comes to rest. */
+.work-zero {
+  --zero-skin: #a9bee6;
+  --zero-shade: #6f86b8;
+  position: relative;
+  display: inline-block;
+  flex: none;
+  width: var(--zero, var(--space-6));
   aspect-ratio: 1;
-  display: grid;
-  place-items: center;
-  margin: var(--space-1) auto var(--space-4);
-  color: var(--ink-chalk);
 }
-/* The resting mark is ink and stone: colour is kept for listening, speaking and errors. */
-.work-orb path:first-child { transform-origin: center; transform: scale(.28); }
-.work-orb path:not(:first-child) { stroke-width: .15; opacity: .55; }
-.work-orb path:nth-child(3n) { stroke: var(--ink-mist); }
-.work-orb path:nth-child(3n+2) { stroke: var(--surface-well); }
+.work-zero[data-look^="sage."] { --zero-skin: #acc6a3; --zero-shade: #748f6d; }
+.work-zero[data-look^="peach."] { --zero-skin: #efb899; --zero-shade: #c07f60; }
+.work-zero[data-look^="lilac."] { --zero-skin: #cbb8ea; --zero-shade: #8d76b8; }
+.work-zero[data-look^="honey."] { --zero-skin: #f1d184; --zero-shade: #bb913f; }
+.work-zero[data-look^="mist."] { --zero-skin: #dcdcd8; --zero-shade: #94948f; }
+.work-zero span, .work-zero i, .work-zero b { position: absolute; display: block; }
+.work-zero-head { inset: 0; transform-origin: 50% 88%; transition: transform 280ms var(--dot-ease); }
+/* Both ear pads in one piece, behind the shell. */
+.work-zero-head::before {
+  content: "";
+  position: absolute;
+  inset: 47% 1% 25%;
+  border-radius: 28% / 50%;
+  background: linear-gradient(#f6e2cf, #cfae93);
+}
+/* What grows on its head: an antenna, a rabbit's or a cat's ears, or nothing. */
+.work-zero-head > i { inset: 0 0 72%; }
+.work-zero-head > i::before { content: ""; position: absolute; inset: 40% 47.5% -20%; background: var(--zero-shade); }
+.work-zero-head > i::after {
+  content: "";
+  position: absolute;
+  inset: 0 41% auto;
+  aspect-ratio: 1;
+  border-radius: 50%;
+  background: radial-gradient(circle at 36% 30%, #fff 0, var(--zero-skin) 46%, var(--zero-shade) 115%);
+}
+.work-zero[data-look$=".bare"] .work-zero-head > i { display: none; }
+.work-zero[data-look$=".bunny"] .work-zero-head > i::before, .work-zero[data-look$=".bunny"] .work-zero-head > i::after {
+  inset: -6% 50% -30% 30%;
+  aspect-ratio: auto;
+  border-radius: 50%;
+  background: linear-gradient(100deg, var(--zero-skin) 40%, var(--zero-shade) 130%);
+  transform: rotate(-12deg);
+}
+.work-zero[data-look$=".bunny"] .work-zero-head > i::after { inset-inline: 50% 30%; transform: rotate(20deg); }
+.work-zero[data-look$=".cat"] .work-zero-head > i::before, .work-zero[data-look$=".cat"] .work-zero-head > i::after {
+  inset: 22% 60% -62% 11%;
+  aspect-ratio: auto;
+  border-radius: 18% 70% 30% 40%;
+  background: linear-gradient(120deg, var(--zero-skin) 40%, var(--zero-shade) 130%);
+  transform: rotate(-4deg);
+}
+.work-zero[data-look$=".cat"] .work-zero-head > i::after { inset-inline: 60% 11%; border-radius: 70% 18% 40% 30%; transform: rotate(4deg); }
+.work-zero-shell {
+  inset: 19% 8% 7%;
+  border-radius: 50% 50% 47% 47% / 57% 57% 43% 43%;
+  background:
+    radial-gradient(ellipse 26% 15% at 33% 17%, rgb(255 255 255 / 72%), transparent),
+    radial-gradient(ellipse 78% 82% at 46% 32%, var(--zero-skin) 52%, var(--zero-shade) 128%);
+}
+.work-zero-visor {
+  inset: 33% 11% 17%;
+  overflow: hidden;
+  border-radius: 45% / 50%;
+  background: #2b211d;
+}
+.work-zero-eyes { inset: 0; transition: transform 220ms var(--dot-ease); }
+.work-zero-eyes > i {
+  top: 29%;
+  width: 16%;
+  height: 42%;
+  left: 23%;
+  border-radius: 50%;
+  background: #fff1d2;
+  box-shadow: 0 0 6px rgb(255 226 170 / 55%);
+}
+.work-zero-eyes > i + i { left: 61%; }
+/* A lid above for a tired look, one below for a smile, of the visor's own colour. */
+.work-zero-eyes > i::before, .work-zero-eyes > i::after {
+  content: "";
+  position: absolute;
+  inset: 0 -30%;
+  border-radius: 50%;
+  background: #2b211d;
+  opacity: 0;
+  transform: translateY(104%);
+}
+.work-zero-eyes > i::before { border-radius: 0; transform: translateY(-104%); }
+/* No glow then: it would trace the part a lid covers. */
+:is([data-mood="done"], [data-mood="trouble"]) .work-zero-eyes > i { box-shadow: none; }
+[data-mood="done"] .work-zero-eyes > i::after, [data-mood="trouble"] .work-zero-eyes > i::before { opacity: 1; }
+.work-zero-visor > b { inset: auto 41% 13%; height: 13%; border-radius: var(--radius-pill); background: #fff1d2; opacity: 0; }
+[data-mood="listening"] .work-zero-head { transform: rotate(-7deg); }
+[data-mood="listening"] .work-zero-eyes { transform: scale(1.12); }
+[data-mood="thinking"] .work-zero-head { transform: rotate(4deg); }
+[data-mood="thinking"] .work-zero-eyes { transform: translate(9%, -17%); }
+[data-mood="writing"] .work-zero-eyes { transform: translateY(13%); }
+[data-mood="speaking"] .work-zero-eyes { transform: translateY(-9%); }
+[data-mood="speaking"] .work-zero-visor > b { opacity: 1; }
+[data-mood="asking"] .work-zero-head { transform: rotate(8deg); }
+[data-mood="asking"] .work-zero-eyes { transform: scale(1.14); }
+[data-mood="trouble"] .work-zero-head { transform: translateY(3%) rotate(-4deg); }
+[data-mood="trouble"] .work-zero-eyes > i::before { transform: translateY(-46%); }
+@media (prefers-reduced-motion: no-preference) {
+  .work-greeting .work-zero { animation: zero-up 620ms var(--dot-ease); }
+  .work-zero-eyes > i { animation: zero-blink 3.4s 700ms 2; }
+  /* It moves where the person is reading; the small one above only holds the
+     pose, but for a voice, when nobody reads. */
+  .work-log .work-zero, [data-mood="listening"] .work-zero, [data-mood="speaking"] .work-zero { --zero-play: running; }
+  [data-mood] .work-zero :is(.work-zero-head, .work-zero-eyes, b, i) { animation-play-state: var(--zero-play, paused); }
+  [data-mood="listening"] .work-zero-head { animation: zero-lean 1.7s ease-in-out infinite alternate; }
+  [data-mood="thinking"] .work-zero-eyes { animation: zero-ponder 2.6s ease-in-out infinite; }
+  [data-mood="writing"] .work-zero-eyes { animation: zero-scan 900ms ease-in-out infinite alternate; }
+  [data-mood="speaking"] .work-zero-head { animation: zero-bob 420ms ease-in-out infinite alternate; }
+  [data-mood="speaking"] .work-zero-visor > b { animation: zero-talk 210ms ease-in-out infinite alternate; }
+  [data-mood="asking"] .work-zero-head { animation: zero-hop 520ms var(--dot-ease) 2; }
+  [data-mood="done"] .work-zero-head { animation: zero-nod 760ms 80ms ease-in-out; }
+  [data-mood="done"] .work-zero-eyes > i { animation: none; }
+  [data-mood="done"] .work-zero-eyes > i::after { animation: zero-smile 2.4s var(--dot-ease) var(--zero-play, paused); }
+}
+@keyframes zero-up { from { opacity: 0; transform: translateY(18%) scale(.92); } }
+@keyframes zero-blink { 0%, 91%, 100% { transform: scaleY(1); } 95% { transform: scaleY(.08); } }
+@keyframes zero-lean { to { transform: rotate(-3deg) translateY(-2%); } }
+@keyframes zero-ponder {
+  0%, 38%, 100% { transform: translate(9%, -17%); }
+  50%, 88% { transform: translate(-9%, -17%); }
+}
+@keyframes zero-scan { from { transform: translate(-9%, 13%); } to { transform: translate(9%, 13%); } }
+@keyframes zero-bob { to { transform: translateY(-5%); } }
+@keyframes zero-talk { from { transform: scale(.7, .5); } to { transform: scale(1.15, 1.25); } }
+@keyframes zero-hop { 40% { transform: rotate(8deg) translateY(-9%); } }
+@keyframes zero-nod {
+  25%, 70% { transform: translateY(8%) scaleY(.97); }
+  48% { transform: translateY(-1%); }
+}
+@keyframes zero-smile { 8%, 72% { transform: translateY(42%); } }
+.work-greeting .work-zero { --zero: clamp(calc(2 * var(--space-6)), 15vh, calc(3.5 * var(--space-6))); margin: 0 auto var(--space-4); }
+/* In the chat it stands taller than its line without moving a word of it. */
+.work-message > .work-sub:has(.work-zero) { display: flex; align-items: center; justify-content: flex-start; gap: var(--space-2); }
+.work-message .work-zero { --zero: 28px; margin-block: -8px; }
+.work-learned > .work-zero { --zero: 28px; }
+.work-stream:has(.work-zero):has(.work-progress) { display: flex; align-items: center; gap: var(--space-2); }
+.work-stream:has(.work-zero):has(.work-progress) .work-bot-name:not([data-via]) { display: none; }
 .work-choices { margin-bottom: var(--space-2); }
 .work-choices .work-choice { text-align: start; }
 .work-choices .work-line { flex-wrap: wrap; }
@@ -1959,8 +2087,7 @@ body.work-mode:is([data-view="assistant"], [data-view="settings"]) #phone-list-e
   color: var(--ink-mist);
   font: var(--type-label-12);
 }
-/* One row for conversation controls. On the phone's own assistant, the
-   account and model share the row above the composer. */
+/* One row for conversation controls. */
 .work-chat-head { flex-wrap: nowrap; gap: var(--space-1); }
 .work-chat-head .work-subheading { min-width: var(--work-hit); flex: 0 1 auto; display: flex; margin-inline-end: auto; }
 .work-chat-name {
@@ -1975,9 +2102,6 @@ body.work-mode:is([data-view="assistant"], [data-view="settings"]) #phone-list-e
   letter-spacing: inherit;
 }
 .work-chat-head .work-home { justify-content: flex-start; }
-.work-models { flex: none; gap: var(--space-2); }
-.work-models .work-picker { margin: 0; gap: var(--space-1); max-width: 50%; }
-.work-models .work-options { min-width: var(--work-hit); }
 .work-turn-status {
   display: flex;
   align-items: center;
@@ -1990,15 +2114,6 @@ body.work-mode:is([data-view="assistant"], [data-view="settings"]) #phone-list-e
   overflow-wrap: anywhere;
   word-break: keep-all;
 }
-/* Swapping model and progress must not move the team hit target. */
-.work-models:has(.work-team-controls) {
-  display: grid;
-  grid-template-columns: minmax(0, 4fr) auto minmax(0, 5fr);
-}
-.work-models .work-team-controls { grid-column: 2; }
-.work-models:has(.work-team-controls) .work-picker { justify-self: start; max-width: 100%; }
-.work-models :is(.work-turn-status, .work-options) { justify-self: end; max-width: 100%; }
-.work-models .work-turn-status { box-sizing: border-box; padding-inline: var(--space-1); }
 .work-turn-status .work-activity-open { min-width: 0; }
 .work-turn-status::before {
   content: "";
@@ -2012,46 +2127,6 @@ body.work-mode:is([data-view="assistant"], [data-view="settings"]) #phone-list-e
   .work-turn-status::before { animation: dot-breathe var(--dot-breath) ease-in-out infinite; }
 }
 .work-team-source { margin-inline-end: var(--space-2); max-width: 100%; overflow-wrap: anywhere; }
-.work-team-controls {
-  position: relative;
-  isolation: isolate;
-  flex: none;
-  display: flex;
-  align-items: center;
-}
-.work-team-controls::before {
-  content: "";
-  position: absolute;
-  inset: 6px 0;
-  border-radius: var(--radius-pill);
-  background: var(--dot-chip-bg);
-  z-index: -1;
-}
-.work-mode .work-team-controls button {
-  min-width: var(--work-hit);
-  min-height: var(--work-hit);
-  gap: 4px;
-  padding-inline: 6px;
-  font: var(--type-heading-14);
-  color: var(--ink-mist);
-  --work-icon: 19px;
-}
-.work-mode .work-team-controls .work-team-edit { --work-icon: 14px; }
-.work-team-count:empty { display: none; }
-.work-team-edit::before {
-  position: absolute;
-  content: "";
-  width: 1px;
-  height: 14px;
-  background: var(--edge-rule);
-  right: var(--work-hit);
-}
-.work-team-controls:has([aria-pressed=true])::before { background: var(--signal-you-ground); }
-.work-mode .work-team-pick[aria-pressed=true], .work-mode .work-team-pick[aria-pressed=true] + button {
-  color: var(--signal-you-ink);
-}
-.work-models .work-picker { flex: 0 1 auto; }
-.work-models .work-options { flex: 0 1 auto; overflow: hidden; }
 .work-reply-tools { justify-content: flex-start; }
 .work-reply-tools > button { color: var(--ink-mist); }
 .work-copy-reply { justify-content: flex-start; --work-icon: 17px; }
@@ -2815,7 +2890,7 @@ body.work-mode:is([data-view="assistant"], [data-view="settings"]) #phone-list-e
    fold away, the edges tighten, and the composer stays one row. While words
    are typed to this conversation, the line naming it folds too; any other
    place an order goes, or none chosen yet, stays in sight. */
-body.kb-open :is(.work-tabs, .work-suggestions, .work-nav, .work-greeting .work-orb) { display: none; }
+body.kb-open :is(.work-tabs, .work-suggestions, .work-nav, .work-greeting .work-zero) { display: none; }
 body.kb-open .work-compose { padding-bottom: var(--space-1); }
 body.kb-open .work-compose:has(.work-entry:focus):has(option[value="follow"]:checked) .work-target-row { display: none; }
 @media (max-width: 360px), (max-height: 610px) {

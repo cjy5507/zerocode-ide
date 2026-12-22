@@ -82,6 +82,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   let readingPosition = null;
   // The reply still arriving: one node, its newest block patched in place.
   let stream = null;
+  const zero = robot();
   // Each turn drawn once, for as long as the conversation holds it.
   let drawn = new WeakMap();
   const moments = new WeakMap();
@@ -150,7 +151,6 @@ self.phoneAssistant = function phoneAssistant(context) {
   // whether it waits for a later answer or was passed over on this visit.
   let memoryNode = null, memoryAsk = "";
   let teamButton;
-  let editTeam;
   let teamReport = null;
   let lastReport = null;
   let nextChoice = "";
@@ -319,18 +319,38 @@ self.phoneAssistant = function phoneAssistant(context) {
     draw();
   }
 
-  // One static voice mark, drawn in the same palette as the work view.
-  function voiceMark() {
-    const mark = node("div", "work-orb", icon("assistant"));
-    mark.setAttribute("aria-hidden", "true");
-    const rings = 24;
-    for (let i = 0; i < rings; i++) {
-      const band = document.createElementNS(mark.firstChild.namespaceURI, "path");
-      band.setAttribute("d", "M2 11C1 5 9 1 15 4S24 16 17 18 5 24 2 11Z");
-      band.setAttribute("transform", `rotate(${i * 90 / rings} 12 12)`);
-      mark.firstChild.append(band);
-    }
-    return mark;
+  // Zero as in the picture of its home, seen from the front and drawn in CSS so
+  // that it can look, nod and speak. What it does is the page's mood alone, and
+  // how it looks is what the person chose for that AI.
+  function robot(id) {
+    const face = node("span", "work-zero", node("span", "work-zero-head", node("i"),
+      node("span", "work-zero-shell", node("span", "work-zero-visor",
+        node("span", "work-zero-eyes", node("i"), node("i")), node("b")))));
+    face.setAttribute("aria-hidden", "true");
+    if (id && hasHome()) dress(face, id);
+    return face;
+  }
+  function dress(face, id) {
+    face.dataset.of = id;
+    face.dataset.look = home.look(id);
+  }
+
+  // Told by what the page already knows. The words for it stay beside it.
+  function mood() {
+    if (listening) return "listening";
+    if (spoken === "speaking") return "speaking";
+    if (asking) return "asking";
+    if (waiting) return live ? "writing" : "thinking";
+    if (failure || unanswered) return "trouble";
+    return turns.at(-1)?.role === "assistant" && ["thinking", "writing", "done"].includes(root.dataset.mood) ? "done" : "rest";
+  }
+
+  // Zero sits at the newest answer alone: the one being written, or the last.
+  function seatZero() {
+    const head = hasHome() && (stream || !unanswered && [...log.querySelectorAll('[data-role="assistant"]')].at(-1))?.firstElementChild;
+    if (!head) return zero.remove();
+    dress(zero, head.querySelector(".work-bot-name")?.dataset.via || binding.agent);
+    if (zero.parentNode !== head) head.prepend(zero);
   }
 
   // Every stop ends live voice too: only its own steps keep it going.
@@ -468,8 +488,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       if (moved || providersChanged || appChanged) closePickerSheet();
       if (moved || providersChanged) home?.close();
       if (providersChanged && visible && hasHome()) {
-        const stack = root.querySelector(".work-chat-crew .work-house-stack");
-        if (stack) stack.replaceWith(home.crew());
+        root.querySelector(".work-chat-crew")?.firstChild.replaceWith(crewFaces());
       }
       if (!hasStorage) clearStorage(true);
       else if (moved) storageSeq++;
@@ -568,7 +587,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     });
   }
 
-  function picker() {
+  function picker(options = null) {
     if (binding?.inCall || checking === "call") return say("call.active");
     const snap = {
       key: binding?.key,
@@ -580,7 +599,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     const seq = ++pickerSeq;
     const intro = node("p", "work-sub", t(isDirectId(binding?.agent) ? "assistant.separateAis" : "assistant.separate"));
     sheet(t("assistant.pick"), intro,
-      ...providerChoices(snap), ...(device ? [accountChoice()] : []),
+      ...providerChoices(snap), ...(device ? [accountChoice()] : []), ...(options ? [options] : []),
       ...(chosen() ? [button("work-choice", t("assistant.end"), () => confirmSwitch(null, snap), "close")] : []));
     const dialog = intro.closest("dialog");
     pickerDialog = dialog;
@@ -726,9 +745,9 @@ self.phoneAssistant = function phoneAssistant(context) {
   // The assistant answers with the model and effort the person picks here;
   // with none picked the provider's own default answers, and a road that
   // takes no effort shows only its model.
-  function optionsLabel() {
+  function optionsLabel(brief = false) {
     const model = hasModelId(binding.model) ? binding.model : t("effort.auto");
-    return some(binding.efforts) ? `${model} · ${effortLabel(binding.effort)}` : model;
+    return some(binding.efforts) && !(brief && (binding.effort || "auto") === "auto") ? `${model} · ${effortLabel(binding.effort)}` : model;
   }
 
   // What the phone says it offers now: a list it read live replaces its own.
@@ -912,7 +931,8 @@ self.phoneAssistant = function phoneAssistant(context) {
       }
     }
 
-    sheet(t("assistant.options"), list);
+    if (hasHome()) picker(list);
+    else sheet(t("assistant.options"), list);
     dialog = list.closest("dialog");
     optionsDialog = dialog;
     dialog?.addEventListener("close", () => {
@@ -967,7 +987,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   const placeholderName = () => isPairedIde() ? `${chosen().name} (${t("assistant.onIde")})` : speakerName();
   const home = device ? self.phoneTeamHome?.(context, {
     binding: () => binding, people: () => [chosen(), ...teammates()], teamStamp,
-    name: displayName, alias, rename, personalize: () => personalize(), memoryRow, threads, chooseTeam, accounts, activeTeam: () => activeTeam(),
+    name: displayName, alias, rename, personalize: () => personalize(), memoryRow, threads, chooseTeam, accounts, activeTeam: () => activeTeam(), robot,
     events: () => turns, report: () => teamReport?.data ?? lastReport, attachComparison,
     card: data => teamCard(data, true),
     busy: () => pending || waiting || asking || listening || liveVoice,
@@ -980,10 +1000,12 @@ self.phoneAssistant = function phoneAssistant(context) {
       binding.teamProfiles = value.teamProfiles;
       paintInput();
       if (change.id === binding.agent && "name" in change) paintTitle();
+      if (change.look) for (const face of root.querySelectorAll(".work-zero[data-of]")) dress(face, face.dataset.of);
       return "";
     },
   }) : null;
   const hasHome = () => home && binding?.direct && !!binding.teamProfiles && !!chosen();
+  const crewFaces = () => teammates().length ? home.crew() : icon("people");
   const titleAction = (name) => hasHome() ? t("team.home", { name }) : `${t("assistant.rename")}: ${name}`;
   function openHome() {
     // The keyboard can resize the log before its pending scroll event.
@@ -1009,11 +1031,13 @@ self.phoneAssistant = function phoneAssistant(context) {
   }
   function heading() {
     const name = displayName();
-    if (!nameable()) return node("h2", "work-subheading", name);
-    title = button("work-chat-name", node("span", "work-options-label", name), hasHome() ? openHome : rename);
-    if (hasHome()) title.append(home.badge(), icon("house"));
+    if (!hasHome() && !nameable()) return node("h2", "work-subheading", name);
+    const label = node("span", "work-options-label", name);
+    title = button("work-chat-name", hasHome() ? robot(binding.agent) : label, hasHome() ? openHome : rename);
     title.setAttribute("aria-label", titleAction(name));
-    return node("h2", "work-subheading", title);
+    if (!hasHome()) return node("h2", "work-subheading", title);
+    title.append(icon("house"));
+    return node("div", "work-line work-nameplate", title, node("div", "work-nameplate-words", node("h2", "work-subheading", label)));
   }
 
   function updateHubBadge() {
@@ -1043,7 +1067,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     const pickModeText = agent ? providerModeLabel(agent.id) : "";
     const pick = agent ? button("work-picker",
       node("span", "work-options-label", showPickMode ? `${teamName(agent)} · ${pickModeText}` : teamName(agent)),
-      picker) : null;
+      () => picker()) : null;
     if (pick) {
       pick.prepend(context.agentMark(agent.id, agent.name));
       pick.append(icon("down"));
@@ -1067,20 +1091,18 @@ self.phoneAssistant = function phoneAssistant(context) {
     if (hasHome()) header.append(button("work-icon work-past", t("assistant.threads"), threads, "history", true));
     else if (standalone && device) header.append(button("work-icon work-home", t("assistant.home"), start, "back", true));
     header.append(heading());
-    if (pick && !binding.direct) header.append(pick);
+    if (pick && !hasHome()) header.append(pick);
     hubBtn = null;
     if (hasHome()) {
-      const crew = button("work-chat-crew", home.crew(), home.edit);
-      crew.append(icon("edit"));
-      crew.setAttribute("aria-label", t("team.profiles"));
       const menu = () => {
         const row = ([word, run, glyph]) => button("work-choice", t(word), () => { dismiss(); run(); }, glyph);
         const [first, ...rest] = shortcuts.filter(([word]) => word !== "assistant.threads");
         if (standalone) rest.push(["assistant.home", start, "back"]);
-        sheet(t("team.actions"), row(first), ...memoryRow(), ...rest.map(row));
+        sheet(t("team.actions"), row(first), ...memoryRow(),
+          ...[["team.edit", chooseTeam, "people"], ["team.profiles", home.edit, "edit"], ...rest].map(row));
       };
       hubBtn = button("work-icon work-hub-btn work-chat-more", t("team.actions"), menu, "more", true);
-      header.append(crew, hubBtn);
+      header.append(hubBtn);
     } else {
       for (const [word, run, glyph] of shortcuts) {
         const item = button("work-icon", t(word), run, glyph, true);
@@ -1130,7 +1152,7 @@ self.phoneAssistant = function phoneAssistant(context) {
         ? t(available ? "assistant.separate" : binding.direct ? "assistant.phoneNone" : "assistant.none")
         : device ? t("assistant.phoneNone") : context.accessHint("assistant.grant");
       // Offer each account directly and keep sign-in local to the phone.
-      log.append(node("div", "work-greeting", voiceMark(),
+      log.append(node("div", "work-greeting", robot(),
         node("h3", "", t("assistant.pick")), empty(explanation)),
         node("div", "work-choices", ...providerChoices(), ...device ? [accountChoice()] : [],
           ...!device && !available ? [button("work-primary", t("work.permissions"), permissions, "settings")] : []));
@@ -1240,23 +1262,19 @@ self.phoneAssistant = function phoneAssistant(context) {
     ideHint.dataset.idePhoneHint = "true";
     ideHint.hidden = true;
     attachment = node("div", "work-line work-attachment");
-    optionsPill = button("work-options", "", chooseOptions);
+    optionsPill = button("work-options", "", () => offersOptions() ? chooseOptions() : picker());
     turnStatus = node("div", "work-turn-status", button("work-activity-open", "", showActivity));
     turnStatus.setAttribute("role", "status");
     turnStatus.setAttribute("aria-atomic", "true");
     turnStatus.hidden = true;
-    // Put a phone account beside its model. One thumb reaches both, and
-    // neither competes with the conversation name or history in the header.
-    teamButton = editTeam = null;
-    const modelRow = binding.direct ? node("div", "work-line work-models", pick) : optionsPill;
-    if (binding.direct) {
-      if (device) {
-        teamButton = button("work-team-pick", t("team.title"), once(toggleTeam), "people", true);
-        teamButton.append(node("span", "work-team-count"));
-        editTeam = button("work-team-edit", t("team.edit"), chooseTeam, "down", true);
-        modelRow.append(node("div", "work-team-controls", teamButton, editTeam));
-      }
-      modelRow.append(optionsPill, turnStatus);
+    teamButton = null;
+    if (hasHome()) {
+      // Under its name Zero says whose AI answers, or what it is doing now. The
+      // faces beside it ask the whole team, and the chat gets the room below.
+      teamButton = button("work-team-pick work-chat-crew", crewFaces(), once(toggleTeam));
+      teamButton.append(node("span", "work-team-count"));
+      header.querySelector(".work-nameplate-words").append(optionsPill, turnStatus);
+      hubBtn.before(teamButton);
     }
     skillBar = node("div", "work-skill-bar");
     skillBar.hidden = true;
@@ -1270,8 +1288,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       choiceChip.append(icon("close"));
       choiceChip.hidden = true;
     }
-    root.append(ideHint, attachment, ...(choiceChip ? [choiceChip] : []), modelRow,
-      ...(binding.direct ? [] : [turnStatus]), skillBar, compose);
+    root.append(ideHint, attachment, ...(choiceChip ? [choiceChip] : []), ...(hasHome() ? [] : [optionsPill, turnStatus]), skillBar, compose);
     paintPhoto();
     paintCall();
     paintAccess();
@@ -4725,9 +4742,9 @@ self.phoneAssistant = function phoneAssistant(context) {
   function adoptThread(value) {
     const { page: _, threads: __, ...rest } = value;
     // What is half written is the person's: it comes along.
-    const draft = [text, imported, photo];
+    const draft = [text, imported, photo, literalDraft];
     clear();
-    [text, imported, photo] = draft;
+    [text, imported, photo, literalDraft] = draft;
     // One that was with another AI brings that AI, and what it can do.
     const { providers, nameMax } = binding, moved = value.agent && value.agent !== binding.agent;
     binding = { ...(moved ? { providers, nameMax } : binding), ...rest, name: named(value) };
@@ -4874,12 +4891,10 @@ self.phoneAssistant = function phoneAssistant(context) {
     context.renameTab(name);
     log?.setAttribute("aria-label", name);
     if (editor && chosen()) paintPlaceholder();
-    const pick = root.querySelector(".work-models .work-picker .work-options-label");
-    if (pick && chosen()) pick.textContent = providerDisplayName(chosen());
     for (const label of root.querySelectorAll(".work-bot-name")) {
       label.textContent = label.dataset.via ? recipientName(label.dataset.via) : speakerName();
     }
-    title.firstChild.textContent = name;
+    root.querySelector(".work-chat-head .work-subheading .work-options-label").textContent = name;
     title.setAttribute("aria-label", titleAction(name));
   }
 
@@ -5129,7 +5144,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   // Under a question no answer came to, or a reply that broke off. Only the
   // person sends it again.
   function unansweredRow() {
-    return node("aside", "work-learned", node("span", "work-body", t(unanswered)),
+    return node("aside", "work-learned", ...(hasHome() ? [robot(binding.agent)] : []), node("span", "work-body", t(unanswered)),
       button("work-link", t("assistant.again"), once(askAgain)));
   }
 
@@ -5140,7 +5155,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     place(requests, card ? [card.node] : []);
     if (!turns.length && !live && !waiting && !asking) {
       if (!seen) return log.replaceChildren();
-      const hero = node("div", "work-greeting", voiceMark(), node("h3", "", t("assistant.hello")),
+      const hero = node("div", "work-greeting", robot(binding.agent), node("h3", "", t("assistant.hello")),
         node("p", "work-sub", t(device ? "assistant.voiceHint" : "assistant.separate")));
       const shortcuts = node("div", "work-choices");
       // A starter is editable. Only Send requests a tool, and the system
@@ -5242,10 +5257,12 @@ self.phoneAssistant = function phoneAssistant(context) {
       const pill = stream.children[1];
       const phase = activityLabel();
       const preparing = phase === t("assistant.preparing");
-      stream.firstElementChild.hidden = preparing && !liveVia;
+      stream.firstElementChild.hidden = preparing && !liveVia && !hasHome();
       pill.hidden = !phase || (!!live && !tool);
       if (preparing) {
         if (!pill.firstElementChild) pill.replaceChildren(context.waitingBubble());
+        // Zero's own line in the header says it already.
+        if (hasHome()) pill.firstElementChild.setAttribute("aria-hidden", "true");
       } else {
         pill.textContent = pill.hidden ? "" : phase;
       }
@@ -5263,6 +5280,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       parts.push(storageNode.node);
     }
     place(log, parts.flatMap(part => moments.has(part) ? [moments.get(part), part] : [part]));
+    seatZero();
     sticky.settle(pinned, arrived);
   }
 
@@ -5512,16 +5530,16 @@ self.phoneAssistant = function phoneAssistant(context) {
       turnStatus.dataset.phase = activity;
       recordActivity(activity);
       turnStatus.firstChild.setAttribute("aria-label", `${activity} · ${t("assistant.activity")}`);
-      turnStatus.firstChild.textContent = activity === t("assistant.preparing") ? t("assistant.activity") : activity;
+      turnStatus.firstChild.textContent = activity === t("assistant.preparing") && !hasHome() ? t("assistant.activity") : activity;
       turnStatus.hidden = !activity;
     }
-    optionsPill.hidden = !!activity || !offersOptions();
+    optionsPill.hidden = !!activity || !hasHome() && !offersOptions();
     if (!optionsPill.hidden) {
-      const label = optionsLabel();
+      const label = [hasHome() && teamName(chosen()), offersOptions() && optionsLabel(hasHome())].filter(Boolean).join(" · ");
       if (optionsPill.firstChild?.textContent !== label) {
         optionsPill.replaceChildren(node("span", "work-options-label", label), icon("down"));
       }
-      optionsPill.setAttribute("aria-label", `${t("assistant.options")}: ${label}`);
+      optionsPill.setAttribute("aria-label", `${t(hasHome() ? "assistant.pick" : "assistant.options")}: ${label}`);
       optionsPill.disabled = choosing || pending || waiting;
     }
     const starters = log.querySelector(".work-starters");
@@ -5530,8 +5548,6 @@ self.phoneAssistant = function phoneAssistant(context) {
       const saved = roster();
       const choice = activeTeam();
       teamButton.disabled = pending || asking || waiting || listening || liveVoice || (!!photo && !choice);
-      editTeam.disabled = teamButton.disabled;
-      editTeam.hidden = !saved;
       const n = saved ? saved.ids.length + 1 : 0;
       const label = saved ? t(choice ? "team.disable" : "team.enable", { n }) : t("team.title");
       teamButton.setAttribute("aria-pressed", String(!!choice));
@@ -5595,6 +5611,8 @@ self.phoneAssistant = function phoneAssistant(context) {
       send.title = t(stoppable ? "assistant.stopReply" : "assistant.send");
       send.setAttribute("aria-label", send.title);
     }
+    const now = mood();
+    if (root.dataset.mood !== now) root.dataset.mood = now;
     if (device) {
       const active = listening || spoken === "speaking" || liveVoice;
       const state = listening ? "listening" : spoken === "speaking" ? "speaking" : "";

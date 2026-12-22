@@ -436,7 +436,7 @@ class _DirectConnectSheetState extends State<DirectConnectSheet> {
     final road = roadOf(a);
     if (road != roadOf(b)) return false;
     if (road == DirectRoad.openAiKey) return a.accessToken == b.accessToken;
-    if (a.accountId != null || b.accountId != null) return a.accountId == b.accountId;
+    if (a.person != null || b.person != null) return a.person == b.person;
     return a.accessToken == b.accessToken && a.refreshToken == b.refreshToken;
   }
 

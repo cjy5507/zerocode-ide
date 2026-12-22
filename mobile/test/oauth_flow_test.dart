@@ -190,6 +190,9 @@ void main() {
     expect(chatGptAccountId('not-a-jwt'), isNull);
     expect(chatGptAccountId('a.%%%.c'), isNull);
     expect(chatGptAccountId(null), isNull);
+    expect(chatGptUserId(idToken({'chatgpt_user_id': 'user-1', 'user_id': 'other'})), 'user-1');
+    expect(chatGptUserId(idToken({'user_id': 'user-1'})), 'user-1');
+    expect(chatGptUserId(idToken({'chatgpt_account_id': 'acc-test-123'})), isNull);
   });
 
   group('ChatGPT', () {
@@ -204,7 +207,7 @@ void main() {
             {
               'access_token': 'at-test-first',
               'refresh_token': 'rt-test-first',
-              'id_token': idToken({'chatgpt_account_id': 'acc-test-1'}),
+              'id_token': idToken({'chatgpt_account_id': 'acc-test-1', 'chatgpt_user_id': 'user-test-1'}),
               'expires_in': 3600,
               'scope': openAiScopes,
             },
@@ -262,8 +265,8 @@ void main() {
         expect(PkcePair.challengeOf(form['code_verifier']!), asked['code_challenge']);
         expect(credential.provider, DirectProvider.openAiApi);
         expect(
-          [credential.accessToken, credential.refreshToken, credential.accountId],
-          ['at-test-first', 'rt-test-first', 'acc-test-1'],
+          [credential.accessToken, credential.refreshToken, credential.accountId, credential.userId],
+          ['at-test-first', 'rt-test-first', 'acc-test-1', 'user-test-1'],
         );
         expect(credential.expiresAtMs, 1000 + 3600 * 1000);
         expect(credential.isOAuth, isTrue);
@@ -275,8 +278,8 @@ void main() {
           'client_id': openAiCodexClient,
         });
         expect(
-          [fresh.accessToken, fresh.refreshToken, fresh.accountId],
-          ['at-test-second', 'rt-test-first', 'acc-test-1'],
+          [fresh.accessToken, fresh.refreshToken, fresh.accountId, fresh.userId],
+          ['at-test-second', 'rt-test-first', 'acc-test-1', 'user-test-1'],
           reason: 'a refresh that omits them keeps the refresh token and the account',
         );
         await expectLater(flows.refresh(fresh.copyWith(refreshToken: 'rt-test-spent')), refused('invalid_grant'));
@@ -526,6 +529,7 @@ void main() {
         refreshToken: 'rt-test',
         expiresAtMs: 9,
         accountId: 'acc-test-1',
+        userId: 'user-test-1',
       ),
     );
     await direct.save(
@@ -542,6 +546,7 @@ void main() {
     );
     final kept = await direct.load();
     expect(kept[DirectProvider.openAiApi]!.accountId, 'acc-test-1');
+    expect(kept[DirectProvider.openAiApi]!.userId, 'user-test-1');
     final google = kept[DirectProvider.googleGemini]!;
     expect([google.clientSecret, google.project, google.supportsGeminiApi], ['own-secret-test', 'proj-test-1', true]);
     expect(google.copyWith(model: 'gemini-test').project, 'proj-test-1');
