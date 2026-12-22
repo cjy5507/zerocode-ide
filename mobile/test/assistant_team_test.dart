@@ -698,7 +698,7 @@ void main() {
   test('a long conversation compacts once, keeps the latest exchange and resumes from the checkpoint', () async {
     direct.select(a.id);
     const first = 'Budget 700000';
-    for (var i = 0; i < AssistantThreadStore.maxEntries ~/ 2; i++) {
+    for (var i = 0; i < AssistantThreadStore.replayEntries ~/ 2; i++) {
       anthropic.replies.add(claudeText('reply-$i'));
       await post(direct, {'action': 'send', 'text': i == 0 ? first : 'question-$i'});
       await settled(direct);

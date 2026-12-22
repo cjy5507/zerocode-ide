@@ -338,6 +338,9 @@ class AssistantThread {
   // Only the most recent team answer has a side note. It doesn't enter
   // display, search, personal notes or an unrelated account's replay.
   String? owner;
+
+  /// The account it goes on with by itself: the last one it was sent to.
+  String? account;
   int _teamAt = -1;
   String _teamNote = '';
 
@@ -395,6 +398,7 @@ class AssistantThread {
       'at': at,
       'system': ?system,
       'owner': ?owner,
+      'account': ?account,
       if (owner != null && _teamNote.isNotEmpty && _teamAt >= covered && _teamAt >= log.length - kept.length)
         'teamNote': {'at': _teamAt - (log.length - kept.length), 'text': _teamNote},
       if (brief.isNotEmpty) ...{'brief': brief, 'covered': max(0, covered - (log.length - kept.length))},
@@ -429,6 +433,7 @@ class AssistantThread {
       ],
     );
     if (json['owner'] case final String owner) thread.owner = owner;
+    if (json['account'] case final String account) thread.account = account;
     if (json['teamNote'] case {'at': final int index, 'text': final String note}) {
       if (thread.owner != null && index >= 0 && index < thread.log.length && thread.log[index]['role'] == 'assistant') {
         thread.rememberTeam(index, note);
@@ -544,9 +549,38 @@ class ThreadBook {
   final teams = <String, Map<String, dynamic>>{};
   TeamProfiles profiles = const TeamProfiles();
 
+  /// The account last chosen ('' for none, null in a book kept before it said
+  /// so) and the conversation each account left open. Ids only: one deleted or
+  /// dropped since is simply not there.
+  String? agent;
+  final open = <String, String>{};
+
+  /// What [kept] holds that this one, started without it, does not.
+  void adopt(ThreadBook kept) {
+    threads.addAll([
+      for (final one in kept.threads)
+        if (!threads.any((mine) => mine.id == one.id)) one,
+    ]);
+    if (name.isEmpty) name = kept.name;
+    if (automation == null) {
+      automation = kept.automation;
+      tools.addAll({...kept.tools, ...tools});
+    }
+    if (profiles.isEmpty) profiles = kept.profiles;
+    agent ??= kept.agent;
+    for (final MapEntry(:key, :value) in kept.open.entries) {
+      open.putIfAbsent(key, () => value);
+    }
+    for (final MapEntry(:key, :value) in kept.teams.entries) {
+      teams.putIfAbsent(key, () => value);
+    }
+  }
+
   Map<String, Object?> toJson() => {
     'v': 1,
     'name': name,
+    'agent': ?agent,
+    if (open.isNotEmpty) 'open': open,
     if (teams.isNotEmpty) 'teams': teams,
     if (!profiles.isEmpty) 'teamProfiles': profiles.toJson(),
     'automation': ?automation,
@@ -559,23 +593,27 @@ class ThreadBook {
 }
 
 /// [ThreadBook] in its own device-only Keychain entry, bounded: 20
-/// conversations of 40 entries and 64 KiB each, 256 KiB in all, the oldest
-/// going first.
+/// conversations of 200 entries and 128 KiB each, 512 KiB in all, the oldest
+/// going first and those an account has open last.
 class AssistantThreadStore {
   AssistantThreadStore(this._vault);
 
   static const key = 'zeroide.assistant_threads.v1';
   static const maxThreads = 20;
-  static const maxEntries = 40;
+  // One conversation goes on for days, so the phone keeps more of it than a
+  // model is handed: [replayEntries] and [replayBytes] bound that part.
+  static const maxEntries = 200;
+  static const replayEntries = 40;
   // Keep the preceding question alongside a long answer without increasing
-  // the context handed to a model or the total secure-store allowance.
+  // the context handed to a model.
   static const replayBytes = 64 * 1024;
   static const maxThreadBytes = maxAssistantTextBytes + replayBytes;
-  static const maxBookBytes = 256 * 1024;
+  static const maxBookBytes = 512 * 1024;
   static const maxName = 32;
 
   final Vault _vault;
   final _serial = _Serial();
+  bool _read = false;
 
   Future<ThreadBook> load() async {
     final String? text;
@@ -584,6 +622,7 @@ class AssistantThreadStore {
     } catch (_) {
       return ThreadBook();
     }
+    _read = true;
     final record = _decode(text);
     if (record is! Map || record['v'] != 1) return ThreadBook();
     final tools = record['tools'] is Map ? record['tools'] as Map : const {};
@@ -599,6 +638,12 @@ class AssistantThreadStore {
       ],
     );
     book.profiles = TeamProfiles.fromJson(record['teamProfiles']);
+    if (record['agent'] case final String agent) book.agent = agent;
+    if (record['open'] case final Map open) {
+      for (final MapEntry(:key, :value) in open.entries) {
+        if (key is String && value is String) book.open[key] = value;
+      }
+    }
     final teams = record['teams'];
     if (teams is Map) {
       for (final entry in teams.entries) {
@@ -620,7 +665,18 @@ class AssistantThreadStore {
   /// Keeps [book] to its newest conversations and writes it; each one is
   /// bounded as it is written (see [AssistantThread.toJson]).
   Future<bool> save(ThreadBook book) => _serial.run(() async {
-    book.threads.sort((a, b) => b.at.compareTo(a.at));
+    if (!_read) {
+      // A locked keychain is not an empty one: take in what it holds before
+      // the first write, and write nothing while it still cannot say.
+      final kept = await load();
+      if (!_read) return false;
+      book.adopt(kept);
+    }
+    final open = book.open.values.toSet();
+    book.threads.sort((a, b) {
+      final first = (open.contains(b.id) ? 1 : 0) - (open.contains(a.id) ? 1 : 0);
+      return first != 0 ? first : b.at.compareTo(a.at);
+    });
     if (book.threads.length > maxThreads) book.threads.removeRange(maxThreads, book.threads.length);
     // Past the book's bytes the oldest go, from the list on screen too, so
     // what it shows is what comes back.

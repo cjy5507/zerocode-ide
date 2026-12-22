@@ -25,7 +25,6 @@ void main() {
     memory: AssistantMemoryStore(vault),
     mail: GmailSync(vault),
   );
-  unawaited(direct.load());
   final controller = AppController(
     store: PairingStore(const SecureVault()),
     readInvite: (text) {

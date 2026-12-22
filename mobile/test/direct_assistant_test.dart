@@ -962,7 +962,8 @@ void main() {
     await post(direct, {'action': 'send', 'text': 'again'});
     await settled(direct);
     final messages = provider.asked.last.body['messages'] as List;
-    expect([for (final message in messages) message['role']], ['system', 'user', 'user']);
+    expect([for (final message in messages) message['role']], ['system', 'user']);
+    expect((messages.last as Map)['content'], 'hello\n\nagain', reason: 'the two sides still take turns');
   });
 
   group('tier 3', () {

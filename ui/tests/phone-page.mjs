@@ -6726,6 +6726,63 @@ export async function testPhonePage(browser, ok) {
       } finally { await phone.close(); }
     });
 
+    await scene(ok, "choosing an AI shows the conversation it left open at once, and changing the AI loses nothing", async () => {
+      const phone = await appPhone(browser, { bundle });
+      const { page, answer, sent } = phone;
+      const endpoint = "/api/assistant";
+      const actions = async (name) => (await sent()).filter((m) => m.path === endpoint && m.body.action === name);
+      const providers = [{ id: "direct:openrouter", name: "OpenRouter" }, { id: "direct:openai", name: "OpenAI" }];
+      const none = { ...mobile, agent: null, scope: "s0", key: "k0", providers };
+      const role = async (key) => page.getByRole("button", { name: await said(page, key), exact: true });
+      const chat = page.locator(".work-private .work-log");
+      const pick = (id) => page.locator(`[data-provider-id="${id}"]`);
+      try {
+        await answer("/api/status", 200, { name: "PC" });
+        await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, assistant: none });
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
+        await pick("direct:openrouter").click();
+        const one = { ...mobile, providers, scope: "s1", key: "k1" };
+        await answer(endpoint, 200, { ...one, page: null, resumed: true });
+        const before = await chat.innerText();
+        ok("until the conversation is read nothing says a new one began", before.trim() === "", before);
+        await answer(endpoint, 200, { ...one, page: quiet(2, [
+          { role: "user", text: "금요일 비행기야", at: NOW - 86_400_000 }, { role: "assistant", text: "기억해 둘게요.", at: NOW - 86_390_000 }]) });
+        const resumed = await chat.innerText();
+        ok("the conversation left open is on screen without a word from the person",
+          resumed.includes("금요일 비행기야") && resumed.includes("기억해 둘게요.") && (await actions("send")).length === 0, resumed);
+
+        // Nothing is lost by changing the AI, so nothing is asked.
+        const change = async (id) => {
+          await page.locator(".work-private .work-picker").click();
+          await page.locator(`.work-sheet [data-provider-id="${id}"]`).click();
+        };
+        await page.locator(".work-private .work-picker").click();
+        ok("the list of AIs says each keeps its own chat", (await page.locator(".work-sheet").innerText()).includes(await said(page, "assistant.separateAis")));
+        await page.locator('.work-sheet [data-provider-id="direct:openai"]').click();
+        const other = { ...one, agent: "direct:openai", scope: "s2", key: "k2" };
+        await answer(endpoint, 200, { ...other, page: null });
+        const reads = (await actions("read")).length;
+        const blank = await chat.innerText();
+        ok("another AI is one tap in the list, and one with nothing left open starts with the greeting",
+          (await actions("select")).length === 2 && !blank.includes("금요일") && blank.includes(await said(page, "assistant.hello")) && reads === 1,
+          JSON.stringify({ reads, blank }));
+
+        // A half-written message is the one thing that would go: it is asked.
+        const field = page.locator(".work-private .work-editor .work-entry");
+        await field.fill("쓰다 만 부탁");
+        await change("direct:openrouter");
+        const asked = await page.locator(".work-sheet").innerText();
+        ok("with a message half written the change is asked first, and it says the chat stays",
+          (await actions("select")).length === 2 && asked.includes(await said(page, "assistant.switchNote")), asked);
+        await page.keyboard.press("Escape");
+        await page.locator("dialog.work-sheet").waitFor({ state: "detached" });
+        await (await role("assistant.newChat")).click();
+        await answer(endpoint, 200, { ...other, scope: "s3", key: "k3", page: null });
+        ok("a new chat keeps the message half written", (await field.inputValue()) === "쓰다 만 부탁", await field.inputValue());
+        ok("resuming raised no page errors", !phone.faults.length, phone.faults.join("\n"));
+      } finally { await phone.close(); }
+    });
+
     /* An undo bar belongs to the last delete: a second delete, a sheet that
      * closes or a conversation that moves never brings an older one back. */
     await scene(ok, "v1.1.219 Mobile: only the last delete's undo bar stands; closing the sheet, clearing or opening a conversation brings no older one back", async () => {

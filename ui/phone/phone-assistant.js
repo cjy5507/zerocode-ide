@@ -97,6 +97,9 @@ self.phoneAssistant = function phoneAssistant(context) {
   let expandDraft;
   let measuredDraft;
   let compacting = false;
+  // Whether the conversation's first read came back: until then the page
+  // does not know that nothing was said in it.
+  let seen = false;
   let activityList = null;
   let activitySteps = [];
   let accessBanner;
@@ -323,6 +326,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     quick = null;
     photo = attachment = null;
     cursor = 0;
+    seen = false;
     turns = [];
     readingPosition = null;
     stream = null;
@@ -446,6 +450,11 @@ self.phoneAssistant = function phoneAssistant(context) {
 
   const accountChoice = () => button("work-choice", t("assistant.accounts"), accounts, "plus");
 
+  // Each AI on the phone keeps its own chat, so going from one to another
+  // loses only what is being written.
+  const losesNothing = (provider) => isDirectId(provider.id) && isDirectId(binding.agent) &&
+    !text.trim() && !photo && !waiting && !asking;
+
   function providerChoices(snapshot = null) {
     const snap = snapshot ?? {
       key: binding?.key,
@@ -477,7 +486,7 @@ self.phoneAssistant = function phoneAssistant(context) {
           dismiss();
           return;
         }
-        if (isPairedIdeId(provider.id) || chosen()) confirmSwitch(provider, snap);
+        if (isPairedIdeId(provider.id) || chosen() && !losesNothing(provider)) confirmSwitch(provider, snap);
         else void select(provider.id, snap);
       }, provider.id === binding.agent ? "ok" : null);
       item.dataset.providerId = provider.id;
@@ -497,7 +506,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       gen: generation,
     };
     const seq = ++pickerSeq;
-    const intro = node("p", "work-sub", t("assistant.separate"));
+    const intro = node("p", "work-sub", t(isDirectId(binding?.agent) ? "assistant.separateAis" : "assistant.separate"));
     sheet(t("assistant.pick"), intro,
       ...providerChoices(snap), ...(device ? [accountChoice()] : []),
       ...(chosen() ? [button("work-choice", t("assistant.end"), () => confirmSwitch(null, snap), "close")] : []));
@@ -593,8 +602,10 @@ self.phoneAssistant = function phoneAssistant(context) {
         ...value,
         ...(nextPairedIde ? { name: null, nameMax: 0 } : { name: named(value) }),
       };
+      const goesOn = resume || value.resumed;
+      seen = !goesOn;
       render();
-      if (resume) void read();
+      if (goesOn) void read();
     } else {
       say(value?.error === "action-changed" ? "answer.changed" : "assistant.changed");
       paintInput();
@@ -4615,7 +4626,10 @@ self.phoneAssistant = function phoneAssistant(context) {
   // page drew of the one before goes, and a read still out is dropped.
   function adoptThread(value) {
     const { page: _, threads: __, ...rest } = value;
+    // What is half written is the person's: it comes along.
+    const draft = text;
     clear();
+    text = draft;
     binding = { ...binding, ...rest, name: named(value) };
     render();
     void read();
@@ -5005,6 +5019,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     const pinned = sticky.pinned();
     place(requests, card ? [card.node] : []);
     if (!turns.length && !live && !waiting && !asking) {
+      if (!seen && binding.direct) return log.replaceChildren();
       const hero = node("div", "work-greeting", voiceMark(), node("h3", "", t("assistant.hello")),
         node("p", "work-sub", t(device ? "assistant.voiceHint" : "assistant.separate")));
       const shortcuts = node("div", "work-choices");
@@ -5609,6 +5624,8 @@ self.phoneAssistant = function phoneAssistant(context) {
     if (start !== generation) return;
     reading = false;
     if (binding?.key !== key || pending) return;
+    const first = !seen;
+    seen = true;
     if (status === 403 || value?.error === "assistant-changed") {
       clear();
       binding = null;
@@ -5638,7 +5655,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       const ask = isAsking && page.pendingAction?.actionId ? page.pendingAction : null;
       const nextStorage = canShowStorage() && (value.key == null || value.key === key)
         ? parseStorage(page.storage) : null;
-      const changed = teamChanged || page.next !== cursor || live !== (page.live || "") || waiting !== (page.status === "working")
+      const changed = first || teamChanged || page.next !== cursor || live !== (page.live || "") || waiting !== (page.status === "working")
         || asking !== isAsking || (card && card.key !== binding.key)
         || tool !== (page.tool || "") || (card?.action.actionId ?? "") !== (ask?.actionId ?? "")
         || storageKey(storage) !== storageKey(nextStorage);
@@ -5700,8 +5717,9 @@ self.phoneAssistant = function phoneAssistant(context) {
       if (!asking && (teamChanged || page.events.length || changed && !waiting)) home?.refresh();
       paintInput();
       if (reply) follow(page.status);
-    } else if (status !== 200) {
-      failure = "assistant.unknown";
+    } else {
+      if (status !== 200) failure = "assistant.unknown";
+      if (first) draw();
       paintInput();
     }
     const again = binding?.direct ? pace.directPollMs : reply ? Math.min(pace.pcPollMs, pace.voicePollMs) : pace.pcPollMs;

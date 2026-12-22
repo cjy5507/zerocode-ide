@@ -1,0 +1,517 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:zeroide_mobile/src/assistant_memory.dart';
+import 'package:zeroide_mobile/src/controller.dart';
+import 'package:zeroide_mobile/src/direct_assistant.dart';
+import 'package:zeroide_mobile/src/oauth_flow.dart';
+import 'package:zeroide_mobile/src/store.dart';
+
+import 'direct_assistant_test.dart' show FakeProvider, chat, chatText, hold, post, readUntil, secret, settled;
+import 'fakes.dart';
+
+const router = OAuthCredential(provider: DirectProvider.openRouter, accessToken: secret);
+const openAi = OAuthCredential(provider: DirectProvider.openAiApi, accessToken: secret);
+
+OAuthCredential server(String url) =>
+    OAuthCredential(provider: DirectProvider.custom, accessToken: secret, baseUrl: url, model: 'local-1');
+
+/// What the person wrote, as a request to a model carries it.
+List<String> asked(FakeProvider provider, [int? request]) => [
+  for (final message in (request == null ? provider.asked.last : provider.asked[request]).body['messages'] as List)
+    if (message['role'] == 'user') message['content'] as String,
+];
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  HttpOverrides.global = null;
+
+  late FakeProvider provider;
+  late FakeVault vault;
+  late DateTime now;
+
+  setUp(() async {
+    provider = await FakeProvider.start();
+    vault = FakeVault();
+    now = DateTime(2026, 12, 21, 9);
+  });
+  tearDown(() => provider.close());
+
+  DirectAssistantService build([FakeVault? keychain]) => DirectAssistantService(
+    store: OAuthCredentialStore(keychain ?? vault),
+    threads: AssistantThreadStore(keychain ?? vault),
+    memory: AssistantMemoryStore(keychain ?? vault),
+    client: provider.client(),
+    clock: () => now,
+  );
+
+  /// The app started again on the same phone, with nothing left in memory.
+  Future<DirectAssistantService> restart() async {
+    final direct = build();
+    addTearDown(direct.dispose);
+    await direct.load();
+    direct.resume();
+    return direct;
+  }
+
+  Future<DirectAssistantService> signedIn(List<OAuthCredential> accounts) async {
+    final direct = await restart();
+    for (final account in accounts) {
+      await direct.connect(account);
+    }
+    return direct;
+  }
+
+  Future<void> say(DirectAssistantService direct, String words, String answer) async {
+    provider.replies.add(chatText(answer));
+    await post(direct, {'action': 'send', 'text': words});
+    expect((await settled(direct))['status'], 'idle');
+    await settle();
+  }
+
+  Future<List<Object?>> shown(DirectAssistantService direct) async => [
+    for (final event in (await post(direct, {'action': 'read', 'after': 0}))['page']['events'] as List) event['text'],
+  ];
+
+  group('the conversation goes on where the person left it', () {
+    test('a phone started again shows the same conversation and the model hears it', () async {
+      final before = await signedIn([router, openAi]);
+      before.select(DirectProvider.openAiApi.id);
+      await say(before, 'My flight leaves on Friday', 'Noted.');
+
+      now = now.add(const Duration(days: 1));
+      final after = await restart();
+      expect(after.describe()['agent'], DirectProvider.openAiApi.id, reason: 'the AI last talked with');
+      expect(await shown(after), ['My flight leaves on Friday', 'Noted.']);
+
+      await say(after, 'When was that again?', 'On Friday.');
+      expect(asked(provider).first, 'My flight leaves on Friday');
+      expect(await shown(after), hasLength(4));
+      expect(((await post(after, {'action': 'threads'}))['threads'] as List), hasLength(1));
+    });
+
+    test('leaving for the start screen and choosing the same AI comes back to it', () async {
+      final direct = await signedIn([router, openAi]);
+      direct.select(DirectProvider.openRouter.id);
+      await say(direct, 'Plan the trip', 'Where to?');
+      direct.select(null);
+      expect(direct.describe()['agent'], isNull);
+      expect(await shown(direct), isEmpty);
+
+      final value = direct.select(DirectProvider.openRouter.id).value! as Map;
+      expect(value['resumed'], isTrue, reason: 'the page reads it at once');
+      expect(await shown(direct), ['Plan the trip', 'Where to?']);
+    });
+
+    test('each AI keeps its own conversation: changing the AI hands nothing over', () async {
+      final direct = await signedIn([router, openAi]);
+      direct.select(DirectProvider.openRouter.id);
+      await say(direct, 'For the first AI', 'Yes.');
+
+      final other = direct.select(DirectProvider.openAiApi.id).value! as Map;
+      expect(other, isNot(contains('resumed')));
+      expect(await shown(direct), isEmpty);
+      await say(direct, 'For the second AI', 'Yes.');
+      expect(asked(provider), ['For the second AI']);
+
+      direct.select(DirectProvider.openRouter.id);
+      expect(await shown(direct), ['For the first AI', 'Yes.']);
+    });
+
+    test('a new conversation is new, and one left without a word gives way to the last one', () async {
+      final direct = await signedIn([router]);
+      direct.select(DirectProvider.openRouter.id);
+      await say(direct, 'An older subject', 'Yes.');
+      await post(direct, {'action': 'newThread'});
+      expect(await shown(direct), isEmpty);
+      expect(await shown(await restart()), ['An older subject', 'Yes.']);
+
+      await say(direct, 'A newer subject', 'Yes.');
+      expect(asked(provider), ['A newer subject']);
+      expect(await shown(await restart()), ['A newer subject', 'Yes.']);
+    });
+
+    test('one opened from the history is the one that comes back', () async {
+      final direct = await signedIn([router]);
+      direct.select(DirectProvider.openRouter.id);
+      await say(direct, 'First', 'One.');
+      final first = ((await post(direct, {'action': 'threads'}))['threads'] as List).single['id'];
+      now = now.add(const Duration(hours: 1));
+      await post(direct, {'action': 'newThread'});
+      await say(direct, 'Second', 'Two.');
+      await post(direct, {'action': 'openThread', 'id': first});
+      await settle();
+      expect(await shown(await restart()), ['First', 'One.']);
+    });
+
+    test('a deleted or cleared conversation never comes back, an undone delete does', () async {
+      final direct = await signedIn([router]);
+      direct.select(DirectProvider.openRouter.id);
+      await say(direct, 'Delete me', 'Yes.');
+      final id = ((await post(direct, {'action': 'threads'}))['threads'] as List).single['id'];
+      await post(direct, {'action': 'deleteThread', 'id': id});
+      await settle();
+      expect(await shown(await restart()), isEmpty);
+      await post(direct, {'action': 'restoreThread', 'id': id});
+      await settle();
+      expect(await shown(await restart()), ['Delete me', 'Yes.']);
+      await post(direct, {'action': 'clearThread'});
+      await settle();
+      expect(await shown(await restart()), isEmpty);
+    });
+
+    test('a question the app was closed on is still there, and the next one goes out with it', () async {
+      final direct = await signedIn([router]);
+      direct.select(DirectProvider.openRouter.id);
+      provider.replies.add([hold]);
+      await post(direct, {'action': 'send', 'text': 'Asked just before closing'});
+      await provider.waitFor(1);
+      await settle();
+
+      final after = await restart();
+      expect(await shown(after), ['Asked just before closing']);
+      await say(after, 'Are you there?', 'Yes.');
+      // A server that wants the two sides to take turns still gets that.
+      expect(asked(provider), ['Asked just before closing\n\nAre you there?']);
+      expect(await shown(after), ['Asked just before closing', 'Are you there?', 'Yes.']);
+      provider.release();
+    });
+  });
+
+  group('a conversation that goes on for days stays whole', () {
+    test('leaving in the middle of an answer keeps what had arrived', () async {
+      final direct = await signedIn([router]);
+      direct.select(DirectProvider.openRouter.id);
+      provider.replies.add([
+        chat({'content': 'The first half'}),
+        hold,
+        ...chatText(' and the rest'),
+      ]);
+      await post(direct, {'action': 'send', 'text': 'Tell me something long'});
+      await readUntil(direct, (page) => page['live'] == 'The first half');
+      direct.select(null);
+      await settle();
+      provider.release();
+
+      direct.select(DirectProvider.openRouter.id);
+      expect(await shown(direct), ['Tell me something long', 'The first half']);
+      expect(await shown(await restart()), ['Tell me something long', 'The first half']);
+    });
+
+    test('after a pause the model is told when a message was sent, and the person sees only their words', () async {
+      final direct = await signedIn([router]);
+      direct.select(DirectProvider.openRouter.id);
+      await say(direct, 'Good morning', 'Good morning.');
+      now = now.add(const Duration(minutes: 5));
+      await say(direct, 'Right after', 'Yes.');
+      expect(asked(provider), ['Good morning', 'Right after'], reason: 'the conversation began with its own time');
+
+      now = DateTime(2026, 12, 24, 18, 5);
+      final after = await restart();
+      await say(after, 'What is left for tomorrow?', 'Nothing.');
+      const sent = '[Sent Thursday 2026-12-24 18:05]\nWhat is left for tomorrow?';
+      expect(asked(provider), ['Good morning', 'Right after', sent]);
+      now = now.add(const Duration(minutes: 1));
+      await say(after, 'Thanks', 'Sure.');
+      expect(asked(provider), ['Good morning', 'Right after', sent, 'Thanks'], reason: 'the same words every time');
+      expect(await shown(after), isNot(contains(startsWith('['))));
+    });
+
+    test('a conversation keeps its earlier lines on the phone while the model gets a bounded part', () async {
+      final direct = await signedIn([router]);
+      direct.select(DirectProvider.openRouter.id);
+      for (var i = 0; i < 60; i++) {
+        // A summary of the earlier part, when it is due, takes the first.
+        provider.replies
+          ..clear()
+          ..addAll([chatText('Answer $i'), chatText('Answer $i')]);
+        await post(direct, {'action': 'send', 'text': 'Question $i'});
+        await settled(direct);
+        now = now.add(const Duration(minutes: 1));
+      }
+      provider.replies.clear();
+      await settle();
+      final after = await restart();
+      expect(await shown(after), hasLength(120));
+      expect((await shown(after)).first, 'Question 0');
+      await say(after, 'And now?', 'Now.');
+      expect(asked(provider).length, lessThanOrEqualTo(AssistantThreadStore.replayEntries ~/ 2 + 1));
+    });
+  });
+
+  group('a conversation never follows the person to another account or server', () {
+    test('another address of the same kind of server starts afresh', () async {
+      final direct = await signedIn([server('https://one.example.com/v1'), router]);
+      direct.select(DirectProvider.custom.id);
+      final book = await AssistantThreadStore(vault).load();
+      expect(book.threads, isEmpty);
+      // The answer does not matter here: the question is what is kept.
+      await direct.apply({'action': 'send', 'key': direct.key, 'text': 'Only for my own server'});
+      await settle();
+      expect((await restart()).describe()['agent'], DirectProvider.custom.id);
+
+      // Changed while another AI is on screen: no open conversation says so.
+      direct.select(DirectProvider.openRouter.id);
+      await direct.connect(server('https://two.example.com/v1'));
+      direct.select(DirectProvider.custom.id);
+      expect(await shown(direct), isEmpty);
+      expect(await shown(await restart()), isEmpty);
+    });
+
+    test('native Google goes on only with a conversation of the same Google account', () async {
+      OAuthCredential google(String account) => OAuthCredential(
+        provider: DirectProvider.googleGemini,
+        accessToken: secret,
+        accountId: account,
+        project: 'example-project',
+        clientId: 'client.apps.example.com',
+        scopes: const ['https://www.googleapis.com/auth/generative-language.retriever'],
+        nativeGoogle: true,
+      );
+      final direct = await signedIn([google('account-one')]);
+      direct.select(DirectProvider.googleGemini.id);
+      await direct.apply({'action': 'send', 'key': direct.key, 'text': 'Seen by account one'});
+      await settle();
+      expect(await shown(await restart()), ['Seen by account one']);
+      await direct.connect(google('account-two'));
+      await settle();
+      final other = await restart();
+      other.select(DirectProvider.googleGemini.id);
+      expect(await shown(other), isEmpty);
+    });
+
+    test('signing in again goes on with the same key and starts afresh with another', () async {
+      final direct = await signedIn([router]);
+      direct.select(DirectProvider.openRouter.id);
+      await say(direct, 'Said with the first key', 'Yes.');
+      await direct.disconnect(DirectProvider.openRouter);
+      await settle();
+      final after = await restart();
+      expect(after.describe()['agent'], isNull);
+      await after.connect(router);
+      after.select(DirectProvider.openRouter.id);
+      expect(await shown(after), ['Said with the first key', 'Yes.']);
+      after.leave();
+
+      // The key is replaced while nothing is on screen, and the app closes at once.
+      await after.connect(const OAuthCredential(provider: DirectProvider.openRouter, accessToken: 'sk-example-another'));
+      final other = await restart();
+      expect(await shown(other), isEmpty);
+      expect(((await post(other, {'action': 'threads'}))['threads'] as List), hasLength(1), reason: 'it is in the history');
+    });
+
+    test('a server changed as the app closed never gets the chat of the one before', () async {
+      final direct = await signedIn([server('https://one.example.com/v1')]);
+      direct.select(DirectProvider.custom.id);
+      await direct.apply({'action': 'send', 'key': direct.key, 'text': 'Only for my own server'});
+      await settle();
+      // The new address reached the keychain and nothing after it did.
+      await OAuthCredentialStore(vault).save(server('https://two.example.com/v1'));
+      final after = await restart();
+      expect(after.describe()['agent'], DirectProvider.custom.id);
+      expect(await shown(after), isEmpty);
+    });
+
+    test('a chat taken on by another AI is no longer the first one\'s to go on with', () async {
+      final direct = await signedIn([router, openAi]);
+      direct.select(DirectProvider.openRouter.id);
+      await say(direct, 'Told to the first', 'Yes.');
+      final id = ((await post(direct, {'action': 'threads'}))['threads'] as List).single['id'];
+      direct.select(DirectProvider.openAiApi.id);
+      await post(direct, {'action': 'openThread', 'id': id});
+      await say(direct, 'Told to the second', 'Yes.');
+
+      direct.select(DirectProvider.openRouter.id);
+      expect(await shown(direct), isEmpty);
+      await say(direct, 'Hello again', 'Yes.');
+      expect(asked(provider), ['Hello again']);
+      direct.select(DirectProvider.openAiApi.id);
+      expect(await shown(direct), hasLength(4));
+    });
+  });
+
+  test('conversations the phone could not read at the start are not written over', () async {
+    final before = await signedIn([router]);
+    before.select(DirectProvider.openRouter.id);
+    await say(before, 'Kept from before', 'Yes.');
+
+    vault.failRead = true;
+    final direct = await restart();
+    vault.failRead = false;
+    await direct.connect(router);
+    direct.select(DirectProvider.openRouter.id);
+    await say(direct, 'Written since', 'Yes.');
+    final kept = await AssistantThreadStore(vault).load();
+    expect(kept.threads.map((one) => one.title), unorderedEquals(['Kept from before', 'Written since']));
+    expect(((await post(direct, {'action': 'threads'}))['threads'] as List), hasLength(2));
+  });
+
+  test('the conversation an AI has open is not the one dropped to make room', () async {
+    final direct = await signedIn([router, openAi]);
+    direct.select(DirectProvider.openAiApi.id);
+    await say(direct, 'Open since long ago', 'Yes.');
+    direct.select(DirectProvider.openRouter.id);
+    for (var i = 0; i < AssistantThreadStore.maxThreads + 2; i++) {
+      now = now.add(const Duration(minutes: 1));
+      await post(direct, {'action': 'newThread'});
+      await say(direct, 'Another subject $i', 'Yes.');
+    }
+    expect(((await post(direct, {'action': 'threads'}))['threads'] as List), hasLength(AssistantThreadStore.maxThreads));
+    final after = await restart();
+    after.select(DirectProvider.openAiApi.id);
+    expect(await shown(after), ['Open since long ago', 'Yes.']);
+  });
+
+  test('a deleted chat brought back is the open one again', () async {
+    final direct = await signedIn([router]);
+    direct.select(DirectProvider.openRouter.id);
+    await say(direct, 'Deleted by mistake', 'Yes.');
+    final id = ((await post(direct, {'action': 'threads'}))['threads'] as List).single['id'];
+    await post(direct, {'action': 'deleteThread', 'id': id});
+    await say(direct, 'Said in between', 'Yes.');
+    await post(direct, {'action': 'restoreThread', 'id': id});
+    await settle();
+    expect(await shown(direct), ['Deleted by mistake', 'Yes.']);
+    expect(await shown(await restart()), ['Deleted by mistake', 'Yes.']);
+  });
+
+  test('one the person ended, or left for the PC, does not open by itself', () async {
+    final direct = await signedIn([router, openAi]);
+    direct.select(DirectProvider.openRouter.id);
+    await say(direct, 'Until later', 'Yes.');
+    await post(direct, {'action': 'select', 'agent': null});
+    await settle();
+    final after = await restart();
+    expect(after.describe()['agent'], isNull);
+    after.resume();
+    expect(after.describe()['agent'], isNull);
+    after.select(DirectProvider.openRouter.id);
+    expect(await shown(after), ['Until later', 'Yes.'], reason: 'it is there when chosen again');
+  });
+
+  test('a book from before this one was kept opens on the newest conversation its account wrote', () async {
+    final before = await signedIn([
+      const OAuthCredential(provider: DirectProvider.openAiApi, accessToken: secret, accountId: 'account-one'),
+      router,
+    ]);
+    before.select(DirectProvider.openAiApi.id);
+    for (final words in ['An older one', 'Written before the update']) {
+      await post(before, {'action': 'newThread'});
+      await before.apply({'action': 'send', 'key': before.key, 'text': words});
+      now = now.add(const Duration(minutes: 1));
+    }
+    await settle();
+    final old = jsonDecode(vault.data[AssistantThreadStore.key]!) as Map
+      ..remove('agent')
+      ..remove('open');
+    for (final thread in old['threads'] as List) {
+      (thread as Map)
+        ..remove('agent')
+        ..remove('account');
+    }
+    vault.data[AssistantThreadStore.key] = jsonEncode(old);
+
+    final after = await restart();
+    expect(after.describe()['agent'], DirectProvider.openAiApi.id);
+    expect(await shown(after), ['Written before the update']);
+    await post(after, {'action': 'clearThread'});
+    await settle();
+    expect(await shown(await restart()), isEmpty, reason: 'clearing it brings no older one up');
+  });
+
+  group('the app opens on the conversation', () {
+    /// The app opened again on what this phone keeps, [pc] when it is paired.
+    Future<Rig> open({bool pc = false}) async {
+      final rig = Rig(saved: {...vault.data, if (pc) PairingStore.key: savedRecord()}, direct: build);
+      addTearDown(rig.controller.dispose);
+      await rig.controller.start();
+      return rig;
+    }
+
+    /// The assistant as the first board hands it to the page.
+    Future<Map> assistant(Rig rig) async {
+      rig.scripts.clear();
+      final phase = rig.controller.phase;
+      final session = phase is Paired ? phase.session : (phase as Standalone).session;
+      final bridge = rig.controller.attachPage(session, rig.run);
+      for (final (id, path) in const ['/api/status', '/api/panes'].indexed) {
+        bridge.receive(jsonEncode({'id': id + 1, 'method': 'GET', 'path': path}));
+        if (phase is Paired) {
+          rig.links.last.calls.last.answer.complete((
+            status: 200,
+            value: id == 0 ? status() : {'workVersion': 2, 'now': 10, 'panes': const <Object>[], 'assistant': null},
+          ));
+        }
+        await settle();
+      }
+      return ((replies(rig.scripts).last[2]! as Map)['assistant']) as Map;
+    }
+
+    test('from the start screen, with several AIs signed in, it is the last one used', () async {
+      final before = await signedIn([router, openAi]);
+      before.select(DirectProvider.openAiApi.id);
+      await say(before, 'Keep this one', 'Yes.');
+
+      final rig = await open();
+      final app = rig.controller;
+      if (app.phase is Start) app.openStandalone();
+      expect((await assistant(rig))['agent'], DirectProvider.openAiApi.id);
+      expect(await shown(app.direct!), ['Keep this one', 'Yes.']);
+
+      app.closeStandalone();
+      app.openStandalone();
+      expect((await assistant(rig))['agent'], DirectProvider.openAiApi.id);
+      expect(await shown(app.direct!), ['Keep this one', 'Yes.']);
+    });
+
+    test('beside a PC too, unless the person left it for the PC', () async {
+      final before = await signedIn([router, openAi]);
+      before.select(DirectProvider.openRouter.id);
+      await say(before, 'Said on the phone', 'Yes.');
+
+      var rig = await open(pc: true);
+      expect((await assistant(rig))['agent'], DirectProvider.openRouter.id);
+      expect(await shown(rig.controller.direct!), ['Said on the phone', 'Yes.']);
+      expect(rig.links.single.calls.map((call) => call.path), isNot(contains('/api/assistant')));
+
+      // Choosing the PC's assistant ends the phone's with this same call.
+      before.select(null);
+      await settle();
+      rig = await open(pc: true);
+      expect((await assistant(rig))['agent'], isNull);
+    });
+
+    test('a keychain locked at the start is read again with the retry', () async {
+      final before = await signedIn([router, openAi]);
+      before.select(DirectProvider.openRouter.id);
+      await say(before, 'Said before', 'Yes.');
+
+      final rig = Rig(saved: vault.data, direct: build);
+      addTearDown(rig.controller.dispose);
+      rig.vault.failRead = true;
+      await rig.controller.start();
+      expect((rig.controller.phase as Start).notice, Notice.storeBusy);
+      rig.vault.failRead = false;
+      await rig.controller.retryLoad();
+      if (rig.controller.phase is Start) rig.controller.openStandalone();
+      expect(await shown(rig.controller.direct!), ['Said before', 'Yes.']);
+    });
+
+    testWidgets('a keychain that never answers does not keep the app from opening', (tester) async {
+      final rig = Rig(direct: (_) => build(StuckVault()));
+      addTearDown(rig.controller.dispose);
+      unawaited(rig.controller.start());
+      await tester.pump(const Duration(seconds: 2));
+      expect(rig.controller.phase, isA<Loading>());
+      await tester.pump(const Duration(seconds: 2));
+      expect(rig.controller.phase, isA<Start>());
+    });
+  });
+}
+
+class StuckVault extends FakeVault {
+  @override
+  Future<String?> read(String key) => Completer<String?>().future;
+}

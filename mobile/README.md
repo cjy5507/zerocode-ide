@@ -108,6 +108,11 @@ the file after two missed updates.
 - On the welcome screen, choose a provider. A successful sign-in opens
   the conversation. A saved account opens in one tap. **Back to start**
   leaves the credentials on this phone.
+- Opening the app or an account again goes on with the conversation you
+  left there. Each account keeps its own, so changing the AI hands nothing
+  over. Another key, account or server address starts a new conversation.
+  The phone keeps the newest 200 messages of a conversation. The model
+  receives the recent ones and a summary of the rest.
 - **On this phone:** sign in or add an API key. These accounts work even
   when the paired PC is offline. Use **Work** to control PC tasks.
 - **On the paired PC:** after QR pairing and approval on the PC, open the

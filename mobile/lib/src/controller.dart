@@ -335,6 +335,11 @@ class AppController extends ChangeNotifier {
   }
 
   Future<void> _load() async {
+    // The first screen goes on with the last conversation, so the phone's own
+    // are read before it. A keychain that hangs does not keep the PC waiting.
+    try {
+      await _direct?.load().timeout(const Duration(seconds: 3));
+    } catch (_) {}
     final SavedPairing? saved;
     try {
       saved = await _locked(_store.load);
@@ -418,6 +423,7 @@ class AppController extends ChangeNotifier {
     _direct.setPcDelegator(null);
     _direct.setPcTaskHandlers(workspaces: null, startTask: null);
     _direct.setPhoneCuDriver(read: null, launch: null, act: null, stop: null);
+    _direct.resume();
     // There is nothing to choose when the phone has exactly one login.
     final providers = _direct.credentials.keys;
     if (providers.length == 1 && _direct.agent == null) _direct.select(providers.single.id);
@@ -435,7 +441,7 @@ class AppController extends ChangeNotifier {
     _session++;
     _bridge?.close();
     _bridge = null;
-    _direct?.select(null);
+    _direct?.leave();
   }
 
   /// Back to the start from the camera or from a pairing; a pairing still
@@ -532,6 +538,7 @@ class AppController extends ChangeNotifier {
     _line = _Line(link);
     _compatible = null;
     _session++;
+    _direct?.resume();
     _enter(held ? Reapproval(_session) : Paired(_session, PcRoute.connecting));
   }
 
@@ -1666,7 +1673,7 @@ class AppController extends ChangeNotifier {
     _direct?.setPcDelegator(null);
     _direct?.setPcTaskHandlers(workspaces: null, startTask: null);
     _direct?.setPhoneCuDriver(read: null, launch: null, act: null, stop: null);
-    _direct?.select(null);
+    _direct?.leave();
   }
 
   void _closeSession() {

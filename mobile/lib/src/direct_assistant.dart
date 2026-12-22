@@ -176,12 +176,30 @@ class ToolResult {
 /// reply as the provider sent it (replayed unchanged, thinking blocks and
 /// signatures included), or the tools' results.
 class ChatTurn {
-  const ChatTurn.user(this.text, {this.photo, this.teamLead}) : role = 'user', calls = const [], raw = null, results = const [];
+  const ChatTurn.user(this.text, {this.photo, this.teamLead, this.at})
+    : role = 'user',
+      calls = const [],
+      raw = null,
+      results = const [];
 
-  const ChatTurn.assistant(this.text, this.calls, this.raw) : role = 'assistant', teamLead = null, photo = null, results = const [];
+  const ChatTurn.assistant(this.text, this.calls, this.raw)
+    : role = 'assistant',
+      at = null,
+      teamLead = null,
+      photo = null,
+      results = const [];
 
-  const ChatTurn.tools(this.results) : role = 'tool', teamLead = null, text = '', photo = null, calls = const [], raw = null;
+  const ChatTurn.tools(this.results)
+    : role = 'tool',
+      at = null,
+      teamLead = null,
+      text = '',
+      photo = null,
+      calls = const [],
+      raw = null;
 
+  /// When the person sent it, in milliseconds.
+  final int? at;
   final String role;
   final String? teamLead;
   final String text;
@@ -1645,6 +1663,7 @@ class DirectAssistantService extends ChangeNotifier {
     final threads = _threads;
     if (threads != null) _book = await threads.load();
     _book.profiles = _book.profiles.only(_credentials.keys);
+    _findOpen();
     await _mail?.load();
     try {
       await _memory?.load();
@@ -1674,6 +1693,27 @@ class DirectAssistantService extends ChangeNotifier {
       _imapPassword = null;
     }
     notifyListeners();
+  }
+
+  /// Back to the account last talked with and its conversation, unless one
+  /// is on screen already.
+  void resume() {
+    if (_agent == null && _book.agent != null) select(_book.agent);
+  }
+
+  // A book kept before it said what was open: the newest conversation an
+  // account alone wrote says it.
+  void _findOpen() {
+    if (_book.agent != null) return;
+    for (final thread in [..._book.threads]..sort((a, b) => b.at.compareTo(a.at))) {
+      for (final provider in _credentials.keys) {
+        if (thread.owner == null || thread.owner != _threadOwner(thread, provider)) continue;
+        _book.agent ??= provider.id;
+        if (_book.open.containsKey(provider.id)) continue;
+        _book.open[provider.id] = thread.id;
+        thread.account = _accountOf(thread, provider);
+      }
+    }
   }
 
   void _persist() {
@@ -1770,7 +1810,7 @@ class DirectAssistantService extends ChangeNotifier {
     final changedGoogle =
         saved.provider == DirectProvider.googleGemini && previous != null && !_sameAuth(previous, saved);
     if ((switchedEndpoint || changedGoogle) && _agent == saved.provider) {
-      select(null);
+      leave();
     } else if (_agent == saved.provider && (previous == null || previous.accessToken != saved.accessToken)) {
       _clearStorage();
       _invalidateAppAccess();
@@ -1792,7 +1832,7 @@ class DirectAssistantService extends ChangeNotifier {
       _listed.remove(roadOf(credential));
     }
     _releasePhoneCuTurnLease();
-    if (_agent == provider) select(null);
+    if (_agent == provider) leave();
     if (credential != null) unawaited(flows.revoke(credential));
     notifyListeners();
   }
@@ -2515,11 +2555,14 @@ class DirectAssistantService extends ChangeNotifier {
       case 'threads':
         return _ok(null, {'threads': _threadList()});
       case 'newThread':
-        return select(_agent?.id);
+        _begin(_blank());
+        return _ok(null, {..._access(), ..._teamDirectory()});
       case 'openThread':
         final thread = _book.threads.where((one) => one.id == body['id']).firstOrNull;
         if (thread == null) return _refuse('thread-gone');
         _begin(thread);
+        _keepOpen();
+        _persist();
         return _ok(null);
       case 'deleteThread':
         return _deleteThread(body['id']);
@@ -2527,7 +2570,7 @@ class DirectAssistantService extends ChangeNotifier {
         return _restoreThread(body['id']);
       case 'clearThread':
         _book.threads.remove(_thread);
-        _begin(AssistantThread(id: _token(), at: _now));
+        _begin(_blank());
         _persist();
         return _ok(null);
     }
@@ -2575,7 +2618,7 @@ class DirectAssistantService extends ChangeNotifier {
     final open = thread == _thread;
     _book.threads.remove(thread);
     _deleted = (thread: thread, open: open);
-    if (open) _begin(AssistantThread(id: _token(), at: _now));
+    if (open) _begin(_blank());
     _persist();
     return _ok(null, {'threads': _threadList()});
   }
@@ -2585,24 +2628,43 @@ class DirectAssistantService extends ChangeNotifier {
     if (deleted == null || deleted.thread.id != id) return _refuse('thread-gone');
     _deleted = null;
     if (deleted.thread.log.isNotEmpty) _book.threads.add(deleted.thread);
-    if (deleted.open) _begin(deleted.thread);
+    if (deleted.open) {
+      _begin(deleted.thread);
+      _keepOpen();
+    }
     _persist();
     return _ok(null, {'threads': _threadList()});
   }
 
   // Stable across a native token refresh, scoped to this thread and
   // account. Never use a bearer token, mail address or display name.
-  String? _threadOwner(AssistantThread thread) {
-    final account = _credentials[_agent];
+  String? _threadOwner(AssistantThread thread, [DirectProvider? provider]) {
+    final account = _credentials[provider ?? _agent];
     if (account == null || (account.accountId ?? '').isEmpty) return null;
     return sha256.convert(utf8.encode(jsonEncode([
       thread.id, account.provider.id, account.isNativeGoogle, account.accountId, account.project, account.clientId,
     ]))).toString();
   }
 
+  bool _sameOwner(AssistantThread thread) => thread.owner != null && thread.owner == _threadOwner(thread);
+
+  // Unlike the owner it names every kind of sign-in, so a key stands for
+  // itself; the hash stays in the keychain, beside the key. Signing in again
+  // or refreshing a token changes nothing, another key or server does.
+  String? _accountOf(AssistantThread thread, DirectProvider? provider) {
+    final account = _credentials[provider];
+    if (account == null) return null;
+    return sha256.convert(utf8.encode(jsonEncode([
+      thread.id, account.provider.id, account.isNativeGoogle, account.baseUrl, account.project, account.clientId,
+      account.accountId ?? account.refreshToken ?? account.accessToken,
+    ]))).toString();
+  }
+
   /// [thread] on screen from here: the stream and any card of the one
   /// before end, and the page reads it again from its start.
   void _begin(AssistantThread thread) {
+    // What an answer had come to stays with the conversation it was for.
+    if (_status == 'working') _cancel();
     _stopRun();
     _guest = null;
     _sessionAllowedMcp.clear();
@@ -2622,7 +2684,7 @@ class DirectAssistantService extends ChangeNotifier {
     _styleChange = null;
     _evidence = WebEvidence();
     _history.clear();
-    final sameOwner = thread.owner != null && thread.owner == _threadOwner(thread);
+    final sameOwner = _sameOwner(thread);
     // Older and foreign threads may contain private phone readouts.
     // Native Google can resume only text its account has already seen.
     final replay = !_localResults || sameOwner;
@@ -2631,9 +2693,9 @@ class DirectAssistantService extends ChangeNotifier {
     if (replay) {
       for (var i = thread.covered; i < thread.log.length; i++) {
         final entry = thread.log[i];
-        if (entry.containsKey('via')) continue;
+        if (entry.containsKey('via') || _history.isEmpty && entry['role'] != 'user') continue;
         _history.add(entry['role'] == 'user'
-            ? ChatTurn.user(entry['text']! as String, teamLead: entry['teamLead'] as String?)
+            ? ChatTurn.user(entry['text']! as String, teamLead: entry['teamLead'] as String?, at: entry['at'] as int?)
             : ChatTurn.assistant(thread.replyAt(i, sameOwner: sameOwner), const [], null));
       }
     }
@@ -2647,17 +2709,49 @@ class DirectAssistantService extends ChangeNotifier {
     _bump();
   }
 
-  /// A new conversation with [agent] (none when null): the one before, its
-  /// stream and any card waiting in it end here.
+  AssistantThread _blank() => AssistantThread(id: _token(), at: _now);
+
+  /// What [_agent] left open, when the same account wrote it last: another
+  /// one, or another server, never gets the chat of the one before. Native
+  /// Google resumes only text its account has already seen.
+  AssistantThread? _leftOpen() {
+    final thread = _book.threads.where((one) => one.id == _book.open[_agent?.id]).firstOrNull;
+    if (thread == null || thread.account != _accountOf(thread, _agent)) return null;
+    return _localResults && !_sameOwner(thread) ? null : thread;
+  }
+
+  void _keepOpen() {
+    final agent = _agent;
+    if (agent == null) return;
+    _book.agent = agent.id;
+    _book.open[agent.id] = _thread.id;
+  }
+
+  /// The person chose [agent], or none (null): it ended here, or the PC's
+  /// assistant takes over. Each account goes on with its own conversation:
+  /// changing the AI hands the new one nothing of the old.
   Reply select(Object? agent) {
     final provider = DirectProvider.byId(agent);
     if (agent != null && (provider == null || !_credentials.containsKey(provider))) {
       return _refuse('assistant-unavailable');
     }
+    _show(provider);
+    final chosen = provider?.id ?? '';
+    if (_book.agent != chosen) {
+      _book.agent = chosen;
+      _persist();
+    }
+    return _ok(null, {..._access(), ..._teamDirectory(), if (_log.isNotEmpty) 'resumed': true});
+  }
+
+  /// Off the screen for now, as on the way to the start: [resume] comes back.
+  void leave() => _show(null);
+
+  // What was on screen ends here, its stream and any card with it.
+  void _show(DirectProvider? provider) {
     if (provider != _agent) _resetScreenTarget();
     _agent = provider;
-    _begin(AssistantThread(id: _token(), at: _now));
-    return _ok(null, {..._access(), ..._teamDirectory()});
+    _begin(_leftOpen() ?? _blank());
   }
 
   /// The words a conversation begins with, fixed at its first message: the
@@ -3743,7 +3837,7 @@ class DirectAssistantService extends ChangeNotifier {
       // Isolate the screen task from the owner's chat, even for the owner.
       guest ??= provider;
     }
-    final question = ChatTurn.user(words, photo: photo as String?, teamLead: team?.lead.id);
+    final question = ChatTurn.user(words, photo: photo as String?, teamLead: team?.lead.id, at: _now);
     final guestTurns = guest != null && team == null && screen == null ? _guestTurns(guest, question) : null;
     _team = team;
     _guest = guest;
@@ -3757,6 +3851,8 @@ class DirectAssistantService extends ChangeNotifier {
     // Turn 1 fixes the conversation's words; it joins the kept list.
     if (!_localResults) _thread.system ??= _frozenSystem();
     if (!_book.threads.contains(_thread)) _book.threads.add(_thread);
+    _keepOpen();
+    _thread.account = _accountOf(_thread, _agent);
     _thread.at = _now;
     final owner = _threadOwner(_thread);
     if (_log.isEmpty) {
@@ -4066,7 +4162,7 @@ class DirectAssistantService extends ChangeNotifier {
   // its signed call or discard the current request and the exchange before it.
   int _cut({bool overflow = false}) {
     const budget = AssistantThreadStore.replayBytes;
-    const entries = AssistantThreadStore.maxEntries;
+    const entries = AssistantThreadStore.replayEntries;
     var bytes = utf8.encode(_brief).length;
     var cut = 0;
     var users = 0;
@@ -4154,8 +4250,43 @@ class DirectAssistantService extends ChangeNotifier {
     _bump();
   }
 
+  static const _days = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
+
+  /// The first words after a pause say when they were sent: a conversation
+  /// goes on for days, and its opening fixed only the time it began. The same
+  /// message reads the same in every request, so a provider's cache holds.
+  void _markPauses(List<ChatTurn> turns) {
+    var before = _log.firstOrNull?['at'] as int?;
+    for (var i = 0; i < turns.length; i++) {
+      final turn = turns[i];
+      final at = turn.at;
+      if (at == null) continue;
+      if (before != null && at - before >= const Duration(minutes: 30).inMilliseconds) {
+        final sent = DateTime.fromMillisecondsSinceEpoch(at);
+        turns[i] = ChatTurn.user(
+          '[Sent ${_days[sent.weekday - 1]} ${sent.toIso8601String().substring(0, 16).replaceFirst('T', ' ')}]\n'
+          '${turn.text}',
+          photo: turn.photo,
+        );
+      }
+      before = at;
+    }
+  }
+
   List<ChatTurn> _turnsForRequest() {
-    final copy = List<ChatTurn>.of(_history);
+    final marked = List<ChatTurn>.of(_history);
+    _markPauses(marked);
+    // A question that never got its answer goes out with the next one: some
+    // servers insist that the two sides take turns.
+    final copy = <ChatTurn>[];
+    for (final turn in marked) {
+      final before = copy.lastOrNull;
+      if (turn.role == 'user' && before?.role == 'user' && (before!.photo == null || turn.photo == null)) {
+        copy.last = ChatTurn.user('${before.text}\n\n${turn.text}', photo: before.photo ?? turn.photo);
+      } else {
+        copy.add(turn);
+      }
+    }
     if (_brief.isNotEmpty && copy.isNotEmpty && copy.first.role == 'user') {
       final first = copy.first;
       copy[0] = ChatTurn.user(
