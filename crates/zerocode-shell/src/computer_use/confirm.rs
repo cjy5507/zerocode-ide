@@ -172,6 +172,11 @@ pub fn held_on_this_walk() -> Option<Value> {
     ))
 }
 
+/// [`holding`] for a press made on the thread that asks for it.
+pub fn holding_here<T>(held: Policy, step: impl FnOnce() -> T) -> T {
+    HELD.sync_scope(held, step)
+}
+
 /// What the person said, or did not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]

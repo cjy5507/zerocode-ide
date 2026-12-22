@@ -5774,20 +5774,7 @@ pub(super) fn run_goal(
         report["kind"] = serde_json::json!("walk");
         report["at_epoch_ms"] = serde_json::json!(now_epoch_ms());
         ended(report);
-        if let Some(dir) = dir {
-            tauri::async_runtime::block_on(evidence_runtime::written());
-            if let Err(why) = computer_use::report::write(dir) {
-                eprintln!("walk: the report was not written: {why}");
-            }
-        }
-        if command.json {
-            computer_said(format!(
-                "{}\n",
-                serde_json::json!({ "ok": true, "result": value })
-            ))
-        } else {
-            computer_said(format!("{}\n", goal_text(&value)))
-        }
+        goal_answer(command.json, &value)
     };
     // A stopped operator refuses a walk exactly as it refuses one press.
     if let Some(door) = refused_at_the_door(command) {
@@ -6010,6 +5997,25 @@ impl computer_use::errand::desk::Snapshots for AvdSnapshots {
         if let Err(why) = self.drive(crate::emulator::AvdSnapshot::Delete, name) {
             eprintln!("walk: a fork's snapshot was left on the device: {why}");
         }
+    }
+}
+
+/// A walk's answer to whoever ran it. In words, one that did not arrive fails
+/// its command, so a plan written as `walk … && walk …` stops at the goal it
+/// missed — its words said as a refusal's, the only ones a failed command
+/// carries back; in JSON it answers, and `reached` says it.
+pub(super) fn goal_answer(json: bool, said: &serde_json::Value) -> zerocode_hookd::TeamAnswer {
+    use zerocode_core::computer_use::walk_words::REACHED;
+    if json {
+        return computer_said(format!(
+            "{}\n",
+            serde_json::json!({ "ok": true, "result": said })
+        ));
+    }
+    if said[REACHED] == serde_json::Value::Bool(true) {
+        computer_said(format!("{}\n", goal_text(said)))
+    } else {
+        computer_refused(goal_text(said))
     }
 }
 
@@ -10921,6 +10927,30 @@ pub(super) fn found_answer(
     }
 }
 
+/// The look a press by name (`click --text`) is found on, made by the door's
+/// own `marks` where the tab stands as its agent left it (`admits_a_name`):
+/// its agent sends one command, and the press is proved against that look as
+/// any press by number is. The refusal, when there is no look to press on.
+async fn look_for_name(
+    app: &AppHandle,
+    argv: &[String],
+    pane: Option<&str>,
+    expected_revision: Option<u64>,
+) -> Option<zerocode_hookd::TeamAnswer> {
+    let state = app.state::<AppState>();
+    let workspaces = &state.shell_runtime().browser_workspaces;
+    let revision = match workspaces.admits_a_name(&argv[1], pane) {
+        Ok(admitted) => expected_revision.or(admitted),
+        Err(error) => return Some(door_refused(argv, &error)),
+    };
+    let look = ["marks".to_string(), argv[1].clone()];
+    let looked = Box::pin(answer_browser_command(
+        app, &look, pane, revision, &mut None,
+    ))
+    .await;
+    (looked.exit_code != 0).then_some(looked)
+}
+
 pub(super) async fn answer_browser_command(
     app: &AppHandle,
     argv: &[String],
@@ -10981,6 +11011,11 @@ pub(super) async fn answer_browser_command(
             Err(error) => return browser_refused(format!("zerocode-browser: {error}\n")),
             Ok(None) => {}
         }
+    }
+    if zerocode_core::agent_browser::presses_by_name(argv)
+        && let Some(refused) = look_for_name(app, argv, pane, expected_revision).await
+    {
+        return refused;
     }
     let notify_app = app.clone();
     let operation = match label {
@@ -11489,10 +11524,12 @@ async fn dispatch_browser_command(
         // pane's last `marks`, pinned so a moved or changed control is refused;
         // `click <label> --at <x>,<y>` presses a point of the pane's picture,
         // what no look numbers (t-70755: a canvas grid's cell);
+        // `click <label> --text <words> [--nth <n>]` presses the control so
+        // named, by its number on the look the door just made;
         // `--settle-later` answers at once with the page the press changed, its
         // settle finished by the pane's next `marks` (t-9712) — a press that
         // left the legend as it was settles first, as a plain one does (t-9876).
-        ("click", 3) | ("click", 4) | ("click", 5) => {
+        ("click", 3) | ("click", 4) | ("click", 5) | ("click", 6) => {
             use zerocode_core::agent_browser::ClickTarget;
             let pressed = match zerocode_core::agent_browser::parse_click(argv) {
                 Ok(ClickTarget::Css(css)) => {
@@ -11503,6 +11540,9 @@ async fn dispatch_browser_command(
                 }
                 Ok(ClickTarget::At(point)) => {
                     cmd::browser::automate_click_at(app, &state, &argv[1], point).await
+                }
+                Ok(ClickTarget::Named { words, nth }) => {
+                    cmd::browser::automate_click_named(app, &state, &argv[1], &words, nth).await
                 }
                 Ok(ClickTarget::MarkSettleLater(mark)) => {
                     let later =

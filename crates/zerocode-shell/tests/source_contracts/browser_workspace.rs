@@ -541,7 +541,7 @@ fn only_a_refusal_before_dispatch_is_known_to_have_no_effect() {
     }
     let click = arm(
         dispatch,
-        "(\"click\", 3) | (\"click\", 4) | (\"click\", 5) =>",
+        "(\"click\", 3) | (\"click\", 4) | (\"click\", 5) | (\"click\", 6) =>",
         "(\"type\", 4) =>",
     );
     assert_eq!(click.matches("refused_unsent(").count(), 1);
@@ -875,7 +875,7 @@ fn an_executors_refusal_before_its_first_send_keeps_control_and_one_after_it_doe
             "(\"read\", 2) | (\"read\", 3) =>",
         ),
         (
-            "(\"click\", 3) | (\"click\", 4) | (\"click\", 5) =>",
+            "(\"click\", 3) | (\"click\", 4) | (\"click\", 5) | (\"click\", 6) =>",
             "(\"type\", 4) =>",
         ),
         ("(\"fill\", _) =>", "(\"screenshot\", _) =>"),

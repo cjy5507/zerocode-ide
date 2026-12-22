@@ -2687,6 +2687,73 @@ mod session_regrant_tests {
         );
     }
 
+    /// A press by name looks for itself, so it needs no look of its agent's
+    /// on a tab as it opened or as that agent last saw it. On one anything else
+    /// moved it is refused as any change is, and the refusal lifts nothing:
+    /// above all after a press nobody heard the end of, which the door's own
+    /// look would let go out a second time.
+    #[tokio::test]
+    async fn a_press_by_name_looks_for_itself_only_where_its_agent_left_the_tab() {
+        let _hand = crate::tests::computer_desktop_wait::ONE_HAND
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard::lift();
+        let workspaces = regranted();
+        let admitted = |workspaces: &Workspaces| workspaces.admits_a_name(TAB, Some(AGENT));
+        let opened = state(&workspaces, TAB).revision;
+        assert_eq!(admitted(&workspaces), Ok(Some(opened)), "as it opened");
+        let seen = look(&workspaces, TAB).unwrap();
+        input(&workspaces, TAB, "click", seen, Dispatch::Completed).unwrap();
+        assert_eq!(
+            admitted(&workspaces),
+            Ok(Some(seen)),
+            "as its agent last saw it"
+        );
+
+        input(&workspaces, TAB, "click", seen, Dispatch::Uncertain).unwrap();
+        let paused = state(&workspaces, TAB);
+        let refused = admitted(&workspaces);
+        assert!(says(&refused, OBSERVE), "{refused:?}");
+        let stood = state(&workspaces, TAB);
+        assert_eq!(
+            (stood.mode, stood.revision, stood.needs_observation),
+            (Mode::Paused, paused.revision, true),
+            "a name let the unheard press go out again"
+        );
+        let read = look(&workspaces, TAB).unwrap();
+        assert_eq!(
+            admitted(&workspaces),
+            Ok(Some(read)),
+            "its agent has looked"
+        );
+
+        for (tab, moved) in [
+            (workspaces, "workspace_changed: "),
+            (regranted(), "workspace_observation_required: "),
+        ] {
+            person(&tab, TAB, Mode::Human);
+            let held = admitted(&tab);
+            assert!(says(&held, "workspace_person_controlled: "), "{held:?}");
+            hand_back(&tab, TAB, true);
+            let unread = admitted(&tab);
+            assert!(
+                says(&unread, moved),
+                "the person's hand on the tab went unread: {unread:?}"
+            );
+        }
+
+        let other = regranted();
+        assert!(says(
+            &other.admits_a_name(TAB, Some("term-9")),
+            "workspace_owner_mismatch: "
+        ));
+        assert_eq!(
+            other.admits_a_name("browser-person", Some(AGENT)),
+            Ok(None),
+            "a tab that is no work browser has no look to stand by"
+        );
+    }
+
     /// Turned off on its bar, the pause of the agent's change of unknown
     /// outcome is the person's — the agent's look is refused, saying so — a
     /// hand-back by another road leaves it off, and the bar's 「다시 맡기기」

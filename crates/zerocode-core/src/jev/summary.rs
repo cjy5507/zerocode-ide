@@ -274,6 +274,16 @@ pub const SERVER_ERROR_CODE: LedgerKey = LedgerKey {
     also: &[],
 };
 
+/// The quotas a rate limit's refusal says were met, by the provider's own ids
+/// and limits (`…InputTokensPerModelPerMinute=50000`, more than one behind
+/// commas): which of a plan's limits stopped the question, beside the status
+/// [`OUTCOME`] keeps. Never another word of the body. Absent when the refusal
+/// named none, or its body was not read, and on every row written before.
+pub const QUOTA_MET: LedgerKey = LedgerKey {
+    canonical: "quotaMet",
+    also: &[],
+};
+
 /// The model a step of a zo turn ran on, on the step governor's own rows —
 /// never the version that answered anything, which is [`MODEL`]'s alone.
 ///
@@ -373,6 +383,7 @@ pub const LEDGER_KEYS: &[LedgerKey] = &[
     HTTP_VERSION,
     CLIENT_ROUTE,
     SERVER_ERROR_CODE,
+    QUOTA_MET,
 ];
 
 /// The word a row carries when its judgment answered and passed its checks.

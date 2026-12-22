@@ -169,6 +169,43 @@ fn a_press_names_a_number_and_never_a_selector() {
     );
 }
 
+/// Nobody wrote a rescue's press down, so its page holds a control that says
+/// it pays, transfers or deletes as it does a goal walk's. The recorded steps
+/// walked after it are the recording's own and are held no more than before.
+#[test]
+fn a_rescues_press_is_held_by_its_words_and_the_steps_walked_after_it_are_not() {
+    use crate::computer_use::confirm::held_on_this_walk;
+    type Drive<'a> = &'a mut dyn FnMut(RecipeTool, &[String], &[String]) -> TeamAnswer;
+
+    let held = RefCell::new(Vec::new());
+    let mut send = |_: RecipeTool, argv: &[String], _: &[String]| {
+        let told = held_on_this_walk().is_some();
+        held.borrow_mut().push(format!("{} {told}", argv[0]));
+        ok(&marks_answer())
+    };
+    let mut drive: Drive = &mut send;
+    let mut walk = |road: &mut Drive, _: u64, _: usize| {
+        let step = ["type", "app", "#name", "x"].map(str::to_string);
+        road(RecipeTool::Browser, &step, &step);
+        None
+    };
+    let mut world = WalkWorld::new(
+        &mut drive,
+        &mut walk,
+        "app",
+        (String::new(), String::new()),
+        60_000,
+        0,
+    );
+    assert!(world.look().is_some());
+    assert!(world.press(2));
+    assert!(world.walk_from(3).is_none());
+    assert_eq!(
+        held.into_inner(),
+        ["marks false", "click true", "type false"]
+    );
+}
+
 #[test]
 fn a_door_that_refuses_is_a_press_that_did_not_land_and_a_look_that_saw_nothing() {
     let mut road = Road::new();

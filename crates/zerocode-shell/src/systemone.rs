@@ -36,7 +36,7 @@ use zerocode_core::jev::door::{
     self, JevSettings, Memo, Memoed, Passed, REDACTED_LINES_KEY, REQUESTS_KEY, Refused,
 };
 use zerocode_core::jev::summary::{
-    CLIENT_ROUTE, HTTP_VERSION, INPUT_TOKENS, MODEL, SERVER_ERROR_CODE,
+    CLIENT_ROUTE, HTTP_VERSION, INPUT_TOKENS, MODEL, QUOTA_MET, SERVER_ERROR_CODE,
 };
 use zerocode_core::jev::{JevUse, count, memo, rest};
 
@@ -156,6 +156,15 @@ async fn refusal_read(mut answer: reqwest::Response, deadline: Instant) -> Refus
     }
 }
 
+/// What a rate-limited request's refusal says of the limit it met.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct LimitRead {
+    /// The wait its provider asked for, in milliseconds.
+    retry_after_ms: Option<u64>,
+    /// The quotas that were met ([`quotas_met_in`]).
+    quota_met: Option<String>,
+}
+
 /// The wait a rate-limited request's provider asked for (t-198466), in
 /// milliseconds, as `answer`, its response, says it: `Retry-After` in
 /// delta-seconds, else `retry-after-ms`, else the `retryDelay` of the
@@ -166,15 +175,21 @@ async fn refusal_read(mut answer: reqwest::Response, deadline: Instant) -> Refus
 /// The headers are read as they stand. The body is read only when they gave no
 /// hint: at most [`MAX_RETRY_HINT_BYTES`] of it, for no longer than
 /// [`MAX_REFUSAL_WAIT`] or what is left until `deadline`, whichever ends first;
-/// a deadline already passed reads none. Only the duration leaves — no word of
-/// the body is kept.
-async fn retry_hint(mut answer: reqwest::Response, deadline: Instant) -> Option<u64> {
+/// a deadline already passed reads none. Only the duration leaves it, and the
+/// ids of the quotas it says were met — no other word of the body is kept.
+async fn limit_read(mut answer: reqwest::Response, deadline: Instant) -> LimitRead {
     if let Some(ms) = retry_hint_in(answer.headers()) {
-        return Some(ms);
+        return LimitRead {
+            retry_after_ms: Some(ms),
+            quota_met: None,
+        };
     }
-    let left = deadline
+    let Some(left) = deadline
         .checked_duration_since(Instant::now())
-        .filter(|left| !left.is_zero())?;
+        .filter(|left| !left.is_zero())
+    else {
+        return LimitRead::default();
+    };
     let mut body = Vec::new();
     let whole = tokio::time::timeout(left.min(MAX_REFUSAL_WAIT), async {
         while let Some(chunk) = answer.chunk().await.ok()? {
@@ -186,8 +201,14 @@ async fn retry_hint(mut answer: reqwest::Response, deadline: Instant) -> Option<
         Some(())
     })
     .await;
-    whole.ok().flatten()?;
-    retry_delay_in(&serde_json::from_slice(&body).ok()?)
+    let said = whole
+        .ok()
+        .flatten()
+        .and_then(|()| serde_json::from_slice::<Value>(&body).ok());
+    LimitRead {
+        retry_after_ms: said.as_ref().and_then(retry_delay_in),
+        quota_met: said.as_ref().and_then(quotas_met_in),
+    }
 }
 
 /// The hint a refused response's headers carry: `Retry-After` in
@@ -219,6 +240,42 @@ fn retry_delay_in(said: &Value) -> Option<u64> {
                 .then_some(())?;
             proto_seconds(detail.get("retryDelay")?.as_str()?)
         })
+}
+
+/// The quotas the `google.rpc.QuotaFailure` among a refusal's `error.details`
+/// says were met, each by its id and its limit ([`QUOTA_MET`]). An id is one
+/// word of letters, digits, `-` and `_`, and a limit is digits: anything else
+/// there is the body's own words, and left out.
+fn quotas_met_in(said: &Value) -> Option<String> {
+    let word = |text: &&str| {
+        (1..=128).contains(&text.len())
+            && text
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    };
+    let met: Vec<String> = said
+        .pointer("/error/details")?
+        .as_array()?
+        .iter()
+        .filter(|detail| {
+            detail
+                .get("@type")
+                .and_then(Value::as_str)
+                .is_some_and(|kind| kind.ends_with("google.rpc.QuotaFailure"))
+        })
+        .filter_map(|detail| detail.get("violations")?.as_array())
+        .flatten()
+        .filter_map(|met| {
+            let id = met.get("quotaId")?.as_str().filter(word)?;
+            let limit = met
+                .get("quotaValue")
+                .and_then(Value::as_str)
+                .and_then(whole_number);
+            Some(limit.map_or_else(|| id.to_string(), |limit| format!("{id}={limit}")))
+        })
+        .take(4)
+        .collect();
+    (!met.is_empty()).then(|| met.join(","))
 }
 
 /// A protobuf JSON duration (`"17s"`, `"0.5s"`) in milliseconds, a part of a
@@ -638,10 +695,13 @@ pub struct Spent {
     /// [`MAX_REFUSAL_WAIT`]; `None` for every other answer and refusal.
     pub server_error_code: Option<&'static str>,
     /// The wait a rate-limited request's provider asked for, in milliseconds
-    /// ([`retry_hint`], t-198466): only the duration it parsed, never a word of
+    /// ([`limit_read`], t-198466): only the duration it parsed, never a word of
     /// the body or a header, and not written onto any row by [`Self::stamp`];
     /// `None` for every other answer and refusal.
     pub retry_after_ms: Option<u64>,
+    /// The quotas a rate-limited request's refusal says were met
+    /// ([`QUOTA_MET`]); `None` for every other answer and refusal.
+    pub quota_met: Option<String>,
 }
 
 impl Spent {
@@ -685,6 +745,9 @@ impl Spent {
         }
         if let Some(code) = self.server_error_code {
             fields.insert(SERVER_ERROR_CODE.canonical.to_string(), json!(code));
+        }
+        if let Some(met) = self.quota_met.as_deref() {
+            fields.insert(QUOTA_MET.canonical.to_string(), json!(met));
         }
         stamp_route(row, self.route.as_deref());
     }
@@ -1306,6 +1369,7 @@ impl Wire {
                     route: None,
                     server_error_code: None,
                     retry_after_ms: None,
+                    quota_met: None,
                 },
                 request_bytes,
                 memo,
@@ -1334,14 +1398,14 @@ impl Wire {
         };
         let request_bytes = prepared.body.len();
         let mut server_error_code = None;
-        let mut retry_after_ms = None;
+        let mut limit = LimitRead::default();
         let (answer, version, attempted) = tauri::async_runtime::block_on(self.send_once(
             &provider,
             key.as_deref(),
             prepared,
             deadline,
             &mut server_error_code,
-            &mut retry_after_ms,
+            &mut limit,
         ));
         if let Some(file) = self.rest_file(&provider) {
             // A rest that cannot be written leaves the seats asking as before.
@@ -1349,7 +1413,7 @@ impl Wire {
                 &file,
                 crate::usage_runtime::epoch_ms_now(),
                 answer.is_ok(),
-                retry_after_ms,
+                limit.retry_after_ms,
             );
         }
         if let (Some(review), Ok(body)) = (review, &answer)
@@ -1383,7 +1447,8 @@ impl Wire {
             version,
             route: attempted.then_some(route),
             server_error_code,
-            retry_after_ms,
+            retry_after_ms: limit.retry_after_ms,
+            quota_met: limit.quota_met,
         };
         // Keep the actual wire usage even when a late reply loses permission.
         let answer = if answer.is_ok() && !self.response_is_current(row, workspace, &allowed, mode)
@@ -1451,7 +1516,14 @@ impl Wire {
         deadline: Instant,
     ) -> (Result<String, String>, Option<String>) {
         let (answer, version, _) = self
-            .send_once(provider, key, prepared, deadline, &mut None, &mut None)
+            .send_once(
+                provider,
+                key,
+                prepared,
+                deadline,
+                &mut None,
+                &mut LimitRead::default(),
+            )
             .await;
         (answer, version)
     }
@@ -1463,7 +1535,7 @@ impl Wire {
         mut prepared: Prepared,
         deadline: Instant,
         server_error_code: &mut Option<&'static str>,
-        retry_after_ms: &mut Option<u64>,
+        limit: &mut LimitRead,
     ) -> (Result<String, String>, Option<String>, bool) {
         if Instant::now() >= deadline {
             return (Err(TIMEOUT.to_string()), None, false);
@@ -1533,7 +1605,7 @@ impl Wire {
         let status = answer.status();
         if !status.is_success() {
             if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-                *retry_after_ms = retry_hint(answer, deadline).await;
+                *limit = limit_read(answer, deadline).await;
             } else if status == reqwest::StatusCode::SERVICE_UNAVAILABLE {
                 *server_error_code = refusal_read(answer, deadline).await.code;
             } else if status == reqwest::StatusCode::BAD_GATEWAY

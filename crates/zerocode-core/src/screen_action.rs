@@ -268,7 +268,7 @@ const GOAL_TYPING_INSTRUCTIONS: &str = "Someone wants to reach the goal in `goal
 /// The operation that sends what the walk just entered: Return, delivered to
 /// the field the entry went into. Offered in the `action` head beside the
 /// presses, only to a goal walk whose last step was an entry that read back
-/// verified and whose world has a guarded road for a key ([`Beside::submits`]).
+/// verified and whose world may send a key there ([`Beside::submits`]).
 /// It names no field of its own — the field is the one just entered — and,
 /// like [`TYPE_TEXT`], a second reader never names it ([`ActionAsk::press_options`]).
 pub const SUBMIT: &str = "submit_typed";
@@ -385,6 +385,10 @@ pub mod snapshot {
     /// focused. A look that names none, or whose field record carries no
     /// such key, says nothing of focus — and nothing is read from it.
     pub const FIELD_FOCUSED_KEY: &str = "focused";
+    /// Whether a page's field is one a person searches with ([`super::searches`]):
+    /// its page declares it, or its own words say it
+    /// (`agent_browser::BROWSER_SEARCH_WORDS`).
+    pub const FIELD_SEARCH_KEY: &str = "search";
     /// A numbered control's or an observed candidate's own identity in the
     /// document, as the look wrote it — the only name a walk ever types
     /// into or reports, and never one a walk or a judgment composed.
@@ -832,8 +836,9 @@ pub struct Beside<'a> {
     pub rows: &'a [Value],
     pub navigation: &'a [Navigation],
     /// Whether the walk's last step entered a value into a field that read
-    /// back verified, and its world has a guarded road to send Return to that
-    /// field: what offers [`SUBMIT`]. Never for a stopped walk.
+    /// back verified, and its world may send Return to that field — a desktop's
+    /// over its guarded road, a page's to a search field alone ([`searches`]):
+    /// what offers [`SUBMIT`]. Never for a stopped walk.
     pub submits: bool,
 }
 
@@ -1595,6 +1600,17 @@ pub fn typeable(fields: &[Value], mark: usize) -> bool {
                 })
     };
     named.next().is_some_and(&plain) && named.all(plain)
+}
+
+/// Whether the look read `mark` as a page's search field — the one field of a
+/// page a walk sends a Return from: what it sends is a question, never a
+/// message, an order or a sign-in. Only an explicit `true` says so.
+#[must_use]
+pub fn searches(fields: &[Value], mark: usize) -> bool {
+    fields.iter().any(|field| {
+        field.get(snapshot::FIELD_MARK_KEY).and_then(Value::as_u64) == u64::try_from(mark).ok()
+            && field.get(snapshot::FIELD_SEARCH_KEY) == Some(&Value::Bool(true))
+    })
 }
 
 /// Whether the look read `mark` as a field that already holds the keyboard
