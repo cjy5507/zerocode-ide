@@ -427,8 +427,13 @@ fn the_status_bar_learns_its_sign_in_roads_from_the_table() {
     );
     let asking = block_after(&window, "function usageSignIn(provider) {");
     assert!(
-        asking.contains("cliLoginPrograms.has(provider.id)"),
-        "the sign-in road no longer consults the CLI login table:\n{asking}"
+        asking.contains("cliLoginPrograms.has(provider.id)")
+            && asking.contains("usageAccounts(provider)"),
+        "the sign-in road no longer consults the CLI login table and the account cards:\n{asking}"
+    );
+    assert!(
+        !block_after(&window, "const USAGE_PROVIDERS = [").contains("signIn"),
+        "a gauge names its own sign-in road again, beside the tables that keep them"
     );
     let learning = block_after(&window, "function noteCliLoginRows(rows) {");
     assert!(

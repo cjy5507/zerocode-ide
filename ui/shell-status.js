@@ -1083,12 +1083,6 @@ const USAGE_PROVIDERS = [
       claudeUsage = usage;
       claudeFetching = fetching;
     },
-    /* 로그인이 풀렸을 때 갈 곳. 원본은 로스터 행마다 이 손을 받고, 손이 **없는**
-     * 공급자에는 단추를 세우지 않는다(`canSignIn`, UsageRosterPanel.tsx:212,
-     * `:288`) — 눌러도 아무 일이 없는 단추는 없는 단추보다 나쁘다. 우리에게 그
-     * 길이 있는 것은 계정 기구를 가진 둘뿐이고(1-g103 의 「다시 로그인」이 사는
-     * 곳), 그 사실을 다른 곳의 목록이 아니라 **공급자 기록 자신**이 든다. */
-    signIn: () => showProviderAccounts(),
     // Claude's segment is always there: this window's own default agent is
     // claude, so an empty one still says "not read yet" about something the
     // person has.
@@ -1104,7 +1098,6 @@ const USAGE_PROVIDERS = [
       codexUsage = usage;
       codexFetching = fetching;
     },
-    signIn: () => showProviderAccounts(),
     alwaysShown: false,
   },
   {
@@ -1117,7 +1110,6 @@ const USAGE_PROVIDERS = [
       antigravityUsage = usage;
       antigravityFetching = fetching;
     },
-    signIn: () => showProviderAccounts(),
     alwaysShown: false,
   },
   // Kimi reads a credentials file the CLI owns and never writes it back
@@ -1178,12 +1170,6 @@ function usageAccounts(provider) {
   return typeof accountProvider === "function" ? accountProvider(provider.id) : undefined;
 }
 
-/* Which providers have a sign-in road THIS window can walk, learned from the
- * backend's CLI login table (`cli_login_list`, painted on the accounts pane)
- * rather than written per record above: a provider that gains a row there
- * gains its button here, with no second list to forget. Claude, Codex and
- * Antigravity keep the `signIn` hand on their own records — their cards are
- * hand-made. */
 /* The CLI login table's rows, by agent id, carrying the name this machine
  * has the program under: a row here is a road for a signed-out gauge, and
  * its name is the word an expired gauge tells the person to run. */
@@ -1199,10 +1185,14 @@ function noteCliLoginRows(rows) {
 
 /* Where a signed-out gauge sends a person, or `null` when this window has no
  * road for that provider — and then no button stands, because a button that
- * does nothing is worse than none. */
+ * does nothing is worse than none (Orca's `canSignIn`,
+ * UsageRosterPanel.tsx:212, `:288`). The roads are read from where they are
+ * kept — the account cards (shell-settings.js `ACCOUNT_PROVIDERS`) and the
+ * backend's CLI login table (`cli_login_list`) — so a provider that gains one
+ * gains its button here, with no second list to forget. */
 function usageSignIn(provider) {
-  if (provider.signIn) return provider.signIn;
-  return cliLoginPrograms.has(provider.id) ? showProviderAccounts : null;
+  const road = usageAccounts(provider) !== undefined || cliLoginPrograms.has(provider.id);
+  return road ? showProviderAccounts : null;
 }
 
 /* 수치가 없을 때 조각이 서는 낱말 — 읽기가 실패한 **종류**마다 하나, 표 한 곳.
