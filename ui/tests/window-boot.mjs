@@ -1688,18 +1688,31 @@ const stubBackend = ({ boot, pollers }) => {
       window.__CODEX_ACCOUNTS__ = { ...window.__CODEX_ACCOUNTS__, accounts: left, active: undefined };
       return window.__CODEX_ACCOUNTS__;
     },
-    codex_account_switch_plan: () => window.__CODEX_SWITCH_PLAN__ ?? {
-      mode: window.__CODEX_AUTOSWITCH_MODE__ ?? "ask",
-      active: window.__CODEX_ACCOUNTS__?.active ?? null,
-      decision: { kind: "stay", why: "alone" },
-      fitness: [],
-      next: null,
-      last_switch_ms: null,
-      cooldown_until_ms: null,
-      picked_at_ms: null,
-      token: "codex-fixture-token",
-      now_ms: Date.now(),
-    },
+    // Each account's own last reading and the plan made from them. A suite
+    // hands the plan over as `window.__CODEX_SWITCH_PLAN__` and the readings,
+    // by account id, as `window.__CODEX_ACCOUNT_USAGE__`.
+    codex_account_usage: () => ({
+      accounts: (window.__CODEX_ACCOUNTS__?.accounts ?? []).map((row) => ({
+        id: row.id,
+        active: row.id === window.__CODEX_ACCOUNTS__.active,
+        usage: window.__CODEX_ACCOUNT_USAGE__?.[row.id] ?? null,
+        fetching: false,
+      })),
+      plan: window.__CODEX_SWITCH_PLAN__ ?? {
+        mode: window.__CODEX_AUTOSWITCH_MODE__ ?? "ask",
+        active: window.__CODEX_ACCOUNTS__?.active ?? null,
+        decision: { kind: "stay", why: "alone" },
+        fitness: [],
+        next: null,
+        last_switch_ms: null,
+        cooldown_until_ms: null,
+        picked_at_ms: null,
+        token: "codex-fixture-token",
+        now_ms: Date.now(),
+      },
+      sent: 0,
+      fetching: false,
+    }),
     set_codex_autoswitch_mode: (args) => {
       if (!["off", "ask", "auto"].includes(args?.mode)) {
         throw new Error(`${args?.mode}는 이 창이 아는 자동 전환 낱말이 아닙니다 (off|ask|auto)`);

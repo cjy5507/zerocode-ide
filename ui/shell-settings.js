@@ -6927,9 +6927,9 @@ function paintCodexSwitchNote() {
 async function refreshCodexSwitchPlan() {
   const seq = ++codexAccounts.usageSeq;
   try {
-    const plan = await invoke("codex_account_switch_plan");
+    const report = await invoke("codex_account_usage");
     if (seq !== codexAccounts.usageSeq) return null;
-    codexAccounts.usage.plan = plan ?? null;
+    codexAccounts.usage = report ?? {};
     codexAccounts.planError = false;
   } catch (error) {
     if (seq !== codexAccounts.usageSeq) return null;

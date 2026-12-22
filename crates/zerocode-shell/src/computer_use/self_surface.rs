@@ -314,7 +314,7 @@ pub(crate) const AGENT_ALLOWED_SENSITIVE: &[&str] = &[
     "claude_account_usage",
     "claude_token_usage",
     "codex_account_list",
-    "codex_account_switch_plan",
+    "codex_account_usage",
     "codex_token_usage",
     "type_value_keys",
     "verify_claude_accounts",

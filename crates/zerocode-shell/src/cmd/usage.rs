@@ -248,35 +248,6 @@ pub(crate) fn claude_usage(state: State<'_, AppState>, force: bool) -> UsageRepo
     )
 }
 
-/// One managed Claude account's row for the accounts pane and the status
-/// bar (t-7538): its own reading, whether a read is out, and what the switch
-/// table makes of it.
-#[derive(serde::Serialize)]
-pub(crate) struct AccountUsageRow {
-    /// The id and the plan (its type, and the name its provider gave it) are
-    /// the whole face this answer gives an account: its email stays in the
-    /// accounts list the person manages, and out of the bar, the proposal and
-    /// the toast (t-7538).
-    pub(crate) id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) organization_type: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) plan_display_name: Option<String>,
-    pub(crate) active: bool,
-    pub(crate) usage: Option<usage::ProviderUsage>,
-    pub(crate) fetching: bool,
-}
-
-/// Every managed account's reading and the beat's plan, in one answer.
-#[derive(serde::Serialize)]
-pub(crate) struct AccountUsageReport {
-    pub(crate) accounts: Vec<AccountUsageRow>,
-    pub(crate) plan: crate::account_switch::SwitchPlan,
-    /// How many reads this ask sent out; the window asks again while any is.
-    pub(crate) sent: usize,
-    pub(crate) fetching: bool,
-}
-
 /// Every managed Claude account's own gauge and what the switch table says
 /// about them (t-7538). The selected account is read by `claude_usage` as
 /// before; the others are read here, as themselves, no sooner than the
@@ -287,7 +258,7 @@ pub(crate) fn claude_account_usage(
     app: AppHandle,
     state: State<'_, AppState>,
     force: bool,
-) -> Result<AccountUsageReport, String> {
+) -> Result<AccountUsageReport<crate::account_switch::SwitchPlan>, String> {
     let now_ms = epoch_ms_now();
     let window = TeamWindow { app: app.clone() };
     let first = crate::account_switch::plan(&state, &window, now_ms)?;
@@ -983,12 +954,18 @@ pub(crate) fn remove_codex_account(
     Ok(codex_accounts_report(state.config_root()))
 }
 
+/// Every managed Codex account's own gauge and what the switch table says
+/// about them: `claude_account_usage`'s answer, for Codex. Nothing is sent —
+/// `codex_usage` reads the selected account, and each reading stays under the
+/// account it was read as.
 #[tauri::command(async)]
-pub(crate) fn codex_account_switch_plan(state: State<'_, AppState>) -> CodexSwitchPlan {
+pub(crate) fn codex_account_usage(
+    state: State<'_, AppState>,
+) -> AccountUsageReport<CodexSwitchPlan> {
     let mode = load_settings_resilient(state.settings())
         .document
         .codex_autoswitch_mode;
-    compute_codex_plan(
+    codex_account_usage_report(
         state.config_root(),
         state.local_data_root(),
         mode,

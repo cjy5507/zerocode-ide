@@ -26604,7 +26604,8 @@ mod tests {
         );
         let button = block_after(window, "function paintAccountAdd(");
         assert!(
-            button.contains("claudeAccounts.adding || !claudeAccounts.report.can_add") && button.contains("say("),
+            button.contains("claudeAccounts.adding || !claudeAccounts.report.can_add")
+                && button.contains("say("),
             "the add button no longer refuses a second login or a machine with \
              no claude, or writes its words behind its own key:\n{button}"
         );

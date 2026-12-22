@@ -968,7 +968,7 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
     };
   });
   ok(
-    "Codex autoswitch defaults to ask, shows compact localized proposal from codex_account_switch_plan, and discloses no email, full id, or backend token",
+    "Codex autoswitch defaults to ask, shows compact localized proposal from codex_account_usage, and discloses no email, full id, or backend token",
     codexInitial.value === "ask" &&
       JSON.stringify(codexInitial.options) === JSON.stringify(["off", "ask", "auto"]) &&
       codexInitial.noteShown && codexInitial.nowShown && codexInitial.dismissShown &&
@@ -1286,15 +1286,13 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
     await refreshAccounts(accountProvider("codex"));
     const staleHidden = document.getElementById("codex-switch-note").hidden;
 
-    const prevPlanAnswer = window.__ANSWER__.codex_account_switch_plan;
-    window.__ANSWER__.codex_account_switch_plan = () => { throw new Error("plan read failed"); };
+    window.__FAIL__.add("codex_account_usage");
     await refreshAccounts(accountProvider("codex"));
     const errorState = {
       noteHidden: document.getElementById("codex-switch-note").hidden,
       selectEnabled: !document.getElementById("codex-autoswitch").disabled,
     };
-    if (prevPlanAnswer) window.__ANSWER__.codex_account_switch_plan = prevPlanAnswer;
-    else delete window.__ANSWER__.codex_account_switch_plan;
+    window.__FAIL__.delete("codex_account_usage");
     return { waitSeen, pickedSeen, staleHidden, errorState };
   }, {
     accounts: codexAccounts,

@@ -2815,6 +2815,35 @@ pub(super) fn antigravity_usage_report(state: &State<'_, AppState>, force: bool)
     )
 }
 
+/// One managed account's row for the accounts pane and the status bar
+/// (t-7538): its own reading, whether a read is out, and what the switch
+/// table makes of it.
+#[derive(Serialize)]
+pub(crate) struct AccountUsageRow {
+    /// The id and the plan (its type, and the name its provider gave it) are
+    /// the whole face this answer gives an account: its email stays in the
+    /// accounts list the person manages, and out of the bar, the proposal and
+    /// the toast (t-7538).
+    pub(crate) id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) organization_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) plan_display_name: Option<String>,
+    pub(crate) active: bool,
+    pub(crate) usage: Option<usage::ProviderUsage>,
+    pub(crate) fetching: bool,
+}
+
+/// Every managed account's reading and the beat's plan, in one answer.
+#[derive(Serialize)]
+pub(crate) struct AccountUsageReport<Plan> {
+    pub(crate) accounts: Vec<AccountUsageRow>,
+    pub(crate) plan: Plan,
+    /// How many reads this ask sent out; the window asks again while any is.
+    pub(crate) sent: usize,
+    pub(crate) fetching: bool,
+}
+
 #[derive(Serialize)]
 pub(crate) struct AntigravityAccountUsageRow {
     pub(crate) id: String,
@@ -3205,6 +3234,35 @@ pub(super) fn compute_codex_plan(
         picked_at_ms,
         token,
         now_ms,
+    }
+}
+
+/// Each managed Codex account's last reading beside the plan made from them.
+pub(super) fn codex_account_usage_report(
+    config_root: &Path,
+    local_data_root: &Path,
+    mode: zerocode_core::account_autoswitch::AutoSwitchMode,
+    now_ms: i64,
+) -> AccountUsageReport<CodexSwitchPlan> {
+    let plan = compute_codex_plan(config_root, local_data_root, mode, now_ms);
+    let mut readings = read_codex_account_usage_map(local_data_root);
+    let accounts = codex_accounts::read_store(config_root)
+        .accounts
+        .into_iter()
+        .map(|account| AccountUsageRow {
+            organization_type: None,
+            plan_display_name: None,
+            active: plan.active.as_deref() == Some(account.id.as_str()),
+            usage: readings.remove(&account.id),
+            fetching: false,
+            id: account.id,
+        })
+        .collect();
+    AccountUsageReport {
+        accounts,
+        plan,
+        sent: 0,
+        fetching: false,
     }
 }
 
@@ -3930,6 +3988,36 @@ mod tests {
         forget_codex_account_usage(local.path(), "c1");
         assert_eq!(ids(read_codex_account_usage_map(local.path())), ["c2"]);
         assert_eq!(ids(on_disk()), ["c2"]);
+    }
+
+    /// An account nobody is using keeps the reading it was left with, and the
+    /// answer gives every account its own: a row with none says so instead of
+    /// borrowing the selected one's.
+    #[test]
+    fn every_codex_account_answers_with_its_own_last_reading() {
+        let config = tempfile::tempdir().expect("config dir");
+        let local = tempfile::tempdir().expect("local dir");
+        let now = 1_700_000_000_000;
+        seed_two_codex_accounts(config.path(), local.path(), "c1");
+        land_codex_account_usage(local.path(), "c2", &codex_snapshot("c2", 12, 15, now));
+
+        let report =
+            codex_account_usage_report(config.path(), local.path(), AutoSwitchMode::Ask, now);
+        let said: Vec<_> = report
+            .accounts
+            .iter()
+            .map(|row| {
+                let session = row.usage.as_ref().and_then(|held| held.session.as_ref());
+                (
+                    row.id.as_str(),
+                    row.active,
+                    session.map(|window| window.used_percent),
+                )
+            })
+            .collect();
+        assert_eq!(said, [("c1", true, None), ("c2", false, Some(12))]);
+        assert_eq!(report.plan.active.as_deref(), Some("c1"));
+        assert!(!report.fetching);
     }
 
     /// The gauge's own move and an accepted proposal leave the same trail:

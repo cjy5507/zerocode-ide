@@ -123,7 +123,7 @@ pub(crate) use usage::{
     apply_antigravity_account_switch, apply_codex_account_switch, claude_account_usage,
     claude_accounts, claude_autoswitch_apply, claude_token_usage, claude_usage, claude_usage_stats,
     cli_login_list, cli_login_logout, cli_login_start, cli_login_wait, cli_login_witness,
-    cli_login_witness_drop, codex_account_list, codex_account_switch_plan, codex_token_usage,
+    cli_login_witness_drop, codex_account_list, codex_account_usage, codex_token_usage,
     codex_usage, codex_usage_stats, grok_usage, kimi_usage, logout_codex_login, opencode_usage,
     opencode_usage_stats, relogin_claude_account, relogin_codex_account, relogin_codex_login,
     remove_antigravity_account, remove_claude_account, remove_codex_account,

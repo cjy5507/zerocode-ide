@@ -2898,18 +2898,25 @@ class StatefulBackend {
       case "verify_claude_accounts": return [];
       case "verify_codex_accounts": return [];
       case "codex_account_list": return clone(this.codexAccounts ?? { accounts: [], can_add: true });
-      case "codex_account_switch_plan":
-        return clone(this.codexSwitchPlan ?? {
-          mode: this.settings.codex_autoswitch_mode ?? "ask",
-          active: this.codexAccounts?.active ?? null,
-          decision: { kind: "stay", why: "alone" },
-          fitness: [],
-          next: null,
-          last_switch_ms: null,
-          cooldown_until_ms: null,
-          picked_at_ms: null,
-          token: "codex-fixture-token",
-          now_ms: Date.now(),
+      case "codex_account_usage":
+        return clone({
+          accounts: (this.codexAccounts?.accounts ?? []).map((row) => ({
+            id: row.id, active: row.id === this.codexAccounts.active, usage: null, fetching: false,
+          })),
+          plan: this.codexSwitchPlan ?? {
+            mode: this.settings.codex_autoswitch_mode ?? "ask",
+            active: this.codexAccounts?.active ?? null,
+            decision: { kind: "stay", why: "alone" },
+            fitness: [],
+            next: null,
+            last_switch_ms: null,
+            cooldown_until_ms: null,
+            picked_at_ms: null,
+            token: "codex-fixture-token",
+            now_ms: Date.now(),
+          },
+          sent: 0,
+          fetching: false,
         });
       case "apply_codex_account_switch": {
         if (this.codexSwitchRefusal) throw new Error(this.codexSwitchRefusal);
