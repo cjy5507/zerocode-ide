@@ -679,6 +679,11 @@ public struct ReflexReceipt: Equatable, Sendable {
         /// window of another app than the one the run was started for — or,
         /// for a key, the app the run was started for no longer runs.
         case scope
+        /// The control under the point it would press is one a person
+        /// confirms — a payment, a transfer or a deletion (§1.5, t-120197):
+        /// nothing was pressed, and the run ends for a person
+        /// (`ReflexRunReason.confirmationRequired`).
+        case confirm
         /// The operator stopped, or the run's hold was taken back.
         case stopped
         /// The platform could not make or post an event.
@@ -721,6 +726,30 @@ public struct ReflexReceipt: Equatable, Sendable {
     /// Why it pressed nothing, in the words of whatever refused it — the run's
     /// boundary for a point or a key — when that has words.
     public let reason: String?
+    /// How long reading the label under the points it presses took — a
+    /// click's one, a drag's `from` and `to` together, what a Return or an
+    /// Enter would press — or nil when it read none: the run guards no kind,
+    /// the key presses no default button, or the leaf ended before its press
+    /// (t-120197).
+    public var confirmReadNs: UInt64? = nil
+    /// What its press was held for (`confirm`): the kind and the label read.
+    public var confirm: ReflexConfirmHold? = nil
+}
+
+/// A press held for the person (§1.5, t-120197): the kind the label under its
+/// point answers to under the words the window sent with the run, and that
+/// label as it was read.
+public struct ReflexConfirmHold: Equatable, Sendable {
+    public let kind: String
+    public let label: String
+
+    public init(kind: String, label: String) {
+        self.kind = kind
+        self.label = label
+    }
+
+    /// `<kind>: <label>`, as a verb's `confirmation_required` says it.
+    public var words: String { "\(kind): \(label)" }
 }
 
 /// The receipts a run keeps until the window has them on disk (realtime v1
@@ -836,6 +865,10 @@ struct ReflexLeafRunner {
     let deadlineNs: UInt64
     // Kept explicit so the two aiming methods can be measured on the same hand.
     var pressAim: ReflexPressAim = .production
+    /// The words the window sent with the run, kind by kind (§1.5, t-120197):
+    /// a press whose label answers to one is held for the person. Nil when
+    /// the run guards no kind.
+    var confirmWords: [String: [String]]? = nil
 
     private struct Draft {
         let leaf: ReflexLeaf
@@ -854,6 +887,8 @@ struct ReflexLeafRunner {
         var upHostNs: UInt64?
         var events: UInt64 = 0
         var reason: String?
+        var confirmReadNs: UInt64?
+        var confirm: ReflexConfirmHold?
 
         func end(_ outcome: ReflexReceipt.Outcome, at endedHostNs: UInt64) -> ReflexReceipt {
             ReflexReceipt(
@@ -867,7 +902,8 @@ struct ReflexLeafRunner {
                 endedHostNs: endedHostNs, events: events,
                 kind: leaf.kind, key: leaf.press.key,
                 button: leaf.kind == .click || leaf.kind == .drag ? leaf.press.button : nil,
-                modifiers: leaf.press.modifiers, reason: reason
+                modifiers: leaf.press.modifiers, reason: reason,
+                confirmReadNs: confirmReadNs, confirm: confirm
             )
         }
 
@@ -947,15 +983,18 @@ struct ReflexLeafRunner {
 
         // The press: a capture newer than the one the lease came from still
         // shows the same target, the lease holds a click, and the chosen point
-        // is inside where the target is now and the run's to press. The
-        // boundary's answer takes its time (the window server is asked), so
-        // what became known meanwhile — evidence taken back, a newer capture,
-        // the clock past the frame or the lease — is read again before the
-        // press, and the press goes only where the boundary was asked.
+        // is inside where the target is now, no control a person confirms
+        // (t-120197) and the run's to press. The answers take their time (the
+        // label under the point read, then the window server asked — the last
+        // word before the press is whose window it lands on), so what became
+        // known meanwhile — evidence taken back, a newer capture, the clock
+        // past the frame or the lease — is read again before the press, and
+        // the press goes only where the boundary was asked.
         let input = leaf.clickInput
         var (frame, now) = try newer(than: lease, evidence: evidence, draft: &draft)
         guard let resting = hand.pointerNow() else { throw Halt.outcome(.moved) }
         let pointer = try pressPoint(leaf, target, input, on: frame, at: now, lease: &lease)
+        try heldForThePerson(at: [pointer], &draft)
         try within(input, at: pointer, &draft)
         (frame, now) = try newer(than: lease, evidence: evidence, draft: &draft)
         // A person can move the pointer before the input monitor reports it.
@@ -978,9 +1017,10 @@ struct ReflexLeafRunner {
     /// A key (t-10384): its chord goes to the process of the app the run was
     /// started for — never the desktop — while that app runs, once a capture
     /// newer than the one that decided it still shows its target under a
-    /// lease that permits a key. Whatever stops the chord midway, each of its
-    /// presses is let go of: its releases go, and the hand posts only those of
-    /// what this hold still holds.
+    /// lease that permits a key, and — a Return or an Enter — once what it
+    /// would press is no control a person confirms (t-120197). Whatever stops
+    /// the chord midway, each of its presses is let go of: its releases go,
+    /// and the hand posts only those of what this hold still holds.
     private func key(_ leaf: ReflexLeaf, _ seen: ReflexSightings.Seen, _ target: ReflexTarget, _ draft: inout Draft) throws {
         guard let chord = leaf.press.chord else { throw Halt.outcome(.failed) }
         let evidence = seen.evidence
@@ -1003,6 +1043,11 @@ struct ReflexLeafRunner {
             }
             return (frame, moved)
         }
+        // A Return or an Enter presses the focused control or the window's
+        // default button (§1.5, t-120197): what they show is read first, so
+        // the captures, the lease, whose window the point is on and where the
+        // key goes are all read after it.
+        if firesDefaultButton(leaf.press.key ?? "") { try heldForThePerson(key: &draft) }
         let (before, visible) = try checkedFrame()
         // A matching colour could belong to an overlapping window. A key
         // must be based on a point owned by the intended app too.
@@ -1074,10 +1119,13 @@ struct ReflexLeafRunner {
 
         // The press, read as a click's is: a newer capture still shows the
         // target, the lease holds a click, the pointer stands where the target
-        // puts `from`, and the point is the run's — read again once the
-        // boundary has answered.
+        // puts `from`, neither end is a control a person confirms — a control
+        // fires where it is let go of, so `to` is read as well (t-120197) — and
+        // the point is the run's, the boundary asked last — read again once it
+        // has answered.
         var (frame, now) = try newer(than: lease, evidence: evidence, draft: &draft)
         let pointer = try dragStart(leaf, target, from, on: frame, at: now, lease: &lease)
+        try heldForThePerson(at: [pointer, dragPoint(leaf, target, to, on: frame, at: now) ?? end], &draft)
         try within(.left_click, at: pointer, &draft)
         (frame, now) = try newer(than: lease, evidence: evidence, draft: &draft)
         guard try dragStart(leaf, target, from, on: frame, at: now, lease: &lease) == pointer else { throw Halt.outcome(.moved) }
@@ -1225,6 +1273,58 @@ struct ReflexLeafRunner {
             draft.reason = refusal
             throw Halt.outcome(.scope)
         }
+    }
+
+    /// The last step is the person's (§1.5, t-120197): the label under each
+    /// of `points`, read through the run's boundary, against the words the
+    /// window sent with the run — one that answers to a payment, a transfer
+    /// or a deletion ends the leaf before its press, held for the person, and
+    /// the run with it (`ReflexSession`). A label that cannot be read holds
+    /// nothing, as a verb's press goes when its point shows none. What the
+    /// reads took is the receipt's. Read before the boundary is asked where
+    /// the press goes: the window server's answer — whose window the click
+    /// lands on — stays the last word before the press.
+    private func heldForThePerson(at points: [SmoothPointerPath.Point], _ draft: inout Draft) throws {
+        guard let words = confirmWords else { return }
+        let startedNs = hand.nowNs()
+        defer { draft.confirmReadNs = (draft.confirmReadNs ?? 0) &+ (hand.nowNs() &- startedNs) }
+        for point in points {
+            try hold(boundary.label(at: point), words, &draft)
+        }
+    }
+
+    /// The same last step for a Return or an Enter (t-120197): what it would
+    /// press — the focused control and the window's default button, as a
+    /// verb's key reads them — against the same words.
+    private func heldForThePerson(key draft: inout Draft) throws {
+        guard let words = confirmWords else { return }
+        let startedNs = hand.nowNs()
+        defer { draft.confirmReadNs = (draft.confirmReadNs ?? 0) &+ (hand.nowNs() &- startedNs) }
+        try hold(boundary.keyLabel(), words, &draft)
+    }
+
+    /// What `shown` says — one label, or several a line each, matched whole
+    /// as a verb's press matches them — ends the leaf held for the person
+    /// when it answers to a kind; the receipt names the line that answered.
+    private func hold(_ shown: String?, _ words: [String: [String]], _ draft: inout Draft) throws {
+        guard let shown, let kind = confirmKind(of: shown, words: words) else { return }
+        let lines = shown.split(separator: "\n").map(String.init)
+        let label = lines.first(where: { confirmKind(of: $0, words: words) == kind }) ?? shown
+        let held = ReflexConfirmHold(kind: kind, label: label)
+        draft.confirm = held
+        draft.reason = held.words
+        throw Halt.outcome(.confirm)
+    }
+
+    /// Where a drag lets go on `seen` at `now`: where its target puts `to` on
+    /// that capture — the point the release is carried toward — or nil when
+    /// the target's place there cannot be read.
+    private func dragPoint(_ leaf: ReflexLeaf, _ target: ReflexTarget, _ to: ReflexDragPoint, on seen: ReflexSightings.Seen,
+                           at now: UInt64) -> SmoothPointerPath.Point? {
+        guard case let (fresh, moved)? = seen.sighting(of: leaf.detector, track: target.track_id),
+              let at = moved.point(to, atHostNs: now, capturedHostNs: fresh.frame.captured_host_ns, maxAgeNs: limits.max_frame_age_ns)
+        else { return nil }
+        return seen.frame.point(ofPixelX: Double(at.x), y: Double(at.y))
     }
 
     /// The process a key goes to, as the boundary names it now; a refusal ends
@@ -1418,6 +1518,16 @@ public protocol ReflexInputBoundary: Sendable {
     /// Where a key goes now (t-10384): asked before a key leaf's lease is
     /// issued and again before its first press.
     func keyRoute(maxWaitNs: UInt64) -> ReflexKeyRoute
+    /// The label of the control a press at `point` lands on — what a person
+    /// reads there — or nil when it has none or cannot be read (t-120197):
+    /// asked on the hand's thread before a press, only while the run guards
+    /// a kind (§1.5).
+    func label(at point: SmoothPointerPath.Point) -> String?
+    /// What a Return or an Enter sent to the run's app would press — its
+    /// focused control's label and that window's default button's, a line
+    /// each — or nil when it shows none (t-120197): asked before such a key,
+    /// only while the run guards a kind (§1.5).
+    func keyLabel() -> String?
 }
 
 /// Where a reflex run's key goes (t-10384): to the process of the app the run
@@ -1433,6 +1543,12 @@ public extension ReflexInputBoundary {
     func keyRoute(maxWaitNs: UInt64) -> ReflexKeyRoute {
         .refused("this run names no app for its keys, and a key goes nowhere else")
     }
+
+    /// A boundary that reads no label holds no press for the person.
+    func label(at point: SmoothPointerPath.Point) -> String? { nil }
+
+    /// Nor a key.
+    func keyLabel() -> String? { nil }
 }
 
 /// Why a run paused or ended on its own, in the words its status reports. A
@@ -1453,6 +1569,10 @@ public enum ReflexRunReason {
     public static let overflow = "overflow"
     /// A renewal found the window's guard table missing from the ledger.
     public static let noGuardTable = "no_guard_table"
+    /// A press would have landed on a control a person confirms — a payment,
+    /// a transfer or a deletion (§1.5, t-120197): it was not pressed, and the
+    /// run ended for a person — the verbs' `confirmation_required`.
+    public static let confirmationRequired = "confirmation_required"
 }
 
 // MARK: - The run's deadline
@@ -1512,8 +1632,9 @@ private final class DispatchBell: ReflexAlarmBell, @unchecked Sendable {
 /// held, when anyone else's input is heard, the monitor stops hearing or the
 /// hand takes its hold back. It ends at its one deadline, set when the helper
 /// first accepted it, on an alarm of its own; when the receipts nobody
-/// acknowledged fill their queue; and when a renewal finds the operator's
-/// ledger no longer admitting — letting go of what it held first each time.
+/// acknowledged fill their queue; when a renewal finds the operator's ledger
+/// no longer admitting; and when a press would have landed on a control a
+/// person confirms (t-120197) — letting go of what it held first each time.
 public final class ReflexSession: @unchecked Sendable {
     public enum State: Equatable, Sendable {
         case starting
@@ -1539,6 +1660,10 @@ public final class ReflexSession: @unchecked Sendable {
         public let presses: [String: ReflexPress]
         /// The production aim unless an explicitly built benchmark compares it.
         public var pressAim: ReflexPressAim = .production
+        /// The words the window sent with the run (`confirmGuard`, §1.5,
+        /// t-120197): a press whose label answers to one is held for the
+        /// person and ends the run. Nil when the run guards no kind.
+        public var confirmWords: [String: [String]]?
 
         public init(runId: String, plan: ValidatedReflexPlan, limits: ReflexLimits, perception: PerceptionLimits, planEpoch: UInt64,
                     policy: ReflexRunPolicy, deadlineNs: UInt64, presses: [String: ReflexPress] = [:]) {
@@ -1604,6 +1729,11 @@ public final class ReflexSession: @unchecked Sendable {
         public let monitor: InputMonitorHealth
         public let echoes: UInt64
         public let othersHeard: UInt64
+        /// The press the run ended on, held for the person (t-120197).
+        public let confirm: ReflexConfirmHold?
+        /// The kinds the run holds a press for — those the window sent words
+        /// for with its start, sorted — or nil when it sent none (t-120197).
+        public let confirmKinds: [String]?
     }
 
     private let lock = NSLock()
@@ -1641,6 +1771,7 @@ public final class ReflexSession: @unchecked Sendable {
     private var renewalGaps: [UInt64] = []
     private var leaves: UInt64 = 0
     private var outcomes: [String: UInt64] = [:]
+    private var held: ReflexConfirmHold?
     private let evaluate = DispatchSemaphore(value: 0)
     private let mail = DispatchSemaphore(value: 0)
     private let echo = DispatchSemaphore(value: 0)
@@ -2033,7 +2164,7 @@ public final class ReflexSession: @unchecked Sendable {
         let runner = ReflexLeafRunner(
             runId: settings.runId, hand: hand, token: token, limits: settings.limits, style: style,
             sightings: sightings, admit: admit, fenceNs: fenceNs, boundary: boundary, deadlineNs: settings.deadlineNs,
-            pressAim: settings.pressAim
+            pressAim: settings.pressAim, confirmWords: settings.confirmWords
         )
         var index: UInt64 = 0
         while true {
@@ -2045,6 +2176,7 @@ public final class ReflexSession: @unchecked Sendable {
             if rule != nil { handBusy = true }
             lock.unlock()
             guard let rule else { continue }
+            var heldForThePerson = false
             let ran = Self.runFire(
                 ReflexMacros.leaves(ruleId: rule.id, macroId: rule.macro_id, in: settings.plan.plan, presses: settings.presses),
                 receipts: receipts,
@@ -2055,6 +2187,10 @@ public final class ReflexSession: @unchecked Sendable {
                     let receipt = runner.run(leaf, index: at)
                     lock.lock()
                     outcomes[receipt.outcome.rawValue, default: 0] += 1
+                    if receipt.outcome == .confirm {
+                        held = receipt.confirm
+                        heldForThePerson = true
+                    }
                     lock.unlock()
                     return receipt
                 }
@@ -2063,6 +2199,13 @@ public final class ReflexSession: @unchecked Sendable {
             leaves += UInt64(ran)
             handBusy = false
             lock.unlock()
+            // A press held for the person ends the run once its receipt is
+            // kept and before the hand takes another fire (t-120197): nothing
+            // presses again until a person has looked.
+            if heldForThePerson {
+                finish(.stopped(ReflexRunReason.confirmationRequired))
+                return
+            }
             pauseIfTheHandTookTheHoldBack(token)
         }
     }
@@ -2157,7 +2300,9 @@ public final class ReflexSession: @unchecked Sendable {
             lastCaptureAgeNs: latest?.frame.captured_host_ns.map { now >= $0 ? now - $0 : 0 },
             monitor: watch.health,
             echoes: watch.echoes,
-            othersHeard: watch.others
+            othersHeard: watch.others,
+            confirm: held,
+            confirmKinds: settings.confirmWords.map { $0.keys.sorted() }
         )
     }
 }

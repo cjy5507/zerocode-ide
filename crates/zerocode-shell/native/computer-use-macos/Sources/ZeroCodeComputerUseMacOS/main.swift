@@ -1150,6 +1150,7 @@ final class Provider {
                 admit: { OperatorGuardHost.admission() },
                 standing: { OperatorGuardHost.standing() },
                 actingScope: { try actingScope($0, window: params["reflexWindow"]) },
+                confirmGuard: confirmGuardWords(params["confirmGuard"]),
                 benchPressAim: params["benchPressAim"]?.string
             )
         case "resume":
@@ -11184,8 +11185,9 @@ private func faceLabel(_ element: AXUIElement, depth: Int = 0) -> String? {
 /// nearest labelled ancestor (a button's text is often a child static text).
 /// The label of what a press at a screen point lands on — of the app that
 /// will be pressed when one is named (a window a click raises first may be
-/// covered now), else of whatever shows there.
-private func faceLabelAtPoint(_ point: CGPoint, in pid: pid_t? = nil) -> String? {
+/// covered now), else of whatever shows there. A reflex run's press reads it
+/// too (`DesktopRunBoundary`).
+func faceLabelAtPoint(_ point: CGPoint, in pid: pid_t? = nil) -> String? {
     var hit: AXUIElement?
     let root = pid.map(AXUIElementCreateApplication) ?? AXUIElementCreateSystemWide()
     guard AXUIElementCopyElementAtPosition(root, Float(point.x), Float(point.y), &hit) == .success,
@@ -11197,6 +11199,23 @@ private func faceLabelAtPoint(_ point: CGPoint, in pid: pid_t? = nil) -> String?
         element = parent
     }
     return nil
+}
+
+/// What a Return or an Enter would press (§1.5), read through accessibility:
+/// the focused control's label and its window's default button's, a line
+/// each — what a verb's key is held by (`confirmTarget`).
+func defaultButtonLabels(focused: AXUIElement?, window: AXUIElement?) -> String? {
+    ConfirmationTarget.defaultButtonLabels(focused: focused, window: window,
+                                           button: { copyElement($0, kAXDefaultButtonAttribute as String) },
+                                           label: { faceLabel($0) })
+}
+
+/// The same for a key posted to `pid`'s process alone — a reflex run's key
+/// (`DesktopRunBoundary`, t-120197): that app's own focused control, and the
+/// window holding it.
+func defaultButtonLabels(in pid: pid_t) -> String? {
+    let focused = appFocusedElement(pid)
+    return defaultButtonLabels(focused: focused, window: focused.flatMap(containingWindow))
 }
 
 extension Provider {
@@ -11355,8 +11374,7 @@ extension Provider {
                 focused = systemWideFocusedElement()
                 window = focused.flatMap(containingWindow)
             }
-            let button = window.flatMap { copyElement($0, kAXDefaultButtonAttribute as String) }
-            return ConfirmationTarget.labels(focused: focused.flatMap { faceLabel($0) }, defaultButton: button.flatMap { faceLabel($0) })
+            return defaultButtonLabels(focused: focused, window: window)
         default:
             return nil
         }
