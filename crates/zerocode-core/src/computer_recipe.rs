@@ -1361,6 +1361,18 @@ mod tests {
             recipe_line_holds_ms(RecipeTool::Browser, &press),
             agent_browser::holds_ms("click").unwrap() + agent_browser::BROWSER_CALLBACK_DEADLINE_MS
         );
+        // A press by name looks for itself, beside the run's own observation.
+        for (tab, looks) in [("browser-1", 1), ("$tab", 2)] {
+            assert_eq!(
+                recipe_line_holds_ms(
+                    RecipeTool::Browser,
+                    &words(&["click", tab, "--text", "Next"])
+                ),
+                agent_browser::holds_ms("click").unwrap()
+                    + looks * agent_browser::BROWSER_CALLBACK_DEADLINE_MS,
+                "{tab}"
+            );
+        }
     }
 
     #[test]

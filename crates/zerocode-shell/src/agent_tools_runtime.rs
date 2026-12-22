@@ -11506,6 +11506,7 @@ async fn dispatch_browser_command(
                 Ok(ClickTarget::At(point)) => {
                     cmd::browser::automate_click_at(app, &state, &argv[1], point).await
                 }
+                Ok(ClickTarget::Named { .. }) => return browser_refused(String::new()),
                 Ok(ClickTarget::MarkSettleLater(mark)) => {
                     let later =
                         cmd::browser::automate_click_mark_later(app, &state, &argv[1], mark);

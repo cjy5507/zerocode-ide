@@ -317,6 +317,18 @@ mod tests {
         }
     }
 
+    /// What a press is aimed at is the screen's own text, in the page as on
+    /// the desktop: a log keeps it and a recording replays it. What is typed
+    /// is still a value.
+    #[test]
+    fn the_name_a_browser_press_is_aimed_at_is_kept_and_typed_text_is_not() {
+        let argv = |list: &[&str]| list.iter().map(|w| (*w).to_string()).collect::<Vec<_>>();
+        let press = argv(&["click", "browser-1", "--text", "다음", "--nth", "2"]);
+        assert!(value_positions("browser", &press).is_empty());
+        let typed = argv(&["type", "browser-1", "#name", "hunter2"]);
+        assert_eq!(value_positions("browser", &typed), [3]);
+    }
+
     #[test]
     fn masked_input_facts_survive_without_the_value_and_general_cards_are_refused() {
         let text = "SYNTHETIC_INPUT_ONLY";

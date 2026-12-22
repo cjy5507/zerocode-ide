@@ -5683,6 +5683,38 @@ pub(crate) async fn automate_click_mark_later(
     Ok((report, look))
 }
 
+/// A press by name, apart from the window: `choose` names the number to press
+/// on the last look. A control that moved or changed between that look and its
+/// press — a page still arranging itself as it opens — was sent nothing, so
+/// the page is looked at once more and the name chosen again. Any other
+/// answer, a press whose end nobody heard above all, stands as it is.
+pub(crate) async fn press_named<T, P, PF, L, LF>(
+    choose: impl Fn() -> Result<usize, String>,
+    press: P,
+    look: L,
+) -> Result<T, BrowserRefusal>
+where
+    P: Fn(usize) -> PF,
+    PF: std::future::Future<Output = Result<T, BrowserRefusal>>,
+    L: FnOnce() -> LF,
+    LF: std::future::Future<Output = Result<(), String>>,
+{
+    let _ = look;
+    press(choose().map_err(BrowserRefusal::Unsent)?).await
+}
+
+/// Why a name pressed nothing, and the controls it is about by the numbers
+/// they press by — the page's words, inside the page's fence.
+pub(crate) fn not_one_named(
+    label: &str,
+    words: &str,
+    nth: Option<usize>,
+    none: &zerocode_core::agent_browser::NotOneNamed,
+) -> String {
+    let _ = (label, words, nth, none);
+    String::new()
+}
+
 /// What a settle-later press answers with, apart from the window (t-9876):
 /// `read` reads the page the moment the press was made, and its legend
 /// decides. Still the legend the press was made on (`pressed_on`, the marks

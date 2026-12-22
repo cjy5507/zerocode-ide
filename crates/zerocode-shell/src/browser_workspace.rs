@@ -1135,6 +1135,23 @@ impl Workspaces {
         .unwrap_or_else(|| Err(PERSONS_STOPPED.to_string()))
     }
 
+    /// The control revision the door may look at itself for a press by name
+    /// (`click --text`) on the work browser `label`: the tab is in `actor`'s
+    /// hands, and stands as that agent last saw it or as it opened. A tab
+    /// anything else moved — the person's hand, a popup, a press nobody heard
+    /// the end of — is refused in the words any change meets there: the door's
+    /// own look would lift the pause that press left (t-66200), and the name be
+    /// pressed again before its agent read what the first press did. `None` for
+    /// a tab that is no work browser.
+    pub(crate) fn admits_a_name(
+        &self,
+        label: &str,
+        actor: Option<&str>,
+    ) -> Result<Option<u64>, String> {
+        let _ = (label, actor);
+        Ok(None)
+    }
+
     /// What the agent does after its look at a work browser came back
     /// without the page's answer (t-67064): who holds the tab now, when the
     /// tab left its hands; otherwise whether the page is busy loading and
