@@ -926,6 +926,7 @@ pub(crate) fn build_report_with(
             email: account.email.clone(),
             label: Some(account.label()),
             signed_in: true,
+            login_expired: false,
             active: active_id.as_deref() == Some(account.id.as_str()),
         })
         .collect();

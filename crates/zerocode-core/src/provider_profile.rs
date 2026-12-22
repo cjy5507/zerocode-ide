@@ -17,6 +17,9 @@ pub struct ProfileSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     pub signed_in: bool,
+    /// The login's last reading found it gone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub login_expired: bool,
     pub active: bool,
 }
 

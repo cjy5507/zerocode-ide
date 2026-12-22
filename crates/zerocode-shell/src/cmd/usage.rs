@@ -592,8 +592,11 @@ pub(crate) fn antigravity_usage(state: State<'_, AppState>, force: bool) -> Usag
 }
 
 fn current_antigravity_report(state: &AppState) -> antigravity_accounts::AntigravityAccountsReport {
-    let can_add = agent_program(AgentKind::Antigravity.slug()).is_some();
-    antigravity_accounts::report(state.config_root(), can_add)
+    antigravity_accounts_report(
+        state.config_root(),
+        state.local_data_root(),
+        &load_settings_resilient(state.settings()).document,
+    )
 }
 
 /// What a moved Antigravity login owes the rest of the window, whichever road

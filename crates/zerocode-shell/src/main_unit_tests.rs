@@ -14644,6 +14644,7 @@ fn only_a_reading_that_says_the_login_is_gone_marks_its_account() {
     for rows in [
         "fn accounts_report(",
         "fn codex_accounts_report(",
+        "fn antigravity_accounts_report(",
         "fn claude_account_usage(",
         "fn account_usage_report(",
     ] {
@@ -45808,7 +45809,8 @@ mod bot_turns {
 
 mod bots_shared_context {
     use crate::cmd::bots::{
-        collect_account_options, collect_codex_options, collect_providers, collect_zo_oauth_entries,
+        BotAccountOption, collect_account_options, collect_codex_options, collect_providers,
+        collect_zo_oauth_entries,
     };
     use crate::usage_runtime::{AccountRow, AccountsReport, CodexAccountRow, CodexAccountsReport};
     use zerocode_core::bots::{BotProvider, BotWireKind};
@@ -45895,8 +45897,9 @@ mod bots_shared_context {
         assert!(providers.iter().all(|meta| meta.runnable));
     }
 
-    #[test]
-    fn bots_provider_metadata_matches_system_login_rows() {
+    /// What the bot form offers for one saved login of each provider that has
+    /// them.
+    fn one_saved_login_each(login_expired: bool) -> Vec<BotAccountOption> {
         let claude = AccountsReport {
             accounts: vec![AccountRow {
                 id: "profile-claude".to_string(),
@@ -45909,7 +45912,7 @@ mod bots_shared_context {
                 plan_display_name: None,
                 pending: None,
                 signed_in: true,
-                login_expired: false,
+                login_expired,
             }],
             active: None,
             nothing_chosen: false,
@@ -45919,7 +45922,14 @@ mod bots_shared_context {
             switched: None,
         };
         let codex = CodexAccountsReport {
-            accounts: vec![],
+            accounts: vec![CodexAccountRow {
+                id: "profile-codex".to_string(),
+                label: String::new(),
+                email: None,
+                workspace_label: None,
+                signed_in: true,
+                login_expired,
+            }],
             active: None,
             system_label: None,
             system_kind: Some("oauth"),
@@ -45930,9 +45940,31 @@ mod bots_shared_context {
             email: None,
             label: None,
             signed_in: true,
+            login_expired,
             active: true,
         };
-        let accounts = collect_account_options(&claude, &codex, &[antigravity]);
+        collect_account_options(&claude, &codex, &[antigravity])
+    }
+
+    /// The form offered an Antigravity login that was gone as one to run on:
+    /// the other two providers' rows said so, and its row had no such word.
+    #[test]
+    fn a_saved_login_that_is_gone_is_offered_as_gone_by_every_provider() {
+        for login_expired in [false, true] {
+            let saved: Vec<_> = one_saved_login_each(login_expired)
+                .into_iter()
+                .filter(|option| !option.is_system)
+                .collect();
+            assert_eq!(saved.len(), 3);
+            for option in saved {
+                assert_eq!(option.signed_in, !login_expired, "{:?}", option.provider);
+            }
+        }
+    }
+
+    #[test]
+    fn bots_provider_metadata_matches_system_login_rows() {
+        let accounts = one_saved_login_each(false);
         let providers = collect_providers();
         for meta in providers {
             let rows: Vec<_> = accounts

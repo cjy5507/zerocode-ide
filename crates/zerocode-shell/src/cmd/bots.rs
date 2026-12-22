@@ -714,11 +714,14 @@ pub(crate) fn collect_codex_options(codex: &CodexAccountsReport) -> Vec<BotAccou
     options
 }
 
-fn collect_accounts(config: &Path, local: &Path) -> Vec<BotAccountOption> {
+fn collect_accounts(
+    config: &Path,
+    local: &Path,
+    settings: &SettingsDocument,
+) -> Vec<BotAccountOption> {
     let claude = crate::usage_runtime::accounts_report(config, local);
     let codex = crate::usage_runtime::codex_accounts_report(config, local);
-    let antigravity =
-        crate::antigravity_accounts::report(config, agent_program("antigravity").is_some());
+    let antigravity = crate::usage_runtime::antigravity_accounts_report(config, local, settings);
     collect_account_options(&claude, &codex, &antigravity.accounts)
 }
 
@@ -753,7 +756,7 @@ pub(crate) fn collect_account_options(
             &acc.id,
             &ids,
             acc.label.as_deref().unwrap_or_default(),
-            acc.signed_in,
+            acc.signed_in && !acc.login_expired,
             acc.active,
             "google-oauth",
         )
@@ -1195,7 +1198,11 @@ fn collect_shared_context(state: &AppState, registry: &BotRegistry) -> BotsShare
         registry,
         state.bots().routines_snapshot().routines,
     );
-    let accounts = collect_accounts(state.config_root(), state.local_data_root());
+    let accounts = collect_accounts(
+        state.config_root(),
+        state.local_data_root(),
+        &load_settings_resilient(state.settings()).document,
+    );
     let lineup = collect_lineup();
     let agents = scm_runtime::detected_agents_past_shims();
     let providers = collect_providers();
@@ -2050,7 +2057,7 @@ pub(crate) async fn bots_auto_generate_draft(
         let registry = load_registry(&config_root).map_err(|_| "generation_failed")?;
         let existing_ids = reserved_bot_ids_from_store_or_empty(&config_root, &registry, routines);
         let settings = load_settings_resilient(&settings).document;
-        let accounts = collect_accounts(&config_root, &local_data_root);
+        let accounts = collect_accounts(&config_root, &local_data_root, &settings);
         let lineup = collect_lineup();
         let mut route = resolve_autogen_main_route(
             settings.default_agent.agent_id(),

@@ -3095,6 +3095,25 @@ pub(super) fn program_of(agent: AgentKind) -> Result<String, String> {
         .ok_or_else(|| format!("이 기계에서 {}을(를) 찾지 못했습니다", agent.command()))
 }
 
+/// The Antigravity accounts panel, its rows marked by the rule the other two
+/// reports mark theirs by. A gauge that is off reads no login again, so it marks
+/// none: nothing would take the mark back.
+pub(super) fn antigravity_accounts_report(
+    config_root: &Path,
+    local_data_root: &Path,
+    settings: &SettingsDocument,
+) -> antigravity_accounts::AntigravityAccountsReport {
+    let can_add = agent_program(AgentKind::Antigravity.slug()).is_some();
+    let mut report = antigravity_accounts::report(config_root, can_add);
+    if settings.antigravity_usage_enabled {
+        let readings = account_readings(&antigravity_account_usage_file(local_data_root));
+        for row in &mut report.accounts {
+            row.login_expired = readings.get(&row.id).is_some_and(says_login_is_gone);
+        }
+    }
+    report
+}
+
 /// The Codex accounts panel: the rows, the selection, and who the machine's
 /// own login is.
 ///
