@@ -1446,10 +1446,14 @@ fn log_tail(line: &Line, id: &str) -> Result<Ended, String> {
     let length = file.metadata().map(|meta| meta.len()).unwrap_or(0);
     let from = length.saturating_sub(64 * 1024);
     file.seek(SeekFrom::Start(from)).map_err(|error| error.to_string())?;
-    let mut text = String::new();
-    file.read_to_string(&mut text).map_err(|error| error.to_string())?;
+    // Read as bytes: the seek can land inside a character, and a job prints what it prints.
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(|error| error.to_string())?;
+    let text = String::from_utf8_lossy(&bytes);
     let lines: Vec<&str> = text.lines().collect();
-    let start = lines.len().saturating_sub(LOG_TAIL_LINES);
+    // A tail that starts past the log's start starts in the middle of a line.
+    let partial = usize::from(from > 0 && lines.len() > 1);
+    let start = lines.len().saturating_sub(LOG_TAIL_LINES).max(partial);
     Ok(Ended::Said(lines[start..].join("\n")))
 }
 
