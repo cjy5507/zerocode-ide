@@ -431,6 +431,34 @@ await test("a count reads the words the page shows and touches nothing", async (
   } finally { await shown.close(); }
 });
 
+/* A control that shows only a picture says what the picture says — the words
+ * a held press already reads — so a judge that reads names can choose it. */
+await test("a_control_that_shows_only_a_picture_is_named_by_it", async () => {
+  const look = await browser.newPage({ viewport: { width: 900, height: 700 } });
+  try {
+    const dot = 'width="24" height="24" src="data:image/gif;base64,R0lGODlhAQABAAAAACw="';
+    await look.setContent(`
+      <button id="find"><img alt="Search" ${dot}></button>
+      <a id="cart" href="#cart"><i aria-label="Cart" style="display:inline-block;width:24px;height:24px"></i></a>
+      <input id="send" type="image" alt="Send" ${dot}>
+      <div id="card" style="cursor:pointer;width:80px"><img alt="Blue bowl" ${dot}></div>
+      <button id="own" aria-label="Close"><img alt="x" ${dot}></button>
+      <button id="words"><img alt="star" ${dot}> Save</button>
+      <button id="bare"><img alt="" ${dot}></button>
+      <button id="drop"><img alt="삭제" ${dot}></button>`);
+    const answer = await evalJson(look, lookScript());
+    const said = answer.value.faces.filter((face) => face.hit).map((face) => face.selector + " · " + face.label);
+    const wanted = ["#find · Search", "#cart · Cart", "#send · Send", "#card · Blue bowl", "#own · Close", "#words · Save", "#bare · ", "#drop · 삭제"];
+    assert(JSON.stringify(said) === JSON.stringify(wanted), "the names", said);
+    // What a look can name, a held press reads: a picture's words hold as the control's own do.
+    const words = { delete: "삭제", transfer: "send" };
+    for (const [selector, kind] of [["#drop", "delete"], ["#send", "transfer"]]) {
+      const held = await evalJson(look, script({ selector, held: [{ kind, words: [words[kind]] }] }, CLICK_BODY));
+      assert(held.ok === false && held.code === "held_press" && held.kind === kind, "a control named by its picture was pressed", [selector, held]);
+    }
+  } finally { await look.close(); }
+});
+
 await test("one_snapshot_contains_controls_values_and_context_from_one_epoch", async () => {
   const look = await browser.newPage({ viewport: { width: 900, height: 700 } });
   try {

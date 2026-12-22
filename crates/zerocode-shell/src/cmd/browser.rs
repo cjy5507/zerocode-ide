@@ -1111,7 +1111,7 @@ const zcFail = (code) => zcEncode({ ok: false, code });
 // A walk nobody is watching makes no press that pays, moves money or deletes.
 // `held` is sent only with such a walk's presses: the confirmation gate's
 // rows of words, each with its kind. What the control says of itself — its
-// text, a button's value, its label, its title, the alt of a picture in it —
+// text, a button's value, its label, its title, the alt of a picture it is or holds —
 // is read before anything moves, off the button or the link the pressed
 // element stands in; one that says such a word is answered unpressed, with
 // the kind and the words it said. A control that says nothing is not held:
@@ -1124,7 +1124,7 @@ const zcHeldPress = (element, held) => {
   const said = [
     control.innerText || control.textContent,
     /^(button|submit|reset|image)$/i.test(control.type || "") ? control.value : null,
-    named(control, "aria-label"), named(control, "title"),
+    named(control, "aria-label"), named(control, "title"), named(control, "alt"),
     ...pictures.map((part) => named(part, "alt") || named(part, "aria-label")),
   ].filter((words) => typeof words === "string").join(" ").replace(/\s+/g, " ").trim();
   const folded = said.toLowerCase();
@@ -4530,6 +4530,10 @@ const zcMarkName = (el) => {
   if (!secret && "value" in el && el.value) return String(el.value);
   const title = el.getAttribute && el.getAttribute("title");
   if (title && title.trim()) return title.trim();
+  // A control that shows only a picture says what the picture says: the words `zcHeldPress` reads too.
+  const pictured = [el, ...el.querySelectorAll("img[alt], [aria-label]")]
+    .map((part) => part.getAttribute("alt") || part.getAttribute("aria-label") || "").join(" ").replace(/\s+/g, " ").trim();
+  if (pictured) return pictured;
   const placeholder = el.getAttribute && el.getAttribute("placeholder");
   if (placeholder && placeholder.trim()) return placeholder.trim();
   return "";
