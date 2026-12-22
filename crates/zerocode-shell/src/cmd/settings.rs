@@ -289,15 +289,6 @@ pub(crate) fn set_claude_autoswitch_mode(
     )
 }
 
-#[tauri::command(async)]
-pub(crate) fn claude_autoswitch_mode(
-    state: State<'_, AppState>,
-) -> Result<zerocode_core::account_autoswitch::AutoSwitchMode, String> {
-    Ok(load_settings(state.settings())?
-        .document
-        .claude_autoswitch_mode)
-}
-
 /// What the window has counted, for the settings card (t-26583): the launch
 /// ledger's counters and what the day has cost as far as the window watched it.
 /// What a person set is the settings document's, and comes with its snapshot.

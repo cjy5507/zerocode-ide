@@ -1924,7 +1924,6 @@ const stubBackend = ({ boot, pollers }) => {
         total_ms: 4,
       };
     },
-    claude_autoswitch_mode: () => window.__AUTOSWITCH_MODE__ ?? "ask",
     set_claude_autoswitch_mode: (args) => {
       window.__AUTOSWITCH_MODE__ = args.mode;
       return { revision: 1, claude_autoswitch_mode: args.mode };

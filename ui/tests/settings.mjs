@@ -2850,7 +2850,6 @@ class StatefulBackend {
       case "terminal_command": return this.settings.terminal_command;
       case "terminal_command_argv": return [this.settings.terminal_command];
       case "agent_teams_mode": return this.settings.agent_teams_mode;
-      case "claude_autoswitch_mode": return this.settings.claude_autoswitch_mode;
       // What the card says of the window's counting: what is running, what the
       // last hour and day let through, which provider rests, what the day cost.
       // What a person set is the document's, and comes with its snapshot.
