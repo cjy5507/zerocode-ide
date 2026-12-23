@@ -6452,6 +6452,22 @@ pub(crate) fn shown(label: &str) {
     }
 }
 
+/// An act on the tab was refused with nothing sent. What its line goes on with
+/// (`a; b; c`) was written as if it had been done.
+pub(crate) fn act_undone(label: &str) {
+    let now = tokio::time::Instant::now();
+    let mut tabs = acts_on_tabs();
+    let acts = tabs.entry(label.to_string()).or_insert(Acts {
+        last: None,
+        unread: Unread::Left,
+        shown: Some(now),
+    });
+    if acts.unread == Unread::Written {
+        acts.unread = Unread::Left;
+    }
+    acts.shown = acts.shown.map(|_| now);
+}
+
 /// The tabs that each tab's page has opened, until an answer there names them.
 fn new_tabs() -> std::sync::MutexGuard<'static, std::collections::HashMap<String, Vec<String>>> {
     static TABS: std::sync::OnceLock<
@@ -6462,16 +6478,24 @@ fn new_tabs() -> std::sync::MutexGuard<'static, std::collections::HashMap<String
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// The page of `opener` has opened `tab`. Nobody has read its page, which may
+/// still be coming: it stands as one its agent has just acted on.
 #[cfg(any(target_os = "macos", test))]
 pub(crate) fn note_new_tab(opener: &str, tab: &str) {
+    let now = epoch_ms_now().unsigned_abs();
+    note_act(tab, (now, now), Unread::Leaving);
     let mut tabs = new_tabs();
     tabs.entry(opener.to_string())
         .or_default()
         .push(tab.to_string());
 }
 
-pub(crate) fn take_new_tabs(opener: &str) -> Vec<String> {
-    new_tabs().remove(opener).unwrap_or_default()
+/// The tabs its page has opened, for an answer to name once: those that have
+/// closed since are nobody's to read.
+pub(crate) fn take_new_tabs(opener: &str, stands: impl Fn(&str) -> bool) -> Vec<String> {
+    let mut tabs = new_tabs().remove(opener).unwrap_or_default();
+    tabs.retain(|tab| stands(tab));
+    tabs
 }
 
 /// The most a press waits for the tab its page is opening.
@@ -6497,9 +6521,10 @@ pub(crate) async fn await_new_tab(state: &AppState, label: &str) {
             .is_ok_and(|pending| pending);
         let opened = new_tabs().get(label).cloned().unwrap_or_default();
         asked
-            || opened
-                .iter()
-                .any(|tab| !state.browser_panes().contains(tab))
+            || opened.iter().any(|tab| {
+                let stands = state.browser_records().contains_key(tab);
+                stands && !state.browser_panes().contains(tab)
+            })
     })
     .await;
 }

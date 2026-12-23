@@ -11192,10 +11192,16 @@ pub(super) async fn answer_browser_command(
     });
     let chained = acts_on.and_then(|label| cmd::browser::unread_since(label));
     let unseen = acts_on.and_then(|label| cmd::browser::unseen_since(label));
+    let undone = |refused: zerocode_hookd::TeamAnswer| {
+        if let Some(label) = acts_on {
+            cmd::browser::act_undone(label);
+        }
+        refused
+    };
     if zerocode_core::agent_browser::presses_by_name(argv)
         && let Some(refused) = look_for_name(app, argv, pane, expected_revision).await
     {
-        return refused;
+        return undone(refused);
     }
     // The acts of one command follow each other faster than a page comes: one
     // behind an act that may be bringing another page waits for it here, before
@@ -11229,7 +11235,7 @@ pub(super) async fn answer_browser_command(
                     let _ = notify_app.emit_to("main", "browser:workspace", snapshot);
                 })
             }),
-            Err(error) => return door_refused(argv, &error),
+            Err(error) => return undone(door_refused(argv, &error)),
         },
         None => None,
     };
@@ -11251,7 +11257,7 @@ pub(super) async fn answer_browser_command(
             if let Some(operation) = operation {
                 operation.settle(crate::browser_workspace::Dispatch::NotSent);
             }
-            return door_refused(argv, &error);
+            return undone(door_refused(argv, &error));
         }
     };
     let mut dispatched = crate::browser_workspace::Dispatch::Uncertain;
@@ -11359,15 +11365,19 @@ pub(super) async fn answer_browser_command(
         if answer.exit_code == 0 && zerocode_core::agent_browser::observes(verb) {
             cmd::browser::shown(label);
         }
-        if !answers_json(argv) {
-            name_new_tabs(&mut answer, &cmd::browser::take_new_tabs(label));
+        if !answers_json(argv) && !one_object(&answer.stdout) {
+            let stands = |tab: &str| state.browser_records().contains_key(tab);
+            name_new_tabs(&mut answer, &cmd::browser::take_new_tabs(label, stands));
         }
+    }
+    let unsent = answer.exit_code != 0 && dispatched == crate::browser_workspace::Dispatch::NotSent;
+    if unsent {
+        answer = undone(answer);
     }
     // Refused with nothing sent, it stops its chain, and the read at the end is
     // never sent: the page is shown here. An answer asked for as JSON stays one.
     if chained.is_some()
-        && answer.exit_code != 0
-        && dispatched == crate::browser_workspace::Dispatch::NotSent
+        && unsent
         && !answers_json(argv)
         && let Some(label) = label
     {
@@ -11384,16 +11394,29 @@ pub(super) async fn answer_browser_command(
 
 /// An answer, ended with the tabs its page has opened since the last one: a
 /// page opens its links where it likes, and nothing else tells their labels.
+/// Only the revision an answer ends with stands behind them.
 pub(super) fn name_new_tabs(answer: &mut zerocode_hookd::TeamAnswer, tabs: &[String]) {
+    use zerocode_core::agent_browser::WORKSPACE_REVISION_LINE;
     let said = match answer.exit_code {
         0 => &mut answer.stdout,
         _ => &mut answer.stderr,
     };
+    let last = said.trim_end().rfind('\n').map_or(0, |end| end + 1);
+    let mut at = if said[last..].starts_with(WORKSPACE_REVISION_LINE) {
+        last
+    } else {
+        said.len()
+    };
     for tab in tabs {
-        said.push_str(&format!(
-            "새 탭이 열렸습니다: {tab} — zerocode-browser read {tab}\n"
-        ));
+        let named = format!("새 탭이 열렸습니다: {tab} — zerocode-browser read {tab}\n");
+        said.insert_str(at, &named);
+        at += named.len();
     }
+}
+
+/// Whether an answer is one JSON object, asked for as JSON or not.
+pub(super) fn one_object(said: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(said).is_ok_and(|said| said.is_object())
 }
 
 /// A change's answer, ended with the revision the agent's next change may
@@ -12159,7 +12182,16 @@ pub(super) fn fill_answer(
                 | zerocode_core::browser_form::FillStatus::Unread
         )
     });
-    if all_read_back {
+    // Not one of its fields is on the page: nothing was written.
+    let none_there = !report.settled
+        && !report.results.is_empty()
+        && report
+            .results
+            .iter()
+            .all(|result| result.status == zerocode_core::browser_form::FillStatus::NotFound);
+    if none_there {
+        *dispatched = crate::browser_workspace::Dispatch::NotSent;
+    } else if all_read_back {
         *dispatched = crate::browser_workspace::Dispatch::Completed;
     }
     let words = zerocode_core::browser_form::fill_lines(report);
