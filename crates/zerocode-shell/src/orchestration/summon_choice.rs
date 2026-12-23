@@ -5,8 +5,8 @@
 //! `worker-start` lands on exactly the `--agent` it was given; the seat acts
 //! only where the coordinator wrote `--agent auto` and left the choice to it
 //! ([`choose`] — under `on`, or `auto` while its judge has not taken it
-//! back; `auto` starts acting, t-11989). For every summons, whatever its
-//! agent, this module also puts the summons'
+//! back; `auto` starts acting, t-11989). For a summons that named no model,
+//! whatever its agent, this module also puts the summons'
 //! SHAPE to Jev once, after the pane really opened: the head of the brief and
 //! six facts about the ask, closed over the agents the quota gate says could
 //! have carried it this minute and what this ledger's own record of each of
@@ -151,6 +151,11 @@ pub(super) fn record(
         append(&ledger, &row, now_ms);
         return;
     }
+    // A pinned model is the person's word: an apply stage leaves the summons
+    // alone and its row could never carry a mark (t-9087), so nothing is asked.
+    if shadow.model_was_pinned {
+        return;
+    }
     let Some(ask) = summon_choice::ask(&shadow.look(), &shadow.options) else {
         row["outcome"] = json!(ONE_OPTION);
         row["options"] = json!(offered(&shadow));
@@ -242,9 +247,6 @@ fn settle(
             // judgment that could not have named it did not disagree about
             // it, so the row says WHY in a word instead of a mark it has no
             // right to (t-4839).
-            // Nor on one whose model was pinned (t-9087): the pin is the
-            // person's word, an apply stage leaves the summons alone, and a
-            // mark there grades the pin's own CLI rather than the seat.
             //
             // And no baseline mark on the rows that are compared (t-11989).
             // Today's rule is the launched model's own vendor CLI (t-6342),
@@ -257,8 +259,6 @@ fn settle(
             if !shadow.auto {
                 if !ask.offered(&shadow.pinned.agent) {
                     row[summon_choice::NOT_COMPARED_KEY] = json!(summon_choice::NOT_OFFERED);
-                } else if shadow.model_was_pinned {
-                    row[summon_choice::NOT_COMPARED_KEY] = json!(summon_choice::PINNED);
                 } else {
                     row["agreed"] = json!(pick.chosen == shadow.pinned.agent);
                 }
