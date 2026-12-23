@@ -34710,11 +34710,17 @@ mod browser_look_settle_pin {
         let held = (None, None, Some(Unread::Left));
         line_unread(tab);
         assert_eq!(stands(), held, "nothing is on its way, and nothing was done");
-        // A `wait` in the line, however long it stands, ends in the line.
+        // A `wait` in the line, however long it stands, ends in the line; so does
+        // a look, and the line has not read the page it shows.
         let wait = of_line(tab);
         tokio::time::advance(Duration::from_secs(5)).await;
         drop(wait);
         assert_eq!(stands(), held, "a wait shows no page");
+        let look = of_line(tab);
+        tokio::time::advance(Duration::from_secs(3)).await;
+        shown(tab);
+        drop(look);
+        assert_eq!(stands(), held, "a page that took its time is not read yet");
         tokio::time::advance(BROWSER_SAME_LINE).await;
         drop(of_line(tab));
         assert_eq!(stands(), (None, None, None), "a new turn has read the refusal");
