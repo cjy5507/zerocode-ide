@@ -10998,6 +10998,23 @@ pub(super) fn opened_and_read(
     browser_said(cmd::browser::open_answer(label, true) + &shown)
 }
 
+/// The line between a stopped chain's refusal and the page it stopped at.
+pub(crate) const CHAIN_STOPPED_SAID: &str = "앞 행동까지 된 지금 화면입니다 — 여기서 이어 가세요:";
+
+/// The refusal that stopped a chain (`a && b && read`), ended with the page it
+/// stopped at: what the read at its end would have said, had it been sent. A
+/// page that did not answer (`None`: not in time) leaves the refusal alone.
+pub(super) fn stopped_and_read(
+    mut refused: zerocode_hookd::TeamAnswer,
+    read: Option<zerocode_hookd::TeamAnswer>,
+) -> zerocode_hookd::TeamAnswer {
+    if let Some(read) = read.filter(|read| read.exit_code == 0) {
+        let words = refused.stderr.trim_end();
+        refused.stderr = format!("{words}\n{CHAIN_STOPPED_SAID}\n{}", read.stdout);
+    }
+    refused
+}
+
 pub(super) async fn answer_browser_command(
     app: &AppHandle,
     argv: &[String],
@@ -11062,6 +11079,12 @@ pub(super) async fn answer_browser_command(
             Ok(None) => {}
         }
     }
+    // An agent's act behind one whose page it has not read since: a chain
+    // (`a && b && read`). Asked here, as the look below waits that act out.
+    let began = tokio::time::Instant::now();
+    let chained = label.is_some_and(|label| cmd::browser::last_act(label).is_some())
+        && zerocode_core::agent_browser::acts(verb)
+        && computer_use::confirm::agents_own();
     if zerocode_core::agent_browser::presses_by_name(argv)
         && let Some(refused) = look_for_name(app, argv, pane, expected_revision).await
     {
@@ -11197,6 +11220,22 @@ pub(super) async fn answer_browser_command(
     }
     if let Some(operation) = actor_operation {
         operation.settle(dispatched);
+    }
+    // Refused with nothing sent, it stops its chain, and the read at the end is
+    // never sent: the page is shown here. An answer asked for as JSON stays one.
+    if chained
+        && answer.exit_code != 0
+        && dispatched == crate::browser_workspace::Dispatch::NotSent
+        && !answers_json(argv)
+        && let Some(label) = label
+    {
+        let read = ["read", label.as_str()].map(str::to_string);
+        let read = tokio::time::timeout_at(
+            began + cmd::browser::BROWSER_DOOR_BUDGET,
+            Box::pin(answer_browser_command(app, &read, pane, None, &mut None)),
+        )
+        .await;
+        return stopped_and_read(answer, read.ok());
     }
     answer
 }

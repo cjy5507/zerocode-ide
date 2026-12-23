@@ -158,6 +158,13 @@ pub fn enter_sends() -> bool {
     !RECORDED.try_with(|replays| *replays).unwrap_or(false)
 }
 
+/// Whether this browser step is an agent's own command, no walk's of either
+/// kind.
+#[must_use]
+pub fn agents_own() -> bool {
+    RECORDED.try_with(|_| ()).is_err()
+}
+
 /// Whether this browser step is a goal walk's, which paces its own looks. A
 /// recording does not: no look of the agent whose commands it holds is in it,
 /// so each of its own waits as that agent's did.
