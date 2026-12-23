@@ -81,7 +81,7 @@ pub struct ElementFace {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub visible: Option<FaceFrame>,
     /// The nearest named element above it — the row a star sits in — and,
-    /// after a [`CARD_MARK`], what of the words beside it a pin holds to.
+    /// after a `CARD_MARK`, what of the words beside it a pin holds to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<String>,
     /// The words of the card it stands in, when it shares its name.
