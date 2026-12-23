@@ -494,6 +494,61 @@ pub fn carry_status_line(managed: &mut serde_json::Value, home: &serde_json::Val
     fill_missing(managed, home, &[STATUS_LINE_KEY])
 }
 
+/// Where the CLI keeps the moves between two logins it no longer asks about,
+/// in the same file as [`FIRST_RUN_KEYS`].
+pub const APPROVED_MOVES_KEY: &str = "approvedAccountMoves";
+
+/// Let the conversations of every saved login go on under `to` unasked.
+///
+/// Claude Code 2.1.357 stops a conversation begun under another login on 「This
+/// session belongs to another account」, its selection on 「Exit Claude Code」,
+/// and a switch opens every pane again under the new login: all of them stood
+/// there. The person saved these logins to share one history, so each is
+/// approved toward the one being put in the home, in the key 「Continue, and
+/// don't ask again」 writes. A login that is not saved here, or whose row waits
+/// for the person to say whose it is now, is still asked about, and an answer
+/// the file holds stays as it is.
+///
+/// Returns whether `home` changed, so the caller only writes when it did.
+pub fn approve_moves(
+    home: &mut serde_json::Value,
+    saved: &[ClaudeAccount],
+    to: &ClaudeAccount,
+) -> bool {
+    let (Some(held), Some(to)) = (home.as_object_mut(), login_key(to)) else {
+        return false;
+    };
+    let moves: Vec<String> = saved
+        .iter()
+        .filter(|held| held.pending.is_none())
+        .filter_map(login_key)
+        .filter(|from| *from != to)
+        .map(|from| format!("{from}>{to}"))
+        .collect();
+    if moves.is_empty() {
+        return false;
+    }
+    let Some(approved) = held
+        .entry(APPROVED_MOVES_KEY)
+        .or_insert_with(|| serde_json::json!({}))
+        .as_object_mut()
+    else {
+        return false;
+    };
+    let before = approved.len();
+    for key in moves {
+        approved.entry(key).or_insert(serde_json::Value::Bool(true));
+    }
+    approved.len() != before
+}
+
+/// One side of an approved move: a login is its person and its organisation.
+fn login_key(account: &ClaudeAccount) -> Option<String> {
+    let person = tidy_id(account.account_uuid.as_deref())?;
+    let organization = tidy_id(account.organization_uuid.as_deref())?;
+    Some(format!("login:{person}:{organization}"))
+}
+
 /// Copy each of `keys` that `home` has and `managed` lacks.
 fn fill_missing(managed: &mut serde_json::Value, home: &serde_json::Value, keys: &[&str]) -> bool {
     let Some(held) = managed.as_object_mut() else {
@@ -968,5 +1023,50 @@ mod tests {
     #[test]
     fn the_first_run_file_is_not_where_a_status_line_goes() {
         assert!(!FIRST_RUN_KEYS.contains(&STATUS_LINE_KEY));
+    }
+
+    /// The key is spelled as Claude Code 2.1.357 wrote it for 「Continue, and
+    /// don't ask again」: another spelling is a question on every pane again.
+    #[test]
+    fn every_saved_logins_conversations_go_on_under_the_one_in_the_home() {
+        let login = |id: &str, person: Option<&str>, org: &str| ClaudeAccount {
+            account_uuid: person.map(str::to_string),
+            ..account(id, "same@example.test", Some(org))
+        };
+        let to = login("a-1", Some("person-1"), "max");
+        let saved = [
+            to.clone(),
+            // One person in two organisations is two logins.
+            login("a-2", Some("person-1"), "team"),
+            login("a-3", Some("person-2"), "max-2"),
+            login("a-4", None, "max-3"),
+            ClaudeAccount {
+                pending: Some(ClaudeIdentity::default()),
+                ..login("a-5", Some("person-4"), "max-4")
+            },
+        ];
+        let mut home = serde_json::json!({
+            "theme": "dark",
+            "approvedAccountMoves": {"login:person-2:max-2>login:person-1:max": false},
+        });
+        assert!(approve_moves(&mut home, &saved, &to));
+        assert_eq!(
+            home,
+            serde_json::json!({
+                "theme": "dark",
+                "approvedAccountMoves": {
+                    "login:person-2:max-2>login:person-1:max": false,
+                    "login:person-1:team>login:person-1:max": true,
+                },
+            })
+        );
+        assert!(!approve_moves(&mut home, &saved, &to));
+
+        let alone = serde_json::json!({"theme": "dark"});
+        let mut home = alone.clone();
+        assert!(!approve_moves(&mut home, std::slice::from_ref(&to), &to));
+        assert_eq!(home, alone);
+        let mut home = serde_json::json!({"approvedAccountMoves": []});
+        assert!(!approve_moves(&mut home, &saved, &to));
     }
 }

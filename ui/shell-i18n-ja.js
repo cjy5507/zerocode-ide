@@ -2103,7 +2103,7 @@ registerI18nCatalog("ja", {
     "settings.agents.envPlaceholder": "環境変数なし",
     "settings.agents.resetLaunch": "既定値",
     "settings.accounts.title": "Claude アカウント",
-    "settings.accounts.about": "複数持って選べます。選んだアカウントで claude が起動します。",
+    "settings.accounts.about": "複数持って選べます。選んだアカウントで claude が起動し、ここに登録したアカウント同士は確認なしで互いの会話を引き継ぎます。",
     "settings.accounts.add": "アカウントを追加",
     "settings.accounts.adding": "ブラウザーでサインイン中…",
     "settings.accounts.remove": "削除",

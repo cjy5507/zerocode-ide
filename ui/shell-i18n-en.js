@@ -2103,7 +2103,7 @@ registerI18nCatalog("en", {
     "settings.agents.envPlaceholder": "No environment variables",
     "settings.agents.resetLaunch": "Default",
     "settings.accounts.title": "Claude accounts",
-    "settings.accounts.about": "Keep several and pick one. claude runs as whichever is chosen.",
+    "settings.accounts.about": "Keep several and pick one. claude runs as whichever is chosen, and the accounts here carry on each other's conversations without asking.",
     "settings.accounts.add": "Add account",
     "settings.accounts.adding": "Signing in through your browser…",
     "settings.accounts.remove": "Remove",
