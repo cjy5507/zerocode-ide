@@ -437,13 +437,26 @@ fn initialize(app: &AppHandle, root_cache: &Path) -> Result<(), String> {
         remote_debugging_port: 0,
         ..Default::default()
     };
-    if cef::initialize(
+    // The engine puts in a SIGCHLD handler that does nothing (measured
+    // 2026-12-24; `disable_signal_handlers` does not stop it). tokio puts its
+    // own in once, with its first child: after a folder panel and then this,
+    // some panels closed unheard, and the window took them for still standing
+    // for up to a quarter of an hour. So tokio's is given back — unless it was
+    // not in yet: it may go in while the engine starts, and that one stays.
+    // SAFETY: zeros are a valid `sigaction`, and the call only reads into it.
+    let mut on_child_end: libc::sigaction = unsafe { std::mem::zeroed() };
+    unsafe { libc::sigaction(libc::SIGCHLD, std::ptr::null(), &mut on_child_end) };
+    let started = cef::initialize(
         Some(args.as_main_args()),
         Some(&settings),
         Some(&mut cef_app),
         std::ptr::null_mut(),
-    ) != 1
-    {
+    );
+    if on_child_end.sa_sigaction != libc::SIG_DFL {
+        // SAFETY: the handler read above, written back.
+        unsafe { libc::sigaction(libc::SIGCHLD, &on_child_end, std::ptr::null_mut()) };
+    }
+    if started != 1 {
         let _ = unload_library();
         scheduler.stop();
         return Err("CEF browser process initialization failed".to_string());

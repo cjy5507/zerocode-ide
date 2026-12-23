@@ -34540,6 +34540,18 @@ mod tests {
                 && picking.matches("child.wait().await").count() >= 3,
             "the pick helper is a child nobody collects:\n{picking}"
         );
+        // Those waits are tokio's, and tokio hears of a child's end through
+        // the SIGCHLD handler it puts in once: the browser engine puts its own
+        // over it, and must give it back.
+        let engine = include_str!("../../src/chromium_browser.rs");
+        let engine = block_after(engine, "fn initialize(app: &AppHandle");
+        let (before, after) = engine.split_once("cef::initialize(").expect("the start");
+        assert!(
+            before.contains("libc::sigaction(libc::SIGCHLD, std::ptr::null(),")
+                && after.contains("if on_child_end.sa_sigaction != libc::SIG_DFL {")
+                && after.contains("libc::sigaction(libc::SIGCHLD, &on_child_end,"),
+            "the engine's start takes tokio's SIGCHLD handler away:\n{engine}"
+        );
         let desktop = block_after(shipped, "fn desktop_run(");
         for held in [
             "child.try_wait()",
