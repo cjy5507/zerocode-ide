@@ -11332,16 +11332,23 @@ func faceLabelAtPoint(_ point: CGPoint, in pid: pid_t? = nil) -> String? {
     guard AXUIElementCopyElementAtPosition(root, Float(point.x), Float(point.y), &hit) == .success,
           let hit
     else { return nil }
-    let parent = { (element: AXUIElement) in copyElement(element, kAXParentAttribute as String) }
     var shown = faceLabel(hit), around = hit
     for _ in 0..<2 where shown == nil {
-        guard let next = parent(around) else { break }
+        guard let next = axParent(around) else { break }
         around = next
         shown = faceLabel(next)
     }
-    return ConfirmationTarget.pressLabels(hit: hit, shown: shown, read: pressFace, parent: parent,
-                                          children: { copyArray($0, kAXChildrenAttribute as String) ?? [] })
+    return pressWords(hit, shown: shown)
 }
+
+/// What a press on `hit` is asked about by: what it shows, and the words of
+/// the control the press goes to (`ConfirmationTarget.pressLabels`).
+private func pressWords(_ hit: AXUIElement, shown: String?) -> String? {
+    ConfirmationTarget.pressLabels(hit: hit, shown: shown, read: pressFace, parent: axParent,
+                                   children: { copyArray($0, kAXChildrenAttribute as String) ?? [] })
+}
+
+private func axParent(_ element: AXUIElement) -> AXUIElement? { copyElement(element, kAXParentAttribute as String) }
 
 private func pressFace(_ element: AXUIElement) -> ConfirmationTarget.Face {
     func said(_ attribute: String) -> String? {
@@ -11448,10 +11455,11 @@ extension Provider {
                     let why = record == nil ? unreadablePoint(point, in: snapshot) : .notAControl
                     throw ProviderError.coded("element_not_found", ReadingRefusal.backgroundTarget(why))
                 }
+                // Asked about by all it says: a card's first words may be its price.
                 try checkedPress(record.element, label: text, in: snapshot)
-                return text
+                return pressWords(record.element, shown: text)
             }
-            return record.flatMap { faceLabel($0.element) }
+            return record.flatMap { pressWords($0.element, shown: faceLabel($0.element)) }
         }
         switch method {
         case "performSecondaryAction":
@@ -11480,7 +11488,8 @@ extension Provider {
                 try checkedPress(found.element, label: text, defaultButton: face.defaultButton, in: snapshot)
                 RequestContext.current.checkedSecondaryAction = action
             }
-            return face.label
+            // A press by its action's name is asked about as a click there is.
+            return ["AXPress", "AXOpen"].contains(action) ? pressWords(found.element, shown: face.label) : face.label
         case "click":
             let snapshot = try loadSnapshot()
             if let index = try optionalInteger(params, "elementIndex") {
