@@ -26498,6 +26498,8 @@ struct Switching {
     /// taken yet — a test takes them out (t-46106).
     typed: Mutex<std::collections::HashSet<u32>>,
     sessions: Mutex<std::collections::HashMap<u32, zerocode_core::ProviderSession>>,
+    /// The permission mode a pane's hooks last said, when a test says one.
+    modes: Mutex<std::collections::HashMap<u32, String>>,
     accounts: Mutex<std::collections::HashMap<u32, crate::agent_teams::PaneLogin>>,
     /// The account a pane opened NOW runs as — the window's selection.
     selected: std::sync::Arc<Mutex<Option<String>>>,
@@ -26539,6 +26541,7 @@ impl Switching {
             not_claude: Mutex::new(std::collections::HashSet::new()),
             typed: Mutex::new(std::collections::HashSet::new()),
             sessions: Mutex::new(std::collections::HashMap::new()),
+            modes: Mutex::new(std::collections::HashMap::new()),
             accounts: Mutex::new(std::collections::HashMap::new()),
             selected: std::sync::Arc::new(Mutex::new(Some("a-fixture".to_string()))),
             logins: std::sync::Arc::new(Mutex::new(std::collections::HashMap::new())),
@@ -26749,6 +26752,9 @@ impl Host for Switching {
     }
     fn provider_session(&self, term: u32) -> Option<zerocode_core::ProviderSession> {
         self.sessions.lock().unwrap().get(&term).cloned()
+    }
+    fn permission_mode(&self, term: u32) -> Option<String> {
+        self.modes.lock().unwrap().get(&term).cloned()
     }
     fn pane_login(&self, term: u32) -> Option<crate::agent_teams::PaneLogin> {
         self.accounts.lock().unwrap().get(&term).cloned()
@@ -30307,6 +30313,48 @@ fn rewrite_transcript(path: &Path, change: impl Fn(&mut serde_json::Value)) {
         })
         .collect();
     std::fs::write(path, rows).expect("rewritten");
+}
+
+/// A branched conversation's transcript names its mode far behind the tail
+/// (Claude Code 2.1.356): the pane moves on the mode its hooks say. A mode a
+/// relaunch would not start in still keeps it, and so do two words that part.
+#[test]
+fn a_pane_moves_on_the_mode_its_hooks_say() {
+    let unread = "does not say its current permission mode";
+    let bypass = "bypassPermissions";
+    for (leader, written, said, stays) in [
+        (92_100, false, Some(bypass), None),
+        (92_200, true, Some(bypass), None),
+        (92_300, false, None, Some(unread)),
+        (92_400, false, Some("plan"), Some("runs in `plan`")),
+        (92_500, true, Some("plan"), Some(unread)),
+    ] {
+        let stood = WalledClaude::stand(leader, 0);
+        if !written {
+            rewrite_transcript(&stood.transcript, |row| {
+                if let Some(held) = row.as_object_mut() {
+                    held.remove("permissionMode");
+                }
+            });
+        }
+        if let Some(said) = said {
+            let mut modes = stood.host.modes.lock().unwrap();
+            modes.insert(leader + 1, said.to_string());
+        }
+        let at = stood.began + 20_000;
+        let plan = stood.plan(at);
+        stood.host.seating_onto(leader + 2);
+        let applied =
+            crate::account_switch::apply_with(&stood.host, &stood.world, &plan.token, "auto", at)
+                .expect("the default moves");
+        let pane = &applied.panes[0];
+        assert_eq!(pane.ok, stays.is_none(), "{written} {said:?}: {applied:?}");
+        if let Some(needle) = stays {
+            let why = pane.why.as_deref().unwrap_or_default();
+            assert!(why.contains(needle), "{written} {said:?}: {why}");
+            assert!(stood.host.closed().is_empty(), "{written} {said:?}");
+        }
+    }
 }
 
 /// What a pane runs is read off its own transcript, or the pane is not
