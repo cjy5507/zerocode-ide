@@ -8,6 +8,7 @@
  *
  *   WINDOW_SUITES='^conversation-beside$' node ui/tests/window.mjs */
 import { afterTurns, openAfterScene } from "./conversation-after.mjs";
+import { openPaneConversation } from "./conversation-parity.mjs";
 import { foldConversations, openWindowTestPage } from "./window-boot.mjs";
 
 /* The window the person passed the draft at: with both side columns open its
@@ -105,6 +106,7 @@ const settle = (page) => page.evaluate(async () => {
 });
 
 export async function testConversationBeside(browser, origin, ok) {
+  await testChangesFarFromReading(browser, origin, ok);
   const { page, faults } = await openWindowTestPage(browser, origin, WIDE);
   try {
     await openAfterScene(page);
@@ -396,4 +398,32 @@ export async function testConversationBeside(browser, origin, ok) {
   } finally {
     await page.close();
   }
+}
+
+/* The changes of an answer far above what is being read, asked for from the right column. The panel narrows the list as
+ * it opens; the list goes to that answer's card all the same, not back to the row that was being read. */
+export async function testChangesFarFromReading(browser, origin, ok) {
+  const { page, faults } = await openWindowTestPage(browser, origin, { context: { viewport: ROOMY } });
+  try {
+    const words = "읽던 줄을 잃지 않아야 합니다. ".repeat(20);
+    const after = Array.from({ length: 40 }, (_, at) => ({ role: at % 2 ? "assistant" : "user", text: `${at}번째 말입니다. ${words}`,
+      message_index: afterTurns.length + at, session_id: "after-session" }));
+    await openPaneConversation(page, [...afterTurns, ...after]);
+    await foldConversations(page);
+    await settle(page);
+    const seen = await page.evaluate(async () => {
+      const list = document.querySelector(".pane-chat .helper-turns");
+      const rest = async () => { for (let beat = 0; beat < 4; beat += 1) await window.__PAINTED__(); };
+      list.scrollTop -= 2400;
+      await rest();
+      const from = Math.round(chatFootGap(list));
+      const card = showAnswerResult(list, list.__run.helper.turns.find((turn) => turn.text === "문서 제목을 정리했습니다."));
+      await rest();
+      return { from, panels: document.querySelectorAll(".pane-chat .chat-beside").length,
+        under: Math.round(card.getBoundingClientRect().top - list.getBoundingClientRect().top), room: list.clientHeight };
+    });
+    ok("beside: the changes of an answer far from what is being read bring that answer's card into sight as the panel opens",
+      seen.from > 500 && seen.panels === 1 && seen.under >= 0 && seen.under < seen.room / 2, JSON.stringify(seen));
+    ok("beside: going to a far answer raises no page errors", faults.length === 0, faults.join("\n"));
+  } finally { await page.close(); }
 }

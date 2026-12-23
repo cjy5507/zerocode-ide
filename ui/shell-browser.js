@@ -1109,7 +1109,7 @@ function watchBrowserWorkspace(tab, { beside = false } = {}) {
   if (!browserWorkspaceLive(tab) || !tab.agentWorkspace) return;
   const shownBefore = browserShowsBeside();
   if (beside && !browserWorkspaceOnScreen(tab)) {
-    const source = currentTab();
+    const source = activeTabIn(focusedPane);
     const priorPane = tab.pane;
     const nextPane = standBesideFocused();
     tab.workspaceReturn = { id: source?.id, pane: priorPane, viewPane: nextPane };

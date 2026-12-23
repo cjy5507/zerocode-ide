@@ -119,21 +119,23 @@ const dragTab = async (page, id, side, across = 0.5) => {
 };
 
 /* An agent's work browser, standing behind the terminal in front: the title bar's 「옆에 작업 보기」 is what shows it. */
-const standWorkBrowser = async (page) => {
-  await page.evaluate(() => {
+const standWorkBrowser = async (page, label = "browser-960") => {
+  await page.evaluate((label) => {
     const terminal = tabs.find((tab) => tab.kind === "term");
     const term = activePaneOf(terminal) ?? terminal.term;
     paneSessions.delete(term);
     paneAgents.set(term, "codex");
-    const state = { label: "browser-960", mode: "agent", revision: 3, inFlight: 0, needsObservation: false,
+    const state = { label, mode: "agent", revision: 3, inFlight: 0, needsObservation: false,
       ownerTerm: String(term), snapshotSupported: true };
-    window.__ANSWER__.get_browser_workspaces = () => [state];
+    const states = [state, ...(window.__WORK_BROWSERS__ ?? [])];
+    window.__WORK_BROWSERS__ = states;
+    window.__ANSWER__.get_browser_workspaces = () => states;
     window.__ANSWER__.browser_snapshot = () => "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jr1sAAAAASUVORK5CYII=";
     for (const hear of window.__LISTENERS__["browser:agent-open"] ?? []) {
-      hear({ payload: { label: "browser-960", url: "https://example.com/work", term } });
+      hear({ payload: { label, url: "https://example.com/work", term } });
     }
-  });
-  await page.waitForFunction(() => tabs.some((one) => one.label === "browser-960"));
+  }, label);
+  await page.waitForFunction((label) => tabs.some((one) => one.label === label), label);
   await page.evaluate(() => {
     for (const hear of window.__LISTENERS__["browser:workspace"] ?? []) {
       hear({ payload: window.__ANSWER__.get_browser_workspaces()[0] });
@@ -193,6 +195,41 @@ export async function testPickedWorkBrowser(browser, origin, ok) {
       } finally { await page.close(); }
     }
   }
+}
+
+/* Two of an agent's work browsers picked one after the other: each one folded goes back to the conversation both left. */
+export async function testFoldedWorkBrowsers(browser, origin, ok) {
+  const { page, faults } = await standWindow(browser, origin, ROOMY_WINDOW);
+  try {
+    const labels = ["browser-960", "browser-961"];
+    for (const label of labels) await standWorkBrowser(page, label);
+    const stands = () => page.evaluate((labels) => {
+      const paneOf = (label) => tabs.find((one) => one.label === label).pane;
+      const talk = tabs.find((one) => one.kind === "term");
+      return { groups: stageGroups().length, home: labels.map((label) => paneOf(label) === talk.pane), talkInFront: activeTabIn(talk.pane)?.id === talk.id };
+    }, labels);
+    for (const label of labels) {
+      await page.evaluate((label) => document.querySelector(`.tab[data-tab="browser:${label}"]`).click(), label);
+      await settled(page);
+    }
+    const picked = await stands();
+    const fold = async (label) => {
+      await page.evaluate((label) => {
+        const tab = tabs.find((one) => one.label === label);
+        setActiveTab(tab.id);
+        groupOf(tab.pane).el.querySelector(".browser-workspace-collapse").click();
+      }, label);
+      await settled(page);
+      return stands();
+    };
+    const second = await fold(labels[1]);
+    const first = await fold(labels[0]);
+    ok("two work browsers picked one after the other stand beside, and each one folded goes back to the conversation both left",
+      picked.groups === 2 && !picked.home[0] && !picked.home[1] && second.groups === 2 && second.home[1] && !second.home[0] && second.talkInFront
+        && first.groups === 1 && first.home[0] && first.talkInFront,
+      JSON.stringify({ picked, second, first }));
+    ok("folding two work browsers raises no page errors", faults.length === 0, faults.join("\n"));
+  } finally { await page.close(); }
 }
 
 /* A divided stage: working in one side does not turn the other side's page. The side without the keyboard fell back to
@@ -337,6 +374,7 @@ export async function testDividedStageKeepsReading(browser, origin, ok) {
 
 export async function testBrowserBeside(browser, origin, ok) {
   await testPickedWorkBrowser(browser, origin, ok);
+  await testFoldedWorkBrowsers(browser, origin, ok);
   await testDividedStageKeepsItsPages(browser, origin, ok);
   await testDividedStageKeepsReading(browser, origin, ok);
   await testDividedStageKeepsTheGlance(browser, origin, ok);

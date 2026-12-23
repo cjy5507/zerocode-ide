@@ -5240,6 +5240,8 @@ function showAnswerResult(list, answer) {
   // card's head comes a step under its top, by the list's own scroll.
   const step = parseFloat(getComputedStyle(card).marginTop) || 0;
   list.scrollTop += card.getBoundingClientRect().top - list.getBoundingClientRect().top - step;
+  // What was read before is left for this card: the panel's narrower list does not go back to it.
+  chatFollowState(list).reading = null;
   (beside ?? card).querySelector(".chat-result-file")?.focus({ preventScroll: true });
   return card;
 }
