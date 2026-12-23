@@ -763,6 +763,13 @@ impl BotsRuntimeState {
         self.pause_queue_where(|item| item.bot_id == bot_id, reason)
     }
 
+    /// The person speaks to this bot now: what waits in its queue stays there,
+    /// and so does what is put in later, until the person lets go of the bot.
+    fn hold_queue_for_person(&mut self, bot_id: &str) {
+        self.queue_takeovers.insert(bot_id.to_string());
+        self.pause_queue_for_bot(bot_id, QueuedMessageStatus::PausedTakeover);
+    }
+
     /// Pauses each pending message `held` names; what is already paused or
     /// stopped stays as it was.
     fn pause_queue_where(
@@ -2546,8 +2553,7 @@ impl BotsRuntime {
         };
         state.moods.insert(bot_id.to_string(), mood);
         if active {
-            state.queue_takeovers.insert(bot_id.to_string());
-            state.pause_queue_for_bot(bot_id, QueuedMessageStatus::PausedTakeover);
+            state.hold_queue_for_person(bot_id);
             let matching_ids: Vec<String> = state
                 .approvals
                 .iter()
@@ -2650,7 +2656,7 @@ impl BotsRuntime {
         state.approvals[pos].status = status.to_string();
         let updated = state.approvals[pos].clone();
         if status == "take_control" {
-            state.pause_queue_for_bot(&updated.bot_id, QueuedMessageStatus::PausedTakeover);
+            state.hold_queue_for_person(&updated.bot_id);
         }
         let next_mood = match status {
             "allowed" => BotMood::Working,
@@ -5129,6 +5135,40 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+        rt.resume_queued_human_messages(TurnHand::Person, &bot.id)
+            .unwrap();
+        assert!(
+            rt.take_next_pending_human_message(&bot, 3_000)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn bots_human_queue_takeover_on_a_card_holds_what_is_queued_after_it() {
+        let (_root, rt) = human_queue_runtime();
+        let bot = make_bot("bot-a", BotProvider::Codex, "profile-a");
+        let admission = rt
+            .begin_human_turn(TurnHand::Person, RELAY_CHANNEL, &bot, 1_000)
+            .unwrap();
+        let _waiter =
+            rt.register_approval_waiter(approval_card("card", &bot.id, RELAY_CHANNEL, "shell", 1));
+        rt.resolve_approval(TurnHand::Person, "card", "take_control", None)
+            .unwrap();
+        enqueue(&rt, &bot.id, "after");
+        assert_eq!(
+            rt.queued_human_messages_snapshot()[0].status,
+            QueuedMessageStatus::PausedTakeover
+        );
+        rt.finish_turn(&bot.id, BotMood::Responded);
+        rt.finish_relay_window(RELAY_CHANNEL, admission.generation);
+        assert!(
+            rt.take_next_pending_human_message(&bot, 2_000)
+                .unwrap()
+                .is_none()
+        );
+        rt.set_human_takeover(TurnHand::Person, &bot.id, false)
+            .unwrap();
         rt.resume_queued_human_messages(TurnHand::Person, &bot.id)
             .unwrap();
         assert!(
