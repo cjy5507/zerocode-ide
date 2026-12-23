@@ -90,7 +90,8 @@ pub fn candidate(base: &str, attempt: usize) -> String {
 /// Worker checkout directories stay flat (`t-1403-fix-names`) while their
 /// branches group the readable slug below the ledger id
 /// (`t-1403/fix-names`). Names without that leading task id, and task ids with
-/// no readable slug, keep their spelling.
+/// no readable slug, keep their spelling. A collision number alone stays flat
+/// too, because git cannot hold both `wt/t-1403` and `wt/t-1403/2`.
 #[must_use]
 pub fn branch_component_from_checkout(name: &str) -> String {
     let Some(task_id) = task_id_prefix(name) else {
@@ -102,6 +103,9 @@ pub fn branch_component_from_checkout(name: &str) -> String {
     else {
         return name.to_string();
     };
+    if slug.bytes().all(|byte| byte.is_ascii_digit()) {
+        return name.to_string();
+    }
     format!("{task_id}/{slug}")
 }
 
@@ -379,6 +383,11 @@ mod tests {
         );
         assert_eq!(branch_component_from_checkout("t-1403"), "t-1403");
         assert_eq!(branch_component_from_checkout("drain-gate"), "drain-gate");
+        assert_eq!(branch_component_from_checkout("t-1403-2"), "t-1403-2");
+        assert_eq!(
+            branch_component_from_checkout("t-1403-fix-names-2"),
+            "t-1403/fix-names-2"
+        );
     }
 
     #[test]
@@ -387,6 +396,7 @@ mod tests {
             ("t-1111-went-quiet-fold", "t-1111"),
             ("wt/t-1111-went-quiet-fold", "t-1111"),
             ("wt/t-1111/went-quiet-fold", "t-1111"),
+            ("wt/t-1403-2", "t-1403"),
             ("feature/dev/t-9-드레인-게이트-2", "t-9"),
             ("/workspaces/repo/t-42", "t-42"),
         ] {
