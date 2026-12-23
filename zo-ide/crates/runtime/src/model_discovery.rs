@@ -401,6 +401,10 @@ pub struct DiscoveredModel {
     /// Priority-serving tiers the source declares (Codex `additional_speed_tiers`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub speed_tiers: Vec<String>,
+    /// The catalog capabilities the source states the model has, beside the ones
+    /// its relative lends it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
     /// Release date as a `YYYYMMDD` ordinal, `0` when the source has none.
     #[serde(default)]
     pub released: u64,
@@ -2255,6 +2259,7 @@ pub fn codex_cache_rows(document: &Value, source: &str) -> Vec<DiscoveredModel> 
             max_output_tokens: model.get("max_output_tokens").and_then(Value::as_u64),
             effort_levels,
             speed_tiers,
+            capabilities: Vec::new(),
             released: 0,
             prominence,
             source: source.to_string(),
@@ -2324,12 +2329,20 @@ fn live_answer(source: String, rows: impl FnOnce(&str) -> Vec<DiscoveredModel>) 
     }
 }
 
+/// The catalog capabilities Anthropic's list can state, each with the thinking
+/// type that proves it and what the list then says of that type. A model that
+/// refuses `disabled` thinks on every request; one that takes it may still
+/// think on a request that does not say, so that proves nothing.
+const ANTHROPIC_THINKING: [(&str, &str, bool); 2] =
+    [("adaptive_thinking", "adaptive", true), ("thinking_always_on", "disabled", false)];
+
 /// Rows from an Anthropic `GET /v1/models` document.
 #[must_use]
 pub fn anthropic_rows(document: &Value, source: &str) -> Vec<DiscoveredModel> {
     let Some(data) = document.get("data").and_then(Value::as_array) else {
         return Vec::new();
     };
+    let tokens = |model: &Value, limit: &str| model.get(limit).and_then(Value::as_u64).filter(|&count| count > 0);
     let mut rows = Vec::new();
     for (index, model) in data.iter().enumerate() {
         let Some(id) = model.get("id").and_then(Value::as_str).map(str::trim) else {
@@ -2351,10 +2364,17 @@ pub fn anthropic_rows(document: &Value, source: &str) -> Vec<DiscoveredModel> {
                     |name| name.strip_prefix(ANTHROPIC_DISPLAY_PREFIX).unwrap_or(name).to_string(),
                 ),
             class: None,
-            context_window: None,
-            max_output_tokens: None,
-            effort_levels: Vec::new(),
+            context_window: tokens(model, "max_input_tokens"),
+            max_output_tokens: tokens(model, "max_tokens"),
+            effort_levels: anthropic_effort_levels(model),
             speed_tiers: Vec::new(),
+            capabilities: ANTHROPIC_THINKING
+                .iter()
+                .filter(|(_, kind, when)| {
+                    model["capabilities"]["thinking"]["types"][*kind]["supported"] == *when
+                })
+                .map(|(capability, ..)| (*capability).to_string())
+                .collect(),
             released: model
                 .get("created_at")
                 .and_then(Value::as_str)
@@ -2367,6 +2387,20 @@ pub fn anthropic_rows(document: &Value, source: &str) -> Vec<DiscoveredModel> {
         });
     }
     rows
+}
+
+/// The effort levels an Anthropic row states the model takes, lowest first.
+fn anthropic_effort_levels(model: &Value) -> Vec<String> {
+    let mut levels: Vec<_> = model
+        .pointer("/capabilities/effort")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter(|(_, level)| level["supported"] == true)
+        .filter_map(|(name, _)| api::parse_effort_level(name))
+        .collect();
+    levels.sort_by_key(|level| api::effort_rank(*level));
+    levels.iter().map(|level| level.key().to_string()).collect()
 }
 
 /// `2026-08-31T00:00:00Z` → `20260831`; anything else → `0`.
@@ -2497,6 +2531,7 @@ pub fn google_rows(document: &Value, source: &str) -> Vec<DiscoveredModel> {
             max_output_tokens: model.get("outputTokenLimit").and_then(Value::as_u64),
             effort_levels: Vec::new(),
             speed_tiers: Vec::new(),
+            capabilities: Vec::new(),
             released: 0,
             prominence: u32::try_from(index).unwrap_or(u32::MAX),
             source: source.to_string(),
@@ -2788,6 +2823,7 @@ fn registry_row(id: String, display_name: String, entry: &Value, wire: Value, so
         max_output_tokens: entry.get("maxOutputTokens").and_then(Value::as_u64),
         effort_levels,
         speed_tiers: Vec::new(),
+        capabilities: Vec::new(),
         released: 0,
         prominence: 0,
         source: source.to_string(),
@@ -3387,10 +3423,13 @@ fn discovered_row(
 ) -> Value {
     // A family's shipped window and class are the best statement about a
     // release the provider did not describe: the GPT cap (user-directed
-    // 258k) and Anthropic's 1M/258k split both live in the shipped rows.
+    // 258k) and Anthropic's 1M/258k split both live in the shipped rows, and
+    // a list lowers them but never lifts them.
     let head_window = head.map(api::context_window_for_model);
     let context_window = match (model.context_window, head_window) {
-        (Some(discovered), Some(head)) if model.provider == "openai" => Some(discovered.min(head)),
+        (Some(discovered), Some(head)) if matches!(model.provider.as_str(), "openai" | "anthropic") => {
+            Some(discovered.min(head))
+        }
         (Some(discovered), _) => Some(discovered),
         (None, head) => head,
     };
@@ -3406,7 +3445,12 @@ fn discovered_row(
     } else {
         model.effort_levels.clone()
     };
-    let capabilities = prior.map(api::declared_capabilities).unwrap_or_default();
+    let mut capabilities = prior.map(api::declared_capabilities).unwrap_or_default();
+    for stated in &model.capabilities {
+        if !capabilities.contains(stated) {
+            capabilities.push(stated.clone());
+        }
+    }
 
     let mut row = Map::new();
     row.insert("provider".to_string(), json!(model.provider));
@@ -3793,6 +3837,38 @@ mod tests {
         }
     }
 
+    /// What Anthropic's list says of a release is taken over what its relative
+    /// would lend it, short of lifting the family's window, and what the list
+    /// has no field for is still lent. The first model of a family nobody has
+    /// described gets its thinking form from the list too.
+    #[test]
+    fn what_anthropics_list_states_of_a_release_goes_before_its_relatives_facts() {
+        let yes = json!({"supported": true});
+        let no = json!({"supported": false});
+        let stated = |id: &str, disabled: &Value| {
+            json!({
+                "id": id, "created_at": "2027-02-01T00:00:00Z",
+                "max_input_tokens": 2_000_000, "max_tokens": 192_000,
+                "capabilities": {
+                    "effort": {"supported": true, "max": yes, "low": yes, "high": yes, "medium": yes, "xhigh": no},
+                    "thinking": {"supported": true, "types": {"adaptive": yes, "disabled": disabled, "enabled": no}},
+                },
+            })
+        };
+        let list = json!({"data": [stated("claude-haiku-7", &yes), stated("claude-nova-7", &no)]});
+        let catalog = catalog(anthropic_rows(&list, "anthropic-api"));
+        let value = overlay_value(&catalog, UpdatePolicy::Auto);
+        for (id, window, lent) in [("claude-haiku-7", 1_000_000, true), ("claude-nova-7", 2_000_000, false)] {
+            let rows = value["models"].as_array().unwrap();
+            let row = rows.iter().find(|row| row["ids"][0] == id).expect("the release's row");
+            assert_eq!((&row["context_window"], &row["max_output_tokens"]), (&json!(window), &json!(192_000)), "{id}");
+            assert_eq!(row["effort_levels"], json!(["low", "medium", "high", "max"]), "{id}");
+            let has = |capability: &str| row["capabilities"].as_array().unwrap().contains(&json!(capability));
+            assert!(has("adaptive_thinking") && has("thinking_always_on"), "{id}: {row}");
+            assert_eq!(has("thinking_block_binding"), lent, "{id}: {row}");
+        }
+    }
+
     #[test]
     fn a_new_family_head_repoints_every_alias_of_that_family_under_auto() {
         let catalog = catalog(vec![
@@ -3976,6 +4052,8 @@ mod tests {
         ]});
         let rows = anthropic_rows(&anthropic, "anthropic-api");
         assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].context_window, rows[0].max_output_tokens), (None, None));
+        assert!(rows[0].effort_levels.is_empty() && rows[0].capabilities.is_empty(), "nothing stated");
         assert_eq!(rows[0].released, 20_260_901);
         // The API's maker word comes off: the catalog shows the lineup name
         // and the prompt label adds "Claude" once.
