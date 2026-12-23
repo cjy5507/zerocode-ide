@@ -1097,10 +1097,12 @@ final class Provider {
                   let target = try confirmTarget(method: method, params: params, snapshot: snapshotForDispatch, shortcut: shortcutForDispatch),
                   let kind = confirmKind(of: target, words: words) {
             let message = "\(kind): \(target)"
-            let front = frontPidNow()
-            cacheLock.lock()
-            askedInFront = front
-            cacheLock.unlock()
+            if params["background"]?.bool != true {
+                let front = frontPidNow()
+                cacheLock.lock()
+                askedInFront = front
+                cacheLock.unlock()
+            }
             if let checked = context.checkedPress {
                 let approval = PressApproval(token: UUID().uuidString, target: checked, asked: target,
                                              method: method, agent: context.agent, createdAt: Date())
@@ -1117,13 +1119,16 @@ final class Provider {
             throw ProviderError.coded("confirmation_required", message)
         }
         // The person answers in ZeroCode's own window, which then stands in
-        // front: an act of no borrow goes on in the app it was asked about in.
+        // front: an act of no borrow goes on in the app it names, or was asked
+        // about in. The hand that has just said yes is waited out there.
         if !context.borrowed, params["background"]?.bool != true, params["confirmed"]?.bool == true,
-           params["confirmedTarget"] != nil, let front = frontPidNow(), DesktopSelf.isOwn(front) {
+           method != "performSecondaryAction", params["confirmedTarget"] != nil, let front = frontPidNow(), DesktopSelf.isOwn(front) {
             cacheLock.lock()
             let asked = askedInFront
             cacheLock.unlock()
-            if let asked, asked != front, let app = try? resolveApp("pid:\(asked)") { try recoverWindow(app) }
+            let named = params["app"]?.string ?? asked.map { "pid:\($0)" }
+            if let named, let app = try? resolveApp(named), app.pid != front { try recoverWindow(app) }
+            context.personWait?.front = frontPidNow()
         }
         try ShareControlPanel.refuseInput(method: method, params: params)
         if params["allowSelf"]?.bool != true {
@@ -11378,13 +11383,13 @@ private func elementAtPoint(_ point: CGPoint, in pid: pid_t? = nil) -> AXUIEleme
 /// What a picture of the screen shows a press at `point` goes to, a line each
 /// (`linesPressed`): of `window` alone where the press names one, which the
 /// click may have to raise first.
-private func pictureWords(at point: CGPoint, window: CGWindowID?) -> String? {
+private func pictureWords(at point: CGPoint, from start: CGPoint?, window: CGWindowID?) -> String? {
     let area = CGRect(x: point.x - 240, y: point.y - 60, width: 480, height: 120)
     guard screenCaptureTrusted(),
           let image = CGWindowListCreateImage(area, window == nil ? .optionOnScreenOnly : .optionIncludingWindow,
                                               window ?? kCGNullWindowID, [.boundsIgnoreFraming, .bestResolution]),
           let lines = try? recognizeText(in: image, origin: area.origin, pointsWidth: area.width, pointsHeight: area.height) else { return nil }
-    let pressed = linesPressed(at: point, in: lines, reach: CGSize(width: 120, height: 30))
+    let pressed = linesPressed(at: point, from: start, in: lines, reach: CGSize(width: 120, height: 30))
     return pressed.isEmpty ? nil : pressed.map(\.text).joined(separator: "\n")
 }
 
@@ -11518,11 +11523,11 @@ extension Provider {
         }
         // Where accessibility names neither a word nor a control - a mirrored
         // phone, a remote desktop - what a picture shows there is read too.
-        func pointed(_ point: CGPoint, in snapshot: Snapshot? = nil) -> String? {
+        func pointed(_ point: CGPoint, from start: CGPoint? = nil, in snapshot: Snapshot? = nil) -> String? {
             let hit = elementAtPoint(point, in: snapshot?.app.pid)
             if hit.map(typesInto) == true { return nil }
             let said = hit.flatMap(faceLabelHit), window = snapshot?.windowId ?? RequestContext.current.ocrWindow?.id
-            guard hit.map(controlSpeaks) != true, let shown = pictureWords(at: point, window: window) else { return said }
+            guard hit.map(controlSpeaks) != true, let shown = pictureWords(at: point, from: start, window: window) else { return said }
             return [said, shown].compactMap { $0 }.joined(separator: "\n")
         }
         func label(_ record: ElementRecord?, in snapshot: Snapshot, at point: CGPoint? = nil) throws -> String? {
@@ -11596,7 +11601,7 @@ extension Provider {
         case "mouseDrag":
             // A drag is a click on what it lets go of: a control fires on the
             // mouse-up only where the pointer is released.
-            return pointed(try desktopPoint(params, "toX", "toY"))
+            return pointed(try desktopPoint(params, "toX", "toY"), from: try desktopPoint(params, "fromX", "fromY"))
         case "key", "holdKey", "pressKey", "hotkey":
             // A shortcut that is one of the app's own menu items behind the
             // person is that item, admitted as its press admits it and read by
@@ -11613,8 +11618,9 @@ extension Provider {
             guard let chord = params["key"]?.string else { return nil }
             // In a text field Command with a Delete key only clears the line.
             if params["background"]?.bool != true, throwsAway(chord) {
-                let focused = try method == "pressKey" || method == "hotkey" ? appFocusedElement(loadSnapshot().app.pid) : systemWideFocusedElement()
-                return focused.map(typesInto) == true ? nil : "\(chord) (delete)"
+                let app = try method == "pressKey" || method == "hotkey" ? loadSnapshot().app : nil
+                let focused: AXUIElement? = app.map { appFocusedElement($0.pid) } ?? systemWideFocusedElement()
+                return focused.map(typesInto) == true ? nil : "\(chord) (delete) in \(app?.name ?? focusedAppName(focused))"
             }
             guard firesDefaultButton(chord) || pressesFocusedControl(chord) else { return nil }
             let focused: AXUIElement?

@@ -58,8 +58,14 @@ public func recognizeText(in image: CGImage, origin: CGPoint, pointsWidth: CGFlo
 
 /// The lines of a reading a press at `point` goes to: the one it lies on, or
 /// the nearest within a button's `reach`, and with it the ones right over and
-/// under its middle: "Place" over "order", a price under "Pay".
-public func linesPressed(at point: CGPoint, in lines: [RecognizedLine], reach: CGSize) -> [RecognizedLine] {
+/// under its middle: "Place" over "order", a price under "Pay". A drag goes to
+/// them only where it began in reach of them too (`start`): one that began
+/// elsewhere scrolls.
+public func linesPressed(at point: CGPoint, from start: CGPoint? = nil, in lines: [RecognizedLine], reach: CGSize) -> [RecognizedLine] {
+    if let start {
+        let here = linesPressed(at: point, in: lines, reach: reach)
+        return linesPressed(at: start, in: here, reach: reach).isEmpty ? [] : here
+    }
     func away(_ frame: CGRect) -> CGSize {
         CGSize(width: max(frame.minX - point.x, 0, point.x - frame.maxX), height: max(frame.minY - point.y, 0, point.y - frame.maxY))
     }
