@@ -108,7 +108,7 @@ const TOOL_DETAIL_CHARS = 16 * 1024;
 
 /* The body's two sides from the words they carry (`""` hides a side), in
  * `row`'s own body — a step's, when it is opened. */
-function dressToolBody(row, input, output) {
+function dressToolBody(row, input, output, code = null) {
   let body = row.querySelector(":scope > .helper-tool-body");
   if (!input && !output) return;
   if (!body) {
@@ -125,7 +125,7 @@ function dressToolBody(row, input, output) {
     const words = well.firstElementChild;
     const content = words.querySelector(".helper-tool-text");
     if (words.classList.contains("helper-tool-output")) {
-      dressToolOut(words, content, text);
+      dressToolOut(words, content, text, code);
     } else {
       writeTextContent(content, text);
       clipWith(words, text !== "" && chatClips(text));
@@ -156,14 +156,17 @@ function outEnds(text) {
   return { head: lines.slice(0, CHAT_OUT_ENDS).join("\n"), tail: lines.slice(-CHAT_OUT_ENDS).join("\n"), hidden };
 }
 
-function dressToolOut(words, content, text) {
+/* `code` says what the output is as code (`outCodeOf`), or is null: it is none. */
+function dressToolOut(words, content, text, code) {
   if (words.__said === text) return;
   words.__said = text;
+  words.__code = code;
   const ends = text === "" ? null : outEnds(text);
   if (ends === null) {
     writeClass(words, "is-ends", false);
     words.__ends = undefined;
     content.replaceChildren(...stepOutParts(text, true));
+    colourOut(words, content);
     clipWith(words, text !== "" && chatClips(text));
     return;
   }
@@ -189,6 +192,7 @@ function paintOutEnds(words, content, ends, pressed = false) {
   const door = words.nextElementSibling?.classList.contains("helper-expand") ? words.nextElementSibling : null;
   if (words.classList.contains("is-open")) {
     content.replaceChildren(...stepOutParts(words.__said, true));
+    colourOut(words, content);
     if (door) return;
     const fold = document.createElement("button");
     fold.type = "button";
@@ -212,12 +216,27 @@ function paintOutEnds(words, content, ends, pressed = false) {
   gap.dataset.keyboardOwner = "true";
   gap.setAttribute("aria-expanded", "false");
   gap.textContent = `… ${t("worker.moreLines", "{{n}}줄 더", { n: ends.hidden })}`;
+  // Where the words after it stand in the whole output (`drawCodeSpans`).
+  gap.__resumes = words.__said.replace(/\n+$/, "").length - ends.tail.length;
   gap.addEventListener("click", () => {
     words.classList.add("is-open");
     paintOutEnds(words, content, ends, true);
   });
   content.replaceChildren(...stepOutParts(ends.head, true), gap, ...stepOutParts(ends.tail, true));
+  colourOut(words, content);
   if (pressed) gap.focus({ preventScroll: true });
+}
+
+/* Put an output in the fences' line, as it stands now (`wearOutCode`). */
+function colourOut(words, content) {
+  if (!words.__code || !codeColourable()) return;
+  if (!codeColoursHere()) {
+    codeColour.pendingOuts ??= new Set();
+    codeColour.pendingOuts.add(words);
+    void ensureCodeColours().then(drainPendingCodeColour, () => {});
+    return;
+  }
+  wearOutCode(words, content);
 }
 
 /* ---- the diff --------------------------------------------------------------
@@ -334,11 +353,11 @@ function watchDiffRowsShow(rows) {
 /* Put the rows that show in the fences' line, the first row drawn first. */
 function queueDiffRows(rows) {
   if (rows.length === 0) return;
-  if (!window.CM6) {
+  if (!codeColoursHere()) {
     if (vendorCm6Failed) return;
     codeColour.pendingDiffRows ??= new Set();
     for (const row of rows) codeColour.pendingDiffRows.add(row);
-    void ensureVendorCm6().then(drainPendingCodeColour, () => {});
+    void ensureCodeColours().then(drainPendingCodeColour, () => {});
     return;
   }
   followCodeSelection();
@@ -351,10 +370,7 @@ function queueDiffRows(rows) {
     if (found === null || code === "" || code.length > CODE_COLOUR.largestChars) continue;
     text.__codeColour = CODE_WAITING;
     const key = `${found.name}\n${code}`;
-    codeColour.queue.push({
-      pre: text, words: { data: code }, key, language: found.language, spans: keptCodeSpans(key),
-      parse: null, tree: null, found: [], walked: 0, laid: 0, at: 0, paint: paintDiffSpans,
-    });
+    codeColour.queue.push({ ...codeJob(text, null, key), language: found.language, code, paint: paintDiffSpans });
   }
   askCodeSlice();
 }
@@ -364,7 +380,7 @@ function queueDiffRows(rows) {
  * slice is spent or the person's selection reaches the line (it then waits for the selection to move). */
 function paintDiffSpans(job, clock) {
   const text = job.pre;
-  const code = job.words.data;
+  const code = job.code;
   if (text.textContent !== code) return true;
   if (clock.selected?.intersectsNode(text)) {
     codeColour.held.push(job);
@@ -2220,32 +2236,6 @@ const CODE_COLOUR = Object.freeze({
   largestChars: 32 * 1024,
 });
 
-/* The words agents write after a fence that are not the extension of a file
- * the editor's table knows (it is read by file name): the extension they
- * mean. A whole-name language (`dockerfile`) is found by its name. */
-const CODE_FENCE_EXTENSIONS = Object.freeze({
-  javascript: "js",
-  typescript: "ts",
-  python: "py",
-  rust: "rs",
-  golang: "go",
-  shell: "sh",
-  console: "sh",
-  shellsession: "sh",
-  ruby: "rb",
-  kotlin: "kt",
-  csharp: "cs",
-  "c++": "cpp",
-});
-
-/* The role a colour of the editor's ramp paints. */
-const CODE_ROLE_OF_COLOUR = /^var\(--syntax-([a-z]+)\)$/;
-
-/* The roles a fence leaves in the code's own ink, as the approved mockup
- * draws them: names (the ramp's variable is the ink, near enough) and
- * punctuation — two thirds of a fence's tokens. */
-const CODE_PLAIN_ROLES = Object.freeze(new Set(["variable", "punctuation"]));
-
 /* A fence waiting its turn — or being coloured; and one that wears its
  * colours. */
 const CODE_WAITING = "waiting";
@@ -2335,8 +2325,14 @@ function codeColourable() {
   return !vendorCm6Failed;
 }
 
+/* Whether the table and what reads code with it (shell-code-colours.js) are
+ * both here: the editor brings the table alone. */
+function codeColoursHere() {
+  return Boolean(window.CM6) && typeof stepCodeJob === "function";
+}
+
 function drainPendingCodeColour() {
-  if (!window.CM6) return;
+  if (!codeColoursHere()) return;
   const hosts = codeColour.pendingHosts ? [...codeColour.pendingHosts] : [];
   codeColour.pendingHosts?.clear();
   for (const host of hosts) {
@@ -2345,34 +2341,9 @@ function drainPendingCodeColour() {
   const rows = codeColour.pendingDiffRows ? [...codeColour.pendingDiffRows] : [];
   codeColour.pendingDiffRows?.clear();
   if (rows.length > 0) queueDiffRows(rows.filter((row) => row.isConnected));
-}
-
-/* The editor's ramp as roles: one class a colour, named by the colour's
- * token, but for the roles left plain. Only colours — a weight or a slant
- * the editor gives a role is not carried: the approved mockup colours a
- * fence's code and nothing more. */
-function codeColourHighlighter() {
-  if (codeColour.highlighter !== null) return codeColour.highlighter;
-  const roles = [];
-  for (const spec of editorHighlightStyle().specs) {
-    const role = CODE_ROLE_OF_COLOUR.exec(spec.color ?? "")?.[1];
-    if (role !== undefined && !CODE_PLAIN_ROLES.has(role)) roles.push({ tag: spec.tag, class: role });
-  }
-  codeColour.highlighter = window.CM6.HighlightStyle.define(roles);
-  return codeColour.highlighter;
-}
-
-/* The language a fence's first word names, or null — once a word: a legacy
- * mode is a new language each time the table makes it. */
-function codeLanguageOf(info) {
-  if (!window.CM6) return null;
-  const word = String(info ?? "").trim().split(/[\s,{]/, 1)[0].toLowerCase();
-  if (word === "") return null;
-  if (!codeColour.languages.has(word)) {
-    const found = window.CM6.languageFor(word) ?? window.CM6.languageFor(`code.${CODE_FENCE_EXTENSIONS[word] ?? word}`);
-    codeColour.languages.set(word, found === null ? null : found.language ?? found);
-  }
-  return codeColour.languages.get(word);
+  const outs = codeColour.pendingOuts ? [...codeColour.pendingOuts] : [];
+  codeColour.pendingOuts?.clear();
+  for (const words of outs) colourOut(words, words.querySelector(".helper-tool-text"));
 }
 
 /* Every fence `host` holds, coloured: at once when its code's roles are
@@ -2382,11 +2353,11 @@ function codeLanguageOf(info) {
  * unpainted — the throw is the page's to see, a moment later. */
 function colourCodeIn(host, blocks = null) {
   if (!codeColourable()) return;
-  if (!window.CM6) {
+  if (!codeColoursHere()) {
     if (blocks !== null ? blocks.length === 0 : host.querySelector("pre.md-block") === null) return;
     codeColour.pendingHosts ??= new Set();
     codeColour.pendingHosts.add(host);
-    void ensureVendorCm6().then(drainPendingCodeColour, () => {});
+    void ensureCodeColours().then(drainPendingCodeColour, () => {});
     return;
   }
   followCodeSelection();
@@ -2397,21 +2368,26 @@ function colourCodeIn(host, blocks = null) {
     const language = words === null ? null : codeLanguageOf(pre.dataset.language);
     if (language === null || words.data.length > CODE_COLOUR.largestChars) continue;
     pre.__codeColour = CODE_WAITING;
-    const job = codeJobOf(pre, words, language);
-    if (job.spans !== null) {
-      try {
-        if (drawCodeSpans(job, clock)) continue;
-      } catch (error) {
-        queueMicrotask(() => {
-          throw error;
-        });
-        continue;
-      }
-    }
-    if (!codeColour.held.includes(job)) codeColour.queue.push(job);
+    wearCode({ ...codeJob(pre, words, `${pre.dataset.language}\n${words.data}`), language, code: words.data }, clock);
   }
   codeSliceEnded(clock);
   askCodeSlice();
+}
+
+/* Draw `job` at once when its roles are remembered, as far as the clock
+ * allows; what is left waits in line. */
+function wearCode(job, clock) {
+  if (job.spans !== null) {
+    try {
+      if (drawCodeSpans(job, clock)) return;
+    } catch (error) {
+      queueMicrotask(() => {
+        throw error;
+      });
+      return;
+    }
+  }
+  if (!codeColour.held.includes(job)) codeColour.queue.push(job);
 }
 
 /* The fences of a page come back from aside (`unparkChatPage`, t-54304): the
@@ -2437,6 +2413,11 @@ function colourCodeAgainIn(host) {
   }
   if (letGo.length > 0 && codeColourable()) watchDiffRowsShow(letGo);
   if (again) colourCodeIn(host);
+  // An output's job goes on where it stopped: its words were not drawn again.
+  for (const content of host.querySelectorAll(".helper-tool-text")) {
+    if (content.__codeColour === CODE_WAITING && !inLine.has(content)) codeColour.queue.push(content.__codeJob);
+  }
+  askCodeSlice();
 }
 
 /* Ask for a slice, once, while anything waits. */
@@ -2495,16 +2476,22 @@ function codeTook(clock, kind, from) {
 function nextCodeJob() {
   while (codeColour.queue.length > 0) {
     const job = codeColour.queue.pop();
-    if (job.pre.isConnected && job.pre.__codeColour === CODE_WAITING) return job;
+    if (codeJobStands(job) && job.pre.__codeColour === CODE_WAITING) return job;
   }
   return null;
 }
 
-/* What colouring `pre` takes: its words, and the roles its code came to
- * before — or `null`, and the parse that finds them begins in a slice. */
-function codeJobOf(pre, words, language) {
-  const key = `${pre.dataset.language}\n${words.data}`;
-  return { pre, words, key, language, spans: keptCodeSpans(key), parse: null, tree: null, found: [], walked: 0, laid: 0, at: 0 };
+/* Whether what `job` colours is still on the page — and, of an output whose
+ * words changed since, still these words: they have a newer job. */
+function codeJobStands(job) {
+  return job.pre.isConnected && (job.pre.__codeJob ?? job) === job;
+}
+
+/* What colouring `pre` takes: its words as they stand, and the roles its code
+ * came to before (`key` names both) — or `null`, and the parse of its `code`
+ * in its `language` that finds them begins in a slice. */
+function codeJob(pre, words, key, spans = keptCodeSpans(key)) {
+  return { pre, words, key, spans, parse: null, tree: null, found: [], walked: 0, laid: 0, at: 0 };
 }
 
 /* A fence's words as the prose draws them — one text node — or null: a
@@ -2512,68 +2499,6 @@ function codeJobOf(pre, words, language) {
 function codeWordsOf(pre) {
   const node = pre.firstChild;
   return node !== null && node === pre.lastChild && node.nodeType === Node.TEXT_NODE ? node : null;
-}
-
-/* Take `job` on as far as the slice allows: the parse, the walk over its tree
- * naming each token's role, then the spans. True when the fence is done —
- * coloured, or gone from the page. */
-function stepCodeJob(job, clock) {
-  if (!job.pre.isConnected) return true;
-  if (job.spans === null && job.parse === null && job.tree === null) {
-    if (!codeTimeLeft(clock, "parse")) return false;
-    const from = performance.now();
-    job.parse = job.language.parser.startParse(job.words.data);
-    codeTook(clock, "parse", from);
-  }
-  while (job.parse !== null) {
-    if (!codeTimeLeft(clock, "parse")) return false;
-    const from = performance.now();
-    let tree = job.parse.advance();
-    while (tree === null && performance.now() - from < CODE_COLOUR.stepMs) tree = job.parse.advance();
-    codeTook(clock, "parse", from);
-    if (tree !== null) {
-      job.tree = tree;
-      job.parse = null;
-    }
-  }
-  if (job.tree !== null) {
-    if (codeColour.highlighter === null) {
-      if (!codeTimeLeft(clock, "highlighter")) return false;
-      const from = performance.now();
-      codeColourHighlighter();
-      codeTook(clock, "highlighter", from);
-    }
-    const text = job.words.data;
-    const found = (from, end, classes) => {
-      job.found.push(from, end, codeRoleOf(classes));
-    };
-    while (job.walked < text.length) {
-      if (!codeTimeLeft(clock, "walk")) return false;
-      const from = performance.now();
-      const to = codeUnitEnd(text, job.walked);
-      window.CM6.highlightTree(job.tree, codeColour.highlighter, found, job.walked, to);
-      job.walked = to;
-      codeTook(clock, "walk", from);
-    }
-    job.tree = null;
-    job.spans = job.found;
-    keepCodeSpans(job.key, job.spans, text.length);
-  }
-  return job.paint ? job.paint(job, clock) : drawCodeSpans(job, clock);
-}
-
-/* Where a unit of the walk stops: at the end of the line it reaches, and
- * never past twice its length — a minified line is one long line. */
-function codeUnitEnd(text, from) {
-  const reach = from + CODE_COLOUR.unitChars;
-  if (reach >= text.length) return text.length;
-  const line = text.indexOf("\n", reach);
-  return Math.min(line < 0 ? text.length : line + 1, reach + CODE_COLOUR.unitChars);
-}
-
-/* A span's role: the innermost of the classes the walk gives it. */
-function codeRoleOf(classes) {
-  return classes.slice(classes.lastIndexOf(" ") + 1);
 }
 
 /* Put `job`'s spans in place of the words they hold, a unit at a time from
@@ -2592,39 +2517,56 @@ function codeRoleOf(classes) {
  * list no longer followed. Chromium moves nothing either way. */
 function drawCodeSpans(job, clock) {
   const { spans, pre } = job;
-  while (job.laid < spans.length) {
-    if (job.words.parentNode !== pre) return true;
+  while (job.words !== null && job.laid < spans.length) {
+    const words = job.words;
+    if (words.parentNode !== pre) return true;
+    // An output's doors, and the line between its two ends, stay as they are.
+    if (words.nodeType !== Node.TEXT_NODE) {
+      job.at = words.__resumes ?? job.at + words.textContent.length;
+      job.words = words.nextSibling;
+      continue;
+    }
+    const until = job.at + words.data.length;
+    if (spans[job.laid + 1] <= job.at) {
+      job.laid += 3;
+      continue;
+    }
+    if (spans[job.laid] >= until) {
+      job.at = until;
+      job.words = words.nextSibling;
+      continue;
+    }
     if (clock.selected?.intersectsNode(pre)) {
       codeColour.held.push(job);
       return false;
     }
     if (!codeTimeLeft(clock, "spans")) return false;
     const began = performance.now();
-    const end = Math.min(spans.length, job.laid + 3 * CODE_COLOUR.unitSpans);
-    // Where the unit's last span ends, in the words still plain.
-    const stop = spans[end - 2] - job.at;
-    const text = job.words.data;
-    const rest = stop < text.length ? document.createTextNode(text.slice(stop)) : null;
+    const text = words.data;
     const drawn = document.createDocumentFragment();
-    let at = 0;
-    for (; job.laid < end; job.laid += 3) {
-      const from = spans[job.laid] - job.at;
-      const to = spans[job.laid + 1] - job.at;
-      if (from > at) drawn.append(text.slice(at, from));
+    let at = job.at;
+    for (let put = 0; put < CODE_COLOUR.unitSpans && job.laid < spans.length && spans[job.laid] < until; put += 1) {
+      const from = Math.max(spans[job.laid], at);
+      const to = Math.min(spans[job.laid + 1], until);
+      if (from > at) drawn.append(text.slice(at - job.at, from - job.at));
       const span = document.createElement("span");
-      span.className = `chat-code-${spans[job.laid + 2]}`;
-      span.textContent = text.slice(from, to);
+      span.className = `${job.mark ?? "chat-code-"}${spans[job.laid + 2]}`;
+      span.textContent = text.slice(from - job.at, to - job.at);
       drawn.append(span);
       at = to;
+      // A span that runs on past these words goes on in the next.
+      if (spans[job.laid + 1] > until) break;
+      job.laid += 3;
     }
+    const rest = at < until ? document.createTextNode(text.slice(at - job.at)) : null;
+    job.words = rest ?? words.nextSibling;
+    job.at = at;
     if (rest !== null) drawn.append(rest);
-    job.words.replaceWith(drawn);
-    job.words = rest;
-    job.at += stop;
+    words.replaceWith(drawn);
     codeTook(clock, "spans", began);
-    if (job.words === null) break;
   }
   pre.__codeColour = CODE_WORN;
+  markFoundAgain(pre);
   return true;
 }
 
@@ -3341,7 +3283,8 @@ function dressStepBody(row, turn, run) {
   if (edits.length > 0 && !body.querySelector(":scope > .helper-tool-diff")) body.appendChild(toolDiffNode(edits, words.arg));
   // What the diff and the file's door already say is not said again in IN.
   const input = edits.length > 0 || turn.tool?.file?.path ? "" : words.input;
-  dressToolBody(body, input, output ?? "");
+  const code = output && /^(?:read|grep|bash)$/.test(turn.tool?.kind) ? () => outCodeOf(turn, words, output) : null;
+  dressToolBody(body, input, output ?? "", code);
 }
 
 /* A step's row — a closed details with its line; its body waits for the
@@ -4460,6 +4403,7 @@ function chatFindRanges(root, query) {
 /* Paint the hits the page has drawn — the turns that hold one, each walked
  * once — and the one the walk stands on, which is returned. */
 function paintChatFind(list, query, hits, at) {
+  list.__found = { query, hits, at };
   const api = mdviewHighlightApi();
   const rows = new Map();
   for (const row of list.querySelectorAll(".helper-turn[data-turn]:not(.is-run)")) rows.set(Number(row.dataset.turn), row);
@@ -4485,6 +4429,15 @@ function paintChatFind(list, query, hits, at) {
     else api.registry.set(CHAT_FIND_ACTIVE_HIGHLIGHT, api.make([active]));
   }
   return active;
+}
+
+/* A find's marks stand on the words' own nodes. An output the find opened
+ * takes its colours a moment later, in new nodes: it is marked again. */
+function markFoundAgain(pre) {
+  const list = pre.closest(".helper-turns");
+  const found = list?.__found;
+  if (!found?.query || !pre.textContent.toLowerCase().includes(found.query.toLowerCase())) return;
+  paintChatFind(list, found.query, found.hits, found.at);
 }
 
 /* The hit the walk stands on, brought into view when it is not in it. The
@@ -4631,6 +4584,7 @@ function closeChatFind(page) {
   find.archive = null;
   find.at = null;
   placeChatFindMarker(page, null, null);
+  page.turns.__found = null;
   const api = mdviewHighlightApi();
   api?.registry.delete(CHAT_FIND_HIGHLIGHT);
   api?.registry.delete(CHAT_FIND_ACTIVE_HIGHLIGHT);

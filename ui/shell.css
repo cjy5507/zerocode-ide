@@ -19448,6 +19448,26 @@ pre.md-block > .chat-code-deleted { color: var(--syntax-deleted); }
 }
 
 
+/* An output that is a file's lines, coloured by the editor's own ramp as a
+ * fence's code is (`colourOut`): one rule a role, in that role's token. A step's
+ * ground is nearer its words than a fence's well: the three roles that would
+ * read under 4.5:1 there keep the share a diff's line leaves them. */
+.helper-tool-text > .out-code-keyword { color: var(--syntax-keyword); }
+.helper-tool-text > .out-code-string { color: var(--syntax-string); }
+.helper-tool-text > .out-code-number { color: var(--syntax-number); }
+.helper-tool-text > .out-code-comment { color: color-mix(in srgb, var(--syntax-comment) var(--diff-code-keep), var(--ink-chalk)); }
+.helper-tool-text > .out-code-function { color: var(--syntax-function); }
+.helper-tool-text > .out-code-type { color: var(--syntax-type); }
+.helper-tool-text > .out-code-constant { color: var(--syntax-constant); }
+.helper-tool-text > .out-code-operator { color: var(--syntax-operator); }
+.helper-tool-text > .out-code-tag { color: var(--syntax-tag); }
+.helper-tool-text > .out-code-attribute { color: var(--syntax-attribute); }
+.helper-tool-text > .out-code-meta { color: color-mix(in srgb, var(--syntax-meta) var(--diff-code-keep), var(--ink-chalk)); }
+.helper-tool-text > .out-code-link { color: var(--syntax-link); }
+.helper-tool-text > .out-code-invalid { color: var(--syntax-invalid); }
+.helper-tool-text > .out-code-inserted { color: color-mix(in srgb, var(--syntax-inserted) var(--diff-code-keep), var(--ink-chalk)); }
+.helper-tool-text > .out-code-deleted { color: var(--syntax-deleted); }
+
 /* The inline diff under an edit's row — the extension's block beneath
  * `● Write`: the review surface's rows (`.diff-line`, `.diff-word`) in a
  * well that scrolls on its own and never widens the page. The gutters stay

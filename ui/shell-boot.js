@@ -594,6 +594,14 @@ function loadFocusLayout() {
     .then(() => focusLayout.ready);
 }
 
+// A conversation's code in colour: the editor's table, and what reads with it.
+function ensureCodeColours() {
+  return Promise.all([
+    ensureVendorCm6(),
+    loadShellScript("./shell-code-colours.js", () => typeof stepCodeJob === "function"),
+  ]);
+}
+
 function ensureKnowledge3d() {
   return loadShellScript("./shell-knowledge-3d.js", () => typeof makeKnowledgeGlPainter === "function");
 }

@@ -4,6 +4,7 @@
  * each pinned where a person would see it (t-6323). The checks read the page
  * a browser actually laid out — a font is the face the engine drew with, a
  * fold is the height the row stood at — never the source's own spelling. */
+import { readFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 import { resolve } from "node:path";
 import { chromium, createWindowServer, foldConversations, openWindowTestPage, recordBootPhases, waitBootSettled } from "./window-boot.mjs";
@@ -5341,6 +5342,21 @@ export async function testConversationCodeColours(browser, origin, ok) {
       "P1: the colour rules are keyed on the fence's own spans (`pre.md-block > …`) — the names reach nothing else on the page",
       seen.unscoped.length === 0,
       JSON.stringify({ unscoped: seen.unscoped }),
+    );
+
+    // A fence is named by its language, the editor's table by a file's
+    // extension: a C# block under `c#` stood in one colour, under `cs` in seven.
+    const table = await readFile(new URL("../vendor/build-cm6.mjs", import.meta.url), "utf8");
+    const named = [...new Set([...table.matchAll(/^\s+"?[\w.-]+"?: \["([\w-]+)", /gm)].map((hit) => hit[1]))];
+    const spoken = { "c#": "cs", "C#": "cs", "f#": "fs", objc: "m", pwsh: "ps1", docker: "dockerfile", postgresql: "sql", mysql: "sql" };
+    const lost = await page.evaluate(({ named, spoken }) => {
+      const nameOf = (word) => codeLanguageOf(word)?.name ?? null;
+      return [...named.filter((word) => codeLanguageOf(word) === null), ...Object.keys(spoken).filter((word) => nameOf(word) !== nameOf(spoken[word]) || codeLanguageOf(word) === null)];
+    }, { named, spoken });
+    ok(
+      "P1: a fence under the name of any language the editor's table holds is coloured, and under the names people write for it — `c#`, `objc`, `postgresql`",
+      named.length >= 70 && lost.length === 0,
+      JSON.stringify({ named: named.length, lost }),
     );
 
     // The pixels: the long string and the long comment, painted in their

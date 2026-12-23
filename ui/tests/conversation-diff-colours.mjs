@@ -64,8 +64,9 @@ const step = (id, path, lines) => [
   { role: "assistant", text: `${id} 끝.` },
 ];
 
-/* The page-side hands both checks share: contrast of a node's ink against the ground it stands on. */
-const PROBE = () => {
+/* The page-side hands these checks and an output's (`conversation-out-colours.mjs`) share: contrast of a node's ink
+ * against the ground it stands on. */
+export const PROBE = () => {
   const channels = (value) => {
     const srgb = /color\(srgb (-?[\d.]+) (-?[\d.]+) (-?[\d.]+)(?: \/ ([\d.]+))?/.exec(value);
     if (srgb) return [...srgb.slice(1, 4).map((one) => Math.min(1, Math.max(0, Number(one))) * 255), srgb[4] === undefined ? 1 : Number(srgb[4])];
@@ -99,7 +100,7 @@ const PROBE = () => {
     await frames(3);
     while (performance.now() < until) {
       const idle = typeof codeColour === "undefined" || (codeColour.queue.length === 0 && codeColour.job === null && !codeColour.asked
-        && !codeColour.pendingDiffRows?.size && !codeColour.pendingHosts?.size);
+        && !codeColour.pendingDiffRows?.size && !codeColour.pendingHosts?.size && !codeColour.pendingOuts?.size);
       if (idle) break;
       await frames(1);
     }
@@ -113,7 +114,7 @@ const PROBE = () => {
         for (let at = 0; at < node.data.length; at += 1) roles.push(role);
         return;
       }
-      const mine = /(?:^|\s)diff-code-([a-z]+)(?:\s|$)/.exec(node.className ?? "")?.[1] ?? role;
+      const mine = /(?:^|\s)(?:diff|out)-code-([a-z]+)(?:\s|$)/.exec(node.className ?? "")?.[1] ?? role;
       for (const child of node.childNodes) walk(child, mine);
     };
     walk(text, "");

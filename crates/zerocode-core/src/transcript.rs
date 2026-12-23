@@ -2339,6 +2339,87 @@ pub(crate) fn tool_call_turn(
     })
 }
 
+/// What a zo tool answered, out of the envelope its session keeps it in: a
+/// JSON string, `{"stdout": …, "stderr": …}` for a command and `{"file":
+/// {"content": …}}` for a read. Drawn as it is kept, a file is one line with
+/// its line ends as `\n`.
+///
+/// Read before [`Detail::kept`] cuts: half an envelope is no JSON. Only zo's
+/// own part is read — `tool_name` beside `output` — so another agent's command
+/// that prints such an object stands as printed, and only these tools' own
+/// shapes: `None` for any other, whose text stands as it is. An edit's or a
+/// write's envelope says the call's own change again and is not drawn. What zo
+/// added for a reader — how a failed command ended, a note, what it wrote after
+/// the envelope — follows on lines of its own.
+fn zo_answer(part: &serde_json::Value) -> Option<String> {
+    use serde_json::Value;
+    fn text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+        value.get(key)?.as_str()
+    }
+    let kept = text(part, "output")?;
+    let mut values = serde_json::Deserializer::from_str(kept).into_iter::<Value>();
+    let envelope = values.next()?.ok()?;
+    let after = kept.get(values.byte_offset()..)?.trim();
+    let redirected;
+    let mut words = match text(part, "tool_name")? {
+        "bash" => {
+            envelope.get("interrupted")?;
+            let printed = text(&envelope, "stdout")?;
+            redirected = zo_redirected(printed);
+            vec![
+                redirected.as_deref().unwrap_or(printed),
+                text(&envelope, "stderr")?,
+            ]
+        }
+        "read_file" => {
+            let file = envelope.get("file")?;
+            text(file, "filePath")?;
+            vec![text(file, "content")?]
+        }
+        "grep_search" => {
+            envelope.get("numFiles")?;
+            let names = envelope
+                .get("filenames")?
+                .as_array()?
+                .iter()
+                .filter_map(Value::as_str)
+                .collect();
+            text(&envelope, "content").map_or(names, |found| vec![found])
+        }
+        "edit_file" | "write_file" => {
+            text(&envelope, "filePath")?;
+            envelope.get("structuredPatch")?;
+            Vec::new()
+        }
+        _ => return None,
+    };
+    words.extend(
+        ["returnCodeInterpretation", "recoveryNotice", "toolFeedback"]
+            .iter()
+            .filter_map(|key| text(&envelope, key)),
+    );
+    words.push(after);
+    let mut said = String::new();
+    for line in words.into_iter().filter(|line| !line.is_empty()) {
+        if !said.is_empty() && !said.ends_with('\n') {
+            said.push('\n');
+        }
+        said.push_str(line);
+    }
+    Some(said)
+}
+
+/// A shell read zo ran as its own tool: its note, one line (`[zo] `sed -n
+/// 1,40p a.rs` ran as Read — …`), then that tool's envelope.
+fn zo_redirected(printed: &str) -> Option<String> {
+    let (note, kept) = printed.split_once('\n')?;
+    note.strip_prefix("[zo] `")?;
+    let said = ["read_file", "grep_search"]
+        .iter()
+        .find_map(|tool| zo_answer(&serde_json::json!({ "tool_name": tool, "output": kept })))?;
+    Some(format!("{note}\n{said}"))
+}
+
 pub(crate) fn tool_result_turn(
     part: &serde_json::Value,
     at_ms: Option<i64>,
@@ -2346,7 +2427,7 @@ pub(crate) fn tool_result_turn(
 ) -> TranscriptTurn {
     let output = part.get("content").or_else(|| part.get("output"));
     let text = match output {
-        Some(serde_json::Value::String(text)) => text.clone(),
+        Some(serde_json::Value::String(text)) => zo_answer(part).unwrap_or_else(|| text.clone()),
         Some(serde_json::Value::Array(parts)) => parts
             .iter()
             .filter_map(|part| part.get("text").and_then(serde_json::Value::as_str))
@@ -4035,6 +4116,82 @@ mod tests {
         assert!(result.is_error);
         assert_eq!(turns[1].text, "first\nsecond\nexit code 1");
         assert_eq!(turns[2].tool.as_ref().expect("zo result").call_id, "call-b");
+    }
+
+    /// zo keeps a result as the JSON its model reads. The page draws what the
+    /// tool answered, nothing a person could read lost, and every other text as
+    /// it stands.
+    #[test]
+    fn a_zo_result_is_what_its_tool_answered_and_not_the_envelope_it_is_kept_in() {
+        let said = |tool: &str, output: &str| {
+            let kept = serde_json::json!({"type":"message","message":{"role":"tool","blocks":[{
+                "type":"tool_result","tool_use_id":"call-b","tool_name":tool,"output":output,"is_error":false
+            }]}});
+            turns_in(&kept.to_string())[0].text.clone()
+        };
+        let shell = |stdout: &str, stderr: &str| serde_json::json!({"stdout":stdout,"stderr":stderr,"interrupted":false});
+        let read = |content: &str| {
+            serde_json::json!({"type":"text","file":{"filePath":"/Users/dev/shop/Basket.cs","content":content}})
+                .to_string()
+        };
+
+        let code = "class Basket\n{\n    string title = \"a\";\n}\n";
+        assert_eq!(said("bash", &shell(code, "").to_string()), code);
+        assert_eq!(said("read_file", &read(code)), code);
+        assert_eq!(said("bash", &shell("", "").to_string()), "");
+
+        // Both streams, how it ended, and what zo wrote after the envelope.
+        let mut failed = shell("one\n", "warned");
+        failed["returnCodeInterpretation"] = "exit_code:1".into();
+        assert_eq!(
+            said("bash", &failed.to_string()),
+            "one\nwarned\nexit_code:1"
+        );
+        assert_eq!(
+            said("read_file", &format!("{}\n\nnote", read("a"))),
+            "a\nnote"
+        );
+
+        // A shell read zo ran as its own tool: its note, then the file.
+        let note = "[zo] `sed -n 1,4p Basket.cs` ran as Read — call Read directly next time.";
+        assert_eq!(
+            said(
+                "bash",
+                &shell(&format!("{note}\n{}", read(code)), "").to_string()
+            ),
+            format!("{note}\n{code}")
+        );
+
+        // A search's lines, or the files it found; an edit's own words alone.
+        let mut found = serde_json::json!({"mode":"content","numFiles":2,"filenames":["a.cs","b.cs"],"content":"3:one"});
+        assert_eq!(said("grep_search", &found.to_string()), "3:one");
+        found["content"] = serde_json::Value::Null;
+        assert_eq!(said("grep_search", &found.to_string()), "a.cs\nb.cs");
+        let edit = serde_json::json!({"filePath":"a.cs","oldString":"a","newString":"b","structuredPatch":[],"toolFeedback":"formatted"});
+        assert_eq!(said("edit_file", &edit.to_string()), "formatted");
+
+        // A long file is cut after it is read out of its envelope.
+        let long = said("read_file", &read(&"가".repeat(TOOL_DETAIL_CHARS + 10)));
+        assert_eq!(long.chars().count(), TOOL_DETAIL_CHARS + 1);
+        assert!(long.starts_with('가') && long.ends_with('…'));
+
+        // Every other text stands: plain words, a shape that is not the
+        // tool's, half an envelope, a tool that is none of them.
+        let whole = shell("one", "").to_string();
+        for (tool, output) in [
+            ("bash", "plain words"),
+            ("bash", r#"{"stdout":"one"}"#),
+            ("bash", &whole[..12]),
+            ("read_file", r#"{"bytes":3,"media_type":"image/png"}"#),
+            ("Skill", &whole),
+        ] {
+            assert_eq!(said(tool, output), output, "{tool}");
+        }
+        // And another agent's command that printed one.
+        let claude = serde_json::json!({"type":"user","message":{"content":[{
+            "type":"tool_result","tool_use_id":"call-a","content":whole
+        }]}});
+        assert_eq!(turns_in(&claude.to_string())[0].text, whole);
     }
 
     #[test]
