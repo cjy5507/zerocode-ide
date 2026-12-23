@@ -3733,6 +3733,7 @@ const ROWS = `<!doctype html><title>rows</title>
   <button id="step" disabled><div>Next</div><div>2 of 3</div></button>
   <ul>${["one", "two", "three"].map((row, at) => `<li id="row-${row}"><p>Row ${row}</p><a href="${["#none", "#!", ""][at]}">Remove</a> <a href="/basket">Take</a> <p>Reply from ${row}</p><button>Reply</button>${at === 2 ? "<button>Cancel</button>" : ""}</li>`).join("")}</ul>
   <a href="/cart" data-id="1">Buy</a> <a href="/cart" data-id="2">Buy</a>
+  <div onclick="0"><b>Stir</b></div> <button>Stir</button>
   <a href="/news/1">${"Long name ".repeat(12)}end</a> <a href="/news/2">${"Long name ".repeat(30)}end</a>
   <ul>${["Red", "Green"].map((name) => `<li id="${name}"><h3>Order</h3><p>${name} kettle</p><button>Order</button></li>`).join("")}</ul>
   <p id="shy">Daten&shy;schutz&#8203;</p>
@@ -3784,6 +3785,7 @@ await test("a_press_by_words_goes_to_what_they_name_and_to_nothing_that_stands_b
       ["Erase", {}, "not_one_named", "a name that only holds the words, whatever its markup"],
       ["Remove", {}, "not_one_named", "links that lead nowhere are not one link"],
       ["Buy", {}, "not_one_named", "links to one address that say they are two"],
+      ["Stir", {}, "not_one_named", "a box that listens for its words, and a button of the same"],
       ["Cancel", { near: "Row one" }, "not_one_named", "the one button there is, in another row than the words beside"],
       ["Everything", {}, "element_disabled", "the label of a box that takes no press"],
       ["Next", {}, "element_disabled", "a line of a button that takes no press"],
@@ -3804,7 +3806,7 @@ await test("a_press_by_words_goes_to_what_they_name_and_to_nothing_that_stands_b
     // A name that only holds the words is told whole, or says that it is cut.
     const { answer: { holds } } = await press("Long name");
     assert(holds.length === 2 && holds[0].label.endsWith("name end") && holds[1].label.endsWith("…"), "a name was cut without a word", holds);
-    return "fourteen pressed, a box ticked, six refused, three held";
+    return "thirteen pressed, a box ticked, seven refused, three held";
   } finally { await rows.close(); }
 });
 await test("a_press_by_words_keeps_its_numbers_when_a_press_moves_the_page", async () => {

@@ -34971,7 +34971,7 @@ fn a_press_by_words_that_pressed_nothing_says_why_and_fences_the_pages_words() {
     // None so named: the ones that only hold the words are told, not pressed.
     let part = json!({ "found": 0, "hidden": 0, "list": [], "holds": [shown("담기 취소", "")] });
     let (why, listed) = said(part, None, None);
-    assert!(why.contains("글 전체"), "{why}");
+    assert!(why.contains("글 전체") && why.contains("한 줄") && why.contains("…"), "{why}");
     assert!(listed.starts_with(open) && listed.contains("button 담기 취소\n"), "{listed}");
     let nowhere = |hidden| json!({ "found": 0, "hidden": hidden, "list": [], "holds": [] });
     let (why, listed) = said(nowhere(2), None, None);
