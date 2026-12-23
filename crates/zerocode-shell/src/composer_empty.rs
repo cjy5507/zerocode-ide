@@ -79,31 +79,31 @@ pub(crate) fn observed(agent: &str, grid: &TerminalGrid) -> bool {
 }
 
 /// Whether the pane stands on a choice where its input field would be: the
-/// selection mark and words on the cursor's row, no rule over that row, and
-/// another row of words beside it in the column its own words stand in.
+/// selection mark and words on the cursor's row, inset, and another row of words
+/// beside it no further left than its own.
 ///
 /// Claude Code asks 「This session belongs to another account」 when a
 /// conversation comes back under another login, tells no hook of it, and stands
 /// on 「Exit Claude Code」 (2.1.357): the Enter behind a mail pointer ended three
-/// panes of one restart (2026-12-24). Every choice it draws is read alike, and no
-/// field is one: a field has its rule over its first row, and a draft's other
-/// rows carry no mark.
+/// panes of one restart (2026-12-24). Its `/model`, `/resume` and `/theme` lists
+/// stand inset alike. A field wears the mark at the left edge, and so does an
+/// earlier prompt, whose rows a half-drawn frame can leave the cursor on.
 pub(crate) fn offers_a_choice(agent: &str, grid: &TerminalGrid) -> bool {
     let (row, _) = grid.cursor();
     let line = grid.line(row);
-    let marked = line
-        .trim_start_matches(' ')
+    let inset = indent(&line);
+    let marked = line[inset..]
         .strip_prefix("❯ ")
         .is_some_and(|words| !words.trim().is_empty());
-    if agent != "claude" || !marked || row == 0 || upper_rule_kind(&grid.line(row - 1)).is_some() {
-        return false;
-    }
-    let words = indent(&line) + 2;
-    [row - 1, row + 1]
-        .into_iter()
-        .filter(|beside| *beside < grid.rows())
-        .map(|beside| grid.line(beside))
-        .any(|beside| !beside.trim().is_empty() && indent(&beside) == words)
+    agent == "claude"
+        && inset > 0
+        && marked
+        && [row.checked_sub(1), Some(row + 1)]
+            .into_iter()
+            .flatten()
+            .filter(|beside| *beside < grid.rows())
+            .map(|beside| grid.line(beside))
+            .any(|beside| !beside.trim().is_empty() && indent(&beside) >= inset + 2)
 }
 
 /// The agents whose input field [`observed`] can read as empty — its two arms
@@ -1155,8 +1155,9 @@ mod tests {
         }
     }
 
-    /// Every row of Claude Code's own question is a choice, whichever its selection stands on. No
-    /// field is one: at rest, in a turn, holding a draft of one line or two.
+    /// Every row of Claude Code's own question is a choice, whichever its selection stands on, and
+    /// so is a list whose chosen row wears a check. No field is one — at rest, in a turn, holding a
+    /// draft of one line or two — and no earlier prompt is, with the cursor caught on it.
     #[test]
     fn a_choice_standing_where_the_field_would_be_is_told_from_every_field() {
         for at in 0..4 {
@@ -1171,8 +1172,16 @@ mod tests {
                 assert!(!offers_a_choice("claude", term.grid()), "{mark}");
             }
         }
-        let two_lines = hidden("❯ a first line\r\n  and its second line", 2);
-        assert!(!offers_a_choice("claude", two_lines.grid()));
+        let draft = "❯ a first line\r\n  and its second line";
+        assert!(!offers_a_choice("claude", hidden(draft, 2).grid()));
+        let caught = |rows: &str| {
+            let mut term = Terminal::new(8, RUNNING_WIDTH + 4);
+            term.feed(format!("\x1b[?25l\r\n{rows}\x1b[2;3H").as_bytes());
+            term
+        };
+        let theme = "  ❯ ✔ Dark mode\r\n      Light mode";
+        assert!(offers_a_choice("claude", caught(theme).grid()));
+        assert!(!offers_a_choice("claude", caught(draft).grid()));
     }
 
     /// The probe of the hand-over on a real field (t-86909 r3): a space typed on the empty field
