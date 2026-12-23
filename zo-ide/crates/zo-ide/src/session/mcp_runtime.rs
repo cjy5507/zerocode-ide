@@ -376,6 +376,17 @@ impl RuntimeMcpState {
         None
     }
 
+    /// Refuse a request for a server the manager does not hold now, with the
+    /// reason there is: the background pass has it out to list it, it failed,
+    /// or zo cannot run it.
+    fn refuse_while_out(&self, server_name: &str) -> Result<(), runtime::ToolError> {
+        let held = self.manager.server_names().iter().any(|name| name == server_name);
+        match self.server_unavailable_message(server_name).filter(|_| !held) {
+            Some(message) => Err(bounded_tool_error(message)),
+            None => Ok(()),
+        }
+    }
+
     fn routed_tool_names(&self) -> Vec<String> {
         let mut names = Vec::new();
         for server in self.server_names() {
@@ -486,6 +497,7 @@ impl RuntimeMcpState {
                 let Some(server) = self.pending_server_for_requested_tool(requested) else {
                     return Err(error);
                 };
+                self.refuse_while_out(&server)?;
                 if let Err(refresh_error) = self.refresh_server_tools(&server) {
                     return Err(bounded_tool_error(format!(
                         "MCP server `{server}` could not finish tool discovery for `{requested}`: {refresh_error}"
@@ -622,12 +634,7 @@ impl RuntimeMcpState {
         &mut self,
         server_name: &str,
     ) -> Result<String, runtime::ToolError> {
-        if !self.manager.server_names().iter().any(|name| name == server_name) {
-            if let Some(message) = self.server_unavailable_message(server_name) {
-                return Err(bounded_tool_error(message));
-            }
-        }
-
+        self.refuse_while_out(server_name)?;
         let result = run_blocking(self.manager.list_resources(server_name))
             .map_err(|error| bounded_tool_error(error.to_string()))?;
         serde_json::to_string_pretty(&json!({
@@ -686,12 +693,7 @@ impl RuntimeMcpState {
         server_name: &str,
         uri: &str,
     ) -> Result<String, runtime::ToolError> {
-        if !self.manager.server_names().iter().any(|name| name == server_name) {
-            if let Some(message) = self.server_unavailable_message(server_name) {
-                return Err(bounded_tool_error(message));
-            }
-        }
-
+        self.refuse_while_out(server_name)?;
         let result = run_blocking(self.manager.read_resource(server_name, uri))
             .map_err(|error| bounded_tool_error(error.to_string()))?;
         serde_json::to_string_pretty(&json!({
@@ -796,14 +798,21 @@ impl RuntimeMcpState {
     /// classified failure — `failed` for a terminal failure, or `auth pending`
     /// for an interactive-OAuth bridge still waiting on the browser callback.
     /// Brief lock.
+    ///
+    /// A server whose tools the session already has goes on with those. It is
+    /// asked again when it next says that they changed, not at every turn.
     pub(crate) fn reattach_failed_discovery(
         &mut self,
         unit: DetachedDiscoveryUnit,
         failure: DiscoveryFailure,
     ) {
-        let DetachedDiscoveryUnit { server, manager, .. } = unit;
+        let DetachedDiscoveryUnit { server, manager, old_names } = unit;
         self.manager.reattach_detached(&server, manager);
-        self.record_discovery_failure(&server, failure);
+        if old_names.is_empty() {
+            self.record_discovery_failure(&server, failure);
+        } else {
+            self.mark_server_ready(&server);
+        }
     }
 }
 
@@ -1456,7 +1465,7 @@ fn mcp_annotation_flag(tool: &McpTool, key: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        DiscoveryPassGuard, GlobalToolRegistry, MCP_TOOL_CALL_TIMEOUT_ENV,
+        DiscoveryFailure, DiscoveryPassGuard, GlobalToolRegistry, MCP_TOOL_CALL_TIMEOUT_ENV,
         MCP_TOOL_CALL_TIMEOUT_SECS, RuntimeMcpState,
         RuntimeToolDefinition, begin_pending_discovery, detach_scheduled_discovery_units,
         discover_pending_mcp_tools, finish_pending_discovery, join_discovery_class_futures,
@@ -1835,6 +1844,37 @@ mod tests {
             .call_tool(&mcp_tool_name("alpha", "echo"), None)
             .expect_err("the server is out");
         assert!(refused.to_string().contains("try again"), "{refused}");
+
+        // The same through the `MCPTool` wrapper, which looks the name up first
+        // and does not take the server for one that failed.
+        let refused = state
+            .resolve_mcp_tool_request_name_with_refresh(&mcp_tool_name("alpha", "echo"))
+            .expect_err("the server is out");
+        assert!(refused.to_string().contains("try again"), "{refused}");
+        assert!(state.discovery_errors.is_empty(), "nothing failed");
+    }
+
+    /// A second listing that fails leaves the session the tools of the first,
+    /// and the server is not asked at every turn from then on. A server that
+    /// never listed any stays to be asked.
+    #[test]
+    fn a_second_listing_that_fails_keeps_the_tools_of_the_first() {
+        let server = |name: &str| (name.to_string(), stdio_server("unused", &[]));
+        let mut state = RuntimeMcpState::from_manager_for_test(McpServerManager::from_servers(
+            &std::collections::BTreeMap::from([server("alpha"), server("beta")]),
+        ));
+        let unit = state.detach_pending_for_discovery("alpha").expect("a pending server");
+        state.absorb_discovered(unit, &[managed_tool("alpha", "echo")]);
+        state.pending_servers.push("alpha".to_string());
+
+        for name in ["alpha", "beta"] {
+            let unit = state.detach_pending_for_discovery(name).expect("a pending server");
+            state.reattach_failed_discovery(unit, DiscoveryFailure::failed("too slow"));
+        }
+
+        assert_eq!(state.qualified_tool_names_for_server("alpha"), [mcp_tool_name("alpha", "echo")]);
+        assert_eq!(state.pending_servers, ["beta"]);
+        assert_eq!(state.discovery_errors.keys().collect::<Vec<_>>(), ["beta"]);
     }
 
     #[test]

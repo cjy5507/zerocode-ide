@@ -444,7 +444,9 @@ impl McpServerManager {
             servers: detached,
             unsupported_servers: Vec::new(),
             tool_index: BTreeMap::new(),
-            next_request_id: 1,
+            // The server may be running, and a late answer to an earlier
+            // request is told from a new one by its id alone.
+            next_request_id: self.next_request_id,
             discover_server_timeout_override_ms: self.discover_server_timeout_override_ms,
             listings: self.listings.clone(),
             listed_from_memory: BTreeMap::new(),
@@ -468,13 +470,11 @@ impl McpServerManager {
         mut detached: Self,
         fresh: &[ManagedMcpTool],
     ) -> Result<(), McpServerManagerError> {
-        if let Some(server) = detached.servers.remove(server_name) {
-            self.servers.insert(server_name.to_string(), server);
-        }
         // Whether these tools were asked for or remembered comes back with
         // the server.
         self.listed_from_memory.remove(server_name);
         self.listed_from_memory.append(&mut detached.listed_from_memory);
+        self.reattach_detached(server_name, detached);
         self.commit_server_tools(server_name, fresh)
     }
 
@@ -506,6 +506,7 @@ impl McpServerManager {
         if let Some(server) = detached.servers.remove(server_name) {
             self.servers.insert(server_name.to_string(), server);
         }
+        self.next_request_id = self.next_request_id.max(detached.next_request_id);
     }
 
     pub async fn call_tool(
@@ -1099,6 +1100,12 @@ impl McpServerManager {
         &mut self,
         server_name: &str,
     ) -> Result<Vec<ManagedMcpTool>, McpServerManagerError> {
+        // A server the session has used may hold what a restart would lose
+        // ([`Self::release_unused_servers`]): it is asked once, and left
+        // running when that fails.
+        if self.server_mut(server_name)?.used {
+            return self.discover_tools_for_server_once(server_name).await;
+        }
         with_reset_retry!(
             self,
             server_name,

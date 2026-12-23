@@ -86,10 +86,16 @@ impl<C, T: ToolExecutor> ConversationRuntime<C, T> {
     /// about in every turn and refused in a read-only one. Learned here, on
     /// the turn's own task, the table follows the registry without a lock,
     /// and a tool that declares nothing stays at the highest grade.
+    ///
+    /// An MCP server that is listed again may declare a tool anew, so its
+    /// tools are looked up at every call. No other tool's grade changes in a
+    /// session.
     pub(super) fn learn_declared_mode(&mut self, tool_name: &str, input: &str) {
         let carried = crate::permissions::carried_call(tool_name, input);
         let name = carried.as_ref().map_or(tool_name, |(name, _)| name.as_str());
-        if self.permission_policy.has_tool_requirement(name) {
+        if self.permission_policy.has_tool_requirement(name)
+            && !name.starts_with(crate::tool_guard::MCP_TOOL_PREFIX)
+        {
             return;
         }
         if let Some(mode) = self.tool_executor.declared_mode(name) {

@@ -288,6 +288,8 @@ fn write_manager_mcp_server_script() -> PathBuf {
             "EMIT_TOOLS_CHANGED = os.environ.get('MCP_EMIT_TOOLS_CHANGED') == '1'",
             "STUCK_CURSOR = os.environ.get('MCP_STUCK_CURSOR') == '1'",
             "LIST_TOOLS_DELAY_MS = int(os.environ.get('MCP_LIST_TOOLS_DELAY_MS', '0'))",
+            "LIST_TOOLS_DELAY_FROM = int(os.environ.get('MCP_LIST_TOOLS_DELAY_FROM', '1'))",
+            "TOOLS_ON_TWO_PAGES = os.environ.get('MCP_TOOLS_ON_TWO_PAGES') == '1'",
             "INITIALIZE_HANG_ALWAYS = os.environ.get('MCP_INITIALIZE_HANG_ALWAYS') == '1'",
             "SPAWN_LOG = os.environ.get('MCP_SPAWN_LOG')",
             "TOOLS_FILE = os.environ.get('MCP_TOOLS_FILE')",
@@ -394,7 +396,7 @@ fn write_manager_mcp_server_script() -> PathBuf {
             "                    'result': {'tools': [], 'nextCursor': f'barrier-{barrier_pages}'}",
             "                })",
             "                continue",
-            "        if LIST_TOOLS_DELAY_MS:",
+            "        if LIST_TOOLS_DELAY_MS and tools_list_count >= LIST_TOOLS_DELAY_FROM:",
             "            time.sleep(LIST_TOOLS_DELAY_MS / 1000)",
             "        tools = [",
             "            {",
@@ -424,6 +426,11 @@ fn write_manager_mcp_server_script() -> PathBuf {
             "        result = {'tools': tools}",
             "        if STUCK_CURSOR:",
             "            result['nextCursor'] = 'stuck'",
+            "        # The second page comes for the cursor the first one gave, and",
+            "        # any other cursor ends the server.",
+            "        if TOOLS_ON_TWO_PAGES:",
+            "            cursor = (request.get('params') or {}).get('cursor')",
+            "            result = {None: {'tools': tools, 'nextCursor': 'page2'}, 'page2': {'tools': [dict(tools[0], name='echo2')]}}[cursor]",
             "        send_message({",
             "            'jsonrpc': '2.0',",
             "            'id': request['id'],",
@@ -2486,12 +2493,16 @@ fn detach_then_absorb_round_trips_discovery_routing() {
             manager_server_config(&script_path, "alpha", &parent.join("alpha.log")),
         )]);
         let mut manager = McpServerManager::from_servers(&servers);
+        let _ = manager.take_request_id();
 
         let mut detached = manager
             .detach_for_discovery("alpha")
             .expect("detach alpha");
         // The parent no longer routes alpha while it is detached.
         assert!(manager.server_names().is_empty());
+        // One count of request ids goes with the server and comes back, so
+        // the server never sees an id twice.
+        assert_eq!(detached.next_request_id, manager.next_request_id);
 
         let fresh = detached
             .refresh_server_tools("alpha")
@@ -2499,10 +2510,12 @@ fn detach_then_absorb_round_trips_discovery_routing() {
             .expect("discover on detached unit");
         assert_eq!(fresh.len(), 1);
 
+        let counted = detached.next_request_id;
         manager
             .absorb_discovered("alpha", detached, &fresh)
             .expect("absorb alpha");
         assert_eq!(manager.server_names(), vec!["alpha".to_string()]);
+        assert_eq!(manager.next_request_id, counted);
 
         // The absorbed route is live: the tool call reaches the connection.
         let echo = mcp_tool_name("alpha", "echo");
@@ -2511,6 +2524,111 @@ fn detach_then_absorb_round_trips_discovery_routing() {
             .await
             .expect("absorbed tool routes");
 
+        manager.shutdown().await.expect("shutdown");
+        cleanup_script(&script_path);
+    });
+}
+
+/// A server that is slow to list its tools fails on its own: at the limit for
+/// one page, or at the limit for the whole listing when that is lower. The
+/// server beside it lists.
+#[test]
+fn a_server_slow_to_list_its_tools_times_out_alone() {
+    let runtime = Builder::new_current_thread().enable_all().build().expect("runtime");
+    runtime.block_on(async {
+        let script_path = write_manager_mcp_server_script();
+        let root = script_path.parent().expect("script parent");
+        let servers = BTreeMap::from([
+            ("quick".to_string(), manager_server_config(&script_path, "quick", &root.join("quick.log"))),
+            (
+                "slow".to_string(),
+                manager_server_config_with_env(
+                    &script_path,
+                    "slow",
+                    &root.join("slow.log"),
+                    BTreeMap::from([("MCP_LIST_TOOLS_DELAY_MS".to_string(), "5000".to_string())]),
+                ),
+            ),
+        ]);
+        let mut manager = McpServerManager::from_servers(&servers);
+
+        manager.set_discover_server_timeout_ms(60_000);
+        let error = manager.refresh_server_tools("slow").await.expect_err("no page came");
+        assert!(matches!(error, McpServerManagerError::Timeout { method: "tools/list", .. }), "{error}");
+        let quick = manager.refresh_server_tools("quick").await.expect("the server beside it");
+        assert_eq!(raw_names(&quick), ["echo"]);
+
+        manager.set_discover_server_timeout_ms(150);
+        let error = manager.refresh_server_tools("slow").await.expect_err("the listing took too long");
+        assert!(matches!(error, McpServerManagerError::Timeout { timeout_ms: 150, .. }), "{error}");
+
+        manager.shutdown().await.expect("shutdown");
+        cleanup_script(&script_path);
+    });
+}
+
+/// A list spread over two pages arrives whole and in order.
+#[test]
+fn a_tool_list_on_two_pages_arrives_whole() {
+    let runtime = Builder::new_current_thread().enable_all().build().expect("runtime");
+    runtime.block_on(async {
+        let script_path = write_manager_mcp_server_script();
+        let root = script_path.parent().expect("script parent");
+        let servers = BTreeMap::from([(
+            "alpha".to_string(),
+            manager_server_config_with_env(
+                &script_path,
+                "alpha",
+                &root.join("alpha.log"),
+                BTreeMap::from([("MCP_TOOLS_ON_TWO_PAGES".to_string(), "1".to_string())]),
+            ),
+        )]);
+        let mut manager = McpServerManager::from_servers(&servers);
+
+        let tools = manager.refresh_server_tools("alpha").await.expect("both pages");
+        assert_eq!(raw_names(&tools), ["echo", "echo2"]);
+
+        manager.shutdown().await.expect("shutdown");
+        cleanup_script(&script_path);
+    });
+}
+
+/// A server the session has used is not restarted because it is slow to list
+/// its tools again: it may hold a page, a file or a login. The next call
+/// reaches the same process.
+#[test]
+fn a_server_in_use_outlives_a_second_listing_that_fails() {
+    let runtime = Builder::new_current_thread().enable_all().build().expect("runtime");
+    runtime.block_on(async {
+        let script_path = write_manager_mcp_server_script();
+        let root = script_path.parent().expect("script parent");
+        let log = root.join("alpha.log");
+        let servers = BTreeMap::from([(
+            "alpha".to_string(),
+            manager_server_config_with_env(
+                &script_path,
+                "alpha",
+                &log,
+                BTreeMap::from([
+                    // Past the 300 ms a page may take in the test build.
+                    ("MCP_LIST_TOOLS_DELAY_MS".to_string(), "900".to_string()),
+                    ("MCP_LIST_TOOLS_DELAY_FROM".to_string(), "2".to_string()),
+                ]),
+            ),
+        )]);
+        let mut manager = McpServerManager::from_servers(&servers);
+        let echo = mcp_tool_name("alpha", "echo");
+
+        manager.refresh_server_tools("alpha").await.expect("the first listing");
+        manager.call_tool(&echo, None).await.expect("a call");
+        manager.refresh_server_tools("alpha").await.expect_err("the second listing is slow");
+        manager.call_tool(&echo, None).await.expect("a call to the same server");
+
+        assert_eq!(
+            asked(&log),
+            ["initialize", "tools/list", "tools/call", "tools/list", "tools/call"],
+            "the server was started once"
+        );
         manager.shutdown().await.expect("shutdown");
         cleanup_script(&script_path);
     });
