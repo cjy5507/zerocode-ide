@@ -4720,8 +4720,7 @@ listen("scm:notices", (event) => paintScmNotices(event.payload));
 el("sb-scm-notices").addEventListener("click", (event) => {
   const open = (row) => {
     if (row.root !== activeWorktreePath) selectWorktree(row.root);
-    setActivityItem("checks");
-    openRailSheet("aside");
+    revealActivity("checks");
   };
   if (scmStanding.length === 1) {
     open(scmStanding[0]);

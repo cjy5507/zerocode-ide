@@ -61,9 +61,11 @@ export async function testScmNoticeWindow(browser, origin, ok) {
     ok("the standing condition is a status bar mark naming its PR and checkout",
       standing.exists && !standing.hidden && standing.tip.includes("PR #12") && standing.tip.includes("topic"), JSON.stringify(standing));
     ok("the mark's words never carry the checkout's full path", standing.exists && !standing.tip.includes("/wt/"), standing.tip);
+    // The right column may stand folded: the panel opens where it can be seen.
+    await first.evaluate(() => setPanelFolded("aside", true));
     if (standing.exists && !standing.hidden) await first.click("#sb-scm-notices");
-    const opened = await first.evaluate(() => document.querySelector(".files")?.dataset.activity ?? "");
-    ok("one click on the mark opens the Checks panel", opened === "checks", `activity=${opened}`);
+    const opened = await first.evaluate(() => ({ activity: document.querySelector(".files")?.dataset.activity ?? "", folded: folded.aside }));
+    ok("one click on the mark opens the Checks panel, and the folded column with it", opened.activity === "checks" && !opened.folded, JSON.stringify(opened));
 
     await first.evaluate(() => {
       window.__CHOSEN_SCM__ = [];
