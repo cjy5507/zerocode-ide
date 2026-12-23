@@ -42,6 +42,9 @@ pub const SCREEN_SPACE: &str = "screen";
 pub const LOOK_ID_KEY: &str = "lookId";
 pub const ITEMS_KEY: &str = "items";
 pub const LEGEND_KEY: &str = "legend";
+/// The item key that says whose a control is that shares its name: the words
+/// of its card.
+pub const NEAR_KEY: &str = "near";
 /// The item key that says a mark's control is a page's own — inside a web
 /// area the look holds — and not the browser's. Written only when true.
 pub const IN_PAGE_KEY: &str = "inPage";
@@ -77,9 +80,25 @@ pub struct ElementFace {
     /// The frame cut by the clipping containers above it (none: all of it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub visible: Option<FaceFrame>,
-    /// The nearest named element above it — the row a star sits in.
+    /// The nearest named element above it — the row a star sits in — and,
+    /// after a [`CARD_MARK`], what of the words beside it a pin holds to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<String>,
+    /// The words of the card it stands in, when it shares its name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub near: Option<String>,
+}
+
+/// What parts a context from the words of the card in it.
+const CARD_MARK: char = '\u{1f}';
+
+/// What of a card's words stands still: its letters. A price, a clock or a
+/// count in it changes on its own.
+#[must_use]
+pub fn place_of(near: &str) -> String {
+    near.chars()
+        .filter(|character| character.is_alphabetic())
+        .collect()
 }
 
 /// A rectangle on the wire, window-local.
@@ -161,6 +180,7 @@ pub fn element_faces<H>(records: &BTreeMap<usize, RenderedRecord<H>>) -> Vec<Ele
                 signature: record.signature.clone(),
                 visible: record.visible.map(FaceFrame::from),
                 context: record.context.clone(),
+                near: None,
             })
         })
         .collect()
@@ -566,6 +586,8 @@ pub struct PlacedMark {
     pub name: String,
     /// The nearest named element above it ("" when none).
     pub context: String,
+    /// The words of its card, when it shares its name ("" when not).
+    pub near: String,
     /// Whether its centre lies inside a web area the same look holds: a
     /// control of the page a browser shows, as against the browser's own
     /// window buttons, tabs, toolbar and address field.
@@ -738,7 +760,12 @@ pub fn plan_where(input: &MarkInput<'_>, may_mark: impl Fn(&ElementFace) -> bool
     // would put the other under its number.
     let mut identities: BTreeMap<(&str, &str, &str), usize> = BTreeMap::new();
     for face in input.faces {
-        *identities.entry(face.identity()).or_default() += 1;
+        let (signature, words, context) = face.identity();
+        *identities.entry((signature, words, context)).or_default() += 1;
+        // One told by its card still counts beside a look-alike that is not.
+        if let Some((bare, _)) = context.split_once(CARD_MARK) {
+            *identities.entry((signature, words, bare)).or_default() += 1;
+        }
     }
     chosen.retain(|candidate| identities[&candidate.face.identity()] == 1);
     // 2. One target, one mark: the better role keeps it.
@@ -820,6 +847,7 @@ pub fn plan_where(input: &MarkInput<'_>, may_mark: impl Fn(&ElementFace) -> bool
             signature: face.signature.clone(),
             name: face.words().to_string(),
             context: face.context.clone().unwrap_or_default(),
+            near: face.near.clone().unwrap_or_default(),
             in_page: pages
                 .iter()
                 .any(|page| page.contains_point(face.local().mid_x(), face.local().mid_y())),
@@ -882,6 +910,9 @@ pub fn items(plan: &MarkPlan) -> Vec<Value> {
             if mark.in_page {
                 item[IN_PAGE_KEY] = json!(true);
             }
+            if !mark.near.is_empty() {
+                item[NEAR_KEY] = json!(mark.near);
+            }
             item
         })
         .collect()
@@ -889,8 +920,13 @@ pub fn items(plan: &MarkPlan) -> Vec<Value> {
 
 /// One legend line: `7 button Save @412,88` — the number, the role, the
 /// words when it has any, and its centre in whatever space the item speaks.
+/// One that shares its name says whose it is: `7 button Add (Hat $19) @412,88`.
 #[must_use]
 pub fn legend_line(item: &Value) -> Option<String> {
+    line_saying(item, str::to_string)
+}
+
+fn line_saying(item: &Value, beside: impl Fn(&str) -> String) -> Option<String> {
     let mark = item.get("mark")?.as_u64()?;
     let role = item.get("role").and_then(Value::as_str).unwrap_or_default();
     let x = item.get("centerX")?.as_f64()?.round();
@@ -906,13 +942,19 @@ pub fn legend_line(item: &Value) -> Option<String> {
     } else {
         format!(" {role}")
     };
-    Some(format!("{mark}{role}{label} @{x},{y}"))
+    let near = item
+        .get(NEAR_KEY)
+        .and_then(Value::as_str)
+        .map(|near| format!(" ({})", beside(near)))
+        .unwrap_or_default();
+    Some(format!("{mark}{role}{label}{near} @{x},{y}"))
 }
 
 /// Whether two looks' items read as the same legend: as many items, each
 /// read as its [`legend_line`] — the words a question is asked in — in the
-/// same order. A caret that blinked or a pixel that moved is not a legend that
-/// moved; a control renumbered, renamed or moved to another centre is.
+/// same order. A caret that blinked, a pixel that moved or a price that
+/// ticked beside a control is not a legend that moved; a control renumbered,
+/// renamed or moved to another centre is.
 /// The one comparison a walk's two looks (`errand::Screen::same_as`) and a
 /// press's own two looks — the one it was made on, and the page it left
 /// (t-9876) — are held to.
@@ -922,7 +964,7 @@ pub fn same_legend(mine: &[Value], theirs: &[Value]) -> bool {
         && mine
             .iter()
             .zip(theirs)
-            .all(|(mine, theirs)| legend_line(mine) == legend_line(theirs))
+            .all(|(mine, theirs)| line_saying(mine, place_of) == line_saying(theirs, place_of))
 }
 
 #[cfg(test)]

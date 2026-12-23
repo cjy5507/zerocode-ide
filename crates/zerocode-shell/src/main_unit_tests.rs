@@ -7533,6 +7533,8 @@ fn browser_marks_number_only_what_a_person_could_hit_in_document_order() {
         width: 24.0,
         height: 24.0,
         hit,
+        near: String::new(),
+        near_up: 0,
     };
     // Document order, with an obscured control between two hittable ones.
     let faces = vec![
@@ -7594,6 +7596,8 @@ fn a_browser_click_by_mark_refuses_a_mark_that_moved_or_changed() {
         y: 34.0,
         width: 80.0,
         height: 28.0,
+        near: String::new(),
+        near_up: 0,
     };
     let same = BrowserRemeasure {
         found: true,
@@ -7604,6 +7608,7 @@ fn a_browser_click_by_mark_refuses_a_mark_that_moved_or_changed() {
         y: 34.0,
         width: 80.0,
         height: 28.0,
+        near: String::new(),
     };
     assert!(
         mark_still_holds(&mark, &same).is_ok(),
@@ -7664,6 +7669,8 @@ fn a_marked_screenshot_badges_the_last_marks_answer() {
         y: 20.0,
         width: 100.0,
         height: 40.0,
+        near: String::new(),
+        near_up: 0,
     }];
     cmd::browser::paint_browser_marks(&mut image, &marks, 1.0);
     let pixel = |x: u32, y: u32| {
@@ -28651,7 +28658,9 @@ pub(crate) mod computer_desktop_wait {
 
     /// Every request that types text as keys carries the keyboard's table —
     /// the helper keeps no numbers of its own and, without it, types no text
-    /// that moves the focus; nothing else carries it.
+    /// that moves the focus; nothing else carries it. It carries the words of
+    /// the person's last step too: a space in the text presses a button the
+    /// keyboard is on.
     #[test]
     fn a_typing_request_carries_the_keyboards_table_and_nothing_else_does() {
         use crate::agent_tools_runtime::call_with_the_persons_last_step;
@@ -28677,8 +28686,13 @@ pub(crate) mod computer_desktop_wait {
                 sent = Some(params);
                 Ok(serde_json::json!({}))
             });
-            let table = sent.expect("called").get(KEYBOARD_GUARD_PARAM).cloned();
+            let sent = sent.expect("called");
+            let table = sent.get(KEYBOARD_GUARD_PARAM).cloned();
             assert_eq!(table, carries.then(keyboard_guard), "{line:?}");
+            assert!(
+                !carries || sent["confirmGuard"]["payment"].is_array(),
+                "{line:?}"
+            );
         }
     }
 

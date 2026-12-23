@@ -54,10 +54,10 @@ final class KeyLabelling: ReflexInputBoundary, @unchecked Sendable {
         return .process(4_242)
     }
 
-    func keyLabel() -> String? {
+    func keyLabel(_ key: String) -> String? {
         lock.lock()
         defer { lock.unlock() }
-        asked.append("keyLabel")
+        asked.append("keyLabel \(key)")
         return shown
     }
 
@@ -689,7 +689,7 @@ final class ReflexPressTests: XCTestCase {
         XCTAssertEqual(receipt.kind, .key)
         XCTAssertEqual(receipt.key, "return")
         XCTAssertNotNil(receipt.confirmReadNs)
-        XCTAssertEqual(boundary.calls, ["keyRoute", "keyLabel"])
+        XCTAssertEqual(boundary.calls, ["keyRoute", "keyLabel return"])
     }
 
     /// (나) and (마) for a key: a Return whose default button is an ordinary
@@ -706,7 +706,7 @@ final class ReflexPressTests: XCTestCase {
         XCTAssertEqual(Set(rig.poster.events.map(\.event.route)), [.process(4_242)])
         XCTAssertNil(receipt.confirm)
         XCTAssertEqual(receipt.confirmReadNs, 0, "read, in no time on the rig's clock")
-        XCTAssertEqual(boundary.calls, ["keyRoute", "keyLabel", "keyRoute"], "the labels before the last word on where it goes")
+        XCTAssertEqual(boundary.calls, ["keyRoute", "keyLabel return", "keyRoute"], "the labels before the last word on where it goes")
     }
 
     /// (다) for a key: a key that presses no default button reads nothing.
@@ -732,8 +732,23 @@ final class ReflexPressTests: XCTestCase {
         let receipt = try guardedKeys(rig, boundary).run(returnLeaf, index: 0)
         XCTAssertEqual(receipt.outcome, .done)
         XCTAssertEqual(rig.poster.events.count, 2)
-        XCTAssertEqual(boundary.calls, ["keyRoute", "keyLabel", "keyRoute"])
+        XCTAssertEqual(boundary.calls, ["keyRoute", "keyLabel return", "keyRoute"])
         XCTAssertNil(receipt.confirm)
+    }
+
+    /// Space presses the button the keyboard is on: on a Delete it is held.
+    func test_a_space_on_a_delete_button_is_held_for_the_person() throws {
+        let rig = try LeafRig()
+        rig.decide()
+        rig.showBall()
+        let boundary = KeyLabelling("Delete")
+        let space = ReflexLeaf(ruleId: "jump", actionId: "jump1", kind: .key, detector: "ball",
+                               press: ReflexPress(chord: KeyMapKeyboard().chord(key: "space", modifiers: []), key: "space", modifiers: []))
+        let receipt = try guardedKeys(rig, boundary).run(space, index: 0)
+        XCTAssertEqual(receipt.outcome, .confirm)
+        XCTAssertTrue(rig.poster.events.isEmpty)
+        XCTAssertEqual(receipt.confirm, ReflexConfirmHold(kind: "delete", label: "Delete"))
+        XCTAssertEqual(boundary.calls, ["keyRoute", "keyLabel space"])
     }
 
     /// A run the window sent no words with guards no kind and reads no label:
@@ -948,7 +963,7 @@ final class ReflexPressTests: XCTestCase {
         let readIn = Box<pid_t>()
         ReflexRuntimeHost.parts.boundary = { scope in
             DesktopRunBoundary(scope: scope, owner: { _ in scope.pid }, isOwn: { _ in false }, started: { _ in 1 },
-                               keyLabelIn: { pid in
+                               keyLabelIn: { _, pid in
                                    readIn.value = pid
                                    return "Delete"
                                })

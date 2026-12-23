@@ -19,10 +19,12 @@ use zerocode_core::jev::DESKTOP;
 use zerocode_core::screen_action::GIVE_UP;
 use zerocode_hookd::TeamAnswer;
 
-use super::chrome_tests::{Acme, QUERY, RESULTS, SUBMIT, acme_road};
+use super::chrome_tests::{Acme, QUERY, RESULTS, SUBMIT, Stage, acme_road};
+use super::desk::{Aim, GoalWorld};
 use super::live::{Doorway, LiveJudge};
 use super::value::LiveWriter;
 use super::value::tests::store;
+use super::{Seen, World};
 use crate::agent_tools_runtime::{RecipeRoads, computer_cli_error, run_goal};
 use crate::computer_use::recipe_run::LiveDesk;
 use crate::systemone::tests::{ANSWERING_VERSION, Endpoint};
@@ -54,6 +56,9 @@ enum Comes {
     /// Its page changes between a look and the press judged on it, so the
     /// mark is no longer the control it was drawn on.
     ChangesUnderAPress,
+    /// The page a press asked for is the `n`th read of the window after it:
+    /// until then the window reads as it did.
+    AnswersThePressLate(usize),
 }
 
 /// One line the walk sent.
@@ -165,6 +170,18 @@ impl Windows {
                 "element_not_found",
                 "the element is no longer the control its mark was drawn on",
             );
+        }
+        if let Comes::AnswersThePressLate(nth) = self.comes
+            && self
+                .sent
+                .iter()
+                .rposition(|sent| sent.argv[0] == "click")
+                .is_some_and(|press| {
+                    let since = self.sent[press..].iter();
+                    since.filter(|sent| sent.argv[0] == "observe").count() >= nth
+                })
+        {
+            self.named.borrow_mut().stage = Stage::Results;
         }
         if method == ComputerMethod::Activate {
             self.focused = THEIRS;
@@ -548,6 +565,36 @@ fn a_window_that_stands_still_is_offered_no_press_twice_and_ends_the_walk() {
         walk_words::STUCK,
         "{said}"
     );
+}
+
+/// The page a link leads to comes when its site sends it — one site in ten
+/// took over half a second (2026-12-23) — and until then the window reads as
+/// it did, with no word of a page on its way. The walk reads on until it comes
+/// and asks its judge about that page, never again about the one it left.
+#[test]
+fn a_links_page_that_is_late_is_waited_for_before_the_judge_is_asked() {
+    let mut desk = Windows::new(usize::MAX, Comes::AnswersThePressLate(6));
+    let mark = |link: &str| format!("mark:{}", desk.named.borrow().mark(link));
+    let script = vec![mark("지갑"), mark("스타일")];
+    let (said, _) = walk(&mut desk, &["--background"], script);
+    assert_eq!(said[walk_words::REACHED], true, "{said}");
+    assert_eq!(desk.lines("click").count(), 1, "{said}");
+}
+
+/// The same for a walk that names no words to stop at, whose next look is all
+/// that reads the window.
+#[test]
+fn a_look_after_a_links_press_is_of_the_page_it_leads_to() {
+    let mut desk = Windows::new(usize::MAX, Comes::AnswersThePressLate(6));
+    let link = desk.named.borrow().mark("지갑");
+    let mut road = |_: RecipeTool, argv: &[String], _: &[String]| desk.answer(argv);
+    let aim = Aim::App { name: APP.into() };
+    let mut world =
+        GoalWorld::new(&mut road, aim, Seen::default(), None, 60_000, 0).background(true);
+    let was = world.look().expect("the page");
+    assert!(world.press(link));
+    let now = world.look().expect("the page it leads to");
+    assert!(!was.same_as(&now), "{:?}", now.shows);
 }
 
 /// The named window goes at every point it can: before the walk's first look,

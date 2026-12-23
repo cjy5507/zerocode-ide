@@ -103,7 +103,7 @@ const KEYS = {
 /* The request `automate_marks` hands the page (cmd/browser.rs
  * `marks_request`), from the same tables. */
 export const MARKS_REQUEST = {
-  selectors: rustList(CORE, "BROWSER_MARKABLE"), scanCap: rustNumber(CORE, "BROWSER_PLAIN_SCAN_CAP"), plainWordCap: rustNumber(CORE, "BROWSER_PLAIN_WORD_CAP"),
+  selectors: rustList(CORE, "BROWSER_MARKABLE"), scanCap: rustNumber(CORE, "BROWSER_PLAIN_SCAN_CAP"), plainWordCap: rustNumber(CORE, "BROWSER_PLAIN_WORD_CAP"), besideCap: rustNumber(CORE, "BROWSER_BESIDE_CHARS"),
   answerCap: rustNumber(DOOR, "BROWSER_CALLBACK_CAP"),
   watch: GUEST_KEY, parseWait: rustNumber(CORE, "BROWSER_PARSE_WAIT_MS"),
   keys: KEYS,

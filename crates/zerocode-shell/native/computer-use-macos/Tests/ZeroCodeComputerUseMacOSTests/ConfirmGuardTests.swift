@@ -20,4 +20,11 @@ final class ConfirmGuardTests: XCTestCase {
         XCTAssertFalse(firesDefaultButton("tab"))
         XCTAssertFalse(firesDefaultButton("cmd+r"))
     }
+
+    func testOnlySpacePressesTheControlTheKeyboardIsOn() {
+        XCTAssertTrue(pressesFocusedControl("space"))
+        XCTAssertTrue(pressesFocusedControl("shift+Space"))
+        XCTAssertFalse(pressesFocusedControl("return"))
+        XCTAssertFalse(pressesFocusedControl("s"))
+    }
 }

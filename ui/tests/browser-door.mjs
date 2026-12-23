@@ -281,8 +281,8 @@ const SETTLE_REQUEST = { watch: WATCH, busy: (rustList(CORE, "BROWSER_SETTLE_BUS
 const need = (name, value) => assert(value !== null && value !== undefined && value !== "", `${name} is not in the Rust the pane runs`);
 const lookScript = () => { need("BROWSER_MARKS_BODY", MARKS_BODY); need("BROWSER_OBSERVE_HELPERS", OBSERVE_HELPERS);
   return script(MARKS_REQUEST, `${OBSERVE_HELPERS}\n${MARK_HELPERS}\n${MARKS_BODY}`); };
-const remeasureScript = (selector) => { need("BROWSER_OBSERVE_HELPERS", OBSERVE_HELPERS);
-  return script({ selector }, `${OBSERVE_HELPERS}\n${MARK_HELPERS}\n${REMEASURE_BODY}`); };
+const remeasureScript = (selector, up = 0) => { need("BROWSER_OBSERVE_HELPERS", OBSERVE_HELPERS);
+  return script({ selector, up, besideCap: MARKS_REQUEST.besideCap }, `${OBSERVE_HELPERS}\n${MARK_HELPERS}\n${REMEASURE_BODY}`); };
 const settleScript = () => { need("BROWSER_SETTLE_BODY", SETTLE_BODY); need("BROWSER_OBSERVE_HELPERS", OBSERVE_HELPERS);
   return script(SETTLE_REQUEST, `${OBSERVE_HELPERS}\n${SETTLE_BODY}`); };
 const pressScript = (selector, expect) => script({ selector, expect },
@@ -402,6 +402,45 @@ await test("a_look_numbers_the_controls_that_declare_no_kind_once_each_in_the_pa
     const everywhere = await evalJson(look, lookScript());
     const extra = everywhere.value.faces.filter((face) => ["#words", "#buy", "#card"].includes(face.selector));
     assert(extra.length === 0, "a pointer over the whole page numbered its words", extra);
+  } finally { await look.close(); }
+});
+
+/* A shelf draws one button under every thing on it. Its number alone does not
+ * say whose it is, so a control that shares its name carries the words of the
+ * card around it, and in a list the press by number reads them again: one that
+ * slid one place down has another card's button under the same path and place. */
+const SHELF = [["Shoes", "$59"], ["Hat", "$19"], ["Socks", "$3"]];
+const SHELF_FIXTURE = `<!doctype html><title>shelf</title>
+<style>body{font:16px system-ui;margin:8px} .c{display:flex;justify-content:space-between;width:300px} .i{width:20px;height:20px} span{cursor:pointer}</style>
+<h1>Today</h1><button id="all">See all</button>
+<div>Top story <button>Search</button></div><div><p>Archive <button>Search</button></p></div>
+<div id="shelf">${SHELF.map(([name, price]) => `<div class="c"><div><b>${name}</b> <i>${price}</i></div><div><button>Add</button></div></div>`).join("")}</div>
+<h4>Orbit <span>[show]</span></h4><h4>Discovery <span>[show]</span></h4>
+<ul><li>Letter from Ann <button class="i"></button></li><li>Letter from Bo <button class="i"></button></li></ul>
+<div style="height:2000px"></div><div>Far away <button>See more</button></div><div>Farther <button>See more</button></div>`;
+
+await test("controls_of_one_name_say_whose_they_are_and_a_press_by_number_reads_it_again", async () => {
+  const look = await browser.newPage({ viewport: { width: 900, height: 700 } });
+  try {
+    await look.setContent(SHELF_FIXTURE);
+    const read = async () => (await evalJson(look, lookScript())).value.faces.filter((face) => face.hit);
+    const faces = await read();
+    const said = faces.map((face) => `${face.label} | ${face.near ?? ""}`);
+    const wanted = ["See all | ", "Search | Top story", "Search | Archive", "Add | Shoes $59", "Add | Hat $19", "Add | Socks $3", "[show] | Orbit", "[show] | Discovery", " | Letter from Ann", " | Letter from Bo"];
+    assert(JSON.stringify(said) === JSON.stringify(wanted), "whose each control is", said);
+    const held = faces.filter((face) => face.nearUp).map((face) => face.label);
+    assert(JSON.stringify(held) === JSON.stringify(["Add", "Add", "Add", "[show]", "[show]", "", ""]), "only a list can slide one card under another's number", held);
+    const hat = faces.find((face) => face.near === "Hat $19"), again = async () => (await evalJson(look, remeasureScript(hat.selector, hat.nearUp))).value;
+    const same = await again();
+    assert(["tag", "role", "label", "near", "x", "y"].every((key) => same[key] === hat[key]), "the same button read another way", [hat, same]);
+    await look.evaluate(() => { const shelf = document.getElementById("shelf"); shelf.prepend(shelf.lastElementChild); });
+    const slid = await again();
+    assert(["tag", "role", "label", "x", "y"].every((key) => slid[key] === hat[key]) && slid.near === "Shoes $59", "the button under the number is another card's, and it does not say so", [hat, slid]);
+
+    // One of a name on the screen is still one of several on the page.
+    await look.evaluate(() => { document.body.style.minHeight = "4000px"; scrollTo(0, [...document.querySelectorAll("button")].find((one) => one.textContent === "See more").getBoundingClientRect().top - 680); });
+    const last = (await read()).filter((face) => face.label === "See more");
+    assert(last.length === 1 && last[0].near === "Far away", "a button alone on the screen", last);
   } finally { await look.close(); }
 });
 

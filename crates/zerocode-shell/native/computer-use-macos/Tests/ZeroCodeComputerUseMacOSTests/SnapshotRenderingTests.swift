@@ -42,11 +42,18 @@ final class SnapshotRenderingTests: XCTestCase {
 
     func testSuppressesChildrenForNamedCompactControls() {
         let button = SnapshotRenderNode(role: "AXButton", roleDescription: "button", label: "Install GitHub", childCount: 1)
-        let heading = SnapshotRenderNode(role: "AXHeading", roleDescription: "heading", label: "Repository navigation", value: "2", childCount: 1)
 
         XCTAssertTrue(SnapshotRenderHeuristics.shouldSuppressChildren(button))
-        XCTAssertTrue(SnapshotRenderHeuristics.shouldSuppressChildren(heading))
+    }
+
+    /// The title of an article in a list is a link in a heading, and the head
+    /// of a closed section a button in one: folded, neither had a number.
+    func testAHeadingIsNotFoldedOverWhatItHolds() {
+        let heading = SnapshotRenderNode(role: "AXHeading", roleDescription: "heading", label: "Repository navigation", value: "2", childCount: 1)
+
+        XCTAssertFalse(SnapshotRenderHeuristics.shouldSuppressChildren(heading))
         XCTAssertEqual(SnapshotRenderHeuristics.line(index: 5, node: heading), "5 heading Repository navigation")
+        XCTAssertTrue(SnapshotRenderHeuristics.namedByWhatTheyHold.contains("AXHeading"), "its own text alone is still said once")
     }
 
     func testKeepsChildrenForRowsWithNestedControls() {
@@ -254,6 +261,12 @@ final class SnapshotRenderingTests: XCTestCase {
         }
 
         XCTAssertNil(SnapshotRenderHeuristics.tabStripCompaction(parent: parent, children: children))
+    }
+
+    func testReadsNothingInABoxThatIsNoTabStrip() {
+        var read = false
+        XCTAssertNil(SnapshotRenderHeuristics.tabStripCompaction(parent: SnapshotRenderNode(role: "AXGroup"), children: { read = true; return [] }()))
+        XCTAssertFalse(read)
     }
 
     func testKeepsSmallTabGroupsExpanded() {

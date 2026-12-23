@@ -64,7 +64,7 @@ final class MenuBarCommandTests: XCTestCase {
         let source = try String(contentsOf: package.appendingPathComponent("Sources/ZeroCodeComputerUseMacOS/main.swift"), encoding: .utf8)
         XCTAssertTrue(source.contains("let readsItsMenu = ancestors.isEmpty && MenuBarCommand.menuOwnerRoles.contains(role)"))
         XCTAssertTrue(source.contains("if !readsItsMenu, SnapshotRenderHeuristics.shouldSuppressChildren(node) {"), "a line closes over its children by the core's rules and by nothing else")
-        XCTAssertTrue(source.contains("if role == \"AXLink\", SnapshotRenderHeuristics.saysNothingMore(children, than: [title, label, value].compactMap { $0 }, read: reader.reading) {"), "a link's text is said once, by the words a press reads")
+        XCTAssertTrue(source.contains("if SnapshotRenderHeuristics.namedByWhatTheyHold.contains(role), SnapshotRenderHeuristics.saysNothingMore(children, than: [title, label, value].compactMap { $0 }, read: reader.reading) {"), "a link's or a heading's text is said once, by the words a press reads")
         XCTAssertTrue(source.contains("onSurface = record.onSurface"))
         let road = try XCTUnwrap(source.range(of: "private func backgroundAppAction("))
         let send = source[road.upperBound...].prefix(1850)

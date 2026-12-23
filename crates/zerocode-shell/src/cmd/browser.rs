@@ -4613,13 +4613,13 @@ return zcEncode({ ok: true, value: { method: "dom-point",
 // than trusting or copying a page's own judgment.
 
 use zerocode_core::agent_browser::{
-    AT_MS_KEY, BROWSER_MARKABLE, BROWSER_PARSE_WAIT_MS, BROWSER_PLAIN_SCAN_CAP,
-    BROWSER_PLAIN_WORD_CAP, BROWSER_SETTLE_BUSY, BROWSER_SETTLE_MS, BROWSER_SETTLE_QUIET_MS,
-    BrowserFace, BrowserLookPin, BrowserMark, BrowserRemeasure, BrowserRemeasureContext, Settle,
-    SettleFacts, SettleWhy, look_still_holds, number_marks, numbered_faces, settle_verdict,
-    settle_wait_ms,
+    AT_MS_KEY, BROWSER_BESIDE_CHARS, BROWSER_MARKABLE, BROWSER_PARSE_WAIT_MS,
+    BROWSER_PLAIN_SCAN_CAP, BROWSER_PLAIN_WORD_CAP, BROWSER_SETTLE_BUSY, BROWSER_SETTLE_MS,
+    BROWSER_SETTLE_QUIET_MS, BrowserFace, BrowserLookPin, BrowserMark, BrowserRemeasure,
+    BrowserRemeasureContext, Settle, SettleFacts, SettleWhy, look_still_holds, number_marks,
+    numbered_faces, settle_verdict, settle_wait_ms,
 };
-use zerocode_core::computer_use_protocol::cache;
+use zerocode_core::computer_use_protocol::{cache, marks::NEAR_KEY};
 
 /// Page-side helpers the marks and re-measure scripts share, so the accessible
 /// name, role, tag and selector of a control are computed one way — a pin the
@@ -4695,6 +4695,13 @@ const zcMarkSelector = (el) => {
 const zcMarkPath = (el) => {
   const holder = zcHolder(el);
   return (holder ? zcMarkPath(holder) + zcInto : "") + zcMarkSelector(el);
+};
+// The words of the element `up` steps around a control, without the control's own.
+const zcBeside = (el, up, cap) => {
+  let card = el;
+  for (let n = 0; n < up && zcAround(card); n += 1) card = zcAround(card);
+  const flat = (texts) => texts.join(" ").replace(/\s+/g, " ").trim();
+  return zcWords(flat(zcShown(card)).replace(flat([zcSaid(el) || ""]), " "), cap);
 };
 const zcMarkFace = (el) => {
   const r = zcBox(el);
@@ -4902,10 +4909,37 @@ const inOrder = (one, other) => {
   if (!a[at] || !b[at]) return a.length - b.length;
   return a[at].compareDocumentPosition(b[at]) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1;
 };
+// The card of each control that shares its name on the page: how many steps
+// around it the last element stands that holds no other of them, and whether
+// another of them has such a card beside it, as in a list.
+const cardsOf = (controls) => {
+  const named = new Map(), cards = new Map();
+  for (const el of controls) {
+    const name = zcMarkTag(el) + " " + ((el.getAttribute("aria-label") || el.textContent).trim() || zcMarkName(el));
+    if (named.has(name)) named.get(name).push(el);
+    else named.set(name, [el]);
+  }
+  for (const twins of named.values()) {
+    if (twins.length < 2) continue;
+    const held = new Map();
+    for (const el of twins) for (let at = zcAround(el); at; at = zcAround(at)) held.set(at, (held.get(at) || 0) + 1);
+    const found = twins.map((el) => {
+      let up = 0, list = zcAround(el);
+      for (; held.get(list) === 1; list = zcAround(list)) up += 1;
+      return { el, up, list };
+    });
+    for (const one of found) {
+      const beside = found.some((other) => other !== one && other.list === one.list && other.up === one.up);
+      cards.set(one.el, { up: one.up, beside });
+    }
+  }
+  return cards;
+};
 const readPass = (roots) => {
   const controls = roots.flatMap((root) => [...root.querySelectorAll(declared)]);
   const { plain, replaced } = plainControls(roots, controls);
   const seen = [...controls, ...plain].filter((el) => !replaced.has(el)).sort(inOrder);
+  const cards = cardsOf(seen);
   const vw = window.innerWidth, vh = window.innerHeight;
   const faces = [];
   const fields = [];
@@ -4917,6 +4951,8 @@ const readPass = (roots) => {
     const face = zcMarkFace(el);
     const hit = hittable(el);
     face.hit = hit;
+    const card = hit && cards.get(el), near = card ? zcBeside(el, card.up, request.besideCap) : "";
+    if (near) Object.assign(face, { near, nearUp: card.beside ? card.up : 0 });
     const field = hit ? zcFieldFacts(el, request) : null;
     if (field) face.field = field.facts;
     // Inside a frame every control is pinned to the frame's page.
@@ -4962,6 +4998,7 @@ const el = zcSelect(request.selector).element;
 if (!el) return zcEncode({ ok: true, value: { found: false } });
 const face = zcMarkFace(el);
 face.found = true;
+if (request.up) face.near = zcBeside(el, request.up, request.besideCap);
 face.documentEpoch = zcEpoch();
 face.valueDigest = zcValueDigest(el);
 return zcEncode({ ok: true, value: face });
@@ -5175,6 +5212,7 @@ pub(crate) fn marks_request() -> serde_json::Value {
         "selectors": BROWSER_MARKABLE,
         "scanCap": BROWSER_PLAIN_SCAN_CAP,
         "plainWordCap": BROWSER_PLAIN_WORD_CAP,
+        "besideCap": BROWSER_BESIDE_CHARS,
         "answerCap": BROWSER_CALLBACK_CAP,
         "watch": settle_watch(),
         "parseWait": BROWSER_PARSE_WAIT_MS,
@@ -5455,7 +5493,7 @@ pub(crate) fn marks_items(marks: &[BrowserMark]) -> Vec<serde_json::Value> {
     marks
         .iter()
         .map(|mark| {
-            serde_json::json!({
+            let mut item = serde_json::json!({
                 "mark": mark.mark,
                 "role": mark.role,
                 "tag": mark.tag,
@@ -5467,7 +5505,11 @@ pub(crate) fn marks_items(marks: &[BrowserMark]) -> Vec<serde_json::Value> {
                 "height": mark.height,
                 "centerX": mark.x + mark.width / 2.0,
                 "centerY": mark.y + mark.height / 2.0,
-            })
+            });
+            if !mark.near.is_empty() {
+                item[NEAR_KEY] = serde_json::json!(mark.near);
+            }
+            item
         })
         .collect()
 }
@@ -5839,7 +5881,11 @@ async fn press_mark(
         || browser_pane_of(app, state, label),
         |(marks, pin, mark), pane| async move {
             let script = automation_script(
-                &serde_json::json!({ "selector": mark.selector }),
+                &serde_json::json!({
+                    "selector": mark.selector,
+                    "up": mark.near_up,
+                    "besideCap": BROWSER_BESIDE_CHARS,
+                }),
                 &format!(
                     "{BROWSER_OBSERVE_HELPERS}\n{BROWSER_MARK_HELPERS}\n{BROWSER_REMEASURE_BODY}"
                 ),

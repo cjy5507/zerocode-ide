@@ -9319,6 +9319,12 @@ pub(super) fn call_with_confirmation_asker(
             params["confirmGuard"] = words;
         }
     }
+    // Typed text goes as keys, and a space presses a button the keyboard is on.
+    if verb.types_keys()
+        && let Some(words) = policy.guard_words()
+    {
+        params["confirmGuard"] = words;
+    }
     if verb.types_keys() || verb == zerocode_core::computer_use::ComputerMethod::SetValue {
         params[zerocode_core::computer_use::KEYBOARD_GUARD_PARAM] =
             zerocode_core::computer_use::keyboard_guard();

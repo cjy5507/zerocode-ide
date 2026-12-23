@@ -162,6 +162,7 @@ pub(crate) fn faces(platform: EmulatorPlatform, tree: &Value) -> Vec<ElementFace
             signature: Value::Array(lineage).to_string(),
             visible,
             context,
+            near: None,
         });
     }
     result

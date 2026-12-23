@@ -72,6 +72,7 @@ pub(super) fn add_faces(
             signature: "ocr".into(),
             visible: None,
             context: None,
+            near: None,
         });
         pixels.insert(index, line);
     }

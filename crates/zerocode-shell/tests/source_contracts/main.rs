@@ -671,6 +671,30 @@ mod tests {
         }
     }
 
+    /// And text it types as keys, the desktop's and an app's, is read against
+    /// the same words before each piece goes: a space presses a button the
+    /// keyboard is on, and words nobody reads would hold nothing.
+    #[test]
+    fn typed_text_is_read_against_the_guard_words_before_each_piece() {
+        let helper = include_str!(
+            "../../native/computer-use-macos/Sources/ZeroCodeComputerUseMacOS/main.swift"
+        );
+        let from = |road: &str| &helper[helper.find(road).unwrap_or_else(|| panic!("no {road}"))..];
+        for road in ["case \"type\":", "private func typeText(params:"] {
+            let body = from(road);
+            let call = &body[..body.find("withSecureInput(").expect("the road's answer")];
+            assert!(
+                call.contains("guardWords: confirmGuardWords(params[\"confirmGuard\"])"),
+                "{road} types unread"
+            );
+        }
+        let typing = from("private func typeWatched(");
+        let before = &typing[..typing
+            .find("Input.typeText(piece")
+            .expect("a piece is typed")];
+        assert!(before.contains("keyPressLabels(\"space\", focused: focus"));
+    }
+
     /// A recipe walk is judged for the folder it was asked from: the loop
     /// hands the walk the directory its request carries, and the walk's judge
     /// is built with that workspace — never with nothing, which the Jev door

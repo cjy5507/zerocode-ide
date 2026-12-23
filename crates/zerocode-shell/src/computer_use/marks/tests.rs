@@ -30,6 +30,7 @@ fn face(index: usize, role: &str, rect: (f64, f64, f64, f64), name: &str) -> Ele
         signature: format!("{role}\u{1f}{name}"),
         visible: None,
         context: Some("Keypad".into()),
+        near: None,
     }
 }
 
@@ -950,6 +951,7 @@ fn what_drawing_the_badges_costs_on_a_real_frame() {
                 signature: String::new(),
                 name: String::new(),
                 context: String::new(),
+                near: String::new(),
                 in_page: false,
                 element_px: Rect::new(at, down, 16.0, 16.0),
                 badge_px: Rect::new(at, down, 14.0, 12.0),

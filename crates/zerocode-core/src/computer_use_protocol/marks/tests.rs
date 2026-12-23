@@ -27,6 +27,7 @@ fn face(index: usize, role: &str, rect: (f64, f64, f64, f64)) -> ElementFace {
         signature: role.to_string(),
         visible: None,
         context: None,
+        near: None,
     }
 }
 
@@ -869,6 +870,62 @@ fn look_alikes_a_pin_cannot_tell_apart_are_not_marked() {
     );
 }
 
+/// One button under every thing on a shelf is told by its card: it gets a
+/// number, says whose it is, and is refused once another card stands there.
+/// One whose card could not be read is still a look-alike of the others, and
+/// two cards that differ in their numbers alone are not told apart.
+#[test]
+fn look_alikes_told_by_their_cards_are_marked_and_held_to_them() {
+    let add = |index: usize, x: f64, near: Option<&str>| {
+        let button = named(face(index, "AXButton", (x, 40.0, 60.0, 24.0)), "Add");
+        let mut button = within(button, "Shop");
+        if let Some(near) = near {
+            button.context = Some(format!("Shop\u{1f}{}", place_of(near)));
+            button.near = Some(near.to_string());
+        }
+        button
+    };
+    let marked = |faces: &[ElementFace]| {
+        plan(&MarkInput {
+            faces,
+            window: Rect::new(0.0, 0.0, 600.0, 400.0),
+            frame: ShotFrame::UNIT,
+            picture: (600, 400),
+            occluders: Vec::new(),
+        })
+    };
+    let lines =
+        |plan: &MarkPlan| -> Vec<String> { items(plan).iter().filter_map(legend_line).collect() };
+    let shelf = [
+        add(1, 10.0, Some("Shoes $59")),
+        add(2, 110.0, Some("Hat $19")),
+        add(3, 210.0, None),
+    ];
+    let plan = marked(&shelf);
+    assert_eq!(
+        lines(&plan),
+        [
+            "1 button Add (Shoes $59) @40,52",
+            "2 button Add (Hat $19) @140,52"
+        ]
+    );
+    let hat = plan.marks[1].pin(MARK_PIN_TOLERANCE_POINTS);
+    let now = |card: &str| {
+        let context = format!("Shop\u{1f}{}", place_of(card));
+        hat.holds(
+            Some(&hat.signature),
+            Some("Add"),
+            Some(&context),
+            Some(hat.frame),
+        )
+    };
+    assert!(now("Hat $18"), "a price that ticked is the same card");
+    assert!(!now("Shoes $59"), "the list slid one place");
+
+    let prices = [add(1, 10.0, Some("$59")), add(2, 110.0, Some("$19"))];
+    assert!(lines(&marked(&prices)).is_empty());
+}
+
 /// Menus, panels and the Dock cover what is under them; an invisible
 /// window covers nothing; only a document window is a desktop look's target.
 #[test]
@@ -1375,6 +1432,16 @@ fn two_looks_are_one_legend_only_when_every_line_reads_the_same() {
         assert!(!same_legend(&looked, &moved), "{moved:?}");
         assert!(!same_legend(&moved, &looked), "{moved:?}");
     }
+    let beside = |near: &str| {
+        let mut one = item(1, "Add", 120.0);
+        one[NEAR_KEY] = json!(near);
+        [one]
+    };
+    assert!(
+        same_legend(&beside("Hat $19"), &beside("Hat $18")),
+        "a price ticked"
+    );
+    assert!(!same_legend(&beside("Hat $19"), &beside("Shoes $19")));
 }
 
 #[test]

@@ -734,8 +734,9 @@ fn the_marks_press_list_pin_words_and_text_roles_are_the_cores() {
     };
     let press = HELPER
         .lines()
-        .find(|line| line.contains("for action in [\"AXPress\""))
+        .find(|line| line.contains("static let pressActions = ["))
         .expect("performClickAction's press list is gone from the helper");
+    assert!(HELPER.contains("for action in Self.pressActions {"));
     let listed: Vec<&str> = press.split('"').skip(1).step_by(2).collect();
     assert_eq!(listed, MACOS_PRESS_ACTIONS);
     for (swift, core) in [
@@ -810,6 +811,7 @@ fn the_helpers_element_faces_are_the_cores() {
             height: 1.0,
         }),
         context: Some("c".into()),
+        near: Some("w".into()),
     };
     let mut keys: Vec<String> = serde_json::to_value(&face)
         .unwrap()

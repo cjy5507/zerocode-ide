@@ -102,6 +102,7 @@ fn face(index: usize, name: &str, (x, y, width, height): (f64, f64, f64, f64)) -
         signature: format!("button-{index}"),
         visible: None,
         context: None,
+        near: None,
     }
 }
 

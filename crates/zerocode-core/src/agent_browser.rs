@@ -32,7 +32,7 @@ use crate::computer_use_protocol::ProviderError;
 use crate::computer_use_protocol::keys::{
     ChordWrites, KeyChord, Modifier, Platform, parse_key_spec,
 };
-use crate::computer_use_protocol::marks::{PIN_BROKEN_SAID, Pin, pin_broken};
+use crate::computer_use_protocol::marks::{PIN_BROKEN_SAID, Pin, pin_broken, place_of};
 use crate::computer_use_protocol::render::Rect;
 
 /// The shim's name on every pane's PATH — the word a recipe line starts with
@@ -514,6 +514,9 @@ pub const BROWSER_PLAIN_SCAN_CAP: usize = 20_000;
 /// The most characters such a control may say: a longer box is something to
 /// read, and its words would crowd a question's other controls out.
 pub const BROWSER_PLAIN_WORD_CAP: usize = 200;
+
+/// How much a control that shares its name says of the card it stands in.
+pub const BROWSER_BESIDE_CHARS: usize = 60;
 
 /// How far a mark's control may have shifted between the look and the press
 /// before its pin refuses it (CSS pixels) — the browser's echo of the
@@ -1454,6 +1457,13 @@ pub struct BrowserFace {
     pub height: f64,
     #[serde(default)]
     pub hit: bool,
+    /// The words of the card it stands in, when it shares its name on the page.
+    #[serde(default)]
+    pub near: String,
+    /// How many elements up that card is, where another can slide into its
+    /// place: a list's (0: it is not read again).
+    #[serde(default)]
+    pub near_up: usize,
 }
 
 /// One numbered mark: a hittable face with the number a person presses it by,
@@ -1471,6 +1481,11 @@ pub struct BrowserMark {
     pub y: f64,
     pub width: f64,
     pub height: f64,
+    /// Whose it is ([`BrowserFace::near`]).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub near: String,
+    #[serde(default)]
+    pub near_up: usize,
 }
 
 impl BrowserMark {
@@ -1489,14 +1504,18 @@ impl BrowserMark {
 
     /// The pin a click by this number carries — the marks' own [`Pin`], drawn
     /// from what the look saw: the control's kind, its words, its place, its
-    /// frame within the tolerance. (No context: a browser mark is found by
-    /// its selector, not by the row above it.)
+    /// frame within the tolerance, and in a list the words of its card: a
+    /// list that slid has another card's control under the same selector.
     #[must_use]
     pub fn pin(&self) -> Pin {
         Pin {
             signature: Self::signature(&self.tag, &self.role),
             name: self.label.clone().unwrap_or_default(),
-            context: String::new(),
+            context: if self.near_up > 0 {
+                place_of(&self.near)
+            } else {
+                String::new()
+            },
             frame: self.frame(),
             tolerance: BROWSER_MARK_TOLERANCE_PX,
         }
@@ -1519,6 +1538,8 @@ pub fn number_marks(faces: &[BrowserFace]) -> Vec<BrowserMark> {
             y: face.y,
             width: face.width,
             height: face.height,
+            near: face.near.clone(),
+            near_up: face.near_up,
         })
         .collect()
 }
@@ -1614,6 +1635,9 @@ pub struct BrowserRemeasure {
     pub width: f64,
     #[serde(default)]
     pub height: f64,
+    /// The words of its card now, for a mark that holds to them.
+    #[serde(default)]
+    pub near: String,
 }
 
 /// Whether a mark still names the control it was drawn on — the browser's
@@ -1627,7 +1651,7 @@ pub fn mark_still_holds(mark: &BrowserMark, now: &BrowserRemeasure) -> Result<()
         && mark.pin().holds(
             Some(signature.as_str()),
             Some(now.label.as_deref().unwrap_or_default()),
-            Some(""),
+            Some(&place_of(&now.near)),
             Some(Rect::new(now.x, now.y, now.width, now.height)),
         );
     if holds {
@@ -3450,6 +3474,8 @@ printf 'ok\n200'
             y: 0.0,
             width: 10.0,
             height: 10.0,
+            near: String::new(),
+            near_up: 0,
         })
         .collect();
         let pressed = |words, nth| named_mark(&look, words, nth).map(|mark| mark.mark);
@@ -3730,6 +3756,8 @@ printf 'ok\n200'
             width: 10.0,
             height: 10.0,
             hit,
+            near: String::new(),
+            near_up: 0,
         };
         let faces = vec![face("#a", true), face("#covered", false), face("#b", true)];
         let marks = number_marks(&faces);
@@ -3739,8 +3767,9 @@ printf 'ok\n200'
     }
 
     /// The click-by-mark pin is the marks' own `Pin::holds`: the same control
-    /// passes, a moved rect, a changed label, a changed kind, or a vanished
-    /// selector are refused with `pin_broken`.
+    /// passes, a moved rect, a changed label, a changed kind, another card
+    /// around it in a list, or a vanished selector are refused with
+    /// `pin_broken`.
     #[test]
     fn a_mark_pin_refuses_a_control_that_moved_or_changed() {
         let mark = BrowserMark {
@@ -3753,6 +3782,8 @@ printf 'ok\n200'
             y: 80.0,
             width: 120.0,
             height: 32.0,
+            near: String::new(),
+            near_up: 0,
         };
         let same = BrowserRemeasure {
             found: true,
@@ -3763,6 +3794,7 @@ printf 'ok\n200'
             y: 81.0, // within the 2px tolerance
             width: 120.0,
             height: 32.0,
+            near: String::new(),
         };
         assert!(mark_still_holds(&mark, &same).is_ok());
 
@@ -3790,6 +3822,30 @@ printf 'ok\n200'
             );
             assert!(refusal.message.contains('3'), "names the mark: {refusal:?}");
         }
+
+        // In a list, another card can slide under the same path and place.
+        let shelved = BrowserMark {
+            near: "Hat $19".into(),
+            near_up: 2,
+            ..mark
+        };
+        let beside = |near: &str| BrowserRemeasure {
+            near: near.into(),
+            ..same.clone()
+        };
+        assert!(
+            mark_still_holds(&shelved, &beside("Hat $18")).is_ok(),
+            "a price that ticked is the same card"
+        );
+        assert!(mark_still_holds(&shelved, &beside("Shoes $59")).is_err());
+        let told_only = BrowserMark {
+            near_up: 0,
+            ..shelved
+        };
+        assert!(
+            mark_still_holds(&told_only, &same).is_ok(),
+            "where nothing can slide, its words are told and not held to"
+        );
     }
 
     /// A number is pinned to the look it came from, not only to the control's
@@ -3810,6 +3866,8 @@ printf 'ok\n200'
             y: 20.0,
             width: 200.0,
             height: 30.0,
+            near: String::new(),
+            near_up: 0,
         };
         let face = BrowserRemeasure {
             found: true,
@@ -3820,6 +3878,7 @@ printf 'ok\n200'
             y: 20.0,
             width: 200.0,
             height: 30.0,
+            near: String::new(),
         };
         let drawn = BrowserLookPin {
             document_epoch: "1790000000000.25".into(),

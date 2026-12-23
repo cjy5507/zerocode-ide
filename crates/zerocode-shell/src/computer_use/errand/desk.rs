@@ -98,6 +98,13 @@ const NO_PICTURE_FLAG: &str = "--no-screenshot";
 /// stop a person makes is heard within this, not after the whole wait.
 const PAUSE_SLICE: Duration = Duration::from_millis(250);
 
+/// How long a window that a link's press left as it was is read again for its
+/// page: past every one of 39 links on 20 public sites (0.84 s to the first
+/// byte at most, 2026-12-23).
+const PAGE_COMES_WITHIN: Duration = Duration::from_secs(2);
+/// The rest between two such reads.
+const PAGE_READ_AGAIN: Duration = Duration::from_millis(100);
+
 /// Wait `wait`, in slices of at most [`PAUSE_SLICE`], and answer whether all of
 /// it passed. `goes_on` is asked before every slice and once more when the last
 /// one ends; the first `false` ends the wait where it stands. `sleep` is how a
@@ -685,6 +692,9 @@ pub struct GoalWorld<'a, Road> {
     /// A window's last look, whole: what the check after a press tells a
     /// window still showing what the press was made on by.
     last: Option<Screen>,
+    /// When the last act asked for another page — a link's press, a Return
+    /// that sent an entry — until the window is read after it.
+    page_asked: Option<Instant>,
     /// Whether a look of this window says how many of its controls show the
     /// caller's words. Until one answers without saying, the check for them
     /// is the look the next step takes ([`Self::counted_look`]).
@@ -802,6 +812,7 @@ impl<'a, Road> GoalWorld<'a, Road> {
             settling: false,
             counted: None,
             last: None,
+            page_asked: None,
             look_counts: true,
             kept: None,
             seen: None,
@@ -1113,6 +1124,9 @@ impl<'a, Road> GoalWorld<'a, Road> {
         self.kept = None;
         self.unsettled = None;
         let answer = (self.road)(self.aim.tool(), &argv, &argv);
+        let link = |seen: &Screen| super::presses_a_link(seen, mark);
+        self.page_asked =
+            (answer.exit_code == 0 && self.last.as_ref().is_some_and(link)).then(Instant::now);
         let lost = self.note_window(&answer);
         if answer.exit_code != 0 && !lost && !matches!(self.aim, Aim::Phone { .. }) {
             self.press_refusal = left_unsent(&answer);
@@ -1260,8 +1274,8 @@ impl<'a, Road> GoalWorld<'a, Road> {
         let mut read_again = self.last.is_some();
         loop {
             self.kept = None;
-            let (screen, look, count) = self.read_screen().ok()?;
-            let as_it_was = self.last.as_ref().is_some_and(|was| was.same_as(&screen));
+            let (screen, look, count) = self.read_page().ok()?;
+            let as_it_was = self.as_it_was(&screen);
             self.kept = Some((screen, look));
             let stands = count? > 0;
             if stands || !as_it_was || !std::mem::take(&mut read_again) {
@@ -1288,10 +1302,34 @@ impl<'a, Road> GoalWorld<'a, Road> {
             writer.warm();
             self.warmed = true;
         }
-        if self.until.is_some() && matches!(self.aim, Aim::App { .. }) {
+        if matches!(self.aim, Aim::App { .. }) {
             self.last = Some(screen.clone());
         }
         screen
+    }
+
+    /// Whether a window still shows what the last act was made on.
+    fn as_it_was(&self, screen: &Screen) -> bool {
+        self.last.as_ref().is_some_and(|was| was.same_as(screen))
+    }
+
+    /// [`Self::read_screen`], read on while the page a link's press asked for
+    /// may be on its way: until it comes the window shows the old one and says
+    /// nothing of it, and a judge asked then presses on the page being left.
+    fn read_page(&mut self) -> Result<(Screen, String, Option<u64>), Missed>
+    where
+        Road: FnMut(RecipeTool, &[String], &[String]) -> TeamAnswer,
+    {
+        let asked = self.page_asked.take();
+        loop {
+            let read = self.read_screen()?;
+            if asked.is_none_or(|asked| asked.elapsed() >= PAGE_COMES_WITHIN)
+                || !self.as_it_was(&read.0)
+                || !self.pause(PAGE_READ_AGAIN)
+            {
+                return Ok(read);
+            }
+        }
     }
 
     /// One read of the surface as a look: the screen, the look's id and, when
@@ -1415,7 +1453,7 @@ where
             Some(kept) => kept,
             None => {
                 self.seen = None;
-                match self.read_screen() {
+                match self.read_page() {
                     Ok((screen, look, _)) => (screen, look),
                     Err(missed) => {
                         self.missed = Some(self.missed_here(missed));
@@ -1897,6 +1935,7 @@ where
         drop(scope);
         self.note_background(&answer);
         if answer.exit_code == 0 {
+            self.page_asked = Some(Instant::now());
             return Submitted::Sent;
         }
         // A page says in words what it held before any key.

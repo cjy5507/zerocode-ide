@@ -1044,10 +1044,11 @@ struct ReflexLeafRunner {
             return (frame, moved)
         }
         // A Return or an Enter presses the focused control or the window's
-        // default button (§1.5, t-120197): what they show is read first, so
-        // the captures, the lease, whose window the point is on and where the
-        // key goes are all read after it.
-        if firesDefaultButton(leaf.press.key ?? "") { try heldForThePerson(key: &draft) }
+        // default button, and a Space the focused control (§1.5, t-120197):
+        // what they show is read first, so the captures, the lease, whose
+        // window the point is on and where the key goes are all read after it.
+        let key = leaf.press.key ?? ""
+        if firesDefaultButton(key) || pressesFocusedControl(key) { try heldForThePerson(key: key, &draft) }
         let (before, visible) = try checkedFrame()
         // A matching colour could belong to an overlapping window. A key
         // must be based on a point owned by the intended app too.
@@ -1293,14 +1294,13 @@ struct ReflexLeafRunner {
         }
     }
 
-    /// The same last step for a Return or an Enter (t-120197): what it would
-    /// press — the focused control and the window's default button, as a
-    /// verb's key reads them — against the same words.
-    private func heldForThePerson(key draft: inout Draft) throws {
+    /// The same last step for a key that presses a control (t-120197): what
+    /// it would press, as a verb's key reads it, against the same words.
+    private func heldForThePerson(key: String, _ draft: inout Draft) throws {
         guard let words = confirmWords else { return }
         let startedNs = hand.nowNs()
         defer { draft.confirmReadNs = (draft.confirmReadNs ?? 0) &+ (hand.nowNs() &- startedNs) }
-        try hold(boundary.keyLabel(), words, &draft)
+        try hold(boundary.keyLabel(key), words, &draft)
     }
 
     /// What `shown` says — one label, or several a line each, matched whole
@@ -1523,11 +1523,11 @@ public protocol ReflexInputBoundary: Sendable {
     /// asked on the hand's thread before a press, only while the run guards
     /// a kind (§1.5).
     func label(at point: SmoothPointerPath.Point) -> String?
-    /// What a Return or an Enter sent to the run's app would press — its
-    /// focused control's label and that window's default button's, a line
-    /// each — or nil when it shows none (t-120197): asked before such a key,
-    /// only while the run guards a kind (§1.5).
-    func keyLabel() -> String?
+    /// What `key` sent to the run's app would press, a line a control
+    /// (`ConfirmationTarget.keyLabels`), or nil when it shows none
+    /// (t-120197): asked before a Return, an Enter or a Space, only while the
+    /// run guards a kind (§1.5).
+    func keyLabel(_ key: String) -> String?
 }
 
 /// Where a reflex run's key goes (t-10384): to the process of the app the run
@@ -1548,7 +1548,7 @@ public extension ReflexInputBoundary {
     func label(at point: SmoothPointerPath.Point) -> String? { nil }
 
     /// Nor a key.
-    func keyLabel() -> String? { nil }
+    func keyLabel(_ key: String) -> String? { nil }
 }
 
 /// Why a run paused or ended on its own, in the words its status reports. A

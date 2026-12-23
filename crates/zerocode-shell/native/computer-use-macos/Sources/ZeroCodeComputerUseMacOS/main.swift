@@ -365,6 +365,11 @@ final class ElementRecord {
     let onSurface: Bool
     /// The AX window selected when this element was read.
     let observedWindow: AXUIElement?
+    /// The words of its card, when the look read another control of its name
+    /// (`Beside`).
+    var near: String?
+    /// The elements that show them, when nothing else tells the two apart.
+    var card: [(element: AXUIElement, words: String)] = []
 
     init(
         index: Int,
@@ -411,15 +416,24 @@ final class ElementRecord {
     /// The words a mark's pin holds to: the name, else the placeholder.
     var words: String? { name ?? placeholder }
 
+    /// Where a mark's pin holds it to stand: in the named element above it,
+    /// and in its card.
+    var place: String? { card.isEmpty ? context : (context ?? "") + "\u{1f}" + Beside.place(near ?? "") }
+
+    /// What a look can tell it by without its card.
+    var identity: [String] { [signature, words ?? "", context ?? ""] }
+
     /// The same element as it stands now: `actions` and `frame` read just now.
     func standing(actions: [String], frame: CGRect?) -> ElementRecord {
         let moved = frame.map { new in localFrame.map { !Actionability.framesAgree($0, new) } ?? true } ?? false
-        return ElementRecord(
+        let standing = ElementRecord(
             index: index, element: element, localFrame: frame ?? localFrame, actions: actions, signature: signature,
             role: role, name: name, placeholder: placeholder, plainInput: plainInput, traits: traits,
             visible: moved ? frame : visible, context: context, contextOwner: contextOwner, line: line,
             title: title, label: label, value: value, onSurface: onSurface, observedWindow: observedWindow
         )
+        (standing.near, standing.card) = (near, card)
+        return standing
     }
 }
 
@@ -1300,7 +1314,8 @@ final class Provider {
         case "type":
             try DesktopBorrowHost.refuseAppLessKeys(agent: RequestContext.current.agent)
             let text = try requiredStringAllowingEmpty(params, "text")
-            let (verification, secureInput, _, _) = try typeWatched(text, pid: 0, receiver: nil, config: keyboardGuardConfig(params))
+            let (verification, secureInput, _, _) = try typeWatched(text, pid: 0, receiver: nil, config: keyboardGuardConfig(params),
+                                                                      guardWords: confirmGuardWords(params["confirmGuard"]))
             return withSecureInput(["path": "synthetic", "verification": verification], secureInput)
         // Apps, windows and the system (§2.2).
         case "launchApp":
@@ -1639,16 +1654,20 @@ final class Provider {
     /// The window's last look brought up to now by reading only what this request
     /// touches: the window's place, the focus and the named elements. Reading the
     /// whole window for every press cost one tree walk per act, in the app being
-    /// driven. Nil when only a walk can answer: no look yet, a press by words, or
-    /// a focus the last look never saw.
+    /// driven. Nil when only a walk can answer: no look yet, a press by words, a
+    /// focus the last look never saw, or a mark beside other words than it had.
     private func standingSnapshot(params: [String: JSONValue], cached: Snapshot, bounds: CGRect) throws -> Snapshot? {
         guard readingQuery(params).isEmpty, params["restoreWindow"]?.bool != true else { return nil }
         let requested = try requestedNumbers(params)
         let isMarkPin = try markPin(params) != nil
         if !isMarkPin { try requireShownToThisAgent(requested, pid: cached.app.pid, namespace: cached.namespace) }
         var live: [Int: ElementRecord] = [:]
+        let reader = AXSnapshotReader()
         for index in requested {
             guard let record = try knownRecord(in: cached, index: index) else { return nil }
+            // A list can draw another thing under the same button. Where the
+            // words that told whose it was read otherwise, a walk tells again.
+            if isMarkPin, record.card.contains(where: { Beside.place(reader.shownWords($0.element) ?? "") != Beside.place($0.words) }) { return nil }
             do {
                 live[index] = try liveRecord(record, windowBounds: bounds)
             } catch let error as ProviderError where isMarkPin && error.code == "element_not_found" {
@@ -1875,7 +1894,7 @@ final class Provider {
                 expectedFrame: pin.frame,
                 actualSignature: record?.signature,
                 actualName: record?.words,
-                actualContext: record?.context,
+                actualContext: record?.place,
                 actualFrame: record?.localFrame,
                 tolerance: pin.tolerance
             ) else {
@@ -2382,6 +2401,7 @@ final class Provider {
                     deadline: Date().addingTimeInterval(LookShape.walkBudgetSeconds)
                 )
                 renderer.render(startsAt)
+                renderer.tellApart()
                 let wholeWalk = shape.complete && !renderer.truncated
                 fileRecords(pid: app.pid, namespace: namespace, records: renderer.records, gone: wholeWalk ? book.endCompleteWalk(root: rootKey) : book.endCutWalk())
                 return renderer
@@ -2527,7 +2547,8 @@ final class Provider {
             if let name = record.name { face["name"] = name }
             if let placeholder = record.placeholder { face["placeholder"] = placeholder }
             if let plainInput = record.plainInput { face["plainInput"] = plainInput }
-            if let context = record.context { face["context"] = context }
+            if let place = record.place { face["context"] = place }
+            if let near = record.near { face["near"] = near }
             if let visible = record.visible {
                 face["visible"] = ["x": visible.origin.x, "y": visible.origin.y, "width": visible.width, "height": visible.height]
             }
@@ -2815,9 +2836,15 @@ final class Provider {
 
     /// What each element of a look reads, as a click by reading chooses among them.
     private func readingFaces(_ snapshot: Snapshot) -> [ElementFace] {
-        snapshot.order.compactMap { index -> ElementFace? in
+        var indexes: [AXUIElement: Int] = [:]
+        return snapshot.order.compactMap { index -> ElementFace? in
             guard let record = snapshot.elements[index] else { return nil }
-            return ElementFace(index: index, role: record.role, label: record.title, value: record.value, description: record.label)
+            indexes[record.element] = index
+            return ElementFace(
+                index: index, role: record.role, label: record.title, value: record.value, description: record.label,
+                inside: record.contextOwner.flatMap { indexes[$0] },
+                offersPress: record.actions.contains(where: Self.pressActions.contains)
+            )
         }
     }
 
@@ -3039,11 +3066,14 @@ final class Provider {
         return lookCut(snapshot).map(ReadingRefusal.Unreadable.notReached) ?? .notAControl
     }
 
+    /// What a click asks a control to do itself, first to last.
+    fileprivate static let pressActions = ["AXPress", "AXConfirm", "AXOpen"]
+
     private func performClickAction(record: ElementRecord, mouseButton: MouseButtonSelection) throws -> String? {
         if mouseButton == .right {
             return try performActionChecked(record.element, "AXShowMenu") ? "AXShowMenu" : nil
         }
-        for action in ["AXPress", "AXConfirm", "AXOpen"] {
+        for action in Self.pressActions {
             if try performActionChecked(record.element, action) {
                 return action
             }
@@ -3639,7 +3669,8 @@ final class Provider {
             pid: snapshot.app.pid,
             receiver: snapshot.app.pid,
             config: config,
-            snapshot: snapshot
+            snapshot: snapshot,
+            guardWords: confirmGuardWords(params["confirmGuard"])
         )
         let proof: [String: Any]? = if wantProof,
                                         (verification["state"] as? String) == "verified",
@@ -4240,15 +4271,18 @@ final class Provider {
     /// before every piece — on the focus once it has moved and settled:
     /// `user\tpass` never carries `pass` into a password field. Text that stays
     /// in one field is read back after the settle and judged (the core's
-    /// `judge_typed`). Both need the window's keyboard table. Answers the
-    /// verification, the keyboard's secure mode, and the verified receiver.
+    /// `judge_typed`). Both need the window's keyboard table. A space presses
+    /// a button the keyboard is on: on one that is the person's to press
+    /// (`guardWords`, §1.5) the text stops there. Answers the verification, the
+    /// keyboard's secure mode, and the verified receiver.
     private func typeWatched(
         _ text: String,
         pid: pid_t,
         receiver: pid_t?,
         config: KeyboardGuardConfig?,
         background: Snapshot? = nil,
-        snapshot: Snapshot? = nil
+        snapshot: Snapshot? = nil,
+        guardWords: [String: [String]]? = nil
     ) throws -> ([String: Any], SecureInputState, AXUIElement?, String?) {
         func readFocus() -> AXUIElement? {
             if case .some = background { return appFocusedElement(pid) }
@@ -4281,6 +4315,11 @@ final class Provider {
                 receiver: receiver ?? focus.flatMap(pidAttribute),
                 typed: at > 0 ? (typed, total) : nil
             )
+            if piece.contains(" "), let guardWords, let button = keyPressLabels("space", focused: focus, window: nil),
+               confirmKind(of: button, words: guardWords) != nil {
+                throw ProviderError.coded(at > 0 ? "focus_changed" : "invalid_argument",
+                                          "typed \(typed) of \(total): the keyboard is on '\(button)', no field, and the next space would press it. Click the field, or press it with key --key space")
+            }
             if pieces.count == 1, let config, let focus {
                 landing = TextInput.landingStart(focus, typing: text, maxChars: config.maxChars)
             }
@@ -6020,6 +6059,12 @@ private func frame(_ element: AXUIElement, windowBounds: CGRect) -> CGRect? {
     return CGRect(x: point.x - windowBounds.minX, y: point.y - windowBounds.minY, width: size.width, height: size.height)
 }
 
+/// The words an element shows beside others: its own, or a text's. Never what
+/// a field holds.
+private func shownWords(role: String, title: String?, label: String?, value: String?) -> String? {
+    [title, label, role == kAXStaticTextRole as String ? value : nil].compactMap { $0 }.first { !$0.isEmpty }
+}
+
 private func elementSignature(_ node: SnapshotRenderNode) -> String {
     // Why: cached element validation should prove identity, not reject text
     // controls because their value/placeholder changed after focus.
@@ -6165,6 +6210,13 @@ private final class TreeRenderer {
     private var metWebArea = false
     private let reader = AXSnapshotReader()
     private var rendered = 0
+    private var room = LookRoom<AXUIElement>(most: TreeRenderer.maxNodes)
+    private var askedThePage = false
+    /// Every element the walk has come to.
+    private var met: Set<AXUIElement> = []
+    /// What holds each element a record was made of, outermost first, and
+    /// whether a page does.
+    private var above: [Int: (holders: [AXUIElement], inPage: Bool)] = [:]
     private let book: ElementIdentityBook<AXUIElement>
     private let rootKey: String
     private let onSurface: Bool
@@ -6176,6 +6228,9 @@ private final class TreeRenderer {
     /// Why the walk stopped early, when it was not the node limit.
     private(set) var cutShort: String?
     static let maxNodes = 1200
+    /// A window this long may not be read whole: its page is asked what it
+    /// shows now, and that is read wherever it stands.
+    static let longWindow = 600
     static let maxDepth = 64
 
     init(
@@ -6208,7 +6263,7 @@ private final class TreeRenderer {
         context: String? = nil,
         contextOwner: AXUIElement? = nil
     ) {
-        guard rendered < Self.maxNodes else {
+        guard room.takes(element, after: rendered) else {
             truncated = true
             return
         }
@@ -6228,6 +6283,7 @@ private final class TreeRenderer {
             return
         }
         guard !ancestors.contains(where: { CFEqual($0, element) }) else { return }
+        met.insert(element)
 
         let role = reader.stringAttribute(element, kAXRoleAttribute as String) ?? "AXUnknown"
         let (children, rowsLeftOut) = reader.primaryChildren(element, role: role, windowBounds: windowBounds, clip: clip)
@@ -6296,7 +6352,13 @@ private final class TreeRenderer {
 
         let index = book.number(for: element, root: rootKey, surfaceWindow: onSurface ? observedWindow : nil)
         rendered += 1
+        if rendered >= Self.longWindow, !askedThePage, let webAreaDepth, webAreaDepth > 0 {
+            askedThePage = true
+            // The outermost page, not one that stands in it.
+            room.keep(ahead(on: ancestors[ancestors.count - webAreaDepth]))
+        }
         order.append(index)
+        above[index] = (ancestors, webAreaDepth ?? 0 > 0)
         let line = SnapshotRenderHeuristics.line(index: index, node: node)
         lines.append(String(repeating: "\t", count: depth) + line)
         records[index] = ElementRecord(
@@ -6331,7 +6393,7 @@ private final class TreeRenderer {
         if !readsItsMenu, SnapshotRenderHeuristics.shouldSuppressChildren(node) {
             return
         }
-        if role == "AXLink", SnapshotRenderHeuristics.saysNothingMore(children, than: [title, label, value].compactMap { $0 }, read: reader.reading) {
+        if SnapshotRenderHeuristics.namedByWhatTheyHold.contains(role), SnapshotRenderHeuristics.saysNothingMore(children, than: [title, label, value].compactMap { $0 }, read: reader.reading) {
             return
         }
         if let cutDepth, depth >= cutDepth, !children.isEmpty {
@@ -6360,8 +6422,58 @@ private final class TreeRenderer {
         }
     }
 
+    /// Say of each control that shares its name what tells whose it is.
+    func tellApart() {
+        let read = order.compactMap { records[$0] }
+        let look = read.map { record in
+            let (holders, inPage) = above[record.index] ?? ([], false)
+            let says = shownWords(role: record.role, title: record.title, label: record.label, value: record.value)
+            // A page that has only just come does not yet say what can be
+            // pressed in it: whatever has a name of its own may be.
+            let called = says ?? record.words
+            let control = called != nil || MarkPin.textEntryRoles.contains(record.role) || !Set(record.actions).isDisjoint(with: Provider.pressActions)
+            return Beside.Read(
+                path: (holders + [record.element]).map { Int(bitPattern: ObjectIdentifier($0)) },
+                // A page's own are told apart among themselves, not from the
+                // browser's around it.
+                control: control && record.role != kAXStaticTextRole as String ? [inPage ? "page" : "", record.role, called ?? ""].joined(separator: "\u{1f}") : nil,
+                says: says,
+                picture: record.role == kAXImageRole as String,
+                frame: record.localFrame
+            )
+        }
+        let whose = Beside.whose(look), shared = Set(whose.keys.map { look[$0].control })
+        var times: [[String]: Int] = [:]
+        for (at, one) in look.enumerated() where shared.contains(one.control) { times[read[at].identity, default: 0] += 1 }
+        for (at, places) in whose {
+            let shown = places.map { (element: read[$0].element, words: look[$0].says ?? "") }
+            read[at].near = String(SnapshotRenderHeuristics.sanitize(shown.map(\.words).joined(separator: " ")).prefix(Beside.most))
+            if times[read[at].identity]! > 1 { read[at].card = shown }
+        }
+    }
+
+    /// What the page shows now and the walk has not come to, with what holds
+    /// each, so that the walk finds its way down to it.
+    private func ahead(on page: AXUIElement) -> Set<AXUIElement> {
+        let screen = CGRect(origin: .zero, size: windowBounds.size)
+        var ahead: Set<AXUIElement> = []
+        for shown in reader.shown(on: page) {
+            guard !reader.unanswered, Date() < deadline else { break }
+            // A page answers what has no size as shown too: a third of one
+            // page's answer was the empty insides of closed boxes.
+            guard let frame = reader.frame(shown, windowBounds: windowBounds), !frame.intersection(screen).isEmpty else { continue }
+            var next: AXUIElement? = shown
+            while let element = next, !met.contains(element), ahead.insert(element).inserted {
+                next = copyElement(element, kAXParentAttribute as String)
+            }
+        }
+        return ahead
+    }
+
     private func tabStripCompaction(parent: SnapshotRenderNode, children: [AXUIElement]) -> SnapshotTabStripCompaction? {
-        let childNodes = children.map { child in
+        // Why: browsers expose every open tab through AX; retaining only the active
+        // tab keeps snapshots focused on the current page instead of stale tab titles.
+        SnapshotRenderHeuristics.tabStripCompaction(parent: parent, children: children.map { child in
             let role = reader.stringAttribute(child, kAXRoleAttribute as String) ?? "AXUnknown"
             return SnapshotRenderNode(
                 role: role,
@@ -6371,10 +6483,7 @@ private final class TreeRenderer {
                 value: reader.valueString(child, role: role),
                 traits: reader.traitsFor(child, role: role)
             )
-        }
-        // Why: browsers expose every open tab through AX; retaining only the active
-        // tab keeps snapshots focused on the current page instead of stale tab titles.
-        return SnapshotRenderHeuristics.tabStripCompaction(parent: parent, children: childNodes)
+        })
     }
 
     private func compactRenderedBrowserTabs(parent: SnapshotRenderNode, startLine: Int, depth: Int) {
@@ -6523,6 +6632,23 @@ private final class AXSnapshotReader {
         return (copyArray(element, kAXChildrenAttribute as String) ?? [], 0)
     }
 
+    /// The controls, words and pictures of a page on the screen now, asked of
+    /// it in one go, as a screen reader asks: Chromium and WebKit answer, and
+    /// a page that does not shows nothing here.
+    func shown(on page: AXUIElement) -> [AXUIElement] {
+        let question: [String: Any] = [
+            "AXSearchKey": ["AXControlSearchKey", "AXLinkSearchKey", "AXHeadingSearchKey", "AXStaticTextSearchKey", "AXGraphicSearchKey"],
+            "AXVisibleOnly": true, "AXDirection": "AXDirectionNext", "AXImmediateDescendantsOnly": false,
+            "AXResultsLimit": TreeRenderer.maxNodes,
+        ]
+        var answer: CFTypeRef?
+        let status = AXUIElementCopyParameterizedAttributeValue(
+            page, "AXUIElementsForSearchPredicate" as CFString, question as CFDictionary, &answer
+        )
+        if status == .cannotComplete { unanswered = true }
+        return status == .success ? answer as? [AXUIElement] ?? [] : []
+    }
+
     func valueString(_ element: AXUIElement, role: String) -> String? {
         if isSecureTextElement(element, role: role) {
             return "[redacted]"
@@ -6573,6 +6699,17 @@ private final class AXSnapshotReader {
         let texts = descendantTextSnippets(element, limit: 6, maxDepth: 3)
         guard !texts.isEmpty else { return nil }
         return texts.joined(separator: " ")
+    }
+
+    /// The words an element shows where it stands, read now.
+    func shownWords(_ element: AXUIElement) -> String? {
+        let role = stringAttribute(element, kAXRoleAttribute as String) ?? ""
+        return ZeroCodeComputerUseMacOS.shownWords(
+            role: role,
+            title: stringAttribute(element, kAXTitleAttribute as String),
+            label: stringAttribute(element, kAXDescriptionAttribute as String),
+            value: valueString(element, role: role)
+        )
     }
 
     /// An element's role, the words it says of itself, whole, and what it holds.
@@ -11182,7 +11319,9 @@ private func faceLabel(_ element: AXUIElement, depth: Int = 0) -> String? {
 }
 
 /// The control under a desktop point, read through its own label or its
-/// nearest labelled ancestor (a button's text is often a child static text).
+/// nearest labelled ancestor (a button's text is often a child static text),
+/// and the words of the control around it that takes the press
+/// (`ConfirmationTarget.pressLabels`).
 /// The label of what a press at a screen point lands on — of the app that
 /// will be pressed when one is named (a window a click raises first may be
 /// covered now), else of whatever shows there. A reflex run's press reads it
@@ -11191,31 +11330,53 @@ func faceLabelAtPoint(_ point: CGPoint, in pid: pid_t? = nil) -> String? {
     var hit: AXUIElement?
     let root = pid.map(AXUIElementCreateApplication) ?? AXUIElementCreateSystemWide()
     guard AXUIElementCopyElementAtPosition(root, Float(point.x), Float(point.y), &hit) == .success,
-          var element = hit
+          let hit
     else { return nil }
-    for _ in 0..<3 {
-        if let label = faceLabel(element) { return label }
-        guard let parent = copyElement(element, kAXParentAttribute as String) else { return nil }
-        element = parent
+    let parent = { (element: AXUIElement) in copyElement(element, kAXParentAttribute as String) }
+    var shown = faceLabel(hit), around = hit
+    for _ in 0..<2 where shown == nil {
+        guard let next = parent(around) else { break }
+        around = next
+        shown = faceLabel(next)
     }
-    return nil
+    return ConfirmationTarget.pressLabels(hit: hit, shown: shown, read: pressFace, parent: parent,
+                                          children: { copyArray($0, kAXChildrenAttribute as String) ?? [] })
 }
 
-/// What a Return or an Enter would press (§1.5), read through accessibility:
-/// the focused control's label and its window's default button's, a line
-/// each — what a verb's key is held by (`confirmTarget`).
-func defaultButtonLabels(focused: AXUIElement?, window: AXUIElement?) -> String? {
-    ConfirmationTarget.defaultButtonLabels(focused: focused, window: window,
-                                           button: { copyElement($0, kAXDefaultButtonAttribute as String) },
-                                           label: { faceLabel($0) })
+private func pressFace(_ element: AXUIElement) -> ConfirmationTarget.Face {
+    func said(_ attribute: String) -> String? {
+        stringAttribute(element, attribute).flatMap { $0.trimmingCharacters(in: .whitespaces).isEmpty ? nil : $0 }
+    }
+    let role = stringAttribute(element, kAXRoleAttribute as String) ?? ""
+    return .init(role: role, title: said(kAXTitleAttribute as String),
+                 says: said(kAXDescriptionAttribute as String) ?? (role == kAXStaticTextRole as String ? said(kAXValueAttribute as String) : nil),
+                 presses: BackgroundInput.pressableRoles.contains(role) || actions(element).contains(kAXPressAction as String))
+}
+
+/// What a key would press (§1.5), read through accessibility: for a Return or
+/// an Enter the focused control's label and its window's default button's, a
+/// line each; for a Space the focused control's — what a verb's key is held by
+/// (`confirmTarget`).
+private func keyPressLabels(_ chord: String, focused: AXUIElement?, window: AXUIElement?) -> String? {
+    ConfirmationTarget.keyLabels(chord, focused: focused, window: window,
+                                 role: { stringAttribute($0, kAXRoleAttribute as String) },
+                                 button: { copyElement($0, kAXDefaultButtonAttribute as String) },
+                                 label: { faceLabel($0) })
 }
 
 /// The same for a key posted to `pid`'s process alone — a reflex run's key
 /// (`DesktopRunBoundary`, t-120197): that app's own focused control, and the
 /// window holding it.
-func defaultButtonLabels(in pid: pid_t) -> String? {
+func keyPressLabels(_ chord: String, in pid: pid_t) -> String? {
     let focused = appFocusedElement(pid)
-    return defaultButtonLabels(focused: focused, window: focused.flatMap(containingWindow))
+    return keyPressLabels(chord, focused: focused, window: keyWindow(focused, of: AXUIElementCreateApplication(pid)))
+}
+
+/// The window a key goes to: the one around the control the keyboard is on,
+/// or, where no such control can be read, the one `app` says it has the
+/// keyboard in.
+private func keyWindow(_ focused: AXUIElement?, of app: AXUIElement?) -> AXUIElement? {
+    focused.flatMap(containingWindow) ?? app.flatMap { copyElement($0, kAXFocusedWindowAttribute as String) }
 }
 
 extension Provider {
@@ -11359,7 +11520,7 @@ extension Provider {
                 try checkedPress(press.item, label: press.title, in: snapshot)
                 return press.title
             }
-            guard let chord = params["key"]?.string, firesDefaultButton(chord) else { return nil }
+            guard let chord = params["key"]?.string, firesDefaultButton(chord) || pressesFocusedControl(chord) else { return nil }
             let focused: AXUIElement?
             let window: AXUIElement?
             if method == "pressKey" || method == "hotkey" {
@@ -11372,9 +11533,9 @@ extension Provider {
                 window = snapshot.rootIndex.flatMap { snapshot.elements[$0]?.element }
             } else {
                 focused = systemWideFocusedElement()
-                window = focused.flatMap(containingWindow)
+                window = keyWindow(focused, of: copyElement(AXUIElementCreateSystemWide(), kAXFocusedApplicationAttribute as String))
             }
-            return defaultButtonLabels(focused: focused, window: window)
+            return keyPressLabels(chord, focused: focused, window: window)
         default:
             return nil
         }

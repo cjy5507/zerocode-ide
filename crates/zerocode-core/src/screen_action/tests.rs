@@ -1279,6 +1279,25 @@ fn the_road_back_cuts_by_the_looks_order() {
     assert_eq!(ask(&look), Some(by_goal), "a walk cuts by the goal");
 }
 
+/// Of buttons that share a name, the goal's own is the one whose card says
+/// its words, and the question's line says whose each is.
+#[test]
+fn a_button_under_every_thing_is_ranked_by_the_words_of_its_card() {
+    let add = |mark: usize, near: &str| json!({ "mark": mark, "role": "button", "label": "담기", "near": near, "centerX": 10.0, "centerY": 20.0 });
+    let shelf = [
+        add(1, "운동화 59,000원"),
+        add(2, "모자 19,000원"),
+        add(3, "양말 3,000원"),
+    ];
+    let refs: Vec<&Value> = shelf.iter().collect();
+    let (order, signal) = ranked(&refs, &[], "모자를 장바구니에 담기");
+    assert_eq!((order.first(), signal), (Some(&1), Signal::Matched));
+    assert_eq!(
+        legend_line(&shelf[1]).as_deref(),
+        Some("2 button 담기 (모자 19,000원) @10,20")
+    );
+}
+
 /// The same look and the same goal cut the same way every time, and the
 /// ranking is a pure function of them.
 #[test]
