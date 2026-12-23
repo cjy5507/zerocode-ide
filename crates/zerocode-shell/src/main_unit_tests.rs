@@ -43806,7 +43806,7 @@ mod bot_turns {
         use std::sync::{Barrier, Mutex};
         use zerocode_core::bots::{
             BotTurnMetrics, BotTurnWork, BotWorkList, DiscussionPhase, MemberState, RoomMode,
-            RoomResult,
+            RoomResult, TurnHand,
         };
 
         let list = |what: &str| BotWorkList {
