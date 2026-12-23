@@ -168,6 +168,17 @@ fn free_secret(n: usize, taken: &mut std::collections::BTreeSet<String>) -> Stri
     name
 }
 
+/// What a step's refusal says: its sentence, on one line, where the answer was
+/// asked for as JSON.
+fn refusal_said(step: &Step) -> Option<String> {
+    let error = step.error.as_deref()?;
+    let answer = zerocode_core::computer_use_protocol::answer_envelope("", error);
+    let said = answer
+        .as_ref()
+        .and_then(|answer| answer.pointer("/error/message")?.as_str());
+    Some(said.unwrap_or(error).replace('\n', " "))
+}
+
 /// Refuse before creating or replacing a file. The diagnostic contains only
 /// source positions; no field, argument, URL or rejected value is echoed.
 fn validate_saved_values(
@@ -201,19 +212,20 @@ fn validate_saved_values(
             argv = recipe_saved_step(&argv, None).0;
         }
         let inputs = privacy::value_positions(&step.tool, &argv);
+        // The next run is asked for its files: their names are not saved.
+        let files = privacy::file_positions(&step.tool, &argv);
         if argv.iter().enumerate().any(|(index, word)| {
             index > 0
                 && !word.starts_with("--")
                 && !inputs.contains(&index)
+                && !files.contains(&index)
                 && privacy::unsafe_stored_argument(&step.tool, &argv, index)
         }) {
             return Err(refused(line + 1, step.n));
         }
         if inputs.is_empty()
-            && step
-                .error
-                .as_deref()
-                .is_some_and(zerocode_core::credential::may_carry_a_credential)
+            && refusal_said(step)
+                .is_some_and(|said| zerocode_core::credential::may_carry_a_credential(&said))
         {
             return Err(refused(line + 1, step.n));
         }
@@ -359,9 +371,9 @@ pub fn recipe_markdown(name: &str, note: Option<&str>, steps: &[Step], at_epoch_
             marks.push(format!(
                 "{RECIPE_MARK_FAILED} {}",
                 if value_positions.is_empty() {
-                    saved.step.error.as_deref().unwrap_or("?")
+                    refusal_said(saved.step).unwrap_or_else(|| "?".to_string())
                 } else {
-                    "input failed; values omitted"
+                    "input failed; values omitted".to_string()
                 }
             ));
         }

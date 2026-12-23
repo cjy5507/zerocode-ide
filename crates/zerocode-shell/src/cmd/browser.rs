@@ -6347,8 +6347,8 @@ return zcEncode({ ok: true, value: { now: Date.now(), born, asked,
 type Act = (u64, u64);
 
 /// What the acts on a tab since its agent last read it may have done to the
-/// page that was read.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// page that was read, the least first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Unread {
     /// They wrote in its fields.
     Written,
@@ -6370,14 +6370,24 @@ impl Unread {
     }
 }
 
-/// The acts done on a tab since its agent read its page.
-#[derive(Clone, Copy)]
+/// What was done on a tab, as far as its agent has not read it.
+#[derive(Clone, Copy, Default)]
 struct Acts {
-    /// The last of them, until a look has waited out what it set off.
+    /// The last act, until a look has waited out what it set off.
     last: Option<Act>,
-    unread: Unread,
-    /// When an answer last showed its agent the page behind them.
-    shown: Option<tokio::time::Instant>,
+    /// What stands unread, until an answer shows the page.
+    unread: Option<Unread>,
+    /// What the rest of a line (`a; b; c`) was written without having read, and
+    /// when that line had its last answer.
+    line: Option<(Unread, tokio::time::Instant)>,
+}
+
+impl Acts {
+    /// What the line that a command coming now stands in has not read.
+    fn in_line(&self) -> Option<Unread> {
+        let (unread, answered) = self.line?;
+        (answered.elapsed() < BROWSER_SAME_LINE).then_some(unread)
+    }
 }
 
 /// Each tab's.
@@ -6391,12 +6401,9 @@ fn acts_on_tabs() -> std::sync::MutexGuard<'static, std::collections::HashMap<St
 
 /// Leave an act for the tab's next look to wait for.
 pub(crate) fn note_act(label: &str, act: Act, unread: Unread) {
-    let acts = Acts {
-        last: Some(act),
-        unread,
-        shown: None,
-    };
-    acts_on_tabs().insert(label.to_string(), acts);
+    let mut tabs = acts_on_tabs();
+    let acts = tabs.entry(label.to_string()).or_default();
+    (acts.last, acts.unread) = (Some(act), Some(unread));
 }
 
 fn noted(label: &str) -> Option<Acts> {
@@ -6410,9 +6417,7 @@ pub(crate) fn last_act(label: &str) -> Option<Act> {
 
 /// What stands unread on the tab; `None` once its agent was shown the page.
 pub(crate) fn unread_since(label: &str) -> Option<Unread> {
-    noted(label)
-        .filter(|acts| acts.shown.is_none())
-        .map(|acts| acts.unread)
+    noted(label)?.unread
 }
 
 /// A command that comes this soon after an answer was written before that
@@ -6422,14 +6427,29 @@ pub(crate) fn unread_since(label: &str) -> Option<Unread> {
 pub(crate) const BROWSER_SAME_LINE: Duration = Duration::from_millis(700);
 
 /// What the command coming now was written without having read: what stands
-/// unread, or was shown so short a time ago that it stands in the same line.
+/// unread, or what was shown or refused in the line it stands in.
 pub(crate) fn unseen_since(label: &str) -> Option<Unread> {
-    noted(label)
-        .filter(|acts| {
-            acts.shown
-                .is_none_or(|shown| shown.elapsed() < BROWSER_SAME_LINE)
-        })
-        .map(|acts| acts.unread)
+    let acts = noted(label)?;
+    acts.unread.max(acts.in_line())
+}
+
+/// A command inside a line, which goes on from its answer however long that
+/// took (a `wait`).
+pub(crate) struct OfLine(String);
+
+pub(crate) fn of_line(label: &str) -> Option<OfLine> {
+    noted(label)?.in_line()?;
+    Some(OfLine(label.to_string()))
+}
+
+impl Drop for OfLine {
+    fn drop(&mut self) {
+        if let Some(acts) = acts_on_tabs().get_mut(&self.0)
+            && let Some((_, answered)) = &mut acts.line
+        {
+            *answered = tokio::time::Instant::now();
+        }
+    }
 }
 
 /// The most an act waits for the page the act before it may be bringing: with
@@ -6451,23 +6471,18 @@ pub(crate) fn shown(label: &str) {
     if let Some(acts) = acts_on_tabs().get_mut(label)
         && acts.last.is_none()
     {
-        acts.shown = Some(tokio::time::Instant::now());
+        let unseen = acts.unread.take().max(acts.in_line());
+        acts.line = unseen.map(|unread| (unread, tokio::time::Instant::now()));
     }
 }
 
-/// The page is no longer the one its agent read, or not the one it wrote its
-/// line for (`a; b; c`): an act on the tab was refused, or done in part, or was
-/// of a kind that no look waits for.
-pub(crate) fn leave_unread(label: &str) {
+/// The rest of a line (`a; b; c`) was written for another page than the one
+/// that stands: an act on the tab was refused, or done in part, or was of a
+/// kind that no look waits for.
+pub(crate) fn line_unread(label: &str) {
     let mut tabs = acts_on_tabs();
-    let acts = tabs.entry(label.to_string()).or_insert(Acts {
-        last: None,
-        unread: Unread::Left,
-        shown: None,
-    });
-    if acts.shown.take().is_some() || acts.unread == Unread::Written {
-        acts.unread = Unread::Left;
-    }
+    let acts = tabs.entry(label.to_string()).or_default();
+    acts.line = Some((Unread::Left, tokio::time::Instant::now()));
 }
 
 /// The tabs that each tab's page has opened, until an answer there names them.

@@ -11210,14 +11210,14 @@ pub(super) async fn answer_browser_command(
     // chain (`a && b && read`). One shown in the same line is not read yet:
     // asked as the command comes, by the clock.
     let began = tokio::time::Instant::now();
-    let acts_on = label.filter(|_| {
-        zerocode_core::agent_browser::acts(verb) && computer_use::confirm::agents_own()
-    });
+    let own = label.filter(|_| computer_use::confirm::agents_own());
+    let _of_line = own.and_then(|label| cmd::browser::of_line(label));
+    let acts_on = own.filter(|_| zerocode_core::agent_browser::acts(verb));
     let chained = acts_on.and_then(|label| cmd::browser::unread_since(label));
     let unseen = acts_on.and_then(|label| cmd::browser::unseen_since(label));
     let undone = |answer: zerocode_hookd::TeamAnswer| {
         if let Some(label) = acts_on {
-            cmd::browser::leave_unread(label);
+            cmd::browser::line_unread(label);
         }
         answer
     };
@@ -11325,7 +11325,7 @@ pub(super) async fn answer_browser_command(
                 "fill" => epoch_ms_now().unsigned_abs(),
                 _ => sent_at,
             };
-            let unread = cmd::browser::Unread::after(verb, unseen);
+            let unread = cmd::browser::Unread::after(verb, chained);
             cmd::browser::note_act(label, (sent_at, done_at), unread);
             if matches!(verb, "click" | "press") && computer_use::confirm::agents_own() {
                 cmd::browser::await_new_tab(&state, label).await;
