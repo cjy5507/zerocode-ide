@@ -53,7 +53,6 @@ pub mod model_catalog;
 pub mod model_discovery;
 pub mod model_home;
 pub mod model_router;
-pub mod notifications;
 mod oauth;
 pub mod permission;
 pub mod persons_words;

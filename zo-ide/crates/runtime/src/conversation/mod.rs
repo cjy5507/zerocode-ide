@@ -3551,7 +3551,6 @@ where
                             // before it runs (t-6348); it never holds it.
                             self.guard_command(&p.tool_use_id, &p.tool_name, p.effective_input.as_ref());
                             self.record_tool_started(iterations, &p.tool_name);
-                        let tool_start = std::time::Instant::now();
                         let (execution, kind) =
                             if let Some(result) = precomputed.remove(&idx) {
                                 result
@@ -3566,11 +3565,6 @@ where
                             };
                         let mut is_error = kind.is_error();
                         let ToolExecutionResult { text: mut output, surface } = execution;
-                        crate::notifications::notify_if_slow(
-                            &p.tool_name,
-                            tool_start,
-                            std::time::Duration::from_secs(10),
-                        );
                         // The seats beside a result know a call by the tool
                         // that ran: the one a wrapper carried.
                         let told_name = ToldCall::of(&p.tool_name, p.effective_input.as_ref()).name.into_owned();
