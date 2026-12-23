@@ -59,7 +59,6 @@ impl World {
             ("ZO_TODO_STORE", state.join("todos.json").into_os_string()),
             ("ZO_SESSION_ROOT", sessions.into_os_string()),
             ("ZO_WORKFLOW_STORE", store.clone().into_os_string()),
-            ("ZO_TEAM_INBOX_STORE", state.join("inbox").into_os_string()),
             (tools::ARTIFACT_STORE_ENV, state.join("artifacts").into_os_string()),
             ("ANTHROPIC_BASE_URL", base_url.into()),
             ("ANTHROPIC_API_KEY", "test-dummy-key".into()),

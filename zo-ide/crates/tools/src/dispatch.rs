@@ -35,8 +35,8 @@ use crate::gateway::{
     self, failed_result, successful_result, toggle_denied_decision, ToolResultMetadata,
 };
 use crate::{
-    artifact_tools, bash_tools, codegraph_tools, computer_tools, file_tools, image_tools, mcp_tools, misc_tools,
-    plan_mode_v2, task_tools, team_tools, web_tools, workflow_tools, worktree_tools,
+    artifact_tools, bash_tools, codegraph_tools, computer_tools, cron_tools, file_tools, image_tools, mcp_tools, misc_tools,
+    plan_mode_v2, task_tools, web_tools, workflow_tools, worktree_tools,
 };
 
 type BuiltinDispatcher = fn(
@@ -53,7 +53,7 @@ const BUILTIN_DISPATCHERS: &[BuiltinDispatcher] = &[
     artifact_tools::dispatch,
     web_tools::dispatch,
     task_tools::dispatch,
-    team_tools::dispatch,
+    cron_tools::dispatch,
     mcp_tools::dispatch,
     misc_tools::dispatch,
     dispatch_worktree_family,

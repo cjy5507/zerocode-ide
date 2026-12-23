@@ -67,7 +67,6 @@ pub struct Task {
     /// Process exit code; absent for signals, unknown exits, and generic tasks.
     #[serde(default)]
     pub exit_code: Option<i32>,
-    pub team_id: Option<String>,
     #[serde(default)]
     pub kind: TaskKind,
     /// Foreground session that launched a background process. Missing IDs fail
@@ -614,7 +613,6 @@ impl TaskRegistry {
                 messages: Vec::new(),
                 output: String::new(),
                 exit_code: None,
-                team_id: None,
                 kind,
                 session_id,
                 rev,
@@ -830,22 +828,6 @@ impl TaskRegistry {
             }
         }
         Ok(())
-    }
-
-    pub fn assign_team(&self, task_id: &str, team_id: &str) -> Result<(), String> {
-        let mut inner = lock_recovered(&self.inner);
-        let (result, persisted) = self.commit_mutation_status(&mut inner, |inner| {
-            let rev = inner.bump_revision();
-            let task = inner
-                .tasks
-                .get_mut(task_id)
-                .ok_or_else(|| format!("task not found: {task_id}"))?;
-            task.team_id = Some(team_id.to_owned());
-            task.updated_at = now_secs();
-            task.rev = rev;
-            Ok(())
-        });
-        fold_persistence(result, persisted)
     }
 
     #[must_use]
@@ -1377,23 +1359,6 @@ mod tests {
     }
 
     #[test]
-    fn assigns_team_and_removes_task() {
-        let registry = TaskRegistry::new_in_memory();
-        let task = registry.create("Team task", None);
-        registry
-            .assign_team(&task.task_id, "team_abc")
-            .expect("assign should succeed");
-
-        let fetched = registry.get(&task.task_id).unwrap();
-        assert_eq!(fetched.team_id.as_deref(), Some("team_abc"));
-
-        let removed = registry.remove(&task.task_id);
-        assert!(removed.is_some());
-        assert!(registry.get(&task.task_id).is_none());
-        assert!(registry.is_empty());
-    }
-
-    #[test]
     fn rejects_operations_on_missing_task() {
         let registry = TaskRegistry::new_in_memory();
         assert!(registry.stop("nonexistent").is_err());
@@ -1513,7 +1478,6 @@ mod tests {
         assert_eq!(task.task_packet, None);
         assert!(task.messages.is_empty());
         assert!(task.output.is_empty());
-        assert_eq!(task.team_id, None);
     }
 
     #[test]
@@ -1526,19 +1490,6 @@ mod tests {
 
         // then
         assert!(removed.is_none());
-    }
-
-    #[test]
-    fn assign_team_rejects_missing_task() {
-        // given
-        let registry = TaskRegistry::new_in_memory();
-
-        // when
-        let result = registry.assign_team("missing", "team_123");
-
-        // then
-        let error = result.expect_err("missing task should be rejected");
-        assert_eq!(error, "task not found: missing");
     }
 
     #[test]

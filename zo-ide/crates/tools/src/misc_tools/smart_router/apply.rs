@@ -265,7 +265,7 @@ impl SmartRouteContext {
 /// inputs (no hidden clock read), mirroring
 /// `runtime::weighted_feedback_hint_for_route_key`'s injected-`now` seam.
 /// Plain `SystemTime`/`UNIX_EPOCH` inline read (this crate's established
-/// convention — see e.g. `dispatch::epoch_seconds_now`, `team_tools.rs` —
+/// convention — see e.g. `dispatch::epoch_seconds_now` —
 /// rather than exporting a clock helper from the `runtime` crate).
 fn epoch_seconds_now() -> u64 {
     std::time::SystemTime::now()

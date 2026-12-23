@@ -662,10 +662,18 @@ pub fn parse(args: &[String]) -> Result<Launch, String> {
     })
 }
 
-/// The tools that left zo in 1.1.241, as the lists saved before it spell them.
-const REMOVED_TOOLS: [&str; 10] = [
+/// The tools that left zo since 1.1.241, as the lists saved before spell them.
+const REMOVED_TOOLS: [&str; 18] = [
     "Monitor",
     "SyntheticOutput",
+    "TeamCreate",
+    "TeamDelete",
+    "TeamInboxAck",
+    "TeamInboxChannels",
+    "TeamInboxJoin",
+    "TeamInboxLeave",
+    "TeamInboxPost",
+    "TeamInboxUnread",
     "WorkerCreate",
     "WorkerGet",
     "WorkerObserve",

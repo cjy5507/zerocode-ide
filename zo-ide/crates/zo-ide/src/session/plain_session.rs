@@ -597,22 +597,16 @@ fn project_home_of(session_path: &Path) -> Option<PathBuf> {
     session_path.parent()?.parent().map(Path::to_path_buf)
 }
 
-/// Artifacts and the team inbox land beside the session, not in the working
-/// tree. The tools crates read these two variables; unset, they fell back to
-/// `.zo/` under cwd and dirtied the person's `git status` on every run
-/// (6/6 in the 2026-09-02 benchmark). An operator's explicit value wins.
+/// Artifacts land beside the session, not in the working tree. The tools crate
+/// reads this variable; unset, it fell back to `.zo/` under cwd and dirtied
+/// the person's `git status` on every run (6/6 in the 2026-09-02 benchmark).
+/// An operator's explicit value wins.
 fn keep_stores_out_of_the_tree(session_path: &Path) {
     let Some(home) = project_home_of(session_path) else {
         return;
     };
-    for (key, dir) in [
-        (tools::ARTIFACT_STORE_ENV, tools::PROJECT_ARTIFACTS_DIR),
-        (tools::TEAM_INBOX_STORE_ENV, "team_inbox"),
-    ] {
-        if std::env::var_os(key).is_some_and(|value| !value.is_empty()) {
-            continue;
-        }
-        std::env::set_var(key, home.join(dir));
+    if std::env::var_os(tools::ARTIFACT_STORE_ENV).is_none_or(|value| value.is_empty()) {
+        std::env::set_var(tools::ARTIFACT_STORE_ENV, home.join(tools::PROJECT_ARTIFACTS_DIR));
     }
 }
 

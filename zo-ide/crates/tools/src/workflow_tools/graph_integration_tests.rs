@@ -38,7 +38,6 @@ impl Fixture {
             ("ZO_CONFIG_HOME", home.clone().into_os_string()),
             ("ZO_STATE_DIR", state.clone().into_os_string()),
             ("ZO_WORKFLOW_STORE", store.clone().into_os_string()),
-            ("ZO_TEAM_INBOX_STORE", state.join("inbox").into_os_string()),
             ("ZO_BASH_TIMEOUT_MS", "5000".into()),
         ];
         let previous_env = overrides.iter()

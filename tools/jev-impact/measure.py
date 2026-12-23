@@ -63,7 +63,7 @@ def cells():
 
 def run_cell(binary, cell, output):
     env = os.environ.copy()
-    for key in ("ZO_TRACE_ROOT", "ZO_DISABLE_RAW_VAULT", "ZO_COMPACTION_MODEL", "ZO_TEAM_INBOX_STORE"):
+    for key in ("ZO_TRACE_ROOT", "ZO_DISABLE_RAW_VAULT", "ZO_COMPACTION_MODEL"):
         env.pop(key, None)
     env.update(JEV_IMPACT_MODE=cell["mode"], JEV_IMPACT_PHASE=cell["phase"], ZO_DISABLE_KEYCHAIN="1")
     env["ZO_COMPACT_CACHED_PREFIX"] = "1"

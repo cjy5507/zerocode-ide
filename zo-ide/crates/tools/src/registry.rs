@@ -31,8 +31,8 @@ use crate::gateway::{
     self, failed_result, successful_result, toggle_denied_decision, ToolFamily, ToolResultMetadata,
 };
 use crate::{
-    bash_tools, codegraph_tools, file_tools, mcp_tools, misc_tools, plan_mode_v2, task_tools,
-    team_tools, web_tools, workflow_tools, worktree_tools,
+    bash_tools, codegraph_tools, cron_tools, file_tools, mcp_tools, misc_tools, plan_mode_v2, task_tools,
+    web_tools, workflow_tools, worktree_tools,
 };
 
 pub use misc_tools::ToolSearchOutput;
@@ -253,8 +253,8 @@ const CORE_TOOL_SPEC_FACTORIES: &[ToolSpecFactory] = &[
 
 /// Builtin tool families kept out of the per-request wire advertisement and
 /// surfaced on demand through `ToolSearch` instead — capabilities a typical
-/// turn does not need (codegraph, git worktrees, workflow runs, team ledger,
-/// cron, web, image generation). They stay registered and
+/// turn does not need (codegraph, git worktrees, workflow runs, cron,
+/// web, image generation). They stay registered and
 /// fully executable (execution resolves by name, not by advertisement);
 /// deferral only drops their schemas from the cached prefix so a simple task
 /// does not pay for tools it will not use.
@@ -265,7 +265,7 @@ const DEFERRED_TOOL_SPEC_FACTORIES: &[ToolSpecFactory] = &[
     codegraph_tools::tool_specs,
     worktree_tools::tool_specs,
     workflow_tools::tool_specs,
-    team_tools::tool_specs,
+    cron_tools::tool_specs,
     web_tools::tool_specs,
 ];
 
@@ -707,10 +707,6 @@ const DEFERRED_TOOL_HOOKS: &[(&str, &str)] = &[
     (
         "WebSearch",
         "WebSearch/WebFetch: stale or external facts.",
-    ),
-    (
-        "TeamCreate",
-        "Track team tasks/inbox without launching agents.",
     ),
     (
         "SkillDistill",
@@ -2009,7 +2005,6 @@ mod tests {
             "WorkflowLibrary",
             "WorkflowRuns",
             "WorkflowSkillProject",
-            "TeamInboxPost",
             "CronCreate",
             "WebSearch",
             "TaskList",
@@ -2159,7 +2154,6 @@ mod tests {
                 &["find_references", "file_outline", "grep"][..],
             ),
             ("WebSearch", &["WebFetch", "stale"][..]),
-            ("TeamCreate", &["team tasks", "inbox", "without launching"][..]),
             ("SkillDistill", &["repeatable", "proposed", "skill"][..]),
             ("SkillReview", &["approve", "discard", "active"][..]),
         ] {

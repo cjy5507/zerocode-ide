@@ -284,8 +284,7 @@ pub(crate) fn run_task_get(
                 "task_packet": task.task_packet,
                 "created_at": task.created_at,
                 "updated_at": task.updated_at,
-                "messages": task.messages,
-                "team_id": task.team_id
+                "messages": task.messages
             }))
         }
         None => to_pretty_json(json!({
@@ -318,8 +317,7 @@ pub(crate) fn run_task_list(
                 "description": t.description,
                 "task_packet": t.task_packet,
                 "created_at": t.created_at,
-                "updated_at": t.updated_at,
-                "team_id": t.team_id
+                "updated_at": t.updated_at
             })
         })
         .collect();

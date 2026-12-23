@@ -23,7 +23,7 @@ use crate::workspace_checkpoint::{
 use runtime::{
     lsp_client::LspRegistry,
     task_registry::TaskRegistry,
-    team_cron_registry::{CronRegistry, TeamRegistry},
+    team_cron_registry::CronRegistry,
 };
 
 pub(crate) const TOOL_TOGGLE_DENIAL_REASON: &str = "tool disabled by .zo/tool-toggles.json";
@@ -329,7 +329,6 @@ pub struct ToolContext {
     /// (shared cell: every registry clone sees the latest build's value).
     fork_source: Arc<Mutex<Option<ForkSource>>>,
     pub lsp: LspRegistry,
-    pub teams: TeamRegistry,
     pub crons: CronRegistry,
     pub tasks: TaskRegistry,
     inspection_shell: Arc<Mutex<bool>>,
@@ -610,7 +609,6 @@ impl fmt::Debug for ToolContext {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ToolContext")
             .field("lsp", &self.lsp)
-            .field("teams", &self.teams)
             .field("crons", &self.crons)
             .field("tasks", &self.tasks)
             .field("hook_config", &"..")
@@ -797,7 +795,6 @@ impl ToolContext {
         Self {
             fork_source: Arc::new(Mutex::new(None)),
             lsp: LspRegistry::new(),
-            teams: TeamRegistry::new(),
             crons: CronRegistry::new(),
             tasks: default_task_registry(),
             inspection_shell: Arc::default(),

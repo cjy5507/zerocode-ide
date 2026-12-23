@@ -56,7 +56,6 @@ pub enum ToolFamily {
     File,
     Web,
     Task,
-    Team,
     Cron,
     Mcp,
     Misc,
@@ -369,10 +368,6 @@ impl ToolFamily {
             "WebFetch" | "WebSearch" => Self::Web,
             "TodoWrite" | "TaskGet" | "TaskList" | "TaskStop" | "TaskOutput" | "TaskUpdate" => {
                 Self::Task
-            }
-            "TeamCreate" | "TeamDelete" | "TeamInboxPost" | "TeamInboxJoin"
-            | "TeamInboxChannels" | "TeamInboxUnread" | "TeamInboxAck" | "TeamInboxLeave" => {
-                Self::Team
             }
             "CronCreate" | "CronDelete" | "CronList" | "CronRunDue" => Self::Cron,
             "LSP" | "ListMcpResources" | "ReadMcpResource" | "McpAuth" | "MCP" => Self::Mcp,
