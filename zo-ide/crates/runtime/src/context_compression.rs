@@ -1062,7 +1062,7 @@ fn outline_view(file: &crate::file_ops::TextFilePayload) -> Option<String> {
         return None;
     }
 
-    // `start_line` is 1-based; `read_file`'s `offset` is a 0-based line index.
+    // `start_line` is 1-based, and so is the line `read_file`'s `offset` names.
     let first_line = file.start_line;
     let mut out = String::with_capacity(file.content.len() / 3);
     if file.content_truncated {
@@ -1104,8 +1104,7 @@ fn outline_view(file: &crate::file_ops::TextFilePayload) -> Option<String> {
         } else {
             let _ = writeln!(
                 out,
-                "    ⟨lines {from}-{to} elided · {READ} offset={} limit={count}⟩",
-                from - 1
+                "    ⟨lines {from}-{to} elided · {READ} offset={from} limit={count}⟩"
             );
         }
     }
@@ -2942,7 +2941,9 @@ mod tests {
                     .and_then(|rest| rest.split('⟩').next())
                     .and_then(|n| n.parse().ok())
                     .expect("marker carries limit");
-                for original in &lines[offset..offset + limit] {
+                // The line the read itself starts at for that offset.
+                let start = core_types::tool_input::read_start_index(offset);
+                for original in &lines[start..start + limit] {
                     rebuilt.push((*original).to_string());
                 }
             } else {
