@@ -2766,6 +2766,7 @@ function judgeShelf(list, entries) {
   const run = list.__run;
   if (!run || !list.isConnected) return;
   const back = [];
+  const far = new Map();
   for (const entry of entries) {
     const row = entry.target;
     if (!row.isConnected) continue;
@@ -2777,18 +2778,21 @@ function judgeShelf(list, entries) {
       continue;
     }
     if (entry.isIntersecting) {
+      far.delete(row);
       // The watcher's bounds are the view grown by its margin on each side;
       // the view itself starts a margin below their top.
       const view = entry.rootBounds.top + CHAT_SHELF.screens * (entry.rootBounds.height / (1 + 2 * CHAT_SHELF.screens));
-      // What it stands at now — its kept height, or a born row's own.
-      if (row.__shelved) back.push({ row, kept: entry.boundingClientRect.height, above: entry.boundingClientRect.bottom <= view });
+      if (row.__shelved) back.push({ row, above: entry.boundingClientRect.bottom <= view });
     } else if (!row.__shelved && mayShelve(row)) {
-      shelveRow(list, row, entry.boundingClientRect.height);
+      // The height it stands at now, never the answer's: a busy page hears an answer late, and a row dressed since it
+      // was measured kept the height it had without its words — the list jumped by the difference (2026-12-24).
+      far.set(row, row.getBoundingClientRect().height);
     } else {
       // Left reach while still waiting for its body: nothing to dress now.
       list.__shelfWaiting?.delete(row);
     }
   }
+  for (const [row, height] of far) shelveRow(list, row, height);
   if (back.length === 0) return;
   const waiting = (list.__shelfWaiting ??= new Map());
   for (const one of back) waiting.set(one.row, one);
@@ -2811,6 +2815,8 @@ function dressWaiting(list) {
       continue;
     }
     const box = row.getBoundingClientRect();
+    // What it stands at now — its kept height, or a born row's own.
+    one.kept = box.height;
     one.above = box.bottom <= frame.top;
     one.inView = box.bottom > frame.top && box.top < frame.bottom;
     one.away = one.inView ? 0 : Math.min(Math.abs(box.bottom - frame.top), Math.abs(box.top - frame.bottom));
