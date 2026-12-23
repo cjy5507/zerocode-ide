@@ -19,14 +19,6 @@ const MAX_WEB_RESPONSE_BYTES: u64 = 256 * 1024;
 #[derive(Debug, Deserialize)]
 pub(crate) struct WebFetchInput {
     pub url: String,
-    /// Required by the schema (Claude Code parity) and by deserialization — a
-    /// call without it is rejected. It states what the caller is looking for,
-    /// but it intentionally does NOT alter the output: the full page body is
-    /// returned for the model to read, with no server-side summary and no magic
-    /// "title"/"summary" substring branching (removed 2026-07). Kept read-free on
-    /// purpose, hence the allow.
-    #[allow(dead_code)]
-    pub prompt: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -69,15 +61,13 @@ pub(crate) fn tool_specs() -> Vec<ToolSpec> {
                  (headings, lists, links preserved), with a Title/URL/Status header. \
                  The full body is returned up to a size cap; a larger page is digested \
                  (head+tail) and the complete text stays recoverable via \
-                 retrieve_tool_output. `prompt` states what you are looking for — the \
-                 body is returned for you to read (it is not summarised for you).",
+                 retrieve_tool_output. The body is for you to read; it is not summarised.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "url": { "type": "string", "format": "uri" },
-                    "prompt": { "type": "string" }
+                    "url": { "type": "string", "format": "uri" }
                 },
-                "required": ["url", "prompt"],
+                "required": ["url"],
                 "additionalProperties": false
             }),
             required_permission: PermissionMode::ReadOnly,
@@ -191,9 +181,7 @@ struct FetchMeta<'a> {
 /// Format the final `WebFetch` result: a metadata header (Title/URL cyan-label
 /// lines the TUI recognises, plus a compact status line) followed by a blank
 /// line and the readable page body. Honest by construction — the header exposes
-/// what was fetched and the body is returned verbatim; nothing is summarised and
-/// there is no magic `prompt` branching (the old "title"/"summary" substring
-/// special-cases were removed — every prompt gets the same body + header).
+/// what was fetched and the body is returned verbatim; nothing is summarised.
 fn render_fetch_result(meta: &FetchMeta<'_>) -> String {
     let mut header = String::new();
     if let Some(title) = meta.title {
@@ -1393,9 +1381,7 @@ mod tests {
 
     #[test]
     fn render_fetch_result_has_metadata_header_then_body() {
-        // The header carries Title/URL/Status; the body follows a blank line. No
-        // `prompt` branching exists any more — the "title"/"summary" magic
-        // special-cases were removed, so every request returns header + body.
+        // The header carries Title/URL/Status; the body follows a blank line.
         let result = render_fetch_result(&FetchMeta {
             url: "https://example.com/doc",
             title: Some("Example Doc"),

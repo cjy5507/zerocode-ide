@@ -243,6 +243,22 @@ fn a_deferred_tool_called_with_the_wrong_input_is_told_the_shape_it_takes() {
     assert!(no_object.contains(r#"read_image takes {"path": string}"#), "{no_object}");
 }
 
+/// A stop under the name zo prints is judged by its reason, not refused for a
+/// field; and a fetch that still says what it is looking for, as 98 calls in a
+/// hundred do, is judged by its address alone.
+#[test]
+fn a_first_call_under_the_names_zo_prints_reaches_the_tool() {
+    let stop = run_tool("StopAgent", &json!({ "agentId": "agent-none", "reason": " " }))
+        .expect_err("a stop says why")
+        .to_string();
+    assert!(stop.contains("reason must say why"), "{stop}");
+
+    for sent in [json!({ "url": "not a url", "prompt": "summarize" }), json!({ "url": "not a url" })] {
+        let fetch = run_tool("WebFetch", &sent).expect_err("not an address").to_string();
+        assert!(!fetch.contains("prompt") && !fetch.contains("missing field"), "{fetch}");
+    }
+}
+
 /// The shape is said only where the shape is what was wrong. A well-formed
 /// call a deferred tool refuses for a reason of its own keeps that reason
 /// alone, and a tool on the wire — whose schema the model already holds — is

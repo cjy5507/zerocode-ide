@@ -229,11 +229,33 @@ const IMAGE_PATH: Field = Field {
     received: &["file_path", "filePath"],
 };
 
+/// `StopAgent`'s helper. Every spawn result and notice of zo's own prints it
+/// as `agentId`; the tool is deferred, so a model sends what it just read.
+const AGENT_ID: Field = Field {
+    handler: "agent_id",
+    wire: "agent_id",
+    received: &["agentId"],
+};
+
+/// `MemoryWrite`'s three fields, also under the keys of a note's front matter:
+/// a model that has not read the schema writes those (26 of 214 calls in 30
+/// days of sessions, each refused).
+const NOTE: [Field; 3] = [
+    Field { handler: "slug", wire: "slug", received: &["name", "title"] },
+    Field { handler: "summary", wire: "summary", received: &["description"] },
+    Field { handler: "body", wire: "body", received: &["content"] },
+];
+
 /// The fields a tool outside the core takes under spellings it is not shown,
 /// by the tool's name: they are read in ([`input_from_wire`]) and never shown
 /// renamed.
 fn fields_received_outside_the_core(name: &str) -> Option<&'static [Field]> {
-    (tool_key(name) == "read_image").then_some(&[IMAGE_PATH])
+    match tool_key(name).as_str() {
+        "read_image" => Some(&[IMAGE_PATH]),
+        "stopagent" => Some(&[AGENT_ID]),
+        "memorywrite" => Some(&NOTE),
+        _ => None,
+    }
 }
 
 /// The shell's command, also under codex's `cmd` (`exec_command`).
@@ -509,6 +531,29 @@ mod tests {
         assert_eq!(input_from_wire("ReadImage", &json!({"file_path": "a.png"})), None, "another tool");
         assert_eq!(input_to_wire("read_image", &json!({"path": "a.png"})), None, "shown as it is");
         assert_eq!(handler_call("read_image", r#"{"file_path":"a.png"}"#), None, "not a core tool");
+    }
+
+    #[test]
+    fn a_deferred_tool_reads_the_names_zo_prints_and_the_keys_of_a_note() {
+        assert_eq!(
+            input_from_wire("StopAgent", &json!({"agentId": "agent-7", "reason": "done"})),
+            Some(json!({"agent_id": "agent-7", "reason": "done"}))
+        );
+        assert_eq!(
+            input_from_wire(
+                "MemoryWrite",
+                &json!({"name": "build-line", "description": "one line", "content": "Jobs queue."})
+            ),
+            Some(json!({"slug": "build-line", "summary": "one line", "body": "Jobs queue."}))
+        );
+        assert_eq!(
+            input_from_wire(
+                "MemoryWrite",
+                &json!({"slug": "a", "name": "b", "summary": "s", "body": "x"})
+            ),
+            None,
+            "the handler's own spelling wins"
+        );
     }
 
     #[test]
