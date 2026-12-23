@@ -110,6 +110,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   let seen = false;
   let activityList = null;
   let activitySteps = [];
+  let usedTools = new Set();
   let accessBanner;
   let ideHint;
   let skillBar;
@@ -427,6 +428,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     liveVia = null;
     compacting = false;
     activitySteps = [];
+    usedTools = new Set();
     activityList = null;
     skillDismissed = false;
     pickedSkill = "";
@@ -5275,7 +5277,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       if (!mine && Array.isArray(item.activities)) {
         const compacted = item.activities.includes(t("assistant.compacted"));
         message.append(node("details", "work-turn-log", node("summary", "", icon("clock"),
-          t(compacted ? "assistant.compacted" : "assistant.activity"), icon("down")),
+          compacted ? t("assistant.compacted") : item.used || t("assistant.activity"), icon("down")),
           activityRows(item.activities)));
       }
       if (!mine && Array.isArray(item.sources)) {
@@ -5340,14 +5342,19 @@ self.phoneAssistant = function phoneAssistant(context) {
     }
   }
 
+  // A phone tool's name in words, empty when this page has none for it.
+  function toolName(wire) {
+    const key = toolRows().find((one) => one.wire === wire)?.label || `tool.name.${wire}`;
+    const name = t(key);
+    return name !== key ? name : wire === "device_storage" ? t("device.storageTitle") : "";
+  }
+
   // What a phone tool is doing, in words: its row's own, else its name.
   function progress(wire) {
     const row = toolRows().find((one) => one.wire === wire);
     if (row?.progress) return t(row.progress);
-    const key = row?.label || `tool.name.${wire}`;
-    const name = t(key);
-    const resolved = name !== key ? name : wire === "device_storage" ? t("device.storageTitle") : name;
-    return resolved.startsWith("tool.") ? t("assistant.thinking") : t("tool.working", { tool: resolved });
+    const name = toolName(wire);
+    return name ? t("tool.working", { tool: name }) : t("assistant.thinking");
   }
 
   // Listen for a direct address, not a provider discussed as a topic. All
@@ -5811,6 +5818,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     teamReport = null;
     compacting = false;
     activitySteps = [];
+    usedTools = new Set();
     activityList = null;
     waiting = true;
   }
@@ -5913,6 +5921,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       if (waiting && page.status === "idle") recordActivity(t("team.done"));
       if (waiting && ["failed", "ended"].includes(page.status)) recordActivity(t("team.failed"));
       tool = page.tool || "";
+      if (tool) usedTools.add(toolName(tool));
       asking = isAsking;
       if (!ask) card = null;
       else if (card?.action.actionId !== ask.actionId || card.key !== binding.key) {
@@ -5935,6 +5944,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       if (page.status === "idle" && final?.role === "assistant" && activitySteps.length &&
           (page.summarized || !team && activitySteps.some(label => ![t("assistant.preparing"), t("assistant.writing"), t("team.done")].includes(label)))) {
         final.activities = activitySteps.slice();
+        final.used = [...usedTools].filter(Boolean).join(" · ");
       }
       turns.push(...page.events);
       if (binding.direct && final?.role === "user") liveVia = final.via || final.mentions?.[0];

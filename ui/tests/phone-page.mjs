@@ -4140,6 +4140,31 @@ export async function testPhonePage(browser, ok) {
       } finally { await phone.close(); }
     });
 
+    await scene(ok, "the line under an answer names what it used, once each", async () => {
+      const phone = await appPhone(browser, { bundle });
+      const { page, answer } = phone;
+      const agent = { id: "direct:openai", name: "OpenAI" };
+      const assistant = { direct: true, key: "used", scope: "current", agent: agent.id, providers: [agent] };
+      const update = async (extra) => {
+        await answer("/api/assistant", 200, { ...assistant, page: { next: 1, status: "working", events: [], ...extra } });
+        await page.clock.runFor(250);
+      };
+      try {
+        await answer("/api/status", 200, { name: "PC" });
+        await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, assistant });
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
+        await update({ tool: "web_search", events: [{ role: "user", text: "근처 약국" }] });
+        await update({ tool: "place_search" });
+        await update({ tool: "web_search" });
+        await update({ live: "가까운 곳은" });
+        await update({ next: 2, status: "idle", events: [{ role: "assistant", text: "가까운 곳은 다온입니다." }] });
+        const line = page.locator(".work-turn-log summary");
+        const words = [await said(page, "tool.name.web_search"), await said(page, "tool.name.place_search")].join(" · ");
+        ok("a search and a look for places each stand once, in the order they began",
+          (await line.innerText()).trim() === words && !phone.faults.length, `${await line.innerText()} ${phone.faults.join("\n")}`);
+      } finally { await phone.close(); }
+    });
+
     await scene(ok, "private paste, image studio, and image-only send do not leak to a team", async () => {
       const phone = await appPhone(browser, { bundle, viewport: { width: 350, height: 760 }, locale: "ko-KR" });
       const { page, answer, sent } = phone;
