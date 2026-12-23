@@ -21,7 +21,7 @@ use zerocode_core::browser_form::{
     BROWSER_FORM_NOT_FIELDS, BROWSER_FORM_OPTION_CAP, BROWSER_FORM_OPTIONS,
     BROWSER_FORM_OUTSIDE_CAP, BROWSER_FORM_PIECE_CAP, BROWSER_FORM_PRESSABLES,
     BROWSER_FORM_SCAN_CAP, BROWSER_FORM_SCOPES, FillEntry, FillLedger, FillPass, FillReport,
-    FormAction, FormRead, PressAfter, PressRead,
+    FormAction, FormRead, PressAfter, PressRead, ReadAside, aside_lines,
 };
 
 /// What a read of a page's forms is made of, page side — read only, like the
@@ -1427,6 +1427,22 @@ return zcEncode({ ok: true, value: { fields: read.fields, actions: read.actions,
   sealedFrames: read.sealed, fingerprint: read.print, unknowns: read.unknowns, scrollBoxes: read.scrollBoxes } }, request.answerCap);
 "#;
 
+/// What a read of the whole page leaves out of its text: every field, as
+/// `fields` reads them, and the buttons and links that show no words, each by
+/// the name a press by words takes (`zcNamed`, whose helpers it stands on).
+pub(crate) const BROWSER_ASIDE_BODY: &str = r#"
+const read = zcFormFields(request);
+const wordless = new Map();
+for (const el of zcRoots().flatMap((root) => [...root.querySelectorAll(request.markable.join(","))])) {
+  if (/^(textbox|combobox|searchbox|checkbox|radio)$/.test(zcMarkRole(el)) || zcKey(el.innerText)) continue;
+  if (el.matches("textarea, select, input:not([type=button], [type=submit], [type=reset], [type=image], [type=checkbox], [type=radio])")) continue;
+  const name = zcWords(zcMarkName(el), request.labelCap);
+  if (zcKey(name) && zcInReach(el)) wordless.set(name, (wordless.get(name) || 0) + 1);
+}
+return zcEncode({ ok: true, value: { fields: read.fields, more: read.more, fingerprint: read.print, actions: read.actions,
+  wordless: [...wordless].map(([name, times]) => ({ name, times })) } }, request.answerCap);
+"#;
+
 /// What `fill` writes with, page side — standing on the form helpers: each
 /// entry of a bundle written in its order — words through the platform's
 /// own value setter and the input and change events a page's code listens
@@ -1585,7 +1601,7 @@ const zcSaysItIs = (el) => {
 // on a guess. A pager is learnt by pressing it, so a control that says it is
 // one of those is no pager candidate.
 const zcHeld = (el) => {
-  const says = zcSaysItIs(el);
+  const says = zcFolded(zcSaysItIs(el));
   return request.holds.some((word) => says.includes(word));
 };
 // A control that says in its own markup it submits its form — `type="submit"`
@@ -2537,6 +2553,47 @@ pub(crate) async fn automate_fields(
     remember_form(label, &read.fingerprint);
     remember_buttons(label, &read.actions);
     Ok(read)
+}
+
+/// How long a read of the whole page waits for what its text leaves out.
+const BROWSER_ASIDE_WAIT: Duration = Duration::from_secs(1);
+
+/// The form a read of the whole page told of is the one its agent knows now,
+/// where it knew one: the `fill` that takes these handles is held to this page
+/// and not to the page before. Where it asked for none it knows none, and a
+/// press by selector stays the plain one.
+pub(crate) fn told_of_form(label: &str, told: &ReadAside) {
+    if known_form(label).is_some() {
+        remember_form(label, &told.fingerprint);
+        remember_buttons(label, &told.actions);
+    }
+}
+
+/// What a read of the whole page ends with ([`aside_lines`]); a page that does
+/// not answer in time adds nothing.
+pub(crate) async fn read_aside(
+    app: &AppHandle,
+    state: &AppState,
+    label: &str,
+    text: &str,
+) -> String {
+    let asked = async {
+        let pane = browser_pane_of(app, state, label)?;
+        let mut request = form_request();
+        request["markable"] = serde_json::json!(BROWSER_MARKABLE);
+        request["labelCap"] = NAMED_LABEL_CHARS.into();
+        let body = format!("{BROWSER_NAMED_HELPERS}\n{BROWSER_ASIDE_BODY}");
+        let reply = page_json(&pane, form_script(&request, &body), BROWSER_ASIDE_WAIT).await?;
+        serde_json::from_value::<ReadAside>(page_value(reply)?).map_err(|why| why.to_string())
+    };
+    let Ok(aside) = asked.await else {
+        return String::new();
+    };
+    for field in aside.fields.iter().filter(|field| field.masked) {
+        remember_masked(label, &field.handle);
+    }
+    told_of_form(label, &aside);
+    aside_lines(&aside, text)
 }
 
 /// Fill a bundle into a pane's page, in passes ([`fill_passes`]), held to

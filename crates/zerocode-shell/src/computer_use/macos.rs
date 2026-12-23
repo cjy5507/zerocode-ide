@@ -898,13 +898,18 @@ fn helper_app_path() -> Option<PathBuf> {
     // A test build reaches the person's desktop only through a helper it
     // names (the variable above, as the live tests say): a unit test that
     // expects its press to be refused must never find the dev build instead.
-    if cfg!(test) {
-        return None;
+    // Nor may a release look where it was built: that folder is gone by now,
+    // and any user of the machine can make it again.
+    #[cfg(all(debug_assertions, not(test)))]
+    {
+        let dev = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("native/computer-use-macos/.build/release")
+            .join(HELPER_APP_NAME);
+        if dev.is_dir() {
+            return Some(dev);
+        }
     }
-    let dev = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("native/computer-use-macos/.build/release")
-        .join(HELPER_APP_NAME);
-    dev.is_dir().then_some(dev)
+    None
 }
 
 fn helper_executable_path() -> Option<PathBuf> {

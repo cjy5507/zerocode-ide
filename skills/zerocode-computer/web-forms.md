@@ -116,7 +116,8 @@ another step, it writes nothing and answers `form_stale` — read the form
 again, then fill. Fields your own values bring inside one fill are not
 stale.
 
-One step can also be one script: an `eval` that names `zerocode.` gets
+Outside a working tab, which refuses every `eval`, one step can also be one
+script: an `eval` that names `zerocode.` gets
 `zerocode.fields()` (the same read) and `zerocode.fill({handle: value})`
 (one pass of the same fill), so the script reads the step, fills it by the
 words it read, checks what is left and presses the step's own button — one

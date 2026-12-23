@@ -1,6 +1,6 @@
 //! A screenshot leaves the bridge as a file, not as a megabyte of base64.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
@@ -27,30 +27,42 @@ pub fn screenshot_png(value: &Value) -> Option<Vec<u8>> {
     base64::engine::general_purpose::STANDARD.decode(data).ok()
 }
 
+/// Write a picture as a new file its user alone reads; nothing is written over.
+fn write_private(file: PathBuf, bytes: &[u8]) -> Option<PathBuf> {
+    use std::io::Write as _;
+    let mut new = std::fs::OpenOptions::new();
+    new.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        new.mode(0o600);
+    }
+    new.open(&file).ok()?.write_all(bytes).ok()?;
+    Some(file)
+}
+
 /// Export screenshot bytes out of the bridge response so JSON stays small and
 /// local file permissions protect the image, and hand the bytes back to a
-/// caller that keeps the frame too. A response without a screenshot, or one
-/// whose bytes cannot be written, is left as it is.
-pub fn export_screenshot(value: &mut Value) -> Option<Vec<u8>> {
+/// caller that keeps the frame too: to `out`, the new file its caller named,
+/// or — none named, or none can be written there — to a file of the window's
+/// own. The answer says which. A response without a screenshot, or one whose
+/// bytes cannot be written, is left as it is.
+pub fn export_screenshot(value: &mut Value, out: Option<&Path>) -> Option<Vec<u8>> {
     let bytes = screenshot_png(value)?;
-    let directory = export_dir();
-    if std::fs::create_dir_all(&directory).is_err() {
-        return None;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let _ = std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700));
-    }
-    let file = directory.join(format!("{}-screenshot.png", uuid::Uuid::new_v4()));
-    if std::fs::write(&file, &bytes).is_err() {
-        return None;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let _ = std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600));
-    }
+    let file = out
+        .and_then(|file| write_private(file.to_path_buf(), &bytes))
+        .or_else(|| {
+            let directory = export_dir();
+            std::fs::create_dir_all(&directory).ok()?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let _ =
+                    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700));
+            }
+            let name = format!("{}-screenshot.png", uuid::Uuid::new_v4());
+            write_private(directory.join(name), &bytes)
+        })?;
     if let Some(screenshot) = value.get_mut("screenshot").and_then(Value::as_object_mut) {
         screenshot.remove("data");
         screenshot.insert(
@@ -67,23 +79,53 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    #[test]
-    fn the_bytes_become_a_private_file_and_the_json_names_it() {
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\nnot really";
+
+    fn pictured() -> Value {
         use base64::Engine as _;
-        let png = b"\x89PNG\r\n\x1a\nnot really";
-        let mut answer = json!({
+        json!({
             "snapshot": { "id": "S" },
             "screenshot": {
-                "data": base64::engine::general_purpose::STANDARD.encode(png),
+                "data": base64::engine::general_purpose::STANDARD.encode(PNG),
                 "format": "png",
                 "width": 4,
                 "height": 4,
                 "scale": 1.0
             }
-        });
+        })
+    }
+
+    /// A caller that named the picture's file finds it there; where it cannot
+    /// be written, or something stands there already, the window's own file
+    /// holds it, and the answer says which.
+    #[test]
+    fn a_picture_goes_to_the_file_its_caller_named() {
+        let folder = tempfile::tempdir().unwrap();
+        let out = folder.path().join("look.png");
+        let mut answer = pictured();
         assert_eq!(
-            export_screenshot(&mut answer).as_deref(),
-            Some(&png[..]),
+            export_screenshot(&mut answer, Some(&out)).as_deref(),
+            Some(PNG)
+        );
+        assert_eq!(answer["screenshot"]["path"].as_str(), out.to_str());
+        assert_eq!(std::fs::read(&out).unwrap(), PNG);
+        std::fs::write(&out, b"the person's").unwrap();
+        for taken in [&out, &folder.path().join("gone").join("look.png")] {
+            let mut answer = pictured();
+            export_screenshot(&mut answer, Some(taken)).unwrap();
+            let path = PathBuf::from(answer["screenshot"]["path"].as_str().unwrap());
+            assert!(path.starts_with(export_dir()), "{}", path.display());
+            let _ = std::fs::remove_file(path);
+        }
+        assert_eq!(std::fs::read(&out).unwrap(), b"the person's");
+    }
+
+    #[test]
+    fn the_bytes_become_a_private_file_and_the_json_names_it() {
+        let (png, mut answer) = (PNG, pictured());
+        assert_eq!(
+            export_screenshot(&mut answer, None).as_deref(),
+            Some(png),
             "the bytes written come back to a caller that keeps the frame"
         );
         let shot = answer["screenshot"].as_object().unwrap();
@@ -105,7 +147,7 @@ mod tests {
 
         let mut plain = json!({ "snapshot": { "id": "S" }, "screenshot": null });
         let before = plain.clone();
-        assert!(export_screenshot(&mut plain).is_none());
+        assert!(export_screenshot(&mut plain, None).is_none());
         assert_eq!(plain, before, "nothing to export leaves the answer alone");
     }
 }

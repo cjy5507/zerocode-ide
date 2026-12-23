@@ -13,9 +13,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use zerocode_core::computer_use::{COMPUTER_CONFIRM_TIMEOUT_MS, ConfirmKind, handoff_ms};
 use zerocode_core::computer_use_protocol::error_code;
+use zerocode_core::guarded::COMMIT_WORDS;
 use zerocode_core::handoff_code::{CodeLimits, OneTimeCode, reason_names_a_secret};
 
 use super::ComputerUseError;
+use crate::cmd::browser::Unread;
 
 /// Which kinds ask. On by default — a person who never chose is asked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -132,6 +134,24 @@ tokio::task_local! {
     static HELD: Policy;
     /// Whether a walk's browser step is a recording's ([`recorded`]).
     static RECORDED: bool;
+    /// What stands unread behind an agent's press ([`behind_unread`]).
+    static UNREAD: Option<Unread>;
+}
+
+/// Run `press` — an agent's own — told what of its page the agent has not read
+/// since its last look: several acts sent in one command, whose last cannot
+/// know what the ones before it did. Nothing it could not take back is pressed
+/// so ([`held_on_this_walk`]); its agent looks and sends that press again.
+pub(crate) fn behind_unread<T>(
+    unread: Option<Unread>,
+    press: impl std::future::Future<Output = T>,
+) -> impl std::future::Future<Output = T> {
+    UNREAD.scope(unread, press)
+}
+
+/// What stands unread behind this press, if anything does.
+pub(crate) fn unread() -> Option<Unread> {
+    UNREAD.try_with(|unread| *unread).ok().flatten()
 }
 
 /// Run `step` — a browser step of a walk — with a press it makes told the
@@ -158,6 +178,13 @@ pub fn enter_sends() -> bool {
     !RECORDED.try_with(|replays| *replays).unwrap_or(false)
 }
 
+/// Whether this browser step is an agent's own command, no walk's of either
+/// kind.
+#[must_use]
+pub fn agents_own() -> bool {
+    RECORDED.try_with(|_| ()).is_err()
+}
+
 /// Whether this browser step is a goal walk's, which paces its own looks. A
 /// recording does not: no look of the agent whose commands it holds is in it,
 /// so each of its own waits as that agent's did.
@@ -166,16 +193,27 @@ pub fn in_a_walk() -> bool {
     RECORDED.try_with(|replays| !*replays).unwrap_or(false)
 }
 
-/// What a browser press is told on such a walk: each kind held, with its
-/// words. `None` for every other press.
+/// What a browser press is told it may not press: each kind held, with its
+/// words. On such a walk, the kinds it holds. Behind an act whose page its
+/// agent has not read, every kind, whatever the person's settings ask about,
+/// and a send or a submit too where that act may have left the page that was
+/// read. `None` for every other press.
 #[must_use]
 pub fn held_on_this_walk() -> Option<Value> {
-    let held = HELD.try_with(|held| *held).ok()?;
+    let unread = unread();
+    let held = match unread {
+        Some(_) => Asking::Unwatched.guards(policy()),
+        None => HELD.try_with(|held| *held).ok()?,
+    };
+    let sends =
+        matches!(unread, Some(Unread::Leaving | Unread::Left)).then_some(("commit", COMMIT_WORDS));
     Some(Value::Array(
         ConfirmKind::ALL
             .into_iter()
             .filter(|kind| held.asks(*kind))
-            .map(|kind| serde_json::json!({ "kind": kind.as_str(), "words": kind.words() }))
+            .map(|kind| (kind.as_str(), kind.words()))
+            .chain(sends)
+            .map(|(kind, words)| serde_json::json!({ "kind": kind, "words": words }))
             .collect(),
     ))
 }

@@ -1609,6 +1609,22 @@ mod boundary_tests {
     }
 
     #[test]
+    fn a_tab_says_while_one_its_page_asked_for_is_on_its_way() {
+        let workspaces = owned();
+        observe(&workspaces);
+        let coming = |label: &str| workspaces.popup_pending(label).unwrap();
+        assert!(!coming("browser-1") && !coming("browser-none"));
+        assert!(workspaces.reserve_popup("browser-1", 1).unwrap());
+        assert!(coming("browser-1"));
+        assert!(
+            workspaces
+                .with_agent_popup("browser-1", 1, || Ok(()))
+                .unwrap()
+        );
+        assert!(!coming("browser-1"));
+    }
+
+    #[test]
     fn paused_stale_and_closed_popups_never_navigate() {
         let workspaces = owned();
         let navigated = AtomicUsize::new(0);

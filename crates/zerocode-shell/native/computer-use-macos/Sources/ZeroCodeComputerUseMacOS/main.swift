@@ -605,6 +605,8 @@ final class Provider {
     }
 
     private var pressApprovals: [PressApproval] = []
+    /// The app in front when the last question was raised, under `cacheLock`.
+    private var askedInFront: pid_t?
     private var snapshots = WindowSnapshotCache<Snapshot>()
     private var launches: [pid_t: UInt64] = [:]
     /// Guards everything here that lanes share. Held only to read or write the
@@ -1045,7 +1047,9 @@ final class Provider {
                                          pointsWidth: target.bounds.width, pointsHeight: target.bounds.height)
             }
         }
-        try target.requireApproval(params["confirmedTarget"]?.string, label: faceLabelAtPoint(point))
+        try target.requireApproval(params["confirmedTarget"]?.string, label: try? confirmTarget(
+            method: "mouseClick", params: params, snapshot: { throw OCRWindowTarget.stale }, shortcut: { _ in nil }
+        ))
         let observed = currentSyntheticClickRecipient(target: target.recipient, point: point)
         let displays = DesktopScreen.displays().map(\.bounds)
         guard displays.contains(where: { $0.contains(point) }),
@@ -1093,6 +1097,12 @@ final class Provider {
                   let target = try confirmTarget(method: method, params: params, snapshot: snapshotForDispatch, shortcut: shortcutForDispatch),
                   let kind = confirmKind(of: target, words: words) {
             let message = "\(kind): \(target)"
+            if params["background"]?.bool != true {
+                let front = frontPidNow()
+                cacheLock.lock()
+                askedInFront = front
+                cacheLock.unlock()
+            }
             if let checked = context.checkedPress {
                 let approval = PressApproval(token: UUID().uuidString, target: checked, asked: target,
                                              method: method, agent: context.agent, createdAt: Date())
@@ -1108,6 +1118,18 @@ final class Provider {
             }
             throw ProviderError.coded("confirmation_required", message)
         }
+        // The person answers in ZeroCode's own window, which then stands in
+        // front: an act of no borrow goes on in the app it names, or was asked
+        // about in. The hand that has just said yes is waited out there.
+        if !context.borrowed, params["background"]?.bool != true, params["confirmed"]?.bool == true,
+           method != "performSecondaryAction", params["confirmedTarget"] != nil, let front = frontPidNow(), DesktopSelf.isOwn(front) {
+            cacheLock.lock()
+            let asked = askedInFront
+            cacheLock.unlock()
+            let named = params["app"]?.string ?? asked.map { "pid:\($0)" }
+            if let named, let app = try? resolveApp(named), app.pid != front { try recoverWindow(app) }
+            context.personWait?.front = frontPidNow()
+        }
         try ShareControlPanel.refuseInput(method: method, params: params)
         if params["allowSelf"]?.bool != true {
             for (xKey, yKey) in Self.pointedMethods[method] ?? [] {
@@ -1122,6 +1144,14 @@ final class Provider {
         // close there could answer the person's own question for them.
         if Self.actingMethods.contains(method) {
             try refuseOwnTarget(params)
+        }
+        // A yes in front is good for the words it was asked by too: the page
+        // may have changed, or moved, while the question stood.
+        if params["pressApproval"] == nil, params["confirmed"]?.bool == true, let asked = params["confirmedTarget"]?.string {
+            let now = try confirmTarget(method: method, params: params, snapshot: snapshotForDispatch, shortcut: shortcutForDispatch)
+            guard now?.trimmingCharacters(in: .whitespacesAndNewlines) == asked.trimmingCharacters(in: .whitespacesAndNewlines) else {
+                throw pressRefusal(.targetChanged)
+            }
         }
         if context.inputRevision != nil { try context.requireInput() }
         switch method {
@@ -3157,7 +3187,7 @@ final class Provider {
     ) -> ProviderError {
         switch refusal {
         case .targetChanged:
-            return .backgroundRefusal("element_not_found", "the press target could not be matched to the one checked; nothing was sent. Look again before pressing")
+            return .backgroundRefusal("element_not_found", "the press target could not be matched to the one checked; nothing was sent. Look again before pressing; if what it says keeps changing by itself, hand the press to the person (handoff)")
         case .searchUnfinished:
             return .backgroundRefusal("ambiguous_target", "\(app)'s menus could not be read to the end; nothing was sent")
         case .disabled:
@@ -3648,7 +3678,8 @@ final class Provider {
                 snapshot: snapshot,
                 config: keyboardGuardConfig(params),
                 requestProof: params["requestGuardedKeyProof"]?.bool == true,
-                deadline: try optionalKeyboardDeadline(params)
+                deadline: try optionalKeyboardDeadline(params),
+                guardWords: confirmGuardWords(params["confirmGuard"])
             )
         }
         let wantProof = params["requestGuardedKeyProof"]?.bool == true
@@ -4320,7 +4351,7 @@ final class Provider {
             if piece.contains(" "), let guardWords, let button = keyPressLabels("space", focused: focus, window: nil),
                confirmKind(of: button, words: guardWords) != nil {
                 throw ProviderError.coded(at > 0 ? "focus_changed" : "invalid_argument",
-                                          "typed \(typed) of \(total): the keyboard is on '\(button)', no field, and the next space would press it. Click the field, or press it with key --key space")
+                                          "typed \(typed) of \(total): the keyboard is on '\(button)', no field, and the next space would press it. Click the field, or press it with \(background == nil ? "key --key space" : "click --background")")
             }
             if pieces.count == 1, let config, let focus {
                 landing = TextInput.landingStart(focus, typing: text, maxChars: config.maxChars)
@@ -4522,7 +4553,7 @@ final class Provider {
         try requireOnTop(record, in: snapshot, background: true)
     }
 
-    private func backgroundTypeText(_ text: String, snapshot: Snapshot, config: KeyboardGuardConfig?, pasting: Bool = false, requestProof: Bool = false, deadline: SetValueDeadline? = nil) throws -> [String: Any] {
+    private func backgroundTypeText(_ text: String, snapshot: Snapshot, config: KeyboardGuardConfig?, pasting: Bool = false, requestProof: Bool = false, deadline: SetValueDeadline? = nil, guardWords: [String: [String]]? = nil) throws -> [String: Any] {
         try requireBackgroundWindow(snapshot)
         let focus = backgroundFocusedElement(snapshot)
         try requireBackgroundFocus(focus, in: snapshot)
@@ -4573,7 +4604,7 @@ final class Provider {
             throw ProviderError.coded("requires_foreground", "background paste with control characters requires a field-specific value writer; no keys were sent")
         }
         try requireBackgroundKeyboard(snapshot, expected: focus)
-        let (verification, state, landedElement, landedFullValue) = try typeWatched(text, pid: snapshot.app.pid, receiver: snapshot.app.pid, config: config, background: snapshot)
+        let (verification, state, landedElement, landedFullValue) = try typeWatched(text, pid: snapshot.app.pid, receiver: snapshot.app.pid, config: config, background: snapshot, guardWords: guardWords)
         let proof: [String: Any]? = if requestProof,
                                         (verification["state"] as? String) == "verified",
                                         let landedElement,
@@ -11329,11 +11360,10 @@ private func faceLabel(_ element: AXUIElement, depth: Int = 0) -> String? {
 /// covered now), else of whatever shows there. A reflex run's press reads it
 /// too (`DesktopRunBoundary`).
 func faceLabelAtPoint(_ point: CGPoint, in pid: pid_t? = nil) -> String? {
-    var hit: AXUIElement?
-    let root = pid.map(AXUIElementCreateApplication) ?? AXUIElementCreateSystemWide()
-    guard AXUIElementCopyElementAtPosition(root, Float(point.x), Float(point.y), &hit) == .success,
-          let hit
-    else { return nil }
+    elementAtPoint(point, in: pid).flatMap(faceLabelHit)
+}
+
+private func faceLabelHit(_ hit: AXUIElement) -> String? {
     var shown = faceLabel(hit), around = hit
     for _ in 0..<2 where shown == nil {
         guard let next = axParent(around) else { break }
@@ -11341,6 +11371,32 @@ func faceLabelAtPoint(_ point: CGPoint, in pid: pid_t? = nil) -> String? {
         shown = faceLabel(next)
     }
     return pressWords(hit, shown: shown, named: false)
+}
+
+private func elementAtPoint(_ point: CGPoint, in pid: pid_t? = nil) -> AXUIElement? {
+    var hit: AXUIElement?
+    let root = pid.map(AXUIElementCreateApplication) ?? AXUIElementCreateSystemWide()
+    guard AXUIElementCopyElementAtPosition(root, Float(point.x), Float(point.y), &hit) == .success else { return nil }
+    return hit
+}
+
+/// What a picture of the screen shows a press at `point` goes to, a line each
+/// (`linesPressed`): of `window` alone where the press names one, which the
+/// click may have to raise first.
+private func pictureWords(at point: CGPoint, from start: CGPoint?, window: CGWindowID?) -> String? {
+    let area = CGRect(x: point.x - 240, y: point.y - 60, width: 480, height: 120)
+    guard screenCaptureTrusted(),
+          let image = CGWindowListCreateImage(area, window == nil ? .optionOnScreenOnly : .optionIncludingWindow,
+                                              window ?? kCGNullWindowID, [.boundsIgnoreFraming, .bestResolution]),
+          let lines = try? recognizeText(in: image, origin: area.origin, pointsWidth: area.width, pointsHeight: area.height) else { return nil }
+    let pressed = linesPressed(at: point, from: start, in: lines, reach: CGSize(width: 120, height: 30))
+    return pressed.isEmpty ? nil : pressed.map(\.text).joined(separator: "\n")
+}
+
+/// Whether a press on `hit` goes to a word or a control (`ConfirmationTarget.speaks`).
+private func controlSpeaks(_ hit: AXUIElement) -> Bool {
+    ConfirmationTarget.speaks(hit: hit, read: pressFace, parent: axParent,
+                              children: { copyArray($0, kAXChildrenAttribute as String) ?? [] })
 }
 
 /// What a press on `hit` is asked about by: what it shows, and the words of
@@ -11455,6 +11511,25 @@ extension Provider {
     }
 
     private func confirmTarget(method: String, params: [String: JSONValue], snapshot loadSnapshot: () throws -> Snapshot, shortcut: (Snapshot) throws -> ShortcutPress?) throws -> String? {
+        // One plain left click is a control's own press, on nothing inside it,
+        // and in a text field it only puts the cursor there.
+        let plain = params["mouseButton"]?.string ?? "left" == "left" && params["clickCount"]?.number ?? 1 <= 1 && (params["modifiers"]?.string ?? "").isEmpty
+        func typesInto(_ element: AXUIElement) -> Bool {
+            plain && ConfirmationTarget.takesCursor(hit: element, read: pressFace, parent: axParent)
+        }
+        func words(_ element: AXUIElement, shown: String?) -> String? {
+            let own = pressWords(element, shown: shown)
+            return plain || own == shown ? own : [shown, own].compactMap { $0 }.joined(separator: "\n")
+        }
+        // Where accessibility names neither a word nor a control - a mirrored
+        // phone, a remote desktop - what a picture shows there is read too.
+        func pointed(_ point: CGPoint, from start: CGPoint? = nil, in snapshot: Snapshot? = nil) -> String? {
+            let hit = elementAtPoint(point, in: snapshot?.app.pid)
+            if hit.map(typesInto) == true { return nil }
+            let said = hit.flatMap(faceLabelHit), window = snapshot?.windowId ?? RequestContext.current.ocrWindow?.id
+            guard hit.map(controlSpeaks) != true, let shown = pictureWords(at: point, from: start, window: window) else { return said }
+            return [said, shown].compactMap { $0 }.joined(separator: "\n")
+        }
         func label(_ record: ElementRecord?, in snapshot: Snapshot, at point: CGPoint? = nil) throws -> String? {
             if params["background"]?.bool == true {
                 // Report a disabled menu even if it offers no AXPress.
@@ -11468,9 +11543,9 @@ extension Provider {
                 }
                 // Asked about by all it says: a card's first words may be its price.
                 try checkedPress(record.element, label: text, in: snapshot)
-                return pressWords(record.element, shown: text)
+                return typesInto(record.element) ? nil : words(record.element, shown: text)
             }
-            return record.flatMap { pressWords($0.element, shown: faceLabel($0.element)) }
+            return record.flatMap { typesInto($0.element) ? nil : words($0.element, shown: faceLabel($0.element)) }
         }
         switch method {
         case "performSecondaryAction":
@@ -11520,13 +11595,13 @@ extension Provider {
             if params["background"]?.bool == true {
                 return try label(backgroundClickRecord(at: point, in: snapshot), in: snapshot, at: point)
             }
-            return faceLabelAtPoint(point, in: snapshot.app.pid)
+            return pointed(point, in: snapshot)
         case "mouseClick":
-            return faceLabelAtPoint(try desktopPoint(params, "x", "y"))
+            return pointed(try desktopPoint(params, "x", "y"))
         case "mouseDrag":
             // A drag is a click on what it lets go of: a control fires on the
             // mouse-up only where the pointer is released.
-            return faceLabelAtPoint(try desktopPoint(params, "toX", "toY"))
+            return pointed(try desktopPoint(params, "toX", "toY"), from: try desktopPoint(params, "fromX", "fromY"))
         case "key", "holdKey", "pressKey", "hotkey":
             // A shortcut that is one of the app's own menu items behind the
             // person is that item, admitted as its press admits it and read by
@@ -11540,7 +11615,14 @@ extension Provider {
                 try checkedPress(press.item, label: press.title, in: snapshot)
                 return press.title
             }
-            guard let chord = params["key"]?.string, firesDefaultButton(chord) || pressesFocusedControl(chord) else { return nil }
+            guard let chord = params["key"]?.string else { return nil }
+            // In a text field Command with a Delete key only clears the line.
+            if params["background"]?.bool != true, throwsAway(chord) {
+                let app = try method == "pressKey" || method == "hotkey" ? loadSnapshot().app : nil
+                let focused: AXUIElement? = app.map { appFocusedElement($0.pid) } ?? systemWideFocusedElement()
+                return focused.map(typesInto) == true ? nil : "\(chord) (delete) in \(app?.name ?? focusedAppName(focused))"
+            }
+            guard firesDefaultButton(chord) || pressesFocusedControl(chord) else { return nil }
             let focused: AXUIElement?
             let window: AXUIElement?
             if method == "pressKey" || method == "hotkey" {
@@ -11548,7 +11630,9 @@ extension Provider {
                 if method == "pressKey", let elementIndex = try? optionalInteger(params, "elementIndex") {
                     focused = try? element(snapshot, elementIndex).element
                 } else {
-                    focused = params["background"]?.bool == true ? backgroundFocusedElement(snapshot) : focusedRecord(snapshot)?.element
+                    // The key goes where the focus is now; the look may not reach it.
+                    focused = params["background"]?.bool == true ? backgroundFocusedElement(snapshot)
+                        : appFocusedElement(snapshot.app.pid) ?? focusedRecord(snapshot)?.element
                 }
                 window = snapshot.rootIndex.flatMap { snapshot.elements[$0]?.element }
             } else {

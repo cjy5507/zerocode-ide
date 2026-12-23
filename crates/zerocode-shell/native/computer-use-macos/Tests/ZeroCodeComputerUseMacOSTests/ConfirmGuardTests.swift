@@ -14,6 +14,27 @@ final class ConfirmGuardTests: XCTestCase {
         XCTAssertNil(confirmKind(of: "Pay now", words: ["delete": ["delete"]]), "a kind the person turned off is not asked about")
     }
 
+    /// The words are looked for as the window's table is (`guarded::folded`).
+    func testAPhraseIsFoundHoweverItIsSplitAndAWordWithSpacesAroundItCountsWhole() {
+        let words = ["payment": ["place order", "top up"], "transfer": [" wire "]]
+        for label in ["Place\norder", "Place\u{a0}order", "Top-up"] { XCTAssertEqual(confirmKind(of: label, words: words), "payment", label) }
+        for label in ["Wire", "Wire $500…"] { XCTAssertEqual(confirmKind(of: label, words: words), "transfer", label) }
+        XCTAssertNil(confirmKind(of: "Wireless headphones", words: words))
+    }
+
+    /// A chord is read as the helper posts it: its key may stand before its
+    /// modifiers.
+    func testTheKeyOfAChordIsTheLastPartThatIsNoModifier() {
+        XCTAssertTrue(firesDefaultButton("return+shift"))
+        XCTAssertTrue(pressesFocusedControl("space+shift"))
+        XCTAssertFalse(firesDefaultButton("shift"))
+    }
+
+    func testCommandWithADeleteKeyThrowsAway() {
+        for chord in ["cmd+delete", "command+Backspace", "cmd+alt+shift+delete", "forwarddelete+cmd"] { XCTAssertTrue(throwsAway(chord), chord) }
+        for chord in ["delete", "alt+backspace", "cmd+d"] { XCTAssertFalse(throwsAway(chord), chord) }
+    }
+
     func testOnlyReturnOrEnterFiresTheDefaultButton() {
         XCTAssertTrue(firesDefaultButton("return"))
         XCTAssertTrue(firesDefaultButton("cmd+Enter"))

@@ -446,6 +446,13 @@ pub const COMPUTER_HANDOFF_TIMEOUT_MS: u64 = 600_000;
 /// stands. Silence past it is a no: nothing is written.
 pub const RECIPE_SCHEDULE_ASK_MS: u64 = 180_000;
 
+/// The flag that names the file a look's picture goes to, and its key in the
+/// command's parameters: a new absolute path ending in `.png`. A caller that named
+/// the file can open it in the turn that takes the picture; told only by the
+/// answer, opening it took a turn of its own — 141 of the 667 turns that drove a
+/// desktop in 14 days of records.
+pub const PICTURE_OUT_FLAG: &str = "out";
+
 /// The flag a walk carries when the window starts it for a schedule an agent
 /// asked for, and its key in the command's parameters: the SHA-256, in hex, of
 /// the Flow document the person allowed. The walk judges the very text it read
@@ -1456,7 +1463,7 @@ fn checked_batch(raw: &str, background: bool, drive: bool) -> Result<Vec<Vec<Str
 
 fn batch_usage() -> String {
     format!(
-        "--{BATCH_COMMANDS_FLAG} is a JSON array of command lines, e.g. '[[\"mouse-click\",\"--x\",\"10\",\"--y\",\"20\"],[\"type\",\"--text\",\"hi\"]]'"
+        "--{BATCH_COMMANDS_FLAG} is a JSON array of command lines, e.g. '[[\"mouse-click\",\"--x\",\"10\",\"--y\",\"20\",\"--foreground\"],[\"type\",\"--text\",\"hi\",\"--foreground\"]]'"
     )
 }
 
@@ -4616,6 +4623,20 @@ fn parse_flags(
             params.insert(key.into(), Value::String(value));
         }
     }
+    if let Some(out) = optional_string(&flags, PICTURE_OUT_FLAG)? {
+        let file = std::path::Path::new(&out);
+        if !file.is_absolute() || file.extension().is_none_or(|kind| kind != "png") {
+            return Err(format!(
+                "--{PICTURE_OUT_FLAG} names the picture's file: an absolute path ending in .png"
+            ));
+        }
+        if flags.contains_key("no-screenshot") {
+            return Err(format!(
+                "--{PICTURE_OUT_FLAG} names the file of a picture --no-screenshot leaves out: give one of the two"
+            ));
+        }
+        params.insert(PICTURE_OUT_FLAG.into(), Value::String(out));
+    }
     if let Some(role) = optional_string_allowing_empty(&flags, "role")? {
         let role =
             crate::computer_use_protocol::render::resolve_role(&role).map_or(role, String::from);
@@ -4898,6 +4919,7 @@ pub(crate) fn allowed(method: ComputerMethod) -> &'static [&'static str] {
         "window-index",
         "restore-window",
         "no-screenshot",
+        PICTURE_OUT_FLAG,
         "root",
         "max-depth",
         "skeleton",
@@ -5047,8 +5069,15 @@ pub(crate) fn allowed(method: ComputerMethod) -> &'static [&'static str] {
             "mark",
             "look",
         ],
-        ComputerMethod::Screenshot => &["json", "display", "region", "full-res", "viewer"],
-        ComputerMethod::Zoom => &["json", "display", "region"],
+        ComputerMethod::Screenshot => &[
+            "json",
+            "display",
+            "region",
+            "full-res",
+            "viewer",
+            PICTURE_OUT_FLAG,
+        ],
+        ComputerMethod::Zoom => &["json", "display", "region", PICTURE_OUT_FLAG],
         ComputerMethod::MouseMove => &["json", "x", "y", "steps", "instant", "drive", "speed"],
         ComputerMethod::MouseClick => &[
             "json",
@@ -5142,6 +5171,7 @@ pub(crate) fn allowed(method: ComputerMethod) -> &'static [&'static str] {
             "background",
             "json",
             "no-screenshot",
+            PICTURE_OUT_FLAG,
             "app",
             "window-id",
             "window-index",
@@ -6248,7 +6278,7 @@ pub fn usage() -> String {
         "  zerocode-computer permissions [--id accessibility|screenshots [--reset]] [--json]",
         "  zerocode-computer list-apps [--json]",
         "  zerocode-computer list-windows --app <name|bundle|pid:N> [--json]",
-        "  zerocode-computer get-app-state --app <app> [--window-id N|--window-index N] [--restore-window] [--no-screenshot] [--skeleton|--max-depth N] [--root N] [--surface menubar|menu|sheet] [--json]",
+        "  zerocode-computer get-app-state --app <app> [--window-id N|--window-index N] [--restore-window] [--no-screenshot] [--out <file.png>] [--skeleton|--max-depth N] [--root N] [--surface menubar|menu|sheet] [--json]",
         "    numbers stay with their control until the app removes it: earlier looks stay good; --skeleton reads the top of a dense window, --root N one region, --surface a menu or the menu bar",
         "  every act in an app answers delivery (not_delivered|delivered_unverified|delivered_verified|uncertain), retry (safe|unsafe) and what it changed; repeat only when retry is safe",
         "    --timeout-ms N how long to wait for its control (0: not at all); --full-state answers the whole tree; --no-state answers no look",
@@ -6280,8 +6310,8 @@ pub fn usage() -> String {
         "  zerocode-computer set-value --mark N --look L (--value text|--value-stdin) [--json]",
         "",
         "  the desktop, no app named — screen points, the mouse and the keys where a person has them:",
-        "  zerocode-computer screenshot [--display N] [--region x,y,w,h] [--full-res] [--viewer <id>] [--json]",
-        "  zerocode-computer zoom --region x,y,w,h [--display N] [--json]",
+        "  zerocode-computer screenshot [--display N] [--region x,y,w,h] [--full-res] [--viewer <id>] [--out <file.png>] [--json]",
+        "  zerocode-computer zoom --region x,y,w,h [--display N] [--out <file.png>] [--json]",
         "  zerocode-computer mouse-move --x X --y Y [--steps N] [--instant] [--drive] [--json]",
         "  zerocode-computer mouse-click --x X --y Y [--mouse-button left|right|middle] [--click-count N] [--modifiers chord] [--instant] [--drive] [--json]",
         "  zerocode-computer mouse-drag --from-x X --from-y Y --to-x X --to-y Y [--steps N] [--instant] [--drive] [--json]",
@@ -6332,8 +6362,10 @@ pub fn usage() -> String {
         "  zerocode-computer evidence [--last N] [--verify] [--json]   (this session's folder and its last steps; --verify reproduces a Flow's verdict from the folder)",
         "",
         "  the eyes and the person's turn:",
-        "  zerocode-computer observe [--app <app> [--window-id N]] [--ocr] [--diff] [--marks] [--settle] [--display N] [--region x,y,w,h] [--viewer <id>] [--json]",
+        "  zerocode-computer observe [--app <app> [--window-id N]] [--ocr] [--diff] [--marks] [--settle] [--display N] [--region x,y,w,h] [--viewer <id>] [--out <file.png>] [--json]",
         "      (one look: the tree when an app is named, the frame, the text with --ocr, what changed since the last look with --diff;",
+        "       --out <a new absolute path of your own> puts the picture there: open that file in the same message, no turn between",
+        "       (a name that is taken is refused); without --json it answers in a few lines, with nothing for a script to cut;",
         "       --viewer keeps that last look your own when other agents look at the same screen;",
         "       --marks numbers the controls of one window on the picture and answers marks {lookId, items} for click --mark;",
         "       --settle first waits for what the last act did to finish painting, at most a second;",
@@ -6411,7 +6443,7 @@ pub fn usage() -> String {
     .join("\n");
     let pace = pace_words(COMPUTER_PACE);
     format!(
-        "{text}\n\n  one judgement, many actions — the hand's steps in order, each stopped, confirmed and logged as if alone (pace: {pace}):\n  zerocode-computer batch --{BATCH_COMMANDS_FLAG} '[[\"mouse-click\",\"--x\",\"10\",\"--y\",\"20\"],[\"type\",\"--text\",\"hi\"]]' [--json]\n      (on macOS --background keeps every step inside its app and rejects desktop input up front)\n      (at most {COMPUTER_BATCH_MAX_STEPS} steps, waiting {COMPUTER_BATCH_MAX_WAIT_MS} ms together; stops at the first refusal; a type or key with no app goes to the app the nearest step before it acted in; after a press on a mark, or a hold-key or a system chord after an app, it is refused; look after it)"
+        "{text}\n\n  one judgement, many actions — the hand's steps in order, each stopped, confirmed and logged as if alone (pace: {pace}):\n  zerocode-computer batch --{BATCH_COMMANDS_FLAG} '[[\"mouse-click\",\"--x\",\"10\",\"--y\",\"20\",\"--foreground\"],[\"type\",\"--text\",\"hi\",\"--foreground\"]]' [--json]\n      (on macOS --background keeps every step inside its app and rejects desktop input up front)\n      (at most {COMPUTER_BATCH_MAX_STEPS} steps, waiting {COMPUTER_BATCH_MAX_WAIT_MS} ms together; stops at the first refusal; a type or key with no app goes to the app the nearest step before it acted in; after a press on a mark, or a hold-key or a system chord after an app, it is refused; look after it)"
     )
 }
 
@@ -8749,6 +8781,37 @@ mod tests {
             ComputerMethod::Wait.windows_standing(),
             WindowsStanding::WindowsOwn
         );
+    }
+
+    /// A look writes its picture where its caller said, so the picture can be
+    /// opened in the turn that takes it: an absolute `.png`, on the verbs that
+    /// answer a picture and on no other.
+    #[test]
+    fn a_look_takes_the_file_its_picture_goes_to() {
+        let out = std::env::temp_dir().join("look.png");
+        let out = out.to_str().expect("a path in words");
+        for look in [
+            &["observe", "--app", "Safari"][..],
+            &["screenshot"],
+            &["zoom", "--region", "0,0,10,10"],
+            &["get-app-state", "--app", "Safari"],
+        ] {
+            let told = |file: &str| parse_command(&words(&[look, &["--out", file][..]].concat()));
+            let command = told(out).expect("a look with its picture's file");
+            assert_eq!(command.params[PICTURE_OUT_FLAG], out, "{look:?}");
+            for wrong in ["look.png", &out.replace(".png", ".jpg"), "/", ""] {
+                assert!(told(wrong).is_err(), "{look:?} --out {wrong}");
+            }
+            let manual = usage_for(look[0]).expect("its lines");
+            assert!(manual.contains("--out <"), "{manual}");
+        }
+        let press = ["click", "--app", "Safari", "--text", "Go", "--out", out];
+        assert!(parse_command(&words(&press)).is_err());
+        for look in ["observe", "get-app-state"] {
+            let blind = [look, "--app", "Safari", "--no-screenshot", "--out", out];
+            let refused = parse_command(&words(&blind)).expect_err("no picture, no file");
+            assert!(refused.contains("--no-screenshot"), "{refused}");
+        }
     }
 
     /// The eyes and the person's turn (§7): observe takes the app's window

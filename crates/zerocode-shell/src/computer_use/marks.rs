@@ -820,9 +820,6 @@ pub(super) fn pinned_click_at(params: &Value, epoch: u64) -> Result<PinnedClick,
             (line.y + line.height / 2.0 - table.window_frame.y).into(),
         );
         helper.insert("ocrPin".into(), pixels::pin(line, table.window_frame));
-        if let Some(kind) = zerocode_core::guarded::confirm_kind_of(&line.text) {
-            helper.insert("confirming".into(), kind.as_str().into());
-        }
     } else {
         helper.insert("elementIndex".into(), placed.element_index.into());
         placed.pin(MARK_PIN_TOLERANCE_POINTS).write(&mut helper);

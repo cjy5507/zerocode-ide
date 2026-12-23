@@ -39,7 +39,7 @@ fn a_page_read_whole_is_handed_to_the_feed_before_its_words_are_answered() {
         read,
         "cmd::second_brain::feed_read_page(app, pane, &report);",
     );
-    let answered = at(read, "page_said(&read.label, read_words(report))");
+    let answered = at(read, "page_said(&read.label, read_words(report)");
     assert!(
         whole < fed && fed < answered,
         "the feed is not a whole read's, or comes after the answer:\n{read}"

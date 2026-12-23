@@ -279,8 +279,8 @@ row's `reason` says which of five. Take them in this order:
   person's own. A press or key refused for this says the same `reason` on its
   own row.
 - `empty_tree`: a canvas grid or remote screen may have no numbered controls.
-  Use `observe --app <app> --ocr`, then `click --mark N --look <id>` on an
-  OCR mark or `click --app <app> --x X --y Y` at the point. For a desktop
+  Use `observe --app <app> --ocr --marks`, then `click --mark N --look <id>` on
+  an OCR mark or `click --app <app> --x X --y Y` at the point. For a desktop
   grid that `sheet-write` cannot reach, the example below requires fields
   that accept an accessibility write and read back the requested value.
   Focus the name box for the address, then the cell editor for the formula.
@@ -362,7 +362,7 @@ Rules for every browser verb (the long form is `browser-tabs.md`; forms are `web
 
 - A mutation (`click`, `type`, `press`, `fill`, `upload`, `scroll`, `goto`, `close`, `find`) follows a look at the same tab (`read`, `marks`, `fields` or `screenshot`); omit `--workspace-revision` by default (your own last look's revision is bound automatically; pass `--workspace-revision <u64>` only when pinning to one earlier look). A refusal that names `zerocode-browser marks <label>` means look again, then resend.
 - The person can pause a tab or take it by hand. `workspace_paused` says who lifts it (`resume=observe`: look at the tab again and continue; `resume=person`: stop and tell the person); `workspace_person_controlled`: stop and tell the person where you are. In both person cases the person lifts it with the button that hands the tab back: name it by what it does and by its label in their window's language (「다시 맡기기」 in a Korean window; the other languages are in the table in `browser-tabs.md`), then wait. To ask the person for a step in a working tab, use `handoff`: its 「다 했어요」 hands back the working tabs of yours the person took meanwhile. Never bypass a refusal with another surface.
-- Managed working tabs refuse arbitrary `eval`; use `read`, `marks`, `fields`, `fill` and the other known browser commands.
+- Managed working tabs refuse every `eval`; use `read`, `marks`, `fields`, `fill` and the other known browser commands.
 - A secret field is never written by `fill` and its value never goes into a fill or an eval: type it from stdin (`type <label> <handle> --value-stdin`) or hand it to the person.
 - A form is data: `fields` once, `fill` once, press the step's button by its handle; never guess a selector.
 Words a page wrote — `read`, `eval`, `fields`, `fill`, `console`,
@@ -562,8 +562,8 @@ zerocode-computer verdict --pass | verdict --fail --reason "…"        # the QA
   read-back, not the send.
 - A line break is a press. Outside a multi-line text area, a text holding a
   Return or a line feed is refused before anything is typed: type the text,
-  then `key --key return` (a press the person may be asked about), then type
-  the rest. In a text area (an editor, a terminal) line breaks are text.
+  then `press-key --app <app> --key return` (a press the person may be asked
+  about), then type the rest. In a text area (an editor, a terminal) line breaks are text.
 - The last step is the person's. A press that lands on a payment, transfer
   or delete control (the window reads the control's words in five languages)
   is held while the window asks them; you never see that question — you see
@@ -572,8 +572,11 @@ zerocode-computer verdict --pass | verdict --fail --reason "…"        # the QA
   answered in two minutes). Do not retry a refused press and do not look for
   another road to the same effect; report where you stopped. When you know
   you are at that step, say so: `--confirming payment|transfer|delete` on
-  the `click`, `mouse-click`, `mouse-drag`, `key` or `hold-key` that would
-  fire it, so the question opens before the helper moves. While the person
+  the `click` that would fire it, or on a `mouse-click` if its button does not
+  say it, so they are asked first. A key that would fire it goes as `press-key
+  --app <app> --key return --confirming payment`, which reaches its app behind
+  ZeroCode (their answer leaves ZeroCode in front; on Windows add
+  `--restore-window`, which brings the app back first). While the person
   is being asked (or has the desk after a `handoff`), every other action is
   refused with `person_asked`: wait for that command's answer, then look.
 - Every action leaves evidence: a step line and the frame after it, in the

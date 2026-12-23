@@ -42,6 +42,13 @@ pub(super) fn own_window_first(
         let (x, y) = points[0];
         return Some(own_window_unread(x, y));
     };
+    // The person has just said yes in ZeroCode's window, which stands in front
+    // for it: the helper brings back the app it asked about, then asks this again.
+    if params.get("confirmed").and_then(Value::as_bool) == Some(true)
+        && (params.get("confirmedTarget").is_some() || params.get("borrowApp").is_some())
+    {
+        return None;
+    }
     points
         .into_iter()
         .find(|&(x, y)| window_under(&windows, x, y).is_some_and(|window| window.own))

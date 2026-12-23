@@ -8502,6 +8502,29 @@ pub(super) fn answer_computer_command_with(
         Ok(command) => command,
         Err(refusal) => return computer_cli_error(wants_json, &refusal.code, &refusal.message),
     };
+    // The picture's file is the window's to write: the helper never hears of it.
+    let out = command
+        .params
+        .as_object_mut()
+        .and_then(|params| params.remove(zerocode_core::computer_use::PICTURE_OUT_FLAG))
+        .and_then(|out| out.as_str().map(PathBuf::from));
+    // Behind an act that was refused the look never ran, and the picture of an
+    // earlier one under the same name would be opened as the new screen; one
+    // that cannot be made there is looked for in vain.
+    let why = out.as_deref().and_then(|out| match out.parent() {
+        _ if out.exists() => {
+            Some("--out names a file that is there already: give every look a new name")
+        }
+        Some(folder) if folder.is_dir() => None,
+        _ => Some("--out names a file in a folder that is not there: make the folder first"),
+    });
+    if let Some(why) = why {
+        return computer_cli_error(
+            command.json,
+            zerocode_core::computer_use_protocol::error_code::INVALID_ARGUMENT,
+            why,
+        );
+    }
     if let Some(refusal) = refused_at_the_door(&command) {
         return refusal;
     }
@@ -8834,7 +8857,7 @@ pub(super) fn answer_computer_command_with(
                     next.into(),
                 );
             }
-            let png = computer_use::export_screenshot(&mut result);
+            let png = computer_use::export_screenshot(&mut result, out.as_deref());
             if command.method == ComputerMethod::Screenshot
                 && let Some(png) = png
             {
@@ -8951,8 +8974,8 @@ fn click_by_mark(
 /// step may name it after earlier steps scrolled or opened a sheet. The press
 /// is a click at the line's centre, nudged by `--dx/--dy`, down the road
 /// every press takes; words that name a payment, a transfer or a delete
-/// declare that step, so the person is asked before the helper moves — the
-/// helper cannot read a label off pixels itself.
+/// declare that step, so the person is asked before the helper moves. What
+/// else stands at the point the helper reads itself.
 pub(crate) fn click_by_words(
     command: &zerocode_core::computer_use::ComputerCommand,
     asking: computer_use::confirm::Asking,
@@ -9285,21 +9308,22 @@ pub(super) fn call_with_confirmation_asker(
         )
     };
     if verb.presses() {
+        // The line the window itself read off pixels and chose the press by; what
+        // stands at the point beside it the helper reads (`confirmTarget`).
+        let read = params
+            .pointer("/ocrPin/text")
+            .or_else(|| params.get("ocrWindow").and(params.get("label")))
+            .and_then(serde_json::Value::as_str);
         if let Some(declared) = params
             .get("confirming")
             .and_then(serde_json::Value::as_str)
             .and_then(ConfirmKind::parse)
             .filter(|kind| policy.asks(*kind))
-            .or_else(|| {
-                // A disabled declaration must not suppress a guarded OCR label.
-                params.get("ocrWindow")?;
-                zerocode_core::guarded::confirm_kind_of(params.get("label")?.as_str()?)
-                    .filter(|kind| policy.asks(*kind))
-            })
+            // A disabled declaration must not suppress a guarded line.
+            .or_else(|| ConfirmKind::among(read?, |kind| policy.asks(kind)))
         {
-            let label = params
-                .get("label")
-                .and_then(serde_json::Value::as_str)
+            let label = read
+                .or_else(|| params.get("label")?.as_str())
                 .unwrap_or("(declared)")
                 .to_string();
             if asking.hands_back() {
@@ -10142,7 +10166,7 @@ pub(super) fn desktop_compare(
     let mut exported = serde_json::json!({
         "screenshot": { "data": base64::engine::general_purpose::STANDARD.encode(picture) }
     });
-    computer_use::export_screenshot(&mut exported);
+    computer_use::export_screenshot(&mut exported, None);
     answer["diffPath"] = exported
         .pointer("/screenshot/path")
         .cloned()
@@ -10265,10 +10289,15 @@ fn said_envelope_at(
     if command.json {
         computer_said(format!("{envelope}\n"))
     } else {
-        computer_said(format!(
-            "{}\n",
-            computer_pretty(command.method, &envelope["result"])
-        ))
+        let mut said = computer_pretty(command.method, &envelope["result"]);
+        // Asked what changed, with no earlier look of the place: that is not
+        // "nothing", and only the command tells it from a look not asked.
+        if command.params["diff"] == true && envelope["result"]["changed"].is_null() {
+            said.push_str(
+                "\nchanged: unknown (nothing to compare it with; look again with --diff)",
+            );
+        }
+        computer_said(format!("{said}\n"))
     }
 }
 
@@ -10623,6 +10652,93 @@ fn computer_cli_error_with(
     }
 }
 
+/// Why a look that asked for a picture answers none.
+fn no_picture(value: &serde_json::Value) -> Option<String> {
+    let file = value.pointer("/screenshot/path");
+    let why = value
+        .get("screenshotStatus")
+        .filter(|why| file.is_none() && !why.is_null() && why["state"] != "skipped")?;
+    Some(format!("no picture: {why}"))
+}
+
+/// A look in words: its picture's file and how its pixels lie on the screen,
+/// what changed, the words that were read and the numbers put on the picture.
+/// The tree is `get-app-state`'s to print. (Of 148 `observe` in 14 days of
+/// records, 113 were cut by a script of some 500 characters down to the
+/// picture's path.)
+fn look_in_words(value: &serde_json::Value) -> String {
+    use serde_json::Value;
+    use zerocode_core::computer_use_protocol::frame::ShotFrame;
+    use zerocode_core::computer_use_protocol::marks::{LOOK_ID_KEY, legend_line};
+    use zerocode_core::computer_use_protocol::words::{ReadLine, reading_order};
+
+    let list = |pointer: &str| value.pointer(pointer).and_then(Value::as_array);
+    let whole = |number: &Value| number.as_f64().unwrap_or_default().round();
+    let mut said = Vec::new();
+    if let Some(path) = value.pointer("/screenshot/path").and_then(Value::as_str) {
+        let placed = ShotFrame::from_answer(value).map_or_else(String::new, |placed| {
+            let (x, y) = placed.origin();
+            format!(" (origin {x},{y} scale {})", placed.scale())
+        });
+        said.push(format!("Screenshot: {path}{placed}"));
+    }
+    said.extend(no_picture(value));
+    if let Some(changed) = list("/changed") {
+        let places: Vec<String> = changed
+            .iter()
+            .map(|at| {
+                let [x, y, width, height] =
+                    ["x", "y", "width", "height"].map(|key| whole(&at[key]));
+                format!("{x},{y} {width}x{height}")
+            })
+            .collect();
+        let share = value["changedShare"].as_f64().unwrap_or_default() * 100.0;
+        said.push(if places.is_empty() {
+            "changed: nothing".into()
+        } else {
+            format!("changed: {share:.1}% — {}", places.join("; "))
+        });
+    }
+    if value["stuck"] == true {
+        said.push("stuck: the same act again and again, and nothing changed".into());
+    }
+    if value["settle"]["settled"] == false {
+        let waited = &value["settle"]["waitedMs"];
+        said.push(format!("not seen to go still in {waited} ms"));
+    }
+    if let Some(count) = value.get(crate::emulator::checks::COUNT_KEY) {
+        said.push(format!("shown by {count}"));
+    }
+    if let Some(read) = list("/text") {
+        said.push("read, each at its middle:".into());
+        said.extend(
+            reading_order(read.iter().filter_map(ReadLine::from_value).collect())
+                .iter()
+                .map(|line| {
+                    let (x, y) = line.center();
+                    format!("{x:.0},{y:.0} {}", line.text)
+                }),
+        );
+    }
+    if let Some(marks) = value.get("marks").filter(|marks| !marks.is_null()) {
+        match list("/marks/items") {
+            Some(items) => {
+                let look = marks[LOOK_ID_KEY].as_str().unwrap_or_default();
+                said.push(format!("{LOOK_ID_KEY}: {look}"));
+                said.extend(items.iter().filter_map(legend_line));
+                if let Some(left @ 1..) = marks["omitted"].as_u64() {
+                    said.push(format!("omitted: {left} (use find or scroll)"));
+                }
+            }
+            None => said.push(format!("marks: {marks}")),
+        }
+    }
+    if let Some(count) = value.pointer("/tree/elementCount").and_then(Value::as_u64) {
+        said.push(format!("tree: {count} elements (get-app-state prints it)"));
+    }
+    said.join("\n")
+}
+
 pub(super) fn computer_pretty(
     method: zerocode_core::computer_use::ComputerMethod,
     value: &serde_json::Value,
@@ -10695,9 +10811,14 @@ pub(super) fn computer_pretty(
             let screenshot = value
                 .pointer("/screenshot/path")
                 .and_then(serde_json::Value::as_str)
-                .map(|path| format!("\nScreenshot: {path}"))
+                .map(|path| format!("Screenshot: {path}"))
+                .or_else(|| no_picture(value))
+                .map(|line| format!("\n{line}"))
                 .unwrap_or_default();
             format!("{tree}{screenshot}")
+        }
+        ComputerMethod::Observe | ComputerMethod::Screenshot | ComputerMethod::Zoom => {
+            look_in_words(value)
         }
         // A person's turn whose code the window typed says what went in, where,
         // and how the field read back — one line a script can read and nothing
@@ -10934,6 +11055,11 @@ pub(super) fn found_answer(
     }
 }
 
+tokio::task_local! {
+    /// The door's own look, whose answer its agent is not shown.
+    static OWN_LOOK: ();
+}
+
 /// The look a press by words (`click --text`) stands on, made by the door's
 /// own `marks` where the tab stands as its agent left it (`admits_a_name`):
 /// its agent sends one command, and the press is admitted against that look
@@ -10951,8 +11077,9 @@ async fn look_for_name(
         Err(error) => return Some(door_refused(argv, &error)),
     };
     let look = ["marks".to_string(), argv[1].clone()];
-    let looked = Box::pin(answer_browser_command(
-        app, &look, pane, revision, &mut None,
+    let looked = Box::pin(OWN_LOOK.scope(
+        (),
+        answer_browser_command(app, &look, pane, revision, &mut None),
     ))
     .await;
     (looked.exit_code != 0).then_some(looked)
@@ -10996,6 +11123,23 @@ pub(super) fn opened_and_read(
         ),
     };
     browser_said(cmd::browser::open_answer(label, true) + &shown)
+}
+
+/// The line between a stopped chain's refusal and the page it stopped at.
+pub(crate) const CHAIN_STOPPED_SAID: &str = "앞 행동까지 된 지금 화면입니다 — 여기서 이어 가세요:";
+
+/// The refusal that stopped a chain (`a && b && read`), ended with the page it
+/// stopped at: what the read at its end would have said, had it been sent. A
+/// page that did not answer (`None`: not in time) leaves the refusal alone.
+pub(super) fn stopped_and_read(
+    mut refused: zerocode_hookd::TeamAnswer,
+    read: Option<zerocode_hookd::TeamAnswer>,
+) -> zerocode_hookd::TeamAnswer {
+    if let Some(read) = read.filter(|read| read.exit_code == 0) {
+        let words = refused.stderr.trim_end();
+        refused.stderr = format!("{words}\n{CHAIN_STOPPED_SAID}\n{}", read.stdout);
+    }
+    refused
 }
 
 pub(super) async fn answer_browser_command(
@@ -11062,10 +11206,44 @@ pub(super) async fn answer_browser_command(
             Ok(None) => {}
         }
     }
+    // An agent's act behind one whose page no answer has shown it since: a
+    // chain (`a && b && read`). One shown in the same line is not read yet:
+    // asked as the command comes, by the clock.
+    let began = tokio::time::Instant::now();
+    let own = label.filter(|_| computer_use::confirm::agents_own());
+    let _of_line = own.and_then(|label| cmd::browser::of_line(label));
+    let acts_on = own.filter(|_| zerocode_core::agent_browser::acts(verb));
+    let chained = acts_on.and_then(|label| cmd::browser::unread_since(label));
+    let unseen = acts_on.and_then(|label| cmd::browser::unseen_since(label));
+    let undone = |answer: zerocode_hookd::TeamAnswer| {
+        if let Some(label) = acts_on {
+            cmd::browser::line_unread(label);
+        }
+        answer
+    };
     if zerocode_core::agent_browser::presses_by_name(argv)
         && let Some(refused) = look_for_name(app, argv, pane, expected_revision).await
     {
-        return refused;
+        return undone(refused);
+    }
+    // The acts of one command follow each other faster than a page comes: one
+    // behind an act that may be bringing another page waits for it here, before
+    // it takes the tab, where a wait cut short leaves nothing undone.
+    if let Some(label) = label
+        && zerocode_core::agent_browser::waits_its_turn(argv)
+        && computer_use::confirm::agents_own()
+        && cmd::browser::unread_since(label) == Some(cmd::browser::Unread::Leaving)
+        && state
+            .shell_runtime()
+            .browser_workspaces
+            .admits_a_name(label, pane)
+            .is_ok()
+    {
+        let _ = tokio::time::timeout(
+            cmd::browser::BROWSER_TURN_WAIT,
+            cmd::browser::await_last_act(app, &state, label),
+        )
+        .await;
     }
     let notify_app = app.clone();
     let operation = match label {
@@ -11080,7 +11258,7 @@ pub(super) async fn answer_browser_command(
                     let _ = notify_app.emit_to("main", "browser:workspace", snapshot);
                 })
             }),
-            Err(error) => return door_refused(argv, &error),
+            Err(error) => return undone(door_refused(argv, &error)),
         },
         None => None,
     };
@@ -11102,7 +11280,7 @@ pub(super) async fn answer_browser_command(
             if let Some(operation) = operation {
                 operation.settle(crate::browser_workspace::Dispatch::NotSent);
             }
-            return door_refused(argv, &error);
+            return undone(door_refused(argv, &error));
         }
     };
     let mut dispatched = crate::browser_workspace::Dispatch::Uncertain;
@@ -11128,8 +11306,11 @@ pub(super) async fn answer_browser_command(
             cmd::browser::await_last_act(app, &state, label).await;
         }
         let sent_at = epoch_ms_now().unsigned_abs();
-        let answer =
-            dispatch_browser_command(app, argv, pane, expected_revision, &mut dispatched).await;
+        let answer = computer_use::confirm::behind_unread(
+            unseen.filter(|_| matches!(verb, "click" | "press")),
+            dispatch_browser_command(app, argv, pane, expected_revision, &mut dispatched),
+        )
+        .await;
         let acted_on = match verb {
             "open" => opened_browser_label(&answer.stdout),
             _ if sets_off(verb) && dispatched != crate::browser_workspace::Dispatch::NotSent => {
@@ -11144,7 +11325,11 @@ pub(super) async fn answer_browser_command(
                 "fill" => epoch_ms_now().unsigned_abs(),
                 _ => sent_at,
             };
-            cmd::browser::note_act(label, (sent_at, done_at));
+            let unread = cmd::browser::Unread::after(verb, chained);
+            cmd::browser::note_act(label, (sent_at, done_at), unread);
+            if matches!(verb, "click" | "press") && computer_use::confirm::agents_own() {
+                cmd::browser::await_new_tab(&state, label).await;
+            }
         }
         answer
     };
@@ -11198,7 +11383,63 @@ pub(super) async fn answer_browser_command(
     if let Some(operation) = actor_operation {
         operation.settle(dispatched);
     }
+    let told = computer_use::confirm::agents_own() && OWN_LOOK.try_with(|()| ()).is_err();
+    if let Some(label) = label.filter(|_| told) {
+        if answer.exit_code == 0 && zerocode_core::agent_browser::observes(verb) {
+            cmd::browser::shown(label);
+        }
+        if !answers_json(argv) && !one_object(&answer.stdout) {
+            let stands = |tab: &str| state.browser_records().contains_key(tab);
+            name_new_tabs(&mut answer, &cmd::browser::take_new_tabs(label, stands));
+        }
+    }
+    if answer.exit_code != 0 || !zerocode_core::agent_browser::sets_off(verb) {
+        answer = undone(answer);
+    }
+    let unsent = answer.exit_code != 0 && dispatched == crate::browser_workspace::Dispatch::NotSent;
+    // Refused with nothing sent, it stops its chain, and the read at the end is
+    // never sent: the page is shown here. An answer asked for as JSON stays one.
+    if chained.is_some()
+        && unsent
+        && !answers_json(argv)
+        && let Some(label) = label
+    {
+        let read = ["read", label.as_str()].map(str::to_string);
+        let read = tokio::time::timeout_at(
+            began + cmd::browser::BROWSER_DOOR_BUDGET,
+            Box::pin(answer_browser_command(app, &read, pane, None, &mut None)),
+        )
+        .await;
+        return stopped_and_read(answer, read.ok());
+    }
     answer
+}
+
+/// An answer, ended with the tabs its page has opened since the last one: a
+/// page opens its links where it likes, and nothing else tells their labels.
+/// Only the revision an answer ends with stands behind them.
+pub(super) fn name_new_tabs(answer: &mut zerocode_hookd::TeamAnswer, tabs: &[String]) {
+    use zerocode_core::agent_browser::WORKSPACE_REVISION_LINE;
+    let said = match answer.exit_code {
+        0 => &mut answer.stdout,
+        _ => &mut answer.stderr,
+    };
+    let last = said.trim_end().rfind('\n').map_or(0, |end| end + 1);
+    let mut at = if said[last..].starts_with(WORKSPACE_REVISION_LINE) {
+        last
+    } else {
+        said.len()
+    };
+    for tab in tabs {
+        let named = format!("새 탭이 열렸습니다: {tab} — zerocode-browser read {tab}\n");
+        said.insert_str(at, &named);
+        at += named.len();
+    }
+}
+
+/// Whether an answer is one JSON object, asked for as JSON or not.
+pub(super) fn one_object(said: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(said).is_ok_and(|said| said.is_object())
 }
 
 /// A change's answer, ended with the revision the agent's next change may
@@ -11586,13 +11827,17 @@ async fn dispatch_browser_command(
             });
             match answered {
                 Ok(report) => {
+                    let mut aside = String::new();
                     // A page read whole is the raw inbox's input (t-43992):
                     // handed over before its words are answered, written off
                     // this road.
                     if read.selector.is_none() {
                         cmd::second_brain::feed_read_page(app, pane, &report);
+                        aside =
+                            cmd::browser::form::read_aside(app, &state, &read.label, &report.text)
+                                .await;
                     }
-                    page_said(&read.label, read_words(report))
+                    page_said(&read.label, read_words(report) + &aside)
                 }
                 Err(why) => browser_refused(format!("zerocode-browser: {why}\n")),
             }
@@ -11960,7 +12205,16 @@ pub(super) fn fill_answer(
                 | zerocode_core::browser_form::FillStatus::Unread
         )
     });
-    if all_read_back {
+    // Not one of its fields is on the page: nothing was written.
+    let none_there = !report.settled
+        && !report.results.is_empty()
+        && report
+            .results
+            .iter()
+            .all(|result| result.status == zerocode_core::browser_form::FillStatus::NotFound);
+    if none_there {
+        *dispatched = crate::browser_workspace::Dispatch::NotSent;
+    } else if all_read_back {
         *dispatched = crate::browser_workspace::Dispatch::Completed;
     }
     let words = zerocode_core::browser_form::fill_lines(report);

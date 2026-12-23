@@ -814,9 +814,10 @@ fn looks_like_credential(value: &str) -> bool {
 const PERSONS_ENTRY: &str =
     zerocode_core::computer_use_protocol::validate::SecretEntryVerdict::PersonsEntry.as_str();
 
-/// The code a press script answers when a walk nobody is watching reached a
-/// control that says it pays, moves money or deletes (`zcHeldPress`): nothing
-/// was sent to the page.
+/// The code a press script answers when a walk nobody is watching, or a press
+/// behind an act its agent has not read the page since, reached a control that
+/// says it pays, moves money or deletes (`zcHeldPress`): nothing was sent to
+/// the page.
 pub(crate) const HELD_PRESS: &str = "held_press";
 /// How much of what such a control said its refusal repeats.
 const HELD_PRESS_SAID_CHARS: usize = 80;
@@ -828,6 +829,9 @@ pub(crate) const NOT_ONE_NAMED: &str = "not_one_named";
 /// a name that only holds the words is sent back whole.
 const NAMED_LIST_CAP: usize = 12;
 const NAMED_LABEL_CHARS: usize = 200;
+/// The most controls beside plain words a press on them names: past these the
+/// words stand among many things, and none of them is what the words do.
+const NAMED_NEAR_CAP: usize = 3;
 
 pub(crate) fn page_failure(reply: &serde_json::Value) -> String {
     match reply
@@ -845,16 +849,26 @@ pub(crate) fn page_failure(reply: &serde_json::Value) -> String {
             // What the control said is the page's own words: shown by the
             // card's rule, and beside the kind the gate read it as.
             let word = |key: &str| reply.get(key).and_then(serde_json::Value::as_str);
+            let unread = crate::computer_use::confirm::unread().is_some();
             let kind = match word("kind").and_then(zerocode_core::computer_use::ConfirmKind::parse)
             {
                 Some(zerocode_core::computer_use::ConfirmKind::Payment) => "결제",
                 Some(zerocode_core::computer_use::ConfirmKind::Transfer) => "이체",
                 Some(zerocode_core::computer_use::ConfirmKind::Delete) => "삭제",
+                None if unread => "전송 · 제출",
                 None => "결제 · 이체 · 삭제",
             };
+            let said = zerocode_core::card_words::shown(
+                word("said").unwrap_or_default(),
+                HELD_PRESS_SAID_CHARS,
+            );
+            if unread {
+                return format!(
+                    "「{said}」 단추는 {kind} 누름이라 앞 행동 뒤의 화면을 보기 전에는 누르지 않습니다(같은 명령 안에서 읽은 것은 아직 본 것이 아닙니다) — 화면을 보고 맞으면 이 누름만 따로 보내세요"
+                );
+            }
             return format!(
-                "「{}」 단추는 {kind} 누름이라 누르지 않았습니다 — {}. 사람이 직접 누른 뒤 다음 걸음부터 다시 돌리세요",
-                zerocode_core::card_words::shown(word("said").unwrap_or_default(), HELD_PRESS_SAID_CHARS),
+                "「{said}」 단추는 {kind} 누름이라 누르지 않았습니다 — {}. 사람이 직접 누른 뒤 다음 걸음부터 다시 돌리세요",
                 zerocode_core::computer_use::WALK_HELD_PRESS_SAID
             );
         }
@@ -1102,6 +1116,8 @@ const zcEncode = (answer, cap = zcEncodeCap) => {
     const seen = new WeakSet();
     const encoded = JSON.stringify(answer, function(key, value) {
       if (key && zcSensitive(key)) return "[redacted]";
+      // A list as it stands, not as a page's library taught it to write itself.
+      if (Array.isArray(this[key])) value = this[key];
       if (typeof value === "bigint") return { type: "bigint", value: String(value) };
       if (typeof value === "function" || typeof value === "symbol") {
         return { type: typeof value };
@@ -1203,6 +1219,8 @@ const zcSaid = (el) => {
   };
   return read(el);
 };
+// A control's words as those of the table are looked for in them (`guarded::folded`).
+const zcFolded = (words) => ` ${words.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim()} `;
 // A walk nobody is watching makes no press that pays, moves money or deletes.
 // `held` is sent only with such a walk's presses: the confirmation gate's
 // rows of words, each with its kind. What the control says of itself — its
@@ -1224,7 +1242,7 @@ const zcHeldPress = (element, held) => {
     named(control, "aria-label"), named(control, "title"), named(control, "alt"),
     ...pictures.map((part) => named(part, "alt") || named(part, "aria-label")),
   ].filter((words) => typeof words === "string").join(" ").replace(/\s+/g, " ").trim();
-  const folded = said.toLowerCase();
+  const folded = zcFolded(said);
   const row = held.find((one) => one.words.some((word) => folded.includes(word)));
   return row ? zcEncode({ ok: false, code: "held_press", kind: row.kind, said: said.slice(0, 80) }) : null;
 };
@@ -2859,6 +2877,7 @@ fn settle_agent_popup(
                 close_unclaimed_popup(&queued, &popup.label);
                 return;
             }
+            note_new_tab(&popup.opener, &popup.label);
             let term = owner.and_then(crate::hooks::term_of_pane_key);
             let _ = queued.emit_to(
                 "main",
@@ -3469,7 +3488,8 @@ pub(crate) fn find_tally(answer: &serde_json::Value) -> Option<serde_json::Value
 const BROWSER_COUNT_BODY: &str = r#"
 const fold = (words) => String(words || "").replace(/\s+/g, " ").toLowerCase();
 const asked = fold(request.text).trim();
-const count = asked ? zcShown(document.body || document.documentElement).reduce((sum, text) => sum + fold(text).split(asked).length - 1, 0) : 0;
+let count = 0;
+if (asked) for (const text of zcShown(document.body || document.documentElement)) count += fold(text).split(asked).length - 1;
 return zcEncode({ ok: true, value: { count, index: 0 } });
 "#;
 
@@ -5068,10 +5088,25 @@ const zcNamed = (request) => {
   };
   const to = those.length > 1 && leads(those[0]), same = to && those.every((one) => leads(one) === to);
   const { nth } = request;
+  // A name too long to tell whole says that it is cut.
+  const name = (el) => {
+    const whole = zcWords(zcMarkName(el), Infinity);
+    return whole.length > request.labelCap ? zcCut(whole, request.labelCap) + "…" : whole;
+  };
+  // Plain words may do nothing, and a control beside them what they say (a fold's title): the few of the smallest box
+  // around them that holds any.
+  const nearest = (el) => {
+    for (let at = el; at && !/^(html|body)$/i.test(at.tagName); at = zcAround(at)) {
+      const some = [...at.querySelectorAll(kinds)].filter((each) => !typed(each) && zcMarkName(each) && zcInReach(each));
+      if (some.length) return some.length > request.nearCap ? [] : some.map(name);
+    }
+    return [];
+  };
   const one = nth ? list[nth - 1] : those.length === 1 || same ? those.find((each) => each.top) || those[0] : null;
   if (one && (nth || one.control || !holds.length)) {
     return { element: one.press, own: [one.key, ...(one.key.labels || [])], meant: [...one.meant],
-      told: { epoch: zcEpoch(), control: one.control, others: list.length - (nth ? 1 : those.length) } };
+      told: { epoch: zcEpoch(), control: one.control, others: list.length - (nth ? 1 : those.length),
+        ...(one.control ? {} : { beside: nearest(one.press) }) } };
   }
   // Each is told with the words of its card: the last element around it that holds no other of its kind.
   const card = ({ press, control }) => {
@@ -5079,11 +5114,6 @@ const zcNamed = (request) => {
     let held = press;
     for (let at = zcAround(held); at && !/^(html|body)$/i.test(at.tagName) && !others.some((other) => zcStandsIn(other, at)); at = zcAround(at)) held = at;
     return zcShown(held).join(" ");
-  };
-  // A name too long to tell whole says that it is cut.
-  const name = (el) => {
-    const whole = zcWords(zcMarkName(el), Infinity);
-    return whole.length > request.labelCap ? zcCut(whole, request.labelCap) + "…" : whole;
   };
   const told = (press, control, beside) => ({ role: zcWords(zcMarkRole(press) || (control ? "" : "text"), request.labelCap),
     label: name(press), beside: zcKey(beside) === want ? "" : zcWords(beside, request.besideCap) });
@@ -5993,6 +6023,7 @@ pub(crate) async fn automate_click_named(
                 "plainWordCap": BROWSER_PLAIN_WORD_CAP,
                 "labelCap": NAMED_LABEL_CHARS,
                 "listCap": NAMED_LIST_CAP,
+                "nearCap": NAMED_NEAR_CAP,
                 "watch": settle_watch(),
             }});
             let helpers = format!(
@@ -6006,7 +6037,7 @@ pub(crate) async fn automate_click_named(
             }
             let value = input_value(reply)?;
             let epoch = value["epoch"].as_str().unwrap_or_default().to_string();
-            let beside = named_beside(&value, near.is_some() || nth.is_some());
+            let beside = named_beside(label, words, &value, near.is_some() || nth.is_some());
             let mut report = press_report(&pane, value)?;
             report.settle = Some(settle_after_press(&pane, &epoch, report.pressed_at).await);
             if let Some(limitation) = &mut report.limitation {
@@ -6020,8 +6051,16 @@ pub(crate) async fn automate_click_named(
 
 /// What a press by words says beside its report: that the words were no
 /// control, and that the same words stand elsewhere too — unless the caller
-/// chose among them.
-pub(crate) fn named_beside(value: &serde_json::Value, chosen: bool) -> String {
+/// chose among them. The controls that stand beside such words are named in
+/// the page's fence, with the press that takes one: a fold opens by its
+/// button, not by its title.
+pub(crate) fn named_beside(
+    label: &str,
+    words: &str,
+    value: &serde_json::Value,
+    chosen: bool,
+) -> String {
+    use zerocode_core::agent_browser::{BROWSER_CLI, CLICK_NEAR_FLAG, CLICK_TEXT_FLAG};
     let plain = match value["control"].as_bool() {
         Some(false) => " — 버튼이나 링크가 아닌 글을 눌렀습니다",
         _ => "",
@@ -6032,7 +6071,18 @@ pub(crate) fn named_beside(value: &serde_json::Value, chosen: bool) -> String {
         }
         _ => String::new(),
     };
-    format!("{plain}{others}")
+    let names: Vec<&str> = value["beside"].as_array().map_or_else(Vec::new, |names| {
+        names.iter().filter_map(serde_json::Value::as_str).collect()
+    });
+    let nearest = if names.is_empty() {
+        String::new()
+    } else {
+        format!(
+            ". 바뀐 것이 없으면 곁의 버튼·링크를 누르세요: {BROWSER_CLI} click {label} {CLICK_TEXT_FLAG} <아래 이름> {CLICK_NEAR_FLAG} \"{words}\"\n{}",
+            zerocode_core::untrusted::fence(label, &names.join("\n"), usize::MAX).trim_end()
+        )
+    };
+    format!("{plain}{others}{nearest}")
 }
 
 /// Why words pressed nothing, and what the page showed for them — its own
@@ -6296,36 +6346,208 @@ return zcEncode({ ok: true, value: { now: Date.now(), born, asked,
 /// passes until it answers.
 type Act = (u64, u64);
 
-/// Each tab's last act, until a look has waited out what it set off.
-fn last_acts() -> &'static std::sync::Mutex<std::collections::HashMap<String, Act>> {
-    static ACTS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, Act>>> =
+/// What the acts on a tab since its agent last read it may have done to the
+/// page that was read, the least first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Unread {
+    /// They wrote in its fields.
+    Written,
+    /// The last of them may be leaving it for another, or for another state of
+    /// the same.
+    Leaving,
+    /// One before the last may have left it.
+    Left,
+}
+
+impl Unread {
+    /// What stands unread once `verb` was done behind what stood `before` it.
+    pub(crate) fn after(verb: &str, before: Option<Self>) -> Self {
+        match (verb, before) {
+            ("type" | "fill", None | Some(Self::Written)) => Self::Written,
+            ("type" | "fill", _) => Self::Left,
+            _ => Self::Leaving,
+        }
+    }
+}
+
+/// What was done on a tab, as far as its agent has not read it.
+#[derive(Clone, Copy, Default)]
+struct Acts {
+    /// The last act, until a look has waited out what it set off.
+    last: Option<Act>,
+    /// What stands unread, until an answer shows the page.
+    unread: Option<Unread>,
+    /// What the rest of a line (`a; b; c`) was written without having read, and
+    /// when that line had its last answer: none yet to the command that runs.
+    line: Option<(Unread, Option<tokio::time::Instant>)>,
+}
+
+impl Acts {
+    /// What the line that a command coming now stands in has not read.
+    fn in_line(&self) -> Option<Unread> {
+        let (unread, answered) = self.line?;
+        answered
+            .is_none_or(|answered| answered.elapsed() < BROWSER_SAME_LINE)
+            .then_some(unread)
+    }
+}
+
+/// Each tab's.
+fn acts_on_tabs() -> std::sync::MutexGuard<'static, std::collections::HashMap<String, Acts>> {
+    static ACTS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, Acts>>> =
         std::sync::OnceLock::new();
     ACTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Leave an act for the tab's next look to wait for.
-pub(crate) fn note_act(label: &str, act: Act) {
-    last_acts()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(label.to_string(), act);
+pub(crate) fn note_act(label: &str, act: Act, unread: Unread) {
+    let mut tabs = acts_on_tabs();
+    let acts = tabs.entry(label.to_string()).or_default();
+    (acts.last, acts.unread) = (Some(act), Some(unread));
+}
+
+fn noted(label: &str) -> Option<Acts> {
+    acts_on_tabs().get(label).copied()
 }
 
 /// The act that no look has waited out yet.
 pub(crate) fn last_act(label: &str) -> Option<Act> {
-    last_acts()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(label)
-        .copied()
+    noted(label)?.last
 }
+
+/// What stands unread on the tab; `None` once its agent was shown the page.
+pub(crate) fn unread_since(label: &str) -> Option<Unread> {
+    noted(label)?.unread
+}
+
+/// A command that comes this soon after an answer was written before that
+/// answer was read, as the next of its line is: of 25,675 turns the quickest
+/// began 0.80 s after the answer it goes on from (seven models, 14 days of
+/// records, 2026-12-23).
+pub(crate) const BROWSER_SAME_LINE: Duration = Duration::from_millis(700);
+
+/// What the command coming now was written without having read: what stands
+/// unread, or what was shown or refused in the line it stands in.
+pub(crate) fn unseen_since(label: &str) -> Option<Unread> {
+    let acts = noted(label)?;
+    acts.unread.max(acts.in_line())
+}
+
+/// A command inside a line, which stands while it runs and goes on from its
+/// answer, however long that took (a `wait`, a look at a slow page).
+pub(crate) struct OfLine(String);
+
+pub(crate) fn of_line(label: &str) -> Option<OfLine> {
+    let mut tabs = acts_on_tabs();
+    let acts = tabs.get_mut(label)?;
+    acts.line = Some((acts.in_line()?, None));
+    Some(OfLine(label.to_string()))
+}
+
+impl Drop for OfLine {
+    fn drop(&mut self) {
+        if let Some(acts) = acts_on_tabs().get_mut(&self.0)
+            && let Some((_, answered)) = &mut acts.line
+        {
+            *answered = Some(tokio::time::Instant::now());
+        }
+    }
+}
+
+/// The most an act waits for the page the act before it may be bringing: with
+/// the longest act behind it, inside what the bridge waits for an answer.
+pub(crate) const BROWSER_TURN_WAIT: Duration = Duration::from_secs(2);
 
 /// `act` was waited out. One sent meanwhile is the next look's.
 pub(crate) fn waited_for(label: &str, act: Act) {
-    last_acts()
+    if let Some(acts) = acts_on_tabs().get_mut(label)
+        && acts.last == Some(act)
+    {
+        acts.last = None;
+    }
+}
+
+/// An answer shows the tab's agent its page: the one its last act brought, or
+/// one from before it where that act was sent while the look stood.
+pub(crate) fn shown(label: &str) {
+    if let Some(acts) = acts_on_tabs().get_mut(label)
+        && acts.last.is_none()
+    {
+        let unseen = acts.unread.take().max(acts.in_line());
+        acts.line = unseen.map(|unread| (unread, Some(tokio::time::Instant::now())));
+    }
+}
+
+/// The rest of a line (`a; b; c`) was written for another page than the one
+/// that stands: an act on the tab was refused, or done in part, or was of a
+/// kind that no look waits for.
+pub(crate) fn line_unread(label: &str) {
+    let mut tabs = acts_on_tabs();
+    let acts = tabs.entry(label.to_string()).or_default();
+    acts.line = Some((Unread::Left, Some(tokio::time::Instant::now())));
+}
+
+/// The tabs that each tab's page has opened, until an answer there names them.
+fn new_tabs() -> std::sync::MutexGuard<'static, std::collections::HashMap<String, Vec<String>>> {
+    static TABS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, Vec<String>>>,
+    > = std::sync::OnceLock::new();
+    TABS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .retain(|tab, last| tab != label || *last != act);
+}
+
+/// The page of `opener` has opened `tab`. Nobody has read its page, which may
+/// still be coming: it stands as one its agent has just acted on.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn note_new_tab(opener: &str, tab: &str) {
+    let now = epoch_ms_now().unsigned_abs();
+    note_act(tab, (now, now), Unread::Leaving);
+    let mut tabs = new_tabs();
+    tabs.entry(opener.to_string())
+        .or_default()
+        .push(tab.to_string());
+}
+
+/// The tabs its page has opened, for an answer to name once: those that have
+/// closed since are nobody's to read.
+pub(crate) fn take_new_tabs(opener: &str, stands: impl Fn(&str) -> bool) -> Vec<String> {
+    let mut tabs = new_tabs().remove(opener).unwrap_or_default();
+    tabs.retain(|tab| stands(tab));
+    tabs
+}
+
+/// The most a press waits for the tab its page is opening.
+pub(crate) const BROWSER_NEW_TAB_WAIT: Duration = Duration::from_secs(1);
+
+pub(crate) async fn stand_while(coming: impl Fn() -> bool) {
+    let until = tokio::time::Instant::now() + BROWSER_NEW_TAB_WAIT;
+    while coming() && tokio::time::Instant::now() < until {
+        tokio::time::sleep_until((tokio::time::Instant::now() + BROWSER_WAIT_POLL).min(until))
+            .await;
+    }
+}
+
+/// Stand until a tab that the page of `label` is opening has its place, so that
+/// the press's answer names one that can be read. Its coming moves this tab: a
+/// look sent before that is refused.
+pub(crate) async fn await_new_tab(state: &AppState, label: &str) {
+    stand_while(|| {
+        let asked = state
+            .shell_runtime()
+            .browser_workspaces
+            .popup_pending(label)
+            .is_ok_and(|pending| pending);
+        let opened = new_tabs().get(label).cloned().unwrap_or_default();
+        asked
+            || opened.iter().any(|tab| {
+                let stands = state.browser_records().contains_key(tab);
+                stands && !state.browser_panes().contains(tab)
+            })
+    })
+    .await;
 }
 
 /// Stand until what the tab's last act set off has come, so that a look sent

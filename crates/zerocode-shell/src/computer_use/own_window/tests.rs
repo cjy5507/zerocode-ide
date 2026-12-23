@@ -150,6 +150,31 @@ fn a_press_whose_point_cannot_be_read_is_refused_closed() {
     assert!(refused.is_none() && reads == 0, "a key");
 }
 
+/// The person answers a question in ZeroCode's own window, which then stands in
+/// front, over the very point they said yes to: the helper brings the app back
+/// before it presses, and asks again whose window is there. A yes that names no
+/// app to bring back changes nothing, and a list that does not come still refuses.
+#[test]
+fn a_press_the_person_said_yes_to_is_left_to_the_helper_which_brings_its_app_back() {
+    let yes = |key: &str, words: &str| json!({ "x": 600, "y": 400, "confirmed": true, key: words });
+    for params in [
+        yes("confirmedTarget", "Pay now"),
+        yes("borrowApp", "iPhone Mirroring"),
+    ] {
+        let (refused, reads) = asked("mouseClick", &params, vec![pointer(), zerocode()]);
+        assert!(refused.is_none() && reads == 1, "{params}");
+        let (unread, _) = asked("mouseClick", &params, Vec::new());
+        assert!(unread.is_some(), "{params}");
+    }
+    for params in [
+        json!({ "x": 600, "y": 400, "confirmed": true }),
+        json!({ "x": 600, "y": 400, "borrowApp": "iPhone Mirroring" }),
+    ] {
+        let (refused, _) = asked("mouseClick", &params, vec![pointer(), zerocode()]);
+        assert!(refused.is_some(), "{params}");
+    }
+}
+
 /// The verbs read for their points are the helper's own (`pointedMethods`
 /// in its dispatch), entry for entry: a verb the helper starts reading a
 /// point of, or a point it renames, fails here before the window's check and

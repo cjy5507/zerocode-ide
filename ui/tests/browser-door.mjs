@@ -188,6 +188,20 @@ await test("a press told the held words leaves a control that says it pays or de
   return `held ${pay.kind}, ${drop.kind}; pressed ${log.slice(before.length)}`;
 });
 
+/* The words a press is held by are looked for as the window looks for them (`guarded::folded`): a phrase split over two
+ * lines or by a hyphen is the phrase, and a word the table writes with spaces around it counts whole. */
+await test("a_held_press_finds_a_split_phrase_and_wire_is_not_wireless", async () => {
+  const told = await browser.newPage();
+  try {
+    await told.setContent("<button id=two>Place<br>order</button><button id=dash>Top-up</button><button id=wire>Wire</button><button id=less>Wireless headphones</button>");
+    const held = [{ kind: "payment", words: ["place order", "top up"] }, { kind: "transfer", words: [" wire "] }];
+    const said = [];
+    for (const selector of ["#two", "#dash", "#wire", "#less"]) said.push(JSON.parse(await told.evaluate(script({ selector, held }, CLICK_BODY))).kind ?? "pressed");
+    assert(said.join() === "payment,payment,transfer,pressed", "what each is held by", said);
+    return said.join(" ");
+  } finally { await told.close(); }
+});
+
 /* A Flow asks the same question after its page changes. Reusing detached
  * highlight nodes must not turn yesterday's answer into today's oracle. */
 async function findFixture(runCase) {
@@ -4109,6 +4123,97 @@ await test("a_read_and_a_count_answer_the_text_inside_frames_and_shadow_roots", 
     assert((await evalJson(shown, twin.readScript("p"))).value.text === "Outer words", "a plain paragraph is read as it was");
     return said.replace(/\s+/g, " ");
   } finally { await shown.close(); }
+});
+
+/* What a page shows besides its text — the fields to write in, and the buttons and links that are a picture — cost an
+ * agent a look of its own each time (15 of 144 turns, 2026-12-23). A read of the whole page tells them: a field by the
+ * handle `type` and `fill` take, a button by the name a press by words takes. */
+await test("a_read_tells_the_fields_and_the_buttons_that_show_no_words", async () => {
+  const shown = await browser.newPage({ viewport: { width: 900, height: 700 } });
+  const icon = `src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16'/%3E"`;
+  try {
+    await shown.setContent(`<!doctype html><title>Album</title>
+      <button aria-label="Menu"><svg width="16" height="16"></svg></button>
+      <form onsubmit="return false"><input id="q" type="search" placeholder="Search..."><input id="pw" type="password" value="s3cret"><input type="submit" value="Go"></form>
+      <label><input type="checkbox" id="all"> Every room</label> <input id="n" role="spinbutton" value="3">
+      <ul>${["Mount Geumgang", "River Han"].map((name) => `<li><a href="#${name[0]}"><img ${icon} alt="${name}"></a><p>${name}</p><button title="Share"><img ${icon}></button></li>`).join("")}</ul>
+      <a href="#more">Read more</a> <button><svg width="16" height="16"></svg></button>
+      <a href="#prev" style="display:none"><img ${icon} alt="Previous"></a>
+      <a href="#next"><img ${icon} alt="Next"></a> <a href="#last"><img ${icon} alt="Last page"></a>
+      <x-deep></x-deep>
+      <script>document.querySelector("x-deep").attachShadow({ mode: "open" }).innerHTML = "<button aria-label='Deep'><svg width=16 height=16></svg></button>";
+        window.heard = []; for (const root of [document, document.querySelector("x-deep").shadowRoot]) root.addEventListener("click", (event) => { const at = event.composedPath()[0].closest("a, button, input"); if (at) heard.push(at.getAttribute("aria-label") || at.value || (at.querySelector("img") || {}).alt); event.preventDefault(); }, true);</script>`);
+    const answer = await evalJson(shown, twin.asideScript());
+    assert(answer.ok, "the read's second look was refused", answer);
+    const { fields, wordless, fingerprint, actions } = answer.value;
+    // The form it tells of is the one `fields` reads, so that a fill with its handles can be held to it.
+    const asked = (await evalJson(shown, twin.fieldsScript())).value;
+    assert(fingerprint && JSON.stringify([fingerprint, actions]) === JSON.stringify([asked.fingerprint, asked.actions]), "the form told of is not the one `fields` reads", { fingerprint, actions, asked });
+    const kinds = fields.filter(({ handle }) => handle !== "#n").map((field) => [field.handle, field.kind]);
+    assert(kinds.length === fields.length - 1 && JSON.stringify(kinds) === JSON.stringify([["#q", "search"], ["#pw", "password"], ["#all", "checkbox"]]), "the fields", fields);
+    assert(!JSON.stringify(answer).includes("s3cret"), "a secret left its page", fields);
+    const said = wordless.map(({ name, times }) => `${name} ${times}`);
+    assert(JSON.stringify(said) === JSON.stringify(["Menu 1", "Go 1", "Mount Geumgang 1", "Share 2", "River Han 1", "Next 1", "Last page 1", "Deep 1"]), "the buttons that show no words", said);
+    // Each one told is one the press by words takes by that name.
+    for (const name of ["Menu", "Go", "Next", "Last page", "Deep"]) {
+      const pressed = await evalJson(shown, twin.namedScript({ words: name }));
+      const heard = await shown.evaluate(() => window.heard.splice(0));
+      assert(pressed.ok && heard.length && heard.every((one) => one === name), `「${name}」 was told and not pressed`, { pressed, heard });
+    }
+    // A switch or a tab made of a box shows no words either; a plain box is a field.
+    await shown.setContent(`<!doctype html><title>Settings</title><input type="checkbox" role="switch" aria-label="Dark mode">
+      <input type="radio" name="day" role="tab" aria-label="Today"><input type="checkbox" aria-label="Every room">`);
+    const made = (await evalJson(shown, twin.asideScript())).value.wordless.map(({ name }) => name);
+    assert(JSON.stringify(made) === JSON.stringify(["Dark mode", "Today"]), "a switch and a tab made of a box", made);
+    return said.join(" · ");
+  } finally { await shown.close(); }
+});
+
+/* A title whose fold opens by a button beside it was pressed in vain, and the agent read the help twice to learn how to
+ * press the button (a small-body database, 2026-12-23): a press on plain words names the few controls of the smallest
+ * box around them, and none where there are many — a paragraph's links are not what its words do. */
+await test("a_press_on_plain_words_names_the_control_beside_them", async () => {
+  const folds = await browser.newPage({ viewport: { width: 900, height: 700 } });
+  try {
+    await folds.setContent(`<!doctype html><title>folds</title>
+      ${["Orbit", "Discovery"].map((name) => `<section><div><h4>${name}</h4><button>[show]</button></div><p>${name} folded</p></section>`).join("")}
+      <p id="prose">Prose with <a href="#1">one</a> <a href="#2">two</a> <a href="#3">three</a> <a href="#4">four</a></p>
+      <div><span>Alone</span></div>`);
+    const beside = async (words) => { const answer = await evalJson(folds, twin.namedScript({ words })); assert(answer.ok, `「${words}」 was refused`, answer); return answer.value.beside; };
+    assert(JSON.stringify(await beside("Discovery")) === '["[show]"]', "the fold's button is not named", await beside("Discovery"));
+    assert(JSON.stringify(await beside("Prose with")) === "[]", "a paragraph's links were named", await beside("Prose with"));
+    assert(JSON.stringify(await beside("Alone")) === "[]", "the whole page was read as what stands beside", await beside("Alone"));
+    // A press on a control says nothing of the others.
+    assert((await beside("one")) === undefined, "a link's press named what stands beside it");
+    // What it names is pressed by the words that were pressed in vain.
+    const pressed = await evalJson(folds, twin.namedScript({ words: "[show]", near: "Discovery" }));
+    assert(pressed.ok && pressed.value.control, "the button named was not pressed", pressed);
+    return "the fold's own button";
+  } finally { await folds.close(); }
+});
+
+/* A library of 2008 that shops still load teaches every list to write itself, as words (Prototype.js 1.6): the marks and
+ * the form of such a page came back as words, and nothing on it could be pressed or filled (a bookshop's first page,
+ * 2026-12-23). */
+await test("a_page_whose_library_writes_lists_as_words_is_read_and_pressed_as_any", async () => {
+  const shop = await browser.newPage({ viewport: { width: 900, height: 700 } });
+  try {
+    await shop.setContent(`<!doctype html><title>Shop</title><form onsubmit="return false"><input id="q" type="search"><button id="go">Find</button></form>
+      <p>One book</p><p>Two books</p>
+      <script>Array.prototype.toJSON = function () { return "[" + this.map((one) => JSON.stringify(one)).join(", ") + "]"; };
+        Array.prototype.reduce = function () { return this.length > 1 ? this : this[0]; };
+        window.pressed = 0; document.getElementById("go").addEventListener("click", () => { window.pressed += 1; });</script>`);
+    const marks = await evalJson(shop, twin.marksScript());
+    assert(marks.ok && Array.isArray(marks.value.faces) && marks.value.faces.length === 2, "the marks came as words", marks);
+    const form = await evalJson(shop, twin.fieldsScript());
+    assert(form.ok && Array.isArray(form.value.fields) && form.value.fields[0].handle === "#q", "the form came as words", form);
+    const count = await evalJson(shop, twin.countScript("book"));
+    assert(count.ok && count.value.count === 2, "the words were not counted", count);
+    const press = await evalJson(shop, twin.namedScript({ words: "Find" }));
+    assert(press.ok && await shop.evaluate(() => window.pressed) === 1, "the press did not go", press);
+    assert(await shop.evaluate(() => typeof Array.prototype.toJSON) === "function", "the page lost what its library taught it");
+    return `${marks.value.faces.length} marks, ${form.value.fields.length} field`;
+  } finally { await shop.close(); }
 });
 
 /* A page whose content stands in a box or a frame of its own has nowhere to scroll itself, and a page's scroll moved

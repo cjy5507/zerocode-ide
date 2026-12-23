@@ -513,6 +513,14 @@ pub fn recipe_landing_box(x: f64, y: f64) -> [f64; 4] {
 #[must_use]
 pub fn recipe_saved_step(argv: &[String], refusal: Option<&Value>) -> (Vec<String>, bool) {
     let mut words = recipe_saved_words(argv);
+    // The file a look's picture went to was that day's.
+    let looks = words
+        .first()
+        .and_then(|verb| verb_method(verb))
+        .is_some_and(|method| RECIPE_SKIPPED.contains(&method));
+    if looks && let Some(at) = words.iter().position(|word| word == "--out") {
+        words.drain(at..words.len().min(at + 2));
+    }
     // A walk that stopped at the person's step leaves that line: it did not
     // fail — it was theirs.
     if refusal
@@ -1813,6 +1821,14 @@ mod tests {
         assert_eq!(
             handed("element_not_found", "gone"),
             (words(&["mouse-click", "--x", "1", "--y", "2"]), false)
+        );
+        assert_eq!(
+            recipe_saved_step(
+                &words(&["screenshot", "--out", "a.png", "--display", "2"]),
+                None
+            ),
+            (words(&["screenshot", "--display", "2"]), false),
+            "a look's picture went to a file of its own day"
         );
         assert_eq!(
             recipe_saved_words(&words(&[

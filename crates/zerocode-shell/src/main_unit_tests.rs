@@ -6786,6 +6786,34 @@ mod browser_dispatch_outcome_tests {
         assert_eq!(modes(&workspaces), [Mode::Agent; 2]);
     }
 
+    /// Not one field of it is on the page: nothing was written, so it is
+    /// refused as an act never sent, and its chain shows the page it stopped at.
+    #[test]
+    fn a_fill_that_found_none_of_its_fields_was_never_sent() {
+        use zerocode_core::browser_form::{FillReport, FillResult, FillStatus};
+        let filled = |statuses: &[FillStatus], settled| {
+            let results = statuses.iter().map(|status| FillResult {
+                status: *status,
+                ..FillResult::default()
+            });
+            let report = FillReport {
+                results: results.collect(),
+                settled,
+                ..FillReport::default()
+            };
+            let mut dispatched = Dispatch::Uncertain;
+            let answer = fill_answer(&mut dispatched, "browser-1", &report);
+            assert_eq!(answer.exit_code, 1, "{statuses:?}");
+            dispatched
+        };
+        let gone = FillStatus::NotFound;
+        assert_eq!(filled(&[gone, gone], false), Dispatch::NotSent);
+        assert_eq!(filled(&[gone, gone], true), Dispatch::Completed, "a pass of it wrote");
+        for written in [FillStatus::Mismatch, FillStatus::NoOption, FillStatus::Set] {
+            assert_eq!(filled(&[written, gone], false), Dispatch::Completed, "{written:?}");
+        }
+    }
+
     #[test]
     fn a_fill_with_replaced_or_unread_field_stays_uncertain_and_pauses_its_tab() {
         use zerocode_core::browser_form::{FillReport, FillResult, FillStatus, FormValue};
@@ -24728,9 +24756,160 @@ fn update_prefs_row_defaults_patches_and_normalizes() {
 /// answer says how long it held and whether the table capped it.
 pub(crate) mod computer_desktop_wait {
     use crate::agent_tools_runtime::{
-        answer_computer_command as answer_computer_command_with_window, desktop_run,
+        answer_computer_command as answer_computer_command_with_window, computer_pretty,
+        desktop_run, said_envelope,
     };
-    use zerocode_core::computer_use::{ComputerCommand, batch_deadline_ms, batch_steps};
+    use zerocode_core::computer_use::{
+        ComputerCommand, ComputerMethod, batch_deadline_ms, batch_steps,
+    };
+
+    /// A look without `--json` says in words what its picture cannot: which
+    /// file it is and how its pixels lie on the screen, what changed, the words
+    /// that were read and the numbers put on it. The tree is `get-app-state`'s.
+    #[test]
+    fn a_look_without_json_says_its_picture_and_what_was_asked_of_it() {
+        let look = serde_json::json!({
+            "screenshot": { "path": "/tmp/look-1.png", "width": 1280, "height": 831, "scale": 0.5 },
+            "origin": { "x": 10.0, "y": 20.0 },
+            "tree": { "text": "0 window\n1 button Save", "elementCount": 2 },
+            "text": [{ "text": "Save all", "x": 100.0, "y": 40.0, "width": 60.0, "height": 20.0 }],
+            "changed": [{ "x": 1.0, "y": 2.0, "width": 30.0, "height": 4.0 }],
+            "changedShare": 0.031,
+            "marks": { "lookId": "L7", "omitted": 4, "items": [
+                { "mark": 3, "role": "button", "label": "Save", "centerX": 130.0, "centerY": 50.0 },
+            ] },
+        });
+        assert_eq!(
+            computer_pretty(ComputerMethod::Observe, &look),
+            "Screenshot: /tmp/look-1.png (origin 10,20 scale 0.5)\n\
+             changed: 3.1% — 1,2 30x4\n\
+             read, each at its middle:\n130,50 Save all\n\
+             lookId: L7\n3 button Save @130,50\n\
+             omitted: 4 (use find or scroll)\n\
+             tree: 2 elements (get-app-state prints it)"
+        );
+        let still = serde_json::json!({
+            "screenshot": { "path": "/tmp/look-2.png", "scale": 1.0 }, "changed": [], "changedShare": 0.0,
+        });
+        assert_eq!(
+            computer_pretty(ComputerMethod::Screenshot, &still),
+            "Screenshot: /tmp/look-2.png (origin 0,0 scale 1)\nchanged: nothing"
+        );
+        let mut blind =
+            serde_json::json!({ "screenshot": null, "screenshotStatus": { "state": "failed" } });
+        assert_eq!(
+            computer_pretty(ComputerMethod::Observe, &blind),
+            "no picture: {\"state\":\"failed\"}"
+        );
+        blind["snapshot"] = serde_json::json!({ "treeText": "0 window" });
+        assert_eq!(
+            computer_pretty(ComputerMethod::GetAppState, &blind),
+            "0 window\nno picture: {\"state\":\"failed\"}"
+        );
+        blind["screenshotStatus"]["state"] = "skipped".into();
+        assert_eq!(
+            computer_pretty(ComputerMethod::GetAppState, &blind),
+            "0 window",
+            "a picture nobody asked for is not missed"
+        );
+    }
+
+    /// A comparison with no earlier look is unknown, never "nothing changed".
+    #[test]
+    fn a_first_look_asked_what_changed_says_it_cannot_tell() {
+        let look = serde_json::json!({
+            "screenshot": { "path": "/tmp/look-1.png", "scale": 1.0 }, "changed": null,
+        });
+        let said = |argv: &[&str]| {
+            let command = zerocode_core::computer_use::parse_command(&words(argv)).expect("a look");
+            said_envelope(&command, look.clone()).stdout
+        };
+        let picture = "Screenshot: /tmp/look-1.png (origin 0,0 scale 1)\n";
+        assert_eq!(
+            said(&["observe", "--app", "Safari", "--diff"]),
+            format!(
+                "{picture}changed: unknown (nothing to compare it with; look again with --diff)\n"
+            )
+        );
+        assert_eq!(said(&["observe", "--app", "Safari"]), picture);
+    }
+
+    /// Every look has a new name, so that no earlier picture is opened as the
+    /// new one and no file of the person's is written over: a look told a file
+    /// that is there, or a folder that is not, is refused before anything looks.
+    #[test]
+    fn a_look_told_a_file_it_cannot_make_is_refused() {
+        let folder = tempfile::tempdir().unwrap();
+        let kept = folder.path().join("kept.png");
+        std::fs::write(&kept, b"the person's").unwrap();
+        let looked = std::rc::Rc::new(std::cell::Cell::new(0));
+        let looks = std::rc::Rc::clone(&looked);
+        let _helper = crate::computer_use::test_helper::stand(move |_, _| {
+            looks.set(looks.get() + 1);
+            Ok(serde_json::json!({ "stopped": false }))
+        });
+        for out in [&kept, &folder.path().join("gone").join("look.png")] {
+            let answer = answer_computer_command(&words(&[
+                "screenshot",
+                "--out",
+                out.to_str().unwrap(),
+                "--json",
+            ]));
+            let said = envelope(&answer);
+            assert_eq!(said["error"]["code"], "invalid_argument", "{said}");
+        }
+        assert_eq!(looked.get(), 0, "refused before anything looks");
+        assert_eq!(std::fs::read(&kept).unwrap(), b"the person's");
+    }
+
+    /// A look's picture lands in the file its caller named, and the helper
+    /// never hears of the file.
+    #[test]
+    fn a_looks_picture_lands_in_the_file_its_caller_named() {
+        use base64::Engine as _;
+        const PICTURE: &[u8] = b"\x89PNG\r\n\x1a\nnot really";
+        let _hand = ONE_HAND
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::computer_use::guard::lift();
+        let looked = std::rc::Rc::new(std::cell::RefCell::new(Vec::<serde_json::Value>::new()));
+        let looks = std::rc::Rc::clone(&looked);
+        let _helper = crate::computer_use::test_helper::stand(move |method, params| {
+            if method != "getAppState" {
+                return Ok(serde_json::json!({ "stopped": false }));
+            }
+            looks.borrow_mut().push(params.clone());
+            Ok(serde_json::json!({
+                "snapshot": {
+                    "id": "fixture-snapshot",
+                    "app": { "name": "Fixture", "bundleId": "dev.zerocode.fixture", "pid": 4242 },
+                    "treeText": "0 window",
+                    "elementCount": 1,
+                },
+                "screenshot": {
+                    "data": base64::engine::general_purpose::STANDARD.encode(PICTURE),
+                    "format": "png", "width": 4, "height": 4, "scale": 1.0,
+                },
+                "screenshotStatus": { "state": "captured" },
+            }))
+        });
+        let folder = tempfile::tempdir().unwrap();
+        let out = folder.path().join("look.png");
+        let named = out.to_str().unwrap();
+        let answer = answer_computer_command(&words(&[
+            "get-app-state",
+            "--app",
+            "Fixture",
+            "--out",
+            named,
+        ]));
+        assert_eq!(answer.exit_code, 0, "{}", answer.stderr);
+        assert_eq!(answer.stdout, format!("0 window\nScreenshot: {named}\n"));
+        assert_eq!(std::fs::read(&out).unwrap(), PICTURE);
+        let looked = looked.borrow();
+        assert_eq!(looked.len(), 1, "{looked:?}");
+        assert!(looked[0].get("out").is_none(), "{looked:?}");
+    }
 
     fn answer_computer_command(argv: &[String]) -> zerocode_hookd::TeamAnswer {
         answer_computer_command_with_window(
@@ -28165,6 +28344,72 @@ pub(crate) mod computer_desktop_wait {
             presses, 0,
             "a payment the words name never reaches the helper unasked"
         );
+    }
+
+    /// A press on a line the window read off pixels is asked about by any kind
+    /// the person still asks about, by its mark too.
+    #[test]
+    fn a_press_on_a_read_line_is_asked_about_by_every_kind_still_asked() {
+        use crate::agent_tools_runtime::{call_with_confirmation_asker, click_by_words_with_asker};
+        use crate::computer_use::confirm::{self, Asking, Decision, Policy};
+        use serde_json::json;
+        use zerocode_core::computer_use::{ComputerCommand, ComputerMethod, ConfirmKind, parse_command};
+
+        let _hand = ONE_HAND
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let all = Policy::default();
+        let no_payment = Policy {
+            payment: false,
+            ..all
+        };
+        let screen = json!({"source":"ocr", "window":ocr_window(71), "lines":[
+            {"text":"Continue", "x":100, "y":100, "width":80, "height":20},
+            {"text":"Delete payment method", "x":100, "y":200, "width":80, "height":20}
+        ]});
+        for (policy, text, wanted) in [
+            (all, "Continue", None),
+            (all, "Delete payment method", Some(ConfirmKind::Payment)),
+            (no_payment, "Delete payment method", Some(ConfirmKind::Delete)),
+        ] {
+            confirm::set_policy(policy);
+            let command = parse_command(&words(&[
+                "click", "--app", "pid:4243", "--ocr", "--foreground", "--window-index", "0",
+                "--text", text,
+            ]))
+            .unwrap();
+            let mut asked = Vec::new();
+            click_by_words_with_asker(
+                &command,
+                Asking::Person,
+                &mut |method, _| Ok(if method == "readText" { screen.clone() } else { json!({}) }),
+                &mut |kind, label, _| {
+                    asked.push((kind, label.to_owned()));
+                    Decision::Allowed
+                },
+            )
+            .unwrap();
+            let wanted: Vec<_> = wanted.map(|kind| (kind, text.to_owned())).into_iter().collect();
+            assert_eq!(asked, wanted, "{text}");
+        }
+        let mark = ComputerCommand {
+            method: ComputerMethod::Click,
+            params: json!({"app": "pid:4243", "x": 1.0, "y": 1.0, "ocrPin": {"text": "Delete payment method"}}),
+            json: false,
+        };
+        let mut asked = Vec::new();
+        call_with_confirmation_asker(
+            &mark,
+            Asking::Person,
+            &mut |_, _| Ok(json!({})),
+            &mut |kind, label, _| {
+                asked.push((kind, label.to_owned()));
+                Decision::Allowed
+            },
+        )
+        .unwrap();
+        confirm::set_policy(all);
+        assert_eq!(asked, [(ConfirmKind::Delete, "Delete payment method".to_owned())]);
     }
 
     #[test]
@@ -34108,12 +34353,14 @@ mod browser_look_settle_pin {
 
     use super::*;
     use cmd::browser::{
-        BROWSER_MARK_HELPERS, BROWSER_MARKS_BODY, BROWSER_OBSERVE_HELPERS, BROWSER_REMEASURE_BODY,
-        BROWSER_SETTLE_BODY, BrowserLook, CLICK_SAID, CLICK_SAID_KEY, HeldSettle, PAGE_SEND_FAILED,
-        PAGE_TIMED_OUT, SettleReport, arrive_with, held_refusal, hold_settle, input_report,
-        input_said, last_act, look_after_held_settle, look_after_press, look_of, marks_json,
-        marks_lines, note_act, page_failure, pressed_rect, read_parsed, settle_held,
-        settle_later_json, settle_with, take_held_settle, waited_for,
+        BROWSER_MARK_HELPERS, BROWSER_MARKS_BODY, BROWSER_NEW_TAB_WAIT, BROWSER_OBSERVE_HELPERS,
+        BROWSER_REMEASURE_BODY, BROWSER_SAME_LINE, BROWSER_SETTLE_BODY, BrowserLook, CLICK_SAID,
+        CLICK_SAID_KEY, HeldSettle, PAGE_SEND_FAILED, PAGE_TIMED_OUT, SettleReport, Unread,
+        arrive_with, held_refusal, hold_settle, input_report, input_said, last_act, line_unread,
+        look_after_held_settle, look_after_press, look_of, marks_json, marks_lines, note_act,
+        note_new_tab, of_line, page_failure, pressed_rect, read_parsed, settle_held, settle_later_json,
+        settle_with, shown, stand_while, take_held_settle, take_new_tabs, unread_since,
+        unseen_since, waited_for,
     };
     use serde_json::json;
     use std::time::Duration;
@@ -34291,22 +34538,104 @@ mod browser_look_settle_pin {
         );
     }
 
+    /// A command of a chain (`a && b && read`) that is refused stops the chain
+    /// there, and the read at its end is never sent: the refusal is ended with
+    /// what that read would have said, so its agent goes on from the page it
+    /// stopped at. A page that does not answer leaves the refusal alone, and
+    /// what the run's record keeps of either is the refusal.
+    #[test]
+    fn a_chain_that_stops_shows_the_page_it_stopped_at() {
+        let refused = || browser_refused("zerocode-browser: 「담기」 누르지 않았습니다");
+        let read = "제목: 장바구니\n\n비어 있음\nworkspaceRevision: 7\n";
+        let stopped = stopped_and_read(refused(), Some(browser_said(read)));
+        assert_eq!((stopped.exit_code, stopped.stdout.as_str()), (1, ""));
+        let (why, page) = stopped
+            .stderr
+            .split_once(CHAIN_STOPPED_SAID)
+            .expect("the page it stopped at, told from the refusal");
+        assert_eq!(why, "zerocode-browser: 「담기」 누르지 않았습니다\n");
+        assert_eq!(page, format!("\n{read}"), "what the read would have said, whole");
+        assert_eq!(evidence_runtime::kept_refusal(&stopped).as_deref(), Some(why));
+        for unread in [None, Some(browser_refused("zerocode-browser: 답이 없습니다\n"))] {
+            let alone = stopped_and_read(refused(), unread);
+            assert_eq!((alone.exit_code, alone.stderr), (1, refused().stderr));
+        }
+        assert_eq!(evidence_runtime::kept_refusal(&refused()), Some(refused().stderr));
+        assert_eq!(evidence_runtime::kept_refusal(&browser_said("누름\n")), None);
+
+        // Whether an act stands in a chain is asked before the door's own look
+        // for a press by words, which waits the act before it out; what the page
+        // shows is read once the tab is let go of, inside the one budget, and
+        // never into an answer that is one JSON object.
+        let door = block_after(shipped_backend(), "async fn answer_browser_command(");
+        let steps = [
+            ".and_then(|label| cmd::browser::unread_since(label));",
+            "look_for_name(app, argv, pane, expected_revision)",
+            "operation.settle(dispatched)",
+            "dispatched == crate::browser_workspace::Dispatch::NotSent",
+            "!answers_json(argv)",
+            "timeout_at(",
+            "stopped_and_read(",
+        ]
+        .map(|step| door.rfind(step).unwrap_or_else(|| panic!("no {step}")));
+        assert!(steps.is_sorted(), "{steps:?}");
+    }
+
+    /// A read of the whole page asks once more, for what its text leaves out: a
+    /// page slow to say it costs the read a second and no more, and the form it
+    /// tells of is the known one only where one was known.
+    #[test]
+    fn a_read_of_the_whole_page_asks_for_what_its_text_leaves_out() {
+        let door = block_after(shipped_backend(), "async fn dispatch_browser_command(");
+        let read = block_after(door, "(\"read\", 2) | (\"read\", 3) => {");
+        let whole = block_after(read, "if read.selector.is_none() {");
+        assert!(whole.contains("form::read_aside("), "{read}");
+        let aside = block_after(
+            include_str!("cmd/browser/form.rs"),
+            "pub(crate) async fn read_aside(",
+        );
+        assert!(
+            aside.contains("BROWSER_ASIDE_WAIT")
+                && aside.contains("told_of_form(label, &aside)")
+                && !aside.contains("remember_form("),
+            "{aside}"
+        );
+    }
+
     /// An act is waited for by the looks that stand until it is done with,
     /// and by none after them; one sent meanwhile is the next look's.
     #[test]
     fn an_act_is_waited_for_until_a_look_has_waited_it_out() {
         let tab = "browser-arrives";
-        assert_eq!(last_act(tab), None);
-        note_act(tab, (5, 5));
-        note_act(tab, (9, 12));
+        assert_eq!((last_act(tab), unread_since(tab)), (None, None));
+        note_act(tab, (5, 5), Unread::Written);
+        assert_eq!(unread_since(tab), Some(Unread::Written));
+        note_act(tab, (9, 12), Unread::Left);
         waited_for(tab, (5, 5));
         assert_eq!(last_act(tab), Some((9, 12)));
+        assert_eq!(unread_since(tab), Some(Unread::Left));
         waited_for(tab, (9, 12));
-        assert_eq!(last_act(tab), None);
+        assert_eq!(
+            (last_act(tab), unread_since(tab)),
+            (None, Some(Unread::Left)),
+            "waited out, and shown to nobody"
+        );
+        shown(tab);
+        assert_eq!(unread_since(tab), None);
+        // What was written since does not bring back the page an act left, and
+        // the act behind it has no page to wait for.
+        assert_eq!(Unread::after("type", None), Unread::Written);
+        for leaves in ["open", "goto", "click", "press"] {
+            assert_eq!(Unread::after(leaves, None), Unread::Leaving, "{leaves}");
+        }
+        for before in [Unread::Leaving, Unread::Left] {
+            assert_eq!(Unread::after("fill", Some(before)), Unread::Left);
+        }
 
         // The wait stands inside the look's own hold on the tab: a person who
         // takes the tab ends it.
         let door = block_after(shipped_backend(), "async fn answer_browser_command(");
+        let door = &door[door.find("let dispatching = async {").expect("the step")..];
         let steps = [
             "let dispatching = async {",
             "await_last_act(",
@@ -34316,6 +34645,195 @@ mod browser_look_settle_pin {
         ]
         .map(|step| door.find(step).unwrap_or_else(|| panic!("no {step}")));
         assert!(steps.is_sorted(), "{steps:?}");
+    }
+
+    /// One line in four that an agent acts by holds several acts, and most of
+    /// those a look between them (279 and 211 of 1,039, 14 days of records,
+    /// 2026-12-23): it reads none of the answers before the line is done. A
+    /// command that comes sooner after the page was shown than any turn begins
+    /// was written before the page was read, and the door's own look for a press
+    /// by words is shown to nobody.
+    #[tokio::test(start_paused = true)]
+    async fn a_page_shown_in_the_line_a_command_stands_in_is_not_read_yet() {
+        let tab = "browser-one-line";
+        assert_eq!(unseen_since(tab), None, "nothing was done here");
+        note_act(tab, (5, 5), Unread::Leaving);
+        shown(tab);
+        assert_eq!(
+            unread_since(tab),
+            Some(Unread::Leaving),
+            "a page shown before the act was waited out is not the one it brought"
+        );
+        waited_for(tab, (5, 5));
+        shown(tab);
+        assert_eq!(
+            (unread_since(tab), unseen_since(tab)),
+            (None, Some(Unread::Leaving)),
+            "shown, and not read yet"
+        );
+        tokio::time::advance(BROWSER_SAME_LINE).await;
+        assert_eq!(unseen_since(tab), None, "read");
+        note_act(tab, (9, 9), Unread::Written);
+        assert_eq!(unseen_since(tab), Some(Unread::Written));
+        // What is written behind a page shown in the same line stands as written:
+        // the line has not read that page, and the next turn has.
+        note_act(tab, (12, 12), Unread::Leaving);
+        waited_for(tab, (12, 12));
+        shown(tab);
+        note_act(tab, (15, 15), Unread::after("type", unread_since(tab)));
+        assert_eq!(unseen_since(tab), Some(Unread::Leaving), "in its line");
+        tokio::time::advance(BROWSER_SAME_LINE).await;
+        assert_eq!(unseen_since(tab), Some(Unread::Written), "in the next turn");
+
+        let door = block_after(shipped_backend(), "async fn answer_browser_command(");
+        let steps = [
+            "cmd::browser::unseen_since(label)",
+            "look_for_name(app, argv, pane, expected_revision)",
+            "unseen.filter(",
+            "Unread::after(verb, chained)",
+            "operation.finish_observation()",
+            "OWN_LOOK.try_with(",
+            "cmd::browser::shown(label)",
+        ]
+        .map(|step| door.find(step).unwrap_or_else(|| panic!("no {step}")));
+        assert!(steps.is_sorted(), "{steps:?}");
+        let own = block_after(shipped_backend(), "async fn look_for_name(");
+        assert!(own.contains("OWN_LOOK.scope("), "{own}");
+    }
+
+    /// In a line that goes on whatever happens (`a; b; c`: 163 of 321 lines of
+    /// several acts, 14 days of records, 2026-12-23) an act that is refused stops
+    /// nothing. What stands behind it was written as if it had been done, so it
+    /// is held as behind a page nobody read for as long as the line goes on; a
+    /// new turn has read the refusal. So it is behind an act done in part, and
+    /// behind one of a kind that no look waits for.
+    #[tokio::test(start_paused = true)]
+    async fn what_stands_behind_a_refused_act_in_its_line_is_held() {
+        let tab = "browser-undone";
+        let stands = || (last_act(tab), unread_since(tab), unseen_since(tab));
+        let held = (None, None, Some(Unread::Left));
+        line_unread(tab);
+        assert_eq!(stands(), held, "nothing is on its way, and nothing was done");
+        // A `wait` in the line, however long it stands, ends in the line; so does
+        // a look, and the line has not read the page it shows.
+        let wait = of_line(tab);
+        tokio::time::advance(Duration::from_secs(5)).await;
+        drop(wait);
+        assert_eq!(stands(), held, "a wait shows no page");
+        let look = of_line(tab);
+        tokio::time::advance(Duration::from_secs(3)).await;
+        shown(tab);
+        drop(look);
+        assert_eq!(stands(), held, "a page that took its time is not read yet");
+        tokio::time::advance(BROWSER_SAME_LINE).await;
+        drop(of_line(tab));
+        assert_eq!(stands(), (None, None, None), "a new turn has read the refusal");
+
+        // What was done stands for the next turn as what it was: a form written
+        // in part is written, and a press on its way is on its way.
+        for (verb, left) in [("fill", Unread::Written), ("click", Unread::Leaving)] {
+            note_act(tab, (5, 5), Unread::after(verb, None));
+            line_unread(tab);
+            assert_eq!(unseen_since(tab), Some(Unread::Left), "{verb}, in its line");
+            tokio::time::advance(BROWSER_SAME_LINE).await;
+            assert_eq!(unseen_since(tab), Some(left), "{verb}, in the next turn");
+        }
+
+        let door = block_after(shipped_backend(), "async fn answer_browser_command(");
+        for refused in [
+            "own.and_then(|label| cmd::browser::of_line(label))",
+            "return undone(refused);",
+            "return undone(door_refused(argv, &error))",
+            "if answer.exit_code != 0 || !zerocode_core::agent_browser::sets_off(verb) {\n        answer = undone(answer);",
+        ] {
+            assert!(door.contains(refused), "no {refused}");
+        }
+    }
+
+    /// A press whose page opens a new tab was answered without a word of it:
+    /// the read right behind it was refused, as the new tab moves the one it
+    /// came from, and the agent looked for the tab with `tabs` (22 of 466
+    /// presses, 14 days of records, 2026-12-23). The press waits for the tab,
+    /// never past a second, and its answer names it.
+    #[tokio::test(start_paused = true)]
+    async fn a_press_names_the_tab_its_page_opened() {
+        let took = |coming: u64| async move {
+            let began = tokio::time::Instant::now();
+            stand_while(|| began.elapsed() < Duration::from_millis(coming)).await;
+            began.elapsed()
+        };
+        assert_eq!(took(0).await, Duration::ZERO, "no tab is coming");
+        let tab = took(250).await;
+        assert!((250..=350).contains(&tab.as_millis()), "{tab:?}");
+        assert_eq!(took(60_000).await, BROWSER_NEW_TAB_WAIT);
+
+        let opener = "browser-opens";
+        let stands = |tab: &str| tab != "browser-closed";
+        assert!(take_new_tabs(opener, stands).is_empty());
+        for tab in ["browser-7", "browser-closed", "browser-8"] {
+            note_new_tab(opener, tab);
+            assert_eq!(
+                unread_since(tab),
+                Some(Unread::Leaving),
+                "nobody has read {tab}, and its page may still be coming"
+            );
+        }
+        let mut pressed = browser_said("눌렀습니다\nworkspaceRevision: 7\n");
+        name_new_tabs(&mut pressed, &take_new_tabs(opener, stands));
+        let said = pressed.stdout.strip_prefix("눌렀습니다\n").expect("the press first");
+        let named = said.strip_suffix("workspaceRevision: 7\n").expect("the revision last");
+        assert_eq!(named.lines().count(), 2, "{said}");
+        for tab in ["browser-7", "browser-8"] {
+            assert!(named.contains(&format!("zerocode-browser read {tab}")), "{said}");
+        }
+        assert!(take_new_tabs(opener, stands).is_empty(), "named once");
+        let mut refused = browser_refused("zerocode-browser: 옮겨졌습니다\n");
+        name_new_tabs(&mut refused, &["browser-9".to_string()]);
+        assert!(refused.stdout.is_empty() && refused.stderr.ends_with("read browser-9\n"));
+        for (said, object) in [("{\"seen\":true}\n", true), ("{x}\n", false), ("3\n", false)] {
+            assert_eq!(one_object(said), object, "{said}");
+        }
+
+        // It is waited for inside the press, before the tab says which revision
+        // stands, and an answer that is one JSON object stays one.
+        let door = block_after(shipped_backend(), "async fn answer_browser_command(");
+        let steps = [
+            "cmd::browser::note_act(",
+            "cmd::browser::await_new_tab(",
+            "operation.settle(dispatched)",
+            "!answers_json(argv) && !one_object(&answer.stdout)",
+            "name_new_tabs(",
+        ]
+        .map(|step| door.find(step).unwrap_or_else(|| panic!("no {step}")));
+        assert!(steps.is_sorted(), "{steps:?}");
+        let settled = block_after(include_str!("cmd/browser.rs"), "fn settle_agent_popup(");
+        let steps = [".register_agents(", "note_new_tab(", "\"browser:agent-open\""]
+            .map(|step| settled.find(step).unwrap_or_else(|| panic!("no {step}")));
+        assert!(steps.is_sorted(), "{steps:?}");
+    }
+
+    /// The acts of one command follow each other faster than a page comes. One
+    /// behind an act that may be bringing another page waits for it, before it
+    /// takes the tab — a wait cut short there leaves no act of unknown outcome
+    /// — and together with the longest act inside what the bridge waits for.
+    #[test]
+    fn an_act_behind_one_that_may_leave_the_page_waits_for_the_page() {
+        let door = block_after(shipped_backend(), "async fn answer_browser_command(");
+        let steps = [
+            "look_for_name(app, argv, pane, expected_revision)",
+            "waits_its_turn(argv)",
+            "== Some(cmd::browser::Unread::Leaving)",
+            ".admits_a_name(label, pane)",
+            "cmd::browser::BROWSER_TURN_WAIT",
+            "await_last_act(",
+            ".begin_agents(",
+        ]
+        .map(|step| door.find(step).unwrap_or_else(|| panic!("no {step}")));
+        assert!(steps.is_sorted(), "{steps:?}");
+        assert!(
+            cmd::browser::BROWSER_TURN_WAIT + cmd::browser::BROWSER_DOOR_BUDGET
+                < zerocode_hookd::TEAM_DEADLINE
+        );
     }
 
     /// Seen is not settled and settled is not done: a visible page painting
@@ -35033,7 +35551,7 @@ mod browser_look_settle_pin {
                 "async fn look_for_name(",
                 [
                     ".admits_a_name(&argv[1], pane)",
-                    "app, &look, pane, revision, &mut None,",
+                    "app, &look, pane, revision, &mut None",
                 ],
             ),
             (
@@ -35144,12 +35662,29 @@ fn a_press_by_words_that_pressed_nothing_says_why_and_fences_the_pages_words() {
 /// among them.
 #[test]
 fn a_press_by_words_says_what_it_pressed_beside_its_report() {
-    use cmd::browser::named_beside;
+    let named_beside = |value: &serde_json::Value, chosen| {
+        cmd::browser::named_beside("browser-1", "Discovery", value, chosen)
+    };
     let told = |control: bool, others: u64| json!({ "control": control, "others": others });
     assert_eq!(named_beside(&told(true, 0), false), "");
     assert!(named_beside(&told(false, 0), false).contains("버튼이나 링크가 아닌 글"));
     assert!(named_beside(&told(true, 3), false).contains("3곳 더"));
     assert_eq!(named_beside(&told(true, 3), true), "");
+
+    // A fold's own title is pressed in vain: what stands beside it is named, in the page's words
+    // and its fence, with the press that takes it.
+    let fold = json!({ "control": false, "others": 0, "beside": ["[show]"] });
+    let said = named_beside(&fold, false);
+    let (ours, fenced) = said.split_once('\n').expect("the page's words on lines of their own");
+    assert!(
+        ours.contains("--near \"Discovery\"") && !ours.contains("[show]"),
+        "{said}"
+    );
+    assert!(
+        fenced.starts_with(&zerocode_core::untrusted::open_marker("browser-1"))
+            && fenced.contains("[show]"),
+        "{said}"
+    );
 }
 
 /// The two words Claude Code writes beside a helper's transcript reach the
@@ -37030,6 +37565,31 @@ mod browser_form_fill {
         );
         cmd::browser::form::remember_form(label, "");
         assert_eq!(cmd::browser::form::known_form(label), None);
+    }
+
+    /// A read of the next page tells its handles, and the fill that takes them
+    /// was refused, held to the form of the page before (`form_stale`): the
+    /// form an agent knows is the one it was told of last. Where it asked for
+    /// none it knows none, and a press by selector stays the plain one.
+    #[test]
+    fn a_read_of_the_next_page_moves_the_known_form_on() {
+        use cmd::browser::form::{known_buttons, known_form, remember_form, told_of_form};
+        use zerocode_core::browser_form::{FormAction, ReadAside};
+        let label = "browser-form-next-page-test";
+        let next = ReadAside {
+            fingerprint: "3:next".into(),
+            actions: vec![FormAction {
+                handle: "#go".into(),
+                ..FormAction::default()
+            }],
+            ..ReadAside::default()
+        };
+        told_of_form(label, &next);
+        assert_eq!(known_form(label), None, "none was asked for here");
+        remember_form(label, "9:before");
+        told_of_form(label, &next);
+        assert_eq!(known_form(label).as_deref(), Some("3:next"));
+        assert_eq!(known_buttons(label), next.actions);
     }
 
     /// The buttons of the form a pane's agent last read are kept beside its
@@ -42038,6 +42598,55 @@ async fn a_browser_press_of_a_walk_is_told_the_words_that_hold_it() {
         "{said}"
     );
     assert!(cmd::browser::UNSENT_PAGE_CODES.contains(&cmd::browser::HELD_PRESS));
+}
+
+/// An agent that sends several acts in one command cannot see what the ones
+/// before a press did. A press behind them is told to leave a payment, a
+/// transfer and a deletion, whatever the person's settings ask about, and a
+/// send or a submit too where the page may be another than the one it read;
+/// its refusal says to look and send that press again, and is no walk's.
+#[tokio::test]
+async fn a_press_behind_an_act_not_yet_read_leaves_what_cannot_be_taken_back() {
+    use crate::computer_use::confirm::{behind_unread, held_on_this_walk, holding, policy};
+    use cmd::browser::{HELD_PRESS, Unread, page_failure};
+
+    let kinds = |unread| {
+        behind_unread(unread, async {
+            let rows = held_on_this_walk()?;
+            let kind = |row: &serde_json::Value| Some(row["kind"].as_str()?.to_string());
+            rows.as_array()?.iter().map(kind).collect::<Option<Vec<_>>>()
+        })
+    };
+    assert_eq!(kinds(None).await, None, "its page was read");
+    let wrote = kinds(Some(Unread::Written)).await.expect("held");
+    assert_eq!(wrote, ["payment", "transfer", "delete"]);
+    for left in [Unread::Leaving, Unread::Left] {
+        let left = kinds(Some(left)).await.expect("held");
+        assert_eq!(left, ["payment", "transfer", "delete", "commit"]);
+    }
+
+    let refusal = |kind: &str| {
+        page_failure(&serde_json::json!({
+            "ok": false, "code": HELD_PRESS, "kind": kind, "said": "누름",
+        }))
+    };
+    let told = |kind| behind_unread(Some(Unread::Left), async move { refusal(kind) });
+    for (kind, word) in [("payment", "결제"), ("commit", "전송 · 제출")] {
+        let said = told(kind).await;
+        assert!(
+            said.contains(&format!("{word} 누름"))
+                && said.contains("같은 명령 안에서 읽은 것은 아직 본 것이 아닙니다")
+                && said.contains("이 누름만 따로")
+                && !said.contains(zerocode_core::computer_use::WALK_HELD_PRESS_SAID),
+            "{said}"
+        );
+    }
+    let walks = holding(policy(), async { refusal("payment") }).await;
+    assert!(walks.contains(zerocode_core::computer_use::WALK_HELD_PRESS_SAID));
+
+    let door = block_after(shipped_backend(), "async fn answer_browser_command(");
+    let step = &door[door.find("behind_unread(").expect("the press's step")..];
+    assert!(step.find("dispatch_browser_command(") < step.find("note_act("));
 }
 
 /// A refused save, and a refused 「다시 승인」, are answered with the

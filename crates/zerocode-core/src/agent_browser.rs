@@ -194,6 +194,19 @@ pub fn waits_for_act(verb: &str) -> bool {
     observes(verb) || verb == "find"
 }
 
+/// Whether a command waits for the page the act right before it may be
+/// bringing: sent behind it at once, it would write in a page still being
+/// read in, or cut off what a press is sending. A key with no selector goes to
+/// whatever has the focus, as the next key of one gesture does.
+#[must_use]
+pub fn waits_its_turn(argv: &[String]) -> bool {
+    match argv.first().map(String::as_str) {
+        Some("press") => argv.len() > 3,
+        Some(verb) => acts(verb) || verb == "close",
+        None => false,
+    }
+}
+
 /// Form writes in a saved procedure need a current form observation after
 /// a preceding press, even when the recording kept no `fields` line.
 #[must_use]
@@ -2400,7 +2413,7 @@ pub fn usage() -> String {
         "  zerocode-browser eval <label> <expr>  게스트 페이지의 동기 식과 JSON 값",
         "  zerocode-browser eval <label> --value-stdin",
         "                                             식은 stdin에서 — 식 안의 zerocode.fields()·zerocode.fill({손잡이: 값})로 한 스크립트에 읽기·채우기·확인",
-        "  zerocode-browser read <label> [css]   보이는 텍스트와 고른 DOM",
+        "  zerocode-browser read <label> [css]   보이는 텍스트와 고른 DOM (css 없이 읽으면 끝에 입력 칸의 손잡이와 글자 없는 버튼의 이름이 붙음)",
         "  zerocode-browser read <label> --full  페이지 전체 텍스트",
         "  zerocode-browser click <label> <css>  보이는 첫 요소를 클릭",
         "  zerocode-browser click <label> --mark <n> [--settle-later]",
@@ -4123,6 +4136,37 @@ printf 'ok\n200'
                 .iter()
                 .all(|row| !sets_off(row.word) || row.acts && !waits_for_act(row.word))
         );
+    }
+
+    /// An act waits for the page the one before it may be bringing. A key sent
+    /// to whatever has the focus is the next of one gesture, a look waits by a
+    /// rule of its own, and `wait` by its own time.
+    #[test]
+    fn an_act_waits_its_turn_and_a_bare_key_does_not() {
+        let argv = |line: &[&str]| line.iter().map(|w| (*w).to_string()).collect::<Vec<_>>();
+        for waits in [
+            &["type", "b", "#q", "x"][..],
+            &["fill", "b", "{}"],
+            &["click", "b", "#go"],
+            &["click", "b", "--mark", "2"],
+            &["press", "b", "enter", "#q"],
+            &["scroll", "b", "down"],
+            &["upload", "b", "#file", "/tmp/a.txt"],
+            &["goto", "b", "https://example.com/"],
+            &["close", "b"],
+        ] {
+            assert!(waits_its_turn(&argv(waits)), "{waits:?}");
+        }
+        for at_once in [
+            &["press", "b", "down"][..],
+            &["read", "b"],
+            &["marks", "b"],
+            &["wait", "b", "#q"],
+            &["open", "https://example.com/"],
+            &[],
+        ] {
+            assert!(!waits_its_turn(&argv(at_once)), "{at_once:?}");
+        }
     }
 
     /// Visible is not settled and settled is not done: the verdict never

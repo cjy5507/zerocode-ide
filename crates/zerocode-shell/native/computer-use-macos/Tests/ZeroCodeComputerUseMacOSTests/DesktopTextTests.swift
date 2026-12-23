@@ -3,6 +3,42 @@ import XCTest
 @testable import ZeroCodeComputerUseMacOSCore
 
 final class DesktopTextTests: XCTestCase {
+    /// A press on a picture is asked about by the line it lands on, or the
+    /// nearest one, as a button's edge is not on its words; and by the button's
+    /// other line, where its words stand one over the other.
+    func testAPressOnAPictureGoesToTheNearestLineAndTheOnesOverAndUnderIt() {
+        func line(_ text: String, middle: Double, _ y: Double, width: Double = 60) -> RecognizedLine {
+            .init(text: text, confidence: 1, frame: CGRect(x: middle - width / 2, y: y, width: width, height: 20))
+        }
+        func pressed(_ x: Double, _ y: Double, _ lines: [RecognizedLine]) -> [String] {
+            linesPressed(at: CGPoint(x: x, y: y), in: lines, reach: CGSize(width: 120, height: 30)).map(\.text)
+        }
+        let row = [line("Cancel", middle: 30, 0), line("Pay", middle: 130, 0)]
+        XCTAssertEqual(pressed(30, 10, row), ["Cancel"])
+        XCTAssertEqual(pressed(90, 30, row), ["Pay"])
+        for stacked in [["Place", "order"], ["Pay", "$49.00"]] {
+            let button = [line(stacked[0], middle: 100, 0, width: 40), line(stacked[1], middle: 101, 24), line("Total", middle: 100, 90)]
+            for y in [10.0, 22, 40] { XCTAssertEqual(pressed(100, y, button), stacked, "\(y)") }
+        }
+        // A list's rows begin on one side, and are no two lines of one button.
+        XCTAssertEqual(pressed(20, 10, [line("Rename the file", middle: 60, 0, width: 120), line("Delete", middle: 25, 24, width: 50)]), ["Rename the file"])
+        XCTAssertEqual(pressed(100, 60, [line("Pay", middle: 100, 0)]), [], "past a button's reach")
+        XCTAssertEqual(pressed(0, 0, []), [])
+        // A drag that ends beside the words goes to them where it began in their
+        // row, as a knob's track does; one from elsewhere scrolls or pans.
+        func letGo(from x: Double, _ y: Double) -> [String] {
+            linesPressed(at: CGPoint(x: 210, y: 10), from: CGPoint(x: x, y: y), in: [line("Slide to pay", middle: 100, 0, width: 100)],
+                         reach: CGSize(width: 120, height: 30)).map(\.text)
+        }
+        XCTAssertEqual(letGo(from: -10, 10), ["Slide to pay"])
+        XCTAssertEqual(letGo(from: -400, 10), ["Slide to pay"], "a track is longer than a button")
+        XCTAssertEqual(letGo(from: 210, 400), [])
+        // Let go of on the words themselves, it goes to them from anywhere: a
+        // file dropped on a bin.
+        XCTAssertEqual(linesPressed(at: CGPoint(x: 60, y: 90), from: CGPoint(x: 400, y: 300), in: [line("휴지통", middle: 60, 80)],
+                                    reach: CGSize(width: 120, height: 30)).map(\.text), ["휴지통"])
+    }
+
     func testAVisionBoxLandsOnTheScreenFromTheTopLeft() {
         // The top-left quarter of the image in Vision terms is x 0..0.5, y 0.5..1.
         let rect = recognizedTextRect(box: CGRect(x: 0, y: 0.5, width: 0.5, height: 0.5), origin: CGPoint(x: 100, y: 200), pointsWidth: 800, pointsHeight: 600)

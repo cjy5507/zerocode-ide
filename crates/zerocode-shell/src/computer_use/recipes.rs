@@ -168,6 +168,17 @@ fn free_secret(n: usize, taken: &mut std::collections::BTreeSet<String>) -> Stri
     name
 }
 
+/// What a step's refusal says: its sentence, on one line, where the answer was
+/// asked for as JSON.
+fn refusal_said(step: &Step) -> Option<String> {
+    let error = step.error.as_deref()?;
+    let answer = zerocode_core::computer_use_protocol::answer_envelope("", error);
+    let said = answer
+        .as_ref()
+        .and_then(|answer| answer.pointer("/error/message")?.as_str());
+    Some(said.unwrap_or(error).replace('\n', " "))
+}
+
 /// Refuse before creating or replacing a file. The diagnostic contains only
 /// source positions; no field, argument, URL or rejected value is echoed.
 fn validate_saved_values(
@@ -194,22 +205,27 @@ fn validate_saved_values(
         if policy.credential {
             return Err(refused(line + 1, step.n));
         }
-        let argv =
+        let mut argv =
             privacy::normalized(&step.tool, &step.argv).map_err(|_| refused(line + 1, step.n))?;
+        if step.tool == RecipeTool::Computer.as_str() {
+            // What the recipe leaves out of the line is not saved with it.
+            argv = recipe_saved_step(&argv, None).0;
+        }
         let inputs = privacy::value_positions(&step.tool, &argv);
+        // The next run is asked for its files: their names are not saved.
+        let files = privacy::file_positions(&step.tool, &argv);
         if argv.iter().enumerate().any(|(index, word)| {
             index > 0
                 && !word.starts_with("--")
                 && !inputs.contains(&index)
+                && !files.contains(&index)
                 && privacy::unsafe_stored_argument(&step.tool, &argv, index)
         }) {
             return Err(refused(line + 1, step.n));
         }
         if inputs.is_empty()
-            && step
-                .error
-                .as_deref()
-                .is_some_and(zerocode_core::credential::may_carry_a_credential)
+            && refusal_said(step)
+                .is_some_and(|said| zerocode_core::credential::may_carry_a_credential(&said))
         {
             return Err(refused(line + 1, step.n));
         }
@@ -355,9 +371,9 @@ pub fn recipe_markdown(name: &str, note: Option<&str>, steps: &[Step], at_epoch_
             marks.push(format!(
                 "{RECIPE_MARK_FAILED} {}",
                 if value_positions.is_empty() {
-                    saved.step.error.as_deref().unwrap_or("?")
+                    refusal_said(saved.step).unwrap_or_else(|| "?".to_string())
                 } else {
-                    "input failed; values omitted"
+                    "input failed; values omitted".to_string()
                 }
             ));
         }
@@ -1788,6 +1804,61 @@ mod tests {
         assert_eq!(shown, file);
         assert!(text.contains("- steps: 2\n"), "the last two: {text}");
         assert!(show(root.path(), "nothing").is_err());
+    }
+
+    /// The file a look's picture went to is no word of a recipe: what it was
+    /// called that day ("task-1.png" holds "sk-") stops no recipe from being
+    /// saved.
+    #[test]
+    fn a_looks_picture_name_does_not_stop_a_recipe() {
+        let root = tempfile::tempdir().unwrap();
+        let evidence = root.path().join("evidence");
+        std::fs::create_dir_all(&evidence).unwrap();
+        let lines: Vec<String> = [
+            step(1, &["mouse-move", "--x", "1", "--y", "2"], true),
+            step(2, &["screenshot", "--out", "task-1.png", "--json"], true),
+        ]
+        .iter()
+        .map(|row| serde_json::to_string(row).unwrap())
+        .collect();
+        std::fs::write(evidence.join("steps.jsonl"), lines.join("\n")).unwrap();
+        let file = save(root.path(), "Looks", None, &evidence, None, 1).expect("saved");
+        let text = std::fs::read_to_string(file).unwrap();
+        assert!(
+            text.contains("screenshot") && !text.contains("task-1"),
+            "{text}"
+        );
+    }
+
+    /// Nor does the name of a file that a step was given, which a recipe asks
+    /// its next run for, or the form a refusal was written down in. What the
+    /// refusal says is kept, and judged.
+    #[test]
+    fn a_given_files_name_and_a_refusals_form_do_not_stop_a_recipe() {
+        let root = tempfile::tempdir().unwrap();
+        let evidence = root.path().join("evidence");
+        std::fs::create_dir_all(&evidence).unwrap();
+        let file = "invoice-2026-12-23-acme.pdf";
+        let mut given = step(1, &["upload", "browser-1", "#file", file], true);
+        given.tool = "browser".into();
+        let press = ["mouse-click", "--x", "900", "--y", "600", "--foreground"];
+        let mut refused = step(2, &press, false);
+        let mut saved = |said: &str| {
+            let error = serde_json::json!({ "code": "app_blocked", "message": said });
+            refused.error = Some(serde_json::json!({ "ok": false, "error": error }).to_string());
+            let lines = [&given, &refused].map(|row| serde_json::to_string(row).unwrap());
+            std::fs::write(evidence.join("steps.jsonl"), lines.join("\n")).unwrap();
+            save(root.path(), "Files", None, &evidence, None, 1)
+        };
+        let said = "(900, 600) lands on ZeroCode's own window";
+        let text = std::fs::read_to_string(saved(said).expect("saved")).unwrap();
+        assert!(!text.contains(file), "{text}");
+        assert!(
+            text.contains(&format!("{RECIPE_MARK_FAILED} {said}")),
+            "{text}"
+        );
+        let secret = saved(&format!("not taken: {}", "z9".repeat(16))).expect_err("judged");
+        assert!(secret.message.starts_with("recipe_credentials"));
     }
 
     /// A run's browser steps are the recipe's too (review 20): every browser

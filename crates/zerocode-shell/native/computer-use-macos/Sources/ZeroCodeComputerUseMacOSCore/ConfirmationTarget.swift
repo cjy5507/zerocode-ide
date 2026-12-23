@@ -85,18 +85,54 @@ public enum ConfirmationTarget {
     /// itself (`shown`), and the words of the control the press goes to - the
     /// nearest element from the hit up that takes one. A price beside "Pay" in
     /// one link says nothing of the paying (2026-12-23). A control is read by
-    /// what it says for itself, else by its title, else by the texts in it; what
-    /// a control inside it is called is that one's own, and is left out. A page,
+    /// its title and what it says for itself, else by the texts in it; what a
+    /// control inside it is called is that one's own, and is left out. A page,
     /// a window and a larger area are no control. `named`: the press names `hit`
-    /// itself, by its number or its words, rather than a point in it.
+    /// itself, by its number or its words, rather than a point in it: a row's
+    /// title may hold an inner control's words, and is then read without them. A
+    /// link and a button are pressed whole, and keep theirs.
     public static func pressLabels<Element>(
         hit: Element, shown: String?, named: Bool = false,
         read: (Element) -> Face, parent: (Element) -> Element?, children: (Element) -> [Element]
     ) -> String? {
-        var lines = [shown].compactMap { $0 }
-        for word in controlWords(from: hit, named: named, read, parent, children) where !word.isEmpty && !lines.contains(word) { lines.append(word) }
+        let words = controlWords(from: hit, named: named, read, parent, children)
+        func isRow(_ face: Face) -> Bool { face.presses && !BackgroundInput.pressableRoles.contains(face.role) }
+        var lines = named && !words.isEmpty && isRow(read(hit)) ? [] : [shown].compactMap { $0 }
+        for word in words where !lines.contains(word) { lines.append(word) }
         return lines.isEmpty ? nil : lines.joined(separator: "\n")
     }
+
+    /// Whether a press at `hit` goes to a word, to a button or a link, named or
+    /// not, or to another control that says something: any may be another thing
+    /// after the press before it. A page may press by a word that nobody told
+    /// is a control. A picture in none is a game's, whatever it is called, and
+    /// takes presses anywhere on it.
+    public static func speaks<Element>(
+        hit: Element, read: (Element) -> Face, parent: (Element) -> Element?, children: (Element) -> [Element]
+    ) -> Bool {
+        let role = read(hit).role
+        if role == "AXStaticText" { return true }
+        var next: Element? = hit
+        for _ in 0..<5 {
+            guard let element = next else { break }
+            let role = read(element).role
+            if areas.contains(role) { break }
+            if BackgroundInput.pressableRoles.contains(role) { return true }
+            next = parent(element)
+        }
+        return role != "AXImage" && !controlWords(from: hit, named: false, read, parent, children).isEmpty
+    }
+
+    /// Whether a plain click on `hit` only puts the cursor there: it is a text
+    /// field, or a word in one - never a button that an editor holds.
+    public static func takesCursor<Element>(hit: Element, read: (Element) -> Face, parent: (Element) -> Element?) -> Bool {
+        let face = read(hit)
+        if MarkPin.textEntryRoles.contains(face.role) { return true }
+        return !face.presses && parent(hit).map { MarkPin.textEntryRoles.contains(read($0).role) } == true
+    }
+
+    /// What holds controls and is none, whatever it offers.
+    private static let areas: Set<String> = ["AXWebArea", "AXScrollArea", "AXWindow", "AXApplication"]
 
     private static func controlWords<Element>(
         from hit: Element, named: Bool, _ read: (Element) -> Face, _ parent: (Element) -> Element?, _ children: (Element) -> [Element]
@@ -105,15 +141,15 @@ public enum ConfirmationTarget {
         for step in 0..<5 {
             guard let element = next else { return [] }
             let face = read(element)
-            if ["AXWebArea", "AXScrollArea", "AXWindow", "AXApplication"].contains(face.role) { return [] }
+            if areas.contains(face.role) { return [] }
             if face.presses {
-                if let says = face.says { return [says] }
+                if face.title == nil, let says = face.says { return [says] }
                 let itself = (named && step == 0) || BackgroundInput.pressableRoles.contains(face.role)
                 var title = face.title, texts: [String] = [], left = children(element), seen = 0
                 while let inside = left.popLast() {
                     seen += 1
                     if seen > mostInAControl {
-                        guard itself else { return [] }
+                        guard itself else { return [face.says].compactMap { $0 } }
                         break
                     }
                     let face = read(inside), word = face.says ?? face.title
@@ -124,7 +160,8 @@ public enum ConfirmationTarget {
                         left += children(inside)
                     }
                 }
-                return title.map { [$0.trimmingCharacters(in: .whitespacesAndNewlines)] } ?? texts.reversed()
+                let own = [title?.trimmingCharacters(in: .whitespacesAndNewlines), face.says].compactMap { $0 }.filter { !$0.isEmpty }
+                return own.isEmpty ? texts.reversed() : own
             }
             next = parent(element)
         }

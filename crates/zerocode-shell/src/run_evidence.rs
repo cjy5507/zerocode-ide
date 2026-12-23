@@ -293,7 +293,8 @@ pub fn redacted(tool: &str, argv: &[String]) -> Vec<String> {
     argv.iter()
         .enumerate()
         .map(|(index, word)| {
-            if files.contains(&index) && !names_a_placeholder(word) {
+            let picture = tool == "computer" && index > 0 && argv[index - 1] == "--out";
+            if (picture || files.contains(&index)) && !names_a_placeholder(word) {
                 // Where a file sat names a person (a home folder): the log
                 // keeps the file's name.
                 zerocode_core::computer_recipe::privacy::file_name(word).to_string()
@@ -1756,6 +1757,21 @@ mod tests {
             redacted("browser", &words(&["upload", "b1", "#f", "{{receipt}}"])),
             words(&["upload", "b1", "#f", "{{receipt}}"])
         );
+    }
+
+    /// So is the file a desktop look put its picture in; a browser's stays
+    /// whole, since a saved procedure writes it there again.
+    #[test]
+    fn a_looks_picture_is_logged_by_file_name_never_by_folder() {
+        assert_eq!(
+            redacted(
+                "computer",
+                &words(&["screenshot", "--out", "/Users/dev/shots/a.png", "--json"])
+            ),
+            words(&["screenshot", "--out", "a.png", "--json"])
+        );
+        let page = words(&["screenshot", "b1", "--out", "/Users/dev/shots/a.png"]);
+        assert_eq!(redacted("browser", &page), page);
     }
 
     #[test]

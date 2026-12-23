@@ -200,7 +200,7 @@ final class ReadingRefusalSourceTests: XCTestCase {
 
     func testTheBackgroundConfirmationSaysWhereToLookAndStillRefuses() throws {
         let source = try helperSource()
-        let confirm = try XCTUnwrap(source.range(of: "func confirmTarget(method: String, params: [String: JSONValue], snapshot loadSnapshot: () throws -> Snapshot, shortcut: (Snapshot) throws -> ShortcutPress?) throws -> String? {"))
+        let confirm = try XCTUnwrap(source.range(of: "func label(_ record: ElementRecord?"))
         let label = source[confirm.upperBound...].prefix(1_400)
         XCTAssertTrue(label.contains("let why = record == nil ? unreadablePoint(point, in: snapshot) : .notAControl"), String(label))
         XCTAssertTrue(label.contains("throw ProviderError.coded(\"element_not_found\", ReadingRefusal.backgroundTarget(why))"), String(label))
@@ -211,11 +211,9 @@ final class ReadingRefusalSourceTests: XCTestCase {
     /// name are asked about by all the words of the control they press, as a
     /// click at a point is; the approval stays bound to the label it was.
     func testAPressIsAskedAboutByAllItsControlSays() throws {
-        let source = try helperSource()
-        let confirm = try XCTUnwrap(source.range(of: "func confirmTarget(method: String,"))
-        let asked = source[confirm.upperBound...].prefix(4_000)
-        XCTAssertTrue(asked.contains("try checkedPress(record.element, label: text, in: snapshot)\n                return pressWords(record.element, shown: text)"), String(asked))
-        XCTAssertTrue(asked.contains("return record.flatMap { pressWords($0.element, shown: faceLabel($0.element)) }"), String(asked))
+        let asked = try confirming()
+        XCTAssertTrue(asked.lowercased().contains("words(record.element, shown: text)"), String(asked))
+        XCTAssertTrue(asked.contains("ords($0.element, shown: faceLabel($0.element))"), String(asked))
         XCTAssertTrue(asked.contains("return [\"AXPress\", \"AXOpen\"].contains(action) ? pressWords(found.element, shown: face.label) : face.label"), String(asked))
     }
 
@@ -230,6 +228,54 @@ final class ReadingRefusalSourceTests: XCTestCase {
         XCTAssertTrue(source.contains("let fired = button.flatMap(keyWords)"))
     }
 
+    /// One plain click in a text field only puts the cursor there, whatever
+    /// the field is called: a "Transfer amount" is not asked about.
+    func testAClickThatOnlyPutsTheCursorInAFieldIsNotAskedAbout() throws {
+        let asked = try confirming()
+        XCTAssertTrue(asked.contains("let plain = params[\"mouseButton\"]?.string ?? \"left\" == \"left\" && params[\"clickCount\"]?.number ?? 1 <= 1 && (params[\"modifiers\"]?.string ?? \"\").isEmpty"), String(asked))
+        XCTAssertTrue(asked.contains("try checkedPress(record.element, label: text, in: snapshot)\n                return typesInto(record.element) ? nil : words(record.element, shown: text)"), String(asked))
+        XCTAssertTrue(asked.contains("return record.flatMap { typesInto($0.element) ? nil : words($0.element, shown: faceLabel($0.element)) }"), String(asked))
+    }
+
+    /// A press at a point where accessibility names no control - a mirrored
+    /// phone, a remote desktop - is asked about by what a picture shows there,
+    /// a press on words read off one too; a drag by where it lets go.
+    func testAPressOnAPictureIsAskedAboutByWhatItShowsThere() throws {
+        let asked = try confirming()
+        for road in ["return pointed(point, in: snapshot)", "return pointed(try desktopPoint(params, \"x\", \"y\"))", "return pointed(try desktopPoint(params, \"toX\", \"toY\"), from: try desktopPoint(params, \"fromX\", \"fromY\"))"] {
+            XCTAssertTrue(asked.contains(road), road)
+        }
+        XCTAssertTrue(asked.contains("guard hit.map(controlSpeaks) != true, let shown = pictureWords(at: point, from: start, window: window) else { return said }"), String(asked))
+        let source = try helperSource(), picture = try XCTUnwrap(source.range(of: "private func pictureWords("))
+        for step in ["guard screenCaptureTrusted(),", "linesPressed(at: point, from: start, in: lines,"] {
+            XCTAssertTrue(source[picture.upperBound...].prefix(1_000).contains(step), step)
+        }
+    }
+
+    /// A key goes where the focus is now, not where the look found it; and
+    /// Command with a Delete key, but in a field, throws away what is chosen.
+    func testAKeyIsReadOffTheLiveFocus() throws {
+        let asked = try confirming()
+        XCTAssertTrue(asked.contains(": appFocusedElement(snapshot.app.pid) ?? focusedRecord(snapshot)?.element"), String(asked))
+        XCTAssertTrue(asked.contains("throwsAway(chord)"), String(asked))
+        // It says the same words in every app: the question names the one it goes to.
+        XCTAssertTrue(asked.contains("\"\\(chord) (delete) in \\(app?.name ?? focusedAppName(focused))\""), String(asked))
+    }
+
+    /// Text typed behind the person may leave its field by a Tab, and its next
+    /// space press what the keyboard is on then: it is held as in front.
+    func testTextTypedBehindThePersonIsHeldAsInFront() throws {
+        let source = try helperSource()
+        let typed = try body(of: "private func typeText(params: [String: JSONValue]) throws -> [String: Any] {", in: source)
+        XCTAssertEqual(typed.components(separatedBy: "guardWords: confirmGuardWords(params[\"confirmGuard\"])").count, 3, String(typed))
+        XCTAssertTrue(source.contains("config: config, background: snapshot, guardWords: guardWords)"))
+    }
+
+    private func confirming() throws -> Substring {
+        let source = try helperSource()
+        return source[try XCTUnwrap(source.range(of: "func confirmTarget(method: String,")).upperBound...]
+    }
+
     /// The question shows all a control says, so a yes behind the person is
     /// good for all of it: a price that changed under it is asked about anew.
     func testAYesIsGoodForTheWordsItWasAskedBy() throws {
@@ -237,6 +283,31 @@ final class ReadingRefusalSourceTests: XCTestCase {
         let validate = try body(of: "private func validatePressApproval(", in: source)
         XCTAssertTrue(validate.contains("guard asked == approval.asked, approval.target.matches("), String(validate))
         XCTAssertTrue(source.contains("target: checked, asked: target,"))
+        // In front there is no element to hold it to, and the words are.
+        XCTAssertTrue(source.contains("guard now?.trimmingCharacters(in: .whitespacesAndNewlines) == asked.trimmingCharacters(in: .whitespacesAndNewlines) else {"))
+        XCTAssertTrue(source.contains("try target.requireApproval(params[\"confirmedTarget\"]?.string, label: try? confirmTarget("))
+    }
+
+    /// The person answers in ZeroCode's own window, and a key sent with the yes
+    /// was refused for landing in it: the app the question was raised in comes
+    /// back first, then the words are read again, then the key goes.
+    func testAYesInFrontGoesOnInTheAppItWasAskedIn() throws {
+        let dispatch = try body(of: "private func dispatch(method: String, params unmarked: [String: JSONValue]) throws -> Any {", in: try helperSource())
+        let steps = [
+            // One asked behind the person was not asked in the app in front.
+            "if params[\"background\"]?.bool != true {\n                let front = frontPidNow()",
+            "askedInFront = front", "ProviderError.coded(\"confirmation_required\", message)",
+            "if !context.borrowed, params[\"background\"]?.bool != true, params[\"confirmed\"]?.bool == true,",
+            // The app it names comes first, and an action of a control needs none in front.
+            "method != \"performSecondaryAction\"", "params[\"app\"]?.string ?? asked.map { \"pid:\\($0)\" }",
+            "{ try recoverWindow(app) }",
+            // The hand that has just said yes is waited out in the app brought back.
+            "context.personWait?.front = frontPidNow()",
+            "try DesktopSelf.refuseOwnFrontmost()", "let now = try confirmTarget(",
+        ].map { dispatch.range(of: $0)?.lowerBound }
+        let found = steps.compactMap { $0 }
+        XCTAssertEqual(found.count, steps.count, "\(steps.map { $0 != nil })")
+        XCTAssertEqual(found, found.sorted())
     }
 
     /// t-122111 Q2: only the refusal's words change — the decision before it,

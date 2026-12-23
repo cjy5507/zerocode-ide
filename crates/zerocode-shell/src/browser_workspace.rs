@@ -1362,6 +1362,14 @@ impl Workspaces {
         Ok(workspace.lock()?.owner.clone())
     }
 
+    /// Whether a tab that this one's page asked for is still on its way.
+    pub(crate) fn popup_pending(&self, label: &str) -> Result<bool, String> {
+        let Some(workspace) = self.get(label)? else {
+            return Ok(false);
+        };
+        Ok(workspace.lock()?.popup_pending)
+    }
+
     pub(crate) fn release_popup(&self, label: &str) -> Result<(), String> {
         if let Some(workspace) = self.get(label)? {
             workspace.lock()?.popup_pending = false;

@@ -308,7 +308,7 @@ impl TextEntryRefusal {
     pub const fn message(self) -> &'static str {
         match self {
             Self::LineBreak => {
-                "a line break in the text would press this field's default button unasked — type the text, then `key --key return` (a press the person may be asked about), then type the rest"
+                "a line break in the text would press this field's default button unasked — type the text, then `press-key --app <app> --key return` (a press the person may be asked about), then type the rest"
             }
         }
     }
@@ -517,7 +517,7 @@ mod tests {
         );
         assert!(
             refusal_sentence(error_code::INVALID_ARGUMENT, "line_break: Safari")
-                .is_some_and(|said| said.contains("key --key return"))
+                .is_some_and(|said| said.contains("press-key --app <app> --key return"))
         );
         assert_eq!(
             refusal_sentence(error_code::INVALID_ARGUMENT, "line_breaking news"),

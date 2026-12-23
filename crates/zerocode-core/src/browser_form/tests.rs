@@ -282,6 +282,73 @@ fn a_fields_read_says_each_field_under_its_section_with_its_choices() {
     assert_eq!(lines.matches("[Driver]").count(), 1, "one header a section");
 }
 
+/// A read of the whole page ends with what its text leaves out: the fields to
+/// write in, by the handles `type` and `fill` take, and the buttons that show
+/// no words, by the names `click --text` takes. A box says its words in the
+/// text, and so does a picture whose name stands there on a line of its own.
+#[test]
+fn a_read_ends_with_the_fields_and_the_wordless_buttons_its_text_leaves_out() {
+    let aside: ReadAside = serde_json::from_value(json!({
+        "fields": [
+            { "handle": "#q", "kind": "search", "label": "Search...", "value": "" },
+            { "handle": "#agree", "kind": "checkbox", "label": "I agree", "value": true },
+            { "handle": "#pw", "kind": "password", "label": "Password", "masked": true },
+        ],
+        "more": 2,
+        "wordless": [
+            { "name": "Album of Mount  Geumgang", "times": 1 },
+            { "name": "Last page", "times": 1 },
+            { "name": "Share", "times": 3 },
+            { "name": "Next", "times": 1 },
+            { "name": "a picture's name longer than any button's", "times": 1 },
+        ],
+    }))
+    .expect("the page's answer");
+    let text = "Results\nAlbum of mount Geumgang\t1712\nNext to it\n";
+    assert_eq!(
+        aside_lines(&aside, text),
+        "\n입력 칸 — type·fill이 받는 손잡이로:\n  #q · search · Search... = \"\"\n  #pw · password · Password = (가림)\n(+3칸 — fields)\n\n\
+         글자 없는 버튼·링크 — click --text로: Next · Share ×3 · Last page (+1 — marks)\n"
+    );
+    assert_eq!(aside_lines(&ReadAside::default(), text), "");
+}
+
+/// What it adds keeps small whatever the page holds: a long form is for
+/// `fields`, a long list of choices for the one who asks, and of many buttons
+/// the short names come first, for a pager's arrow says less than a picture.
+#[test]
+fn what_a_read_ends_with_keeps_small() {
+    let fields: Vec<_> = (0..11)
+        .map(|n| {
+            json!({ "handle": format!("#f{n}"), "kind": "select", "label": "Country",
+            "options": vec!["a country"; 40] })
+        })
+        .collect();
+    let wordless: Vec<_> = (0..20)
+        .map(|n| json!({ "name": "n".repeat(20 - n), "times": 1 }))
+        .collect();
+    let aside: ReadAside =
+        serde_json::from_value(json!({ "fields": fields, "wordless": wordless })).expect("read");
+    let said = aside_lines(&aside, "");
+    assert!(said.contains("#f7") && !said.contains("#f8") && said.contains("(+3칸 — fields)"));
+    assert!(
+        said.lines()
+            .filter(|line| line.contains("Country"))
+            .all(|line| line.chars().count() <= 161),
+        "{said}"
+    );
+    assert!(
+        said.contains("로: n · nn · nnn") && said.contains("(+8 — marks)"),
+        "{said}"
+    );
+    // A handle is whole or of no use: a cut one names nothing on the page.
+    let handle = "div > ".repeat(33) + "input";
+    let field = json!({ "handle": handle, "kind": "text", "label": "City" });
+    let aside: ReadAside = serde_json::from_value(json!({ "fields": [field] })).expect("read");
+    let said = aside_lines(&aside, "");
+    assert!(said.contains(&handle) && said.contains("City"), "{said}");
+}
+
 #[test]
 fn a_json_read_is_the_read_flagged_as_the_pages_words() {
     let answer = fields_json(&booking());

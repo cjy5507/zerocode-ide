@@ -99,8 +99,9 @@ pub fn money_signal(words: &str) -> Option<String> {
     ]
     .into_iter()
     .flatten()
+    .map(|word| word.trim())
     .find(|word| carries(&shown, word))
-    .map(|word| (*word).to_string())
+    .map(str::to_string)
     .or_else(|| AMOUNT.find(&shown).map(|found| found.as_str().to_string()))
 }
 

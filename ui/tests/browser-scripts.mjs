@@ -190,7 +190,7 @@ export const clickScript = (selector) => doorScript({ selector, expect: null }, 
 /* `click --text` (`automate_click_named`): the same press, of the one element the words name. */
 const NAMED_REQUEST = {
   selectors: MARKS_REQUEST.selectors, listens: rustList(CORE, "BROWSER_LISTENING"), besideCap: MARKS_REQUEST.besideCap, plainWordCap: MARKS_REQUEST.plainWordCap,
-  labelCap: rustNumber(DOOR, "NAMED_LABEL_CHARS"), listCap: rustNumber(DOOR, "NAMED_LIST_CAP"), watch: GUEST_KEY,
+  labelCap: rustNumber(DOOR, "NAMED_LABEL_CHARS"), listCap: rustNumber(DOOR, "NAMED_LIST_CAP"), nearCap: rustNumber(DOOR, "NAMED_NEAR_CAP"), watch: GUEST_KEY,
 };
 export const namedScript = ({ words, near = null, nth = null }, held = undefined) => {
   for (const [key, value] of Object.entries(NAMED_REQUEST)) need(`the press by words' ${key}`, value);
@@ -198,6 +198,9 @@ export const namedScript = ({ words, near = null, nth = null }, held = undefined
     `${need("BROWSER_OBSERVE_HELPERS", OBSERVE_HELPERS)}\n${need("BROWSER_MARK_HELPERS", MARK_HELPERS)}\n`
     + `${need("BROWSER_NAMED_HELPERS", rustText(DOOR, "BROWSER_NAMED_HELPERS"))}\n${need("CLICK_BODY", CLICK_BODY)}`);
 };
+/* What a read of the whole page ends with (`read_aside`): the fields, and the buttons and links that show no words. */
+export const asideScript = () => formScript({ ...FORM_REQUEST, markable: MARKS_REQUEST.selectors, labelCap: NAMED_REQUEST.labelCap },
+  `${need("BROWSER_NAMED_HELPERS", rustText(DOOR, "BROWSER_NAMED_HELPERS"))}\n${need("BROWSER_ASIDE_BODY", rustText(FORM, "BROWSER_ASIDE_BODY"))}`);
 /* `type`: the keys road, or — for `--value-stdin` — the setter road. */
 export const typeScript = (selector, text, road, expect = null) => {
   const request = { selector, text, road };

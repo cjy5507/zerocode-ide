@@ -1175,6 +1175,102 @@ pub fn fields_lines(read: &FormRead) -> String {
     lines.join("\n") + "\n"
 }
 
+/// The most fields a read of the whole page ends with, the longest line of
+/// one, the most buttons it names and the longest such name: a search, a
+/// sign-in and a pager, while a long form stays for `fields`.
+const ASIDE_FIELDS: usize = 8;
+const ASIDE_LINE_CHARS: usize = 160;
+const ASIDE_NAMES: usize = 12;
+const ASIDE_NAME_CHARS: usize = 40;
+
+/// What a page shows besides its text, read beside a read of the whole page.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ReadAside {
+    pub fields: Vec<FormField>,
+    /// Fields past [`BROWSER_FORM_FIELD_CAP`].
+    pub more: usize,
+    pub wordless: Vec<Wordless>,
+    /// The form's, and its buttons, as `fields` reads them: what a `fill` with
+    /// these handles is held to.
+    pub fingerprint: String,
+    pub actions: Vec<FormAction>,
+}
+
+/// A button or a link that shows no words: the name `click --text` takes, and
+/// how many the page draws by it.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Wordless {
+    pub name: String,
+    pub times: usize,
+}
+
+/// The lines a read of the whole page ends with: what its `text` leaves out.
+/// A box and a chip say their words in the text, and so does a button whose
+/// name is a line of it. Of the names the short come first: an arrow's or a
+/// magnifier's, before those of pictures.
+#[must_use]
+pub fn aside_lines(aside: &ReadAside, text: &str) -> String {
+    let fold = |words: &str| {
+        let words: Vec<&str> = words.split_whitespace().collect();
+        words.join(" ").to_lowercase()
+    };
+    let mut lines = String::new();
+    let fields: Vec<String> = aside
+        .fields
+        .iter()
+        .filter(|field| !matches!(field.kind.as_str(), "checkbox" | "radio" | "chips"))
+        .take(ASIDE_FIELDS)
+        .map(|field| {
+            let mut line = field_line(field);
+            // The handle is told whole: a cut one names nothing.
+            let handle = field.handle.chars().count();
+            let most = ASIDE_LINE_CHARS.max(handle + ASIDE_LINE_CHARS / 2);
+            if let Some((cut, _)) = line.char_indices().nth(most) {
+                line.truncate(cut);
+                line.push('…');
+            }
+            line + "\n"
+        })
+        .collect();
+    if !fields.is_empty() {
+        lines.push_str("\n입력 칸 — type·fill이 받는 손잡이로:\n");
+        lines.push_str(&fields.concat());
+        let rest = aside.fields.len() + aside.more - fields.len();
+        if rest > 0 {
+            lines.push_str(&format!("(+{rest}칸 — fields)\n"));
+        }
+    }
+    let shown: std::collections::HashSet<String> = text.split(['\n', '\t']).map(fold).collect();
+    let mut wordless: Vec<&Wordless> = aside
+        .wordless
+        .iter()
+        .filter(|one| !shown.contains(&fold(&one.name)))
+        .collect();
+    wordless.sort_by_key(|one| one.name.chars().count());
+    let names: Vec<String> = wordless
+        .iter()
+        .filter(|one| one.name.chars().count() <= ASIDE_NAME_CHARS)
+        .take(ASIDE_NAMES)
+        .map(|one| match one.times {
+            0 | 1 => one.name.clone(),
+            times => format!("{} ×{times}", one.name),
+        })
+        .collect();
+    if !names.is_empty() {
+        let rest = match wordless.len() - names.len() {
+            0 => String::new(),
+            rest => format!(" (+{rest} — marks)"),
+        };
+        lines.push_str(&format!(
+            "\n글자 없는 버튼·링크 — click --text로: {}{rest}\n",
+            names.join(" · ")
+        ));
+    }
+    lines
+}
+
 /// A `fields --json` answer: the read itself, flagged as the page's words.
 #[must_use]
 pub fn fields_json(read: &FormRead) -> serde_json::Value {

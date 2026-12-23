@@ -205,6 +205,13 @@ fn desktop_picture(
     })
 }
 
+/// What a step's record keeps of its refusal: the words, not the page a
+/// stopped chain shows its agent beside them (`stopped_and_read`).
+pub(crate) fn kept_refusal(answer: &zerocode_hookd::TeamAnswer) -> Option<String> {
+    let words = answer.stderr.split(CHAIN_STOPPED_SAID).next();
+    (answer.exit_code != 0).then(|| words.unwrap_or_default().to_string())
+}
+
 /// One step, as the caller saw it happen.
 struct Job<S> {
     dir: PathBuf,
@@ -230,7 +237,7 @@ impl<S: Surface> Job<S> {
             dir: dir.to_path_buf(),
             tool,
             argv: argv.to_vec(),
-            refusal: (answer.exit_code != 0).then(|| answer.stderr.clone()),
+            refusal: kept_refusal(answer),
             at_epoch_ms: now_epoch_ms(),
             observation,
             at: tokio::time::Instant::now(),
