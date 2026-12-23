@@ -1879,8 +1879,8 @@ fn record_current_tool_stamps_manifest() {
 
 #[test]
 #[allow(clippy::too_many_lines)]
-fn stop_running_agents_since_closes_only_current_live_manifests() {
-    fn manifest(dir: &std::path::Path, id: &str, status: &str, created_at: &str) -> AgentOutput {
+fn a_stop_is_written_once_and_only_beside_its_own_manifest() {
+    fn manifest(dir: &std::path::Path, id: &str) -> AgentOutput {
         AgentOutput {
             route_probe_confidence: None,
             agent_id: id.to_string(),
@@ -1899,17 +1899,17 @@ fn stop_running_agents_since_closes_only_current_live_manifests() {
             route_source: None,
             model: Some("gpt-5.5".to_string()),
             sees: Vec::new(),
-            status: status.to_string(),
+            status: "running".to_string(),
             output_file: dir.join(format!("{id}.md")).display().to_string(),
             manifest_file: dir.join(format!("{id}.json")).display().to_string(),
-            created_at: created_at.to_string(),
+            created_at: "200".to_string(),
             pane: None,
             owner_pid: None,
             run_generation: 0,
-            started_at: Some(created_at.to_string()),
+            started_at: Some("200".to_string()),
             completed_at: None,
             completion_published_at: None,
-            lane_events: vec![runtime::LaneEvent::started(created_at.to_string())],
+            lane_events: vec![runtime::LaneEvent::started("200")],
             current_blocker: None,
             error: None,
             token_history: Vec::new(),
@@ -1924,10 +1924,6 @@ fn stop_running_agents_since_closes_only_current_live_manifests() {
             lifecycle: crate::misc_tools::agent_tools::AgentLifecycle::default(),
         }
     }
-    fn write(manifest: &AgentOutput) {
-        std::fs::write(&manifest.output_file, "# Agent\n").expect("write output");
-        write_agent_manifest(manifest).expect("write manifest");
-    }
     fn status(dir: &std::path::Path, id: &str) -> String {
         let text = std::fs::read_to_string(dir.join(format!("{id}.json"))).expect("read manifest");
         serde_json::from_str::<AgentOutput>(&text)
@@ -1939,49 +1935,11 @@ fn stop_running_agents_since_closes_only_current_live_manifests() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let dir = std::env::temp_dir().join(format!("zo-stop-agents-{unique}"));
+    let dir = std::env::temp_dir().join(format!("zo-agent-stop-{unique}"));
     std::fs::create_dir_all(&dir).expect("mkdir");
-    for item in [
-        manifest(&dir, "live-running", "running", "200"),
-        manifest(&dir, "live-pending", "pending", "201"),
-        manifest(&dir, "old-running", "running", "100"),
-        manifest(&dir, "done", "completed", "202"),
-    ] {
-        write(&item);
-    }
-    let cancel_signal = runtime::HookAbortSignal::new();
-    register_agent_cancel_signal("live-running".to_string(), 0, cancel_signal.clone());
-
-    let stopped = stop_running_agents_in_store_since_without_notify(&dir, 150, "cancelled by test");
-
-    assert_eq!(stopped, 2);
-    assert!(
-        cancel_signal.is_aborted(),
-        "stopping a live manifest should abort the matching in-process agent"
-    );
-    assert_eq!(status(&dir, "live-running"), "stopped");
-    assert_eq!(status(&dir, "live-pending"), "stopped");
-    assert_eq!(status(&dir, "old-running"), "running");
-    assert_eq!(status(&dir, "done"), "completed");
-
-    let stopped_text =
-        std::fs::read_to_string(dir.join("live-running.json")).expect("read stopped manifest");
-    let stopped_manifest: AgentOutput =
-        serde_json::from_str(&stopped_text).expect("parse stopped manifest");
-    assert!(
-        stopped_manifest.completed_at.is_some(),
-        "stopped agents should become terminal immediately"
-    );
-    assert_eq!(stopped_manifest.current_tool, None);
-    assert!(
-        std::fs::read_to_string(dir.join("live-running.md"))
-            .expect("read output")
-            .contains("- status: stopped"),
-        "agent output should record the stop"
-    );
-
-    let race = manifest(&dir, "race-running", "running", "203");
-    write(&race);
+    let race = manifest(&dir, "race-running");
+    std::fs::write(&race.output_file, "# Agent\n").expect("write output");
+    write_agent_manifest(&race).expect("write manifest");
     let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
     let handles = (0..2)
         .map(|_| {
@@ -2000,6 +1958,12 @@ fn stop_running_agents_since_closes_only_current_live_manifests() {
         .filter(|transitioned| *transitioned)
         .count();
     assert_eq!(owners, 1, "exactly one racing stop path owns the terminal transition");
+    assert!(
+        std::fs::read_to_string(&race.output_file)
+            .expect("read output")
+            .contains("- status: stopped"),
+        "agent output should record the stop"
+    );
 
     // A late live-activity frame uses the same per-agent lock and must re-read
     // the terminal state rather than resurrect this manifest as `running`.
@@ -2013,9 +1977,13 @@ fn stop_running_agents_since_closes_only_current_live_manifests() {
     )
     .expect("parse raced manifest");
     assert_eq!(reread.status, "stopped");
+    assert!(
+        reread.completed_at.is_some(),
+        "stopped agents should become terminal immediately"
+    );
     assert!(reread.current_tool.is_none());
 
-    let mut outside_output = manifest(&dir, "outside-output", "running", "204");
+    let mut outside_output = manifest(&dir, "outside-output");
     let outside_path = std::env::temp_dir().join(format!("zo-agent-outside-{unique}.md"));
     std::fs::write(&outside_path, "outside\n").expect("write outside output");
     outside_output.output_file = outside_path.display().to_string();
@@ -2034,7 +2002,7 @@ fn stop_running_agents_since_closes_only_current_live_manifests() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::symlink;
-        let link = manifest(&dir, "symlink-output", "running", "205");
+        let link = manifest(&dir, "symlink-output");
         let target = dir.join("symlink-target.md");
         std::fs::write(&target, "target\n").expect("write link target");
         symlink(&target, &link.output_file).expect("create output symlink");
@@ -2050,7 +2018,6 @@ fn stop_running_agents_since_closes_only_current_live_manifests() {
         assert_eq!(status(&dir, "symlink-output"), "running");
     }
 
-    unregister_agent_cancel_signal("live-running", 0);
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -2517,240 +2484,9 @@ fn stale_generation_publication_does_not_stamp_a_resumed_manifest() {
 }
 
 #[test]
-#[allow(clippy::too_many_lines)]
-fn dead_worker_running_manifest_is_failed_and_publishes_completion() {
-    let store = TempAgentStore::new("dead-worker-reconcile");
-    std::fs::create_dir_all(&store.path).expect("create agent store");
-    let _guard = EnvGuard::set("ZO_AGENT_STORE", store.path.to_str().expect("utf-8 store"));
-    let _completion_guard = completion::lock_completion_store_for_tests();
-    let agent_id = format!(
-        "agent-dead-worker-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos()
-    );
-    let manifest_path = store.path.join(format!("{agent_id}.json"));
-    let output_path = store.path.join(format!("{agent_id}.md"));
-    let manifest = AgentOutput {
-        route_probe_confidence: None,
-        agent_id: agent_id.clone(),
-        parent_session_id: Some("session-parent".to_string()),
-        tool_call_id: None,
-        name: "dead worker".to_string(),
-        label: None,
-        description: "test inverse reaper".to_string(),
-        subagent_type: Some("general-purpose".to_string()),
-        requested_model: None,
-        resolved_model: None,
-        route_reason: None,
-        route_role: None,
-        route_complexity: None,
-        route_risk: None,
-        route_source: None,
-        model: None,
-        sees: Vec::new(),
-        status: "running".to_string(),
-        output_file: output_path.display().to_string(),
-        manifest_file: manifest_path.display().to_string(),
-        created_at: "100".to_string(),
-        pane: None,
-        owner_pid: Some(std::process::id()),
-        run_generation: 7,
-        started_at: Some("100".to_string()),
-        completed_at: None,
-        completion_published_at: None,
-        lane_events: vec![runtime::LaneEvent::started("100")],
-        current_blocker: None,
-        error: None,
-        token_history: Vec::new(),
-        current_tool: Some("cargo test".to_string()),
-        awaiting_provider_since: None,
-        recent_tools: Vec::new(),
-        tool_calls: 1,
-        current_phase: None,
-        output_tail: String::new(),
-        last_activity_at: Some(100),
-        activity: AgentActivityTelemetry::default(),
-        lifecycle: crate::misc_tools::agent_tools::AgentLifecycle::default(),
-    };
-    std::fs::write(&output_path, "# Agent Task\n").expect("write output");
-    let mut transcript = runtime::Session::new();
-    transcript
-        .push_user_text("original task context")
-        .expect("seed transcript");
-    transcript
-        .save_to_path(store.path.join(format!("{agent_id}.session.jsonl")))
-        .expect("persist resume snapshot");
-    write_agent_manifest(&manifest).expect("write manifest");
-    reset_agent_completion(&agent_id);
-
-    assert!(!agent_worker_is_live(&agent_id));
-    assert!(
-        reconcile_dead_agent_worker(&AgentRegistry::at_root_for_tests("session-reconcile", &store.path), &agent_id),
-        "the first sweep must claim and settle the dead worker"
-    );
-    assert!(
-        !reconcile_dead_agent_worker(&AgentRegistry::at_root_for_tests("session-reconcile", &store.path), &agent_id),
-        "a second sweep must not publish a duplicate"
-    );
-
-    let settled: AgentOutput = serde_json::from_str(
-        &std::fs::read_to_string(&manifest_path).expect("read settled manifest"),
-    )
-    .expect("parse settled manifest");
-    assert_eq!(settled.status, "failed");
-    assert_eq!(
-        settled.error.as_deref(),
-        Some("worker died without delivering a result")
-    );
-    assert!(settled.completed_at.is_some());
-    assert!(settled.current_tool.is_none());
-
-    let completion = wait_for_agent_completions(
-        std::slice::from_ref(&agent_id),
-        std::time::Duration::ZERO,
-    );
-    assert_eq!(completion.len(), 1);
-    assert_eq!(completion[0].status, "failed");
-    assert_eq!(
-        completion[0].error.as_deref(),
-        Some("worker died without delivering a result")
-    );
-
-    reset_agent_completion(&agent_id);
-    assert!(
-        reconcile_dead_agent_worker(&AgentRegistry::at_root_for_tests("session-reconcile", &store.path), &agent_id),
-        "a terminal manifest with no stored completion is representable"
-    );
-    assert!(
-        !reconcile_dead_agent_worker(&AgentRegistry::at_root_for_tests("session-reconcile", &store.path), &agent_id),
-        "terminal completion recovery also publishes exactly once"
-    );
-
-    let captured: std::sync::Arc<std::sync::Mutex<Option<AgentJob>>> =
-        std::sync::Arc::default();
-    let capture = std::sync::Arc::clone(&captured);
-    let resumed = resume_agent_with_spawn(
-        None,
-        &settled,
-        "continue from the preserved context",
-        None,
-        None,
-        None,
-        None,
-        false,
-        move |job| {
-            *capture.lock().expect("capture resumed job") = Some(job);
-            Ok(())
-        },
-    )
-    .expect("dead-worker failure remains resumable")
-    .manifest;
-    let resumed_job = captured
-        .lock()
-        .expect("capture resumed job")
-        .take()
-        .expect("resume spawn called");
-    assert!(resumed_job.resume);
-    assert!(resumed_job.transcript_path.is_some());
-    assert_eq!(resumed.status, "running");
-    assert_eq!(resumed.run_generation, manifest.run_generation + 1);
-
-    clear_background_agent(&resumed.agent_id);
-    unregister_agent_cancel_signal(&resumed.agent_id, resumed.run_generation);
-    unregister_agent_steering(&resumed.agent_id, resumed.run_generation);
-}
-
-#[test]
-fn stop_running_agents_since_for_session_leaves_foreign_session_agents_running() {
-    fn manifest(
-        dir: &std::path::Path,
-        id: &str,
-        session_id: &str,
-        created_at: &str,
-    ) -> AgentOutput {
-        AgentOutput {
-            route_probe_confidence: None,
-            agent_id: id.to_string(),
-            parent_session_id: Some(session_id.to_string()),
-            tool_call_id: None,
-            name: id.to_string(),
-            label: None,
-            description: "agent".to_string(),
-            subagent_type: Some("Explore".to_string()),
-            requested_model: None,
-            resolved_model: Some("gpt-5.5".to_string()),
-            route_reason: None,
-            route_role: None,
-            route_complexity: None,
-            route_risk: None,
-            route_source: None,
-            model: Some("gpt-5.5".to_string()),
-            sees: Vec::new(),
-            status: "running".to_string(),
-            output_file: dir.join(format!("{id}.md")).display().to_string(),
-            manifest_file: dir.join(format!("{id}.json")).display().to_string(),
-            created_at: created_at.to_string(),
-            pane: None,
-            owner_pid: None,
-            run_generation: 0,
-            started_at: Some(created_at.to_string()),
-            completed_at: None,
-            completion_published_at: None,
-            lane_events: Vec::new(),
-            current_blocker: None,
-            error: None,
-            token_history: Vec::new(),
-            current_tool: None,
-            awaiting_provider_since: None,
-            recent_tools: Vec::new(),
-            tool_calls: 0,
-            current_phase: None,
-            output_tail: String::new(),
-            last_activity_at: None,
-            activity: AgentActivityTelemetry::default(),
-            lifecycle: crate::misc_tools::agent_tools::AgentLifecycle::default(),
-        }
-    }
-    fn write(manifest: &AgentOutput) {
-        std::fs::write(&manifest.output_file, "# Agent\n").expect("write output");
-        write_agent_manifest(manifest).expect("write manifest");
-    }
-    fn status(dir: &std::path::Path, id: &str) -> String {
-        let text = std::fs::read_to_string(dir.join(format!("{id}.json"))).expect("read manifest");
-        serde_json::from_str::<AgentOutput>(&text)
-            .expect("parse manifest")
-            .status
-    }
-
-    let unique = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!("zo-stop-agents-session-{unique}"));
-    std::fs::create_dir_all(&dir).expect("mkdir");
-    write(&manifest(&dir, "current", "session-a", "200"));
-    write(&manifest(&dir, "foreign", "session-b", "201"));
-
-    let stopped = stop_running_agents_in_store_since_for_session_without_notify(
-        &dir,
-        150,
-        Some("session-a"),
-        "cancelled by test",
-    );
-
-    assert_eq!(stopped, 1);
-    assert_eq!(status(&dir, "current"), "stopped");
-    assert_eq!(status(&dir, "foreign"), "running");
-    std::fs::remove_dir_all(&dir).ok();
-}
-
-#[test]
 fn parent_session_belongs_covers_the_full_filter_matrix() {
-    // The shared core that both the typed `tools` stop paths and the CLI's
-    // `serde_json::Value` HUD/detail/workflow filters delegate to. This table
-    // pins every branch so neither surface can drift from the rule.
+    // The one rule that stopping an agent, sending it a message and clearing a
+    // session's completion marks all ask. This table pins every branch.
     let cases = [
         // (parent_session_id, session_id, allow_unstamped, expected, why)
         (

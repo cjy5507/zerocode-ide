@@ -113,15 +113,13 @@ pub use agent_tools::{
     store_root_for, AgentRegistry, RegistryRecord, background_completion_matches_session,
     background_agent_count, background_agent_ids_snapshot, clear_background_agent, is_background_agent,
     mark_background_agent, runs_on_the_helper_model,
-    reconcile_dead_agent_worker,
     background_task_completion, notify_background_task_completion,
     loaded_custom_agents, LoadedCustomAgent,
     live_pane_children, PaneChildChannel,
     parent_session_belongs, provider_error_class_from_completion, provider_error_class_metadata,
     reap_orphaned_agents, register_agent_completion_channel,
-    stop_agent_for_session, stop_running_agents_since,
-    stop_running_agents_since_for_session, stop_running_agents_since_for_strict_session,
-    wait_for_agent_completions, AgentCompletion, AgentStopOutcome, StopReason, AGENT_MESSAGE_STATUS,
+    stop_agent_for_session, wait_for_agent_completions,
+    AgentCompletion, AgentStopOutcome, StopReason, AGENT_MESSAGE_STATUS,
     AGENT_STALLED_STATUS, AGENT_STARVED_STATUS,
 };
 pub(crate) use audit::run_audit;

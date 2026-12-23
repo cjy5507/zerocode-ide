@@ -455,40 +455,10 @@ pub(super) fn persist_agent_terminal_state_with_history(
     error: Option<String>,
     token_history: Vec<u32>,
 ) -> Result<(), String> {
-    persist_agent_terminal_state_with_history_if_running(
-        manifest,
-        status,
-        result,
-        error,
-        token_history,
-    )
-    .map(|_| ())
-}
-
-pub(super) fn persist_agent_failed_state_if_running(
-    manifest: &AgentOutput,
-    error: String,
-) -> Result<bool, String> {
-    persist_agent_terminal_state_with_history_if_running(
-        manifest,
-        "failed",
-        None,
-        Some(error),
-        Vec::new(),
-    )
-}
-
-fn persist_agent_terminal_state_with_history_if_running(
-    manifest: &AgentOutput,
-    status: &str,
-    result: Option<&str>,
-    error: Option<String>,
-    token_history: Vec<u32>,
-) -> Result<bool, String> {
     with_agent_manifest_lock(&manifest.agent_id, || {
         let mut next_manifest = load_bound_manifest(manifest)?;
         if next_manifest.run_generation != manifest.run_generation {
-            return Ok(false);
+            return Ok(());
         }
         if super::agent_output_status_is_terminal(&next_manifest.status) {
             // A stop has already won. Keep that terminal status, but retain the
@@ -503,7 +473,7 @@ fn persist_agent_terminal_state_with_history_if_running(
                     write_agent_manifest(&next_manifest)?;
                 }
             }
-            return Ok(false);
+            return Ok(());
         }
 
         let blocker = error.as_deref().map(classify_lane_blocker);
@@ -550,7 +520,7 @@ fn persist_agent_terminal_state_with_history_if_running(
                 if let Some(err) = append_error {
                     return Err(err);
                 }
-                Ok(true)
+                Ok(())
             }
             Err(write_err) => {
                 if !is_security_validation_rejection(&write_err) {
