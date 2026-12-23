@@ -3401,6 +3401,8 @@ registerI18nCatalog("es", {
     "board.peek": "Vista previa de la pantalla del agente",
     "board.openWorktree": "Abrir espacio de trabajo",
     "notify.blocked": "Las notificaciones del sistema están bloqueadas — un agente puede esperar y nada sonará. Permítelas en Ajustes del Sistema > Notificaciones.",
+    "accountSwitch.notStarted": "El panel «{{name}}» se cerró al cambiar de cuenta. Su programa anterior terminó, pero no se pudo abrir uno nuevo ({{why}}). La conversación se conserva: vuelve a abrirla aquí o desde las conversaciones anteriores.",
+    "accountSwitch.stillRunning": "Al cambiar de cuenta no se pudo continuar la conversación del panel «{{name}}». Su programa anterior aún no ha terminado. Cuando termine, vuelve a abrirla aquí o desde las conversaciones anteriores.",
     "codexRoute.degraded": "La ruta nativa de Codex no estaba disponible, así que la entrega de punteros cambió a PTY: {{reason}}",
     "codexRoute.status": "La entrega de punteros de {{count}} agente(s) Codex usa la vía alternativa PTY. Haz clic para revisar el motivo. {{reason}}",
     "auto.mode": "Dónde se ejecuta",

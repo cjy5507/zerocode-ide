@@ -3401,6 +3401,8 @@ registerI18nCatalog("zh", {
     "board.peek": "代理屏幕预览",
     "board.openWorktree": "打开工作区",
     "notify.blocked": "系统通知已被阻止 — 代理在等待也不会响铃。请在系统设置 > 通知中允许。",
+    "accountSwitch.notStarted": "切换账号时，“{{name}}”窗格已关闭。旧程序已结束，但未能重新打开（{{why}}）。对话仍然保留，可以在这里或从过往对话中重新打开。",
+    "accountSwitch.stillRunning": "切换账号时，未能继续“{{name}}”窗格中的对话。旧程序尚未结束。结束后，可以在这里或从过往对话中重新打开。",
     "codexRoute.degraded": "Codex 原生路由不可用，指针传递已切换到 PTY：{{reason}}",
     "codexRoute.status": "{{count}} 个 Codex 工作器的指针传递正在使用 PTY 回退。点击可查看原因。{{reason}}",
     "auto.mode": "运行位置",

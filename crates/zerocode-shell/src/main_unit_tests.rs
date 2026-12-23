@@ -48437,6 +48437,90 @@ mod live_account_switch_tests {
         assert!(stood, "a server outside the pane's group was ended");
     }
 
+    /// An old program that will not end, or takes no signal, is never joined
+    /// by a second one; one that was never signalled keeps its pane.
+    #[test]
+    fn nothing_starts_beside_a_program_that_did_not_end() {
+        use crate::durable_lifecycle::terminal::tests::{journal, program};
+        use crate::live_account_switch::Unswapped;
+        let refused = |stays_alive: bool, refused: bool, journalled: bool| {
+            let root = tempfile::tempdir().expect("journal root");
+            let journal = journal(root.path());
+            let (pty, control) = program(&journal);
+            {
+                let mut control = control.lock().unwrap();
+                (control.stays_alive, control.refused) = (stays_alive, refused);
+            }
+            let terminals = crate::terminal_registry::TerminalRegistry::default();
+            terminals.insert(7, pty);
+            let out = crate::live_account_switch::swap_program(
+                &terminals,
+                journalled.then_some((&journal, "test-epoch")),
+                7,
+                (),
+                |()| -> Result<(), String> { panic!("a second program was started") },
+            );
+            assert!(terminals.contains_key(&7), "the pane's program was let go");
+            out.expect_err("the old program still stands")
+        };
+        std::thread::scope(|all| {
+            let lingering = all.spawn(|| refused(true, false, true));
+            assert!(matches!(refused(false, true, true), Unswapped::Lingers(_)));
+            assert!(matches!(
+                refused(false, false, false),
+                Unswapped::Stands((), _)
+            ));
+            assert!(matches!(lingering.join().unwrap(), Unswapped::Lingers(_)));
+        });
+    }
+
+    /// The next program's refusal reaches the caller, which says it.
+    #[test]
+    fn a_next_program_that_does_not_start_says_why() {
+        use crate::durable_lifecycle::terminal::tests::{journal, program};
+        let root = tempfile::tempdir().expect("journal root");
+        let journal = journal(root.path());
+        let terminals = crate::terminal_registry::TerminalRegistry::default();
+        terminals.insert(7, program(&journal).0);
+        let out = crate::live_account_switch::swap_program(
+            &terminals,
+            Some((&journal, "test-epoch")),
+            7,
+            (),
+            |()| -> Result<(), String> { Err("no such program".to_string()) },
+        );
+        assert!(
+            matches!(out, Err(crate::live_account_switch::Unswapped::NotStarted(why)) if why == "no such program")
+        );
+        assert!(!terminals.contains_key(&7));
+    }
+
+    /// A conversation whose old program was not seen to leave opens nowhere
+    /// until it has.
+    #[cfg(unix)]
+    #[test]
+    fn a_conversation_stays_shut_while_its_old_program_stands() {
+        use crate::live_account_switch::{hold_until_gone, still_held};
+        let (mut old, _) = pane_running("echo ready; exec sleep 600", &["ready"]);
+        let group = old.pid().expect("the old program's pid");
+        hold_until_gone(
+            "t-203808-held",
+            crate::agent_teams::ExitWitness {
+                group,
+                started: crate::resource_usage::process_start_identity(group).ok(),
+            },
+        );
+        assert!(still_held("t-203808-held"));
+        assert!(!still_held("t-203808-other"));
+        old.kill().expect("end the test's own program");
+        assert!(crate::cmd::wait_process_group_gone(
+            group,
+            crate::cmd::HAND_OVER_EXIT_WAIT,
+            crate::cmd::HAND_OVER_EXIT_POLL,
+        ));
+        assert!(!still_held("t-203808-held"));
+    }
+
     #[test]
     fn codex_live_switch_checks_codex_home_match() {
         let root = tempfile::tempdir().expect("temp codex root");

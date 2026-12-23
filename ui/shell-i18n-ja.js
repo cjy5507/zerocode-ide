@@ -3401,6 +3401,8 @@ registerI18nCatalog("ja", {
     "board.peek": "エージェント画面のプレビュー",
     "board.openWorktree": "ワークスペースを開く",
     "notify.blocked": "システム通知がブロックされています — エージェントが待っていても鳴りません。システム設定 > 通知で許可してください。",
+    "accountSwitch.notStarted": "アカウントの切り替え中に「{{name}}」のペインが閉じました。前のプログラムは終了しましたが、新しく開けませんでした（{{why}}）。会話は残っているので、ここか過去の会話から開き直せます。",
+    "accountSwitch.stillRunning": "アカウントの切り替えで「{{name}}」のペインの会話を続けて開けませんでした。前のプログラムがまだ終了していません。終了したら、ここか過去の会話から開き直せます。",
     "codexRoute.degraded": "Codex のネイティブルートを利用できないため、ポインター配信を PTY に切り替えました: {{reason}}",
     "codexRoute.status": "{{count}} 件の Codex ワーカーのポインター配信が PTY フォールバックを使用中です。クリックして理由を確認してください。{{reason}}",
     "auto.mode": "実行場所",
