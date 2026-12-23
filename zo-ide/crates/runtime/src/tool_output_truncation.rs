@@ -80,8 +80,6 @@ pub struct TruncatedOutput {
     pub content: String,
     /// Whether the output was shortened.
     pub was_truncated: bool,
-    /// Unicode character count of the original string before any truncation.
-    pub original_len: usize,
 }
 
 /// Tools whose result is a JSON envelope that downstream consumers re-parse
@@ -118,7 +116,6 @@ pub fn truncate_tool_output(
     tool_name: &str,
     config: &TruncationConfig,
 ) -> TruncatedOutput {
-    let original_len = output.chars().count();
     let explicit_override = config.explicit_override(tool_name);
     // JSON-envelope tools are returned intact when oversized: cutting their
     // envelope mid-string would store invalid JSON. An EXPLICIT per-tool override
@@ -136,22 +133,19 @@ pub fn truncate_tool_output(
             return TruncatedOutput {
                 content,
                 was_truncated: true,
-                original_len,
             };
         }
         return TruncatedOutput {
             content: output.to_string(),
             was_truncated: false,
-            original_len,
         };
     }
     let limit = config.limit_for(tool_name);
 
-    if original_len <= limit {
+    if output.chars().count() <= limit {
         return TruncatedOutput {
             content: output.to_string(),
             was_truncated: false,
-            original_len,
         };
     }
 
@@ -163,7 +157,6 @@ pub fn truncate_tool_output(
             return TruncatedOutput {
                 content,
                 was_truncated: true,
-                original_len,
             };
         }
     }
@@ -174,7 +167,6 @@ pub fn truncate_tool_output(
         return TruncatedOutput {
             content,
             was_truncated: true,
-            original_len,
         };
     }
 
@@ -190,7 +182,6 @@ pub fn truncate_tool_output(
         return TruncatedOutput {
             content: digest_text_head_tail(output, limit, "page body", "page"),
             was_truncated: true,
-            original_len,
         };
     }
 
@@ -206,7 +197,6 @@ pub fn truncate_tool_output(
     TruncatedOutput {
         content: digest_text_head_tail(output, limit, "output", "output"),
         was_truncated: true,
-        original_len,
     }
 }
 
@@ -675,7 +665,6 @@ mod tests {
 
         let result = truncate_tool_output(&envelope, "read_file", &cfg);
         assert!(result.was_truncated);
-        assert_eq!(result.original_len, envelope.chars().count());
 
         let parsed: ReadFileOutput =
             serde_json::from_str(&result.content).expect("the envelope stays valid JSON");
@@ -812,7 +801,6 @@ mod tests {
         let result = truncate_tool_output("hello world", "read_file", &cfg);
         assert_eq!(result.content, "hello world");
         assert!(!result.was_truncated);
-        assert_eq!(result.original_len, "hello world".chars().count());
     }
 
     #[test]
@@ -821,7 +809,6 @@ mod tests {
         let result = truncate_tool_output("", "read_file", &cfg);
         assert_eq!(result.content, "");
         assert!(!result.was_truncated);
-        assert_eq!(result.original_len, 0);
     }
 
     #[test]
@@ -839,7 +826,6 @@ mod tests {
         let s = "a".repeat(cfg.default_max_chars + 1);
         let result = truncate_tool_output(&s, "grep", &cfg);
         assert!(result.was_truncated);
-        assert_eq!(result.original_len, cfg.default_max_chars + 1);
         // Generic over-cap text now gets a head+tail digest, not a head-only cut.
         assert!(result.content.chars().count() <= cfg.default_max_chars);
         assert!(result.content.contains("output middle elided"));
@@ -1053,7 +1039,6 @@ mod tests {
         let result = truncate_tool_output(&body, "mcp__weather__forecast", &cfg);
 
         assert!(result.was_truncated);
-        assert_eq!(result.original_len, body.chars().count());
         assert!(result.content.chars().count() <= cfg.default_max_chars);
         assert!(result.content.contains("HEAD_SUMMARY_UNIQUE"), "head kept");
         assert!(result.content.contains("TAIL_CONCLUSION_UNIQUE"), "tail kept");
@@ -1244,7 +1229,6 @@ mod tests {
         let result = truncate_tool_output(&body, "WebFetch", &cfg);
 
         assert!(result.was_truncated);
-        assert_eq!(result.original_len, body.chars().count());
         assert!(
             result.content.chars().count() <= cfg.default_max_chars,
             "digest must stay within the cap"
@@ -1313,7 +1297,6 @@ mod tests {
         let result = truncate_tool_output(&envelope, "read_file", &cfg);
 
         assert!(result.was_truncated, "an over-cap body is shortened");
-        assert_eq!(result.original_len, envelope.chars().count());
         let parsed: ReadFileOutput = serde_json::from_str(&result.content)
             .expect("oversized read_file output must remain valid JSON");
         assert!(parsed.file.content.chars().count() <= cfg.default_max_chars);
@@ -1330,9 +1313,8 @@ mod tests {
         cfg.default_max_chars = 10;
 
         // Exactly 10 chars -- should not truncate.
-        let result = truncate_tool_output(&s, "read_file", &cfg);
+        let result = truncate_tool_output(&s, "grep", &cfg);
         assert!(!result.was_truncated);
-        assert_eq!(result.original_len, 10);
     }
 
     #[test]
@@ -1345,7 +1327,6 @@ mod tests {
 
         let result = truncate_tool_output(&s, "grep", &cfg);
         assert!(result.was_truncated);
-        assert_eq!(result.original_len, 400);
 
         // The digest must stay within the cap and never split a codepoint.
         assert!(result.content.chars().count() <= 300);
@@ -1362,9 +1343,8 @@ mod tests {
         let mut cfg = default_config();
         cfg.default_max_chars = 5;
 
-        let result = truncate_tool_output(&s, "read_file", &cfg);
+        let result = truncate_tool_output(&s, "grep", &cfg);
         assert!(!result.was_truncated);
-        assert_eq!(result.original_len, 5);
     }
 
     #[test]
@@ -1382,18 +1362,6 @@ mod tests {
         assert!(result.content.is_char_boundary(result.content.len()));
         assert!(result.content.contains('\u{1F600}'));
         assert!(!result.content.contains('\u{FFFD}'));
-    }
-
-    #[test]
-    fn original_len_is_char_count_not_byte_count() {
-        // 5 Korean chars = 15 bytes; original_len must report 5 (chars).
-        let s: String = "\u{AC00}".repeat(5);
-        let mut cfg = default_config();
-        cfg.default_max_chars = 100;
-
-        let result = truncate_tool_output(&s, "read_file", &cfg);
-        assert_eq!(result.original_len, 5);
-        assert_ne!(result.original_len, s.len()); // must NOT be byte count
     }
 
     /// An over-cap skill keeps its envelope's JSON shape (t-115139 Z7). The

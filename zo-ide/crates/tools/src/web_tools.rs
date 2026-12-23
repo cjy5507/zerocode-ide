@@ -1468,10 +1468,8 @@ mod tests {
             "zo-webfetch-artifact-{}",
             std::process::id()
         ));
-        let stored = crate::artifacts::store_transformed(Some(&dir), &full, false, true)
-            .expect("oversized fetch body is stored");
-        let recovered =
-            std::fs::read_to_string(dir.join(&stored.sha256)).expect("artifact readable");
+        let sha256 = crate::artifacts::keep_cut_output(Some(&dir), &full).expect("oversized fetch body is stored");
+        let recovered = std::fs::read_to_string(dir.join(sha256)).expect("artifact readable");
         assert_eq!(recovered, full, "the whole body is recoverable");
         let _ = std::fs::remove_dir_all(&dir);
     }

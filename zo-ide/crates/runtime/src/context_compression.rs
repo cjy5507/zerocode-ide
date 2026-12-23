@@ -174,8 +174,7 @@ pub fn wire_tool_output(
 
 /// The uncached wire transform: strip any recovery notice, compress the body,
 /// then re-append the notice and what the conversation wrote after the result.
-/// Only the wire compacts named envelopes; doing so at dispatch would store a
-/// recovery artifact for mere indentation.
+/// Only the wire compacts named envelopes.
 fn compress_wire_view(output: &str, tool_name: &str, rewrite: WireRewrite) -> String {
     let (envelope, after) = split_envelope(output);
     let (body, recovery_notice) = take_recovery_notice(envelope);

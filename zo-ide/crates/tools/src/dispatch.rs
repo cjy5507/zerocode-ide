@@ -23,7 +23,7 @@ use runtime::{
     auto_format::{self, FormatOutcome},
     context_compression::{compress_tool_output, compression_enabled},
     permission_enforcer::{EnforcementResult, PermissionEnforcer},
-    truncate_tool_output, TruncatedOutput, TruncationConfig,
+    truncate_tool_output, TruncationConfig,
 };
 use runtime::ToolExecutionResult;
 use serde::Deserialize;
@@ -192,10 +192,8 @@ pub fn bound_tool_error_text(text: String, artifact_dir: Option<&Path>) -> Strin
     // Store before cutting: the notice below is only worth emitting if the full
     // text actually persisted, and a store failure must not advertise an id
     // that cannot be resolved.
-    let artifact = crate::artifacts::store_transformed(artifact_dir, &text, false, true);
-    let notice = artifact
-        .as_ref()
-        .map(|artifact| format!("\n{}", recovery_notice(&artifact.sha256)))
+    let notice = crate::artifacts::keep_cut_output(artifact_dir, &text)
+        .map(|sha256| format!("\n{}", recovery_notice(&sha256)))
         .unwrap_or_default();
     // The cap is a ceiling on the WHOLE replacement, not just on the surviving
     // slices, so the marker and the recovery notice come out of the same budget
@@ -242,11 +240,10 @@ pub fn bound_tool_output_text(
     }
     // Store before advertising: a notice naming a sha that cannot be resolved is
     // worse than no notice (same rule as `bound_tool_error_text`).
-    let artifact = crate::artifacts::store_transformed(artifact_dir, &text, false, true);
     let mut content = truncated.content;
-    if let Some(artifact_ref) = &artifact {
+    if let Some(sha256) = crate::artifacts::keep_cut_output(artifact_dir, &text) {
         content.push('\n');
-        content.push_str(&recovery_notice(&artifact_ref.sha256));
+        content.push_str(&recovery_notice(&sha256));
     }
     content
 }
@@ -347,12 +344,7 @@ pub(crate) fn finish_successful_tool_output(
     artifact_dir: Option<&Path>,
 ) -> String {
     let enriched = maybe_enrich_file_tool_result(ctx, canonical_ref, input, raw);
-    // A bash run past its in-memory cap points at the spill holding every
-    // byte; that — not the capped envelope — is what the artifact keeps and
-    // what the fold reads, so the middle the cap dropped is neither lost to
-    // `retrieve_tool_output` nor invisible to the digester.
     let shell_run = shell_run(canonical_ref, &enriched);
-    let raw_spill = shell_run.as_ref().and_then(|run| run.raw_output_path.as_deref()).and_then(read_spill);
 
     // Compute the model-facing compressed/outline view first: it is what
     // bounds the wire size for JSON-envelope tools (read_file) whose raw
@@ -371,60 +363,48 @@ pub(crate) fn finish_successful_tool_output(
     });
     // With the wire's own pass switched off the envelope would go out as it
     // is, however long: the view is stored instead.
-    let kept_whole = compression_enabled() && measured.is_some_and(|text| text.chars().count() <= limit);
-    let truncated = if kept_whole {
-        TruncatedOutput { content: enriched.clone(), was_truncated: false, original_len: enriched.chars().count() }
-    } else {
-        truncate_tool_output(text.unwrap_or(&enriched), canonical_ref, global_truncation_config())
-    };
-    // Phase-4: transformed output keeps its full pre-transform content as a
-    // content-addressed artifact (best-effort) so it stays recoverable without
-    // rendering raw bytes without bound into the transcript. The `None`
-    // override resolves the global `.zo/artifacts` store; tests inject a dir.
-    let artifact = crate::artifacts::store_transformed(
-        artifact_dir,
-        &raw_spill.as_deref().map_or_else(
-            || uncut_text(canonical_ref, &enriched, text, shell_run.as_ref()),
-            Cow::Borrowed,
-        ),
-        compressed.was_compressed,
-        truncated.was_truncated,
+    if compression_enabled() && measured.is_some_and(|text| text.chars().count() <= limit) {
+        return enriched;
+    }
+    let truncated = truncate_tool_output(text.unwrap_or(&enriched), canonical_ref, global_truncation_config());
+    if !truncated.was_truncated {
+        return truncated.content;
+    }
+
+    // A bash run past its in-memory cap points at the spill holding every
+    // byte; that — not the capped envelope — is what is kept and what the
+    // fold reads, so the middle the cap dropped is neither lost to
+    // `retrieve_tool_output` nor invisible to the digester.
+    let raw_spill = shell_run.as_ref().and_then(|run| run.raw_output_path.as_deref()).and_then(read_spill);
+    let whole = raw_spill.as_deref().map_or_else(
+        || uncut_text(canonical_ref, &enriched, text, shell_run.as_ref()),
+        Cow::Borrowed,
     );
     // r41: an over-cap result of a line-stream tool is folded by the provider's
     // fast model into the lines that matter, checked verbatim against the
     // source, instead of the blind head+tail cut. The plain-text view is what
-    // the digester reads; the raw bytes stay in the artifact either way, and
-    // `None` keeps the cut exactly as it was.
-    let digest = truncated
-        .was_truncated
-        .then(|| {
-            crate::tool_digest::digest_over_cap(
-                ctx,
-                canonical_ref,
-                input,
-                raw_spill.as_deref().unwrap_or(&compressed.content),
-                limit,
-            )
-        })
-        .flatten()
-        .map(|folded| under_the_first_line(folded, shell_run.as_ref()));
-    let mut content = digest.unwrap_or(truncated.content);
-    // CCR retrieve half: tell the model how to get the cut bytes back. Only
-    // when the artifact actually persisted — a store failure must not
-    // advertise an id that cannot be resolved — and only when bytes were
-    // actually withheld. A compression-only artifact lost nothing the model
-    // can miss, so it stays stored but silent — advertising it put ~180 chars
-    // of retrieval instructions on every small bash result.
-    if let Some(artifact_ref) = artifact.filter(|_| truncated.was_truncated) {
+    // the digester reads, and `None` keeps the cut exactly as it was.
+    let content = crate::tool_digest::digest_over_cap(
+        ctx,
+        canonical_ref,
+        input,
+        raw_spill.as_deref().unwrap_or(&compressed.content),
+        limit,
+    )
+    .map_or(truncated.content, |folded| under_the_first_line(folded, shell_run.as_ref()));
+    // CCR retrieve half: tell the model how to get the cut bytes back, unless
+    // they could not be kept — a store failure must not advertise an id that
+    // cannot be resolved.
+    match crate::artifacts::keep_cut_output(artifact_dir, &whole) {
         // `embed_recovery_notice` splices the notice into a JSON object and
         // falls back to appending it otherwise, so one call covers both
         // shapes: an over-cap `read_file` keeps its envelope (its `content`
         // field is what was cut), and raw text after that envelope would hand
         // the model — and the wire seam's re-parse — invalid JSON. Every
         // non-JSON result takes the fallback.
-        content = embed_recovery_notice(content, &recovery_notice(&artifact_ref.sha256));
+        Some(sha256) => embed_recovery_notice(content, &recovery_notice(&sha256)),
+        None => content,
     }
-    content
 }
 
 /// The tools whose result the model reads as text made from the envelope: a
@@ -1724,16 +1704,15 @@ mod auto_format_guard_tests {
         assert!(!content.contains("retrieve_tool_output"), "nothing was withheld");
     }
 
-    /// A small, complete output loses no bytes to compression, so the model
-    /// must not pay ~180 chars of recovery instructions for it — while the
-    /// artifact itself stays stored (recovery remains possible through the
-    /// invocation metadata, it is just not advertised).
+    /// A result that was only made shorter for the wire lost nothing, so no
+    /// copy of it is kept and the model is told of none. 176,964 of the 185,127
+    /// files kept in the 30 days to 2026-12-24 were such copies, each written
+    /// to the disk before the result went out, and no one was told their ids.
     #[test]
-    fn small_bash_dispatch_stores_artifact_without_advertising_recovery() {
+    fn a_result_that_was_not_cut_leaves_no_file() {
         use runtime::context_compression::{wire_tool_output, WireRewrite};
 
         let artifact_dir = unique_temp_path("bash-small-artifacts");
-        std::fs::create_dir_all(&artifact_dir).expect("create artifact dir");
         // The bash call spawns from the process cwd, which the tests that
         // move it change only while they hold `env_lock` (t-47231).
         let _guard = crate::tests::env_lock()
@@ -1754,21 +1733,14 @@ mod auto_format_guard_tests {
         assert!(content.contains("waited"));
         assert!(
             !content.contains("retrieve_tool_output"),
-            "compression-only result must not advertise recovery: {content}"
+            "nothing was cut, so there is nothing to ask for: {content}"
         );
         let model_view = wire_tool_output(&content, "bash", false, WireRewrite::Full);
         assert!(
             !model_view.contains("retrieve_tool_output"),
-            "wire view must not resurface a compression-only notice: {model_view}"
+            "nor does the wire's view say so: {model_view}"
         );
-        let artifacts: Vec<_> = std::fs::read_dir(&artifact_dir)
-            .expect("read artifact dir")
-            .collect();
-        assert_eq!(
-            artifacts.len(),
-            1,
-            "compression-only artifact must still be stored"
-        );
+        assert!(!artifact_dir.exists(), "and no copy is kept");
     }
 
     #[test]

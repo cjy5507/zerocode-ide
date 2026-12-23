@@ -1,13 +1,10 @@
-//! Phase-4 artifact store: content-addressed persistence for large or important
-//! tool outputs.
+//! Phase-4 artifact store: the whole of every tool output that was cut.
 //!
-//! Big command/test/diff outputs shouldn't be rendered without bound into the
-//! transcript (and the model's context), but they also shouldn't be lost. This
-//! store writes such content once, addressed by its SHA-256, under
-//! `.zo/artifacts/<sha256>`, and hands back a small [`ArtifactRef`] (hash +
-//! size + kind + a short preview). The truncated text still goes to the model;
-//! the full bytes stay recoverable via [`read_artifact`]. Identical content
-//! dedups to a single file — the `sha256` *is* the id.
+//! A big output shouldn't go into the model's context without bound, and what
+//! is cut from it shouldn't be lost. `keep_cut_output` writes the whole once,
+//! addressed by its SHA-256, under `.zo/artifacts/<sha256>`, and the hash goes
+//! to the model with the cut text; [`read_artifact`] reads it back. Identical
+//! content dedups to a single file — the `sha256` *is* the id.
 
 use std::fmt::Write as _;
 use std::io::Write as _;
@@ -15,10 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-
-use crate::error::ToolError;
 
 /// Env override for the store root, mirroring `ZO_WORKFLOW_STORE`. Lets tests
 /// (and sandboxed runs) point the store at a temp dir instead of the project.
@@ -35,57 +29,17 @@ pub const ARTIFACT_STORE_ENV: &str = "ZO_ARTIFACT_STORE";
 /// zo-ide gives [`ARTIFACT_STORE_ENV`] for a session).
 pub const PROJECT_ARTIFACTS_DIR: &str = "artifacts";
 
-/// Chars kept inline on the [`ArtifactRef`] so a viewer can show a teaser without
-/// reading the whole artifact back.
-const PREVIEW_CHARS: usize = 400;
-
 static ARTIFACT_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// What an artifact holds, for display/filtering. Advisory only.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ArtifactKind {
-    CommandOutput,
-    TestLog,
-    Diff,
-    AgentResult,
-    WorkflowReport,
-    Generic,
-}
-
-/// A small, serializable handle to stored content. The `sha256` IS the artifact
-/// id (content-addressed): the same bytes always produce the same ref.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ArtifactRef {
-    pub sha256: String,
-    pub size_bytes: u64,
-    pub kind: ArtifactKind,
-    /// First `PREVIEW_CHARS` chars of the content.
-    pub preview: String,
-}
-
-/// Store `content` content-addressed by its SHA-256, returning a small ref. A
-/// non-project cwd (no resolvable store dir) still returns a valid ref — only the
-/// on-disk persistence is skipped, so hash/size/preview are always available.
-pub fn store_artifact(content: &str, kind: ArtifactKind) -> Result<ArtifactRef, ToolError> {
-    store_artifact_in(artifact_store_dir().as_deref(), content, kind)
-}
-
-fn store_artifact_in(
-    dir: Option<&Path>,
-    content: &str,
-    kind: ArtifactKind,
-) -> Result<ArtifactRef, ToolError> {
-    let sha256 = sha256_hex(content.as_bytes());
-    if let Some(dir) = dir {
-        persist_artifact(dir, &sha256, content.as_bytes())?;
-    }
-    Ok(ArtifactRef {
-        sha256,
-        size_bytes: content.len() as u64,
-        kind,
-        preview: content.chars().take(PREVIEW_CHARS).collect(),
-    })
+/// Keep the whole of an output that was cut, and return the id that
+/// `retrieve_tool_output` takes: `None` when it could not be kept, so that no
+/// notice names an id with nothing behind it. `dir_override` lets a test name
+/// a folder of its own; `None` resolves the store [`ARTIFACT_STORE_ENV`] names.
+pub(crate) fn keep_cut_output(dir_override: Option<&Path>, full: &str) -> Option<String> {
+    let dir = dir_override.map(Path::to_path_buf).or_else(artifact_store_dir)?;
+    let sha256 = sha256_hex(full.as_bytes());
+    persist_artifact(&dir, &sha256, full.as_bytes()).ok()?;
+    Some(sha256)
 }
 
 /// Read stored content back by its SHA-256. `None` if absent, corrupt,
@@ -245,26 +199,6 @@ pub fn prune_artifact_files_in(dir: &Path, cutoff: SystemTime) -> usize {
     removed
 }
 
-/// Dispatch hook: when output was compressed or truncated, preserve `full`
-/// (the pre-transform output) as a content-addressed artifact and return its
-/// ref; otherwise `None`. `dir_override` lets a test inject a temp store;
-/// `None` resolves the global `.zo/artifacts` dir. A store failure degrades
-/// to `None` — the artifact is advisory, never load-bearing.
-pub(crate) fn store_transformed(
-    dir_override: Option<&Path>,
-    full: &str,
-    was_compressed: bool,
-    was_truncated: bool,
-) -> Option<ArtifactRef> {
-    if !was_compressed && !was_truncated {
-        return None;
-    }
-    let dir = dir_override
-        .map(Path::to_path_buf)
-        .or_else(artifact_store_dir);
-    store_artifact_in(dir.as_deref(), full, ArtifactKind::CommandOutput).ok()
-}
-
 fn artifact_store_dir() -> Option<PathBuf> {
     if let Ok(path) = std::env::var(ARTIFACT_STORE_ENV) {
         return Some(PathBuf::from(path));
@@ -352,17 +286,9 @@ mod tests {
     fn store_then_read_round_trips() {
         let dir = unique_temp_dir("roundtrip");
         let content = "a large command output\n".repeat(50);
-        let stored = store_artifact_in(Some(&dir), &content, ArtifactKind::CommandOutput)
-            .expect("store succeeds");
-        assert_eq!(stored.size_bytes, content.len() as u64);
-        assert_eq!(stored.kind, ArtifactKind::CommandOutput);
-        assert!(content.starts_with(&stored.preview));
-        assert_eq!(
-            stored.preview.chars().count(),
-            PREVIEW_CHARS.min(content.chars().count())
-        );
+        let sha256 = keep_cut_output(Some(&dir), &content).expect("store succeeds");
 
-        let read = read_artifact_in(&dir, &stored.sha256).expect("read back");
+        let read = read_artifact_in(&dir, &sha256).expect("read back");
         assert_eq!(
             read, content,
             "round-trips byte-for-byte by content address"
@@ -374,9 +300,9 @@ mod tests {
     fn identical_content_dedups_to_one_file() {
         let dir = unique_temp_dir("dedup");
         let content = "same bytes";
-        let first = store_artifact_in(Some(&dir), content, ArtifactKind::Generic).unwrap();
-        let second = store_artifact_in(Some(&dir), content, ArtifactKind::Generic).unwrap();
-        assert_eq!(first, second, "same content → identical ref");
+        let first = keep_cut_output(Some(&dir), content).unwrap();
+        let second = keep_cut_output(Some(&dir), content).unwrap();
+        assert_eq!(first, second, "same content → identical id");
         // Exactly one file in the store (plus no stray temp file after rename).
         let entries: Vec<_> = std::fs::read_dir(&dir)
             .unwrap()
@@ -404,17 +330,17 @@ mod tests {
                 let barrier = Arc::clone(&barrier);
                 std::thread::spawn(move || {
                     barrier.wait();
-                    store_artifact_in(Some(&dir), &content, ArtifactKind::Generic)
+                    keep_cut_output(Some(&dir), &content)
                 })
             })
             .collect::<Vec<_>>();
-        let refs = handles
+        let ids = handles
             .into_iter()
             .map(|handle| handle.join().expect("writer thread").expect("store"))
             .collect::<Vec<_>>();
-        assert!(refs.windows(2).all(|pair| pair[0] == pair[1]));
+        assert!(ids.windows(2).all(|pair| pair[0] == pair[1]));
         assert_eq!(
-            read_artifact_in(&dir, &refs[0].sha256).as_deref(),
+            read_artifact_in(&dir, &ids[0]).as_deref(),
             Some(content.as_str())
         );
         assert_eq!(std::fs::read_dir(&*dir).expect("artifact dir").count(), 1);
@@ -423,7 +349,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn corrupt_destination_is_repaired_before_returning_a_ref() {
+    fn corrupt_destination_is_repaired_before_returning_an_id() {
         let dir = unique_temp_dir("corrupt");
         let content = "correct content";
         let sha256 = sha256_hex(content.as_bytes());
@@ -431,52 +357,19 @@ mod tests {
         std::fs::write(dir.join(&sha256), "corrupt content").expect("corrupt destination");
         assert!(read_artifact_in(&dir, &sha256).is_none(), "corruption is rejected on read");
 
-        let stored = store_artifact_in(Some(&dir), content, ArtifactKind::Generic)
-            .expect("Unix rename repairs the corrupt destination");
-        assert_eq!(stored.sha256, sha256);
+        let kept = keep_cut_output(Some(&dir), content).expect("Unix rename repairs the corrupt destination");
+        assert_eq!(kept, sha256);
         assert_eq!(read_artifact_in(&dir, &sha256).as_deref(), Some(content));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The notice is written from the id, so an output that was not kept has none.
     #[test]
-    fn missing_store_dir_still_returns_a_ref() {
-        // No persistence target, but the hash/size/preview are still computed.
-        let stored = store_artifact_in(None, "content", ArtifactKind::Diff).expect("ref computed");
-        assert_eq!(stored.sha256.len(), 64);
-        assert_eq!(stored.size_bytes, 7);
-    }
-
-    #[test]
-    fn store_transformed_persists_when_compressed_or_truncated() {
-        // This is exactly what the dispatch hook calls; an injected dir keeps it
-        // hermetic (no global `ZO_ARTIFACT_STORE`, so no race with the process
-        // spawns of other tests, and no `.zo/` pollution).
-        let dir = unique_temp_dir("store-truncated");
-
-        // Untruncated output → nothing stored, no ref.
-        assert!(store_transformed(Some(&dir), "small output", false, false).is_none());
-        assert!(!dir.exists() || std::fs::read_dir(&dir).unwrap().next().is_none());
-
-        // Truncated output → full content preserved, recoverable by content address.
-        let full = "build log line\n".repeat(5_000);
-        let stored =
-            store_transformed(Some(&dir), &full, false, true).expect("artifact when truncated");
-        assert_eq!(stored.kind, ArtifactKind::CommandOutput);
-        assert_eq!(stored.size_bytes, full.len() as u64);
-        assert_eq!(
-            read_artifact_in(&dir, &stored.sha256).expect("recoverable"),
-            full
-        );
-
-        // Compression-only output → original content preserved as well.
-        let compressed_only = "\u{1b}[32mok\u{1b}[0m\n".repeat(20);
-        let stored = store_transformed(Some(&dir), &compressed_only, true, false)
-            .expect("artifact when compressed");
-        assert_eq!(
-            read_artifact_in(&dir, &stored.sha256).expect("recoverable"),
-            compressed_only
-        );
-        let _ = std::fs::remove_dir_all(&dir);
+    fn an_output_that_could_not_be_kept_has_no_id() {
+        let file = unique_temp_dir("not-a-folder");
+        std::fs::write(&file, "a file where the store's folder would be").expect("file");
+        assert_eq!(keep_cut_output(Some(&file), "content"), None);
+        let _ = std::fs::remove_file(&file);
     }
 
     #[test]
@@ -485,12 +378,12 @@ mod tests {
         // deterministic, no sleep: freshly written files are newer than a
         // cutoff set an hour ago.
         let dir = unique_temp_dir("prune-past");
-        let a = store_artifact_in(Some(&dir), "one", ArtifactKind::Generic).unwrap();
-        let b = store_artifact_in(Some(&dir), "two", ArtifactKind::Generic).unwrap();
+        let a = keep_cut_output(Some(&dir), "one").unwrap();
+        let b = keep_cut_output(Some(&dir), "two").unwrap();
         let cutoff = SystemTime::now() - Duration::from_secs(3600);
         assert_eq!(prune_artifact_files_in(&dir, cutoff), 0);
-        assert!(read_artifact_in(&dir, &a.sha256).is_some());
-        assert!(read_artifact_in(&dir, &b.sha256).is_some());
+        assert!(read_artifact_in(&dir, &a).is_some());
+        assert!(read_artifact_in(&dir, &b).is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -500,8 +393,8 @@ mod tests {
         // *content-addressed* file is stale. Non-sha256 files and subdirs must
         // survive the sweep regardless of age.
         let dir = unique_temp_dir("prune-future");
-        let a = store_artifact_in(Some(&dir), "content-a", ArtifactKind::Generic).unwrap();
-        let b = store_artifact_in(Some(&dir), "content-b", ArtifactKind::Generic).unwrap();
+        let a = keep_cut_output(Some(&dir), "content-a").unwrap();
+        let b = keep_cut_output(Some(&dir), "content-b").unwrap();
         // A non-sha256 sibling file and a subdirectory (both must survive).
         std::fs::write(dir.join("index.json"), b"{}").unwrap();
         std::fs::write(dir.join("deadbeef"), b"short name").unwrap();
@@ -509,8 +402,8 @@ mod tests {
 
         let cutoff = SystemTime::now() + Duration::from_secs(3600);
         assert_eq!(prune_artifact_files_in(&dir, cutoff), 2, "both artifacts stale");
-        assert!(read_artifact_in(&dir, &a.sha256).is_none());
-        assert!(read_artifact_in(&dir, &b.sha256).is_none());
+        assert!(read_artifact_in(&dir, &a).is_none());
+        assert!(read_artifact_in(&dir, &b).is_none());
         assert!(dir.join("index.json").exists(), "non-sha file survives");
         assert!(dir.join("deadbeef").exists(), "short-name file survives");
         assert!(
@@ -523,8 +416,8 @@ mod tests {
     #[test]
     fn storing_the_same_bytes_again_renews_the_artifacts_age() {
         let dir = unique_temp_dir("renew");
-        let stored = store_artifact_in(Some(&dir), "used again", ArtifactKind::Generic).unwrap();
-        let path = dir.join(&stored.sha256);
+        let kept = keep_cut_output(Some(&dir), "used again").unwrap();
+        let path = dir.join(&kept);
         let forty_days = Duration::from_secs(40 * 24 * 60 * 60);
         std::fs::OpenOptions::new()
             .write(true)
@@ -533,14 +426,14 @@ mod tests {
             .expect("age the artifact");
         let thirty_days_ago = SystemTime::now() - Duration::from_secs(30 * 24 * 60 * 60);
 
-        store_artifact_in(Some(&dir), "used again", ArtifactKind::Generic).unwrap();
+        keep_cut_output(Some(&dir), "used again").unwrap();
 
         assert_eq!(
             prune_artifact_files_in(&dir, thirty_days_ago),
             0,
             "an artifact stored again today is not forty days old"
         );
-        assert!(read_artifact_in(&dir, &stored.sha256).is_some());
+        assert!(read_artifact_in(&dir, &kept).is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -548,25 +441,25 @@ mod tests {
     fn every_projects_store_is_swept_and_nothing_beside_it() {
         let root = unique_temp_dir("projects");
         let store = |slug: &str| root.join(slug).join(PROJECT_ARTIFACTS_DIR);
-        let a = store_artifact_in(Some(&store("idle-a")), "a", ArtifactKind::Generic).unwrap();
-        let b = store_artifact_in(Some(&store("idle-b")), "b", ArtifactKind::Generic).unwrap();
+        let a = keep_cut_output(Some(&store("idle-a")), "a").unwrap();
+        let b = keep_cut_output(Some(&store("idle-b")), "b").unwrap();
         // A project's other folders hold artifact-shaped names too; they are not its store.
         std::fs::create_dir_all(root.join("idle-a").join("state")).unwrap();
-        std::fs::write(root.join("idle-a").join("state").join(&a.sha256), b"a").unwrap();
+        std::fs::write(root.join("idle-a").join("state").join(&a), b"a").unwrap();
         std::fs::write(root.join("stray-file"), b"not a project").unwrap();
 
         let removed = prune_artifact_stores_under(&root, SystemTime::now() + Duration::from_secs(3600));
 
         assert_eq!(removed, 2, "one in each project's store");
-        assert!(read_artifact_in(&store("idle-a"), &a.sha256).is_none());
-        assert!(read_artifact_in(&store("idle-b"), &b.sha256).is_none());
+        assert!(read_artifact_in(&store("idle-a"), &a).is_none());
+        assert!(read_artifact_in(&store("idle-b"), &b).is_none());
         assert!(!store("idle-b").exists(), "an emptied store does not hold its project's folder");
-        assert!(root.join("idle-a").join("state").join(&a.sha256).exists(), "state is not the store");
+        assert!(root.join("idle-a").join("state").join(&a).exists(), "state is not the store");
         assert!(root.join("stray-file").exists());
         assert_eq!(prune_artifact_stores_under(&root.join("absent"), SystemTime::now()), 0);
-        let fresh = store_artifact_in(Some(&store("busy")), "fresh", ArtifactKind::Generic).unwrap();
+        let fresh = keep_cut_output(Some(&store("busy")), "fresh").unwrap();
         assert_eq!(prune_artifact_stores_under(&root, SystemTime::now() - Duration::from_secs(3600)), 0);
-        assert!(read_artifact_in(&store("busy"), &fresh.sha256).is_some(), "a store with a fresh artifact stays");
+        assert!(read_artifact_in(&store("busy"), &fresh).is_some(), "a store with a fresh artifact stays");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

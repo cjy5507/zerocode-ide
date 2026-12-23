@@ -71,9 +71,7 @@ pub use bash_redirect::{dedicated_read_for, redirect_note, redirected_read, Dedi
 pub use computer_tools::COMPUTER_SHIM;
 pub use artifacts::{ARTIFACT_STORE_ENV, PROJECT_ARTIFACTS_DIR};
 pub use artifacts::{
-    prune_artifact_files_in, prune_artifact_stores_under, read_artifact, store_artifact,
-    working_folder_artifact_store,
-    ArtifactKind, ArtifactRef,
+    prune_artifact_files_in, prune_artifact_stores_under, read_artifact, working_folder_artifact_store,
 };
 pub use context::{
     ForkSource, HelperModel, SubagentIdentity, ToolContext, TurnAgentPolicy, UserQuestionChannel,
