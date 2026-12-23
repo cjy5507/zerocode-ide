@@ -34876,14 +34876,16 @@ const prLadder = await page.evaluate(async () => {
     !detached.hidden && detached.off &&
     detached.tip === t("pr.ladder.checkoutBranch", "{{pr}}을(를) 만들기 전에 브랜치를 체크아웃하세요.", { pr: "PR" });
 
-  // 기본 브랜치 위 — 눌리되 이유를 입는다.
-  const base = await walk({
-    branch: "main", base: "main", can_create: false,
-    blocked_reason: "default_branch", next_action: null,
-  });
-  seen.defaultBranchStillPressable =
-    !base.off &&
-    base.tip === t("pr.ladder.defaultBranch", "기본 브랜치에서는 {{pr}}을(를) 만들 수 없습니다.", { pr: "PR" });
+  // 기본 브랜치 위 — 거절만 할 것을 권하지 않는다: 헤더의 문은 서지 않고, 맞춰져 있고
+  // 깨끗하면 큰 버튼도 쉰다. 만들 수 없는 원격도 같다.
+  const offersNoReview = async (blocked_reason) => {
+    const face = await walk({ branch: "main", base: "main", can_create: false, blocked_reason, next_action: null },
+      { upstream: { upstream: "origin/main", ahead: 0, behind: 0 } });
+    return face.hidden && document.getElementById("scm-primary").disabled
+      && document.getElementById("scm-primary-label").textContent === t("sourceControl.commitAction", "커밋");
+  };
+  seen.defaultBranchOffersNoReview = await offersNoReview("default_branch");
+  seen.noRemoteOffersNoReview = await offersNoReview("unsupported_provider");
 
   // 더러운 트리: 올릴 것이 있으면 한 번의 준비로 걸어갈 수 있고, 아무것도
   // 없으면 커밋하라고만 말한다.
@@ -34981,7 +34983,8 @@ ok(
   "the review door wears its reason before anybody presses it",
   prLadder.opens && prLadder.oneCreateAction &&
     prLadder.detachedShuts &&
-    prLadder.defaultBranchStillPressable &&
+    prLadder.defaultBranchOffersNoReview &&
+    prLadder.noRemoteOffersNoReview &&
     prLadder.dirtyPrepares &&
     prLadder.dirtyBareAsksCommit &&
     prLadder.pushPrepares &&
