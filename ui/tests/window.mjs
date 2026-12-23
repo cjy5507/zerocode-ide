@@ -35387,6 +35387,7 @@ const commitBlocked = await page.evaluate(async () => {
     throw new Error("commit refused");
   };
   window.__ANSWER__.commit_failure_card = () => window.__CARD__;
+  await refreshScm();
 
   // Our own refusal: the note speaks, the card does not appear.
   window.__CARD__ = null;
@@ -37217,6 +37218,7 @@ const composerRun = await page.evaluate(async () => {
   // what THIS repository runs and the picker opens on "이 저장소", so a save
   // does not silently land in the scope the override outranks.
   activeWorktreePath = "/w/scoped";
+  await refreshScm();
   window.__ANSWER__.launch_recipes = (args) => ({
     resolveConflicts: {
       agent: "claude",
@@ -37246,6 +37248,7 @@ const composerRun = await page.evaluate(async () => {
   // And with no workspace open there is no repository to scope to, so the
   // option that could not be honoured is not offered.
   activeWorktreePath = null;
+  await refreshScm();
   document.getElementById("conflicts-pick").click();
   await new Promise((done) => setTimeout(done, 80));
   seen.repoOfferedWithoutWorkspace = !document

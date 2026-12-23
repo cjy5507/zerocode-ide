@@ -1192,7 +1192,7 @@ async function runScmAction(action, started) {
  * copies) or demotes itself to Sync (somebody else's work is there now) on
  * the fresh answer. Nothing else re-arms the lease. */
 async function runScmRemote(action, started = handNow()) {
-  if (syncRunning) return;
+  if (syncRunning || stoppedByLeaving(scmStatusOf)) return;
   syncRunning = true;
   syncFailure = null;
   const home = activeWorktreePath;
@@ -2236,8 +2236,10 @@ async function refreshConflictCard() {
     conflictCard = null;
     return;
   }
+  const home = scmStatusOf;
   try {
-    conflictCard = (await invoke("conflict_card")) ?? null;
+    const card = await invoke("conflict_card");
+    conflictCard = card ? { ...card, home } : null;
   } catch {
     conflictCard = null;
   }
@@ -2310,6 +2312,7 @@ async function launchConflictFix() {
       "resolveConflicts",
       conflictCard.prompt,
       t("sourceControl.conflictsTab", "충돌 해결"),
+      conflictCard.home,
     );
   } catch (error) {
     showError(String(error));
@@ -2322,7 +2325,7 @@ async function launchConflictFix() {
  * backend can refuse if the checkout has moved on — an abort is not undoable,
  * and this button must never abort an operation it was not drawn for. */
 async function abortConflictOperation() {
-  if (!conflictCard?.canAbort) return;
+  if (!conflictCard?.canAbort || stoppedByLeaving(conflictCard.home)) return;
   const button = el("conflicts-abort");
   if (button.disabled) return;
   button.disabled = true;
@@ -3229,10 +3232,13 @@ function scmRow(entry, group) {
  * direction touches the file itself — the verbs that do are behind
  * `openScmDiscard`'s dialog and nowhere else. */
 async function moveStaging(path, command) {
+  // Just after a move the rows are still those of the workspace left behind.
+  if (stoppedByLeaving(scmStatusOf)) return;
+  const owner = commitDraftOwner;
   try {
     await invoke(command, { path });
   } catch (error) {
-    el("commit-note").textContent = String(error);
+    refuseCommitBox(owner, error);
     return;
   }
   el("commit-note").textContent = "";
@@ -3248,14 +3254,15 @@ async function moveStaging(path, command) {
  * flag: two bulk verbs racing each other is how a discard lands on paths a
  * stage-all just changed. */
 async function runScmBulk(work) {
-  if (scmBulkRunning) return;
+  if (scmBulkRunning || stoppedByLeaving(scmStatusOf)) return;
   scmBulkRunning = true;
+  const owner = commitDraftOwner;
   paintScm();
   try {
     await work();
     el("commit-note").textContent = "";
   } catch (error) {
-    el("commit-note").textContent = String(error);
+    refuseCommitBox(owner, error);
   } finally {
     scmBulkRunning = false;
   }
@@ -3361,7 +3368,7 @@ function scmDiscardCopy(ask) {
 
 function openScmDiscard(ask) {
   if (ask.kind === "area" && ask.paths.length === 0) return;
-  scmDiscardAsk = { ...ask, home: activeWorktreePath };
+  scmDiscardAsk = { ...ask, home: scmStatusOf };
   const copy = scmDiscardCopy(ask);
   el("scm-discard-title").textContent = copy.title;
   el("scm-discard-body").textContent = copy.body;
@@ -3857,7 +3864,7 @@ function sizeCommitMessage() {
  * `handleCommit`. */
 async function commitStaged() {
   const field = el("commit-message");
-  if (commitRunning) return false;
+  if (commitRunning || stoppedByLeaving(scmStatusOf)) return false;
   commitRunning = true;
   const owner = commitDraftOwner;
   paintScmPrimary();
@@ -3915,11 +3922,16 @@ let commitBlocked = null;
 let commitRefusedIn = null;
 
 async function paintCommitBlocked() {
+  const owner = commitDraftOwner;
+  let refused = null;
   try {
-    commitBlocked = commitRefusedIn === commitDraftOwner ? (await invoke("commit_failure_card")) ?? null : null;
+    if (commitRefusedIn === owner) refused = (await invoke("commit_failure_card")) ?? null;
   } catch {
-    commitBlocked = null;
+    // No card to show.
   }
+  // The box went to another workspace meanwhile, and its own paint has said what stands there.
+  if (commitDraftOwner !== owner) return;
+  commitBlocked = refused;
   const card = el("commit-blocked");
   card.hidden = !commitBlocked;
   if (!commitBlocked) {
@@ -3953,8 +3965,11 @@ function closeCommitBlockedDialog() {
  * arguments ride along are all RUST's answers (`launch_plan_for_action`):
  * the saved recipe, the hard block when its agent is gone, the template
  * render. This side never assembles a prompt out of a template — two
- * renderers is how the preview and the launch drift apart. */
-async function launchSourceControlAction(actionId, basePrompt, tabTitle, overrides = null) {
+ * renderers is how the preview and the launch drift apart.
+ *
+ * The agent starts in the workspace in front, so it starts only while that is
+ * `home`, the one the prompt was written for. Answers whether it did. */
+async function launchSourceControlAction(actionId, basePrompt, tabTitle, home, overrides = null) {
   const plan = await invoke("launch_plan_for_action", {
     action: actionId,
     basePrompt,
@@ -3962,6 +3977,7 @@ async function launchSourceControlAction(actionId, basePrompt, tabTitle, overrid
     templateOverride: overrides?.template ?? null,
     argsOverride: overrides?.args ?? null,
   });
+  if (stoppedByLeaving(home)) return false;
   const term = await launchAgentTab({
     agent: plan.agent,
     prompt: plan.prompt,
@@ -3971,6 +3987,7 @@ async function launchSourceControlAction(actionId, basePrompt, tabTitle, overrid
     extraArgs: plan.args,
   });
   mountTermTab(term, { agent: tabTitle });
+  return true;
 }
 
 async function launchCommitFix() {
@@ -3979,14 +3996,15 @@ async function launchCommitFix() {
   if (buttons.some((one) => one.disabled)) return;
   for (const one of buttons) one.disabled = true;
   try {
-    await launchSourceControlAction(
+    const started = await launchSourceControlAction(
       "fixCommitFailure",
       commitBlocked.prompt,
       t("sourceControl.fixTab", "커밋 고치기"),
+      commitRefusedIn,
     );
     // Only once it is really running: a dialog that closed on a launch that
     // then failed would take the output away with it.
-    closeCommitBlockedDialog();
+    if (started) closeCommitBlockedDialog();
   } catch (error) {
     showError(String(error));
   } finally {
@@ -4019,7 +4037,7 @@ function sameRecipe(one, other) {
   );
 }
 
-async function openComposer(actionId, basePrompt, tabTitle) {
+async function openComposer(actionId, basePrompt, tabTitle, home) {
   const opener = document.activeElement;
   // Both scopes, because the dialog has to say which one a save would land in.
   // The fields are seeded from what THIS repository would actually run (its
@@ -4043,7 +4061,7 @@ async function openComposer(actionId, basePrompt, tabTitle) {
   // cannot be honoured is not offered.
   scopePick.querySelector('option[value="repo"]').disabled = !activeWorktreePath;
   scopePick.value = activeWorktreePath && !sameRecipe(here, global) ? "repo" : "global";
-  composer = { actionId, basePrompt, tabTitle };
+  composer = { actionId, basePrompt, tabTitle, home };
   const picker = el("composer-agent");
   picker.replaceChildren();
   if (agentRows.length === 0) await refreshAgents();
@@ -4084,7 +4102,7 @@ function paintComposerWarning() {
 }
 
 async function startComposer() {
-  if (!composer) return;
+  if (!composer || stoppedByLeaving(composer.home)) return;
   const button = el("composer-start");
   if (button.disabled) return;
   button.disabled = true;
@@ -4107,13 +4125,14 @@ async function startComposer() {
         scope: el("composer-scope").value === "repo" ? activeWorktreePath : null,
       });
     }
-    await launchSourceControlAction(
+    const started = await launchSourceControlAction(
       composer.actionId,
       composer.basePrompt,
       composer.tabTitle,
+      composer.home,
       overrides,
     );
-    closeComposer();
+    if (started) closeComposer();
   } catch (error) {
     el("composer-error").textContent = String(error);
   } finally {
@@ -4142,10 +4161,10 @@ el("pr-fix-pick").addEventListener("click", async () => {
     ["failure", "cancelled", "timed_out"].includes(checkVerdict(check)),
   );
   if (broken.length === 0) return;
-  const home = activeWorktreePath;
+  const home = checksReportOf;
   await fetchBrokenDetailsForPrompt(broken);
   if (stoppedByLeaving(home)) return;
-  void openComposer("fixChecks", fixChecksPrompt(review, broken), t("checks.fixTab", "검사 고치기"));
+  void openComposer("fixChecks", fixChecksPrompt(review, broken), t("checks.fixTab", "검사 고치기"), home);
 });
 el("commit-blocked-pick").addEventListener("click", () => {
   if (!commitBlocked) return;
@@ -4153,6 +4172,7 @@ el("commit-blocked-pick").addEventListener("click", () => {
     "fixCommitFailure",
     commitBlocked.prompt,
     t("sourceControl.fixTab", "커밋 고치기"),
+    commitRefusedIn,
   );
 });
 el("conflicts-pick").addEventListener("click", () => {
@@ -4161,6 +4181,7 @@ el("conflicts-pick").addEventListener("click", () => {
     "resolveConflicts",
     conflictCard.prompt,
     t("sourceControl.conflictsTab", "충돌 해결"),
+    conflictCard.home,
   );
 });
 
@@ -4203,8 +4224,9 @@ function swapCommitDraft() {
   commitDraftOwner = activeWorktreePath;
   field.value = commitDrafts.get(activeWorktreePath) ?? "";
   sizeCommitMessage();
-  // What stands around the box is the checkout's too: its note, its refused commit, its refused push.
+  // What stands around the box is the checkout's too: its notes, its refused commit, its refused push.
   el("commit-note").textContent = "";
+  scmPrNote(null);
   syncFailure = null;
   void paintCommitBlocked();
 }
@@ -4467,6 +4489,9 @@ function diffLimitCard(path, limit) {
 /* What the backend last said. `null` before the first read, so the panel can
  * tell "nothing yet" from "nothing there". */
 let checksReport = null;
+/* The workspace that report is of. It stays on screen until the next one's
+ * answer comes, and what is started from it starts in the workspace in front. */
+let checksReportOf = null;
 let checksLoading = false;
 /* Which rows are open, and what their details pages hold. Keyed by the row
  * identity the backend's own `identity_key` builds, mirrored here — a Map
@@ -4548,6 +4573,7 @@ async function refreshChecks({ quiet = false } = {}) {
   if (checksLoading) return;
   checksLoading = true;
   if (!quiet) paintChecks();
+  const asked = activeWorktreePath;
   let report;
   try {
     report = await invoke("pr_checks");
@@ -4558,6 +4584,7 @@ async function refreshChecks({ quiet = false } = {}) {
     report = { checks: [], error: "unreadable", detail: String(error) };
   }
   checksLoading = false;
+  checksReportOf = asked;
   const key = JSON.stringify(report);
   if (quiet && key === checksReportKey) return;
   checksReportKey = key;
@@ -4738,7 +4765,8 @@ function paintHostedReview(report) {
     onReopen: async () => {
       try {
         await invoke("github_set_work_item_open", {
-          project: activeWorktreePath,
+          // One read at the window's start names no workspace: it is of the one in front.
+          project: checksReportOf ?? activeWorktreePath,
           kind: "pr",
           number: review.number,
           open: true,
@@ -4978,6 +5006,7 @@ async function launchReviewConflictFix() {
         worktreePath: activeWorktreePath ?? null,
       }),
       t("sourceControl.conflictsTab", "충돌 해결"),
+      checksReportOf,
     );
   } catch (error) {
     showError(String(error));
@@ -5585,6 +5614,8 @@ async function openPullRequestForm() {
     await refreshHostedReviewEligibility();
     prComposerBlocked = scmEligibility?.blocked_reason ?? null;
     const seed = (await invoke("pull_request_seed")) ?? {};
+    // Asked of the workspace in front: another one's branch and title must not fill this form.
+    if (stoppedByLeaving(prFormHome)) return void closePullRequestForm();
     prRepoDefaultBase = (seed.base ?? "").trim();
     // Orca's default (`resolveCreateReviewDefaultBaseRef`): the eligibility
     // ladder's remote-validated base first, the local seed second.
@@ -5761,9 +5792,10 @@ function scmPrNote(tone, words) {
   note.hidden = false;
 }
 
-/* Whether the window has gone, or is going, to another workspace than `home`. */
+/* Whether the window has gone, or is going, to another workspace than `home`. What was read at the window's start,
+ * before the workspace in front was known, names none (`null`), and nobody has left it. */
 function leftWorkspace(home) {
-  return activeWorktreePath !== home || worktreeWrite !== null;
+  return (home !== null && activeWorktreePath !== home) || worktreeWrite !== null || projectMoving;
 }
 
 /* Asked before each step of a command that takes several: they act on the workspace in front. Says so when it stops. */
@@ -5776,7 +5808,7 @@ function stoppedByLeaving(home) {
 async function runScmPrIntent() {
   // The door's hand, carried to the push past the ladder's awaits (t-75209).
   const started = handNow();
-  if (scmPrBusy) return;
+  if (scmPrBusy || stoppedByLeaving(scmStatusOf)) return;
   if (scmEntries.some((one) => one.conflict)) {
     scmPrNote("halt", t("pr.ladder.conflicts", "{{pr}}을(를) 만들기 전에 충돌을 해결하세요.", { pr: "PR" }));
     return;
@@ -5851,8 +5883,12 @@ async function runScmPrIntent() {
       try {
         await invoke("commit_staged", { message });
       } catch {
+        commitRefusedIn = home;
         scmPrNote("halt", t("pr.ladder.commitFailed", "변경 사항을 commit 할 수 없습니다. 문제를 수정한 다음 Create PR을 다시 시도하세요."));
         return;
+      } finally {
+        // Refused or landed, the card says what became of the last commit.
+        void paintCommitBlocked();
       }
       forgetCommitDraft(home);
       if (left()) return;
@@ -6077,7 +6113,7 @@ async function launchFixChecks() {
   const button = el("pr-fix");
   if (button.disabled) return;
   button.disabled = true;
-  const home = activeWorktreePath;
+  const home = checksReportOf;
   try {
     await fetchBrokenDetailsForPrompt(broken);
     // The agent starts in the workspace in front, and the logs took seconds.
@@ -6090,7 +6126,7 @@ async function launchFixChecks() {
     // prompt carries CI log tails, and a few kilobytes of somebody's build
     // output on a command line is an argv limit waiting to be hit and a copy
     // of their logs in every `ps` on the machine.
-    await launchSourceControlAction("fixChecks", prompt, t("checks.fixTab", "검사 고치기"));
+    await launchSourceControlAction("fixChecks", prompt, t("checks.fixTab", "검사 고치기"), home);
   } catch (error) {
     showError(String(error));
   } finally {

@@ -2617,6 +2617,10 @@ async function mayLeaveLiveAgents(target) {
   return answer === true;
 }
 
+/* Rust stands in the new project from `open_project`'s answer on, and `activeWorktreePath` only once the list is
+ * read again. A command of several steps stops in between (`leftWorkspace`). */
+let projectMoving = false;
+
 /* Move this window to another project.
  *
  * Orca switches in place and keeps its projects in the sidebar; opening a
@@ -2647,23 +2651,29 @@ async function switchProject(path) {
   // would write into it. (Terminals hold an absolute cwd, which is why they
   // may stay when these may not.)
   if (!(await letGoOfDocuments())) return null;
-  const root = await invoke("open_project", { path });
-  // Same as a worktree pick: the column that offered this row is beside the
-  // settings screen, not under it.
-  setSettingsOpen(false);
-  closedProjects.delete(root);
-  startupFoldProjects.delete(root);
-  handFoldedProjects.delete(root);
-  sidebarHiddenProjects.delete(root);
-  // The lane ROWS go — they hang under worktree rows the sidebar is about to
-  // stop naming — and their processes are not closed here. Terminal tabs are
-  // deliberately not walked here at all.
-  for (const id of [...lanes.keys()]) removeLane(id);
-  // Pairs, and the file panel walks them with `for…of` — emptying them to an
-  // object takes the tree down on the very next paint, which is the paint
-  // three lines below this one.
-  vcsCodes = [];
-  await refreshWorktrees();
+  let root;
+  projectMoving = true;
+  try {
+    root = await invoke("open_project", { path });
+    // Same as a worktree pick: the column that offered this row is beside the
+    // settings screen, not under it.
+    setSettingsOpen(false);
+    closedProjects.delete(root);
+    startupFoldProjects.delete(root);
+    handFoldedProjects.delete(root);
+    sidebarHiddenProjects.delete(root);
+    // The lane ROWS go — they hang under worktree rows the sidebar is about to
+    // stop naming — and their processes are not closed here. Terminal tabs are
+    // deliberately not walked here at all.
+    for (const id of [...lanes.keys()]) removeLane(id);
+    // Pairs, and the file panel walks them with `for…of` — emptying them to an
+    // object takes the tree down on the very next paint, which is the paint
+    // three lines below this one.
+    vcsCodes = [];
+    await refreshWorktrees();
+  } finally {
+    projectMoving = false;
+  }
   // The switch lands on that project's active workspace — a stop in the walk.
   if (activeWorktreePath) recordNavVisit(activeWorktreePath);
   // Read the directory and its git decoration together, then paint once. The
