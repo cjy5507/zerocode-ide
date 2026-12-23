@@ -207,6 +207,18 @@ final class ReadingRefusalSourceTests: XCTestCase {
         XCTAssertTrue(source.contains("return try label(backgroundClickRecord(at: point, in: snapshot), in: snapshot, at: point)"))
     }
 
+    /// A click by number, one behind the person and a press by its action's
+    /// name are asked about by all the words of the control they press, as a
+    /// click at a point is; the approval stays bound to the label it was.
+    func testAPressIsAskedAboutByAllItsControlSays() throws {
+        let source = try helperSource()
+        let confirm = try XCTUnwrap(source.range(of: "func confirmTarget(method: String,"))
+        let asked = source[confirm.upperBound...].prefix(4_000)
+        XCTAssertTrue(asked.contains("try checkedPress(record.element, label: text, in: snapshot)\n                return pressWords(record.element, shown: text)"), String(asked))
+        XCTAssertTrue(asked.contains("return record.flatMap { pressWords($0.element, shown: faceLabel($0.element)) }"), String(asked))
+        XCTAssertTrue(asked.contains("return [\"AXPress\", \"AXOpen\"].contains(action) ? pressWords(found.element, shown: face.label) : face.label"), String(asked))
+    }
+
     /// t-122111 Q2: only the refusal's words change — the decision before it,
     /// that the control is on top at its centre, is the one it always was.
     func testACoveredControlIsDecidedAsBeforeAndOnlyItsWordsNameTheWindow() throws {

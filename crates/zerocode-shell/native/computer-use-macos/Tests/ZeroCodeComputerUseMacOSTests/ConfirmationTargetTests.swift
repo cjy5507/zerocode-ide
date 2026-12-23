@@ -107,6 +107,17 @@ final class ConfirmationTargetTests: XCTestCase {
         }
     }
 
+    /// A click by number, or behind the person, names the control it presses,
+    /// whose first words may be a price: it is asked about by all of them, as
+    /// a click at a point is.
+    func testAControlIsReadByAllItsWordsWhenItIsNamedItself() {
+        let card = Shown("AXGroup", presses: true, [Shown("AXStaticText", says: "$49"), Shown("AXStaticText", says: "Pay")])
+        let named = Shown("AXButton", title: "x", says: "Delete photo", presses: true)
+        let page = Shown("AXWebArea", [card, named])
+        XCTAssertEqual(page.pressed(at: card), "$49\nPay")
+        XCTAssertEqual(page.pressed(at: named), "x\nDelete photo")
+    }
+
     /// Neither the page's words nor a large area's are a control's: what was
     /// hit answers for itself there, as it did.
     func testAPageAndALargeAreaAreNotTheControl() {
