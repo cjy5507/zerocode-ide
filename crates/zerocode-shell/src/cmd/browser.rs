@@ -1116,6 +1116,8 @@ const zcEncode = (answer, cap = zcEncodeCap) => {
     const seen = new WeakSet();
     const encoded = JSON.stringify(answer, function(key, value) {
       if (key && zcSensitive(key)) return "[redacted]";
+      // A list as it stands, not as a page's library taught it to write itself.
+      if (Array.isArray(this[key])) value = this[key];
       if (typeof value === "bigint") return { type: "bigint", value: String(value) };
       if (typeof value === "function" || typeof value === "symbol") {
         return { type: typeof value };
