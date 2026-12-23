@@ -34,7 +34,6 @@ pub struct Requested {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Contract {
     pub version: u32,
-    pub request_id: Option<String>,
     pub requested: Value,
     pub effective: Value,
     pub verdict: &'static str,
@@ -130,7 +129,7 @@ impl Snapshot {
                 // t-2513 §2.5: which executor this process is, and the parent
                 // registry it opened. `root` until a brief says otherwise.
                 "execution": "root", "registry_locator": null}),
-            launch: json!({"request_id":null,"policy":"legacy", "requested":null,
+            launch: json!({"policy":"legacy", "requested":null,
                 "resolved":null,"effective":null,"origins":null,
                 "validation":{"state":"unknown","reason":"selection-pending"},"catalog":null,
                 // t-2513 §2.1: a teammate says whether it runs the harness its
@@ -165,7 +164,6 @@ impl Snapshot {
     pub fn install_refusal(&mut self, requested: &Requested, contract: &Contract) {
         self.catalog_generation = crate::model_wire_env::generation();
         self.launch = json!({
-            "request_id": contract.request_id.as_deref().and_then(public_token),
             "policy": "exact",
             "requested":{"agent":"zo", "model":requested.model.as_deref().and_then(public_token),
                 "effort":requested.effort.as_deref().and_then(public_token)},
@@ -206,13 +204,12 @@ impl Snapshot {
         if let Some(object) = resolved.as_object_mut() {
             object.remove("wire_model"); object.remove("wire_effort"); object.remove("speed_tier");
         }
-        let (policy, request_id, validation) = match contract {
-            Some(contract) => ("exact", contract.request_id.as_deref().and_then(public_token),
-                json!({"state": contract.verdict, "reason": contract.reason})),
-            None => ("legacy", None, json!({"state":"unvalidated","reason":"legacy-policy"})),
+        let (policy, validation) = match contract {
+            Some(contract) => ("exact", json!({"state": contract.verdict, "reason": contract.reason})),
+            None => ("legacy", json!({"state":"unvalidated","reason":"legacy-policy"})),
         };
         self.launch = json!({
-            "request_id": request_id, "policy": policy,
+            "policy": policy,
             "requested":{"agent":"zo", "model":requested.model.as_deref().and_then(public_token),
                 "effort":requested.effort.as_deref().and_then(public_token)},
             "resolved":resolved, "effective":effective,
@@ -264,13 +261,6 @@ pub fn provider_name(provider: api::ProviderKind) -> &'static str {
         api::ProviderKind::Anthropic => "anthropic", api::ProviderKind::OpenAi => "openai",
         api::ProviderKind::Google => "google", api::ProviderKind::Xai => "xai", api::ProviderKind::Ollama => "ollama",
     }
-}
-
-/// The digest of the selected row's public facts, as `catalog.revision`
-/// reports it — what a launch request may pin.
-#[must_use]
-pub(crate) fn catalog_revision(model: &str) -> Option<String> {
-    catalog(model)["revision"].as_str().map(str::to_string)
 }
 
 fn selection(model: &str, effort: Option<&str>) -> Value {

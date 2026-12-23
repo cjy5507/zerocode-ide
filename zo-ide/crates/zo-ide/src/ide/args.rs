@@ -69,8 +69,7 @@ zo decision-shadow check [--json]
                      against the published catalog before the session opens
                      and either launch exactly as asked or exit 4 with a named
                      reason (unsupported-effort, unsupported-model, …); never
-                     clamp, demote or switch provider. Also ZO_LAUNCH_CONTRACT=1
-                     or the settings key launchContract = 1; 0 closes the door
+                     clamp, demote or switch provider
   --teammate         run the brief in <dir> as somebody's teammate: the first
                      turn from the brief, the answer written back beside it
                      (result.json), then WAIT for the parent's next words over
@@ -226,8 +225,8 @@ pub struct Launch {
     /// frontend. It deliberately carries only scheduling; the prompt itself
     /// still comes through the ordinary stdin pump.
     pub headless_loop: Option<HeadlessLoop>,
-    /// `--launch-contract <version>`, raw. The one flag door of
-    /// [`crate::launch_contract`]; the env and settings doors are read there.
+    /// `--launch-contract <version>`, raw: the door of
+    /// [`crate::launch_contract`].
     pub launch_contract: Option<String>,
     /// `--classifier-fallback <off|ask|auto>` (t-6747): the refusal ladder's
     /// switching mode for this process, over `smart.classifierFallback`. A

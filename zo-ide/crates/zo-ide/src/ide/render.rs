@@ -135,9 +135,9 @@ pub const JSON_EVENT_TYPES: &[&str] = &[
 
 /// The one line a `--json` run prints when its exact launch contract refused
 /// the selection (`crate::launch_contract`): the reason code, its sentence and
-/// the safe selection fields the receipt carries — never argv, env or the
-/// request envelope itself. Printed before anything else, then the process
-/// exits; a consumer that sees it knows no turn ran.
+/// the safe selection fields the receipt carries — never argv or env. Printed
+/// before anything else, then the process exits; a consumer that sees it knows
+/// no turn ran.
 #[must_use]
 pub fn launch_refused_json(reason: &str, detail: &str, contract: &serde_json::Value) -> String {
     serde_json::json!({

@@ -675,11 +675,7 @@ fn guard_root_launch(
     if launch.teammate.is_some() {
         return Ok(None);
     }
-    let guarded = guard_launch(
-        launch,
-        launch.requested.model.as_deref(),
-        launch.requested.effort.as_deref(),
-    )?;
+    let guarded = guard_launch(launch, launch.requested.model.as_deref())?;
     launch.open.exact_selection = guarded.is_some();
     launch.open.person_model_pin = guarded.as_ref()
         .filter(|_| launch.requested.model.is_some())
@@ -700,12 +696,8 @@ fn confirm_guarded(
     };
     let status = session.status();
     launch_contract::confirm_effective(&guarded.accepted, &status.model, status.effort).map_err(|refusal| {
-        let contract = launch_contract::contract(&guarded.request, requested, &Err(refusal.clone()));
-        launch_contract::Failure::Refused(Box::new(launch_contract::Refused {
-            request: guarded.request.clone(),
-            contract,
-            refusal,
-        }))
+        let contract = launch_contract::contract(requested, &Err(refusal.clone()));
+        launch_contract::Failure::Refused(Box::new(launch_contract::Refused { contract, refusal }))
     })
 }
 
@@ -714,12 +706,10 @@ fn confirm_guarded(
 fn guard_launch(
     launch: &args::Launch,
     requested_model: Option<&str>,
-    requested_effort: Option<&str>,
 ) -> Result<Option<launch_contract::Guarded>, launch_contract::Failure> {
     let selection = launch_contract::Selection {
         requested_model,
         model: &launch.open.model,
-        requested_effort,
         effort: launch.open.effort,
     };
     launch_contract::guard(
@@ -741,7 +731,7 @@ fn refuse_launch(
     events_bind: Option<&str>,
     failure: launch_contract::Failure,
 ) -> Result<(&'static str, u8), Box<dyn std::error::Error>> {
-    let launch_contract::Refused { request, contract, refusal } = match failure {
+    let launch_contract::Refused { contract, refusal } = match failure {
         launch_contract::Failure::Usage(why) => return Err(why.into()),
         launch_contract::Failure::Refused(refused) => *refused,
     };
@@ -753,24 +743,20 @@ fn refuse_launch(
     let hosted = events_bind.is_some()
         || std::env::var(events::BIND_ENV).is_ok_and(|bind| !bind.trim().is_empty());
     if hosted {
-        publish_refusal(requested, &request, &contract, events_bind)?;
+        publish_refusal(requested, &contract, events_bind)?;
     }
     Ok(("launch_refused", launch_contract::EXIT_CODE))
 }
 
 /// The refused launch's channel: the same wiring a hosted launch opens, with
-/// the request id (or the pid) standing in for the session that never
-/// existed, and no discovery file — nothing here is a session to adopt.
+/// the pid standing in for the session that never existed, and no discovery
+/// file — nothing here is a session to adopt.
 fn publish_refusal(
     requested: &Requested,
-    request: &launch_contract::Request,
     contract: &Contract,
     events_bind: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let session_id = request
-        .request_id
-        .as_deref()
-        .map_or_else(|| format!("launch-refused-{}", std::process::id()), |id| format!("launch-refused-{id}"));
+    let session_id = format!("launch-refused-{}", std::process::id());
     let Some(config) = EventsConfig::from_launch(events_bind, &session_id, false) else {
         return Ok(());
     };
@@ -1026,8 +1012,7 @@ fn run_teammate(
     // by name before the session opens. The parent waiting on `result.json`
     // is told, exactly as it is for a brief that cannot be read.
     let requested_model = launch.requested.model.clone().or_else(|| brief.model.clone());
-    let requested_effort = launch.requested.effort.clone().or_else(|| brief.effort.clone());
-    let guarded = match guard_launch(&launch, requested_model.as_deref(), requested_effort.as_deref()) {
+    let guarded = match guard_launch(&launch, requested_model.as_deref()) {
         Ok(guarded) => guarded,
         Err(failure) => {
             let mut refused = TeammateResult::new(&brief.agent_id, Exit::Error);
