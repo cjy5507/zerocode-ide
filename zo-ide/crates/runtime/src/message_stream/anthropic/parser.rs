@@ -488,9 +488,7 @@ fn collect_assistant_event(
                     ProviderStateBlob::gemini_thought_signature(signature.clone()),
                 ));
             }
-            // A ChatGPT/Codex non-streaming response (or the deescalated
-            // pre-commit recovery request, which folds a complete
-            // `MessageResponse` into a synthetic `message_start`) carries its
+            // A ChatGPT/Codex non-streaming response carries its
             // assembled reasoning-replay payload here; a genuine live stream
             // carries it on the closing `message_delta` instead (see below),
             // since the full set of `function_call`s isn't known until then.
