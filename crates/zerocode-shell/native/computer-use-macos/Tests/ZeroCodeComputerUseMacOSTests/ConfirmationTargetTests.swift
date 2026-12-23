@@ -119,6 +119,49 @@ final class ConfirmationTargetTests: XCTestCase {
         XCTAssertEqual(page.pressed(at: named, named: true), "x\nDelete photo")
     }
 
+    /// Nor is a row named by its number asked about for the Delete in it,
+    /// which its page titles it with; a control with no other words is.
+    func testARowNamedItselfKeepsAnInnerControlsWordsOut() {
+        func delete() -> Shown { Shown("AXButton", says: "Delete", presses: true) }
+        let row = Shown("AXGroup", title: "report.pdf Delete", presses: true, [Shown("AXStaticText", says: "report.pdf"), delete()])
+        XCTAssertEqual(row.pressed(at: row, named: true), "report.pdf")
+        let bare = Shown("AXCell", title: "Delete", presses: true, [delete()])
+        XCTAssertEqual(bare.pressed(at: bare, named: true), "Delete")
+        let photo = Shown("AXButton", title: "Delete", says: "Photo 3", presses: true)
+        XCTAssertEqual(photo.pressed(at: photo, named: true), "Delete\nPhoto 3")
+        // A link is pressed whole: what a button in it says is its own act too.
+        let pay = Shown("AXButton", title: "Pay", presses: true)
+        let link = Shown("AXLink", title: "$49 Pay", presses: true, [Shown("AXStaticText", says: "$49"), pay])
+        XCTAssertEqual(link.pressed(at: link, named: true), "$49 Pay\n$49")
+    }
+
+    /// Accessibility answers for a press on a word, a button or a link, named or
+    /// not, and another control that says something. A press on a picture, a bare
+    /// area or a page is asked about by what is drawn there.
+    func testAWordAndAControlSpeakAndAPictureDoesNot() {
+        func speaks(_ hit: Shown) -> Bool {
+            ConfirmationTarget.speaks(hit: hit, read: { .init(role: $0.role, title: $0.title, says: $0.says, presses: $0.presses) }, parent: \.around, children: \.inside)
+        }
+        let icon = Shown("AXImage"), button = Shown("AXButton", presses: true, [icon])
+        let row = Shown("AXGroup", presses: true, [Shown("AXStaticText", says: "Pay")])
+        for hit in [Shown("AXStaticText", says: "Terms"), button, icon, row] { XCTAssertTrue(speaks(hit), hit.role) }
+        let map = Shown("AXImage", says: "Map", presses: true), canvas = Shown("AXGroup")
+        let page = Shown("AXWebArea", title: "Game", presses: true, [canvas])
+        for hit in [map, canvas, page, Shown("AXWindow", title: "iPhone Mirroring"), Shown("AXScrollArea", presses: true)] { XCTAssertFalse(speaks(hit), hit.role) }
+    }
+
+    /// A click on a field, or on a word in one, only puts the cursor there; a
+    /// button an editor holds is pressed by it as anywhere.
+    func testAClickInAFieldTakesTheCursorAndOneOnAButtonInAnEditorPresses() {
+        func cursor(_ hit: Shown) -> Bool {
+            ConfirmationTarget.takesCursor(hit: hit, read: { .init(role: $0.role, title: $0.title, says: $0.says, presses: $0.presses) }, parent: \.around)
+        }
+        let word = Shown("AXStaticText", says: "Pay the rent"), drop = Shown("AXButton", title: "Delete", presses: true)
+        let linked = Shown("AXStaticText", says: "Pay"), editor = Shown("AXTextArea", [word, drop, Shown("AXLink", presses: true, [linked])])
+        for hit in [editor, word, Shown("AXTextField", title: "Transfer amount")] { XCTAssertTrue(cursor(hit), hit.name ?? hit.role) }
+        for hit in [drop, linked, Shown("AXGroup")] { XCTAssertFalse(cursor(hit), hit.name ?? hit.role) }
+    }
+
     /// Neither the page's words nor a large area's are a control's: what was
     /// hit answers for itself there, as it did.
     func testAPageAndALargeAreaAreNotTheControl() {

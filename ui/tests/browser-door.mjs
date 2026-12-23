@@ -188,6 +188,20 @@ await test("a press told the held words leaves a control that says it pays or de
   return `held ${pay.kind}, ${drop.kind}; pressed ${log.slice(before.length)}`;
 });
 
+/* The words a press is held by are looked for as the window looks for them (`guarded::folded`): a phrase split over two
+ * lines or by a hyphen is the phrase, and a word the table writes with spaces around it counts whole. */
+await test("a_held_press_finds_a_split_phrase_and_wire_is_not_wireless", async () => {
+  const told = await browser.newPage();
+  try {
+    await told.setContent("<button id=two>Place<br>order</button><button id=dash>Top-up</button><button id=wire>Wire</button><button id=less>Wireless headphones</button>");
+    const held = [{ kind: "payment", words: ["place order", "top up"] }, { kind: "transfer", words: [" wire "] }];
+    const said = [];
+    for (const selector of ["#two", "#dash", "#wire", "#less"]) said.push(JSON.parse(await told.evaluate(script({ selector, held }, CLICK_BODY))).kind ?? "pressed");
+    assert(said.join() === "payment,payment,transfer,pressed", "what each is held by", said);
+    return said.join(" ");
+  } finally { await told.close(); }
+});
+
 /* A Flow asks the same question after its page changes. Reusing detached
  * highlight nodes must not turn yesterday's answer into today's oracle. */
 async function findFixture(runCase) {

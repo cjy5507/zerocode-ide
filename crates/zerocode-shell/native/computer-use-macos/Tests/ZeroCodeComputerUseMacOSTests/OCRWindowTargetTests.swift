@@ -145,6 +145,7 @@ final class OCRWindowTargetTests: XCTestCase {
     func testAutomaticApprovalCannotTransferToAnotherLabel() {
         XCTAssertNoThrow(try target.requireApproval(nil, label: nil))
         XCTAssertNoThrow(try target.requireApproval("First", label: "First"))
+        XCTAssertNoThrow(try target.requireApproval("First\n$49", label: " First\n$49\n"), "asked by it without the spaces around it")
         XCTAssertThrowsError(try target.requireApproval("First", label: "Second"))
         XCTAssertThrowsError(try target.requireApproval("First", label: nil))
     }

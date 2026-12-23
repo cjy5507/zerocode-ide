@@ -28223,6 +28223,72 @@ pub(crate) mod computer_desktop_wait {
         );
     }
 
+    /// A press on a line the window read off pixels is asked about by any kind
+    /// the person still asks about, by its mark too.
+    #[test]
+    fn a_press_on_a_read_line_is_asked_about_by_every_kind_still_asked() {
+        use crate::agent_tools_runtime::{call_with_confirmation_asker, click_by_words_with_asker};
+        use crate::computer_use::confirm::{self, Asking, Decision, Policy};
+        use serde_json::json;
+        use zerocode_core::computer_use::{ComputerCommand, ComputerMethod, ConfirmKind, parse_command};
+
+        let _hand = ONE_HAND
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let all = Policy::default();
+        let no_payment = Policy {
+            payment: false,
+            ..all
+        };
+        let screen = json!({"source":"ocr", "window":ocr_window(71), "lines":[
+            {"text":"Continue", "x":100, "y":100, "width":80, "height":20},
+            {"text":"Delete payment method", "x":100, "y":200, "width":80, "height":20}
+        ]});
+        for (policy, text, wanted) in [
+            (all, "Continue", None),
+            (all, "Delete payment method", Some(ConfirmKind::Payment)),
+            (no_payment, "Delete payment method", Some(ConfirmKind::Delete)),
+        ] {
+            confirm::set_policy(policy);
+            let command = parse_command(&words(&[
+                "click", "--app", "pid:4243", "--ocr", "--foreground", "--window-index", "0",
+                "--text", text,
+            ]))
+            .unwrap();
+            let mut asked = Vec::new();
+            click_by_words_with_asker(
+                &command,
+                Asking::Person,
+                &mut |method, _| Ok(if method == "readText" { screen.clone() } else { json!({}) }),
+                &mut |kind, label, _| {
+                    asked.push((kind, label.to_owned()));
+                    Decision::Allowed
+                },
+            )
+            .unwrap();
+            let wanted: Vec<_> = wanted.map(|kind| (kind, text.to_owned())).into_iter().collect();
+            assert_eq!(asked, wanted, "{text}");
+        }
+        let mark = ComputerCommand {
+            method: ComputerMethod::Click,
+            params: json!({"app": "pid:4243", "x": 1.0, "y": 1.0, "ocrPin": {"text": "Delete payment method"}}),
+            json: false,
+        };
+        let mut asked = Vec::new();
+        call_with_confirmation_asker(
+            &mark,
+            Asking::Person,
+            &mut |_, _| Ok(json!({})),
+            &mut |kind, label, _| {
+                asked.push((kind, label.to_owned()));
+                Decision::Allowed
+            },
+        )
+        .unwrap();
+        confirm::set_policy(all);
+        assert_eq!(asked, [(ConfirmKind::Delete, "Delete payment method".to_owned())]);
+    }
+
     #[test]
     fn ocr_approvals_keep_the_original_line_separate_from_the_ax_label() {
         use crate::agent_tools_runtime::click_by_words_with_asker;

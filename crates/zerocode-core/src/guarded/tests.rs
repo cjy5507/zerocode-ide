@@ -145,6 +145,44 @@ fn a_shops_last_button_is_a_payment_however_it_says_so() {
     }
 }
 
+/// A phrase split over two texts of a button, by a no-break space or a hyphen
+/// is the phrase; and "wire", which moves money, is no part of "Wireless".
+#[test]
+fn a_phrase_is_found_however_it_is_split_and_wire_counts_whole() {
+    for (label, kind) in [
+        ("Place\norder", ConfirmKind::Payment),
+        ("Place\u{a0}order", ConfirmKind::Payment),
+        ("Top-up", ConfirmKind::Payment),
+        ("Send\n  money", ConfirmKind::Transfer),
+        ("Wire", ConfirmKind::Transfer),
+        ("Wire $500…", ConfirmKind::Transfer),
+        ("Release wires (3)", ConfirmKind::Transfer),
+    ] {
+        assert_eq!(confirm_kind_of(label), Some(kind), "{label:?}");
+        assert_eq!(kind_of(label), ControlKind::Destructive, "{label:?}");
+    }
+    for label in ["Wireless headphones", "Firewire", "Hardwired"] {
+        assert_eq!(confirm_kind_of(label), None, "{label}");
+        assert_eq!(kind_of(label), ControlKind::Plain, "{label}");
+    }
+}
+
+/// With one question switched off, words that say two kinds are asked about
+/// by the other.
+#[test]
+fn a_kind_the_person_turned_off_hides_no_other() {
+    let label = "Delete payment method";
+    assert_eq!(
+        ConfirmKind::among(label, |_| true),
+        Some(ConfirmKind::Payment)
+    );
+    assert_eq!(
+        ConfirmKind::among(label, |kind| kind != ConfirmKind::Payment),
+        Some(ConfirmKind::Delete)
+    );
+    assert_eq!(ConfirmKind::among(label, |_| false), None);
+}
+
 /// The list a page script is handed is the table's rows whole and in order:
 /// the gate's three kinds first, each in the gate's own order, the commit row
 /// the walk adds last — so a word added to any row reaches every reader.
