@@ -263,11 +263,14 @@ fn external_runtime_home() -> Option<PathBuf> {
     None
 }
 
+/// A settings file as the CLI wrote it, when there is one that reads.
+fn settings_at(file: &Path) -> Option<serde_json::Value> {
+    serde_json::from_str(&std::fs::read_to_string(file).ok()?).ok()
+}
+
 /// The `oauthAccount` block of a settings file, when it has one.
 fn oauth_block(settings: &Path) -> Option<serde_json::Value> {
-    let text = std::fs::read_to_string(settings).ok()?;
-    let parsed: serde_json::Value = serde_json::from_str(&text).ok()?;
-    parsed.get("oauthAccount").cloned()
+    settings_at(settings)?.get("oauthAccount").cloned()
 }
 
 /// Put an `oauthAccount` block into a settings file, or take it out.
@@ -1795,11 +1798,7 @@ fn approve_moves_in(
 ) -> Result<bool, String> {
     let approve =
         |held: &mut serde_json::Value| zerocode_core::account::approve_moves(held, saved, to);
-    let lacks = std::fs::read_to_string(settings)
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .is_some_and(|mut held| approve(&mut held));
-    if !lacks {
+    if !settings_at(settings).is_some_and(|mut held| approve(&mut held)) {
         return Ok(false);
     }
     crate::claude_config_lock::rewrite(settings, wait, approve)
