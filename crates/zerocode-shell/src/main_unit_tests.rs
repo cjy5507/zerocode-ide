@@ -24724,9 +24724,69 @@ fn update_prefs_row_defaults_patches_and_normalizes() {
 /// answer says how long it held and whether the table capped it.
 pub(crate) mod computer_desktop_wait {
     use crate::agent_tools_runtime::{
-        answer_computer_command as answer_computer_command_with_window, desktop_run,
+        answer_computer_command as answer_computer_command_with_window, computer_pretty,
+        desktop_run,
     };
-    use zerocode_core::computer_use::{ComputerCommand, batch_deadline_ms, batch_steps};
+    use zerocode_core::computer_use::{
+        ComputerCommand, ComputerMethod, batch_deadline_ms, batch_steps,
+    };
+
+    /// A look without `--json` says in words what its picture cannot: which
+    /// file it is and how its pixels lie on the screen, what changed, the words
+    /// that were read and the numbers put on it. The tree is `get-app-state`'s.
+    #[test]
+    fn a_look_without_json_says_its_picture_and_what_was_asked_of_it() {
+        let look = serde_json::json!({
+            "screenshot": { "path": "/tmp/look-1.png", "width": 1280, "height": 831, "scale": 0.5 },
+            "origin": { "x": 10.0, "y": 20.0 },
+            "tree": { "text": "0 window\n1 button Save", "elementCount": 2 },
+            "text": [{ "text": "Save all", "x": 100.0, "y": 40.0, "width": 60.0, "height": 20.0 }],
+            "changed": [{ "x": 1.0, "y": 2.0, "width": 30.0, "height": 4.0 }],
+            "changedShare": 0.031,
+            "marks": { "lookId": "L7", "items": [
+                { "mark": 3, "role": "button", "label": "Save", "centerX": 130.0, "centerY": 50.0 },
+            ] },
+        });
+        assert_eq!(
+            computer_pretty(ComputerMethod::Observe, &look),
+            "Screenshot: /tmp/look-1.png (origin 10,20 scale 0.5)\n\
+             changed: 3.1% — 1,2 30x4\n\
+             read, each at its middle:\n130,50 Save all\n\
+             lookId: L7\n3 button Save @130,50\n\
+             tree: 2 elements (get-app-state prints it)"
+        );
+        let still = serde_json::json!({
+            "screenshot": { "path": "/tmp/look-2.png", "scale": 1.0 }, "changed": [], "changedShare": 0.0,
+        });
+        assert_eq!(
+            computer_pretty(ComputerMethod::Screenshot, &still),
+            "Screenshot: /tmp/look-2.png (origin 0,0 scale 1)\nchanged: nothing"
+        );
+        let blind = serde_json::json!({ "screenshot": null, "screenshotStatus": { "state": "failed" } });
+        assert_eq!(
+            computer_pretty(ComputerMethod::Observe, &blind),
+            "no picture: {\"state\":\"failed\"}"
+        );
+    }
+
+    /// Every look has a new name, so that no earlier picture is opened as the
+    /// new one and no file of the person's is written over: a look told a file
+    /// that is there is refused before anything looks.
+    #[test]
+    fn a_look_told_a_file_that_is_there_is_refused() {
+        let folder = tempfile::tempdir().unwrap();
+        let kept = folder.path().join("kept.png");
+        std::fs::write(&kept, b"the person's").unwrap();
+        let answer = answer_computer_command(&words(&[
+            "screenshot",
+            "--out",
+            kept.to_str().unwrap(),
+            "--json",
+        ]));
+        let said = envelope(&answer);
+        assert_eq!(said["error"]["code"], "invalid_argument", "{said}");
+        assert_eq!(std::fs::read(&kept).unwrap(), b"the person's");
+    }
 
     fn answer_computer_command(argv: &[String]) -> zerocode_hookd::TeamAnswer {
         answer_computer_command_with_window(

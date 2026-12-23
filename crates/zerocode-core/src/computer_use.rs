@@ -8751,6 +8751,32 @@ mod tests {
         );
     }
 
+    /// A look writes its picture where its caller said, so the picture can be
+    /// opened in the turn that takes it: an absolute `.png`, on the verbs that
+    /// answer a picture and on no other.
+    #[test]
+    fn a_look_takes_the_file_its_picture_goes_to() {
+        let out = std::env::temp_dir().join("look.png");
+        let out = out.to_str().expect("a path in words");
+        for look in [
+            &["observe", "--app", "Safari"][..],
+            &["screenshot"],
+            &["zoom", "--region", "0,0,10,10"],
+            &["get-app-state", "--app", "Safari"],
+        ] {
+            let told = |file: &str| parse_command(&words(&[look, &["--out", file][..]].concat()));
+            let command = told(out).expect("a look with its picture's file");
+            assert_eq!(command.params[PICTURE_OUT_FLAG], out, "{look:?}");
+            for wrong in ["look.png", &out.replace(".png", ".jpg"), "/", ""] {
+                assert!(told(wrong).is_err(), "{look:?} --out {wrong}");
+            }
+            let manual = usage_for(look[0]).expect("its lines");
+            assert!(manual.contains("--out <"), "{manual}");
+        }
+        let press = ["click", "--app", "Safari", "--text", "Go", "--out", out];
+        assert!(parse_command(&words(&press)).is_err());
+    }
+
     /// The eyes and the person's turn (§7): observe takes the app's window
     /// or the desktop with optional text and diff, a handoff says why.
     #[test]
