@@ -109,23 +109,6 @@ fn response(answers: serde_json::Value) -> SystemOneResponse {
     }
 }
 
-/// zo's client and the window's wire build a Noul each on their own — the two
-/// workspaces cannot share a crate for it — so the object they put on the
-/// wire is held to be one shape.
-#[test]
-fn a_noul_on_zos_wire_is_the_one_the_window_builds() {
-    for question in REVIEW_QUESTIONS {
-        let zo = serde_json::to_value(SystemOneQuestion::noul(question.instructions, question.yes, question.no))
-            .expect("a question serializes");
-        assert_eq!(
-            zo,
-            zerocode_core::jev::noul::question(question.instructions, question.yes, question.no),
-            "{}",
-            question.id
-        );
-    }
-}
-
 /// The four questions are the reference harness's four, under its ids, as
 /// Nouls; their words are pinned to the rubric version, so a word changed
 /// without a bump is a red test rather than a quiet drift.
@@ -148,7 +131,7 @@ fn four_nouls_under_the_harness_ids_and_a_pinned_rubric() {
     assert_eq!(rubric_fingerprint(rubric_words), "3cdbf92b665d7854", "{}", rubric_words());
     // The note speaks as the harness speaks, so the person's words are never
     // mistaken for it — and it is never mistaken for the person's.
-    assert!(PATCH_REVIEW_NOTE_PREFIX.starts_with(HARNESS_TAG_OPEN));
+    assert!(PATCH_REVIEW_NOTE_PREFIX.starts_with(crate::persons_words::HARNESS_TAG_OPEN));
 }
 
 #[test]
@@ -674,44 +657,15 @@ fn a_verdict_agrees_with_hindsight_when_it_called_what_became_of_the_patch() {
     assert_eq!(stood.agrees_with(Verdict::Unavailable), None);
 }
 
-/// The turns of a transcript begin at the person's words; what the harness
-/// writes in their place continues the turn it was written in.
+/// Every reading of the task passes over a turn the window's notice opened.
 #[test]
-fn a_turn_begins_at_the_persons_words() {
-    let messages = vec![
-        user_text("first"),
-        call("t1", "bash", "{}"),
-        result("t1", "bash", "ok"),
-        user_text("[zo:turn-end-gate] <system-reminder>go on</system-reminder>"),
-        ConversationMessage::assistant(vec![ContentBlock::Text { text: "done".to_string() }]),
-        user_text("second"),
-        ConversationMessage::assistant(vec![ContentBlock::Text { text: "ok".to_string() }]),
-    ];
-    let turns = persons_turns(&messages);
-    assert_eq!(turns.iter().map(|turn| turn.len()).collect::<Vec<_>>(), [5, 2]);
-}
-
-/// A turn the window's notice opened is not the person's (t-75726): its words
-/// are the window's pointer, so the person's newest words, every task reading
-/// and the turn the notice's work belongs to stay with what the person last
-/// said. The same words typed without the mark are the person's.
-#[test]
-fn a_notice_turn_is_not_the_persons_words() {
-    const POINTER: &str = "You have 1 orchestration message. Run `zerocode-orc check`.";
+fn no_reading_takes_a_notice_for_the_task() {
     let messages = vec![
         user_text("fix the parser"),
         ConversationMessage::assistant(vec![ContentBlock::Text { text: "fixed".to_string() }]),
-        user_text(POINTER).with_origin(crate::session::MessageOrigin::Notice),
-        ConversationMessage::assistant(vec![ContentBlock::Text { text: "read the mail".to_string() }]),
+        user_text("You have 1 orchestration message.").with_origin(crate::session::MessageOrigin::Notice),
     ];
-    assert_eq!(persons_words(&messages), "fix the parser");
     for reading in [TaskReading::PersonsNewest, TaskReading::PersonsRecent] {
         assert_eq!(task_by(&messages, reading), "fix the parser", "{}", reading.word());
     }
-    assert_eq!(persons_turns(&messages).iter().map(|turn| turn.len()).collect::<Vec<_>>(), [4]);
-
-    let mut typed = messages.clone();
-    typed[2] = user_text(POINTER);
-    assert_eq!(persons_words(&typed), POINTER, "the same words without the mark are the person's");
-    assert_eq!(persons_turns(&typed).iter().map(|turn| turn.len()).collect::<Vec<_>>(), [2, 2]);
 }

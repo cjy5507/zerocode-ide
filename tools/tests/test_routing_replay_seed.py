@@ -158,7 +158,7 @@ class ConstantsMatchTheirSource(unittest.TestCase):
         return found.group(1)
 
     def test_a_harness_note_opens_as_the_runtime_says(self):
-        opened = self.declared("zo-ide/crates/runtime/src/patch_review.rs", r'const\s+HARNESS_TAG_OPEN\s*:\s*&str\s*=\s*"([^"]+)"\s*;')
+        opened = self.declared("zo-ide/crates/runtime/src/persons_words.rs", r'const\s+HARNESS_TAG_OPEN\s*:\s*&str\s*=\s*"([^"]+)"\s*;')
         self.assertEqual(seed.HARNESS_TAG_OPEN, opened)
 
     def test_the_spawn_tools_are_the_runtimes_fan_out_tools(self):

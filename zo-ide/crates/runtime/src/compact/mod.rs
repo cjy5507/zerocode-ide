@@ -1,3 +1,8 @@
+use std::fmt::Write as _;
+
+use serde::Deserialize;
+
+use crate::file_ops::StructuredPatchHunk;
 use crate::session::{AnchorSummary, ContentBlock, ConversationMessage, MessageRole, Session};
 
 pub mod relevance;
@@ -1929,6 +1934,52 @@ pub fn edited_file_paths(messages: &[ConversationMessage]) -> Vec<String> {
         }
     }
     paths
+}
+
+/// What an edit's result says it wrote.
+#[derive(Deserialize)]
+struct Written {
+    #[serde(rename = "filePath")]
+    file_path: String,
+    #[serde(rename = "structuredPatch")]
+    structured_patch: Vec<StructuredPatchHunk>,
+}
+
+/// The file and the hunks a mutation tool's result reports writing, when it
+/// reports any: `None` for a tool that is not a mutation, a result of another
+/// shape (a notebook edit's), or a write that changed nothing. Reads the
+/// result's envelope ([`result_envelope`]), so a line appended to the result
+/// never hides the patch.
+#[must_use]
+pub fn written_patch(tool_name: &str, output: &str) -> Option<(String, Vec<StructuredPatchHunk>)> {
+    if !is_edit_result_tool(tool_name) {
+        return None;
+    }
+    let written = Written::deserialize(result_envelope(output)?).ok()?;
+    (!written.file_path.trim().is_empty() && !written.structured_patch.is_empty())
+        .then_some((written.file_path, written.structured_patch))
+}
+
+/// A patch's hunks as a unified diff reads them: each hunk's header, then its
+/// lines. No file header: the caller names the file.
+#[must_use]
+pub fn unified_diff(hunks: &[StructuredPatchHunk]) -> String {
+    let mut diff = String::new();
+    for hunk in hunks {
+        if !diff.is_empty() {
+            diff.push('\n');
+        }
+        let _ = write!(
+            diff,
+            "@@ -{},{} +{},{} @@",
+            hunk.old_start, hunk.old_lines, hunk.new_start, hunk.new_lines
+        );
+        for line in &hunk.lines {
+            diff.push('\n');
+            diff.push_str(line);
+        }
+    }
+    diff
 }
 
 /// A tool result's envelope: the JSON value its output opens with, and

@@ -63,7 +63,7 @@ use std::time::{Duration, Instant};
 
 use api::{SystemOneClient, SystemOneConfig, SystemOneFailure, SystemOneQuestion, SystemOneRequest, SYSTEMONE_MODEL};
 use futures_util::future::{BoxFuture, FutureExt, Shared};
-use runtime::patch_review::persons_words;
+use runtime::persons_words::persons_words;
 use runtime::tool_guard::{
     CommandAsk, CommandRan, HostFraming, TextAsk, TextGuard, COMMAND_GUARD_NOTE_PREFIX, SHELL_TOOL,
     TOOL_TEXT_GUARD_NOTE_PREFIX,
@@ -104,8 +104,7 @@ use zerocode_core::jev::{
     TOOL_TEXT_GUARD_APPLY_DEADLINE_MS, TOOL_TEXT_INSTRUCTED_FLOOR_PERMILLE,
 };
 
-use super::jev_gate::{self, JevDoor};
-use super::patch_review::detach;
+use super::jev_gate::{self, detach, JevDoor};
 use super::probe_exec::task_fingerprint;
 use super::settings::{jev_command_guard_mode_from, jev_tool_text_guard_mode_from};
 use super::shadow_ledger::{append_shadow_row, SHADOW_LEDGER_MAX_BYTES};

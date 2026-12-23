@@ -28,7 +28,7 @@ use zerocode_core::jev::{Cap, TOOL_TEXT_GUARD_TEXT_CHAR_CAP};
 use zerocode_core::untrusted;
 
 use crate::context_compression::{wire_tool_output, WireRewrite};
-use crate::patch_review::persons_words;
+use crate::persons_words::persons_words;
 use crate::session::ConversationMessage;
 use zerocode_core::jev::tool_guard::{asks_about, task_line_of};
 // The kind of a text and what its host says of its fence are the two guards'

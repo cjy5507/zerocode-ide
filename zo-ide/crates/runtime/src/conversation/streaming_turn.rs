@@ -4125,7 +4125,7 @@ where
         // that failed the result took the patch with it.
         if let Some(pristine) = reviewed.filter(|_| !is_error) {
             let note = self.reviewed_edit_note(&p.tool_use_id, &told_name, &pristine).await;
-            output = super::reviewed_edit::with_review_note(output, note);
+            output = super::guarded_tool::with_note(output, note);
         }
         // The tool guards' fence and lines, model-facing only (t-6348).
         output = self

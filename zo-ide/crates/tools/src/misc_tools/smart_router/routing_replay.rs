@@ -3,7 +3,7 @@
 //!
 //! `tools/routing-replay/seed.py` picks the transcripts and the ledgers and
 //! reads nothing in them. Everything here is the shipped functions': a turn
-//! is split where a person spoke (`runtime::patch_review::persons_turns`), its
+//! is split where a person spoke (`runtime::persons_words::persons_turns`), its
 //! words are read by the keyword tables (`decision_shadow::todays_rule`) and
 //! by the chat probe's gate (`turn::probe_gate_admits`), what it did is read
 //! by `route_label`, and both versions of the question are asked and read by
@@ -168,14 +168,14 @@ fn tasks_of(seed: &Value) -> (Vec<Task>, usize, usize) {
             continue;
         };
         read += 1;
-        for turn in runtime::patch_review::persons_turns(&history) {
+        for turn in runtime::persons_words::persons_turns(&history) {
             let Some(first) = turn.first().filter(|message| message.role == MessageRole::User) else {
                 continue;
             };
             let Some(words) = words_of(first).filter(|words| !words.trim().is_empty()) else {
                 continue;
             };
-            if words.trim_start().starts_with(runtime::patch_review::HARNESS_TAG_OPEN) {
+            if words.trim_start().starts_with(runtime::persons_words::HARNESS_TAG_OPEN) {
                 continue;
             }
             let observed = observed_level(&turn_work(turn));

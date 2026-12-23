@@ -3660,7 +3660,7 @@ where
                                 &told_name,
                                 &pristine,
                             );
-                            output = reviewed_edit::with_review_note(output, note);
+                            output = guarded_tool::with_note(output, note);
                         }
                         // The tool guards' fence and lines (t-6348).
                         output = self.guarded_result_blocking(

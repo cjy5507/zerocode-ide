@@ -61,9 +61,9 @@ fn turn(workspace: &Path, messages: &[ConversationMessage]) -> Turn {
         let body = if output.len() > left {
             "[tool output omitted: exceeds the rule-check evidence budget]".to_string()
         } else {
-            runtime::patch_review::written_patch(tool_name, output).map_or_else(
+            runtime::written_patch(tool_name, output).map_or_else(
                 || jev::door::clear_text(output, jev::Cap::Bytes(2_048)).0,
-                |(path, hunks)| format!("{path}\n{}", runtime::patch_review::unified_diff(&hunks)))
+                |(path, hunks)| format!("{path}\n{}", runtime::unified_diff(&hunks)))
         };
         let part = jev::door::clear_text(&format!("{tool_name}: {body}"), jev::Cap::Bytes(left)).0;
         left = left.saturating_sub(part.len() + 1);
@@ -118,7 +118,7 @@ pub fn note_project_rule_turn(workspace: &Path, recipient: &str, turn_id: &str, 
     let workspace = workspace.to_path_buf();
     let recipient = recipient.to_string();
     let turn_id = turn_id.to_string();
-    super::patch_review::detach(async move {
+    jev_gate::detach(async move {
         check(workspace, recipient, turn_id, book, look, mode, at).await;
     });
 }

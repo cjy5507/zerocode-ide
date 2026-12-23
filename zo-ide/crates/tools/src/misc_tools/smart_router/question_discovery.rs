@@ -20,7 +20,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use api::{SystemOneClient, SystemOneQuestion, SYSTEMONE_MODEL};
-use runtime::patch_review::{unified_diff, TaskReading, Verdict};
+use runtime::patch_review::{TaskReading, Verdict};
+use runtime::unified_diff;
 use serde_json::{json, Value};
 use zerocode_core::jev::door::{self, Asking, JevSettings};
 use zerocode_core::jev::summary::percentile;

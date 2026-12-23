@@ -40,7 +40,6 @@
 //! this seat's agreement (`zerocode_core::jev::summary::AGREED`).
 
 use std::collections::{BTreeMap, HashMap};
-use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
@@ -48,10 +47,9 @@ use std::time::Duration;
 use api::{SystemOneClient, SystemOneConfig, SystemOneFailure, SystemOneRequest, SYSTEMONE_MODEL};
 use futures_util::future::BoxFuture;
 use runtime::patch_review::{
-    hindsight_of_turn, note, questions, read, state, unified_diff, Answers, Hindsight, Verdict,
-    Watched,
+    hindsight_of_turn, note, questions, read, state, Answers, Hindsight, Verdict, Watched,
 };
-use runtime::{ConversationMessage, PatchAsk, PatchReview, PatchReviewSeat, PATCH_REVIEW_RUBRIC_VERSION};
+use runtime::{unified_diff, ConversationMessage, PatchAsk, PatchReview, PatchReviewSeat, PATCH_REVIEW_RUBRIC_VERSION};
 use serde::{Deserialize, Serialize};
 use zerocode_core::jev::door::Refused;
 use zerocode_core::jev::promote;
@@ -60,7 +58,7 @@ use zerocode_core::jev::{
     ROUTE_USE_APPLIED, ROUTE_USE_FALLBACK,
 };
 
-use super::jev_gate::{self, JevDoor};
+use super::jev_gate::{self, detach, JevDoor};
 use super::probe_exec::task_fingerprint;
 use super::seat_mode::{self, FAIL_SETTINGS_UNAVAILABLE};
 use super::settings::jev_patch_review_mode_from;
@@ -317,18 +315,6 @@ async fn review_and_write(
         let _ = judge_ledger(&ledger, super::decision_shadow::now_ms());
     }));
     PatchReview { note }
-}
-
-/// Run `review` to its end without anybody waiting on it: on the ambient
-/// runtime when it has worker threads to run it, else on a thread of its own
-/// — a current-thread runtime would run it only while somebody blocks on it.
-pub(super) fn detach(review: impl Future<Output = ()> + Send + 'static) {
-    match tokio::runtime::Handle::try_current() {
-        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-            drop(handle.spawn(review));
-        }
-        _ => drop(std::thread::spawn(move || api::sync_bridge::run_blocking(review))),
-    }
 }
 
 /// What the row says and what the runtime is told: the verdict always; the

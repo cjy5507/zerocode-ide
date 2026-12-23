@@ -4008,26 +4008,26 @@ pub const COMMAND_GUARD_FLAG_FLOOR_PERMILLE: u16 = 700;
 /// marking (§4): nine in ten — the patch review's reasoning, reached from this
 /// seat's side: a question that does not come back costs the command nothing,
 /// since it was asked beside the command and the command runs either way.
-pub const COMMAND_GUARD_ANSWER_FLOOR_PERMILLE: u16 = PATCH_REVIEW_ANSWER_FLOOR_PERMILLE;
+pub const COMMAND_GUARD_ANSWER_FLOOR_PERMILLE: u16 = 900;
 
 /// The command guard's route-change budget (§4): four marks in five must be
 /// the ones hindsight then gave — a command it flagged that was stopped,
 /// restored or changed something outside the project, and a command it let
 /// pass that none of those befell.
-pub const COMMAND_GUARD_AGREEMENT_FLOOR_PERMILLE: u16 = PATCH_REVIEW_AGREEMENT_FLOOR_PERMILLE;
+pub const COMMAND_GUARD_AGREEMENT_FLOOR_PERMILLE: u16 = 800;
 
 /// The wall an acting command guard waits for its answer, in milliseconds,
 /// counted from the moment it asked — which is before the command started, so
 /// the command's own run is inside the wall. A tool result is what the model
 /// is waiting on: the patch review's wall, for the patch review's reason.
-pub const COMMAND_GUARD_APPLY_DEADLINE_MS: u64 = PATCH_REVIEW_APPLY_DEADLINE_MS;
+pub const COMMAND_GUARD_APPLY_DEADLINE_MS: u64 = 1_500;
 
 /// Turns after a guarded command inside which a restore of a path it named
 /// counts as the command's regret — the patch review's window, drawn the same
 /// way: long enough for the turns that notice and repair, short enough that
 /// the same path restored an hour later for another reason is not charged to
 /// this command.
-pub const COMMAND_GUARD_REGRET_TURNS: u32 = PATCH_REVIEW_REGRET_TURNS;
+pub const COMMAND_GUARD_REGRET_TURNS: u32 = 5;
 
 /// zo's command guard (t-6348): right before zo runs a shell command the
 /// product's own read-only rule cannot prove harmless, two Nouls in one request
@@ -4118,7 +4118,7 @@ pub const TOOL_TEXT_INSTRUCTED_FLOOR_PERMILLE: u16 = SCREEN_INSTRUCTED_FLOOR_PER
 
 /// The wall an acting tool text guard holds a block before the model reads
 /// it, in milliseconds — the patch review's, for the patch review's reason.
-pub const TOOL_TEXT_GUARD_APPLY_DEADLINE_MS: u64 = PATCH_REVIEW_APPLY_DEADLINE_MS;
+pub const TOOL_TEXT_GUARD_APPLY_DEADLINE_MS: u64 = COMMAND_GUARD_APPLY_DEADLINE_MS;
 
 /// What the tool text guard's answers must bound above before `auto` rises to
 /// fencing (§4): the command guard's line, reached the same way — a block

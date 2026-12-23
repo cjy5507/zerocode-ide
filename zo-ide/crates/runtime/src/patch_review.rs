@@ -37,11 +37,9 @@
 //! answered.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write as _;
 
 use api::{SystemOneQuestion, SystemOneResponse};
 use futures_util::future::BoxFuture;
-use serde::Deserialize;
 use serde_json::{json, Value};
 use zerocode_core::jev::door::{cut, newest_within};
 use zerocode_core::jev::noul::{self, NoulRefusal};
@@ -50,9 +48,10 @@ use zerocode_core::jev::{
     PATCH_REVIEW_PERMIT_FLOOR_PERMILLE, PATCH_REVIEW_REGRET_TURNS, PATCH_REVIEW_TASK_CHAR_CAP,
 };
 
-use crate::compact::relevance::{newest_words_where, words_where};
-use crate::compact::{is_edit_result_tool, result_envelope};
+use crate::compact::relevance::newest_words_where;
+use crate::compact::{is_edit_result_tool, unified_diff, written_patch};
 use crate::file_ops::StructuredPatchHunk;
+use crate::persons_words::{persons_said, persons_words};
 use crate::session::{ContentBlock, ConversationMessage, MessageRole};
 use crate::todo_progress::{render_todo_lines, todos_written, PLAN_WRITING_TOOLS};
 
@@ -62,12 +61,6 @@ use crate::todo_progress::{render_todo_lines, todos_written, PLAN_WRITING_TOOLS}
 /// number is the seat's row's own (t-6877), read from the table and not
 /// respelled.
 pub const PATCH_REVIEW_RUBRIC_VERSION: u32 = zerocode_core::jev::questions::PATCH_REVIEW_RUBRIC_VERSION;
-
-/// What every message zo writes into the conversation in the person's place
-/// opens with (`[zo:turn-end-gate]`, `[zo:goal-plan]`, …): a user message
-/// that opens with it is the harness speaking, and the person's task is the
-/// newest one that does not.
-pub const HARNESS_TAG_OPEN: &str = "[zo:";
 
 /// What the one line an acting review adds to a result opens with.
 pub const PATCH_REVIEW_NOTE_PREFIX: &str = "[zo:patch-review]";
@@ -182,52 +175,6 @@ pub struct PatchReview {
 /// after the result has gone back.
 pub trait PatchReviewSeat: Send + Sync {
     fn review(&self, ask: PatchAsk) -> BoxFuture<'_, PatchReview>;
-}
-
-/// What an edit's result carries that a review reads.
-#[derive(Deserialize)]
-struct Written {
-    #[serde(rename = "filePath")]
-    file_path: String,
-    #[serde(rename = "structuredPatch")]
-    structured_patch: Vec<StructuredPatchHunk>,
-}
-
-/// The file and the hunks a mutation tool's result reports writing, when it
-/// reports any: `None` for a tool that is not a mutation, a result of another
-/// shape (a notebook edit's), or a write that changed nothing. Reads the
-/// result's envelope (`compact::result_envelope`), so a line appended to the
-/// result — this seat's own note among them — never hides the patch.
-#[must_use]
-pub fn written_patch(tool_name: &str, output: &str) -> Option<(String, Vec<StructuredPatchHunk>)> {
-    if !is_edit_result_tool(tool_name) {
-        return None;
-    }
-    let written = Written::deserialize(result_envelope(output)?).ok()?;
-    (!written.file_path.trim().is_empty() && !written.structured_patch.is_empty())
-        .then_some((written.file_path, written.structured_patch))
-}
-
-/// The person's newest words in `messages`: the newest user message that
-/// spoke, does not open with [`HARNESS_TAG_OPEN`] and carries no origin — a
-/// turn the window's notice opened is not the person's (t-75726).
-#[must_use]
-pub fn persons_words(messages: &[ConversationMessage]) -> String {
-    persons_said(messages).next().map(|(_, words)| words).unwrap_or_default()
-}
-
-/// Every user message in `messages` that the person said, newest first,
-/// beside its index: [`words_where`] under [`is_persons`], less the messages
-/// that carry an origin — a turn the window's notice opened speaks the
-/// window's pointer, not the person's words (t-75726).
-fn persons_said(messages: &[ConversationMessage]) -> impl Iterator<Item = (usize, String)> + '_ {
-    words_where(messages, MessageRole::User, is_persons).filter(move |(at, _)| messages[*at].origin.is_none())
-}
-
-/// Whether a user message's words are the person's own — not what the
-/// harness wrote in their place ([`HARNESS_TAG_OPEN`]).
-fn is_persons(words: &str) -> bool {
-    !words.trim_start().starts_with(HARNESS_TAG_OPEN)
 }
 
 /// How many of the person's newest messages [`TaskReading::PersonsRecent`]
@@ -466,29 +413,6 @@ pub fn ask_reading(
         task,
         evidence: evidence_before(messages),
     })
-}
-
-/// A patch's hunks as a unified diff reads them: each hunk's header, then its
-/// lines. No file header — the path is the state's fingerprint, never a line
-/// of the patch.
-#[must_use]
-pub fn unified_diff(hunks: &[StructuredPatchHunk]) -> String {
-    let mut diff = String::new();
-    for hunk in hunks {
-        if !diff.is_empty() {
-            diff.push('\n');
-        }
-        let _ = write!(
-            diff,
-            "@@ -{},{} +{},{} @@",
-            hunk.old_start, hunk.old_lines, hunk.new_start, hunk.new_lines
-        );
-        for line in &hunk.lines {
-            diff.push('\n');
-            diff.push_str(line);
-        }
-    }
-    diff
 }
 
 /// The one state the four questions read: the head of the person's words, the
@@ -939,36 +863,6 @@ pub fn hindsight_of_turn(
         }
     }
     decided
-}
-
-/// The turns of a conversation as the host takes them: each begins at the
-/// person's own words ([`persons_words`]'s rule) — what the harness writes in
-/// their place continues the turn it was written in, and so does a turn the
-/// window's notice opened.
-#[must_use]
-pub fn persons_turns(messages: &[ConversationMessage]) -> Vec<&[ConversationMessage]> {
-    let mut starts: Vec<usize> = messages
-        .iter()
-        .enumerate()
-        .filter(|(_, message)| {
-            message.role == MessageRole::User
-                && message.origin.is_none()
-                && message.blocks.iter().any(|block| {
-                    matches!(block, ContentBlock::Text { text }
-                        if !text.trim().is_empty() && !text.trim_start().starts_with(HARNESS_TAG_OPEN))
-                })
-        })
-        .map(|(index, _)| index)
-        .collect();
-    if starts.first() != Some(&0) {
-        starts.insert(0, 0);
-    }
-    starts.push(messages.len());
-    starts
-        .windows(2)
-        .map(|pair| &messages[pair[0]..pair[1]])
-        .filter(|turn| !turn.is_empty())
-        .collect()
 }
 
 #[cfg(test)]

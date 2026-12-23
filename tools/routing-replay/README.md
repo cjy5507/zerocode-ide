@@ -12,7 +12,7 @@
 | `tools/tests/test_routing_replay_seed.py` | 씨앗이 전사와 원장만 고르고 글을 싣지 않는지, 베낀 이름이 Rust 원본과 같은지 (`just tools-test`) |
 
 씨앗의 턴 수는 크기 안내일 뿐이다. 재생은 전사를 `replay_support::history_as_it_stood` 로 그 시각의 모습으로 되살린 뒤
-`runtime::patch_review::persons_turns` 로 나누므로, 표의 턴 수는 재생이 센 것이 정본이다.
+`runtime::persons_words::persons_turns` 로 나누므로, 표의 턴 수는 재생이 센 것이 정본이다.
 
 ## 돌리기
 

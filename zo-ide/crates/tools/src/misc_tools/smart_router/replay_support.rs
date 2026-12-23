@@ -55,7 +55,7 @@ pub(super) struct ReplayPoint {
 /// does. Only the label reads past the patch; the ask was made from the
 /// messages before it.
 pub(super) fn hindsight_in(history: &[ConversationMessage], at: usize, ask: &PatchAsk) -> Option<runtime::patch_review::Hindsight> {
-    let turns = runtime::patch_review::persons_turns(history);
+    let turns = runtime::persons_words::persons_turns(history);
     let mut start = 0;
     let mut watched = vec![runtime::patch_review::Watched::of(ask)];
     for turn in turns {

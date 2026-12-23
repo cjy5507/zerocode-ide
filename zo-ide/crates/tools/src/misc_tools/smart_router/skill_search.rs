@@ -741,7 +741,7 @@ fn skill_quote_lines(output: &str) -> Vec<String> {
 
 /// The seat's line is shown only when it acts, so only then does the turn
 /// wait for it: a recording turn hands the judgment to the runtime's worker
-/// threads and goes on, the way the patch-review seat's `detach` does. The
+/// threads and goes on ([`super::jev_gate::detach`]). The
 /// mode is read before the skills are discovered, so a seat that is off costs
 /// a turn no directory walk.
 async fn suggest_at(cwd: PathBuf, task: String, session: Option<String>) -> Option<String> {
@@ -779,7 +779,7 @@ async fn suggest_at(cwd: PathBuf, task: String, session: Option<String>) -> Opti
     if acting {
         judged.await
     } else {
-        super::patch_review::detach(async move {
+        super::jev_gate::detach(async move {
             drop(judged.await);
         });
         None

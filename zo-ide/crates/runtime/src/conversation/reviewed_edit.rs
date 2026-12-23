@@ -61,13 +61,3 @@ impl<C, T> ConversationRuntime<C, T> {
         ::api::sync_bridge::run_blocking(self.reviewed_edit_note(tool_use_id, tool_name, output))
     }
 }
-
-/// `output` with the seat's line after it, as a notice joins a result: a
-/// blank line, then the line.
-pub(super) fn with_review_note(mut output: String, note: Option<String>) -> String {
-    if let Some(note) = note {
-        output.push_str("\n\n");
-        output.push_str(&note);
-    }
-    output
-}

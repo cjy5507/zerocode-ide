@@ -19,6 +19,7 @@
 //! withheld lines, so a consent the person later takes back is not written
 //! again.
 
+use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -936,6 +937,18 @@ pub async fn send(client: &SystemOneClient, cleared: Cleared, deadline: Duration
         let _ = tokio::task::spawn_blocking(move || review.finish(&response, at)).await;
     }
     call
+}
+
+/// Run `question` to its end without anybody waiting on it: on the ambient
+/// runtime when it has worker threads to run it, else on a thread of its own
+/// — a current-thread runtime would run it only while somebody blocks on it.
+pub(super) fn detach(question: impl Future<Output = ()> + Send + 'static) {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            drop(handle.spawn(question));
+        }
+        _ => drop(std::thread::spawn(move || api::sync_bridge::run_blocking(question))),
+    }
 }
 
 /// The door's settings in the person's settings file, each root spelled as the
