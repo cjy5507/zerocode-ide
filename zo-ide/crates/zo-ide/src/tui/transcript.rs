@@ -93,9 +93,13 @@ pub(crate) struct Transcript {
     /// Rows the last render could show — pages move by this, and it is only
     /// known at render time, so it is remembered rather than guessed.
     page: usize,
-    /// Search the unwrapped source so a narrow terminal cannot hide a match.
+    /// What is looked for. An entry is matched on its unwrapped source, so a
+    /// narrow terminal cannot hide a match.
     query: String,
     finding: bool,
+    /// The rendered lines that show the query, in order; a matching entry none
+    /// of whose lines does — the wrap split the words — gives its first line.
+    /// A saved page counts only its first entry, the record asked for.
     matches: Vec<usize>,
     selected_match: Option<usize>,
     entry_lines: Vec<usize>,
@@ -107,6 +111,8 @@ pub(crate) struct Transcript {
     source_at: Option<usize>,
     source_next: usize,
     source_match: Option<usize>,
+    /// The page on its way was asked for by `N`: it lands on its last match.
+    source_from_end: bool,
     source_note: Option<String>,
     pending_turn: Option<bool>,
 }
@@ -153,6 +159,7 @@ impl Transcript {
             source_at: None,
             source_next: 0,
             source_match: None,
+            source_from_end: false,
             source_note: None,
             pending_turn: None,
         };
@@ -216,6 +223,7 @@ impl Transcript {
         if let Some(index) = &self.source_index {
             self.source_job = Some(super::transcript_source::Job::page(Arc::clone(index), start, self.query.clone()));
             self.source_note = None;
+            self.source_from_end = false;
         }
     }
 
@@ -248,6 +256,10 @@ impl Transcript {
                 (self.lines, self.entry_lines, self.turn_lines) = render_items(&self.items, self.width);
                 self.offset = 0;
                 self.find_local_matches();
+                if std::mem::take(&mut self.source_from_end) {
+                    self.selected_match = self.matches.len().checked_sub(1);
+                    self.reveal_match();
+                }
             }
         }
     }
@@ -336,44 +348,76 @@ impl Transcript {
     }
 
     fn find_local_matches(&mut self) {
-        let needle = self.query.to_lowercase();
-        self.matches = if needle.is_empty() {
-            Vec::new()
-        } else {
-            self.items.iter().enumerate().filter_map(|(index, item)| {
-                entry_matches(item, &needle).then_some(index)
-            }).collect()
-        };
+        self.matches = self.matching_lines();
         self.selected_match = (!self.matches.is_empty()).then_some(0);
         self.reveal_match();
     }
 
-    fn reveal_match(&mut self) {
-        let Some(index) = self.selected_match.and_then(|at| self.matches.get(at)).copied() else { return; };
-        let from = self.entry_lines[index];
-        let to = self.entry_lines.get(index + 1).copied().unwrap_or(self.lines.len());
+    fn matching_lines(&self) -> Vec<usize> {
         let needle = self.query.to_lowercase();
-        let line = (from..to).find(|&at| self.lines[at].plain().to_lowercase().contains(&needle)).unwrap_or(from);
+        let mut matches = Vec::new();
+        if needle.is_empty() {
+            return matches;
+        }
+        // The records after a saved page's first one are context, and each has a turn of its own.
+        let searched = if self.source_at.is_some() { 1 } else { self.items.len() };
+        for (index, item) in self.items.iter().take(searched).enumerate() {
+            if !entry_matches(item, &needle) {
+                continue;
+            }
+            let found = matches.len();
+            matches.extend(self.entry_rows(index).filter(|&at| self.lines[at].plain().to_lowercase().contains(&needle)));
+            if matches.len() == found {
+                matches.push(self.entry_lines[index]);
+            }
+        }
+        matches
+    }
+
+    /// The lines the entry at `index` was rendered to.
+    fn entry_rows(&self, index: usize) -> std::ops::Range<usize> {
+        self.entry_lines[index]..self.entry_lines.get(index + 1).copied().unwrap_or(self.lines.len())
+    }
+
+    fn selected_line(&self) -> Option<usize> {
+        self.selected_match.and_then(|at| self.matches.get(at)).copied()
+    }
+
+    fn reveal_match(&mut self) {
+        let Some(line) = self.selected_line() else { return; };
         self.scroll_to(line, self.page);
     }
 
+    /// `n`, or `N` when `previous`: the next matching line. Past a saved
+    /// record's last one `n` goes on to the next matching record, and before
+    /// its first one `N` goes back to the previous record's last.
     fn next_match(&mut self, previous: bool) {
-        if let Some(index) = &self.source_index {
-            if !index.matches.is_empty() {
-                let at = self.source_match.unwrap_or(0);
-                let next = if previous { (at + index.matches.len() - 1) % index.matches.len() } else { (at + 1) % index.matches.len() };
+        // A page on its way is where the last press goes: a second press must not step past it.
+        if self.source_index.is_some() && self.source_job.is_some() {
+            return;
+        }
+        let last = self.matches.len().checked_sub(1);
+        let at = self.selected_match.unwrap_or(0);
+        if last.is_none_or(|last| if previous { at == 0 } else { at >= last }) {
+            if let Some(index) = self.source_index.as_ref().filter(|index| !index.matches.is_empty()) {
+                let from = self.source_match.unwrap_or(0);
+                let next = if previous { (from + index.matches.len() - 1) % index.matches.len() } else { (from + 1) % index.matches.len() };
                 let record = index.matches[next];
                 self.source_match = Some(next);
-                self.load_source_page(record);
-                return;
+                // The record already on screen is stepped round, not read again.
+                if self.source_at != Some(record) {
+                    self.load_source_page(record);
+                    self.source_from_end = previous;
+                    return;
+                }
             }
         }
-        if self.matches.is_empty() { return; }
-        let at = self.selected_match.unwrap_or(0);
-        self.selected_match = Some(if previous {
-            (at + self.matches.len() - 1) % self.matches.len()
-        } else {
-            (at + 1) % self.matches.len()
+        let Some(last) = last else { return; };
+        self.selected_match = Some(match (previous, at) {
+            (true, 0) => last,
+            (true, _) => at - 1,
+            (false, _) if at >= last => 0,
+            (false, _) => at + 1,
         });
         self.reveal_match();
     }
@@ -430,7 +474,9 @@ impl Transcript {
                     format!("/{} · reading saved history…", self.query)
                 } else if let Some(index) = &self.source_index {
                     if self.finding || !self.query.is_empty() {
-                        format!("/{}{} · {}/{} saved matches{}", self.query, if self.finding { "▏" } else { "" },
+                        let line = self.selected_match.filter(|_| self.source_at.is_some() && self.matches.len() > 1)
+                            .map_or_else(String::new, |at| format!(" · line {}/{}", at + 1, self.matches.len()));
+                        format!("/{}{} · {}/{} saved matches{line}{}", self.query, if self.finding { "▏" } else { "" },
                             self.source_match.map_or(0, |at| at + 1), index.matches.len(), if index.limited { " · some records skipped" } else { "" })
                     } else {
                         format!("Saved history · {} turns · [/] navigate{}", index.turns.len(), if index.limited { " · some records skipped" } else { "" })
@@ -448,8 +494,12 @@ impl Transcript {
             .truncated(width),
         );
         out.push(Line::empty());
-        for line in self.lines.iter().skip(self.offset).take(visible) {
-            out.push(line.clone().truncated(width));
+        // Near the end the view cannot scroll further, so the row itself says which one matched.
+        let marked = self.selected_line();
+        for (at, line) in self.lines.iter().enumerate().skip(self.offset).take(visible) {
+            let line = line.clone();
+            let line = if marked == Some(at) { line.patched(Style::new().reversed()) } else { line };
+            out.push(line.truncated(width));
         }
         // Pad so the footer sits at the bottom even on a short transcript —
         // a footer that floats up mid-screen reads as a torn frame.
@@ -480,8 +530,21 @@ impl Transcript {
         }
         let was_at_tail = self.offset == usize::MAX
             || self.offset >= self.lines.len().saturating_sub(self.page.max(1));
+        // The selected match is held as its entry and its place there: the new wrap
+        // changes how many lines every entry gives.
+        let held = self.selected_match.zip(self.selected_line()).map(|(at, line)| {
+            let entry = self.entry_lines.partition_point(|&start| start <= line).saturating_sub(1);
+            (entry, at - self.matches.partition_point(|&other| other < self.entry_lines[entry]))
+        });
         (self.lines, self.entry_lines, self.turn_lines) = render_items(&self.items, width);
         self.width = width;
+        self.matches = self.matching_lines();
+        self.selected_match = held.and_then(|(entry, ordinal)| {
+            let rows = self.entry_rows(entry);
+            let first = self.matches.partition_point(|&at| at < rows.start);
+            let count = self.matches[first..].partition_point(|&at| at < rows.end);
+            count.checked_sub(1).map(|last| first + ordinal.min(last))
+        });
         if self.selected_match.is_some() {
             self.reveal_match();
         } else if was_at_tail {
@@ -717,6 +780,101 @@ mod tests {
                     .collect::<String>()
             })
             .collect()
+    }
+
+    /// The rows drawn reversed: the match the reader is on.
+    fn marked(lines: &[super::Line]) -> Vec<String> {
+        lines.iter().filter(|line| line.spans.iter().any(|span| span.style.reverse)).map(super::Line::plain).collect()
+    }
+
+    #[test]
+    fn n_reaches_every_matching_line_of_one_long_result() {
+        let body = (0..40)
+            .map(|i| if [5, 18, 31].contains(&i) { format!("error: step {i}") } else { format!("ok {i}") })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut view = Transcript::new(&[tool(&body)], 60);
+        view.find("error");
+        for (press, step, count) in [(None, 5, 1), (Some('n'), 18, 2), (Some('n'), 31, 3), (Some('n'), 5, 1), (Some('N'), 31, 3), (Some('N'), 18, 2)] {
+            if let Some(ch) = press { view.key(key(KeyCode::Char(ch))); }
+            let shown = view.lines(60, 20);
+            let rows = marked(&shown);
+            assert!(rows.len() == 1 && rows[0].ends_with(&format!("error: step {step}")), "{rows:?}");
+            let status = shown[3].plain();
+            assert!(status.contains(&format!("/error · {count}/3 matches")), "{status}");
+        }
+    }
+
+    #[test]
+    fn a_match_the_view_cannot_scroll_up_to_is_the_one_marked_row() {
+        let body = (0..40).map(|i| format!("ok {i}")).chain(["the last needle".to_string()]).collect::<Vec<_>>().join("\n");
+        let mut view = Transcript::new(&[tool(&body)], 60);
+        view.find("needle");
+        let shown = view.lines(60, 20);
+        assert!(view.offset < view.matches[0], "the view stopped at its end, above the match");
+        let rows = marked(&shown);
+        assert!(rows.len() == 1 && rows[0].ends_with("the last needle"), "{rows:?}");
+    }
+
+    #[test]
+    fn a_resize_keeps_the_selected_line_of_its_entry() {
+        let mut view = Transcript::new(&[
+            tool("needle alpha beta gamma delta epsilon zeta needle"),
+            tool("first needle\nsecond needle"),
+        ], 80);
+        view.find("needle");
+        view.key(key(KeyCode::Char('n')));
+        view.key(key(KeyCode::Char('n')));
+        let rows = marked(&view.lines(80, 20));
+        assert!(rows.len() == 1 && rows[0].ends_with("second needle"), "{rows:?}");
+        assert_eq!(view.matches.len(), 3);
+        let rows = marked(&view.lines(20, 20));
+        assert_eq!(view.matches.len(), 4, "the earlier entry gives two lines at this width");
+        assert!(rows.len() == 1 && rows[0].ends_with("second needle"), "{rows:?}");
+    }
+
+    /// Draw until the saved history's reader has answered, as the screen does.
+    fn settle(view: &mut Transcript) -> Vec<super::Line> {
+        let started = std::time::Instant::now();
+        loop {
+            let shown = view.lines(60, 20);
+            if !view.needs_poll() {
+                return shown;
+            }
+            assert!(started.elapsed() < std::time::Duration::from_secs(10), "the history reader did not answer");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn saved_history_steps_by_line_and_back_into_the_record_before() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("session.jsonl");
+        let record = |index: u64, role: &str, text: &str| serde_json::json!({"type":"message","turn_index":index,
+            "message":{"role":role,"blocks":[{"type":"text","text":text}]}}).to_string() + "\n";
+        std::fs::write(&path, [
+            record(0, "user", "needle one\nplain\nneedle two"),
+            record(1, "assistant", "nothing here"),
+            record(2, "assistant", "needle three\nplain\nneedle four\nneedle five"),
+        ].concat()).unwrap();
+        let mut view = Transcript::new(&[], 60).with_source(Some(path));
+        view.find("needle");
+        // In the second `NN` the first press leaves the record and the other comes while
+        // the earlier one is still being read, so it does nothing.
+        for (presses, row, status) in [
+            ("", "needle three", "2/2 saved matches · line 1/3"),
+            ("n", "needle four", "2/2 saved matches · line 2/3"),
+            ("n", "needle five", "2/2 saved matches · line 3/3"),
+            ("NN", "needle three", "2/2 saved matches · line 1/3"),
+            ("NN", "needle two", "1/2 saved matches · line 2/2"),
+            ("n", "needle three", "2/2 saved matches · line 1/3"),
+        ] {
+            for ch in presses.chars() { view.key(key(KeyCode::Char(ch))); }
+            let shown = settle(&mut view);
+            let rows = marked(&shown);
+            assert!(rows.len() == 1 && rows[0].ends_with(row), "{presses}: {rows:?}");
+            assert!(shown[3].plain().contains(status), "{presses}: {}", shown[3].plain());
+        }
     }
 
     #[test]
