@@ -2,7 +2,6 @@ mod agent_tool;
 mod apply;
 mod canonical;
 mod challenger;
-mod compaction_seat;
 mod custom_decisions;
 mod decision_report;
 mod decision_shadow;
@@ -32,8 +31,6 @@ mod question_discovery;
 mod review_replay;
 #[cfg(test)]
 mod skills_impact;
-#[cfg(test)]
-mod retention_impact;
 #[cfg(test)]
 mod routing_replay;
 mod skill_search;
@@ -93,11 +90,6 @@ pub use rerank_shadow::{
     note_recall_read, rerank_shadow_path, Judged, RerankLabelRow, RerankShadow, RerankShadowRow, ShownNote,
     RERANK_OUTCOME_ANSWERED, RERANK_OUTCOME_UNORDERABLE, RERANK_SHADOW_FILE,
 };
-pub use compaction_seat::{
-    compaction_relevance_path, note_compaction_reread, CompactionJudge, CompactionLabelRow,
-    CompactionRow, COMPACTION_JUDGMENT_DEADLINE, COMPACTION_OUTCOME_ANSWERED,
-    COMPACTION_RELEVANCE_FILE,
-};
 pub use project_rules::{note_project_rule_turn, pending_project_rule_advice, project_rule_advice_delivered};
 pub use file_pick::{
     file_pick_path, note_file_pick_turn, FilePickJudge, FilePickLabelRow, FilePickRow,
@@ -121,11 +113,10 @@ pub use step_effort::{
 };
 pub(crate) use settings::live_agent_model_policy;
 pub use settings::{
-    agent_tool_mode_from, decision_shadow_mode_from, jev_challenger_mode_from, jev_compaction_mode_from,
+    agent_tool_mode_from, decision_shadow_mode_from, jev_challenger_mode_from,
     jev_command_guard_mode_from, jev_file_pick_mode_from, jev_tool_text_guard_mode_from,
     rerank_shadow_mode_from,
     skill_search_mode_from, DecisionShadowMode, DECISION_SHADOW_SETTING,
-    JEV_COMPACTION_SETTING,
     RERANK_SHADOW_SETTING,
     cache_settings_for, cache_settings_from_root, CACHE_ANCHOR_TTL_ENV,
     smart_turn_routing_and_inventory_for, smart_turn_routing_for,

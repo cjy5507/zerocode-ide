@@ -1460,14 +1460,10 @@ mod hook_contract {
                 runtime.session.mark_transcript_dirty();
             }),
             ("a same-length context edit of an earlier message", |_, runtime| {
-                let mut edited = runtime.session.messages.to_vec();
-                edited[0].blocks = vec![ContentBlock::Text {
+                Arc::make_mut(&mut runtime.session.messages)[0].blocks = vec![ContentBlock::Text {
                     text: "(edited)".to_string(),
                 }];
-                runtime
-                    .session
-                    .replace_context_atomic(Arc::new(edited))
-                    .expect("the edit is published");
+                runtime.session.mark_transcript_dirty();
             }),
         ]
     }

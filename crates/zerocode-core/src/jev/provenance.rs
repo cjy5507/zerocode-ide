@@ -726,7 +726,6 @@ pub const SEAT_LABEL_SOURCE: &[(&str, LabelSource)] = &[
     ("challenger", LabelSource::Executed),
     ("claim", LabelSource::Executed),
     ("command_guard", LabelSource::Executed),
-    ("compaction", LabelSource::Proxy),
     ("cover", LabelSource::Executed),
     ("desktop", LabelSource::Proxy),
     ("effort", LabelSource::Proxy),

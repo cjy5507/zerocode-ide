@@ -77,8 +77,10 @@ impl<C, T> ConversationRuntime<C, T> {
     /// facts and line for a shell call. A guard that does not act changes
     /// nothing.
     ///
-    /// `&mut self` for the reason [`Self::judged_compaction_plan`] gives: the
-    /// future holds the borrow across the seat's await.
+    /// `&mut self` rather than `&self`, although nothing here is written: the
+    /// future holds the borrow across the seat's await, and a shared borrow of
+    /// a runtime is `Send` only when the runtime is `Sync`, which its hook
+    /// reporter is not.
     pub(super) async fn guarded_result(
         &mut self,
         tool_use_id: &str,

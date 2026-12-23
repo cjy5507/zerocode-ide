@@ -5,8 +5,7 @@ ledgers and counts, and nothing else.
 A seed row is a path and counts: a transcript's messages, the turns a person
 began and the agents those turns started; a ledger's rows, the ones carrying
 the chat probe's answer and the ones carrying an attempt key. The seeder must
-read which files are transcripts the way compaction-replay does (it loads that
-reading rather than copying it), must count a harness note as the turn it
+leave a transcript's sidecars alone, must count a harness note as the turn it
 continues, and must carry no words: the replay reads the transcript's body
 itself, turn by turn, through the product's own functions.
 
@@ -56,11 +55,22 @@ class Picking(unittest.TestCase):
         (path / seed.STATE_DIR[0] / seed.STATE_DIR[1]).mkdir(parents=True, exist_ok=True)
         return path
 
-    def test_which_files_are_transcripts_is_compaction_replays_reading(self):
-        compaction = sys.modules["compaction_replay_seed"]
-        self.assertIs(seed.picker, compaction)
-        self.assertTrue(seed.picker.is_transcript(Path("session-1-0.jsonl")))
-        self.assertFalse(seed.picker.is_transcript(Path("session-1-0.vault.jsonl")))
+    def test_a_sidecar_is_not_a_transcript(self):
+        is_transcript = sys.modules["replay_common"].is_transcript
+        for name, is_one in [
+            ("session-1-0.jsonl", True),
+            ("session-1-0.vault.jsonl", False),
+            ("session-1-0.rot-1789.jsonl", False),
+            ("session-1-0.todos.json", False),
+            ("notes.jsonl", False),
+        ]:
+            self.assertEqual(is_transcript(Path(name)), is_one, name)
+
+    def test_half_a_line_is_skipped_not_fatal(self):
+        with tempfile.TemporaryDirectory() as raw:
+            path = self.project(Path(raw)) / "sessions" / "session-4-0.jsonl"
+            path.write_text('"role": "user"}\n' + transcript(text("user", "go")))
+            self.assertEqual(seed.describe(path, 0)["messages"], 1)
 
     def test_a_harness_note_continues_the_turn_before_it(self):
         rows = [

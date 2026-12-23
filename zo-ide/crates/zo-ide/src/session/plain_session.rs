@@ -1938,7 +1938,6 @@ impl PlainSession {
         let attempt = inner.attempt().to_string();
         if cancelled {
             let _ = tools::note_recall_read(&self.cwd, &attempt, true);
-            let _ = tools::note_compaction_reread(&self.cwd, None);
             // A turn the person stopped stops the commands it ran (t-6348).
             let _ = tools::note_tool_guard_turn(&self.cwd, &inner.session().session_id, None);
             return;
@@ -1956,9 +1955,6 @@ impl PlainSession {
         // The routing seat's label reads what the turn did (t-6346).
         let _ = tools::note_route_followed(&self.cwd, &attempt, unseated, Some(&messages[from..]));
         let _ = tools::note_recall_read(&self.cwd, &attempt, false);
-        // And the compaction seat's: whether a block a compaction dropped was
-        // read again inside its window (t-6039).
-        let _ = tools::note_compaction_reread(&self.cwd, Some(&messages[from..]));
         // And the tool guards': what became of each guarded command, and
         // whether the next step carried out a guarded text (t-6348).
         let _ = tools::note_tool_guard_turn(&self.cwd, &inner.session().session_id, Some(&messages[from..]));
@@ -2885,10 +2881,9 @@ impl PlainSession {
                 return Ok(CompactReport::Cancelled);
             };
             let removed = done.result.removed_message_count;
-            let cleared = done.result.cleared_tool_results;
             let kept = done.result.compacted_session.messages.len();
             rt.apply_manual_compaction(done.result);
-            let report = CompactReport::from_counts(removed, cleared, kept, tokens_before,
+            let report = CompactReport::from_counts(removed, kept, tokens_before,
                 rt.estimated_tokens(), done.local_summary_reason);
             if matches!(report, CompactReport::NothingToCompact { .. }) { return Ok(report); }
             report
@@ -3291,8 +3286,6 @@ async fn until_aborted<F: std::future::Future>(work: F, abort: &HookAbortSignal)
 /// What a `/compact` came to — the one sentence both front-ends show.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CompactReport {
-    /// Original messages stay in order; sealed tool bodies were cleared.
-    Retained { cleared: usize, kept: usize, tokens_before: usize, tokens_after: usize },
     /// The conversation was folded: `removed` messages into a summary,
     /// `kept` left, and the estimate before and after. `local_summary` says
     /// why the model's summary did not come, when the local one stands in.
@@ -3310,11 +3303,9 @@ pub(crate) enum CompactReport {
 }
 
 impl CompactReport {
-    fn from_counts(removed: usize, cleared: usize, kept: usize, tokens_before: usize,
+    fn from_counts(removed: usize, kept: usize, tokens_before: usize,
         tokens_after: usize, local_summary: Option<String>) -> Self {
-        if cleared > 0 {
-            Self::Retained { cleared, kept, tokens_before, tokens_after }
-        } else if removed > 0 {
+        if removed > 0 {
             Self::Compacted { removed, kept, tokens_before, tokens_after, local_summary }
         } else { Self::NothingToCompact { kept } }
     }
@@ -3323,9 +3314,6 @@ impl CompactReport {
     #[must_use]
     pub(crate) fn note(&self) -> String {
         match self {
-            Self::Retained { cleared, kept, tokens_before, tokens_after } => format!(
-                "compact: {cleared} tool results cleared · {kept} messages retained · {} → {} tokens",
-                runtime::format_kilo_tokens(*tokens_before), runtime::format_kilo_tokens(*tokens_after)),
             Self::Compacted {
                 removed,
                 kept,
@@ -3842,13 +3830,11 @@ mod tests {
     use runtime::PermissionMode;
 
     #[test]
-    fn manual_retention_reports_the_cleared_results_without_claiming_a_summary() {
-        let report = super::CompactReport::from_counts(0, 2, 12, 12_000, 3_000, None);
-        assert_eq!(report.note(), "compact: 2 tool results cleared · 12 messages retained · 12.0k → 3.0k tokens");
-        assert_eq!(report.level(), runtime::message_stream::SystemLevel::Info);
-        assert!(matches!(super::CompactReport::from_counts(0, 0, 12, 12_000, 12_000, None),
-            super::CompactReport::NothingToCompact { kept: 12 }));
-        let summary = super::CompactReport::from_counts(10, 0, 2, 12_000, 3_000, Some("quota".into()));
+    fn a_compact_that_removed_nothing_says_so_and_a_local_summary_is_a_warning() {
+        let nothing = super::CompactReport::from_counts(0, 12, 12_000, 12_000, None);
+        assert!(matches!(nothing, super::CompactReport::NothingToCompact { kept: 12 }));
+        assert_eq!(nothing.level(), runtime::message_stream::SystemLevel::Info);
+        let summary = super::CompactReport::from_counts(10, 2, 12_000, 3_000, Some("quota".into()));
         assert!(matches!(&summary, super::CompactReport::Compacted { removed: 10, kept: 2, .. }));
         assert_eq!(summary.level(), runtime::message_stream::SystemLevel::Warn);
     }

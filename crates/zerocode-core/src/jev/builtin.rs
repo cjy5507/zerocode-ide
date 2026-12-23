@@ -558,7 +558,6 @@ mod tests {
             "summon_model",
             "effort",
             "step_effort",
-            "compaction",
             "agent_tool",
             "project_rules",
             "notify",
@@ -575,6 +574,7 @@ mod tests {
         // read as nothing, and move no other seat.
         let retired = [
             ("browser_read", "jevBrowserRead"),
+            ("compaction", "jevCompaction"),
             ("judgment_cache", "jevJudgmentCache"),
             ("loop_verdict", "jevLoopVerdict"),
             ("mail_triage", "jevMailTriage"),

@@ -5215,11 +5215,6 @@
             <span data-jev-summary data-i18n="settings.typesafe.step_effortSummary">zo가 한 턴 안의 단계마다 얼마나 깊이 생각할지 판단합니다. 켜면 막힌 단계에서는 더, 평범한 단계에서는 덜 생각합니다.</span>
             <p data-jev-hint data-i18n="settings.typesafe.step_effortHint">zo의 한 턴 안에서 요청마다 사고 깊이(추론 노력)를 조절합니다. 기존 규칙이 직전 도구 호출들(읽기만 했는지, 같은 호출을 반복했는지, 시험이 실패했는지)을 보고 다음 요청의 깊이를 한두 단계 올리거나 내리고, 규칙이 확신하지 못하는 단계와 다섯 단계마다 한 번만 판단을 요청합니다. 보내는 것은 모델 선택 판단과 같은 턴 앞 2,000자와 숫자 한 줄뿐입니다. 설정하지 않으면 규칙만 돌아가며 기록하고 아무것도 보내지 않습니다.</p>
           </div>
-          <div data-jev-feature="compaction">
-            <span data-jev-name data-i18n="settings.typesafe.compaction">대화 압축 시 내용 선별</span>
-            <span data-jev-summary data-i18n="settings.typesafe.compactionSummary">대화를 요약하기 전에 오래된 도구 결과가 남은 일에 아직 필요한지 판단합니다. 켜면 필요 없는 결과를 요약에서 뺍니다.</span>
-            <p data-jev-hint data-i18n="settings.typesafe.compactionHint">zo가 문맥이 차서 대화를 요약할 때, 최근 부분 밖의 도구 결과 블록마다 남은 목표에 아직 필요한지 한꺼번에 판단을 요청합니다. 켜면 필요 없다고 본 블록을 요약 입력에서 빼되, 원문은 먼저 볼트에 보관해 session_recall로 다시 읽을 수 있습니다. 보내는 것은 마지막 요청 앞 2,000자, 마지막 응답 앞 1,000자, 블록마다 도구 이름·입력 앞 240자·출력 앞 320바이트이며, 응답이 제때 오지 않은 블록은 그대로 둡니다. 「기록만」은 뺐을 블록만 기록하고 요약은 그대로 둡니다. 정확도는 뺀 블록을 다섯 턴 안에 다시 읽었는지로 잽니다.</p>
-          </div>
           <div data-jev-feature="agent_tool">
             <span data-jev-name data-i18n="settings.typesafe.agent_tool">에이전트용 판단 도구</span>
             <span data-jev-summary data-i18n="settings.typesafe.agent_toolSummary">워커와 에이전트가 예/아니오·고르기·점수 매기기를 자기 모델 대신 Jev에 맡깁니다. 켜면 그 답을 에이전트에게 돌려줍니다.</span>

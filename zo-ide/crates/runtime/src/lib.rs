@@ -123,12 +123,8 @@ pub fn low_disk_warning(dir: &std::path::Path) -> Option<String> {
     bash::low_disk_warning(dir)
 }
 pub use bootstrap::{BootstrapPhase, BootstrapPlan};
-pub use compact::relevance as compaction_relevance;
 pub use file_pick::{FilePickAsk, FilePickHint, FilePickSeat, FILE_PICK_NOTE_PREFIX};
 pub use tool_guard::{CommandAsk, CommandRan, HostFraming, TextAsk, TextGuard, TextSource, ToolGuardSeat};
-pub use compact::relevance::{
-    BlockHead, CompactionAsk, CompactionJudgment, CompactionSeat, COMPACTION_RUBRIC_VERSION,
-};
 pub use compact::{
     apply_compaction, compact_session, compact_session_with, compaction_system_prompt,
     edited_file_paths, estimate_session_tokens, format_compact_summary,

@@ -36,9 +36,6 @@ pub const RECALL_RUBRIC_VERSION: u32 = 1;
 /// The turn boundary's suggestion asks [`SKILL_SUGGESTION_RUBRIC_VERSION`],
 /// a seat and a ledger of its own (t-6877).
 pub const SKILL_SEARCH_RUBRIC_VERSION: u32 = 1;
-/// The compaction seat's rubric, whose words are zo's
-/// `runtime::compact::relevance::rubric_words` and are pinned there.
-pub const COMPACTION_RUBRIC_VERSION: u32 = 2;
 /// The agent's own tool, whose words and state shape are zo's
 /// `tools::misc_tools::smart_router::agent_tool` and are pinned there.
 /// Version 2 (t-10010) says what each of an `ask`'s two answers means,

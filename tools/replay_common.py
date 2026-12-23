@@ -1,4 +1,4 @@
-"""Shared JSONL reading and Jev ledger discovery helpers for `tools/*-replay/`."""
+"""Shared JSONL reading, transcript picking and Jev ledger discovery for `tools/*-replay/`."""
 
 from __future__ import annotations
 
@@ -6,6 +6,9 @@ import json
 import os
 from collections.abc import Iterator
 from pathlib import Path
+
+# Sidecars that share the transcript's folder and are not transcripts.
+SIDECAR_MARKS = (".vault.jsonl", ".rot-", ".todos.json", ".prefs.json")
 
 
 def default_jev_dir() -> Path:
@@ -40,6 +43,23 @@ def iter_jsonl_rows(path: Path, *, ignore_missing: bool = True) -> Iterator[tupl
 def read_jsonl_rows(path: Path, *, ignore_missing: bool = True) -> list[dict]:
     """Read a JSONL file line by line and return all parsed JSON object rows."""
     return [row for _, row in iter_jsonl_rows(path, ignore_missing=ignore_missing)]
+
+
+def is_transcript(path: Path) -> bool:
+    name = path.name
+    return name.startswith("session-") and name.endswith(".jsonl") and not any(mark in name for mark in SIDECAR_MARKS)
+
+
+def transcripts(roots: list[Path]) -> list[Path]:
+    """Return the zo transcripts under each `<root>/*/sessions/`, each file once."""
+    found = []
+    seen = set()
+    for root in roots:
+        for path in sorted(root.glob("*/sessions/session-*.jsonl")):
+            if is_transcript(path) and path.resolve() not in seen:
+                seen.add(path.resolve())
+                found.append(path)
+    return found
 
 
 def find_ledgers(root: Path, filename: str) -> list[Path]:

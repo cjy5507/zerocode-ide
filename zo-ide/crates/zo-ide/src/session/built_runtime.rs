@@ -18,9 +18,6 @@ pub(crate) struct RuntimePluginState {
     /// working directory is known, because that is where its setting and its
     /// ledger live.
     pub(crate) recall_seat: Option<Arc<dyn runtime::RecallSeat>>,
-    /// Seated beside full compaction and asked which tool results the
-    /// summary still needs. Built here for the reason the recall seat is.
-    pub(crate) compaction_seat: Option<Arc<dyn runtime::CompactionSeat>>,
     /// Seated beside the tools: handed every shell command before it runs and
     /// every text a tool hands back before the model reads it (t-6348).
     pub(crate) tool_guard_seat: Option<Arc<dyn runtime::ToolGuardSeat>>,

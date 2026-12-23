@@ -2901,7 +2901,6 @@ fn precompaction_warning_fires_once_per_segment_and_rearms_after_compaction() {
 
     // A real compaction re-arms the latch, so the next approach warns again.
     runtime.finish_auto_compaction(CompactionResult {
-        cleared_tool_results: 0,
         summary: "s".to_string(),
         formatted_summary: "s".to_string(),
         compacted_session: runtime.session.clone(),
@@ -2965,7 +2964,6 @@ fn compaction_status_reminder_is_one_shot_not_re_injected_every_turn() {
     let mut runtime = runtime_for_context_policy(Some("custom-local-model"), 1_000_000);
     push_until_precompaction_threshold(&mut runtime);
     runtime.apply_manual_compaction(CompactionResult {
-        cleared_tool_results: 0,
         summary: "compacted state".to_string(),
         formatted_summary: "compacted state".to_string(),
         compacted_session: runtime.session.clone(),
@@ -8291,7 +8289,6 @@ fn recalled_entry_reappearance_is_omitted_until_compaction_reseeds() {
 
     // Full compaction erased the earlier full copy → the entry reseeds in full.
     runtime.apply_manual_compaction(CompactionResult {
-        cleared_tool_results: 0,
         summary: "compacted".to_string(),
         formatted_summary: "compacted".to_string(),
         compacted_session: {
@@ -8708,7 +8705,6 @@ fn reminder_until_persisted_teaches_once_and_rearms_after_compaction() {
 
     // Compaction summarizes the persisted copy away → teaching re-arms.
     runtime.apply_manual_compaction(CompactionResult {
-        cleared_tool_results: 0,
         summary: "compacted".to_string(),
         formatted_summary: "compacted".to_string(),
         compacted_session: Session::new(),
@@ -9184,7 +9180,6 @@ fn compaction_that_preserves_the_recall_body_does_not_reseed_it() {
             .expect("carry the preserved tail");
     }
     runtime.apply_manual_compaction(CompactionResult {
-        cleared_tool_results: 0,
         summary: "compacted".to_string(),
         formatted_summary: "compacted".to_string(),
         compacted_session: compacted,
@@ -10828,7 +10823,6 @@ fn repeated_manual_compact_does_not_accumulate_reminders() {
     // in-place reminder injection must be idempotent.
     for _ in 0..3 {
         runtime.apply_manual_compaction(crate::compact::CompactionResult {
-            cleared_tool_results: 0,
             summary: summary.clone(),
             formatted_summary: formatted.clone(),
             compacted_session: compacted.clone(),
@@ -10857,7 +10851,6 @@ fn manual_compact_noop_leaves_session_and_prompt_untouched() {
     // A no-op compaction (nothing removed) must not swap the session or push a
     // reminder.
     runtime.apply_manual_compaction(crate::compact::CompactionResult {
-        cleared_tool_results: 0,
         summary: String::new(),
         formatted_summary: String::new(),
         compacted_session: snapshot,
@@ -10939,7 +10932,6 @@ fn manual_compact_after_auto_replaces_status_reminder() {
 
     // Simulate a prior AUTO round having asserted its own status reminder.
     runtime.finish_auto_compaction(crate::compact::CompactionResult {
-        cleared_tool_results: 0,
         summary: summary.clone(),
         formatted_summary: formatted.clone(),
         compacted_session: compacted.clone(),
@@ -10954,7 +10946,6 @@ fn manual_compact_after_auto_replaces_status_reminder() {
     );
 
     runtime.apply_manual_compaction(crate::compact::CompactionResult {
-        cleared_tool_results: 0,
         summary,
         formatted_summary: formatted,
         compacted_session: compacted,
@@ -12633,7 +12624,6 @@ fn full_compaction_swap_clears_per_turn_repetition_state() {
         .push_message(crate::session::ConversationMessage::user_text("tail"))
         .expect("tail message");
     runtime.finish_auto_compaction(crate::compact::CompactionResult {
-        cleared_tool_results: 0,
         summary: "s".to_string(),
         formatted_summary: "s".to_string(),
         compacted_session: compacted,
@@ -12681,7 +12671,6 @@ fn third_full_compaction_in_a_turn_stops_clearing_repetition_state() {
             .push_message(crate::session::ConversationMessage::user_text("tail"))
             .expect("tail message");
         crate::compact::CompactionResult {
-            cleared_tool_results: 0,
             summary: "s".to_string(),
             formatted_summary: "s".to_string(),
             compacted_session: compacted,
@@ -18776,10 +18765,8 @@ fn repeated_mode_denials_fold_within_a_turn() {
     assert!(fresh.contains("Permission audit:"), "{fresh}");
 }
 
-// ── CC 압축 최적화 (P2a `/context`, P4 요약 모델 라우팅, P5 캐시 보존 셰이프)
+// ── CC 압축 최적화 (`/context`, 캐시를 다시 읽는 요약 요청)
 // ─────────────────────────────────────────────────────────────────────────
-
-use super::compaction::compaction_model_override;
 
 /// Build a real [`CompactionPlan`] through `prepare_compaction`, so a request
 /// test exercises the same plan shape production does.
@@ -18824,115 +18811,6 @@ fn compaction_plan_for(
     .expect("a session over budget always yields a plan")
 }
 
-/// The compaction seat's seam (t-6039): with no seat the plan the summary
-/// reads is the plan `prepare_compaction` made, byte for byte; with a seat
-/// that acts, the dropped block's body is the microcompact placeholder in a
-/// fresh summary request and nowhere else — the request that continues the
-/// live conversation, which the provider reads from its cache, and the
-/// session itself are untouched.
-#[test]
-fn the_compaction_seat_changes_what_a_fresh_summary_reads_and_nothing_else() {
-    use crate::compact::relevance::{CompactionAsk, CompactionJudgment, CompactionSeat};
-    use crate::compact::MICROCOMPACT_PLACEHOLDER;
-
-    struct Drops(Vec<usize>, bool);
-    impl CompactionSeat for Drops {
-        fn judge<'a>(
-            &'a self,
-            _ask: &'a CompactionAsk,
-        ) -> futures_util::future::BoxFuture<'a, CompactionJudgment> {
-            Box::pin(async move { CompactionJudgment { dropped: self.0.clone(), applies: self.1 } })
-        }
-    }
-
-    let _env = crate::test_env_lock();
-    let dir = tempfile::tempdir().unwrap();
-    let mut runtime = compaction_test_runtime();
-    runtime.session = Session::new().with_persistence_path(dir.path().join("session.jsonl"));
-    let body = format!("READ_BODY {}", "x".repeat(600));
-    for message in [
-        ConversationMessage {
-            role: MessageRole::User,
-            blocks: vec![ContentBlock::Text { text: "fix the tests".to_string() }],
-            usage: None,
-            thought_signature: None,
-            reasoning_replay: None,
-            model: None,
-            updated_at_ms: None,
-            decline: None,
-            origin: None,
-        },
-        ConversationMessage::assistant(vec![ContentBlock::ToolUse {
-            id: "t1".to_string(),
-            name: "Read".to_string(),
-            input: r#"{"path":"/work/a.rs"}"#.to_string(),
-        }]),
-        ConversationMessage {
-            role: MessageRole::User,
-            blocks: vec![ContentBlock::ToolResult {
-                tool_use_id: "t1".to_string(),
-                tool_name: "Read".to_string(),
-                output: body.clone(),
-                is_error: false,
-                images: Vec::new(),
-            }],
-            usage: None,
-            thought_signature: None,
-            reasoning_replay: None,
-            model: None,
-            updated_at_ms: None,
-            decline: None,
-            origin: None,
-        },
-        ConversationMessage::assistant(vec![ContentBlock::Text { text: "done".to_string() }]),
-    ] {
-        runtime.session.push_message(message).expect("push");
-    }
-    for text in ["keep going", "and on", "tail one", "tail two"] {
-        runtime.session.push_user_text(text).expect("push");
-    }
-    let config = CompactionConfig { preserve_recent_messages: 2, max_estimated_tokens: 0, ..CompactionConfig::default() };
-    let prepared = crate::compact::prepare_compaction(&runtime.session, config).expect("a plan");
-
-    // No seat: the seam is a pass-through, on both roads.
-    let same = api::sync_bridge::run_blocking(runtime.judged_compaction_plan(prepared.clone()));
-    assert_eq!(same.messages_to_compact, prepared.messages_to_compact);
-    assert_eq!(same.cache_prefix, prepared.cache_prefix);
-    let same = runtime.judged_compaction_plan_blocking(prepared.clone());
-    assert_eq!(same.messages_to_compact, prepared.messages_to_compact);
-
-    // A recording seat: the same plan, byte for byte.
-    runtime.set_compaction_seat(Some(Arc::new(Drops(vec![0], false))));
-    let same = api::sync_bridge::run_blocking(runtime.judged_compaction_plan(prepared.clone()));
-    assert_eq!(same.messages_to_compact, prepared.messages_to_compact);
-
-    // An acting seat: the read's body is the placeholder in a fresh summary
-    // request; the request that continues the live conversation, the tail and
-    // the session are what they were.
-    std::env::remove_var("ZO_COMPACTION_MODEL");
-    std::env::remove_var("ZO_COMPACT_CACHED_PREFIX");
-    runtime.set_compaction_seat(Some(Arc::new(Drops(vec![0], true))));
-    let judged = api::sync_bridge::run_blocking(runtime.judged_compaction_plan(prepared.clone()));
-    assert_ne!(judged.messages_to_compact, prepared.messages_to_compact, "the seat dropped the read");
-    assert_eq!(
-        runtime.compaction_summary_request(&judged, None).messages,
-        runtime.compaction_summary_request(&prepared, None).messages,
-        "a drop must not end the cached prefix"
-    );
-    let _gate = EnvVarGuard::set("ZO_COMPACT_CACHED_PREFIX", "0");
-    let request = runtime.compaction_summary_request(&judged, None);
-    let sent = format!("{:?}", request.messages);
-    assert!(sent.contains(MICROCOMPACT_PLACEHOLDER), "the summary reads the placeholder");
-    assert!(!sent.contains(&body), "the summary never reads the dropped body");
-    assert_eq!(judged.preserved_tail, prepared.preserved_tail);
-    assert!(
-        runtime.session.messages.iter().any(|message| message.blocks.iter().any(
-            |block| matches!(block, ContentBlock::ToolResult { output, .. } if *output == body)
-        )),
-        "the live session still holds the body"
-    );
-}
-
 fn compaction_test_runtime() -> ConversationRuntime<NoopApiClient, StaticToolExecutor> {
     let mut runtime = ConversationRuntime::new(
         Session::new(),
@@ -18943,105 +18821,6 @@ fn compaction_test_runtime() -> ConversationRuntime<NoopApiClient, StaticToolExe
     );
     runtime.set_context_window(200_000);
     runtime
-}
-
-#[test]
-fn acting_relevance_skips_the_summary_call_while_shadow_keeps_the_existing_path() {
-    use crate::compact::relevance::{CompactionAsk, CompactionJudgment, CompactionSeat};
-    struct CountSummaries(Arc<AtomicUsize>);
-    impl ApiClient for CountSummaries {
-        fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
-            self.0.fetch_add(1, Ordering::SeqCst);
-            Ok(vec![AssistantEvent::TextDelta("<summary>Keep working on the requested task.</summary>".to_string()),
-                AssistantEvent::MessageStop])
-        }
-    }
-    struct DropRead(bool);
-    impl CompactionSeat for DropRead {
-        fn judge<'a>(&'a self, _ask: &'a CompactionAsk) -> futures_util::future::BoxFuture<'a, CompactionJudgment> {
-            Box::pin(async move { CompactionJudgment { dropped: vec![0], applies: self.0 } })
-        }
-    }
-    let _env = crate::test_env_lock();
-    for acting in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("retained.jsonl");
-        let mut session = Session::new().with_persistence_path(&path);
-        session.push_user_text("Keep the original instructions while fixing the task.").unwrap();
-        session.push_message(ConversationMessage::assistant(vec![ContentBlock::ToolUse {
-            id: "read-original".to_string(), name: "Read".to_string(), input: "{\"path\":\"src/lib.rs\"}".to_string(),
-        }])).unwrap();
-        session.push_message(ConversationMessage {
-            role: MessageRole::User,
-            blocks: vec![ContentBlock::ToolResult { tool_use_id: "read-original".to_string(),
-                tool_name: "Read".to_string(), output: "old evidence ".repeat(2_000), is_error: false, images: vec![] }],
-            usage: None, thought_signature: None, reasoning_replay: None, model: None, updated_at_ms: None, decline: None, origin: None,
-        }).unwrap();
-        session.push_user_text("That read is resolved.").unwrap();
-        session.push_message(ConversationMessage::assistant(vec![ContentBlock::Text { text: "Proceeding with the remaining task.".into() }])).unwrap();
-        session.push_user_text("Keep going.").unwrap();
-        let messages_before = session.messages.len();
-        let calls = Arc::new(AtomicUsize::new(0));
-        let mut runtime = ConversationRuntime::new(session, CountSummaries(Arc::clone(&calls)),
-            StaticToolExecutor::new(), PermissionPolicy::new(PermissionMode::DangerFullAccess), vec!["system".to_string()]);
-        runtime.set_context_window(200_000);
-        runtime.set_compaction_seat(Some(Arc::new(DropRead(acting))));
-        let result = runtime.compact(CompactionConfig { preserve_recent_messages: 2, max_estimated_tokens: 0, ..CompactionConfig::default() }, None);
-        assert_eq!(calls.load(Ordering::SeqCst), usize::from(!acting), "only an applied trim may skip generation");
-        assert_eq!(result.cleared_tool_results, usize::from(acting));
-        if acting {
-            assert!(result.summary.is_empty());
-            assert_eq!(result.compacted_session.messages.len(), messages_before);
-            runtime.apply_manual_compaction(result);
-            assert_eq!(runtime.session.messages.len(), messages_before);
-            assert_eq!(runtime.consecutive_microcompacts, 1, "retention cannot reset the thrash guard");
-            assert_eq!(runtime.full_compactions_this_turn, 0, "a trim is not a generated summary");
-            assert_eq!(Session::load_from_path(&path).unwrap().messages, runtime.session.messages);
-        }
-    }
-}
-
-#[test]
-fn the_sync_overflow_guard_accepts_a_retained_result_and_keeps_disk_and_memory_equal() {
-    use crate::compact::relevance::{CompactionAsk, CompactionJudgment, CompactionSeat};
-    struct DropRead;
-    impl CompactionSeat for DropRead {
-        fn judge<'a>(&'a self, _: &'a CompactionAsk) -> futures_util::future::BoxFuture<'a, CompactionJudgment> {
-            Box::pin(async { CompactionJudgment { dropped: vec![0], applies: true } })
-        }
-    }
-    struct NoSummary;
-    impl ApiClient for NoSummary {
-        fn stream(&mut self, _: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
-            panic!("an accepted retained trim must not request a summary");
-        }
-    }
-    let _env = crate::test_env_lock();
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("overflow-retained.jsonl");
-    let mut session = Session::new().with_persistence_path(&path);
-    session.push_user_text("Keep the user's original constraints.").unwrap();
-    session.push_message(ConversationMessage::assistant(vec![ContentBlock::ToolUse {
-        id: "resolved-read".into(), name: "Read".into(), input: "{\"path\":\"src/lib.rs\"}".into(),
-    }])).unwrap();
-    session.push_message(ConversationMessage::tool_result("resolved-read", "Read", "resolved evidence ".repeat(5_000), false)).unwrap();
-    for turn in 0..4 {
-        session.push_user_text(format!("remaining work {turn}")).unwrap();
-        session.push_message(ConversationMessage::assistant(vec![ContentBlock::Text { text: "continue".into() }])).unwrap();
-    }
-    let count = session.messages.len();
-    let mut runtime = ConversationRuntime::new(session, NoSummary, StaticToolExecutor::new(),
-        PermissionPolicy::new(PermissionMode::DangerFullAccess), vec!["system".into()]);
-    runtime.set_context_window(10_000);
-    runtime.set_compaction_seat(Some(Arc::new(DropRead)));
-    assert!(runtime.ensure_request_context_budget(&[]).is_err());
-    runtime.enforce_request_overflow_guard(&[]).unwrap();
-    assert_eq!(runtime.session.messages.len(), count);
-    assert_eq!(runtime.consecutive_microcompacts, 1, "overflow trims must count toward the summary escape");
-    assert_eq!(runtime.full_compactions_this_turn, 0);
-    assert_eq!(runtime.session.messages, Session::load_from_path(&path).unwrap().messages);
-    assert!(message_contains_text(&runtime.session.messages[0], "original constraints"));
-    assert!(runtime.ensure_request_context_budget(&[]).is_ok());
 }
 
 /// P2a: the `/context` report names the window, the live occupancy split, every
@@ -19477,76 +19256,29 @@ fn a_compaction_that_leaves_the_context_over_auto_retries_above_the_request_budg
     }
 }
 
-/// P4: the summary-model override applies only within the session's provider
-/// family — a cross-provider value is ignored (the bound client cannot reach
-/// another provider's endpoint), and unset means no override.
+/// The summary request is an append-only continuation of the conversation:
+/// the session's own system prompt, the untrimmed prefix, and the 8-section
+/// instruction as a final user turn, asked of the session's own model.
 #[test]
-fn compaction_model_override_is_same_provider_only() {
+fn the_summary_request_continues_the_live_conversation() {
     let _env = crate::test_env_lock();
-    std::env::remove_var("ZO_COMPACTION_MODEL");
-    assert_eq!(compaction_model_override(Some("claude-opus-4-8")), None);
-
-    let _guard = EnvVarGuard::set("ZO_COMPACTION_MODEL", "claude-haiku-4-5-20251001");
-    assert_eq!(
-        compaction_model_override(Some("claude-opus-4-8")).as_deref(),
-        Some("claude-haiku-4-5-20251001"),
-        "same-provider override must pass through"
-    );
-    assert_eq!(
-        compaction_model_override(Some("gpt-5.6-sol")),
-        None,
-        "cross-provider override must be ignored"
-    );
-    assert_eq!(compaction_model_override(None), None);
-}
-
-/// P5: the cached-prefix gate defaults on, so the summary request is an
-/// append-only continuation — the session's own system prompt, the untrimmed
-/// prefix, and the 8-section instruction as a final user turn. An explicit
-/// opt-out keeps the fresh shape (instruction as system prompt). A configured
-/// summary-model override wins over the gate (different model = different
-/// cache).
-#[test]
-fn cached_prefix_gate_shapes_summary_request_for_prefix_cache() {
-    let _env = crate::test_env_lock();
-    std::env::remove_var("ZO_COMPACTION_MODEL");
     let mut runtime = compaction_test_runtime();
     runtime.set_context_model("claude-opus-4-8");
     let plan = compaction_plan_for(&["first", "second"], None);
 
-    // Explicit opt-out: fresh request — instruction is the system prompt.
-    let gate = EnvVarGuard::set("ZO_COMPACT_CACHED_PREFIX", "0");
-    let fresh = runtime.compaction_summary_request(&plan, None);
-    assert!(fresh.system_prompt[0].contains("1. Primary Request and Intent:"));
-    assert_eq!(fresh.messages.len(), 2);
-    assert_eq!(fresh.model_override, None);
-    drop(gate);
-
-    // Gate on (default, no env): session system prompt + prefix + instruction
-    // as final user turn.
-    std::env::remove_var("ZO_COMPACT_CACHED_PREFIX");
-    let cached = runtime.compaction_summary_request(&plan, None);
-    assert_eq!(cached.system_prompt.as_ref(), ["session system prompt"]);
-    assert_eq!(cached.messages.len(), 3, "instruction appended as user turn");
-    let last = cached.messages.last().expect("instruction turn");
+    let request = runtime.compaction_summary_request(&plan, None);
+    assert_eq!(request.system_prompt.as_ref(), ["session system prompt"]);
+    assert_eq!(request.messages.len(), 3, "instruction appended as user turn");
+    let last = request.messages.last().expect("instruction turn");
     assert_eq!(last.role, MessageRole::User);
     assert!(matches!(
         last.blocks.first(),
         Some(ContentBlock::Text { text }) if text.contains("1. Primary Request and Intent:")
     ));
-    assert_eq!(cached.model_override, None);
-
-    // Both configured: the model override wins; the gate is ignored.
-    let _model = EnvVarGuard::set("ZO_COMPACTION_MODEL", "claude-haiku-4-5-20251001");
-    let routed = runtime.compaction_summary_request(&plan, None);
-    assert!(routed.system_prompt[0].contains("1. Primary Request and Intent:"));
-    assert_eq!(
-        routed.model_override.as_deref(),
-        Some("claude-haiku-4-5-20251001")
-    );
+    assert_eq!(request.model_override, None);
 }
 
-/// P5's whole value is being byte-identical to the live conversation's opening
+/// The request's whole value is being byte-identical to the live conversation's opening
 /// so the provider serves it from cache. From round two the live index 0 is the
 /// previous round's continuation message, which `prepare_compaction` excludes
 /// from the compaction set because it is not being re-summarized — so a request
@@ -19554,13 +19286,11 @@ fn cached_prefix_gate_shapes_summary_request_for_prefix_cache() {
 /// first message, matched no cached prefix, and billed the entire history as
 /// fresh input.
 ///
-/// The failure was invisible: the summary comes back fine either way, so P5
-/// appeared to work while paying full price on every round after the first.
+/// The failure was invisible: the summary comes back fine either way, so the
+/// cache appeared to work while every round after the first paid full price.
 #[test]
 fn the_cached_prefix_summary_stays_a_prefix_on_every_round_not_just_the_first() {
     let _env = crate::test_env_lock();
-    std::env::remove_var("ZO_COMPACTION_MODEL");
-    std::env::remove_var("ZO_COMPACT_CACHED_PREFIX");
     let mut runtime = compaction_test_runtime();
     runtime.set_context_model("claude-opus-4-8");
 
@@ -19599,25 +19329,6 @@ fn the_cached_prefix_summary_stays_a_prefix_on_every_round_not_just_the_first() 
     );
 }
 
-/// The fresh (non-P5) shape must NOT gain the prefix: it is a standalone
-/// request whose system prompt is the instruction, so prepending a live
-/// message would add cost it can never recover through a cache it does not use.
-#[test]
-fn the_fresh_summary_shape_ignores_the_cache_prefix() {
-    let _env = crate::test_env_lock();
-    std::env::remove_var("ZO_COMPACTION_MODEL");
-    let _gate = EnvVarGuard::set("ZO_COMPACT_CACHED_PREFIX", "0");
-    let mut runtime = compaction_test_runtime();
-    runtime.set_context_model("claude-opus-4-8");
-
-    let plan = compaction_plan_for(&["third", "fourth"], Some("prior round summary"));
-    assert_eq!(plan.cache_prefix.len(), 1, "premise: there is one to ignore");
-
-    let request = runtime.compaction_summary_request(&plan, None);
-    assert!(request.system_prompt[0].contains("1. Primary Request and Intent:"));
-    assert_eq!(request.messages.len(), 2, "only the messages being summarized");
-}
-
 // ── r26 컴팩션 요약 요청 봉인 ────────────────────────────────────────────────
 //
 // `assemble_request` is not the only door to the provider. The compaction
@@ -19626,7 +19337,7 @@ fn the_fresh_summary_shape_ignores_the_cache_prefix() {
 // call and its result; the transcript is append-only, so the orphan is
 // permanent) answered every ordinary turn fine and then earned
 // `400 tool_use ids were found without tool_result blocks` at its next FULL
-// compaction. Measured before the fix: both request shapes carried the orphan
+// compaction. Measured before the fix: the request carried the orphan
 // straight onto the wire. See `docs/analysis/compaction-seal-r26.md`.
 
 /// One message's blocks as `tool_use:<id>` / `tool_result:<id>` / kind, for a
@@ -19680,7 +19391,7 @@ fn orphan_tool_uses(messages: &[ConversationMessage]) -> Vec<String> {
 }
 
 /// A session whose compaction window carries an orphan `tool_use`: a prior
-/// round's continuation at index 0 (so `cache_prefix` is non-empty and P5 has
+/// round's continuation at index 0 (so `cache_prefix` is non-empty and the cache has
 /// something to open on), a prompt, the call that never came back, and the
 /// prompt the person typed after the restart.
 fn orphan_compaction_plan(orphan_id: &str) -> crate::compact::CompactionPlan {
@@ -19727,85 +19438,58 @@ fn orphan_compaction_plan(orphan_id: &str) -> crate::compact::CompactionPlan {
     .expect("a session over budget always yields a plan")
 }
 
-/// r26 — the summary request must not carry an orphan `tool_use`, on EITHER
-/// request shape.
+/// r26 — the summary request must not carry an orphan `tool_use`.
 ///
-/// Both are pinned because they are built from different slices: P5 sends
-/// `cache_prefix + messages_to_compact`, the fresh shape sends
-/// `pretrim_messages_for_summary(messages_to_compact)`. A seal applied to only
-/// one of them leaves the other bricking sessions, and which one a given
-/// session takes depends on an env var and a model override.
-///
-/// Measured red before the seal: `orphans=1` on both shapes.
+/// Measured red before the seal: `orphans=1`.
 #[test]
-fn the_compaction_summary_request_seals_an_orphan_tool_use_on_both_shapes() {
+fn the_compaction_summary_request_seals_an_orphan_tool_use() {
     let _env = crate::test_env_lock();
-    std::env::remove_var("ZO_COMPACTION_MODEL");
     let mut runtime = compaction_test_runtime();
     runtime.set_context_model("claude-opus-4-8");
     let plan = orphan_compaction_plan("toolu_orphan_r26");
 
-    // P5 (default ON): cached-prefix continuation shape.
-    std::env::remove_var("ZO_COMPACT_CACHED_PREFIX");
-    let cached = runtime.compaction_summary_request(&plan, None);
+    let request = runtime.compaction_summary_request(&plan, None);
     assert!(
-        orphan_tool_uses(&cached.messages).is_empty(),
-        "the cached-prefix summary request still carries an orphan:\n{}",
-        request_shape(&cached.messages),
+        orphan_tool_uses(&request.messages).is_empty(),
+        "the summary request still carries an orphan:\n{}",
+        request_shape(&request.messages),
     );
     // The seal ADDS a result; it never drops the call. A summary that no longer
     // mentions the interrupted tool is a different (and worse) repair.
     assert!(
-        cached.messages.iter().any(|message| message
+        request.messages.iter().any(|message| message
             .blocks
             .iter()
             .any(|block| matches!(block, ContentBlock::ToolUse { id, .. } if id == "toolu_orphan_r26"))),
         "the interrupted call must survive into the summary input:\n{}",
-        request_shape(&cached.messages),
+        request_shape(&request.messages),
     );
-    // P5's whole value is opening on the live conversation's own first message;
-    // the seal must not shift that.
+    // The request opens on the live conversation's own first message; the seal
+    // must not shift that.
     assert_eq!(
-        cached.messages.first(),
+        request.messages.first(),
         plan.cache_prefix.first(),
         "the sealed request must still open on the live index 0"
     );
 
-    // Fresh shape (P5 off): the instruction is the system prompt.
-    let _gate = EnvVarGuard::set("ZO_COMPACT_CACHED_PREFIX", "0");
-    let fresh = runtime.compaction_summary_request(&plan, None);
-    assert!(fresh.system_prompt[0].contains("1. Primary Request and Intent:"));
-    assert!(
-        orphan_tool_uses(&fresh.messages).is_empty(),
-        "the fresh summary request still carries an orphan:\n{}",
-        request_shape(&fresh.messages),
-    );
-
-    // The seal is an ERROR result carrying the interrupted wording, on both
-    // shapes — the summary model is told the call was cut off, not that it
-    // returned nothing.
-    for (label, request) in [("cached", &cached), ("fresh", &fresh)] {
-        let seal = request
-            .messages
-            .iter()
-            .flat_map(|message| &message.blocks)
-            .find_map(|block| match block {
-                ContentBlock::ToolResult {
-                    tool_use_id,
-                    output,
-                    is_error,
-                    ..
-                } if tool_use_id == "toolu_orphan_r26" => Some((output.clone(), *is_error)),
-                _ => None,
-            })
-            .unwrap_or_else(|| panic!("{label}: no seal for the orphan"));
-        assert!(seal.1, "{label}: the seal must be an error result");
-        assert!(
-            seal.0.contains("Interrupted"),
-            "{label}: the seal must say the call was interrupted, got {:?}",
-            seal.0,
-        );
-    }
+    // The seal is an ERROR result carrying the interrupted wording — the
+    // summary model is told the call was cut off, not that it returned nothing.
+    let (output, is_error) = request
+        .messages
+        .iter()
+        .flat_map(|message| &message.blocks)
+        .find_map(|block| match block {
+            ContentBlock::ToolResult {
+                tool_use_id,
+                output,
+                is_error,
+                ..
+            } if tool_use_id == "toolu_orphan_r26" => Some((output.clone(), *is_error)),
+            _ => None,
+        })
+        .expect("a seal for the orphan");
+    assert!(is_error, "the seal must be an error result");
+    assert!(output.contains("Interrupted"), "the seal must say the call was interrupted, got {output:?}");
 }
 
 /// The plan itself is untouched: the seal is a REQUEST view.
@@ -19817,8 +19501,6 @@ fn the_compaction_summary_request_seals_an_orphan_tool_use_on_both_shapes() {
 #[test]
 fn the_compaction_summary_seal_never_reaches_the_plan_or_the_vault_copy() {
     let _env = crate::test_env_lock();
-    std::env::remove_var("ZO_COMPACTION_MODEL");
-    std::env::remove_var("ZO_COMPACT_CACHED_PREFIX");
     let mut runtime = compaction_test_runtime();
     runtime.set_context_model("claude-opus-4-8");
     let plan = orphan_compaction_plan("toolu_orphan_r26");
@@ -19848,8 +19530,6 @@ fn the_compaction_summary_seal_never_reaches_the_plan_or_the_vault_copy() {
 #[test]
 fn the_compaction_summary_request_leaves_an_answered_tool_use_alone() {
     let _env = crate::test_env_lock();
-    std::env::remove_var("ZO_COMPACTION_MODEL");
-    std::env::remove_var("ZO_COMPACT_CACHED_PREFIX");
     let mut runtime = compaction_test_runtime();
     runtime.set_context_model("claude-opus-4-8");
 
@@ -24200,7 +23880,6 @@ fn build_compacted_wire_model_runtime(
     runtime.set_context_model("claude-fable-5-1");
     runtime.set_invocation_limits(Some(2), None);
     runtime.apply_manual_compaction(CompactionResult {
-        cleared_tool_results: 0,
         summary: "compacted state".to_string(),
         formatted_summary: "compacted state".to_string(),
         compacted_session: runtime.session.clone(),
@@ -24444,7 +24123,6 @@ fn build_bound_compacted_wire_model_runtime(
     runtime.set_context_model("claude-fable-5-1");
     runtime.set_invocation_limits(Some(2), None);
     runtime.apply_manual_compaction(CompactionResult {
-        cleared_tool_results: 0,
         summary: "compacted state".to_string(),
         formatted_summary: "compacted state".to_string(),
         compacted_session: runtime.session.clone(),
@@ -24671,8 +24349,6 @@ mod wire_prefix_stability {
     /// then the summary request an auto compaction sends before the third
     /// prompt goes out.
     fn live_requests_then_summary() -> (Vec<ApiRequest>, ApiRequest) {
-        std::env::remove_var("ZO_COMPACTION_MODEL");
-        std::env::remove_var("ZO_COMPACT_CACHED_PREFIX");
         let mut runtime = compaction_test_runtime();
         runtime.set_context_model("claude-opus-5-5");
         let mut live = Vec::new();
@@ -24743,8 +24419,6 @@ mod wire_prefix_stability {
     #[test]
     fn the_overflow_guard_keeps_the_cut_shape() {
         let _env = crate::test_env_lock();
-        std::env::remove_var("ZO_COMPACTION_MODEL");
-        std::env::remove_var("ZO_COMPACT_CACHED_PREFIX");
         let sent = Rc::new(RefCell::new(Vec::new()));
         let mut session = Session::new();
         session.messages = Arc::new(vec![

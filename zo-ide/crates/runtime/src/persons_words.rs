@@ -5,7 +5,6 @@
 //! the person's place, and a turn the window's notice opened speaks the window's
 //! pointer. Every reader that needs what the person said reads it here.
 
-use crate::compact::relevance::words_where;
 use crate::session::{ContentBlock, ConversationMessage, MessageRole};
 
 /// What every message zo writes into the conversation in the person's place
@@ -20,10 +19,27 @@ pub const HARNESS_TAG_OPEN: &str = "[zo:";
 /// person's words (t-75726).
 #[must_use]
 pub fn persons_words(messages: &[ConversationMessage]) -> String {
-    words_where(messages, MessageRole::User, is_persons)
-        .find(|(at, _)| messages[*at].origin.is_none())
-        .map(|(_, words)| words)
+    messages
+        .iter()
+        .rev()
+        .filter(|message| message.role == MessageRole::User && message.origin.is_none())
+        .map(spoken)
+        .find(|words| !words.trim().is_empty() && is_persons(words))
         .unwrap_or_default()
+}
+
+/// The text a message carries, its text blocks joined — what a request or a
+/// reply said, with no tool traffic in it.
+fn spoken(message: &ConversationMessage) -> String {
+    message
+        .blocks
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Whether a user message's words are the person's own — not what the

@@ -215,10 +215,10 @@ fn hindsight_waits_for_the_sample_floor_then_uses_the_same_wilson_line() {
 
 /// No seat rises with no marks to hand, whatever kind its marks are (t-6155
 /// F1): a window of rows answered in time and in shape, and not one
-/// `agreed`, holds every promoting seat at `too_few_compared` — the
-/// compaction seat, whose hindsight kind once let it through to Applying
-/// on twenty answered rows and no mark, with the rest. The same rows with
-/// the floor's worth of agreeing marks rise.
+/// `agreed`, holds every promoting seat at `too_few_compared` — a seat whose
+/// marks are hindsight too, one of which once rose to Applying on twenty
+/// answered rows and no mark. The same rows with the floor's worth of
+/// agreeing marks rise.
 #[test]
 fn a_seat_with_no_marks_holds_at_the_sample_floor_whatever_its_kind() {
     for seat in crate::jev::JEV_USES.iter().filter(|row| row.promotes) {
@@ -2515,35 +2515,6 @@ fn a_turns_label_grades_the_turn_its_several_requests_are() {
     assert!(
         !graded(&[asked(10, "M"), asked(11, "N"), label]),
         "a turn two versions answered hands its label two versions: it grades neither"
-    );
-}
-
-/// A label grades one part of its request where the seat's request has
-/// several (t-6877 round 3): the compaction seat writes a label for each
-/// block the compaction dropped — the turn a block is read again it regrets
-/// that block, the rest agree once the window has passed — and each is one
-/// comparison; two labels of one block are one, the newest. Read as one
-/// request's duplicates, the regret written first would be overwritten by a
-/// later block's agreement.
-#[test]
-fn each_dropped_block_is_one_comparison_of_its_compaction() {
-    use serde_json::json;
-    let seat = &crate::jev::COMPACTION;
-    let asked = json!({"at": 10, "judged": 77, "outcome": "answered", "requests": 1, "elapsedMs": 1,
-                       "rubricVersion": seat.rubric_version, "model": "M"});
-    let block = |at: u64, block: u64, agreed: bool| json!({"kind": "label", "at": at, "labelSource": "executed", "label": "77", "block": block, "agreed": agreed, "applied": false});
-    let rows = [
-        asked,
-        block(20, 1, false),
-        block(30, 2, true),
-        block(30, 3, false),
-        block(31, 3, true),
-    ];
-    let judged = judge_seat(seat, &rows).expect("compaction rises");
-    assert_eq!(
-        (judged.agreement.compared, judged.agreement.agreed),
-        (3, 2),
-        "block 1's regret, block 2, and block 3 by its newest label: {judged:?}"
     );
 }
 

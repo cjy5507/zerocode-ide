@@ -366,10 +366,6 @@ fn format_auto_compaction_done_notice(
     tokens_before: usize,
     tokens_after: usize,
 ) -> String {
-    if removed_message_count == 0 && tokens_after < tokens_before {
-        return format!("Compacted conversation · original messages retained · {} → {} tokens",
-            format_kilo_tokens(tokens_before), format_kilo_tokens(tokens_after));
-    }
     format!(
         "Compacted conversation · {removed_message_count} messages summarized · {} → {} tokens",
         format_kilo_tokens(tokens_before),
@@ -825,10 +821,6 @@ pub struct ConversationRuntime<C, T> {
     /// The reading this turn's seat last settled, so a turn asks it once per
     /// reading and not once per request ([`turn_support::SettledOnce`]).
     turn_settled: Arc<Mutex<Option<turn_support::SettledReading>>>,
-    /// Seated beside full compaction and asked, once per boundary, which
-    /// tool results the summary still needs to read. See
-    /// [`crate::CompactionSeat`].
-    compaction_seat: Option<Arc<dyn crate::CompactionSeat>>,
     /// Seated at the public turn boundary to rank candidate files. The row
     /// only shows a hint when its mode acts; otherwise the seat records it.
     file_pick_seat: Option<Arc<dyn crate::FilePickSeat>>,
@@ -1074,9 +1066,7 @@ pub struct ConversationRuntime<C, T> {
     /// The preflight figure right after the last full compaction, on the
     /// estimate the next preflight starts from. Warn and Auto skip another
     /// proactive compaction if the floor already met their threshold. Every
-    /// full compaction rewrites it; a retained compaction (a relevance trim
-    /// that clears tool results and writes no summary) leaves it as it was;
-    /// a replaced session drops it.
+    /// full compaction rewrites it; a replaced session drops it.
     post_compaction_context_tokens: Option<u64>,
     /// Cross-turn tally of identical (normalized) tool-call fingerprints. Unlike
     /// [`Self::tool_fingerprint_counts`] this is SESSION-scoped: it is NOT
@@ -1848,7 +1838,6 @@ where
             user_preference_source: None,
             recall_seat: None,
             turn_settled: Arc::default(),
-            compaction_seat: None,
             file_pick_seat: None,
             skill_suggestion_seat: None,
             skill_suggestion_turn_start: None,

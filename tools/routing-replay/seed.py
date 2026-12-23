@@ -19,8 +19,8 @@ the agents those turns started — and, for a ledger, how many rows it holds
 and how many carry the probe's answer or an attempt key. No words: nothing a
 person typed or a tool printed is read into the seed.
 
-Which files are transcripts is compaction-replay's reading (`is_transcript`,
-`transcripts`, `read_rows`), loaded from there rather than copied.
+Which files are transcripts is `replay_common.transcripts`, the one reading
+every replay of zo's transcripts shares.
 
     tools/routing-replay/seed.py --out seed.json             # the last 7 days under ~/.zo
     tools/routing-replay/seed.py --days 30 --out seed.json
@@ -30,18 +30,17 @@ Which files are transcripts is compaction-replay's reading (`is_transcript`,
 from __future__ import annotations
 
 import argparse
-import importlib.util
 import json
 import os
 import sys
 import time
 from pathlib import Path
 
-_PICKER_PATH = Path(__file__).resolve().parents[1] / "compaction-replay" / "seed.py"
-_spec = importlib.util.spec_from_file_location("compaction_replay_seed", _PICKER_PATH)
-picker = importlib.util.module_from_spec(_spec)
-sys.modules.setdefault(_spec.name, picker)
-_spec.loader.exec_module(picker)
+_TOOLS_DIR = str(Path(__file__).resolve().parents[1])
+if _TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _TOOLS_DIR)
+
+from replay_common import read_jsonl_rows, transcripts
 
 # `HARNESS_TAG_OPEN` in `zo-ide/crates/runtime/src/persons_words.rs`: a user
 # message that opens with it continues the turn before it.
@@ -90,7 +89,7 @@ def spawns(rows: list[dict]) -> int:
 
 
 def describe(path: Path, since_ms: int) -> dict | None:
-    rows = picker.read_rows(path)
+    rows = read_jsonl_rows(path, ignore_missing=False)
     messages = [row for row in rows if row.get("type") == "message"]
     updated = max((row.get("updated_at_ms") or 0 for row in rows), default=0)
     if updated < since_ms or not messages:
@@ -104,7 +103,7 @@ def describe(path: Path, since_ms: int) -> dict | None:
 def ledger(path: Path) -> dict:
     """A ledger's size: its rows, the ones that carry the probe's answer as an
     object, and the ones that carry an attempt key."""
-    rows = picker.read_rows(path)
+    rows = read_jsonl_rows(path, ignore_missing=False)
     probed = sum(1 for row in rows if isinstance(row.get("probe"), dict))
     attempted = sum(1 for row in rows if row.get("attempt") or row.get("runId"))
     return {"path": str(path), "rows": len(rows), "probed": probed, "attempted": attempted}
@@ -130,7 +129,7 @@ def main() -> int:
     roots = [Path(root).expanduser() for root in (args.project or [Path(os.environ.get("ZO_STATE_DIR", Path.home() / ".zo")) / "projects"])]
     since = int(time.time() * 1000) - args.days * 86_400_000
     held = []
-    for path in picker.transcripts(roots):
+    for path in transcripts(roots):
         row = describe(path, since)
         if row is not None:
             held.append(row)

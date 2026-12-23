@@ -3,7 +3,7 @@
 두 조각이다. `seed.py` 는 **고르기만** 하고 계산은 하나도 하지 않는다. 한 턴이 무엇을 묻는지(사람의 첫 말, 키워드 표의 읽기)는
 `smart_router::turn`, 그 턴이 무엇을 했는지는 `smart_router::route_label`, 질문과 답 읽기는
 `runtime::model_router::decision` 에만 있고, 하네스가 씨앗의 전사를 그 함수들에 그대로 넘긴다(중복 금지). 어느 파일이 전사인지도
-`tools/compaction-replay/seed.py` 의 읽기를 불러다 쓴다.
+`tools/replay_common.py` 의 `transcripts` 하나로 읽는다.
 
 | 조각 | 무엇 |
 | --- | --- |

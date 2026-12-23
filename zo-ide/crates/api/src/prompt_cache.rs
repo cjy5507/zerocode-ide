@@ -2949,8 +2949,7 @@ pub struct CacheBreakLedgerRow {
     /// The quote the microcompact firing right before this request fired on
     /// (t-78937) — what `trimmed_tokens_estimate` was weighed
     /// against, at which rates and over how many requests. `None` on rows not
-    /// preceded by a trim, after a trim with no quote (a retained-original
-    /// compaction), and on rows written by builds before this field.
+    /// preceded by a trim, and on rows written by builds before this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trim_quote: Option<ContextTrimQuote>,
     /// Message indices this request marked with `cache_control`, ascending,

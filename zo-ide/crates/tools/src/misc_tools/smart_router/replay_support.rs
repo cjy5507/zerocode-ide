@@ -17,7 +17,7 @@ pub(super) fn history_as_it_stood(session: &Session) -> Option<Vec<ConversationM
 /// Every message a transcript ever held, in order: the vault's evicted
 /// records below `first_message_index`, then what is still live. `None`
 /// when the vault has a hole, since an index would then not be a seq.
-pub(super) fn whole_history(session: &Session) -> Option<Vec<ConversationMessage>> {
+fn whole_history(session: &Session) -> Option<Vec<ConversationMessage>> {
     let first_live = session.first_message_index();
     let mut evicted: Vec<ConversationMessage> = Vec::new();
     for record in session.read_vault() {

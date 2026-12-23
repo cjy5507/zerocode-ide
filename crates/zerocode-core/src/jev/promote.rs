@@ -30,8 +30,9 @@
 //! the dropped block read again — were carried up by their own ledger
 //! alone, on the reasoning that a thin sample of hindsight falls through the
 //! way thin labels do rather than holding the way the agreement line does.
-//! That let the compaction seat, whose act is a loss the summary never sees
-//! again, reach Applying on twenty answered rows and not one mark. The
+//! That let the compaction seat (removed since), whose act was a loss the
+//! summary never saw again, reach Applying on twenty answered rows and not
+//! one mark. The
 //! sample floor ([`crate::jev::JevUse::agreement_rows_wanted`]) now holds
 //! every seat the same way: until that many marks are in hand the judge says
 //! `too_few_compared`, and answer rate, latency and shape alone never make a
@@ -202,8 +203,7 @@ pub struct Judged {
 /// that names no request — none above it, a time no request above it was
 /// asked at, its own request trimmed away — grades nothing; a label of a
 /// seat whose labels name no request grades nothing; and of two labels
-/// naming one request, and one part of it where the seat's labels grade
-/// parts ([`JevUse::label_part`]), the newest counts. The request is the
+/// naming one request the newest counts. The request is the
 /// authority on everything the label inherits: which rubric it belongs to,
 /// and which version answered it — a label spelling a rubric or a version
 /// its request contradicts grades nothing, and a label's own version is
@@ -610,10 +610,9 @@ pub fn on_the_newest_version<'rows>(seat: &JevUse, rows: &'rows [Value]) -> OnVe
     }
     // What each row is to the series, by ledger index: asked under the
     // seat's rubric, or grading such a request. The newest label of each
-    // request — of each part of it, where the seat's labels grade parts
-    // ([`JevUse::label_part`]).
+    // request.
     let mut kind: Vec<Option<InSeries>> = vec![None; rows.len()];
-    let mut newest_label: HashMap<(usize, Option<Name<'rows>>), usize> = HashMap::new();
+    let mut newest_label: HashMap<usize, usize> = HashMap::new();
     for (at, row) in rows.iter().enumerate() {
         if TRANSITION.read(row).is_some() {
             continue;
@@ -664,7 +663,7 @@ pub fn on_the_newest_version<'rows>(seat: &JevUse, rows: &'rows [Value]) -> OnVe
         }
         if request >= from && version == seat.rubric_version {
             kind[at] = Some(InSeries::Grades(request));
-            newest_label.insert((request, Name::of(seat.label_part, row)), at);
+            newest_label.insert(request, at);
         }
     }
     // The copy of the answer's confidence each request's newest label
@@ -672,7 +671,7 @@ pub fn on_the_newest_version<'rows>(seat: &JevUse, rows: &'rows [Value]) -> OnVe
     let mut labelled: HashMap<usize, f64> = HashMap::new();
     for (at, row) in rows.iter().enumerate() {
         if let Some(InSeries::Grades(request)) = kind[at]
-            && newest_label.get(&(request, Name::of(seat.label_part, row))) == Some(&at)
+            && newest_label.get(&request) == Some(&at)
             && let Some(confidence) = answer_confidence(row)
         {
             labelled.insert(request, confidence);
@@ -692,9 +691,8 @@ pub fn on_the_newest_version<'rows>(seat: &JevUse, rows: &'rows [Value]) -> OnVe
                 answer_confidence(row).or_else(|| labelled.get(&at).copied()),
             ),
             Some(InSeries::Grades(request)) => {
-                // Of two labels naming one request and one part of it, the
-                // newest.
-                if newest_label.get(&(request, Name::of(seat.label_part, row))) != Some(&at) {
+                // Of two labels naming one request, the newest.
+                if newest_label.get(&request) != Some(&at) {
                     continue;
                 }
                 // The request's version and confidence; the label's own

@@ -180,7 +180,6 @@ const JEV_SEATS = Object.freeze([
   Object.freeze({ id: "summon_model", setting: "summonModel", modes: "off shadow on auto" }),
   Object.freeze({ id: "effort", setting: "stepEffort", modes: "off shadow on auto" }),
   Object.freeze({ id: "step_effort", setting: "zoStepEffort", modes: "off shadow on auto" }),
-  Object.freeze({ id: "compaction", setting: "jevCompaction", modes: "off shadow on auto" }),
   Object.freeze({ id: "agent_tool", setting: "agentTool", modes: "off shadow on" }),
   Object.freeze({ id: "project_rules", setting: "projectRules", modes: "off shadow on" }),
   Object.freeze({ id: "custom", setting: "customDecisions", modes: "off shadow on" }),

@@ -557,7 +557,6 @@ fn every_seat_waits_for_a_window_of_marks_whatever_kind_they_are() {
             PLACEMENT.id,
             SUMMON_DIFFICULTY.id,
             SUMMON_MODEL.id,
-            COMPACTION.id,
             CLAIM.id,
             FILE_PICK.id,
             COMMAND_GUARD.id,
@@ -911,73 +910,6 @@ fn the_step_effort_seat_reads_the_turn_like_routing_and_rises_on_its_own_marks()
     assert!(
         !ZO_STEP_EFFORT.permits_press(1.0, crate::guarded::ControlKind::Plain),
         "a step judgment presses nothing"
-    );
-}
-
-/// A tool result about to be summarized away is kept or dropped on the
-/// remaining work, not on its age: the seat sends the goal, the newest words
-/// and each block's head, answers a closed keep/drop, drops only past its
-/// own lean, and rises on the hindsight of the turns after — a dropped block
-/// read again inside the window is the regret its label records.
-#[test]
-fn the_compaction_seat_drops_by_relevance_and_rises_on_its_regret_marks() {
-    assert_eq!(jev_use("compaction"), Some(&COMPACTION));
-    let sent: Vec<&str> = COMPACTION.sends.iter().map(|sent| sent.at).collect();
-    assert_eq!(
-        sent,
-        [
-            "/state/goal",
-            "/state/recent",
-            "/state/blocks",
-            "/state/blocks/*/tool",
-            "/state/blocks/*/input",
-            "/state/blocks/*/head",
-        ],
-        "heads only: a body never leaves, and the tail is not asked about"
-    );
-    let caps = |row: &JevUse| -> Vec<Cap> { row.sends.iter().map(|sent| sent.cap).collect() };
-    assert!(caps(&COMPACTION).contains(&Cap::Chars(COMPACTION_GOAL_CHAR_CAP)));
-    assert!(caps(&COMPACTION).contains(&Cap::Items(COMPACTION_SHARD_TARGET)));
-    assert!(caps(&COMPACTION).contains(&Cap::Bytes(COMPACTION_BLOCK_HEAD_BYTE_CAP)));
-    assert!(caps(&COMPACTION).contains(&Cap::Chars(COMPACTION_INPUT_CHAR_CAP)));
-
-    const { assert!(COMPACTION.promotes) };
-    assert_eq!(COMPACTION.agreement_kind, AgreementKind::Hindsight);
-    assert_eq!(
-        COMPACTION.answer_floor_permille,
-        Some(COMPACTION_ANSWER_FLOOR_PERMILLE)
-    );
-    assert_eq!(
-        COMPACTION.agreement_floor_permille,
-        Some(COMPACTION_AGREEMENT_FLOOR_PERMILLE)
-    );
-    assert_eq!(
-        COMPACTION.apply_deadline_ms,
-        Some(COMPACTION_APPLY_DEADLINE_MS),
-        "the one wall the whole batch waits is the row's"
-    );
-    // A miss costs nothing, so the seat waits longer than a turn's route
-    // and shorter than a summons: it sits beside a summary round-trip.
-    const { assert!(COMPACTION_APPLY_DEADLINE_MS > ROUTING_APPLY_DEADLINE_MS) };
-    const { assert!(COMPACTION_APPLY_DEADLINE_MS < SUMMON_APPLY_DEADLINE_MS) };
-
-    assert_eq!(COMPACTION_OPTIONS, [COMPACTION_KEEP, COMPACTION_DROP]);
-    assert_ne!(COMPACTION_KEEP, COMPACTION_DROP);
-    // The drop lean is a lean: over one half, under certainty.
-    const { assert!(COMPACTION_DROP_FLOOR_PERMILLE > 500 && COMPACTION_DROP_FLOOR_PERMILLE < 1_000) };
-    const { assert!(COMPACTION_REGRET_TURNS > 0) };
-
-    assert!(COMPACTION.mode_of(Some(&json!("on"))).applies());
-    assert!(!COMPACTION.mode_of(Some(&json!("auto"))).applies_with(false));
-    assert!(COMPACTION.mode_of(Some(&json!("auto"))).applies_with(true));
-    assert!(
-        !COMPACTION
-            .mode_of(Some(&json!("shadow")))
-            .applies_with(true)
-    );
-    assert!(
-        !COMPACTION.permits_press(1.0, crate::guarded::ControlKind::Plain),
-        "a compaction judgment presses nothing"
     );
 }
 
@@ -1422,7 +1354,7 @@ fn the_agent_tool_seat_names_the_wires_bounds_and_never_rises() {
     );
     assert_eq!(AGENT_TOOL_DEADLINE_MS, SKILL_SEARCH_APPLY_DEADLINE_MS);
     assert_eq!(AGENT_TOOL_ASK_OPTIONS, ["yes", "no"]);
-    assert_eq!(JEV_USES.len(), 27);
+    assert_eq!(JEV_USES.len(), 26);
 }
 
 /// A person's decisions are one row of the table (t-62170), and the row
@@ -1670,7 +1602,7 @@ fn the_file_pick_seat_rises_only_by_the_judge_and_compares_with_recent_edits() {
     assert_eq!(FILE_PICK.sends[2].cap, Cap::Uncut);
     assert_eq!(FILE_PICK.sends[3].at, "/state/files/*/about");
     assert_eq!(FILE_PICK.sends[3].cap, Cap::Bytes(200));
-    assert_eq!(JEV_USES.len(), 27);
+    assert_eq!(JEV_USES.len(), 26);
     assert_eq!(JEV_USES.get(JEV_USES.len() - 4), Some(&FILE_PICK));
 }
 
@@ -1878,7 +1810,6 @@ fn the_reflex_decision_rises_on_what_the_hand_did_after_it() {
     );
     assert_eq!(REFLEX_DECIDE.request_name, &["run", "decision"]);
     assert_eq!(REFLEX_DECIDE.names, Naming::Request);
-    assert!(REFLEX_DECIDE.label_part.is_empty());
     // Nothing rises unasked: `auto` records until its judge says otherwise.
     assert!(!JevMode::Auto.applies());
     assert!(JevMode::Auto.applies_with(true));
@@ -2880,7 +2811,6 @@ fn every_seat_offers_no_option_without_the_words_that_say_what_it_means() {
                     RECALL.id,
                     SKILLS.id,
                     ZO_STEP_EFFORT.id,
-                    COMPACTION.id,
                     AGENT_TOOL.id,
                     CLAIM.id,
                     FILE_PICK.id,
@@ -2936,9 +2866,7 @@ fn every_seat_offers_no_option_without_the_words_that_say_what_it_means() {
 /// several judgments; the recall, mention and both skills seats name the
 /// words asked, which the same words asked again carry again — so their
 /// labels name the time of the asking they grade; every other seat's name
-/// is an id its writer made for one request. A label grades a part of its
-/// request only where the request has several — the compaction seat's
-/// dropped blocks — and a part's keys are keys a label row carries.
+/// is an id its writer made for one request.
 #[test]
 fn every_seat_says_what_its_request_name_picks_out() {
     for row in &JEV_USES {
@@ -2955,19 +2883,6 @@ fn every_seat_says_what_its_request_name_picks_out() {
                 row.id
             );
         }
-        for key in row.label_part {
-            assert!(
-                !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric()),
-                "{}: {key:?} is not a key a label row carries",
-                row.id
-            );
-        }
-        let parts: &[&str] = if row.id == COMPACTION.id {
-            &["block"]
-        } else {
-            &[]
-        };
-        assert_eq!(row.label_part, parts, "{}", row.id);
     }
 }
 

@@ -10,26 +10,17 @@ seat at each eligible user turn, then labels it with that turn's actual edits.
 from __future__ import annotations
 
 import argparse
-import importlib.util
 import json
 import os
 import sys
 import time
 from pathlib import Path
 
+_TOOLS_DIR = str(Path(__file__).resolve().parents[1])
+if _TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _TOOLS_DIR)
 
-def load_picker(name: str, path: Path):
-    spec = importlib.util.spec_from_file_location(name, path)
-    if spec is None or spec.loader is None:
-        raise RuntimeError(f"cannot load {path}")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules.setdefault(name, module)
-    spec.loader.exec_module(module)
-    return module
-
-
-_TOOLS = Path(__file__).resolve().parents[1]
-picker = load_picker("file_pick_compaction_replay_seed", _TOOLS / "compaction-replay" / "seed.py")
+from replay_common import read_jsonl_rows, transcripts
 
 SEED_LOOKBACK_DAYS = 7
 
@@ -69,7 +60,7 @@ def session_cwd(path: Path) -> Path | None:
 
 
 def describe(path: Path, cwd: Path) -> dict | None:
-    rows = picker.read_rows(path)
+    rows = read_jsonl_rows(path, ignore_missing=False)
     edit_results = 0
     messages = 0
     model = None
@@ -113,7 +104,7 @@ def main() -> int:
     roots = args.project or [state_root / "projects"]
     cutoff_ms = int((time.time() - max(1, args.days) * 24 * 60 * 60) * 1_000)
     selected = []
-    for path in picker.transcripts([root.expanduser() for root in roots if root.is_dir()]):
+    for path in transcripts([root.expanduser() for root in roots if root.is_dir()]):
         started = started_at_ms(path)
         if started is None or started < cutoff_ms:
             continue

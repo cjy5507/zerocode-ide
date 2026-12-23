@@ -102,7 +102,6 @@ tools-test:
     t tools/tests/test_jev_token_diet_baseline.py; \
     t tools/tests/test_summon_replay_seed.py; \
     t tools/tests/test_summon_difficulty_replay_seed.py; \
-    t tools/tests/test_compaction_replay_seed.py; \
     t tools/tests/test_agent_tool_replay_seed.py; \
     t tools/tests/test_notify_replay_seed.py; \
     t tools/tests/test_branching_replay_seed.py; \
