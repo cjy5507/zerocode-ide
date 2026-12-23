@@ -963,9 +963,8 @@ fn run_teammate(
     // back to the type's table, and the capability snapshot says `derived`.
     match brief.harness.as_ref() {
         Some(harness) => {
-            if !harness.allowed_tools.is_empty() {
-                launch.open.allowed_tools = Some(harness.allowed_tools.iter().cloned().collect());
-            }
+            // An empty list too: a role that names no tool has none here either.
+            launch.open.allowed_tools = Some(harness.allowed_tools.iter().cloned().collect());
             launch.open.teammate_harness = Some(zo_ide::session::plain_session::TeammateHarness {
                 system_prompt: harness.system_prompt.clone(),
                 inspection_shell: harness.inspection_shell,

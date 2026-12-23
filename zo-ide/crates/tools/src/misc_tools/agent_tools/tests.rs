@@ -1705,6 +1705,36 @@ fn custom_agent_tools_override_resolved_allowlist() {
     );
 }
 
+/// A declared list is the whole list. One that names no tool gives the agent
+/// neither the general-purpose set nor the parent's MCP tools.
+#[test]
+fn a_custom_agent_whose_tool_list_names_nothing_gets_no_tool() {
+    let parents = crate::registry::McpPassthrough::for_tests(
+        vec![crate::registry::RuntimeToolDefinition {
+            name: "mcp__ctx7__query".to_string(),
+            description: None,
+            input_schema: serde_json::json!({"type": "object"}),
+            required_permission: runtime::PermissionMode::Prompt,
+        }],
+        std::sync::Arc::new(|_, _| Ok(String::new())),
+    );
+    let given = |definition: &str| {
+        let agent = super::custom::parse_custom_agent("triage", definition).expect("parses");
+        let mut tools = allowed_tools_for_resolved("triage", Some(&agent));
+        extend_allowed_tools_with_mcp(&mut tools, Some(&parents), Some(&agent));
+        tools
+    };
+    for nothing in ["tools:", "tools: []", "tools: # none yet", "tools:\n  write: false"] {
+        let tools = given(&format!("---\n{nothing}\n---\nbody"));
+        assert!(tools.is_empty(), "{nothing:?} gave {tools:?}");
+    }
+
+    // Without the field the agent works with what a general-purpose one has.
+    let mut inherited = allowed_tools_for_subagent("general-purpose");
+    inherited.insert("mcp__ctx7__query".to_string());
+    assert_eq!(given("---\ndescription: d\n---\nbody"), inherited);
+}
+
 #[test]
 fn explicit_custom_agent_wins_before_alias_normalization() {
     let dir = std::env::temp_dir().join(format!(

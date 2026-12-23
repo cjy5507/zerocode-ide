@@ -588,9 +588,10 @@ pub(super) fn inherited_lsp(
 }
 
 /// Tool allowlist for a resolved harness. A file-based custom agent uses its
-/// declared `tools` when present, otherwise inherits the general-purpose
-/// default set so a body-only definition still works. Built-in types fall
-/// through to their static [`allowed_tools_for_subagent`] sets unchanged.
+/// declared `tools` when present, none at all when they name none, otherwise
+/// inherits the general-purpose default set so a body-only definition still
+/// works. Built-in types fall through to their static
+/// [`allowed_tools_for_subagent`] sets unchanged.
 pub(super) fn allowed_tools_for_resolved(
     subagent_type: &str,
     custom: Option<&CustomAgent>,
@@ -599,9 +600,8 @@ pub(super) fn allowed_tools_for_resolved(
         return allowed_tools_for_subagent(subagent_type);
     };
     match &custom.tools {
-        Some(tools) if !tools.is_empty() => tools.iter().cloned().collect(),
-        // Declared empty or omitted -> inherit the general-purpose default set.
-        _ => allowed_tools_for_subagent("general-purpose"),
+        Some(tools) => tools.iter().cloned().collect(),
+        None => allowed_tools_for_subagent("general-purpose"),
     }
 }
 

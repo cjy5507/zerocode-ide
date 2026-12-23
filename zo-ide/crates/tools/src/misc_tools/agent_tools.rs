@@ -2172,9 +2172,7 @@ fn extend_allowed_tools_with_mcp(
     let Some(mcp) = mcp_passthrough else {
         return;
     };
-    let custom_explicit = custom_agent
-        .is_some_and(|agent| agent.tools.as_ref().is_some_and(|tools| !tools.is_empty()));
-    if custom_explicit {
+    if custom_agent.is_some_and(|agent| agent.tools.is_some()) {
         return;
     }
     allowed_tools.extend(

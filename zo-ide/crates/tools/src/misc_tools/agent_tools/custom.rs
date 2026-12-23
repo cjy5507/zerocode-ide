@@ -22,6 +22,11 @@
 //! take precedence and can never be shadowed by a file, so the static tool
 //! allowlists stay stable.
 //!
+//! `tools` is a list on its own line, or YAML's list of `- name` lines below
+//! it, in zo's names or the ones a model is shown (`Read` is `read_file`).
+//! Without the field the agent gets the general-purpose set. A list that names
+//! no tool gives it none.
+//!
 //! ## Per-agent permissions (optional)
 //!
 //! `permissionMode` sets the agent's coarse permission floor — one of
@@ -54,8 +59,9 @@ use runtime::{PermissionMode, RuntimePermissionRuleConfig};
 pub(crate) struct CustomAgent {
     pub name: String,
     pub description: String,
-    /// Explicit tool allowlist. `None` means "inherit the general-purpose
-    /// default set" so a definition can be body-only.
+    /// Explicit tool allowlist, empty when the field names no tool. `None`
+    /// means "inherit the general-purpose default set" so a definition can be
+    /// body-only.
     pub tools: Option<Vec<String>>,
     pub model: Option<String>,
     /// Markdown body appended to the base system prompt.
@@ -197,7 +203,8 @@ pub(crate) fn parse_custom_agent(name_hint: &str, contents: &str) -> Option<Cust
     {
         match split_frontmatter(after_open) {
             Some((front, rest)) => {
-                for line in front.lines() {
+                let mut lines = front.lines().peekable();
+                while let Some(line) = lines.next() {
                     let Some((key, value)) = line.split_once(':') else {
                         continue;
                     };
@@ -206,7 +213,22 @@ pub(crate) fn parse_custom_agent(name_hint: &str, contents: &str) -> Option<Cust
                     match key.as_str() {
                         "name" if !value.is_empty() => name = value.to_string(),
                         "description" => description = value.to_string(),
-                        "tools" => tools = Some(parse_tool_list(value)),
+                        "tools" => {
+                            let mut names = parse_tool_list(value);
+                            // Only a key without a value has a list below it.
+                            if value.is_empty() || value.starts_with('#') {
+                                while let Some(item) = lines.next_if(|line| {
+                                    let line = line.trim_start();
+                                    line.is_empty()
+                                        || line.starts_with("- ")
+                                        || line.starts_with('#')
+                                }) {
+                                    let item = item.trim_start().trim_start_matches("- ");
+                                    names.extend(parse_tool_list(item));
+                                }
+                            }
+                            tools = Some(names);
+                        }
                         "model" if !value.is_empty() => model = Some(value.to_string()),
                         // Security-critical: a present-but-unreadable permission
                         // field (e.g. a nested YAML block the flat parser can't
@@ -304,15 +326,15 @@ fn split_frontmatter(after_open: &str) -> Option<(&str, &str)> {
     None
 }
 
-/// Parse a `tools:` value into a deduplicated, order-preserving list.
-/// Accepts comma- and whitespace-separated forms, with optional `[ ]`.
+/// Parse a `tools:` value into a deduplicated, order-preserving list of
+/// handler names. Accepts comma- and whitespace-separated forms, with optional
+/// `[ ]`. A `#` starts a comment, and a word in a comment grants nothing.
 fn parse_tool_list(value: &str) -> Vec<String> {
-    let trimmed = value.trim().trim_start_matches('[').trim_end_matches(']');
     let mut out = Vec::new();
-    for token in trimmed.split([',', ' ', '\t']) {
-        let tool = token.trim().trim_matches('"').trim_matches('\'').trim();
-        if !tool.is_empty() && !out.iter().any(|existing| existing == tool) {
-            out.push(tool.to_string());
+    for token in value.split([',', ' ', '\t']).take_while(|token| !token.starts_with('#')) {
+        let tool = crate::canonical_tool_name(token.trim_matches(['[', ']', '"', '\'']));
+        if !tool.is_empty() && !out.contains(&tool) {
+            out.push(tool);
         }
     }
     out
@@ -379,6 +401,30 @@ mod tests {
                 "edit_file".to_string()
             ]
         );
+    }
+
+    /// A list below its key is that list, under the names the tools run by,
+    /// and the key after it is still read.
+    #[test]
+    fn a_yaml_tool_list_is_read_from_the_lines_below_its_key() {
+        let agent = parse_custom_agent(
+            "x",
+            "---\ntools: # looks only\n  - Read\n  - \"Grep\" # never write or bash\n\n  # the docs\n  - mcp__ctx7__query\nmodel: opus\n---\nbody\n",
+        )
+        .expect("parses");
+        assert_eq!(
+            agent.tools,
+            Some(vec![
+                "read_file".to_string(),
+                "grep_search".to_string(),
+                "mcp__ctx7__query".to_string()
+            ])
+        );
+        assert_eq!(agent.model.as_deref(), Some("opus"));
+
+        // A key with a value of its own takes nothing from the lines below.
+        let agent = parse_custom_agent("x", "---\ntools: Read\n  - bash\n---\nbody\n").expect("parses");
+        assert_eq!(agent.tools, Some(vec!["read_file".to_string()]));
     }
 
     #[test]

@@ -11918,6 +11918,40 @@ async fn e2e_a_teammate_closes_itself_when_its_idle_budget_runs_out() {
     let _ = run.finish();
 }
 
+/// A helper whose definition names no tool has none in its pane either: the
+/// empty list its parent carries is a list, not a missing one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_a_teammate_carried_an_empty_tool_list_is_offered_no_tool() {
+    use runtime::subagent_panes::Exit;
+
+    let layout = Layout::new();
+    let service = ScriptedAnthropicService::text("quick answer\n").await.expect("start script");
+    let directory = layout.root.path().join("agent-bare-1");
+    fs::create_dir_all(&directory).expect("teammate directory");
+    let mut brief = teammate_brief_v2(
+        "agent-bare-1",
+        "Answer quickly.",
+        "general-purpose",
+        "danger-full-access",
+        None,
+        Some(60_000),
+    );
+    brief.harness.as_mut().expect("harness").allowed_tools.clear();
+    brief.write(&directory).expect("write brief");
+    let dir_arg = directory.to_string_lossy().into_owned();
+    let run = pty(&layout, service.base_url(), &["--teammate", &dir_arg]);
+    let first = wait_for_turn_result(&directory, 1, Duration::from_secs(20));
+    assert_eq!(first.exit, Exit::Ok, "{first:?}");
+    let bodies = service.request_bodies().await;
+    let request: serde_json::Value = serde_json::from_str(&bodies[0]).expect("request body is JSON");
+    assert!(
+        request["tools"].as_array().is_none_or(Vec::is_empty),
+        "a role with no tool was offered {}",
+        request["tools"]
+    );
+    let _ = run.finish();
+}
+
 /// The parent closes an idle teammate over its channel — the polite road a
 /// `StopAgent` takes before `kill-pane` (design §2.2).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
