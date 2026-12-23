@@ -1056,6 +1056,39 @@ pub fn conversation_title(path: &Path) -> Option<String> {
     None
 }
 
+/// The ids of the conversations the Claude one at `path` carries on under
+/// another login, nearest first: the ones Claude Code copied it from because
+/// the account had changed. A copy a person asked for (`/branch`) keeps its
+/// login and is a conversation of its own — the original stays one a person
+/// may open beside it.
+#[must_use]
+pub fn carried_on_from(path: &Path) -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut path = path.to_path_buf();
+    let Some(mut head) = head_of(&path) else {
+        return ids;
+    };
+    while ids.len() < COPIES_FOLLOWED {
+        let Some(original) = copied_from(&head, &path) else {
+            break;
+        };
+        let Some(before) = head_of(&original) else {
+            break;
+        };
+        match (session_owner(&head), session_owner(&before)) {
+            (Some(now), Some(then)) if now != then => {}
+            _ => break,
+        }
+        ids.extend(
+            original
+                .file_stem()
+                .map(|id| id.to_string_lossy().into_owned()),
+        );
+        (path, head) = (original, before);
+    }
+    ids
+}
+
 /// The title one transcript line writes down: the CLI's own (`ai-title`) or a
 /// person's (`custom-title`).
 fn title_line(line: &str) -> Option<String> {
@@ -1113,6 +1146,18 @@ fn copied_from(head: &str, path: &Path) -> Option<PathBuf> {
             .then(|| id.to_string())
     })?;
     Some(path.with_file_name(format!("{id}.jsonl")))
+}
+
+/// Whose login a Claude conversation began under (`session-owner`).
+fn session_owner(head: &str) -> Option<serde_json::Value> {
+    head.lines().find_map(|line| {
+        if !line.contains("\"session-owner\"") {
+            return None;
+        }
+        let value: serde_json::Value = serde_json::from_str(line).ok()?;
+        (value.get("type")?.as_str()? == "session-owner")
+            .then(|| serde_json::json!([value.get("accountUuid"), value.get("organizationUuid")]))
+    })
 }
 
 /// Whether a person typed the prompt the CLI numbered `prompt_id`, from that
@@ -4487,9 +4532,11 @@ mod tests {
     }
 
     /// A copy Claude Code made because the login changed is called what the
-    /// conversation it carries on is called, however many logins ago that was.
+    /// conversation it carries on is called, however many logins ago that was
+    /// — and it carries every one of them on. A copy a person asked for keeps
+    /// its login: it borrows the name and stands for nothing but itself.
     #[test]
-    fn a_copy_is_called_what_the_conversation_it_carries_on_is() {
+    fn a_copy_is_called_and_counted_as_the_conversation_it_carries_on() {
         let dir = tempfile::tempdir().expect("tempdir");
         let file = |id: &str| dir.path().join(format!("{id}.jsonl"));
         let write = |id: &str,
@@ -4546,6 +4593,17 @@ mod tests {
             "absent",
         ] {
             assert_eq!(conversation_title(&file(id)), None, "{id}");
+        }
+        assert_eq!(carried_on_from(&file("third")), ["second", "first"]);
+        for id in [
+            "first",
+            "asked-for",
+            "orphan",
+            "itself",
+            "elsewhere",
+            "absent",
+        ] {
+            assert!(carried_on_from(&file(id)).is_empty(), "{id}");
         }
         assert!(!is_copy_title("Merge (Branch protection)"));
     }

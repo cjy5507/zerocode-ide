@@ -348,6 +348,40 @@ pub(crate) fn panes_naming(
     naming
 }
 
+/// The live panes whose conversation carries `wanted` on under another login,
+/// lowest first ([`zerocode_core::transcript::carried_on_from`]).
+///
+/// Claude Code goes on in a copy when the login changed, and the copy has an
+/// id of its own: the conversation a person knew was then held by no pane, and
+/// opening it from a list or the CLI's own picker made a second worker in one
+/// folder without a word (2026-12-24). It reads the panes' transcripts, so the
+/// caller lets the window's maps go first.
+pub(crate) fn panes_carrying(
+    wanted: &ConversationKey,
+    panes: impl IntoIterator<Item = (TermId, &'static str, ProviderSession)>,
+) -> Vec<TermId> {
+    let mut carrying: Vec<TermId> = panes
+        .into_iter()
+        .filter(|(_, agent, session)| {
+            let Some(path) = session.transcript_path.as_deref() else {
+                return false;
+            };
+            zerocode_core::transcript::carried_on_from(Path::new(path))
+                .into_iter()
+                .any(|id| {
+                    let before = ProviderSession {
+                        id,
+                        ..session.clone()
+                    };
+                    zerocode_core::conversation_key(agent, &before).as_ref() == Some(wanted)
+                })
+        })
+        .map(|(term, ..)| term)
+        .collect();
+    carrying.sort_unstable();
+    carrying
+}
+
 /// Claim the conversation `session` names for the wake opening `term`, or
 /// answer the pane already holding it: a wake in flight, or the live pane
 /// `holder` names — the window's [`holding_pane`], or a test window's own
@@ -753,9 +787,10 @@ pub(crate) fn vault_record(agent: &str, session_id: &str) -> Option<ProviderSess
     zerocode_core::conversation_key(agent, &record).map(|_| record)
 }
 
-/// The live pane holding `wanted`, if one does: a pane that reported it and
-/// whose agent still holds the terminal. The one reading both roads ask —
-/// a resume door here, and the ledger's reseat through its host (t-7812).
+/// The live pane holding `wanted`, if one does: a pane that reported it, or
+/// the copy its CLI carries it on in ([`panes_carrying`]), and whose agent
+/// still holds the terminal. The one reading both roads ask — a resume door
+/// here, and the ledger's reseat through its host (t-7812).
 pub(crate) fn holding_pane(state: &AppState, wanted: &ConversationKey) -> Option<TermId> {
     holding_pane_but(state, wanted, None)
 }
@@ -767,15 +802,22 @@ pub(crate) fn holding_pane_but(
     wanted: &ConversationKey,
     except: Option<TermId>,
 ) -> Option<TermId> {
-    let naming = {
+    let (naming, panes) = {
         let sessions = state.pane_sessions();
         let agents = state.agent_terms();
-        panes_naming(wanted, &sessions, &agents)
+        let panes: Vec<_> = sessions
+            .iter()
+            .filter_map(|(term, session)| Some((*term, *agents.get(term)?, session.clone())))
+            .collect();
+        (panes_naming(wanted, &sessions, &agents), panes)
+    };
+    let live = |held: &TermId| {
+        Some(*held) != except && !crate::agent_tools_runtime::shell_in_front_of(state, *held)
     };
     naming
         .into_iter()
-        .filter(|held| Some(*held) != except)
-        .find(|held| !crate::agent_tools_runtime::shell_in_front_of(state, *held))
+        .find(live)
+        .or_else(|| panes_carrying(wanted, panes).into_iter().find(live))
 }
 
 #[cfg(test)]
@@ -985,6 +1027,53 @@ mod tests {
                 .is_ok(),
             "panes whose agents were quit back to their shells hold nothing"
         );
+    }
+
+    /// A pane whose CLI went on in a copy because the login changed holds the
+    /// conversation it was copied from: opening that one again, from a list or
+    /// the CLI's own picker, is a second worker on the same work. A copy a
+    /// person asked for holds only itself, and so does a pane whose transcript
+    /// nobody has said.
+    #[test]
+    fn a_pane_on_a_copy_holds_the_conversation_it_carries_on() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let copy = |id: &str, login: &str, from: Option<&str>| {
+            let path = dir.path().join(format!("{id}.jsonl"));
+            let owner = serde_json::json!({ "type": "session-owner", "accountUuid": login });
+            let from = from.map(|from| serde_json::json!({ "sessionId": from }));
+            let said = serde_json::json!({ "type": "user", "forkedFrom": from });
+            std::fs::write(&path, format!("{owner}\n{said}\n")).expect("write");
+            ProviderSession {
+                transcript_path: Some(path.to_string_lossy().into_owned()),
+                ..session(id)
+            }
+        };
+        let first = copy("first", "a", None);
+        let second = copy("second", "b", Some("first"));
+        let third = copy("third", "c", Some("second"));
+        let asked_for = copy("asked-for", "a", Some("first"));
+        let panes = || {
+            [
+                (9, "claude", third.clone()),
+                (4, "claude", second.clone()),
+                (2, "claude", asked_for.clone()),
+                (3, "claude", session("third")),
+                (5, ZO, third.clone()),
+            ]
+        };
+        let carrying = |id: &str| panes_carrying(&key("claude", id), panes());
+        assert_eq!(
+            carrying("first"),
+            [4, 9],
+            "the panes carrying it on, lowest first"
+        );
+        assert_eq!(carrying("second"), [9]);
+        assert_eq!(
+            carrying("third"),
+            Vec::<TermId>::new(),
+            "a pane's own is not a copy"
+        );
+        assert!(panes_carrying(&key("claude", "first"), [(1, "claude", first)]).is_empty());
     }
 
     /// t-68069 ②: what a pane's own report says. A door's record and a repeat
