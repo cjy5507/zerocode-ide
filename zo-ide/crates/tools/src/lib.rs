@@ -103,6 +103,7 @@ pub use hunk_attribution::{
     AttributionLine, AttributionLineKind, AttributionOrigin, AttributionStatus, AttributedHunk,
     HunkAttributionLedger, ReviewHunkError, apply_reverse_patch,
 };
+pub use misc_tools::advisor_answers;
 pub use misc_tools::agent_store_dir;
 pub use misc_tools::stdin_is_terminal;
 pub use misc_tools::mention_rerank_rubric_words;

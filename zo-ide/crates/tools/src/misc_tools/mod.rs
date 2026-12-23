@@ -1,5 +1,6 @@
 pub(crate) mod agent_tools;
 mod advisor;
+pub use advisor::advisor_answers;
 mod audit;
 mod config_tools;
 pub(crate) mod council;

@@ -1164,7 +1164,7 @@ impl PlainSession {
                         &model,
                         offer,
                         helper.as_ref(),
-                        advisor.is_some(),
+                        tools::advisor_answers(advisor.as_ref(), &model),
                     )
                 };
                 if ephemeral {
@@ -1282,7 +1282,8 @@ impl PlainSession {
                     .max_calls_per_turn
                     .or(persisted_preferences.advisor_max_calls_per_turn),
             );
-            let on = crate::conversation_support::advisor_told(advisor.is_some(), offer);
+            let answers = tools::advisor_answers(advisor.as_ref(), &model);
+            let on = crate::conversation_support::advisor_told(answers, offer);
             context.set_advisor_model(advisor);
             // A reopened conversation keeps the prompt it was built with; a
             // setting changed since is told once, after the next message.
@@ -2310,12 +2311,16 @@ impl PlainSession {
         self.runtime.tool_executor().tool_registry().context().advisor_model()
     }
 
-    /// The advisor set, where this session's tool list reaches it
+    /// Whether this session's model is told of the advisor set: where it
+    /// answers that model and the tool list reaches it
     /// (`conversation_support::advisor_told`).
     fn advisor_told(&self) -> bool {
         let denied = self.runtime.tool_executor().tool_registry().disabled_tool_names();
         let offer = tools::ToolOffer::new(self.allowed_tools.as_ref(), Some(&denied));
-        crate::conversation_support::advisor_told(self.advisor_model().is_some(), offer)
+        crate::conversation_support::advisor_told(
+            tools::advisor_answers(self.advisor_model().as_ref(), &self.model),
+            offer,
+        )
     }
 
     pub(crate) fn helpers_available(&self) -> bool {
