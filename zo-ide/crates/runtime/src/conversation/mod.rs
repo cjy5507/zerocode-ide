@@ -95,7 +95,7 @@ use tool::{
     is_concurrency_safe, is_long_running, sleep_tool_cut_short, sleep_tool_execution_input,
     tool_execution_input, unblock_tool_execute, ToldCall,
 };
-use repetition::{ReadFileRange, SurfaceRepetitionState, ToolBatchRepetitionHardStops};
+use repetition::{SurfaceRepetitionState, ToolBatchRepetitionHardStops};
 // Turn-stop policy (cost breaker vs behavior heuristic). Shared with the
 // benchmark harness through `decision-core`, so the live loops cannot drift into
 // a second copy of the rule. Child modules reach these through `super::`.
@@ -1056,12 +1056,12 @@ pub struct ConversationRuntime<C, T> {
     /// Per-turn fingerprints whose advisory has already been delivered to the
     /// model in a prior tool batch and may therefore hard-stop on another repeat.
     tool_repetition_hard_stop_fps: HashSet<u64>,
-    /// Successful `read_file` line ranges read during the current turn, keyed by
+    /// Lines `read_file` results showed during the current turn, keyed by
     /// path. Distinct, non-overlapping windows are progress; fully covered
     /// rereads are token leaks and get a range-aware advisory. They must not
     /// hard-stop: one redundant window in a multi-tool exploration batch should
     /// not cancel the remaining independent reads.
-    read_file_ranges_by_path: HashMap<String, Vec<ReadFileRange>>,
+    read_file_ranges_by_path: HashMap<String, Vec<std::ops::Range<usize>>>,
     /// Paths whose covered-range reread advisory was already emitted this turn.
     /// Used only to avoid a wall of duplicate advisory text.
     read_file_redundant_advised_paths: HashSet<String>,

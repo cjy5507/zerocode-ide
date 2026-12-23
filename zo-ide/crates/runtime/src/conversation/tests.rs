@@ -13509,43 +13509,30 @@ fn read_file_covered_range_reread_is_advisory_only_across_batch_boundary() {
         PermissionPolicy::new(PermissionMode::DangerFullAccess),
         vec!["system".to_string()],
     );
+    // A read of a 5000-line file: what it asked for, and the lines it showed.
+    let mut read = |input: &str, start: usize, lines: usize, cut: bool| {
+        let mut output = serde_json::json!({"type": "text", "file": {
+            "filePath": "/w/x.rs", "content": "", "numLines": lines, "startLine": start,
+            "totalLines": 5000, "contentTruncated": cut,
+        }})
+        .to_string();
+        let mut batch = super::ToolBatchRepetitionHardStops::default();
+        runtime.append_tool_repetition_notice(&mut output, "read_file", input, false, &mut batch);
+        runtime.arm_tool_repetition_hard_stops();
+        let next = runtime.next_tool_repetition_hard_stop_notice("read_file", input);
+        assert!(next.is_none(), "a covered read never skips the rest of a batch: {next:?}");
+        output.contains("already covered")
+    };
 
-    assert!(matches!(
-        runtime.note_tool_repetition(
-            "read_file",
-            r#"{"path":"x.rs","offset":0,"limit":100}"#,
-            false,
-        ),
-        super::ToolRepetition::Ok
-    ));
-    let covered = runtime.note_tool_repetition(
-        "read_file",
-        r#"{"path":"x.rs","offset":10,"limit":20}"#,
-        false,
-    );
-    assert!(
-        matches!(covered, super::ToolRepetition::Advise(_)),
-        "first covered reread should advise, got {covered:?}"
-    );
-    runtime.arm_tool_repetition_hard_stops();
-    let next_covered = runtime.note_tool_repetition(
-        "read_file",
-        r#"{"path":"x.rs","offset":20,"limit":10}"#,
-        false,
-    );
-    assert!(
-        matches!(next_covered, super::ToolRepetition::Ok),
-        "covered rereads should remain advisory-only after a batch boundary, got {next_covered:?}"
-    );
-    assert!(
-        runtime
-            .next_tool_repetition_hard_stop_notice(
-                "read_file",
-                r#"{"path":"x.rs","offset":30,"limit":10}"#,
-            )
-            .is_none(),
-        "covered-range read_file must not preflight hard-stop and skip the rest of a multi-tool batch"
-    );
+    // The page after a read that named no limit was not shown by it.
+    assert!(!read(r#"{"path":"x.rs"}"#, 1, 2000, false));
+    assert!(!read(r#"{"path":"x.rs","offset":2001}"#, 2001, 2000, false));
+    // Nor was the middle a long read lost to the size cap.
+    assert!(!read(r#"{"path":"y.rs"}"#, 1, 2000, true));
+    assert!(!read(r#"{"path":"y.rs","offset":900,"limit":100}"#, 900, 100, false));
+    // Lines both pages showed: said once a turn, and never a stop.
+    assert!(read(r#"{"path":"x.rs","offset":1990,"limit":20}"#, 1990, 20, false));
+    assert!(!read(r#"{"path":"x.rs","offset":20,"limit":10}"#, 20, 10, false));
 }
 
 #[test]
@@ -14475,12 +14462,14 @@ fn microcompact_keep_budget_scales_with_context_window() {
     // economics gate.
     let mut small = build(200_000);
     let over_ceiling = 200_000 * 95 / 100 + 1;
+    small.read_file_ranges_by_path.insert("x.rs".to_string(), Vec::new());
     assert!(small.maybe_microcompact_for_tokens(over_ceiling).is_some());
     assert_eq!(
         placeholder_count(&small),
         10,
         "a small window keeps the classic 10 most recent results"
     );
+    assert!(small.read_file_ranges_by_path.is_empty(), "lines a trim cleared are shown no more");
 
     // Large window: 20 results fit inside the 24-slot budget — nothing cleared,
     // so an 8-wide read batch is no longer evicted the moment the next round's

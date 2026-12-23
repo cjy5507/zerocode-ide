@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
+use std::ops::Range;
 use std::sync::Arc;
 use zerocode_core::surface_execution::{SurfaceEffect, SurfaceExecution, SURFACE_EXECUTION_CACHE_LIMIT};
 use zerocode_core::agent_browser::{self, BROWSER_CLI};
@@ -412,59 +413,15 @@ fn normalized_fingerprint_input<'a>(tool_name: &str, input: &'a str) -> std::bor
     serde_json::to_string(&sorted).map_or(Cow::Borrowed(input), Cow::Owned)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct ReadFileRange {
-    start: u64,
-    /// Exclusive end. `None` means "through EOF".
-    end: Option<u64>,
-}
-
-impl ReadFileRange {
-    fn overlaps_or_touches(self, other: Self) -> bool {
-        match self.end {
-            None => true,
-            Some(end) => end >= other.start,
-        }
-    }
-
-    fn merged_end(self, other: Self) -> Option<u64> {
-        match (self.end, other.end) {
-            (None, _) | (_, None) => None,
-            (Some(a), Some(b)) => Some(a.max(b)),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ReadFileRequestWindow {
-    path: String,
-    range: ReadFileRange,
-}
-
-fn json_u64(value: &serde_json::Value) -> Option<u64> {
-    value
-        .as_u64()
-        .or_else(|| value.as_i64().and_then(|value| u64::try_from(value).ok()))
-}
-
-fn read_file_request_window(input: &str) -> Option<ReadFileRequestWindow> {
-    let serde_json::Value::Object(map) = serde_json::from_str::<serde_json::Value>(input).ok()? else {
-        return None;
-    };
-    let path = map.get("path")?.as_str()?.to_string();
-    // The call's `offset` is a line number; the window is in lines skipped.
-    let start = map
-        .get("offset")
-        .and_then(json_u64)
-        .map_or(0, core_types::tool_input::read_start_index);
-    let end = map
-        .get("limit")
-        .and_then(json_u64)
-        .map(|limit| start.saturating_add(limit));
-    Some(ReadFileRequestWindow {
-        path,
-        range: ReadFileRange { start, end },
-    })
+/// The lines a `read_file` result shows, counted from 0; `None` when it is not
+/// a read's own result, or lost its middle to the size cap: the note on such a
+/// result sends the model back for the part it was not shown.
+fn lines_shown(output: &str) -> Option<Range<usize>> {
+    // What a hook said may follow the result's own JSON.
+    let mut results = serde_json::Deserializer::from_str(output).into_iter::<crate::file_ops::ReadFileOutput>();
+    let file = results.next()?.ok()?.file;
+    let start = file.start_line.saturating_sub(1);
+    (!file.content_truncated).then(|| start..start.saturating_add(file.num_lines))
 }
 
 /// The file a tool call targets, for the tools that name one.
@@ -482,45 +439,16 @@ fn tool_path(input: &str) -> Option<String> {
     (!path.is_empty()).then(|| path.to_string())
 }
 
-fn read_file_range_is_covered(ranges: &[ReadFileRange], needle: ReadFileRange) -> bool {
-    let Some(needle_end) = needle.end else {
-        return ranges
-            .iter()
-            .any(|range| range.start <= needle.start && range.end.is_none());
-    };
-    let mut covered_to = needle.start;
-    for range in ranges {
-        if range.end.is_some_and(|end| end <= covered_to) {
-            continue;
-        }
-        if range.start > covered_to {
-            return false;
-        }
-        match range.end {
-            None => return true,
-            Some(end) => {
-                covered_to = covered_to.max(end);
-                if covered_to >= needle_end {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
-fn insert_read_file_range(ranges: &mut Vec<ReadFileRange>, range: ReadFileRange) {
+/// Add `range` to `ranges`, joined with those it overlaps or touches.
+pub(super) fn add_range(ranges: &mut Vec<Range<usize>>, range: Range<usize>) {
     ranges.push(range);
     ranges.sort_by_key(|range| range.start);
-    let mut merged: Vec<ReadFileRange> = Vec::with_capacity(ranges.len());
+    let mut merged: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
     for range in ranges.drain(..) {
-        if let Some(last) = merged.last_mut() {
-            if last.overlaps_or_touches(range) {
-                last.end = (*last).merged_end(range);
-                continue;
-            }
+        match merged.last_mut() {
+            Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
+            _ => merged.push(range),
         }
-        merged.push(range);
     }
     *ranges = merged;
 }
@@ -966,12 +894,6 @@ where
             return ToolRepetition::Advise(microcompacted_reread_advisory(tool_name));
         }
 
-        if tool_name == "read_file" && !is_error {
-            if let Some(repetition) = self.note_read_file_window(input, count) {
-                return repetition;
-            }
-        }
-
         // Precedence: a hard stop (per-turn, then cross-turn) wins over an
         // advisory; each advisory stage fires once, on the exact count, so a
         // stuck agent gets a single nudge then a stop — not a wall of reminders.
@@ -1102,35 +1024,17 @@ where
         self.cross_turn_tool_repetition_hard_stop_fps.retain(keep);
     }
 
-    fn note_read_file_window(
-        &mut self,
-        input: &str,
-        exact_repeat_count: usize,
-    ) -> Option<ToolRepetition> {
-        // Exact same-input loops are handled by the generic fingerprint guard.
-        // This range-aware guard is only for different `read_file` inputs whose
-        // requested lines are already fully covered by earlier reads this turn.
-        if exact_repeat_count > 1 {
-            return None;
-        }
-        let request = read_file_request_window(input)?;
-        let ranges = self
-            .read_file_ranges_by_path
-            .entry(request.path.clone())
-            .or_default();
-        if read_file_range_is_covered(ranges, request.range) {
-            if self
-                .read_file_redundant_advised_paths
-                .insert(request.path.clone())
-            {
-                return Some(ToolRepetition::Advise(redundant_read_file_advisory(
-                    &request.path,
-                )));
-            }
-            return None;
-        }
-        insert_read_file_range(ranges, request.range);
-        None
+    /// Record the lines a read showed. `Some` note the first time in a turn a
+    /// read of the file shows only lines earlier reads did, unless the
+    /// fingerprint guard speaks for this call (`told`).
+    fn note_lines_read(&mut self, input: &str, output: &str, told: bool) -> Option<String> {
+        let path = tool_path(input)?;
+        let lines = lines_shown(output)?;
+        let shown = self.read_file_ranges_by_path.entry(path.clone()).or_default();
+        let covered = shown.iter().any(|read| read.start <= lines.start && lines.end <= read.end);
+        add_range(shown, lines);
+        (covered && !told && self.read_file_redundant_advised_paths.insert(path.clone()))
+            .then(|| redundant_read_file_advisory(&path))
     }
 
     /// Errors are excluded from this scan: the hard-stop guard itself appends a
@@ -1469,8 +1373,16 @@ where
         let resolved = self.resolved_repetition_call(tool_name, input);
         let (tool_name, input) = resolved.as_ref()
             .map_or((tool_name, input), |call| (call.name.as_str(), call.input.as_str()));
-        let repetition = self.note_tool_repetition(tool_name, input, is_error);
-        batch_hard_stops.record_outcome_for(self.repetition_fingerprint(tool_name, input), &repetition);
+        let mut repetition = self.note_tool_repetition(tool_name, input, is_error);
+        let fp = self.repetition_fingerprint(tool_name, input);
+        if tool_name == "read_file" && !is_error {
+            let told = !matches!(repetition, ToolRepetition::Ok)
+                || self.tool_fingerprint_counts.get(&fp).is_some_and(|count| *count > 1);
+            if let Some(note) = self.note_lines_read(input, output, told) {
+                repetition = ToolRepetition::Advise(note);
+            }
+        }
+        batch_hard_stops.record_outcome_for(fp, &repetition);
         match repetition {
             ToolRepetition::Ok => {}
             ToolRepetition::Advise(advisory) => {
@@ -1569,25 +1481,33 @@ mod wire_name_tests {
 }
 
 #[cfg(test)]
-mod read_window_tests {
-    use super::{insert_read_file_range, read_file_range_is_covered, read_file_request_window};
+mod lines_shown_tests {
+    use super::{add_range, lines_shown};
 
-    /// A read's window is the lines its call means: `offset` is the line it
-    /// starts at, and 0 is the start too. So a read from line 1 after a read
-    /// from 0 asks for lines read already, and the page after them — asked
-    /// for by either way of counting — does not.
+    /// What a read covers is what its result shows: not the lines past the
+    /// default cap of a read that named no limit, and nothing of a result
+    /// whose middle was cut out.
     #[test]
-    fn a_reads_window_is_the_lines_its_offset_names() {
-        let window = |offset: u64| {
-            read_file_request_window(&format!(r#"{{"path":"x.rs","offset":{offset},"limit":100}}"#))
-                .expect("a window")
-                .range
+    fn a_read_covers_the_lines_its_result_shows() {
+        let result = |start: usize, lines: usize, cut: bool| {
+            serde_json::json!({"type": "text", "file": {
+                "filePath": "/w/x.rs", "content": "", "numLines": lines, "startLine": start,
+                "totalLines": 5000, "contentTruncated": cut,
+            }})
+            .to_string()
         };
-        assert_eq!(window(0), window(1));
-        let mut read = Vec::new();
-        insert_read_file_range(&mut read, window(0));
-        assert!(read_file_range_is_covered(&read, window(1)), "lines 1-100 were read");
-        assert!(!read_file_range_is_covered(&read, window(101)), "lines 101-200 were not");
-        assert!(!read_file_range_is_covered(&read, window(100)), "nor all of lines 100-199");
+        assert_eq!(lines_shown(&result(1, 2000, false)), Some(0..2000));
+        assert_eq!(lines_shown(&(result(101, 50, false) + "\n\na hook's words")), Some(100..150));
+        assert_eq!(lines_shown(&result(1, 2000, true)), None);
+        assert_eq!(lines_shown("not a read's result"), None);
+    }
+
+    #[test]
+    fn ranges_that_overlap_or_touch_are_one() {
+        let mut ranges = Vec::new();
+        for range in [10..20, 40..50, 20..30, 45..60, 0..5] {
+            add_range(&mut ranges, range);
+        }
+        assert_eq!(ranges, [0..5, 10..30, 40..60]);
     }
 }

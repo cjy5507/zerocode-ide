@@ -1558,6 +1558,9 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
             // reclaimed full bodies must be free to reseed, while any full
             // entries that survived this trim must remain deduplicated.
             self.recalled_memory_slugs = super::recalled_slugs_from_session(&self.session);
+            // A read this trim cleared shows its lines no more, and the next
+            // read of them is no repeat.
+            self.read_file_ranges_by_path.clear();
             if pricing.drops_orphaned_thinking {
                 if let Some(frontier) = quote.frontier {
                     self.note_dropped_thinking(frontier..self.session.messages.len());
@@ -1581,17 +1584,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
     /// Record that the provider drops the thinking in `stretch` from the next
     /// request on, merged into the stretches already on record.
     fn note_dropped_thinking(&mut self, stretch: std::ops::Range<usize>) {
-        let spans = &mut self.dropped_thinking_spans;
-        spans.push(stretch);
-        spans.sort_by_key(|span| span.start);
-        let mut merged: Vec<std::ops::Range<usize>> = Vec::with_capacity(spans.len());
-        for span in spans.drain(..) {
-            match merged.last_mut() {
-                Some(last) if span.start <= last.end => last.end = last.end.max(span.end),
-                _ => merged.push(span),
-            }
-        }
-        *spans = merged;
+        super::repetition::add_range(&mut self.dropped_thinking_spans, stretch);
     }
 
     /// Cut the stretches of dropped thinking back to the transcript as it
