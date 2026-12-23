@@ -313,7 +313,7 @@ fn a_delete_goes_through_when_the_stored_questions_no_longer_fit_the_shipped_one
 
 #[test]
 fn registering_an_event_requires_all_fields_and_never_inherits_a_previous_mode() {
-    use zerocode_core::jev::{COMMAND_GUARD, LOOP_VERDICT};
+    use zerocode_core::jev::{COMMAND_GUARD, CUSTOM_DECISIONS};
     let folder = tempfile::tempdir().unwrap();
     let path = folder.path().join("settings.json");
     set_enabled(&path, true, false).unwrap();
@@ -321,7 +321,7 @@ fn registering_an_event_requires_all_fields_and_never_inherits_a_previous_mode()
     let before = document(&path);
     let blank = builtin::Decision::default();
     assert!(!seat.registered_in(&before));
-    assert!(!builtin::registerable(LOOP_VERDICT.id));
+    assert!(!builtin::registerable(CUSTOM_DECISIONS.id));
     let write = |expected: &builtin::Decision, draft: builtin::Decision| {
         update_builtin_decision(&path, seat.id, "register", expected, Some(draft))
     };

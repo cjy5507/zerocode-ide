@@ -138,11 +138,11 @@ pub fn seat(id: &str) -> Option<&'static JevUse> {
         .find(|row| row.id == id && row.id != super::CUSTOM_DECISIONS.id)
 }
 
-/// An archived integration can still have deletion records. Only events with
-/// a live caller are offered when creating a new registration.
+/// Whether a person can register a decision for this event: every event of
+/// the table but the one their own decisions share.
 #[must_use]
 pub fn registerable(id: &str) -> bool {
-    seat(id).is_some() && id != super::LOOP_VERDICT.id
+    seat(id).is_some()
 }
 
 /// A new event binding has its own wording for the complete wire shape.
@@ -552,7 +552,6 @@ mod tests {
             "emulator",
             "cover",
             "stall",
-            "loop_verdict",
             "placement",
             "summon",
             "summon_difficulty",
@@ -579,6 +578,7 @@ mod tests {
         let retired = [
             ("browser_read", "jevBrowserRead"),
             ("judgment_cache", "jevJudgmentCache"),
+            ("loop_verdict", "jevLoopVerdict"),
             ("mail_triage", "jevMailTriage"),
             ("model_tiers", "jevModelTiers"),
             ("patch_review", "jevPatchReview"),

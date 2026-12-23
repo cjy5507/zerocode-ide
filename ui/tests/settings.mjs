@@ -174,7 +174,6 @@ const JEV_SEATS = Object.freeze([
   Object.freeze({ id: "emulator", setting: "emulatorAction", modes: "off shadow on auto" }),
   Object.freeze({ id: "cover", setting: "jevCover", modes: "off shadow on auto" }),
   Object.freeze({ id: "stall", setting: "stallCause", modes: "off shadow on auto" }),
-  Object.freeze({ id: "loop_verdict", setting: "jevLoopVerdict", modes: "off shadow" }),
   Object.freeze({ id: "placement", setting: "workerPlacement", modes: "off shadow on auto" }),
   Object.freeze({ id: "summon", setting: "summonChoice", modes: "off shadow on auto" }),
   Object.freeze({ id: "summon_difficulty", setting: "summonDifficulty", modes: "off shadow on auto" }),
@@ -4228,7 +4227,7 @@ class StatefulBackend {
       id: seat.id,
       setting: seat.setting,
       registered: !!smart.builtinDecisions?.[seat.id] && !smart.builtinDecisions[seat.id].deleted,
-      registerable: !["custom", "loop_verdict"].includes(seat.id),
+      registerable: seat.id !== "custom",
       mode: seat.id === "custom" || smart.builtinDecisions?.[seat.id]
         ? mode(seat, wordOf(seat)) : "off",
       modes: clone(jevSeatModes(seat)),
