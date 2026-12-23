@@ -106,6 +106,19 @@ impl Preferences {
     pub fn grants_full_trust_everywhere(&self) -> bool {
         self.workspace_trust.as_deref() == Some(ALWAYS_FULL_WORKSPACE_TRUST)
     }
+
+    /// These preferences for a run started with `--settings <file>`: the
+    /// model and the effort are the file's, each where it names one. Nothing
+    /// else is taken from it here — `workspaceTrust` and `buildsAtOnce` are
+    /// the home file's alone.
+    #[must_use]
+    pub(crate) fn with_run_settings(mut self, file: Option<&Path>) -> Self {
+        if let Some(named) = file.map(load_from_path) {
+            self.model = named.model.or(self.model);
+            self.effort = named.effort.or(self.effort);
+        }
+        self
+    }
 }
 
 /// Resolve the canonical preference path without creating anything.
@@ -783,6 +796,33 @@ mod tests {
             assert_eq!(load_from_path(&settings).builds_at_once, read, "{document}");
         }
         let _ = fs::remove_dir_all(settings.parent().expect("test parent"));
+    }
+
+    /// A run's own `--settings` file speaks for its model and its effort, each
+    /// where it names one, and never for trust or the machine's build count.
+    #[test]
+    fn a_runs_settings_file_gives_its_model_and_effort_and_nothing_else() {
+        let _lock = crate::test_env_lock();
+        let (home, run) = (path("run-settings-home"), path("run-settings"));
+        fs::write(&home, r#"{"model":"acme-saved-1","reasoningEffort":"low","buildsAtOnce":1}"#).expect("seed home");
+        let saved = load_from_path(&home);
+        assert_eq!(saved.clone().with_run_settings(None), saved);
+        for (document, model, effort) in [
+            (
+                r#"{"model":"acme-run-1","reasoningEffort":"high","workspaceTrust":"always-full","buildsAtOnce":9}"#,
+                "acme-run-1",
+                Effort::High,
+            ),
+            (r#"{"model":"acme-run-1"}"#, "acme-run-1", Effort::Low),
+            (r#"{"reasoningEffort":"high"}"#, "acme-saved-1", Effort::High),
+        ] {
+            fs::write(&run, document).expect("seed the run's file");
+            let expected = Preferences { model: Some(model.into()), effort: Some(effort), ..saved.clone() };
+            assert_eq!(saved.clone().with_run_settings(Some(&run)), expected, "{document}");
+        }
+        for file in [home, run] {
+            let _ = fs::remove_dir_all(file.parent().expect("test parent"));
+        }
     }
 
     #[test]

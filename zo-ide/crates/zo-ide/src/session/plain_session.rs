@@ -618,7 +618,8 @@ fn keep_stores_out_of_the_tree(session_path: &Path) {
 
 /// The catalog first: the persisted model is an alias, and an alias resolves
 /// against whatever the bridge has published — so discovery's rows must be
-/// live before the alias is read.
+/// live before the alias is read. The model and effort of the run's own
+/// `--settings` file stand in the saved ones' place.
 fn preferences_behind_the_catalog(ephemeral: bool) -> crate::preferences::Preferences {
     // A session start is a connection: the quiet sources are asked again.
     crate::runtime_support::connect_model_catalog();
@@ -632,7 +633,7 @@ fn preferences_behind_the_catalog(ephemeral: bool) -> crate::preferences::Prefer
             Err(error) => eprintln!("[zo] could not pin the persisted model alias: {error}"),
         }
     }
-    crate::preferences::load()
+    crate::preferences::load().with_run_settings(runtime::ConfigLoader::cli_settings_file().as_deref())
 }
 
 /// Over-cap tool results are folded by the provider's fast model unless the
