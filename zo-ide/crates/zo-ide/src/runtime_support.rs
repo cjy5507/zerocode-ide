@@ -3345,7 +3345,7 @@ mod oauth_refresh_tests {
         let _custom = crate::support::EnvVarGuard::set(api::CUSTOM_PROVIDERS_ENV, None);
         // A key for each built-in provider, so its client can be built on a
         // machine with no login, at that provider's own address.
-        let _adapters = crate::support::EnvVarGuard::set(api::NON_CLAUDE_ADAPTERS_ENV, Some("1"));
+        let _adapters = crate::support::EnvVarGuard::set(api::EXPERIMENTAL_PROVIDERS_ENV, Some("1"));
         let _openai = crate::support::EnvVarGuard::set("OPENAI_API_KEY", Some("test-key"));
         let _google = crate::support::EnvVarGuard::set("GOOGLE_API_KEY", Some("test-key"));
         let _xai = crate::support::EnvVarGuard::set("XAI_API_KEY", Some("test-key"));
@@ -3475,7 +3475,7 @@ mod oauth_refresh_tests {
         let _zo_home = crate::support::EnvVarGuard::set("ZO_HOME", None);
         let _custom = crate::support::EnvVarGuard::set(api::CUSTOM_PROVIDERS_ENV, None);
         api::refresh_custom_providers_from_json("[]").expect("no provider of the person's");
-        let _adapters = crate::support::EnvVarGuard::set(api::NON_CLAUDE_ADAPTERS_ENV, Some("1"));
+        let _adapters = crate::support::EnvVarGuard::set(api::EXPERIMENTAL_PROVIDERS_ENV, Some("1"));
         let _openai = crate::support::EnvVarGuard::set("OPENAI_API_KEY", Some("test-key"));
         let _google = crate::support::EnvVarGuard::set("GOOGLE_API_KEY", Some("test-key"));
         let _openai_url = crate::support::EnvVarGuard::set("OPENAI_BASE_URL", None);
@@ -3592,7 +3592,7 @@ mod oauth_refresh_tests {
         );
         let _zo_home = crate::support::EnvVarGuard::set("ZO_HOME", None);
         let _custom = crate::support::EnvVarGuard::set(api::CUSTOM_PROVIDERS_ENV, None);
-        let _adapters = crate::support::EnvVarGuard::set(api::NON_CLAUDE_ADAPTERS_ENV, Some("1"));
+        let _adapters = crate::support::EnvVarGuard::set(api::EXPERIMENTAL_PROVIDERS_ENV, Some("1"));
         let _openai = crate::support::EnvVarGuard::set("OPENAI_API_KEY", Some("test-key"));
         let _openai_url = crate::support::EnvVarGuard::set("OPENAI_BASE_URL", None);
         let _ollama = crate::support::EnvVarGuard::set("OLLAMA_BASE_URL", None);

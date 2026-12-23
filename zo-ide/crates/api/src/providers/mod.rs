@@ -25,7 +25,6 @@ mod retry_backoff;
 mod retry_headers;
 
 pub const EXPERIMENTAL_PROVIDERS_ENV: &str = "ZO_EXPERIMENTAL_PROVIDERS";
-pub const NON_CLAUDE_ADAPTERS_ENV: &str = "ZO_EXPERIMENTAL_PROVIDER_ADAPTERS";
 
 /// Env var containing a JSON model-context capability catalog. This is an
 /// operational escape hatch for providers whose `/models` endpoint does not
@@ -744,7 +743,7 @@ struct ModelContextEntry {
     #[serde(default)]
     max_request_bytes: Option<u64>,
     /// Provider-declared positioning class (`"frontier"|"balanced"|"fast"`),
-    /// when the provider (or an operator, via [`MODEL_CLASSES_ENV`]) has
+    /// when the provider (or an operator, via [`MODEL_CONTEXT_WINDOWS_ENV`]) has
     /// actually stated one. Absent for every entry whose provider has not
     /// published a positioning signal (Gemini/DeepSeek/Grok/etc. today) —
     /// see [`declared_model_class`]'s doc for the no-invented-quality-tables
@@ -1086,49 +1085,8 @@ fn parse_model_class(value: &str) -> Option<ModelClass> {
     }
 }
 
-/// Env var containing a JSON object of `{"model-or-family-prefix":
-/// "frontier|balanced|fast"}` declared-class overrides, consulted before the
-/// catalog in [`declared_model_class`] — the same zero-rebuild escape hatch
-/// pattern as [`MODEL_EFFORT_CEILINGS_ENV`] (longest matching prefix wins,
-/// segment-boundary aware via `crate::types::model_id_matches_family`).
-pub const MODEL_CLASSES_ENV: &str = "ZO_MODEL_CLASSES";
-
-/// Read fresh (not cached) so tests can set/unset the env var per-case —
-/// mirrors [`env_effort_ceiling_override`].
-fn env_model_class_override(canonical_lower: &str) -> Option<ModelClass> {
-    let raw = std::env::var(MODEL_CLASSES_ENV).ok()?;
-    if raw.trim().is_empty() {
-        return None;
-    }
-    let overrides: std::collections::HashMap<String, String> = serde_json::from_str(&raw).ok()?;
-    let mut best: Option<(usize, ModelClass)> = None;
-    for (prefix, value) in &overrides {
-        let prefix_lower = prefix.trim().to_ascii_lowercase();
-        if prefix_lower.is_empty() {
-            continue;
-        }
-        if !crate::types::model_id_matches_family(canonical_lower, &prefix_lower) {
-            continue;
-        }
-        let Some(class) = parse_model_class(value) else {
-            continue;
-        };
-        if best.is_none_or(|(best_len, _)| prefix_lower.len() > best_len) {
-            best = Some((prefix_lower.len(), class));
-        }
-    }
-    best.map(|(_, class)| class)
-}
-
-/// Catalog-declared class lookup, mirroring [`catalog_max_output_tokens`]'s
-/// env-catalog-then-builtin resolution order.
-fn catalog_model_class(raw_model: &str, canonical_model: &str) -> Option<ModelClass> {
-    catalog_fact(|catalog| catalog.class_for(raw_model, canonical_model))
-}
-
 /// Single source of truth for a model's provider-declared [`ModelClass`],
-/// when one exists. Resolution order: [`MODEL_CLASSES_ENV`] override
-/// (longest matching prefix wins) → [`MODEL_CONTEXT_WINDOWS_ENV`] catalog
+/// when one exists. Resolution order: [`MODEL_CONTEXT_WINDOWS_ENV`] catalog
 /// override (if it happens to carry a `class` field) → the built-in
 /// `model_context_windows.json` catalog. Aliases resolve through
 /// [`resolve_model_alias`] first, then dated/`@`/`[`-suffixed ids resolve
@@ -1143,11 +1101,7 @@ fn catalog_model_class(raw_model: &str, canonical_model: &str) -> Option<ModelCl
 #[must_use]
 pub fn declared_model_class(model: &str) -> Option<ModelClass> {
     let canonical = resolve_model_alias(model);
-    let canonical_lower = canonical.to_ascii_lowercase();
-    if let Some(class) = env_model_class_override(&canonical_lower) {
-        return Some(class);
-    }
-    catalog_model_class(model, &canonical)
+    catalog_fact(|catalog| catalog.class_for(model, &canonical))
 }
 
 fn builtin_model_context_catalog() -> &'static ModelContextCatalog {
@@ -3303,16 +3257,12 @@ fn openai_oauth_present() -> bool {
 }
 
 fn explicit_non_claude_adapter_gate_enabled() -> bool {
-    [EXPERIMENTAL_PROVIDERS_ENV, NON_CLAUDE_ADAPTERS_ENV]
-        .into_iter()
-        .any(|key| {
-            std::env::var(key).ok().is_some_and(|value| {
-                matches!(
-                    value.trim().to_ascii_lowercase().as_str(),
-                    "1" | "true" | "yes" | "on"
-                )
-            })
-        })
+    std::env::var(EXPERIMENTAL_PROVIDERS_ENV).ok().is_some_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
 }
 
 fn provider_configured(kind: ProviderKind) -> bool {
@@ -5526,9 +5476,9 @@ mod tests {
         thinking_always_on,
     };
     use super::{
-        BandDifficulty, EXPERIMENTAL_PROVIDERS_ENV, MODEL_CLASSES_ENV, MODEL_CONTEXT_WINDOWS_ENV,
+        BandDifficulty, EXPERIMENTAL_PROVIDERS_ENV, MODEL_CONTEXT_WINDOWS_ENV,
         MODEL_EFFORT_CEILINGS_ENV,
-        ModelClass, NON_CLAUDE_ADAPTERS_ENV,
+        ModelClass,
         PromptCacheStrategy, ProviderKind, STREAM_IDLE_TIMEOUT_ENV, STREAM_IDLE_TIMEOUT_MS,
         ULTRA_BAND_ENV,
         apply_non_anthropic_identity, band_difficulty_for_request, context_window_for_model,
@@ -6772,10 +6722,10 @@ mod tests {
     #[test]
     fn resolves_grok_aliases_only_when_adapter_gate_is_enabled() {
         let _lock = crate::test_env_lock();
-        let _gate = EnvVarGuard::set(NON_CLAUDE_ADAPTERS_ENV, None);
+        let _gate = EnvVarGuard::set(EXPERIMENTAL_PROVIDERS_ENV, None);
         assert_eq!(resolve_model_alias("grok"), "grok");
 
-        let _gate = EnvVarGuard::set(NON_CLAUDE_ADAPTERS_ENV, Some("1"));
+        let _gate = EnvVarGuard::set(EXPERIMENTAL_PROVIDERS_ENV, Some("1"));
         assert_eq!(resolve_model_alias("grok"), "grok-3");
     }
 
@@ -6786,7 +6736,7 @@ mod tests {
     #[test]
     fn recovers_near_miss_of_a_builtin_alias() {
         let _lock = crate::test_env_lock();
-        let _gate = EnvVarGuard::set(NON_CLAUDE_ADAPTERS_ENV, None);
+        let _gate = EnvVarGuard::set(EXPERIMENTAL_PROVIDERS_ENV, None);
         // Single fat-finger extra char and a transposition both recover.
         assert_eq!(resolve_model_alias("fable5"), "claude-fable-5-1");
         assert_eq!(resolve_model_alias("fabel"), "claude-fable-5-1");
@@ -6800,11 +6750,11 @@ mod tests {
     fn near_miss_recovery_honors_the_provider_gate() {
         let _lock = crate::test_env_lock();
 
-        let _off = EnvVarGuard::set(NON_CLAUDE_ADAPTERS_ENV, None);
+        let _off = EnvVarGuard::set(EXPERIMENTAL_PROVIDERS_ENV, None);
         // Gate off: no snap to a disabled provider's alias — passthrough.
         assert_eq!(resolve_model_alias("gemini-flsh"), "gemini-flsh");
 
-        let _on = EnvVarGuard::set(NON_CLAUDE_ADAPTERS_ENV, Some("1"));
+        let _on = EnvVarGuard::set(EXPERIMENTAL_PROVIDERS_ENV, Some("1"));
         // Gate on: `gemini-flsh` is a unique word-typo of `gemini-flash`.
         assert_eq!(resolve_model_alias("gemini-flsh"), "gemini-3.6-flash");
     }
@@ -6868,7 +6818,7 @@ mod tests {
     #[test]
     fn near_miss_recovery_never_reroutes_across_versions() {
         let _lock = crate::test_env_lock();
-        let _gate = EnvVarGuard::set(NON_CLAUDE_ADAPTERS_ENV, Some("1"));
+        let _gate = EnvVarGuard::set(EXPERIMENTAL_PROVIDERS_ENV, Some("1"));
 
         // Anthropic is always enabled — these are the worst always-on reroutes.
         // `opus-4.6` is a real older Opus that is NOT in the registry: it must
@@ -6894,7 +6844,7 @@ mod tests {
     fn resolves_dotted_and_bare_short_form_to_canonical() {
         let _lock = crate::test_env_lock();
         // Anthropic is always enabled, so these hold regardless of the gate.
-        let _gate = EnvVarGuard::set(NON_CLAUDE_ADAPTERS_ENV, None);
+        let _gate = EnvVarGuard::set(EXPERIMENTAL_PROVIDERS_ENV, None);
 
         // The reported 404: dotted version short form → canonical.
         assert_eq!(resolve_model_alias("opus-4.8"), "claude-opus-4-8");
@@ -7022,7 +6972,7 @@ mod tests {
     #[test]
     fn near_miss_recovery_refuses_ambiguous_or_distant_inputs() {
         let _lock = crate::test_env_lock();
-        let _gate = EnvVarGuard::set(NON_CLAUDE_ADAPTERS_ENV, Some("1"));
+        let _gate = EnvVarGuard::set(EXPERIMENTAL_PROVIDERS_ENV, Some("1"));
 
         // Bare `gpt-5.6`은 한때 "형제로 스냅 금지" passthrough였으나, 사용자
         // 확정(2026-07-11)으로 terra를 가리키는 **명시 레지스트리 별칭**이 됐다
@@ -7042,7 +6992,7 @@ mod tests {
     #[test]
     fn near_miss_recovery_never_snaps_a_known_canonical_id() {
         let _lock = crate::test_env_lock();
-        let _gate = EnvVarGuard::set(NON_CLAUDE_ADAPTERS_ENV, Some("1"));
+        let _gate = EnvVarGuard::set(EXPERIMENTAL_PROVIDERS_ENV, Some("1"));
         assert_eq!(resolve_model_alias("claude-fable-5"), "claude-fable-5");
         assert_eq!(resolve_model_alias("claude-opus-4-8"), "claude-opus-4-8");
     }
@@ -7076,10 +7026,10 @@ mod tests {
     #[test]
     fn detects_provider_from_model_name_only_when_adapter_gate_is_enabled() {
         let _lock = crate::test_env_lock();
-        let _gate = EnvVarGuard::set(NON_CLAUDE_ADAPTERS_ENV, None);
+        let _gate = EnvVarGuard::set(EXPERIMENTAL_PROVIDERS_ENV, None);
         assert_eq!(detect_provider_kind("grok"), ProviderKind::Anthropic);
 
-        let _gate = EnvVarGuard::set(NON_CLAUDE_ADAPTERS_ENV, Some("1"));
+        let _gate = EnvVarGuard::set(EXPERIMENTAL_PROVIDERS_ENV, Some("1"));
         assert_eq!(detect_provider_kind("grok"), ProviderKind::Xai);
         assert_eq!(
             detect_provider_kind("claude-sonnet-4-6"),
@@ -7137,7 +7087,7 @@ mod tests {
     #[test]
     fn detects_openai_provider_after_alias_resolution() {
         let _lock = crate::test_env_lock();
-        let _gate = EnvVarGuard::set(NON_CLAUDE_ADAPTERS_ENV, None);
+        let _gate = EnvVarGuard::set(EXPERIMENTAL_PROVIDERS_ENV, None);
         let _key = EnvVarGuard::set("OPENAI_API_KEY", None);
         let _base = EnvVarGuard::set("OPENAI_BASE_URL", Some("http://localhost:8080/v1"));
 
@@ -7159,7 +7109,7 @@ mod tests {
     #[test]
     fn resolves_current_gemini_code_assist_aliases_when_google_is_enabled() {
         let _lock = crate::test_env_lock();
-        let _gate = EnvVarGuard::set(NON_CLAUDE_ADAPTERS_ENV, Some("1"));
+        let _gate = EnvVarGuard::set(EXPERIMENTAL_PROVIDERS_ENV, Some("1"));
 
         assert_eq!(resolve_model_alias("gemini-flash"), "gemini-3.6-flash");
         assert_eq!(resolve_model_alias("gemini-pro"), "gemini-3.1-pro-preview");
@@ -7180,24 +7130,20 @@ mod tests {
     #[test]
     fn adapter_gate_parses_common_falsey_values() {
         let _lock = crate::test_env_lock();
-        let _legacy_unset = EnvVarGuard::set(EXPERIMENTAL_PROVIDERS_ENV, None);
-        let _unset = EnvVarGuard::set(NON_CLAUDE_ADAPTERS_ENV, None);
+        let _unset = EnvVarGuard::set(EXPERIMENTAL_PROVIDERS_ENV, None);
         assert!(!non_claude_adapters_enabled());
 
-        let _legacy_false = EnvVarGuard::set(EXPERIMENTAL_PROVIDERS_ENV, Some("false"));
-        let _false = EnvVarGuard::set(NON_CLAUDE_ADAPTERS_ENV, Some("false"));
+        let _false = EnvVarGuard::set(EXPERIMENTAL_PROVIDERS_ENV, Some("false"));
         assert!(!non_claude_adapters_enabled());
 
-        let _legacy_true = EnvVarGuard::set(EXPERIMENTAL_PROVIDERS_ENV, Some("1"));
-        let _true = EnvVarGuard::set(NON_CLAUDE_ADAPTERS_ENV, Some("1"));
+        let _true = EnvVarGuard::set(EXPERIMENTAL_PROVIDERS_ENV, Some("1"));
         assert!(non_claude_adapters_enabled());
     }
 
     #[test]
     fn custom_base_url_enables_adapters_like_an_api_key() {
         let _lock = crate::test_env_lock();
-        let _f1 = EnvVarGuard::set(EXPERIMENTAL_PROVIDERS_ENV, None);
-        let _f2 = EnvVarGuard::set(NON_CLAUDE_ADAPTERS_ENV, None);
+        let _flag = EnvVarGuard::set(EXPERIMENTAL_PROVIDERS_ENV, None);
         // Clear every provider credential/endpoint so the default is clean.
         let _k1 = EnvVarGuard::set("OPENAI_API_KEY", None);
         let _k2 = EnvVarGuard::set("GOOGLE_API_KEY", None);
@@ -7882,9 +7828,8 @@ mod tests {
 
     #[test]
     fn declared_model_class_matches_catalog_declarations() {
-        // `declared_model_class` consults ZO_MODEL_CLASSES. Serialize with
-        // the override tests below so their process-global env cannot leak
-        // into this catalog-only assertion under the parallel test runner.
+        // The catalog can come from the environment, which other tests of this
+        // process set.
         let _lock = crate::test_env_lock();
         let cases = [
             // Codex model cache 2026-07-09: sol=frontier(1), terra=balanced(2), luna=fast(3).
@@ -7920,35 +7865,6 @@ mod tests {
         for (model, expected) in cases {
             assert_eq!(declared_model_class(model), expected, "model={model}");
         }
-    }
-
-    #[test]
-    fn declared_model_class_env_override_wins_and_prefers_longest_prefix() {
-        let _lock = crate::test_env_lock();
-        let _override = EnvVarGuard::set(
-            MODEL_CLASSES_ENV,
-            Some(r#"{"gpt-5.7": "balanced", "gpt-5.7-nova": "frontier"}"#),
-        );
-        // Longest matching prefix wins: the specific `gpt-5.7-nova` override
-        // beats the broader `gpt-5.7` one for a nova id.
-        assert_eq!(declared_model_class("gpt-5.7-nova"), Some(ModelClass::Frontier));
-        // A sibling family under the broader prefix gets the broader override.
-        assert_eq!(declared_model_class("gpt-5.7-other"), Some(ModelClass::Balanced));
-        // The override wins over an existing catalog declaration too.
-        let _override2 = EnvVarGuard::set(MODEL_CLASSES_ENV, Some(r#"{"gpt-5.6-sol": "fast"}"#));
-        assert_eq!(declared_model_class("gpt-5.6-sol"), Some(ModelClass::Fast));
-        // A model the override does not name falls through to the catalog.
-        assert_eq!(declared_model_class("gpt-5.6-terra"), Some(ModelClass::Balanced));
-    }
-
-    #[test]
-    fn declared_model_class_env_override_ignores_garbage() {
-        let _lock = crate::test_env_lock();
-        let _override = EnvVarGuard::set(MODEL_CLASSES_ENV, Some("not-json"));
-        assert_eq!(declared_model_class("gpt-5.6-sol"), Some(ModelClass::Frontier));
-
-        let _override = EnvVarGuard::set(MODEL_CLASSES_ENV, Some(""));
-        assert_eq!(declared_model_class("gpt-5.6-sol"), Some(ModelClass::Frontier));
     }
 
     #[test]
@@ -8103,7 +8019,7 @@ mod tests {
     #[test]
     fn model_metadata_helpers_stay_consistent_across_alias_and_canonical_ids() {
         let _lock = crate::test_env_lock();
-        let _gate = EnvVarGuard::set(NON_CLAUDE_ADAPTERS_ENV, Some("1"));
+        let _gate = EnvVarGuard::set(EXPERIMENTAL_PROVIDERS_ENV, Some("1"));
         let _override = EnvVarGuard::set(MODEL_CONTEXT_WINDOWS_ENV, None);
 
         for (alias, canonical, provider, context_window, adaptive) in [
@@ -8198,7 +8114,7 @@ mod tests {
     #[test]
     fn model_capability_is_a_narrow_projection_of_existing_helpers() {
         let _lock = crate::test_env_lock();
-        let _gate = EnvVarGuard::set(NON_CLAUDE_ADAPTERS_ENV, Some("1"));
+        let _gate = EnvVarGuard::set(EXPERIMENTAL_PROVIDERS_ENV, Some("1"));
         let _override = EnvVarGuard::set(MODEL_CONTEXT_WINDOWS_ENV, None);
 
         for model in ["opus", "gpt-5.5", "gemini-flash", "grok", "unknown-model"] {

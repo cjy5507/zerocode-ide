@@ -515,7 +515,7 @@ mod tests {
         let env = crate::tests::env_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let config_home = ConfigHome::empty(&env);
         let _keys = [
-            Var::set(&env, api::NON_CLAUDE_ADAPTERS_ENV, "1"),
+            Var::set(&env, api::EXPERIMENTAL_PROVIDERS_ENV, "1"),
             Var::set(&env, "OPENAI_API_KEY", "test-key"),
             Var::set(&env, "GOOGLE_API_KEY", "test-key"),
             Var::unset(&env, "OPENAI_BASE_URL"),

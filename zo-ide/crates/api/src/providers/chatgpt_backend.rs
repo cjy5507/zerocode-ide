@@ -542,11 +542,7 @@ fn turn_final_reasoning_replay(message: &InputMessage) -> Option<Vec<Value>> {
         .cloned()
 }
 
-/// Translate one zo message into zero or more Responses `input` items.
-///
-/// Assistant turns split into `message` items (text) and `function_call` items
-/// (tool calls); user turns become `message` items (text/images) and
-/// `function_call_output` items (tool results).
+/// The assistant part of [`append_input_items`].
 ///
 /// Reasoning replay is *append-only*: every tool call whose reasoning items
 /// are still available (message-attached field first, session-scoped cache
@@ -639,20 +635,6 @@ fn append_assistant_input_items(input: &mut Vec<Value>, message: &InputMessage, 
 /// Assistant turns split into `message` items (text) and `function_call` items
 /// (tool calls); user turns become `message` items (text/images) and
 /// `function_call_output` items (tool results).
-///
-/// Reasoning replay is *append-only*: every tool call whose reasoning items
-/// are still available (message-attached field first, session-scoped cache
-/// fallback second) replays them, as does the turn-final group before the
-/// closing assistant `message`, with no recency window or anchor. Any
-/// deterministic bound expressed in this layer must eventually *drop* replay
-/// items from an old message as the history grows, and that drop is a
-/// mid-history mutation that invalidates the provider's prefix cache for the
-/// whole suffix — the previous stride-16 staircase anchor re-billed the last
-/// 1–2 strides of transcript on every jump (observed live 07-20: warm sol
-/// requests re-sending 60–100k uncached at each anchor advance). Replay
-/// volume is bounded upstream instead: the runtime's compaction band rewrites
-/// the history — dropping summarized messages and their attached replay with
-/// them — at exactly the moments the prefix cache is invalidated anyway.
 fn append_input_items(
     input: &mut Vec<Value>,
     message: &InputMessage,

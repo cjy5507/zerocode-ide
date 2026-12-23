@@ -548,7 +548,7 @@ fn a_machine_with_no_login<'held>(
         Var::unset(env, "ANTHROPIC_API_KEY"),
         Var::unset(env, "ANTHROPIC_AUTH_TOKEN"),
         Var::unset(env, "GOOGLE_APPLICATION_CREDENTIALS"),
-        Var::set(env, api::NON_CLAUDE_ADAPTERS_ENV, "1"),
+        Var::set(env, api::EXPERIMENTAL_PROVIDERS_ENV, "1"),
         Var::set(env, "OPENAI_API_KEY", "test-key"),
         Var::set(env, "GOOGLE_API_KEY", "test-key"),
         Var::set(env, "XAI_API_KEY", "test-key"),

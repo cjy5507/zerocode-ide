@@ -136,7 +136,7 @@ fn child(endpoint: &Endpoint, home: &Path, mode: &str) -> String {
         .env("ZO_DISABLE_KEYCHAIN", "1")
         .env("ZO_DISABLE_MODEL_DISCOVERY", "1")
         .env("ZEROCODE_SECOND_BRAIN", "off")
-        .env("ZO_EXPERIMENTAL_PROVIDER_ADAPTERS", "1")
+        .env("ZO_EXPERIMENTAL_PROVIDERS", "1")
         .env("ZO_CAPABILITY_SCENE", mode)
         .env("ZO_CAPABILITY_ENDPOINT", &endpoint.url)
         .env(api::CUSTOM_PROVIDERS_ENV, if mode.starts_with("prefix-") { "[]".to_string() } else {
