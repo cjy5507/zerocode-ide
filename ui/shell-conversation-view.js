@@ -1035,7 +1035,8 @@ function standChatPlace(list) {
   const state = chatFollowState(list);
   state.placed = true;
   const place = list.__run?.chatPlace ?? null;
-  const row = place === null ? null : list.querySelector(`:scope > [data-turn="${place.turn}"]`);
+  const row = place === null ? null
+    : place.turn === undefined ? list.__report : list.querySelector(`:scope > [data-turn="${place.turn}"]`);
   if (row) {
     state.away = true;
     list.scrollTop += row.getBoundingClientRect().top - list.getBoundingClientRect().top - place.offset;
@@ -1056,12 +1057,12 @@ function standChatPlace(list) {
 
 /* The row a reader who left the foot is reading — the first under the list's
  * top, a person's long words too now that they no longer stick there
- * (t-81786 r1 P3-6) — and how far under the top it stands; null while the list
- * follows its foot. */
+ * (t-81786 r1 P3-6), or a finished helper's report, which is no turn of its own
+ * — and how far under the top it stands; null while the list follows its foot. */
 function chatReading(list) {
   if (!chatAway(list)) return null;
   const top = list.getBoundingClientRect().top;
-  for (const row of list.querySelectorAll(":scope > [data-turn]")) {
+  for (const row of list.querySelectorAll(":scope > :is([data-turn], .helper-report)")) {
     const box = row.getBoundingClientRect();
     if (box.bottom > top) return { row, offset: box.top - top };
   }
@@ -1081,12 +1082,20 @@ function noteChatReading(list, state) {
   const top = list.getBoundingClientRect().top;
   const inSight = (nodes) => [...nodes].find((node) => node.getBoundingClientRect().bottom > top);
   let node = null;
-  let next = inSight(list.querySelectorAll(":scope > [data-turn]"));
+  let next = inSight(list.querySelectorAll(":scope > :is([data-turn], .helper-report)"));
   while (next) {
     node = next;
     next = node.getBoundingClientRect().top < top ? inSight(node.children) : null;
   }
   if (node) state.reading = { node, offset: node.getBoundingClientRect().top - top };
+}
+
+/* The page took its reader to changes they asked for: what stands under the list's top now is what they read, and a list
+ * taken off its foot follows it no more. */
+function readFromHere(list) {
+  const state = chatFollowState(list);
+  if (chatFootGap(list) >= CHAT_FOLLOW.slack) state.away = true;
+  noteChatReading(list, state);
 }
 
 /* And the list stood there again: its words wrap anew at another width, and the same offset is other words (a column
@@ -5173,6 +5182,7 @@ function showOpenedResult(list, node, follow) {
   }
   const under = rows.bottom - foot;
   if (under > 0) list.scrollTop += Math.min(under, Math.max(0, room));
+  readFromHere(list);
 }
 
 /* The card under `row`'s answer: stood when its turn changed a file or ran a
@@ -5240,8 +5250,8 @@ function showAnswerResult(list, answer) {
   // card's head comes a step under its top, by the list's own scroll.
   const step = parseFloat(getComputedStyle(card).marginTop) || 0;
   list.scrollTop += card.getBoundingClientRect().top - list.getBoundingClientRect().top - step;
-  // What was read before is left for this card: the panel's narrower list does not go back to it.
-  chatFollowState(list).reading = null;
+  // The card is what is read from here on, at the width the panel leaves the list and at the one it gives back.
+  readFromHere(list);
   (beside ?? card).querySelector(".chat-result-file")?.focus({ preventScroll: true });
   return card;
 }

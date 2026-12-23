@@ -107,6 +107,7 @@ const settle = (page) => page.evaluate(async () => {
 
 export async function testConversationBeside(browser, origin, ok) {
   await testChangesFarFromReading(browser, origin, ok);
+  await testChangesOpenedAtTheFoot(browser, origin, ok);
   const { page, faults } = await openWindowTestPage(browser, origin, WIDE);
   try {
     await openAfterScene(page);
@@ -418,12 +419,54 @@ export async function testChangesFarFromReading(browser, origin, ok) {
       await rest();
       const from = Math.round(chatFootGap(list));
       const card = showAnswerResult(list, list.__run.helper.turns.find((turn) => turn.text === "문서 제목을 정리했습니다."));
+      const under = () => Math.round(card.getBoundingClientRect().top - list.getBoundingClientRect().top);
       await rest();
-      return { from, panels: document.querySelectorAll(".pane-chat .chat-beside").length,
-        under: Math.round(card.getBoundingClientRect().top - list.getBoundingClientRect().top), room: list.clientHeight };
+      const seen = { from, panels: document.querySelectorAll(".pane-chat .chat-beside").length, under: under(), room: list.clientHeight };
+      document.querySelector(".pane-chat .chat-beside-close").click();
+      await rest();
+      return { ...seen, closed: { panels: document.querySelectorAll(".pane-chat .chat-beside").length, under: under() } };
     });
     ok("beside: the changes of an answer far from what is being read bring that answer's card into sight as the panel opens",
       seen.from > 500 && seen.panels === 1 && seen.under >= 0 && seen.under < seen.room / 2, JSON.stringify(seen));
+    ok("beside: that card stays where it is read when the panel closes",
+      seen.closed.panels === 0 && Math.abs(seen.closed.under - seen.under) <= 2, JSON.stringify(seen));
     ok("beside: going to a far answer raises no page errors", faults.length === 0, faults.join("\n"));
   } finally { await page.close(); }
+}
+
+/* Changes longer than the view, opened in the card by a reader at the foot of the conversation — all of them, or one
+ * file's — are what they read from then on: the page growing narrower does not take them back to the foot. */
+export async function testChangesOpenedAtTheFoot(browser, origin, ok) {
+  for (const way of ["every file", "one file"]) {
+    const { page, faults } = await openWindowTestPage(browser, origin, { context: { viewport: NARROW } });
+    try {
+      const lines = Array.from({ length: 160 }, (_, at) => ({ kind: "add", text: `let line_${at} = ${at};` }));
+      const long = [
+        { role: "user", text: "줄이 많은 파일을 더해 줘." },
+        { role: "tool", text: "Edit src/long.rs", tool: { call_id: "long", name: "Edit", kind: "edit", input: "src/long.rs", file: { path: "src/long.rs" }, edits: [{ path: "src/long.rs", lines }] } },
+        { role: "tool_result", text: "updated", tool: { call_id: "long", is_error: false } },
+        { role: "assistant", text: "긴 파일을 더했습니다." },
+      ].map((turn, at) => ({ ...turn, message_index: afterTurns.length + at, session_id: "after-session" }));
+      await openPaneConversation(page, [...afterTurns, ...long]);
+      await settle(page);
+      const seen = await page.evaluate(async (way) => {
+        const host = document.querySelector(".pane-chat");
+        const list = host.querySelector(".helper-turns");
+        const rest = async () => { for (let beat = 0; beat < 4; beat += 1) await window.__PAINTED__(); };
+        const line = () => [...list.querySelectorAll(".chat-result-file")].at(-1);
+        const at = () => ({ foot: Math.round(chatFootGap(list)), under: Math.round(line().getBoundingClientRect().top - list.getBoundingClientRect().top) });
+        const before = at();
+        if (way === "one file") line().click();
+        else showAnswerResult(list, list.__run.helper.turns.findLast((turn) => turn.role === "assistant"));
+        await rest();
+        const opened = at();
+        host.style.width = `${host.clientWidth - 60}px`;
+        await rest();
+        return { before, opened, narrower: at() };
+      }, way);
+      ok(`the changes of ${way} opened at the foot stay under the reader's eyes when the page grows narrower`,
+        seen.before.foot <= 2 && seen.opened.foot > 500 && Math.abs(seen.narrower.under - seen.opened.under) <= 2, JSON.stringify(seen));
+      ok(`opening the changes of ${way} at the foot raises no page errors`, faults.length === 0, faults.join("\n"));
+    } finally { await page.close(); }
+  }
 }
