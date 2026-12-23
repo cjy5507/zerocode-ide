@@ -184,7 +184,7 @@ zo가 값싼 모델에 맡기는 일 가운데 둘은 세션이 쓰는 공급자
   - `smart.policy`: 사람이 `classic`이면 저장소의 다른 값은 빠진다.
   - `modelRouter`의 사람의 고정 · 선택자: 저장소가 같은 역할을 `"mode": "auto"` · `"deleted"`나 다른 모델로 적어도, `modelRouter` · `roles`를 객체가 아닌 값으로 적어도 사람의 것이 선다.
   - 저장소의 고정으로 정해진 도우미의 경로는 `routeSource`에 `repository-pin`으로 적히고, 사람의 고정처럼 구현 도우미의 「오케스트레이션 예약 모델」 거절을 건너뛰지 않는다. 작업 폴더와 위 폴더의 `.zo/agents/<이름>.md`(커밋 여부와 상관없이)가 적은 `model:`도 사람의 고정으로 치지 않는다 — 사람의 정의는 `~/.zo/agents`에 둔다.
-  - Jev 기능마다의 설정값(`smart.jevPatchReview` 등 — 나뉘기 전 기능의 값 · 저장된 내장 결정 포함)과 스위치 `smart.jev.enabled`: 사람의 문서로 읽은 것보다 더 가지 못한다(`off` < `shadow` < `auto` < `on`).
+  - Jev 기능마다의 설정값(`smart.jevCommandGuard` 등 — 나뉘기 전 기능의 값 · 저장된 내장 결정 포함)과 스위치 `smart.jev.enabled`: 사람의 문서로 읽은 것보다 더 가지 못한다(`off` < `shadow` < `auto` < `on`).
   - `cache.refresh`: 사람이 끈 것을 저장소가 켜지 못한다.
   - `cache.anchorTtl`(캐시를 쓰는 값이 달라짐)과 `smart.judgmentProvider`(Jev 판정을 믿을 수 있는지): 저장소의 값은 읽지 않는다.
 

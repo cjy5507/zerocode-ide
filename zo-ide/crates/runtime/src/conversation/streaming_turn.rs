@@ -4013,11 +4013,9 @@ where
         }
         // The files its own tool wrote, before any hook speaks (t-132606).
         self.note_file_writes(&told_name, &output, is_error);
-        // The patch review seat reads the tool's own envelope, so it is kept
-        // before any hook merges text into it (t-6203).
-        let reviewed = (!is_error && self.reviews_edits_of(&told_name)).then(|| output.clone());
-        // So does the text guard, for a block a file read, a web tool, the
-        // window's browser or an MCP tool handed back (t-6348).
+        // The text guard reads the tool's own envelope, so a block a file read,
+        // a web tool, the window's browser or an MCP tool handed back goes to
+        // it before any hook merges text into it (t-6348).
         let mut text_asked = self.text_guard_ask(&p.tool_use_id, &told_name, &output, is_error);
         if options.notify_slow {
             crate::notifications::notify_if_slow(
@@ -4121,12 +4119,6 @@ where
             is_error,
             batch_hard_stops,
         );
-        // The patch review seat's line, model-facing only and last: a hook
-        // that failed the result took the patch with it.
-        if let Some(pristine) = reviewed.filter(|_| !is_error) {
-            let note = self.reviewed_edit_note(&p.tool_use_id, &told_name, &pristine).await;
-            output = super::guarded_tool::with_note(output, note);
-        }
         // The tool guards' fence and lines, model-facing only (t-6348).
         output = self
             .guarded_result(&p.tool_use_id, &told_name, text_asked, output, is_error)

@@ -1986,7 +1986,7 @@ pub fn unified_diff(hunks: &[StructuredPatchHunk]) -> String {
 /// nothing after it.
 ///
 /// What the model reads is not always the tool's own bytes: a hook's context,
-/// a repetition notice or the patch review's note (t-6203) is appended after
+/// a repetition notice or a guard's line (t-6348) is appended after
 /// the envelope, on the model-facing copy, and a reader that parsed the whole
 /// output strictly read such an edit as no edit at all — a verified-state
 /// ledger that never heard of it, a trace that never listed the file. Every

@@ -8,10 +8,9 @@
 //! and what an acting guard's answer does to a result are the runtime's
 //! (`runtime::tool_guard`). This file owns what running them needs: the two
 //! settings, the one road both take to the door and the wire, the rows, the
-//! books of calls waiting on their hindsight, and the label rows — the shape of
-//! the patch review next door, so a reader of one can read the other. What the
-//! two guards differ in is declared once each ([`Guard`]); everything else is
-//! one code path.
+//! books of calls waiting on their hindsight, and the label rows. What the two
+//! guards differ in is declared once each ([`Guard`]); everything else is one
+//! code path.
 //!
 //! # Recording never waits
 //!

@@ -1820,11 +1820,11 @@ mod tests {
     }
 
     /// What the conversation writes after a result leaves the result's view as
-    /// short as it was. With a review's line after it, a created file went back
-    /// to the model whole: 9,146 tokens where 64 say the same (2026-12-23).
+    /// short as it was. With one line after it, a created file went back to the
+    /// model whole: 9,146 tokens where 64 say the same (2026-12-23).
     #[test]
     fn a_line_after_a_result_leaves_its_view_as_it_was() {
-        let line = "\n\n[zo:patch-review] check the second hunk";
+        let line = "\n\n[zo:command-guard] this command deletes 3 files";
         let new_file = "fn added() {}\n".repeat(40);
         let patch = serde_json::json!([{
             "oldStart": 1, "oldLines": 1, "newStart": 1, "newLines": 1, "lines": ["-let a = 1;", "+let a = 2;"],

@@ -1996,7 +1996,6 @@ impl PlainSession {
         if cancelled {
             let _ = tools::note_recall_read(&self.cwd, &attempt, true);
             let _ = tools::note_compaction_reread(&self.cwd, None);
-            let _ = tools::note_patch_review_turn(&self.cwd, None);
             // A turn the person stopped stops the commands it ran (t-6348).
             let _ = tools::note_tool_guard_turn(&self.cwd, &inner.session().session_id, None);
             return;
@@ -2017,9 +2016,6 @@ impl PlainSession {
         // And the compaction seat's: whether a block a compaction dropped was
         // read again inside its window (t-6039).
         let _ = tools::note_compaction_reread(&self.cwd, Some(&messages[from..]));
-        // And the patch review seat's: whether a patch's lines were edited
-        // again, or a check ran green after the turn's last edit (t-6203).
-        let _ = tools::note_patch_review_turn(&self.cwd, Some(&messages[from..]));
         // And the tool guards': what became of each guarded command, and
         // whether the next step carried out a guarded text (t-6348).
         let _ = tools::note_tool_guard_turn(&self.cwd, &inner.session().session_id, Some(&messages[from..]));

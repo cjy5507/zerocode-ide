@@ -30,11 +30,25 @@ def load_picker(name: str, path: Path):
 
 _TOOLS = Path(__file__).resolve().parents[1]
 picker = load_picker("file_pick_compaction_replay_seed", _TOOLS / "compaction-replay" / "seed.py")
-patch_picker = load_picker("file_pick_patch_review_replay_seed", _TOOLS / "patch-review-replay" / "seed.py")
 session_picker = load_picker("file_pick_mention_replay_seed", _TOOLS / "mention-rerank-replay" / "seed.py")
 
 SEED_LOOKBACK_DAYS = 7
-EDIT_TOOL = patch_picker.is_edit
+
+# `EDIT_RESULT_TOOL_NAMES` in `zo-ide/crates/runtime/src/compact/mod.rs`: the
+# tools whose result records a file mutation.
+EDIT_RESULT_TOOL_NAMES = ("Edit", "MultiEdit", "Write", "NotebookEdit", "edit_file", "write_file")
+
+# `EDIT_RESULT_TOOL_LEAF_VERBS` in the same file: a namespaced tool
+# (`mcp__<server>__write_file`) whose leaf is one of these is a mutation too.
+EDIT_RESULT_TOOL_LEAF_VERBS = ("write_file", "edit_file")
+
+
+def is_edit(tool_name: str) -> bool:
+    """The runtime's `is_edit_result_tool`, as a count needs it."""
+    if tool_name in EDIT_RESULT_TOOL_NAMES:
+        return True
+    leaf = tool_name.rsplit("__", 1)[-1]
+    return leaf != tool_name and leaf in EDIT_RESULT_TOOL_LEAF_VERBS
 
 
 def started_at_ms(path: Path) -> int | None:
@@ -60,7 +74,7 @@ def describe(path: Path, cwd: Path) -> dict | None:
             if (
                 block.get("type") == "tool_result"
                 and not block.get("is_error")
-                and EDIT_TOOL(block.get("tool_name") or "")
+                and is_edit(block.get("tool_name") or "")
             ):
                 edit_results += 1
     if edit_results == 0:

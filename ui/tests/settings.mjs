@@ -189,7 +189,6 @@ const JEV_SEATS = Object.freeze([
   Object.freeze({ id: "mention_rerank", setting: "jevMentionRerank", modes: "off shadow on auto" }),
   Object.freeze({ id: "branching", setting: "jevBranching", modes: "off shadow on auto" }),
   Object.freeze({ id: "challenger", setting: "jevChallenger", modes: "off shadow on auto" }),
-  Object.freeze({ id: "patch_review", setting: "jevPatchReview", modes: "off shadow on auto" }),
   Object.freeze({ id: "claim", setting: "jevClaimCheck", modes: "off shadow on auto" }),
   Object.freeze({ id: "vault_pairs", setting: "jevVaultPairs", modes: "off shadow on" }),
   Object.freeze({ id: "file_pick", setting: "jevFilePick", modes: "off shadow on auto" }),
@@ -10849,7 +10848,7 @@ await test("Jev를 켜면 카드가 기능마다 적용 중인지, 기록 중이
         numbers("summon_difficulty", { stand: "applying", applies: true, verdict: { verdict: "keep", line: null }, judged: judged(12, 53), week: { ...tally(12), applied: 5 } }),
         numbers("notify", { week: refusedForConsent, today: refusedForConsent }),
         // Unregistered: summary rows exist, but unregistered features are omitted.
-        numbers("patch_review", { week: tally(2) }),
+        numbers("command_guard", { week: tally(2) }),
       ],
     };
     const summaryAt = backend.count("A", "jev_summary");

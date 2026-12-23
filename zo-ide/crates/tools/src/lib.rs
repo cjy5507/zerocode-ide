@@ -136,9 +136,6 @@ pub use misc_tools::{
     note_project_rule_turn, pending_project_rule_advice, project_rule_advice_delivered,
     judge_vault_pairs, mark_vault_pair, recorded_vault_pair_proposals,
     PairJudgment, PairLabel, PairRun,
-    jev_patch_review_mode_from, note_patch_review_turn, patch_review_path, PatchReviewJudge,
-    PatchReviewLabelRow, PatchReviewRow, JEV_PATCH_REVIEW_SETTING, PATCH_REVIEW_DEADLINE,
-    PATCH_REVIEW_FILE, PATCH_REVIEW_OUTCOME_ANSWERED,
 };
 pub use misc_tools::{
     file_pick_path, jev_file_pick_mode_from, note_file_pick_turn, FilePickJudge,

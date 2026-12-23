@@ -7,7 +7,7 @@
 //! what a seat is handed, and applies what an acting guard hands back. The
 //! questions, the door, the wire, the rows, the labels and the judge are the
 //! tools crate's (`smart_router::tool_guard`); the runtime reaches them through
-//! the [`ToolGuardSeat`] a host installs, as it reaches the patch review.
+//! the [`ToolGuardSeat`] a host installs.
 //!
 //! # Nothing gets worse for asking
 //!

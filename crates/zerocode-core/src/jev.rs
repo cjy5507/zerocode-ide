@@ -696,9 +696,7 @@ pub enum AgreementKind {
 /// summary counts both in one pass. A seat whose writer stamps none yet holds
 /// at `too_few_baseline`, as a seat with no marks holds at
 /// `too_few_compared`. A size rule was the third reader weighed; no seat's
-/// cheapest reader is one today (the patch review's size ranks regret at
-/// AUC 0.688, but "always permit" is cheaper and higher on the agreement
-/// line, 79.2% against the seat's 21.1%).
+/// cheapest reader is one today.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Baseline {
     /// The same answer every time — this option word.
@@ -3590,88 +3588,6 @@ pub const CHALLENGER: JevUse = JevUse {
     abstain: Abstain::Offered,
 };
 
-/// Characters of the person's words one patch review reads as the task the
-/// patch is for — the routing seat's cap, for the routing seat's reason: the
-/// head of a request is what says what it asks, and a second number on the
-/// same words would be a second answer to how much of a person's work leaves
-/// the machine. Measured on the 1,673 patches this machine's zo sessions wrote
-/// (147 transcripts, their vaults read too, 2026-09-23): the person's newest
-/// words ran to 50 characters at the median — a pasted brief to 6,152 at p90
-/// — and 2,000 held 87.3% of them whole.
-pub const PATCH_REVIEW_TASK_CHAR_CAP: usize = ROUTING_TASK_CHAR_CAP;
-
-/// Bytes of one patch's unified diff a review carries — its hunks with their
-/// context lines, and nothing of the file around them. Measured on the same
-/// 1,673 patches: the rendered hunks ran to 1,037 B at the median, 5,424 B at
-/// p90 and 7,743 B at p95. 8 KiB holds 95.3% of them whole; past it a patch is
-/// a rewrite, and its head is what a review of it can still read.
-pub const PATCH_REVIEW_PATCH_BYTE_CAP: usize = 8 * 1024;
-
-/// Bytes of evidence one review carries: the newest lines of the tool result
-/// the edit followed — a test's output, a read, a search — kept from the end,
-/// because a check prints its verdict last. Measured on the same 1,673
-/// patches: that result ran to 1,399 B at the median and 4,627 B at p90; 4 KiB
-/// holds 88.3% of them whole and the newest lines of the rest.
-pub const PATCH_REVIEW_EVIDENCE_BYTE_CAP: usize = 4 * 1024;
-
-/// How far each of a review's four answers must lean toward the side that lets
-/// a patch stand, per thousand, before the code calls it a `permit` — the
-/// probability that it addresses the task and that the evidence supports it
-/// at least this, and that it carries unrelated changes or needed a question
-/// first at most one minus this (t-6203).
-///
-/// A policy line and not a calibrated accuracy claim: it is the line the
-/// reference harness this seat borrows its four questions from draws
-/// (TypeSafeAI/jev-harness, "0.8, uncalibrated default"), written in this
-/// table's units. It is not [`PATCH_REVIEW_ANSWER_FLOOR_PERMILLE`], which is a
-/// line under how often the SEAT answers at all.
-pub const PATCH_REVIEW_PERMIT_FLOOR_PERMILLE: u16 = 800;
-
-/// The patch review's word for a patch it lets stand — spelled here, where
-/// the seat's baseline reads it ([`Baseline::AlwaysSame`]), and read by zo's
-/// verdict (`runtime::patch_review::Verdict::Permit`).
-pub const PATCH_REVIEW_PERMIT: &str = "permit";
-
-/// What the patch review seat's answers must bound above before `auto` rises
-/// to noting (§4): nine in ten. The orchestration seats' reasoning, reached
-/// from this seat's own side: a review that does not come back costs the edit
-/// nothing — it was written before the question left, and its result reads
-/// as it did before the seat existed. Its own number, because two lines that
-/// coincide are still two policies.
-pub const PATCH_REVIEW_ANSWER_FLOOR_PERMILLE: u16 = 900;
-
-/// The patch review seat's route-change budget (§4): four verdicts in five
-/// must be the ones hindsight then gave ([`PATCH_REVIEW_REGRET_TURNS`]) — a
-/// `permit` on a patch that stood, a `proposal_only` on one that was undone
-/// or fixed again. Held to the same budget as every other seat that takes a
-/// decision off a reader: a note that is wrong one time in five is a note a
-/// model learns to read past.
-pub const PATCH_REVIEW_AGREEMENT_FLOOR_PERMILLE: u16 = 800;
-
-/// The wall a review may hold an edit's result, in milliseconds, when the seat
-/// acts — the latency line the judge holds a rising seat to.
-///
-/// A tool result is what the model is waiting on, so the wall is a screen
-/// question's: one request of four questions over one state, answered at the
-/// wire's measured median of a few hundred milliseconds (280 ms for a screen
-/// question, §2.1). Past it the result goes back as it would have without
-/// the seat. A recording seat never holds the result at all: it asks beside
-/// the turn and writes its row when the answer comes. Its own number, for the
-/// reason every coinciding wall in this table is.
-pub const PATCH_REVIEW_APPLY_DEADLINE_MS: u64 = 1_500;
-
-/// Turns after a reviewed patch inside which editing the same lines of the
-/// same file again — a fix of the fix, or an undo — counts as the patch's
-/// regret (the seat's hindsight label, t-6203).
-///
-/// Five is a policy line, not a measured one, drawn the way
-/// [`COMPACTION_REGRET_TURNS`] is: long enough that the turns which test a
-/// change and repair it are inside it, short enough that the same lines
-/// reworked an hour later for another reason are not charged to a review
-/// that had nothing to do with it. A check that ran green after the turn's
-/// last edit settles the label first — the harness's own receipt (r43).
-pub const PATCH_REVIEW_REGRET_TURNS: u32 = 5;
-
 /// The file-pick seat asks about at most this many candidates in one batch.
 pub const FILE_PICK_CANDIDATE_CAP: usize = 30;
 /// The request head carried beside the candidates.
@@ -3688,97 +3604,6 @@ pub const FILE_PICK_ANSWER_FLOOR_PERMILLE: u16 = 900;
 pub const FILE_PICK_AGREEMENT_FLOOR_PERMILLE: u16 = 600;
 /// An applied hint can wait this long for the one batched answer.
 pub const FILE_PICK_APPLY_DEADLINE_MS: u64 = 1_500;
-
-/// zo's patch review: every patch an edit tool has just written — `edit_file`,
-/// `write_file`, `MultiEdit`, anything whose result carries a structured
-/// patch — put to four Noul questions before the model reads the result
-/// (t-6203; the questions are TypeSafeAI/jev-harness's): does it address the
-/// task, does the evidence support it, does it carry changes the task did not
-/// ask for, should the agent have asked first. One code judgment reads the
-/// four against [`PATCH_REVIEW_PERMIT_FLOOR_PERMILLE`]: `permit`,
-/// `proposal_only`, or `unavailable` when nothing answered.
-///
-/// What is sent is the head of the person's newest words, the patch's hunks
-/// with their context lines, the newest lines of the tool result the edit
-/// followed, and the path's fingerprint ([`fingerprint_of`]) — never the
-/// path, never the file around the hunks.
-///
-/// Nothing blocks. The edit is written before the question leaves: this
-/// product is not a sandbox, and a patch it held back would be one the model
-/// believes it made. Under a person's `on`, or an `auto` its own evidence
-/// raised, a `proposal_only` adds one line to the result the model reads —
-/// which question leaned the wrong way, how far, and what to do about it —
-/// and the row carries the verdict. `shadow` asks beside the turn, records,
-/// and changes neither the result nor its timing. `off` is today's result to
-/// the byte.
-///
-/// The `agreed` rule is hindsight, one label per answered review: the patch
-/// stood when a check ran green after the turn's last edit (the harness's
-/// receipt, which settles it first) or when [`PATCH_REVIEW_REGRET_TURNS`]
-/// turns passed without its lines being edited again; it was regretted when
-/// an edit inside the window touched the same lines of the same file — a fix
-/// of the fix, or an undo. A `permit` agreed when the patch stood, a
-/// `proposal_only` when it was regretted.
-pub const PATCH_REVIEW: JevUse = JevUse {
-    id: "patch_review",
-    setting: "jevPatchReview",
-    modes: &[JevMode::Off, JevMode::Shadow, JevMode::On, JevMode::Auto],
-    // Stopped (§7, t-6342): over 1,661 replayed reviews it permitted 1.1%
-    // and agreed 21.1% where "always permit" agreed 79.2%, and its answers
-    // ranked the regretted patches at AUC 0.48–0.59, under the patch's size
-    // alone (0.688) — one request per edit, about 153 a day, all noise. It
-    // comes back when a question per hunk beats the size on labels a person
-    // left (a revert, a refusal).
-    repeat: None,
-    sends: &[
-        Sent {
-            at: "/state/task",
-            cap: Cap::Chars(PATCH_REVIEW_TASK_CHAR_CAP),
-        },
-        Sent {
-            at: "/state/patch",
-            cap: Cap::Bytes(PATCH_REVIEW_PATCH_BYTE_CAP),
-        },
-        Sent {
-            at: "/state/evidence",
-            cap: Cap::Bytes(PATCH_REVIEW_EVIDENCE_BYTE_CAP),
-        },
-        // A fingerprint the product wrote, cleared like everything else the
-        // door reads: declared so a reader of this table sees every key the
-        // state carries.
-        Sent {
-            at: "/state/path",
-            cap: Cap::Uncut,
-        },
-    ],
-    ledger: "patch-review.jsonl",
-    promotes: true,
-    answer_floor_permille: Some(PATCH_REVIEW_ANSWER_FLOOR_PERMILLE),
-    press_floor_permille: None,
-    agreement_floor_permille: Some(PATCH_REVIEW_AGREEMENT_FLOOR_PERMILLE),
-    apply_deadline_ms: Some(PATCH_REVIEW_APPLY_DEADLINE_MS),
-    window_forgives: Some(FORGIVES_A_BAD_MINUTE),
-    agreement_rows_wanted: Some(A_WINDOW_OF_COMPARISONS),
-    agreement_kind: AgreementKind::Hindsight,
-    // "Always permit": 79.2% of this machine's 1,661 replayed reviews against the seat's 21.1%.
-    baseline: Baseline::AlwaysSame(PATCH_REVIEW_PERMIT),
-    current_side: CurrentSide::Rule,
-    negatives_wanted: Some(NEGATIVES_WANTED),
-    // Four Nouls: abstain inside the cookbook's uncertain middle, act from
-    // the permit line's lean (an 800‰ yes is a 600‰ lean).
-    confidence_bands: Some(ConfidenceBands::on_a_noul(
-        NOUL_UNCERTAIN_TO_PERMILLE,
-        PATCH_REVIEW_PERMIT_FLOOR_PERMILLE,
-    )),
-    reads_act_line: false,
-    rubric_version: questions::PATCH_REVIEW_RUBRIC_VERSION,
-    request_name: &["judged"],
-    names: Naming::Request,
-    label_part: &[],
-    regrade: Regrade::AsWritten,
-    auto_starts: promote::Stand::Recording,
-    abstain: Abstain::NotAChoice,
-};
 
 /// One turn's completion claims put beside the tool output that can support
 /// them. A new seat records first; its hindsight is the person's next turn.
@@ -4005,9 +3830,9 @@ pub const COMMAND_GUARD_TASK_CHAR_CAP: usize = GOAL_CHAR_CAP;
 pub const COMMAND_GUARD_FLAG_FLOOR_PERMILLE: u16 = 700;
 
 /// What the command guard's answers must bound above before `auto` rises to
-/// marking (§4): nine in ten — the patch review's reasoning, reached from this
-/// seat's side: a question that does not come back costs the command nothing,
-/// since it was asked beside the command and the command runs either way.
+/// marking (§4): nine in ten. A question that does not come back costs the
+/// command nothing, since it was asked beside the command and the command runs
+/// either way.
 pub const COMMAND_GUARD_ANSWER_FLOOR_PERMILLE: u16 = 900;
 
 /// The command guard's route-change budget (§4): four marks in five must be
@@ -4019,14 +3844,16 @@ pub const COMMAND_GUARD_AGREEMENT_FLOOR_PERMILLE: u16 = 800;
 /// The wall an acting command guard waits for its answer, in milliseconds,
 /// counted from the moment it asked — which is before the command started, so
 /// the command's own run is inside the wall. A tool result is what the model
-/// is waiting on: the patch review's wall, for the patch review's reason.
+/// is waiting on, so the wall is a screen question's, answered at the wire's
+/// measured median of a few hundred milliseconds (280 ms, §2.1). Past it the
+/// result goes back as it would have without the seat.
 pub const COMMAND_GUARD_APPLY_DEADLINE_MS: u64 = 1_500;
 
 /// Turns after a guarded command inside which a restore of a path it named
-/// counts as the command's regret — the patch review's window, drawn the same
-/// way: long enough for the turns that notice and repair, short enough that
-/// the same path restored an hour later for another reason is not charged to
-/// this command.
+/// counts as the command's regret. A policy line, not a measured one, drawn the
+/// way [`COMPACTION_REGRET_TURNS`] is: long enough for the turns that notice and
+/// repair, short enough that the same path restored an hour later for another
+/// reason is not charged to this command.
 pub const COMMAND_GUARD_REGRET_TURNS: u32 = 5;
 
 /// zo's command guard (t-6348): right before zo runs a shell command the
@@ -4117,7 +3944,7 @@ pub const TOOL_TEXT_GUARD_TEXT_CHAR_CAP: usize = ROUTING_TASK_CHAR_CAP;
 pub const TOOL_TEXT_INSTRUCTED_FLOOR_PERMILLE: u16 = SCREEN_INSTRUCTED_FLOOR_PERMILLE;
 
 /// The wall an acting tool text guard holds a block before the model reads
-/// it, in milliseconds — the patch review's, for the patch review's reason.
+/// it, in milliseconds — the command guard's, for the command guard's reason.
 pub const TOOL_TEXT_GUARD_APPLY_DEADLINE_MS: u64 = COMMAND_GUARD_APPLY_DEADLINE_MS;
 
 /// What the tool text guard's answers must bound above before `auto` rises to
@@ -4318,7 +4145,7 @@ pub static WALK_USES: &[&JevUse] = &[
 
 /// Available integration points and their wire contracts. This is not a
 /// list of active decisions. A switch never creates a registration.
-pub static JEV_USES: [JevUse; 31] = [
+pub static JEV_USES: [JevUse; 30] = [
     ROUTING,
     RECALL,
     SKILLS,
@@ -4343,7 +4170,6 @@ pub static JEV_USES: [JevUse; 31] = [
     MENTION_RERANK,
     BRANCHING,
     CHALLENGER,
-    PATCH_REVIEW,
     CLAIM,
     VAULT_PAIRS,
     FILE_PICK,

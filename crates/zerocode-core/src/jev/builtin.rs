@@ -566,7 +566,6 @@ mod tests {
             "mention_rerank",
             "branching",
             "challenger",
-            "patch_review",
             "claim",
             "vault_pairs",
             "file_pick",
@@ -574,14 +573,15 @@ mod tests {
             "tool_text_guard",
             "reflex_decide",
         ];
-        // Seats taken out of the table (t-146298), by id and settings word: a
-        // mark and a mode word the person saved on one stay in the settings,
+        // Seats taken out of the table (t-146298 on), by id and settings word:
+        // a mark and a mode word the person saved on one stay in the settings,
         // read as nothing, and move no other seat.
         let retired = [
             ("browser_read", "jevBrowserRead"),
             ("judgment_cache", "jevJudgmentCache"),
             ("mail_triage", "jevMailTriage"),
             ("model_tiers", "jevModelTiers"),
+            ("patch_review", "jevPatchReview"),
         ];
         let deleted: serde_json::Map<String, Value> = ids
             .iter()

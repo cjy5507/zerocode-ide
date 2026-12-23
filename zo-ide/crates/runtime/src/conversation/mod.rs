@@ -21,7 +21,6 @@ mod helpers;
 mod overflow_recovery;
 mod reminders;
 mod repetition;
-mod reviewed_edit;
 mod guarded_tool;
 mod step_effort;
 mod streaming;
@@ -105,7 +104,6 @@ use decision_core::{decide_turn_continuity, TurnContinuity, TurnStopSignal};
 // turn loops call to classify a tool batch. `note_verify_treadmill` (the counter
 // + advisory) is an inherent-impl method, reachable without an import.
 use verify_treadmill::{batch_had_successful_mutation, is_verify_class_tool};
-pub(crate) use verified_state::receipt_in;
 // Refusal/quota-fallback items the sync + streaming turn loops still reference.
 use fallback::{
     demotion_warn, is_refusal_stop_reason, no_answer_handover_warn, quota_fallback_swap_warn,
@@ -865,10 +863,6 @@ pub struct ConversationRuntime<C, T> {
     /// tool results the summary still needs to read. See
     /// [`crate::CompactionSeat`].
     compaction_seat: Option<Arc<dyn crate::CompactionSeat>>,
-    /// Seated beside the edit tools and asked, once per patch, what it makes
-    /// of the patch before the model reads the result. See
-    /// [`crate::PatchReviewSeat`].
-    patch_review_seat: Option<Arc<dyn crate::PatchReviewSeat>>,
     /// Seated at the public turn boundary to rank candidate files. The row
     /// only shows a hint when its mode acts; otherwise the seat records it.
     file_pick_seat: Option<Arc<dyn crate::FilePickSeat>>,
@@ -2083,7 +2077,6 @@ where
             recall_seat: None,
             turn_settled: Arc::default(),
             compaction_seat: None,
-            patch_review_seat: None,
             file_pick_seat: None,
             skill_suggestion_seat: None,
             skill_suggestion_turn_start: None,
@@ -3586,11 +3579,8 @@ where
                         }
                         // The files its own tool wrote, before any hook speaks.
                         self.note_file_writes(&told_name, &output, is_error);
-                        // Kept before any hook merges text into it: the patch
-                        // review seat reads the tool's own envelope (t-6203).
-                        let reviewed = (!is_error && self.reviews_edits_of(&told_name))
-                            .then(|| output.clone());
-                        // So does the text guard (t-6348).
+                        // Handed over before any hook merges text into it: the
+                        // text guard reads the tool's own envelope (t-6348).
                         let mut text_asked =
                             self.text_guard_ask(&p.tool_use_id, &told_name, &output, is_error);
                         output = merge_hook_feedback(p.pre_hook_result.messages(), output, false);
@@ -3654,14 +3644,6 @@ where
                             is_error,
                             &mut batch_hard_stops,
                         );
-                        if let Some(pristine) = reviewed.filter(|_| !is_error) {
-                            let note = self.reviewed_edit_note_blocking(
-                                &p.tool_use_id,
-                                &told_name,
-                                &pristine,
-                            );
-                            output = guarded_tool::with_note(output, note);
-                        }
                         // The tool guards' fence and lines (t-6348).
                         output = self.guarded_result_blocking(
                             &p.tool_use_id,

@@ -45,7 +45,7 @@ class Picking(unittest.TestCase):
             one = ledger(root, "proj-a", [{"at": 1}])
             ledger(root, "proj-b", [])
             (root / "proj-c" / "state" / seed.LEDGER_DIR).mkdir(parents=True)
-            (root / "proj-c" / "state" / seed.LEDGER_DIR / "patch-review.jsonl").write_text('{"at":1}\n')
+            (root / "proj-c" / "state" / seed.LEDGER_DIR / "file-pick.jsonl").write_text('{"at":1}\n')
             found = seed.ledgers([root])
             self.assertEqual(found[0], one)
             self.assertEqual(len(found), 2, "another seat's ledger is not the challenger's")

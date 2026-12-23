@@ -16,18 +16,14 @@ pub const HARNESS_TAG_OPEN: &str = "[zo:";
 
 /// The person's newest words in `messages`: the newest user message that
 /// spoke, does not open with [`HARNESS_TAG_OPEN`] and carries no origin — a
-/// turn the window's notice opened is not the person's (t-75726).
+/// turn the window's notice opened speaks the window's pointer, not the
+/// person's words (t-75726).
 #[must_use]
 pub fn persons_words(messages: &[ConversationMessage]) -> String {
-    persons_said(messages).next().map(|(_, words)| words).unwrap_or_default()
-}
-
-/// Every user message in `messages` that the person said, newest first,
-/// beside its index: [`words_where`] under [`is_persons`], less the messages
-/// that carry an origin — a turn the window's notice opened speaks the
-/// window's pointer, not the person's words (t-75726).
-pub(crate) fn persons_said(messages: &[ConversationMessage]) -> impl Iterator<Item = (usize, String)> + '_ {
-    words_where(messages, MessageRole::User, is_persons).filter(move |(at, _)| messages[*at].origin.is_none())
+    words_where(messages, MessageRole::User, is_persons)
+        .find(|(at, _)| messages[*at].origin.is_none())
+        .map(|(_, words)| words)
+        .unwrap_or_default()
 }
 
 /// Whether a user message's words are the person's own — not what the

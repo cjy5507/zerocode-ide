@@ -23,7 +23,7 @@ The loop, as the cookbook draws it, with the acceptance contract folded in:
   1. Rows are split BY TIME into the oldest `DEV_SHARE` (development) and
      the rest (held out) — cut at a BUNDLE boundary, and every later row of
      a bundle the development set holds is purged from the held-out set, so
-     one transcript's patches or one pane's rings never sit on both sides.
+     one pane's rings never sit on both sides.
      Held-out labels are SEALED (`HeldOut`) and read once, by the judgment.
   2. Round 0 asks the seat's own questions (`"shipped"`) — today's question,
      one of the baselines — and the seat's own decision on them.
@@ -105,11 +105,6 @@ JUDGEABLE_PER_CLASS = 3
 # test `test_the_run_lines_are_the_asking_stages_own` keeps them one pair).
 REQUEST_CAP = 300
 SPEND_CAP_USD = 4.0
-# Whether a seat's rows carry the moment each decision was made, so that a
-# split by time is a split by what was known then. A patch row carries only
-# its transcript's creation time — the patch's own moment is not recovered —
-# so the patch cohort is enumerable and never judged (`unevaluable`).
-TIME_ORDERED = {"patch_review": False, "notify": True}
 # The model the proposer runs as, through zo's headless road, and the one
 # tool its session is given — zo refuses an empty or unknown list, and the
 # todo list touches nothing outside the session — so no file is read and
@@ -134,13 +129,6 @@ ASKER_SCHEMA_VERSION = 4
 # What a seat's label means, said to the proposer; and the seat's label
 # writer as the manifest names it (the shipped function, not a copy).
 LABELS = {
-    "patch_review": {
-        "version": 1,
-        "meaning": "LABEL true = the patch was REGRETTED (the same lines were edited again within the seat's window of the person's turns); false = it stood (a check ran green after it, or its window passed quietly).",
-        "writer": "runtime::patch_review::hindsight_of_turn (replay_support::hindsight_in)",
-        "join": "one edit result's tool_use_id inside one transcript (row id = seat:transcript:tool_use_id); the state is built from the messages before that result",
-        "unlabeled": "a patch whose window had not closed when the transcript ended",
-    },
     "notify": {
         "version": 1,
         "meaning": "LABEL true = the person TURNED TO the pane within a minute of the ring (the ring was worth the interruption); false = they were present at the window and did not.",
@@ -151,10 +139,6 @@ LABELS = {
 }
 # The cheapest size readers, per seat, off the baseline facts a row carries.
 SIZE_BASELINES = {
-    "patch_review": {
-        "patchBytes": lambda row: float(row.baseline.get("patchBytes") or 0),
-        "linesChanged": lambda row: float((row.baseline.get("linesAdded") or 0) + (row.baseline.get("linesRemoved") or 0)),
-    },
     "notify": {"waitingPanes": lambda row: float(row.baseline.get("waitingPanes") or 0)},
 }
 
@@ -324,27 +308,14 @@ class HeldOut:
         return positives, len(self._labels) - positives
 
 
-def untimed(seat: str) -> str | None:
-    """Why no row of this seat may be judged or asked a paid question at
-    all, whatever the sample: its rows carry no decision time
-    (`TIME_ORDERED`). None for a seat whose rows do."""
-    if TIME_ORDERED.get(seat, False):
-        return None
-    return f"the {seat} rows carry no decision time, so no split of them is by time"
-
-
-def unevaluable(seat: str, dev: list[Row], held: HeldOut | None) -> str | None:
+def unevaluable(dev: list[Row], held: HeldOut | None) -> str | None:
     """Why a study may not be judged, or None when it may: the one
     eligibility the manifest writes down (`judgeable`), `Search.run` reads
     before its first paid round and `Search.judge` reads before it opens a
     held-out label — whoever built the sets, and whatever road reached the
-    judgment. Its first rule (`untimed`) also stands before every paid
-    question (`Search._ask`)."""
+    judgment."""
     if held is None:
         return "no sealed held-out set: enumerate the sample first"
-    seat_rule = untimed(seat)
-    if seat_rule is not None:
-        return seat_rule
     ids = [row.id for row in dev + held.rows]
     if len(ids) != len(set(ids)):
         return "duplicate row ids"
@@ -641,20 +612,13 @@ def identity_of(spec: dict, model: str) -> str:
     return hashlib.sha256(json.dumps({"spec": keyed, "model": model}, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
 
 
-def source_inputs(source: str, seat: str) -> list[dict]:
-    """Pin the seed and every transcript it names, including bytes and size."""
+def source_inputs(source: str) -> list[dict]:
+    """Pin the seed, including bytes and size."""
     path = Path(source)
     if not path.is_file():
         return [{"path": source, "sha256": hashlib.sha256(source.encode()).hexdigest(), "bytes": None}]
-    paths = [path]
-    if seat == "patch_review":
-        seed = json.loads(path.read_bytes())
-        paths += [Path(entry["path"]) for entry in seed.get("transcripts", [])]
-    found = []
-    for one in paths:
-        raw = one.read_bytes()
-        found.append({"path": str(one), "sha256": hashlib.sha256(raw).hexdigest(), "bytes": len(raw)})
-    return found
+    raw = path.read_bytes()
+    return [{"path": str(path), "sha256": hashlib.sha256(raw).hexdigest(), "bytes": len(raw)}]
 
 
 def read_result(workdir: Path) -> dict:
@@ -662,7 +626,7 @@ def read_result(workdir: Path) -> dict:
     freeze = json.loads((workdir / "freeze.json").read_text(encoding="utf-8"))
     if not freeze.get("finalEvaluated") or not freeze.get("resultSha256"):
         raise RuntimeError("evaluation has no completed, verified result")
-    if source_inputs(freeze["source"], freeze["seat"]) != freeze["sourceInputs"]:
+    if source_inputs(freeze["source"]) != freeze["sourceInputs"]:
         raise RuntimeError("source input changed; completed result cannot be replayed")
     candidate = {key: value for key, value in freeze.items() if key not in ("evaluationId", "resultSha256")}
     candidate["finalEvaluated"] = False
@@ -723,10 +687,10 @@ class Search:
         self.summaries: list[dict] = []
         self.proposer_tokens: list[int] = []
         self.workdir.mkdir(parents=True, exist_ok=True)
-        self.inputs = source_inputs(source, seat)
+        self.inputs = source_inputs(source)
 
     def _check_inputs(self) -> None:
-        if source_inputs(self.source, self.seat) != self.inputs:
+        if source_inputs(self.source) != self.inputs:
             raise RuntimeError("source input changed; start a new study before paying or judging")
 
     def _reservations(self) -> tuple[int, float, int]:
@@ -792,12 +756,6 @@ class Search:
         summary: dict = {}
         if missing is None or missing:
             if missing and questions:
-                # Before a row is reserved: a reservation for a question the
-                # asking stage refuses to send would stand as an uncertain
-                # bill with nothing behind it.
-                seat_rule = untimed(self.seat)
-                if seat_rule is not None:
-                    raise NotEvaluable(f"{seat_rule}; no paid question is asked of them")
                 claimed, spent = self._may_buy(f"{len(missing)} more request(s)")
                 if claimed + len(missing) > self.cap:
                     raise RuntimeError(f"run request cap {self.cap} would be exceeded: {claimed} claimed + {len(missing)} new")
@@ -849,7 +807,6 @@ class Search:
         held_pos, held_neg = self.held.classes()
         dev_pos = sum(1 for row in dev if row.label)
         duplicate_ids = labeled - len({row.id for row in rows})
-        by_time = TIME_ORDERED.get(self.seat, False)
         written = {
             "seat": self.seat,
             "source": self.source,
@@ -876,13 +833,10 @@ class Search:
                 "heldPositives": held_pos,
                 "heldNegatives": held_neg,
                 "heldPurged": purged(rows),
-                "transcriptsRead": summary.get("transcriptsRead"),
-                "transcriptsSkipped": summary.get("transcriptsSkipped"),
             },
-            "split": {"devShare": DEV_SHARE, "byTime": by_time, "patchTimeUnrecovered": not by_time,
-                      "cutAtBundle": True, "purgeBundlesSeenInDev": True, "folds": FOLDS, "fingerprint": split_fingerprint(dev, held)},
+            "split": {"devShare": DEV_SHARE, "cutAtBundle": True, "purgeBundlesSeenInDev": True, "folds": FOLDS, "fingerprint": split_fingerprint(dev, held)},
             "bootstrap": {"resamples": BOOTSTRAP, "seed": BOOTSTRAP_SEED},
-            "judgeable": unevaluable(self.seat, dev, self.held) is None,
+            "judgeable": unevaluable(dev, self.held) is None,
             "finalEvaluated": False,
         }
         path = self.workdir / "manifest.json"
@@ -1033,7 +987,7 @@ class Search:
         manifest = self.enumerate()
         if self.dry_run:
             return {"seat": self.seat, "verdict": "dry_run", "manifest": manifest}
-        reason = unevaluable(self.seat, self.dev, self.held)
+        reason = unevaluable(self.dev, self.held)
         if reason is not None:
             return {"seat": self.seat, "verdict": NOT_EVALUABLE, "manifest": manifest, "requests": 0, "reason": reason}
         self.round_zero()
@@ -1078,7 +1032,7 @@ class Search:
         if self.held is not None and self.held.unsealed:
             raise AlreadyJudged("the held-out set was judged once; the candidate is frozen")
         self._check_inputs()
-        reason = unevaluable(self.seat, self.dev, self.held)
+        reason = unevaluable(self.dev, self.held)
         if reason is not None:
             raise NotEvaluable(f"{reason}; no held-out label was read")
         unsettled = self._unsettled()

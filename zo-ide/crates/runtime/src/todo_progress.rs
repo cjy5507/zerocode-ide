@@ -118,16 +118,6 @@ fn read_plan(path: &Path) -> Vec<TodoSnapshot> {
     serde_json::from_str::<Vec<TodoSnapshot>>(&raw).unwrap_or_default()
 }
 
-/// The plan a successful result of a plan-writing tool (`TodoWrite`) carries —
-/// the list the model just wrote (`newTodos`) — or `None` for a result of
-/// another shape. Reads the result's envelope (`compact::result_envelope`),
-/// so text a hook appended to the result never hides the plan.
-#[must_use]
-pub fn todos_written(output: &str) -> Option<Vec<TodoSnapshot>> {
-    let mut envelope = crate::compact::result_envelope(output)?;
-    serde_json::from_value(envelope.get_mut("newTodos")?.take()).ok()
-}
-
 /// Render the live todo list as a system reminder for re-injection after
 /// compaction, or `None` when there is nothing worth re-asserting.
 ///
@@ -146,11 +136,9 @@ pub fn render_todos_reminder(todos: &[TodoSnapshot]) -> Option<String> {
 }
 
 /// The list [`render_todos_reminder`] re-asserts, one item a line, without
-/// the reminder's header — for a reader that carries the plan somewhere other
-/// than the model's own context (the patch review's task, t-6232). `None`
-/// when the list is empty or every item is already completed.
-#[must_use]
-pub fn render_todo_lines(todos: &[TodoSnapshot]) -> Option<String> {
+/// the reminder's header. `None` when the list is empty or every item is
+/// already completed.
+fn render_todo_lines(todos: &[TodoSnapshot]) -> Option<String> {
     if todos.is_empty() || todos.iter().all(|todo| todo.status.is_complete()) {
         return None;
     }
@@ -176,9 +164,7 @@ pub fn render_todo_lines(todos: &[TodoSnapshot]) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        render_todo_lines, render_todos_reminder, todos_written, TodoSnapshot, TodoStatus,
-    };
+    use super::{render_todo_lines, render_todos_reminder, TodoSnapshot, TodoStatus};
 
     fn todo(content: &str, active: &str, status: TodoStatus) -> TodoSnapshot {
         TodoSnapshot {
@@ -331,8 +317,7 @@ mod tests {
         );
     }
 
-    /// The reminder is its header over the lines a reader elsewhere carries
-    /// (the patch review's task, t-6232) — one rendering of the list.
+    /// The reminder is its header over the lines — one rendering of the list.
     #[test]
     fn the_reminder_is_a_header_over_the_lines() {
         let todos = vec![
@@ -350,28 +335,6 @@ mod tests {
             render_todo_lines(&[todo("a", "doing a", TodoStatus::Completed)]),
             None
         );
-    }
-
-    /// A `TodoWrite` result's plan is its `newTodos`, read out of the result's
-    /// envelope, so text a hook appended after it hides nothing.
-    #[test]
-    fn a_written_plan_is_the_results_new_todos() {
-        let output = r#"{"oldTodos":[{"content":"old","activeForm":"olding","status":"pending"}],"newTodos":[{"content":"do it","activeForm":"doing it","status":"in_progress"}],"verificationNudgeNeeded":null}"#;
-        let written = todos_written(output).expect("a plan");
-        assert_eq!(
-            written,
-            vec![todo("do it", "doing it", TodoStatus::InProgress)]
-        );
-        assert_eq!(
-            todos_written(&format!("{output}\n\nhook: noted")),
-            Some(written)
-        );
-        assert_eq!(
-            todos_written("todos must not be empty"),
-            None,
-            "not an envelope"
-        );
-        assert_eq!(todos_written(r#"{"tasks":[]}"#), None, "another shape");
     }
 
     #[test]

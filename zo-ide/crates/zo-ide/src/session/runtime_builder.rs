@@ -113,9 +113,6 @@ pub(crate) fn build_runtime_plugin_state_with_loader(
         // Seated always; what it may do per compaction — record, or drop —
         // is `smart.jevCompaction`, read at the boundary.
         compaction_seat: Some(Arc::new(tools::CompactionJudge::at(cwd))),
-        // Seated always; what it may do per patch — record, or add a line to
-        // the result — is `smart.jevPatchReview`, read at the edit.
-        patch_review_seat: Some(Arc::new(tools::PatchReviewJudge::at(cwd))),
         // Seated always; what the two guards may do per call — record, or add
         // a line and a fence — is `smart.jevCommandGuard` and
         // `smart.jevToolTextGuard`, read at the call.

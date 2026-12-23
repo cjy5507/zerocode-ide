@@ -734,7 +734,6 @@ pub const SEAT_LABEL_SOURCE: &[(&str, LabelSource)] = &[
     ("file_pick", LabelSource::Proxy),
     ("mention_rerank", LabelSource::Proxy),
     ("notify", LabelSource::Proxy),
-    ("patch_review", LabelSource::Proxy),
     ("placement", LabelSource::Proxy),
     ("recall", LabelSource::Proxy),
     ("reflex_decide", LabelSource::Executed),

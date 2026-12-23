@@ -559,7 +559,6 @@ fn every_seat_waits_for_a_window_of_marks_whatever_kind_they_are() {
             SUMMON_DIFFICULTY.id,
             SUMMON_MODEL.id,
             COMPACTION.id,
-            PATCH_REVIEW.id,
             CLAIM.id,
             VAULT_PAIRS.id,
             FILE_PICK.id,
@@ -1529,7 +1528,7 @@ fn the_agent_tool_seat_names_the_wires_bounds_and_never_rises() {
     );
     assert_eq!(AGENT_TOOL_DEADLINE_MS, SKILL_SEARCH_APPLY_DEADLINE_MS);
     assert_eq!(AGENT_TOOL_ASK_OPTIONS, ["yes", "no"]);
-    assert_eq!(JEV_USES.len(), 31);
+    assert_eq!(JEV_USES.len(), 30);
 }
 
 /// A person's decisions are one row of the table (t-62170), and the row
@@ -1744,98 +1743,6 @@ fn the_branching_seat_forks_a_phone_step_and_rises_on_the_walks_next_step() {
     assert_eq!(BRANCHING_APPLY_DEADLINE_MS, 1_500);
 }
 
-/// The patch review seat (t-6203) asks four Noul questions of a patch an edit
-/// has just written — its hunks, the person's words and the evidence the edit
-/// followed, never the file around them — and rises on hindsight: whether the
-/// same lines were edited again inside its window.
-#[test]
-fn the_patch_review_seat_sends_a_patch_and_its_evidence_and_rises_on_hindsight() {
-    assert_eq!(jev_use("patch_review"), Some(&PATCH_REVIEW));
-    assert_eq!(PATCH_REVIEW.setting, "jevPatchReview");
-    assert_eq!(PATCH_REVIEW.ledger, "patch-review.jsonl");
-    assert_eq!(
-        PATCH_REVIEW.modes,
-        &[JevMode::Off, JevMode::Shadow, JevMode::On, JevMode::Auto],
-        "a labeled seat offers all four words (seat contract, second correction)"
-    );
-    let sent: Vec<(&str, Cap)> = PATCH_REVIEW
-        .sends
-        .iter()
-        .map(|sent| (sent.at, sent.cap))
-        .collect();
-    assert_eq!(
-        sent,
-        [
-            ("/state/task", Cap::Chars(PATCH_REVIEW_TASK_CHAR_CAP)),
-            ("/state/patch", Cap::Bytes(PATCH_REVIEW_PATCH_BYTE_CAP)),
-            (
-                "/state/evidence",
-                Cap::Bytes(PATCH_REVIEW_EVIDENCE_BYTE_CAP)
-            ),
-            ("/state/path", Cap::Uncut),
-        ],
-        "the hunks and the evidence's tail: no file body, and the path only as a fingerprint"
-    );
-    assert_eq!(PATCH_REVIEW_TASK_CHAR_CAP, ROUTING_TASK_CHAR_CAP);
-
-    const { assert!(PATCH_REVIEW.promotes) };
-    assert_eq!(PATCH_REVIEW.agreement_kind, AgreementKind::Hindsight);
-    assert_eq!(
-        PATCH_REVIEW.answer_floor_permille,
-        Some(PATCH_REVIEW_ANSWER_FLOOR_PERMILLE)
-    );
-    assert_eq!(PATCH_REVIEW_ANSWER_FLOOR_PERMILLE, 900);
-    assert_eq!(
-        PATCH_REVIEW.agreement_floor_permille,
-        Some(PATCH_REVIEW_AGREEMENT_FLOOR_PERMILLE)
-    );
-    assert_eq!(
-        PATCH_REVIEW.apply_deadline_ms,
-        Some(PATCH_REVIEW_APPLY_DEADLINE_MS)
-    );
-    assert_eq!(PATCH_REVIEW.window_forgives, Some(FORGIVES_A_BAD_MINUTE));
-    assert_eq!(
-        PATCH_REVIEW.agreement_rows_wanted,
-        Some(A_WINDOW_OF_COMPARISONS)
-    );
-    // The permit line is the reference harness's own 0.8, and it is not the
-    // seat's answer rate: one says how sure one review must be, the other how
-    // often the seat must answer at all.
-    assert_eq!(PATCH_REVIEW_PERMIT_FLOOR_PERMILLE, 800);
-    const {
-        assert!(
-            PATCH_REVIEW_PERMIT_FLOOR_PERMILLE > 500 && PATCH_REVIEW_PERMIT_FLOOR_PERMILLE < 1_000
-        )
-    };
-    const { assert!(PATCH_REVIEW_REGRET_TURNS == 5) };
-    assert!(
-        !PATCH_REVIEW.permits_press(1.0, crate::guarded::ControlKind::Plain),
-        "a review presses nothing and blocks nothing"
-    );
-
-    assert!(PATCH_REVIEW.mode_of(Some(&json!("on"))).applies());
-    assert!(
-        !PATCH_REVIEW
-            .mode_of(Some(&json!("shadow")))
-            .applies_with(true)
-    );
-    assert!(
-        !PATCH_REVIEW
-            .mode_of(Some(&json!("auto")))
-            .applies_with(false)
-    );
-    assert!(
-        PATCH_REVIEW
-            .mode_of(Some(&json!("auto")))
-            .applies_with(true)
-    );
-    assert_eq!(PATCH_REVIEW.mode_in(&json!({})), JevMode::Off);
-    // The patch review remains before claim, the vault-pair seat, the
-    // file-pick seat, the two guards and the reflex decision.
-    assert_eq!(JEV_USES[JEV_USES.len() - 7], PATCH_REVIEW);
-    assert_eq!(JEV_USES[JEV_USES.len() - 8], CHALLENGER);
-}
-
 #[test]
 fn vault_pairs_are_recorded_for_review_without_automatic_promotion() {
     let row = jev_use("vault_pairs").expect("vault-pair seat");
@@ -1885,7 +1792,7 @@ fn the_file_pick_seat_rises_only_by_the_judge_and_compares_with_recent_edits() {
     assert_eq!(FILE_PICK.sends[2].cap, Cap::Uncut);
     assert_eq!(FILE_PICK.sends[3].at, "/state/files/*/about");
     assert_eq!(FILE_PICK.sends[3].cap, Cap::Bytes(200));
-    assert_eq!(JEV_USES.len(), 31);
+    assert_eq!(JEV_USES.len(), 30);
     assert_eq!(JEV_USES.get(JEV_USES.len() - 4), Some(&FILE_PICK));
 }
 
@@ -2300,7 +2207,7 @@ fn reflex_decide_sends_no_pixels_text_or_app_names() {
 /// from one part into the next.
 #[test]
 fn a_request_digest_vouches_for_the_seat_the_rubric_the_model_and_the_bytes() {
-    let digest = digest_of("patch_review", 1, "jev-1.13.0", br#"{"state":{}}"#);
+    let digest = digest_of("command_guard", 1, "jev-1.13.0", br#"{"state":{}}"#);
     assert_eq!(digest.len(), 64, "the whole SHA-256: {digest}");
     assert!(
         digest
@@ -2309,14 +2216,14 @@ fn a_request_digest_vouches_for_the_seat_the_rubric_the_model_and_the_bytes() {
     );
     assert_eq!(
         digest,
-        digest_of("patch_review", 1, "jev-1.13.0", br#"{"state":{}}"#),
+        digest_of("command_guard", 1, "jev-1.13.0", br#"{"state":{}}"#),
         "the same request, the same receipt"
     );
     for other in [
         digest_of("compaction", 1, "jev-1.13.0", br#"{"state":{}}"#),
-        digest_of("patch_review", 2, "jev-1.13.0", br#"{"state":{}}"#),
-        digest_of("patch_review", 1, "jev-latest", br#"{"state":{}}"#),
-        digest_of("patch_review", 1, "jev-1.13.0", br#"{"state":{"a":1}}"#),
+        digest_of("command_guard", 2, "jev-1.13.0", br#"{"state":{}}"#),
+        digest_of("command_guard", 1, "jev-latest", br#"{"state":{}}"#),
+        digest_of("command_guard", 1, "jev-1.13.0", br#"{"state":{"a":1}}"#),
     ] {
         assert_ne!(digest, other, "every part is in the receipt");
     }
@@ -2395,10 +2302,6 @@ fn every_promoting_row_names_a_baseline_and_an_abstain_band() {
     assert_eq!(
         STALL.baseline,
         Baseline::AlwaysSame(crate::stall_cause::Cause::LongRunningTool.word())
-    );
-    assert_eq!(
-        PATCH_REVIEW.baseline,
-        Baseline::AlwaysSame(PATCH_REVIEW_PERMIT)
     );
     assert_eq!(
         REFLEX_DECIDE.baseline,
@@ -2557,21 +2460,19 @@ fn an_answer_falls_in_one_band_by_its_confidence() {
     assert_eq!(low.band_of(0.599), Some(Band::Abstain));
     assert_eq!(Band::ALL.map(Band::word), ["abstain", "confirm", "act"]);
     // A seat that decides on Nouls reads a Noul's lean |2p − 1|: the
-    // cookbook's uncertain 0.30–0.70 is a lean under 400‰, and the patch
-    // review's 800‰ permit line a lean of 600‰.
+    // cookbook's uncertain 0.30–0.70 is a lean under 400‰, and a yes from
+    // 800‰ on a lean of 600‰.
+    let noul = ConfidenceBands::on_a_noul(NOUL_UNCERTAIN_TO_PERMILLE, 800);
     assert_eq!(
-        PATCH_REVIEW.confidence_bands,
-        Some(ConfidenceBands {
+        noul,
+        ConfidenceBands {
             abstain_below_permille: 400,
             act_from_permille: 600
-        })
+        }
     );
     assert_eq!(
         ConfidenceBands::on_a_noul(300, 200),
-        ConfidenceBands::on_a_noul(
-            NOUL_UNCERTAIN_TO_PERMILLE,
-            PATCH_REVIEW_PERMIT_FLOOR_PERMILLE
-        ),
+        noul,
         "a no leans as far as the yes it mirrors"
     );
     // A seat that never rises reads no band.
@@ -3124,7 +3025,6 @@ fn every_seat_offers_no_option_without_the_words_that_say_what_it_means() {
                     COMPACTION.id,
                     AGENT_TOOL.id,
                     MENTION_RERANK.id,
-                    PATCH_REVIEW.id,
                     CLAIM.id,
                     FILE_PICK.id,
                 ]
@@ -3304,7 +3204,6 @@ fn every_seat_that_guards_is_on_a_short_wall() {
     for seat in [
         &COMMAND_GUARD,
         &TOOL_TEXT_GUARD,
-        &PATCH_REVIEW,
         &CLAIM,
         &BROWSER,
         &DESKTOP,

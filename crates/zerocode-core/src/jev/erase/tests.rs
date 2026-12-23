@@ -637,13 +637,14 @@ fn a_rewrite_keeps_bytes_it_cannot_read_as_they_stood() {
     assert_eq!(fs::read(&ledger).unwrap(), kept);
 }
 
-/// Seats taken out of the table (t-146298), by the id and ledger the table
+/// Seats taken out of the table (t-146298 on), by the id and ledger the table
 /// named them: a person's mark on one outlives its row.
-const RETIRED: [(&str, &str); 4] = [
+const RETIRED: [(&str, &str); 5] = [
     ("model_tiers", "model-tiers.jsonl"),
     ("judgment_cache", "judgment-cache.jsonl"),
     ("browser_read", "browser-read.jsonl"),
     ("mail_triage", "mail-triage.jsonl"),
+    ("patch_review", "patch-review.jsonl"),
 ];
 
 /// A home where `ledger` stands in every folder, with the settings `smart`
