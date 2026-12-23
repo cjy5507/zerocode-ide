@@ -34125,6 +34125,32 @@ mod browser_look_settle_pin {
         assert_eq!(began.elapsed().as_millis(), 3_000);
     }
 
+    /// `open <url> --read` answers with its tab first, whatever its page did:
+    /// what the page shows, or why nothing was read. The tab is open either
+    /// way, so the answer is never a refusal.
+    #[test]
+    fn an_open_that_reads_names_its_tab_whatever_the_page_did() {
+        let said = |read| {
+            let answer = opened_and_read("browser-7", read);
+            assert_eq!((answer.exit_code, answer.stderr.as_str()), (0, ""));
+            let rest = answer.stdout.strip_prefix("열림 browser-7\n");
+            rest.expect("the tab, on its own line").to_string()
+        };
+        assert_eq!(said(Some(browser_said("제목: x\n"))), "제목: x\n");
+        let why = said(Some(browser_refused("zerocode-browser: 답이 없습니다\n")));
+        assert!(why.contains("답이 없습니다"), "{why}");
+        for next in [why, said(None)] {
+            assert!(next.contains("zerocode-browser read browser-7"), "{next}");
+        }
+        // Both halves keep inside the one wait the door allows itself.
+        let road = block_after(shipped_backend(), "async fn open_and_read(");
+        assert!(
+            road.find("BROWSER_DOOR_BUDGET") < road.find("answer_browser_command(")
+                && road.contains("timeout_at("),
+            "{road}"
+        );
+    }
+
     /// An act is waited for by the looks that stand until it is done with,
     /// and by none after them; one sent meanwhile is the next look's.
     #[test]

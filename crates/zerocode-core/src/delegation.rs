@@ -50,6 +50,10 @@ mod tests {
         // The surfaces the window owns ride along, so an agent asked to act on
         // a signed-in page reaches for the window's browser, not an extension.
         assert!(added.contains("ZeroCode surfaces:") && added.contains("`zerocode-browser`"));
+        // It says the way that took an agent the fewest turns, and names no
+        // command its own tabs refuse.
+        assert!(added.contains("`open <url> --read`") && added.contains("&& `read <tab>`"));
+        assert!(!added.contains("`eval`"));
         assert!(
             added.contains("`zerocode-emulator --help`")
                 && added.contains("`zerocode-computer --help`")

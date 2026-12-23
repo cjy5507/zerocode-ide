@@ -3087,6 +3087,7 @@ printf 'ok\n200'
         for verb in [
             "list",
             "open <url>",
+            "open <url> --read",
             "goto <label> <url>",
             "eval <label> <expr>",
             "read <label> [css]",
@@ -3108,6 +3109,35 @@ printf 'ok\n200'
         }
         assert!(said.contains("내장 브라우저") && said.contains("CDP가 아닙니다"));
         assert!(said.contains("method") && said.contains("trusted-events"));
+    }
+
+    /// `open <url> --read` is told by its flag alone, and what its page said
+    /// after the label is never taken for one.
+    #[test]
+    fn an_open_that_reads_is_told_by_its_flag_and_its_tab_by_the_first_line() {
+        let reads = |line: &[&str]| {
+            let argv: Vec<String> = line.iter().map(|word| (*word).to_string()).collect();
+            opens_and_reads(&argv).map(str::to_string)
+        };
+        assert_eq!(
+            reads(&["open", "https://x", OPEN_READ_FLAG]).as_deref(),
+            Some("https://x")
+        );
+        for other in [
+            &["open", "https://x"][..],
+            &["open", OPEN_READ_FLAG],
+            &["open", "https://x", READ_FULL_FLAG],
+            &["goto", "b", OPEN_READ_FLAG],
+        ] {
+            assert_eq!(reads(other), None, "{other:?}");
+        }
+        assert_eq!(opened_browser_label("열림 browser-3\n"), Some("browser-3"));
+        assert_eq!(
+            opened_browser_label("열림 browser-3\n제목: x\n열림 browser-4\n"),
+            Some("browser-3")
+        );
+        assert_eq!(opened_browser_label("제목: x\n열림 browser-4\n"), None);
+        assert_eq!(opened_browser_label("열림 browser-3 x\n"), None);
     }
 
     /// The ring reads take a cursor and a filter, and refuse what they do
@@ -3296,6 +3326,7 @@ printf 'ok\n200'
             &["list"][..],
             &["tabs"],
             &["open", "https://x"],
+            &["open", "https://x", OPEN_READ_FLAG],
             &["goto", "b", "https://x"],
             &["read", "b"],
             &["read", "b", "main"],
@@ -3331,6 +3362,7 @@ printf 'ok\n200'
             &[][..],
             &["nope", "b"],
             &["list", "b"],
+            &["open", "https://x", OPEN_READ_FLAG, "b"],
             &["find", "b"],
             &["wait", "b"],
             &["wait", "b", "#done", "500", "x"],
