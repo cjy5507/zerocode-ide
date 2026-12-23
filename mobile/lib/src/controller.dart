@@ -126,7 +126,7 @@ final class Paired extends Phase {
 /// The phone's own assistant with no PC: the page shows only the assistant,
 /// and every request it makes is answered here.
 final class Standalone extends Phase {
-  const Standalone(this.session, {this.startInSettings = false});
+  const Standalone(this.session, {this.startInSettings = false, this.held = false});
 
   /// Counted with [Paired.session].
   final int session;
@@ -134,6 +134,9 @@ final class Standalone extends Phase {
   /// Opened from the welcome screen's settings entry, so the standalone
   /// surface starts on Settings even before the first sign-in.
   final bool startInSettings;
+
+  /// Opened while the PC holds this phone: closing it returns to that.
+  final bool held;
 }
 
 /// The PC still knows this phone but holds it until the person there
@@ -434,9 +437,12 @@ class AppController extends ChangeNotifier {
     _enter(const Scanning());
   }
 
-  /// The phone's own assistant with no PC, from the start.
+  /// The phone's own assistant with no PC, from the start or while the PC
+  /// holds this phone; then everything of that PC closes first.
   void openStandalone({bool startInSettings = false}) {
-    if (_phase is! Start || _direct == null) return;
+    final held = _phase is Reapproval;
+    if (_phase is! Start && !held || _direct == null) return;
+    if (held) _closeSession();
     _direct.setPcDelegator(null);
     _direct.setPcTaskHandlers(workspaces: null, startTask: null);
     _direct.setPhoneCuDriver(read: null, launch: null, act: null, stop: null);
@@ -444,14 +450,16 @@ class AppController extends ChangeNotifier {
     // There is nothing to choose when the phone has exactly one login.
     final providers = _direct.credentials.keys;
     if (providers.length == 1 && _direct.agent == null) _direct.select(providers.single.id);
-    _enter(Standalone(++_session, startInSettings: startInSettings));
+    _enter(Standalone(++_session, startInSettings: startInSettings, held: held));
   }
 
-  /// Back to the start from the phone's own assistant.
+  /// Back from the phone's own assistant to where it was opened.
   void closeStandalone() {
-    if (_phase is! Standalone) return;
+    final phase = _phase;
+    if (phase is! Standalone) return;
     _closeStandalone();
-    _enter(const Start());
+    final pc = phase.held ? _store.selected : null;
+    pc == null ? _enter(const Start()) : _open(pc, held: true);
   }
 
   void _closeStandalone() {

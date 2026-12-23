@@ -140,6 +140,7 @@ class ZeroIdeApp extends StatelessWidget {
             computers: ComputerPicker(controller: controller),
             check: check,
             onCheck: controller.checkApproval,
+            onStandalone: controller.direct == null ? null : controller.openStandalone,
             onForget: controller.forget,
           ),
         },
@@ -804,7 +805,8 @@ class _PairedScreenState extends State<PairedScreen> {
 }
 
 /// The standalone conversation has one header, inside the page. Back
-/// returns to the provider list and the QR button without signing out.
+/// returns to the provider list and the QR button, or to the approval the
+/// PC waits for, without signing out.
 class StandaloneScreen extends StatelessWidget {
   const StandaloneScreen({
     super.key,
@@ -885,6 +887,7 @@ class ReapprovalScreen extends StatelessWidget {
     this.checking = false,
     this.check,
     this.computers,
+    this.onStandalone,
     required this.onCheck,
     required this.onForget,
   });
@@ -893,6 +896,9 @@ class ReapprovalScreen extends StatelessWidget {
   final bool checking;
   final ApprovalCheck? check;
   final Future<void> Function() onCheck;
+
+  /// The phone's own assistant, which needs no PC; null when this build has none.
+  final VoidCallback? onStandalone;
   final Future<void> Function() onForget;
 
   @override
@@ -941,6 +947,15 @@ class ReapprovalScreen extends StatelessWidget {
             label: Text(words('reapproval.check')),
           ),
           const SizedBox(height: 8),
+          if (onStandalone != null) ...[
+            OutlinedButton.icon(
+              key: const Key('reapproval-direct'),
+              onPressed: onStandalone,
+              icon: const Icon(Icons.chat_bubble_outline),
+              label: Text(words('start.direct')),
+            ),
+            const SizedBox(height: 8),
+          ],
           OutlinedButton(
             onPressed: () async {
               if (await confirmForget(context)) await onForget();

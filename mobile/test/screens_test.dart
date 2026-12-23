@@ -692,7 +692,8 @@ void main() {
       expect(pageBridge(tester), same(page), reason: "the PC's late yes opens nothing over the chat: $reason");
       expect(rig.scripts.join(), isNot(contains('secret-work')), reason: reason);
       final board = replies(rig.scripts).firstWhere((reply) => reply[0] == 2)[2]! as Map;
-      expect((board['standalone'], board['panes']), (true, isEmpty), reason: reason);
+      expect(board['standalone'], isTrue, reason: reason);
+      expect(board['panes'], isEmpty, reason: reason);
       expect((board['assistant'] as Map)['agent'], DirectProvider.openAiApi.id, reason: reason);
       expect([for (final each in rig.links) each.calls.length], [asked], reason: 'the PC is asked nothing: $reason');
       expect(rig.vault.data[PairingStore.key], savedRecord(), reason: 'the PC stays paired: $reason');

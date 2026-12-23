@@ -640,6 +640,11 @@ answer:
   and keeps waiting.
 - Any other answer: the app says that the PC did not confirm the phone.
 
+**Open personal assistant** on that screen opens the phone's own assistant,
+which needs no PC. The connection to the PC closes first, the PC is asked
+nothing, and none of its work shows there. **⋯ › Back to start** returns to
+this screen.
+
 "Forget this PC" stays on that screen. Approving the phone again on the PC
 gives back reading only. A write that the PC has not allowed again gets the
 PC's usual 403, which reaches the page.
