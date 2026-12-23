@@ -98,6 +98,14 @@ pub const MAX_RECOVERY_ATTEMPTS: usize = 2;
 /// ends a walk before that number is anywhere near reached.
 pub const SAME_SCREEN_LIMIT: usize = MAX_RECOVERY_ATTEMPTS;
 
+/// How long the caller's words may still take to come once the judge says
+/// `done`. Of eight documents a press brought on public pages, seven drew the
+/// last of their words within 1.6 s of the first and one took 5.4 s
+/// (2026-12-23).
+const UNTIL_COMES_WITHIN: Duration = Duration::from_secs(5);
+/// The rest between two readings of a screen that may still be drawing.
+const DRAWING_READ_AGAIN: Duration = Duration::from_millis(100);
+
 /// The seat a surface's judgments sit in, and whose ledger they are written
 /// to — the Jev use table's rows, never a name spelled here.
 #[must_use]
@@ -2068,8 +2076,19 @@ fn walk(
                     // The caller's own condition is asked before the
                     // judgment's word is taken: there, the walk got there;
                     // not there, the two disagree and the walk claims
-                    // neither the end nor a mark on its presses.
+                    // neither the end nor a mark on its presses. The page may
+                    // still be drawing the words, so they are given a while.
                     check_goal(world, &mut walked, &mut said);
+                    let comes_by = world.left_ms().saturating_sub(
+                        u64::try_from(UNTIL_COMES_WITHIN.as_millis()).unwrap_or(u64::MAX),
+                    );
+                    while acting
+                        && said.get(walk_words::RECHECK) == Some(&json!(false))
+                        && world.left_ms() > comes_by
+                        && world.pause(DRAWING_READ_AGAIN)
+                    {
+                        check_goal(world, &mut walked, &mut said);
+                    }
                     match said.get(walk_words::RECHECK).and_then(Value::as_bool) {
                         Some(true) => {}
                         Some(false) => {
