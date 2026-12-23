@@ -8,7 +8,7 @@ export async function testExplorer(page, ok, primaryEvent, capture) {
     const root = activeWorktreePath;
     const original = { ...window.__ANSWER__ };
     const calls = [];
-    window.__ANSWER__.search_text = (args) => { calls.push({ command: 'search_text', args }); return []; };
+    window.__ANSWER__.search_text = (args) => { calls.push({ command: 'search_text', args }); return { hits: [], cut: false }; };
     window.__ANSWER__.fs_move = (args) => { calls.push({ command: 'fs_move', args }); return { kind: 'move', by: { kind: 'human' }, count: args.paths.length }; };
     window.__ANSWER__.fs_undo = (args) => { calls.push({ command: 'fs_undo', args }); return { kind: 'move', by: { kind: 'human' }, count: 2 }; };
     window.__ANSWER__.fs_redo = (args) => { calls.push({ command: 'fs_redo', args }); return { kind: 'move', by: { kind: 'human' }, count: 2 }; };
@@ -117,7 +117,7 @@ export async function testExplorer(page, ok, primaryEvent, capture) {
     await mkdir(capture, { recursive: true });
     await page.evaluate(async () => {
       revealActivity('files', 'text');
-      window.__ANSWER__.search_text = () => [{ path: 'src/search.rs', line: 12, text: 'let needle = query;' }];
+      window.__ANSWER__.search_text = () => ({ hits: [{ path: 'src/search.rs', line: 12, text: 'let needle = query;' }], cut: false });
       fileSearch.value = 'needle';
       el('tree-undo-toast').hidden = true;
       await runFileSearch();
@@ -207,11 +207,17 @@ export async function testSearchHitLine(page, ok) {
       'docs/fence.md': ['# Log', '', '```', ...Array.from({ length: 300 }, (_, at) => `entry ${at + 1}`), '```'].join('\n'),
     };
     window.__ANSWER__.read_text_file = ({ path }) => ({ text: pages[path] ?? text, version: '1' });
-    window.__ANSWER__.search_text = () => [{ path: 'src/long.rs', line: 40, text: 'line 40' }, { path: 'src/long.rs', line: 12, text: 'line 12' },
+    const hits = [{ path: 'src/long.rs', line: 40, text: 'line 40' }, { path: 'src/long.rs', line: 12, text: 'line 12' },
       { path: 'docs/long.md', line: 99, text: 'paragraph 50' }, { path: 'docs/fence.md', line: 53, text: 'entry 50' }];
     revealActivity('files', 'text');
     fileSearch.value = 'line';
-    await runFileSearch();
+    const says = [];
+    for (const cut of [true, false]) {
+      window.__ANSWER__.search_text = () => ({ hits, cut });
+      await runFileSearch();
+      const list = el('file-text-hits');
+      says.push({ words: list.querySelector('.hit-empty')?.textContent ?? '', rows: list.querySelectorAll('.text-hit').length });
+    }
     const editor = () => editorViews.get(currentTab()?.pane)?.editor ?? null;
     const caret = () => (editor() ? editor().state.doc.lineAt(editor().state.selection.main.head).number : null);
     const press = async (at, line) => {
@@ -247,8 +253,10 @@ export async function testSearchHitLine(page, ok) {
     };
     const page = await opensAt(2, 'docs/long.md', 'paragraph 50');
     const fence = await opensAt(3, 'docs/fence.md', 'entry 50');
-    return { first, edited, second, kept, page, fence };
+    return { says, first, edited, second, kept, page, fence };
   });
+  ok('a search that stopped at its limit lists what it found and says that is not all; a whole one says nothing',
+    seen.says[0].words !== '' && seen.says[1].words === '' && seen.says.every((one) => one.rows === 4), JSON.stringify(seen.says));
   ok('a content hit opens its file at the line it found, and moves to the line in a file with unsaved edits without losing them', seen.first === 40 && seen.edited && seen.second === 12 && seen.kept === '// edited line 1', JSON.stringify(seen));
   ok('a content hit in a Markdown file opens the page at the paragraph it found, and at the line of a long code block', seen.page && seen.fence, JSON.stringify(seen));
 }

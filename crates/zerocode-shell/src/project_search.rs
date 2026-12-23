@@ -30,6 +30,14 @@ pub(crate) struct TextHit {
     pub(crate) text: String,
 }
 
+/// What a content search answers. `cut` says it stopped at the cap or at its
+/// time limit, so lines it did not reach may stand too.
+#[derive(Serialize, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TextHits {
+    pub(crate) hits: Vec<TextHit>,
+    pub(crate) cut: bool,
+}
+
 /// Find project-relative paths whose file name contains `query`.
 pub(crate) fn search_names(
     root: &Path,
@@ -62,7 +70,7 @@ pub(crate) fn search(
     query: &str,
     options: Option<&SearchOptions>,
     policy: &ExplorerPolicy,
-) -> Result<Vec<TextHit>, String> {
+) -> Result<TextHits, String> {
     let deadline =
         options.map(|_| Instant::now() + Duration::from_millis(policy.search_timeout_ms));
     let defaults = SearchOptions::default();
@@ -81,7 +89,7 @@ pub(crate) fn search(
     };
     let matcher = if options.is_none() {
         let Some(matcher) = literal_matcher(query)? else {
-            return Ok(Vec::new());
+            return Ok(TextHits::default());
         };
         matcher
     } else {
@@ -92,15 +100,14 @@ pub(crate) fn search(
             .map_err(|_| "file.searchInvalidRegex".to_string())?
     };
     if query.is_empty() {
-        return Ok(Vec::new());
+        return Ok(TextHits::default());
     }
     // Legacy calls must retain their exact answer, including on a slow disk.
     // Opting into filtering also opts into the configured deadline.
 
     let mut hits = Vec::new();
     for entry in project_files(root, deadline) {
-        check_deadline(deadline)?;
-        if hits.len() >= policy.hit_cap {
+        if hits.len() >= policy.hit_cap || check_deadline(deadline).is_err() {
             break;
         }
         if include
@@ -127,13 +134,29 @@ pub(crate) fn search(
             continue;
         };
         let room = policy.hit_cap - hits.len();
-        append_line_hits(
+        let in_time = append_line_hits(
             &mut hits, &relative, &contents, &matcher, room, policy, deadline,
-        )?;
+        );
+        if in_time.is_err() {
+            break;
+        }
     }
-    check_deadline(deadline)?;
     hits.sort_by(|left, right| left.path.cmp(&right.path).then(left.line.cmp(&right.line)));
-    Ok(hits)
+    answered(hits, check_deadline(deadline), policy.hit_cap)
+}
+
+/// The lines a search ended with. One that ran out of time with some found
+/// answers those; only with none is running out of time all it can say.
+fn answered(
+    hits: Vec<TextHit>,
+    in_time: Result<(), String>,
+    cap: usize,
+) -> Result<TextHits, String> {
+    let cut = in_time.is_err() || hits.len() >= cap;
+    if hits.is_empty() {
+        in_time?;
+    }
+    Ok(TextHits { hits, cut })
 }
 
 /// Project-relative files that name any of `terms` — in their text or their
@@ -330,13 +353,13 @@ mod tests {
         query: &str,
         options: Option<&SearchOptions>,
     ) -> Result<Vec<TextHit>, String> {
-        search(root, query, options, &ExplorerPolicy::default())
+        search(root, query, options, &ExplorerPolicy::default()).map(|found| found.hits)
     }
     fn find_files(root: &Path, query: &str) -> Result<Vec<String>, String> {
         search_names(root, query, &ExplorerPolicy::default())
     }
     fn find_text(root: &Path, query: &str) -> Result<Vec<TextHit>, String> {
-        search(root, query, None, &ExplorerPolicy::default())
+        search(root, query, None, &ExplorerPolicy::default()).map(|found| found.hits)
     }
 
     #[test]
@@ -419,13 +442,36 @@ mod tests {
             max_hit_line_chars: 2,
             ..Default::default()
         };
-        let hits = search(temp.path(), "été", Some(&options), &policy).unwrap();
+        let TextHits { hits, cut } = search(temp.path(), "été", Some(&options), &policy).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].text, "ÉT");
+        assert!(cut);
         assert_eq!(
             check_deadline(Some(Instant::now())).unwrap_err(),
             "file.searchTimeout"
         );
+    }
+
+    /// A common word in a large checkout ran out of time and answered an
+    /// empty list, whatever it had found.
+    #[test]
+    fn a_search_that_runs_out_of_time_answers_what_it_found() {
+        let found = || {
+            vec![TextHit {
+                path: "a.rs".into(),
+                line: 1,
+                text: "needle".into(),
+            }]
+        };
+        let late = || check_deadline(Some(Instant::now()));
+        assert_eq!(
+            answered(Vec::new(), late(), 10).unwrap_err(),
+            "file.searchTimeout"
+        );
+        for (in_time, cap, cut) in [(late(), 10, true), (Ok(()), 1, true), (Ok(()), 10, false)] {
+            let answer = answered(found(), in_time, cap).expect("its lines");
+            assert_eq!((answer.hits, answer.cut), (found(), cut), "{cap}");
+        }
     }
 
     #[test]
@@ -506,6 +552,18 @@ mod tests {
         let hits = find_text(temp.path(), "needle").expect("search");
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].line, 80_001);
+    }
+
+    /// A long file names a word on hundreds of lines: with room for two
+    /// hundred, one such file pushed every other off the list, unsaid.
+    #[test]
+    fn a_long_file_leaves_room_for_the_others() {
+        let temp = tempfile::tempdir().expect("temp project");
+        for name in ["one.js", "two.js"] {
+            write(temp.path(), name, "needle\n".repeat(300));
+        }
+        let hits = find_text(temp.path(), "needle").expect("search");
+        assert_eq!(hits.len(), 600);
     }
 
     #[test]

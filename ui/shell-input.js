@@ -3502,10 +3502,13 @@ async function runFileSearch() {
   }
 
   let hits;
+  let cut = false;
   try {
-    const command = mode === "name" ? "search_files" : "search_text";
-    const options = mode === "text" ? explorerSearchOptions() : null;
-    hits = await invoke(command, options ? { query, options } : { query });
+    if (mode === "name") hits = await invoke("search_files", { query });
+    else {
+      const options = explorerSearchOptions();
+      ({ hits, cut } = await invoke("search_text", options ? { query, options } : { query }));
+    }
   } catch (error) {
     if (request === fileSearchRequest && root === activeWorktreePath) {
       fileTextHits.replaceChildren();
@@ -3521,7 +3524,7 @@ async function runFileSearch() {
     paintNameHits(hits);
   } else {
     fileHits.hidden = true;
-    paintTextHits(hits, query);
+    paintTextHits(hits, query, cut);
   }
 }
 
@@ -3581,8 +3584,14 @@ function paintNeedle(host, line, needle) {
 /* A content hit is three facts — which file, which line, what the line says.
  * The number is the one the viewer's own gutter shows, so the eye carries
  * from this list into the file without recounting. */
-function paintTextHits(hits, query) {
+function paintTextHits(hits, query, cut) {
   const rows = document.createDocumentFragment();
+  if (cut) {
+    const some = document.createElement("p");
+    some.className = "hit-empty";
+    some.textContent = t("file.searchCut", "찾은 줄의 일부만 보입니다. 나머지를 보려면 포함할 경로를 좁혀 주세요.");
+    rows.appendChild(some);
+  }
   for (const hit of hits) {
     const row = document.createElement("div");
     row.className = "text-hit";

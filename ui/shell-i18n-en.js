@@ -528,6 +528,7 @@ registerI18nCatalog("en", {
     "file.searchInvalidRegex": "The regular expression is invalid. Check brackets and repetition symbols.",
     "file.searchInvalidGlob": "The path pattern is invalid. Check wildcards and brackets.",
     "file.searchTimeout": "The search reached its time limit. Narrow the included paths.",
+    "file.searchCut": "Only some of the lines are shown. Narrow the included paths to see the rest.",
     "file.searchFailed": "Could not search. Check the paths and filters.",
     "tree.dragPreview": "{{count}} items → {{folder}}",
     "tree.dragConflict": "Name conflict or invalid destination",

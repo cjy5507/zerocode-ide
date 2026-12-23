@@ -528,6 +528,7 @@ registerI18nCatalog("es", {
     "file.searchInvalidRegex": "La expresión regular no es válida. Revisa los paréntesis y los símbolos de repetición.",
     "file.searchInvalidGlob": "El patrón de ruta no es válido. Revisa los comodines y los paréntesis.",
     "file.searchTimeout": "La búsqueda alcanzó su límite de tiempo. Reduce las rutas incluidas.",
+    "file.searchCut": "Solo se muestran algunas líneas. Reduce las rutas incluidas para ver el resto.",
     "file.searchFailed": "No se pudo buscar. Revisa las rutas y los filtros.",
     "tree.dragPreview": "{{count}} elementos → {{folder}}",
     "tree.dragConflict": "Nombre en conflicto o destino no válido",

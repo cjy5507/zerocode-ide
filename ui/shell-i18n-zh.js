@@ -528,6 +528,7 @@ registerI18nCatalog("zh", {
     "file.searchInvalidRegex": "正则表达式无效。请检查括号和重复符号。",
     "file.searchInvalidGlob": "路径模式无效。请检查通配符和括号。",
     "file.searchTimeout": "搜索已超时。请缩小包含路径范围。",
+    "file.searchCut": "仅显示部分结果。要查看其余结果，请缩小包含路径范围。",
     "file.searchFailed": "无法搜索。请检查路径和筛选条件。",
     "tree.dragPreview": "{{count}} 项 → {{folder}}",
     "tree.dragConflict": "名称冲突或目标路径无效",

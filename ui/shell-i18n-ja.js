@@ -528,6 +528,7 @@ registerI18nCatalog("ja", {
     "file.searchInvalidRegex": "正規表現が無効です。括弧と繰り返し記号を確認してください。",
     "file.searchInvalidGlob": "パスのパターンが無効です。ワイルドカードと括弧を確認してください。",
     "file.searchTimeout": "検索の制限時間に達しました。対象パスを絞り込んでください。",
+    "file.searchCut": "一部の行だけを表示しています。残りを見るには対象パスを絞り込んでください。",
     "file.searchFailed": "検索できませんでした。パスとフィルターを確認してください。",
     "tree.dragPreview": "{{count}}件 → {{folder}}",
     "tree.dragConflict": "名前の競合または無効な移動先",

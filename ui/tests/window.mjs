@@ -15881,17 +15881,17 @@ await page.evaluate(() => {
 });
 await page.waitForFunction(() => typeof window.__SEARCH_RESOLVERS__.newer === "function");
 await page.evaluate(() => {
-  window.__SEARCH_RESOLVERS__.newer([
+  window.__SEARCH_RESOLVERS__.newer({ cut: false, hits: [
     { path: "src/newer.rs", line: 2, text: "newer result" },
-  ]);
+  ] });
 });
 await page.waitForFunction(
   () => document.querySelector("#file-text-hits .hit-path")?.textContent === "src/newer.rs",
 );
 await page.evaluate(() => {
-  window.__SEARCH_RESOLVERS__.older([
+  window.__SEARCH_RESOLVERS__.older({ cut: false, hits: [
     { path: "src/older.rs", line: 1, text: "older result" },
-  ]);
+  ] });
 });
 await page.waitForTimeout(50);
 const searchOwner = await page.evaluate(async () => {
