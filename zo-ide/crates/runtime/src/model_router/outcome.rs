@@ -239,8 +239,6 @@ impl VerdictSubject {
     }
 }
 
-// NOTE: `PartialEq` only (not `Eq`) — `signal_weight: Option<f32>` (P3 schema
-// v2) has no total ordering, so the whole struct cannot derive `Eq`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RouteOutcomeRecord {
@@ -326,12 +324,6 @@ pub struct RouteOutcomeRecord {
     /// replaced by a measured one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub probe_confidence: Option<String>,
-    /// Reserved for a future weighted-signal source (e.g. a verdict weighted
-    /// differently from a run completion). Not populated or consumed yet;
-    /// the field exists now so the schema shape is fixed before a consumer
-    /// lands (mirrors the `TiersProvenance::Learned` reservation pattern).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub signal_weight: Option<f32>,
     // --- P1 decision-surface (orchestration-accuracy roadmap): which KIND of
     // orchestration decision this record is evidence for, plus two outcome
     // refinements the accuracy dashboard reads. All OPTIONAL + serde-default,
@@ -438,7 +430,6 @@ impl RouteOutcomeRecord {
             duration_ms: None,
             route_source: None,
             probe_confidence: None,
-            signal_weight: None,
             decision: None,
             decision_width: None,
             reworked: None,
@@ -668,12 +659,6 @@ impl RouteOutcomeRecord {
     #[must_use]
     pub fn with_probe_confidence(mut self, probe_confidence: Option<String>) -> Self {
         self.probe_confidence = probe_confidence.filter(|value| !value.trim().is_empty());
-        self
-    }
-
-    #[must_use]
-    pub fn with_signal_weight(mut self, signal_weight: Option<f32>) -> Self {
-        self.signal_weight = signal_weight;
         self
     }
 }
@@ -1396,7 +1381,7 @@ pub(super) fn decisive_outcome(status: &str, provider_error_class: Option<&str>)
 /// restated verdict twice, and turned every wasted lane into a second win.
 ///
 /// The rule, one place for every learner (the per-route summary, the weighted
-/// hint, learned specialty, agent routing, complexity calibration):
+/// hint, agent routing, complexity calibration):
 /// - a `fold` never teaches: it is the accuracy report's wasted-spawn
 ///   accounting, and the lane's run already has its own receipt;
 /// - an attributed attempt (`run_id`) is ONE sample. A settled verdict about
@@ -1541,14 +1526,6 @@ fn settled_verdict(record: &RouteOutcomeRecord) -> Option<bool> {
 /// (routing behavior stays byte-identical); a later phase can switch the
 /// live call site to this function once that behavior change is explicitly
 /// signed off.
-///
-/// **Still unwired as of Phase 6** (`model_router::learned`): Phase 6 reuses
-/// this fn's underlying MACHINERY — `recency_weight` and `decisive_outcome`
-/// are shared, `pub(super)`, with the learned-specialty aggregator — but does
-/// NOT call `weighted_feedback_hint_for_route_key` itself, and does not flip
-/// `apply.rs`'s plain per-route-key feedback path onto it either. That
-/// remains a deliberately separate, deferred behavior-freeze decision until
-/// the sibling path is explicitly approved after soak.
 #[must_use]
 pub fn weighted_feedback_hint_for_route_key(
     records: &[RouteOutcomeRecord],
@@ -1589,7 +1566,7 @@ pub fn weighted_feedback_hint_for_route_key(
 /// after `now`, e.g. a fixed test `now` or minor clock skew — that reads as
 /// "fresh", weight 1.0, never > 1.0 or negative).
 #[allow(clippy::cast_precision_loss)]
-pub(super) fn recency_weight(recorded_at: u64, now: u64) -> f64 {
+fn recency_weight(recorded_at: u64, now: u64) -> f64 {
     let age_seconds = now.saturating_sub(recorded_at);
     let age_days = age_seconds as f64 / 86_400.0;
     0.5_f64.powf(age_days / FEEDBACK_HALF_LIFE_DAYS)
@@ -2177,8 +2154,7 @@ pub(crate) mod tests {
             .with_risk(Some("low".to_string()))
             .with_effort_level(Some("ultra".to_string()))
             .with_duration_ms(Some(12_345))
-            .with_route_source(Some("auto".to_string()))
-            .with_signal_weight(Some(1.5));
+            .with_route_source(Some("auto".to_string()));
 
         let json = serde_json::to_string(&record).expect("serialize");
         assert!(json.contains("\"role\":\"analysis\""));
@@ -2187,7 +2163,6 @@ pub(crate) mod tests {
         assert!(json.contains("\"effortLevel\":\"ultra\""));
         assert!(json.contains("\"durationMs\":12345"));
         assert!(json.contains("\"routeSource\":\"auto\""));
-        assert!(json.contains("\"signalWeight\":1.5"));
 
         let round_tripped: RouteOutcomeRecord = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(round_tripped, record);
@@ -2201,7 +2176,6 @@ pub(crate) mod tests {
     fn verifier_model_round_trips_and_is_omitted_when_absent() {
         let paired = RouteOutcomeRecord::new("main", "turn", "claude-opus-4-8", "completed")
             .with_signal("verdict")
-            .with_signal_weight(Some(1.0))
             .with_verifier_model(Some("gpt-5.6-sol".to_string()));
         let json = serde_json::to_string(&paired).expect("serialize");
         assert!(json.contains("\"verifierModel\":\"gpt-5.6-sol\""), "{json}");
@@ -2225,7 +2199,7 @@ pub(crate) mod tests {
 
     /// Backward-compat: 10 REAL lines captured from a live
     /// `route-outcomes.jsonl` (pre-v2 schema — no `role`/`complexity`/`risk`/
-    /// `effortLevel`/`durationMs`/`routeSource`/`signalWeight` fields at all).
+    /// `effortLevel`/`durationMs`/`routeSource` fields at all).
     /// Every v2 field must deserialize to `None` and every line must parse —
     /// the store must never need a migration to accept the schema change.
     /// This is a fixed string fixture (NOT a read of the live file at test
@@ -2257,7 +2231,6 @@ pub(crate) mod tests {
             assert_eq!(record.effort_level, None);
             assert_eq!(record.duration_ms, None);
             assert_eq!(record.route_source, None);
-            assert_eq!(record.signal_weight, None);
             assert_eq!(record.verifier_model, None);
             assert_eq!(record.decision, None);
             assert_eq!(record.decision_width, None);

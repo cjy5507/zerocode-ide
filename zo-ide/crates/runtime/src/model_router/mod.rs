@@ -12,7 +12,6 @@ mod calibration;
 mod completion;
 mod decision;
 mod inventory;
-mod learned;
 mod outcome;
 mod policy;
 mod probe;
@@ -43,7 +42,6 @@ pub use decision::{
     AxisMetrics, AxisReading, AxisSample, DecisionAnswer, DecisionRejection, DecisionVerdict,
     CALIBRATION_BINS, PROBABILITY_SUM_TOLERANCE,
 };
-pub use learned::{LearnedSpecialtyEntry, LearnedSpecialtyHint};
 pub use outcome::{
     is_terminal_outcome_status, read_route_outcomes,
     record_route_outcome, resolve_verdict_basis, route_outcome_log_path,

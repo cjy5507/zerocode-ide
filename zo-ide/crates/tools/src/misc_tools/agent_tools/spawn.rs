@@ -653,10 +653,7 @@ fn record_agent_verdict_outcome(job: &AgentJob, completion: &AgentCompletion) {
         if passed { "completed" } else { "failed" },
     )
     .with_signal("verdict")
-    .with_decision(runtime::DecisionKind::Verify)
-    // Strict pass/fail judgement — same convention/weight as
-    // `workflow_tools::engine::attribution::VerdictKind::PassFail`.
-    .with_signal_weight(Some(1.0));
+    .with_decision(runtime::DecisionKind::Verify);
     // The turn this verdict is ABOUT. A main-turn verdict used to name no
     // attempt at all, which is exactly why it met no request row and no
     // timing row: `<sessionId>@<turn>` is the key that joins it to what the
@@ -694,7 +691,7 @@ fn record_bound_verdict(
         attribution::record_verdict_outcome_for_attempt(
             Some(judged),
             passed,
-            attribution::VerdictKind::PassFail,
+            runtime::VerdictSubject::Work,
             runtime::VerdictBasis::Model,
         );
         return;
@@ -705,7 +702,7 @@ fn record_bound_verdict(
             job.registry.as_deref(),
             &job.manifest.agent_id,
             false,
-            attribution::VerdictKind::ValidatorFault,
+            runtime::VerdictSubject::Validator,
             runtime::VerdictBasis::Model,
         );
     }

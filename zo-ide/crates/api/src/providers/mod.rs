@@ -289,9 +289,8 @@ pub struct RouterPriors {
     pub deep_flagship_tokens: Vec<String>,
     /// The router's cold-start specialty seed: for each route role key
     /// (`coding`, `analysis`, …) the lineage families that get the seed's
-    /// small preference before any verified outcome speaks. A table the
-    /// learned specialty score retires as its confidence ramps; kept as
-    /// catalog data so a preference is an edit, never a rebuild.
+    /// small preference. Kept as catalog data so a preference is an edit,
+    /// never a rebuild.
     pub specialty_seed: BTreeMap<String, Vec<String>>,
 }
 

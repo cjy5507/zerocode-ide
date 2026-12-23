@@ -1,5 +1,4 @@
 use super::inventory::{ModelDescriptor, ModelInventory};
-use super::learned::LearnedSpecialtyHint;
 use super::outcome::CONFIDENT_DECISIVE_SAMPLES;
 use super::selector::{select_model, RoleOverride, RoleSelector};
 use super::target::{RouteRole, RoutingTarget};
@@ -50,32 +49,26 @@ pub enum EffortCeiling {
 
 /// Provenance of a model's tier assignment, so `/smart doctor` (Phase 7) can
 /// audit *why* a model landed in a tier instead of treating every entry as an
-/// equally-confident fact (design principle: cold-start priors must be
-/// labeled and self-retiring once learned data exists).
+/// equally-confident fact.
 ///
 /// - `Fallback` — no capability data at all; the tier was guessed from a
 ///   marketing-name token (`is_deep_flagship`) or a generic frontier-family
 ///   grant. Weakest justification.
 /// - `ColdStartPrior` — derived from a real provider-declared capability fact
 ///   (today: `effort_ceiling == Ultra` grants Deep) but still a static rule,
-///   not outcome data — Phase 6 learned demotion can override it.
+///   not outcome data.
 /// - `ProviderDeclared` — the model's tier set was derived directly from the
 ///   provider's OWN stated lineup positioning (`api::declared_model_class`:
 ///   e.g. OpenAI's Codex model cache "Latest frontier agentic coding model",
 ///   or Anthropic's public Mythos-class-above-Opus positioning), not a name-
 ///   token guess or an effort-ceiling side-effect. Checked FIRST in
-///   `model_inventory::tiers_for_model` — the strongest static justification,
-///   though still overridable by Phase 6 learned data once it exists.
-/// - `Learned` — set from accumulated outcome data. Not produced anywhere
-///   yet (Phase 6); the variant exists now so the field/enum shape is fixed
-///   before that consumer lands.
+///   `model_inventory::tiers_for_model` — the strongest justification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TiersProvenance {
     #[default]
     Fallback,
     ColdStartPrior,
     ProviderDeclared,
-    Learned,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -407,23 +400,15 @@ pub(super) const MAX_FEEDBACK_ADJUSTMENT: i16 = 120;
 /// Score bonus for a capability selector match (`score_model_with_context`'s
 /// `selector.capability` check) — the HARD gate of the scoring ladder: a
 /// capability names something the role functionally requires (a verifier
-/// without `Verification` cannot do the job), so no learned or feedback
-/// signal may ever promote a model past a rival's capability match. Named
+/// without `Verification` cannot do the job), so no feedback signal may ever
+/// promote a model past a rival's capability match. Named
 /// (rather than a `1_000` literal at the call site) so the compile-time
 /// inviolability proof in `tests.rs` binds to the same value the scorer uses.
 pub(super) const CAPABILITY_MATCH_BONUS: i32 = 1_000;
 
 /// Score bonus for a capability-tier selector match (`score_model_with_context`'s
 /// `selector.tier` check) — the "tier gate". EVERY score adjustment (seed,
-/// learned blend, feedback) stays under it; no score signal outbids a tier
-/// match. A tier label is still overturnable — a tier is a preference
-/// profile, not a functional requirement, and a signal that can never outrank
-/// the profile it is supposed to correct is decorative — but that works
-/// through rung MEMBERSHIP, not score: a twice-gated learned landslide
-/// ([`learned_tier_exempt_from_selector`]) enters the rung AT PAR (it earns
-/// this same bonus via [`TiersProvenance::Learned`]) and then wins or loses
-/// on the evidence blend like any member, instead of buying the gap with a
-/// bonus large enough to also drown every legitimate in-rung signal.
+/// feedback) stays under it; no score signal outbids a tier match.
 /// Also reused, at the SAME value, by the Default-role difficulty-tier bonus
 /// in `score_model_with_context` — that call site's own comment already
 /// documented "same +300 weight as a selector tier match" as an intentional
@@ -432,38 +417,8 @@ pub(super) const CAPABILITY_MATCH_BONUS: i32 = 1_000;
 pub(super) const TIER_MATCH_BONUS: i32 = 300;
 
 /// Magnitude of the cold-start specialty seed (`cold_start_specialty_seed`'s
-/// per-role family preference). Named at module level because it anchors the
-/// scoring ladder's "prior knowledge" scale — the rung-admission magnitude
-/// floor is defined in terms of it rather than as a free number.
+/// per-role family preference).
 pub(super) const SPECIALTY_SEED_MAGNITUDE: i32 = 60;
-
-/// Confidence floor (permille) for rung admission
-/// ([`learned_tier_exempt_from_selector`]): the confidence ramp one weighted
-/// sample short of full — `(RAMP−1)/RAMP` of 1000, i.e. 875‰ for the 8-sample
-/// ramp. DERIVED from [`super::learned::CONFIDENCE_RAMP_SAMPLE_COUNT`], not
-/// hand-tuned.
-///
-/// Why not "exactly 1000" (the ramp's maximum): confidence decays
-/// continuously with time while a threshold AT the maximum is a cliff — six
-/// hours of pure time decay (zero new evidence) drops a ten-sample landslide
-/// from 1000‰ to 998‰ and would flip both rung membership and the route with
-/// it, making the same role route differently by time of day near the
-/// boundary. One sample's worth of decay headroom means arming still requires
-/// a genuinely full ramp of fresh evidence at some point, but the armed state
-/// survives ordinary between-run staleness; losing a full sample's weight —
-/// or any actual counter-evidence, which also drags `model_adjustment` down —
-/// still disarms it.
-pub(super) const RUNG_ADMISSION_MIN_CONFIDENCE_PERMILLE: i16 = {
-    let ramp = super::learned::CONFIDENCE_RAMP_SAMPLE_COUNT;
-    (ramp - 1) * 1000 / ramp
-};
-
-/// Magnitude floor for rung admission, anchored to the scoring ladder's
-/// existing prior-knowledge scale: the learned lead must be at least as large
-/// as the cold-start seed it is overriding ([`SPECIALTY_SEED_MAGNITUDE`]) —
-/// evidence weaker than the prior never overturns a tier label.
-#[allow(clippy::cast_possible_truncation)]
-pub(super) const RUNG_ADMISSION_MIN_ADJUSTMENT: i16 = SPECIALTY_SEED_MAGNITUDE as i16;
 
 /// How much of [`TIER_MATCH_BONUS`] a tier match earns when the tier itself was
 /// GUESSED rather than declared.
@@ -483,8 +438,8 @@ pub(super) const RUNG_ADMISSION_MIN_ADJUSTMENT: i16 = SPECIALTY_SEED_MAGNITUDE a
 /// just stops winning against evidence.
 pub(super) fn tier_match_bonus_for(provenance: TiersProvenance) -> i32 {
     match provenance {
-        // The provider said so, or real outcomes did.
-        TiersProvenance::ProviderDeclared | TiersProvenance::Learned => TIER_MATCH_BONUS,
+        // The provider said so.
+        TiersProvenance::ProviderDeclared => TIER_MATCH_BONUS,
         // Derived from a real capability signal (an Ultra effort ceiling), but
         // still an inference rather than a statement.
         TiersProvenance::ColdStartPrior => TIER_MATCH_BONUS - 40,
@@ -626,16 +581,6 @@ pub struct RoutePolicyContext {
     /// model absent from this list is treated as 0 decisive samples — the
     /// common brand-new/zero-history case this phase exists to fix.
     pub exploration_decisive_counts: Vec<(String, u32)>,
-    /// Phase 6 learned-specialty hint, injected by `smart_router::apply`
-    /// (application layer — engine purity, no IO in this module). Default
-    /// (empty/[`LearnedSpecialtyHint::disabled`]) is BYTE-IDENTICAL to
-    /// pre-Phase-6 routing: `effective_specialty_adjustment` falls back to
-    /// `cold_start_specialty_seed` whenever this hint has no entry for a
-    /// (role, model) pair. `smart.learnedSpecialty` gates what the caller
-    /// injects here (`off`/`shadow` inject an empty hint into the REAL
-    /// request; only `on` injects live data) — see that setting's doc in
-    /// `tools::smart_router::settings`.
-    pub learned_specialty: LearnedSpecialtyHint,
     /// The Smart execution-contract flavor this route runs under
     /// (`smart.policy`, injected by the application layer). The type default
     /// (`Classic`) keeps an uninjected context byte-identical to
@@ -665,7 +610,6 @@ impl RoutePolicyContext {
             && self.provider_headroom.is_empty()
             && self.exploration_slot.is_none()
             && self.exploration_decisive_counts.is_empty()
-            && self.learned_specialty.is_empty()
     }
 
     /// An empty allowlist allows every provider; matching is case-insensitive.
@@ -795,17 +739,6 @@ pub enum RouteDecisionSource {
     /// later learning phase can tell an unforced best-of-breed pick apart
     /// from a deliberate cold-start sampling pick.
     Exploration,
-    /// AUTO's winner was in the pool only because learned evidence admitted it
-    /// to a rung its declared tier does not reach
-    /// (`learned_tier_exempt_from_selector`).
-    ///
-    /// Kept apart from [`RouteDecisionSource::AutoSelector`] for the same
-    /// reason [`RouteDecisionSource::Exploration`] is: the outcome store feeds
-    /// the very learning that granted the admission, so filing "we let this one
-    /// in" as "this one won on its own standing" closes a loop where a
-    /// promotion becomes its own evidence. Projected to `"learned-admission"`
-    /// by `apply.rs`'s `route_source_label`.
-    LearnedAdmission,
     MainModelFallback,
     FallbackDisabled,
 }
@@ -912,8 +845,6 @@ pub fn route_model(request: &RouteRequest, inventory: &ModelInventory) -> RouteD
             // model it landed on qualifies for the rung.
             let source = if selection.exploration_fired {
                 RouteDecisionSource::Exploration
-            } else if selection.learned_admission {
-                RouteDecisionSource::LearnedAdmission
             } else {
                 RouteDecisionSource::AutoSelector
             };
@@ -923,9 +854,6 @@ pub fn route_model(request: &RouteRequest, inventory: &ModelInventory) -> RouteD
             }
             if selection.exploration_fired {
                 extra_guardrails.push("exploration");
-            }
-            if selection.learned_admission {
-                extra_guardrails.push("learned-admission");
             }
             return decision_with_note(
                 request,
@@ -1023,21 +951,12 @@ pub fn route_model_fallback_candidates(
 }
 
 /// One scored candidate in an auto/selector ranking.
-///
-/// A named struct rather than a `(model, score, index, bool)` tuple: `admitted`
-/// is a fact only the *filter* knows (it is what let the candidate through),
-/// and recomputing it later would mean duplicating the ranking's own scoring
-/// and penalty arithmetic — the "second formula" mistake this module has paid
-/// for before. Carried instead.
 #[derive(Clone, Copy)]
 struct RankedCandidate<'a> {
     model: &'a ModelDescriptor,
     score: i32,
     /// Inventory position, the deterministic tie-break.
     index: usize,
-    /// The candidate cleared its selector only through learned admission, not
-    /// on its declared tier. See [`RouteDecisionSource::LearnedAdmission`].
-    admitted: bool,
 }
 
 fn ranked_route_candidates<'a>(
@@ -1081,13 +1000,10 @@ fn ranked_selector_candidates<'a>(
         .iter()
         .enumerate()
         .filter(|(_, model)| selector_matches_context(model, selector))
-        // An explicit family selector admits nobody on learned evidence — it
-        // matches on the declared tier or not at all.
         .map(|(index, model)| RankedCandidate {
             model,
             score: selector_score(model, selector),
             index,
-            admitted: false,
         })
         .collect()
 }
@@ -1128,115 +1044,21 @@ fn ranked_context_candidates<'a>(
         .models()
         .iter()
         .enumerate()
-        .filter_map(|(index, model)| {
-            // Which of the two gates let this candidate through is the fact the
-            // decision source turns on, so it is captured here rather than
-            // re-derived from the winner later.
-            let natively = selector_matches_context(model, selector);
-            let admitted = !natively
-                && learned_tier_exempt_from_selector(
-                    model,
-                    selector,
-                    request.effective_role(),
-                    request.context.risk,
-                    &request.context.learned_specialty,
-                );
-            (natively || admitted).then_some((index, model, admitted))
-        })
-        .filter(|(_, model, _)| request.context.provider_allowed(model.provider()))
-        .filter(|(_, model, _)| route_candidate_allowed(model, request, inventory))
-        .filter(|(_, model, _)| automatic_implementation_candidate_allowed(model, request, inventory))
-        .map(|(index, model, admitted)| RankedCandidate {
+        .filter(|(_, model)| selector_matches_context(model, selector))
+        .filter(|(_, model)| request.context.provider_allowed(model.provider()))
+        .filter(|(_, model)| route_candidate_allowed(model, request, inventory))
+        .filter(|(_, model)| automatic_implementation_candidate_allowed(model, request, inventory))
+        .map(|(index, model)| RankedCandidate {
             model,
             score: score_model_with_context(model, selector, request, inventory),
             index,
-            admitted,
         })
         .collect()
 }
 
-/// Whether a learned win-rate landslide admits `model` into a rung whose
-/// selector it fails ONLY on the tier requirement.
-///
-/// The rung ladder is where the tier hierarchy actually binds: a selector's
-/// tier is a hard membership filter and a lower rung sits a full
-/// [`AUTO_SELECTOR_FALLBACK_PENALTY`] below, so no score adjustment alone can
-/// ever lift a lower-tier model past it — the learned win rate was computed
-/// and then discarded at this exact fence. A pair that clears the admission
-/// gates ([`LearnedSpecialtyEntry::earns_rung_admission`] — near-full-ramp
-/// confidence AND an extreme positive lead) earns candidacy in the rung AT
-/// PAR: `score_model_with_context` grants it the tier bonus under
-/// [`TiersProvenance::Learned`] (evidence outranks a guess, ties a
-/// declaration), and from there it competes on the evidence blend like any
-/// member.
-///
-/// Deliberately narrow, on four axes:
-/// - The tier requirement is the ONLY waivable clause. Capability, provider,
-///   family, class, and freshness must all still hold — a capability names
-///   something the role functionally requires, and no amount of learned
-///   evidence admits a model that cannot do the job.
-/// - ONE rung up, only ([`promotion_tier_target`]): the evidence was earned
-///   against same-role peers, not against a rung two levels distant, and the
-///   ladder is climbed the way it was learned — a Fast-only model does not
-///   leapfrog into a Deep rung, and a HIGHER-tier model never "promotes"
-///   DOWNWARD into a cheaper rung (tier `Fast` is a latency/cost profile the
-///   win-rate signal knows nothing about).
-/// - Never for a non-negotiable route ([`route_is_non_negotiable`], shared
-///   verbatim with exploration): the checking roles and High/Critical-risk
-///   work take no membership experiments, same as they take no exploration.
-/// - Cheapest check first: the learned lookup runs before any selector
-///   cloning, so the default zero-data/shadow configuration pays one `Vec`
-///   scan of an EMPTY hint and nothing else.
-fn learned_tier_exempt_from_selector(
-    model: &ModelDescriptor,
-    selector: &RoleSelector,
-    role: RouteRole,
-    risk: RouteTaskRisk,
-    learned: &LearnedSpecialtyHint,
-) -> bool {
-    let Some(required_tier) = selector.tier else {
-        return false;
-    };
-    if route_is_non_negotiable(risk, role) {
-        return false;
-    }
-    let Some(entry) = learned.entry_for(role, model.id()) else {
-        return false;
-    };
-    if !entry.earns_rung_admission() {
-        return false;
-    }
-    if model.has_tier(required_tier) {
-        // An ordinary match — nothing to waive.
-        return false;
-    }
-    if promotion_tier_target(model) != Some(required_tier) {
-        return false;
-    }
-    let tierless = RoleSelector { tier: None, ..selector.clone() };
-    selector_matches_context(model, &tierless)
-}
-
-/// The one rung a model may be promoted INTO by learned evidence: the tier
-/// immediately above its strongest declared tier. `None` for a Deep model
-/// (nothing above) — and, because the target is strictly ABOVE, a model
-/// never "promotes" into a rung below anything it already holds.
-fn promotion_tier_target(model: &ModelDescriptor) -> Option<ModelTier> {
-    match model.strongest_tier()? {
-        ModelTier::Fast => Some(ModelTier::Balanced),
-        ModelTier::Balanced => Some(ModelTier::Strong),
-        ModelTier::Strong => Some(ModelTier::Deep),
-        ModelTier::Deep => None,
-    }
-}
-
-/// Routes where membership experiments are off the table, PERIOD — shared
-/// verbatim by exploration ([`exploration_slot_for_route`]) and learned rung
-/// admission ([`learned_tier_exempt_from_selector`]), so the two features
-/// can never disagree about where the "don't experiment on the checkers"
-/// line sits: the roles that verify work must not themselves be waived onto
-/// unproven rungs, and High/Critical-risk work gets the boring, declared
-/// ladder.
+/// Routes exploration ([`exploration_slot_for_route`]) never touches: the
+/// roles that verify work stay on proven models, and High/Critical-risk work
+/// gets the boring, declared ladder.
 fn route_is_non_negotiable(risk: RouteTaskRisk, role: RouteRole) -> bool {
     matches!(risk, RouteTaskRisk::High | RouteTaskRisk::Critical)
         || matches!(role, RouteRole::Verifier | RouteRole::Reviewer | RouteRole::Judge)
@@ -1715,7 +1537,6 @@ fn propagate_fast_tier_to_balanced_pick(
         source,
         RouteDecisionSource::AutoSelector
             | RouteDecisionSource::Exploration
-            | RouteDecisionSource::LearnedAdmission
             | RouteDecisionSource::ManualSelector
     );
     if !router_chosen || resolved_model.contains('[') {
@@ -1774,10 +1595,10 @@ pub fn recommended_effort_for(role: RouteRole, complexity: RouteTaskComplexity, 
 /// whether cooldown changed the pick, not to attribute exploration.
 /// AUTO's winner plus how it got there.
 ///
-/// A struct rather than a tuple of flags: the caller has to distinguish three
+/// A struct rather than a tuple of flags: the caller has to distinguish two
 /// different *reasons* a pick is not an ordinary best-of-breed win, and a
-/// positional `(_, bool, bool, bool)` is where a mis-ordered argument stops
-/// being a compile error.
+/// positional `(_, bool, bool)` is where a mis-ordered argument stops being a
+/// compile error.
 struct AutoSelection<'a> {
     winner: Option<&'a ModelDescriptor>,
     /// The winner differs from what would have been picked with no provider on
@@ -1785,9 +1606,6 @@ struct AutoSelection<'a> {
     quota_degraded: bool,
     /// Phase 5's deterministic rotation picked an under-sampled same-rung rival.
     exploration_fired: bool,
-    /// The winner was admitted to its rung by learned evidence rather than by
-    /// its declared tier. See [`RouteDecisionSource::LearnedAdmission`].
-    learned_admission: bool,
 }
 
 fn select_auto_model_with_quota_note<'a>(
@@ -1796,14 +1614,12 @@ fn select_auto_model_with_quota_note<'a>(
 ) -> AutoSelection<'a> {
     let scored = ranked_auto_candidates(request, inventory);
     let (winner, exploration_fired) = select_ranked_auto_candidate(request, &scored);
-    let learned_admission = winner.is_some_and(|candidate| candidate.admitted);
     let model = winner.map(|candidate| candidate.model);
     if request.context.cooldown_providers.is_empty() {
         return AutoSelection {
             winner: model,
             quota_degraded: false,
             exploration_fired,
-            learned_admission,
         };
     }
     let mut neutral_request = request.clone();
@@ -1816,7 +1632,6 @@ fn select_auto_model_with_quota_note<'a>(
         winner: model,
         quota_degraded,
         exploration_fired,
-        learned_admission,
     }
 }
 
@@ -1880,18 +1695,7 @@ fn auto_reason(request: &RouteRequest) -> &'static str {
 /// cold-start family seed but far below capability+tier gates, so fan-out lanes
 /// can exercise comparable connected models (for example qwen next to
 /// gpt/claude) without stepping down to a materially worse role fit.
-/// Sibling-spread (lane anti-affinity) score window. DERIVED from the
-/// specialty slot's actual bound: the window's documented purpose is that a
-/// specialty-prior difference alone never breaks sibling spread, and the
-/// biggest gap that slot can create between a favored model and an unseeded
-/// near-peer is exactly [`super::learned::LEARNED_SPECIALTY_BOUND`] (the
-/// `<=` comparison makes the bound itself inclusive). It was `65` — sized
-/// "just above the cold-start family seed" (±60) — from before Phase 6
-/// widened the same slot to a ±90 learned blend; the window did not follow,
-/// so EVERY rung-admission-armed entry (conf ≥ 875‰ ⇒ blend > 65) collapsed
-/// a 4-lane fan-out to one model and cross-model agreement silently died
-/// exactly where the evidence said fan-out was worth having.
-const LANE_SPREAD_SCORE_WINDOW: i32 = super::learned::LEARNED_SPECIALTY_BOUND as i32;
+const LANE_SPREAD_SCORE_WINDOW: i32 = 90;
 
 /// Score gap that separates each AUTO selector fallback rung. It is larger
 /// than any in-rung scorer contribution, preserving the fallback ladder while
@@ -1903,26 +1707,17 @@ pub(super) const AUTO_SELECTOR_FALLBACK_PENALTY: i32 = 1_000_000;
 /// rotation ([`select_exploration_candidate`]). Deliberately WIDER than
 /// [`LANE_SPREAD_SCORE_WINDOW`] (sized only for near-tied lane siblings).
 ///
-/// DERIVED as the sum of the two learned-signal swings an established
-/// incumbent carries, because they are not independent knobs: the outcome
-/// feedback (±[`MAX_FEEDBACK_ADJUSTMENT`]) and the learned specialty blend
-/// (±[`super::learned::LEARNED_SPECIALTY_BOUND`]) are computed FROM THE SAME
-/// outcome log, so a model that has genuinely been winning maxes both
-/// together as its normal steady state — not as a rare stacking. The window
-/// was a flat `200`, sized before Phase 6 against feedback alone ("must
-/// clear ±120"); a routine winner's 90+120=210 then pushed every
-/// zero-history rival out of the window and exploration stopped dead — the
-/// exact stuck-incumbent state this phase exists to fix (`gpt-5.6-sol`
-/// stuck at 2 samples), welded shut precisely for the models doing well.
-/// The `<=` comparison makes the sum itself inclusive.
+/// It clears the whole outcome-feedback swing (±[`MAX_FEEDBACK_ADJUSTMENT`]) an
+/// established incumbent carries, with room for the gaps a prior or a release
+/// rank adds: a winner's own score must not push every zero-history rival out
+/// of the window — the stuck incumbent this phase exists to fix.
 ///
 /// Still two orders of magnitude below [`AUTO_SELECTOR_FALLBACK_PENALTY`]
 /// (1,000,000, the gap between adjacent AUTO selector fallback rungs), so
 /// exploration can structurally never reach into a lower-fit selector rung —
 /// see `exploration_rotation_never_crosses_rung_boundary` for the executable
 /// proof that this bound holds even under a worst-case in-rung score spread.
-pub(super) const EXPLORATION_SCORE_WINDOW: i32 =
-    (super::learned::LEARNED_SPECIALTY_BOUND as i32) + (MAX_FEEDBACK_ADJUSTMENT as i32);
+pub(super) const EXPLORATION_SCORE_WINDOW: i32 = 210;
 
 fn select_ranked_auto_candidate<'a>(
     request: &RouteRequest,
@@ -2168,23 +1963,10 @@ fn score_model_with_context(
     }
     if selector.tier.is_some_and(|tier| model.has_tier(tier)) {
         score += tier_match_bonus_for(model.tiers_provenance_value());
-    } else if learned_tier_exempt_from_selector(
-        model,
-        selector,
-        request.effective_role(),
-        request.context.risk,
-        &request.context.learned_specialty,
-    ) {
-        // Admitted by learned evidence: enter the rung AT PAR. The tier this
-        // model competes on was learned from real outcomes, so the bonus is
-        // scored under `Learned` provenance — evidence outranks a name-token
-        // guess and ties a provider declaration — NOT the (possibly guessed)
-        // provenance of the tier label the evidence just overruled.
-        score += tier_match_bonus_for(TiersProvenance::Learned);
     }
     if selector.class.as_ref().is_some_and(|class| model.class_matches(class)) { score += 75; }
     if model.id() == request.main_model { score += same_main_bonus(request.effective_role()); }
-    score += effective_specialty_adjustment(request.effective_role(), model, &request.context.learned_specialty);
+    score += cold_start_specialty_seed(request.effective_role(), model);
     score += i32::try_from(model.release_rank_value().min(100)).unwrap_or(0);
 
     if matches!(request.context.risk, RouteTaskRisk::High | RouteTaskRisk::Critical)
@@ -2358,22 +2140,11 @@ pub const fn default_difficulty_tier(complexity: RouteTaskComplexity) -> Option<
     }
 }
 
-/// Cold-start specialty PRIOR (renamed from `specialty_seed_adjustment` —
-/// Phase 6): a small per-role family preference so that, within a tier,
-/// different roles pick different best-of-breed models instead of all
-/// converging on one.
-///
-/// This is a SEED for the cold-start case ONLY — self-retiring per the
-/// routing plan's "hardcoding only as cold-start seed" end-state:
-/// [`effective_specialty_adjustment`] blends this static seed with Phase 6's
-/// learned, verdict-weighted, time-decayed per-(role, model) score as
-/// confidence in the learned signal ramps from 0 to 1, so once enough real
-/// outcomes accrue for a (role, model) pair this table contributes
-/// increasingly little (and, past `>=8` weighted decisive samples, nothing)
-/// to that pair's score. Also still exceeded by the plain outcome-feedback
-/// term (`MAX_FEEDBACK_ADJUSTMENT`), which continues to apply on top of
-/// whatever this blend produces. `gpt` covers the codex line (see
-/// `family_for_model`).
+/// Cold-start specialty PRIOR: a small per-role family preference so that,
+/// within a tier, different roles pick different best-of-breed models instead
+/// of all converging on one. Exceeded by the outcome-feedback term
+/// (`MAX_FEEDBACK_ADJUSTMENT`), which applies on top of it. `gpt` covers the
+/// codex line (see `family_for_model`).
 ///
 /// The table itself is catalog data (`priors.specialty_seed`, keyed by
 /// [`RouteRole::key`]), read through `api::router_priors` like the other
@@ -2388,54 +2159,6 @@ pub(super) fn cold_start_specialty_seed(role: RouteRole, model: &ModelDescriptor
     } else {
         0
     }
-}
-
-/// Integer "round half away from zero" division — used by
-/// [`effective_specialty_adjustment`] so the seed/learned blend never
-/// depends on floating point (keeping `RoutePolicyContext`'s `Eq` derive
-/// intact end-to-end, and staying exactly reproducible across platforms,
-/// unlike `f64` rounding). `denominator` must be positive.
-fn round_div(numerator: i32, denominator: i32) -> i32 {
-    debug_assert!(denominator > 0, "round_div denominator must be positive");
-    if numerator >= 0 {
-        (numerator + denominator / 2) / denominator
-    } else {
-        -((-numerator + denominator / 2) / denominator)
-    }
-}
-
-/// Phase 6 blend: `seed × (1 − c) + learned × c`, where `c` is the learned
-/// entry's `confidence_permille / 1000`. Computed as an integer weighted
-/// average (see [`round_div`]) rather than floating point.
-///
-/// Absent a learned entry for this EXACT (role, model) pair — the common
-/// case: zero-data, `smart.learnedSpecialty=off`, shadow mode's real request,
-/// or simply not enough weighted decisive samples yet — this returns the
-/// cold-start seed UNCHANGED (not merely "close to" it): the byte-identical
-/// zero-data-identity contract this phase's acceptance criteria require.
-///
-/// The blend is deliberately the WHOLE learned score contribution — there is
-/// no extra cross-tier bonus stacked on top. A full-confidence landslide
-/// overturns a tier label through rung membership
-/// ([`learned_tier_exempt_from_selector`] admits it at tier-score par)
-/// rather than through score escalation: a bonus big enough to outbid the
-/// tier gate (300) would also outbid every legitimate in-rung signal
-/// (release rank ≤100, seeds ±60, context fits ≤40, quota ≤30, provenance
-/// discounts ≤80), collapsing exploration windows and lane diversity with
-/// it, while a bonus small enough to spare those is spent entirely on the
-/// gap and decides the contest by catalog noise instead of evidence.
-pub(super) fn effective_specialty_adjustment(
-    role: RouteRole,
-    model: &ModelDescriptor,
-    learned: &LearnedSpecialtyHint,
-) -> i32 {
-    let seed = cold_start_specialty_seed(role, model);
-    let Some(entry) = learned.entry_for(role, model.id()) else {
-        return seed;
-    };
-    let confidence = i32::from(entry.confidence_permille).clamp(0, 1000);
-    let learned_value = i32::from(entry.model_adjustment);
-    round_div(seed * (1000 - confidence) + learned_value * confidence, 1000)
 }
 
 /// `true` when a Verifier/Reviewer route should try the Strong tier before

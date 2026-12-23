@@ -1043,7 +1043,6 @@ fn phase4_route_context_is_audited_without_overriding_hard_policy() {
         headroom_penalty_threshold: 0,
         exploration_slot: None,
         exploration_decisive_counts: Vec::new(),
-        learned_specialty: LearnedSpecialtyHint::disabled(),
         policy: SmartPolicy::Classic,
     });
     request.explicit_model = Some("gpt-coder".to_string());
@@ -1104,7 +1103,6 @@ fn phase4_whole_repo_context_escalates_to_deep_tier() {
         headroom_penalty_threshold: 0,
         exploration_slot: None,
         exploration_decisive_counts: Vec::new(),
-        learned_specialty: LearnedSpecialtyHint::disabled(),
         policy: SmartPolicy::Classic,
     };
 
@@ -1172,7 +1170,6 @@ fn phase1_whole_repo_context_bonus_also_fires_on_large_context_window_without_de
         headroom_penalty_threshold: 0,
         exploration_slot: None,
         exploration_decisive_counts: Vec::new(),
-        learned_specialty: LearnedSpecialtyHint::disabled(),
         policy: SmartPolicy::Classic,
     };
 
@@ -1263,7 +1260,6 @@ fn phase4_write_plus_full_verification_prefers_verification_capable() {
         headroom_penalty_threshold: 0,
         exploration_slot: None,
         exploration_decisive_counts: Vec::new(),
-        learned_specialty: LearnedSpecialtyHint::disabled(),
         policy: SmartPolicy::Classic,
     };
 
@@ -1333,7 +1329,6 @@ fn phase5_live_route_diversity_toggle_flips_selected_verifier() {
         headroom_penalty_threshold: 0,
         exploration_slot: None,
         exploration_decisive_counts: Vec::new(),
-        learned_specialty: LearnedSpecialtyHint::disabled(),
         policy: SmartPolicy::Classic,
     };
 
@@ -1412,7 +1407,6 @@ fn neutral_route_context(allow_cross_provider_diversity: bool) -> RoutePolicyCon
         headroom_penalty_threshold: 0,
         exploration_slot: None,
         exploration_decisive_counts: Vec::new(),
-        learned_specialty: LearnedSpecialtyHint::disabled(),
         policy: SmartPolicy::Classic,
     }
 }
@@ -1645,7 +1639,6 @@ fn phase6_feedback_hint_is_bounded_and_opt_in() {
         headroom_penalty_threshold: 0,
         exploration_slot: None,
         exploration_decisive_counts: Vec::new(),
-        learned_specialty: LearnedSpecialtyHint::disabled(),
         policy: SmartPolicy::Classic,
     });
     let decision = route_model(&request, &inventory());
@@ -2146,616 +2139,35 @@ fn high_risk_or_large_complexity_verifier_route_escalates_to_a_strong_tier_check
 }
 
 #[test]
-fn learned_specialty_absent_entry_leaves_the_seed_score_unchanged() {
-    // Phase 6 zero-data-identity contract, at the shared-blend-fn level: no
-    // learned entry for this EXACT (role, model) pair must return the
-    // cold-start seed UNCHANGED — not "close to" it — whether the hint is
-    // fully empty or merely has no entry relevant to this pair.
-    use super::policy::{cold_start_specialty_seed, effective_specialty_adjustment};
-
-    let gpt = ModelDescriptor::new("x", "openai", "gpt");
-    let seed_only = cold_start_specialty_seed(RouteRole::Coding, &gpt);
-
-    let empty_hint = LearnedSpecialtyHint::disabled();
-    assert_eq!(effective_specialty_adjustment(RouteRole::Coding, &gpt, &empty_hint), seed_only);
-
-    // A hint that carries data, but none for THIS (role, model) pair, must
-    // not leak in either — proves `entry_for`'s exact-match lookup, not just
-    // "the whole hint object happened to be default".
-    let unrelated_hint = LearnedSpecialtyHint::default()
-        .with_entry(RouteRole::Analysis, "x", 90, 1000)
-        .with_entry(RouteRole::Coding, "some-other-model", -90, 1000);
-    assert_eq!(effective_specialty_adjustment(RouteRole::Coding, &gpt, &unrelated_hint), seed_only);
-}
-
-#[test]
-fn learned_specialty_zero_data_route_is_byte_identical_to_seed_only_routing() {
-    // End-to-end (through `route_model`, not just the scorer fn directly):
-    // a route request carrying the DEFAULT (empty) learned-specialty hint
-    // must resolve identically to one that never mentions the field at all.
-    let inventory = ModelInventory::new(
-        "main-anthropic",
-        vec![
-            ModelDescriptor::new("main-anthropic", "anthropic", "claude")
-                .source(ModelSource::CurrentMainModel)
-                .capabilities([ModelCapability::Default])
-                .tiers([ModelTier::Balanced])
-                .release_rank(1),
-            ModelDescriptor::new("gpt-coder", "openai", "gpt")
-                .source(ModelSource::EnabledBuiltinProvider)
-                .capabilities([ModelCapability::Coding])
-                .tiers([ModelTier::Strong])
-                .release_rank(50),
-            ModelDescriptor::new("deepseek-coder", "deepseek", "deepseek")
-                .source(ModelSource::EnabledBuiltinProvider)
-                .capabilities([ModelCapability::Coding])
-                .tiers([ModelTier::Strong])
-                .release_rank(51),
-        ],
-    );
-    let bare_default = route_model(
-        &RouteRequest::new(RouteRole::Coding, "main-anthropic").with_context(neutral_route_context(false)),
-        &inventory,
-    );
-    let explicit_empty_hint = route_model(
-        &RouteRequest::new(RouteRole::Coding, "main-anthropic").with_context(RoutePolicyContext {
-            learned_specialty: LearnedSpecialtyHint::disabled(),
-            ..neutral_route_context(false)
-        }),
-        &inventory,
-    );
-    assert_eq!(bare_default, explicit_empty_hint);
-}
-
-#[test]
-fn learned_scores_stay_under_both_gates_and_admission_enters_at_par() {
-    use super::learned::{CONFIDENCE_RAMP_SAMPLE_COUNT, LEARNED_SPECIALTY_BOUND};
+fn a_prior_and_full_feedback_together_never_buy_a_tier_or_a_capability() {
     use super::policy::{
-        tier_match_bonus_for, TiersProvenance, CAPABILITY_MATCH_BONUS, MAX_FEEDBACK_ADJUSTMENT,
-        RUNG_ADMISSION_MIN_ADJUSTMENT, RUNG_ADMISSION_MIN_CONFIDENCE_PERMILLE, TIER_MATCH_BONUS,
+        CAPABILITY_MATCH_BONUS, MAX_FEEDBACK_ADJUSTMENT, SPECIALTY_SEED_MAGNITUDE, TIER_MATCH_BONUS,
     };
 
-    // The par-admission contract, as build-time invariants:
-    //
-    // 1. ONE model's full score lift (its blend at the bound plus its full
-    //    feedback swing) never buys a missing tier or capability match —
-    //    so within a tierless selector pool, a difficulty-tier or
-    //    capability fit still outranks any evidence-boosted misfit. (The
-    //    TWO-sided case — rival fully demoted too — is deliberately NOT a
-    //    score claim: models missing a selector's tier/capability are kept
-    //    out by the MEMBERSHIP filter, which even the learned admission
-    //    re-checks capability-and-all; the earlier stacked-score "proof"
-    //    asserted an inequality the scorer never actually enforced.)
-    //    Overturning a tier label is rung membership's job
-    //    (`learned_tier_exempt_from_selector`), never score escalation — a
-    //    score bonus big enough to outbid the tier gate would also drown
-    //    every legitimate in-rung signal (release rank ≤100, seeds ±60,
-    //    context fits ≤40, quota ≤30, provenance discounts ≤80).
-    // 2. The admission gates are reachable: the magnitude floor within the
-    //    blend bound, the confidence floor within the ramp — and the
-    //    confidence floor leaves exactly one sample's worth of decay
-    //    headroom below the ramp maximum, so ordinary between-run staleness
-    //    does not flip rung membership by time of day.
+    // One model's whole score lift — the family prior plus its full feedback
+    // swing — stays below a missing tier or capability match, so within a
+    // tierless selector pool a difficulty-tier or capability fit still
+    // outranks a boosted misfit. Models missing a selector's tier or
+    // capability are kept out by the membership filter, not by this number.
     const {
         assert!(
-            (LEARNED_SPECIALTY_BOUND as i32) + (MAX_FEEDBACK_ADJUSTMENT as i32)
-                < TIER_MATCH_BONUS,
-            "one model's learned blend + feedback may never buy a tier match by score"
+            SPECIALTY_SEED_MAGNITUDE + (MAX_FEEDBACK_ADJUSTMENT as i32) < TIER_MATCH_BONUS,
+            "a prior and feedback together may never buy a tier match by score"
         );
         assert!(
-            (LEARNED_SPECIALTY_BOUND as i32) + (MAX_FEEDBACK_ADJUSTMENT as i32)
-                < CAPABILITY_MATCH_BONUS,
+            SPECIALTY_SEED_MAGNITUDE + (MAX_FEEDBACK_ADJUSTMENT as i32) < CAPABILITY_MATCH_BONUS,
             "a fortiori: never a capability match"
         );
-        assert!(
-            (RUNG_ADMISSION_MIN_ADJUSTMENT as i32) <= (LEARNED_SPECIALTY_BOUND as i32),
-            "the admission magnitude floor must be reachable within the blend bound"
-        );
-        assert!(
-            RUNG_ADMISSION_MIN_CONFIDENCE_PERMILLE
-                == (CONFIDENCE_RAMP_SAMPLE_COUNT - 1) * 1000 / CONFIDENCE_RAMP_SAMPLE_COUNT,
-            "the confidence floor is the ramp minus one sample's decay headroom, derived"
-        );
-        assert!(
-            RUNG_ADMISSION_MIN_CONFIDENCE_PERMILLE < 1000,
-            "the floor must sit strictly below the ramp maximum or time decay makes a cliff"
-        );
-    }
-    // An admitted model enters AT PAR: `Learned` tier provenance scores
-    // exactly the full tier-match bonus — evidence ties a provider
-    // declaration and outranks every discounted guess.
-    assert_eq!(tier_match_bonus_for(TiersProvenance::Learned), TIER_MATCH_BONUS);
-    assert!(tier_match_bonus_for(TiersProvenance::Fallback) < TIER_MATCH_BONUS);
-    assert!(tier_match_bonus_for(TiersProvenance::ColdStartPrior) < TIER_MATCH_BONUS);
-}
-
-/// Two Coding models one rung apart, with every other separator neutralised.
-///
-/// Families are deliberately un-seeded for Coding, release ranks are equal, and
-/// the incumbent's tier is PROVIDER-DECLARED (full 300, no provenance discount)
-/// — so a learned admission enters at exactly par and the ONLY thing left to
-/// separate the two is the evidence blend itself.
-fn par_admission_inventory() -> ModelInventory {
-    use super::policy::TiersProvenance;
-    ModelInventory::new(
-        "main-anthropic",
-        vec![
-            ModelDescriptor::new("main-anthropic", "anthropic", "claude")
-                .source(ModelSource::CurrentMainModel)
-                .capabilities([ModelCapability::Default])
-                .tiers([ModelTier::Balanced])
-                .release_rank(1),
-            ModelDescriptor::new("strong-coder", "xai", "grok")
-                .source(ModelSource::EnabledBuiltinProvider)
-                .capabilities([ModelCapability::Coding])
-                .tiers([ModelTier::Strong])
-                .tiers_provenance(TiersProvenance::ProviderDeclared)
-                .release_rank(50),
-            ModelDescriptor::new("balanced-coder", "deepseek", "deepseek")
-                .source(ModelSource::EnabledBuiltinProvider)
-                .capabilities([ModelCapability::Coding])
-                .tiers([ModelTier::Balanced])
-                .tiers_provenance(TiersProvenance::ProviderDeclared)
-                .release_rank(50),
-        ],
-    )
-}
-
-#[test]
-fn full_confidence_landslide_promotes_a_lower_tier_model_into_the_strong_rung() {
-    use super::policy::{RUNG_ADMISSION_MIN_ADJUSTMENT, RUNG_ADMISSION_MIN_CONFIDENCE_PERMILLE};
-    // The rung ladder is where the tier hierarchy actually binds (a lower rung
-    // sits AUTO_SELECTOR_FALLBACK_PENALTY below), so the flip must be proven
-    // END TO END through route_model, not at the scorer. The landslide wins on
-    // its +90 evidence, not on a bonus that would also drown release-rank /
-    // seed / quota signals for every other contest in the rung.
-    let inventory = par_admission_inventory();
-
-    // Baseline: the Strong-rung selector admits only strong-coder.
-    let baseline = route_model(
-        &RouteRequest::new(RouteRole::Coding, "main-anthropic")
-            .with_context(neutral_route_context(false)),
-        &inventory,
-    );
-    assert_eq!(baseline.resolved_model, "strong-coder");
-
-    // A full-confidence landslide for the Balanced model overturns the tier
-    // label: admitted into the Strong rung AT PAR (Learned provenance ties
-    // the incumbent's declared 300), it wins by its evidence blend (+90 vs
-    // 0) — nothing else separates the two.
-    let landslide = LearnedSpecialtyHint::default()
-        .with_entry(RouteRole::Coding, "balanced-coder", 90, 1000);
-    let flipped = route_model(
-        &RouteRequest::new(RouteRole::Coding, "main-anthropic").with_context(RoutePolicyContext {
-            learned_specialty: landslide,
-            ..neutral_route_context(false)
-        }),
-        &inventory,
-    );
-    assert_eq!(
-        flipped.resolved_model, "balanced-coder",
-        "a full-confidence win-rate landslide must overturn the tier label"
-    );
-
-    // Just below EITHER admission gate the tier label holds: the model is
-    // not admitted into the rung at all, and the lower rung sits a full
-    // fallback penalty below. Boundaries are expressed off the gate
-    // constants, not as re-hardcoded numbers.
-    for (adjustment, confidence) in [
-        (90, RUNG_ADMISSION_MIN_CONFIDENCE_PERMILLE - 1),
-        (RUNG_ADMISSION_MIN_ADJUSTMENT - 1, 1000),
-    ] {
-        let sub_gate = LearnedSpecialtyHint::default().with_entry(
-            RouteRole::Coding,
-            "balanced-coder",
-            adjustment,
-            confidence,
-        );
-        let held = route_model(
-            &RouteRequest::new(RouteRole::Coding, "main-anthropic").with_context(
-                RoutePolicyContext {
-                    learned_specialty: sub_gate,
-                    ..neutral_route_context(false)
-                },
-            ),
-            &inventory,
-        );
-        assert_eq!(
-            held.resolved_model, "strong-coder",
-            "sub-gate evidence (adj {adjustment}, conf {confidence}) must not rerank tiers"
-        );
-    }
-}
-
-/// An admitted pick must be *recorded* as an admission.
-///
-/// The outcome store feeds the very learning that granted the admission, so
-/// filing "we let this one in" as "this one won on its own standing" closes a
-/// loop in which a promotion becomes its own evidence. Exploration is kept
-/// apart from plain AUTO for the same reason.
-#[test]
-fn an_admitted_winner_is_recorded_apart_from_an_unforced_auto_win() {
-    use super::policy::{RUNG_ADMISSION_MIN_ADJUSTMENT, RUNG_ADMISSION_MIN_CONFIDENCE_PERMILLE};
-    let inventory = par_admission_inventory();
-
-    let baseline = route_model(
-        &RouteRequest::new(RouteRole::Coding, "main-anthropic")
-            .with_context(neutral_route_context(false)),
-        &inventory,
-    );
-    assert_ne!(
-        baseline.source,
-        RouteDecisionSource::LearnedAdmission,
-        "a natively-eligible winner is not an admission"
-    );
-
-    let landslide = LearnedSpecialtyHint::default()
-        .with_entry(RouteRole::Coding, "balanced-coder", 90, 1000);
-    let admitted = route_model(
-        &RouteRequest::new(RouteRole::Coding, "main-anthropic").with_context(RoutePolicyContext {
-            learned_specialty: landslide,
-            ..neutral_route_context(false)
-        }),
-        &inventory,
-    );
-    assert_eq!(admitted.resolved_model, "balanced-coder");
-    assert_eq!(
-        admitted.source,
-        RouteDecisionSource::LearnedAdmission,
-        "an admitted winner must not be recorded as an unforced best-of-breed pick"
-    );
-
-    // Below either gate nobody is admitted, so nothing may carry the label.
-    for (adjustment, confidence) in [
-        (90, RUNG_ADMISSION_MIN_CONFIDENCE_PERMILLE - 1),
-        (RUNG_ADMISSION_MIN_ADJUSTMENT - 1, 1000),
-    ] {
-        let sub_gate = LearnedSpecialtyHint::default().with_entry(
-            RouteRole::Coding,
-            "balanced-coder",
-            adjustment,
-            confidence,
-        );
-        let held = route_model(
-            &RouteRequest::new(RouteRole::Coding, "main-anthropic").with_context(
-                RoutePolicyContext {
-                    learned_specialty: sub_gate,
-                    ..neutral_route_context(false)
-                },
-            ),
-            &inventory,
-        );
-        assert_ne!(
-            held.source,
-            RouteDecisionSource::LearnedAdmission,
-            "sub-gate evidence (adj {adjustment}, conf {confidence}) admits nobody"
-        );
     }
 }
 
 #[test]
-fn learned_landslide_never_admits_a_model_missing_the_role_capability() {
-    // The waiver is tier-only: a model missing the selector's CAPABILITY is
-    // not admitted no matter how extreme its learned record — capability
-    // names something the role functionally requires. The fixture's
-    // pretender is Balanced (one rung below Strong, so the adjacency rule
-    // ALONE would let it through) — isolating the capability clause as the
-    // thing that blocks it.
-    let inventory = ModelInventory::new(
-        "main-anthropic",
-        vec![
-            ModelDescriptor::new("main-anthropic", "anthropic", "claude")
-                .source(ModelSource::CurrentMainModel)
-                .capabilities([ModelCapability::Default])
-                .tiers([ModelTier::Balanced])
-                .release_rank(1),
-            ModelDescriptor::new("strong-coder", "xai", "grok")
-                .source(ModelSource::EnabledBuiltinProvider)
-                .capabilities([ModelCapability::Coding])
-                .tiers([ModelTier::Strong])
-                .release_rank(50),
-            ModelDescriptor::new("balanced-generalist", "deepseek", "deepseek")
-                .source(ModelSource::EnabledBuiltinProvider)
-                .capabilities([ModelCapability::Fast])
-                .tiers([ModelTier::Balanced])
-                .release_rank(50),
-        ],
-    );
-    let landslide = LearnedSpecialtyHint::default()
-        .with_entry(RouteRole::Coding, "balanced-generalist", 90, 1000);
-    let decision = route_model(
-        &RouteRequest::new(RouteRole::Coding, "main-anthropic").with_context(RoutePolicyContext {
-            learned_specialty: landslide,
-            ..neutral_route_context(false)
-        }),
-        &inventory,
-    );
-    assert_eq!(
-        decision.resolved_model, "strong-coder",
-        "no learned evidence may waive the capability requirement"
-    );
-}
-
-#[test]
-fn learned_promotion_climbs_exactly_one_rung_and_never_downward() {
-    use super::policy::TiersProvenance;
-    // Two admission-shape failures the adjacency rule pins, both proven end
-    // to end:
-    //
-    // 1. NO LEAPFROG: a Fast-only coder with a landslide does not jump two
-    //    rungs into Strong — its evidence was earned against same-role
-    //    peers, not against a rung two levels distant.
-    let inventory = ModelInventory::new(
-        "main-anthropic",
-        vec![
-            ModelDescriptor::new("main-anthropic", "anthropic", "claude")
-                .source(ModelSource::CurrentMainModel)
-                .capabilities([ModelCapability::Default])
-                .tiers([ModelTier::Balanced])
-                .release_rank(1),
-            ModelDescriptor::new("strong-coder", "xai", "grok")
-                .source(ModelSource::EnabledBuiltinProvider)
-                .capabilities([ModelCapability::Coding])
-                .tiers([ModelTier::Strong])
-                .tiers_provenance(TiersProvenance::ProviderDeclared)
-                .release_rank(50),
-            ModelDescriptor::new("tiny-fast-coder", "deepseek", "deepseek")
-                .source(ModelSource::EnabledBuiltinProvider)
-                .capabilities([ModelCapability::Coding])
-                .tiers([ModelTier::Fast])
-                .tiers_provenance(TiersProvenance::ProviderDeclared)
-                .release_rank(50),
-        ],
-    );
-    let landslide = LearnedSpecialtyHint::default()
-        .with_entry(RouteRole::Coding, "tiny-fast-coder", 90, 1000);
-    let decision = route_model(
-        &RouteRequest::new(RouteRole::Coding, "main-anthropic").with_context(RoutePolicyContext {
-            learned_specialty: landslide,
-            ..neutral_route_context(false)
-        }),
-        &inventory,
-    );
-    assert_eq!(
-        decision.resolved_model, "strong-coder",
-        "a Fast-only model must not leapfrog the Balanced rung into Strong"
-    );
-
-    // 2. NO DOWNWARD RAID: the Fast rung is a latency/cost profile the
-    //    win-rate signal knows nothing about — an expensive Deep model with
-    //    a landslide must not displace the rung's genuine Fast member. (A
-    //    Deep model's promotion target is `None`: there is nothing above,
-    //    and "promoting" downward is a contradiction.)
-    let inventory = ModelInventory::new(
-        "main-anthropic",
-        vec![
-            ModelDescriptor::new("main-anthropic", "anthropic", "claude")
-                .source(ModelSource::CurrentMainModel)
-                .capabilities([ModelCapability::Default])
-                .tiers([ModelTier::Balanced])
-                .release_rank(1),
-            ModelDescriptor::new("tiny-fast", "deepseek", "deepseek")
-                .source(ModelSource::EnabledBuiltinProvider)
-                .capabilities([ModelCapability::Fast])
-                .tiers([ModelTier::Fast])
-                .tiers_provenance(TiersProvenance::ProviderDeclared)
-                .release_rank(50),
-            ModelDescriptor::new("expensive-deep", "xai", "grok")
-                .source(ModelSource::EnabledBuiltinProvider)
-                .capabilities([ModelCapability::Fast, ModelCapability::Analysis])
-                .tiers([ModelTier::Deep])
-                .tiers_provenance(TiersProvenance::ProviderDeclared)
-                .release_rank(100),
-        ],
-    );
-    let landslide = LearnedSpecialtyHint::default()
-        .with_entry(RouteRole::Fast, "expensive-deep", 90, 1000);
-    let decision = route_model(
-        &RouteRequest::new(RouteRole::Fast, "main-anthropic").with_context(RoutePolicyContext {
-            learned_specialty: landslide,
-            ..neutral_route_context(false)
-        }),
-        &inventory,
-    );
-    assert_eq!(
-        decision.resolved_model, "tiny-fast",
-        "a higher-tier model must never 'promote' downward into the Fast rung"
-    );
-}
-
-#[test]
-fn learned_admission_never_arms_for_checking_roles_or_high_risk_work() {
-    use super::policy::TiersProvenance;
-    // The non-negotiable gate, shared verbatim with exploration: the roles
-    // that verify work (Verifier/Reviewer/Judge) and High/Critical-risk
-    // routes take no membership experiments — the same evidence that
-    // promotes a coder must not demote the checker examining that coder's
-    // work onto an unproven rung.
-    let inventory = ModelInventory::new(
-        "main-anthropic",
-        vec![
-            ModelDescriptor::new("main-anthropic", "anthropic", "claude")
-                .source(ModelSource::CurrentMainModel)
-                .capabilities([ModelCapability::Default])
-                .tiers([ModelTier::Balanced])
-                .release_rank(1),
-            ModelDescriptor::new("proper-verifier", "xai", "grok")
-                .source(ModelSource::EnabledBuiltinProvider)
-                .capabilities([ModelCapability::Verification])
-                .tiers([ModelTier::Balanced])
-                .tiers_provenance(TiersProvenance::ProviderDeclared)
-                .release_rank(50),
-            ModelDescriptor::new("fast-upstart", "deepseek", "deepseek")
-                .source(ModelSource::EnabledBuiltinProvider)
-                .capabilities([ModelCapability::Verification, ModelCapability::Coding])
-                .tiers([ModelTier::Fast])
-                .tiers_provenance(TiersProvenance::ProviderDeclared)
-                .release_rank(100),
-        ],
-    );
-    // Verifier role: the landslide-armed Fast model is adjacent to the
-    // Balanced verifier rung and carries the capability — ONLY the
-    // non-negotiable role gate stands between it and admission.
-    let landslide = LearnedSpecialtyHint::default()
-        .with_entry(RouteRole::Verifier, "fast-upstart", 90, 1000);
-    let decision = route_model(
-        &RouteRequest::new(RouteRole::Verifier, "main-anthropic").with_context(
-            RoutePolicyContext {
-                learned_specialty: landslide,
-                ..neutral_route_context(false)
-            },
-        ),
-        &inventory,
-    );
-    assert_eq!(
-        decision.resolved_model, "proper-verifier",
-        "checking roles must never route through a learned membership waiver"
-    );
-
-    // High-risk Coding: same shape, risk axis. The Strong rung's incumbent
-    // holds against an otherwise-admissible Balanced landslide.
-    let inventory = ModelInventory::new(
-        "main-anthropic",
-        vec![
-            ModelDescriptor::new("main-anthropic", "anthropic", "claude")
-                .source(ModelSource::CurrentMainModel)
-                .capabilities([ModelCapability::Default])
-                .tiers([ModelTier::Balanced])
-                .release_rank(1),
-            ModelDescriptor::new("strong-coder", "xai", "grok")
-                .source(ModelSource::EnabledBuiltinProvider)
-                .capabilities([ModelCapability::Coding])
-                .tiers([ModelTier::Strong])
-                .tiers_provenance(TiersProvenance::ProviderDeclared)
-                .release_rank(50),
-            ModelDescriptor::new("balanced-coder", "deepseek", "deepseek")
-                .source(ModelSource::EnabledBuiltinProvider)
-                .capabilities([ModelCapability::Coding])
-                .tiers([ModelTier::Balanced])
-                .tiers_provenance(TiersProvenance::ProviderDeclared)
-                .release_rank(50),
-        ],
-    );
-    let landslide = LearnedSpecialtyHint::default()
-        .with_entry(RouteRole::Coding, "balanced-coder", 90, 1000);
-    let decision = route_model(
-        &RouteRequest::new(RouteRole::Coding, "main-anthropic").with_context(RoutePolicyContext {
-            risk: RouteTaskRisk::High,
-            learned_specialty: landslide,
-            ..neutral_route_context(false)
-        }),
-        &inventory,
-    );
-    assert_eq!(
-        decision.resolved_model, "strong-coder",
-        "High/Critical-risk work gets the declared ladder, no membership experiments"
-    );
-}
-
-#[test]
-fn full_confidence_losing_streak_demotes_a_tier_matched_model_within_its_rung() {
-    // The symmetric direction: a tier-matched model that LOSES every recorded
-    // outcome at near-certain confidence is demoted below its rung sibling —
-    // the negative override cancels its tier-match bonus.
-    let inventory = ModelInventory::new(
-        "main-anthropic",
-        vec![
-            ModelDescriptor::new("main-anthropic", "anthropic", "claude")
-                .source(ModelSource::CurrentMainModel)
-                .capabilities([ModelCapability::Default])
-                .tiers([ModelTier::Balanced])
-                .release_rank(1),
-            ModelDescriptor::new("losing-strong", "xai", "grok")
-                .source(ModelSource::EnabledBuiltinProvider)
-                .capabilities([ModelCapability::Coding])
-                .tiers([ModelTier::Strong])
-                .release_rank(90),
-            ModelDescriptor::new("steady-strong", "deepseek", "deepseek")
-                .source(ModelSource::EnabledBuiltinProvider)
-                .capabilities([ModelCapability::Coding])
-                .tiers([ModelTier::Strong])
-                .release_rank(50),
-        ],
-    );
-    // Baseline: release rank favors losing-strong.
-    let baseline = route_model(
-        &RouteRequest::new(RouteRole::Coding, "main-anthropic")
-            .with_context(neutral_route_context(false)),
-        &inventory,
-    );
-    assert_eq!(baseline.resolved_model, "losing-strong");
-
-    let losing_streak = LearnedSpecialtyHint::default()
-        .with_entry(RouteRole::Coding, "losing-strong", -90, 1000);
-    let demoted = route_model(
-        &RouteRequest::new(RouteRole::Coding, "main-anthropic").with_context(RoutePolicyContext {
-            learned_specialty: losing_streak,
-            ..neutral_route_context(false)
-        }),
-        &inventory,
-    );
-    assert_eq!(
-        demoted.resolved_model, "steady-strong",
-        "a near-certain losing streak must demote the model within its rung"
-    );
-}
-
-#[test]
-fn rung_admission_survives_one_sample_of_confidence_decay() {
-    use super::policy::{TiersProvenance, RUNG_ADMISSION_MIN_CONFIDENCE_PERMILLE};
-    // The confidence floor sits one sample's worth of headroom under the
-    // ramp maximum, so the between-run staleness that drops 1000‰ to (say)
-    // 998‰ must NOT flip the route back — the cliff-at-the-maximum failure
-    // a threshold of exactly 1000 had (route flipped on six hours of pure
-    // time decay, zero new evidence).
-    let inventory = ModelInventory::new(
-        "main-anthropic",
-        vec![
-            ModelDescriptor::new("main-anthropic", "anthropic", "claude")
-                .source(ModelSource::CurrentMainModel)
-                .capabilities([ModelCapability::Default])
-                .tiers([ModelTier::Balanced])
-                .release_rank(1),
-            ModelDescriptor::new("strong-coder", "xai", "grok")
-                .source(ModelSource::EnabledBuiltinProvider)
-                .capabilities([ModelCapability::Coding])
-                .tiers([ModelTier::Strong])
-                .tiers_provenance(TiersProvenance::ProviderDeclared)
-                .release_rank(50),
-            ModelDescriptor::new("balanced-coder", "deepseek", "deepseek")
-                .source(ModelSource::EnabledBuiltinProvider)
-                .capabilities([ModelCapability::Coding])
-                .tiers([ModelTier::Balanced])
-                .tiers_provenance(TiersProvenance::ProviderDeclared)
-                .release_rank(50),
-        ],
-    );
-    let slightly_stale = LearnedSpecialtyHint::default().with_entry(
-        RouteRole::Coding,
-        "balanced-coder",
-        90,
-        RUNG_ADMISSION_MIN_CONFIDENCE_PERMILLE,
-    );
-    let held_through_decay = route_model(
-        &RouteRequest::new(RouteRole::Coding, "main-anthropic").with_context(RoutePolicyContext {
-            learned_specialty: slightly_stale,
-            ..neutral_route_context(false)
-        }),
-        &inventory,
-    );
-    assert_eq!(
-        held_through_decay.resolved_model, "balanced-coder",
-        "one sample's worth of confidence decay must not flip rung membership"
-    );
-}
-
-#[test]
-fn a_guessed_tier_earns_less_than_learned_evidence_in_the_same_rung() {
+fn a_guessed_tier_earns_less_than_a_declared_one_in_the_same_rung() {
     use super::policy::TiersProvenance;
     // A tier that was only guessed from the model's name is discounted
     // (`tier_match_bonus_for`). The release ranks are set so that the discount
-    // decides: at full weight the guessed Strong model would stand five points
-    // above the one its record admits into the rung.
+    // decides: at full weight the guessed model would stand 75 points above
+    // the declared one.
     let inventory = ModelInventory::new(
         "main-anthropic",
         vec![
@@ -2770,36 +2182,29 @@ fn a_guessed_tier_earns_less_than_learned_evidence_in_the_same_rung() {
                 .tiers([ModelTier::Strong])
                 .tiers_provenance(TiersProvenance::Fallback)
                 .release_rank(100),
-            ModelDescriptor::new("balanced-coder", "deepseek", "deepseek")
+            ModelDescriptor::new("declared-strong", "deepseek", "deepseek")
                 .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Coding])
-                .tiers([ModelTier::Balanced])
+                .tiers([ModelTier::Strong])
                 .tiers_provenance(TiersProvenance::ProviderDeclared)
-                .release_rank(5),
+                .release_rank(25),
         ],
     );
-    let landslide = LearnedSpecialtyHint::default()
-        .with_entry(RouteRole::Coding, "balanced-coder", 90, 1000);
     let live = route_model(
-        &RouteRequest::new(RouteRole::Coding, "main-anthropic").with_context(RoutePolicyContext {
-            learned_specialty: landslide,
-            ..neutral_route_context(false)
-        }),
+        &RouteRequest::new(RouteRole::Coding, "main-anthropic")
+            .with_context(neutral_route_context(false)),
         &inventory,
     );
-    assert_eq!(live.resolved_model, "balanced-coder");
+    assert_eq!(live.resolved_model, "declared-strong");
 }
 
 #[test]
 fn quota_cooldown_only_breaks_near_ties_never_an_evidence_gap() {
     // COOLDOWN_DEPRIORITIZE_PENALTY's documented contract: "quota only ever
-    // breaks a near-tie, it never re-picks a worse-fit role model." Under
-    // par admission the admitted model's edge IS its evidence blend (+90
-    // here), which exceeds the quota penalty (30) — so a cooldown on the
-    // admitted model's provider must degrade, not disqualify, the pick.
-    // (Under the old score-override design the margin over the incumbent
-    // was a hand-me-down 40, and this exact scenario flipped the route —
-    // the confirmed contract violation this test pins closed.)
+    // breaks a near-tie, it never re-picks a worse-fit role model." The
+    // proven model's edge is its outcome feedback (+90 here), which exceeds
+    // the quota penalty (30) — so a cooldown on its provider must degrade,
+    // not disqualify, the pick.
     use super::policy::TiersProvenance;
     let inventory = ModelInventory::new(
         "main-anthropic",
@@ -2809,157 +2214,32 @@ fn quota_cooldown_only_breaks_near_ties_never_an_evidence_gap() {
                 .capabilities([ModelCapability::Default])
                 .tiers([ModelTier::Balanced])
                 .release_rank(1),
-            ModelDescriptor::new("strong-coder", "xai", "grok")
+            ModelDescriptor::new("other-coder", "xai", "grok")
                 .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Strong])
                 .tiers_provenance(TiersProvenance::ProviderDeclared)
                 .release_rank(50),
-            ModelDescriptor::new("balanced-coder", "deepseek", "deepseek")
+            ModelDescriptor::new("proven-coder", "deepseek", "deepseek")
                 .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Coding])
-                .tiers([ModelTier::Balanced])
+                .tiers([ModelTier::Strong])
                 .tiers_provenance(TiersProvenance::ProviderDeclared)
                 .release_rank(50),
         ],
     );
-    let landslide = LearnedSpecialtyHint::default()
-        .with_entry(RouteRole::Coding, "balanced-coder", 90, 1000);
     let cooled = route_model(
         &RouteRequest::new(RouteRole::Coding, "main-anthropic").with_context(RoutePolicyContext {
-            learned_specialty: landslide,
+            feedback: RouteFeedbackHint::for_model("proven-coder", 90),
             cooldown_providers: vec!["deepseek".to_string()],
             ..neutral_route_context(false)
         }),
         &inventory,
     );
     assert_eq!(
-        cooled.resolved_model, "balanced-coder",
-        "an operational quota fact must not overturn a full-ramp evidence gap"
+        cooled.resolved_model, "proven-coder",
+        "an operational quota fact must not overturn an evidence gap"
     );
-}
-
-#[test]
-fn exploration_survives_a_full_ramp_landslide_on_the_incumbent() {
-    use super::policy::TiersProvenance;
-    // Regression: the score-override design put +250 on a landslide
-    // incumbent, pushing every zero-history challenger 340 points behind —
-    // outside EXPLORATION_SCORE_WINDOW (200) — so the moment a model earned
-    // a landslide, exploration stopped dead and the under-sampled rival
-    // stayed under-sampled forever (the exact stuck-incumbent state P5
-    // exists to fix, with the escape hatch welded shut). At par the
-    // incumbent's edge is its blend (≤90): well inside the window, so the
-    // rotation still reaches the challenger.
-    let inventory = ModelInventory::new(
-        "main-anthropic",
-        vec![
-            ModelDescriptor::new("main-anthropic", "anthropic", "claude")
-                .source(ModelSource::CurrentMainModel)
-                .capabilities([ModelCapability::Default])
-                .tiers([ModelTier::Balanced])
-                .release_rank(1),
-            ModelDescriptor::new("incumbent-coder", "xai", "grok")
-                .source(ModelSource::EnabledBuiltinProvider)
-                .capabilities([ModelCapability::Coding])
-                .tiers([ModelTier::Strong])
-                .tiers_provenance(TiersProvenance::ProviderDeclared)
-                .release_rank(50),
-            ModelDescriptor::new("challenger-coder", "deepseek", "deepseek")
-                .source(ModelSource::EnabledBuiltinProvider)
-                .capabilities([ModelCapability::Coding])
-                .tiers([ModelTier::Strong])
-                .tiers_provenance(TiersProvenance::ProviderDeclared)
-                .release_rank(50),
-        ],
-    );
-    let landslide = LearnedSpecialtyHint::default()
-        .with_entry(RouteRole::Coding, "incumbent-coder", 90, 1000);
-    let explored = route_model(
-        &RouteRequest::new(RouteRole::Coding, "main-anthropic").with_context(RoutePolicyContext {
-            learned_specialty: landslide,
-            exploration_slot: Some(0),
-            exploration_decisive_counts: vec![
-                ("incumbent-coder".to_string(), 12),
-                ("challenger-coder".to_string(), 0),
-            ],
-            ..neutral_route_context(false)
-        }),
-        &inventory,
-    );
-    assert_eq!(
-        explored.resolved_model, "challenger-coder",
-        "a landslide incumbent must not push the under-sampled rival out of the exploration window"
-    );
-}
-
-#[test]
-fn learned_specialty_ramp_blends_seed_and_learned_at_half_confidence() {
-    use super::policy::effective_specialty_adjustment;
-
-    // At the eligibility floor (4 weighted decisive samples out of an
-    // 8-sample ramp denominator), confidence lands at exactly 500 permille
-    // (c=0.5) — the natural boundary case `LearnedSpecialtyHint::compute`
-    // produces. deepseek has no Coding seed (seed=0); a learned entry that
-    // fully favors it (learned=+90) at c=0.5 must land HALFWAY between the
-    // two: round(0 * 0.5 + 90 * 0.5) = 45.
-    let deepseek = ModelDescriptor::new("z", "deepseek", "deepseek");
-    let hint = LearnedSpecialtyHint::default().with_entry(RouteRole::Coding, "z", 90, 500);
-    assert_eq!(effective_specialty_adjustment(RouteRole::Coding, &deepseek, &hint), 45);
-
-    // claude DOES carry the Coding seed (60); a learned entry pulling it
-    // toward -90 at c=0.5 must land at round(60*0.5 + (-90)*0.5) = -15.
-    let claude = ModelDescriptor::new("y", "anthropic", "claude");
-    let pulling_down = LearnedSpecialtyHint::default().with_entry(RouteRole::Coding, "y", -90, 500);
-    assert_eq!(effective_specialty_adjustment(RouteRole::Coding, &claude, &pulling_down), -15);
-}
-
-#[test]
-fn a_full_confidence_learned_entry_flips_the_live_route() {
-    // A learned entry at full confidence outweighs a gap in release rank
-    // between two models of one rung.
-    let inventory = ModelInventory::new(
-        "main-anthropic",
-        vec![
-            ModelDescriptor::new("main-anthropic", "anthropic", "claude")
-                .source(ModelSource::CurrentMainModel)
-                .capabilities([ModelCapability::Default])
-                .tiers([ModelTier::Balanced])
-                .release_rank(1),
-            // Neither family is Coding-seeded (`cold_start_specialty_seed`'s
-            // Coding preference list is `gpt`/`claude` only) — deliberately,
-            // so the ONLY thing separating them at baseline is release_rank,
-            // isolating the learned-entry effect asserted below.
-            ModelDescriptor::new("model-a", "xai", "grok")
-                .source(ModelSource::EnabledBuiltinProvider)
-                .capabilities([ModelCapability::Coding])
-                .tiers([ModelTier::Strong])
-                .release_rank(50),
-            ModelDescriptor::new("model-b", "deepseek", "deepseek")
-                .source(ModelSource::EnabledBuiltinProvider)
-                .capabilities([ModelCapability::Coding])
-                .tiers([ModelTier::Strong])
-                .release_rank(10),
-        ],
-    );
-
-    // Sanity: without learned data, model-a's release_rank (50) beats
-    // model-b's (10) — this isolates the effect of the learned entry added
-    // below.
-    let baseline = route_model(
-        &RouteRequest::new(RouteRole::Coding, "main-anthropic").with_context(neutral_route_context(false)),
-        &inventory,
-    );
-    assert_eq!(baseline.resolved_model, "model-a");
-
-    let learned = LearnedSpecialtyHint::default().with_entry(RouteRole::Coding, "model-b", 90, 1000);
-    let live = route_model(
-        &RouteRequest::new(RouteRole::Coding, "main-anthropic").with_context(RoutePolicyContext {
-            learned_specialty: learned,
-            ..neutral_route_context(false)
-        }),
-        &inventory,
-    );
-    assert_eq!(live.resolved_model, "model-b", "full-confidence learned entry must flip the live route");
 }
 
 #[test]
@@ -2967,10 +2247,10 @@ fn parallel_lanes_spread_across_near_best_models() {
     // Three Coding-capable models with near-enough scores (same tier/capability,
     // cold-start seed/release-rank gaps within LANE_SPREAD_SCORE_WINDOW): a
     // 4-lane fan-out must spread while still excluding the first model outside
-    // the near-best window. The window derives from LEARNED_SPECIALTY_BOUND
-    // (90), so "outside" needs a seed gap (60) plus a release-rank gap that
-    // together exceed it — the Coding role applies no anchor adjustment, so
-    // the arithmetic here is exactly seed + min(rank, 100).
+    // the near-best window (90): "outside" needs a seed gap (60) plus a
+    // release-rank gap that together exceed it — the Coding role applies no
+    // anchor adjustment, so the arithmetic here is exactly
+    // seed + min(rank, 100).
     let inventory = ModelInventory::new(
         "main-model",
         vec![
@@ -2992,9 +2272,7 @@ fn parallel_lanes_spread_across_near_best_models() {
                 .tiers([ModelTier::Strong])
                 .release_rank(100),
             // Qwen has no Coding cold-start family seed: 0 + 80 = 80, gap 80
-            // ≤ window — a comparable Strong coder that gets a sibling lane
-            // (under the pre-derivation 65 window a mere seed gap like this
-            // was already enough to exclude it).
+            // ≤ window — a comparable Strong coder that gets a sibling lane.
             ModelDescriptor::new("coder-qwen", "acme-litellm", "qwen")
                 .source(ModelSource::CustomProvider)
                 .capabilities([ModelCapability::Coding])
@@ -3535,28 +2813,24 @@ fn exploration_score_window_cannot_reach_a_lower_selector_rung() {
             "exploration window must stay far below the selector-rung gap"
         );
     }
-    // And the window must clear BOTH learned-signal swings an incumbent can
-    // carry TOGETHER — the outcome feedback (±MAX_FEEDBACK_ADJUSTMENT) and
-    // the learned specialty blend (±LEARNED_SPECIALTY_BOUND). They are
-    // computed from the same outcome log, so a genuinely-winning incumbent
-    // maxes both simultaneously as its normal steady state; a window that
-    // cleared only the feedback swing (the pre-Phase-6 sizing) went dark
-    // exactly for the models doing well, and the under-sampled rival stayed
-    // under-sampled forever.
+    // And the window must clear what an established winner of a preferred
+    // family carries: its full outcome feedback and the family prior. A
+    // window that cleared less went dark exactly for the models doing well,
+    // and the under-sampled rival stayed under-sampled forever.
     const {
         assert!(
-            (super::learned::LEARNED_SPECIALTY_BOUND as i32) + (MAX_FEEDBACK_ADJUSTMENT as i32)
+            super::policy::SPECIALTY_SEED_MAGNITUDE + (MAX_FEEDBACK_ADJUSTMENT as i32)
                 <= EXPLORATION_SCORE_WINDOW,
-            "exploration window must clear the combined learned-signal swing"
+            "exploration window must clear a winner's feedback and prior together"
         );
     }
 }
 
-/// verify-learned 실측 반박(R10) 회귀 핀: blend와 feedback은 같은 JSONL의
-/// 산출물이라 확립된 승자는 둘을 **동시에** 최대로 갖는 게 기본 상태다.
-/// 그 상태(90+120=210)에서도 무이력 라이벌이 탐색 창 안에 남아야 한다.
+/// An established winner of a preferred family carries its full feedback (120)
+/// and the family prior (60) at once; a rival with no history must still stand
+/// inside the exploration window.
 #[test]
-fn exploration_survives_an_incumbent_maxing_both_learned_signals() {
+fn exploration_survives_an_incumbent_with_full_feedback_and_the_family_prior() {
     use super::policy::TiersProvenance;
     let inventory = ModelInventory::new(
         "main-anthropic",
@@ -3566,7 +2840,7 @@ fn exploration_survives_an_incumbent_maxing_both_learned_signals() {
                 .capabilities([ModelCapability::Default])
                 .tiers([ModelTier::Balanced])
                 .release_rank(1),
-            ModelDescriptor::new("incumbent-coder", "xai", "grok")
+            ModelDescriptor::new("incumbent-coder", "openai", "gpt")
                 .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Strong])
@@ -3580,16 +2854,9 @@ fn exploration_survives_an_incumbent_maxing_both_learned_signals() {
                 .release_rank(50),
         ],
     );
-    let landslide = LearnedSpecialtyHint::default()
-        .with_entry(RouteRole::Coding, "incumbent-coder", 90, 1000);
     let explored = route_model(
         &RouteRequest::new(RouteRole::Coding, "main-anthropic").with_context(RoutePolicyContext {
-            learned_specialty: landslide,
-            feedback: RouteFeedbackHint {
-                enabled: true,
-                score_adjustment: 0,
-                model_adjustments: vec![("incumbent-coder".to_string(), 120)],
-            },
+            feedback: RouteFeedbackHint::for_model("incumbent-coder", 120),
             exploration_slot: Some(0),
             exploration_decisive_counts: vec![
                 ("incumbent-coder".to_string(), 12),
@@ -3601,7 +2868,7 @@ fn exploration_survives_an_incumbent_maxing_both_learned_signals() {
     );
     assert_eq!(
         explored.resolved_model, "challenger-coder",
-        "both learned signals maxed together must not push the rival out of the window"
+        "a winner's feedback and prior must not push the rival out of the window"
     );
 }
 
@@ -3860,12 +3127,10 @@ fn guessed_tiers_lose_ties_to_declared_ones_without_crossing_a_rung() {
     use super::policy::{AUTO_SELECTOR_FALLBACK_PENALTY, TIER_MATCH_BONUS, tier_match_bonus_for};
 
     let declared = tier_match_bonus_for(TiersProvenance::ProviderDeclared);
-    let learned = tier_match_bonus_for(TiersProvenance::Learned);
     let prior = tier_match_bonus_for(TiersProvenance::ColdStartPrior);
     let guessed = tier_match_bonus_for(TiersProvenance::Fallback);
 
     assert_eq!(declared, TIER_MATCH_BONUS);
-    assert_eq!(learned, TIER_MATCH_BONUS, "real outcomes rank with evidence");
     assert!(
         declared > prior && prior > guessed,
         "evidence must outrank inference, which must outrank a name guess: \
@@ -4318,15 +3583,14 @@ fn the_router_never_picks_a_superseded_release_by_itself() {
     assert_eq!(band_of(&inventory, "a-5-1"), ModelBand::Top);
     let mut picks: Vec<String> = Vec::new();
     for role in RouteRole::all().iter().copied() {
-        // The older release's record is the better one, for every role.
-        let learned = LearnedSpecialtyHint::default().with_entry(role, "a-5", 90, 1000);
         for policy in [SmartPolicy::Architect, SmartPolicy::Classic] {
             for (risk, complexity) in [(R::High, X::Large), (R::Unknown, X::Unknown), (R::Low, X::Small)] {
                 let request = RouteRequest::new(role, "c-5").with_context(RoutePolicyContext {
                     risk,
                     complexity,
                     policy,
-                    learned_specialty: learned.clone(),
+                    // The older release's record is the better one.
+                    feedback: RouteFeedbackHint::for_model("a-5", 120),
                     ..neutral_route_context(false)
                 });
                 let chosen = route_model(&request, &inventory).resolved_model;
@@ -4345,7 +3609,7 @@ fn the_router_never_picks_a_superseded_release_by_itself() {
         risk: R::High,
         complexity: X::Large,
         policy: SmartPolicy::Architect,
-        learned_specialty: LearnedSpecialtyHint::default().with_entry(RouteRole::Reviewer, "a-5", 90, 1000),
+        feedback: RouteFeedbackHint::for_model("a-5", 120),
         ..neutral_route_context(false)
     });
     assert_eq!(route_model(&reviewer, &inventory).resolved_model, "a-5-1", "the shared tier goes to the newest release");

@@ -3,7 +3,7 @@ use std::path::Path;
 
 use runtime::{
     connected_model_inventory, default_config_home, route_model, route_model_fallback_candidates,
-    FreshnessPolicy, LearnedSpecialtyHint, RoleOverride, RoleSelector, RouteAutoClassifierMode,
+    FreshnessPolicy, RoleOverride, RoleSelector, RouteAutoClassifierMode,
     RouteContextNeed, RouteDecision, RouteDecisionSource, RouteFeedbackHint, RoutePolicyContext,
     RouteRequest, RouteRole,
     RouteTaskComplexity, RouteTaskRisk, RouteToolNeed, RouteVerificationNeed, RoutingTarget,
@@ -62,40 +62,6 @@ pub(super) const DEFAULT_HEADROOM_PENALTY_THRESHOLD: u8 = 25;
 /// `cli_snapshot_defaults_match_tools_crate_runtime_defaults`.
 pub(super) const DEFAULT_QUOTA_WAIT_BAND_MINUTES: u64 = 15;
 
-/// Phase 6 `smart.learnedSpecialty` mode. Default `Shadow` — see each
-/// variant's doc; `apply.rs`'s `SmartRouteContext` decides what to compute
-/// and inject based on this.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(super) enum LearnedSpecialtyMode {
-    /// Never compute or inject the learned-specialty hint at all — routing
-    /// behaves exactly as if Phase 6 did not exist (the cold-start seed
-    /// alone decides specialty).
-    Off,
-    /// Compute the hint, but route with it EMPTY (c=0 — the real decision
-    /// stays seed-only) while additionally recording whether injecting it
-    /// for real WOULD have changed the pick (`learned-shadow-differs:<model>`
-    /// on the route audit) — a soak period before flipping to `On`.
-    #[default]
-    Shadow,
-    /// Inject the computed hint for real; the live route blends seed and
-    /// learned per [`runtime::RoutePolicyContext::learned_specialty`]'s
-    /// confidence ramp.
-    On,
-}
-
-impl LearnedSpecialtyMode {
-    fn from_settings_value(value: Option<&Value>) -> Self {
-        match value.and_then(Value::as_str).map(str::trim) {
-            Some("off") => Self::Off,
-            Some("on") => Self::On,
-            // "shadow", missing, or any unrecognized value: the documented
-            // default — same fail-closed-to-default convention as
-            // `RouteAutoClassifierMode::from_settings_value`.
-            _ => Self::Shadow,
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
 #[allow(clippy::struct_excessive_bools)] // each bool is an independent smart.* feature gate, not a state machine
 pub(super) struct SmartRuntimeSettings {
@@ -144,8 +110,6 @@ pub(super) struct SmartRuntimeSettings {
     /// Cadence divisor for Phase 5 exploration
     /// ([`DEFAULT_EXPLORATION_CADENCE`]).
     pub exploration_cadence: usize,
-    /// Phase 6 `smart.learnedSpecialty` mode (default [`LearnedSpecialtyMode::Shadow`]).
-    pub learned_specialty: LearnedSpecialtyMode,
     /// Remaining-percent threshold below which low quota headroom starts
     /// deducting route score ([`DEFAULT_HEADROOM_PENALTY_THRESHOLD`]). Injected into
     /// `RoutePolicyContext::headroom_penalty_threshold` for the graded penalty.
@@ -331,8 +295,6 @@ pub(super) fn read_smart_runtime_settings_for(cwd: &Path) -> Option<SmartRuntime
         .and_then(|value| usize::try_from(value).ok())
         .filter(|&value| value > 0)
         .unwrap_or(DEFAULT_FALLBACK_CANDIDATE_LIMIT);
-    let learned_specialty =
-        LearnedSpecialtyMode::from_settings_value(smart.and_then(|smart| smart.get("learnedSpecialty")));
     let policy = SmartPolicy::from_settings_value(smart.and_then(|smart| smart.get("policy")));
     let (mut subagents, mut roles) = configured_overrides(&root);
     let (own_subagents, own_roles) = configured_overrides(&persons);
@@ -360,7 +322,6 @@ pub(super) fn read_smart_runtime_settings_for(cwd: &Path) -> Option<SmartRuntime
         fallback_candidate_limit,
         exploration: true,
         exploration_cadence: DEFAULT_EXPLORATION_CADENCE,
-        learned_specialty,
         headroom_penalty_threshold: DEFAULT_HEADROOM_PENALTY_THRESHOLD,
         policy,
         classifier_fallback,
@@ -589,7 +550,6 @@ fn route_quota_fallback_model(
         provider_allowlist: settings.provider_allowlist.clone(),
         feedback: RouteFeedbackHint::disabled(),
         audit_notes: vec!["quota-fallback".to_string()],
-        learned_specialty: LearnedSpecialtyHint::disabled(),
         policy: settings.policy,
         ..RoutePolicyContext::default()
     });

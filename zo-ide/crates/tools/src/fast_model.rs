@@ -192,14 +192,12 @@ fn catalog_fast_tier_model(parent_model: &str, provider: api::ProviderKind) -> O
     let inventory = runtime::model_inventory_from_authorized_providers(parent_model, &[provider], &[]);
     let request = runtime::RouteRequest::new(runtime::RouteRole::Fast, parent_model);
     let decision = runtime::route_model(&request, &inventory);
-    // A pick off the catalog is the ranking's winner, the exploration slot's
-    // rotation over the same tier, or a learned admission; the main model as
-    // the fallback is no fast tier.
+    // A pick off the catalog is the ranking's winner or the exploration slot's
+    // rotation over the same tier; the main model as the fallback is no fast
+    // tier.
     matches!(
         decision.source,
-        runtime::RouteDecisionSource::AutoSelector
-            | runtime::RouteDecisionSource::Exploration
-            | runtime::RouteDecisionSource::LearnedAdmission
+        runtime::RouteDecisionSource::AutoSelector | runtime::RouteDecisionSource::Exploration
     )
     .then_some(decision.resolved_model)
 }

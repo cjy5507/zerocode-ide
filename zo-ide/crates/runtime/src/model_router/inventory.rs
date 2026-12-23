@@ -159,13 +159,6 @@ impl ModelDescriptor {
         self.tiers.contains(&tier)
     }
 
-    /// Highest tier this model declares (`ModelTier`'s derived `Ord`:
-    /// Fast < Balanced < Strong < Deep), or `None` for a tierless descriptor.
-    /// Anchors `policy`'s one-rung-up learned-promotion rule.
-    pub(crate) fn strongest_tier(&self) -> Option<ModelTier> {
-        self.tiers.iter().copied().max()
-    }
-
     pub(crate) fn class_matches(&self, class: &str) -> bool {
         self.class.as_deref() == Some(class)
     }

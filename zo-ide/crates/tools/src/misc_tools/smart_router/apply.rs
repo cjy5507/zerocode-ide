@@ -1,7 +1,7 @@
 use runtime::{
     connected_model_inventory, exploration_slot_for_route, route_model,
     route_model_fallback_candidates, summarize_route_outcomes_with_canonicalizer, EffortCeiling,
-    LaneRouteMetadata, LearnedSpecialtyHint, ModelInventory, RouteAutoClassifierMode,
+    LaneRouteMetadata, ModelInventory, RouteAutoClassifierMode,
     RouteDecision, RouteDecisionSource, RouteFeedbackHint, RouteOutcomeSummary,
     RoutePolicyContext, RouteRequest, RouteRole, RouteTaskComplexity, RouteTaskRisk,
     RoutingTarget, SubagentProfileId,
@@ -20,7 +20,7 @@ use super::metadata::{
     TaskMetadataInput, TaskRouteMetadata,
 };
 use super::planner::plan_agent_needs;
-use super::settings::{read_smart_runtime_settings, LearnedSpecialtyMode, SmartRuntimeSettings};
+use super::settings::{read_smart_runtime_settings, SmartRuntimeSettings};
 use super::shape::{select_route_shape, RouteShape};
 
 /// Everything the routing decision reads from disk, loaded ONCE per spawn
@@ -78,20 +78,11 @@ struct SmartRouteContext {
     /// one — `RoutePolicyContext` only ever sees these plain integers (engine
     /// purity: no IO in the router core).
     provider_headroom: Vec<(String, u8)>,
-    /// Phase 6 learned-specialty hint, computed ONCE per batch from the SAME
-    /// raw records `outcomes` is built from (no extra JSONL read) — empty
-    /// (`LearnedSpecialtyHint::disabled()`) whenever `smart.learnedSpecialty
-    /// = off`, or the store is unreadable/empty. This is the "what learned
-    /// specialty WOULD say" hint; whether/how it is actually injected into a
-    /// route's `RoutePolicyContext` depends on `settings.learned_specialty`
-    /// (off/shadow/on) — see `smart_model_for_fields`.
-    learned_specialty: LearnedSpecialtyHint,
     /// Learned complexity calibration, computed ONCE per batch from the SAME
-    /// raw records as the two fields above (no extra IO): a (role,
+    /// raw records as `outcomes` (no extra IO): a (role,
     /// complexity) class the outcome log shows keeps failing at its assigned
     /// band gets floored one band up at classification time. Active exactly
-    /// when outcome learning already is (feedback or learned specialty on);
-    /// `ZO_ROUTE_CALIBRATION=0` is the operator kill switch.
+    /// unless `ZO_ROUTE_CALIBRATION=0`, the operator kill switch, is set.
     calibration: runtime::ComplexityCalibration,
 }
 
@@ -108,14 +99,12 @@ impl SmartRouteContext {
             return None;
         }
         // Read the raw outcome records ONCE and reuse them for the feedback
-        // summary, Phase 6's learned-specialty hint, AND the complexity
-        // calibration — whichever of the three actually need it. A fan-out
-        // must not pay for independent JSONL reads/parses of the same file;
-        // calibration is in this gate so it works (and matches what `/smart
-        // doctor` displays) even with feedback and learned specialty off.
-        let need_raw_records = settings.feedback_informed_auto
-            || settings.learned_specialty != LearnedSpecialtyMode::Off
-            || route_calibration_enabled();
+        // summary AND the complexity calibration — whichever of the two
+        // actually needs it. A fan-out must not pay for independent JSONL
+        // reads/parses of the same file; calibration is in this gate so it
+        // works (and matches what `/smart doctor` displays) even with
+        // feedback off.
+        let need_raw_records = settings.feedback_informed_auto || route_calibration_enabled();
         let raw_records = need_raw_records
             .then(|| {
                 std::env::current_dir()
@@ -135,16 +124,6 @@ impl SmartRouteContext {
         let outcomes = settings.feedback_informed_auto.then_some(raw_records.as_ref()).flatten().map(
             |records| summarize_route_outcomes_with_canonicalizer(records, canonicalize_route_model_id),
         );
-        let learned_specialty = if settings.learned_specialty == LearnedSpecialtyMode::Off {
-            LearnedSpecialtyHint::disabled()
-        } else {
-            raw_records
-                .as_ref()
-                .map(|records| {
-                    LearnedSpecialtyHint::compute(records, epoch_seconds_now(), canonicalize_route_model_id)
-                })
-                .unwrap_or_default()
-        };
         let calibration = if route_calibration_enabled() {
             raw_records
                 .as_ref()
@@ -160,7 +139,6 @@ impl SmartRouteContext {
             records: raw_records,
             cooldown_providers: cooldown_provider_names(),
             provider_headroom: provider_headroom_percents(),
-            learned_specialty,
             calibration,
         })
     }
@@ -250,28 +228,6 @@ impl SmartRouteContext {
     }
 }
 
-/// Providers currently headroom-low, expressed as the same lowercase
-/// provider-name strings `ModelDescriptor::provider()` uses
-/// (`ProviderKind::rate_limit_key`), so `RoutePolicyContext::provider_in_cooldown`
-/// can match them directly against a candidate's provider with no further
-/// translation. Reads the SAME per-provider governor state
-/// (`agent_tools::rate_limit::rate_limit_headroom_low`) the sub-agent spawn
-/// path already gates admission on — an operational quota fact injected at
-/// this application layer, never IO inside the pure router engine.
-/// Current epoch seconds, read ONCE per spawn batch and injected into
-/// [`LearnedSpecialtyHint::compute`] — that fn stays a pure function of its
-/// inputs (no hidden clock read), mirroring
-/// `runtime::weighted_feedback_hint_for_route_key`'s injected-`now` seam.
-/// Plain `SystemTime`/`UNIX_EPOCH` inline read (this crate's established
-/// convention — see e.g. `dispatch::epoch_seconds_now` —
-/// rather than exporting a clock helper from the `runtime` crate).
-fn epoch_seconds_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or(0)
-}
-
 /// Operator kill switch for learned complexity calibration
 /// (`ZO_ROUTE_CALIBRATION=0` disables; the grind/cascade env idiom). Read
 /// per batch so a retune needs no rebuild.
@@ -281,6 +237,14 @@ fn route_calibration_enabled() -> bool {
         .is_none_or(|raw| raw.trim() != "0")
 }
 
+/// Providers currently headroom-low, expressed as the same lowercase
+/// provider-name strings `ModelDescriptor::provider()` uses
+/// (`ProviderKind::rate_limit_key`), so `RoutePolicyContext::provider_in_cooldown`
+/// can match them directly against a candidate's provider with no further
+/// translation. Reads the SAME per-provider governor state
+/// (`agent_tools::rate_limit::rate_limit_headroom_low`) the sub-agent spawn
+/// path already gates admission on — an operational quota fact injected at
+/// this application layer, never IO inside the pure router engine.
 fn cooldown_provider_names() -> Vec<String> {
     [
         api::ProviderKind::Anthropic,
@@ -413,7 +377,7 @@ fn route_role_label(role: RouteRole) -> String {
 /// [`route_source_label_for`]'s). `Pinned` and `ManualSelector` both project to
 /// `"pin"`: both are a `smart.roles`/`smart.subagents` CONFIG override (an
 /// availability signal), not the unconstrained AUTO ranking — the same
-/// distinction Phase 6's pin-zero-weight learning filter relies on.
+/// distinction the outcome learners rely on.
 /// `Exploration` (Phase 5's deterministic under-sampled rotation) gets its
 /// own label, distinct from `"auto"`, so a later learning phase can tell a
 /// deliberate cold-start sampling pick apart from an unforced best-of-breed
@@ -424,7 +388,6 @@ pub(crate) fn route_source_label(source: RouteDecisionSource) -> &'static str {
         RouteDecisionSource::Pinned | RouteDecisionSource::ManualSelector => "pin",
         RouteDecisionSource::AutoSelector => "auto",
         RouteDecisionSource::Exploration => "exploration",
-        RouteDecisionSource::LearnedAdmission => "learned-admission",
         RouteDecisionSource::MainOnly
         | RouteDecisionSource::MainModelFallback
         | RouteDecisionSource::FallbackDisabled => "fallback",
@@ -1095,8 +1058,6 @@ fn smart_model_for_fields(
     let route_key = format!("subagent:{resolved_subagent_type}");
     let (exploration_slot, exploration_decisive_counts) =
         context.exploration_slot_for(&route_key, effective_role, metadata.risk);
-    let injected_learned_specialty =
-        learned_specialty_for_real_request(settings.learned_specialty, &context.learned_specialty);
     let mut request = RouteRequest::for_target(target, fallback_role, parent_model)
         .with_context(route_policy_context(
             &metadata,
@@ -1113,7 +1074,6 @@ fn smart_model_for_fields(
             settings.headroom_penalty_threshold,
             exploration_slot,
             exploration_decisive_counts,
-            injected_learned_specialty,
             settings.policy,
         ));
     // Actual write intent outranks a shell/network co-word for the execution
@@ -1129,13 +1089,6 @@ fn smart_model_for_fields(
         settings,
         &context.inventory,
         crate::misc_tools::agent_tools::supports_file_edits(implementation_kind),
-    );
-    let decision = annotate_learned_shadow_delta(
-        decision,
-        &request,
-        &context.inventory,
-        settings.learned_specialty,
-        &context.learned_specialty,
     );
     let fallback_models = route_model_fallback_candidates(
         &request,
@@ -1163,18 +1116,10 @@ fn smart_model_for_fields(
         probe_confidence,
         // "+probe" marks routes whose classification a live self-assessment
         // informed, so the outcome store can compare probed vs deterministic
-        // route quality later. Appended to the two AUTO-family picks a probe
-        // actually shapes — "pin" is exact-matched by the Phase 6
-        // pin-suppression filter (`learned.rs`), and the remaining labels are
-        // availability signals a probe has no say in. `LearnedAdmission` is
-        // included because leaving it out would bias that comparison: an
-        // admitted pick would never be counted as probed, however the route was
-        // classified.
-        route_source: if probe_informed
-            && matches!(
-                decision.source,
-                RouteDecisionSource::AutoSelector | RouteDecisionSource::LearnedAdmission
-            ) {
+        // route quality later. Appended to the AUTO pick alone, the one a
+        // probe actually shapes: the remaining labels are availability signals
+        // a probe has no say in.
+        route_source: if probe_informed && decision.source == RouteDecisionSource::AutoSelector {
             format!("{}+probe", route_source_label(decision.source))
         } else {
             route_source_label_for(decision.source, &request).to_string()
@@ -1249,15 +1194,6 @@ fn compose_route_reason(
     if decision.audit.guardrails.iter().any(|line| line == "exploration") {
         reason.push_str(" · exploration");
     }
-    if let Some(model) = decision
-        .audit
-        .guardrails
-        .iter()
-        .find_map(|line| line.strip_prefix("learned-shadow-differs:"))
-    {
-        use std::fmt::Write as _;
-        let _ = write!(reason, " · learned-shadow-differs:{model}");
-    }
     if let Some(why) = repository_pin_not_applied(decision) {
         use std::fmt::Write as _;
         let _ = write!(reason, " · repository pin not applied: {why}");
@@ -1280,74 +1216,11 @@ pub(super) fn repository_pin_not_applied(decision: &RouteDecision) -> Option<&'s
     })
 }
 
-/// Phase 6 shadow-mode wiring: `request` already carries whatever
-/// `injected_learned_specialty` (`smart_model_for_fields`) put into its
-/// context for the REAL decision — an empty hint in `off`/`shadow` mode, the
-/// live hint in `on` mode. In `Shadow` mode ONLY, additionally probe "what
-/// would routing have picked with the learned hint applied for real": a
-/// SECOND `route_model` call over the same in-memory inventory/request (no
-/// IO — cheap), run ONLY when there is a non-empty computed hint to inject
-/// at all (an empty hint can never change any pick, so the probe would be
-/// wasted work). When the two disagree, stamp a
-/// `learned-shadow-differs:<model>` note onto the REAL decision's audit
-/// guardrails — the same extension point `"exploration"`/`"quota-degraded"`
-/// already use — which `compose_route_reason` projects into the
-/// human-readable `routeReason` (persisted on the manifest) as the cheap
-/// read-back path for Phase 7's doctor delta table. `off`/`on` are no-ops:
-/// `off` never computes a hint (`computed_hint` is already empty, so this
-/// still no-ops even if called), and `on` already routed with the live hint
-/// for real, so there is nothing left to compare against.
-pub(super) fn annotate_learned_shadow_delta(
-    mut decision: RouteDecision,
-    request: &RouteRequest,
-    inventory: &ModelInventory,
-    mode: LearnedSpecialtyMode,
-    computed_hint: &LearnedSpecialtyHint,
-) -> RouteDecision {
-    if mode != LearnedSpecialtyMode::Shadow || computed_hint.is_empty() {
-        return decision;
-    }
-    let mut alt_request = request.clone();
-    alt_request.context.learned_specialty = computed_hint.clone();
-    let alt_decision = route_model(&alt_request, inventory);
-    if alt_decision.resolved_model != decision.resolved_model {
-        decision
-            .audit
-            .guardrails
-            .push(format!("learned-shadow-differs:{}", alt_decision.resolved_model));
-    }
-    decision
-}
-
-/// `on` injects the real computed hint into the REAL request so the live
-/// route actually blends it; `off`/`shadow` inject an EMPTY hint so the REAL
-/// route stays seed-only (byte-identical to pre-Phase-6) — shadow's "what
-/// would learned have picked" probe runs separately, AFTER the real
-/// decision, via [`annotate_learned_shadow_delta`].
-fn learned_specialty_for_real_request(
-    mode: LearnedSpecialtyMode,
-    computed_hint: &LearnedSpecialtyHint,
-) -> LearnedSpecialtyHint {
-    if mode == LearnedSpecialtyMode::On {
-        computed_hint.clone()
-    } else {
-        LearnedSpecialtyHint::disabled()
-    }
-}
-
 /// Whether `smart_model_for_fields` should surface the human-readable
-/// `routeReason` at all: a genuine model override, OR a Phase 6 shadow-mode
-/// delta to report. The latter can exist even when the REAL route stayed on
-/// the parent model (shadow mode never changes the real pick; it only ever
-/// reports what learned specialty WOULD have picked instead).
+/// `routeReason` at all: a genuine model override, OR a repository's pin that
+/// was not applied.
 fn route_reason_is_worth_reporting(model_override: Option<&String>, decision: &RouteDecision) -> bool {
-    model_override.is_some()
-        || decision
-            .audit
-            .guardrails
-            .iter()
-            .any(|line| line.starts_with("learned-shadow-differs:"))
-        || repository_pin_not_applied(decision).is_some()
+    model_override.is_some() || repository_pin_not_applied(decision).is_some()
 }
 
 fn route_audit_notes(
@@ -1377,7 +1250,6 @@ fn route_policy_context(
     headroom_penalty_threshold: u8,
     exploration_slot: Option<u32>,
     exploration_decisive_counts: Vec<(String, u32)>,
-    learned_specialty: LearnedSpecialtyHint,
     policy: runtime::SmartPolicy,
 ) -> RoutePolicyContext {
     audit_notes.push(format!("smart-route-confidence:{:?}", metadata.confidence));
@@ -1400,7 +1272,6 @@ fn route_policy_context(
         headroom_penalty_threshold,
         exploration_slot,
         exploration_decisive_counts,
-        learned_specialty,
         policy,
     }
 }

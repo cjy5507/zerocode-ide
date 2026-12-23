@@ -352,7 +352,7 @@ fn run_fix_until_verified(
                     attribution::record_verdict_outcome_for_attempt(
                         fixer_attempt.as_ref(),
                         true,
-                        attribution::VerdictKind::PassFail,
+                        runtime::VerdictSubject::Work,
                         runtime::VerdictBasis::Model,
                     );
                     if let Some(sink) = opts.progress {
@@ -377,7 +377,7 @@ fn run_fix_until_verified(
                         attribution::record_verdict_outcome_for_attempt(
                             fixer_attempt.as_ref(),
                             false,
-                            attribution::VerdictKind::PassFail,
+                            runtime::VerdictSubject::Work,
                             runtime::VerdictBasis::Model,
                         );
                     }
@@ -418,7 +418,7 @@ fn run_fix_until_verified(
                         backend.agent_registry().as_deref(),
                         &reverify_agent_id,
                         false,
-                        attribution::VerdictKind::ValidatorFault,
+                        runtime::VerdictSubject::Validator,
                     runtime::VerdictBasis::Model,
                     );
                     attribution::record_verification_unavailable_for_attempt(fixer_attempt.as_ref());
@@ -517,7 +517,7 @@ fn classify_validator_items(
                     registry,
                     &item.agent_id,
                     false,
-                    attribution::VerdictKind::ValidatorFault,
+                    runtime::VerdictSubject::Validator,
                 runtime::VerdictBasis::Model,
                 );
                 findings.push(Finding {
@@ -1276,7 +1276,7 @@ fn command_green_after_round(
                     registry,
                     &item.agent_id,
                     passed,
-                    attribution::VerdictKind::PassFail,
+                    runtime::VerdictSubject::Work,
                     runtime::VerdictBasis::Objective,
                 );
             }
