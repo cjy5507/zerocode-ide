@@ -323,8 +323,9 @@ class AppController extends ChangeNotifier {
     _followAlert();
   }
 
-  /// A notification the person pressed that the app has not gone to yet.
-  AlertOrigin? _tapped;
+  /// A notification the person pressed that the app has not gone to yet, and
+  /// the last one it went to.
+  AlertOrigin? _tapped, _followed;
 
   /// Closes the app's own sheets and screens over the first one.
   void Function()? closeOver;
@@ -345,6 +346,7 @@ class AppController extends ChangeNotifier {
     if (phase is Loading || phase is Pairing && phase.problem == null) return;
     if (phase is Start && (phase.notice == Notice.storeBusy || phase.notice == Notice.eraseFailed)) return;
     _tapped = null;
+    _followed = tap;
     closeOver?.call();
     cancel();
     openStandalone();
@@ -1118,6 +1120,9 @@ class AppController extends ChangeNotifier {
   /// connection stay for a status the person asks for.
   void _hold(int session) {
     if (!_isSession(session)) return;
+    // The person came for a notification's conversation and is still in it:
+    // it needs no PC, so it goes on over the approval.
+    if (_direct?.alert != null && _store.atAssistant) _tapped = _followed;
     _bridge?.close();
     _bridge = null;
     _clearBoard();

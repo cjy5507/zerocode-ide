@@ -325,6 +325,30 @@ void main() {
       expect(rig.controller.phase, isA<Reapproval>());
     });
 
+    test('and stays there when the PC then holds the phone, but not once the person left it for the work', () async {
+      for (final left in [false, true]) {
+        vault = FakeVault();
+        final what = await talked();
+        tap = what;
+        final rig = await open(pc: true);
+        final bridge = rig.controller.attachPage((rig.controller.phase as Paired).session, rig.run);
+        if (left) bridge.receive('{"id":1,"method":"DEVICE","path":"place","body":{"tab":"list"}}');
+        await settle();
+        bridge.receive('{"id":2,"method":"GET","path":"/api/status"}');
+        rig.links.single.calls.last.answer.complete((status: 403, value: {'error': 'reapproval-required'}));
+        await settle();
+        if (left) {
+          expect(rig.controller.phase, isA<Reapproval>());
+          continue;
+        }
+        expect(rig.controller.phase, isA<Standalone>());
+        expect(await shown(rig.controller.direct!), conversation);
+        expect(alertOf(rig.controller.direct!)['spot'], 2);
+        rig.controller.closeStandalone();
+        expect(rig.controller.phase, isA<Reapproval>());
+      }
+    });
+
     test('from the camera, and after a pairing the PC still decides on', () async {
       final what = await talked();
       final rig = await open();
