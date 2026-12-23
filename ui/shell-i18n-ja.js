@@ -3062,7 +3062,7 @@ registerI18nCatalog("ja", {
     "settings.appearance.menuBarIcon": "メニューバーアイコンを表示",
     "settings.appearance.menuBarIconHint": "macOS のメニューバーに ZeroCode のショートカットと待機中アクティビティの表示を残します。",
     "settings.appearance.quitOnClose": "ウィンドウを閉じたらアプリも終了",
-    "settings.appearance.quitOnCloseHint": "オフの場合、ウィンドウを閉じてもエージェントとターミナルは動き続けます。Dock のアイコンをクリックするとウィンドウが戻り、⌘Q で終了します。",
+    "settings.appearance.quitOnCloseHint": "オフの場合、ウィンドウを閉じてもエージェントとターミナルは動き続けます。Dock のアイコンをクリックするとウィンドウが戻り、画面上部の ZeroCode メニューから終了できます。",
     "settings.appearance.minimizeToTray": "閉じるときにトレイへ最小化",
     "settings.appearance.minimizeToTrayHint": "メインウィンドウを閉じても、Windows のシステムトレイで ZeroCode の実行を続けます。",
     "settings.statusBar.title": "ステータスバー",

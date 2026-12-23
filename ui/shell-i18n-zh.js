@@ -3062,7 +3062,7 @@ registerI18nCatalog("zh", {
     "settings.appearance.menuBarIcon": "显示菜单栏图标",
     "settings.appearance.menuBarIconHint": "在 macOS 菜单栏中保留 ZeroCode 快捷入口和待处理活动提示。",
     "settings.appearance.quitOnClose": "关闭窗口时退出应用",
-    "settings.appearance.quitOnCloseHint": "关闭此项时，关闭窗口后智能体和终端会继续运行。点击 Dock 图标可恢复窗口，按 ⌘Q 退出应用。",
+    "settings.appearance.quitOnCloseHint": "关闭此项时，关闭窗口后智能体和终端会继续运行。点击 Dock 图标可恢复窗口，也可从屏幕顶部的 ZeroCode 菜单退出应用。",
     "settings.appearance.minimizeToTray": "关闭时最小化到托盘",
     "settings.appearance.minimizeToTrayHint": "关闭主窗口后，让 ZeroCode 继续在 Windows 系统托盘中运行。",
     "settings.statusBar.title": "状态栏",

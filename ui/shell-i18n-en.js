@@ -3062,7 +3062,7 @@ registerI18nCatalog("en", {
     "settings.appearance.menuBarIcon": "Show Menu Bar Icon",
     "settings.appearance.menuBarIconHint": "Keep a ZeroCode shortcut and activity indicator in the macOS menu bar.",
     "settings.appearance.quitOnClose": "Quit When the Window Closes",
-    "settings.appearance.quitOnCloseHint": "When this is off, agents and terminals keep running after the window is closed. Click the Dock icon to bring the window back, or press ⌘Q to quit.",
+    "settings.appearance.quitOnCloseHint": "When this is off, agents and terminals keep running after the window is closed. Click the Dock icon to bring the window back, or quit from the ZeroCode menu at the top of the screen.",
     "settings.appearance.minimizeToTray": "Minimize to Tray on Close",
     "settings.appearance.minimizeToTrayHint": "Keep ZeroCode running in the Windows system tray when its main window is closed.",
     "settings.statusBar.title": "Status Bar",

@@ -3062,7 +3062,7 @@ registerI18nCatalog("es", {
     "settings.appearance.menuBarIcon": "Mostrar icono en la barra de menús",
     "settings.appearance.menuBarIconHint": "Mantén un acceso directo de ZeroCode y el indicador de actividad pendiente en la barra de menús de macOS.",
     "settings.appearance.quitOnClose": "Salir al cerrar la ventana",
-    "settings.appearance.quitOnCloseHint": "Si está desactivado, los agentes y las terminales siguen en marcha al cerrar la ventana. Haz clic en el icono del Dock para recuperarla o pulsa ⌘Q para salir.",
+    "settings.appearance.quitOnCloseHint": "Si está desactivado, los agentes y las terminales siguen en marcha al cerrar la ventana. Haz clic en el icono del Dock para recuperarla o sal desde el menú ZeroCode, en la parte superior de la pantalla.",
     "settings.appearance.minimizeToTray": "Minimizar a la bandeja al cerrar",
     "settings.appearance.minimizeToTrayHint": "Mantén ZeroCode ejecutándose en la bandeja del sistema de Windows al cerrar la ventana principal.",
     "settings.statusBar.title": "Barra de estado",
