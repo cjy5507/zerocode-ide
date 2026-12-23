@@ -68,7 +68,8 @@ public enum ConfirmationTarget {
     /// web page makes of all that is in it - what it says for itself (its
     /// description, or a text's words), and whether it takes a press.
     public struct Face {
-        let role: String, title: String?, says: String?, presses: Bool
+        let role: String, title: String?, says: String?
+        public let presses: Bool
 
         public init(role: String, title: String?, says: String?, presses: Bool) {
             (self.role, self.title, self.says, self.presses) = (role, title, says, presses)
