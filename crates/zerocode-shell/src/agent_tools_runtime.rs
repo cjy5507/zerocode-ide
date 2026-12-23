@@ -8509,15 +8509,20 @@ pub(super) fn answer_computer_command_with(
         .and_then(|params| params.remove(zerocode_core::computer_use::PICTURE_OUT_FLAG))
         .and_then(|out| out.as_str().map(PathBuf::from));
     // Behind an act that was refused the look never ran, and the picture of an
-    // earlier one under the same name would be opened as the new screen.
-    if let Some(taken) = out.as_deref().filter(|out| out.exists()) {
+    // earlier one under the same name would be opened as the new screen; one
+    // that cannot be made there is looked for in vain.
+    let why = out.as_deref().and_then(|out| match out.parent() {
+        _ if out.exists() => {
+            Some("--out names a file that is there already: give every look a new name")
+        }
+        Some(folder) if folder.is_dir() => None,
+        _ => Some("--out names a file in a folder that is not there: make the folder first"),
+    });
+    if let Some(why) = why {
         return computer_cli_error(
             command.json,
             zerocode_core::computer_use_protocol::error_code::INVALID_ARGUMENT,
-            &format!(
-                "{} is there already: give every look a new name",
-                taken.display()
-            ),
+            why,
         );
     }
     if let Some(refusal) = refused_at_the_door(&command) {
@@ -10284,10 +10289,15 @@ fn said_envelope_at(
     if command.json {
         computer_said(format!("{envelope}\n"))
     } else {
-        computer_said(format!(
-            "{}\n",
-            computer_pretty(command.method, &envelope["result"])
-        ))
+        let mut said = computer_pretty(command.method, &envelope["result"]);
+        // Asked what changed, with no earlier look of the place: that is not
+        // "nothing", and only the command tells it from a look not asked.
+        if command.params["diff"] == true && envelope["result"]["changed"].is_null() {
+            said.push_str(
+                "\nchanged: unknown (nothing to compare it with; look again with --diff)",
+            );
+        }
+        computer_said(format!("{said}\n"))
     }
 }
 
@@ -10642,6 +10652,15 @@ fn computer_cli_error_with(
     }
 }
 
+/// Why a look that asked for a picture answers none.
+fn no_picture(value: &serde_json::Value) -> Option<String> {
+    let file = value.pointer("/screenshot/path");
+    let why = value
+        .get("screenshotStatus")
+        .filter(|why| file.is_none() && !why.is_null() && why["state"] != "skipped")?;
+    Some(format!("no picture: {why}"))
+}
+
 /// A look in words: its picture's file and how its pixels lie on the screen,
 /// what changed, the words that were read and the numbers put on the picture.
 /// The tree is `get-app-state`'s to print. (Of 148 `observe` in 14 days of
@@ -10662,9 +10681,8 @@ fn look_in_words(value: &serde_json::Value) -> String {
             format!(" (origin {x},{y} scale {})", placed.scale())
         });
         said.push(format!("Screenshot: {path}{placed}"));
-    } else if let Some(why) = value.get("screenshotStatus").filter(|why| !why.is_null()) {
-        said.push(format!("no picture: {why}"));
     }
+    said.extend(no_picture(value));
     if let Some(changed) = list("/changed") {
         let places: Vec<String> = changed
             .iter()
@@ -10708,6 +10726,9 @@ fn look_in_words(value: &serde_json::Value) -> String {
                 let look = marks[LOOK_ID_KEY].as_str().unwrap_or_default();
                 said.push(format!("{LOOK_ID_KEY}: {look}"));
                 said.extend(items.iter().filter_map(legend_line));
+                if let Some(left @ 1..) = marks["omitted"].as_u64() {
+                    said.push(format!("omitted: {left} (use find or scroll)"));
+                }
             }
             None => said.push(format!("marks: {marks}")),
         }
@@ -10790,7 +10811,9 @@ pub(super) fn computer_pretty(
             let screenshot = value
                 .pointer("/screenshot/path")
                 .and_then(serde_json::Value::as_str)
-                .map(|path| format!("\nScreenshot: {path}"))
+                .map(|path| format!("Screenshot: {path}"))
+                .or_else(|| no_picture(value))
+                .map(|line| format!("\n{line}"))
                 .unwrap_or_default();
             format!("{tree}{screenshot}")
         }

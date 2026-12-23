@@ -4630,6 +4630,11 @@ fn parse_flags(
                 "--{PICTURE_OUT_FLAG} names the picture's file: an absolute path ending in .png"
             ));
         }
+        if flags.contains_key("no-screenshot") {
+            return Err(format!(
+                "--{PICTURE_OUT_FLAG} names the file of a picture --no-screenshot leaves out: give one of the two"
+            ));
+        }
         params.insert(PICTURE_OUT_FLAG.into(), Value::String(out));
     }
     if let Some(role) = optional_string_allowing_empty(&flags, "role")? {

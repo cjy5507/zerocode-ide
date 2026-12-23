@@ -293,7 +293,8 @@ pub fn redacted(tool: &str, argv: &[String]) -> Vec<String> {
     argv.iter()
         .enumerate()
         .map(|(index, word)| {
-            if files.contains(&index) && !names_a_placeholder(word) {
+            let picture = tool == "computer" && index > 0 && argv[index - 1] == "--out";
+            if (picture || files.contains(&index)) && !names_a_placeholder(word) {
                 // Where a file sat names a person (a home folder): the log
                 // keeps the file's name.
                 zerocode_core::computer_recipe::privacy::file_name(word).to_string()
