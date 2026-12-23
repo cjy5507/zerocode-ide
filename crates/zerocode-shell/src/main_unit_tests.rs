@@ -24704,10 +24704,11 @@ pub(crate) mod computer_desktop_wait {
         )
     }
 
-    /// The stop flag and the open questions are process-wide; every test
-    /// that stops, lifts, asks or acts — in this binary, `guard.rs`'s and
-    /// `confirm.rs`'s own included — takes this so one's stop or question
-    /// never refuses another's run.
+    /// The stop flag, the open questions and the stop watch are process-wide;
+    /// every test that stops, lifts, asks, acts or begins a watch — in this
+    /// binary, `guard.rs`'s and `confirm.rs`'s own included — takes this so
+    /// one's stop or question never refuses another's run, and one's watch
+    /// never shows in another's reading.
     pub(crate) static ONE_HAND: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// A parallel holds as many groups as it is given and works on a bounded
@@ -29275,11 +29276,11 @@ pub(crate) mod computer_desktop_wait {
         use crate::computer_use::stand_in::{Shape, StandIn, WatchFault};
         use std::time::{Duration, Instant};
         const SAID_WITHIN: Duration = Duration::from_secs(2);
-        let _hand = ONE_HAND
+        let hand = ONE_HAND
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let went_wrong = |fault: WatchFault| {
-            let helper = StandIn::start("watch-token", Shape::matching());
+            let helper = StandIn::start(&hand, "watch-token", Shape::matching());
             let session = helper
                 .connect_window("watch-token")
                 .expect("the window connects to the stand-in");
@@ -29323,7 +29324,7 @@ pub(crate) mod computer_desktop_wait {
                 "{fault:?}: the session's end ends the record: {after}"
             );
         }
-        let helper = StandIn::start("clean-token", Shape::matching());
+        let helper = StandIn::start(&hand, "clean-token", Shape::matching());
         let session = helper
             .connect_window("clean-token")
             .expect("the window connects to the stand-in");
@@ -29381,11 +29382,11 @@ pub(crate) mod computer_desktop_wait {
         use std::time::{Duration, Instant};
         const HEARD_WITHIN: Duration = Duration::from_millis(200);
         const WAITED_AT_MOST: Duration = Duration::from_secs(2);
-        let _hand = ONE_HAND
+        let hand = ONE_HAND
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard::lift();
-        let helper = StandIn::start("chord-token", Shape::matching());
+        let helper = StandIn::start(&hand, "chord-token", Shape::matching());
         let session = helper
             .connect_window("chord-token")
             .expect("the window connects to the stand-in");
@@ -29488,7 +29489,7 @@ pub(crate) mod computer_desktop_wait {
                 true
             }
         }
-        let _hand = ONE_HAND
+        let hand = ONE_HAND
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard::lift();
@@ -29502,7 +29503,7 @@ pub(crate) mod computer_desktop_wait {
             "resume", "--lifter", "person", "--json",
         ])));
         let still = guard::stopped_reason();
-        let helper = StandIn::start("resume-token", Shape::matching());
+        let helper = StandIn::start(&hand, "resume-token", Shape::matching());
         let roads = StandInRoads(std::cell::RefCell::new(
             helper
                 .connect_window("resume-token")
