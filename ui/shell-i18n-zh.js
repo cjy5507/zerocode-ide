@@ -2103,7 +2103,7 @@ registerI18nCatalog("zh", {
     "settings.agents.envPlaceholder": "无环境变量",
     "settings.agents.resetLaunch": "默认值",
     "settings.accounts.title": "Claude 账号",
-    "settings.accounts.about": "可以放多个再挑一个。用选中的账号启动 claude。",
+    "settings.accounts.about": "可以放多个再挑一个。用选中的账号启动 claude，这里登记的账号之间会直接接着彼此的对话，不再询问。",
     "settings.accounts.add": "添加账号",
     "settings.accounts.adding": "正在浏览器中登录…",
     "settings.accounts.remove": "删除",

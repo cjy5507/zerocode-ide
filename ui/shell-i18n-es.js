@@ -2107,7 +2107,7 @@ registerI18nCatalog("es", {
     "settings.agents.envPlaceholder": "Sin variables de entorno",
     "settings.agents.resetLaunch": "Predeterminado",
     "settings.accounts.title": "Cuentas de Claude",
-    "settings.accounts.about": "Ten varias y elige una. claude se ejecuta con la elegida.",
+    "settings.accounts.about": "Ten varias y elige una. claude se ejecuta con la elegida, y las cuentas de aquí continúan las conversaciones de las demás sin preguntar.",
     "settings.accounts.add": "Añadir cuenta",
     "settings.accounts.adding": "Iniciando sesión en el navegador…",
     "settings.accounts.remove": "Quitar",
