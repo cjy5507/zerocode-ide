@@ -1193,7 +1193,7 @@ const zcSaid = (el) => {
   const built = (one) => one.shadowRoot || one.tagName === "SLOT";
   if (!built(el) && ![...el.querySelectorAll("*")].some(built)) return el.innerText || el.textContent;
   const read = (node) => {
-    if (node.nodeType === 3) return node.nodeValue;
+    if (node.nodeType === 3) return node.nodeValue.replace(/\s+/g, " ");
     if (node.nodeType !== 1 || /^(script|style|template)$/i.test(node.tagName)) return "";
     const style = getComputedStyle(node);
     if (style.display === "none" || style.visibility === "hidden") return "";
@@ -4347,13 +4347,14 @@ const heldPress = zcHeldPress(element, request.held)
 if (heldPress) return heldPress;
 element.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
 if (!zcVisible(element)) return zcFail("element_not_visible");
-// A press on a label, or on a piece of a button, is its control's to take.
-const taker = element.closest("a, button, input, select, textarea, label");
+// A press on a label, or on a piece of a button, is its control's to take, unless it listens for itself.
+const taker = element.closest("a, button, input, select, textarea, label, [onclick], [ng-click], [data-ng-click]");
 if (element.matches(":disabled") || (taker && (taker.control || taker).matches(":disabled"))) return zcFail("element_disabled");
 const rect = zcBox(element);
 const own = element.getBoundingClientRect();
-// Bare words that fill a slot are hit as their host, which holds the element.
-const free = (hit) => zcStandsIn(hit, element) || (hit.shadowRoot && zcStandsIn(element, hit));
+// Bare words that fill a slot are hit as their host, which holds the element; and what lies over words may be their
+// own link, box or label, which takes the same press.
+const free = (hit) => [element, ...(selected.own || [])].some((one) => zcStandsIn(hit, one)) || (hit.shadowRoot && zcStandsIn(element, hit));
 // The press goes to the middle; where something covers that, to the middle of
 // one of the element's own lines, or to one of nine places of its box.
 let spot = [rect.left + rect.width / 2, rect.top + rect.height / 2];
@@ -4945,6 +4946,9 @@ const zcNamed = (request) => {
   const around = (el, selector) => { while (el && !el.matches(selector)) el = zcAround(el); return el; };
   // A box that listens may be the whole page: only one that says little says what a press inside it does.
   const little = (el) => zcKey(zcSaid(el)).length <= request.plainWordCap;
+  // What stands in a field a person fills in is its value, not words the page shows.
+  const typed = (el) => el.matches("textarea, select") || (el.matches("input") && !/^(button|submit|reset|image|checkbox|radio|file)$/.test(el.type));
+  const called = (el) => { const name = zcKey(zcMarkName(el)); return typed(el) && !zcKey(el.getAttribute("aria-label")) && name === zcKey(el.value) ? "" : name; };
   const holders = (inside) => {
     const all = new Set();
     for (const el of inside) for (let at = zcAround(el); at; at = zcAround(at)) all.add(at);
@@ -4966,8 +4970,10 @@ const zcNamed = (request) => {
     const named = control && (words !== el || zcKey(zcMarkName(control)) === want);
     if (control && !named && !String(zcSaid(control)).split(/[\n\t]/).some((line) => zcKey(line) === want)) return;
     const key = control || boxed || el;
-    if (!found.has(key)) found.set(key, { key, control: false, places: new Set(), meant: new Set() });
-    const one = found.get(key);
+    if (!found.has(key)) found.set(key, { key, control: false, whole: false, places: new Set(), meant: new Set() });
+    const one = found.get(key), says = String(zcSaid(control || (boxed && label) || el) || "");
+    // Its whole name, or all it shows but a count, is more its own than one line among others.
+    if (named || [says, says.replace(/[\d.,+()]+/g, " ")].some((text) => zcKey(text) === want)) one.whole = true;
     if (control || boxed || getComputedStyle(el).cursor === "pointer") one.control = true;
     // A control is pressed itself where the words are its name; else the words are, and the press rises to it.
     // Words kept for a screen reader are too small to press, and a box drawn by its label is not drawn itself.
@@ -4987,7 +4993,7 @@ const zcNamed = (request) => {
         if (said.length > want.length) break;
       }
     }
-    for (const el of root.querySelectorAll(declared)) if (zcKey(zcMarkName(el)) === want) put(el);
+    for (const el of root.querySelectorAll(declared)) if (called(el) === want) put(el);
   }
   // Those in reach, controls before plain words, in the page's own order: a number names the same one
   // after a press has moved the page. Of one inside another, the inner: its press rises to the other.
@@ -5004,28 +5010,53 @@ const zcNamed = (request) => {
     // The words beside one stand in the smallest element around it that shows them: of two, the one whose own
     // lies inside the other's is meant. Words in another item of its list stand beside that one.
     const known = new Map(), items = "li, tr, article, [role=listitem], [role=row]";
-    const shows = (el) => { if (!known.has(el)) known.set(el, zcKey(zcShown(el).join(" ")).includes(near)); return known.get(el); };
+    // A number there is a whole one: "order 1" does not stand beside "order 10", nor "500" beside "1,500". Words as
+    // long as a refusal tells may have been cut inside one.
+    const ends = /\d$/.test(near) && near.length < request.besideCap;
+    const whole = new RegExp((/^\d/.test(near) ? "(?:^|[^\\d,])" : "") + near.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + (ends ? "(?!,?\\d)" : ""));
+    const shows = (el) => { if (!known.has(el)) known.set(el, whole.test(zcKey(zcShown(el).join(" ")))); return known.get(el); };
     for (const one of list) {
-      let at = one.press, from = null;
-      while (at && !shows(at)) [from, at] = [at, zcAround(at)];
+      let at = one.press, from = null, item = null;
+      while (at && !shows(at)) { if (at.matches(items)) item = at; [from, at] = [at, zcAround(at)]; }
       const elsewhere = at && from && from.matches(items) && [...at.children].some((other) => other !== from && other.matches(items) && shows(other));
-      one.beside = elsewhere ? null : at;
+      // The only one of its kind is told from no other: words that stand in no item are not beside one whose item
+      // says more than it does.
+      const outside = at && item && !around(at, items) && ![want, zcKey(zcSaid(one.key))].includes(zcKey(zcSaid(item)))
+        && !list.some((other) => other !== one && other.control === one.control);
+      one.beside = elsewhere || outside ? null : at;
     }
     const wider = holders(list.map((one) => one.beside).filter(Boolean));
     those = list.filter((one) => one.beside && !wider.has(one.beside));
+    // A heading closer to them than the control of its own words is not pressed in its place: both are told.
+    if (those.length && !those[0].control && list.some((one) => one.control && one.beside)) those = [];
   }
-  those = those.filter((one) => one.control === those[0].control);
-  // Links that lead off this page to one address, with nothing on them that tells them apart, are one.
+  // Of several, the one a person means by the words: a control before plain words, what an open dialog holds before
+  // what it shuts away, what a page tells a reader before what it hides from one, a button before the field it stands
+  // by, and what is called just so before what has the words on a line.
+  const prefer = (meant) => { const some = those.filter(meant); if (some.length) those = some; };
+  prefer((one) => one.control);
+  const modals = those.filter((one) => one.top).map((one) => around(one.press, "dialog:modal, [aria-modal=true]"));
+  if (modals[0] && modals.every((one) => one === modals[0])) prefer((one) => zcStandsIn(one.press, modals[0]));
+  prefer((one) => !around(one.key, "[aria-hidden=true], [inert]"));
+  prefer((one) => !typed(one.key));
+  prefer((one) => one.whole);
+  // Where no control is so named, those whose names hold the words: one of them may be meant, and not the plain
+  // words. What these stand in is not told: a press on them reaches it.
+  const holds = list.some((one) => one.control) ? [] : zcRoots().flatMap((root) => [...root.querySelectorAll(declared)])
+    .filter((el) => !outer.has(el) && called(el).includes(want) && (el.matches(kinds) || little(el)) && zcInReach(el));
+  // Links that lead off this page to one address, with nothing on them that tells them apart, are one. What the
+  // page's own header or footer keeps on a link is for its counters.
   const leads = ({ key }) => {
     const link = key.closest("a[href]"), [to, here] = link ? [link.href, link.baseURI].map((at) => String(at).split("#")[0]) : [];
     if (!link || !/^https?:/.test(to) || to === here || link.matches(request.listens.join(","))) return null;
-    return [link.href, ...[...link.attributes].filter((one) => one.name.startsWith("data-")).map((one) => one.value)].join(" ");
+    const bar = link.closest("header, nav, footer"), counted = bar && !bar.closest("main, [role=main], article, section, li, tr");
+    return [link.href, ...(counted ? [] : [...link.attributes].filter((one) => one.name.startsWith("data-")).map((one) => one.value))].join(" ");
   };
   const to = those.length > 1 && leads(those[0]), same = to && those.every((one) => leads(one) === to);
   const { nth } = request;
   const one = nth ? list[nth - 1] : those.length === 1 || same ? those.find((each) => each.top) || those[0] : null;
-  if (one) {
-    return { element: one.press, meant: [...one.meant],
+  if (one && (nth || one.control || !holds.length)) {
+    return { element: one.press, own: [one.key, ...(one.key.labels || [])], meant: [...one.meant],
       told: { epoch: zcEpoch(), control: one.control, others: list.length - (nth ? 1 : those.length) } };
   }
   // Each is told with the words of its card: the last element around it that holds no other of its kind.
@@ -5042,8 +5073,6 @@ const zcNamed = (request) => {
   };
   const told = (press, control, beside) => ({ role: zcWords(zcMarkRole(press) || (control ? "" : "text"), request.labelCap),
     label: name(press), beside: zcKey(beside) === want ? "" : zcWords(beside, request.besideCap) });
-  const holds = list.length ? [] : zcRoots().flatMap((root) => [...root.querySelectorAll(declared)])
-    .filter((el) => zcKey(zcMarkName(el)).includes(want) && (el.matches(kinds) || little(el)) && zcInReach(el));
   return { none: { found: list.length, hidden, list: list.slice(0, request.listCap).map((each) => told(each.press, each.control, card(each))),
     holds: holds.slice(0, request.listCap).map((el) => told(el, true, "")) } };
 };
@@ -5976,8 +6005,8 @@ pub(crate) async fn automate_click_named(
 }
 
 /// What a press by words says beside its report: that the words were no
-/// control, and that the same words stand elsewhere as text — unless the
-/// caller chose among them.
+/// control, and that the same words stand elsewhere too — unless the caller
+/// chose among them.
 pub(crate) fn named_beside(value: &serde_json::Value, chosen: bool) -> String {
     let plain = match value["control"].as_bool() {
         Some(false) => " — 버튼이나 링크가 아닌 글을 눌렀습니다",
@@ -5985,7 +6014,7 @@ pub(crate) fn named_beside(value: &serde_json::Value, chosen: bool) -> String {
     };
     let others = match value["others"].as_u64() {
         Some(others) if others > 0 && !chosen => {
-            format!(" — 같은 글이 {others}곳 더 있습니다(버튼 아님)")
+            format!(" — 같은 글이 {others}곳 더 있습니다")
         }
         _ => String::new(),
     };
@@ -6026,6 +6055,7 @@ pub(crate) fn not_one_named(
         let found = none.found;
         let why = match (near, nth) {
             (_, Some(nth)) => format!("그대로인 것이 {found}곳뿐이라 {nth}번째는"),
+            _ if !none.holds.is_empty() => "그대로인 것은 버튼도 링크도 아닌 글뿐이라".into(),
             (Some(near), None) => {
                 format!("그대로인 {found}곳 가운데 곁에 「{near}」 글이 있는 것이 하나가 아니라")
             }
@@ -6037,6 +6067,13 @@ pub(crate) fn not_one_named(
             .collect();
         if found > lines.len() {
             lines.push(format!("(+{})", found - lines.len()));
+        }
+        if !none.holds.is_empty() {
+            lines.extend(none.holds.iter().map(|one| format!("- {}", line(one))));
+            return format!(
+                "「{words}」 {why} 누르지 않았습니다 — 이 말이 든 버튼이나 링크(- 줄)는 그 글 전체나 그 안의 한 줄 전체로, 글(번호 줄)은 {CLICK_NTH_FLAG} <번호>로 누르세요\n{}",
+                fenced(lines)
+            );
         }
         return format!(
             "「{words}」 {why} 누르지 않았습니다 — 곁의 글로 고르려면 {CLICK_NEAR_FLAG} <글>, 차례로 고르려면 {CLICK_NTH_FLAG} 1~{found}\n{}",

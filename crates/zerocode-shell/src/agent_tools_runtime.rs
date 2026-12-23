@@ -11119,8 +11119,8 @@ pub(super) async fn answer_browser_command(
     // once with who holds the tab (t-67064); a change is waited for whole.
     let dispatching = async {
         use zerocode_core::agent_browser::{opened_browser_label, sets_off, waits_for_act};
-        // An agent's first look after its act stands until what the act set
-        // off has come. A walk and a recording wait in their own ways.
+        // The first look after an act, an agent's or its recording's, stands
+        // until what the act set off has come. A goal walk waits in its own way.
         if waits_for_act(verb)
             && !computer_use::confirm::in_a_walk()
             && let Some(label) = label
