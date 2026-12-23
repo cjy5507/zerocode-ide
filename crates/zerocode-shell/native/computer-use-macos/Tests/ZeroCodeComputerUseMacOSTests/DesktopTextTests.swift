@@ -24,6 +24,14 @@ final class DesktopTextTests: XCTestCase {
         XCTAssertEqual(pressed(20, 10, [line("Rename the file", middle: 60, 0, width: 120), line("Delete", middle: 25, 24, width: 50)]), ["Rename the file"])
         XCTAssertEqual(pressed(100, 60, [line("Pay", middle: 100, 0)]), [], "past a button's reach")
         XCTAssertEqual(pressed(0, 0, []), [])
+        // A drag lets go of a button only where it began on it, as a knob's track
+        // does; one that began elsewhere scrolls or pans, and only ends there.
+        func letGo(from x: Double, _ y: Double) -> [String] {
+            linesPressed(at: CGPoint(x: 210, y: 10), from: CGPoint(x: x, y: y), in: [line("Slide to pay", middle: 100, 0, width: 100)],
+                         reach: CGSize(width: 120, height: 30)).map(\.text)
+        }
+        XCTAssertEqual(letGo(from: -10, 10), ["Slide to pay"])
+        XCTAssertEqual(letGo(from: 210, 400), [])
     }
 
     func testAVisionBoxLandsOnTheScreenFromTheTopLeft() {

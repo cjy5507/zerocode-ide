@@ -242,12 +242,12 @@ final class ReadingRefusalSourceTests: XCTestCase {
     /// a press on words read off one too; a drag by where it lets go.
     func testAPressOnAPictureIsAskedAboutByWhatItShowsThere() throws {
         let asked = try confirming()
-        for road in ["return pointed(point, in: snapshot)", "return pointed(try desktopPoint(params, \"x\", \"y\"))", "return pointed(try desktopPoint(params, \"toX\", \"toY\"))"] {
+        for road in ["return pointed(point, in: snapshot)", "return pointed(try desktopPoint(params, \"x\", \"y\"))", "return pointed(try desktopPoint(params, \"toX\", \"toY\"), from: try desktopPoint(params, \"fromX\", \"fromY\"))"] {
             XCTAssertTrue(asked.contains(road), road)
         }
-        XCTAssertTrue(asked.contains("guard hit.map(controlSpeaks) != true, let shown = pictureWords(at: point, window: window) else { return said }"), String(asked))
+        XCTAssertTrue(asked.contains("guard hit.map(controlSpeaks) != true, let shown = pictureWords(at: point, from: start, window: window) else { return said }"), String(asked))
         let source = try helperSource(), picture = try XCTUnwrap(source.range(of: "private func pictureWords("))
-        for step in ["guard screenCaptureTrusted(),", "linesPressed(at: point, in: lines,"] {
+        for step in ["guard screenCaptureTrusted(),", "linesPressed(at: point, from: start, in: lines,"] {
             XCTAssertTrue(source[picture.upperBound...].prefix(1_000).contains(step), step)
         }
     }
@@ -258,6 +258,8 @@ final class ReadingRefusalSourceTests: XCTestCase {
         let asked = try confirming()
         XCTAssertTrue(asked.contains(": appFocusedElement(snapshot.app.pid) ?? focusedRecord(snapshot)?.element"), String(asked))
         XCTAssertTrue(asked.contains("throwsAway(chord)"), String(asked))
+        // It says the same words in every app: the question names the one it goes to.
+        XCTAssertTrue(asked.contains("\"\\(chord) (delete) in \\(app?.name ?? focusedAppName(focused))\""), String(asked))
     }
 
     /// Text typed behind the person may leave its field by a Tab, and its next
@@ -292,9 +294,16 @@ final class ReadingRefusalSourceTests: XCTestCase {
     func testAYesInFrontGoesOnInTheAppItWasAskedIn() throws {
         let dispatch = try body(of: "private func dispatch(method: String, params unmarked: [String: JSONValue]) throws -> Any {", in: try helperSource())
         let steps = [
+            // One asked behind the person was not asked in the app in front.
+            "if params[\"background\"]?.bool != true {\n                let front = frontPidNow()",
             "askedInFront = front", "ProviderError.coded(\"confirmation_required\", message)",
             "if !context.borrowed, params[\"background\"]?.bool != true, params[\"confirmed\"]?.bool == true,",
-            "{ try recoverWindow(app) }", "try DesktopSelf.refuseOwnFrontmost()", "let now = try confirmTarget(",
+            // The app it names comes first, and an action of a control needs none in front.
+            "method != \"performSecondaryAction\"", "params[\"app\"]?.string ?? asked.map { \"pid:\\($0)\" }",
+            "{ try recoverWindow(app) }",
+            // The hand that has just said yes is waited out in the app brought back.
+            "context.personWait?.front = frontPidNow()",
+            "try DesktopSelf.refuseOwnFrontmost()", "let now = try confirmTarget(",
         ].map { dispatch.range(of: $0)?.lowerBound }
         let found = steps.compactMap { $0 }
         XCTAssertEqual(found.count, steps.count, "\(steps.map { $0 != nil })")
