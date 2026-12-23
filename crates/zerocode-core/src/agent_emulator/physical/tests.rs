@@ -10,8 +10,8 @@ use crate::agent_emulator::{EMULATOR_VERBS, MOBILE_DESCRIPTION_CHARS_MAX, MOBILE
 use crate::skill_install::bundled_skill;
 
 /// What `devicectl list devices --json-output` writes, cut to the fields the
-/// reader uses: two phones the Mac reaches, one it knows and cannot reach, and
-/// a watch that is not the person's phone.
+/// reader uses: two phones the Mac reaches, one it knows and cannot reach, a
+/// watch that is not the person's phone, and one of this Mac's simulators.
 fn devicectl_fixture() -> String {
     let device = |name: &str, id: &str, platform: &str, kind: &str, tunnel: &str| {
         json!({
@@ -26,13 +26,18 @@ fn devicectl_fixture() -> String {
             },
         })
     };
+    let with_reality = |reality: &str, mut row: Value| {
+        row["hardwareProperties"]["reality"] = json!(reality);
+        row
+    };
     json!({
         "info": { "jsonVersion": 3, "outcome": "success" },
         "result": { "devices": [
-            device("Synthetic Phone A", "00000000-0000-0000-0000-00000000000a", "iOS", "iPhone", "connected"),
+            with_reality("physical", device("Synthetic Phone A", "00000000-0000-0000-0000-00000000000a", "iOS", "iPhone", "connected")),
             device("Synthetic Tablet B", "00000000-0000-0000-0000-00000000000b", "iPadOS", "iPad", "disconnected"),
             device("Synthetic Phone C", "00000000-0000-0000-0000-00000000000c", "iOS", "iPhone", "unavailable"),
             device("Synthetic Watch D", "00000000-0000-0000-0000-00000000000d", "watchOS", "AppleWatch", "connected"),
+            with_reality("simulated", device("Synthetic Simulator E", "00000000-0000-0000-0000-00000000000e", "iOS", "iPhone", "disconnected")),
         ] },
     })
     .to_string()
@@ -93,7 +98,7 @@ fn a_devicectl_answer_becomes_one_undrivable_row_per_phone() {
             ("Synthetic Tablet B", LinkState::Connected),
             ("Synthetic Phone C", LinkState::Unavailable),
         ],
-        "the watch is not a phone, and each phone says how the Mac stands with it"
+        "the watch is not a phone, neither is a simulator, and each phone says how the Mac stands with it"
     );
     for row in &rows {
         assert_eq!(row.platform, EmulatorPlatform::Ios);

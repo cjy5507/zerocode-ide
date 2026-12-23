@@ -102,6 +102,10 @@ const DEVICECTL_MODEL_AT: &str = "/hardwareProperties/marketingName";
 const DEVICECTL_NAME_AT: &str = "/deviceProperties/name";
 const DEVICECTL_TUNNEL_AT: &str = "/connectionProperties/tunnelState";
 const DEVICECTL_UDID_AT: &str = "/hardwareProperties/udid";
+const DEVICECTL_REALITY_AT: &str = "/hardwareProperties/reality";
+
+/// `devicectl` lists this Mac's simulators too. A row with no value is an old real phone: kept.
+const DEVICECTL_SIMULATED: &str = "simulated";
 
 /// `devicectl`'s words for the tunnel to a device.
 const TUNNEL_CONNECTED: &str = "connected";
@@ -254,6 +258,9 @@ fn ios_row(device: &Value) -> Option<PhysicalDevice> {
     };
     let platform = text(DEVICECTL_PLATFORM_AT)?;
     if !DEVICECTL_PHONE_PLATFORMS.contains(&platform.as_str()) {
+        return None;
+    }
+    if text(DEVICECTL_REALITY_AT).as_deref() == Some(DEVICECTL_SIMULATED) {
         return None;
     }
     let model = text(DEVICECTL_MODEL_AT);
