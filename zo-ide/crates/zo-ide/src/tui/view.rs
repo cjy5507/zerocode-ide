@@ -3544,7 +3544,7 @@ mod tests {
         open.max_rows = 16;
         let cut: Vec<String> = build(&open).0.iter().map(Line::plain).collect();
         assert_eq!(cut.len(), 16, "the card yields rows, the composer does not");
-        assert!(cut.iter().any(|row| row.ends_with(shortcuts::RESIZE_NOTICE)), "{cut:#?}");
+        assert!(cut.iter().any(|row| row.ends_with(shortcuts::CUT_NOTICE)), "{cut:#?}");
         assert_eq!(cut[cut.len() - 1], "  ? / esc close");
     }
 

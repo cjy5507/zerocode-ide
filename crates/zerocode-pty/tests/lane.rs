@@ -281,42 +281,9 @@ fn a_non_executable_file_named_zo_is_not_mistaken_for_the_binary() {
     assert_eq!(ZoBinary::discover_in(Some(&path)), None);
 }
 
-#[test]
-fn the_attach_command_targets_a_session_on_a_running_server() {
-    let args = ZoBinary::attach_args(Some("session-1780878278884-0"), "127.0.0.1:8787");
-    assert_eq!(
-        args,
-        vec![
-            "attach",
-            "session-1780878278884-0",
-            "--bind",
-            "127.0.0.1:8787"
-        ]
-    );
-    assert_eq!(
-        ZoBinary::serve_args("127.0.0.1:8787"),
-        vec!["serve", "--bind", "127.0.0.1:8787"]
-    );
-}
-
-/// `zo attach [SESSION_ID]` creates a session only when none is named, so a new
-/// lane must **omit** the argument. Substituting a placeholder attaches to a
-/// session by that literal name, which the server never registers — the lane
-/// renders anyway, so the mistake is invisible until someone looks for their
-/// work and `session.list` is empty.
-#[test]
-fn a_new_session_omits_the_id_rather_than_inventing_one() {
-    let args = ZoBinary::attach_args(None, "127.0.0.1:8787");
-    assert_eq!(args, vec!["attach", "--bind", "127.0.0.1:8787"]);
-    assert!(
-        !args.iter().any(|arg| arg == "new"),
-        "a placeholder id would name a session instead of creating one: {args:?}"
-    );
-}
-
-/// The IDE pane is one `zo` process with one events channel. It does not use
-/// the legacy attach subcommand, and resuming always carries the requested id
-/// immediately after `--resume` (bare `--resume` only lists sessions).
+/// The IDE pane is one `zo` process with one events channel, and resuming
+/// always carries the requested id immediately after `--resume` (bare
+/// `--resume` only lists sessions).
 #[test]
 fn the_pane_command_opens_an_events_channel_without_attach() {
     let args = ZoBinary::pane_args("127.0.0.1:0", Some(Path::new("/w/repo")), None);

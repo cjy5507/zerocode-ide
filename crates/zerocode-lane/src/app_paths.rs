@@ -237,28 +237,6 @@ impl AppPaths {
         Ok(())
     }
 
-    /// Seal a first run only when no legacy inventory exists. This method owns
-    /// the exclusive check-and-publish transaction so the shell and CLI cannot
-    /// independently decide that an absent source means Platform.
-    pub fn seal_platform_if_source_empty(&self) -> io::Result<Self> {
-        if self.platform_paths_active() {
-            return Ok(self.clone());
-        }
-        let Some(legacy) = self.legacy_state.as_deref() else {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "legacy state root is unavailable; an empty source cannot be proven",
-            ));
-        };
-
-        let lock = PathMigrationLock::acquire(legacy)?;
-        let current = self.resolve_again()?;
-        if current.platform_paths_active() || !source_can_be_sealed(legacy)? {
-            return Ok(current);
-        }
-        current.publish_platform_activation(&lock)
-    }
-
     /// Publish Platform authority after migration cleanup is durable. The
     /// exclusive lock proves no legacy writer can overlap the activation.
     /// Target is published first so a source witness is never the only durable
@@ -418,12 +396,6 @@ fn source_inventory_empty(legacy: &Path) -> io::Result<bool> {
         }
     }
     Ok(true)
-}
-
-fn source_can_be_sealed(legacy: &Path) -> io::Result<bool> {
-    Ok(activation_witness_status(legacy)? == WitnessStatus::Missing
-        && receipt_status(legacy)? == ReceiptStatus::Missing
-        && source_inventory_empty(legacy)?)
 }
 
 fn publish_activation_witness(root: &Path) -> io::Result<()> {
@@ -1067,10 +1039,6 @@ mod tests {
             io::ErrorKind::WouldBlock
         );
 
-        let error = paths
-            .seal_platform_if_source_empty()
-            .expect_err("no HOME cannot prove an empty source");
-        assert_eq!(error.kind(), io::ErrorKind::NotFound);
         assert!(!config.join(PATH_ACTIVATION_WITNESS).exists());
 
         let restored_legacy = root.path().join("late-home-state");
@@ -1084,15 +1052,17 @@ mod tests {
     #[test]
     fn a_new_install_materialises_every_platform_root() {
         let root = tempfile::tempdir().expect("root");
-        let paths = AppPaths::from_resolved(
+        let legacy = root.path().join("missing-legacy");
+        let pending = AppPaths::from_resolved(
             root.path().join("config"),
             root.path().join("local"),
             root.path().join("cache"),
-            Some(root.path().join("missing-legacy")),
+            Some(legacy.clone()),
         );
-        let paths = paths
-            .seal_platform_if_source_empty()
-            .expect("seal new install");
+        let lock = PathMigrationLock::acquire(&legacy).expect("exclusive migration lock");
+        let paths = pending
+            .publish_platform_activation(&lock)
+            .expect("activate new install");
         paths.ensure_active_roots().expect("private roots");
         for class in [PathClass::Config, PathClass::LocalData, PathClass::Cache] {
             assert!(paths.target(class).is_dir());
@@ -1209,9 +1179,10 @@ mod tests {
             Some(legacy.clone()),
         )
         .expect("empty source pending");
+        let lock = PathMigrationLock::acquire(&legacy).expect("exclusive migration lock");
         let active = pending
-            .seal_platform_if_source_empty()
-            .expect("seal empty source");
+            .publish_platform_activation(&lock)
+            .expect("activate empty source");
         fs::remove_file(config.join(PATH_ACTIVATION_WITNESS)).expect("remove target witness");
 
         let recovered = active.resolve_again().expect("source witness recovery");
@@ -1280,26 +1251,6 @@ mod tests {
         assert!(fail_closed.migration_pending());
     }
 
-    #[test]
-    fn nonempty_legacy_inventory_cannot_be_sealed_as_a_new_install() {
-        let root = tempfile::tempdir().expect("root");
-        let legacy = root.path().join("legacy");
-        fs::create_dir(&legacy).expect("legacy");
-        fs::write(legacy.join("unknown-user-data"), b"keep").expect("legacy data");
-        let paths = AppPaths::try_from_resolved(
-            root.path().join("config"),
-            root.path().join("local"),
-            root.path().join("cache"),
-            Some(legacy),
-        )
-        .expect("legacy paths");
-
-        let after_seal_attempt = paths
-            .seal_platform_if_source_empty()
-            .expect("nonempty source remains legacy");
-        assert_eq!(after_seal_attempt.authority(), PathAuthority::Legacy);
-    }
-
     #[cfg(unix)]
     #[test]
     fn filesystem_root_is_never_treated_as_an_application_directory() {
@@ -1362,7 +1313,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_symlinked_authority_lock_cannot_be_opened_or_sealed() {
+    fn a_symlinked_authority_lock_cannot_be_opened() {
         use std::os::unix::fs::PermissionsExt as _;
 
         let root = tempfile::tempdir().expect("root");
@@ -1382,7 +1333,7 @@ mod tests {
         );
 
         assert!(PathMigrationLock::acquire(&legacy).is_err());
-        assert!(paths.seal_platform_if_source_empty().is_err());
+        assert!(paths.migration_pending());
         assert_eq!(fs::read(&outside).expect("outside bytes"), b"unchanged");
         assert_eq!(
             fs::metadata(&outside)
@@ -1410,8 +1361,9 @@ mod tests {
         )
         .expect("empty source is pending");
 
+        let lock = PathMigrationLock::acquire(&legacy).expect("exclusive migration lock");
         pending
-            .seal_platform_if_source_empty()
+            .publish_platform_activation(&lock)
             .expect_err("all targets must pass before activation");
 
         assert!(!config.join(PATH_ACTIVATION_WITNESS).exists());

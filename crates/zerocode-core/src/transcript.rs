@@ -129,8 +129,8 @@ pub fn message_text(content: Option<&serde_json::Value>) -> Option<String> {
 /// One line, whitespace collapsed, cut on a word break.
 ///
 /// The same rule a task title uses ([`crate::task::WorktreeTask`]) because a
-/// session and a dispatched task are the same thing to a reader — see
-/// [`crate::session`] for why that matters.
+/// session and a dispatched task are the same thing to a reader, so they must
+/// not be summarized two different ways.
 pub fn clamp(text: &str) -> String {
     let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if collapsed.chars().count() <= SUMMARY_CHARS {

@@ -64,7 +64,7 @@ pub use channel::wire::{
 ///
 /// 창이 패인을 띄우는 길은 두 가지다: 인자로 주거나(`--events-bind`), 환경으로
 /// 주거나. `zerocode-lane` 은 이미 [`TOKEN_ENV`] 를 pty 환경에 심어 넘기므로
-/// (`spawn_attach`), 주소도 같은 방식으로 넘길 수 있어야 한다.
+/// (`open_pane`), 주소도 같은 방식으로 넘길 수 있어야 한다.
 pub const BIND_ENV: &str = "ZO_EVENTS_BIND";
 
 /// 실제로 붙은 주소를 적어 둘 일회성 파일. `--events-bind 127.0.0.1:0` 처럼

@@ -38,11 +38,11 @@ pub const QUESTION_CONFIRM: &str = "enter to confirm";
 pub const QUESTION_CANCEL: &str = "esc to cancel";
 
 pub const SHORTCUTS_TITLE: &str = "Keyboard shortcuts";
-pub const SHORTCUTS_RESIZE: &str = "… resize to see all";
+pub const SHORTCUTS_CUT: &str = "… /help shows all";
 pub const SHORTCUTS_COMPOSE: &str = "Compose";
 pub const SHORTCUTS_SESSION: &str = "Session";
 pub const SHORTCUTS_TRANSCRIPT: &str = "Transcript (open first)";
-pub const SHORTCUTS_GUIDE: &str = "/ to search commands · /result tool evidence · /harness session setup · Esc close";
+pub const SHORTCUTS_GUIDE: &str = "/ to search commands · /result tool evidence · /harness session setup";
 pub const SHORTCUT_COMMANDS: &str = "Commands";
 pub const SHORTCUT_MENTION: &str = "Mention files";
 pub const SHORTCUT_HISTORY: &str = "History";
@@ -55,6 +55,7 @@ pub const SHORTCUT_WARNINGS: &str = "Warnings";
 pub const SHORTCUT_PERMISSIONS: &str = "Cycle permissions";
 pub const SHORTCUT_QUEUE: &str = "Queue message";
 pub const SHORTCUT_EDIT_QUEUED: &str = "Edit last queued message";
+pub const SHORTCUT_NEW_LINE: &str = "New line";
 pub const SHORTCUT_PASTE_IMAGE: &str = "Paste image";
 pub const SHORTCUT_SHOW: &str = "Show shortcuts";
 pub const SHORTCUT_QUIT: &str = "Quit";
@@ -637,6 +638,16 @@ pub const COPY_FAILED: &str = "could not reach the clipboard";
 #[must_use]
 pub fn copied_answer(rows: usize) -> String {
     format!("copied the last answer ({})", line_count(rows))
+}
+
+/// `/copy` in a remote session. OSC 52 gets no answer, so this claims only
+/// that the answer was sent.
+#[must_use]
+pub fn sent_answer(rows: usize) -> String {
+    format!(
+        "sent the last answer ({}) to your terminal — if a paste does not bring it, the terminal blocks clipboard writes (OSC 52)",
+        line_count(rows)
+    )
 }
 
 pub const TOOL_DONE: &str = "✓";

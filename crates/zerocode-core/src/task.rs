@@ -51,8 +51,8 @@ fn derive_title_from_spec(spec: &str) -> String {
 /// Strip escape sequences and neuter control characters, replacing each with a
 /// space so the words on either side stay separate.
 ///
-/// A title is written straight to a terminal — a lane rail, a window title,
-/// `zerocode lane`'s own stderr — and a spec is untrusted text somebody pasted.
+/// A title is written straight to a terminal — a lane rail, a window title —
+/// and a spec is untrusted text somebody pasted.
 /// Left alone, `ESC]0;…BEL` retitles the user's window, `ESC[2J` clears it and
 /// `\r` hides the rest of the line.
 ///
@@ -281,7 +281,7 @@ mod tests {
     }
 
     /// A title is written straight to a terminal — a lane header, a window
-    /// title, `zerocode lane`'s own stderr. A spec is untrusted text, and an
+    /// title. A spec is untrusted text, and an
     /// escape sequence surviving into it is a terminal injection: `ESC]0;…BEL`
     /// retitles the user's window, `ESC[2J` clears it, and a `\r` hides
     /// everything before it on the line.

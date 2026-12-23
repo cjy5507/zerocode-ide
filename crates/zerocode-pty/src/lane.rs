@@ -1,9 +1,8 @@
 //! A PTY-hosted lane: one child process, one terminal grid.
 //!
-//! This is the terminal surface of the shell IDE. The child is usually
-//! `zo attach <session>`, but nothing here knows that — it hosts any command,
-//! which is also why the IDE still has a working terminal on a machine with no
-//! `zo` installed.
+//! This is the terminal surface of the shell IDE. The child is often `zo`,
+//! but nothing here knows that — it hosts any command, which is also why the
+//! IDE still has a working terminal on a machine with no `zo` installed.
 //!
 //! Output is read on a dedicated thread because PTY reads block, and handed to
 //! the caller through a channel. Input LEAVES on a thread of its own for the

@@ -6,6 +6,7 @@ use zerocode_core::agent::{Injected, prompt_injection};
 use zerocode_core::capabilities::SpawnRoad;
 use zerocode_core::live_hook_turns::LiveTurnBuffer;
 use zerocode_core::secret_prompt::{SecretKind, SecretPrompt};
+use zerocode_pty::encode_key_for;
 
 /// Open the floating panel's shell, if it is not already running.
 ///
@@ -2847,6 +2848,32 @@ pub(crate) fn term_text(
     Ok(())
 }
 
+/// The agents whose composers read [`zerocode_pty::COMPOSER_NEW_LINE`] as a new
+/// line, measured: Claude Code 2.1.355, Codex 0.179.0, OpenCode 2.2.5, Grok
+/// 1.0.70 and zo. A CLI nobody measured keeps its Enter: read as Escape and then
+/// Enter, the same bytes would stop a turn and send half a message.
+fn reads_a_new_line(agent: &str) -> bool {
+    matches!(agent, "zo" | "claude" | "codex" | "opencode" | "grok")
+}
+
+/// Whether such an agent holds `term` now. The record of a pane's agent
+/// outlives the agent, so the program in front is asked too: an editor run
+/// after the agent quit reads the ESC as the end of its insert mode. A front
+/// that cannot be told keeps its Enter.
+pub(crate) fn composer_listens(
+    terminals: &TerminalRegistry,
+    shell_pane: bool,
+    term: TermId,
+    agent: Option<&str>,
+) -> bool {
+    agent.is_some_and(|agent| {
+        reads_a_new_line(agent)
+            && crate::agent_tools_runtime::agent_in_front_within(
+                terminals, shell_pane, term, agent, None,
+            ) == Some(true)
+    })
+}
+
 #[tauri::command(async)]
 pub(crate) fn term_key(
     app: AppHandle,
@@ -2856,7 +2883,13 @@ pub(crate) fn term_key(
     press: KeyPress,
     road: Option<ChipRoad>,
 ) -> Result<(), String> {
-    let Some(bytes) = encode_key(&press) else {
+    let Some(bytes) = encode_key_for(&press, || {
+        // A block each, so both guards are gone before the terminal's lock is
+        // taken.
+        let shell_pane = { state.shell_panes().contains(&term) };
+        let agent = { state.agent_terms().get(&term).copied() };
+        composer_listens(state.terminals(), shell_pane, term, agent)
+    }) else {
         return Ok(());
     };
     let theirs = with_terminal(&state, term, |pty| {
@@ -4026,7 +4059,8 @@ pub(crate) fn key_input(
     id: LaneId,
     press: KeyPress,
 ) -> Result<(), String> {
-    let Some(bytes) = encode_key(&press) else {
+    // A lane's program is always zo (`open_lane`).
+    let Some(bytes) = encode_key_for(&press, || true) else {
         return Ok(());
     };
     state.cadence().wake();

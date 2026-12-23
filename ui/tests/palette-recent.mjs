@@ -5,7 +5,7 @@
 // ⌘P는 파일 찾기 그대로다. 합성 데이터만 쓴다(acme, /Users/dev).
 //
 // 그리는 시간은 `PALETTE_RECENT_REPORT=1`일 때 9번 그려 중앙값을 밀리초로 낸다.
-import { PRIMARY_EVENT } from "./test-platform.mjs";
+import { reportedPlatformScript, WORKTREE_JUMP_EVENT } from "./test-platform.mjs";
 
 const TREES = ["main", "wt/t-2041/pay-copy", "wt/t-2037/order-list", "wt/t-2033/login-error", "wt/t-2025/home-empty"].map((branch, at) => ({
   path: at === 0 ? "/Users/dev/acme-web" : `/Users/dev/acme-web-${branch.split("/")[1]}`,
@@ -55,9 +55,9 @@ export async function testPaletteRecent(browser, origin, standBackend, ok) {
     key: node.querySelector?.(".qo-key")?.textContent ?? null,
   })));
   const settle = () => page.evaluate(() => new Promise((done) => setTimeout(done, 400)));
-  const chord = () => page.evaluate((primary) => {
-    window.dispatchEvent(new KeyboardEvent("keydown", { key: "j", ...primary, bubbles: true, cancelable: true }));
-  }, PRIMARY_EVENT);
+  const chord = () => page.evaluate((jump) => {
+    window.dispatchEvent(new KeyboardEvent("keydown", { ...jump, bubbles: true, cancelable: true }));
+  }, WORKTREE_JUMP_EVENT);
 
   // 가장 오래된 것부터 넣으면 마지막으로 넣은 것이 맨 위다.
   await seed([...PLACES].reverse());
@@ -97,7 +97,7 @@ export async function testPaletteRecent(browser, origin, standBackend, ok) {
     inbox.shown.join("|") === "받은 편지함" && inbox.closed === true && inbox.opened === true, JSON.stringify(inbox));
 
   // 키 이벤트 두 개: ⌘J, 숫자 하나. 첫째 최근(과업)을 상황판에서 다시 고른다.
-  const keys = await page.evaluate(async (primary) => {
+  const keys = await page.evaluate(async (jump) => {
     const seen = [];
     const count = (event) => seen.push(event.key);
     const revealed = [];
@@ -105,14 +105,14 @@ export async function testPaletteRecent(browser, origin, standBackend, ok) {
     window.revealTaskBoardMember = async (key) => { revealed.push(key); return true; };
     closePalette();
     window.addEventListener("keydown", count, true);
-    window.dispatchEvent(new KeyboardEvent("keydown", { key: "j", ...primary, bubbles: true, cancelable: true }));
+    window.dispatchEvent(new KeyboardEvent("keydown", { ...jump, bubbles: true, cancelable: true }));
     await new Promise((done) => setTimeout(done, 400));
     document.getElementById("qo-input").dispatchEvent(new KeyboardEvent("keydown", { key: "1", bubbles: true, cancelable: true }));
     await new Promise((done) => setTimeout(done, 100));
     window.removeEventListener("keydown", count, true);
     window.revealTaskBoardMember = original;
     return { seen, revealed, closed: paletteMode === null };
-  }, PRIMARY_EVENT);
+  }, WORKTREE_JUMP_EVENT);
   ok("reopening a recent place takes two key events and closes the palette",
     keys.seen.length === 2 && keys.closed === true && keys.revealed.join() === "agent:term:2041", JSON.stringify(keys));
 
@@ -177,4 +177,39 @@ export async function testPaletteRecent(browser, origin, standBackend, ok) {
     ok("the groups add at most 2.1 ms to the worktree list's paint", delta <= 2.1, `added=${delta.toFixed(2)} ms`);
   }
   await page.close();
+
+  // 찾기 창의 단축키는 어느 운영체제에서도 터미널의 줄바꿈(Ctrl+J)을 가져가지 않는다.
+  for (const [reported, finderChord] of [
+    ["MacIntel", { key: "j", metaKey: true }],
+    ["Win32", { key: "J", ctrlKey: true, shiftKey: true }],
+    ["Linux x86_64", { key: "J", ctrlKey: true, shiftKey: true }],
+  ]) {
+    const terminal = await browser.newPage();
+    const faults = [];
+    terminal.on("pageerror", (error) => faults.push(String(error)));
+    await standBackend(terminal);
+    await terminal.addInitScript(reportedPlatformScript, reported);
+    await terminal.goto(`${origin}/index.html`);
+    await terminal.waitForFunction(() => typeof BOUND !== "undefined" && BOUND.size > 0);
+    const seen = await terminal.evaluate(async (finderChord) => {
+      const term = await openTermTab();
+      termView(term);
+      const sink = document.getElementById("key-sink");
+      sink.focus();
+      const keys = [];
+      window.__ANSWER__.term_key = (args) => (keys.push({ ...args.press }), null);
+      const press = (chord) => {
+        sink.dispatchEvent(new KeyboardEvent("keydown", { ...chord, code: "KeyJ", bubbles: true, cancelable: true }));
+        return { sent: keys.map(({ key, ctrl }) => ({ key, ctrl })), finder: !document.getElementById("qo-scrim").hidden };
+      };
+      return { lineFeed: press({ key: "j", ctrlKey: true }), chord: press(finderChord) };
+    }, finderChord);
+    ok(`Ctrl+J reaches the terminal once and opens no finder (${reported})`,
+      seen.lineFeed.sent.length === 1 && seen.lineFeed.sent[0].key === "j" && seen.lineFeed.sent[0].ctrl === true
+        && seen.lineFeed.finder === false, JSON.stringify(seen));
+    ok(`the finder's own chord opens it and sends the terminal nothing (${reported})`,
+      seen.chord.finder === true && seen.chord.sent.length === 1, JSON.stringify(seen));
+    ok(`the finder chord's terminal raised no page error (${reported})`, faults.length === 0, faults.join(" | "));
+    await terminal.close();
+  }
 }

@@ -8368,6 +8368,38 @@ async fn e2e_a_draft_taller_than_the_pane_keeps_what_is_typed_at_its_end_on_scre
     let _ = run.finish();
 }
 
+/// Every spelling a terminal has for a new line — a line feed (Ctrl+J), ESC
+/// then CR (Alt+Enter), Shift+Enter as kitty's `CSI u` and as xterm's
+/// modifyOtherKeys — adds a line to the draft, and the plain Enter sends all
+/// of it as one turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_a_draft_takes_a_new_line_from_every_spelling_of_the_key() {
+    const DRAFT: &str = "one\ntwo\nthree\nfour\nfive";
+    let layout = Layout::new();
+    let service = ScriptedAnthropicService::text("received")
+        .await
+        .expect("start text script");
+    let args = interactive_args();
+    let mut run = pty(&layout, service.base_url(), &args);
+
+    run.wait_for(READY, TEST_TIMEOUT);
+    for typed in ["one", "\n", "two", "\x1b\r", "three", "\x1b[13;2u", "four", "\x1b[27;2;13~", "five"] {
+        run.send(typed.as_bytes()).expect("type the draft");
+    }
+    run.wait_for_screen("five", 40, TEST_TIMEOUT);
+    run.send(b"\r").expect("send the draft");
+    run.wait_for_history_row(strings::TURN_DONE_IN, TEST_TIMEOUT);
+    let _ = run.finish();
+
+    let bodies = service.request_bodies().await;
+    assert_eq!(bodies.len(), 1, "one draft, one request: {bodies:?}");
+    let body = parse_body(&bodies[0]);
+    assert!(
+        user_texts(&body).iter().flatten().any(|text| text == DRAFT),
+        "the turn's words are not the draft, line by line: {body}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_a_fresh_session_at_sixty_rows_keeps_the_composer_on_the_floor() {
     a_fresh_session_fills_the_pane_from_the_top(60, "sixty-rows").await;
@@ -13920,6 +13952,43 @@ async fn e2e_footer_keys_open_their_views_at_80x24() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_footer_keys_open_their_views_at_120x30() {
     footer_keys_open_their_views(30, 120).await;
+}
+
+/// `/help` prints the whole card, so a window too short to hold it still has
+/// every row: what leaves the screen is in the scrollback.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_help_in_a_short_window_prints_the_whole_card() {
+    const ROWS: u16 = 16;
+    let layout = Layout::new();
+    layout.set_preference("startScreen", serde_json::json!("line"));
+    let service = ScriptedAnthropicService::text("unused\n")
+        .await
+        .expect("start provider");
+    let args = interactive_args();
+    let mut run = PtyRun::spawn_controlling_sized(
+        ROWS,
+        80,
+        &layout.cwd,
+        &layout.home,
+        &layout.sessions,
+        &layout.state,
+        service.base_url(),
+        &args,
+        &[],
+    )
+    .expect("spawn zo in PTY");
+    run.send(b"\x1b[1;1R").expect("answer cursor position query");
+    run.wait_for(READY, TEST_TIMEOUT);
+    run.send(b"/help\r").expect("ask for help");
+    // The card's last row, which 80 columns cut at the right edge.
+    run.wait_until(0, TEST_TIMEOUT, |bytes| {
+        settled_screen(bytes, ROWS)
+            .transcript()
+            .iter()
+            .any(|row| row.contains("@name") && row.contains("mention a file, skill or vault page"))
+    });
+    let _ = run.finish();
+    assert!(service.request_bodies().await.is_empty(), "/help reaches no model");
 }
 
 /// t-81312 — the person's deny rule in Claude Code's spelling, `Bash(rm:*)`,

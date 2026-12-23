@@ -6626,7 +6626,7 @@ fn emulator_door<'a>(
 }
 
 /// The agent's road to this window's own terminals — local shells, saved SSH
-/// hosts, remote workspaces and remote servers. The third route on the same
+/// hosts and remote workspaces. The third route on the same
 /// guarded bridge, for the reason the second one exists: the surface ZeroCode
 /// already owns must not be reached by clicking ZeroCode.
 pub fn ssh_shim_script(port_var: &str, computer_token_var: &str, hook_token_var: &str) -> String {

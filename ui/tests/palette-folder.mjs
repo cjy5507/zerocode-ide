@@ -20,7 +20,7 @@
 //   7. 객체로 거절된 실패의 hover는 그 객체의 말(message·code)이다 — 「[object Object]」가 아니다.
 //   8. 토스트가 선 동안 다른 실패 문장은 새 토스트로 보인다(앞 것은 내려감). 같은 문장은 쌓이지 않는다.
 // 합성 데이터만 쓴다(/Users/dev).
-import { PRIMARY_EVENT } from "./test-platform.mjs";
+import { WORKTREE_JUMP_EVENT } from "./test-platform.mjs";
 import { openWindowTestPage } from "./window-boot.mjs";
 
 const FOLDER = "/Users/dev/work";
@@ -119,9 +119,9 @@ export async function testPaletteFolder(browser, origin, ok) {
 
     await page.evaluate(() => closePalette());
     await markRows(page);
-    await page.evaluate((primary) => {
-      window.dispatchEvent(new KeyboardEvent("keydown", { key: "j", ...primary, bubbles: true, cancelable: true }));
-    }, PRIMARY_EVENT);
+    await page.evaluate((jump) => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { ...jump, bubbles: true, cancelable: true }));
+    }, WORKTREE_JUMP_EVENT);
     await answered(page).catch(() => null);
     const chord = await palette(page);
     ok("⌘J opens the same finder in a folder project",
@@ -192,10 +192,10 @@ export async function testPaletteFolder(browser, origin, ok) {
       window.__ANSWER__.project_catalog = () => [];
       window.__ANSWER__.list_worktrees = () => [entry];
     });
-    await page.evaluate((primary) => {
+    await page.evaluate((jump) => {
       el("sidebar-search").click();
-      window.dispatchEvent(new KeyboardEvent("keydown", { key: "j", ...primary, bubbles: true, cancelable: true }));
-    }, PRIMARY_EVENT);
+      window.dispatchEvent(new KeyboardEvent("keydown", { ...jump, bubbles: true, cancelable: true }));
+    }, WORKTREE_JUMP_EVENT);
     await page.evaluate(() => window.__PAINTED__());
     const landing = await page.evaluate(() => ({ open: !document.getElementById("qo-scrim").hidden, asked: window.__COUNTS__.list_worktrees ?? 0 }));
     ok("with no project the search button and ⌘J open no finder and ask for no list",

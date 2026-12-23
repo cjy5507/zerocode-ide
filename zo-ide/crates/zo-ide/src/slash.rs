@@ -964,4 +964,17 @@ mod tests {
         assert_eq!(row["source"], "skill");
         assert_eq!(row["path"], skill.join("SKILL.md").display().to_string());
     }
+
+    /// The README's list of built-in commands is the table's, in its order.
+    #[test]
+    fn the_readme_lists_every_built_in_command() {
+        let line = include_str!("../../../README.md")
+            .lines()
+            .find(|line| line.starts_with("내장 슬래시:"))
+            .expect("the README's list of built-in commands");
+        let listed: Vec<&str> =
+            line.split('`').nth(1).expect("the names, in one code span").split_whitespace().collect();
+        let built_in: Vec<&str> = Slash::CATALOG.iter().copied().map(Slash::name).collect();
+        assert_eq!(listed, built_in);
+    }
 }

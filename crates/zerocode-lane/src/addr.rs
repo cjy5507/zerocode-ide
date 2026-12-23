@@ -1,9 +1,7 @@
 //! Which session server a project talks to.
 //!
-//! Shared by every entry point — the terminal CLI and the window must derive
-//! the **same** address from the same project, or a lane opened in one is
-//! invisible to the other and "the window and the terminal share a session
-//! pool" quietly stops being true.
+//! One project must derive the **same** address on every run, from whichever of
+//! its directories it was opened.
 
 use std::path::{Path, PathBuf};
 
@@ -16,11 +14,11 @@ use std::path::{Path, PathBuf};
 /// start at all. Neither is a usable answer for someone with two repositories
 /// open.
 ///
-/// The port is a stable function of the project root, so reattaching finds the
-/// same server tomorrow, and running from a subdirectory finds it too. It sits
-/// in the dynamic range IANA reserves for exactly this. A collision with
-/// unrelated software is still possible and still safe: the probe reports a
-/// foreign listener and refuses rather than attaching.
+/// The port is a stable function of the project root, so tomorrow's run looks
+/// at the same one, and running from a subdirectory does too. It sits in the
+/// dynamic range IANA reserves for exactly this. A collision with unrelated
+/// software is still possible and still safe: the probe reports a foreign
+/// listener and never hands it the token.
 #[must_use]
 pub fn default_bind_for(root: &Path) -> String {
     format!("127.0.0.1:{}", project_port(root))

@@ -152,10 +152,10 @@ impl SlashCommandRegistry {
     #[must_use]
     pub fn with_builtins() -> Self {
         let mut registry = Self::new();
-        // Include *all* specs (public, hidden, and low-value deferred). The
-        // registry is the source of truth for name resolution; visibility
-        // filters (HIDDEN_SLASH_COMMANDS, LOW_VALUE_DEFERRED_SLASH_COMMANDS)
-        // only affect help rendering, not whether a command parses.
+        // Include *all* specs (public and low-value deferred). The registry is
+        // the source of truth for name resolution; the visibility filter
+        // (LOW_VALUE_DEFERRED_SLASH_COMMANDS) only affects help rendering, not
+        // whether a command parses.
         for spec in slash_command_specs() {
             for name in slash_command_names(spec) {
                 registry
@@ -362,7 +362,7 @@ mod tests {
         assert!(registry.contains("help"));
         assert!(registry.contains("/help"));
         assert!(registry.contains("HELP"));
-        assert!(registry.contains("commit"));
+        assert!(registry.contains("compact"));
     }
 
     #[test]
@@ -445,7 +445,7 @@ mod tests {
     #[test]
     fn unknown_command_message_includes_suggestions() {
         let registry = SlashCommandRegistry::with_builtins();
-        let msg = registry.unknown_command_message("/comit");
-        assert!(msg.contains("/commit"), "expected did-you-mean: {msg}");
+        let msg = registry.unknown_command_message("/compat");
+        assert!(msg.contains("/compact"), "expected did-you-mean: {msg}");
     }
 }

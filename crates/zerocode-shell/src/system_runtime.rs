@@ -488,6 +488,13 @@ pub(super) const NEW_AGENT_TAB_CHORD: &[&str] = &["mod+alt+t"];
 #[cfg(not(target_os = "macos"))]
 pub(super) const NEW_AGENT_TAB_CHORD: &[&str] = &[];
 
+/// Orca's `worktree.palette`. Off macOS `mod` is Ctrl and Ctrl+J is the line
+/// feed, a new line to the agent in a terminal, so Shift joins the chord there.
+#[cfg(target_os = "macos")]
+pub(super) const WORKTREE_JUMP_CHORD: &[&str] = &["mod+j"];
+#[cfg(not(target_os = "macos"))]
+pub(super) const WORKTREE_JUMP_CHORD: &[&str] = &["mod+shift+j"];
+
 pub(super) const KEYBINDING_ACTIONS: &[(&str, &[&str])] = &[
     ("tree.undo", &["mod+z"]),
     ("tree.redo", &["mod+shift+z"]),
@@ -499,7 +506,7 @@ pub(super) const KEYBINDING_ACTIONS: &[(&str, &[&str])] = &[
     ("find.next", &["mod+g"]),
     ("find.prev", &[]),
     ("file.quickOpen", &["mod+p"]),
-    ("worktree.jump", &["mod+j"]),
+    ("worktree.jump", WORKTREE_JUMP_CHORD),
     ("terminal.toggle", &["mod+alt+a", "mod+`"]),
     ("terminal.newTab", &["mod+t"]),
     ("terminal.newAgentTab", NEW_AGENT_TAB_CHORD),

@@ -87,12 +87,11 @@ pub(crate) mod worktree;
 pub(crate) use remote::{
     developer_permission_statuses, open_developer_permission_settings,
     open_remote_workspace_terminal, open_ssh_terminal, probe_remote_workspace, probe_ssh_host,
-    remote_servers, remote_workspaces, remove_remote_server, remove_remote_workspace,
-    remove_ssh_host, request_developer_permission, save_remote_server, save_remote_workspace,
-    save_ssh_host, ssh_hosts, ssh_import_config, ssh_link_connect, ssh_link_disconnect,
-    ssh_link_states, ssh_open_remote_term, ssh_probe_target, ssh_remove_target, ssh_save_target,
-    ssh_submit_credential, ssh_targets, test_local_network_permission, test_remote_server,
-    test_remote_workspace, test_ssh_host,
+    remote_workspaces, remove_remote_workspace, remove_ssh_host, request_developer_permission,
+    save_remote_workspace, save_ssh_host, ssh_hosts, ssh_import_config, ssh_link_connect,
+    ssh_link_disconnect, ssh_link_states, ssh_open_remote_term, ssh_probe_target,
+    ssh_remove_target, ssh_save_target, ssh_submit_credential, ssh_targets,
+    test_local_network_permission, test_remote_workspace, test_ssh_host,
 };
 
 pub(crate) use browser::{

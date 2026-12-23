@@ -38,6 +38,33 @@ pub struct KeyPress {
     pub shift: bool,
 }
 
+/// What an agent's composer reads as a new line in its draft: Alt+Enter, ESC
+/// then CR. It reads it with no keyboard protocol negotiated, and Orca falls
+/// back to the same bytes (`encodeTerminalShiftEnter`).
+pub const COMPOSER_NEW_LINE: &[u8] = b"\x1b\r";
+
+/// [`encode_key`] for a pane whose program may hold a draft: Shift+Enter and
+/// Alt+Enter are [`COMPOSER_NEW_LINE`] when `composer_listens` says so, which
+/// is asked for no other key. A bare shell must not get those bytes: bash and
+/// zsh do not run the line on them, so the person's Enter would be lost. What
+/// ConPTY makes of them has not been seen on a real Windows, so there Enter
+/// stays Enter.
+#[must_use]
+pub fn encode_key_for(
+    press: &KeyPress,
+    composer_listens: impl FnOnce() -> bool,
+) -> Option<Vec<u8>> {
+    if !cfg!(windows)
+        && press.key == "Enter"
+        && (press.shift || press.alt)
+        && !press.ctrl
+        && composer_listens()
+    {
+        return Some(COMPOSER_NEW_LINE.to_vec());
+    }
+    encode_key(press)
+}
+
 /// Encode a key press, or `None` for a key the child has no bytes for.
 #[must_use]
 pub fn encode_key(press: &KeyPress) -> Option<Vec<u8>> {
@@ -647,6 +674,59 @@ mod tests {
             ctrl,
             alt,
             shift,
+        }
+    }
+
+    /// Shift+Enter and Alt+Enter are a new line only where the pane's program
+    /// reads one, and never on Windows.
+    #[test]
+    fn shift_or_alt_enter_is_a_new_line_for_a_composer_that_listens() {
+        let listening: &[u8] = if cfg!(windows) {
+            b"\r"
+        } else {
+            COMPOSER_NEW_LINE
+        };
+        for (alt, shift) in [(false, true), (true, false), (true, true)] {
+            let press = held("Enter", false, alt, shift);
+            assert_eq!(
+                encode_key_for(&press, || true),
+                Some(listening.to_vec()),
+                "{press:?}"
+            );
+            assert_eq!(
+                encode_key_for(&press, || false),
+                Some(b"\r".to_vec()),
+                "{press:?}"
+            );
+        }
+    }
+
+    /// The pane is asked only about a key the answer could change.
+    #[test]
+    fn no_other_key_asks_whether_a_composer_listens() {
+        let asked = || -> bool { panic!("asked about a key the answer cannot change") };
+        for press in [
+            press("Enter"),
+            held("Enter", true, false, false),
+            held("Enter", true, true, true),
+        ] {
+            assert_eq!(
+                encode_key_for(&press, asked),
+                Some(b"\r".to_vec()),
+                "{press:?}"
+            );
+        }
+        for press in [
+            held("Tab", false, false, true),
+            held("ArrowUp", false, true, true),
+            press("a"),
+            held("a", false, true, false),
+        ] {
+            assert_eq!(
+                encode_key_for(&press, asked),
+                encode_key(&press),
+                "{press:?}"
+            );
         }
     }
 

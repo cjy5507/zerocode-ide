@@ -187,8 +187,8 @@ async fn a_turn_streams_its_frames_and_then_returns_the_result() {
 }
 
 /// The structured channel: after subscribing, frames arrive with no request
-/// outstanding — that is how the IDE learns what the terminal lane's own
-/// `zo attach` is doing without reading the screen.
+/// outstanding — that is how the IDE learns what the pane's own TUI is doing
+/// without reading the screen.
 #[tokio::test]
 async fn subscribing_streams_fan_out_frames_with_no_request_outstanding() {
     let addr = mock_server(|request| {

@@ -1068,8 +1068,6 @@ class StatefulBackend {
     this.sshSuppressed = [];
     this.remoteWorkspaces = [];
     this.nextRemoteWorkspace = 1;
-    this.remoteServers = [];
-    this.nextRemoteServer = 1;
     /* The phone link as `phone_link_status` answers it: Tailscale running
      * with HTTPS ready, the link off, one phone already paired. */
     this.phoneLink = {
@@ -2117,10 +2115,6 @@ class StatefulBackend {
     };
   }
 
-  remoteServersReport() {
-    return { servers: clone(this.remoteServers) };
-  }
-
   async sshHostLifecycle(windowId, command, change) {
     if (this.rejectNext.delete(command)) throw new Error(`refused: ${command}`);
     change();
@@ -2152,17 +2146,6 @@ class StatefulBackend {
     change();
     const answer = this.remoteWorkspacesReport();
     await this.broadcast(windowId, ["remoteWorkspaces"]);
-    if (this.loseAckNext.delete(command)) {
-      throw new Error(`lost acknowledgement after commit: ${command}`);
-    }
-    return answer;
-  }
-
-  async remoteServerLifecycle(windowId, command, change) {
-    if (this.rejectNext.delete(command)) throw new Error(`refused: ${command}`);
-    change();
-    const answer = this.remoteServersReport();
-    await this.broadcast(windowId, ["remoteServers"]);
     if (this.loseAckNext.delete(command)) {
       throw new Error(`lost acknowledgement after commit: ${command}`);
     }
@@ -2696,26 +2679,6 @@ class StatefulBackend {
       });
       case "test_remote_workspace": return null;
       case "open_remote_workspace_terminal": return ++this.nextRemoteTerm;
-      case "remote_servers": return this.remoteServersReport();
-      case "save_remote_server": return this.remoteServerLifecycle(windowId, command, () => {
-        const input = clone(args.input);
-        const existing = this.remoteServers.find((server) => server.id === input.id);
-        const id = existing?.id
-          ?? `20000000-0000-4000-8000-${String(this.nextRemoteServer++).padStart(12, "0")}`;
-        const endpoint = new URL(input.accessLink).searchParams.get("endpoint") ?? "";
-        const server = {
-          id,
-          name: input.name,
-          endpoint,
-          credentialStatus: "available",
-        };
-        if (existing) Object.assign(existing, server);
-        else this.remoteServers.push(server);
-      });
-      case "remove_remote_server": return this.remoteServerLifecycle(windowId, command, () => {
-        this.remoteServers = this.remoteServers.filter((server) => server.id !== args.id);
-      });
-      case "test_remote_server": return null;
       case "phone_link_status":
         if (this.rejectNext.delete(command)) throw new Error(`refused: ${command}`);
         return clone(this.phoneLink);
@@ -12281,71 +12244,6 @@ await test("SSH Hosts verifies the server key and drives one native-backed remot
   return "host pin/vault + SFTP canonical workspace + two real remote PTY roots";
 });
 
-await test("Remote Servers pairs a tunnel, hides its bearer, and offers no dead persistent-session button", async () => {
-  const accessLink = "zerocode://pair?endpoint=127.0.0.1%3A43123&token=fixture-bearer-never-rendered";
-  const openedAt = backend.calls.length;
-  await openSettings(pageA, "remote-servers");
-  await backend.waitForCall("A", "remote_servers", openedAt);
-  await pageA.locator("#remote-server-add").click();
-  await pageA.locator("#remote-server-name").fill("Build runtime");
-  await pageA.locator("#remote-server-access-link").fill(accessLink);
-
-  backend.loseAcknowledgementOnce("save_remote_server");
-  const savedAt = backend.calls.length;
-  await pageA.locator("#remote-server-save").click();
-  const saved = await backend.waitForCall("A", "save_remote_server", savedAt);
-  await backend.waitForCall("A", "remote_servers", saved.at + 1);
-  assertEqual(
-    saved.args.input,
-    { id: null, name: "Build runtime", accessLink },
-    "pairing did not cross the one native access-link boundary",
-  );
-  await pageA.waitForSelector(
-    '#remote-server-list [data-server-id="20000000-0000-4000-8000-000000000001"]',
-  );
-  await pageA.locator("#remote-server-scrim").waitFor({ state: "hidden" });
-  assert(await pageA.locator("#remote-servers-error").isHidden(), "a recovered pair reported a false failure");
-  assertEqual(
-    await pageA.locator("#remote-server-access-link").inputValue(),
-    "",
-    "the access link survived dialog close",
-  );
-  assert(
-    !JSON.stringify(backend.remoteServers).includes("fixture-bearer-never-rendered"),
-    "the remote server report persisted its bearer",
-  );
-  assert(
-    !(await pageA.locator("body").innerText()).includes("fixture-bearer-never-rendered"),
-    "the bearer reached rendered text",
-  );
-
-  const testedAt = backend.calls.length;
-  await pageA.locator("#remote-server-list .remote-server-test").click();
-  await backend.waitForCall("A", "test_remote_server", testedAt);
-  await pageA.waitForFunction(() =>
-    document.querySelector("#remote-server-list")?.textContent.includes("연결됨"));
-
-  // zo has no `attach` any more, so the button that called it is gone
-  // (stage-1 phone link decision 3); the list, pairing and token stay.
-  assertEqual(
-    await pageA.locator("#remote-server-list .remote-server-open").count(),
-    0,
-    "the dead persistent-session button came back",
-  );
-
-  // Settings never closed (no session tab opened), so the list is still the
-  // one on screen: the removal starts from it.
-  backend.loseAcknowledgementOnce("remove_remote_server");
-  const removedAt = backend.calls.length;
-  await pageA.locator("#remote-server-list .remote-server-remove").click();
-  const removed = await backend.waitForCall("A", "remove_remote_server", removedAt);
-  await backend.waitForCall("A", "remote_servers", removed.at + 1);
-  await pageA.waitForFunction(() =>
-    document.querySelectorAll("#remote-server-list [data-server-id]").length === 0);
-  assert(await pageA.locator("#remote-servers-error").isHidden(), "a recovered removal reported a false failure");
-  return "native bearer isolation + exact loopback identity + no dead attach button";
-});
-
 await test("Remote link turns the phone link on, shows a one-time QR, and revokes a phone", async () => {
   const openedAt = backend.calls.length;
   await openSettings(pageA, "remote-link");
@@ -19378,13 +19276,6 @@ await test("visible Settings panes and connection dialogs have no WCAG A or AA a
         violations.push({ surface: `remote-workspace:${theme}`, found: workspaceFound });
       }
       await qualityPage.evaluate(() => closeRemoteWorkspaceDialog());
-      await qualityPage.evaluate(() => openRemoteServerDialog());
-      await settlePaint(qualityPage);
-      const serverFound = await axeViolations(qualityPage, AxeBuilder, "#remote-server-scrim");
-      if (serverFound.length > 0) {
-        violations.push({ surface: `remote-server:${theme}`, found: serverFound });
-      }
-      await qualityPage.evaluate(() => closeRemoteServerDialog());
       await qualityPage.evaluate(() => {
         terminalThemeImportPreview = {
           themes: [{
@@ -19439,7 +19330,7 @@ await test("visible Settings panes and connection dialogs have no WCAG A or AA a
     }
 
     assertEqual(violations, [], "WCAG A/AA violations");
-    return `${panes.length} panes × 2 themes + Jira + SSH + Remote Workspace + Remote Server + Warp + Ghostty Import`;
+    return `${panes.length} panes × 2 themes + Jira + SSH + Remote Workspace + Warp + Ghostty Import`;
   } finally {
     await qualityPage.close();
   }

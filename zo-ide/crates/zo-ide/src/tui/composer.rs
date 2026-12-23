@@ -1,4 +1,5 @@
-//! `›` 컴포저 — 한 줄 편집기(여러 줄 붙여넣기 포함).
+//! `›` 컴포저 — 여러 줄 편집기. 줄은 `'\n'` 사이의 글이고(화면에서 접힌 행이 아니다)
+//! Home/End·Ctrl+U/K·↑/↓ 는 커서가 선 줄을 본다.
 //!
 //! UTF-8 안전이 요점이다. 커서는 **바이트 오프셋**이지만 이동은 언제나 문자
 //! 경계로만 한다. 한글은 한 음절이 한 `char` 이고 표시 폭이 둘이므로, 화면
@@ -10,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::ansi::{char_width, Color, Line, Span, Style};
+use super::ansi::{char_width, str_width, Color, Line, Span, Style};
 use super::clipboard_paste::normalize_pasted_path;
 use super::palette;
 use crate::effort::Effort;
@@ -405,11 +406,11 @@ impl Composer {
     }
 
     pub fn home(&mut self) {
-        self.cursor = 0;
+        self.cursor = self.line_start();
     }
 
     pub fn end(&mut self) {
-        self.cursor = self.text.len();
+        self.cursor = self.line_end();
     }
 
     /// 낱말 하나 왼쪽으로 — 공백을 먼저 건너뛰고 그다음 비공백을 지난다.
@@ -454,17 +455,23 @@ impl Composer {
         self.browsing = None;
     }
 
-    /// 커서 앞 전부 지우기 (Ctrl-U).
+    /// 커서 줄에서 커서 앞을 지운다 (Ctrl-U). 줄 맨 앞이면 앞의 `'\n'` 하나를 지워,
+    /// 거듭 누르면 윗줄로 이어 간다.
     pub fn kill_to_start(&mut self) {
-        self.text.replace_range(..self.cursor, "");
-        self.cursor = 0;
+        let line = self.line_start();
+        let start = if line == self.cursor { line.saturating_sub(1) } else { line };
+        self.text.replace_range(start..self.cursor, "");
+        self.cursor = start;
         self.remove_missing_images();
         self.browsing = None;
     }
 
-    /// 커서 뒤 전부 지우기 (Ctrl-K).
+    /// 커서 줄에서 커서 뒤를 지운다 (Ctrl-K). 줄 끝이면 뒤의 `'\n'` 하나를 지워,
+    /// 거듭 누르면 아랫줄로 이어 간다.
     pub fn kill_to_end(&mut self) {
-        self.text.truncate(self.cursor);
+        let line = self.line_end();
+        let end = if line == self.cursor { (line + 1).min(self.text.len()) } else { line };
+        self.text.replace_range(self.cursor..end, "");
         self.remove_missing_images();
         self.browsing = None;
     }
@@ -618,6 +625,62 @@ impl Composer {
         self.text = self.history_text(index + 1);
         self.cursor = self.text.len();
         self.images.clear();
+    }
+
+    /// ↑ — 윗줄의 같은 화면 열로. 윗줄이 없거나, 불러온 제출의 맨 앞이나 끝에 커서가
+    /// 있으면 이전 제출로 간다(codex `should_handle_navigation`).
+    pub fn up(&mut self) {
+        let start = self.line_start();
+        if start == 0 || self.on_recalled_edge() {
+            self.history_prev();
+            return;
+        }
+        let above = self.text[..start - 1].rfind('\n').map_or(0, |at| at + 1);
+        self.cursor = self.at_column(above, start - 1, self.column());
+    }
+
+    /// ↓ — 아랫줄의 같은 화면 열로. 아랫줄이 없으면 [`Self::history_next`].
+    pub fn down(&mut self) {
+        let end = self.line_end();
+        if end == self.text.len() || self.on_recalled_edge() {
+            self.history_next();
+            return;
+        }
+        let below = end + 1;
+        let below_end = self.text[below..].find('\n').map_or(self.text.len(), |at| below + at);
+        self.cursor = self.at_column(below, below_end, self.column());
+    }
+
+    /// 불러온 제출이 그대로이고 커서가 그 맨 앞이나 끝에 있다.
+    fn on_recalled_edge(&self) -> bool {
+        self.browsing.is_some() && (self.cursor == 0 || self.cursor == self.text.len())
+    }
+
+    /// 커서 줄의 시작 — 앞선 `'\n'` 바로 뒤.
+    fn line_start(&self) -> usize {
+        self.text[..self.cursor].rfind('\n').map_or(0, |at| at + 1)
+    }
+
+    /// 커서 줄의 끝 — 그 줄의 `'\n'` 자리, 없으면 글의 끝.
+    fn line_end(&self) -> usize {
+        self.text[self.cursor..].find('\n').map_or(self.text.len(), |at| self.cursor + at)
+    }
+
+    /// 커서가 제 줄에서 선 화면 열.
+    fn column(&self) -> usize {
+        str_width(&self.text[self.line_start()..self.cursor])
+    }
+
+    /// `start..end` 줄에서 화면 열이 `column` 을 넘지 않는 마지막 문자 경계.
+    fn at_column(&self, start: usize, end: usize, column: usize) -> usize {
+        let mut width = 0;
+        for (at, ch) in self.text[start..end].char_indices() {
+            width += char_width(ch);
+            if width > column {
+                return start + at;
+            }
+        }
+        end
     }
 
     /// 기록 끝에 한 행을 더한다 — 빈 줄과 바로 앞 행과 같은 줄은 더하지 않는다.
@@ -1222,6 +1285,95 @@ mod tests {
         assert_eq!(composer.cursor(), 4);
         composer.left();
         assert_eq!(composer.cursor(), 3);
+    }
+
+    /// The text before the cursor, to say where it stands.
+    fn before_cursor(composer: &Composer) -> &str {
+        &composer.text()[..composer.cursor()]
+    }
+
+    #[test]
+    fn the_arrows_keep_the_screen_column_across_lines_of_different_widths() {
+        let mut composer = Composer::new();
+        composer.insert_str("한글한\nab\nabcdefgh");
+        composer.up();
+        assert_eq!(before_cursor(&composer), "한글한\nab", "a short line is left at its end");
+        composer.up();
+        assert_eq!(before_cursor(&composer), "한", "two columns are one syllable");
+        composer.down();
+        assert_eq!(before_cursor(&composer), "한글한\nab");
+        composer.down();
+        assert_eq!(before_cursor(&composer), "한글한\nab\nab");
+        composer.home();
+        assert_eq!(before_cursor(&composer), "한글한\nab\n");
+        composer.end();
+        assert_eq!(composer.cursor(), composer.text().len());
+
+        // A column inside a wide character stays before it.
+        composer.set_cursor("한글한\na".len());
+        composer.up();
+        assert_eq!(composer.cursor(), 0);
+    }
+
+    #[test]
+    fn the_first_line_goes_on_to_the_history_and_comes_back_to_the_draft() {
+        let mut composer = Composer::new();
+        composer.insert_str("sent before");
+        let _ = composer.submit();
+        composer.insert_str("one\ntwo");
+        composer.up();
+        assert_eq!(before_cursor(&composer), "one");
+        composer.up();
+        assert_eq!(composer.text(), "sent before");
+        composer.down();
+        assert_eq!(composer.text(), "one\ntwo");
+        assert_eq!(composer.cursor(), composer.text().len());
+    }
+
+    #[test]
+    fn a_recalled_entry_is_walked_past_until_the_cursor_moves_into_it() {
+        let mut composer = Composer::new();
+        for sent in ["older", "first\nsecond"] {
+            composer.insert_str(sent);
+            let _ = composer.submit();
+        }
+        composer.up();
+        assert_eq!(composer.text(), "first\nsecond");
+        composer.up();
+        assert_eq!(composer.text(), "older");
+        composer.down();
+        assert_eq!(composer.text(), "first\nsecond");
+        composer.left();
+        composer.up();
+        assert_eq!(before_cursor(&composer), "first");
+        assert_eq!(composer.text(), "first\nsecond");
+    }
+
+    #[test]
+    fn the_kill_keys_stop_at_the_line_and_then_take_its_newline() {
+        let mut composer = Composer::new();
+        composer.insert_str("alpha\nbeta\ngamma");
+        composer.set_cursor("alpha\nbe".len());
+        composer.kill_to_end();
+        assert_eq!(composer.text(), "alpha\nbe\ngamma");
+        composer.kill_to_end();
+        assert_eq!(composer.text(), "alpha\nbegamma");
+        composer.kill_to_start();
+        assert_eq!(composer.text(), "alpha\ngamma");
+        composer.kill_to_start();
+        assert_eq!(composer.text(), "alphagamma");
+        assert_eq!(composer.cursor(), "alpha".len());
+    }
+
+    #[test]
+    fn a_kill_that_cuts_an_image_placeholder_drops_its_attachment() {
+        let mut composer = Composer::new();
+        composer.insert_str("see\n");
+        composer.attach_image(PathBuf::from("sample/diagram.png"));
+        composer.set_cursor("see\n[Im".len());
+        composer.kill_to_start();
+        assert_eq!(composer.text(), "see\nage #1]");
+        assert!(!composer.has_images());
     }
 
     #[test]

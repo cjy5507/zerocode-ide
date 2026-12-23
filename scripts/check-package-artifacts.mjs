@@ -94,6 +94,7 @@ export async function assertChromiumBundle(app, identity) {
   const frameworks = join(app, "Contents", "Frameworks");
   await nonempty(join(frameworks, CHROMIUM_FRAMEWORK, "Chromium Embedded Framework"));
   await nonempty(join(frameworks, CHROMIUM_FRAMEWORK, "Resources", "Info.plist"));
+  await nonempty(join(frameworks, CHROMIUM_FRAMEWORK, "Resources", "en.lproj", "locale.pak"));
   for (const name of CHROMIUM_HELPERS) {
     const contents = join(frameworks, `${name}.app`, "Contents");
     const executable = join(contents, "MacOS", name);

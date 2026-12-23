@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { chmod, copyFile, cp, mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { ROOT, packageIdentity } from "./package-contract.mjs";
@@ -14,6 +14,8 @@ export const CHROMIUM_HELPERS = [
   "ZeroCode Helper (Plugin)",
   "ZeroCode Helper (Alerts)",
 ];
+// The window's languages (`LOCALES` in ui/shell-i18n.js). `en` must stay: the browser half opens it.
+export const CHROMIUM_LANGUAGES = ["en", "es", "es_419", "ja", "ko", "zh_CN", "zh_TW"];
 const GENERATOR = "zerocode-chromium-stage-v1";
 
 function xml(value) {
@@ -58,6 +60,7 @@ export async function stageChromium({ cefDir, helper, destination, identity, exp
     nonempty(helper),
     nonempty(join(cefDir, CHROMIUM_FRAMEWORK, "Chromium Embedded Framework")),
     nonempty(join(cefDir, CHROMIUM_FRAMEWORK, "Resources", "Info.plist")),
+    nonempty(join(cefDir, CHROMIUM_FRAMEWORK, "Resources", "en.lproj", "locale.pak")),
     nonempty(join(cefDir, "CREDITS.html")),
   ]);
   const license = header.split("// ---------------------------------------------------------------------------")[0];
@@ -82,6 +85,7 @@ export async function stageChromium({ cefDir, helper, destination, identity, exp
     // Framework symlinks must stay relative: the installed app cannot refer to the build machine.
     await cp(join(cefDir, CHROMIUM_FRAMEWORK), join(frameworks, CHROMIUM_FRAMEWORK), {
       recursive: true, verbatimSymlinks: true,
+      filter: (source) => !source.endsWith(".lproj") || CHROMIUM_LANGUAGES.includes(basename(source, ".lproj")),
     });
     for (const name of CHROMIUM_HELPERS) {
       const contents = join(frameworks, `${name}.app`, "Contents");

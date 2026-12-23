@@ -6016,43 +6016,6 @@
               </button>
             </div>
           </section>
-          <section class="integration-provider" aria-labelledby="remote-servers-card-title">
-            <header class="integration-provider-head">
-              <div class="integration-provider-identity">
-                <span class="integration-mark" aria-hidden="true">ZO</span>
-                <div>
-                  <h3 class="integration-provider-title" id="remote-servers-card-title"
-                      data-i18n="settings.remoteServers.saved">페어링된 서버</h3>
-                  <p class="integration-provider-desc" data-i18n="settings.remoteServers.savedHint">
-                    액세스 토큰은 설정 JSON이 아니라 이 기기의 OS 자격증명 저장소에 보관됩니다.
-                  </p>
-                </div>
-              </div>
-              <span class="settings-state" id="remote-servers-summary" role="status" aria-live="polite"
-                    data-state="unchecked" data-i18n="settings.integrations.unchecked">확인 전</span>
-            </header>
-            <p class="integration-error" id="remote-servers-error" role="alert" hidden></p>
-            <div class="integration-site-list" id="remote-server-list" role="list"
-                 aria-live="polite" aria-describedby="remote-server-list-help"></div>
-            <p class="integration-empty" id="remote-server-empty"
-               data-i18n="settings.remoteServers.empty">페어링된 원격 서버가 없습니다.</p>
-            <p class="sr" id="remote-server-list-help" data-i18n="settings.remoteServers.listHelp">
-              각 서버의 연결 검사, 편집, 삭제를 할 수 있습니다.
-            </p>
-            <p class="settings-hint" data-i18n="settings.remoteServers.tunnelHint">
-              먼저 SSH 또는 Tailscale로 터널을 만들고, 숫자형 loopback 끝점이 든 액세스 링크를 사용하세요.
-            </p>
-            <div class="integration-actions integration-actions--end">
-              <button class="btn" id="remote-server-refresh" type="button">
-                <svg class="icon" aria-hidden="true"><use href="#i-refresh"></use></svg>
-                <span data-i18n="settings.integrations.recheck">다시 확인</span>
-              </button>
-              <button class="btn btn--primary" id="remote-server-add" type="button">
-                <svg class="icon" aria-hidden="true"><use href="#i-plus"></use></svg>
-                <span data-i18n="settings.remoteServers.add">서버 추가</span>
-              </button>
-            </div>
-          </section>
           <section class="integration-provider">
             <p class="settings-hint permission-moved"><span data-i18n="settings.permissions.movedPhones">폰 연결과 폰마다의 권한은 권한 탭에서 바꿉니다.</span> <button class="btn" type="button" data-permissions-open="remote-link-road-title" data-i18n="settings.permissions.open">권한 열기</button></p>
           </section>
@@ -10697,36 +10660,6 @@
           <button class="btn" id="remote-workspace-cancel" type="button"
                   data-i18n="app.cancel">취소</button>
           <button class="btn btn--primary" id="remote-workspace-save" type="button"
-                  data-i18n="app.save">저장</button>
-        </p>
-      </section>
-    </div>
-
-    <div class="scrim scrim--top" id="remote-server-scrim" hidden>
-      <section class="qo qo--settings" role="dialog" aria-modal="true"
-               aria-labelledby="remote-server-dialog-title">
-        <h2 class="qo-title" id="remote-server-dialog-title"
-            data-i18n="settings.remoteServers.add">서버 추가</h2>
-        <input id="remote-server-id" type="hidden" />
-
-        <label class="settings-field" for="remote-server-name">
-          <span class="settings-label" data-i18n="settings.remoteServers.name">이름</span>
-          <input class="settings-input" id="remote-server-name" type="text" autocomplete="off" />
-        </label>
-        <label class="settings-field" for="remote-server-access-link">
-          <span class="settings-label" data-i18n="settings.remoteServers.accessLink">액세스 링크</span>
-          <input class="settings-input" id="remote-server-access-link" type="password"
-                 autocomplete="off" spellcheck="false" placeholder="zerocode://pair?…" />
-          <span class="settings-hint" data-i18n="settings.remoteServers.accessLinkHint">
-            링크는 저장하지 않습니다. 편집할 때도 서버가 발급한 링크를 다시 입력하세요.
-          </span>
-        </label>
-
-        <p class="task-error" id="remote-server-dialog-error" role="alert" hidden></p>
-        <p class="settings-note">
-          <button class="btn" id="remote-server-cancel" type="button"
-                  data-i18n="app.cancel">취소</button>
-          <button class="btn btn--primary" id="remote-server-save" type="button"
                   data-i18n="app.save">저장</button>
         </p>
       </section>

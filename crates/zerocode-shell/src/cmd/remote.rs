@@ -463,62 +463,6 @@ pub(crate) async fn open_remote_workspace_terminal(
     hold_shared_ssh_terminal(&app, session.native()?, entry.root().clone(), rows, cols).await
 }
 
-#[tauri::command]
-pub(crate) async fn remote_servers(
-    state: State<'_, AppState>,
-) -> Result<remote_servers::RemoteServersReport, String> {
-    let repository = Arc::clone(state.settings());
-    let service = state.remote_servers().clone();
-    run_remote_host_task(move || Ok(remote_servers_report(&repository, &service))).await
-}
-
-#[tauri::command]
-pub(crate) async fn save_remote_server(
-    app: AppHandle,
-    webview: tauri::Webview,
-    state: State<'_, AppState>,
-    input: remote_servers::RemoteServerInput,
-) -> Result<remote_servers::RemoteServersReport, String> {
-    let origin = webview.label().to_string();
-    let repository = Arc::clone(state.settings());
-    let service = state.remote_servers().clone();
-    let (snapshot, report) =
-        run_remote_host_task(move || save_remote_server_transaction(&repository, &service, input))
-            .await?;
-    emit_settings_changed(&app, &origin, snapshot.revision, &["remoteServers"]);
-    Ok(report)
-}
-
-#[tauri::command]
-pub(crate) async fn remove_remote_server(
-    app: AppHandle,
-    webview: tauri::Webview,
-    state: State<'_, AppState>,
-    id: String,
-) -> Result<remote_servers::RemoteServersReport, String> {
-    let origin = webview.label().to_string();
-    let repository = Arc::clone(state.settings());
-    let service = state.remote_servers().clone();
-    let (snapshot, report) =
-        run_remote_host_task(move || remove_remote_server_transaction(&repository, &service, &id))
-            .await?;
-    emit_settings_changed(&app, &origin, snapshot.revision, &["remoteServers"]);
-    Ok(report)
-}
-
-#[tauri::command]
-pub(crate) async fn test_remote_server(app: AppHandle, id: String) -> Result<(), String> {
-    let (repository, service) = {
-        let state = app.state::<AppState>();
-        (Arc::clone(state.settings()), state.remote_servers().clone())
-    };
-    run_remote_host_task(move || {
-        let (entry, token) = remote_server_connection_material(&repository, &service, &id)?;
-        verify_remote_server(&entry, token.as_str())
-    })
-    .await
-}
-
 /// Read the nine permissions on a blocking worker.
 ///
 /// Each answer is a TCC round trip, so the whole refresh costs tens of

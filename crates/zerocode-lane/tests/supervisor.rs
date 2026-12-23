@@ -4,9 +4,8 @@
 //! - a **fake `zo`** that records the arguments and environment it was called
 //!   with, proving the spawn path without needing `zo` installed;
 //! - a **mock session server** that speaks the real line-delimited JSON-RPC,
-//!   so "is this a session server?", "does it take our token?" and "does the
-//!   session survive a client leaving?" are answered by the protocol rather
-//!   than by a TCP connect succeeding.
+//!   so "is this a session server?" and "does it take our token?" are answered
+//!   by the protocol rather than by a TCP connect succeeding.
 
 #![cfg(unix)]
 
@@ -15,14 +14,14 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use zerocode_core::{HostError, PtyCwd, PtySpec, RemotePath};
+use zerocode_core::PtySpec;
 use zerocode_lane::{
     LaneError, LaneSupervisor, LocalPty, PtyHandle, PtySpawner, PtyTransport, PtyTransportError,
-    ServeProbe, ServeState, TOKEN_ENV, discover_pane_channel, pane_channel_file,
+    ServeProbe, TOKEN_ENV, discover_pane_channel, pane_channel_file,
 };
 use zerocode_pty::{Pumped, Terminal, ZO_EVENTS_ADDR_FILE_ENV, ZO_EXECUTABLE, ZoBinary};
 
@@ -54,24 +53,7 @@ fn a_pid_address_file_discovers_one_private_zo_channel() {
     );
 }
 
-struct RecordingSpawner {
-    seen: Arc<Mutex<Vec<PtySpec>>>,
-}
-
-impl PtySpawner for RecordingSpawner {
-    fn spawn(self: Box<Self>, spec: &PtySpec) -> Result<PtyHandle, PtyTransportError> {
-        self.seen.lock().expect("recording lock").push(spec.clone());
-        Err(HostError::Cancelled.into())
-    }
-}
-
 // ------------------------------------------------------------------- doubles
-
-/// How late a child's first line may arrive after the call that started it has
-/// returned. A shell script launched on a loaded machine has been seen to run
-/// seconds later, so the test that waits for one is held to a start later than
-/// any fixed wait it could pick.
-const LATE_START: Duration = Duration::from_secs(6);
 
 /// How long a test waits for an event that is not coming at all. A slow
 /// machine delays an event; it does not cancel it. So this bounds a hang, never
@@ -81,26 +63,13 @@ const NO_EVENT_COMES: Duration = Duration::from_secs(120);
 /// A `zo` that appends `"<args>|<token>"` to `marker` and echoes its arguments.
 /// The marker path is baked into the script so parallel tests never share state.
 fn fake_zo(dir: &Path, marker: &Path) -> ZoBinary {
-    fake_zo_after(dir, marker, Duration::ZERO, None)
-}
-
-/// [`fake_zo`] whose script does nothing for `delay` before it runs, and that
-/// opens the named pipe `ran` once its line is in `marker`, when one is given.
-/// The opening is the event a test waits on: it is the child saying it ran.
-fn fake_zo_after(dir: &Path, marker: &Path, delay: Duration, ran: Option<&Path>) -> ZoBinary {
     use std::os::unix::fs::PermissionsExt;
 
     let path = dir.join(ZO_EXECUTABLE);
-    let start_late = if delay.is_zero() {
-        String::new()
-    } else {
-        format!("sleep {}\n", delay.as_secs())
-    };
-    let announce = ran.map_or_else(String::new, |pipe| format!(": > '{}'\n", pipe.display()));
     fs::write(
         &path,
         format!(
-            "#!/bin/sh\n{start_late}printf '%s|%s\\n' \"$*\" \"${TOKEN_ENV}\" >> '{}'\n{announce}\
+            "#!/bin/sh\nprintf '%s|%s\\n' \"$*\" \"${TOKEN_ENV}\" >> '{}'\n\
              if [ -n \"${ZO_EVENTS_ADDR_FILE_ENV}\" ]; then printf '127.0.0.1:49152\\n%s\\n' \"${TOKEN_ENV}\" > \"${ZO_EVENTS_ADDR_FILE_ENV}\"; fi\n\
              printf 'fake-zo ran: %s pane=%s cwd=%s' \"$*\" \"$ZEROCODE_PANE_KEY\" \"$PWD\"\n",
             marker.display()
@@ -113,19 +82,16 @@ fn fake_zo_after(dir: &Path, marker: &Path, delay: Duration, ran: Option<&Path>)
     ZoBinary { path }
 }
 
-/// A listener that speaks the session protocol. Its history lives on the
-/// server, not in any one connection, which is what a session outliving its
-/// client actually means.
+/// A listener that speaks the session protocol.
 struct MockServe {
     addr: String,
     received: Arc<Mutex<Vec<String>>>,
 }
 
-fn mock_serve(required_token: Option<&str>, history: &[&str]) -> MockServe {
+fn mock_serve(required_token: Option<&str>) -> MockServe {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let addr = listener.local_addr().expect("addr").to_string();
     let required = required_token.map(str::to_string);
-    let history: Vec<String> = history.iter().map(|entry| (*entry).to_string()).collect();
     let received = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&received);
 
@@ -133,9 +99,8 @@ fn mock_serve(required_token: Option<&str>, history: &[&str]) -> MockServe {
         for stream in listener.incoming() {
             let Ok(stream) = stream else { break };
             let required = required.clone();
-            let history = history.clone();
             let seen = Arc::clone(&seen);
-            thread::spawn(move || serve_connection(stream, required.as_deref(), &history, &seen));
+            thread::spawn(move || serve_connection(stream, required.as_deref(), &seen));
         }
     });
 
@@ -145,7 +110,6 @@ fn mock_serve(required_token: Option<&str>, history: &[&str]) -> MockServe {
 fn serve_connection(
     stream: TcpStream,
     required_token: Option<&str>,
-    history: &[String],
     seen: &Arc<Mutex<Vec<String>>>,
 ) {
     let Ok(read_half) = stream.try_clone() else {
@@ -171,10 +135,6 @@ fn serve_connection(
                 "session.list" => serde_json::json!({
                     "jsonrpc": "2.0", "id": id,
                     "result": { "sessions": ["session-7"] }
-                }),
-                "session.subscribe" => serde_json::json!({
-                    "jsonrpc": "2.0", "id": id,
-                    "result": { "id": "session-7", "history": history, "next_seq": history.len() }
                 }),
                 other => serde_json::json!({
                     "jsonrpc": "2.0", "id": id,
@@ -213,18 +173,6 @@ fn foreign_listener() -> (String, Arc<Mutex<Vec<String>>>) {
     (addr, received)
 }
 
-fn pump_until(lane: &mut PtyHandle, predicate: impl Fn(&PtyHandle) -> bool) -> bool {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline {
-        lane.pump();
-        if predicate(lane) {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    false
-}
-
 fn marker_lines(marker: &Path) -> Vec<String> {
     fs::read_to_string(marker)
         .unwrap_or_default()
@@ -233,48 +181,25 @@ fn marker_lines(marker: &Path) -> Vec<String> {
         .collect()
 }
 
-/// A named pipe at `path`, which a reader and a writer meet at: each side's
-/// open waits for the other.
-fn named_pipe(path: &Path) {
-    let made = std::process::Command::new("mkfifo")
-        .arg(path)
-        .status()
-        .expect("mkfifo runs");
-    assert!(made.success(), "mkfifo {} failed", path.display());
-}
-
 fn supervisor_for(zo: ZoBinary, addr: &str) -> LaneSupervisor {
     LaneSupervisor::new(zo, addr, Some(TOKEN.to_string())).expect("loopback supervisor")
 }
 
 // ------------------------------------------------------------------- identity
 
-/// A server the user already started — in their own terminal, or by a previous
-/// run — must be reused. A second one would split the session pool in two and
-/// quietly break "the same session in both places".
+/// The **first** exchange carries no token; only a listener that answers it as
+/// a session server is then shown the secret. If these two were swapped the
+/// secret would go to whatever held the port.
 #[test]
-fn an_already_running_session_server_is_reused_rather_than_restarted() {
+fn a_probe_identifies_the_server_before_it_presents_the_token() {
     let dir = tempfile::tempdir().expect("tempdir");
     let marker = dir.path().join("calls.log");
     let zo = fake_zo(dir.path(), &marker);
-    let server = mock_serve(Some(TOKEN), &[]);
+    let server = mock_serve(Some(TOKEN));
 
     let supervisor = supervisor_for(zo, &server.addr);
     assert_eq!(supervisor.probe(), ServeProbe::Ready);
-    assert_eq!(
-        supervisor
-            .ensure_serve(Duration::from_secs(2))
-            .expect("ensure"),
-        ServeState::AlreadyRunning
-    );
-    assert!(
-        marker_lines(&marker).is_empty(),
-        "nothing may be spawned when a usable server is already listening"
-    );
 
-    // The same ordering rule, seen from the server: identify first, then
-    // authenticate. If these two were swapped the secret would go to whatever
-    // held the port.
     let seen = server.received.lock().expect("received lock").clone();
     assert!(seen.len() >= 2, "expected two exchanges, saw {seen:?}");
     assert!(
@@ -290,9 +215,8 @@ fn an_already_running_session_server_is_reused_rather_than_restarted() {
 }
 
 /// The security case: any process can hold a loopback port. Answering a TCP
-/// connect is not identity, and attaching to whatever squatted there would
-/// point `zo attach` — which sends the shared secret as its first request — at
-/// a stranger.
+/// connect is not identity, and treating whatever squatted there as a session
+/// server would hand a stranger the shared secret.
 #[test]
 fn a_plain_listener_is_never_mistaken_for_a_session_server() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -302,20 +226,6 @@ fn a_plain_listener_is_never_mistaken_for_a_session_server() {
 
     let supervisor = supervisor_for(zo, &addr);
     assert_eq!(supervisor.probe(), ServeProbe::NotSessionServer);
-    assert!(!supervisor.serve_is_up());
-
-    assert!(matches!(
-        supervisor.ensure_serve(Duration::from_millis(500)),
-        Err(LaneError::PortOccupied { .. })
-    ));
-    assert!(matches!(
-        supervisor.open_lane(Box::new(LocalPty), Some("session-7"), None, &[], 10, 40),
-        Err(LaneError::PortOccupied { .. })
-    ));
-    assert!(
-        marker_lines(&marker).is_empty(),
-        "no `zo` may be spawned against an unidentified port"
-    );
 }
 
 /// The secret must not be the thing that *discovers* identity. The first
@@ -341,25 +251,16 @@ fn the_token_is_never_sent_to_a_listener_that_has_not_identified_itself() {
 }
 
 /// A real session server that does not share our secret is a *different*
-/// failure from a squatter, and must not be attached to either.
+/// answer from a squatter.
 #[test]
-fn a_session_server_with_a_different_token_is_refused_not_attached() {
+fn a_session_server_with_a_different_token_is_reported_as_unauthorized() {
     let dir = tempfile::tempdir().expect("tempdir");
     let marker = dir.path().join("calls.log");
     let zo = fake_zo(dir.path(), &marker);
-    let server = mock_serve(Some("someone-elses-secret"), &[]);
+    let server = mock_serve(Some("someone-elses-secret"));
 
     let supervisor = supervisor_for(zo, &server.addr);
     assert_eq!(supervisor.probe(), ServeProbe::Unauthorized);
-    assert!(matches!(
-        supervisor.ensure_serve(Duration::from_millis(500)),
-        Err(LaneError::TokenMismatch { .. })
-    ));
-    assert!(matches!(
-        supervisor.open_lane(Box::new(LocalPty), Some("session-7"), None, &[], 10, 40),
-        Err(LaneError::TokenMismatch { .. })
-    ));
-    assert!(marker_lines(&marker).is_empty(), "nothing may be spawned");
 }
 
 /// A session server can run any command in the project, so it does not get to
@@ -378,138 +279,23 @@ fn a_non_loopback_bind_address_is_refused() {
     );
 }
 
+/// Nothing on the port is its own answer, apart from a squatter and from a
+/// server with another secret.
+#[test]
+fn a_port_nobody_listens_on_is_reported_as_not_listening() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let marker = dir.path().join("calls.log");
+    let silent = QuietPort::silent();
+    let supervisor = supervisor_for(fake_zo(dir.path(), &marker), &silent.addr().to_string());
+
+    assert_eq!(supervisor.probe(), ServeProbe::NotListening);
+}
+
 // --------------------------------------------------------------------- spawn
 
-/// With nothing listening, the supervisor really does spawn `zo serve` — with
-/// the bind address *and* the secret passed explicitly rather than inherited by
-/// luck. The fake exits without binding, so the honest outcome is a timeout.
-#[test]
-fn an_absent_server_is_spawned_with_the_serve_arguments_and_the_token() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let marker = dir.path().join("calls.log");
-    let ran = dir.path().join("ran");
-    named_pipe(&ran);
-    let zo = fake_zo_after(dir.path(), &marker, LATE_START, Some(&ran));
-    // Reading starts before the spawn, so the child's open of the pipe is never
-    // left waiting for a reader the test has not got to yet.
-    let (said_tx, said_rx) = mpsc::channel();
-    let pipe = ran.clone();
-    thread::spawn(move || {
-        let _ = said_tx.send(fs::read_to_string(pipe));
-    });
-    // Kept to the end of the test, so nobody is given the port meanwhile.
-    let silent = QuietPort::silent();
-    let addr = silent.addr().to_string();
-
-    let supervisor = supervisor_for(zo, &addr);
-    assert_eq!(supervisor.probe(), ServeProbe::NotListening);
-
-    let error = supervisor
-        .ensure_serve(Duration::from_millis(700))
-        .expect_err("a server that never answers must not be reported as ready");
-    assert!(
-        matches!(error, LaneError::ServeNotReady { .. }),
-        "unexpected error: {error}"
-    );
-
-    // The only evidence of the spawn is a line the spawned shell appends, and
-    // "ensure_serve gave up" happens before "the child got scheduled" — by
-    // seconds, on a loaded machine. So the test waits for the child's own word
-    // that it ran, which comes after its append, and not for a time to pass.
-    // Nothing tells "no child was started" from "a child not yet scheduled", so
-    // an absent spawn is a wait to NO_EVENT_COMES; the marker is in the failure
-    // so that wait ends in a reason rather than a bare hang.
-    said_rx
-        .recv_timeout(NO_EVENT_COMES)
-        .unwrap_or_else(|_| {
-            panic!(
-                "the spawned child never said it ran; marker holds {:?}",
-                marker_lines(&marker)
-            )
-        })
-        .expect("read the pipe the child opened");
-    let calls = marker_lines(&marker);
-    assert_eq!(calls.len(), 1, "exactly one spawn: {calls:?}");
-    assert_eq!(calls[0], format!("serve --bind {addr}|{TOKEN}"));
-}
-
-/// A lane is `zo attach <session>` in a pty — the real client, carrying the
-/// secret, the pane key and the worktree.
-#[test]
-fn opening_a_lane_hosts_zo_attach_with_the_token_and_the_worktree() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let marker = dir.path().join("calls.log");
-    let zo = fake_zo(dir.path(), &marker);
-    let worktree = dir.path().join("wt-refactor");
-    fs::create_dir_all(&worktree).expect("worktree");
-    let server = mock_serve(Some(TOKEN), &[]);
-
-    let supervisor = supervisor_for(zo, &server.addr);
-    let mut lane = supervisor
-        .open_lane(
-            Box::new(LocalPty),
-            Some("session-7"),
-            Some(PtyCwd::Local(worktree.clone())),
-            &[("ZEROCODE_PANE_KEY".to_string(), "tab-1/leaf-2".to_string())],
-            10,
-            80,
-        )
-        .expect("open lane");
-
-    assert!(
-        pump_until(&mut lane, |lane| {
-            lane.terminal().grid().visible_text().contains("pane=")
-        }),
-        "the lane never reported itself; saw {:?}",
-        lane.terminal().grid().visible_text()
-    );
-    let screen = lane.terminal().grid().visible_text();
-    assert!(screen.contains("session-7"), "screen was {screen:?}");
-    assert!(
-        screen.contains("pane=tab-1/leaf-2"),
-        "screen was {screen:?}"
-    );
-    assert!(screen.contains("wt-refactor"), "screen was {screen:?}");
-
-    assert_eq!(
-        marker_lines(&marker),
-        vec![format!(
-            "attach session-7 --bind {}|{TOKEN}",
-            supervisor.bind_addr()
-        )],
-        "the attach client must receive the address and the secret"
-    );
-}
-
-/// A lane with no session must run `zo attach` with **no id**. That is the only
-/// thing that makes the server create a session; a placeholder id names one
-/// instead, and the lane then renders a screen that belongs to nothing — which
-/// is how `session.list` stays empty while everything looks fine.
-#[test]
-fn a_lane_with_no_session_asks_the_server_to_create_one() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let marker = dir.path().join("calls.log");
-    let zo = fake_zo(dir.path(), &marker);
-    let server = mock_serve(Some(TOKEN), &[]);
-
-    let supervisor = supervisor_for(zo, &server.addr);
-    let mut lane = supervisor
-        .open_lane(Box::new(LocalPty), None, None, &[], 10, 40)
-        .expect("open lane");
-    assert!(pump_until(&mut lane, |lane| {
-        !lane.terminal().grid().visible_text().is_empty()
-    }));
-
-    assert_eq!(
-        marker_lines(&marker),
-        vec![format!("attach --bind {}|{TOKEN}", supervisor.bind_addr())],
-        "the id must be absent, not invented"
-    );
-}
-
-/// A local IDE pane is not an attach client. It receives an address-file path
-/// and the token explicitly, reports its kernel-selected port there, and the
-/// supervisor returns that address without probing or starting `zo serve`.
+/// A local IDE pane receives an address-file path and the token explicitly,
+/// reports its kernel-selected port there, and the supervisor returns that
+/// address without probing the session server.
 #[test]
 fn opening_a_pane_uses_its_private_events_channel() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -756,116 +542,4 @@ impl PtyTransport for EndingPane {
     fn kill(&mut self) -> Result<(), PtyTransportError> {
         Ok(())
     }
-}
-
-/// The supervisor builds the attach request, but the injected backend is the
-/// only object allowed to decide how that request becomes a live terminal.
-#[test]
-fn spawn_attach_hands_the_exact_remote_request_to_the_selected_backend() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let marker = dir.path().join("calls.log");
-    let silent = QuietPort::silent();
-    let supervisor = supervisor_for(fake_zo(dir.path(), &marker), &silent.addr().to_string());
-    let cwd = RemotePath::parse("/srv/work/zerocode").expect("validated remote cwd");
-    let seen = Arc::new(Mutex::new(Vec::new()));
-
-    let failed = supervisor.spawn_attach(
-        Box::new(RecordingSpawner {
-            seen: Arc::clone(&seen),
-        }),
-        Some("session-remote"),
-        Some(PtyCwd::Remote(cwd.clone())),
-        &[
-            ("ZEROCODE_PANE_KEY".to_string(), "tab-4/leaf-2".to_string()),
-            (TOKEN_ENV.to_string(), "stale-token".to_string()),
-        ],
-        24,
-        96,
-    );
-    assert!(
-        matches!(
-            failed,
-            Err(LaneError::Pty(PtyTransportError::Host(
-                HostError::Cancelled
-            )))
-        ),
-        "the recording backend did not return its sentinel failure"
-    );
-
-    let requests = seen.lock().expect("recording lock");
-    let [request] = requests.as_slice() else {
-        panic!("the selected backend saw {} requests", requests.len());
-    };
-    assert_eq!(request.program, supervisor.zo_path().to_string_lossy());
-    assert_eq!(
-        request.args,
-        ["attach", "session-remote", "--bind", supervisor.bind_addr()]
-    );
-    assert_eq!(request.cwd, Some(PtyCwd::Remote(cwd)));
-    assert_eq!(
-        request.env,
-        [
-            ("ZEROCODE_PANE_KEY".to_string(), "tab-4/leaf-2".to_string()),
-            (TOKEN_ENV.to_string(), TOKEN.to_string()),
-        ]
-    );
-    assert_eq!((request.rows, request.cols), (24, 96));
-}
-
-// ---------------------------------------------------------------- continuity
-
-/// The continuity claim, checked against the protocol rather than against our
-/// own argument strings: a client subscribes and sees the session's history,
-/// **disconnects entirely**, and a second client subscribing afterwards sees
-/// the same history. The session lives on the server, so closing a lane is a
-/// detach and not a loss.
-#[test]
-fn a_session_outlives_the_client_that_was_watching_it() {
-    let server = mock_serve(Some(TOKEN), &["user: fix the drain gate", "zo: on it"]);
-
-    let first = subscribe_once(&server.addr, "session-7");
-    assert_eq!(
-        first,
-        vec!["user: fix the drain gate", "zo: on it"],
-        "the first client must see the session history"
-    );
-
-    // The window closes: the connection goes away completely.
-    let second = subscribe_once(&server.addr, "session-7");
-    assert_eq!(
-        second, first,
-        "reattaching must find the same session, not a fresh one"
-    );
-}
-
-/// One subscribe over a throwaway connection, returning the history the server
-/// hands back. Deliberately plain `std::net` — this is asserting the server's
-/// behaviour, not our client's.
-fn subscribe_once(addr: &str, session_id: &str) -> Vec<String> {
-    let stream = TcpStream::connect(addr).expect("connect");
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .expect("timeout");
-    let mut writer = &stream;
-    let request = serde_json::json!({
-        "jsonrpc": "2.0", "id": 1, "method": "session.subscribe",
-        "params": { "id": session_id, "boundary": true },
-        "token": TOKEN,
-    });
-    let mut line = request.to_string();
-    line.push('\n');
-    writer.write_all(line.as_bytes()).expect("write");
-    writer.flush().expect("flush");
-
-    let mut reply = String::new();
-    BufReader::new(&stream)
-        .read_line(&mut reply)
-        .expect("read reply");
-    let value: serde_json::Value = serde_json::from_str(reply.trim()).expect("json");
-    value["result"]["history"]
-        .as_array()
-        .expect("history")
-        .iter()
-        .map(|entry| entry.as_str().unwrap_or_default().to_string())
-        .collect()
 }

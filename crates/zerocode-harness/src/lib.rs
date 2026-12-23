@@ -1,10 +1,10 @@
-//! Client for the `zo serve` session server.
+//! Client for `zo`'s session protocol.
 //!
-//! This is the **structured channel** of the shell IDE. The terminal lane
-//! (`zerocode-pty`) hosts a real `zo attach` so a human sees the real TUI;
-//! this crate connects to the same server and reports that session as typed
-//! frames — session list, turn state, permission prompts — so the IDE chrome
-//! never has to screen-scrape the terminal to know what is happening.
+//! This is the **structured channel** of the shell IDE. A pane's terminal
+//! (`zerocode-pty`) hosts the real `zo` so a human sees the real TUI; this
+//! crate connects to that process's events channel and reports the session as
+//! typed frames — session list, turn state, permission prompts — so the IDE
+//! chrome never has to screen-scrape the terminal to know what is happening.
 //!
 //! Two shapes of use, both needed: request/response plus own-turn frames
 //! ([`Client::request`]), and passive fan-out from turns other clients drive
@@ -36,7 +36,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 
-/// Where `zo serve` listens unless told otherwise. Loopback, deliberately.
+/// The session server's default address. Loopback, deliberately.
 pub const DEFAULT_SERVE_ADDR: &str = "127.0.0.1:8787";
 
 /// Environment variable holding the server's shared secret. When it is set,
@@ -360,8 +360,8 @@ impl Client {
     }
 
     /// Join a session's fan-out so this connection receives frames from turns
-    /// **other clients** are driving — including the `zo attach` running in our
-    /// own terminal lane.
+    /// **other clients** are driving — including the `zo` TUI in our own
+    /// terminal pane.
     ///
     /// `boundary` asks the server for an atomic `{history, next_seq}` snapshot
     /// as the hydration base, which is what makes re-subscribing after a

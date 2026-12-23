@@ -1080,10 +1080,6 @@ listen("settings:changed", (event) => {
       && settingsPane === "ssh" && !settingsView.hidden) {
     void refreshRemoteWorkspaces();
   }
-  if (event.payload?.keys?.includes("remoteServers")
-      && settingsPane === "ssh" && !settingsView.hidden) {
-    void refreshRemoteServers();
-  }
   if (event.payload?.keys?.includes("sshTargets")) {
     if (settingsPane === "ssh" && !settingsView.hidden) void refreshSshTargets();
     void refreshSidebarSshHosts();
@@ -1153,7 +1149,7 @@ function showSettingsPane(pane) {
   if (pane === "api-routers") pane = "judgment-models";
   if (pane === "onboarding") pane = "general";
   if (pane === "hooks") pane = "agents";
-  if (pane === "ssh-hosts" || pane === "remote-servers") pane = "ssh";
+  if (pane === "ssh-hosts") pane = "ssh";
   if (pane === "remote-link") pane = "permissions";
   if (pane === "macos-permissions") pane = "permissions";
   const arriving = settingsView.hidden || pane !== settingsPane;
@@ -1279,7 +1275,6 @@ function showSettingsPane(pane) {
       void refreshSshHosts();
       void refreshRemoteWorkspaces();
     }
-    if (arriving || requested === "remote-servers") void refreshRemoteServers();
   }
   if (pane === "permissions" && arriving) {
     // The level reads the agents' launch lines too, which nothing else may have read yet.

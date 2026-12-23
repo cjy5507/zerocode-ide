@@ -1,15 +1,13 @@
 //! One serve token per project, surviving restarts.
 //!
-//! The server is deliberately started **detached** so it outlives the window —
-//! which makes the token the only thing standing between "reopen the window,
-//! the lanes are still there" and "reopen the window, our own server rejects
-//! us". A token minted fresh per process guarantees the second outcome: the
-//! serve keeps the first token forever, and every later window presents a new
-//! one. So the minted secret is written down, per project, and reused.
+//! It is the secret a pane's `zo` asks for on its events channel and the one a
+//! probe of the session server presents. A token minted fresh per process would
+//! differ from the one a listener started earlier was given, so the minted
+//! secret is written down, per project, and reused.
 //!
 //! This is IDE-owned local data, so it lives under the platform-resolved
-//! [`AppPaths`] local-data root — never in the harness's home, which `zo` owns
-//! (docs/architecture.md, 저장). Legacy installs keep using
+//! [`AppPaths`](crate::AppPaths) local-data root — never in the harness's home,
+//! which `zo` owns (docs/architecture.md, 저장). Legacy installs keep using
 //! `~/.zerocode/state/` only until the path-migration receipt is committed.
 
 use std::ffi::OsStr;
@@ -17,8 +15,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
+use crate::ensure_private_app_dir;
 use crate::generate_token;
-use crate::{AppPaths, LegacyAuthorityLease, PathClass, ensure_private_app_dir};
 
 pub const SERVE_TOKEN_PREFIX: &str = "serve-token-";
 const SERVE_TOKEN_HASH_LEN: usize = 16;
@@ -53,70 +51,6 @@ fn is_lower_hex(value: &str, expected_len: usize) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum PlatformTokenError {
-    #[error("path migration is pending; persistent token writes are paused")]
-    MigrationPending,
-    #[error("the operating system did not provide the application paths: {0}")]
-    PathUnavailable(#[source] io::Error),
-    #[error("persistent token storage failed: {0}")]
-    Storage(#[source] io::Error),
-}
-
-/// Resolve and lock the shared desktop authority before touching a serve
-/// token. Re-resolving after the lock is what makes a CLI waiting behind the
-/// shell's migration observe the new source receipt rather than write stale
-/// HOME state after the authority changed.
-pub fn project_token_for_platform(root: &Path) -> Result<String, PlatformTokenError> {
-    project_token_for_platform_with(root, || {
-        AppPaths::from_platform().map_err(|error| {
-            if error.kind() == io::ErrorKind::NotFound {
-                PlatformTokenError::PathUnavailable(error)
-            } else {
-                PlatformTokenError::Storage(error)
-            }
-        })
-    })
-}
-
-fn project_token_for_platform_with(
-    root: &Path,
-    mut resolve_paths: impl FnMut() -> Result<AppPaths, PlatformTokenError>,
-) -> Result<String, PlatformTokenError> {
-    let mut paths = resolve_paths()?;
-    if paths.migration_pending() {
-        paths = paths.seal_platform_if_source_empty().map_err(|error| {
-            if error.kind() == io::ErrorKind::NotFound {
-                PlatformTokenError::PathUnavailable(error)
-            } else {
-                PlatformTokenError::Storage(error)
-            }
-        })?;
-    }
-    if paths.platform_paths_active() {
-        return write_platform_token(&paths, root);
-    }
-    let Some(legacy) = paths.legacy_state() else {
-        return write_platform_token(&paths, root);
-    };
-
-    let lease = LegacyAuthorityLease::acquire(legacy).map_err(PlatformTokenError::Storage)?;
-    let resolved = resolve_paths()?;
-    let token = write_platform_token(&resolved, root);
-    drop(lease);
-    token
-}
-
-fn write_platform_token(paths: &AppPaths, root: &Path) -> Result<String, PlatformTokenError> {
-    if paths.migration_pending() {
-        return Err(PlatformTokenError::MigrationPending);
-    }
-    let state_dir = paths
-        .writable_root(PathClass::LocalData)
-        .map_err(PlatformTokenError::Storage)?;
-    project_token(state_dir, root).map_err(PlatformTokenError::Storage)
 }
 
 /// The serve token for `root`, minting and persisting one on first use.
@@ -499,7 +433,7 @@ mod tests {
     use std::thread;
 
     /// The reason this module exists: the second process — tomorrow's window —
-    /// must present the token the server was started with.
+    /// must present the same token.
     #[test]
     fn the_same_project_gets_the_same_token_across_calls() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -545,89 +479,6 @@ mod tests {
             fs::read_to_string(state_dir.join(format!("serve-token-{:016x}", root_hash(&root))))
                 .expect("persisted token"),
             left
-        );
-    }
-
-    #[test]
-    fn receipt_only_pending_state_refuses_to_write_a_token() {
-        let root = tempfile::tempdir().expect("root");
-        let legacy = root.path().join("legacy");
-        fs::create_dir(&legacy).expect("legacy root");
-        fs::write(
-            legacy.join(crate::PATH_MIGRATION_RECEIPT),
-            b"visible receipt",
-        )
-        .expect("receipt-only state");
-        let config = root.path().join("config");
-        let local_data = root.path().join("local-data");
-        let cache = root.path().join("cache");
-        let project = Path::new("project-during-pending");
-
-        let error = project_token_for_platform_with(project, || {
-            AppPaths::try_from_resolved(
-                config.clone(),
-                local_data.clone(),
-                cache.clone(),
-                Some(legacy.clone()),
-            )
-            .map_err(PlatformTokenError::Storage)
-        })
-        .expect_err("pending migration must pause token writes");
-
-        let token_name = format!("serve-token-{:016x}", root_hash(project));
-        assert!(matches!(error, PlatformTokenError::MigrationPending));
-        assert!(!legacy.join(&token_name).exists());
-        assert!(!local_data.join(token_name).exists());
-    }
-
-    #[test]
-    fn active_platform_never_touches_a_broken_legacy_path() {
-        let root = tempfile::tempdir().expect("root");
-        let legacy = root.path().join("legacy");
-        fs::create_dir(&legacy).expect("legacy root");
-        fs::write(
-            legacy.join(crate::PATH_MIGRATION_RECEIPT),
-            b"visible receipt",
-        )
-        .expect("receipt-only state");
-        let config = root.path().join("config");
-        let local_data = root.path().join("local-data");
-        let cache = root.path().join("cache");
-        let pending = AppPaths::try_from_resolved(
-            config.clone(),
-            local_data.clone(),
-            cache.clone(),
-            Some(legacy.clone()),
-        )
-        .expect("pending paths");
-        let migration = crate::PathMigrationLock::acquire(&legacy).expect("migration lock");
-        pending
-            .publish_platform_activation(&migration)
-            .expect("activation after cleanup");
-        drop(migration);
-        fs::remove_dir_all(&legacy).expect("remove retired legacy root");
-        fs::write(&legacy, b"irrelevant blocker").expect("broken legacy path");
-        let resolutions = Cell::new(0);
-        let project = Path::new("project-after-activation");
-
-        let token = project_token_for_platform_with(project, || {
-            resolutions.set(resolutions.get() + 1);
-            AppPaths::try_from_resolved(
-                config.clone(),
-                local_data.clone(),
-                cache.clone(),
-                Some(legacy.clone()),
-            )
-            .map_err(PlatformTokenError::Storage)
-        })
-        .expect("platform token after activation");
-
-        let token_name = format!("serve-token-{:016x}", root_hash(project));
-        assert_eq!(resolutions.get(), 1);
-        assert!(!legacy.join(&token_name).exists());
-        assert_eq!(
-            fs::read_to_string(local_data.join(token_name)).expect("platform token"),
-            token
         );
     }
 
@@ -703,25 +554,6 @@ mod tests {
         assert!(!is_owned_staged_serve_token_name(OsStr::new(
             ".unrelated.0123456789abcdef0123456789abcdef.tmp"
         )));
-    }
-
-    #[test]
-    fn unavailable_home_returns_a_typed_error_without_writing() {
-        let root = tempfile::tempdir().expect("root");
-        let config = root.path().join("config");
-        let local = root.path().join("local");
-        let cache = root.path().join("cache");
-        let project = Path::new("no-home-project");
-
-        let error = project_token_for_platform_with(project, || {
-            AppPaths::try_from_resolved(config.clone(), local.clone(), cache.clone(), None)
-                .map_err(PlatformTokenError::Storage)
-        })
-        .expect_err("missing HOME cannot seal platform authority");
-
-        assert!(matches!(error, PlatformTokenError::PathUnavailable(_)));
-        assert!(!config.join(crate::PATH_ACTIVATION_WITNESS).exists());
-        assert!(!local.join(serve_token_name(project)).exists());
     }
 
     #[test]

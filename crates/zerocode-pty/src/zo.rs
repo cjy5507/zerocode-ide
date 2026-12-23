@@ -70,28 +70,6 @@ impl ZoBinary {
             .map(|path| Self { path })
     }
 
-    /// The command that attaches a lane to a session on a running `zo serve`.
-    /// This is the whole continuity story: the server owns the session, the PTY
-    /// only hosts a client, so closing the window detaches instead of
-    /// destroying work.
-    ///
-    /// `None` means **start a new session**, and the id is then omitted rather
-    /// than invented — `zo attach [SESSION_ID]` creates a session only when
-    /// none is named. Passing a placeholder like `"new"` attaches to a session
-    /// literally called `new`, which the server never registers, and the lane
-    /// still renders a screen. That is what makes the mistake quiet: it looks
-    /// right and nothing is persisted.
-    #[must_use]
-    pub fn attach_args(session_id: Option<&str>, bind_addr: &str) -> Vec<String> {
-        let mut args = vec!["attach".to_string()];
-        if let Some(session_id) = session_id {
-            args.push(session_id.to_string());
-        }
-        args.push("--bind".to_string());
-        args.push(bind_addr.to_string());
-        args
-    }
-
     /// The command that opens one IDE pane and its private events channel.
     ///
     /// A pane owns its session; the window learns the actual id later through
@@ -110,16 +88,6 @@ impl ZoBinary {
             args.push(session_id.to_string());
         }
         args
-    }
-
-    /// The command that starts the session server on loopback.
-    #[must_use]
-    pub fn serve_args(bind_addr: &str) -> Vec<String> {
-        vec![
-            "serve".to_string(),
-            "--bind".to_string(),
-            bind_addr.to_string(),
-        ]
     }
 }
 

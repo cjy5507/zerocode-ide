@@ -110,12 +110,6 @@ const MODAL_SPECS = Object.freeze({
       if (remoteWorkspaceMutation === null) closeRemoteWorkspaceDialog();
     },
   },
-  "remote-server-scrim": {
-    initial: "remote-server-name",
-    cancel: () => {
-      if (remoteServerMutation === null) closeRemoteServerDialog();
-    },
-  },
   "ssh-target-scrim": {
     initial: "ssh-target-host",
     cancel: () => {
@@ -1023,6 +1017,8 @@ window.addEventListener("blur", () => heldMacOptionLocations.clear());
 
 function macOptionSendsAlt(event) {
   if (!usesCommandModifier || !event.altKey) return event.altKey;
+  // Enter composes no character, so Option on it is always Alt.
+  if (event.key === "Enter") return true;
   // Orca preserves the three readline word-editing gestures even while the
   // rest of Option is composing text.
   if (
@@ -1270,8 +1266,10 @@ const ACTIONS = [
     keywords: ["shortcut", "global", "worktree", "switch", "jump"],
     title: () => t("worktree.jump", "어디로 갈까요"),
     // Orca's own binding for this, and the reason it is not ⌘⇧P: there is no
-    // general command palette to compete with (measured, 1-d).
-    chord: "mod+j",
+    // general command palette to compete with (measured, 1-d). Off macOS `mod`
+    // is Ctrl and Ctrl+J is the line feed, a new line to the agent in a
+    // terminal, so Orca adds Shift there.
+    chord: usesCommandModifier ? "mod+j" : "mod+shift+j",
     // The same refusal the sidebar's search asks, so the chord and the
     // button open the finder in the same places.
     run: () => {

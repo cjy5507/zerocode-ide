@@ -9,11 +9,11 @@
 //! a passphrase belongs to the connection attempt and to memory, never to a
 //! store, which is why there is no credential field to forget to protect.
 //!
-//! Entries ride in the settings document beside `ssh_hosts` and
-//! `remote_servers` rather than in a file of their own. A new file under the
-//! state root would have to be declared in [`crate::app_paths`]'s artifact
-//! inventory to survive a state-root move, and a list of plain metadata is
-//! exactly what that document already is.
+//! Entries ride in the settings document beside `ssh_hosts` rather than in a
+//! file of their own. A new file under the state root would have to be
+//! declared in [`crate::app_paths`]'s artifact inventory to survive a
+//! state-root move, and a list of plain metadata is exactly what that
+//! document already is.
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;

@@ -8485,9 +8485,7 @@ dependencies = [
  "libc",
  "serde_json",
  "tempfile",
- "tokio",
  "zerocode-core",
- "zerocode-harness",
  "zerocode-lane",
  "zerocode-pty",
 ]

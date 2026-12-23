@@ -16,7 +16,7 @@ import {
 } from "./package-contract.mjs";
 import * as contract from "./package-contract.mjs";
 import { assertBundledHelpers, assertChromiumBundle, assertPrivacyUsageDescriptions } from "./check-package-artifacts.mjs";
-import { CHROMIUM_FRAMEWORK, CHROMIUM_HELPERS, buildHelper, chromiumHelperPlist, stageChromium } from "./stage-chromium.mjs";
+import { CHROMIUM_FRAMEWORK, CHROMIUM_HELPERS, CHROMIUM_LANGUAGES, buildHelper, chromiumHelperPlist, stageChromium } from "./stage-chromium.mjs";
 import { STAGE_MANIFEST, verifyStageManifest, writeStageManifest } from "./package-stage-manifest.mjs";
 
 test("Cargo package identity comes only from the package section", () => {
@@ -238,6 +238,11 @@ async function chromiumFixture(root) {
   await writeFile(join(cefDir, "CREDITS.html"), "fixture third-party notices");
   await writeFile(join(framework, "Versions", "A", "Chromium Embedded Framework"), "fixture native engine");
   await writeFile(join(framework, "Versions", "A", "Resources", "Info.plist"), "fixture framework metadata");
+  for (const language of ["en", "ko", "fr", "ko_FEMININE"]) {
+    const pack = join(framework, "Versions", "A", "Resources", `${language}.lproj`);
+    await mkdir(pack);
+    await writeFile(join(pack, "locale.pak"), "fixture strings");
+  }
   await symlink("A", join(framework, "Versions", "Current"));
   await symlink("Versions/Current/Chromium Embedded Framework", join(framework, "Chromium Embedded Framework"));
   await symlink("Versions/Current/Resources", join(framework, "Resources"));
@@ -256,6 +261,8 @@ test("Chromium staging preserves framework links, ships five helpers and rejects
     const result = await stageChromium(fixture);
     assert.equal(result.cefVersion, "152.0.5+fixture");
     assert.equal(await readlink(join(fixture.destination, "Frameworks", CHROMIUM_FRAMEWORK, "Resources")), "Versions/Current/Resources");
+    const staged = await readdir(join(fixture.destination, "Frameworks", CHROMIUM_FRAMEWORK, "Resources"));
+    assert.deepEqual(staged.filter((name) => name.endsWith(".lproj")).sort(), ["en.lproj", "ko.lproj"]);
     for (const name of CHROMIUM_HELPERS) {
       assert.ok((await stat(join(fixture.destination, "Frameworks", `${name}.app`, "Contents", "MacOS", name))).mode & 0o111);
     }
@@ -268,6 +275,10 @@ test("Chromium staging preserves framework links, ships five helpers and rejects
       await cp(join(fixture.destination, name), join(app, "Contents", "Resources", "chromium", name));
     }
     await assertChromiumBundle(app, fixture.identity);
+    const english = join(app, "Contents", "Frameworks", CHROMIUM_FRAMEWORK, "Resources", "en.lproj", "locale.pak");
+    await rm(english);
+    await assert.rejects(assertChromiumBundle(app, fixture.identity), /en\.lproj/);
+    await writeFile(english, "fixture strings");
     const renderer = join(app, "Contents", "Frameworks", "ZeroCode Helper (Renderer).app", "Contents", "MacOS", "ZeroCode Helper (Renderer)");
     await rm(renderer);
     await assert.rejects(assertChromiumBundle(app, fixture.identity), /Renderer/);
@@ -279,6 +290,10 @@ test("Chromium staging rejects a mismatched distribution and never replaces fore
   try {
     const fixture = await chromiumFixture(root);
     await assert.rejects(stageChromium({ ...fixture, expectedVersion: "151.0.0" }), /does not match pinned/);
+    const english = join(fixture.cefDir, CHROMIUM_FRAMEWORK, "Resources", "en.lproj", "locale.pak");
+    await rm(english);
+    await assert.rejects(stageChromium(fixture), /en\.lproj/);
+    await writeFile(english, "fixture strings");
     await mkdir(fixture.destination);
     await writeFile(join(fixture.destination, "stage.json"), JSON.stringify({ generator: "somebody-else" }));
     await writeFile(join(fixture.destination, "keep"), "not ours");
@@ -287,6 +302,16 @@ test("Chromium staging rejects a mismatched distribution and never replaces fore
     await rm(join(fixture.cefDir, "CREDITS.html"));
     await assert.rejects(stageChromium(fixture), /CREDITS/);
   } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test("every language of the window has a Chromium pack", async () => {
+  const source = await readFile(new URL("../ui/shell-i18n.js", import.meta.url), "utf8");
+  const locales = source.match(/const LOCALES = \[([\s\S]*?)\];/)?.[1] ?? "";
+  const codes = [...locales.matchAll(/code: "([^"]+)"/g)].map((match) => match[1]).filter((code) => code !== "system");
+  assert.ok(codes.length > 0, "LOCALES was not read");
+  for (const code of codes) {
+    assert.ok(CHROMIUM_LANGUAGES.some((pack) => pack === code || pack.startsWith(`${code}_`)), `no Chromium pack for ${code}`);
+  }
 });
 
 test("release packaging carries Chromium runtime, helpers, notices and JIT entitlement", async () => {
