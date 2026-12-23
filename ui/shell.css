@@ -27609,8 +27609,9 @@ progress:indeterminate::-webkit-progress-bar {
 }
 
 /* The account's own gauge under its name (t-7538): the same quiet line the
- * subtitle uses, so the row reads name → state → numbers. */
-.account-gauge:empty {
+ * subtitle uses, so the row reads name → state → numbers, and a line with
+ * nothing to say takes no room. */
+.account-row .agent-row-cmd:empty {
   display: none;
 }
 
@@ -27822,18 +27823,18 @@ progress:indeterminate::-webkit-progress-bar {
   box-shadow: none;
 }
 
-/* The Google row has no radio to press — one machine has one Google login, so
- * there is nothing to choose — and its body fills the row the way
- * `.account-pick` does for the two lists that DO choose. Same geometry, no
- * pressed state and no pointer, because nothing here is pressable.
+/* The one login another CLI keeps has no radio to press: there is nothing to
+ * choose, and its body fills the row the way `.account-pick` does for the lists
+ * that DO choose. Same geometry, no pressed state and no pointer, because
+ * nothing here is pressable.
  *
  * `align-items` is NOT copied across with the rest of it. `.account-pick` is a
  * flex ROW and centres its children on the line; this box keeps
  * `.agent-row-body`'s column, where the cross axis is the horizontal one — so
  * `center` centred the name over the subtitle in the middle of the card, and
  * took the full width away from the topline that a long name truncates
- * against. Both rows that use this class stack a name over a sentence, which
- * is the stretch the column already had. */
+ * against. The row stacks a name over a sentence, which is the stretch the
+ * column already had. */
 .account-row .account-body {
   display: flex;
   flex: 1;

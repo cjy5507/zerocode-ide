@@ -57,8 +57,8 @@ use super::*;
 use crate::agent_teams::{Host, PaneExit, PaneLogin};
 use zerocode_core::LaunchOverride;
 use zerocode_core::account_autoswitch::{
-    AccountGauge, AutoSwitchMode, CLAUDE_ACCOUNT_AUTOSWITCH, Decision, Fitness, Question,
-    SwitchReason, best_candidate, decide, fitness_table, has_room_for, judge_follower, judge_pane,
+    ACCOUNT_AUTOSWITCH, AccountGauge, AutoSwitchMode, Decision, Fitness, Question, SwitchReason,
+    best_candidate, decide, fitness_table, has_room_for, judge_follower, judge_pane,
 };
 use zerocode_core::orchestration::{
     AccountMove, AccountSwitchReceipt, RestCause, SwitchRest, WorkerState,
@@ -76,17 +76,13 @@ const PERSON: &str = "person";
 ///
 /// The two buttons on a quota-wall chip end or type at a worker the beat may
 /// be moving to another account at that very moment: a press and a move
-/// converge on one outcome by standing in the same line. It is a `try_lock`,
+/// converge on one outcome by standing in the same line. It is a try,
 /// never a wait — a move can take seconds and holds the ledger and the host
 /// inside it, and a press that queued behind it would answer a wall that has
 /// since been left. The caller says "a move is in flight" and the person asks
 /// again.
 pub(crate) fn unless_switching<T>(act: impl FnOnce() -> T) -> Option<T> {
-    let _line = match SWITCH_LINE.try_lock() {
-        Ok(line) => line,
-        Err(std::sync::TryLockError::Poisoned(line)) => line.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => return None,
-    };
+    let _line = hold_unless_busy(&SWITCH_LINE)?;
     Some(act())
 }
 
@@ -123,20 +119,29 @@ pub(crate) fn book_reads_on_this_thread() -> usize {
     BOOK_READS.with(std::cell::Cell::get)
 }
 
-/// When the window's default last moved, and to whom — the cooldown's
-/// clock. Window memory: a restart ends the cooldown, which is the same
-/// answer the gauges give (they are read again at boot).
-fn last_switch() -> &'static Mutex<Option<(i64, String)>> {
-    static HELD: std::sync::OnceLock<Mutex<Option<(i64, String)>>> = std::sync::OnceLock::new();
-    HELD.get_or_init(|| Mutex::new(None))
+/// The cooldown's clocks for one provider's logins. Window memory: a restart
+/// ends the cooldown, which is the same answer the gauges give (they are read
+/// again at boot).
+#[derive(Clone, Default)]
+pub(crate) struct SwitchClocks {
+    /// When the default last moved.
+    pub(crate) last_switch_ms: Option<i64>,
+    /// Accounts a switch failed to select, and when, so the next beat does not
+    /// pick the same failing candidate again (astra B2) — bounded by the
+    /// cooldown, like the switch itself.
+    pub(crate) failures: HashMap<String, i64>,
 }
 
-/// Accounts a switch failed to select recently, so the next beat does not
-/// pick the same failing candidate again (astra B2) — bounded by the
-/// cooldown, like the switch itself.
-fn recent_failures() -> &'static Mutex<HashMap<String, i64>> {
-    static HELD: std::sync::OnceLock<Mutex<HashMap<String, i64>>> = std::sync::OnceLock::new();
-    HELD.get_or_init(|| Mutex::new(HashMap::new()))
+/// The clocks kept beside `pick_file`, the file one provider's pick is written
+/// in under one data root.
+pub(crate) fn switch_clocks<T>(pick_file: &Path, visit: impl FnOnce(&mut SwitchClocks) -> T) -> T {
+    static HELD: std::sync::OnceLock<Mutex<HashMap<PathBuf, SwitchClocks>>> =
+        std::sync::OnceLock::new();
+    let mut held = HELD
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    visit(held.entry(pick_file.to_path_buf()).or_default())
 }
 
 /// What a plan is made of, read by the caller — the window reads its own
@@ -181,46 +186,48 @@ fn pick_file(dir: &Path) -> PathBuf {
     dir.join(app_paths::artifact_file::CLAUDE_ACCOUNT_PICK)
 }
 
-/// The pick written down in `dir`, when one is. A file that is missing or
+/// The pick written down in `file`, when one is. A file that is missing or
 /// cannot be read is no pick: the beat judges the default as it would any
 /// account, and invents nothing.
-pub(crate) fn person_pick(dir: &Path) -> Option<PersonPick> {
-    let text = std::fs::read_to_string(pick_file(dir)).ok()?;
-    serde_json::from_str(&text).ok()
+pub(crate) fn read_pick(file: &Path) -> Option<PersonPick> {
+    account_store::read(file)
 }
 
 /// Write the person's pick down — or take it away, for `None`: a pick of
-/// the machine's own login, or a default some other road moved.
-pub(crate) fn remember_pick(dir: &Path, pick: Option<&PersonPick>) -> Result<(), String> {
+/// the machine's own login, or a default some other road moved. A refusal the
+/// login met before they chose it no longer counts against it.
+pub(crate) fn write_pick(file: &Path, pick: Option<&PersonPick>) -> Result<(), String> {
     let Some(pick) = pick else {
-        return remove_if_present(&pick_file(dir), "고른 계정 기록을");
+        return account_store::remove_if_present(file, "고른 계정 기록을");
     };
-    let text = serde_json::to_string_pretty(pick).map_err(|why| why.to_string())?;
-    durable_file::replace_bytes(&pick_file(dir), text.as_bytes())
-        .map(|_| ())
-        .map_err(|why| format!("고른 계정을 적지 못했습니다: {why}"))
+    switch_clocks(file, |held| held.failures.remove(&pick.account));
+    account_store::write(file, pick).map_err(|why| format!("고른 계정을 적지 못했습니다: {why}"))
 }
 
 /// End the pick when it names `account`, an account that has left the store
 /// (t-80303); a pick of another account stays. The file is ignored once the
 /// default is not its account, but it should not wait on disk for the day an
 /// id and the default meet again.
-pub(crate) fn forget_pick_of(dir: &Path, account: &str) -> Result<(), String> {
-    match person_pick(dir) {
-        Some(pick) if pick.account == account => remember_pick(dir, None),
+pub(crate) fn end_pick_of(file: &Path, account: &str) -> Result<(), String> {
+    match read_pick(file) {
+        Some(pick) if pick.account == account => write_pick(file, None),
         _ => Ok(()),
     }
 }
 
-/// A file taken away, one that is not there being as good: `what` (with its
-/// particle) names it in the refusal when the disk will not let it go.
-fn remove_if_present(path: &Path, what: &str) -> Result<(), String> {
-    match std::fs::remove_file(path) {
-        Err(why) if why.kind() != std::io::ErrorKind::NotFound => {
-            Err(format!("{what} 지우지 못했습니다: {why}"))
-        }
-        _ => Ok(()),
-    }
+/// [`read_pick`] for Claude.
+pub(crate) fn person_pick(dir: &Path) -> Option<PersonPick> {
+    read_pick(&pick_file(dir))
+}
+
+/// [`write_pick`] for Claude.
+pub(crate) fn remember_pick(dir: &Path, pick: Option<&PersonPick>) -> Result<(), String> {
+    write_pick(&pick_file(dir), pick)
+}
+
+/// [`end_pick_of`] for Claude.
+pub(crate) fn forget_pick_of(dir: &Path, account: &str) -> Result<(), String> {
+    end_pick_of(&pick_file(dir), account)
 }
 
 /// The doors a switch walks through: everything it does to the world
@@ -236,7 +243,7 @@ pub(crate) trait SwitchDoors {
     /// What follows a selection: the selected gauge forgotten, readiness
     /// told, the zo panes' logins reloaded (t-5777) — and the cooldown's
     /// clock set.
-    fn selected(&self, to: Option<&str>, at_ms: i64);
+    fn selected(&self, at_ms: i64);
     /// A select of `to` was refused: the next plans leave it out for one
     /// cooldown rather than pick the same failing account every beat.
     fn select_refused(&self, to: &str, at_ms: i64);
@@ -284,22 +291,14 @@ impl SwitchDoors for WindowDoors<'_> {
         };
         let store = accounts::read_store(config_root);
         let owed = owed_panes(&self.journal_dir());
+        let clocks = switch_clocks(&pick_file(&self.journal_dir()), |held| held.clone());
         Ok(Situation {
             mode,
             active: zerocode_core::active_account(&store.accounts, &store.selection)
                 .map(|account| account.id.clone()),
             gauges: claude_account_gauges_of(&store, self.state.local_data_root()),
-            last_switch_ms: last_switch()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .as_ref()
-                .map(|(at, _)| *at),
-            failures: recent_failures()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .iter()
-                .map(|(id, at)| (id.clone(), *at))
-                .collect(),
+            last_switch_ms: clocks.last_switch_ms,
+            failures: clocks.failures.into_iter().collect(),
             logins: store
                 .accounts
                 .iter()
@@ -324,28 +323,26 @@ impl SwitchDoors for WindowDoors<'_> {
         let config_root = self.state.config_root();
         match to {
             Some(id) => {
-                let program = claude_program().ok_or("이 기계에서 claude를 찾지 못했습니다")?;
+                let program = program_of(AgentKind::Claude)?;
                 accounts::select_account(config_root, &program, id).map(|_| ())
             }
             None => accounts::use_system_default(config_root).map(|_| ()),
         }
     }
 
-    fn selected(&self, to: Option<&str>, at_ms: i64) {
+    fn selected(&self, at_ms: i64) {
         forget_claude_usage(self.state.local_data_root());
         readiness_runtime::login_moved(zerocode_core::account::Provider::Anthropic);
         announce_account_switch(self.state, zerocode_core::account::Provider::Anthropic);
-        *last_switch()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            Some((at_ms, to.unwrap_or_default().to_string()));
+        switch_clocks(&pick_file(&self.journal_dir()), |held| {
+            held.last_switch_ms = Some(at_ms);
+        });
     }
 
     fn select_refused(&self, to: &str, at_ms: i64) {
-        recent_failures()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(to.to_string(), at_ms);
+        switch_clocks(&pick_file(&self.journal_dir()), |held| {
+            held.failures.insert(to.to_string(), at_ms);
+        });
     }
 
     fn overrides(&self) -> Vec<(String, LaunchOverride)> {
@@ -398,28 +395,12 @@ pub(crate) fn blocked_ide_worker_accounts(
             }
         }
         zerocode_core::bots::BotProvider::Codex => {
-            let codex_terms: Vec<_> = state
-                .agent_terms()
-                .iter()
-                .filter_map(|(&term, &agent)| (agent == "codex").then_some(term))
-                .collect();
-            if !codex_terms.is_empty() {
-                let pane_accounts = state.pane_accounts();
-                for term in &codex_terms {
-                    if let Some(login) = pane_accounts.get(term)
-                        && !blocked.contains(&login.account)
-                    {
-                        blocked.push(login.account.clone());
-                    }
-                }
-                drop(pane_accounts);
+            if state.agent_terms().values().any(|&agent| agent == "codex") {
                 let store = codex_accounts::read_store(state.config_root());
-                if let Some(active) =
+                blocked.extend(
                     zerocode_core::codex_account::active_account(&store.accounts, &store.selection)
-                    && !blocked.contains(&active.id)
-                {
-                    blocked.push(active.id.clone());
-                }
+                        .map(|active| active.id.clone()),
+                );
             }
         }
         _ => {}
@@ -437,13 +418,7 @@ pub(crate) fn failover_for_bot(
     provider: zerocode_core::bots::BotProvider,
     to_account: &str,
 ) -> Result<(), String> {
-    let line = match SWITCH_LINE.try_lock() {
-        Ok(line) => line,
-        Err(std::sync::TryLockError::Poisoned(line)) => line.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => {
-            return Err("account_switch_in_flight".to_string());
-        }
-    };
+    let line = hold_unless_busy(&SWITCH_LINE).ok_or("account_switch_in_flight")?;
     match provider {
         zerocode_core::bots::BotProvider::Claude => {
             if !crate::orchestration::claude_workers_seated().is_empty() {
@@ -498,7 +473,7 @@ fn select_codex_for_bot(
 ) -> Result<(), String> {
     let codex_line = crate::usage_runtime::try_lock_codex_switch_line()
         .ok_or_else(|| "account_switch_in_flight".to_string())?;
-    crate::usage_runtime::select_codex_account_for_bot_under_line(
+    crate::usage_runtime::select_codex_account_under_line(
         &codex_line,
         config_root,
         local_data_root,
@@ -695,7 +670,8 @@ pub(crate) struct PaneAccount {
 /// What the beat would do right now, and everything the window needs to
 /// show or to apply it: the table's rows, the default's decision, the
 /// walled panes and where each goes, every Claude pane's account, and a
-/// token that names exactly this.
+/// token that names exactly this. One shape for every provider's logins; the
+/// panes are Claude's alone, whose workers the ledger seats.
 #[derive(Debug, Clone, serde::Serialize)]
 pub(crate) struct SwitchPlan {
     pub(crate) mode: AutoSwitchMode,
@@ -742,10 +718,42 @@ impl SwitchPlan {
             .filter(|row| matches!(row.verdict, Decision::Switch { .. }))
     }
 
+    /// This plan while something still runs on the login it would leave: it
+    /// moves nothing until that is over, and by a token of its own, so the
+    /// window's beat carries the plan out once it stands again.
+    pub(crate) fn held(self) -> Self {
+        Self {
+            decision: Decision::Stay { why: "in_use" },
+            landing: self.active.clone(),
+            token: String::new(),
+            ..self
+        }
+    }
+
     /// Whether applying it would do anything at all.
     pub(crate) fn acts(&self) -> bool {
         self.mode.acts()
             && (matches!(self.decision, Decision::Switch { .. }) || self.moves().next().is_some())
+    }
+
+    /// Whether a yes to `token` may be carried out now. `by` says whose yes it
+    /// is: the window's own beat (`auto`) has one only while the setting says
+    /// so, and a yes to a plan that has since changed is nobody's.
+    pub(crate) fn admits(&self, token: &str, by: &str) -> Result<(), String> {
+        if self.token != token {
+            return Err("상황이 바뀌어 전환하지 않았습니다 — 다시 확인하세요".to_string());
+        }
+        match (by, self.mode) {
+            (_, AutoSwitchMode::Off) => return Err("자동 전환이 꺼져 있습니다".to_string()),
+            ("auto", AutoSwitchMode::Ask) => {
+                return Err("물어보기 설정에서는 사람이 누를 때만 바꿉니다".to_string());
+            }
+            _ => {}
+        }
+        if !self.acts() {
+            return Err("지금은 바꿀 계정이 없습니다".to_string());
+        }
+        Ok(())
     }
 }
 
@@ -760,18 +768,14 @@ fn token_of(
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     mode.word().hash(&mut hasher);
     active.hash(&mut hasher);
-    serde_json::to_string(decision)
-        .unwrap_or_default()
-        .hash(&mut hasher);
+    decision.proposal().hash(&mut hasher);
     for row in walled {
         row.worker.hash(&mut hasher);
         row.term.hash(&mut hasher);
         row.account.hash(&mut hasher);
         row.dispatch.hash(&mut hasher);
         row.generation.hash(&mut hasher);
-        serde_json::to_string(&row.verdict)
-            .unwrap_or_default()
-            .hash(&mut hasher);
+        row.verdict.proposal().hash(&mut hasher);
     }
     let mut logins: Vec<&(String, String)> = logins.iter().collect();
     logins.sort();
@@ -784,37 +788,10 @@ fn token_of(
 
 /// The plan, read off the situation and the ledger — nothing is asked of a
 /// provider here, and nothing moves.
-pub(crate) fn plan_with(host: &dyn Host, situation: Situation) -> SwitchPlan {
-    let Situation {
-        mode,
-        active,
-        mut gauges,
-        last_switch_ms,
-        failures,
-        logins,
-        owed,
-        waiting,
-        picked,
-        now_ms,
-    } = situation;
-    // The person's pick holds while it is still the default (t-78096).
-    let picked_at_ms = picked
-        .filter(|pick| active.as_deref() == Some(pick.account.as_str()))
-        .map(|pick| pick.at_ms);
-    let failed_recently: Vec<String> = failures
-        .into_iter()
-        .filter(|(_, at)| now_ms.saturating_sub(*at) < CLAUDE_ACCOUNT_AUTOSWITCH.cooldown_ms)
-        .map(|(id, _)| id)
-        .collect();
-    for gauge in &mut gauges {
-        if failed_recently.contains(&gauge.id) {
-            gauge.status = "error".to_string();
-        }
-    }
-    let cooldown_until_ms = last_switch_ms
-        .map(|at| at.saturating_add(CLAUDE_ACCOUNT_AUTOSWITCH.cooldown_ms))
-        .filter(|until| *until > now_ms);
-    let mut walled: Vec<WalledRow> = crate::orchestration::walled_claude_workers(host, now_ms)
+pub(crate) fn plan_with(host: &dyn Host, mut situation: Situation) -> SwitchPlan {
+    let owed = std::mem::take(&mut situation.owed);
+    let waiting = std::mem::take(&mut situation.waiting);
+    let walled = crate::orchestration::walled_claude_workers(host, situation.now_ms)
         .into_iter()
         .map(|one| WalledRow {
             account: host.pane_account(one.term),
@@ -828,6 +805,45 @@ pub(crate) fn plan_with(host: &dyn Host, situation: Situation) -> SwitchPlan {
             verdict: Decision::Stay { why: "off" },
         })
         .collect();
+    let mut plan = plan_of(situation, walled);
+    plan.panes = census(host, plan.active.as_deref(), &plan.walled, &owed, &waiting);
+    plan
+}
+
+/// The part of the plan that asks nothing of a pane: what the table makes of a
+/// provider's logins, and where each of the `walled` panes goes.
+pub(crate) fn plan_of(situation: Situation, mut walled: Vec<WalledRow>) -> SwitchPlan {
+    let Situation {
+        mode,
+        active,
+        mut gauges,
+        last_switch_ms,
+        failures,
+        logins,
+        owed: _,
+        waiting: _,
+        picked,
+        now_ms,
+    } = situation;
+    // The person's pick holds while it is still the default (t-78096).
+    let picked_at_ms = picked
+        .filter(|pick| active.as_deref() == Some(pick.account.as_str()))
+        .map(|pick| pick.at_ms);
+    let failed_recently: Vec<String> = failures
+        .into_iter()
+        .filter(|(_, at)| now_ms.saturating_sub(*at) < ACCOUNT_AUTOSWITCH.cooldown_ms)
+        .map(|(id, _)| id)
+        .collect();
+    // The account in use is no candidate: a refusal it met before it was
+    // chosen by hand says nothing about its own reading.
+    for gauge in &mut gauges {
+        if failed_recently.contains(&gauge.id) && active.as_deref() != Some(gauge.id.as_str()) {
+            gauge.status = "error".to_string();
+        }
+    }
+    let cooldown_until_ms = last_switch_ms
+        .map(|at| at.saturating_add(ACCOUNT_AUTOSWITCH.cooldown_ms))
+        .filter(|until| *until > now_ms);
     let decision = match (&active, mode.acts()) {
         (_, false) => Decision::Stay { why: "off" },
         (None, true) => Decision::Stay { why: "unknown" },
@@ -867,13 +883,12 @@ pub(crate) fn plan_with(host: &dyn Host, situation: Situation) -> SwitchPlan {
         }
     }
     let token = token_of(mode, active.as_deref(), &decision, &walled, &logins);
-    let panes = census(host, active.as_deref(), &walled, &owed, &waiting);
     let next = active.as_deref().and_then(|source| {
         best_candidate(
             source,
             &gauges,
             None,
-            CLAUDE_ACCOUNT_AUTOSWITCH.default_moves_at_percent,
+            ACCOUNT_AUTOSWITCH.default_moves_at_percent,
             now_ms,
         )
     });
@@ -885,7 +900,7 @@ pub(crate) fn plan_with(host: &dyn Host, situation: Situation) -> SwitchPlan {
         fitness: fitness_table(&gauges, now_ms),
         next,
         walled,
-        panes,
+        panes: Vec::new(),
         last_switch_ms,
         cooldown_until_ms,
         failed_recently,
@@ -1279,11 +1294,9 @@ fn replace_book(dir: &Path, book: &JournalBook) -> Result<(), String> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .remove(dir);
     if book.switches.is_empty() {
-        return remove_if_present(&journal_file(dir), "전환 일지를");
+        return account_store::remove_if_present(&journal_file(dir), "전환 일지를");
     }
-    let text = serde_json::to_string_pretty(book).map_err(|why| why.to_string())?;
-    durable_file::replace_bytes(&journal_file(dir), text.as_bytes())
-        .map(|_| ())
+    account_store::write(&journal_file(dir), book)
         .map_err(|why| format!("전환 일지를 적지 못했습니다: {why}"))
 }
 
@@ -1697,19 +1710,7 @@ pub(crate) fn apply_with(
     let began = Instant::now();
     reconcile(host, doors, now_ms);
     let plan = plan_with(host, doors.situation(now_ms)?);
-    if plan.token != token {
-        return Err("상황이 바뀌어 전환하지 않았습니다 — 다시 확인하세요".to_string());
-    }
-    match (by, plan.mode) {
-        (_, AutoSwitchMode::Off) => return Err("자동 전환이 꺼져 있습니다".to_string()),
-        ("auto", AutoSwitchMode::Ask) => {
-            return Err("물어보기 설정에서는 사람이 누를 때만 바꿉니다".to_string());
-        }
-        _ => {}
-    }
-    if !plan.acts() {
-        return Err("지금은 바꿀 계정이 없습니다".to_string());
-    }
+    plan.admits(token, by)?;
     let (reason, from, to) = match &plan.decision {
         Decision::Switch { from, reason, .. } => {
             (reason.word(), Some(from.clone()), plan.landing.clone())
@@ -1783,7 +1784,7 @@ pub(crate) fn apply_with(
             ));
             return Err(why);
         }
-        doors.selected(to.as_deref(), now_ms);
+        doors.selected(now_ms);
         // The default the person picked is no longer theirs (t-78096): the
         // account it moved to is the table's.
         if let Err(why) = remember_pick(&dir, None) {
@@ -2453,10 +2454,8 @@ pub(crate) fn follow_with(host: &dyn Host, doors: &dyn SwitchDoors, now_ms: i64)
     if owed_followers(&dir).is_empty() {
         return 0;
     }
-    let _line = match SWITCH_LINE.try_lock() {
-        Ok(held) => held,
-        Err(std::sync::TryLockError::Poisoned(held)) => held.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => return 0,
+    let Some(_line) = hold_unless_busy(&SWITCH_LINE) else {
+        return 0;
     };
     let mut book = match open_book(doors) {
         Ok(book) => book,
@@ -2863,7 +2862,7 @@ pub(crate) fn switch_by_person(
         }
         return Err(why);
     }
-    doors.selected(to, now_ms);
+    doors.selected(now_ms);
     journal.landed = true;
     keep_in(&mut book, &journal);
     if let Err(why) = write_book(&dir, &book) {
@@ -3073,6 +3072,19 @@ mod tests {
                 &[regenerated],
                 &logins
             )
+        );
+        // The next percent is not.
+        let near = |used_percent: u8| Decision::Switch {
+            from: "a".into(),
+            to: "b".into(),
+            reason: SwitchReason::NearLimit {
+                window: "session".into(),
+                used_percent,
+            },
+        };
+        assert_eq!(
+            token_of(AutoSwitchMode::Ask, Some("a"), &near(91), &[], &logins),
+            token_of(AutoSwitchMode::Ask, Some("a"), &near(96), &[], &logins)
         );
         // A pane the table stopped sending anywhere is another plan.
         let mut stayed = row("w-1", 7, Some("a"));
@@ -3648,7 +3660,7 @@ mod tests {
                 &source.id,
                 &[source.clone(), warm],
                 None,
-                CLAUDE_ACCOUNT_AUTOSWITCH.default_moves_at_percent,
+                ACCOUNT_AUTOSWITCH.default_moves_at_percent,
                 epoch_ms_now()
             ),
             None

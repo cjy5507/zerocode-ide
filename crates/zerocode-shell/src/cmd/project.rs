@@ -521,11 +521,12 @@ pub(crate) async fn open_lane(
     let worker = supervisor.clone();
     // The launch env every zo road takes — the routers connected in settings
     // ride it — through the one door, not an empty list of its own.
-    let env = crate::hooks::agent_launch_env(
+    let agent_env = crate::hooks::agent_launch_env(
         state.config_root(),
         state.local_data_root(),
         AgentKind::Zo.slug(),
     );
+    let config_root = state.config_root().to_path_buf();
     let OpenedZoPane {
         pty,
         addr,
@@ -533,6 +534,16 @@ pub(crate) async fn open_lane(
         token,
         observation,
     } = tauri::async_runtime::spawn_blocking(move || {
+        // The accounts chosen here, as every other launch of zo gets them: a lane
+        // opened without them ran on the machine's own Claude login. It still
+        // does where nobody has chosen one, or it would open signed out.
+        let store = accounts::read_store(&config_root);
+        let mut env = if zerocode_core::account::nothing_chosen(&store.accounts, &store.selection) {
+            Vec::new()
+        } else {
+            account_env_for(&config_root, AgentKind::Zo.slug())?
+        };
+        env.extend(agent_env);
         open_zo_pane_process(
             &worker,
             &cwd,

@@ -17191,16 +17191,6 @@ function toolDiffNode(edits, spoken = "") {
   return block;
 }
 
-/* A class that is set only when it changes — a poll that brings nothing must
- * leave the DOM untouched, and a same-value toggle still records a mutation. */
-function writeClass(node, name, on) {
-  if (node.classList.contains(name) !== on) node.classList.toggle(name, on);
-}
-
-function writeHidden(node, hidden) {
-  if (node.hidden !== hidden) node.hidden = hidden;
-}
-
 /* Dress a step's row from its turn — at birth and again when its result joins
  * (`holdHelperTurns` writes the result onto the call's own turn) or the run's
  * state turns. Every write is guarded, so a quiet poll costs no mutation. */

@@ -25,8 +25,9 @@ const { listen: listenToBackend } = window.__TAURI__.event;
  *    made outside a press. A focus, a blur, a change or a submit is trusted
  *    too when the page's own focus() or click() sets it off, so it is the
  *    person's only inside their event, or as a checkbox's change the hand of
- *    the click that flipped it (t-75431); a handler that saves on blur
- *    carries the hand that wrote what it saves;
+ *    the click that flipped it (t-75431), or as a drop-down's change: the
+ *    list is the browser's own, and only a pick in it fires one; a handler
+ *    that saves on blur carries the hand that wrote what it saves;
  *  - `agent` inside an agent's press in this window (shell-self-act.js), and
  *    for the rest of the flow it started, when the flow carries its hand;
  *  - `none` anywhere else: after an await that left the event behind, a
@@ -117,8 +118,9 @@ function handNow() {
   if (forwardedClick !== null && forwardedClick.event === event) return forwardedClick.hand;
   if (event.isTrusted && personMove(event)) return "person";
   const flipped = event.target;
-  if (event.isTrusted && (event.type === "change" || event.type === "input")
-    && flipped instanceof HTMLInputElement && (flipped.type === "checkbox" || flipped.type === "radio")
+  const changed = event.isTrusted && (event.type === "change" || event.type === "input");
+  if (changed && flipped instanceof HTMLSelectElement) return "person";
+  if (changed && flipped instanceof HTMLInputElement && (flipped.type === "checkbox" || flipped.type === "radio")
     && lastClick?.target === flipped) {
     return lastClick.hand;
   }

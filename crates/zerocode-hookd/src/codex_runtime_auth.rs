@@ -35,14 +35,16 @@ use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
+use zerocode_core::codex_account::{CodexIdentity, identity_from_auth};
 
 use crate::codex_mirror::Home;
 
 /// Codex's credential file, in either home.
 pub const AUTH_FILE: &str = "auth.json";
 
-/// The mirror-side record of what this module last wrote there.
-const PROVENANCE_FILE: &str = ".zerocode-auth-provenance";
+/// The mirror-side record of what was last written there. Public because the
+/// managed-account half of the window writes the same home.
+pub const PROVENANCE_FILE: &str = ".zerocode-auth-provenance";
 
 /// The inter-process lease held while a Codex mirror launch is prepared.
 ///
@@ -177,69 +179,9 @@ fn last_refresh(auth_json: &str) -> Option<i64> {
     let parsed: serde_json::Value = serde_json::from_str(auth_json).ok()?;
     match parsed.get("last_refresh")? {
         serde_json::Value::Number(number) => number.as_i64(),
-        serde_json::Value::String(text) => rfc3339_millis(text.trim()),
+        serde_json::Value::String(text) => zerocode_core::civil::epoch_ms_of_iso(text),
         _ => None,
     }
-}
-
-/// `YYYY-MM-DDThh:mm:ss(.frac)?(Z|±hh:mm)` → epoch millis.
-///
-/// Written here rather than pulled in as a crate because this file needs one
-/// comparison, not a calendar: Codex writes the stamp, this module only asks
-/// which of two is later. Days-from-civil is Hinnant's formula.
-fn rfc3339_millis(text: &str) -> Option<i64> {
-    // Split the UTC offset off the tail. The date's own dashes all sit
-    // before index 10, so an offset's `-` is the last one and past the `T`.
-    let (stamp, offset_minutes) = if let Some(head) = text.strip_suffix('Z') {
-        (head, 0i64)
-    } else if let Some((head, tail)) = text.rsplit_once('+') {
-        (head, offset_of(tail)?)
-    } else {
-        let at = text.rfind('-').filter(|&at| at > 10)?;
-        (&text[..at], -offset_of(&text[at + 1..])?)
-    };
-    let (date, time) = stamp.split_once(['T', 't'])?;
-    let mut ymd = date.split('-');
-    let year: i64 = ymd.next()?.parse().ok()?;
-    let month: i64 = ymd.next()?.parse().ok()?;
-    let day: i64 = ymd.next()?.parse().ok()?;
-    if ymd.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
-        return None;
-    }
-    let (clock, frac) = match time.split_once('.') {
-        Some((clock, frac)) => (clock, frac),
-        None => (time, ""),
-    };
-    let mut hms = clock.split(':');
-    let hour: i64 = hms.next()?.parse().ok()?;
-    let minute: i64 = hms.next()?.parse().ok()?;
-    let second: i64 = hms.next()?.parse().ok()?;
-    if hms.next().is_some() || hour > 23 || minute > 59 || second > 60 {
-        return None;
-    }
-    // Fractional seconds to millis: the first three digits, right-padded.
-    let millis: i64 = if frac.is_empty() {
-        0
-    } else {
-        let digits: String = frac.chars().take(3).collect();
-        if !digits.chars().all(|ch| ch.is_ascii_digit()) {
-            return None;
-        }
-        format!("{digits:0<3}").parse().ok()?
-    };
-    // Days from civil (Hinnant): epoch days for year/month/day.
-    let years = if month <= 2 { year - 1 } else { year };
-    let era = if years >= 0 { years } else { years - 399 } / 400;
-    let year_of_era = years - era * 400;
-    let day_of_year = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    let days = era * 146097 + day_of_era - 719468;
-    Some((((days * 24 + hour) * 60 + minute - offset_minutes) * 60 + second) * 1000 + millis)
-}
-
-fn offset_of(tail: &str) -> Option<i64> {
-    let (hours, minutes) = tail.split_once(':')?;
-    Some(hours.parse::<i64>().ok()? * 60 + minutes.parse::<i64>().ok()?)
 }
 
 /// Is `candidate` provably fresher than `baseline`? Unprovable is `false` —
@@ -258,12 +200,20 @@ pub fn monotonically_fresher(candidate: &str, baseline: &str) -> bool {
     }
 }
 
-/// Who this credential belongs to, as far as a comparison needs.
-///
-/// `tokens.account_id` when the login is OAuth; the API key itself when it is
-/// a key (equality is the identity there). `None` means "cannot tell", which
-/// every caller treats as NOT matching — the conservative reading.
-fn identity(auth_json: &str) -> Option<String> {
+/// Who a credential belongs to, as far as a comparison needs.
+enum Owner {
+    /// Whoever signed in to ChatGPT ([`CodexIdentity::same_login`]):
+    /// `tokens.account_id` alone is every member's of a workspace, and a
+    /// colleague signed in inside a pane must not land in the person's own
+    /// home.
+    Login(CodexIdentity),
+    /// An API key, whose equality is its identity.
+    Key(String),
+}
+
+/// The [`Owner`] of this credential. `None` means "cannot tell", which every
+/// caller treats as NOT matching — the conservative reading.
+fn owner(auth_json: &str) -> Option<Owner> {
     let parsed: serde_json::Value = serde_json::from_str(auth_json).ok()?;
     if let Some(account) = parsed
         .get("tokens")
@@ -271,21 +221,25 @@ fn identity(auth_json: &str) -> Option<String> {
         .and_then(serde_json::Value::as_str)
         .filter(|value| !value.is_empty())
     {
-        return Some(format!("account:{account}"));
+        return Some(Owner::Login(CodexIdentity {
+            provider_account_id: Some(account.to_string()),
+            ..identity_from_auth(auth_json).1
+        }));
     }
     parsed
         .get("OPENAI_API_KEY")
         .and_then(serde_json::Value::as_str)
         .filter(|value| !value.is_empty())
-        .map(|key| format!("key:{key}"))
+        .map(|key| Owner::Key(key.to_string()))
 }
 
 /// Are these two files the same login? Unknown on either side is NOT the same
 /// one — the conservative reading, and the guard that keeps one account's
 /// tokens out of another's home.
 pub fn same_identity(left: &str, right: &str) -> bool {
-    match (identity(left), identity(right)) {
-        (Some(mine), Some(theirs)) => mine == theirs,
+    match (owner(left), owner(right)) {
+        (Some(Owner::Login(mine)), Some(Owner::Login(theirs))) => mine.same_login(&theirs),
+        (Some(Owner::Key(mine)), Some(Owner::Key(theirs))) => mine == theirs,
         _ => false,
     }
 }
@@ -440,9 +394,9 @@ fn validate_system_home_target(mirror: &Home, system_home: &Path) -> std::io::Re
 ///
 /// `codex_install::launch_env_with_lock` keeps the lease alive through the
 /// child spawn. Calling [`sync`] from there would try to lock the same file a
-/// second time, so this private-to-the-crate entry point makes the lock's
-/// ownership explicit without weakening the public `sync` contract.
-pub(crate) fn sync_locked(
+/// second time, so this entry point takes the lease it is called under. So does
+/// a caller that must choose how long it waits for one ([`LeaseWait`]).
+pub fn sync_locked(
     _lock: &LaunchLock,
     mirror: &Home,
     system_home: &Path,
@@ -544,8 +498,18 @@ mod tests {
     const ACCOUNT_TWO: &str = "00000000-0000-0000-0000-000000000002";
 
     fn auth(account: &str, refreshed_at: i64) -> String {
+        auth_of("user-one", "dev@example.com", account, refreshed_at)
+    }
+
+    /// [`auth`] of the ChatGPT user `user`, whose address is `email`.
+    fn auth_of(user: &str, email: &str, account: &str, refreshed_at: i64) -> String {
+        let claims = serde_json::json!({
+            "email": email,
+            "https://api.openai.com/auth": { "chatgpt_user_id": user },
+        });
+        let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims.to_string());
         format!(
-            r#"{{"tokens":{{"account_id":"{account}","access_token":"eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ0ZXN0In0.c2lnbmF0dXJl","refresh_token":"rt-{refreshed_at}"}},"last_refresh":{refreshed_at}}}"#
+            r#"{{"tokens":{{"id_token":"e30.{claims}.c2ln","account_id":"{account}","access_token":"eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ0ZXN0In0.c2lnbmF0dXJl","refresh_token":"rt-{refreshed_at}"}},"last_refresh":{refreshed_at}}}"#
         )
     }
 
@@ -641,19 +605,38 @@ mod tests {
         std::fs::write(system.join(AUTH_FILE), auth(ACCOUNT_ONE, 100)).expect("login");
         sync(&mirror, &system).expect("seed");
 
-        // Codex refreshed in the pane: same account, fresher stamp.
-        std::fs::write(mirror.path().join(AUTH_FILE), auth(ACCOUNT_ONE, 300)).expect("rotate");
-        assert_eq!(
-            sync(&mirror, &system).expect("sync"),
-            AuthSync::SystemWrittenBack
-        );
-        assert_eq!(
-            std::fs::read_to_string(system.join(AUTH_FILE)).expect("read"),
+        // Codex refreshed in the pane: same account, fresher stamp. The second
+        // time its token carries the address the person has changed to.
+        for rotated in [
             auth(ACCOUNT_ONE, 300),
-            "the rotated tokens never reached the user's own home"
-        );
+            auth_of("user-one", "renamed@example.com", ACCOUNT_ONE, 500),
+        ] {
+            std::fs::write(mirror.path().join(AUTH_FILE), &rotated).expect("rotate");
+            assert_eq!(
+                sync(&mirror, &system).expect("sync"),
+                AuthSync::SystemWrittenBack
+            );
+            assert_eq!(
+                std::fs::read_to_string(system.join(AUTH_FILE)).expect("read"),
+                rotated,
+                "the rotated tokens never reached the user's own home"
+            );
+        }
         // And the next sync has nothing to do.
         assert_eq!(sync(&mirror, &system).expect("sync"), AuthSync::Unchanged);
+
+        // Now that the renewed login has come home, a colleague who signs in
+        // there takes the mirror as well.
+        let theirs = auth_of("user-two", "other@example.com", ACCOUNT_ONE, 600);
+        std::fs::write(system.join(AUTH_FILE), &theirs).expect("another login");
+        assert_eq!(
+            sync(&mirror, &system).expect("sync"),
+            AuthSync::MirrorRefreshed
+        );
+        assert_eq!(
+            std::fs::read_to_string(mirror.path().join(AUTH_FILE)).expect("read"),
+            theirs
+        );
     }
 
     /// Four worker summons can arrive on separate blocking tasks. The lease
@@ -776,19 +759,25 @@ mod tests {
         std::fs::write(system.join(AUTH_FILE), auth(ACCOUNT_ONE, 100)).expect("login");
         sync(&mirror, &system).expect("seed");
 
-        // Somebody signed into a DIFFERENT account inside the pane.
-        std::fs::write(mirror.path().join(AUTH_FILE), auth(ACCOUNT_TWO, 400)).expect("foreign");
-        assert_eq!(sync(&mirror, &system).expect("sync"), AuthSync::ForeignKept);
-        assert_eq!(
-            std::fs::read_to_string(system.join(AUTH_FILE)).expect("read"),
-            auth(ACCOUNT_ONE, 100),
-            "a foreign login hijacked the user's own home"
-        );
-        assert_eq!(
-            std::fs::read_to_string(mirror.path().join(AUTH_FILE)).expect("read"),
+        // Somebody signed into a DIFFERENT account inside the pane, or as a
+        // colleague in the same workspace, whose account id is the same.
+        for foreign in [
             auth(ACCOUNT_TWO, 400),
-            "the login somebody performed in the pane was destroyed"
-        );
+            auth_of("user-two", "colleague@example.com", ACCOUNT_ONE, 400),
+        ] {
+            std::fs::write(mirror.path().join(AUTH_FILE), &foreign).expect("foreign");
+            assert_eq!(sync(&mirror, &system).expect("sync"), AuthSync::ForeignKept);
+            assert_eq!(
+                std::fs::read_to_string(system.join(AUTH_FILE)).expect("read"),
+                auth(ACCOUNT_ONE, 100),
+                "a foreign login hijacked the user's own home"
+            );
+            assert_eq!(
+                std::fs::read_to_string(mirror.path().join(AUTH_FILE)).expect("read"),
+                foreign,
+                "the login somebody performed in the pane was destroyed"
+            );
+        }
 
         // Same account but STALER than the system copy: the source wins.
         std::fs::write(mirror.path().join(AUTH_FILE), auth(ACCOUNT_ONE, 50)).expect("stale");
@@ -1021,17 +1010,9 @@ mod tests {
             last_refresh(r#"{"last_refresh":"2026-08-14T01:00:00Z"}"#),
             Some(1786669200000)
         );
-        // The two offset spellings mean the same instant.
+        // As Codex writes it: chrono's stamp, to the nanosecond.
         assert_eq!(
-            rfc3339_millis("2026-08-14T02:00:00+01:00"),
-            Some(1786669200000)
-        );
-        assert_eq!(
-            rfc3339_millis("2026-08-13T22:30:00-02:30"),
-            Some(1786669200000)
-        );
-        assert_eq!(
-            rfc3339_millis("2026-08-14T01:00:00.250Z"),
+            last_refresh(r#"{"last_refresh":"2026-08-14T01:00:00.250901337Z"}"#),
             Some(1786669200250)
         );
         assert_eq!(last_refresh(r#"{"last_refresh":"soon"}"#), None);

@@ -153,6 +153,8 @@ pub(crate) const PERSON_ONLY_COMMANDS: &[&str] = &[
     "set_antigravity_usage_enabled",
     "set_antigravity_autoswitch_mode",
     "apply_antigravity_account_switch",
+    "set_claude_autoswitch_mode",
+    "claude_autoswitch_apply",
     "set_codex_autoswitch_mode",
     "apply_codex_account_switch",
     "remove_claude_account",
@@ -312,7 +314,7 @@ pub(crate) const AGENT_ALLOWED_SENSITIVE: &[&str] = &[
     "claude_account_usage",
     "claude_token_usage",
     "codex_account_list",
-    "codex_account_switch_plan",
+    "codex_account_usage",
     "codex_token_usage",
     "type_value_keys",
     "verify_claude_accounts",
@@ -381,7 +383,7 @@ pub(crate) const AGENT_ALLOWED_DESTRUCTIVE_NAMED: &[&str] = &[
 /// own pointer, touch or key and for the flow it started; `agent` inside an
 /// agent's press in this window and for the flow it started, whatever the
 /// person pressed meanwhile; `none` for a call outside any event that carries
-/// no flow's hand; `program` for the one road no hand starts
+/// no flow's hand; `program` for the roads no hand starts
 /// ([`PROGRAM_COMMANDS`]).
 pub(crate) const HAND_HEADER: &str = "zerocode-hand";
 
@@ -389,9 +391,16 @@ pub(crate) const HAND_HEADER: &str = "zerocode-hand";
 pub(crate) const PERSON_HAND: &str = "person";
 
 /// The person-only commands a road no hand starts still runs: the update
-/// clock's quiet download and its staging. A `program` call of any other
-/// person-only command is refused.
-const PROGRAM_COMMANDS: &[&str] = &["update_download", "update_install"];
+/// clock's quiet download and its staging, and the usage beat's account
+/// switches, which the plan refuses in every mode but the person's 자동. A
+/// `program` call of any other person-only command is refused.
+const PROGRAM_COMMANDS: &[&str] = &[
+    "update_download",
+    "update_install",
+    "claude_autoswitch_apply",
+    "apply_codex_account_switch",
+    "apply_antigravity_account_switch",
+];
 
 /// The refusal the window's invoke handler answers a command with, given the
 /// hand the call said made it: `None` for a command not on

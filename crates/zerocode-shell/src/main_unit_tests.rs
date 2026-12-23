@@ -14633,94 +14633,82 @@ fn an_env_line_is_parsed_at_the_door_and_refuses_what_it_cannot_read() {
         "a line past the cap was accepted"
     );
 }
-/// Only a logged-OUT verdict marks a row, and only the row it ran as.
+/// Only a reading that says the login is GONE marks its account's row, in
+/// both lists and on every beat.
 ///
-/// A scan that merely failed says nothing about anybody's credentials,
-/// and a snapshot with no owner on it belongs to no row — marking on
-/// either would put "로그인이 만료되었습니다" under an account that is
-/// perfectly fine (1-g15).
+/// A read that merely failed says nothing about anybody's credentials —
+/// marking on it would put "로그인이 만료되었습니다" under an account that is
+/// perfectly fine (1-g15). And the mark is each account's own: read off the
+/// bar's one snapshot it could name only the account in use, while an account
+/// nobody is using, whose CLI could not renew it, looked healthy in the list and
+/// in the bots window.
 #[test]
-fn only_a_logged_out_scan_marks_the_account_it_ran_as() {
-    let snapshot = |status: &str, account: Option<&str>| usage::ProviderUsage {
-        provider: "claude".to_string(),
-        session: None,
-        weekly: None,
-        fable_weekly: None,
-        monthly: None,
-        buckets: None,
-        updated_at: 0,
-        error: None,
-        status: status.to_string(),
-        failure_kind: None,
-        retry_at_ms: None,
-        plan_type: None,
-        reset_credits: None,
-        account: account.map(str::to_string),
-    };
-    let out = snapshot(usage::SIGNED_OUT_STATUS, Some("a2"));
-    assert_eq!(signed_out_account(Some(&out)), Some("a2"));
-    let broke = snapshot("error", Some("a2"));
-    assert_eq!(signed_out_account(Some(&broke)), None);
-    let ok = snapshot("ok", Some("a2"));
-    assert_eq!(signed_out_account(Some(&ok)), None);
-    let nameless = snapshot(usage::SIGNED_OUT_STATUS, None);
-    assert_eq!(signed_out_account(Some(&nameless)), None);
-    assert_eq!(signed_out_account(None), None);
-    // And the row is fed from it rather than from a literal.
-    let reporting = block_after(shipped_backend(), "fn accounts_report(");
-    assert!(
-        reporting.contains("signed_out_account(")
-            && reporting.contains("login_expired: expired.as_deref()"),
-        "the account rows stopped reading the scan's verdict:\n{reporting}"
-    );
+fn only_a_reading_that_says_the_login_is_gone_marks_its_account() {
+    for (status, gone) in [
+        (usage::SIGNED_OUT_STATUS, true),
+        (ACCOUNT_LOGIN_EXPIRED, true),
+        (ACCOUNT_LOGIN_REFUSED, false),
+        (ACCOUNT_READING_INVALID, false),
+        ("error", false),
+        ("ok", false),
+    ] {
+        let reading = claude_reading_failed(status, String::new(), None, None, None);
+        assert_eq!(says_login_is_gone(&reading), gone, "{status}");
+    }
+    for rows in [
+        "fn accounts_report(",
+        "fn codex_accounts_report(",
+        "fn antigravity_accounts_report(",
+        "fn claude_account_usage(",
+        "fn account_usage_report(",
+    ] {
+        assert!(
+            block_after(shipped_backend(), rows).contains(".is_some_and(says_login_is_gone)"),
+            "{rows} marks a login by a rule of its own"
+        );
+    }
 }
 
-/// A pushed account switch reaches every live zo pane exactly once, and
-/// reaches nothing else. A Claude or Codex pane has no such method on its
-/// wire; a session this window is no longer holding a channel for has no
-/// address to reach.
+/// A pushed account switch reaches every live zo exactly once — a lane too,
+/// and a pane whose `/new` moved it on from the session its channel was opened
+/// with — and reaches nothing else. A Claude or Codex pane has no such method
+/// on its wire; a session this window is no longer holding a channel for has
+/// no address to reach.
 #[test]
 fn an_account_switch_reaches_each_live_zo_pane_once_and_no_other_pane() {
-    let session = |id: &str| zerocode_core::ProviderSession {
-        key: zerocode_core::SessionKey::SessionId,
-        id: id.to_string(),
-        transcript_path: None,
-    };
     let kept =
         |addr: &str, bearer: &str| zo_channel_entry(addr.to_string(), Some(bearer.to_string()));
     let channels = HashMap::from([
-        ("zo-one".to_string(), kept("127.0.0.1:41001", "bearer-one")),
-        ("zo-two".to_string(), kept("127.0.0.1:41002", "bearer-two")),
+        ("zo-lane".to_string(), kept("127.0.0.1:41001", "bearer-one")),
+        ("zo-pane".to_string(), kept("127.0.0.1:41002", "bearer-two")),
         (
             "a-claude-pane".to_string(),
             kept("127.0.0.1:41003", "bearer-three"),
         ),
     ]);
-    let pane_sessions: HashMap<TermId, zerocode_core::ProviderSession> = HashMap::from([
-        (1, session("zo-one")),
-        (2, session("zo-two")),
-        // The same pane, reported twice — a restored pane and its
-        // adoption both land here, and the switch must still go out once.
-        (3, session("zo-two")),
-        (4, session("a-claude-pane")),
+    let owners = HashMap::from([
+        (
+            "zo-lane".to_string(),
+            ZoChannelOwner::Lane(LaneId::random()),
+        ),
+        ("zo-pane".to_string(), ZoChannelOwner::Term(2)),
+        ("a-claude-pane".to_string(), ZoChannelOwner::Term(4)),
         // A zo pane whose channel this window no longer holds.
-        (5, session("zo-detached")),
+        ("zo-detached".to_string(), ZoChannelOwner::Term(5)),
     ]);
     let agent_terms: HashMap<TermId, &'static str> = HashMap::from([
-        (1, AgentKind::Zo.slug()),
         (2, AgentKind::Zo.slug()),
-        (3, AgentKind::Zo.slug()),
         (4, AgentKind::Claude.slug()),
         (5, AgentKind::Zo.slug()),
     ]);
 
-    let targets = zo_channel_targets(&channels, &pane_sessions, &agent_terms, None);
+    let targets = zo_channel_targets(&channels, &owners, &agent_terms, None);
 
     assert_eq!(
         targets,
         vec![
-            ("zo-one".to_string(), kept("127.0.0.1:41001", "bearer-one")),
-            ("zo-two".to_string(), kept("127.0.0.1:41002", "bearer-two")),
+            ("zo-lane".to_string(), kept("127.0.0.1:41001", "bearer-one")),
+            ("zo-pane".to_string(), kept("127.0.0.1:41002", "bearer-two")),
         ],
         "the switch went to the wrong panes, or without their own bearers"
     );
@@ -15004,13 +14992,9 @@ mod zo_channel_bearer {
             "session-typed-into-a-shell".to_string(),
             zo_channel_entry(addr, Some(OWN.to_string())),
         )]);
-        let pane_sessions: HashMap<TermId, zerocode_core::ProviderSession> = HashMap::from([(
-            7,
-            zerocode_core::ProviderSession {
-                key: zerocode_core::SessionKey::SessionId,
-                id: "session-typed-into-a-shell".to_string(),
-                transcript_path: None,
-            },
+        let owners = HashMap::from([(
+            "session-typed-into-a-shell".to_string(),
+            ZoChannelOwner::Term(7),
         )]);
         let agent_terms: HashMap<TermId, &'static str> = HashMap::from([(7, AgentKind::Zo.slug())]);
         let window = window();
@@ -15021,7 +15005,7 @@ mod zo_channel_bearer {
             Some(Path::new("/data/runtime/codex")),
         );
 
-        let targets = zo_channel_targets(&channels, &pane_sessions, &agent_terms, Some(&window));
+        let targets = zo_channel_targets(&channels, &owners, &agent_terms, Some(&window));
         let taken = broadcast_auth_reload(&targets, &params, reload_on);
 
         assert_eq!(taken, 1, "the zo typed into a shell refused the switch");
@@ -17115,10 +17099,16 @@ fn a_restored_zo_pane_reopens_its_private_channel() {
     );
     // A Cmd+N lane is a zo launch like any other: it takes the launch env
     // through the one door, or the routers connected in settings are keyless
-    // there while the same model works in a launcher-opened zo tab.
+    // there while the same model works in a launcher-opened zo tab. The chosen
+    // accounts come through theirs, or it runs as the machine's own login.
     assert!(
         lane.contains("hooks::agent_launch_env("),
         "a zo lane opened with Cmd+N gets no router keys (and no agent launch env):\n{lane}"
+    );
+    assert!(
+        lane.contains("account_env_for(") && lane.contains("nothing_chosen("),
+        "a zo lane opened with Cmd+N does not run as the chosen account, or opens signed out \
+         where nobody has chosen one:\n{lane}"
     );
 
     // The socket-pane road is the row's answer (t-3994): the door asks
@@ -24554,6 +24544,13 @@ fn update_prefs_row_defaults_patches_and_normalizes() {
     let mut document = SettingsDocument::default();
     document.update.skipped_version = Some("nope".into());
     assert_eq!(document.normalized().update.skipped_version, None);
+    // The address of a sign-in this window no longer has goes with the write.
+    let retired = SettingsDocument {
+        google_account_email: "dev@example.com".into(),
+        ..SettingsDocument::default()
+    };
+    let written = serde_json::to_value(retired.normalized()).unwrap();
+    assert_eq!(written.get("google_account_email"), None);
 
     let spec = serde_json::to_value(UpdateSpec::default()).unwrap();
     assert_eq!(
@@ -33687,9 +33684,10 @@ mod dock_launched_usage_probes {
     /// A process of its own because the `PATH` under test is the process's:
     /// this test binary inherited the developer's, which has the real `claude`
     /// on it, and Rust 2024 will not let a threaded test rewrite its own.
-    /// Nothing in the stand-in reaches the network or a real login: its config
-    /// root and its `HOME` are empty directories, so both OAuth reads find no
-    /// credentials and fall through to the terminal road under test.
+    /// Nothing in the stand-in reaches the network or a real login: its `HOME`
+    /// is an empty directory and its config root holds one Codex account, made
+    /// with a key, so both OAuth reads find no token to send and fall through
+    /// to the terminal road under test.
     fn scan_in_a_dock_launched_window(
         provider: &str,
         screen: &str,
@@ -33714,15 +33712,8 @@ mod dock_launched_usage_probes {
                 screen_file.display()
             ),
         );
-        // Codex is asked only once a login is on disk; an empty one has no
-        // token for its OAuth road to send.
-        let codex_home = home.join(".codex");
-        std::fs::create_dir_all(&codex_home).expect("make the Codex home");
-        std::fs::write(
-            codex_home.join(zerocode_core::codex_account::AUTH_FILE),
-            "{}",
-        )
-        .expect("write an empty Codex login");
+        // Codex is asked only once a login is on disk.
+        crate::hooks::tests::select_a_managed_codex_account(&config);
         // The login shell the window asks for its PATH (`shell_path`): the
         // CLI's directory in front of the system's, as an installer leaves it.
         let shell = root.path().join("login-shell");
@@ -46234,9 +46225,13 @@ mod bot_turns {
 }
 
 mod bots_shared_context {
-    use crate::cmd::bots::{collect_codex_options, collect_providers, collect_zo_oauth_entries};
-    use crate::usage_runtime::{CodexAccountRow, CodexAccountsReport};
+    use crate::cmd::bots::{
+        BotAccountOption, collect_account_options, collect_codex_options, collect_providers,
+        collect_zo_oauth_entries,
+    };
+    use crate::usage_runtime::{AccountRow, AccountsReport, CodexAccountRow, CodexAccountsReport};
     use zerocode_core::bots::{BotProvider, BotWireKind};
+    use zerocode_core::provider_profile::ProfileSummary;
 
     #[test]
     fn codex_options_follow_the_selected_login() {
@@ -46246,13 +46241,13 @@ mod bots_shared_context {
                 label: "Acme".to_string(),
                 email: None,
                 workspace_label: None,
-                added_at: 0,
                 signed_in: true,
                 login_expired: false,
             }],
             active: None,
             system_label: Some("dev@example.com".to_string()),
             system_kind: Some("oauth"),
+            system_home: "~/.codex".to_string(),
             can_add: true,
         };
         let options = collect_codex_options(&report);
@@ -46320,12 +46315,9 @@ mod bots_shared_context {
         assert!(providers.iter().all(|meta| meta.runnable));
     }
 
-    #[test]
-    fn bots_provider_metadata_matches_system_login_rows() {
-        use crate::cmd::bots::collect_account_options;
-        use crate::usage_runtime::{AccountRow, AccountsReport};
-        use zerocode_core::provider_profile::ProfileSummary;
-
+    /// What the bot form offers for one saved login of each provider that has
+    /// them.
+    fn one_saved_login_each(login_expired: bool) -> Vec<BotAccountOption> {
         let claude = AccountsReport {
             accounts: vec![AccountRow {
                 id: "profile-claude".to_string(),
@@ -46337,33 +46329,61 @@ mod bots_shared_context {
                 organization_type: None,
                 plan_display_name: None,
                 pending: None,
-                added_at: 0,
                 signed_in: true,
-                login_expired: false,
+                login_expired,
             }],
             active: None,
+            nothing_chosen: false,
+            system_label: None,
             can_add: true,
             switch_unrecorded: None,
             switched: None,
         };
         let codex = CodexAccountsReport {
-            accounts: vec![],
+            accounts: vec![CodexAccountRow {
+                id: "profile-codex".to_string(),
+                label: String::new(),
+                email: None,
+                workspace_label: None,
+                signed_in: true,
+                login_expired,
+            }],
             active: None,
             system_label: None,
             system_kind: Some("oauth"),
+            system_home: "~/.codex".to_string(),
             can_add: true,
         };
         let antigravity = ProfileSummary {
             id: "profile-antigravity".to_string(),
             email: None,
             label: None,
-            provider_account_id: None,
             signed_in: true,
+            login_expired,
             active: true,
-            created_at: 0,
-            updated_at: 0,
         };
-        let accounts = collect_account_options(&claude, &codex, &[antigravity]);
+        collect_account_options(&claude, &codex, &[antigravity])
+    }
+
+    /// The form offered an Antigravity login that was gone as one to run on:
+    /// the other two providers' rows said so, and its row had no such word.
+    #[test]
+    fn a_saved_login_that_is_gone_is_offered_as_gone_by_every_provider() {
+        for login_expired in [false, true] {
+            let saved: Vec<_> = one_saved_login_each(login_expired)
+                .into_iter()
+                .filter(|option| !option.is_system)
+                .collect();
+            assert_eq!(saved.len(), 3);
+            for option in saved {
+                assert_eq!(option.signed_in, !login_expired, "{:?}", option.provider);
+            }
+        }
+    }
+
+    #[test]
+    fn bots_provider_metadata_matches_system_login_rows() {
+        let accounts = one_saved_login_each(false);
         let providers = collect_providers();
         for meta in providers {
             let rows: Vec<_> = accounts
@@ -48409,7 +48429,7 @@ mod live_account_switch_tests {
     fn account_switch_callers_and_pane_lifecycle_hooks_are_wired() {
         let usage_cmd = include_str!("cmd/usage.rs");
         for fn_sig in [
-            "pub(crate) async fn select_antigravity_account(",
+            "fn antigravity_account_switched(",
             "fn codex_account_switched(",
             "async fn person_switched(",
         ] {
@@ -48419,23 +48439,69 @@ mod live_account_switch_tests {
                 "{fn_sig} must notify live_account_switch::on_account_switched:\n{body}"
             );
         }
-        for fn_sig in [
-            "pub(crate) fn codex_usage(",
-            "pub(crate) async fn select_codex_account(",
-            "pub(crate) fn apply_codex_account_switch(",
+        for (tells, fn_sigs) in [
+            (
+                "codex_account_switched(",
+                [
+                    "pub(crate) fn codex_usage(",
+                    "pub(crate) async fn select_codex_account(",
+                    "pub(crate) fn apply_codex_account_switch(",
+                ]
+                .as_slice(),
+            ),
+            (
+                "antigravity_account_switched(",
+                [
+                    "fn antigravity_login_saved(",
+                    "pub(crate) async fn select_antigravity_account(",
+                    "pub(crate) fn apply_antigravity_account_switch(",
+                ]
+                .as_slice(),
+            ),
+            (
+                "antigravity_login_saved(",
+                [
+                    "pub(crate) async fn antigravity_save_current_account(",
+                    "pub(crate) async fn antigravity_login_start(",
+                ]
+                .as_slice(),
+            ),
+        ] {
+            for fn_sig in fn_sigs {
+                let body = block_after(usage_cmd, fn_sig);
+                assert!(
+                    body.contains(tells),
+                    "{fn_sig} must notify {tells}:\n{body}"
+                );
+            }
+        }
+        // A login the person put in the slot is their pick, whichever way it got
+        // there, and the reading kept under its row was of the login before it.
+        for (fn_sig, kept) in [
+            ("fn antigravity_picked(", "write_pick("),
+            (
+                "pub(crate) async fn select_antigravity_account(",
+                "antigravity_picked(",
+            ),
+            ("fn antigravity_login_saved(", "antigravity_picked("),
+            ("fn antigravity_login_saved(", "forget_account_reading("),
+            // The same account signed in again is no switch to the open panes.
+            ("fn antigravity_login_saved(", "if saved.switched {"),
         ] {
             let body = block_after(usage_cmd, fn_sig);
             assert!(
-                body.contains("codex_account_switched("),
-                "{fn_sig} must notify codex_account_switched:\n{body}"
+                body.contains(kept),
+                "{fn_sig} no longer calls {kept}:\n{body}"
             );
         }
-
-        let usage_rt = include_str!("usage_runtime.rs");
-        let apply_agy = block_after(usage_rt, "pub(super) fn apply_antigravity_account_switch(");
+        // Telling the open panes has no time limit, so the bots' slot is let go
+        // before it.
+        let applying = block_after(usage_cmd, "pub(crate) fn apply_antigravity_account_switch(");
         assert!(
-            apply_agy.contains("live_account_switch::on_account_switched("),
-            "apply_antigravity_account_switch must notify live_account_switch::on_account_switched"
+            applying
+                .split_once("drop(turn);")
+                .is_some_and(|(_, after)| after.contains("antigravity_account_switched(")),
+            "a pane that does not answer holds every Antigravity bot:\n{applying}"
         );
 
         let pane_rt = include_str!("pane_runtime.rs");
@@ -48497,14 +48563,6 @@ mod live_account_switch_tests {
             live_src.contains("forget_term_state(")
                 && live_src.contains("announce_retired_terminal("),
             "live_account_switch.rs must retire failed relaunches cleanly"
-        );
-
-        let usage_rt = include_str!("usage_runtime.rs");
-        let auto_report = block_after(usage_rt, "pub(super) fn antigravity_account_usage_report(");
-        assert!(
-            auto_report.contains("live_account_switch::on_account_switched(")
-                && !auto_report.contains("announce_google_login("),
-            "Google auto-switch must route through live_account_switch::on_account_switched"
         );
 
         let wire_src = include_str!("wire_runtime.rs");

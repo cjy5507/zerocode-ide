@@ -291,6 +291,9 @@ pub(crate) fn refusal_with_evidence(reason: &str, snapshot: &AgentReadinessSnaps
 /// The facts a probe reads from the machine rather than from the account
 /// stores, named so a test can hand it a machine of its own.
 pub(crate) struct Witnesses<'a> {
+    /// The file the machine's own Claude login is named in, or `None` where
+    /// there is none to read.
+    pub(crate) claude_system_config: Option<PathBuf>,
     /// The machine's own Codex home (`~/.codex`), or `None` where there is
     /// none to read.
     pub(crate) codex_system_home: Option<PathBuf>,
@@ -328,6 +331,7 @@ fn probe(agent: &str, presence: Option<&AgentPresence>, now_ms: i64) -> AgentRea
     };
     let env_set = |name: &str| std::env::var_os(name).is_some_and(|value| !value.is_empty());
     let witnesses = Witnesses {
+        claude_system_config: accounts::system_config(),
         codex_system_home: codex_accounts::system_home(),
         gh_connected: &gh_connected,
         env_set: &env_set,
@@ -459,7 +463,7 @@ fn anthropic_witness(
             }
             (state, words)
         }
-        accounts::LoginLook::System(home) => {
+        accounts::LoginLook::System => {
             if let Some(name) = OVERRIDING_AUTH_VARS
                 .iter()
                 .find(|name| (witnesses.env_set)(name))
@@ -469,9 +473,9 @@ fn anthropic_witness(
                     format!("anthropic: {name} in the environment (system login)"),
                 );
             }
-            match home {
-                Some(home) => {
-                    let named = accounts::signed_in(&home);
+            match &witnesses.claude_system_config {
+                Some(file) => {
+                    let named = accounts::identity_at(file).is_some();
                     (
                         if named {
                             AuthState::Authorized
@@ -516,8 +520,8 @@ fn openai_witness(
                 AuthKind::None => "none",
             };
             let whose = match whose {
-                codex_accounts::CodexHomeKind::Account => "account home",
-                codex_accounts::CodexHomeKind::System => "~/.codex",
+                codex_accounts::CodexHomeKind::Account => "account home".to_string(),
+                codex_accounts::CodexHomeKind::System => codex_accounts::system_home_label(),
             };
             (
                 if matches!(kind, AuthKind::None) {
@@ -605,6 +609,7 @@ mod tests {
         env: &'a dyn Fn(&str) -> bool,
     ) -> Witnesses<'a> {
         Witnesses {
+            claude_system_config: None,
             codex_system_home,
             gh_connected: gh,
             env_set: env,
@@ -690,13 +695,24 @@ mod tests {
         accounts::use_system_default(config.path()).expect("system default");
         let (_machine, path) = machine(&["claude"]);
 
-        // Under test the person's own home is deliberately unreadable
-        // (`accounts::external_runtime_home`), so nobody is accused.
-        let quiet = quiet_witnesses(None, &nobody_answers, &nothing_set);
+        // No file to read accuses nobody.
+        let mut quiet = quiet_witnesses(None, &nobody_answers, &nothing_set);
         let unread = observe(config.path(), "claude", Some(&path), &quiet);
         assert_eq!(unread.auth, AuthState::Unknown, "{unread:?}");
         assert_eq!(unread.evidence, "anthropic: system login, no home to read");
         assert!(!unread.evidence.contains("keychain"));
+
+        let home = tempfile::tempdir().expect("the person's home");
+        quiet.claude_system_config = Some(home.path().join(".claude.json"));
+        let signed_out = observe(config.path(), "claude", Some(&path), &quiet);
+        assert_eq!(signed_out.auth, AuthState::Unauthorized, "{signed_out:?}");
+        name_an_account(home.path());
+        let named = observe(config.path(), "claude", Some(&path), &quiet);
+        assert_eq!(named.auth, AuthState::Authorized, "{named:?}");
+        assert_eq!(
+            named.evidence,
+            "anthropic: identity file names an account (system login)"
+        );
 
         let keyed = |name: &str| name == "ANTHROPIC_API_KEY";
         let witnesses = quiet_witnesses(None, &nobody_answers, &keyed);

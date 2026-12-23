@@ -603,16 +603,24 @@ fn an_agents_call_is_refused_however_late_it_comes() {
 }
 
 /// The program road runs only its own commands: the update clock's quiet
-/// download and staging, never an answer, a merge or a credential.
+/// download and staging, and the usage beat's switch the person's 자동 asked
+/// for — never an answer, a merge or a credential.
 #[test]
-fn the_program_road_runs_only_the_update_download() {
+fn the_program_road_runs_only_what_no_hand_starts() {
     use super::{PERSON_ONLY_COMMANDS, person_only};
 
     for command in PERSON_ONLY_COMMANDS {
         let ran = person_only(command, Some("program")).is_ok();
         assert_eq!(
             ran,
-            ["update_download", "update_install"].contains(command),
+            [
+                "update_download",
+                "update_install",
+                "claude_autoswitch_apply",
+                "apply_codex_account_switch",
+                "apply_antigravity_account_switch",
+            ]
+            .contains(command),
             "{command} for the program road"
         );
     }

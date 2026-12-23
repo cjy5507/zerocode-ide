@@ -266,36 +266,23 @@ pub(crate) fn set_claude_remote_control(
 }
 
 /// Whether the window may switch the Claude account by itself (t-7538).
-/// Refused for a word the table does not hold, so the file never carries
-/// one the beat cannot read.
 #[tauri::command(async)]
 pub(crate) fn set_claude_autoswitch_mode(
     app: AppHandle,
     webview: tauri::Webview,
     state: State<'_, AppState>,
-    mode: String,
+    mode: zerocode_core::account_autoswitch::AutoSwitchMode,
 ) -> Result<SettingsSnapshot, String> {
-    let mode = zerocode_core::account_autoswitch::AutoSwitchMode::of(&mode)
-        .ok_or_else(|| format!("{mode}는 이 창이 아는 자동 전환 낱말이 아닙니다 (off|ask|auto)"))?;
     commit_setting(
         &app,
         &webview,
         &state,
         &[setting_key::CLAUDE_AUTOSWITCH_MODE],
-        move |settings| {
+        |settings| {
             settings.claude_autoswitch_mode = mode;
             Ok(())
         },
     )
-}
-
-#[tauri::command(async)]
-pub(crate) fn claude_autoswitch_mode(
-    state: State<'_, AppState>,
-) -> Result<zerocode_core::account_autoswitch::AutoSwitchMode, String> {
-    Ok(load_settings(state.settings())?
-        .document
-        .claude_autoswitch_mode)
 }
 
 /// What the window has counted, for the settings card (t-26583): the launch

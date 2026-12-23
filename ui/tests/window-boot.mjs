@@ -1553,21 +1553,16 @@ const stubBackend = ({ boot, pollers }) => {
     // the button's three states.
     claude_accounts: () => window.__ACCOUNTS__ ?? { accounts: [], can_add: true },
     antigravity_accounts: () => window.__ANTIGRAVITY_ACCOUNTS__ ?? {
-      isolation: "native_slot_swap",
       accounts: [],
-      active: null,
       current: { signed_in: false, unread: false, email: null, account_id: null, saved: false },
       can_add: true,
-      usage_enabled: Boolean(window.__ANTIGRAVITY_USAGE_ENABLED__),
-      autoswitch_mode: window.__ANTIGRAVITY_AUTOSWITCH_MODE__ ?? "ask",
-      vault_error: null,
     },
     antigravity_account_usage: () => window.__ANTIGRAVITY_ACCOUNT_USAGE__ ?? {
       accounts: [],
       plan: {
         mode: window.__ANTIGRAVITY_AUTOSWITCH_MODE__ ?? "ask",
         active: window.__ANTIGRAVITY_ACCOUNTS__?.active ?? null,
-        decision: { kind: "stay", why: "only_one" },
+        decision: { kind: "stay", why: "alone" },
         fitness: [],
         next: null,
         last_switch_ms: null,
@@ -1576,61 +1571,28 @@ const stubBackend = ({ boot, pollers }) => {
         token: "",
         now_ms: Date.now(),
       },
+      sent: 0,
       fetching: false,
-      usage_enabled: Boolean(window.__ANTIGRAVITY_USAGE_ENABLED__),
     },
-    antigravity_save_current_account: () => window.__ANTIGRAVITY_ACCOUNTS__ ?? {
-      isolation: "native_slot_swap",
-      accounts: [],
-      active: null,
-      current: { signed_in: false, unread: false, email: null, account_id: null, saved: false },
-      can_add: true,
-      usage_enabled: Boolean(window.__ANTIGRAVITY_USAGE_ENABLED__),
-      autoswitch_mode: window.__ANTIGRAVITY_AUTOSWITCH_MODE__ ?? "ask",
-      vault_error: null,
-    },
+    antigravity_save_current_account: () => answers.antigravity_accounts(),
     select_antigravity_account: (args) => {
-      const held = window.__ANTIGRAVITY_ACCOUNTS__ ?? {
-        isolation: "native_slot_swap",
-        accounts: [],
-        active: null,
-        current: { signed_in: false, unread: false, email: null, account_id: null, saved: false },
-        can_add: true,
-        usage_enabled: Boolean(window.__ANTIGRAVITY_USAGE_ENABLED__),
-        autoswitch_mode: window.__ANTIGRAVITY_AUTOSWITCH_MODE__ ?? "ask",
-        vault_error: null,
-      };
-      window.__ANTIGRAVITY_ACCOUNTS__ = { ...held, active: args.id };
+      window.__ANTIGRAVITY_ACCOUNTS__ = { ...answers.antigravity_accounts(), active: args.id };
       return window.__ANTIGRAVITY_ACCOUNTS__;
     },
     remove_antigravity_account: (args) => {
-      const held = window.__ANTIGRAVITY_ACCOUNTS__ ?? { accounts: [], active: null };
-      const accounts = (held.accounts ?? []).filter((row) => row.id !== args.id);
-      const active = held.active === args.id ? (accounts[0]?.id ?? null) : held.active;
-      window.__ANTIGRAVITY_ACCOUNTS__ = { ...held, accounts, active };
+      const held = answers.antigravity_accounts();
+      window.__ANTIGRAVITY_ACCOUNTS__ = {
+        ...held,
+        accounts: held.accounts.filter((row) => row.id !== args.id),
+        active: held.active === args.id ? undefined : held.active,
+      };
       return window.__ANTIGRAVITY_ACCOUNTS__;
     },
     antigravity_login_status: () => window.__ANTIGRAVITY_LOGIN__ ?? { phase: "idle" },
     antigravity_login_start: () => ({ phase: "starting", flow_id: "ag-flow-fixture" }),
     antigravity_login_complete: () => ({ phase: "verifying", flow_id: "ag-flow-fixture" }),
     antigravity_login_cancel: () => ({ phase: "cancelled" }),
-    apply_antigravity_account_switch: () => window.__ANTIGRAVITY_ACCOUNT_USAGE__ ?? {
-      accounts: [],
-      plan: {
-        mode: window.__ANTIGRAVITY_AUTOSWITCH_MODE__ ?? "ask",
-        active: window.__ANTIGRAVITY_ACCOUNTS__?.active ?? null,
-        decision: { kind: "stay", why: "only_one" },
-        fitness: [],
-        next: null,
-        last_switch_ms: null,
-        cooldown_until_ms: null,
-        picked_at_ms: null,
-        token: "",
-        now_ms: Date.now(),
-      },
-      fetching: false,
-      usage_enabled: Boolean(window.__ANTIGRAVITY_USAGE_ENABLED__),
-    },
+    apply_antigravity_account_switch: () => null,
     /* 링크가 될 수 있는지 묻는 문. 기본은 「다 있다」 — 이 하네스의 화면들은
      * 존재하지 않는 파일 이름을 예시로 쓰는 곳이 아니고, 없는 것으로 답하면
      * 링크에 대한 모든 단면이 링크의 부재를 재게 된다. 없는 경우는 그것을 재는
@@ -1675,10 +1637,10 @@ const stubBackend = ({ boot, pollers }) => {
     // and one difference that is the point of the surface: `active: null` is a
     // real state here — the machine's own `~/.codex` login — so the mock has to
     // be able to be in it.
-    codex_account_list: () => window.__CODEX_ACCOUNTS__ ?? { accounts: [], can_add: true },
-    add_codex_account: () => window.__CODEX_ACCOUNTS__ ?? { accounts: [], can_add: true },
-    relogin_codex_login: () => window.__CODEX_ACCOUNTS__ ?? { accounts: [], can_add: true },
-    logout_codex_login: () => window.__CODEX_ACCOUNTS__ ?? { accounts: [], can_add: true },
+    codex_account_list: () => window.__CODEX_ACCOUNTS__ ?? { accounts: [], system_home: "~/.codex", can_add: true },
+    add_codex_account: () => window.__CODEX_ACCOUNTS__ ?? { accounts: [], system_home: "~/.codex", can_add: true },
+    relogin_codex_login: () => window.__CODEX_ACCOUNTS__ ?? { accounts: [], system_home: "~/.codex", can_add: true },
+    logout_codex_login: () => window.__CODEX_ACCOUNTS__ ?? { accounts: [], system_home: "~/.codex", can_add: true },
     select_codex_account: (args) => {
       window.__CODEX_ACCOUNTS__ = { ...window.__CODEX_ACCOUNTS__, active: args.id ?? undefined };
       return window.__CODEX_ACCOUNTS__;
@@ -1688,18 +1650,31 @@ const stubBackend = ({ boot, pollers }) => {
       window.__CODEX_ACCOUNTS__ = { ...window.__CODEX_ACCOUNTS__, accounts: left, active: undefined };
       return window.__CODEX_ACCOUNTS__;
     },
-    codex_account_switch_plan: () => window.__CODEX_SWITCH_PLAN__ ?? {
-      mode: window.__CODEX_AUTOSWITCH_MODE__ ?? "ask",
-      active: window.__CODEX_ACCOUNTS__?.active ?? null,
-      decision: { kind: "stay", why: "alone" },
-      fitness: [],
-      next: null,
-      last_switch_ms: null,
-      cooldown_until_ms: null,
-      picked_at_ms: null,
-      token: "codex-fixture-token",
-      now_ms: Date.now(),
-    },
+    // Each account's own last reading and the plan made from them. A suite
+    // hands the plan over as `window.__CODEX_SWITCH_PLAN__` and the readings,
+    // by account id, as `window.__CODEX_ACCOUNT_USAGE__`.
+    codex_account_usage: () => ({
+      accounts: (window.__CODEX_ACCOUNTS__?.accounts ?? []).map((row) => ({
+        id: row.id,
+        active: row.id === window.__CODEX_ACCOUNTS__.active,
+        usage: window.__CODEX_ACCOUNT_USAGE__?.[row.id] ?? null,
+        fetching: false,
+      })),
+      plan: window.__CODEX_SWITCH_PLAN__ ?? {
+        mode: window.__CODEX_AUTOSWITCH_MODE__ ?? "ask",
+        active: window.__CODEX_ACCOUNTS__?.active ?? null,
+        decision: { kind: "stay", why: "alone" },
+        fitness: [],
+        next: null,
+        last_switch_ms: null,
+        cooldown_until_ms: null,
+        picked_at_ms: null,
+        token: "codex-fixture-token",
+        now_ms: Date.now(),
+      },
+      sent: 0,
+      fetching: false,
+    }),
     set_codex_autoswitch_mode: (args) => {
       if (!["off", "ask", "auto"].includes(args?.mode)) {
         throw new Error(`${args?.mode}는 이 창이 아는 자동 전환 낱말이 아닙니다 (off|ask|auto)`);
@@ -1911,7 +1886,6 @@ const stubBackend = ({ boot, pollers }) => {
         total_ms: 4,
       };
     },
-    claude_autoswitch_mode: () => window.__AUTOSWITCH_MODE__ ?? "ask",
     set_claude_autoswitch_mode: (args) => {
       window.__AUTOSWITCH_MODE__ = args.mode;
       return { revision: 1, claude_autoswitch_mode: args.mode };

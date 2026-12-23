@@ -26,19 +26,24 @@
 //!    config is a Codex that has lost the person's settings, which is the same
 //!    failure the Claude half had with onboarding.
 //!
-//! This module is the pure part: identity out of an `auth.json`, and the
-//! environment an account resolves to. The directories, the login subprocess
-//! and the storage are the shell's. **No credential is ever read for anything
-//! but the name** — the access and refresh tokens are not parsed, not kept, and
-//! not returned.
+//! This module is the pure part: identity out of an `auth.json`, and which
+//! account is chosen. The directories, the login subprocess, the launch's
+//! environment and the storage are the shell's. **No credential is ever read
+//! for anything but the name** — the access and refresh tokens are not parsed,
+//! not kept, and not returned.
 
 use serde::{Deserialize, Serialize};
+
+use crate::account::{login_label, tidy, token_claims};
 
 /// The variable that decides which home the Codex CLI uses.
 pub const HOME_VAR: &str = "CODEX_HOME";
 
 /// The file the CLI writes its login into, inside that home.
 pub const AUTH_FILE: &str = "auth.json";
+
+/// What that file's `auth_mode` says of a ChatGPT sign-in.
+const CHATGPT_AUTH_MODE: &str = "chatgpt";
 
 /// Where the window remembers the accounts it holds and which one is chosen —
 /// one file in the app's data folder ([`crate::app::IDENTIFIER`]).
@@ -81,100 +86,49 @@ pub struct CodexIdentity {
     /// `chatgpt_account_id` claim).
     #[serde(default)]
     pub provider_account_id: Option<String>,
+    /// The user the token was made for (`chatgpt_user_id`, as the CLI reads it).
+    #[serde(default)]
+    pub user_id: Option<String>,
     /// The workspace's display name, when the token names one.
     #[serde(default)]
     pub workspace_label: Option<String>,
 }
 
+/// Which login this is, for telling two apart: the ChatGPT account it works in
+/// and the address of who signed in. Every member of a workspace has its one
+/// account id, and a person has one address in all their workspaces. `None` is
+/// a key, which names nobody.
+pub fn login_id(account_id: Option<&str>, email: Option<&str>) -> Option<String> {
+    if account_id.is_none() && email.is_none() {
+        return None;
+    }
+    let email = email.unwrap_or_default().to_ascii_lowercase();
+    Some(format!("{}/{email}", account_id.unwrap_or_default()))
+}
+
 impl CodexIdentity {
-    /// Is this identity enough to put a name on a row?
-    ///
-    /// An API-key login is signed in and has no email, so this is asked only
-    /// where a NAME is needed — never as "is this account usable".
-    pub fn is_namable(&self) -> bool {
-        self.email
-            .as_deref()
-            .is_some_and(|one| !one.trim().is_empty())
+    /// [`login_id`] of whoever signed in.
+    pub fn login_id(&self) -> Option<String> {
+        login_id(self.provider_account_id.as_deref(), self.email.as_deref())
     }
 
-    /// The face a row shows: the email, with the workspace when there is one —
-    /// because that is exactly the case where two rows share an address.
+    /// Whether `other` is this same person in this same ChatGPT account. Two
+    /// tokens that both carry a user number are told apart by it, as the CLI
+    /// does: an address can change, and the login is still theirs. Two keys
+    /// name nobody and are not told apart here.
+    pub fn same_login(&self, other: &Self) -> bool {
+        match (&self.user_id, &other.user_id) {
+            (Some(mine), Some(theirs)) => {
+                mine == theirs && self.provider_account_id == other.provider_account_id
+            }
+            _ => self.login_id() == other.login_id(),
+        }
+    }
+
+    /// The face a row shows (`login_label`).
     pub fn label(&self) -> Option<String> {
-        let email = self.email.as_deref()?.trim();
-        if email.is_empty() {
-            return None;
-        }
-        match self
-            .workspace_label
-            .as_deref()
-            .map(str::trim)
-            .filter(|one| !one.is_empty())
-        {
-            Some(workspace) => Some(format!("{email} · {workspace}")),
-            None => Some(email.to_string()),
-        }
+        login_label(self.email.as_deref(), self.workspace_label.as_deref())
     }
-}
-
-fn tidy(value: Option<&str>) -> Option<String> {
-    let said = value?.trim();
-    (!said.is_empty()).then(|| said.to_string())
-}
-
-/// Decode a JWT's payload without verifying it.
-///
-/// **Unverified on purpose, and safe because of what it is used for.** This
-/// token was written by the CLI into a file in the person's own home, and the
-/// only thing taken out of it is a string to print on a row. Nothing is
-/// authorised by it and nothing is sent anywhere. Verifying it would mean
-/// fetching a signing key over the network to decide what to draw in a list,
-/// which is a worse trade in every direction. Orca reads it the same way
-/// (`parseJwtPayload`, :216452 — a base64url split, no verification).
-fn jwt_payload(token: &str) -> Option<serde_json::Value> {
-    let mut parts = token.split('.');
-    let _header = parts.next()?;
-    let payload = parts.next()?;
-    // A JWT must have three segments; two would be a different thing that
-    // happens to split the same way.
-    parts.next()?;
-    let bytes = base64url(payload)?;
-    serde_json::from_slice(&bytes).ok()
-}
-
-/// base64url without padding, decoded by hand.
-///
-/// Four characters in, three bytes out, `-` and `_` for `+` and `/`. Written
-/// here rather than pulled in as a dependency: this is the only base64 in the
-/// workspace, and a decoder that refuses anything it does not recognise is
-/// exactly what should be reading a file to print a name from.
-fn base64url(text: &str) -> Option<Vec<u8>> {
-    let value_of = |byte: u8| -> Option<u32> {
-        Some(match byte {
-            b'A'..=b'Z' => u32::from(byte - b'A'),
-            b'a'..=b'z' => u32::from(byte - b'a') + 26,
-            b'0'..=b'9' => u32::from(byte - b'0') + 52,
-            b'-' => 62,
-            b'_' => 63,
-            _ => return None,
-        })
-    };
-    let mut out = Vec::with_capacity(text.len() * 3 / 4);
-    let mut held: u32 = 0;
-    let mut bits = 0u32;
-    for byte in text.bytes() {
-        // Padding is not part of base64url, but a token that carries it is
-        // still a token — and it only ever appears at the end.
-        if byte == b'=' {
-            break;
-        }
-        held = (held << 6) | value_of(byte)?;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push(((held >> bits) & 0xff) as u8);
-        }
-    }
-    Some(out)
 }
 
 fn claim<'a>(payload: &'a serde_json::Value, key: &str) -> Option<&'a str> {
@@ -192,17 +146,21 @@ pub fn identity_from_auth(json: &str) -> (AuthKind, CodexIdentity) {
     let Ok(parsed) = serde_json::from_str::<serde_json::Value>(json) else {
         return (AuthKind::None, CodexIdentity::default());
     };
-    // An API key beats the tokens, exactly as it does inside the CLI — and it
-    // has no email in it, which is a fact about the login and not a failure to
-    // read one.
-    if tidy(parsed.get(API_KEY_VAR).and_then(|one| one.as_str())).is_some() {
+    // The mode a file names says which of the two it is, and a file that names
+    // none is its key's: the CLI's own order (`AuthDotJson::resolved_mode`). A
+    // browser sign-in leaves a key beside its tokens whenever the account can
+    // have one, and runs on the tokens. A key has no email in it, which is a
+    // fact about the login and not a failure to read one.
+    if claim(&parsed, "auth_mode") != Some(CHATGPT_AUTH_MODE)
+        && tidy(claim(&parsed, API_KEY_VAR)).is_some()
+    {
         return (AuthKind::ApiKey, CodexIdentity::default());
     }
     let tokens = parsed.get("tokens");
     let payload = tokens
         .and_then(|held| held.get("id_token"))
         .and_then(|held| held.as_str())
-        .and_then(jwt_payload);
+        .and_then(token_claims);
     let Some(payload) = payload else {
         return (AuthKind::None, CodexIdentity::default());
     };
@@ -219,6 +177,10 @@ pub fn identity_from_auth(json: &str) -> (AuthKind, CodexIdentity) {
                 .and_then(|held| held.as_str())
                 .or_else(|| from_block(auth_claims, "chatgpt_account_id"))
                 .or_else(|| claim(&payload, "chatgpt_account_id")),
+        ),
+        user_id: tidy(
+            from_block(auth_claims, "chatgpt_user_id")
+                .or_else(|| from_block(auth_claims, "user_id")),
         ),
         workspace_label: tidy(
             from_block(auth_claims, "workspace_name")
@@ -245,48 +207,35 @@ pub struct CodexAccount {
 }
 
 impl CodexAccount {
+    /// [`login_id`] of the login this row was made with.
+    pub fn login_id(&self) -> Option<String> {
+        login_id(self.provider_account_id.as_deref(), self.email.as_deref())
+    }
+
+    /// Name the row after the login it holds.
+    pub fn accept_identity(&mut self, login: CodexIdentity) {
+        self.email = login.email;
+        self.workspace_label = login.workspace_label;
+        self.provider_account_id = login.provider_account_id;
+    }
+
     /// What a row says. An account with no email is named by its workspace, and
     /// failing that by the key it signed in with — never by nothing.
     pub fn label(&self) -> String {
-        let identity = CodexIdentity {
-            email: self.email.clone(),
-            provider_account_id: self.provider_account_id.clone(),
-            workspace_label: self.workspace_label.clone(),
-        };
-        identity
-            .label()
+        login_label(self.email.as_deref(), self.workspace_label.as_deref())
             .or_else(|| self.workspace_label.clone())
             .unwrap_or_else(|| "API 키 로그인".to_string())
     }
 }
 
-/// Is this login already here?
-///
-/// By email AND workspace when there is an email — one person's personal and
-/// work logins share an address, which is the case the second half exists for.
-/// An API-key login has neither, so it is matched by its provider account id
-/// and otherwise treated as new.
+/// The row this login belongs to ([`login_id`]). A key login names nobody, so
+/// nothing says it is already here.
 pub fn duplicate_of<'a>(
     accounts: &'a [CodexAccount],
     identity: &CodexIdentity,
 ) -> Option<&'a CodexAccount> {
-    let same = |left: Option<&str>, right: Option<&str>| {
-        left.map(|one| one.trim().to_ascii_lowercase())
-            == right.map(|one| one.trim().to_ascii_lowercase())
-    };
-    if let Some(email) = identity.email.as_deref() {
-        return accounts.iter().find(|account| {
-            same(account.email.as_deref(), Some(email))
-                && same(
-                    account.workspace_label.as_deref(),
-                    identity.workspace_label.as_deref(),
-                )
-        });
-    }
-    let id = identity.provider_account_id.as_deref()?;
-    accounts
-        .iter()
-        .find(|account| same(account.provider_account_id.as_deref(), Some(id)))
+    let login = Some(identity.login_id()?);
+    accounts.iter().find(|account| account.login_id() == login)
 }
 
 /// Which account the next launch runs as.
@@ -311,53 +260,28 @@ pub fn active_account<'a>(
     accounts.iter().find(|account| account.id == named)
 }
 
-/// The environment a launch gets for this account.
-///
-/// One variable. Orca's Codex env patch is `CODEX_HOME` and its own
-/// `ORCA_CODEX_HOME` marker (:33703) — the marker is theirs, for their WSL path
-/// rewriting, and copying a competitor's variable name into our launches would
-/// be putting their trademark in our product for no function.
-///
-/// Deliberately no clearing of `OPENAI_API_KEY`: the Claude half strips the
-/// overriding variables because Orca strips them there, and Orca does not strip
-/// this one here. A key in the person's shell is how a great many Codex setups
-/// work, and removing it because they added an account would break the login
-/// they were using before they touched anything.
-pub fn launch_env(account: &CodexAccount) -> Vec<(String, String)> {
-    vec![(HOME_VAR.to_string(), account.home_dir.clone())]
-}
-
 /// The API-key login's name — the key in `auth.json` and the variable in a
-/// person's shell, which the launch above deliberately leaves standing. The
-/// readiness probe reads the variable as a witness for the same reason.
+/// person's shell. The readiness probe reads the variable as a witness.
+///
+/// A launch deliberately leaves the variable standing: the Claude half strips
+/// the overriding variables because Orca strips them there, and Orca does not
+/// strip this one here. A key in the person's shell is how a great many Codex
+/// setups work, and removing it because they added an account would break the
+/// login they were using before they touched anything.
 pub const API_KEY_VAR: &str = "OPENAI_API_KEY";
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
     /// Build a token the way the CLI's is built: three base64url segments,
     /// claims in the middle. The signature is never looked at, so it is a word.
     fn token(payload: serde_json::Value) -> String {
-        let encode = |bytes: &[u8]| {
-            const ALPHABET: &[u8] =
-                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-            let mut out = String::new();
-            for chunk in bytes.chunks(3) {
-                let mut held = 0u32;
-                for (at, byte) in chunk.iter().enumerate() {
-                    held |= u32::from(*byte) << (16 - 8 * at);
-                }
-                let take = (chunk.len() * 8).div_ceil(6);
-                for at in 0..take {
-                    out.push(ALPHABET[((held >> (18 - 6 * at)) & 0x3f) as usize] as char);
-                }
-            }
-            out
-        };
         format!(
             "eyJhbGciOiJSUzI1NiJ9.{}.signature-not-read",
-            encode(payload.to_string().as_bytes())
+            URL_SAFE_NO_PAD.encode(payload.to_string())
         )
     }
 
@@ -369,6 +293,7 @@ mod tests {
                     "email": "dev@example.com",
                     "https://api.openai.com/auth": {
                         "chatgpt_account_id": "acct-1",
+                        "chatgpt_user_id": "user-1",
                         "workspace_name": "Example Inc",
                     },
                 })),
@@ -382,6 +307,7 @@ mod tests {
         assert_eq!(kind, AuthKind::Oauth);
         assert_eq!(identity.email.as_deref(), Some("dev@example.com"));
         assert_eq!(identity.provider_account_id.as_deref(), Some("acct-1"));
+        assert_eq!(identity.user_id.as_deref(), Some("user-1"));
         assert_eq!(identity.workspace_label.as_deref(), Some("Example Inc"));
         assert_eq!(
             identity.label().as_deref(),
@@ -420,7 +346,7 @@ mod tests {
         // The case a reader that demanded an email would call broken.
         let (kind, identity) = identity_from_auth(r#"{"OPENAI_API_KEY":"sk-abc","tokens":null}"#);
         assert_eq!(kind, AuthKind::ApiKey);
-        assert!(!identity.is_namable());
+        assert_eq!(identity.label(), None);
         let account = CodexAccount {
             id: "a".into(),
             email: None,
@@ -430,6 +356,29 @@ mod tests {
             added_at: 0,
         };
         assert!(!account.label().is_empty(), "a nameless row said nothing");
+    }
+
+    /// A browser sign-in leaves an API key beside its tokens whenever the
+    /// account can have one. Read as a key's, that login lost its name, and two
+    /// people's looked like one.
+    #[test]
+    fn a_key_beside_the_tokens_does_not_hide_who_signed_in() {
+        let file = |mode: Option<&str>| {
+            serde_json::json!({
+                "auth_mode": mode,
+                "OPENAI_API_KEY": "sk-abc",
+                "tokens": { "id_token": token(serde_json::json!({ "email": "dev@example.com" })) },
+            })
+            .to_string()
+        };
+        let (kind, identity) = identity_from_auth(&file(Some("chatgpt")));
+        assert_eq!(kind, AuthKind::Oauth);
+        assert_eq!(identity.email.as_deref(), Some("dev@example.com"));
+        // Older CLIs named no mode, and the CLI runs such a file on its key.
+        for mode in [None, Some("apikey")] {
+            let (kind, identity) = identity_from_auth(&file(mode));
+            assert_eq!((kind, identity.email), (AuthKind::ApiKey, None), "{mode:?}");
+        }
     }
 
     #[test]
@@ -446,7 +395,7 @@ mod tests {
         ] {
             let (kind, identity) = identity_from_auth(hopeless);
             assert_eq!(kind, AuthKind::None, "`{hopeless}` was read as a login");
-            assert!(!identity.is_namable(), "`{hopeless}` produced a name");
+            assert_eq!(identity.label(), None, "`{hopeless}` produced a name");
         }
     }
 
@@ -464,17 +413,53 @@ mod tests {
             email: Some("DEV@example.com".into()),
             workspace_label: Some("Work".into()),
             provider_account_id: Some("acct-1".into()),
+            user_id: None,
         };
         assert!(
             duplicate_of(&held, &same).is_some(),
             "an address is not case-sensitive"
         );
+        // A token often names no workspace; its account id still tells them apart.
         let other = CodexIdentity {
-            email: Some("dev@example.com".into()),
-            workspace_label: Some("Personal".into()),
             provider_account_id: Some("acct-2".into()),
+            workspace_label: None,
+            ..same.clone()
         };
         assert!(duplicate_of(&held, &other).is_none());
+        let mut nameless = held;
+        nameless[0].workspace_label = None;
+        assert!(duplicate_of(&nameless, &other).is_none());
+        // Two people of one workspace are two logins, and a key is nobody's.
+        let colleague = CodexIdentity {
+            email: Some("other@example.com".into()),
+            ..same.clone()
+        };
+        assert!(duplicate_of(&nameless, &colleague).is_none());
+        assert!(duplicate_of(&nameless, &CodexIdentity::default()).is_none());
+    }
+
+    /// The user number tells two logins apart where both name one, for a person
+    /// can change their address and an address can pass to somebody else. Where
+    /// either names none, the address does.
+    #[test]
+    fn a_login_is_its_users_whatever_their_address_is_now() {
+        let login = |account: &str, user: Option<&str>, email: &str| CodexIdentity {
+            email: Some(email.into()),
+            provider_account_id: Some(account.into()),
+            user_id: user.map(str::to_string),
+            workspace_label: None,
+        };
+        let mine = login("acct-1", Some("user-1"), "old@example.com");
+        for (other, same) in [
+            (login("acct-1", Some("user-1"), "new@example.com"), true),
+            (login("acct-1", Some("user-2"), "old@example.com"), false),
+            (login("acct-2", Some("user-1"), "old@example.com"), false),
+            (login("acct-1", None, "OLD@example.com"), true),
+            (login("acct-1", None, "new@example.com"), false),
+        ] {
+            assert_eq!(mine.same_login(&other), same, "{other:?}");
+            assert_eq!(other.same_login(&mine), same, "{other:?}");
+        }
     }
 
     #[test]
@@ -501,13 +486,6 @@ mod tests {
         assert_eq!(
             active_account(&held, &named).map(|one| one.id.as_str()),
             Some("a")
-        );
-        assert_eq!(
-            launch_env(&held[0]),
-            vec![(
-                "CODEX_HOME".to_string(),
-                "/state/codex-accounts/a/home".to_string()
-            )]
         );
     }
 }

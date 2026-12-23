@@ -820,8 +820,8 @@ pub(crate) struct BotsRuntime {
     pub(crate) ide_drafts: crate::bots_bridge::DraftOffers,
     warm_pool: Mutex<WarmWirePoolState<Arc<crate::wire_runtime::WireSession>>>,
     warm_reaper_running: AtomicBool,
-    /// Antigravity uses `ProfileIsolation::NativeSlotSwap`, so concurrent turns with
-    /// Antigravity accounts serialize safely across one OS credential slot.
+    /// `agy` keeps one login a machine, so concurrent turns with Antigravity
+    /// accounts serialize across that one OS credential slot.
     antigravity_slot_lock: Mutex<()>,
 }
 

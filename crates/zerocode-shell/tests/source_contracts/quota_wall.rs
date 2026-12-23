@@ -921,7 +921,7 @@ fn a_persons_press_at_a_wall_is_the_main_windows_alone_and_walks_the_beats_verbs
     let switch = shell_source("account_switch.rs");
     let line = super::support::block_after(&switch, "pub(crate) fn unless_switching<");
     assert!(
-        line.contains("SWITCH_LINE.try_lock()") && !line.contains(".lock()"),
+        line.contains("hold_unless_busy(&SWITCH_LINE)") && !line.contains(".lock()"),
         "a press waits inside an account switch:\n{line}"
     );
 

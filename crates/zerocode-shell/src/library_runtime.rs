@@ -212,7 +212,7 @@ impl Context {
         let data = state.local_data_root().to_path_buf();
         let claude_home = match accounts::login_look(state.config_root()) {
             accounts::LoginLook::Managed(home) => Some(home),
-            accounts::LoginLook::System(_) => None,
+            accounts::LoginLook::System => None,
         };
         let codex_home = codex_accounts::runtime_home(&data);
         let config_home = std::env::var_os("XDG_CONFIG_HOME")

@@ -29,6 +29,8 @@
 //! shell would otherwise have every account silently ignored — the key wins over
 //! the config directory, so the person switches accounts and nothing changes.
 
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::sync::LazyLock;
@@ -163,18 +165,21 @@ impl ClaudeAccount {
         self.pending = None;
     }
 
-    /// The name a row shows: the email, with the organisation when there is
-    /// one — because that is exactly the case where two rows share an email.
+    /// The name a row shows (`login_label`).
     pub fn label(&self) -> String {
-        match self
-            .organization_name
-            .as_deref()
-            .filter(|one| !one.is_empty())
-        {
-            Some(org) => format!("{} · {org}", self.email),
-            None => self.email.clone(),
-        }
+        login_label(Some(&self.email), self.organization_name.as_deref()).unwrap_or_default()
     }
+}
+
+/// The face of a login: its address, with the place it belongs to — an
+/// organisation, a workspace — when it names one, because that is exactly the
+/// case where two logins share an address.
+pub(crate) fn login_label(email: Option<&str>, place: Option<&str>) -> Option<String> {
+    let email = tidy_id(email)?;
+    Some(match tidy_id(place) {
+        Some(place) => format!("{email} · {place}"),
+        None => email.to_string(),
+    })
 }
 
 /// Identity as the CLI reported it, before it becomes an account.
@@ -194,9 +199,29 @@ pub struct ClaudeIdentity {
     pub organization_name: Option<String>,
 }
 
-fn tidy(value: Option<&str>) -> Option<String> {
-    let said = value?.trim();
-    (!said.is_empty()).then(|| said.to_string())
+pub(crate) fn tidy(value: Option<&str>) -> Option<String> {
+    tidy_id(value).map(str::to_string)
+}
+
+/// The claims inside a token a CLI keeps, read without verifying it.
+///
+/// **Unverified on purpose, and safe because of what it is used for.** The CLI
+/// wrote this token into the person's own home, and the only thing taken out of
+/// it is a name to print on a row. Nothing is authorised by it and nothing is
+/// sent anywhere. Verifying it would mean fetching a signing key over the
+/// network to decide what to draw in a list, which is a worse trade in every
+/// direction. Orca reads it the same way (`parseJwtPayload`, :216452 — a
+/// base64url split, no verification).
+pub(crate) fn token_claims(token: &str) -> Option<serde_json::Value> {
+    // A token has three segments; two would be a different thing that happens to
+    // split the same way.
+    let [_, claims, _] = token.split('.').collect::<Vec<_>>()[..] else {
+        return None;
+    };
+    // Padding is not part of base64url, but a token that carries it is still a
+    // token.
+    let claims = URL_SAFE_NO_PAD.decode(claims.trim_end_matches('=')).ok()?;
+    serde_json::from_slice(&claims).ok()
 }
 
 /// The shape the Claude CLI accepts a plan's name in before it writes
@@ -250,6 +275,11 @@ impl ClaudeIdentity {
         self.email
             .as_deref()
             .is_some_and(|one| !one.trim().is_empty())
+    }
+
+    /// The face a row shows (`login_label`).
+    pub fn label(&self) -> Option<String> {
+        login_label(self.email.as_deref(), self.organization_name.as_deref())
     }
 }
 
@@ -339,6 +369,14 @@ pub fn active_account<'a>(
         .as_deref()
         .and_then(|id| accounts.iter().find(|account| account.id == id));
     named.or_else(|| accounts.first())
+}
+
+/// Whether nobody has chosen anything: no saved account to run as, and nobody
+/// asked for the machine's own login either. Both leave [`active_account`] with
+/// nothing to name, and only this one sends a launch to the app's own empty
+/// home — so a surface that marks the login in use has to tell them apart.
+pub fn nothing_chosen(accounts: &[ClaudeAccount], selection: &AccountSelection) -> bool {
+    !selection.system_default && active_account(accounts, selection).is_none()
 }
 
 /// The environment a launch gets once an account is selected: every overriding
@@ -751,6 +789,21 @@ mod tests {
             Some("b")
         );
         assert!(active_account(&[], &chosen).is_none());
+    }
+
+    /// 「이 기계의 로그인」 and a window nobody has set up both name no account,
+    /// and only the second runs in the app's empty home.
+    #[test]
+    fn nothing_chosen_is_not_the_machines_own_login() {
+        let untouched = AccountSelection::default();
+        let own = AccountSelection {
+            active: None,
+            system_default: true,
+        };
+        let held = [account("a", "one@example.com", None)];
+        assert!(nothing_chosen(&[], &untouched));
+        assert!(!nothing_chosen(&[], &own));
+        assert!(!nothing_chosen(&held, &untouched) && !nothing_chosen(&held, &own));
     }
 
     /// Every selected account names the one shared runtime — and clears

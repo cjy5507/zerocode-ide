@@ -12,7 +12,7 @@
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -26,11 +26,12 @@ use zerocode_core::antigravity_account::{
 #[cfg(all(target_os = "macos", not(test)))]
 use zerocode_core::antigravity_account::{MAX_CREDENTIAL_BYTES, parse_macos_keychain_attributes};
 use zerocode_core::held_file_lock::HeldFileLock;
-use zerocode_core::provider_profile::{ProfileIsolation, ProfileSummary};
+use zerocode_core::provider_profile::ProfileSummary;
 use zeroize::Zeroizing;
 
+use crate::cli_login::LOGIN_TIMEOUT;
 use crate::credential_store::VerifiedSecretStore;
-use crate::{durable_file, hooks, shell_path};
+use crate::{account_store, durable_file, shell_path};
 
 pub(crate) use zerocode_core::antigravity_account::ACCOUNT_STORE_FILE;
 const VAULT_SERVICE: &str = "dev.zerocode.antigravity-accounts";
@@ -45,7 +46,8 @@ const LOCK_WAIT: Duration = Duration::from_millis(50);
 const ATTRIBUTE_READ_TIMEOUT: Duration = Duration::from_secs(3);
 #[cfg(all(target_os = "macos", not(test)))]
 const SECRET_PROMPT_TIMEOUT: Duration = Duration::from_secs(60);
-const LOGIN_DEADLINE: Duration = Duration::from_secs(300);
+/// What the id of a saved Antigravity login starts with.
+const ID_LETTER: char = 'g';
 
 /// Non-interactive presence verdict for `agy`'s native credential slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,8 +60,9 @@ pub(crate) enum AgyCredentialPresence {
     KeyringToolMissing,
 }
 
-/// Summary of what is currently signed into `agy`'s machine-wide native slot.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// Summary of what is currently signed into `agy`'s machine-wide native slot;
+/// signed out is the default.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub(crate) struct CurrentAgyLogin {
     pub(crate) signed_in: bool,
     pub(crate) unread: bool,
@@ -73,16 +76,11 @@ pub(crate) struct CurrentAgyLogin {
 /// Full report rendered by Settings → AI Provider Accounts → Antigravity.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct AntigravityAccountsReport {
-    pub(crate) isolation: ProfileIsolation,
     pub(crate) accounts: Vec<ProfileSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) active: Option<String>,
     pub(crate) current: CurrentAgyLogin,
     pub(crate) can_add: bool,
-    pub(crate) usage_enabled: bool,
-    pub(crate) autoswitch_mode: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) vault_error: Option<String>,
 }
 
 /// Live status of an in-flight `agy acp --login` flow.
@@ -726,11 +724,7 @@ fn hold_store_lock(path: &Path) -> Result<HeldFileLock, String> {
 }
 
 pub(crate) fn read_store(config_root: &Path) -> AntigravityAccountStore {
-    let path = store_file(config_root);
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
+    account_store::read(&store_file(config_root))
 }
 
 fn update_store<T>(
@@ -744,20 +738,12 @@ fn update_store<T>(
     let _lock = hold_store_lock(&path)?;
     let mut store = read_store(config_root);
     let outcome = edit(&mut store)?;
-    let mut rendered = serde_json::to_string_pretty(&store).map_err(|error| error.to_string())?;
-    rendered.push('\n');
-    durable_file::replace_bytes(&path, rendered.as_bytes()).map_err(|error| error.to_string())?;
+    account_store::write(&path, &store)?;
     Ok(outcome)
 }
 
 pub(crate) fn default_vault() -> VerifiedSecretStore {
     VerifiedSecretStore::new(VAULT_SERVICE)
-}
-
-fn new_account_id() -> String {
-    let token = hooks::random_token().unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
-    let suffix: String = token.chars().take(12).collect();
-    format!("agy-{suffix}")
 }
 
 /// Match a native login without ever spending or renewing its tokens. An
@@ -818,8 +804,6 @@ fn verified_login(
             .or_else(|| account.and_then(|row| row.subject.clone())),
         auth_method: parsed.auth_method.clone(),
         account_id: account.map(|row| row.id.clone()),
-        expires_at_ms: parsed.expires_at_ms,
-        cannot_refresh: parsed.refresh_token.is_none(),
     }
 }
 
@@ -830,8 +814,21 @@ fn verified_login_matches(
     verified.fingerprint == revision.fingerprint && verified.created_at == revision.created_at
 }
 
-pub(crate) fn active_account(store: &AntigravityAccountStore) -> Option<&AntigravityAccount> {
-    store.active()
+/// Who the login last read from the slot is, and whether it is a row.
+fn verified_view(
+    store: &AntigravityAccountStore,
+    verified: &VerifiedAntigravityLogin,
+) -> CurrentAgyLogin {
+    CurrentAgyLogin {
+        signed_in: true,
+        unread: false,
+        email: verified.email.clone(),
+        account_id: verified.account_id.clone(),
+        saved: verified
+            .account_id
+            .as_deref()
+            .is_some_and(|id| store.accounts.iter().any(|account| account.id == id)),
+    }
 }
 
 /// Refuse a turn that would run as an account other than `bound` — a bot
@@ -852,7 +849,7 @@ pub(crate) fn require_signed_in_as_with(
     vault: &VerifiedSecretStore,
 ) -> Result<(), String> {
     let store = read_store(config_root);
-    let selected = active_account(&store).map(|account| account.id.as_str());
+    let selected = store.active().map(|account| account.id.as_str());
     let why = if selected != Some(bound) {
         format!(
             "선택된 계정: {}",
@@ -864,7 +861,7 @@ pub(crate) fn require_signed_in_as_with(
             Err(error) => format!("agy 로그인을 읽지 못했습니다 ({error})."),
             Ok(current) if !current.signed_in => "agy는 로그아웃 상태입니다.".to_string(),
             Ok(current) if current.unread => "agy 로그인이 ZeroCode가 마지막으로 읽은 뒤 바뀌어 \
-                 누구인지 모릅니다. 설정의 Antigravity 계정에서 현재 로그인을 읽어 주세요."
+                 누구인지 모릅니다. 설정의 Antigravity 계정에서 「현재 계정 저장」을 누르세요."
                 .to_string(),
             Ok(current) => match current.account_id {
                 Some(other) => format!("agy에 로그인된 계정: `{other}`"),
@@ -901,29 +898,15 @@ fn live_login(
 /// and reading that can prompt for the keychain password, which only the
 /// person's own press in Settings may do.
 fn keychain_login(store: &AntigravityAccountStore, revision: &KeychainRevision) -> CurrentAgyLogin {
-    let Some(verified) = store
-        .verified_login
-        .as_ref()
-        .filter(|verified| verified_login_matches(verified, revision))
-    else {
-        return CurrentAgyLogin {
+    match store.verified_login.as_ref() {
+        Some(verified) if verified_login_matches(verified, revision) => {
+            verified_view(store, verified)
+        }
+        _ => CurrentAgyLogin {
             signed_in: true,
             unread: true,
-            email: None,
-            account_id: None,
-            saved: false,
-        };
-    };
-    let saved = verified
-        .account_id
-        .as_deref()
-        .is_some_and(|id| store.accounts.iter().any(|a| a.id == id));
-    CurrentAgyLogin {
-        signed_in: true,
-        unread: false,
-        email: verified.email.clone(),
-        account_id: verified.account_id.clone(),
-        saved,
+            ..CurrentAgyLogin::default()
+        },
     }
 }
 
@@ -931,11 +914,9 @@ pub(crate) fn build_report_with(
     config_root: &Path,
     slot: &dyn NativeSlot,
     can_add: bool,
-    usage_enabled: bool,
-    autoswitch_mode: &str,
 ) -> AntigravityAccountsReport {
     let store = read_store(config_root);
-    let active_id = active_account(&store).map(|account| account.id.clone());
+    let active_id = store.active().map(|account| account.id.clone());
     let current = current_login_view(&store, slot);
     let accounts = store
         .accounts
@@ -944,35 +925,23 @@ pub(crate) fn build_report_with(
             id: account.id.clone(),
             email: account.email.clone(),
             label: Some(account.label()),
-            provider_account_id: account.subject.clone(),
             signed_in: true,
+            login_expired: false,
             active: active_id.as_deref() == Some(account.id.as_str()),
-            created_at: account.created_at,
-            updated_at: account.updated_at,
         })
         .collect();
     AntigravityAccountsReport {
-        isolation: ProfileIsolation::NativeSlotSwap,
         accounts,
         active: active_id,
         current,
         can_add,
-        usage_enabled,
-        autoswitch_mode: autoswitch_mode.to_string(),
-        vault_error: None,
     }
 }
 
 fn current_login_view(store: &AntigravityAccountStore, slot: &dyn NativeSlot) -> CurrentAgyLogin {
     let presence = slot.presence();
     if presence == AgyCredentialPresence::Absent {
-        return CurrentAgyLogin {
-            signed_in: false,
-            unread: false,
-            email: None,
-            account_id: None,
-            saved: false,
-        };
+        return CurrentAgyLogin::default();
     }
     if cfg!(target_os = "macos")
         && let Ok(Some(revision)) = slot.revision()
@@ -982,24 +951,12 @@ fn current_login_view(store: &AntigravityAccountStore, slot: &dyn NativeSlot) ->
     // Non-macOS stores (file/Linux/Windows) do not trigger a keychain password dialog,
     // or fallback to cached verified_login when locked.
     if let Some(verified) = store.verified_login.as_ref() {
-        let saved = verified
-            .account_id
-            .as_deref()
-            .is_some_and(|id| store.accounts.iter().any(|a| a.id == id));
-        return CurrentAgyLogin {
-            signed_in: true,
-            unread: false,
-            email: verified.email.clone(),
-            account_id: verified.account_id.clone(),
-            saved,
-        };
+        return verified_view(store, verified);
     }
     CurrentAgyLogin {
         signed_in: presence == AgyCredentialPresence::Present,
         unread: presence == AgyCredentialPresence::Present,
-        email: None,
-        account_id: None,
-        saved: false,
+        ..CurrentAgyLogin::default()
     }
 }
 
@@ -1009,34 +966,38 @@ pub(crate) fn read_current_with(
     slot: &dyn NativeSlot,
     vault: &VerifiedSecretStore,
 ) -> Result<CurrentAgyLogin, String> {
-    let revision = slot.revision().ok().flatten();
+    let revision = settled_revision(slot);
     let Some(secret) = slot.read_secret()? else {
         let _ = update_store(config_root, |store| {
             store.verified_login = None;
             Ok(())
         });
-        return Ok(CurrentAgyLogin {
-            signed_in: false,
-            unread: false,
-            email: None,
-            account_id: None,
-            saved: false,
-        });
+        return Ok(CurrentAgyLogin::default());
     };
     let parsed = parse_native_credential(&secret).map_err(str::to_string)?;
     update_store(config_root, |store| {
         let matched = matching_saved_account(store, &parsed, vault);
         let verified = verified_login(revision.as_ref(), &parsed, matched);
-        let current = CurrentAgyLogin {
-            signed_in: true,
-            unread: false,
-            email: verified.email.clone(),
-            account_id: verified.account_id.clone(),
-            saved: matched.is_some(),
-        };
+        let current = verified_view(store, &verified);
         store.verified_login = Some(verified);
         Ok(current)
     })
+}
+
+/// A login saved out of `agy`'s slot.
+pub(crate) struct SavedLogin {
+    pub(crate) account: AntigravityAccount,
+    /// Another account was in use until then. The same one signed in again, or
+    /// the login `agy` already ran as kept for the first time, is no switch.
+    pub(crate) switched: bool,
+}
+
+/// One save or switch at a time. A save waits for `agy`'s entry to settle before
+/// it reads it, and an account switched to meanwhile was the login it then found:
+/// the one just made was written over and kept nowhere.
+fn hold_slot() -> MutexGuard<'static, ()> {
+    static SLOT: Mutex<()> = Mutex::new(());
+    SLOT.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Save the currently signed-in `agy` login into the ZeroCode vault and select it.
@@ -1045,15 +1006,18 @@ pub(crate) fn save_current_with(
     slot: &dyn NativeSlot,
     vault: &VerifiedSecretStore,
     now_ms: i64,
-) -> Result<AntigravityAccount, String> {
-    let revision = slot.revision().ok().flatten();
+) -> Result<SavedLogin, String> {
+    let _held = hold_slot();
+    let revision = settled_revision(slot);
     let secret = slot
         .read_secret()?
         .ok_or_else(|| "현재 로그인된 agy 계정이 없습니다. 먼저 agy로 로그인하세요.".to_string())?;
     let parsed = parse_native_credential(&secret).map_err(str::to_string)?;
     update_store(config_root, |store| {
-        let account_id = matching_saved_account(store, &parsed, vault)
-            .map_or_else(new_account_id, |account| account.id.clone());
+        let account_id = matching_saved_account(store, &parsed, vault).map_or_else(
+            || account_store::new_id(ID_LETTER, now_ms),
+            |account| account.id.clone(),
+        );
         vault
             .write(&account_id, Zeroizing::new(parsed.contents.clone()))
             .map_err(|error| {
@@ -1087,19 +1051,23 @@ pub(crate) fn save_current_with(
             created
         };
 
-        store.selection.selected_account_id = Some(account_id);
+        let before = store.selection.selected_account_id.replace(account_id);
         store.verified_login = Some(verified_login(
             revision.as_ref(),
             &parsed,
             Some(&saved_account),
         ));
-        Ok(saved_account)
+        Ok(SavedLogin {
+            switched: before.is_some_and(|before| before != saved_account.id),
+            account: saved_account,
+        })
     })
 }
 
-/// Read the slot's revision right after a write. A fresh macOS keychain entry reports
-/// `settled: false` for its first second, and an unsettled read would store no fingerprint
-/// (the card would then call the account just chosen "not saved"), so wait it out once.
+/// Read the slot's revision for a login about to be recorded. A fresh macOS keychain entry
+/// reports `settled: false` for its first second — `agy`'s own sign-in or a switch has just
+/// written it — and an unsettled read would store no fingerprint (the card would then call
+/// that login changed since it was read, and refuse a bot bound to it), so wait it out once.
 fn settled_revision(slot: &dyn NativeSlot) -> Option<KeychainRevision> {
     let mut revision = slot.revision().ok().flatten()?;
     for _ in 0..2 {
@@ -1123,6 +1091,7 @@ pub(crate) fn select_account_with(
     vault: &VerifiedSecretStore,
     id: &str,
 ) -> Result<AntigravityAccount, String> {
+    let _held = hold_slot();
     let store = read_store(config_root);
     let account = store
         .accounts
@@ -1144,13 +1113,15 @@ pub(crate) fn select_account_with(
     Ok(account)
 }
 
-/// Remove a saved profile from the vault and metadata store.
+/// Remove a saved profile from the vault and metadata store. Both under the
+/// store's lock, as they are saved: a sign-in of the same account finishing in
+/// between left its secret behind with no row to delete it by. A secret that may
+/// still be there keeps its row, to be removed again.
 pub(crate) fn remove_account_with(
     config_root: &Path,
     vault: &VerifiedSecretStore,
     id: &str,
 ) -> Result<(), String> {
-    let _ = vault.delete(id);
     update_store(config_root, |store| {
         let before = store.accounts.len();
         store.accounts.retain(|account| account.id != id);
@@ -1159,6 +1130,9 @@ pub(crate) fn remove_account_with(
                 "저장된 Antigravity 계정 `{id}`를 찾을 수 없습니다."
             ));
         }
+        vault.delete_confirmed(id).map_err(|error| {
+            format!("보안 저장소에서 `{id}` 자격 증명을 지우지 못했습니다 ({error:?}).")
+        })?;
         if store.selection.selected_account_id.as_deref() == Some(id) {
             store.selection.selected_account_id = None;
         }
@@ -1175,22 +1149,11 @@ pub(crate) fn remove_account_with(
     })
 }
 
-pub(crate) fn report(
-    config_root: &Path,
-    can_add: bool,
-    usage_enabled: bool,
-    autoswitch_mode: &str,
-) -> AntigravityAccountsReport {
-    build_report_with(
-        config_root,
-        &OsNativeSlot,
-        can_add,
-        usage_enabled,
-        autoswitch_mode,
-    )
+pub(crate) fn report(config_root: &Path, can_add: bool) -> AntigravityAccountsReport {
+    build_report_with(config_root, &OsNativeSlot, can_add)
 }
 
-pub(crate) fn save_current(config_root: &Path, now_ms: i64) -> Result<AntigravityAccount, String> {
+pub(crate) fn save_current(config_root: &Path, now_ms: i64) -> Result<SavedLogin, String> {
     save_current_with(config_root, &OsNativeSlot, &default_vault(), now_ms)
 }
 
@@ -1213,44 +1176,40 @@ struct ActiveLoginFlow {
     stdin_tx: Option<std::sync::mpsc::Sender<String>>,
 }
 
-static LOGIN_FLOW: OnceLock<Mutex<Option<ActiveLoginFlow>>> = OnceLock::new();
-
-fn login_slot() -> &'static Mutex<Option<ActiveLoginFlow>> {
-    LOGIN_FLOW.get_or_init(|| Mutex::new(None))
-}
-
-pub(crate) fn login_status() -> AntigravityLoginStatus {
-    let guard = login_slot()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    match guard.as_ref() {
-        Some(flow) => AntigravityLoginStatus {
-            phase: flow.phase.clone(),
-            flow_id: Some(flow.flow_id.clone()),
-            url: flow.url.clone(),
-            error: flow.error.clone(),
-        },
-        None => AntigravityLoginStatus {
-            phase: "idle".to_string(),
-            flow_id: None,
-            url: None,
-            error: None,
-        },
+impl ActiveLoginFlow {
+    fn underway(&self) -> bool {
+        ["starting", "waiting", "verifying"].contains(&self.phase.as_str())
     }
 }
 
+static LOGIN_FLOW: Mutex<Option<ActiveLoginFlow>> = Mutex::new(None);
+
+/// The one sign-in this window runs at a time, or the last one that ended.
+fn login_flow() -> MutexGuard<'static, Option<ActiveLoginFlow>> {
+    LOGIN_FLOW.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn status_of(flow: Option<&ActiveLoginFlow>) -> AntigravityLoginStatus {
+    AntigravityLoginStatus {
+        phase: flow.map_or("idle", |flow| flow.phase.as_str()).to_string(),
+        flow_id: flow.map(|flow| flow.flow_id.clone()),
+        url: flow.and_then(|flow| flow.url.clone()),
+        error: flow.and_then(|flow| flow.error.clone()),
+    }
+}
+
+pub(crate) fn login_status() -> AntigravityLoginStatus {
+    status_of(login_flow().as_ref())
+}
+
 fn observe_login_line(flow_id: &str, line: &str) {
-    if let Some(url) = extract_agy_login_url(line) {
-        let mut guard = login_slot()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(flow) = guard.as_mut().filter(|f| f.flow_id == flow_id)
-            && flow.url.is_none()
-        {
-            flow.url = Some(url);
-            if flow.phase == "starting" {
-                flow.phase = "waiting".to_string();
-            }
+    if let Some(url) = extract_agy_login_url(line)
+        && let Some(flow) = login_flow().as_mut().filter(|f| f.flow_id == flow_id)
+        && flow.url.is_none()
+    {
+        flow.url = Some(url);
+        if flow.phase == "starting" {
+            flow.phase = "waiting".to_string();
         }
     }
 }
@@ -1258,25 +1217,10 @@ fn observe_login_line(flow_id: &str, line: &str) {
 pub(crate) fn start_login(
     config_root: PathBuf,
     agy_program: &Path,
-    on_saved: impl FnOnce() + Send + 'static,
+    on_saved: impl FnOnce(&SavedLogin) + Send + 'static,
 ) -> Result<AntigravityLoginStatus, String> {
-    {
-        let guard = login_slot()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(existing) = guard.as_ref()
-            && matches!(
-                existing.phase.as_str(),
-                "starting" | "waiting" | "verifying"
-            )
-        {
-            return Ok(AntigravityLoginStatus {
-                phase: existing.phase.clone(),
-                flow_id: Some(existing.flow_id.clone()),
-                url: existing.url.clone(),
-                error: existing.error.clone(),
-            });
-        }
+    if let Some(existing) = login_flow().as_ref().filter(|flow| flow.underway()) {
+        return Ok(status_of(Some(existing)));
     }
 
     let flow_id = uuid::Uuid::new_v4().to_string();
@@ -1295,19 +1239,14 @@ pub(crate) fn start_login(
         .spawn()
         .map_err(|error| format!("`agy acp --login` 실행에 실패했습니다: {error}"))?;
 
-    {
-        let mut guard = login_slot()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = Some(ActiveLoginFlow {
-            flow_id: flow_id.clone(),
-            phase: "starting".to_string(),
-            url: None,
-            error: None,
-            cancelled: Arc::clone(&cancelled),
-            stdin_tx: Some(stdin_tx),
-        });
-    }
+    *login_flow() = Some(ActiveLoginFlow {
+        flow_id: flow_id.clone(),
+        phase: "starting".to_string(),
+        url: None,
+        error: None,
+        cancelled: Arc::clone(&cancelled),
+        stdin_tx: Some(stdin_tx),
+    });
 
     let child_stdin = child.stdin.take();
     let child_stdout = child.stdout.take();
@@ -1354,7 +1293,7 @@ pub(crate) fn start_login(
                 });
             }
 
-            let deadline = Instant::now() + LOGIN_DEADLINE;
+            let deadline = Instant::now() + LOGIN_TIMEOUT;
             let mut expired = false;
             let exit_ok = loop {
                 if cancelled.load(Ordering::Relaxed) {
@@ -1391,22 +1330,22 @@ pub(crate) fn start_login(
             } else {
                 None
             };
-            let saved = matches!(&final_save, Some(Ok(_)));
 
-            let mut guard = login_slot()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut guard = login_flow();
             if let Some(flow) = guard.as_mut().filter(|f| f.flow_id == flow_id_bg) {
                 if cancelled.load(Ordering::Relaxed) {
                     flow.phase = "cancelled".to_string();
                 } else if expired {
                     flow.phase = "expired".to_string();
-                    flow.error = Some("Google 로그인 제한 시간(5분)이 지났습니다.".to_string());
-                } else if let Some(Ok(_)) = final_save {
+                    flow.error = Some(format!(
+                        "Google 로그인 제한 시간({}분)이 지났습니다.",
+                        LOGIN_TIMEOUT.as_secs() / 60
+                    ));
+                } else if let Some(Ok(_)) = &final_save {
                     flow.phase = "signed_in".to_string();
-                } else if let Some(Err(err)) = final_save {
+                } else if let Some(Err(err)) = &final_save {
                     flow.phase = "failed".to_string();
-                    flow.error = Some(err);
+                    flow.error = Some(err.clone());
                 } else {
                     flow.phase = "failed".to_string();
                     flow.error = Some("agy 로그인이 완료되지 않았습니다.".to_string());
@@ -1414,8 +1353,8 @@ pub(crate) fn start_login(
                 flow.stdin_tx = None;
             }
             drop(guard);
-            if saved {
-                on_saved();
+            if let Some(Ok(saved)) = &final_save {
+                on_saved(saved);
             }
         })
         .map_err(|error| error.to_string())?;
@@ -1430,9 +1369,7 @@ pub(crate) fn complete_login(
     let answer = extract_agy_login_answer(pasted).ok_or_else(|| {
         "Google 로그인 후 받은 인증 코드 또는 리다이렉트 URL을 붙여넣으세요.".to_string()
     })?;
-    let mut guard = login_slot()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut guard = login_flow();
     let flow = guard
         .as_mut()
         .filter(|f| f.flow_id == flow_id)
@@ -1444,46 +1381,40 @@ pub(crate) fn complete_login(
     tx.send(answer)
         .map_err(|_| "agy 로그인 프로세스가 이미 종료되었습니다.".to_string())?;
     flow.phase = "verifying".to_string();
-    Ok(AntigravityLoginStatus {
-        phase: flow.phase.clone(),
-        flow_id: Some(flow.flow_id.clone()),
-        url: flow.url.clone(),
-        error: flow.error.clone(),
-    })
+    Ok(status_of(Some(flow)))
 }
 
+/// Call off the sign-in under way. One that has ended keeps what it ended as.
 pub(crate) fn cancel_login() -> AntigravityLoginStatus {
-    let mut guard = login_slot()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(flow) = guard.as_mut() {
+    let mut guard = login_flow();
+    if let Some(flow) = guard.as_mut().filter(|flow| flow.underway()) {
         flow.cancelled.store(true, Ordering::Relaxed);
         flow.phase = "cancelled".to_string();
         flow.stdin_tx = None;
     }
-    match guard.as_ref() {
-        Some(flow) => AntigravityLoginStatus {
-            phase: flow.phase.clone(),
-            flow_id: Some(flow.flow_id.clone()),
-            url: flow.url.clone(),
-            error: flow.error.clone(),
-        },
-        None => AntigravityLoginStatus {
-            phase: "idle".to_string(),
-            flow_id: None,
-            url: None,
-            error: None,
-        },
-    }
+    status_of(guard.as_ref())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::credential_store::{MemorySecretStore, SecretStore};
+    use crate::credential_store::{
+        MemorySecretStore, SecretOperation, SecretStore, SecretStoreErrorKind,
+    };
 
     fn vault_with_store(store: Arc<dyn SecretStore>) -> VerifiedSecretStore {
         VerifiedSecretStore::with_store(store)
+    }
+
+    /// The row the login in `slot` is saved under.
+    fn saved(
+        root: &Path,
+        slot: &FakeNativeSlot,
+        vault: &VerifiedSecretStore,
+        now_ms: i64,
+    ) -> AntigravityAccount {
+        let saved = save_current_with(root, slot, vault, now_ms);
+        saved.expect("save the login agy holds").account
     }
 
     struct FakeNativeSlot {
@@ -1620,45 +1551,97 @@ mod tests {
     fn save_swap_and_remove_multi_profile_accounts_round_trip() {
         let dir = tempfile::tempdir().unwrap();
         let mem = Arc::new(MemorySecretStore::default());
-        let vault = vault_with_store(mem);
+        let vault = vault_with_store(mem.clone());
         let slot = FakeNativeSlot::new(Some(&labelled_login("tok-a", "ref-a", "a")));
 
-        let a = save_current_with(dir.path(), &slot, &vault, 1000).unwrap();
+        let a = saved(dir.path(), &slot, &vault, 1000);
         assert_eq!(a.email.as_deref(), Some("a@example.com"));
 
         // Switch native slot to a second login B and save it too.
         slot.write_secret(&credential_json("tok-bbbb", "ref-b"))
             .unwrap();
-        let b = save_current_with(dir.path(), &slot, &vault, 2000).unwrap();
+        let b = saved(dir.path(), &slot, &vault, 2000);
         assert_ne!(a.id, b.id);
 
         // Select A back -> native slot receives A's payload.
         select_account_with(dir.path(), &slot, &vault, &a.id).unwrap();
         assert!(slot.read_secret().unwrap().unwrap().contains("tok-a"));
 
-        let report = build_report_with(dir.path(), &slot, true, false, "ask");
+        let report = build_report_with(dir.path(), &slot, true);
         assert_eq!(report.accounts.len(), 2);
         assert_eq!(report.active.as_deref(), Some(a.id.as_str()));
         assert!(report.current.saved);
         assert_eq!(report.current.email.as_deref(), Some("a@example.com"));
 
-        // Remove B -> only A remains.
+        // Remove B -> only A remains, and B's secret goes with its row. While
+        // the store will not say it is gone, the row stays to be removed again.
+        mem.fail(SecretOperation::Probe, SecretStoreErrorKind::AccessDenied);
+        remove_account_with(dir.path(), &vault, &b.id).unwrap_err();
+        assert_eq!(read_store(dir.path()).accounts.len(), 2);
+        mem.allow(SecretOperation::Probe);
         remove_account_with(dir.path(), &vault, &b.id).unwrap();
         assert_eq!(read_store(dir.path()).accounts.len(), 1);
+        assert!(vault.read(&b.id).is_err());
+
+        // A removal that finds no row takes no secret.
+        let secret = Zeroizing::new(credential_json("tok-c", "ref-c"));
+        vault.write("unlisted", secret).unwrap();
+        remove_account_with(dir.path(), &vault, "unlisted").unwrap_err();
+        assert!(vault.read("unlisted").is_ok());
     }
 
+    /// `agy` writes its keychain entry when somebody signs in, and a switch
+    /// writes it too. The card knows whose the login is from then on, not a
+    /// second later.
     #[test]
-    fn card_reads_the_account_just_switched_to_as_saved_even_if_the_keychain_entry_is_fresh() {
+    fn card_knows_a_login_saved_read_or_switched_to_while_the_keychain_entry_is_fresh() {
         let dir = tempfile::tempdir().unwrap();
         let vault = vault_with_store(Arc::new(MemorySecretStore::default()));
-        let slot = FakeNativeSlot::lagging(Some(&credential_json("tok-a", "ref-a")));
-        let a = save_current_with(dir.path(), &slot, &vault, 1000).unwrap();
+        let slot = FakeNativeSlot::lagging(None);
+        let known = |after: &str| {
+            let current = build_report_with(dir.path(), &slot, true).current;
+            assert!(current.saved && !current.unread, "{after}: {current:?}");
+        };
 
+        slot.write_secret(&credential_json("tok-a", "ref-a"))
+            .unwrap();
+        let a = saved(dir.path(), &slot, &vault, 1000);
+        known("a save");
+        slot.write_secret(&credential_json("tok-renewed", "ref-a"))
+            .unwrap();
+        read_current_with(dir.path(), &slot, &vault).unwrap();
+        known("a read");
         select_account_with(dir.path(), &slot, &vault, &a.id).unwrap();
+        known("a switch");
+    }
 
-        let report = build_report_with(dir.path(), &slot, true, false, "ask");
-        assert!(report.current.saved, "{:?}", report.current);
-        assert!(!report.current.unread);
+    /// An account picked while a login just made is being saved waits for it.
+    #[test]
+    fn a_pick_waits_for_the_login_being_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = vault_with_store(Arc::new(MemorySecretStore::default()));
+        let slot = FakeNativeSlot::lagging(Some(&labelled_login("tok-a", "ref-a", "a")));
+        let a = saved(dir.path(), &slot, &vault, 1000);
+        slot.write_secret(&labelled_login("tok-b", "ref-b", "b"))
+            .unwrap();
+        let settled = || {
+            let held = slot.state.lock().unwrap();
+            held.2.as_ref().is_some_and(|entry| entry.settled)
+        };
+
+        std::thread::scope(|scope| {
+            let saving = scope.spawn(|| saved(dir.path(), &slot, &vault, 2000));
+            // The save has looked at the entry, and waits before it reads it.
+            while !settled() {
+                std::thread::yield_now();
+            }
+            select_account_with(dir.path(), &slot, &vault, &a.id).unwrap();
+            let kept = saving.join().expect("the save");
+            assert_eq!(kept.email.as_deref(), Some("b@example.com"));
+        });
+        let store = read_store(dir.path());
+        assert_eq!(store.active().map(|account| &account.id), Some(&a.id));
+        assert!(slot.read_secret().unwrap().unwrap().contains("tok-a"));
     }
 
     #[test]
@@ -1673,8 +1656,16 @@ mod tests {
             .unwrap();
         let second = save_current_with(dir.path(), &slot, &vault, 2000).unwrap();
 
-        assert_eq!(first.id, second.id);
+        assert_eq!(first.account.id, second.account.id);
         assert_eq!(read_store(dir.path()).accounts.len(), 1);
+
+        // An open zo pane drops its conversation when it hears of a switch, and
+        // only another account's login is one.
+        assert!(!first.switched && !second.switched);
+        slot.write_secret(&labelled_login("tok-3", "ref-3", "other"))
+            .unwrap();
+        let other = save_current_with(dir.path(), &slot, &vault, 3000).unwrap();
+        assert!(other.switched);
     }
 
     #[test]
@@ -1703,10 +1694,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let vault = vault_with_store(Arc::new(MemorySecretStore::default()));
         let slot = FakeNativeSlot::new(Some(&credential_json("tok-a", "ref-a")));
-        let a = save_current_with(dir.path(), &slot, &vault, 1000).unwrap();
+        let a = saved(dir.path(), &slot, &vault, 1000);
         slot.write_secret(&credential_json("tok-bbbb", "ref-b"))
             .unwrap();
-        let b = save_current_with(dir.path(), &slot, &vault, 2000).unwrap();
+        let b = saved(dir.path(), &slot, &vault, 2000);
         select_account_with(dir.path(), &slot, &vault, &a.id).unwrap();
         require_signed_in_as_with(dir.path(), &slot, &a.id, &vault)
             .expect("A is selected and agy is signed in as A");
@@ -1723,7 +1714,9 @@ mod tests {
         // Read in Settings, the login is B's.
         read_current_with(dir.path(), &slot, &vault).unwrap();
         assert_eq!(
-            active_account(&read_store(dir.path())).map(|account| account.id.clone()),
+            read_store(dir.path())
+                .active()
+                .map(|account| account.id.clone()),
             Some(a.id.clone()),
             "reading the current login changed the selection"
         );
@@ -1755,10 +1748,10 @@ mod tests {
             Attributes::None,
             Some(&credential_json("tok-a", "ref-a")),
         );
-        let a = save_current_with(dir.path(), &slot, &vault, 1000).unwrap();
+        let a = saved(dir.path(), &slot, &vault, 1000);
         slot.write_secret(&credential_json("tok-bbbb", "ref-b"))
             .unwrap();
-        let b = save_current_with(dir.path(), &slot, &vault, 2000).unwrap();
+        let b = saved(dir.path(), &slot, &vault, 2000);
         select_account_with(dir.path(), &slot, &vault, &a.id).unwrap();
         require_signed_in_as_with(dir.path(), &slot, &a.id, &vault)
             .expect("A is selected and agy is signed in as A");
@@ -1799,16 +1792,11 @@ mod tests {
             Attributes::None,
             Some(&credential_json("first", "grant-a")),
         );
-        let a = save_current_with(dir.path(), &slot, &vault, 1000).unwrap();
+        let a = saved(dir.path(), &slot, &vault, 1000);
         slot.write_secret(&credential_json("renewed", "grant-a"))
             .unwrap();
         require_signed_in_as_with(dir.path(), &slot, &a.id, &vault).unwrap();
-        assert_eq!(
-            save_current_with(dir.path(), &slot, &vault, 2000)
-                .unwrap()
-                .id,
-            a.id
-        );
+        assert_eq!(saved(dir.path(), &slot, &vault, 2000).id, a.id);
         slot.write_secret(&credential_json("other", "grant-b"))
             .unwrap();
         assert!(require_signed_in_as_with(dir.path(), &slot, &a.id, &vault).is_err());

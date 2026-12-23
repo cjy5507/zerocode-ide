@@ -152,30 +152,40 @@ fn the_summons_reads_the_launch_snapshot_and_names_its_evidence() {
 fn every_verb_that_moves_a_login_invalidates_the_snapshot() {
     let usage = backend_part("cmd/usage.rs");
     for (verb, moved) in [
-        ("fn add_claude_account(", "login_moved(Provider::Anthropic)"),
-        (
-            "fn relogin_claude_account(",
-            "login_moved(Provider::Anthropic)",
-        ),
+        ("fn claude_login_moved(", "login_moved(Provider::Anthropic)"),
+        ("fn add_claude_account(", "claude_login_moved("),
+        ("fn relogin_claude_account(", "claude_login_moved("),
+        ("fn resolve_claude_account_identity(", "claude_login_moved("),
         // The person's pick walks the one switch road (t-7538); its door
         // invalidates the snapshot, checked below.
         ("fn select_claude_account(", "person_switched("),
         ("fn use_system_claude_login(", "person_switched("),
-        (
-            "fn remove_claude_account(",
-            "login_moved(Provider::Anthropic)",
-        ),
-        ("fn add_codex_account(", "login_moved(Provider::OpenAi)"),
-        ("fn relogin_codex_account(", "login_moved(Provider::OpenAi)"),
+        ("fn remove_claude_account(", "claude_login_moved("),
+        ("fn codex_login_moved(", "login_moved(Provider::OpenAi)"),
+        ("fn add_codex_account(", "codex_login_moved("),
+        ("fn relogin_codex_account(", "codex_login_moved("),
         // A Codex switch — the person's pick, an accepted proposal or the
         // gauge's own move — walks one road; it invalidates the snapshot,
         // checked below.
         ("fn select_codex_account(", "codex_account_switched("),
         ("fn apply_codex_account_switch(", "codex_account_switched("),
         ("fn codex_usage(", "codex_account_switched("),
-        ("fn remove_codex_account(", "login_moved(Provider::OpenAi)"),
-        ("fn relogin_codex_login(", "login_moved(Provider::OpenAi)"),
-        ("fn logout_codex_login(", "login_moved(Provider::OpenAi)"),
+        ("fn remove_codex_account(", "codex_login_moved("),
+        ("fn relogin_codex_login(", "codex_login_moved("),
+        ("fn logout_codex_login(", "codex_login_moved("),
+        // The bar's figure is of the login that was there until then.
+        ("fn relogin_codex_account(", "clear_codex_usage_cache("),
+        ("fn remove_codex_account(", "clear_codex_usage_cache("),
+        ("fn change_own_codex_login(", "clear_codex_usage_cache("),
+        (
+            "fn antigravity_login_moved(",
+            "readiness_runtime::invalidate(AgentKind::Antigravity.slug())",
+        ),
+        (
+            "fn antigravity_account_switched(",
+            "antigravity_login_moved(",
+        ),
+        ("fn antigravity_login_saved(", "antigravity_login_moved("),
     ] {
         let body = block_after(usage, verb);
         assert!(
@@ -183,8 +193,27 @@ fn every_verb_that_moves_a_login_invalidates_the_snapshot() {
             "`{verb}` moves a login without `{moved}`:\n{body}"
         );
     }
+    for (verb, own_cli) in [
+        ("fn relogin_codex_login(", "codex_accounts::relogin_system("),
+        ("fn logout_codex_login(", "codex_accounts::logout_system("),
+    ] {
+        let body = block_after(usage, verb);
+        assert!(
+            body.split_once("change_own_codex_login(")
+                .is_some_and(|(_, change)| change.contains(own_cli)),
+            "`{verb}` replaces a login a pane may have renewed:\n{body}"
+        );
+    }
+    let own = block_after(usage, "fn change_own_codex_login(");
+    assert!(
+        own.contains("hooks::sync_agent_auth(")
+            && own.split_once("change()?;").is_some_and(|(before, after)| {
+                before.contains("in_step();") && after.contains("in_step();")
+            }),
+        "the shared home is out of step with the machine's own Codex login:\n{own}"
+    );
     let switch = include_str!("../../src/account_switch.rs");
-    let door = block_after(switch, "fn selected(&self, to: Option<&str>, at_ms: i64) {");
+    let door = block_after(switch, "fn selected(&self, at_ms: i64) {");
     assert!(
         door.contains("login_moved(zerocode_core::account::Provider::Anthropic)"),
         "the switch road selects a Claude login without invalidating the snapshot:\n{door}"
@@ -259,11 +288,9 @@ fn agent_list_and_the_window_read_one_snapshot() {
             "`settings.agents.loginNeeded` is missing from the {language} catalog"
         );
     }
-    for hand in ["function claudeLoginMoved(", "function codexLoginMoved("] {
-        let moved = block_after(window, hand);
-        assert!(
-            moved.contains("refreshAgents()"),
-            "`{hand}` moves a login without repainting the agent rows:\n{moved}"
-        );
-    }
+    let moved = block_after(window, "function accountLoginMoved(");
+    assert!(
+        moved.contains("refreshAgents()"),
+        "a login moves without repainting the agent rows:\n{moved}"
+    );
 }

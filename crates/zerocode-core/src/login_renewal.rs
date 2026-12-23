@@ -12,8 +12,8 @@
 //! own CLI once, with the account's store named, and lets the CLI do what
 //! it does at every start: refresh its own login, in its own store. What
 //! differs per provider is the words that make the CLI start that far and
-//! no further, so each provider is a ROW of [`LOGIN_RENEWALS`] and the
-//! runner is one ([`crate::account`] names the Claude store; the shell's
+//! no further, so each provider is a ROW ([`CLAUDE_RENEWAL`]) and the runner
+//! is one ([`crate::account`] names the Claude store; the shell's
 //! `accounts::renew_login` runs a row).
 //!
 //! A row must not spend the account: the words are ones the CLI answers
@@ -53,15 +53,6 @@ pub const CLAUDE_RENEWAL: LoginRenewal = LoginRenewal {
     stdin: "/cost",
 };
 
-/// Every provider this window can ask to renew a login it does not run.
-pub const LOGIN_RENEWALS: &[LoginRenewal] = &[CLAUDE_RENEWAL];
-
-/// The row for `agent`, when it has one.
-#[must_use]
-pub fn for_agent(agent: &str) -> Option<&'static LoginRenewal> {
-    LOGIN_RENEWALS.iter().find(|row| row.agent == agent)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -72,7 +63,7 @@ mod tests {
     /// the CLI, never by a model.
     #[test]
     fn the_claude_renewal_is_a_slash_command_the_cli_answers_itself() {
-        let row = for_agent("claude").expect("the Claude row");
+        let row = CLAUDE_RENEWAL;
         assert_eq!(row.argv, crate::type_value::CLAUDE_HEADLESS);
         assert!(row.stdin.starts_with('/') && !row.stdin.contains(char::is_whitespace));
         for asks_a_model in [
@@ -90,6 +81,5 @@ mod tests {
         for shut in ["--no-session-persistence", "--strict-mcp-config"] {
             assert!(row.argv.contains(&shut), "{shut} is missing");
         }
-        assert_eq!(for_agent("no-such-agent"), None);
     }
 }

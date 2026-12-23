@@ -1067,9 +1067,9 @@ function tightestUsage(usage = claudeUsage) {
 /* The providers this bar can carry, in Orca's own order — `claude`, `codex`
  * (`DEFAULT_STATUS_BAR_ITEMS`, I18nProvider-4EBrmTGg.js:21360).
  *
- * A table rather than a second copy of the segment code: the two segments are
- * the same anatomy against different screens, and the moment they were written
- * twice is the moment one of them stops getting the next fix. What differs is
+ * A table rather than a copy of the segment code each: the segments are the
+ * same anatomy against different screens, and the moment one was written twice
+ * is the moment one of them stops getting the next fix. What differs is
  * named here — the command, the state, the element prefix — and everything
  * else is shared by construction. */
 const USAGE_PROVIDERS = [
@@ -1083,12 +1083,6 @@ const USAGE_PROVIDERS = [
       claudeUsage = usage;
       claudeFetching = fetching;
     },
-    /* 로그인이 풀렸을 때 갈 곳. 원본은 로스터 행마다 이 손을 받고, 손이 **없는**
-     * 공급자에는 단추를 세우지 않는다(`canSignIn`, UsageRosterPanel.tsx:212,
-     * `:288`) — 눌러도 아무 일이 없는 단추는 없는 단추보다 나쁘다. 우리에게 그
-     * 길이 있는 것은 계정 기구를 가진 둘뿐이고(1-g103 의 「다시 로그인」이 사는
-     * 곳), 그 사실을 다른 곳의 목록이 아니라 **공급자 기록 자신**이 든다. */
-    signIn: () => showProviderAccounts(),
     // Claude's segment is always there: this window's own default agent is
     // claude, so an empty one still says "not read yet" about something the
     // person has.
@@ -1104,7 +1098,6 @@ const USAGE_PROVIDERS = [
       codexUsage = usage;
       codexFetching = fetching;
     },
-    signIn: () => showProviderAccounts(),
     alwaysShown: false,
   },
   {
@@ -1117,8 +1110,13 @@ const USAGE_PROVIDERS = [
       antigravityUsage = usage;
       antigravityFetching = fetching;
     },
-    signIn: () => showProviderAccounts(),
     alwaysShown: false,
+    // Reading it starts the person's own CLI, so it waits until they turn it on.
+    optIn: {
+      tip: () => t("usage.antigravityTip", "현재 활성 Antigravity(agy) 계정의 사용량을 agy CLI로 읽습니다."),
+      on: () => antigravityUsageEnabled,
+      ask: (on) => requestAntigravityUsageToggle(on),
+    },
   },
   // Kimi reads a credentials file the CLI owns and never writes it back
   // (`kimi-fetcher.ts:298-301`), so there is no opt-in to wait for and no
@@ -1172,12 +1170,12 @@ function usageProvider(id) {
   return USAGE_PROVIDERS.find((one) => one.id === id) ?? USAGE_PROVIDERS[0];
 }
 
-/* Which providers have a sign-in road THIS window can walk, learned from the
- * backend's CLI login table (`cli_login_list`, painted on the accounts pane)
- * rather than written per record above: a provider that gains a row there
- * gains its button here, with no second list to forget. Claude, Codex and
- * Antigravity keep the `signIn` hand on their own records — their cards are
- * hand-made. */
+/* The saved logins behind a segment, where this window keeps several of its
+ * provider (shell-settings.js `ACCOUNT_PROVIDERS`). */
+function usageAccounts(provider) {
+  return typeof accountProvider === "function" ? accountProvider(provider.id) : undefined;
+}
+
 /* The CLI login table's rows, by agent id, carrying the name this machine
  * has the program under: a row here is a road for a signed-out gauge, and
  * its name is the word an expired gauge tells the person to run. */
@@ -1193,10 +1191,14 @@ function noteCliLoginRows(rows) {
 
 /* Where a signed-out gauge sends a person, or `null` when this window has no
  * road for that provider — and then no button stands, because a button that
- * does nothing is worse than none. */
+ * does nothing is worse than none (Orca's `canSignIn`,
+ * UsageRosterPanel.tsx:212, `:288`). The roads are read from where they are
+ * kept — the account cards (shell-settings.js `ACCOUNT_PROVIDERS`) and the
+ * backend's CLI login table (`cli_login_list`) — so a provider that gains one
+ * gains its button here, with no second list to forget. */
 function usageSignIn(provider) {
-  if (provider.signIn) return provider.signIn;
-  return cliLoginPrograms.has(provider.id) ? showProviderAccounts : null;
+  const road = usageAccounts(provider) !== undefined || cliLoginPrograms.has(provider.id);
+  return road ? showProviderAccounts : null;
 }
 
 /* 수치가 없을 때 조각이 서는 낱말 — 읽기가 실패한 **종류**마다 하나, 표 한 곳.
@@ -1261,17 +1263,13 @@ function usageProgramName(provider) {
  * 2026-09-02 「가독성이 떨어짐」)는 교훈이 여기 모든 낱말에 든다. */
 function usageSegmentWord(provider, usage, state) {
   const vars = { provider: provider.name, program: usageProgramName(provider) };
-  const word = (held, named = vars) => t(held.key, held.said, named);
+  const word = (held) => t(held.key, held.said, vars);
   switch (state.kind) {
     case "loading":
       return { said: state.says, tip: state.says };
     case "sign-in":
-      // 왜인지는 호버가 말한다. 스캔이 읽은 화면의 문장을 그대로 옮긴다. 낱말이
-      // 부르는 것은 빠진 로그인이다 — 공급자 기록이 그 이름을 들면 그것(`login`).
-      return {
-        said: word(USAGE_SIGNED_OUT_WORD, { ...vars, provider: provider.login ?? provider.name }),
-        tip: usage.error ?? t("usage.signedOut", "로그인 필요"),
-      };
+      // 왜인지는 호버가 말한다. 스캔이 읽은 화면의 문장을 그대로 옮긴다.
+      return { said: word(USAGE_SIGNED_OUT_WORD), tip: usage.error ?? t("usage.signedOut", "로그인 필요") };
     case "error":
       return {
         said: word(
@@ -1344,10 +1342,10 @@ function paintUsageShort(figure, spoken) {
 
 function paintProviderSegment(provider) {
   paintProviderGlyph(provider);
-  // Claude's figure says whose it is: the default account's short id before
-  // it, whatever the figure says now (t-46106).
-  if (provider.id === "claude" && typeof paintClaudeBarAccount === "function") paintClaudeBarAccount();
-  if (provider.id === "antigravity" && typeof paintAntigravityBarAccount === "function") paintAntigravityBarAccount();
+  // A figure says whose it is: the chosen account's short id before it,
+  // whatever the figure says now (t-46106).
+  const accounts = usageAccounts(provider);
+  if (accounts) paintAccountBar(accounts);
   const { usage, fetching } = provider.read();
   const state = usageRosterState(usage, fetching, providerSections(usage));
   const signedOut = state.kind === "sign-in";
@@ -1364,7 +1362,7 @@ function paintProviderSegment(provider) {
   segment.hidden =
     !statusBarItemEnabled(provider.id) ||
     (!provider.alwaysShown &&
-      ((!usage && !fetching) || usage?.status === "unavailable" || usage?.status === "disabled"));
+      ((!usage && !fetching) || [USAGE_ROSTER_UNAVAILABLE, USAGE_ROSTER_DISABLED].includes(usage?.status)));
   el(`${provider.prefix}-bar`).hidden = state.kind !== "usage" || statusBarUsageMode === "compact";
   // 숫자가 없어도 낱말은 있다: 수치가 서는 그 자리에 낱말이 선다 — 읽는 중이거나
   // 아직 아무 것도 읽지 않은 조각(「···」 글리프 하나는 「표시가 안 된다」로
@@ -1438,12 +1436,7 @@ function paintProviderSegment(provider) {
   delete figure.dataset.tone;
   // 로그인이 돌아오면 호버도 돌아온다: 위 갈래가 세그먼트의 말을 바꿔 두므로,
   // 수치가 서는 이 갈래가 그것을 되돌리지 않으면 고쳐진 뒤에도 옛 이유가 남는다.
-  segment.dataset.tip = provider.id === "antigravity"
-    ? t(
-      "usage.antigravityTip",
-      "현재 활성 Antigravity(agy) 계정의 사용량을 agy CLI로 읽습니다.",
-    )
-    : t("usage.title", "플랜 사용량");
+  segment.dataset.tip = provider.optIn?.tip() ?? t("usage.title", "플랜 사용량");
 }
 
 /* Every segment the bar carries. Named for what it does now: it painted only
@@ -1769,12 +1762,11 @@ function usageRosterRow(provider) {
   if (offer !== null && signIn) {
     addAction(offer, () => signIn());
   }
-  if (provider.id === "antigravity" && typeof requestAntigravityUsageToggle === "function") {
-    if (state.kind === "disabled") {
-      addAction(t("usage.antigravityEnable", "사용량 켜기…"), () => void requestAntigravityUsageToggle(true));
-    } else if (typeof antigravityUsageEnabled === "boolean" && antigravityUsageEnabled) {
-      addAction(t("usage.antigravityDisable", "사용량 끄기"), () => void requestAntigravityUsageToggle(false));
-    }
+  const { optIn } = provider;
+  if (optIn && state.kind === "disabled") {
+    addAction(t("usage.antigravityEnable", "사용량 켜기…"), () => void optIn.ask(true));
+  } else if (optIn?.on()) {
+    addAction(t("usage.antigravityDisable", "사용량 끄기"), () => void optIn.ask(false));
   }
   const hasAction = actions.length > 0;
   if (actions.length > 1) {
@@ -3723,13 +3715,8 @@ async function refreshProviderUsage(provider, force) {
   // The selected account's number just landed: the other accounts' own
   // gauges and the switch table read on the same beat (t-7538). Unforced —
   // the backend's per-account floors decide whether anything goes out.
-  if (provider.id === "claude" && !fetching && typeof refreshClaudeAccountUsage === "function") {
-    void refreshClaudeAccountUsage(false);
-  }
-  if (provider.id === "codex" && !fetching && typeof refreshCodexAccounts === "function" &&
-      !settingsView.hidden && settingsPane === "provider-accounts") {
-    void refreshCodexAccounts({ verify: false });
-  }
+  const accounts = usageAccounts(provider);
+  if (accounts && !fetching) void refreshAccountUsage(accounts);
   // While the backend scans, keep asking — its answer changes once, and the
   // backend's own floor makes the asking free. One timer per provider: two
   // scans run against two different CLIs, and a shared timer would let the
@@ -3828,10 +3815,12 @@ function askEveryProviderUsage() {
   for (const provider of usageAmbientTargets()) refreshProviderUsage(provider, false);
 }
 
+/* A gauge taken off the bar is still read while a switch is judged by it. */
 function usageAmbientTargets() {
-  return USAGE_PROVIDERS.filter(
-    (provider) => usagePanelOpen || statusBarItemEnabled(provider.id),
-  );
+  return USAGE_PROVIDERS.filter((provider) => {
+    const accounts = usageAccounts(provider);
+    return usagePanelOpen || statusBarItemEnabled(provider.id) || (accounts && accountSwitchStands(accounts));
+  });
 }
 
 const usageAmbient = idlePoller({

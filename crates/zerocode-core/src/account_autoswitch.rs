@@ -1,6 +1,6 @@
-//! Which Claude account the window should run the NEXT launch as, and when a
-//! pane should be seated again on another account — one table and pure
-//! judgments, read by the window's beat (t-7538).
+//! Which of a provider's saved logins the window should run the NEXT launch
+//! as, and when a pane should be seated again on another account — one table
+//! and pure judgments, read by the window's beat (t-7538).
 //!
 //! **What this is not.** It never reads a credential, never names an email,
 //! and never cuts a turn: a pane at work keeps its login until its turn ends
@@ -47,24 +47,12 @@ pub enum AutoSwitchMode {
 }
 
 impl AutoSwitchMode {
-    /// Every mode, in the order the settings control lists them.
-    pub const ALL: [Self; 3] = [Self::Off, Self::Ask, Self::Auto];
-
     pub const fn word(self) -> &'static str {
         match self {
             Self::Off => "off",
             Self::Ask => "ask",
             Self::Auto => "auto",
         }
-    }
-
-    /// The mode a word names; `None` for a word the table does not hold, so
-    /// a caller decides its own fallback rather than this table inventing one.
-    #[must_use]
-    pub fn of(word: &str) -> Option<Self> {
-        Self::ALL
-            .into_iter()
-            .find(|mode| mode.word() == word.trim().to_ascii_lowercase())
     }
 
     /// Whether the beat may act at all (propose or switch).
@@ -120,44 +108,16 @@ pub struct AutoSwitchPolicy {
 /// be read against the rules that made it.
 pub const POLICY_WORD: &str = "CLAUDE_ACCOUNT_AUTOSWITCH.v1";
 
-/// The policy word for Antigravity (`agy`) multi-profile switching.
-pub const ANTIGRAVITY_POLICY_WORD: &str = "ANTIGRAVITY_ACCOUNT_AUTOSWITCH.v1";
-
-/// The policy word for Codex multi-account switching.
-pub const CODEX_POLICY_WORD: &str = "codex-account-autoswitch-v1";
-
-/// The policy as it stands (2026-09-25, t-7538).
-pub const CLAUDE_ACCOUNT_AUTOSWITCH: AutoSwitchPolicy = AutoSwitchPolicy {
+/// The policy as it stands (2026-09-25, t-7538), whichever provider's logins
+/// it is read for: a provider that names no organisation type has no order to
+/// break ties by, and nothing else about a login's room is its provider's.
+pub const ACCOUNT_AUTOSWITCH: AutoSwitchPolicy = AutoSwitchPolicy {
     default_moves_at_percent: QUOTA_POLICY.warn_percent,
     blocked_at_percent: QUOTA_POLICY.wall_percent,
     gauge_max_age_ms: QUOTA_POLICY.snapshot_max_age_ms,
     near_reset_ms: QUOTA_POLICY.reset_soon_ms,
     cooldown_ms: QUOTA_WAIT_POLICY.lift_read_ms,
     org_type_order: &["claude_team", "claude_max"],
-    picked_moves_at_percent: 100,
-};
-
-/// Antigravity multi-profile switch policy: uses the same summons thresholds
-/// with no plan-tier preference (`org_type_order` empty).
-pub const ANTIGRAVITY_ACCOUNT_AUTOSWITCH: AutoSwitchPolicy = AutoSwitchPolicy {
-    default_moves_at_percent: QUOTA_POLICY.warn_percent,
-    blocked_at_percent: QUOTA_POLICY.wall_percent,
-    gauge_max_age_ms: QUOTA_POLICY.snapshot_max_age_ms,
-    near_reset_ms: QUOTA_POLICY.reset_soon_ms,
-    cooldown_ms: QUOTA_WAIT_POLICY.lift_read_ms,
-    org_type_order: &[],
-    picked_moves_at_percent: 100,
-};
-
-/// Codex multi-account switch policy: uses the summons thresholds for Codex
-/// session and weekly usage windows with no plan-tier preference.
-pub const CODEX_ACCOUNT_AUTOSWITCH: AutoSwitchPolicy = AutoSwitchPolicy {
-    default_moves_at_percent: QUOTA_POLICY.warn_percent,
-    blocked_at_percent: QUOTA_POLICY.wall_percent,
-    gauge_max_age_ms: QUOTA_POLICY.snapshot_max_age_ms,
-    near_reset_ms: QUOTA_POLICY.reset_soon_ms,
-    cooldown_ms: QUOTA_WAIT_POLICY.lift_read_ms,
-    org_type_order: &[],
     picked_moves_at_percent: 100,
 };
 
@@ -291,12 +251,8 @@ pub struct Fitness {
     pub next_reset_ms: Option<i64>,
 }
 
-fn fitness_with(
-    policy: &AutoSwitchPolicy,
-    gauge: &AccountGauge,
-    model: Option<&str>,
-    now_ms: i64,
-) -> Fitness {
+fn fitness(gauge: &AccountGauge, model: Option<&str>, now_ms: i64) -> Fitness {
+    let policy = &ACCOUNT_AUTOSWITCH;
     let limiting: Vec<&GaugeWindow> = gauge.limiting(model).collect();
     let unfit = if gauge.status != "ok"
         || limiting.is_empty()
@@ -341,11 +297,6 @@ fn fitness_with(
     }
 }
 
-#[cfg(test)]
-fn fitness(gauge: &AccountGauge, model: Option<&str>, now_ms: i64) -> Fitness {
-    fitness_with(&CLAUDE_ACCOUNT_AUTOSWITCH, gauge, model, now_ms)
-}
-
 /// Why the beat is switching, in the receipt's own words.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -386,7 +337,8 @@ pub enum Decision {
     /// `picked` (an account the person picked themselves, past the warn
     /// line and short of its wall, t-78096), `blocked` (a follower whose
     /// landing has no room for its model: a window that limits the model
-    /// stands at the blocked line there, t-124254).
+    /// stands at the blocked line there, t-124254), `in_use` (a turn still
+    /// runs on the login the move would take away).
     Stay { why: &'static str },
     /// Every window that crossed the line resets within the table's near
     /// window: wait for it rather than move.
@@ -407,6 +359,25 @@ impl Decision {
     #[must_use]
     pub fn landing_blocked(&self) -> bool {
         matches!(self, Self::Stay { why: "blocked" })
+    }
+
+    /// What a yes to this decision says yes to: what it does, from where, to
+    /// where, and what made it — without the figures, which move at every
+    /// reading. Two decisions a percent or a minute apart are one proposal, so
+    /// a person who closed it is not asked again by the next percent.
+    #[must_use]
+    pub fn proposal(&self) -> [&str; 4] {
+        match self {
+            Self::Stay { why } => ["stay", why, "", ""],
+            Self::Wait { .. } => ["wait", "", "", ""],
+            Self::Switch { from, to, reason } => {
+                let made_by = match reason {
+                    SwitchReason::NearLimit { window, .. } => window.as_str(),
+                    other => other.word(),
+                };
+                ["switch", from, to, made_by]
+            }
+        }
     }
 }
 
@@ -437,17 +408,18 @@ pub struct Question<'a> {
 }
 
 /// The candidate with the most room under `ceiling` on every window that
-/// limits `model`, by the given policy's order.
+/// limits `model`, by the table's order; `None` when nobody fit exists
+/// other than the source (and other than the source's own login under
+/// another row).
 #[must_use]
-pub fn best_candidate_with(
-    policy: &AutoSwitchPolicy,
+pub fn best_candidate(
     source: &str,
     gauges: &[AccountGauge],
     model: Option<&str>,
     ceiling: u8,
     now_ms: i64,
 ) -> Option<Fitness> {
-    let order = policy.org_type_order;
+    let order = ACCOUNT_AUTOSWITCH.org_type_order;
     let rank = |gauge: &AccountGauge| {
         let org = gauge.org_type.as_deref().unwrap_or_default();
         order
@@ -460,7 +432,7 @@ pub fn best_candidate_with(
         .iter()
         .filter(|gauge| gauge.id != source)
         .filter(|gauge| source_gauge.is_none_or(|held| !gauge.same_login_as(held)))
-        .map(|gauge| (gauge, fitness_with(policy, gauge, model, now_ms)))
+        .map(|gauge| (gauge, fitness(gauge, model, now_ms)))
         .filter(|(_, fit)| fit.unfit.is_none())
         .filter(|(_, fit)| {
             fit.room_percent
@@ -476,39 +448,11 @@ pub fn best_candidate_with(
         .map(|(_, fit)| fit)
 }
 
-/// The candidate with the most room under `ceiling` on every window that
-/// limits `model`, by the table's order; `None` when nobody fit exists
-/// other than the source (and other than the source's own login under
-/// another row).
-#[must_use]
-pub fn best_candidate(
-    source: &str,
-    gauges: &[AccountGauge],
-    model: Option<&str>,
-    ceiling: u8,
-    now_ms: i64,
-) -> Option<Fitness> {
-    best_candidate_with(
-        &CLAUDE_ACCOUNT_AUTOSWITCH,
-        source,
-        gauges,
-        model,
-        ceiling,
-        now_ms,
-    )
-}
-
 /// When every limiting window at or past `line` — the source's move line —
 /// resets inside the near window, the moment the last of them does — the
 /// wait that frees the source. `None` when one of them never names a reset
 /// or resets later.
-fn near_reset(
-    policy: &AutoSwitchPolicy,
-    gauge: &AccountGauge,
-    model: Option<&str>,
-    line: u8,
-    now_ms: i64,
-) -> Option<i64> {
+fn near_reset(gauge: &AccountGauge, model: Option<&str>, line: u8, now_ms: i64) -> Option<i64> {
     let crossed: Vec<&GaugeWindow> = gauge
         .limiting(model)
         .filter(|window| window.used_percent >= line)
@@ -522,12 +466,14 @@ fn near_reset(
         .collect::<Option<Vec<i64>>>()?
         .into_iter()
         .max()?;
-    (latest > now_ms && latest.saturating_sub(now_ms) <= policy.near_reset_ms).then_some(latest)
+    (latest > now_ms && latest.saturating_sub(now_ms) <= ACCOUNT_AUTOSWITCH.near_reset_ms)
+        .then_some(latest)
 }
 
-/// The judgment under `policy`: whether `source` should give way, and to whom.
+/// The judgment: whether `source` should give way, and to whom.
 #[must_use]
-pub fn decide_with(policy: &AutoSwitchPolicy, question: &Question<'_>) -> Decision {
+pub fn decide(question: &Question<'_>) -> Decision {
+    let policy = &ACCOUNT_AUTOSWITCH;
     let now_ms = question.now_ms;
     if question.gauges.len() < 2 {
         return Decision::Stay { why: "alone" };
@@ -545,7 +491,7 @@ pub fn decide_with(policy: &AutoSwitchPolicy, question: &Question<'_>) -> Decisi
     else {
         return Decision::Stay { why: "unknown" };
     };
-    let fit = fitness_with(policy, source, question.model, now_ms);
+    let fit = fitness(source, question.model, now_ms);
     let trusted = fit.unfit.is_none() || fit.unfit == Some(Unfit::Blocked);
     // The person's own pick moves only at its wall (t-78096); every other
     // default at the warn line.
@@ -584,7 +530,7 @@ pub fn decide_with(policy: &AutoSwitchPolicy, question: &Question<'_>) -> Decisi
     } else {
         policy.default_moves_at_percent
     };
-    if let Some(at) = near_reset(policy, source, question.model, wait_line, now_ms) {
+    if let Some(at) = near_reset(source, question.model, wait_line, now_ms) {
         return Decision::Wait {
             until_ms: at,
             minutes: minutes_up(at.saturating_sub(now_ms)),
@@ -595,8 +541,7 @@ pub fn decide_with(policy: &AutoSwitchPolicy, question: &Question<'_>) -> Decisi
     } else {
         policy.default_moves_at_percent
     };
-    match best_candidate_with(
-        policy,
+    match best_candidate(
         question.source,
         question.gauges,
         question.model,
@@ -612,12 +557,6 @@ pub fn decide_with(policy: &AutoSwitchPolicy, question: &Question<'_>) -> Decisi
             why: "no_candidate",
         },
     }
-}
-
-/// The judgment: whether `source` should give way, and to whom.
-#[must_use]
-pub fn decide(question: &Question<'_>) -> Decision {
-    decide_with(&CLAUDE_ACCOUNT_AUTOSWITCH, question)
 }
 
 /// Where ONE walled pane goes (t-7538): to `landing` — the account new
@@ -641,10 +580,9 @@ pub fn judge_pane(
     // whether or not there is somewhere to go.
     if let Some(at) = own.and_then(|own| {
         near_reset(
-            &CLAUDE_ACCOUNT_AUTOSWITCH,
             own,
             pane_model,
-            CLAUDE_ACCOUNT_AUTOSWITCH.default_moves_at_percent,
+            ACCOUNT_AUTOSWITCH.default_moves_at_percent,
             now_ms,
         )
     }) {
@@ -659,10 +597,7 @@ pub fn judge_pane(
         };
     }
     // Blocked is unfit: any room under the blocked line beats a refusal.
-    if fitness_with(&CLAUDE_ACCOUNT_AUTOSWITCH, target, pane_model, now_ms)
-        .unfit
-        .is_some()
-    {
+    if fitness(target, pane_model, now_ms).unfit.is_some() {
         return Decision::Stay {
             why: "no_candidate",
         };
@@ -711,10 +646,9 @@ pub fn judge_follower(
             why: "no_candidate",
         };
     }
-    if target.is_some_and(|target| {
-        fitness_with(&CLAUDE_ACCOUNT_AUTOSWITCH, target, pane_model, now_ms).unfit
-            == Some(Unfit::Blocked)
-    }) {
+    if target
+        .is_some_and(|target| fitness(target, pane_model, now_ms).unfit == Some(Unfit::Blocked))
+    {
         return Decision::Stay { why: "blocked" };
     }
     Decision::Switch {
@@ -740,31 +674,17 @@ pub fn has_room_for(
     gauges
         .iter()
         .find(|gauge| gauge.id == landing)
-        .is_some_and(|gauge| {
-            fitness_with(&CLAUDE_ACCOUNT_AUTOSWITCH, gauge, pane_model, now_ms)
-                .unfit
-                .is_none()
-        })
-}
-
-/// Every account's fitness under `policy` for the default (every window).
-#[must_use]
-pub fn fitness_table_with(
-    policy: &AutoSwitchPolicy,
-    gauges: &[AccountGauge],
-    now_ms: i64,
-) -> Vec<Fitness> {
-    gauges
-        .iter()
-        .map(|gauge| fitness_with(policy, gauge, None, now_ms))
-        .collect()
+        .is_some_and(|gauge| fitness(gauge, pane_model, now_ms).unfit.is_none())
 }
 
 /// Every account's fitness for the default (every window), for the accounts
 /// pane's table and the status bar.
 #[must_use]
 pub fn fitness_table(gauges: &[AccountGauge], now_ms: i64) -> Vec<Fitness> {
-    fitness_table_with(&CLAUDE_ACCOUNT_AUTOSWITCH, gauges, now_ms)
+    gauges
+        .iter()
+        .map(|gauge| fitness(gauge, None, now_ms))
+        .collect()
 }
 
 #[cfg(test)]
@@ -980,7 +900,7 @@ mod tests {
                 "a",
                 &alone,
                 None,
-                CLAUDE_ACCOUNT_AUTOSWITCH.blocked_at_percent,
+                ACCOUNT_AUTOSWITCH.blocked_at_percent,
                 NOW
             ),
             None
@@ -1001,7 +921,7 @@ mod tests {
         let mut unknown = gauge("b", "claude_max", &[]);
         unknown.status = "error".to_string();
         let mut stale = gauge("c", "claude_max", &[("session", 0, HOUR)]);
-        stale.observed_at_ms = NOW - CLAUDE_ACCOUNT_AUTOSWITCH.gauge_max_age_ms - 1;
+        stale.observed_at_ms = NOW - ACCOUNT_AUTOSWITCH.gauge_max_age_ms - 1;
         let mut future = gauge("d", "claude_max", &[("session", 0, HOUR)]);
         future.observed_at_ms = NOW + MIN;
         // Session wide open, week blocked: excluded, not "the most room".
@@ -1044,7 +964,7 @@ mod tests {
             gauge("x", "claude_team", &[("session", 30, HOUR)]),
             gauge("w", "claude_max", &[("session", 30, HOUR)]),
         ];
-        let ceiling = CLAUDE_ACCOUNT_AUTOSWITCH.default_moves_at_percent;
+        let ceiling = ACCOUNT_AUTOSWITCH.default_moves_at_percent;
         let best = best_candidate("a", &gauges, None, ceiling, NOW).expect("a candidate");
         assert_eq!(best.id, "x", "team wins the tie");
         let gauges = [
@@ -1060,9 +980,9 @@ mod tests {
             "the same org: the lower id, every time"
         );
         let mut cooled = ask("a", &gauges);
-        cooled.last_switch_ms = Some(NOW - CLAUDE_ACCOUNT_AUTOSWITCH.cooldown_ms + 1);
+        cooled.last_switch_ms = Some(NOW - ACCOUNT_AUTOSWITCH.cooldown_ms + 1);
         assert_eq!(decide(&cooled), Decision::Stay { why: "cooldown" });
-        cooled.last_switch_ms = Some(NOW - CLAUDE_ACCOUNT_AUTOSWITCH.cooldown_ms);
+        cooled.last_switch_ms = Some(NOW - ACCOUNT_AUTOSWITCH.cooldown_ms);
         assert!(matches!(decide(&cooled), Decision::Switch { .. }));
     }
 
@@ -1282,7 +1202,7 @@ mod tests {
     /// pane's model. The lines are the table's, not this test's.
     #[test]
     fn a_pane_off_the_default_follows_it_unless_the_landing_is_its_own_login_or_its_wall() {
-        let policy = &CLAUDE_ACCOUNT_AUTOSWITCH;
+        let policy = &ACCOUNT_AUTOSWITCH;
         let near = policy.default_moves_at_percent + 2;
         let gauges = [
             gauge(
@@ -1376,7 +1296,7 @@ mod tests {
     /// table's, not this test's.
     #[test]
     fn a_landing_has_room_only_on_a_fresh_reading_under_the_blocked_line_for_the_panes_model() {
-        let policy = &CLAUDE_ACCOUNT_AUTOSWITCH;
+        let policy = &ACCOUNT_AUTOSWITCH;
         let under = policy.blocked_at_percent - 1;
         let gauges = [
             gauge(
@@ -1423,17 +1343,59 @@ mod tests {
         ));
     }
 
+    /// The proposal is the move, not the figures it was read from: the next
+    /// percent and the next minute say the same one, and another window at
+    /// its limit, a wall or another landing says a new one.
+    #[test]
+    fn the_same_move_read_a_percent_or_a_minute_later_is_the_same_proposal() {
+        let near = |window: &str, used_percent: u8| Decision::Switch {
+            from: "a".into(),
+            to: "b".into(),
+            reason: SwitchReason::NearLimit {
+                window: window.into(),
+                used_percent,
+            },
+        };
+        assert_eq!(
+            near("session", 91).proposal(),
+            near("session", 96).proposal()
+        );
+        assert_ne!(
+            near("session", 91).proposal(),
+            near("weekly", 91).proposal()
+        );
+        let walled = |to: &str| Decision::Switch {
+            from: "a".into(),
+            to: to.into(),
+            reason: SwitchReason::Walled,
+        };
+        assert_ne!(near("session", 96).proposal(), walled("b").proposal());
+        assert_ne!(walled("b").proposal(), walled("c").proposal());
+        let wait = |minutes: u64| Decision::Wait {
+            until_ms: NOW + 9 * MIN,
+            minutes,
+        };
+        assert_eq!(wait(9).proposal(), wait(8).proposal());
+        assert_ne!(
+            wait(9).proposal(),
+            Decision::Stay { why: "cooldown" }.proposal()
+        );
+    }
+
     #[test]
     fn the_mode_words_are_the_three_the_setting_offers() {
-        assert_eq!(AutoSwitchMode::of("auto"), Some(AutoSwitchMode::Auto));
-        assert_eq!(AutoSwitchMode::of(" ASK "), Some(AutoSwitchMode::Ask));
-        assert_eq!(AutoSwitchMode::of("off"), Some(AutoSwitchMode::Off));
-        assert_eq!(AutoSwitchMode::of("maybe"), None);
         assert_eq!(AutoSwitchMode::default(), AutoSwitchMode::Ask);
         assert!(!AutoSwitchMode::Off.acts());
         assert!(AutoSwitchMode::Ask.acts());
-        let json = serde_json::to_string(&AutoSwitchMode::Auto).unwrap();
-        assert_eq!(json, "\"auto\"");
+        for (mode, word) in [
+            (AutoSwitchMode::Off, "off"),
+            (AutoSwitchMode::Ask, "ask"),
+            (AutoSwitchMode::Auto, "auto"),
+        ] {
+            assert_eq!(mode.word(), word);
+            assert_eq!(serde_json::to_value(mode).unwrap(), word);
+        }
+        assert!(serde_json::from_str::<AutoSwitchMode>("\"maybe\"").is_err());
     }
 
     /// 2026-10-27, four times: the person picked an account at its warn
@@ -1476,12 +1438,12 @@ mod tests {
             "an account nobody picked still moves at the warn line"
         );
         // Past the blocked line, still short of full: still the person's.
-        let blocked = at(CLAUDE_ACCOUNT_AUTOSWITCH.picked_moves_at_percent - 1);
+        let blocked = at(ACCOUNT_AUTOSWITCH.picked_moves_at_percent - 1);
         let mut question = ask("picked", &blocked);
         question.picked = true;
         assert_eq!(decide(&question), Decision::Stay { why: "picked" });
         // Full: the wall. It moves, and the receipt names the window.
-        let full = at(CLAUDE_ACCOUNT_AUTOSWITCH.picked_moves_at_percent);
+        let full = at(ACCOUNT_AUTOSWITCH.picked_moves_at_percent);
         let mut question = ask("picked", &full);
         question.picked = true;
         assert_eq!(
@@ -1491,7 +1453,7 @@ mod tests {
                 to: "other".into(),
                 reason: SwitchReason::NearLimit {
                     window: "session".into(),
-                    used_percent: CLAUDE_ACCOUNT_AUTOSWITCH.picked_moves_at_percent
+                    used_percent: ACCOUNT_AUTOSWITCH.picked_moves_at_percent
                 },
             }
         );
@@ -1504,7 +1466,7 @@ mod tests {
                 &[
                     (
                         "session",
-                        CLAUDE_ACCOUNT_AUTOSWITCH.picked_moves_at_percent,
+                        ACCOUNT_AUTOSWITCH.picked_moves_at_percent,
                         Some(NOW + 5 * MIN),
                     ),
                     ("weekly", 96, DAYS6),
@@ -1570,7 +1532,7 @@ mod tests {
                     ("weekly", 40, DAYS6),
                     (
                         "fable_weekly",
-                        CLAUDE_ACCOUNT_AUTOSWITCH.picked_moves_at_percent,
+                        ACCOUNT_AUTOSWITCH.picked_moves_at_percent,
                         DAYS6,
                     ),
                 ],
@@ -1590,7 +1552,7 @@ mod tests {
                 to: "other".into(),
                 reason: SwitchReason::NearLimit {
                     window: "fable_weekly".into(),
-                    used_percent: CLAUDE_ACCOUNT_AUTOSWITCH.picked_moves_at_percent
+                    used_percent: ACCOUNT_AUTOSWITCH.picked_moves_at_percent
                 },
             }
         );
@@ -1601,7 +1563,7 @@ mod tests {
 
     #[test]
     fn the_table_reads_the_summons_tables_numbers_and_invents_none() {
-        let policy = &CLAUDE_ACCOUNT_AUTOSWITCH;
+        let policy = &ACCOUNT_AUTOSWITCH;
         assert_eq!(policy.default_moves_at_percent, QUOTA_POLICY.warn_percent);
         assert_eq!(policy.blocked_at_percent, QUOTA_POLICY.wall_percent);
         assert_eq!(policy.gauge_max_age_ms, QUOTA_POLICY.snapshot_max_age_ms);
@@ -1620,14 +1582,14 @@ mod tests {
     }
 
     #[test]
-    fn antigravity_policy_switches_by_room_without_org_preference() {
+    fn logins_that_name_no_organisation_type_are_chosen_by_room_alone() {
         let gauges = [
             gauge("agy-a", "", &[("session", 95, HOUR), ("weekly", 50, DAYS6)]),
             gauge("agy-b", "", &[("session", 35, HOUR), ("weekly", 45, DAYS6)]),
             gauge("agy-c", "", &[("session", 10, HOUR), ("weekly", 20, DAYS6)]),
         ];
         assert_eq!(
-            decide_with(&ANTIGRAVITY_ACCOUNT_AUTOSWITCH, &ask("agy-a", &gauges)),
+            decide(&ask("agy-a", &gauges)),
             Decision::Switch {
                 from: "agy-a".into(),
                 to: "agy-c".into(),
@@ -1640,33 +1602,7 @@ mod tests {
     }
 
     #[test]
-    fn codex_policy_constants_and_modes_match_contract() {
-        assert_eq!(CODEX_POLICY_WORD, "codex-account-autoswitch-v1");
-        assert_eq!(
-            CODEX_ACCOUNT_AUTOSWITCH.default_moves_at_percent,
-            QUOTA_POLICY.warn_percent
-        );
-        assert_eq!(
-            CODEX_ACCOUNT_AUTOSWITCH.blocked_at_percent,
-            QUOTA_POLICY.wall_percent
-        );
-        assert_eq!(
-            CODEX_ACCOUNT_AUTOSWITCH.cooldown_ms,
-            QUOTA_WAIT_POLICY.lift_read_ms
-        );
-        assert_eq!(CODEX_ACCOUNT_AUTOSWITCH.picked_moves_at_percent, 100);
-        assert!(CODEX_ACCOUNT_AUTOSWITCH.org_type_order.is_empty());
-
-        assert!(!AutoSwitchMode::Off.acts());
-        assert!(AutoSwitchMode::Ask.acts());
-        assert!(AutoSwitchMode::Auto.acts());
-        assert_eq!(AutoSwitchMode::of("off"), Some(AutoSwitchMode::Off));
-        assert_eq!(AutoSwitchMode::of("ask"), Some(AutoSwitchMode::Ask));
-        assert_eq!(AutoSwitchMode::of("auto"), Some(AutoSwitchMode::Auto));
-    }
-
-    #[test]
-    fn codex_policy_picks_healthier_candidate_across_session_and_weekly_windows() {
+    fn a_codex_login_moves_at_its_session_or_its_week_to_the_one_with_most_room() {
         let gauges = [
             gauge(
                 "codex-a",
@@ -1685,7 +1621,7 @@ mod tests {
             ),
         ];
         assert_eq!(
-            decide_with(&CODEX_ACCOUNT_AUTOSWITCH, &ask("codex-a", &gauges)),
+            decide(&ask("codex-a", &gauges)),
             Decision::Switch {
                 from: "codex-a".into(),
                 to: "codex-c".into(),
@@ -1709,7 +1645,7 @@ mod tests {
             ),
         ];
         assert_eq!(
-            decide_with(&CODEX_ACCOUNT_AUTOSWITCH, &ask("codex-a", &weekly_gauges)),
+            decide(&ask("codex-a", &weekly_gauges)),
             Decision::Switch {
                 from: "codex-a".into(),
                 to: "codex-b".into(),
@@ -1722,7 +1658,7 @@ mod tests {
     }
 
     #[test]
-    fn codex_policy_respects_cooldown_and_person_pick_until_wall() {
+    fn a_codex_login_rests_after_a_switch_and_holds_a_persons_pick_until_its_wall() {
         let gauges = [
             gauge(
                 "codex-a",
@@ -1736,18 +1672,12 @@ mod tests {
             ),
         ];
         let mut cooled = ask("codex-a", &gauges);
-        cooled.last_switch_ms = Some(NOW - CODEX_ACCOUNT_AUTOSWITCH.cooldown_ms + 1_000);
-        assert_eq!(
-            decide_with(&CODEX_ACCOUNT_AUTOSWITCH, &cooled),
-            Decision::Stay { why: "cooldown" }
-        );
+        cooled.last_switch_ms = Some(NOW - ACCOUNT_AUTOSWITCH.cooldown_ms + 1_000);
+        assert_eq!(decide(&cooled), Decision::Stay { why: "cooldown" });
 
         let mut picked = ask("codex-a", &gauges);
         picked.picked = true;
-        assert_eq!(
-            decide_with(&CODEX_ACCOUNT_AUTOSWITCH, &picked),
-            Decision::Stay { why: "picked" }
-        );
+        assert_eq!(decide(&picked), Decision::Stay { why: "picked" });
 
         let walled_gauges = [
             gauge(
@@ -1764,7 +1694,7 @@ mod tests {
         let mut walled_pick = ask("codex-a", &walled_gauges);
         walled_pick.picked = true;
         assert_eq!(
-            decide_with(&CODEX_ACCOUNT_AUTOSWITCH, &walled_pick),
+            decide(&walled_pick),
             Decision::Switch {
                 from: "codex-a".into(),
                 to: "codex-b".into(),

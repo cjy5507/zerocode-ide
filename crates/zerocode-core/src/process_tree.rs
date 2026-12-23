@@ -100,8 +100,7 @@ pub enum Ran {
 
 /// Make `command` a question rather than a session: its input closed, and
 /// its colour off whatever the person's shell exported, so a coloured
-/// heading never reads as an answer without a list (t-97498 P3-A). Every
-/// question [`run_bounded`] asks is built through here.
+/// heading never reads as an answer without a list (t-97498 P3-A).
 pub fn as_a_question(command: &mut Command) -> &mut Command {
     command
         .env("NO_COLOR", "1")
@@ -115,8 +114,7 @@ pub fn as_a_question(command: &mut Command) -> &mut Command {
 /// `OUTPUT_CAP`) so a long answer cannot stall it against a full pipe, a
 /// run past the limit is ended whole, and an output that has not reached
 /// this side when the run ends is waited for no longer than the limit's
-/// rest. The one bounded question this crate asks a CLI with (t-124593):
-/// the mirror's help question and a CLI's model list.
+/// rest (t-124593).
 pub fn run_bounded(command: &mut Command, limit: Duration) -> Ran {
     lead_own_tree(command);
     let began = Instant::now();

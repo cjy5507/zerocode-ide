@@ -12,6 +12,9 @@ publish.workspace = true
 test-support = []
 
 [dependencies]
+# A CLI's login names its owner inside base64: Codex's and Google's in a token's
+# claims, `agy`'s whole credential in the keychain's envelope.
+base64 = { workspace = true }
 judgment-provider = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

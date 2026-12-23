@@ -4,11 +4,11 @@
 //! machine's half — a managed home per account, the CLI's own login run against
 //! one of them, and the file that remembers which is selected.
 //!
-//! **This window never sees a credential.** Adding an account is `CODEX_HOME=
-//! <ours> codex login`: the CLI opens its own browser flow and writes its own
-//! `auth.json` into the directory we made. We read one thing back out of it —
-//! who logged in — and the access and refresh tokens beside that name are not
-//! parsed, not kept, and not sent.
+//! **The CLI signs in; this window does not** — `accounts.rs` says the same of
+//! Claude's. Adding an account is `CODEX_HOME=<ours> codex login`: the CLI opens
+//! its own browser flow and writes its own `auth.json` into the directory we
+//! made. The chosen one is copied into the home every pane runs in
+//! ([`materialize`]), and a usage reading sends its token to its own provider.
 //!
 //! Two things here are Codex's own rather than borrowed from the Claude half,
 //! and both are measured (Orca 1.4.164 `CodexAccountService`,
@@ -29,16 +29,24 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 pub use zerocode_core::codex_account::AUTH_FILE;
 use zerocode_core::codex_account::{
-    AuthKind, CodexAccount, CodexIdentity, CodexSelection, duplicate_of, identity_from_auth,
+    AuthKind, CodexAccount, CodexIdentity, CodexSelection, RUNTIME_HOME_SEGMENTS, duplicate_of,
+    identity_from_auth,
 };
+use zerocode_core::process_tree::{Ran, run_bounded};
+use zerocode_hookd::codex_runtime_auth::{
+    AuthSync, acquire_launch_lock_within, monotonically_fresher, same_identity, sync_locked,
+};
+
+use crate::account_store::{self, write_private};
 
 // The store's name is `zerocode_core`'s: the window writes this file and a zo
 // running outside a pane reads it to follow the chosen account (t-5777).
 pub(crate) use zerocode_core::codex_account::STORE_FILE as ACCOUNT_STORE_FILE;
 pub(crate) const MANAGED_ACCOUNTS_DIR: &str = "codex-accounts";
+/// What the id of a saved Codex login starts with.
+const ID_LETTER: char = 'c';
 pub(crate) const MANAGED_HOME_DIR: &str = "home";
 pub(crate) const SYSTEM_HOME_DIR: &str = ".codex";
 const RUNTIME_RECORD_FILE: &str = "codex-runtime-auth.json";
@@ -84,22 +92,26 @@ fn store_file(config_root: &Path) -> PathBuf {
 /// entirely the CLI's, with no chance of a name of ours colliding with a name
 /// of theirs.
 pub(crate) fn account_home(local_data_root: &Path, id: &str) -> Option<PathBuf> {
-    // Guarded even though the ids are ours: the id reaches a filesystem path,
-    // and a value that only happens to be safe today is not a check.
-    let safe = !id.is_empty()
-        && id.len() <= 64
-        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
-    safe.then(|| {
-        local_data_root
-            .join(MANAGED_ACCOUNTS_DIR)
-            .join(id)
-            .join(MANAGED_HOME_DIR)
-    })
+    account_store::folder(&local_data_root.join(MANAGED_ACCOUNTS_DIR), id)
+        .map(|own| own.join(MANAGED_HOME_DIR))
 }
 
-/// The person's own Codex home — the one a `codex` with no `CODEX_HOME` uses.
+/// The person's own Codex home, where the hooks that keep the shared one in step
+/// with it find it: a person who moved theirs with `CODEX_HOME` meant it. Never
+/// under test, where the developer's own login is nobody's fixture.
 pub(crate) fn system_home() -> Option<PathBuf> {
-    crate::person_home::person_home().map(|home| home.join(SYSTEM_HOME_DIR))
+    if cfg!(test) {
+        return None;
+    }
+    crate::person_home::person_home().map(|home| zerocode_hookd::codex_install::system_home(&home))
+}
+
+/// [`system_home`] as the window writes it.
+pub(crate) fn system_home_label() -> String {
+    system_home().map_or_else(
+        || format!("~/{SYSTEM_HOME_DIR}"),
+        |own| crate::cli_login::with_tilde_in(&own, crate::person_home::person_home().as_deref()),
+    )
 }
 
 /// The single shared Codex runtime home every ZeroCode session runs in.
@@ -132,10 +144,10 @@ pub fn resolve_runtime_home(config_root: &Path) -> PathBuf {
 /// The runtime half is t-6583's Codex check. A chosen account's panes run with
 /// `CODEX_HOME` set to the runtime home ([`launch_env`]), so that is where the
 /// CLI refreshes — and rotates — its tokens; the account's own home receives
-/// the fresher copy only at the next launch's read-back ([`materialize_into`],
-/// step 1). A usage read in between asked with the older token. Which copy is
-/// the live one is [`runtime_copy_wins`], the rule the materialize already
-/// judges by, so the two roads cannot come to disagree. A read, never a write.
+/// the fresher copy only at the next launch's read-back ([`take_back`]). A
+/// usage read in between asked with the older token. Which copy is the live one
+/// is [`runtime_copy_wins`], the rule the materialize already judges by, so the
+/// two roads cannot come to disagree. A read, never a write.
 pub fn active_home(config_root: &Path) -> Option<PathBuf> {
     let (home, kind) = active_home_in(config_root, system_home())?;
     if kind == CodexHomeKind::Account {
@@ -180,31 +192,11 @@ pub fn runtime_record_file(runtime_home: &Path) -> PathBuf {
 }
 
 pub fn read_runtime_record(runtime_home: &Path) -> CodexRuntimeAuth {
-    std::fs::read_to_string(runtime_record_file(runtime_home))
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
+    account_store::read(&runtime_record_file(runtime_home))
 }
 
 pub fn write_runtime_record(runtime_home: &Path, record: &CodexRuntimeAuth) {
-    if let Ok(text) = serde_json::to_string_pretty(record) {
-        let _ = write_private(&runtime_record_file(runtime_home), &text);
-    }
-}
-
-fn write_private(target: &Path, text: &str) -> Result<(), String> {
-    if let Some(parent) = target.parent() {
-        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    }
-    crate::durable_file::replace_bytes(target, text.as_bytes())
-        .map(|_| ())
-        .map_err(|error| error.to_string())
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    format!("{:x}", hasher.finalize())
+    let _ = account_store::write(&runtime_record_file(runtime_home), record);
 }
 
 pub fn signed_in_content(text: &str) -> bool {
@@ -230,28 +222,34 @@ fn sync_runtime_model_cache(source_home: &Path, runtime: &Path) {
     }
 }
 
-/// One `auth.json` the way the CLI writes one: an `id_token` whose payload
-/// carries the email, the account id beside it, and the `last_refresh`
-/// stamp this module's direction rule reads.
+/// [`auth_fixture_of`] one person, whose rows the tests make.
 #[cfg(test)]
 pub(crate) fn auth_fixture(account: &str, refreshed_at: &str, access: &str) -> String {
-    // base64url, no padding — the three segments `identity_from_auth`
-    // needs before it will call this a login.
-    fn segment(bytes: &[u8]) -> String {
-        const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-        let mut out = String::new();
-        for chunk in bytes.chunks(3) {
-            let mut held = 0u32;
-            for (at, byte) in chunk.iter().enumerate() {
-                held |= u32::from(*byte) << (16 - 8 * at);
-            }
-            for at in 0..(chunk.len() * 8).div_ceil(6) {
-                out.push(ALPHABET[((held >> (18 - 6 * at)) & 0x3f) as usize] as char);
-            }
-        }
-        out
-    }
-    let claims = format!(r#"{{"email":"person@example.com","sub":"{account}"}}"#);
+    auth_fixture_of(
+        ("user-person", "person@example.com"),
+        account,
+        refreshed_at,
+        access,
+    )
+}
+
+/// One `auth.json` the way the CLI writes one: an `id_token` whose payload
+/// carries the user's number and address, the account id beside it, and the
+/// `last_refresh` stamp this module's direction rule reads.
+#[cfg(test)]
+fn auth_fixture_of(
+    (user, email): (&str, &str),
+    account: &str,
+    refreshed_at: &str,
+    access: &str,
+) -> String {
+    use base64::Engine as _;
+    // The three segments `identity_from_auth` needs before it will call this a
+    // login.
+    let segment = |bytes: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+    let claims = format!(
+        r#"{{"email":"{email}","https://api.openai.com/auth":{{"chatgpt_user_id":"{user}"}}}}"#
+    );
     let id_token = format!(
         "{}.{}.{}",
         segment(br#"{"alg":"none"}"#),
@@ -272,8 +270,52 @@ pub(crate) fn auth_fixture(account: &str, refreshed_at: &str, access: &str) -> S
 /// live branch, and a second copy of the rule is a second answer waiting to
 /// disagree (t-5777).
 pub(crate) fn runtime_copy_wins(runtime: &str, stored: &str) -> bool {
-    zerocode_hookd::codex_runtime_auth::same_identity(runtime, stored)
-        && zerocode_hookd::codex_runtime_auth::monotonically_fresher(runtime, stored)
+    same_identity(runtime, stored) && monotonically_fresher(runtime, stored)
+}
+
+/// Save the login a pane renewed in the shared home to the account it is of.
+///
+/// The login that was put there, renewed, is the recorded row's, whatever name
+/// that row carries. Any other is somebody's who signed in inside a pane, or a
+/// pane's left from before a switch: it goes to the row it names, and nowhere
+/// when no row does. Filed under the recorded account it replaced that
+/// account's own login while its row kept the first name — what
+/// `accounts::home_owner_dir` stops for Claude.
+pub(crate) fn take_back(store: &CodexAccountStore, record: &CodexRuntimeAuth, runtime: &Path) {
+    let Some(recorded) = record.account.as_deref() else {
+        return;
+    };
+    let Ok(renewed) = std::fs::read_to_string(runtime.join(AUTH_FILE)) else {
+        return;
+    };
+    let put = record.written.as_deref().unwrap_or_default();
+    let (kind, who) = identity_from_auth(&renewed);
+    if put == renewed || matches!(kind, AuthKind::None) {
+        return;
+    }
+    let (put_kind, put_who) = identity_from_auth(put);
+    let owner = if kind == put_kind && who.same_login(&put_who) {
+        store.accounts.iter().find(|account| account.id == recorded)
+    } else {
+        duplicate_of(&store.accounts, &who)
+    };
+    if let Some(owner) = owner {
+        save_to(owner, &renewed);
+    }
+}
+
+/// Save a login the shared home held to the account it is of.
+///
+/// Only a PROVABLY fresher stored copy stops the save. A file Codex stamped
+/// later is the live branch of a rotating refresh token, and saving an older
+/// one over it logs that account out; anything the stamps cannot decide goes
+/// to the account — the shared home is where the pane just worked (t-5777).
+fn save_to(owner: &CodexAccount, login: &str) {
+    let own = Path::new(&owner.home_dir).join(AUTH_FILE);
+    let held = std::fs::read_to_string(&own).unwrap_or_default();
+    if !runtime_copy_wins(&held, login) {
+        let _ = write_private(&own, login);
+    }
 }
 
 /// Write the selected account's credentials into the shared runtime home,
@@ -284,123 +326,129 @@ pub fn materialize(config_root: &Path, local_data_root: &Path) -> Result<(), Str
 }
 
 pub fn materialize_into(config_root: &Path, runtime: &Path) -> Result<(), String> {
+    materialize_with(config_root, runtime, system_home())
+}
+
+/// [`materialize_into`] with the machine's own home named rather than read, so
+/// a test can hand it one that is not the developer's.
+fn materialize_with(
+    config_root: &Path,
+    runtime: &Path,
+    system: Option<PathBuf>,
+) -> Result<(), String> {
     std::fs::create_dir_all(runtime).map_err(|error| error.to_string())?;
     let store = read_store(config_root);
     let runtime_auth = runtime.join(AUTH_FILE);
+    let provenance = runtime.join(zerocode_hookd::codex_runtime_auth::PROVENANCE_FILE);
     let mut record = read_runtime_record(runtime);
 
-    let current_runtime_content = std::fs::read_to_string(&runtime_auth).ok();
-
-    // 1. Read-back: if the previous account rotated its tokens inside the
-    // runtime home, save them back to that account's store before overwriting.
-    if let Some(prev_id) = &record.account
-        && let Some(curr) = current_runtime_content.as_deref()
-        && record.written.as_deref() != Some(curr)
-        && signed_in_content(curr)
-        && let Some(prev_account) = store.accounts.iter().find(|a| &a.id == prev_id)
+    // What a pane renewed in the shared home goes back where it came from
+    // before that home is written over: to its account, or to the machine's
+    // own home, by the rules that home is written by. The second takes the
+    // lease of a launch that is under way, so only when there is something to
+    // return. A login that is not the machine's own either was made inside a
+    // pane, and goes to the row it names.
+    take_back(&store, &record, runtime);
+    let chosen = zerocode_core::codex_account::active_account(&store.accounts, &store.selection);
+    let held = std::fs::read_to_string(&runtime_auth).ok();
+    if record.account.is_none()
+        && chosen.is_some()
+        && let Some(held) = &held
+        && record.written.as_ref() != Some(held)
+        && let Some(own) = &system
+        && let Some(data_root) = runtime.ancestors().nth(RUNTIME_HOME_SEGMENTS.len())
     {
-        let prev_auth = Path::new(&prev_account.home_dir).join(AUTH_FILE);
-        // Only a PROVABLY fresher stored copy stops the write-back. A file
-        // Codex stamped later is the live branch of a rotating refresh token,
-        // and saving an older one over it logs that account out; anything the
-        // stamps cannot decide stays as it was — the runtime home is where the
-        // pane just worked.
-        let held = std::fs::read_to_string(&prev_auth).ok();
-        if !held
-            .as_deref()
-            .is_some_and(|held| runtime_copy_wins(held, curr))
+        let mirror = zerocode_hookd::codex_mirror::Home::under(data_root);
+        let returned = acquire_launch_lock_within(&mirror, crate::hooks::launch_lease_wait())
+            .and_then(|lease| sync_locked(&lease, &mirror, own));
+        if matches!(returned, Ok(AuthSync::ForeignKept))
+            && let Some(owner) = duplicate_of(&store.accounts, &identity_from_auth(held).1)
         {
-            let _ = write_private(&prev_auth, curr);
+            save_to(owner, held);
         }
     }
 
-    // 2. Materialize the active account.
-    let active = zerocode_core::codex_account::active_account(&store.accounts, &store.selection);
-    if let Some(account) = active {
-        let switched = record.account.as_deref() != Some(account.id.as_str());
-        let account_home = Path::new(&account.home_dir);
-        let stored = std::fs::read_to_string(account_home.join(AUTH_FILE))
-            .map_err(|_| "계정의 자격 증명을 읽지 못했습니다".to_string())?;
-        if !signed_in_content(&stored) {
-            return Err("계정의 자격 증명이 유효하지 않습니다".to_string());
+    // The chosen account's login, or the machine's own.
+    let source = match chosen {
+        Some(account) => Some(PathBuf::from(&account.home_dir)),
+        None => system.clone(),
+    };
+    let login = source.and_then(|home| {
+        let stored = std::fs::read_to_string(home.join(AUTH_FILE)).ok()?;
+        signed_in_content(&stored).then_some((home, stored))
+    });
+    let account = chosen.map(|account| account.id.clone());
+    let Some((home, stored)) = login else {
+        if account.is_some() {
+            return Err("계정의 자격 증명을 읽지 못했습니다".to_string());
         }
-        // The runtime home may hold a NEWER copy of this same login — a pane
-        // refreshed inside it a moment ago, and step 1 has just saved that copy
-        // into the account's home. Writing the older one back over it would
-        // hand the pane a refresh token the endpoint has already rotated away.
-        let creds = match current_runtime_content.as_deref() {
-            Some(curr) if runtime_copy_wins(curr, &stored) => curr.to_string(),
-            _ => stored,
-        };
-
-        write_private(&runtime_auth, &creds)?;
-        let hash = sha256_hex(creds.as_bytes());
-        let _ = write_private(&runtime.join(".zerocode-auth-provenance"), &hash);
-
-        if switched || record.version < RUNTIME_MODEL_CACHE_VERSION {
-            sync_runtime_model_cache(account_home, runtime);
-        }
-        carry_settings_into(runtime);
-
-        record.version = RUNTIME_MODEL_CACHE_VERSION;
-        record.account = Some(account.id.clone());
-        record.written = Some(creds);
-        write_runtime_record(runtime, &record);
-    } else {
-        // System default: read from ~/.codex if present.
-        if let Some(sys_home) = system_home() {
-            let sys_auth = sys_home.join(AUTH_FILE);
-            if let Ok(stored) = std::fs::read_to_string(&sys_auth)
-                && signed_in_content(&stored)
-            {
-                // Same rule against the machine's own login: a fresher copy in
-                // the runtime home stands. Writing it back into `~/.codex` is
-                // `zerocode_hookd::codex_runtime_auth`'s job — it holds the
-                // provenance that proves the copy started as ours — and it runs
-                // on both the launch and the pane-exit road.
-                let creds = match current_runtime_content.as_deref() {
-                    Some(curr) if runtime_copy_wins(curr, &stored) => curr.to_string(),
-                    _ => stored,
-                };
-                write_private(&runtime_auth, &creds)?;
-                let hash = sha256_hex(creds.as_bytes());
-                let _ = write_private(&runtime.join(".zerocode-auth-provenance"), &hash);
-                if record.account.is_some() || record.version < RUNTIME_MODEL_CACHE_VERSION {
-                    sync_runtime_model_cache(&sys_home, runtime);
-                }
-                carry_settings_into(runtime);
-                record.version = RUNTIME_MODEL_CACHE_VERSION;
-                record.account = None;
-                record.written = Some(creds);
-                write_runtime_record(runtime, &record);
-                return Ok(());
-            }
-        }
-        let _ = std::fs::remove_file(&runtime_auth);
-        let _ = std::fs::remove_file(runtime.join(".zerocode-auth-provenance"));
+        account_store::remove_if_present(&runtime_auth, "공용 홈의 로그인 파일을")?;
+        let _ = std::fs::remove_file(provenance);
         record.account = None;
         record.written = None;
         write_runtime_record(runtime, &record);
+        return Ok(());
+    };
+
+    // The runtime home may hold a NEWER copy of this same login — a pane
+    // refreshed inside it a moment ago. Writing the older one back over it
+    // would hand the pane a refresh token the endpoint has already rotated
+    // away. Only the copy put there for this same choice: one person can be an
+    // account here and the machine's own login as well, and either one's copy
+    // kept for the other is one login in two homes, which the next renewal
+    // breaks. Its provenance stays what was planted: that is the proof by
+    // which `zerocode_hookd::codex_runtime_auth` returns a renewed copy of the
+    // machine's own login to `~/.codex`.
+    let renewed =
+        held.is_some_and(|held| record.account == account && runtime_copy_wins(&held, &stored));
+    if !renewed {
+        write_private(&runtime_auth, &stored)?;
+        let planted = crate::artifact_runtime::sha256_hex(stored.as_bytes());
+        let _ = write_private(&provenance, &planted);
     }
+
+    if record.account != account || record.version < RUNTIME_MODEL_CACHE_VERSION {
+        sync_runtime_model_cache(&home, runtime);
+    }
+    if let Some(system) = &system {
+        carry_settings(system, runtime);
+    }
+
+    record.version = RUNTIME_MODEL_CACHE_VERSION;
+    record.account = account;
+    // What its own home holds. A renewed copy kept above has not been returned
+    // there yet, and by this the next put can tell.
+    record.written = Some(stored);
+    write_runtime_record(runtime, &record);
     Ok(())
 }
 
+/// Put the login of the account `id`, just made or signed in to again, in the
+/// shared home when that account is the chosen one. That home is otherwise not
+/// touched: with the machine's own login chosen it can hold one somebody made
+/// inside a pane, which is theirs.
+fn put_if_chosen(config_root: &Path, store: &CodexAccountStore, id: &str) {
+    if store.selection.active.as_deref() == Some(id) {
+        let _ = materialize_into(config_root, &resolve_runtime_home(config_root));
+    }
+}
+
+/// The saved accounts. An older window took a login with a key beside its tokens
+/// for the key alone and saved its row without a name: such a row is named by
+/// the login its home holds. A key alone names nobody.
 pub fn read_store(config_root: &Path) -> CodexAccountStore {
-    std::fs::read_to_string(store_file(config_root))
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
+    let mut store: CodexAccountStore = account_store::read(&store_file(config_root));
+    for row in &mut store.accounts {
+        if row.login_id().is_none() {
+            let (_, login) = identity_in(Path::new(&row.home_dir));
+            row.accept_identity(login);
+        }
+    }
+    store
 }
 
 pub(crate) fn write_store(config_root: &Path, store: &CodexAccountStore) -> Result<(), String> {
-    let file = store_file(config_root);
-    if let Some(parent) = file.parent() {
-        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    }
-    let text = serde_json::to_string_pretty(store).map_err(|error| error.to_string())?;
-    crate::durable_file::replace_bytes(&file, text.as_bytes())
-        .map(|_| ())
-        .map_err(|error| error.to_string())
+    account_store::write(&store_file(config_root), store)
 }
 
 /// Who is signed in inside this home, and how.
@@ -442,9 +490,10 @@ fn refuse_custom_provider_carry() -> Result<(), String> {
         return Ok(());
     };
     Err(format!(
-        "`~/{SYSTEM_HOME_DIR}/config.toml` 이 `model_provider = \"{named}\"` 를 지정하고 있습니다. \
+        "`{}/config.toml` 이 `model_provider = \"{named}\"` 를 지정하고 있습니다. \
          그 설정이 새 계정의 홈으로 함께 옮겨지면 방금 만든 OAuth 자격 증명이 쓰이지 않습니다. \
-         그 줄을 지우거나 주석 처리한 뒤 다시 추가해 주세요 — 설정 파일은 건드리지 않았습니다."
+         그 줄을 지우거나 주석 처리한 뒤 다시 추가해 주세요 — 설정 파일은 건드리지 않았습니다.",
+        system_home_label()
     ))
 }
 
@@ -545,26 +594,15 @@ pub fn relogin_system(program: &str) -> Result<(), String> {
     run_login(program, &home)
 }
 
-/// Log the machine's own login out, through the CLI's own verb.
+/// Log the machine's own login out, through the CLI's own verb
+/// (`cli_login::run_logout`).
 ///
-/// `codex logout` removes the stored credential; we do not delete the file
-/// ourselves, because the CLI is the one that knows what else it keeps
-/// beside it. The mirror homes follow on their next launch: a system home with
-/// no login takes back the copy that was planted there (`codex_runtime_auth`).
+/// The shared home follows: a system home with no login takes back the copy that
+/// was planted there (`codex_runtime_auth`).
 pub fn logout_system(program: &str) -> Result<(), String> {
     let home = system_home().ok_or("홈 폴더를 찾을 수 없습니다")?;
-    let output = codex_command(program, &home)
-        .arg("logout")
-        .output()
-        .map_err(|error| format!("{program}을(를) 실행할 수 없습니다: {error}"))?;
-    if output.status.success() || !signed_in(&home) {
-        return Ok(());
-    }
-    let said = String::from_utf8_lossy(&output.stderr).trim().to_string();
-    Err(if said.is_empty() {
-        "로그아웃이 완료되지 않았습니다".to_string()
-    } else {
-        said
+    crate::cli_login::run_logout(program, codex_command(program, &home).arg("logout"), || {
+        !signed_in(&home)
     })
 }
 
@@ -584,10 +622,10 @@ fn run_login(program: &str, home: &Path) -> Result<(), String> {
     let witness = home.join(AUTH_FILE);
     let any_change = |_: &str| true;
     crate::cli_login::run_login(
-        program,
+        codex_command(program, home),
         &["login"],
-        zerocode_core::codex_account::HOME_VAR,
         home,
+        crate::proc::Io::Null,
         Some(crate::cli_login::Witness::taken(&witness, &any_change)),
     )
 }
@@ -603,14 +641,15 @@ pub fn add_account(
     program: &str,
     now: i64,
 ) -> Result<CodexAccountStore, String> {
-    let id = new_id(now);
+    let id = account_store::new_id(ID_LETTER, now);
     let home = account_home(local_data_root, &id).ok_or("계정을 저장할 위치를 찾지 못했습니다")?;
     let result = add_into(config_root, program, &id, &home, now);
-    if result.is_err() {
+    match &result {
+        Ok(store) => put_if_chosen(config_root, store, &id),
         // The account directory, not just the home inside it.
-        let _ = std::fs::remove_dir_all(home.parent().unwrap_or(&home));
-    } else {
-        let _ = materialize(config_root, local_data_root);
+        Err(_) => {
+            let _ = std::fs::remove_dir_all(home.parent().unwrap_or(&home));
+        }
     }
     result
 }
@@ -634,13 +673,23 @@ fn add_into(
     // in, and a home seeded afterwards is a first run that already happened.
     carry_settings_into(home);
     run_login(program, home)?;
+    list_added(config_root, id, home, now)
+}
+
+/// The login this home now holds, as a new row of the list.
+fn list_added(
+    config_root: &Path,
+    id: &str,
+    home: &Path,
+    now: i64,
+) -> Result<CodexAccountStore, String> {
     let (kind, identity) = identity_in(home);
     if matches!(kind, AuthKind::None) {
         return Err("로그인이 계정 정보를 남기지 않았습니다".into());
     }
     let mut store = read_store(config_root);
-    if let Some(held) = duplicate_of(&store.accounts, &identity) {
-        return Err(format!("{}은(는) 이미 추가된 계정입니다", held.label()));
+    if duplicate_of(&store.accounts, &identity).is_some() {
+        return Err(account_store::ALREADY_ADDED.into());
     }
     store.accounts.push(CodexAccount {
         id: id.to_string(),
@@ -650,11 +699,9 @@ fn add_into(
         home_dir: home.to_string_lossy().into_owned(),
         added_at: now,
     });
-    // The first account added becomes the selected one. Unlike the Claude half
-    // this is a real change of state — with no selection, Codex runs as the
-    // machine's own login, and somebody who just added an account meant to use
-    // it.
-    if store.selection.active.is_none() {
+    // Only the first account added is chosen by itself: with others saved, no
+    // selection is the machine's own login, chosen by the person.
+    if store.accounts.len() == 1 {
         store.selection.active = Some(id.to_string());
     }
     write_store(config_root, &store)?;
@@ -671,29 +718,36 @@ fn add_into(
 /// answers `Not logged in` with exit 1 in a home with no login, and
 /// `Logged in …` with exit 0 in one that has one.
 ///
-/// The verdict is the exit status AND the absence of a signed-out phrase,
-/// through the shared phrase list rather than a second copy of it
-/// (`usage::shows_codex_signed_out`) — the mistake those phrases guard
-/// against is the same mistake here.
-///
-/// Any failure to run counts as "not alive", which is safe because the row is
-/// only marked when the STORE also says it has credentials: a broken CLI
-/// cannot invent an expiry for an account that never had a login.
+/// The same three outcomes as the Claude half, for the same reason: only the
+/// CLI's own words say a login is gone — read through the shared phrase list
+/// (`usage::shows_codex_signed_out`) rather than a second copy of it. A CLI that
+/// could not start, did not answer in time or ended over something else — a
+/// config it cannot read ends with 1 too — has learned nothing: `None`.
 ///
 /// The environment matches `run_login`'s: this home chosen, so an ambient
 /// `CODEX_HOME` cannot make every account answer for the same one.
-pub fn login_alive(program: &str, home: &Path) -> bool {
-    let answered = codex_command(program, home)
-        .args(["login", "status"])
-        .output();
-    let Ok(output) = answered else { return false };
-    if !output.status.success() {
-        return false;
+pub fn login_alive(program: &str, home: &Path) -> Option<bool> {
+    let asked = run_bounded(
+        codex_command(program, home).args(["login", "status"]),
+        crate::accounts::LOGIN_PROBE_DEADLINE,
+    );
+    let Ran::Ended {
+        code: Some(code @ (0 | 1)),
+        stdout,
+        stderr,
+    } = asked
+    else {
+        return None;
+    };
+    let gone = [stdout, stderr]
+        .iter()
+        .flatten()
+        .any(|said| crate::usage::shows_codex_signed_out(said));
+    match (code, gone) {
+        (_, true) => Some(false),
+        (0, false) => Some(true),
+        _ => None,
     }
-    let mut said = String::from_utf8_lossy(&output.stdout).into_owned();
-    said.push('\n');
-    said.push_str(&String::from_utf8_lossy(&output.stderr));
-    !crate::usage::shows_codex_signed_out(&said)
 }
 
 /// Log in again into the home an account already has.
@@ -706,47 +760,67 @@ pub fn login_alive(program: &str, home: &Path) -> bool {
 ///
 /// The same `run_login` the add road uses — one login mechanism, so the PATH
 /// hydration and the drained pipes cannot come to differ between adding and
-/// repairing.
+/// repairing — run beside the home, as Claude's is: the browser may still be
+/// signed in as somebody else, and a login that landed in the home itself
+/// turned the row into that person and lost the one it had.
 ///
-/// Three deliberate differences from `add_into`:
-///
-/// * `carry_settings_into` is NOT called. This home has already had its first
-///   run; carrying again would overwrite whatever the person has changed
-///   inside it since, which is the very thing this repair exists to keep.
-/// * The refusal reads THIS HOME's config rather than the system one. Nothing
-///   is being carried, so the add road's question ("would the carry bring a
-///   pinned provider along?") does not apply — but the failure it guards
-///   against does: a home that pins its own `model_provider` leaves the fresh
-///   OAuth credentials sitting unused, and nothing on screen says why.
-/// * No duplicate check. The Claude pair has none either, and a repair that
-///   lands on somebody already in the list is a conflict neither half decides
-///   today — inventing a rule here alone would make the two roads disagree.
+/// The refusal reads THIS HOME's config rather than the system one: a home
+/// that pins its own `model_provider` leaves the fresh OAuth credentials
+/// sitting unused, and nothing on screen says why.
 pub fn relogin_account(
     config_root: &Path,
     program: &str,
     id: &str,
 ) -> Result<CodexAccountStore, String> {
+    let home = read_store(config_root)
+        .accounts
+        .into_iter()
+        .find(|account| account.id == id)
+        .map(|account| PathBuf::from(account.home_dir))
+        .ok_or("그런 계정이 없습니다")?;
+    refuse_pinned_provider_in(&home)?;
+    let attempt = home.with_file_name(account_store::PENDING_LOGIN_DIR);
+    std::fs::create_dir_all(&attempt).map_err(|error| error.to_string())?;
+    carry_settings(&home, &attempt);
+    let taken = run_login(program, &attempt).and_then(|()| take_login(config_root, id, &attempt));
+    let _ = std::fs::remove_dir_all(&attempt);
+    let store = taken?;
+    put_if_chosen(config_root, &store, id);
+    Ok(store)
+}
+
+/// Move the login that landed in `attempt` into the row it was made for.
+fn take_login(config_root: &Path, id: &str, attempt: &Path) -> Result<CodexAccountStore, String> {
+    let login = std::fs::read_to_string(attempt.join(AUTH_FILE)).unwrap_or_default();
+    let (kind, identity) = identity_from_auth(&login);
+    if matches!(kind, AuthKind::None) {
+        return Err("로그인이 계정 정보를 남기지 않았습니다".into());
+    }
+    // The list is read again as well: a login waits on a browser for minutes,
+    // and what the other rows did meanwhile stands.
     let mut store = read_store(config_root);
     let held = store
         .accounts
         .iter_mut()
         .find(|account| account.id == id)
-        .ok_or("그런 계정이 없습니다")?;
-    let home = PathBuf::from(held.home_dir.clone());
-    refuse_pinned_provider_in(&home)?;
-    run_login(program, &home)?;
-    let (kind, identity) = identity_in(&home);
-    if matches!(kind, AuthKind::None) {
-        return Err("로그인이 계정 정보를 남기지 않았습니다".into());
+        .ok_or("로그인 중 계정이 바뀌었습니다. 계정 목록을 새로 확인하세요")?;
+    let own = Path::new(&held.home_dir).join(AUTH_FILE);
+    // A row made with a key names nobody and takes the first name it gets. One
+    // whose person has changed their address knows them by the login it holds.
+    let theirs = held
+        .login_id()
+        .is_none_or(|row| identity.login_id() == Some(row))
+        || std::fs::read_to_string(&own).is_ok_and(|stored| same_identity(&login, &stored));
+    if !theirs {
+        return Err(
+            "다른 계정으로 로그인해서 이 계정의 로그인은 그대로 두었습니다. 브라우저에서 이 계정으로 \
+             바꾼 뒤 다시 로그인하세요. 새 계정이라면 「계정 추가」를 누르세요."
+                .into(),
+        );
     }
-    // Re-read rather than kept: the CLI asks which account to use and nobody
-    // promised it would be the same person as before.
-    held.email = identity.email;
-    held.workspace_label = identity.workspace_label;
-    held.provider_account_id = identity.provider_account_id;
+    write_private(&own, &login)?;
+    held.accept_identity(identity);
     write_store(config_root, &store)?;
-    let runtime = resolve_runtime_home(config_root);
-    let _ = materialize_into(config_root, &runtime);
     Ok(store)
 }
 
@@ -765,16 +839,6 @@ fn refuse_pinned_provider_in(home: &Path) -> Result<(), String> {
          그 설정이 남아 있으면 다시 로그인해도 새 OAuth 자격 증명이 쓰이지 않습니다. \
          그 줄을 지우거나 주석 처리한 뒤 다시 시도해 주세요 — 설정 파일은 건드리지 않았습니다."
     ))
-}
-
-/// An id from the clock plus a counter, so two adds in one millisecond cannot
-/// collide. No randomness: this crate has none, and a monotonic suffix is
-/// enough for a list a person edits by hand.
-fn new_id(now: i64) -> String {
-    use std::sync::atomic::{AtomicU32, Ordering};
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    let seq = NEXT.fetch_add(1, Ordering::Relaxed);
-    format!("c{now}-{seq}")
 }
 
 /// Choose an account, or `None` for the machine's own login.
@@ -821,13 +885,27 @@ pub fn remove_account(
         && Path::new(&gone.home_dir) == mine
         && let Some(owned) = mine.parent()
     {
+        // A login that would not go keeps its row, and the refusal says so. The
+        // app may have ended before a sign-in again was taken in.
+        for login in [&mine, &owned.join(account_store::PENDING_LOGIN_DIR)] {
+            account_store::remove_if_present(&login.join(AUTH_FILE), "로그인 파일을")?;
+        }
         let _ = std::fs::remove_dir_all(owned);
     }
-    if store.selection.active.as_deref() == Some(id) {
+    let chosen = store.selection.active.as_deref() == Some(id);
+    if chosen {
         store.selection.active = None;
     }
     write_store(config_root, &store)?;
-    materialize(config_root, local_data_root)?;
+    // The shared home holds the login of the one chosen, or still this one's:
+    // put there before a switch, or made inside a pane.
+    let shared = runtime_home(local_data_root);
+    let (_, holder) = identity_in(&shared);
+    let theirs = duplicate_of(std::slice::from_ref(&gone), &holder).is_some()
+        && duplicate_of(&store.accounts, &holder).is_none();
+    if chosen || theirs || read_runtime_record(&shared).account.as_deref() == Some(id) {
+        materialize_into(config_root, &shared)?;
+    }
     Ok(store)
 }
 
@@ -966,6 +1044,38 @@ mod tests {
 
     use super::*;
 
+    /// Only the CLI's own words may accuse a login (the Claude half's rule and
+    /// its test: `only_the_clis_own_no_accuses_a_login_and_everything_else_is_unknown`).
+    ///
+    /// Codex says both answers on stderr and gives the no a 1 — the same 1 it
+    /// ends with over a config it cannot read, so the code alone is no verdict.
+    #[test]
+    fn only_the_clis_own_words_accuse_a_codex_login_and_everything_else_is_unknown() {
+        let root = tempfile::tempdir().expect("no temp dir");
+        let dir = root.path();
+        let said = |name: &str, body: &str| {
+            let program = crate::test_host::fake_program(dir, name, body);
+            login_alive(&program.to_string_lossy(), dir)
+        };
+        for (name, body, answer) in [
+            ("in", "echo 'Logged in using ChatGPT' >&2", Some(true)),
+            ("out", "echo 'Not logged in' >&2; exit 1", Some(false)),
+            (
+                "unread",
+                "echo 'Error checking login status: no permission' >&2; exit 1",
+                None,
+            ),
+            ("angry", "echo 'Not logged in' >&2; exit 3", None),
+        ] {
+            assert_eq!(said(name, body), answer, "{name}: {body}");
+        }
+        assert_eq!(
+            login_alive(&dir.join("not-a-program").to_string_lossy(), dir),
+            None,
+            "a CLI that never started accused a login"
+        );
+    }
+
     /// A store with one account, selected, whose home holds `held`.
     fn one_selected_account(root: &Path, held: &str) -> (PathBuf, PathBuf) {
         let home = account_home(root, "acct-1").expect("a safe id");
@@ -986,6 +1096,230 @@ mod tests {
         };
         write_store(root, &store).expect("store");
         (home, runtime_home(root))
+    }
+
+    /// A sign-in waits on a browser for minutes. What the card's other rows did
+    /// to the list meanwhile stands when this one is written.
+    #[cfg(unix)]
+    #[test]
+    fn signing_in_again_keeps_what_the_list_became_while_it_waited() {
+        let root = tempfile::tempdir().expect("a data root");
+        let login = auth_fixture("account-one", "2026-09-17T02:48:26Z", "at-old");
+        one_selected_account(root.path(), &login);
+        let mut meanwhile = read_store(root.path());
+        meanwhile.accounts.push(CodexAccount {
+            id: "acct-2".to_string(),
+            ..meanwhile.accounts[0].clone()
+        });
+        let made = tempfile::tempdir().expect("what the sign-in leaves");
+        write_store(made.path(), &meanwhile).expect("the list by then");
+        std::fs::write(
+            made.path().join(AUTH_FILE),
+            auth_fixture("account-one", "2026-09-18T02:48:26Z", "at-new"),
+        )
+        .expect("the new login");
+        let cli = crate::test_host::fake_program(
+            made.path(),
+            "codex",
+            &format!(
+                "cp '{}' '{}'\ncp '{}' \"$CODEX_HOME/{AUTH_FILE}\"",
+                store_file(made.path()).display(),
+                store_file(root.path()).display(),
+                made.path().join(AUTH_FILE).display(),
+            ),
+        );
+
+        let after = relogin_account(root.path(), &cli.to_string_lossy(), "acct-1")
+            .expect("signed in again");
+        let ids = |store: &CodexAccountStore| {
+            let rows = store.accounts.iter();
+            rows.map(|account| account.id.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&after), ["acct-1", "acct-2"]);
+        assert_eq!(ids(&read_store(root.path())), ids(&after));
+    }
+
+    /// The person went back to the machine's own login. One more account saved
+    /// is one more to choose from, and only the very first is chosen by itself.
+    #[test]
+    fn an_added_account_is_chosen_by_itself_only_when_it_is_the_first() {
+        let root = tempfile::tempdir().expect("a data root");
+        let add = |id: &str, account: &str| {
+            let home = account_home(root.path(), id).expect("a safe id");
+            std::fs::create_dir_all(&home).expect("home");
+            let login = auth_fixture(account, "2026-09-17T02:48:26Z", "at-added");
+            std::fs::write(home.join(AUTH_FILE), login).expect("the new login");
+            list_added(root.path(), id, &home, 1).expect("added")
+        };
+        let mut store = add("acct-1", "account-one");
+        assert_eq!(store.selection.active.as_deref(), Some("acct-1"));
+
+        store.selection.active = None;
+        write_store(root.path(), &store).expect("back to the machine's own login");
+        let store = add("acct-2", "account-two");
+        assert_eq!((store.accounts.len(), store.selection.active), (2, None));
+    }
+
+    /// A row an older window saved without a name is named by the login its home
+    /// holds, so it is told from the others and is nobody else's to sign in to.
+    #[test]
+    fn a_row_saved_without_a_name_is_named_by_the_login_it_holds() {
+        let root = tempfile::tempdir().expect("a data root");
+        let login = auth_fixture("account-one", "2026-09-17T02:48:26Z", "at-old");
+        let (home, _) = one_selected_account(root.path(), &login);
+        let named = read_store(root.path());
+        let mut nameless = named.clone();
+        nameless.accounts[0].accept_identity(CodexIdentity::default());
+        write_store(root.path(), &nameless).expect("a row without a name");
+        assert_eq!(read_store(root.path()).accounts, named.accounts);
+
+        std::fs::write(home.join(AUTH_FILE), r#"{"OPENAI_API_KEY":"sk-only"}"#).expect("a key");
+        assert_eq!(read_store(root.path()).accounts, nameless.accounts);
+    }
+
+    /// The chosen account is signed out. Another one is removed all the same.
+    #[test]
+    fn an_account_is_removed_while_the_chosen_one_is_signed_out() {
+        let root = tempfile::tempdir().expect("a data root");
+        let login = auth_fixture("account-one", "2026-09-17T02:48:26Z", "at-old");
+        let (home, _) = one_selected_account(root.path(), &login);
+        let mut store = read_store(root.path());
+        store.accounts.push(CodexAccount {
+            id: "acct-2".to_string(),
+            ..store.accounts[0].clone()
+        });
+        write_store(root.path(), &store).expect("store");
+        std::fs::remove_file(home.join(AUTH_FILE)).expect("signed out");
+
+        let left = remove_account(root.path(), root.path(), "acct-2").expect("removed");
+        assert_eq!(left.accounts.len(), 1);
+        assert_eq!(left.selection.active.as_deref(), Some("acct-1"));
+    }
+
+    /// With the machine's own login chosen, the shared home can hold one that
+    /// somebody made inside a pane, and that login is theirs. Changing an
+    /// account nobody runs as leaves it there; removing the account it is of
+    /// takes it along.
+    #[cfg(unix)]
+    #[test]
+    fn an_account_that_is_not_chosen_changes_without_touching_the_shared_home() {
+        let root = tempfile::tempdir().expect("a data root");
+        let login = auth_fixture("account-one", "2026-09-17T02:48:26Z", "at-old");
+        let (home, runtime) = one_selected_account(root.path(), &login);
+        let mut store = read_store(root.path());
+        store.selection.active = None;
+        write_store(root.path(), &store).expect("the machine's own login");
+        let theirs = auth_fixture("account-three", "2026-09-18T02:48:26Z", "at-theirs");
+        std::fs::create_dir_all(&runtime).expect("runtime home");
+        std::fs::write(runtime.join(AUTH_FILE), &theirs).expect("a login made in a pane");
+        let shared = || std::fs::read_to_string(runtime.join(AUTH_FILE)).ok();
+
+        let cli = crate::test_host::fake_program(
+            root.path(),
+            "codex",
+            &format!(
+                "cp '{}' \"$CODEX_HOME/{AUTH_FILE}\"",
+                home.join(AUTH_FILE).display()
+            ),
+        );
+        relogin_account(root.path(), &cli.to_string_lossy(), "acct-1").expect("signed in again");
+        assert_eq!(shared(), Some(theirs.clone()));
+        remove_account(root.path(), root.path(), "acct-1").expect("removed");
+        assert_eq!(shared(), Some(theirs));
+
+        one_selected_account(root.path(), &login);
+        write_store(root.path(), &store).expect("the machine's own login again");
+        std::fs::write(runtime.join(AUTH_FILE), &login).expect("the account's, made in a pane");
+        remove_account(root.path(), root.path(), "acct-1").expect("removed again");
+        assert_eq!(shared(), None, "a removed account's login went on");
+    }
+
+    /// A login file that will not go keeps its row: with the row gone, nothing
+    /// says the login is still there.
+    #[test]
+    fn a_login_that_will_not_go_keeps_its_row() {
+        for held in [MANAGED_HOME_DIR, account_store::PENDING_LOGIN_DIR] {
+            let root = tempfile::tempdir().expect("a data root");
+            let login = auth_fixture("account-one", "2026-09-17T02:48:26Z", "at-old");
+            let (home, _) = one_selected_account(root.path(), &login);
+            let stuck = home.with_file_name(held).join(AUTH_FILE);
+            let _ = std::fs::remove_file(&stuck);
+            // A folder is what removing a file never takes, on any system.
+            std::fs::create_dir_all(&stuck).expect("in the login's place");
+
+            remove_account(root.path(), root.path(), "acct-1").expect_err(held);
+            assert_eq!(read_store(root.path()).accounts.len(), 1, "{held}");
+        }
+    }
+
+    /// The browser was still signed in as somebody else: the row keeps its own
+    /// login and name, and nothing of the other is left behind.
+    #[cfg(unix)]
+    #[test]
+    fn signing_in_again_as_somebody_else_leaves_the_account_as_it_was() {
+        let root = tempfile::tempdir().expect("a data root");
+        let mine = auth_fixture("account-one", "2026-09-17T02:48:26Z", "at-mine");
+        let (home, _) = one_selected_account(root.path(), &mine);
+        let theirs = tempfile::tempdir().expect("what the sign-in leaves");
+        std::fs::write(
+            theirs.path().join(AUTH_FILE),
+            auth_fixture("account-two", "2026-09-18T02:48:26Z", "at-theirs"),
+        )
+        .expect("another login");
+        let cli = crate::test_host::fake_program(
+            theirs.path(),
+            "codex",
+            &format!(
+                "cp '{}' \"$CODEX_HOME/{AUTH_FILE}\"",
+                theirs.path().join(AUTH_FILE).display()
+            ),
+        );
+
+        // A token may name no address: the row's account id says whose it is.
+        for address in [Some("person@example.com".to_string()), None] {
+            let mut store = read_store(root.path());
+            store.accounts[0].email = address;
+            write_store(root.path(), &store).expect("the row");
+            relogin_account(root.path(), &cli.to_string_lossy(), "acct-1")
+                .expect_err("another person's login was taken");
+            assert_eq!(read_store(root.path()).accounts, store.accounts);
+            assert_eq!(
+                std::fs::read_to_string(home.join(AUTH_FILE)).expect("the row's login"),
+                mine
+            );
+            assert!(
+                !home
+                    .with_file_name(account_store::PENDING_LOGIN_DIR)
+                    .exists()
+            );
+        }
+    }
+
+    /// Somebody whose ChatGPT address has changed signs in again: the login is
+    /// theirs, and the row takes the new address.
+    #[test]
+    fn signing_in_again_under_a_new_address_is_the_same_person() {
+        let root = tempfile::tempdir().expect("a data root");
+        let mine = auth_fixture("account-one", "2026-09-17T02:48:26Z", "at-mine");
+        let (home, _) = one_selected_account(root.path(), &mine);
+        let attempt = tempfile::tempdir().expect("what the sign-in leaves");
+        let renamed = auth_fixture_of(
+            ("user-person", "renamed@example.com"),
+            "account-one",
+            "2026-09-18T02:48:26Z",
+            "at-renamed",
+        );
+        std::fs::write(attempt.path().join(AUTH_FILE), &renamed).expect("their new login");
+
+        let store = take_login(root.path(), "acct-1", attempt.path()).expect("their own login");
+        assert_eq!(
+            store.accounts[0].email.as_deref(),
+            Some("renamed@example.com")
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.join(AUTH_FILE)).expect("the row's login"),
+            renamed
+        );
     }
 
     /// The variable a launch names is the one a look names (t-76759): the
@@ -1133,6 +1467,192 @@ mod tests {
         );
     }
 
+    /// A login in the shared home goes to the account it names. A stranger's is
+    /// saved nowhere, and one renewed by a pane from before a switch does not
+    /// land on the account chosen since.
+    #[test]
+    fn a_login_in_the_shared_home_goes_to_the_account_it_names() {
+        let root = tempfile::tempdir().expect("a data root");
+        let mine = auth_fixture("account-one", "2026-09-17T02:48:26Z", "at-mine");
+        let (home, runtime) = one_selected_account(root.path(), &mine);
+        let mut store = read_store(root.path());
+        let other = account_home(root.path(), "acct-2").expect("a safe id");
+        store.accounts.push(CodexAccount {
+            id: "acct-2".to_string(),
+            provider_account_id: Some("account-two".to_string()),
+            home_dir: other.to_string_lossy().into_owned(),
+            ..store.accounts[0].clone()
+        });
+        write_store(root.path(), &store).expect("store");
+        materialize_into(root.path(), &runtime).expect("materialize");
+        let read = |home: &Path| std::fs::read_to_string(home.join(AUTH_FILE)).ok();
+
+        let person = ("user-person", "person@example.com");
+        for (who, account, kept) in [
+            (person, "account-three", false),
+            // A colleague in the same workspace.
+            (("user-other", "other@example.com"), "account-one", false),
+            (person, "account-two", true),
+        ] {
+            let theirs = auth_fixture_of(who, account, "2026-09-22T00:00:00Z", "at-theirs");
+            std::fs::write(runtime.join(AUTH_FILE), &theirs).expect("another login");
+            materialize_into(root.path(), &runtime).expect("materialize");
+            assert_eq!(read(&other), kept.then_some(theirs));
+            assert_eq!(read(&home), Some(mine.clone()), "a login was lost");
+            assert_eq!(read(&runtime), Some(mine.clone()), "a pane runs as another");
+        }
+    }
+
+    /// The login that was put in the shared home, renewed, is still the row's it
+    /// was put there for. An older window left rows that share a name and rows
+    /// whose home holds a login of another name, and by name alone their next
+    /// switch signed them out.
+    #[test]
+    fn a_renewed_login_goes_back_to_the_row_it_was_put_there_for() {
+        let root = tempfile::tempdir().expect("a data root");
+        let mine = auth_fixture("account-one", "2026-09-17T02:48:26Z", "at-mine");
+        let (home, runtime) = one_selected_account(root.path(), &mine);
+        let mut store = read_store(root.path());
+        let second = account_home(root.path(), "acct-2").expect("a safe id");
+        std::fs::create_dir_all(&second).expect("the second account's home");
+        store.accounts.push(CodexAccount {
+            id: "acct-2".to_string(),
+            home_dir: second.to_string_lossy().into_owned(),
+            ..store.accounts[0].clone()
+        });
+        store.selection.active = Some("acct-2".to_string());
+        write_store(root.path(), &store).expect("two rows of one name");
+        let read = |home: &Path| std::fs::read_to_string(home.join(AUTH_FILE)).expect("a login");
+
+        for (held, address) in [
+            ("account-one", "person@example.com"),
+            ("account-no-row-names", "person@example.com"),
+            // They changed their address, and the renewed token says so.
+            ("account-one", "renamed@example.com"),
+        ] {
+            let put = auth_fixture(held, "2026-09-18T02:48:26Z", "at-put");
+            std::fs::write(second.join(AUTH_FILE), put).expect("the row's login");
+            materialize_into(root.path(), &runtime).expect("materialize");
+            let renewed = auth_fixture_of(
+                ("user-person", address),
+                held,
+                "2026-09-21T06:32:33Z",
+                "at-renewed",
+            );
+            std::fs::write(runtime.join(AUTH_FILE), &renewed).expect("a pane renewed it");
+            materialize_into(root.path(), &runtime).expect("materialize");
+            assert_eq!(
+                read(&second),
+                renewed,
+                "{held}, {address}: the row kept a spent login"
+            );
+        }
+        assert_eq!(read(&home), mine, "another row's login was replaced");
+    }
+
+    /// The shapes a sync takes for a credential: an account id and an access
+    /// token.
+    const ACCOUNT: &str = "00000000-0000-0000-0000-000000000001";
+    const JWT: &str = "eyJhbGciOiJub25lIn0.eyJzdWIiOiJ0ZXN0In0.c2lnbmF0dXJl";
+
+    /// A pane renewed the machine's own login in the shared home, and something
+    /// about the saved accounts was changed before the pane ended. The renewed
+    /// login still reaches the machine's own home: left behind, the next launch
+    /// put the spent one back, and the login died on both sides.
+    #[test]
+    fn a_renewed_login_of_the_machines_own_still_goes_home() {
+        let root = tempfile::tempdir().expect("a data root");
+        let system = tempfile::tempdir().expect("the machine's own home");
+        let mirror = zerocode_hookd::codex_mirror::Home::under(root.path());
+        let own = system.path().join(AUTH_FILE);
+        let put = || {
+            materialize_with(root.path(), mirror.path(), Some(system.path().into()))
+                .expect("materialize");
+        };
+        std::fs::write(&own, auth_fixture(ACCOUNT, "2026-09-17T02:48:26Z", JWT)).expect("login");
+        put();
+
+        let renewed = auth_fixture(ACCOUNT, "2026-09-21T06:32:33Z", JWT);
+        std::fs::write(mirror.path().join(AUTH_FILE), &renewed).expect("the pane renewed it");
+        put();
+        zerocode_hookd::codex_runtime_auth::sync(&mirror, system.path()).expect("the pane ended");
+        assert_eq!(std::fs::read_to_string(&own).expect("the login"), renewed);
+
+        // An account is chosen instead, the same person's: the renewed login
+        // goes home first, and the account's own takes its place. The home was
+        // filled once more in between, as it is when another account is removed.
+        let renewed = auth_fixture(ACCOUNT, "2026-09-22T06:32:33Z", JWT);
+        std::fs::write(mirror.path().join(AUTH_FILE), &renewed).expect("the pane renewed it");
+        put();
+        let chosen = auth_fixture(ACCOUNT, "2026-09-18T02:48:26Z", "at-chosen");
+        one_selected_account(root.path(), &chosen);
+        put();
+        assert_eq!(std::fs::read_to_string(&own).expect("the login"), renewed);
+        assert_eq!(
+            std::fs::read_to_string(mirror.path().join(AUTH_FILE)).expect("the shared home"),
+            chosen
+        );
+    }
+
+    /// The machine's own login was chosen, and somebody signed in inside a pane
+    /// as a saved account. Choosing that account runs on the login they made
+    /// and not on the older one of its row.
+    #[test]
+    fn a_login_made_beside_the_machines_own_goes_to_the_row_it_names() {
+        const SAVED: &str = "00000000-0000-0000-0000-000000000002";
+        let root = tempfile::tempdir().expect("a data root");
+        let system = tempfile::tempdir().expect("the machine's own home");
+        let runtime = runtime_home(root.path());
+        let read = |home: &Path| std::fs::read_to_string(home.join(AUTH_FILE)).expect("a login");
+        let choose = |active: Option<&str>| {
+            let mut store = read_store(root.path());
+            store.accounts[0].provider_account_id = Some(SAVED.to_string());
+            store.selection.active = active.map(str::to_string);
+            write_store(root.path(), &store).expect("the choice");
+            materialize_with(root.path(), &runtime, Some(system.path().into()))
+                .expect("materialize");
+        };
+        let own = auth_fixture(ACCOUNT, "2026-09-17T02:48:26Z", JWT);
+        std::fs::write(system.path().join(AUTH_FILE), &own).expect("the machine's own login");
+        let old = auth_fixture(SAVED, "2026-09-17T02:48:26Z", JWT);
+        let (home, _) = one_selected_account(root.path(), &old);
+        choose(None);
+        assert_eq!(read(&runtime), own);
+
+        let made = auth_fixture(SAVED, "2026-09-22T06:32:33Z", JWT);
+        std::fs::write(runtime.join(AUTH_FILE), &made).expect("signed in inside a pane");
+        choose(Some("acct-1"));
+        assert_eq!((read(&home), read(&runtime)), (made.clone(), made));
+        assert_eq!(read(system.path()), own);
+    }
+
+    /// A split fills the shared home while it holds the window's team table, and
+    /// whoever holds the launch lease may be waiting for that table (t-51380).
+    #[test]
+    fn filling_the_home_from_under_the_team_table_waits_for_no_lease() {
+        use zerocode_hookd::codex_runtime_auth::{LAUNCH_LEASE_PATIENCE, acquire_launch_lock};
+        let root = tempfile::tempdir().expect("a data root");
+        let system = tempfile::tempdir().expect("the machine's own home");
+        let chosen = auth_fixture("account-one", "2026-09-17T02:48:26Z", "at-chosen");
+        one_selected_account(root.path(), &chosen);
+        let mirror = zerocode_hookd::codex_mirror::Home::under(root.path());
+        let lease = acquire_launch_lock(&mirror).expect("another launch holds the lease");
+        let renewed = auth_fixture("account-own", "2026-09-21T06:32:33Z", "at-renewed");
+        std::fs::write(mirror.path().join(AUTH_FILE), renewed).expect("a login to return first");
+
+        let asked = std::time::Instant::now();
+        crate::agent_teams::under_team_table(|| {
+            materialize_with(root.path(), mirror.path(), Some(system.path().into()))
+        })
+        .expect("materialize");
+        assert!(asked.elapsed() < LAUNCH_LEASE_PATIENCE, "it waited");
+        drop(lease);
+        assert_eq!(
+            std::fs::read_to_string(mirror.path().join(AUTH_FILE)).expect("the shared home"),
+            chosen
+        );
+    }
+
     /// Another account's file is not a fresher copy of this one, whatever its
     /// stamp says — the identity gate, checked here because the direction rule
     /// is what would otherwise move tokens between two people's homes.
@@ -1161,7 +1681,7 @@ mod tests {
                 "`{hostile}` was accepted as a directory name"
             );
         }
-        let good = new_id(1_700_000_000_000);
+        let good = account_store::new_id(ID_LETTER, 1_700_000_000_000);
         assert!(account_home(root.path(), &good).is_some());
         // And the home is one level under the account's own directory, so our
         // bookkeeping can never collide with a name the CLI wants.
@@ -1301,7 +1821,7 @@ mod tests {
 
         let account = |id: &str, home: &Path| CodexAccount {
             id: id.to_string(),
-            email: Some(format!("{id}@example.com")),
+            email: None,
             workspace_label: None,
             provider_account_id: None,
             home_dir: home.to_string_lossy().into_owned(),

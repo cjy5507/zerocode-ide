@@ -8,16 +8,6 @@
 
 use serde::{Deserialize, Serialize};
 
-/// How a provider isolates multiple saved OAuth profiles on this machine.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ProfileIsolation {
-    /// Each profile owns a separate config/home directory selected via env.
-    EnvDirectory,
-    /// The CLI reads one machine-wide credential slot; selecting swaps it.
-    NativeSlotSwap,
-}
-
 /// Provider-agnostic summary of a saved profile for account lists and status chips.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProfileSummary {
@@ -26,12 +16,11 @@ pub struct ProfileSummary {
     pub email: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub provider_account_id: Option<String>,
     pub signed_in: bool,
+    /// The login's last reading found it gone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub login_expired: bool,
     pub active: bool,
-    pub created_at: i64,
-    pub updated_at: i64,
 }
 
 /// Short non-identifying display handle for a profile id (`a…6252`), disambiguated
@@ -67,17 +56,5 @@ mod tests {
         assert_eq!(short_profile_id("short", &[]), "short");
         assert_eq!(short_profile_id("ag-12345678", &[]), "a…5678");
         assert_eq!(short_profile_id("ag-12345678", &["ag-99995678"]), "a…45678");
-    }
-
-    #[test]
-    fn profile_isolation_serializes_in_snake_case() {
-        assert_eq!(
-            serde_json::to_string(&ProfileIsolation::EnvDirectory).unwrap(),
-            "\"env_directory\""
-        );
-        assert_eq!(
-            serde_json::to_string(&ProfileIsolation::NativeSlotSwap).unwrap(),
-            "\"native_slot_swap\""
-        );
     }
 }

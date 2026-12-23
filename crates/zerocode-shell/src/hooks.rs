@@ -1895,7 +1895,7 @@ fn take_prepared_launch(agent: &str) -> Option<LaunchEnv> {
 /// How long this thread may wait for the Codex launch lease (t-51380): not at
 /// all from under the team table — a lease holder may be waiting for that
 /// table — and otherwise no longer than the lease's own patience.
-fn launch_lease_wait() -> zerocode_hookd::codex_runtime_auth::LeaseWait {
+pub(crate) fn launch_lease_wait() -> zerocode_hookd::codex_runtime_auth::LeaseWait {
     if crate::agent_teams::launching_under_team_table() {
         zerocode_hookd::codex_runtime_auth::LeaseWait::Never
     } else {
@@ -1942,13 +1942,14 @@ fn agent_launch_env_with_lock_inner(
     };
     let runtime = crate::codex_accounts::runtime_home(local_data_root);
     let mut record = crate::codex_accounts::read_runtime_record(&runtime);
-    if record.account.is_none() {
-        let store = crate::codex_accounts::read_store(config_root);
-        if zerocode_core::codex_account::active_account(&store.accounts, &store.selection).is_some()
-        {
-            let _ = crate::codex_accounts::materialize(config_root, local_data_root);
-            record = crate::codex_accounts::read_runtime_record(&runtime);
-        }
+    let store = crate::codex_accounts::read_store(config_root);
+    let chosen = zerocode_core::codex_account::active_account(&store.accounts, &store.selection);
+    // The list is written before the login is put in the shared home. Where the
+    // two part — the app ended in between, or that home could not be written —
+    // the launch goes by the list.
+    if record.account.as_ref() != chosen.map(|account| &account.id) {
+        let _ = crate::codex_accounts::materialize(config_root, local_data_root);
+        record = crate::codex_accounts::read_runtime_record(&runtime);
     }
     if record.account.is_some() {
         // A managed account is active. Its auth was already materialized into
@@ -2007,34 +2008,11 @@ fn sync_agent_auth_inner(
     let runtime = crate::codex_accounts::runtime_home(local_data_root);
     let record = crate::codex_accounts::read_runtime_record(&runtime);
     let store = crate::codex_accounts::read_store(config_root);
-    let active_id = record.account.as_deref().or_else(|| {
-        zerocode_core::codex_account::active_account(&store.accounts, &store.selection)
-            .map(|a| a.id.as_str())
-    });
-    if let Some(account_id) = active_id {
-        // A managed account is active: any refreshed token inside the runtime
-        // home belongs to THAT account's managed storage, not ~/.codex.
-        // Sync back to the account's home instead of touching ~/.codex.
-        let runtime_auth = runtime.join(crate::codex_accounts::AUTH_FILE);
-        if let Ok(curr) = std::fs::read_to_string(&runtime_auth)
-            && record.written.as_deref() != Some(&curr)
-            && crate::codex_accounts::signed_in_content(&curr)
-            && let Some(managed_home) =
-                crate::codex_accounts::account_home(local_data_root, account_id)
-        {
-            // The same direction rule the launch road keeps: only a provably
-            // fresher stored copy stops this write. A rotating refresh token
-            // has one live branch, and saving the older one over it is a
-            // logout with a delay on it (t-5777).
-            let account_auth = managed_home.join(crate::codex_accounts::AUTH_FILE);
-            let held = std::fs::read_to_string(&account_auth).ok();
-            if !held
-                .as_deref()
-                .is_some_and(|held| crate::codex_accounts::runtime_copy_wins(held, &curr))
-            {
-                let _ = std::fs::write(&account_auth, &curr);
-            }
-        }
+    let chosen = zerocode_core::codex_account::active_account(&store.accounts, &store.selection);
+    if record.account.is_some() || chosen.is_some() {
+        // A managed account is active: a token renewed inside the runtime home
+        // is a managed account's, and `~/.codex` is not touched.
+        crate::codex_accounts::take_back(&store, &record, &runtime);
         return Ok(Some(
             zerocode_hookd::codex_runtime_auth::AuthSync::Unchanged,
         ));
@@ -3227,7 +3205,7 @@ pub(crate) mod tests {
 
     /// A data root whose selected Codex account is a managed one — the road on
     /// which the launch door takes the mirror's launch lease.
-    fn select_a_managed_codex_account(root: &Path) {
+    pub(crate) fn select_a_managed_codex_account(root: &Path) {
         let managed =
             crate::codex_accounts::account_home(root, "account-a").expect("managed account home");
         std::fs::create_dir_all(&managed).expect("managed home");
@@ -3269,6 +3247,39 @@ pub(crate) mod tests {
         assert!(
             env.iter().any(|(key, _)| key == "CODEX_HOME"),
             "the picked Codex account did not reach the launch: {env:?}"
+        );
+    }
+
+    /// The app ended after the list took a new choice and before its login was
+    /// put in the shared home. The next launch puts it there: it ran as the
+    /// account of before for as long as nobody chose again.
+    #[test]
+    fn a_launch_goes_by_the_chosen_codex_account_and_not_by_the_last_one_put() {
+        let root = tempfile::tempdir().expect("local data root");
+        let system_home = tempfile::tempdir().expect("system home");
+        select_a_managed_codex_account(root.path());
+        let runtime = crate::codex_accounts::runtime_home(root.path());
+        let before = r#"{"OPENAI_API_KEY":"before"}"#;
+        crate::codex_accounts::write_runtime_record(
+            &runtime,
+            &crate::codex_accounts::CodexRuntimeAuth {
+                version: 1,
+                account: Some("account-before".to_string()),
+                written: Some(before.to_string()),
+            },
+        );
+        let held = runtime.join(crate::codex_accounts::AUTH_FILE);
+        std::fs::write(&held, before).expect("the last account's login");
+
+        drop(agent_launch_env_with_lock_inner(
+            root.path(),
+            root.path(),
+            "codex",
+            Some(system_home.path()),
+        ));
+        assert_eq!(
+            std::fs::read_to_string(&held).expect("the shared home"),
+            r#"{"OPENAI_API_KEY":"selected"}"#
         );
     }
 
@@ -3512,7 +3523,13 @@ pub(crate) mod tests {
         std::fs::write(
             root.path().join(crate::codex_accounts::ACCOUNT_STORE_FILE),
             serde_json::json!({
-                "accounts": [{ "id": "account-a", "home_dir": managed, "added_at": 0 }],
+                "accounts": [{
+                    "id": "account-a",
+                    "email": "person@example.com",
+                    "provider_account_id": "00000000-0000-0000-0000-00000000000a",
+                    "home_dir": managed,
+                    "added_at": 0
+                }],
                 "active": "account-a"
             })
             .to_string(),

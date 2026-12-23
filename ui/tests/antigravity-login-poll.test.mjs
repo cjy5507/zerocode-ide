@@ -12,6 +12,7 @@ function extractFn(src, name) {
 }
 
 const fns = [
+  "takeAntigravityLogin",
   "stopAntigravityLoginPoll",
   "maybePollAntigravityLogin",
   "pollAntigravityLogin",
@@ -20,6 +21,9 @@ const fns = [
   "cancelAntigravityLogin",
   "setSettingsOpen",
 ].map((name) => extractFn(settingsSrc, name));
+
+const underwaySrc = settingsSrc.match(/^const ANTIGRAVITY_LOGIN_UNDERWAY = .*;$/m)?.[0];
+assert.ok(underwaySrc, "the phases of a sign-in under way must be named in ui/shell-settings.js");
 
 const visibilityListenerSrc = settingsSrc.match(
   /^document\.addEventListener\("visibilitychange", \(\) => \{.*?^\}\);/ms,
@@ -33,6 +37,8 @@ function makeContext({ docHidden = false, settingsHidden = false, customInvoke =
   const cleared = [];
   const elements = new Map();
   const visibilityListeners = [];
+  const agy = { state: { adding: false } };
+  const reread = [];
   const el = (id) => {
     if (!elements.has(id)) {
       elements.set(id, {
@@ -80,15 +86,15 @@ function makeContext({ docHidden = false, settingsHidden = false, customInvoke =
     antigravityLoginPollInFlight: false,
     antigravityLoginSeq: 0,
     antigravityLoginState: null,
-    antigravityUsageEnabled: false,
     el,
     handNow: () => "hand",
     showError() {},
-    paintAntigravityAccounts() {},
-    refreshAntigravityAccounts: async () => {},
-    refreshProviderUsage: async () => {},
+    accountProvider: () => agy,
+    paintAccounts() {},
+    paintAntigravityLoginPanel() {},
+    readAccounts: async () => { reread.push("list"); },
+    accountLoginMoved: () => { reread.push("moved"); },
     refreshAutomations: async () => {},
-    usageProvider: (id) => id,
     closePalette() {},
     setAutoOpen() {},
     setSpaceOpen() {},
@@ -129,9 +135,10 @@ function makeContext({ docHidden = false, settingsHidden = false, customInvoke =
     },
   });
 
+  vm.runInContext(underwaySrc, context);
   for (const fn of fns) vm.runInContext(fn, context);
   vm.runInContext(visibilityListenerSrc, context);
-  return { context, invokes, intervals, cleared, document, settingsView, visibilityListeners };
+  return { context, invokes, intervals, cleared, document, settingsView, visibilityListeners, agy, reread };
 }
 
 test("antigravityLoginPollTimer skips polling while document or settingsView is hidden without cancelling session", async () => {
@@ -307,4 +314,23 @@ test("late completeAntigravityLogin response after cancel is discarded and doubl
     "cancelled",
     "late completeAntigravityLogin response after cancel must not revive login state",
   );
+});
+
+test("whichever answer says the login was saved, the poll ends, the card opens again and is read once", async () => {
+  const saved = { phase: "signed_in", flow_id: "flow-1" };
+  for (const road of ["status", "complete"]) {
+    const { context, intervals, agy, reread } = makeContext({
+      customInvoke: (cmd) => Promise.resolve(
+        cmd === `antigravity_login_${road}` ? saved : { phase: "waiting", flow_id: "flow-1" },
+      ),
+    });
+    await context.startAntigravityLogin();
+    assert.equal(agy.state.adding, true, "the card is closed while the sign-in is out");
+    context.el("antigravity-login-code").value = "code-123";
+    await (road === "status" ? context.pollAntigravityLogin() : context.completeAntigravityLogin());
+    assert.equal(agy.state.adding, false, `${road}: the card stays closed after the login was saved`);
+    assert.equal(intervals.some((item) => item.active), false, `${road}: the poll outlived the sign-in`);
+    assert.equal(context.el("antigravity-login-code").value, "", `${road}: a spent code stays in the field`);
+    assert.deepEqual(reread, ["list", "moved"], `${road}: the card was not read again exactly once`);
+  }
 });

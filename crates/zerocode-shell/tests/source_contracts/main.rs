@@ -21699,18 +21699,18 @@ mod tests {
             said.contains("agentRowAccount(row)"),
             "a row's account is not part of what the row says, so it freezes:\n{said}"
         );
-        let bar = block_after(window, "function paintClaudeBarAccount() {");
+        let bar = block_after(window, "function paintAccountBar(provider) {");
         assert!(
-            bar.contains("claudeUsage?.account") && bar.contains("accountShortId("),
+            bar.contains("read().usage?.account") && bar.contains("accountShortId("),
             "the bar names an account other than its reading's own:\n{bar}"
         );
         for road in [
-            "async function applyAccountSwitch(by, token) {",
-            "async function pickClaudeAccount(id) {",
+            "async function applyAccountSwitch(provider, token, hand = handNow()) {",
+            "async function pickAccount(provider, id) {",
         ] {
             let body = block_after(window, road);
             assert!(
-                body.contains("saySwitchCensus("),
+                body.contains("saySwitch("),
                 "`{road}` no longer says what became of the panes:\n{body}"
             );
         }
@@ -21917,6 +21917,51 @@ mod tests {
         );
     }
 
+    /// A login's roads are one for every provider (2026-12-22). They used to
+    /// be written once for Claude and once for Codex, and each copy missed what
+    /// the other had learned: rows with no usage on them, buttons a sign-in
+    /// never gave back, a proposal only one card raised. What a provider does
+    /// differently is its row of `ACCOUNT_PROVIDERS`, so a command of one
+    /// provider's logins asked for outside that table, or a road with the
+    /// provider in its name, is the second copy coming back.
+    #[test]
+    fn a_logins_roads_are_one_for_every_provider() {
+        let of_one_providers_logins = |name: &str| {
+            let name = name.to_lowercase();
+            ["claude", "codex"].iter().any(|one| name.contains(one))
+                && ["account", "login", "switch"]
+                    .iter()
+                    .any(|road| name.contains(road))
+        };
+        let window = window_source();
+        let table = block_after(window, "const ACCOUNT_PROVIDERS = [");
+        let asked = |text: &str| {
+            text.split("invoke(\"")
+                .skip(1)
+                .filter_map(|rest| rest.split('"').next())
+                .filter(|command| of_one_providers_logins(command))
+                .count()
+        };
+        assert!(
+            asked(table) > 0 && asked(window) == asked(table),
+            "a command of one provider's logins is asked for outside `ACCOUNT_PROVIDERS`"
+        );
+        let copies: Vec<&str> = window
+            .lines()
+            .filter_map(|line| {
+                line.strip_prefix("async ")
+                    .unwrap_or(line)
+                    .strip_prefix("function ")
+            })
+            .filter_map(|rest| rest.split('(').next())
+            .filter(|name| of_one_providers_logins(name))
+            .collect();
+        assert!(
+            copies.is_empty(),
+            "a road of one provider's logins alone: {copies:?}"
+        );
+    }
+
     /// The machine's own Codex login offers the two repairs its CLI has, and
     /// only those; Claude's stays untouched.
     ///
@@ -21929,28 +21974,27 @@ mod tests {
     #[test]
     fn the_machine_login_row_offers_what_its_cli_offers() {
         let window = window_source();
-        let codex = block_after(window, "function codexSystemRow() {");
+        let codex = table_row(window, "const ACCOUNT_PROVIDERS = [", "codex");
         assert!(
-            codex.contains("className: \"account-relogin\"")
+            codex.contains("reloginAction(codex, \"\")")
                 && codex.contains("className: \"account-logout\"")
                 && !codex.contains("account-drop"),
             "the Codex system row lost a repair or grew a 지우기:\n{codex}"
         );
-        let claude = block_after(window, "function systemDefaultRow() {");
+        let claude = table_row(window, "const ACCOUNT_PROVIDERS = [", "claude");
         assert!(
             !claude.contains("actions:"),
             "the Claude system row grew an action this window may not take:\n{claude}"
         );
         for road in [
-            "invoke(\"relogin_codex_login\", undefined, { hand: handNow() })",
+            "invoke(\"relogin_codex_login\", undefined, { hand })",
             "invoke(\"logout_codex_login\", undefined, { hand })",
         ] {
             assert!(window.contains(road), "the window no longer walks {road}");
         }
-        let logging_out = block_after(window, "async function logoutCodexLogin() {");
         assert!(
-            logging_out.contains("askConfirm(") && logging_out.contains("danger: true"),
-            "logging the machine's login out no longer asks first:\n{logging_out}"
+            codex.contains("takeOffLogin(codex, {"),
+            "logging the machine's login out no longer asks first:\n{codex}"
         );
         let accounts = include_str!("../../src/codex_accounts.rs");
         assert!(
@@ -26471,7 +26515,7 @@ mod tests {
 
         // And the half that relies on it, at both the places a config directory
         // is named: the launch, and the login that fills the directory.
-        let clearing = block_after(store, "fn run_login(");
+        let clearing = block_after(store, "fn claude_command(");
         assert!(
             clearing.contains("zerocode_core::CONFIG_DIR_VAR")
                 && clearing.contains("OVERRIDING_AUTH_VARS")
@@ -26577,15 +26621,9 @@ mod tests {
         // in order to prove what happens to them, which is the same fact these
         // assert rather than a violation of it.
         //
-        // This is a rule about the ACCOUNT roads, not about the process. One
-        // road in this window does hold a token — the renewal of zo's Google
-        // login — and it is deliberately kept out of these haystacks: it
-        // lives in `google_login.rs`, which is not part of
-        // `shipped_backend()`, and its callers name no credential field
-        // (`usable_token_with`, not the field it reads). So this gate keeps
-        // saying exactly what it always said, and the one place a token
-        // legitimately lives has a gate of its own
-        // (`the_window_reads_zos_google_login_and_never_writes_it`).
+        // This is a rule about the ACCOUNT roads, not about the process: a
+        // usage reading does send an account's token to its own provider, from
+        // `usage_oauth.rs`, which is not in these haystacks.
         for (name, text) in [("main.rs", source), ("account.rs", core)] {
             let shipped = text.split("#[cfg(test)]").next().unwrap_or(text);
             for token in ["accessToken", "refreshToken", "access_token"] {
@@ -26601,20 +26639,25 @@ mod tests {
         // first, and a login already open cannot be started a second time.
         let row = block_after(window, "function accountRow(");
         assert!(
-            row.contains("aria-pressed") && row.contains("pickClaudeAccount(row.id)"),
+            row.contains("aria-pressed") && row.contains("pickAccount(provider, one.id)"),
             "an account row stopped carrying the choice it represents:\n{row}"
         );
-        let drop = block_after(window, "async function dropClaudeAccount(");
+        let removal = block_after(window, "function removeAccount(");
+        let taking = block_after(window, "async function takeOffLogin(");
         assert!(
-            drop.contains("await askConfirm(") && drop.contains("if (said !== true) return;"),
+            removal.contains("takeOffLogin(")
+                && taking.contains("await askConfirm(")
+                && taking.contains("danger: true")
+                && taking.contains("if (said !== true) return;"),
             "removing an account — which deletes a login off the machine — no \
-             longer asks, or treats an answer that is not yes as yes:\n{drop}"
+             longer asks, or treats an answer that is not yes as yes:\n{removal}\n{taking}"
         );
-        let button = block_after(window, "function paintAccountAdd(");
+        let card = block_after(window, "function paintAccounts(");
         assert!(
-            button.contains("addingAccount || !accountReport.can_add") && button.contains("say("),
+            card.contains("state.adding || !state.report.can_add")
+                && card.contains("say(accountAdd, "),
             "the add button no longer refuses a second login or a machine with \
-             no claude, or writes its words behind its own key:\n{button}"
+             no claude, or writes its words behind its own key:\n{card}"
         );
     }
 
@@ -26855,12 +26898,17 @@ mod tests {
         // The account login spawns `claude` by name too, and `Command` resolves
         // a bare name against the CHILD's PATH — so it gets the hydrated one,
         // through the door that resolves the name on it first (t-47141).
+        let building = block_after(
+            include_str!("../../src/cli_login.rs"),
+            "pub(crate) fn command(",
+        );
         let accounts = include_str!("../../src/accounts.rs");
         let logging_in = block_after(accounts, "fn run_login(");
         assert!(
-            logging_in
-                .contains("proc::quiet_command_on_path(program, crate::shell_path::hydrated())"),
-            "the account login no longer carries the shell's PATH:\n{logging_in}"
+            building
+                .contains("proc::quiet_command_on_path(program, crate::shell_path::hydrated())")
+                && logging_in.contains("claude_command(program, dir, dir)"),
+            "the account login no longer carries the shell's PATH:\n{building}\n{logging_in}"
         );
         // And it runs the SUBCOMMAND, not the REPL. `/login` starts the
         // interactive TUI, which needs a terminal a GUI app does not have — it
@@ -26876,9 +26924,13 @@ mod tests {
         );
         // Both output pipes are drained: a pipe nobody reads fills, and then
         // the login blocks mid-print and times out looking innocent.
+        let running = block_after(
+            include_str!("../../src/cli_login.rs"),
+            "pub(crate) fn run_login(",
+        );
         assert!(
-            logging_in.contains("stdout_drain") && logging_in.contains("stderr_drain"),
-            "a login pipe has nobody reading it:\n{logging_in}"
+            running.contains("stdout_drain") && running.contains("stderr_drain"),
+            "a login pipe has nobody reading it:\n{running}"
         );
 
         // The selected account reaches EVERY shell, not only launched agent
@@ -26896,10 +26948,11 @@ mod tests {
         // And the panel says when a switch takes effect — the other half of
         // the same report was a person switching accounts and testing in a
         // pane that already existed.
+        let saying = block_after(window, "function accountNote(");
         assert!(
-            window.contains("새로 여는 터미널부터"),
-            "the accounts panel stopped saying that a switch applies to new \
-             terminals only"
+            saying.contains("새 {{program}}가 열립니다")
+                && saying.contains("터미널에 입력해 켠 {{program}}는 그대로입니다"),
+            "the accounts panel stopped saying which panes a switch reaches:\n{saying}"
         );
     }
 
@@ -27296,8 +27349,10 @@ mod tests {
             let seed = body
                 .find(&format!("seed_scoped_keychain({directory})"))
                 .expect("file-era login must be seeded before any CLI reads the store");
-            if let Some(spawn) = body.find(".spawn()") {
-                assert!(seed < spawn);
+            for starts in [".spawn()", "run_bounded(", "cli_login::run_login("] {
+                if let Some(start) = body.find(starts) {
+                    assert!(seed < start, "{function} starts the CLI before the seed");
+                }
             }
         }
         let services = block_after(accounts, "fn keychain_services(");
@@ -27449,36 +27504,26 @@ mod tests {
         // The switch asks for that rescan through the one hand every login
         // change goes through. Forced — the rate limit would otherwise hold
         // the previous account's answer for minutes.
-        let picking = block_after(window, "async function pickClaudeAccount(");
+        // One road for every provider: the Codex half once walked its own, and
+        // the bar kept 「로그인 필요」 under a signed-in account until the next
+        // poll (live report 2026-09-02: 「계정 전환시 실시간연동안됨」).
+        for hand in [
+            "async function pickAccount(",
+            "async function signIn(",
+            "async function takeOffLogin(",
+        ] {
+            let moving = block_after(window, hand);
+            assert!(
+                moving.contains("accountLoginMoved(provider)"),
+                "`{hand}` moves a login without re-reading the plan, so the bar \
+                 keeps the old number:\n{moving}"
+            );
+        }
+        let moved = block_after(window, "function accountLoginMoved(");
         assert!(
-            picking.contains("claudeLoginMoved()"),
-            "switching accounts no longer re-reads the plan, so the bar keeps \
-             the old number:\n{picking}"
-        );
-        let moved = block_after(window, "function claudeLoginMoved(");
-        assert!(
-            moved.contains("refreshClaudeUsage(true)"),
+            moved.contains("refreshProviderUsage(usageProvider(provider.id), true)"),
             "a login change re-reads the plan unforced, so the five-minute \
              floor keeps the previous account's figure:\n{moved}"
-        );
-        // And the Codex half walks the same road — it did not, and the bar kept
-        // 「로그인 필요」 under a signed-in account until the next poll (live
-        // report 2026-09-02: 「계정 전환시 실시간연동안됨」).
-        let picking = block_after(window, "async function pickCodexAccount(");
-        assert!(
-            picking.contains("codexLoginMoved()"),
-            "switching Codex accounts no longer re-reads the bar's figure:\n{picking}"
-        );
-        let moved = block_after(window, "function codexLoginMoved(");
-        assert!(
-            moved.contains("refreshCodexUsage(true)"),
-            "a Codex login change re-reads the bar unforced:\n{moved}"
-        );
-        let ag_pick = block_after(window, "async function selectAntigravityAccount(");
-        assert!(
-            ag_pick.contains("select_antigravity_account")
-                && ag_pick.contains("refreshProviderUsage(usageProvider(\"antigravity\"), true)"),
-            "selecting an Antigravity profile no longer refreshes the gauge:\n{ag_pick}"
         );
 
         // A scheduled run is the same agent as a typed one. This one fires when
@@ -27579,6 +27624,11 @@ mod tests {
                 "pub(crate) fn codex_usage(",
                 "codex_account_switched(&app, &state,",
             ),
+            // The machine's own Codex login, signed in again.
+            (
+                "pub(crate) async fn relogin_codex_login(",
+                "announce_account_switch(&state, Provider::OpenAi)",
+            ),
         ] {
             let body = block_after(usage, door);
             assert!(
@@ -27587,7 +27637,7 @@ mod tests {
             );
         }
         let switch = include_str!("../../src/account_switch.rs");
-        let door = block_after(switch, "fn selected(&self, to: Option<&str>, at_ms: i64) {");
+        let door = block_after(switch, "fn selected(&self, at_ms: i64) {");
         assert!(
             door.contains(
                 "announce_account_switch(self.state, zerocode_core::account::Provider::Anthropic)"
@@ -27623,6 +27673,7 @@ mod tests {
         assert!(
             sending.contains("reload_on")
                 && transport.contains("method::AUTH_RELOAD")
+                && transport.contains("Some(PANE_RELOAD_DEADLINE)")
                 && sending.contains("account_env_for("),
             "the announcement does not read the launch table it must agree with:\n{sending}\n{transport}"
         );
@@ -29045,18 +29096,31 @@ mod tests {
         );
     }
 
-    /// The opt-in toggle and profile selection only force-refresh Antigravity
-    /// usage while `antigravityUsageEnabled` is true.
+    /// The gauge runs the person's CLI, so turning it on asks first — and while
+    /// it is off the backend answers before that CLI could start, whichever road
+    /// of the window asked.
     #[test]
-    fn the_card_rereads_the_gauge_only_while_the_gauge_is_switched_on() {
-        let window = window_source();
-        let selecting = block_after(window, "async function selectAntigravityAccount(");
-        let toggling = block_after(window, "async function requestAntigravityUsageToggle(");
+    fn a_gauge_that_is_off_never_starts_its_cli() {
+        let toggling = block_after(
+            window_source(),
+            "async function requestAntigravityUsageToggle(",
+        );
         assert!(
-            selecting.contains("if (antigravityUsageEnabled)")
-                && toggling.contains("askConfirm(")
-                && toggling.contains("set_antigravity_usage_enabled"),
-            "Antigravity selection or opt-in toggle lost its guard:\n{selecting}\n{toggling}"
+            toggling.contains("askConfirm(") && toggling.contains("set_antigravity_usage_enabled"),
+            "the opt-in no longer asks:\n{toggling}"
+        );
+        let reading = block_after(shipped_backend(), "fn antigravity_usage_report(");
+        assert!(
+            block_after(reading, "if !enabled {").contains("return UsageReport {"),
+            "the switch being off ends nothing:\n{reading}"
+        );
+        let stops = reading.find("if !enabled {").expect("the switch is read");
+        let runs = reading
+            .find("usage_antigravity::scan(")
+            .expect("the CLI is run");
+        assert!(
+            stops < runs,
+            "the CLI is run before the switch is read:\n{reading}"
         );
     }
 
@@ -29306,10 +29370,12 @@ mod tests {
             "an empty Codex selection falls back to a row instead of meaning \
              the machine's own login:\n{choosing}"
         );
-        // And the window draws that state as a row somebody can pick.
+        // And the window draws that state as a row somebody can pick: first on
+        // every card, under the id no saved login has.
+        let own = block_after(window, "function ownLogin(");
         assert!(
-            window.contains("pickCodexAccount(null)"),
-            "there is no way back to the machine's own Codex login"
+            own.contains("id: \"\"") && own.contains("chosen: chosenLogin(provider) === \"\""),
+            "there is no way back to the machine's own Codex login:\n{own}"
         );
 
         // A key login is a login. `auth.json` may hold an `OPENAI_API_KEY`

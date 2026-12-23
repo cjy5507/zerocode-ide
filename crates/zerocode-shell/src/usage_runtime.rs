@@ -1,4 +1,7 @@
 use super::*;
+use crate::account_switch::{Situation, SwitchPlan, plan_of, read_pick, switch_clocks, write_pick};
+use zerocode_core::account_autoswitch::{AccountGauge, AutoSwitchMode, GaugeWindow};
+use zerocode_core::antigravity_account::AntigravityAccount;
 
 pub(super) fn claude_usage_file(local_data_root: &Path) -> PathBuf {
     local_data_root.join(artifact_file::CLAUDE_USAGE)
@@ -11,13 +14,7 @@ pub(super) fn claude_usage_cache(
 ) -> &'static Mutex<Option<usage::ProviderUsage>> {
     static CACHE: std::sync::OnceLock<Mutex<Option<usage::ProviderUsage>>> =
         std::sync::OnceLock::new();
-    CACHE.get_or_init(|| {
-        Mutex::new(
-            std::fs::read_to_string(claude_usage_file(local_data_root))
-                .ok()
-                .and_then(|text| serde_json::from_str(&text).ok()),
-        )
-    })
+    CACHE.get_or_init(|| Mutex::new(account_store::read(&claude_usage_file(local_data_root))))
 }
 
 /// Drop the usage snapshot, cache and file both.
@@ -26,10 +23,18 @@ pub(super) fn claude_usage_cache(
 /// login, say. Without this the row it marked stays marked until the next
 /// scan lands, which is a stale verdict wearing a fresh answer's clothes.
 pub(super) fn forget_claude_usage(local_data_root: &Path) {
-    *claude_usage_cache(local_data_root)
+    drop_usage(
+        claude_usage_cache(local_data_root),
+        &claude_usage_file(local_data_root),
+    );
+}
+
+/// Drop a gauge's last figure, the one held and the one on disk.
+pub(super) fn drop_usage(cache: &Mutex<Option<usage::ProviderUsage>>, file: &Path) {
+    *cache
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-    let _ = std::fs::remove_file(claude_usage_file(local_data_root));
+    let _ = std::fs::remove_file(file);
 }
 
 pub(super) static CLAUDE_USAGE_SCANNING: std::sync::atomic::AtomicBool =
@@ -101,10 +106,7 @@ fn note_account_reading_moved() {
 
 /// The readings file as it stands on disk.
 pub(super) fn load_account_readings(local_data_root: &Path) -> HashMap<String, AccountReading> {
-    std::fs::read_to_string(claude_account_usage_file(local_data_root))
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
+    account_store::read(&claude_account_usage_file(local_data_root))
 }
 
 /// `account`'s own reading — only while its row still names the login the
@@ -149,12 +151,7 @@ pub(super) fn forget_claude_account_usage(local_data_root: &Path, id: &str) {
 }
 
 fn write_account_usage_file(local_data_root: &Path, held: &HashMap<String, AccountReading>) {
-    if let Ok(text) = serde_json::to_string_pretty(held) {
-        let _ = durable_file::replace_bytes(
-            &claude_account_usage_file(local_data_root),
-            text.as_bytes(),
-        );
-    }
+    let _ = account_store::write(&claude_account_usage_file(local_data_root), held);
 }
 
 /// The backoff key one account's reads are counted under — the provider
@@ -284,7 +281,7 @@ pub(super) fn scan_claude_account_usage_renewing(
             .map(|tokens| tokens.input + tokens.output),
     };
     let mut second = scan_claude_account_usage_with(account, &mut read_login, &mut ask);
-    if refused_for_its_token(&second.usage) || second.usage.status == "signed_out" {
+    if refused_for_its_token(&second.usage) || second.usage.status == usage::SIGNED_OUT_STATUS {
         second.usage = claude_reading_failed(
             ACCOUNT_LOGIN_EXPIRED,
             "이 계정의 CLI가 로그인을 갱신하지 못했습니다 — 다시 로그인하세요".to_string(),
@@ -329,7 +326,7 @@ pub(super) fn scan_claude_account_usage_with(
         accounts::AccountLogin::Missing => {
             return Scanned {
                 usage: failed(
-                    "signed_out",
+                    usage::SIGNED_OUT_STATUS,
                     "이 계정의 저장소에 로그인이 없습니다".to_string(),
                     None,
                     None,
@@ -416,6 +413,14 @@ pub(super) const ACCOUNT_LOGIN_REFUSED: &str = "denied";
 /// a person's "log in again" brings it back. Held like a refused keychain:
 /// the answer to a failed renewal is never another renewal on a timer.
 pub(super) const ACCOUNT_LOGIN_EXPIRED: &str = "login_expired";
+
+/// Whether a reading says the login it was taken with is gone, which is what
+/// marks an account's row: its CLI drew the signed-out screen, its store held
+/// no login, or its CLI's own renewal did not bring it back. A read that only
+/// FAILED is not a verdict about anybody's credentials (1-g15).
+pub(super) fn says_login_is_gone(reading: &usage::ProviderUsage) -> bool {
+    [usage::SIGNED_OUT_STATUS, ACCOUNT_LOGIN_EXPIRED].contains(&reading.status.as_str())
+}
 
 /// The status of a read whose figures were outside 0–100 (astra R6).
 pub(super) const ACCOUNT_READING_INVALID: &str = "invalid";
@@ -595,12 +600,15 @@ pub(super) fn land_claude_usage_as(
     }
 }
 
-/// One snapshot as the switch table's row — windows and status only.
-pub(super) fn account_gauge_of(
-    account: &zerocode_core::ClaudeAccount,
+/// One login as the switch table's row: its reading's windows and status, and
+/// which login it is — compared there, for the table's "one login twice" rule,
+/// never shown.
+fn login_gauge(
+    id: &str,
+    org_type: Option<String>,
+    identity: Option<String>,
     snapshot: Option<&usage::ProviderUsage>,
-) -> zerocode_core::account_autoswitch::AccountGauge {
-    use zerocode_core::account_autoswitch::{AccountGauge, GaugeWindow};
+) -> AccountGauge {
     let window = |kind: &str, held: Option<&usage::UsageWindow>| {
         held.map(|held| GaugeWindow {
             kind: kind.to_string(),
@@ -609,15 +617,9 @@ pub(super) fn account_gauge_of(
         })
     };
     AccountGauge {
-        id: account.id.clone(),
-        org_type: account.organization_type.clone(),
-        // Which login the row is, for the table's "one login twice" rule —
-        // compared there, never shown. Unknown when either half is.
-        identity: account
-            .account_uuid
-            .as_deref()
-            .zip(account.organization_uuid.as_deref())
-            .map(|(person, organization)| format!("{person}/{organization}")),
+        id: id.to_string(),
+        org_type,
+        identity,
         windows: snapshot
             .into_iter()
             .flat_map(|held| {
@@ -632,6 +634,24 @@ pub(super) fn account_gauge_of(
         observed_at_ms: snapshot.map_or(0, |held| held.updated_at),
         status: snapshot.map_or_else(|| "unknown".to_string(), |held| held.status.clone()),
     }
+}
+
+/// A Claude account's [`login_gauge`]. Which login it is takes both halves, so
+/// it is unknown while either is.
+pub(super) fn account_gauge_of(
+    account: &zerocode_core::ClaudeAccount,
+    snapshot: Option<&usage::ProviderUsage>,
+) -> AccountGauge {
+    login_gauge(
+        &account.id,
+        account.organization_type.clone(),
+        account
+            .account_uuid
+            .as_deref()
+            .zip(account.organization_uuid.as_deref())
+            .map(|(person, organization)| format!("{person}/{organization}")),
+        snapshot,
+    )
 }
 
 pub(super) fn epoch_ms_now() -> i64 {
@@ -1127,16 +1147,9 @@ pub(super) fn scan_claude_usage_now(config_root: &Path, doors: &dyn SelectedDoor
     )
 }
 
-/// Read Codex's `/status` the way Orca does — a hidden terminal, the command
+/// Read Codex's limits: its own usage address with the login on disk, and
+/// where that gives no answer `/status` in a hidden terminal — the command
 /// typed, the two limit lines parsed.
-///
-/// Deliberately the PTY road and not the other two. Orca has three
-/// (`fetchCodexRateLimits`, out/main/index.js:210593): a JSON-RPC session
-/// against the Codex app-server, a WSL backend, and this. The RPC road is a
-/// protocol this window has not measured, and a client written from a guess
-/// against somebody's account is worse than a screen read slowly. The screen is
-/// the same one the person can open themselves, which also makes a wrong figure
-/// something they can check.
 pub(super) fn scan_codex_usage_now(config_root: &Path) -> Scanned {
     let whose = active_codex_account_id(config_root);
     let done = |status: &str, error: Option<String>, session, weekly| usage::ProviderUsage {
@@ -1159,8 +1172,7 @@ pub(super) fn scan_codex_usage_now(config_root: &Path) -> Scanned {
     // scan (Orca's `probeCodexAuthPresence`, :210596). "There is nothing to
     // read" and "this could not be read" look identical in a status bar and
     // mean opposite things to the person deciding whether to report a bug.
-    let home = codex_accounts::active_home(config_root)
-        .or_else(|| crate::person_home::person_home().map(|home| home.join(".codex")));
+    let home = codex_accounts::active_home(config_root);
     if !home
         .as_deref()
         .is_some_and(|home| home.join(zerocode_core::codex_account::AUTH_FILE).exists())
@@ -1437,13 +1449,6 @@ pub(crate) fn account_vars_for(config_root: &Path, agent: &str) -> Vec<(String, 
     env
 }
 
-/// Every agent's chosen account at once.
-///
-/// For a PLAIN shell, which is not a launch of anything and could be a launch
-/// of everything: a person types `claude` in it on Monday and `codex` on
-/// Tuesday, and both have to be the account the picker names. This is the same
-/// argument that put the Claude account in `spawn_shell` in the first place,
-/// carried to the second agent that has accounts.
 /// The file a worktree's history directory keeps its own name in.
 pub(super) const HISTORY_RECORD: &str = "meta.json";
 
@@ -1614,6 +1619,13 @@ pub(super) fn remember_history_dir(
     let _ = durable_file::replace_bytes(&dir.join(HISTORY_RECORD), &bytes);
 }
 
+/// Every agent's chosen account at once.
+///
+/// For a PLAIN shell, which is not a launch of anything and could be a launch
+/// of everything: a person types `claude` in it on Monday and `codex` on
+/// Tuesday, and both have to be the account the picker names. This is the same
+/// argument that put the Claude account in `spawn_shell` in the first place,
+/// carried to the second agent that has accounts.
 pub(super) fn shell_account_env(config_root: &Path) -> Result<Vec<(String, String)>, String> {
     // A plain shell is the repair road as well as a future agent launcher. It
     // names the selected runtime homes but never refuses to open because one
@@ -1872,9 +1884,9 @@ pub(super) fn usage_through_failure(
 /// write, take the cache — and all three carried the same hole: the result
 /// replaced whatever was there, so one dropped packet blanked a good reading
 /// until the next scan came back. The rule that fixes it lives in one place
-/// now because the writing does. The file goes through [`durable_file`] for
-/// the same reason every other record in this window does: a torn snapshot is
-/// a snapshot that will not parse on the next boot.
+/// now because the writing does. The file goes through [`account_store`],
+/// which replaces it whole: a torn snapshot is a snapshot that will not parse
+/// on the next boot.
 pub(super) fn land_usage_scan(
     cache: &'static Mutex<Option<usage::ProviderUsage>>,
     file: &Path,
@@ -1888,9 +1900,7 @@ pub(super) fn land_usage_scan(
         Some(previous) => usage_through_failure(previous, fresh, now),
         None => fresh,
     };
-    if let Ok(text) = serde_json::to_string_pretty(&landed) {
-        let _ = durable_file::replace_bytes(file, text.as_bytes());
-    }
+    let _ = account_store::write(file, &landed);
     note_usage_attempt(&landed.provider, &landed.status, now);
     *held = Some(landed);
 }
@@ -2317,143 +2327,64 @@ pub(super) fn codex_usage_cache(
 ) -> &'static Mutex<Option<usage::ProviderUsage>> {
     static CACHE: std::sync::OnceLock<Mutex<Option<usage::ProviderUsage>>> =
         std::sync::OnceLock::new();
-    CACHE.get_or_init(|| {
-        Mutex::new(
-            std::fs::read_to_string(codex_usage_file(local_data_root))
-                .ok()
-                .and_then(|text| serde_json::from_str(&text).ok()),
-        )
-    })
+    CACHE.get_or_init(|| Mutex::new(account_store::read(&codex_usage_file(local_data_root))))
 }
 
 pub(super) fn clear_codex_usage_cache(local_data_root: &Path) {
-    *codex_usage_cache(local_data_root)
+    drop_usage(
+        codex_usage_cache(local_data_root),
+        &codex_usage_file(local_data_root),
+    );
+}
+
+/// A provider's readings by account id.
+type AccountReadings = HashMap<String, usage::ProviderUsage>;
+
+/// The one road to the last reading of every login a provider keeps, by the
+/// file it is written in: the file is read the first time this process asks,
+/// and the lock is held across each change and the write that follows it.
+fn with_account_readings<T>(file: &Path, visit: impl FnOnce(&mut AccountReadings) -> T) -> T {
+    static HELD: std::sync::OnceLock<Mutex<HashMap<PathBuf, AccountReadings>>> =
+        std::sync::OnceLock::new();
+    let mut held = HELD
+        .get_or_init(Mutex::default)
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-    let _ = std::fs::remove_file(codex_usage_file(local_data_root));
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    visit(
+        held.entry(file.to_path_buf())
+            .or_insert_with(|| account_store::read(file)),
+    )
+}
+
+pub(super) fn account_readings(file: &Path) -> AccountReadings {
+    with_account_readings(file, |held| held.clone())
+}
+
+pub(super) fn land_account_reading(file: &Path, account_id: &str, fresh: &usage::ProviderUsage) {
+    with_account_readings(file, |held| {
+        let landed = match held.remove(account_id) {
+            Some(previous) => usage_through_failure(previous, fresh.clone(), fresh.updated_at),
+            None => fresh.clone(),
+        };
+        held.insert(account_id.to_string(), landed);
+        let _ = account_store::write(file, held);
+    });
+}
+
+pub(super) fn forget_account_reading(file: &Path, account_id: &str) {
+    with_account_readings(file, |held| {
+        if held.remove(account_id).is_some() {
+            let _ = account_store::write(file, held);
+        }
+    });
 }
 
 pub(super) fn codex_account_usage_file(local_data_root: &Path) -> PathBuf {
     local_data_root.join(artifact_file::CODEX_ACCOUNT_USAGE)
 }
 
-fn codex_account_usage_store()
--> &'static Mutex<HashMap<PathBuf, HashMap<String, usage::ProviderUsage>>> {
-    static CACHE: std::sync::OnceLock<
-        Mutex<HashMap<PathBuf, HashMap<String, usage::ProviderUsage>>>,
-    > = std::sync::OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-/// The one road to every Codex account's last usage under a data root: the
-/// file is read the first time this process asks, and the lock is held across
-/// each change and the write that follows it.
-fn with_codex_account_usage<T>(
-    local_data_root: &Path,
-    visit: impl FnOnce(&mut HashMap<String, usage::ProviderUsage>) -> T,
-) -> T {
-    let mut stores = codex_account_usage_store()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let held = stores
-        .entry(local_data_root.to_path_buf())
-        .or_insert_with(|| {
-            std::fs::read_to_string(codex_account_usage_file(local_data_root))
-                .ok()
-                .and_then(|text| serde_json::from_str(&text).ok())
-                .unwrap_or_default()
-        });
-    visit(held)
-}
-
-fn persist_codex_account_usage(
-    local_data_root: &Path,
-    held: &HashMap<String, usage::ProviderUsage>,
-) {
-    if let Ok(text) = serde_json::to_string_pretty(held) {
-        let _ = durable_file::replace_bytes(
-            &codex_account_usage_file(local_data_root),
-            text.as_bytes(),
-        );
-    }
-}
-
-pub(super) fn read_codex_account_usage_map(
-    local_data_root: &Path,
-) -> HashMap<String, usage::ProviderUsage> {
-    with_codex_account_usage(local_data_root, |held| held.clone())
-}
-
-pub(super) fn land_codex_account_usage(
-    local_data_root: &Path,
-    account_id: &str,
-    fresh: &usage::ProviderUsage,
-) {
-    with_codex_account_usage(local_data_root, |held| {
-        let landed = match held.remove(account_id) {
-            Some(previous) => usage_through_failure(previous, fresh.clone(), fresh.updated_at),
-            None => fresh.clone(),
-        };
-        held.insert(account_id.to_string(), landed);
-        persist_codex_account_usage(local_data_root, held);
-    });
-}
-
-pub(super) fn forget_codex_account_usage(local_data_root: &Path, account_id: &str) {
-    with_codex_account_usage(local_data_root, |held| {
-        if held.remove(account_id).is_some() {
-            persist_codex_account_usage(local_data_root, held);
-        }
-    });
-}
-
-fn codex_pick_file(local_data_root: &Path) -> PathBuf {
+pub(super) fn codex_pick_file(local_data_root: &Path) -> PathBuf {
     local_data_root.join(artifact_file::CODEX_ACCOUNT_PICK)
-}
-
-pub(super) fn codex_person_pick(
-    local_data_root: &Path,
-) -> Option<crate::account_switch::PersonPick> {
-    let text = std::fs::read_to_string(codex_pick_file(local_data_root)).ok()?;
-    serde_json::from_str(&text).ok()
-}
-
-pub(super) fn remember_codex_pick(
-    local_data_root: &Path,
-    pick: Option<&crate::account_switch::PersonPick>,
-) {
-    let file = codex_pick_file(local_data_root);
-    match pick {
-        None => {
-            let _ = std::fs::remove_file(file);
-        }
-        Some(pick) => {
-            if let Ok(text) = serde_json::to_string_pretty(pick) {
-                let _ = durable_file::replace_bytes(&file, text.as_bytes());
-            }
-        }
-    }
-}
-
-fn codex_last_switch_map() -> &'static Mutex<HashMap<PathBuf, (i64, String)>> {
-    static HELD: std::sync::OnceLock<Mutex<HashMap<PathBuf, (i64, String)>>> =
-        std::sync::OnceLock::new();
-    HELD.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-pub(super) fn codex_last_switch(config_root: &Path) -> Option<(i64, String)> {
-    codex_last_switch_map()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(config_root)
-        .cloned()
-}
-
-fn record_codex_last_switch(config_root: &Path, now_ms: i64, account_id: String) {
-    codex_last_switch_map()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(config_root.to_path_buf(), (now_ms, account_id));
 }
 
 /// Process-global serialization for Codex account selection changes, switch
@@ -2470,64 +2401,16 @@ pub(crate) fn lock_codex_switch_line() -> std::sync::MutexGuard<'static, ()> {
 /// [`lock_codex_switch_line`] without the wait, for a road that refuses while
 /// a Codex switch is in flight instead of queueing behind it.
 pub(crate) fn try_lock_codex_switch_line() -> Option<std::sync::MutexGuard<'static, ()>> {
-    match CODEX_SWITCH_LINE.try_lock() {
-        Ok(line) => Some(line),
-        Err(std::sync::TryLockError::Poisoned(line)) => Some(line.into_inner()),
+    hold_unless_busy(&CODEX_SWITCH_LINE)
+}
+
+/// The lock now, or `None` while somebody holds it; one whose holder panicked is
+/// held like any other.
+pub(crate) fn hold_unless_busy<T>(lock: &Mutex<T>) -> Option<std::sync::MutexGuard<'_, T>> {
+    match lock.try_lock() {
+        Ok(held) => Some(held),
+        Err(std::sync::TryLockError::Poisoned(held)) => Some(held.into_inner()),
         Err(std::sync::TryLockError::WouldBlock) => None,
-    }
-}
-
-const MAX_CODEX_SWITCH_FAILURES: usize = 64;
-
-fn codex_switch_failures() -> &'static Mutex<HashMap<(PathBuf, String), i64>> {
-    static HELD: std::sync::OnceLock<Mutex<HashMap<(PathBuf, String), i64>>> =
-        std::sync::OnceLock::new();
-    HELD.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-pub(crate) fn record_codex_switch_failure(config_root: &Path, account_id: &str, now_ms: i64) {
-    let cooldown_ms = zerocode_core::account_autoswitch::CODEX_ACCOUNT_AUTOSWITCH.cooldown_ms;
-    let mut map = codex_switch_failures()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    map.retain(|_, failed_at| now_ms < failed_at.saturating_add(cooldown_ms));
-    let key = (config_root.to_path_buf(), account_id.to_string());
-    if map.len() >= MAX_CODEX_SWITCH_FAILURES
-        && !map.contains_key(&key)
-        && let Some(oldest_key) = map
-            .iter()
-            .min_by_key(|(_, failed_at)| **failed_at)
-            .map(|(k, _)| k.clone())
-    {
-        map.remove(&oldest_key);
-    }
-    map.insert(key, now_ms);
-}
-
-pub(crate) fn clear_codex_switch_failure(config_root: &Path, account_id: &str) {
-    codex_switch_failures()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .remove(&(config_root.to_path_buf(), account_id.to_string()));
-}
-
-pub(crate) fn codex_switch_failure_active(
-    config_root: &Path,
-    account_id: &str,
-    now_ms: i64,
-) -> bool {
-    let cooldown_ms = zerocode_core::account_autoswitch::CODEX_ACCOUNT_AUTOSWITCH.cooldown_ms;
-    let mut map = codex_switch_failures()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let key = (config_root.to_path_buf(), account_id.to_string());
-    match map.get(&key).copied() {
-        Some(failed_at_ms) if now_ms < failed_at_ms.saturating_add(cooldown_ms) => true,
-        Some(_) => {
-            map.remove(&key);
-            false
-        }
-        None => false,
     }
 }
 
@@ -2564,13 +2447,7 @@ pub(super) fn opencode_usage_cache(
 ) -> &'static Mutex<Option<usage::ProviderUsage>> {
     static CACHE: std::sync::OnceLock<Mutex<Option<usage::ProviderUsage>>> =
         std::sync::OnceLock::new();
-    CACHE.get_or_init(|| {
-        Mutex::new(
-            std::fs::read_to_string(opencode_usage_file(local_data_root))
-                .ok()
-                .and_then(|text| serde_json::from_str(&text).ok()),
-        )
-    })
+    CACHE.get_or_init(|| Mutex::new(account_store::read(&opencode_usage_file(local_data_root))))
 }
 
 pub(super) static OPENCODE_USAGE_SCANNING: std::sync::atomic::AtomicBool =
@@ -2595,13 +2472,7 @@ pub(super) fn grok_usage_cache(
 ) -> &'static Mutex<Option<usage::ProviderUsage>> {
     static CACHE: std::sync::OnceLock<Mutex<Option<usage::ProviderUsage>>> =
         std::sync::OnceLock::new();
-    CACHE.get_or_init(|| {
-        Mutex::new(
-            std::fs::read_to_string(grok_usage_file(local_data_root))
-                .ok()
-                .and_then(|text| serde_json::from_str(&text).ok()),
-        )
-    })
+    CACHE.get_or_init(|| Mutex::new(account_store::read(&grok_usage_file(local_data_root))))
 }
 
 pub(super) static GROK_USAGE_SCANNING: std::sync::atomic::AtomicBool =
@@ -2616,13 +2487,7 @@ pub(super) fn kimi_usage_cache(
 ) -> &'static Mutex<Option<usage::ProviderUsage>> {
     static CACHE: std::sync::OnceLock<Mutex<Option<usage::ProviderUsage>>> =
         std::sync::OnceLock::new();
-    CACHE.get_or_init(|| {
-        Mutex::new(
-            std::fs::read_to_string(kimi_usage_file(local_data_root))
-                .ok()
-                .and_then(|text| serde_json::from_str(&text).ok()),
-        )
-    })
+    CACHE.get_or_init(|| Mutex::new(account_store::read(&kimi_usage_file(local_data_root))))
 }
 
 pub(super) static KIMI_USAGE_SCANNING: std::sync::atomic::AtomicBool =
@@ -2655,107 +2520,31 @@ pub(super) fn seeded_antigravity_usage(text: &str) -> Option<usage::ProviderUsag
 }
 
 pub(super) fn clear_antigravity_usage_cache(local_data_root: &Path) {
-    *antigravity_usage_cache(local_data_root)
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-    let _ = std::fs::remove_file(antigravity_usage_file(local_data_root));
+    drop_usage(
+        antigravity_usage_cache(local_data_root),
+        &antigravity_usage_file(local_data_root),
+    );
 }
 
 pub(super) fn active_antigravity_account_id(config_root: &Path) -> Option<String> {
-    let store = antigravity_accounts::read_store(config_root);
-    antigravity_accounts::active_account(&store).map(|account| account.id.clone())
+    antigravity_accounts::read_store(config_root)
+        .active()
+        .map(|account| account.id.clone())
 }
 
 pub(super) fn antigravity_account_usage_file(local_data_root: &Path) -> PathBuf {
     local_data_root.join(artifact_file::ANTIGRAVITY_ACCOUNT_USAGE)
 }
 
-pub(super) fn antigravity_account_usage_cache(
-    local_data_root: &Path,
-) -> &'static Mutex<HashMap<String, usage::ProviderUsage>> {
-    static CACHE: std::sync::OnceLock<Mutex<HashMap<String, usage::ProviderUsage>>> =
-        std::sync::OnceLock::new();
-    CACHE.get_or_init(|| {
-        let loaded = std::fs::read_to_string(antigravity_account_usage_file(local_data_root))
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default();
-        Mutex::new(loaded)
-    })
-}
-
-pub(super) fn land_antigravity_account_usage(
-    local_data_root: &Path,
-    account_id: &str,
-    fresh: &usage::ProviderUsage,
-) {
-    let mut held = antigravity_account_usage_cache(local_data_root)
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let landed = match held.remove(account_id) {
-        Some(previous) => usage_through_failure(previous, fresh.clone(), fresh.updated_at),
-        None => fresh.clone(),
-    };
-    held.insert(account_id.to_string(), landed);
-    if let Ok(text) = serde_json::to_string_pretty(&*held) {
-        let _ = durable_file::replace_bytes(
-            &antigravity_account_usage_file(local_data_root),
-            text.as_bytes(),
-        );
-    }
-}
-
-pub(super) fn forget_antigravity_account_usage(local_data_root: &Path, account_id: &str) {
-    let mut held = antigravity_account_usage_cache(local_data_root)
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if held.remove(account_id).is_some()
-        && let Ok(text) = serde_json::to_string_pretty(&*held)
-    {
-        let _ = durable_file::replace_bytes(
-            &antigravity_account_usage_file(local_data_root),
-            text.as_bytes(),
-        );
-    }
-}
-
-fn antigravity_pick_file(local_data_root: &Path) -> PathBuf {
+pub(super) fn antigravity_pick_file(local_data_root: &Path) -> PathBuf {
     local_data_root.join(artifact_file::ANTIGRAVITY_ACCOUNT_PICK)
-}
-
-pub(super) fn antigravity_person_pick(
-    local_data_root: &Path,
-) -> Option<crate::account_switch::PersonPick> {
-    let text = std::fs::read_to_string(antigravity_pick_file(local_data_root)).ok()?;
-    serde_json::from_str(&text).ok()
-}
-
-pub(super) fn remember_antigravity_pick(
-    local_data_root: &Path,
-    pick: Option<&crate::account_switch::PersonPick>,
-) {
-    let file = antigravity_pick_file(local_data_root);
-    match pick {
-        None => {
-            let _ = std::fs::remove_file(file);
-        }
-        Some(pick) => {
-            if let Ok(text) = serde_json::to_string_pretty(pick) {
-                let _ = durable_file::replace_bytes(&file, text.as_bytes());
-            }
-        }
-    }
-}
-
-fn antigravity_last_switch() -> &'static Mutex<Option<(i64, String)>> {
-    static HELD: std::sync::OnceLock<Mutex<Option<(i64, String)>>> = std::sync::OnceLock::new();
-    HELD.get_or_init(|| Mutex::new(None))
 }
 
 pub(super) static ANTIGRAVITY_USAGE_SCANNING: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-fn disabled_antigravity_usage(whose: Option<String>, now: i64) -> usage::ProviderUsage {
+/// The reading of a gauge that is switched off: no figure, and so nobody's.
+fn disabled_antigravity_usage(now: i64) -> usage::ProviderUsage {
     usage::ProviderUsage {
         provider: "antigravity".to_string(),
         session: None,
@@ -2770,7 +2559,7 @@ fn disabled_antigravity_usage(whose: Option<String>, now: i64) -> usage::Provide
         retry_at_ms: None,
         plan_type: None,
         reset_credits: None,
-        account: whose,
+        account: None,
     }
 }
 
@@ -2780,15 +2569,15 @@ pub(super) fn antigravity_usage_report(state: &State<'_, AppState>, force: bool)
     let enabled = load_settings_resilient(state.settings())
         .document
         .antigravity_usage_enabled;
-    let config_root = state.config_root().to_path_buf();
-    let local_data_root = state.local_data_root().to_path_buf();
-    let whose = active_antigravity_account_id(&config_root);
     if !enabled {
         return UsageReport {
-            usage: Some(disabled_antigravity_usage(whose, epoch_ms_now())),
+            usage: Some(disabled_antigravity_usage(epoch_ms_now())),
             fetching: false,
         };
     }
+    let config_root = state.config_root().to_path_buf();
+    let local_data_root = state.local_data_root().to_path_buf();
+    let whose = active_antigravity_account_id(&config_root);
     let account_for_cache = whose.clone();
     let account_for_scan = whose.clone();
     usage_report(
@@ -2803,9 +2592,16 @@ pub(super) fn antigravity_usage_report(state: &State<'_, AppState>, force: bool)
         force,
         move || {
             let mut usage = usage_antigravity::scan(epoch_ms_now());
-            usage.account = account_for_scan.clone();
-            if let Some(ref id) = account_for_scan {
-                land_antigravity_account_usage(&local_data_root, id, &usage);
+            usage.account = account_for_scan;
+            // The CLI answers for whoever its one slot names: a login chosen
+            // while it ran leaves nobody to keep this figure under.
+            let still_chosen = active_antigravity_account_id(&config_root) == usage.account;
+            if let Some(id) = usage.account.as_deref().filter(|_| still_chosen) {
+                land_account_reading(
+                    &antigravity_account_usage_file(&local_data_root),
+                    id,
+                    &usage,
+                );
             }
             Scanned {
                 usage,
@@ -2815,421 +2611,250 @@ pub(super) fn antigravity_usage_report(state: &State<'_, AppState>, force: bool)
     )
 }
 
+/// One managed account's row for the accounts pane and the status bar
+/// (t-7538): its own reading, whether a read is out, and what the switch
+/// table makes of it.
 #[derive(Serialize)]
-pub(crate) struct AntigravityAccountUsageRow {
+pub(crate) struct AccountUsageRow {
+    /// The id and the plan (its type, and the name its provider gave it) are
+    /// the whole face this answer gives an account: its email stays in the
+    /// accounts list the person manages, and out of the bar, the proposal and
+    /// the toast (t-7538).
     pub(crate) id: String,
-    pub(crate) active: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) organization_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) plan_display_name: Option<String>,
+    /// The list's mark by the list's rule ([`says_login_is_gone`]), as of this
+    /// beat: an open card says a login ended, or came back, without reading the
+    /// list again.
+    pub(crate) login_expired: bool,
     pub(crate) usage: Option<usage::ProviderUsage>,
     pub(crate) fetching: bool,
 }
 
+/// Every managed account's reading and the beat's plan, in one answer.
 #[derive(Serialize)]
-pub(crate) struct AntigravitySwitchPlan {
-    pub(crate) mode: zerocode_core::account_autoswitch::AutoSwitchMode,
-    pub(crate) active: Option<String>,
-    pub(crate) decision: zerocode_core::account_autoswitch::Decision,
-    pub(crate) fitness: Vec<zerocode_core::account_autoswitch::Fitness>,
-    pub(crate) next: Option<zerocode_core::account_autoswitch::Fitness>,
-    pub(crate) last_switch_ms: Option<i64>,
-    pub(crate) cooldown_until_ms: Option<i64>,
-    pub(crate) picked_at_ms: Option<i64>,
-    pub(crate) token: String,
-    pub(crate) now_ms: i64,
-}
-
-#[derive(Serialize)]
-pub(crate) struct AntigravityAccountUsageReport {
-    pub(crate) accounts: Vec<AntigravityAccountUsageRow>,
-    pub(crate) plan: AntigravitySwitchPlan,
+pub(crate) struct AccountUsageReport {
+    pub(crate) accounts: Vec<AccountUsageRow>,
+    pub(crate) plan: SwitchPlan,
     pub(crate) fetching: bool,
-    pub(crate) usage_enabled: bool,
 }
 
-fn antigravity_gauge_of(
-    account: &zerocode_core::antigravity_account::AntigravityAccount,
-    snapshot: Option<&usage::ProviderUsage>,
-) -> zerocode_core::account_autoswitch::AccountGauge {
-    use zerocode_core::account_autoswitch::{AccountGauge, GaugeWindow};
-    let window = |kind: &str, held: Option<&usage::UsageWindow>| {
-        held.map(|held| GaugeWindow {
-            kind: kind.to_string(),
-            used_percent: held.used_percent,
-            resets_at_ms: held.resets_at,
+/// Each login's last reading beside the plan made from them, for a provider
+/// whose own gauge reads the chosen login and no other: nothing is sent here.
+fn account_usage_report(plan: SwitchPlan, mut readings: AccountReadings) -> AccountUsageReport {
+    let accounts = plan
+        .fitness
+        .iter()
+        .map(|account| {
+            let usage = readings.remove(&account.id);
+            AccountUsageRow {
+                id: account.id.clone(),
+                organization_type: None,
+                plan_display_name: None,
+                login_expired: usage.as_ref().is_some_and(says_login_is_gone),
+                usage,
+                fetching: false,
+            }
         })
-    };
-    AccountGauge {
-        id: account.id.clone(),
-        org_type: None,
-        identity: account.subject.clone().or_else(|| account.email.clone()),
-        windows: snapshot
-            .into_iter()
-            .flat_map(|held| {
-                [
-                    window("session", held.session.as_ref()),
-                    window("weekly", held.weekly.as_ref()),
-                ]
-            })
-            .flatten()
-            .collect(),
-        observed_at_ms: snapshot.map_or(0, |held| held.updated_at),
-        status: snapshot.map_or_else(|| "unknown".to_string(), |held| held.status.clone()),
+        .collect();
+    AccountUsageReport {
+        accounts,
+        plan,
+        fetching: false,
     }
+}
+
+/// The plan for a provider whose panes no ledger seats: the table over
+/// `gauges`, with the person's pick and the clocks kept beside `pick_file`.
+fn login_plan(
+    pick_file: &Path,
+    mode: AutoSwitchMode,
+    active: Option<String>,
+    gauges: Vec<AccountGauge>,
+    now_ms: i64,
+) -> SwitchPlan {
+    let clocks = switch_clocks(pick_file, |held| held.clone());
+    let logins = gauges
+        .iter()
+        .map(|gauge| (gauge.id.clone(), gauge.identity.clone().unwrap_or_default()))
+        .collect();
+    plan_of(
+        Situation {
+            mode,
+            active,
+            gauges,
+            last_switch_ms: clocks.last_switch_ms,
+            failures: clocks.failures.into_iter().collect(),
+            logins,
+            owed: Vec::new(),
+            waiting: Vec::new(),
+            picked: read_pick(pick_file),
+            now_ms,
+        },
+        Vec::new(),
+    )
+}
+
+/// Carry out such a plan for a yes to `token` ([`SwitchPlan::admits`]):
+/// `select` moves the default, the cooldown starts, and a person's earlier pick
+/// stops holding. A login that would not be chosen sits out one cooldown.
+fn carry_out<T>(
+    pick_file: &Path,
+    plan: &SwitchPlan,
+    token: &str,
+    by: &str,
+    select: impl FnOnce(&str) -> Result<T, String>,
+) -> Result<T, String> {
+    plan.admits(token, by)?;
+    let to = plan.landing.as_deref().unwrap_or_default();
+    let chosen = select(to);
+    switch_clocks(pick_file, |held| {
+        if chosen.is_ok() {
+            held.last_switch_ms = Some(plan.now_ms);
+        } else {
+            held.failures.insert(to.to_string(), plan.now_ms);
+        }
+    });
+    if chosen.is_ok() {
+        // A pick this leaves behind names an account no longer chosen: no pick.
+        let _ = write_pick(pick_file, None);
+    }
+    chosen
 }
 
 fn compute_antigravity_plan(
     config_root: &Path,
     local_data_root: &Path,
-    mode: zerocode_core::account_autoswitch::AutoSwitchMode,
+    mode: AutoSwitchMode,
     now_ms: i64,
-) -> (AntigravitySwitchPlan, Vec<AntigravityAccountUsageRow>) {
-    use sha2::{Digest, Sha256};
-    use zerocode_core::account_autoswitch::{
-        ANTIGRAVITY_ACCOUNT_AUTOSWITCH, ANTIGRAVITY_POLICY_WORD, Decision, Question,
-        best_candidate_with, decide_with, fitness_table_with,
-    };
-
+) -> SwitchPlan {
     let store = antigravity_accounts::read_store(config_root);
-    let active = antigravity_accounts::active_account(&store).map(|a| a.id.clone());
-    let map = antigravity_account_usage_cache(local_data_root)
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
-    let gauges: Vec<_> = store
-        .accounts
-        .iter()
-        .map(|account| antigravity_gauge_of(account, map.get(&account.id)))
-        .collect();
-    let last_switch_ms = antigravity_last_switch()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .as_ref()
-        .map(|(at, _)| *at);
-    let cooldown_until_ms = last_switch_ms
-        .map(|at| at.saturating_add(ANTIGRAVITY_ACCOUNT_AUTOSWITCH.cooldown_ms))
-        .filter(|until| *until > now_ms);
-    let picked = antigravity_person_pick(local_data_root)
-        .filter(|pick| active.as_deref() == Some(pick.account.as_str()));
-    let picked_at_ms = picked.as_ref().map(|p| p.at_ms);
-
-    let fitness = fitness_table_with(&ANTIGRAVITY_ACCOUNT_AUTOSWITCH, &gauges, now_ms);
-    let decision = if !mode.acts() {
-        Decision::Stay { why: "off" }
-    } else if let Some(ref source) = active {
-        decide_with(
-            &ANTIGRAVITY_ACCOUNT_AUTOSWITCH,
-            &Question {
-                source,
-                gauges: &gauges,
-                model: None,
-                last_switch_ms,
-                walled: false,
-                picked: picked.is_some(),
-                now_ms,
-            },
-        )
-    } else {
-        Decision::Stay { why: "unknown" }
-    };
-    let next = active.as_deref().and_then(|source| {
-        best_candidate_with(
-            &ANTIGRAVITY_ACCOUNT_AUTOSWITCH,
-            source,
-            &gauges,
-            None,
-            ANTIGRAVITY_ACCOUNT_AUTOSWITCH.default_moves_at_percent,
-            now_ms,
-        )
-    });
-
-    let token_seed = format!(
-        "{ANTIGRAVITY_POLICY_WORD}:{}:{:?}:{:?}",
-        mode.word(),
-        active,
-        decision
-    );
-    let token = format!("{:x}", Sha256::digest(token_seed.as_bytes()))[..16].to_string();
-
-    let fetching_active = ANTIGRAVITY_USAGE_SCANNING.load(std::sync::atomic::Ordering::Relaxed);
-    let rows = store
+    let active = store.active().map(|account| account.id.clone());
+    let readings = account_readings(&antigravity_account_usage_file(local_data_root));
+    let gauges = store
         .accounts
         .iter()
         .map(|account| {
-            let is_active = active.as_deref() == Some(account.id.as_str());
-            AntigravityAccountUsageRow {
-                id: account.id.clone(),
-                active: is_active,
-                usage: map.get(&account.id).cloned(),
-                fetching: is_active && fetching_active,
-            }
+            login_gauge(
+                &account.id,
+                None,
+                account.subject.clone().or_else(|| account.email.clone()),
+                readings.get(&account.id),
+            )
         })
         .collect();
-
-    let plan = AntigravitySwitchPlan {
+    login_plan(
+        &antigravity_pick_file(local_data_root),
         mode,
         active,
-        decision,
-        fitness,
-        next,
-        last_switch_ms,
-        cooldown_until_ms,
-        picked_at_ms,
-        token,
+        gauges,
         now_ms,
-    };
-    (plan, rows)
+    )
 }
 
+/// The mode Antigravity's switch runs under. Its gauge is off until somebody
+/// turns it on, and there is nothing to switch by while it is.
+fn antigravity_switch_mode(settings: &SettingsDocument) -> AutoSwitchMode {
+    if settings.antigravity_usage_enabled {
+        settings.antigravity_autoswitch_mode
+    } else {
+        AutoSwitchMode::Off
+    }
+}
+
+/// Each saved Antigravity login's last reading beside the plan made from them;
+/// every row says so while the gauge is off.
 pub(super) fn antigravity_account_usage_report(
-    app: &AppHandle,
-    state: &State<'_, AppState>,
-    force: bool,
-    on_switched: impl FnOnce(),
-) -> AntigravityAccountUsageReport {
-    let settings = load_settings_resilient(state.settings()).document;
-    let usage_enabled = settings.antigravity_usage_enabled;
-    let mode = settings.antigravity_autoswitch_mode;
-    if usage_enabled && force {
-        let _ = antigravity_usage_report(state, true);
-    }
-    let config_root = state.config_root();
-    let local_data_root = state.local_data_root();
-    let now_ms = epoch_ms_now();
-    let (mut plan, mut accounts) =
-        compute_antigravity_plan(config_root, local_data_root, mode, now_ms);
-
-    if usage_enabled
-        && mode == zerocode_core::account_autoswitch::AutoSwitchMode::Auto
-        && let zerocode_core::account_autoswitch::Decision::Switch { ref to, .. } = plan.decision
-        && let Ok(selected) = antigravity_accounts::select_account(config_root, to)
-    {
-        *antigravity_last_switch()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((now_ms, to.clone()));
-        remember_antigravity_pick(local_data_root, None);
-        clear_antigravity_usage_cache(local_data_root);
-        crate::live_account_switch::on_account_switched(
-            app,
-            zerocode_core::live_account_switch::LiveProvider::Google,
-            Some(selected.label().as_str()),
-        );
-        let refreshed = compute_antigravity_plan(config_root, local_data_root, mode, now_ms);
-        plan = refreshed.0;
-        accounts = refreshed.1;
-        on_switched();
-    }
-
-    let fetching = accounts.iter().any(|row| row.fetching);
-    AntigravityAccountUsageReport {
-        accounts,
-        plan,
-        fetching,
-        usage_enabled,
-    }
+    config_root: &Path,
+    local_data_root: &Path,
+    settings: &SettingsDocument,
+    now_ms: i64,
+) -> AccountUsageReport {
+    let mode = antigravity_switch_mode(settings);
+    let plan = compute_antigravity_plan(config_root, local_data_root, mode, now_ms);
+    let readings = if settings.antigravity_usage_enabled {
+        account_readings(&antigravity_account_usage_file(local_data_root))
+    } else {
+        plan.fitness
+            .iter()
+            .map(|account| (account.id.clone(), disabled_antigravity_usage(now_ms)))
+            .collect()
+    };
+    account_usage_report(plan, readings)
 }
 
-pub(super) fn apply_antigravity_account_switch(
-    app: &AppHandle,
-    state: &State<'_, AppState>,
+/// Carry out the plan the window was shown, for a yes to `token`; the login it
+/// moved to is the answer. Telling the window is the command's part
+/// (`antigravity_account_switched`).
+pub(super) fn apply_antigravity_account_switch_at(
+    config_root: &Path,
+    local_data_root: &Path,
+    settings: &SettingsDocument,
     token: &str,
-    on_switched: impl FnOnce(),
-) -> Result<AntigravityAccountUsageReport, String> {
-    let settings = load_settings_resilient(state.settings()).document;
-    let mode = settings.antigravity_autoswitch_mode;
-    let config_root = state.config_root();
-    let local_data_root = state.local_data_root();
-    let now_ms = epoch_ms_now();
-    let (plan, _) = compute_antigravity_plan(config_root, local_data_root, mode, now_ms);
-    if plan.token != token {
-        return Err("전환 제안이 이미 변경되었습니다. 최신 사용량을 확인해 주세요.".to_string());
-    }
-    let zerocode_core::account_autoswitch::Decision::Switch { to, .. } = plan.decision else {
-        return Err("지금은 전환할 Antigravity 계정이 없습니다.".to_string());
-    };
-    let selected = antigravity_accounts::select_account(config_root, &to)?;
-    let label = selected.label();
-    *antigravity_last_switch()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((now_ms, to));
-    remember_antigravity_pick(local_data_root, None);
+    by: &str,
+    now_ms: i64,
+) -> Result<AntigravityAccount, String> {
+    let mode = antigravity_switch_mode(settings);
+    let plan = compute_antigravity_plan(config_root, local_data_root, mode, now_ms);
+    let pick_file = antigravity_pick_file(local_data_root);
+    let selected = carry_out(&pick_file, &plan, token, by, |to| {
+        antigravity_accounts::select_account(config_root, to)
+    })?;
     clear_antigravity_usage_cache(local_data_root);
-    crate::live_account_switch::on_account_switched(
-        app,
-        zerocode_core::live_account_switch::LiveProvider::Google,
-        Some(label.as_str()),
-    );
-    let report =
-        antigravity_account_usage_report(app, state, settings.antigravity_usage_enabled, || {});
-    on_switched();
-    Ok(report)
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub(crate) struct CodexSwitchPlan {
-    pub(crate) mode: zerocode_core::account_autoswitch::AutoSwitchMode,
-    pub(crate) active: Option<String>,
-    pub(crate) decision: zerocode_core::account_autoswitch::Decision,
-    pub(crate) fitness: Vec<zerocode_core::account_autoswitch::Fitness>,
-    pub(crate) next: Option<zerocode_core::account_autoswitch::Fitness>,
-    pub(crate) last_switch_ms: Option<i64>,
-    pub(crate) cooldown_until_ms: Option<i64>,
-    pub(crate) picked_at_ms: Option<i64>,
-    pub(crate) token: String,
-    pub(crate) now_ms: i64,
-}
-
-fn codex_gauge_of(
-    account: &zerocode_core::codex_account::CodexAccount,
-    snapshot: Option<&usage::ProviderUsage>,
-) -> zerocode_core::account_autoswitch::AccountGauge {
-    use zerocode_core::account_autoswitch::{AccountGauge, GaugeWindow};
-    let window = |kind: &str, held: Option<&usage::UsageWindow>| {
-        held.map(|held| GaugeWindow {
-            kind: kind.to_string(),
-            used_percent: held.used_percent,
-            resets_at_ms: held.resets_at,
-        })
-    };
-    let identity = account.provider_account_id.clone().or_else(|| {
-        account
-            .email
-            .as_ref()
-            .map(|email| match account.workspace_label.as_deref() {
-                Some(workspace) => format!("{email}/{workspace}"),
-                None => email.clone(),
-            })
-    });
-    AccountGauge {
-        id: account.id.clone(),
-        org_type: None,
-        identity,
-        windows: snapshot
-            .into_iter()
-            .flat_map(|held| {
-                [
-                    window("session", held.session.as_ref()),
-                    window("weekly", held.weekly.as_ref()),
-                ]
-            })
-            .flatten()
-            .collect(),
-        observed_at_ms: snapshot.map_or(0, |held| held.updated_at),
-        status: snapshot.map_or_else(|| "unknown".to_string(), |held| held.status.clone()),
-    }
+    Ok(selected)
 }
 
 pub(super) fn compute_codex_plan(
     config_root: &Path,
     local_data_root: &Path,
-    mode: zerocode_core::account_autoswitch::AutoSwitchMode,
+    mode: AutoSwitchMode,
     now_ms: i64,
-) -> CodexSwitchPlan {
-    use sha2::{Digest, Sha256};
-    use zerocode_core::account_autoswitch::{
-        CODEX_ACCOUNT_AUTOSWITCH, CODEX_POLICY_WORD, Decision, Question, best_candidate_with,
-        decide_with, fitness_table_with,
-    };
-
+) -> SwitchPlan {
     let store = codex_accounts::read_store(config_root);
     let active = zerocode_core::codex_account::active_account(&store.accounts, &store.selection)
         .map(|account| account.id.clone());
-    let map = read_codex_account_usage_map(local_data_root);
-    let gauges: Vec<_> = store
+    let readings = account_readings(&codex_account_usage_file(local_data_root));
+    let gauges = store
         .accounts
         .iter()
         .map(|account| {
-            let mut gauge = codex_gauge_of(account, map.get(&account.id));
+            let reading = readings.get(&account.id);
+            let mut gauge = login_gauge(&account.id, None, account.login_id(), reading);
             if !codex_accounts::signed_in(Path::new(&account.home_dir)) {
-                gauge.status = "signed_out".to_string();
-            } else if active.as_deref() != Some(account.id.as_str())
-                && codex_switch_failure_active(config_root, &account.id, now_ms)
-            {
-                gauge.status = "cooldown".to_string();
+                gauge.status = usage::SIGNED_OUT_STATUS.to_string();
             }
             gauge
         })
         .collect();
-    let last_switch_ms = codex_last_switch(config_root).map(|(at, _)| at);
-    let cooldown_until_ms = last_switch_ms
-        .map(|at| at.saturating_add(CODEX_ACCOUNT_AUTOSWITCH.cooldown_ms))
-        .filter(|until| *until > now_ms);
-    let picked = codex_person_pick(local_data_root)
-        .filter(|pick| active.as_deref() == Some(pick.account.as_str()));
-    let picked_at_ms = picked.as_ref().map(|pick| pick.at_ms);
-
-    let fitness = fitness_table_with(&CODEX_ACCOUNT_AUTOSWITCH, &gauges, now_ms);
-    let decision = if !mode.acts() {
-        Decision::Stay { why: "off" }
-    } else if let Some(ref source) = active {
-        decide_with(
-            &CODEX_ACCOUNT_AUTOSWITCH,
-            &Question {
-                source,
-                gauges: &gauges,
-                model: None,
-                last_switch_ms,
-                walled: false,
-                picked: picked.is_some(),
-                now_ms,
-            },
-        )
-    } else {
-        Decision::Stay { why: "unknown" }
-    };
-    let next = active.as_deref().and_then(|source| {
-        best_candidate_with(
-            &CODEX_ACCOUNT_AUTOSWITCH,
-            source,
-            &gauges,
-            None,
-            CODEX_ACCOUNT_AUTOSWITCH.default_moves_at_percent,
-            now_ms,
-        )
-    });
-
-    let token_seed = format!(
-        "{CODEX_POLICY_WORD}:{}:{:?}:{:?}",
-        mode.word(),
-        active,
-        decision
-    );
-    let token = format!("{:x}", Sha256::digest(token_seed.as_bytes()))[..16].to_string();
-
-    CodexSwitchPlan {
+    login_plan(
+        &codex_pick_file(local_data_root),
         mode,
         active,
-        decision,
-        fitness,
-        next,
-        last_switch_ms,
-        cooldown_until_ms,
-        picked_at_ms,
-        token,
+        gauges,
         now_ms,
-    }
+    )
 }
 
-/// Move the Codex selection by the switch policy — the gauge's own move and an
-/// accepted proposal alike: the cooldown starts, a person's earlier pick stops
-/// holding, and the gauge forgets the account it was showing. Telling the
-/// window is the command's part (`codex_account_switched`).
-fn switch_codex_account(
+/// Each managed Codex account's last reading beside the plan made from them.
+pub(super) fn codex_account_usage_report(
     config_root: &Path,
     local_data_root: &Path,
-    to: &str,
+    mode: AutoSwitchMode,
     now_ms: i64,
-) -> Result<(), String> {
-    codex_accounts::select_account(config_root, local_data_root, Some(to))?;
-    clear_codex_switch_failure(config_root, to);
-    record_codex_last_switch(config_root, now_ms, to.to_string());
-    remember_codex_pick(local_data_root, None);
-    clear_codex_usage_cache(local_data_root);
-    Ok(())
+) -> AccountUsageReport {
+    account_usage_report(
+        compute_codex_plan(config_root, local_data_root, mode, now_ms),
+        account_readings(&codex_account_usage_file(local_data_root)),
+    )
 }
 
-/// Point the shared Codex runtime home at `to` for a bot failover and drop the
-/// stale gauge cache without touching manual pick or autoswitch cooldown.
-/// Callers must already hold the Codex switch line.
-pub(super) fn select_codex_account_for_bot_under_line(
+/// Point the shared Codex runtime home at `to` and drop the gauge's figure for
+/// the account it leaves — the policy's move and a bot's failover alike; whose
+/// pick holds and when the next move may come are the policy's part
+/// ([`carry_out`]). Callers must already hold the Codex switch line.
+pub(super) fn select_codex_account_under_line(
     _codex_line: &std::sync::MutexGuard<'static, ()>,
     config_root: &Path,
     local_data_root: &Path,
@@ -3243,77 +2868,51 @@ pub(super) fn select_codex_account_for_bot_under_line(
 pub(super) fn evaluate_codex_autoswitch(
     config_root: &Path,
     local_data_root: &Path,
-    mode: zerocode_core::account_autoswitch::AutoSwitchMode,
+    mode: AutoSwitchMode,
     now_ms: i64,
-) -> (CodexSwitchPlan, bool) {
-    let _guard = lock_codex_switch_line();
+) -> (SwitchPlan, bool) {
+    let line = lock_codex_switch_line();
     let plan = compute_codex_plan(config_root, local_data_root, mode, now_ms);
-    if mode == zerocode_core::account_autoswitch::AutoSwitchMode::Auto
-        && let zerocode_core::account_autoswitch::Decision::Switch { ref to, .. } = plan.decision
-    {
-        match switch_codex_account(config_root, local_data_root, to, now_ms) {
-            Ok(()) => {
-                clear_codex_switch_failure(config_root, to);
-                return (
-                    compute_codex_plan(config_root, local_data_root, mode, now_ms),
-                    true,
-                );
-            }
-            Err(err) => {
-                record_codex_switch_failure(config_root, to, now_ms);
-                note_window_event(
-                    local_data_root,
-                    &format!("codex autoswitch to {to} failed: {err}"),
-                );
-                return (
-                    compute_codex_plan(config_root, local_data_root, mode, now_ms),
-                    false,
-                );
-            }
-        }
+    if mode != AutoSwitchMode::Auto || !plan.acts() {
+        return (plan, false);
     }
-    (plan, false)
+    let to = plan.landing.as_deref().unwrap_or_default();
+    let moved = carry_out(
+        &codex_pick_file(local_data_root),
+        &plan,
+        &plan.token,
+        "auto",
+        |to| select_codex_account_under_line(&line, config_root, local_data_root, to),
+    );
+    if let Err(why) = &moved {
+        note_window_event(
+            local_data_root,
+            &format!("codex autoswitch to {to} failed: {why}"),
+        );
+    }
+    (
+        compute_codex_plan(config_root, local_data_root, mode, now_ms),
+        moved.is_ok(),
+    )
 }
 
+/// Carry out the plan the window was shown, for a yes to `token`; the account
+/// it moved to is the answer. Telling the window is the command's part
+/// (`codex_account_switched`).
 pub(super) fn apply_codex_account_switch_at(
     config_root: &Path,
     local_data_root: &Path,
-    mode: zerocode_core::account_autoswitch::AutoSwitchMode,
+    mode: AutoSwitchMode,
     token: &str,
+    by: &str,
     now_ms: i64,
-) -> Result<CodexSwitchPlan, String> {
-    let _guard = lock_codex_switch_line();
+) -> Result<String, String> {
+    let line = lock_codex_switch_line();
     let plan = compute_codex_plan(config_root, local_data_root, mode, now_ms);
-    if plan.token != token {
-        return Err("전환 제안이 이미 변경되었습니다. 최신 사용량을 확인해 주세요.".to_string());
-    }
-    let zerocode_core::account_autoswitch::Decision::Switch { to, .. } = plan.decision else {
-        return Err("지금은 전환할 Codex 계정이 없습니다.".to_string());
-    };
-    switch_codex_account(config_root, local_data_root, &to, now_ms)?;
-    Ok(compute_codex_plan(
-        config_root,
-        local_data_root,
-        mode,
-        now_ms,
-    ))
-}
-
-pub(super) fn apply_codex_account_switch(
-    state: &State<'_, AppState>,
-    token: &str,
-    on_switched: impl FnOnce(Option<&str>),
-) -> Result<CodexSwitchPlan, String> {
-    let settings = load_settings_resilient(state.settings()).document;
-    let plan = apply_codex_account_switch_at(
-        state.config_root(),
-        state.local_data_root(),
-        settings.codex_autoswitch_mode,
-        token,
-        epoch_ms_now(),
-    )?;
-    on_switched(plan.active.as_deref());
-    Ok(plan)
+    carry_out(&codex_pick_file(local_data_root), &plan, token, by, |to| {
+        select_codex_account_under_line(&line, config_root, local_data_root, to)?;
+        Ok(to.to_string())
+    })
 }
 
 /* ---- CI checks --------------------------------------------------------------
@@ -3382,6 +2981,13 @@ pub(super) struct AccountsReport {
     /// an account that has since been removed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) active: Option<String>,
+    /// No login was ever chosen, so none on the card is the one in use
+    /// (`zerocode_core::account::nothing_chosen`). Codex has no such state.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(super) nothing_chosen: bool,
+    /// Who the machine's own login is, when it can be named.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) system_label: Option<String>,
     /// False when this machine has no `claude` to log in with, so the window
     /// can say that instead of offering a button that cannot work.
     pub(super) can_add: bool,
@@ -3410,47 +3016,28 @@ pub(super) struct AccountRow {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) plan_display_name: Option<String>,
     pub(super) pending: Option<zerocode_core::account::ClaudeIdentity>,
-    pub(super) added_at: i64,
     /// False when the directory behind this row has lost its credentials —
     /// deleted by hand, or a state directory restored without them. The row
     /// stays visible and says so rather than vanishing, because a person who
     /// added an account and cannot find it has no way to fix it.
     pub(super) signed_in: bool,
-    /// True when the last usage scan RAN as this account and met the CLI's
-    /// logged-out screen. `signed_in` asks the directory who it is; only the
-    /// CLI can answer whether the token still works, and a row that looks
+    /// True when this account's own last reading says the login is gone
+    /// ([`says_login_is_gone`]). `signed_in` asks the directory who it is; only
+    /// a use of the token can answer whether it still works, and a row that looks
     /// healthy while every terminal it opens says "Please run /login" is the
     /// bug this reports (live report 2026-08-14, 1-g15).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub(super) login_expired: bool,
 }
 
-/// Which account a usage snapshot says has no login, if it says that at all.
-///
-/// Pure so the decision can be tested without a scan: the two ways to get
-/// this wrong are marking on a snapshot that only FAILED (a read error is
-/// not a verdict about anybody's credentials) and marking a row the scan
-/// never ran as (1-g15).
-pub(super) fn signed_out_account(snapshot: Option<&usage::ProviderUsage>) -> Option<&str> {
-    snapshot
-        .filter(|one| one.status == usage::SIGNED_OUT_STATUS)
-        .and_then(|one| one.account.as_deref())
-}
-
 pub(super) fn accounts_report(config_root: &Path, local_data_root: &Path) -> AccountsReport {
     let store = accounts::read_store(config_root);
     let active =
         zerocode_core::active_account(&store.accounts, &store.selection).map(|one| one.id.clone());
-    // Which account the last scan found logged OUT, if any. One snapshot is
-    // kept, so this can only ever mark the account it ran as — which is the
-    // one the person is using, and the one the sentence is about.
-    let expired = signed_out_account(
-        claude_usage_cache(local_data_root)
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref(),
-    )
-    .map(str::to_string);
+    let readings = claude_account_usage_cache(local_data_root)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
     AccountsReport {
         accounts: store
             .accounts
@@ -3465,12 +3052,13 @@ pub(super) fn accounts_report(config_root: &Path, local_data_root: &Path) -> Acc
                 organization_type: account.organization_type.clone(),
                 plan_display_name: account.plan_display_name.clone(),
                 pending: account.pending.clone(),
-                added_at: account.added_at,
                 signed_in: accounts::signed_in(Path::new(&account.config_dir)),
-                login_expired: expired.as_deref() == Some(account.id.as_str()),
+                login_expired: reading_of(&readings, account).is_some_and(says_login_is_gone),
             })
             .collect(),
         active,
+        nothing_chosen: zerocode_core::account::nothing_chosen(&store.accounts, &store.selection),
+        system_label: accounts::system_identity().and_then(|own| own.label()),
         can_add: claude_program().is_some(),
         switch_unrecorded: None,
         switched: None,
@@ -3492,16 +3080,45 @@ pub(super) fn agent_program(agent: &str) -> Option<String> {
         .and_then(|row| row.found_as)
 }
 
+/// [`agent_program`], or the sentence for a machine that has none, which names
+/// the program to install.
+pub(super) fn program_of(agent: AgentKind) -> Result<String, String> {
+    agent_program(agent.slug())
+        .ok_or_else(|| format!("이 기계에서 {}을(를) 찾지 못했습니다", agent.command()))
+}
+
+/// The Antigravity accounts panel, its rows marked by the rule the other two
+/// reports mark theirs by. A gauge that is off reads no login again, so it marks
+/// none: nothing would take the mark back.
+pub(super) fn antigravity_accounts_report(
+    config_root: &Path,
+    local_data_root: &Path,
+    settings: &SettingsDocument,
+) -> antigravity_accounts::AntigravityAccountsReport {
+    let can_add = agent_program(AgentKind::Antigravity.slug()).is_some();
+    let mut report = antigravity_accounts::report(config_root, can_add);
+    if settings.antigravity_usage_enabled {
+        let readings = account_readings(&antigravity_account_usage_file(local_data_root));
+        for row in &mut report.accounts {
+            row.login_expired = readings.get(&row.id).is_some_and(says_login_is_gone);
+        }
+    }
+    report
+}
+
 /// The Codex accounts panel: the rows, the selection, and who the machine's
 /// own login is.
 ///
-/// The last one is the difference from the Claude report. Codex has a real
-/// system default — selecting no account means `~/.codex`, live and never
-/// written (Orca's `resolveSystemDefaultIdentity`, out/main/index.js:215812) —
-/// so the window has to be able to draw that as a row a person can choose, and
-/// to say whose login it is.
-pub(super) fn codex_accounts_report(config_root: &Path) -> CodexAccountsReport {
+/// Selecting no account means `~/.codex`, live and never written (Orca's
+/// `resolveSystemDefaultIdentity`, out/main/index.js:215812), so the window has
+/// to be able to draw that as a row a person can choose, and to say whose login
+/// it is.
+pub(super) fn codex_accounts_report(
+    config_root: &Path,
+    local_data_root: &Path,
+) -> CodexAccountsReport {
     let store = codex_accounts::read_store(config_root);
+    let readings = account_readings(&codex_account_usage_file(local_data_root));
     let active = zerocode_core::codex_account::active_account(&store.accounts, &store.selection)
         .map(|one| one.id.clone());
     let (system_kind, system) = match codex_accounts::system_identity() {
@@ -3517,17 +3134,8 @@ pub(super) fn codex_accounts_report(config_root: &Path) -> CodexAccountsReport {
                 label: account.label(),
                 email: account.email.clone(),
                 workspace_label: account.workspace_label.clone(),
-                added_at: account.added_at,
                 signed_in: codex_accounts::signed_in(Path::new(&account.home_dir)),
-                // False here, filled by the window from `verify_codex_accounts`
-                // a moment later. The Claude pair also SEEDS this from its
-                // usage snapshot so the first paint can already be right —
-                // deliberately not copied, because that seed can only ever
-                // mark the one account the last scan ran as, while the oracle
-                // answers for every row. The cost is that a dead login shows
-                // one paint late; the gain is that it shows at all for the
-                // rows nobody has run yet.
-                login_expired: false,
+                login_expired: readings.get(&account.id).is_some_and(says_login_is_gone),
             })
             .collect(),
         active,
@@ -3539,6 +3147,7 @@ pub(super) fn codex_accounts_report(config_root: &Path) -> CodexAccountsReport {
             zerocode_core::codex_account::AuthKind::ApiKey => "api-key",
             zerocode_core::codex_account::AuthKind::None => "none",
         }),
+        system_home: codex_accounts::system_home_label(),
         can_add: agent_program("codex").is_some(),
     }
 }
@@ -3549,12 +3158,16 @@ pub(super) struct CodexAccountsReport {
     /// `None` means the machine's own login — a state, not a gap.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) active: Option<String>,
-    /// Who `~/.codex` is signed in as, when it can be named.
+    /// Who [`Self::system_home`] is signed in as, when it can be named.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) system_label: Option<String>,
-    /// `oauth`, `api-key`, or absent when the machine has no Codex login.
+    /// `oauth`, `api-key`, or absent when that folder has no Codex login.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) system_kind: Option<&'static str>,
+    /// The folder this login is read from and signed out of. What the card says
+    /// of the login is said of this folder: a pane or a terminal may run codex
+    /// on another.
+    pub(super) system_home: String,
     pub(super) can_add: bool,
 }
 
@@ -3568,12 +3181,10 @@ pub(super) struct CodexAccountRow {
     pub(super) email: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) workspace_label: Option<String>,
-    pub(super) added_at: i64,
     pub(super) signed_in: bool,
-    /// Set by the window from `verify_codex_accounts`, never by the store.
-    /// `signed_in` only says `auth.json` has something in it, and a token
-    /// that DIED leaves that file untouched — the two facts are independent
-    /// and the row needs both (the Claude pair's `login_expired`, 1-g15).
+    /// The Claude row's mark, by the same rule: `signed_in` only says
+    /// `auth.json` has something in it, and a token that DIED leaves that file
+    /// untouched.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) login_expired: bool,
 }
@@ -3628,9 +3239,7 @@ pub(super) fn hooks_report_of(state: &AppState) -> HooksReport {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zerocode_core::account_autoswitch::{
-        AutoSwitchMode, CODEX_ACCOUNT_AUTOSWITCH, Decision, SwitchReason, Unfit,
-    };
+    use zerocode_core::account_autoswitch::{ACCOUNT_AUTOSWITCH, Decision, SwitchReason, Unfit};
     use zerocode_core::codex_account::{AUTH_FILE, CodexAccount, CodexSelection};
 
     fn codex_account(
@@ -3691,6 +3300,10 @@ mod tests {
             reset_credits: None,
             account: Some(account_id.to_string()),
         }
+    }
+
+    fn land_codex_account_usage(local: &Path, account_id: &str, fresh: &usage::ProviderUsage) {
+        land_account_reading(&codex_account_usage_file(local), account_id, fresh);
     }
 
     fn seed_codex_accounts(config: &Path, accounts: Vec<CodexAccount>, active: Option<&str>) {
@@ -3773,10 +3386,11 @@ mod tests {
             local.path(),
             AutoSwitchMode::Ask,
             "stale-token",
+            "ask",
             now,
         )
         .expect_err("stale token must be refused");
-        assert!(err.contains("변경"));
+        assert!(err.contains("바뀌어"));
         assert_eq!(
             codex_accounts::read_store(config.path())
                 .selection
@@ -3785,14 +3399,28 @@ mod tests {
             Some("c1")
         );
 
-        let updated = apply_codex_account_switch_at(
+        // The beat's own hand has no yes to give while the setting asks.
+        apply_codex_account_switch_at(
             config.path(),
             local.path(),
             AutoSwitchMode::Ask,
             &plan.token,
+            "auto",
+            now,
+        )
+        .expect_err("the beat applied an `ask` plan by itself");
+
+        let to = apply_codex_account_switch_at(
+            config.path(),
+            local.path(),
+            AutoSwitchMode::Ask,
+            &plan.token,
+            "ask",
             now,
         )
         .expect("valid token switches account");
+        assert_eq!(to, "c2");
+        let updated = compute_codex_plan(config.path(), local.path(), AutoSwitchMode::Ask, now);
         assert_eq!(updated.active.as_deref(), Some("c2"));
         assert_eq!(updated.last_switch_ms, Some(now));
         assert_eq!(updated.decision, Decision::Stay { why: "cooldown" });
@@ -3849,13 +3477,14 @@ mod tests {
         let local = tempfile::tempdir().expect("local dir");
         let now = 1_700_000_000_000;
         seed_two_codex_accounts(config.path(), local.path(), "c1");
-        remember_codex_pick(
-            local.path(),
+        write_pick(
+            &codex_pick_file(local.path()),
             Some(&crate::account_switch::PersonPick {
                 account: "c1".to_string(),
                 at_ms: now - 5_000,
             }),
-        );
+        )
+        .expect("write the pick");
         land_codex_account_usage(local.path(), "c1", &codex_snapshot("c1", 95, 20, now));
         land_codex_account_usage(local.path(), "c2", &codex_snapshot("c2", 10, 10, now));
 
@@ -3879,7 +3508,7 @@ mod tests {
         );
         assert!(switched_at_wall);
         assert_eq!(moved.active.as_deref(), Some("c2"));
-        assert!(codex_person_pick(local.path()).is_none());
+        assert!(read_pick(&codex_pick_file(local.path())).is_none());
     }
 
     #[test]
@@ -3922,14 +3551,43 @@ mod tests {
 
         land_codex_account_usage(local.path(), "c2", &codex_snapshot("c2", 10, 5, now));
         assert_eq!(
-            ids(read_codex_account_usage_map(local.path())),
+            ids(account_readings(&codex_account_usage_file(local.path()))),
             ["c1", "c2"]
         );
         assert_eq!(ids(on_disk()), ["c1", "c2"]);
 
-        forget_codex_account_usage(local.path(), "c1");
-        assert_eq!(ids(read_codex_account_usage_map(local.path())), ["c2"]);
+        forget_account_reading(&codex_account_usage_file(local.path()), "c1");
+        assert_eq!(
+            ids(account_readings(&codex_account_usage_file(local.path()))),
+            ["c2"]
+        );
         assert_eq!(ids(on_disk()), ["c2"]);
+    }
+
+    /// An account nobody is using keeps the reading it was left with, and the
+    /// answer gives every account its own: a row with none says so instead of
+    /// borrowing the selected one's.
+    #[test]
+    fn every_codex_account_answers_with_its_own_last_reading() {
+        let config = tempfile::tempdir().expect("config dir");
+        let local = tempfile::tempdir().expect("local dir");
+        let now = 1_700_000_000_000;
+        seed_two_codex_accounts(config.path(), local.path(), "c1");
+        land_codex_account_usage(local.path(), "c2", &codex_snapshot("c2", 12, 15, now));
+
+        let report =
+            codex_account_usage_report(config.path(), local.path(), AutoSwitchMode::Ask, now);
+        let said: Vec<_> = report
+            .accounts
+            .iter()
+            .map(|row| {
+                let session = row.usage.as_ref().and_then(|held| held.session.as_ref());
+                (row.id.as_str(), session.map(|window| window.used_percent))
+            })
+            .collect();
+        assert_eq!(said, [("c1", None), ("c2", Some(12))]);
+        assert_eq!(report.plan.active.as_deref(), Some("c1"));
+        assert!(!report.fetching);
     }
 
     /// The gauge's own move and an accepted proposal leave the same trail:
@@ -3942,13 +3600,14 @@ mod tests {
             let config = tempfile::tempdir().expect("config dir");
             let local = tempfile::tempdir().expect("local dir");
             seed_two_codex_accounts(config.path(), local.path(), "c1");
-            remember_codex_pick(
-                local.path(),
+            write_pick(
+                &codex_pick_file(local.path()),
                 Some(&crate::account_switch::PersonPick {
                     account: "c1".to_string(),
                     at_ms: now - 5_000,
                 }),
-            );
+            )
+            .expect("write the pick");
             land_codex_account_usage(local.path(), "c1", &codex_snapshot("c1", 100, 20, now));
             land_codex_account_usage(local.path(), "c2", &codex_snapshot("c2", 10, 10, now));
             std::fs::write(codex_usage_file(local.path()), "{}").expect("write gauge file");
@@ -3961,9 +3620,11 @@ mod tests {
                     local.path(),
                     AutoSwitchMode::Ask,
                     &token,
+                    "ask",
                     now,
                 )
-                .expect("an accepted proposal switches")
+                .expect("an accepted proposal switches");
+                compute_codex_plan(config.path(), local.path(), AutoSwitchMode::Ask, now)
             } else {
                 let (plan, switched) = evaluate_codex_autoswitch(
                     config.path(),
@@ -3977,7 +3638,7 @@ mod tests {
             assert_eq!(plan.active.as_deref(), Some("c2"), "accepted: {accepted}");
             assert_eq!(plan.last_switch_ms, Some(now), "accepted: {accepted}");
             assert!(
-                codex_person_pick(local.path()).is_none(),
+                read_pick(&codex_pick_file(local.path())).is_none(),
                 "accepted: {accepted}"
             );
             assert!(
@@ -4016,6 +3677,32 @@ mod tests {
             std::fs::read_to_string(codex_accounts::runtime_home(local.path()).join(AUTH_FILE))
                 .expect("runtime auth stays intact");
         assert!(runtime_auth.contains("sk-fixture-c1"));
+    }
+
+    /// Two people of one workspace have its one account id and a limit each.
+    #[test]
+    fn a_colleague_of_the_same_workspace_is_another_codex_account_to_switch_to() {
+        let config = tempfile::tempdir().expect("config dir");
+        let local = tempfile::tempdir().expect("local dir");
+        let now = 1_700_000_000_000;
+        let member = |id: &str, email: &str| codex_account(local.path(), id, email, "acct-1", true);
+        seed_codex_accounts(
+            config.path(),
+            vec![
+                member("c1", "first@example.com"),
+                member("c2", "second@example.com"),
+            ],
+            Some("c1"),
+        );
+        land_codex_account_usage(local.path(), "c1", &codex_snapshot("c1", 95, 20, now));
+        land_codex_account_usage(local.path(), "c2", &codex_snapshot("c2", 5, 5, now));
+
+        let plan = compute_codex_plan(config.path(), local.path(), AutoSwitchMode::Ask, now);
+        assert!(
+            matches!(plan.decision, Decision::Switch { ref to, .. } if to == "c2"),
+            "{:?}",
+            plan.decision
+        );
     }
 
     #[test]
@@ -4133,13 +3820,119 @@ mod tests {
         );
 
         // Once the cooldown window expires, c2 becomes eligible again and switches cleanly.
-        let after = now + CODEX_ACCOUNT_AUTOSWITCH.cooldown_ms;
+        let after = now + ACCOUNT_AUTOSWITCH.cooldown_ms;
         land_codex_account_usage(local.path(), "c1", &codex_snapshot("c1", 95, 20, after));
         land_codex_account_usage(local.path(), "c2", &codex_snapshot("c2", 5, 5, after));
         let (recovered, switched_after) =
             evaluate_codex_autoswitch(config.path(), local.path(), AutoSwitchMode::Auto, after);
         assert!(switched_after);
         assert_eq!(recovered.active.as_deref(), Some("c2"));
+    }
+
+    /// Antigravity's gauge is off until a person turns it on: every row says so,
+    /// the figures kept from before switch nothing, and a yes held from then is
+    /// refused. While a turn still runs on the login the plan moves nothing, by a
+    /// token of its own.
+    #[test]
+    fn antigravity_switches_by_no_gauge_that_is_off_and_under_no_running_turn() {
+        use zerocode_core::antigravity_account::{AntigravityAccountStore, AntigravitySelection};
+        let config = tempfile::tempdir().expect("config dir");
+        let local = tempfile::tempdir().expect("local dir");
+        let now = 1_700_000_000_000;
+        let saved = |id: &str| AntigravityAccount {
+            id: id.to_string(),
+            email: Some(format!("{id}@example.com")),
+            subject: None,
+            auth_method: String::new(),
+            created_at: now,
+            updated_at: now,
+        };
+        let store = AntigravityAccountStore {
+            accounts: vec![saved("a1"), saved("a2")],
+            selection: AntigravitySelection {
+                selected_account_id: Some("a1".to_string()),
+            },
+            verified_login: None,
+        };
+        std::fs::write(
+            config.path().join(antigravity_accounts::ACCOUNT_STORE_FILE),
+            serde_json::to_vec(&store).expect("render the store"),
+        )
+        .expect("write the store");
+        let readings = antigravity_account_usage_file(local.path());
+        land_account_reading(&readings, "a1", &codex_snapshot("a1", 95, 20, now));
+        land_account_reading(&readings, "a2", &codex_snapshot("a2", 5, 5, now));
+        let set_to = |enabled| SettingsDocument {
+            antigravity_usage_enabled: enabled,
+            antigravity_autoswitch_mode: AutoSwitchMode::Auto,
+            ..SettingsDocument::default()
+        };
+        let report = |settings: &SettingsDocument| {
+            antigravity_account_usage_report(config.path(), local.path(), settings, now)
+        };
+
+        let on = report(&set_to(true));
+        assert!(on.plan.acts());
+        assert_eq!(on.plan.landing.as_deref(), Some("a2"));
+
+        let off = report(&set_to(false));
+        assert!(!off.plan.acts());
+        for row in &off.accounts {
+            let usage = row.usage.as_ref().expect("a row says why it has no figure");
+            assert_eq!((usage.status.as_str(), &usage.account), ("disabled", &None));
+        }
+        let late = apply_antigravity_account_switch_at(
+            config.path(),
+            local.path(),
+            &set_to(false),
+            &on.plan.token,
+            "auto",
+            now,
+        );
+        assert!(late.is_err());
+
+        let token = on.plan.token.clone();
+        let held = on.plan.held();
+        assert!(!held.acts());
+        assert_eq!(held.landing, held.active);
+        assert_ne!(held.token, token);
+    }
+
+    /// A login that would not be chosen sits out one cooldown as a candidate,
+    /// and no longer once a person has chosen it: from then on its own reading
+    /// says where it stands.
+    #[test]
+    fn a_refused_login_a_person_then_picks_is_judged_by_its_own_reading() {
+        let config = tempfile::tempdir().expect("config dir");
+        let local = tempfile::tempdir().expect("local dir");
+        let now = 1_700_000_000_000;
+        seed_two_codex_accounts(config.path(), local.path(), "c1");
+        land_codex_account_usage(local.path(), "c1", &codex_snapshot("c1", 10, 10, now));
+        land_codex_account_usage(local.path(), "c2", &codex_snapshot("c2", 95, 20, now));
+        switch_clocks(&codex_pick_file(local.path()), |held| {
+            held.failures.insert("c2".to_string(), now);
+        });
+        let judged = || compute_codex_plan(config.path(), local.path(), AutoSwitchMode::Ask, now);
+        let refused = judged();
+        assert_eq!(refused.failed_recently, ["c2"]);
+        assert_eq!(refused.fitness[1].unfit, Some(Unfit::Unknown));
+
+        codex_accounts::select_account(config.path(), local.path(), Some("c2"))
+            .expect("the person picks c2");
+        assert!(matches!(
+            judged().decision,
+            Decision::Switch { ref to, .. } if to == "c1"
+        ));
+
+        // And it is a login to go to again once they have moved on.
+        let pick = crate::account_switch::PersonPick {
+            account: "c2".to_string(),
+            at_ms: now,
+        };
+        write_pick(&codex_pick_file(local.path()), Some(&pick)).expect("write the pick");
+        codex_accounts::select_account(config.path(), local.path(), Some("c1"))
+            .expect("the person goes back to c1");
+        assert!(judged().failed_recently.is_empty());
     }
 
     #[test]
@@ -4156,7 +3949,7 @@ mod tests {
         let token = plan.token;
 
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
-        let results: Vec<Result<CodexSwitchPlan, String>> = std::thread::scope(|scope| {
+        let results: Vec<Result<String, String>> = std::thread::scope(|scope| {
             let mut handles = Vec::new();
             for _ in 0..2 {
                 let barrier = std::sync::Arc::clone(&barrier);
@@ -4170,6 +3963,7 @@ mod tests {
                         local_data_root,
                         AutoSwitchMode::Ask,
                         token,
+                        "ask",
                         now,
                     )
                 }));
@@ -4180,13 +3974,11 @@ mod tests {
                 .collect()
         });
 
-        let ok_plans: Vec<&CodexSwitchPlan> =
-            results.iter().filter_map(|r| r.as_ref().ok()).collect();
+        let moved: Vec<&String> = results.iter().filter_map(|r| r.as_ref().ok()).collect();
         let errs: Vec<&String> = results.iter().filter_map(|r| r.as_ref().err()).collect();
-        assert_eq!(ok_plans.len(), 1);
+        assert_eq!(moved, ["c2"]);
         assert_eq!(errs.len(), 1);
-        assert_eq!(ok_plans[0].active.as_deref(), Some("c2"));
-        assert!(errs[0].contains("변경"));
+        assert!(errs[0].contains("바뀌어"));
     }
 
     #[test]
@@ -4209,8 +4001,10 @@ mod tests {
             account: "c1".to_string(),
             at_ms: now - 5_000,
         };
-        remember_codex_pick(local.path(), Some(&pick));
-        record_codex_last_switch(config.path(), now - 10_000, "c1".to_string());
+        write_pick(&codex_pick_file(local.path()), Some(&pick)).expect("write the pick");
+        switch_clocks(&codex_pick_file(local.path()), |held| {
+            held.last_switch_ms = Some(now - 10_000);
+        });
         std::fs::write(codex_usage_file(local.path()), "{}").expect("write stale gauge");
 
         let assert_state = |expected_active: &str, expect_gauge_exists: bool| {
@@ -4222,11 +4016,13 @@ mod tests {
                 Some(expected_active)
             );
             assert_eq!(codex_usage_file(local.path()).exists(), expect_gauge_exists);
-            assert_eq!(codex_person_pick(local.path()).as_ref(), Some(&pick));
             assert_eq!(
-                codex_last_switch(config.path()),
-                Some((now - 10_000, "c1".to_string()))
+                read_pick(&codex_pick_file(local.path())).as_ref(),
+                Some(&pick)
             );
+            let clocks = switch_clocks(&codex_pick_file(local.path()), |held| held.clone());
+            assert_eq!(clocks.last_switch_ms, Some(now - 10_000));
+            assert!(clocks.failures.is_empty());
         };
 
         // Hold the real Codex switch line once across the bot failover mutations, then
@@ -4235,20 +4031,15 @@ mod tests {
             let codex_line = lock_codex_switch_line();
 
             // Failure leaves the previous gauge, manual pick, cooldown, and selection intact.
-            let err = select_codex_account_for_bot_under_line(
-                &codex_line,
-                config.path(),
-                local.path(),
-                "c3",
-            )
-            .unwrap_err();
+            let err =
+                select_codex_account_under_line(&codex_line, config.path(), local.path(), "c3")
+                    .unwrap_err();
             assert_ne!(err, "account_switch_in_flight");
             assert_eq!(err, "계정의 자격 증명을 읽지 못했습니다");
             assert_state("c1", true);
-            assert!(!codex_switch_failure_active(config.path(), "c3", now));
 
             // Success moves to backup, clears the stale gauge, and preserves pick and cooldown.
-            select_codex_account_for_bot_under_line(&codex_line, config.path(), local.path(), "c2")
+            select_codex_account_under_line(&codex_line, config.path(), local.path(), "c2")
                 .expect("bot failover to c2");
             assert_state("c2", false);
             assert!(
@@ -4259,12 +4050,12 @@ mod tests {
 
             // Returning to the manual account invalidates the backup gauge and restores pick policy.
             std::fs::write(codex_usage_file(local.path()), "{}").expect("write backup gauge");
-            select_codex_account_for_bot_under_line(&codex_line, config.path(), local.path(), "c1")
+            select_codex_account_under_line(&codex_line, config.path(), local.path(), "c1")
                 .expect("bot return to c1");
             assert_state("c1", false);
         }
 
-        let after_cooldown = now + CODEX_ACCOUNT_AUTOSWITCH.cooldown_ms;
+        let after_cooldown = now + ACCOUNT_AUTOSWITCH.cooldown_ms;
         land_codex_account_usage(
             local.path(),
             "c1",

@@ -887,7 +887,8 @@ fn the_second_wall_reads_the_hand_the_page_says_and_no_clock() {
             assert!(!text.contains(word), "{name} names a hand itself: {word}");
         }
         assert!(
-            name == "shell-update.js" || !text.contains(": \"program\")"),
+            ["shell-update.js", "shell-settings.js"].contains(&name.as_str())
+                || !text.contains("\"program\")"),
             "{name} takes the program road"
         );
         for command in &person_only {
@@ -906,8 +907,66 @@ fn the_second_wall_reads_the_hand_the_page_says_and_no_clock() {
         update.contains(
             "runUpdateDownload(knock === UPDATE_KNOCK.button ? flowHand(started) : \"program\")"
         ),
-        "only the update policy's quiet download takes the program road"
+        "the update policy's quiet download takes the program road"
     );
+    let settings = ui_file("shell-settings.js");
+    assert!(
+        settings.matches("\"program\")").count() == 1
+            && block_after(
+                &settings,
+                "async function refreshAccountUsage(provider, force = false) {"
+            )
+            .contains("applyAccountSwitch(provider, plan.token, \"program\")"),
+        "the settings page takes it once: the usage beat's switch under 자동"
+    );
+}
+
+/// Every login card is the person's alone, whichever provider's it is: what a
+/// row of `ACCOUNT_PROVIDERS` sends with a hand is on the person-only list, and
+/// the strip's mode and its yes carry the page's mark. Read off the table, so a
+/// provider added to it cannot leave one of its roads open.
+#[test]
+fn every_login_card_answers_only_the_persons_hand() {
+    let settings = ui_file("shell-settings.js");
+    let table = block_after(&settings, "const ACCOUNT_PROVIDERS = [");
+    let registered = registered_commands();
+    let person = person_only_commands();
+    let mut sent = 0;
+    for line in table.lines().filter(|line| line.contains("{ hand }")) {
+        for command in line
+            .split('"')
+            .filter(|word| registered.iter().any(|name| name == word))
+        {
+            sent += 1;
+            assert!(
+                person.iter().any(|name| name == command),
+                "{command} moves a login and answers any hand"
+            );
+        }
+    }
+    assert!(sent > 0, "the table sends no command with a hand");
+    let index = ui_file("index.html");
+    let strips: Vec<&str> = table
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("strip: \"")?.strip_suffix("\","))
+        .collect();
+    assert!(strips.len() > 1, "the table names its strips: {strips:?}");
+    for id in strips
+        .iter()
+        .flat_map(|strip| [format!("{strip}-autoswitch"), format!("{strip}-switch-now")])
+    {
+        let tag = index
+            .split('<')
+            .find(|tag| tag.contains(&format!("id=\"{id}\"")))
+            .unwrap_or_else(|| panic!("index.html has #{id}"));
+        assert!(
+            tag.split('>')
+                .next()
+                .unwrap_or_default()
+                .contains("data-person-only"),
+            "#{id} carries data-person-only"
+        );
+    }
 }
 
 /// The call around `at`: from the last `(` before it to the `)` that closes

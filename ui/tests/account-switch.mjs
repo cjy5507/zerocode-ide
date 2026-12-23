@@ -36,7 +36,7 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
   // ---- 1. a manual switch keeps working panes too --------------------
   const manual = await page.evaluate(async (accounts) => {
     window.__ACCOUNTS__ = accounts;
-    accountReport = accounts;
+    accountProvider("claude").state.report = accounts;
     const terms = [];
     for (let at = 0; at < 7; at += 1) terms.push(await openTermTab({ placement: "tab", door: "terminal" }));
     const states = ["working", "working", "working", "working", "working", "done", "needs-attention"];
@@ -47,7 +47,7 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
     });
     window.__LAUNCHES__ = 0;
     window.__CLOSED__ = [];
-    await pickClaudeAccount("b-fixture");
+    await pickAccount(accountProvider("claude"), "b-fixture");
     // The done pane's later turns end too — the old road's drain point.
     hookStates.set(terms[0], "done");
     hookStates.set(terms[5], "done");
@@ -55,7 +55,7 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
     const said = {
       launches: window.__LAUNCHES__,
       closed: window.__CLOSED__.length,
-      active: accountReport.active,
+      active: accountProvider("claude").state.report.active,
       queue: typeof accountHandoffQueue,
       panes: terms.filter((term) => paneAgents.get(term) === "claude").length,
     };
@@ -113,10 +113,19 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
     fetching: false,
   });
   const switching = { kind: "switch", from: "a-fixture", to: "b-fixture", reason: "walled" };
+  // The backend makes a plan under the mode its settings hold, so a case that hands a plan over hands that mode with
+  // it, the way a settings snapshot does, and then reads as the beat reads.
+  await page.evaluate(() => {
+    window.readClaudePlan = () => {
+      const claude = accountProvider("claude");
+      takeAutoSwitchMode(claude, window.__ACCOUNT_USAGE__.plan.mode);
+      return refreshAccountUsage(claude);
+    };
+  });
 
   const asked = await page.evaluate(async ({ report }) => {
     window.__ACCOUNTS__ = { ...window.__ACCOUNTS__, active: "a-fixture" };
-    accountReport = window.__ACCOUNTS__;
+    accountProvider("claude").state.report = window.__ACCOUNTS__;
     window.__ACCOUNT_USAGE__ = report;
     window.__SWITCH_APPLIES__ = [];
     window.__SWITCH_APPLIED__ = {
@@ -127,13 +136,13 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
     window.__LAUNCHES__ = 0;
     window.__CLOSED__ = [];
     showSettingsPane("provider-accounts");
-    await refreshClaudeAccountUsage(false);
+    await readClaudePlan();
     const note = document.getElementById("account-switch-note");
     const button = document.getElementById("account-switch-now");
     // The same proposal read again offers no second notice.
-    await refreshClaudeAccountUsage(false);
+    await readClaudePlan();
     const notices = [...document.querySelectorAll(".toast")]
-      .filter((one) => one.querySelector(".toast-action") && one.textContent.includes("b-fixture"));
+      .filter((one) => one.querySelector(".toast-action") && one.textContent.includes("b…ture"));
     const before = {
       notices: notices.length,
       noticeSaid: notices[0]?.querySelector(".toast-text")?.textContent ?? "",
@@ -152,39 +161,38 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
     return {
       before,
       applies: window.__SWITCH_APPLIES__.length,
-      by: applied?.by ?? null,
       token: applied?.token ?? null,
       carried: Object.keys(applied ?? {}).sort().join(","),
       launches: window.__LAUNCHES__,
       closed: window.__CLOSED__.length,
-      active: accountReport.active,
+      active: accountProvider("claude").state.report.active,
       toast: document.querySelector(".toast:last-of-type")?.textContent ?? "",
     };
   }, { report: plan("ask", switching, "tok-ask-1") });
   ok(
     "ask mode proposes with the plan's words — in the accounts pane and once as a notice with its button — and applies only on the press, by its token and nothing else (what the panes run is the backend's to read); the window launches and closes nothing",
     asked.before.noteShown && asked.before.buttonShown && asked.before.applies === 0 &&
-      asked.before.said.includes("b-fixture") &&
+      asked.before.said.includes("b…ture") &&
       asked.before.notices === 1 && asked.before.noticeSaid === asked.before.said &&
       asked.before.gaugeB.includes("10%") && asked.before.gaugeB.includes("80%") &&
       asked.before.gaugeA.includes("96%") &&
-      asked.before.nextShown && asked.before.next.includes("b-fixture") && asked.before.next.includes("80%") &&
-      asked.applies === 1 && asked.by === "ask" && asked.token === "tok-ask-1" &&
-      asked.carried === "by,token" &&
+      asked.before.nextShown && asked.before.next.includes("b…ture") && asked.before.next.includes("80%") &&
+      asked.applies === 1 && asked.token === "tok-ask-1" &&
+      asked.carried === "token" &&
       asked.launches === 0 && asked.closed === 0,
     JSON.stringify(asked),
   );
   ok(
-    "the new surfaces name an account by its plan type and id — no address in the proposal, the bar or the gauge line",
-    !asked.before.said.includes("@") && !asked.before.next.includes("@") &&
-      !asked.before.gaugeB.includes("@") && asked.before.said.includes("b-fixture"),
+    "the new surfaces name an account by its plan type and its short id — no address and no whole id in the proposal or the bar, and no address in the gauge line",
+    [asked.before.said, asked.before.next].every((words) => !words.includes("@") && !words.includes("b-fixture")) &&
+      !asked.before.gaugeB.includes("@"),
     JSON.stringify(asked.before),
   );
 
   const off = await page.evaluate(async ({ report }) => {
     window.__ACCOUNT_USAGE__ = report;
     window.__SWITCH_APPLIES__ = [];
-    await refreshClaudeAccountUsage(false);
+    await readClaudePlan();
     return {
       noteShown: !document.getElementById("account-switch-note").hidden,
       applies: window.__SWITCH_APPLIES__.length,
@@ -202,16 +210,21 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
     window.__SWITCH_APPLIES__ = [];
     window.__LAUNCHES__ = 0;
     window.__CLOSED__ = [];
-    await refreshClaudeAccountUsage(false);
+    const hands = [];
+    window.__IPC_LOG__ = (command, args, options) => {
+      if (command === "claude_autoswitch_apply") hands.push(options?.headers?.["zerocode-hand"] ?? null);
+    };
+    await readClaudePlan();
     await new Promise((done) => setTimeout(done, 80));
     const once = window.__SWITCH_APPLIES__.length;
     // The same plan again — the same token — applies nothing more.
-    await refreshClaudeAccountUsage(false);
+    await readClaudePlan();
     await new Promise((done) => setTimeout(done, 80));
+    delete window.__IPC_LOG__;
     return {
       once,
       twice: window.__SWITCH_APPLIES__.length,
-      by: window.__SWITCH_APPLIES__[0]?.by ?? null,
+      hands,
       noteShown: !document.getElementById("account-switch-note").hidden,
       launches: window.__LAUNCHES__,
       closed: window.__CLOSED__.length,
@@ -219,7 +232,7 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
   }, { report: plan("auto", switching, "tok-auto-1") });
   ok(
     "auto mode applies the plan once per token without a press, proposes nothing, and the window still launches and closes nothing",
-    auto.once === 1 && auto.twice === 1 && auto.by === "auto" && !auto.noteShown &&
+    auto.once === 1 && auto.twice === 1 && auto.hands.join() === "program" && !auto.noteShown &&
       auto.launches === 0 && auto.closed === 0,
     JSON.stringify(auto),
   );
@@ -227,7 +240,7 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
   const waiting = await page.evaluate(async ({ report }) => {
     window.__ACCOUNT_USAGE__ = report;
     window.__SWITCH_APPLIES__ = [];
-    await refreshClaudeAccountUsage(false);
+    await readClaudePlan();
     await new Promise((done) => setTimeout(done, 50));
     return {
       noteShown: !document.getElementById("account-switch-note").hidden,
@@ -251,7 +264,7 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
     const read = async (report) => {
       window.__ACCOUNT_USAGE__ = report;
       window.__SWITCH_APPLIES__ = [];
-      await refreshClaudeAccountUsage(false);
+      await readClaudePlan();
       return {
         next: document.getElementById("sb-claude-next").textContent,
         shown: !document.getElementById("sb-claude-next").hidden,
@@ -286,7 +299,7 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
     window.__ACCOUNT_USAGE__ = report;
     window.__SWITCH_APPLIES__ = [];
     showSettingsPane("provider-accounts");
-    await refreshClaudeAccountUsage(false);
+    await readClaudePlan();
     return {
       next: document.getElementById("sb-claude-next").textContent,
       noteShown: !document.getElementById("account-switch-note").hidden,
@@ -325,7 +338,7 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
     const read = async (report) => {
       window.__ACCOUNT_USAGE__ = report;
       showSettingsPane("provider-accounts");
-      await refreshClaudeAccountUsage(false);
+      await readClaudePlan();
       const gauge = (id) => document.querySelector(`.account-gauge[data-account="${id}"]`)?.textContent ?? "";
       return { active: gauge("a-fixture"), other: gauge("b-fixture") };
     };
@@ -350,11 +363,11 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
     window.__ACCOUNT_USAGE__ = report;
     window.__SWITCH_APPLIES__ = [];
     window.__SWITCH_REFUSES__ = "상황이 바뀌어 전환하지 않았습니다 — 다시 확인하세요";
-    await refreshClaudeAccountUsage(false);
+    await readClaudePlan();
     document.getElementById("account-switch-now").click();
     await new Promise((done) => setTimeout(done, 80));
     delete window.__SWITCH_REFUSES__;
-    return { applies: window.__SWITCH_APPLIES__.length, active: accountReport.active };
+    return { applies: window.__SWITCH_APPLIES__.length, active: accountProvider("claude").state.report.active };
   }, { report: plan("ask", switching, "tok-ask-2") });
   ok(
     "a refused apply is one refused call, and the window's account stays what the backend says",
@@ -378,14 +391,17 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
     const errors = [];
     const showing = window.showError;
     window.showError = (error) => errors.push(String(error));
+    const held = window.__ACCOUNTS__;
+    window.__ACCOUNTS__ = { ...held, accounts: [...held.accounts, { ...held.accounts[1], id: "c-fixture" }] };
+    accountProvider("claude").state.report = window.__ACCOUNTS__;
     try {
       window.__ACCOUNT_USAGE__ = b;
-      await refreshClaudeAccountUsage(false);
-      const noticeB = noticeOf("b-fixture");
+      await readClaudePlan();
+      const noticeB = noticeOf("b…ture");
       const buttonB = noticeB?.querySelector(".toast-action") ?? null;
       window.__ACCOUNT_USAGE__ = c;
-      await refreshClaudeAccountUsage(false);
-      const noticeC = noticeOf("c-fixture");
+      await readClaudePlan();
+      const noticeC = noticeOf("c…ture");
       const buttonC = noticeC?.querySelector(".toast-action") ?? null;
       const withdrawn = Boolean(noticeB) && !noticeB.isConnected;
       buttonB?.click();
@@ -398,7 +414,7 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
       // The mode moves to `off`: C's notice goes, and its button retires too.
       window.__ACCOUNT_USAGE__ = off;
       window.__SWITCH_APPLIES__ = [];
-      await refreshClaudeAccountUsage(false);
+      await readClaudePlan();
       buttonC?.click();
       await new Promise((done) => setTimeout(done, 60));
       return {
@@ -409,6 +425,8 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
       };
     } finally {
       window.showError = showing;
+      window.__ACCOUNTS__ = held;
+      accountProvider("claude").state.report = held;
     }
   }, {
     b: plan("ask", { kind: "switch", from: "a-fixture", to: "b-fixture", reason: "walled" }, "tok-proposal-b"),
@@ -436,7 +454,7 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
     window.__ACCOUNT_USAGE__ = report;
     // Whatever the earlier sections set moving lands first.
     await new Promise((done) => setTimeout(done, 250));
-    await refreshClaudeAccountUsage(false);
+    await readClaudePlan();
     await new Promise((done) => setTimeout(done, 250));
     const watched = ["account-list", "account-count", "account-note", "account-switch-note", "sb-claude-next", "account-add"]
       .map((id) => document.getElementById(id))
@@ -455,15 +473,15 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
     const rowOf = (id) => document.querySelector(`#account-list [data-account-row="${id}"]`);
     const gaugeOf = (id) => document.querySelector(`#account-list .account-gauge[data-account="${id}"]`)?.textContent ?? "";
     const rowsBefore = [rowOf("a-fixture"), rowOf("b-fixture")];
-    await refreshClaudeAccountUsage(false);
-    await refreshClaudeAccountUsage(false);
+    await readClaudePlan();
+    await readClaudePlan();
     const same = await flush();
     window.__ACCOUNT_USAGE__ = moved;
-    await refreshClaudeAccountUsage(false);
+    await readClaudePlan();
     const figure = await flush();
     const figureSaid = gaugeOf("b-fixture");
     window.__ACCOUNT_USAGE__ = sooner;
-    await refreshClaudeAccountUsage(false);
+    await readClaudePlan();
     const countdown = await flush();
     const countdownSaid = gaugeOf("a-fixture");
     watcher.disconnect();
@@ -501,12 +519,12 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
     window.showError = (error) => errors.push(String(error));
     try {
       window.__ACCOUNTS__ = { ...accounts, active: "a-fixture", switch_unrecorded: "원장이 전환 영수증을 거절했습니다: NotDurable" };
-      accountReport = window.__ACCOUNTS__;
-      await pickClaudeAccount("b-fixture");
-      await pickSystemClaudeLogin();
+      accountProvider("claude").state.report = window.__ACCOUNTS__;
+      await pickAccount(accountProvider("claude"), "b-fixture");
+      await pickAccount(accountProvider("claude"), "");
       window.__ACCOUNTS__ = { ...accounts, active: "a-fixture" };
-      accountReport = window.__ACCOUNTS__;
-      await pickClaudeAccount("b-fixture");
+      accountProvider("claude").state.report = window.__ACCOUNTS__;
+      await pickAccount(accountProvider("claude"), "b-fixture");
       return { errors };
     } finally {
       window.showError = showing;
@@ -550,10 +568,10 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
   });
   const shown = await page.evaluate(async ({ report, NEW }) => {
     window.__ACCOUNTS__ = { ...window.__ACCOUNTS__, active: NEW };
-    accountReport = window.__ACCOUNTS__;
+    accountProvider("claude").state.report = window.__ACCOUNTS__;
     window.__ACCOUNT_USAGE__ = report;
     window.__SWITCH_APPLIES__ = [];
-    await refreshClaudeAccountUsage(false);
+    await readClaudePlan();
     claudeUsage = { ...report.accounts[0].usage };
     paintUsageSegments();
     const bar = document.getElementById("sb-claude-account");
@@ -609,9 +627,9 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
       ...window.__ACCOUNTS__,
       accounts: [{ id: "acct-one-0554" }, { id: "acct-two-0554" }],
     };
-    accountReport = window.__ACCOUNTS__;
-    accountUsageReport = null;
-    return [accountShortId("acct-one-0554"), accountShortId("acct-two-0554"), accountShortId("a-1")];
+    accountProvider("claude").state.report = window.__ACCOUNTS__;
+    accountProvider("claude").state.usage = {};
+    return ["acct-one-0554", "acct-two-0554", "a-1"].map((id) => accountShortId(accountProvider("claude"), id));
   });
   ok(
     "two account ids that end alike get short names that still tell them apart, and a short id is shown whole",
@@ -627,14 +645,14 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
     const receipts = () => [...document.querySelectorAll(".toast[data-switch-receipt]")];
     for (const one of receipts()) one.remove();
     window.__ACCOUNTS__ = { ...accounts, accounts: [...accounts.accounts, { id: NEW }, { id: OLD }], active: OLD };
-    accountReport = window.__ACCOUNTS__;
+    accountProvider("claude").state.report = window.__ACCOUNTS__;
     window.__ACCOUNT_USAGE__ = report;
     window.__SWITCH_APPLIES__ = [];
     window.__SWITCH_APPLIED__ = {
       key: "switch-1", from: OLD, to: NEW, switched_default: true, default_ms: 3,
       panes: [], census: { moved: 5, at_turn_end: 2, person: 1, left: 0 }, receipts: 6, total_ms: 40,
     };
-    await refreshClaudeAccountUsage(false);
+    await readClaudePlan();
     await new Promise((done) => setTimeout(done, 80));
     const beat = receipts().at(-1) ?? null;
     const button = beat?.querySelector(".toast-action") ?? null;
@@ -651,19 +669,19 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
     // The person's pick says the same four counts, out of the pick's answer.
     for (const one of receipts()) one.remove();
     window.__ACCOUNTS__ = { ...window.__ACCOUNTS__, active: OLD };
-    accountReport = window.__ACCOUNTS__;
+    accountProvider("claude").state.report = window.__ACCOUNTS__;
     const picked = window.__ACCOUNTS__;
     window.__ACCOUNTS__ = { ...picked, switched: { moved: 2, at_turn_end: 1, person: 0, left: 1 } };
-    accountReport = { ...picked };
-    await pickClaudeAccount(NEW);
+    accountProvider("claude").state.report = { ...picked };
+    await pickAccount(accountProvider("claude"), NEW);
     const pick = receipts().at(-1) ?? null;
     said.pick = pick?.querySelector(".toast-text")?.textContent ?? "";
     // A pick whose account has no room for some panes says them as a fifth
     // count, out of the same answer (t-124254).
     for (const one of receipts()) one.remove();
     window.__ACCOUNTS__ = { ...picked, switched: { moved: 0, at_turn_end: 1, person: 0, left: 0, when_free: 2 } };
-    accountReport = { ...picked };
-    await pickClaudeAccount(NEW);
+    accountProvider("claude").state.report = { ...picked };
+    await pickAccount(accountProvider("claude"), NEW);
     const waiting = receipts().at(-1) ?? null;
     said.whenFree = waiting?.querySelector(".toast-text")?.textContent ?? "";
     said.whenFreeTip = waiting?.dataset.tip ?? "";
@@ -711,23 +729,23 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
     for (const code of ["ko", "en", "ja", "zh", "es"]) {
       setLocale(code, { refresh: false, persist: false });
       window.__ACCOUNTS__ = { ...window.__ACCOUNTS__, active: "a-fixture" };
-      accountReport = window.__ACCOUNTS__;
+      accountProvider("claude").state.report = window.__ACCOUNTS__;
       window.__ACCOUNT_USAGE__ = { ...report, plan: { ...report.plan, token: `tok-plain-${code}` } };
       showSettingsPane("provider-accounts");
-      await refreshClaudeAccountUsage(false);
-      const plan = accountUsageReport.plan;
+      await readClaudePlan();
+      const plan = accountProvider("claude").state.usage.plan;
       const chip = paneAccountWords(4701);
       for (const one of receipts()) one.remove();
       window.__SWITCH_APPLIED__ = {
         key: `switch-plain-${code}`, from: "a-fixture", to: "b-fixture", switched_default: false, default_ms: 0,
         panes: [], census: { moved: 1, at_turn_end: 0, person: 0, left: 0 }, receipts: 1, total_ms: 10,
       };
-      await applyAccountSwitch("ask", plan.token);
+      await applyAccountSwitch(accountProvider("claude"), plan.token);
       seen[code] = {
         hint: document.getElementById("account-note").textContent,
         autoHint: document.querySelector('[data-i18n="settings.accounts.autoSwitchHint"]')?.textContent ?? "",
         proposal: document.getElementById("account-switch-said").textContent,
-        panesOnly: accountSwitchProposal({ ...plan, decision: { kind: "stay", why: "off" } }),
+        panesOnly: accountSwitchProposal(accountProvider("claude"), { ...plan, decision: { kind: "stay", why: "off" } }),
         next: document.getElementById("sb-claude-next").textContent,
         chip: chip?.words ?? "",
         chipTip: chip?.tip ?? "",
@@ -793,7 +811,7 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
     ];
     setSettingsOpen(true);
     showSettingsPane("agents");
-    await refreshClaudeAccounts();
+    await refreshAccounts(accountProvider("claude"));
     await new Promise((done) => setTimeout(done, 60));
     const read = () => Object.fromEntries([...document.querySelectorAll("#account-list .account-row")].map((one) => [
       one.querySelector(".agent-row-name").textContent.split("@")[0],
@@ -809,11 +827,11 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
       tomorrow: t("settings.accounts.endsInADay", "로그인이 하루 뒤 만료됩니다 — 다시 로그인하면 연장됩니다"),
       today: t("settings.accounts.endsWithinADay", "로그인이 하루 안에 만료됩니다 — 다시 로그인하세요"),
       expired: t("settings.accounts.expired", "로그인이 만료되었습니다 — 다시 로그인하세요"),
-      signedOut: t("settings.accounts.signedOut", "자격 증명이 없습니다 — 지우고 다시 추가하세요"),
+      signedOut: t("settings.accounts.signedOut", "로그인이 없습니다 — 다시 로그인하세요"),
     };
     const saved = locale;
     setLocale("en", { refresh: false, persist: false });
-    paintClaudeAccounts();
+    paintAccounts(accountProvider("claude"));
     const en = read();
     setLocale(saved, { refresh: false, persist: false });
     delete window.__ANSWER__.verify_claude_accounts;
@@ -843,6 +861,7 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
     active: "codex-alpha-1111",
     system_label: "system@example.com",
     system_kind: "oauth",
+    system_home: "~/.codex",
     accounts: [
       {
         id: "codex-alpha-1111",
@@ -913,7 +932,7 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
     window.__ANSWER__.apply_codex_account_switch = (args, options) => {
       const hand = options?.headers?.["zerocode-hand"] ?? null;
       window.__CODEX_HAND_LOG__.push(["apply_codex_account_switch", args?.token, hand]);
-      if (hand !== "person") throw new Error("person-only: apply_codex_account_switch");
+      if (hand !== "person" && hand !== "program") throw new Error("person-only: apply_codex_account_switch");
       window.__CODEX_SWITCH_APPLIES__ = [...(window.__CODEX_SWITCH_APPLIES__ ?? []), args];
       if (window.__CODEX_PLAN_AFTER_REFUSAL__) {
         window.__CODEX_SWITCH_PLAN__ = window.__CODEX_PLAN_AFTER_REFUSAL__;
@@ -968,7 +987,7 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
     };
   });
   ok(
-    "Codex autoswitch defaults to ask, shows compact localized proposal from codex_account_switch_plan, and discloses no email, full id, or backend token",
+    "Codex autoswitch defaults to ask, shows compact localized proposal from codex_account_usage, and discloses no email, full id, or backend token",
     codexInitial.value === "ask" &&
       JSON.stringify(codexInitial.options) === JSON.stringify(["off", "ask", "auto"]) &&
       codexInitial.noteShown && codexInitial.nowShown && codexInitial.dismissShown &&
@@ -988,13 +1007,13 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
       window.__CODEX_SWITCH_PLAN__ = { ...window.__CODEX_SWITCH_PLAN__, token };
       return refreshCodexUsage(false);
     }, token);
-    await page.waitForFunction((token) => codexSwitchPlan?.token === token, token);
+    await page.waitForFunction((token) => accountProvider("codex").state.usage.plan?.token === token, token);
   };
   const expiration = (id = "codex-beta-2222") => page.evaluate((id) => {
-    const row = document.querySelector(`#codex-account-list [data-settings-row="${id}"]`);
+    const row = document.querySelector(`#codex-account-list [data-account-row="${id}"]`);
     return {
       alarm: row.classList.contains("is-alarmed") && Boolean(row.querySelector(".account-alarm")),
-      expired: row.querySelector(".agent-row-cmd").textContent === t("settings.codexAccounts.expired", "로그인이 만료되었습니다 — 다시 로그인하세요"),
+      expired: row.querySelector(".agent-row-cmd").textContent === t("settings.accounts.expired", "로그인이 만료되었습니다 — 다시 로그인하세요"),
       hidden: document.getElementById("codex-switch-note").hidden,
     };
   }, id);
@@ -1003,7 +1022,7 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
     window.__ANSWER__.verify_codex_accounts = () => new Promise((resolve) => {
       window.__FINISH_CODEX_VERIFY__ = resolve;
     });
-    window.__PENDING_CODEX_VERIFY__ = verifyCodexAccounts();
+    window.__PENDING_CODEX_VERIFY__ = verifyAccounts(accountProvider("codex"));
   });
   await readCodexUsage("usage-during-verification");
   await page.evaluate(async () => {
@@ -1023,7 +1042,7 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
   // Establish an expired login independently, even if the pending result was lost.
   await page.evaluate(async () => {
     window.__CODEX_VERDICTS__ = [["codex-alpha-1111", true], ["codex-beta-2222", false]];
-    await verifyCodexAccounts();
+    await verifyAccounts(accountProvider("codex"));
     window.__CODEX_ACCOUNTS__.accounts.reverse();
     window.__CODEX_VERDICTS__ = [];
   });
@@ -1038,7 +1057,7 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
   );
   await page.evaluate(async () => {
     window.__CODEX_VERDICTS__ = [["codex-beta-2222", true]];
-    await verifyCodexAccounts();
+    await verifyAccounts(accountProvider("codex"));
     window.__CODEX_VERDICTS__ = [];
     delete window.__ANSWER__.codex_account_list;
     window.__CODEX_ACCOUNTS__.accounts.reverse();
@@ -1054,7 +1073,7 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
     });
   });
   await page.waitForFunction(() => window.__CODEX_HAND_LOG__.length >= 2 &&
-    !applyingCodexSwitch && settingsMutationsInFlight === 0);
+    !accountProvider("codex").state.applying && settingsMutationsInFlight === 0);
   const nonPerson = await page.evaluate(() => ({
     handLog: [...(window.__CODEX_HAND_LOG__ ?? [])],
     applies: (window.__CODEX_SWITCH_APPLIES__ ?? []).length,
@@ -1096,22 +1115,29 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
   }));
   await chooseCodexMode("End", "auto");
   const codexAuto = await page.evaluate(async ({ plan }) => {
+    const held = window.__CODEX_ACCOUNTS__;
     window.__CODEX_SWITCH_PLAN__ = plan;
-    await refreshCodexAccounts();
-    return {
-      noteShown: !document.getElementById("codex-switch-note").hidden,
-      applies: (window.__CODEX_SWITCH_APPLIES__ ?? []).length,
-      hand: window.__CODEX_HAND_LOG__.at(-1)?.[2],
+    await refreshAccounts(accountProvider("codex"));
+    const noteShown = !document.getElementById("codex-switch-note").hidden;
+    await new Promise((done) => setTimeout(done, 80));
+    const seen = {
+      noteShown,
+      chose: window.__CODEX_HAND_LOG__.filter(([cmd, mode]) => cmd === "set_codex_autoswitch_mode" && mode === "auto").at(-1)?.[2],
+      applied: window.__CODEX_HAND_LOG__.filter(([cmd]) => cmd === "apply_codex_account_switch").map(([, token, hand]) => `${token} ${hand}`),
       value: document.getElementById("codex-autoswitch").value,
     };
+    // The scenes below start from the first login again.
+    window.__CODEX_ACCOUNTS__ = held;
+    window.__CODEX_SWITCH_APPLIES__ = [];
+    return seen;
   }, { plan: codexPlan("auto", codexSwitchDecision, "tok-codex-auto-1") });
   ok(
-    "mode select commits via set_codex_autoswitch_mode, and off/auto modes show no ask proposal and apply nothing from UI",
+    "mode select commits via set_codex_autoswitch_mode; off and auto show no ask proposal, and auto is carried out by the beat's own hand, once",
     codexOff.handLog[0]?.[0] === "set_codex_autoswitch_mode" &&
       codexOff.handLog[0]?.[1] === "off" &&
-      codexOff.handLog[0]?.[2] === "person" && codexAuto.hand === "person" &&
-      !codexOff.noteShown && codexOff.value === "off" &&
-      !codexAuto.noteShown && codexAuto.applies === 0 && codexAuto.value === "auto",
+      codexOff.handLog[0]?.[2] === "person" && codexAuto.chose === "person" &&
+      !codexOff.noteShown && codexOff.value === "off" && !codexOff.handLog.some(([cmd]) => cmd === "apply_codex_account_switch") &&
+      !codexAuto.noteShown && codexAuto.applied.join() === "tok-codex-auto-1 program" && codexAuto.value === "auto",
     JSON.stringify({ codexOff, codexAuto }),
   );
 
@@ -1120,17 +1146,17 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
   await page.evaluate(({ plan }) => {
     document.getElementById("codex-autoswitch").removeAttribute("size");
     window.__CODEX_SWITCH_PLAN__ = plan;
-    return refreshCodexAccounts();
+    return refreshAccounts(accountProvider("codex"));
   }, { plan: codexPlan("ask", codexSwitchDecision, "tok-codex-dismiss-1") });
   await page.waitForFunction(() => !document.getElementById("codex-switch-note").hidden);
   await page.click("#codex-switch-dismiss");
   await page.waitForFunction(() => document.getElementById("codex-switch-note").hidden);
   const afterDismissReread = await page.evaluate(async ({ samePlan, freshPlan }) => {
     window.__CODEX_SWITCH_PLAN__ = samePlan;
-    await refreshCodexAccounts();
+    await refreshAccounts(accountProvider("codex"));
     const sameHidden = document.getElementById("codex-switch-note").hidden;
     window.__CODEX_SWITCH_PLAN__ = freshPlan;
-    await refreshCodexAccounts();
+    await refreshAccounts(accountProvider("codex"));
     const freshShown = !document.getElementById("codex-switch-note").hidden;
     return { sameHidden, freshShown, applies: (window.__CODEX_SWITCH_APPLIES__ ?? []).length };
   }, {
@@ -1155,12 +1181,12 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
     return window.__CODEX_USAGE_FORCED__ ?? 0;
   });
   await page.click("#codex-switch-now");
-  await page.waitForFunction((before) => codexAccountReport.active === "codex-beta-2222" &&
+  await page.waitForFunction((before) => accountProvider("codex").state.report.active === "codex-beta-2222" &&
     document.getElementById("codex-switch-note").hidden &&
     window.__CODEX_USAGE_FORCED__ > before && window.__AGENTS_REFRESHES__ > 0, forcedBefore);
   const accepted = await page.evaluate((before) => ({
     handLog: [...(window.__CODEX_HAND_LOG__ ?? [])],
-    active: codexAccountReport.active,
+    active: accountProvider("codex").state.report.active,
     noteHidden: document.getElementById("codex-switch-note").hidden,
     forcedDelta: (window.__CODEX_USAGE_FORCED__ ?? 0) - before,
     agentRefreshes: window.__AGENTS_REFRESHES__ ?? 0,
@@ -1189,15 +1215,15 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
     window.__ANSWER__.codex_account_list = () => structuredClone(window.__CODEX_ACCOUNTS__);
     window.__CODEX_VERDICTS__ = [[third, false]];
     window.__CODEX_SWITCH_PLAN__ = plan;
-    return refreshCodexAccounts();
+    return refreshAccounts(accountProvider("codex"));
   }, { accounts: codexAccounts, plan: codexPlan("ask", codexSwitchDecision, "tok-codex-accept-2"), third });
-  await page.waitForSelector(`#codex-account-list [data-settings-row="${third}"] .account-alarm`);
+  await page.waitForSelector(`#codex-account-list [data-account-row="${third}"] .account-alarm`);
   const beforeAccept = await expiration(third);
   await page.click("#codex-switch-now");
-  await page.waitForFunction(() => !applyingCodexSwitch &&
-    codexAccountReport.active === window.__CODEX_ACCOUNTS__.active);
+  await page.waitForFunction(() => !accountProvider("codex").state.applying &&
+    accountProvider("codex").state.report.active === window.__CODEX_ACCOUNTS__.active);
   const again = await page.evaluate(() => ({
-    active: codexAccountReport.active,
+    active: accountProvider("codex").state.report.active,
     count: window.__CODEX_SWITCH_APPLIES__.filter(({ token }) => token === "tok-codex-accept-2").length,
   }));
   ok(
@@ -1211,7 +1237,7 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
   const next = { id: third, room_percent: 90, unfit: null, next_reset_ms: null };
   await page.evaluate(async (plan) => {
     window.__CODEX_SWITCH_PLAN__ = plan;
-    await refreshCodexSwitchPlan();
+    await refreshAccountUsage(accountProvider("codex"));
     delete window.__ANSWER__.codex_account_list;
     window.__CODEX_VERDICTS__ = [];
   }, codexPlan("ask", { ...codexSwitchDecision, from, to: third }, "offer-third", {
@@ -1231,21 +1257,21 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
     window.__CODEX_ACCOUNTS__ = JSON.parse(JSON.stringify(accounts));
     window.__CODEX_SWITCH_PLAN__ = plan;
     window.__CODEX_PLAN_AFTER_REFUSAL__ = freshPlan;
-    return refreshCodexAccounts();
+    return refreshAccounts(accountProvider("codex"));
   }, {
     accounts: codexAccounts,
     plan: codexPlan("ask", codexSwitchDecision, "tok-codex-fail-1"),
     freshPlan: codexPlan("ask", codexSwitchDecision, "tok-codex-recovered-2"),
   });
-  await page.waitForFunction(() => offeredCodexSwitchToken === "tok-codex-fail-1");
+  await page.waitForFunction(() => accountProvider("codex").state.offered === "tok-codex-fail-1");
   await page.click("#codex-switch-now");
-  await page.waitForFunction(() => offeredCodexSwitchToken === "tok-codex-recovered-2");
+  await page.waitForFunction(() => accountProvider("codex").state.offered === "tok-codex-recovered-2");
   const afterApplyFailure = await page.evaluate(() => {
     delete window.__CODEX_PLAN_AFTER_REFUSAL__;
     return {
       tried: window.__CODEX_SWITCH_APPLIES__.at(-1)?.token,
-      offered: offeredCodexSwitchToken,
-      active: codexAccountReport.active,
+      offered: accountProvider("codex").state.offered,
+      active: accountProvider("codex").state.report.active,
       selectEnabled: !document.getElementById("codex-autoswitch").disabled,
       nowEnabled: !document.getElementById("codex-switch-now").disabled,
       dismissEnabled: !document.getElementById("codex-switch-dismiss").disabled,
@@ -1268,7 +1294,7 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
   const statesAndNarrow = await page.evaluate(async ({ accounts, waitPlan, pickedPlan, staleActivePlan }) => {
     window.__CODEX_ACCOUNTS__ = accounts;
     window.__CODEX_SWITCH_PLAN__ = waitPlan;
-    await refreshCodexAccounts();
+    await refreshAccounts(accountProvider("codex"));
     const waitSeen = {
       shown: !document.getElementById("codex-switch-note").hidden,
       nowHidden: document.getElementById("codex-switch-now").hidden,
@@ -1276,25 +1302,23 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
       said: document.getElementById("codex-switch-said").textContent,
     };
     window.__CODEX_SWITCH_PLAN__ = pickedPlan;
-    await refreshCodexAccounts();
+    await refreshAccounts(accountProvider("codex"));
     const pickedSeen = {
       shown: !document.getElementById("codex-switch-note").hidden,
       nowHidden: document.getElementById("codex-switch-now").hidden,
       said: document.getElementById("codex-switch-said").textContent,
     };
     window.__CODEX_SWITCH_PLAN__ = staleActivePlan;
-    await refreshCodexAccounts();
+    await refreshAccounts(accountProvider("codex"));
     const staleHidden = document.getElementById("codex-switch-note").hidden;
 
-    const prevPlanAnswer = window.__ANSWER__.codex_account_switch_plan;
-    window.__ANSWER__.codex_account_switch_plan = () => { throw new Error("plan read failed"); };
-    await refreshCodexAccounts();
+    window.__FAIL__.add("codex_account_usage");
+    await refreshAccounts(accountProvider("codex"));
     const errorState = {
       noteHidden: document.getElementById("codex-switch-note").hidden,
       selectEnabled: !document.getElementById("codex-autoswitch").disabled,
     };
-    if (prevPlanAnswer) window.__ANSWER__.codex_account_switch_plan = prevPlanAnswer;
-    else delete window.__ANSWER__.codex_account_switch_plan;
+    window.__FAIL__.delete("codex_account_usage");
     return { waitSeen, pickedSeen, staleHidden, errorState };
   }, {
     accounts: codexAccounts,
@@ -1318,7 +1342,7 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
   await page.evaluate(({ accounts, plan }) => {
     window.__CODEX_ACCOUNTS__ = accounts;
     window.__CODEX_SWITCH_PLAN__ = plan;
-    return refreshCodexAccounts();
+    return refreshAccounts(accountProvider("codex"));
   }, { accounts: codexAccounts, plan: codexPlan("ask", codexSwitchDecision, "tok-codex-narrow-1") });
   await page.waitForFunction(() => !document.getElementById("codex-switch-note").hidden);
   await page.focus("#codex-switch-dismiss");
@@ -1334,7 +1358,7 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
     for (const code of ["ko", "en", "ja", "zh", "es"]) {
       setLocale(code, { refresh: false, persist: false });
       locales[code] = {
-        hint: document.querySelector('[data-i18n="settings.codexAccounts.autoSwitchHint"]')?.textContent ?? "",
+        hint: document.querySelector('[data-i18n="settings.codexAccounts.autoSwitchFollow"]')?.textContent ?? "",
         dismiss: document.getElementById("codex-switch-dismiss")?.textContent ?? "",
         said: document.getElementById("codex-switch-said")?.textContent ?? "",
       };
@@ -1361,6 +1385,32 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
       new Set(Object.values(narrow.locales).map((l) => l.hint)).size === 5 &&
       new Set(Object.values(narrow.locales).map((l) => l.dismiss)).size === 5,
     JSON.stringify(narrow),
+  );
+
+  // ---- 7. Antigravity's automatic switch is the person's to choose ------
+  // Its command is person-only like Codex's: a choice that names no hand is
+  // refused, and the drop-down falls back to what was saved.
+  await page.evaluate(() => {
+    window.__ANTIGRAVITY_HANDS__ = [];
+    window.__ANSWER__.set_antigravity_autoswitch_mode = (args, options) => {
+      const hand = options?.headers?.["zerocode-hand"] ?? null;
+      window.__ANTIGRAVITY_HANDS__.push([args.mode, hand]);
+      if (hand !== "person") throw new Error("person-only: set_antigravity_autoswitch_mode");
+      return { revision: 1, antigravity_autoswitch_mode: args.mode };
+    };
+    const select = document.getElementById("antigravity-autoswitch");
+    select.size = select.options.length;
+  });
+  await page.press("#antigravity-autoswitch", "End");
+  await page.waitForFunction(() => window.__ANTIGRAVITY_HANDS__.length > 0 && settingsMutationsInFlight === 0);
+  const antigravityMode = await page.evaluate(() => ({
+    hands: window.__ANTIGRAVITY_HANDS__,
+    kept: document.getElementById("antigravity-autoswitch").value,
+  }));
+  ok(
+    "the automatic switch the person chose for Antigravity says the person's hand and is kept",
+    JSON.stringify(antigravityMode) === JSON.stringify({ hands: [["auto", "person"]], kept: "auto" }),
+    JSON.stringify(antigravityMode),
   );
 
   await page.close();

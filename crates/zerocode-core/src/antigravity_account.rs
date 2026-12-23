@@ -4,9 +4,12 @@
 //! No subprocesses, no OS keychain calls, and no filesystem I/O live here.
 //! `zerocode-shell` owns the native keyring/file adapters and `VerifiedSecretStore`.
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::account::{tidy, token_claims};
 use crate::civil::epoch_ms_of_iso;
 
 /// Maximum encoded/decoded credential payload size accepted from native stores.
@@ -46,18 +49,8 @@ impl AntigravityAccount {
     /// Human-readable display label for the account row.
     #[must_use]
     pub fn label(&self) -> String {
-        self.email
-            .as_deref()
-            .map(str::trim)
-            .filter(|text| !text.is_empty())
-            .map(str::to_string)
-            .or_else(|| {
-                self.subject
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|text| !text.is_empty())
-                    .map(str::to_string)
-            })
+        tidy(self.email.as_deref())
+            .or_else(|| tidy(self.subject.as_deref()))
             .unwrap_or_else(|| self.id.clone())
     }
 }
@@ -84,10 +77,6 @@ pub struct VerifiedAntigravityLogin {
     pub auth_method: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expires_at_ms: Option<i64>,
-    #[serde(default)]
-    pub cannot_refresh: bool,
 }
 
 /// Persisted metadata file (`antigravity-accounts.json`). Secrets are never stored here.
@@ -138,7 +127,6 @@ pub struct ParsedAntigravityCredential {
     pub email: Option<String>,
     pub access_token: String,
     pub refresh_token: Option<String>,
-    pub expires_at_ms: Option<i64>,
 }
 
 impl std::fmt::Debug for ParsedAntigravityCredential {
@@ -149,115 +137,8 @@ impl std::fmt::Debug for ParsedAntigravityCredential {
             .field("has_subject", &self.subject.is_some())
             .field("has_email", &self.email.is_some())
             .field("has_refresh_token", &self.refresh_token.is_some())
-            .field("expires_at_ms", &self.expires_at_ms)
             .finish()
     }
-}
-
-fn tidy(value: Option<&str>) -> Option<String> {
-    value
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-        .map(str::to_string)
-}
-
-fn base64_decode_standard(encoded: &str) -> Result<Vec<u8>, &'static str> {
-    let clean = encoded.trim();
-    if clean.is_empty() || !clean.len().is_multiple_of(4) {
-        return Err("Antigravity credentials could not be decoded.");
-    }
-    let val = |byte: u8| -> Result<u32, &'static str> {
-        match byte {
-            b'A'..=b'Z' => Ok(u32::from(byte - b'A')),
-            b'a'..=b'z' => Ok(u32::from(byte - b'a') + 26),
-            b'0'..=b'9' => Ok(u32::from(byte - b'0') + 52),
-            b'+' => Ok(62),
-            b'/' => Ok(63),
-            _ => Err("Antigravity credentials could not be decoded."),
-        }
-    };
-    let bytes = clean.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
-    for chunk in bytes.chunks_exact(4) {
-        let p0 = val(chunk[0])?;
-        let p1 = val(chunk[1])?;
-        let pad2 = chunk[2] == b'=';
-        let pad3 = chunk[3] == b'=';
-        if pad2 && !pad3 {
-            return Err("Antigravity credentials could not be decoded.");
-        }
-        let p2 = if pad2 { 0 } else { val(chunk[2])? };
-        let p3 = if pad3 { 0 } else { val(chunk[3])? };
-        let word = (p0 << 18) | (p1 << 12) | (p2 << 6) | p3;
-        out.push(((word >> 16) & 0xff) as u8);
-        if !pad2 {
-            out.push(((word >> 8) & 0xff) as u8);
-        }
-        if !pad3 {
-            out.push((word & 0xff) as u8);
-        }
-    }
-    Ok(out)
-}
-
-fn base64_encode_standard(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b0 = u32::from(chunk[0]);
-        let b1 = if chunk.len() > 1 {
-            u32::from(chunk[1])
-        } else {
-            0
-        };
-        let b2 = if chunk.len() > 2 {
-            u32::from(chunk[2])
-        } else {
-            0
-        };
-        let word = (b0 << 16) | (b1 << 8) | b2;
-        out.push(ALPHABET[((word >> 18) & 0x3f) as usize] as char);
-        out.push(ALPHABET[((word >> 12) & 0x3f) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            ALPHABET[((word >> 6) & 0x3f) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            ALPHABET[(word & 0x3f) as usize] as char
-        } else {
-            '='
-        });
-    }
-    out
-}
-
-fn base64url_decode(encoded: &str) -> Option<Vec<u8>> {
-    let val = |byte: u8| -> Option<u32> {
-        Some(match byte {
-            b'A'..=b'Z' => u32::from(byte - b'A'),
-            b'a'..=b'z' => u32::from(byte - b'a') + 26,
-            b'0'..=b'9' => u32::from(byte - b'0') + 52,
-            b'-' => 62,
-            b'_' => 63,
-            _ => return None,
-        })
-    };
-    let mut out = Vec::with_capacity(encoded.len() * 3 / 4);
-    let mut held: u32 = 0;
-    let mut bits = 0u32;
-    for byte in encoded.bytes() {
-        if byte == b'=' {
-            break;
-        }
-        held = (held << 6) | val(byte)?;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push(((held >> bits) & 0xff) as u8);
-        }
-    }
-    Some(out)
 }
 
 fn hex_decode(encoded: &str) -> Result<Vec<u8>, &'static str> {
@@ -283,10 +164,9 @@ pub fn decode_keychain_value(raw: &str) -> Result<String, &'static str> {
     }
     let trimmed = raw.trim();
     if let Some(rest) = trimmed.strip_prefix(GO_KEYRING_BASE64_PREFIX) {
-        let bytes = base64_decode_standard(rest)?;
-        if base64_encode_standard(&bytes) != rest {
-            return Err("Antigravity credentials could not be decoded.");
-        }
+        let bytes = STANDARD
+            .decode(rest)
+            .map_err(|_| "Antigravity credentials could not be decoded.")?;
         return String::from_utf8(bytes)
             .map_err(|_| "Antigravity credentials could not be decoded.");
     }
@@ -305,7 +185,7 @@ pub fn encode_keychain_value(contents: &str) -> Result<String, &'static str> {
     }
     Ok(format!(
         "{GO_KEYRING_BASE64_PREFIX}{}",
-        base64_encode_standard(contents.as_bytes())
+        STANDARD.encode(contents)
     ))
 }
 
@@ -328,29 +208,12 @@ pub fn read_google_identity_claims(claims: &serde_json::Value) -> Option<GoogleI
 fn read_identity_from_id_token(
     id_token: Option<&serde_json::Value>,
 ) -> Option<GoogleIdentityClaims> {
-    let token = id_token?.as_str()?;
-    let mut parts = token.split('.');
-    let _header = parts.next()?;
-    let payload_b64 = parts.next()?;
-    let _sig = parts.next()?;
-    if parts.next().is_some() {
-        return None;
-    }
-    let decoded = base64url_decode(payload_b64)?;
-    let claims: serde_json::Value = serde_json::from_slice(&decoded).ok()?;
+    let claims = token_claims(id_token?.as_str()?)?;
     let iss = claims.get("iss").and_then(serde_json::Value::as_str)?;
     if iss != "accounts.google.com" && iss != "https://accounts.google.com" {
         return None;
     }
     read_google_identity_claims(&claims)
-}
-
-fn read_expiry_ms(expiry: Option<&serde_json::Value>) -> Option<i64> {
-    let text = expiry?.as_str()?.trim();
-    if text.is_empty() || text.starts_with("0001-01-01") {
-        return None;
-    }
-    epoch_ms_of_iso(text).filter(|ms| *ms > 0)
 }
 
 /// Parse `agy`'s stored credential JSON (both wrapped `StoredToken` and legacy flat shapes).
@@ -392,7 +255,6 @@ pub fn parse_native_credential(
     );
     let id_token = obj.get("id_token").or_else(|| token_val.get("id_token"));
     let identity = read_identity_from_id_token(id_token);
-    let expires_at_ms = read_expiry_ms(token_val.get("expiry"));
 
     Ok(ParsedAntigravityCredential {
         contents: contents.to_string(),
@@ -401,7 +263,6 @@ pub fn parse_native_credential(
         email: identity.and_then(|id| id.email),
         access_token,
         refresh_token,
-        expires_at_ms,
     })
 }
 
@@ -757,9 +618,10 @@ pub fn extract_agy_login_answer(pasted: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
     fn sample_jwt(iss: &str, sub: &str, email: &str, verified: bool) -> String {
-        let header = base64_encode_standard(br#"{"alg":"RS256"}"#);
+        let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"RS256"}"#);
         let payload = serde_json::json!({
             "iss": iss,
             "sub": sub,
@@ -767,12 +629,7 @@ mod tests {
             "email_verified": verified,
         })
         .to_string();
-        let payload_b64 = base64_encode_standard(payload.as_bytes())
-            .replace('+', "-")
-            .replace('/', "_")
-            .trim_end_matches('=')
-            .to_string();
-        format!("{header}.{payload_b64}.sig")
+        format!("{header}.{}.sig", URL_SAFE_NO_PAD.encode(payload))
     }
 
     #[test]
@@ -788,10 +645,16 @@ mod tests {
             json
         );
         assert_eq!(decode_keychain_value(json).unwrap(), json);
+        // One value, one spelling: spare bits set and padding left out are both
+        // refused, never quietly read as the login they resemble.
+        for bent in ["eyJ=", "eyI"] {
+            let read = decode_keychain_value(&format!("{GO_KEYRING_BASE64_PREFIX}{bent}"));
+            assert!(read.is_err(), "`{bent}` was read as {read:?}");
+        }
     }
 
     #[test]
-    fn native_credential_parser_handles_wrapped_legacy_and_zero_expiry() {
+    fn native_credential_parser_handles_wrapped_and_legacy() {
         let jwt = sample_jwt(
             "https://accounts.google.com",
             "sub-1",
@@ -803,8 +666,7 @@ mod tests {
             "token": {
                 "access_token": "acc-1",
                 "refresh_token": "ref-1",
-                "id_token": jwt,
-                "expiry": "0001-01-01T00:00:00Z"
+                "id_token": jwt
             }
         })
         .to_string();
@@ -813,16 +675,11 @@ mod tests {
         assert_eq!(parsed.subject.as_deref(), Some("sub-1"));
         assert_eq!(parsed.email.as_deref(), Some("user@example.com"));
         assert_eq!(parsed.refresh_token.as_deref(), Some("ref-1"));
-        assert_eq!(parsed.expires_at_ms, None);
 
-        let legacy = serde_json::json!({
-            "access_token": "acc-2",
-            "expiry": "2026-12-04T01:00:00Z"
-        })
-        .to_string();
+        let legacy = serde_json::json!({ "access_token": "acc-2" }).to_string();
         let parsed_legacy = parse_native_credential(&legacy).unwrap();
         assert_eq!(parsed_legacy.auth_method, "");
-        assert!(parsed_legacy.expires_at_ms.is_some());
+        assert_eq!(parsed_legacy.access_token, "acc-2");
     }
 
     #[test]

@@ -29,9 +29,9 @@ const ENV_CHANGES_ALLOWED: &[(&str, &str, usize, &str)] = &[
     (
         "zerocode-shell/src/accounts.rs",
         ".envs(",
-        2,
-        "both blank OVERRIDING_AUTH_VARS, which name no PATH, on a command \
-         `quiet_command_on_path` built",
+        1,
+        "blanks OVERRIDING_AUTH_VARS, which name no PATH, on a command \
+         `cli_login::command` built",
     ),
     (
         "zerocode-core/src/bots/zo_isolation.rs",
@@ -157,14 +157,26 @@ fn the_allowed_env_changes_still_name_no_path() {
         "accounts.rs blanks OVERRIDING_AUTH_VARS on a bare name; with PATH among them std forks"
     );
     let files = window_files();
-    let accounts = files
-        .iter()
-        .find(|file| file.name == "zerocode-shell/src/accounts.rs")
-        .expect("accounts.rs ships");
+    let shipped = |name: &str| {
+        files
+            .iter()
+            .find(|file| file.name == name)
+            .unwrap_or_else(|| panic!("{name} ships"))
+    };
+    let accounts = shipped("zerocode-shell/src/accounts.rs");
     assert_eq!(
-        accounts.code.matches("quiet_command_on_path(").count(),
+        accounts.code.matches("cli_login::command(").count(),
         accounts.code.matches(".envs(").count(),
-        "each `.envs(` in accounts.rs rides a command the PATH door built"
+        "each `.envs(` in accounts.rs rides a command the shared builder built"
+    );
+    let logins = shipped("zerocode-shell/src/cli_login.rs");
+    let builder = logins
+        .code
+        .find("pub(crate) fn command(")
+        .expect("cli_login.rs has its builder");
+    assert!(
+        braced_after(&logins.code, builder).contains("quiet_command_on_path("),
+        "the shared builder starts its command through the PATH door"
     );
 }
 

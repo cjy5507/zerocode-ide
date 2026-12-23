@@ -294,7 +294,7 @@ export async function testUsageWords(browser, origin, standBackend, ok) {
     };
     const pct = document.getElementById("sb-claude-pct");
     const started = performance.now();
-    claudeLoginMoved();
+    accountLoginMoved(accountProvider("claude"));
     await new Promise((done) => setTimeout(done, 60));
     const during = window.__SEG__("sb-claude");
     while (!pct.textContent.startsWith("7%") && performance.now() - started < 15_000) {

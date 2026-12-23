@@ -2366,9 +2366,20 @@ class StatefulBackend {
       }
       // 모든 게이지가 한 문으로 물어 온다 — 창을 보는 순간과 에이전트가 조용해진
       // 뒤에. 넷만 정의해 두면 나머지가 "정의되지 않은 IPC"로 잡힌다.
+      case "antigravity_usage":
+        // Switched on, a figure says whose it is; off, there is none, like the others here.
+        if (this.settings.antigravity_usage_enabled === true) {
+          return {
+            usage: {
+              provider: "antigravity", session: { used_percent: 12, window_minutes: 300, resets_at: null }, weekly: null,
+              updated_at: Date.now(), error: null, status: "ok", account: this.antigravityAccounts?.active ?? null,
+            },
+            fetching: false,
+          };
+        }
+      // falls through
       case "claude_usage":
       case "codex_usage":
-      case "antigravity_usage":
       case "kimi_usage":
       case "grok_usage":
         return this.grokUsage ? clone(this.grokUsage) : { usage: null, fetching: false };
@@ -2813,7 +2824,6 @@ class StatefulBackend {
       case "terminal_command": return this.settings.terminal_command;
       case "terminal_command_argv": return [this.settings.terminal_command];
       case "agent_teams_mode": return this.settings.agent_teams_mode;
-      case "claude_autoswitch_mode": return this.settings.claude_autoswitch_mode;
       // What the card says of the window's counting: what is running, what the
       // last hour and day let through, which provider rests, what the day cost.
       // What a person set is the document's, and comes with its snapshot.
@@ -2860,19 +2870,26 @@ class StatefulBackend {
       }
       case "verify_claude_accounts": return [];
       case "verify_codex_accounts": return [];
-      case "codex_account_list": return clone(this.codexAccounts ?? { accounts: [], can_add: true });
-      case "codex_account_switch_plan":
-        return clone(this.codexSwitchPlan ?? {
-          mode: this.settings.codex_autoswitch_mode ?? "ask",
-          active: this.codexAccounts?.active ?? null,
-          decision: { kind: "stay", why: "alone" },
-          fitness: [],
-          next: null,
-          last_switch_ms: null,
-          cooldown_until_ms: null,
-          picked_at_ms: null,
-          token: "codex-fixture-token",
-          now_ms: Date.now(),
+      case "codex_account_list": return clone(this.codexAccounts ?? { accounts: [], system_home: "~/.codex", can_add: true });
+      case "codex_account_usage":
+        return clone({
+          accounts: (this.codexAccounts?.accounts ?? []).map((row) => ({
+            id: row.id, active: row.id === this.codexAccounts.active, usage: null, fetching: false,
+          })),
+          plan: this.codexSwitchPlan ?? {
+            mode: this.settings.codex_autoswitch_mode ?? "ask",
+            active: this.codexAccounts?.active ?? null,
+            decision: { kind: "stay", why: "alone" },
+            fitness: [],
+            next: null,
+            last_switch_ms: null,
+            cooldown_until_ms: null,
+            picked_at_ms: null,
+            token: "codex-fixture-token",
+            now_ms: Date.now(),
+          },
+          sent: 0,
+          fetching: false,
         });
       case "apply_codex_account_switch": {
         if (this.codexSwitchRefusal) throw new Error(this.codexSwitchRefusal);
@@ -2893,14 +2910,9 @@ class StatefulBackend {
       }
       case "antigravity_accounts":
         return clone(this.antigravityAccounts ?? {
-          isolation: "native_slot_swap",
           accounts: [],
-          active: null,
           current: { signed_in: false, unread: false, email: null, account_id: null, saved: false },
           can_add: true,
-          usage_enabled: this.settings.antigravity_usage_enabled === true,
-          autoswitch_mode: this.settings.antigravity_autoswitch_mode ?? "ask",
-          vault_error: null,
         });
       case "antigravity_account_usage":
         return clone(this.antigravityAccountUsage ?? {
@@ -2913,7 +2925,7 @@ class StatefulBackend {
           plan: {
             mode: this.settings.antigravity_autoswitch_mode ?? "ask",
             active: this.antigravityAccounts?.active ?? null,
-            decision: { kind: "stay", why: "only_one" },
+            decision: { kind: "stay", why: "alone" },
             fitness: [],
             next: null,
             last_switch_ms: null,
@@ -2922,12 +2934,11 @@ class StatefulBackend {
             token: "",
             now_ms: Date.now(),
           },
+          sent: 0,
           fetching: false,
-          usage_enabled: this.settings.antigravity_usage_enabled === true,
         });
       case "antigravity_save_current_account": {
         const held = this.antigravityAccounts ?? {
-          isolation: "native_slot_swap",
           accounts: [],
           active: null,
           current: { signed_in: true, unread: false, email: "ag-first@example.com", account_id: "ag-first", saved: false },
@@ -2952,13 +2963,11 @@ class StatefulBackend {
           accounts,
           active: savedRow.id,
           current: { ...held.current, signed_in: true, saved: true, account_id: savedRow.id, email: savedRow.email },
-          usage_enabled: this.settings.antigravity_usage_enabled === true,
-          autoswitch_mode: this.settings.antigravity_autoswitch_mode ?? "ask",
         };
         return clone(this.antigravityAccounts);
       }
       case "select_antigravity_account": {
-        const held = this.antigravityAccounts ?? { isolation: "native_slot_swap", accounts: [], can_add: true };
+        const held = this.antigravityAccounts ?? { accounts: [], can_add: true };
         const accounts = (held.accounts ?? []).map((row) => ({ ...row, active: row.id === args.id }));
         const chosen = accounts.find((row) => row.id === args.id);
         this.antigravityAccounts = {
@@ -2968,22 +2977,14 @@ class StatefulBackend {
           current: chosen
             ? { signed_in: true, unread: false, email: chosen.email, account_id: chosen.id, saved: true }
             : (held.current ?? { signed_in: false, unread: false, email: null, account_id: null, saved: false }),
-          usage_enabled: this.settings.antigravity_usage_enabled === true,
-          autoswitch_mode: this.settings.antigravity_autoswitch_mode ?? "ask",
         };
         return clone(this.antigravityAccounts);
       }
       case "remove_antigravity_account": {
-        const held = this.antigravityAccounts ?? { isolation: "native_slot_swap", accounts: [], can_add: true };
+        const held = this.antigravityAccounts ?? { accounts: [], can_add: true };
         const accounts = (held.accounts ?? []).filter((row) => row.id !== args.id);
-        const active = held.active === args.id ? (accounts[0]?.id ?? null) : held.active;
-        this.antigravityAccounts = {
-          ...held,
-          accounts: accounts.map((row) => ({ ...row, active: row.id === active })),
-          active,
-          usage_enabled: this.settings.antigravity_usage_enabled === true,
-          autoswitch_mode: this.settings.antigravity_autoswitch_mode ?? "ask",
-        };
+        const active = held.active === args.id ? undefined : held.active;
+        this.antigravityAccounts = { ...held, accounts, active };
         return clone(this.antigravityAccounts);
       }
       case "antigravity_login_status": return clone(this.antigravityLogin ?? { phase: "idle" });
@@ -2996,24 +2997,7 @@ class StatefulBackend {
       case "antigravity_login_cancel":
         this.antigravityLogin = { phase: "cancelled" };
         return clone(this.antigravityLogin);
-      case "apply_antigravity_account_switch":
-        return clone(this.antigravityAccountUsage ?? {
-          accounts: [],
-          plan: {
-            mode: this.settings.antigravity_autoswitch_mode ?? "ask",
-            active: this.antigravityAccounts?.active ?? null,
-            decision: { kind: "stay", why: "only_one" },
-            fitness: [],
-            next: null,
-            last_switch_ms: null,
-            cooldown_until_ms: null,
-            picked_at_ms: null,
-            token: "",
-            now_ms: Date.now(),
-          },
-          fetching: false,
-          usage_enabled: this.settings.antigravity_usage_enabled === true,
-        });
+      case "apply_antigravity_account_switch": return null;
       case "cli_login_list": {
         // What the read found as it began: a read held in flight answers the
         // table as it stood then, however the table moved while it was out —
@@ -3075,8 +3059,8 @@ class StatefulBackend {
         }
         return clone(this.cliLogins);
       }
-      case "relogin_codex_login": return { accounts: [], can_add: true };
-      case "logout_codex_login": return { accounts: [], can_add: true };
+      case "relogin_codex_login": return { accounts: [], system_home: "~/.codex", can_add: true };
+      case "logout_codex_login": return { accounts: [], system_home: "~/.codex", can_add: true };
       case "hooks_report": return { enabled: true, listening: true, agents: [] };
       case "skills_list":
       case "skills_rescan": return { families: [], sources: [], agents: [], required: [], policy: { terminal_rows: 24, terminal_cols: 96 }, evidence_scope: "hooks-only" };
@@ -7892,7 +7876,7 @@ await test("provider marks share requests, keep offline initials, and leave unch
       const hosts = ["cli-login-list", "codex-account-list", "agent-installed", "agent-available"].map(el);
       const watch = new MutationObserver(() => {});
       for (const host of hosts) watch.observe(host, { childList: true, subtree: true, attributes: true });
-      paintCliLogins(); paintCodexAccounts(); paintAgents();
+      paintCliLogins(); paintAccounts(accountProvider("codex")); paintAgents();
       const mutations = watch.takeRecords().length;
       watch.disconnect();
       return mutations;
@@ -18832,14 +18816,14 @@ await test("Claude rows distinguish organization types and badge only identical 
   await setQualityLocale(pageA, "en");
   const result = await pageA.evaluate(() => {
     const base = { email: "same@example.test", signed_in: true, organization_name: "Organization", account_uuid: "person" };
-    accountReport = { can_add: true, accounts: [
+    accountProvider("claude").state.report = { can_add: true, accounts: [
       { ...base, id: "team", organization_uuid: "work", organization_type: "claude_team" },
       { ...base, id: "max", organization_uuid: "personal", organization_type: "claude_max" },
       { ...base, id: "duplicate", organization_uuid: "personal", organization_type: "claude_max" },
       { ...base, id: "other", account_uuid: "other-person", organization_uuid: "personal", organization_type: "claude_pro" },
       { ...base, id: "unknown", account_uuid: null, organization_uuid: null, organization_type: "claude_free" },
     ] };
-    paintClaudeAccounts();
+    paintAccounts(accountProvider("claude"));
     return [...document.querySelectorAll("#account-list .account-row")].slice(1).map((row) => ({
       under: row.querySelector(".agent-row-cmd").textContent,
       duplicate: !!row.querySelector(".account-duplicate"),
@@ -18854,22 +18838,22 @@ await test("a Claude plan's own name goes before the type word in the row and th
   await setQualityLocale(pageA, "en");
   const result = await pageA.evaluate(() => {
     const base = { email: "same@example.test", signed_in: true, organization_name: "Organization" };
-    accountReport = { can_add: true, accounts: [
+    accountProvider("claude").state.report = { can_add: true, accounts: [
       { ...base, id: "ultra", account_uuid: "one", organization_uuid: "one", organization_type: "claude_max", plan_display_name: "Ultra" },
       { ...base, id: "max", account_uuid: "two", organization_uuid: "two", organization_type: "claude_max" },
       { ...base, id: "team", account_uuid: "three", organization_uuid: "three", organization_type: "claude_team" },
       { ...base, id: "marked", account_uuid: "four", organization_uuid: "four", organization_type: "claude_max", plan_display_name: "<b>Ultra</b>" },
     ] };
-    const held = accountUsageReport;
-    accountUsageReport = { accounts: [{ id: "ultra", organization_type: "claude_max", plan_display_name: "Ultra", active: true, usage: null, fetching: false }] };
-    paintClaudeAccounts();
+    const held = accountProvider("claude").state.usage;
+    accountProvider("claude").state.usage = { accounts: [{ id: "ultra", organization_type: "claude_max", plan_display_name: "Ultra", active: true, usage: null, fetching: false }] };
+    paintAccounts(accountProvider("claude"));
     const rows = [...document.querySelectorAll("#account-list .account-row")].slice(1);
     const said = {
       under: rows.map((row) => row.querySelector(".agent-row-cmd").textContent),
       markup: !!rows[3]?.querySelector(".agent-row-cmd b"),
-      badges: ["ultra", "max", "team"].map((id) => accountBadge(id)),
+      badges: ["ultra", "max", "team"].map((id) => accountBadge(accountProvider("claude"), id)),
     };
-    accountUsageReport = held;
+    accountProvider("claude").state.usage = held;
     return said;
   });
   assert(result.under[0].includes("Ultra") && !result.under[0].includes("Max")
@@ -18883,7 +18867,7 @@ await test("Claude pending identity keeps its old label and offers both explicit
     const original = { id: "team", email: "same@example.test", signed_in: true, organization_uuid: "work", organization_name: "Work", organization_type: "claude_team" };
     const pending = { email: "same@example.test", account_uuid: "person", organization_uuid: "personal", organization_name: "Personal", organization_type: "claude_max" };
     backend.claudeAccounts = { can_add: true, accounts: [{ ...original, pending }] };
-    await pageA.evaluate(async () => { await refreshClaudeAccounts(); });
+    await pageA.evaluate(async () => { await refreshAccounts(accountProvider("claude")); });
     const result = await pageA.evaluate(() => {
       const row = document.querySelectorAll("#account-list .account-row")[1];
       return { message: row.querySelector(".agent-row-cmd").textContent,
@@ -18894,13 +18878,13 @@ await test("Claude pending identity keeps its old label and offers both explicit
     assert(result.actions === 2 && result.disabled, JSON.stringify(result));
     const before = backend.count("A", "resolve_claude_account_identity");
     await pageA.evaluate((choice) => document.querySelector(`#account-list [data-choice="${choice}"]`).click(), choice);
-    await pageA.waitForFunction(() => !accountReport.accounts.some((row) => row.pending));
+    await pageA.waitForFunction(() => !accountProvider("claude").state.report.accounts.some((row) => row.pending));
     assert(backend.count("A", "resolve_claude_account_identity") === before + 1, "choice was not a single IPC action");
     assert(backend.claudeAccounts.accounts.length === (choice === "add" ? 2 : 1), "choice lost or duplicated a row");
     assert(backend.claudeAccounts.accounts[0].organization_uuid === (choice === "add" ? "work" : "personal"), "choice overwrote the wrong identity");
   }
   backend.claudeAccounts = { accounts: [], can_add: true };
-  await pageA.evaluate(async () => { await refreshClaudeAccounts(); });
+  await pageA.evaluate(async () => { await refreshAccounts(accountProvider("claude")); });
 });
 
 await test("Settings navigation starts at the heading and filtering does not re-enter the pane", async () => {
@@ -21783,7 +21767,7 @@ await test("a list that grows above the setting a person scrolled down to leaves
   await pageA.setViewportSize({ width: 1280, height: 800 });
   backend.claudeAccounts = { accounts: [], can_add: true };
   await openSettings(pageA, "provider-accounts");
-  await pageA.evaluate(() => refreshClaudeAccounts());
+  await pageA.evaluate(() => refreshAccounts(accountProvider("claude")));
   await renderSettled(pageA);
   // Where the field the person came down for stands in the frame's window.
   const seen = () => pageA.evaluate(() => {
@@ -21811,14 +21795,14 @@ await test("a list that grows above the setting a person scrolled down to leaves
       organization_uuid: `org-${i}`, organization_name: `Org ${i}`, organization_type: "claude_max",
     })),
   };
-  await pageA.evaluate(() => refreshClaudeAccounts());
+  await pageA.evaluate(() => refreshAccounts(accountProvider("claude")));
   await renderSettled(pageA);
   const grown = await seen();
   assert(grown.rows > before.rows, "the late rows were not painted", { before, grown });
   assert(Math.abs(grown.top - before.top) <= 1, "the rows that grew above the field pushed it down the window", { before, grown });
   // And the rows going away again does not pull it up either.
   backend.claudeAccounts = { accounts: [], can_add: true };
-  await pageA.evaluate(() => refreshClaudeAccounts());
+  await pageA.evaluate(() => refreshAccounts(accountProvider("claude")));
   await renderSettled(pageA);
   const shrunk = await seen();
   assert(Math.abs(shrunk.top - before.top) <= 1, "the rows that left above the field pulled it up the window", { before, shrunk });
@@ -22223,7 +22207,6 @@ await test("Antigravity multi-profile list supports saving, switching, updating 
   const previousAccounts = backend.antigravityAccounts;
   try {
     backend.antigravityAccounts = {
-      isolation: "native_slot_swap",
       accounts: [
         {
           id: "ag-alpha-1111",
@@ -22255,9 +22238,6 @@ await test("Antigravity multi-profile list supports saving, switching, updating 
         saved: true,
       },
       can_add: true,
-      usage_enabled: true,
-      autoswitch_mode: "ask",
-      vault_error: null,
     };
     await backend.externalPatch({ antigravity_usage_enabled: true }, ["antigravity_usage_enabled"]);
     await openSettings(pageA, "general");
@@ -22271,6 +22251,8 @@ await test("Antigravity multi-profile list supports saving, switching, updating 
     await pageA.locator("#antigravity-account-list .account-row").nth(1).locator(".account-pick").click();
     const picked = await backend.waitForCall("A", "select_antigravity_account", switchStart);
     assertEqual(picked.args, { id: "ag-beta-2222" }, "selecting second profile sent wrong id");
+    // The bar's chip is the account its number was read for, so the pick asks again.
+    await backend.waitForCall("A", "antigravity_usage", switchStart);
     await renderSettled(pageA);
     assertEqual(
       await pageA.evaluate(() => ({

@@ -169,13 +169,6 @@ function askDeskCheckouts() {
     .finally(() => { deskCheckoutsAsking = false; });
 }
 
-function deskElement(tag, className, text = "") {
-  const node = document.createElement(tag);
-  if (className) node.className = className;
-  if (text) node.textContent = text;
-  return node;
-}
-
 /* 블록 하나: 장의 머리(낱말 · 수) 아래 몸. 한 번 짓고 키로 살아남는다. 한 줄로
  * 읽히는 블록(기계 띠)의 머리는 낭독기에게만 선다. */
 function deskBlock(desk, { id, quietHead = false }) {

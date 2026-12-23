@@ -42,13 +42,11 @@
 //!   would be deleting a credential the CLI still expects to find.
 //!
 //! Three OAuth CLIs of that survey are deliberately NOT rows here, because
-//! each already has a road of its own on the same settings screen and a
-//! second one would be two buttons for one login: `claude` (the Claude
-//! accounts card, which asks `claude auth status` per account with the
-//! overriding variables blanked), `codex` (the Codex accounts card, which
-//! runs on this file's own runner) and `antigravity` (the window's Google
-//! login, which is the credential its gauge reads — `agy`'s own keyring
-//! session is a different login). `amp` is not a row either: the survey
+//! each already has an accounts card on the same settings screen
+//! (`ui/shell-settings.js` `ACCOUNT_PROVIDERS`) and a second road would be two
+//! buttons for one login: `claude` and `codex`, whose cards run on this file's
+//! own runner, and `antigravity`, whose CLI wants a code typed back to it
+//! (`antigravity_accounts::start_login`). `amp` is not a row either: the survey
 //! could not confirm where it keeps its session.
 
 use std::collections::HashMap;
@@ -58,7 +56,9 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
+use zerocode_core::process_tree::{Ran, run_bounded};
 
+use crate::proc::{Io, SealedCommand};
 use crate::{usage_grok, usage_kimi};
 
 /// How long a login may take: a browser is waiting for a human.
@@ -94,6 +94,10 @@ pub(crate) const POST_AUTH_GRACE: Duration = Duration::from_secs(2);
 /// after a person pressed something, and a row that could not answer says
 /// 「답하지 않았습니다」 rather than 「로그아웃됨」.
 pub(crate) const STATUS_DEADLINE: Duration = Duration::from_secs(8);
+
+/// How long a CLI's own logout verb may take: it removes what it stored and
+/// may tell its server, and nobody is at a browser for it.
+const LOGOUT_DEADLINE: Duration = Duration::from_secs(20);
 
 /// How a CLI's login is started.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1223,71 +1227,51 @@ fn env_slice(text: &str, name: &str) -> Option<String> {
 
 /// Ask a CLI's own status command, abandoning it at the deadline.
 ///
-/// Its stdout is read WHILE it runs: a child that fills the pipe buffer
-/// never exits, and the deadline below would turn a healthy answer into a
-/// kill (`accounts::login_status_in` learned this first). A command that
-/// could not be started, was killed at the deadline, or printed something
-/// that is not the JSON its row asked for has learned nothing — that is
-/// [`Verdict::Unknown`], never 「로그아웃됨」.
+/// A command that could not be started, was ended at the deadline, or printed
+/// something that is not the JSON its row asked for has learned nothing — that
+/// is [`Verdict::Unknown`], never 「로그아웃됨」.
 fn ask_status(command: &mut Command, says: Says, deadline: Duration) -> Verdict {
-    use std::io::Read as _;
-    let Ok(mut child) = command.spawn() else {
+    let Ran::Ended { code, stdout, .. } = run_bounded(command, deadline) else {
         return Verdict::Unknown;
     };
-    let drained = child.stdout.take().map(|mut pipe| {
-        std::thread::spawn(move || {
-            let mut said = Vec::new();
-            let _ = pipe.read_to_end(&mut said);
-            said
-        })
-    });
-    let until = Instant::now() + deadline;
-    // Backing off rather than one long poll: most of these answer in tens of
-    // milliseconds (a process start and a file read), and a fixed 250 ms
-    // look made every row wait a quarter second for an answer that was
-    // already there. The ceiling keeps a slow one cheap to wait on.
-    let mut look = Duration::from_millis(5);
-    let ended = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) if Instant::now() < until => {
-                std::thread::sleep(look);
-                look = (look * 2).min(WITNESS_POLL);
-            }
-            _ => {
-                take_down(&mut child);
-                break None;
-            }
-        }
-    };
-    let said = drained
-        .and_then(|reader| reader.join().ok())
-        .unwrap_or_default();
-    let Some(ended) = ended else {
-        return Verdict::Unknown;
-    };
-    match says {
-        Says::Exit0 => {
-            if ended.success() {
-                Verdict::In
-            } else {
-                Verdict::Out
-            }
-        }
+    let signed_in = match says {
+        Says::Exit0 => code == Some(0),
         Says::Json(path) => {
-            let Ok(text) = String::from_utf8(said) else {
+            let Some(said) =
+                stdout.filter(|said| serde_json::from_str::<serde_json::Value>(said).is_ok())
+            else {
                 return Verdict::Unknown;
             };
-            if serde_json::from_str::<serde_json::Value>(&text).is_err() {
-                return Verdict::Unknown;
-            }
-            if json_slice(&text, path).is_some() {
-                Verdict::In
-            } else {
-                Verdict::Out
-            }
+            json_slice(&said, path).is_some()
         }
+    };
+    if signed_in { Verdict::In } else { Verdict::Out }
+}
+
+/// Run a CLI's own logout verb — never a file removal by us: the CLI knows what
+/// else it keeps beside the credential. What is left is the verdict: a logout
+/// that ended badly but left no login behind (`gone`) still logged out, and one
+/// that did not end is ended here rather than waited for.
+pub(crate) fn run_logout(
+    program: &str,
+    command: &mut Command,
+    gone: impl FnOnce() -> bool,
+) -> Result<(), String> {
+    let said = match run_bounded(command, LOGOUT_DEADLINE) {
+        Ran::NotStarted(error) => {
+            return Err(format!("{program}을(를) 실행할 수 없습니다: {error}"));
+        }
+        Ran::Ended { code: Some(0), .. } => return Ok(()),
+        Ran::Ended { stderr, .. } => stderr.unwrap_or_default(),
+        Ran::TimedOut => String::new(),
+    };
+    if gone() {
+        return Ok(());
     }
+    Err(match said.trim() {
+        "" => "로그아웃이 완료되지 않았습니다".to_string(),
+        said => said.to_string(),
+    })
 }
 
 /// One shell word, single-quoted unless it needs no quoting at all.
@@ -1659,66 +1643,19 @@ impl<'a> Witness<'a> {
 /// mid-print and times out looking innocent. The stderr tail is the only
 /// place the CLI says WHY a login failed, so it is what the error carries.
 ///
+/// `command` is the CLI aimed at `home` ([`command`] and what each provider
+/// adds to it). `stdin` is held for as long as the CLI runs: [`Io::Null`] for
+/// one that asks nothing, [`Io::Piped`] for one that takes a closed stdin for
+/// a cancelled login.
+///
 /// Blocking and long: the caller puts it on a pool.
 pub(crate) fn run_login(
-    program: &str,
-    args: &[&str],
-    home_var: &str,
-    home: &Path,
-    witness: Option<Witness<'_>>,
-) -> Result<(), String> {
-    run_login_within(
-        command(program, home_var, home),
-        args,
-        home,
-        witness,
-        LOGIN_TIMEOUT,
-    )
-}
-
-/// The same runner behind one ROW, whose own builder also takes the
-/// variables that would shadow its login off the child.
-fn run_login_with(
-    row: &CliLogin,
-    program: &str,
-    args: &[&str],
-    home: &Path,
-    witness: Option<Witness<'_>>,
-) -> Result<(), String> {
-    run_login_within(
-        row.command(program, home),
-        args,
-        home,
-        witness,
-        LOGIN_TIMEOUT,
-    )
-}
-
-/// Take a started CLI down and wait for it. On Windows a CLI installed by npm is a `.cmd` shim, so
-/// the child is `cmd.exe` and the real program runs under it: `kill` ends `cmd.exe` alone, and the
-/// program goes on holding its pipes and its browser. The whole tree goes there.
-fn take_down(child: &mut impl crate::proc::Ends) {
-    #[cfg(windows)]
-    crate::land_check::kill_group(child.id());
-    let _ = child.kill();
-    let _ = child.wait();
-}
-
-#[cfg(test)]
-thread_local! {
-    /// When the runner on this thread saw its witness land: the notice alone,
-    /// apart from the grace and the take-down after it (t-98320).
-    static NOTICED: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
-}
-
-fn run_login_within(
     mut command: Command,
     args: &[&str],
     home: &Path,
+    stdin: Io,
     witness: Option<Witness<'_>>,
-    timeout: Duration,
 ) -> Result<(), String> {
-    use crate::proc::{Io, SealedCommand};
     use std::io::Read;
     let program = command.get_program().to_string_lossy().into_owned();
     std::fs::create_dir_all(home).map_err(|error| error.to_string())?;
@@ -1727,7 +1664,7 @@ fn run_login_within(
     // door (t-141880): a pipe end it took from a spawn beside it would hold
     // that pipe open as long. The streams are `command`'s, said to the door.
     let mut child = SealedCommand::from(command)
-        .stdin(Io::Null)
+        .stdin(stdin)
         .stdout(Io::Piped)
         .stderr(Io::Piped)
         .spawn()
@@ -1780,7 +1717,7 @@ fn run_login_within(
                     take_down(&mut child);
                     return Ok(());
                 }
-                if began.elapsed() >= timeout {
+                if began.elapsed() >= LOGIN_TIMEOUT {
                     take_down(&mut child);
                     return Err("로그인이 완료되지 않았습니다".into());
                 }
@@ -1789,6 +1726,23 @@ fn run_login_within(
             Err(error) => return Err(error.to_string()),
         }
     }
+}
+
+/// Take a started CLI down and wait for it. On Windows a CLI installed by npm is a `.cmd` shim, so
+/// the child is `cmd.exe` and the real program runs under it: `kill` ends `cmd.exe` alone, and the
+/// program goes on holding its pipes and its browser. The whole tree goes there.
+fn take_down(child: &mut impl crate::proc::Ends) {
+    #[cfg(windows)]
+    crate::land_check::kill_group(child.id());
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[cfg(test)]
+thread_local! {
+    /// When the runner on this thread saw its witness land: the notice alone,
+    /// apart from the grace and the take-down after it (t-98320).
+    static NOTICED: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
 }
 
 /// Wait for a witness to arrive (`signed_in`) or depart (`!signed_in`)
@@ -1894,12 +1848,18 @@ fn login_headless_in(
             // runs nothing (R2c): the old credential, readable again, would
             // otherwise end a login the person is still in the middle of.
             let taken = Witness::read(&file, Box::new(|text| row.login_in_text(text, now_ms)))?;
-            run_login_with(row, program, args, home, Some(taken))?;
+            run_login(
+                row.command(program, home),
+                args,
+                home,
+                Io::Null,
+                Some(taken),
+            )?;
         }
         // A keychain row has no file to watch: the process leaving IS the
         // end of the round trip, and the status command below is the word
         // on whether anybody arrived.
-        None => run_login_with(row, program, args, home, None)?,
+        None => run_login(row.command(program, home), args, home, Io::Null, None)?,
     }
     if row.verdict(Some(program), home, now_ms) == Verdict::Out {
         return Err("로그인이 자격 증명을 남기지 않았습니다".into());
@@ -1913,9 +1873,7 @@ pub(crate) fn logout_headless(row: &CliLogin, program: &str, now_ms: i64) -> Res
     logout_headless_in(row, program, &home, now_ms)
 }
 
-/// The CLI's own verb, never a file removal by us: the CLI knows what else
-/// it keeps beside the credential. The verdict is the proof — a logout that
-/// exited badly but left no login behind still logged out.
+/// [`logout_headless`] against a named home, judged by the row's own proof.
 fn logout_headless_in(
     row: &CliLogin,
     program: &str,
@@ -1940,19 +1898,8 @@ fn logout_headless_in(
             ));
         }
     };
-    let output = row
-        .command(program, home)
-        .args(args)
-        .output()
-        .map_err(|error| format!("{program}을(를) 실행할 수 없습니다: {error}"))?;
-    if output.status.success() || row.verdict(Some(program), home, now_ms) != Verdict::In {
-        return Ok(());
-    }
-    let said = String::from_utf8_lossy(&output.stderr).trim().to_string();
-    Err(if said.is_empty() {
-        "로그아웃이 완료되지 않았습니다".to_string()
-    } else {
-        said
+    run_logout(program, row.command(program, home).args(args), || {
+        row.verdict(Some(program), home, now_ms) != Verdict::In
     })
 }
 
@@ -2194,7 +2141,7 @@ fn standing(
 
 /// `$HOME/x` as `~/x`, for a caption. Anything not under the home is shown
 /// as it is.
-fn with_tilde_in(path: &Path, home: Option<&Path>) -> String {
+pub(crate) fn with_tilde_in(path: &Path, home: Option<&Path>) -> String {
     let shown = path.display().to_string();
     match home {
         Some(home) => match path.strip_prefix(home) {
@@ -3309,10 +3256,8 @@ mod tests {
         "mistral-vibe",
     ];
 
-    /// The three whose road is another card on this same screen — the Claude
-    /// accounts card, the Codex accounts card, and the window's own Google
-    /// login (whose credential is what the Antigravity gauge reads; `agy`'s
-    /// keyring session is a different login).
+    /// The three whose road is another card on this same screen: the saved
+    /// accounts of each.
     const OWN_CARDS: &[&str] = &["claude", "codex", "antigravity"];
 
     /// What the survey found NO login road for, spelled here so a future row

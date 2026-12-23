@@ -31,25 +31,31 @@ fn shipped(name: &str) -> String {
 }
 
 #[test]
-fn codex_logs_in_through_the_shared_runner_and_owns_no_loop_of_its_own() {
-    let codex = shipped("codex_accounts.rs");
-    assert!(
-        codex.contains("cli_login::run_login(") && codex.contains("cli_login::command("),
-        "codex_accounts.rs no longer logs in through the shared runner"
-    );
-    for own in [
-        "try_wait()",
-        "POST_AUTH_GRACE",
-        "AUTH_POLL",
-        "LOGIN_TIMEOUT",
-        "thread::spawn",
-        ".stdout.take()",
-    ] {
+fn every_accounts_card_logs_in_through_the_shared_runner_and_owns_no_loop_of_its_own() {
+    for file in ["accounts.rs", "codex_accounts.rs"] {
+        let card = shipped(file);
         assert!(
-            !codex.contains(own),
-            "codex_accounts.rs grew a login loop of its own again: `{own}`"
+            card.contains("cli_login::run_login(") && card.contains("cli_login::command("),
+            "{file} no longer logs in through the shared runner"
         );
+        for own in [
+            "POST_AUTH_GRACE",
+            "AUTH_POLL",
+            "LOGIN_TIMEOUT",
+            "thread::spawn",
+            ".stdout.take()",
+        ] {
+            assert!(
+                !card.contains(own),
+                "{file} grew a login loop of its own again: `{own}`"
+            );
+        }
     }
+    // Claude's file waits on another child: the keychain tool's.
+    assert!(
+        !shipped("codex_accounts.rs").contains("try_wait()"),
+        "codex_accounts.rs waits on a child of its own again"
+    );
     // And the runner is where those live now — once.
     let runner = shipped("cli_login.rs");
     for owned in [
@@ -59,6 +65,31 @@ fn codex_logs_in_through_the_shared_runner_and_owns_no_loop_of_its_own() {
         "try_wait()",
     ] {
         assert!(runner.contains(owned), "the shared runner lost `{owned}`");
+    }
+}
+
+/// Three providers, one way to keep a list of logins. Each had its own copy of
+/// it, and Claude's was the one still written in place: a window that ended in
+/// the middle of it left a list that reads as no saved login.
+#[test]
+fn every_providers_saved_logins_are_kept_by_one_store() {
+    for file in [
+        "accounts.rs",
+        "codex_accounts.rs",
+        "antigravity_accounts.rs",
+    ] {
+        let provider = shipped(file);
+        assert!(
+            provider.contains("account_store::read(&store_file(config_root))")
+                && provider.contains("account_store::write("),
+            "{file} no longer keeps its list in the shared store"
+        );
+        for own in ["fn write_private(", "fn new_id(", "from_str(&text).ok())"] {
+            assert!(
+                !provider.contains(own),
+                "{file} has a store of its own again: `{own}`"
+            );
+        }
     }
 }
 
@@ -138,12 +169,9 @@ fn the_three_logins_with_a_card_of_their_own_are_not_rows_as_well() {
             "`{owned}` has a card of its own and a row here as well"
         );
     }
-    // And the card each of them is: the Claude accounts card asks the CLI
-    // itself, the Codex card runs on this file's own runner, and the
-    // window's Google login is the credential the Antigravity gauge reads.
-    assert!(shipped("accounts.rs").contains("\"auth\", \"status\""));
-    assert!(shipped("codex_accounts.rs").contains("cli_login::run_login("));
-    assert!(shipped("antigravity_accounts.rs").contains("ProfileIsolation::NativeSlotSwap"));
+    // And the card each of them is: the Claude and Codex cards run on this
+    // file's own runner, and the Antigravity card swaps the CLI's one slot.
+    assert!(shipped("antigravity_accounts.rs").contains("impl NativeSlot for "));
 }
 
 #[test]
@@ -427,8 +455,13 @@ fn the_status_bar_learns_its_sign_in_roads_from_the_table() {
     );
     let asking = block_after(&window, "function usageSignIn(provider) {");
     assert!(
-        asking.contains("cliLoginPrograms.has(provider.id)"),
-        "the sign-in road no longer consults the CLI login table:\n{asking}"
+        asking.contains("cliLoginPrograms.has(provider.id)")
+            && asking.contains("usageAccounts(provider)"),
+        "the sign-in road no longer consults the CLI login table and the account cards:\n{asking}"
+    );
+    assert!(
+        !block_after(&window, "const USAGE_PROVIDERS = [").contains("signIn"),
+        "a gauge names its own sign-in road again, beside the tables that keep them"
     );
     let learning = block_after(&window, "function noteCliLoginRows(rows) {");
     assert!(

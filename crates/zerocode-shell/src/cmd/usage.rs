@@ -1,7 +1,11 @@
 //! Usage commands.
 
+use crate::account_switch::{PersonPick, end_pick_of, write_pick};
+use crate::computer_use::self_surface::{Hand, PERSON_HAND};
 use crate::*;
 use zerocode_core::account::Provider;
+use zerocode_core::account_autoswitch::AutoSwitchMode;
+use zerocode_core::antigravity_account::AntigravityAccount;
 
 /// What Claude spent, counted off its own transcripts.
 ///
@@ -248,35 +252,6 @@ pub(crate) fn claude_usage(state: State<'_, AppState>, force: bool) -> UsageRepo
     )
 }
 
-/// One managed Claude account's row for the accounts pane and the status
-/// bar (t-7538): its own reading, whether a read is out, and what the switch
-/// table makes of it.
-#[derive(serde::Serialize)]
-pub(crate) struct AccountUsageRow {
-    /// The id and the plan (its type, and the name its provider gave it) are
-    /// the whole face this answer gives an account: its email stays in the
-    /// accounts list the person manages, and out of the bar, the proposal and
-    /// the toast (t-7538).
-    pub(crate) id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) organization_type: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) plan_display_name: Option<String>,
-    pub(crate) active: bool,
-    pub(crate) usage: Option<usage::ProviderUsage>,
-    pub(crate) fetching: bool,
-}
-
-/// Every managed account's reading and the beat's plan, in one answer.
-#[derive(serde::Serialize)]
-pub(crate) struct AccountUsageReport {
-    pub(crate) accounts: Vec<AccountUsageRow>,
-    pub(crate) plan: crate::account_switch::SwitchPlan,
-    /// How many reads this ask sent out; the window asks again while any is.
-    pub(crate) sent: usize,
-    pub(crate) fetching: bool,
-}
-
 /// Every managed Claude account's own gauge and what the switch table says
 /// about them (t-7538). The selected account is read by `claude_usage` as
 /// before; the others are read here, as themselves, no sooner than the
@@ -308,8 +283,7 @@ pub(crate) fn claude_account_usage(
         .values()
         .map(|pane| pane.account.clone())
         .collect();
-    let sent =
-        refresh_inactive_claude_accounts(state.config_root(), state.local_data_root(), why, &kept);
+    refresh_inactive_claude_accounts(state.config_root(), state.local_data_root(), why, &kept);
     let plan = first;
     let store = accounts::read_store(state.config_root());
     let map = claude_account_usage_cache(state.local_data_root())
@@ -329,7 +303,7 @@ pub(crate) fn claude_account_usage(
                 id: account.id.clone(),
                 organization_type: account.organization_type.clone(),
                 plan_display_name: account.plan_display_name.clone(),
-                active,
+                login_expired: usage.as_ref().is_some_and(says_login_is_gone),
                 usage,
                 fetching: !active && claude_account_scanning_now(&account.id),
             }
@@ -339,28 +313,31 @@ pub(crate) fn claude_account_usage(
     Ok(AccountUsageReport {
         accounts,
         plan,
-        sent,
         fetching,
     })
 }
 
+/// Whose yes a switch is carried out for. The window's gate lets two hands
+/// through: a person's is their yes, `program` the beat's own move.
+fn switched_by(hand: &Hand<'_>) -> &'static str {
+    if hand.0 == Some(PERSON_HAND) {
+        "ask"
+    } else {
+        "auto"
+    }
+}
+
 /// Apply the plan the window was shown — by its token, so a `yes` given to
-/// a proposal that has since changed is refused (t-7538). `by` is `auto`
-/// for the beat's own move and `ask` for a person's acceptance. What each
-/// moved pane runs is read off its own transcript by the backend, never
-/// handed over by the page.
+/// a proposal that has since changed is refused (t-7538). What each moved pane
+/// runs is read off its own transcript by the backend, never handed over by
+/// the page.
 #[tauri::command(async)]
 pub(crate) fn claude_autoswitch_apply(
     app: AppHandle,
+    hand: Hand<'_>,
     token: String,
-    by: String,
 ) -> Result<crate::account_switch::Applied, String> {
-    if by != "auto" && by != "ask" {
-        return Err(format!(
-            "{by}는 전환의 주체로 아는 낱말이 아닙니다 (auto|ask)"
-        ));
-    }
-    let applied = crate::account_switch::apply(&app, &token, &by)?;
+    let applied = crate::account_switch::apply(&app, &token, switched_by(&hand))?;
     if applied.switched_default {
         crate::cmd::bots::emit_bots_accounts_changed(&app);
     }
@@ -440,7 +417,11 @@ pub(crate) fn codex_usage(app: AppHandle, force: bool) -> UsageReport {
         move || {
             let scanned = scan_codex_usage_now(&config_root);
             if let Some(ref id) = scanned.usage.account {
-                land_codex_account_usage(&local_data_root, id, &scanned.usage);
+                land_account_reading(
+                    &codex_account_usage_file(&local_data_root),
+                    id,
+                    &scanned.usage,
+                );
             }
             scanned
         },
@@ -479,10 +460,10 @@ pub(crate) fn set_opencode_cookie(
     // Clearing the cookie clears the reading too: a percentage read with a
     // credential the person just took back is not theirs to keep on screen.
     if !configured {
-        *opencode_usage_cache(state.local_data_root())
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        let _ = std::fs::remove_file(opencode_usage_file(state.local_data_root()));
+        drop_usage(
+            opencode_usage_cache(state.local_data_root()),
+            &opencode_usage_file(state.local_data_root()),
+        );
     }
     Ok(snapshot)
 }
@@ -610,17 +591,64 @@ pub(crate) fn antigravity_usage(state: State<'_, AppState>, force: bool) -> Usag
     antigravity_usage_report(&state, force)
 }
 
-fn current_antigravity_report(
-    state: &State<'_, AppState>,
-) -> antigravity_accounts::AntigravityAccountsReport {
-    let settings = load_settings_resilient(state.settings()).document;
-    let can_add = agent_program("antigravity").is_some();
-    antigravity_accounts::report(
+fn current_antigravity_report(state: &AppState) -> antigravity_accounts::AntigravityAccountsReport {
+    antigravity_accounts_report(
         state.config_root(),
-        can_add,
-        settings.antigravity_usage_enabled,
-        settings.antigravity_autoswitch_mode.word(),
+        state.local_data_root(),
+        &load_settings_resilient(state.settings()).document,
     )
+}
+
+/// What an Antigravity login that came or was renewed owes the window: whoever
+/// asks whether Antigravity can run looks again, and the bots' list of logins is
+/// drawn again. A switch owes the open panes more
+/// ([`antigravity_account_switched`]).
+fn antigravity_login_moved(app: &AppHandle) {
+    readiness_runtime::invalidate(AgentKind::Antigravity.slug());
+    crate::cmd::bots::emit_bots_accounts_changed(app);
+}
+
+/// What an Antigravity account switch owes the rest of the window, whichever
+/// road made it: a pick, an accepted proposal or another account's login saved.
+/// The CLI runs as whoever its one slot names when it starts, so no pane is
+/// moved — the live zo panes hear who it is now, and drop the conversation they
+/// held as the account before.
+fn antigravity_account_switched(app: &AppHandle, account: &AntigravityAccount) {
+    antigravity_login_moved(app);
+    crate::live_account_switch::on_account_switched(
+        app,
+        zerocode_core::live_account_switch::LiveProvider::Google,
+        Some(&account.label()),
+    );
+}
+
+/// `account` is in the slot because the person put it there: the switch leaves
+/// it be until its wall, and the gauge is read again as it.
+fn antigravity_picked(local: &Path, account: &AntigravityAccount) {
+    let _ = write_pick(
+        &antigravity_pick_file(local),
+        Some(&PersonPick {
+            account: account.id.clone(),
+            at_ms: epoch_ms_now(),
+        }),
+    );
+    clear_antigravity_usage_cache(local);
+}
+
+/// The login in the slot was saved, by a sign-in or by the person's press. Its
+/// row's last reading was of the login before it.
+fn antigravity_login_saved(
+    app: &AppHandle,
+    local: &Path,
+    saved: &antigravity_accounts::SavedLogin,
+) {
+    forget_account_reading(&antigravity_account_usage_file(local), &saved.account.id);
+    antigravity_picked(local, &saved.account);
+    if saved.switched {
+        antigravity_account_switched(app, &saved.account);
+    } else {
+        antigravity_login_moved(app);
+    }
 }
 
 #[tauri::command(async)]
@@ -630,15 +658,25 @@ pub(crate) fn antigravity_accounts(
     current_antigravity_report(&state)
 }
 
+/// Every saved Antigravity login's own gauge and what the switch table says
+/// about them: `codex_account_usage`'s answer, for the CLI's one slot. While a
+/// bot's turn runs on that slot the automatic switch waits its end out; a
+/// proposal still stands, and a yes to it is told why it was not carried out.
 #[tauri::command(async)]
-pub(crate) fn antigravity_account_usage(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    force: bool,
-) -> AntigravityAccountUsageReport {
-    antigravity_account_usage_report(&app, &state, force, || {
-        crate::cmd::bots::emit_bots_accounts_changed(&app);
-    })
+pub(crate) fn antigravity_account_usage(state: State<'_, AppState>) -> AccountUsageReport {
+    let settings = load_settings_resilient(state.settings()).document;
+    let mut report = antigravity_account_usage_report(
+        state.config_root(),
+        state.local_data_root(),
+        &settings,
+        epoch_ms_now(),
+    );
+    if report.plan.mode == AutoSwitchMode::Auto
+        && usage_runtime::hold_unless_busy(state.bots().antigravity_slot()).is_none()
+    {
+        report.plan = report.plan.held();
+    }
+    report
 }
 
 #[tauri::command]
@@ -647,22 +685,12 @@ pub(crate) async fn antigravity_save_current_account(
     state: State<'_, AppState>,
 ) -> Result<antigravity_accounts::AntigravityAccountsReport, String> {
     let config = state.config_root().to_path_buf();
-    let local = state.local_data_root().to_path_buf();
-    let now = epoch_ms_now();
     let saved = tauri::async_runtime::spawn_blocking(move || {
-        antigravity_accounts::save_current(&config, now)
+        antigravity_accounts::save_current(&config, epoch_ms_now())
     })
     .await
     .map_err(|error| error.to_string())??;
-    remember_antigravity_pick(
-        &local,
-        Some(&crate::account_switch::PersonPick {
-            account: saved.id,
-            at_ms: now,
-        }),
-    );
-    clear_antigravity_usage_cache(&local);
-    crate::cmd::bots::emit_bots_accounts_changed(&app);
+    antigravity_login_saved(&app, state.local_data_root(), &saved);
     Ok(current_antigravity_report(&state))
 }
 
@@ -673,28 +701,13 @@ pub(crate) async fn select_antigravity_account(
     id: String,
 ) -> Result<antigravity_accounts::AntigravityAccountsReport, String> {
     let config = state.config_root().to_path_buf();
-    let local = state.local_data_root().to_path_buf();
-    let target = id.clone();
     let selected = tauri::async_runtime::spawn_blocking(move || {
-        antigravity_accounts::select_account(&config, &target)
+        antigravity_accounts::select_account(&config, &id)
     })
     .await
     .map_err(|error| error.to_string())??;
-    let label = selected.label();
-    remember_antigravity_pick(
-        &local,
-        Some(&crate::account_switch::PersonPick {
-            account: id,
-            at_ms: epoch_ms_now(),
-        }),
-    );
-    clear_antigravity_usage_cache(&local);
-    crate::live_account_switch::on_account_switched(
-        &app,
-        zerocode_core::live_account_switch::LiveProvider::Google,
-        Some(label.as_str()),
-    );
-    crate::cmd::bots::emit_bots_accounts_changed(&app);
+    antigravity_picked(state.local_data_root(), &selected);
+    antigravity_account_switched(&app, &selected);
     Ok(current_antigravity_report(&state))
 }
 
@@ -712,10 +725,8 @@ pub(crate) async fn remove_antigravity_account(
     })
     .await
     .map_err(|error| error.to_string())??;
-    forget_antigravity_account_usage(&local, &id);
-    if antigravity_person_pick(&local).is_some_and(|pick| pick.account == id) {
-        remember_antigravity_pick(&local, None);
-    }
+    forget_account_reading(&antigravity_account_usage_file(&local), &id);
+    let _ = end_pick_of(&antigravity_pick_file(&local), &id);
     clear_antigravity_usage_cache(&local);
     crate::cmd::bots::emit_bots_accounts_changed(&app);
     Ok(current_antigravity_report(&state))
@@ -731,12 +742,12 @@ pub(crate) async fn antigravity_login_start(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<antigravity_accounts::AntigravityLoginStatus, String> {
-    let program = agent_program("antigravity")
-        .ok_or_else(|| "이 기계에서 agy CLI를 찾지 못했습니다.".to_string())?;
+    let program = program_of(AgentKind::Antigravity)?;
     let config = state.config_root().to_path_buf();
+    let local = state.local_data_root().to_path_buf();
     tauri::async_runtime::spawn_blocking(move || {
-        antigravity_accounts::start_login(config, Path::new(&program), move || {
-            crate::cmd::bots::emit_bots_accounts_changed(&app);
+        antigravity_accounts::start_login(config, Path::new(&program), move |saved| {
+            antigravity_login_saved(&app, &local, saved);
         })
     })
     .await
@@ -784,7 +795,7 @@ pub(crate) fn set_antigravity_autoswitch_mode(
     app: AppHandle,
     webview: tauri::Webview,
     state: State<'_, AppState>,
-    mode: zerocode_core::account_autoswitch::AutoSwitchMode,
+    mode: AutoSwitchMode,
 ) -> Result<SettingsSnapshot, String> {
     commit_setting(
         &app,
@@ -802,16 +813,42 @@ pub(crate) fn set_antigravity_autoswitch_mode(
 pub(crate) fn apply_antigravity_account_switch(
     app: AppHandle,
     state: State<'_, AppState>,
+    hand: Hand<'_>,
     token: String,
-) -> Result<AntigravityAccountUsageReport, String> {
-    usage_runtime::apply_antigravity_account_switch(&app, &state, &token, || {
-        crate::cmd::bots::emit_bots_accounts_changed(&app);
-    })
+) -> Result<(), String> {
+    // A bot's turn runs as the login the slot named when it began; the slot is
+    // not taken from under it.
+    let turn = usage_runtime::hold_unless_busy(state.bots().antigravity_slot()).ok_or(
+        "Antigravity 봇이 답하는 중이라 계정을 바꾸지 않았습니다 — 답이 끝난 뒤 다시 누르세요",
+    )?;
+    let settings = load_settings_resilient(state.settings()).document;
+    let selected = apply_antigravity_account_switch_at(
+        state.config_root(),
+        state.local_data_root(),
+        &settings,
+        &token,
+        switched_by(&hand),
+        epoch_ms_now(),
+    )?;
+    // The open panes are told without a time limit, and no bot waits for them.
+    drop(turn);
+    antigravity_account_switched(&app, &selected);
+    Ok(())
 }
 
 #[tauri::command(async)]
 pub(crate) fn codex_account_list(state: State<'_, AppState>) -> CodexAccountsReport {
-    codex_accounts_report(state.config_root())
+    codex_accounts_report(state.config_root(), state.local_data_root())
+}
+
+/// What a Codex login that came, went or was renewed owes the window: whoever
+/// asks whether Codex can run looks again, and both lists of logins are drawn
+/// again. The answer is the card's list. A switch owes the open panes more
+/// ([`codex_account_switched`]).
+fn codex_login_moved(app: &AppHandle, state: &AppState) -> CodexAccountsReport {
+    readiness_runtime::login_moved(Provider::OpenAi);
+    crate::cmd::bots::emit_bots_accounts_changed(app);
+    codex_accounts_report(state.config_root(), state.local_data_root())
 }
 
 /// Add a Codex account by running the CLI's own login. Long, so it rides the
@@ -821,7 +858,7 @@ pub(crate) async fn add_codex_account(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<CodexAccountsReport, String> {
-    let program = agent_program("codex").ok_or("이 기계에서 codex를 찾지 못했습니다")?;
+    let program = program_of(AgentKind::Codex)?;
     let now = epoch_ms_now();
     let config = state.config_root().to_path_buf();
     let local = state.local_data_root().to_path_buf();
@@ -830,9 +867,27 @@ pub(crate) async fn add_codex_account(
     })
     .await
     .map_err(|error| error.to_string())??;
-    readiness_runtime::login_moved(Provider::OpenAi);
-    crate::cmd::bots::emit_bots_accounts_changed(&app);
-    Ok(codex_accounts_report(state.config_root()))
+    Ok(codex_login_moved(&app, &state))
+}
+
+/// Ask the CLI about every account at once and answer in the list's order: each
+/// ask is a CLI start of its own, and a person with four accounts should not
+/// wait four times for one. An ask that died is one that got no answer.
+fn ask_every_account<R: Sync, A: Send + Default>(
+    rows: &[R],
+    ask: impl Fn(&R) -> A + Sync,
+) -> Vec<A> {
+    let ask = &ask;
+    std::thread::scope(|scope| {
+        let asked: Vec<_> = rows
+            .iter()
+            .map(|row| scope.spawn(move || ask(row)))
+            .collect();
+        asked
+            .into_iter()
+            .map(|waiting| waiting.join().unwrap_or_default())
+            .collect()
+    })
 }
 
 /// Whether each Codex account's login is still alive, asked of the CLI.
@@ -840,13 +895,12 @@ pub(crate) async fn add_codex_account(
 /// The Claude pair is `verify_claude_accounts` and this is the same shape for
 /// the same reason: the store cannot tell a live login from a dead one, and
 /// four dead logins looked perfectly connected until a terminal refused them.
-/// One thread per row, off the paint path, and an empty answer when this
-/// machine has no `codex` at all — a missing CLI is not a verdict about
-/// anybody's credentials.
+/// An empty answer when this machine has no `codex` at all — a missing CLI is
+/// not a verdict about anybody's credentials.
 #[tauri::command]
 pub(crate) async fn verify_codex_accounts(
     state: State<'_, AppState>,
-) -> Result<Vec<(String, bool)>, String> {
+) -> Result<Vec<(String, Option<bool>)>, String> {
     let rows = codex_accounts::read_store(state.config_root()).accounts;
     if rows.is_empty() {
         return Ok(Vec::new());
@@ -855,23 +909,10 @@ pub(crate) async fn verify_codex_accounts(
         return Ok(Vec::new());
     };
     tauri::async_runtime::spawn_blocking(move || {
-        let alive = |home: &str| codex_accounts::login_alive(&program, Path::new(home));
-        if rows.len() == 1 {
-            return rows
-                .into_iter()
-                .map(|row| (row.id, alive(&row.home_dir)))
-                .collect();
-        }
-        std::thread::scope(|scope| {
-            let asked: Vec<_> = rows
-                .into_iter()
-                .map(|row| (row.id, scope.spawn(move || alive(&row.home_dir))))
-                .collect();
-            asked
-                .into_iter()
-                .map(|(id, waiting)| (id, waiting.join().unwrap_or(false)))
-                .collect()
-        })
+        let alive = ask_every_account(&rows, |row| {
+            codex_accounts::login_alive(&program, Path::new(&row.home_dir))
+        });
+        rows.into_iter().map(|row| row.id).zip(alive).collect()
     })
     .await
     .map_err(|error| error.to_string())
@@ -889,7 +930,7 @@ pub(crate) async fn relogin_codex_account(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<CodexAccountsReport, String> {
-    let program = agent_program("codex").ok_or("이 기계에서 codex를 찾지 못했습니다")?;
+    let program = program_of(AgentKind::Codex)?;
     let config = state.config_root().to_path_buf();
     let id_for_usage = id.clone();
     tauri::async_runtime::spawn_blocking(move || {
@@ -897,11 +938,12 @@ pub(crate) async fn relogin_codex_account(
     })
     .await
     .map_err(|error| error.to_string())??;
-    forget_codex_account_usage(state.local_data_root(), &id_for_usage);
+    forget_account_reading(
+        &codex_account_usage_file(state.local_data_root()),
+        &id_for_usage,
+    );
     clear_codex_usage_cache(state.local_data_root());
-    readiness_runtime::login_moved(Provider::OpenAi);
-    crate::cmd::bots::emit_bots_accounts_changed(&app);
-    Ok(codex_accounts_report(state.config_root()))
+    Ok(codex_login_moved(&app, &state))
 }
 
 /// What every Codex account switch owes the rest of the window, whoever made
@@ -946,18 +988,16 @@ pub(crate) async fn select_codex_account(
                 state.local_data_root(),
                 target_id.as_deref(),
             )?;
-            if let Some(ref account) = target_id {
-                usage_runtime::clear_codex_switch_failure(state.config_root(), account);
-            }
-            let pick = target_id
-                .as_ref()
-                .map(|account| crate::account_switch::PersonPick {
-                    account: account.clone(),
-                    at_ms: epoch_ms_now(),
-                });
-            remember_codex_pick(state.local_data_root(), pick.as_ref());
+            let pick = target_id.as_ref().map(|account| PersonPick {
+                account: account.clone(),
+                at_ms: epoch_ms_now(),
+            });
+            let _ = write_pick(&codex_pick_file(state.local_data_root()), pick.as_ref());
             clear_codex_usage_cache(state.local_data_root());
-            Ok(codex_accounts_report(state.config_root()))
+            Ok(codex_accounts_report(
+                state.config_root(),
+                state.local_data_root(),
+            ))
         })
         .await
         .map_err(|error| error.to_string())??;
@@ -973,22 +1013,22 @@ pub(crate) fn remove_codex_account(
     id: String,
 ) -> Result<CodexAccountsReport, String> {
     codex_accounts::remove_account(state.config_root(), state.local_data_root(), &id)?;
-    forget_codex_account_usage(state.local_data_root(), &id);
-    if codex_person_pick(state.local_data_root()).is_some_and(|pick| pick.account == id) {
-        remember_codex_pick(state.local_data_root(), None);
-    }
+    forget_account_reading(&codex_account_usage_file(state.local_data_root()), &id);
+    let _ = end_pick_of(&codex_pick_file(state.local_data_root()), &id);
     clear_codex_usage_cache(state.local_data_root());
-    readiness_runtime::login_moved(Provider::OpenAi);
-    crate::cmd::bots::emit_bots_accounts_changed(&app);
-    Ok(codex_accounts_report(state.config_root()))
+    Ok(codex_login_moved(&app, &state))
 }
 
+/// Every managed Codex account's own gauge and what the switch table says
+/// about them: `claude_account_usage`'s answer, for Codex. Nothing is sent —
+/// `codex_usage` reads the selected account, and each reading stays under the
+/// account it was read as.
 #[tauri::command(async)]
-pub(crate) fn codex_account_switch_plan(state: State<'_, AppState>) -> CodexSwitchPlan {
+pub(crate) fn codex_account_usage(state: State<'_, AppState>) -> AccountUsageReport {
     let mode = load_settings_resilient(state.settings())
         .document
         .codex_autoswitch_mode;
-    compute_codex_plan(
+    codex_account_usage_report(
         state.config_root(),
         state.local_data_root(),
         mode,
@@ -1001,16 +1041,14 @@ pub(crate) fn set_codex_autoswitch_mode(
     app: AppHandle,
     webview: tauri::Webview,
     state: State<'_, AppState>,
-    mode: String,
+    mode: AutoSwitchMode,
 ) -> Result<SettingsSnapshot, String> {
-    let mode = zerocode_core::account_autoswitch::AutoSwitchMode::of(&mode)
-        .ok_or_else(|| format!("{mode}는 이 창이 아는 자동 전환 낱말이 아닙니다 (off|ask|auto)"))?;
     commit_setting(
         &app,
         &webview,
         &state,
         &[setting_key::CODEX_AUTOSWITCH_MODE],
-        move |settings| {
+        |settings| {
             settings.codex_autoswitch_mode = mode;
             Ok(())
         },
@@ -1021,40 +1059,84 @@ pub(crate) fn set_codex_autoswitch_mode(
 pub(crate) fn apply_codex_account_switch(
     app: AppHandle,
     state: State<'_, AppState>,
+    hand: Hand<'_>,
     token: String,
-) -> Result<CodexSwitchPlan, String> {
-    usage_runtime::apply_codex_account_switch(&state, &token, |target| {
-        codex_account_switched(&app, &state, target);
-    })
+) -> Result<(), String> {
+    let mode = load_settings_resilient(state.settings())
+        .document
+        .codex_autoswitch_mode;
+    let to = apply_codex_account_switch_at(
+        state.config_root(),
+        state.local_data_root(),
+        mode,
+        &token,
+        switched_by(&hand),
+        epoch_ms_now(),
+    )?;
+    codex_account_switched(&app, &state, Some(&to));
+    Ok(())
+}
+
+/// Change the machine's own Codex login, with the shared home in step before and
+/// after. What a pane renewed goes home first: left there it counts as somebody
+/// else's once the login has changed, and new panes go on running as them. What
+/// the login became is put there at once, because a zo runs on the copy it finds
+/// there and asks nobody to fill it. The bar's figure is dropped where it was this
+/// login's: a saved account in use has not moved. Answers whether this login is the
+/// one in use.
+fn change_own_codex_login(
+    state: &AppState,
+    change: impl FnOnce() -> Result<(), String>,
+) -> Result<bool, String> {
+    let in_step = || {
+        let _ = hooks::sync_agent_auth(
+            state.config_root(),
+            state.local_data_root(),
+            AgentKind::Codex.slug(),
+        );
+    };
+    in_step();
+    change()?;
+    in_step();
+    let in_use = active_codex_account_id(state.config_root()).is_none();
+    if in_use {
+        clear_codex_usage_cache(state.local_data_root());
+    }
+    Ok(in_use)
 }
 
 /// Log the machine's own Codex login in again — the row that names no
-/// managed account. The CLI owns the browser round trip; this side waits.
+/// managed account. The CLI owns the browser round trip; this side waits. The zo
+/// panes already open are told: a zo holds the login it was started with until then.
 #[tauri::command(async)]
 pub(crate) async fn relogin_codex_login(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<CodexAccountsReport, String> {
-    let program = agent_program("codex").ok_or("이 기계에서 codex를 찾지 못했습니다")?;
-    tauri::async_runtime::spawn_blocking(move || codex_accounts::relogin_system(&program))
-        .await
-        .map_err(|error| error.to_string())??;
-    readiness_runtime::login_moved(Provider::OpenAi);
-    crate::cmd::bots::emit_bots_accounts_changed(&app);
-    Ok(codex_accounts_report(state.config_root()))
+    let program = program_of(AgentKind::Codex)?;
+    let handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = handle.state::<AppState>();
+        if change_own_codex_login(&state, || codex_accounts::relogin_system(&program))? {
+            announce_account_switch(&state, Provider::OpenAi);
+        }
+        Ok::<(), String>(())
+    })
+    .await
+    .map_err(|error| error.to_string())??;
+    Ok(codex_login_moved(&app, &state))
 }
 
-/// Log the machine's own Codex login out, through `codex logout`.
+/// Log the machine's own Codex login out, through `codex logout`. No open zo is told:
+/// one that finds no login moves to an API key it holds, and spends it unasked.
 #[tauri::command(async)]
 pub(crate) fn logout_codex_login(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<CodexAccountsReport, String> {
-    let program = agent_program("codex").ok_or("이 기계에서 codex를 찾지 못했습니다")?;
-    codex_accounts::logout_system(&program)?;
-    readiness_runtime::login_moved(Provider::OpenAi);
-    crate::cmd::bots::emit_bots_accounts_changed(&app);
-    Ok(codex_accounts_report(state.config_root()))
+    let program = program_of(AgentKind::Codex)?;
+    change_own_codex_login(&state, || codex_accounts::logout_system(&program))?;
+    Ok(codex_login_moved(&app, &state))
 }
 
 /// How this machine names each row's CLI, asked ONCE for the whole card:
@@ -1205,6 +1287,13 @@ pub(crate) fn claude_accounts(state: State<'_, AppState>) -> AccountsReport {
     accounts_report(state.config_root(), state.local_data_root())
 }
 
+/// [`codex_login_moved`], for Claude.
+fn claude_login_moved(app: &AppHandle, state: &AppState) -> AccountsReport {
+    readiness_runtime::login_moved(Provider::Anthropic);
+    crate::cmd::bots::emit_bots_accounts_changed(app);
+    accounts_report(state.config_root(), state.local_data_root())
+}
+
 /// Add an account by running the CLI's own login.
 ///
 /// Long — it opens a browser and waits for a person — so it rides the blocking
@@ -1214,28 +1303,21 @@ pub(crate) async fn add_claude_account(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<AccountsReport, String> {
-    let program = claude_program().ok_or("이 기계에서 claude를 찾지 못했습니다")?;
+    let program = program_of(AgentKind::Claude)?;
     let now = epoch_ms_now();
     let config = state.config_root().to_path_buf();
     let local = state.local_data_root().to_path_buf();
     tauri::async_runtime::spawn_blocking(move || {
         accounts::add_account(&config, &local, &program, now)?;
-        // The account was just born; its settings.json must carry the hook
-        // BEFORE anything launches under it. Waiting for the next boot's
-        // reconcile is exactly the by-hand gap that was reported ("사용자가
-        // 실제로 설치하면 자동으로 되야하는데") — the person who adds an
-        // account and immediately launches would get a silent agent.
+        // The hooks went in when the window opened, for the agents it found
+        // then. A claude installed since gets them here, before anything
+        // launches ("사용자가 실제로 설치하면 자동으로 되야하는데").
         hooks::reconcile(&config, &local, &installed_agent_slugs());
         Ok::<(), String>(())
     })
     .await
     .map_err(|error| error.to_string())??;
-    readiness_runtime::login_moved(Provider::Anthropic);
-    crate::cmd::bots::emit_bots_accounts_changed(&app);
-    Ok(accounts_report(
-        state.config_root(),
-        state.local_data_root(),
-    ))
+    Ok(claude_login_moved(&app, &state))
 }
 
 /// What the CLI said of one account's login, as the window reads it — three
@@ -1249,9 +1331,7 @@ type LoginVerdict = (String, Option<bool>, Option<u32>);
 ///
 /// The settings panel calls this AFTER painting from the store: the rows
 /// appear instantly from what the files say, and the truth about the tokens
-/// arrives a moment later and repaints the dead ones. Concurrent because the
-/// answer is per-directory and a person with four accounts should not wait
-/// four times for one.
+/// arrives a moment later and repaints the dead ones.
 ///
 /// Each row answers a [`LoginVerdict`], so an account nobody is using says it
 /// is about to lapse before a switch lands on it dead.
@@ -1269,29 +1349,9 @@ pub(crate) async fn verify_claude_accounts(
     let config = state.config_root().to_path_buf();
     let now = epoch_ms_now();
     tauri::async_runtime::spawn_blocking(move || {
-        let results = if rows.len() == 1 {
-            vec![accounts::probe_login(
-                &program,
-                Path::new(&rows[0].config_dir),
-                now,
-            )]
-        } else {
-            std::thread::scope(|scope| {
-                let asked: Vec<_> = rows
-                    .iter()
-                    .map(|row| {
-                        let program = &program;
-                        scope.spawn(move || {
-                            accounts::probe_login(program, Path::new(&row.config_dir), now)
-                        })
-                    })
-                    .collect();
-                asked
-                    .into_iter()
-                    .map(|waiting| waiting.join().unwrap_or_default())
-                    .collect::<Vec<_>>()
-            })
-        };
+        let results = ask_every_account(&rows, |row| {
+            accounts::probe_login(&program, Path::new(&row.config_dir), now)
+        });
         let observations = rows
             .iter()
             .zip(&results)
@@ -1328,12 +1388,8 @@ pub(crate) async fn resolve_claude_account_identity(
     // selected gauge's, and the account's own (astra R6).
     forget_claude_usage(state.local_data_root());
     forget_claude_account_usage(state.local_data_root(), &resolved);
-    announce_account_switch(&state, zerocode_core::account::Provider::Anthropic);
-    crate::cmd::bots::emit_bots_accounts_changed(&app);
-    Ok(accounts_report(
-        state.config_root(),
-        state.local_data_root(),
-    ))
+    announce_account_switch(&state, Provider::Anthropic);
+    Ok(claude_login_moved(&app, &state))
 }
 
 /// Log in again into the account's own directory (1-g15).
@@ -1346,7 +1402,7 @@ pub(crate) async fn relogin_claude_account(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<AccountsReport, String> {
-    let program = claude_program().ok_or("이 기계에서 claude를 찾지 못했습니다")?;
+    let program = program_of(AgentKind::Claude)?;
     let config = state.config_root().to_path_buf();
     let id_for_usage = id.clone();
     tauri::async_runtime::spawn_blocking(move || accounts::relogin_account(&config, &program, &id))
@@ -1356,12 +1412,7 @@ pub(crate) async fn relogin_claude_account(
     // selected gauge's, and this account's own reading (t-7538).
     forget_claude_usage(state.local_data_root());
     forget_claude_account_usage(state.local_data_root(), &id_for_usage);
-    readiness_runtime::login_moved(Provider::Anthropic);
-    crate::cmd::bots::emit_bots_accounts_changed(&app);
-    Ok(accounts_report(
-        state.config_root(),
-        state.local_data_root(),
-    ))
+    Ok(claude_login_moved(&app, &state))
 }
 
 /// The person's pick. The one switch road (`account_switch::switch_by_person`):
@@ -1428,10 +1479,5 @@ pub(crate) fn remove_claude_account(
 ) -> Result<AccountsReport, String> {
     accounts::remove_account(state.config_root(), state.local_data_root(), &id)?;
     forget_claude_account_usage(state.local_data_root(), &id);
-    readiness_runtime::login_moved(Provider::Anthropic);
-    crate::cmd::bots::emit_bots_accounts_changed(&app);
-    Ok(accounts_report(
-        state.config_root(),
-        state.local_data_root(),
-    ))
+    Ok(claude_login_moved(&app, &state))
 }

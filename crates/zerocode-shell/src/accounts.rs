@@ -4,17 +4,13 @@
 //! half — a directory per account, the CLI's own login run against one of them,
 //! and the file that remembers which is selected.
 //!
-//! **This window never sees a credential.** Adding an account is
-//! `CLAUDE_CONFIG_DIR=<ours> claude setup-token`-style login: the CLI opens its
-//! own browser flow and writes its own credentials into the directory we made.
-//! We read exactly one thing back out of that directory — who logged in — and
-//! nothing else is ever parsed, sent, or copied. Removing one is deleting a
-//! directory.
-//!
-//! That shape is not a shortcut around an API; it is the only sound way to do
-//! this. There is no "log me in" endpoint to call, the browser flow belongs to
-//! the CLI, and a window that held tokens of its own would be a window that
-//! could leak them.
+//! **The CLI signs in; this window does not.** Adding an account runs the CLI's
+//! own login against a directory we made: it opens its own browser flow and
+//! writes its own credentials there. There is no "log me in" endpoint to call.
+//! What this window does with a login afterwards is copy the chosen one into
+//! the home every pane runs in ([`materialize`]) and send an account's token to
+//! its own provider when its usage is read (`usage_oauth.rs`). Who logged in is
+//! the only part of it that reaches a page, a log or a report.
 //!
 //! **Switching, though, is not naming a different directory.** It used to be,
 //! and that is the whole of a reported defect: the CLI keeps its CONVERSATIONS
@@ -34,16 +30,18 @@
 //! on it. They are not caution: each one is a way to log somebody out.
 
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 use zerocode_core::account::{AccountSelection, ClaudeAccount, ClaudeIdentity, duplicate_of};
+use zerocode_core::process_tree::{Ran, run_bounded};
 
-/// How long the CLI's login may take. It opens a browser and waits for a human,
-/// so this is minutes rather than seconds — and it is bounded anyway, because a
-/// login nobody finished must not hold a thread forever.
-const LOGIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+use crate::account_store::{self, PENDING_LOGIN_DIR, write_private};
+
 pub(crate) const ACCOUNT_STORE_FILE: &str = "claude-accounts.json";
 pub(crate) const MANAGED_ACCOUNTS_DIR: &str = "claude-accounts";
+/// What the id of a saved Claude login starts with.
+const ID_LETTER: char = 'a';
 pub(crate) const CREDENTIALS_FILE: &str = ".credentials.json";
 const CLAUDE_SETTINGS_FILE: &str = ".claude.json";
 /// The CLI's own settings in a config directory: hooks, plugins, the status
@@ -68,28 +66,15 @@ fn store_file(config_root: &Path) -> PathBuf {
 /// this window generates — never after the email, which would put an address in
 /// a path and change when somebody's address does.
 pub(crate) fn account_dir(local_data_root: &Path, id: &str) -> Option<PathBuf> {
-    // Guarded even though the ids are ours: the id reaches a filesystem path
-    // and a value that only happens to be safe today is not a check.
-    let safe = !id.is_empty()
-        && id.len() <= 64
-        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
-    safe.then(|| local_data_root.join(MANAGED_ACCOUNTS_DIR).join(id))
+    account_store::folder(&local_data_root.join(MANAGED_ACCOUNTS_DIR), id)
 }
 
 pub fn read_store(config_root: &Path) -> AccountStore {
-    std::fs::read_to_string(store_file(config_root))
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
+    account_store::read(&store_file(config_root))
 }
 
 fn write_store(config_root: &Path, store: &AccountStore) -> Result<(), String> {
-    let file = store_file(config_root);
-    if let Some(parent) = file.parent() {
-        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    }
-    let text = serde_json::to_string_pretty(store).map_err(|error| error.to_string())?;
-    std::fs::write(&file, text).map_err(|error| error.to_string())
+    account_store::write(&store_file(config_root), store)
 }
 
 /// The files inside a config directory that can name who logged in, in Orca's
@@ -120,10 +105,30 @@ fn identity_files(dir: &Path) -> [PathBuf; 3] {
 fn identity_in(dir: &Path) -> ClaudeIdentity {
     identity_files(dir)
         .iter()
-        .filter_map(|file| std::fs::read_to_string(file).ok())
-        .map(|text| ClaudeIdentity::from_credentials(&text))
-        .find(ClaudeIdentity::is_namable)
+        .find_map(|file| identity_at(file))
         .unwrap_or_default()
+}
+
+/// Who one file of the CLI's names, where it names somebody.
+pub(crate) fn identity_at(file: &Path) -> Option<ClaudeIdentity> {
+    let text = std::fs::read_to_string(file).ok()?;
+    Some(ClaudeIdentity::from_credentials(&text)).filter(ClaudeIdentity::is_namable)
+}
+
+/// The file the person's own `claude` says who it is signed in as in. It stands
+/// beside `~/.claude`, not in it, unless they named a config directory of their
+/// own. Read, never written — and never under test, where the developer's own
+/// login is nobody's fixture.
+pub(crate) fn system_config() -> Option<PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
+    crate::agent_trust_presets::claude_config_of(&[])
+}
+
+/// The login the machine already had, read live and never written.
+pub(crate) fn system_identity() -> Option<ClaudeIdentity> {
+    identity_at(&system_config()?)
 }
 
 /// Does this directory still hold a login?
@@ -203,10 +208,7 @@ fn runtime_file(config_root: &Path) -> PathBuf {
 }
 
 fn read_runtime(config_root: &Path) -> RuntimeAuth {
-    std::fs::read_to_string(runtime_file(config_root))
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
+    account_store::read(&runtime_file(config_root))
 }
 
 fn write_runtime(config_root: &Path, state: &RuntimeAuth) -> Result<(), String> {
@@ -214,9 +216,7 @@ fn write_runtime(config_root: &Path, state: &RuntimeAuth) -> Result<(), String> 
     if record_refused(config_root) {
         return Err("the disk refused the record".to_string());
     }
-    let text = serde_json::to_string_pretty(state).map_err(|error| error.to_string())?;
-    // It carries a copy of a credential, so it wears the same clothes as one.
-    write_private(&runtime_file(config_root), &text)
+    account_store::write(&runtime_file(config_root), state)
         .map_err(|error| format!("계정 런타임 기록을 쓰지 못했습니다: {error}"))
 }
 
@@ -261,20 +261,6 @@ fn external_runtime_home() -> Option<PathBuf> {
     // A suite may exercise materialization hundreds of times in parallel. It
     // must never copy a developer's real conversation store into its fixtures.
     None
-}
-
-/// Write a file only its owner can read.
-///
-/// Through `durable_file`, which already carries the platform difference this
-/// would otherwise have to invent: `0600` is a unix answer and Windows has its
-/// own.
-fn write_private(target: &Path, text: &str) -> Result<(), String> {
-    if let Some(parent) = target.parent() {
-        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    }
-    crate::durable_file::replace_bytes(target, text.as_bytes())
-        .map(|_| ())
-        .map_err(|error| error.to_string())
 }
 
 /// The `oauthAccount` block of a settings file, when it has one.
@@ -2156,111 +2142,74 @@ fn owner_dir(config_root: &Path, id: &str) -> Option<PathBuf> {
 /// would have fought the terminal that launched the app. Orca runs the
 /// subcommand (`runClaudeLoginAndCapture`, out/main/index.js:209870, 1.4.164):
 /// it opens the browser flow itself and exits when the person finishes, no
-/// terminal involved. Stdin is held open for it (Orca's `keepStdinOpen`) and
-/// both output pipes are drained — a pipe nobody reads fills, and then the
-/// login blocks on a `println` and times out looking innocent
-/// (`runClaudeCommand`, :210156, pipes all three and reads).
+/// terminal involved.
 ///
-/// Blocking and long: the caller puts it on a pool. The timeout is minutes
-/// because a browser is waiting for a human.
+/// The loop is the shared runner's ([`crate::cli_login::run_login`]). What is
+/// Claude's is the verb; that its login may land in the keychain, so there is no
+/// file to watch and the process ending is the word; and that it takes a closed
+/// stdin for a cancelled session (Orca's `keepStdinOpen`).
 fn run_login(program: &str, dir: &Path) -> Result<(), String> {
-    use std::io::Read;
-    std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
     seed_scoped_keychain(dir)?;
-    // The shell's PATH, when it has answered. `Command` resolves a bare program
-    // name against the CHILD's PATH on unix, and a Finder-launched app's own
-    // PATH has no homebrew and no npm on it — without this line, the add button
-    // works from a terminal and fails from the Dock, which is exactly how the
-    // detection bug shipped. See `shell_path`. The door resolves the name on
-    // that PATH itself, so the spawn never forks the window (t-47141).
-    let mut command = crate::proc::quiet_command_on_path(program, crate::shell_path::hydrated());
-    let mut child = command
-        .args(["auth", "login", "--claudeai"])
-        .env(zerocode_core::CONFIG_DIR_VAR, dir)
-        .env(zerocode_core::SECURE_STORAGE_CONFIG_DIR_VAR, dir)
-        // The overriding variables are cleared here too, for the same reason
-        // they are cleared at launch: an ambient API key makes the CLI ignore
-        // the directory, and then the login would write nothing here and
-        // "succeed".
+    crate::cli_login::run_login(
+        claude_command(program, dir, dir),
+        &["auth", "login", "--claudeai"],
+        dir,
+        crate::proc::Io::Piped,
+        None,
+    )
+}
+
+/// The `claude` process both roads here start, aimed at one account's stores:
+/// the shared builder ([`crate::cli_login::command`]) with the two directories
+/// this CLI reads. The overriding variables are cleared for the reason they are
+/// cleared at launch: an ambient API key makes the CLI ignore the directories,
+/// and then a login would write nothing there and "succeed".
+fn claude_command(program: &str, config_dir: &Path, secure_storage_dir: &Path) -> Command {
+    let mut command = crate::cli_login::command(program, zerocode_core::CONFIG_DIR_VAR, config_dir);
+    command
+        .env(
+            zerocode_core::SECURE_STORAGE_CONFIG_DIR_VAR,
+            secure_storage_dir,
+        )
         .envs(
             zerocode_core::OVERRIDING_AUTH_VARS
                 .iter()
                 .map(|name| (*name, "")),
-        )
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|error| format!("{program}을(를) 실행할 수 없습니다: {error}"))?;
-    // Held, not dropped: dropping the handle closes the CLI's stdin, and the
-    // login treats a closed stdin as a cancelled session.
-    let stdin = child.stdin.take();
-    // Both pipes are drained on their own threads; the stderr tail is the only
-    // place the CLI says WHY a login failed.
-    let stdout = child.stdout.take();
-    let _stdout_drain = std::thread::spawn(move || {
-        let mut text = String::new();
-        if let Some(mut stream) = stdout {
-            let _ = stream.read_to_string(&mut text);
-        }
-    });
-    let stderr = child.stderr.take();
-    let stderr_drain = std::thread::spawn(move || {
-        let mut text = String::new();
-        if let Some(mut stream) = stderr {
-            let _ = stream.read_to_string(&mut text);
-        }
-        text
-    });
-
-    let began = std::time::Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => {
-                drop(stdin);
-                return Ok(());
-            }
-            Ok(Some(_)) => {
-                drop(stdin);
-                let why = stderr_drain
-                    .join()
-                    .ok()
-                    .map(|text| text.trim().lines().last().unwrap_or_default().to_string())
-                    .filter(|line| !line.is_empty());
-                return Err(match why {
-                    Some(line) => format!("로그인이 실패했습니다: {line}"),
-                    None => "로그인이 실패했습니다".into(),
-                });
-            }
-            Ok(None) => {
-                if began.elapsed() >= LOGIN_TIMEOUT {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err("로그인이 완료되지 않았습니다".into());
-                }
-                std::thread::sleep(std::time::Duration::from_millis(200));
-            }
-            Err(error) => return Err(error.to_string()),
-        }
-    }
+        );
+    command
 }
+
 /// Add an account: make a directory, log in against it, and keep it if a real
 /// identity came back.
 ///
-/// The directory is removed again on every failure path. A half-made account is
-/// worse than none — it would sit in the list with no name and switch a launch
-/// to credentials that do not exist.
+/// The login and its directory are removed again on every failure path. A
+/// half-made account is worse than none — it would sit in the list with no name
+/// and switch a launch to credentials that do not exist — and a refused login
+/// left in the keychain is one no row can ever delete.
 pub fn add_account(
     config_root: &Path,
     local_data_root: &Path,
     program: &str,
     now: i64,
 ) -> Result<AccountStore, String> {
-    let id = new_id(now);
+    let id = account_store::new_id(ID_LETTER, now);
     let dir = account_dir(local_data_root, &id).ok_or("계정을 저장할 위치를 찾지 못했습니다")?;
     let result = add_into(config_root, local_data_root, program, &id, &dir, now);
-    if result.is_err() {
-        let _ = std::fs::remove_dir_all(&dir);
+    match &result {
+        // The first account is in use at once, and so its login is in the one
+        // home at once: left empty, that home has the window say that Claude is
+        // signed out.
+        Ok(store) => {
+            if let Some(chosen) = zerocode_core::active_account(&store.accounts, &store.selection)
+                && chosen.id == id
+            {
+                let _ = materialize(config_root, chosen);
+            }
+        }
+        Err(_) => {
+            let _ = clear_login(&dir);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
     result
 }
@@ -2284,8 +2233,8 @@ fn add_into(
         return Err("로그인이 계정 정보를 남기지 않았습니다".into());
     };
     let mut store = read_store(config_root);
-    if let Some(held) = duplicate_of(&store.accounts, &identity) {
-        return Err(format!("{}은(는) 이미 추가된 계정입니다", held.label()));
+    if duplicate_of(&store.accounts, &identity).is_some() {
+        return Err(account_store::ALREADY_ADDED.into());
     }
     store.accounts.push(ClaudeAccount {
         id: id.to_string(),
@@ -2304,7 +2253,8 @@ fn add_into(
 }
 
 /// The first account added becomes the selected one; a later one does not
-/// steal the selection out from under a running window.
+/// steal the selection out from under a running window — nor the first row's
+/// place, which is what an empty selection beside saved accounts means.
 ///
 /// A default nobody held cannot have been picked by the person: a pick left
 /// on disk by an account that is gone goes with this selection (t-80303).
@@ -2316,7 +2266,7 @@ fn select_first_added(
     store: &mut AccountStore,
     id: &str,
 ) -> Result<(), String> {
-    let first = store.selection.active.is_none();
+    let first = store.accounts.len() == 1;
     if first {
         store.selection.active = Some(id.to_string());
     }
@@ -2343,8 +2293,9 @@ fn select_first_added(
 /// THREE outcomes, not two. `None` is "the question was not answered", and it
 /// is not a synonym for `Some(false)`: the row this marks wears 「로그인이
 /// 만료되었습니다 — 다시 로그인하세요」, which is a diagnosis, and the only
-/// evidence for it is the CLI's own `loggedIn: false`. A probe that could not
-/// start, exited badly, or printed something that is not its JSON has learned
+/// evidence for it is the CLI's own `loggedIn: false` — with the exit code of 1
+/// its reference gives that answer. A probe that could not start, ended any
+/// other way, or printed something that is not its JSON has learned
 /// nothing about the credential — and this used to fold all three into
 /// `false` and accuse a working login (live report 2026-08-25: "지금 로그인
 /// 계정인데 잘사용하고있는데 로그인 하라고 표시되는 버그"). It is the same
@@ -2369,54 +2320,19 @@ fn login_status_in(
     secure_storage_dir: &Path,
 ) -> Option<serde_json::Value> {
     seed_scoped_keychain(secure_storage_dir).ok()?;
-    let mut command = crate::proc::quiet_command_on_path(program, crate::shell_path::hydrated());
-    let mut child = command
-        .args(["auth", "status"])
-        .env(zerocode_core::CONFIG_DIR_VAR, config_dir)
-        .env(
-            zerocode_core::SECURE_STORAGE_CONFIG_DIR_VAR,
-            secure_storage_dir,
-        )
-        .envs(
-            zerocode_core::OVERRIDING_AUTH_VARS
-                .iter()
-                .map(|name| (*name, "")),
-        )
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .ok()?;
-    // Read WHILE waiting, or a child that fills the pipe buffer never exits
-    // and the deadline below turns a healthy answer into a kill.
-    let drained = child.stdout.take().map(|mut pipe| {
-        std::thread::spawn(move || {
-            let mut said = Vec::new();
-            let _ = std::io::Read::read_to_end(&mut pipe, &mut said);
-            said
-        })
-    });
-    let deadline = std::time::Instant::now() + LOGIN_PROBE_DEADLINE;
-    let ended = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(25));
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
-        }
-    };
-    let said = drained
-        .and_then(|reader| reader.join().ok())
-        .unwrap_or_default();
-    if !ended.is_some_and(|status| status.success()) {
-        return None;
+    // "Exits with code 0 if logged in, 1 if not" (its CLI reference): both are
+    // the JSON's own answer, and any other end is none.
+    match run_bounded(
+        claude_command(program, config_dir, secure_storage_dir).args(["auth", "status"]),
+        LOGIN_PROBE_DEADLINE,
+    ) {
+        Ran::Ended {
+            code: Some(0 | 1),
+            stdout: Some(said),
+            ..
+        } => serde_json::from_str(&said).ok(),
+        _ => None,
     }
-    serde_json::from_slice::<serde_json::Value>(&said).ok()
 }
 
 /// How many days before a stored claude.ai login ends its account row starts
@@ -2573,7 +2489,7 @@ pub(crate) fn renew_login(
     // Counted in the window's one launch ledger (t-26583): a renewal nobody
     // pressed is held to the ceilings and not asked of a provider at its wall.
     let launch = crate::launch_budget_door::Launch {
-        provider: "claude",
+        provider: row.agent,
         job: None,
         fresh_ms: None,
         requested: false,
@@ -2597,13 +2513,14 @@ pub(crate) fn renew_login(
     }
 }
 
-/// How long one row's probe may take before it is abandoned as unanswered.
+/// How long one row's probe may take before it is abandoned as unanswered —
+/// Claude's and Codex's alike.
 ///
 /// Every probe is a CLI start, and the settings panel runs one per account at
 /// once. `Command::output()` waits forever, so one wedged start held the whole
 /// verification — and a verification that never returns leaves whatever guess
 /// was on the rows standing.
-const LOGIN_PROBE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(20);
+pub(crate) const LOGIN_PROBE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// Log in again into the directory an account already has.
 ///
@@ -2665,8 +2582,6 @@ pub fn relogin_account(
     Ok(current)
 }
 
-const PENDING_LOGIN_DIR: &str = "pending-login";
-
 /// Copy only the login, retaining the target's conversations and settings.
 fn copy_login(from: &Path, into: &Path) -> Result<(), String> {
     let credentials = credentials_at(from).ok_or("이 계정의 자격증명을 읽지 못했습니다")?;
@@ -2700,11 +2615,7 @@ fn clear_login(dir: &Path) -> Result<(), String> {
         }
     }
     for name in [CREDENTIALS_FILE, OAUTH_ACCOUNT_FILE] {
-        match std::fs::remove_file(dir.join(name)) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.to_string()),
-        }
+        account_store::remove_if_present(&dir.join(name), "로그인 파일을")?;
     }
     for name in [CLAUDE_SETTINGS_FILE, CLAUDE_CONFIG_FILE] {
         if dir.join(name).is_file() {
@@ -2757,7 +2668,7 @@ pub fn resolve_identity(
         copy_login(source, &dir)?;
         store.accounts[at].accept_identity(pending);
     } else {
-        let new_id = new_id(now);
+        let new_id = account_store::new_id(ID_LETTER, now);
         let target =
             account_dir(local_data_root, &new_id).ok_or("계정을 저장할 위치를 찾지 못했습니다")?;
         copy_login(source, &target)?;
@@ -2786,16 +2697,6 @@ pub fn resolve_identity(
         materialize(config_root, &store.accounts[at])?;
     }
     Ok(store)
-}
-
-/// An id from the clock plus a counter, so two adds in one millisecond cannot
-/// collide. No randomness: this crate has none, and a monotonic suffix is
-/// enough for a list a person edits by hand.
-fn new_id(now: i64) -> String {
-    use std::sync::atomic::{AtomicU32, Ordering};
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    let seq = NEXT.fetch_add(1, Ordering::Relaxed);
-    format!("a{now}-{seq}")
 }
 
 /// Go back to this machine's own Claude login — the original's 「시스템 기본값」.
@@ -2971,6 +2872,36 @@ fn select_account_with_probe(
     Ok(store)
 }
 
+/// Take the login of `gone` out of the one home, when it is the login standing
+/// there: with no account left, that home is what the next launch reads. The
+/// login that was put there is its account's; one made there since is whoever
+/// that home names, and stays when it is a row's in `rest` as well.
+fn clear_home_of(
+    config_root: &Path,
+    gone: &ClaudeAccount,
+    rest: &[ClaudeAccount],
+) -> Result<(), String> {
+    let home = runtime_home(config_root);
+    let record = read_runtime(config_root);
+    let put_for_them = record.holder() == Some(gone.id.as_str());
+    let as_put = record.holder().is_some() && record.written == credentials_at(&home);
+    let theirs = match identity_at(&home.join(CLAUDE_SETTINGS_FILE)) {
+        // A sign-in inside a pane writes its name here and its login into the
+        // account's folder: the login here is still the one that was put.
+        _ if as_put => put_for_them,
+        Some(named) => {
+            duplicate_of(std::slice::from_ref(gone), &named).is_some()
+                && duplicate_of(rest, &named).is_none()
+        }
+        None => put_for_them,
+    };
+    if theirs {
+        let _putting = HomePut::begin(&home);
+        clear_login(&home)?;
+    }
+    Ok(())
+}
+
 /// Remove an account, and its credentials with it.
 ///
 /// The directory goes too — leaving it behind would keep a login this window
@@ -2987,6 +2918,7 @@ pub fn remove_account(
         return Err("그런 계정이 없습니다".into());
     };
     let gone = store.accounts.remove(at);
+    clear_home_of(config_root, &gone, &store.accounts)?;
     // Only under our own directory, checked rather than trusted: the stored
     // path came off disk and a path outside is not ours to delete.
     if let Some(mine) = account_dir(local_data_root, &gone.id)
@@ -3000,14 +2932,19 @@ pub fn remove_account(
         store.selection.active = None;
     }
     write_store(config_root, &store)?;
+    // The home is the next account's at once: left empty, it has the window say
+    // that Claude is signed out. Where none can take it, the record of what was
+    // put there still holds the login's text, and forgets it.
+    let next = zerocode_core::active_account(&store.accounts, &store.selection);
+    if next.is_none_or(|next| materialize(config_root, next).is_err()) {
+        invalidate_materialized_account(config_root, id)?;
+    }
     // The pick of the account that is gone (t-80303); another account's pick
     // stays. Not read while the ids differ, so a failure here changes nothing.
     let _ = crate::account_switch::forget_pick_of(local_data_root, id);
     Ok(store)
 }
 
-/// The environment a launch of `agent` gets from the selected account, or empty
-/// when accounts do not apply.
 /// Which home a Claude command should read, and the account that owns it.
 ///
 /// The half both doors share. It decides nothing and writes nothing.
@@ -3033,9 +2970,8 @@ fn runtime_env_for(
     // to run in somebody else's home.
     //
     // Nothing is lost by naming it: the directory exists whether or not an
-    // account is chosen, an agent with no login there simply asks the person to
-    // log in, and a person who set `CLAUDE_CONFIG_DIR` themselves still wins —
-    // `zerocode_core::launch_env` prefers theirs over ours.
+    // account is chosen, and an agent with no login there simply asks the
+    // person to log in.
     let home = runtime_home(config_root);
     let store = read_store(config_root);
     // The system default, and ONLY it, hands back nothing: the person's own
@@ -3400,17 +3336,16 @@ pub(crate) enum LoginLook {
     /// own login, so this is what a launch reads — and the one home whose
     /// keychain item this window may ask about, because it seeded it.
     Managed(PathBuf),
-    /// The person's own login, in the person's own home; `None` where there
-    /// is no such home to read (a process with no `HOME`, or a test — see
-    /// [`external_runtime_home`]). Its keychain item is never asked about.
-    System(Option<PathBuf>),
+    /// The person's own login, named by [`system_config`]. Its keychain item is
+    /// never asked about.
+    System,
 }
 
 /// The home the readiness probe reads the Claude login from. Nothing is
 /// written: the same line [`reading_env_for`] draws, said as a place.
 pub(crate) fn login_look(config_root: &Path) -> LoginLook {
     if read_store(config_root).selection.system_default {
-        LoginLook::System(external_runtime_home())
+        LoginLook::System
     } else {
         LoginLook::Managed(runtime_home(config_root))
     }
@@ -3521,7 +3456,7 @@ fn require_unattended_login_with_probe(
         // while the parent session in the same home was answering turns and
         // `claude auth status` said loggedIn:true a minute later. When the
         // home durably names a login, that evidence stands in for the answer;
-        // a home that names nobody still goes through the repair road below.
+        // a home that names nobody is refused.
         None if signed_in(runtime) => {
             eprintln!(
                 "zerocode-shell: {agent}의 런타임 로그인 프로브가 답하지 않아 홈의 신원으로 판정했습니다"
@@ -4098,7 +4033,8 @@ JSON
             "account status read a different secure store"
         );
 
-        let said_no = fake("no-cli", "printf '{\"loggedIn\":false}'");
+        // The CLI's reference: "Exits with code 0 if logged in, 1 if not."
+        let said_no = fake("no-cli", "printf '{\"loggedIn\":false}'; exit 1");
         assert_eq!(login_alive(&said_no, dir), Some(false));
 
         // Everything below is a question that was not answered.
@@ -4175,25 +4111,26 @@ JSON
         );
     }
 
+    /// The CLI is aimed at the account's own stores, with no key of the window's
+    /// to log in by instead, and its stdin stays open while it runs: a closed one
+    /// is a cancelled login to it.
     #[cfg(unix)]
     #[test]
-    fn account_login_writes_the_accounts_secure_store() {
-        use std::os::unix::fs::PermissionsExt as _;
-
+    fn account_login_writes_the_accounts_secure_store_with_its_stdin_open() {
         let root = tempfile::tempdir().expect("no temp dir");
         let account = root.path().join("account");
-        let cli = root.path().join("login-cli");
-        std::fs::write(
-            &cli,
-            "#!/bin/sh\n\
-             [ \"$CLAUDE_CONFIG_DIR\" = \"$CLAUDE_SECURESTORAGE_CONFIG_DIR\" ] || exit 3\n",
-        )
-        .expect("write fake cli");
-        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod fake cli");
+        let cli = crate::test_host::fake_program(
+            root.path(),
+            "login-cli",
+            "[ \"$CLAUDE_CONFIG_DIR\" = \"$CLAUDE_SECURESTORAGE_CONFIG_DIR\" ] || exit 3\n\
+             [ -z \"${ANTHROPIC_API_KEY-unset}\" ] || exit 4\n\
+             exec 3<&0\n\
+             (cat <&3; : > \"$CLAUDE_CONFIG_DIR/closed\") >/dev/null 2>&1 &\n\
+             sleep 0.3\n\
+             [ ! -e \"$CLAUDE_CONFIG_DIR/closed\" ] || exit 5",
+        );
 
-        run_login(&cli.to_string_lossy(), &account)
-            .expect("login pointed its secret at another store");
+        assert_eq!(run_login(&cli.to_string_lossy(), &account), Ok(()));
     }
 
     #[cfg(unix)]
@@ -4208,7 +4145,7 @@ JSON
             &cli,
             "#!/bin/sh\n\
              case \"$CLAUDE_SECURESTORAGE_CONFIG_DIR\" in\n\
-               */stores/a-1) printf '{\"loggedIn\":true}' ;;\n\
+               */a-1) printf '{\"loggedIn\":true}' ;;\n\
                *) printf '{\"loggedIn\":false}' ;;\n\
              esac\n",
         )
@@ -4223,8 +4160,8 @@ JSON
     #[test]
     fn an_id_is_a_filesystem_safe_name_and_two_never_collide() {
         let root = tempfile::tempdir().expect("no temp dir");
-        let one = new_id(1_700_000_000_000);
-        let two = new_id(1_700_000_000_000);
+        let one = account_store::new_id(ID_LETTER, 1_700_000_000_000);
+        let two = account_store::new_id(ID_LETTER, 1_700_000_000_000);
         assert_ne!(one, two, "two adds in one millisecond collided");
         for id in [&one, &two] {
             assert!(
@@ -4350,6 +4287,154 @@ JSON
         }
     }
 
+    /// 「지우기」 takes every copy of the login. The one home held the removed
+    /// account's, and with no account left a launch reads that home.
+    #[test]
+    fn removing_an_account_takes_its_login_out_of_the_one_home() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let home = runtime_home(root);
+        let named = || oauth_block(&home.join(CLAUDE_SETTINGS_FILE));
+        let a = one_account(root, "a-fixture", "a@example.test", "TOKEN-A");
+        let b = one_account(root, "b-fixture", "b@example.test", "TOKEN-B");
+        materialize(root, &a).expect("A's login in the one home");
+
+        // A pane that was B's from the start signed in again: the name in the
+        // home is B's, and the login is A's still.
+        let theirs = serde_json::json!({ "emailAddress": "b@example.test" });
+        set_oauth_block(&home.join(CLAUDE_SETTINGS_FILE), Some(&theirs));
+        clear_home_of(root, &b, std::slice::from_ref(&a)).expect("nothing of B's there");
+        assert!(credentials_at(&home).is_some_and(|held| held.contains("TOKEN-A")));
+        remove_account(root, root, &b.id).expect("remove another account");
+        assert!(credentials_at(&home).is_some_and(|held| held.contains("TOKEN-A")));
+
+        // Signed in again as somebody else, and not chosen between yet: the
+        // login in the home is still A's.
+        let mut store = read_store(root);
+        store.accounts[0].pending = Some(ClaudeIdentity {
+            email: Some("other@example.test".to_string()),
+            ..ClaudeIdentity::default()
+        });
+        write_store(root, &store).expect("a login waiting for the person");
+        remove_account(root, root, &a.id).expect("remove the account in the home");
+        assert_eq!((credentials_at(&home), named()), (None, None));
+
+        // Somebody signed in inside a pane of the account, and its folder is
+        // not one of ours: the login put in the home is still the account's.
+        let c = one_account(root, "c-fixture", "c@example.test", "TOKEN-C");
+        materialize(root, &c).expect("C's login in the one home");
+        let own = serde_json::json!({ "emailAddress": "own@example.test" });
+        set_oauth_block(&home.join(CLAUDE_SETTINGS_FILE), Some(&own));
+        let elsewhere = tempfile::tempdir().unwrap();
+        remove_account(root, elsewhere.path(), &c.id).expect("remove C");
+        assert_eq!((credentials_at(&home), named()), (None, None));
+    }
+
+    /// The account in use after a removal has the one home at once. An empty
+    /// home is what the window calls 「로그인 필요」, with a signed-in account
+    /// marked as the one in use beside it.
+    #[test]
+    fn the_account_in_use_next_has_the_one_home_at_once() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let home = runtime_home(root);
+        let a = one_account(root, "a-fixture", "a@example.test", "TOKEN-A");
+        let b = one_account(root, "b-fixture", "b@example.test", "TOKEN-B");
+        let holds = |dir: &Path, token: &str| {
+            assert!(credentials_at(dir).is_some_and(|held| held.contains(token)));
+            assert_eq!(identity_in(dir).email.as_deref(), Some("b@example.test"));
+        };
+        materialize(root, &a).expect("A's login in the one home");
+        remove_account(root, root, &a.id).expect("remove the one in use");
+        holds(&home, "TOKEN-B");
+
+        // A second row of B's own login goes, and the login B has renewed in
+        // the home since is not the second row's to take along.
+        let spare = one_account(root, "c-fixture", "b@example.test", "TOKEN-C");
+        let renewed = r#"{"claudeAiOauth":{"accessToken":"TOKEN-RENEWED"}}"#;
+        cli_writes_credentials(&home, renewed);
+        remove_account(root, root, &spare.id).expect("remove the spare row");
+        holds(&home, "TOKEN-RENEWED");
+        holds(Path::new(&b.config_dir), "TOKEN-RENEWED");
+    }
+
+    /// Somebody signed in in the one home as themselves: that login is not the
+    /// removed account's and stays. The record still held the text of the login
+    /// that was put there before, and lets go of it.
+    #[test]
+    fn a_login_made_in_the_one_home_outlives_the_account_it_replaced() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let home = runtime_home(root);
+        let a = one_account(root, "a-fixture", "a@example.test", "TOKEN-A");
+        materialize(root, &a).expect("A's login in the one home");
+        cli_writes_credentials(&home, r#"{"claudeAiOauth":{"accessToken":"TOKEN-OWN"}}"#);
+        let own = serde_json::json!({ "emailAddress": "own@example.test" });
+        set_oauth_block(&home.join(CLAUDE_SETTINGS_FILE), Some(&own));
+
+        remove_account(root, root, &a.id).expect("remove A");
+        assert!(credentials_at(&home).is_some_and(|held| held.contains("TOKEN-OWN")));
+        assert_eq!(oauth_block(&home.join(CLAUDE_SETTINGS_FILE)), Some(own));
+        let record = std::fs::read_to_string(runtime_file(root)).expect("the record");
+        assert!(!record.contains("TOKEN-A"), "a removed login was kept");
+    }
+
+    /// 「계정 추가」 for the first time: the account is in use, and the one home
+    /// says so before anything has been launched. A later one leaves the home to
+    /// the account in use.
+    #[test]
+    fn the_first_account_added_has_the_one_home_at_once() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        for who in ["first@example.test", "later@example.test"] {
+            let cli = crate::test_host::fake_program(
+                root,
+                "claude",
+                &format!(
+                    "printf '{{\"oauthAccount\":{{\"emailAddress\":\"{who}\"}}}}' \
+                     > \"$CLAUDE_CONFIG_DIR/{CLAUDE_SETTINGS_FILE}\"\n\
+                     printf '{{\"claudeAiOauth\":{{\"accessToken\":\"TOKEN\"}}}}' \
+                     > \"$CLAUDE_CONFIG_DIR/{CREDENTIALS_FILE}\""
+                ),
+            );
+            add_account(root, root, &cli.to_string_lossy(), 1).expect("add an account");
+            let named = identity_in(&runtime_home(root)).email;
+            assert_eq!(named.as_deref(), Some("first@example.test"));
+        }
+        assert_eq!(read_store(root).accounts.len(), 2);
+    }
+
+    /// A refused 「계정 추가」 takes back the login it made. On macOS that login
+    /// is a keychain item named by the folder it ran in, and once the folder is
+    /// gone nothing here can name it again.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_refused_add_deletes_the_login_it_made() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        one_account(root, "a-fixture", "a@example.test", "TOKEN-A");
+        let cli = crate::test_host::fake_program(
+            root,
+            "claude",
+            &format!(
+                "printf '{{\"oauthAccount\":{{\"emailAddress\":\"a@example.test\"}}}}' \
+                 > \"$CLAUDE_CONFIG_DIR/{CLAUDE_SETTINGS_FILE}\""
+            ),
+        );
+
+        SECURITY_ARGV_SEEN.with(|seen| seen.borrow_mut().clear());
+        let refused = add_account(root, root, &cli.to_string_lossy(), 1)
+            .expect_err("one login was added twice");
+        assert_eq!(refused, account_store::ALREADY_ADDED);
+        let asked = SECURITY_ARGV_SEEN.with(std::cell::RefCell::take);
+        assert!(
+            asked
+                .iter()
+                .any(|argv| argv[0] == "delete-generic-password"),
+            "{asked:?}"
+        );
+    }
+
     #[test]
     fn removing_the_picked_account_takes_the_pick_with_it_and_another_leaves_it() {
         let config = tempfile::tempdir().expect("no config dir");
@@ -4422,6 +4507,17 @@ JSON
             Some(pick_of("a-first")),
             "a later account ended the person's pick"
         );
+
+        // The one in use was removed, so the first row is; a third is no more
+        // the one in use than the second was.
+        store.selection.active = None;
+        store.accounts.push(ClaudeAccount {
+            id: "a-third".into(),
+            ..ClaudeAccount::default()
+        });
+        select_first_added(config.path(), local_data.path(), &mut store, "a-third")
+            .expect("add the third");
+        assert_eq!(store.selection.active, None);
     }
 
     #[test]
@@ -4565,7 +4661,7 @@ JSON
 
     /// A store with one account in it, and the account's own directory.
     fn one_account(config_root: &Path, id: &str, email: &str, token: &str) -> ClaudeAccount {
-        let dir = config_root.join("stores").join(id);
+        let dir = account_dir(config_root, id).expect("safe id");
         std::fs::create_dir_all(&dir).expect("store dir");
         std::fs::write(
             dir.join(CREDENTIALS_FILE),

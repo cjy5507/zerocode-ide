@@ -4471,12 +4471,10 @@
           </p>
         </header>
         <div class="settings-card">
-        <!-- More than one Claude account. An account IS a config directory —
-             `CLAUDE_CONFIG_DIR` decides which credentials the CLI uses — so
-             adding one runs the CLI's own login against a directory this window
-             made, and switching names a different one on the next launch. No
-             token is ever held here, and the only thing read back out of a
-             login is who arrived. -->
+        <!-- More than one Claude account. Adding one runs the CLI's own login
+             against a folder this window made; choosing one puts its login in
+             the one home every pane runs in. The page is told who each login
+             is, and never the login. -->
         <div class="settings-subhead settings-subhead--acts">
           <div>
             <h3 class="settings-subhead-title provider-heading" data-provider="claude">
@@ -4494,20 +4492,20 @@
         <!-- The switch the window may make by itself (t-7538): off, ask (a
              line and a button below, for the proposal the beat made), auto
              (it switches and says so). Every account's own gauge is read as
-             that account, and only a pane standing at its quota wall ever
-             moves — a working pane keeps the login it was started with. -->
+             that account. -->
         <label class="settings-field">
           <span class="settings-label" data-i18n="settings.accounts.autoSwitch">한도 앞에서 계정 자동 전환</span>
-          <select class="settings-input" id="account-autoswitch">
+          <select class="settings-input" id="account-autoswitch" data-person-only>
             <option value="off" data-i18n="settings.accounts.autoSwitchOff">끔</option>
             <option value="ask" data-i18n="settings.accounts.autoSwitchAsk">물어보기</option>
             <option value="auto" data-i18n="settings.accounts.autoSwitchAuto">자동</option>
           </select>
         </label>
-        <p class="settings-hint" data-i18n="settings.accounts.autoSwitchHint">계정마다 사용량을 따로 읽어, 고른 계정이 한도에 가까워지면 남은 몫이 가장 큰 계정으로 다음 소환을 보냅니다. 일하는 판은 제 로그인으로 계속하고, 한도에 닿은 판만 같은 대화·같은 자리로 새 계정에서 이어집니다.</p>
-        <p class="settings-hint account-switch-note" id="account-switch-note" hidden>
+        <p class="settings-hint"><span data-i18n="settings.accounts.autoSwitchHint">고른 계정이 한도에 가까워지면 남은 몫이 가장 큰 계정으로 바꿉니다. 물어보기에서는 「지금 바꾸기」를 누를 때만 바꿉니다.</span> <span data-i18n="settings.accounts.autoSwitchFollow">Team 계정이 있으면 먼저 고릅니다. 바꾸면 Claude 워커 판이 같은 대화로 새 계정에서 이어집니다(쉬는 판은 바로, 일하는 판은 턴이 끝난 뒤). 직접 연 Claude 판은 제 로그인으로 계속합니다.</span></p>
+        <p class="settings-hint account-switch-note" id="account-switch-note" role="status" aria-live="polite" hidden>
           <span id="account-switch-said"></span>
-          <button class="btn" id="account-switch-now" type="button" data-i18n="settings.accounts.switchNow">지금 바꾸기</button>
+          <button class="btn" id="account-switch-now" type="button" data-person-only data-i18n="settings.accounts.switchNow">지금 바꾸기</button>
+          <button class="btn" id="account-switch-dismiss" type="button" data-i18n="settings.accounts.dismissProposal">닫기</button>
         </p>
 
         <!-- And the same for Codex, by its own mechanism: `CODEX_HOME` names a
@@ -4528,7 +4526,7 @@
               CODEX_HOME를 계정마다 따로 둡니다. 설정과 AGENTS.md는 그대로 물려받고, 로그인만 갈립니다.
             </p>
           </div>
-          <button class="btn" id="codex-account-add" type="button" data-i18n="settings.codexAccounts.add">계정 추가</button>
+          <button class="btn" id="codex-account-add" type="button" data-i18n="settings.accounts.add">계정 추가</button>
         </div>
         <div class="agent-list" id="codex-account-list"></div>
         <p class="settings-hint" id="codex-account-note"></p>
@@ -4540,11 +4538,11 @@
             <option value="auto" data-i18n="settings.accounts.autoSwitchAuto">자동</option>
           </select>
         </label>
-        <p class="settings-hint" data-i18n="settings.codexAccounts.autoSwitchHint">고른 계정의 사용량을 읽어 한도에 가까워지면 남은 몫이 가장 큰 관리 계정으로 바꿉니다. 바꾸면 쉬는 Codex 판은 바로, 일하는 판은 턴이 끝난 뒤 같은 대화로 새 계정에서 이어지고, 원장 워커는 제 로그인으로 계속합니다. 물어보기에서는 제안 줄의 확인을 누를 때만 바꿉니다.</p>
+        <p class="settings-hint"><span data-i18n="settings.accounts.autoSwitchHint">고른 계정이 한도에 가까워지면 남은 몫이 가장 큰 계정으로 바꿉니다. 물어보기에서는 「지금 바꾸기」를 누를 때만 바꿉니다.</span> <span data-i18n="settings.codexAccounts.autoSwitchFollow">바꾸면 직접 연 Codex 판이 같은 대화로 새 계정에서 이어집니다(쉬는 판은 바로, 일하는 판은 턴이 끝난 뒤). Codex 워커 판은 제 로그인으로 계속합니다.</span></p>
         <p class="settings-hint account-switch-note" id="codex-switch-note" role="status" aria-live="polite" hidden>
           <span id="codex-switch-said"></span>
           <button class="btn" id="codex-switch-now" type="button" data-person-only data-i18n="settings.accounts.switchNow">지금 바꾸기</button>
-          <button class="btn" id="codex-switch-dismiss" type="button" data-i18n="settings.codexAccounts.dismissProposal">닫기</button>
+          <button class="btn" id="codex-switch-dismiss" type="button" data-i18n="settings.accounts.dismissProposal">닫기</button>
         </p>
 
         <!-- Antigravity (`agy`) uses a single machine-wide credential slot, so
@@ -4562,16 +4560,16 @@
           </div>
           <div class="settings-subhead-actions">
             <button class="btn" id="antigravity-account-save" type="button" data-i18n="settings.antigravityAccounts.saveCurrent">현재 계정 저장</button>
-            <button class="btn" id="antigravity-account-add" type="button" data-i18n="settings.antigravityAccounts.add">계정 추가</button>
+            <button class="btn" id="antigravity-account-add" type="button" data-i18n="settings.accounts.add">계정 추가</button>
           </div>
         </div>
         <div class="antigravity-login-panel" id="antigravity-login-panel" hidden>
           <p class="settings-row-desc" id="antigravity-login-status" role="status" aria-live="polite"></p>
-          <div class="settings-action-row">
+          <div class="settings-action-row" id="antigravity-login-actions">
             <button class="btn" id="antigravity-login-open" type="button" hidden data-i18n="settings.antigravityAccounts.openLoginUrl">로그인 페이지 열기</button>
             <button class="btn" id="antigravity-login-cancel" type="button" data-i18n="settings.antigravityAccounts.cancelLogin">취소</button>
           </div>
-          <div class="antigravity-login-submit-row">
+          <div class="antigravity-login-submit-row" id="antigravity-login-answer">
             <input type="text" class="settings-input settings-input--mono" id="antigravity-login-code"
                    autocomplete="off" spellcheck="false"
                    data-i18n-placeholder="settings.antigravityAccounts.codePlaceholder"
@@ -4583,16 +4581,17 @@
         <p class="settings-hint" id="antigravity-account-note"></p>
         <label class="settings-field">
           <span class="settings-label" data-i18n="settings.accounts.autoSwitch">한도 앞에서 계정 자동 전환</span>
-          <select class="settings-input" id="antigravity-autoswitch">
+          <select class="settings-input" id="antigravity-autoswitch" data-person-only>
             <option value="off" data-i18n="settings.accounts.autoSwitchOff">끔</option>
             <option value="ask" data-i18n="settings.accounts.autoSwitchAsk">물어보기</option>
             <option value="auto" data-i18n="settings.accounts.autoSwitchAuto">자동</option>
           </select>
         </label>
-        <p class="settings-hint" data-i18n="settings.antigravityAccounts.autoSwitchHint">활성 계정의 최근 사용량과 저장된 계정의 마지막 기록을 비교해 새 agy 실행 전 기본 계정을 바꿉니다. 비활성 계정은 전환 전까지 백그라운드에서 키체인을 바꾸지 않습니다.</p>
-        <p class="settings-hint account-switch-note" id="antigravity-switch-note" hidden>
+        <p class="settings-hint"><span data-i18n="settings.accounts.autoSwitchHint">고른 계정이 한도에 가까워지면 남은 몫이 가장 큰 계정으로 바꿉니다. 물어보기에서는 「지금 바꾸기」를 누를 때만 바꿉니다.</span> <span data-i18n="settings.antigravityAccounts.autoSwitchFollow">바꾸면 다음에 여는 agy부터 새 계정을 씁니다. 사용량 읽기가 꺼져 있으면 비교할 숫자가 없어 바꾸지 않습니다.</span></p>
+        <p class="settings-hint account-switch-note" id="antigravity-switch-note" role="status" aria-live="polite" hidden>
           <span id="antigravity-switch-said"></span>
-          <button class="btn" id="antigravity-switch-now" type="button" data-i18n="settings.accounts.switchNow">지금 바꾸기</button>
+          <button class="btn" id="antigravity-switch-now" type="button" data-person-only data-i18n="settings.accounts.switchNow">지금 바꾸기</button>
+          <button class="btn" id="antigravity-switch-dismiss" type="button" data-i18n="settings.accounts.dismissProposal">닫기</button>
         </p>
         <div class="settings-option-row settings-option-row--copy">
           <label class="settings-check" for="antigravity-usage-enabled">
@@ -6816,7 +6815,7 @@
             <input type="checkbox" id="term-match-claude-theme" />
             <span>
               <span class="settings-label" data-i18n="settings.terminal.matchClaudeTheme">Claude Code 색을 터미널 테마에 맞추기</span>
-              <span class="settings-hint" data-i18n="settings.terminal.matchClaudeThemeHint">Claude Code의 강조색·diff·상태 색을 이 터미널 팔레트로 만들며, 새로 여는 Claude Code부터 적용됩니다. 따로 고른 테마(색각 보정 등)와 「시스템 기본값」 계정은 바꾸지 않습니다.</span>
+              <span class="settings-hint" data-i18n="settings.terminal.matchClaudeThemeHint">Claude Code의 강조색·diff·상태 색을 이 터미널 팔레트로 만들며, 새로 여는 Claude Code부터 적용됩니다. 따로 고른 테마(색각 보정 등)와 「이 기계의 로그인」은 바꾸지 않습니다.</span>
             </span>
           </label>
           <div class="settings-field">
@@ -8492,8 +8491,10 @@
            should not carry a permanently empty segment. -->
       <span class="sb-claude" id="sb-codex" hidden>
         <span class="sb-claude-ico" id="sb-codex-ico"></span>
+        <span class="sb-figure sb-claude-account" id="sb-codex-account" hidden></span>
         <span class="sb-usage-bar" id="sb-codex-bar" aria-hidden="true" hidden></span>
         <span class="sb-figure sb-claude-pct" id="sb-codex-pct" hidden></span>
+        <span class="sb-figure sb-claude-next" id="sb-codex-next" hidden></span>
         <svg class="icon sb-claude-warn" id="sb-codex-warn" hidden aria-hidden="true"><use href="#i-alert"></use></svg>
       </span>
       <!-- Antigravity reads usage through the installed agy CLI when opted in. -->
@@ -8502,6 +8503,7 @@
         <span class="sb-figure sb-claude-account" id="sb-antigravity-account" hidden></span>
         <span class="sb-usage-bar" id="sb-antigravity-bar" aria-hidden="true" hidden></span>
         <span class="sb-figure sb-claude-pct" id="sb-antigravity-pct" hidden></span>
+        <span class="sb-figure sb-claude-next" id="sb-antigravity-next" hidden></span>
         <svg class="icon sb-claude-warn" id="sb-antigravity-warn" hidden aria-hidden="true"><use href="#i-alert"></use></svg>
       </span>
       <!-- Kimi after Antigravity, still Orca's own bar order

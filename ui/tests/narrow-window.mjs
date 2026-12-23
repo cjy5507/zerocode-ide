@@ -80,7 +80,7 @@ export async function stand(page, locale) {
       sent: 0, fetching: false,
     };
     await refreshClaudeUsage(false);
-    await refreshClaudeAccountUsage(false);
+    await refreshAccountUsage(accountProvider("claude"));
     // The tab strip's and the status bar's paints the three tabs set going.
     await twoFrames();
     for (const [id, text] of Object.entries(stood)) el(id).textContent = text;
