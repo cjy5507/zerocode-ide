@@ -246,6 +246,13 @@ impl RuntimeMcpState {
         if self.discovery_in_progress {
             return None;
         }
+        // A server that said its tools changed is listed again, with those
+        // that have not been listed yet.
+        for server in self.manager.take_changed_servers() {
+            if !self.pending_servers.contains(&server) {
+                self.pending_servers.push(server);
+            }
+        }
         let pending = self.pending_servers_for_auto_discovery()?;
         self.discovery_in_progress = true;
         Some(pending)
@@ -548,7 +555,16 @@ impl RuntimeMcpState {
         // The call may have started a server this session opened on a
         // remembered listing, and found it offering something else.
         self.advertise_relisted();
-        let response = outcome?.map_err(|error| bounded_tool_error(error.to_string()))?;
+        let response = outcome?.map_err(|error| {
+            // The background pass has the server out while it lists it again.
+            let out = match &error {
+                runtime::McpServerManagerError::UnknownServer { server_name } => {
+                    self.server_unavailable_message(server_name)
+                }
+                _ => None,
+            };
+            bounded_tool_error(out.unwrap_or_else(|| error.to_string()))
+        })?;
         if let Some(error) = response.error {
             return Err(bounded_tool_error(format!(
                 "MCP tool `{qualified_tool_name}` returned JSON-RPC error: {} ({})",
@@ -957,9 +973,10 @@ fn mcp_tool_result_text(result: &runtime::McpToolCallResult) -> Option<String> {
 /// prefix — keeps a co-located server whose config name normalizes to the same
 /// prefix from being collaterally stripped.
 ///
-/// Fresh tools are appended deduped by qualified name, so the advertised set
-/// mirrors the manager's `tool_index` (a `BTreeMap` that collapses two tool
-/// names which normalize to the same qualified name) and
+/// Fresh tools stand where the server's old ones stood, so a server that lists
+/// the same tools again changes nothing. They are deduped by qualified name, so
+/// the advertised set mirrors the manager's `tool_index` (a `BTreeMap` that
+/// collapses two tool names which normalize to the same qualified name) and
 /// [`GlobalToolRegistry::set_runtime_tools`] is never handed a server-driven
 /// duplicate. Pure, so it can be tested without a live MCP process.
 fn splice_server_tools(
@@ -967,12 +984,15 @@ fn splice_server_tools(
     old_names: &[String],
     fresh: &[ManagedMcpTool],
 ) -> Vec<RuntimeToolDefinition> {
-    current.retain(|def| !old_names.contains(&def.name));
+    let place = current.iter().position(|def| old_names.contains(&def.name)).unwrap_or(current.len());
+    let mut after = current.split_off(place);
+    after.retain(|def| !old_names.contains(&def.name));
     for tool in fresh {
-        if !current.iter().any(|def| def.name == tool.qualified_name) {
+        if !current.iter().chain(&after).any(|def| def.name == tool.qualified_name) {
             current.push(mcp_runtime_tool_definition(tool));
         }
     }
+    current.append(&mut after);
     current
 }
 
@@ -1626,12 +1646,16 @@ mod tests {
     /// A local MCP server as a Python script, logging each request it is
     /// sent to `alpha.log` under `root`. It offers `echo` until the file
     /// `alpha.tools` is there, and the names in that file from then on — a
-    /// server whose tools change while its launch stays the same.
+    /// server whose tools change while its launch stays the same. Tools
+    /// that changed since it listed them it announces ahead of its answer to
+    /// a call.
     fn changing_server(root: &std::path::Path) -> runtime::ScopedMcpServerConfig {
         let script = root.join("server.py");
         let lines = [
             "import json, os, sys",
             "log, tools_file = os.environ['MCP_LOG_PATH'], os.environ['MCP_TOOLS_FILE']",
+            "offered = lambda: open(tools_file, encoding='utf-8').read().split() if os.path.exists(tools_file) else ['echo']",
+            "listed = None",
             "for line in sys.stdin:",
             "    if not line.strip():",
             "        continue",
@@ -1644,9 +1668,11 @@ mod tests {
             "    if method == 'initialize':",
             "        result = {'protocolVersion': request['params']['protocolVersion'], 'capabilities': {'tools': {}}, 'serverInfo': {'name': 'alpha', 'version': '1'}}",
             "    elif method == 'tools/list':",
-            "        names = open(tools_file, encoding='utf-8').read().split() if os.path.exists(tools_file) else ['echo']",
-            "        result = {'tools': [{'name': name, 'description': name, 'inputSchema': {'type': 'object', 'properties': {}}} for name in names]}",
+            "        listed = offered()",
+            "        result = {'tools': [{'name': name, 'description': name, 'inputSchema': {'type': 'object', 'properties': {}}} for name in listed]}",
             "    else:",
+            "        if offered() != listed:",
+            "            sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'method': 'notifications/tools/list_changed'}) + '\\n')",
             "        result = {'content': [{'type': 'text', 'text': 'done'}], 'isError': False}",
             "    sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': request['id'], 'result': result}) + '\\n')",
             "    sys.stdout.flush()",
@@ -1739,6 +1765,78 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// A server says in the middle of a session that its tools changed. The
+    /// start of the next turn asks it — the server, not the listing remembered
+    /// of it — and the turn after that has nothing to ask.
+    #[test]
+    fn a_server_that_says_its_tools_changed_is_listed_again_as_the_next_turn_starts() {
+        let root = std::env::temp_dir().join(format!("zo-mcp-session-changed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("the test folder");
+        let mut manager = McpServerManager::from_servers(&std::collections::BTreeMap::from([(
+            "alpha".to_string(),
+            changing_server(&root),
+        )]));
+        manager.remember_tool_listings(runtime::mcp_tool_listings::ToolListings {
+            dir: root.join("listings"),
+            stands_for: runtime::mcp_tool_listings::LISTING_STANDS_FOR,
+        });
+        let state = Arc::new(Mutex::new(RuntimeMcpState::from_manager_for_test(manager)));
+        let registry = GlobalToolRegistry::builtin();
+        let start_turn = || {
+            let pending = begin_pending_discovery(&state).unwrap_or_default();
+            if !pending.is_empty() {
+                discover_pending_mcp_tools(&state, &registry, &pending);
+                finish_pending_discovery(&state);
+            }
+            pending
+        };
+        let call = |tool: &str| {
+            state.lock().expect("state").call_tool(&mcp_tool_name("alpha", tool), Some(json!({})))
+        };
+
+        assert_eq!(start_turn(), ["alpha"]);
+        std::fs::write(root.join("alpha.tools"), "echo search").expect("the server's new tools");
+        call("echo").expect("the answer the notice comes with");
+        call("search").expect_err("a tool of the next turn");
+
+        assert_eq!(start_turn(), ["alpha"], "the server said so");
+        call("search").expect("the tool the server gained");
+        let advertised: Vec<String> =
+            registry.runtime_tool_definitions().into_iter().map(|def| def.name).collect();
+        assert_eq!(advertised, [mcp_tool_name("alpha", "echo"), mcp_tool_name("alpha", "search")]);
+
+        assert!(start_turn().is_empty(), "nothing was said since");
+        let asked = std::fs::read_to_string(root.join("alpha.log")).expect("the server's log");
+        assert_eq!(
+            asked.lines().collect::<Vec<_>>(),
+            ["initialize", "tools/list", "tools/call", "tools/list", "tools/call"],
+            "the running server was asked once more"
+        );
+
+        state.lock().expect("state").shutdown().expect("shutdown");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// While the background pass has a server out to list it again, its tools
+    /// are still routed: a call to one says to try again, not that there is no
+    /// such server.
+    #[test]
+    fn a_call_to_a_server_that_is_being_listed_again_says_to_try_again() {
+        let mut state = RuntimeMcpState::from_manager_for_test(McpServerManager::from_servers(
+            &std::collections::BTreeMap::from([("alpha".to_string(), stdio_server("unused", &[]))]),
+        ));
+        let unit = state.detach_pending_for_discovery("alpha").expect("a pending server");
+        state.absorb_discovered(unit, &[managed_tool("alpha", "echo")]);
+        state.pending_servers.push("alpha".to_string());
+        let _out = state.detach_pending_for_discovery("alpha").expect("the server again");
+
+        let refused = state
+            .call_tool(&mcp_tool_name("alpha", "echo"), None)
+            .expect_err("the server is out");
+        assert!(refused.to_string().contains("try again"), "{refused}");
+    }
+
     #[test]
     fn discovery_pass_guard_clears_in_progress_on_panic() {
         let servers = std::collections::BTreeMap::from([(
@@ -1798,6 +1896,19 @@ mod tests {
             names.contains(&"MCPTool".to_string()),
             "non-MCP wrapper tools are preserved"
         );
+    }
+
+    /// A server that lists the same tools again moves none of them: a request
+    /// that carries the definitions stays as it was.
+    #[test]
+    fn splicing_the_same_listing_again_changes_nothing() {
+        let same = [managed_tool("srv", "a"), managed_tool("srv", "b")];
+        let names = same.iter().map(|tool| tool.qualified_name.clone()).collect::<Vec<_>>();
+        let mut current = vec![runtime_def("MCPTool")];
+        current.extend(splice_server_tools(Vec::new(), &[], &same));
+        current.push(runtime_def(&mcp_tool_name("other", "keep")));
+
+        assert_eq!(splice_server_tools(current.clone(), &names, &same), current);
     }
 
     #[test]

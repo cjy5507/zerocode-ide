@@ -273,8 +273,6 @@ impl ManagedMcpProcess {
     }
 
     /// Drain inbound (server→client) events captured while reading responses.
-    /// Only the stdio transport buffers them today; the network transports have
-    /// no inbound-notification reader, so they report nothing.
     fn poll_inbound(&mut self) -> Vec<InboundEvent> {
         match self {
             Self::Stdio(process) => process.poll_inbound(),
@@ -697,6 +695,21 @@ impl McpServerManager {
             }
         }
         events
+    }
+
+    /// The servers that have said since this was last asked that their tools
+    /// changed. What is remembered of those tools is dropped, so the next
+    /// listing is the server's own answer, in this session and in the next.
+    pub fn take_changed_servers(&mut self) -> Vec<String> {
+        let changed: Vec<String> = self
+            .poll_all_inbound()
+            .into_iter()
+            .map(|(server_name, InboundEvent::ToolsListChanged)| server_name)
+            .collect();
+        for server_name in &changed {
+            self.forget_tools(server_name);
+        }
+        changed
     }
 
     /// Qualified names currently routed to `server_name`, read from the routing
