@@ -2435,6 +2435,12 @@ impl WakeWindow for ResumeDoor<'_> {
         command: ResumeCommand,
         session_id: &str,
     ) -> Result<ResumeLaunch, String> {
+        if crate::live_account_switch::still_held(session_id) {
+            return Err(
+                "이 대화를 쓰던 옛 프로그램이 아직 끝나지 않아 열지 않았습니다 — 끝난 뒤 다시 열 수 있습니다"
+                    .to_string(),
+            );
+        }
         let state = self.state;
         let ResumeCommand {
             kind,

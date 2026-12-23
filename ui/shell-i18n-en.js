@@ -3391,6 +3391,8 @@ registerI18nCatalog("en", {
     "board.peek": "Agent screen preview",
     "board.openWorktree": "Open workspace",
     "notify.blocked": "System notifications are blocked — an agent can wait and nothing will ring. Allow them in System Settings > Notifications.",
+    "accountSwitch.notStarted": "The “{{name}}” pane closed during an account switch. Its old program ended, but a new one could not be opened ({{why}}). The conversation is kept: reopen it here or from past conversations.",
+    "accountSwitch.stillRunning": "The conversation in the “{{name}}” pane could not be carried over in an account switch. Its old program has not ended yet. Once it ends, reopen the conversation here or from past conversations.",
     "codexRoute.degraded": "Codex native routing was unavailable, so pointer delivery switched to PTY: {{reason}}",
     "codexRoute.status": "Pointer delivery for {{count}} Codex worker(s) is using the PTY fallback. Click to review why. {{reason}}",
     "auto.mode": "Where it runs",

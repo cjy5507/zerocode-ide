@@ -4778,6 +4778,38 @@ listen("codex-route:degraded", (event) => {
   showError(codexPtyFallbackMessage(reason));
 });
 
+/* An account switch ended a pane's program and could not open its
+ * conversation again. The pane goes, so what is said stands until the person
+ * answers it: which conversation, why, and the past-conversation door to it. */
+listen("account-switch:lost", (event) => {
+  if (isPopout) return;
+  const { term, agent, session, why } = event.payload ?? {};
+  if (typeof session?.id !== "string") return;
+  const tab = tabOfTerm(term);
+  const worktree = tab?.worktree ?? null;
+  const name = tab ? paneTitleOf(tab, term) || tabLabel(tab) : agentName(agent);
+  const words = why
+    ? t("accountSwitch.notStarted", "계정을 바꾸다가 「{{name}}」 판이 닫혔습니다. 옛 프로그램을 끝낸 뒤 새로 열지 못했습니다 ({{why}}). 대화는 남아 있어 여기나 지난 대화에서 다시 열 수 있습니다.", { name, why })
+    : t("accountSwitch.stillRunning", "계정을 바꾸다가 「{{name}}」 판의 대화를 이어 열지 못했습니다. 옛 프로그램이 아직 끝나지 않았습니다. 끝나면 여기나 지난 대화에서 다시 열 수 있습니다.", { name });
+  const leave = () => closing(note, () => note.remove());
+  const note = toast(words, "halt", {
+    sticky: true,
+    action: {
+      label: t("vault.resume", "다시 열기"),
+      run: () => {
+        leave();
+        void reopenConversationIn(worktree, { agent, session });
+      },
+    },
+  });
+  const dismiss = document.createElement("button");
+  dismiss.type = "button";
+  dismiss.className = "btn toast-action";
+  dismiss.textContent = t("app.close", "닫기");
+  dismiss.addEventListener("click", leave);
+  note.append(dismiss);
+});
+
 el("sb-codex-route").addEventListener("click", () => {
   const reason = [...codexPtyFallbacks.values()].at(-1);
   if (reason !== undefined) toast(codexPtyFallbackMessage(reason), "halt");

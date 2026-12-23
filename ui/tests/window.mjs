@@ -2,6 +2,7 @@ import { endRun } from "./end-run.mjs";
 import { runShards, shardCount } from "./window-shards.mjs";
 import "./scm-notices.mjs";
 import "./mail-waiting.mjs";
+import "./account-switch-lost.mjs";
 import "./prompt-parked.mjs";
 import { BOOT, launchWindowBrowser, pollers, POLLER_COMMANDS, PRIMARY_EVENT, standBackend, createWindowServer, openWindowTestPage, openPlainWindowPage, WINDOW_MOTION_REST, foldConversations, recordBootPhases, waitBootSettled } from "./window-boot.mjs";
 import { createRunner } from "./window-runner.mjs";

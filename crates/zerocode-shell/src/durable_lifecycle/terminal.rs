@@ -52,6 +52,57 @@ pub(crate) fn close(
     close_with_budget(journal, epoch, term, held, crate::cmd::HAND_OVER_EXIT_WAIT)
 }
 
+/// How long the close alone has to end a pane's process group, and how long
+/// the signals after it have: the release sweep's own clock for a tree its
+/// close left standing.
+const GROUP_WAIT: std::time::Duration =
+    std::time::Duration::from_millis(crate::orchestration::release_reap::LINGER_MS.unsigned_abs());
+
+/// [`close`] for a pane whose conversation goes on in the pane's next
+/// program: what the close leaves standing in the pane's process group is
+/// ended too, so `Gone` is reached with nothing of the old program left.
+pub(crate) fn close_group(
+    journal: &TerminalExitJournal,
+    epoch: &str,
+    term: u32,
+    held: &HeldTerminal,
+) -> Result<ExitState, String> {
+    let state = close_with_budget(journal, epoch, term, held, GROUP_WAIT)?;
+    if state != ExitState::Unconfirmed {
+        return Ok(state);
+    }
+    if let Some(witness) = prepare(journal, epoch, term, held)?.witness {
+        end_group(&witness);
+    }
+    close_with_budget(journal, epoch, term, held, GROUP_WAIT)
+}
+
+/// End every process standing in the group `witness` names, each by its pid
+/// and start identity ([`crate::resource_usage::terminate_process`]). A helper
+/// whose CLI has left is launchd's child by now and still in that group; a
+/// command put in a group of its own is not in it, and is left alone. The
+/// group's own pid under another start is another program's group.
+fn end_group(witness: &ExitWitness) {
+    let Ok(sample) = crate::resource_usage::enumerate_processes() else {
+        return;
+    };
+    let left: Vec<_> = sample
+        .identified()
+        .filter(|row| row.pgid == witness.group)
+        .collect();
+    if left
+        .iter()
+        .any(|row| row.pid == witness.group && Some(row.started) != witness.started.as_deref())
+    {
+        return;
+    }
+    std::thread::scope(|all| {
+        for row in &left {
+            all.spawn(|| crate::resource_usage::terminate_process(row.pid, row.started));
+        }
+    });
+}
+
 fn close_with_budget(
     journal: &TerminalExitJournal,
     epoch: &str,
@@ -140,7 +191,7 @@ pub(crate) fn recheck(journal: &TerminalExitJournal, now_ms: i64) -> Result<(), 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
     use zerocode_lane::{PtyHandle, PtyTransport, PtyTransportError};
@@ -148,12 +199,12 @@ mod tests {
     use zerocode_pty::{Pumped, Terminal};
 
     #[derive(Default)]
-    struct Control {
+    pub(crate) struct Control {
         identity: String,
         signals: usize,
-        refused: bool,
+        pub(crate) refused: bool,
         ended: bool,
-        stays_alive: bool,
+        pub(crate) stays_alive: bool,
     }
     struct Transport {
         screen: Terminal,
@@ -208,7 +259,7 @@ mod tests {
         }
     }
 
-    fn journal(root: &std::path::Path) -> TerminalExitJournal {
+    pub(crate) fn journal(root: &std::path::Path) -> TerminalExitJournal {
         let private = root.join("private");
         std::fs::create_dir_all(&private).unwrap();
         #[cfg(unix)]
@@ -220,6 +271,13 @@ mod tests {
     }
 
     fn terminal(journal: &TerminalExitJournal) -> (HeldTerminal, Arc<Mutex<Control>>) {
+        let (pty, control) = program(journal);
+        (Arc::new(Mutex::new(pty)), control)
+    }
+
+    /// A program that ends on its first signal, unless its [`Control`] says
+    /// otherwise.
+    pub(crate) fn program(journal: &TerminalExitJournal) -> (PtyHandle, Arc<Mutex<Control>>) {
         let control = Arc::new(Mutex::new(Control::default()));
         let pty = PtyHandle::new(Transport {
             screen: Terminal::new(4, 20),
@@ -234,7 +292,7 @@ mod tests {
                 &7u32.to_le_bytes(),
             ],
         );
-        (Arc::new(Mutex::new(pty)), control)
+        (pty, control)
     }
 
     #[test]

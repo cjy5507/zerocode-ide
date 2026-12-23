@@ -48566,12 +48566,12 @@ mod live_account_switch_tests {
         let input_recheck_idx = once_body
             .find("human_input::line_of(term)")
             .expect("relaunch_pane_once must re-check human_input::line_of");
-        let remove_term_idx = once_body
-            .find("state.terminals().remove(&term)")
-            .expect("relaunch_pane_once must remove old terminal");
+        let swap_idx = once_body
+            .find("swap_program(")
+            .expect("relaunch_pane_once must end the old program");
         assert!(
-            input_recheck_idx < remove_term_idx,
-            "human_input::line_of must be checked before removing old terminal"
+            input_recheck_idx < swap_idx,
+            "human_input::line_of must be checked before ending the old program"
         );
         assert!(
             live_src.contains("forget_term_state(")
@@ -48598,6 +48598,175 @@ mod live_account_switch_tests {
                 && reload_body.contains("apply_mode("),
             "reload_claude_session must guard switching, reuse spawn_and_handshake_wire, and reapply mode"
         );
+    }
+
+    /// The pane every program below is swapped in.
+    #[cfg(unix)]
+    const SWAPPED: TermId = 9_800_100;
+
+    /// A pane of the window's own pty layer running `script`, once every
+    /// word of `said` is on its screen, and that screen.
+    #[cfg(unix)]
+    fn pane_running(script: &str, said: &[&str]) -> (zerocode_pty::PtyLane, String) {
+        let args = ["-c".to_string(), script.to_string()];
+        let mut lane = zerocode_pty::PtyLane::spawn("/bin/sh", &args, None, &[], 24, 80)
+            .expect("the pane's program");
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            lane.pump();
+            let screen = lane.terminal().grid().visible_text();
+            if said.iter().all(|word| screen.contains(word)) {
+                return (lane, screen);
+            }
+            assert!(std::time::Instant::now() < until, "never ready: {screen}");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// Swap `old` for a second program in one pane, the way an account switch
+    /// does: the second starts only once nothing of the first is left, and
+    /// the pane holds it afterwards.
+    #[cfg(unix)]
+    fn goes_on_in_its_pane(old: zerocode_pty::PtyLane) {
+        let root = tempfile::tempdir().expect("journal root");
+        let journal = crate::durable_lifecycle::terminal::tests::journal(root.path());
+        let terminals = crate::terminal_registry::TerminalRegistry::default();
+        let old_group = old.pid().expect("the old program's pid");
+        terminals.insert(SWAPPED, old.into());
+        let started = crate::live_account_switch::swap_program(
+            &terminals,
+            Some((&journal, "test-epoch")),
+            SWAPPED,
+            "echo ready; exec sleep 600",
+            |script| {
+                assert!(
+                    !crate::codex_queue::process_group_exists(old_group),
+                    "the next program started beside the old one"
+                );
+                let (next, _) = pane_running(script, &["ready"]);
+                let pid = next.pid();
+                terminals.insert(SWAPPED, next.into());
+                Ok(pid)
+            },
+        )
+        .expect("the conversation goes on in the same pane");
+        let held = terminals.handle(SWAPPED).expect("the pane still stands");
+        let mut pty = crate::terminal_registry::lock_pty(&held);
+        assert_eq!(zerocode_lane::PtyTransport::pid(&*pty), started);
+        zerocode_lane::PtyTransport::kill(&mut *pty).expect("end the test's own program");
+    }
+
+    /// 2026-12-23: Claude Code takes 0.5 to 1.0 s to leave on a hang-up, and
+    /// all four panes of an account switch were closed instead of moved.
+    #[cfg(unix)]
+    #[test]
+    fn a_program_that_outlasts_the_hang_up_is_followed_in_the_same_pane() {
+        let script = r#"exec perl -e '$SIG{HUP} = "IGNORE"; $| = 1; print "ready\n"; sleep 600'"#;
+        goes_on_in_its_pane(pane_running(script, &["ready"]).0);
+    }
+
+    /// The CLI leaves and a helper it kept in its own group does not. The
+    /// helper is ended; a server put in a group of its own is not.
+    #[cfg(unix)]
+    #[test]
+    fn a_helper_left_in_the_group_is_ended_and_the_pane_goes_on() {
+        let script = r#"perl -e '$SIG{HUP} = "IGNORE"; setpgrp(0, 0); $| = 1; print "away=", $$, ";\n"; sleep 600' &
+            perl -e '$SIG{HUP} = "IGNORE"; $| = 1; print "ready\n"; sleep 600' &
+            exec sleep 600"#;
+        let (old, screen) = pane_running(script, &["ready", ";"]);
+        let away: libc::pid_t = screen
+            .split_once("away=")
+            .and_then(|(_, rest)| rest.split_once(';'))
+            .and_then(|(pid, _)| pid.parse().ok())
+            .expect("the detached server's pid");
+        goes_on_in_its_pane(old);
+        // SAFETY: the detached server this test started, by its own pid.
+        let stood = unsafe { libc::kill(away, libc::SIGKILL) } == 0;
+        assert!(stood, "a server outside the pane's group was ended");
+    }
+
+    /// An old program that will not end, or takes no signal, is never joined
+    /// by a second one; one that was never signalled keeps its pane.
+    #[test]
+    fn nothing_starts_beside_a_program_that_did_not_end() {
+        use crate::durable_lifecycle::terminal::tests::{journal, program};
+        use crate::live_account_switch::Unswapped;
+        let refused = |stays_alive: bool, refused: bool, journalled: bool| {
+            let root = tempfile::tempdir().expect("journal root");
+            let journal = journal(root.path());
+            let (pty, control) = program(&journal);
+            {
+                let mut control = control.lock().unwrap();
+                (control.stays_alive, control.refused) = (stays_alive, refused);
+            }
+            let terminals = crate::terminal_registry::TerminalRegistry::default();
+            terminals.insert(7, pty);
+            let out = crate::live_account_switch::swap_program(
+                &terminals,
+                journalled.then_some((&journal, "test-epoch")),
+                7,
+                (),
+                |()| -> Result<(), String> { panic!("a second program was started") },
+            );
+            assert!(terminals.contains_key(&7), "the pane's program was let go");
+            out.expect_err("the old program still stands")
+        };
+        std::thread::scope(|all| {
+            let lingering = all.spawn(|| refused(true, false, true));
+            assert!(matches!(refused(false, true, true), Unswapped::Lingers(_)));
+            assert!(matches!(
+                refused(false, false, false),
+                Unswapped::Stands((), _)
+            ));
+            assert!(matches!(lingering.join().unwrap(), Unswapped::Lingers(_)));
+        });
+    }
+
+    /// The next program's refusal reaches the caller, which says it.
+    #[test]
+    fn a_next_program_that_does_not_start_says_why() {
+        use crate::durable_lifecycle::terminal::tests::{journal, program};
+        let root = tempfile::tempdir().expect("journal root");
+        let journal = journal(root.path());
+        let terminals = crate::terminal_registry::TerminalRegistry::default();
+        terminals.insert(7, program(&journal).0);
+        let out = crate::live_account_switch::swap_program(
+            &terminals,
+            Some((&journal, "test-epoch")),
+            7,
+            (),
+            |()| -> Result<(), String> { Err("no such program".to_string()) },
+        );
+        assert!(
+            matches!(out, Err(crate::live_account_switch::Unswapped::NotStarted(why)) if why == "no such program")
+        );
+        assert!(!terminals.contains_key(&7));
+    }
+
+    /// A conversation whose old program was not seen to leave opens nowhere
+    /// until it has.
+    #[cfg(unix)]
+    #[test]
+    fn a_conversation_stays_shut_while_its_old_program_stands() {
+        use crate::live_account_switch::{hold_until_gone, still_held};
+        let (mut old, _) = pane_running("echo ready; exec sleep 600", &["ready"]);
+        let group = old.pid().expect("the old program's pid");
+        hold_until_gone(
+            "t-203808-held",
+            crate::agent_teams::ExitWitness {
+                group,
+                started: crate::resource_usage::process_start_identity(group).ok(),
+            },
+        );
+        assert!(still_held("t-203808-held"));
+        assert!(!still_held("t-203808-other"));
+        old.kill().expect("end the test's own program");
+        assert!(crate::cmd::wait_process_group_gone(
+            group,
+            crate::cmd::HAND_OVER_EXIT_WAIT,
+            crate::cmd::HAND_OVER_EXIT_POLL,
+        ));
+        assert!(!still_held("t-203808-held"));
     }
 
     #[test]
