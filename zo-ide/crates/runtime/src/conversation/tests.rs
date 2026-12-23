@@ -16523,6 +16523,58 @@ fn streaming_separate_steering_after_assistant_survives_subsequent_failure() {
     assert!(!runtime.recalled_memory_slugs.contains("parsers"));
 }
 
+/// Mail is the window's, not the person's: it waits for the end of the answer
+/// being written, where a steer (the test above) ends it.
+#[test]
+fn a_window_notice_does_not_cut_the_answer_being_written() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let runtime = ConversationRuntime::new(
+        Session::new(),
+        NoopApiClient,
+        StaticToolExecutor::new(),
+        PermissionPolicy::new(PermissionMode::DangerFullAccess),
+        vec!["system".to_string()],
+    );
+    let notices = runtime.window_notices();
+    let mut runtime = runtime.with_async_api_client(Arc::new(ScriptedAsyncApi::new(
+        Arc::clone(&calls),
+        move |call, request| {
+            let notices = notices.clone();
+            let carries = |needle: &str| {
+                request
+                    .messages
+                    .iter()
+                    .any(|message| message_contains_text(message, needle))
+            };
+            let (answer, notice) = (carries("first answer"), carries("mail came"));
+            Box::pin(async move {
+                let text = match call {
+                    0 => {
+                        notices.offer("mail came".to_string());
+                        // Silent for longer than the wait between two looks at
+                        // what is pending.
+                        tokio::time::sleep(Duration::from_millis(400)).await;
+                        "first answer"
+                    }
+                    1 => {
+                        assert!(answer, "the answer must have been kept");
+                        assert!(notice, "the next request must carry the notice");
+                        "second answer"
+                    }
+                    other => panic!("unexpected call {other}"),
+                };
+                Ok(vec![
+                    AssistantEvent::TextDelta(text.to_string()),
+                    AssistantEvent::MessageStop,
+                ])
+            })
+        },
+    )));
+
+    run_streaming_test_turn(&mut runtime, "plain question").expect("the turn ends");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
 #[test]
 fn streaming_acknowledged_window_notice_survives_empty_retry_failure() {
     let calls = Arc::new(AtomicUsize::new(0));

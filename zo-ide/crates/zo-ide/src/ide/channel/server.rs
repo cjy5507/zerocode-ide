@@ -671,7 +671,8 @@ fn steer(state: &ChannelState, params: &Value, id: u64, receipt: Option<oneshot:
 /// The window's mail notice (`kind: "notice"`, t-75726). Unlike a steer it is
 /// taken by a root between turns as well: the next turn opens with it, and
 /// the person's draft in the composer stays where it is. A running turn takes
-/// it as it takes a steer. Notices no turn has taken yet are one turn with the
+/// it with its next request: the answer being written goes on to its end,
+/// where a steer ends it. Notices no turn has taken yet are one turn with the
 /// latest words, and `merged` says how many this one replaced. A notice is
 /// never a slash command: those are the person's to type.
 fn notice(state: &ChannelState, params: &Value, text: &str, id: u64) -> RpcResponse {

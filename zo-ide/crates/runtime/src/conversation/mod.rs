@@ -1880,9 +1880,8 @@ impl WindowNotices {
             .clone()
     }
 
-    fn has_newer_than(&self, sent: Option<&Arc<str>>) -> bool {
-        self.snapshot()
-            .is_some_and(|notice| !sent.is_some_and(|old| Arc::ptr_eq(old, &notice)))
+    fn has_unread(&self) -> bool {
+        self.snapshot().is_some()
     }
 
     fn acknowledge(&self, sent: &Arc<str>) {

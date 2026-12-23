@@ -355,7 +355,7 @@ async fn sleep_unless_steered(delay: Duration, steering: &SteeringQueue, notices
     let started = std::time::Instant::now();
     loop {
         let slept = started.elapsed();
-        if slept >= delay || steering_pending(steering) || notices.has_newer_than(None) {
+        if slept >= delay || steering_pending(steering) || notices.has_unread() {
             return slept.min(delay);
         }
         tokio::time::sleep(STEERING_INTERRUPT_POLL_INTERVAL.min(delay.saturating_sub(slept))).await;
@@ -1872,7 +1872,7 @@ where
                         &mut stream_fut,
                         &mut probe_rx,
                         &render_tx,
-                        || steering_pending(&self.steering) || self.window_notices.has_newer_than(notice.as_ref()),
+                        || steering_pending(&self.steering),
                         &self.hook_abort_signal,
                         !steering_reissued,
                         &mut stream_stamps,
@@ -2929,7 +2929,7 @@ where
                     &mut truncation_continuations,
                 );
                 if steers.is_empty() && !truncated {
-                    if self.window_notices.has_newer_than(None) {
+                    if self.window_notices.has_unread() {
                         steering_reissued = false;
                         continue;
                     }
