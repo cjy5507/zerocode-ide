@@ -202,8 +202,13 @@ export async function testExplorer(page, ok, primaryEvent, capture) {
 export async function testSearchHitLine(page, ok) {
   const seen = await page.evaluate(async () => {
     const text = Array.from({ length: 60 }, (_, at) => `line ${at + 1}`).join('\n');
-    window.__ANSWER__.read_text_file = () => ({ text, version: '1' });
-    window.__ANSWER__.search_text = () => [{ path: 'src/long.rs', line: 40, text: 'line 40' }, { path: 'src/long.rs', line: 12, text: 'line 12' }];
+    const pages = {
+      'docs/long.md': Array.from({ length: 60 }, (_, at) => `paragraph ${at + 1}`).join('\n\n'),
+      'docs/fence.md': ['# Log', '', '```', ...Array.from({ length: 300 }, (_, at) => `entry ${at + 1}`), '```'].join('\n'),
+    };
+    window.__ANSWER__.read_text_file = ({ path }) => ({ text: pages[path] ?? text, version: '1' });
+    window.__ANSWER__.search_text = () => [{ path: 'src/long.rs', line: 40, text: 'line 40' }, { path: 'src/long.rs', line: 12, text: 'line 12' },
+      { path: 'docs/long.md', line: 99, text: 'paragraph 50' }, { path: 'docs/fence.md', line: 53, text: 'entry 50' }];
     revealActivity('files', 'text');
     fileSearch.value = 'line';
     await runFileSearch();
@@ -218,7 +223,32 @@ export async function testSearchHitLine(page, ok) {
     editor()?.dispatch({ changes: { from: 0, insert: '// edited ' } });
     const edited = isDirty(currentTab());
     const second = await press(1, 12);
-    return { first, edited, second, kept: editor()?.state.doc.line(1).text ?? null };
+    const kept = editor()?.state.doc.line(1).text ?? null;
+    // A Markdown file is drawn as a page, with no editor to move; a long code block is one block of it.
+    const inView = (path, words) => {
+      if (currentTab()?.path !== path) return false;
+      const body = docHost(currentTab().pane, 'file').querySelector('.file-body');
+      const texts = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+      while (texts.nextNode()) {
+        const at = texts.currentNode.data.indexOf(words);
+        if (at < 0) continue;
+        const range = document.createRange();
+        range.setStart(texts.currentNode, at);
+        range.setEnd(texts.currentNode, at + words.length);
+        const [found, box] = [range.getBoundingClientRect(), body.getBoundingClientRect()];
+        return body.scrollTop > 0 && found.top >= box.top && found.bottom <= box.bottom;
+      }
+      return false;
+    };
+    const opensAt = async (index, path, words) => {
+      document.querySelectorAll('#file-text-hits .text-hit')[index].click();
+      for (let wait = 0; wait < 60 && !inView(path, words); wait += 1) await new Promise((done) => setTimeout(done, 25));
+      return inView(path, words);
+    };
+    const page = await opensAt(2, 'docs/long.md', 'paragraph 50');
+    const fence = await opensAt(3, 'docs/fence.md', 'entry 50');
+    return { first, edited, second, kept, page, fence };
   });
   ok('a content hit opens its file at the line it found, and moves to the line in a file with unsaved edits without losing them', seen.first === 40 && seen.edited && seen.second === 12 && seen.kept === '// edited line 1', JSON.stringify(seen));
+  ok('a content hit in a Markdown file opens the page at the paragraph it found, and at the line of a long code block', seen.page && seen.fence, JSON.stringify(seen));
 }
