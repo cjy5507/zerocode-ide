@@ -4294,9 +4294,10 @@ fn mark_pressed(pane: &BrowserPane, report: &BrowserInputReport) {
 
 /// The click's page script: the first element the selector names that a
 /// person could see (`zcSelect`), scrolled into view, visible, enabled and on
-/// top at its centre, pressed through the
-/// pointer and mouse events and its own activation — and the rectangle it
-/// measured to press, answered with the page's device ratio.
+/// top at its centre — or, where something covers that, at another place of
+/// it — pressed through the pointer and mouse events and its own activation,
+/// and the rectangle it measured to press, answered with the page's device
+/// ratio.
 pub(crate) const CLICK_BODY: &str = r#"
 const selected = zcSelect(request.selector);
 if (selected.code) return zcFail(selected.code);
@@ -4317,17 +4318,28 @@ element.scrollIntoView({ block: "center", inline: "center", behavior: "instant" 
 if (!zcVisible(element)) return zcFail("element_not_visible");
 if (element.matches && element.matches(":disabled")) return zcFail("element_disabled");
 const rect = zcBox(element);
-const hit = zcHit(rect.left + rect.width / 2, rect.top + rect.height / 2);
+const own = element.getBoundingClientRect();
 // Bare words that fill a slot are hit as their host, which holds the element.
-if (hit && !zcStandsIn(hit, element) && !(hit.shadowRoot && zcStandsIn(element, hit))) return zcFail("element_obscured");
+const free = (hit) => zcStandsIn(hit, element) || (hit.shadowRoot && zcStandsIn(element, hit));
+// The press goes to the middle; where something covers that, to the middle of
+// one of the element's own lines, or to one of nine places of its box.
+let spot = [rect.left + rect.width / 2, rect.top + rect.height / 2];
+const middle = zcHit(...spot);
+if (middle && !free(middle)) {
+  const lines = [...element.getClientRects()].filter((line) => line.width > 1 && line.height > 1)
+    .map((line) => [line.left + line.width / 2 + rect.left - own.left, line.top + line.height / 2 + rect.top - own.top]);
+  const parts = [1 / 2, 1 / 6, 5 / 6];
+  const places = parts.flatMap((down) => parts.map((along) => [rect.left + rect.width * along, rect.top + rect.height * down]));
+  spot = [...lines, ...places].find((place) => { const hit = zcHit(...place); return hit && free(hit); });
+  if (!spot) return zcFail("element_obscured");
+}
 // The settle's watch stands before the first event, so the press's own
 // changes are the first it sees.
 if (expect) zcSettleWatch(expect.watch);
 // The events are the element's own window's, at a point of its own viewport: a frame's are not the page's.
 const view = element.ownerDocument.defaultView;
-const own = element.getBoundingClientRect();
 const common = { bubbles: true, cancelable: true, composed: true, view,
-  clientX: own.left + own.width / 2, clientY: own.top + own.height / 2, button: 0, buttons: 0 };
+  clientX: spot[0] - rect.left + own.left, clientY: spot[1] - rect.top + own.top, button: 0, buttons: 0 };
 if (typeof view.PointerEvent === "function") {
   element.dispatchEvent(new view.PointerEvent("pointerover", { ...common, pointerId: 1, pointerType: "mouse" }));
   element.dispatchEvent(new view.PointerEvent("pointerenter", { ...common, pointerId: 1, pointerType: "mouse", bubbles: false }));
