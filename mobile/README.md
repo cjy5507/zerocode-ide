@@ -16,7 +16,8 @@ When entering text, selecting a message or using a sheet, use its controls
 instead. Switching tabs keeps the draft and reading position and stops
 live voice capture. Swipe back before letting go to stay where you are.
 Tap outside an unedited sheet to close it. Reduce Motion keeps the gestures
-and skips the sliding animation.
+and skips the sliding animation. Beside a PC, **Work** and **Settings** show
+which PC is connected at the top; a conversation gets that room.
 
 ## Pair and review work
 

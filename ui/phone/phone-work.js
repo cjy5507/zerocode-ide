@@ -1149,7 +1149,6 @@ self.phoneWork = function phoneWork(context) {
     assistant.reset();
     board = null;
     mode = "list";
-    lastPlace = null;
     selected = null;
     leaveDetail();
     opening = null;
@@ -1246,8 +1245,9 @@ self.phoneWork = function phoneWork(context) {
     }
     if (mode === "assistant" && next !== mode) assistant.hide();
     mode = next;
-    // Beside a PC the app opens where its person was last, so it hears a change.
-    const at = next === "settings" ? lastPlace : next === "assistant" ? next : "list";
+    // Beside a PC the app hears which tab is in view: its own bar leaves the
+    // conversation the room, and it opens where its person was last.
+    const at = next === "detail" ? "list" : next;
     if (device && !board.standalone && at !== lastPlace) {
       if (lastPlace) void device("place", { tab: at });
       lastPlace = at;

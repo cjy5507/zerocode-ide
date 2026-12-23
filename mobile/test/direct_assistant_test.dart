@@ -1484,9 +1484,10 @@ void main() {
       expect(await go({'tab': 'assistant'}), 204);
       await relaunch();
       expect((await opened())['startInAssistant'], isTrue);
-      for (final wrong in [null, {'tab': 'settings'}, {'tab': 'list', 'more': 1}]) {
+      for (final wrong in [null, {'tab': 'detail'}, {'tab': 'list', 'more': 1}]) {
         expect(await go(wrong), 0);
       }
+      expect(await go({'tab': 'settings'}), 204, reason: 'a look at Settings is no place to open at');
       await relaunch();
       expect((await opened())['startInAssistant'], isTrue);
       expect(await go({'tab': 'list'}), 204);

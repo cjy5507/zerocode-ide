@@ -5765,8 +5765,8 @@ export async function testPhonePage(browser, ok) {
           await tab("settings");
           await tab(there);
           await tab(here);
-          ok(`leaving the ${here} is told, a look at Settings is not`, await places() === `${there},${here}` && !phone.faults.length,
-            await places());
+          ok(`leaving the ${here} is told, and every tab after it`,
+            await places() === `${there},settings,${there},${here}` && !phone.faults.length, await places());
         } finally { await phone.close(); }
       }
     });
@@ -9096,7 +9096,7 @@ export async function testPhonePage(browser, ok) {
 
         const beforeOpen = (await sent()).length;
         await tab("settings").click();
-        const afterOpen = (await sent()).slice(beforeOpen);
+        const afterOpen = (await sent()).slice(beforeOpen).filter((m) => m.path !== "place");
         const chrome = await page.evaluate(() => ({
           view: document.body.dataset.view,
           machineShown: !!document.getElementById("phone-machine")?.getClientRects().length,
@@ -9313,7 +9313,7 @@ export async function testPhonePage(browser, ok) {
         await oldPc.answer("/api/panes", 200, { ...instructList(NOW, [running(12)]), workVersion: undefined });
         const before = (await oldPc.sent()).length;
         await oldPc.page.locator('.work-nav button[data-tab="settings"]').click();
-        const after = (await oldPc.sent()).slice(before);
+        const after = (await oldPc.sent()).slice(before).filter((m) => m.path !== "place");
         const pcRow = oldPc.page.locator('.work-setting[data-setting="pc-permissions"]');
         const badge = (await pcRow.locator(".work-setting-state").innerText()).trim();
         const text = await pcRow.innerText();
@@ -9412,14 +9412,14 @@ export async function testPhonePage(browser, ok) {
         const beforeSettings = (await sent()).length;
         await page.evaluate(() => window.zeroideShow("settings"));
         const dockShown = await page.locator(".work-nav").isVisible();
-        const afterSettings = (await sent()).slice(beforeSettings).filter((m) => !["haptic", "cancel"].includes(m.path));
+        const afterSettings = (await sent()).slice(beforeSettings).filter((m) => !["haptic", "cancel", "place"].includes(m.path));
         const undecidedBadge = (await stateOf("assistant-access")).trim();
 
         // Open access sheet from Settings (still grants nothing on open), toggle ON while assistant is hidden, then toggle OFF while photo was attached.
         await row("assistant-access").click();
         const sheet = page.locator("dialog.work-sheet[open]");
         const switchEl = sheet.getByRole("switch");
-        const onOpenCalls = (await sent()).slice(beforeSettings).filter((m) => !["haptic", "cancel"].includes(m.path));
+        const onOpenCalls = (await sent()).slice(beforeSettings).filter((m) => !["haptic", "cancel", "place"].includes(m.path));
         const openChecked = await switchEl.getAttribute("aria-checked");
         await switchEl.click();
         await answer(endpoint, 200, { ...undecided, key: "g1", automation: true, tools: allOn, page: null });
@@ -9449,7 +9449,7 @@ export async function testPhonePage(browser, ok) {
           offCta: await page.locator('.work-private [data-access="off"]').count(),
           promptCount: await page.locator('.work-private [data-access="prompt"]').count(),
         };
-        const toolCalls = (await sent()).slice(beforeSettings).filter((m) => m.method === "DEVICE" && !["haptic", "cancel"].includes(m.path));
+        const toolCalls = (await sent()).slice(beforeSettings).filter((m) => m.method === "DEVICE" && !["haptic", "cancel", "place"].includes(m.path));
         ok("toggling in Settings with hidden assistant, undecided grant, photo and draft avoids detached DOM, shows real automation state and preserves draft",
           hadPhotoAndPrompt && dockShown && afterSettings.length === 0 && onOpenCalls.length === 0 &&
           undecidedBadge === await said(page, "work.off") && openChecked === "false" &&
@@ -9697,7 +9697,7 @@ export async function testPhonePage(browser, ok) {
         const beforeToSettings = (await sent()).length;
         await cdpSwipe(cdp, page, { fromX: 300, fromY: logSpot.y, toX: 110, toY: logSpot.y });
         const onSettings = await currentView(page);
-        const toSettingsCalls = (await sent()).slice(beforeToSettings);
+        const toSettingsCalls = (await sent()).slice(beforeToSettings).filter((m) => m.path !== "place");
         ok("paired swipe left from Assistant to Settings cancels active voice and sends no other request",
           onSettings.view === "settings" && onSettings.current === "settings" &&
           toSettingsCalls.length === 1 && toSettingsCalls[0].method === "DEVICE" && toSettingsCalls[0].path === "cancel",
@@ -11723,7 +11723,7 @@ export async function testPhonePage(browser, ok) {
           const sheetText = await sheet.innerText();
           const hasSignIn = await sheet.locator("button").filter({ hasText: await said(page, "assistant.accounts") }).isVisible();
           const afterSettings = (await sent()).slice(beforeSettings)
-            .filter((m) => !(m.method === "DEVICE" && m.path === "haptic"));
+            .filter((m) => !(m.method === "DEVICE" && ["haptic", "place"].includes(m.path)));
           ok("224 fixture without local account shows neutral IDE mode (never 허용), counts 0 phone accounts, shows no toggle and posts nothing",
             acctState === await said(page, "settings.notSignedIn") &&
             accessState === await said(page, "settings.pcMode") &&

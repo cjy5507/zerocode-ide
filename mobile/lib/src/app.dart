@@ -127,6 +127,7 @@ class ZeroIdeApp extends StatelessWidget {
           Paired(:final session, :final route, :final incompatible) => PairedScreen(
             key: ValueKey(session),
             route: route,
+            inConversation: controller.inConversation,
             computers: ComputerPicker(controller: controller),
             incompatible: incompatible,
             onForget: controller.forget,
@@ -605,6 +606,7 @@ class PairedScreen extends StatefulWidget {
   const PairedScreen({
     super.key,
     required this.route,
+    this.inConversation = false,
     this.computers,
     this.incompatible = false,
     required this.onForget,
@@ -614,6 +616,9 @@ class PairedScreen extends StatefulWidget {
   });
 
   final PcRoute route;
+
+  /// The page shows the phone's assistant, under a header of its own.
+  final bool inConversation;
   final Widget? computers;
   final bool incompatible;
   final Future<void> Function() onForget;
@@ -666,7 +671,7 @@ class _PairedScreenState extends State<PairedScreen> {
     ];
     final palette = Palette.of(context);
     final direct = widget.direct;
-    final typing = keyboardUp(context);
+    final bare = keyboardUp(context) || direct != null && widget.inConversation;
     return Scaffold(
       drawer: direct == null
           ? null
@@ -691,10 +696,16 @@ class _PairedScreenState extends State<PairedScreen> {
             ),
       drawerEdgeDragWidth: 40,
       // A thin strip in the page's own colour, with no rule under it: the
-      // page below carries on from it. It steps aside while the keyboard is
-      // up, so the conversation keeps that room.
-      appBar: typing
-          ? null
+      // page below carries on from it. It steps aside for the conversation,
+      // which has a header of its own, and while the keyboard is up. What is
+      // left of it keeps the clock above readable in light and dark.
+      appBar: bare
+          ? AppBar(
+              toolbarHeight: 0,
+              backgroundColor: palette.abyss,
+              shape: const Border(),
+              automaticallyImplyLeading: false,
+            )
           : AppBar(
               centerTitle: false,
               toolbarHeight: kMinInteractiveDimension,
@@ -753,7 +764,6 @@ class _PairedScreenState extends State<PairedScreen> {
               ],
             ),
       body: SafeArea(
-        top: typing,
         child: LayoutBuilder(
           builder: (context, constraints) => Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,

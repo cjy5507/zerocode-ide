@@ -1017,6 +1017,51 @@ void main() {
     expect(tester.getRect(page), rectMoreOrLessEquals(mine));
   });
 
+  testWidgets('beside a PC the conversation has the page\'s header alone, and the other tabs keep the bar', (
+    tester,
+  ) async {
+    final rig = Rig(saved: {PairingStore.key: savedRecord()}, direct: phoneAssistant);
+    await rig.controller.start();
+    await pumpApp(tester, rig);
+    tester.view.padding = const FakeViewPadding(top: 59);
+    addTearDown(tester.view.resetPadding);
+    addTearDown(tester.view.resetViewInsets);
+    await tester.pump();
+    final bridge = pageBridge(tester);
+    final page = find.byKey(const Key('fake-page'));
+    final rest = tester.getRect(page);
+    var id = 0;
+    Future<void> go(String tab) async {
+      bridge.receive('{"id":${++id},"method":"DEVICE","path":"place","body":{"tab":"$tab"}}');
+      await tester.pump();
+      expectSameBridge(tester, bridge, tab);
+      expect(tester.takeException(), isNull, reason: tab);
+    }
+
+    for (final other in ['settings', 'list']) {
+      await go('assistant');
+      final talk = tester.getRect(page);
+      expect(talk.top, moreOrLessEquals(59), reason: 'below the status bar, not under it');
+      expect(talk.bottom, moreOrLessEquals(rest.bottom));
+      expect(find.byKey(const Key('route-badge')), findsNothing);
+      expect(find.byKey(const Key('pc-picker')), findsNothing);
+      tester.view.viewInsets = const FakeViewPadding(bottom: 300);
+      await tester.pump();
+      expect(tester.getRect(page).top, moreOrLessEquals(talk.top), reason: 'the keyboard moves nothing above it');
+      tester.view.resetViewInsets();
+      await go(other);
+      expectBarFits(tester, other);
+      expect(tester.getRect(page), rectMoreOrLessEquals(rest));
+    }
+    await go('assistant');
+    await tester.pumpWidget(const SizedBox.shrink());
+
+    final again = Rig(saved: Map.of(rig.vault.data), direct: phoneAssistant);
+    await again.controller.start();
+    await pumpApp(tester, again);
+    expect(find.byKey(const Key('route-badge')), findsNothing, reason: 'the app opens where its person was last');
+  });
+
   testWidgets('a connected sheet offers its road\'s models, an effort only where the road takes one, and saves both', (
     tester,
   ) async {
