@@ -48,8 +48,7 @@ export async function testScmHealth(browser, origin, ok) {
         lastAttemptMs: 40, failedSinceMs: null, consecutiveFailures: 0, nextRetryMs: null }));
       for (const listener of window.__LISTENERS__["scm:health"] ?? []) listener({ payload: recovered });
     }, fixture);
-    ok("a successful observation clears the failure and shows the recovered state",
-      (await panel.textContent()).includes("SCM 자동 확인 정상") && await panel.getByRole("button").count() === 0);
+    ok("a successful observation takes the notice away: checks that go well say nothing", await panel.count() === 0);
     await page.evaluate(async () => {
       window.__FAIL__.add("scm_observer_health");
       await refreshScmObserverHealth();

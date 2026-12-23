@@ -6066,7 +6066,7 @@ function splitDropIsNoOp(sourceGroup, sourceCount, targetGroup, zone) {
  * a split is a flex box in the node's direction, its children sized
  * `flex: ratio 1 0%` and `flex: (1-ratio) 1 0%`, with the resize handle
  * between them. Containers are rebuilt per render — they are three divs —
- * while the group elements persist and are MOVED, which is what keeps every
+ * while the group elements persist and are MOVED; `holdScroll` keeps every
  * open view's scroll position across a re-split. */
 let stageRootEl = null;
 
@@ -6103,6 +6103,26 @@ function stageNodeEl(node) {
  * tree whose containers are already right, down to the divider. */
 let stageRenderedTree = null;
 
+/* How far the boxes in these surfaces are scrolled, and the way back there. A surface moved to another place in the
+ * document leaves it for a moment, and a browser forgets its scroll there: the conversation being read went back to its
+ * top whenever the stage divided or folded, or its tab was taken to the other side. One its reader left goes back to the
+ * row they were on, whose words wrap anew at the new width. */
+function holdScroll(hosts) {
+  const held = [];
+  for (const host of hosts) {
+    for (const node of [host, ...host.querySelectorAll("*")]) {
+      if (node.scrollTop !== 0 || node.scrollLeft !== 0) held.push([node, node.scrollTop, node.scrollLeft]);
+    }
+  }
+  return () => {
+    for (const [node, top, left] of held) {
+      node.scrollTop = top;
+      node.scrollLeft = left;
+      keepChatReading(node);
+    }
+  };
+}
+
 function renderStage() {
   // The pop-out has no stage — it reveals the board alone and never builds a
   // tab strip. It reached this function only through `renderTabs`, which
@@ -6119,6 +6139,9 @@ function renderStage() {
   if (stageRenderedTree === tree && stageRootEl !== null && stageRootEl.parentElement === stage) {
     return;
   }
+  // One side that stays the one side is not moved, and has nothing to put back.
+  const moves = tree.type !== "leaf" || !stageRootEl?.classList.contains("pane");
+  const putBack = moves ? holdScroll(stage.querySelectorAll(".pane > :not([hidden])")) : null;
   const built = stageNodeEl(tree);
   // A leaf that was lately inside a split still wears that split's share.
   if (built.classList.contains("pane")) built.style.flex = "";
@@ -6129,6 +6152,7 @@ function renderStage() {
   }
   stageRootEl = built;
   stageRenderedTree = tree;
+  putBack?.();
 }
 
 /* Drag the divider between two groups — Orca's `ResizeHandle`
@@ -6329,11 +6353,14 @@ const termTitles = new Map();
  * An opening `<` before a name, or a closing `</`, is output, never a title. */
 const TITLE_FRAGMENT = /<\/?[A-Za-z_]/;
 
+/* The mark a program turns before its title while it works. The window says that state itself, beside the name. */
+const TITLE_MARK = /^(?:[✳◐◓◑◒.*]\s+|[\u2800-\u28FF]+\s*)/u;
+
 /* The program's own word for itself, or nothing: the trimmed title, unless it is a fragment. The strip
  * and the agent rows read it through this one door, so a fragment is refused in both places. */
 function spokenTitleOf(term) {
   const said = (termTitles.get(term) ?? "").trim();
-  return TITLE_FRAGMENT.test(said) ? "" : said;
+  return TITLE_FRAGMENT.test(said) ? "" : said.replace(TITLE_MARK, "");
 }
 
 function noteTermTitle(term, title) {
@@ -8607,8 +8634,8 @@ async function restoreStageLayout(worktree) {
           groupRecents.set(ids[at], recent);
         }
         // Which of the group's tabs had the eye, remembered for the group the
-        // FOCUS comes back to — the single active-tab register is the
-        // window's, so the other groups fall back to their last tab.
+        // FOCUS comes back to. The other groups show the tab last looked at in
+        // them (`activeTabIn`).
         if (at === record.focused) {
           focusTab = docs[group.active] ?? docs.findLast(Boolean) ?? null;
         }
@@ -10752,6 +10779,14 @@ const TAB_GLYPH = {
   // 지구본: 링크 메뉴가 「ZeroCode 브라우저」에 주는 그 그림이다. ↗는 바깥으로 여는 문의 것이다(2026-11-25).
   browser: "globe",
   emulator: "phone",
+  // A page wears the picture of the sidebar door that opens it. Without a row here it wore the terminal's, and a
+  // crowded strip read as a line of terminals (2026-12-23).
+  inbox: "bell",
+  vault: "archive",
+  artifacts: "nav-artifacts",
+  knowledge: "nav-knowledge",
+  jev: "brain",
+  newchat: "message-square",
 };
 
 /* A tab's role — the coordinator's, a worker's — is said on its tip and its

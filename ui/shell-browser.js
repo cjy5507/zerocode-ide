@@ -1109,7 +1109,7 @@ function watchBrowserWorkspace(tab, { beside = false } = {}) {
   if (!browserWorkspaceLive(tab) || !tab.agentWorkspace) return;
   const shownBefore = browserShowsBeside();
   if (beside && !browserWorkspaceOnScreen(tab)) {
-    const source = currentTab();
+    const source = activeTabIn(focusedPane);
     const priorPane = tab.pane;
     const nextPane = standBesideFocused();
     tab.workspaceReturn = { id: source?.id, pane: priorPane, viewPane: nextPane };
@@ -1127,6 +1127,20 @@ function watchBrowserWorkspace(tab, { beside = false } = {}) {
   if (beside && stageGroups().length > 1) foldAsideForBrowserBeside(shownBefore);
   paintBrowserWorkspaceTab(tab);
   if (!tab.workspace && !tab.workspaceReading) void refreshBrowserWorkspace(tab);
+}
+
+/* The person's pick of a tab, from the strip or its 「탭 N」 menu. An agent's work browser in a conversation's own
+ * group took that conversation's place and came up folded, one more press (「지금 보기」) from its page. Picked, it
+ * stands beside the conversation, already watched; with no room beside, it comes to the front of its own group,
+ * watched as well. Every other tab is simply chosen. */
+function pickTab(id) {
+  const tab = tabs.find((one) => one.id === id);
+  if (!tab?.agentWorkspace || activeTabIn(tab.pane)?.kind !== "term") {
+    setActiveTab(id);
+    return;
+  }
+  focusedPane = tab.pane;
+  watchBrowserWorkspace(tab, { beside: roomBeside(tab.pane) });
 }
 
 function collapseBrowserWorkspace(tab) {
@@ -4207,11 +4221,13 @@ const STAGE_BESIDE_MIN_PX = 720;
  * 이 길로 선다. 창의 기본 크기에서 무대(649px)를 320px 둘로 가르던 것이 이 규칙이 없던 탓이다(2026-11-25
  * 실측). 제 말로 옆을 청하는 문 — 팔레트의 「옆에 분할」, 제목 줄의 「옆에 작업 보기」 — 은 사람의 손이라
  * `standBesideFocused` 그대로 좁은 그룹도 나눈다. */
+function roomBeside(group) {
+  return stageRightOf(stageTree(), group).seat !== null
+    || (groupOf(group)?.el?.getBoundingClientRect().width ?? 0) >= STAGE_BESIDE_MIN_PX;
+}
+
 function standBesideWithRoom(group) {
-  if (!activeTabIn(group)) return null;
-  if (stageRightOf(stageTree(), group).seat === null
-    && (groupOf(group)?.el?.getBoundingClientRect().width ?? 0) < STAGE_BESIDE_MIN_PX) return null;
-  return standBeside(group);
+  return roomBeside(group) ? standBeside(group) : null;
 }
 
 /* 옆에 선 브라우저와 오른쪽 열(2026-11-25). 브라우저가 옆 그룹에 서면 무대의 반을 쓴다 — 2560px 창에서 960px,
@@ -4453,6 +4469,8 @@ async function openBrowserTab(
     const tab = tabs.find((one) => one.kind === "browser" && one.label === label);
     if (tab) void refreshBrowserWorkspace(tab);
   }
+  // Stood beside without the keyboard, it is still what that side shows.
+  if (stood !== null && (makerSeat === null || splitSeat !== null)) pushRecentTab(stood, "browser:" + label);
   // 옆 그룹의 앞 탭으로 선 브라우저만 오른쪽 열을 접는다 — 이웃 그룹의 뒤 탭으로 합류한 것은 보이지 않는다.
   if (stood !== null && (makerSeat === null || splitSeat !== null) && activeTabIn(stood)?.id === "browser:" + label) {
     foldAsideForBrowserBeside(shownBefore);

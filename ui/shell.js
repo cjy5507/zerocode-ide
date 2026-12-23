@@ -12246,8 +12246,7 @@ function agentPaneName(tab, term, agent = "") {
   const named = tab ? paneTitleOf(tab, term) : "";
   if (named) return named;
   // A fragment a program printed as its title (a tool tag) is output, not a name (t-44016).
-  const stripped = spokenTitleOf(term)
-    .replace(/^(?:[✳.*]\s+|[\u2800-\u28FF]+\s*)/u, "").trim();
+  const stripped = spokenTitleOf(term);
   // 에이전트의 제 이름·상태 제목("Claude Code — working")은 이름이 아니라
   // 정체성이고, 경로는 이름이 아니라 자리다.
   const own = agent ? agentName(agent).toLowerCase() : "";
@@ -14728,6 +14727,19 @@ function holdHelperAbout(held, about) {
   return true;
 }
 
+/* The helpers looked at whose tab gave its seat to the next one (`openTab`): what was read of each, as its own tab would
+ * have gone on holding it, for when it is looked at again — with the page set aside for it (`sweepParkedPages`). The
+ * last twelve; one let go is read from its file again. */
+const helperRuns = paneLifecycle.map("helperRuns", {
+  owns: (term, key) => key.startsWith(`helper:${term}:`),
+  release: (id) => dropParkedPages(id),
+});
+
+function keepHelperRun(tab) {
+  helperRuns.set(tab.id, tab.worker);
+  if (helperRuns.size > 12) helperRuns.delete(helperRuns.keys().next().value);
+}
+
 /* 이 헬퍼의 페이지를 연다 — 벤더가 전사를 남겼을 때에만.
  *
  * 남기지 않았으면 부모 판으로 가고, 왜 그것뿐인지 한 줄로 말한다(t-11827):
@@ -14738,47 +14750,56 @@ async function openHelperPage(row, sub) {
   const tabId = `helper:${row.term}:${sub.id}`;
   const held = tabs.find((tab) => tab.id === tabId);
   if (held) {
-    setActiveTab(held.id);
+    await showWirePage(held);
     return;
   }
-  let first = null;
-  try {
-    first = await invoke("subagent_log", { term: row.term, id: sub.id, after: 0 });
-  } catch {
-    first = null;
-  }
-  if (!first?.found) {
-    toast(t("session.subagentNoTranscript", "이 에이전트는 따로 볼 기록을 남기지 않아 부모 에이전트의 화면을 엽니다"));
-    void focusAgentPane(row.worktree, row.tab?.id ?? null, row.term, row.agent);
-    return;
-  }
-  // Read from its first line (its brief, and a finished helper's report at
-  // the top), so it holds from there until the page lets its oldest go.
-  const helper = { id: sub.id, next: first.next ?? 0, turns: [], seq: 0, skipped: first.skipped === true, from: 0 };
-  holdHelperTurns(helper, first.turns ?? []);
-  holdHelperAbout(helper, first.about);
-  openTab({
-    id: tabId,
-    kind: "worker",
-    worker: {
+  let run = helperRuns.get(tabId);
+  if (!run) {
+    let first = null;
+    try {
+      first = await invoke("subagent_log", { term: row.term, id: sub.id, after: 0 });
+    } catch {
+      first = null;
+    }
+    if (!first?.found) {
+      toast(t("session.subagentNoTranscript", "이 에이전트는 따로 볼 기록을 남기지 않아 부모 에이전트의 화면을 엽니다"));
+      void focusAgentPane(row.worktree, row.tab?.id ?? null, row.term, row.agent);
+      return;
+    }
+    // Read from its first line (its brief, and a finished helper's report at
+    // the top), so it holds from there until the page lets its oldest go.
+    const helper = { id: sub.id, next: first.next ?? 0, turns: [], seq: 0, skipped: first.skipped === true, from: 0 };
+    holdHelperTurns(helper, first.turns ?? []);
+    holdHelperAbout(helper, first.about);
+    run = {
       id: tabId,
       term: row.term,
       agent: row.agent ?? "claude",
-      name: sub.name,
       command: "",
-      status: sub.state === "done" ? "done" : "running",
+      startedAt: Date.now(),
+      output: null,
+      truncated: false,
+      helper,
+    };
+  }
+  const done = sub.state === "done";
+  openTab({
+    id: tabId,
+    kind: "worker",
+    // A glance: the next helper looked at takes this seat, unless the person keeps the page (`keepTab`).
+    preview: true,
+    worker: Object.assign(run, {
+      name: sub.name,
+      status: done ? "done" : "running",
       toolCalls: sub.tool_calls ?? 0,
       // The roster row this page stands on — the helper's own model rides it
       // (`composerHelperRow`), and the page keeps the last one it saw when
       // the roster lets the helper go.
       sub,
-      startedAt: Date.now(),
-      endedAt: sub.state === "done" ? Date.now() : null,
-      output: null,
-      truncated: false,
-      helper,
-    },
+      endedAt: done ? run.endedAt ?? Date.now() : null,
+    }),
   });
+  helperRuns.delete(tabId);
   helperClock.sync();
 }
 
@@ -20634,8 +20655,8 @@ function chatBodyNode(turns) {
  * it until the frame came, so it is let go here too. */
 function releaseWorkerPage(tab) {
   // A page kept aside for this tab goes with it, from whichever leaf kept it
-  // (t-54304).
-  for (const group of groups.values()) dropParkedPage(group.workerView, tab.id);
+  // (t-54304) — unless the tab only gave its seat to the next glance.
+  if (!helperRuns.has(tab.id)) dropParkedPages(tab.id);
   const host = groups.get(tab.pane)?.workerView;
   const held = host?.__helperPage;
   if (!held || held.id !== tab.id) return;

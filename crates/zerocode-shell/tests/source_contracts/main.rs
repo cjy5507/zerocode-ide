@@ -7959,7 +7959,19 @@ mod tests {
         let glyphs = block_after(window, "const TAB_GLYPH = {");
         // Every kind a tab can be. A kind with no glyph falls back, and a
         // fallback that is silently wrong is worse than no glyph at all.
-        for kind in ["term", "lane", "file", "image", "diff"] {
+        for kind in [
+            "term",
+            "lane",
+            "file",
+            "image",
+            "diff",
+            "inbox",
+            "vault",
+            "artifacts",
+            "knowledge",
+            "jev",
+            "newchat",
+        ] {
             assert!(
                 glyphs.contains(&format!("{kind}:")),
                 "a `{kind}` tab has no glyph of its own:\n{glyphs}"
@@ -29932,17 +29944,21 @@ mod tests {
         let opening = block_after(window, "function openTab(");
         assert!(
             opening.contains("owned.preview ? held.preview : false")
-                && opening.contains("previewReplaceable(owned.kind)")
+                && opening.contains(
+                    "previewReplaceable(existing.kind) === previewReplaceable(owned.kind)"
+                )
                 && opening.contains("existing.worktree === owned.worktree")
                 && opening.contains("dropTab(glanced.id)"),
             "a glance no longer takes the previous glance's seat, or pins by \
              the wrong rule:\n{opening}"
         );
-        // The family is the document kinds and nothing else — a terminal
-        // must never be swallowed by a preview.
+        // The families are the document kinds and a helper's pages, each
+        // apart from the other, and nothing else — a terminal must never be
+        // swallowed by a preview.
         let family = block_after(window, "function previewReplaceable(");
         assert!(
-            family.contains("\"file\"")
+            family.contains("if (kind === \"worker\") return \"helper\";")
+                && family.contains("\"file\"")
                 && family.contains("\"diff\"")
                 && family.contains("\"image\"")
                 && !family.contains("\"term\""),

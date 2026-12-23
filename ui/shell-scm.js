@@ -1058,10 +1058,7 @@ function scmPrimaryDecision() {
   const standing = scmPrimaryAction(upstreamState);
   if (standing !== "current")
     return { kind: standing, off: false, title: scmActionTitle(standing, upstreamState) };
-  // Level, clean, no review yet: the branch's next act is a review. The
-  // default-branch refusal stands on the click, after the seed answers — the
-  // same recorded deviation the header door carries (the face wears only what
-  // this window already holds).
+  // Level, clean, no review yet: the branch's next act is a review.
   // 헤더의 문과 같은 사실을 같은 순서로 읽는다: 리뷰가 있는지 아직 모르는
   // 동안 이 버튼이 "PR 만들기"를 권하면, 두 표면이 서로 다른 말을 한다.
   if (scmReviewAsking)
@@ -1070,7 +1067,8 @@ function scmPrimaryDecision() {
       off: true,
       title: t("pr.ladder.checking", "이 브랜치가 {{pr}}을(를) 만들 수 있는지 확인하는 중…", { pr: "PR" }),
     };
-  if (!scmReviewNow())
+  // Where the header's door does not stand, no review can be made: the press would only be refused.
+  if (!scmPrDoorFace().hidden)
     return { kind: "create_pr", off: false, title: t("pr.ladder.prepare", "이 브랜치를 준비하고 {{pr}} 생성", { pr: "PR" }) };
   return { kind: "commit", off: true, title: t("sourceControl.nothingToCommit", "커밋할 것이 없습니다 — 최신 상태") };
 }
@@ -1494,7 +1492,8 @@ function paintScmObserverHealth() {
   const rows = scmObserverHealthRows.filter((row) => row?.root === root);
   const failed = rows.filter((row) => row.failure);
   const unreadable = scmObserverHealthErrorRoot === root;
-  if (!scmPanelShowing() || (!rows.length && !unreadable)) {
+  // Checks that go well say nothing: the panel stands only while one is late, or their state could not be read.
+  if (!scmPanelShowing() || (!failed.length && !unreadable)) {
     panel?.remove();
     return;
   }
@@ -1509,12 +1508,11 @@ function paintScmObserverHealth() {
     el("scm-pr-note").after(panel);
   }
   panel.dataset.signature = signature;
-  panel.classList.toggle("is-degraded", unreadable || failed.length > 0);
   panel.replaceChildren();
   const heading = document.createElement("strong");
   heading.textContent = unreadable
     ? t("scm.health.unreadable", "SCM 연동 상태를 읽지 못했습니다")
-    : failed.length ? t("scm.health.degraded", "SCM 자동 확인 지연") : t("scm.health.healthy", "SCM 자동 확인 정상");
+    : t("scm.health.degraded", "SCM 자동 확인 지연");
   panel.append(heading);
   const timestamp = (value) => Number.isFinite(value) ? new Date(value).toLocaleString() : t("scm.health.never", "기록 없음");
   const details = failed.length ? failed : rows.slice(0, 1);
@@ -1530,15 +1528,13 @@ function paintScmObserverHealth() {
     line.textContent = parts.join(" · ");
     panel.append(line);
   }
-  if (failed.length || unreadable) {
-    const retry = document.createElement("button");
-    retry.type = "button";
-    retry.className = "btn";
-    retry.disabled = scmObserverRetryRoot === root;
-    retry.textContent = retry.disabled ? t("scm.health.retrying", "재시도 요청 중…") : t("scm.health.retry", "지금 재시도");
-    retry.addEventListener("click", () => void retryScmObserver(root));
-    panel.append(retry);
-  }
+  const retry = document.createElement("button");
+  retry.type = "button";
+  retry.className = "btn";
+  retry.disabled = scmObserverRetryRoot === root;
+  retry.textContent = retry.disabled ? t("scm.health.retrying", "재시도 요청 중…") : t("scm.health.retry", "지금 재시도");
+  retry.addEventListener("click", () => void retryScmObserver(root));
+  panel.append(retry);
 }
 
 function acceptScmObserverSnapshot(snapshot, root) {
@@ -1954,10 +1950,10 @@ function scmPrIntentEligibility() {
 /* 막힌 이유 중 어떤 것이 그래도 눌리는가 — `canClickBlockedCreateReviewReason`.
  * 원본의 이유: "actionable blocked states stay clickable so the UI can explain
  * the next step inline instead of silently hard-disabling Create Review."
- * 그러므로 이 목록에 없는 이유(브랜치 없음·리뷰 있음·원격 없음)만 진짜로
- * 닫힌다. */
+ * 그러므로 이 목록에 없는 이유(브랜치 없음·리뷰 있음·원격 없음·기본 브랜치)만
+ * 진짜로 닫힌다. */
 const PR_CLICKABLE_BLOCKS = Object.freeze([
-  "dirty", "default_branch", "no_upstream", "needs_push", "needs_sync", "auth_required",
+  "dirty", "no_upstream", "needs_push", "needs_sync", "auth_required",
 ]);
 
 /* 문 하나의 낯 — 원본 `resolveCreatePrHeaderAction`의 그 순서대로:
@@ -1967,8 +1963,9 @@ function scmPrDoorFace() {
   const reason = eligibility?.blocked_reason ?? null;
   // 리뷰가 서 있거나 원격이 없으면 문 자체가 서지 않는다
   // (`shouldOfferCreatePrHeaderChrome`) — 앞의 것은 알약이 그 자리를 받고,
-  // 뒤의 것은 이 창이 열 수 없는 문이다.
-  if (scmReviewNow() || reason === "existing_review" || reason === "unsupported_provider") {
+  // 뒤의 것은 이 창이 열 수 없는 문이다. 기본 브랜치에도 서지 않는다: 눌러도
+  // 거절만 하는 문이고, 브랜치를 옮기면 돌아온다(원본과 다른 점, 2026-12-23).
+  if (scmReviewNow() || reason === "existing_review" || reason === "unsupported_provider" || reason === "default_branch") {
     return { hidden: true, disabled: true, tip: "" };
   }
   const shut = (tip) => ({ hidden: false, disabled: true, tip });
@@ -2010,7 +2007,6 @@ function scmPrDoorFace() {
   }
   const said = {
     detached_head: t("pr.ladder.checkoutBranch", "{{pr}}을(를) 만들기 전에 브랜치를 체크아웃하세요.", { pr: "PR" }),
-    default_branch: t("pr.ladder.defaultBranch", "기본 브랜치에서는 {{pr}}을(를) 만들 수 없습니다.", { pr: "PR" }),
     dirty: t("pr.ladder.commitFirst", "{{pr}}을(를) 만들기 전에 변경 사항을 Commit 하세요.", { pr: "PR" }),
     no_upstream: t("pr.ladder.publishFirst", "{{pr}}을(를) 만들기 전에 commits을 게시하세요.", { pr: "PR" }),
     needs_push: t("pr.ladder.pushFirst", "{{pr}}을(를) 만들기 전에 commits을 푸시하세요.", { pr: "PR" }),

@@ -16,11 +16,17 @@
  * shows beside any more; the person's own press of its toggle, either way, is theirs and is left as they made it —
  * for as long as a browser shows beside, so a second one arriving there does not fold what they opened.
  *
+ * And what each side of a divided stage shows (2026-12-23): an agent's work browser the person picks — its tab, or its
+ * row in the 「탭 N」 menu — stands beside the conversation already watched, instead of taking the conversation's place
+ * folded; the side the person is not working in keeps the tab last looked at in it; a conversation they were reading
+ * stays where they were in it; and the next file or helper looked at takes the side the last one stood in.
+ *
  *   node ui/tests/browser-beside.mjs
  *   WINDOW_SUITES=browser-beside node ui/tests/window.mjs */
 import { pathToFileURL } from "node:url";
 import { resolve } from "node:path";
 import { readFile } from "node:fs/promises";
+import { openPaneConversation } from "./conversation-parity.mjs";
 import { chromium, createWindowServer, openWindowTestPage } from "./window-boot.mjs";
 
 /* The rule's own number, read from the window's source rather than kept in a second place. */
@@ -97,22 +103,39 @@ const openByPaletteSplit = async (page) => {
   await settled(page);
 };
 
+/* A tab dragged by hand to a place in a side: 0.5 is its middle, which joins it; its right edge divides it. */
+const dragTab = async (page, id, side, across = 0.5) => {
+  const { from, to } = await page.evaluate(({ id, side, across }) => {
+    const tab = document.querySelector(`.tab[data-tab="${CSS.escape(id)}"]`).getBoundingClientRect();
+    const room = groupOf(side).el.getBoundingClientRect();
+    return { from: { x: tab.x + tab.width / 2, y: tab.y + tab.height / 2 },
+      to: { x: room.x + room.width * across, y: room.y + room.height / 2 } };
+  }, { id, side, across });
+  await page.mouse.move(from.x, from.y);
+  await page.mouse.down();
+  await page.mouse.move(to.x, to.y, { steps: 5 });
+  await page.mouse.up();
+  await settled(page);
+};
+
 /* An agent's work browser, standing behind the terminal in front: the title bar's 「옆에 작업 보기」 is what shows it. */
-const standWorkBrowser = async (page) => {
-  await page.evaluate(() => {
+const standWorkBrowser = async (page, label = "browser-960") => {
+  await page.evaluate((label) => {
     const terminal = tabs.find((tab) => tab.kind === "term");
     const term = activePaneOf(terminal) ?? terminal.term;
     paneSessions.delete(term);
     paneAgents.set(term, "codex");
-    const state = { label: "browser-960", mode: "agent", revision: 3, inFlight: 0, needsObservation: false,
+    const state = { label, mode: "agent", revision: 3, inFlight: 0, needsObservation: false,
       ownerTerm: String(term), snapshotSupported: true };
-    window.__ANSWER__.get_browser_workspaces = () => [state];
+    const states = [state, ...(window.__WORK_BROWSERS__ ?? [])];
+    window.__WORK_BROWSERS__ = states;
+    window.__ANSWER__.get_browser_workspaces = () => states;
     window.__ANSWER__.browser_snapshot = () => "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jr1sAAAAASUVORK5CYII=";
     for (const hear of window.__LISTENERS__["browser:agent-open"] ?? []) {
-      hear({ payload: { label: "browser-960", url: "https://example.com/work", term } });
+      hear({ payload: { label, url: "https://example.com/work", term } });
     }
-  });
-  await page.waitForFunction(() => tabs.some((one) => one.label === "browser-960"));
+  }, label);
+  await page.waitForFunction((label) => tabs.some((one) => one.label === label), label);
   await page.evaluate(() => {
     for (const hear of window.__LISTENERS__["browser:workspace"] ?? []) {
       hear({ payload: window.__ANSWER__.get_browser_workspaces()[0] });
@@ -121,7 +144,251 @@ const standWorkBrowser = async (page) => {
   await settled(page);
 };
 
+/* The work browser and the conversation it belongs to, as drawn: which tab each group shows in front. */
+const pickedSeen = (page) => page.evaluate(() => {
+  const work = tabs.find((one) => one.label === "browser-960");
+  const terminal = tabs.find((one) => one.kind === "term");
+  return {
+    groups: stageGroups().length,
+    beside: work.pane !== terminal.pane,
+    watched: work.workspaceViewing === true,
+    keyboard: currentTab()?.id === work.id,
+    fronts: [...document.querySelectorAll(".tab.is-front")].map((node) => node.dataset.tab).sort(),
+    both: [work.id, terminal.id].sort(),
+    work: work.id,
+  };
+});
+
+/* An agent's work browser, picked by the person: from its tab, and from its row in the 「탭 N」 menu. */
+export async function testPickedWorkBrowser(browser, origin, ok) {
+  const doors = {
+    "its tab": () => document.querySelector('.tab[data-tab="browser:browser-960"]').click(),
+    "its row in the tab menu": () => {
+      const pane = groupOf(tabs.find((one) => one.label === "browser-960").pane);
+      const label = tabLabel(tabs.find((one) => one.label === "browser-960"));
+      pane.el.querySelector(".tab-menu").click();
+      [...document.querySelectorAll(".sidebar-menu-item")]
+        .find((row) => row.querySelector(".sidebar-menu-label")?.textContent === label).click();
+    },
+  };
+  for (const [door, press] of Object.entries(doors)) {
+    for (const [room, viewport] of [["a stage with room", ROOMY_WINDOW], ["the default window", DEFAULT_WINDOW]]) {
+      const { page, faults } = await standWindow(browser, origin, viewport);
+      try {
+        await standWorkBrowser(page);
+        const before = await seen(page);
+        await page.evaluate(press);
+        await settled(page);
+        const picked = await pickedSeen(page);
+        if (viewport === ROOMY_WINDOW) {
+          ok(`an agent's work browser picked from ${door} stands beside its conversation, watched, and both are in front (${room})`,
+            picked.groups === before.groups + 1 && picked.beside && picked.watched && picked.keyboard
+              && JSON.stringify(picked.fronts) === JSON.stringify(picked.both),
+            JSON.stringify({ before, picked }));
+        } else {
+          ok(`picked from ${door} with no room beside, it comes to the front of its own group in one press, watched (${room})`,
+            picked.groups === before.groups && !picked.beside && picked.watched && picked.keyboard
+              && JSON.stringify(picked.fronts) === JSON.stringify([picked.work]),
+            JSON.stringify({ before, picked }));
+        }
+        ok(`picking a work browser from ${door} raises no page errors (${room})`, faults.length === 0, faults.join("\n"));
+      } finally { await page.close(); }
+    }
+  }
+}
+
+/* Two of an agent's work browsers picked one after the other: each one folded goes back to the conversation both left. */
+export async function testFoldedWorkBrowsers(browser, origin, ok) {
+  const { page, faults } = await standWindow(browser, origin, ROOMY_WINDOW);
+  try {
+    const labels = ["browser-960", "browser-961"];
+    for (const label of labels) await standWorkBrowser(page, label);
+    const stands = () => page.evaluate((labels) => {
+      const paneOf = (label) => tabs.find((one) => one.label === label).pane;
+      const talk = tabs.find((one) => one.kind === "term");
+      return { groups: stageGroups().length, home: labels.map((label) => paneOf(label) === talk.pane), talkInFront: activeTabIn(talk.pane)?.id === talk.id };
+    }, labels);
+    for (const label of labels) {
+      await page.evaluate((label) => document.querySelector(`.tab[data-tab="browser:${label}"]`).click(), label);
+      await settled(page);
+    }
+    const picked = await stands();
+    const fold = async (label) => {
+      await page.evaluate((label) => {
+        const tab = tabs.find((one) => one.label === label);
+        setActiveTab(tab.id);
+        groupOf(tab.pane).el.querySelector(".browser-workspace-collapse").click();
+      }, label);
+      await settled(page);
+      return stands();
+    };
+    const second = await fold(labels[1]);
+    const first = await fold(labels[0]);
+    ok("two work browsers picked one after the other stand beside, and each one folded goes back to the conversation both left",
+      picked.groups === 2 && !picked.home[0] && !picked.home[1] && second.groups === 2 && second.home[1] && !second.home[0] && second.talkInFront
+        && first.groups === 1 && first.home[0] && first.talkInFront,
+      JSON.stringify({ picked, second, first }));
+    ok("folding two work browsers raises no page errors", faults.length === 0, faults.join("\n"));
+  } finally { await page.close(); }
+}
+
+/* A divided stage: working in one side does not turn the other side's page. The side without the keyboard fell back to
+ * the last tab of its strip, so a link opened beside the first of three terminals left the third one standing there. */
+export async function testDividedStageKeepsItsPages(browser, origin, ok) {
+  const { page, faults } = await standWindow(browser, origin, ROOMY_WINDOW);
+  try {
+    const fronts = () => page.evaluate(() => stageGroups()
+      .map((group) => groupOf(group).el.querySelector(".tab.is-front")?.dataset.tab ?? null));
+    const pick = async (id) => {
+      await page.evaluate((id) => document.querySelector(`.tab[data-tab="${CSS.escape(id)}"]`).click(), id);
+      await settled(page);
+    };
+    const first = await page.evaluate(async () => {
+      const first = tabs.find((tab) => tab.kind === "term").id;
+      await openTermTab({ placement: "tab" });
+      await openTermTab({ placement: "tab" });
+      return first;
+    });
+    await pick(first);
+    await openByLink(page, "https://example.com/first-page");
+    const opened = await fronts();
+    const web = opened[1];
+    ok("a link opened beside leaves the terminal the person was reading in front of its own side",
+      opened.length === 2 && opened[0] === first && web?.startsWith("browser:"), JSON.stringify({ first, opened }));
+    await pick(first);
+    await openByLink(page, "https://example.com/second-page");
+    await pick(web);
+    await pick(first);
+    const back = await fronts();
+    ok("and pressing the terminal again leaves the page the person was reading in front of the other side",
+      back.length === 2 && back[0] === first && back[1] === web, JSON.stringify({ first, web, back }));
+    ok("a divided stage raises no page errors", faults.length === 0, faults.join("\n"));
+  } finally { await page.close(); }
+}
+
+/* What is looked at next takes the side the last one stood in. A file or a helper's page set beside the terminal is the
+ * only tab of its side: the next one pressed folded that side, and stood over the terminal instead. */
+export async function testDividedStageKeepsTheGlance(browser, origin, ok) {
+  const looks = {
+    "a file of the tree": (name) => openFile(`/tmp/zerocode-window-test/${name}.rs`, { preview: true }),
+    "a helper's page": (name) => {
+      const tab = tabs.find((one) => one.kind === "term");
+      return openHelperPage({ term: activePaneOf(tab), agent: "claude", worktree: tab.worktree, tab }, { id: name, name, state: "done" });
+    },
+  };
+  for (const [what, look] of Object.entries(looks)) {
+    const { page, faults } = await standWindow(browser, origin, ROOMY_WINDOW);
+    try {
+      const terminal = await page.evaluate(() => {
+        window.__ANSWER__.read_text_file = () => ({ text: "x\n", mtime: 1, size: 2 });
+        window.__ANSWER__.subagent_log = () => ({ found: true, next: 1, turns: [{ role: "assistant", text: "reading" }] });
+        return tabs.find((one) => one.kind === "term").id;
+      });
+      const fronts = () => page.evaluate(() => stageGroups()
+        .map((group) => groupOf(group).el.querySelector(".tab.is-front")?.dataset.tab ?? null));
+      const looked = async (name) => {
+        await page.evaluate(look, name);
+        await settled(page);
+        return page.evaluate(() => currentTab().id);
+      };
+      await dragTab(page, await looked("first"), 0, 0.97);
+      const [second, atWork] = [await looked("second"), await fronts()];
+      await page.evaluate((id) => document.querySelector(`.tab[data-tab="${CSS.escape(id)}"]`).click(), terminal);
+      const [third, atTerminal] = [await looked("third"), await fronts()];
+      ok(`${what} looked at next takes the side the last one stood in, and leaves the terminal in front of its own`,
+        JSON.stringify([atWork, atTerminal]) === JSON.stringify([[terminal, second], [terminal, third]]) && second !== third,
+        JSON.stringify({ terminal, second, atWork, third, atTerminal }));
+      ok(`looking at ${what} from a side of its own raises no page errors`, faults.length === 0, faults.join("\n"));
+    } finally { await page.close(); }
+  }
+}
+
+/* What the person is reading stays under their eyes when the stage divides, folds back, divides while their tab stands
+ * behind another, and when their tab is taken to the other side: the page is moved in the document, and a browser
+ * forgets how far a box was scrolled once it leaves it; and the words wrap anew at every width the side goes through
+ * while the right column folds. */
+export async function testDividedStageKeepsReading(browser, origin, ok) {
+  // The row at the list's top, or the paragraph of it when the row began above, and how far from the top it stands.
+  const talkOf = (page) => page.evaluate(() => {
+    const list = document.querySelector(".pane-chat .helper-turns");
+    const { top } = list.getBoundingClientRect();
+    const inSight = (nodes) => [...nodes].findIndex((one) => one.getBoundingClientRect().bottom > top);
+    const rows = [...list.querySelectorAll(":scope > :is([data-turn], .is-streaming)")];
+    const row = rows[inSight(rows)];
+    const parts = [...row.querySelectorAll("p")];
+    const part = parts[inSight(parts)] ?? row;
+    return { groups: stageGroups().length, toFoot: Math.round(chatFootGap(list)), row: rows.indexOf(row),
+      part: parts.indexOf(part), under: Math.round(part.getBoundingClientRect().top - top), wide: list.clientWidth };
+  });
+  const words = "읽던 줄을 잃지 않아야 합니다. ".repeat(20);
+  const said = (turns) => turns.map((text, at) => ({ role: at % 2 ? "assistant" : "user", text, message_index: at, session_id: "reading-session" }));
+  const talks = said(Array.from({ length: 60 }, (_, at) => `${at}번째 말입니다. ${words}`));
+  const answer = Array.from({ length: 40 }, (_, at) => `${at}번째 문단입니다. ${words}`).join("\n\n");
+  const readers = {
+    "at its foot": { turns: talks },
+    "read from above": { turns: talks, wheel: -2400 },
+    "read inside a long answer under its question": { turns: said(["먼저 한 말", "답", "긴 답을 주세요", answer]), pinned: true, wheel: 2400 },
+    "read inside an answer still being written": { turns: said(["먼저 한 말", "답", "긴 답을 주세요"]), live: answer, wheel: -2400 },
+  };
+  for (const [reader, { turns, live = "", wheel = 0, pinned = false }] of Object.entries(readers)) {
+    const { page, faults } = await standWindow(browser, origin, ROOMY_WINDOW);
+    try {
+      await openPaneConversation(page, turns);
+      if (pinned) await page.evaluate(() => {
+        const list = document.querySelector(".pane-chat .helper-turns");
+        pinChatQuestion(list, [...list.querySelectorAll(":scope > .helper-turn.is-user")].at(-1));
+      });
+      if (live) {
+        await page.evaluate((words) => {
+          const term = activePaneOf(currentTab());
+          const piece = { voice: "assistant", id: "writing", said: words, done: false };
+          wearLivePiece(piece);
+          paneLive.set(term, [piece]);
+          paintPaneLive(term);
+        }, live);
+        await settled(page);
+      }
+      if (wheel !== 0) {
+        const spot = await page.locator(".pane-chat .helper-turns").boundingBox();
+        await page.mouse.move(spot.x + spot.width / 2, spot.y + spot.height / 2);
+        await page.mouse.wheel(0, wheel);
+      }
+      await settled(page);
+      const talk = await page.evaluate(() => currentTab().id);
+      const whole = await talkOf(page);
+      await openByLink(page, "https://example.com/while-reading");
+      const beside = await talkOf(page);
+      await page.evaluate(() => closeTab(tabs.findLast((tab) => tab.kind === "browser").id));
+      await settled(page);
+      const back = await talkOf(page);
+      await page.evaluate(() => openTermTab({ placement: "tab" }));
+      await settled(page);
+      await openByLink(page, "https://example.com/from-another-tab");
+      await page.evaluate((id) => document.querySelector(`.tab[data-tab="${CSS.escape(id)}"]`).click(), talk);
+      await settled(page);
+      const returned = await talkOf(page);
+      const side = await page.evaluate(() => tabs.findLast((one) => one.kind === "browser").pane);
+      await dragTab(page, talk, side);
+      const taken = await talkOf(page);
+      const went = beside.groups === 2 && beside.wide < whole.wide && back.groups === 1 && returned.groups === 2
+        && await page.evaluate(({ side, talk }) => activeTabIn(side).id === talk, { side, talk });
+      const same = wheel === 0 ? (at) => at.toFoot <= 2
+        : (at) => at.toFoot > 500 && at.row === whole.row && at.part === whole.part && Math.abs(at.under - whole.under) <= 2;
+      const steps = { whole, beside, back, returned, taken };
+      const lost = Object.keys(steps).filter((step) => !same(steps[step]));
+      ok(`a conversation ${reader} stays there: the stage divides, folds back, divides behind another tab, and its tab goes to the other side`,
+        went && lost.length === 0 && (!(pinned || live) || whole.part > 5), JSON.stringify({ lost, went, ...steps }));
+      ok(`a conversation ${reader} raises no page errors across a division`, faults.length === 0, faults.join("\n"));
+    } finally { await page.close(); }
+  }
+}
+
 export async function testBrowserBeside(browser, origin, ok) {
+  await testPickedWorkBrowser(browser, origin, ok);
+  await testFoldedWorkBrowsers(browser, origin, ok);
+  await testDividedStageKeepsItsPages(browser, origin, ok);
+  await testDividedStageKeepsReading(browser, origin, ok);
+  await testDividedStageKeepsTheGlance(browser, origin, ok);
   let narrowStage = null;
   {
     const { page, faults } = await standWindow(browser, origin, DEFAULT_WINDOW);

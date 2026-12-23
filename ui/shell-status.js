@@ -4974,7 +4974,7 @@ function buildTabNode(tab, group) {
   node.querySelector(".tab-kind").innerHTML = icon(
     tab.kind === "file" && tab.path ? fileTypeIcon(tab.path) : (TAB_GLYPH[tab.kind] ?? "terminal"),
   );
-  node.addEventListener("click", () => setActiveTab(id));
+  node.addEventListener("click", () => pickTab(id));
   // Double-clicking the tab keeps it: Orca's `onMakePermanent`, on the
   // label's own double-click (EditorPanel-C3Tfktqz.js:610).
   node.addEventListener("dblclick", () => keepTab(owner()));
@@ -5003,7 +5003,7 @@ function buildTabNode(tab, group) {
   node.addEventListener("keydown", (event) => {
     if (event.key !== "Enter" && event.key !== " ") return;
     event.preventDefault();
-    setActiveTab(id);
+    pickTab(id);
   });
   // The keyboard's way to the same menu. Orca's rows answer the menu key
   // too, and a menu only the mouse can raise is the gap the worktree list
@@ -5160,7 +5160,7 @@ function paintTabNode(node, tab) {
   // never a rebuild. Swapped only when the answer changes, so a render is
   // not a refetch and the node under the pointer holds still.
   const wearing = node.querySelector(".tab-kind");
-  const slug = lead === null ? null : termAgentSlug(lead);
+  const slug = lead === null ? tab.worker?.agent ?? null : termAgentSlug(lead);
   // Keyed by the agent AND the domain its mark comes from. A pane resumed at
   // boot is painted before the catalog has answered, so the first face is the
   // letter tile with no domain to fetch — and a key of the slug alone would
@@ -5381,7 +5381,7 @@ function tabMenuRows(pane, group, opener) {
     choice: true,
     checked: tab.id === pane.frontTabId,
     label: tabLabel(tab),
-    run: () => setActiveTab(tab.id),
+    run: () => pickTab(tab.id),
   }));
   rows.push({ separator: true }, {
     label: t("terminal.new", "새 터미널"),
@@ -5801,9 +5801,12 @@ function keepTab(tab) {
 /* Which tab kinds share the one preview slot. Orca's editor family — editor,
  * diff, conflict-review, check-details — replace each other's preview and
  * nothing else's (`canReplacePreviewContentType`, I18nProvider:57448); ours is
- * the document family the stage draws. */
+ * the document family the stage draws. A helper's pages are a family of their
+ * own: looking at a second helper never takes the file being glanced at. The
+ * family's name, or null for a kind that is never a glance. */
 function previewReplaceable(kind) {
-  return kind === "file" || kind === "diff" || kind === "image";
+  if (kind === "worker") return "helper";
+  return kind === "file" || kind === "diff" || kind === "image" ? "document" : null;
 }
 
 /* Tabs opened in one restore loop paint the strip, stage and watch list once,
@@ -5832,6 +5835,7 @@ function batchTabOpens(open) {
 function openTab(tab, { focus = true, before = null } = {}) {
   const owned = { worktree: activeWorktreePath, ...tab };
   const held = tabs.find((existing) => existing.id === owned.id);
+  let glanced;
   // A tab opened without a leaf named lands in the one being looked at, which
   // is what "open this next to what I am reading" means.
   if (held) {
@@ -5847,19 +5851,17 @@ function openTab(tab, { focus = true, before = null } = {}) {
     Object.assign(held, owned);
     held.preview = staying;
   } else {
-    // One glance at a time: a new preview takes the seat the old one held,
-    // rather than a row of tabs nobody asked to keep (I18nProvider:57610).
-    // Safe to drop silently — a preview with typing in it stopped being a
-    // preview at the first keystroke, so what goes has nothing to lose.
-    if (owned.preview && previewReplaceable(owned.kind)) {
-      const glanced = tabs.find(
+    // One glance at a time: a new preview takes the seat the old one held —
+    // its side of the stage with it — rather than a row of tabs nobody asked
+    // to keep (I18nProvider:57610).
+    glanced = owned.preview && previewReplaceable(owned.kind)
+      ? tabs.find(
         (existing) =>
           existing.preview &&
           existing.worktree === owned.worktree &&
-          previewReplaceable(existing.kind),
-      );
-      if (glanced) dropTab(glanced.id);
-    }
+          previewReplaceable(existing.kind) === previewReplaceable(owned.kind),
+      )
+      : undefined;
     // The leaf a tab is born into is a leaf of the tree IN FRONT — and the
     // tree in front belongs to the active checkout. A tab opened for another
     // checkout (an orchestration worker seated by `term:worker` while the
@@ -5868,7 +5870,7 @@ function openTab(tab, { focus = true, before = null } = {}) {
     // holds is listed by the sidebar (which reads `tabs`) and drawn by
     // nothing (the strip and the stage read the group). Every tree has
     // group 0 — it is the chassis that never folds — so that is home.
-    const pane = owned.worktree === activeWorktreePath ? focusedPane : 0;
+    const pane = glanced?.pane ?? (owned.worktree === activeWorktreePath ? focusedPane : 0);
     if (before) tabs.splice(tabs.indexOf(before), 0, { pane, ...owned });
     else tabs.push({ pane, ...owned });
   }
@@ -5884,6 +5886,15 @@ function openTab(tab, { focus = true, before = null } = {}) {
       renderTabs();
       updateStage();
     }
+  }
+  // The old glance goes once the new one is in front: a side holding nothing
+  // else would fold, and the tab behind would come forward on the way and
+  // count as seen. Safe to drop silently — a preview with typing in it stopped
+  // being a preview at the first keystroke, so what goes has nothing to lose.
+  if (glanced) {
+    if (glanced.kind === "worker") keepHelperRun(glanced);
+    dropTab(glanced.id);
+    renderTabs();
   }
   if (!batch) syncWatchedFiles();
   // A terminal tab being born is a layout change too — `renderPanes` ran
@@ -7086,7 +7097,9 @@ function hostOf(tab) {
 
 function activeTabIn(index) {
   const held = paneTabs(index);
-  return held.find((tab) => tab.id === activeTabId) ?? held[held.length - 1] ?? null;
+  // Working in one side of a divided stage does not turn the other's page: it stays on the tab last looked at there.
+  const front = held.some((tab) => tab.id === activeTabId) ? activeTabId : pickNextActiveTab(held, index, null);
+  return held.find((tab) => tab.id === front) ?? null;
 }
 
 /* What went wrong with nothing on the stage to put it on, or `null`.
@@ -7170,9 +7183,11 @@ function updateStage() {
     standStageSurface(host, on !== undefined);
     // A surface follows its tab into the leaf that holds it. Moving the node
     // rather than drawing a second one is what keeps a terminal's scrollback
-    // and a file's scroll position across a split.
+    // across a split; how far its boxes are scrolled is `holdScroll`'s.
     if (on && host.parentElement !== groupOf(on.group).el) {
+      const putBack = holdScroll([host]);
       groupOf(on.group).el.appendChild(host);
+      putBack();
     }
   }
 

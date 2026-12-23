@@ -3427,16 +3427,16 @@ fn the_review_door_asks_a_ladder_before_it_opens() {
         "the ladder is not reachable from the window"
     );
 
-    // The face: the ladder decides it, and two reasons take the door away
+    // The face: the ladder decides it, and three reasons take the door away
     // rather than disabling it.
     let face = block_after(window, "function scmPrDoorFace() {");
     assert!(
         face.contains(
             "if (scmReviewNow() || reason === \"existing_review\" || reason === \
-             \"unsupported_provider\") {"
+             \"unsupported_provider\" || reason === \"default_branch\") {"
         ) && face.contains("return { hidden: true, disabled: true, tip: \"\" };"),
-        "the door stopped standing down for a review it cannot add to, or \
-         a remote it cannot reach:\n{face}"
+        "the door stopped standing down for a review it cannot add to, \
+         a remote it cannot reach, or a default branch that makes none:\n{face}"
     );
     assert!(
         face.contains("disabled: !PR_CLICKABLE_BLOCKS.includes(reason),"),
@@ -3451,7 +3451,6 @@ fn the_review_door_asks_a_ladder_before_it_opens() {
         .expect("`PR_CLICKABLE_BLOCKS` is gone from ui/shell.js");
     for actionable in [
         "dirty",
-        "default_branch",
         "no_upstream",
         "needs_push",
         "needs_sync",
@@ -3463,7 +3462,12 @@ fn the_review_door_asks_a_ladder_before_it_opens() {
              pressable:\n{clickable}"
         );
     }
-    for hard in ["detached_head", "existing_review", "unsupported_provider"] {
+    for hard in [
+        "detached_head",
+        "existing_review",
+        "unsupported_provider",
+        "default_branch",
+    ] {
         assert!(
             !clickable.contains(hard),
             "`{hard}` has no inline next step, so its door must not invite \

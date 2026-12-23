@@ -419,7 +419,6 @@ registerI18nCatalog("en", {
     "scm.health.stack": "Related PRs",
     "scm.health.unreadable": "Could not read SCM integration health",
     "scm.health.degraded": "SCM automatic checks delayed",
-    "scm.health.healthy": "SCM automatic checks healthy",
     "scm.health.never": "No record",
     "scm.health.lastSuccess": "Last success {{at}}",
     "scm.health.failures": "{{count}} consecutive failures",
