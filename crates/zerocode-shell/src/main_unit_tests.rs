@@ -34352,7 +34352,7 @@ mod browser_look_settle_pin {
         BROWSER_MARK_HELPERS, BROWSER_MARKS_BODY, BROWSER_NEW_TAB_WAIT, BROWSER_OBSERVE_HELPERS,
         BROWSER_REMEASURE_BODY, BROWSER_SAME_LINE, BROWSER_SETTLE_BODY, BrowserLook, CLICK_SAID,
         CLICK_SAID_KEY, HeldSettle, PAGE_SEND_FAILED, PAGE_TIMED_OUT, SettleReport, Unread,
-        act_undone, arrive_with, held_refusal, hold_settle, input_report, input_said, last_act,
+        leave_unread, arrive_with, held_refusal, hold_settle, input_report, input_said, last_act,
         look_after_held_settle, look_after_press, look_of, marks_json, marks_lines, note_act,
         note_new_tab, page_failure, pressed_rect, read_parsed, settle_held, settle_later_json,
         settle_with, shown, stand_while, take_held_settle, take_new_tabs, unread_since,
@@ -34699,23 +34699,23 @@ mod browser_look_settle_pin {
         let tab = "browser-undone";
         let stands = || (last_act(tab), unread_since(tab), unseen_since(tab));
         let held = (None, Some(Unread::Left), Some(Unread::Left));
-        act_undone(tab);
+        leave_unread(tab);
         assert_eq!(stands(), held, "nothing is on its way, and nothing was done");
         tokio::time::advance(Duration::from_secs(60)).await;
         assert_eq!(stands(), held, "a wait shows no page");
         shown(tab);
         tokio::time::advance(BROWSER_SAME_LINE).await;
         assert_eq!(stands(), (None, None, None), "its agent has looked");
-        act_undone(tab);
+        leave_unread(tab);
         assert_eq!(stands(), held, "and was refused again");
 
         // Behind an act that stands unread nothing is shown by a refusal, and
         // the page those wrote in is no longer the one the next was written for.
         note_act(tab, (5, 5), Unread::Written);
-        act_undone(tab);
+        leave_unread(tab);
         assert_eq!(unread_since(tab), Some(Unread::Left));
         note_act(tab, (9, 9), Unread::Leaving);
-        act_undone(tab);
+        leave_unread(tab);
         assert_eq!((last_act(tab), unread_since(tab)), (Some((9, 9)), Some(Unread::Leaving)));
 
         let door = block_after(shipped_backend(), "async fn answer_browser_command(");

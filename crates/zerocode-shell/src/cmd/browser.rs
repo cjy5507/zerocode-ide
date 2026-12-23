@@ -3488,7 +3488,8 @@ pub(crate) fn find_tally(answer: &serde_json::Value) -> Option<serde_json::Value
 const BROWSER_COUNT_BODY: &str = r#"
 const fold = (words) => String(words || "").replace(/\s+/g, " ").toLowerCase();
 const asked = fold(request.text).trim();
-const count = asked ? zcShown(document.body || document.documentElement).reduce((sum, text) => sum + fold(text).split(asked).length - 1, 0) : 0;
+let count = 0;
+if (asked) for (const text of zcShown(document.body || document.documentElement)) count += fold(text).split(asked).length - 1;
 return zcEncode({ ok: true, value: { count, index: 0 } });
 "#;
 
@@ -6454,20 +6455,19 @@ pub(crate) fn shown(label: &str) {
     }
 }
 
-/// An act on the tab was refused with nothing sent. What its line goes on with
-/// (`a; b; c`) was written as if it had been done.
-pub(crate) fn act_undone(label: &str) {
-    let now = tokio::time::Instant::now();
+/// The page is no longer the one its agent read, or not the one it wrote its
+/// line for (`a; b; c`): an act on the tab was refused, or done in part, or was
+/// of a kind that no look waits for.
+pub(crate) fn leave_unread(label: &str) {
     let mut tabs = acts_on_tabs();
     let acts = tabs.entry(label.to_string()).or_insert(Acts {
         last: None,
         unread: Unread::Left,
-        shown: Some(now),
+        shown: None,
     });
-    if acts.unread == Unread::Written {
+    if acts.shown.take().is_some() || acts.unread == Unread::Written {
         acts.unread = Unread::Left;
     }
-    acts.shown = acts.shown.map(|_| now);
 }
 
 /// The tabs that each tab's page has opened, until an answer there names them.

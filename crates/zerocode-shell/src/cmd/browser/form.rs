@@ -1435,7 +1435,7 @@ const read = zcFormFields(request);
 const wordless = new Map();
 for (const el of zcRoots().flatMap((root) => [...root.querySelectorAll(request.markable.join(","))])) {
   if (/^(textbox|combobox|searchbox|checkbox|radio)$/.test(zcMarkRole(el)) || zcKey(el.innerText)) continue;
-  if (el.matches("textarea, select, input:not([type=button], [type=submit], [type=reset], [type=image])")) continue;
+  if (el.matches("textarea, select, input:not([type=button], [type=submit], [type=reset], [type=image], [type=checkbox], [type=radio])")) continue;
   const name = zcWords(zcMarkName(el), request.labelCap);
   if (zcKey(name) && zcInReach(el)) wordless.set(name, (wordless.get(name) || 0) + 1);
 }

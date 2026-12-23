@@ -194,8 +194,12 @@ fn validate_saved_values(
         if policy.credential {
             return Err(refused(line + 1, step.n));
         }
-        let argv =
+        let mut argv =
             privacy::normalized(&step.tool, &step.argv).map_err(|_| refused(line + 1, step.n))?;
+        if step.tool == RecipeTool::Computer.as_str() {
+            // What the recipe leaves out of the line is not saved with it.
+            argv = recipe_saved_step(&argv, None).0;
+        }
         let inputs = privacy::value_positions(&step.tool, &argv);
         if argv.iter().enumerate().any(|(index, word)| {
             index > 0

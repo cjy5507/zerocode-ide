@@ -11215,11 +11215,11 @@ pub(super) async fn answer_browser_command(
     });
     let chained = acts_on.and_then(|label| cmd::browser::unread_since(label));
     let unseen = acts_on.and_then(|label| cmd::browser::unseen_since(label));
-    let undone = |refused: zerocode_hookd::TeamAnswer| {
+    let undone = |answer: zerocode_hookd::TeamAnswer| {
         if let Some(label) = acts_on {
-            cmd::browser::act_undone(label);
+            cmd::browser::leave_unread(label);
         }
-        refused
+        answer
     };
     if zerocode_core::agent_browser::presses_by_name(argv)
         && let Some(refused) = look_for_name(app, argv, pane, expected_revision).await
@@ -11393,10 +11393,10 @@ pub(super) async fn answer_browser_command(
             name_new_tabs(&mut answer, &cmd::browser::take_new_tabs(label, stands));
         }
     }
-    let unsent = answer.exit_code != 0 && dispatched == crate::browser_workspace::Dispatch::NotSent;
-    if unsent {
+    if answer.exit_code != 0 || !zerocode_core::agent_browser::sets_off(verb) {
         answer = undone(answer);
     }
+    let unsent = answer.exit_code != 0 && dispatched == crate::browser_workspace::Dispatch::NotSent;
     // Refused with nothing sent, it stops its chain, and the read at the end is
     // never sent: the page is shown here. An answer asked for as JSON stays one.
     if chained.is_some()
