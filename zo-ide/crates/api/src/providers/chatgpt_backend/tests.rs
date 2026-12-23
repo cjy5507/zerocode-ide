@@ -174,6 +174,15 @@ fn cache_scope_pins_across_client_rebuilds() {
     // An empty scope is "no scope", not a shared "" bucket.
     let empty = super::ChatGptBackendClient::new("t", None).with_cache_scope("");
     assert_eq!(empty.pinned_cache_scope(), None);
+
+    // A request beside the turn reads what the turn sent under that key, over
+    // a session and a connection of its own.
+    for client in [first, bare] {
+        let beside = client.beside_turn();
+        assert_eq!(beside.cache_scope(), client.cache_scope());
+        assert_ne!(beside.session_id, client.session_id);
+        assert!(!std::sync::Arc::ptr_eq(&beside.held, &client.held));
+    }
 }
 
 /// Two conversation streams sharing one session id (a fanout spawn re-stamps

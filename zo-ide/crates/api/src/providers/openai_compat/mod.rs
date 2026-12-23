@@ -736,6 +736,13 @@ impl OpenAiCompatClient {
         self
     }
 
+    /// This client for a request that runs beside the turn's own; it holds
+    /// nothing of a conversation. `None` for a server on this machine, which
+    /// answers one request at a time.
+    pub(crate) fn beside_turn(&self) -> Option<Self> {
+        (!super::is_on_this_machine(&self.base_url)).then(|| self.clone())
+    }
+
     #[must_use]
     pub fn with_retry_policy(
         mut self,

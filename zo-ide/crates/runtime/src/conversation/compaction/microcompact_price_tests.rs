@@ -7,6 +7,7 @@
 //! hours on this machine (2026-10-27/28, Opus 5.5) 69 firings re-wrote 13.35M
 //! tokens to clear 2.79M.
 
+use super::super::summary_ahead::SummaryAhead;
 use super::super::{ApiClient, ApiRequest, AssistantEvent, ConversationRuntime, RuntimeError, StaticToolExecutor};
 use super::{
     MicrocompactPricing, MICROCOMPACT_KEEP_RECENT_RESULTS, MICROCOMPACT_KEEP_RECENT_RESULTS_LARGE_WINDOW,
@@ -197,6 +198,23 @@ fn an_unpriced_model_keeps_the_token_rule() {
     let threshold = runtime.microcompact_input_tokens_threshold();
     let fired = runtime.maybe_microcompact_for_tokens(threshold);
     assert!(fired.is_some(), "the token rule takes this trim on an unpriced model");
+}
+
+/// The trim the token rule takes above is not run while the next compaction's
+/// summary is on its way: that compaction rewrites the conversation anyway.
+#[tokio::test]
+async fn nothing_is_trimmed_while_a_summary_is_on_its_way() {
+    let _env = crate::test_env_lock();
+    let mut runtime = runtime_on("acme-coder-1");
+    tool_loop(&mut runtime, 30 + MICROCOMPACT_KEEP_RECENT_RESULTS_LARGE_WINDOW, 4_000);
+    let newest_answer = runtime.session.messages.len() - 2;
+    let writing = tokio::spawn(std::future::pending());
+    runtime.summary_ahead = Some(SummaryAhead::of(&runtime.session, newest_answer, writing));
+
+    let threshold = runtime.microcompact_input_tokens_threshold();
+    let fired = runtime.maybe_microcompact_for_tokens(threshold);
+
+    assert!(fired.is_none(), "a trim ran under a summary that is being written: {fired:?}");
 }
 
 /// The prices never stand between a request and the provider's ceiling: at

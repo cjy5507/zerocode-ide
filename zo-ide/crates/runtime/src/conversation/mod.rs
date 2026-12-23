@@ -26,6 +26,7 @@ mod guarded_tool;
 mod step_effort;
 mod streaming;
 mod streaming_turn;
+mod summary_ahead;
 mod team_inbox;
 mod tool;
 mod tool_call_salvage;
@@ -993,6 +994,8 @@ pub struct ConversationRuntime<C, T> {
     /// and whether the turn has compacted for it. Reset when a turn starts and
     /// read by `assemble_request`.
     overflow_recovery: overflow_recovery::OverflowRecovery,
+    /// The next compaction's summary, written while the turn goes on.
+    summary_ahead: Option<summary_ahead::SummaryAhead>,
     /// One-shot latch for the pre-compaction early-warning line. `true` once the
     /// heads-up ("Context nearing auto-compaction — threshold M%…") has surfaced for the
     /// current context segment, so it fires exactly once as the session climbs
@@ -2129,6 +2132,7 @@ where
             spec_literal_autopatch_enabled: feature_config.spec_literal_autopatch_enabled(),
             state_distill_deferred_precompaction: false,
             overflow_recovery: overflow_recovery::OverflowRecovery::default(),
+            summary_ahead: None,
             precompaction_warned: false,
             steering: Arc::new(Mutex::new(Vec::new())),
             window_notices: WindowNotices::default(),

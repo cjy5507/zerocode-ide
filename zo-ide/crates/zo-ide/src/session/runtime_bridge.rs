@@ -376,6 +376,7 @@ pub fn split_system_with_identity(system_text: &str) -> Vec<api::SystemBlock> {
 ///    [`AnthropicStream::parse_source_with_events`] so the same SSE
 ///    pass populates both the TUI `render_tx` channel and the
 ///    `AssistantEvent` bookkeeping the runtime needs.
+#[derive(Clone)]
 pub struct LiveAsyncApiClient {
     client: ProviderClient,
     model: String,
@@ -623,6 +624,17 @@ impl AsyncApiClient for LiveAsyncApiClient {
     /// The URL this client posts a turn to (t-57512); see `destination_of`.
     fn destination(&self) -> Option<String> {
         destination_of(&self.client, api::cloud_gateway_active)
+    }
+
+    /// Nobody watches the request it sends: it holds for no login, and the
+    /// effort shown stays the turn's.
+    fn beside_turn(&self) -> Option<Arc<dyn AsyncApiClient>> {
+        Some(Arc::new(Self {
+            client: self.client.beside_turn()?,
+            attendance: Some(runtime::Attendance::Unattended),
+            active_effort_tx: None,
+            ..self.clone()
+        }))
     }
 }
 

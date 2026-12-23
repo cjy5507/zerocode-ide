@@ -1279,6 +1279,12 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         self.context_window_for_guards().saturating_mul(95) / 100
     }
 
+    /// Whether one more request can go out before the conversation shrinks.
+    fn next_request_fits(&self) -> bool {
+        !self.request_reaches_hard_context_ceiling(self.preflight_context_tokens())
+            && self.ensure_request_context_budget(&[]).is_ok()
+    }
+
     fn request_would_exceed_context_window(&self, context_tokens: u64) -> bool {
         let window = self.context_window_for_guards();
         window > 0 && context_tokens > window
@@ -1459,6 +1465,11 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
             return None;
         }
         if std::env::var_os("ZO_DISABLE_MICROCOMPACT").is_some() {
+            return None;
+        }
+        // The compaction a summary is on its way for rewrites everything a
+        // trim would clear, and the summary read these messages whole.
+        if self.has_summary_ahead() {
             return None;
         }
         let micro_threshold = self.microcompact_input_tokens_threshold();
@@ -2354,7 +2365,16 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         render_tx: &mpsc::Sender<RenderBlock>,
         id_gen: &BlockIdGen,
     ) -> Option<AutoCompactionEvent> {
-        let config = self.auto_compaction_config_if_ready()?;
+        let due = self.auto_compaction_config_if_ready();
+        // While the next request still fits, the turn does not stop for a
+        // summary that is being written beside it.
+        if (due.is_some() || self.nears_auto_compaction())
+            && self.next_request_fits()
+            && self.summarize_beside_turn(id_gen)
+        {
+            return None;
+        }
+        let config = due?;
         if self.ensure_request_context_budget(&[]).is_err() {
             self.compact_streaming_for_cause(config, render_tx, id_gen, AutoCompactCause::Overflow).await
         } else {
@@ -2378,6 +2398,9 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         id_gen: &BlockIdGen,
     ) -> Option<AutoCompactionEvent> {
         let config = self.auto_compaction_config_if_preflight_ready()?;
+        if self.next_request_fits() && self.first_request_goes_before_compaction() {
+            return None;
+        }
         if self.ensure_request_context_budget(&[]).is_err() {
             self.compact_streaming_for_cause(config, render_tx, id_gen, AutoCompactCause::Overflow).await
         } else {
@@ -2394,7 +2417,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
     /// (minutes) only to land on the local summarizer regardless. The window is
     /// dropped naturally at turn start (`begin_turn_quota_fallback`), so this
     /// self-heals once the rate limit lifts.
-    fn compaction_provider_rate_limited(&self) -> bool {
+    pub(super) fn compaction_provider_rate_limited(&self) -> bool {
         self.quota_dry_until
             .is_some_and(|until| std::time::Instant::now() < until)
     }
@@ -2626,7 +2649,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
     /// back to the deterministic, non-fabricating [`LocalSummarizer`]. The check
     /// is conservative (trips only on egregious fabrication), so a faithful
     /// summary passes through unchanged.
-    fn faithful_summary_or_local(raw_summary: String, plan: &CompactionPlan) -> String {
+    pub(super) fn faithful_summary_or_local(raw_summary: String, plan: &CompactionPlan) -> String {
         let evicted = plan.live_messages();
         if summary_fabricates_identifiers(&raw_summary, evicted, plan.existing_anchor.as_ref()) {
             LocalSummarizer.summarize(evicted)
@@ -2643,6 +2666,12 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         focus: Option<&str>,
         progress: Option<&mpsc::Sender<RenderBlock>>,
     ) -> (CompactionResult, Option<LocalSummary>) {
+        // A summary written beside the turn knew of no focus.
+        if focus.is_none() {
+            if let Some(result) = self.compact_with_summary_ahead().await {
+                return (result, None);
+            }
+        }
         // See [`Self::compaction_provider_rate_limited`]: skip the doomed API
         // round-trip while the provider is walled and compact locally at once.
         if self.compaction_provider_rate_limited() {
@@ -2861,7 +2890,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
 /// text is only counted; how the request stands — its phases and the
 /// provider's notices — goes on to `progress`, as a turn request's does.
 /// The whole wait ends at [`COMPACTION_SUMMARY_DEADLINE`].
-async fn request_compaction_summary_async(
+pub(super) async fn request_compaction_summary_async(
     async_client: &Arc<dyn AsyncApiClient>,
     request: ApiRequest,
     id_gen: &BlockIdGen,

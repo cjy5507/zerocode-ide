@@ -1081,6 +1081,17 @@ impl PromptCache {
     /// last real one; but the entry now lives from this moment, so the
     /// expiry window the next request is judged by starts here.
     pub fn record_refresh(&self, request: &MessageRequest, usage: &Usage) {
+        self.record_off_turn(request, usage, |row| row.refresh = true);
+    }
+
+    /// Record a request that ran beside the turn's own
+    /// ([`RequestLedgerRow::beside_turn`]), by the rules of a refresh: it
+    /// read, and so kept alive, the prefix the turn's next request reads.
+    pub(crate) fn record_beside_turn(&self, request: &MessageRequest, usage: &Usage) {
+        self.record_off_turn(request, usage, |row| row.beside_turn = true);
+    }
+
+    fn record_off_turn(&self, request: &MessageRequest, usage: &Usage, mark: fn(&mut RequestLedgerRow)) {
         let mut inner = self.lock();
         if let Some(previous) = inner.previous.as_mut() {
             previous.observed_at_unix_secs = now_unix_secs();
@@ -1096,7 +1107,7 @@ impl PromptCache {
             false,
             MarkerColumns::default().with_sent(sent.unwrap_or_default()),
         );
-        row.refresh = true;
+        mark(&mut row);
         append_request_row(&inner.paths, &row);
     }
 
@@ -2808,6 +2819,11 @@ pub struct RequestLedgerRow {
     /// other row.
     #[serde(default, skip_serializing_if = "is_false")]
     pub refresh: bool,
+    /// A request that ran beside the turn's own: the summary of the next
+    /// compaction, written while the turn goes on. Billed like any request;
+    /// absent on every other row.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub beside_turn: bool,
     /// The prefix every `cache_control` marker closed, as the client SENT it:
     /// `<at>:<bytes>:<hash>` in the provider's cache order, `at` being `s<i>`
     /// for system block `i` or `m<i>` for message `i` of the body sent (after
@@ -3251,6 +3267,7 @@ fn request_ledger_row(
         effort: request_effort_label(request),
         sent_effort: markers.sent.sent_effort,
         refresh: false,
+        beside_turn: false,
         prefix_hashes: markers.sent.prefix_hashes,
         prefix_changed_at: markers.sent.prefix_changed_at,
         prefix_hash_us: markers.sent.prefix_hash_us,
@@ -4349,6 +4366,28 @@ mod tests {
         assert!(!event.reason.contains("TTL"), "{}", event.reason);
     }
 
+    /// The next compaction's summary, written while the turn goes on, is a
+    /// request of its own between two of the turn's. Its row says so, and the
+    /// turn's next request is still compared with the turn's last one: it
+    /// added a message and read what that one wrote.
+    #[test]
+    fn a_request_beside_the_turn_is_a_marked_row_and_no_step_of_the_conversation() {
+        let _env = test_env_lock();
+        let home = CacheHome::new("beside-turn-row");
+        let cache = PromptCache::new(home.session.clone());
+        let _ = cache.record_usage(&sample_request_with_messages(&["a", "b"]), &plain_usage(0, 50_000, 2));
+
+        let summary = sample_request_with_messages(&["a", "b", "summarize"]);
+        cache.record_beside_turn(&summary, &plain_usage(0, 50_000, 900));
+        let record = cache.record_usage(&sample_request_with_messages(&["a", "b", "c"]), &plain_usage(0, 50_000, 2));
+
+        let rows = home.requests();
+        assert_eq!(rows.iter().map(|row| row.beside_turn).collect::<Vec<_>>(), vec![false, true, false], "{rows:?}");
+        assert_eq!((rows[1].input_uncached, rows[1].cache_read), (900, 50_000), "the row keeps what it cost");
+        assert!(record.cache_break.is_none(), "{:?}", record.cache_break);
+        assert_eq!(record.stats.last_first_divergence_index, None, "the turn only appended");
+    }
+
     /// A refresh still on the wire when the person sends the next request:
     /// the request's deposit replaces the refresh's, and the refresh's answer
     /// must not take it away on its way to finding nothing of its own
@@ -4926,9 +4965,11 @@ mod tests {
             // What the client sent is a level, never a budget, and the
             // longest level Anthropic accepts is `medium`.
             sent_effort: "medium".to_string(),
-            // A refresh row carries the flag but nothing a turn adds — no
-            // output, no movement, no drop — so it stays far under this.
+            // A refresh, or a request beside the turn, carries its flag but
+            // nothing only a turn adds — no movement, no drop — so it stays
+            // far under this.
             refresh: false,
+            beside_turn: false,
             // The request-parameter line (parameters up to 10 KB) and the
             // same four markers, prefixes up to 10 MB, with a change named
             // and the server's two longest transformation kinds.

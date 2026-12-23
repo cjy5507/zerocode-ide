@@ -1831,6 +1831,19 @@ impl ChatGptBackendClient {
         self.cache_scope.as_deref().unwrap_or(&self.session_id)
     }
 
+    /// A copy of this client for a request that runs beside the turn's own:
+    /// this client's cache scope, so it reads the prefix the turn sent, and a
+    /// wire session and a connection slot of its own, so the turn's next
+    /// request still finds the connection it continues on.
+    pub(crate) fn beside_turn(&self) -> Self {
+        Self {
+            session_id: random_session_id(),
+            cache_scope: Some(self.cache_scope().to_string()),
+            held: HeldSlot::default(),
+            ..self.clone()
+        }
+    }
+
     /// The pinned host cache scope, if any — used to carry the scope across
     /// client rebuilds (401 recovery reconstructs the client from scratch).
     #[must_use]

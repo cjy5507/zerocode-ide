@@ -1653,6 +1653,19 @@ fn tuned_http_client() -> reqwest::Client {
     tuned_http_builder().build().unwrap_or_else(|_| reqwest::Client::new())
 }
 
+/// Whether `base_url` names a server on this machine.
+pub(crate) fn is_on_this_machine(base_url: &str) -> bool {
+    reqwest::Url::parse(base_url)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_string))
+        .is_some_and(|host| {
+            host.eq_ignore_ascii_case("localhost")
+                || host
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|addr| addr.is_loopback())
+        })
+}
+
 /// The shared tuning, unbuilt: what the System One wire's socket builds its
 /// own clients from (t-13199), and a test the same client with one more
 /// setting.
