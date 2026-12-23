@@ -4404,10 +4404,12 @@ async fn e2e_a_helper_at_work_is_said_once_on_the_screen() {
 /// request: nothing splits it, asks about it or starts a helper of its own
 /// first. Whether the work is shared out is the model's to say, with the
 /// tools it has for it. The prompt is one `tools` reads as `Large` with
-/// lanes named in it.
+/// lanes named in it, and the difficulty judgment stands at its default,
+/// which this home otherwise turns off.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_a_broad_turn_reaches_the_model_with_its_first_request() {
     let layout = Layout::new();
+    layout.set_preference("smart", serde_json::json!({"autoClassifier": "probed"}));
     let service = ScriptedAnthropicService::text("### Migrated\n\n- one request was enough\n")
         .await
         .expect("start text script");
@@ -4722,6 +4724,41 @@ async fn e2e_a_person_is_answered_while_a_background_agent_works_and_its_result_
         1,
         "and once within that message"
     );
+}
+
+/// A model the person names in their own words runs the helper the main starts,
+/// and the main stays on its own: the name is in place before the turn's first
+/// request, so the spawn that request brings back already runs on it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_a_helper_runs_on_the_model_the_person_named() {
+    let plan = e2e::measure::Plan { child_steps: 1, child_sleep_secs: 0, ..e2e::measure::Plan::default() };
+    let layout = Layout::new();
+    let service = e2e::measure::MeasureService::start(plan)
+        .await
+        .expect("start the talk provider");
+    let args = ["--permission-mode", "danger-full-access", "--model", "opus"];
+    let mut run = pty(&layout, service.base_url(), &args);
+
+    run.wait_for(READY, TEST_TIMEOUT);
+    run.send(format!("{} build the board with sonnet\r", e2e::measure::TALK_DELEGATE).as_bytes())
+        .expect("send the task");
+    run.wait_for(e2e::measure::TALK_NOTED, TEST_TIMEOUT);
+    let recorded = service.recorded().await;
+    let _ = run.finish();
+
+    let models = |of_child: bool| -> std::collections::BTreeSet<String> {
+        recorded
+            .iter()
+            .filter(|row| row.opens_with(e2e::measure::TALK_CHILD) == of_child)
+            .map(|row| {
+                let body: serde_json::Value = serde_json::from_str(&row.body).expect("request body is JSON");
+                body["model"].as_str().unwrap_or_default().to_string()
+            })
+            .collect()
+    };
+    let (child, main) = (models(true), models(false));
+    assert!(!child.is_empty() && child.iter().all(|model| model.contains("sonnet")), "the helper: {child:?}");
+    assert!(!main.is_empty() && main.iter().all(|model| model.contains("opus")), "the main: {main:?}");
 }
 
 /// Esc while the main's own tool runs and its background agent works
