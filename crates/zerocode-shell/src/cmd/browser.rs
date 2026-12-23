@@ -6378,15 +6378,17 @@ struct Acts {
     /// What stands unread, until an answer shows the page.
     unread: Option<Unread>,
     /// What the rest of a line (`a; b; c`) was written without having read, and
-    /// when that line had its last answer.
-    line: Option<(Unread, tokio::time::Instant)>,
+    /// when that line had its last answer: none yet to the command that runs.
+    line: Option<(Unread, Option<tokio::time::Instant>)>,
 }
 
 impl Acts {
     /// What the line that a command coming now stands in has not read.
     fn in_line(&self) -> Option<Unread> {
         let (unread, answered) = self.line?;
-        (answered.elapsed() < BROWSER_SAME_LINE).then_some(unread)
+        answered
+            .is_none_or(|answered| answered.elapsed() < BROWSER_SAME_LINE)
+            .then_some(unread)
     }
 }
 
@@ -6433,12 +6435,14 @@ pub(crate) fn unseen_since(label: &str) -> Option<Unread> {
     acts.unread.max(acts.in_line())
 }
 
-/// A command inside a line, which goes on from its answer however long that
-/// took (a `wait`).
+/// A command inside a line, which stands while it runs and goes on from its
+/// answer, however long that took (a `wait`, a look at a slow page).
 pub(crate) struct OfLine(String);
 
 pub(crate) fn of_line(label: &str) -> Option<OfLine> {
-    noted(label)?.in_line()?;
+    let mut tabs = acts_on_tabs();
+    let acts = tabs.get_mut(label)?;
+    acts.line = Some((acts.in_line()?, None));
     Some(OfLine(label.to_string()))
 }
 
@@ -6447,7 +6451,7 @@ impl Drop for OfLine {
         if let Some(acts) = acts_on_tabs().get_mut(&self.0)
             && let Some((_, answered)) = &mut acts.line
         {
-            *answered = tokio::time::Instant::now();
+            *answered = Some(tokio::time::Instant::now());
         }
     }
 }
@@ -6472,7 +6476,7 @@ pub(crate) fn shown(label: &str) {
         && acts.last.is_none()
     {
         let unseen = acts.unread.take().max(acts.in_line());
-        acts.line = unseen.map(|unread| (unread, tokio::time::Instant::now()));
+        acts.line = unseen.map(|unread| (unread, Some(tokio::time::Instant::now())));
     }
 }
 
@@ -6482,7 +6486,7 @@ pub(crate) fn shown(label: &str) {
 pub(crate) fn line_unread(label: &str) {
     let mut tabs = acts_on_tabs();
     let acts = tabs.entry(label.to_string()).or_default();
-    acts.line = Some((Unread::Left, tokio::time::Instant::now()));
+    acts.line = Some((Unread::Left, Some(tokio::time::Instant::now())));
 }
 
 /// The tabs that each tab's page has opened, until an answer there names them.
