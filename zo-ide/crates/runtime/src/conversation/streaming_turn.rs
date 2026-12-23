@@ -542,14 +542,10 @@ fn network_wait_warn(host: &str, delay: Duration, waited: Duration, attempt: u32
 /// or refused TCP connect says yes; DNS failure, no route, or a probe that
 /// times out says no (this machine's stealth firewall drops a closed port's
 /// SYN rather than refusing it, so a timeout is the common "no" even for a
-/// live link to a dead port — the provider's port is never dead). An empty
-/// host — an error that named none — is answered optimistically after one
-/// backoff, so the re-run itself becomes the probe.
-async fn network_reaches(host: &str) -> bool {
-    network_reaches_port(host, 443).await
-}
-
-async fn network_reaches_port(host: &str, port: u16) -> bool {
+/// live link to a dead port — which is why `port` is the one the request was
+/// going to). An empty host — an error that named none — is answered
+/// optimistically after one backoff, so the re-run itself becomes the probe.
+async fn network_reaches(host: &str, port: u16) -> bool {
     if host.is_empty() {
         return true;
     }
@@ -2158,15 +2154,15 @@ where
                                 // 연결되면 자동으로 이어가야함", 2026-09-02). The
                                 // answer that was cut off restarts; nothing of it
                                 // ran, so nothing is done twice.
-                                if let Some(host) =
-                                    core_types::retry_signal::network_outage_host(&error.to_string())
+                                if let Some((host, port)) =
+                                    core_types::retry_signal::network_outage_address(&error.to_string())
                                 {
                                     if await_network_return(
                                         &self.hook_abort_signal,
                                         &render_tx,
                                         &id_gen,
                                         &host,
-                                        || network_reaches(&host),
+                                        || network_reaches(&host, port),
                                     )
                                     .await
                                     {
@@ -2310,15 +2306,15 @@ where
                                 // 연결되면 자동으로 이어가야함", 2026-09-02). The
                                 // answer that was cut off restarts; nothing of it
                                 // ran, so nothing is done twice.
-                                if let Some(host) =
-                                    core_types::retry_signal::network_outage_host(&error.to_string())
+                                if let Some((host, port)) =
+                                    core_types::retry_signal::network_outage_address(&error.to_string())
                                 {
                                     if await_network_return(
                                         &self.hook_abort_signal,
                                         &render_tx,
                                         &id_gen,
                                         &host,
-                                        || network_reaches(&host),
+                                        || network_reaches(&host, port),
                                     )
                                     .await
                                     {
@@ -4226,16 +4222,16 @@ mod network_wait_tests {
         // A port something listens on is a link that works.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let port = listener.local_addr().expect("addr").port();
-        assert!(super::network_reaches_port("127.0.0.1", port).await, "a listener is reachable");
+        assert!(super::network_reaches("127.0.0.1", port).await, "a listener is reachable");
         // A host that names nothing is answered optimistically: the re-run is
         // the probe then.
-        assert!(super::network_reaches("").await);
+        assert!(super::network_reaches("", 443).await);
         // A name that resolves to nothing is no link at all.
-        assert!(!super::network_reaches("nonexistent.invalid").await);
+        assert!(!super::network_reaches("nonexistent.invalid", 443).await);
         // RFC 5737 TEST-NET-1 is unroutable: the connect times out or the
         // local stack rejects it, and either is "no link".
         let started = std::time::Instant::now();
-        assert!(!super::network_reaches("192.0.2.1").await, "a black hole is not reachable");
+        assert!(!super::network_reaches("192.0.2.1", 443).await, "a black hole is not reachable");
         assert!(started.elapsed() <= super::NETWORK_PROBE_TIMEOUT + std::time::Duration::from_secs(2));
         drop(listener);
     }
