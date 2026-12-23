@@ -9491,6 +9491,13 @@ fn a_port_belongs_to_the_checkout_its_process_stands_in() {
         "a neighbouring path matched by bare prefix"
     );
     assert_eq!(owning_workspace("/elsewhere", &roots), None);
+
+    // An agent's own socket is not the project's server, wherever it stands:
+    // no number on the bar, and no button that ends the agent.
+    assert!(served_workspace("node", "/repo/src", &roots).is_some());
+    for agent in ["claude", "codex", "zo"] {
+        assert_eq!(served_workspace(agent, "/repo/src", &roots), None, "{agent}");
+    }
 }
 
 /// A diff over the ceiling is withheld before it is parsed, one file at
@@ -21618,11 +21625,28 @@ fn the_system_language_always_lands_somewhere_real() {
     );
 }
 
-/// The status bar reports what this process is holding.
+/// The status bar reports what this app is holding, what it started counted
+/// in: a window whose agents hold nine gigabytes said one and a half.
 ///
 /// Orca's does, and for an IDE running eight ptys it is a number worth
 /// glancing at. Resident size, because that is what a person means by
 /// "how much is it using" and what Activity Monitor shows.
+#[cfg(unix)]
+#[test]
+fn the_status_bar_counts_what_this_app_started() {
+    let mut child = crate::proc::quiet_command("sleep")
+        .arg("30")
+        .spawn()
+        .expect("a child");
+    let own = resource_usage::tree_memory(child.id());
+    let held = resource_usage::tree_memory(std::process::id());
+    child.kill().expect("the child ends");
+    child.wait().expect("the child is reaped");
+    let own = own.expect("the child holds something");
+    assert!(own > 0 && held.is_some_and(|held| held > own), "{own} of {held:?}");
+}
+
+/// And a plausible number of bytes, wherever it is asked.
 #[test]
 fn the_status_bar_reports_what_this_process_holds() {
     let held = process_memory();

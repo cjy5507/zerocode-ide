@@ -414,18 +414,24 @@ pub(crate) fn terminal_command_argv(state: State<'_, AppState>) -> Vec<String> {
 /// are drawn, and nothing says why the stage never filled. This session lost
 /// hours to exactly that. The window reports here instead, and the message
 /// lands in the same stderr as everything else the process says.
-/// How much memory this process is holding, in bytes.
+/// How much memory this app is holding, in bytes: itself and everything it
+/// started, the figure the opened manager totals. The closed segment said this
+/// process alone — 1.4 GB beside the manager's 9.2 (2026-12-24).
 ///
 /// Orca's status bar reports this and it is a real number rather than a
 /// decoration: an IDE holding eight ptys and eight agents is a process worth
-/// glancing at. Asked of the kernel directly — resident size is what a person
-/// means by "how much is it using", and it is what Activity Monitor shows.
+/// glancing at. Resident size is what a person means by "how much is it
+/// using", and it is what Activity Monitor shows.
 ///
 /// `0` where we cannot answer, which the window renders as nothing at all
-/// rather than as a wrong number.
+/// rather than as a wrong number. Windows answers for this process alone: its
+/// process table costs a PowerShell, and this is asked on a beat.
 #[tauri::command(async)]
 pub(crate) fn process_memory() -> u64 {
-    resident_bytes()
+    if cfg!(windows) {
+        return resident_bytes();
+    }
+    resource_usage::tree_memory(std::process::id()).unwrap_or_else(resident_bytes)
 }
 
 /// CPU and resident-memory usage for this application and every native child
@@ -536,7 +542,7 @@ pub(crate) fn listening_ports(state: State<'_, AppState>) -> PortScan {
         .map(|row| {
             let owner = cwds
                 .get(&row.pid)
-                .and_then(|cwd| owning_workspace(cwd, &roots));
+                .and_then(|cwd| served_workspace(&row.process, cwd, &roots));
             ListeningPort {
                 port: row.port,
                 connect_host: connect_host(&row.bind_host),
@@ -583,9 +589,10 @@ pub(crate) fn stop_workspace_port(
     from_the_main_webview(&webview)?;
     let raw = scan_listeners().ok_or_else(|| listeners_unread(std::env::consts::OS))?;
     let rows = parse_lsof_listeners(&raw);
-    if !rows.iter().any(|row| row.pid == pid && row.port == port) {
-        return Err("그 프로세스는 더 이상 그 포트를 듣지 않습니다".to_string());
-    }
+    let row = rows
+        .iter()
+        .find(|row| row.pid == pid && row.port == port)
+        .ok_or("그 프로세스는 더 이상 그 포트를 듣지 않습니다")?;
     let cwds = process_cwds(&[pid]);
     let cwd = cwds
         .get(&pid)
@@ -610,7 +617,7 @@ pub(crate) fn stop_workspace_port(
         })
         .unwrap_or_default();
     roots.sort_by_key(|(path, _)| std::cmp::Reverse(path.len()));
-    if owning_workspace(cwd, &roots).is_none() {
+    if served_workspace(&row.process, cwd, &roots).is_none() {
         return Err("이 프로젝트의 프로세스가 아닙니다".to_string());
     }
     #[cfg(unix)]

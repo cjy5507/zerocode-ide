@@ -342,6 +342,20 @@ pub(super) fn owning_workspace<'a>(
         .find(|(path, _)| cwd == path || cwd.starts_with(&format!("{path}/")))
 }
 
+/// The checkout whose server a listener is. An agent's own socket — how it talks to its editor, its hooks and its
+/// helpers — stands in a checkout too and is nobody's server: twenty of them were this project's ports on the bar, each
+/// with a button that ended the agent (2026-12-24).
+pub(super) fn served_workspace<'a>(
+    process: &str,
+    cwd: &str,
+    roots: &'a [(String, String)],
+) -> Option<&'a (String, String)> {
+    if zerocode_core::agent::agent_spec_by_process(process).is_some() {
+        return None;
+    }
+    owning_workspace(cwd, roots)
+}
+
 /// The window's black box.
 ///
 /// `eprintln!` reaches /dev/null the moment this app is launched by a watcher
