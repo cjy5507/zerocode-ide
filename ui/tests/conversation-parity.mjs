@@ -2272,6 +2272,26 @@ export async function testConversationShelf(browser, origin, ok) {
       await new Promise((done) => setTimeout(done, 50));
       seen.focusKept = door ? !focused.__shelved && document.activeElement === door : null;
       door?.blur();
+      // An answer of the watcher heard late: the row above the view was dressed, or the list grew wider, since it was measured.
+      list.scrollTop = list.scrollHeight / 2;
+      await frames(4);
+      await new Promise((done) => setTimeout(done, 150));
+      const { top } = list.getBoundingClientRect();
+      const read = rows().find((row) => row.getBoundingClientRect().bottom > top);
+      const above = rows().findLast((row) => row.getBoundingClientRect().bottom < top && row.classList.contains("is-assistant") && !row.__shelved && !row.hidden);
+      const late = (...said) => judgeShelf(list, said.map((isIntersecting) => ({ target: above, isIntersecting, rootBounds: { top: 0, height: 1 }, boundingClientRect: { height: 24, bottom: 0 } })));
+      const stood = [read.getBoundingClientRect().top, above.getBoundingClientRect().height];
+      const moved = () => [Math.abs(read.getBoundingClientRect().top - stood[0]), Math.abs(above.getBoundingClientRect().height - stood[1])].map(Math.round);
+      late(false, true);
+      const both = !above.__shelved;
+      late(false);
+      seen.late = { both, tall: Math.round(stood[1]), gone: Boolean(above.__shelved), left: moved() };
+      late(true);
+      await new Promise((done) => setTimeout(done, 200));
+      Object.assign(seen.late, { dressed: !above.__shelved, back: moved() });
+      list.scrollTop = list.scrollHeight;
+      await frames(4);
+      await new Promise((done) => setTimeout(done, 50));
       // A quiet poll writes nothing.
       const watch = new MutationObserver(() => {});
       watch.observe(list, { childList: true, subtree: true, characterData: true, attributes: true });
@@ -2298,6 +2318,11 @@ export async function testConversationShelf(browser, origin, ok) {
       "B1: a step the person opened, an answer holding the person's selection and an answer holding the keyboard's focus keep their bodies far from view; a quiet poll writes nothing",
       seen.openedKept === true && seen.selectionKept && seen.focusKept === true && seen.quiet === 0,
       JSON.stringify(seen),
+    );
+    ok(
+      "B1: a row judged by an answer that came late keeps the height it stands at now, going and coming back, so the reader's row never moves",
+      seen.late.tall > 60 && seen.late.both && seen.late.gone && seen.late.dressed && [...seen.late.left, ...seen.late.back].every((px) => px <= 1),
+      JSON.stringify(seen.late),
     );
     ok("B1: the shelf raised no page errors", faults.length === 0, faults.join("\n"));
   } finally {
