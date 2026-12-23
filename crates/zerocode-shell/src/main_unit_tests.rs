@@ -34104,13 +34104,14 @@ mod browser_look_settle_pin {
 
     use super::*;
     use cmd::browser::{
-        BROWSER_MARK_HELPERS, BROWSER_MARKS_BODY, BROWSER_OBSERVE_HELPERS, BROWSER_REMEASURE_BODY,
-        BROWSER_SAME_LINE, BROWSER_SETTLE_BODY, BrowserLook, CLICK_SAID, CLICK_SAID_KEY,
-        HeldSettle, PAGE_SEND_FAILED, PAGE_TIMED_OUT, SettleReport, Unread, arrive_with,
-        held_refusal, hold_settle, input_report, input_said, last_act, look_after_held_settle,
-        look_after_press, look_of, marks_json, marks_lines, note_act, page_failure, pressed_rect,
-        read_parsed, settle_held, settle_later_json, settle_with, shown, take_held_settle,
-        unread_since, unseen_since, waited_for,
+        BROWSER_MARK_HELPERS, BROWSER_MARKS_BODY, BROWSER_NEW_TAB_WAIT, BROWSER_OBSERVE_HELPERS,
+        BROWSER_REMEASURE_BODY, BROWSER_SAME_LINE, BROWSER_SETTLE_BODY, BrowserLook, CLICK_SAID,
+        CLICK_SAID_KEY, HeldSettle, PAGE_SEND_FAILED, PAGE_TIMED_OUT, SettleReport, Unread,
+        arrive_with, held_refusal, hold_settle, input_report, input_said, last_act,
+        look_after_held_settle, look_after_press, look_of, marks_json, marks_lines, note_act,
+        note_new_tab, page_failure, pressed_rect, read_parsed, settle_held, settle_later_json,
+        settle_with, shown, stand_while, take_held_settle, take_new_tabs, unread_since,
+        unseen_since, waited_for,
     };
     use serde_json::json;
     use std::time::Duration;
@@ -34440,6 +34441,58 @@ mod browser_look_settle_pin {
         assert!(steps.is_sorted(), "{steps:?}");
         let own = block_after(shipped_backend(), "async fn look_for_name(");
         assert!(own.contains("OWN_LOOK.scope("), "{own}");
+    }
+
+    /// A press whose page opens a new tab was answered without a word of it:
+    /// the read right behind it was refused, as the new tab moves the one it
+    /// came from, and the agent looked for the tab with `tabs` (22 of 466
+    /// presses, 14 days of records, 2026-12-23). The press waits for the tab,
+    /// never past a second, and its answer names it.
+    #[tokio::test(start_paused = true)]
+    async fn a_press_names_the_tab_its_page_opened() {
+        let took = |coming: u64| async move {
+            let began = tokio::time::Instant::now();
+            stand_while(|| began.elapsed() < Duration::from_millis(coming)).await;
+            began.elapsed()
+        };
+        assert_eq!(took(0).await, Duration::ZERO, "no tab is coming");
+        let tab = took(250).await;
+        assert!((250..=350).contains(&tab.as_millis()), "{tab:?}");
+        assert_eq!(took(60_000).await, BROWSER_NEW_TAB_WAIT);
+
+        let opener = "browser-opens";
+        assert!(take_new_tabs(opener).is_empty());
+        for tab in ["browser-7", "browser-8"] {
+            note_new_tab(opener, tab);
+        }
+        let mut pressed = browser_said("눌렀습니다\n");
+        name_new_tabs(&mut pressed, &take_new_tabs(opener));
+        let said = pressed.stdout.strip_prefix("눌렀습니다\n").expect("the press first");
+        assert_eq!(said.lines().count(), 2, "{said}");
+        for tab in ["browser-7", "browser-8"] {
+            assert!(said.contains(&format!("zerocode-browser read {tab}")), "{said}");
+        }
+        assert!(take_new_tabs(opener).is_empty(), "named once");
+        let mut refused = browser_refused("zerocode-browser: 옮겨졌습니다\n");
+        name_new_tabs(&mut refused, &["browser-9".to_string()]);
+        assert!(refused.stdout.is_empty() && refused.stderr.ends_with("read browser-9\n"));
+
+        // It is waited for inside the press, before the tab says which revision
+        // stands, and an answer that is one JSON object stays one.
+        let door = block_after(shipped_backend(), "async fn answer_browser_command(");
+        let steps = [
+            "cmd::browser::note_act(",
+            "cmd::browser::await_new_tab(",
+            "operation.settle(dispatched)",
+            "!answers_json(argv)",
+            "name_new_tabs(",
+        ]
+        .map(|step| door.find(step).unwrap_or_else(|| panic!("no {step}")));
+        assert!(steps.is_sorted(), "{steps:?}");
+        let settled = block_after(include_str!("cmd/browser.rs"), "fn settle_agent_popup(");
+        let steps = [".register_agents(", "note_new_tab(", "\"browser:agent-open\""]
+            .map(|step| settled.find(step).unwrap_or_else(|| panic!("no {step}")));
+        assert!(steps.is_sorted(), "{steps:?}");
     }
 
     /// The acts of one command follow each other faster than a page comes. One
