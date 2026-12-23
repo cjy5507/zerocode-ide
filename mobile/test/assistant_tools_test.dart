@@ -281,6 +281,41 @@ void main() {
   });
 
   group('the service runs the table', () {
+    test('an event draft opens with all the model knows of it, and a fault in its times is named', () async {
+      final direct = await phoneService(provider, grantAccess: true);
+      final device = FakeDevice((_, _) => (status: 200, value: null));
+      direct.device = device.call;
+      Future<void> draft(Map<String, dynamic> args) async {
+        provider.replies
+          ..add(chatCall('e1', 'calendar_create_draft', {'title': 'Lunch', ...args}))
+          ..add(chatText('Opened.'));
+        await post(direct, {'action': 'send', 'text': 'lunch on the 30th'});
+        await settled(direct);
+      }
+
+      int at(int day, [int hour = 0]) => DateTime(2026, 12, day, hour).millisecondsSinceEpoch;
+      await draft({'start': '2026-12-30T12:00', 'place': 'Garam', 'notes': '+1 202 555 0100'});
+      await draft({'start': '2026-12-30T12:00', 'end': '2026-12-30T14:00'});
+      await draft({'start': '2026-12-30'});
+      await draft({});
+      expect([for (final (action, body) in device.calls) if (action == DeviceAction.addEvent) body], [
+        {'title': 'Lunch', 'start': at(30, 12), 'end': at(30, 13), 'allDay': false, 'place': 'Garam', 'notes': '+1 202 555 0100'},
+        {'title': 'Lunch', 'start': at(30, 12), 'end': at(30, 14), 'allDay': false},
+        {'title': 'Lunch', 'start': at(30), 'end': at(30), 'allDay': true},
+        {'title': 'Lunch'},
+      ]);
+      final opened = device.calls.length;
+      for (final (args, fault) in const [
+        ({'start': 'tomorrow at noon'}, 'Invalid input: start must be an ISO 8601'),
+        ({'end': '2026-12-30T14:00'}, 'Invalid input: end needs a start'),
+        ({'start': '2026-12-30T12:00', 'end': '2026-12-30T11:00'}, 'Invalid input: end needs a start'),
+      ]) {
+        await draft(args);
+        expect(lastToolResult(provider), startsWith(fault));
+      }
+      expect(device.calls, hasLength(opened));
+    });
+
     test('a direct message accepts the full byte limit and refuses one extra byte', () async {
       provider.replies
         ..add(chatText('ok'))

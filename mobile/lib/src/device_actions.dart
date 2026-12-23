@@ -875,14 +875,22 @@ class DeviceActions {
         );
       case DeviceAction.addEvent:
         final calendar = _deviceCalendar;
-        final title = body['title'] as String?;
+        DateTime? at(Object? ms) => ms is int ? DateTime.fromMillisecondsSinceEpoch(ms) : null;
+        Future<void> open() => calendar.showCreateEventModal(
+          title: body['title'] as String?,
+          startDate: at(body['start']),
+          endDate: at(body['end']),
+          isAllDay: body['allDay'] as bool?,
+          location: body['place'] as String?,
+          description: body['notes'] as String?,
+        );
         try {
-          await calendar.showCreateEventModal(title: title);
+          await open();
         } on DeviceCalendarException catch (error) {
           if (error.errorCode != DeviceCalendarError.permissionDenied) return _unavailable;
           if (!await _calendarAccess.ensureFullAccess(calendar)) return _unavailable;
           if (issued != _generation) return _cancelled;
-          await calendar.showCreateEventModal(title: title);
+          await open();
         }
         return _ok;
       case DeviceAction.photo:

@@ -728,6 +728,32 @@ DateTime _future(Map<String, dynamic> args, String field, ToolRuntime rt, {bool 
   return at;
 }
 
+/// The event the model drafts, as the phone's own sheet takes it. A date
+/// alone is a whole day, and a time with no end lasts an hour.
+Map<String, dynamic> _eventDraft(Map<String, dynamic> args) {
+  DateTime? at(String field) {
+    final raw = args[field] as String?;
+    if (raw == null) return null;
+    return DateTime.tryParse(raw) ?? (throw ToolInputError('$field must be an ISO 8601 local date and time, or a date alone.'));
+  }
+
+  final start = at('start'), end = at('end');
+  if (end != null && (start == null || end.isBefore(start))) {
+    throw const ToolInputError('end needs a start, and must not come before it.');
+  }
+  final allDay = start != null && (args['start'] as String).length <= 10;
+  return {
+    'title': args['title'],
+    if (start != null) ...{
+      'start': start.millisecondsSinceEpoch,
+      'end': (end ?? (allDay ? start : start.add(const Duration(hours: 1)))).millisecondsSinceEpoch,
+      'allDay': allDay,
+    },
+    'place': ?args['place'],
+    'notes': ?args['notes'],
+  };
+}
+
 Future<ToolCard> _reminderCard(Map<String, dynamic> args, ToolRuntime rt) async {
   final due = args['due'] == null ? null : _future(args, 'due', rt);
   return ToolCard(args['title'] as String, detail: due?.toIso8601String() ?? '', data: due);
@@ -1600,12 +1626,25 @@ final assistantTools = <ToolSpec>[
     tier: 2,
     deviceAction: DeviceAction.addEvent,
     progressKey: 'tool.addEvent',
-    description: 'Opens a new calendar event for the person to review and save. Nothing is saved without them.',
-    params: const [ToolParam('title', 'The event title.')],
+    description:
+        'Opens a new calendar event for the person to review and save. Nothing is saved without them. '
+        'Fill in all you know: what you leave out, they have to type.',
+    params: const [
+      ToolParam('title', 'The event title.'),
+      ToolParam(
+        'start',
+        'Local start in ISO 8601 (2026-12-30T12:00), or a date alone when it takes all day.',
+        required: false,
+        maxLength: 40,
+      ),
+      ToolParam('end', 'Local end in the same form. An hour after the start when left out.', required: false, maxLength: 40),
+      ToolParam('place', 'Name and address of where it is.', required: false, maxLength: 200),
+      ToolParam('notes', 'What they will want at hand then, such as a phone number.', required: false),
+    ],
     run: _onDevice(
       DeviceAction.addEvent,
       (_, _) => say('Opened the new event for the person to review and save.'),
-      body: (args) => {'title': args['title']},
+      body: _eventDraft,
     ),
   ),
   const ToolSpec(

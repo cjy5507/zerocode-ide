@@ -18,6 +18,7 @@ class _FakeCalendar implements DeviceCalendar {
   List<Event> events = const [];
   Future<void> Function(String? title)? onShowCreateModal;
   final calls = <String>[];
+  Map<String, Object?> draft = const {};
 
   @override
   Future<CalendarPermissionStatus> hasPermissions() async {
@@ -50,6 +51,7 @@ class _FakeCalendar implements DeviceCalendar {
     EventAvailability? availability,
   }) async {
     calls.add('showCreateEventModal');
+    draft = {'title': title, 'start': startDate, 'end': endDate, 'allDay': isAllDay, 'place': location, 'notes': description};
     if (onShowCreateModal != null) await onShowCreateModal!(title);
   }
 
@@ -323,6 +325,14 @@ void main() {
       final device = DeviceActions(calendar: modern);
       expect((await device.run(DeviceAction.addEvent, {'title': 'Lunch'})).status, 200);
       expect(modern.calls, ['showCreateEventModal']);
+      expect(modern.draft, {'title': 'Lunch', 'start': null, 'end': null, 'allDay': null, 'place': null, 'notes': null});
+      final noon = DateTime(2026, 12, 30, 12), one = DateTime(2026, 12, 30, 13);
+      final full = {
+        'title': 'Lunch', 'start': noon.millisecondsSinceEpoch, 'end': one.millisecondsSinceEpoch, 'allDay': false, //
+        'place': 'Garam, 1 Example-ro', 'notes': '+1 202 555 0100',
+      };
+      expect((await device.run(DeviceAction.addEvent, full)).status, 200);
+      expect(modern.draft, {...full, 'start': noon, 'end': one});
       await device.dispose();
 
       // Pre-iOS 17 throws permissionDenied from the modal: request once and retry on grant.
