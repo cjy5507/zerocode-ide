@@ -758,6 +758,18 @@ impl Monitor {
             // 20 255 ms of 2026-10-21 had to be traced to a settings read by
             // hand, from the command's name alone.
             crate::note_window_event(state.local_data_root(), &format!("hang io: {io}"));
+            // How loaded the Mac was: the three stalls of 2026-12-23 were over
+            // before the sampler, held up past its own ten seconds, had a frame
+            // to give, and nothing said whether the window or the machine stood.
+            #[cfg(target_os = "macos")]
+            {
+                let machine = crate::chromium_browser::machine();
+                crate::crumbs::record("hang_machine", format_args!("{machine}"));
+                crate::note_window_event(
+                    state.local_data_root(),
+                    &format!("hang machine: {machine}"),
+                );
+            }
             // What the main run loop said of itself on this beat (t-110411): a
             // wait in a mode the watch does not excuse is named here, so the
             // record of the next such hang says which mode it was.

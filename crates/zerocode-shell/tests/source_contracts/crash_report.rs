@@ -423,6 +423,9 @@ fn hang_evidence_names_the_disk_work_the_main_thread_stands_in() {
     let watchdog = std::fs::read_to_string(src.join("hang_watchdog.rs")).unwrap();
     assert!(watchdog.contains("crate::crumbs::main_io()"));
     assert!(watchdog.contains("\"hang io: {io}\""));
+    // And how loaded the Mac was: a short hang ends before the sampler has a frame.
+    assert!(watchdog.contains("crate::chromium_browser::machine()"));
+    assert!(watchdog.contains("\"hang machine: {machine}\""));
     let runtime = std::fs::read_to_string(src.join("settings_runtime.rs")).unwrap();
     for door in [
         "pub(super) fn load_settings_asking(",
