@@ -48,13 +48,7 @@ pub(crate) fn build_runtime_plugin_state_with_loader(
         .clone()
         .with_hooks(runtime_config.hooks().merged(&plugin_hook_config));
     crate::runtime_support::log_boot_stage("plugin-state/memory-hooks", stage);
-    let force_mcp = super::mcp_runtime::eager_mcp_enabled();
-    let has_mcp_config = !runtime_config.mcp().servers().is_empty();
-    let (mcp_state, runtime_tools) = if force_mcp || has_mcp_config {
-        build_runtime_mcp_state(runtime_config)
-    } else {
-        (None, Vec::new())
-    };
+    let (mcp_state, runtime_tools) = build_runtime_mcp_state(runtime_config);
     crate::runtime_support::log_boot_stage("plugin-state/mcp", stage);
     let disabled_tools = load_disabled_tool_names(cwd)?;
     crate::runtime_support::log_boot_stage("plugin-state/tool-toggles", stage);

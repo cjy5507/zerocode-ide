@@ -256,14 +256,12 @@ pub use mcp_lifecycle_hardened::{
 pub use mcp_sse::{connect_mcp_sse, McpSseProcess};
 pub use mcp_stdio::{
     spawn_mcp_stdio_process, InboundEvent, JsonRpcError, JsonRpcId, JsonRpcRequest,
-    JsonRpcResponse, ManagedMcpTool, McpDiscoveryClass, McpDiscoveryFailure, McpGetPromptParams,
-    McpGetPromptResult, McpInitializeClientInfo, McpInitializeParams, McpInitializeResult,
-    McpInitializeServerInfo, McpListPromptsParams, McpListPromptsResult, McpListResourcesParams,
-    McpListResourcesResult, McpListToolsParams, McpListToolsResult, McpPrompt, McpPromptArgument,
-    McpPromptMessage, McpReadResourceParams, McpReadResourceResult, McpResource,
-    McpResourceContents, McpServerManager, McpServerManagerError, McpStdioProcess, McpTool,
-    McpToolCallContent, McpToolCallParams, McpToolCallResult, McpToolDiscoveryReport,
-    RelistedServer, UnsupportedMcpServer,
+    JsonRpcResponse, ManagedMcpTool, McpDiscoveryClass, McpInitializeClientInfo,
+    McpInitializeParams, McpInitializeResult, McpInitializeServerInfo, McpListResourcesParams,
+    McpListResourcesResult, McpListToolsParams, McpListToolsResult, McpReadResourceParams,
+    McpReadResourceResult, McpResource, McpResourceContents, McpServerManager,
+    McpServerManagerError, McpStdioProcess, McpTool, McpToolCallContent, McpToolCallParams,
+    McpToolCallResult, RelistedServer, UnsupportedMcpServer,
 };
 pub use mcp_ws::{connect_mcp_ws, McpWsProcess};
 pub use model_inventory::{

@@ -194,9 +194,8 @@ impl RuntimeMcpState {
         // Defer tool discovery OFF the startup path. Connecting + listing each
         // MCP server (especially an `npx`-launched stdio server doing a cold
         // start) can take many seconds. Instead every configured server starts
-        // `pending`; callers choose the orchestration policy for their UX:
-        // interactive surfaces start background discovery, while one-shot
-        // headless turns run bounded discovery before assembling the request.
+        // `pending`, and the start of a turn lists the pending ones in the
+        // background (`discover_pending_mcp_tools_in_background`).
         let pending_servers = manager.server_names();
         Some(Self {
             manager,
@@ -581,9 +580,8 @@ impl RuntimeMcpState {
     /// from the listing this session opened on: the server's old tools leave
     /// the registry and its new ones enter it, exactly as a discovery that
     /// completes does ([`commit_discovered_unit`]). The manager routes the new
-    /// set already. A session with no registry here — a headless one, which
-    /// lists before it has one — keeps what it advertised, and the next
-    /// session opens on the server's new answer.
+    /// set already. A session whose discovery has not begun has no registry
+    /// here, and has advertised no server's tools yet.
     fn advertise_relisted(&mut self) {
         let relisted = self.manager.take_relisted();
         let Some(registry) = self.advertised.as_ref() else {
@@ -719,8 +717,7 @@ impl RuntimeMcpState {
     /// Order `pending` fastest-`initialize`-first within each concurrency class
     /// (stdio before remote ties broken by timeout), the schedule the concurrent
     /// background discovery follows so a quick local server's tools surface
-    /// before a slow OAuth/remote bridge's. Pure read; mirrors the eager startup
-    /// path's ordering.
+    /// before a slow OAuth/remote bridge's. Pure read.
     pub(crate) fn discovery_schedule(&self, pending: &[String]) -> Vec<(String, McpDiscoveryClass)> {
         let mut scheduled = pending
             .iter()
@@ -979,25 +976,6 @@ fn splice_server_tools(
     current
 }
 
-/// Turn-boundary consumer for inbound `tools/list_changed`: poll the long-lived
-/// manager, re-discover each changed server, and splice the result into the
-/// shared registry via [`GlobalToolRegistry::set_runtime_tools`]. Because the
-/// registry's runtime tools are an `Arc<Mutex<…>>`, the new set propagates to
-/// every clone — including the request builder that assembles the next turn's
-/// tool definitions (the G20 propagation path).
-///
-/// Best-effort: a per-server refresh failure leaves that server's previously
-/// advertised tools in place (a safe fallback) rather than aborting the turn.
-/// MCP 를 부팅 때 미리 세우라는 환경 변수. 이름과 "존재하면 참" 규칙이
-/// `runtime_builder` 에도 복제돼 있었다 — 한쪽만 고치면 초기 MCP 상태와 실제
-/// 빌드 경로가 어긋나 도구가 광고만 되고 초기화되지 않는다.
-pub(crate) const EAGER_MCP_ENV: &str = "ZO_EAGER_MCP";
-
-/// 위 변수가 서 있는가.
-pub(crate) fn eager_mcp_enabled() -> bool {
-    std::env::var_os(EAGER_MCP_ENV).is_some()
-}
-
 pub(crate) type McpStateResult = (
     Option<Arc<Mutex<RuntimeMcpState>>>,
     Vec<RuntimeToolDefinition>,
@@ -1007,10 +985,6 @@ pub(crate) fn build_runtime_mcp_state(runtime_config: &runtime::RuntimeConfig) -
     let Some(mcp_state) = RuntimeMcpState::new(runtime_config) else {
         return (None, Vec::new());
     };
-
-    if eager_mcp_enabled() {
-        return build_eager_runtime_mcp_state(mcp_state);
-    }
 
     // Discovery is deferred to a background thread (see
     // `discover_pending_mcp_tools_in_background`), so at startup we advertise
@@ -1023,92 +997,6 @@ pub(crate) fn build_runtime_mcp_state(runtime_config: &runtime::RuntimeConfig) -
     };
 
     (Some(Arc::new(Mutex::new(mcp_state))), runtime_tools)
-}
-
-fn build_eager_runtime_mcp_state(mut mcp_state: RuntimeMcpState) -> McpStateResult {
-    let report = run_blocking(mcp_state.manager.discover_tools_best_effort());
-    mcp_state.pending_servers = report
-        .failed_servers
-        .iter()
-        .map(|failure| failure.server_name.clone())
-        .chain(
-            report
-                .unsupported_servers
-                .iter()
-                .map(|server| server.server_name.clone()),
-        )
-        .collect();
-    mcp_state.degraded_report = degraded_report_from_discovery(&report);
-    // The eager (headless / ZO_EAGER_MCP) path has no interactive browser, so
-    // every failure here is terminal — no auth-pending classification.
-    mcp_state.discovery_errors = report
-        .failed_servers
-        .iter()
-        .map(|failure| {
-            (
-                failure.server_name.clone(),
-                DiscoveryFailure::failed(failure.error.clone()),
-            )
-        })
-        .chain(report.unsupported_servers.iter().map(|server| {
-            (
-                server.server_name.clone(),
-                DiscoveryFailure::failed(server.reason.clone()),
-            )
-        }))
-        .collect();
-
-    let mut runtime_tools = mcp_wrapper_tool_definitions();
-    runtime_tools.extend(report.tools.iter().map(mcp_runtime_tool_definition));
-    (Some(Arc::new(Mutex::new(mcp_state))), runtime_tools)
-}
-
-fn degraded_report_from_discovery(
-    report: &runtime::McpToolDiscoveryReport,
-) -> Option<runtime::McpDegradedReport> {
-    if report.degraded_startup.is_some() {
-        return report.degraded_startup.clone();
-    }
-
-    let failed_servers = report
-        .failed_servers
-        .iter()
-        .map(discovery_failure_to_failed_server)
-        .chain(
-            report
-                .unsupported_servers
-                .iter()
-                .map(unsupported_server_to_failed_server),
-        )
-        .collect::<Vec<_>>();
-    (!failed_servers.is_empty()).then(|| {
-        runtime::McpDegradedReport::new(
-            Vec::new(),
-            failed_servers,
-            report
-                .tools
-                .iter()
-                .map(|tool| tool.qualified_name.clone())
-                .collect(),
-            Vec::new(),
-        )
-    })
-}
-
-fn discovery_failure_to_failed_server(
-    failure: &runtime::McpDiscoveryFailure,
-) -> runtime::McpFailedServer {
-    runtime::McpFailedServer {
-        server_name: failure.server_name.clone(),
-        phase: failure.phase,
-        error: runtime::McpErrorSurface::new(
-            failure.phase,
-            Some(failure.server_name.clone()),
-            failure.error.clone(),
-            failure.context.clone(),
-            failure.recoverable,
-        ),
-    }
 }
 
 fn unsupported_server_to_failed_server(
@@ -1617,7 +1505,7 @@ mod tests {
 
     #[test]
     fn discovery_schedule_orders_fast_stdio_before_slow_bridge_and_remote_last() {
-        // Background discovery must follow the eager path's fast-first ordering
+        // Background discovery must list the servers with a short handshake first
         // AND keep tighter-capped stdio ahead of remote, so a quick local server
         // surfaces before a slow OAuth bridge or a network server.
         let servers = std::collections::BTreeMap::from([
