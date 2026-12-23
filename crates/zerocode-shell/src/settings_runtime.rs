@@ -4140,10 +4140,6 @@ pub(super) struct BootReport {
     /// Path to the discovered `zo`, or `None` — which the UI must render as a
     /// folded lane panel, not an error.
     pub(super) zo: Option<String>,
-    pub(super) bind: String,
-    /// `ready` / `unauthorized` / `foreign` / `down` — the four [`ServeProbe`]
-    /// answers, pre-worded because the UI must not interpret protocol states.
-    pub(super) serve: &'static str,
     /// Whether `zo` exists but its canonical token is unavailable. The full
     /// filesystem error stays in the backend log; the renderer localizes one
     /// bounded, credential-free explanation.

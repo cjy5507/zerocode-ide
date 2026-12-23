@@ -6,8 +6,8 @@
 //! machine that may not even have `zo` — carry a browser engine with it. The
 //! headless test gate would build one too, on every run.
 //!
-//! What lives here is the **wiring**, nothing else: lanes, grids and the
-//! session server stay in their crates, and this binary lifts the
+//! What lives here is the **wiring**, nothing else: lanes and grids stay in
+//! their crates, and this binary lifts the
 //! [`LaneRegistry`] into Tauri state, drives it from one pump thread, and
 //! forwards its events to the webview (ADR 0002 — the payloads are the crates'
 //! own serde output, and the webview only paints them).
@@ -47,8 +47,8 @@ use zerocode_core::{
 use zerocode_harness::{Client, method};
 use zerocode_lane::{
     DEFAULT_PANE_CHANNEL_READY_TIMEOUT, LaneEvent, LaneRegistry, LaneSupervisor,
-    LegacyAuthorityLease, LocalPty, PtyHandle, PtyTransport, PtyTransportError, ServeProbe,
-    TOKEN_ENV, default_bind_for, project_root, project_token,
+    LegacyAuthorityLease, LocalPty, PtyHandle, PtyTransport, PtyTransportError, TOKEN_ENV,
+    project_root, project_token,
 };
 use zerocode_orchestrator::{
     Orchestrator, OrchestratorError, Removal, Worktree, same_worktree_path,

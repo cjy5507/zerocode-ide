@@ -41,7 +41,6 @@ export const BOOT = {
   left_sidebar_tint_opacity: 0.08,
   panel_widths: { sidebar: 280, aside: 350 },
   floating_workspace: { enabled: true, cwd: "~", trigger_location: "floating-button" },
-  serve: "down",
   system_locale: "ko",
   terminal_command: "zo",
   setup_script_launch_mode: "new-tab",

@@ -652,7 +652,6 @@ const BOOT_BASE = Object.freeze({
   lanes: [],
   worktrees: [],
   recent_projects: [],
-  serve: "down",
   system_locale: "ko",
   window_blur_active: false,
   onboarding: {

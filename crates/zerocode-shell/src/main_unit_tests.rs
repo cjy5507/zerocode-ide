@@ -14919,10 +14919,8 @@ mod zo_channel_bearer {
             ZoBinary {
                 path: PathBuf::from("/nonexistent/zo"),
             },
-            "127.0.0.1:8788",
             Some(WINDOW.to_string()),
         )
-        .expect("a loopback supervisor")
     }
 
     /// The person's case: the window learned the channel and its bearer from

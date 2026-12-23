@@ -120,27 +120,14 @@ pub(crate) async fn pane_open_run(
 #[tauri::command(async)]
 pub(crate) fn boot_report(state: State<'_, AppState>) -> BootReport {
     let registry = state.registry();
-    let (zo, bind, serve) = match state.supervisor() {
-        Some(supervisor) => (
-            Some(supervisor.zo_path().display().to_string()),
-            supervisor.bind_addr().to_string(),
-            match supervisor.probe() {
-                ServeProbe::Ready => "ready",
-                ServeProbe::Unauthorized => "unauthorized",
-                ServeProbe::NotSessionServer => "foreign",
-                ServeProbe::NotListening => "down",
-            },
-        ),
-        None if state.supervisor_unavailable() => (None, String::new(), "error"),
-        None => (None, String::new(), "down"),
-    };
+    let zo = state
+        .supervisor()
+        .map(|supervisor| supervisor.zo_path().display().to_string());
     let settings = load_settings_for_boot(state.settings());
     crumbs::record("boot", format_args!("report"));
     hang_watchdog::ready();
     let report = BootReport {
         zo,
-        bind,
-        serve,
         lane_error: state.supervisor_unavailable(),
         project: state
             .project_root()

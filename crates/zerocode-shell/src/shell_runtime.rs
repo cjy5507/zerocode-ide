@@ -3723,14 +3723,11 @@ pub(super) fn discover_supervisor(
     let Some(zo) = ZoBinary::discover() else {
         return Ok(None);
     };
-    let bind = default_bind_for(root);
     let token = match std::env::var(TOKEN_ENV) {
         Ok(existing) if !existing.is_empty() => existing,
         _ => stored_supervisor_token(state_dir, root)?,
     };
-    LaneSupervisor::new(zo, bind, Some(token))
-        .map(Some)
-        .map_err(|error| error.to_string())
+    Ok(Some(LaneSupervisor::new(zo, Some(token))))
 }
 
 pub(super) fn stored_supervisor_token(state_dir: &Path, root: &Path) -> Result<String, String> {

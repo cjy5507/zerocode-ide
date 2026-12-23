@@ -1,7 +1,7 @@
 //! One serve token per project, surviving restarts.
 //!
-//! It is the secret a pane's `zo` asks for on its events channel and the one a
-//! probe of the session server presents. A token minted fresh per process would
+//! It is the secret the window starts a pane's `zo` with, and the one that
+//! `zo` asks for on its events channel. A token minted fresh per process would
 //! differ from the one a listener started earlier was given, so the minted
 //! secret is written down, per project, and reused.
 //!

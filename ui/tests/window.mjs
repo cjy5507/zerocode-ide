@@ -43848,7 +43848,7 @@ ok("the pop-out raised no errors", popoutFaults.length === 0, popoutFaults.join(
 const bareMachineFaults = [];
 const bareMachinePage = await openPlainWindowPage(browser, origin, {
   viewport: { width: 1280, height: 860 }, faults: bareMachineFaults,
-  prepare: (page) => standBackend(page, { ...BOOT, zo: null, serve: "down", lanes: [] }),
+  prepare: (page) => standBackend(page, { ...BOOT, zo: null, lanes: [] }),
   // `github_status`는 boot 꼬리(ensureGithubStatus)도 부른다 — zo 문이 `return`으로
   // 돌아가면 여기 못 온다. project_catalog은 boot 밖 호출자가 있어 신호가 아니다.
   ready: (page) => page.waitForFunction(() => (window.__COUNTS__?.github_status ?? 0) > 0, null, { timeout: 15000 }),

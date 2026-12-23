@@ -2533,14 +2533,8 @@ const worktreeChildren = new Map();
 
 /* ---- projects ----
  *
- * A project is a window. Opening another one starts another window rather
- * than re-pointing this one, because this window's session server is keyed to
- * its project root.
- *
- * One row, not a list: a list of projects needs somewhere to remember them
- * between runs, and there is no settings store yet. The row is here anyway
- * because it is what the + hangs off, and because "this window is that
- * project" is the fact the new-window behaviour only makes sense against. */
+ * Opening another project re-points this window (`switchProject`); the panes
+ * of the one it leaves keep running. */
 /* The project this window is looking at, named in the three places that say
  * it. The first two are plain labels; the panel title is KEYED — `app.project`
  * is its no-project word — so it goes through `say`, and it goes through it

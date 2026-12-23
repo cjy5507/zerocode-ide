@@ -280,9 +280,8 @@ pub(crate) async fn project_catalog(
 /// `restoreActiveWorktreeTab` when the window returns. Killing them here is
 /// how "새로운 프로젝트를 열면 기존에 돌고 있던 claude가 꺼짐" was reported.
 ///
-/// The window's session server still stays keyed to the root it was started
-/// on: both its address and its token are derived from that root
-/// ([`zerocode_lane::default_bind_for`], [`zerocode_lane::project_token`]).
+/// The window's session token still stays keyed to the root it was started on
+/// ([`zerocode_lane::project_token`]).
 #[tauri::command(async)]
 pub(crate) fn open_project(state: State<'_, AppState>, path: String) -> Result<String, String> {
     let target = PathBuf::from(&path)

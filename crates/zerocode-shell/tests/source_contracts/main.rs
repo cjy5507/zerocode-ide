@@ -28656,6 +28656,21 @@ mod tests {
         }
     }
 
+    /// The page paints its settings only when this command answers, so its
+    /// body opens no connection: a port nobody serves is a wait in front of
+    /// every start.
+    #[test]
+    fn the_boot_report_opens_no_connection() {
+        let reporting = block_after(
+            shipped_backend(),
+            "fn boot_report(state: State<'_, AppState>) -> BootReport {",
+        );
+        assert!(
+            !reporting.contains("probe") && !reporting.contains("connect"),
+            "the first frame waits on a connection:\n{reporting}"
+        );
+    }
+
     #[test]
     fn a_failed_authority_migration_holds_one_legacy_authority_for_the_window() {
         let backend = shipped_backend();
