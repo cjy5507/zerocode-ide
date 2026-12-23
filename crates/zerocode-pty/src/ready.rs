@@ -606,6 +606,10 @@ pub struct Line {
     pub hand: Option<u64>,
     /// A question or an approval is on screen, waiting for a person.
     pub parked: bool,
+    /// The program stands on a choice of its own where its input line would
+    /// be, and told nobody. Words typed there are read by nothing and an Enter
+    /// picks the row it stands on, so every delivery refuses it.
+    pub choice: bool,
     /// Which launch the pane holds right now, as the window fingerprints it
     /// — `None` where the window recorded none.
     pub launch: Option<u64>,
@@ -623,8 +627,9 @@ pub struct Line {
 
 /// What a delivery refuses to write over.
 ///
-/// The default refuses nothing, which is what a launch briefing wants: the
-/// composer it is addressed to is new, empty and the window's own. A door
+/// The default refuses only a choice ([`Line::choice`]), which is what a launch
+/// briefing wants: the composer it is addressed to is new, empty and the
+/// window's own. A door
 /// that types at a pane on somebody else's behalf turns the refusals on,
 /// and they are then decided at the write itself — not at registration,
 /// where the answer can go stale in the readiness wait.
@@ -669,7 +674,7 @@ impl Guard {
         if self.launch.is_some() && self.launch != line.launch {
             return Some(Refusal::LaunchChanged);
         }
-        if self.parked && line.parked {
+        if line.choice || (self.parked && line.parked) {
             return Some(Refusal::Parked);
         }
         if self.hands && line.draft {
@@ -685,7 +690,7 @@ impl Guard {
         if self.launch.is_some() && self.launch != line.launch {
             return Some(Refusal::LaunchChanged);
         }
-        if self.parked && line.parked {
+        if line.choice || (self.parked && line.parked) {
             return Some(Refusal::Parked);
         }
         if self.hands && line.hand != hand_at_paste {
@@ -2403,6 +2408,49 @@ mod tests {
             between.poll_line(seen(false, true, 1, false), parked, start + SUBMIT_GAP * 2),
             Step::Done(Outcome::Unsubmitted(Refusal::Parked))
         );
+    }
+
+    /// A choice the program told nobody of takes neither the words nor the
+    /// Enter, whoever's delivery it is: a person's own send yields to nothing
+    /// else on its line, and its Enter would pick a row all the same.
+    #[test]
+    fn a_choice_nobody_told_of_refuses_every_delivery() {
+        let start = Instant::now();
+        let choice = Line {
+            choice: true,
+            ..Line::default()
+        };
+        for guard in [
+            Guard::for_its_own_line(None),
+            Guard::for_somebody_elses_line(None),
+        ] {
+            let ready = || {
+                let mut delivery =
+                    PromptDelivery::new("go".into(), true, ReadySignal::CursorShown, start)
+                        .guarded(guard);
+                delivery.poll_line(seen(true, true, 0, false), Line::default(), start);
+                delivery
+            };
+            assert_eq!(
+                ready().poll_line(seen(true, true, 1, false), choice, start + SUBMIT_GAP),
+                Step::Done(Outcome::Refused(Refusal::Parked)),
+                "{guard:?}"
+            );
+            let mut pasted = ready();
+            assert!(matches!(
+                pasted.poll_line(
+                    seen(true, true, 1, false),
+                    Line::default(),
+                    start + SUBMIT_GAP
+                ),
+                Step::Write(_)
+            ));
+            assert_eq!(
+                pasted.poll_line(seen(false, true, 1, false), choice, start + SUBMIT_GAP * 2),
+                Step::Done(Outcome::Unsubmitted(Refusal::Parked)),
+                "{guard:?}"
+            );
+        }
     }
 
     /// The launch the words were addressed to is the launch they are typed

@@ -4197,6 +4197,11 @@ pub(super) fn pump_loop(app: &AppHandle) {
                     // reached the window holds no parked send for good.
                     let at = Instant::now();
                     let line = prompt_transaction::still_mid_turn(line, pty.last_output_at(), at);
+                    let line = prompt_transaction::beside_a_choice(
+                        line,
+                        draft_agent,
+                        pty.terminal().grid(),
+                    );
                     // The one seam every prompt producer's write crosses:
                     // the delivery is turned against the grid's facts AND
                     // the line's, and what it withholds it withholds here,
