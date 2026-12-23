@@ -29,15 +29,11 @@ class WebEvidence {
       truncated = result['truncated'] == true;
       return;
     }
-    for (final group in ['news', 'results']) {
-      final entries = result[group];
-      if (entries is List) {
-        for (final entry in entries.whereType<Map>()) {
-          _record(entry);
-        }
+    if (result['results'] case final List<Object?> pages) {
+      for (final page in pages.whereType<Map>()) {
+        _record(page);
       }
     }
-    if (result['source'] is String) _record({'url': result['source']});
   }
 
   bool _record(Map row, {bool read = false}) {

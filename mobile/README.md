@@ -377,6 +377,17 @@ files or deletes anything. The figures are displayed locally, not included
 in model requests, read-aloud text or saved conversations. The model gets
 only the result of the action, not the measurements.
 
+### Web search
+
+With **Phone access** on, the assistant can search the web and read public
+pages, with any sign-in and no API key. The phone sends the search terms to
+[Exa](https://exa.ai/privacy-policy), or to
+[Parallel](https://parallel.ai/privacy-policy) when Exa is busy or out of
+reach. Both may use the terms to improve their services. The assistant is
+told to leave names, contacts and plans out of a search. The phone reads the
+pages itself. If neither service answers, the assistant says that the search
+did not work. It doesn't report that as "no results".
+
 ### Open an answer link or a stock chart
 
 Tap an HTTPS link in an answer and check the destination before opening it.
@@ -884,6 +895,8 @@ simulator needs a signed application identity for Keychain access.
 - A catalog search opens a separate WebView with no app bridge. Navigation
   stays on the selected HTTPS origin. Reading an excerpt requires a tap,
   excludes input fields, and opens an editable native preview.
+- A web search sends its terms to Exa or Parallel over HTTPS, without a key
+  or an account. No other part of the conversation goes with them.
 - WebView debugging is on in debug builds only.
 - A record the app cannot parse is erased. A store that fails to answer
   keeps the record, and the start screen offers "Try again" and "Forget this

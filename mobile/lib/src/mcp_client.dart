@@ -319,6 +319,7 @@ class McpHttpClient {
     HttpClient Function()? clientFactory,
     this.timeout = const Duration(seconds: 20),
     this.maxBytes = 1024 * 1024,
+    this.maxResultBytes = _maxMcpCallResultBytes,
   }) : _clientFactory = clientFactory ?? (() => HttpClient()..connectionTimeout = timeout);
 
   static const protocolVersion = '2025-03-26';
@@ -326,6 +327,9 @@ class McpHttpClient {
   final HttpClient Function() _clientFactory;
   final Duration timeout;
   final int maxBytes;
+
+  /// Where a tool's answer is cut.
+  final int maxResultBytes;
 
   Future<List<McpToolSpec>> discover(String url, {String? authToken}) async {
     final uri = _prepareUri(url, authToken: authToken);
@@ -393,7 +397,7 @@ class McpHttpClient {
         throw const McpError('tool-failed');
       }
       final text = _extractToolText(result);
-      return truncateUtf8(text, _maxMcpCallResultBytes);
+      return truncateUtf8(text, maxResultBytes);
     } finally {
       client.close(force: true);
     }

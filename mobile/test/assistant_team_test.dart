@@ -42,10 +42,10 @@ class _Web extends SafeHttp {
   }
 
   @override
-  Future<String?> lookup(String query, {String base = '', String? htmlBase, String? newsBase}) async {
+  Future<String?> lookup(String query) async {
     searches.add(query);
     return jsonEncode({
-      'news': [
+      'results': [
         {'title': 'Public facts', 'url': 'https://example.com/item'},
         {'title': 'Blocked', 'url': 'javascript:alert(1)'},
       ],

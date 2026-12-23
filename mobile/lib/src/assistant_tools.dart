@@ -895,8 +895,14 @@ Future<ToolCard> _urlCard(Map<String, dynamic> args, ToolRuntime rt) async {
 }
 
 Future<ToolOutput> _search(Map<String, dynamic> args, ToolRuntime rt, ToolCard? _) async {
-  final answer = await rt.web.lookup(args['query'] as String);
-  return say(answer ?? 'No live search results were found for this query.');
+  final found = await rt.web.lookup(args['query'] as String);
+  if (found == null) {
+    throw const ToolUnavailableError(
+      'The web search did not work just now. That does not mean there is nothing to find. Try once more in '
+      'other words, and if that fails too, tell the person the search did not work.',
+    );
+  }
+  return say(found);
 }
 
 ToolOutput _location(Object? value, ToolRuntime _) => say('Approximate location: $value');
@@ -1756,8 +1762,12 @@ final assistantTools = <ToolSpec>[
     group: ToolGroup.comms,
     tier: 1,
     description:
-        'Searches the live web and latest news headlines for a query, returning web result snippets, recent news items with dates, and source links.',
-    params: [ToolParam('query', 'A few words to look up.', maxLength: 200)],
+        'Searches the live web. Returns up to six pages with their title, link, date and the passages that match. '
+        "An outside search service sees the query: leave the person's name, contacts, plans and other private "
+        'details out of it. A town or neighbourhood to search in is fine.',
+    params: [
+      ToolParam('query', 'What to find, in the language its pages are written in. One thing at a time.', maxLength: 200),
+    ],
     run: _search,
   ),
   // The device and notes.
@@ -1909,7 +1919,9 @@ final assistantTools = <ToolSpec>[
     wire: 'web_fetch',
     group: ToolGroup.comms,
     tier: 1,
-    description: 'Fetches and extracts readable plain text and title from a public https web page URL.',
+    description:
+        'Reads one public https web page: its title and plain text. Use it when the passages of a search leave out '
+        'what the answer needs, such as opening hours or prices.',
     params: [ToolParam('url', 'Public https URL to read.', maxLength: 500)],
     run: _webFetch,
   ),

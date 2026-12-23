@@ -321,7 +321,9 @@ class ResearchTeam {
                 ...request,
                 'team': _context(job.provider),
                 'assignment': job.task,
-                'searchResults': evidence,
+                'searchResults': job.query == null
+                    ? null
+                    : evidence ?? 'The web search did not work. Say what is left unconfirmed.',
               }),
               onText: streamTo(job, _Assignment.reportLimit),
             );
