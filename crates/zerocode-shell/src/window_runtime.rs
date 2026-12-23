@@ -1202,7 +1202,7 @@ pub(super) fn dock_press_brings_main(
     main_visible: bool,
     main_minimized: bool,
 ) -> bool {
-    !main_visible && !(main_minimized && any_visible)
+    !(main_visible || (main_minimized && any_visible))
 }
 
 /// A press of the Dock icon, answered here: tao hands AppKit back its own
