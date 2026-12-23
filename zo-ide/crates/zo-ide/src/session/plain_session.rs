@@ -1587,7 +1587,7 @@ impl PlainSession {
                 .await
                 .map_err(TurnAborted::Failed);
         }
-        self.sync_project_rule_advice();
+        self.sync_turn_end_lines();
         self.sync_role_notices();
         self.refresh_credentials_for_turn(&sink.tx)
             .await
@@ -1929,10 +1929,9 @@ impl PlainSession {
         let Some(inner) = self.runtime.try_runtime() else {
             return;
         };
-        if let Some(advice) = tools::pending_project_rule_advice(&self.cwd, &self.handle.id,
-            zerocode_core::jev::project_rules::ADVICE_CHAR_CAP) {
-            if project_rule_advice_persisted(inner.session(), &advice.key) {
-                tools::project_rule_advice_delivered(&self.cwd, &self.handle.id, &advice);
+        if let Some(lines) = tools::pending_turn_end_lines(&self.cwd, &self.handle.id) {
+            if turn_end_lines_persisted(inner.session(), &lines.key) {
+                tools::turn_end_lines_delivered(&self.cwd, &self.handle.id, &lines.key);
             }
         }
         let attempt = inner.attempt().to_string();
@@ -1958,7 +1957,8 @@ impl PlainSession {
         // And the tool guards': what became of each guarded command, and
         // whether the next step carried out a guarded text (t-6348).
         let _ = tools::note_tool_guard_turn(&self.cwd, &inner.session().session_id, Some(&messages[from..]));
-        tools::note_project_rule_turn(&self.cwd, &self.handle.id, &attempt, &messages[from..]);
+        // Last, the person's own decisions that ask at a turn's end.
+        tools::note_turn_ended(&self.cwd, &self.handle.id, &messages[from..]);
     }
 
     /// The role notices, kept in step with the settings at each turn: a change
@@ -1974,19 +1974,19 @@ impl PlainSession {
         }
     }
 
-    fn sync_project_rule_advice(&mut self) {
-        const PREFIX: &str = "[zo:project-rules:";
-        let advice = tools::pending_project_rule_advice(&self.cwd, &self.handle.id,
-            zerocode_core::jev::project_rules::ADVICE_CHAR_CAP);
+    /// The lines the person's decisions handed at the last turn's end, kept as
+    /// a reminder until the transcript holds them.
+    fn sync_turn_end_lines(&mut self) {
+        let lines = tools::pending_turn_end_lines(&self.cwd, &self.handle.id);
         let Some(inner) = self.runtime.try_runtime_mut() else { return; };
-        // A revoked mode/source removes an unsent transient note immediately.
-        inner.replace_transient_system_reminder_by_prefix(PREFIX, None);
-        if let Some(advice) = advice {
-            if project_rule_advice_persisted(inner.session(), &advice.key) {
-                tools::project_rule_advice_delivered(&self.cwd, &self.handle.id, &advice);
+        // A decision turned off takes back a line not yet sent.
+        inner.replace_transient_system_reminder_by_prefix(tools::TURN_END_LINES_PREFIX, None);
+        if let Some(lines) = lines {
+            if turn_end_lines_persisted(inner.session(), &lines.key) {
+                tools::turn_end_lines_delivered(&self.cwd, &self.handle.id, &lines.key);
             } else {
-                let prefix = format!("{PREFIX}{}]", advice.key);
-                inner.install_reminder_until_persisted(&prefix, Some(&advice.text));
+                let prefix = format!("{}{}]", tools::TURN_END_LINES_PREFIX, lines.key);
+                inner.install_reminder_until_persisted(&prefix, Some(&lines.text));
             }
         }
     }
@@ -3388,8 +3388,8 @@ fn session_has_goal_reminder(session: &Session) -> bool {
     })
 }
 
-fn project_rule_advice_persisted(session: &Session, key: &str) -> bool {
-    let prefix = format!("[zo:project-rules:{key}]");
+fn turn_end_lines_persisted(session: &Session, key: &str) -> bool {
+    let prefix = format!("{}{key}]", tools::TURN_END_LINES_PREFIX);
     session.messages.iter().filter(|message| message.role == core_types::MessageRole::System)
         .flat_map(|message| &message.blocks).any(|block| {
             let core_types::ContentBlock::Text { text } = block else { return false; };

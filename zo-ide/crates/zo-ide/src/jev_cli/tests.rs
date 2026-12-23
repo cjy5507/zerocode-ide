@@ -1036,7 +1036,7 @@ fn every_builtin_editor_exports_typed_questions_and_criteria() {
         let report = super::run(&args, std::path::Path::new("."), 0, 0).unwrap();
         let value: serde_json::Value = serde_json::from_str(&report.text).unwrap();
         let questions: Vec<builtin::QuestionDefinition> = serde_json::from_value(value["questions"].clone()).unwrap();
-        assert_eq!(questions.is_empty(), [jev::AGENT_TOOL.id, jev::PROJECT_RULES.id].contains(&seat.id), "{}", seat.id);
+        assert_eq!(questions.is_empty(), seat.id == jev::AGENT_TOOL.id, "{}", seat.id);
         let edits = questions.iter().map(|question| (question.id.clone(), question.question.clone())).collect();
         builtin::validate_against(&edits, &questions).unwrap_or_else(|error| panic!("{}: {error}", seat.id));
     }
@@ -1077,7 +1077,7 @@ fn every_registerable_event_offers_its_own_owner_wording_beside_blank_fields() {
         assert!(openings.insert(opening.lines().next().unwrap().to_string()), "{} repeats another event's framing", seat.id);
         events.insert(seat.id);
     }
-    assert_eq!(events.len(), 25, "{events:?}");
+    assert_eq!(events.len(), 24, "{events:?}");
 }
 
 

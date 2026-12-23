@@ -1184,7 +1184,7 @@ mod tests {
                 senders.push((path.display().to_string(), text.contains("ServerSaid::of(")));
             }
         }
-        assert!(senders.len() >= 13, "the scan found the seats: {senders:?}");
+        assert!(senders.len() >= 12, "the scan found the seats: {senders:?}");
         let silent: Vec<&String> =
             senders.iter().filter(|(_, keeps)| !keeps).map(|(path, _)| path).collect();
         assert!(silent.is_empty(), "these seats drop what the server said: {silent:?}");
@@ -1666,9 +1666,8 @@ mod tests {
         use runtime::skill_rank::SkillSuggestionSeat;
         use runtime::{ConversationMessage, ToolGuardSeat};
         use zerocode_core::jev::custom::Point;
-        use super::super::custom_decisions::{decide, tests as decisions};
+        use super::super::custom_decisions::{decide, note_turn_ended, tests as decisions};
         use super::super::jev_mock::machine_words;
-        use super::super::project_rules::note_project_rule_turn;
         use super::super::skill_search::SkillSuggestionJudge;
         use super::super::tool_guard::ToolGuardJudge;
 
@@ -1694,7 +1693,7 @@ mod tests {
             let guard = ToolGuardJudge::at(cwd);
             guard.command(decisions::command_ask(cwd, "clean", "rm -rf build"));
             run_blocking(guard.command_ran(decisions::finished("clean")));
-            note_project_rule_turn(cwd, "session", "turn-1", &[ConversationMessage::user_text(decisions::TASK)]);
+            note_turn_ended(cwd, "session", &[ConversationMessage::user_text(decisions::TASK)]);
             decide(cwd, Point::AgentAsks.key(), Some("the diff adds one test"), &[]).expect("a verdict");
             let rows = decisions::rows_in(cwd, Point::ALL.len());
             assert!(rows.len() == Point::ALL.len() && rows.iter().all(|row| row["requests"] == 1), "{rows:?}");

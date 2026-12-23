@@ -33,7 +33,7 @@ use crate::agent::{ALL_AGENTS, AgentKind};
 use crate::hook::{self, HookState, Phase, Tool};
 use crate::jev::claim::{self, Evidence};
 use crate::jev::tool_guard::{MCP_TOOL_PREFIX, TextSource, WRITTEN_WORDS_KEYS};
-use crate::jev::{CLAIM, COMMAND_GUARD, FILE_PICK, JevUse, PROJECT_RULES, TOOL_TEXT_GUARD};
+use crate::jev::{CLAIM, COMMAND_GUARD, FILE_PICK, JevUse, TOOL_TEXT_GUARD};
 use crate::payload::HookPayload;
 use crate::transcript::SaidAt;
 
@@ -303,16 +303,6 @@ pub fn seat_sight(seat: &JevUse, agent: AgentKind) -> Option<SeatSight> {
             row.prompt,
             vec![row.edited_path, row.turn_end, turn_start_road(agent)],
         )
-    } else if seat.id == PROJECT_RULES.id {
-        (
-            row.turn_answer,
-            vec![
-                row.prompt,
-                row.after,
-                row.edited_path,
-                turn_start_road(agent),
-            ],
-        )
     } else {
         return None;
     };
@@ -335,23 +325,17 @@ pub const RECORDED_ONLY: &str = "recorded_only";
 /// reach the agent at all. The window asks the guards and the claim seat
 /// after it has answered the agent's own hook — nothing waits, nothing is
 /// decided there — so whatever they answer is recorded and never said. The
-/// seats that speak at a turn's start ride the brief, where the agent's
+/// seat that speaks at a turn's start rides the brief, where the agent's
 /// prompt hook takes one ([`turn_start_road`]). `false` for a seat no moment
 /// of a pane asks.
 #[must_use]
 pub fn seat_says(seat: &JevUse, agent: AgentKind) -> bool {
-    (seat.id == FILE_PICK.id || seat.id == PROJECT_RULES.id) && turn_start_road(agent).yes()
+    seat.id == FILE_PICK.id && turn_start_road(agent).yes()
 }
 
 /// The seats a pane's moments serve, each one the window asks or leaves
 /// off by its own switch.
-pub const PANE_SEATS: [&JevUse; 5] = [
-    &COMMAND_GUARD,
-    &TOOL_TEXT_GUARD,
-    &CLAIM,
-    &FILE_PICK,
-    &PROJECT_RULES,
-];
+pub const PANE_SEATS: [&JevUse; 4] = [&COMMAND_GUARD, &TOOL_TEXT_GUARD, &CLAIM, &FILE_PICK];
 
 /// Which of the seats a pane's moments serve ([`PANE_SEATS`]) are asked now
 /// (t-11349): the one gate before anything of a pane's work is read — a seat
@@ -371,7 +355,6 @@ pub struct Asking {
     pub text: bool,
     pub claim: bool,
     pub file_pick: bool,
-    pub project_rules: bool,
     /// A person's decision asks before a shell command: the command about
     /// to run ([`Moment::CommandAbout`]) and the prompt's task line.
     pub decision_command: bool,
@@ -388,7 +371,6 @@ impl Asking {
         text: true,
         claim: true,
         file_pick: true,
-        project_rules: true,
         decision_command: false,
         decision_turn_end: false,
     };
@@ -405,8 +387,6 @@ impl Asking {
                 asking.claim = true;
             } else if seat.id == FILE_PICK.id {
                 asking.file_pick = true;
-            } else if seat.id == PROJECT_RULES.id {
-                asking.project_rules = true;
             }
             asking
         })
@@ -419,7 +399,6 @@ impl Asking {
             || (seat.id == TOOL_TEXT_GUARD.id && self.text)
             || (seat.id == CLAIM.id && self.claim)
             || (seat.id == FILE_PICK.id && self.file_pick)
-            || (seat.id == PROJECT_RULES.id && self.project_rules)
     }
 
     /// Whether no seat and no decision is asked.
@@ -429,15 +408,14 @@ impl Asking {
             || self.text
             || self.claim
             || self.file_pick
-            || self.project_rules
             || self.decision_command
             || self.decision_turn_end)
     }
 
     /// Whether a turn's answer, its finished calls and its edits are read:
-    /// the claim seat, the project-rules check, or a decision at a turn's end.
+    /// the claim seat, or a decision at a turn's end.
     const fn reads_the_turn(self) -> bool {
-        self.claim || self.project_rules || self.decision_turn_end
+        self.claim || self.decision_turn_end
     }
 }
 
@@ -586,7 +564,7 @@ pub fn moments_parsed(
                     cwd,
                 }));
             }
-            let paths = if (asking.file_pick || asking.project_rules || asking.decision_turn_end)
+            let paths = if (asking.file_pick || asking.decision_turn_end)
                 && row.edited_path.yes()
                 && matches!(activity.verb, Tool::Edit | Tool::Write)
             {

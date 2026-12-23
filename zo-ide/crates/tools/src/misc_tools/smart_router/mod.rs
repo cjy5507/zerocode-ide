@@ -14,7 +14,6 @@ mod jev_mock;
 #[cfg(test)]
 mod replay_support;
 mod metadata;
-mod project_rules;
 pub mod jev_summary;
 mod planner;
 mod probe_exec;
@@ -51,7 +50,10 @@ pub use agent_tool::{
     agent_tool_path, decide as jev_decide, AgentToolRow, JevAnswer, JevCaller, JevInvalid,
     JevQuestion, JevShape, JevVerdict, ScoredItem, AGENT_TOOL_FILE, AGENT_TOOL_OUTCOME_ANSWERED,
 };
-pub use custom_decisions::{decide as custom_decide, decide_with as custom_decide_with, CustomVerdict};
+pub use custom_decisions::{
+    decide as custom_decide, decide_with as custom_decide_with, note_turn_ended, pending_turn_end_lines,
+    turn_end_lines_delivered, CustomVerdict, TurnEndLines, TURN_END_LINES_PREFIX,
+};
 pub(crate) use apply::{
     apply_planner_bound_judged_agents, apply_smart_models_to_spawn_input_with_auto_types,
     route_source_label, smart_parent_model_for_agent,
@@ -90,7 +92,6 @@ pub use rerank_shadow::{
     note_recall_read, rerank_shadow_path, Judged, RerankLabelRow, RerankShadow, RerankShadowRow, ShownNote,
     RERANK_OUTCOME_ANSWERED, RERANK_OUTCOME_UNORDERABLE, RERANK_SHADOW_FILE,
 };
-pub use project_rules::{note_project_rule_turn, pending_project_rule_advice, project_rule_advice_delivered};
 pub use file_pick::{
     file_pick_path, note_file_pick_turn, FilePickJudge, FilePickLabelRow, FilePickRow,
     FILE_PICK_FILE, FILE_PICK_OUTCOME_ANSWERED,

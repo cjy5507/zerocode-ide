@@ -47,8 +47,6 @@ pub const AGENT_TOOL_RUBRIC_VERSION: u32 = 2;
 /// the state's keys — and are pinned there
 /// (`the_version_is_pinned_to_the_same_words`, t-9469).
 pub const CLAIM_RUBRIC_VERSION: u32 = 1;
-/// Source-bound project rules; each compiled definition also carries its own content identity.
-pub const PROJECT_RULES_RUBRIC_VERSION: u32 = 1;
 /// The file pick seat's rubric and state shape, whose words are zo's
 /// `runtime::file_pick::rubric_words` and are pinned there
 /// (`the_version_is_pinned_to_the_words`, t-9469; the tools crate only asks

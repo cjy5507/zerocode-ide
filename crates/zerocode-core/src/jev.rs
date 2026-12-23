@@ -40,7 +40,6 @@ pub mod journal;
 pub mod learning;
 pub mod memo;
 pub mod noul;
-pub mod project_rules;
 pub mod promote;
 pub mod provenance;
 pub mod questions;
@@ -2491,76 +2490,19 @@ pub const AGENT_TOOL: JevUse = JevUse {
     ),
 };
 
-/// Checks compiled project instructions at turn completion. A semantic answer
-/// can supply a bounded advisory; it never grants permission to edit or execute.
-pub const PROJECT_RULES: JevUse = JevUse {
-    id: "project_rules",
-    setting: "projectRules",
-    modes: &[JevMode::Off, JevMode::Shadow, JevMode::On],
-    repeat: None,
-    sends: &[
-        Sent {
-            at: "/state/task",
-            cap: Cap::Chars(ROUTING_TASK_CHAR_CAP),
-        },
-        Sent {
-            at: "/state/evidence",
-            cap: Cap::Bytes(16 * 1024),
-        },
-        Sent {
-            at: "/state/final_text",
-            cap: Cap::Chars(4_000),
-        },
-        Sent {
-            at: "/state/rules",
-            cap: Cap::Items(project_rules::MAX_RULES),
-        },
-        Sent {
-            at: "/state/rules/*/text",
-            cap: Cap::Chars(project_rules::MAX_RULE_CHARS),
-        },
-        Sent {
-            at: "/state/rules/*/source/path",
-            cap: Cap::Chars(project_rules::MAX_PATH_CHARS),
-        },
-        Sent {
-            at: "/questions/*/instructions",
-            cap: Cap::Chars(2_000),
-        },
-        Sent {
-            at: "/questions/*/criteria/*",
-            cap: Cap::Chars(600),
-        },
-    ],
-    ledger: "project-rules.jsonl",
-    promotes: false,
-    answer_floor_permille: None,
-    press_floor_permille: None,
-    agreement_floor_permille: None,
-    apply_deadline_ms: None,
-    window_forgives: None,
-    agreement_rows_wanted: None,
-    agreement_kind: AgreementKind::Comparison,
-    baseline: Baseline::None,
-    current_side: CurrentSide::Rule,
-    negatives_wanted: None,
-    confidence_bands: None,
-    reads_act_line: false,
-    rubric_version: questions::PROJECT_RULES_RUBRIC_VERSION,
-    request_name: &["definition", "turn"],
-    names: Naming::Request,
-    regrade: Regrade::AsWritten,
-    auto_starts: promote::Stand::Recording,
-    abstain: Abstain::Offered,
-};
-
 /// Characters of the agent's last answer a person's decision reads at a
-/// turn's end: what the project-rules check, asking at the same point, reads.
+/// turn's end.
 pub const CUSTOM_FINAL_TEXT_CHAR_CAP: usize = 4_000;
 
 /// Bytes of what a turn's tools returned that a person's decision reads at a
-/// turn's end: what the project-rules check reads.
+/// turn's end.
 pub const CUSTOM_EVIDENCE_BYTE_CAP: usize = 16 * 1024;
+
+/// Files a turn edited that a person's decision reads at the turn's end.
+pub const CUSTOM_EDITED_PATH_CAP: usize = 32;
+
+/// Characters of one edited file's path a person's decision reads.
+pub const CUSTOM_EDITED_PATH_CHAR_CAP: usize = 512;
 
 /// Every decision a person made (t-62170, [`custom`]), as one row. A decision
 /// asks at one of zo's four points and reads only what that point lends, cut
@@ -2598,11 +2540,11 @@ pub const CUSTOM_DECISIONS: JevUse = JevUse {
         },
         Sent {
             at: "/state/edited_paths",
-            cap: Cap::Items(project_rules::MAX_EDITED_PATHS),
+            cap: Cap::Items(CUSTOM_EDITED_PATH_CAP),
         },
         Sent {
             at: "/state/edited_paths/*",
-            cap: Cap::Chars(project_rules::MAX_PATH_CHARS),
+            cap: Cap::Chars(CUSTOM_EDITED_PATH_CHAR_CAP),
         },
         Sent {
             at: "/state/command",
@@ -3651,7 +3593,7 @@ pub static WALK_USES: &[&JevUse] = &[
 
 /// Available integration points and their wire contracts. This is not a
 /// list of active decisions. A switch never creates a registration.
-pub static JEV_USES: [JevUse; 26] = [
+pub static JEV_USES: [JevUse; 25] = [
     ROUTING,
     RECALL,
     SKILLS,
@@ -3668,7 +3610,6 @@ pub static JEV_USES: [JevUse; 26] = [
     STEP_EFFORT,
     ZO_STEP_EFFORT,
     AGENT_TOOL,
-    PROJECT_RULES,
     CUSTOM_DECISIONS,
     NOTIFY,
     BRANCHING,

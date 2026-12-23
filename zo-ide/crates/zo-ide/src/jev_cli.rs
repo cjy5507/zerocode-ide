@@ -30,7 +30,6 @@ use crate::autonomy::limits::HEADLESS_LOOP_EXIT_DONE;
 
 mod decisions;
 mod learning;
-mod rules;
 
 pub const USAGE: &str = "\
 zo jev definition <feature-id> [--json]
@@ -43,9 +42,6 @@ zo jev review [--seat <id>] [--limit <n>] [--audit <n>] [--seed <n>] [--json]
 zo jev outcome <case-id> --question <id> --correct true|false --reviewer human|agent|execution --note <text> [--json]
 zo jev export [--seat <id>] [--json]
 zo jev archive <new-file> [--seat <id>] [--rubric-version <n>] [--include-unreviewed] [--json]
-zo jev rules show [--cwd <dir>] [--json]
-zo jev rules compile <definition.json> [--cwd <dir>] [--json]
-zo jev rules activate <definition-id> [--cwd <dir>] [--json]
 zo jev decisions list
 zo jev decisions ask-when <decision> (--word <word>... [--edited] | --edited | --always)
 zo jev decisions limit (<decision> --per-hour <n> | --all <n>)
@@ -176,7 +172,6 @@ enum Request {
     Judge(JudgeRequest),
     Decide(DecideRequest),
     Learning(learning::Request),
-    Rules(rules::Request),
     Decisions(decisions::Request),
 }
 
@@ -187,7 +182,6 @@ fn usage(exit: u8) -> Refused {
 fn parse(args: &[String]) -> Result<Request, Refused> {
     match args.first().map(String::as_str) {
         Some("review" | "outcome" | "export" | "archive") => learning::parse(args).map(Request::Learning),
-        Some("rules") => rules::parse(&args[1..]).map(Request::Rules),
         Some("decisions") => decisions::parse(&args[1..]).map(Request::Decisions),
         Some("definition") => match &args[1..] {
             [id] if zerocode_core::jev::builtin::seat(id).is_some() => Ok(Request::Definition { id: id.clone(), json: false }),
@@ -366,7 +360,6 @@ pub fn run(args: &[String], cwd: &Path, now_ms: i64, offset_s: i64) -> Result<Re
             Ok(Report { text, exit: 0 })
         }
         Request::Learning(request) => learning::run(&request, &runtime::default_config_home(), now_ms),
-        Request::Rules(request) => rules::run(&request, cwd, &runtime::default_config_home()),
         Request::Decisions(request) => decisions::run(&request, &runtime::default_config_home(), now_ms),
         Request::Summary(request) => Ok(run_summary(&request, cwd, now_ms, offset_s)),
         Request::Judge(request) => {

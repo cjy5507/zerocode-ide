@@ -136,35 +136,7 @@ TYPESAFE_API_KEY="$(security find-generic-password \
 사람의 글도 판 이름도 없다(시험 `the_rows_file_carries_no_words…`). 상태 글은 `states.jsonl` 한 곳에만, 문이 이미 자르고 가린 그대로, 제안자를 위해 남고 깃에 들어가지 않는다.
 
 
-## 프로젝트 규칙의 실행과 원문 검증
-
-`zo jev rules compile <definition.json> --cwd <project>`는 검토한 규칙 정의를
-현재 원문의 정확한 줄과 SHA-256에 묶어 보관하고 선택한다. 정의는
-`schemaVersion: 1`, `rules` 배열이며, 각 규칙은 `id`,
-`source: {path, sha256, firstLine, lastLine, text}`, `paths`, `check`를 갖는다.
-비어 있는 `sha256`만 현재 파일에서 채운다. `check.kind`는 `model`
-(`question` 필요), `deterministic` (`checks_after_edits`,
-`no_contradicted_completion`, `worktree_edits` 중 `check`), `deferred`
-(`reason` 필요)다. 정의를 준비하는 것은 전역 Jev 스위치·동의·기능 모드를
-바꾸지 않는다. 현재 선택은 `zo jev rules show`, 이전 정의로의 복귀는
-`zo jev rules activate <definition-id>`로 확인하고 실행한다.
-
-기존 Jev 설정의 프로젝트 규칙 점검이 켜져 있고 해당 폴더가 송신에 동의한
-경우에만 완료 턴을 검사한다. 기록만 모드는 판단을 남기며, On은 다음 턴의
-문맥에 제한된 관찰을 한 번 전달한다. 정의가 없으면 질문하지 않는다.
-판단은 자동 수정이나 새로운 권한이 아니며 사람의 명시적 지시가 우선한다.
-
-하위 `AGENTS.md`, `AGENTS.override.md`, `CLAUDE.md`, `GEMINI.md`는
-그 디렉터리 안에서만 적용된다. 실제 편집 경로의 상위 디렉터리에 정의가
-다루지 않은 지침 파일이 있으면, 재정의 전까지 해당 턴을 보류한다.
-송신 전·알림 보관 전·전달 전에 이를 확인하므로, 늦게 도착한 판단도 새
-하위 지침을 무시할 수 없다. 원문에 없는 정책을 자동 추정하지 않으며,
-등록한 규칙 이외의 의무까지 모두 검사했다고 해석해서는 안 된다.
-검사 통과 근거가 없거나 하위 지침의 예외를 코드로 해석할 수 없는 경우는
-`unknown`이다. 편집 경로는 디렉터리와 적용 규칙이 같은 것끼리 묶어 대표 경로를 남긴다.
-같은 영역의 수백 파일을 다루는 수정도 이 묶음으로 검사하며, 최대 32개
-서로 다른 지침 범위의 상위 디렉터리 128개만 확인하며
-저장소 전체를 매 턴 탐색하지 않는다.
+## 검토 기록의 독립 묶음과 보관
 
 검토 연구의 독립 묶음은 입력 문자열이 아니라 캡처 시점의 실제 세션·과업
 출처(`originGroup`)다. 같은 출처의 다른 턴과, 서로 다른 출처의 같은 입력은

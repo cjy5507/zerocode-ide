@@ -559,7 +559,6 @@ mod tests {
             "effort",
             "step_effort",
             "agent_tool",
-            "project_rules",
             "notify",
             "branching",
             "challenger",
@@ -581,6 +580,7 @@ mod tests {
             ("mention_rerank", "jevMentionRerank"),
             ("model_tiers", "jevModelTiers"),
             ("patch_review", "jevPatchReview"),
+            ("project_rules", "projectRules"),
             ("vault_pairs", "jevVaultPairs"),
         ];
         let deleted: serde_json::Map<String, Value> = ids

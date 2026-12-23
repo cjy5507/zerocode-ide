@@ -702,3 +702,29 @@ fn a_bound_raised_is_the_same_question_and_a_changed_word_is_another() {
         assert_ne!(other.meaning().unwrap(), meaning);
     }
 }
+
+/// An agent working in a subfolder names the files it edited as one at the
+/// project's top does, and an edit outside the project is not lent.
+#[test]
+fn an_edit_from_a_subfolder_is_lent_by_its_path_in_the_project() {
+    let project = tempfile::tempdir().expect("a project");
+    let root = project.path().canonicalize().expect("its path");
+    std::fs::create_dir(root.join(".git")).expect("a repository");
+    std::fs::create_dir(root.join("src")).expect("a subfolder");
+    let edited = [
+        "lib.rs".to_string(),
+        root.join("src/lib.rs").to_string_lossy().into_owned(),
+        "../../outside.rs".to_string(),
+    ];
+    let lent = lent_at_turn_end(
+        &root.join("src"),
+        String::new(),
+        String::new(),
+        String::new(),
+        &edited,
+    );
+    assert_eq!(
+        lent[Input::EditedPaths.key()],
+        json!(["src/lib.rs", "src/lib.rs"])
+    );
+}

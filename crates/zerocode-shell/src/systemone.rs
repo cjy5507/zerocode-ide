@@ -448,7 +448,7 @@ pub(crate) fn record_bounded_rows(seat: &JevUse, ledger: &Path, rows: &[Value], 
 }
 
 fn record(seat: &JevUse, ledger: &Path, rows: &[Value], now_ms: i64, bound: Option<u64>) {
-    if let Err(why) = append_rows_inner(ledger, rows, false, bound) {
+    if let Err(why) = append_rows_inner(ledger, rows, bound) {
         said_unwritten(ledger, &why);
     }
     if !seat.promotes {
@@ -489,25 +489,7 @@ pub fn act_line(wire: &Wire, seat: &JevUse) -> Option<u16> {
 /// uses, so a judgment here and a number on the screen read one file one way.
 #[must_use]
 pub fn read_rows(ledger: &Path) -> Vec<Value> {
-    observed(
-        ledger,
-        zerocode_core::jev::journal::read(ledger).unwrap_or_default(),
-    )
-}
-
-/// `rows` of `ledger` as every counter reads them: the project rules seat's
-/// one logical request per delivered advisory
-/// ([`zerocode_core::jev::project_rules::observed_rows`]), any other seat's
-/// as written.
-fn observed(ledger: &Path, rows: Vec<Value>) -> Vec<Value> {
-    if ledger
-        .file_name()
-        .is_some_and(|name| name == zerocode_core::jev::PROJECT_RULES.ledger)
-    {
-        zerocode_core::jev::project_rules::observed_rows(rows)
-    } else {
-        rows
-    }
+    zerocode_core::jev::journal::read(ledger).unwrap_or_default()
 }
 
 /// Whether a seat acts right now: a person's `on`, or `auto` raised by the
@@ -598,7 +580,7 @@ fn standing_at(
 /// named by the ledger file's own stem, so the sentence cannot name one use
 /// while the bytes go to another.
 pub fn append_rows(ledger: &Path, rows: &[Value]) {
-    if let Err(why) = append_rows_inner(ledger, rows, false, None) {
+    if let Err(why) = append_rows_inner(ledger, rows, None) {
         said_unwritten(ledger, &why);
     }
 }
@@ -612,22 +594,9 @@ fn said_unwritten(ledger: &Path, why: &std::io::Error) {
     eprintln!("orchestration: the {what} record was not written: {why}");
 }
 
-/// Append a receipt whose successful write is part of acknowledging an effect.
-///
-/// # Errors
-/// The ledger could not be created or written.
-pub fn append_rows_checked(ledger: &Path, rows: &[Value]) -> std::io::Result<()> {
-    append_rows_inner(ledger, rows, true, None)
-}
-
 /// Append `rows` under the ledger's lock — past `bound`, when one is kept,
 /// cutting it to its newer half first.
-fn append_rows_inner(
-    ledger: &Path,
-    rows: &[Value],
-    durable: bool,
-    bound: Option<u64>,
-) -> std::io::Result<()> {
+fn append_rows_inner(ledger: &Path, rows: &[Value], bound: Option<u64>) -> std::io::Result<()> {
     if rows.is_empty() || !zerocode_core::jev::erase::may_write(ledger) {
         return Ok(());
     }
@@ -653,8 +622,7 @@ fn append_rows_inner(
         .create(true)
         .append(true)
         .open(ledger)?;
-    std::io::Write::write_all(&mut file, said.as_bytes())?;
-    if durable { file.sync_all() } else { Ok(()) }
+    std::io::Write::write_all(&mut file, said.as_bytes())
 }
 
 /// The origin to ask, honouring the test override — also the pane guard's

@@ -1,7 +1,7 @@
 use super::*;
 use crate::jev::{
     AGENT_TOOL, BROWSER, CLAIM, COMMAND_GUARD, CUSTOM_DECISIONS, DESKTOP, EMULATOR, FILE_PICK,
-    JEV_USES, PLACEMENT, PROJECT_RULES, ROUTING, project_rules,
+    JEV_USES, PLACEMENT, ROUTING,
 };
 use serde_json::json;
 
@@ -102,8 +102,8 @@ fn every_core_owned_registerable_event_offers_framed_owner_wording() {
             }
         }
     }
-    // 20 of the 25 registerable events have core-owned definitions; zo's CLI owns the rest.
-    assert_eq!(events, 20);
+    // 19 of the 24 registerable events have core-owned definitions; zo's CLI owns the rest.
+    assert_eq!(events, 19);
     assert_eq!(Suggestion::of(CUSTOM_DECISIONS.id, &[]), None);
 }
 
@@ -340,20 +340,4 @@ fn filled_suggestions_round_trip_through_storage_and_reach_the_request() {
             }
         }
     }
-}
-
-#[test]
-fn project_rules_suggest_the_owner_verdicts_and_evidence_sentence() {
-    let suggestion = offered(PROJECT_RULES.id);
-    let question = suggestion.question.as_deref().unwrap();
-    assert!(question.contains(project_rules::EVIDENCE_RULES));
-    assert!(question.chars().count() <= LEGACY_QUESTION_MAX);
-    let criteria = suggestion.criteria.as_deref().unwrap();
-    for (verdict, means) in project_rules::CRITERIA {
-        assert!(
-            criteria.contains(&format!("{verdict}: {means}")),
-            "{verdict}"
-        );
-    }
-    assert_ne!(Some(question), offered(AGENT_TOOL.id).question.as_deref());
 }

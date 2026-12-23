@@ -1907,14 +1907,11 @@ fn a_panes_two_guards_on_a_cut_wire_leave_the_agent_going_and_record_the_rule() 
 /// added to the table of what guards belongs here.
 #[test]
 fn every_seat_that_guards_comes_back_within_its_wall_on_a_cut_wire() {
-    use zerocode_core::jev::{
-        BROWSER, COVER, DESKTOP, EMULATOR, NOTIFY, PROJECT_RULES, REFLEX_DECIDE,
-    };
-    let seats: [&'static JevUse; 10] = [
+    use zerocode_core::jev::{BROWSER, COVER, DESKTOP, EMULATOR, NOTIFY, REFLEX_DECIDE};
+    let seats: [&'static JevUse; 9] = [
         &COMMAND_GUARD,
         &TOOL_TEXT_GUARD,
         &CLAIM,
-        &PROJECT_RULES,
         &BROWSER,
         &DESKTOP,
         &EMULATOR,

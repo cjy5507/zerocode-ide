@@ -1354,7 +1354,7 @@ fn the_agent_tool_seat_names_the_wires_bounds_and_never_rises() {
     );
     assert_eq!(AGENT_TOOL_DEADLINE_MS, SKILL_SEARCH_APPLY_DEADLINE_MS);
     assert_eq!(AGENT_TOOL_ASK_OPTIONS, ["yes", "no"]);
-    assert_eq!(JEV_USES.len(), 26);
+    assert_eq!(JEV_USES.len(), 25);
 }
 
 /// A person's decisions are one row of the table (t-62170), and the row
@@ -1602,7 +1602,7 @@ fn the_file_pick_seat_rises_only_by_the_judge_and_compares_with_recent_edits() {
     assert_eq!(FILE_PICK.sends[2].cap, Cap::Uncut);
     assert_eq!(FILE_PICK.sends[3].at, "/state/files/*/about");
     assert_eq!(FILE_PICK.sends[3].cap, Cap::Bytes(200));
-    assert_eq!(JEV_USES.len(), 26);
+    assert_eq!(JEV_USES.len(), 25);
     assert_eq!(JEV_USES.get(JEV_USES.len() - 4), Some(&FILE_PICK));
 }
 
@@ -2819,12 +2819,6 @@ fn every_seat_offers_no_option_without_the_words_that_say_what_it_means() {
                 {
                     Asked::InZo
                 }
-                id if id == PROJECT_RULES.id => Asked::Spelled(
-                    super::project_rules::CRITERIA
-                        .iter()
-                        .map(|(_, meaning)| *meaning)
-                        .collect(),
-                ),
                 id => panic!("{id}: a seat the audit places nowhere"),
             },
         };
@@ -2991,10 +2985,6 @@ fn every_seat_that_guards_is_on_a_short_wall() {
             seat.id
         );
     }
-    // The one seat that names no apply wall: it applies nothing, and its own
-    // request carries the wall.
-    assert!(PROJECT_RULES.apply_deadline_ms.is_none());
-    const { assert!(project_rules::REQUEST_DEADLINE_MS <= LONGEST_WAIT_MS) };
 }
 
 /// Decision 1 (2026-11-08): a chat model asked to write its probabilities

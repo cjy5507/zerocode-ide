@@ -42,7 +42,7 @@ zo vault source add <folder> [--layer <name>] | list | remove <folder|layer>
 zo vault path <from> <to> [--k <n>] [--json] [--vault <dir>] [--cwd <dir>]
 zo decision-shadow eval --labels <file.jsonl> [--cwd <dir>] [--json]
 zo decision-shadow check [--json]
-zo jev summary|ask|choose|score|decide|definition|review|outcome|export|archive|rules|decisions
+zo jev summary|ask|choose|score|decide|definition|review|outcome|export|archive|decisions
        (zo jev --help for arguments)
 zo scoreboard [--since <n>m|<n>h|<n>d] [--baseline <file>] [--write-baseline] [--file-tasks] [--defer <file>]
        [--home <dir>] [--lane-logs <dir>] [--flakes <file>] [--calm-load <n>]

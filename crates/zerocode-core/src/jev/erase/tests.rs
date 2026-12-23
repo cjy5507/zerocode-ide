@@ -639,7 +639,7 @@ fn a_rewrite_keeps_bytes_it_cannot_read_as_they_stood() {
 
 /// Seats taken out of the table (t-146298 on), by the id and ledger the table
 /// named them: a person's mark on one outlives its row.
-const RETIRED: [(&str, &str); 8] = [
+const RETIRED: [(&str, &str); 9] = [
     ("model_tiers", "model-tiers.jsonl"),
     ("judgment_cache", "judgment-cache.jsonl"),
     ("browser_read", "browser-read.jsonl"),
@@ -648,6 +648,7 @@ const RETIRED: [(&str, &str); 8] = [
     ("vault_pairs", "vault-pairs.jsonl"),
     ("mention_rerank", "mention-rerank.jsonl"),
     ("compaction", "compaction-relevance.jsonl"),
+    ("project_rules", "project-rules.jsonl"),
 ];
 
 /// A home where `ledger` stands in every folder, with the settings `smart`

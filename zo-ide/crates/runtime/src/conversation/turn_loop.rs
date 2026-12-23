@@ -83,17 +83,6 @@ pub fn bash_result_exited_zero(output: &str) -> bool {
             .is_none_or(serde_json::Value::is_null)
 }
 
-/// An explicitly failed foreground bash result. A timeout or a background
-/// launch is no command's observed exit, so neither contradicts a pass claim.
-pub(super) fn bash_result_exited_nonzero(output: &str) -> bool {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(output) else {
-        return false;
-    };
-    bash_result_completed(&value)
-        && value.get("returnCodeInterpretation").and_then(serde_json::Value::as_str)
-            .is_some_and(|word| matches!(crate::CommandEnding::read(word), crate::CommandEnding::Exit(code) if code != 0))
-}
-
 fn bash_result_completed(value: &serde_json::Value) -> bool {
     value.get("stdout").is_some_and(serde_json::Value::is_string)
         && !crate::bash::has_held_background_output(value)

@@ -501,11 +501,7 @@ fn turn_lent(
             .collect::<Vec<_>>(),
         CUSTOM_EVIDENCE_BYTE_CAP,
     );
-    let edited = edited
-        .iter()
-        .filter_map(|path| zerocode_core::jev::project_rules::store::edit_path(root, path).ok())
-        .collect();
-    custom::lent_at_turn_end(task, final_text, evidence, edited)
+    custom::lent_at_turn_end(root, task, final_text, evidence, edited)
 }
 
 /// Ask one decision through the door inside its point's wall and its two

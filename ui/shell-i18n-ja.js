@@ -1550,9 +1550,6 @@ registerI18nCatalog("ja", {
     "settings.typesafe.step_effortSummary": "zo が 1 ターン内のステップごとにどれだけ深く考えるかを判断します。オンにすると、行き詰まったステップではより深く、通常のステップでは浅く考えます。",
     "settings.typesafe.step_effortHint": "zo の 1 ターンの中で、依頼ごとに思考の深さ（推論の労力）を調整します。既存のルールが直前のツール呼び出し（読むだけだったか、同じ呼び出しを繰り返したか、テストが失敗したか）を見て次の依頼の深さを 1〜2 段階上げ下げし、ルールが確信できないステップと 5 ステップに 1 回だけ判断を依頼します。送るのは「モデル選択の判断」と同じターンの先頭 2,000 文字と数値 1 行だけです。設定しなければルールだけが動いて記録し、何も送りません。",
     "settings.typesafe.agent_tool": "エージェント用の判断ツール",
-    "settings.typesafe.project_rules": "プロジェクト規則の確認",
-    "settings.typesafe.project_rulesSummary": "ターン完了時に登録済みの指示と作業の根拠を照合します。有効時は確認事項を次のターンへ一度だけ渡します。",
-    "settings.typesafe.project_rulesHint": "原文とハッシュに結び付いた定義だけを使用し、指示が変わると再定義まで適用しません。確定できる確認はコードで行い、意味の判断だけをJevに依頼します。送るのは規則、作業の根拠、最終応答の限定部分です。記録のみでは助言を渡さず、根拠不足や応答失敗を違反とは断定しません。",
     "settings.typesafe.custom": "自分で作った意思決定",
     "settings.typesafe.customSummary": "質問、タイミング、送信する入力を選びます。最初は記録のみです。オンにすると基準を満たす回答をエージェントに伝えられます。",
     "settings.typesafe.customHint": "質問と基準に、選択した入力だけを添えます。依頼は {{task}} 文字、最後の回答は {{reply}} 文字、ツール出力は {{evidence}} KiB、変更パスは {{paths}} 件までです。実行前のコマンドは {{command}} 文字、作業フォルダーと依頼の先頭行 {{firstLine}} 文字までを使えます。直接呼び出すときは文脈と最大 {{items}} 項目を各 {{item}} 文字まで送ります。機密情報に見える行は保存時に拒否し、送信前にも除外します。個別と全体の時間上限が適用されます。判断でコマンドを実行したり承認したりすることはありません。",
@@ -1616,7 +1613,6 @@ registerI18nCatalog("ja", {
     "jev.recent.empty": "まだ判断の記録がありません。",
     // Jev review: local evidence and explicit outcomes.
     "jev.token.settingsChanged": "設定の変更によりキャンセル",
-    "jev.token.rulesUnavailable": "規則の定義を確認または再作成してください",
     "jev.review.title": "判断をレビュー",
     "jev.review.about": "不確実な判断と無作為の標本を確認し、実際の結果を記録します。",
     "jev.review.load": "標本を読み込む",

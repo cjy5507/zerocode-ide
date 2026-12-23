@@ -14,10 +14,10 @@
 //! `turn_loop` already owns "what counts as a check that ran green",
 //! including the bash success landmine (`returnCodeInterpretation` absent =
 //! success, `interrupted: false`, no `backgroundTaskId`). A second definition
-//! here would drift, and the drift would be invisible — the claim check and
-//! the step governor read the same class of fact. So the vocabulary stays in
-//! `turn_loop`. The session ledger keeps the order of checks and edits, and
-//! gives out no check that an edit followed.
+//! here would drift, and the drift would be invisible — the step governor
+//! reads the same class of fact. So the vocabulary stays in `turn_loop`. The
+//! session ledger keeps the order of checks and edits, and gives out no check
+//! that an edit followed.
 
 use super::turn_loop::{
     bash_command_is_foreground_check, bash_result_exited_zero, tool_result_path, truncate_on_boundary,
@@ -39,7 +39,7 @@ use crate::verified_state::VerifiedStateEvent;
 /// the `tool_use` block the turn-end fold used to join by id: a hook that
 /// rewrites a command changes what ran, and the ledger must record the command
 /// whose exit 0 was observed, not the one that was proposed.
-pub(super) fn tool_verified_state_events(
+fn tool_verified_state_events(
     result_message: &ConversationMessage,
     tool_input: &str,
 ) -> Vec<VerifiedStateEvent> {

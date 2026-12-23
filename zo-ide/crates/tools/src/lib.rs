@@ -117,7 +117,7 @@ pub use misc_tools::{
     merged_settings_root,
 };
 pub use misc_tools::{
-    note_project_rule_turn, pending_project_rule_advice, project_rule_advice_delivered,
+    note_turn_ended, pending_turn_end_lines, turn_end_lines_delivered, TurnEndLines, TURN_END_LINES_PREFIX,
 };
 pub use misc_tools::{
     file_pick_path, jev_file_pick_mode_from, note_file_pick_turn, FilePickJudge,

@@ -84,15 +84,6 @@ impl Endpoint {
         )
     }
 
-    /// The same endpoint answering every connection on a thread of its own,
-    /// so requests that leave side by side are held side by side — what a
-    /// test of a seat that asks in shards needs: on the serial endpoint two
-    /// shards held 300 ms each would come back after 600 whether or not the
-    /// seat asked them together.
-    pub(crate) fn serving_each(status: &'static str, body: String, hold_ms: u64) -> Self {
-        Self::listening(status, Arc::new(move |_: &str| body.clone()), hold_ms, true)
-    }
-
     /// An endpoint whose body is chosen by the request it read — head and
     /// body as they arrived — each connection on a thread of its own: what a
     /// walk that asks two different questions of one endpoint needs.

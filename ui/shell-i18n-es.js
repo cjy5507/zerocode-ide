@@ -1376,9 +1376,6 @@ registerI18nCatalog("es", {
     "settings.typesafe.step_effortSummary": "Juzga con qué profundidad debe pensar zo en cada paso de un turno. Activado, razona más cuando se atasca y menos en los pasos rutinarios.",
     "settings.typesafe.step_effortHint": "Ajusta la profundidad de razonamiento (esfuerzo) de zo por petición dentro de un turno. Las reglas actuales leen las llamadas anteriores (¿solo lecturas?, ¿la misma llamada repetida?, ¿una prueba que falla?) y suben o bajan uno o dos pasos la profundidad de la siguiente petición; solo se pide un juicio en los pasos de los que las reglas no están seguras, y una vez cada cinco pasos. Se envían los mismos primeros 2.000 caracteres del turno que envía Juicio de elección de modelo, más una línea de números. Sin ajuste, solo corren las reglas y registran, y no se envía nada.",
     "settings.typesafe.agent_tool": "Herramienta de juicio para agentes",
-    "settings.typesafe.project_rules": "Revisión de reglas del proyecto",
-    "settings.typesafe.project_rulesSummary": "Compara las instrucciones registradas con las pruebas del turno terminado. Al activarse, entrega un aviso limitado una sola vez al siguiente turno.",
-    "settings.typesafe.project_rulesHint": "Solo usa definiciones vinculadas al texto de origen y su hash. Si cambian las instrucciones, exige una nueva definición. El código realiza las comprobaciones deterministas y Jev interpreta las reglas semánticas. Envía partes limitadas de las reglas, las pruebas y la respuesta final. El modo de registro no entrega avisos; la falta de pruebas o de respuesta no se considera una infracción.",
     "settings.typesafe.custom": "Decisiones que creaste",
     "settings.typesafe.customSummary": "Elige la pregunta, el momento y los datos que se enviarán. Al principio solo se guardan los resultados. Activa la decisión para transmitir las respuestas que cumplan los criterios.",
     "settings.typesafe.customHint": "Solo se adjuntan los datos elegidos a la pregunta y los criterios. Se admiten hasta {{task}} caracteres de la solicitud, {{reply}} de la respuesta final, {{evidence}} KiB de resultados y {{paths}} rutas modificadas. Antes de ejecutar un comando se puede enviar el comando ({{command}} caracteres), la carpeta y la primera línea de la solicitud ({{firstLine}} caracteres). Las consultas por nombre permiten un contexto y hasta {{items}} elementos de {{item}} caracteres cada uno. Las líneas con posibles secretos se rechazan al guardar y se filtran antes del envío. Se aplican los límites horarios individuales y globales. Una decisión no ejecuta ni aprueba comandos.",
@@ -1442,7 +1439,6 @@ registerI18nCatalog("es", {
     "jev.recent.empty": "Aún no hay juicios registrados.",
     // Jev review: local evidence and explicit outcomes.
     "jev.token.settingsChanged": "Cancelado tras cambiar la configuración",
-    "jev.token.rulesUnavailable": "Revisa o vuelve a preparar la definición de reglas",
     "jev.review.title": "Revisar decisiones",
     "jev.review.about": "Revisa decisiones inciertas y muestras aleatorias, y registra el resultado real.",
     "jev.review.load": "Cargar muestras",

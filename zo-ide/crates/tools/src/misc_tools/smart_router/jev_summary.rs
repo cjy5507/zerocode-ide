@@ -226,12 +226,7 @@ pub fn ledger_roots(cwd: &Path) -> [PathBuf; 2] {
 /// refuse the other nine hundred.
 #[must_use]
 pub fn read_rows(path: &Path) -> Vec<Value> {
-    let rows = zerocode_core::jev::journal::read(path).unwrap_or_default();
-    if path.file_name().is_some_and(|name| name == zerocode_core::jev::PROJECT_RULES.ledger) {
-        zerocode_core::jev::project_rules::observed_rows(rows)
-    } else {
-        rows
-    }
+    zerocode_core::jev::journal::read(path).unwrap_or_default()
 }
 
 /// Whether `seat`'s ledger says it has been raised to acting: its last

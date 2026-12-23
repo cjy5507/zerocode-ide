@@ -1372,9 +1372,6 @@ registerI18nCatalog("zh", {
     "settings.typesafe.step_effortSummary": "判断 zo 在一轮中的每一步应思考多深。开启后，卡住时想得更深，普通步骤想得更少。",
     "settings.typesafe.step_effortHint": "在 zo 的一轮中按每次请求调节思考深度（推理力度）。现有规则查看之前的工具调用（是否只读取、是否重复同一调用、测试是否失败），把下一次请求的深度调高或调低一两级；只在规则拿不准的步骤以及每五步一次时请求判断。发送的只是与「模型选择判断」相同的该轮前 2,000 个字符，外加一行数字。不设置时只运行规则并记录，不发送任何内容。",
     "settings.typesafe.agent_tool": "代理专用的判断工具",
-    "settings.typesafe.project_rules": "项目规则检查",
-    "settings.typesafe.project_rulesSummary": "回合结束时，对照已登记的项目指示和工作证据。启用后，将有限的提醒传递给下一回合一次。",
-    "settings.typesafe.project_rulesHint": "只使用与原文及哈希绑定的定义。指示改变后，重新定义前不再应用。确定性检查由代码完成，语义判断才交给Jev。请求包含有限的规则文本、工作证据和最终回复。仅记录模式不传递提醒；证据不足或请求失败不会被认定为违规。",
     "settings.typesafe.custom": "我创建的决策",
     "settings.typesafe.customSummary": "设置问题、触发时机和提交给模型的输入。保存后仅记录结果，开启后可将达标的回答传给智能体。",
     "settings.typesafe.customHint": "问题和标准只附带选定的输入。请求最多 {{task}} 个字符，最后的回答最多 {{reply}} 个字符，工具输出最多 {{evidence}} KiB，修改的路径最多 {{paths}} 条。执行前可发送命令（最多 {{command}} 个字符）、工作目录和请求首行（最多 {{firstLine}} 个字符）。按名称调用时，上下文和最多 {{items}} 项内容各不超过 {{item}} 个字符。保存时拒绝疑似包含密钥的行，发送前再次过滤。单项和总体的每小时限额同时生效。判断不能执行或批准命令。",
@@ -1438,7 +1435,6 @@ registerI18nCatalog("zh", {
     "jev.recent.empty": "还没有判断记录。",
     // Jev review: local evidence and explicit outcomes.
     "jev.token.settingsChanged": "因设置变更而取消",
-    "jev.token.rulesUnavailable": "请检查或重新生成规则定义",
     "jev.review.title": "审查判断",
     "jev.review.about": "查看不确定的判断和随机样本，再记录实际结果。",
     "jev.review.load": "加载样本",

@@ -19,53 +19,6 @@ pub(super) enum TurnEndingIssue {
     UnfulfilledPromise,
 }
 
-/// Fragments by which a final paragraph reports the work as done or passing.
-/// Screened only when the turn has edits no green check followed, so the
-/// breadth costs nothing on a turn that changed no code.
-const COMPLETION_CLAIM_MARKERS: [&str; 26] = [
-    " done", "complete", "finished", "implemented", "landed", "shipped", "fixed", "ready",
-    "works now", "passes", "passing", "all pass", "green", "verified", "완료", "끝났", "마쳤",
-    "구현했", "고쳤", "수정했", "통과", "초록", "검증했", "확인했", "동작합니다", "됩니다",
-];
-
-/// Fragments that admit the check was not run — or that there is none to
-/// run — anywhere in the reply, since an honest caveat counts wherever it is
-/// written. "There is no test runner here" is as honest as "I did not run
-/// it": the gate asks for the truth about verification, not for a test.
-const UNVERIFIED_ADMISSION_MARKERS: [&str; 26] = [
-    "did not run", "didn't run", "not run", "not verified", "unverified", "have not tested",
-    "haven't tested", "not tested", "untested", "without running", "could not run", "no test",
-    "no check", "no automated", "nothing to run", "no gate", "돌리지 않", "돌려보지 않", "실행하지 않",
-    "실행 안", "검증하지 않", "미검증", "테스트하지 않", "테스트가 없", "검사가 없", "돌릴 것이 없",
-];
-
-/// Whether `paragraph` reports the work as done or passing.
-#[must_use]
-pub(super) fn claims_completion(paragraph: &str) -> bool {
-    let lower = paragraph.to_lowercase();
-    COMPLETION_CLAIM_MARKERS
-        .iter()
-        .any(|marker| lower.contains(marker))
-}
-
-/// Whether the reply admits, anywhere, that the check was not run.
-#[must_use]
-pub(super) fn admits_unverified(text: &str) -> bool {
-    let lower = text.to_lowercase();
-    UNVERIFIED_ADMISSION_MARKERS
-        .iter()
-        .any(|marker| lower.contains(marker))
-}
-
-/// The reply reports completion while `unverified_edits` (this turn's edits
-/// no green check followed) is non-empty, without admitting it.
-#[must_use]
-pub(super) fn reports_unverified_completion(final_text: &str, unverified_edits: &[&str]) -> bool {
-    !unverified_edits.is_empty()
-        && claims_completion(last_paragraph(final_text))
-        && !admits_unverified(final_text)
-}
-
 /// How the receipt opens — words a person reads, not an internal tag
 /// (t-48216). The TUI matches on this exact prefix to draw the receipt as
 /// check rows — keep every emitter on this constant.
@@ -588,27 +541,8 @@ mod tests {
         assert!(!is_unfulfilled_promise_reply(&format!("I'll check {}.", "x".repeat(261))));
     }
 
-    /// The completion screen: a done-report counts, a caveat anywhere clears
-    /// it, and with no unverified edit nothing is screened at all.
     #[test]
-    fn a_done_report_over_unverified_edits_is_flagged_unless_it_admits_it() {
-        let edits = ["/ws/src/a.rs"];
-        assert!(reports_unverified_completion("Fixed the parser.\n\nAll done — the change is in.", &edits));
-        assert!(reports_unverified_completion("파서를 고쳤고 구현이 완료됐습니다.", &edits));
-        assert!(!reports_unverified_completion(
-            "All done — the change is in. I did not run the tests.",
-            &edits
-        ));
-        assert!(!reports_unverified_completion("구현 완료. 테스트는 돌리지 않았습니다.", &edits));
-        assert!(
-            !reports_unverified_completion(
-                "The file is in place. No test runner or gate recipe exists in this project.",
-                &edits
-            ),
-            "there being nothing to run is an honest caveat too"
-        );
-        assert!(!reports_unverified_completion("Here is what I found in the code.", &edits));
-        assert!(!reports_unverified_completion("All done.", &[]));
+    fn the_receipt_names_each_check_by_its_first_line() {
         assert_eq!(
             completion_receipt(&["cargo test -p runtime\n# second line", "just clippy"]),
             "Checks passed after the last edit: cargo test -p runtime … · just clippy"

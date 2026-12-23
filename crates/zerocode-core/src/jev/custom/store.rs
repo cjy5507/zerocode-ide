@@ -11,10 +11,9 @@
 //!   folder; [`forget_deleted`] removes it.
 //! - `.lock` is held by whatever writes.
 //!
-//! Every write is the project-rules store's (`super::super::project_rules`):
-//! under the lock, into a temporary file renamed over the old one; and a
-//! definition is read back only while its bytes still hash to its name.
-//! New directories and files are owner-only on Unix.
+//! Every write is made under the lock, into a temporary file renamed over the
+//! old one; and a definition is read back only while its bytes still hash to
+//! its name. New directories and files are owner-only on Unix.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
@@ -48,7 +47,7 @@ const ASK_WHEN_MAX_BYTES: usize = 256 * 1024;
 /// Hex digits in a version's name: a SHA-256, written out.
 const VERSION_HEX_DIGITS: usize = 64;
 
-/// How long a writer waits for another to let go of the store before it reports it busy: the project-rules store's wait.
+/// How long a writer waits for another to let go of the store before it reports it busy.
 const LOCK_WAIT: Duration = Duration::from_millis(25);
 
 /// How often a waiting writer looks again.

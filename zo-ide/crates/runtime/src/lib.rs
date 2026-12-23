@@ -15,7 +15,6 @@ mod config;
 pub mod context_compression;
 mod conversation;
 pub use conversation::step_rubric_words;
-pub use conversation::claim_check;
 mod convert_messages;
 pub mod desk_guard;
 pub mod file_neighbours;

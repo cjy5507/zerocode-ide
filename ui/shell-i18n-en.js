@@ -1550,9 +1550,6 @@ registerI18nCatalog("en", {
     "settings.typesafe.step_effortSummary": "Judges how deeply zo should think at each step of a turn. When on, it thinks harder when stuck and less on routine steps.",
     "settings.typesafe.step_effortHint": "Adjusts zo's thinking depth (reasoning effort) per request inside one turn. The existing rules read the previous tool calls (only reads? the same call repeated? a failing test?) and move the next request's depth a step or two up or down; a judgment is requested only on the steps the rules are unsure about, and once every five steps. What is sent is the same first 2,000 characters of the turn that Model choice judgment sends, plus one line of numbers. Left unset, only the rules run and record, and nothing is sent.",
     "settings.typesafe.agent_tool": "Judgment tool for agents",
-    "settings.typesafe.project_rules": "Project rule checks",
-    "settings.typesafe.project_rulesSummary": "Compare registered project instructions with the completed turn. When enabled, pass a bounded advisory to the next turn once.",
-    "settings.typesafe.project_rulesHint": "Checks use definitions bound to the source text and its hash. Changed instructions require a new definition. Deterministic checks stay in code; only semantic rules ask Jev. The request contains bounded rule text, task evidence and the final response. Record-only mode sends no advisory, and missing or ambiguous evidence is not treated as a violation.",
     "settings.typesafe.custom": "Decisions you made",
     "settings.typesafe.customSummary": "Choose a question, when to ask it and which inputs to send. A new decision only records results. Turn it on to pass qualifying answers to the agent.",
     "settings.typesafe.customHint": "Only the selected inputs accompany the question and criteria. Limits are {{task}} characters for the request, {{reply}} for the last reply, {{evidence}} KiB of tool output and {{paths}} edited paths. Before a command, inputs can include the command ({{command}} characters), working folder and the first request line ({{firstLine}} characters). On demand, context and up to {{items}} items are limited to {{item}} characters each. Suspected secrets are refused on save and filtered before sending. Both individual and shared hourly limits apply. Decisions cannot execute or approve commands.",
@@ -1616,7 +1613,6 @@ registerI18nCatalog("en", {
     "jev.recent.empty": "No judgments recorded yet.",
     // Jev review: local evidence and explicit outcomes.
     "jev.token.settingsChanged": "Cancelled after settings changed",
-    "jev.token.rulesUnavailable": "Check or rebuild the project rule definition",
     "jev.review.title": "Review decisions",
     "jev.review.about": "Inspect uncertain decisions and random samples, then record what happened.",
     "jev.review.load": "Load samples",
