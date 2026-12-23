@@ -289,6 +289,20 @@ pub struct PromptCacheStats {
     pub cache_read_models: std::collections::BTreeSet<String>,
 }
 
+impl PromptCacheStats {
+    /// Stamp whose usage this is on every request, not only on a break: the
+    /// sessions that most need explaining are the ones that never broke. The
+    /// two `last_` fields went unwritten for their whole life once — see
+    /// [`Self::last_model`] for how the guarding test hid that.
+    fn name_the_model(&mut self, request: &MessageRequest, usage: &Usage) {
+        self.last_model = Some(request.model.clone());
+        self.last_provider = Some(provider_family_for_model(&request.model).to_string());
+        if usage.cache_read_input_tokens > 0 {
+            self.cache_read_models.insert(request.model.clone());
+        }
+    }
+}
+
 /// What one wire message IS, without its text: enough to name a prefix rewrite
 /// without storing (or ever logging) prompt content.
 ///
@@ -936,16 +950,8 @@ impl PromptCache {
         );
 
         inner.stats.tracked_requests += 1;
-        // Stamp the attribution on every request, not only on a break: the
-        // sessions that most need explaining are the ones that never broke.
-        // These two lines were missing for the whole life of the fields — see
-        // `PromptCacheStats::last_model` for how the guarding test hid that.
-        inner.stats.last_model = Some(request.model.clone());
-        inner.stats.last_provider = Some(provider_family_for_model(&request.model).to_string());
+        inner.stats.name_the_model(request, usage);
         apply_usage_to_stats(&mut inner.stats, usage, &request_hash, "api-response");
-        if usage.cache_read_input_tokens > 0 {
-            inner.stats.cache_read_models.insert(request.model.clone());
-        }
         inner.stats.last_first_divergence_index = first_divergence_index;
         inner.stats.last_prefix_stable_messages = prefix_stable_count;
         inner.stats.last_prev_message_count = prev_message_count;
