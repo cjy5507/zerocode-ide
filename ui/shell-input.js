@@ -3497,6 +3497,7 @@ async function runFileSearch() {
     fileHits.hidden = true;
     fileTextHits.hidden = true;
     fileTree.hidden = false;
+    payTree();
     return;
   }
 

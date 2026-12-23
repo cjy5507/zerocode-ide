@@ -4093,7 +4093,11 @@ function noteUsageMayHaveMoved() {
  * repository is real work, and the panel re-reads itself when it opens. */
 const SCM_SETTLE_MS = 1_500;
 
+/* Whether files may have changed while the file tree was out of sight: it is read when it shows again. */
+let treeOwed = false;
+
 function refreshScmIfShowing() {
+  treeOwed = !fileTreeShowing();
   // The file tree wears the same answer (t-24298): its badges, numbers and
   // head go stale exactly like the panel's list, so either one on screen is
   // somebody looking.
@@ -4104,6 +4108,11 @@ function refreshScmIfShowing() {
   // The panel's own refresh asks where the branch stands; with only the tree
   // up, its head asks for that alone.
   if (el("activity-scm").hidden) void askUpstream();
+}
+
+/* Called where the tree can come back into sight: its tab, its column, the search list that stood in its place. */
+function payTree() {
+  if (treeOwed && fileTreeShowing()) refreshScmIfShowing();
 }
 
 function noteScmMayHaveChanged() {

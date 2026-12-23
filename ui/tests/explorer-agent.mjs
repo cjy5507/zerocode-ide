@@ -632,16 +632,45 @@ export async function testExplorerRows(browser, origin, ok) {
     });
     ok("when an agent goes quiet, files a command made or removed come and go in their order, and a name being typed is left alone", JSON.stringify(moved.top) === JSON.stringify(["docs", "src", "NEW.md", "README.md"]) && moved.gone && moved.open && moved.typing, JSON.stringify(moved));
 
+    const owed = await page.evaluate(async () => {
+      const { row, settle } = window.__XT__;
+      const listing = window.__ANSWER__.list_dir;
+      const made = [];
+      window.__ANSWER__.list_dir = (args) => [...listing(args), ...(args.path === "" ? made : [])];
+      window.__ANSWER__.search_files = () => ["README.md"];
+      // `refreshScmIfShowing` is what an agent going quiet calls.
+      const missed = async (name, hide, show) => {
+        await hide();
+        made.push({ name, is_dir: false });
+        refreshScmIfShowing();
+        await settle(8);
+        const before = Boolean(row(name));
+        show();
+        await settle(8);
+        return [before, Boolean(row(name))];
+      };
+      return {
+        tab: await missed("TAB.md", () => setActivityItem("scm"), () => setActivityItem("files")),
+        fold: await missed("FOLD.md", () => setPanelFolded("aside", true), () => setPanelFolded("aside", false)),
+        search: await missed("SEARCH.md", () => { fileSearch.value = "read"; return runFileSearch(); }, () => { fileSearch.value = ""; void runFileSearch(); }),
+      };
+    });
+    ok("a file made while the tree was behind another tab, a folded column or a search has its row when the tree shows again",
+      Object.values(owed).every(([before, after]) => !before && after), JSON.stringify(owed));
+
     const shut = await page.evaluate(async () => {
       const { open, row, settle } = window.__XT__;
+      fileSearch.value = "read";
+      await runFileSearch();
+      const searching = fileTree.hidden;
       el("aside-root").click();
       await settle();
-      const root = !open("src") && Boolean(row("src"));
+      const root = searching && !fileTree.hidden && fileHits.hidden && !open("src") && Boolean(row("src"));
       await row("src")._treeUnfold(true);
       await reloadFileSurfaces();
       return { root, workspace: !open("src") && Boolean(row("src")) };
     });
-    ok("the root button shuts every folder, and another workspace's tree starts shut", shut.root && shut.workspace, JSON.stringify(shut));
+    ok("the root button leaves a search and shuts every folder, and another workspace's tree starts shut", shut.root && shut.workspace, JSON.stringify(shut));
     ok("the rows suite raised no renderer faults", faults.length === 0, faults.join(" | "));
   } finally {
     await page.close();

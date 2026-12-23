@@ -281,6 +281,7 @@ function setActivityItem(name) {
     }
     refreshScm();
   }
+  if (name === "files") payTree();
   // Only on arrival. The panel spends three network reads to paint, so it
   // asks when somebody looks at it rather than on a timer nobody is watching
   // — and the timer that DOES run (t-2733) runs only while it is looked at,
@@ -510,6 +511,7 @@ function dressRails() {
     syncBrowserPanes();
   }
   if (typeof resumeWorktreeSpinIfVisible === "function") resumeWorktreeSpinIfVisible();
+  payTree();
 }
 
 /* The rail's tabs stand in a column and each says whether its panel is open. */
