@@ -2,9 +2,9 @@
 //!
 //! `AGENT_COMPLETION_TX` is the broadcast channel the TUI subscribes to
 //! once at startup (status-only summary). `CompletionStore` keeps
-//! recent full results indexed by agent id so the `GetAgentCompletion`
-//! polling tool can resolve answers after the fact without growing for
-//! the full process lifetime.
+//! recent full results indexed by agent id, so whoever waits for an agent
+//! (a fan-out, a workflow, the session's own pump) finds one that ended
+//! before the wait began, without growing for the full process lifetime.
 //!
 //! `notify_agent_completion` is the single shared write path used by
 //! every `execute_agent_*` variant in [`super`] — it stamps both
@@ -482,14 +482,14 @@ pub(super) fn notify_agent_message(notice: AgentCompletion) -> MainMessageReceip
     }
 }
 
-// ---- Completion store (single-responsibility wait/poll primitive) -----------
+// ---- Completion store (single-responsibility wait primitive) ----------------
 //
-// 모델이 `GetAgentCompletion(agent_ids, wait_ms)` 도구로 sub-agent 완료를
-// **동기 sync 함수** 안에서 회수하기 위한 store. 채널과 분리한 이유:
+// sub-agent 완료를 **동기 sync 함수** 안에서 기다리고 회수하기 위한 store.
+// 채널과 분리한 이유:
 //
 //   * 채널 (`AGENT_COMPLETION_TX`) = TUI display 용 — receiver 가 한 곳
 //     (`tui_loop`) 에서만 소비.
-//   * 스토어 (`CompletionStore`) = 도구 polling 용 — 여러 caller 가
+//   * 스토어 (`CompletionStore`) = 기다리는 쪽 용 — 여러 caller 가
 //     같은 `agent_id` 를 시간차로 조회 가능, 최근 full result 를 보관.
 //
 // `std::sync::Condvar` 기반: tokio 의존 없이 sync 도구 함수에서 직접
@@ -543,14 +543,6 @@ impl CompletionStore {
         if state.entries.remove(agent_id).is_some() {
             self.cond.notify_all();
         }
-    }
-
-    fn contains(&self, agent_id: &str) -> bool {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .entries
-            .contains_key(agent_id)
     }
 
     fn publish(&self, completion: AgentCompletion) -> bool {
@@ -627,7 +619,7 @@ impl CompletionStore {
     fn wait_for_all(
         &self,
         ids: &[String],
-        timeout: Option<Duration>,
+        timeout: Duration,
         cancel: Option<&AtomicBool>,
         on_done: Option<&mut dyn FnMut(&AgentCompletion)>,
     ) -> Vec<AgentCompletion> {
@@ -637,20 +629,17 @@ impl CompletionStore {
     fn wait(
         &self,
         ids: &[String],
-        timeout: Option<Duration>,
+        timeout: Duration,
         cancel: Option<&AtomicBool>,
         mut on_done: Option<&mut dyn FnMut(&AgentCompletion)>,
         return_on_completion: bool,
     ) -> Vec<AgentCompletion> {
-        let deadline = timeout.map(|timeout| {
-            let now = Instant::now();
-            // A finite-but-overflowing timeout must NOT collapse into the
-            // `None` sentinel (which means "wait forever" below) — saturate to
-            // a far-future bounded deadline instead. `Instant` has no
-            // `saturating_add`; this is unreachable for realistic durations.
-            now.checked_add(timeout)
-                .unwrap_or_else(|| now + Duration::from_secs(86_400 * 365))
-        });
+        let now = Instant::now();
+        // An overflowing timeout saturates to a far-future deadline: `Instant`
+        // has no `saturating_add`. Unreachable for realistic durations.
+        let deadline = now
+            .checked_add(timeout)
+            .unwrap_or_else(|| now + Duration::from_secs(86_400 * 365));
         let is_cancelled = || cancel.is_some_and(|flag| flag.load(Ordering::Relaxed));
         let mut guard = self
             .state
@@ -696,40 +685,22 @@ impl CompletionStore {
             if all_present || (return_on_completion && !collected.is_empty()) {
                 break;
             }
-            match (deadline, cancel.is_some()) {
-                (Some(deadline), observe_cancel) => {
-                    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                        break;
-                    };
-                    // Cap each wait to a poll slice only when a cancel flag is
-                    // present, so cancellation is seen without busy-polling the
-                    // non-cancellable path.
-                    let wait = if observe_cancel {
-                        remaining.min(CANCEL_POLL_SLICE)
-                    } else {
-                        remaining
-                    };
-                    let (next_guard, _wait_result) = self
-                        .cond
-                        .wait_timeout(guard, wait)
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    guard = next_guard;
-                }
-                (None, true) => {
-                    // Unbounded wait that still observes cancel: block in slices.
-                    let (next_guard, _wait_result) = self
-                        .cond
-                        .wait_timeout(guard, CANCEL_POLL_SLICE)
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    guard = next_guard;
-                }
-                (None, false) => {
-                    guard = self
-                        .cond
-                        .wait(guard)
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                }
-            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            // Cap each wait to a poll slice only when a cancel flag is
+            // present, so cancellation is seen without busy-polling the
+            // non-cancellable path.
+            let wait = if cancel.is_some() {
+                remaining.min(CANCEL_POLL_SLICE)
+            } else {
+                remaining
+            };
+            let (next_guard, _wait_result) = self
+                .cond
+                .wait_timeout(guard, wait)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard = next_guard;
             Self::prune_expired_locked(&mut guard, Instant::now());
         }
         ids.iter()
@@ -787,14 +758,11 @@ fn completion_store() -> &'static CompletionStore {
     AGENT_COMPLETION_STORE.get_or_init(CompletionStore::new)
 }
 
-pub(super) fn agent_completion_is_published(agent_id: &str) -> bool {
-    completion_store().contains(agent_id)
-}
-
-/// 모델 polling 도구(`GetAgentCompletion`)가 호출하는 동기 wait.
+/// Block until every one of `ids` has ended or `timeout` is over; one that has
+/// not ended by then comes back as `still_running`.
 #[must_use]
 pub fn wait_for_agent_completions(ids: &[String], timeout: Duration) -> Vec<AgentCompletion> {
-    completion_store().wait_for_all(ids, Some(timeout), None, None)
+    completion_store().wait_for_all(ids, timeout, None, None)
 }
 
 /// Like [`wait_for_agent_completions`] but observes a cooperative cancel flag:
@@ -806,7 +774,7 @@ pub fn wait_for_agent_completions_cancellable(
     timeout: Duration,
     cancel: Option<&AtomicBool>,
 ) -> Vec<AgentCompletion> {
-    completion_store().wait_for_all(ids, Some(timeout), cancel, None)
+    completion_store().wait_for_all(ids, timeout, cancel, None)
 }
 
 /// [`wait_for_agent_completions_cancellable`] plus a completion-order observer:
@@ -821,7 +789,7 @@ fn wait_for_agent_completions_observed(
     cancel: Option<&AtomicBool>,
     on_done: &mut dyn FnMut(&AgentCompletion),
 ) -> Vec<AgentCompletion> {
-    completion_store().wait_for_all(ids, Some(timeout), cancel, Some(on_done))
+    completion_store().wait_for_all(ids, timeout, cancel, Some(on_done))
 }
 
 /// Observe the next available completions without cancelling unfinished agents.
@@ -831,18 +799,7 @@ pub(crate) fn wait_for_next_agent_completions(
     cancel: Option<&AtomicBool>,
     on_done: &mut dyn FnMut(&AgentCompletion),
 ) -> Vec<AgentCompletion> {
-    completion_store().wait(ids, Some(timeout), cancel, Some(on_done), true)
-}
-
-/// Internal orchestration wait: block until every spawned agent has produced its
-/// terminal completion. Unlike the polling tool path, this never fabricates a
-/// `still_running` result just because a wall-clock collection window elapsed.
-// Retained seam: the only entry point to `wait_for_all`'s unbounded-wait
-// (timeout = None) contract, which the store tests pin down. Orchestration
-// callers currently prefer the observed/timeout variants.
-#[allow(dead_code)]
-pub fn wait_for_agent_completions_until_done(ids: &[String]) -> Vec<AgentCompletion> {
-    completion_store().wait_for_all(ids, None, None, None)
+    completion_store().wait(ids, timeout, cancel, Some(on_done), true)
 }
 
 /// Forget a terminal completion before reusing its agent id for a resumed run.
@@ -992,14 +949,14 @@ mod completion_store_tests {
         store.record(completion("a", "completed", Some("first")));
         let ids = vec!["b".to_owned(), "a".to_owned()];
         let mut observed = Vec::new();
-        let first = store.wait(&ids, Some(Duration::from_secs(5)), None, Some(&mut |done| {
+        let first = store.wait(&ids, Duration::from_secs(5), None, Some(&mut |done| {
             observed.push(done.agent_id.clone());
         }), true);
         assert_eq!(first[0].status, "still_running");
         assert_eq!(first[1].result.as_deref(), Some("first"));
         assert_eq!(observed, vec!["a"]);
         store.record(completion("b", "completed", Some("later")));
-        let all = store.wait_for_all(&ids, Some(Duration::ZERO), None, None);
+        let all = store.wait_for_all(&ids, Duration::ZERO, None, None);
         assert_eq!(all[0].result.as_deref(), Some("later"));
         assert_eq!(all[1].result.as_deref(), Some("first"));
     }
@@ -1012,12 +969,12 @@ mod completion_store_tests {
         let started = Instant::now();
         let timeout = Duration::from_millis(10);
         let mut seen = Vec::new();
-        let result = store.wait(&ids, Some(timeout), None, Some(&mut |done| seen.push(done.agent_id.clone())), true);
+        let result = store.wait(&ids, timeout, None, Some(&mut |done| seen.push(done.agent_id.clone())), true);
         assert!(started.elapsed() >= timeout);
         assert!(seen.is_empty());
         assert_eq!(result[0].status, "still_running");
         store.record(completion("a", "completed", Some("done")));
-        assert_eq!(store.wait(&ids, Some(Duration::ZERO), None, None, true)[0].status, "completed");
+        assert_eq!(store.wait(&ids, Duration::ZERO, None, None, true)[0].status, "completed");
     }
 
     #[test]
@@ -1025,13 +982,13 @@ mod completion_store_tests {
         let store = CompletionStore::new();
         let ids = vec!["a".to_owned()];
         let cancel = AtomicBool::new(true);
-        let absent = store.wait(&ids, Some(Duration::ZERO), None, None, true);
+        let absent = store.wait(&ids, Duration::ZERO, None, None, true);
         assert_eq!(absent[0].status, "still_running");
         store.record(completion("a", "completed", Some("done")));
-        let cancelled = store.wait(&ids, None, Some(&cancel), None, true);
+        let cancelled = store.wait(&ids, Duration::from_secs(5), Some(&cancel), None, true);
         assert_eq!(cancelled[0].status, "still_running");
         cancel.store(false, Ordering::Relaxed);
-        assert_eq!(store.wait(&ids, None, Some(&cancel), None, true)[0].status, "completed");
+        assert_eq!(store.wait(&ids, Duration::from_secs(5), Some(&cancel), None, true)[0].status, "completed");
     }
 
     #[test]
@@ -1121,31 +1078,6 @@ mod completion_store_tests {
         );
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].status, "completed");
-    }
-
-    #[test]
-    fn unbounded_wait_returns_the_actual_late_completion() {
-        let _guard = TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        reset_completion_store_for_tests();
-        let id = "eventual".to_string();
-        thread::spawn({
-            let id = id.clone();
-            move || {
-                thread::sleep(Duration::from_millis(50));
-                inject_completion_for_tests(completion(&id, "completed", Some("actual result")));
-            }
-        });
-        let start = Instant::now();
-        let result = wait_for_agent_completions_until_done(std::slice::from_ref(&id));
-        assert!(
-            start.elapsed() < Duration::from_millis(500),
-            "should wake from condvar when the actual result arrives"
-        );
-        assert_eq!(result.len(), 1);
-        assert_eq!(result[0].status, "completed");
-        assert_eq!(result[0].result.as_deref(), Some("actual result"));
     }
 
     #[test]

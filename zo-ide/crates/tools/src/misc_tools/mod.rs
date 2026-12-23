@@ -75,8 +75,7 @@ pub(crate) use agent_tools::{
     classify_lane_failure, execute_agent_with_parent_model_and_hooks, execute_agent_with_spawn,
     execute_agent_with_spawn_and_parent_model_and_hooks, final_assistant_text,
     normalize_subagent_type, persist_agent_terminal_state, push_output_block,
-    wait_for_agent_completions_cancellable,
-    wait_for_agent_completions_until_done, workflow_concurrency_limit,
+    wait_for_agent_completions_cancellable, workflow_concurrency_limit,
     agent_activity_snapshot_by_id, AgentActivitySnapshot, AgentInput, AgentJob, AgentOutput,
     SubagentToolExecutor, AGENT_MODEL_ENV,
 };
@@ -373,7 +372,7 @@ pub(crate) fn run_stop_agent(
 /// The compact table's columns, in the order a row prints them. One table,
 /// read by the header and by every cell, so a renamed column cannot leave the
 /// header saying one thing and the rows another.
-pub(crate) const ROSTER_COLUMNS: [&str; 8] = [
+pub(crate) const ROSTER_COLUMNS: [&str; 7] = [
     "id",
     "name",
     "status",
@@ -381,7 +380,6 @@ pub(crate) const ROSTER_COLUMNS: [&str; 8] = [
     "pane",
     "receipt",
     "gen",
-    "completion",
 ];
 
 /// What an empty roster says. A model that asked for the list deserves a
@@ -390,9 +388,6 @@ pub(crate) const NO_AGENTS_LINE: &str = "no agents in this session";
 
 /// The table's stand-in for a fact this row does not have.
 const ROSTER_ABSENT_CELL: &str = "-";
-
-/// The `completion` cell of an agent whose result is sitting in the store.
-const ROSTER_COMPLETION_WAITING: &str = "waiting";
 
 /// How `ListAgents` renders. JSON is the default because the tool result is
 /// read by a model; the table is for a human-facing surface that wants one
@@ -450,7 +445,6 @@ fn roster_row_json(row: &agent_tools::AgentRosterRow) -> serde_json::Value {
         "pane": row.pane,
         "lastReceipt": row.last_receipt,
         "run_generation": row.run_generation,
-        "completion_waiting": row.completion_waiting,
     })
 }
 
@@ -494,11 +488,6 @@ fn roster_row_cells(row: &agent_tools::AgentRosterRow) -> [String; ROSTER_COLUMN
         row.pane.clone().unwrap_or_else(absent),
         row.last_receipt.map_or_else(absent, str::to_string),
         row.run_generation.to_string(),
-        if row.completion_waiting {
-            ROSTER_COMPLETION_WAITING.to_string()
-        } else {
-            absent()
-        },
     ]
 }
 

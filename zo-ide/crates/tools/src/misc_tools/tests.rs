@@ -3644,11 +3644,6 @@ mod list_agents_tool {
         assert_eq!(inline["pane"], json!(null), "a thread has no pane of its own");
         assert_eq!(inline["lastReceipt"], json!("consumed"), "{rendered}");
         assert_eq!(inline["run_generation"], json!(1), "{rendered}");
-        assert_eq!(
-            inline["completion_waiting"],
-            json!(false),
-            "nothing has been published for it yet: {rendered}"
-        );
 
         let pane = &agents[1];
         assert_eq!(pane["id"], json!("agent-pane"), "started later, listed later");

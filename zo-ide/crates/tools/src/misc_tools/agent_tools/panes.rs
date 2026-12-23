@@ -531,7 +531,7 @@ fn finished(job: &AgentJob, result: &TeammateResult) -> AgentCompletion {
 /// Write the terminal manifest and build the completion, in that order.
 ///
 /// The manifest first because it is what every READER of the store believes —
-/// the HUD's live rows, the orphan reaper, a later `GetAgentCompletion`. A
+/// the HUD's live rows, the orphan reaper, a later `ListAgents`. A
 /// completion published against a manifest still saying `running` is the
 /// signature of an agent that "finished" and stayed on screen forever.
 fn settled(

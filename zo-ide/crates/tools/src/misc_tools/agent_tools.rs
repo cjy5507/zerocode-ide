@@ -126,8 +126,7 @@ pub use self::completion::{
     clear_background_agent, is_background_agent, mark_background_agent,
     background_task_completion, notify_background_task_completion,
     register_agent_completion_channel, wait_for_agent_completions,
-    wait_for_agent_completions_cancellable,
-    wait_for_agent_completions_until_done, AgentCompletion, AGENT_MESSAGE_STATUS,
+    wait_for_agent_completions_cancellable, AgentCompletion, AGENT_MESSAGE_STATUS,
     AGENT_STALLED_STATUS, AGENT_STARVED_STATUS,
     provider_error_class_from_completion, provider_error_class_metadata,
 };
