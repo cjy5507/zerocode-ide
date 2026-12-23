@@ -32,7 +32,7 @@ use crate::gateway::{
 };
 use crate::{
     bash_tools, codegraph_tools, file_tools, mcp_tools, misc_tools, plan_mode_v2, task_tools,
-    team_tools, web_tools, worker_tools, workflow_tools, worktree_tools,
+    team_tools, web_tools, workflow_tools, worktree_tools,
 };
 
 pub use misc_tools::ToolSearchOutput;
@@ -254,7 +254,7 @@ const CORE_TOOL_SPEC_FACTORIES: &[ToolSpecFactory] = &[
 /// Builtin tool families kept out of the per-request wire advertisement and
 /// surfaced on demand through `ToolSearch` instead — capabilities a typical
 /// turn does not need (codegraph, git worktrees, workflow runs, team ledger,
-/// cron, background workers, web, image generation). They stay registered and
+/// cron, web, image generation). They stay registered and
 /// fully executable (execution resolves by name, not by advertisement);
 /// deferral only drops their schemas from the cached prefix so a simple task
 /// does not pay for tools it will not use.
@@ -266,7 +266,6 @@ const DEFERRED_TOOL_SPEC_FACTORIES: &[ToolSpecFactory] = &[
     worktree_tools::tool_specs,
     workflow_tools::tool_specs,
     team_tools::tool_specs,
-    worker_tools::tool_specs,
     web_tools::tool_specs,
 ];
 
@@ -362,7 +361,6 @@ const DEFERRED_TOOL_NAMES_EXTRA: &[&str] = &[
     // line below is the whole promise it needs; `ZO_WIRE_TOOLS=ListAgents`
     // advertises it for a session that would rather pay the tokens.
     "ListAgents",
-    "Monitor",
     "NotebookEdit",
     // Claude Code carries this one on its wire; here it sits behind the door
     // on the same trade as `ListAgents`: the twelve seats are full (Tools
@@ -401,7 +399,6 @@ const DEFERRED_TOOL_NAMES_EXTRA: &[&str] = &[
     // one names this tool — so the name in the deferred list is enough.
     "StopAgent",
     "StructuredOutput",
-    "SyntheticOutput",
     // ── r49: the last five, to bring the wire to twelve ──────────────────
     //
     // The tool bucket's budget is 2,000 tokens and it stood at 3,935. There
@@ -710,10 +707,6 @@ const DEFERRED_TOOL_HOOKS: &[(&str, &str)] = &[
     (
         "WebSearch",
         "WebSearch/WebFetch: stale or external facts.",
-    ),
-    (
-        "WorkerCreate",
-        "Create/observe/prompt/restart/terminate guarded workers.",
     ),
     (
         "TeamCreate",
@@ -2031,7 +2024,6 @@ mod tests {
             "WorkflowSkillProject",
             "TeamInboxPost",
             "CronCreate",
-            "WorkerCreate",
             "WebSearch",
             "TaskList",
             "Council",
@@ -2180,7 +2172,6 @@ mod tests {
                 &["find_references", "file_outline", "grep"][..],
             ),
             ("WebSearch", &["WebFetch", "stale"][..]),
-            ("WorkerCreate", &["observe", "restart", "terminate"][..]),
             ("TeamCreate", &["team tasks", "inbox", "without launching"][..]),
             ("SkillDistill", &["repeatable", "proposed", "skill"][..]),
             ("SkillReview", &["approve", "discard", "active"][..]),
@@ -2369,16 +2360,33 @@ mod tests {
         );
     }
 
-    /// `TaskCreate` and `RunTaskPacket` are gone: a saved session that called
-    /// them opens with each call and its result as archived prose, never as a
-    /// tool block no handler answers.
+    /// These tools are gone: a saved session that called one opens with each
+    /// call and its result as archived prose, never as a tool block no handler
+    /// answers, and a new call gets the answer every unknown name gets.
     #[test]
-    fn a_saved_call_of_a_removed_task_tool_opens_as_archived_activity() {
+    fn a_saved_call_of_a_removed_tool_opens_as_archived_activity() {
         let registry = crate::tests::with_plugin_tools_outside_cwd_windows(Vec::new())
             .expect("empty registry");
         let resolvable = registry.resolvable_tool_names();
-        for name in ["TaskCreate", "RunTaskPacket"] {
+        for name in [
+            "TaskCreate",
+            "RunTaskPacket",
+            "Monitor",
+            "SyntheticOutput",
+            "WorkerCreate",
+            "WorkerGet",
+            "WorkerObserve",
+            "WorkerResolveTrust",
+            "WorkerAwaitReady",
+            "WorkerSendPrompt",
+            "WorkerRestart",
+            "WorkerTerminate",
+        ] {
             assert!(!resolvable.contains(name), "{name} still resolves");
+            assert!(
+                matches!(registry.execute(name, &json!({})), Err(crate::ToolError::NotFound(_))),
+                "{name} is answered like any unknown name"
+            );
             let messages = std::sync::Arc::new(vec![
                 runtime::ConversationMessage::assistant(vec![runtime::ContentBlock::ToolUse {
                     id: "t1".to_string(),

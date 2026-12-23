@@ -1,4 +1,4 @@
-//! Permission enforcement plus small utility tools (sleep, config, plan mode, monitor, messaging).
+//! Permission enforcement plus small utility tools (sleep, config, plan mode, messaging).
 //!
 //! Split out of the old flat `tests.rs` (4,133 lines) by domain;
 //! shared fixtures live in the parent module.
@@ -676,30 +676,6 @@ fn the_enforcer_reports_what_each_mode_permits() {
     assert!(
         read_only.is_allowed("glob_search", ""),
         "read-only still permits a read"
-    );
-}
-
-// --- Monitor tool tests ---
-
-#[test]
-fn monitor_returns_not_found_when_no_output_file() {
-    let result = run_tool("Monitor", &json!({"process_id": "nonexistent-proc-12345"}))
-        .expect("Monitor should succeed even without output file");
-    let output: serde_json::Value = serde_json::from_str(&result).expect("json");
-    assert_eq!(output["process_id"], "nonexistent-proc-12345");
-    assert_eq!(output["line_count"], 0);
-    assert_eq!(output["source"], "not_found");
-}
-
-#[test]
-fn monitor_rejects_empty_process_id() {
-    let error =
-        run_tool("Monitor", &json!({})).expect_err("Monitor should reject missing process_id");
-    assert!(
-        error.to_string().contains("process_id")
-            || error.to_string().contains("command")
-            || error.to_string().contains("must be provided"),
-        "unexpected error: {error}"
     );
 }
 

@@ -36,7 +36,7 @@ use crate::gateway::{
 };
 use crate::{
     artifact_tools, bash_tools, codegraph_tools, computer_tools, file_tools, image_tools, mcp_tools, misc_tools,
-    plan_mode_v2, task_tools, team_tools, web_tools, worker_tools, workflow_tools, worktree_tools,
+    plan_mode_v2, task_tools, team_tools, web_tools, workflow_tools, worktree_tools,
 };
 
 type BuiltinDispatcher = fn(
@@ -53,7 +53,6 @@ const BUILTIN_DISPATCHERS: &[BuiltinDispatcher] = &[
     artifact_tools::dispatch,
     web_tools::dispatch,
     task_tools::dispatch,
-    worker_tools::dispatch,
     team_tools::dispatch,
     mcp_tools::dispatch,
     misc_tools::dispatch,

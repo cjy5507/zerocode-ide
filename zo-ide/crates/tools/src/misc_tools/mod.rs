@@ -297,19 +297,6 @@ pub(crate) struct RemoteTriggerInput {
     pub body: Option<String>,
 }
 
-
-#[derive(Debug, Deserialize)]
-pub(crate) struct MonitorInput {
-    pub process_id: Option<String>,
-    pub command: Option<String>,
-    #[serde(default = "default_monitor_lines")]
-    pub lines: usize,
-}
-
-fn default_monitor_lines() -> usize {
-    50
-}
-
 #[derive(Debug, Deserialize)]
 pub(crate) struct SendMessageInput {
     pub to: String,
@@ -354,12 +341,6 @@ pub(crate) struct ScheduleWakeupInput {
     pub noop: bool,
     #[serde(default)]
     pub stop: bool,
-}
-
-#[derive(Debug, Deserialize)]
-pub(crate) struct SyntheticOutputInput {
-    pub tool_name: String,
-    pub output: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1154,14 +1135,6 @@ fn push_title(ctx: &ToolContext) -> String {
         Some(name) => format!("zo · {name}"),
         None => "zo".to_string(),
     }
-}
-
-pub(crate) fn run_synthetic_output(input: &SyntheticOutputInput) -> Result<String, ToolError> {
-    to_pretty_json(json!({
-        "tool_name": input.tool_name,
-        "output": input.output,
-        "injected": true,
-    }))
 }
 
 #[allow(clippy::too_many_lines)]
@@ -2792,21 +2765,6 @@ pub(crate) fn run_remote_trigger(input: RemoteTriggerInput) -> Result<String, To
     crate::http_bridge::run_http(run_remote_trigger_async(input))
 }
 
-/// Advisory webhook helper for non-tool callers such as `zo serve`.
-///
-/// It reuses the `RemoteTrigger` HTTP client and response handling, but fixes the
-/// method to POST and serializes `payload` as JSON. Callers should treat errors
-/// as best-effort notification failures rather than core turn failures.
-pub async fn notify_remote(url: &str, payload: Value) -> Result<String, ToolError> {
-    run_remote_trigger_async(RemoteTriggerInput {
-        url: url.to_string(),
-        method: Some("POST".to_string()),
-        headers: Some(json!({ "Content-Type": "application/json" })),
-        body: Some(payload.to_string()),
-    })
-    .await
-}
-
 /// Process-wide shared `reqwest::Client` for the `RemoteTrigger` tool.
 ///
 /// Per-request method, headers, and body still vary per call; only the client
@@ -2898,51 +2856,6 @@ async fn run_remote_trigger_async(input: RemoteTriggerInput) -> Result<String, T
             "success": false
         })),
     }
-}
-
-
-pub(crate) fn run_monitor(input: MonitorInput) -> Result<String, ToolError> {
-    let process_id = input.process_id.or(input.command).unwrap_or_default();
-    if process_id.trim().is_empty() {
-        return Err(ToolError::InvalidInput(
-            "either process_id or command must be provided".into(),
-        ));
-    }
-    let max_lines = input.lines;
-
-    // Attempt to read the background process output file written by
-    // `run_in_background` in bash_tools.  The convention is that background
-    // process output is stored alongside the process id.
-    let output_dir = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-    let output_file = output_dir.join(format!(".zo-bg-{}.log", process_id.trim()));
-
-    let lines: Vec<String> = if output_file.exists() {
-        let content = std::fs::read_to_string(&output_file)
-            .map_err(|e| ToolError::Execution(e.to_string()))?;
-        content
-            .lines()
-            .rev()
-            .take(max_lines)
-            .map(String::from)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect()
-    } else {
-        Vec::new()
-    };
-
-    to_pretty_json(json!({
-        "process_id": process_id,
-        "lines": lines,
-        "line_count": lines.len(),
-        "source": if output_file.exists() { "file" } else { "not_found" },
-        "message": if lines.is_empty() {
-            format!("No output found for process '{process_id}'. The process may not have started or has no output yet.")
-        } else {
-            format!("Returning last {} lines from process '{process_id}'", lines.len())
-        }
-    }))
 }
 
 /// Deliver a message to a spawned agent — the interactive-agents contract:

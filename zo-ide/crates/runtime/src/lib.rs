@@ -90,7 +90,6 @@ pub mod tool_cancel;
 pub mod tool_guard;
 pub mod trust_resolver;
 pub mod verified_state;
-pub mod worker_boot;
 
 // Re-export modules from core-types so that `crate::json`, `crate::session`,
 // `crate::usage`, `crate::lane_events`, and `crate::sse` still resolve for
@@ -405,10 +404,6 @@ pub fn turn_profiling_enabled() -> bool {
     std::env::var(PROFILE_TURN_ENV).is_ok()
 }
 pub use trust_resolver::{TrustConfig, TrustDecision, TrustEvent, TrustPolicy, TrustResolver};
-pub use worker_boot::{
-    Worker, WorkerEvent, WorkerEventKind, WorkerEventPayload, WorkerFailure, WorkerFailureKind,
-    WorkerPromptTarget, WorkerReadySnapshot, WorkerRegistry, WorkerStatus, WorkerTrustResolution,
-};
 
 /// Writes one diagnostic line straight to stderr, past libtest's output capture, so
 /// the line is on record even when the test is killed while it waits (t-43412).

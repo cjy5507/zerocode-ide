@@ -59,7 +59,6 @@ mod team_tools;
 mod tool_digest;
 pub mod wakeup_store;
 mod web_tools;
-mod worker_tools;
 mod workflow_tools;
 mod workspace_scope_guard;
 mod workspace_checkpoint;
@@ -201,7 +200,7 @@ pub use misc_tools::{
     runs_on_the_helper_model,
     reconcile_dead_agent_worker,
     mark_background_agent,
-    background_task_completion, notify_background_task_completion, notify_remote,
+    background_task_completion, notify_background_task_completion,
     parent_session_belongs,
     register_agent_completion_channel,
     reap_orphaned_agents, stop_agent_for_session, stop_running_agents_since,

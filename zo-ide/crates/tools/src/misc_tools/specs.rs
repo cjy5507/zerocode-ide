@@ -268,20 +268,6 @@ pub(crate) fn tool_specs() -> Vec<ToolSpec> {
             required_permission: PermissionMode::ReadOnly,
         },
         ToolSpec {
-            name: "SyntheticOutput",
-            description: "Inject synthetic tool output for testing or scripted flows.",
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "tool_name": { "type": "string" },
-                    "output": { "type": "string" }
-                },
-                "required": ["tool_name", "output"],
-                "additionalProperties": false
-            }),
-            required_permission: PermissionMode::DangerFullAccess,
-        },
-        ToolSpec {
             name: "StopAgent",
             description: "Stop one sub-agent this session spawned, by its exact agent id. Use it when an agent you launched is no longer worth its remaining cost — it is repeating itself, chasing a path the task no longer needs, or waiting on something that will not arrive — and you would otherwise leave it running with nobody watching. It refuses anything it cannot prove you own, so it can only ever end your own work. Give `reason` in one plain sentence; it is recorded on the agent and shown to the user. Do NOT use this to \"clean up\" agents that are simply slow: a running agent still holds everything it has learned, and stopping it throws that away.",
             input_schema: json!({
@@ -596,20 +582,6 @@ pub(crate) fn tool_specs() -> Vec<ToolSpec> {
                 "additionalProperties": false
             }),
             required_permission: PermissionMode::DangerFullAccess,
-        },
-        ToolSpec {
-            name: "Monitor",
-            description: "Stream stdout lines from a background process as notifications.",
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "process_id": { "type": "string" },
-                    "command": { "type": "string" },
-                    "lines": { "type": "integer", "minimum": 1 }
-                },
-                "additionalProperties": false
-            }),
-            required_permission: PermissionMode::ReadOnly,
         },
         ToolSpec {
             name: "SendMessage",
