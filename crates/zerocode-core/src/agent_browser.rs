@@ -4125,6 +4125,37 @@ printf 'ok\n200'
         );
     }
 
+    /// An act waits for the page the one before it may be bringing. A key sent
+    /// to whatever has the focus is the next of one gesture, a look waits by a
+    /// rule of its own, and `wait` by its own time.
+    #[test]
+    fn an_act_waits_its_turn_and_a_bare_key_does_not() {
+        let argv = |line: &[&str]| line.iter().map(|w| (*w).to_string()).collect::<Vec<_>>();
+        for waits in [
+            &["type", "b", "#q", "x"][..],
+            &["fill", "b", "{}"],
+            &["click", "b", "#go"],
+            &["click", "b", "--mark", "2"],
+            &["press", "b", "enter", "#q"],
+            &["scroll", "b", "down"],
+            &["upload", "b", "#file", "/tmp/a.txt"],
+            &["goto", "b", "https://example.com/"],
+            &["close", "b"],
+        ] {
+            assert!(waits_its_turn(&argv(waits)), "{waits:?}");
+        }
+        for at_once in [
+            &["press", "b", "down"][..],
+            &["read", "b"],
+            &["marks", "b"],
+            &["wait", "b", "#q"],
+            &["open", "https://example.com/"],
+            &[],
+        ] {
+            assert!(!waits_its_turn(&argv(at_once)), "{at_once:?}");
+        }
+    }
+
     /// Visible is not settled and settled is not done: the verdict never
     /// reads whether the page was hidden — a painted page still changing is
     /// not ready, a hidden one that stood still is — and its three words say

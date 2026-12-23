@@ -34364,18 +34364,20 @@ mod browser_look_settle_pin {
         assert_eq!(unread_since(tab), Some(Unread::Left));
         waited_for(tab, (9, 12));
         assert_eq!((last_act(tab), unread_since(tab)), (None, None));
-        // What was written since does not bring back the page an act left.
+        // What was written since does not bring back the page an act left, and
+        // the act behind it has no page to wait for.
         assert_eq!(Unread::after("type", None), Unread::Written);
-        for left in ["open", "goto", "click", "press"] {
-            assert_eq!(Unread::after(left, None), Unread::Left, "{left}");
+        for leaves in ["open", "goto", "click", "press"] {
+            assert_eq!(Unread::after(leaves, None), Unread::Leaving, "{leaves}");
         }
-        for wrote in ["type", "fill"] {
-            assert_eq!(Unread::after(wrote, Some(Unread::Left)), Unread::Left);
+        for before in [Unread::Leaving, Unread::Left] {
+            assert_eq!(Unread::after("fill", Some(before)), Unread::Left);
         }
 
         // The wait stands inside the look's own hold on the tab: a person who
         // takes the tab ends it.
         let door = block_after(shipped_backend(), "async fn answer_browser_command(");
+        let door = &door[door.find("let dispatching = async {").expect("the step")..];
         let steps = [
             "let dispatching = async {",
             "await_last_act(",
@@ -34385,6 +34387,30 @@ mod browser_look_settle_pin {
         ]
         .map(|step| door.find(step).unwrap_or_else(|| panic!("no {step}")));
         assert!(steps.is_sorted(), "{steps:?}");
+    }
+
+    /// The acts of one command follow each other faster than a page comes. One
+    /// behind an act that may be bringing another page waits for it, before it
+    /// takes the tab — a wait cut short there leaves no act of unknown outcome
+    /// — and together with the longest act inside what the bridge waits for.
+    #[test]
+    fn an_act_behind_one_that_may_leave_the_page_waits_for_the_page() {
+        let door = block_after(shipped_backend(), "async fn answer_browser_command(");
+        let steps = [
+            "look_for_name(app, argv, pane, expected_revision)",
+            "waits_its_turn(argv)",
+            "== Some(cmd::browser::Unread::Leaving)",
+            ".admits_a_name(label, pane)",
+            "cmd::browser::BROWSER_TURN_WAIT",
+            "await_last_act(",
+            ".begin_agents(",
+        ]
+        .map(|step| door.find(step).unwrap_or_else(|| panic!("no {step}")));
+        assert!(steps.is_sorted(), "{steps:?}");
+        assert!(
+            cmd::browser::BROWSER_TURN_WAIT + cmd::browser::BROWSER_DOOR_BUDGET
+                < zerocode_hookd::TEAM_DEADLINE
+        );
     }
 
     /// Seen is not settled and settled is not done: a visible page painting
@@ -42146,8 +42172,10 @@ async fn a_press_behind_an_act_not_yet_read_leaves_what_cannot_be_taken_back() {
     assert_eq!(kinds(None).await, None, "its page was read");
     let wrote = kinds(Some(Unread::Written)).await.expect("held");
     assert_eq!(wrote, ["payment", "transfer", "delete"]);
-    let left = kinds(Some(Unread::Left)).await.expect("held");
-    assert_eq!(left, ["payment", "transfer", "delete", "commit"]);
+    for left in [Unread::Leaving, Unread::Left] {
+        let left = kinds(Some(left)).await.expect("held");
+        assert_eq!(left, ["payment", "transfer", "delete", "commit"]);
+    }
 
     let refusal = |kind: &str| {
         page_failure(&serde_json::json!({
