@@ -177,6 +177,58 @@ export async function testCommitWorkspace(browser, origin, ok) {
     const form = await page.evaluate(() => ({ up: !el("pr-new-scrim").hidden, title: el("pr-new-title").value }));
     ok("the pull request form closes instead of filling itself from the workspace the person went to",
       stopped(seeded) && !form.up && form.title !== "Of the other", JSON.stringify({ seeded, form }));
+    const titleIn = async (path, subject, typed = null) => {
+      await go(page, path);
+      return page.evaluate(async ([subject, typed]) => {
+        window.__ANSWER__.pull_request_seed = () => ({ base: "main", branch: "wt/b", title: subject });
+        await openPullRequestForm();
+        const { value } = el("pr-new-title");
+        if (typed !== null) el("pr-new-title").value = typed;
+        closePullRequestForm();
+        delete window.__ANSWER__.pull_request_seed;
+        return value;
+      }, [subject, typed]);
+    };
+    const titles = [await titleIn(home, "First"), await titleIn(ELSEWHERE, "Second", "My words"), await titleIn(ELSEWHERE, "Third")];
+    ok("the pull request form asks its title again where nobody changed it, and keeps words that were typed",
+      titles.join() === "First,Second,My words", JSON.stringify(titles));
+    const wordsIn = async (path, generate = false) => {
+      await go(page, path);
+      return page.evaluate(async (generate) => {
+        window.__ANSWER__.pull_request_seed = () => ({ base: "main", branch: "wt/b", title: "Newest commit" });
+        window.__ANSWER__.generate_pull_request = () => ({ base: "main", title: "Written title", body: "Written body", draft: false });
+        await openPullRequestForm();
+        if (generate) await generatePullRequestFields();
+        const words = [el("pr-new-title").value, el("pr-new-body").value].join();
+        closePullRequestForm();
+        for (const one of ["pull_request_seed", "generate_pull_request"]) delete window.__ANSWER__[one];
+        return words;
+      }, generate);
+    };
+    await page.evaluate(() => { el("pr-new-title").value = ""; });
+    const written = [await wordsIn(home, true), await wordsIn(home), await wordsIn(ELSEWHERE)];
+    ok("what 「내용 생성」 wrote for one workspace is still there when its form opens again, and not in another's",
+      JSON.stringify(written) === JSON.stringify(["Written title,Written body", "Written title,Written body", "Newest commit,"]),
+      JSON.stringify(written));
+    await go(page, home);
+    await page.evaluate(async () => {
+      window.__ANSWER__.pull_request_seed = () => ({ base: "main", branch: "wt/b", title: "Newest commit" });
+      window.__ANSWER__.generate_pull_request = () => new Promise((done) => { window.__WROTE__ = done; });
+      await openPullRequestForm();
+      void generatePullRequestFields();
+      closePullRequestForm();
+    });
+    await go(page, ELSEWHERE);
+    const overtaken = await page.evaluate(async () => {
+      await openPullRequestForm();
+      window.__WROTE__({ base: "main", title: "Late title", body: "Late body", draft: false });
+      await new Promise((done) => setTimeout(done, 250));
+      const words = [el("pr-new-title").value, el("pr-new-body").value].join();
+      closePullRequestForm();
+      for (const one of ["pull_request_seed", "generate_pull_request"]) delete window.__ANSWER__[one];
+      return words;
+    });
+    ok("nor what was still being written when the person opened the form of another", overtaken === "Newest commit,", overtaken);
 
     // The panel shows the workspace just left until the next one's list is read.
     const beforeItsList = async (status, press) => {

@@ -5581,6 +5581,11 @@ let prComposerBlocked = null;
  * 이름이 다른 저장소에서 거짓말이므로(Orca BasePicker의 그 이유), seed가
  * 답할 때만 placeholder와 빈값-커밋의 목적지가 된다. */
 let prRepoDefaultBase = "";
+/* The title the last seed gave. A field that still says it was changed by nobody, so the next opening asks again:
+ * another workspace's title, or an older commit's, must not stay. */
+let prSeedTitle = "";
+/* What 「내용 생성」 wrote and the workspace it read: another one's branch does not wear it. */
+let prDrafted = null;
 
 /* 사다리의 거절을 사람의 문장으로 — `runScmPrIntent`와 컴포저가 같은 사전을
  * 읽는다. 두 문이 따로 사전을 들면 같은 거절이 두 말이 된다. */
@@ -5599,8 +5604,13 @@ async function openPullRequestForm() {
   const opener = document.activeElement;
   prFormHome = activeWorktreePath;
   el("pr-new-error").textContent = "";
-  showModal(el("pr-new-scrim"), { opener });
   const title = el("pr-new-title");
+  if (prDrafted && prDrafted.home !== prFormHome) {
+    if (title.value === prDrafted.title) title.value = "";
+    if (el("pr-new-body").value === prDrafted.body) el("pr-new-body").value = "";
+    prDrafted = null;
+  }
+  showModal(el("pr-new-scrim"), { opener });
   // Seeded before it is shown, so the fields are never briefly blank under
   // somebody's eyes — and seeded from what they would have typed anyway: the
   // repository's own base branch and this branch's newest subject. The
@@ -5622,7 +5632,7 @@ async function openPullRequestForm() {
     el("pr-new-base").value = (scmEligibility?.base ?? "").trim() || prRepoDefaultBase;
     if (prRepoDefaultBase) el("pr-new-base").placeholder = prRepoDefaultBase;
     el("pr-new-branch").textContent = seed.branch ?? "";
-    if (!title.value) title.value = seed.title ?? "";
+    if (!title.value || title.value === prSeedTitle) title.value = prSeedTitle = seed.title ?? "";
   } catch (error) {
     el("pr-new-error").textContent = String(error);
   }
@@ -5698,6 +5708,7 @@ function prFormLeft() {
 
 async function generatePullRequestFields() {
   if (generatingPullRequest || prFormLeft()) return;
+  const home = prFormHome;
   generatingPullRequest = true;
   paintPullRequestForm();
   el("pr-new-error").textContent = "";
@@ -5708,6 +5719,8 @@ async function generatePullRequestFields() {
       body: el("pr-new-body").value,
       draft: el("pr-new-draft").checked,
     });
+    // Closed and opened again for another workspace meanwhile: these are not its words.
+    if (prFormHome !== home) return;
     // Every field, including the base — the prompt tells the model to keep the
     // current base unless the diff clearly targets another, so a base that
     // came back changed is an answer rather than noise.
@@ -5715,6 +5728,7 @@ async function generatePullRequestFields() {
     el("pr-new-title").value = drafted.title;
     el("pr-new-body").value = drafted.body;
     el("pr-new-draft").checked = drafted.draft;
+    prDrafted = { home, title: el("pr-new-title").value, body: el("pr-new-body").value };
   } catch (error) {
     el("pr-new-error").textContent = String(error);
   } finally {
