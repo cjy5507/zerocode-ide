@@ -5160,7 +5160,7 @@ function paintTabNode(node, tab) {
   // never a rebuild. Swapped only when the answer changes, so a render is
   // not a refetch and the node under the pointer holds still.
   const wearing = node.querySelector(".tab-kind");
-  const slug = lead === null ? null : termAgentSlug(lead);
+  const slug = lead === null ? tab.worker?.agent ?? null : termAgentSlug(lead);
   // Keyed by the agent AND the domain its mark comes from. A pane resumed at
   // boot is painted before the catalog has answered, so the first face is the
   // letter tile with no domain to fetch — and a key of the slug alone would
@@ -5801,9 +5801,12 @@ function keepTab(tab) {
 /* Which tab kinds share the one preview slot. Orca's editor family — editor,
  * diff, conflict-review, check-details — replace each other's preview and
  * nothing else's (`canReplacePreviewContentType`, I18nProvider:57448); ours is
- * the document family the stage draws. */
+ * the document family the stage draws. A helper's pages are a family of their
+ * own: looking at a second helper never takes the file being glanced at. The
+ * family's name, or null for a kind that is never a glance. */
 function previewReplaceable(kind) {
-  return kind === "file" || kind === "diff" || kind === "image";
+  if (kind === "worker") return "helper";
+  return kind === "file" || kind === "diff" || kind === "image" ? "document" : null;
 }
 
 /* Tabs opened in one restore loop paint the strip, stage and watch list once,
@@ -5856,7 +5859,7 @@ function openTab(tab, { focus = true, before = null } = {}) {
         (existing) =>
           existing.preview &&
           existing.worktree === owned.worktree &&
-          previewReplaceable(existing.kind),
+          previewReplaceable(existing.kind) === previewReplaceable(owned.kind),
       );
       if (glanced) dropTab(glanced.id);
     }

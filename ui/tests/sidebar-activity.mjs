@@ -21,7 +21,8 @@ import { openWindowTestPage } from "./window-boot.mjs";
  *   ③ an empty worktree shows a summary card: task, state, last commit and
  *      the next step, and only facts the ledger or git hold;
  *   ④ a tab is named by the task, the first words or the folder — never by
- *      a tag or XML fragment a program printed as its title;
+ *      a tag or XML fragment a program printed as its title, nor with the
+ *      working mark the program turns before it;
  *   ⑤ every new sentence reads in all five catalogues (ko, en, ja, zh, es).
  *
  * `ok` details carry the numbers the report quotes (rows that say what they
@@ -64,6 +65,9 @@ const TABS = [
     want: "로그인 버그 고치기" },
   { term: 9303, path: "/r/tab-folder", title: "<send_user_message>", agent: "codex", want: "tab-folder" },
   { term: 9304, path: "/r/tab-word", title: "cargo build", want: "cargo build" },
+  // The mark a program turns before its title while it works: the dot beside the name says that already.
+  { term: 9305, path: "/r/tab-turning", title: "◐ 주문 내역 화면 정리", agent: "zo", want: "주문 내역 화면 정리" },
+  { term: 9306, path: "/r/tab-star", title: "✳ 배송지 입력 고치기", agent: "claude", want: "배송지 입력 고치기" },
 ];
 
 /* The worktree that finished its work and waits to land (②, ③). */

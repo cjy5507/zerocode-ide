@@ -13,12 +13,60 @@
  *   - the card's own press is still the look at the pane's screen, and the title bar's 「터미널 | 대화」
  *     toggle and the parent's input are not changed by any of it.
  * Every fixture is built from the window's own roads (`hook:agent`, `hook:subagent`, a card from
- * `boardCardNode`), and the page dies with the suite. */
+ * `boardCardNode`), and the page dies with the suite.
+ *
+ * And looking at helpers one after another takes one seat on the strip (`testHelperGlance`): each press left a tab of
+ * its own behind, wearing the terminal's picture, until a strip of six terminals held twenty (2026-12-23). */
 import { pathToFileURL } from "node:url";
 import { resolve } from "node:path";
 import { chromium, createWindowServer, openWindowTestPage } from "./window-boot.mjs";
 
+/* A helper's page is a glance, as a file opened from the tree is: the next helper looked at takes its seat, and a
+ * double-click on its tab keeps it. A glanced file and a glanced helper never take each other's seat. */
+export async function testHelperGlance(browser, origin, ok) {
+  const { page, faults } = await openWindowTestPage(browser, origin);
+  try {
+    const seen = await page.evaluate(async () => {
+      const seen = {};
+      const term = await openTermTab({ placement: "tab" });
+      const owner = tabOfTerm(term);
+      paneAgents.set(term, "claude");
+      window.__ANSWER__.read_text_file = () => ({ text: "x\n", mtime: 1, size: 2 });
+      window.__ANSWER__.subagent_log = () => ({ found: true, next: 1, turns: [{ role: "assistant", text: "reading" }] });
+      const look = async (id) => {
+        await openHelperPage({ term, agent: "claude", worktree: owner.worktree, tab: owner }, { id, name: `helper ${id}`, state: "done" });
+        await window.__PAINTED__();
+      };
+      const pages = () => tabs.filter((tab) => tab.id.startsWith("helper:")).map((tab) => tab.id.split(":").at(-1)).join(" ");
+      const files = () => tabs.filter((tab) => tab.kind === "file").length;
+      const node = (id) => document.querySelector(`.tab[data-tab="${CSS.escape(`helper:${term}:${id}`)}"]`);
+      await openFile("/tmp/zerocode-window-test/glanced.rs", { preview: true });
+      for (const id of ["a", "b", "c"]) await look(id);
+      seen.oneSeat = pages();
+      seen.fileStays = files();
+      await openFile("/tmp/zerocode-window-test/next.rs", { preview: true });
+      seen.afterAnotherFile = { files: files(), pages: pages() };
+      await look("c");
+      seen.face = node("c").querySelector(".tab-kind").dataset.agentIcon ?? null;
+      node("c").dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+      await look("d");
+      await look("e");
+      seen.kept = pages();
+      return seen;
+    });
+    ok("three helpers looked at one after another take one seat on the strip, and the file being glanced at keeps its own",
+      seen.oneSeat === "c" && seen.fileStays === 1, JSON.stringify(seen));
+    ok("another file glanced at takes the file's seat and leaves the helper's page",
+      seen.afterAnotherFile.files === 1 && seen.afterAnotherFile.pages === "c", JSON.stringify(seen));
+    ok("a helper's tab wears its agent's mark, not the terminal's", seen.face?.startsWith("claude:") === true, JSON.stringify(seen));
+    ok("a double-click on its tab keeps a helper's page, and a page nobody kept gives its seat to the next",
+      seen.kept === "c e", JSON.stringify(seen));
+    ok("looking at helpers raises no page errors", faults.length === 0, faults.join("\n"));
+  } finally { await page.close(); }
+}
+
 export async function testHelperDoors(browser, origin, ok) {
+  await testHelperGlance(browser, origin, ok);
   const { page, faults } = await openWindowTestPage(browser, origin);
   try {
     const seen = await page.evaluate(async () => {

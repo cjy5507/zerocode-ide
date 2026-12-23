@@ -952,6 +952,8 @@ export async function testWorkers({ browser, origin, ok, faults }) {
       });
       const open = async (sub) => {
         await openHelperPage({ term, agent: "claude", worktree: path, tab: owner }, sub);
+        // This scene goes back to a page after opening another: kept, as a double-click on its tab keeps it.
+        keepTab(tabs.find((tab) => tab.id === `helper:${term}:${sub.id}`));
         await settle();
       };
 
@@ -2165,6 +2167,8 @@ async function testHelperPage(page, ok) {
     const open = async (at, sub, { agent = "claude", brief } = {}) => {
       if (brief !== undefined || !logs[sub.id]) logs[sub.id] = stampedLog(brief ?? `Look into ${sub.name}.`);
       await openHelperPage({ term: at.term, agent, worktree: at.owner.worktree, tab: at.owner }, sub);
+      // These scenes go back to a page after opening another: kept, as a double-click on its tab keeps it.
+      keepTab(tabs.find((tab) => tab.id === `helper:${at.term}:${sub.id}`));
       await settle();
       return parts();
     };

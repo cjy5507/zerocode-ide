@@ -12246,8 +12246,7 @@ function agentPaneName(tab, term, agent = "") {
   const named = tab ? paneTitleOf(tab, term) : "";
   if (named) return named;
   // A fragment a program printed as its title (a tool tag) is output, not a name (t-44016).
-  const stripped = spokenTitleOf(term)
-    .replace(/^(?:[✳.*]\s+|[\u2800-\u28FF]+\s*)/u, "").trim();
+  const stripped = spokenTitleOf(term);
   // 에이전트의 제 이름·상태 제목("Claude Code — working")은 이름이 아니라
   // 정체성이고, 경로는 이름이 아니라 자리다.
   const own = agent ? agentName(agent).toLowerCase() : "";
@@ -14760,6 +14759,8 @@ async function openHelperPage(row, sub) {
   openTab({
     id: tabId,
     kind: "worker",
+    // A glance: the next helper looked at takes this seat, unless the person keeps the page (`keepTab`).
+    preview: true,
     worker: {
       id: tabId,
       term: row.term,

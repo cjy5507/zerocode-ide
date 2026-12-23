@@ -6329,11 +6329,14 @@ const termTitles = new Map();
  * An opening `<` before a name, or a closing `</`, is output, never a title. */
 const TITLE_FRAGMENT = /<\/?[A-Za-z_]/;
 
+/* The mark a program turns before its title while it works. The window says that state itself, beside the name. */
+const TITLE_MARK = /^(?:[✳◐◓◑◒.*]\s+|[\u2800-\u28FF]+\s*)/u;
+
 /* The program's own word for itself, or nothing: the trimmed title, unless it is a fragment. The strip
  * and the agent rows read it through this one door, so a fragment is refused in both places. */
 function spokenTitleOf(term) {
   const said = (termTitles.get(term) ?? "").trim();
-  return TITLE_FRAGMENT.test(said) ? "" : said;
+  return TITLE_FRAGMENT.test(said) ? "" : said.replace(TITLE_MARK, "");
 }
 
 function noteTermTitle(term, title) {
@@ -10752,6 +10755,14 @@ const TAB_GLYPH = {
   // 지구본: 링크 메뉴가 「ZeroCode 브라우저」에 주는 그 그림이다. ↗는 바깥으로 여는 문의 것이다(2026-11-25).
   browser: "globe",
   emulator: "phone",
+  // A page wears the picture of the sidebar door that opens it. Without a row here it wore the terminal's, and a
+  // crowded strip read as a line of terminals (2026-12-23).
+  inbox: "bell",
+  vault: "archive",
+  artifacts: "nav-artifacts",
+  knowledge: "nav-knowledge",
+  jev: "brain",
+  newchat: "message-square",
 };
 
 /* A tab's role — the coordinator's, a worker's — is said on its tip and its
