@@ -2096,6 +2096,14 @@ fn a_request_at_high_effort_or_below_has_no_lower_effort_to_ask_at() {
         request.effort = effort;
         assert!(deescalated_recovery_request(&request).is_none(), "{model} {effort:?}");
     }
+    // A band is judged by the rung that goes out, not by its top.
+    let easy = banded_request("gpt-5.6-luna", "hi");
+    assert_eq!(build_responses_request(&easy, "i", true)["reasoning"]["effort"], json!("xhigh"));
+    assert!(deescalated_recovery_request(&easy).is_none());
+    let hard = banded_request("gpt-5.6-luna", "please refactor this module");
+    let last = deescalated_recovery_request(&hard).expect("a harder ask goes out above the floor");
+    assert_eq!(build_responses_request(&hard, "i", true)["reasoning"]["effort"], json!("max"));
+    assert_eq!(build_responses_request(&last, "i", true)["reasoning"]["effort"], json!("xhigh"));
 }
 
 /// The notice of the last try names the effort that goes out, the floor of
@@ -2831,10 +2839,16 @@ async fn scripted_responses_backend(
     use tokio::io::AsyncWriteExt;
 
     for reply in script {
-        let Ok((mut socket, _)) = listener.accept().await else {
-            return;
+        // A connection given up before it asked anything is not a request.
+        let (mut socket, request) = loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let request = read_http_request(&mut socket).await;
+            if !request.is_empty() {
+                break (socket, request);
+            }
         };
-        let request = read_http_request(&mut socket).await;
         bodies.lock().expect("bodies lock").push(request);
         let Some(body) = reply else {
             drop(socket);
@@ -2879,6 +2893,17 @@ async fn drive_scripted_request(
     script: Vec<Option<&'static str>>,
     notices: &SceneNotices,
 ) -> (Vec<StreamEvent>, Option<ApiError>, Vec<String>) {
+    drive_scripted_request_within(super::MAX_RESTART_WALLCLOCK, request, restarts, script, notices).await
+}
+
+/// [`drive_scripted_request`] with `ceiling` for the restarts of one failure.
+async fn drive_scripted_request_within(
+    ceiling: std::time::Duration,
+    request: &MessageRequest,
+    restarts: u32,
+    script: Vec<Option<&'static str>>,
+    notices: &SceneNotices,
+) -> (Vec<StreamEvent>, Option<ApiError>, Vec<String>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -2888,13 +2913,14 @@ async fn drive_scripted_request(
         bodies.clone(),
     ));
 
-    let client = super::ChatGptBackendClient::new("token", None)
+    let mut client = super::ChatGptBackendClient::new("token", None)
         .with_base_url(format!("http://{addr}"))
         .with_retry_policy(
             restarts,
             std::time::Duration::from_millis(1),
             std::time::Duration::from_millis(1),
         );
+    client.max_restart_wallclock = ceiling;
     let sink = notices.clone();
     let mut stream = client
         .stream_message(request)
@@ -3202,6 +3228,52 @@ async fn a_nameless_failure_lowers_the_effort_once_last_and_says_so() {
     assert!(!notices[0].label.contains("effort"), "{notices:?}");
     assert_eq!(notices[1].label, "no reason given; last try at high effort");
     assert_eq!((notices[1].attempt, notices[1].max_attempts), (2, 2));
+}
+
+/// The restarts end by their ceiling as well as by their count: the last try
+/// is made then too, and it is the last there too.
+#[tokio::test]
+async fn the_last_try_is_made_when_time_ends_the_restarts() {
+    for (last, failed) in [(LAST_TRY_FRAMES, false), (UNATTRIBUTED_FAILURE_FRAME, true)] {
+        let (events, failure, bodies) = drive_scripted_request_within(
+            std::time::Duration::ZERO,
+            &top_effort_request(),
+            7,
+            vec![Some(UNATTRIBUTED_FAILURE_FRAME), Some(last), Some(LAST_TRY_FRAMES)],
+            &SceneNotices::default(),
+        )
+        .await;
+        assert_eq!(failure.is_some(), failed, "{failure:?}");
+        assert_eq!(surfaced_text(&events, "answered at last"), !failed, "{events:?}");
+        let efforts: Vec<_> = bodies.iter().map(|raw| sent_effort(raw)).collect();
+        assert_eq!(efforts, [json!("xhigh"), json!("high")]);
+    }
+}
+
+/// With images, the request goes out once without them and once more at a lower
+/// effort, still without them. A failure that names a code is not one without a
+/// reason: no lower effort answers it.
+#[tokio::test]
+async fn the_last_try_follows_the_images_and_only_a_failure_without_a_reason() {
+    const NAMED_FAILURE_FRAME: &str = concat!(
+        "data: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp_x\",\"status\":\"failed\",",
+        "\"error\":{\"code\":\"server_error\",\"message\":null}}}\n\n",
+    );
+    let request = MessageRequest {
+        messages: vec![screenshot_tool_result(1_200_000)],
+        ..top_effort_request()
+    };
+    for (frame, sent) in [
+        (UNATTRIBUTED_FAILURE_FRAME, vec![("xhigh", true), ("xhigh", false), ("high", false)]),
+        (NAMED_FAILURE_FRAME, vec![("xhigh", true), ("xhigh", false)]),
+    ] {
+        let (_events, failure, bodies) =
+            drive_scripted_request(&request, 0, vec![Some(frame); 5], &SceneNotices::default()).await;
+        assert!(matches!(failure, Some(ApiError::RetriesExhausted { .. })), "{failure:?}");
+        let seen: Vec<_> = bodies.iter().map(|raw| (sent_effort(raw), raw.contains("SHEDMARKER"))).collect();
+        let sent: Vec<_> = sent.into_iter().map(|(effort, images)| (json!(effort), images)).collect();
+        assert_eq!(seen, sent);
+    }
 }
 
 /// The last try is the last, whether the backend refuses it too or drops its

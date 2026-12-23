@@ -3098,7 +3098,9 @@ impl ChatGptStream {
                         let since = *quiet_since.get_or_insert_with(std::time::Instant::now);
                         if let Some(error) = self.startup_no_progress_error() {
                             if self.can_restart(&error) && !self.stops_on_no_progress(&error) {
-                                self.restart(error).await?;
+                                self.restart(error)
+                                    .await
+                                    .map_err(|error| self.wrap_restart_exhaustion(error))?;
                                 quiet_chunks = 0;
                                 quiet_since = None;
                                 quiet_notified = false;
@@ -3198,15 +3200,24 @@ impl ChatGptStream {
     /// Returning `Ok` means the caller should resume its event loop; an unsafe
     /// or exhausted failure is returned unchanged.
     async fn recover_or_restart_precommit(&mut self, error: ApiError) -> Result<(), ApiError> {
-        if self.can_restart(&error) && !self.stops_on_no_progress(&error) {
-            self.restart(error).await?;
+        let refused = is_terminal_stream_failure(&error);
+        let gave_no_reason = refused && matches!(error, ApiError::StreamApi { error_type: None, .. });
+        let ended = if self.can_restart(&error) && !self.stops_on_no_progress(&error) {
+            self.restart(error).await
+        } else {
+            Err(error)
+        };
+        let Err(error) = ended else {
             return Ok(());
-        }
-        // The ladder is spent and every attempt re-sent the same bytes. Changing
-        // the request is the only lever left: shed the image bulk, then ask at a
-        // lower effort, once each, before giving the turn up.
-        if is_terminal_stream_failure(&error)
-            && (self.recover_by_shedding_images().await? || self.ask_at_a_lower_effort().await)
+        };
+        // The ladder is spent, by its count or by its ceiling, and every attempt
+        // re-sent the same bytes. Changing the request is the only lever left:
+        // shed the image bulk, then ask at a lower effort, once each, before
+        // giving the turn up. A restart that met another failure ends with it.
+        if refused
+            && (is_terminal_stream_failure(&error) || is_no_progress_cut(&error))
+            && (self.recover_by_shedding_images().await?
+                || (gave_no_reason && self.ask_at_a_lower_effort().await))
         {
             return Ok(());
         }
@@ -3308,7 +3319,9 @@ impl ChatGptStream {
             return Ok(false);
         };
         if self.can_restart(&error) && !self.stops_on_no_progress(&error) {
-            self.restart(error).await?;
+            self.restart(error)
+                .await
+                .map_err(|error| self.wrap_restart_exhaustion(error))?;
             return Ok(true);
         }
         Err(self.wrap_restart_exhaustion(error))
@@ -3435,24 +3448,23 @@ impl ChatGptStream {
         }
     }
 
-    /// Last resort before a dead turn: re-open the stream once with the image
-    /// bulk stripped out of the request.
+    /// Once the restarts are spent: re-open the stream once with the image bulk
+    /// stripped out of the request.
     ///
     /// Every attempt the ladder just spent re-sent the *identical* bytes, so
     /// exhaustion proves replay cannot help. This move changes what is actually
     /// sent. It fires only when the images dominate the payload
     /// ([`shed_image_payload`]) and stays pre-commit (a committed turn
     /// must never replay), so a failure that had nothing to do with size costs
-    /// one extra request and then surfaces the original error unchanged.
+    /// one extra request.
     ///
-    /// It is inherently once-per-stream, with no flag to keep in sync: a shed
-    /// request carries placeholders instead of pixels, so the very next
-    /// [`shed_image_payload`] on it finds nothing left to shed and declines.
+    /// It is once-per-stream, with no flag to keep in sync: a shed request, and
+    /// the last try after it, carry placeholders instead of pixels, so the next
+    /// [`shed_image_payload`] on them finds nothing left to shed and declines.
     ///
     /// Dropping the re-attached image items shortens the `input` array, so this
-    /// request misses the prompt cache and re-bills the whole prefix. That is the
-    /// price of the last attempt before a dead turn, and it is why the gate is
-    /// deliberately narrow rather than opportunistic.
+    /// request misses the prompt cache and re-bills the whole prefix, which is why
+    /// the gate is deliberately narrow rather than opportunistic.
     ///
     /// Returns `true` when the caller should resume its event loop on the
     /// re-opened, lighter stream.
@@ -3478,9 +3490,10 @@ impl ChatGptStream {
 
     /// The last way out of a turn whose stream keeps failing without a reason:
     /// the same question once more at a lower effort
-    /// ([`deescalated_recovery_request`]), streamed like every attempt before it
-    /// and said in one notice that names the effort. The restarts end with it, so
-    /// nothing is sent after it, and it waits a whole stall window of its own.
+    /// ([`deescalated_recovery_request`]), without the image bulk if the request
+    /// still has it, streamed like every attempt before it and said in one notice
+    /// that names the effort. This stream sends nothing after it, and it waits a
+    /// whole stall window of its own.
     ///
     /// Returns `true` when the caller should resume its event loop on the
     /// re-opened stream.
@@ -3488,13 +3501,14 @@ impl ChatGptStream {
         if self.committed {
             return false;
         }
-        let Some(request) = deescalated_recovery_request(&self.request) else {
+        let light = shed_image_payload(&self.request);
+        let Some(request) = deescalated_recovery_request(light.as_ref().unwrap_or(&self.request))
+        else {
             return false;
         };
         let label = last_try_label(&request);
         self.restart_attempts += 1;
         self.client.max_retries = self.restart_attempts;
-        self.restart_window_start = None;
         eprintln!(
             "[zo] gpt stream failed {} times, {label} (request {}, session {}, at {}ms)",
             self.restart_attempts,
@@ -3520,7 +3534,7 @@ impl ChatGptStream {
     }
 
     /// Read on from `transport`, on which `request` went out in place of the
-    /// request before it.
+    /// request before it. The restarts end here, and their ceiling with them.
     fn resume_with(&mut self, request: MessageRequest, transport: ChatGptTransport) {
         self.request = request;
         self.transport = transport;
@@ -3529,13 +3543,16 @@ impl ChatGptStream {
         self.pending.clear();
         self.done = false;
         self.no_progress_cuts.clear();
+        self.client.max_retries = self.restart_attempts;
+        self.restart_window_start = None;
         self.arm_startup_watchdog();
     }
 
     /// Re-open the stream after a pre-commit fault: back off (jittered), then
     /// replace the live response and parser/state so the loop resumes from a
     /// clean turn. Any partial bytes buffered in the old parser are discarded
-    /// with it — safe because nothing has been surfaced.
+    /// with it — safe because nothing has been surfaced. The failure that ended
+    /// the restarts comes back as it was; the caller says what the turn ends with.
     async fn restart(&mut self, mut last_error: ApiError) -> Result<(), ApiError> {
         loop {
             // The bundle opens at its first failure. Its ceiling covers every wait
@@ -3604,7 +3621,7 @@ impl ChatGptStream {
                 // A connection that will not open is one more failed attempt of
                 // the same bundle, not a turn-ending error.
                 Err(error) if self.can_restart(&error) => last_error = error,
-                Err(error) => return Err(self.wrap_restart_exhaustion(error)),
+                Err(error) => return Err(error),
             }
         }
     }
@@ -3744,7 +3761,7 @@ fn payload_split(request: &MessageRequest) -> (usize, usize) {
 /// so the very sessions this exists for routinely carry more text than pixels.
 /// Demanding an outright majority would decline exactly the case that motivated
 /// it. A third still means the images are a leading term, and the cost of being
-/// wrong is bounded — one extra request, then the original error.
+/// wrong is bounded: one extra request.
 ///
 /// Blocks are REPLACED, never removed: item count and order, `call_id` pairing,
 /// and the flattened `function_call_output` text all stay byte-identical, so the
@@ -3814,7 +3831,11 @@ fn is_terminal_stream_failure(error: &ApiError) -> bool {
 /// for no more than that already, or leaves the effort to the model.
 fn deescalated_recovery_request(request: &MessageRequest) -> Option<MessageRequest> {
     let asked = match request.reasoning_request() {
-        ReasoningRequest::Effort(level) => request.effort_band_ceiling.unwrap_or(level),
+        // What a band asks for is the rung it picks for this request, not its top.
+        ReasoningRequest::Effort(level) => request.effort_band_ceiling.map_or(level, |ceiling| {
+            let difficulty = super::band_difficulty_for_request(request);
+            super::resolve_effort_band(level, ceiling, &request.model, difficulty)
+        }),
         ReasoningRequest::BudgetTokens(budget) => super::effort_level_for_budget(budget),
         ReasoningRequest::Auto => return None,
     };

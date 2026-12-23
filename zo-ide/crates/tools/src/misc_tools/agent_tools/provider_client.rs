@@ -1513,13 +1513,6 @@ impl ProviderRuntimeClient {
                                     ProviderStateBlob::gemini_thought_signature(signature.clone()),
                                 ));
                             }
-                            // ChatGPT/Codex reasoning-replay payload, mirroring the
-                            // main conversation parser — a sub-agent's own
-                            // `function_call`s need their preceding reasoning
-                            // items replayed just like the foreground turn does.
-                            if let Some(replay) = &start.message.reasoning_replay {
-                                events.push(AssistantEvent::ReasoningReplay(replay.clone()));
-                            }
                             for block in start.message.content {
                                 push_output_block(block, 0, &mut events, &mut pending_tools, true);
                             }

@@ -2525,13 +2525,6 @@ impl ApiClient for AnthropicRuntimeClient {
                                 ProviderStateBlob::gemini_thought_signature(signature.clone()),
                             ));
                         }
-                        // ChatGPT/Codex reasoning-replay payload — the headless
-                        // `zo -p` path streams through here too, so without
-                        // this a headless turn's history would drop the same
-                        // replay data the TUI path carries.
-                        if let Some(replay) = &start.message.reasoning_replay {
-                            events.push(AssistantEvent::ReasoningReplay(replay.clone()));
-                        }
                         // Streaming `message_start` carries no content blocks; a
                         // non-streaming payload would, and those blocks are
                         // already complete, so emit them directly.

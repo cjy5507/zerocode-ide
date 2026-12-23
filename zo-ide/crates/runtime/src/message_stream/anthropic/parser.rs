@@ -488,13 +488,6 @@ fn collect_assistant_event(
                     ProviderStateBlob::gemini_thought_signature(signature.clone()),
                 ));
             }
-            // A ChatGPT/Codex non-streaming response carries its
-            // assembled reasoning-replay payload here; a genuine live stream
-            // carries it on the closing `message_delta` instead (see below),
-            // since the full set of `function_call`s isn't known until then.
-            if let Some(replay) = &message.reasoning_replay {
-                events.push(AssistantEvent::ReasoningReplay(replay.clone()));
-            }
             // Streaming `message_start` carries no content blocks; a
             // non-streaming payload routed here would, and those blocks are
             // already complete, so emit them directly rather than waiting for
