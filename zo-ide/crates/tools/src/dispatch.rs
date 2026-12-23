@@ -361,27 +361,21 @@ pub(crate) fn finish_successful_tool_output(
         canonical_ref,
         ctx.workspace_root.as_deref().or(ctx.cwd.as_deref()),
     );
+    let limit = global_truncation_config().limit_for(canonical_ref);
     let text = (compressed.was_compressed && is_read_as_text(canonical_ref)).then_some(compressed.content.as_str());
+    // A run is measured on its text too. Past the cap it is cut from its
+    // envelope, which still tells its two streams apart.
+    let measured = text.or_else(|| {
+        shell_run.as_ref().is_some_and(holds_all_it_printed).then_some(compressed.content.as_str())
+    });
     // With the wire's own pass switched off the envelope would go out as it
     // is, however long: the view is stored instead.
-    let kept_whole = compression_enabled()
-        && text.is_some_and(|text| text.chars().count() <= global_truncation_config().limit_for(canonical_ref));
+    let kept_whole = compression_enabled() && measured.is_some_and(|text| text.chars().count() <= limit);
     let truncated = if kept_whole {
         TruncatedOutput { content: enriched.clone(), was_truncated: false, original_len: enriched.chars().count() }
     } else {
         truncate_tool_output(text.unwrap_or(&enriched), canonical_ref, global_truncation_config())
     };
-    // A JSON-envelope tool (read_file) is exempt from raw-envelope truncation,
-    // so `was_truncated` is always false for it even when the output is huge.
-    // We must still preserve the full bytes as an artifact in that case so the
-    // model can recover them via `retrieve_tool_output`. Treat any output that
-    // exceeds the global ceiling as "oversized" for artifact purposes, even
-    // when the structural rewrite did not happen to save enough to flip
-    // `was_compressed`. An envelope kept whole withholds nothing: its view
-    // drops only what the model sent, or a search's repeated paths. The
-    // ceiling is the tool's own: a skill chosen by name fits whole under its
-    // 50,000 chars (t-115139 Z7).
-    let oversized = !kept_whole && truncated.original_len > global_truncation_config().limit_for(canonical_ref);
     // Phase-4: transformed output keeps its full pre-transform content as a
     // content-addressed artifact (best-effort) so it stays recoverable without
     // rendering raw bytes without bound into the transcript. The `None`
@@ -390,21 +384,22 @@ pub(crate) fn finish_successful_tool_output(
         artifact_dir,
         raw_spill.as_deref().unwrap_or(&enriched),
         compressed.was_compressed,
-        truncated.was_truncated || oversized,
+        truncated.was_truncated,
     );
     // r41: an over-cap result of a line-stream tool is folded by the provider's
     // fast model into the lines that matter, checked verbatim against the
     // source, instead of the blind head+tail cut. The plain-text view is what
     // the digester reads; the raw bytes stay in the artifact either way, and
     // `None` keeps the cut exactly as it was.
-    let digest = (truncated.was_truncated || oversized)
+    let digest = truncated
+        .was_truncated
         .then(|| {
             crate::tool_digest::digest_over_cap(
                 ctx,
                 canonical_ref,
                 input,
                 raw_spill.as_deref().unwrap_or(&compressed.content),
-                global_truncation_config().limit_for(canonical_ref),
+                limit,
             )
         })
         .flatten()
@@ -413,25 +408,17 @@ pub(crate) fn finish_successful_tool_output(
     // CCR retrieve half: tell the model how to get the cut bytes back. Only
     // when the artifact actually persisted — a store failure must not
     // advertise an id that cannot be resolved — and only when bytes were
-    // actually withheld (`was_truncated || oversized`). The oversized-but-not-
-    // truncated case (read_file's JSON envelope is exempt from raw truncation)
-    // keeps JSON parseable by embedding the notice as a structured field; the
-    // model-facing compression seam extracts and appends it after rewriting
-    // the body. A compression-only artifact lost nothing the model can miss,
-    // so it stays stored but silent — advertising it put ~180 chars of
-    // retrieval instructions on every small bash result.
-    if let Some(artifact_ref) = &artifact {
-        let notice = recovery_notice(&artifact_ref.sha256);
-        if truncated.was_truncated || oversized {
-            // `embed_recovery_notice` splices the notice into a JSON object and
-            // falls back to appending it otherwise, so one branch covers both
-            // shapes. It has to: since r27 an over-cap `read_file` IS truncated
-            // (its `content` field is), and appending raw text after the
-            // envelope would hand the model — and the wire seam's re-parse —
-            // invalid JSON. Every non-JSON result takes the fallback and is
-            // byte-identical to the old append.
-            content = embed_recovery_notice(content, &notice);
-        }
+    // actually withheld. A compression-only artifact lost nothing the model
+    // can miss, so it stays stored but silent — advertising it put ~180 chars
+    // of retrieval instructions on every small bash result.
+    if let Some(artifact_ref) = artifact.filter(|_| truncated.was_truncated) {
+        // `embed_recovery_notice` splices the notice into a JSON object and
+        // falls back to appending it otherwise, so one call covers both
+        // shapes: an over-cap `read_file` keeps its envelope (its `content`
+        // field is what was cut), and raw text after that envelope would hand
+        // the model — and the wire seam's re-parse — invalid JSON. Every
+        // non-JSON result takes the fallback.
+        content = embed_recovery_notice(content, &recovery_notice(&artifact_ref.sha256));
     }
     content
 }
@@ -449,6 +436,17 @@ pub(crate) fn finish_successful_tool_output(
 fn is_read_as_text(canonical_ref: &str) -> bool {
     use core_types::tool_names::CoreTool;
     CoreTool::of(canonical_ref).is_some_and(|tool| !matches!(tool, CoreTool::Read | CoreTool::Bash))
+}
+
+/// Whether a run's result holds all it printed, so its text is measured as
+/// the model reads it: not the JSON around it, where a line break and a quote
+/// are two characters each. 921 runs in the 14 days to 2026-12-24 were cut
+/// though their text fit, and 321 of them went to the fast model first.
+///
+/// Not a run whose middle only its spill holds, and not a shell read the read
+/// tool answered: the text of that one is shortened later, as any read's is.
+fn holds_all_it_printed(run: &runtime::BashCommandOutput) -> bool {
+    run.raw_output_path.is_none() && runtime::split_dedicated_read(&run.stdout).is_none()
 }
 
 /// The run a `bash` result holds; `None` for every other tool.
@@ -1594,6 +1592,69 @@ mod auto_format_guard_tests {
         assert!(content.contains("retrieve_tool_output"));
         let sha = extract_notice_sha(&content);
         assert!(artifact_dir.join(sha).exists(), "artifact notice must resolve");
+    }
+
+    /// A run is as long as the text the model reads of it, not as the JSON
+    /// that carries the text.
+    #[test]
+    fn a_run_whose_text_fits_the_cap_is_kept_whole() {
+        use runtime::context_compression::{wire_tool_output, WireRewrite};
+
+        let artifact_dir = unique_temp_path("bash-text-fits");
+        // The bash call spawns from the process cwd, which the tests that
+        // move it change only while they hold `env_lock` (t-47231).
+        let _guard = crate::tests::env_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let ctx = crate::ToolContext::new();
+        let command = "i=0; while [ $i -lt 1300 ]; do printf '\"row\" %04d\\n' \"$i\"; i=$((i+1)); done";
+        let input = serde_json::json!({ "command": command, "timeout": 20000 });
+
+        let content = super::execute_tool_with_context_and_artifact_dir(
+            &ctx,
+            None,
+            "bash",
+            &input,
+            Some(&artifact_dir),
+        )
+        .expect("bash dispatch succeeds");
+        let _ = std::fs::remove_dir_all(&artifact_dir);
+
+        let cap = super::global_truncation_config().limit_for("bash");
+        assert!(content.chars().count() > cap, "the envelope is past the cap: {}", content.len());
+        let run: runtime::BashCommandOutput =
+            serde_json::from_str(&content).expect("the result is still the run's own");
+        assert_eq!(run.stdout.lines().count(), 1300, "with every line");
+        let shown = wire_tool_output(&content, "bash", false, WireRewrite::Full);
+        assert!(shown.chars().count() <= cap && shown.contains("\"row\" 0650\n"), "{shown}");
+        assert!(!shown.contains("retrieve_tool_output"), "nothing is missing from it");
+    }
+
+    /// A read whose text fits is not told that a rest was kept: its envelope is
+    /// past the cap only by the quotes and line breaks JSON writes twice.
+    #[test]
+    fn a_read_that_was_not_cut_does_not_say_it_was() {
+        let folder = unique_temp_path("read-text-fits");
+        std::fs::create_dir_all(&folder).expect("folder");
+        let path = folder.join("rows.txt");
+        std::fs::write(&path, "\"row\" \"and\" \"x\"\n".repeat(1_700)).expect("rows");
+        let ctx = crate::tests::tool_context_outside_cwd_windows();
+
+        let content = super::execute_tool_with_context_and_artifact_dir(
+            &ctx,
+            None,
+            "read_file",
+            &serde_json::json!({ "path": path }),
+            Some(&folder.join("artifacts")),
+        )
+        .expect("the read succeeds");
+        let _ = std::fs::remove_dir_all(&folder);
+
+        let cap = super::global_truncation_config().limit_for("read_file");
+        assert!(content.chars().count() > cap, "the envelope is past the cap: {}", content.len());
+        let read: runtime::ReadFileOutput = serde_json::from_str(&content).expect("a read");
+        assert_eq!(read.file.content.lines().count(), 1_700);
+        assert!(!content.contains("retrieve_tool_output"), "nothing was withheld");
     }
 
     /// A small, complete output loses no bytes to compression, so the model
