@@ -687,8 +687,8 @@ fn guard_image_source(media_type: &str, data: &str) -> Result<ImageSource, Strin
     }
 }
 
-/// Append harness reminders (recalled memory, todo progress, `TeamInbox` digest,
-/// …) to the newest `user`-role wire message as trailing text blocks.
+/// Append harness reminders (recalled memory, todo progress, …) to the newest
+/// `user`-role wire message as trailing text blocks.
 ///
 /// Message-level injection — rather than a trailing system-prompt section — is
 /// what keeps the Anthropic prefix cache alive: the cache hierarchy is

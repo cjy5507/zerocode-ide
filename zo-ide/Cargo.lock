@@ -3302,7 +3302,6 @@ dependencies = [
  "process-wrap",
  "regex",
  "reqwest",
- "rusqlite",
  "rustix",
  "serde",
  "serde_json",

@@ -5,7 +5,6 @@
 //! `ConversationRuntime` methods and module-level helpers, now `pub(super)`
 //! where the loops in `mod.rs` (and `compaction`/tests) still reach them.
 
-use crate::team_inbox_digest::TEAM_INBOX_REMINDER_PREFIX;
 use crate::todo_progress::PLAN_WRITING_TOOLS;
 
 use super::verify_treadmill::VERIFY_TREADMILL_REMINDER_PREFIX;
@@ -718,7 +717,6 @@ where
             USER_PROMPT_HOOK_CONTEXT_REMINDER_PREFIX,
             None,
         );
-        self.replace_transient_system_reminder_by_prefix(TEAM_INBOX_REMINDER_PREFIX, None);
         self.replace_transient_system_reminder_by_prefix(GOAL_CLARIFY_REMINDER_PREFIX, None);
         self.replace_transient_system_reminder_by_prefix(crate::FILE_PICK_NOTE_PREFIX, None);
         self.replace_transient_system_reminder_by_prefix(

@@ -186,7 +186,7 @@ KIND_SITES: dict[str, str] = {
     "empty-response-continuation": "crates/runtime/src/conversation/mod.rs:EMPTY_STREAM_CONTINUATION_REMINDER",
     "truncation-continuation": "crates/runtime/src/conversation/mod.rs:TRUNCATION_CONTINUATION_REMINDER",
     "hook-context": "crates/runtime/src/conversation/reminders.rs:build_user_prompt_hook_context_reminder",
-    "team-inbox": "crates/runtime/src/team_inbox_digest.rs:TEAM_INBOX_REMINDER_PREFIX",
+    "team-inbox": "(no live site -- corpus fossil)",
     "compaction-post": "crates/runtime/src/conversation/mod.rs:POST_COMPACTION_SYSTEM_REMINDER",
     "compaction-resume": "crates/runtime/src/conversation/mod.rs:COMPACTION_RESUME_REMINDER",
     "compaction-continue": "crates/runtime/src/compact/mod.rs (continuation preamble)",

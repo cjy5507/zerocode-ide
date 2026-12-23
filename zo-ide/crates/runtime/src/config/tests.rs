@@ -81,7 +81,8 @@ fn desk_guard_defaults_on_and_only_a_persons_settings_turn_it_off() {
 /// settings said `dreamLessons: true`; it no longer does, and the key is
 /// nobody's. A settings file written then still loads — with `true`, and
 /// with the non-boolean the loader used to refuse — in the person's own
-/// home and in a repository alike.
+/// home and in a repository alike. The two keys of the team inbox digest a
+/// turn once started with are nobody's either.
 #[test]
 fn a_settings_file_that_still_says_dream_lessons_loads() {
     let _serial = CLI_OVERRIDE_LOCK
@@ -100,6 +101,8 @@ fn a_settings_file_that_still_says_dream_lessons_loads() {
         r#"{"dreamLessons":"yes"}"#,
         r#"{"autoDreamEnabled":false,"autoImproveProposalsEnabled":true,"idleDreamDelaySecs":60}"#,
         r#"{"autoDreamEnabled":"false","autoImproveProposalsEnabled":"yes"}"#,
+        r#"{"teamInboxDigestEnabled":false,"teamInboxDigestMaxUpdates":4}"#,
+        r#"{"teamInboxDigestEnabled":"no","teamInboxDigestMaxUpdates":-1}"#,
     ] {
         fs::write(home.join("settings.json"), left_over).expect("own settings");
         fs::write(cwd.join(".zo").join("settings.json"), left_over).expect("project settings");

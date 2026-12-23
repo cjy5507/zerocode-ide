@@ -692,7 +692,6 @@ fn a_repeat_ends_its_turn_cleanly_and_leaves_nothing_pending() {
     let (ended, lines) = turn(&mut runtime, WORDS, Vec::new());
     ended.expect("the repeat ends Ok");
     assert_eq!(lines, [REFUSAL_STANDING_REPEAT_NOTICE.to_string()], "one line, then the screen is let go");
-    assert!(runtime.team_inbox_turn.is_none(), "no inbox delivery left open");
     assert!(runtime.file_pick_pending_turn.is_none(), "no file-pick turn left open");
     assert!(runtime.skill_suggestion_turn_start.is_none(), "no skill-suggestion turn left open");
     assert!(
@@ -905,17 +904,14 @@ fn a_repeat_needs_the_decline_kept_standing_and_the_same_words() {
 /// The lifecycle hook contract, on every loop a turn runs on. A turn, or a
 /// stop gate's follow-up, that repeats the words a decline just stood on runs
 /// no hook: no `UserPromptSubmit`, and no `TurnEnd`, so no stop gate asks a
-/// follow-up after it and the turn ends with it, settling what the legs before
-/// it took. It takes nothing from the team inbox. Everything else runs them as
-/// before. The hooks are shell commands, so these run where a POSIX shell
-/// does.
+/// follow-up after it and the turn ends with it, leaving its cleanup nothing
+/// to settle. Everything else runs them as before. The hooks are shell
+/// commands, so these run where a POSIX shell does.
 #[cfg(unix)]
 mod hook_contract {
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
-
-    use rusqlite::{params, Connection};
 
     use super::super::DeepGateConfig;
     use super::{
@@ -988,10 +984,9 @@ mod hook_contract {
             }
         }
 
-        /// Stands the decline on [`WORDS`] beside an empty team inbox: turn
-        /// one surfaces it, turn two asks once and it stands.
-        fn stand(self, env: &Hermetic, runtime: &mut Runtime) {
-            open_team_inbox(&env.cwd, &runtime.session.session_id);
+        /// Stands the decline on [`WORDS`]: turn one surfaces it, turn two
+        /// asks once and it stands.
+        fn stand(self, runtime: &mut Runtime) {
             for _ in 0..2 {
                 self.run(runtime, WORDS).expect("the decline is surfaced, then stands");
             }
@@ -1033,9 +1028,7 @@ mod hook_contract {
             self.dir.join(name).display().to_string()
         }
 
-        /// A runtime's features with these hooks, loaded as zo loads settings,
-        /// and a team inbox that gives a leg one update at most, so what each
-        /// leg took can be told apart.
+        /// A runtime's features with these hooks, loaded as zo loads settings.
         fn features(&self) -> RuntimeFeatureConfig {
             let prompt_submit = format!("echo ran >> '{}'", self.path("prompt-submit"));
             let turn_end = format!(
@@ -1051,8 +1044,7 @@ mod hook_contract {
             std::fs::create_dir_all(project.join(".zo")).expect("project settings folder");
             std::fs::create_dir_all(&home).expect("settings folder");
             let settings = serde_json::json!({
-                "hooks": { "UserPromptSubmit": [prompt_submit], "TurnEnd": [turn_end] },
-                "teamInboxDigestMaxUpdates": 1
+                "hooks": { "UserPromptSubmit": [prompt_submit], "TurnEnd": [turn_end] }
             });
             std::fs::write(home.join("settings.json"), settings.to_string()).expect("settings");
             ConfigLoader::new(&project, &home)
@@ -1080,104 +1072,10 @@ mod hook_contract {
         }
     }
 
-    fn team_inbox_file(cwd: &Path) -> PathBuf {
-        cwd.join(".zo").join("team_inbox").join("team_inbox.sqlite3")
-    }
-
-    /// A team inbox for the session `session_id` in `cwd`, as the window keeps
-    /// one: its tables, and a reader that has read nothing yet.
-    fn open_team_inbox(cwd: &Path, session_id: &str) {
-        let file = team_inbox_file(cwd);
-        std::fs::create_dir_all(file.parent().expect("its folder")).expect("team inbox folder");
-        let inbox = Connection::open(&file).expect("the team inbox");
-        inbox
-            .execute_batch(
-                "CREATE TABLE updates (
-                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
-                    id TEXT NOT NULL UNIQUE,
-                    channel TEXT NOT NULL,
-                    source TEXT NOT NULL,
-                    created_at_unix INTEGER NOT NULL,
-                    priority TEXT NOT NULL,
-                    summary TEXT NOT NULL,
-                    body_ref_json TEXT,
-                    task_id TEXT,
-                    status TEXT
-                );
-                CREATE TABLE cursors (
-                    consumer_id TEXT NOT NULL,
-                    channel TEXT NOT NULL,
-                    last_seen_seq INTEGER NOT NULL,
-                    PRIMARY KEY (consumer_id, channel)
-                );
-                CREATE TABLE deliveries (
-                    update_id TEXT NOT NULL,
-                    consumer_id TEXT NOT NULL,
-                    state TEXT NOT NULL,
-                    turn_id TEXT,
-                    retry_count INTEGER NOT NULL DEFAULT 0,
-                    updated_at_unix INTEGER NOT NULL,
-                    PRIMARY KEY (update_id, consumer_id)
-                );
-                CREATE TABLE jsonl_outbox (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    event_json TEXT NOT NULL
-                );",
-            )
-            .expect("the team inbox tables");
-        inbox
-            .execute(
-                "INSERT INTO cursors (consumer_id, channel, last_seen_seq) VALUES (?1, 'ci', 0)",
-                params![format!("session:{session_id}")],
-            )
-            .expect("its reader");
-    }
-
-    /// One update posted to the team inbox in `cwd`.
-    fn post_to_team_inbox(cwd: &Path, id: &str) {
-        Connection::open(team_inbox_file(cwd))
-            .expect("the team inbox")
-            .execute(
-                "INSERT INTO updates (id, channel, source, created_at_unix, priority, summary)
-                 VALUES (?1, 'ci', 'agent:reviewer', 1, 'high', 'the build is green again')",
-                params![id],
-            )
-            .expect("the update");
-    }
-
-    /// The rows of the team inbox in `cwd` that its reader changes by taking
-    /// an update: each delivery and its state, how far each cursor has read,
-    /// and how many events wait in the outbox.
-    fn team_inbox_taken(cwd: &Path) -> Vec<String> {
-        let inbox = Connection::open(team_inbox_file(cwd)).expect("the team inbox");
-        let mut taken = inbox
-            .prepare(
-                "SELECT 'delivery ' || update_id || ' ' || state FROM deliveries
-                 UNION ALL SELECT 'cursor ' || channel || ' ' || last_seen_seq FROM cursors
-                 UNION ALL SELECT 'outbox ' || count(*) FROM jsonl_outbox
-                 ORDER BY 1",
-            )
-            .expect("read the team inbox");
-        let rows = taken
-            .query_map(params![], |row| row.get::<_, String>(0))
-            .expect("its rows");
-        rows.map(|row| row.expect("a row")).collect()
-    }
-
-    /// The deliveries of the team inbox in `cwd`, each with its state.
-    fn team_inbox_deliveries(cwd: &Path) -> Vec<String> {
-        team_inbox_taken(cwd)
-            .into_iter()
-            .filter(|row| row.starts_with("delivery "))
-            .collect()
-    }
-
-    /// Whether a turn left its cleanup something to settle: a team inbox batch
-    /// it took and did not settle, or a seat's turn it did not finish.
+    /// Whether a turn left its cleanup something to settle: a seat's turn it
+    /// did not finish.
     fn cleanup_left_open(runtime: &Runtime) -> bool {
-        runtime.team_inbox_turn.is_some()
-            || runtime.file_pick_pending_turn.is_some()
-            || runtime.skill_suggestion_turn_start.is_some()
+        runtime.file_pick_pending_turn.is_some() || runtime.skill_suggestion_turn_start.is_some()
     }
 
     /// How [`words_asked`] names the request a compaction sends for its
@@ -1202,29 +1100,25 @@ mod hook_contract {
     }
 
     /// What a turn did that a turn which repeats a standing decline must not:
-    /// the requests it sent, the hooks it ran, and whether it took anything
-    /// from the team inbox.
+    /// the requests it sent and the hooks it ran.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
     struct TurnDid {
         requests: usize,
         prompt_submits: usize,
         turn_ends: usize,
-        took_from_the_inbox: bool,
     }
 
     /// Where a runtime stands between turns.
     struct Mark {
         requests: usize,
         runs: HookRuns,
-        inbox: Vec<String>,
     }
 
     impl Mark {
-        fn now(provider: &Declining, hooks: &CountingHooks, cwd: &Path) -> Self {
+        fn now(provider: &Declining, hooks: &CountingHooks) -> Self {
             Self {
                 requests: provider.sent(),
                 runs: hooks.runs(),
-                inbox: team_inbox_taken(cwd),
             }
         }
 
@@ -1234,7 +1128,6 @@ mod hook_contract {
                 requests: later.requests - self.requests,
                 prompt_submits: later.runs.prompt_submit - self.runs.prompt_submit,
                 turn_ends: later.runs.turn_end - self.runs.turn_end,
-                took_from_the_inbox: later.inbox != self.inbox,
             }
         }
     }
@@ -1251,24 +1144,22 @@ mod hook_contract {
     }
 
     /// Stands the decline on [`WORDS`] on `road`, gives the stop gate one
-    /// follow-up and posts an inbox update, then runs the repeat and a turn
-    /// of other words.
+    /// follow-up, then runs the repeat and a turn of other words.
     fn account(road: Road) -> Account {
         let env = Hermetic::new(&format!("hooks-{road:?}"));
         let provider = Declining::new(UNROUTED);
         let hooks = CountingHooks::new(&env);
         let mut runtime = road.runtime(&env, &provider, &hooks);
         runtime.set_max_stop_loops(1);
-        road.stand(&env, &mut runtime);
+        road.stand(&mut runtime);
         hooks.answer_with(&[FOLLOW_UP]);
-        post_to_team_inbox(&env.cwd, "u1");
 
-        let before = Mark::now(&provider, &hooks, &env.cwd);
+        let before = Mark::now(&provider, &hooks);
         road.run(&mut runtime, WORDS).expect("the repeat ends cleanly");
-        let repeated = Mark::now(&provider, &hooks, &env.cwd);
+        let repeated = Mark::now(&provider, &hooks);
         let left_open = cleanup_left_open(&runtime);
         road.run(&mut runtime, OTHER_WORDS).expect("the next turn ends cleanly");
-        let after = Mark::now(&provider, &hooks, &env.cwd);
+        let after = Mark::now(&provider, &hooks);
 
         Account {
             repeat: before.until(&repeated),
@@ -1282,10 +1173,9 @@ mod hook_contract {
     /// The case of a stop gate. The same words after a decline that stood run
     /// no `UserPromptSubmit` and no `TurnEnd` hook on the headless loop, the
     /// streaming dispatcher or its deep mode, so nothing asks a follow-up;
-    /// they take nothing from the team inbox and leave a turn's cleanup
-    /// nothing to settle. The next turn, other words, runs both hooks, takes
-    /// the inbox update and asks the follow-up — the same on the headless and
-    /// the streaming loop.
+    /// they leave a turn's cleanup nothing to settle. The next turn, other
+    /// words, runs both hooks and asks the follow-up — the same on the
+    /// headless and the streaming loop.
     #[test]
     fn a_repeat_runs_no_lifecycle_hook_on_any_loop_and_the_next_turn_runs_them() {
         let accounts = ROADS.map(|road| (road, account(road)));
@@ -1295,55 +1185,48 @@ mod hook_contract {
             assert_eq!(
                 seen.repeat,
                 TurnDid::default(),
-                "{road:?}: the repeat sends nothing, runs no hook and takes nothing from the inbox"
+                "{road:?}: the repeat sends nothing and runs no hook"
             );
             assert!(!seen.left_open, "{road:?}: and leaves a turn's cleanup nothing to settle");
             assert!(
                 seen.next.prompt_submits > 0 && seen.next.turn_ends > 0,
                 "{road:?}: the next turn runs both hooks: {seen:?}"
             );
-            assert!(seen.next.took_from_the_inbox, "{road:?}: takes the inbox update");
             assert!(seen.follow_up_asked, "{road:?}: and its stop gate's follow-up is asked");
         }
         assert_eq!(accounts[0].1, accounts[1].1, "the headless and the streaming loop do the same");
     }
 
     /// What one turn sent, ran and settled: the words of each request it
-    /// sent, in order, how many times each hook ran, the team inbox's
-    /// deliveries after it, and whether it left its cleanup anything to settle.
+    /// sent, in order, how many times each hook ran, and whether it left its
+    /// cleanup anything to settle.
     #[derive(Debug, Clone, PartialEq, Eq)]
     struct Legs {
         asked: Vec<String>,
         prompt_submits: usize,
         turn_ends: usize,
-        inbox: Vec<String>,
         left_open: bool,
     }
 
     /// One turn of [`OTHER_WORDS`] on `road` after the decline stood on
     /// [`WORDS`], beside a stop gate that answers with `follow_ups` and may
-    /// be followed at most `stop_loops` times, and four team inbox updates for
-    /// the legs to take, one each.
+    /// be followed at most `stop_loops` times.
     fn follow_up_turn(road: Road, follow_ups: &[&str], stop_loops: usize) -> Legs {
         let env = Hermetic::new(&format!("follow-ups-{road:?}"));
         let provider = Declining::new(UNROUTED);
         let hooks = CountingHooks::new(&env);
         let mut runtime = road.runtime(&env, &provider, &hooks);
         runtime.set_max_stop_loops(stop_loops);
-        road.stand(&env, &mut runtime);
+        road.stand(&mut runtime);
         hooks.answer_with(follow_ups);
-        for id in ["u1", "u2", "u3", "u4"] {
-            post_to_team_inbox(&env.cwd, id);
-        }
 
-        let before = Mark::now(&provider, &hooks, &env.cwd);
+        let before = Mark::now(&provider, &hooks);
         road.run(&mut runtime, OTHER_WORDS).expect("the turn ends cleanly");
-        let after = Mark::now(&provider, &hooks, &env.cwd);
+        let after = Mark::now(&provider, &hooks);
         Legs {
             asked: words_asked(&provider, before.requests..after.requests),
             prompt_submits: after.runs.prompt_submit - before.runs.prompt_submit,
             turn_ends: after.runs.turn_end - before.runs.turn_end,
-            inbox: team_inbox_deliveries(&env.cwd),
             left_open: cleanup_left_open(&runtime),
         }
     }
@@ -1352,8 +1235,7 @@ mod hook_contract {
     /// decline stands. The follow-up is asked once and the decline stands on
     /// it; the next time it is the words the decline just stood on, so that
     /// leg sends nothing and runs no hook, and the turn ends: two legs on
-    /// every loop, not one for each stop loop allowed. The turn still settles
-    /// the team inbox update the follow-up took.
+    /// every loop, not one for each stop loop allowed.
     #[test]
     fn a_stop_gate_repeating_its_follow_up_while_a_decline_stands_is_asked_once() {
         let turns = ROADS.map(|road| (road, follow_up_turn(road, &[FOLLOW_UP; 6], 4)));
@@ -1370,12 +1252,6 @@ mod hook_contract {
                 (2, 2),
                 "{road:?}: each leg asked ran both hooks, and the leg that sent nothing ran neither"
             );
-            assert_eq!(
-                legs.inbox,
-                ["delivery u1 acked", "delivery u2 acked"],
-                "{road:?}: each leg asked took one update, and the turn settled the follow-up's, \
-                 though the leg after it sent nothing"
-            );
             assert!(!legs.left_open, "{road:?}: and left its cleanup nothing to settle");
         }
     }
@@ -1390,7 +1266,7 @@ mod hook_contract {
         let hooks = CountingHooks::new(&env);
         let mut runtime = Road::Deep.runtime(&env, &provider, &hooks);
         runtime.set_max_stop_loops(4);
-        Road::Deep.stand(&env, &mut runtime);
+        Road::Deep.stand(&mut runtime);
         hooks.answer_with(&[FOLLOW_UP, FOLLOW_UP]);
 
         let before = provider.sent();
@@ -1413,7 +1289,7 @@ mod hook_contract {
         let hooks = CountingHooks::new(&env);
         let mut runtime = Road::Deep.runtime(&env, &provider, &hooks);
         runtime.set_max_stop_loops(4);
-        Road::Deep.stand(&env, &mut runtime);
+        Road::Deep.stand(&mut runtime);
         hooks.answer_with(&[FOLLOW_UP]);
         Road::Deep.run(&mut runtime, OTHER_WORDS).expect("the turn ends cleanly");
         assert!(
@@ -1445,11 +1321,6 @@ mod hook_contract {
                 "{road:?}: every leg is asked"
             );
             assert_eq!(legs.turn_ends, 3, "{road:?}: and the stop gate runs after each");
-            assert_eq!(
-                legs.inbox,
-                ["delivery u1 acked", "delivery u2 acked", "delivery u3 acked"],
-                "{road:?}: each leg took one update, and the turn settled them all"
-            );
             assert!(!legs.left_open, "{road:?}: and left its cleanup nothing to settle");
         }
     }
@@ -1465,7 +1336,7 @@ mod hook_contract {
                 let provider = Declining::new(UNROUTED);
                 let hooks = CountingHooks::new(&env);
                 let mut runtime = road.runtime(&env, &provider, &hooks);
-                road.stand(&env, &mut runtime);
+                road.stand(&mut runtime);
                 runtime.set_context_model(model);
 
                 let before = provider.sent();
@@ -1497,7 +1368,7 @@ mod hook_contract {
                 let provider = Declining::new(UNROUTED);
                 let hooks = CountingHooks::new(&env);
                 let mut runtime = road.runtime(&env, &provider, &hooks);
-                road.stand(&env, &mut runtime);
+                road.stand(&mut runtime);
                 runtime.set_context_model(model);
                 provider.answer_from_now_on();
 
@@ -1527,7 +1398,7 @@ mod hook_contract {
             let provider = Declining::new(UNROUTED);
             let hooks = CountingHooks::new(&env);
             let mut runtime = road.runtime(&env, &provider, &hooks);
-            road.stand(&env, &mut runtime);
+            road.stand(&mut runtime);
             provider.answer(Some(OTHER_WORDS), REFUSAL_STANDING_NOTICE);
 
             for words in [OTHER_WORDS, OTHER_WORDS, WORDS] {
@@ -1555,7 +1426,7 @@ mod hook_contract {
             let hooks = CountingHooks::new(&env);
             let mut runtime = road.runtime(&env, &provider, &hooks);
             runtime.set_max_stop_loops(4);
-            road.stand(&env, &mut runtime);
+            road.stand(&mut runtime);
             road.run(&mut runtime, OTHER_WORDS).expect("other words fold the conversation once");
             hooks.answer_with(&[FOLLOW_UP, FOLLOW_UP]);
             provider.answer(Some(FOLLOW_UP), REFUSAL_STANDING_NOTICE);
@@ -1597,7 +1468,7 @@ mod hook_contract {
                 let provider = Declining::new(UNROUTED);
                 let hooks = CountingHooks::new(&env);
                 let mut runtime = road.runtime(&env, &provider, &hooks);
-                road.stand(&env, &mut runtime);
+                road.stand(&mut runtime);
                 arm(&mut runtime);
                 assert!(
                     !runtime.repeats_a_standing_decline(WORDS, road.turn_loop()),
@@ -1623,7 +1494,7 @@ mod hook_contract {
         let provider = Declining::new(UNROUTED);
         let hooks = CountingHooks::new(&env);
         let mut runtime = Road::Deep.runtime(&env, &provider, &hooks);
-        Road::Deep.stand(&env, &mut runtime);
+        Road::Deep.stand(&mut runtime);
 
         let before = provider.sent();
         let picture = vec![("image/png".to_string(), "c2NyZWVuc2hvdA==".to_string())];
@@ -1733,7 +1604,7 @@ mod hook_contract {
                     let provider = Declining::new(UNROUTED);
                     let hooks = CountingHooks::new(&env);
                     let mut runtime = road.runtime(&env, &provider, &hooks);
-                    road.stand(&env, &mut runtime);
+                    road.stand(&mut runtime);
                     let _snapshot = snapshot_held.then(|| Arc::clone(&runtime.session.messages));
                     make(&env, &mut runtime);
 
@@ -1764,7 +1635,7 @@ mod hook_contract {
                     let provider = Declining::new(UNROUTED);
                     let hooks = CountingHooks::new(&env);
                     let mut runtime = road.runtime(&env, &provider, &hooks);
-                    road.stand(&env, &mut runtime);
+                    road.stand(&mut runtime);
                     let _snapshot = snapshot_held.then(|| Arc::clone(&runtime.session.messages));
                     make(&env, &mut runtime);
                     if runtime.repeats_a_standing_decline(WORDS, road.turn_loop()) {
@@ -1791,7 +1662,7 @@ mod hook_contract {
             let provider = Declining::new(UNROUTED);
             let hooks = CountingHooks::new(&env);
             let mut runtime = road.runtime(&env, &provider, &hooks);
-            road.stand(&env, &mut runtime);
+            road.stand(&mut runtime);
             let captured = Arc::clone(&runtime.session.messages);
             Arc::make_mut(&mut runtime.session.messages)
                 .push(ConversationMessage::user_text("a change whose write failed"));
@@ -1823,7 +1694,7 @@ mod hook_contract {
             let provider = Declining::new(UNROUTED);
             let hooks = CountingHooks::new(&env);
             let mut runtime = road.runtime(&env, &provider, &hooks);
-            road.stand(&env, &mut runtime);
+            road.stand(&mut runtime);
             let stood = Trace::of(&provider, &runtime.session.messages, &env);
 
             let said: Vec<String> = match road {

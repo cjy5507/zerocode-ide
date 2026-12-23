@@ -80,7 +80,6 @@ pub mod subagent_panes;
 pub mod summary_compression;
 pub mod task_packet;
 pub mod task_registry;
-mod team_inbox_digest;
 pub mod team_cron_registry;
 #[cfg(test)]
 pub(crate) mod test_root;
@@ -240,10 +239,6 @@ pub use verified_state::{
 pub use hooks::{
     HookAbortOrigin, HookAbortSignal, HookEvent, HookProgressEvent, HookProgressReporter,
     HookRunResult, HookRunner,
-};
-pub use team_inbox_digest::{
-    ensure_session_channel_subscription, team_inbox_manual_ack, team_inbox_snapshot,
-    team_inbox_store_root, team_inbox_unread_count, TeamInboxSnapshot, TeamInboxSnapshotRow,
 };
 pub use mcp::{
     mcp_server_signature, mcp_tool_name, mcp_tool_prefix, normalize_name_for_mcp,
@@ -468,11 +463,5 @@ pub(crate) fn test_env_lock() -> std::sync::MutexGuard<'static, ()> {
     // nowhere in the test. Cleared on every acquisition rather than once at
     // init, because the second-brain tests set it themselves under this lock.
     std::env::remove_var(crate::second_brain::VAULT_ENV);
-    // The window exports the project's team inbox the same way
-    // (`ZO_TEAM_INBOX_STORE`), so a turn in a test run from inside a pane would
-    // read, and write, the person's own inbox instead of the one the test made
-    // under its cwd. Cleared on every acquisition for the same reason as the
-    // vault: a test sets it under this lock to check exactly that.
-    std::env::remove_var(crate::team_inbox_digest::STORE_ENV);
     guard
 }

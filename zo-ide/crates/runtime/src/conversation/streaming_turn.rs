@@ -1169,7 +1169,6 @@ where
             .run_turn_streaming_with_images_inner(user_input, images, render_tx, prompter, false)
             .await;
         self.finish_turn_seats();
-        self.settle_team_inbox_turn_for_result(&result);
         result
     }
 

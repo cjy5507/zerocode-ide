@@ -202,8 +202,6 @@ pub struct RuntimeFeatureConfig {
     /// rewrote. Defaults off: it writes files nobody asked it to write in
     /// that turn's words, and never in a read-only (plan) turn.
     spec_literal_autopatch_enabled: bool,
-    team_inbox_digest_enabled: bool,
-    team_inbox_digest_max_updates: usize,
     /// Settings `deskGuard`: whether a shell command of the model's that
     /// moves the person's screen is refused ([`crate::desk_guard`],
     /// t-104888). Defaults on; only a person's own settings turn it off — a
@@ -255,8 +253,6 @@ impl Default for RuntimeFeatureConfig {
             auto_compact_threshold_percent: None,
             auto_memory_enabled: true,
             spec_literal_autopatch_enabled: false,
-            team_inbox_digest_enabled: true,
-            team_inbox_digest_max_updates: 8,
             desk_guard: true,
             checkpoint_durable: false,
             tui_inline_mode: None,
@@ -1220,11 +1216,6 @@ impl ConfigLoader {
                 &merged_value,
                 "specLiteralAutopatchEnabled",
             )?,
-            team_inbox_digest_enabled: parse_enabled_flag(
-                &merged_value,
-                "teamInboxDigestEnabled",
-            )?,
-            team_inbox_digest_max_updates: parse_team_inbox_digest_max_updates(&merged_value)?,
             desk_guard: parse_enabled_flag(&merged_value, DESK_GUARD_KEY)?,
             checkpoint_durable: parse_checkpoint_durable(&merged_value)?,
             tui_inline_mode: parse_tui_inline_mode(&merged_value)?,
@@ -2667,28 +2658,6 @@ fn parse_auto_compact_threshold_percent(root: &JsonValue) -> Result<Option<u8>, 
     Ok(Some(u8::try_from(raw.clamp(MIN, MAX)).unwrap_or(95)))
 }
 
-fn parse_team_inbox_digest_max_updates(root: &JsonValue) -> Result<usize, ConfigError> {
-    const DEFAULT: usize = 8;
-    const MAX: usize = 32;
-    let Some(object) = root.as_object() else {
-        return Ok(DEFAULT);
-    };
-    let Some(value) = object.get("teamInboxDigestMaxUpdates") else {
-        return Ok(DEFAULT);
-    };
-    let raw = value.as_i64().ok_or_else(|| {
-        ConfigError::Parse(
-            "merged settings.teamInboxDigestMaxUpdates: field teamInboxDigestMaxUpdates must be a non-negative integer".to_string(),
-        )
-    })?;
-    if raw < 0 {
-        return Err(ConfigError::Parse(
-            "merged settings.teamInboxDigestMaxUpdates: field teamInboxDigestMaxUpdates must be a non-negative integer".to_string(),
-        ));
-    }
-    Ok(usize::try_from(raw).unwrap_or(MAX).min(MAX))
-}
-
 fn dedupe_discovered_config_entries(entries: Vec<ConfigEntry>) -> Vec<ConfigEntry> {
     let mut seen = BTreeSet::new();
     entries
@@ -3059,16 +3028,6 @@ impl RuntimeFeatureConfig {
     #[must_use]
     pub fn spec_literal_autopatch_enabled(&self) -> bool {
         self.spec_literal_autopatch_enabled
-    }
-
-    #[must_use]
-    pub fn team_inbox_digest_enabled(&self) -> bool {
-        self.team_inbox_digest_enabled
-    }
-
-    #[must_use]
-    pub fn team_inbox_digest_max_updates(&self) -> usize {
-        self.team_inbox_digest_max_updates
     }
 
     /// Settings `deskGuard`: whether the desk guard refuses a shell command
@@ -3857,8 +3816,6 @@ mod feature_toggle_tests {
         let config = RuntimeFeatureConfig::default();
         assert!(config.auto_compact_enabled());
         assert!(config.auto_memory_enabled());
-        assert!(config.team_inbox_digest_enabled());
-        assert_eq!(config.team_inbox_digest_max_updates(), 8);
 
         let empty = JsonValue::Object(BTreeMap::new());
         assert!(parse_enabled_flag(&empty, "autoCompactEnabled").unwrap());
@@ -3969,21 +3926,6 @@ mod feature_toggle_tests {
         let value = JsonValue::Object(object);
         super::parse_auto_compact_threshold_percent(&value)
             .expect_err("zero/negative percent should fail config parsing");
-    }
-
-    #[test]
-    fn team_inbox_digest_max_updates_defaults_and_clamps() {
-        let empty = JsonValue::Object(BTreeMap::new());
-        assert_eq!(super::parse_team_inbox_digest_max_updates(&empty).unwrap(), 8);
-
-        let mut object = BTreeMap::new();
-        object.insert("teamInboxDigestMaxUpdates".to_string(), JsonValue::Number(0));
-        let value = JsonValue::Object(object.clone());
-        assert_eq!(super::parse_team_inbox_digest_max_updates(&value).unwrap(), 0);
-
-        object.insert("teamInboxDigestMaxUpdates".to_string(), JsonValue::Number(99));
-        let value = JsonValue::Object(object);
-        assert_eq!(super::parse_team_inbox_digest_max_updates(&value).unwrap(), 32);
     }
 }
 

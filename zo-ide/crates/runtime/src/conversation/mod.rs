@@ -26,7 +26,6 @@ mod step_effort;
 mod streaming;
 mod streaming_turn;
 mod summary_ahead;
-mod team_inbox;
 mod tool;
 mod tool_call_salvage;
 mod turn_end;
@@ -156,7 +155,6 @@ use crate::permissions::{
     PermissionPromptDecision, PermissionPrompter, TemporaryAllowGrant,
 };
 use crate::session::{ContentBlock, ConversationMessage, MessageRole, Session};
-use crate::team_inbox_digest::TeamInboxDeliveryBatch;
 use crate::usage::{TokenUsage, UsageTracker};
 
 /// Fraction of the model context window used as the default auto-compaction
@@ -771,8 +769,8 @@ pub struct ConversationRuntime<C, T> {
     tool_executor: T,
     permission_policy: PermissionPolicy,
     system_prompt: Arc<[String]>,
-    /// Per-turn harness reminders (todo progress, `TeamInbox` digest, hook
-    /// context, …), toggled by [`Self::set_transient_system_reminder`] /
+    /// Per-turn harness reminders (todo progress, hook context, …), toggled by
+    /// [`Self::set_transient_system_reminder`] /
     /// [`Self::replace_transient_system_reminder_by_prefix`]. Sent as
     /// `ApiRequest::wire_reminders` and appended to the newest user-role wire
     /// message at lowering time — never to `system_prompt`, whose blocks sit
@@ -971,10 +969,6 @@ pub struct ConversationRuntime<C, T> {
     /// User-facing auto-compaction gate. Emergency/request-building compaction
     /// remains available to avoid provider context-window failures.
     auto_compaction_enabled: bool,
-    /// User-facing `TeamInbox` digest gate. Defaults on for compatibility; a
-    /// max-updates value of 0 disables injection even when this is true.
-    team_inbox_digest_enabled: bool,
-    team_inbox_digest_max_updates: usize,
     /// Settings `specLiteralAutopatchEnabled`: whether a finished turn runs the
     /// spec-literal gate ([`turn_end::spec_literal_autopatch`]). Defaults off.
     spec_literal_autopatch_enabled: bool,
@@ -1225,11 +1219,6 @@ pub struct ConversationRuntime<C, T> {
     /// [`Self::fire_todo_lifecycle_hooks`]. Seeded at turn start so a plan
     /// written by the FIRST tool batch still reads as created.
     todo_baseline: std::collections::BTreeMap<String, crate::todo_progress::TodoStatus>,
-    /// Pending `TeamInbox` deliveries that were injected into the current real
-    /// user turn and must settle to `acked` or `failed` when the turn exits.
-    /// None for denied prompts, internal subturns, degraded stores, or turns
-    /// without unread inbox updates.
-    team_inbox_turn: Option<TeamInboxDeliveryBatch>,
     /// Reasoning-effort floor (thinking budget, tokens) applied to outgoing
     /// requests, or `None` for the client default. Plumbed onto every
     /// [`ApiRequest`] as `effort_override` and treated as a floor by the client
@@ -2120,8 +2109,6 @@ where
             surface_tool_fingerprints: std::collections::HashSet::new(),
             resolved_tool_use_fingerprints: std::cell::RefCell::default(),
             auto_compaction_enabled: feature_config.auto_compact_enabled(),
-            team_inbox_digest_enabled: feature_config.team_inbox_digest_enabled(),
-            team_inbox_digest_max_updates: feature_config.team_inbox_digest_max_updates(),
             spec_literal_autopatch_enabled: feature_config.spec_literal_autopatch_enabled(),
             state_distill_deferred_precompaction: false,
             overflow_recovery: overflow_recovery::OverflowRecovery::default(),
@@ -2169,7 +2156,6 @@ where
             last_observed_cwd: None,
             file_change_watermark: initial_message_count,
             todo_baseline: std::collections::BTreeMap::new(),
-            team_inbox_turn: None,
             effort_override: None,
             context_model: feature_config.model().map(str::to_string),
             refusal_fallback_model: None,
@@ -2495,7 +2481,6 @@ where
         self.seed_todo_baseline();
         match self.apply_user_prompt_submit_hook(user_input) {
             PromptSubmitDecision::Proceed => {
-                self.inject_team_inbox_digest_reminder();
                 self.inject_goal_clarify_reminder(user_input);
                 self.install_turn_budget_continuation_reminder();
                 self.ask_file_pick(user_input);
@@ -2581,7 +2566,6 @@ where
                 }
             }
         };
-        self.settle_team_inbox_turn_for_result(&result);
         self.finish_skill_suggestion_turn();
         result
     }
@@ -2655,7 +2639,6 @@ where
                 )));
             }
         }
-        self.inject_team_inbox_digest_reminder();
         self.inject_goal_clarify_reminder(&user_input);
         self.install_turn_budget_continuation_reminder();
         if !is_continuation {
