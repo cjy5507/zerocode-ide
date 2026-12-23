@@ -16,7 +16,7 @@ existing terminal before assigning an unbound tab to an agent.
 Human control rejects every agent request for that tab, including reads.
 Pausing an owned tab also blocks that agent's new writes to other tabs and
 new working tabs. Browser steps inside a walk use the same checks.
-Managed working tabs refuse arbitrary `eval`. Use `read`, `marks`,
+Managed working tabs refuse every `eval`. Use `read`, `marks`,
 `fields`, `fill`, and the other known browser commands.
 Ordinary website scripts and network requests can continue while paused,
 and a script, timer or request the site already started can still finish
