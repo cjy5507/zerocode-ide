@@ -199,6 +199,10 @@ pub(crate) const WINDOW_PARTS: &[(&str, &str)] = &[
         include_str!("../../../ui/shell-conversation-view.js"),
     ),
     (
+        "shell-code-colours.js",
+        include_str!("../../../ui/shell-code-colours.js"),
+    ),
+    (
         "shell-board-now.js",
         include_str!("../../../ui/shell-board-now.js"),
     ),

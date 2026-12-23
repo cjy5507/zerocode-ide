@@ -97,6 +97,10 @@ export async function testConversationOutColours(browser, origin, ok) {
       };
       const spansIn = (at) => partsOf(at).content.querySelectorAll("[class^='out-code-']").length;
       const at = (id) => scenes.findIndex((scene) => scene.id === id);
+      // The editor, opened first, brings its table alone: what reads code with it comes for the first output.
+      seen.loaded = [typeof window.CM6, typeof stepCodeJob];
+      await ensureVendorCm6();
+      seen.loaded.push(typeof window.CM6, typeof stepCodeJob);
       // Each step opened as a person opens it, and what stands before the colours come.
       for (const row of rows) row.querySelector("summary").click();
       await frames(1);
@@ -190,7 +194,6 @@ export async function testConversationOutColours(browser, origin, ok) {
       }
       probe.remove();
       document.documentElement.removeAttribute("data-theme");
-      await ensureVendorCm6();
       const rolesRamp = [...new Set(editorHighlightStyle().specs.map((spec) => /^var\(--syntax-([a-z]+)\)$/.exec(spec.color ?? "")?.[1]).filter(Boolean))].filter((role) => !CODE_PLAIN_ROLES.has(role));
       seen.unruled = rolesRamp.filter((role) => !wanted.includes(role));
       return seen;
@@ -200,6 +203,8 @@ export async function testConversationOutColours(browser, origin, ok) {
     const plain = seen.steps.filter((one, at) => !SCENES[at].wears);
     ok("an output that is a file's lines wears the fences' colours — a read's, a shell read's, a search's one line at a time, a hit's in its own file's language, a diff's — and never the numbers before the lines",
       coloured.every((one) => one.spans > 0 && one.wrong.length === 0), JSON.stringify(coloured.map(({ id, spans, wrong }) => ({ id, spans, wrong }))));
+    ok("a page that shows no code has loaded neither the editor's table nor what reads code with it, and an editor opened first leaves the second to the first output",
+      seen.loaded.join() === "undefined,undefined,object,undefined", seen.loaded.join());
     ok("what a program printed, files of several languages and a failed step keep their one ink",
       plain.length === 3 && plain.every((one) => one.spans === 0), JSON.stringify(plain));
     ok("the words are the ones printed, with every door to a file's line where it stood",
@@ -226,8 +231,7 @@ export async function testConversationOutColours(browser, origin, ok) {
       codeColour.kept.clear();
       codeColour.keptChars = 0;
       const text = `${words.__said} `;
-      const code = words.__code;
-      dressToolOut(words, words.querySelector(".helper-tool-text"), text, () => code);
+      dressToolOut(words, words.querySelector(".helper-tool-text"), text, words.__code);
       field.value = "row200 =";
       field.dispatchEvent(new Event("input", { bubbles: true }));
       const marked = () => [...(CSS.highlights.get("chat-find-active-match") ?? [])].map((range) => range.toString()).join("|");

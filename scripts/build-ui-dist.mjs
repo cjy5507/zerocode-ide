@@ -81,6 +81,7 @@ const FILES = Object.freeze([
   "shell-answer-media.js",
   "shell-answer-media.css",
   "shell-conversation-view.js",
+  "shell-code-colours.js",
   "shell-path-browser.js",
   "shell-remote.js",
   "shell-remote-link.js",
