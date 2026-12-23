@@ -230,17 +230,6 @@ pub(crate) struct AgentInput {
     /// from tool input — the fan-out sets it for every member.
     #[serde(skip)]
     pub one_shot: bool,
-    /// The plan shape this spawn is part of, when the HOST laid it out: the
-    /// prelude's read-only lanes, or the width of a fan-out the model asked
-    /// for. Never set from tool input — like [`Self::one_shot`], only a
-    /// host/fan-out caller that knows the layout sets it.
-    ///
-    /// `None` is not "unknown": a spawn nobody laid out IS one delegation, and
-    /// the outcome recorder reads it as `PlanShape::Delegate`. The width lives
-    /// only where the caller counted it, so no reader has to re-count lanes
-    /// off the agent store.
-    #[serde(skip)]
-    pub plan_shape: Option<runtime::PlanShape>,
     /// Per-call provider-request concurrency ceiling from the flat
     /// `SpawnMultiAgent` `concurrency` argument. Threaded to the adaptive rate
     /// governor so a tighter value actually caps real API concurrency (it used
@@ -1751,7 +1740,6 @@ where
         schema: input.schema,
         workflow_member: input.workflow_member,
         one_shot: input.one_shot,
-        plan_shape: input.plan_shape,
         // Read HERE, while the launching turn is still the session's live
         // attempt: a background agent can outlive its turn, and reading at
         // record time would credit whichever turn happened to be running when
@@ -2109,7 +2097,6 @@ where
         schema: snapshot.schema,
         workflow_member: false,
         one_shot: false,
-        plan_shape: None,
         // A resume is a new attempt at the same agent, served by whichever
         // turn asked for it.
         parent_attempt: served_turn_attempt(next_manifest.parent_session_id.as_deref()),

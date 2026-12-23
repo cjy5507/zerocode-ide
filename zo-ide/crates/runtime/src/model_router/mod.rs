@@ -49,7 +49,7 @@ pub use outcome::{
     record_route_outcome, resolve_verdict_basis, route_outcome_log_path,
     summarize_decisions_by_kind, summarize_route_outcomes,
     summarize_route_outcomes_with_canonicalizer, verify_metrics, weakest_decision_kind,
-    weighted_feedback_hint_for_route_key, DecisionKind, DecisionOutcomeStat, PlanShape,
+    weighted_feedback_hint_for_route_key, DecisionKind, DecisionOutcomeStat,
     RouteOutcomeBucket, RouteOutcomeRecord, RouteOutcomeSummary, VerdictBasis, VerdictSubject,
     VerifyMetrics, RouteTaxCall, CONFIDENT_DECISIVE_SAMPLES, ROUTE_TAX_ROUTE_KEY,
     OUTCOME_COMPLETED, OUTCOME_FAILED, OUTCOME_STOPPED, SEAT_SAMPLE_SOURCE,

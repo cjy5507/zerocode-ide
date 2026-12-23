@@ -130,67 +130,6 @@ impl DecisionKind {
     }
 }
 
-/// The plan shape a turn or a spawn ran under — how the work was laid out,
-/// not which model did it: alone, split by the host's pre-analysis into
-/// `width` read-only lanes, handed to one delegate, or run as `width` parallel
-/// lanes the model asked for. The label grammar is `<name>[:<width>]`; the
-/// four names live here and nowhere else. The outcome record stores the label
-/// so a later scorer can learn "did the split pay" per shape, next to the
-/// model and the effort.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum PlanShape {
-    Solo,
-    HostPrelude { width: u32 },
-    Delegate,
-    Parallel { width: u32 },
-}
-
-impl PlanShape {
-    const SOLO: &'static str = "solo";
-    const HOST_PRELUDE: &'static str = "host-prelude";
-    const DELEGATE: &'static str = "delegate";
-    const PARALLEL: &'static str = "parallel";
-
-    /// Canonical label persisted in a record's `shape` field.
-    #[must_use]
-    pub fn label(self) -> String {
-        match self {
-            Self::Solo => Self::SOLO.to_string(),
-            Self::HostPrelude { width } => format!("{}:{width}", Self::HOST_PRELUDE),
-            Self::Delegate => Self::DELEGATE.to_string(),
-            Self::Parallel { width } => format!("{}:{width}", Self::PARALLEL),
-        }
-    }
-
-    /// Parse a persisted label; `None` for an unknown name, a lane shape with
-    /// no width, a width on a shape that has none, or a width below one (a
-    /// split into zero lanes is no split).
-    #[must_use]
-    pub fn from_label(label: &str) -> Option<Self> {
-        let (name, width) = match label.split_once(':') {
-            Some((name, width)) => (name, Some(width.parse::<u32>().ok().filter(|w| *w >= 1)?)),
-            None => (label, None),
-        };
-        match (name, width) {
-            (Self::SOLO, None) => Some(Self::Solo),
-            (Self::DELEGATE, None) => Some(Self::Delegate),
-            (Self::HOST_PRELUDE, Some(width)) => Some(Self::HostPrelude { width }),
-            (Self::PARALLEL, Some(width)) => Some(Self::Parallel { width }),
-            _ => None,
-        }
-    }
-
-    /// Lanes this shape runs at once: one for solo and delegate, `width` for
-    /// the lane shapes.
-    #[must_use]
-    pub fn lanes(self) -> u32 {
-        match self {
-            Self::Solo | Self::Delegate => 1,
-            Self::HostPrelude { width } | Self::Parallel { width } => width,
-        }
-    }
-}
-
 /// The classification calls a host pays for before it decides — the
 /// targets a [`DecisionKind::Classify`] row can name.
 ///
@@ -461,18 +400,13 @@ pub struct RouteOutcomeRecord {
     /// The attempt this record's work SERVED — the turn or spawn that asked
     /// for it: a main turn's spawn names `<sessionId>@<turn>`, a verifier
     /// names the attempt it judged, a retry names the original attempt, a
-    /// pre-analysis lane and a classify row name the parent turn. The
-    /// total-cost join key: every request row and outcome row whose attempt
-    /// or parent is one key, summed, prices that unit of work — implementer,
-    /// verifier, lanes and the tax of deciding together. Absent on every
-    /// record before this field and on work nothing asked for.
+    /// classify row names the parent turn. The total-cost join key: every
+    /// request row and outcome row whose attempt or parent is one key,
+    /// summed, prices that unit of work — implementer, verifier, helpers and
+    /// the tax of deciding together. Absent on every record before this field
+    /// and on work nothing asked for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_attempt: Option<String>,
-    /// The [`PlanShape`] label the work ran under (`solo`, `host-prelude:<w>`,
-    /// `delegate`, `parallel:<w>`); absent before this field and where the
-    /// recorder did not know the shape.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub shape: Option<String>,
     /// The source state this record is about, as a git tree of the whole
     /// working state (`crate::git_snapshot::compute_worktree_tree`): on an
     /// attempt's own run row, the state it handed in; on a verdict row, the
@@ -540,7 +474,6 @@ impl RouteOutcomeRecord {
             verdict_subject: None,
             run_id: None,
             parent_attempt: None,
-            shape: None,
             source: None,
             admitted: false,
         }
@@ -620,31 +553,6 @@ impl RouteOutcomeRecord {
     pub fn with_parent_attempt(mut self, key: impl AsRef<str>) -> Self {
         self.parent_attempt = non_empty_key(key.as_ref());
         self
-    }
-
-    /// Stamp the plan shape the work ran under.
-    #[must_use]
-    pub fn with_shape(mut self, shape: PlanShape) -> Self {
-        self.shape = Some(shape.label());
-        self
-    }
-
-    /// Stamp a plan shape by its persisted label — the form a slot or a
-    /// ledger hands back. A label the grammar does not own stamps nothing,
-    /// so the column never carries a string [`PlanShape::from_label`] would
-    /// not read back.
-    #[must_use]
-    pub fn with_shape_label(mut self, label: impl AsRef<str>) -> Self {
-        if let Some(shape) = PlanShape::from_label(label.as_ref()) {
-            self.shape = Some(shape.label());
-        }
-        self
-    }
-
-    /// The plan shape of this record, when it carries a known label.
-    #[must_use]
-    pub fn shape_kind(&self) -> Option<PlanShape> {
-        self.shape.as_deref().and_then(PlanShape::from_label)
     }
 
     /// Stamp what settled a verify verdict — objective signal or model
@@ -2408,12 +2316,6 @@ pub(crate) mod tests {
                 record.parent_attempt, None,
                 "a legacy line names no attempt it served"
             );
-            assert_eq!(record.shape, None, "a legacy line names no plan shape");
-            assert_eq!(
-                record.shape_kind(),
-                None,
-                "an absent label is not a shape — never `solo` by default"
-            );
         }
         // Sanity: the fixture still carries the real field values through the
         // v2 struct shape (the whole point of `#[serde(default)]`, not just
@@ -2433,14 +2335,17 @@ pub(crate) mod tests {
         // forever.
         let written = RouteOutcomeRecord::new("subagent", "x", "m", OUTCOME_COMPLETED)
             .with_attempt_key("agent-1#2")
-            .with_parent_attempt("session-3@8")
-            .with_shape(PlanShape::Parallel { width: 4 });
+            .with_parent_attempt("session-3@8");
         let line = serde_json::to_string(&written).expect("serialize");
         let read: RouteOutcomeRecord =
             serde_json::from_str(&line).expect("a fresh record round-trips");
         assert_eq!(read.run_id.as_deref(), Some("agent-1#2"));
         assert_eq!(read.parent_attempt.as_deref(), Some("session-3@8"));
-        assert_eq!(read.shape_kind(), Some(PlanShape::Parallel { width: 4 }));
+        // A row written while a row still named the shape its work was laid
+        // out in is read as it was, without it.
+        let shaped = line.replacen('{', r#"{"shape":"host-prelude:3","#, 1);
+        let old: RouteOutcomeRecord = serde_json::from_str(&shaped).expect("a row with a shape still parses");
+        assert_eq!(old, read);
         let bare = serde_json::to_string(&RouteOutcomeRecord::new(
             "subagent",
             "x",
@@ -2538,47 +2443,18 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn plan_shape_labels_round_trip_through_one_grammar() {
-        let shapes = [
-            PlanShape::Solo,
-            PlanShape::HostPrelude { width: 4 },
-            PlanShape::Delegate,
-            PlanShape::Parallel { width: 2 },
-        ];
-        for shape in shapes {
-            assert_eq!(PlanShape::from_label(&shape.label()), Some(shape), "{shape:?}");
-        }
-        assert_eq!(PlanShape::Solo.label(), "solo");
-        assert_eq!(PlanShape::HostPrelude { width: 4 }.label(), "host-prelude:4");
-        assert_eq!(PlanShape::Parallel { width: 2 }.lanes(), 2);
-        assert_eq!(PlanShape::Delegate.lanes(), 1);
-        // A lane shape needs a width of at least one; a solo shape takes none.
-        assert_eq!(PlanShape::from_label("parallel"), None);
-        assert_eq!(PlanShape::from_label("parallel:0"), None);
-        assert_eq!(PlanShape::from_label("parallel:x"), None);
-        assert_eq!(PlanShape::from_label("solo:2"), None);
-        assert_eq!(PlanShape::from_label("no-such-shape"), None);
-    }
-
-    #[test]
     fn attempt_and_parent_keys_are_stored_verbatim_and_never_empty() {
         let record = RouteOutcomeRecord::new("main", "turn", "m", "completed")
             .with_attempt_key("  session-1@7 ")
-            .with_parent_attempt("agent-9#2")
-            .with_shape(PlanShape::HostPrelude { width: 3 });
+            .with_parent_attempt("agent-9#2");
         assert_eq!(record.run_id.as_deref(), Some("session-1@7"));
         assert_eq!(record.parent_attempt.as_deref(), Some("agent-9#2"));
-        assert_eq!(record.shape_kind(), Some(PlanShape::HostPrelude { width: 3 }));
 
         let blank = RouteOutcomeRecord::new("main", "turn", "m", "completed")
             .with_attempt_key("   ")
-            .with_parent_attempt("")
-            .with_shape_label("no-such-shape");
+            .with_parent_attempt("");
         assert_eq!(blank.run_id, None);
         assert_eq!(blank.parent_attempt, None);
-        assert_eq!(blank.shape_kind(), None, "an unknown label stamps nothing");
-        let by_label = RouteOutcomeRecord::new("main", "turn", "m", "completed").with_shape_label("parallel:3");
-        assert_eq!(by_label.shape_kind(), Some(PlanShape::Parallel { width: 3 }));
 
         // The spawn grammar and the spelled-out key meet on equality.
         let spawn = RouteOutcomeRecord::new("subagent", "Explore", "m", "completed")
@@ -2588,7 +2464,6 @@ pub(crate) mod tests {
         // Absent fields serialize to nothing, so old readers see old lines.
         let line = serde_json::to_string(&blank).expect("serialize");
         assert!(!line.contains("parentAttempt") && !line.contains("parent_attempt"));
-        assert!(!line.contains("shape"));
     }
 
     #[test]

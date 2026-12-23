@@ -305,7 +305,6 @@ fn a_spawn_is_judged_under_the_deterministic_classifier() {
         agents: vec![json!({"description": "verify", "prompt": unique_for("verify", "run the tests and report")})],
         concurrency: None,
         parent_session_id: None,
-        plan_shape: None,
         registry: None,
         tool_call_id: None,
         mcp_passthrough: None,

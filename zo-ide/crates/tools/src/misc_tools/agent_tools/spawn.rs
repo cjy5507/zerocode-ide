@@ -57,10 +57,6 @@ pub(crate) struct AgentJob {
     /// A fan-out lane (`AgentInput::one_shot`): the pane watcher releases the
     /// pane once the lane's answer is read, instead of leaving it idle.
     pub one_shot: bool,
-    /// The plan shape the HOST laid this spawn out in, carried from
-    /// [`AgentInput::plan_shape`]. `None` means nobody laid it out, which the
-    /// outcome recorder reads as one delegation.
-    pub plan_shape: Option<runtime::PlanShape>,
     /// The attempt this spawn SERVES — the turn that launched it, read from
     /// the session's live attempt at spawn time (inside that turn), so a
     /// background agent that outlives the turn still names the turn that paid
@@ -729,10 +725,7 @@ fn record_agent_verdict_outcome(job: &AgentJob, completion: &AgentCompletion, se
     // stamps its `parent_attempt`); writing it here too would put one fact in
     // two places, and on this row it would say nothing `run_id` does not.
     if let Some(judged_turn) = job.parent_attempt.clone() {
-        // And the shape that turn ran under, as the host deposited it.
-        record = record
-            .with_shape_label(api::plan_shape_for_attempt(&judged_turn).unwrap_or_default())
-            .with_attempt_key(judged_turn);
+        record = record.with_attempt_key(judged_turn);
     }
     let _ = runtime::record_route_outcome(&cwd, &record);
 }
@@ -829,8 +822,7 @@ fn record_agent_route_outcome(job: &AgentJob, completion: &AgentCompletion) {
         return;
     };
     let manifest = current_on_disk_manifest_or_spawn_time(&job.manifest);
-    let record = route_outcome_record(&manifest, completion, job.route_effort, &job.manifest)
-        .with_shape(spawn_plan_shape(job));
+    let record = route_outcome_record(&manifest, completion, job.route_effort, &job.manifest);
     let record = match served_attempt(job) {
         Some(parent) => record.with_parent_attempt(parent),
         None => record,
@@ -882,12 +874,6 @@ fn served_attempt(job: &AgentJob) -> Option<String> {
         return runtime::spawn_attempt_key(&judged.agent_id, judged.run_generation);
     }
     job.parent_attempt.clone()
-}
-
-/// The shape this spawn ran under: whatever the host laid out, and otherwise
-/// one delegation — which is what a spawn nobody laid out IS.
-fn spawn_plan_shape(job: &AgentJob) -> runtime::PlanShape {
-    job.plan_shape.unwrap_or(runtime::PlanShape::Delegate)
 }
 
 /// Prefer the manifest's CURRENT on-disk state over the spawn-time in-memory
@@ -3240,7 +3226,6 @@ mod tests {
             schema: None,
             workflow_member: false,
             one_shot: false,
-            plan_shape: None,
             parent_attempt: None,
             time_budget: None,
             thinking_budget_tokens: None,
@@ -3404,29 +3389,6 @@ mod tests {
         );
     }
 
-    /// A spawn nobody laid out IS one delegation; a lane keeps the width its
-    /// batch counted, so no reader has to re-count lanes off the agent store.
-    #[test]
-    fn a_spawns_shape_is_the_hosts_layout_or_one_delegation() {
-        let plain = reviewer_job(None, None, "work");
-        assert_eq!(super::spawn_plan_shape(&plain), runtime::PlanShape::Delegate);
-
-        let mut lane = reviewer_job(None, None, "work");
-        lane.plan_shape = Some(runtime::PlanShape::Parallel { width: 3 });
-        assert_eq!(
-            super::spawn_plan_shape(&lane),
-            runtime::PlanShape::Parallel { width: 3 }
-        );
-
-        let mut prelude = reviewer_job(None, None, "work");
-        prelude.plan_shape = Some(runtime::PlanShape::HostPrelude { width: 2 });
-        assert_eq!(
-            super::spawn_plan_shape(&prelude).label(),
-            "host-prelude:2",
-            "the host's read-only pre-analysis is not a fan-out the model asked for"
-        );
-    }
-
     /// A reviewer job; a `judged_agent` id binds it to that worker's attempt
     /// as [`verdict_test_manifest`] spells it (generation 0, `worker-model`,
     /// `Refactor`) — the copy frozen at binding.
@@ -3444,7 +3406,6 @@ mod tests {
             schema: None,
             workflow_member: false,
             one_shot: false,
-            plan_shape: None,
             parent_attempt: None,
             time_budget: None,
             thinking_budget_tokens: None,

@@ -535,13 +535,6 @@ pub(crate) struct SpawnMultiAgentInput {
     /// manifest. Hidden from tool input; dispatch fills it from [`ToolContext`].
     #[serde(skip)]
     pub parent_session_id: Option<String>,
-    /// The shape stamped on every member's outcome row when the HOST laid the
-    /// batch out — the prelude's read-only lanes. Hidden from tool input.
-    /// `None` is a fan-out the MODEL asked for, which the member spawn labels
-    /// as parallel lanes of the batch's own width; the two are different
-    /// decisions and a scorer must not read them as one.
-    #[serde(skip)]
-    pub plan_shape: Option<runtime::PlanShape>,
     /// The session-owned agent registry every member is written into
     /// (t-2511). Hidden from tool input; dispatch fills it from [`ToolContext`].
     #[serde(skip)]
@@ -1147,9 +1140,6 @@ pub(crate) fn run_spawn_multi_agent(
         )));
     }
 
-    // The lane count this batch ran, captured once before any member spawns:
-    // the shape stamped on every member's outcome row.
-    let fanout_width = input.agents.len();
     let mut spawned: Vec<Value> = Vec::with_capacity(input.agents.len());
     let mut errors: Vec<Value> = Vec::new();
     let mut name_by_id: BTreeMap<String, String> = BTreeMap::new();
@@ -1439,13 +1429,6 @@ pub(crate) fn run_spawn_multi_agent(
                 // Every member of a batch is a lane: its answer is read here,
                 // with its siblings', and its pane is released on that read.
                 one_shot: true,
-                // The batch counted its own lanes; a reader of the outcome
-                // ledger must never have to re-count them off the agent store.
-                plan_shape: Some(input.plan_shape.unwrap_or(
-                    runtime::PlanShape::Parallel {
-                        width: u32::try_from(fanout_width).unwrap_or(u32::MAX),
-                    },
-                )),
                 // Fan-out members are always collected synchronously; background
                 // detach is a single-`Agent`-tool affordance only.
                 background: Some(false),

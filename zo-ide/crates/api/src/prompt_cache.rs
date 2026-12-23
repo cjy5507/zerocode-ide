@@ -730,54 +730,6 @@ pub fn warm_prefixes_for_session(session_id: &str) -> BTreeMap<String, WarmPrefi
         .unwrap_or_default()
 }
 
-/// How many turn attempts keep their plan shape in the process slot. A
-/// verdict about a turn can land a turn or two after it (a review spawn that
-/// finishes during the next turn; a gate at the turn's end); nothing looks
-/// further back, so the slot forgets the oldest beyond this many and never
-/// grows with a long session.
-const PLAN_SHAPE_SLOTS: usize = 64;
-
-fn plan_shape_slots() -> &'static Mutex<std::collections::VecDeque<(String, String)>> {
-    static SLOTS: std::sync::OnceLock<Mutex<std::collections::VecDeque<(String, String)>>> =
-        std::sync::OnceLock::new();
-    SLOTS.get_or_init(|| Mutex::new(std::collections::VecDeque::new()))
-}
-
-/// Remember the plan shape a turn attempt ran under (a `PlanShape` label —
-/// `solo`, `host-prelude:<w>`, …), keyed by the attempt, so a verdict
-/// recorded about that attempt later — by a gate, a check command, a review
-/// spawn — carries the shape without reaching the host that decided it. The
-/// same door pattern as [`note_attempt`]: the host deposits at the moment it
-/// decides, the recorders withdraw by key. Empty arguments deposit nothing.
-pub fn note_plan_shape(attempt: &str, shape_label: &str) {
-    if attempt.is_empty() || shape_label.is_empty() {
-        return;
-    }
-    let mut slots = plan_shape_slots()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(entry) = slots.iter_mut().find(|(key, _)| key == attempt) {
-        entry.1.clear();
-        entry.1.push_str(shape_label);
-        return;
-    }
-    if slots.len() >= PLAN_SHAPE_SLOTS {
-        slots.pop_front();
-    }
-    slots.push_back((attempt.to_string(), shape_label.to_string()));
-}
-
-/// The plan shape label deposited for `attempt`, if the host said one.
-#[must_use]
-pub fn plan_shape_for_attempt(attempt: &str) -> Option<String> {
-    plan_shape_slots()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .iter()
-        .find(|(key, _)| key == attempt)
-        .map(|(_, shape)| shape.clone())
-}
-
 #[derive(Debug, Clone)]
 pub struct PromptCache {
     inner: Arc<Mutex<PromptCacheInner>>,
@@ -4548,34 +4500,9 @@ mod tests {
         assert!(super::warm_prefixes_for_session("no-such-session").is_empty());
     }
 
-    /// The plan-shape slot: deposited by attempt, withdrawn by attempt,
-    /// overwritten in place, bounded so a long session cannot grow it, and
-    /// silent on empty input.
+    /// The TTL mapping: the shortest marker wins, no marker means the default.
     #[test]
-    fn plan_shape_slot_remembers_by_attempt_and_forgets_the_oldest() {
-        let _env = test_env_lock();
-        let tag = format!("shape-slot-{}-{}", std::process::id(), super::now_unix_ms());
-        assert_eq!(super::plan_shape_for_attempt(&format!("{tag}@1")), None);
-        super::note_plan_shape(&format!("{tag}@1"), "solo");
-        super::note_plan_shape(&format!("{tag}@1"), "host-prelude:3");
-        assert_eq!(
-            super::plan_shape_for_attempt(&format!("{tag}@1")).as_deref(),
-            Some("host-prelude:3"),
-            "the latest deposit for an attempt wins"
-        );
-        super::note_plan_shape("", "solo");
-        super::note_plan_shape(&format!("{tag}@2"), "");
-        assert_eq!(super::plan_shape_for_attempt(&format!("{tag}@2")), None);
-        // Fill past the bound: the earliest deposit falls off, the rest stay.
-        for turn in 3..(3 + super::PLAN_SHAPE_SLOTS) {
-            super::note_plan_shape(&format!("{tag}@{turn}"), "solo");
-        }
-        assert_eq!(super::plan_shape_for_attempt(&format!("{tag}@1")), None);
-        assert_eq!(
-            super::plan_shape_for_attempt(&format!("{tag}@{}", 2 + super::PLAN_SHAPE_SLOTS)).as_deref(),
-            Some("solo")
-        );
-        // The TTL mapping: the shortest marker wins, no marker means the default.
+    fn a_warm_prefix_lives_as_long_as_its_shortest_marker() {
         assert_eq!(super::warm_ttl_secs("1h"), 3600);
         assert_eq!(super::warm_ttl_secs("5m+1h"), 300);
         assert_eq!(super::warm_ttl_secs(""), super::DEFAULT_WARM_TTL_SECS);

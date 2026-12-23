@@ -926,7 +926,6 @@ mod tests {
             schema: None,
             workflow_member: false,
             one_shot: false,
-            plan_shape: None,
             parent_attempt: None,
             time_budget: None,
             thinking_budget_tokens: None,
