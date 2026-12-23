@@ -34090,7 +34090,7 @@ mod browser_look_settle_pin {
     async fn a_look_after_an_act_stands_until_what_the_act_set_off_has_come() {
         async fn waited(page: fn(u64) -> serde_json::Value) -> u128 {
             let began = tokio::time::Instant::now();
-            arrive_with(0, |_left| {
+            arrive_with((0, 0), |_left| {
                 let now = u64::try_from(began.elapsed().as_millis()).unwrap();
                 async move { Ok(json!({ "ok": true, "value": page(now) })) }
             })
@@ -34098,7 +34098,7 @@ mod browser_look_settle_pin {
             began.elapsed().as_millis()
         }
         fn page(now: u64, still: u64, asked: serde_json::Value) -> serde_json::Value {
-            json!({ "now": now, "born": 0, "loading": false, "still": still, "asked": asked })
+            json!({ "now": now, "born": 0, "loading": false, "arriving": false, "still": still, "asked": asked })
         }
         assert_eq!(waited(|now| page(now, 900, json!([]))).await, 0);
         let comes = |now| page(now, 900, json!([[0, (now >= 400).then_some(400)]]));
@@ -34113,11 +34113,17 @@ mod browser_look_settle_pin {
             page
         };
         assert_eq!(waited(landing).await, 700, "another page, parsed");
+        let framed = |now| {
+            let mut page = page(now, 900, json!([]));
+            page["arriving"] = (now < 500).into();
+            page
+        };
+        assert_eq!(waited(framed).await, 500, "a frame's next page, shown");
 
         let began = tokio::time::Instant::now();
-        arrive_with(0, |_left| async { Err(PAGE_SEND_FAILED.to_string()) }).await;
+        arrive_with((0, 0), |_left| async { Err(PAGE_SEND_FAILED.to_string()) }).await;
         assert_eq!(began.elapsed(), Duration::ZERO);
-        arrive_with(0, |left| async move {
+        arrive_with((0, 0), |left| async move {
             tokio::time::sleep(left).await;
             Err(PAGE_TIMED_OUT.to_string())
         })
@@ -34157,11 +34163,11 @@ mod browser_look_settle_pin {
     fn an_act_is_waited_for_until_a_look_has_waited_it_out() {
         let tab = "browser-arrives";
         assert_eq!(last_act(tab), None);
-        note_act(tab, 5);
-        note_act(tab, 9);
-        waited_for(tab, 5);
-        assert_eq!(last_act(tab), Some(9));
-        waited_for(tab, 9);
+        note_act(tab, (5, 5));
+        note_act(tab, (9, 12));
+        waited_for(tab, (5, 5));
+        assert_eq!(last_act(tab), Some((9, 12)));
+        waited_for(tab, (9, 12));
         assert_eq!(last_act(tab), None);
 
         // The wait stands inside the look's own hold on the tab: a person who

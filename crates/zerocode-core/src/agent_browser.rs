@@ -4047,8 +4047,9 @@ printf 'ok\n200'
 
     /// A look after an act waits for what the act set off: what the page
     /// asked for soon after it, what was asked for on the heels of one of
-    /// those, and a page it went to until that is parsed — never for what a
-    /// page asks for on its own later, nor for what another document asks.
+    /// those, a page it went to until that is parsed, and a frame's until it
+    /// shows — never for what a page asks for on its own later, nor for what
+    /// another document asks, nor for a page that was still loading before it.
     #[test]
     fn a_look_waits_for_what_the_act_set_off_and_nothing_else() {
         const ACT: u64 = 10_000;
@@ -4056,13 +4057,14 @@ printf 'ok\n200'
             now: ACT + now,
             born: ACT - 5_000,
             loading: false,
+            arriving: false,
             still: 0,
             asked: asked
                 .iter()
                 .map(|(begin, end)| (ACT + begin, end.map(|end| ACT + end)))
                 .collect(),
         };
-        let coming = |now, asked: &[(u64, Option<u64>)]| still_coming(&at(now, asked), ACT);
+        let coming = |now, asked: &[(u64, Option<u64>)]| still_coming(&at(now, asked), ACT, ACT);
         assert!(!coming(400, &[]));
         assert!(coming(400, &[(300, None)]), "the act asked for it");
         assert!(!coming(900, &[(301, None)]), "the page did, on its own");
@@ -4073,19 +4075,36 @@ printf 'ok\n200'
         assert!(!coming(650, &[(20, Some(600))]));
         assert!(coming(900, &[(20, Some(600)), (700, None)]), "on its heels");
         assert!(!coming(900, &[(20, Some(600)), (701, None)]));
+        assert!(
+            coming(900, &[(20, Some(600)), (598, None)]),
+            "two clocks a little apart"
+        );
+        // A fill writes in passes: what its last one asked for is its own too.
+        let filled = at(900, &[(790, None)]);
+        assert!(still_coming(&filled, ACT, ACT + 500));
+        assert!(!still_coming(&filled, ACT, ACT + 480));
 
         let landed = ArriveFacts {
             born: ACT + 300,
             ..at(900, &[(310, None)])
         };
-        assert!(!still_coming(&landed, ACT), "another document stands");
-        assert!(still_coming(
-            &ArriveFacts {
-                loading: true,
-                ..landed
-            },
-            ACT
-        ));
+        let stands = |facts: ArriveFacts| !still_coming(&facts, ACT, ACT);
+        assert!(stands(landed.clone()), "another document stands");
+        let parsing = |facts: ArriveFacts| ArriveFacts {
+            loading: true,
+            ..facts
+        };
+        assert!(!stands(parsing(landed)), "until it is parsed");
+        assert!(stands(parsing(at(900, &[]))), "loading before the act");
+        let silent = ArriveFacts {
+            born: 0,
+            ..at(900, &[])
+        };
+        assert!(!stands(parsing(silent)), "it may have begun after the act");
+        assert!(!stands(ArriveFacts {
+            arriving: true,
+            ..at(900, &[])
+        }));
         // A look is not an act, and what sets a page off is one.
         assert!(
             BROWSER_VERBS

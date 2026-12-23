@@ -730,6 +730,8 @@ await test("a_look_says_when_a_frame_on_screen_is_still_to_show_its_page", async
       await says(true, [was], `the old page of a frame on its way to ${at}`);
       const settle = (await evalJson(outer, settleScript())).value;
       assert(settle.busy === true, "a page whose frame is on its way read as settled", settle);
+      const { arriving, loading } = (await evalJson(outer, twin.arriveScript(Date.now()))).value;
+      assert(arriving === true && loading === false, "a look after the press was not told of the frame on its way", { arriving, loading });
       await begin(at);
       held.get(at).end(pages[at]);
       await until(next);
@@ -3619,7 +3621,7 @@ const SHOP = `<!doctype html><title>shop</title>
   <section><h3>Blue kettle</h3><p>Boils a litre</p><button id="blue">Add to cart</button></section>
   <section><h3>Red kettle</h3><p>Boils two litres</p><button id="red">Add to cart</button></section>
   <section><p>Sign in</p><button id="in">Sign <b>in</b></button><button id="wipe">Delete forever</button><button id="pay">Pay now</button></section>
-  <section><a href="https://news.example/1"><img alt="Flood warning" width="20" height="20"></a><a id="flood" href="https://news.example/1">Flood warning</a>
+  <section><a id="flood" href="https://news.example/1"><img alt="Flood warning" width="20" height="20"></a><a href="https://news.example/1">Flood warning</a>
     <label id="agree"><input id="box" type="checkbox">I agree</label><button id="reply"></button></section>
   <div style="height:3000px"></div><button id="far">Contact us</button>
   <script>
@@ -3685,10 +3687,11 @@ await test("a_press_by_words_reaches_into_frames_and_components_and_leaves_the_s
   try {
     await inside.evaluate(() => {
       const page = document.getElementById("main").contentDocument;
-      page.body.insertAdjacentHTML("beforeend", "<div style='height:900px'></div><button id='under'>Under it all</button>");
+      page.body.insertAdjacentHTML("beforeend", "<div style='height:900px'></div><button id='under'>Under it all</button><button id='pinned' style='position:fixed;right:0;bottom:0'>Pinned</button>");
+      document.getElementById("main").style.marginTop = "2000px";
       page.getElementById("go").addEventListener("click", () => setTimeout(() => { page.body.append("Opened"); }, 40));
     });
-    for (const [words, id] of [["Far below", "late"], ["Under it all", "under"], ["Card words", "deep"], ["Open the post", "go"]]) {
+    for (const [words, id] of [["Pinned", "pinned"], ["Under it all", "under"], ["Far below", "late"], ["Card words", "deep"], ["Open the post", "go"]]) {
       const answer = await evalJson(inside, twin.namedScript({ words }));
       assert(answer.ok, `「${words}」 inside the frame was refused`, answer);
       assert((await inside.evaluate(() => document.getElementById("main").contentWindow.heard.at(-1)))[1] === id, `「${words}」 pressed something else`);
@@ -3700,8 +3703,123 @@ await test("a_press_by_words_reaches_into_frames_and_components_and_leaves_the_s
     }
     assert((await evalJson(inside, twin.namedScript({ words: "Second" }))).ok, "a component's button was refused");
     assert(JSON.stringify(await inside.evaluate(() => window.pressed)) === '["Second"]', "the component did not hear its press");
-    return "a frame, below its fold, a slot, a shadow root";
+    // Words that stand in a component by themselves are pressed as the component.
+    await inside.evaluate(() => {
+      const bare = document.body.appendChild(document.createElement("x-bare"));
+      bare.attachShadow({ mode: "open" }).innerHTML = "<b>Bare</b> words";
+      bare.addEventListener("click", () => window.pressed.push("bare"));
+    });
+    assert((await evalJson(inside, twin.namedScript({ words: "Bare words" }))).ok, "a component's bare words were refused");
+    assert(await inside.evaluate(() => window.pressed.at(-1)) === "bare", "the component did not hear its bare words pressed");
+    return "a frame, below its fold, a slot, a shadow root, a component's bare words";
   } finally { await inside.close(); }
+});
+
+/* Rows that look alike, and what stands beside the words in them: a press by words goes to what they name, and to
+ * nothing that only stands near it, holds them, or shares an address with it. */
+const ROWS = `<!doctype html><title>rows</title>
+  <style>body{margin:0;font:16px/24px system-ui} ul{margin:0;padding:0} .off{position:absolute;opacity:0;width:0;height:0} #drawer{position:fixed;top:0;left:100%;width:200px}</style>
+  <script>let scrollY; let innerWidth = "the page's own";</script>
+  <header><button id="login">Log in</button></header><div id="drawer"><button id="hidden-login">Log in</button></div>
+  <ul><li id="kettle">Blue kettle <button id="drop" aria-label="Throw away"><svg width="16" height="16"></svg></button></li></ul>
+  <p id="notes">Notices on <input id="bell" type="checkbox"></p>
+  <button id="wipe">Erase <b>for good</b></button>
+  <a id="card" href="https://shop.example/lamp"><h3 id="lamp">Lamp</h3><p>19,000</p></a>
+  <p id="charge">Pay 19,000 <button id="ok">Confirm</button></p>
+  <div role="menuitem" id="item"><div>Delete</div><div>report.pdf</div></div><div id="bin" onclick="0">Shred <b>notes.txt</b></div>
+  <input class="off" id="terms" type="checkbox"><label id="must" for="terms">[Must] <a id="read" href="/terms">Terms</a> agreed</label>
+  <label id="news"><input class="off" id="mail" type="checkbox">News by mail <span id="more">What we send</span></label>
+  <label><input class="off" type="checkbox" disabled>Everything</label>
+  <button id="step" disabled><div>Next</div><div>2 of 3</div></button>
+  <ul>${["one", "two", "three"].map((row, at) => `<li id="row-${row}"><p>Row ${row}</p><a href="${["#none", "#!", ""][at]}">Remove</a> <a href="/basket">Take</a> <p>Reply from ${row}</p><button>Reply</button>${at === 2 ? "<button>Cancel</button>" : ""}</li>`).join("")}</ul>
+  <a href="/cart" data-id="1">Buy</a> <a href="/cart" data-id="2">Buy</a>
+  <a href="/news/1">${"Long name ".repeat(12)}end</a> <a href="/news/2">${"Long name ".repeat(30)}end</a>
+  <ul>${["Red", "Green"].map((name) => `<li id="${name}"><h3>Order</h3><p>${name} kettle</p><button>Order</button></li>`).join("")}</ul>
+  <p id="shy">Daten&shy;schutz&#8203;</p>
+  ${[["A", 700], ["B", 500], ["C", 150]].map(([id, gap]) => `<div style="height:${gap}px"></div><button id="${id}">Pick</button>`).join("")}<div style="height:700px"></div>
+  <script>
+    window.heard = [];
+    addEventListener("click", (event) => { const one = event.target; heard.push(one.id || (one.closest("li") || {}).id || one.tagName); if (one.closest("a")) event.preventDefault(); }, true);
+    more.addEventListener("click", (event) => { event.preventDefault(); heard.push("told"); });
+  </script>`;
+// Served under an address, for the links that lead back to the page's own.
+const openRows = async () => {
+  const rows = await browser.newPage({ viewport: { width: 900, height: 600 } });
+  await rows.route("**/*", (route) => route.fulfill({ contentType: "text/html", body: ROWS }));
+  await rows.goto("https://shop.example/rows");
+  return rows;
+};
+await test("a_press_by_words_goes_to_what_they_name_and_to_nothing_that_stands_beside_it", async () => {
+  const rows = await openRows();
+  try {
+    const press = async (words, more = {}, held = undefined) => {
+      const answer = await evalJson(rows, twin.namedScript({ words, ...more }, held));
+      return { answer, heard: (await rows.evaluate(() => window.heard.splice(0))).join() };
+    };
+    const ticked = () => rows.evaluate(() => [terms.checked, mail.checked].join());
+    // Each presses the thing its words are, whatever else its row holds.
+    for (const [words, more, went, why] of [
+      ["Log in", {}, "login", "a drawer shut off the right edge is not on the page"],
+      ["Blue kettle", {}, "kettle", "a button that says something else is not what the row's words name"],
+      ["Notices on", {}, "notes", "a box whose value stands in the words beside it"],
+      ["Lamp", {}, "lamp", "a whole line of a link's text"],
+      ["Terms", {}, "read", "a link inside a box's label"],
+      ["What we send", {}, "more,told", "words that listen for themselves inside a box's label"],
+      ["Take", {}, "row-one", "links to one address are one"],
+      ["Take", { near: "Row two" }, "row-two", "the words beside, where all lead to one address"],
+      ["Take", { near: "Remove Take Reply from two" }, "row-two", "the words beside, as a refusal lists them"],
+      ["Remove", { near: "Row three" }, "row-three", "the words beside, where all lead nowhere"],
+      ["Reply", { near: "Reply from two" }, "row-two", "words beside that hold the button's own"],
+      ["Order", { near: "Green kettle" }, "Green", "a button under a heading of its own words"],
+      ["Datenschutz", {}, "shy", "characters nobody sees"],
+    ]) {
+      const { answer, heard } = await press(words, more);
+      assert(answer.ok && heard === went, `「${words}」 ${JSON.stringify(more)}: ${why}`, { answer, heard });
+    }
+    assert(await ticked() === "false,false", "a box was ticked by the press of something in its label");
+    const agreed = await press("[Must] Terms agreed");
+    assert(agreed.answer.ok && await ticked() === "true,false", "the label's words did not tick its box", agreed);
+    // And where they name no one thing, or one that takes no press, nothing is pressed.
+    for (const [words, more, code, why] of [
+      ["Erase", {}, "not_one_named", "a name that only holds the words, whatever its markup"],
+      ["Remove", {}, "not_one_named", "links that lead nowhere are not one link"],
+      ["Buy", {}, "not_one_named", "links to one address that say they are two"],
+      ["Cancel", { near: "Row one" }, "not_one_named", "the one button there is, in another row than the words beside"],
+      ["Everything", {}, "element_disabled", "the label of a box that takes no press"],
+      ["Next", {}, "element_disabled", "a line of a button that takes no press"],
+    ]) {
+      const { answer, heard } = await press(words, more);
+      assert(!answer.ok && answer.code === code && heard === "", `「${words}」: ${why}`, { answer, heard });
+    }
+    // A walk nobody watches presses nothing that pays or deletes, whichever words name it.
+    const kept = [{ kind: "payment", words: ["pay "] }, { kind: "delete", words: ["delete", "shred"] }];
+    for (const words of ["Pay 19,000 Confirm", "report.pdf", "notes.txt"]) {
+      const { answer, heard } = await press(words, {}, kept);
+      assert(answer.code === "held_press" && heard === "", `「${words}」 was pressed on a walk nobody watches`, { answer, heard });
+    }
+    assert((await press("Pay 19,000 Confirm")).heard === "ok", "words that take in their one button's name press it");
+    // A page that listens as a whole says every word it shows, and holds none of them.
+    await rows.evaluate(() => document.body.setAttribute("onclick", "0"));
+    assert((await press("Blue kettle", {}, kept)).heard === "kettle", "a word elsewhere on the page held the press");
+    // A name that only holds the words is told whole, or says that it is cut.
+    const { answer: { holds } } = await press("Long name");
+    assert(holds.length === 2 && holds[0].label.endsWith("name end") && holds[1].label.endsWith("…"), "a name was cut without a word", holds);
+    return "fourteen pressed, a box ticked, six refused, three held";
+  } finally { await rows.close(); }
+});
+await test("a_press_by_words_keeps_its_numbers_when_a_press_moves_the_page", async () => {
+  const rows = await openRows();
+  try {
+    const listed = await evalJson(rows, twin.namedScript({ words: "Pick" }));
+    assert(listed.code === "not_one_named" && listed.found === 3, "three of one name", listed);
+    const went = [];
+    for (const nth of [1, 2, 3]) {
+      assert((await evalJson(rows, twin.namedScript({ words: "Pick", nth }))).ok, `the ${nth}. was refused`);
+      went.push(await rows.evaluate(() => window.heard.pop()));
+    }
+    assert(went.join("") === "ABC", "a number named another one after a press", went);
+    return went.join("");
+  } finally { await rows.close(); }
 });
 
 /* A form hands out its fields as properties of its own: with a field named id, `form.id` is that field, not a word. */

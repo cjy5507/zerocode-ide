@@ -316,7 +316,7 @@ await test("what an act set off is told by when it was asked for and when it cam
   await settle();
   const since = Date.now() + 1;
   await page.waitForTimeout(5);
-  const facts = async (from = page) => JSON.parse(await from.evaluate(arriveScript(since))).value;
+  const facts = async (from = page, leaves = false) => JSON.parse(await from.evaluate(arriveScript(since, leaves))).value;
   const before = await facts();
   assert(before.asked.length === 0 && before.born > 0 && before.born < since && before.now >= since, "what was asked for before the act is told", before);
   assert(before.loading === false && Number.isInteger(before.still) && before.still >= 0, "the document's own facts", before);
@@ -334,6 +334,12 @@ await test("what an act set off is told by when it was asked for and when it cam
   const after = await facts();
   assert(early && after.asked.length === 2 && after.asked.every(([begin, end]) => end >= begin), "both came: the fetch before its body did", after);
   await page.evaluate(() => window.body);
+  // One whose `send` threw is not on its way.
+  const refused = await page.evaluate(({ key, since }) => {
+    try { new XMLHttpRequest().send(); } catch (_) { return window[key].ring.going(since).asked.filter(([, end]) => end === null).length; }
+    return "sent";
+  }, { key: GUEST_KEY, since });
+  assert(refused === 0, "a request that never left is waited for", refused);
   // One still on its way has no end, and a page without a ring says so of nothing.
   const flying = await page.evaluate(({ key, since }) => { fetch("/slow?again"); return window[key].ring.going(since).asked.at(-1); }, { key: GUEST_KEY, since });
   assert(flying[0] >= since && flying[1] === null, "one on its way has no end", flying);
@@ -342,7 +348,16 @@ await test("what an act set off is told by when it was asked for and when it cam
     await bare.setContent("<!doctype html><p>bare</p>");
     const none = await facts(bare);
     assert(none.born === 0 && none.asked.length === 0 && none.loading === false, "a page without a ring", none);
+    // A tab on its way to an address stands on the blank page until it leaves for it.
+    assert((await facts(bare, true)).loading === true, "the blank page a tab began with was taken for the page it was opened for");
   } finally { await bare.close(); }
+  // A document stands still from when its watch began, however late the clock is read again.
+  const ticking = await browser.newPage();
+  try {
+    await ticking.evaluate(() => { let at = 0; performance.now = () => (at += 1); });
+    const { still } = await facts(ticking);
+    assert(still >= 0, "a document stood still for less than no time", still);
+  } finally { await ticking.close(); }
   return `${after.asked.map(([begin, end]) => end - begin).join(", ")} ms`;
 });
 
