@@ -11926,10 +11926,13 @@ async fn e2e_a_teammate_carried_an_empty_tool_list_is_offered_no_tool() {
     assert_eq!(first.exit, Exit::Ok, "{first:?}");
     let bodies = service.request_bodies().await;
     let request: serde_json::Value = serde_json::from_str(&bodies[0]).expect("request body is JSON");
+    // Neither the list nor the choice: a provider may refuse a `tool_choice`
+    // beside an empty list.
     assert!(
-        request["tools"].as_array().is_none_or(Vec::is_empty),
-        "a role with no tool was offered {}",
-        request["tools"]
+        request.get("tools").is_none() && request.get("tool_choice").is_none(),
+        "a role with no tool was offered {} {}",
+        request["tools"],
+        request["tool_choice"]
     );
     let _ = run.finish();
 }

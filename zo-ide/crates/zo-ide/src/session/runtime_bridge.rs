@@ -137,7 +137,11 @@ pub fn build_message_request(
     // history behind it. A bounded PLAN/VERIFY leg still may not delegate — that
     // rule is enforced at authorize time by `DEEP_LEG_DELEGATION_TOOLS`, which
     // costs a refused call instead of a cold prefix.
-    let mut tools = enable_tools.then(|| filter_tool_specs(tool_registry, allowed_tools));
+    // A list that leaves nothing is sent as none: beside an empty one a provider
+    // may refuse `tool_choice`.
+    let mut tools = enable_tools
+        .then(|| filter_tool_specs(tool_registry, allowed_tools))
+        .filter(|tools| !tools.is_empty());
     if let Some(definition) = crate::autonomy::wakeup::tool_definition_if_active() {
         tools.get_or_insert_with(Vec::new).push(definition);
     }
@@ -227,8 +231,8 @@ pub fn build_message_request(
             let joined = request.system_prompt.join("\n\n");
             split_system_with_identity(&joined)
         }),
+        tool_choice: (enable_tools && tools.is_some()).then_some(ToolChoice::Auto),
         tools,
-        tool_choice: enable_tools.then_some(ToolChoice::Auto),
         stream: true,
         thinking,
         output_config: None,

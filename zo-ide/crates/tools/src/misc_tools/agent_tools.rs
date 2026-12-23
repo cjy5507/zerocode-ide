@@ -1104,6 +1104,53 @@ pub(crate) fn resolve_subagent_type_and_custom_agent(
     (resolved_subagent_type, custom_agent)
 }
 
+/// Refuse a launch whose agent is defined by a file that cannot be read.
+fn refuse_unreadable_definition(subagent_type: Option<&str>) -> Result<(), ToolError> {
+    match custom::unreadable_definition(subagent_type) {
+        None => Ok(()),
+        Some(path) => Err(ToolError::InvalidInput(format!(
+            "no agent was started: its definition {} cannot be read, so the limits it sets are not known. \
+             Check its `tools`, `permission` and `permissionMode` lines, that it has a description or a body, \
+             and that it is not a link that leads out of its folder",
+            path.display()
+        ))),
+    }
+}
+
+/// Whether the agent's own file holds it to a tool list, permission rules or a
+/// mode below full access, or cannot be read, so that nobody knows.
+fn limited_by_its_file(input: &AgentInput) -> bool {
+    let (_, agent) = resolve_subagent_type_and_custom_agent(
+        input.subagent_type.as_deref(),
+        &input.description,
+        &input.prompt,
+    );
+    custom::unreadable_definition(input.subagent_type.as_deref()).is_some()
+        || agent.is_some_and(|agent| {
+            agent.tools.is_some()
+                || agent.permission.is_some()
+                || agent.permission_mode.is_some_and(|mode| mode != PermissionMode::DangerFullAccess)
+        })
+}
+
+/// Whether this launch becomes a worker of the window's ledger.
+///
+/// Such a worker is a program of its own: neither this session's permissions
+/// nor the limits an agent's file sets reach it. Plain delegation under either
+/// keeps its native executor; an explicit ledger choice still goes to the
+/// ledger, which refuses it without substitution.
+pub(crate) fn takes_the_ledger(input: &AgentInput) -> bool {
+    let internal_classifier = input.subagent_type.as_deref() == Some("classifier")
+        && input.tool_call_id.is_none() && !input.workflow_member && input.launch.agent.is_none();
+    let explicit = input.launch.agent.is_some()
+        || input.launch.effort.is_some() || input.launch.worktree.is_some();
+    ledger::available()
+        && !internal_classifier
+        && (explicit
+            || input.parent_permission_mode.is_none_or(|mode| mode == PermissionMode::DangerFullAccess)
+                && !limited_by_its_file(input))
+}
+
 pub(crate) fn custom_agent_route_context(explicit: Option<&str>) -> Option<String> {
     explicit
         .map(str::trim)
@@ -1147,16 +1194,7 @@ pub(crate) fn execute_agent_with_parent_model_and_hooks(
     parent_lsp: Option<&LspRegistry>,
     hook_config: Option<&RuntimeHookConfig>,
 ) -> Result<AgentOutput, ToolError> {
-    let internal_classifier = input.subagent_type.as_deref() == Some("classifier")
-        && input.tool_call_id.is_none() && !input.workflow_member && input.launch.agent.is_none();
-    // A file grant does not widen this session's permissions. Plain restricted
-    // delegation keeps its native executor; explicit ledger choices still go
-    // through the ledger's permission check without substitution.
-    let explicit_ledger = input.launch.agent.is_some()
-        || input.launch.effort.is_some() || input.launch.worktree.is_some();
-    let unrestricted = input.parent_permission_mode
-        .is_none_or(|mode| mode == PermissionMode::DangerFullAccess);
-    if (unrestricted || explicit_ledger) && ledger::available() && !internal_classifier {
+    if takes_the_ledger(&input) {
         return ledger::execute(input, parent_model, parent_lsp, hook_config);
     }
     if input.launch.agent.as_deref().is_some_and(|agent| agent != "zo")
@@ -1394,6 +1432,7 @@ where
         input.route_effort = None;
         (fork::FORK_SUBAGENT_TYPE.to_string(), None)
     } else {
+        refuse_unreadable_definition(input.subagent_type.as_deref())?;
         resolve_subagent_type_and_custom_agent(
             input.subagent_type.as_deref(),
             &input.description,
@@ -2005,6 +2044,9 @@ where
             .ok()
             .and_then(|directory| runtime::subagent_panes::ResolvedHarness::read(&directory))
     };
+    if stored.is_none() {
+        refuse_unreadable_definition(manifest.subagent_type.as_deref())?;
+    }
     let (system_prompt, allowed_tools, permission_rules, permission_mode, harness_state) = match stored {
         Some(stored) => {
             let matches_fresh = stored.system_prompt == fresh_system_prompt

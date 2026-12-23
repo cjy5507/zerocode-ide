@@ -1446,30 +1446,12 @@ pub(crate) fn run_spawn_multi_agent_with_timeout_and_hooks(
                 }
             };
 
-            // Per-agent isolated worktree, when auto-isolation engaged. A failed
-            // `create` degrades just this agent to the shared cwd (counted for an
-            // honest note), never aborting the fan-out.
-            let cwd = worktree_provider.as_ref().filter(|_| !agent_tools::ledger::available()).and_then(|provider| {
-                use crate::workflow_tools::worktree::WorktreeProvider as _;
-                provider
-                    .create(name.as_deref().unwrap_or("agent"))
-                    .ok()
-                    .map(|guard| {
-                        isolated_count += 1;
-                        let path = guard.path().to_path_buf();
-                        // The guard is parked until the run's end merge-back; its
-                        // id is filled in once the spawn returns an agent id.
-                        all_guards.push((String::new(), guard));
-                        path
-                    })
-            });
-            let guard_slot = cwd.is_some().then(|| all_guards.len() - 1);
             // Captured before `name` moves into `agent_input` below, so a
             // LATER sibling's judged-agent smuggle can resolve to THIS
             // member's agent id once the spawn below succeeds.
             let name_for_judged_lookup = name.clone();
 
-            let agent_input = agent_tools::AgentInput {
+            let mut agent_input = agent_tools::AgentInput {
                 route_probe_confidence: None,
                 launch,
                 fork_source: None,
@@ -1484,7 +1466,7 @@ pub(crate) fn run_spawn_multi_agent_with_timeout_and_hooks(
                 // CC-validated name is carried verbatim as an address.
                 addressable_name: None,
                 model,
-                cwd,
+                cwd: None,
                 schema: None,
                 workflow_member,
                 // Every member of a batch is a lane: its answer is read here,
@@ -1525,6 +1507,25 @@ pub(crate) fn run_spawn_multi_agent_with_timeout_and_hooks(
                 sees,
                 sidekick,
             };
+            // Per-agent isolated worktree, when auto-isolation engaged and the
+            // agent runs here: the ledger gives its workers their own. A failed
+            // `create` degrades just this agent to the shared cwd (counted for an
+            // honest note), never aborting the fan-out.
+            let guard_slot = worktree_provider
+                .as_ref()
+                .filter(|_| !agent_tools::takes_the_ledger(&agent_input))
+                .and_then(|provider| {
+                    use crate::workflow_tools::worktree::WorktreeProvider as _;
+                    provider.create(agent_input.name.as_deref().unwrap_or("agent")).ok()
+                })
+                .map(|guard| {
+                    isolated_count += 1;
+                    agent_input.cwd = Some(guard.path().to_path_buf());
+                    // The guard is parked until the run's end merge-back; its
+                    // id is filled in once the spawn returns an agent id.
+                    all_guards.push((String::new(), guard));
+                    all_guards.len() - 1
+                });
             match agent_tools::execute_agent_with_parent_model_and_hooks(
                 agent_input,
                 parent_model,

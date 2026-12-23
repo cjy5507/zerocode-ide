@@ -47,8 +47,12 @@
 //!
 //! Both fields fail *closed*: a `permission`/`permissionMode` that is present
 //! but unreadable (e.g. an indented YAML block the flat parser can't see, or an
-//! unknown decision/mode keyword) rejects the whole definition rather than
-//! silently spawning an agent with weaker restrictions than intended.
+//! unknown decision/mode keyword) rejects the whole definition, and an agent
+//! whose definition cannot be read is not started ([`unreadable_definition`]).
+//!
+//! `tools` and the two fields here hold on every road an agent is started by. A
+//! ledger worker is a program of its own and cannot be held to them, so such an
+//! agent is not made one.
 
 use std::path::{Component, Path, PathBuf};
 
@@ -126,33 +130,49 @@ fn agent_def_dirs() -> Vec<PathBuf> {
 /// Load the custom agent named `name`, or `None` for built-in / missing /
 /// unparseable definitions.
 pub(crate) fn load_custom_agent(name: &str) -> Option<CustomAgent> {
+    find_definition(name)?.ok()
+}
+
+/// The file that defines the agent a launch names but cannot be read, where no
+/// other definition of that name can. Started all the same, the agent would have
+/// every tool and none of the limits the file was written to set.
+pub(crate) fn unreadable_definition(subagent_type: Option<&str>) -> Option<PathBuf> {
+    find_definition(subagent_type?.trim())?.err()
+}
+
+/// The first definition of `name` that reads as an agent, else the path of the
+/// first that does not.
+fn find_definition(name: &str) -> Option<Result<CustomAgent, PathBuf>> {
     let name = safe_agent_name(name)?;
     if is_builtin(name) {
         return None;
     }
+    let mut unreadable = None;
     for dir in agent_def_dirs() {
         let Ok(dir) = std::fs::canonicalize(&dir) else {
             continue;
         };
-        let path = dir.join(format!("{name}.md"));
-        let Ok(path) = std::fs::canonicalize(&path) else {
+        let named = dir.join(format!("{name}.md"));
+        if std::fs::symlink_metadata(&named).is_err() {
+            continue;
+        }
+        let agent = std::fs::canonicalize(&named)
+            .ok()
+            .filter(|path| path.starts_with(&dir))
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .and_then(|contents| parse_custom_agent(name, &contents));
+        let Some(mut agent) = agent else {
+            unreadable.get_or_insert(named);
             continue;
         };
-        if !path.starts_with(&dir) {
-            continue;
-        }
-        if let Ok(contents) = std::fs::read_to_string(&path) {
-            if let Some(mut agent) = parse_custom_agent(name, &contents) {
-                agent.persons = persons_definitions_folder(
-                    &dir,
-                    std::env::var_os("ZO_AGENT_DEFS_DIR").as_deref(),
-                    &runtime::zo_global_config_roots(),
-                );
-                return Some(agent);
-            }
-        }
+        agent.persons = persons_definitions_folder(
+            &dir,
+            std::env::var_os("ZO_AGENT_DEFS_DIR").as_deref(),
+            &runtime::zo_global_config_roots(),
+        );
+        return Some(Ok(agent));
     }
-    None
+    unreadable.map(Err)
 }
 
 /// Whether the definition folder `dir` (canonical) is one of the person's
@@ -226,6 +246,14 @@ pub(crate) fn parse_custom_agent(name_hint: &str, contents: &str) -> Option<Cust
                                     let item = item.trim_start().trim_start_matches("- ");
                                     names.extend(parse_tool_list(item));
                                 }
+                            }
+                            // A bracket left open closes on a later line. Another field
+                            // before that says it never does.
+                            let mut open = value.starts_with('[') && !value.contains(']');
+                            while open {
+                                let item = lines.next().filter(|item| !item.contains(':'))?;
+                                names.extend(parse_tool_list(item));
+                                open = !item.contains(']');
                             }
                             tools = Some(names);
                         }
@@ -344,7 +372,7 @@ fn parse_tool_list(value: &str) -> Vec<String> {
 mod tests {
     use super::{
         load_custom_agent, parse_custom_agent, parse_permission_rules, parse_tool_list,
-        safe_agent_name, PermissionMode,
+        safe_agent_name, unreadable_definition, PermissionMode,
     };
     /// Serializes the few tests that mutate `ZO_AGENT_DEFS_DIR` — via the
     /// crate-wide env lock, because `agent_tools/tests.rs` mutates the same
@@ -421,6 +449,13 @@ mod tests {
             ])
         );
         assert_eq!(agent.model.as_deref(), Some("opus"));
+
+        // A bracket left open closes on a later line; one that never does would
+        // take the limits below it for tools.
+        let agent = parse_custom_agent("x", "---\ntools: [\n  Read,\n  Grep # looks\n]\nmodel: opus\n---\nbody\n").expect("parses");
+        assert_eq!(agent.tools, Some(vec!["read_file".to_string(), "grep_search".to_string()]));
+        assert_eq!(agent.model.as_deref(), Some("opus"));
+        assert!(parse_custom_agent("x", "---\ntools: [Read\npermissionMode: read-only\n---\nbody\n").is_none());
 
         // A key with a value of its own takes nothing from the lines below.
         let agent = parse_custom_agent("x", "---\ntools: Read\n  - bash\n---\nbody\n").expect("parses");
@@ -572,6 +607,28 @@ mod tests {
             agent.tools,
             Some(vec!["read_file".to_string(), "grep_search".to_string()])
         );
+    }
+
+    /// A definition that is there and cannot be read is told apart from a name
+    /// nobody defined, so its agent is not started without the file's limits.
+    #[test]
+    fn a_definition_that_cannot_be_read_is_named() {
+        let dir = tempfile::tempdir().expect("definitions");
+        let _defs = crate::tests::EnvGuard::set("ZO_AGENT_DEFS_DIR", dir.path().to_string_lossy().as_ref());
+        std::fs::write(dir.path().join("strict.md"), "---\npermission:\n  bash(rm *): deny\n---\nbody\n").expect("write");
+        std::fs::write(dir.path().join("plain.md"), "Just a body.").expect("write");
+
+        assert!(load_custom_agent("strict").is_none());
+        assert!(unreadable_definition(Some(" strict ")).is_some_and(|path| path.ends_with("strict.md")));
+        assert!(load_custom_agent("plain").is_some());
+        for fine in [None, Some("plain"), Some("nobody-defined-this"), Some("Explore")] {
+            assert_eq!(unreadable_definition(fine), None, "{fine:?}");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.path().join("gone"), dir.path().join("linked.md")).expect("link");
+            assert!(unreadable_definition(Some("linked")).is_some(), "a link that leads nowhere");
+        }
     }
 
     #[test]

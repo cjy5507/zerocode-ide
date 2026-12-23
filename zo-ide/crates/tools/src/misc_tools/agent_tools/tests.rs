@@ -1735,6 +1735,50 @@ fn a_custom_agent_whose_tool_list_names_nothing_gets_no_tool() {
     assert_eq!(given("---\ndescription: d\n---\nbody"), inherited);
 }
 
+/// What an agent's file must set for its helper to stay out of the ledger,
+/// where none of it could be held.
+#[test]
+fn an_agent_is_limited_by_what_its_file_sets() {
+    let dir = tempfile::tempdir().expect("definitions");
+    let _guard = EnvGuard::set("ZO_AGENT_DEFS_DIR", dir.path().to_string_lossy().as_ref());
+    let limited = |front: &str| {
+        std::fs::write(dir.path().join("triage.md"), format!("---\ndescription: d\n{front}\n---\nbody")).expect("write");
+        let mut input = sample_agent_input();
+        input.subagent_type = Some("triage".to_string());
+        limited_by_its_file(&input)
+    };
+    for front in ["tools: Read", "tools: []", "permission: bash(rm *)=deny", "permissionMode: read-only", "permissionMode: gently"] {
+        assert!(limited(front), "{front}");
+    }
+    for front in ["", "model: opus", "permissionMode: danger-full-access"] {
+        assert!(!limited(front), "{front:?}");
+    }
+}
+
+/// A file whose limits cannot be read starts nobody. Its helper used to start
+/// as a general-purpose one, with every tool.
+#[test]
+fn an_agent_whose_file_cannot_be_read_is_not_started() {
+    let store = TempAgentStore::new("unreadable-definition");
+    let definitions = store.path.join("agents");
+    std::fs::create_dir_all(&definitions).expect("create custom-agent directory");
+    std::fs::write(definitions.join("triage.md"), "---\npermissionMode: gently\n---\nbody").expect("write");
+    let _guard = EnvGuard::clear(AGENT_MODEL_ENV)
+        .set_also(super::labels::AGENT_STORE_ENV, store.path.as_os_str())
+        .set_also("ZO_AGENT_DEFS_DIR", definitions.as_os_str());
+    let mut input = sample_agent_input();
+    input.subagent_type = Some("triage".to_string());
+
+    let error = execute_agent_with_spawn_and_parent_model(
+        input,
+        |_| panic!("an agent whose limits are not known must not start"),
+        Some("claude-sonnet-5"),
+        None,
+    )
+    .expect_err("the definition cannot be read");
+    assert!(error.to_string().contains("triage.md cannot be read"), "{error}");
+}
+
 #[test]
 fn explicit_custom_agent_wins_before_alias_normalization() {
     let dir = std::env::temp_dir().join(format!(

@@ -360,6 +360,9 @@ pub(crate) fn execute(
     if input.parent_permission_mode.is_some_and(|mode| mode != runtime::PermissionMode::DangerFullAccess) {
         return Err(error("ledger worker launch cannot enforce this session's restricted permission mode"));
     }
+    if super::limited_by_its_file(&input) {
+        return Err(error("ledger worker launch cannot enforce the tools or permissions this agent's file sets; start it without agent, effort and worktree"));
+    }
     let door = availability::current().map_err(|why| error(format!("ledger launch unavailable: {why}")))?;
     let client = Client { program: door.program, run: None };
     execute_with_client(input, client, parent, lsp, hooks)

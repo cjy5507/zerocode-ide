@@ -2402,7 +2402,9 @@ impl ApiClient for AnthropicRuntimeClient {
                     &self.tool_registry,
                     self.allowed_tools.as_ref(),
                 )
-            });
+            })
+            // None at all when the list leaves nothing (see runtime_bridge).
+            .filter(|tools| !tools.is_empty());
         // Anthropic accepts every currently resolvable history name even when
         // its schema is deferred from this request. Strict providers retain the
         // advertised-only guard that prevents invalid function history.
@@ -2470,8 +2472,8 @@ impl ApiClient for AnthropicRuntimeClient {
                 let joined = request.system_prompt.join("\n\n");
                 crate::session::runtime_bridge::split_system_with_identity(&joined)
             }),
+            tool_choice: tools.is_some().then_some(ToolChoice::Auto),
             tools,
-            tool_choice: self.enable_tools.then_some(ToolChoice::Auto),
             stream: true,
             thinking,
             output_config: None,
