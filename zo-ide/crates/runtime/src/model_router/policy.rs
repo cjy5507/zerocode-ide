@@ -295,8 +295,8 @@ impl RouteAutoClassifierMode {
 /// `smart.policy` — the execution-contract flavor Smart routing runs under.
 ///
 /// `Architect` is the multi-model role-separation contract: reserved deep
-/// reasoning models (see [`is_reserved_orchestrator_model`]) plan, orchestrate,
-/// and verify, while implementation routes to standard implementer models. It
+/// reasoning models (see [`is_reserved_orchestrator_model`]) orchestrate and
+/// review, while implementation helpers route to standard implementer models. It
 /// changes exactly two pure rules: [`implementation_route_model_allowed`]
 /// drops the `complexity == Large` escape (a keyword-heuristic
 /// misclassification could hand implementation to a reserved model — one of
@@ -310,7 +310,7 @@ impl RouteAutoClassifierMode {
 /// explicit `"classic"` or `ZO_SMART_POLICY=classic` opts out).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SmartPolicy {
-    /// Role-separation contract: reserved models plan/verify, implementers code.
+    /// Role-separation contract: reserved models review, implementers code.
     Architect,
     /// Pre-contract routing, byte-identical to before `smart.policy` existed.
     #[default]
@@ -1335,10 +1335,9 @@ fn route_candidate_allowed(model: &ModelDescriptor, request: &RouteRequest, inve
 /// implementation attempts for the same item have failed. Under
 /// [`SmartPolicy::Architect`] the complexity escape is removed — a Large
 /// keyword-misclassification must not hand implementation to a reserved
-/// model; hard tasks get a reserved-model PLAN and a stronger VERIFY instead —
-/// so only repeated real failures (`prior_failures >= 2`) escalate. Explicit
-/// model choices and pins are handled before AUTO and remain explicit user
-/// intent under both policies.
+/// model — so only repeated real failures (`prior_failures >= 2`) escalate.
+/// Explicit model choices and pins are handled before AUTO and remain explicit
+/// user intent under both policies.
 #[must_use]
 pub fn implementation_route_model_allowed(
     model_id: &str,

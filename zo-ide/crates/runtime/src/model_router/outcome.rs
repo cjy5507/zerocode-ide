@@ -81,8 +81,8 @@ pub enum DecisionKind {
     /// names the attempt that paid it, its `target` says which call
     /// ([`RouteTaxCall`]) and its route key is [`ROUTE_TAX_ROUTE_KEY`]. It
     /// never teaches the router (the learning mask skips it like a fold) and
-    /// never counts as a work decision in the accuracy report; it exists so a
-    /// plan's total cost can include the cost of deciding.
+    /// never counts as a work decision in the accuracy report; it exists so
+    /// the cost of deciding is on the record.
     Classify,
 }
 

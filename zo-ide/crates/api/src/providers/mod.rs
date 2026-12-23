@@ -1991,10 +1991,10 @@ pub struct ProviderCatalogEntry {
     pub provider: ProviderKind,
     /// `Some(rank)` when this model is a reasoning-first orchestrator: it
     /// plans, verifies, and supervises rather than doing ordinary
-    /// implementation. Lower rank is preferred for PLAN/VERIFY.
+    /// implementation. Lower rank is preferred when one is picked to advise.
     ///
-    /// The routing policy derives BOTH its reserved set and the default
-    /// PLAN/VERIFY preference order from this, so "what each model is good at"
+    /// The routing policy derives BOTH its reserved set and that order from
+    /// this, so "what each model is good at"
     /// is stated once, here, beside the model's identity — adding a reserved
     /// model is a catalog row, never a policy edit. The rank is explicit
     /// because registry order groups rows by provider and must not silently
@@ -2165,8 +2165,8 @@ pub fn builtin_provider_catalog() -> &'static [ProviderCatalogEntry] {
 /// plan/verify/orchestrate duty, ordered by their declared
 /// [`ProviderCatalogEntry::orchestration_rank`].
 ///
-/// This is the single source for both the routing policy's reserved set and
-/// the default PLAN/VERIFY pool, so declaring a new reasoning-first model is a
+/// This is the single source for the routing policy's reserved set and the
+/// order its top band is read in, so declaring a new reasoning-first model is a
 /// catalog row change and nothing else. Aliases rather than canonical ids
 /// because users name models by alias.
 ///

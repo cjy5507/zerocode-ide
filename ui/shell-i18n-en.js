@@ -8349,7 +8349,7 @@ registerI18nCatalog("en", {
     "exit.backTo": "Restarted on {{version}} (update)",
     "exit.backToBuild": "Restarted on a new build ({{sha}}) (update)",
     "exit.back": "Restarted",
-    "settings.classifier.everySession": "Applies to every zo session's model choice on each turn, not only to worker summonses.",
+    "settings.classifier.everySession": "Used to choose the model for a helper that zo starts.",
     "settings.models.title": "Models",
     "settings.models.about": "The two models ZeroCode uses and the connections they come from, on one page.",
     "settings.models.coding": "Coding model",

@@ -131,7 +131,7 @@ pub struct StepSignals {
     /// Desktop batches in a row, this one included: every call a `Computer`
     /// call and none failed. Not part of the seat's state.
     pub screen_streak: u32,
-    /// The turn's band, as the routing probe or judgment set it.
+    /// The turn's band, as the keyword tables read its words.
     pub band: RouteTaskComplexity,
 }
 

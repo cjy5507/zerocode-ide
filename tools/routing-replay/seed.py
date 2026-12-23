@@ -6,7 +6,7 @@ route-outcome ledgers.
 
 This script **only reads files and counts**. It builds no question, reads no
 task and grades nothing: what a turn is asked (its words, the keyword tables'
-reading, the probe's gate) is `smart_router::turn`, what a turn did is
+reading) is `smart_router::turn`, what a turn did is
 `smart_router::route_label`, the questions and their reading are
 `runtime::model_router::decision`, and the replay that uses this seed hands
 each transcript to those functions as they ship

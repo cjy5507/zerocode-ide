@@ -8348,7 +8348,7 @@ registerI18nCatalog("zh", {
     "exit.backTo": "已以 {{version}} 重新启动（更新）",
     "exit.backToBuild": "已以新构建（{{sha}}）重新启动（更新）",
     "exit.back": "已重新启动",
-    "settings.classifier.everySession": "不仅适用于工作者召唤，也适用于 zo 会话每一轮的模型选择。",
+    "settings.classifier.everySession": "用于在 zo 启动助手时为其选择模型。",
     "settings.models.title": "模型",
     "settings.models.about": "在同一页面查看 ZeroCode 使用的两个模型，以及它们来自的连接。",
     "settings.models.coding": "编程模型",

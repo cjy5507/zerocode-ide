@@ -4140,9 +4140,8 @@ pub fn jev_use(id: &str) -> Option<&'static JevUse> {
 /// is classified — and whether the routing seat is asked anything at all.
 ///
 /// Until t-6346 only the probing word reached the seat: the decision shadow
-/// was fired only from inside the chat probe's road, which the spawn road took
-/// only under [`ClassifierMode::Probed`] and the turn road only past the
-/// probe's own band gate — so `smart.decisionShadow` could say `on` while
+/// was fired only from inside the chat probe's road, which a spawn took only
+/// under [`ClassifierMode::Probed`] — so `smart.decisionShadow` could say `on` while
 /// nothing was ever asked (0 of 25 rows applied, t-4727). Now the seat is
 /// asked under every word but `off` ([`ClassifierMode::reaches`]); the probe
 /// still waits on the probing word, and where the seat acts it is called only

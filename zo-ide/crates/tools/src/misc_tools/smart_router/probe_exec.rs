@@ -81,7 +81,7 @@ pub(super) enum ProbeUse {
     /// that answers "did a probe verdict route a spawn" says so.
     Routing,
     /// The decision shadow's control sample: the same call made once more
-    /// after an active turn, for a ledger row the judge compares
+    /// after an active spawn, for a ledger row the judge compares
     /// (`decision_shadow::PROBE_CONTROL_EVERY`). Its verdict routes nothing,
     /// so that counter is left alone — the row is its record, failure token
     /// and all.

@@ -3,9 +3,8 @@
 //! completion claim is read by the same rule in zo and in the window's panes,
 //! `crate::jev::claim`).
 
-/// Command substrings that name a project's own build, lint or test gate,
-/// aligned with zo's `detect_check_command`'s per-ecosystem vocabulary: a green
-/// run of one verifies a change wherever it is typed.
+/// Command substrings that name a project's own build, lint or test gate: a
+/// green run of one verifies a change wherever it is typed.
 pub const PROJECT_CHECK_MARKERS: &[&str] = &[
     "cargo build",
     "cargo check",

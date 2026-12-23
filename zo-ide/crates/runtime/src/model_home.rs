@@ -4,11 +4,10 @@
 //! `build_provider_client`): the model catalog the person edits is asked
 //! first, then the providers the person declared themselves, then the name.
 //! Whatever asks "is this the session's provider?" — the fast model a probe
-//! may ask, the family a helper's model must belong to, the verifier that
-//! stays on the session's provider — has to read in that order and give the
-//! same answer, down to *which* built-in provider it is. An answer that only
-//! tells "a person's own" from "built-in" and then reads the name sends a
-//! session the catalog put on Google to `OpenAI`'s fast model.
+//! may ask, the family a helper's model must belong to — has to read in that
+//! order and give the same answer, down to *which* built-in provider it is.
+//! An answer that only tells "a person's own" from "built-in" and then reads
+//! the name sends a session the catalog put on Google to `OpenAI`'s fast model.
 //!
 //! [`ModelHome`] is that one reading. It names no model and builds no client.
 //!
@@ -128,8 +127,7 @@ impl Held {
     ///
     /// A model held to a provider of the person's own gets a client at that
     /// provider or none ([`ProviderClient::for_own_provider`]). Built from
-    /// the name, as it was until v1.1.150, a helper on the session's model —
-    /// or the split of a request, where that provider names no fast model —
+    /// the name, as it was until v1.1.150, a helper on the session's model
     /// went to the built-in provider the name reads as once the provider's
     /// row was gone from `providers`.
     ///

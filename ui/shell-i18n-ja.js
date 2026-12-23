@@ -8349,7 +8349,7 @@ registerI18nCatalog("ja", {
     "exit.backTo": "{{version}} で再起動しました（アップデート）",
     "exit.backToBuild": "新しいビルド（{{sha}}）で再起動しました（アップデート）",
     "exit.back": "再起動しました",
-    "settings.classifier.everySession": "ワーカーの呼び出しだけでなく、zo セッションの毎ターンのモデル選びにも適用されます。",
+    "settings.classifier.everySession": "zo がヘルパーを起動するとき、そのモデルを選ぶために使います。",
     "settings.models.title": "モデル",
     "settings.models.about": "ZeroCode が使う二つのモデルと、その入手先になる接続を一画面で確認します。",
     "settings.models.coding": "コーディングモデル",

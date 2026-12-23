@@ -8355,7 +8355,7 @@ registerI18nCatalog("es", {
     "exit.backTo": "Reiniciado con {{version}} (actualización)",
     "exit.backToBuild": "Reiniciado con una compilación nueva ({{sha}}) (actualización)",
     "exit.back": "Reiniciado",
-    "settings.classifier.everySession": "Se aplica a la elección de modelo de cada turno de las sesiones de zo, no solo a las invocaciones de workers.",
+    "settings.classifier.everySession": "Se usa para elegir el modelo de un ayudante que inicia zo.",
     "settings.models.title": "Modelos",
     "settings.models.about": "Los dos modelos que usa ZeroCode y las conexiones de las que proceden, en una sola página.",
     "settings.models.coding": "Modelo de código",

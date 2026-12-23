@@ -20,7 +20,7 @@
 //! door.
 //!
 //! An acting seat skips the chat probe, so its rows alone can never say how
-//! often the judgment agrees with it. One active turn in
+//! often the judgment agrees with it. One active spawn in
 //! [`PROBE_CONTROL_EVERY`] therefore runs the probe once more after its answer
 //! is written — detached, like the shadow — and appends a control row: the
 //! same shape, the judgment copied from the row it acted on, the probe's
@@ -84,7 +84,7 @@ pub const OUTCOME_CONTROL: &str = jev_ledger::CONTROL;
 /// rows by it without deserializing them whole.
 const TASK: &str = "task";
 
-/// One active turn in this many runs the chat probe it skipped, detached and
+/// One active spawn in this many runs the chat probe it skipped, detached and
 /// after its answer is written, and appends a control row.
 ///
 /// Why any: an acting seat writes `not_run` for the probe on every row, so
@@ -97,12 +97,12 @@ const TASK: &str = "task";
 /// [`zerocode_core::jev::summary::JUDGED_EVERY_ROWS`] compared axes over the
 /// window its floor can be cleared on
 /// ([`zerocode_core::jev::promote::window_wanted_for`]: 73 rows for routing's
-/// 0.95, which forgives nothing). One turn in five is 14 control rows a window, three
+/// 0.95, which forgives nothing). One in five is 14 control rows a window, three
 /// judged axes each — 42 compared if the probe answers every time; at the
 /// probe's measured share of timeouts (11 rows of 28, 2026-09-20) eight still
 /// answer, 24 axes, clear of the twenty with a row to spare. One in ten would
 /// be seven rows, four answering, twelve axes: under the line every window.
-/// The cost is one probe call per five active turns, off the turn's clock;
+/// The cost is one probe call per five active spawns, off the turn's clock;
 /// the sample's arithmetic is pinned by a test beside the judge's line.
 pub const PROBE_CONTROL_EVERY: u64 = 5;
 
