@@ -1463,7 +1463,7 @@ fn checked_batch(raw: &str, background: bool, drive: bool) -> Result<Vec<Vec<Str
 
 fn batch_usage() -> String {
     format!(
-        "--{BATCH_COMMANDS_FLAG} is a JSON array of command lines, e.g. '[[\"mouse-click\",\"--x\",\"10\",\"--y\",\"20\",\"--foreground\"],[\"type\",\"--text\",\"hi\",\"--foreground\"]]'"
+        "--{BATCH_COMMANDS_FLAG} is a JSON array of command lines, e.g. '[[\"click\",\"--app\",\"<app>\",\"--element-index\",\"12\"],[\"type-text\",\"--app\",\"<app>\",\"--text\",\"hi\"]]'"
     )
 }
 
@@ -6443,7 +6443,7 @@ pub fn usage() -> String {
     .join("\n");
     let pace = pace_words(COMPUTER_PACE);
     format!(
-        "{text}\n\n  one judgement, many actions — the hand's steps in order, each stopped, confirmed and logged as if alone (pace: {pace}):\n  zerocode-computer batch --{BATCH_COMMANDS_FLAG} '[[\"mouse-click\",\"--x\",\"10\",\"--y\",\"20\",\"--foreground\"],[\"type\",\"--text\",\"hi\",\"--foreground\"]]' [--json]\n      (on macOS --background keeps every step inside its app and rejects desktop input up front)\n      (at most {COMPUTER_BATCH_MAX_STEPS} steps, waiting {COMPUTER_BATCH_MAX_WAIT_MS} ms together; stops at the first refusal; a type or key with no app goes to the app the nearest step before it acted in; after a press on a mark, or a hold-key or a system chord after an app, it is refused; look after it)"
+        "{text}\n\n  one judgement, many actions — the hand's steps in order, each stopped, confirmed and logged as if alone (pace: {pace}):\n  zerocode-computer batch --{BATCH_COMMANDS_FLAG} '[[\"click\",\"--app\",\"<app>\",\"--element-index\",\"12\"],[\"type-text\",\"--app\",\"<app>\",\"--text\",\"hi\"]]' [--json]\n      (on macOS --background keeps every step inside its app and rejects desktop input up front)\n      (at most {COMPUTER_BATCH_MAX_STEPS} steps, waiting {COMPUTER_BATCH_MAX_WAIT_MS} ms together; stops at the first refusal; a type or key with no app goes to the app the nearest step before it acted in; after a press on a mark, or a hold-key or a system chord after an app, it is refused; look after it)"
     )
 }
 
