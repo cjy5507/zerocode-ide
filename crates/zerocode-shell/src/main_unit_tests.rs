@@ -35360,7 +35360,7 @@ mod browser_look_settle_pin {
                 "async fn look_for_name(",
                 [
                     ".admits_a_name(&argv[1], pane)",
-                    "app, &look, pane, revision, &mut None,",
+                    "app, &look, pane, revision, &mut None",
                 ],
             ),
             (

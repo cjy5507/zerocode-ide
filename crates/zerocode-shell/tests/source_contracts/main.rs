@@ -10778,7 +10778,7 @@ mod tests {
             .find(".begin_agents(")
             .expect("workspace input guard");
         let dispatched = guarded
-            .find("dispatch_browser_command(app, argv, pane, expected_revision, &mut dispatched).await")
+            .find("dispatch_browser_command(app, argv, pane, expected_revision, &mut dispatched)")
             .expect("dispatch");
         assert!(admitted < dispatched);
         assert!(guarded.contains("operation.settle(dispatched)"));
