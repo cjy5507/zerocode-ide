@@ -3483,3 +3483,40 @@ fn verification_rule_keeps_default_task_work_bytes() {
         assert_eq!(digest, expected, "# Task work bytes with finish rule {finish_rule:?}");
     }
 }
+
+/// A misspelt feature in `ZO_ABLATE` holds nothing out, so zo says it on
+/// stderr where it builds the prompt, as it does for `ZO_ABLATE_PROMPT`. A
+/// process reads the variable once, so the build runs in a fresh run of this
+/// test binary that starts with it set.
+#[test]
+fn a_misspelt_feature_in_zo_ablate_is_said_on_stderr() {
+    const TEST: &str = "a_misspelt_feature_in_zo_ablate_is_said_on_stderr";
+    const ALONE_ENV: &str = "ZO_PROMPT_TEST_MISSPELT_ABLATION";
+    if std::env::var_os(ALONE_ENV).is_some() {
+        let _ = SystemPromptBuilder::new().build();
+        return;
+    }
+    let module = module_path!()
+        .split_once("::")
+        .map_or(module_path!(), |(_crate, path)| path);
+    let output = {
+        let _guard = env_lock();
+        std::process::Command::new(std::env::current_exe().expect("this test binary"))
+            .arg(format!("{module}::{TEST}"))
+            .args(["--exact", "--nocapture", "--test-threads=1"])
+            .env(ALONE_ENV, "1")
+            .env(telemetry::ABLATION_ENV, "routing_prob")
+            .output()
+            .expect("run the test alone")
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stdout.contains(" 1 passed;"),
+        "{TEST}, run alone:\n{stdout}\n{stderr}"
+    );
+    assert!(
+        stderr.contains("zo: ZO_ABLATE: 'routing_prob' is not a harness feature"),
+        "the misspelt name was not said:\n{stderr}"
+    );
+}

@@ -890,8 +890,12 @@ fn sandbox_limits(status: &SandboxStatus) -> Vec<&'static str> {
 /// A malformed spec is loud rather than ignored — see
 /// [`ablation::PromptAblation`] — but the builder is a `#[must_use] -> Vec`,
 /// so the loudness lands on stderr and the run continues on the production
-/// arm rather than silently reporting a holdout it did not apply.
+/// arm rather than silently reporting a holdout it did not apply. A malformed
+/// `ZO_ABLATE`, the features' own switch, is said here for the same reason.
 fn prompt_arm(prompt_set: api::PromptSet) -> ablation::PromptAblation {
+    if let Some(error) = telemetry::ablation_spec_error() {
+        eprintln!("zo: {error}; continuing with nothing held out");
+    }
     let experiment = match ablation::PromptAblation::from_env() {
         Ok(set) => set,
         Err(error) => {

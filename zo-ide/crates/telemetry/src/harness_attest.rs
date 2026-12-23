@@ -226,7 +226,7 @@ pub const ABLATION_ENV: &str = "ZO_ABLATE";
 /// asked for the feature to stay out of the way.
 pub const ABLATED_REASON: &str = "ablated";
 
-/// A malformed ablation spec. Deliberately a hard error rather than a skipped
+/// A malformed ablation spec. Deliberately an error rather than a skipped
 /// token: an experiment whose treatment silently failed to apply produces a
 /// confident measurement of nothing, which is worse than no measurement.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -532,8 +532,8 @@ pub fn harness_attest_snapshot() -> HarnessAttestLedger {
 struct ResolvedAblation {
     set: AblationSet,
     /// A malformed spec is kept rather than applied: silently ablating nothing
-    /// would let a typo pass for a completed experiment. Callers that can
-    /// refuse to run surface this; see [`ablation_spec_error`].
+    /// would let a typo pass for a completed experiment. The builder of the
+    /// system prompt says it on stderr; see [`ablation_spec_error`].
     error: Option<String>,
 }
 
@@ -568,9 +568,9 @@ pub fn ablation_set() -> AblationSet {
     resolved_ablation().set.clone()
 }
 
-/// The reason [`ABLATION_ENV`] was rejected, when it was. A caller that can
-/// refuse to start should do so on `Some`: the alternative is a run that looks
-/// like a control arm and is not one.
+/// The reason [`ABLATION_ENV`] was rejected, when it was. On `Some` nothing is
+/// held out, so the caller has to say it: the run looks like a control arm and
+/// is not one.
 #[must_use]
 pub fn ablation_spec_error() -> Option<&'static str> {
     resolved_ablation().error.as_deref()
