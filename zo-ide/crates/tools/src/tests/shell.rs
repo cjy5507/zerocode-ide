@@ -258,35 +258,6 @@ fn bash_tool_surfaces_destructive_safety_warning() {
 }
 
 #[test]
-fn audit_tool_summarizes_the_invocation_ledger() {
-    // WI-E2: the Audit tool turns the otherwise write-only shadow ledger into a
-    // readable rollup. Share one context so every dispatch lands in its ledger.
-    let ctx = crate::tests::tool_context_outside_cwd_windows();
-    // A succeeding read-only tool, then a dispatch that fails (unknown tool).
-    let _ = execute_tool(&ctx, "ToolSearch", &json!({ "query": "read" }));
-    let unknown = execute_tool(&ctx, "DefinitelyNotATool", &json!({}));
-    assert!(unknown.is_err(), "unknown tool should fail");
-
-    // run_audit reads the ledger before the current Audit call is recorded, so
-    // it sees the two prior invocations.
-    let out = execute_tool(&ctx, "Audit", &json!({})).expect("audit runs");
-    let summary: serde_json::Value = serde_json::from_str(&out).expect("audit json");
-
-    assert!(
-        summary["total"].as_u64().expect("total") >= 2,
-        "audit should count prior invocations, got {summary}"
-    );
-    assert!(
-        summary["failed"].as_u64().expect("failed") >= 1,
-        "the unknown-tool dispatch should show as failed, got {summary}"
-    );
-    assert!(
-        summary["succeeded"].as_u64().expect("succeeded") >= 1,
-        "the ToolSearch dispatch should show as succeeded, got {summary}"
-    );
-}
-
-#[test]
 fn bash_workspace_tests_are_blocked_when_branch_is_behind_main() {
     let _guard = env_lock()
         .lock()

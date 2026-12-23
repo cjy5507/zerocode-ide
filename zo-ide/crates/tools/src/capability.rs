@@ -92,11 +92,11 @@ mod tests {
     }
 
     /// A tool that takes no arguments is the common case for the diagnostic
-    /// families (`Audit` takes none), so omitting `input` must work rather
+    /// families (`TaskList` takes none), so omitting `input` must work rather
     /// than force the model to type `{}`.
     #[test]
     fn a_tool_without_arguments_needs_no_input_field() {
-        for payload in [json!({"name": "Audit"}), json!({"name": "Audit", "input": null})] {
+        for payload in [json!({"name": "TaskList"}), json!({"name": "TaskList", "input": null})] {
             let call = unwrap_capability_invoke(&payload).expect("unwrap");
             assert_eq!(call.input, "{}");
         }

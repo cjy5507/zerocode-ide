@@ -2178,7 +2178,7 @@ mod tests {
     fn a_wordless_call_is_just_its_name() {
         let preview = preview_tool_input("SomethingNew", &json!({ "depth": 3 }));
         assert_eq!(preview_summary(&preview), "SomethingNew");
-        assert_eq!(preview_summary(&preview_tool_input("Audit", &json!({}))), "Audit");
+        assert_eq!(preview_summary(&preview_tool_input("TaskList", &json!({}))), "TaskList");
     }
 
 }

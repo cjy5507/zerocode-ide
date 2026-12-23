@@ -646,8 +646,8 @@ mod tests {
             carried_call(&json!({"name": " bash ", "input": {"command": "ls"}})),
             Ok(("bash".to_string(), json!({"command": "ls"})))
         );
-        for no_arguments in [json!({"name": "Audit"}), json!({"name": "Audit", "input": null})] {
-            assert_eq!(carried_call(&no_arguments), Ok(("Audit".to_string(), json!({}))));
+        for no_arguments in [json!({"name": "TaskList"}), json!({"name": "TaskList", "input": null})] {
+            assert_eq!(carried_call(&no_arguments), Ok(("TaskList".to_string(), json!({}))));
         }
         for no_name in [json!({}), json!({"name": "  "}), json!({"name": 7}), json!("bash")] {
             assert_eq!(carried_call(&no_name), Err(NoCarriedCall::NoName), "{no_name}");

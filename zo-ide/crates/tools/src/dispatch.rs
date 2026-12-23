@@ -29,11 +29,8 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::aliases::canonical_tool_name;
-use crate::context::{disabled_tool_error, ToolContext, TOOL_TOGGLE_DENIAL_REASON};
+use crate::context::{disabled_tool_error, ToolContext};
 use crate::error::ToolError;
-use crate::gateway::{
-    self, failed_result, successful_result, toggle_denied_decision, ToolResultMetadata,
-};
 use crate::{
     artifact_tools, bash_tools, codegraph_tools, computer_tools, cron_tools, file_tools, image_tools, mcp_tools, misc_tools,
     plan_mode_v2, task_tools, web_tools, workflow_tools, worktree_tools,
@@ -153,8 +150,8 @@ const MAX_TOOL_ERROR_CHARS: usize = 4_000;
 ///
 /// Only the variants that carry free-form text are bounded, and only when they
 /// are actually over the cap — everything else is returned untouched, same
-/// variant, same bytes, so `failed_result`'s error classification and every
-/// caller matching on the variant are unaffected. Arbitrary strings reach
+/// variant, same bytes, so every caller matching on the variant is
+/// unaffected. Arbitrary strings reach
 /// `ToolError` through `Execution` (see the `From<String>` impl in
 /// `crate::error`), which is why `Io`/`Json` are left alone: their `Display` is
 /// bounded by the OS and serde messages, not by tool output.
@@ -316,63 +313,33 @@ fn execute_tool_result_with_output_policy(
     // handler's own fields first (`core_types::tool_names`, t-96186). Then a
     // deferred tool's schema, which never reached the provider, puts back the
     // boolean or integer a string arrived as. Both happen before anything reads
-    // the input — the policy check included, so the audit and the enforcer
-    // judge the same call (`schema_scalars`, t-68770).
+    // the input — the policy check included, so the enforcer judges the call
+    // that runs (`schema_scalars`, t-68770).
     let respelled = core_types::tool_names::input_from_wire(canonical_ref, input);
     let input = respelled.as_ref().unwrap_or(input);
     let restored = spec
         .and_then(|spec| crate::schema_scalars::restore_declared_scalars(&spec.input_schema, input));
     let input = restored.as_ref().unwrap_or(input);
-    let invocation = gateway::begin_tool_invocation(name, canonical_ref, input, enforcer);
     if ctx.is_tool_disabled(canonical_ref) {
-        let error = disabled_tool_error(canonical_ref);
-        ctx.record_tool_invocation(
-            invocation
-                .with_policy_decision(toggle_denied_decision(TOOL_TOGGLE_DENIAL_REASON))
-                .finish(failed_result(&error), gateway::epoch_millis_now()),
-        );
-        return Err(error);
+        return Err(disabled_tool_error(canonical_ref));
     }
-    let dispatched = match spec.and_then(|spec| wrong_shape(spec, input)) {
+    let raw = match spec.and_then(|spec| wrong_shape(spec, input)) {
         Some(error) => Err(error),
         None => dispatch_tool_inner(ctx, enforcer, canonical_ref, input)
             .map_err(|error| with_the_shape_it_takes(spec, input, error)),
-    };
-    let raw = match dispatched {
-        Ok(raw) => raw,
-        Err(error) => {
-            // Bound BEFORE the audit record, so the invocation log does not
-            // keep the full text either.
-            let error = bound_tool_error(error, artifact_dir);
-            ctx.record_tool_invocation(
-                invocation.finish(failed_result(&error), gateway::epoch_millis_now()),
-            );
-            return Err(error);
-        }
-    };
+    }
+    .map_err(|error| bound_tool_error(error, artifact_dir))?;
 
     if host_raw {
-        let chars = raw.text.chars().count();
-        ctx.record_tool_invocation(invocation.finish(successful_result(ToolResultMetadata {
-            output_chars: chars, returned_chars: chars, truncated: false, artifact: None,
-        }), gateway::epoch_millis_now()));
         return Ok(raw);
     }
 
-    let text = finish_successful_tool_output(
-        ctx,
-        invocation,
-        canonical_ref,
-        input,
-        raw.text,
-        artifact_dir,
-    );
+    let text = finish_successful_tool_output(ctx, canonical_ref, input, raw.text, artifact_dir);
     Ok(ToolExecutionResult { text, surface: raw.surface })
 }
 
 pub(crate) fn finish_successful_tool_output(
     ctx: &ToolContext,
-    invocation: gateway::ToolInvocationStart,
     canonical_ref: &str,
     input: &Value,
     raw: String,
@@ -451,9 +418,8 @@ pub(crate) fn finish_successful_tool_output(
     // keeps JSON parseable by embedding the notice as a structured field; the
     // model-facing compression seam extracts and appends it after rewriting
     // the body. A compression-only artifact lost nothing the model can miss,
-    // so it stays stored (recoverable via invocation metadata) but silent —
-    // advertising it put ~180 chars of retrieval instructions on every small
-    // bash result.
+    // so it stays stored but silent — advertising it put ~180 chars of
+    // retrieval instructions on every small bash result.
     if let Some(artifact_ref) = &artifact {
         let notice = recovery_notice(&artifact_ref.sha256);
         if truncated.was_truncated || oversized {
@@ -467,16 +433,6 @@ pub(crate) fn finish_successful_tool_output(
             content = embed_recovery_notice(content, &notice);
         }
     }
-    let returned_chars = content.chars().count();
-    let metadata = ToolResultMetadata {
-        output_chars: truncated.original_len.max(returned_chars),
-        returned_chars,
-        truncated: truncated.was_truncated,
-        artifact,
-    };
-    ctx.record_tool_invocation(
-        invocation.finish(successful_result(metadata), gateway::epoch_millis_now()),
-    );
     content
 }
 

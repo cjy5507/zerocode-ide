@@ -199,16 +199,6 @@ pub(crate) fn tool_specs() -> Vec<ToolSpec> {
             required_permission: PermissionMode::ReadOnly,
         },
         ToolSpec {
-            name: "Audit",
-            description: "Summarize this session's tool-invocation ledger: how many tools ran, how many the policy allowed / denied / failed, per-family counts, and the reason for every denial. Read-only; takes no arguments.",
-            input_schema: json!({
-                "type": "object",
-                "properties": {},
-                "additionalProperties": false
-            }),
-            required_permission: PermissionMode::ReadOnly,
-        },
-        ToolSpec {
             name: "NotebookEdit",
             description: "Replace, insert, or delete a cell in a Jupyter notebook.",
             input_schema: json!({

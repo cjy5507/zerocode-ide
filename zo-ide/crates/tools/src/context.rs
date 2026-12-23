@@ -15,7 +15,6 @@ use zerocode_core::computer_use_protocol::frame::ShotFrame;
 
 use crate::aliases::canonical_tool_name;
 use crate::error::ToolError;
-use crate::gateway::{AuditSummary, RouteDecisionRecord, ToolInvocation, summarize_invocations};
 use crate::workspace_checkpoint::{
     WorkspaceCheckpoint, WorkspaceCheckpointStore, WorkspaceRestorePlan, WorkspaceRestoreSummary,
 };
@@ -26,28 +25,7 @@ use runtime::{
     team_cron_registry::CronRegistry,
 };
 
-pub(crate) const TOOL_TOGGLE_DENIAL_REASON: &str = "tool disabled by .zo/tool-toggles.json";
-
-/// Co-locate turn evidence behind the existing handle: `ToolContext` is carried
-/// inside futures whose stack-size budget leaves no room for another handle.
-#[derive(Default)]
-struct ToolTurnEvidence {
-    id: Option<String>,
-    artifact_skill_reads: BTreeSet<String>,
-}
-
-/// Upper bound on each shadow audit ledger ([`ToolContext::tool_invocations`]
-/// and [`ToolContext::route_decisions`]). The ledgers are append-only and the
-/// `ToolContext` lives for the whole session, so without a bound a long-running
-/// interactive session or `serve` daemon executing many thousands of tool calls
-/// would grow them without limit (each entry is a metadata-heavy envelope).
-///
-/// The cap is deliberately generous: interactive sessions and ordinary workflow
-/// runs stay far below it, so [`ToolContext::audit_summary`] reflects every call
-/// in practice. Only a pathological long-lived session is windowed, in which
-/// case the audit reflects the most recent `MAX_AUDIT_LEDGER_ENTRIES` calls —
-/// the same recent-window tradeoff the task registry and LSP diagnostics use.
-pub(crate) const MAX_AUDIT_LEDGER_ENTRIES: usize = 10_000;
+const TOOL_TOGGLE_DENIAL_REASON: &str = "tool disabled by .zo/tool-toggles.json";
 
 /// Channel for delivering user questions from tool execution back to the UI.
 ///
@@ -505,29 +483,15 @@ pub struct ToolContext {
     /// and shared across registry clones. Names are stored canonicalized, so
     /// aliases like `web_search` disable the same handler as `WebSearch`.
     pub disabled_tools: Arc<Mutex<BTreeSet<String>>>,
-    /// Phase-1 `ToolGateway` shadow ledger. Each dispatched tool appends one
-    /// normalized invocation envelope with policy decision and result metadata.
-    /// Shared across registry/context clones so the foreground session can audit
-    /// calls made through cloned executors without changing tool outputs.
-    tool_invocations: Arc<Mutex<Vec<ToolInvocation>>>,
-    /// Active workflow run id, set by the engine at run start and cleared at the
-    /// end. `record_tool_invocation` stamps it onto each invocation so the audit
-    /// can join tool calls to the run's event stream (WI-C). `Arc<Mutex<…>>` so
-    /// every cloned context observes the same active run.
-    active_run_id: Arc<Mutex<Option<String>>>,
-    /// Active foreground turn id, set by the turn loop at turn start. Stamped onto
-    /// each invocation alongside `active_run_id`.
-    turn_evidence: Arc<Mutex<ToolTurnEvidence>>,
+    /// The design skills this turn has read ([`Self::artifact_design_read`]);
+    /// [`Self::begin_skill_turn`] starts the list again.
+    artifact_skill_reads: Arc<Mutex<BTreeSet<String>>>,
     /// Per-turn agent-delegation policy ([`TurnAgentPolicy`]), set fresh at the
-    /// start of every model-led turn (like [`Self::active_turn_id`]) and read by
-    /// the `Agent` dispatch. `Arc<Mutex<…>>` so the value reaches every
-    /// registry clone, including the concurrent-dispatch closure. `None` =
-    /// unknown. Overwritten each turn (never accumulates).
+    /// start of every model-led turn and read by the `Agent` dispatch.
+    /// `Arc<Mutex<…>>` so the value reaches every registry clone, including
+    /// the concurrent-dispatch closure. `None` = unknown. Overwritten each
+    /// turn (never accumulates).
     turn_agent_policy: Arc<Mutex<Option<TurnAgentPolicy>>>,
-    /// Structured route-decision ledger (WI-C), shared across clones like
-    /// `tool_invocations`. The turn controller records one per routing decision,
-    /// replacing the prior `ZO_ROUTE_DEBUG` eprintln; `audit_summary` folds it in.
-    route_decisions: Arc<Mutex<Vec<RouteDecisionRecord>>>,
     /// Out-of-band image staging for multimodal tool results. `read_image`
     /// pushes `(media_type, base64)` here; the conversation loop drains it right
     /// after the tool runs (via `ToolExecutor::take_pending_images`) and attaches
@@ -821,11 +785,8 @@ impl ToolContext {
             subagent_identity: None,
             plan_owner: None,
             disabled_tools: Arc::new(Mutex::new(BTreeSet::new())),
-            tool_invocations: Arc::new(Mutex::new(Vec::new())),
-            active_run_id: Arc::new(Mutex::new(None)),
-            turn_evidence: Arc::default(),
+            artifact_skill_reads: Arc::default(),
             turn_agent_policy: Arc::new(Mutex::new(None)),
-            route_decisions: Arc::new(Mutex::new(Vec::new())),
             image_sink: Arc::new(Mutex::new(Vec::new())),
             probe_sink: Arc::new(Mutex::new(Vec::new())),
             hypothesis_sink: Arc::new(Mutex::new(Vec::new())),
@@ -1560,101 +1521,26 @@ impl ToolContext {
             .clone()
     }
 
-    /// Snapshot the phase-1 `ToolGateway` shadow ledger.
-    #[must_use]
-    pub fn tool_invocations(&self) -> Vec<ToolInvocation> {
-        self.tool_invocations
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-    }
-
-    /// Roll the shadow ledger up into an [`AuditSummary`] — the read consumer
-    /// of the otherwise write-only ledger (WI-E2). Backs the `Audit` tool and
-    /// any headless / slash audit surface. The structured route decisions
-    /// (WI-C) are folded in here since they live beside the invocation ledger.
-    #[must_use]
-    pub fn audit_summary(&self) -> AuditSummary {
-        let mut summary = summarize_invocations(&self.tool_invocations());
-        summary.route_decisions = self.route_decisions();
-        summary
-    }
-
-    /// Clone the value behind a poison-tolerant id slot. Centralizes the stamp
-    /// read so callers assign an owned value instead of `place = guard.clone()`.
-    fn snapshot_slot(slot: &Mutex<Option<String>>) -> Option<String> {
-        slot.lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-    }
-
-    pub(crate) fn record_tool_invocation(&self, mut invocation: ToolInvocation) {
-        // Stamp the active run/turn so the audit can join this call to the
-        // workflow run and the foreground turn that issued it (WI-C). Only set
-        // when actually active, so non-workflow / pre-turn calls stay unstamped.
-        invocation.run_id = Self::snapshot_slot(&self.active_run_id);
-        invocation.turn_id = self.active_turn_id();
-        let mut ledger = self
-            .tool_invocations
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        ledger.push(invocation);
-        Self::trim_ledger(&mut ledger);
-    }
-
-    /// Drop the oldest entries once a shadow audit ledger exceeds
-    /// [`MAX_AUDIT_LEDGER_ENTRIES`], keeping the bound on this append-only,
-    /// session-lifetime collection. Shared by both `record_*` paths so the two
-    /// ledgers can never diverge on the eviction rule.
-    fn trim_ledger<T>(ledger: &mut Vec<T>) {
-        if ledger.len() > MAX_AUDIT_LEDGER_ENTRIES {
-            let excess = ledger.len() - MAX_AUDIT_LEDGER_ENTRIES;
-            ledger.drain(0..excess);
-        }
-    }
-
-    /// Set (or clear, with `None`) the active workflow run id stamped onto
-    /// subsequent tool invocations. Shared across clones (WI-C).
-    pub fn set_active_run_id(&self, run_id: Option<String>) {
-        *self
-            .active_run_id
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = run_id;
-    }
-
     /// A new user turn needs fresh design reading, including in headless sessions.
     pub fn begin_skill_turn(&self) {
-        self.turn_evidence.lock().unwrap_or_else(std::sync::PoisonError::into_inner).artifact_skill_reads.clear();
+        self.artifact_skill_reads.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
     }
 
     pub(crate) fn note_artifact_skill_read(&self, path: &std::path::Path) {
         if let Some(name) = path.parent().and_then(std::path::Path::file_name).and_then(std::ffi::OsStr::to_str) {
             if crate::artifact_tools::DESIGN_SKILLS.contains(&name) {
-                self.turn_evidence.lock().unwrap_or_else(std::sync::PoisonError::into_inner).artifact_skill_reads.insert(name.to_string());
+                self.artifact_skill_reads.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(name.to_string());
             }
         }
     }
 
     pub(crate) fn artifact_design_read(&self) -> bool {
-        !self.turn_evidence.lock().unwrap_or_else(std::sync::PoisonError::into_inner).artifact_skill_reads.is_empty()
-    }
-
-    /// Set (or clear, with `None`) the active foreground turn id stamped onto
-    /// subsequent tool invocations.
-    pub fn set_active_turn_id(&self, turn_id: Option<String>) {
-        let mut evidence = self.turn_evidence.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if evidence.id != turn_id { evidence.artifact_skill_reads.clear(); }
-        evidence.id = turn_id;
-    }
-
-    fn active_turn_id(&self) -> Option<String> {
-        self.turn_evidence.lock().unwrap_or_else(std::sync::PoisonError::into_inner).id.clone()
+        !self.artifact_skill_reads.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_empty()
     }
 
     /// Install this turn's [`TurnAgentPolicy`] (or clear it with `None`). Set by
     /// the host at every model-led turn start; the `Agent` dispatch reads
-    /// it via [`Self::turn_agent_policy`]. Overwritten per turn, like
-    /// [`Self::set_active_turn_id`].
+    /// it via [`Self::turn_agent_policy`]. Overwritten per turn.
     pub fn set_turn_agent_policy(&self, policy: Option<TurnAgentPolicy>) {
         *self
             .turn_agent_policy
@@ -1670,29 +1556,6 @@ impl ToolContext {
             .turn_agent_policy
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    /// Record one structured route decision (WI-C). Stamps the active turn id so
-    /// the decision joins the turn it routed. Mirrors `record_tool_invocation`.
-    pub fn record_route_decision(&self, mut decision: RouteDecisionRecord) {
-        if decision.turn_id.is_none() {
-            decision.turn_id = self.active_turn_id();
-        }
-        let mut ledger = self
-            .route_decisions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        ledger.push(decision);
-        Self::trim_ledger(&mut ledger);
-    }
-
-    /// Snapshot the structured route-decision ledger.
-    #[must_use]
-    pub fn route_decisions(&self) -> Vec<RouteDecisionRecord> {
-        self.route_decisions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
     }
 
     /// True when `name` maps to a disabled canonical tool.
@@ -1876,122 +1739,7 @@ mod probe_guard_tests {
 }
 
 #[cfg(test)]
-mod audit_context_tests {
-    use crate::gateway::{
-        RouteDecisionRecord, ToolResultMetadata, begin_tool_invocation, epoch_millis_now,
-        successful_result,
-    };
-    use serde_json::json;
-
-    fn ok_invocation(name: &str) -> crate::gateway::ToolInvocation {
-        begin_tool_invocation(name, name, &json!({}), None).finish(
-            successful_result(ToolResultMetadata {
-                output_chars: 1,
-                returned_chars: 1,
-                truncated: false,
-                artifact: None,
-            }),
-            epoch_millis_now(),
-        )
-    }
-
-    #[test]
-    fn tool_invocation_carries_run_and_turn_id() {
-        let ctx = crate::tests::tool_context_outside_cwd_windows();
-        ctx.set_active_run_id(Some("run-7".to_string()));
-        ctx.set_active_turn_id(Some("turn-3".to_string()));
-
-        ctx.record_tool_invocation(ok_invocation("bash"));
-
-        let recorded = ctx.tool_invocations();
-        assert_eq!(recorded.len(), 1);
-        assert_eq!(recorded[0].run_id.as_deref(), Some("run-7"));
-        assert_eq!(recorded[0].turn_id.as_deref(), Some("turn-3"));
-
-        // Clearing the active ids leaves later calls unstamped — so a run's
-        // calls can be filtered out by joining on `run_id`.
-        ctx.set_active_run_id(None);
-        ctx.set_active_turn_id(None);
-        ctx.record_tool_invocation(ok_invocation("read_file"));
-        let recorded = ctx.tool_invocations();
-        assert_eq!(recorded[1].run_id, None);
-        assert_eq!(recorded[1].turn_id, None);
-    }
-
-    #[test]
-    fn audit_ledgers_are_bounded_to_the_cap() {
-        use super::MAX_AUDIT_LEDGER_ENTRIES;
-
-        let ctx = crate::tests::tool_context_outside_cwd_windows();
-        let overflow = MAX_AUDIT_LEDGER_ENTRIES + 25;
-        for _ in 0..overflow {
-            ctx.record_tool_invocation(ok_invocation("bash"));
-            ctx.record_route_decision(RouteDecisionRecord {
-                shape: "solo".to_string(),
-                canonical_shape: "solo".to_string(),
-                intent: "other".to_string(),
-                confidence: 1.0,
-                host_prespawn: false,
-                semantic_triage: false,
-                reasons: Vec::new(),
-                turn_id: None,
-            });
-        }
-
-        // Both append-only, session-lifetime ledgers stay capped rather than
-        // growing without bound for a long-running session.
-        assert_eq!(ctx.tool_invocations().len(), MAX_AUDIT_LEDGER_ENTRIES);
-        assert_eq!(ctx.route_decisions().len(), MAX_AUDIT_LEDGER_ENTRIES);
-        // The audit reflects the retained recent window once capped.
-        assert_eq!(ctx.audit_summary().total, MAX_AUDIT_LEDGER_ENTRIES);
-    }
-
-
-    #[test]
-    fn route_decision_defaults_semantic_triage_for_old_records() {
-        let record: RouteDecisionRecord = serde_json::from_value(json!({
-            "shape": "pipeline",
-            "confidence": 0.7,
-            "host_prespawn": false
-        }))
-        .expect("old route decision record should deserialize");
-
-        assert!(!record.host_prespawn);
-        assert!(!record.semantic_triage);
-        assert!(record.intent.is_empty());
-    }
-
-    #[test]
-    fn route_decision_is_recorded_in_audit() {
-        let ctx = crate::tests::tool_context_outside_cwd_windows();
-        ctx.set_active_turn_id(Some("turn-9".to_string()));
-        ctx.record_route_decision(RouteDecisionRecord {
-            shape: "delegate_one".to_string(),
-            canonical_shape: "one-specialist".to_string(),
-            intent: "analysis".to_string(),
-            confidence: 0.8,
-            host_prespawn: false,
-            semantic_triage: true,
-            reasons: vec!["red test escalated".to_string()],
-            turn_id: None,
-        });
-
-        let summary = ctx.audit_summary();
-        assert_eq!(summary.route_decisions.len(), 1);
-        assert_eq!(summary.route_decisions[0].shape, "delegate_one");
-        // The active turn id is stamped when the record omitted it.
-        assert_eq!(
-            summary.route_decisions[0].turn_id.as_deref(),
-            Some("turn-9")
-        );
-        // Structured, not an eprintln: it round-trips through the audit JSON.
-        let value = serde_json::to_value(&summary).expect("audit summary serializes");
-        assert_eq!(value["route_decisions"][0]["shape"], "delegate_one");
-        assert_eq!(value["route_decisions"][0]["intent"], "analysis");
-        assert_eq!(value["route_decisions"][0]["host_prespawn"], false);
-        assert_eq!(value["route_decisions"][0]["semantic_triage"], true);
-    }
-
+mod helper_model_tests {
     #[test]
     fn helper_model_roundtrips_and_propagates_across_context_clones() {
         let ctx = crate::tests::tool_context_outside_cwd_windows();

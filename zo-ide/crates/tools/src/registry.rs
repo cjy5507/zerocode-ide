@@ -21,15 +21,12 @@ use serde_json::Value;
 use core_types::tool_names::CoreTool;
 
 use crate::aliases::{normalize_tool_name, permission_mode_from_plugin, TOOL_NAME_ALIASES};
-use crate::context::{disabled_tool_error, ToolContext, TOOL_TOGGLE_DENIAL_REASON};
+use crate::context::{disabled_tool_error, ToolContext};
 use crate::dispatch::{
-    enforce_permission_check, finish_successful_tool_output, from_value,
+    finish_successful_tool_output, from_value, maybe_enforce_permission_check,
     to_pretty_json,
 };
 use crate::error::ToolError;
-use crate::gateway::{
-    self, failed_result, successful_result, toggle_denied_decision, ToolFamily, ToolResultMetadata,
-};
 use crate::{
     bash_tools, codegraph_tools, cron_tools, file_tools, mcp_tools, misc_tools, plan_mode_v2, task_tools,
     web_tools, workflow_tools, worktree_tools,
@@ -350,7 +347,6 @@ const DEFERRED_TOOL_NAMES_EXTRA: &[&str] = &[
     "TaskUpdate",
     // misc_tools: orchestration / scheduling / diagnostics a plain coding
     // turn does not need.
-    "Audit",
     "Brief",
     "Config",
     "Council",
@@ -1417,7 +1413,7 @@ impl GlobalToolRegistry {
     }
 
     /// Execute a registered graph for the session scheduler, preserving the
-    /// same gates and audit while returning machine-readable, undigested JSON.
+    /// same gates while returning machine-readable, undigested JSON.
     pub fn execute_workflow_for_host(&self, input: &Value) -> Result<String, ToolError> {
         let Some(enforcer) = &self.enforcer else {
             return Err(ToolError::Execution("scheduled workflow requires the live permission policy".to_string()));
@@ -1435,9 +1431,7 @@ impl GlobalToolRegistry {
     }
 
     // The linear order of toggle, agent-only, plan-mode, builtin, and plugin
-    // gates is security-significant; splitting it would hide early-return
-    // precedence merely to meet a line-count heuristic.
-    #[allow(clippy::too_many_lines)]
+    // gates is security-significant.
     fn execute_result_inner(&self, name: &str, input: &Value, host_raw: bool) -> Result<runtime::ToolExecutionResult, ToolError> {
         // Accept PascalCase (`Read`, `Write`, ...) and short forms (`read`)
         // by resolving to the canonical handler name before lookup/dispatch.
@@ -1454,15 +1448,7 @@ impl GlobalToolRegistry {
             return self.execute_result(&call.name, &inner_input);
         }
         if self.is_tool_disabled(canonical_ref) {
-            let invocation =
-                gateway::begin_tool_invocation(name, canonical_ref, input, self.enforcer.as_ref());
-            let error = disabled_tool_error(canonical_ref);
-            self.context.record_tool_invocation(
-                invocation
-                    .with_policy_decision(toggle_denied_decision(TOOL_TOGGLE_DENIAL_REASON))
-                    .finish(failed_result(&error), gateway::epoch_millis_now()),
-            );
-            return Err(error);
+            return Err(disabled_tool_error(canonical_ref));
         }
         // Agent-only tools are never runnable through this registry (the main /
         // headless / serve session). `InstrumentLog` is hidden from advertisement
@@ -1488,34 +1474,16 @@ impl GlobalToolRegistry {
         // name or through `CapabilityInvoke`; it left the wire in t-2903) so
         // the model can submit a plan for approval.
         if self.context.plan_selected() && is_plan_reentry_tool(canonical_ref) {
-            let invocation =
-                gateway::begin_tool_invocation(name, canonical_ref, input, self.enforcer.as_ref())
-                    .with_family(ToolFamily::PlanMode);
             if canonical_ref == "EnterPlanMode" {
-                let metadata = ToolResultMetadata {
-                    output_chars: PLAN_ALREADY_ACTIVE_MESSAGE.chars().count(),
-                    returned_chars: PLAN_ALREADY_ACTIVE_MESSAGE.chars().count(),
-                    truncated: false,
-                    artifact: None,
-                };
-                self.context.record_tool_invocation(
-                    invocation.finish(successful_result(metadata), gateway::epoch_millis_now()),
-                );
                 return Ok(PLAN_ALREADY_ACTIVE_MESSAGE.to_owned().into());
             }
-            let error = ToolError::PermissionDenied {
+            return Err(ToolError::PermissionDenied {
                 tool: canonical_ref.to_owned(),
                 reason: PLAN_EXIT_USER_CONTROLLED_MESSAGE.to_owned(),
-            };
-            self.context
-                .record_tool_invocation(invocation.finish(
-                    failed_result(&error),
-                    gateway::epoch_millis_now(),
-                ));
-            return Err(error);
+            });
         }
         if canonical_ref == "ToolSearch" {
-            return self.execute_tool_search(name, input).map(runtime::ToolExecutionResult::from);
+            return self.execute_tool_search(input).map(runtime::ToolExecutionResult::from);
         }
         if mvp_tool_specs()
             .iter()
@@ -1546,77 +1514,23 @@ impl GlobalToolRegistry {
                 None,
             ));
         };
-        let invocation =
-            gateway::begin_tool_invocation(name, canonical_ref, input, self.enforcer.as_ref())
-                .with_family(ToolFamily::Plugin);
-        if let Some(enforcer) = self.enforcer.as_ref() {
-            if let Err(error) = enforce_permission_check(enforcer, canonical_ref, input) {
-                self.context.record_tool_invocation(
-                    invocation.finish(failed_result(&error), gateway::epoch_millis_now()),
-                );
-                return Err(error);
-            }
-        }
-        match plugin_tool.execute(input) {
-            Ok(output) => {
-                let metadata = ToolResultMetadata {
-                    output_chars: output.chars().count(),
-                    returned_chars: output.chars().count(),
-                    truncated: false,
-                    artifact: None,
-                };
-                self.context.record_tool_invocation(
-                    invocation.finish(successful_result(metadata), gateway::epoch_millis_now()),
-                );
-                Ok(output.into())
-            }
-            Err(error) => {
-                // This branch never enters `dispatch_tool_inner`, so it applies
-                // the error cap itself. A plugin's stderr rides this string up
-                // to `MAX_PLUGIN_OUTPUT_BYTES` (1 MiB), and an error result is
-                // exempt from historical wire compression, so uncapped it would
-                // sit at full size in every later request.
-                let error =
-                    crate::dispatch::bound_tool_error(ToolError::Execution(error.to_string()), None);
-                self.context.record_tool_invocation(
-                    invocation.finish(failed_result(&error), gateway::epoch_millis_now()),
-                );
-                Err(error)
-            }
-        }
+        maybe_enforce_permission_check(self.enforcer.as_ref(), canonical_ref, input)?;
+        plugin_tool.execute(input).map(runtime::ToolExecutionResult::from).map_err(|error| {
+            // This branch never enters `dispatch_tool_inner`, so it applies
+            // the error cap itself. A plugin's stderr rides this string up
+            // to `MAX_PLUGIN_OUTPUT_BYTES` (1 MiB), and an error result is
+            // exempt from historical wire compression, so uncapped it would
+            // sit at full size in every later request.
+            crate::dispatch::bound_tool_error(ToolError::Execution(error.to_string()), None)
+        })
     }
 
-    fn execute_tool_search(&self, name: &str, input: &Value) -> Result<String, ToolError> {
-        let invocation =
-            gateway::begin_tool_invocation(name, "ToolSearch", input, self.enforcer.as_ref());
-        if let Some(enforcer) = self.enforcer.as_ref() {
-            if let Err(error) = enforce_permission_check(enforcer, "ToolSearch", input) {
-                self.context.record_tool_invocation(
-                    invocation.finish(failed_result(&error), gateway::epoch_millis_now()),
-                );
-                return Err(error);
-            }
-        }
-        let raw = match from_value::<misc_tools::ToolSearchInput>(input).and_then(|input| {
-            to_pretty_json(self.search(&input.query, input.max_results.unwrap_or(5), None, None))
-        }) {
-            Ok(raw) => raw,
-            Err(error) => {
-                self.context.record_tool_invocation(
-                    invocation.finish(failed_result(&error), gateway::epoch_millis_now()),
-                );
-                return Err(error);
-            }
-        };
-
-        Ok(finish_successful_tool_output(
-            &self.context,
-            invocation,
-            "ToolSearch",
-            input,
-            raw,
-            None,
-        ))
+    fn execute_tool_search(&self, input: &Value) -> Result<String, ToolError> {
+        maybe_enforce_permission_check(self.enforcer.as_ref(), "ToolSearch", input)?;
+        let asked = from_value::<misc_tools::ToolSearchInput>(input)?;
+        let raw =
+            to_pretty_json(self.search(&asked.query, asked.max_results.unwrap_or(5), None, None))?;
+        Ok(finish_successful_tool_output(&self.context, "ToolSearch", input, raw, None))
     }
 
     pub(crate) fn searchable_tool_specs(&self) -> Vec<SearchableToolSpec> {
@@ -1854,7 +1768,6 @@ mod tests {
         deferred_tool_manifest_section, deferred_tool_manifest_section_for, deferred_tool_names,
         prompt_names_advisor, GlobalToolRegistry, ToolReach, ADVISOR_HOOK, DEFERRED_TOOL_HOOKS,
     };
-    use crate::ToolPolicyDecision;
     use core_types::tool_names::CoreTool;
     use plugins::{PluginTool, PluginToolDefinition, PluginToolPermission};
     use runtime::{permission_enforcer::PermissionEnforcer, PermissionMode, PermissionPolicy};
@@ -2331,6 +2244,7 @@ mod tests {
             .expect("empty registry");
         let resolvable = registry.resolvable_tool_names();
         for name in [
+            "Audit",
             "TaskCreate",
             "RunTaskPacket",
             "Monitor",
@@ -2757,13 +2671,6 @@ mod tests {
             .execute("ToolSearch", &json!({ "query": "read", "max_results": 5 }))
             .expect_err("ToolSearch should be denied by the active permission policy");
         assert!(error.to_string().contains("permission denied"));
-        let invocations = registry.context().tool_invocations();
-        assert_eq!(invocations.len(), 1);
-        assert_eq!(invocations[0].request.tool_name, "ToolSearch");
-        assert!(matches!(
-            invocations[0].policy_decision,
-            ToolPolicyDecision::Denied { .. }
-        ));
     }
 
     #[test]

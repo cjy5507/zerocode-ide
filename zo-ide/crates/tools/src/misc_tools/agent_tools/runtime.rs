@@ -772,17 +772,10 @@ mod tests {
             error.to_string().to_lowercase().contains("permission"),
             "unexpected error: {error}"
         );
-        let invocations = executor.context.tool_invocations();
-        assert_eq!(invocations.len(), 1);
-        assert_eq!(invocations[0].request.tool_name, "ToolSearch");
-        assert!(matches!(
-            invocations[0].policy_decision,
-            crate::ToolPolicyDecision::Denied { .. }
-        ));
     }
 
     #[test]
-    fn subagent_mcp_passthrough_uses_shared_audit_and_truncation_path() {
+    fn subagent_mcp_passthrough_is_cut_and_kept_like_any_tool_result() {
         let passthrough = McpPassthrough::for_tests(
             vec![RuntimeToolDefinition {
                 name: "mcp__ctx7__query".to_string(),
@@ -817,21 +810,6 @@ mod tests {
             output.len() < "mcp-line detail detail detail
 ".repeat(2_000).len(),
             "model-facing MCP passthrough output should be bounded"
-        );
-
-        let invocations = executor.context.tool_invocations();
-        assert_eq!(invocations.len(), 1);
-        assert_eq!(invocations[0].request.tool_name, "mcp__ctx7__query");
-        assert!(matches!(
-            invocations[0].result,
-            crate::ToolInvocationResult::Succeeded { .. }
-        ));
-        let crate::ToolInvocationResult::Succeeded { metadata } = &invocations[0].result else {
-            panic!("expected successful MCP passthrough invocation");
-        };
-        assert!(
-            metadata.artifact.is_some(),
-            "oversized MCP passthrough output should preserve the full result as an artifact"
         );
     }
 
@@ -980,39 +958,12 @@ mod tests {
         );
     }
 
+    /// The inspection roles inspect directly and refuse mutations. git reaches
+    /// their shell only under full access: no git verb is on the read-only list
+    /// (t-132606), so a read-only session refuses it like any command it cannot
+    /// prove, and the role lists its folder instead.
     #[test]
-    fn inspection_tool_search_script_drops_three_hunts_to_zero() {
-        // Scripted release-readiness probe: if the advertised shell is absent,
-        // repeat the three real incident searches; otherwise inspect directly.
-        let dir = tempfile::tempdir().unwrap();
-        std::process::Command::new("git").args(["init", "-q"]).current_dir(dir.path()).status().unwrap();
-        let mut counts = Vec::new();
-        for before in [true, false] {
-            let mut job = job_with_parent_session(None);
-            job.manifest.subagent_type = Some("Explore".to_string());
-            job.allowed_tools = allowed_tools_for_subagent("Explore");
-            if before { job.allowed_tools.remove("bash"); }
-            job.cwd = Some(dir.path().to_path_buf());
-            let policy = agent_permission_policy(PermissionMode::DangerFullAccess, None);
-            let mut executor = build_subagent_tool_executor(&job, job.allowed_tools.clone(), &policy);
-            if job.allowed_tools.contains("bash") {
-                executor.execute("bash", r#"{"command":"git remote -v"}"#).unwrap();
-            } else {
-                for query in ["read-only shell command execution git status", "CapabilityInvoke invoke deferred REPL", "select:CapabilityInvoke"] {
-                    executor.execute("ToolSearch", &json!({"query":query}).to_string()).unwrap();
-                }
-            }
-            counts.push(executor.context.tool_invocations().iter().filter(|call| call.request.tool_name == "ToolSearch").count());
-        }
-        assert_eq!(counts, [3, 0]);
-    }
-
-    /// The inspection roles inspect directly, with no tool search, and refuse
-    /// mutations. git reaches their shell only under full access: no git verb
-    /// is on the read-only list (t-132606), so a read-only session refuses it
-    /// like any command it cannot prove, and the role lists its folder instead.
-    #[test]
-    fn inspection_roles_run_git_without_tool_search_and_refuse_mutations() {
+    fn inspection_roles_run_git_and_refuse_mutations() {
         let dir = tempfile::tempdir().unwrap();
         assert!(std::process::Command::new("git").args(["init", "-q"])
             .current_dir(dir.path()).status().unwrap().success());
@@ -1032,8 +983,6 @@ mod tests {
             } else {
                 git.unwrap_or_else(|error| panic!("{role} must inspect directly: {error}"));
             }
-            assert_eq!(executor.context.tool_invocations().iter()
-                .filter(|call| call.request.tool_name == "ToolSearch").count(), 0);
             for command in ["git branch sneaky", "git remote add bad https://example.com", "git fetch", "find . -delete", "cat x > y", "curl https://example.com", "git diff --output=leak", "git log --ext-diff", "git -c core.pager=sh log"] {
                 assert!(executor.execute("bash", &json!({"command": command}).to_string()).is_err(), "{role}: {command}");
             }

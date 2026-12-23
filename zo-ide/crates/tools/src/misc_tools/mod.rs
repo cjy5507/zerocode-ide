@@ -1,7 +1,6 @@
 pub(crate) mod agent_tools;
 mod advisor;
 pub use advisor::advisor_answers;
-mod audit;
 mod config_tools;
 pub(crate) mod council;
 pub(crate) mod dispatch;
@@ -95,7 +94,6 @@ pub use agent_tools::{
     AgentCompletion, AgentStopOutcome, StopReason, AGENT_MESSAGE_STATUS,
     AGENT_STALLED_STATUS, AGENT_STARVED_STATUS,
 };
-pub(crate) use audit::run_audit;
 pub(crate) use config_tools::write_plan_artifact;
 pub use config_tools::{
     execute_config, execute_enter_plan_mode, execute_exit_plan_mode, forget_plan_mode_put_backs,

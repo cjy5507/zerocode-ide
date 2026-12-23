@@ -41,7 +41,6 @@ mod fast_model;
 mod file_tools;
 mod image_tools;
 mod file_write_lease;
-mod gateway;
 mod hunk_attribution;
 mod http_bridge;
 mod mcp_tools;
@@ -84,11 +83,6 @@ pub use dispatch::{
     execute_tool,
 };
 pub use error::ToolError;
-pub use gateway::{
-    summarize_invocations, AuditDenial, AuditSummary, RouteDecisionRecord, ToolErrorKind,
-    ToolFamily, ToolInvocation, ToolInvocationRequest, ToolInvocationResult, ToolPolicyCheck,
-    ToolPolicyDecision, ToolResultMetadata,
-};
 pub use runtime::live_output;
 pub use hunk_attribution::{
     AttributionLine, AttributionLineKind, AttributionOrigin, AttributionStatus, AttributedHunk,

@@ -16,7 +16,7 @@ use super::smart_router::{
     ROUTE_REASON_SMUGGLE_KEY,
 };
 use super::{
-    from_value, maybe_enforce_permission_check, run_agent, run_ask_user_question, run_audit,
+    from_value, maybe_enforce_permission_check, run_agent, run_ask_user_question,
     run_config, run_council, run_enter_plan_mode, run_exit_plan_mode, run_jev, run_list_agents,
     run_memory_write, run_push_notification,
     run_notebook_edit, run_remote_trigger, run_retrieve_tool_output,
@@ -461,8 +461,6 @@ pub(crate) fn dispatch(
                 from_value::<ToolSearchInput>(input).and_then(|inp| run_tool_search(&inp, ctx))
             }),
         ),
-        // Read-only ledger rollup — takes no input, so it ignores `input`.
-        "Audit" => Some(run_audit(ctx)),
         "session_recall" => Some(
             maybe_enforce_permission_check(enforcer, name, input).and_then(|()| {
                 from_value::<SessionRecallInput>(input).and_then(|inp| run_session_recall(inp, ctx))
