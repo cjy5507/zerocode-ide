@@ -4979,9 +4979,17 @@ export async function testPhonePage(browser, ok) {
         await answer(path, 200, { ...bare, page: { events: talk, next: 2, status: "idle", live: "" } });
         ok("alone, an AI has people to add in place of faces", await page.locator(".work-team-pick svg").count() === 1 &&
           !await page.locator(".work-team-pick .work-house-face").count());
-        await page.locator(".work-nameplate .work-options").tap();
+        const line = page.locator(".work-nameplate .work-options");
+        await line.tap();
         ok("and one that offers no models still opens the list of AIs",
           (await page.locator("dialog.work-sheet[open]").innerText()).includes(await said(page, "assistant.pick")) && !phone.faults.length);
+        await page.keyboard.press("Escape");
+        const mine = { ...bare, agent: "direct:gemini", providers: providers.slice(1), model: "gemini-3.8-flash", models: ["gemini-3.8-flash"] };
+        await page.clock.runFor(5000);
+        await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, assistant: { ...mine, key: "head-5" } });
+        await answer(path, 200, { ...mine, key: "head-5", page: { events: talk, next: 2, status: "idle", live: "" } });
+        ok("a model that carries its maker's name is not named twice", (await line.innerText()).trim() === "gemini-3.8-flash" &&
+          !phone.faults.length, await line.innerText());
       } finally { await phone.close(); }
     });
 
@@ -6273,7 +6281,6 @@ export async function testPhonePage(browser, ok) {
         await answer("speak", 503, null);
         ok("a reply that could not be read aloud says so, not that the microphone is off",
           await shown() === "unread" && !phone.faults.length, `${await shown()} ${phone.faults.join("\n")}`);
-      } finally { await phone.close(); }
         await page.locator('.work-message[data-role="assistant"] .work-link').click();
         ok("trying again takes the note away", await shown() === "", await shown());
         await answer("speak", 503, null);
@@ -6281,6 +6288,7 @@ export async function testPhonePage(browser, ok) {
         await tab("settings").click();
         await tab("assistant").click();
         ok("and so does leaving the conversation", await shown() === "" && !phone.faults.length, `${await shown()} ${phone.faults.join("\n")}`);
+      } finally { await phone.close(); }
     });
 
     await scene(ok, "the places an answer names stand on a map under it, and a press names only a number", async () => {

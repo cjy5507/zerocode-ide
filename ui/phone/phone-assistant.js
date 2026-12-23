@@ -5598,7 +5598,11 @@ self.phoneAssistant = function phoneAssistant(context) {
     }
     optionsPill.hidden = !!activity || !hasHome() && !offersOptions();
     if (!optionsPill.hidden) {
-      const label = [hasHome() && teamName(chosen()), offersOptions() && optionsLabel(hasHome())].filter(Boolean).join(" · ");
+      const model = offersOptions() && optionsLabel(hasHome());
+      // "Claude · claude-…" names one thing twice, and a phone cuts off the end.
+      const twice = model && model.toLowerCase().startsWith(chosen().name.toLowerCase());
+      const who = hasHome() && (twice ? alias(chosen()) : teamName(chosen()));
+      const label = [who, model].filter(Boolean).join(" · ");
       if (optionsPill.firstChild?.textContent !== label) {
         optionsPill.replaceChildren(node("span", "work-options-label", label), icon("down"));
       }
