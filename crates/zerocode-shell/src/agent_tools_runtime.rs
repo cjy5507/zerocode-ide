@@ -11082,9 +11082,9 @@ pub(super) async fn answer_browser_command(
     // An agent's act behind one whose page it has not read since: a chain
     // (`a && b && read`). Asked here, as the look below waits that act out.
     let began = tokio::time::Instant::now();
-    let chained = label.is_some_and(|label| cmd::browser::last_act(label).is_some())
-        && zerocode_core::agent_browser::acts(verb)
-        && computer_use::confirm::agents_own();
+    let chained = label
+        .filter(|_| zerocode_core::agent_browser::acts(verb) && computer_use::confirm::agents_own())
+        .and_then(|label| cmd::browser::unread_since(label));
     if zerocode_core::agent_browser::presses_by_name(argv)
         && let Some(refused) = look_for_name(app, argv, pane, expected_revision).await
     {
@@ -11151,8 +11151,11 @@ pub(super) async fn answer_browser_command(
             cmd::browser::await_last_act(app, &state, label).await;
         }
         let sent_at = epoch_ms_now().unsigned_abs();
-        let answer =
-            dispatch_browser_command(app, argv, pane, expected_revision, &mut dispatched).await;
+        let answer = computer_use::confirm::behind_unread(
+            chained.filter(|_| matches!(verb, "click" | "press")),
+            dispatch_browser_command(app, argv, pane, expected_revision, &mut dispatched),
+        )
+        .await;
         let acted_on = match verb {
             "open" => opened_browser_label(&answer.stdout),
             _ if sets_off(verb) && dispatched != crate::browser_workspace::Dispatch::NotSent => {
@@ -11167,7 +11170,8 @@ pub(super) async fn answer_browser_command(
                 "fill" => epoch_ms_now().unsigned_abs(),
                 _ => sent_at,
             };
-            cmd::browser::note_act(label, (sent_at, done_at));
+            let unread = cmd::browser::Unread::after(verb, chained);
+            cmd::browser::note_act(label, (sent_at, done_at), unread);
         }
         answer
     };
@@ -11223,7 +11227,7 @@ pub(super) async fn answer_browser_command(
     }
     // Refused with nothing sent, it stops its chain, and the read at the end is
     // never sent: the page is shown here. An answer asked for as JSON stays one.
-    if chained
+    if chained.is_some()
         && answer.exit_code != 0
         && dispatched == crate::browser_workspace::Dispatch::NotSent
         && !answers_json(argv)

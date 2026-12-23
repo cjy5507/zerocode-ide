@@ -814,9 +814,10 @@ fn looks_like_credential(value: &str) -> bool {
 const PERSONS_ENTRY: &str =
     zerocode_core::computer_use_protocol::validate::SecretEntryVerdict::PersonsEntry.as_str();
 
-/// The code a press script answers when a walk nobody is watching reached a
-/// control that says it pays, moves money or deletes (`zcHeldPress`): nothing
-/// was sent to the page.
+/// The code a press script answers when a walk nobody is watching, or a press
+/// behind an act its agent has not read the page since, reached a control that
+/// says it pays, moves money or deletes (`zcHeldPress`): nothing was sent to
+/// the page.
 pub(crate) const HELD_PRESS: &str = "held_press";
 /// How much of what such a control said its refusal repeats.
 const HELD_PRESS_SAID_CHARS: usize = 80;
@@ -848,16 +849,26 @@ pub(crate) fn page_failure(reply: &serde_json::Value) -> String {
             // What the control said is the page's own words: shown by the
             // card's rule, and beside the kind the gate read it as.
             let word = |key: &str| reply.get(key).and_then(serde_json::Value::as_str);
+            let unread = crate::computer_use::confirm::unread().is_some();
             let kind = match word("kind").and_then(zerocode_core::computer_use::ConfirmKind::parse)
             {
                 Some(zerocode_core::computer_use::ConfirmKind::Payment) => "결제",
                 Some(zerocode_core::computer_use::ConfirmKind::Transfer) => "이체",
                 Some(zerocode_core::computer_use::ConfirmKind::Delete) => "삭제",
+                None if unread => "전송 · 제출",
                 None => "결제 · 이체 · 삭제",
             };
+            let said = zerocode_core::card_words::shown(
+                word("said").unwrap_or_default(),
+                HELD_PRESS_SAID_CHARS,
+            );
+            if unread {
+                return format!(
+                    "「{said}」 단추는 {kind} 누름이라 앞 행동 뒤의 화면을 보지 않고는 누르지 않습니다 — 화면을 보고 맞으면 이 누름만 다시 보내세요"
+                );
+            }
             return format!(
-                "「{}」 단추는 {kind} 누름이라 누르지 않았습니다 — {}. 사람이 직접 누른 뒤 다음 걸음부터 다시 돌리세요",
-                zerocode_core::card_words::shown(word("said").unwrap_or_default(), HELD_PRESS_SAID_CHARS),
+                "「{said}」 단추는 {kind} 누름이라 누르지 않았습니다 — {}. 사람이 직접 누른 뒤 다음 걸음부터 다시 돌리세요",
                 zerocode_core::computer_use::WALK_HELD_PRESS_SAID
             );
         }
@@ -6329,23 +6340,44 @@ return zcEncode({ ok: true, value: { now: Date.now(), born, asked,
 /// passes until it answers.
 type Act = (u64, u64);
 
-/// Each tab's last act, until a look has waited out what it set off.
-fn last_acts() -> &'static std::sync::Mutex<std::collections::HashMap<String, Act>> {
-    static ACTS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, Act>>> =
-        std::sync::OnceLock::new();
+/// What the acts on a tab since its agent last read it may have done to the
+/// page that was read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Unread {
+    /// They wrote in its fields.
+    Written,
+    /// One may have left it for another, or for another state of the same.
+    Left,
+}
+
+impl Unread {
+    /// What stands unread once `verb` was done behind what stood `before` it.
+    pub(crate) fn after(verb: &str, before: Option<Self>) -> Self {
+        match verb {
+            "type" | "fill" => before.unwrap_or(Self::Written),
+            _ => Self::Left,
+        }
+    }
+}
+
+/// Each tab's last act, until a look has waited out what it set off, and what
+/// stands unread by then.
+fn last_acts() -> &'static std::sync::Mutex<std::collections::HashMap<String, (Act, Unread)>> {
+    static ACTS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, (Act, Unread)>>,
+    > = std::sync::OnceLock::new();
     ACTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
 /// Leave an act for the tab's next look to wait for.
-pub(crate) fn note_act(label: &str, act: Act) {
+pub(crate) fn note_act(label: &str, act: Act, unread: Unread) {
     last_acts()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(label.to_string(), act);
+        .insert(label.to_string(), (act, unread));
 }
 
-/// The act that no look has waited out yet.
-pub(crate) fn last_act(label: &str) -> Option<Act> {
+fn noted(label: &str) -> Option<(Act, Unread)> {
     last_acts()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -6353,12 +6385,22 @@ pub(crate) fn last_act(label: &str) -> Option<Act> {
         .copied()
 }
 
+/// The act that no look has waited out yet.
+pub(crate) fn last_act(label: &str) -> Option<Act> {
+    noted(label).map(|(act, _)| act)
+}
+
+/// What stands unread on the tab; `None` once a look has read it.
+pub(crate) fn unread_since(label: &str) -> Option<Unread> {
+    noted(label).map(|(_, unread)| unread)
+}
+
 /// `act` was waited out. One sent meanwhile is the next look's.
 pub(crate) fn waited_for(label: &str, act: Act) {
     last_acts()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .retain(|tab, last| tab != label || *last != act);
+        .retain(|tab, (last, _)| tab != label || *last != act);
 }
 
 /// Stand until what the tab's last act set off has come, so that a look sent
