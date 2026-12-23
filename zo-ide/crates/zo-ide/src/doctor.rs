@@ -53,13 +53,6 @@ pub struct DoctorReport {
 }
 
 impl DoctorReport {
-    #[must_use]
-    pub fn is_healthy(&self) -> bool {
-        self.findings
-            .iter()
-            .all(|finding| finding.status == Status::Pass)
-    }
-
     /// Render the pipe-friendly report. Labels are bold, status colors stay in
     /// the ordinary 30-series, and values never contain credential material.
     #[must_use]

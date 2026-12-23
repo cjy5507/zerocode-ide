@@ -2519,11 +2519,6 @@ impl PlainSession {
     }
 
     #[must_use]
-    pub fn goal_status_report(&self) -> String {
-        self.autonomy.goal.status_report()
-    }
-
-    #[must_use]
     pub fn goal_running(&self) -> bool {
         self.autonomy.goal.is_running()
     }
@@ -2893,20 +2888,10 @@ impl PlainSession {
         }
     }
 
-    /// Persist the current model and effort: as this conversation's own
-    /// preferences record, which a reopen of it reads, and as the defaults
-    /// the next NEW session opens with.
-    pub fn persist_preferences(&self) -> Result<(), Box<dyn std::error::Error>> {
-        self.persist_selection(
-            crate::preferences::LeadPreference::ModelAndEffort(
-                self.model.as_str(),
-                self.effort.unwrap_or(DEFAULT_EFFORT),
-            ),
-            false,
-            false,
-        )
-    }
-
+    /// Persist the current selection: as this conversation's own preferences
+    /// record, which a reopen of it reads, and — unless it was chosen for this
+    /// session only — what `lead` and the two flags name as the defaults the
+    /// next NEW session opens with.
     fn persist_selection(
         &self,
         lead: crate::preferences::LeadPreference<'_>,

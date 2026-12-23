@@ -54,7 +54,7 @@ const EXIT_COMMAND_TOKEN: Color = Color::CYAN;
 /// 실측이 `total=8,118` 이므로 구분자는 필수다. 자리별로 문자열을 새로 만들지
 /// 않고 뒤에서 앞으로 한 번에 쌓는다.
 fn with_separators(value: u64) -> String {
-    crate::util::group_digits(value, ',')
+    crate::util::group_digits(value)
 }
 
 /// codex 어휘로 옮긴 토큰 계수.

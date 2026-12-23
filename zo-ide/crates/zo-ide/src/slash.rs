@@ -76,35 +76,6 @@ pub enum Slash {
 }
 
 
-/// The catalog as `zo commands` prints it: one row per command, in popup
-/// order, with the same words the popup shows. JSON for a machine (the
-/// window's composer palette), a two-column text for a person.
-#[must_use]
-pub fn render_catalog(json: bool) -> String {
-    if json {
-        let rows: Vec<serde_json::Value> = Slash::CATALOG
-            .iter()
-            .map(|slash| {
-                serde_json::json!({
-                    "name": slash.name(),
-                    "description": slash.description(),
-                })
-            })
-            .collect();
-        return serde_json::Value::Array(rows).to_string();
-    }
-    let width = Slash::CATALOG
-        .iter()
-        .map(|slash| slash.name().len())
-        .max()
-        .unwrap_or(0);
-    Slash::CATALOG
-        .iter()
-        .map(|slash| format!("{:<width$}  {}", slash.name(), slash.description()))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 /// A `/name` a folder can call beyond zo's own keep-list ([`Slash::CATALOG`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Callable {
@@ -230,7 +201,9 @@ fn collect_callables(cwd: &Path, plugins: bool) -> Callables {
     Callables { rows, plugin_error }
 }
 
-/// Commands callable in this cwd: the keep-list, then [`callables`].
+/// What `zo commands` prints: the keep-list in popup order, then this cwd's
+/// [`callables`]. JSON for a machine (the window's composer palette), a line
+/// per command for a person.
 /// Discovery reads metadata only; no script, inline shell, plugin
 /// initialization, or model request runs here.
 pub fn render_available_catalog(cwd: &Path, json: bool) -> Result<String, String> {
@@ -640,7 +613,7 @@ fn skill_turn(name: &str, folder: &Path, body: &str, arg: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{render_catalog, ModeOrigin, Slash};
+    use super::{ModeOrigin, Slash};
 
     /// [`super::prompt_command`]'s turn, in a TUI run whose mode nobody named.
     fn prompt_command(
@@ -787,8 +760,12 @@ mod tests {
 
     #[test]
     fn zo_commands_prints_the_catalog_it_handles_in_popup_order() {
+        let _lock = crate::test_env_lock();
+        let _home = crate::support::IsolatedHome::new();
+        let folder = tempfile::tempdir().expect("a working folder");
+        let printed = |json| super::render_available_catalog(folder.path(), json).expect("the catalog");
         let json: Vec<serde_json::Value> =
-            serde_json::from_str(&render_catalog(true)).expect("zo commands --json is JSON");
+            serde_json::from_str(&printed(true)).expect("zo commands --json is JSON");
         let names: Vec<&str> = json.iter().map(|row| row["name"].as_str().unwrap()).collect();
         let catalog: Vec<&str> = Slash::CATALOG.iter().map(|slash| slash.name()).collect();
         assert_eq!(names, catalog, "the JSON is the popup's order");
@@ -796,7 +773,7 @@ mod tests {
             json.iter().all(|row| !row["description"].as_str().unwrap().is_empty()),
             "every row carries the popup's description"
         );
-        let text = render_catalog(false);
+        let text = printed(false);
         assert!(text.lines().count() == Slash::CATALOG.len());
         assert!(text.starts_with("/model"), "{text}");
     }

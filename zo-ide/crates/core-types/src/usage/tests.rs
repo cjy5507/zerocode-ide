@@ -114,6 +114,19 @@ fn total_tokens_saturates_and_u64_preserves_large_totals() {
 }
 
 #[test]
+fn context_tokens_are_the_requests_side_without_the_output() {
+    let usage = TokenUsage {
+        input_tokens: 20,
+        output_tokens: 8,
+        cache_creation_input_tokens: 3,
+        cache_read_input_tokens: 1,
+        output_tokens_details: None,
+    };
+    assert_eq!(usage.context_tokens(), 24);
+    assert_eq!(usage.total_tokens(), 32);
+}
+
+#[test]
 fn computes_cost_summary_lines() {
     let usage = TokenUsage {
         input_tokens: 1_000_000,

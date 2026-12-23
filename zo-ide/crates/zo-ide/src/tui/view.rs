@@ -17,6 +17,7 @@ use super::ansi::{Color, Hyperlink, Line, Role, Span, Style};
 use super::composer::Composer;
 use super::composer::EffortTier;
 use super::ground::Ground;
+use super::keymap::KEY_ESC;
 use super::palette;
 use super::shimmer::{activity_marker, fmt_elapsed_compact, shimmer_spans};
 use super::question::{self, TipsFor};
@@ -104,7 +105,6 @@ pub struct Status {
     /// (t-3177); a wait with a name — a retry, a model silent past its
     /// threshold, a compaction — is said in its place (t-68694).
     housekeeping: Option<String>,
-    interrupt_binding: String,
     /// `false` 면 `(Ns)` 만 — 인터럽트가 불가능한 구간.
     pub interruptible: bool,
     /// How many steps the turn's open fold has taken — the `turns` view says
@@ -264,7 +264,6 @@ impl Status {
             details_max_lines: STATUS_DETAILS_DEFAULT_MAX_LINES,
             inline_message: None,
             housekeeping: None,
-            interrupt_binding: "esc".to_string(),
             interruptible: true,
             steps: 0,
             request_sent_at: None,
@@ -545,13 +544,6 @@ impl Status {
         self.steps = steps;
     }
 
-    pub fn set_interrupt_binding(&mut self, binding: impl Into<String>) {
-        let binding = binding.into();
-        if !binding.trim().is_empty() {
-            self.interrupt_binding = binding;
-        }
-    }
-
     /// Put the model's own heading in the shimmer, or fall back to `Working`.
     ///
     /// codex does exactly this (`chatwidget/streaming.rs::
@@ -639,7 +631,7 @@ impl Status {
         if let Some(label) = label {
             // Leave room for the timer and interrupt key on narrow panes.
             let suffix = if self.interruptible {
-                super::ansi::str_width(" ( ·  to interrupt)") + super::ansi::str_width(&self.interrupt_binding)
+                super::ansi::str_width(" ( ·  to interrupt)") + super::ansi::str_width(KEY_ESC)
             } else { " ()".len() };
             let room = width.saturating_sub(2 + super::ansi::str_width(&elapsed) + suffix);
             spans.push(Span::bold(super::thinking::fit(label.to_owned(), room)));
@@ -649,7 +641,7 @@ impl Status {
         spans.push(Span::raw(" "));
         if self.interruptible {
             spans.push(Span::dim(format!("({elapsed} {} ", super::style::glyphs().dot)));
-            spans.push(Span::dim(self.interrupt_binding.clone()));
+            spans.push(Span::dim(KEY_ESC));
             spans.push(Span::dim(" to interrupt)"));
         } else {
             spans.push(Span::dim(format!("({elapsed})")));
@@ -3672,15 +3664,12 @@ mod tests {
     }
 
     #[test]
-    fn status_interrupt_binding_is_its_own_configurable_span() {
+    fn status_interrupt_key_is_its_own_span() {
         let crate::tui::style::Glyphs { working, dot, .. } = crate::tui::style::glyphs();
-        let mut status = Status::working(Duration::ZERO);
-        status.set_interrupt_binding("f12");
+        let line = Status::working(Duration::ZERO).line(80);
 
-        let line = status.line(80);
-
-        assert_eq!(line.plain(), format!("{working} Working (0s {dot} f12 to interrupt)"));
-        assert!(line.spans.iter().any(|span| span.text == "f12"));
+        assert_eq!(line.plain(), format!("{working} Working (0s {dot} esc to interrupt)"));
+        assert!(line.spans.iter().any(|span| span.text == "esc"));
     }
 
     #[test]

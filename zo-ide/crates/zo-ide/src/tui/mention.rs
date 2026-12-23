@@ -415,13 +415,6 @@ impl MentionPopup {
         self.refresh_rows();
     }
 
-    /// Codex `calculate_required_height`: the visible rows (at least one, for
-    /// the empty message), a blank row, and the footer.
-    #[must_use]
-    pub fn required_height(&self) -> usize {
-        self.rows.len().clamp(1, MAX_POPUP_ROWS) + 2
-    }
-
     /// Codex `refresh_rows` — rebuilds cached rows and keeps the selection
     /// valid after search inputs change.
     fn refresh_rows(&mut self) {
@@ -1294,7 +1287,7 @@ mod tests {
         assert_eq!(popup.lines(40, palette::COMMAND_TOKEN)[0].plain(), format!("  {LOADING}"));
         popup.set_file_matches("zzz", Vec::new());
         assert_eq!(popup.lines(40, palette::COMMAND_TOKEN)[0].plain(), format!("  {NO_MATCHES}"));
-        assert_eq!(popup.required_height(), 3);
+        assert_eq!(popup.lines(40, palette::COMMAND_TOKEN).len(), 3);
         assert!(popup.selected().is_none());
     }
 
@@ -1318,7 +1311,6 @@ mod tests {
         let mut popup = MentionPopup::new(Vec::new(), "row", None);
         popup.set_file_matches("row", matches);
         assert_eq!(popup.rows().len(), MAX_POPUP_ROWS, "the popup keeps one page of results");
-        assert_eq!(popup.required_height(), MAX_POPUP_ROWS + 2);
         assert_eq!(popup.lines(40, palette::COMMAND_TOKEN).len(), MAX_POPUP_ROWS + 2);
         popup.move_up();
         assert_eq!(popup.selected_index(), Some(MAX_POPUP_ROWS - 1));

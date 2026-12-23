@@ -645,7 +645,7 @@ fn run_without_a_session(
         Action::Sessions => {
             // The registry is keyed by workspace, so list from the requested cwd.
             std::env::set_current_dir(&launch.open.cwd)?;
-            println!("{}", zo_ide::resume::render_recent_sessions(20)?);
+            println!("{}", zo_ide::resume::render_recent_sessions(zo_ide::resume::DEFAULT_LIST_LIMIT)?);
             success("sessions")
         }
         Action::Models { refresh } => {

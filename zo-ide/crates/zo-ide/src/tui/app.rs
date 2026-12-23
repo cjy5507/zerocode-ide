@@ -2508,7 +2508,7 @@ impl Ui {
     /// 턴이 도는 동안 세션은 턴 task 에 있어 물어볼 수 없다. 그런데 카드가 묻는
     /// 일곱 가지는 푸터와 배너가 이미 들고 있는 것들이라, 그때는 여기서 답한다.
     /// 다른 점은 컨텍스트 토큰 하나뿐이다: 세션은 런타임의 추정치를 주고 여기는
-    /// 원장이 실어 준 마지막 누적 사용량으로 센다([`usage_context_tokens`]) —
+    /// 마지막 `RenderBlock::Usage` 가 실어 온 `ctx_tokens` 를 준다 —
     /// 도는 턴이 아직 보고하지 않은 몫만큼 뒤처지지만, 턴 중에 물었으니 그것이
     /// 정직한 답이다.
     fn status_facts(&self) -> crate::status_format::StatusFacts {
@@ -7040,7 +7040,7 @@ impl Ui {
         } else {
             if announced.is_none() && self.committed_tool_calls.contains(id) { return; }
             // The open cell is only retired when nothing in it is still
-            // running. Retiring an active one calls `mark_failed`, which writes
+            // running. Retiring an active one calls `mark_failed_calls`, which writes
             // `ok: false, output: "", change: None` into every unfinished call —
             // and that is exactly the shape of the reported defect: a
             // **successful** edit committed as a red bullet with `(no output)`

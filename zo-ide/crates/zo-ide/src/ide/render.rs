@@ -1067,7 +1067,7 @@ fn result_body_text(body: &ToolResultBody) -> String {
 
 /// 천 단위 콤마 — 캡처의 `6,575`.
 fn with_thousands(value: u64) -> String {
-    crate::util::group_digits(value, ',')
+    crate::util::group_digits(value)
 }
 
 #[cfg(test)]

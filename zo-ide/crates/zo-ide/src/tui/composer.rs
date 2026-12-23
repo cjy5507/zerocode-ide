@@ -505,11 +505,6 @@ impl Composer {
         StashAction::Stashed
     }
 
-    #[must_use]
-    pub const fn has_stash(&self) -> bool {
-        self.stash.is_some()
-    }
-
     /// Replace the current draft with a previously queued submission.
     ///
     /// The text already contains Codex-style image placeholders, so restoring
@@ -1150,7 +1145,7 @@ mod tests {
         let cursor = composer.cursor();
 
         assert_eq!(composer.stash_or_restore(), StashAction::Stashed);
-        assert!(composer.is_empty() && !composer.has_images() && composer.has_stash());
+        assert!(composer.is_empty() && !composer.has_images() && composer.stash.is_some());
         assert_eq!(composer.cursor(), 0);
         composer.insert_str("temporary words");
         composer.clear();
@@ -1158,7 +1153,7 @@ mod tests {
         assert_eq!(composer.text(), text);
         assert_eq!(composer.cursor(), cursor);
         assert_eq!(composer.submit().image_paths, [path]);
-        assert!(!composer.has_stash());
+        assert!(composer.stash.is_none());
     }
 
     /// codex `test_current_at_token_*` — the whitespace word under the cursor,

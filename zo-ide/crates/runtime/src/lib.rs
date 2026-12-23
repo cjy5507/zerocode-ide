@@ -222,8 +222,7 @@ pub use core_types::{
     ContentBlock, ConversationMessage, CouncilOutcome, IncrementalSseParser, JsonError, JsonValue,
     LaneEvent, LaneEventBlocker, LaneEventName, LaneEventStatus, LaneFailureClass, MemoryEntry,
     MemoryHit, MemoryRetriever, MessageRole, ModelPricing, OutputTokensDetails, Session,
-    SessionCompaction, SessionError, SessionFork, SseEvent, TokenUsage, UsageCostEstimate,
-    UsageTracker,
+    SessionCompaction, SessionError, SessionFork, SseEvent, TokenUsage, UsageTracker,
 };
 pub use file_ops::{
     edit_file, glob_search, grep_search, process_alive, read_file, replace_file_atomic, write_file,
