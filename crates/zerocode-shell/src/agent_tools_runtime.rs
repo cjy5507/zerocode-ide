@@ -11075,7 +11075,29 @@ pub(super) async fn answer_browser_command(
     // — the person takes it, a pause or their stop holds it — is answered at
     // once with who holds the tab (t-67064); a change is waited for whole.
     let dispatching = async {
-        dispatch_browser_command(app, argv, pane, expected_revision, &mut dispatched).await
+        use zerocode_core::agent_browser::{opened_browser_label, sets_off, waits_for_act};
+        // An agent's first look after its act stands until what the act set
+        // off has come. A walk and a recording wait in their own ways.
+        if waits_for_act(verb)
+            && !computer_use::confirm::in_a_walk()
+            && let Some(label) = label
+        {
+            cmd::browser::await_last_act(app, &state, label).await;
+        }
+        let sent_at = epoch_ms_now().unsigned_abs();
+        let answer =
+            dispatch_browser_command(app, argv, pane, expected_revision, &mut dispatched).await;
+        let acted_on = match verb {
+            "open" => opened_browser_label(&answer.stdout),
+            _ if sets_off(verb) && dispatched != crate::browser_workspace::Dispatch::NotSent => {
+                label.map(String::as_str)
+            }
+            _ => None,
+        };
+        if let Some(label) = acted_on {
+            cmd::browser::note_act(label, sent_at);
+        }
+        answer
     };
     let (mut answer, answered) =
         match crate::browser_workspace::unless_taken(operation.as_ref(), dispatching).await {

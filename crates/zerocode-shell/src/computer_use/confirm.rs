@@ -158,6 +158,13 @@ pub fn enter_sends() -> bool {
     !RECORDED.try_with(|replays| *replays).unwrap_or(false)
 }
 
+/// Whether this browser step is a walk's or a recording's, not an agent's
+/// own.
+#[must_use]
+pub fn in_a_walk() -> bool {
+    RECORDED.try_with(|_| ()).is_ok()
+}
+
 /// What a browser press is told on such a walk: each kind held, with its
 /// words. `None` for every other press.
 #[must_use]

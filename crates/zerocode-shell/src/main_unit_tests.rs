@@ -34097,16 +34097,16 @@ mod browser_look_settle_pin {
             .await;
             began.elapsed().as_millis()
         }
-        let page = |now: u64, still: u64, asked: serde_json::Value| {
+        fn page(now: u64, still: u64, asked: serde_json::Value) -> serde_json::Value {
             json!({ "now": now, "born": 0, "loading": false, "still": still, "asked": asked })
-        };
-        assert_eq!(waited(move |now| page(now, 900, json!([]))).await, 0);
-        let comes = move |now: u64| page(now, 900, json!([[0, (now >= 400).then_some(400)]]));
+        }
+        assert_eq!(waited(|now| page(now, 900, json!([]))).await, 0);
+        let comes = |now| page(now, 900, json!([[0, (now >= 400).then_some(400)]]));
         assert_eq!(waited(comes).await, 450, "come, and drawn");
-        let never = move |now| page(now, 900, json!([[0, null]]));
+        let never = |now| page(now, 900, json!([[0, null]]));
         assert_eq!(waited(never).await, 3_000, "the wall");
-        assert_eq!(waited(move |now| page(now, 0, json!([]))).await, 200);
-        let landing = move |now: u64| {
+        assert_eq!(waited(|now| page(now, 0, json!([]))).await, 200);
+        let landing = |now| {
             let mut page = page(now, 900, json!([[90, null]]));
             page["born"] = 80.into();
             page["loading"] = (now < 700).into();

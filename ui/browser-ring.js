@@ -134,6 +134,16 @@
     if (over > 0) ring.splice(0, over);
   };
 
+  // When this document began, and what its scripts asked for that has not
+  // come yet, by the wall clock.
+  const born = Date.now();
+  const flying = new Set();
+  const flight = () => {
+    const one = { begin: Date.now() };
+    flying.add(one);
+    return one;
+  };
+
   // What the navigation itself said — the first line of any diagnosis.
   const navigation = (() => {
     try {
@@ -179,10 +189,12 @@
         // Malformed arguments are the original's to refuse.
       }
       const started = performance.now();
+      const asked = flight();
       const promise = Reflect.apply(target, receiver, args);
       try {
         promise.then(
           (response) => {
+            flying.delete(asked);
             push("network", {
               kind: "fetch", method, url,
               status: response.status, ok: response.ok,
@@ -190,6 +202,7 @@
             });
           },
           (error) => {
+            flying.delete(asked);
             push("network", {
               kind: "fetch", method, url,
               status: 0, ok: false,
@@ -224,7 +237,9 @@
       try {
         const opened = openings.get(receiver) || { method: "GET", url: "" };
         const started = performance.now();
+        const asked = flight();
         receiver.addEventListener("loadend", () => {
+          flying.delete(asked);
           const status = Number(receiver.status) || 0;
           push("network", {
             kind: "xhr", method: opened.method, url: opened.url,
@@ -312,7 +327,18 @@
     return { seq, last, more, document: documentFacts, entries };
   };
 
-  state.ring = Object.freeze({ caps: CAPS, document: documentFacts, take });
+  // What the page's scripts asked for since a moment of the wall clock, in
+  // order: when each was asked for, and when it came — a fetch by its headers
+  // — or null while it is on its way.
+  const going = (since) => ({
+    born,
+    asked: [
+      ...rings.network.filter((row) => row.kind === "fetch" || row.kind === "xhr").map((row) => [row.at - row.ms, row.at]),
+      ...[...flying].map((one) => [one.begin, null]),
+    ].filter(([begin]) => begin >= since).sort((one, other) => one[0] - other[0]),
+  });
+
+  state.ring = Object.freeze({ caps: CAPS, document: documentFacts, take, going });
   Object.defineProperty(window, key, {
     value: Object.seal(state),
     writable: false,

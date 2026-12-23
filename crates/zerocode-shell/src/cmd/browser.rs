@@ -4654,11 +4654,12 @@ return zcEncode({ ok: true, value: { method: "dom-point",
 // than trusting or copying a page's own judgment.
 
 use zerocode_core::agent_browser::{
-    AT_MS_KEY, BROWSER_BESIDE_CHARS, BROWSER_LISTENING, BROWSER_MARKABLE, BROWSER_PARSE_WAIT_MS,
-    BROWSER_PLAIN_SCAN_CAP, BROWSER_PLAIN_WORD_CAP, BROWSER_SETTLE_BUSY, BROWSER_SETTLE_MS,
-    BROWSER_SETTLE_QUIET_MS, BrowserFace, BrowserLookPin, BrowserMark, BrowserRemeasure,
-    BrowserRemeasureContext, Settle, SettleFacts, SettleWhy, look_still_holds, number_marks,
-    numbered_faces, settle_verdict, settle_wait_ms,
+    AT_MS_KEY, ArriveFacts, BROWSER_ARRIVE_MS, BROWSER_ARRIVE_STIR_MS, BROWSER_BESIDE_CHARS,
+    BROWSER_LISTENING, BROWSER_MARKABLE, BROWSER_PARSE_WAIT_MS, BROWSER_PLAIN_SCAN_CAP,
+    BROWSER_PLAIN_WORD_CAP, BROWSER_SETTLE_BUSY, BROWSER_SETTLE_MS, BROWSER_SETTLE_QUIET_MS,
+    BrowserFace, BrowserLookPin, BrowserMark, BrowserRemeasure, BrowserRemeasureContext, Settle,
+    SettleFacts, SettleWhy, look_still_holds, number_marks, numbered_faces, settle_verdict,
+    settle_wait_ms, still_coming,
 };
 use zerocode_core::computer_use_protocol::{cache, marks::NEAR_KEY};
 
@@ -6171,6 +6172,100 @@ pub(crate) fn held_refusal(label: &str) -> String {
 pub(crate) const BROWSER_SETTLE_BODY: &str = r#"
 return zcEncode({ ok: true, value: zcSettleFacts(zcSettleWatch(request.watch), request.busy, request.parseWait) });
 "#;
+
+/// The wait's page script: what the page says on one poll of what an act set
+/// off ([`ArriveFacts`]) — by its ring what its scripts asked for, by the
+/// settle's own watch how long its document has stood still. A page without
+/// a ring says it asked for nothing.
+const BROWSER_ARRIVE_BODY: &str = r#"
+const { born, asked } = window.__GUEST_STATE__?.ring?.going?.(request.since) || { born: 0, asked: [] };
+return zcEncode({ ok: true, value: { now: Date.now(), born, asked, loading: document.readyState === "loading",
+  still: Math.round(performance.now() - zcSettleWatch(request.watch).last) } });
+"#;
+
+/// When each tab's last act was sent, by the wall clock, until a look has
+/// waited out what it set off.
+fn last_acts() -> &'static std::sync::Mutex<std::collections::HashMap<String, u64>> {
+    static ACTS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, u64>>> =
+        std::sync::OnceLock::new();
+    ACTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Leave an act sent at `at` for the tab's next look to wait for.
+pub(crate) fn note_act(label: &str, at: u64) {
+    last_acts()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(label.to_string(), at);
+}
+
+/// When the act was sent that no look has waited out yet.
+pub(crate) fn last_act(label: &str) -> Option<u64> {
+    last_acts()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(label)
+        .copied()
+}
+
+/// The act sent at `at` was waited out. One sent meanwhile is the next look's.
+pub(crate) fn waited_for(label: &str, at: u64) {
+    last_acts()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .retain(|tab, act| tab != label || *act != at);
+}
+
+/// Stand until what the tab's last act set off has come, so that a look sent
+/// right behind the act reads what the act brought.
+pub(crate) async fn await_last_act(app: &AppHandle, state: &AppState, label: &str) {
+    let Some(since) = last_act(label) else { return };
+    let Ok(pane) = browser_pane_of(app, state, label) else {
+        return;
+    };
+    let script = automation_script(
+        &serde_json::json!({ "since": since, "watch": settle_watch() }),
+        &browser_guest_script(&format!("{BROWSER_OBSERVE_HELPERS}\n{BROWSER_ARRIVE_BODY}")),
+    );
+    arrive_with(since, |left| page_json(&pane, script.clone(), left)).await;
+    waited_for(label, since);
+}
+
+/// That wait, by what `poll` reads of the page: until nothing the act set off
+/// is still coming ([`still_coming`]) and the page stands still — or, where it
+/// only keeps moving, a little longer ([`BROWSER_ARRIVE_STIR_MS`]) — and never
+/// past [`BROWSER_ARRIVE_MS`]. A page that does not answer, or is gone, is the
+/// look's own to say.
+pub(crate) async fn arrive_with<P, F>(since: u64, mut poll: P)
+where
+    P: FnMut(Duration) -> F,
+    F: std::future::Future<Output = Result<serde_json::Value, String>>,
+{
+    let wall = Duration::from_millis(BROWSER_ARRIVE_MS);
+    let began = tokio::time::Instant::now();
+    let left = || wall.saturating_sub(began.elapsed());
+    let mut came: Option<tokio::time::Instant> = None;
+    while !left().is_zero() {
+        let facts = poll(left()).await.and_then(page_value);
+        let Some(facts) = facts
+            .ok()
+            .and_then(|value| serde_json::from_value::<ArriveFacts>(value).ok())
+        else {
+            return;
+        };
+        let mut wait = BROWSER_SETTLE_QUIET_MS;
+        if still_coming(&facts, since) {
+            came = None;
+        } else {
+            let stirred = came.get_or_insert_with(tokio::time::Instant::now).elapsed();
+            wait = wait.saturating_sub(facts.still);
+            if wait == 0 || stirred >= Duration::from_millis(BROWSER_ARRIVE_STIR_MS) {
+                return;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(wait).min(left())).await;
+    }
+}
 
 /// The page-side helpers a look, a re-measure, a settle and a press by number
 /// share (t-6721): the document's epoch, a field's value digest, and the

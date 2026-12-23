@@ -164,6 +164,22 @@ pub fn observes(verb: &str) -> bool {
     matches!(verb, "read" | "marks" | "fields" | "screenshot")
 }
 
+/// Whether a verb can set its page off — to another page, or to ask for
+/// something it then shows — so that the tab's next look waits for that
+/// ([`still_coming`]). A scroll, an upload and an eval are not waited for:
+/// what waiting costs and brings after those is not measured.
+#[must_use]
+pub fn sets_off(verb: &str) -> bool {
+    matches!(verb, "click" | "type" | "press" | "fill" | "goto")
+}
+
+/// Whether a verb reads its page as it stands, so that it waits for what the
+/// tab's last act set off.
+#[must_use]
+pub fn waits_for_act(verb: &str) -> bool {
+    observes(verb) || verb == "find"
+}
+
 /// Form writes in a saved procedure need a current form observation after
 /// a preceding press, even when the recording kept no `fields` line.
 #[must_use]
@@ -1937,6 +1953,57 @@ fn still_for(facts: &SettleFacts, since: f64) -> f64 {
 #[allow(clippy::cast_precision_loss)]
 fn quiet_ms() -> f64 {
     BROWSER_SETTLE_QUIET_MS as f64
+}
+
+/// What a page asks for this soon after an act, the act set off
+/// ([`still_coming`]).
+pub const BROWSER_ARRIVE_WAVE_MS: u64 = 300;
+/// And what it asks for this soon after one of those came.
+pub const BROWSER_ARRIVE_CHAIN_MS: u64 = 100;
+/// A page that only keeps moving, with nothing on its way, is read after this.
+pub const BROWSER_ARRIVE_STIR_MS: u64 = 200;
+/// The most the first look after an act waits for what the act set off. With
+/// these four, over 83 recorded presses and searches on public pages, what was
+/// to show stood there when the wait ended in 57 of 74 — against 37 with no
+/// wait — for a median of 141 ms.
+pub const BROWSER_ARRIVE_MS: u64 = 3_000;
+
+/// What a page says on one poll of that wait, in milliseconds on the
+/// machine's own clock: the time, when its document began, whether that is
+/// still being parsed, how long it has stood still, and what its scripts
+/// asked for since the act, in order — when each was asked for, and when it
+/// came: none while it is on its way.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ArriveFacts {
+    pub now: u64,
+    pub born: u64,
+    pub loading: bool,
+    pub still: u64,
+    pub asked: Vec<(u64, Option<u64>)>,
+}
+
+/// Whether something an act made at `since` set off is still on its way: the
+/// page it went to, until that is parsed, or what the page it was made in
+/// asked for — and a moment more, for the page to draw it.
+#[must_use]
+pub fn still_coming(facts: &ArriveFacts, since: u64) -> bool {
+    if facts.loading {
+        return true;
+    }
+    if facts.born > since {
+        return false;
+    }
+    let mut came: Vec<u64> = Vec::new();
+    for &(asked, end) in &facts.asked {
+        let heels = |end: &u64| *end <= asked && asked - *end <= BROWSER_ARRIVE_CHAIN_MS;
+        if asked > since + BROWSER_ARRIVE_WAVE_MS && !came.iter().any(heels) {
+            continue;
+        }
+        let Some(end) = end else { return true };
+        came.push(end);
+    }
+    came.iter()
+        .any(|end| facts.now.saturating_sub(*end) < BROWSER_SETTLE_QUIET_MS)
 }
 
 /// What a look knew about one mark beyond its face: the document it was
