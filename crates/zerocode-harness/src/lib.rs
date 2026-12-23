@@ -69,17 +69,12 @@ pub const JSONRPC_VERSION: &str = "2.0";
 
 /// Method names, spelled exactly as the server dispatches them.
 pub mod method {
-    pub const CREATE: &str = "session.create";
     pub const LIST: &str = "session.list";
-    pub const LOAD: &str = "session.load";
     pub const INFO: &str = "session.info";
-    pub const CLOSE: &str = "session.close";
     pub const RUN_TURN: &str = "session.run_turn";
-    pub const RUN_TURN_DETACHED: &str = "session.run_turn_detached";
     pub const SUBSCRIBE: &str = "session.subscribe";
     pub const UNSUBSCRIBE: &str = "session.unsubscribe";
     pub const STEER: &str = "session.steer";
-    pub const ROSTER: &str = "session.roster";
     pub const CANCEL_TURN: &str = "session.cancel_turn";
     pub const PERMISSION_RESPOND: &str = "permission.respond";
     pub const QUESTION_RESPOND: &str = "question.respond";
