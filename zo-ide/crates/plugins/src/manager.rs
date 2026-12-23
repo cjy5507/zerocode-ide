@@ -120,11 +120,6 @@ impl PluginManager {
     }
 
     #[must_use]
-    pub fn bundled_root() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("bundled")
-    }
-
-    #[must_use]
     pub fn install_root(&self) -> PathBuf {
         self.config
             .install_root
@@ -211,11 +206,18 @@ impl PluginManager {
         Ok(self.build_registry_report(discovery))
     }
 
-    fn bundled_source_root(&self) -> PathBuf {
+    /// The plugin folders under the root the settings name
+    /// (`plugins.bundledRoot`), or none when they name none.
+    ///
+    /// There is no root to fall back on. It used to be the folder this crate
+    /// was built from, which for a release lies under `/private/tmp`: gone
+    /// after the build, and open to every user of a machine, while a bundled
+    /// plugin may be on by default and run commands when zo starts.
+    fn bundled_plugin_dirs(&self) -> Result<Vec<PathBuf>, PluginError> {
         self.config
             .bundled_root
-            .clone()
-            .unwrap_or_else(Self::bundled_root)
+            .as_deref()
+            .map_or_else(|| Ok(Vec::new()), discover_plugin_dirs)
     }
 
     fn discover_bundled_plugins_read_only(
@@ -223,7 +225,7 @@ impl PluginManager {
     ) -> Result<(PluginDiscovery, BTreeSet<String>), PluginError> {
         let mut discovery = PluginDiscovery::default();
         let mut bundled_ids = BTreeSet::new();
-        for source_root in discover_plugin_dirs(&self.bundled_source_root())? {
+        for source_root in self.bundled_plugin_dirs()? {
             let source = source_root.display().to_string();
             let plugin = load_plugin_definition(
                 &source_root,
@@ -728,11 +730,10 @@ impl PluginManager {
     /// time publishes nothing, logs that, and the trees already published are
     /// read as they are.
     fn sync_bundled_plugins_within(&self, wait: Duration) -> Result<BundledSync, PluginError> {
-        let bundled_root = self.bundled_source_root();
         let install_root = self.install_root();
         prune_stale_staging(&install_root);
         let mut bundled = Vec::new();
-        for source_root in discover_plugin_dirs(&bundled_root)? {
+        for source_root in self.bundled_plugin_dirs()? {
             let manifest = load_plugin_from_directory(&source_root)?;
             let plugin_id = plugin_id(&manifest.name, BUNDLED_MARKETPLACE);
             let install_path = install_root.join(sanitize_plugin_id(&plugin_id));
