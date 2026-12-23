@@ -864,7 +864,7 @@ pub(crate) fn page_failure(reply: &serde_json::Value) -> String {
             );
             if unread {
                 return format!(
-                    "「{said}」 단추는 {kind} 누름이라 앞 행동 뒤의 화면을 보지 않고는 누르지 않습니다 — 화면을 보고 맞으면 이 누름만 다시 보내세요"
+                    "「{said}」 단추는 {kind} 누름이라 앞 행동 뒤의 화면을 보기 전에는 누르지 않습니다(같은 명령 안에서 읽은 것은 아직 본 것이 아닙니다) — 화면을 보고 맞으면 이 누름만 따로 보내세요"
                 );
             }
             return format!(
@@ -6364,39 +6364,66 @@ impl Unread {
     }
 }
 
-/// Each tab's last act, until a look has waited out what it set off, and what
-/// stands unread by then.
-fn last_acts() -> &'static std::sync::Mutex<std::collections::HashMap<String, (Act, Unread)>> {
-    static ACTS: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<String, (Act, Unread)>>,
-    > = std::sync::OnceLock::new();
+/// The acts done on a tab since its agent read its page.
+#[derive(Clone, Copy)]
+struct Acts {
+    /// The last of them, until a look has waited out what it set off.
+    last: Option<Act>,
+    unread: Unread,
+    /// When an answer last showed its agent the page behind them.
+    shown: Option<tokio::time::Instant>,
+}
+
+/// Each tab's.
+fn acts_on_tabs() -> std::sync::MutexGuard<'static, std::collections::HashMap<String, Acts>> {
+    static ACTS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, Acts>>> =
+        std::sync::OnceLock::new();
     ACTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Leave an act for the tab's next look to wait for.
 pub(crate) fn note_act(label: &str, act: Act, unread: Unread) {
-    last_acts()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(label.to_string(), (act, unread));
+    let acts = Acts {
+        last: Some(act),
+        unread,
+        shown: None,
+    };
+    acts_on_tabs().insert(label.to_string(), acts);
 }
 
-fn noted(label: &str) -> Option<(Act, Unread)> {
-    last_acts()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(label)
-        .copied()
+fn noted(label: &str) -> Option<Acts> {
+    acts_on_tabs().get(label).copied()
 }
 
 /// The act that no look has waited out yet.
 pub(crate) fn last_act(label: &str) -> Option<Act> {
-    noted(label).map(|(act, _)| act)
+    noted(label)?.last
 }
 
-/// What stands unread on the tab; `None` once a look has read it.
+/// What stands unread on the tab; `None` once its agent was shown the page.
 pub(crate) fn unread_since(label: &str) -> Option<Unread> {
-    noted(label).map(|(_, unread)| unread)
+    noted(label)
+        .filter(|acts| acts.shown.is_none())
+        .map(|acts| acts.unread)
+}
+
+/// A command that comes this soon after an answer was written before that
+/// answer was read, as the next of its line is: of 25,675 turns the quickest
+/// began 0.80 s after the answer it goes on from (seven models, 14 days of
+/// records, 2026-12-23).
+pub(crate) const BROWSER_SAME_LINE: Duration = Duration::from_millis(700);
+
+/// What the command coming now was written without having read: what stands
+/// unread, or was shown so short a time ago that it stands in the same line.
+pub(crate) fn unseen_since(label: &str) -> Option<Unread> {
+    noted(label)
+        .filter(|acts| {
+            acts.shown
+                .is_none_or(|shown| shown.elapsed() < BROWSER_SAME_LINE)
+        })
+        .map(|acts| acts.unread)
 }
 
 /// The most an act waits for the page the act before it may be bringing: with
@@ -6405,10 +6432,21 @@ pub(crate) const BROWSER_TURN_WAIT: Duration = Duration::from_secs(2);
 
 /// `act` was waited out. One sent meanwhile is the next look's.
 pub(crate) fn waited_for(label: &str, act: Act) {
-    last_acts()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .retain(|tab, (last, _)| tab != label || *last != act);
+    if let Some(acts) = acts_on_tabs().get_mut(label)
+        && acts.last == Some(act)
+    {
+        acts.last = None;
+    }
+}
+
+/// An answer shows the tab's agent its page: the one its last act brought, or
+/// one from before it where that act was sent while the look stood.
+pub(crate) fn shown(label: &str) {
+    if let Some(acts) = acts_on_tabs().get_mut(label)
+        && acts.last.is_none()
+    {
+        acts.shown = Some(tokio::time::Instant::now());
+    }
 }
 
 /// Stand until what the tab's last act set off has come, so that a look sent

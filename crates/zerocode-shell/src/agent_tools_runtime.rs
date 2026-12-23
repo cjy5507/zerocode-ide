@@ -10934,6 +10934,11 @@ pub(super) fn found_answer(
     }
 }
 
+tokio::task_local! {
+    /// The door's own look, whose answer its agent is not shown.
+    static OWN_LOOK: ();
+}
+
 /// The look a press by words (`click --text`) stands on, made by the door's
 /// own `marks` where the tab stands as its agent left it (`admits_a_name`):
 /// its agent sends one command, and the press is admitted against that look
@@ -10951,8 +10956,9 @@ async fn look_for_name(
         Err(error) => return Some(door_refused(argv, &error)),
     };
     let look = ["marks".to_string(), argv[1].clone()];
-    let looked = Box::pin(answer_browser_command(
-        app, &look, pane, revision, &mut None,
+    let looked = Box::pin(OWN_LOOK.scope(
+        (),
+        answer_browser_command(app, &look, pane, revision, &mut None),
     ))
     .await;
     (looked.exit_code != 0).then_some(looked)
@@ -11079,12 +11085,15 @@ pub(super) async fn answer_browser_command(
             Ok(None) => {}
         }
     }
-    // An agent's act behind one whose page it has not read since: a chain
-    // (`a && b && read`). Asked here, as the look below waits that act out.
+    // An agent's act behind one whose page no answer has shown it since: a
+    // chain (`a && b && read`). One shown in the same line is not read yet:
+    // asked as the command comes, by the clock.
     let began = tokio::time::Instant::now();
-    let chained = label
-        .filter(|_| zerocode_core::agent_browser::acts(verb) && computer_use::confirm::agents_own())
-        .and_then(|label| cmd::browser::unread_since(label));
+    let acts_on = label.filter(|_| {
+        zerocode_core::agent_browser::acts(verb) && computer_use::confirm::agents_own()
+    });
+    let chained = acts_on.and_then(|label| cmd::browser::unread_since(label));
+    let unseen = acts_on.and_then(|label| cmd::browser::unseen_since(label));
     if zerocode_core::agent_browser::presses_by_name(argv)
         && let Some(refused) = look_for_name(app, argv, pane, expected_revision).await
     {
@@ -11171,7 +11180,7 @@ pub(super) async fn answer_browser_command(
         }
         let sent_at = epoch_ms_now().unsigned_abs();
         let answer = computer_use::confirm::behind_unread(
-            chained.filter(|_| matches!(verb, "click" | "press")),
+            unseen.filter(|_| matches!(verb, "click" | "press")),
             dispatch_browser_command(app, argv, pane, expected_revision, &mut dispatched),
         )
         .await;
@@ -11189,7 +11198,7 @@ pub(super) async fn answer_browser_command(
                 "fill" => epoch_ms_now().unsigned_abs(),
                 _ => sent_at,
             };
-            let unread = cmd::browser::Unread::after(verb, chained);
+            let unread = cmd::browser::Unread::after(verb, unseen);
             cmd::browser::note_act(label, (sent_at, done_at), unread);
         }
         answer
@@ -11243,6 +11252,14 @@ pub(super) async fn answer_browser_command(
     }
     if let Some(operation) = actor_operation {
         operation.settle(dispatched);
+    }
+    let told = computer_use::confirm::agents_own() && OWN_LOOK.try_with(|()| ()).is_err();
+    if told
+        && answer.exit_code == 0
+        && zerocode_core::agent_browser::observes(verb)
+        && let Some(label) = label
+    {
+        cmd::browser::shown(label);
     }
     // Refused with nothing sent, it stops its chain, and the read at the end is
     // never sent: the page is shown here. An answer asked for as JSON stays one.
