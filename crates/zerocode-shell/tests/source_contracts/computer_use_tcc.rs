@@ -28,6 +28,18 @@ fn shipped(name: &str) -> String {
         .map_or(source.clone(), |(code, _)| code.to_string())
 }
 
+/// A release is compiled in a folder that is gone once it is built and that any
+/// user of the machine can make again: the helper that sees the screen and
+/// moves the pointer is looked for there by a debug window alone.
+#[test]
+fn a_release_never_looks_for_its_helper_in_the_folder_it_was_built_in() {
+    let code = strip_rust_comments(&shipped("computer_use/macos.rs"));
+    let finds = block_after(&code, "fn helper_app_path()");
+    assert_eq!(code.matches("CARGO_MANIFEST_DIR").count(), 1);
+    let debug = block_after(finds, "#[cfg(all(debug_assertions, not(test)))]");
+    assert!(debug.contains("CARGO_MANIFEST_DIR"), "{finds}");
+}
+
 fn wire(value: impl serde::Serialize) -> String {
     serde_json::to_value(value)
         .expect("a wire word")
