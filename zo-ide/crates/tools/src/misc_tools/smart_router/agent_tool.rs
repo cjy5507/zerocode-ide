@@ -55,7 +55,7 @@ use super::shadow_ledger::{append_shadow_row, shadow_ledger_path, SHADOW_LEDGER_
 pub const AGENT_TOOL_FILE: &str = AGENT_TOOL.ledger;
 
 /// Outcome of a row whose judgment answered and checked out: the door's
-/// word, which every Jev counter and the hedge rule's sample read.
+/// word, which every Jev counter reads.
 pub const AGENT_TOOL_OUTCOME_ANSWERED: &str = zerocode_core::jev::door::ANSWERED_OUTCOME;
 
 /// The wall one question holds the caller — the use table's number.
@@ -666,14 +666,6 @@ pub struct AgentToolRow {
     pub chosen: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confidence: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none", rename = "hedgeDelayMs")]
-    pub hedge_delay_ms: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none", rename = "hedgeFired")]
-    pub hedge_fired: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none", rename = "hedgeWon")]
-    pub hedge_won: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none", rename = "loserMs")]
-    pub loser_ms: Option<u64>,
     /// What the server said beside a refusal (t-58193).
     #[serde(flatten)]
     pub server_said: jev_gate::ServerSaid,
@@ -708,10 +700,6 @@ impl AgentToolRow {
             rejected: None,
             chosen: None,
             confidence: None,
-            hedge_delay_ms: None,
-            hedge_fired: None,
-            hedge_won: None,
-            loser_ms: None,
             server_said: jev_gate::ServerSaid::default(),
         }
     }
@@ -763,7 +751,7 @@ pub fn decide_with_media(
     };
     let acting = mode.applies();
     let (mut row, answer, asked) =
-        api::sync_bridge::run_blocking(judge(cwd, caller, question, attachments, acting));
+        api::sync_bridge::run_blocking(judge(cwd, caller, question, attachments));
     let answered = row.outcome == AGENT_TOOL_OUTCOME_ANSWERED;
     row.route_use = if !answered {
         ROUTE_USE_FALLBACK.to_string()
@@ -814,7 +802,6 @@ async fn judge(
     caller: JevCaller,
     question: &JevQuestion,
     attachments: &[Value],
-    acting: bool,
 ) -> (AgentToolRow, Option<JevAnswer>, String) {
     let askings = requests_of(question);
     let cwd_owned = cwd.to_path_buf();
@@ -829,8 +816,7 @@ async fn judge(
     let gate = jev_gate::GateClient::open().await;
     // Every request at once: a score's shards are independent requests over
     // disjoint items, and the caller waits for the slowest either way.
-    let asked =
-        askings.iter().map(|asking| ask_one(&door, gate.as_option(), asking, attachments, acting));
+    let asked = askings.iter().map(|asking| ask_one(&door, gate.as_option(), asking, attachments));
     let replies = futures_util::future::join_all(asked).await;
     let (mut row, answer) = fold(caller, question, &askings, replies);
     gate.override_refusal(&mut row.outcome);
@@ -863,7 +849,6 @@ async fn ask_one(
     client: Option<&SystemOneClient>,
     asking: &Asking,
     attachments: &[Value],
-    acting: bool,
 ) -> Reply {
     let refused = |outcome: String| Reply {
         read: Err(Refusal { outcome, rejected: None }),
@@ -892,11 +877,7 @@ async fn ask_one(
         }
     };
     let withheld = u32::try_from(cleared.withheld_lines()).unwrap_or(u32::MAX);
-    // A hedge buys an answer inside a wall, and only an acting question is
-    // waited on inside one: a recorded answer nobody receives is not worth a
-    // second copy of the person's money.
-    let hedge = door.hedge_now(&AGENT_TOOL, AGENT_TOOL_DEADLINE, acting);
-    let call = jev_gate::send(client, cleared, AGENT_TOOL_DEADLINE, hedge).await;
+    let call = jev_gate::send(client, cleared, AGENT_TOOL_DEADLINE).await;
     let read = match &call.outcome {
         Ok(response) => read_reply(asking, response),
         Err(failure) => Err(Refusal { outcome: failure.ledger_token(), rejected: None }),
@@ -1042,12 +1023,6 @@ fn fold(
             if let Ok(response) = &call.outcome {
                 input_tokens += response.usage.input_tokens;
                 row.model.get_or_insert_with(|| response.model.clone());
-            }
-            if let Some(ran) = call.hedge.filter(|_| row.hedge_fired.is_none()) {
-                row.hedge_delay_ms = Some(jev_gate::millis(ran.delay));
-                row.hedge_fired = Some(true);
-                row.hedge_won = Some(ran.won);
-                row.loser_ms = ran.loser_ms;
             }
         }
         match reply.read {

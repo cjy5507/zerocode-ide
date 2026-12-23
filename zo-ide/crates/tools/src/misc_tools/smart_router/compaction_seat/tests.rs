@@ -140,11 +140,11 @@ fn reply(answers: &serde_json::Map<String, serde_json::Value>) -> String {
     .to_string()
 }
 
-fn judged(base_url: &str, ask: &CompactionAsk, acting: bool) -> (CompactionRow, Vec<usize>) {
+fn judged(base_url: &str, ask: &CompactionAsk) -> (CompactionRow, Vec<usize>) {
     let home = tempfile::tempdir().expect("a config home");
     let client = SystemOneClient::new(base_url, "test-key");
     let door = door(home.path());
-    api::sync_bridge::run_blocking(judge(&door, Some(&client), ask, acting))
+    api::sync_bridge::run_blocking(judge(&door, Some(&client), ask))
 }
 
 #[test]
@@ -177,7 +177,7 @@ fn a_keyless_ask_is_refused_at_the_door_and_keeps_every_block() {
     let (ask, _) = ask_of(&session);
     let home = tempfile::tempdir().expect("a config home");
     let door = door(home.path());
-    let (row, dropped) = api::sync_bridge::run_blocking(judge(&door, None, &ask, true));
+    let (row, dropped) = api::sync_bridge::run_blocking(judge(&door, None, &ask));
     assert_eq!(row.outcome, Refused::NoKey.token());
     assert!(dropped.is_empty());
     assert_eq!((row.candidates, row.shards, row.shards_answered, row.requests), (3, 1, 0, 0));
@@ -196,7 +196,7 @@ fn an_answered_shard_drops_only_past_the_lean_and_the_row_counts_it() {
     answers.insert("b1".to_string(), answer(COMPACTION_KEEP, 0.2));
     answers.insert("b2".to_string(), answer(COMPACTION_DROP, 0.55));
     let mock = Mock::serving(200, reply(&answers));
-    let (row, dropped) = judged(&mock.base_url, &ask, false);
+    let (row, dropped) = judged(&mock.base_url, &ask);
 
     assert_eq!(row.outcome, COMPACTION_OUTCOME_ANSWERED, "{row:?}");
     assert_eq!(dropped, vec![0], "b0 past the lean, b2 under it, b1 kept");
@@ -239,7 +239,7 @@ fn a_reply_that_breaks_the_contract_is_a_schema_row_that_keeps_every_block() {
     answers.insert("b0".to_string(), answer(COMPACTION_DROP, 0.9));
     answers.insert("b9".to_string(), answer(COMPACTION_DROP, 0.9));
     let mock = Mock::serving(200, reply(&answers));
-    let (row, dropped) = judged(&mock.base_url, &ask, true);
+    let (row, dropped) = judged(&mock.base_url, &ask);
     assert_eq!(row.outcome, api::SystemOneFailure::Schema.ledger_token());
     assert_eq!(row.rejected.as_deref(), Some("unknown_answer"));
     assert_eq!(row.rejected_at, None);
@@ -255,7 +255,7 @@ fn a_silent_wire_misses_the_wall_and_keeps_every_block() {
     let (ask, _) = ask_of(&session);
     let mock = Mock::silent();
     let started = std::time::Instant::now();
-    let (row, dropped) = judged(&mock.base_url, &ask, true);
+    let (row, dropped) = judged(&mock.base_url, &ask);
     assert_eq!(row.outcome, api::SystemOneFailure::Timeout.ledger_token(), "{row:?}");
     assert!(dropped.is_empty());
     assert!(
@@ -635,7 +635,7 @@ fn the_compactions_this_machine_would_have_made() {
             let Some(ask) = ask_for(&at_cut, &plan, MICROCOMPACT_MIN_OUTPUT_BYTES, "replay") else {
                 continue;
             };
-            let (row, dropped) = api::sync_bridge::run_blocking(judge(&door, Some(&client), &ask, false));
+            let (row, dropped) = api::sync_bridge::run_blocking(judge(&door, Some(&client), &ask));
             *outcomes.entry(row.outcome.clone()).or_default() += 1;
             walls.push(row.elapsed_ms);
             input_tokens += row.input_tokens.unwrap_or(0);

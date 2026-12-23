@@ -100,7 +100,6 @@ tools-test:
     macos beside "builds the game-state probe with swiftc and the helper's Core sources" tools/game-state-probe/test_probe.py; \
     t tools/tests/test_decision_shadow_summary.py; \
     t tools/tests/test_jev_token_diet_baseline.py; \
-    t tools/tests/test_hedge_replay_seed.py; \
     t tools/tests/test_summon_replay_seed.py; \
     t tools/tests/test_summon_difficulty_replay_seed.py; \
     t tools/tests/test_compaction_replay_seed.py; \

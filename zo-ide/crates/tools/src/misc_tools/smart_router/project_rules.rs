@@ -152,7 +152,7 @@ async fn check(workspace: PathBuf, recipient: String, turn_id: String, book: Boo
                 let cleared = cleared.with_review_origin("zo/session", &recipient);
                 row["redactedLines"] = json!(cleared.withheld_lines());
                 let call = jev_gate::send(client, cleared,
-                    Duration::from_millis(rules::REQUEST_DEADLINE_MS), None).await;
+                    Duration::from_millis(rules::REQUEST_DEADLINE_MS)).await;
                 row["requests"] = json!(call.requests);
                 row["retries"] = json!(call.retries);
                 row["elapsedMs"] = json!(jev_gate::millis(call.elapsed));

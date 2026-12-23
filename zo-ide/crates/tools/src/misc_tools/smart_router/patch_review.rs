@@ -28,9 +28,6 @@
 //!
 //! A review the door refuses, that fails, misses the wall or breaks the
 //! contract is `unavailable`, and the result reads as it did without the seat.
-//! No second copy is ever sent (no hedge): a miss costs the edit nothing, so
-//! there is nothing a second request would buy that is worth the person's
-//! money.
 //!
 //! # The label is hindsight
 //!
@@ -397,7 +394,7 @@ pub(super) async fn judge(
         door.model(),
         cleared.bytes(),
     ));
-    let call = jev_gate::send(client, cleared, PATCH_REVIEW_DEADLINE, None).await;
+    let call = jev_gate::send(client, cleared, PATCH_REVIEW_DEADLINE).await;
     row.requests = call.requests;
     row.retries = call.retries;
     row.elapsed_ms = jev_gate::millis(call.elapsed);

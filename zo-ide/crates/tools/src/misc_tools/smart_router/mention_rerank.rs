@@ -783,10 +783,7 @@ pub(super) async fn judge(
         }
     };
     let withheld = u32::try_from(cleared.withheld_lines()).unwrap_or(u32::MAX);
-    // No hedge: nothing waits on this seat, so a second copy would buy an
-    // answer inside a wall nobody is standing at — the person's money for
-    // nothing, at a seat asked on every keystroke.
-    let call = jev_gate::send(client, cleared, MENTION_RERANK_DEADLINE, None).await;
+    let call = jev_gate::send(client, cleared, MENTION_RERANK_DEADLINE).await;
     let (mut row, order) = match &call.outcome {
         Ok(response) => {
             let answers = Value::Object(

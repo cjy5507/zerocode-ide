@@ -34,12 +34,6 @@
 //! The memo is asked after consent and the switch, never before: a memo hit
 //! is still the person's words being judged, and a workspace they withdrew
 //! consent from is answered by nothing, remembered or not.
-//!
-//! A judgment asked twice meets the fourth question twice. The second request
-//! ([`super::hedge`]) carries the bytes the door already cleared, so consent,
-//! the switch and the key have been answered for it; what has not is the day's
-//! budget, and [`count_a_hedge`] asks that one before the second request may
-//! leave.
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -86,8 +80,7 @@ pub const WIRE_MODEL_KEY: &str = "model";
 
 /// What a ledger row's `outcome` says when an answer arrived and passed the
 /// use's own checks. Every Jev ledger spells it this way, and one word is what
-/// lets a reader of somebody else's ledger — the hedge rule's sample of past
-/// latencies ([`super::hedge`]) — know an answer from a wall.
+/// lets a reader of somebody else's ledger know an answer from a wall.
 pub const ANSWERED_OUTCOME: &str = "answered";
 
 /// What a withheld line reads as in what is sent.
@@ -799,24 +792,6 @@ pub fn pass_remembering(
         return Ok(Passed { cleared, memo });
     }
     take_a_place(settings, requests).map(|()| Passed { cleared, memo })
-}
-
-/// Take the day's place for a second request of a judgment already cleared —
-/// the hedge [`super::hedge::plan`] names, whose whole cost is that one extra
-/// request.
-///
-/// A hedge is not a second judgment: the door has already asked its four
-/// questions of these same bytes, and the only one that can answer
-/// differently for the second copy is the budget, because the second copy is
-/// the person's money spent twice. So this asks that one question, with the
-/// same primitive [`pass`] counts with, and a hedge it refuses must not be
-/// sent. Count first, send second: a hedge counted after it left is a budget
-/// that learns of the spending too late to stop it.
-///
-/// # Errors
-/// [`Refused::Budget`] when the day has no place left for it.
-pub fn count_a_hedge(settings: &JevSettings, requests: &Path) -> Result<(), Refused> {
-    take_a_place(settings, requests)
 }
 
 /// A person's decision's two hours (t-62170): the file its own requests are

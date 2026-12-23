@@ -119,11 +119,8 @@ impl Mock {
     }
 
     /// A port whose first answer is `delay` late and whose later answers
-    /// come at once — one judgment slow on the wire, its second copy not.
-    ///
-    /// Each connection is answered on its own thread, because a hedge
-    /// holds two of them open at the same moment and a server that
-    /// answered them in turn would be measuring itself.
+    /// come at once. Each connection is answered on its own thread, so a
+    /// request behind a slow one is not measured by the wait for it.
     pub(super) fn slow_first(delay: Duration, body: String) -> Self {
         let Bound { listener, base_url, addr, requests, stop } = Self::bind();
         let recorder = Arc::clone(&requests);

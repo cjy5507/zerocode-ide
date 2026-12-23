@@ -229,7 +229,7 @@ async fn ask(door: &JevDoor, client: &SystemOneClient, task: &Task, second: bool
     let Some(cleared) = body.and_then(|body| door.pass(row, true, body).ok()) else {
         return Answer { outcome: "refused".to_string(), ..Answer::default() };
     };
-    let call = jev_gate::send(client, cleared, REPLAY_WALL, None).await;
+    let call = jev_gate::send(client, cleared, REPLAY_WALL).await;
     let said = jev_gate::ServerSaid::of(&call);
     let elapsed_ms = jev_gate::millis(call.elapsed);
     let mut answer = Answer { elapsed_ms, said, ..Answer::default() };

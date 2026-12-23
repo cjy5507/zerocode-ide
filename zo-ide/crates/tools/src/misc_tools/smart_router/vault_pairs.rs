@@ -252,7 +252,7 @@ pub async fn judge_vault_pairs(graph: &VaultGraph, vault: &Path, limit: usize, n
                 row.redacted_lines = u32::try_from(cleared.withheld_lines()).unwrap_or(u32::MAX);
                 row.request_digest = Some(digest_of(VAULT_PAIRS.id, VAULT_PAIR_RUBRIC_VERSION, door.model(), cleared.bytes()));
                 report.asked += 1;
-                let call = jev_gate::send(client, cleared, Duration::from_millis(VAULT_PAIR_DEADLINE_MS), None).await;
+                let call = jev_gate::send(client, cleared, Duration::from_millis(VAULT_PAIR_DEADLINE_MS)).await;
                 row.elapsed_ms = jev_gate::millis(call.elapsed);
                 row.requests = call.requests;
                 row.server_said = jev_gate::ServerSaid::of(&call);

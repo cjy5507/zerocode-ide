@@ -36,7 +36,6 @@ pub mod custom;
 pub mod door;
 pub mod erase;
 pub mod file_pick;
-pub mod hedge;
 pub mod journal;
 pub mod learning;
 pub mod memo;
@@ -3319,8 +3318,7 @@ pub const BRANCHING_AGREEMENT_FLOOR_PERMILLE: u16 = 800;
 /// in turn, reads the screen each one leads to, puts the device back, and
 /// asks Jev which RESULT is the closest to the goal — the candidate it names
 /// is the one pressed for real. jevable's "Mario Never Dies" idea, on the
-/// state rather than on the request: the hedge (`crate::jev::hedge`) copies a
-/// question, this copies a world.
+/// state rather than on the request.
 ///
 /// It has a seat of its own and not a flag on the emulator row because it
 /// sends what that row never does — the screens a press LED TO, which a

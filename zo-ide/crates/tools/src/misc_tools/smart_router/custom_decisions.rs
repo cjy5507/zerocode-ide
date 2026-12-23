@@ -415,7 +415,7 @@ async fn judged(
         }
     };
     row.row.redacted_lines = u32::try_from(cleared.withheld_lines()).unwrap_or(u32::MAX);
-    let call = jev_gate::send(client, cleared, deadline_at(asked.definition.at), None).await;
+    let call = jev_gate::send(client, cleared, deadline_at(asked.definition.at)).await;
     row.row.requests = call.requests;
     row.row.retries = call.retries;
     row.row.elapsed_ms = jev_gate::millis(call.elapsed);

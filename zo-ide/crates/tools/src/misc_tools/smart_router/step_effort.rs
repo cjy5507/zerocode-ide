@@ -339,7 +339,7 @@ async fn judge_step(
         }
     };
     let withheld = u32::try_from(cleared.withheld_lines()).unwrap_or(u32::MAX);
-    let call = jev_gate::send(client, cleared, STEP_JUDGMENT_DEADLINE, None).await;
+    let call = jev_gate::send(client, cleared, STEP_JUDGMENT_DEADLINE).await;
     let judged = match &call.outcome {
         Err(failure) => Err(*failure),
         Ok(response) => runtime::validate_decision(response)

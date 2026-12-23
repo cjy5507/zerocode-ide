@@ -211,7 +211,7 @@ async fn score_candidates(
         cleared.bytes(),
     ));
     let deadline = Duration::from_millis(FILE_PICK_APPLY_DEADLINE_MS);
-    let call = jev_gate::send(client, cleared, deadline, None).await;
+    let call = jev_gate::send(client, cleared, deadline).await;
     row.requests = call.requests;
     row.retries = call.retries;
     row.elapsed_ms = jev_gate::millis(call.elapsed);

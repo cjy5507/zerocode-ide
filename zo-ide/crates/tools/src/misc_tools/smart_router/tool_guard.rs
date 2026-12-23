@@ -300,7 +300,7 @@ pub(super) async fn ask(
     asked.redacted_lines = u32::try_from(cleared.withheld_lines()).unwrap_or(u32::MAX);
     asked.request_bytes = Some(cleared.bytes().len());
     asked.request_digest = Some(digest_of(seat.id, rubric_version, door.model(), cleared.bytes()));
-    let call = jev_gate::send(client, cleared, deadline, None).await;
+    let call = jev_gate::send(client, cleared, deadline).await;
     asked.requests = call.requests;
     asked.retries = call.retries;
     asked.elapsed_ms = jev_gate::millis(call.elapsed);
