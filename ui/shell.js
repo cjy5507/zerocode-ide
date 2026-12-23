@@ -3414,7 +3414,8 @@ function closeBoardPeek() {
 async function openPaneFromBoard(term) {
   const tab = tabOfTerm(term);
   if (!tab) return;
-  if (tab.worktree !== activeWorktreePath && !(await activateWorktree(tab.worktree))) return;
+  if (tab.worktree !== activeWorktreePath &&
+      !(await activateWorktree(tab.worktree, { navigation: beginNavigation(term) }))) return;
   setActiveTab(tab.id);
 }
 

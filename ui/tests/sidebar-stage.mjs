@@ -345,6 +345,67 @@ export async function testSidebarStage(browser, origin, ok) {
     );
   }
 
+  // b2. Two conversations in B. The one pressed is the only one the stage shows on the way, from the sidebar's row and
+  //     from the conversation list's; coming back to B shows the one that stood there; a row's right click opens no
+  //     terminal menu — it named a pane of B and closed the one in front (2026-12-24).
+  {
+    const { page, faults } = await openWindowTestPage(browser, origin);
+    await addCheckoutB(page);
+    const scene = await page.evaluate(async ({ CHECKOUT_B, WORKER }) => {
+      const settle = (ms) => new Promise((done) => setTimeout(done, ms));
+      const A = activeWorktreePath;
+      const OTHER = WORKER + 1;
+      const shell = await openTermTab({ placement: "tab" });
+      for (const term of [WORKER, OTHER]) {
+        for (const handler of window.__LISTENERS__["term:worker"] ?? []) {
+          handler({ payload: { parent: shell, term, worktree: CHECKOUT_B, agent: "codex" } });
+        }
+      }
+      await settle(250);
+      await activateWorktree(CHECKOUT_B);
+      await settle(300);
+      const fronts = [];
+      const own = window.setActiveTab;
+      window.setActiveTab = (id) => { fronts.push(tabs.find((held) => held.id === id)?.term ?? null); return own(id); };
+      const inB = async (go) => {
+        await activateWorktree(A);
+        await settle(200);
+        fronts.length = 0;
+        await go();
+        await settle(400);
+        return { shown: [...new Set(fronts)], front: tabs.find((held) => held.id === activeTabId)?.term ?? null };
+      };
+      const fromRow = await inB(() => document.querySelector(`.wt-agent[data-term="${OTHER}"]`)?.click());
+      const back = await inB(() => activateWorktree(CHECKOUT_B));
+      const fromList = await inB(() => openPaneFromBoard(WORKER));
+      window.setActiveTab = own;
+      await activateWorktree(A);
+      setActiveTab(tabOfTerm(shell).id);
+      await settle(200);
+      const row = document.createElement("div");
+      row.dataset.term = String(OTHER);
+      el("chat-list").append(row);
+      row.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 60, clientY: 60 }));
+      await settle(50);
+      const menu = { shown: !el("term-menu").hidden, active: tabOfTerm(shell).activePane === shell };
+      row.remove();
+      closeTermMenu();
+      return { WORKER, OTHER, fromRow, back, fromList, menu };
+    }, { CHECKOUT_B, WORKER });
+    ok(
+      "a pressed conversation is the only one its workspace puts on the stage, and a return shows the one that stood there",
+      receipt(scene.fromRow) === receipt({ shown: [scene.OTHER], front: scene.OTHER }) &&
+        scene.back.front === scene.OTHER &&
+        receipt(scene.fromList) === receipt({ shown: [scene.WORKER], front: scene.WORKER }) && faults.length === 0,
+      receipt({ ...scene, faults: faults.length }),
+    );
+    ok(
+      "a right click on a conversation's row opens no terminal menu and leaves the pane in front its own",
+      !scene.menu.shown && scene.menu.active,
+      receipt(scene.menu),
+    );
+  }
+
   // c. The checkout is in front, the stage lost its terminal, and the ledger names the living worker.
   {
     const { page, faults } = await openWindowTestPage(browser, origin);

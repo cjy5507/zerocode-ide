@@ -25108,8 +25108,8 @@ const termMenuFaces = await page.evaluate(async () => {
   const tab = [...tabs].reverse().find((one) => one.kind === "term");
   setActiveTab(tab.id);
   await new Promise((done) => setTimeout(done, 100));
-  let slot = document.querySelector(`[data-term="${tab.term}"]`);
-  if (!slot) { renderPanes(tab); slot = document.querySelector(`[data-term="${tab.term}"]`); }
+  let slot = document.querySelector(`.pane-slot[data-term="${tab.term}"]`);
+  if (!slot) { renderPanes(tab); slot = document.querySelector(`.pane-slot[data-term="${tab.term}"]`); }
   if (!slot) {
     return { open: false, rows: [],
       debugTabs: tabs.map((one) => one.id),

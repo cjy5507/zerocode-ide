@@ -6080,12 +6080,18 @@ const restoredWorkspaces = new Set();
  * agent the ledger seated here, or one the person started here, is what was
  * running; a plain shell, or a stored conversation still asleep, is not. A
  * visit that raised the stored shell from before a restart and left the worker
- * that was running beside it off the stage is the case this answers (t-44057). */
+ * that was running beside it off the stage is the case this answers (t-44057).
+ *
+ * Of several: the one the press named, or the stage shows another conversation until the visit settles
+ * (547 ms in the middle of 128 presses, 2026-12-24); then the one that stood here last; then the first. */
 function livingAgentTabOf(worktree) {
-  return tabs.find((held) =>
+  const named = latestNavigation?.term == null ? null : tabOfTerm(latestNavigation.term);
+  if (named?.worktree === worktree) return named;
+  const living = tabs.filter((held) =>
     held.kind === "term" && held.worktree === worktree && !held.asleep &&
     paneLeaves(held.layout).some((term) => paneAgents.has(term) || hookStates.has(term)),
-  ) ?? null;
+  );
+  return living.find((held) => held.id === activeTabByWorktree.get(worktree)) ?? living[0] ?? null;
 }
 
 /* What a visit leaves on the stage: the living agent of the checkout when it

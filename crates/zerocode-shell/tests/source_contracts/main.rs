@@ -23251,9 +23251,10 @@ mod tests {
         // The door activates first.
         let door = block_after(window, "async function openPaneFromBoard(");
         assert!(
-            door.contains(
-                "if (tab.worktree !== activeWorktreePath && !(await activateWorktree(tab.worktree))) return;"
-            ),
+            door.contains(concat!(
+                "  if (tab.worktree !== activeWorktreePath &&\n",
+                "      !(await activateWorktree(tab.worktree, { navigation: beginNavigation(term) }))) return;",
+            )),
             "the door stages a foreign worktree's tab without activating it, \
              which is a tab the stage is not showing:\n{door}"
         );
