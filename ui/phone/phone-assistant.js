@@ -17,6 +17,8 @@ self.phoneAssistant = function phoneAssistant(context) {
   const endpoint = "/api/assistant";
   // The installed page carries the same limits as its Dart bridge. A
   // partial binding must never turn a local chat into a PC instruction.
+  // What went wrong with the voice matters only until the person moves on.
+  const VOICE_NOTES = ["assistant.noAudio", "assistant.unheard", "assistant.unread"];
   const nativeLimit = name => Number(document.querySelector(`meta[name="${name}"]`)?.content) || undefined;
   const inputLimit = nativeLimit("assistant-input-bytes");
   const photoLimit = nativeLimit("assistant-photo-limit");
@@ -399,6 +401,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     visible = false;
     storageNode = null;
     syncSheetStorage = null;
+    if (VOICE_NOTES.includes(failure)) failure = "";
     appSheet = null;
     root = log = sticky = note = caption = barge = liveBar = voiceGear = editor = send = mic = talk = callView = optionsPill = turnStatus = expandDraft = accessBanner = ideHint = skillBar = hubBtn = title = attachment = null;
     skillDismissed = false;
@@ -6138,7 +6141,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     while (queue.length && run === audio) {
       const result = await device("speak", { text: queue.shift() });
       if (run === audio && result.status !== 200) {
-        failure = "assistant.noAudio";
+        failure = "assistant.unread";
         ok = false;
         queue = [];
         reply = null;
@@ -6171,6 +6174,7 @@ self.phoneAssistant = function phoneAssistant(context) {
 
   function startLive() {
     if (liveVoice || !canTalk() || pending || waiting || listening || spoken === "speaking" || text.trim()) return;
+    failure = "";
     liveVoice = true;
     void hear();
   }
@@ -6206,6 +6210,9 @@ self.phoneAssistant = function phoneAssistant(context) {
     return answer;
   }
 
+  // Silence is no fault of the microphone: the person just speaks again.
+  const unheard = (status) => status === 503 ? "assistant.noAudio" : "assistant.unheard";
+
   // Only the final result of a live turn is sent. A stop, a new
   // assistant or a change of screen discards both partial and final words.
   async function hear() {
@@ -6221,7 +6228,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     if (!words || draftIssue(words) || !canTalk() || pending || waiting) {
       stopAudio();
       if (words) text = editor.value = words;
-      else if (status === 503) failure = "assistant.noAudio";
+      else failure = unheard(status);
       paintInput();
       return;
     }
@@ -6252,7 +6259,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       spoken = "reply";
       failure = "assistant.review";
       editor.focus();
-    } else failure = "assistant.noAudio";
+    } else failure = unheard(status);
     paintInput();
   }
 

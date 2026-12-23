@@ -5196,6 +5196,8 @@ export async function testPhonePage(browser, ok) {
         ok("one tap changes the illustration and the calculation without contacting a provider",
           (!picture||picture!==await art.getAttribute("src")) && (await main.innerText()).includes("2cm") &&
           (await chip.innerText()).includes("반 접기") && !(await calls()).length);
+        ok("the chosen option is a chip as wide as its words, not a bar across the screen",
+          await chip.evaluate(el=>el.getBoundingClientRect().width < el.parentElement.clientWidth * .9));
         await page.locator(".work-chat-name").tap();
         await page.locator('.work-house-tabs [data-place="today"]').tap();
         const mirrored=page.locator(".work-house-answer .work-comparison");
@@ -6219,6 +6221,40 @@ export async function testPhonePage(browser, ok) {
           JSON.stringify(paths) === '["speak","cancel","speak"]' && !phone.faults.length,
           JSON.stringify({ paths, speech, refused: await refused(), faults: phone.faults }));
       } finally { await phone.close(); }
+    });
+
+    await scene(ok, "silence, a blocked microphone and a voice that cannot read each say what happened", async () => {
+      const phone = await oneAction({ next: 1, status: "idle", skipped: false, live: "", events: [
+        { role: "assistant", text: "첫째 답입니다." }] });
+      const { page, answer } = phone;
+      const mic = page.getByRole("button", { name: await said(page, "assistant.voice"), exact: true });
+      const words = { noAudio: await said(page, "assistant.noAudio"), unheard: await said(page, "assistant.unheard"),
+        unread: await said(page, "assistant.unread") };
+      const shown = async () => {
+        const text = await page.locator(".work-private").innerText();
+        return Object.keys(words).filter((key) => text.includes(words[key])).join();
+      };
+      try {
+        await mic.click();
+        await page.locator(".work-sheet .work-primary").click();
+        await answer("listen", 204, null);
+        ok("a silent turn asks to speak again and blames no permission", await shown() === "unheard", await shown());
+        await mic.click();
+        await page.locator(".work-sheet .work-primary").click();
+        await answer("listen", 503, null);
+        ok("a microphone the phone cannot use names its settings", await shown() === "noAudio", await shown());
+        await page.locator('.work-message[data-role="assistant"] .work-link').click();
+        await answer("speak", 503, null);
+        ok("a reply that could not be read aloud says so, not that the microphone is off",
+          await shown() === "unread" && !phone.faults.length, `${await shown()} ${phone.faults.join("\n")}`);
+      } finally { await phone.close(); }
+        await page.locator('.work-message[data-role="assistant"] .work-link').click();
+        ok("trying again takes the note away", await shown() === "", await shown());
+        await answer("speak", 503, null);
+        const tab = (name) => page.locator(`.work-nav button[data-tab="${name}"]`);
+        await tab("settings").click();
+        await tab("assistant").click();
+        ok("and so does leaving the conversation", await shown() === "" && !phone.faults.length, `${await shown()} ${phone.faults.join("\n")}`);
     });
 
     await scene(ok, "removing a photo brings live voice back at once, and an emoji at a cut is never split", async () => {

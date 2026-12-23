@@ -447,8 +447,8 @@
 .work-comparison-bar.work-selected { color: var(--signal-ready-ink); }
 .work-private .work-comparison-chip {
   flex: none;
-  width: 100%;
-  justify-content: space-between;
+  align-self: flex-start;
+  max-width: 100%;
   padding: var(--space-2) var(--space-3);
   background: var(--work-track);
   font: var(--type-label-13);
