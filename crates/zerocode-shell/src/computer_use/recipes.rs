@@ -1790,6 +1790,30 @@ mod tests {
         assert!(show(root.path(), "nothing").is_err());
     }
 
+    /// The file a look's picture went to is no word of a recipe: what it was
+    /// called that day ("task-1.png" holds "sk-") stops no recipe from being
+    /// saved.
+    #[test]
+    fn a_looks_picture_name_does_not_stop_a_recipe() {
+        let root = tempfile::tempdir().unwrap();
+        let evidence = root.path().join("evidence");
+        std::fs::create_dir_all(&evidence).unwrap();
+        let lines: Vec<String> = [
+            step(1, &["mouse-move", "--x", "1", "--y", "2"], true),
+            step(2, &["screenshot", "--out", "task-1.png", "--json"], true),
+        ]
+        .iter()
+        .map(|row| serde_json::to_string(row).unwrap())
+        .collect();
+        std::fs::write(evidence.join("steps.jsonl"), lines.join("\n")).unwrap();
+        let file = save(root.path(), "Looks", None, &evidence, None, 1).expect("saved");
+        let text = std::fs::read_to_string(file).unwrap();
+        assert!(
+            text.contains("screenshot") && !text.contains("task-1"),
+            "{text}"
+        );
+    }
+
     /// A run's browser steps are the recipe's too (review 20): every browser
     /// line that left evidence is kept, in the door's own word, a typed value
     /// a named parameter like the desktop's — and the walk sends each one

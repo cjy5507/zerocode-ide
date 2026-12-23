@@ -4160,6 +4160,11 @@ await test("a_read_tells_the_fields_and_the_buttons_that_show_no_words", async (
       const heard = await shown.evaluate(() => window.heard.splice(0));
       assert(pressed.ok && heard.length && heard.every((one) => one === name), `「${name}」 was told and not pressed`, { pressed, heard });
     }
+    // A switch or a tab made of a box shows no words either; a plain box is a field.
+    await shown.setContent(`<!doctype html><title>Settings</title><input type="checkbox" role="switch" aria-label="Dark mode">
+      <input type="radio" name="day" role="tab" aria-label="Today"><input type="checkbox" aria-label="Every room">`);
+    const made = (await evalJson(shown, twin.asideScript())).value.wordless.map(({ name }) => name);
+    assert(JSON.stringify(made) === JSON.stringify(["Dark mode", "Today"]), "a switch and a tab made of a box", made);
     return said.join(" · ");
   } finally { await shown.close(); }
 });
@@ -4194,12 +4199,16 @@ await test("a_page_whose_library_writes_lists_as_words_is_read_and_pressed_as_an
   const shop = await browser.newPage({ viewport: { width: 900, height: 700 } });
   try {
     await shop.setContent(`<!doctype html><title>Shop</title><form onsubmit="return false"><input id="q" type="search"><button id="go">Find</button></form>
+      <p>One book</p><p>Two books</p>
       <script>Array.prototype.toJSON = function () { return "[" + this.map((one) => JSON.stringify(one)).join(", ") + "]"; };
+        Array.prototype.reduce = function () { return this.length > 1 ? this : this[0]; };
         window.pressed = 0; document.getElementById("go").addEventListener("click", () => { window.pressed += 1; });</script>`);
     const marks = await evalJson(shop, twin.marksScript());
     assert(marks.ok && Array.isArray(marks.value.faces) && marks.value.faces.length === 2, "the marks came as words", marks);
     const form = await evalJson(shop, twin.fieldsScript());
     assert(form.ok && Array.isArray(form.value.fields) && form.value.fields[0].handle === "#q", "the form came as words", form);
+    const count = await evalJson(shop, twin.countScript("book"));
+    assert(count.ok && count.value.count === 2, "the words were not counted", count);
     const press = await evalJson(shop, twin.namedScript({ words: "Find" }));
     assert(press.ok && await shop.evaluate(() => window.pressed) === 1, "the press did not go", press);
     assert(await shop.evaluate(() => typeof Array.prototype.toJSON) === "function", "the page lost what its library taught it");

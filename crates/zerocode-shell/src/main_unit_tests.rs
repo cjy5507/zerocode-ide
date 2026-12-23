@@ -34691,18 +34691,23 @@ mod browser_look_settle_pin {
     /// In a line that goes on whatever happens (`a; b; c`: 163 of 321 lines of
     /// several acts, 14 days of records, 2026-12-23) an act that is refused stops
     /// nothing. What stands behind it was written as if it had been done, so it
-    /// is held as behind a page nobody read, until a new turn could have begun.
+    /// is held as behind a page nobody read, however long a `sleep` or a `wait`
+    /// stands between them, until its agent looks. So it is behind an act done
+    /// in part, and behind one of a kind that no look waits for.
     #[tokio::test(start_paused = true)]
     async fn what_stands_behind_a_refused_act_in_its_line_is_held() {
         let tab = "browser-undone";
+        let stands = || (last_act(tab), unread_since(tab), unseen_since(tab));
+        let held = (None, Some(Unread::Left), Some(Unread::Left));
         act_undone(tab);
-        assert_eq!(
-            (last_act(tab), unread_since(tab), unseen_since(tab)),
-            (None, None, Some(Unread::Left)),
-            "nothing is on its way, and nothing was done"
-        );
+        assert_eq!(stands(), held, "nothing is on its way, and nothing was done");
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert_eq!(stands(), held, "a wait shows no page");
+        shown(tab);
         tokio::time::advance(BROWSER_SAME_LINE).await;
-        assert_eq!(unseen_since(tab), None, "the refusal was read");
+        assert_eq!(stands(), (None, None, None), "its agent has looked");
+        act_undone(tab);
+        assert_eq!(stands(), held, "and was refused again");
 
         // Behind an act that stands unread nothing is shown by a refusal, and
         // the page those wrote in is no longer the one the next was written for.
@@ -34717,7 +34722,7 @@ mod browser_look_settle_pin {
         for refused in [
             "return undone(refused);",
             "return undone(door_refused(argv, &error))",
-            "undone(answer)",
+            "if answer.exit_code != 0 || !zerocode_core::agent_browser::sets_off(verb) {\n        answer = undone(answer);",
         ] {
             assert!(door.contains(refused), "no {refused}");
         }
