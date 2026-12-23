@@ -580,4 +580,39 @@ export async function testSidebarStage(browser, origin, ok) {
       receipt({ ...scene, quiet, faults: faults.length }),
     );
   }
+
+  // g. A file with unsaved typing is in front, and the person goes to B by its row, then by ⌘J's recent places.
+  //    「버리고 닫기」 answers that move: the tab that takes the file's place is no new pick, and read as one it
+  //    superseded the move — the file closed and the person stayed where they were (2026-12-24).
+  {
+    const { page, faults } = await openWindowTestPage(browser, origin);
+    await addCheckoutB(page);
+    const A = await page.evaluate(async (CHECKOUT_B) => {
+      const A = activeWorktreePath;
+      window.__ANSWER__.read_text_file = () => ({ text: "saved", version: "1" });
+      await activateWorktree(CHECKOUT_B);
+      return A;
+    }, CHECKOUT_B);
+    await settle(page, 300);
+    const inB = await page.evaluate((CHECKOUT_B) =>
+      tabs.find((tab) => tab.worktree === CHECKOUT_B && tab.kind === "term")?.id ?? null, CHECKOUT_B);
+    const leaves = async (go) => {
+      await page.evaluate(async (A) => {
+        await activateWorktree(A);
+        await openFile("notes.txt");
+        currentTab().draft = "typed and not saved";
+      }, A);
+      await go();
+      await page.click("#save-drop");
+      await settle(page, 400);
+      return page.evaluate(() => ({ at: activeWorktreePath, file: tabs.some((tab) => tab.path === "notes.txt") }));
+    };
+    const byRow = await leaves(() => page.click(`#worktrees .wt-row[data-worktree-path="${CHECKOUT_B}"]`));
+    const byRecent = await leaves(() => page.evaluate((id) => { void reopenRecentPlace({ kind: "pane", id }); }, inB));
+    ok(
+      "a file whose unsaved typing is dropped on the way to another workspace closes, and the person arrives there",
+      inB !== null && [byRow, byRecent].every((one) => one.at === CHECKOUT_B && !one.file) && faults.length === 0,
+      receipt({ inB, byRow, byRecent, faults: faults.length }),
+    );
+  }
 }

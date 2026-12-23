@@ -5981,7 +5981,7 @@ function setActiveTab(id) {
   const owner = tabs.find((tab) => tab.id === id);
   // A restore is not a pick. Nor is the fallback tab selected when this
   // very gesture closes a document on the way to another workspace.
-  if (handNow() === "person" && latestNavigation?.hand !== handMoved) {
+  if (handNow() === "person" && !lettingGoOfAll && latestNavigation?.hand !== handMoved) {
     notePanePick(owner, owner?.kind === "term" ? activePaneOf(owner) : null);
   }
   if (owner) {
@@ -7010,12 +7010,23 @@ async function letGoOf(tab) {
 /* Let go of every document, because what they were read from is about to
  * stop being what this window is looking at. Answers false if the person
  * said no to one of them — and then nothing has moved, because this runs
- * before the checkout does. */
+ * before the checkout does.
+ *
+ * `lettingGoOfAll` while it does: 「버리기」 answers this move, and the tab that
+ * takes the dropped one's place is no new pick (`setActiveTab`). Read as one, it
+ * superseded the move, and the person stayed where they were. */
+let lettingGoOfAll = false;
+
 async function letGoOfDocuments() {
-  for (const tab of tabs.filter(isDocument)) {
-    if (!(await letGoOf(tab))) return false;
+  lettingGoOfAll = true;
+  try {
+    for (const tab of tabs.filter(isDocument)) {
+      if (!(await letGoOf(tab))) return false;
+    }
+    return true;
+  } finally {
+    lettingGoOfAll = false;
   }
-  return true;
 }
 
 el("save-keep").addEventListener("click", () => answerLosing("save"));
