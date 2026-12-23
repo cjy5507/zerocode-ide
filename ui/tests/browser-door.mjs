@@ -4135,7 +4135,7 @@ await test("a_read_tells_the_fields_and_the_buttons_that_show_no_words", async (
     await shown.setContent(`<!doctype html><title>Album</title>
       <button aria-label="Menu"><svg width="16" height="16"></svg></button>
       <form onsubmit="return false"><input id="q" type="search" placeholder="Search..."><input id="pw" type="password" value="s3cret"><input type="submit" value="Go"></form>
-      <label><input type="checkbox" id="all"> Every room</label>
+      <label><input type="checkbox" id="all"> Every room</label> <input id="n" role="spinbutton" value="3">
       <ul>${["Mount Geumgang", "River Han"].map((name) => `<li><a href="#${name[0]}"><img ${icon} alt="${name}"></a><p>${name}</p><button title="Share"><img ${icon}></button></li>`).join("")}</ul>
       <a href="#more">Read more</a> <button><svg width="16" height="16"></svg></button>
       <a href="#prev" style="display:none"><img ${icon} alt="Previous"></a>
@@ -4149,7 +4149,8 @@ await test("a_read_tells_the_fields_and_the_buttons_that_show_no_words", async (
     // The form it tells of is the one `fields` reads, so that a fill with its handles can be held to it.
     const asked = (await evalJson(shown, twin.fieldsScript())).value;
     assert(fingerprint && JSON.stringify([fingerprint, actions]) === JSON.stringify([asked.fingerprint, asked.actions]), "the form told of is not the one `fields` reads", { fingerprint, actions, asked });
-    assert(JSON.stringify(fields.map((field) => [field.handle, field.kind])) === JSON.stringify([["#q", "search"], ["#pw", "password"], ["#all", "checkbox"]]), "the fields", fields);
+    const kinds = fields.filter(({ handle }) => handle !== "#n").map((field) => [field.handle, field.kind]);
+    assert(kinds.length === fields.length - 1 && JSON.stringify(kinds) === JSON.stringify([["#q", "search"], ["#pw", "password"], ["#all", "checkbox"]]), "the fields", fields);
     assert(!JSON.stringify(answer).includes("s3cret"), "a secret left its page", fields);
     const said = wordless.map(({ name, times }) => `${name} ${times}`);
     assert(JSON.stringify(said) === JSON.stringify(["Menu 1", "Go 1", "Mount Geumgang 1", "Share 2", "River Han 1", "Next 1", "Last page 1", "Deep 1"]), "the buttons that show no words", said);

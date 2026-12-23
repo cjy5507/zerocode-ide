@@ -341,6 +341,12 @@ fn what_a_read_ends_with_keeps_small() {
         said.contains("로: n · nn · nnn") && said.contains("(+8 — marks)"),
         "{said}"
     );
+    // A handle is whole or of no use: a cut one names nothing on the page.
+    let handle = "div > ".repeat(33) + "input";
+    let field = json!({ "handle": handle, "kind": "text", "label": "City" });
+    let aside: ReadAside = serde_json::from_value(json!({ "fields": [field] })).expect("read");
+    let said = aside_lines(&aside, "");
+    assert!(said.contains(&handle) && said.contains("City"), "{said}");
 }
 
 #[test]
