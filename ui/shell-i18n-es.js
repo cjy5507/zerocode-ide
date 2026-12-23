@@ -419,7 +419,6 @@ registerI18nCatalog("es", {
     "scm.health.stack": "PR relacionadas",
     "scm.health.unreadable": "No se pudo leer el estado de integración SCM",
     "scm.health.degraded": "Comprobaciones automáticas SCM retrasadas",
-    "scm.health.healthy": "Comprobaciones automáticas SCM correctas",
     "scm.health.never": "Sin registro",
     "scm.health.lastSuccess": "Último éxito {{at}}",
     "scm.health.failures": "{{count}} fallos consecutivos",

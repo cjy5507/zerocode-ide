@@ -1492,7 +1492,8 @@ function paintScmObserverHealth() {
   const rows = scmObserverHealthRows.filter((row) => row?.root === root);
   const failed = rows.filter((row) => row.failure);
   const unreadable = scmObserverHealthErrorRoot === root;
-  if (!scmPanelShowing() || (!rows.length && !unreadable)) {
+  // Checks that go well say nothing: the panel stands only while one is late, or their state could not be read.
+  if (!scmPanelShowing() || (!failed.length && !unreadable)) {
     panel?.remove();
     return;
   }
@@ -1507,12 +1508,11 @@ function paintScmObserverHealth() {
     el("scm-pr-note").after(panel);
   }
   panel.dataset.signature = signature;
-  panel.classList.toggle("is-degraded", unreadable || failed.length > 0);
   panel.replaceChildren();
   const heading = document.createElement("strong");
   heading.textContent = unreadable
     ? t("scm.health.unreadable", "SCM 연동 상태를 읽지 못했습니다")
-    : failed.length ? t("scm.health.degraded", "SCM 자동 확인 지연") : t("scm.health.healthy", "SCM 자동 확인 정상");
+    : t("scm.health.degraded", "SCM 자동 확인 지연");
   panel.append(heading);
   const timestamp = (value) => Number.isFinite(value) ? new Date(value).toLocaleString() : t("scm.health.never", "기록 없음");
   const details = failed.length ? failed : rows.slice(0, 1);
@@ -1528,15 +1528,13 @@ function paintScmObserverHealth() {
     line.textContent = parts.join(" · ");
     panel.append(line);
   }
-  if (failed.length || unreadable) {
-    const retry = document.createElement("button");
-    retry.type = "button";
-    retry.className = "btn";
-    retry.disabled = scmObserverRetryRoot === root;
-    retry.textContent = retry.disabled ? t("scm.health.retrying", "재시도 요청 중…") : t("scm.health.retry", "지금 재시도");
-    retry.addEventListener("click", () => void retryScmObserver(root));
-    panel.append(retry);
-  }
+  const retry = document.createElement("button");
+  retry.type = "button";
+  retry.className = "btn";
+  retry.disabled = scmObserverRetryRoot === root;
+  retry.textContent = retry.disabled ? t("scm.health.retrying", "재시도 요청 중…") : t("scm.health.retry", "지금 재시도");
+  retry.addEventListener("click", () => void retryScmObserver(root));
+  panel.append(retry);
 }
 
 function acceptScmObserverSnapshot(snapshot, root) {

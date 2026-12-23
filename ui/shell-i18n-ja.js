@@ -419,7 +419,6 @@ registerI18nCatalog("ja", {
     "scm.health.stack": "関連 PR",
     "scm.health.unreadable": "SCM 連携状態を読み取れません",
     "scm.health.degraded": "SCM 自動確認が遅延",
-    "scm.health.healthy": "SCM 自動確認は正常",
     "scm.health.never": "記録なし",
     "scm.health.lastSuccess": "最終成功 {{at}}",
     "scm.health.failures": "連続 {{count}} 回失敗",

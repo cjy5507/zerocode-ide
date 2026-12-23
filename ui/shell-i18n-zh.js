@@ -419,7 +419,6 @@ registerI18nCatalog("zh", {
     "scm.health.stack": "关联 PR",
     "scm.health.unreadable": "无法读取 SCM 集成状态",
     "scm.health.degraded": "SCM 自动检查延迟",
-    "scm.health.healthy": "SCM 自动检查正常",
     "scm.health.never": "无记录",
     "scm.health.lastSuccess": "最近成功 {{at}}",
     "scm.health.failures": "连续失败 {{count}} 次",
