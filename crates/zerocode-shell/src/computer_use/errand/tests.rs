@@ -1771,6 +1771,72 @@ fn the_callers_words_may_come_after_the_judgment_says_done() {
     assert!(world.pauses.is_empty());
 }
 
+/// A judge that saw no way on may have been shown a page still being drawn. A
+/// screen that goes on from what it saw within two seconds is put to it again,
+/// as the same step and once between two presses; one that stands, a stop, a
+/// recovery and a seat that only records end where they always did.
+#[test]
+fn a_judge_that_gives_up_on_a_screen_still_being_drawn_is_asked_again() {
+    let give_up = || judged_choice(Chosen::GiveUp, 0.5);
+    let drawn = || FakeWorld::showing(&[1, 2, 3]).look_now();
+    let waited = |world: &FakeWorld| world.pauses.iter().sum::<Duration>();
+
+    let mut judge = FakeJudge::saying(vec![give_up(), pick(3)]);
+    let mut world = FakeWorld::showing(&[1]);
+    world.screen_after_pause = Some(drawn());
+    world.reached = vec![true];
+    let walked = run(Mode::On, true, &goal(1), &mut judge, &mut world);
+    assert_eq!(world.presses, [3]);
+    assert_eq!(walked.reached, Some(true));
+    assert_eq!(judge.asked, [vec![1], vec![1, 2, 3]]);
+    let steps: Vec<&Value> = walked.rows.iter().map(|row| &row["attempt"]).collect();
+    assert_eq!(steps, [&json!(1), &json!(1)], "the same step again");
+    assert_eq!(walked.rows[0]["chosen"], json!(GIVE_UP));
+    assert!(
+        waited(&world) < Duration::from_secs(1),
+        "{:?}",
+        world.pauses
+    );
+
+    // Given up on the drawn page too: that is the walk's end.
+    let mut judge = FakeJudge::saying(vec![give_up(), give_up(), pick(3)]);
+    let mut world = FakeWorld::showing(&[1]);
+    world.screen_after_pause = Some(drawn());
+    let walked = run(Mode::On, true, &goal(5), &mut judge, &mut world);
+    assert_eq!(judge.asked.len(), 2);
+    assert_eq!(stop_reason(&walked.rows), Some(GIVE_UP));
+
+    for (stands, cut, errand, acting, waits) in [
+        (true, None, goal(5), true, Duration::from_secs(2)),
+        (
+            false,
+            Some(Duration::ZERO),
+            goal(5),
+            true,
+            Duration::from_millis(100),
+        ),
+        (
+            false,
+            None,
+            stopped(RecipeStop::StepFailed),
+            true,
+            Duration::ZERO,
+        ),
+        (false, None, goal(5), false, Duration::ZERO),
+    ] {
+        let mut judge = FakeJudge::saying(vec![give_up(), pick(3)]);
+        let mut world = FakeWorld::showing(&[1]);
+        world.screen_after_pause = (!stands).then(drawn);
+        world.pause_cut = cut;
+        let mode = if acting { Mode::On } else { Mode::Shadow };
+        let walked = run(mode, acting, &errand, &mut judge, &mut world);
+        assert_eq!(judge.asked.len(), 1, "{waits:?}");
+        assert!(world.presses.is_empty(), "{waits:?}");
+        assert_eq!(stop_reason(&walked.rows), Some(GIVE_UP), "{waits:?}");
+        assert_eq!(waited(&world), waits);
+    }
+}
+
 /// A press the page refused because its control moved was never sent: the walk
 /// looks again, once between two presses, and chooses afresh. Any other
 /// refusal — a held control, one nobody can explain — ends it unpressed.

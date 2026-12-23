@@ -708,6 +708,35 @@ fn a_rate_limit_after_a_forked_press_leaves_the_fork_for_the_question_after_the_
     assert_eq!(limited.len(), 1);
 }
 
+/// A judge that gives up on a page still being drawn says nothing of the fork
+/// that led there: its answer to the drawn page does.
+#[test]
+fn a_page_still_being_drawn_leaves_the_fork_for_the_question_after_it() {
+    let gave_up = ActionChoice {
+        chosen: Chosen::GiveUp,
+        probabilities: BTreeMap::new(),
+        confidence: 0.5,
+        guard: None,
+    };
+    let (mut world, mut judge) = two_steps(Judged::Chose(gave_up.into()), compared(1, 0.8));
+    judge.answers.push(pick(3));
+    let mut drawn = world.look_now();
+    drawn.items = vec![control(3, "다음"), control(4, "더 보기")];
+    world.screen_after_pause = Some(drawn);
+    let walked = run_with(
+        Mode::On,
+        true,
+        RAISED,
+        &goal(2),
+        &mut judge,
+        &mut world,
+        Options::default(),
+        None,
+    );
+    assert_eq!(walked.forks[0]["next"], "moved_on");
+    assert_eq!(walked.forks[0][AGREED.canonical], true);
+}
+
 #[test]
 fn under_shadow_the_mark_reads_the_comparison_against_todays_press() {
     // The same pick shares today's fate.
