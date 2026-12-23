@@ -7430,6 +7430,183 @@ export async function testPhonePage(browser, ok) {
       } finally { await phone.close(); }
     });
 
+    /* The app has opened the conversation a pressed notification was set in:
+     * the page goes there, at that question, and loses nothing half written. */
+    await scene(ok, "a pressed notification", async () => {
+      const endpoint = "/api/assistant";
+      const talk = Array.from({ length: 24 }, (_, i) => i % 2
+        ? { role: "assistant", text: `${(i + 1) / 2}번째 답입니다. ` + "내용이 조금 깁니다. ".repeat(12) }
+        : { role: "user", text: `${i / 2 + 1}번째 질문`, at: NOW - (24 - i) * 60_000 });
+      const other = { ...mobile, key: "m2", scope: "s2", alert: { n: 1, spot: 10 } };
+      const at = (page) => page.evaluate(() => {
+        const log = document.querySelector(".work-private .work-log");
+        const box = log.getBoundingClientRect();
+        const seen = [...log.querySelectorAll('.work-message[data-role="user"]')]
+          .filter((one) => { const r = one.getBoundingClientRect(); return r.top >= box.top - 1 && r.bottom <= box.bottom + 1; });
+        return { first: seen[0]?.innerText.trim() ?? "", top: Math.round(log.scrollTop),
+          end: log.scrollHeight - log.scrollTop - log.clientHeight < 2 };
+      });
+      const board = (assistant, extra = {}) => ({ ...listOf(NOW, false, []), workVersion: 2, assistant, ...extra });
+      const pressed = (page, assistant) => page.evaluate((next) => window.zeroideAlert?.(next), assistant);
+
+      // The notification started the app.
+      {
+        const phone = await appPhone(browser, { bundle });
+        const { page, answer, sent } = phone;
+        try {
+          await answer("/api/status", 200, { name: "PC" });
+          await pressed(page, other);
+          await answer("/api/panes", 200, board(other, { startInAssistant: true }));
+          await answer(endpoint, 200, { ...other, page: quiet(24, talk) });
+          await page.clock.runFor(400);
+          const seen = await at(page);
+          ok("an app a notification started shows the question it was set at, not the end of the conversation",
+            seen.first === "6번째 질문" && !seen.end, JSON.stringify(seen));
+          await shootMobile(page, "alert-spot");
+
+          // The person reads on: later lists that still say it move nothing.
+          await page.locator(".work-private .work-log").evaluate((log) => { log.scrollTop = 0; });
+          await page.clock.runFor(5000);
+          await answer("/api/panes", 200, board(other));
+          await page.clock.runFor(100);
+          const stays = await at(page);
+          ok("the lists after it leave the person where they read", stays.top === 0, JSON.stringify(stays));
+
+          // Pressed again from the work: the same conversation, there again.
+          await page.evaluate(() => window.zeroideShow("list"));
+          await pressed(page, { ...other, alert: { n: 2, spot: 20 } });
+          await page.clock.runFor(100);
+          const again = await at(page);
+          ok("pressed again from another place, it comes back to the conversation and to the question of that one",
+            await page.evaluate(() => document.body.dataset.view) === "assistant" && again.first === "11번째 질문", JSON.stringify(again));
+          ok("a press by itself sends no message",
+            !(await sent()).some((m) => m.path === endpoint && m.body.action === "send") && !phone.faults.length, phone.faults.join("\n"));
+        } finally { await phone.close(); }
+      }
+      // The app was open on another conversation, with something half written.
+      {
+        const phone = await appPhone(browser, { bundle });
+        const { page, answer } = phone;
+        try {
+          await answer("/api/status", 200, { name: "PC" });
+          await answer("/api/panes", 200, board(mobile));
+          await page.locator('.work-nav button[data-tab="assistant"]').click();
+          await answer(endpoint, 200, { ...mobile, page: quiet(1, [{ role: "user", text: "지금 대화" }]) });
+          await page.locator(".work-editor textarea").fill("쓰던 말");
+          await page.locator('[aria-label="' + await said(page, "assistant.threads") + '"]').first().click();
+          await pressed(page, other);
+          await answer(endpoint, 200, { ...mobile, threads: [] });
+          await answer(endpoint, 200, { ...other, page: quiet(24, talk) });
+          await page.clock.runFor(400);
+          const seen = await at(page);
+          ok("a notification pressed while another conversation is open goes to its own, over an open sheet, and keeps what was half written",
+            seen.first === "6번째 질문" && (await page.locator("dialog.work-sheet[open]").count()) === 0 &&
+            (await page.locator(".work-editor textarea").inputValue()) === "쓰던 말" &&
+            !(await page.locator(".work-private .work-log").innerText()).includes("지금 대화"), JSON.stringify(seen));
+
+          // Its conversation was deleted: the one in use stays, and it is said.
+          await pressed(page, { ...other, alert: { n: 2, gone: true } });
+          await page.clock.runFor(100);
+          const words = await page.locator(".work-private").innerText();
+          ok("a notification whose conversation is gone says so over the conversation in use, and is no error",
+            words.includes(await said(page, "assistant.alertGone")) && await said(page, "assistant.alertGone") !== "assistant.alertGone" &&
+            words.includes("6번째 질문") && !phone.faults.length, JSON.stringify([words.slice(-300), phone.faults]));
+          await shootMobile(page, "alert-gone");
+        } finally { await phone.close(); }
+      }
+    });
+
+    /* Deleting every chat has no undo: the person hears how many go and what
+     * stays before anything is asked of the phone. */
+    await scene(ok, "deleting every chat", async () => {
+      const phone = await appPhone(browser, { bundle });
+      const { page, answer, sent } = phone;
+      const endpoint = "/api/assistant";
+      const role = async (key, words) => page.getByRole("button", { name: await said(page, key, words), exact: true });
+      const clears = async () => (await sent()).filter((m) => m.path === endpoint && m.body.action === "clearThreads").map((m) => m.body);
+      const bound = (key, scope, extra = {}) => ({ direct: true, key, scope, agent: "direct:openrouter", name: "", page: null, ...extra });
+      const rows = ["카페 예약 문의", "이번 주 일정 정리", "여행 짐 목록"].map((title, i) =>
+        ({ id: `t${i}`, title, at: NOW - i * 3_600_000, count: 2, current: i === 0 }));
+      const dialog = page.locator("dialog.work-sheet[open]");
+      const rest = () => page.evaluate(() => Promise.all((document.querySelector("dialog.work-sheet")?.getAnimations() ?? []).map((one) => one.finished)));
+      const history = async (key, scope, shown) => {
+        await (await role("assistant.threads")).click();
+        await answer(endpoint, 200, bound(key, scope, { threads: shown }));
+        await rest();
+      };
+      try {
+        await answer("/api/status", 200, { name: "PC" });
+        await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, assistant: mobile });
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
+        await answer(endpoint, 200, { ...mobile, page: { ...quiet(1, [{ role: "user", text: "카페 예약 문의" }]) } });
+
+        await history("m1", "s1", []);
+        const all = await role("assistant.clearThreads");
+        const none = await all.count() && await all.isVisible();
+        await page.keyboard.press("Escape");
+        await dialog.waitFor({ state: "detached" });
+        await history("m1", "s1", rows);
+        const offered = await all.count() === 1 && await all.isVisible();
+        ok("the history offers to delete every chat, below the chats and only when there are any",
+          !none && offered && await page.evaluate(() => {
+            const last = [...document.querySelectorAll(".work-sheet .work-thread")].at(-1).getBoundingClientRect();
+            return document.querySelector(".work-sheet .work-clear").getBoundingClientRect().top >= last.bottom;
+          }), JSON.stringify({ none, offered }));
+        await shootMobile(page, "threads-clear");
+
+        await all.click();
+        await rest();
+        const words = await dialog.innerText();
+        ok("before anything goes the person reads how many chats go, that nothing brings them back, and that the memories stay",
+          words.includes(await said(page, "assistant.clearQuestion", { count: 3 })) && /3/.test(await said(page, "assistant.clearQuestion", { count: 3 })) &&
+          words.includes(await said(page, "assistant.clearHelp")) && (await clears()).length === 0, words);
+        ok("the question fits, its controls are 44 by 44", !(await smallControls(page)).length && !await sideways(page),
+          JSON.stringify(await smallControls(page)));
+        await shootMobile(page, "threads-clear-ask");
+
+        await dialog.locator(".work-choice").click();
+        await answer(endpoint, 200, bound("m1", "s1", { threads: rows }));
+        ok("cancelling asks the phone nothing and goes back to the chats",
+          (await clears()).length === 0 && (await dialog.locator(".work-thread").count()) === 3);
+
+        // The list has moved on, or the phone could not save: nothing went.
+        await rest();
+        await (await role("assistant.clearThreads")).click();
+        await rest();
+        await dialog.locator(".work-primary").click();
+        await answer(endpoint, 409, { error: "storage-unavailable" });
+        await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, assistant: mobile });
+        ok("a phone that could not delete them says so, over the chat that is still there",
+          (await dialog.count()) === 0 && (await page.locator(".work-private").innerText()).includes(await said(page, "assistant.clearFailed")) &&
+          (await page.locator(".work-private .work-log").innerText()).includes("카페 예약 문의"),
+          await page.locator(".work-private").innerText());
+
+        await page.locator(".work-editor textarea").fill("쓰던 말");
+        await history("m1", "s1", rows);
+        await (await role("assistant.clearThreads")).click();
+        await rest();
+        const go = dialog.locator(".work-primary");
+        const box = await go.boundingBox();
+        const tap = () => page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+        await tap();
+        await page.clock.runFor(16);
+        await tap();
+        const asked = await clears();
+        await answer(endpoint, 200, bound("m2", "s2", { threads: [] }));
+        await answer(endpoint, 200, { ...mobile, key: "m2", scope: "s2", page: quiet() });
+        await answer(endpoint, 200, bound("m2", "s2", { threads: [] }));
+        const log = await page.locator(".work-private .work-log").innerText();
+        ok("one press deletes them once, by the number that was shown, and the history then says there are none",
+          asked.length === 2 && asked.every((body) => body.count === 3) &&
+          (await dialog.innerText()).includes(await said(page, "assistant.noThreads")) && !log.includes("카페 예약 문의") &&
+          !await (await role("assistant.clearThreads")).isVisible() && (await page.locator(".work-toast").count()) === 0,
+          JSON.stringify({ asked, log }));
+        ok("what was half written stays", (await page.locator(".work-editor textarea").inputValue()) === "쓰던 말");
+        await shootMobile(page, "threads-cleared");
+        ok("no page errors around deleting every chat", !phone.faults.length, phone.faults.join("\n"));
+      } finally { await phone.close(); }
+    });
+
     /* The phone's own assistant keeps its past chats one tap away: where the
      * way back to the first screen was, which is now the last row of the menu. */
     await scene(ok, "past chats are one tap away, and each says what it was about, what was asked last and when", async () => {

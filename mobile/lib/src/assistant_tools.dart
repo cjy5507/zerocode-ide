@@ -183,6 +183,9 @@ abstract class ToolRuntime {
   /// Searches saved conversation threads by keywords.
   Future<List<Map<String, String>>> searchThreads(String query) => throw const ToolUnavailableError();
 
+  /// Where in the conversations a notification set now is asked for.
+  AlertOrigin? get alertOrigin => null;
+
   /// The person's opted-in mail check; null when there is none.
   GmailSync? get mail;
 
@@ -734,7 +737,11 @@ Future<ToolCard> _alertCard(Map<String, dynamic> args, ToolRuntime rt) async {
 }
 
 Future<ToolOutput> _alert(Map<String, dynamic> args, ToolRuntime rt, ToolCard? card) async {
-  final result = await rt.phone.native.scheduleAlert(args['title'] as String, card!.data! as DateTime);
+  final result = await rt.phone.native.scheduleAlert(
+    args['title'] as String,
+    card!.data! as DateTime,
+    origin: rt.alertOrigin,
+  );
   return switch (result) {
     AlertResult.scheduled => say('Scheduled the notification.'),
     AlertResult.full => throw const ToolUnavailableError(
@@ -1150,6 +1157,7 @@ Future<ToolOutput> _routineSchedule(Map<String, dynamic> _, ToolRuntime rt, Tool
     hour: routine.hour,
     minute: routine.minute,
     weekday: routine.weekday,
+    origin: rt.alertOrigin,
   );
   if (alertResult == AlertResult.full) {
     await store.delete(routine.id);

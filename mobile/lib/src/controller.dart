@@ -16,7 +16,7 @@ import 'assistant_tools.dart'
 import 'bridge.dart';
 import 'direct_assistant.dart';
 import 'paired_assistant.dart';
-import 'proactive_alerts.dart' show AssistantNative;
+import 'proactive_alerts.dart' show AlertOrigin, AssistantNative;
 import 'protocol.dart';
 import 'screen_task.dart';
 import 'store.dart';
@@ -126,7 +126,7 @@ final class Paired extends Phase {
 /// The phone's own assistant with no PC: the page shows only the assistant,
 /// and every request it makes is answered here.
 final class Standalone extends Phase {
-  const Standalone(this.session, {this.startInSettings = false});
+  const Standalone(this.session, {this.startInSettings = false, this.held = false});
 
   /// Counted with [Paired.session].
   final int session;
@@ -134,6 +134,9 @@ final class Standalone extends Phase {
   /// Opened from the welcome screen's settings entry, so the standalone
   /// surface starts on Settings even before the first sign-in.
   final bool startInSettings;
+
+  /// Opened while the PC holds this phone: closing it returns to that.
+  final bool held;
 }
 
 /// The PC still knows this phone but holds it until the person there
@@ -317,6 +320,50 @@ class AppController extends ChangeNotifier {
     if (_disposed) return;
     _phase = phase;
     notifyListeners();
+    _followAlert();
+  }
+
+  /// A notification the person pressed that the app has not gone to yet, and
+  /// the last one it went to.
+  AlertOrigin? _tapped, _followed;
+
+  /// Closes the app's own sheets and screens over the first one.
+  void Function()? closeOver;
+
+  Future<void> _takeAlert() async {
+    final tap = await _native.takeAlertTap();
+    if (tap == null || _disposed) return;
+    _tapped = tap;
+    _followAlert();
+  }
+
+  /// Goes to the conversation the pressed notification was set in, on the
+  /// phone's own assistant. It waits while the app reads what it keeps, while
+  /// a PC decides on a pairing, and while the phone's store does not answer.
+  void _followAlert() {
+    final tap = _tapped, direct = _direct, phase = _phase;
+    if (tap == null || direct == null || _disposed) return;
+    if (phase is Loading || phase is Pairing && phase.problem == null) return;
+    if (phase is Start && (phase.notice == Notice.storeBusy || phase.notice == Notice.eraseFailed)) return;
+    _tapped = null;
+    _followed = tap;
+    closeOver?.call();
+    cancel();
+    openStandalone();
+    direct.openAlert(tap);
+    if (_phase case Paired(:final session)) {
+      unawaited(_locked(() => _store.rememberPlace(atAssistant: true)).catchError((Object _) {}));
+      _bridge?.showAlert(
+        _pairedAssistant.describe(
+          direct,
+          session: session,
+          bridgeId: _bridgeId,
+          compatible: _canUsePcAssistant(session, _bridgeId),
+        ),
+      );
+    } else {
+      _bridge?.showAlert(direct.describe());
+    }
   }
 
   Future<T> _locked<T>(Future<T> Function() step) {
@@ -341,6 +388,10 @@ class AppController extends ChangeNotifier {
   Future<void> start() async {
     if (_started) return;
     _started = true;
+    if (_direct != null) {
+      _native.onAlertTap(() => unawaited(_takeAlert()));
+      unawaited(_takeAlert());
+    }
     await _load();
   }
 
@@ -434,9 +485,12 @@ class AppController extends ChangeNotifier {
     _enter(const Scanning());
   }
 
-  /// The phone's own assistant with no PC, from the start.
+  /// The phone's own assistant with no PC, from the start or while the PC
+  /// holds this phone; then everything of that PC closes first.
   void openStandalone({bool startInSettings = false}) {
-    if (_phase is! Start || _direct == null) return;
+    final held = _phase is Reapproval;
+    if (_phase is! Start && !held || _direct == null) return;
+    if (held) _closeSession();
     _direct.setPcDelegator(null);
     _direct.setPcTaskHandlers(workspaces: null, startTask: null);
     _direct.setPhoneCuDriver(read: null, launch: null, act: null, stop: null);
@@ -444,14 +498,16 @@ class AppController extends ChangeNotifier {
     // There is nothing to choose when the phone has exactly one login.
     final providers = _direct.credentials.keys;
     if (providers.length == 1 && _direct.agent == null) _direct.select(providers.single.id);
-    _enter(Standalone(++_session, startInSettings: startInSettings));
+    _enter(Standalone(++_session, startInSettings: startInSettings, held: held));
   }
 
-  /// Back to the start from the phone's own assistant.
+  /// Back from the phone's own assistant to where it was opened.
   void closeStandalone() {
-    if (_phase is! Standalone) return;
+    final phase = _phase;
+    if (phase is! Standalone) return;
     _closeStandalone();
-    _enter(const Start());
+    final pc = phase.held ? _store.selected : null;
+    pc == null ? _enter(const Start()) : _open(pc, held: true);
   }
 
   void _closeStandalone() {
@@ -1064,6 +1120,9 @@ class AppController extends ChangeNotifier {
   /// connection stay for a status the person asks for.
   void _hold(int session) {
     if (!_isSession(session)) return;
+    // The person came for a notification's conversation and is still in it:
+    // it needs no PC, so it goes on over the approval.
+    if (_direct?.alert != null && _store.atAssistant) _tapped = _followed;
     _bridge?.close();
     _bridge = null;
     _clearBoard();

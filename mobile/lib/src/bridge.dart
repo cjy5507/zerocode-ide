@@ -306,6 +306,14 @@ class PhoneBridge {
     _run('typeof window.zeroideShow==="function"&&window.zeroideShow("$tab");').catchError((Object _) {});
   }
 
+  /// Goes to the conversation a pressed notification was set in, which
+  /// [assistant] describes as the next list would.
+  void showAlert(Map<String, dynamic> assistant) {
+    if (_closed) return;
+    _run('typeof window.zeroideAlert==="function"&&window.zeroideAlert(JSON.parse(${_literal(assistant)}));')
+        .catchError((Object _) {});
+  }
+
   void notifyResume() {
     if (_closed) return;
     _run('typeof window.zeroideResume==="function"&&window.zeroideResume();').catchError((Object _) {});
@@ -387,8 +395,9 @@ class PhoneBridge {
 /// JSON.parse reads, never an object literal (where `__proto__` would set a
 /// prototype). `<` and the two line separators are escaped as well.
 String replyScript(int id, int status, Object? value) {
-  final text = jsonEncode(
-    jsonEncode(value),
-  ).replaceAll('<', r'\u003c').replaceAll('\u2028', r'\u2028').replaceAll('\u2029', r'\u2029');
-  return 'typeof window.zeroideReply==="function"&&window.zeroideReply($id,$status,JSON.parse($text));';
+  return 'typeof window.zeroideReply==="function"&&window.zeroideReply($id,$status,JSON.parse(${_literal(value)}));';
 }
+
+String _literal(Object? value) => jsonEncode(
+  jsonEncode(value),
+).replaceAll('<', r'\u003c').replaceAll('\u2028', r'\u2028').replaceAll('\u2029', r'\u2029');

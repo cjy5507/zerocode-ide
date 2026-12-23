@@ -2520,6 +2520,7 @@ class DirectAssistantService extends ChangeNotifier {
     ..._teamDirectory(),
     'providers': providers,
     ..._access(),
+    'alert': ?alert,
     'voice': null,
     'inCall': false,
     'hasCall': false,
@@ -2665,6 +2666,8 @@ class DirectAssistantService extends ChangeNotifier {
         return _deleteThread(body['id']);
       case 'restoreThread':
         return _restoreThread(body['id']);
+      case 'clearThreads':
+        return _clearThreads(body['count']);
     }
     return _invalid;
   }
@@ -2751,6 +2754,22 @@ class DirectAssistantService extends ChangeNotifier {
     return _ok(null, {'threads': _threadList()});
   }
 
+  /// Deletes every conversation for good, the open one and the one an undo
+  /// could bring back too; the notes are not touched. [count] is how many the
+  /// person was told: with any other number, or no way to save, nothing goes.
+  Future<Reply> _clearThreads(Object? count) async {
+    final kept = [..._book.threads];
+    if (kept.isEmpty || count != kept.length) return _refuse('threads-changed');
+    _book.threads.clear();
+    if (!(await _threads?.save(_book) ?? true)) {
+      _book.threads.addAll(kept);
+      return _refuse('storage-unavailable');
+    }
+    _deleted = null;
+    _begin(_blank());
+    return _ok(null, {'threads': _threadList()});
+  }
+
   // Stable across a native token refresh, scoped to this thread and
   // account. Never use a bearer token, mail address or display name.
   String? _threadOwner(AssistantThread thread, [DirectProvider? provider]) {
@@ -2797,6 +2816,7 @@ class DirectAssistantService extends ChangeNotifier {
     if (_status == 'working') _cancel();
     _stopRun();
     _guest = null;
+    _alert = null;
     _sessionAllowedMcp.clear();
     _scope = _token();
     _key = _token();
@@ -2878,6 +2898,28 @@ class DirectAssistantService extends ChangeNotifier {
 
   /// Off the screen for now, as on the way to the start: [resume] comes back.
   void leave() => _show(null);
+
+  /// Where the notification pressed last sends the page: the question it was
+  /// set at (`spot`, its place in the log), or that its conversation is no
+  /// longer kept (`gone`). The page goes there once for each `n`.
+  Map<String, Object>? get alert => _alert;
+  Map<String, Object>? _alert;
+  int _alerts = 0;
+
+  /// The person pressed a notification set in one of the conversations: it
+  /// opens as it does from the history, and nothing is sent. One already on
+  /// screen goes on as it is.
+  void openAlert(AlertOrigin origin) {
+    if (_credentials.isEmpty || origin.thread == null) return;
+    final thread = _book.threads.where((one) => one.id == origin.thread).firstOrNull;
+    if (thread != null && (thread != _thread || _agent == null)) {
+      _show(_otherAi(thread) ?? _agent ?? _credentials.keys.first, thread);
+      _keepOpen();
+      _persist();
+    }
+    final spot = thread?.log.indexWhere((entry) => entry['role'] == 'user' && entry['at'] == origin.asked) ?? -1;
+    _alert = {'n': ++_alerts, if (thread == null) 'gone': true, if (spot >= 0) 'spot': spot};
+  }
 
   // What was on screen ends here, its stream and any card with it.
   void _show(DirectProvider? provider, [AssistantThread? thread]) {
@@ -4188,6 +4230,7 @@ class DirectAssistantService extends ChangeNotifier {
     final guestTurns = guest != null && team == null && screen == null ? _guestTurns(guest, question) : null;
     _team = team;
     _guest = guest;
+    _alert = null;
     // A new message passes over a card still waiting: the model hears it
     // was not confirmed.
     if (_pending != null) _closeTools(cancelled);
@@ -5199,6 +5242,12 @@ class _Runtime implements ToolRuntime {
 
   @override
   Future<String?> browse(Uri start) => _service._browse(start, draft: false, current: () => allowed);
+
+  @override
+  AlertOrigin get alertOrigin => (
+    thread: _service._thread.id,
+    asked: _service._log.where((entry) => entry['role'] == 'user').lastOrNull?['at'] as int?,
+  );
 
   @override
   Future<Reply> device(DeviceAction action, Map<String, dynamic> body) async {

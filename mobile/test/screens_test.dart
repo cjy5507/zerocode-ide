@@ -625,6 +625,150 @@ void main() {
 
   DirectAssistantService phoneAssistant(FakeVault vault) => DirectAssistantService(store: OAuthCredentialStore(vault));
 
+  testWidgets('a phone the PC holds still opens its own assistant, with nothing of the PC in it, '
+      'and Back returns to the approval', (tester) async {
+    const held = (status: 403, value: {'error': 'reapproval-required'});
+    for (final (language, theme, size, scale) in [
+      ('ko', ThemeMode.dark, const Size(390, 844), 1.0),
+      for (final each in Words.languages) (each, ThemeMode.light, const Size(320, 480), 1.3),
+    ]) {
+      final words = Words(language);
+      final reason = '$language $size';
+      final rig = Rig(saved: {PairingStore.key: savedRecord()}, direct: phoneAssistant);
+      final direct = rig.controller.direct!;
+      await direct.connect(const OAuthCredential(provider: DirectProvider.openAiApi, accessToken: 'sk-test-fake-key'));
+      await rig.controller.start();
+      await pumpApp(tester, rig, locale: Locale(language), theme: theme, size: size, textScale: scale);
+      final first = pageBridge(tester);
+      final link = rig.links.single;
+      first.receive('{"id":1,"method":"GET","path":"/api/status"}');
+      link.calls.last.answer.complete((status: 200, value: status()));
+      await tester.pump();
+      first.receive('{"id":2,"method":"GET","path":"/api/panes"}');
+      link.calls.last.answer.complete((
+        status: 200,
+        value: {
+          'workVersion': 2,
+          'panes': [
+            {'id': 'secret-work'},
+          ],
+        },
+      ));
+      await tester.pump();
+      first.receive('{"id":3,"method":"GET","path":"/api/panes"}');
+      link.calls.last.answer.complete(held);
+      await tester.pump();
+      await tester.pump();
+      expect(find.text(words('reapproval.heading')), findsOneWidget, reason: reason);
+
+      // A check on its way when the person turns to the phone's own.
+      await tester.ensureVisible(find.text(words('reapproval.check')));
+      await tester.pump();
+      await tester.tap(find.text(words('reapproval.check')));
+      await tester.pump();
+      final late = link.calls.last;
+      final open = find.byKey(const Key('reapproval-direct'));
+      expect(open, findsOneWidget, reason: 'the phone needs no PC for its own assistant: $reason');
+      await tester.ensureVisible(open);
+      await tester.pump();
+      expect(find.descendant(of: open, matching: find.text(words('start.direct'))), findsOneWidget, reason: reason);
+      expect(tester.getSize(open).height, greaterThanOrEqualTo(44), reason: reason);
+      expect(tester.takeException(), isNull, reason: reason);
+      await tester.tap(open);
+      await tester.pump();
+      await tester.pump();
+
+      final asked = link.calls.length;
+      rig.scripts.clear();
+      final page = pageBridge(tester);
+      expect(page, isNot(same(first)), reason: reason);
+      late.answer.complete((status: 200, value: status()));
+      page.receive('{"id":1,"method":"GET","path":"/api/status"}');
+      page.receive('{"id":2,"method":"GET","path":"/api/panes"}');
+      page.receive('{"id":3,"method":"POST","path":"/api/cu/stop","body":{}}');
+      page.receive('{"id":4,"method":"POST","path":"/api/panes/history","body":{"id":"secret-work"}}');
+      await tester.pump();
+      await tester.pump();
+      expect(pageBridge(tester), same(page), reason: "the PC's late yes opens nothing over the chat: $reason");
+      expect(rig.scripts.join(), isNot(contains('secret-work')), reason: reason);
+      final board = replies(rig.scripts).firstWhere((reply) => reply[0] == 2)[2]! as Map;
+      expect(board['standalone'], isTrue, reason: reason);
+      expect(board['panes'], isEmpty, reason: reason);
+      expect((board['assistant'] as Map)['agent'], DirectProvider.openAiApi.id, reason: reason);
+      expect([for (final each in rig.links) each.calls.length], [asked], reason: 'the PC is asked nothing: $reason');
+      expect(rig.vault.data[PairingStore.key], savedRecord(), reason: 'the PC stays paired: $reason');
+
+      page.receive('{"id":5,"method":"DEVICE","path":"home"}');
+      await tester.pump();
+      await tester.pump();
+      expect(find.byKey(const Key('fake-page')), findsNothing, reason: reason);
+      expect(find.text(words('reapproval.heading')), findsOneWidget, reason: reason);
+      expect([for (final each in rig.links) each.calls.length], [asked, 0], reason: 'nor by going back: $reason');
+      final check = find.text(words('reapproval.check'));
+      await tester.ensureVisible(check);
+      await tester.pump();
+      await tester.tap(check);
+      await tester.pump();
+      rig.links.last.calls.single.answer.complete((status: 200, value: status()));
+      await tester.pump();
+      await tester.pump();
+      expect(rig.controller.phase, isA<Paired>(), reason: 'the approval goes on as before: $reason');
+      await tester.pumpWidget(const SizedBox.shrink());
+    }
+  });
+
+  testWidgets('a pressed notification closes the drawer and the sheets over the page it goes to', (tester) async {
+    const channel = MethodChannel('zeroide/assistant_native');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    Object? tap;
+    messenger.setMockMethodCallHandler(channel, (call) async => call.method == 'takeAlertTap' ? tap : null);
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    final rig = Rig(saved: {PairingStore.key: savedRecord()}, direct: phoneAssistant);
+    await rig.controller.start();
+    await pumpApp(tester, rig);
+    final bridge = pageBridge(tester);
+    await tester.tap(find.byKey(const Key('route-badge')));
+    await slide(tester);
+    expect(find.byKey(const Key('app-drawer')), findsOneWidget);
+    bridge.receive('{"id":1,"method":"DEVICE","path":"accounts"}');
+    await slide(tester);
+    expect(find.byType(BottomSheet), findsOneWidget);
+
+    tap = const <String, Object>{};
+    await messenger.handlePlatformMessage(
+      channel.name,
+      const StandardMethodCodec().encodeMethodCall(const MethodCall('alertTapped')),
+      (_) {},
+    );
+    await slide(tester);
+    expect(find.byType(BottomSheet), findsNothing);
+    expect(find.byKey(const Key('app-drawer')), findsNothing);
+    expectSameBridge(tester, bridge, 'the page stays');
+    expect(rig.scripts.last, contains('window.zeroideAlert('));
+  });
+
+  testWidgets('with no account on the phone, the held phone signs in first and Back returns to the approval', (
+    tester,
+  ) async {
+    const held = (status: 403, value: {'error': 'reapproval-required'});
+    final rig = Rig(saved: {PairingStore.key: savedRecord()}, direct: phoneAssistant);
+    await rig.controller.start();
+    await pumpApp(tester, rig, locale: const Locale('ko'));
+    pageBridge(tester).receive('{"id":1,"method":"GET","path":"/api/status"}');
+    rig.links.single.calls.last.answer.complete(held);
+    await tester.pump();
+    await tester.pump();
+    final open = find.byKey(const Key('reapproval-direct'));
+    expect(open, findsOneWidget);
+    await tester.tap(open);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('direct-openAiApi')), findsOneWidget);
+    await tester.tap(find.byTooltip('처음으로'));
+    await tester.pumpAndSettle();
+    expect(find.text('PC에서 이 폰을 다시 승인하세요'), findsOneWidget);
+    expect(rig.vault.data[PairingStore.key], savedRecord());
+  });
+
   testWidgets('one sign-in goes from the welcome screen straight to chat with a single header', (tester) async {
     final rig = Rig(direct: phoneAssistant);
     await rig.controller.start();

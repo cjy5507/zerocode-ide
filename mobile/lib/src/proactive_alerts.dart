@@ -19,6 +19,11 @@ export 'gmail_preview.dart' show gmailPreviewMaxInbox, gmailPreviewMaxUtf8Bytes,
 /// How a local notification went.
 enum AlertResult { scheduled, full, refused }
 
+/// Where a notification was asked for: the conversation, and when its
+/// question was sent. A pressed one hands it back; both are null in one set
+/// by a version that did not say.
+typedef AlertOrigin = ({String? thread, int? asked});
+
 const osPermissionIds = {
   'calendar',
   'reminders',
@@ -71,6 +76,7 @@ class AssistantNative {
     int? hour,
     int? minute,
     int? weekday,
+    AlertOrigin? origin,
   }) async {
     final answer = await _call<String>('scheduleAlert', {
       'id': ?id,
@@ -82,6 +88,8 @@ class AssistantNative {
       'hour': ?hour,
       'minute': ?minute,
       'weekday': ?weekday,
+      'thread': ?origin?.thread,
+      'asked': ?origin?.asked,
     });
     return switch (answer) {
       'scheduled' => AlertResult.scheduled,
@@ -91,6 +99,21 @@ class AssistantNative {
   }
 
   Future<void> cancelAlerts() => _call<void>('cancelAlerts');
+
+  /// Hears that the person pressed one of the notifications while the app
+  /// runs; [takeAlertTap] says which.
+  void onAlertTap(void Function() heard) => _channel.setMethodCallHandler((call) async {
+    if (call.method == 'alertTapped') heard();
+  });
+
+  /// The notification pressed last, once, also the one that started the app;
+  /// null when there is none.
+  Future<AlertOrigin?> takeAlertTap() async {
+    final tap = await _call<Object?>('takeAlertTap');
+    if (tap is! Map) return null;
+    final thread = tap['thread'], asked = tap['asked'];
+    return (thread: thread is String ? thread : null, asked: asked is int ? asked : null);
+  }
 
   /// The open reminders, or null when Reminders is refused or absent.
   Future<List<Map<String, Object?>>?> listReminders() async {

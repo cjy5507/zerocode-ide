@@ -2240,6 +2240,17 @@ body.work-mode:is([data-view="assistant"], [data-view="settings"]) #phone-list-e
 .work-thread .work-body > .work-sub, .work-thread strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .work-sheet .work-thread .work-sub { margin: 0; }
 .work-thread > [aria-current] { background: var(--work-track); }
+.work-clear {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: var(--work-hit);
+  margin: var(--space-3) auto 0;
+  color: var(--signal-halt-ink);
+}
+/* The undo bar of a delete stands where this is: one of the two at a time. */
+.work-sheet:has(> .work-toast) .work-clear { visibility: hidden; }
+.work-halt { background: var(--signal-halt-ink); }
 .work-toast {
   position: fixed;
   left: 50%;

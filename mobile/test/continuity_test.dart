@@ -164,6 +164,91 @@ void main() {
       expect(await shown(await restart()), ['Delete me', 'Yes.']);
     });
 
+    group('deleting every conversation', () {
+      Future<List<dynamic>> listed(DirectAssistantService direct) async =>
+          (await post(direct, {'action': 'threads'}))['threads'] as List;
+
+      /// Three conversations with two AIs, and one note.
+      Future<DirectAssistantService> talkedALot() async {
+        final direct = await signedIn([router, openAi]);
+        direct.select(DirectProvider.openRouter.id);
+        await say(direct, 'First', 'One.');
+        await post(direct, {'action': 'newThread'});
+        await say(direct, 'Second', 'Two.');
+        direct.select(DirectProvider.openAiApi.id);
+        await say(direct, 'Third', 'Three.');
+        await direct.memory!.save('Allergic to peanuts');
+        return direct;
+      }
+
+      test('empties the history for good, the open one and one just deleted too, and leaves the notes', () async {
+        final direct = await talkedALot();
+        final undoable = (await listed(direct)).firstWhere((row) => row['title'] == 'First')['id'];
+        await post(direct, {'action': 'deleteThread', 'id': undoable});
+        final notes = vault.data[AssistantMemoryStore.key];
+        final scope = direct.describe()['scope'];
+
+        final reply = await direct.apply({'action': 'clearThreads', 'key': direct.key, 'count': 2});
+        expect(reply.status, 200);
+        final value = reply.value! as Map;
+        expect(value['threads'], isEmpty);
+        expect(value['scope'], isNot(scope), reason: 'the page reads the new empty conversation');
+        expect(value['agent'], DirectProvider.openAiApi.id, reason: 'the AI in use stays');
+        expect(await shown(direct), isEmpty);
+        final undo = await direct.apply({'action': 'restoreThread', 'key': direct.key, 'id': undoable});
+        expect(undo.status, 409, reason: 'an undo from before brings nothing back');
+
+        final after = await restart();
+        expect(await listed(after), isEmpty);
+        expect(await shown(after), isEmpty);
+        expect(vault.data[AssistantThreadStore.key], isNot(contains('Third')));
+        expect(vault.data[AssistantMemoryStore.key], notes);
+        expect([for (final note in after.memory!.notes) note.text], ['Allergic to peanuts']);
+        expect(after.credentials.keys, containsAll([DirectProvider.openRouter, DirectProvider.openAiApi]));
+      });
+
+      test('ends an answer still coming, and nothing of it is kept', () async {
+        final direct = await signedIn([router]);
+        direct.select(DirectProvider.openRouter.id);
+        provider.replies.add([
+          chat({'content': 'Half an answer'}),
+          hold,
+        ]);
+        await post(direct, {'action': 'send', 'text': 'Asked just now'});
+        await readUntil(direct, (page) => page['live'] == 'Half an answer');
+        final reply = await direct.apply({'action': 'clearThreads', 'key': direct.key, 'count': 1});
+        expect(reply.status, 200);
+        await settle();
+        expect((await post(direct, {'action': 'read', 'after': 0}))['page'], containsPair('status', 'idle'));
+        expect(await listed(await restart()), isEmpty);
+        expect(vault.data[AssistantThreadStore.key], isNot(contains('Half an answer')));
+      });
+
+      test('goes only by the number the person was shown', () async {
+        final direct = await talkedALot();
+        for (final count in [null, '3', 0, 2, 4]) {
+          final reply = await direct.apply({'action': 'clearThreads', 'key': direct.key, 'count': count});
+          expect(reply.status, 409, reason: '$count');
+          expect(reply.value, {'error': 'threads-changed'}, reason: '$count');
+        }
+        expect(await listed(direct), hasLength(3));
+      });
+
+      test('that the phone cannot save deletes nothing and says so', () async {
+        final direct = await talkedALot();
+        final scope = direct.describe()['scope'];
+        vault.failWrite = true;
+        final reply = await direct.apply({'action': 'clearThreads', 'key': direct.key, 'count': 3});
+        vault.failWrite = false;
+        expect(reply.status, 409);
+        expect(reply.value, {'error': 'storage-unavailable'});
+        expect(await listed(direct), hasLength(3));
+        expect(direct.describe()['scope'], scope);
+        expect(await shown(direct), ['Third', 'Three.']);
+        expect(await listed(await restart()), hasLength(3));
+      });
+    });
+
     test('a question the app was closed on is still there, and the next one goes out with it', () async {
       final direct = await signedIn([router]);
       direct.select(DirectProvider.openRouter.id);

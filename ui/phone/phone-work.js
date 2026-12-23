@@ -1244,6 +1244,15 @@ self.phoneWork = function phoneWork(context) {
     } else if (mode !== tab && (tab === "assistant" || tab === "list" || tab === "settings")) go(tab);
   };
   self.zeroideResume = () => { assistant.onResume?.(); };
+  // The person pressed a notification, and the app has opened what it was set
+  // in: [next] is the assistant as a list brings it. Before the first list
+  // there is nothing to do, for that one brings it too.
+  self.zeroideAlert = (next) => {
+    if (!board) return;
+    assistant.sync({ ...board, assistant: next });
+    if (mode !== "assistant") go("assistant");
+    else dismiss();
+  };
 
   // The keyboard is up while the composer's field has focus, or any field has
   // focus and the screen has shrunk: the page folds what it can spare. The

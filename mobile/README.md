@@ -120,13 +120,20 @@ the file after two missed updates.
   shows what the chat began with, what you asked last and when. A chat with
   another account names its AI and goes on with it. Once that account is
   signed out, or its key was changed, the row names no AI: you can read the
-  chat, and your next question in it goes to the account in use.
+  chat, and your next question in it goes to the account in use. **Delete all
+  chats** under the rows says how many go and asks first: it cannot be undone.
+  What the assistant remembers stays.
 - A question that got no answer, or only part of one, stays in the chat with
   **Send again** under it, also after you close the app. The app never sends
   it by itself. What the assistant already did for that question, such as
   reading your calendar, is not done twice while you stay in that chat. A
   team question starts over. **Send again** is gone for a question with a
   photo once you leave the chat, and in a chat whose account is gone.
+- On iPhone, pressing a notification the assistant set for you opens the chat
+  it was set in, at the question that asked for it, also when the app was
+  closed. Nothing is sent. If that chat is no longer kept, your current chat
+  opens and says so. A notification set by an earlier version opens the end
+  of your current chat.
 - You can lock the phone or open another app while an answer is on its way:
   iOS then lets the app go on for a short time. A question whose answer does
   not end in it is there to send again.
@@ -637,6 +644,11 @@ answer:
 - No answer, or a certificate that is not the paired PC's: the app says so
   and keeps waiting.
 - Any other answer: the app says that the PC did not confirm the phone.
+
+**Open personal assistant** on that screen opens the phone's own assistant,
+which needs no PC. The connection to the PC closes first, the PC is asked
+nothing, and none of its work shows there. **⋯ › Back to start** returns to
+this screen.
 
 "Forget this PC" stays on that screen. Approving the phone again on the PC
 gives back reading only. A write that the PC has not allowed again gets the
