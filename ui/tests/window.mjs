@@ -133,7 +133,7 @@ import { installHarnessWaits } from "./harness-waits.mjs";
 import { installBoardWaits, testBoardWaits } from "./board-waits.mjs";
 
 import { testExplorer } from "./explorer.mjs";
-import { testExplorerAgentActivity, testExplorerAgentBurst, testExplorerGit, testExplorerKeys, testExplorerMentions, testExplorerRoot, testExplorerSelection, testExplorerVcs, testExplorerWriting, testExplorerAgentMemory } from "./explorer-agent.mjs";
+import { testExplorerAgentActivity, testExplorerAgentBurst, testExplorerGit, testExplorerKeys, testExplorerMentions, testExplorerRoot, testExplorerRows, testExplorerSelection, testExplorerVcs, testExplorerWriting, testExplorerAgentMemory } from "./explorer-agent.mjs";
 import { testPathBrowser } from "./path-browser.mjs";
 import { testNativeFolderPicker } from "./native-folder-picker.mjs";
 import { testSftpAndTeam } from "./sftp.mjs";
@@ -724,6 +724,7 @@ suite("explorer-git", ({ browser, origin, ok }) => testExplorerGit(browser, orig
 suite("explorer-mentions", ({ browser, origin, ok }) => testExplorerMentions(browser, origin, ok));
 suite("explorer-keys", ({ browser, origin, ok }) => testExplorerKeys(browser, origin, ok));
 suite("explorer-root", ({ browser, origin, ok }) => testExplorerRoot(browser, origin, ok));
+suite("explorer-rows", ({ browser, origin, ok }) => testExplorerRows(browser, origin, ok));
 suite("explorer-vcs", ({ browser, origin, ok }) => testExplorerVcs(browser, origin, ok));
 suite("explorer-selection", ({ browser, origin, ok }) => testExplorerSelection(browser, origin, ok));
 suite("crash", ({ browser, origin, ok }) => testCrashReport(browser, origin, standBackend, ok));

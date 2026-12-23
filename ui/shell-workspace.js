@@ -3668,9 +3668,10 @@ el("aside-refresh").addEventListener("click", () => {
 el("aside-find").addEventListener("click", () => openPalette("file"));
 el("aside-root").addEventListener("click", () => {
   // Back to the top of the tree: clear the search that may be narrowing it,
-  // then reread from the project root.
+  // then reread from the project root with every folder shut.
   fileSearch.value = "";
   setActivityItem("files");
+  fileTree.replaceChildren();
   loadTree(fileTree, "").catch(showError);
 });
 

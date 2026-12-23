@@ -2980,6 +2980,8 @@ async function loadWorkspaceTree() {
     worktreeWrite.deferredTree = worktree;
     return;
   }
+  // The folders open in the workspace that was here are not this one's.
+  fileTree.replaceChildren();
   await loadTree(fileTree, "", listing.value);
 }
 
@@ -3299,6 +3301,10 @@ function treeMenuAt(x, y, seat) {
   openSidebarMenu(x, y, items, row);
 }
 
+/* A folder read again keeps the rows it has: one leaves when its entry is
+ * gone, one is built when an entry is new, and the folders standing open under
+ * it are read again where they stand — so a save, a commit or a file an agent
+ * made moves that file's row and nothing else. */
 async function loadTree(container, path, rootEntries = null) {
   const worktree = activeWorktreePath;
   // The whole tree is the folder the person pinned, if they pinned one
@@ -3318,15 +3324,42 @@ async function loadTree(container, path, rootEntries = null) {
     return;
   }
   if (worktree !== activeWorktreePath) return;
-  container.replaceChildren();
+  const held = new Map();
+  for (const row of container.querySelectorAll(":scope > .tree-row[data-tree-path]")) held.set(row.dataset.treePath, row);
+  // The name being typed for a new entry (`startTreeCreate`) stands above the rows.
+  let last = container.querySelector(":scope > .tree-row.is-editing:not([data-tree-path])");
+  const place = (node) => {
+    let next = last ? last.nextElementSibling : container.firstElementChild;
+    // What stands between two rows kept in order is a row that is gone.
+    while (node.parentNode === container && next !== node) {
+      const gone = next;
+      next = next.nextElementSibling;
+      gone.remove();
+    }
+    if (next !== node) container.insertBefore(node, next);
+    last = node;
+  };
+  const open = [];
   for (const entry of entries) {
     // `.git` is the repository's own machinery, not project content — the one
     // entry a file panel omits rather than dims.
     if (entry.name === ".git") continue;
     const relative = path ? `${path}/${entry.name}` : entry.name;
-    const code = badgeFor(relative);
-    const ignored = code === "!!";
+    const standing = held.get(relative);
+    const kept = standing?.parentNode === container && standing.classList.contains("is-dir") === entry.is_dir;
+    // A row already here wears git's last answer (`paintTreeGit`).
+    const code = kept ? "" : badgeFor(relative);
+    const ignored = kept ? standing.classList.contains("is-ignored") : code === "!!";
     if (ignored && !showGitIgnoredFiles) continue;
+    if (kept) {
+      place(standing);
+      if (entry.is_dir) {
+        const children = standing.nextElementSibling;
+        place(children);
+        if (!children.hidden) open.push(loadTree(children, relative));
+      }
+      continue;
+    }
     const row = document.createElement("div");
     // Nothing is hidden: an ignored entry is shown and *marked*, the way a
     // file panel tells you `target/` is build output instead of pretending
@@ -3350,7 +3383,7 @@ async function loadTree(container, path, rootEntries = null) {
     );
     row.querySelector(".tree-name").textContent = entry.name;
     paintTreeBadge(row, relative, entry.is_dir, code);
-    container.appendChild(row);
+    place(row);
     bindExplorerRow(row, relative, entry);
     if (!entry.is_dir) {
       row.classList.add("is-file");
@@ -3360,7 +3393,7 @@ async function loadTree(container, path, rootEntries = null) {
       const children = document.createElement("div");
       children.className = "tree-children";
       children.hidden = true;
-      container.appendChild(children);
+      place(children);
       row.setAttribute("aria-expanded", "false");
       // One door for folding, whoever knocks: the row's own click and the
       // context menu's New File both open the same folder the same way, and
@@ -3374,9 +3407,8 @@ async function loadTree(container, path, rootEntries = null) {
         row.setAttribute("aria-expanded", fold ? "false" : "true");
         row.querySelector(".icon--twist").classList.toggle("is-open", !fold);
         row.querySelector(".tree-glyph").innerHTML = icon(fold ? "folder" : "folder-open");
-        if (!fold && children.childElementCount === 0) {
-          await loadTree(children, relative);
-        }
+        // Read each time it opens: nothing kept it fresh while it was shut.
+        if (!fold) await loadTree(children, relative);
       };
       row._treeUnfold = unfold;
       actsAsButton(row, () => {
@@ -3389,10 +3421,12 @@ async function loadTree(container, path, rootEntries = null) {
       treeMenuAt(event.clientX, event.clientY, { row, container, path, relative, entry });
     });
   }
+  while (last ? last.nextElementSibling : container.firstElementChild) container.lastElementChild.remove();
   // Rows built just now wear what the tree already knows about them — the
   // agents' marks, the branch (t-24298) — rather than waiting for the next
   // event.
   dressTreeRows(container);
+  await Promise.all(open);
 }
 
 /* ---- searching the checkout: by name, or by what is inside ----

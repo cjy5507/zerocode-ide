@@ -4153,10 +4153,10 @@ el("commit-blocked-details").addEventListener("click", () => {
 el("commit-blocked-close").addEventListener("click", closeCommitBlockedDialog);
 
 /* The tree's badges answer "how far is this from the last commit", and a
- * commit moves what they are measured against — so they are re-read. That
- * costs whatever folders were expanded, which is the lesser wrong: a badge
+ * commit moves what they are measured against — so they are re-read: a badge
  * still calling a committed file modified is a lie the panel would keep
- * telling until something else happened to redraw it. */
+ * telling until something else happened to redraw it. The files are read
+ * beside them, for one a save just made. */
 async function reloadBadges() {
   await refreshScm();
   await loadTree(fileTree, "");
