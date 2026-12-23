@@ -2983,56 +2983,6 @@ fn resumed_compacted_session_reinjects_recovery_reminder() {
 }
 
 #[test]
-fn registered_plugin_tools_count_as_long_running() {
-    let mut runtime = ConversationRuntime::new(
-        Session::new(),
-        NoopApiClient,
-        StaticToolExecutor::new(),
-        PermissionPolicy::new(PermissionMode::DangerFullAccess),
-        vec!["base prompt".to_string()],
-    );
-
-    // Built-in long-running tools are recognized out of the box; a plugin
-    // tool name is not, until the host registers it.
-    assert!(runtime.tool_is_long_running("Bash"));
-    assert!(runtime.tool_is_long_running("Skill"));
-    assert!(!runtime.tool_is_long_running("my_plugin_tool"));
-
-    runtime.set_long_running_tools(["my_plugin_tool".to_string()]);
-
-    // Now the plugin tool dispatches via spawn_blocking like Bash, while
-    // built-ins stay recognized and concurrency-safe tools stay excluded.
-    assert!(runtime.tool_is_long_running("my_plugin_tool"));
-    assert!(runtime.tool_is_long_running("WebFetch"));
-    assert!(!runtime.tool_is_long_running("Read"));
-}
-
-#[test]
-fn long_running_predicate_marks_dynamic_tools() {
-    let mut runtime = ConversationRuntime::new(
-        Session::new(),
-        NoopApiClient,
-        StaticToolExecutor::new(),
-        PermissionPolicy::new(PermissionMode::DangerFullAccess),
-        vec!["base prompt".to_string()],
-    );
-
-    // A live MCP server tool is in neither the static list nor the plugin
-    // snapshot, so without a predicate it dispatches via block_in_place and
-    // its blocking network RPC freezes the whole render loop.
-    assert!(!runtime.tool_is_long_running("context7__query-docs"));
-
-    // Production installs the registry's `has_runtime_tool` here; tools it
-    // flags now dispatch via spawn_blocking, leaving other tools untouched.
-    runtime.set_long_running_predicate(std::sync::Arc::new(|name: &str| {
-        name.starts_with("context7__")
-    }));
-    assert!(runtime.tool_is_long_running("context7__query-docs"));
-    assert!(runtime.tool_is_long_running("Bash")); // static list still wins
-    assert!(!runtime.tool_is_long_running("Read")); // concurrency-safe stays out
-}
-
-#[test]
 fn transient_reminder_toggles_idempotently_and_preserves_siblings() {
     const REMINDER: &str = "[ultracode reminder]";
     const SIBLING: &str = "[other reminder]";

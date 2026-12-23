@@ -1242,19 +1242,6 @@ impl GlobalToolRegistry {
             .clone()
     }
 
-    /// Names of all registered plugin-backed tools. The runtime treats these
-    /// as long-running (executed via `spawn_blocking`) because each plugin
-    /// tool spawns a blocking subprocess like `Bash` — running it inline would
-    /// freeze the TUI render loop.
-    #[must_use]
-    pub fn plugin_tool_names(&self) -> Vec<String> {
-        self.plugin_tools
-            .iter()
-            .filter(|tool| !self.is_tool_disabled(&tool.definition().name))
-            .map(|tool| tool.definition().name.clone())
-            .collect()
-    }
-
     /// Snapshot every currently resolvable tool name, including builtins kept
     /// off the wire, runtime/MCP tools, and plugin tools. This is deliberately
     /// broader than [`Self::definitions`]: Anthropic accepts historical tool
@@ -2319,25 +2306,6 @@ mod tests {
     }
 
     #[test]
-    fn plugin_tool_names_lists_registered_plugin_tools() {
-        let registry = crate::tests::with_plugin_tools_outside_cwd_windows(vec![
-            plugin_tool("alpha_tool"),
-            plugin_tool("beta_tool"),
-        ])
-        .expect("registry builds");
-
-        let mut names = registry.plugin_tool_names();
-        names.sort();
-        assert_eq!(names, ["alpha_tool", "beta_tool"]);
-    }
-
-    #[test]
-    fn plugin_tool_names_is_empty_without_plugins() {
-        let registry = crate::tests::with_plugin_tools_outside_cwd_windows(Vec::new()).expect("empty registry");
-        assert!(registry.plugin_tool_names().is_empty());
-    }
-
-    #[test]
     fn resolvable_tool_names_include_deferred_runtime_and_plugin_tools() {
         let registry = crate::tests::with_plugin_tools_outside_cwd_windows(vec![plugin_tool("plugin_demo")])
             .expect("plugin registry")
@@ -2669,7 +2637,6 @@ mod tests {
         assert!(registry.is_tool_disabled("mcp__demo__echo"));
         assert!(registry.is_tool_disabled("plugin_demo"));
         assert!(!registry.has_runtime_tool("mcp__demo__echo"));
-        assert!(registry.plugin_tool_names().is_empty());
 
         let advertised = registry
             .definitions(None)

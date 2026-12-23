@@ -139,7 +139,7 @@ fn dispatch_concurrent_tool_result(
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Same meta-tool handling as the serial CliToolExecutor path, so
         // `ListMcpResourcesTool` & friends don't hit `call_tool` and fail as
-        // "unknown MCP tool" when dispatched concurrently/long-running.
+        // "unknown MCP tool" when dispatched concurrently.
         state.dispatch_runtime_tool(tool_name, value).map(runtime::ToolExecutionResult::from)
     } else {
         tool_registry
@@ -506,19 +506,6 @@ pub(crate) fn build_runtime_with_plugin_state(
         });
     runtime.set_concurrent_result_dispatch(concurrent_dispatch);
     install_subagent_mcp_passthrough(&tool_registry, mcp_state.clone());
-    // Plugin tools spawn a blocking subprocess; mark them long-running so they
-    // dispatch via spawn_blocking and never freeze the TUI render loop.
-    runtime.set_long_running_tools(tool_registry.plugin_tool_names());
-    // MCP / runtime tools do blocking network RPC. Flag them long-running via a
-    // *live* predicate rather than a snapshot: the registry's runtime-tool set is
-    // refreshed on mid-session `tools/list_changed`, and the predicate shares
-    // that registry's `Arc`, so newly announced MCP tools are covered too.
-    // Without this they dispatch via `block_in_place`, whose synchronous RPC
-    // freezes the whole TUI render loop (spinner + timer), not just the stream.
-    let long_running_registry = tool_registry.clone();
-    runtime.set_long_running_predicate(std::sync::Arc::new(move |name: &str| {
-        long_running_registry.has_runtime_tool(name)
-    }));
 
     let mut built = BuiltRuntime::new(
         runtime,

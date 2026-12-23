@@ -111,9 +111,9 @@ fn mcp_tool_call_timeout_message(
 /// they skip frames whose JSON-RPC id does not match the one they await, so the
 /// next call cannot desync onto a stale response.
 ///
-/// This stays async-shaped rather than parking a thread: MCP tools are flagged
-/// long-running (see `runtime_support`), so this whole call already runs under
-/// `spawn_blocking` and the TUI spinner/elapsed keeps ticking while it waits.
+/// This stays async-shaped rather than parking a thread: the turn loop sends
+/// every tool through `spawn_blocking`, so this whole call already runs there
+/// and the TUI spinner/elapsed keeps ticking while it waits.
 fn run_mcp_call_bounded<T>(
     qualified_tool_name: &str,
     call: impl Future<Output = T>,
@@ -496,7 +496,7 @@ impl RuntimeMcpState {
     /// handling here; every other name is an actual server tool routed to
     /// [`Self::call_tool`]. Shared by the serial [`crate::CliToolExecutor`] and
     /// the concurrent-dispatch path so both agree — otherwise a meta-tool routed
-    /// through the concurrent/long-running path reaches `call_tool` and fails as
+    /// through the concurrent path reaches `call_tool` and fails as
     /// "unknown MCP tool".
     pub(crate) fn dispatch_runtime_tool(
         &mut self,

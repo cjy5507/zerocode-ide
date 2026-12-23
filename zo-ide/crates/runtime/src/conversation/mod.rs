@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use core_types::MemoryRetriever;
@@ -76,8 +76,8 @@ pub use step_effort::{
 };
 pub use reminders::{PRELUDE_FANNED_OUT_REMINDER, ROUTE_HINT_REMINDER_PREFIX};
 pub use tool::{
-    is_fan_out_tool, ConcurrentDispatchFn, ConcurrentResultDispatchFn, LongRunningPredicate,
-    ResolvedToolCall, StaticToolExecutor, ToolExecutionResult, ToolExecutor,
+    is_fan_out_tool, ConcurrentDispatchFn, ConcurrentResultDispatchFn, ResolvedToolCall,
+    StaticToolExecutor, ToolExecutionResult, ToolExecutor,
 };
 use tool::rides_a_wave;
 
@@ -91,8 +91,8 @@ use streaming::{
     build_async_permission_request, tool_input_print_from, tool_preview_from, tool_summary_line, CapturePrompter,
 };
 use tool::{
-    is_concurrency_safe, is_long_running, sleep_tool_cut_short, sleep_tool_execution_input,
-    tool_execution_input, unblock_tool_execute, ToldCall,
+    is_concurrency_safe, sleep_tool_cut_short, sleep_tool_execution_input, tool_execution_input,
+    unblock_tool_execute, ToldCall,
 };
 use repetition::{SurfaceRepetitionState, ToolBatchRepetitionHardStops};
 // Turn-stop policy (cost breaker vs behavior heuristic). Shared with the
@@ -1025,16 +1025,6 @@ pub struct ConversationRuntime<C, T> {
     /// the turn-end gate stands down inside one, because a leg's completion is
     /// judged by the VERIFY leg that follows it, not by a check of its own.
     deep_subturn_depth: u32,
-    /// Tool names that must run via `spawn_blocking` even though they are not
-    /// built-in long-running tools. Plugin-backed tools spawn a blocking
-    /// subprocess (like `Bash`), so the host registers their names here to
-    /// keep the TUI render loop from freezing during execution. See
-    /// [`is_long_running`] for the built-in set.
-    long_running_tool_names: BTreeSet<String>,
-    /// Predicate marking *additional* tools as long-running, evaluated live so
-    /// it tracks tools registered after construction — notably MCP server tools,
-    /// whose blocking network RPC would otherwise freeze the TUI render loop.
-    long_running_predicate: Option<LongRunningPredicate>,
     /// Rolling fingerprints of the most recent tool calls in the current turn.
     /// Used to detect a confused agent re-issuing an identical call and nudge
     /// it to break out. Cleared at each turn start; see
@@ -2122,8 +2112,6 @@ where
             autonomous_surface: false,
             streaming_promise_check_enabled: true,
             deep_subturn_depth: 0,
-            long_running_tool_names: BTreeSet::new(),
-            long_running_predicate: None,
             tool_fingerprint_counts: HashMap::new(),
             tool_repetition_pending_hard_stop_fps: HashSet::new(),
             tool_repetition_hard_stop_fps: HashSet::new(),
