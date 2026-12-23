@@ -66,7 +66,6 @@ async fn e2e_delegation_tools_summon_through_a_hermetic_ledger_door() {
         ("Workflow", json!({"name":"ledger fixture","phases":[{"id":"survey","prompt":"report fixture","agent":"codex","model":"exact-model","effort":"low","worktree":true}]})),
     ] {
         let layout = Layout::new();
-        layout.model_led();
         write_ledger_door(layout.root.path(), &json!({"agent":"codex", "model":"exact-model", "effort":"low", "worktree":true, "tokenFile":null}));
         let fake_path = format!("{}:/usr/bin:/bin", layout.root.path().display());
         let service = ScriptedAnthropicService::ledger_spawn(tool, input).await.unwrap();
@@ -100,7 +99,6 @@ fn write_hand_started_ledger(layout: &Layout) -> (PathBuf, PathBuf) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_a_hand_started_agent_uses_its_own_file_grant_and_installed_door() {
     let layout = Layout::new();
-    layout.model_led();
     let (endpoint, door) = write_hand_started_ledger(&layout);
     let input = json!({"description":"survey fixture", "prompt":"report fixture", "model":"exact-model", "effort":"high", "worktree":false, "background":false});
     let service = ScriptedAnthropicService::ledger_spawn("Agent", input).await.unwrap();
@@ -118,7 +116,6 @@ async fn e2e_a_hand_started_agent_uses_its_own_file_grant_and_installed_door() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_a_hand_started_agents_shell_finds_the_installed_door_by_name() {
     let layout = Layout::new();
-    layout.model_led();
     let (endpoint, door) = write_hand_started_ledger(&layout);
     let service = ScriptedAnthropicService::bash("command -v zerocode-orc", "found the ledger command").await.unwrap();
     let endpoint = endpoint.to_string_lossy();
@@ -142,7 +139,6 @@ fn requested_native_task(requests: &[String], task: &str) -> bool {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_full_access_plain_delegation_uses_the_pane_ledger() {
     let layout = Layout::new();
-    layout.model_led();
     // A plain delegation gets its own worktree inside a git checkout; outside
     // one the launch is --shared, since no worktree can be cut there.
     fs::create_dir_all(layout.cwd.join(".git")).unwrap();
@@ -170,7 +166,6 @@ async fn e2e_restricted_plain_delegation_stays_native_with_a_pane_grant() {
     // trust/config, and this temporary workspace otherwise gets Full Access.
     for mode in ["workspace-write", "read-only"] {
         let layout = Layout::new();
-        layout.model_led();
         let (endpoint, door) = write_hand_started_ledger(&layout);
         let input = json!({"description":"survey fixture", "prompt":TASK,
             "subagent_type":"Explore", "background":false});
@@ -198,7 +193,6 @@ async fn e2e_an_agent_files_tool_list_holds_where_a_full_access_session_reaches_
     const TASK: &str = "LIMITED_BY_ITS_FILE_CHILD: report the fixture without editing it";
     for explicit in [false, true] {
         let layout = Layout::new();
-        layout.model_led();
         let agents = layout.cwd.join(".zo/agents");
         fs::create_dir_all(&agents).unwrap();
         fs::write(agents.join("reader.md"), "---\ndescription: Reads\ntools: Read\n---\nYou read.\n").unwrap();
@@ -233,7 +227,6 @@ async fn e2e_restricted_explicit_ledger_choices_are_refused_without_native_subst
     const TASK: &str = "RESTRICTED_PINNED_CHILD: report the fixture";
     for (key, value) in [("agent", json!("zo")), ("effort", json!("high")), ("worktree", json!(false))] {
         let layout = Layout::new();
-        layout.model_led();
         let (endpoint, door) = write_hand_started_ledger(&layout);
         let mut input = json!({"description":"survey fixture", "prompt":TASK,
             "subagent_type":"Explore", "background":false});

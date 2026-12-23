@@ -13,10 +13,9 @@
 use super::policy::RouteTaskComplexity;
 
 /// Maximum autonomous repair rounds a verification loop may run before it must
-/// escalate, keyed by task complexity. ONE table — the no-hardcoding contract,
-/// the same discipline as the host-prelude fan-out width table. Harder tasks
-/// earn more rounds; a trivial task gets a single corrective pass. `Unknown`
-/// takes the cautious middle rather than the maximum.
+/// escalate, keyed by task complexity. ONE table — the no-hardcoding contract.
+/// Harder tasks earn more rounds; a trivial task gets a single corrective
+/// pass. `Unknown` takes the cautious middle rather than the maximum.
 #[must_use]
 pub fn completion_ceiling_for(complexity: RouteTaskComplexity) -> usize {
     match complexity {

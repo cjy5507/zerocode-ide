@@ -42,7 +42,7 @@ impl Workspace {
         let sessions = sessions.canonicalize().unwrap();
         let state = state.canonicalize().unwrap();
         fs::write(home.join("settings.json"), serde_json::to_vec(&json!({
-            "smart": { "autoClassifier": "off", "orchestration": "model" }
+            "smart": { "autoClassifier": "off" }
         })).unwrap()).unwrap();
         Self { _root: root, cwd, home, sessions, state }
     }
@@ -242,7 +242,7 @@ async fn native_process_applies_and_revokes_saved_preferences_without_rewriting_
     assert_eq!(first_request["system"], resumed_request["system"]);
     fs::write(workspace.home.join("settings.json"), serde_json::to_vec(&json!({
         "autoMemoryEnabled": false,
-        "smart": { "autoClassifier": "off", "orchestration": "model" }
+        "smart": { "autoClassifier": "off" }
     })).unwrap()).unwrap();
     let before_disabled = requests.len();
     let disabled = workspace.run(&service, true, "Continue with saved memory disabled.\n/exit\n").await;

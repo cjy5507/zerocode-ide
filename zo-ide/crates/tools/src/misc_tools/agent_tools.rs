@@ -364,8 +364,8 @@ pub(crate) struct AgentInput {
     /// (t-3959). A TRUSTED, host-resolved value: the Smart router smuggles
     /// the worker's `name` (`__zo_route_judged_agent`, computed by
     /// `smart_router::apply::planner_bound_judged_agent_names` before any
-    /// agent id exists), and `run_spawn_multi_agent_with_timeout_and_hooks`
-    /// resolves that name to the worker spawned earlier in the SAME batch
+    /// agent id exists), and `run_spawn_multi_agent` resolves that name to
+    /// the worker spawned earlier in the SAME batch
     /// before building this input; the verify-by-default loop binds its
     /// verifier to the implementer attempt that just finished. Hidden from
     /// tool input; `None` when this agent has no recognized judged worker

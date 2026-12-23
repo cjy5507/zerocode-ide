@@ -11,8 +11,7 @@
 //! another by a repository's `true`; `allowCrossProviderDiversity`, which has
 //! the checking roles prefer another provider, was switched back on the same
 //! way, and so was `classifierFallback: "auto"`, which moves a refused turn to
-//! another model without asking, and `orchestration: "auto"`, which has the
-//! host spawn helpers of its own; and a `providerAllowlist` of theirs was
+//! another model without asking; and a `providerAllowlist` of theirs was
 //! replaced by the repository's — by `[]`, which is every provider.
 //!
 //! The same held for three settings beside those (152). `smart.policy` other
@@ -54,7 +53,7 @@ struct Narrowed {
     asks: fn(Option<&JsonValue>) -> u8,
 }
 
-const NARROWED: [Narrowed; 7] = [
+const NARROWED: [Narrowed; 6] = [
     Narrowed { key: "enabled", asks: switch },
     Narrowed { key: "autoClassifier", asks: classifier },
     // Whether a helper that checks another's work starts at the connected
@@ -63,8 +62,6 @@ const NARROWED: [Narrowed; 7] = [
     // Whether a turn the provider refused goes on at another model: never,
     // after the person said yes, or at once.
     Narrowed { key: "classifierFallback", asks: refusal_fallback },
-    // Whether the host spawns helpers of its own before a broad turn.
-    Narrowed { key: "orchestration", asks: host_orchestration },
     // Whether the checking roles prefer a provider other than the session's,
     // and whether a turn that ran out of quota goes on at one.
     Narrowed { key: "allowCrossProviderDiversity", asks: switch },
@@ -130,17 +127,6 @@ fn refusal_fallback(said: Option<&JsonValue>) -> u8 {
         ClassifierFallback::Ask => 1,
         ClassifierFallback::Auto => 2,
     }
-}
-
-/// `smart.orchestration` as its reader takes it (`tools` `HostOrchestration`):
-/// `model` and `off` in any case keep the host from spawning; anything else —
-/// `auto`, another word, nothing — lets it.
-fn host_orchestration(said: Option<&JsonValue>) -> u8 {
-    let keeps_out = said
-        .and_then(JsonValue::as_str)
-        .map(str::trim)
-        .is_some_and(|word| word.eq_ignore_ascii_case("model") || word.eq_ignore_ascii_case("off"));
-    u8::from(!keeps_out)
 }
 
 /// `smart.policy` as its reader takes it (`SmartPolicy::from_settings_value`):
@@ -426,27 +412,6 @@ mod tests {
         assert!(!kept("{}", &says(r#""auto""#), key));
         assert!(kept("{}", &says(r#""ask""#), key));
         assert!(kept("{}", &says(r#""off""#), key));
-    }
-
-    #[test]
-    fn a_repository_may_keep_the_host_from_spawning_and_not_let_it_spawn() {
-        let key = "orchestration";
-        let says = |word: &str| format!(r#"{{"smart":{{"orchestration":{word}}}}}"#);
-        for (persons, repository, stays) in [
-            (r#""model""#, r#""auto""#, false),
-            (r#""off""#, r#""auto""#, false),
-            // Another word, no string: the reader's `auto`.
-            (r#""model""#, r#""sometimes""#, false),
-            (r#""off""#, "null", false),
-            (r#""model""#, r#""OFF""#, true),
-            (r#""model""#, r#"" Model ""#, true),
-            (r#""auto""#, r#""auto""#, true),
-            (r#""auto""#, r#""model""#, true),
-        ] {
-            assert_eq!(kept(&says(persons), &says(repository), key), stays, "{persons} then {repository}");
-        }
-        assert!(kept("{}", &says(r#""auto""#), key), "nothing said is auto");
-        assert!(kept("{}", &says(r#""model""#), key));
     }
 
     /// What `repository` says of `smart.providerAllowlist` once it was read

@@ -71,16 +71,6 @@ impl SmartTurnWiring {
     }
 }
 
-/// What the turn's Smart installation hands back: who orchestrates the
-/// turn's sub-agents, and what became of its route.
-pub(crate) struct SmartTurnInstalled {
-    pub(crate) orchestration: tools::HostOrchestration,
-    /// What the switch observer saw of the route this turn: the first
-    /// switch that unseated it, if any — read at the turn's end for the
-    /// routing seat's label (t-5806, `tools::note_route_followed`).
-    pub(crate) route_watch: Arc<RouteWatch>,
-}
-
 /// The routing seat's witness for one turn: whether a model switch unseated
 /// the route the judgment took part in before the turn ended.
 ///
@@ -117,16 +107,17 @@ pub(crate) struct SmartTurnInput<'a> {
     pub(crate) route_fact: &'a super::route_fact::RouteFactSender,
 }
 
-/// Install this turn's Smart routes and answer who orchestrates its
-/// sub-agents (`smart.orchestration`), read from the same merged settings
-/// snapshot so the two can never disagree.
+/// Install this turn's Smart routes, and hand back what the switch observer
+/// will have seen of the route: the first switch that unseated it, if any —
+/// read at the turn's end for the routing seat's label (t-5806,
+/// `tools::note_route_followed`).
 pub(crate) fn install_smart_turn(
     runtime: &mut BuiltRuntime,
     cwd: &Path,
     session_id: &str,
     allowed_tools: Option<&AllowedToolSet>,
     turn: SmartTurnInput<'_>,
-) -> SmartTurnInstalled {
+) -> Arc<RouteWatch> {
     let SmartTurnInput {
         complexity,
         turn_effort,
@@ -143,7 +134,6 @@ pub(crate) fn install_smart_turn(
     runtime::declare_conversation_anchor_ttl(
         api::conversation_cache_plan(runtime.api_client().model()).ttl,
     );
-    let orchestration = routing.orchestration;
     // The step effort governor for this turn: the person's `smart.zoStepEffort`
     // word, the turn's effort as its base, the connected inventory's rungs
     // beside the main model. Resolved before the runtime is borrowed below,
@@ -180,10 +170,7 @@ pub(crate) fn install_smart_turn(
             watch.note(switch.trigger);
         }) as runtime::SwitchObserver));
     }
-    SmartTurnInstalled {
-        orchestration,
-        route_watch,
-    }
+    route_watch
 }
 
 /// The step effort governor for this turn
@@ -302,18 +289,6 @@ fn rung_neighbours(inventory: &runtime::ModelInventory, main_model: &str) -> (Op
     (heavier, cross_top)
 }
 
-/// The plan shape the host's prelude decision amounts to: a fan-out is a
-/// host pre-analysis of that width, anything else leaves the model alone.
-/// The shape a turn's verdicts carry.
-pub(crate) fn plan_shape_of(decision: tools::HostPrelude) -> runtime::PlanShape {
-    match decision {
-        tools::HostPrelude::Fanout { width } => runtime::PlanShape::HostPrelude {
-            width: u32::try_from(width).unwrap_or(u32::MAX),
-        },
-        tools::HostPrelude::ModelLed => runtime::PlanShape::Solo,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::future::Future;
@@ -428,7 +403,6 @@ mod tests {
             refusal_fallback_model: Some("google-latest".to_string()),
             classifier_fallback: runtime::ClassifierFallback::Auto,
             quota_wait_band: Duration::from_secs(7 * 60),
-            orchestration: tools::HostOrchestration::Auto,
         })
     }
 

@@ -363,7 +363,7 @@ fn parked_ms_for(kind: api::ProviderKind) -> u64 {
 }
 
 /// The model the probe itself runs on: the fast tier of the provider the
-/// session is on ([`crate::fanout::fast_tier_model`], the pick the fold
+/// session is on ([`crate::fast_model::fast_tier_model`], the pick the fold
 /// makes), or `None` where that provider has none of its own — a person's
 /// own provider whose `providers` row names no `fast_model`, a name the
 /// catalog does not know, a provider whose catalog lists no fast tier.
@@ -380,12 +380,12 @@ fn parked_ms_for(kind: api::ProviderKind) -> u64 {
 /// A session spelled `<provider key>/<id>` with one of the model catalog's
 /// own keys is on the provider that key names, whatever the id reads as, and
 /// so is a row the person wrote into the catalog: the probe asks that
-/// provider's fast model ([`crate::fanout::fast_tier_model`], which reads
+/// provider's fast model ([`crate::fast_model::fast_tier_model`], which reads
 /// where the session's requests go in the order its client is built). In
 /// v1.1.146 and v1.1.147 the pick still read the id after the slash, so
 /// where key and id parted — `openai/gemini-…` — nobody was asked.
 fn probe_model(parent_model: &str) -> Option<String> {
-    crate::fanout::fast_tier_model(Some(parent_model))
+    crate::fast_model::fast_tier_model(Some(parent_model))
 }
 
 /// Whether the probe has a model to ask for a session on `parent_model`

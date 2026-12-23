@@ -13,8 +13,7 @@
   토큰 가격도 그때 함께 새로 받는다: models.dev의 공급자별 가격 목록을 `<zo home>/cache/model-catalog/prices.json`에 두고 zo와 창이 같이 읽는다. 바이너리에 실린 확인된 가격이 먼저고,
   거기 없는 모델과 그 뒤에 바뀐 가격만 이 파일이 채운다. `ZO_DISABLE_MODEL_DISCOVERY`는 둘 다 끈다.
 - **TUI**: codex 식 접기·리사이즈 재접기·인라인 팝업, Working 줄이 현재 도구·대상·경과와 헬퍼 파도, 15 s 뒤 모델 대기, 60 s 뒤 정적을 말한다.
-- **서브에이전트**: `Agent`·`SpawnMultiAgent`·`Workflow`·`Task`. 인라인 헬퍼 또는 팀메이트 판(`--teammate <dir>`, 창이 판을 연다).
-- **난이도 오케스트레이션**: 스마트 라우터가 매 턴을 판정하고, `Large`면 호스트가 먼저 최대 4갈래 읽기 전용 사전 분석을 병렬로 돌려 결과를 문맥에 앉힌 뒤 모델이 그 위에서 종합한다(`smart.orchestration auto|model|off`, 배너로 무엇을 하는지 먼저 말한다). Medium 이하는 모델이 이끈다 — `docs/design/zo-orchestration-by-difficulty.md`.
+- **서브에이전트**: `Agent`·`SpawnMultiAgent`·`Workflow`·`Task`. 인라인 헬퍼 또는 팀메이트 판(`--teammate <dir>`, 창이 판을 연다). 나눌지는 모델이 정한다.
 - **판단 Shadow**(기본 꺼짐): `smart.decisionShadow: "shadow"`이면 라우팅 probe가 읽는 과업마다 같은 규칙표의 typed 판단을 TypeSafe System One(`jev-latest`, 키 `TYPESAFE_API_KEY`)에 묻고
   probe 옆에 적는다 — **과업 글의 앞 2,000자가 `api.typesafe.ai`로 간다.** 라우팅은 바뀌지 않고, 턴은 기다리지 않는다. 원장은 지문만 든 `smart-router/decision-shadow.jsonl`,
   읽는 곳은 `zo --doctor`의 Jev 행과 `zo decision-shadow eval --labels <file.jsonl>` — `../docs/design/jev-decision-shadow-20260917.md`.
@@ -156,11 +155,10 @@ zo-ide/
 `~/.zo/projects/<slug>/sessions/*.jsonl`(턴마다 영속), `~/.zo/projects/<slug>/state/agents/`(헬퍼 명부 — 세션 소유 registry + 채택 미러, t-2511 착지),
 `~/.zo/cache/`(모델 카탈로그·프롬프트 캐시 원장), `~/.zo/logs/zo-ide.log`.
 
-zo가 값싼 모델에 맡기는 일 가운데 둘은 세션이 쓰는 공급자 안에 머문다: 한도를 넘긴 도구 출력 접기(`toolDigest`, 기본 켜짐), 병렬 과업 나누기.
+한도를 넘긴 도구 출력 접기(`toolDigest`, 기본 켜짐)는 세션이 쓰는 공급자 안의 값싼 모델에 맡긴다.
 접기는 그 공급자에 제 빠른 모델이 있을 때만 그 모델에 묻는다.
 사용자 지정 공급자(`providers`, 내장 DeepSeek 포함)는 `fast_model`을 적지 않으면 제 빠른 모델이 없고, 로컬 모델과 카탈로그가 모르는 이름의 세션에도 없다. 그런 세션은 접지 않고 넘친 출력의 앞뒤를 자른다.
-사용자 지정 공급자에는 제 빠른 모델을 적어 줄 수 있다: 그 공급자의 `providers` 줄에 `"fast_model": "<id>"`를 적으면, 그 공급자가 서비스하는 세션의 접기 · 나누기 · 난이도 판정이 그 모델에 묻는다(예: `{"name": "myhost", "base_url": "…", "models": ["big", "small"], "fast_model": "small"}`). `<id>`는 그 줄의 `models`에 있는 것이어야 하고, 없으면 적지 않은 것과 같다. 요청은 그 공급자의 끝점으로만 가고, 모델은 `<공급자 이름>/<id>`로 가리킨다(끝점에는 `<id>`만 보낸다). 그 이름이 그 공급자로 되돌아오지 않으면 묻지 않는다: 같은 이름의 공급자가 앞에 또 있고 그쪽도 그 id를 서비스하는 경우, 공급자 이름이 비었거나 `/` · `://`가 든 경우가 그렇다. `fast_model`의 값이 글자가 아니면(숫자 · 참거짓 · 목록) 그 키만 버리고 한 줄로 알린다. 적으면 그 모델로 가는 요청이 는다 — 접기는 한도를 넘긴 도구 출력 전체(최대 240,000자)와 그 도구 입력의 앞 400자를, 난이도 판정은 턴의 말과 도우미의 과업 글을 싣는다. 전에는 이런 세션에서 둘 다 나가지 않았다. 적지 않으면 전과 같다. 내장 DeepSeek에는 zo가 대신 적어 두지 않았다.
-과업 나누기는 제 빠른 모델이 없는 세션(`fast_model`을 적지 않은 사용자 지정 공급자 포함)에서 세션의 제 모델로 묻는다. 나누기도 접기 · 난이도 판정처럼 세션이 그 공급자에서 쓰는 로그인으로 묻는다.
+사용자 지정 공급자에는 제 빠른 모델을 적어 줄 수 있다: 그 공급자의 `providers` 줄에 `"fast_model": "<id>"`를 적으면, 그 공급자가 서비스하는 세션의 접기 · 난이도 판정이 그 모델에 묻는다(예: `{"name": "myhost", "base_url": "…", "models": ["big", "small"], "fast_model": "small"}`). `<id>`는 그 줄의 `models`에 있는 것이어야 하고, 없으면 적지 않은 것과 같다. 요청은 그 공급자의 끝점으로만 가고, 모델은 `<공급자 이름>/<id>`로 가리킨다(끝점에는 `<id>`만 보낸다). 그 이름이 그 공급자로 되돌아오지 않으면 묻지 않는다: 같은 이름의 공급자가 앞에 또 있고 그쪽도 그 id를 서비스하는 경우, 공급자 이름이 비었거나 `/` · `://`가 든 경우가 그렇다. `fast_model`의 값이 글자가 아니면(숫자 · 참거짓 · 목록) 그 키만 버리고 한 줄로 알린다. 적으면 그 모델로 가는 요청이 는다 — 접기는 한도를 넘긴 도구 출력 전체(최대 240,000자)와 그 도구 입력의 앞 400자를, 난이도 판정은 턴의 말과 도우미의 과업 글을 싣는다. 전에는 이런 세션에서 둘 다 나가지 않았다. 적지 않으면 전과 같다. 내장 DeepSeek에는 zo가 대신 적어 두지 않았다.
 접기는 `"toolDigest": "off"` 또는 `ZO_TOOL_DIGEST=off`로 끈다.
 스마트 라우터의 난이도 판정(`smart.autoClassifier`, 기본 `probed`)도 같은 규칙을 따른다. 턴의 말과 도우미의 과업 글은 세션이 쓰는 공급자의 빠른 모델에만 묻는다. 판정을 부르는 설정값은 `probed` 하나다: `deterministic` · `assisted`에서는 턴에도 도우미에도 빠른 모델 판정을 묻지 않는다(Jev 판단을 켠 세션이 비교용으로 뽑는 대조 표본도 묻지 않고, Jev 판단 자체는 그 스위치대로 묻는다). `off`는 판정도 Jev 판단도 묻지 않는다 — 도우미의 모델 고르기까지 끄려면 `smart.enabled: false`. 세션의 공급자는 모델 카탈로그가 먼저 말한다: 모델을 `<공급자 키>/<id>`로 적었으면 id가 어떻게 읽히든 그 키의 공급자이고(`openai/gemini-…` 세션은 OpenAI의 빠른 모델에 묻는다), 카탈로그에 손으로 적은 줄은 적힌 공급자의 것이다. 접기 · 나누기도 같은 읽기를 쓴다. 제 빠른 모델이 없는 세션은 묻지 않고 낱말 판정표만 쓴다(Jev 판단을 켠 세션은 그 답이 대신 정한다).
 
@@ -171,7 +169,7 @@ zo가 값싼 모델에 맡기는 일 가운데 둘은 세션이 쓰는 공급자
 - 주 모델의 답이 번번이 깨진 것으로 끝나(`MALFORMED_RESPONSE` 등) 다시 묻기를 다 쓰면 그 턴만 쿼터 넘김의 모델로 이어 간다: `smart.quotaFallback`이 켜져 있고 `smart.classifierFallback`이 `auto`일 때만이다. `ask` · `off`에서는 넘기지 않고 「다시 보내거나 /model로 바꾸라」는 안내로 끝난다. 다음 턴은 고른 모델에서 다시 시작한다.
 - `"smart": {"enabled": false}`는 위 넷을 함께 끈다.
 - 저장소가 커밋한 설정(`<작업 폴더>/.zo/settings.json`)은 아래 키에서 사람의 값보다 넓히지 못한다(좁히기만 한다). 적은 키와 값 밖의 설정은 이 규칙 밖이다.
-  - `smart.enabled` · `smart.autoClassifier` · `smart.classifierFallback` · `smart.orchestration` · `smart.quotaFallback` · `smart.allowCrossProviderDiversity`: 사람이 끄거나 낮춘 값을 저장소가 다시 켜거나 올리지 못한다. 판정 설정값은 `off` → `deterministic` · `assisted` → `probed` 차례로 더 묻고, 거절 넘김은 `off` → `ask` → `auto` 차례로 더 쉽게 다른 모델로 넘어가며, 호스트 오케스트레이션은 `model` · `off`(호스트가 도우미를 띄우지 않음) → `auto` 차례다. 키의 값을 읽는 규칙(대소문자 · 모르는 값 · 안 적은 값)은 그 키를 읽는 쪽과 같다.
+  - `smart.enabled` · `smart.autoClassifier` · `smart.classifierFallback` · `smart.quotaFallback` · `smart.allowCrossProviderDiversity`: 사람이 끄거나 낮춘 값을 저장소가 다시 켜거나 올리지 못한다. 판정 설정값은 `off` → `deterministic` · `assisted` → `probed` 차례로 더 묻고, 거절 넘김은 `off` → `ask` → `auto` 차례로 더 쉽게 다른 모델로 넘어간다. 키의 값을 읽는 규칙(대소문자 · 모르는 값 · 안 적은 값)은 그 키를 읽는 쪽과 같다.
   - `smart.providerAllowlist`: 사람의 목록 안에서만 줄인다.
   - `modelRouter`에서 저장소가 적은 고정(`"mode": "pinned"`)과 계열 선택자: 사람의 허용 목록 안에서만 쓰이고, 파일을 고칠 수 있는 도우미와 Architect의 구현 모델을 세션의 공급자 밖으로 옮기지 못한다.
   - `smart.deepTierModels`: 저장소가 적은 것은 「사람이 고른 모델」로 치지 않는다.

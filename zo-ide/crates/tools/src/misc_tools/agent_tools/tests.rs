@@ -858,7 +858,7 @@ fn the_split_of_a_request_is_asked_on_the_login_the_session_is_on() {
         Var::set(&env, super::labels::AGENT_STORE_ENV, store.path.as_os_str()),
     ];
     let session_model = SESSION;
-    let fast = crate::fanout::fast_tier_model(Some(session_model)).expect("Google has a fast tier of its own");
+    let fast = crate::fast_model::fast_tier_model(Some(session_model)).expect("Google has a fast tier of its own");
     assert_ne!(fast, session_model, "fixture: the split's model is not the session's own");
     let google = |auth_route: AuthRoute| Held {
         home: ModelHome::BuiltIn(ProviderKind::Google),

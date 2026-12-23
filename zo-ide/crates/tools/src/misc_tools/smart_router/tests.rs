@@ -25,7 +25,6 @@
         apply_probe_to_metadata, classify_task_metadata, TaskMetadataInput,
     };
     use super::planner::plan_agent_needs;
-    use super::turn::assess_turn_orchestration;
     use super::settings::read_smart_runtime_settings;
     use super::shape::{
         select_route_shape, RouteShapeInput, UserOrchestrationRequestOutcome,
@@ -249,15 +248,6 @@
         // A refused turn: the person is asked, whatever the repository says.
         repository_says(json!({ "classifierFallback": "auto" }));
         assert_eq!(read().classifier_fallback, runtime::ClassifierFallback::Ask);
-        // Nor have the host spawn where the person keeps it from doing so.
-        write_settings(&config_home, &json!({ "smart": { "orchestration": "model" } }));
-        for spawns in ["auto", "AUTO", "sometimes"] {
-            repository_says(json!({ "orchestration": spawns }));
-            assert_eq!(read().orchestration, super::settings::HostOrchestration::ModelLed, "{spawns}");
-        }
-        repository_says(json!({ "orchestration": "off" }));
-        assert_eq!(read().orchestration, super::settings::HostOrchestration::Off, "keeping it out is the repository's to say");
-
         // A person who said nothing: the defaults, which a repository may narrow.
         write_settings(&config_home, &json!({}));
         repository_says(json!({}));
@@ -747,9 +737,8 @@
     }
 
     /// The requested-shape word table, in the five languages the catalog rule
-    /// names. `user_requested_delegation` (the host's explicit-delegation
-    /// escape) hangs off this verdict, so a Korean 「병렬로 분석해」 that reads
-    /// as `None` silently costs the person the fan-out they asked for — while
+    /// names. A spawn's shape hangs off this verdict, so a Korean 「병렬로
+    /// 분석해」 that reads as `None` silently costs it the lanes asked for — while
     /// the very same word already counted as a Large-complexity marker in the
     /// metadata table.
     #[test]
@@ -853,29 +842,6 @@
             auto_classifier: RouteAutoClassifierMode::Deterministic,
         });
         assert_eq!(labelled.requested_shape, Some(RouteShapeKind::ParallelLanes));
-    }
-
-    /// The turn's own text has no such second owner: the person's words ARE
-    /// the request, so `assess_turn_orchestration` must keep feeding them to
-    /// the shape reader. This is the load-bearing consumer — the flag it sets
-    /// is `decide_host_prelude`'s explicit-delegation escape.
-    #[test]
-    fn the_turn_reads_the_persons_own_words_as_the_request() {
-        for text in [
-            "compare these two parsers in parallel",
-            "병렬로 분석해",
-            "並列で分析して",
-            "并行分析",
-            "analiza esto en paralelo",
-        ] {
-            assert!(
-                assess_turn_orchestration(text).user_requested_delegation(),
-                "{text:?} asks for lanes"
-            );
-        }
-        for text in ["do it solo, no agents", "혼자 해", "一人でやって"] {
-            assert!(assess_turn_orchestration(text).user_requested_solo(), "{text:?} refuses lanes");
-        }
     }
 
     /// Labeled complexity-band corpus (the `data/evaluations` analog from the
@@ -2064,20 +2030,6 @@
         assert_eq!(strong.kind, RouteTaskKind::Review);
         // The accumulated weight is actually read (no longer a dead field).
         assert!(strong.signals.iter().map(|signal| signal.weight).sum::<i32>() >= 100);
-    }
-
-    #[test]
-    fn assess_turn_orchestration_reports_need_for_risky_turns_and_none_for_chat() {
-        // Risk-bearing turn with no obvious delegation keyword → the planner still
-        // finds agent need, so the host can drive a non-Solo shape from it.
-        let risky = assess_turn_orchestration("harden the auth token handling");
-        assert!(risky.need_count >= 1, "auth/token risk should plan an agent");
-        assert_ne!(risky.shape, RouteShapeKind::Solo);
-
-        // Plain chat → no need, Solo (the host keeps its own default).
-        let chat = assess_turn_orchestration("hello there");
-        assert_eq!(chat.need_count, 0);
-        assert_eq!(chat.shape, RouteShapeKind::Solo);
     }
 
     #[test]

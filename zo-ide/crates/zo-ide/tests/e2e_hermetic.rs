@@ -92,15 +92,6 @@ impl Layout {
         }
     }
 
-    /// A script that owns the tool sequence must not be consumed by a host
-    /// decomposition request before the model turn begins.
-    fn model_led(&self) {
-        let path = self.home.join("settings.json");
-        let mut settings: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        settings["smart"]["orchestration"] = serde_json::json!("model");
-        fs::write(path, serde_json::to_vec(&settings).unwrap()).unwrap();
-    }
-
     fn set_preference(&self, key: &str, value: serde_json::Value) {
         let path = self.home.join("settings.json");
         let mut settings: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -1304,7 +1295,6 @@ async fn e2e_verification_treadmill_allows_subsequent_notice_and_user_turns() {
     const AFTER_TREADMILL_ANSWER: &str = "Recovered after verification treadmill.";
 
     let layout = Layout::new();
-    layout.model_led();
     let calls: Vec<(&str, serde_json::Value)> = (1..=5)
         .map(|round| {
             (
@@ -1848,7 +1838,6 @@ fn requests_carrying(requests: &[CapturedRequest], tag: &str) -> usize {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_bare_goal_starts_at_once_and_stops_when_nothing_changes() {
     let layout = Layout::new();
-    layout.model_led();
     let service = MockAnthropicService::spawn()
         .await
         .expect("start goal mock service");
@@ -1883,7 +1872,6 @@ async fn e2e_bare_goal_starts_at_once_and_stops_when_nothing_changes() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_bare_goal_in_a_writing_session_runs_read_only_and_stalls() {
     let layout = Layout::new();
-    layout.model_led();
     let service = MockAnthropicService::spawn()
         .await
         .expect("start goal mock service");
@@ -1917,7 +1905,6 @@ async fn e2e_bare_goal_in_a_writing_session_runs_read_only_and_stalls() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_goal_start_without_a_gate_starts_too() {
     let layout = Layout::new();
-    layout.model_led();
     let service = MockAnthropicService::spawn()
         .await
         .expect("start goal mock service");
@@ -1943,7 +1930,6 @@ async fn e2e_goal_start_without_a_gate_starts_too() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_bare_goal_stops_at_its_turn_limit() {
     let layout = Layout::new();
-    layout.model_led();
     let service = MockAnthropicService::spawn()
         .await
         .expect("start goal mock service");
@@ -1964,7 +1950,6 @@ async fn e2e_bare_goal_stops_at_its_turn_limit() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_piped_bare_goal_runs_before_the_pipe_ends() {
     let layout = Layout::new();
-    layout.model_led();
     let service = MockAnthropicService::spawn()
         .await
         .expect("start plain goal mock service");
@@ -2019,7 +2004,6 @@ async fn e2e_piped_bare_goal_runs_before_the_pipe_ends() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_a_spent_budget_says_why_and_the_persons_start_or_resume_goes_on() {
     let layout = Layout::new();
-    layout.model_led();
     let service = MockAnthropicService::spawn()
         .await
         .expect("start goal mock service");
@@ -2134,9 +2118,7 @@ fn show_permission_lines(label: &str, stdout: &str) {
 
 /// The goal the `goal_turns` model runs: its plan turn calls `TodoWrite`, its
 /// action turn writes a file, and its gate is a command no read-only mode
-/// lets run. Every run of it is [`Layout::model_led`]: the script owns each
-/// turn's call, and a host decomposition helper that asked first would take
-/// the plan's `TodoWrite` and refuse it as a helper (11-19, j-…fe49).
+/// lets run.
 const GOAL_TURNS_START: &str =
     "/goal start PARITY_SCENARIO:goal_turns ship it --check \"touch gate-ran\"";
 
@@ -2153,7 +2135,6 @@ const GOAL_TURNS_START: &str =
 async fn e2e_full_access_goal_without_allow_writes_plans_writes_and_runs_its_gate() {
     let mode = "danger-full-access";
     let layout = Layout::new();
-    layout.model_led();
     let service = MockAnthropicService::spawn()
         .await
         .expect("start goal mock service");
@@ -2221,7 +2202,6 @@ async fn e2e_full_access_loop_without_allow_writes_writes() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_plain_full_access_goal_and_headless_loop_keep_full_access() {
     let layout = Layout::new();
-    layout.model_led();
     let service = MockAnthropicService::spawn()
         .await
         .expect("start plain goal mock service");
@@ -2445,7 +2425,6 @@ async fn e2e_headless_loop_takes_allow_writes_the_refusal_names() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_allow_writes_goal_plans_and_stops_its_gate_for_a_person() {
     let layout = Layout::new();
-    layout.model_led();
     let service = MockAnthropicService::spawn()
         .await
         .expect("start goal mock service");
@@ -3531,7 +3510,6 @@ async fn e2e_ctrl_t_unfolds_the_tool_body_the_cell_hid() {
 async fn e2e_a_delegation_cell_shows_its_task_not_its_arguments() {
     let layout = Layout::new();
     layout.set_preference("conversationView", serde_json::json!("full"));
-    layout.model_led();
     let service = ScriptedAnthropicService::spawn_agent("### Done\n\n- delegated\n")
         .await
         .expect("start spawn script");
@@ -3983,7 +3961,6 @@ const ATTEMPT_JOIN_DONE: &str = "### Done\n\n- delegated\n";
 
 async fn one_attempt_key_joins_the_ledgers(service: &ScriptedAnthropicService) {
     let layout = Layout::new();
-    layout.model_led();
     layout.fixture("the fixture tree\n");
     let args = interactive_args();
     let mut run = pty(&layout, service.base_url(), &args);
@@ -4394,7 +4371,6 @@ async fn e2e_a_helper_at_work_is_said_once_on_the_screen() {
             .await
             .expect("start spawn script");
         let layout = Layout::new();
-        layout.model_led();
         layout.fixture("the fixture tree\n");
         let mut run = PtyRun::spawn_sized(
             rows,
@@ -4424,48 +4400,28 @@ async fn e2e_a_helper_at_work_is_said_once_on_the_screen() {
     }
 }
 
-/// A `Large` turn is pre-analysed by the host before the model sees it: the
-/// harness splits it, runs the lanes read-only, seats their findings as a
-/// `SpawnMultiAgent` result, and the main turn's request carries them — and
-/// the screen says what the harness is doing before the model says anything.
-/// The prompt is the one `tools` pins as `Large` with independent lanes
-/// (`a_whole_repo_migration_across_named_lanes_classifies_large_and_fans_out`);
-/// difficulty alone no longer buys the split (t-3854).
+/// A broad request goes to the model as it was typed, with the turn's first
+/// request: nothing splits it, asks about it or starts a helper of its own
+/// first. Whether the work is shared out is the model's to say, with the
+/// tools it has for it. The prompt is one `tools` reads as `Large` with
+/// lanes named in it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn e2e_a_large_turn_is_pre_analysed_by_the_host_before_the_model_turn() {
+async fn e2e_a_broad_turn_reaches_the_model_with_its_first_request() {
     let layout = Layout::new();
-    let service = ScriptedAnthropicService::host_prelude_two_lanes(
-        "### Migrated\n\n- built on both lanes\n",
-    )
-    .await
-    .expect("start prelude script");
+    let service = ScriptedAnthropicService::text("### Migrated\n\n- one request was enough\n")
+        .await
+        .expect("start text script");
     let mut run = pty(&layout, service.base_url(), &interactive_args());
 
     run.wait_for(READY, TEST_TIMEOUT);
     run.send("레포 전체를 훑어서 parser/lexer 모듈을 모두 마이그레이션해줘. 여러 단계에 걸쳐 진행해야 한다.\r".as_bytes())
-        .expect("send the large prompt");
-    run.wait_for("pre-analysis fan-out", TEST_TIMEOUT);
-    run.wait_for("2 agents completed", TEST_TIMEOUT);
-    run.wait_for_history_row("built on both lanes", TEST_TIMEOUT);
-    let _ = run.finish();
+        .expect("send the broad prompt");
+    run.wait_for_history_row("one request was enough", TEST_TIMEOUT);
 
     let bodies = service.request_bodies().await;
-    let main_turn = bodies
-        .iter()
-        .find(|body| body.contains("Smart pre-analysis"))
-        .expect("the main turn carries the seated pre-analysis");
-    for (_, finding) in e2e::scripted::PRELUDE_LANES {
-        let (label, _) = finding.split_once(':').expect("finding label");
-        assert!(main_turn.contains(label), "{label} did not reach the main turn");
-    }
-    assert!(
-        main_turn.contains("Pre-analysis already ran this turn"),
-        "the fanned-out reminder must ride the main turn"
-    );
-    assert!(
-        !bodies.iter().any(|body| body.contains("UNEXPECTED")),
-        "a request reached the provider that the prelude script did not expect"
-    );
+    assert_eq!(bodies.len(), 1, "the turn is one request: {bodies:?}");
+    assert!(bodies[0].contains("마이그레이션해줘"), "and it carries what the person typed: {}", bodies[0]);
+    let _ = run.finish();
 }
 
 /// Type into a BUSY turn and the model actually receives it.
@@ -4719,7 +4675,6 @@ async fn e2e_a_person_is_answered_while_a_background_agent_works_and_its_result_
         ..e2e::measure::Plan::default()
     };
     let layout = Layout::new();
-    layout.model_led();
     let service = e2e::measure::MeasureService::start(plan)
         .await
         .expect("start the talk provider");
@@ -4782,7 +4737,6 @@ async fn e2e_esc_sends_the_words_now_and_leaves_the_background_agent_running() {
         ..e2e::measure::Plan::default()
     };
     let layout = Layout::new();
-    layout.model_led();
     let service = e2e::measure::MeasureService::start(plan)
         .await
         .expect("start the talk provider");
@@ -4869,7 +4823,6 @@ async fn e2e_a_helpers_words_to_the_main_land_once_and_the_helper_is_told_so() {
         ..e2e::measure::Plan::default()
     };
     let layout = Layout::new();
-    layout.model_led();
     let service = e2e::measure::MeasureService::start(plan)
         .await
         .expect("start the talk provider");
@@ -4927,7 +4880,6 @@ async fn e2e_esc_on_a_blocking_agent_call_keeps_the_helper_working_and_its_resul
         ..e2e::measure::Plan::default()
     };
     let layout = Layout::new();
-    layout.model_led();
     let service = e2e::measure::MeasureService::start(plan)
         .await
         .expect("start the talk provider");
@@ -5195,7 +5147,6 @@ async fn e2e_the_person_stops_one_helper_by_id_and_the_parent_and_the_other_help
     use zerocode_harness::HarnessError;
 
     let layout = Layout::new();
-    layout.model_led();
     let service = e2e::measure::MeasureService::start(e2e::measure::Plan::default())
         .await
         .expect("start the two-helper provider");
@@ -5399,7 +5350,6 @@ async fn t11354_talk_while_an_agent_works_latency() {
     let mut took = Vec::with_capacity(samples);
     for sample in 1..=samples {
         let layout = Layout::new();
-        layout.model_led();
         let service = e2e::measure::MeasureService::start(plan)
             .await
             .expect("start the talk provider");
@@ -10455,7 +10405,6 @@ async fn r23_concurrent_children() {
         ..e2e::measure::Plan::default()
     };
     let layout = Layout::new();
-    layout.model_led();
     let service = e2e::measure::MeasureService::start(plan)
         .await
         .expect("start r23 provider");
@@ -12316,7 +12265,6 @@ async fn e2e_a_fork_answers_from_the_parents_context_while_a_plain_agent_reads_a
     };
 
     let layout = Layout::new();
-    layout.model_led();
     layout.fixture(&format!("first line\n{FORK_FIXTURE_MARKER}\nlast line\n"));
     let service = ScriptedAnthropicService::fork_inherits_parent_reading(
         "### Fork scenario done\n\n- both children answered\n",
@@ -12856,7 +12804,6 @@ async fn e2e_push_notification_rings_the_bare_terminal_when_nobody_is_at_the_key
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_reserved_implementation_refusal_is_followed_by_inline_work() {
     let layout = Layout::new();
-    layout.model_led();
 
     let service = ScriptedAnthropicService::tool_calls(&[
         ("Agent", serde_json::json!({"description":"implement copy", "subagent_type":"general-purpose", "prompt":"Write the new copy in index.html.", "model":"claude-fable-5-1", "allow_cross_provider":true, "background":false})),
@@ -13455,7 +13402,6 @@ async fn e2e_the_narrowing_notice_is_said_once_at_the_next_tui_start() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_two_sessions_in_one_folder_keep_their_own_plans() {
     let layout = Layout::new();
-    layout.model_led();
     let args = ["--plain", "--permission-mode", "danger-full-access"];
     // A store override inherited from the shell that runs the suite would give
     // every session one plan; a blank value behaves as unset.
@@ -14648,7 +14594,6 @@ async fn e2e_theme_picker_shows_the_preview_and_filters_by_tone_at_each_depth() 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn configured_helper_is_the_model_on_the_child_request() {
     let layout = Layout::new();
-    layout.model_led();
     let path = layout.home.join("settings.json");
     let mut settings: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     let helper = api::resolve_catalog_alias("haiku");
@@ -15215,7 +15160,6 @@ async fn e2e_plain_shared_pipe_preserves_next_reader_bytes_on_idle_exit_with_arg
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_plain_pty_keeps_reading_after_exit_answers_question() {
     let layout = Layout::new();
-    layout.model_led();
     let question = serde_json::json!({ "questions": [
         { "question": "Which command should be logged?", "header": "Command", "options": [
             { "label": "status", "description": "Log the status command." },
@@ -15281,7 +15225,6 @@ async fn e2e_plain_pty_keeps_reading_after_exit_answers_question() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_plain_shared_pipe_keeps_reading_after_mid_turn_ignored_exit() {
     let layout = Layout::new();
-    layout.model_led();
     let hold = layout.root.path().join("hold");
     fs::create_dir(&hold).expect("create held-tool folder");
     let service = ScriptedAnthropicService::held_tool(&hold, "Held turn finished.")
@@ -15340,7 +15283,6 @@ async fn e2e_plain_shared_pipe_keeps_reading_after_mid_turn_ignored_exit() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_plain_closed_tty_denies_parked_approval_and_dismisses_late_question() {
     let layout = Layout::new();
-    layout.model_led();
     let bash_call = serde_json::json!({
         "command": "touch tty-eof-should-not-run.txt && printf should-not-run"
     });
@@ -15401,7 +15343,6 @@ async fn e2e_plain_closed_tty_denies_parked_approval_and_dismisses_late_question
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_plain_closed_tty_dismisses_parked_question_and_denies_late_approval() {
     let layout = Layout::new();
-    layout.model_led();
     let question = serde_json::json!({ "questions": [
         { "question": "Pick before TTY closes?", "header": "First", "options": [
             { "label": "one", "description": "Option one." },
@@ -15522,7 +15463,6 @@ async fn run_pipe_until_explicit_exit(
 
 async fn check_plain_pipe_question_and_permission(input: &[u8], explicit_exit: bool) {
     let layout = Layout::new();
-    layout.model_led();
     let question = serde_json::json!({ "questions": [
         { "question": "Pipe question?", "header": "Pipe", "options": [
             { "label": "alpha", "description": "Option alpha." },
@@ -15594,7 +15534,6 @@ async fn check_plain_pipe_question_and_permission(input: &[u8], explicit_exit: b
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_plain_closed_tty_incomplete_paste_does_not_approve_tool() {
     let layout = Layout::new();
-    layout.model_led();
     let bash_call = serde_json::json!({
         "command": "touch incomplete-paste-should-not-run.txt && printf should-not-run"
     });
@@ -15661,7 +15600,6 @@ async fn e2e_plain_closed_tty_incomplete_paste_does_not_approve_tool() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_plain_closed_tty_incomplete_paste_does_not_answer_question() {
     let layout = Layout::new();
-    layout.model_led();
     let question = serde_json::json!({ "questions": [
         { "question": "Which branch should be tagged?", "header": "Tag", "options": [
             { "label": "alpha", "description": "Option alpha." },
@@ -15723,7 +15661,6 @@ async fn e2e_plain_closed_tty_incomplete_paste_does_not_answer_question() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_plain_completed_tty_paste_before_eof_submits_answers() {
     let layout = Layout::new();
-    layout.model_led();
     let bash_call = serde_json::json!({
         "command": "touch completed-paste-approved.txt && printf completed-ran"
     });
@@ -15791,7 +15728,6 @@ async fn e2e_plain_completed_tty_paste_before_eof_submits_answers() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_plain_pipe_flushes_open_paste_on_eof() {
     let pipe_layout = Layout::new();
-    pipe_layout.model_led();
     let pipe_service = ScriptedAnthropicService::text("Piped paste finished.")
         .await
         .expect("start scripted piped-paste provider");
@@ -15834,7 +15770,6 @@ async fn e2e_plain_pipe_flushes_open_paste_on_eof() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_plain_closed_tty_second_incomplete_paste_on_same_line_does_not_approve_tool() {
     let layout = Layout::new();
-    layout.model_led();
     let bash_call = serde_json::json!({
         "command": "touch second-incomplete-paste-should-not-run.txt && printf should-not-run"
     });
@@ -15904,7 +15839,6 @@ async fn e2e_plain_closed_tty_second_incomplete_paste_on_same_line_does_not_appr
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_plain_closed_tty_second_incomplete_paste_on_same_line_does_not_answer_question() {
     let layout = Layout::new();
-    layout.model_led();
     let question = serde_json::json!({ "questions": [
         { "question": "Which branch should be tagged?", "header": "Tag", "options": [
             { "label": "alpha", "description": "Option alpha." },
@@ -15969,7 +15903,6 @@ async fn e2e_plain_closed_tty_second_incomplete_paste_on_same_line_does_not_answ
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_plain_closing_tty_unterminated_o_double_ctrl_d_denies_without_running_or_lasting_allow() {
     let layout = Layout::new();
-    layout.model_led();
     let git = std::process::Command::new("git")
         .args(["init", "--quiet"])
         .current_dir(&layout.cwd)
@@ -16043,7 +15976,6 @@ async fn e2e_plain_closing_tty_unterminated_o_double_ctrl_d_denies_without_runni
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_plain_closing_tty_unterminated_paste_double_ctrl_d_dismisses_question_without_sending_answer() {
     let layout = Layout::new();
-    layout.model_led();
     let question = serde_json::json!({ "questions": [
         { "question": "Which release label?", "header": "Release", "options": [
             { "label": "alpha", "description": "Alpha label." },
@@ -16104,7 +16036,6 @@ async fn e2e_plain_closing_tty_unterminated_paste_double_ctrl_d_dismisses_questi
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_plain_closing_tty_enter_confirmed_answer_before_eof_succeeds_and_pipe_n_denies() {
     let tty_layout = Layout::new();
-    tty_layout.model_led();
     let tty_bash = serde_json::json!({
         "command": "touch enter-confirmed-approved.txt && printf enter-ran"
     });
@@ -16138,7 +16069,6 @@ async fn e2e_plain_closing_tty_enter_confirmed_answer_before_eof_succeeds_and_pi
     assert!(shown.contains("Enter confirmed finished."), "{shown}");
 
     let pipe_layout = Layout::new();
-    pipe_layout.model_led();
     let pipe_bash = serde_json::json!({
         "command": "touch pipe-n-should-not-run.txt && printf pipe-n-ran"
     });
@@ -16204,7 +16134,6 @@ async fn e2e_plain_closing_normal_ide_only_answer_runs_tool_and_allows_followup_
     use zerocode_harness::{HarnessError, ServeErrorKind};
 
     let layout = Layout::new();
-    layout.model_led();
     let bash_call = serde_json::json!({
         "command": "touch ide-only-approved.txt && printf ide-only-ran"
     });

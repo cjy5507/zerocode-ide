@@ -276,11 +276,9 @@ pub fn on_screen() -> bool {
 ///
 /// Declared once by the teammate launch and read wherever a decision would
 /// otherwise treat the child as a root: a child never cuts panes for its own
-/// helpers ([`decide`]) and never runs the host's pre-analysis on the brief
-/// it was handed (`decide_host_prelude`). Without this, a teammate whose
-/// brief read as a broad task pre-analysed it, spawned a decomposition helper
-/// as a pane, whose brief read as broad … — thirty-five panes in ninety
-/// seconds before somebody killed the tree ("무한 스폰", 2026-09-07).
+/// helpers ([`decide`]). Without this, a helper's helpers cut panes of their
+/// own — thirty-five in ninety seconds before somebody killed the tree
+/// ("무한 스폰", 2026-09-07).
 static NESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Say that this process runs as a child of another session.

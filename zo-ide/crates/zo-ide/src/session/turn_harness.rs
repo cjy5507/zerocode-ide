@@ -13,18 +13,13 @@ use crate::cli_args::AllowedToolSet;
 
 pub(crate) struct TurnHarness;
 
-/// 턴 하나의 판정: 난이도와 오케스트레이션 형태. 한 번 읽어 에이전트
-/// 정책·호스트 프렐류드·스텝 effort 조절기가 같은 답을 본다.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct TurnSetup {
-    pub(crate) complexity: runtime::RouteTaskComplexity,
-    pub(crate) orchestration: tools::TurnOrchestrationHint,
-}
-
 impl TurnHarness {
-    /// 턴 시작 배선: 이번 턴의 판정, 에이전트 정책, 그리고 라우트 힌트
-    /// 슬롯 비우기.
-    pub(crate) fn setup_model_led_turn(runtime: &mut BuiltRuntime, input: &str) -> TurnSetup {
+    /// 턴 시작 배선: 이번 턴의 난이도를 읽고, 사람이 말에서 이름 부른 모델을
+    /// 공유 툴 컨텍스트에 둔다 — `Agent` spawn 을 그 모델로 못 박는 디스패치의 입력.
+    pub(crate) fn setup_model_led_turn(
+        runtime: &mut BuiltRuntime,
+        input: &str,
+    ) -> runtime::RouteTaskComplexity {
         // The attempt the turn ABOUT to start will carry: the question asked
         // here belongs to that turn, not to the one that just ended.
         let attempt = runtime
@@ -32,30 +27,8 @@ impl TurnHarness {
             .map(runtime::ConversationRuntime::next_attempt)
             .unwrap_or_default();
         let complexity = tools::assess_turn(input, &attempt);
-        let orchestration = tools::assess_turn_orchestration(input);
-        if let Some(inner) = runtime.try_runtime_mut() {
-            // 라우트 힌트는 디자인 안내와 같은 턴 단위 set-or-clear: 여기서
-            // 비우고, 이번 턴에 호스트 프렐류드가 돌면 그쪽이 다시 채운다.
-            inner.replace_transient_system_reminder_by_prefix(
-                runtime::ROUTE_HINT_REMINDER_PREFIX,
-                None,
-            );
-        }
-        Self::install_turn_agent_policy(runtime, &orchestration);
-        TurnSetup {
-            complexity,
-            orchestration,
-        }
-    }
-
-    /// 이번 턴의 [`tools::TurnAgentPolicy`] 를 공유 툴 컨텍스트에 설치 — 사람이
-    /// 이름 부른 모델로 `Agent` spawn 을 못 박는 디스패치의 입력.
-    fn install_turn_agent_policy(
-        runtime: &mut BuiltRuntime,
-        orchestration: &tools::TurnOrchestrationHint,
-    ) {
         let policy = tools::TurnAgentPolicy {
-            user_named_model: orchestration.user_named_model,
+            user_named_model: tools::user_named_model(input),
         };
         if let Some(inner) = runtime.try_runtime_mut() {
             inner
@@ -64,6 +37,7 @@ impl TurnHarness {
                 .context()
                 .set_turn_agent_policy(Some(policy));
         }
+        complexity
     }
 
     pub(crate) fn build_live_client(

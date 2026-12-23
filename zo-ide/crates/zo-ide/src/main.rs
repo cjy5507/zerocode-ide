@@ -892,8 +892,8 @@ fn run_teammate(
         let _ = writeln!(std::io::stdout(), "{}", zo_ide::tui::strings::TEAMMATE_SPLIT_GIVEN_UP);
         return Ok(success("teammate"));
     }
-    // This process is a child: no panes for its helpers, no host pre-analysis
-    // of the brief it was handed (`runtime::subagent_panes::nested`).
+    // This process is a child: no panes for its helpers
+    // (`runtime::subagent_panes::nested`).
     runtime::subagent_panes::declare_nested(true);
     let brief = match Brief::read(directory) {
         Ok(brief) => brief,

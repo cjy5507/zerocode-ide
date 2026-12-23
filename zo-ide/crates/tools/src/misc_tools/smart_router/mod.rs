@@ -129,12 +129,11 @@ pub use settings::{
     RERANK_SHADOW_SETTING,
     cache_settings_for, cache_settings_from_root, CACHE_ANCHOR_TTL_ENV,
     smart_turn_routing_and_inventory_for, smart_turn_routing_for,
-    HostOrchestration, SmartTurnRouting,
+    SmartTurnRouting,
     merged_settings_root,
 };
 pub use turn::{
-    assess_turn, assess_turn_deterministic, assess_turn_orchestration, decide_host_prelude,
-    HostPrelude, TurnOrchestrationHint,
+    assess_turn, assess_turn_deterministic, user_named_model,
 };
 
 pub(crate) fn agent_task_has_write_intent(description: &str, prompt: &str) -> bool {

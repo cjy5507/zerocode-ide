@@ -25,10 +25,8 @@ pub(crate) use smart_router::{
     canonicalize_route_model_id, smart_parent_model_for_agent,
 };
 pub use smart_router::{
-    assess_turn, assess_turn_deterministic, assess_turn_orchestration, decide_host_prelude,
-    smart_turn_routing_and_inventory_for, smart_turn_routing_for,
-    HostOrchestration, HostPrelude, SmartTurnRouting,
-    TurnOrchestrationHint,
+    assess_turn, assess_turn_deterministic, user_named_model,
+    smart_turn_routing_and_inventory_for, smart_turn_routing_for, SmartTurnRouting,
     merged_settings_root,
 };
 pub use smart_router::{
@@ -82,7 +80,6 @@ pub use smart_router::{
 pub use smart_router::{
     cache_settings_for, cache_settings_from_root, CACHE_ANCHOR_TTL_ENV,
 };
-pub(crate) use dispatch::apply_helper_model_to_spawn_input;
 #[allow(unused_imports)]
 pub(crate) use agent_tools::{
     agent_usage_cost_for_attempt, AgentUsageCost, wait_for_next_agent_completions,
@@ -1132,27 +1129,6 @@ pub(crate) fn run_spawn_multi_agent(
     parent_lsp: Option<&LspRegistry>,
     hook_config: Option<&RuntimeHookConfig>,
 ) -> Result<String, ToolError> {
-    run_spawn_multi_agent_with_timeout_and_hooks(
-        input,
-        parent_model,
-        parent_lsp,
-        SPAWN_MULTI_AGENT_WAIT_TIMEOUT,
-        None,
-        false,
-        hook_config,
-    )
-}
-
-#[allow(clippy::too_many_lines)]
-pub(crate) fn run_spawn_multi_agent_with_timeout_and_hooks(
-    input: &SpawnMultiAgentInput,
-    parent_model: Option<&str>,
-    parent_lsp: Option<&LspRegistry>,
-    wait_timeout: Duration,
-    agent_time_budget: Option<Duration>,
-    workflow_member: bool,
-    hook_config: Option<&RuntimeHookConfig>,
-) -> Result<String, ToolError> {
     if input.agents.is_empty() {
         return Err(ToolError::InvalidInput(
             "agents list must not be empty".to_string(),
@@ -1228,7 +1204,7 @@ pub(crate) fn run_spawn_multi_agent_with_timeout_and_hooks(
     // a count, so what bounds the collection is the members' own progress and
     // any limit somebody named on a member — never the age of the call. A cut
     // leaves the window elapsed, which is what stops further spawns.
-    let mut collect = CollectWindow::new(wait_timeout);
+    let mut collect = CollectWindow::new(SPAWN_MULTI_AGENT_WAIT_TIMEOUT);
     {
         for (idx, agent_val) in input.agents.iter().enumerate() {
             // Never spawn a fresh worker once the collection window has run out:
@@ -1459,7 +1435,7 @@ pub(crate) fn run_spawn_multi_agent_with_timeout_and_hooks(
                 model,
                 cwd: None,
                 schema: None,
-                workflow_member,
+                workflow_member: false,
                 // Every member of a batch is a lane: its answer is read here,
                 // with its siblings', and its pane is released on that read.
                 one_shot: true,
@@ -1483,7 +1459,7 @@ pub(crate) fn run_spawn_multi_agent_with_timeout_and_hooks(
                 // concurrency via the adaptive governor, not just OS-thread spawn
                 // windowing — so a tighter value genuinely throttles the API.
                 api_concurrency: input.concurrency,
-                time_budget: agent_time_budget,
+                time_budget: None,
                 prior_failures: 0,
                 route_reason,
                 route_model,

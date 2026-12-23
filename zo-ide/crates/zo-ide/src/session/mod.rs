@@ -14,7 +14,6 @@ mod automatic_work_tests;
 pub(crate) mod file_search;
 mod lsp_runtime;
 mod mcp_runtime;
-mod orchestration;
 #[doc(hidden)]
 pub mod process_lifecycle;
 pub mod permission_bridge;

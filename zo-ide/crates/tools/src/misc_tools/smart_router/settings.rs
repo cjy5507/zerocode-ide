@@ -32,9 +32,6 @@ pub struct SmartTurnRouting {
     /// (`smart.classifierFallback`, t-6747; default `ask`).
     pub classifier_fallback: runtime::ClassifierFallback,
     pub quota_wait_band: std::time::Duration,
-    /// Whether the host may run a difficulty-driven pre-analysis fan-out
-    /// before the model turn (`smart.orchestration`).
-    pub orchestration: HostOrchestration,
 }
 
 /// Default number of ranked fallback candidates a smart route carries for
@@ -64,49 +61,6 @@ pub(super) const DEFAULT_HEADROOM_PENALTY_THRESHOLD: u8 = 25;
 /// `0` disables the band (pure fallback). Kept in lockstep by the CLI's
 /// `cli_snapshot_defaults_match_tools_crate_runtime_defaults`.
 pub(super) const DEFAULT_QUOTA_WAIT_BAND_MINUTES: u64 = 15;
-
-/// Who orchestrates a turn's sub-agents (`smart.orchestration`).
-///
-/// The host classifies every turn's difficulty; this decides what it may DO
-/// with the verdict. The model always keeps its own delegation rubric (the
-/// base prompt teaches `Agent`/`SpawnMultiAgent`/`Workflow`); the host and
-/// the model never both spawn for one turn.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum HostOrchestration {
-    /// The host runs a parallel pre-analysis before the model turn when the
-    /// difficulty says the work is broad enough to split (`Large`), or when
-    /// the user asked for parallel work. The default.
-    #[default]
-    Auto,
-    /// The host never spawns; the model decides alone.
-    ModelLed,
-    /// Like `ModelLed`, and nothing about the classification is surfaced.
-    Off,
-}
-
-impl HostOrchestration {
-    /// Parse `smart.orchestration`; absent or unrecognized values use the
-    /// documented `auto` default.
-    #[must_use]
-    pub fn from_settings_value(value: Option<&Value>) -> Self {
-        match value.and_then(Value::as_str).map(str::trim) {
-            Some(value) if value.eq_ignore_ascii_case("model") => Self::ModelLed,
-            Some(value) if value.eq_ignore_ascii_case("off") => Self::Off,
-            _ => Self::Auto,
-        }
-    }
-
-    /// Stable `smart.orchestration` settings value — the exact inverse of
-    /// [`Self::from_settings_value`].
-    #[must_use]
-    pub fn key(self) -> &'static str {
-        match self {
-            Self::Auto => "auto",
-            Self::ModelLed => "model",
-            Self::Off => "off",
-        }
-    }
-}
 
 /// Phase 6 `smart.learnedSpecialty` mode. Default `Shadow` — see each
 /// variant's doc; `apply.rs`'s `SmartRouteContext` decides what to compute
@@ -206,10 +160,6 @@ pub(super) struct SmartRuntimeSettings {
     /// [`runtime::ClassifierFallback`]. A word that is none of them reads as
     /// the default, like every other malformed smart value.
     pub classifier_fallback: runtime::ClassifierFallback,
-    /// Who orchestrates a turn's sub-agents (`smart.orchestration`, default
-    /// `auto`): the host may pre-analyse a `Large` turn in parallel before
-    /// the model turn, or leave every spawn to the model.
-    pub orchestration: HostOrchestration,
 }
 
 /// How a Jev use is set (`smart.decisionShadow`, `smart.rerankShadow`) — the
@@ -420,9 +370,6 @@ pub(super) fn read_smart_runtime_settings_for(cwd: &Path) -> Option<SmartRuntime
     let learned_specialty =
         LearnedSpecialtyMode::from_settings_value(smart.and_then(|smart| smart.get("learnedSpecialty")));
     let policy = SmartPolicy::from_settings_value(smart.and_then(|smart| smart.get("policy")));
-    let orchestration = HostOrchestration::from_settings_value(
-        smart.and_then(|smart| smart.get("orchestration")),
-    );
     let (mut subagents, mut roles) = configured_overrides(&root);
     let (own_subagents, own_roles) = configured_overrides(&persons);
     // A person's own pin or selector stands as they wrote it. The merge goes
@@ -453,7 +400,6 @@ pub(super) fn read_smart_runtime_settings_for(cwd: &Path) -> Option<SmartRuntime
         headroom_penalty_threshold: DEFAULT_HEADROOM_PENALTY_THRESHOLD,
         policy,
         classifier_fallback,
-        orchestration,
     })
 }
 
@@ -642,8 +588,6 @@ pub(super) fn smart_turn_routing_with(
             quota_wait_band: std::time::Duration::from_secs(
                 DEFAULT_QUOTA_WAIT_BAND_MINUTES.saturating_mul(60),
             ),
-            // No readable settings: the host never spawns on its own.
-            orchestration: HostOrchestration::ModelLed,
         };
     };
 
@@ -654,7 +598,6 @@ pub(super) fn smart_turn_routing_with(
         quota_wait_band: std::time::Duration::from_secs(
             settings.quota_wait_band_minutes.saturating_mul(60),
         ),
-        orchestration: settings.orchestration,
     }
 }
 

@@ -36,7 +36,6 @@ mod context;
 mod dispatch;
 pub mod capability;
 pub mod error;
-mod fanout;
 mod fast_model;
 mod file_tools;
 mod image_tools;
@@ -87,11 +86,6 @@ pub use dispatch::{
     execute_tool,
 };
 pub use error::ToolError;
-pub use fanout::{
-    decompose_for_fanout_with_width, fanout_analysis, prelude_evidence,
-    run_fanout_spawn_with_timeout_and_hooks, FanoutSubtask, AUTO_FANOUT_AGENT_TIMEOUT,
-    fanout_width_for, AUTO_FANOUT_DECOMPOSE_TIMEOUT, MAX_FANOUT_SUBTASKS, MIN_FANOUT_SUBTASKS,
-};
 pub use gateway::{
     summarize_invocations, AuditDenial, AuditSummary, RouteDecisionRecord, ToolErrorKind,
     ToolFamily, ToolInvocation, ToolInvocationRequest, ToolInvocationResult, ToolPolicyCheck,
@@ -174,12 +168,10 @@ pub use misc_tools::{
     fold_background_completions_into_input, AGENT_NOTIFICATION_EMPTY_RESULT,
 };
 pub use misc_tools::{
-    assess_turn, assess_turn_deterministic, assess_turn_orchestration, decide_host_prelude,
-    HostPrelude, TurnOrchestrationHint,
+    assess_turn, assess_turn_deterministic, user_named_model,
 };
 pub use misc_tools::{
-    smart_turn_routing_and_inventory_for, smart_turn_routing_for,
-    HostOrchestration, SmartTurnRouting,
+    smart_turn_routing_and_inventory_for, smart_turn_routing_for, SmartTurnRouting,
 };
 pub use misc_tools::ToolSearchOutput;
 pub use misc_tools::{

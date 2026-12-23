@@ -252,7 +252,7 @@ fn member_text<'a>(member: &'a serde_json::Map<String, Value>, key: &str) -> Opt
 /// The session helper on each `SpawnMultiAgent` member that does not own its
 /// model ([`super::agent_tools::helper_route_for`]). The entry already took out
 /// any route key a model wrote into a member, so only zo's own keys go in.
-pub(crate) fn apply_helper_model_to_spawn_input(
+fn apply_helper_model_to_spawn_input(
     input: &mut SpawnMultiAgentInput,
     helper: &crate::HelperModel,
     auto_types: &[Option<String>],

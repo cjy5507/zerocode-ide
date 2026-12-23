@@ -1,14 +1,13 @@
 //! The one word table that says which orchestration shape a person asked for.
 //!
 //! Two different questions read it and keep their own meanings: [`evidence`]
-//! asks "which shape did the person REQUEST" (the answer becomes
-//! `user_requested_delegation`, the host's explicit-delegation escape), while
-//! [`metadata`] asks "does this non-coding task read as lane work" (the answer
-//! is `Large` complexity). What they must not keep is their own COPY of the
-//! words: a second table is exactly how 「병렬」 came to be a Large-complexity
-//! marker in `metadata` while a Korean 「병렬로 분석해」 never set
-//! `user_requested_delegation` in `evidence` — English literals were the only
-//! way to ask for a fan-out.
+//! asks "which shape did the person REQUEST" (the spawn's `requested_shape`),
+//! while [`metadata`] asks "does this non-coding task read as lane work" (the
+//! answer is `Large` complexity). What they must not keep is their own COPY of
+//! the words: a second table is exactly how 「병렬」 came to be a
+//! Large-complexity marker in `metadata` while a Korean 「병렬로 분석해」 asked
+//! for no shape in `evidence` — English literals were the only way to ask for
+//! lanes.
 //!
 //! [`evidence`]: super::evidence
 //! [`metadata`]: super::metadata
@@ -244,8 +243,8 @@ mod execution_quality_tests {
     use super::*;
     #[test]
     fn explicit_delegate_request_reads_as_delegation() {
-        assert!(super::super::turn::assess_turn_orchestration("Delegate the survey").user_requested_delegation());
-        assert!(!super::super::turn::assess_turn_orchestration("Do not delegate; commit and cleanup").user_requested_delegation());
+        assert_eq!(requested_route_shape("delegate the survey", "", false), Some(RouteShapeKind::OneSpecialist));
+        assert_eq!(requested_route_shape("do not delegate; commit and cleanup", "", false), Some(RouteShapeKind::Solo));
     }
 
     #[test]

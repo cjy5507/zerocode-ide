@@ -55,21 +55,6 @@ pub(super) const USER_PROMPT_HOOK_CONTEXT_TRUNCATED_MARKER: &str = "[truncated]"
 /// appears exactly once, on the turn that can act on it, and never accumulates.
 pub(super) const TURN_BUDGET_CONTINUATION_REMINDER_PREFIX: &str = "[zo:turn-budget-continuation]";
 
-/// Prefix marking the transient route-hint reminder: what the host decided
-/// about this turn's orchestration. Turn-scoped by REPLACE-BY-PREFIX at the
-/// host's turn entry — the host passes `None` on every turn it did not fan
-/// out — so it is NOT cleared by
-/// `ConversationRuntime::clear_turn_start_transient_reminders`.
-pub const ROUTE_HINT_REMINDER_PREFIX: &str = "[zo:route-hint]";
-
-/// Installed after the host ran a pre-analysis fan-out this turn: the
-/// findings sit in this turn's context as a `SpawnMultiAgent` result, so the
-/// model builds on them instead of launching a second, duplicate fan-out.
-/// The host and the model never both spawn for one turn; this is where that
-/// invariant is said to the model.
-pub const PRELUDE_FANNED_OUT_REMINDER: &str = "[zo:route-hint] <system-reminder>Pre-analysis already ran this turn and its findings are in this turn's context as a SpawnMultiAgent result. Build on them — do NOT start another fan-out (Agent/SpawnMultiAgent/Workflow) unless you uncover genuinely new, independent work the pre-analysis did not cover.</system-reminder>";
-
-
 /// Build the mid-turn todo-progress reminder for session `session_id` in `cwd`
 /// from its persisted plan, prefixed so
 /// [`ConversationRuntime::replace_transient_system_reminder_by_prefix`] can
@@ -609,8 +594,7 @@ where
     }
     /// Install (or clear) the post-budget continuation reminder.
     ///
-    /// Set-or-clear on every PUBLIC turn entry, exactly like the host's
-    /// route-hint and skill-routing reminders: it rides the turn that follows a
+    /// Set-or-clear on every PUBLIC turn entry: it rides the turn that follows a
     /// harness budget/treadmill closer and is dropped on every other turn.
     /// Consumes the pending flag, so one closer arms one reminder — a session
     /// that hits the budget once does not carry the notice forever.

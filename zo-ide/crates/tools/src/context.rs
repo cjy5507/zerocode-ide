@@ -179,8 +179,8 @@ pub struct DebugHypothesis {
 #[derive(Clone, Copy, Debug)]
 pub struct TurnAgentPolicy {
     /// The one model the user named in the turn text, canonical
-    /// (`TurnOrchestrationHint::user_named_model`). A person pin: the spawn
-    /// runs on it whatever `model` the assistant's call asked for.
+    /// ([`crate::user_named_model`]). A person pin: the spawn runs on it
+    /// whatever `model` the assistant's call asked for.
     pub user_named_model: Option<&'static str>,
 }
 

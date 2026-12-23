@@ -357,8 +357,8 @@ fn is_deep_flagship(id: &str, priors: &api::RouterPriors) -> bool {
 /// this keeps the capability axis in lockstep with [`declared_tiers_for_model`]'s
 /// tier axis: a model cannot end up with `ModelTier::Fast` but no
 /// `ModelCapability::Fast`, which would silently exclude it from the Fast
-/// role's `capability(Fast)+tier(Fast)` selector (the fan-out triage
-/// regression this fixes — see `tools::fanout::decompose_model`).
+/// role's `capability(Fast)+tier(Fast)` selector (the regression this fixes —
+/// see `tools::fast_model`).
 fn is_fast_capable(id: &str) -> bool {
     is_small_model(&id.to_ascii_lowercase())
         || matches!(api::declared_model_class(id), Some(api::ModelClass::Fast))
@@ -1016,7 +1016,7 @@ mod capability_table_tests {
         // but NOT `ModelCapability::Fast` (still gated on `is_small_model`) —
         // a split-brain that silently excluded it from the Fast role's
         // `capability(Fast)+tier(Fast)` selector (caught by
-        // `tools::fanout::decompose_model_follows_active_provider_not_hardcoded_haiku`,
+        // `tools::fast_model`'s `the_fast_tier_follows_the_sessions_provider_and_no_written_id`,
         // which regressed to `gpt-5.3-codex-spark` instead of picking the
         // newer, provider-declared-fast `gpt-5.6-luna`).
         assert!(capabilities_for_model("gpt-5.6-luna").contains(&ModelCapability::Fast));

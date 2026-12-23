@@ -515,8 +515,8 @@ pub(crate) const ROUTE_DECISION_META_SMUGGLE_KEY: &str = "__zo_route_decision_me
 /// member's need plan judges (Phase 4 verdict channel — source #2:
 /// planner-bound reviewer→worker pairing, see
 /// [`planner_bound_judged_agent_names`]); the spawn loop
-/// (`misc_tools::run_spawn_multi_agent_with_timeout_and_hooks`) resolves that
-/// name to the worker's real agent id (once one exists) into
+/// (`misc_tools::run_spawn_multi_agent`) resolves that name to the worker's
+/// real agent id (once one exists) into
 /// `AgentInput::judged_agent`. SECURITY: same trust boundary as the other
 /// route keys — the `__zo_` prefix does NOT make it uncraftable, so
 /// [`apply_smart_models_to_spawn_input`] scrubs any caller-supplied copy up

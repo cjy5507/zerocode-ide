@@ -1622,7 +1622,7 @@ impl PlainSession {
         // 저장된 OAuth 토큰이 만료 버퍼 안이면 여기서 갱신한다. `build_live_client`
         // 가 bearer 를 복제해 가므로 그 **전**이어야 이번 턴이 새 토큰을 쓴다 —
         // 이 자리를 잃으면 긴 세션이 턴 도중 401 로 죽는다.
-        let turn_setup = TurnHarness::setup_model_led_turn(&mut self.runtime, input);
+        let complexity = TurnHarness::setup_model_led_turn(&mut self.runtime, input);
         let named_effort = self.effort.and_then(Effort::level);
         let effort_band_ceiling = self.effort.and_then(Effort::band_ceiling);
         let live_client: Arc<dyn runtime::AsyncApiClient> = TurnHarness::build_live_client(
@@ -1641,29 +1641,19 @@ impl PlainSession {
             .map_or(0, |inner| inner.session().messages.len());
         let turn_message_from = self.runtime.session().first_message_index()
             .saturating_add(u32::try_from(turn_from).unwrap_or(u32::MAX));
-        let mut installed = super::smart_runtime::install_smart_turn(
+        let route_watch = super::smart_runtime::install_smart_turn(
             &mut self.runtime,
             &self.cwd,
             &self.handle.id,
             self.allowed_tools.as_ref(),
             super::smart_runtime::SmartTurnInput {
-                complexity: turn_setup.complexity,
+                complexity,
                 turn_effort: (named_effort, effort_band_ceiling),
                 route_fact: &self.route_fact,
             },
         );
-        installed.orchestration =
-            host_orchestration_for(installed.orchestration, self.headless, tools::ledger_reachable());
         self.arm_turn_limits();
         self.begin_workspace_checkpoint();
-        // 난이도가 넓다고 하면 호스트가 먼저 갈라 읽는다(`orchestration`): 결과는
-        // 이 턴의 문맥에 앉고, 모델은 그 위에서 시작한다. 예산·출석 선언 뒤라
-        // 헬퍼도 같은 한도를 받는다.
-        let input = self
-            .input_after_host_prelude(installed.orchestration, &turn_setup, input, &sink.tx, || {
-                user_cancel_requested.load(Ordering::SeqCst) || hook_abort_signal.is_aborted()
-            })
-            .await;
         let result = match self.runtime.runtime.as_mut() {
             Some(rt) => {
                 let completed = if hook_abort_signal.is_aborted() {
@@ -1672,7 +1662,7 @@ impl PlainSession {
                     Box::pin(drive_render_stream(
                         rt,
                         live_client,
-                        input,
+                        input.to_string(),
                         images,
                         &self.model,
                         sink,
@@ -1692,7 +1682,7 @@ impl PlainSession {
         // not on a cancelled turn, which says nothing about either.
         let aborted = matches!(&result, Err(TurnAborted::UserCancelled))
             || (result.is_err() && hook_abort_signal.is_aborted());
-        self.label_jev_seats(installed.route_watch.taken(), turn_from, aborted);
+        self.label_jev_seats(route_watch.taken(), turn_from, aborted);
         self.clear_notice_mark();
         self.end_task_continuity(origin, matches!(&result, Err(TurnAborted::UserCancelled)));
         let mut summary = match result {
@@ -3525,24 +3515,6 @@ fn opening_tool_list(
     })
 }
 
-/// Who orchestrates a turn's sub-agents in this session. A run nobody attends
-/// that reaches no ZeroCode ledger is model-led: the host's split there asked
-/// a planner request of its own before the first model request (measured at
-/// 59 s and 4,962 output tokens on a slow model, given up on at 15 s and its
-/// answer unused), for a split nobody watches. A session a person attends, or
-/// one the ledger reaches, keeps the policy its settings name.
-fn host_orchestration_for(
-    policy: tools::HostOrchestration,
-    headless: bool,
-    ledger: bool,
-) -> tools::HostOrchestration {
-    if headless && !ledger && policy == tools::HostOrchestration::Auto {
-        tools::HostOrchestration::ModelLed
-    } else {
-        policy
-    }
-}
-
 /// The tools only a person at the keyboard can answer. In a run nobody
 /// attends, `AskUserQuestion` comes back dismissed, so its schema and the
 /// `# Clarifying questions` section it brings (about 620 tokens) were paid on
@@ -4861,7 +4833,7 @@ mod resume_progress_tests {
 #[cfg(test)]
 mod opening_tool_list_tests {
     use super::{
-        host_orchestration_for, load_stored_prompt, opening_tool_list, session_system_prompt_path, session_tool_list_path,
+        load_stored_prompt, opening_tool_list, session_system_prompt_path, session_tool_list_path,
         store_system_prompt, withholds_person_only_tools, AllowedToolSet, StoredPrompt,
     };
 
@@ -4882,23 +4854,6 @@ mod opening_tool_list_tests {
         assert!(!withholds_person_only_tools(false, None), "a new session a person attends");
         assert!(!withholds_person_only_tools(false, Some(&withheld)), "a person reopening a run that was withheld them");
         assert!(!withholds_person_only_tools(false, Some(&teaches)), "a person reopening their own session");
-    }
-
-    /// Only a run nobody attends that reaches no ZeroCode ledger loses the
-    /// host's split; a policy that never splits stays as its settings name it
-    /// (t-120813).
-    #[test]
-    fn only_a_run_nobody_attends_without_the_ledger_loses_the_hosts_split() {
-        use tools::HostOrchestration::{Auto, ModelLed, Off};
-        assert_eq!(host_orchestration_for(Auto, true, false), ModelLed, "nobody attends and no ledger");
-        assert_eq!(host_orchestration_for(Auto, false, false), Auto, "a person attends");
-        assert_eq!(host_orchestration_for(Auto, true, true), Auto, "the ledger is reached");
-        assert_eq!(host_orchestration_for(Auto, false, true), Auto, "a person attends a ledger pane");
-        for policy in [ModelLed, Off] {
-            for (headless, ledger) in [(true, false), (false, false), (true, true)] {
-                assert_eq!(host_orchestration_for(policy, headless, ledger), policy, "{policy:?} never splits");
-            }
-        }
     }
 
     /// `headless_core` holds only a root run nobody attends, with nothing of
