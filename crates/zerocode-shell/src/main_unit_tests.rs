@@ -34973,6 +34973,21 @@ fn a_press_by_words_that_pressed_nothing_says_why_and_fences_the_pages_words() {
     let (why, listed) = said(part, None, None);
     assert!(why.contains("글 전체") && why.contains("한 줄") && why.contains("…"), "{why}");
     assert!(listed.starts_with(open) && listed.contains("button 담기 취소\n"), "{listed}");
+    // Only plain words so named: they and the controls that hold them are told, each with what presses it.
+    let plain = json!({ "found": 1, "hidden": 0, "holds": [shown("담기 취소", "")],
+        "list": [{ "role": "text", "label": "담기", "beside": "" }] });
+    for near in [None, Some("초록")] {
+        let (why, listed) = said(plain.clone(), near, None);
+        assert!(
+            why.contains("글뿐") && why.contains("글 전체") && why.contains("--nth <번호>"),
+            "{why}"
+        );
+        assert!(listed.starts_with(open), "{listed}");
+        assert!(
+            listed.contains("1 text 담기\n- button 담기 취소\n"),
+            "{listed}"
+        );
+    }
     let nowhere = |hidden| json!({ "found": 0, "hidden": hidden, "list": [], "holds": [] });
     let (why, listed) = said(nowhere(2), None, None);
     assert!(why.contains("안 보이는 것 2곳") && listed.is_empty(), "{why}");
@@ -41747,7 +41762,11 @@ async fn a_recordings_enter_sends_no_form_and_every_other_enter_does() {
     );
     assert!(enter_sends(), "the step is over");
     for replays in [true, false] {
-        assert!(recorded(replays, async { in_a_walk() }).await);
+        let paces_itself = recorded(replays, async { in_a_walk() }).await;
+        assert_eq!(
+            paces_itself, !replays,
+            "a recording's looks wait as its agent's did"
+        );
     }
     assert!(!in_a_walk(), "an agent's own step");
 

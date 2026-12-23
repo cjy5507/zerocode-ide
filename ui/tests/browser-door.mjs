@@ -3737,6 +3737,7 @@ const ROWS = `<!doctype html><title>rows</title>
   <a href="/news/1">${"Long name ".repeat(12)}end</a> <a href="/news/2">${"Long name ".repeat(30)}end</a>
   <ul>${["Red", "Green"].map((name) => `<li id="${name}"><h3>Order</h3><p>${name} kettle</p><button>Order</button></li>`).join("")}</ul>
   <p id="shy">Daten&shy;schutz&#8203;</p>
+  <h3 id="species">Welwitschia mirabilis</h3><a href="/species/1">Welwitschia mirabilis Hook.f.</a>
   ${[["A", 700], ["B", 500], ["C", 150]].map(([id, gap]) => `<div style="height:${gap}px"></div><button id="${id}">Pick</button>`).join("")}<div style="height:700px"></div>
   <script>
     window.heard = [];
@@ -3744,19 +3745,20 @@ const ROWS = `<!doctype html><title>rows</title>
     more.addEventListener("click", (event) => { event.preventDefault(); heard.push("told"); });
   </script>`;
 // Served under an address, for the links that lead back to the page's own.
-const openRows = async () => {
+const openRows = async (body = ROWS) => {
   const rows = await browser.newPage({ viewport: { width: 900, height: 600 } });
-  await rows.route("**/*", (route) => route.fulfill({ contentType: "text/html", body: ROWS }));
+  await rows.route("**/*", (route) => route.fulfill({ contentType: "text/html", body }));
   await rows.goto("https://shop.example/rows");
   return rows;
+};
+const pressIn = (page) => async (words, more = {}, held = undefined) => {
+  const answer = await evalJson(page, twin.namedScript({ words, ...more }, held));
+  return { answer, heard: (await page.evaluate(() => window.heard.splice(0))).join() };
 };
 await test("a_press_by_words_goes_to_what_they_name_and_to_nothing_that_stands_beside_it", async () => {
   const rows = await openRows();
   try {
-    const press = async (words, more = {}, held = undefined) => {
-      const answer = await evalJson(rows, twin.namedScript({ words, ...more }, held));
-      return { answer, heard: (await rows.evaluate(() => window.heard.splice(0))).join() };
-    };
+    const press = pressIn(rows);
     const ticked = () => rows.evaluate(() => [terms.checked, mail.checked].join());
     // Each presses the thing its words are, whatever else its row holds.
     for (const [words, more, went, why] of [
@@ -3773,6 +3775,8 @@ await test("a_press_by_words_goes_to_what_they_name_and_to_nothing_that_stands_b
       ["Reply", { near: "Reply from two" }, "row-two", "words beside that hold the button's own"],
       ["Order", { near: "Green kettle" }, "Green", "a button under a heading of its own words"],
       ["Datenschutz", {}, "shy", "characters nobody sees"],
+      ["notes.txt", {}, "B", "words in a box that listens for them, whatever else it says"],
+      ["Welwitschia mirabilis", { nth: 1 }, "species", "plain words by their number, though a link's name holds them"],
     ]) {
       const { answer, heard } = await press(words, more);
       assert(answer.ok && heard === went, `「${words}」 ${JSON.stringify(more)}: ${why}`, { answer, heard });
@@ -3787,6 +3791,8 @@ await test("a_press_by_words_goes_to_what_they_name_and_to_nothing_that_stands_b
       ["Buy", {}, "not_one_named", "links to one address that say they are two"],
       ["Stir", {}, "not_one_named", "a box that listens for its words, and a button of the same"],
       ["Cancel", { near: "Row one" }, "not_one_named", "the one button there is, in another row than the words beside"],
+      ["Welwitschia mirabilis", {}, "not_one_named", "plain words, where a link's name holds them"],
+      ["Welwitschia mirabilis", { near: "Hook.f." }, "not_one_named", "the same, with words beside them"],
       ["Everything", {}, "element_disabled", "the label of a box that takes no press"],
       ["Next", {}, "element_disabled", "a line of a button that takes no press"],
     ]) {
@@ -3806,7 +3812,9 @@ await test("a_press_by_words_goes_to_what_they_name_and_to_nothing_that_stands_b
     // A name that only holds the words is told whole, or says that it is cut.
     const { answer: { holds } } = await press("Long name");
     assert(holds.length === 2 && holds[0].label.endsWith("name end") && holds[1].label.endsWith("…"), "a name was cut without a word", holds);
-    return "thirteen pressed, a box ticked, seven refused, three held";
+    const plain = (await press("Welwitschia mirabilis")).answer;
+    assert(plain.list.map((one) => one.role).join() === "text" && plain.holds.map((one) => one.label).join() === "Welwitschia mirabilis Hook.f.", "the link that may be meant was not told", plain);
+    return "fifteen pressed, a box ticked, nine refused, three held";
   } finally { await rows.close(); }
 });
 await test("a_press_by_words_keeps_its_numbers_when_a_press_moves_the_page", async () => {
@@ -3822,6 +3830,86 @@ await test("a_press_by_words_keeps_its_numbers_when_a_press_moves_the_page", asy
     assert(went.join("") === "ABC", "a number named another one after a press", went);
     return went.join("");
   } finally { await rows.close(); }
+});
+
+/* Several things that say the same words, of which a person means one; and some of which none is surely meant. */
+const TWINS = `<!doctype html><title>twins</title>
+  <style>body{margin:0;font:16px/24px system-ui} ul{margin:0;padding:0} .off{position:absolute;opacity:0;width:0;height:0} .card{position:relative;display:block}
+    .shade::after{content:"";position:absolute;inset:0} .over{position:absolute;inset:0;width:100%;height:100%;margin:0;opacity:0} #chat{position:fixed;right:0;bottom:0}</style>
+  <header><nav><a id="sale" href="/sale">Sale</a> <a id="help" href="/help" data-spot="1">Help</a></nav></header>
+  <main>
+    <a href="/kettle/1"><div>Sale</div><div>Blue kettle</div></a> <a href="/kettle/2"><div>Sale</div><div>Red kettle</div></a>
+    <label for="q">Search</label><input id="q"><button id="go">Search</button>
+    <input value="Seoul"><p><b id="seoul" style="cursor:pointer">Seoul</b></p><input value="Busan"><p id="busan">Busan</p>
+    <a class="card shade" href="/lamp"><h3 id="lamp">Desk lamp</h3><p>In stock</p></a>
+    <label class="card shade"><input class="off" id="mail" type="checkbox"><span id="letters">Weekly letters</span></label>
+    <ul><li id="ten">Order 10 <button>Cancel</button> <button>Return</button></li><li id="one">Order 1 <button>Cancel</button></li></ul>
+    <ul><li id="milk">Buy milk<button>Done</button></li><li>Buy bread<button>Done</button></li></ul>
+    <article>Kim <ul><li id="kims"><button>Like</button> 3</li></ul></article>
+    <ul><li id="red">red.pdf <button>Delete</button></li></ul><p>blue.pdf is gone</p>
+    <ul><li>One <a href="#ask">Drop</a></li><li>Two <a href="#ask">Drop</a></li></ul>
+    <section><h3>Subscribe</h3><p>A letter a week</p></section><button>Subscribe</button>
+    <div role="button" id="again">Buy
+      <b>again</b></div>
+    <label><input type="checkbox" disabled>Express <span id="why" onclick="heard.push('told')">Why not?</span></label>
+    <div style="height:900px"></div>
+    <label class="card"><input class="over" id="fast" type="radio"><span id="quick">Fast delivery</span></label><button>Send</button>
+  </main>
+  <footer><a href="/help" data-spot="9">Help</a></footer>
+  <div id="chat" role="dialog"><button>Send</button></div>
+  <dialog id="ask">Delete red.pdf? <button id="sure">Delete</button>
+    <div style="height:200px;overflow:auto"><button>Choose</button><div style="height:600px"></div><button>Choose</button></div></dialog>
+  <div id="sheet" role="dialog" hidden>Delete red.pdf? <button id="yes">Delete</button></div>
+  <script>
+    window.heard = [];
+    addEventListener("click", (event) => { const one = event.target; heard.push(one.id || (one.closest("li") || {}).id || one.tagName); if (one.closest("a")) event.preventDefault(); }, true);
+    again.attachShadow({ mode: "open" }).innerHTML = "<slot></slot>";
+  </script>`;
+await test("a_press_by_words_goes_to_the_one_a_person_means_where_several_say_them", async () => {
+  const twins = await openRows(TWINS);
+  try {
+    const press = pressIn(twins);
+    const refuses = async (words, more, why) => {
+      const { answer, heard } = await press(words, more);
+      assert(answer.code === "not_one_named" && heard === "", `「${words}」: ${why}`, { answer, heard });
+    };
+    for (const [words, more, why] of [
+      ["Return", { near: "Order 1" }, "another row's button, whose number only begins with these words"],
+      ["Delete", { near: "blue.pdf" }, "the one button there is, in an item that does not say the words beside"],
+      ["Subscribe", { near: "A letter a week" }, "a heading that stands closer to the words beside than its button"],
+      ["Drop", {}, "links that open one dialog of this page, each for its own row"],
+      ["Buy", {}, "a line break of the page's source, in a button built of a component"],
+      ["Send", {}, "a button below the fold, and one in a chat that shuts nothing away"],
+    ]) await refuses(words, more, why);
+    for (const [words, more, went, why] of [
+      ["Sale", {}, "sale", "the link called just so, not the cards that have it on a line"],
+      ["Help", {}, "help", "one address in the page's header and its footer, apart by their counters alone"],
+      ["Search", {}, "go", "the button, not the field of the same label beside it"],
+      ["Seoul", {}, "seoul", "a choice, not the field these words were typed in"],
+      ["Busan", {}, "busan", "the same, where the choice looks like no control"],
+      ["Desk lamp", {}, "lamp", "words their own link lies over"],
+      ["Weekly letters", {}, "letters,mail", "words their box's own label lies over"],
+      ["Cancel", { near: "Order 1" }, "one", "words beside that another row's only begin with"],
+      ["Done", { near: "Buy milk" }, "milk", "words beside with no space before the button"],
+      ["Like", { near: "Kim" }, "kims", "the one button of its kind, where the words stand in an item around its own"],
+      ["Why not?", {}, "why,told", "what listens inside the label of a box that takes no press"],
+      ["Fast delivery", {}, "quick,fast", "words below the fold their own unseen box lies over"],
+    ]) {
+      const { answer, heard } = await press(words, more);
+      assert(answer.ok && heard === went, `「${words}」 ${JSON.stringify(more)}: ${why}`, { answer, heard });
+    }
+    const { answer } = await press("Sale");
+    assert(answer.value.control === true && answer.value.others === 2, "the cards that say it too were not told", answer);
+    // An open dialog shuts the page around it away, by itself or by hiding it from a reader; of its own it is asked which.
+    await twins.evaluate(() => ask.showModal());
+    await refuses("Choose", {}, "two of an open dialog, one of them scrolled into sight");
+    const asked = await press("Delete");
+    assert(asked.heard === "sure", "an open dialog's button was not the one meant", asked);
+    await twins.evaluate(() => { ask.close(); document.querySelector("main").setAttribute("aria-hidden", "true"); sheet.hidden = false; });
+    const told = await press("Delete");
+    assert(told.heard === "yes", "the button a reader is told was not the one meant", told);
+    return "seven refused; fourteen pressed";
+  } finally { await twins.close(); }
 });
 
 /* A form hands out its fields as properties of its own: with a field named id, `form.id` is that field, not a word. */
