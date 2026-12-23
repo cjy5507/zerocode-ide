@@ -3448,8 +3448,7 @@ fn both_roads_have_a_matching_skill_loaded_before_any_other_step() {
 /// changes, a recommended one first, questions that stand on their own with
 /// the findings in the message before the call, asking again when an answer
 /// opens a new decision, and not asking what code or a default settles. The
-/// old words read as "ask one question only" and stay out — here and in the
-/// goal-ambiguity reminder.
+/// old words read as "ask one question only" and stay out.
 #[test]
 fn the_clarification_section_asks_one_specific_question_per_decision() {
     let section = super::get_clarification_section();
@@ -3462,9 +3461,6 @@ fn the_clarification_section_asks_one_specific_question_per_decision() {
         assert!(section.contains(sentence), "missing {sentence:?} in:\n{section}");
     }
     assert!(!section.contains("smallest decisive question"), "{section}");
-    let reminders = include_str!("../conversation/reminders.rs");
-    assert!(!reminders.contains("ONE short clarifying question"));
-    assert!(reminders.contains("ask the user, in one AskUserQuestion call, a specific question about which reading is meant"));
 }
 
 #[test]

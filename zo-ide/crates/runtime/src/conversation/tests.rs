@@ -7,7 +7,7 @@ use super::{
     RuntimeError, StaticToolExecutor, ToolExecutor, TurnSummary,
     EMPTY_STREAM_CONTINUATION_REMINDER, EMPTY_STREAM_CONTINUATION_REMINDER_PREFIX,
     EMPTY_STREAM_EXHAUSTED_FALLBACK_TEXT, FALLBACK_AUTO_COMPACTION_INPUT_TOKENS_THRESHOLD,
-    GOAL_CLARIFY_REMINDER_PREFIX, MAX_PARALLEL_SAFE_TOOL_DISPATCHES,
+    MAX_PARALLEL_SAFE_TOOL_DISPATCHES,
     STATE_DISTILL_REMINDER_PREFIX, TODO_PROGRESS_REMINDER_PREFIX,
 };
 use crate::compact::{CompactionConfig, CompactionResult, SummaryShape};
@@ -926,53 +926,6 @@ fn an_unseated_file_pick_keeps_the_request_byte_identical() {
     assert_eq!(after.system_prompt.as_ref(), before.system_prompt.as_ref());
     assert_eq!(after.messages, before.messages);
     assert_eq!(after.wire_reminders, before.wire_reminders);
-}
-
-#[test]
-fn goal_clarify_hint_injects_on_ambiguous_goal_and_clears_per_turn() {
-    // The 41h-runaway opener: a totality quantifier + an ambiguous metric with
-    // no decidable check arms the clarify-first hint; cleared at turn start.
-    let mut runtime = recall_hint_runtime(Session::new());
-    runtime.inject_goal_clarify_reminder("100프로 커버리지 만들어");
-    let reminders = runtime.transient_reminders.join("\n");
-    assert!(
-        reminders.contains(GOAL_CLARIFY_REMINDER_PREFIX),
-        "ambiguous goal arms the clarify hint: {reminders}"
-    );
-    assert!(
-        reminders.contains("AskUserQuestion"),
-        "hint names the clarify tool: {reminders}"
-    );
-    runtime.clear_turn_start_transient_reminders();
-    assert!(
-        !runtime
-            .transient_reminders
-            .join("\n")
-            .contains(GOAL_CLARIFY_REMINDER_PREFIX),
-        "hint is cleared at turn start"
-    );
-}
-
-#[test]
-fn goal_clarify_hint_not_injected_on_clear_requests() {
-    // Ordinary requests, and ambiguous wording already pinned by a check
-    // command, must never nag.
-    for input in [
-        "fix the login bug",
-        "이 함수 오타 고쳐",
-        "100프로 커버리지 만들어, 검증은 cargo:test",
-        "커버리지 리포트 보여줘",
-    ] {
-        let mut runtime = recall_hint_runtime(Session::new());
-        runtime.inject_goal_clarify_reminder(input);
-        assert!(
-            !runtime
-                .transient_reminders
-                .join("\n")
-                .contains(GOAL_CLARIFY_REMINDER_PREFIX),
-            "{input:?} must not arm the clarify hint"
-        );
-    }
 }
 
 fn user_prompt_hook_runtime(
@@ -9543,24 +9496,6 @@ fn an_opening_and_a_plain_notice_under_one_prefix_replace_each_other() {
     assert_eq!(copies_around(Road::Compacted, &stop, stop_then_mail), [0, 0, 0], "the stop it replaced");
     assert_eq!(copies_around(Road::Compacted, &stop, mail_then_stop), [1, 0, 0], "the stop, not told again");
     assert_eq!(copies_around(Road::Compacted, &mail, mail_then_stop), [0, 0, 0], "the mail line it replaced");
-}
-
-/// The goal question is an opening notice: read mid-turn after a compaction
-/// it would stand an `AskUserQuestion` card before a person who may be away
-/// (t-166598).
-#[test]
-fn the_goal_question_is_not_asked_again_after_a_compaction() {
-    const GOAL: &str = "100프로 커버리지 만들어";
-    let mut probe = recall_hint_runtime(Session::new());
-    probe.inject_goal_clarify_reminder(GOAL);
-    let question = probe
-        .transient_reminders
-        .iter()
-        .find(|reminder| reminder.starts_with(GOAL_CLARIFY_REMINDER_PREFIX))
-        .cloned()
-        .expect("an ambiguous goal arms the question");
-    let copies = copies_around(Road::Compacted, &question, |runtime| runtime.inject_goal_clarify_reminder(GOAL));
-    assert_eq!(copies, [1, 0, 0]);
 }
 
 /// The cleaned retry of a declined exchange takes that exchange's two

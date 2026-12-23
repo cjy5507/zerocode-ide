@@ -55,13 +55,6 @@ pub(super) const USER_PROMPT_HOOK_CONTEXT_TRUNCATED_MARKER: &str = "[truncated]"
 /// appears exactly once, on the turn that can act on it, and never accumulates.
 pub(super) const TURN_BUDGET_CONTINUATION_REMINDER_PREFIX: &str = "[zo:turn-budget-continuation]";
 
-/// Prefix marking the transient goal-clarify reminder, injected when a turn's
-/// input pairs a totality quantifier with an ambiguous success metric
-/// ("100프로 커버리지") and pins no decidable check
-/// ([`decision_core::screen_goal`]). Turn-scoped like the other transient
-/// reminders: cleared at turn start, re-armed only on a matching input.
-pub(super) const GOAL_CLARIFY_REMINDER_PREFIX: &str = "[zo:goal-clarify]";
-
 /// Prefix marking the transient route-hint reminder: what the host decided
 /// about this turn's orchestration. Turn-scoped by REPLACE-BY-PREFIX at the
 /// host's turn entry — the host passes `None` on every turn it did not fan
@@ -559,11 +552,10 @@ where
     }
 
     /// [`Self::set_turn_notice`] for a notice that, read mid-turn as news,
-    /// would stop the work or stand a question before the person: once its
-    /// session compacts, the notice stays told, so a summary that took its
-    /// copy does not bring it back (t-166598). A copy withdrawn or rolled
-    /// back with its request, or gone with a swapped session, was never heard
-    /// there and is told again.
+    /// would stop the work: once its session compacts, the notice stays told,
+    /// so a summary that took its copy does not bring it back (t-166598). A
+    /// copy withdrawn or rolled back with its request, or gone with a swapped
+    /// session, was never heard there and is told again.
     pub fn set_turn_opening_notice(&mut self, prefix: &str, notice: Option<&str>) {
         self.hold_turn_notice(prefix, notice, true);
     }
@@ -717,7 +709,6 @@ where
             USER_PROMPT_HOOK_CONTEXT_REMINDER_PREFIX,
             None,
         );
-        self.replace_transient_system_reminder_by_prefix(GOAL_CLARIFY_REMINDER_PREFIX, None);
         self.replace_transient_system_reminder_by_prefix(crate::FILE_PICK_NOTE_PREFIX, None);
         self.replace_transient_system_reminder_by_prefix(
             crate::skills::SKILL_RECOMMENDATION_REMINDER_PREFIX,
@@ -731,47 +722,6 @@ where
         // counter resets each turn, so a stale advisory from a prior turn must not
         // linger into one that never treadmills.
         self.replace_transient_system_reminder_by_prefix(VERIFY_TREADMILL_REMINDER_PREFIX, None);
-    }
-
-
-    /// Inject the goal-clarify hint when this turn's input demands an extreme
-    /// of an ambiguous metric with nothing pinning the reading (the "100프로
-    /// 커버리지" shape that cost twelve hours on the wrong interpretation).
-    /// The hint tells the model to ask ONE clarifying question before any
-    /// expensive fan-out — guidance only, no gate (the user is present in the
-    /// REPL and can steer). Disabled by `ZO_GOAL_CONTRACT=0`; the screen is
-    /// deterministic ([`decision_core::screen_goal`]), so an ordinary or
-    /// already-pinned request never trips it.
-    pub(super) fn inject_goal_clarify_reminder(&mut self, user_input: &str) {
-        let enabled = std::env::var("ZO_GOAL_CONTRACT")
-            .ok()
-            .and_then(|value| value.trim().parse::<u8>().ok())
-            != Some(0);
-        if !enabled {
-            return;
-        }
-        let decision_core::GoalAmbiguity::Ambiguous(cues) = decision_core::screen_goal(user_input)
-        else {
-            return;
-        };
-        let terms: Vec<&str> = cues.iter().map(|cue| cue.term).collect();
-        let readings: Vec<String> = cues
-            .iter()
-            .flat_map(|cue| cue.interpretations.iter().map(|r| format!("\"{r}\"")))
-            .collect();
-        let reminder = format!(
-            "{GOAL_CLARIFY_REMINDER_PREFIX} <system-reminder>The request pairs a totality \
-             quantifier with an ambiguous success metric ({}). Different readings (e.g. {}) \
-             diverge by hours of work. Unless the conversation already pinned the intended \
-             reading, ask the user, in one AskUserQuestion call, a specific question about which reading is meant \
-             (the readings as its options) BEFORE spawning workflows, multi-agent verification, or other \
-             expensive work.</system-reminder>",
-            terms.join(", "),
-            readings.join(" vs ")
-        );
-        // Read again mid-turn, it would stand a question before a person who
-        // may be away: a compaction does not bring it back (t-166598).
-        self.set_turn_opening_notice(GOAL_CLARIFY_REMINDER_PREFIX, Some(&reminder));
     }
 }
 

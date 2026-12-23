@@ -176,7 +176,7 @@ KIND_SITES: dict[str, str] = {
     "design-guidance": "(no live site -- corpus fossil)",
     "turn-confidence-contract": "(no live site -- corpus fossil)",
     "confidence-cascade": "(no live site -- corpus fossil)",
-    "goal-clarify": "crates/runtime/src/conversation/reminders.rs:GOAL_CLARIFY_REMINDER_PREFIX",
+    "goal-clarify": "(no live site -- corpus fossil)",
     "recall-hint": "crates/runtime/src/conversation/reminders.rs:RECALL_HINT_REMINDER",
     "turn-budget-continuation": "crates/runtime/src/conversation/reminders.rs:install_turn_budget_continuation_reminder",
     "grind-escalation": "(no live site -- corpus fossil)",

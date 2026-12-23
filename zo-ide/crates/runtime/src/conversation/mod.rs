@@ -124,9 +124,8 @@ use reminders::{
 // Reminder seams the `#[cfg(test)] mod tests` reaches through `super::`.
 #[cfg(test)]
 use reminders::{
-    todo_progress_reminder_for, GOAL_CLARIFY_REMINDER_PREFIX,
-    SESSION_START_HOOK_CONTEXT_REMINDER_PREFIX, USER_PROMPT_HOOK_CONTEXT_MAX_CHARS,
-    USER_PROMPT_HOOK_CONTEXT_TRUNCATED_MARKER,
+    todo_progress_reminder_for, SESSION_START_HOOK_CONTEXT_REMINDER_PREFIX,
+    USER_PROMPT_HOOK_CONTEXT_MAX_CHARS, USER_PROMPT_HOOK_CONTEXT_TRUNCATED_MARKER,
 };
 // Spec-literal-gate seams the `#[cfg(test)] mod tests` reaches through `super::`.
 #[cfg(test)]
@@ -2468,7 +2467,6 @@ where
         self.seed_todo_baseline();
         match self.apply_user_prompt_submit_hook(user_input) {
             PromptSubmitDecision::Proceed => {
-                self.inject_goal_clarify_reminder(user_input);
                 self.install_turn_budget_continuation_reminder();
                 self.ask_file_pick(user_input);
                 self.ask_skill_suggestion(user_input);
@@ -2626,7 +2624,6 @@ where
                 )));
             }
         }
-        self.inject_goal_clarify_reminder(&user_input);
         self.install_turn_budget_continuation_reminder();
         if !is_continuation {
             self.inject_skill_suggestion(&user_input);
