@@ -9,10 +9,10 @@
 //!    editor, file tree, diff and terminal keep working.
 //! 3. **Loopback and a shared secret, always.** A pane's events channel can run
 //!    commands in the user's project, so it is on loopback and asks for the
-//!    secret. Before the probe hands the secret to a listening port, it checks
-//!    the unauthenticated session response shape, and only then whether the
-//!    listener accepts it. The product assumes a single-user workstation where
-//!    every local loopback listener is trusted.
+//!    secret. Before the window adopts a channel, the probe checks the
+//!    unauthenticated session response shape, and only then hands the secret
+//!    over and asks whether the listener accepts it. The product assumes a
+//!    single-user workstation where every local loopback listener is trusted.
 //!
 //! A pane hosts the real `zo` TUI in a pty rather than a reimplementation of it.
 
@@ -34,7 +34,7 @@ use std::time::{Duration, Instant};
 use zerocode_core::host::PtySpec;
 use zerocode_pty::{ZO_EVENTS_ADDR_FILE_ENV, ZoBinary};
 
-pub use addr::{default_bind_for, project_port, project_root};
+pub use addr::project_root;
 pub use app_paths::{
     APP_IDENTIFIER, AppPaths, LegacyAuthorityLease, PATH_ACTIVATION_VERSION,
     PATH_ACTIVATION_WITNESS, PATH_MIGRATION_LOCK, PATH_MIGRATION_MANIFEST_ID,
@@ -63,15 +63,15 @@ pub const PANE_CHANNEL_BIND: &str = "127.0.0.1:0";
 /// How long a freshly spawned pane gets to publish its channel address.
 pub const DEFAULT_PANE_CHANNEL_READY_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// Budget for one probe: connect, ask, read a line. Short, because this runs on
-/// the path that decides whether to show the lane panel at all.
+/// Budget for one probe: connect, ask, read a line. Short, because what is
+/// asked is a pane's events channel on this machine.
 const PROBE_TIMEOUT: Duration = Duration::from_millis(750);
 
 /// Cap on the probe reply we will buffer. A well-behaved server answers in a
 /// few hundred bytes; anything larger is not something to read into memory.
 const MAX_PROBE_REPLY: u64 = 64 * 1024;
 
-/// The session server's "unauthorized" code.
+/// The events channel's "unauthorized" code.
 const UNAUTHORIZED_CODE: i64 = -32002;
 
 /// One probe exchange's outcome, before it is interpreted as a [`ServeProbe`].
@@ -79,11 +79,11 @@ const UNAUTHORIZED_CODE: i64 = -32002;
 enum Reply {
     /// Nothing accepted the connection.
     Unreachable,
-    /// Answered, but not as a session server.
+    /// Answered, but not in the session protocol.
     Foreign,
     /// A well-formed success response.
     Ok,
-    /// A session server refusing the credentials presented.
+    /// An events channel refusing the credentials presented.
     Unauthorized,
 }
 
@@ -92,8 +92,8 @@ pub enum LaneError {
     #[error("bind address {addr} is not resolvable: {reason}")]
     BadAddress { addr: String, reason: String },
     #[error(
-        "refusing to use {addr}: the session server must be on loopback, because it can run \
-         commands in your project"
+        "refusing to use {addr}: a pane's events channel must be on loopback, because it can \
+         run commands in your project"
     )]
     NotLoopback { addr: String },
     #[error("the zo path is not valid UTF-8: {0}")]
@@ -111,7 +111,7 @@ pub enum LaneError {
     Pty(#[from] PtyTransportError),
 }
 
-/// What is on the other end of the bind address.
+/// What a probe found at the address of a pane's events channel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServeProbe {
     /// Nothing accepted a connection.
@@ -120,17 +120,17 @@ pub enum ServeProbe {
     /// be an unrelated service that happens to hold the port; the probe stops
     /// before sending that service the token.
     NotSessionServer,
-    /// A session server, but it does not accept our token.
+    /// An events channel, but it does not accept the token.
     Unauthorized,
-    /// A session server that accepts our token.
+    /// An events channel that accepts the token.
     Ready,
 }
 
-/// Runs `zo` for the IDE.
+/// Runs `zo` in panes for the IDE: the discovered binary, and the secret each
+/// pane is started with.
 #[derive(Debug, Clone)]
 pub struct LaneSupervisor {
     zo: ZoBinary,
-    bind_addr: String,
     token: Option<String>,
 }
 
@@ -141,29 +141,11 @@ pub struct PaneProcess {
 }
 
 impl LaneSupervisor {
-    /// Build a supervisor for an explicit binary.
-    ///
-    /// Rejects a non-loopback bind address outright. There is no flag to
-    /// override it: exposing a session server on a routable interface hands
-    /// arbitrary command execution to the network, and no IDE convenience is
-    /// worth offering that switch.
-    pub fn new(
-        zo: ZoBinary,
-        bind_addr: impl Into<String>,
-        token: Option<String>,
-    ) -> Result<Self, LaneError> {
-        let bind_addr = bind_addr.into();
-        let bind_addr = validate_loopback_bind(&bind_addr)?.to_string();
-        Ok(Self {
-            zo,
-            bind_addr,
-            token,
-        })
-    }
-
+    /// Build a supervisor for an explicit binary. The events channel of each
+    /// pane it opens asks for `token`.
     #[must_use]
-    pub fn bind_addr(&self) -> &str {
-        &self.bind_addr
+    pub fn new(zo: ZoBinary, token: Option<String>) -> Self {
+        Self { zo, token }
     }
 
     #[must_use]
@@ -174,24 +156,6 @@ impl LaneSupervisor {
     #[must_use]
     pub fn token(&self) -> Option<&str> {
         self.token.as_deref()
-    }
-
-    /// Check the bind address in two exchanges.
-    ///
-    /// A bare TCP connect is not enough: any process can hold a loopback port,
-    /// and treating "something answered" as "the session server is up" would
-    /// hand the secret to whatever squatted there.
-    ///
-    /// The order matters as much as the check. The **first** exchange carries no
-    /// token, so an unknown listener learns nothing but a method name; a real
-    /// server either answers or refuses with `-32002`. Only then does the second
-    /// exchange present the secret. This prevents accidental disclosure to an
-    /// unrelated local service; it is not peer authentication. The product
-    /// trusts every loopback listener on its single-user workstation.
-    #[must_use]
-    pub fn probe(&self) -> ServeProbe {
-        let addr = resolve(&self.bind_addr).expect("constructor stores a numeric socket address");
-        probe_session_server_with_token(addr, self.token.as_deref())
     }
 
     /// Spawn one pane-owned `zo` and wait for its events channel address.
@@ -392,20 +356,25 @@ fn last_logical_line_of(grid: &zerocode_pty::TerminalGrid) -> String {
     String::new()
 }
 
-/// Check that a loopback listener speaks the session protocol and accepts the
-/// persisted token. The first exchange is deliberately unauthenticated, so an
-/// unrelated local service never receives the bearer. The product's explicit
-/// boundary is a single-user workstation where all loopback listeners are
-/// trusted.
+/// Check in two exchanges that a loopback listener speaks the session protocol
+/// and accepts `token`: what a pane's events channel is asked before the window
+/// adopts it.
+///
+/// A bare TCP connect is not enough: any process can hold a loopback port, and
+/// treating "something answered" as "the channel is there" would hand the
+/// secret to whatever squatted there.
+///
+/// The order matters as much as the check. The **first** exchange carries no
+/// token, so an unknown listener learns nothing but a method name; a real
+/// channel either answers or refuses with `-32002`. Only then does the second
+/// exchange present the secret. This prevents accidental disclosure to an
+/// unrelated local service; it is not peer authentication. The product trusts
+/// every loopback listener on its single-user workstation.
 #[must_use]
 pub fn probe_session_server(bind: SocketAddr, token: &str) -> ServeProbe {
     if !bind.ip().is_loopback() {
         return ServeProbe::NotSessionServer;
     }
-    probe_session_server_with_token(bind, Some(token))
-}
-
-fn probe_session_server_with_token(bind: SocketAddr, token: Option<&str>) -> ServeProbe {
     let identity = match exchange(bind, None) {
         Ok(identity) => identity,
         Err(_) => return ServeProbe::NotListening,
@@ -413,8 +382,7 @@ fn probe_session_server_with_token(bind: SocketAddr, token: Option<&str>) -> Ser
     match identity {
         Reply::Unreachable => ServeProbe::NotListening,
         Reply::Foreign => ServeProbe::NotSessionServer,
-        Reply::Ok if token.is_none() => ServeProbe::Ready,
-        Reply::Ok | Reply::Unauthorized => match exchange(bind, token) {
+        Reply::Ok | Reply::Unauthorized => match exchange(bind, Some(token)) {
             Ok(Reply::Ok) => ServeProbe::Ready,
             Ok(Reply::Unauthorized) => ServeProbe::Unauthorized,
             Ok(Reply::Foreign) => ServeProbe::NotSessionServer,

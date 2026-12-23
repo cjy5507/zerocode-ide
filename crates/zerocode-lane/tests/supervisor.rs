@@ -1,17 +1,18 @@
-//! The supervisor is the only place ZeroCode runs `zo` or trusts a port, so
-//! these tests drive two doubles:
+//! The supervisor is where ZeroCode runs `zo`, and `probe_session_server` is
+//! where it comes to trust a port it did not open, so these tests drive two
+//! doubles:
 //!
 //! - a **fake `zo`** that records the arguments and environment it was called
 //!   with, proving the spawn path without needing `zo` installed;
-//! - a **mock session server** that speaks the real line-delimited JSON-RPC,
-//!   so "is this a session server?" and "does it take our token?" are answered
-//!   by the protocol rather than by a TCP connect succeeding.
+//! - a **mock events channel** that speaks the real line-delimited JSON-RPC,
+//!   so "is this a channel?" and "does it take our token?" are answered by the
+//!   protocol rather than by a TCP connect succeeding.
 
 #![cfg(unix)]
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -21,7 +22,8 @@ use std::time::Duration;
 use zerocode_core::PtySpec;
 use zerocode_lane::{
     LaneError, LaneSupervisor, LocalPty, PtyHandle, PtySpawner, PtyTransport, PtyTransportError,
-    ServeProbe, TOKEN_ENV, discover_pane_channel, pane_channel_file,
+    ServeProbe, TOKEN_ENV, discover_pane_channel, pane_channel_file, probe_session_server,
+    validate_loopback_bind,
 };
 use zerocode_pty::{Pumped, Terminal, ZO_EVENTS_ADDR_FILE_ENV, ZO_EXECUTABLE, ZoBinary};
 
@@ -84,13 +86,13 @@ fn fake_zo(dir: &Path, marker: &Path) -> ZoBinary {
 
 /// A listener that speaks the session protocol.
 struct MockServe {
-    addr: String,
+    addr: SocketAddr,
     received: Arc<Mutex<Vec<String>>>,
 }
 
 fn mock_serve(required_token: Option<&str>) -> MockServe {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let addr = listener.local_addr().expect("addr").to_string();
+    let addr = listener.local_addr().expect("addr");
     let required = required_token.map(str::to_string);
     let received = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&received);
@@ -151,11 +153,11 @@ fn serve_connection(
     }
 }
 
-/// A listener that is *not* a session server: it accepts, records whatever it
+/// A listener that is *not* an events channel: it accepts, records whatever it
 /// is told, and never answers.
-fn foreign_listener() -> (String, Arc<Mutex<Vec<String>>>) {
+fn foreign_listener() -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let addr = listener.local_addr().expect("addr").to_string();
+    let addr = listener.local_addr().expect("addr");
     let received = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&received);
     thread::spawn(move || {
@@ -181,24 +183,20 @@ fn marker_lines(marker: &Path) -> Vec<String> {
         .collect()
 }
 
-fn supervisor_for(zo: ZoBinary, addr: &str) -> LaneSupervisor {
-    LaneSupervisor::new(zo, addr, Some(TOKEN.to_string())).expect("loopback supervisor")
+fn supervisor_for(zo: ZoBinary) -> LaneSupervisor {
+    LaneSupervisor::new(zo, Some(TOKEN.to_string()))
 }
 
 // ------------------------------------------------------------------- identity
 
 /// The **first** exchange carries no token; only a listener that answers it as
-/// a session server is then shown the secret. If these two were swapped the
+/// an events channel is then shown the secret. If these two were swapped the
 /// secret would go to whatever held the port.
 #[test]
 fn a_probe_identifies_the_server_before_it_presents_the_token() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let marker = dir.path().join("calls.log");
-    let zo = fake_zo(dir.path(), &marker);
     let server = mock_serve(Some(TOKEN));
 
-    let supervisor = supervisor_for(zo, &server.addr);
-    assert_eq!(supervisor.probe(), ServeProbe::Ready);
+    assert_eq!(probe_session_server(server.addr, TOKEN), ServeProbe::Ready);
 
     let seen = server.received.lock().expect("received lock").clone();
     assert!(seen.len() >= 2, "expected two exchanges, saw {seen:?}");
@@ -215,30 +213,28 @@ fn a_probe_identifies_the_server_before_it_presents_the_token() {
 }
 
 /// The security case: any process can hold a loopback port. Answering a TCP
-/// connect is not identity, and treating whatever squatted there as a session
-/// server would hand a stranger the shared secret.
+/// connect is not identity, and treating whatever squatted there as an events
+/// channel would hand a stranger the shared secret.
 #[test]
 fn a_plain_listener_is_never_mistaken_for_a_session_server() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let marker = dir.path().join("calls.log");
-    let zo = fake_zo(dir.path(), &marker);
     let (addr, _received) = foreign_listener();
 
-    let supervisor = supervisor_for(zo, &addr);
-    assert_eq!(supervisor.probe(), ServeProbe::NotSessionServer);
+    assert_eq!(
+        probe_session_server(addr, TOKEN),
+        ServeProbe::NotSessionServer
+    );
 }
 
 /// The secret must not be the thing that *discovers* identity. The first
 /// exchange carries no token, so a squatter learns nothing it could replay.
 #[test]
 fn the_token_is_never_sent_to_a_listener_that_has_not_identified_itself() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let marker = dir.path().join("calls.log");
-    let zo = fake_zo(dir.path(), &marker);
     let (addr, received) = foreign_listener();
 
-    let supervisor = supervisor_for(zo, &addr);
-    assert_eq!(supervisor.probe(), ServeProbe::NotSessionServer);
+    assert_eq!(
+        probe_session_server(addr, TOKEN),
+        ServeProbe::NotSessionServer
+    );
 
     let lines = received.lock().expect("received lock").clone();
     assert!(!lines.is_empty(), "the probe should have said something");
@@ -250,28 +246,23 @@ fn the_token_is_never_sent_to_a_listener_that_has_not_identified_itself() {
     }
 }
 
-/// A real session server that does not share our secret is a *different*
-/// answer from a squatter.
+/// A channel that does not share our secret is a *different* answer from a
+/// squatter.
 #[test]
 fn a_session_server_with_a_different_token_is_reported_as_unauthorized() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let marker = dir.path().join("calls.log");
-    let zo = fake_zo(dir.path(), &marker);
     let server = mock_serve(Some("someone-elses-secret"));
 
-    let supervisor = supervisor_for(zo, &server.addr);
-    assert_eq!(supervisor.probe(), ServeProbe::Unauthorized);
+    assert_eq!(
+        probe_session_server(server.addr, TOKEN),
+        ServeProbe::Unauthorized
+    );
 }
 
-/// A session server can run any command in the project, so it does not get to
-/// listen anywhere but loopback — and there is deliberately no override.
+/// A pane's events channel can run any command in the project, so it does not
+/// get to be anywhere but loopback — and there is deliberately no override.
 #[test]
 fn a_non_loopback_bind_address_is_refused() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let marker = dir.path().join("calls.log");
-    let zo = fake_zo(dir.path(), &marker);
-
-    let error = LaneSupervisor::new(zo, "93.184.216.34:8787", Some(TOKEN.to_string()))
+    let error = validate_loopback_bind("93.184.216.34:8787")
         .expect_err("a routable address must be refused");
     assert!(
         matches!(error, LaneError::NotLoopback { .. }),
@@ -280,22 +271,22 @@ fn a_non_loopback_bind_address_is_refused() {
 }
 
 /// Nothing on the port is its own answer, apart from a squatter and from a
-/// server with another secret.
+/// channel with another secret.
 #[test]
 fn a_port_nobody_listens_on_is_reported_as_not_listening() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let marker = dir.path().join("calls.log");
     let silent = QuietPort::silent();
-    let supervisor = supervisor_for(fake_zo(dir.path(), &marker), &silent.addr().to_string());
 
-    assert_eq!(supervisor.probe(), ServeProbe::NotListening);
+    assert_eq!(
+        probe_session_server(silent.addr(), TOKEN),
+        ServeProbe::NotListening
+    );
 }
 
 // --------------------------------------------------------------------- spawn
 
 /// A local IDE pane receives an address-file path and the token explicitly,
 /// reports its kernel-selected port there, and the supervisor returns that
-/// address without probing the session server.
+/// address.
 #[test]
 fn opening_a_pane_uses_its_private_events_channel() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -303,8 +294,7 @@ fn opening_a_pane_uses_its_private_events_channel() {
     let addr_file = dir.path().join("pane.addr");
     let worktree = dir.path().join("wt-events");
     fs::create_dir_all(&worktree).expect("worktree");
-    let silent = QuietPort::silent();
-    let supervisor = supervisor_for(fake_zo(dir.path(), &marker), &silent.addr().to_string());
+    let supervisor = supervisor_for(fake_zo(dir.path(), &marker));
 
     let opened = supervisor
         .open_pane(
@@ -367,13 +357,9 @@ fn a_pane_that_exits_before_publishing_is_refused_at_once_with_its_last_words() 
     let addr_file = dir.path().join("pane.addr");
     let worktree = dir.path().join("wt-refused");
     fs::create_dir_all(&worktree).expect("worktree");
-    let silent = QuietPort::silent();
-    let supervisor = supervisor_for(
-        ZoBinary {
-            path: dir.path().join(ZO_EXECUTABLE),
-        },
-        &silent.addr().to_string(),
-    );
+    let supervisor = supervisor_for(ZoBinary {
+        path: dir.path().join(ZO_EXECUTABLE),
+    });
     let polls = Arc::new(AtomicU32::new(0));
 
     let error = supervisor
@@ -423,8 +409,7 @@ fn a_real_pane_process_that_refuses_is_reported_with_its_code_and_last_words() {
     let addr_file = dir.path().join("pane.addr");
     let worktree = dir.path().join("wt-refused");
     fs::create_dir_all(&worktree).expect("worktree");
-    let silent = QuietPort::silent();
-    let supervisor = supervisor_for(refusing_zo(dir.path()), &silent.addr().to_string());
+    let supervisor = supervisor_for(refusing_zo(dir.path()));
 
     let error = supervisor
         .open_pane(

@@ -2,7 +2,7 @@
 //!
 //! 여기 한 자리에만 적힌다 — 컴포저 팝업(`tui::slash`)도, 맨 터미널과 파이프
 //! 두 프런트엔드의 디스패치도 이 열거에서 이름을 읽으므로 목록과 처리가
-//! 갈라질 수 없다. 목록에 없는 `/이름` 은 프롬프트 명령·플러그인 명령·스킬
+//! 갈라질 수 없다. 목록에 없는 `/이름` 은 프롬프트 명령·스킬·플러그인 명령
 //! 순으로 한 번 더 찾는다([`prompt_command`]). 그 셋의 목록도 한 자리에서
 //! 나온다([`callables`]) — 팝업과 `zo commands` 가 같은 줄을 읽는다.
 
@@ -53,7 +53,7 @@ pub enum Slash {
     Compact,
     /// `/rewind`: list the workspace checkpoints, restore guarded file
     /// writes (`/rewind 12 [force]`) or drop the last finished turn
-    /// (`/rewind turn`) — the words `commands`' help already prints (t-19459).
+    /// (`/rewind turn`, t-19459).
     Rewind,
     Goal,
     Loop,
@@ -152,10 +152,12 @@ pub struct Callables {
 }
 
 /// The `/names` `cwd` can call beyond the keep-list, in the order
-/// [`prompt_command`] asks for a name — command files, then plugins'
-/// commands, then skills — each name once: a name the keep-list (its aliases
+/// [`prompt_command`] asks for a name — command files, then skills, then
+/// plugins' commands — each name once: a name the keep-list (its aliases
 /// too) or an earlier row already holds is the earlier one's, there and on
-/// submit. Discovery reads metadata only; no script, inline shell, plugin
+/// submit. Plugins come last because the composer's popup does not read them
+/// ([`callables_on_disk`]): a name it shows as a skill must run that skill.
+/// Discovery reads metadata only; no script, inline shell, plugin
 /// initialization or model request runs here.
 #[must_use]
 pub fn callables(cwd: &Path) -> Callables {
@@ -190,6 +192,18 @@ fn collect_callables(cwd: &Path, plugins: bool) -> Callables {
             source: CallableSource::Prompt { path: command.path, scope: command.scope, shadows: command.shadows },
         });
     }
+    for skill in runtime::discover_all_skills(cwd) {
+        // A name a person cannot type as one word after the slash is not a
+        // command: the line would split at its space, or read as a path.
+        if skill.name.contains(|ch: char| ch.is_whitespace() || ch == '/') || !seen.insert(skill.name.to_lowercase()) {
+            continue;
+        }
+        rows.push(Callable {
+            name: format!("/{}", skill.name),
+            description: skill.description.unwrap_or_default(),
+            source: CallableSource::Skill { path: skill.path },
+        });
+    }
     let registry = plugins.then(|| {
         crate::management_cli::manager(cwd)
             .and_then(|manager| manager.plugin_registry().map_err(|error| error.to_string()))
@@ -213,18 +227,6 @@ fn collect_callables(cwd: &Path, plugins: bool) -> Callables {
         }
         Some(Err(error)) => Some(error),
     };
-    for skill in runtime::discover_all_skills(cwd) {
-        // A name a person cannot type as one word after the slash is not a
-        // command: the line would split at its space, or read as a path.
-        if skill.name.contains(|ch: char| ch.is_whitespace() || ch == '/') || !seen.insert(skill.name.to_lowercase()) {
-            continue;
-        }
-        rows.push(Callable {
-            name: format!("/{}", skill.name),
-            description: skill.description.unwrap_or_default(),
-            source: CallableSource::Skill { path: skill.path },
-        });
-    }
     Callables { rows, plugin_error }
 }
 
@@ -497,8 +499,8 @@ pub struct PromptExpansion {
 /// rules: a deny or an ask rule that matches leaves it unrun. Under a screen
 /// (`!origin.piped`) a `!` command that runs past
 /// [`BANG_LINE_LIMIT_ON_SCREEN_MS`] is stopped and said to have held the window.
-/// A name no command file holds is asked of the plugins' commands, then of the
-/// skills (`skill_command`) — the order [`callables`] lists them in.
+/// A name no command file holds is asked of the skills (`skill_command`), then
+/// of the plugins' commands — the order [`callables`] lists them in.
 #[must_use]
 pub fn prompt_command(
     cwd: &Path,
@@ -509,7 +511,7 @@ pub fn prompt_command(
 ) -> Option<PromptExpansion> {
     let found = commands::discover_prompt_commands(cwd);
     let Some(command) = commands::find_prompt_command(&found, name) else {
-        return plugin_command(cwd, name, arg, mode, origin).or_else(|| skill_command(cwd, name, arg));
+        return skill_command(cwd, name, arg).or_else(|| plugin_command(cwd, name, arg, mode, origin));
     };
     let workspace = match command.workspace_folder() {
         None => commands::WorkspaceTrust::Trusted,
@@ -912,9 +914,10 @@ mod tests {
     }
 
     /// The list beyond the keep-list is the order a name is looked for in:
-    /// command files, then skills. A name the keep-list or a command file
-    /// holds is theirs — listed once, run as theirs — and a name nobody can
-    /// type as one word is not listed.
+    /// command files, then skills, then plugins' commands (this folder has
+    /// none). A name the keep-list or a command file holds is theirs — listed
+    /// once, run as theirs — and a name nobody can type as one word is not
+    /// listed.
     #[test]
     fn callables_list_command_files_then_skills_each_name_once() {
         use super::CallableSource;

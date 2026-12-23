@@ -2518,10 +2518,12 @@ fn platform_tray_settings_match_orcas_defaults_and_share_one_native_owner() {
     let defaults = SettingsDocument::default();
     assert!(defaults.show_menu_bar_icon);
     assert!(!defaults.minimize_to_tray_on_close);
+    assert!(!defaults.quit_on_close);
     let restored: SettingsDocument =
         serde_json::from_value(serde_json::json!({})).expect("old settings document");
     assert!(restored.show_menu_bar_icon);
     assert!(!restored.minimize_to_tray_on_close);
+    assert!(!restored.quit_on_close);
 
     let markup = include_str!("../../../ui/index.html");
     let window = window_source();
@@ -2530,9 +2532,12 @@ fn platform_tray_settings_match_orcas_defaults_and_share_one_native_owner() {
         markup.matches("id=\"minimize-to-tray-on-close\"").count(),
         1
     );
+    assert_eq!(markup.matches("id=\"quit-on-close\"").count(), 1);
     assert!(
         markup.contains("id=\"show-menu-bar-icon-row\" hidden")
             && window.contains("el(\"show-menu-bar-icon-row\").hidden = !usesCommandModifier")
+            && markup.contains("id=\"quit-on-close-row\" hidden")
+            && window.contains("el(\"quit-on-close-row\").hidden = !usesCommandModifier")
             && markup.contains("id=\"minimize-to-tray-row\" hidden")
             && window.contains("el(\"minimize-to-tray-row\").hidden = !usesWindowsPlatform"),
         "a platform-specific tray setting is visible on another platform"
@@ -2556,6 +2561,16 @@ fn platform_tray_settings_match_orcas_defaults_and_share_one_native_owner() {
         "function setMinimizeToTrayOnClose(enabled) {",
         "minimize_to_tray_on_close",
         "paintMinimizeToTrayPreference();",
+    );
+    assert_canonical_setting_round_trip(
+        shipped_backend(),
+        window,
+        "set_quit_on_close",
+        "setting_key::QUIT_ON_CLOSE",
+        "settings.quit_on_close = enabled",
+        "function setQuitOnClose(enabled) {",
+        "quit_on_close",
+        "paintQuitOnClosePreference();",
     );
 
     let native = include_str!("native_tray.rs");
@@ -2582,6 +2597,7 @@ fn platform_tray_settings_match_orcas_defaults_and_share_one_native_owner() {
     assert!(
         shipped_backend().contains("set_show_menu_bar_icon,")
             && shipped_backend().contains("set_minimize_to_tray_on_close,")
+            && shipped_backend().contains("set_quit_on_close,")
             && shipped_backend().contains("native_tray().sync_for_boot(")
             && shipped_backend().contains("native_tray::ActivitySource::AgentTaskComplete")
             && shipped_backend().contains("native_tray::ActivitySource::TerminalBell")
@@ -2598,6 +2614,22 @@ fn platform_tray_settings_match_orcas_defaults_and_share_one_native_owner() {
             && exiting.contains("native_tray().begin_exit();"),
         "tray patches, boot restore, close interception, or activity lifecycle are not wired"
     );
+
+    let setup = block_after(shipped_backend(), ".setup(move |app| {");
+    assert!(
+        setup.contains("native_tray::watch_full_screen_exit(&handle);"),
+        "a close in full screen leaves a hide nothing ever carries out"
+    );
+    for (source, opens) in [
+        (shipped_backend(), "fn bring_main_window_forward("),
+        (native, "fn reveal_main("),
+    ] {
+        let showing = block_after(source, opens);
+        assert!(
+            showing.contains(".cancel_pending_hide();"),
+            "a window just brought forward can still be hidden:\n{showing}"
+        );
+    }
 }
 
 #[test]
@@ -12102,8 +12134,7 @@ fn the_board_popout_is_one_window_of_one_document_tied_to_the_main_one() {
          window that owns the board's memory:\n{acking}"
     );
     assert!(
-        revealing.contains("main.unminimize()")
-            && revealing.contains("main.set_focus()")
+        revealing.contains("bring_main_window_forward(&app)")
             && revealing.contains(r#"app.emit_to("main", "board:reveal""#),
         "the reveal tells the main window where to go without bringing \
          it forward:\n{revealing}"
@@ -12352,6 +12383,61 @@ fn popout_bounds_come_back_only_when_a_screen_still_holds_them() {
     // 때도 마찬가지다(원격 세션에서 실제로 일어난다).
     assert_eq!(restorable_bounds(None, &screens, POPOUT_MIN_SIZE), None);
     assert_eq!(restorable_bounds(Some(home), &[], POPOUT_MIN_SIZE), None);
+}
+
+/// A page whose window is off the screen keeps running its timers (macOS 14+).
+#[test]
+fn a_hidden_main_windows_page_is_throttled_not_stopped() {
+    let conf: serde_json::Value =
+        serde_json::from_str(include_str!("../tauri.conf.json")).expect("tauri.conf.json is JSON");
+    let main = conf["app"]["windows"]
+        .as_array()
+        .expect("declared windows")
+        .iter()
+        .find(|window| window["label"] == MAIN_WINDOW_LABEL)
+        .expect("the main window");
+    assert_eq!(
+        main["backgroundThrottling"], "throttle",
+        "under WebKit's default policy a hidden window's page stops running its timers after \
+         eight to nine minutes; throttled, it still ran every two seconds ten minutes in"
+    );
+}
+
+#[test]
+fn a_dock_press_brings_back_a_hidden_main_window_and_a_minimized_one_only_alone() {
+    // (another window visible, main visible, main minimized) → main comes forward.
+    for (any_visible, main_visible, main_minimized, brings) in [
+        (false, false, false, true),
+        (true, false, false, true),
+        (false, false, true, true),
+        (true, false, true, false),
+        (false, true, false, false),
+        (true, true, false, false),
+        (false, true, true, false),
+        (true, true, true, false),
+    ] {
+        assert_eq!(
+            dock_press_brings_main(any_visible, main_visible, main_minimized),
+            brings,
+            "any_visible={any_visible} main_visible={main_visible} \
+             main_minimized={main_minimized}"
+        );
+    }
+}
+
+#[test]
+fn a_dock_press_is_answered_by_the_window_before_the_bell_is_routed() {
+    let reopen = block_after(include_str!("main.rs"), "tauri::RunEvent::Reopen {");
+    let answered = reopen
+        .find("answer_dock_press(handle, has_visible_windows);")
+        .expect("a Dock press no longer brings the window back");
+    let routed = reopen
+        .find("\"notify:activate\"")
+        .expect("the reopen door no longer routes a fresh bell");
+    assert!(
+        answered < routed,
+        "the bell is routed to a window not yet brought back:\n{reopen}"
+    );
 }
 
 /// 메인 창의 자리가 재시작을 살아남는다 (P0-16 절반).
@@ -14929,10 +15015,8 @@ mod zo_channel_bearer {
             ZoBinary {
                 path: PathBuf::from("/nonexistent/zo"),
             },
-            "127.0.0.1:8788",
             Some(WINDOW.to_string()),
         )
-        .expect("a loopback supervisor")
     }
 
     /// The person's case: the window learned the channel and its bearer from
@@ -19621,6 +19705,7 @@ fn non_default_settings_are_the_next_boot_snapshot() {
         document.show_titlebar_app_name = false;
         document.show_menu_bar_icon = false;
         document.minimize_to_tray_on_close = true;
+        document.quit_on_close = true;
         document.compact_worktree_cards = true;
         document.show_git_ignored_files = false;
         document.source_control_group_order = SourceControlGroupOrder::Untracked;
@@ -19776,6 +19861,7 @@ fn non_default_settings_are_the_next_boot_snapshot() {
     assert!(!boot.document.show_titlebar_app_name);
     assert!(!boot.document.show_menu_bar_icon);
     assert!(boot.document.minimize_to_tray_on_close);
+    assert!(boot.document.quit_on_close);
     assert!(boot.document.compact_worktree_cards);
     assert!(!boot.document.show_git_ignored_files);
     assert_eq!(
@@ -22560,9 +22646,10 @@ fn the_bell_ladder_stands_once_and_in_orcas_order() {
         "a second bell gate grew beside the ladder"
     );
     // Reopen은 시간 창 안의 벨만 초대로 읽고, 초대는 소비된다.
+    let reopen = block_after(shipped, "tauri::RunEvent::Reopen {");
     assert!(
-        shipped.contains("tauri::RunEvent::Reopen { .. } =>"),
-        "the reopen door no longer routes a fresh bell"
+        reopen.contains("RING_CLICK_WINDOW_MS") && reopen.contains("\"notify:activate\""),
+        "the reopen door no longer routes a fresh bell:\n{reopen}"
     );
     assert_eq!(
         RING_CLICK_WINDOW_MS, 60_000,
@@ -24627,10 +24714,11 @@ pub(crate) mod computer_desktop_wait {
         )
     }
 
-    /// The stop flag and the open questions are process-wide; every test
-    /// that stops, lifts, asks or acts — in this binary, `guard.rs`'s and
-    /// `confirm.rs`'s own included — takes this so one's stop or question
-    /// never refuses another's run.
+    /// The stop flag, the open questions and the stop watch are process-wide;
+    /// every test that stops, lifts, asks, acts or begins a watch — in this
+    /// binary, `guard.rs`'s and `confirm.rs`'s own included — takes this so
+    /// one's stop or question never refuses another's run, and one's watch
+    /// never shows in another's reading.
     pub(crate) static ONE_HAND: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// A parallel holds as many groups as it is given and works on a bounded
@@ -29198,11 +29286,11 @@ pub(crate) mod computer_desktop_wait {
         use crate::computer_use::stand_in::{Shape, StandIn, WatchFault};
         use std::time::{Duration, Instant};
         const SAID_WITHIN: Duration = Duration::from_secs(2);
-        let _hand = ONE_HAND
+        let hand = ONE_HAND
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let went_wrong = |fault: WatchFault| {
-            let helper = StandIn::start("watch-token", Shape::matching());
+            let helper = StandIn::start(&hand, "watch-token", Shape::matching());
             let session = helper
                 .connect_window("watch-token")
                 .expect("the window connects to the stand-in");
@@ -29246,7 +29334,7 @@ pub(crate) mod computer_desktop_wait {
                 "{fault:?}: the session's end ends the record: {after}"
             );
         }
-        let helper = StandIn::start("clean-token", Shape::matching());
+        let helper = StandIn::start(&hand, "clean-token", Shape::matching());
         let session = helper
             .connect_window("clean-token")
             .expect("the window connects to the stand-in");
@@ -29304,11 +29392,11 @@ pub(crate) mod computer_desktop_wait {
         use std::time::{Duration, Instant};
         const HEARD_WITHIN: Duration = Duration::from_millis(200);
         const WAITED_AT_MOST: Duration = Duration::from_secs(2);
-        let _hand = ONE_HAND
+        let hand = ONE_HAND
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard::lift();
-        let helper = StandIn::start("chord-token", Shape::matching());
+        let helper = StandIn::start(&hand, "chord-token", Shape::matching());
         let session = helper
             .connect_window("chord-token")
             .expect("the window connects to the stand-in");
@@ -29411,7 +29499,7 @@ pub(crate) mod computer_desktop_wait {
                 true
             }
         }
-        let _hand = ONE_HAND
+        let hand = ONE_HAND
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard::lift();
@@ -29425,7 +29513,7 @@ pub(crate) mod computer_desktop_wait {
             "resume", "--lifter", "person", "--json",
         ])));
         let still = guard::stopped_reason();
-        let helper = StandIn::start("resume-token", Shape::matching());
+        let helper = StandIn::start(&hand, "resume-token", Shape::matching());
         let roads = StandInRoads(std::cell::RefCell::new(
             helper
                 .connect_window("resume-token")

@@ -145,7 +145,7 @@ zo-ide/
 │   ├── api/            프로바이더·OAuth·클라이언트·모델 문맥 창
 │   ├── runtime/        대화 런타임·설정·훅·권한·모델 발견(model_discovery)·스트리밍
 │   ├── tools/          도구 레지스트리(spawn 패밀리·워크트리·워크플로 엔진·에이전트 명부)
-│   ├── commands/       슬래시 카탈로그
+│   ├── commands/       /goal·/loop·/rewind 파서·명령 파일
 │   ├── mock-anthropic-service/   시험용 목 서버
 │   └── zo-ide/         ★ 바이너리 `zo`: session/(plain_session·subagent_progress·completion pump)
 │                       tui/(app·view·painter·activity·strings) ide/(args·events·reporter·channel) autonomy/(limits·scheduler·runner·loops)

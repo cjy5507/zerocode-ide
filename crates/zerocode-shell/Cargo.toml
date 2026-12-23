@@ -319,6 +319,12 @@ objc2-foundation = { version = "0.3", default-features = false, features = [
     # A handoff's known navigation (t-53155) is sent as the request WebKit
     # takes, not through wry, so its answer is read in the same turn.
     "NSURLRequest",
+    # A close in full screen hides the window once AppKit posts that full
+    # screen ended (`native_tray::watch_full_screen_exit`):
+    # `addObserverForName:object:queue:usingBlock:` is on the notification
+    # center, and its queue argument is an `NSOperationQueue`.
+    "NSNotification",
+    "NSOperation",
 ] }
 # The emulator pane's fast road: the window server will hand over the picture
 # the Simulator is already drawing for a tenth of what CoreSimulator charges

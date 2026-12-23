@@ -6,8 +6,8 @@
 //! machine that may not even have `zo` — carry a browser engine with it. The
 //! headless test gate would build one too, on every run.
 //!
-//! What lives here is the **wiring**, nothing else: lanes, grids and the
-//! session server stay in their crates, and this binary lifts the
+//! What lives here is the **wiring**, nothing else: lanes and grids stay in
+//! their crates, and this binary lifts the
 //! [`LaneRegistry`] into Tauri state, drives it from one pump thread, and
 //! forwards its events to the webview (ADR 0002 — the payloads are the crates'
 //! own serde output, and the webview only paints them).
@@ -47,8 +47,8 @@ use zerocode_core::{
 use zerocode_harness::{Client, method};
 use zerocode_lane::{
     DEFAULT_PANE_CHANNEL_READY_TIMEOUT, LaneEvent, LaneRegistry, LaneSupervisor,
-    LegacyAuthorityLease, LocalPty, PtyHandle, PtyTransport, PtyTransportError, ServeProbe,
-    TOKEN_ENV, default_bind_for, project_root, project_token,
+    LegacyAuthorityLease, LocalPty, PtyHandle, PtyTransport, PtyTransportError, TOKEN_ENV,
+    project_root, project_token,
 };
 use zerocode_orchestrator::{
     Orchestrator, OrchestratorError, Removal, Worktree, same_worktree_path,
@@ -428,7 +428,7 @@ use cmd::{
     set_jev_review_enabled, set_judgment_provider, set_keep_default_branch_awake, set_keybinding,
     set_locale, set_minimize_to_tray_on_close, set_new_chat_engine, set_notification_preference,
     set_opencode_cookie, set_opencode_workspace, set_panel_width, set_previewed_terms,
-    set_project_script_policy, set_project_script_setting,
+    set_project_script_policy, set_project_script_setting, set_quit_on_close,
     set_refresh_local_base_ref_on_worktree_create, set_repo_mark, set_route_classifier,
     set_second_brain_explore, set_second_brain_raw_capture, set_second_brain_scenes,
     set_second_brain_weekly_review, set_setup_script_launch_mode, set_shortcut_visibility,
@@ -3547,6 +3547,7 @@ fn main() -> ExitCode {
             set_show_titlebar_app_name,
             set_show_menu_bar_icon,
             set_minimize_to_tray_on_close,
+            set_quit_on_close,
             set_compact_worktree_cards,
             set_agent_activity_display,
             set_show_git_ignored_files,
@@ -3791,6 +3792,7 @@ fn main() -> ExitCode {
                 &handle,
                 boot_settings.show_menu_bar_icon,
                 boot_settings.minimize_to_tray_on_close,
+                boot_settings.quit_on_close,
             ) {
                 eprintln!("zerocode-shell: the native tray could not be started: {error}");
             }
@@ -3802,6 +3804,8 @@ fn main() -> ExitCode {
             // 나중에 태어나고, 이 청취자는 메인 창이 죽는 순간에만 본다.
             // 자리부터. 사람이 창을 보기 전에 옮기는 편이 덜 튄다.
             restore_main_window_bounds(&handle);
+            #[cfg(target_os = "macos")]
+            native_tray::watch_full_screen_exit(&handle);
             close_popout_with_main(&handle);
             // The hook bridge, before anything can launch an agent. `start`
             // binds loopback and writes the endpoint file; `None` means this
@@ -4210,7 +4214,11 @@ fn main() -> ExitCode {
             // 안에) 벨이 울렸을 때만 그 주소로 안내한다: 그 밖의 Reopen은
             // 벨과 무관한 복귀이고, 안내는 소비되면 비워진다.
             #[cfg(target_os = "macos")]
-            tauri::RunEvent::Reopen { .. } => {
+            tauri::RunEvent::Reopen {
+                has_visible_windows,
+                ..
+            } => {
+                answer_dock_press(handle, has_visible_windows);
                 let state = handle.state::<AppState>();
                 let invited = state
                     .last_ring()

@@ -175,6 +175,7 @@ pub(super) mod setting_key {
     pub const SHOW_TITLEBAR_APP_NAME: &str = "show_titlebar_app_name";
     pub const SHOW_MENU_BAR_ICON: &str = "show_menu_bar_icon";
     pub const MINIMIZE_TO_TRAY_ON_CLOSE: &str = "minimize_to_tray_on_close";
+    pub const QUIT_ON_CLOSE: &str = "quit_on_close";
     pub const COMPACT_WORKTREE_CARDS: &str = "compact_worktree_cards";
     pub const AGENT_ACTIVITY_DISPLAY: &str = "agent_activity_display";
     pub const SHOW_GIT_IGNORED_FILES: &str = "show_git_ignored_files";
@@ -2388,6 +2389,9 @@ pub(super) struct SettingsDocument {
     pub(super) show_menu_bar_icon: bool,
     #[serde(default)]
     pub(super) minimize_to_tray_on_close: bool,
+    /// macOS: closing the main window quits the app instead of hiding it.
+    #[serde(default)]
+    pub(super) quit_on_close: bool,
     #[serde(default)]
     pub(super) compact_worktree_cards: bool,
     /// 카드의 에이전트(워커) 행 차림. 다른 한 칸짜리 표시 설정처럼 저장된다
@@ -2742,6 +2746,7 @@ impl Default for SettingsDocument {
             show_titlebar_app_name: true,
             show_menu_bar_icon: true,
             minimize_to_tray_on_close: false,
+            quit_on_close: false,
             compact_worktree_cards: false,
             agent_activity_display: AgentActivityDisplay::Compact,
             show_git_ignored_files: true,
@@ -4140,10 +4145,6 @@ pub(super) struct BootReport {
     /// Path to the discovered `zo`, or `None` — which the UI must render as a
     /// folded lane panel, not an error.
     pub(super) zo: Option<String>,
-    pub(super) bind: String,
-    /// `ready` / `unauthorized` / `foreign` / `down` — the four [`ServeProbe`]
-    /// answers, pre-worded because the UI must not interpret protocol states.
-    pub(super) serve: &'static str,
     /// Whether `zo` exists but its canonical token is unavailable. The full
     /// filesystem error stays in the backend log; the renderer localizes one
     /// bounded, credential-free explanation.

@@ -1,12 +1,6 @@
 use std::fmt;
 use std::time::Duration;
 
-use crate::mcp_command::McpAction;
-use crate::remote_command::{RemoteAction, parse_remote_action};
-use crate::slash_help::render_slash_command_help_detail;
-
-pub const MAX_SESSION_NAME_CHARS: usize = 24;
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkspaceRewindAction {
     List,
@@ -18,40 +12,6 @@ pub enum WorkspaceRewindAction {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SlashCommand {
-    Help,
-    Status,
-    /// `/compact [instructions]` — compact the session. The optional remainder is
-    /// a free-text focus hint (e.g. `/compact focus on auth`) passed through to
-    /// the compactor so the user can steer what the summary preserves.
-    Compact {
-        instructions: Option<String>,
-    },
-    Bughunter {
-        scope: Option<String>,
-    },
-    Commit,
-    Ship {
-        message: String,
-    },
-    Pr {
-        context: Option<String>,
-    },
-    Issue {
-        context: Option<String>,
-    },
-    Ultraplan {
-        task: Option<String>,
-    },
-    Council {
-        task: Option<String>,
-    },
-    Distill {
-        topic: Option<String>,
-    },
-    /// Pair a phone over Tailscale with this live local session.
-    Remote {
-        action: RemoteAction,
-    },
     /// Bounded closed-loop automation: act, validate, and repair until the goal
     /// succeeds or a stop condition is reached.
     Goal {
@@ -61,194 +21,8 @@ pub enum SlashCommand {
     Loop {
         command: LoopCommand,
     },
-    Teleport {
-        target: Option<String>,
-    },
-    DebugToolCall,
-    Model {
-        model: Option<String>,
-    },
-    Permissions {
-        mode: Option<String>,
-    },
-    Clear {
-        confirm: bool,
-    },
-    Cost,
-    Resume {
-        session_path: Option<String>,
-    },
-    Config {
-        section: Option<String>,
-    },
-    Mcp {
-        action: Option<String>,
-        target: Option<String>,
-    },
-    Tools,
-    Memory,
-    Init,
-    Diff,
-    Version,
-    Export {
-        path: Option<String>,
-    },
-    /// `/dump` — write the raw transcript to a temp artifact and open it in
-    /// `$PAGER` (default `less`, which gives real `/pattern` search); `/dump
-    /// edit` opens the same artifact in `$EDITOR` instead. The escape hatch
-    /// out of the alt-screen for reading or grepping long sessions.
-    Dump {
-        edit: bool,
-    },
-    Session {
-        action: Option<String>,
-        target: Option<String>,
-    },
-    Name {
-        name: Option<String>,
-    },
-    Plugins {
-        action: Option<String>,
-        target: Option<String>,
-    },
-    Agents {
-        args: Option<String>,
-    },
-    Inbox {
-        args: Option<String>,
-    },
-    Skills {
-        args: Option<String>,
-    },
-    Doctor,
-    Login {
-        provider: Option<String>,
-    },
-    Logout {
-        /// `all` clears every saved OAuth credential at once; `None` opens the
-        /// manager so one account can be disconnected deliberately.
-        scope: Option<String>,
-    },
-    Upgrade,
-    /// `/restart` — persist the session, restore the terminal, and re-exec the
-    /// newest build on disk, resuming this session. Backs the stale-binary
-    /// sidebar badge ("/restart · new build on disk …").
-    Restart,
-    /// `/audit` surfaces the tool-invocation ledger for this session
-    /// (per-tool counts, permission denials, route decisions) — the operator
-    /// view of the model-facing `Audit` tool.
-    Audit,
-    /// `/share` writes a local artifact; `/share gist` uploads it to a secret
-    /// GitHub gist. `target` is `None` (local) or `Some("gist")` (hosted).
-    Share {
-        target: Option<String>,
-    },
-    /// `/unshare <id>` deletes a previously created share gist.
-    Unshare {
-        id: Option<String>,
-    },
-    Feedback,
-    Files,
-    Fast {
-        mode: Option<String>,
-    },
-    New,
-    Connect {
-        provider: Option<String>,
-    },
-    /// Register / edit / delete model providers in one place.
-    Providers,
-    Exit,
-    Desktop,
-    Brief,
-    Insights,
-    Thinkback,
-    ReleaseNotes,
-    PrComments {
-        pr_number: Option<String>,
-    },
-    CommitPushPr,
-    BackfillSessions,
-    ExtraUsage,
-    PerfIssue,
-    Statusline,
-    AntTrace,
-    SecurityReview,
-    Keybindings,
-    PrivacySettings,
-    Plan {
-        mode: Option<String>,
-    },
-    /// `/deep [check-cmd|off]` — toggle the deep-lane gate (plan → implement →
-    /// verify → retry). `check` carries the objective green command, the literal
-    /// `off`, or `None` for verifier-only.
-    Deep {
-        check: Option<String>,
-    },
-    /// `/auto [check-cmd|on|off]` — toggle reactive auto-verify (the interactive
-    /// default): edits are auto-verified and retried in one shot. `arg` is the
-    /// objective green command, `on`/`off`, or `None` to auto-detect.
-    Auto {
-        arg: Option<String>,
-    },
-    Review {
-        scope: Option<String>,
-    },
-    Hunks,
-    Tasks {
-        args: Option<String>,
-    },
-    Cache,
-    Fork {
-        name: Option<String>,
-    },
-    Theme {
-        name: Option<String>,
-    },
-    Usage {
-        scope: Option<String>,
-    },
-    Rename {
-        name: Option<String>,
-    },
-    Copy {
-        target: Option<String>,
-    },
-    Hooks {
-        args: Option<String>,
-    },
-    ReloadContext,
-    Context {
-        action: Option<String>,
-    },
-    Effort {
-        level: Option<String>,
-    },
-    Branch {
-        name: Option<String>,
-    },
     Rewind {
         action: WorkspaceRewindAction,
-    },
-    Undo {
-        steps: Option<String>,
-    },
-    Redo {
-        steps: Option<String>,
-    },
-    Focus,
-    Ide {
-        target: Option<String>,
-    },
-    OutputStyle {
-        style: Option<String>,
-    },
-    AddDir {
-        path: Option<String>,
-    },
-    Unknown {
-        name: String,
-        args: Option<String>,
     },
 }
 
@@ -345,313 +119,40 @@ impl std::error::Error for SlashCommandParseError {}
 
 impl SlashCommand {
     pub fn parse(input: &str) -> Result<Option<Self>, SlashCommandParseError> {
-        validate_slash_command_input(input)
-    }
-}
+        let trimmed = input.trim();
+        if !trimmed.starts_with('/') {
+            return Ok(None);
+        }
 
-#[allow(clippy::too_many_lines)] // flat slash-command parse table, one thin arm per command
-pub fn validate_slash_command_input(
-    input: &str,
-) -> Result<Option<SlashCommand>, SlashCommandParseError> {
-    let trimmed = input.trim();
-    if !trimmed.starts_with('/') {
-        return Ok(None);
-    }
+        let mut parts = trimmed.trim_start_matches('/').split_whitespace();
+        let command = parts.next().unwrap_or_default();
+        let args = parts.collect::<Vec<_>>();
+        let remainder = remainder_after_command(trimmed, command);
 
-    let mut parts = trimmed.trim_start_matches('/').split_whitespace();
-    let command = parts.next().unwrap_or_default();
-    if command.is_empty() {
-        return Err(SlashCommandParseError::new(
-            "Slash command name is missing. Use /help to list available slash commands.",
-        ));
-    }
-
-    let args = parts.collect::<Vec<_>>();
-    let remainder = remainder_after_command(trimmed, command);
-
-    Ok(Some(match command {
-        "help" => {
-            validate_no_args(command, &args)?;
-            SlashCommand::Help
-        }
-        // `/stats` and `/summary` were thin subsets of the `/status` card;
-        // kept as aliases so muscle memory still lands somewhere useful.
-        "status" | "stats" | "summary" => {
-            validate_no_args(command, &args)?;
-            SlashCommand::Status
-        }
-        // `/sandbox` only ever pointed at `/permissions`; alias it outright.
-        "sandbox" => {
-            validate_no_args(command, &args)?;
-            SlashCommand::Permissions { mode: None }
-        }
-        "compact" => SlashCommand::Compact {
-            instructions: remainder,
-        },
-        "bughunter" => SlashCommand::Bughunter { scope: remainder },
-        "commit" => {
-            validate_no_args(command, &args)?;
-            SlashCommand::Commit
-        }
-        "ship" => SlashCommand::Ship {
-            message: require_remainder(command, remainder, "<commit-message>")?,
-        },
-        "pr" => SlashCommand::Pr { context: remainder },
-        "issue" => SlashCommand::Issue { context: remainder },
-        "ultraplan" => SlashCommand::Ultraplan { task: remainder },
-        "council" => SlashCommand::Council { task: remainder },
-        "distill" => SlashCommand::Distill { topic: remainder },
-        "remote" => SlashCommand::Remote {
-            action: parse_remote_action(&args)?,
-        },
-        "goal" => SlashCommand::Goal {
-            command: parse_goal_command(remainder.as_deref())?,
-        },
-        "loop" => SlashCommand::Loop {
-            command: parse_loop_command(remainder.as_deref())?,
-        },
-        "teleport" => SlashCommand::Teleport {
-            target: Some(require_remainder(command, remainder, "<symbol-or-path>")?),
-        },
-        "debug-tool-call" => {
-            validate_no_args(command, &args)?;
-            SlashCommand::DebugToolCall
-        }
-        "model" => SlashCommand::Model {
-            model: optional_single_arg(command, &args, "[model]")?,
-        },
-        "permissions" => SlashCommand::Permissions {
-            mode: parse_permissions_mode(&args)?,
-        },
-        "clear" => SlashCommand::Clear {
-            confirm: parse_clear_args(&args)?,
-        },
-        "cost" => {
-            validate_no_args(command, &args)?;
-            SlashCommand::Cost
-        }
-        "resume" => SlashCommand::Resume {
-            session_path: remainder,
-        },
-        "config" => SlashCommand::Config {
-            section: parse_config_section(&args)?,
-        },
-        "mcp" => parse_mcp_command(&args)?,
-        "tools" => {
-            validate_no_args(command, &args)?;
-            SlashCommand::Tools
-        }
-        "memory" => {
-            validate_no_args(command, &args)?;
-            SlashCommand::Memory
-        }
-        "init" => {
-            validate_no_args(command, &args)?;
-            SlashCommand::Init
-        }
-        "diff" => {
-            validate_no_args(command, &args)?;
-            SlashCommand::Diff
-        }
-        "version" => {
-            validate_no_args(command, &args)?;
-            SlashCommand::Version
-        }
-        "export" => SlashCommand::Export { path: remainder },
-        "dump" => match args.as_slice() {
-            [] => SlashCommand::Dump { edit: false },
-            ["edit"] => SlashCommand::Dump { edit: true },
-            _ => {
-                return Err(SlashCommandParseError::new(
-                    "Usage: /dump [edit] — open the transcript dump in $PAGER, or $EDITOR with `edit`.",
-                ));
-            }
-        },
-        "session" => parse_session_command(&args)?,
-        "name" => parse_name_command(remainder)?,
-        "plugin" | "plugins" | "marketplace" => parse_plugin_command(&args)?,
-        "agents" => SlashCommand::Agents {
-            args: parse_list_or_help_args(command, remainder)?,
-        },
-        "inbox" | "teaminbox" => SlashCommand::Inbox {
-            args: remainder,
-        },
-        "skills" => SlashCommand::Skills {
-            args: parse_skills_args(remainder.as_deref())?,
-        },
-        "doctor" => {
-            validate_no_args(command, &args)?;
-            SlashCommand::Doctor
-        }
-        "login" => SlashCommand::Login {
-            provider: args.first().map(std::string::ToString::to_string),
-        },
-        "logout" => SlashCommand::Logout {
-            scope: args.first().map(std::string::ToString::to_string),
-        },
-        "upgrade" => {
-            validate_no_args(command, &args)?;
-            SlashCommand::Upgrade
-        }
-        "restart" => {
-            validate_no_args(command, &args)?;
-            SlashCommand::Restart
-        }
-        "audit" => {
-            validate_no_args(command, &args)?;
-            SlashCommand::Audit
-        }
-        "share" => SlashCommand::Share {
-            target: parse_share_target(command, &args)?,
-        },
-        "unshare" => SlashCommand::Unshare { id: remainder },
-        "feedback" => {
-            validate_no_args(command, &args)?;
-            SlashCommand::Feedback
-        }
-        "files" => {
-            validate_no_args(command, &args)?;
-            SlashCommand::Files
-        }
-        "fast" => SlashCommand::Fast { mode: remainder },
-        "new" => {
-            validate_no_args(command, &args)?;
-            SlashCommand::New
-        }
-        "connect" => SlashCommand::Connect {
-            provider: args.first().map(std::string::ToString::to_string),
-        },
-        "providers" => {
-            validate_no_args(command, &args)?;
-            SlashCommand::Providers
-        }
-        "exit" => {
-            validate_no_args(command, &args)?;
-            SlashCommand::Exit
-        }
-        "desktop" => {
-            validate_no_args(command, &args)?;
-            SlashCommand::Desktop
-        }
-        "brief" => {
-            validate_no_args(command, &args)?;
-            SlashCommand::Brief
-        }
-        "insights" => {
-            validate_no_args(command, &args)?;
-            SlashCommand::Insights
-        }
-        "thinkback" => {
-            validate_no_args(command, &args)?;
-            SlashCommand::Thinkback
-        }
-        "release-notes" => {
-            validate_no_args(command, &args)?;
-            SlashCommand::ReleaseNotes
-        }
-        "pr-comments" | "pr_comments" => SlashCommand::PrComments {
-            pr_number: remainder,
-        },
-        "commit-push-pr" => {
-            validate_no_args(command, &args)?;
-            SlashCommand::CommitPushPr
-        }
-        "backfill-sessions" => {
-            validate_no_args(command, &args)?;
-            SlashCommand::BackfillSessions
-        }
-        "extra-usage" => {
-            validate_no_args(command, &args)?;
-            SlashCommand::ExtraUsage
-        }
-        "perf-issue" => {
-            validate_no_args(command, &args)?;
-            SlashCommand::PerfIssue
-        }
-        "statusline" => {
-            validate_no_args(command, &args)?;
-            SlashCommand::Statusline
-        }
-        "ant-trace" => {
-            validate_no_args(command, &args)?;
-            SlashCommand::AntTrace
-        }
-        "security-review" => {
-            validate_no_args(command, &args)?;
-            SlashCommand::SecurityReview
-        }
-        "keybindings" => {
-            validate_no_args(command, &args)?;
-            SlashCommand::Keybindings
-        }
-        "privacy-settings" => {
-            validate_no_args(command, &args)?;
-            SlashCommand::PrivacySettings
-        }
-        "plan" => SlashCommand::Plan { mode: remainder },
-        "deep" => SlashCommand::Deep { check: remainder },
-        "auto" => SlashCommand::Auto { arg: remainder },
-        "review" => SlashCommand::Review { scope: remainder },
-        "hunks" => {
-            validate_no_args(command, &args)?;
-            SlashCommand::Hunks
-        }
-        // `/todos` is the Claude Code name for the same surface.
-        "tasks" | "todos" => SlashCommand::Tasks { args: remainder },
-        "cache" => SlashCommand::Cache,
-        "fork" => SlashCommand::Fork { name: remainder },
-        "theme" => SlashCommand::Theme { name: remainder },
-        "usage" => {
-            validate_no_args(command, &args)?;
-            SlashCommand::Usage { scope: None }
-        }
-        "rename" => SlashCommand::Rename { name: remainder },
-        "copy" => SlashCommand::Copy { target: remainder },
-        "hooks" => SlashCommand::Hooks { args: remainder },
-        "reload-context" => {
-            validate_no_args(command, &args)?;
-            SlashCommand::ReloadContext
-        }
-        "context" => SlashCommand::Context { action: remainder },
-        "effort" => SlashCommand::Effort { level: remainder },
-        "branch" => SlashCommand::Branch { name: remainder },
-        "rewind" => SlashCommand::Rewind {
-            action: match args.as_slice() {
-                [] => WorkspaceRewindAction::List,
-                [turn] => WorkspaceRewindAction::Restore {
-                    turn_index: parse_rewind_turn(turn)?,
-                    force: false,
-                },
-                [turn, "force"] => WorkspaceRewindAction::Restore {
-                    turn_index: parse_rewind_turn(turn)?,
-                    force: true,
-                },
-                _ => return Err(rewind_usage_error()),
+        Ok(Some(match command {
+            "goal" => SlashCommand::Goal {
+                command: parse_goal_command(remainder.as_deref())?,
             },
-        },
-        "undo" => SlashCommand::Undo { steps: remainder },
-        "redo" => SlashCommand::Redo { steps: remainder },
-        "focus" => SlashCommand::Focus,
-        "ide" => SlashCommand::Ide { target: remainder },
-        "output-style" => SlashCommand::OutputStyle { style: remainder },
-        "add-dir" => SlashCommand::AddDir { path: remainder },
-        other => SlashCommand::Unknown {
-            name: other.to_string(),
-            args: remainder,
-        },
-    }))
-}
-
-fn validate_no_args(command: &str, args: &[&str]) -> Result<(), SlashCommandParseError> {
-    if args.is_empty() {
-        return Ok(());
+            "loop" => SlashCommand::Loop {
+                command: parse_loop_command(remainder.as_deref())?,
+            },
+            "rewind" => SlashCommand::Rewind {
+                action: match args.as_slice() {
+                    [] => WorkspaceRewindAction::List,
+                    [turn] => WorkspaceRewindAction::Restore {
+                        turn_index: parse_rewind_turn(turn)?,
+                        force: false,
+                    },
+                    [turn, "force"] => WorkspaceRewindAction::Restore {
+                        turn_index: parse_rewind_turn(turn)?,
+                        force: true,
+                    },
+                    _ => return Err(rewind_usage_error()),
+                },
+            },
+            _ => return Ok(None),
+        }))
     }
-
-    Err(command_error(
-        &format!("Unexpected arguments for /{command}."),
-        command,
-        &format!("/{command}"),
-    ))
 }
 
 fn parse_rewind_turn(turn: &str) -> Result<usize, SlashCommandParseError> {
@@ -663,26 +164,6 @@ fn parse_rewind_turn(turn: &str) -> Result<usize, SlashCommandParseError> {
 
 fn rewind_usage_error() -> SlashCommandParseError {
     SlashCommandParseError::new("Usage: /rewind [<turn> [force]]")
-}
-
-fn optional_single_arg(
-    command: &str,
-    args: &[&str],
-    argument_hint: &str,
-) -> Result<Option<String>, SlashCommandParseError> {
-    match args {
-        [] => Ok(None),
-        [value] => Ok(Some((*value).to_string())),
-        _ => Err(usage_error(command, argument_hint)),
-    }
-}
-
-fn require_remainder(
-    command: &str,
-    remainder: Option<String>,
-    argument_hint: &str,
-) -> Result<String, SlashCommandParseError> {
-    remainder.ok_or_else(|| usage_error(command, argument_hint))
 }
 
 fn parse_goal_command(remainder: Option<&str>) -> Result<GoalCommand, SlashCommandParseError> {
@@ -1139,280 +620,38 @@ fn shell_words(input: &str) -> Result<Vec<String>, String> {
     Ok(words)
 }
 
-/// Parse the optional `/share` target. Only a bare `/share` (local artifact) or
-/// `/share gist` (hosted upload) are valid; any other token is rejected loudly
-/// so a typo like `/share publik` never silently falls back to a local write.
-fn parse_share_target(
-    command: &str,
-    args: &[&str],
-) -> Result<Option<String>, SlashCommandParseError> {
-    match args {
-        [] => Ok(None),
-        [target] if target.eq_ignore_ascii_case("gist") => Ok(Some("gist".to_string())),
-        _ => Err(usage_error(command, "[gist]")),
-    }
-}
+/// The help block under an error that names `goal`.
+const GOAL_HELP: &str = concat!(
+    "/goal\n",
+    "  Summary          Run a bounded goal loop with typed validation and repair; read-only without --allow-writes unless the session has Full Access\n",
+    "  Usage            /goal [status|verify|pause|resume|clear|history|<goal> (--check <validator>|--until <command>) [--every <duration>] [--no-plan] [--max-turns <n>] [--token-budget <n>] [--allow-writes]]\n",
+    "  Category         Session & visibility\n",
+    "  Availability    Live session only\n",
+    "  Side effect      Reads or updates session state\n",
+    "  Risk             Medium: requires live runtime/session state",
+);
 
-fn parse_permissions_mode(args: &[&str]) -> Result<Option<String>, SlashCommandParseError> {
-    let mode = optional_single_arg(
-        "permissions",
-        args,
-        "[read-only|workspace-write|danger-full-access]",
-    )?;
-    if let Some(mode) = mode {
-        if matches!(
-            mode.as_str(),
-            "read-only" | "workspace-write" | "danger-full-access"
-        ) {
-            return Ok(Some(mode));
-        }
-        return Err(command_error(
-            &format!(
-                "Unsupported /permissions mode '{mode}'. Use read-only, workspace-write, or danger-full-access."
-            ),
-            "permissions",
-            "/permissions [read-only|workspace-write|danger-full-access]",
-        ));
-    }
-
-    Ok(None)
-}
-
-fn parse_clear_args(args: &[&str]) -> Result<bool, SlashCommandParseError> {
-    match args {
-        [] => Ok(false),
-        ["--confirm"] => Ok(true),
-        [unexpected] => Err(command_error(
-            &format!("Unsupported /clear argument '{unexpected}'. Use /clear or /clear --confirm."),
-            "clear",
-            "/clear [--confirm]",
-        )),
-        _ => Err(usage_error("clear", "[--confirm]")),
-    }
-}
-
-fn parse_config_section(args: &[&str]) -> Result<Option<String>, SlashCommandParseError> {
-    let section = optional_single_arg("config", args, "[env|hooks|model|plugins]")?;
-    if let Some(section) = section {
-        if matches!(section.as_str(), "env" | "hooks" | "model" | "plugins") {
-            return Ok(Some(section));
-        }
-        return Err(command_error(
-            &format!("Unsupported /config section '{section}'. Use env, hooks, model, or plugins."),
-            "config",
-            "/config [env|hooks|model|plugins]",
-        ));
-    }
-
-    Ok(None)
-}
-
-fn parse_session_command(args: &[&str]) -> Result<SlashCommand, SlashCommandParseError> {
-    match args {
-        [] => Ok(SlashCommand::Session {
-            action: None,
-            target: None,
-        }),
-        ["list"] => Ok(SlashCommand::Session {
-            action: Some("list".to_string()),
-            target: None,
-        }),
-        ["list", ..] => Err(usage_error(
-            "session",
-            "[list|switch <session-id>|fork [branch-name]]",
-        )),
-        ["switch"] => Err(usage_error("session switch", "<session-id>")),
-        ["switch", target] => Ok(SlashCommand::Session {
-            action: Some("switch".to_string()),
-            target: Some((*target).to_string()),
-        }),
-        ["switch", ..] => Err(command_error(
-            "Unexpected arguments for /session switch.",
-            "session",
-            "/session switch <session-id>",
-        )),
-        ["fork"] => Ok(SlashCommand::Session {
-            action: Some("fork".to_string()),
-            target: None,
-        }),
-        ["fork", target] => Ok(SlashCommand::Session {
-            action: Some("fork".to_string()),
-            target: Some((*target).to_string()),
-        }),
-        ["fork", ..] => Err(command_error(
-            "Unexpected arguments for /session fork.",
-            "session",
-            "/session fork [branch-name]",
-        )),
-        [action, ..] => Err(command_error(
-            &format!(
-                "Unknown /session action '{action}'. Use list, switch <session-id>, or fork [branch-name]."
-            ),
-            "session",
-            "/session [list|switch <session-id>|fork [branch-name]]",
-        )),
-    }
-}
-
-fn parse_name_command(name: Option<String>) -> Result<SlashCommand, SlashCommandParseError> {
-    let Some(name) = name else {
-        return Ok(SlashCommand::Name { name: None });
-    };
-    let name = name.trim();
-    if name.is_empty() {
-        return Err(usage_error("name", "<name>"));
-    }
-    if name.chars().count() > MAX_SESSION_NAME_CHARS {
-        return Err(command_error(
-            &format!("Session names are limited to {MAX_SESSION_NAME_CHARS} characters."),
-            "name",
-            "/name <name>",
-        ));
-    }
-    Ok(SlashCommand::Name {
-        name: Some(name.to_string()),
-    })
-}
-
-fn parse_mcp_command(args: &[&str]) -> Result<SlashCommand, SlashCommandParseError> {
-    match McpAction::parse(args) {
-        Ok(action) => {
-            let (action, target) = action.into_slash_parts();
-            Ok(SlashCommand::Mcp { action, target })
-        }
-        Err(error) => Err(command_error(&error.message(), "mcp", error.usage())),
-    }
-}
-
-fn parse_plugin_command(args: &[&str]) -> Result<SlashCommand, SlashCommandParseError> {
-    match args {
-        [] => Ok(SlashCommand::Plugins {
-            action: None,
-            target: None,
-        }),
-        ["list"] => Ok(SlashCommand::Plugins {
-            action: Some("list".to_string()),
-            target: None,
-        }),
-        ["list", ..] => Err(usage_error("plugin list", "")),
-        ["install"] => Err(usage_error("plugin install", "<path>")),
-        ["install", target @ ..] => Ok(SlashCommand::Plugins {
-            action: Some("install".to_string()),
-            target: Some(target.join(" ")),
-        }),
-        ["enable"] => Err(usage_error("plugin enable", "<name>")),
-        ["enable", target] => Ok(SlashCommand::Plugins {
-            action: Some("enable".to_string()),
-            target: Some((*target).to_string()),
-        }),
-        ["enable", ..] => Err(command_error(
-            "Unexpected arguments for /plugin enable.",
-            "plugin",
-            "/plugin enable <name>",
-        )),
-        ["disable"] => Err(usage_error("plugin disable", "<name>")),
-        ["disable", target] => Ok(SlashCommand::Plugins {
-            action: Some("disable".to_string()),
-            target: Some((*target).to_string()),
-        }),
-        ["disable", ..] => Err(command_error(
-            "Unexpected arguments for /plugin disable.",
-            "plugin",
-            "/plugin disable <name>",
-        )),
-        ["uninstall"] => Err(usage_error("plugin uninstall", "<id>")),
-        ["uninstall", target] => Ok(SlashCommand::Plugins {
-            action: Some("uninstall".to_string()),
-            target: Some((*target).to_string()),
-        }),
-        ["uninstall", ..] => Err(command_error(
-            "Unexpected arguments for /plugin uninstall.",
-            "plugin",
-            "/plugin uninstall <id>",
-        )),
-        ["update"] => Err(usage_error("plugin update", "<id>")),
-        ["update", target] => Ok(SlashCommand::Plugins {
-            action: Some("update".to_string()),
-            target: Some((*target).to_string()),
-        }),
-        ["update", ..] => Err(command_error(
-            "Unexpected arguments for /plugin update.",
-            "plugin",
-            "/plugin update <id>",
-        )),
-        [action, ..] => Err(command_error(
-            &format!(
-                "Unknown /plugin action '{action}'. Use list, install <path>, enable <name>, disable <name>, uninstall <id>, or update <id>."
-            ),
-            "plugin",
-            "/plugin [list|install <path>|enable <name>|disable <name>|uninstall <id>|update <id>]",
-        )),
-    }
-}
-
-fn parse_list_or_help_args(
-    command: &str,
-    args: Option<String>,
-) -> Result<Option<String>, SlashCommandParseError> {
-    match normalize_optional_args(args.as_deref()) {
-        None | Some("list" | "help" | "-h" | "--help") => Ok(args),
-        Some(unexpected) => Err(command_error(
-            &format!(
-                "Unexpected arguments for /{command}: {unexpected}. Use /{command}, /{command} list, or /{command} help."
-            ),
-            command,
-            &format!("/{command} [list|help]"),
-        )),
-    }
-}
-
-fn parse_skills_args(args: Option<&str>) -> Result<Option<String>, SlashCommandParseError> {
-    let Some(args) = normalize_optional_args(args) else {
-        return Ok(None);
-    };
-
-    if matches!(args, "list" | "help" | "-h" | "--help") {
-        return Ok(Some(args.to_string()));
-    }
-
-    if args == "install" {
-        return Err(command_error(
-            "Usage: /skills install <path>",
-            "skills",
-            "/skills install <path>",
-        ));
-    }
-
-    if let Some(target) = args.strip_prefix("install").map(str::trim) {
-        if !target.is_empty() {
-            return Ok(Some(format!("install {target}")));
-        }
-    }
-
-    Err(command_error(
-        &format!(
-            "Unexpected arguments for /skills: {args}. Use /skills, /skills list, /skills install <path>, or /skills help."
-        ),
-        "skills",
-        "/skills [list|install <path>|help]",
-    ))
-}
+/// The help block under an error that names `loop`; a bad `--every` on `/goal`
+/// is one.
+const LOOP_HELP: &str = concat!(
+    "/loop\n",
+    "  Summary          Create or manage session-local recurring prompt loops; read-only unless the prompt starts with --allow-writes or the session has Full Access\n",
+    "  Usage            /loop [list|status|<count> <prompt>|<prompt>|every <duration> <prompt>|watch <glob> <prompt>|until <command> <prompt>|run|pause|resume|stop]\n",
+    "  Category         Session & visibility\n",
+    "  Availability    Live session only\n",
+    "  Side effect      Reads or updates session state\n",
+    "  Risk             Medium: requires live runtime/session state",
+);
 
 fn usage_error(command: &str, argument_hint: &str) -> SlashCommandParseError {
     let usage = format!("/{command} {argument_hint}");
     let usage = usage.trim_end().to_string();
-    command_error(
-        &format!("Usage: {usage}"),
-        command_root_name(command),
-        &usage,
-    )
+    command_error(&format!("Usage: {usage}"), command, &usage)
 }
 
 fn command_error(message: &str, command: &str, usage: &str) -> SlashCommandParseError {
-    let detail = render_slash_command_help_detail(command)
-        .map(|detail| format!("\n\n{detail}"))
-        .unwrap_or_default();
-    SlashCommandParseError::new(format!("{message}\n  Usage            {usage}{detail}"))
+    let help = if command == "goal" { GOAL_HELP } else { LOOP_HELP };
+    SlashCommandParseError::new(format!("{message}\n  Usage            {usage}\n\n{help}"))
 }
 
 pub(crate) fn remainder_after_command(input: &str, command: &str) -> Option<String> {
@@ -1422,14 +661,6 @@ pub(crate) fn remainder_after_command(input: &str, command: &str) -> Option<Stri
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(ToOwned::to_owned)
-}
-
-pub(crate) fn normalize_optional_args(args: Option<&str>) -> Option<&str> {
-    args.map(str::trim).filter(|value| !value.is_empty())
-}
-
-fn command_root_name(command: &str) -> &str {
-    command.split_whitespace().next().unwrap_or(command)
 }
 
 #[cfg(test)]
@@ -1520,60 +751,5 @@ mod loop_budget_tests {
                 }
             }
         );
-    }
-}
-
-#[cfg(test)]
-mod compact_tests {
-    use super::SlashCommand;
-
-    #[test]
-    fn compact_carries_optional_focus_instructions() {
-        // CC parity: `/compact <focus>` steers what the summary preserves, while
-        // a bare `/compact` keeps the default behavior (no instructions).
-        let with_instructions = SlashCommand::parse("/compact focus on auth")
-            .expect("parse should succeed")
-            .expect("slash command expected");
-        assert_eq!(
-            with_instructions,
-            SlashCommand::Compact {
-                instructions: Some("focus on auth".to_string()),
-            }
-        );
-
-        let bare = SlashCommand::parse("/compact")
-            .expect("parse should succeed")
-            .expect("slash command expected");
-        assert_eq!(bare, SlashCommand::Compact { instructions: None });
-    }
-}
-
-#[cfg(test)]
-mod session_name_tests {
-    use super::{SlashCommand, parse_name_command};
-
-    #[test]
-    fn name_parses_set_and_show_forms() {
-        assert_eq!(
-            SlashCommand::parse("/name   배포 관찰  "),
-            Ok(Some(SlashCommand::Name {
-                name: Some("배포 관찰".to_string()),
-            }))
-        );
-        assert_eq!(
-            SlashCommand::parse("/name"),
-            Ok(Some(SlashCommand::Name { name: None }))
-        );
-    }
-
-    #[test]
-    fn name_rejects_too_long_and_empty_set_values() {
-        let too_long = SlashCommand::parse(&format!("/name {}", "가".repeat(25)))
-            .expect_err("25-character name must be rejected");
-        assert!(too_long.to_string().contains("limited to 24 characters"));
-
-        let empty = parse_name_command(Some("   ".to_string()))
-            .expect_err("empty name must be rejected");
-        assert!(empty.to_string().contains("Usage: /name <name>"));
     }
 }

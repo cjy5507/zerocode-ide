@@ -1176,8 +1176,7 @@
              the project is not a git repository. -->
         <!-- The project this window is open on, and the way to open another.
              Orca's sidebar starts here too — project, then its worktrees
-             under it. Opening one gives it a window of its own: the session
-             server is keyed to the project root, so a project IS a window. -->
+             under it. Opening one re-points this window. -->
         <!-- Orca heads this column with two rows before the project tree
              (1-b-3). They are named for what this product actually holds:
              a task IS a worktree here — the whole sidebar is built on that —
@@ -7761,6 +7760,17 @@
               <span class="settings-label" data-i18n="settings.appearance.menuBarIcon">메뉴 막대 아이콘 표시</span>
               <span class="settings-row-desc" data-i18n="settings.appearance.menuBarIconHint">
                 macOS 메뉴 막대에 ZeroCode 바로가기와 대기 중인 활동 표시를 유지합니다.
+              </span>
+            </span>
+          </label>
+        </div>
+        <div class="settings-option-row settings-option-row--copy" id="quit-on-close-row" hidden>
+          <label class="settings-check" for="quit-on-close">
+            <input type="checkbox" id="quit-on-close" />
+            <span>
+              <span class="settings-label" data-i18n="settings.appearance.quitOnClose">창을 닫으면 앱도 종료</span>
+              <span class="settings-row-desc" data-i18n="settings.appearance.quitOnCloseHint">
+                꺼 두면 창을 닫아도 에이전트와 터미널이 계속 실행됩니다. Dock 아이콘을 누르면 창이 돌아오고, ⌘Q를 누르면 앱이 끝납니다.
               </span>
             </span>
           </label>

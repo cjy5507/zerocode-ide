@@ -87,7 +87,7 @@ pub fn matches_for_model(text: &str, fast_supported: bool) -> Vec<Slash> {
 }
 
 /// The rows beyond the keep-list `text` names the start of — command files,
-/// plugins' commands and skills ([`crate::slash::callables`]) — behind the
+/// skills and plugins' commands ([`crate::slash::callables`]) — behind the
 /// same door as [`matches_for_model`], in the list's own order.
 #[must_use]
 pub fn callable_matches<'a>(text: &str, callables: &'a [Callable]) -> Vec<&'a Callable> {

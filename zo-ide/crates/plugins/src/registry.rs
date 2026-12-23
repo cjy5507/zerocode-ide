@@ -257,8 +257,7 @@ impl PluginRegistry {
     }
 
     /// Slash command metadata contributed by enabled plugins, as
-    /// `(plugin_id, name, description)`. Feeds help listing and the
-    /// `SlashCommandRegistry` wiring.
+    /// `(plugin_id, name, description)`. Feeds the command listings.
     #[must_use]
     pub fn slash_command_specs(&self) -> Vec<(String, String, String)> {
         self.plugins

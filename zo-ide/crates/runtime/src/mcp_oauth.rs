@@ -324,19 +324,10 @@ pub fn authenticate_mcp_server(
 /// same refresh/PKCE flow with the discovered endpoints. The obtained token is
 /// stored under `server_name`, so subsequent MCP requests inject it regardless
 /// of whether settings ever declared an `oauth` block.
-pub fn authenticate_mcp_server_remote(
-    server_name: &str,
-    remote: &McpRemoteServerConfig,
-    browser: &dyn BrowserOpener,
-) -> McpAuthResult {
-    authenticate_mcp_server_remote_with_scopes(server_name, remote, &[], browser)
-}
-
-/// [`authenticate_mcp_server_remote`], with the scopes the consent page is
-/// asked for named on the command line (`zo mcp login <name> --scopes a,b`).
 ///
-/// An empty `scopes` leaves whatever the config or discovery decided, so the
-/// no-scopes call above is the same flow it always was.
+/// `scopes` are the ones the consent page is asked for, named on the command
+/// line (`zo mcp login <name> --scopes a,b`). An empty `scopes` leaves whatever
+/// the config or discovery decided.
 pub fn authenticate_mcp_server_remote_with_scopes(
     server_name: &str,
     remote: &McpRemoteServerConfig,
@@ -1086,25 +1077,12 @@ pub fn get_mcp_bearer_token(server_name: &str) -> Option<String> {
     Some(token.access_token)
 }
 
-/// Browser opener that shells out to the platform default browser command.
-///
-/// Shared by the `McpAuth` tool and the `/mcp auth <server>` command so the
-/// interactive OAuth flow opens the user's browser the same way everywhere.
-pub struct LocalBrowserOpener;
-
-impl BrowserOpener for LocalBrowserOpener {
-    fn open_url(&self, url: &str) -> io::Result<()> {
-        open_browser(url)
-    }
-}
-
 /// Spawn the platform's default browser opener (`open` on macOS, `start` via
 /// `cmd` on Windows, `xdg-open` elsewhere) on `url`, returning the first
 /// success or an error if no opener is available.
 ///
 /// Single source of truth for launching the user's browser during interactive
-/// OAuth flows — shared by the MCP OAuth [`LocalBrowserOpener`] and the
-/// provider-login flow in the CLI.
+/// OAuth flows.
 ///
 /// # Errors
 /// Returns an `io::Error` if a launcher is found but fails, or
@@ -1597,7 +1575,8 @@ mod tests {
             oauth: None,
         };
 
-        let result = authenticate_mcp_server_remote("remote-fastpath", &remote, &browser);
+        let result =
+            authenticate_mcp_server_remote_with_scopes("remote-fastpath", &remote, &[], &browser);
         assert!(matches!(result, McpAuthResult::AlreadyAuthenticated { .. }));
         assert!(browser.opened_url.lock().unwrap().is_none());
         // A token stored under the configured server name is retrievable for

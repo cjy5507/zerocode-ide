@@ -10,6 +10,5 @@ workspace = true
 
 [dependencies]
 core-types = { path = "../core-types" }
-plugins = { path = "../plugins" }
 runtime = { path = "../runtime" }
 serde_json.workspace = true

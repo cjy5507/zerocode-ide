@@ -366,6 +366,7 @@ pub(crate) const AGENT_ALLOWED_DESTRUCTIVE_NAMED: &[&str] = &[
     "clear_delivered_diff_notes",
     // A preference for the close button, not a guard on a close.
     "set_minimize_to_tray_on_close",
+    "set_quit_on_close",
     // Presets, not a reset.
     "api_router_presets",
     "github_preset_query",

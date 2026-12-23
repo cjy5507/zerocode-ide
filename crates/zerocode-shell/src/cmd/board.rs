@@ -1168,11 +1168,9 @@ pub(crate) fn ack_board_agent(app: AppHandle, pane: String) -> Result<(), String
 #[tauri::command]
 pub(crate) fn reveal_board_agent(app: AppHandle, pane: String) -> Result<(), String> {
     let _crumb = crate::crumbs::Command::enter("reveal_board_agent");
-    let Some(main) = app.get_webview_window("main") else {
+    if !bring_main_window_forward(&app) {
         return Err("메인 창이 없습니다".to_string());
-    };
-    let _ = main.unminimize();
-    let _ = main.set_focus();
+    }
     app.emit_to("main", "board:reveal", BoardPane { pane })
         .map_err(|error| error.to_string())
 }

@@ -652,7 +652,7 @@ fn untrusted_project_mcp_servers_are_gated_but_surfaced() {
         "untrusted project server must not load (supply-chain gate)"
     );
 
-    // ...but the gated server is surfaced so `/mcp` can explain why it is missing
+    // ...but the gated server is surfaced so `zo mcp list` can explain why it is missing
     // and how to enable it, instead of dropping it silently.
     let untrusted = loaded.mcp().untrusted_project_servers();
     assert_eq!(

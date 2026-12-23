@@ -182,8 +182,13 @@ pub(crate) struct StandIn {
 
 impl StandIn {
     /// Listen as a helper launched with `token` would, answering a handshake
-    /// with `shape`.
-    pub(crate) fn start(token: &str, shape: Shape) -> Self {
+    /// with `shape`. The watch a session begins is process-wide, so a stand-in
+    /// is started only by a test that holds `ONE_HAND`.
+    pub(crate) fn start(
+        _hand: &std::sync::MutexGuard<'static, ()>,
+        token: &str,
+        shape: Shape,
+    ) -> Self {
         use std::os::unix::fs::PermissionsExt as _;
         static NEXT: AtomicU64 = AtomicU64::new(1);
         // Short, as the launch's own folder is: a socket path has room for
@@ -555,6 +560,15 @@ mod tests {
         i32::try_from(std::process::id()).ok()
     }
 
+    /// The lock on what is process-wide: the session that stands, the stop
+    /// watch a session begins and the permission rows last read. A test takes
+    /// it once and holds it until its stand-in and session are gone.
+    fn one_hand() -> std::sync::MutexGuard<'static, ()> {
+        crate::tests::computer_desktop_wait::ONE_HAND
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// The window's road to a helper, the launch apart (t-66753 C3): it reads
     /// the helper's pid off the socket, removes the token file the launch
     /// wrote, sends the token with the handshake and takes the answer —
@@ -562,7 +576,8 @@ mod tests {
     /// only test of that road was `#[ignore]`d and launched the signed helper.
     #[test]
     fn the_window_completes_the_authenticated_handshake_with_a_stand_in() {
-        let helper = StandIn::start(TOKEN, Shape::matching());
+        let hand = one_hand();
+        let helper = StandIn::start(&hand, TOKEN, Shape::matching());
         let launched = helper.launched(TOKEN);
         let token_file = launched.token_file.clone();
         let session = Session::connect(launched).map(Connected);
@@ -610,7 +625,8 @@ mod tests {
     #[test]
     fn requests_past_the_helpers_full_queue_are_all_answered_on_the_one_session() {
         const AT_ONCE: usize = 16;
-        let helper = StandIn::start(TOKEN, Shape::matching());
+        let hand = one_hand();
+        let helper = StandIn::start(&hand, TOKEN, Shape::matching());
         let window = helper.connect_window(TOKEN).expect("connected");
         let filling = helper.shut_the_door();
         let answers: Vec<Result<Value, String>> = std::thread::scope(|scope| {
@@ -662,7 +678,8 @@ mod tests {
     /// of reach of the window's stop (t-109578).
     #[test]
     fn a_living_helper_that_takes_no_connection_refuses_the_request_and_keeps_the_session() {
-        let helper = StandIn::start(TOKEN, Shape::matching());
+        let hand = one_hand();
+        let helper = StandIn::start(&hand, TOKEN, Shape::matching());
         let window = helper.connect_window(TOKEN).expect("connected");
         // With no idle connection the next request needs a new one.
         let held = window
@@ -713,7 +730,8 @@ mod tests {
     /// (t-109578).
     #[test]
     fn the_helper_of_a_discarded_session_is_asked_to_go_at_once() {
-        let helper = StandIn::start(TOKEN, Shape::matching());
+        let hand = one_hand();
+        let helper = StandIn::start(&hand, TOKEN, Shape::matching());
         let Connected(session) = helper.connect_window(TOKEN).expect("connected");
         let session = Arc::new(session);
         // Another group's request, still under way on the same session.
@@ -739,10 +757,8 @@ mod tests {
     #[test]
     fn the_helper_of_a_session_that_is_shut_down_is_asked_to_go_at_once() {
         // The session that stands is the process's: one test holds it at a time.
-        let _hand = crate::tests::computer_desktop_wait::ONE_HAND
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let helper = StandIn::start(TOKEN, Shape::matching());
+        let hand = one_hand();
+        let helper = StandIn::start(&hand, TOKEN, Shape::matching());
         let Connected(session) = helper.connect_window(TOKEN).expect("connected");
         let session = Arc::new(session);
         *crate::computer_use::held_client()
@@ -768,11 +784,9 @@ mod tests {
     #[test]
     fn a_permission_reading_ends_the_session_only_when_a_row_moved() {
         use zerocode_core::computer_use::ComputerPermissionStatus;
-        let _hand = crate::tests::computer_desktop_wait::ONE_HAND
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let hand = one_hand();
         let granted = rows_with_screenshots(ComputerPermissionStatus::Granted);
-        let (helper, session) = a_session_standing_after_a_reading_of(&granted);
+        let (helper, session) = a_session_standing_after_a_reading_of(&hand, &granted);
 
         assert_eq!(super::super::permission_status().permissions, granted);
         assert!(
@@ -812,11 +826,9 @@ mod tests {
     #[test]
     fn a_plain_permissions_ask_ends_the_session_only_when_a_row_moved() {
         use zerocode_core::computer_use::{ComputerPermissionId, ComputerPermissionStatus};
-        let _hand = crate::tests::computer_desktop_wait::ONE_HAND
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let hand = one_hand();
         let granted = rows_with_screenshots(ComputerPermissionStatus::Granted);
-        let (helper, session) = a_session_standing_after_a_reading_of(&granted);
+        let (helper, session) = a_session_standing_after_a_reading_of(&hand, &granted);
 
         let said = super::super::open_permission(None).expect("the rows");
         assert_eq!(said.permissions.as_deref(), Some(&granted[..]));
@@ -862,11 +874,9 @@ mod tests {
     #[test]
     fn a_reading_after_the_last_was_forgotten_ends_the_session() {
         use zerocode_core::computer_use::ComputerPermissionStatus;
-        let _hand = crate::tests::computer_desktop_wait::ONE_HAND
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let hand = one_hand();
         let granted = rows_with_screenshots(ComputerPermissionStatus::Granted);
-        let (helper, session) = a_session_standing_after_a_reading_of(&granted);
+        let (helper, session) = a_session_standing_after_a_reading_of(&hand, &granted);
 
         super::super::forget_rows_read();
         assert_eq!(super::super::permission_status().permissions, granted);
@@ -885,11 +895,9 @@ mod tests {
     #[test]
     fn a_permission_probe_error_leaves_the_session_and_last_reading_alone() {
         use zerocode_core::computer_use::ComputerPermissionStatus;
-        let _hand = crate::tests::computer_desktop_wait::ONE_HAND
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let hand = one_hand();
         let granted = rows_with_screenshots(ComputerPermissionStatus::Granted);
-        let (helper, session) = a_session_standing_after_a_reading_of(&granted);
+        let (helper, session) = a_session_standing_after_a_reading_of(&hand, &granted);
 
         probe_fails("timed out checking Computer Use permissions");
         let report = super::super::permission_status();
@@ -920,6 +928,8 @@ mod tests {
             0,
             "recovered probe matching prior reading must not terminate the helper"
         );
+        // Left standing, its watch would end, and say so, after the lock is let go.
+        crate::computer_use::shutdown();
         drop(session);
     }
 
@@ -942,6 +952,7 @@ mod tests {
     /// A stand-in helper whose session is the one that stands, after a first
     /// reading of `rows` — the probe's from here on — that had none before it.
     fn a_session_standing_after_a_reading_of(
+        hand: &std::sync::MutexGuard<'static, ()>,
         rows: &[ComputerPermissionState],
     ) -> (StandIn, Arc<Session>) {
         super::super::forget_rows_read();
@@ -951,7 +962,7 @@ mod tests {
             rows,
             "the reading is the probe's"
         );
-        let helper = StandIn::start(TOKEN, Shape::matching());
+        let helper = StandIn::start(hand, TOKEN, Shape::matching());
         let Connected(session) = helper.connect_window(TOKEN).expect("connected");
         let session = Arc::new(session);
         *crate::computer_use::held_client()
@@ -1056,10 +1067,9 @@ mod tests {
 
     #[test]
     fn shutdown_session_only_dismisses_the_inspected_session_generation() {
-        let _hand = crate::tests::computer_desktop_wait::ONE_HAND
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let hand = one_hand();
         let first = StandIn::start(
+            &hand,
             TOKEN,
             Shape {
                 granted_at_start: Some((true, false)),
@@ -1077,6 +1087,7 @@ mod tests {
 
         // Replace standing session with a newer helper before shutdown_session runs.
         let second = StandIn::start(
+            &hand,
             TOKEN,
             Shape {
                 granted_at_start: Some((true, true)),
@@ -1125,7 +1136,8 @@ mod tests {
         use crate::computer_use::session::{ProviderSession as _, SessionFailure};
         use zerocode_core::computer_use_protocol::{NOT_DELIVERED, error_code};
 
-        let helper = StandIn::start(TOKEN, Shape::matching());
+        let hand = one_hand();
+        let helper = StandIn::start(&hand, TOKEN, Shape::matching());
         let Connected(session) = helper.connect_window(TOKEN).expect("connected");
 
         // Caller disconnects before wire.request runs for an acting method:
@@ -1162,9 +1174,7 @@ mod tests {
     fn cold_first_probe_keeps_matching_helper_and_restarts_mismatched_helper() {
         use super::super::RowsMemory;
         use zerocode_core::computer_use::ComputerPermissionStatus;
-        let _hand = crate::tests::computer_desktop_wait::ONE_HAND
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let hand = one_hand();
         let granted = rows_with_screenshots(ComputerPermissionStatus::Granted);
 
         // 1) Cold start with helper already holding both grants -> first probe keeps it alive.
@@ -1172,6 +1182,7 @@ mod tests {
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = RowsMemory::Cold;
         let helper = StandIn::start(
+            &hand,
             TOKEN,
             Shape {
                 granted_at_start: Some((true, true)),
@@ -1207,6 +1218,7 @@ mod tests {
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = RowsMemory::Cold;
         let denied_helper = StandIn::start(
+            &hand,
             TOKEN,
             Shape {
                 granted_at_start: Some((true, false)),
@@ -1267,7 +1279,8 @@ mod tests {
     /// never takes the connection is given up when the wait is over.
     #[test]
     fn a_refused_connection_is_tried_again_only_while_the_helper_lives_and_the_wait_lasts() {
-        let helper = StandIn::start(TOKEN, Shape::matching());
+        let hand = one_hand();
+        let helper = StandIn::start(&hand, TOKEN, Shape::matching());
         let filling = helper.shut_the_door();
         let connect = |wait, lives: bool| {
             let started = Instant::now();
@@ -1293,7 +1306,9 @@ mod tests {
     /// window's words (t-66753 C3).
     #[test]
     fn a_helper_of_another_protocol_is_refused() {
+        let hand = one_hand();
         let helper = StandIn::start(
+            &hand,
             TOKEN,
             Shape {
                 protocol: COMPUTER_USE_PROTOCOL_VERSION + 1,
@@ -1313,7 +1328,9 @@ mod tests {
     /// (t-66753 C3): an older table of rates is not the core's.
     #[test]
     fn a_helper_with_another_guard_table_is_refused() {
+        let hand = one_hand();
         let helper = StandIn::start(
+            &hand,
             TOKEN,
             Shape {
                 budget: json!({ "perSecond": 10, "burst": 20, "perSession": 5000 }),
@@ -1334,7 +1351,8 @@ mod tests {
     /// (t-66753 C3).
     #[test]
     fn a_window_with_the_wrong_token_is_refused() {
-        let helper = StandIn::start(TOKEN, Shape::matching());
+        let hand = one_hand();
+        let helper = StandIn::start(&hand, TOKEN, Shape::matching());
         let refused = helper
             .connect_window("another-token")
             .map(|_| ())

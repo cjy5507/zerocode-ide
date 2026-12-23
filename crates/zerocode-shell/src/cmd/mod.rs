@@ -139,12 +139,12 @@ pub(crate) use appearance::{
     preview_warp_terminal_themes, process_memory, report_terminal_colors, resource_snapshot,
     set_agent_activity_display, set_app_font_family, set_chat_font_size, set_chat_list_sidebar,
     set_chat_wide_blocks, set_compact_worktree_cards, set_computer_awake_mode, set_ide_theme,
-    set_locale, set_minimize_to_tray_on_close, set_refresh_local_base_ref_on_worktree_create,
-    set_setup_script_launch_mode, set_show_git_ignored_files, set_show_menu_bar_icon,
-    set_show_titlebar_app_name, set_source_control_compare_base, set_source_control_group_order,
-    set_status_bar_item, set_terminal_opacity, set_terminal_shortcut_policy, set_theme,
-    set_ui_zoom, set_window_blur, stop_workspace_port, terminal_command_argv, terminal_prefs,
-    terminal_windows_status,
+    set_locale, set_minimize_to_tray_on_close, set_quit_on_close,
+    set_refresh_local_base_ref_on_worktree_create, set_setup_script_launch_mode,
+    set_show_git_ignored_files, set_show_menu_bar_icon, set_show_titlebar_app_name,
+    set_source_control_compare_base, set_source_control_group_order, set_status_bar_item,
+    set_terminal_opacity, set_terminal_shortcut_policy, set_theme, set_ui_zoom, set_window_blur,
+    stop_workspace_port, terminal_command_argv, terminal_prefs, terminal_windows_status,
 };
 
 pub(crate) use onboarding::{

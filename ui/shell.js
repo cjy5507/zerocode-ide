@@ -23929,7 +23929,7 @@ async function boot() {
   // No `serve ready` segment: Orca's bar leads straight into the usage
   // segments and carries no daemon-state field (StatusBar-DNeqEWup.js,
   // segment roster), and ours was reported as noise in so many words
-  // ("serve ready 없어도 되고"). A serve failure still reaches the person:
+  // ("serve ready 없어도 되고"). A lane failure still reaches the person:
   // `stageError` is painted on the stage placeholder, which is where a
   // window with no working lanes is looking.
   if (report.branch) {

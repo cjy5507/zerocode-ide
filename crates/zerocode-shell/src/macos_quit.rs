@@ -89,6 +89,12 @@ extern "C-unwind" fn should_terminate(_: *mut AnyObject, _: Sel, _: *mut AnyObje
     .unwrap_or(Reply::TerminateCancel)
 }
 
+/// Whether Quit is guarded here. Without the guard the window's close stays
+/// the one exit that asks about running work.
+pub(crate) fn guards_quit() -> bool {
+    HOLD_QUIT.get().is_some()
+}
+
 /// Called after Tao creates the application and before it starts the event loop.
 pub(crate) fn install(hold: impl Fn() -> bool + Send + Sync + 'static) -> Result<(), &'static str> {
     let main = MainThreadMarker::new().ok_or("Quit guard must run on the main thread")?;

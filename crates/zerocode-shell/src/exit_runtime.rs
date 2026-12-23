@@ -8,6 +8,10 @@
 //! nine exits with workers seated, twenty sleeping panes, and every one of
 //! the nine the main window closing — `window destroyed: main`, then tauri's
 //! `ExitRequested` without a code — none of them through a restart button.
+//!
+//! On a Mac the main window's close is no road out by itself: it hides the
+//! window and the work goes on (`native_tray`), unless the person asked a close
+//! to quit (`quit_on_close`) or the Quit guard could not be installed.
 
 use std::fmt;
 use std::path::Path;
@@ -24,7 +28,8 @@ pub(crate) enum ExitRoad {
     /// the window named one.
     Restart(Option<RestartDoor>),
     /// The last window closed — its red button, ⌘W. tauri says so only
-    /// once the window is gone (`ExitRequested` without a code).
+    /// once the window is gone (`ExitRequested` without a code). A Mac's main
+    /// window hides instead, unless its close was asked to quit.
     Close,
     /// `terminate:` — ⌘Q, the Dock's Quit, a logout or a shutdown.
     Terminate,
@@ -411,6 +416,20 @@ fn first(held: &mut Option<ExitRoad>, road: ExitRoad) -> ExitRoad {
 /// pruned around it — describes the window dying, not the one coming back.
 pub(crate) fn leaving() -> bool {
     exiting().road.is_some()
+}
+
+/// Whether the window's close belongs to a road already in hand: one named, a
+/// close approved, its census being read or its question asked. Hiding instead
+/// would swallow an approved close or put away the question it asks. A restart
+/// that waits, or shows its notice, is not in hand.
+#[cfg(target_os = "macos")]
+pub(crate) fn quit_in_hand() -> bool {
+    in_hand(&exiting())
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn in_hand(state: &Exiting) -> bool {
+    state.road.is_some() || state.confirmed || state.reading || state.question.is_some()
 }
 
 /// What `terminate:` must get done before the process is gone, one step
@@ -1630,6 +1649,30 @@ mod tests {
             ExitRoad::Terminate
         );
         assert!(state.road.is_some());
+    }
+
+    #[test]
+    fn a_quit_is_in_hand_from_its_census_to_its_road_and_not_while_a_restart_waits() {
+        assert!(!in_hand(&Exiting::default()));
+        assert!(!in_hand(&waiting_on(Asking::Restart(None))));
+        let mut noticed = Exiting::default();
+        let _ = go(&mut noticed, Asking::Restart(None), Choice::Now, 0);
+        assert!(noticed.notice.is_some() && !in_hand(&noticed));
+
+        assert!(in_hand(&Exiting {
+            reading: true,
+            ..Exiting::default()
+        }));
+        let mut questioned = Exiting::default();
+        asked(&mut questioned, UNREAD);
+        assert!(in_hand(&questioned));
+        let mut approved = Exiting::default();
+        settle(&mut approved, Asking::Close, Choice::Now);
+        assert!(in_hand(&approved));
+        assert!(in_hand(&Exiting {
+            road: Some(ExitRoad::Terminate),
+            ..Exiting::default()
+        }));
     }
 
     /// The longest a close event may stand in a press of the close
