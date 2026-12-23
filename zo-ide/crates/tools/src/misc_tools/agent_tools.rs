@@ -30,7 +30,6 @@ use self::agent_runtime::allowed_tools_for_resolved;
 use self::agent_runtime::{inherited_lsp, subagent_hook_context};
 use self::completion::{notify_agent_completion, reset_agent_completion};
 use self::custom::{load_custom_agent, CustomAgent};
-pub use self::custom::{loaded_custom_agents, LoadedCustomAgent};
 pub use self::labels::agent_store_dir;
 pub use self::steer::{live_pane_children, PaneChildChannel};
 pub(crate) use self::steer::steer_agent_with_receipt;

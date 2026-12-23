@@ -45,7 +45,6 @@
 //! unknown decision/mode keyword) rejects the whole definition rather than
 //! silently spawning an agent with weaker restrictions than intended.
 
-use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 
 use runtime::{PermissionMode, RuntimePermissionRuleConfig};
@@ -72,14 +71,6 @@ pub(crate) struct CustomAgent {
     /// ([`persons_definitions_folder`]). A workspace's `.zo/agents` is the
     /// repository's, and its `model:` is not the person's selection (152).
     pub persons: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LoadedCustomAgent {
-    pub name: String,
-    pub model: Option<String>,
-    pub permission_mode: Option<PermissionMode>,
-    pub source_path: PathBuf,
 }
 
 /// Built-in subagent types that a file definition must never shadow.
@@ -174,59 +165,6 @@ pub(crate) fn persons_definitions_folder(
     config_roots
         .iter()
         .any(|root| std::fs::canonicalize(root.join("agents")).is_ok_and(|own| own == dir))
-}
-
-/// List the active custom definitions using the same root order, parser, and
-/// first-valid-definition precedence as `load_custom_agent`.
-#[must_use]
-pub fn loaded_custom_agents() -> Vec<LoadedCustomAgent> {
-    let mut loaded = Vec::new();
-    let mut seen = BTreeSet::new();
-    for dir in agent_def_dirs() {
-        let Ok(dir) = std::fs::canonicalize(&dir) else {
-            continue;
-        };
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        let mut paths = entries
-            .flatten()
-            .map(|entry| entry.path())
-            .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("md"))
-            .collect::<Vec<_>>();
-        paths.sort();
-        for path in paths {
-            let Some(invocation_name) = path.file_stem().and_then(|stem| stem.to_str()) else {
-                continue;
-            };
-            let Some(invocation_name) = safe_agent_name(invocation_name) else {
-                continue;
-            };
-            if is_builtin(invocation_name) || seen.contains(invocation_name) {
-                continue;
-            }
-            let Ok(canonical_path) = std::fs::canonicalize(&path) else {
-                continue;
-            };
-            if !canonical_path.starts_with(&dir) {
-                continue;
-            }
-            let Ok(contents) = std::fs::read_to_string(&canonical_path) else {
-                continue;
-            };
-            let Some(agent) = parse_custom_agent(invocation_name, &contents) else {
-                continue;
-            };
-            seen.insert(invocation_name.to_string());
-            loaded.push(LoadedCustomAgent {
-                name: agent.name,
-                model: agent.model,
-                permission_mode: agent.permission_mode,
-                source_path: canonical_path,
-            });
-        }
-    }
-    loaded
 }
 
 fn safe_agent_name(name: &str) -> Option<&str> {

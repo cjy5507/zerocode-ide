@@ -169,7 +169,6 @@ pub use misc_tools::{
     mark_session_process, registry_locator_for, store_root_for, AgentRegistry, RegistryRecord,
 };
 pub use misc_tools::{stranded_proposed_skills, ProposedSkill};
-pub use misc_tools::{loaded_custom_agents, LoadedCustomAgent};
 pub use misc_tools::{live_pane_children, PaneChildChannel};
 pub use misc_tools::{
     send_agent_message, send_agent_message_for_session, AgentSendOutcome,

@@ -114,7 +114,6 @@ pub use agent_tools::{
     background_agent_count, background_agent_ids_snapshot, clear_background_agent, is_background_agent,
     mark_background_agent, runs_on_the_helper_model,
     background_task_completion, notify_background_task_completion,
-    loaded_custom_agents, LoadedCustomAgent,
     live_pane_children, PaneChildChannel,
     parent_session_belongs, provider_error_class_from_completion, provider_error_class_metadata,
     reap_orphaned_agents, register_agent_completion_channel,
