@@ -76,6 +76,14 @@ export async function testHelperGlance(browser, origin, ok) {
       seen.near = reading().at;
       await look("far", "running");
       seen.readAgain = reading().at;
+      // The parent's terminal closes first, the page after it: nothing is kept for the next terminal to take that id.
+      seen.placesKept = helperPlaces.size;
+      setConfirmCloseRunning(false);
+      closeTab(owner.id);
+      for (let time = 0; time < 100 && tabs.includes(owner); time += 1) await new Promise((done) => setTimeout(done, 20));
+      seen.parentGone = !tabs.includes(owner) && tabs.some((tab) => tab.id === `helper:${term}:far`);
+      closeTab(`helper:${term}:far`);
+      seen.placesLeft = helperPlaces.size;
       return seen;
     });
     ok("three helpers looked at one after another take one seat on the strip, and the file being glanced at keeps its own",
@@ -88,6 +96,8 @@ export async function testHelperGlance(browser, origin, ok) {
     ok("going from one helper's page to the next leaves the conversation behind them unseen", seen.stillRings === true, JSON.stringify(seen));
     ok("a helper's page looked at again opens at the row its reader left",
       seen.readAgain === seen.read && seen.near !== seen.read, JSON.stringify(seen));
+    ok("what was read of a parent's helpers goes with the parent's terminal, though a helper's page closes after it",
+      seen.placesKept > 0 && seen.parentGone && seen.placesLeft === 0, JSON.stringify(seen));
     ok("looking at helpers raises no page errors", faults.length === 0, faults.join("\n"));
   } finally { await page.close(); }
 }

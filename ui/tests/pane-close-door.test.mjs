@@ -61,7 +61,8 @@ function production(name) {
 
 /* The keys a pane has in the collections whose key is not the bare id. */
 const keysFor = (name, term) => (
-  { acknowledgedPanes: [`term:${term}`], paneActivities: [`term:${term}`, `sub:${term}:helper`] }[name] ?? [term]
+  { acknowledgedPanes: [`term:${term}`], paneActivities: [`term:${term}`, `sub:${term}:helper`],
+    helperPlaces: [`helper:${term}:one`] }[name] ?? [term]
 );
 
 /* The value an entry of each collection holds, where it has to have a shape: a

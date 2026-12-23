@@ -20639,7 +20639,7 @@ function chatBodyNode(turns) {
  * heap behind, every time. A frame the page asked for (the rail's) would hold
  * it until the frame came, so it is let go here too. */
 function releaseWorkerPage(tab) {
-  if (tab.id.startsWith("helper:")) helperPlaces.set(tab.id, tab.worker.chatPlace);
+  if (tab.id.startsWith("helper:") && tabOfTerm(tab.worker.term)) helperPlaces.set(tab.id, tab.worker.chatPlace);
   // A page kept aside for this tab goes with it, from whichever leaf kept it
   // (t-54304).
   for (const group of groups.values()) dropParkedPage(group.workerView, tab.id);
