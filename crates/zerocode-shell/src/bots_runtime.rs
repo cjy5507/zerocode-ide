@@ -3169,11 +3169,14 @@ pub(crate) fn format_channel_history(
                     "(read-only research was unavailable; no investigation was performed)".into()
                 }
                 TurnFailure::ImageUnsupported => "(the connection could not read the image)".into(),
+                TurnFailure::Unanswered => {
+                    "(its turn stopped: the user did not answer its question or approval)".into()
+                }
                 TurnFailure::Account => "(its turn did not run: the account it is bound to \
                      was not confirmed as the one in use)"
                     .to_string(),
                 TurnFailure::Run => {
-                    "(its turn did not run: its CLI did not start or did not answer)".to_string()
+                    "(its turn gave no answer; work it had begun may already be done)".to_string()
                 }
             },
             _ => msg.text.replace('\n', " "),
@@ -3898,8 +3901,8 @@ mod tests {
         );
         assert!(
             history.contains(
-                "@bot-reviewer (bot-reviewer): (its turn did not run: its CLI did not start or \
-                 did not answer)"
+                "@bot-reviewer (bot-reviewer): (its turn gave no answer; work it had begun may \
+                 already be done)"
             ) && !history.contains("person.private@example.org"),
             "a failed turn's line is read out as it is written: {history}"
         );

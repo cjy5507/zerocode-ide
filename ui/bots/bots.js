@@ -111,6 +111,7 @@
     undoRewindChannels: new Map(),
     editingHumanMsg: null,
     failedTurnsByChannel: new Map(),
+    heardKinds: new Map(),
     composerAttachments: [],
     maxComposerAttachments: null,
     maxBackupAccounts: null,
@@ -853,6 +854,38 @@
     return target ? `${base} · ${target}` : base;
   }
 
+  /* What a turn did beside answering, as its CLI reported it and not as the bot tells it: each kind's words with how
+   * many, and the calls the record names. */
+  function workLists(work) {
+    return [
+      [work?.files, (count) => t("bots.didFiles", "변경된 파일 {{count}}개", { count })],
+      [work?.commands, (count) => t("bots.didCommands", "명령 {{count}}개 실행", { count })],
+      [work?.tools, (count) => t("bots.didTools", "다른 도구 {{count}}번 사용", { count })],
+      [work?.looked, (count) => t("bots.didLook", "읽기·검색 {{count}}번", { count })],
+      [work?.failed, (count) => t("bots.didFail", "실패·거절 {{count}}개", { count })],
+    ].filter(([list]) => list?.count > 0).map(([list, words]) => ({ words: words(list.count), list }));
+  }
+
+  /* One line that opens: `said`, then the calls counted by kind; under it each call, and whatever else `rest` holds. */
+  function workDetails(said, did, rest = "") {
+    const details = document.createElement("details");
+    const counted = did.map((one) => one.words).join(" · ");
+    details.appendChild(document.createElement("summary")).append(said, said && counted ? ` · ${counted}` : counted);
+    if (did.length) {
+      const record = details.appendChild(document.createElement("dl"));
+      record.className = "bots-msg-did";
+      const add = (tag, words) => { record.appendChild(document.createElement(tag)).textContent = words; };
+      for (const { words, list } of did) {
+        add("dt", words);
+        for (const what of list.shown) add("dd", what);
+        const more = list.count - list.shown.length;
+        if (more > 0) add("dd", t("worker.stepMore", "외 {{n}}개", { n: more }));
+      }
+    }
+    details.append(rest);
+    return details;
+  }
+
   function updateLiveSlotActivity(slot, msg) {
     const el = slot?.querySelector(".bots-live-activity");
     if (!el) return;
@@ -910,6 +943,9 @@
       case "attachment_access": return t("bots.attachmentAccess", "이 봇은 해당 작업 폴더의 파일을 읽을 수 없습니다. 공유할 파일을 직접 선택하세요.");
       case "invalid_plan": return t("bots.invalidPlan", "담당자를 확인할 수 없어 분담을 시작하지 않았습니다. 방 참여자와 요청을 확인하세요.");
       case "member_busy": return t("bots.memberBusy", "다른 작업이나 실행 제한으로 응답을 시작하지 못했습니다. 잠시 후 이 봇만 다시 시도하세요.");
+      case "unanswered":
+        return t("bots.errorKindUnanswered", "봇이 묻고 기다렸지만 답이 없어 이 차례를 멈췄습니다.");
+      case "no_reply": return t("bots.noReplyYet", "마지막 메시지에 답이 없습니다.");
       case "auth_required":
         return t("bots.errorKindAuthRequired", "계정 인증이 필요하거나 만료되었습니다. 계정 설정을 확인하세요.");
       case "rate_limited":
@@ -927,7 +963,7 @@
       case "execution_failed":
         return t("bots.errorKindExecutionFailed", "실행 중 오류가 발생했습니다. 다시 시도하세요.");
       default:
-        return t("bots.turnFailedRun", "이 차례는 돌지 않았습니다. 봇의 CLI가 시작하지 못했거나 답하지 않았습니다.");
+        return t("bots.turnFailedRun", "이 차례는 답 없이 끝났습니다. 봇이 시작하지 못했거나 도중에 멈췄습니다.");
     }
   }
 
@@ -1052,9 +1088,20 @@
       : "";
     const metricsSig = msg.metrics ? `${msg.metrics.duration_ms ?? ""}:${msg.metrics.model ?? ""}:${msg.metrics.warm ? 1 : 0}` : "";
     const errSig = msg.kind === "turn_failed"
-      ? `${msg.error_kind ?? ""}:${msg.trigger_seq ?? ""}`
+      ? `${failureKind(msg) ?? ""}:${msg.trigger_seq ?? ""}:${triedAgain(msg) ? 1 : 0}`
       : "";
     return [...shape, sender?.name || msg.sender_id, sender?.binding?.provider || "default", sender?.binding?.yolo ? 1 : 0, sender?.appearance?.shape, sender?.appearance?.palette, standing, started, memorySaved, metricsSig, errSig, afterSig].join("|");
+  }
+
+  /* A failure's line keeps a fixed reason; what this window heard as it came says it more closely. */
+  function failureKind(msg) {
+    return state.heardKinds.get(msg.seq) ?? msg.error_kind;
+  }
+
+  /* A later line of the same bot for the same message: the failure above it needs no Retry of its own. */
+  function triedAgain(failed) {
+    const seq = failed.trigger_seq ?? failed.reply_to_seq ?? null;
+    return seq != null && state.messages.some((m) => m.seq > failed.seq && m.sender_id === failed.sender_id && m.reply_to_seq === seq);
   }
 
   function renderMessageRow(node, msg) {
@@ -1107,8 +1154,15 @@
         ? t("bots.handoffNote", "사용자가 직접 제어를 넘겨받았습니다.")
         : msg.kind === "discussion_skip"
           ? t("bots.discussionSkip", "덧붙일 말이 없어 넘어갔어요")
-          : turnFailedNote(msg.text, msg.error_kind);
+          : turnFailedNote(msg.text, failureKind(msg));
       pill.append(name, words);
+      // With no answer to tell it, what the turn had already done is told here.
+      const did = workLists(msg.metrics?.work);
+      if (did.length) {
+        const meta = pill.appendChild(document.createElement("div"));
+        meta.className = "bots-msg-meta";
+        meta.appendChild(workDetails("", did));
+      }
       if (msg.kind === "turn_failed") {
         const retrySeq = msg.trigger_seq ?? msg.reply_to_seq ?? null;
         const actions = document.createElement("div");
@@ -1121,7 +1175,7 @@
           change.addEventListener("click", () => openBotModal(sender, change));
           actions.appendChild(change);
         }
-        if (retrySeq != null && msg.error_kind !== "attachment_retry_reselect") {
+        if (retrySeq != null && failureKind(msg) !== "attachment_retry_reselect" && !triedAgain(msg)) {
           const retryBtn = document.createElement("button");
           retryBtn.type = "button";
           retryBtn.className = "bots-btn bots-btn-secondary";
@@ -1134,7 +1188,7 @@
           }, ev));
           actions.appendChild(retryBtn);
         }
-        if (msg.error_kind === "auth_required") {
+        if (failureKind(msg) === "auth_required") {
           const authBtn = document.createElement("button");
           authBtn.type = "button";
           authBtn.className = "bots-btn bots-btn-you";
@@ -1391,15 +1445,8 @@
             ? t("bots.metricsTokensCachedTooltip", "입력 {{input}} · 출력 {{output}} · 캐시 {{cached}} 토큰", { input, output, cached: cached.toLocaleString() })
             : t("bots.metricsTokensTooltip", "입력 {{input}} · 출력 {{output}} 토큰", { input, output }));
         }
-        if (diagnostics.length) {
-          const details = document.createElement("details");
-          const summary = document.createElement("summary");
-          summary.appendChild(metrics);
-          details.append(summary, diagnostics.join(" · "));
-          meta.appendChild(details);
-        } else {
-          meta.appendChild(metrics);
-        }
+        const did = workLists(msg.metrics.work);
+        meta.appendChild(diagnostics.length || did.length ? workDetails(metrics, did, diagnostics.join(" · ")) : metrics);
       }
       if (canRegen) {
         const regen = document.createElement("button");
@@ -2043,7 +2090,7 @@
             window.BOTS_MARKDOWN.render(body, source.text, markdownWords());
           } else {
             body.textContent = matches
-              ? turnFailedNote(source.text, source.error_kind)
+              ? turnFailedNote(source.text, failureKind(source))
               : t("bots.loadEarlierReply", "앞선 대화를 불러오면 답변을 볼 수 있습니다.");
           }
           cell.appendChild(body);
@@ -2318,14 +2365,14 @@
     if (reason === "research_unavailable") {
       return t("bots.researchUnavailable", "이 봇은 현재 조건에서 읽기 전용 조사를 시작할 수 없습니다. 첨부 파일과 봇의 연결 및 작업 폴더 설정을 확인하세요.");
     }
-    if (["image_unsupported", "attachment_access", "invalid_plan", "member_busy"].includes(reason)) return errorKindNote(reason);
+    if (["image_unsupported", "attachment_access", "invalid_plan", "member_busy", "unanswered"].includes(reason)) return errorKindNote(reason);
     const endpoint = endpointFailureNote(reason);
     if (endpoint) return endpoint;
     if (reason === "account") {
       return t("bots.turnFailedAccount", "이 차례는 돌지 않았습니다. 봇에 묶인 계정이 지금 쓰는 계정으로 확인되지 않았습니다.");
     }
     if (errorKind) return errorKindNote(errorKind);
-    return t("bots.turnFailedRun", "이 차례는 돌지 않았습니다. 봇의 CLI가 시작하지 못했거나 답하지 않았습니다.");
+    return t("bots.turnFailedRun", "이 차례는 답 없이 끝났습니다. 봇이 시작하지 못했거나 도중에 멈췄습니다.");
   }
 
   /* The words a failed call came back with, whatever their shape: a string, an Error, or a `{ code }`. */
@@ -2365,7 +2412,7 @@
       [/room_memory_full/, () => t("bots.roomMemoryFull", "공동 기억이 한도를 초과했습니다. 내용을 줄인 뒤 다시 저장하세요.")],
       [/room_memory_invalid/, () => t("bots.roomMemoryInvalid", "공동 기억에 저장할 수 없는 문자가 있습니다.")],
       [/image_unsupported/, imageUnsupported],
-      [/^(?:attachment_access|invalid_plan)$/, () => errorKindNote(words)],
+      [/^(?:attachment_access|invalid_plan|unanswered)$/, () => errorKindNote(words)],
       [/room_recipients_changed/, () => t("bots.recipientsChanged", "받는 봇이 달라졌습니다. 방 참여자를 확인하고 다시 보내세요.")],
       [/invalid room members/i, () => t("bots.errRoomMembers", "참여할 봇을 중복 없이 최대 {{max}}개까지 선택하세요.", { max: state.maxRoomMembers })],
       [/^channel_already_exists:/i, () => t("bots.errChannelAlreadyExists", "이미 있는 방입니다")],
@@ -4448,6 +4495,7 @@
       renderTranscriptEmpty();
     }
     syncComposerTarget();
+    renderFailedTurnStrip();
   }
 
   async function switchChannel(channelId) {
@@ -4862,11 +4910,12 @@
           ? t("bots.routineNoBot", "담당 봇이 삭제됨")
           : t("bots.fatiguePaused", "{{count}}회 연속 실패로 정지", { count: r.consecutive_failures });
         li.appendChild(badge);
-        if (!missing && r.last_failure) {
-          const reason = document.createElement("div");
-          reason.textContent = turnFailedNote(r.last_failure);
-          li.appendChild(reason);
-        }
+      }
+      // Said from the first run that failed: nobody watched it, and it takes ten to pause.
+      if (!missing && r.last_failure) {
+        const reason = document.createElement("div");
+        reason.textContent = turnFailedNote(r.last_failure);
+        li.appendChild(reason);
       }
 
       const actions = document.createElement("div");
@@ -5816,11 +5865,33 @@
     return [textWrap, actions];
   }
 
+  /* A failure the room kept is told and retried on its own line. Files to pick again are asked for here, and nothing is
+   * said before the room's lines are read. */
+  function unkeptFailure(channelId) {
+    const failure = state.messages.length ? state.failedTurnsByChannel.get(channelId) : null;
+    const kept = failure && failure.errorKind !== "attachment_retry_reselect" && state.messages.some((m) =>
+      m.kind === "turn_failed" && m.sender_id === failure.botId && (m.trigger_seq ?? m.reply_to_seq) === failure.triggerSeq);
+    return kept ? null : failure;
+  }
+
+  /* The room ends with the person's message and nothing runs: its turn left no line, as when the app closed on it.
+   * It is no news to a person who stopped that turn in this window, or who is already writing the next message. */
+  function unansweredTurn(channelId) {
+    const last = state.messages.at(-1);
+    if (last?.kind !== "human" || last._optimistic || last.channel_id !== channelId || composerHasDraftContent()) return null;
+    if (isChannelLocked(channelId) || isActiveRoomDiscussion(channelId) || state.backgroundActiveByChannel.get(channelId)
+      || activeTurnBotsInChannel(channelId).length) return null;
+    const bot = composerTarget(mentionedBots(last.text), roomMembers(channelId));
+    if (!bot || state.cancelledStreams.has(streamKey(channelId, bot.id))) return null;
+    return { channelId, botId: bot.id, errorKind: "no_reply", triggerSeq: last.seq };
+  }
+
   function renderFailedTurnStrip() {
     if (!dom.failedTurnStrip) return;
     const channelId = state.activeChannelId;
-    const failure = state.failedTurnsByChannel.get(channelId);
     const overrideEntry = findFailedOverrideDraft(channelId);
+    const failure = unkeptFailure(channelId) ?? unansweredTurn(channelId);
+    dom.failedTurnStrip.dataset.tone = failure?.errorKind === "no_reply" && !overrideEntry ? "quiet" : "halt";
     dom.failedTurnStrip.hidden = !failure && !overrideEntry;
     if (!failure && !overrideEntry) {
       dom.failedTurnStrip.replaceChildren();
@@ -7580,10 +7651,11 @@
             rested: false,
           });
         }
-        // A group can have several failures. Its saved rows already have individual
-        // recovery controls, unlike the single retry strip under the composer.
-        if (ev.kind === "turn_failed" && ev.channel_id && !ev._skipFailedStrip
-          && !(ev.message?.kind === "turn_failed" && state.discussionProgressByChannel.has(ev.channel_id))) {
+        if (ev.message?.kind === "turn_failed" && ev.error_kind) {
+          state.heardKinds.set(ev.message.seq, ev.error_kind === "execution_failed" ? null : ev.error_kind);
+          noticesChanged = true;
+        }
+        if (ev.kind === "turn_failed" && ev.channel_id && !ev._skipFailedStrip) {
           const triggerSeq = ev.trigger_seq ?? ev.message?.reply_to_seq ?? null;
           if (triggerSeq != null) {
             const prevFail = state.failedTurnsByChannel.get(ev.channel_id);

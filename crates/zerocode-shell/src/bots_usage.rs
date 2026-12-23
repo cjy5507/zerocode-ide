@@ -13,7 +13,8 @@ use std::time::UNIX_EPOCH;
 
 use zerocode_core::bots::model::validate_bot_id;
 use zerocode_core::bots::{
-    BotProvider, BotUsageRollupRow, ChannelMessage, ChannelUsageRollup, uncached_input_tokens,
+    BotProvider, BotUsageRollupRow, ChannelMessage, ChannelMessageKind, ChannelUsageRollup,
+    uncached_input_tokens,
 };
 
 use crate::bots_runtime::BotsRuntime;
@@ -88,7 +89,12 @@ fn rollup_channel_jsonl(
         let Ok(msg) = serde_json::from_str::<ChannelMessage>(trimmed) else {
             continue;
         };
-        let Some(metrics) = msg.metrics else {
+        // A turn with no answer reported no tokens: its line keeps what it did,
+        // which is no usage.
+        let Some(metrics) = msg
+            .metrics
+            .filter(|_| msg.kind != ChannelMessageKind::TurnFailed)
+        else {
             continue;
         };
 
@@ -180,7 +186,7 @@ mod tests {
     use crate::bots_store::{append_channel_message, save_registry};
     use zerocode_core::bots::{
         BotAppearance, BotCustomEndpoint, BotMood, BotRegistry, BotRuntimeBinding, BotSpec,
-        BotTurnMetrics, ChannelMessageKind,
+        BotTurnMetrics, BotTurnWork,
     };
 
     fn test_bot(id: &str, provider: BotProvider, model: &str) -> BotSpec {
@@ -255,6 +261,7 @@ mod tests {
                     input_tokens: Some(4_000),
                     output_tokens: Some(500),
                     cached_tokens: Some(1_000),
+                    work: None,
                 }),
                 attachments: None,
             },
@@ -273,6 +280,29 @@ mod tests {
         assert_eq!(rollup.by_bot.len(), 1);
         assert_eq!(rollup.by_bot[0].estimated_cost_usd, None);
         assert_eq!(rollup.by_bot[0].unpriced_turns, 1);
+
+        // A turn that failed keeps what it did beside its reason: no usage.
+        append_channel_message(
+            dir.path(),
+            &ChannelMessage {
+                seq: 2,
+                channel_id: "ch-main".to_string(),
+                sender_id: "bot-local".to_string(),
+                kind: ChannelMessageKind::TurnFailed,
+                text: "run".to_string(),
+                reply_to_seq: Some(1),
+                created_at_ms: 1_795_392_000_001,
+                metrics: Some(BotTurnMetrics {
+                    work: Some(BotTurnWork::default()),
+                    ..BotTurnMetrics::default()
+                }),
+                attachments: None,
+            },
+        )
+        .expect("append the failure");
+        let after = compute_channel_usage_rollup(dir.path(), &runtime, "ch-main")
+            .expect("compute rollup again");
+        assert_eq!((after.total_turns, after.unpriced_turns), (1, 1));
     }
 
     #[test]
@@ -308,6 +338,7 @@ mod tests {
                     input_tokens: Some(1_000),
                     output_tokens: Some(200),
                     cached_tokens: Some(800),
+                    work: None,
                 }),
                 attachments: None,
             },
@@ -331,6 +362,7 @@ mod tests {
                     input_tokens: Some(1_000),
                     output_tokens: Some(200),
                     cached_tokens: Some(800),
+                    work: None,
                 }),
                 attachments: None,
             },

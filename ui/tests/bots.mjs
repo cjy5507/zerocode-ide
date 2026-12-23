@@ -1170,6 +1170,14 @@ async function checkStageB2QueueAndRoutines(page, baseUrl) {
     expect(await list.locator(".is-fatigued").count() === 0
       && await page.evaluate(() => window.__TEST_STATE__.personHeadersSeen.some(({ cmd, hand }) => cmd === "bots_routine_resume" && hand === "person")),
     "only a person's resume restarts a paused routine");
+    await page.evaluate(() => {
+      const { bootstrap, deltaListener } = window.__TEST_STATE__;
+      deltaListener({ kind: "routines_updated", routines_revision: ++bootstrap.routines_revision,
+        routines: [{ ...bootstrap.routines[0], consecutive_failures: 1, last_failure: "run", paused_for_fatigue: false }] });
+    });
+    const once = await list.innerText();
+    expect(once.includes("답 없이 끝났습니다") && once.includes("다음 실행:") && await list.locator(".bots-routine-badge").count() === 0,
+      `one failed run says why, and the routine goes on: ${JSON.stringify(once)}`);
     const storageChange = (unavailable) => page.evaluate((unavailable) => {
       const { bootstrap, deltaListener } = window.__TEST_STATE__;
       deltaListener({
@@ -1637,16 +1645,6 @@ async function checkBotsRoomUxAndCharts(page, baseUrl) {
         mood: "failed",
         error_kind: "timeout",
         trigger_seq: 14,
-        message: {
-          seq: 15,
-          channel_id: "ch-main",
-          sender_id: "bot-reviewer",
-          kind: "turn_failed",
-          reply_to_seq: 14,
-          text: "timeout",
-          error_kind: "timeout",
-          created_at_ms: Date.now() + 20,
-        },
       });
     });
     await page.locator("#failed-turn-strip").waitFor({ state: "visible" });
@@ -2771,7 +2769,7 @@ async function checkBubbles(page, baseUrl) {
       && Object.entries(r).filter(([, row]) => row.date).map(([seq]) => seq).join() === "1,7",
       `1.1.202 bubbles: each day is said once, before its first row: ${JSON.stringify({ day1, day2, words1, words2, dates: Object.entries(r).map(([seq, row]) => [seq, row.date]) })}`);
     expect(r[7].me && r[7].first && r[7].last, "1.1.202 bubbles: a new day starts a new run");
-    expect(r[8].note && r[8].noteWho === "기획봇" && r[8].noteWords === "이 차례는 돌지 않았습니다. 봇의 CLI가 시작하지 못했거나 답하지 않았습니다."
+    expect(r[8].note && r[8].noteWho === "기획봇" && r[8].noteWords === "이 차례는 답 없이 끝났습니다. 봇이 시작하지 못했거나 도중에 멈췄습니다."
       && Math.abs(r[8].centre) <= 24 && r[8].label === "기획봇",
       `1.1.202 bubbles: a turn that did not run is a note in the middle of the room, naming its bot: ${JSON.stringify(r[8])}`);
     expect(r[2].markdown && r[2].items === 2 && r[2].strong === "두 단계" && r[2].code === "최대 2번",
@@ -7016,17 +7014,18 @@ async function checkBotsV2Slice3(page, baseUrl) {
       });
     });
     const strip = page.locator("#failed-turn-strip");
-    await strip.waitFor();
+    const failedRow = page.locator('#transcript-items .bots-msg[data-seq="9201"]');
+    await failedRow.waitFor();
     expect(
-      (await strip.textContent()).includes("계정 인증이 필요하거나 만료되었습니다"),
-      "failed turn strip must show auth_required message",
+      (await failedRow.textContent()).includes("계정 인증이 필요하거나 만료되었습니다") && await strip.isHidden(),
+      "a failed turn the room kept must show auth_required on its own line and nowhere else",
     );
-    await strip.getByRole("button", { name: "계정 설정 열기" }).click();
+    await failedRow.getByRole("button", { name: "계정 설정 열기" }).click();
     await page.waitForFunction(() => (window.__TEST_STATE__.counts.open_ide_accounts_settings || 0) === 1);
 
-    await strip.getByRole("button", { name: "다시 시도" }).click();
+    await failedRow.getByRole("button", { name: "다시 시도" }).click();
     await page.waitForFunction(() => (window.__TEST_STATE__.retryCalls?.length || 0) === 1);
-    expect(await strip.isHidden(), "failed turn strip must hide after retry");
+    expect(await strip.isHidden(), "no failed turn strip after a retry that answered");
     const retryCall = await page.evaluate(() => window.__TEST_STATE__.retryCalls[0]);
     expect(retryCall.hand === "person" && retryCall.trigger_seq === 1, "bots_retry_turn must require person hand and pass trigger_seq");
 
@@ -7042,7 +7041,12 @@ async function checkBotsV2Slice3(page, baseUrl) {
     await page.waitForFunction(() => (window.__TEST_STATE__.retryCalls?.length || 0) === 2);
 
     // Failed-turn row's "다시 시도" button disables while channel is locked and re-enables when unlocked
-    const failedRowRetry = page.locator('#transcript-items .bots-msg[data-seq="9201"] button:has-text("다시 시도")');
+    const lateFailure = Date.now() + 20;
+    await page.evaluate((seq) => window.__TEST_STATE__.deltaListener({
+      kind: "turn_failed", channel_id: "ch-main", bot_id: "bot-research", mood: "failed", error_kind: "timed_out", trigger_seq: 3,
+      message: { seq, channel_id: "ch-main", sender_id: "bot-research", kind: "turn_failed", text: "run", reply_to_seq: 3, created_at_ms: seq },
+    }), lateFailure);
+    const failedRowRetry = page.locator(`#transcript-items .bots-msg[data-seq="${lateFailure}"] button:has-text("다시 시도")`);
     await failedRowRetry.waitFor();
     expect(await failedRowRetry.isEnabled(), "failed row retry starts enabled when channel is idle");
     await page.evaluate(() => { window.__TEST_STATE__.holdSendForBot = "bot-research"; });
@@ -8674,6 +8678,202 @@ async function checkBots210Fixes(page, baseUrl) {
     await page.locator(`.bots-channel-btn[data-channel-id="${channelId}"]`).click();
     await page.locator(`.bots-channel-btn[data-channel-id="${channelId}"][aria-current="true"]`).waitFor();
   };
+
+  const row = (seq) => page.locator(`#transcript-items .bots-msg[data-seq="${seq}"]`);
+  const line = (seq, sender_id, kind, text, reply_to_seq = null) => (
+    { seq, channel_id: "ch-main", sender_id, kind, text, reply_to_seq, created_at_ms: Date.now() - 60_000 + seq });
+  const reopen = async (rows) => {
+    await page.evaluate((kept) => sessionStorage.setItem("bots_v3_channel_messages", JSON.stringify({ "ch-main": kept })), rows);
+    await page.reload({ waitUntil: "networkidle" });
+    await page.waitForFunction(() => window.__BOTS_DEBUG__, null, { timeout: slow(3000) });
+    await row(rows.at(-1).seq).waitFor();
+    await frames();
+  };
+  const shoot = async (name) => {
+    for (const theme of ["light", "dark"]) {
+      await page.evaluate((now) => { document.documentElement.dataset.theme = now; }, theme);
+      await page.screenshot({ path: join(SCREENSHOT_DIR, `${name}-${theme}-ko.png`), animations: "disabled" });
+    }
+  };
+
+  /* A person's message is never left alone: the room keeps why its turn failed, and the page says so when the turn
+   * left nothing at all — the app closed on it. Each has one Retry, and it asks for that message again. */
+  await stageB2Case(page, baseUrl, "a message with no answer says why, or that none came, with one Retry", async () => {
+    const composer = page.locator("#composer-input");
+    const send = page.locator("#btn-send");
+    const strip = page.locator("#failed-turn-strip");
+    const retryIn = (place) => place.getByRole("button", { name: "다시 시도", exact: true });
+    const mood = async (word) => {
+      await page.evaluate((now) => window.__TEST_STATE__.deltaListener({ kind: "bot_mood", bot_id: "bot-research", channel_id: "ch-main", mood: now }), word);
+      await frames();
+    };
+    const retried = async (count) => {
+      await page.waitForFunction((want) => (window.__TEST_STATE__.retryCalls?.length || 0) === want, count);
+      return page.evaluate(() => window.__TEST_STATE__.retryCalls.at(-1));
+    };
+    try {
+      // The app closed on the last message. The earlier one with no answer was left behind by the person, who went on.
+      await reopen([
+        line(1, "person", "human", "답 없이 지나간 질문"), line(2, "person", "human", "다음 질문"),
+        line(3, "bot-research", "bot", "다음 답", 2), line(4, "person", "human", "앱이 꺼져 답을 못 받은 질문"),
+      ]);
+      await shoot("bots-no-reply");
+      expect(await strip.isVisible() && (await strip.textContent()).includes("마지막 메시지에 답이 없습니다."),
+        `a last message with no answer must say so when the window opens again: ${JSON.stringify(await strip.textContent())}`);
+      const was = page.viewportSize();
+      await page.setViewportSize({ width: 320, height: 640 });
+      const worn = await strip.evaluate((node) => {
+        const border = (tone) => { node.dataset.tone = tone; return getComputedStyle(node).borderTopColor; };
+        const tone = node.dataset.tone;
+        const [halt, quiet] = [border("halt"), border("quiet")];
+        const box = node.getBoundingClientRect();
+        return { tone, halt, quiet, fits: box.left >= 0 && box.right <= innerWidth && node.scrollWidth <= node.clientWidth };
+      });
+      await page.setViewportSize(was);
+      expect(worn.tone === "quiet" && worn.quiet !== worn.halt, `and not in a failure's colour: nobody knows of one: ${JSON.stringify(worn)}`);
+      expect(worn.fits, `and it fits a 320px window: ${JSON.stringify(worn)}`);
+      await mood("working");
+      expect(await strip.isHidden(), "a message whose bot is at work is not unanswered");
+      await mood("idle");
+      await composer.fill("이어서 쓰는 말");
+      await mood("idle");
+      expect(await strip.isHidden(), "a person already writing the next message is not told of the last one");
+      await composer.fill("");
+      await mood("idle");
+      await retryIn(strip).click();
+      const asked = await retried(1);
+      expect(asked.trigger_seq === 4 && asked.bot_id === "bot-research" && asked.hand === "person",
+        `its Retry asks for that message, not the earlier one: ${JSON.stringify(asked)}`);
+      await strip.waitFor({ state: "hidden" });
+
+      // A failure the room kept: its line says the closest reason this window heard, and no second Retry stands below.
+      const seq = Date.now() + 10_000;
+      await page.evaluate((human) => Object.assign(window.__TEST_STATE__, {
+        emitHumanDeltaOnSend: human, emitTurnFailedOnSend: true, failedLineOnSend: { text: "run", error_kind: "rate_limited" }, nextSendError: "execution_failed",
+      }), seq);
+      await composer.fill("한도에 걸린 질문");
+      await send.click();
+      await row(seq + 1).waitFor();
+      await page.locator("#btn-send:not([disabled])").waitFor();
+      await frames();
+      expect(await strip.isHidden() && await retryIn(row(seq + 1)).count() === 1, "a failure with a line of its own has one Retry, on that line");
+      const why = async () => (await row(seq + 1).textContent()).includes("요청 한도에 도달했습니다.");
+      expect(await why(), `and says why: ${JSON.stringify(await row(seq + 1).textContent())}`);
+      await page.evaluate((kept) => { (window.__TEST_STATE__.channelMessages ??= {})["ch-main"] = kept; },
+        [line(seq, "person", "human", "한도에 걸린 질문"), line(seq + 1, "bot-research", "turn_failed", "run", seq)]);
+      await switchRoom("ch-design");
+      await switchRoom("ch-main");
+      await row(seq + 1).waitFor();
+      await frames();
+      expect(await why() && await strip.isHidden(), `the same reason stands when the person comes back to the room: ${JSON.stringify(await row(seq + 1).textContent())}`);
+
+      // Opened again, the line is still there; once a try after it is answered it offers no Retry.
+      await reopen([line(10, "person", "human", "실패한 질문"), line(11, "bot-research", "turn_failed", "run", 10)]);
+      await shoot("bots-kept-failure");
+      expect(await strip.isHidden() && (await row(11).textContent()).includes("이 차례는 답 없이 끝났습니다."),
+        `a failed turn is still told after the window opens again: ${JSON.stringify(await row(11).textContent())}`);
+      await retryIn(row(11)).click();
+      expect((await retried(1)).trigger_seq === 10, "the line's Retry asks for the message it answers");
+      await page.locator("#transcript-items .bots-msg-bot").last().waitFor();
+      await frames();
+      expect(await retryIn(row(11)).count() === 0, "a failure tried again and answered offers no Retry");
+
+      await reopen([line(20, "person", "human", "물어볼 것이 있던 일"), line(21, "bot-research", "turn_failed", "unanswered", 20)]);
+      expect((await row(21).textContent()).includes("봇이 묻고 기다렸지만 답이 없어 이 차례를 멈췄습니다."),
+        `a card nobody answered is not told as a bot that did not run: ${JSON.stringify(await row(21).textContent())}`);
+
+      // The person's own Stop is no news to them.
+      const stopped = Date.now() + 20_000;
+      await page.evaluate((human) => Object.assign(window.__TEST_STATE__, {
+        emitHumanDeltaOnSend: human, sendStreamOnly: true, sendStreamMood: "working",
+      }), stopped);
+      await composer.fill("멈출 질문");
+      await send.click();
+      await row(stopped).waitFor();
+      await page.click("#btn-stop-turn");
+      await page.locator("#btn-send:not([disabled])").waitFor();
+      await frames();
+      expect(await strip.isHidden(), "a turn the person stopped is not said to them again");
+    } finally {
+      await page.evaluate(() => sessionStorage.removeItem("bots_v3_channel_messages"));
+    }
+  }, "&v3-phase1");
+
+  /* A bot allowed to act on its own asks nobody first, so its answer carries what it did, as its CLI reported it:
+   * counted on the line under the reply, and named when the person opens that line. A turn that ended with no answer
+   * says it on the line that says so: Retry would do it again. */
+  await stageB2Case(page, baseUrl, "a reply says what its turn did, and names it when opened", async () => {
+    const work = {
+      files: { count: 2, shown: ["ui/bots/bots.js", "<b>notes</b>.md"] },
+      commands: { count: 22, shown: [`cargo test ${"--package=acme-core".repeat(12)}`, ...Array.from({ length: 19 }, (_, n) => `echo ${n + 1}`)] },
+      looked: { count: 1, shown: ["ui/bots/bots.css"] },
+      failed: { count: 1, shown: ["rm -rf build"] },
+    };
+    try {
+      await reopen([
+        line(1, "person", "human", "고쳐 주세요"),
+        { ...line(2, "bot-research", "bot", "고치고 시험했습니다.", 1), metrics: { duration_ms: 41_200, model: "gpt-6.2-sol", output_tokens: 794, work } },
+        line(3, "person", "human", "고맙습니다"),
+        { ...line(4, "bot-research", "bot", "언제든지요.", 3), metrics: { duration_ms: 1500, model: "gpt-6.2-sol" } },
+        line(5, "person", "human", "이제 올려 주세요"),
+        { ...line(6, "bot-research", "turn_failed", "run", 5), metrics: { duration_ms: 0, work: { commands: { count: 2, shown: ["just build", "just upload"] } } } },
+      ]);
+      const told = row(2).locator(".bots-msg-meta details");
+      const said = await told.locator("summary").innerText();
+      expect(said === "41.2s · gpt-6.2-sol · 변경된 파일 2개 · 명령 22개 실행 · 읽기·검색 1번 · 실패·거절 1개",
+        `the line under a reply counts what its turn did: ${JSON.stringify(said)}`);
+      const readings = await told.locator(".bots-msg-metrics").textContent();
+      expect(readings === "41.2s · gpt-6.2-sol", `only its time and model are set as readings, the counts are words: ${JSON.stringify(readings)}`);
+      const bare = await row(4).locator(".bots-msg-meta").evaluate((meta) => [meta.querySelector(".bots-msg-metrics").textContent, meta.querySelectorAll("details").length]);
+      expect(bare[0] === "1.5s · gpt-6.2-sol" && bare[1] === 0, `a reply that only answered says nothing more: ${JSON.stringify(bare)}`);
+      const was = page.viewportSize();
+      const sizes = [was, { width: 800, height: 640 }, { width: 320, height: 640 }];
+      for (const size of sizes) {
+        await page.setViewportSize(size);
+        await frames();
+        const under = await told.evaluate((node) => Math.max(...[...node.parentElement.children].map((one) => one.getBoundingClientRect().top)) - node.getBoundingClientRect().bottom);
+        expect(under < 0, `its unseen buttons take no empty row under it in a ${size.width}px window: ${under}`);
+      }
+      await page.setViewportSize(was);
+      const cut = row(6).locator("details");
+      expect((await cut.locator("summary").innerText()) === "명령 2개 실행" && !(await cut.innerText()).includes("just upload"),
+        `a turn with no answer says what it had done: ${JSON.stringify(await cut.innerText())}`);
+      await cut.locator("summary").press("Enter");
+      await shoot("bots-did");
+      const opened = await cut.innerText();
+      expect(opened.includes("just upload") && opened.split("명령 2개 실행").length === 2, `and names it when opened, its one kind once: ${JSON.stringify(opened)}`);
+      await told.locator("summary").press("Enter");
+      await frames();
+      const named = await told.locator("dl").evaluate((list) => [...list.children].map((one) => `${one.tagName} ${one.textContent}`));
+      const wants = (words, list, rest = []) => [`DT ${words}`, ...list.shown.map((what) => `DD ${what}`), ...rest];
+      expect(JSON.stringify(named) === JSON.stringify([
+        ...wants("변경된 파일 2개", work.files), ...wants("명령 22개 실행", work.commands, ["DD 외 2개"]),
+        ...wants("읽기·검색 1번", work.looked), ...wants("실패·거절 1개", work.failed),
+      ]), `opened, it names each call as words, never as markup: ${JSON.stringify(named)}`);
+      await row(2).evaluate((node) => node.scrollIntoView({ block: "start" }));
+      await frames();
+      await shoot("bots-did-opened");
+      for (const size of sizes) {
+        await page.setViewportSize(size);
+        await frames();
+        const laid = await told.evaluate((node) => {
+          const list = node.querySelector("dl");
+          const mine = node.closest(".bots-msg");
+          const next = mine.nextElementSibling;
+          return {
+            over: Math.max(0, ...[...list.children].map((one) => one.scrollWidth - one.clientWidth), list.getBoundingClientRect().right - innerWidth),
+            gap: next.getBoundingClientRect().top - mine.getBoundingClientRect().bottom,
+            ring: list.getBoundingClientRect().top - node.querySelector("summary").getBoundingClientRect().bottom,
+          };
+        });
+        expect(laid.over <= 0 && laid.gap >= -0.5 && laid.ring >= 3.5,
+          `and stays inside a ${size.width}px window, clear of the next message and of the focus ring: ${JSON.stringify(laid)}`);
+      }
+      await page.setViewportSize(was);
+    } finally {
+      await page.evaluate(() => sessionStorage.removeItem("bots_v3_channel_messages"));
+    }
+  }, "&v3-phase1");
 
   const attachFileAndVault = async (vaultSlug, pickedFile) => {
     if (pickedFile) {
@@ -10491,8 +10691,10 @@ async function main() {
             if (state.emitHumanDeltaOnSend != null) {
               const seq = state.emitHumanDeltaOnSend;
               const emitFail = Boolean(state.emitTurnFailedOnSend);
+              const keptLine = state.failedLineOnSend;
               state.emitHumanDeltaOnSend = null;
               state.emitTurnFailedOnSend = false;
+              state.failedLineOnSend = null;
               state.deltaListener?.({
                 kind: "human_message",
                 bot_id: args.bot_id,
@@ -10513,8 +10715,19 @@ async function main() {
                   bot_id: args.bot_id,
                   channel_id: args.channel_id,
                   mood: "failed",
-                  error_kind: "execution_failed",
+                  error_kind: keptLine?.error_kind ?? "execution_failed",
                   trigger_seq: seq,
+                  ...(keptLine ? {
+                    message: {
+                      seq: seq + 1,
+                      channel_id: args.channel_id,
+                      sender_id: args.bot_id,
+                      kind: "turn_failed",
+                      text: keptLine.text,
+                      reply_to_seq: seq,
+                      created_at_ms: Date.now(),
+                    },
+                  } : {}),
                 });
               }
             }
@@ -12039,7 +12252,7 @@ async function main() {
         const rows = [...document.querySelectorAll(".bots-msg-text")].map((node) => node.textContent);
         return (
           rows.includes("이 차례는 돌지 않았습니다. 봇에 묶인 계정이 지금 쓰는 계정으로 확인되지 않았습니다.") &&
-          rows.includes("이 차례는 돌지 않았습니다. 봇의 CLI가 시작하지 못했거나 답하지 않았습니다.") &&
+          rows.includes("이 차례는 답 없이 끝났습니다. 봇이 시작하지 못했거나 도중에 멈췄습니다.") &&
           !rows.some((row) => row.includes("person.private@example.org"))
         );
       },

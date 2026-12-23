@@ -11,6 +11,7 @@ pub mod model;
 pub mod relay;
 pub mod room;
 pub mod routine;
+pub mod work;
 pub mod zo_isolation;
 
 pub use memory::{
@@ -47,6 +48,7 @@ pub use routine::{
     FATIGUE_FAILURE_LIMIT, MAX_ACTIVE_ROUTINES, MAX_ROUTINES_TOTAL, MIN_INTERVAL_MS, RoutineRecord,
     RoutineScheduler, RoutineSpec, RoutineTickAction,
 };
+pub use work::{BotTurnWork, BotWorkList};
 
 /// On-disk schema version for `bots/registry.json`.
 pub const SCHEMA_VERSION: u32 = 1;

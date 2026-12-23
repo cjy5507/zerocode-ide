@@ -5,7 +5,7 @@ use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
 
-use super::{BotsError, SCHEMA_VERSION, zo_isolation};
+use super::{BotTurnWork, BotsError, SCHEMA_VERSION, zo_isolation};
 
 /// Maximum bots permitted in a single workspace/user `BotRegistry`.
 pub const MAX_BOTS: usize = 64;
@@ -413,8 +413,8 @@ pub enum ChannelMessageKind {
     Clarification,
     Addition,
     SystemHandoff,
-    /// A collaboration turn that did not run: its text is why — its fixed
-    /// reason's word ([`TurnFailure::word`]) — not the bot's words.
+    /// A turn that did not run: its text is why — its fixed reason's word
+    /// ([`TurnFailure::word`]) — not the bot's words.
     TurnFailed,
     /// A member that had nothing new to add in an extra round of a room's
     /// discussion. It keeps no words: the window says who stood aside.
@@ -453,6 +453,8 @@ pub enum TurnFailure {
     MemberBusy,
     /// An independent lookup could not be run with the required restrictions.
     ResearchUnavailable,
+    /// The person did not answer the bot's question or approval in time.
+    Unanswered,
     /// The account the bot is bound to was not confirmed as the one its CLI
     /// would run as.
     Account,
@@ -470,6 +472,7 @@ impl TurnFailure {
             Self::InvalidPlan => "invalid_plan",
             Self::MemberBusy => "member_busy",
             Self::ResearchUnavailable => "research_unavailable",
+            Self::Unanswered => "unanswered",
             Self::Account => "account",
             Self::Run => "run",
         }
@@ -486,6 +489,7 @@ impl TurnFailure {
             Self::InvalidPlan,
             Self::MemberBusy,
             Self::ResearchUnavailable,
+            Self::Unanswered,
             Self::Account,
         ]
         .into_iter()
@@ -599,6 +603,7 @@ pub enum BotTurnErrorKind {
     ImageUnsupported,
     AttachmentAccess,
     InvalidPlan,
+    Unanswered,
     AuthRequired,
     RateLimited,
     CliMissing,
@@ -719,7 +724,7 @@ pub struct BotMessageAttachmentMeta {
     pub retry_fingerprint: Option<String>,
 }
 
-/// Timing and token metrics recorded for a completed Bot turn.
+/// Timing, tokens and work recorded for a completed Bot turn.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BotTurnMetrics {
     pub duration_ms: u64,
@@ -733,6 +738,10 @@ pub struct BotTurnMetrics {
     pub output_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cached_tokens: Option<u64>,
+    /// What the turn did beside answering. Absent when it did nothing else, and
+    /// on a road that reports no calls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work: Option<BotTurnWork>,
 }
 
 /// Compact workspace snapshot surfaced alongside a Bot channel header.
@@ -909,6 +918,7 @@ mod tests {
             TurnFailure::AttachmentAccess,
             TurnFailure::ImageUnsupported,
             TurnFailure::InvalidPlan,
+            TurnFailure::Unanswered,
         ] {
             assert_eq!(
                 serde_json::to_string(&failure).expect("serialize"),
@@ -1394,6 +1404,7 @@ mod tests {
                 input_tokens: Some(120),
                 output_tokens: Some(45),
                 cached_tokens: Some(80),
+                work: None,
             }),
             attachments: Some(vec![BotMessageAttachmentMeta {
                 display_path: "/Users/dev/acme/src/lib.rs".to_string(),

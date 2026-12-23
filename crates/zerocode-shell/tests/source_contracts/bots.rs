@@ -220,8 +220,9 @@ fn bots_human_queue_exposes_controls_and_snapshots() {
     let drain = block_after(&code, "fn drain_human_queue(");
     assert!(
         drain.contains("queued_human_seq: Some(&mut saved_human_seq),")
-            && drain.contains("reply_to_seq: saved_human_seq,")
-            && !drain.contains("reply_to_seq: None,"),
+            && drain.contains(
+                "tell_failed_turn(app, state, channel_id, &bot.id, saved_human_seq, error);"
+            ),
         "drain_human_queue must propagate the committed human seq into queued failure reply_to_seq"
     );
 }
@@ -587,21 +588,64 @@ fn a_stopped_turn_keeps_nothing_asks_no_peer_and_starts_nothing_queued() {
         "the stop is told apart before the reply is kept and before a chain starts"
     );
 
-    for (body, what) in [
-        (block_after(&code, "fn drain_human_queue("), "a queued turn"),
-        (block_after(&code, "fn run_relay_hops("), "a relay hop"),
+    for (body, says, what) in [
+        (
+            block_after(&code, "fn drain_human_queue("),
+            "tell_failed_turn(",
+            "a queued turn",
+        ),
+        (
+            block_after(&code, "fn bots_retry_turn("),
+            "tell_failed_turn(",
+            "a retry",
+        ),
+        (
+            block_after(&code, "fn run_relay_hops("),
+            "failed_turn_line(",
+            "a relay hop",
+        ),
     ] {
         let stopped = body
             .find("error.is_cancelled()")
             .unwrap_or_else(|| panic!("{what} never tells a Stop from a failure"));
         let failed = body
-            .find("failed_turn_line(")
+            .find(says)
             .unwrap_or_else(|| panic!("{what} no longer says why a turn did not run"));
         assert!(
             stopped < failed,
             "{what} says a stopped turn failed in the room"
         );
     }
+    // Whatever the person pressed calls them back at its end, answered or not.
+    for (ends, calls) in [
+        ("fn send_message_turn(", 1),
+        ("fn drain_human_queue(", 1),
+        ("fn bots_retry_turn(", 2),
+    ] {
+        assert_eq!(
+            block_after(&code, ends)
+                .matches("call_person_back(")
+                .count(),
+            calls,
+            "`{ends}` ends without calling the person back"
+        );
+    }
+    // The person's own message keeps why it got no answer, by every way one fails.
+    assert!(
+        human
+            .matches("tell_failed_turn(app,state,channel_id,&bot.id,trigger,&muterror);")
+            .count()
+            == 2
+            && !human.contains("BotDeltaEvent::new(\"turn_failed\")"),
+        "a person's turn fails with nothing left in the room to say so"
+    );
+    // A queued send asks again after its turn did, for the failures that came before one.
+    assert!(
+        squash(block_after(&code, "fn tell_failed_turn(")).contains(
+            "ifstd::mem::replace(&muterror.told,true){return;}letmessage=keep_failed_turn("
+        ),
+        "a queued message whose turn failed after doing something keeps two lines of it"
+    );
     let routines = squash(block_after(&code, "fn spawn_bots_routine_loop("));
     assert!(
         routines.contains("Some(Err(error))iferror.is_cancelled()=>{}"),

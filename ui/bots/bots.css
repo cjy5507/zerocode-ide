@@ -3435,6 +3435,15 @@ h3.bots-md-h {
   display: none;
 }
 
+/* No reply came, and nothing the room knows of failed. */
+.bots-failed-turn-strip[data-tone="quiet"] {
+  border-color: var(--edge-rule);
+}
+
+.bots-failed-turn-strip[data-tone="quiet"] strong {
+  color: var(--ink-chalk);
+}
+
 .bots-failed-turn-copy {
   display: flex;
   flex-direction: column;
@@ -3460,6 +3469,21 @@ h3.bots-md-h {
   font: var(--type-label-12);
 }
 
+/* The buttons after a record are unseen until the row is pointed at: a long
+ * one wraps beside them, and leaves them no empty row of their own. */
+.bots-msg-meta:has(> details) {
+  flex-wrap: nowrap;
+  align-items: flex-start;
+}
+
+.bots-msg-meta > details {
+  min-width: 0;
+}
+
+.bots-msg-meta > details ~ * {
+  flex: none;
+}
+
 /* On a wide transcript the name, time and actions can share a row. Keep the
  * narrow layout in reading order, with diagnostics after the reply. */
 @container (width > 40rem) {
@@ -3475,10 +3499,32 @@ h3.bots-md-h {
   .bots-msg-bot.is-first :is(.bots-msg-meta, .bots-msg-actions) {
     margin-top: 0;
   }
+  /* Opened, the record is a list: it takes a row of its own. */
+  .bots-msg-bot.is-first .bots-msg-meta:has(details[open]) {
+    flex-basis: 100%;
+  }
 }
 
 .bots-msg-metrics {
   color: var(--ink-label);
+  font: var(--type-label-12-mono);
+}
+
+/* The room above is the summary's focus ring. */
+.bots-msg-did {
+  margin: var(--space-1) 0;
+  text-align: start;
+}
+
+/* One kind alone: the line that opened has just named it. */
+.bots-msg-did dt:only-of-type {
+  display: none;
+}
+
+.bots-msg-did dd {
+  margin: 0;
+  padding-inline-start: var(--space-3);
+  overflow-wrap: anywhere;
   font: var(--type-label-12-mono);
 }
 
