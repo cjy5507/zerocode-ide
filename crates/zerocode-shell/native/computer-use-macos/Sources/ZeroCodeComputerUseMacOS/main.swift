@@ -597,6 +597,8 @@ final class Provider {
     private struct PressApproval {
         let token: String
         let target: PressCertainty.Target<AXUIElement>
+        /// All the words the person was asked about it by.
+        let asked: String
         let method: String
         let agent: String?
         let createdAt: Date
@@ -1092,7 +1094,7 @@ final class Provider {
                   let kind = confirmKind(of: target, words: words) {
             let message = "\(kind): \(target)"
             if let checked = context.checkedPress {
-                let approval = PressApproval(token: UUID().uuidString, target: checked,
+                let approval = PressApproval(token: UUID().uuidString, target: checked, asked: target,
                                              method: method, agent: context.agent, createdAt: Date())
                 cacheLock.lock()
                 while let oldest = pressApprovals.first,
@@ -11338,14 +11340,21 @@ func faceLabelAtPoint(_ point: CGPoint, in pid: pid_t? = nil) -> String? {
         around = next
         shown = faceLabel(next)
     }
-    return pressWords(hit, shown: shown)
+    return pressWords(hit, shown: shown, named: false)
 }
 
 /// What a press on `hit` is asked about by: what it shows, and the words of
 /// the control the press goes to (`ConfirmationTarget.pressLabels`).
-private func pressWords(_ hit: AXUIElement, shown: String?) -> String? {
-    ConfirmationTarget.pressLabels(hit: hit, shown: shown, read: pressFace, parent: axParent,
+private func pressWords(_ hit: AXUIElement, shown: String?, named: Bool = true) -> String? {
+    ConfirmationTarget.pressLabels(hit: hit, shown: shown, named: named, read: pressFace, parent: axParent,
                                    children: { copyArray($0, kAXChildrenAttribute as String) ?? [] })
+}
+
+/// What a key that presses `element` is asked about by: all the words of a
+/// control that takes a press, and of a field, which takes none, its own name.
+private func keyWords(_ element: AXUIElement) -> String? {
+    let shown = faceLabel(element)
+    return pressFace(element).presses ? pressWords(element, shown: shown) : shown
 }
 
 private func axParent(_ element: AXUIElement) -> AXUIElement? { copyElement(element, kAXParentAttribute as String) }
@@ -11368,7 +11377,7 @@ private func keyPressLabels(_ chord: String, focused: AXUIElement?, window: AXUI
     ConfirmationTarget.keyLabels(chord, focused: focused, window: window,
                                  role: { stringAttribute($0, kAXRoleAttribute as String) },
                                  button: { copyElement($0, kAXDefaultButtonAttribute as String) },
-                                 label: { faceLabel($0) })
+                                 label: keyWords)
 }
 
 /// The same for a key posted to `pid`'s process alone — a reflex run's key
@@ -11401,9 +11410,11 @@ extension Provider {
             throw pressRefusal(.targetChanged)
         }
         // Re-run the read even when no shortcut matches. A vanished item
-        // cannot redeem the approval by falling back to a window key.
-        _ = try confirmTarget(method: method, params: params, snapshot: snapshot, shortcut: shortcut)
-        guard approval.target.matches(RequestContext.current.checkedPress, same: { CFEqual($0, $1) }) else {
+        // cannot redeem the approval by falling back to a window key, nor can
+        // one that says another thing than it was asked about by: a price may
+        // have changed while the question stood.
+        let asked = try confirmTarget(method: method, params: params, snapshot: snapshot, shortcut: shortcut)
+        guard asked == approval.asked, approval.target.matches(RequestContext.current.checkedPress, same: { CFEqual($0, $1) }) else {
             throw pressRefusal(.targetChanged)
         }
     }
@@ -11438,7 +11449,7 @@ extension Provider {
                 if requireAnswer { throw PressCertainty.Refusal.targetChanged }
             }
         }
-        let fired = button.flatMap { faceLabel($0) }
+        let fired = button.flatMap(keyWords)
         if requireAnswer, button != nil, fired == nil { throw PressCertainty.Refusal.targetChanged }
         return (ConfirmationTarget.secondaryActionLabels(action: action, label: faceLabel(item), defaultButton: fired), button)
     }

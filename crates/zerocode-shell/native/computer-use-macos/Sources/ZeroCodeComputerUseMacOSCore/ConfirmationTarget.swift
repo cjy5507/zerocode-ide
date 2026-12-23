@@ -76,7 +76,8 @@ public enum ConfirmationTarget {
     }
 
     /// The most elements a control holds; one that holds more is an area
-    /// things are pressed in.
+    /// things are pressed in - unless it is a button, a link, or what the press
+    /// itself names, which is read from its end up to here.
     static let mostInAControl = 24
 
     /// What a press at a point is read as, a line each: what was hit says for
@@ -85,29 +86,35 @@ public enum ConfirmationTarget {
     /// one link says nothing of the paying (2026-12-23). A control is read by
     /// what it says for itself, else by its title, else by the texts in it; what
     /// a control inside it is called is that one's own, and is left out. A page,
-    /// a window and a larger area are no control.
+    /// a window and a larger area are no control. `named`: the press names `hit`
+    /// itself, by its number or its words, rather than a point in it.
     public static func pressLabels<Element>(
-        hit: Element, shown: String?, read: (Element) -> Face, parent: (Element) -> Element?, children: (Element) -> [Element]
+        hit: Element, shown: String?, named: Bool = false,
+        read: (Element) -> Face, parent: (Element) -> Element?, children: (Element) -> [Element]
     ) -> String? {
         var lines = [shown].compactMap { $0 }
-        for word in controlWords(from: hit, read, parent, children) where !word.isEmpty && !lines.contains(word) { lines.append(word) }
+        for word in controlWords(from: hit, named: named, read, parent, children) where !word.isEmpty && !lines.contains(word) { lines.append(word) }
         return lines.isEmpty ? nil : lines.joined(separator: "\n")
     }
 
     private static func controlWords<Element>(
-        from hit: Element, _ read: (Element) -> Face, _ parent: (Element) -> Element?, _ children: (Element) -> [Element]
+        from hit: Element, named: Bool, _ read: (Element) -> Face, _ parent: (Element) -> Element?, _ children: (Element) -> [Element]
     ) -> [String] {
         var next: Element? = hit
-        for _ in 0..<5 {
+        for step in 0..<5 {
             guard let element = next else { return [] }
             let face = read(element)
             if ["AXWebArea", "AXScrollArea", "AXWindow", "AXApplication"].contains(face.role) { return [] }
             if face.presses {
                 if let says = face.says { return [says] }
+                let itself = (named && step == 0) || BackgroundInput.pressableRoles.contains(face.role)
                 var title = face.title, texts: [String] = [], left = children(element), seen = 0
                 while let inside = left.popLast() {
                     seen += 1
-                    if seen > mostInAControl { return [] }
+                    if seen > mostInAControl {
+                        guard itself else { return [] }
+                        break
+                    }
                     let face = read(inside), word = face.says ?? face.title
                     if face.presses {
                         if let word { title = title?.replacingOccurrences(of: word, with: "") }
