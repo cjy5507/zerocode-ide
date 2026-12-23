@@ -254,7 +254,7 @@ fn config_reads_and_writes_supported_values() {
     std::fs::create_dir_all(cwd.join(".zo")).expect("cwd dir");
     std::fs::write(
         home.join(".zo").join("settings.json"),
-        r#"{"verbose":false}"#,
+        r#"{"autoCompactEnabled":false}"#,
     )
     .expect("write global settings");
 
@@ -265,7 +265,8 @@ fn config_reads_and_writes_supported_values() {
     std::env::remove_var("ZO_CONFIG_HOME");
     std::env::set_current_dir(&cwd).expect("set cwd");
 
-    let get = run_tool("Config", &json!({"setting": "verbose"})).expect("get config");
+    let get =
+        run_tool("Config", &json!({"setting": "autoCompactEnabled"})).expect("get config");
     let get_output: serde_json::Value = serde_json::from_str(&get).expect("json");
     assert_eq!(get_output["value"], false);
 

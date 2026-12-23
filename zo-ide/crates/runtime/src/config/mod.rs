@@ -7,7 +7,6 @@ mod repository_narrows;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{Display, Formatter};
-use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -39,8 +38,8 @@ use self::parsers::{
     merge_mcp_servers, optional_string_map, parse_json_object_contents,
     parse_optional_hooks_config, parse_optional_model, parse_optional_oauth_config,
     parse_optional_permission_mode, parse_optional_permission_rules, parse_optional_plugin_config,
-    parse_optional_review_config, parse_optional_sandbox_config, parse_optional_ship_config,
-    parse_trusted_mcp_server_names, read_optional_json_object, validate_optional_hooks_config,
+    parse_optional_sandbox_config, parse_trusted_mcp_server_names, read_optional_json_object,
+    validate_optional_hooks_config,
 };
 
 /// Schema name advertised by generated settings files.
@@ -94,38 +93,6 @@ pub struct RuntimePluginConfig {
     registry_path: Option<String>,
 }
 
-/// Parsed review-related settings extracted from runtime config.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RuntimeReviewConfig {
-    auto_after_edits: Option<NonZeroU32>,
-}
-
-impl Default for RuntimeReviewConfig {
-    fn default() -> Self {
-        Self::new(Some(1))
-    }
-}
-
-/// Trusted user-configured commands used by `/ship`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RuntimeShipConfig {
-    gates: Vec<String>,
-    deploy: Option<String>,
-}
-
-impl Default for RuntimeShipConfig {
-    fn default() -> Self {
-        Self {
-            gates: vec![
-                "cargo test --workspace --locked".to_string(),
-                "cargo clippy --workspace --all-targets --locked -- -D warnings".to_string(),
-                "git diff --check".to_string(),
-            ],
-            deploy: None,
-        }
-    }
-}
-
 /// Parsed `secondBrain` settings: where the vault is and whether a session may
 /// write what it learned back into it.
 ///
@@ -170,8 +137,6 @@ impl RuntimeSecondBrainConfig {
 pub struct RuntimeFeatureConfig {
     hooks: RuntimeHookConfig,
     plugins: RuntimePluginConfig,
-    review: RuntimeReviewConfig,
-    ship: RuntimeShipConfig,
     mcp: McpConfigCollection,
     lsp: LspConfigCollection,
     oauth: Option<OAuthConfig>,
@@ -207,15 +172,6 @@ pub struct RuntimeFeatureConfig {
     /// t-104888). Defaults on; only a person's own settings turn it off — a
     /// repository's `.zo/settings.json` cannot.
     desk_guard: bool,
-    checkpoint_durable: bool,
-    /// Settings `tui.inlineMode`: render the interactive TUI in the primary
-    /// screen and emit settled transcript content into native scrollback.
-    ///
-    /// Three-state on purpose. Inline is now the default presentation, so an
-    /// absent key (`None`) must mean "take the default" rather than "the user
-    /// asked for fullscreen" — while an explicit `false` from someone who set
-    /// it back when fullscreen was the default still pins fullscreen.
-    tui_inline_mode: Option<bool>,
     /// Settings `secondBrain`: the knowledge vault zo consults and adds to.
     second_brain: RuntimeSecondBrainConfig,
     /// What the workspace's `.zo/settings.local.json` said that went unused
@@ -238,8 +194,6 @@ impl Default for RuntimeFeatureConfig {
         Self {
             hooks: RuntimeHookConfig::default(),
             plugins: RuntimePluginConfig::default(),
-            review: RuntimeReviewConfig::default(),
-            ship: RuntimeShipConfig::default(),
             mcp: McpConfigCollection::default(),
             lsp: LspConfigCollection::default(),
             oauth: None,
@@ -254,8 +208,6 @@ impl Default for RuntimeFeatureConfig {
             auto_memory_enabled: true,
             spec_literal_autopatch_enabled: false,
             desk_guard: true,
-            checkpoint_durable: false,
-            tui_inline_mode: None,
             second_brain: RuntimeSecondBrainConfig::default(),
             unowned_local_settings: Vec::new(),
             always_allow_for_the_session_only: false,
@@ -1193,8 +1145,6 @@ impl ConfigLoader {
         let feature_config = RuntimeFeatureConfig {
             hooks: parse_optional_hooks_config(&merged_value)?.with_disabled_all(disable_all_hooks),
             plugins: parse_optional_plugin_config(&merged_value)?,
-            review: parse_optional_review_config(&merged_value)?,
-            ship: parse_optional_ship_config(&merged_value)?,
             mcp: McpConfigCollection {
                 servers: mcp_servers,
                 untrusted: untrusted_project_mcp,
@@ -1217,8 +1167,6 @@ impl ConfigLoader {
                 "specLiteralAutopatchEnabled",
             )?,
             desk_guard: parse_enabled_flag(&merged_value, DESK_GUARD_KEY)?,
-            checkpoint_durable: parse_checkpoint_durable(&merged_value)?,
-            tui_inline_mode: parse_tui_inline_mode(&merged_value)?,
             second_brain: parse_second_brain_config(&merged_value)?,
             unowned_local_settings,
             always_allow_for_the_session_only,
@@ -2551,53 +2499,6 @@ fn parse_opt_in_flag(root: &JsonValue, key: &str) -> Result<bool, ConfigError> {
     })
 }
 
-fn parse_checkpoint_durable(root: &JsonValue) -> Result<bool, ConfigError> {
-    let Some(root) = root.as_object() else {
-        return Ok(false);
-    };
-    let Some(checkpoint) = root.get("checkpoint") else {
-        return Ok(false);
-    };
-    let Some(checkpoint) = checkpoint.as_object() else {
-        return Err(ConfigError::Parse(
-            "merged settings.checkpoint: field checkpoint must be an object".to_string(),
-        ));
-    };
-    let Some(durable) = checkpoint.get("durable") else {
-        return Ok(false);
-    };
-    durable.as_bool().ok_or_else(|| {
-        ConfigError::Parse(
-            "merged settings.checkpoint.durable: field durable must be a boolean".to_string(),
-        )
-    })
-}
-
-/// Absent at any level (no `tui` object, no `inlineMode` key) yields `None` —
-/// "unset", which the presentation layer resolves to its own default. Only an
-/// explicit boolean pins the mode.
-fn parse_tui_inline_mode(root: &JsonValue) -> Result<Option<bool>, ConfigError> {
-    let Some(root) = root.as_object() else {
-        return Ok(None);
-    };
-    let Some(tui) = root.get("tui") else {
-        return Ok(None);
-    };
-    let Some(tui) = tui.as_object() else {
-        return Err(ConfigError::Parse(
-            "merged settings.tui: field tui must be an object".to_string(),
-        ));
-    };
-    let Some(inline_mode) = tui.get("inlineMode") else {
-        return Ok(None);
-    };
-    inline_mode.as_bool().map(Some).ok_or_else(|| {
-        ConfigError::Parse(
-            "merged settings.tui.inlineMode: field inlineMode must be a boolean".to_string(),
-        )
-    })
-}
-
 /// Parses the `secondBrain` object: `vault` (an absolute path string) and
 /// `writeBack` (a boolean, default `true`).
 ///
@@ -2827,16 +2728,6 @@ impl RuntimeConfig {
     }
 
     #[must_use]
-    pub fn review(&self) -> &RuntimeReviewConfig {
-        &self.feature_config.review
-    }
-
-    #[must_use]
-    pub fn ship(&self) -> &RuntimeShipConfig {
-        &self.feature_config.ship
-    }
-
-    #[must_use]
     pub fn oauth(&self) -> Option<&OAuthConfig> {
         self.feature_config.oauth.as_ref()
     }
@@ -2883,22 +2774,10 @@ impl RuntimeConfig {
         self.feature_config.auto_memory_enabled()
     }
 
-    #[must_use]
-    pub fn checkpoint_durable(&self) -> bool {
-        self.feature_config.checkpoint_durable()
-    }
-
     /// See [`RuntimeFeatureConfig::desk_guard`].
     #[must_use]
     pub fn desk_guard(&self) -> bool {
         self.feature_config.desk_guard()
-    }
-
-    /// `None` when the user never pinned a presentation mode — see
-    /// [`RuntimeFeatureConfig::tui_inline_mode`].
-    #[must_use]
-    pub fn tui_inline_mode(&self) -> Option<bool> {
-        self.feature_config.tui_inline_mode()
     }
 
     /// The merged `secondBrain` settings. See
@@ -2945,16 +2824,6 @@ impl RuntimeFeatureConfig {
     #[must_use]
     pub fn plugins(&self) -> &RuntimePluginConfig {
         &self.plugins
-    }
-
-    #[must_use]
-    pub fn review(&self) -> &RuntimeReviewConfig {
-        &self.review
-    }
-
-    #[must_use]
-    pub fn ship(&self) -> &RuntimeShipConfig {
-        &self.ship
     }
 
     #[must_use]
@@ -3060,18 +2929,6 @@ impl RuntimeFeatureConfig {
         &self.hook_warnings
     }
 
-    #[must_use]
-    pub fn checkpoint_durable(&self) -> bool {
-        self.checkpoint_durable
-    }
-
-    /// `Some(true)`/`Some(false)` only when `tui.inlineMode` is set; `None`
-    /// leaves the choice to the presentation default (inline).
-    #[must_use]
-    pub fn tui_inline_mode(&self) -> Option<bool> {
-        self.tui_inline_mode
-    }
-
     /// The merged `secondBrain` settings — the vault path and the write-back
     /// switch.
     #[must_use]
@@ -3099,37 +2956,6 @@ impl RuntimePluginConfig {
     #[must_use]
     pub fn registry_path(&self) -> Option<&str> {
         self.registry_path.as_deref()
-    }
-}
-
-impl RuntimeReviewConfig {
-    #[must_use]
-    pub fn new(auto_after_edits: Option<u32>) -> Self {
-        Self {
-            auto_after_edits: auto_after_edits.and_then(NonZeroU32::new),
-        }
-    }
-
-    #[must_use]
-    pub fn auto_after_edits(&self) -> Option<u32> {
-        self.auto_after_edits.map(NonZeroU32::get)
-    }
-}
-
-impl RuntimeShipConfig {
-    #[must_use]
-    pub fn new(gates: Vec<String>, deploy: Option<String>) -> Self {
-        Self { gates, deploy }
-    }
-
-    #[must_use]
-    pub fn gates(&self) -> &[String] {
-        &self.gates
-    }
-
-    #[must_use]
-    pub fn deploy(&self) -> Option<&str> {
-        self.deploy.as_deref()
     }
 }
 

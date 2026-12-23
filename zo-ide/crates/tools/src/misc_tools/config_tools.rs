@@ -350,7 +350,6 @@ pub fn execute_exit_plan_mode(_input: ExitPlanModeInput) -> Result<PlanModeOutpu
 
 // --- Config setting registry ---
 
-#[allow(clippy::too_many_lines)] // a flat setting table, clearer unsplit
 pub(crate) fn supported_config_setting(setting: &str) -> Option<ConfigSettingSpec> {
     Some(match setting {
         // zo's color theme, by slug (`dracula`) or visible name. The
@@ -386,30 +385,6 @@ pub(crate) fn supported_config_setting(setting: &str) -> Option<ConfigSettingSpe
             path: &["outputStyle"],
             options: None,
         },
-        "verbose" => ConfigSettingSpec {
-            scope: ConfigScope::Global,
-            kind: ConfigKind::Boolean,
-            path: &["verbose"],
-            options: None,
-        },
-        "voiceInputEnabled" => ConfigSettingSpec {
-            scope: ConfigScope::Global,
-            kind: ConfigKind::Boolean,
-            path: &["voiceInputEnabled"],
-            options: None,
-        },
-        "advisorModeEnabled" => ConfigSettingSpec {
-            scope: ConfigScope::Global,
-            kind: ConfigKind::Boolean,
-            path: &["advisorModeEnabled"],
-            options: None,
-        },
-        "stickerPack" => ConfigSettingSpec {
-            scope: ConfigScope::Global,
-            kind: ConfigKind::String,
-            path: &["stickerPack"],
-            options: Some(&["zo-classic", "minimal", "debug"]),
-        },
         "autoCompactEnabled" => ConfigSettingSpec {
             scope: ConfigScope::Global,
             kind: ConfigKind::Boolean,
@@ -422,40 +397,10 @@ pub(crate) fn supported_config_setting(setting: &str) -> Option<ConfigSettingSpe
             path: &["autoMemoryEnabled"],
             options: None,
         },
-        "fileCheckpointingEnabled" => ConfigSettingSpec {
-            scope: ConfigScope::Global,
-            kind: ConfigKind::Boolean,
-            path: &["fileCheckpointingEnabled"],
-            options: None,
-        },
-        "showTurnDuration" => ConfigSettingSpec {
-            scope: ConfigScope::Global,
-            kind: ConfigKind::Boolean,
-            path: &["showTurnDuration"],
-            options: None,
-        },
-        "terminalProgressBarEnabled" => ConfigSettingSpec {
-            scope: ConfigScope::Global,
-            kind: ConfigKind::Boolean,
-            path: &["terminalProgressBarEnabled"],
-            options: None,
-        },
-        "todoFeatureEnabled" => ConfigSettingSpec {
-            scope: ConfigScope::Global,
-            kind: ConfigKind::Boolean,
-            path: &["todoFeatureEnabled"],
-            options: None,
-        },
         "model" => ConfigSettingSpec {
             scope: ConfigScope::Settings,
             kind: ConfigKind::String,
             path: &["model"],
-            options: None,
-        },
-        "alwaysThinkingEnabled" => ConfigSettingSpec {
-            scope: ConfigScope::Settings,
-            kind: ConfigKind::Boolean,
-            path: &["alwaysThinkingEnabled"],
             options: None,
         },
         "reasoningEffort" => ConfigSettingSpec {
@@ -476,18 +421,6 @@ pub(crate) fn supported_config_setting(setting: &str) -> Option<ConfigSettingSpe
             kind: ConfigKind::String,
             path: &["permissions", "defaultMode"],
             options: Some(&["default", "plan", "acceptEdits", "dontAsk", "auto"]),
-        },
-        "language" => ConfigSettingSpec {
-            scope: ConfigScope::Settings,
-            kind: ConfigKind::String,
-            path: &["language"],
-            options: None,
-        },
-        "teammateMode" => ConfigSettingSpec {
-            scope: ConfigScope::Global,
-            kind: ConfigKind::String,
-            path: &["teammateMode"],
-            options: Some(&["tmux", "in-process", "auto"]),
         },
         _ => return None,
     })
