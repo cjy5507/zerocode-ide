@@ -173,6 +173,19 @@ async function testAgentButtons(page, ok) {
     if (!press.refresh) await checkImmediateKorean(page, ok, `${key} on the detached agent`, at, 13504);
   }
 
+  // What still runs without a tab, listed beside 「+」.
+  const listed = await page.evaluate(() => {
+    termTitles.set(13503, "✳ 로그인 고치기");
+    renderTabs();
+    document.querySelector("#tabstrip .tab-detached").click();
+    const rows = [...document.querySelectorAll("#sidebar-menu .sidebar-menu-label")].map((row) => row.textContent);
+    closeSidebarMenu();
+    termTitles.delete(13503);
+    return rows;
+  });
+  ok("the list of agents without a tab says each one's title without the mark it turns while it works",
+    listed.at(-1) === "로그인 고치기", JSON.stringify(listed));
+
   // The sidebar already owned the keyboard before the stage buttons did.
   await page.evaluate(async () => {
     closedProjects.delete(activeProjectPath);

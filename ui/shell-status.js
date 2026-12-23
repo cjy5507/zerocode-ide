@@ -5319,7 +5319,7 @@ function detachedHere() {
 /* 그 줄이 뭐라고 불리는가 — 터미널이 말한 제목, 없으면 에이전트 이름,
  * 그것도 없으면 셸 번호. 카드의 행이 쓰는 사다리와 같은 순서다. */
 function detachedRowLabel(term) {
-  const spoken = (termTitles.get(term) ?? "").trim();
+  const spoken = spokenTitleOf(term);
   if (spoken) return spoken;
   const agent = paneSessions.get(term)?.agent ?? paneAgents.get(term);
   if (agent) return agentName(agent);
