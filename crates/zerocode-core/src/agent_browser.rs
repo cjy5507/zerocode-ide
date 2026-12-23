@@ -1073,8 +1073,8 @@ pub enum ClickTarget {
     /// `--text <words> [--near <words> | --nth <n>]`: the one control — or,
     /// where no control says them, the one piece of text — whose name, or a
     /// whole line of what it shows, is these words, wherever the page keeps
-    /// it; of several, the one that has `near` beside it, or the `nth` as its
-    /// refusal lists them, in the page's own order.
+    /// it; of several, the one that has `near` beside it, the `nth` as its
+    /// refusal lists them, in the page's own order, or the one surely meant.
     Named {
         words: String,
         near: Option<String>,
@@ -2406,7 +2406,7 @@ pub fn usage() -> String {
         "  zerocode-browser click <label> --mark <n> [--settle-later]",
         "                                             마지막 marks의 번호 n을 누름 (움직였거나 바뀌었으면 거절; --settle-later: 누름이 범례를 바꿨으면 즉시 그 자리의 marks --json으로 답하고 정착은 판의 다음 marks가 끝냄, 범례가 그대로면 정착까지 마치고 답함)",
         "  zerocode-browser click <label> --text <words> [--near <words> | --nth N]",
-        "                                             read에서 읽은 글을 그대로 누름 — 페이지 어디에 있든 찾아 그 자리로 가서 누르므로 marks·find·scroll이 먼저 필요 없음. 이름이나 보이는 한 줄 전체가 같은 것이 하나일 때만 누르고, 여럿이면 누르지 않고 곁의 글과 함께 답함 (--near: 곁에 이 글이 있는 것, --nth: 여럿 중 N번째)",
+        "                                             read에서 읽은 글을 그대로 누름 — 페이지 어디에 있든 찾아 그 자리로 가서 누르므로 marks·find·scroll이 먼저 필요 없음. 이름이나 보이는 한 줄 전체가 같은 것을 누름. 여럿이면 하나가 분명할 때만(열린 대화상자 안의 것, 이름이 꼭 그 글인 것) 누르고 몇 곳에 더 있는지 답하며, 아니면 누르지 않고 곁의 글과 함께 답함 (--near: 곁에 이 글이 있는 것, --nth: 여럿 중 N번째)",
         "  zerocode-browser type <label> <css> <text>",
         "                                             요소 내용을 바꾸고 입력 이벤트 (비밀번호 칸은 거절)",
         "  zerocode-browser type <label> <css> --value-stdin",

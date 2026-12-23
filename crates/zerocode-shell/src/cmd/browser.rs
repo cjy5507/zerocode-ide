@@ -4944,11 +4944,14 @@ const zcNamed = (request) => {
   // What a press on the words inside it reaches: a control of its own kind.
   const kinds = request.selectors.filter((one) => !request.listens.includes(one)).join(",");
   const around = (el, selector) => { while (el && !el.matches(selector)) el = zcAround(el); return el; };
+  // What takes a press though no look numbers it: a fold, a switch, a choice of an open list.
+  const takes = "summary, [role=option], [role=switch], [role=treeitem], [role=menuitemradio], [role=menuitemcheckbox]";
   // A box that listens may be the whole page: only one that says little says what a press inside it does.
   const little = (el) => zcKey(zcSaid(el)).length <= request.plainWordCap;
+  const literal = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   // What stands in a field a person fills in is its value, not words the page shows.
   const typed = (el) => el.matches("textarea, select") || (el.matches("input") && !/^(button|submit|reset|image|checkbox|radio|file)$/.test(el.type));
-  const called = (el) => { const name = zcKey(zcMarkName(el)); return typed(el) && !zcKey(el.getAttribute("aria-label")) && name === zcKey(el.value) ? "" : name; };
+  const called = (el) => { const name = zcKey(zcMarkName(el)); return typed(el) && !el.readOnly && !zcKey(el.getAttribute("aria-label")) && name === zcKey(el.value) ? "" : name; };
   const holders = (inside) => {
     const all = new Set();
     for (const el of inside) for (let at = zcAround(el); at; at = zcAround(at)) all.add(at);
@@ -4974,7 +4977,7 @@ const zcNamed = (request) => {
     const one = found.get(key), says = String(zcSaid(control || (boxed && label) || el) || "");
     // Its whole name, or all it shows but a count, is more its own than one line among others.
     if (named || [says, says.replace(/[\d.,+()]+/g, " ")].some((text) => zcKey(text) === want)) one.whole = true;
-    if (control || boxed || getComputedStyle(el).cursor === "pointer") one.control = true;
+    if (control || boxed || around(el, takes) || getComputedStyle(el).cursor === "pointer") one.control = true;
     // A control is pressed itself where the words are its name; else the words are, and the press rises to it.
     // Words kept for a screen reader are too small to press, and a box drawn by its label is not drawn itself.
     for (const each of [named ? control : el, control, label, words]) if (each) one.places.add(each);
@@ -5013,7 +5016,7 @@ const zcNamed = (request) => {
     // A number there is a whole one: "order 1" does not stand beside "order 10", nor "500" beside "1,500". Words as
     // long as a refusal tells may have been cut inside one.
     const ends = /\d$/.test(near) && near.length < request.besideCap;
-    const whole = new RegExp((/^\d/.test(near) ? "(?:^|[^\\d,])" : "") + near.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + (ends ? "(?!,?\\d)" : ""));
+    const whole = new RegExp((/^\d/.test(near) ? "(?:^|[^\\d,])" : "") + literal(near) + (ends ? "(?!,?\\d)" : ""));
     const shows = (el) => { if (!known.has(el)) known.set(el, whole.test(zcKey(zcShown(el).join(" ")))); return known.get(el); };
     for (const one of list) {
       let at = one.press, from = null, item = null;
@@ -5031,25 +5034,36 @@ const zcNamed = (request) => {
     if (those.length && !those[0].control && list.some((one) => one.control && one.beside)) those = [];
   }
   // Of several, the one a person means by the words: a control before plain words, what an open dialog holds before
-  // what it shuts away, what a page tells a reader before what it hides from one, a button before the field it stands
-  // by, and what is called just so before what has the words on a line.
+  // what it shuts away, what a page tells a reader before what it hides from one (an open dialog it forgot to tell is
+  // not hidden), a button called just so before the field it stands by, and what is called just so before what has the
+  // words on a line, unless both are rows of one list: there, to say nothing else is not to be meant.
   const prefer = (meant) => { const some = those.filter(meant); if (some.length) those = some; };
   prefer((one) => one.control);
   const modals = those.filter((one) => one.top).map((one) => around(one.press, "dialog:modal, [aria-modal=true]"));
   if (modals[0] && modals.every((one) => one === modals[0])) prefer((one) => zcStandsIn(one.press, modals[0]));
-  prefer((one) => !around(one.key, "[aria-hidden=true], [inert]"));
-  prefer((one) => !typed(one.key));
-  prefer((one) => one.whole);
+  prefer((one) => !around(one.key, "[aria-hidden=true]:not(dialog, [role=dialog], [role=alertdialog]), [inert]"));
+  if (those.some((one) => one.whole && !typed(one.key))) prefer((one) => !typed(one.key));
+  // What holds one of two, under the smallest element around both.
+  const under = (one, other) => { let at = one.press; for (let up = zcAround(at); up && !zcStandsIn(other.press, up); up = zcAround(up)) at = up; return at.tagName; };
+  const sole = those.find((one) => one.whole);
+  if (sole && !those.some((one) => !one.whole && under(one, sole) === under(sole, one))) prefer((one) => one.whole);
   // Where no control is so named, those whose names hold the words: one of them may be meant, and not the plain
-  // words. What these stand in is not told: a press on them reaches it.
+  // words, which only a button or a link that says them as words can be. What these stand in is not told: a press on
+  // them reaches it.
+  const spelled = new RegExp((/^[a-z0-9]/.test(want) ? "(?<![a-z0-9])" : "") + literal(want) + (/[a-z0-9]$/.test(want) ? "(?![a-z0-9])" : ""));
+  const spells = (el) => list.length ? !typed(el) && spelled.test(called(el)) : called(el).includes(want);
   const holds = list.some((one) => one.control) ? [] : zcRoots().flatMap((root) => [...root.querySelectorAll(declared)])
-    .filter((el) => !outer.has(el) && called(el).includes(want) && (el.matches(kinds) || little(el)) && zcInReach(el));
+    .filter((el) => !outer.has(el) && spells(el) && (el.matches(kinds) || little(el)) && zcInReach(el));
   // Links that lead off this page to one address, with nothing on them that tells them apart, are one. What the
-  // page's own header or footer keeps on a link is for its counters.
+  // page's own header or footer - the only one of its kind that stands in no piece of the page - keeps on its one
+  // such link is for its counters.
+  const pieces = "main, [role=main], article, section, li, tr";
   const leads = ({ key }) => {
     const link = key.closest("a[href]"), [to, here] = link ? [link.href, link.baseURI].map((at) => String(at).split("#")[0]) : [];
     if (!link || !/^https?:/.test(to) || to === here || link.matches(request.listens.join(","))) return null;
-    const bar = link.closest("header, nav, footer"), counted = bar && !bar.closest("main, [role=main], article, section, li, tr");
+    const bar = link.closest("header, footer") || link.closest("nav");
+    const bars = bar ? [...bar.ownerDocument.querySelectorAll(bar.tagName)].filter((one) => !one.closest(pieces)) : [];
+    const counted = bars.length === 1 && bars[0] === bar && those.filter((one) => zcStandsIn(one.key, bar)).length === 1;
     return [link.href, ...(counted ? [] : [...link.attributes].filter((one) => one.name.startsWith("data-")).map((one) => one.value))].join(" ");
   };
   const to = those.length > 1 && leads(those[0]), same = to && those.every((one) => leads(one) === to);
