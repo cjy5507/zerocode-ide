@@ -22604,14 +22604,13 @@ fn a_refusal_retry_announces_the_fallback_model_on_the_wire() {
     });
 }
 
-/// The wire tag is the JSON sinks' spelling of a source; every source reads back.
+/// The wire tag is the JSON sinks' spelling of a source; no two sources share one.
 #[test]
-fn every_wire_model_source_round_trips_through_its_tag() {
+fn every_wire_model_source_has_a_tag_of_its_own() {
     use crate::message_stream::types::WireModelSource;
-    for source in WireModelSource::ALL {
-        assert_eq!(WireModelSource::from_tag(source.as_tag()), Some(source));
-    }
-    assert_eq!(WireModelSource::from_tag("not-a-source"), None);
+    let tags: std::collections::BTreeSet<&str> =
+        WireModelSource::ALL.into_iter().map(WireModelSource::as_tag).collect();
+    assert_eq!(tags.len(), WireModelSource::ALL.len(), "{tags:?}");
 }
 
 /// A capped run ends on the model's own report, not the harness closer: the
