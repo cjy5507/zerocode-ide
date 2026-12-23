@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
 
+import 'answer_choices.dart' show answerRules;
 import 'oauth_flow.dart' show DirectProvider;
 import 'protocol.dart' show maxAssistantTextBytes;
 import 'store.dart';
@@ -475,7 +476,8 @@ class AssistantMemoryStore {
 
 /// One conversation as the phone keeps it: text only, never a photo or a
 /// provider's own blocks. Its system words are fixed by its first message,
-/// so a later rename never changes what a provider cached for it.
+/// so a later rename never changes what a provider cached for it. Only an
+/// update that changes how to answer writes them anew.
 class AssistantThread {
   AssistantThread({required this.id, required this.at, this.system, List<Map<String, Object?>>? log})
     : log = log ?? [];
@@ -582,16 +584,14 @@ class AssistantThread {
   static AssistantThread? fromJson(Object? json) {
     if (json is! Map || json['id'] is! String || json['at'] is! int) return null;
     final log = json['log'] is List ? json['log'] as List : const [];
-    // Pre-profile versions copied notes into a cached prompt. Rebuild
-    // that prefix so an edited or forgotten note cannot reappear on resume.
+    // Words from before an update of the app answer the old way, and the
+    // oldest hold notes the person may have deleted since. They go here, and
+    // the next message writes them anew.
     final system = json['system'];
     final thread = AssistantThread(
       id: json['id'] as String,
       at: json['at'] as int,
-      system: system is String &&
-              !system.contains('Saved personal notes about the person (frozen at session start):') &&
-              !system.contains('Saved reusable skills (call skill_read before running):')
-          ? system : null,
+      system: system is String && system.contains(answerRules) ? system : null,
       log: [
         for (final entry in log)
           if (entry is Map && entry['text'] is String && (entry['role'] == 'user' || entry['role'] == 'assistant'))

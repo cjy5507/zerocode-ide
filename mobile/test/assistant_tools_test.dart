@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:zeroide_mobile/src/answer_choices.dart';
 import 'package:zeroide_mobile/src/app_catalog.dart';
 import 'package:zeroide_mobile/src/assistant_memory.dart';
 import 'package:zeroide_mobile/src/assistant_tools.dart';
@@ -571,7 +572,7 @@ void main() {
       expect(provider.asked.last.body['tools'] ?? const [], isEmpty);
       expect(systemOf(provider.asked.last), contains('Phone access is currently off on this phone'));
 
-      // Legacy saved thread whose frozen prompt promised tools also gets the off clarification when ungranted.
+      // A chat kept from before the rules last changed begins anew with these, at its own time.
       final legacyVault = FakeVault();
       await AssistantThreadStore(legacyVault).save(
         ThreadBook(
@@ -593,7 +594,32 @@ void main() {
       await post(resumed, {'action': 'send', 'text': 'today?'});
       await settled(resumed);
       expect(provider.asked.last.body['tools'] ?? const [], isEmpty);
-      expect(systemOf(provider.asked.last), contains('Phone access is currently off on this phone'));
+      final anew = systemOf(provider.asked.last);
+      expect(anew, allOf(contains(answerRules), contains('Phone access requires')));
+      expect(anew, isNot(contains('You can use the phone through tools')));
+      expect(anew, contains('conversation began: ${DateTime.fromMillisecondsSinceEpoch(1).toIso8601String()}'));
+      expect((await AssistantThreadStore(legacyVault).load()).threads.single.system, anew);
+    });
+
+    test('a question that never stops calling tools is answered from what came back', () async {
+      const requests = DirectAssistantService.maxSteps;
+      provider.replies.addAll([
+        for (var i = 1; i < requests; i++) chatCall('t$i', 'calendar_list_today', {}),
+        chatText('Nothing is planned today.'),
+      ]);
+      final direct = await phoneService(provider, grantAccess: true);
+      var ran = 0;
+      direct.device = (action, body) async {
+        ran++;
+        return (status: 200, value: <Object>[]);
+      };
+      await post(direct, {'action': 'send', 'text': 'today?'});
+      final page = await settled(direct);
+      expect(provider.asked, hasLength(requests));
+      expect(ran, requests - 2);
+      expect(lastToolResult(provider), startsWith('Not run: '));
+      expect((page['events'] as List).last['text'], 'Nothing is planned today.');
+      expect(page.containsKey('unanswered'), isFalse);
     });
 
     test('revoking phone access cancels an in-flight tool call immediately', () async {
