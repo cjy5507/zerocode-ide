@@ -5892,6 +5892,7 @@ function openTab(tab, { focus = true, before = null } = {}) {
   // count as seen. Safe to drop silently — a preview with typing in it stopped
   // being a preview at the first keystroke, so what goes has nothing to lose.
   if (glanced) {
+    if (glanced.kind === "worker") keepHelperRun(glanced);
     dropTab(glanced.id);
     renderTabs();
   }

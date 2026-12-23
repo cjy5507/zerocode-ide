@@ -1364,7 +1364,13 @@ function dropParkedPage(host, id) {
   takeOutOfDocument(kept);
 }
 
-/* The kept pages whose time ran out, whose tab is gone, or whose tab now
+/* The page kept for `id`, from whichever leaf kept it. */
+function dropParkedPages(id) {
+  for (const group of groups.values()) dropParkedPage(group.workerView, id);
+}
+
+/* The kept pages whose time ran out, whose tab is gone — but not one that gave
+ * its seat to the next helper looked at (`helperRuns`) — or whose tab now
  * stands in another leaf, and past the leaf's last `CHAT_PARK.pages`; then
  * every page behind the front in the window as `sweepBehind` keeps them.
  * `tight`, when the window must give memory back, keeps none standing behind:
@@ -1375,7 +1381,8 @@ function sweepParkedPages(host, now = Date.now(), { tight = false } = {}) {
   if (parked) {
     for (const [id, kept] of parked) {
       const tab = tabs.find((one) => one.id === id);
-      if (!tab || tab.pane !== kept.pane || now - kept.at >= CHAT_PARK.ttlMs) dropParkedPage(host, id);
+      const gone = tab ? tab.pane !== kept.pane : !helperRuns.has(id);
+      if (gone || now - kept.at >= CHAT_PARK.ttlMs) dropParkedPage(host, id);
     }
     const last = [...parked.values()].sort((a, b) => b.at - a.at);
     for (const kept of last.slice(CHAT_PARK.pages)) dropParkedPage(host, kept.page.id);

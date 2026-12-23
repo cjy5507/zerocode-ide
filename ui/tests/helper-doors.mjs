@@ -58,32 +58,14 @@ export async function testHelperGlance(browser, origin, ok) {
       noteBell(term);
       await look("f");
       seen.stillRings = bellRang.has(term);
-      // The page of a helper still at work, read half way down, left for another's, and looked at again.
-      const words = "읽던 줄을 잃지 않아야 합니다. ".repeat(12);
-      window.__ANSWER__.subagent_log = () => ({ found: true, next: 40,
-        turns: Array.from({ length: 40 }, (_, at) => ({ role: "assistant", text: `${at}번째 말입니다. ${words}` })) });
-      const reading = () => {
-        const list = groups.get(currentTab().pane).workerView.__helperPage.turns;
-        const { top } = list.getBoundingClientRect();
-        const row = [...list.querySelectorAll(":scope > [data-turn]")].find((one) => one.getBoundingClientRect().bottom > top);
-        return { list, at: `${row.dataset.turn} ${Math.round(row.getBoundingClientRect().top - top)}` };
-      };
-      await look("far", "running");
-      reading().list.scrollTop = 900;
-      await window.__PAINTED__();
-      seen.read = reading().at;
-      await look("near", "running");
-      seen.near = reading().at;
-      await look("far", "running");
-      seen.readAgain = reading().at;
       // The parent's terminal closes first, the page after it: nothing is kept for the next terminal to take that id.
-      seen.placesKept = helperPlaces.size;
+      seen.held = paneLifecycle.holds(term).filter((name) => name.startsWith("helper")).length;
       setConfirmCloseRunning(false);
       closeTab(owner.id);
       for (let time = 0; time < 100 && tabs.includes(owner); time += 1) await new Promise((done) => setTimeout(done, 20));
-      seen.parentGone = !tabs.includes(owner) && tabs.some((tab) => tab.id === `helper:${term}:far`);
-      closeTab(`helper:${term}:far`);
-      seen.placesLeft = helperPlaces.size;
+      seen.parentGone = !tabs.includes(owner) && tabs.some((tab) => tab.id === `helper:${term}:f`);
+      closeTab(`helper:${term}:f`);
+      seen.left = paneLifecycle.holds(term).filter((name) => name.startsWith("helper"));
       return seen;
     });
     ok("three helpers looked at one after another take one seat on the strip, and the file being glanced at keeps its own",
@@ -94,16 +76,97 @@ export async function testHelperGlance(browser, origin, ok) {
     ok("a double-click on its tab keeps a helper's page, and a page nobody kept gives its seat to the next",
       seen.kept === "c e", JSON.stringify(seen));
     ok("going from one helper's page to the next leaves the conversation behind them unseen", seen.stillRings === true, JSON.stringify(seen));
-    ok("a helper's page looked at again opens at the row its reader left",
-      seen.readAgain === seen.read && seen.near !== seen.read, JSON.stringify(seen));
     ok("what was read of a parent's helpers goes with the parent's terminal, though a helper's page closes after it",
-      seen.placesKept > 0 && seen.parentGone && seen.placesLeft === 0, JSON.stringify(seen));
+      seen.held > 0 && seen.parentGone && seen.left.length === 0, JSON.stringify(seen));
     ok("looking at helpers raises no page errors", faults.length === 0, faults.join("\n"));
+  } finally { await page.close(); }
+}
+
+/* A helper looked at, left for two others and looked at again is the page that was left: the row being read, in a file
+ * longer than one read too; the steps opened; a finished helper's report half way down; and that the person stopped it. */
+export async function testHelperLookedAtAgain(browser, origin, ok) {
+  const { page, faults } = await openWindowTestPage(browser, origin);
+  try {
+    const seen = await page.evaluate(async () => {
+      const term = await openTermTab({ placement: "tab" });
+      const owner = tabOfTerm(term);
+      paneAgents.set(term, "claude");
+      const words = "읽던 줄을 잃지 않아야 합니다. ".repeat(12);
+      const said = (from, to) => Array.from({ length: to - from }, (_, at) => ({ role: "assistant", text: `${from + at}번째 말입니다. ${words}` }));
+      const steps = Array.from({ length: 4 }, (_, at) => ({ role: "tool", text: `ls ${at}`, tool: { name: "Bash", call_id: `c${at}` }, output: "ok" }));
+      const files = {
+        // Two reads long, the row being read in the second.
+        long: (after) => after === 0 ? { next: 1, more: true, turns: said(0, 20) } : { next: 2, turns: after === 1 ? said(20, 40) : [] },
+        steps: (after) => ({ next: 1, turns: after === 0 ? [...said(0, 12), ...steps, ...said(12, 24)] : [] }),
+        report: (after) => ({ next: 1, turns: after === 0 ? [{ role: "user", text: "보고해 주세요." }, ...steps,
+          { role: "assistant", text: Array.from({ length: 30 }, (_, at) => `${at}번째 문단입니다. ${words}`).join("\n\n") }] : [] }),
+      };
+      window.__ANSWER__.subagent_log = ({ id, after }) => ({ found: true, ...(files[id]?.(after) ?? { next: 1, turns: after === 0 ? said(0, 3) : [] }) });
+      const rest = async () => { for (let beat = 0; beat < 4; beat += 1) await window.__PAINTED__(); };
+      const look = async (id, state = "running") => {
+        await openHelperPage({ term, agent: "claude", worktree: owner.worktree, tab: owner }, { id, name: `helper ${id}`, state });
+        await pollHelperPages();
+        await rest();
+      };
+      const others = async () => { await look("one"); await look("two"); };
+      const listOf = () => groups.get(currentTab().pane).workerView.__helperPage.turns;
+      // The first words under the list's top, and how far under it they stand.
+      const at = () => {
+        const list = listOf();
+        const { top } = list.getBoundingClientRect();
+        const node = [...list.querySelectorAll("p")].find((one) => one.getBoundingClientRect().bottom > top);
+        return `${node.textContent.slice(0, 12)} ${Math.round(node.getBoundingClientRect().top - top)}`;
+      };
+      const read = async (id, state, left) => {
+        await look(id, state);
+        await left?.();
+        await rest();
+        const before = at();
+        await others();
+        await look(id, state);
+        return { before, after: at() };
+      };
+      const seen = {};
+      seen.long = await read("long", "running", () => { listOf().scrollTop = listOf().scrollHeight * 0.7; });
+      const opened = () => listOf().querySelector(".helper-group")?.open ?? null;
+      seen.steps = await read("steps", "running", () => {
+        const group = listOf().querySelector(".helper-group");
+        group.open = true;
+        listOf().scrollTop = group.offsetTop;
+      });
+      seen.steps.open = opened();
+      seen.report = await read("report", "done", () => { listOf().scrollTop = 900; });
+      seen.report.stands = Boolean(listOf().querySelector(":scope > .helper-report"));
+      listOf().scrollTop = 900;
+      await rest();
+      seen.narrower = { before: at() };
+      groups.get(currentTab().pane).workerView.style.width = "420px";
+      await rest();
+      seen.narrower.after = at();
+      const state = () => groups.get(currentTab().pane).workerView.querySelector(".helper-state")?.textContent ?? null;
+      await look("stopped");
+      currentTab().worker.helper.stopRecord = "stopped_by_person";
+      await look("one");
+      await look("stopped", "done");
+      seen.stopped = { said: state(), want: helperStopRecordWords("stopped_by_person") };
+      return seen;
+    });
+    const same = ({ before, after }) => before === after;
+    ok("a helper's page looked at again stands at the row its reader left, in a file longer than one read",
+      same(seen.long) && Number.parseInt(seen.long.before, 10) >= 20, JSON.stringify(seen.long));
+    ok("and with the steps its reader opened still open", same(seen.steps) && seen.steps.open === true, JSON.stringify(seen.steps));
+    ok("and where a finished helper's report was being read", same(seen.report) && seen.report.stands && !seen.report.before.startsWith("0번째"),
+      JSON.stringify(seen.report));
+    ok("and a report being read stays on its paragraph when the page grows narrower", same(seen.narrower) && !seen.narrower.before.startsWith("0번째"),
+      JSON.stringify(seen.narrower));
+    ok("and says the person stopped it, once it has ended", seen.stopped.said === seen.stopped.want, JSON.stringify(seen.stopped));
+    ok("looking at a helper again raises no page errors", faults.length === 0, faults.join("\n"));
   } finally { await page.close(); }
 }
 
 export async function testHelperDoors(browser, origin, ok) {
   await testHelperGlance(browser, origin, ok);
+  await testHelperLookedAtAgain(browser, origin, ok);
   const { page, faults } = await openWindowTestPage(browser, origin);
   try {
     const seen = await page.evaluate(async () => {
