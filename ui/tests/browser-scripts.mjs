@@ -171,6 +171,9 @@ export const pressAfterScript = (before) => formScript({ ...FORM_REQUEST, before
 export const settleScript = () => doorScript({ watch: need("the settle's watch name", GUEST_KEY), busy: need("BROWSER_SETTLE_BUSY", SETTLE_BUSY).join(","),
   parseWait: MARKS_REQUEST.parseWait },
   `${need("BROWSER_OBSERVE_HELPERS", OBSERVE_HELPERS)}\n${need("BROWSER_SETTLE_BODY", SETTLE_BODY)}`);
+/* `await_last_act`'s script: what the page says of what an act made at `since` set off. */
+export const arriveScript = (since) => doorScript({ since, watch: need("the settle's watch name", GUEST_KEY) },
+  `${need("BROWSER_OBSERVE_HELPERS", OBSERVE_HELPERS)}\n${need("BROWSER_ARRIVE_BODY", rustText(DOOR, "BROWSER_ARRIVE_BODY")).replaceAll("__GUEST_STATE__", GUEST_KEY)}`);
 /* `inlined_eval_body`: the expression written into the script, a thenable
  * refused, `undefined` said as such. */
 const inlinedEvalBody = (expression) =>

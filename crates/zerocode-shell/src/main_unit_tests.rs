@@ -33976,9 +33976,10 @@ mod browser_look_settle_pin {
     use cmd::browser::{
         BROWSER_MARK_HELPERS, BROWSER_MARKS_BODY, BROWSER_OBSERVE_HELPERS, BROWSER_REMEASURE_BODY,
         BROWSER_SETTLE_BODY, BrowserLook, CLICK_SAID, CLICK_SAID_KEY, HeldSettle, PAGE_SEND_FAILED,
-        PAGE_TIMED_OUT, SettleReport, held_refusal, hold_settle, input_report, input_said,
-        look_after_held_settle, look_after_press, look_of, marks_json, marks_lines, page_failure,
-        pressed_rect, read_parsed, settle_held, settle_later_json, settle_with, take_held_settle,
+        PAGE_TIMED_OUT, SettleReport, arrive_with, held_refusal, hold_settle, input_report,
+        input_said, last_act, look_after_held_settle, look_after_press, look_of, marks_json,
+        marks_lines, note_act, page_failure, pressed_rect, read_parsed, settle_held,
+        settle_later_json, settle_with, take_held_settle, waited_for,
     };
     use serde_json::json;
     use std::time::Duration;
@@ -34078,6 +34079,77 @@ mod browser_look_settle_pin {
             (Settle::Invalidated, SettleWhy::Gone)
         );
         assert_eq!(began.elapsed(), Duration::ZERO, "neither is waited on");
+    }
+
+    /// The first look after an act stands until what the act set off has come
+    /// and the page stands still: not at all where nothing is on its way, no
+    /// longer than its wall where that never comes, and a fifth of a second
+    /// where the page only keeps moving. A page that does not answer is left
+    /// to the look itself to say.
+    #[tokio::test(start_paused = true)]
+    async fn a_look_after_an_act_stands_until_what_the_act_set_off_has_come() {
+        async fn waited(page: fn(u64) -> serde_json::Value) -> u128 {
+            let began = tokio::time::Instant::now();
+            arrive_with(0, |_left| {
+                let now = u64::try_from(began.elapsed().as_millis()).unwrap();
+                async move { Ok(json!({ "ok": true, "value": page(now) })) }
+            })
+            .await;
+            began.elapsed().as_millis()
+        }
+        let page = |now: u64, still: u64, asked: serde_json::Value| {
+            json!({ "now": now, "born": 0, "loading": false, "still": still, "asked": asked })
+        };
+        assert_eq!(waited(move |now| page(now, 900, json!([]))).await, 0);
+        let comes = move |now: u64| page(now, 900, json!([[0, (now >= 400).then_some(400)]]));
+        assert_eq!(waited(comes).await, 450, "come, and drawn");
+        let never = move |now| page(now, 900, json!([[0, null]]));
+        assert_eq!(waited(never).await, 3_000, "the wall");
+        assert_eq!(waited(move |now| page(now, 0, json!([]))).await, 200);
+        let landing = move |now: u64| {
+            let mut page = page(now, 900, json!([[90, null]]));
+            page["born"] = 80.into();
+            page["loading"] = (now < 700).into();
+            page
+        };
+        assert_eq!(waited(landing).await, 700, "another page, parsed");
+
+        let began = tokio::time::Instant::now();
+        arrive_with(0, |_left| async { Err(PAGE_SEND_FAILED.to_string()) }).await;
+        assert_eq!(began.elapsed(), Duration::ZERO);
+        arrive_with(0, |left| async move {
+            tokio::time::sleep(left).await;
+            Err(PAGE_TIMED_OUT.to_string())
+        })
+        .await;
+        assert_eq!(began.elapsed().as_millis(), 3_000);
+    }
+
+    /// An act is waited for by the looks that stand until it is done with,
+    /// and by none after them; one sent meanwhile is the next look's.
+    #[test]
+    fn an_act_is_waited_for_until_a_look_has_waited_it_out() {
+        let tab = "browser-arrives";
+        assert_eq!(last_act(tab), None);
+        note_act(tab, 5);
+        note_act(tab, 9);
+        waited_for(tab, 5);
+        assert_eq!(last_act(tab), Some(9));
+        waited_for(tab, 9);
+        assert_eq!(last_act(tab), None);
+
+        // The wait stands inside the look's own hold on the tab: a person who
+        // takes the tab ends it.
+        let door = block_after(shipped_backend(), "async fn answer_browser_command(");
+        let steps = [
+            "let dispatching = async {",
+            "await_last_act(",
+            "dispatch_browser_command(",
+            "note_act(",
+            "unless_taken(",
+        ]
+        .map(|step| door.find(step).unwrap_or_else(|| panic!("no {step}")));
+        assert!(steps.is_sorted(), "{steps:?}");
     }
 
     /// Seen is not settled and settled is not done: a visible page painting
@@ -41630,7 +41702,7 @@ fn asked_flow_document(policy: &str) -> String {
 /// agent's, a goal walk's — sends its field's form.
 #[tokio::test]
 async fn a_recordings_enter_sends_no_form_and_every_other_enter_does() {
-    use crate::computer_use::confirm::{enter_sends, recorded};
+    use crate::computer_use::confirm::{enter_sends, in_a_walk, recorded};
 
     assert!(enter_sends(), "an agent's own Enter");
     assert!(
@@ -41642,6 +41714,10 @@ async fn a_recordings_enter_sends_no_form_and_every_other_enter_does() {
         "a goal walk's Enter"
     );
     assert!(enter_sends(), "the step is over");
+    for replays in [true, false] {
+        assert!(recorded(replays, async { in_a_walk() }).await);
+    }
+    assert!(!in_a_walk(), "an agent's own step");
 
     let looped = block_after(shipped_backend(), "async fn computer_loop(");
     let roads = &looped[looped.find("RecipeRoads::new(").expect("the walk's roads")..];

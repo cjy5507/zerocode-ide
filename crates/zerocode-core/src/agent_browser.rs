@@ -3928,6 +3928,55 @@ printf 'ok\n200'
         }
     }
 
+    /// A look after an act waits for what the act set off: what the page
+    /// asked for soon after it, what was asked for on the heels of one of
+    /// those, and a page it went to until that is parsed — never for what a
+    /// page asks for on its own later, nor for what another document asks.
+    #[test]
+    fn a_look_waits_for_what_the_act_set_off_and_nothing_else() {
+        const ACT: u64 = 10_000;
+        let at = |now: u64, asked: &[(u64, Option<u64>)]| ArriveFacts {
+            now: ACT + now,
+            born: ACT - 5_000,
+            loading: false,
+            still: 0,
+            asked: asked
+                .iter()
+                .map(|(begin, end)| (ACT + begin, end.map(|end| ACT + end)))
+                .collect(),
+        };
+        let coming = |now, asked: &[(u64, Option<u64>)]| still_coming(&at(now, asked), ACT);
+        assert!(!coming(400, &[]));
+        assert!(coming(400, &[(300, None)]), "the act asked for it");
+        assert!(!coming(900, &[(301, None)]), "the page did, on its own");
+        assert!(
+            coming(649, &[(20, Some(600))]),
+            "what came is yet to be drawn"
+        );
+        assert!(!coming(650, &[(20, Some(600))]));
+        assert!(coming(900, &[(20, Some(600)), (700, None)]), "on its heels");
+        assert!(!coming(900, &[(20, Some(600)), (701, None)]));
+
+        let landed = ArriveFacts {
+            born: ACT + 300,
+            ..at(900, &[(310, None)])
+        };
+        assert!(!still_coming(&landed, ACT), "another document stands");
+        assert!(still_coming(
+            &ArriveFacts {
+                loading: true,
+                ..landed
+            },
+            ACT
+        ));
+        // A look is not an act, and what sets a page off is one.
+        assert!(
+            BROWSER_VERBS
+                .iter()
+                .all(|row| !sets_off(row.word) || row.acts && !waits_for_act(row.word))
+        );
+    }
+
     /// Visible is not settled and settled is not done: the verdict never
     /// reads whether the page was hidden — a painted page still changing is
     /// not ready, a hidden one that stood still is — and its three words say
