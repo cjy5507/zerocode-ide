@@ -142,6 +142,7 @@ pub(crate) fn boot_report(state: State<'_, AppState>) -> BootReport {
         window_blur_active: state.window_blur_active(),
         onboarding: stored_onboarding(state.config_root()),
         last_crash: crash::consume(state.local_data_root()),
+        stored_wake_lanes: crate::low_memory::stored_wake_lanes(),
     };
     // t-3014 §2.4: the incident the sheet is about to show is the one the
     // standing-order beat files as a ledger task — armed here, AFTER the

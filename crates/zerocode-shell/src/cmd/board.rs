@@ -1740,7 +1740,9 @@ pub(crate) fn resume_session(
         asked: std::time::Instant::now(),
     };
     let term = state.take_term_id();
-    wake_conversation(&door, term, &agent, session, rows, cols)
+    // A zo's wake waits here until its channel is up, seconds of it, and a
+    // boot has several going: this thread's queue goes to another meanwhile.
+    tokio::task::block_in_place(|| wake_conversation(&door, term, &agent, session, rows, cols))
 }
 
 /// The folder a conversation's pane opens in (t-12063): the workspace the
