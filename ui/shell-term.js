@@ -5293,6 +5293,9 @@ function paintAsk() {
   paintAskCount();
   if (kind.clock) askClockTimer = setInterval(paintAskClock, ASK_CLOCK_TICK_MS);
   const changed = ask !== askPainted;
+  // A question that comes up in the middle of a sentence starts on its frame: the sentence's own Enter or Space
+  // was pressing 「한 번 허용」.
+  if (changed && !docked && backendEventNow && typingRunHolds(typingRun)) askFocus = askFrame;
   askPainted = ask;
   if (docked) {
     // Out of the modal stack first: a docked card has no focus trap and no
