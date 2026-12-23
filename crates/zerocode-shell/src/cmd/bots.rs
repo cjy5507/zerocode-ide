@@ -2976,9 +2976,6 @@ fn wire_agent_for_provider(provider: BotProvider) -> Result<&'static str, String
     match provider {
         BotProvider::Codex => Ok("codex"),
         BotProvider::Claude => Ok("claude"),
-        BotProvider::Acp => Err(
-            "ACP wire provider is not yet backed by a cataloged ACP CLI in ZeroCode".to_string(),
-        ),
         other => Err(format!(
             "provider `{other:?}` does not have an interactive wire adapter configured yet",
         )),
