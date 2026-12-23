@@ -13464,6 +13464,25 @@ fn an_attended_turn_is_never_ended_by_the_repetition_guard() {
     }
 }
 
+/// What the repetition guard adds to a read of a 5000-line file whose result
+/// showed `lines`, counted from 1; empty when it has nothing to say.
+fn said_after_read<C: ApiClient>(
+    runtime: &mut ConversationRuntime<C, StaticToolExecutor>,
+    input: &str,
+    lines: std::ops::RangeInclusive<usize>,
+    cut: bool,
+) -> String {
+    let result = serde_json::json!({"type": "text", "file": {
+        "filePath": "/w/x.rs", "content": "", "startLine": *lines.start(),
+        "numLines": lines.count(), "totalLines": 5000, "contentTruncated": cut,
+    }})
+    .to_string();
+    let mut output = result.clone();
+    let mut batch = super::ToolBatchRepetitionHardStops::default();
+    runtime.append_tool_repetition_notice(&mut output, "read_file", input, false, &mut batch);
+    output.split_off(result.len())
+}
+
 #[test]
 fn read_file_distinct_windows_do_not_escalate_repetition_guard() {
     struct SimpleApi;
@@ -13484,11 +13503,9 @@ fn read_file_distinct_windows_do_not_escalate_repetition_guard() {
     // are both the first line, so they would be one window).
     for i in 1..=(super::TOOL_REPETITION_HARD_STOP * 2) {
         let input = format!("{{\"path\":\"x.rs\",\"offset\":{i},\"limit\":1}}");
-        assert!(
-            matches!(
-                runtime.note_tool_repetition("read_file", &input, false),
-                super::ToolRepetition::Ok
-            ),
+        assert_eq!(
+            said_after_read(&mut runtime, &input, i..=i, false),
+            "",
             "distinct read_file window {i} must count as progress, not repetition"
         );
     }
@@ -13509,30 +13526,23 @@ fn read_file_covered_range_reread_is_advisory_only_across_batch_boundary() {
         PermissionPolicy::new(PermissionMode::DangerFullAccess),
         vec!["system".to_string()],
     );
-    // A read of a 5000-line file: what it asked for, and the lines it showed.
-    let mut read = |input: &str, start: usize, lines: usize, cut: bool| {
-        let mut output = serde_json::json!({"type": "text", "file": {
-            "filePath": "/w/x.rs", "content": "", "numLines": lines, "startLine": start,
-            "totalLines": 5000, "contentTruncated": cut,
-        }})
-        .to_string();
-        let mut batch = super::ToolBatchRepetitionHardStops::default();
-        runtime.append_tool_repetition_notice(&mut output, "read_file", input, false, &mut batch);
+    let mut read = |input: &str, lines: std::ops::RangeInclusive<usize>, cut: bool| {
+        let said = said_after_read(&mut runtime, input, lines, cut);
         runtime.arm_tool_repetition_hard_stops();
         let next = runtime.next_tool_repetition_hard_stop_notice("read_file", input);
         assert!(next.is_none(), "a covered read never skips the rest of a batch: {next:?}");
-        output.contains("already covered")
+        said.contains("already covered")
     };
 
     // The page after a read that named no limit was not shown by it.
-    assert!(!read(r#"{"path":"x.rs"}"#, 1, 2000, false));
-    assert!(!read(r#"{"path":"x.rs","offset":2001}"#, 2001, 2000, false));
+    assert!(!read(r#"{"path":"x.rs"}"#, 1..=2000, false));
+    assert!(!read(r#"{"path":"x.rs","offset":2001}"#, 2001..=4000, false));
     // Nor was the middle a long read lost to the size cap.
-    assert!(!read(r#"{"path":"y.rs"}"#, 1, 2000, true));
-    assert!(!read(r#"{"path":"y.rs","offset":900,"limit":100}"#, 900, 100, false));
+    assert!(!read(r#"{"path":"y.rs"}"#, 1..=2000, true));
+    assert!(!read(r#"{"path":"y.rs","offset":900,"limit":100}"#, 900..=999, false));
     // Lines both pages showed: said once a turn, and never a stop.
-    assert!(read(r#"{"path":"x.rs","offset":1990,"limit":20}"#, 1990, 20, false));
-    assert!(!read(r#"{"path":"x.rs","offset":20,"limit":10}"#, 20, 10, false));
+    assert!(read(r#"{"path":"x.rs","offset":1990,"limit":20}"#, 1990..=2009, false));
+    assert!(!read(r#"{"path":"x.rs","offset":20,"limit":10}"#, 20..=29, false));
 }
 
 #[test]
@@ -13673,22 +13683,10 @@ fn read_file_covered_range_advisory_does_not_preflight_hard_stop_same_batch() {
         vec!["system".to_string()],
     );
 
-    assert!(matches!(
-        runtime.note_tool_repetition(
-            "read_file",
-            r#"{"path":"x.rs","offset":0,"limit":100}"#,
-            false,
-        ),
-        super::ToolRepetition::Ok
-    ));
-    assert!(matches!(
-        runtime.note_tool_repetition(
-            "read_file",
-            r#"{"path":"x.rs","offset":10,"limit":20}"#,
-            false,
-        ),
-        super::ToolRepetition::Advise(_)
-    ));
+    let first = said_after_read(&mut runtime, r#"{"path":"x.rs","offset":0,"limit":100}"#, 1..=100, false);
+    assert_eq!(first, "");
+    let again = said_after_read(&mut runtime, r#"{"path":"x.rs","offset":10,"limit":20}"#, 10..=29, false);
+    assert!(again.contains("already covered"), "{again:?}");
     assert!(
         runtime
             .next_tool_repetition_hard_stop_notice(
@@ -13716,22 +13714,10 @@ fn read_file_covered_range_does_not_mark_parallel_batch_repetition_risk() {
         vec!["system".to_string()],
     );
 
-    assert!(matches!(
-        runtime.note_tool_repetition(
-            "read_file",
-            r#"{"path":"service.go","offset":2,"limit":220}"#,
-            false,
-        ),
-        super::ToolRepetition::Ok
-    ));
-    assert!(matches!(
-        runtime.note_tool_repetition(
-            "read_file",
-            r#"{"path":"service.go","offset":20,"limit":40}"#,
-            false,
-        ),
-        super::ToolRepetition::Advise(_)
-    ));
+    let first = said_after_read(&mut runtime, r#"{"path":"service.go","offset":2,"limit":220}"#, 2..=221, false);
+    assert_eq!(first, "");
+    let again = said_after_read(&mut runtime, r#"{"path":"service.go","offset":20,"limit":40}"#, 20..=59, false);
+    assert!(again.contains("already covered"), "{again:?}");
     runtime.arm_tool_repetition_hard_stops();
 
     let allow = PermissionOutcome::Allow;
@@ -13775,35 +13761,17 @@ fn read_file_range_state_resets_at_turn_start() {
         vec!["system".to_string()],
     );
 
-    assert!(matches!(
-        runtime.note_tool_repetition(
-            "read_file",
-            r#"{"path":"x.rs","offset":0,"limit":100}"#,
-            false,
-        ),
-        super::ToolRepetition::Ok
-    ));
-    assert!(matches!(
-        runtime.note_tool_repetition(
-            "read_file",
-            r#"{"path":"x.rs","offset":10,"limit":20}"#,
-            false,
-        ),
-        super::ToolRepetition::Advise(_)
-    ));
+    let first = said_after_read(&mut runtime, r#"{"path":"x.rs","offset":0,"limit":100}"#, 1..=100, false);
+    assert_eq!(first, "");
+    let again = said_after_read(&mut runtime, r#"{"path":"x.rs","offset":10,"limit":20}"#, 10..=29, false);
+    assert!(again.contains("already covered"), "{again:?}");
     runtime.arm_tool_repetition_hard_stops();
     runtime
         .begin_turn_once("new user intent".to_string(), false)
         .expect("turn start should reset per-turn read ranges");
 
-    assert!(matches!(
-        runtime.note_tool_repetition(
-            "read_file",
-            r#"{"path":"x.rs","offset":10,"limit":20}"#,
-            false,
-        ),
-        super::ToolRepetition::Ok
-    ));
+    let next_turn = said_after_read(&mut runtime, r#"{"path":"x.rs","offset":10,"limit":20}"#, 10..=29, false);
+    assert_eq!(next_turn, "");
 }
 
 #[test]

@@ -1847,7 +1847,8 @@ mod tests {
             (
                 "grep_search",
                 pretty(&serde_json::json!({
-                    "mode": "files_with_matches", "numFiles": 2, "filenames": ["/ws/a.rs", "/ws/b.rs"],
+                    "mode": "files_with_matches", "numFiles": 40,
+                    "filenames": (0..40).map(|n| format!("/ws/{n}.rs")).collect::<Vec<_>>(),
                 })),
             ),
             (
