@@ -2939,9 +2939,12 @@ function diffTyped(tab, typed) {
   const was = isDirty(tab);
   tab.draft = typed;
   tab.saved = false;
+  // Typed in, it is no glance any more: the next one would take its seat, typing and all (`editorTyped`).
+  const glanced = tab.preview;
+  if (glanced) tab.preview = false;
   paintSaveNote(tab);
   scheduleAutoSave(tab);
-  if (was !== isDirty(tab)) renderTabs();
+  if (was !== isDirty(tab) || glanced) renderTabs();
 }
 
 function paintDiffMerge(view, tab) {
