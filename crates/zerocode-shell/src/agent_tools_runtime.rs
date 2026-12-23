@@ -8502,6 +8502,24 @@ pub(super) fn answer_computer_command_with(
         Ok(command) => command,
         Err(refusal) => return computer_cli_error(wants_json, &refusal.code, &refusal.message),
     };
+    // The picture's file is the window's to write: the helper never hears of it.
+    let out = command
+        .params
+        .as_object_mut()
+        .and_then(|params| params.remove(zerocode_core::computer_use::PICTURE_OUT_FLAG))
+        .and_then(|out| out.as_str().map(PathBuf::from));
+    // Behind an act that was refused the look never ran, and the picture of an
+    // earlier one under the same name would be opened as the new screen.
+    if let Some(taken) = out.as_deref().filter(|out| out.exists()) {
+        return computer_cli_error(
+            command.json,
+            zerocode_core::computer_use_protocol::error_code::INVALID_ARGUMENT,
+            &format!(
+                "{} is there already: give every look a new name",
+                taken.display()
+            ),
+        );
+    }
     if let Some(refusal) = refused_at_the_door(&command) {
         return refusal;
     }
@@ -8834,7 +8852,7 @@ pub(super) fn answer_computer_command_with(
                     next.into(),
                 );
             }
-            let png = computer_use::export_screenshot(&mut result);
+            let png = computer_use::export_screenshot(&mut result, out.as_deref());
             if command.method == ComputerMethod::Screenshot
                 && let Some(png) = png
             {
@@ -10142,7 +10160,7 @@ pub(super) fn desktop_compare(
     let mut exported = serde_json::json!({
         "screenshot": { "data": base64::engine::general_purpose::STANDARD.encode(picture) }
     });
-    computer_use::export_screenshot(&mut exported);
+    computer_use::export_screenshot(&mut exported, None);
     answer["diffPath"] = exported
         .pointer("/screenshot/path")
         .cloned()
@@ -10623,6 +10641,82 @@ fn computer_cli_error_with(
     }
 }
 
+/// A look in words: its picture's file and how its pixels lie on the screen,
+/// what changed, the words that were read and the numbers put on the picture.
+/// The tree is `get-app-state`'s to print. (Of 148 `observe` in 14 days of
+/// records, 113 were cut by a script of some 500 characters down to the
+/// picture's path.)
+fn look_in_words(value: &serde_json::Value) -> String {
+    use serde_json::Value;
+    use zerocode_core::computer_use_protocol::frame::ShotFrame;
+    use zerocode_core::computer_use_protocol::marks::{LOOK_ID_KEY, legend_line};
+    use zerocode_core::computer_use_protocol::words::{ReadLine, reading_order};
+
+    let list = |pointer: &str| value.pointer(pointer).and_then(Value::as_array);
+    let whole = |number: &Value| number.as_f64().unwrap_or_default().round();
+    let mut said = Vec::new();
+    if let Some(path) = value.pointer("/screenshot/path").and_then(Value::as_str) {
+        let placed = ShotFrame::from_answer(value).map_or_else(String::new, |placed| {
+            let (x, y) = placed.origin();
+            format!(" (origin {x},{y} scale {})", placed.scale())
+        });
+        said.push(format!("Screenshot: {path}{placed}"));
+    } else if let Some(why) = value.get("screenshotStatus").filter(|why| !why.is_null()) {
+        said.push(format!("no picture: {why}"));
+    }
+    if let Some(changed) = list("/changed") {
+        let places: Vec<String> = changed
+            .iter()
+            .map(|at| {
+                let [x, y, width, height] =
+                    ["x", "y", "width", "height"].map(|key| whole(&at[key]));
+                format!("{x},{y} {width}x{height}")
+            })
+            .collect();
+        let share = value["changedShare"].as_f64().unwrap_or_default() * 100.0;
+        said.push(if places.is_empty() {
+            "changed: nothing".into()
+        } else {
+            format!("changed: {share:.1}% — {}", places.join("; "))
+        });
+    }
+    if value["stuck"] == true {
+        said.push("stuck: the same act again and again, and nothing changed".into());
+    }
+    if value["settle"]["settled"] == false {
+        let waited = &value["settle"]["waitedMs"];
+        said.push(format!("not seen to go still in {waited} ms"));
+    }
+    if let Some(count) = value.get(crate::emulator::checks::COUNT_KEY) {
+        said.push(format!("shown by {count}"));
+    }
+    if let Some(read) = list("/text") {
+        said.push("read, each at its middle:".into());
+        said.extend(
+            reading_order(read.iter().filter_map(ReadLine::from_value).collect())
+                .iter()
+                .map(|line| {
+                    let (x, y) = line.center();
+                    format!("{x:.0},{y:.0} {}", line.text)
+                }),
+        );
+    }
+    if let Some(marks) = value.get("marks").filter(|marks| !marks.is_null()) {
+        match list("/marks/items") {
+            Some(items) => {
+                let look = marks[LOOK_ID_KEY].as_str().unwrap_or_default();
+                said.push(format!("{LOOK_ID_KEY}: {look}"));
+                said.extend(items.iter().filter_map(legend_line));
+            }
+            None => said.push(format!("marks: {marks}")),
+        }
+    }
+    if let Some(count) = value.pointer("/tree/elementCount").and_then(Value::as_u64) {
+        said.push(format!("tree: {count} elements (get-app-state prints it)"));
+    }
+    said.join("\n")
+}
+
 pub(super) fn computer_pretty(
     method: zerocode_core::computer_use::ComputerMethod,
     value: &serde_json::Value,
@@ -10698,6 +10792,9 @@ pub(super) fn computer_pretty(
                 .map(|path| format!("\nScreenshot: {path}"))
                 .unwrap_or_default();
             format!("{tree}{screenshot}")
+        }
+        ComputerMethod::Observe | ComputerMethod::Screenshot | ComputerMethod::Zoom => {
+            look_in_words(value)
         }
         // A person's turn whose code the window typed says what went in, where,
         // and how the field read back — one line a script can read and nothing
