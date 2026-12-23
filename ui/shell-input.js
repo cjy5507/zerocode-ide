@@ -537,7 +537,8 @@ const OPEN_COMPOSITION_GAP_MS = 3 * TYPING_RUN_GAP_MS;
 /* The run in progress: `{ target, at, closed, moved }` — where it began, its
  * last key's moment, whether a move of the person's has ended it (only its
  * unfinished composition may still finish there), and whether the backend
- * moved the screen's answer away from it. `null` between runs. */
+ * moved the screen's answer away from it; a field's run names its `field`
+ * too. `null` between runs. */
 let typingRun = null;
 
 /* What typing into a field holds in place of a pane: a target no terminal key
@@ -554,6 +555,9 @@ let handMoved = { said: "", at: -Infinity };
  * field, a chord (t-67936): a restart's notice holds while they type. */
 let handKeyedAt = -Infinity;
 
+/* Whether that key was the Enter that sends what they typed: before it, they are in the middle of a sentence. */
+let handSentLast = false;
+
 function typedTextPending() {
   return composing || halfLetter !== "" || wordJamos.length > 0 || rescueJamos.length > 0;
 }
@@ -562,6 +566,12 @@ function typingRunHolds(run, now = performance.now()) {
   if (run === null) return false;
   if (typedTextPending()) return true;
   return !run.closed && now - run.at < TYPING_RUN_GAP_MS;
+}
+
+/* Whether the person is in the middle of a sentence: their last key sent nothing, and they paused no longer than
+ * a hand does to pick its next word (`OPEN_COMPOSITION_GAP_MS`). */
+function midSentence() {
+  return typingRun !== null && !handSentLast && performance.now() - typingRun.at < OPEN_COMPOSITION_GAP_MS;
 }
 
 /* Whether a run's own place still exists: its terminal's screen, or the field
@@ -648,6 +658,20 @@ function handWord(event) {
   return NAMED_KEY.test(event.key) ? `keydown ${event.key}` : "keydown";
 }
 
+/* Whether an Enter sends what was typed or only breaks the line. With Shift, and at a pane with Option, it breaks it;
+ * a field of one line has none to break, and an editor breaks it with every Enter. One that ends a composition in a
+ * field sends nothing yet; at a pane's sink it does go down (`commitEnter`). */
+const LINES_BROKEN_BY_ENTER =
+  "textarea:not(.worker-composer-box, .newchat-box, .note-composer-field), [contenteditable]";
+
+function sendsTyped(event) {
+  if (event.key !== "Enter") return false;
+  const at = event.target;
+  if (at === keySink) return !event.shiftKey && !event.altKey;
+  if (event.isComposing || event.keyCode === 229) return false;
+  return at instanceof HTMLInputElement || (!event.shiftKey && !at?.closest?.(LINES_BROKEN_BY_ENTER));
+}
+
 /* Every key, before anything else in this window hears it — ahead of the
  * Ctrl+Tab switcher, which consumes its chord. A key typed into a field
  * starts a field's run; a key that reaches a pane is the run's beat; any
@@ -657,13 +681,14 @@ function noteKeyHand(event) {
   if (event.key === "Shift" || event.key === "Control" || event.key === "Alt" || event.key === "Meta") return;
   if (event.isTrusted) handKeyedAt = performance.now();
   const at = event.target;
+  handSentLast = sendsTyped(event);
   const chord = hasPrimaryModifier(event) || isCtrlTabSwitcherChord(event);
   // A keyboard owner can be a button that moves focus to a terminal. Its
   // activation ends the previous run just like a click, so the first IME
   // commit in the terminal cannot belong to a field (t-180720).
   const press = (event.key === "Enter" || event.key === " ") && at?.matches?.(PRESSED_BY_KEY);
   if (!chord && !press && at !== keySink && at?.closest?.(TYPING_FIELDS)) {
-    typingRun = { target: TYPED_INTO_A_FIELD, at: performance.now(), closed: false, moved: false };
+    typingRun = { target: TYPED_INTO_A_FIELD, field: at, at: performance.now(), closed: false, moved: false };
     return;
   }
   if (!chord && (at === keySink || at === document.body) && frontInputTarget() !== null) {

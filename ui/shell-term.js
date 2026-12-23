@@ -5293,9 +5293,14 @@ function paintAsk() {
   paintAskCount();
   if (kind.clock) askClockTimer = setInterval(paintAskClock, ASK_CLOCK_TICK_MS);
   const changed = ask !== askPainted;
-  // A question that comes up in the middle of a sentence starts on its frame: the sentence's own Enter or Space
-  // was pressing 「한 번 허용」.
-  if (changed && !docked && backendEventNow && typingRunHolds(typingRun)) askFocus = askFrame;
+  // A question that comes up while a hand is typing starts on its frame: the sentence's own Enter or Space was
+  // pressing 「한 번 허용」. A field asked for by the very pane they type in does not: what comes next is the password.
+  // Nor does one asked for right after the last one was sent: `passwd` asks three times in a row.
+  const typing = midSentence() || typingRunHolds(typingRun);
+  const theirs = Boolean(view.focus) &&
+    (sameInputTarget(typingRun?.target ?? null, { kind: "term", term: ask.term }) ||
+      (handSentLast && askFrame.contains(typingRun?.field ?? null)));
+  if (changed && !docked && backendEventNow && typing && !theirs) askFocus = askFrame;
   askPainted = ask;
   if (docked) {
     // Out of the modal stack first: a docked card has no focus trap and no
