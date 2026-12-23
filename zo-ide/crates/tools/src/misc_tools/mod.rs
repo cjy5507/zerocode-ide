@@ -33,10 +33,6 @@ pub use smart_router::{
     note_turn_ended, pending_turn_end_lines, turn_end_lines_delivered, TurnEndLines, TURN_END_LINES_PREFIX,
 };
 pub use smart_router::{
-    challenger_path, jev_challenger_mode_from, note_challenger_verdicts, read_learning_outcomes,
-    ChallengerRow, CHALLENGER_FILE, CHALLENGER_ROUTE_SOURCE, CHALLENGER_RUBRIC_VERSION,
-};
-pub use smart_router::{
     command_guard_path, jev_command_guard_mode_from, jev_tool_text_guard_mode_from,
     note_tool_guard_turn, tool_text_guard_path, CommandGuardLabelRow, CommandGuardRow,
     ToolGuardJudge, ToolTextGuardLabelRow, ToolTextGuardRow, COMMAND_GUARD_FILE,

@@ -373,18 +373,12 @@ impl JevDoor {
         }
     }
 
-    /// Clear `body` as a request of `row`'s — the key, the switch, the
-    /// workspace's consent and the day's budget asked, and every text the
-    /// row points at cleared as the door clears it (each line that may carry
-    /// a credential withheld, then cut to its cap) — without sending or
-    /// counting anything. For a seat whose words leave by another road
-    /// before they reach the judge: the challenger's design request carries
-    /// the head of the task to the person's own provider, and it is these
-    /// bytes, cleared by the door as it stands the moment before they
-    /// leave, that go — never the task as the spawn was handed it.
+    /// `body` as [`Self::pass`] would clear it now, without sending or
+    /// counting anything: what the review replay prices before it buys.
     ///
     /// # Errors
     /// The door's refusal, as [`Self::pass`] would answer it now.
+    #[cfg(test)]
     pub fn clear(&self, row: &JevUse, key: bool, body: Value) -> Result<Cleared, Refused> {
         let settings = self.settings_file.as_deref().map_or_else(|| self.settings.clone(), read_settings);
         let asking = door::Asking {
@@ -393,11 +387,7 @@ impl JevDoor {
             workspace: self.workspace.as_deref(),
             sent_today: count::sent(&self.requests),
         };
-        let cleared = door::may_send(row, &asking, body)?;
-        if !self.seat_asks_now(row) { Err(Refused::Off) }
-        else if settings.model != self.settings.model || settings.decisions != self.settings.decisions { Err(Refused::SettingsChanged) }
-        else if self.resting(row) { Err(Refused::Resting) }
-        else { Ok(self.noting_rest(cleared)) }
+        self.may_send_now(row, &settings, &asking, body)
     }
 
     /// Ask the door about a key check; cleared, it is counted in the day.
@@ -1173,7 +1163,7 @@ mod tests {
                 senders.push((path.display().to_string(), text.contains("ServerSaid::of(")));
             }
         }
-        assert!(senders.len() >= 11, "the scan found the seats: {senders:?}");
+        assert!(senders.len() >= 10, "the scan found the seats: {senders:?}");
         let silent: Vec<&String> =
             senders.iter().filter(|(_, keeps)| !keeps).map(|(path, _)| path).collect();
         assert!(silent.is_empty(), "these seats drop what the server said: {silent:?}");

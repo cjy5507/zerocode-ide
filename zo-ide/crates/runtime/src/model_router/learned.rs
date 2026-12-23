@@ -238,11 +238,6 @@ impl LearnedSpecialtyHint {
 /// one subagent target the way the plain feedback hint is. One sample per
 /// attributed attempt, never a fold — the same learning samples every other
 /// learner reads (`learning_samples`).
-///
-/// Shared by [`LearnedSpecialtyHint::compute`] and [`learned_rate`], so the
-/// rate the challenger arm holds a newcomer to is the incumbent's record as
-/// the router itself weighs it — the same decay, the same verdict weight,
-/// the same pin exclusion — and never a second reading of the same rows.
 fn weighted_tallies(
     records: &[RouteOutcomeRecord],
     now: u64,
@@ -271,31 +266,6 @@ fn weighted_tallies(
         }
     }
     per_role_model
-}
-
-/// The weighted win rate of `model_id` for `role` — the incumbent's own
-/// record, as the learner weighs it — or `None` while the pair has fewer
-/// weighted decisive samples than the learner itself requires before it
-/// says anything (`MIN_WEIGHTED_DECISIVE_SAMPLES`).
-///
-/// This is the line a challenger's standing must clear before its evidence
-/// may move the role's model (`zerocode_core::jev::challenger::Standing::passes`):
-/// read here, from the same tallies and the same floor as the specialty
-/// hint, because a bar spelled by another reader would be another bar. A
-/// pair under the floor has no rate, and a challenger is held to nothing it
-/// cannot be measured against.
-#[must_use]
-pub fn learned_rate(
-    records: &[RouteOutcomeRecord],
-    now: u64,
-    role: RouteRole,
-    model_id: &str,
-    canonicalize_model: impl Fn(&str) -> String,
-) -> Option<f64> {
-    let model = canonicalize_model(model_id);
-    let (won, lost) = weighted_tallies(records, now, canonicalize_model).remove(&(role, model))?;
-    let own_weighted = won + lost;
-    (own_weighted >= MIN_WEIGHTED_DECISIVE_SAMPLES).then(|| won / own_weighted)
 }
 
 /// `records` with `routeSource` `"pin"` — or `"repository-pin"`, the same

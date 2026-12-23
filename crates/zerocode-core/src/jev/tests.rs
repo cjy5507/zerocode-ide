@@ -1353,7 +1353,7 @@ fn the_agent_tool_seat_names_the_wires_bounds_and_never_rises() {
     );
     assert_eq!(AGENT_TOOL_DEADLINE_MS, SKILL_SEARCH_APPLY_DEADLINE_MS);
     assert_eq!(AGENT_TOOL_ASK_OPTIONS, ["yes", "no"]);
-    assert_eq!(JEV_USES.len(), 24);
+    assert_eq!(JEV_USES.len(), 23);
 }
 
 /// A person's decisions are one row of the table (t-62170), and the row
@@ -2344,11 +2344,6 @@ fn every_seat_names_its_rubric_and_how_its_labels_name_a_request() {
     );
     assert_eq!(TOOL_TEXT_GUARD.request_name, &["judged"]);
     assert_eq!(ROUTING.rubric_version, questions::ROUTING_RUBRIC_VERSION);
-    assert_eq!(
-        CHALLENGER.rubric_version,
-        questions::CHALLENGER_RUBRIC_VERSION,
-        "the number the arm stamps on every row that asked"
-    );
     assert_eq!(RECALL.request_name, &["query", "notes"]);
     assert_eq!(
         ZO_STEP_EFFORT.request_name,
@@ -2631,17 +2626,6 @@ fn asked_here(row: &JevUse) -> Option<Vec<Value>> {
                 .questions,
             ]
         }
-        id if id == CHALLENGER.id => vec![
-            challenger::ask(
-                "dp-1",
-                "make the index faster",
-                &challenger::Designs {
-                    incumbent: "cache it",
-                    challenger: "stream it",
-                },
-            )
-            .questions,
-        ],
         // Alone, and with every branch a reading is asked ahead of (t-32797).
         id if id == REFLEX_DECIDE.id => vec![
             reflex_decide::questions(),

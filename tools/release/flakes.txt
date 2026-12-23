@@ -95,8 +95,6 @@ zo:misc_tools::smart_router::probe_exec::live_path_tests::decision_shadow::routi
 # `Instant::now` on the machine, not a clock the test stands still) and once in three runs read the wall past it;
 # green solo ×3. The same wall-clock-under-load family as the lines above; `shell_path` is unchanged by the branch.
 root:shell_path::tests::a_real_shell_is_read_and_a_stuck_one_is_killed
-zo:a_verifier_is_watched_over_a_file_its_tree_holds_that_the_index_let_go_of
-zo:a_verifier_names_the_source_it_read_from_its_start_and_never_one_it_did_not_see
 
 # The errand's wall test: under load the fake CLI (a shell script) has not yet written its child's pid when the
 # three-second wall ends it, so the test stops at 「the run started a child of its own」 (value/tests.rs:781) before

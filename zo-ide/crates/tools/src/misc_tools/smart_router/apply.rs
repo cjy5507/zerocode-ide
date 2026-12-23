@@ -116,13 +116,11 @@ impl SmartRouteContext {
         let need_raw_records = settings.feedback_informed_auto
             || settings.learned_specialty != LearnedSpecialtyMode::Off
             || route_calibration_enabled();
-        // As every learner reads them: the challenger arm's samples count
-        // only while its seat stands behind them now (t-6263).
         let raw_records = need_raw_records
             .then(|| {
                 std::env::current_dir()
                     .ok()
-                    .and_then(|cwd| super::read_learning_outcomes(&cwd).ok())
+                    .and_then(|cwd| runtime::read_route_outcomes(&cwd).ok())
             })
             .flatten();
         // P3 canonicalization-at-read: summarize through the injected
@@ -457,14 +455,6 @@ pub(super) fn route_source_label_for(source: RouteDecisionSource, request: &Rout
 /// Asked by the spawn: a person's pin is honored verbatim.
 pub(crate) fn route_source_is_a_persons(source: &str) -> bool {
     matches!(source, "pin" | "explicit")
-}
-
-/// Whether a persisted `routeSource` word says somebody named the model by
-/// hand — the person, or a repository's committed pin — rather than the
-/// router picking it. Asked by the challenger arm: a model chosen by hand is
-/// not the route it measures.
-pub(crate) fn route_source_was_chosen_by_hand(source: &str) -> bool {
-    route_source_is_a_persons(source) || source == REPOSITORY_PIN_SOURCE
 }
 
 /// Smuggle key carrying the route reason inside a fan-out member's JSON object;

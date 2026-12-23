@@ -60,8 +60,9 @@ const CACHE_LEDGER: &str = "judgment-cache.jsonl";
 /// named them. A person's mark on one outlives its row, so the note a failed
 /// delete left and the first start still erase its ledger where the mark
 /// stands, as they did while it had a row.
-const RETIRED_SEATS: [(&str, &str); 10] = [
+const RETIRED_SEATS: [(&str, &str); 11] = [
     ("browser_read", "browser-read.jsonl"),
+    ("challenger", "challenger.jsonl"),
     ("compaction", "compaction-relevance.jsonl"),
     ("file_pick", "file-pick.jsonl"),
     ("judgment_cache", CACHE_LEDGER),

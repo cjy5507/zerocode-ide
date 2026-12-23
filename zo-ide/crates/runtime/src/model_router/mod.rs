@@ -43,7 +43,7 @@ pub use decision::{
     AxisMetrics, AxisReading, AxisSample, DecisionAnswer, DecisionRejection, DecisionVerdict,
     CALIBRATION_BINS, PROBABILITY_SUM_TOLERANCE,
 };
-pub use learned::{learned_rate, LearnedSpecialtyEntry, LearnedSpecialtyHint};
+pub use learned::{LearnedSpecialtyEntry, LearnedSpecialtyHint};
 pub use outcome::{
     is_terminal_outcome_status, read_route_outcomes,
     record_route_outcome, resolve_verdict_basis, route_outcome_log_path,
@@ -52,7 +52,7 @@ pub use outcome::{
     weighted_feedback_hint_for_route_key, DecisionKind, DecisionOutcomeStat,
     RouteOutcomeBucket, RouteOutcomeRecord, RouteOutcomeSummary, VerdictBasis, VerdictSubject,
     VerifyMetrics, RouteTaxCall, CONFIDENT_DECISIVE_SAMPLES, ROUTE_TAX_ROUTE_KEY,
-    OUTCOME_COMPLETED, OUTCOME_FAILED, OUTCOME_STOPPED, SEAT_SAMPLE_SOURCE,
+    OUTCOME_COMPLETED, OUTCOME_FAILED, OUTCOME_STOPPED,
 };
 pub use policy::{
     default_difficulty_tier, dynamic_deep_tier_models,

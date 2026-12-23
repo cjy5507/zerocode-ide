@@ -30,7 +30,6 @@ pub fn default_questions(id: &str) -> Option<Vec<QuestionDefinition>> {
         ),
         (jev::NOTIFY.id, crate::notify_call::question_definitions),
         (jev::BRANCHING.id, crate::branching::question_definitions),
-        (jev::CHALLENGER.id, jev::challenger::question_definitions),
         (jev::CLAIM.id, jev::claim::question_definitions),
         (
             jev::REFLEX_DECIDE.id,

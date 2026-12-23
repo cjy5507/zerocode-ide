@@ -350,8 +350,7 @@
     }
 
     /// A route a repository's committed pin decided is written down with its
-    /// own word, not `pin`, which the spawn reads as the person's selection;
-    /// the challenger arm still leaves it alone, as a model chosen by hand.
+    /// own word, not `pin`, which the spawn reads as the person's selection.
     #[test]
     fn a_repositorys_pin_is_not_written_down_as_the_persons() {
         const MAIN: &str = "claude-sonnet-5";
@@ -368,10 +367,6 @@
         assert_eq!(label("label-persons", &pinned("coding", SAME), &json!({})), "pin");
         assert_eq!(label("label-both", &pinned("coding", SAME), &pinned("coding", SAME)), "pin");
         assert!(!super::route_source_is_a_persons("repository-pin"));
-        for chosen in ["pin", "repository-pin", "explicit"] {
-            assert!(super::route_source_was_chosen_by_hand(chosen), "{chosen}");
-        }
-        assert!(!super::route_source_was_chosen_by_hand("auto"));
     }
 
     /// A pin, and a `deepTierModels` list, are the person's selection only

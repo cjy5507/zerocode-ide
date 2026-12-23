@@ -27,7 +27,6 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 pub mod builtin;
-pub mod challenger;
 pub mod choice;
 pub mod claim;
 pub mod count;
@@ -2959,165 +2958,6 @@ pub const BRANCHING: JevUse = JevUse {
     ),
 };
 
-/// How many of a role's eligible attempts try the model nobody has evidence
-/// for: one in five (user decision 2026-09-22, relayed m-6151).
-///
-/// A model discovery has never routed to earns no outcome rows, and a model
-/// with no rows can never clear [`promote`]'s window — so the lineup this
-/// machine believes in is the one it believed in the day the catalog was
-/// written. One in five is the smallest share that fills a comparison window
-/// inside a working day at this machine's measured rate (4,093 route
-/// outcomes to 2026-09-22), and small enough that four of five attempts are
-/// still the incumbent's.
-pub const CHALLENGER_ONE_IN: u64 = 5;
-
-/// The most of a day's model spend the challenger arm may be: one tenth
-/// (same decision).
-///
-/// Counted by the price table, over the day's own rows, so a quiet day buys
-/// a small experiment and a busy one a larger — a fixed dollar ceiling would
-/// mean either no evidence on a quiet day or a runaway on a busy one.
-pub const CHALLENGER_DAY_SPEND_PERMILLE: u16 = 100;
-
-/// What a design question may carry of the work it is about.
-///
-/// The request in the person's own words, capped as the recall seat caps
-/// one: a judge comparing two answers needs the question, never the
-/// repository.
-pub const CHALLENGER_TASK_CHAR_CAP: usize = RECALL_REQUEST_CHAR_CAP;
-
-/// How many designs a comparison carries: two, the incumbent's and the
-/// challenger's. A third would not be a comparison.
-pub const CHALLENGER_DESIGN_CAP: usize = 2;
-
-/// How much of each design the judge reads — a plan, not a patch. The stall
-/// seat's transcript cap, which is the largest piece of a person's own text
-/// this product already sends through the door.
-pub const CHALLENGER_DESIGN_BYTE_CAP: usize = STALL_TRANSCRIPT_BYTE_CAP;
-
-/// The most tokens a challenger may write for its design — the request's
-/// `max_tokens`, and so the one hard bound the day's reservation stands on.
-///
-/// Derived from the byte cap the judge reads at, not written as its own
-/// number: a token of ASCII is at most four bytes, so this many tokens is
-/// the fewest that can fill the cap, and any more would be words the judge
-/// never sees and the share still pays for. A design in a denser script
-/// fills the cap with fewer tokens and stops sooner; nothing here pays for
-/// a byte the door would cut.
-pub const CHALLENGER_DESIGN_MAX_TOKENS: usize = CHALLENGER_DESIGN_BYTE_CAP / ASCII_BYTES_PER_TOKEN;
-
-/// The most bytes one token of ASCII text can be, for a bound read from a
-/// byte cap.
-const ASCII_BYTES_PER_TOKEN: usize = 4;
-
-/// The wall past which a challenger's design request is dropped, in
-/// milliseconds — and the attempt, which acts on the incumbent's design
-/// anyway, has waited on nothing.
-///
-/// Ninety seconds: the incumbent's own first turn — the plan the design is
-/// compared with — is what the comparison waits for regardless, and this
-/// machine's implementation spawns take longer than that to their first
-/// message more often than not (p50 of 56 minutes to a turn's end); a wall
-/// shorter than a paragraph's worth of reasoning tokens at a provider's slow
-/// hour would drop designs for lateness the comparison never felt. Past it
-/// the row says `timeout`, the reservation settles at what was reserved, and
-/// the incumbent is not compared with a design that never came.
-pub const CHALLENGER_DESIGN_WALL_MS: u64 = 90_000;
-
-/// What the challenger seat's answers must bound above before `auto` scores
-/// a comparison that moves a role's model: nine in ten, the recall seat's
-/// line, because a judgment that does not come back costs nothing here —
-/// the incumbent acted either way and the row is simply unlabeled.
-pub const CHALLENGER_ANSWER_FLOOR_PERMILLE: u16 = RECALL_ANSWER_FLOOR_PERMILLE;
-
-/// The challenger seat's agreement line (§4): four in five of its scored
-/// comparisons must name the design the verification loop later vindicated.
-/// The recall seat's budget, for the same reason — a seat that names the
-/// winner four times in five is reading quality; one that names it half the
-/// time is a coin this product would be spending money to flip.
-pub const CHALLENGER_AGREEMENT_FLOOR_PERMILLE: u16 = RECALL_AGREEMENT_FLOOR_PERMILLE;
-
-/// The wall past which a comparison is dropped, in milliseconds.
-///
-/// Nothing waits on it: the incumbent's design is what the attempt acts on,
-/// and the score lands afterwards on a row already written. Two seconds is
-/// therefore a staleness line rather than a wait — past it the attempt has
-/// usually moved on and the row is better left unlabeled than labeled late.
-pub const CHALLENGER_APPLY_DEADLINE_MS: u64 = 2_000;
-
-/// Whether a model nobody has evidence for is worth what it costs to find
-/// out — the challenger arm (user decision 2026-09-22, relayed m-6151).
-///
-/// Discovery moves a family alias to the newest release on its own
-/// (`model_discovery`), and the router learns from outcomes on its own
-/// (`model_router::learned`), but nothing in between ever tries a model the
-/// catalog ranks below the incumbent. So a new release is either adopted
-/// wholesale by an alias move or never measured at all, and "Fable outranks
-/// Opus" stays a sentence in a shipped table rather than a thing this
-/// machine has observed.
-///
-/// This seat closes that gap the way the pool seats close theirs. One in
-/// [`CHALLENGER_ONE_IN`] eligible attempts asks the challenger for the same
-/// design the incumbent is about to act on; the attempt acts on the
-/// INCUMBENT's design either way, and the two — anonymized, so the judge
-/// scores the plan rather than the name — are put to Jev as a closed
-/// comparison. The label is quality: the verification loop's own verdict
-/// where the attempt has one, and the anonymized comparison where it does
-/// not. A finished attempt is never a win by itself
-/// ([[agent-turn-done-is-not-task-verified]]).
-///
-/// What it sends is the request and two designs. What it decides is nothing
-/// a person waits on: `shadow` records the score, `on` is the person's own
-/// word, and `auto` lets a role's model move only once the seat's own
-/// comparisons clear its line over a window and the challenger's Wilson
-/// lower bound passes the incumbent's rate for THAT role ([`promote`]) —
-/// which is also what takes it back down.
-///
-/// Held back on purpose: verification, review, the release lane and guarded
-/// flows (payment, operator) never draw a challenger, and neither does a
-/// retry or a handover — a second opinion is not what a retry needs.
-pub const CHALLENGER: JevUse = JevUse {
-    id: "challenger",
-    setting: "jevChallenger",
-    modes: &[JevMode::Off, JevMode::Shadow, JevMode::On, JevMode::Auto],
-    repeat: None,
-    sends: &[
-        Sent {
-            at: "/state/task",
-            cap: Cap::Chars(CHALLENGER_TASK_CHAR_CAP),
-        },
-        Sent {
-            at: "/state/designs",
-            cap: Cap::Items(CHALLENGER_DESIGN_CAP),
-        },
-        Sent {
-            at: "/state/designs/*/body",
-            cap: Cap::Bytes(CHALLENGER_DESIGN_BYTE_CAP),
-        },
-    ],
-    ledger: "challenger.jsonl",
-    promotes: true,
-    answer_floor_permille: Some(CHALLENGER_ANSWER_FLOOR_PERMILLE),
-    press_floor_permille: None,
-    agreement_floor_permille: Some(CHALLENGER_AGREEMENT_FLOOR_PERMILLE),
-    apply_deadline_ms: Some(CHALLENGER_APPLY_DEADLINE_MS),
-    window_forgives: Some(FORGIVES_A_BAD_MINUTE),
-    agreement_rows_wanted: Some(A_WINDOW_OF_COMPARISONS),
-    agreement_kind: AgreementKind::Comparison,
-    // The incumbent's design, which the attempt acts on anyway.
-    baseline: Baseline::TodaysRule,
-    current_side: CurrentSide::Model,
-    negatives_wanted: Some(NEGATIVES_WANTED),
-    confidence_bands: Some(ConfidenceBands::ROUTED),
-    reads_act_line: false,
-    rubric_version: questions::CHALLENGER_RUBRIC_VERSION,
-    request_name: &[challenger::ATTEMPT.canonical],
-    names: Naming::Request,
-    regrade: Regrade::AsWritten,
-    auto_starts: promote::Stand::Recording,
-    abstain: Abstain::Offered,
-};
-
 /// One turn's completion claims put beside the tool output that can support
 /// them. A new seat records first; its hindsight is the person's next turn.
 pub const CLAIM_LIMIT: usize = 8;
@@ -3519,7 +3359,7 @@ pub static WALK_USES: &[&JevUse] = &[
 
 /// Available integration points and their wire contracts. This is not a
 /// list of active decisions. A switch never creates a registration.
-pub static JEV_USES: [JevUse; 24] = [
+pub static JEV_USES: [JevUse; 23] = [
     ROUTING,
     RECALL,
     SKILLS,
@@ -3539,7 +3379,6 @@ pub static JEV_USES: [JevUse; 24] = [
     CUSTOM_DECISIONS,
     NOTIFY,
     BRANCHING,
-    CHALLENGER,
     CLAIM,
     COMMAND_GUARD,
     TOOL_TEXT_GUARD,

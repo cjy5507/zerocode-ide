@@ -368,8 +368,11 @@ fn the_rows_of_the_newest_version_start_after_the_last_row_another_answered() {
     // A seat whose writer never versioned its words and whose labels name
     // their request by its attempt: every row here is its series, as every
     // ledger was read before.
-    let seat = &crate::jev::CHALLENGER;
-    assert_eq!(seat.request_name, &["attempt"]);
+    let seat = &JevUse {
+        rubric_version: UNVERSIONED_RUBRIC,
+        request_name: &["attempt"],
+        ..crate::jev::STEP_EFFORT
+    };
     let answered = |at: i64, model: Option<&str>| {
         let mut row =
             json!({"at": at, "attempt": format!("a{at}"), "outcome": "answered", "elapsedMs": 1});
@@ -3591,12 +3594,12 @@ fn a_rise_needs_paired_costs_and_latencies_inside_the_named_bar() {
 }
 
 /// Decision 1a of t-26584 (t-47783): the cost line reads a seat whose
-/// current side is a model, and only such a seat. The challenger's current
-/// side is the incumbent's design, a model's answer: +1% in cost still holds
-/// it. Recall's current side is its own order, a rule that spends no tokens,
-/// so its rise is read on quality and latency alone — a gain over the line
-/// and a p95 under five percent above the current side's raise it, however
-/// many tokens the candidate spends against the rule's none.
+/// current side is a model, and only such a seat: one row, read both ways.
+/// Were recall's current side a model's answer, +1% in cost would hold it.
+/// It is its own order, a rule that spends no tokens, so its rise is read on
+/// quality and latency alone — a gain over the line and a p95 under five
+/// percent above the current side's raise it, however many tokens the
+/// candidate spends against the rule's none.
 #[test]
 fn the_cost_line_reads_a_model_current_side_and_a_rule_side_rises_on_quality_and_latency() {
     let priced = |seat: &JevUse, tokens: (u64, u64), ms: (u64, u64)| {
@@ -3612,7 +3615,10 @@ fn the_cost_line_reads_a_model_current_side_and_a_rule_side_rises_on_quality_and
         }));
         rows
     };
-    let model = &crate::jev::CHALLENGER;
+    let model = &JevUse {
+        current_side: CurrentSide::Model,
+        ..crate::jev::RECALL
+    };
     let inside = judge_seat(model, &priced(model, (1_009, 1_000), (1_049, 1_000)))
         .expect("judged")
         .verdict;

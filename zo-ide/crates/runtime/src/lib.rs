@@ -291,7 +291,7 @@ pub use model_router::{
     OUTCOME_COMPLETED, OUTCOME_FAILED, OUTCOME_STOPPED,
     SwitchTrigger,
     DecisionOutcomeStat, EffortCeiling, FreshnessPolicy, LaneRouteMetadata,
-    learned_rate, LearnedSpecialtyEntry, LearnedSpecialtyHint, VerdictBasis, VerdictSubject, VerifyMetrics,
+    LearnedSpecialtyEntry, LearnedSpecialtyHint, VerdictBasis, VerdictSubject, VerifyMetrics,
     ACCURACY_MIN_DECISIVE, CONFIDENT_DECISIVE_SAMPLES,
     ModelCapability, ModelDescriptor, ModelInventory, ModelStatus, ModelTier, RoleOverride,
     RoleSelector, RouteAudit, RouteAutoClassifierMode, RouteConfidence, RouteContextNeed,

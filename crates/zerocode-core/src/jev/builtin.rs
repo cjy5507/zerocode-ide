@@ -561,7 +561,6 @@ mod tests {
             "agent_tool",
             "notify",
             "branching",
-            "challenger",
             "claim",
             "command_guard",
             "tool_text_guard",
@@ -572,6 +571,7 @@ mod tests {
         // read as nothing, and move no other seat.
         let retired = [
             ("browser_read", "jevBrowserRead"),
+            ("challenger", "jevChallenger"),
             ("compaction", "jevCompaction"),
             ("file_pick", "jevFilePick"),
             ("judgment_cache", "jevJudgmentCache"),

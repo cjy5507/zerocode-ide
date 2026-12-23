@@ -15,13 +15,6 @@
 /// — and so a seat that moved its words on cannot stand on those rows.
 pub const UNVERSIONED_RUBRIC: u32 = 1;
 
-/// The challenger arm's comparison: the words the judge is asked
-/// ([`crate::jev::challenger::ask`]) and the two designs' shape. Every row
-/// that asked names it ([`crate::jev::summary::RUBRIC_VERSION`]), so a changed
-/// question starts a series of its own (t-6263 R5). The words are
-/// [`crate::jev::challenger::rubric_words`], pinned to this number by the
-/// challenger's own `the_version_is_pinned_to_the_words` (t-9469).
-pub const CHALLENGER_RUBRIC_VERSION: u32 = 1;
 /// The recall seat's rubric — the level asked of each note — whose words are
 /// zo's `runtime::memory::rerank::rubric_words` and are pinned there
 /// (`the_version_is_pinned_to_the_words`, t-9469; the function did not exist
