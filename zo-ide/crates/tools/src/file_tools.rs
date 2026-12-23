@@ -436,15 +436,15 @@ pub(crate) fn dispatch(
     }
 }
 
-/// Acquire the cross-process write lease for a `write_file`/`edit_file`/`MultiEdit` target
-/// before the write runs (track 4-2). A no-op unless the context carries a
+/// Acquire the cross-process write lease for a `write_file`/`edit_file`/`MultiEdit`/
+/// `NotebookEdit` target before the write runs (track 4-2). A no-op unless the context carries a
 /// `lease_owner` (a spawned agent / identified session) **and** the workspace
 /// guard is opt-in enabled — so solo, single-process editing is never gated.
 ///
 /// On a live conflict the write is refused with the holder's identity so the
 /// agent can coordinate instead of silently clobbering a sibling's in-flight
 /// edit. The lease is keyed on the same absolute path the write resolves to.
-fn enforce_write_lease(ctx: &ToolContext, path: &str) -> Result<(), ToolError> {
+pub(crate) fn enforce_write_lease(ctx: &ToolContext, path: &str) -> Result<(), ToolError> {
     let Some(owner) = ctx.lease_owner.as_deref() else {
         return Ok(());
     };
@@ -474,7 +474,8 @@ fn enforce_write_lease(ctx: &ToolContext, path: &str) -> Result<(), ToolError> {
             // The writers, as the model calls them (`core_types::tool_names`).
             tool: [CoreTool::Write, CoreTool::Edit, CoreTool::MultiEdit]
                 .map(CoreTool::wire)
-                .join("/"),
+                .join("/")
+                + "/NotebookEdit",
             reason: format!(
                 "file `{}` is being edited by another agent (owner `{}`, pid {}); \
                  coordinate or wait for it to finish instead of overwriting its in-flight changes \
@@ -1356,7 +1357,7 @@ fn patch_report(files: &[PatchedFile<'_>]) -> Result<String, ToolError> {
     to_pretty_json(json!({ "summary": summary, "files": listed }))
 }
 
-fn prepare_guarded_file_write(
+pub(crate) fn prepare_guarded_file_write(
     ctx: &ToolContext,
     enforcer: Option<&PermissionEnforcer>,
     tool_name: &str,
@@ -3152,6 +3153,17 @@ mod boundary_tests {
             super::enforce_write_lease(&ctx_a, &rel).is_ok(),
             "the holder is never blocked by its own lease"
         );
+
+        // A notebook is written under the same lease.
+        let notebook = workspace.join("shared.ipynb").to_string_lossy().into_owned();
+        assert!(super::enforce_write_lease(&ctx_a, &notebook).is_ok());
+        let refused = crate::execute_tool(
+            &ctx_b,
+            "NotebookEdit",
+            &serde_json::json!({ "notebook_path": notebook, "new_source": "x = 1\n" }),
+        )
+        .expect_err("the notebook is agent A's");
+        assert!(refused.to_string().contains("agent-a"), "{refused}");
 
         // A context with no lease owner (solo default) is never gated, even with
         // the guard enabled.

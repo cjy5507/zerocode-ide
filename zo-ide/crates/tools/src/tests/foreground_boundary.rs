@@ -113,6 +113,19 @@ fn non_fullaccess_foreground_still_denies_outside_access() {
             !wpath.exists(),
             "{mode:?}: denied write must not create the file"
         );
+
+        let npath = sib.join("outside.ipynb");
+        let notebook = r#"{"cells":[{"cell_type":"code","id":"a","source":[]}]}"#;
+        std::fs::write(&npath, notebook).expect("seed notebook");
+        let edit = reg.execute(
+            "NotebookEdit",
+            &json!({ "notebook_path": npath.to_string_lossy(), "new_source": "x" }),
+        );
+        assert!(
+            matches!(edit, Err(crate::ToolError::PermissionDenied { .. })),
+            "{mode:?}: outside notebook must stay denied, got {edit:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&npath).unwrap(), notebook);
     }
 
     let _ = std::fs::remove_dir_all(&ws);

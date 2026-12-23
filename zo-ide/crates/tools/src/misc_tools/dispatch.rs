@@ -473,8 +473,10 @@ pub(crate) fn dispatch(
             }),
         ),
         "NotebookEdit" => Some(
-            maybe_enforce_permission_check(enforcer, name, input)
-                .and_then(|()| from_value::<NotebookEditInput>(input).and_then(run_notebook_edit)),
+            maybe_enforce_permission_check(enforcer, name, input).and_then(|()| {
+                from_value::<NotebookEditInput>(input)
+                    .and_then(|inp| run_notebook_edit(inp, enforcer, ctx))
+            }),
         ),
         "Sleep" => Some(from_value::<SleepInput>(input).and_then(|input| run_sleep(&input))),
         // `send_to_user` is the mid-run push tool; `SendUserMessage`/`Brief`

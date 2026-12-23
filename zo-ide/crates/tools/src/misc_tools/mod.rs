@@ -972,8 +972,12 @@ pub(crate) fn run_council(input: &CouncilInput) -> Result<String, ToolError> {
     to_pretty_json(council::execute_council(input)?)
 }
 
-pub(crate) fn run_notebook_edit(input: NotebookEditInput) -> Result<String, ToolError> {
-    to_pretty_json(notebook_tools::execute_notebook_edit(input)?)
+pub(crate) fn run_notebook_edit(
+    input: NotebookEditInput,
+    enforcer: Option<&runtime::permission_enforcer::PermissionEnforcer>,
+    ctx: &ToolContext,
+) -> Result<String, ToolError> {
+    to_pretty_json(notebook_tools::execute_notebook_edit(input, enforcer, ctx)?)
 }
 
 pub(crate) fn run_sleep(input: &SleepInput) -> Result<String, ToolError> {

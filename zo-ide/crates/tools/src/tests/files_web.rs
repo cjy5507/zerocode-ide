@@ -1380,8 +1380,12 @@ fn notebook_edit_replaces_inserts_and_deletes_cells() {
 }"#,
         )
         .expect("write notebook");
+    let ctx = crate::tests::tool_context_outside_cwd_windows();
+    let read = execute_tool(&ctx, "Read", &json!({ "file_path": path })).expect("read the notebook");
+    assert!(read.contains("id: cell-a"), "a read names the cell as the edit does: {read}");
 
-    let replaced = run_tool(
+    let replaced = execute_tool(
+        &ctx,
         "NotebookEdit",
         &json!({
             "notebook_path": path.display().to_string(),
@@ -1395,7 +1399,8 @@ fn notebook_edit_replaces_inserts_and_deletes_cells() {
     assert_eq!(replaced_output["cell_id"], "cell-a");
     assert_eq!(replaced_output["cell_type"], "code");
 
-    let inserted = run_tool(
+    let inserted = execute_tool(
+        &ctx,
         "NotebookEdit",
         &json!({
             "notebook_path": path.display().to_string(),
@@ -1408,7 +1413,8 @@ fn notebook_edit_replaces_inserts_and_deletes_cells() {
     .expect("NotebookEdit insert should succeed");
     let inserted_output: serde_json::Value = serde_json::from_str(&inserted).expect("json");
     assert_eq!(inserted_output["cell_type"], "markdown");
-    let appended = run_tool(
+    let appended = execute_tool(
+        &ctx,
         "NotebookEdit",
         &json!({
             "notebook_path": path.display().to_string(),
@@ -1420,7 +1426,8 @@ fn notebook_edit_replaces_inserts_and_deletes_cells() {
     let appended_output: serde_json::Value = serde_json::from_str(&appended).expect("json");
     assert_eq!(appended_output["cell_type"], "code");
 
-    let deleted = run_tool(
+    let deleted = execute_tool(
+        &ctx,
         "NotebookEdit",
         &json!({
             "notebook_path": path.display().to_string(),
@@ -1449,7 +1456,9 @@ fn notebook_edit_replaces_inserts_and_deletes_cells() {
 fn notebook_edit_rejects_invalid_inputs() {
     let text_path = temp_path("notebook.txt");
     fs::write(&text_path, "not a notebook").expect("write text file");
-    let wrong_extension = run_tool(
+    let ctx = crate::tests::tool_context_outside_cwd_windows();
+    let wrong_extension = execute_tool(
+        &ctx,
         "NotebookEdit",
         &json!({
             "notebook_path": text_path.display().to_string(),
@@ -1466,8 +1475,10 @@ fn notebook_edit_rejects_invalid_inputs() {
             r#"{"cells":[],"metadata":{"kernelspec":{"language":"python"}},"nbformat":4,"nbformat_minor":5}"#,
         )
         .expect("write empty notebook");
+    execute_tool(&ctx, "Read", &json!({ "file_path": empty_notebook })).expect("read the notebook");
 
-    let missing_source = run_tool(
+    let missing_source = execute_tool(
+        &ctx,
         "NotebookEdit",
         &json!({
             "notebook_path": empty_notebook.display().to_string(),
@@ -1479,7 +1490,8 @@ fn notebook_edit_rejects_invalid_inputs() {
         .to_string()
         .contains("new_source is required"));
 
-    let missing_cell = run_tool(
+    let missing_cell = execute_tool(
+        &ctx,
         "NotebookEdit",
         &json!({
             "notebook_path": empty_notebook.display().to_string(),
@@ -1491,6 +1503,44 @@ fn notebook_edit_rejects_invalid_inputs() {
         .to_string()
         .contains("Notebook has no cells to edit"));
     let _ = fs::remove_file(empty_notebook);
+}
+
+/// A notebook is changed under what every written file is: read first, not
+/// changed by anyone since, in the helper's own folder, and put back by a rewind.
+#[test]
+fn a_notebook_is_edited_behind_the_guards_of_every_write() {
+    let folder = temp_path("notebook-guards");
+    fs::create_dir_all(&folder).expect("a helper's folder");
+    let path = folder.join("own.ipynb");
+    let first = r#"{"cells":[{"cell_type":"markdown","id":"a","metadata":{},"source":["one"]}],"metadata":{},"nbformat":4,"nbformat_minor":5}"#;
+    fs::write(&path, first).expect("write notebook");
+    let ctx = crate::tests::tool_context_outside_cwd_windows().with_cwd(folder.clone());
+    // The path as a helper writes it: from its own folder, not zo's.
+    let edit = |source: &str| {
+        execute_tool(&ctx, "NotebookEdit", &json!({ "notebook_path": "own.ipynb", "cell_id": "a", "new_source": source }))
+    };
+    let read = || execute_tool(&ctx, "Read", &json!({ "file_path": path })).expect("read the notebook");
+
+    let unread = edit("two").expect_err("a notebook nobody read").to_string();
+    assert!(unread.contains("has not been read in this conversation"), "{unread}");
+    assert_eq!(fs::read_to_string(&path).expect("unchanged"), first);
+
+    read();
+    let turn = ctx.begin_workspace_checkpoint(0);
+    edit("two").expect("read, so it may be changed");
+    let answer = edit("three").expect("its own change counts as read");
+    ctx.finish_workspace_checkpoint().expect("the turn ends");
+    assert!(fs::read_to_string(&path).expect("changed").contains("three"));
+    assert!(!answer.contains("nbformat"), "the answer repeats no file: {answer}");
+
+    ctx.restore_workspace_to_before(turn, false).expect("a rewind");
+    assert_eq!(fs::read_to_string(&path).expect("put back"), first);
+
+    read();
+    fs::write(&path, first.replace("one", "by the person")).expect("someone else writes it");
+    let stale = edit("four").expect_err("the file is not the one that was read").to_string();
+    assert!(stale.contains("has changed on disk"), "{stale}");
+    let _ = fs::remove_dir_all(folder);
 }
 
 /// A read from line 1 is a read from the top, and so is one from 0: the

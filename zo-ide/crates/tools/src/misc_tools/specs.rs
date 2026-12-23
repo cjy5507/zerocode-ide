@@ -200,7 +200,7 @@ pub(crate) fn tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "NotebookEdit",
-            description: "Replace, insert, or delete a cell in a Jupyter notebook.",
+            description: "Replace, insert, or delete a cell of a Jupyter notebook you have read. `cell_id` is the id Read shows beside the cell; without it the last cell is meant. An insert goes after the cell.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
