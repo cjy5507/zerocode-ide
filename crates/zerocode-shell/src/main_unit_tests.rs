@@ -16916,6 +16916,21 @@ fn a_resume_is_judged_before_anything_of_the_wake_happens() {
             "{effect} is reached some other way than the window's launch:\n{waking}"
         );
     }
+    // A pane being put back may stand beside the copy of its conversation; a
+    // conversation a person opens is wherever it goes on.
+    let standing = block_after(
+        board,
+        "fn standing(&self, wanted: &zerocode_core::ConversationKey) -> Option<TermId> {",
+    );
+    let (put_back, opened) = standing
+        .split_once("} else {")
+        .expect("both roads ask the same of a pane that carries the conversation on");
+    assert!(
+        put_back.contains("self.road.puts_a_pane_back()")
+            && put_back.contains("conversation_wake::pane_put_back(self.state, wanted)")
+            && opened.contains("conversation_wake::holding_pane(self.state, wanted)"),
+        "a road asks the other's question:\n{standing}"
+    );
     let window = window_source();
     for second_rule in [
         "wakesInFlight",
