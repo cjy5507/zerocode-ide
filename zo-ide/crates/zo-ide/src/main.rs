@@ -149,7 +149,8 @@ type Answer = fn(&[String]) -> Answered;
 
 /// The verbs themselves, by the word a person types. Data rather than a
 /// `match`, so a message that names a `zo` verb can be checked against the
-/// verbs this build really has (`main_tests`).
+/// verbs this build really has, and `zo --help` against all of them
+/// (`main_tests`).
 const ANSWERED_BEFORE_A_SESSION: &[(&str, Answer)] = &[
     ("--doctor", run_doctor),
     ("build", run_build),
