@@ -144,6 +144,7 @@ pub(crate) fn install_application() -> Result<(), String> {
     }
     LOADED.store(true, Ordering::Release);
     let _ = api_hash(sys::CEF_API_VERSION_LAST, 0);
+    crate::boot_timeline::mark(crate::boot_timeline::Phase::EngineLoaded);
     Ok(())
 }
 
