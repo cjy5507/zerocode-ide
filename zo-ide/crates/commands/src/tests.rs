@@ -59,7 +59,6 @@ fn parses_supported_slash_commands() {
         Ok(Some(SlashCommand::Loop {
             command: LoopCommand::StartInterval {
                 every: DurationSpec {
-                    raw: "5m".to_string(),
                     duration: Duration::from_secs(300),
                 },
                 prompt: "poll tests".to_string(),
@@ -183,7 +182,6 @@ fn loop_and_goal_prompts_preserve_free_text() {
         Ok(Some(SlashCommand::Loop {
             command: LoopCommand::StartInterval {
                 every: DurationSpec {
-                    raw: "10m".to_string(),
                     duration: Duration::from_secs(600),
                 },
                 prompt: "don't quit early".to_string(),
@@ -348,6 +346,34 @@ fn loop_preset_merges_user_modifiers_before_the_template() {
         "modifiers are prepended so the leading-flag parser consumes them: {prompt}"
     );
     assert!(prompt.contains("Audit the workspace"), "the template follows the modifiers");
+}
+
+/// Every `/goal` flag lands in its own option and stays out of the goal's text.
+/// `--until` is not here: a goal takes it or `--check`, never both.
+#[test]
+fn every_goal_flag_is_parsed_into_its_option() {
+    assert_eq!(
+        SlashCommand::parse(
+            "/goal fix the parser --check \"cargo:test\" --max-turns 7 --token-budget 50000 \
+             --allow-writes --no-plan --every 30s"
+        ),
+        Ok(Some(SlashCommand::Goal {
+            command: GoalCommand::Start {
+                goal: "fix the parser".to_string(),
+                options: GoalOptions {
+                    checks: vec!["cargo:test".to_string()],
+                    max_turns: Some(7),
+                    token_budget: Some(50_000),
+                    allow_writes: true,
+                    no_plan: true,
+                    until: None,
+                    every: Some(DurationSpec {
+                        duration: Duration::from_secs(30),
+                    }),
+                },
+            }
+        }))
+    );
 }
 
 /// `/goal <text> --allow-writes` sets the opt-in flag; an omitted flag defaults
