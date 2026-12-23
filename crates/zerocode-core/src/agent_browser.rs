@@ -1071,9 +1071,10 @@ pub enum ClickTarget {
     /// look numbers — a canvas grid's cells are pixels.
     At(PicturePoint),
     /// `--text <words> [--near <words> | --nth <n>]`: the one control — or,
-    /// where no control says them, the one piece of text — that shows exactly
-    /// these words, wherever the page keeps it; of several, the one that has
-    /// `near` beside it, or the `nth` as its refusal lists them.
+    /// where no control says them, the one piece of text — whose name, or a
+    /// whole line of what it shows, is these words, wherever the page keeps
+    /// it; of several, the one that has `near` beside it, or the `nth` as its
+    /// refusal lists them, in the page's own order.
     Named {
         words: String,
         near: Option<String>,
@@ -1975,6 +1976,8 @@ fn quiet_ms() -> f64 {
 pub const BROWSER_ARRIVE_WAVE_MS: u64 = 300;
 /// And what it asks for this soon after one of those came.
 pub const BROWSER_ARRIVE_CHAIN_MS: u64 = 100;
+/// How far apart the two clocks a page tells those times by may read.
+const BROWSER_ARRIVE_SLACK_MS: u64 = 5;
 /// A page that only keeps moving, with nothing on its way, is read after this.
 pub const BROWSER_ARRIVE_STIR_MS: u64 = 200;
 /// The most the first look after an act waits for what the act set off. With
@@ -1984,8 +1987,9 @@ pub const BROWSER_ARRIVE_STIR_MS: u64 = 200;
 pub const BROWSER_ARRIVE_MS: u64 = 3_000;
 
 /// What a page says on one poll of that wait, in milliseconds on the
-/// machine's own clock: the time, when its document began, whether that is
-/// still being parsed, how long it has stood still, and what its scripts
+/// machine's own clock: the time, when its document began (zero where it does
+/// not say), whether that is still being parsed, whether a frame on screen is
+/// still to show its page, how long it has stood still, and what its scripts
 /// asked for since the act, in order — when each was asked for, and when it
 /// came: none while it is on its way.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -1993,25 +1997,32 @@ pub struct ArriveFacts {
     pub now: u64,
     pub born: u64,
     pub loading: bool,
+    pub arriving: bool,
     pub still: u64,
     pub asked: Vec<(u64, Option<u64>)>,
 }
 
-/// Whether something an act made at `since` set off is still on its way: the
-/// page it went to, until that is parsed, or what the page it was made in
-/// asked for — and a moment more, for the page to draw it.
+/// Whether something an act sent at `sent` set off is still on its way: the
+/// page it went to, until that is parsed — one that was loading before the
+/// act is not its doing —, a frame's page, or what the page it was made in
+/// asked for while the act went on, until `done`, and soon after — and a
+/// moment more, for the page to draw it.
 #[must_use]
-pub fn still_coming(facts: &ArriveFacts, since: u64) -> bool {
-    if facts.loading {
+pub fn still_coming(facts: &ArriveFacts, sent: u64, done: u64) -> bool {
+    let another = facts.born > sent;
+    if facts.arriving || facts.loading && (another || facts.born == 0) {
         return true;
     }
-    if facts.born > since {
+    if another {
         return false;
     }
     let mut came: Vec<u64> = Vec::new();
     for &(asked, end) in &facts.asked {
-        let heels = |end: &u64| *end <= asked && asked - *end <= BROWSER_ARRIVE_CHAIN_MS;
-        if asked > since + BROWSER_ARRIVE_WAVE_MS && !came.iter().any(heels) {
+        let heels = |end: &u64| {
+            *end <= asked + BROWSER_ARRIVE_SLACK_MS
+                && asked.saturating_sub(*end) <= BROWSER_ARRIVE_CHAIN_MS
+        };
+        if asked > done + BROWSER_ARRIVE_WAVE_MS && !came.iter().any(heels) {
             continue;
         }
         let Some(end) = end else { return true };
@@ -2374,6 +2385,7 @@ pub fn usage() -> String {
         "zerocode-browser — ZeroCode 창의 브라우저 판을 조종합니다",
         "빠른 길: read로 읽고, 읽은 글을 그대로 click --text로 누르고, 누르기와 다음 read를 한 명령에 잇습니다 — read는 방금 누른 것이 부른 화면이 올 때까지 기다리므로 sleep이나 wait가 필요 없습니다.",
         "  예: zerocode-browser click <label> --text \"<읽은 글>\" && zerocode-browser read <label>",
+        "      (Windows PowerShell 5.1은 &&를 모르니 ;로 잇습니다. 링크가 새 탭을 열었으면 tabs에서 그 라벨을 찾아 그 탭을 읽습니다)",
         "번호(marks)와 사진(screenshot)은 글이 없는 것을 누를 때만 씁니다. 작업 탭은 eval을 받지 않습니다 — read로 읽습니다.",
         "",
         "  zerocode-browser list                 열린 판의 라벨과 주소",
@@ -2394,7 +2406,7 @@ pub fn usage() -> String {
         "  zerocode-browser click <label> --mark <n> [--settle-later]",
         "                                             마지막 marks의 번호 n을 누름 (움직였거나 바뀌었으면 거절; --settle-later: 누름이 범례를 바꿨으면 즉시 그 자리의 marks --json으로 답하고 정착은 판의 다음 marks가 끝냄, 범례가 그대로면 정착까지 마치고 답함)",
         "  zerocode-browser click <label> --text <words> [--near <words> | --nth N]",
-        "                                             read에서 읽은 글을 그대로 누름 — 페이지 어디에 있든 찾아 그 자리로 가서 누르므로 marks·find·scroll이 먼저 필요 없음. 글 전체가 같은 것이 하나일 때만 누르고, 여럿이면 누르지 않고 곁의 글과 함께 답함 (--near: 곁에 이 글이 있는 것, --nth: 여럿 중 N번째)",
+        "                                             read에서 읽은 글을 그대로 누름 — 페이지 어디에 있든 찾아 그 자리로 가서 누르므로 marks·find·scroll이 먼저 필요 없음. 이름이나 보이는 한 줄 전체가 같은 것이 하나일 때만 누르고, 여럿이면 누르지 않고 곁의 글과 함께 답함 (--near: 곁에 이 글이 있는 것, --nth: 여럿 중 N번째)",
         "  zerocode-browser type <label> <css> <text>",
         "                                             요소 내용을 바꾸고 입력 이벤트 (비밀번호 칸은 거절)",
         "  zerocode-browser type <label> <css> --value-stdin",

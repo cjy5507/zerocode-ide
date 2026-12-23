@@ -234,10 +234,11 @@
       return Reflect.apply(target, receiver, args);
     } });
     xhrProto.send = new Proxy(originalSend, { apply(target, receiver, args) {
+      let asked = null;
       try {
         const opened = openings.get(receiver) || { method: "GET", url: "" };
         const started = performance.now();
-        const asked = flight();
+        asked = flight();
         receiver.addEventListener("loadend", () => {
           flying.delete(asked);
           const status = Number(receiver.status) || 0;
@@ -251,7 +252,13 @@
       } catch (_) {
         // As above.
       }
-      return Reflect.apply(target, receiver, args);
+      try {
+        return Reflect.apply(target, receiver, args);
+      } catch (error) {
+        // One that was refused never left, and says no loadend.
+        flying.delete(asked);
+        throw error;
+      }
     } });
   }
 
@@ -328,8 +335,8 @@
   };
 
   // What the page's scripts asked for since a moment of the wall clock, in
-  // order: when each was asked for, and when it came — a fetch by its headers
-  // — or null while it is on its way.
+  // order: when each was asked for, and when it came — a fetch when its answer
+  // begins — or null while it is on its way.
   const going = (since) => ({
     born,
     asked: [

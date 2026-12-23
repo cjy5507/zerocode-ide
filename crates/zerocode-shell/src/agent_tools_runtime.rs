@@ -10973,8 +10973,12 @@ async fn open_and_read(
         return opened;
     };
     let read = ["read", label].map(str::to_string);
-    let read = Box::pin(answer_browser_command(app, &read, pane, None, &mut None));
-    opened_and_read(label, tokio::time::timeout_at(until, read).await.ok())
+    let read = tokio::time::timeout_at(
+        until,
+        Box::pin(answer_browser_command(app, &read, pane, None, &mut None)),
+    )
+    .await;
+    opened_and_read(label, read.ok())
 }
 
 /// Its answer: the tab first, on its own line as `open` says it, then what the
@@ -11134,7 +11138,13 @@ pub(super) async fn answer_browser_command(
             _ => None,
         };
         if let Some(label) = acted_on {
-            cmd::browser::note_act(label, sent_at);
+            // A `fill` writes in passes until it answers; any other act is
+            // done as it is sent.
+            let done_at = match verb {
+                "fill" => epoch_ms_now().unsigned_abs(),
+                _ => sent_at,
+            };
+            cmd::browser::note_act(label, (sent_at, done_at));
         }
         answer
     };
