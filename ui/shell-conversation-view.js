@@ -2723,7 +2723,7 @@ function stepCodeJob(job, clock) {
   if (job.spans === null && job.parse === null && job.tree === null) {
     if (!codeTimeLeft(clock, "parse")) return false;
     const from = performance.now();
-    job.parse = job.language.parser.startParse(job.code);
+    job.parse = codeParserOf(job).startParse(job.code);
     codeTook(clock, "parse", from);
   }
   while (job.parse !== null) {
@@ -2760,6 +2760,15 @@ function stepCodeJob(job, clock) {
     keepCodeSpans(job.key, job.spans, job.key.length);
   }
   return job.paint ? job.paint(job, clock) : drawCodeSpans(job, clock);
+}
+
+/* The parser `job`'s code is read by. PHP's reads a page up to its `<?php`: a
+ * piece that has no tag at all — a fence, a diff's line, part of a file — is
+ * the code itself. */
+function codeParserOf({ language, code }) {
+  if (language.name !== "php" || /<\?|^\s*<[\w!/]/m.test(code)) return language.parser;
+  codeColour.phpPiece ??= language.configure({ top: "Program" });
+  return codeColour.phpPiece.parser;
 }
 
 /* Where a unit of the walk stops: at the end of the line it reaches, and
