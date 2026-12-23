@@ -491,7 +491,6 @@
     botDeleteDesc: document.getElementById("bot-delete-desc"),
     btnModalConfirmDeleteBot: document.getElementById("btn-modal-confirm-delete-bot"),
     btnModalCancelDeleteBot: document.getElementById("btn-modal-cancel-delete-bot"),
-    modalWireHint: document.getElementById("modal-wire-hint"),
     modalError: document.getElementById("modal-error"),
     form: document.getElementById("bot-form"),
     autogenPanel: document.getElementById("autogen-panel"),
@@ -6547,20 +6546,10 @@
     const isAcp = provider === "acp";
     paintEndpointFields(endpoint, isAcp);
     if (endpoint) {
-      dom.modalWireHint.textContent = "";
       renderModalBackupAccounts();
       return;
     }
     dom.formEffortField.hidden = meta ? !meta.supports_effort : isAcp;
-    dom.modalWireHint.textContent = meta?.requires_slot_serialization
-      ? t("bots.wireHintAgy", "Antigravity: 단일 슬롯 보호 락 (NativeSlotSwap 직렬화)")
-      : meta?.wire_kind === "app_server"
-        ? t("bots.wireHintCodex", "Codex app-server: 계정/워크스페이스당 1 프로세스 멀티플렉싱 + turn/steer 지원")
-        : meta?.wire_kind === "claude_stream"
-          ? t("bots.wireHintClaude", "Claude stream-json: 유휴 0 프로세스 · 온디맨드 --resume · 중간 개입 지원")
-          : (meta?.wire_kind ?? provider) === "acp"
-            ? t("bots.wireHintAcp", "ACP (--acp): 프로필당 1 프로세스 다중 세션 공유 (Gemini/외부 봇)")
-            : "";
 
     if (isAcp && dom.formAcpAgent) {
       const agents = runnableAcpAgents();
