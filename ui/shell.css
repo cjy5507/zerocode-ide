@@ -415,10 +415,9 @@ kbd {
 }
 
 /* The project name lives in the sidebar now, not the chrome (live report
- * 2026-08-14) — so its titlebar and status-bar slots are emptied, and an empty
- * slot must not hold a flex gap where the word used to be. */
-.project:empty,
-#sb-project:empty {
+ * 2026-08-14) — so its titlebar slot is emptied, and an empty slot must not
+ * hold a flex gap where the word used to be. */
+.project:empty {
   display: none;
 }
 
@@ -27716,7 +27715,6 @@ progress:indeterminate::-webkit-progress-bar {
 /* The roster itself is not clipped — its figures end in ellipsis one by one;
  * a clip on the button re-rasterizes its text, and a wide window must come out
  * as it did, pixel for pixel. */
-.statusbar > #sb-project,
 .statusbar > #sb-model {
   flex: 0 1 auto;
   min-width: 0;
@@ -27724,19 +27722,15 @@ progress:indeterminate::-webkit-progress-bar {
   text-overflow: ellipsis;
 }
 
-/* Who gives first, by weight: the account line, then the model's name, then
- * the project's. The context count is the figure a person came for (the photo
- * broke exactly it onto a second line) and never gives. */
+/* Who gives first, by weight: the account line, then the model's name. The
+ * context count is the figure a person came for (the photo broke exactly it
+ * onto a second line) and never gives. */
 .statusbar > .sb-usage-roster {
   flex-shrink: 6;
 }
 
 .statusbar > #sb-model {
   flex-shrink: 4;
-}
-
-.statusbar > #sb-project {
-  flex-shrink: 2;
 }
 
 .sb-usage-roster .sb-claude {

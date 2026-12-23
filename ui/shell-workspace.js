@@ -2545,11 +2545,10 @@ const worktreeChildren = new Map();
 function paintProjectName(name) {
   // The window's chrome wears the ZeroCode wordmark, not the open folder's
   // name: Orca keeps the project in the sidebar and shows the app in the
-  // titlebar (its "Titlebar App Name"), so the titlebar and status-bar slots
-  // stay empty and the sidebar's own label carries which folder is open. Live
-  // report 2026-08-14: "ZO zerocode" read as the brand said twice.
+  // titlebar (its "Titlebar App Name"), so the titlebar's slot stays empty and
+  // the sidebar's own label carries which folder is open. Live report
+  // 2026-08-14: "ZO zerocode" read as the brand said twice.
   el("project").textContent = "";
-  el("sb-project").textContent = "";
   say(el("aside-project"), () => name ?? t("app.project", "프로젝트"));
 }
 

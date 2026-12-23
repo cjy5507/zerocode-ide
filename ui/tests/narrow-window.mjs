@@ -22,8 +22,8 @@ export const LOCALES = ["ko", "en", "ja", "zh", "es"];
 const openPanel = (page) => page.evaluate(() => { if (el("workbench").classList.contains("is-aside-rail")) openRailSheet("aside"); });
 
 /* What the harness stands on the bar, past every paint of the window's own:
- * the project, the model and the terminal count (t-77829). */
-const STOOD = Object.freeze({ "sb-project": "zerocode", "sb-model": "claude-opus-5-5 · auto", "sb-count": "9" });
+ * the model and the terminal count (t-77829). */
+const STOOD = Object.freeze({ "sb-model": "claude-opus-5-5 · auto", "sb-count": "9" });
 
 /* The boot's own paints of the bar are behind it: the last phase it awaits
  * and the last phase it reaches — the standing workspaces' resumes, not
