@@ -53,7 +53,7 @@ pub enum Slash {
     Compact,
     /// `/rewind`: list the workspace checkpoints, restore guarded file
     /// writes (`/rewind 12 [force]`) or drop the last finished turn
-    /// (`/rewind turn`) — the words `commands`' help already prints (t-19459).
+    /// (`/rewind turn`, t-19459).
     Rewind,
     Goal,
     Loop,

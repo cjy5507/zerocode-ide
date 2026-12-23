@@ -3828,7 +3828,7 @@ async fn e2e_a_sentence_the_screen_takes_late_stands_its_dwell_from_then() {
     let _ = run.finish();
 }
 
-/// `/rewind` is in the help the commands crate prints, and the shipped zo
+/// The commands crate reads `/rewind`, and the shipped zo
 /// answered "/rewind is not in zo" (t-19459). Now a bare `/rewind` lists the
 /// workspace checkpoints, and `/rewind turn` takes the last finished turn out
 /// of the conversation AND out of the saved transcript.

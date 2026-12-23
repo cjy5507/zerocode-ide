@@ -780,9 +780,9 @@ impl RuntimeMcpState {
 
     /// Commit a server whose detached discovery failed: re-attach the live entry
     /// (so a later turn can retry it) without touching routes, and record the
-    /// classified failure so it surfaces in `/mcp` and the HUD — `failed` for a
-    /// terminal failure, or `auth pending` for an interactive-OAuth bridge still
-    /// waiting on the browser callback. Brief lock.
+    /// classified failure — `failed` for a terminal failure, or `auth pending`
+    /// for an interactive-OAuth bridge still waiting on the browser callback.
+    /// Brief lock.
     pub(crate) fn reattach_failed_discovery(
         &mut self,
         unit: DetachedDiscoveryUnit,

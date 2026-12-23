@@ -511,7 +511,7 @@ pub struct McpConfigCollection {
     servers: BTreeMap<String, ScopedMcpServerConfig>,
     /// Project-scoped servers the supply-chain trust gate skipped (see
     /// [`UntrustedMcpServer`]). Kept separate from `servers` so they never load,
-    /// but surfaced (e.g. by `/mcp`) so a deliberately-gated server is an
+    /// but surfaced (e.g. by `zo mcp list`) so a deliberately-gated server is an
     /// actionable hint instead of a silently-missing one.
     untrusted: Vec<UntrustedMcpServer>,
 }
@@ -2522,7 +2522,7 @@ fn merge_trusted_project_mcp_servers(
         if enable_all || trusted.contains(name) {
             allowed.insert(name.clone(), value.clone());
         } else {
-            // Skipped by the trust gate. Record it (not merged) so `/mcp` can tell
+            // Skipped by the trust gate. Record it (not merged) so `zo mcp list` can tell
             // the user the server is gated and how to enable it, instead of the
             // server silently vanishing.
             untrusted.push(UntrustedMcpServer {

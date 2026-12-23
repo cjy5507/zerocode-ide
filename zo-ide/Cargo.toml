@@ -1,7 +1,7 @@
 # zo-ide — zerocode IDE 전용 CLI의 독립 워크스페이스.
 #
 # forge-code(zo)에서 "코어"만 가져왔다: 대화 런타임(runtime)·툴(tools)·제공자/인증
-# (api)·타입(core-types)·슬래시 카탈로그(commands)와 그 잎 의존(plugins·telemetry·
+# (api)·타입(core-types)·명령 파서(commands)와 그 잎 의존(plugins·telemetry·
 # decision-core·codegraph). TUI(ratatui App·HUD·모달)·attach/serve 클라이언트·
 # remote_control·self_improve 등 표면/자동화 계층은 가져오지 않는다 — 표면은
 # crates/zo-ide 가 처음부터 새로 쓴다(계획서 §03).
