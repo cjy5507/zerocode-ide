@@ -597,6 +597,8 @@ final class Provider {
     private struct PressApproval {
         let token: String
         let target: PressCertainty.Target<AXUIElement>
+        /// All the words the person was asked about it by.
+        let asked: String
         let method: String
         let agent: String?
         let createdAt: Date
@@ -1092,7 +1094,7 @@ final class Provider {
                   let kind = confirmKind(of: target, words: words) {
             let message = "\(kind): \(target)"
             if let checked = context.checkedPress {
-                let approval = PressApproval(token: UUID().uuidString, target: checked,
+                let approval = PressApproval(token: UUID().uuidString, target: checked, asked: target,
                                              method: method, agent: context.agent, createdAt: Date())
                 cacheLock.lock()
                 while let oldest = pressApprovals.first,
@@ -11332,16 +11334,30 @@ func faceLabelAtPoint(_ point: CGPoint, in pid: pid_t? = nil) -> String? {
     guard AXUIElementCopyElementAtPosition(root, Float(point.x), Float(point.y), &hit) == .success,
           let hit
     else { return nil }
-    let parent = { (element: AXUIElement) in copyElement(element, kAXParentAttribute as String) }
     var shown = faceLabel(hit), around = hit
     for _ in 0..<2 where shown == nil {
-        guard let next = parent(around) else { break }
+        guard let next = axParent(around) else { break }
         around = next
         shown = faceLabel(next)
     }
-    return ConfirmationTarget.pressLabels(hit: hit, shown: shown, read: pressFace, parent: parent,
-                                          children: { copyArray($0, kAXChildrenAttribute as String) ?? [] })
+    return pressWords(hit, shown: shown, named: false)
 }
+
+/// What a press on `hit` is asked about by: what it shows, and the words of
+/// the control the press goes to (`ConfirmationTarget.pressLabels`).
+private func pressWords(_ hit: AXUIElement, shown: String?, named: Bool = true) -> String? {
+    ConfirmationTarget.pressLabels(hit: hit, shown: shown, named: named, read: pressFace, parent: axParent,
+                                   children: { copyArray($0, kAXChildrenAttribute as String) ?? [] })
+}
+
+/// What a key that presses `element` is asked about by: all the words of a
+/// control that takes a press, and of a field, which takes none, its own name.
+private func keyWords(_ element: AXUIElement) -> String? {
+    let shown = faceLabel(element)
+    return pressFace(element).presses ? pressWords(element, shown: shown) : shown
+}
+
+private func axParent(_ element: AXUIElement) -> AXUIElement? { copyElement(element, kAXParentAttribute as String) }
 
 private func pressFace(_ element: AXUIElement) -> ConfirmationTarget.Face {
     func said(_ attribute: String) -> String? {
@@ -11361,7 +11377,7 @@ private func keyPressLabels(_ chord: String, focused: AXUIElement?, window: AXUI
     ConfirmationTarget.keyLabels(chord, focused: focused, window: window,
                                  role: { stringAttribute($0, kAXRoleAttribute as String) },
                                  button: { copyElement($0, kAXDefaultButtonAttribute as String) },
-                                 label: { faceLabel($0) })
+                                 label: keyWords)
 }
 
 /// The same for a key posted to `pid`'s process alone — a reflex run's key
@@ -11394,9 +11410,11 @@ extension Provider {
             throw pressRefusal(.targetChanged)
         }
         // Re-run the read even when no shortcut matches. A vanished item
-        // cannot redeem the approval by falling back to a window key.
-        _ = try confirmTarget(method: method, params: params, snapshot: snapshot, shortcut: shortcut)
-        guard approval.target.matches(RequestContext.current.checkedPress, same: { CFEqual($0, $1) }) else {
+        // cannot redeem the approval by falling back to a window key, nor can
+        // one that says another thing than it was asked about by: a price may
+        // have changed while the question stood.
+        let asked = try confirmTarget(method: method, params: params, snapshot: snapshot, shortcut: shortcut)
+        guard asked == approval.asked, approval.target.matches(RequestContext.current.checkedPress, same: { CFEqual($0, $1) }) else {
             throw pressRefusal(.targetChanged)
         }
     }
@@ -11431,7 +11449,7 @@ extension Provider {
                 if requireAnswer { throw PressCertainty.Refusal.targetChanged }
             }
         }
-        let fired = button.flatMap { faceLabel($0) }
+        let fired = button.flatMap(keyWords)
         if requireAnswer, button != nil, fired == nil { throw PressCertainty.Refusal.targetChanged }
         return (ConfirmationTarget.secondaryActionLabels(action: action, label: faceLabel(item), defaultButton: fired), button)
     }
@@ -11448,10 +11466,11 @@ extension Provider {
                     let why = record == nil ? unreadablePoint(point, in: snapshot) : .notAControl
                     throw ProviderError.coded("element_not_found", ReadingRefusal.backgroundTarget(why))
                 }
+                // Asked about by all it says: a card's first words may be its price.
                 try checkedPress(record.element, label: text, in: snapshot)
-                return text
+                return pressWords(record.element, shown: text)
             }
-            return record.flatMap { faceLabel($0.element) }
+            return record.flatMap { pressWords($0.element, shown: faceLabel($0.element)) }
         }
         switch method {
         case "performSecondaryAction":
@@ -11480,7 +11499,8 @@ extension Provider {
                 try checkedPress(found.element, label: text, defaultButton: face.defaultButton, in: snapshot)
                 RequestContext.current.checkedSecondaryAction = action
             }
-            return face.label
+            // A press by its action's name is asked about as a click there is.
+            return ["AXPress", "AXOpen"].contains(action) ? pressWords(found.element, shown: face.label) : face.label
         case "click":
             let snapshot = try loadSnapshot()
             if let index = try optionalInteger(params, "elementIndex") {

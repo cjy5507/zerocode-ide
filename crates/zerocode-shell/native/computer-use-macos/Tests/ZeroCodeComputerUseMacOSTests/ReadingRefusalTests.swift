@@ -207,6 +207,38 @@ final class ReadingRefusalSourceTests: XCTestCase {
         XCTAssertTrue(source.contains("return try label(backgroundClickRecord(at: point, in: snapshot), in: snapshot, at: point)"))
     }
 
+    /// A click by number, one behind the person and a press by its action's
+    /// name are asked about by all the words of the control they press, as a
+    /// click at a point is; the approval stays bound to the label it was.
+    func testAPressIsAskedAboutByAllItsControlSays() throws {
+        let source = try helperSource()
+        let confirm = try XCTUnwrap(source.range(of: "func confirmTarget(method: String,"))
+        let asked = source[confirm.upperBound...].prefix(4_000)
+        XCTAssertTrue(asked.contains("try checkedPress(record.element, label: text, in: snapshot)\n                return pressWords(record.element, shown: text)"), String(asked))
+        XCTAssertTrue(asked.contains("return record.flatMap { pressWords($0.element, shown: faceLabel($0.element)) }"), String(asked))
+        XCTAssertTrue(asked.contains("return [\"AXPress\", \"AXOpen\"].contains(action) ? pressWords(found.element, shown: face.label) : face.label"), String(asked))
+    }
+
+    /// So is a Return or a Space on it, a dialog's default button too; a field
+    /// takes no press, and answers by its own name.
+    func testAKeyIsAskedAboutByAllTheControlItPressesSays() throws {
+        let source = try helperSource()
+        let keys = try XCTUnwrap(source.range(of: "private func keyPressLabels(_ chord: String, focused: AXUIElement?, window: AXUIElement?) -> String? {"))
+        XCTAssertTrue(source[keys.upperBound...].prefix(500).contains("label: keyWords)"))
+        let words = try XCTUnwrap(source.range(of: "private func keyWords(_ element: AXUIElement) -> String? {"))
+        XCTAssertTrue(source[words.upperBound...].prefix(300).contains("return pressFace(element).presses ? pressWords(element, shown: shown) : shown"))
+        XCTAssertTrue(source.contains("let fired = button.flatMap(keyWords)"))
+    }
+
+    /// The question shows all a control says, so a yes behind the person is
+    /// good for all of it: a price that changed under it is asked about anew.
+    func testAYesIsGoodForTheWordsItWasAskedBy() throws {
+        let source = try helperSource()
+        let validate = try body(of: "private func validatePressApproval(", in: source)
+        XCTAssertTrue(validate.contains("guard asked == approval.asked, approval.target.matches("), String(validate))
+        XCTAssertTrue(source.contains("target: checked, asked: target,"))
+    }
+
     /// t-122111 Q2: only the refusal's words change — the decision before it,
     /// that the control is on top at its centre, is the one it always was.
     func testACoveredControlIsDecidedAsBeforeAndOnlyItsWordsNameTheWindow() throws {

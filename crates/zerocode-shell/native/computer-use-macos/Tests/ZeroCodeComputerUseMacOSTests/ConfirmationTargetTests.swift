@@ -12,10 +12,11 @@ private final class Shown {
         inside.forEach { $0.around = self }
     }
 
-    /// What a press at `hit`, in this element, is read as.
-    func pressed(at hit: Shown) -> String? {
+    /// What a press at `hit`, in this element, is read as; `named` when it
+    /// names that element itself, by its number or its words.
+    func pressed(at hit: Shown, named: Bool = false) -> String? {
         ConfirmationTarget.pressLabels(
-            hit: hit, shown: hit.name,
+            hit: hit, shown: hit.name, named: named,
             read: { .init(role: $0.role, title: $0.title, says: $0.says, presses: $0.presses) },
             parent: \.around, children: \.inside
         )
@@ -107,6 +108,17 @@ final class ConfirmationTargetTests: XCTestCase {
         }
     }
 
+    /// A click by number, or behind the person, names the control it presses,
+    /// whose first words may be a price: it is asked about by all of them, as
+    /// a click at a point is.
+    func testAControlIsReadByAllItsWordsWhenItIsNamedItself() {
+        let card = Shown("AXGroup", presses: true, [Shown("AXStaticText", says: "$49"), Shown("AXStaticText", says: "Pay")])
+        let named = Shown("AXButton", title: "x", says: "Delete photo", presses: true)
+        let page = Shown("AXWebArea", [card, named])
+        XCTAssertEqual(page.pressed(at: card, named: true), "$49\nPay")
+        XCTAssertEqual(page.pressed(at: named, named: true), "x\nDelete photo")
+    }
+
     /// Neither the page's words nor a large area's are a control's: what was
     /// hit answers for itself there, as it did.
     func testAPageAndALargeAreaAreNotTheControl() {
@@ -116,6 +128,21 @@ final class ConfirmationTargetTests: XCTestCase {
         let line = Shown("AXStaticText", says: "line 0")
         let area = Shown("AXGroup", presses: true, [line] + (1...ConfirmationTarget.mostInAControl).map { Shown("AXStaticText", says: "Pay \($0)") })
         XCTAssertEqual(area.pressed(at: line), "line 0")
+    }
+
+    /// A price card with a long list on it was judged by its first words again.
+    /// A link is a control whatever it holds, and so is what a press names
+    /// itself: each is read from its end, where its button's words stand.
+    func testALongControlIsReadFromItsEnd() {
+        func long(_ role: String) -> Shown {
+            let list = (1...ConfirmationTarget.mostInAControl).map { Shown("AXStaticText", says: "Feature \($0)") }
+            return Shown(role, presses: true, [Shown("AXStaticText", says: "$49")] + list + [Shown("AXStaticText", says: "Buy now")])
+        }
+        func pays(_ label: String?) -> Bool { confirmKind(of: label, words: ["payment": ["buy"]]) == "payment" }
+        let link = long("AXLink"), card = long("AXGroup")
+        XCTAssertTrue(pays(link.pressed(at: link.inside[0])))
+        XCTAssertTrue(pays(card.pressed(at: card, named: true)))
+        XCTAssertFalse(pays(card.pressed(at: card.inside[0])), "an area a point lies in")
     }
 
     /// Space presses the button the keyboard is on, and nothing on a field, a
