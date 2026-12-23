@@ -6346,16 +6346,20 @@ type Act = (u64, u64);
 pub(crate) enum Unread {
     /// They wrote in its fields.
     Written,
-    /// One may have left it for another, or for another state of the same.
+    /// The last of them may be leaving it for another, or for another state of
+    /// the same.
+    Leaving,
+    /// One before the last may have left it.
     Left,
 }
 
 impl Unread {
     /// What stands unread once `verb` was done behind what stood `before` it.
     pub(crate) fn after(verb: &str, before: Option<Self>) -> Self {
-        match verb {
-            "type" | "fill" => before.unwrap_or(Self::Written),
-            _ => Self::Left,
+        match (verb, before) {
+            ("type" | "fill", None | Some(Self::Written)) => Self::Written,
+            ("type" | "fill", _) => Self::Left,
+            _ => Self::Leaving,
         }
     }
 }
@@ -6394,6 +6398,10 @@ pub(crate) fn last_act(label: &str) -> Option<Act> {
 pub(crate) fn unread_since(label: &str) -> Option<Unread> {
     noted(label).map(|(_, unread)| unread)
 }
+
+/// The most an act waits for the page the act before it may be bringing: with
+/// the longest act behind it, inside what the bridge waits for an answer.
+pub(crate) const BROWSER_TURN_WAIT: Duration = Duration::from_secs(2);
 
 /// `act` was waited out. One sent meanwhile is the next look's.
 pub(crate) fn waited_for(label: &str, act: Act) {

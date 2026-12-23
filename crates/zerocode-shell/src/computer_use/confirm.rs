@@ -205,7 +205,8 @@ pub fn held_on_this_walk() -> Option<Value> {
         Some(_) => Asking::Unwatched.guards(policy()),
         None => HELD.try_with(|held| *held).ok()?,
     };
-    let sends = (unread == Some(Unread::Left)).then_some(("commit", COMMIT_WORDS));
+    let sends =
+        matches!(unread, Some(Unread::Leaving | Unread::Left)).then_some(("commit", COMMIT_WORDS));
     Some(Value::Array(
         ConfirmKind::ALL
             .into_iter()

@@ -194,6 +194,19 @@ pub fn waits_for_act(verb: &str) -> bool {
     observes(verb) || verb == "find"
 }
 
+/// Whether a command waits for the page the act right before it may be
+/// bringing: sent behind it at once, it would write in a page still being
+/// read in, or cut off what a press is sending. A key with no selector goes to
+/// whatever has the focus, as the next key of one gesture does.
+#[must_use]
+pub fn waits_its_turn(argv: &[String]) -> bool {
+    match argv.first().map(String::as_str) {
+        Some("press") => argv.len() > 3,
+        Some(verb) => acts(verb) || verb == "close",
+        None => false,
+    }
+}
+
 /// Form writes in a saved procedure need a current form observation after
 /// a preceding press, even when the recording kept no `fields` line.
 #[must_use]

@@ -11090,6 +11090,25 @@ pub(super) async fn answer_browser_command(
     {
         return refused;
     }
+    // The acts of one command follow each other faster than a page comes: one
+    // behind an act that may be bringing another page waits for it here, before
+    // it takes the tab, where a wait cut short leaves nothing undone.
+    if let Some(label) = label
+        && zerocode_core::agent_browser::waits_its_turn(argv)
+        && computer_use::confirm::agents_own()
+        && cmd::browser::unread_since(label) == Some(cmd::browser::Unread::Leaving)
+        && state
+            .shell_runtime()
+            .browser_workspaces
+            .admits_a_name(label, pane)
+            .is_ok()
+    {
+        let _ = tokio::time::timeout(
+            cmd::browser::BROWSER_TURN_WAIT,
+            cmd::browser::await_last_act(app, &state, label),
+        )
+        .await;
+    }
     let notify_app = app.clone();
     let operation = match label {
         Some(label) => match state.shell_runtime().browser_workspaces.begin_agents(
