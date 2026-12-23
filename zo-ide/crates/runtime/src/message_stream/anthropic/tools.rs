@@ -1689,7 +1689,7 @@ mod tests {
             ..crate::BashCommandOutput::default()
         };
         let failed = run(&format!("{}FAILED one_test\n", ended(Some(crate::CommandEnding::exit_word(101))).first_line()));
-        assert_eq!((failed.exit_code, failed.stdout.as_str()), (101, "FAILED one_test\n"));
+        assert_eq!((failed.exit_code, failed.stdout.as_str()), (101, "FAILED one_test"));
         let stopped = run(&format!("{}half", ended(Some(crate::CommandEnding::timed_out_word())).first_line()));
         assert_eq!((stopped.exit_code, stopped.stdout.as_str()), (124, "half"));
         let passed = run(&format!("{}all of it", ended(None).first_line()));
