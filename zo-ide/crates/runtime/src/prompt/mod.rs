@@ -10,7 +10,7 @@ use crate::sandbox::{
     current_sandbox_unavailability, powershell_program, powershell_sandbox_refusal,
     resolve_sandbox_status, FilesystemIsolationMode, SandboxStatus,
 };
-use crate::git_snapshot::read_git_root;
+use crate::git_root::read_git_root;
 use zerocode_core::jev::{JevMode, SKILLS};
 
 pub mod output_style;
@@ -325,7 +325,7 @@ impl ProjectContext {
     /// itself in one `git status`. Claude Code's spawn reaches the child's first
     /// request in 14 ms; nothing that forks a process fits in that. The root
     /// stays: instruction files and skill roots are discovered against it, and
-    /// [`crate::git_snapshot::read_git_root`] answers it without a process once
+    /// `read_git_root` answers it without a process once
     /// the session's own boot has asked.
     pub fn discover_for_subagent(
         cwd: impl Into<PathBuf>,
