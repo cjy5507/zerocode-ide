@@ -6782,6 +6782,34 @@ mod browser_dispatch_outcome_tests {
         assert_eq!(modes(&workspaces), [Mode::Agent; 2]);
     }
 
+    /// Not one field of it is on the page: nothing was written, so it is
+    /// refused as an act never sent, and its chain shows the page it stopped at.
+    #[test]
+    fn a_fill_that_found_none_of_its_fields_was_never_sent() {
+        use zerocode_core::browser_form::{FillReport, FillResult, FillStatus};
+        let filled = |statuses: &[FillStatus], settled| {
+            let results = statuses.iter().map(|status| FillResult {
+                status: *status,
+                ..FillResult::default()
+            });
+            let report = FillReport {
+                results: results.collect(),
+                settled,
+                ..FillReport::default()
+            };
+            let mut dispatched = Dispatch::Uncertain;
+            let answer = fill_answer(&mut dispatched, "browser-1", &report);
+            assert_eq!(answer.exit_code, 1, "{statuses:?}");
+            dispatched
+        };
+        let gone = FillStatus::NotFound;
+        assert_eq!(filled(&[gone, gone], false), Dispatch::NotSent);
+        assert_eq!(filled(&[gone, gone], true), Dispatch::Completed, "a pass of it wrote");
+        for written in [FillStatus::Mismatch, FillStatus::NoOption, FillStatus::Set] {
+            assert_eq!(filled(&[written, gone], false), Dispatch::Completed, "{written:?}");
+        }
+    }
+
     #[test]
     fn a_fill_with_replaced_or_unread_field_stays_uncertain_and_pauses_its_tab() {
         use zerocode_core::browser_form::{FillReport, FillResult, FillStatus, FormValue};
@@ -34233,7 +34261,7 @@ mod browser_look_settle_pin {
         BROWSER_MARK_HELPERS, BROWSER_MARKS_BODY, BROWSER_NEW_TAB_WAIT, BROWSER_OBSERVE_HELPERS,
         BROWSER_REMEASURE_BODY, BROWSER_SAME_LINE, BROWSER_SETTLE_BODY, BrowserLook, CLICK_SAID,
         CLICK_SAID_KEY, HeldSettle, PAGE_SEND_FAILED, PAGE_TIMED_OUT, SettleReport, Unread,
-        arrive_with, held_refusal, hold_settle, input_report, input_said, last_act,
+        act_undone, arrive_with, held_refusal, hold_settle, input_report, input_said, last_act,
         look_after_held_settle, look_after_press, look_of, marks_json, marks_lines, note_act,
         note_new_tab, page_failure, pressed_rect, read_parsed, settle_held, settle_later_json,
         settle_with, shown, stand_while, take_held_settle, take_new_tabs, unread_since,
@@ -34569,6 +34597,41 @@ mod browser_look_settle_pin {
         assert!(own.contains("OWN_LOOK.scope("), "{own}");
     }
 
+    /// In a line that goes on whatever happens (`a; b; c`: 163 of 321 lines of
+    /// several acts, 14 days of records, 2026-12-23) an act that is refused stops
+    /// nothing. What stands behind it was written as if it had been done, so it
+    /// is held as behind a page nobody read, until a new turn could have begun.
+    #[tokio::test(start_paused = true)]
+    async fn what_stands_behind_a_refused_act_in_its_line_is_held() {
+        let tab = "browser-undone";
+        act_undone(tab);
+        assert_eq!(
+            (last_act(tab), unread_since(tab), unseen_since(tab)),
+            (None, None, Some(Unread::Left)),
+            "nothing is on its way, and nothing was done"
+        );
+        tokio::time::advance(BROWSER_SAME_LINE).await;
+        assert_eq!(unseen_since(tab), None, "the refusal was read");
+
+        // Behind an act that stands unread nothing is shown by a refusal, and
+        // the page those wrote in is no longer the one the next was written for.
+        note_act(tab, (5, 5), Unread::Written);
+        act_undone(tab);
+        assert_eq!(unread_since(tab), Some(Unread::Left));
+        note_act(tab, (9, 9), Unread::Leaving);
+        act_undone(tab);
+        assert_eq!((last_act(tab), unread_since(tab)), (Some((9, 9)), Some(Unread::Leaving)));
+
+        let door = block_after(shipped_backend(), "async fn answer_browser_command(");
+        for refused in [
+            "return undone(refused);",
+            "return undone(door_refused(argv, &error))",
+            "undone(answer)",
+        ] {
+            assert!(door.contains(refused), "no {refused}");
+        }
+    }
+
     /// A press whose page opens a new tab was answered without a word of it:
     /// the read right behind it was refused, as the new tab moves the one it
     /// came from, and the agent looked for the tab with `tabs` (22 of 466
@@ -34587,21 +34650,31 @@ mod browser_look_settle_pin {
         assert_eq!(took(60_000).await, BROWSER_NEW_TAB_WAIT);
 
         let opener = "browser-opens";
-        assert!(take_new_tabs(opener).is_empty());
-        for tab in ["browser-7", "browser-8"] {
+        let stands = |tab: &str| tab != "browser-closed";
+        assert!(take_new_tabs(opener, stands).is_empty());
+        for tab in ["browser-7", "browser-closed", "browser-8"] {
             note_new_tab(opener, tab);
+            assert_eq!(
+                unread_since(tab),
+                Some(Unread::Leaving),
+                "nobody has read {tab}, and its page may still be coming"
+            );
         }
-        let mut pressed = browser_said("눌렀습니다\n");
-        name_new_tabs(&mut pressed, &take_new_tabs(opener));
+        let mut pressed = browser_said("눌렀습니다\nworkspaceRevision: 7\n");
+        name_new_tabs(&mut pressed, &take_new_tabs(opener, stands));
         let said = pressed.stdout.strip_prefix("눌렀습니다\n").expect("the press first");
-        assert_eq!(said.lines().count(), 2, "{said}");
+        let named = said.strip_suffix("workspaceRevision: 7\n").expect("the revision last");
+        assert_eq!(named.lines().count(), 2, "{said}");
         for tab in ["browser-7", "browser-8"] {
-            assert!(said.contains(&format!("zerocode-browser read {tab}")), "{said}");
+            assert!(named.contains(&format!("zerocode-browser read {tab}")), "{said}");
         }
-        assert!(take_new_tabs(opener).is_empty(), "named once");
+        assert!(take_new_tabs(opener, stands).is_empty(), "named once");
         let mut refused = browser_refused("zerocode-browser: 옮겨졌습니다\n");
         name_new_tabs(&mut refused, &["browser-9".to_string()]);
         assert!(refused.stdout.is_empty() && refused.stderr.ends_with("read browser-9\n"));
+        for (said, object) in [("{\"seen\":true}\n", true), ("{x}\n", false), ("3\n", false)] {
+            assert_eq!(one_object(said), object, "{said}");
+        }
 
         // It is waited for inside the press, before the tab says which revision
         // stands, and an answer that is one JSON object stays one.
@@ -34610,7 +34683,7 @@ mod browser_look_settle_pin {
             "cmd::browser::note_act(",
             "cmd::browser::await_new_tab(",
             "operation.settle(dispatched)",
-            "!answers_json(argv)",
+            "!answers_json(argv) && !one_object(&answer.stdout)",
             "name_new_tabs(",
         ]
         .map(|step| door.find(step).unwrap_or_else(|| panic!("no {step}")));
