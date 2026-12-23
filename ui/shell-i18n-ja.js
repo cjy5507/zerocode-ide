@@ -5817,7 +5817,6 @@ registerI18nCatalog("ja", {
     "continue.launchFailed": "新しい {{agent}} セッションを開始できませんでした。",
     "float.show": "フローティングワークスペースを表示",
     "float.minimize": "フローティングワークスペースを最小限に抑える",
-    "float.toggleTip": "{{state}} フローティング ワークスペース ({{chord}})",
     "terminal.focusNextPane": "次のペイン",
     "terminal.focusPreviousPane": "前のペイン",
     "terminal.paneResize": "ペインのサイズ変更",

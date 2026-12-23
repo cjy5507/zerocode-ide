@@ -5817,7 +5817,6 @@ registerI18nCatalog("es", {
     "continue.launchFailed": "No se pudo iniciar una sesión nueva de {{agent}}.",
     "float.show": "Mostrar espacio de trabajo flotante",
     "float.minimize": "Minimizar el espacio de trabajo flotante",
-    "float.toggleTip": "{{state}} espacio de trabajo flotante ({{chord}})",
     "terminal.focusNextPane": "Panel siguiente",
     "terminal.focusPreviousPane": "Panel anterior",
     "terminal.paneResize": "Redimensionar panel",

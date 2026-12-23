@@ -26679,15 +26679,25 @@ ok(
 const floatDoor = await page.evaluate(async () => {
   const settle = () => new Promise((done) => setTimeout(done, 60));
   const button = el("float-toggle");
+  // Read in Korean, this page speaks English by now: the tip was half English in every other language.
+  const tipSays = (words) => {
+    const held = locale;
+    locale = "ko";
+    paintFloatToggleState();
+    const tip = button.dataset.tip ?? "";
+    locale = held;
+    paintFloatToggleState();
+    return tip.startsWith(`${words} (`);
+  };
   const seen = {};
   seen.stands = !button.hidden && button.style.left !== "" && button.style.top !== "";
   seen.saysShow = button.getAttribute("aria-pressed") === "false" &&
-    (button.dataset.tip ?? "").startsWith("Show");
+    tipSays("플로팅 워크스페이스 표시");
   seen.chordNamed = /⌥|Alt/.test(button.dataset.tip ?? "");
   button.click();
   await settle();
   seen.openedFloat = !termFloat.hidden && button.getAttribute("aria-pressed") === "true" &&
-    (button.dataset.tip ?? "").startsWith("Minimize");
+    tipSays("플로팅 워크스페이스 최소화");
   button.click();
   await settle();
   seen.closedFloat = termFloat.hidden && button.getAttribute("aria-pressed") === "false";

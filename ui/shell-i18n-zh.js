@@ -5817,7 +5817,6 @@ registerI18nCatalog("zh", {
     "continue.launchFailed": "无法启动新的 {{agent}} 会话。",
     "float.show": "显示浮动工作区",
     "float.minimize": "最小化浮动工作区",
-    "float.toggleTip": "{{state}} 浮动工作区 ({{chord}})",
     "terminal.focusNextPane": "下一个窗格",
     "terminal.focusPreviousPane": "上一个窗格",
     "terminal.paneResize": "调整窗格大小",

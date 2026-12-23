@@ -5828,7 +5828,6 @@ registerI18nCatalog("en", {
     "continue.launchFailed": "Could not start a new {{agent}} session.",
     "float.show": "Show floating workspace",
     "float.minimize": "Minimize floating workspace",
-    "float.toggleTip": "{{state}} floating workspace ({{chord}})",
     "terminal.focusNextPane": "Focus next pane",
     "terminal.focusPreviousPane": "Focus previous pane",
     "terminal.paneResize": "Resize pane",

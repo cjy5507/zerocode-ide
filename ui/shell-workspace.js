@@ -17446,23 +17446,15 @@ function paintFloatTrigger(preview = null) {
   return spot;
 }
 
-/* What the button says. The tooltip composes English "Show"/"Minimize" into a
- * localized tail — Orca's own quirk, kept verbatim: its code passes the bare
- * words while the tail is translated (`value0: open ? "Minimize" : "Show"`),
- * which is exactly what its Korean UI shows. */
+/* What the button says: what a press does, and in its tooltip the keys that do the same. */
 function paintFloatToggleState() {
   const open = !termFloat.hidden;
+  const words = open
+    ? t("float.minimize", "플로팅 워크스페이스 최소화")
+    : t("float.show", "플로팅 워크스페이스 표시");
   floatToggle.setAttribute("aria-pressed", open ? "true" : "false");
-  floatToggle.setAttribute(
-    "aria-label",
-    open
-      ? t("float.minimize", "플로팅 워크스페이스 최소화")
-      : t("float.show", "플로팅 워크스페이스 표시"),
-  );
-  floatToggle.dataset.tip = t("float.toggleTip", "{{state}} 플로팅 워크스페이스({{chord}})", {
-    state: open ? "Minimize" : "Show",
-    chord: chordSaid("terminal.toggle", chordLabel("mod+alt+a")),
-  });
+  floatToggle.setAttribute("aria-label", words);
+  floatToggle.dataset.tip = `${words} (${chordSaid("terminal.toggle", chordLabel("mod+alt+a"))})`;
 }
 
 let floatTriggerDrag = null;
