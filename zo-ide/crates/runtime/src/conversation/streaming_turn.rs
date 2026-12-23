@@ -3405,11 +3405,8 @@ where
                             self.guard_command(&p.tool_use_id, &p.tool_name, &p.effective_input);
                             self.record_tool_started(iterations, &p.tool_name);
                             let tool_start = std::time::Instant::now();
-                            // Set by the dispatch arm below. A cancelled tool
-                            // must not also fire the "this tool is slow"
-                            // notification: the user just stopped it, and being
-                            // told it was slow a moment later is noise about a
-                            // wait they already ended.
+                            // Set by the dispatch arm below: a cancelled tool
+                            // is recorded as stopped, not as run.
                             let mut tool_was_cancelled = false;
 
                             let (output, kind) = if p.tool_name == "AskUserQuestion" {

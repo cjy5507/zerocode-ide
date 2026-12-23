@@ -975,7 +975,7 @@ mod tests {
     /// the harness by digest — from the instant the executor is handed the
     /// job, while `harness.json` and `<id>.resume.json` are not there yet.
     /// They land once the executor has returned, and the stored harness is
-    /// the digest the manifest carries. On the axis-A lane (t-2877) the two
+    /// the one the manifest's digest names, without the parent's MCP route. On the axis-A lane (t-2877) the two
     /// files used to be written at +32 ms, ahead of the child's first
     /// request at +71 ms; they serve a later resume, not the child's start.
     #[test]

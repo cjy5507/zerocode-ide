@@ -241,7 +241,7 @@ pub(super) fn effort_word(effort: api::EffortLevel) -> &'static str {
 ///
 /// A helper of an ATTENDED parent has no cap ([`SpawnedAgentCaps::for_attendance`]):
 /// the person watching the parent sees the helper's live row — tool count,
-/// elapsed, what it is doing — and Esc on the parent aborts it. Capped, a
+/// elapsed, what it is doing — and its stop button ends it. Capped, a
 /// helper implementing a real slice was cut at its third window with the
 /// work half done (203 messages, "Now let me verify my diff… and re-run.",
 /// 2026-09-03), which is not a thing Claude Code does to a Task.

@@ -1,5 +1,5 @@
 //! Transient wire-reminder management for [`ConversationRuntime`]: the
-//! todo-progress, working-state, and `UserPromptSubmit`-context
+//! todo-progress and `UserPromptSubmit`-context
 //! reminders plus the per-turn reminder toggles. Split out of `mod.rs` so the
 //! turn loops there read as orchestration. Behaviour-preserving: these were
 //! `ConversationRuntime` methods and module-level helpers, now `pub(super)`

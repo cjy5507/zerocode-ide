@@ -3359,8 +3359,8 @@ const AGENT_NOTIFICATION_SUMMARY_ERROR_CHARS: usize = 200;
 
 /// CC's summary grammar for a terminal agent: `finished`, `failed: {error}`,
 /// `was stopped by user`, or a bare/qualified `was stopped`. zo does not track
-/// *who* stopped an agent, so a cancellation reason (the foreground Esc path
-/// writes "cancelled by foreground turn") is what identifies a user stop.
+/// *who* stopped an agent, so a reason that speaks of a cancellation is what
+/// identifies a user stop.
 #[must_use]
 pub fn agent_terminal_summary(status: &str, error: Option<&str>) -> String {
     let reason = error

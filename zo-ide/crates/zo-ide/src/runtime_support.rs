@@ -1936,8 +1936,7 @@ fn sweep_retention(round: &RetentionRound, now: std::time::SystemTime) {
     };
     run_retention_sweep_if_due(projects_root, now, RETENTION_SWEEP_COOLDOWN, || {
         // Age out content-addressed tool-output artifacts on the same
-        // retention horizon. Only the workflow retention path retires
-        // artifacts by hash, so ordinary tool-output artifacts would
+        // retention horizon. Nothing else removes them, so they would
         // otherwise accumulate under `.zo/artifacts` without bound
         // (best-effort; failures are ignored)…
         let pruned_artifacts = artifact_store

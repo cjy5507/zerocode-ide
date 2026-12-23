@@ -4,7 +4,7 @@
 //! manual `TeamInbox` operations. `SQLite` is the authoritative state store,
 //! JSONL is an event-sourced audit/recovery log, and large bodies are stored
 //! by content address in a TeamInbox-owned artifact namespace.
-#![allow(dead_code)] // Runtime-facing store APIs are compiled before every caller is wired in tools.
+#![allow(dead_code)] // Some of the store's functions have only its tests as callers.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;

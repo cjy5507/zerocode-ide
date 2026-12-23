@@ -529,51 +529,6 @@ fn run_team_inbox_post_at(
     }))
 }
 
-/// Ensure the `TeamInbox` `SQLite` store exists at `root`, creating and migrating
-/// it if missing: a reader must be able to join a channel *before* the first
-/// update is posted, which needs the store (and its schema) to already exist. A
-/// no-op when the store is already present. Errors are returned for the host to
-/// log; callers treat inbox trouble as fail-open.
-pub fn ensure_team_inbox_store(root: &Path) -> Result<(), String> {
-    // `open_at` creates the directory + `SQLite` schema (runs migrations) as a
-    // side effect; a `ReadWrite` mode confirms the store is usable.
-    match TeamInboxStore::open_at(root).mode() {
-        StoreMode::ReadWrite => Ok(()),
-        StoreMode::ReadOnly => {
-            Err("TeamInbox store is unavailable (read-only jsonl fallback)".to_string())
-        }
-    }
-}
-
-/// Post a `TeamInbox` update from a non-tool host caller (the CLI autonomous
-/// loop's budget-exhausted pause notice). Creates the store if missing. Mirrors
-/// the `TeamInboxPost` tool's write path but takes an explicit root and plain
-/// fields — no `ToolContext`, no permission check, no prompt injection. Errors
-/// are returned for the host to log; callers treat inbox trouble as fail-open so
-/// a post failure never blocks a turn.
-pub fn host_post_team_inbox_update(
-    root: &Path,
-    channel: &str,
-    source: &str,
-    summary: &str,
-) -> Result<(), String> {
-    run_team_inbox_post_at(
-        root,
-        TeamInboxPostInput {
-            id: None,
-            channel: channel.to_string(),
-            source: source.to_string(),
-            summary: summary.to_string(),
-            body: None,
-            priority: None,
-            task_id: None,
-            status: None,
-        },
-    )
-    .map(|_| ())
-    .map_err(|error| error.to_string())
-}
-
 fn run_team_inbox_join_at(
     root: impl AsRef<Path>,
     input: &TeamInboxJoinInput,
@@ -1170,47 +1125,6 @@ mod tests {
             "zo-team-tools-{tag}-{}-{nanos}",
             std::process::id()
         ))
-    }
-
-    /// The host-side seams (`ensure_team_inbox_store` + `host_post_team_inbox_update`):
-    /// the store is created on demand and a plain post lands in the target
-    /// channel, readable by an ordinary consumer.
-    #[test]
-    fn host_post_creates_store_and_records_update() {
-        let dir = temp_team_inbox_dir("host-post");
-        // Ensure-store creates the SQLite store on an empty directory.
-        ensure_team_inbox_store(&dir).expect("store is created on demand");
-        // A host post lands in the digest channel.
-        host_post_team_inbox_update(&dir, "digest", "zo-loop", "loop-1 paused: awaiting decision")
-            .expect("host post succeeds");
-
-        // A consumer joined from now sees only later posts, so read the
-        // channel from seq 0 by joining before a second post to prove the write path.
-        run_team_inbox_join_at(
-            &dir,
-            &TeamInboxJoinInput {
-                consumer_id: "reader-1".into(),
-                channel: "digest".into(),
-            },
-        )
-        .expect("join");
-        host_post_team_inbox_update(&dir, "digest", "zo-loop", "second note")
-            .expect("second host post");
-        let unread = run_team_inbox_unread_at(
-            &dir,
-            &TeamInboxUnreadInput {
-                consumer_id: "reader-1".into(),
-                channel: "digest".into(),
-                limit: 10,
-            },
-        )
-        .expect("unread");
-        let unread_json = parse_json(&unread);
-        assert_eq!(unread_json["count"], 1, "the post after the join is unread");
-        assert_eq!(unread_json["updates"][0]["summary"], "second note");
-        assert_eq!(unread_json["updates"][0]["source"], "zo-loop");
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

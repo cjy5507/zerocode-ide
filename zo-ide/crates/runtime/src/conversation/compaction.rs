@@ -1872,8 +1872,8 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
     /// Emit the pre-compaction early-warning line once, if the session has just
     /// crossed the warn band (see [`Self::precompaction_warning_line`]), then
     /// latch so it does not repeat until the next real compaction re-arms it.
-    /// Streaming-only: headless (`zo -p`) never reaches this seam, so the
-    /// warning is silently skipped there, as required.
+    /// Streaming-only: a helper inside zo's own process has no such turn, and
+    /// no screen for the warning.
     pub(super) async fn maybe_precompaction_warn_streaming(
         &mut self,
         render_tx: &mpsc::Sender<RenderBlock>,
@@ -2217,8 +2217,8 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         // Route the summarizing round-trip through the async client when one is
         // installed (the live TUI path) so it await-suspends instead of blocking
         // this `select!` drive-loop task — otherwise the spinner/reveal/input
-        // freeze for the entire summary stream. Headless `-p` (no async client)
-        // keeps the synchronous path.
+        // freeze for the entire summary stream. A turn without one keeps the
+        // synchronous path.
         let (result, local_summary) = if self.async_api_client.is_some() {
             self.compact_with_api_fallback_async(config, id_gen, None, Some(render_tx)).await
         } else {
@@ -2363,7 +2363,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
     /// API-backed summary round-trip through the installed async client so it
     /// await-suspends instead of blocking the caller's `select!` drive-loop
     /// task — the synchronous [`Self::compact`] freezes the spinner/reveal/input
-    /// for the whole summary stream. Headless `-p` (no async client) keeps the
+    /// for the whole summary stream. Without an async client it keeps the
     /// synchronous path. Returns the [`ManualCompaction`] for the caller to
     /// apply; it never mutates `self`'s session in place, so `/compact`'s
     /// apply-in-place contract is preserved (the done report is surfaced by

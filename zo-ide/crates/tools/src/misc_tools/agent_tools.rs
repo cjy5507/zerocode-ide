@@ -1750,8 +1750,8 @@ where
 
     // The job is built BEFORE the manifest is written so the harness it
     // resolves can be digested onto the manifest (t-2513 §2.1/§2.4): one
-    // `harness.json` per child, read back by a resume instead of re-derived,
-    // and one digest every reader can compare. The harness FILE itself and
+    // `harness.json` per child, read back by a resume instead of re-derived.
+    // The digest covers the parent's MCP route, which the file leaves out. The harness FILE itself and
     // the resume snapshot are stored only after the executor holds the job
     // (`materialise_agent_resume_files`, t-2902).
     let mut job = AgentJob {
@@ -2614,8 +2614,8 @@ fn external_stop_owns_completion(emit_completion: bool, transitioned: bool) -> b
 fn stopped_completion(manifest: AgentOutput, reason: String) -> AgentCompletion {
     // The person's stop hands its parent what the helper had done so far: the
     // streamed tail is the only place that work lives once a helper is stopped
-    // (its output file holds status boilerplate). The stops the model and the
-    // turn's own Esc make keep the notice they always sent.
+    // (its output file holds status boilerplate). Any other stop keeps the
+    // notice it always sent.
     let result = StopReason::from_words(&reason)
         .and_then(|_| agent_partial_result(&manifest.manifest_file));
     AgentCompletion {

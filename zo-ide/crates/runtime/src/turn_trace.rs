@@ -4,7 +4,7 @@
 //! context window") argues that an agent's actions, observations, and outcomes
 //! should be recorded in durable external state, not held only in the
 //! conversation that auto-compaction will later trim. The workflow engine
-//! already does this for `Workflow` runs (`workflow_tools::event_store`); the
+//! already does this for `Workflow` runs (`workflow_tools::progress`); the
 //! ordinary turn loop did not — its per-turn record went only to the ephemeral
 //! OTLP tracer, so once a turn scrolled out of context and was compacted, the
 //! fact that it happened was gone.

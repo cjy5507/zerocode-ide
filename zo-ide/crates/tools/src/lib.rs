@@ -217,7 +217,6 @@ pub use registry::{
     GlobalToolRegistry, RuntimeToolDefinition, ToggleableTool, ToggleableToolSource,
     ToolManifestEntry, ToolOffer, ToolReach, ToolRegistry, ToolSource, ToolSpec, ADVISOR_HOOK,
 };
-pub use team_tools::{ensure_team_inbox_store, host_post_team_inbox_update};
 pub use workflow_tools::request_foreground_workflow_cancel;
 pub use workspace_checkpoint::{
     WorkspaceRestorePreview,

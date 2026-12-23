@@ -371,6 +371,7 @@ fn builtin_subagent_profiles_have_route_roles() {
     assert_eq!(BuiltinSubagentProfile::Verification.route_role(), RouteRole::Verifier);
     assert_eq!(BuiltinSubagentProfile::CodeReviewer.route_role(), RouteRole::Reviewer);
     assert_eq!(BuiltinSubagentProfile::Plan.route_role(), RouteRole::Analysis);
+    assert_eq!(BuiltinSubagentProfile::StatuslineSetup.route_role(), RouteRole::Fast);
 }
 
 #[test]

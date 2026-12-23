@@ -662,14 +662,29 @@ pub fn parse(args: &[String]) -> Result<Launch, String> {
     })
 }
 
+/// The tools that left zo in 1.1.241, as the lists saved before it spell them.
+const REMOVED_TOOLS: [&str; 10] = [
+    "Monitor",
+    "SyntheticOutput",
+    "WorkerCreate",
+    "WorkerGet",
+    "WorkerObserve",
+    "WorkerResolveTrust",
+    "WorkerAwaitReady",
+    "WorkerSendPrompt",
+    "WorkerRestart",
+    "WorkerTerminate",
+];
+
 /// `--allowed-tools`: the builtin names as the registry spells them (its own
 /// normalizer, so `computer` is `Computer` and a typo is refused here rather
 /// than leaving a session with no tools), and MCP names as written — those
-/// servers are not running yet to ask.
+/// servers are not running yet to ask. The window reopens a conversation with
+/// the list it was opened under: a tool zo no longer has is left out of it.
 fn allowed_tool_names(raw: &str) -> Result<Option<crate::AllowedToolSet>, String> {
     let (mcp, builtin): (Vec<&str>, Vec<&str>) = raw
         .split(|ch: char| ch == ',' || ch.is_whitespace())
-        .filter(|name| !name.is_empty())
+        .filter(|name| !name.is_empty() && !REMOVED_TOOLS.iter().any(|gone| gone.eq_ignore_ascii_case(name)))
         .partition(|name| name.starts_with("mcp__"));
     if mcp.is_empty() && builtin.is_empty() {
         return Err(format!("--allowed-tools needs at least one tool name\n\n{USAGE}"));
@@ -947,6 +962,13 @@ mod tests {
             panic!("a name the registry does not know is refused");
         };
         assert!(typo.contains("Computr"), "{typo}");
+        // A list saved before a tool left zo opens with the rest of it.
+        let reopened = parse(&args(&["--allowed-tools", "read_file,Monitor"])).expect("parse");
+        assert_eq!(
+            reopened.open.allowed_tools,
+            Some(["read_file".to_string()].into_iter().collect())
+        );
+        assert!(parse(&args(&["--allowed-tools", "Monitor"])).is_err(), "never a session with no tools");
         assert!(parse(&args(&["--allowed-tools", " , "])).is_err());
         assert!(parse(&args(&["--allowed-tools"])).is_err());
         assert_eq!(parse(&args(&[])).expect("parse").open.allowed_tools, None);
