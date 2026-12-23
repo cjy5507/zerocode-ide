@@ -12982,6 +12982,8 @@ function makeAgentRow(row, gutter = false) {
 const FOCUS_FOLLOW_HOPS = 3;
 
 async function focusAgentPane(worktree, tabId, term, agent = null) {
+  // An agent put aside has no tab that says its workspace: the list of those does.
+  worktree ??= detachedAgents.get(term) ?? null;
   const navigation = beginNavigation(term);
   const pressed = document.activeElement;
   // The tab says where the terminal stands now; the row says where it stood

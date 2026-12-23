@@ -400,6 +400,12 @@ export async function testSidebarStage(browser, origin, ok) {
         await go();
         covered.push([activePaneOf(pair), expandedPaneOf(pair)]);
       }
+      const ASIDE = WORKER + 9;
+      detachedAgents.set(ASIDE, CHECKOUT_B);
+      await activateWorktree(A);
+      pressTeamSeat({ term: ASIDE });
+      await settle(400);
+      const seat = activeWorktreePath === CHECKOUT_B && tabOfTerm(ASIDE)?.worktree === CHECKOUT_B;
       window.__ANSWER__.wire_log = () => ({
         found: true, skipped: false, next: 0, turns: [], asks: [], live: [], status: "idle", agent: "codex",
         protocol: "app-server", models: [], modes: [], commands: [], tasks: [], steer: true, session: "wire-b",
@@ -418,7 +424,7 @@ export async function testSidebarStage(browser, origin, ok) {
       const menu = { shown: !el("term-menu").hidden, active: tabOfTerm(shell).activePane === shell };
       row.remove();
       closeTermMenu();
-      return { WORKER, OTHER, WIRE, fromRow, back, fromList, fromBell, fromRecent, fromRun, fromFollow, beside, covered, BESIDE, fromWire, menu };
+      return { WORKER, OTHER, WIRE, fromRow, back, fromList, fromBell, fromRecent, fromRun, fromFollow, beside, covered, BESIDE, seat, fromWire, menu };
     }, { CHECKOUT_B, WORKER });
     ok(
       "a pressed conversation is the only one its workspace puts on the stage, and a return shows the one that stood there",
@@ -435,6 +441,7 @@ export async function testSidebarStage(browser, origin, ok) {
     ok("a conversation picked from the list is the pane the keyboard goes to, also beside another in one tab", scene.beside, receipt(scene));
     ok("an enlarged pane gives its room back to the one the person picks behind it",
       scene.covered.length === 3 && scene.covered.every(([active, enlarged]) => active === scene.BESIDE && enlarged === null), receipt(scene));
+    ok("a leader's agent put aside comes back in its own workspace, not in the one the person stood in", scene.seat, receipt(scene));
     ok(
       "a right click on a conversation's row opens no terminal menu and leaves the pane in front its own",
       !scene.menu.shown && scene.menu.active,

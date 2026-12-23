@@ -1830,7 +1830,7 @@ function oldAccountPaneRow(provider, { term, stance }) {
     setUsageOpen(false);
     leavePagesForStage();
     const tab = tabOfTerm(term);
-    void focusAgentPane(tab?.worktree ?? detachedAgents.get(term) ?? null, tab?.id ?? null, term, provider.id);
+    void focusAgentPane(tab?.worktree ?? null, tab?.id ?? null, term, provider.id);
   });
   return button;
 }
