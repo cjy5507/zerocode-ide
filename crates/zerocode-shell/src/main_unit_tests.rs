@@ -1640,6 +1640,31 @@ fn the_project_catalog_stays_bounded_and_keeps_existing_positions() {
     );
 }
 
+/// A stored repository answers as git's and a stored folder as a folder,
+/// whichever of the two is asked first; a path neither knows is nobody's.
+#[test]
+fn a_stored_project_is_known_for_the_kind_it_is() {
+    let (repo, ..) = base_refresh_fixture();
+    let folder = tempfile::tempdir().expect("a folder project");
+    let stranger = tempfile::tempdir().expect("a folder nobody stored");
+    let home = tempfile::tempdir().expect("a config root");
+    std::fs::write(
+        recent_projects_file(home.path()),
+        serde_json::to_string(&[repo.path(), folder.path()]).expect("json"),
+    )
+    .expect("seed the catalog");
+    let known = |path: &Path| known_workspace_context(home.path(), &path.to_string_lossy());
+
+    // The window asks with the path git gave it, and git gives the real one.
+    let checkout = catalog_spelling(repo.path()).expect("the repository stands");
+    assert!(matches!(known(&checkout), Ok(KnownWorkspace::Git(..))));
+    assert!(matches!(
+        known(folder.path()),
+        Ok(KnownWorkspace::Folder(path)) if Some(&path) == catalog_spelling(folder.path()).as_ref()
+    ));
+    assert!(known(stranger.path()).is_err());
+}
+
 /// A stored non-git project is one real folder workspace, not an empty
 /// header. Exact canonical catalog membership remains the cwd boundary.
 #[test]
