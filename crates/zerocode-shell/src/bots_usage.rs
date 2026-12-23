@@ -91,10 +91,11 @@ fn rollup_channel_jsonl(
         };
         // A turn with no answer reported no tokens: its line keeps what it did,
         // which is no usage.
-        let Some(metrics) = msg
-            .metrics
-            .filter(|_| msg.kind != ChannelMessageKind::TurnFailed)
-        else {
+        let answered = !matches!(
+            msg.kind,
+            ChannelMessageKind::TurnFailed | ChannelMessageKind::TurnStopped
+        );
+        let Some(metrics) = msg.metrics.filter(|_| answered) else {
             continue;
         };
 

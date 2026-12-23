@@ -8894,6 +8894,7 @@ registerI18nCatalog("zh", {
     "bots.wireHintAcp": "ACP (--acp)：单进程多会话复用",
     "bots.wireHintAgy": "Antigravity：通过 NativeSlotSwap 串行保护锁执行",
     "bots.handoffNote": "用户已接管直接控制。",
+    "bots.stoppedNote": "用户已停止本轮。以下是停止前所做的操作。",
     "bots.turnFailedAccount": "本轮未运行。无法确认机器人绑定的账号就是当前使用的账号。",
     "bots.turnFailedRun": "本轮没有得到回复就结束了。机器人未能启动，或中途停止。",
     "bots.endpointProvider": "API 连接",

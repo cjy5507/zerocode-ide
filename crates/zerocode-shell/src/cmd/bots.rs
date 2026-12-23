@@ -3109,7 +3109,8 @@ impl TurnError {
     }
 
     /// The person stopped the turn: nothing it said is kept, no failure is
-    /// recorded for it, and nobody is asked to carry on after it.
+    /// recorded for it, and nobody is asked to carry on after it. What it had
+    /// done is `keep_stopped_turn`'s to say.
     pub(crate) fn cancelled() -> Self {
         Self {
             cancelled: true,
@@ -3279,6 +3280,52 @@ fn tell_failed_turn(
         },
         true,
     );
+}
+
+/// Keeps in the room which files a turn the person stopped had changed and
+/// which commands it had run, and gives the event that tells the page. A turn
+/// that had done neither leaves nothing. The event is of no bot: the turn's end
+/// is told by `turn_cancelled`, and this line is no answer that came.
+pub(crate) fn keep_stopped_turn(
+    config_root: &Path,
+    channel_id: &str,
+    bot_id: &str,
+    trigger_seq: Option<u64>,
+    work: Option<BotTurnWork>,
+) -> Option<BotDeltaEvent> {
+    let work = work.and_then(BotTurnWork::stopped)?;
+    let message = append_peer_reply_with_metrics(
+        config_root,
+        channel_id,
+        bot_id,
+        ChannelMessageKind::TurnStopped,
+        String::new(),
+        trigger_seq,
+        Some(BotTurnMetrics {
+            work: Some(work),
+            ..BotTurnMetrics::default()
+        }),
+    )
+    .ok()?;
+    Some(BotDeltaEvent {
+        channel_id: Some(channel_id.to_string()),
+        message: Some(message),
+        ..BotDeltaEvent::new("turn_stopped")
+    })
+}
+
+fn tell_stopped_turn(
+    app: &AppHandle,
+    state: &AppState,
+    channel_id: &str,
+    bot_id: &str,
+    trigger_seq: Option<u64>,
+    work: Option<BotTurnWork>,
+) {
+    let root = state.config_root();
+    if let Some(told) = keep_stopped_turn(root, channel_id, bot_id, trigger_seq, work) {
+        emit_bots_delta(app, state, told, true);
+    }
 }
 
 /// What a call back says of what the person asked for: whether it stopped short,
@@ -4057,7 +4104,12 @@ fn run_warm_wire_turn(
     // However the turn ended, its log still says what it did.
     let work = wire_runtime::log_of(&session, log_after)
         .ok()
-        .and_then(|log| BotTurnWork::of(&log.turns));
+        .and_then(|log| match &ended {
+            Err(WireStop::Cancelled { unallowed }) => {
+                BotTurnWork::of_stopped(&log.turns, unallowed)
+            }
+            _ => BotTurnWork::of(&log.turns),
+        });
     let reply_text = match ended {
         Ok(WireEnd::Finished { status, turns }) => {
             let has_output = port
@@ -4090,7 +4142,7 @@ fn run_warm_wire_turn(
         Err(stop) => {
             // Preserve the warm process across clean stop/timeout interrupts so Retry skips cold boot.
             if lease_guard.parked_in_pool
-                && matches!(stop, WireStop::Cancelled | WireStop::TimedOut { .. })
+                && matches!(stop, WireStop::Cancelled { .. } | WireStop::TimedOut { .. })
                 && let Ok(after_interrupt) = wire_runtime::log_of(&session, log_after)
                 && after_interrupt.status == "idle"
                 && session.running()
@@ -4198,8 +4250,9 @@ pub(crate) enum WireEnd {
 /// How a wire turn's loop stopped without an answer.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum WireStop {
-    /// The person pressed Stop.
-    Cancelled,
+    /// The person pressed Stop. The calls it was asked about and did not allow,
+    /// by their ids, did not run.
+    Cancelled { unallowed: HashSet<String> },
     /// The turn ran past its own clock.
     TimedOut { secs: u64 },
     /// The person did not answer a card in time.
@@ -4220,7 +4273,7 @@ impl From<String> for WireStop {
 impl WireStop {
     pub(crate) fn into_turn_error(self, bot_id: &str) -> TurnError {
         match self {
-            Self::Cancelled => TurnError::cancelled(),
+            Self::Cancelled { .. } => TurnError::cancelled(),
             Self::TimedOut { secs } => {
                 format!("bot `{bot_id}` wire turn timed out after {secs}s").into()
             }
@@ -4305,7 +4358,8 @@ fn person_reply(reply: ApprovalReply) -> PersonReply {
 /// - The turn's own clock does not run while the person decides on a card:
 ///   the 300 s a card may wait and the 120 s a turn may run are separate.
 /// - A Stop interrupts the wire once, answers the ask it waited on with a
-///   refusal so nothing hangs, and ends the turn as cancelled.
+///   refusal so nothing hangs, and ends the turn as cancelled, naming the calls
+///   the person was asked about and did not allow.
 pub(crate) fn drive_wire_turn(
     port: &dyn WireTurnPort,
     cancel: &TurnCancel,
@@ -4324,10 +4378,10 @@ pub(crate) fn drive_wire_turn(
     let mut last_activity: Option<(BotActivityKind, Option<String>)> = None;
     let mut last_progress: Option<(usize, usize, usize, usize)> = None;
     let mut handled_asks: HashSet<String> = HashSet::new();
+    let mut unallowed: HashSet<String> = HashSet::new();
     loop {
         if cancel.is_cancelled() {
-            port.interrupt();
-            return Err(WireStop::Cancelled);
+            return Err(stop_wire(port, unallowed));
         }
         let log = port.log()?;
         if matches!(log.status, "working" | "starting") {
@@ -4425,6 +4479,7 @@ pub(crate) fn drive_wire_turn(
                     continue;
                 }
                 PersonReply::Denied => {
+                    unallowed.extend(ask.call_id.clone());
                     let option = pick_wire_option(ask, false);
                     port.answer(
                         ask,
@@ -4441,9 +4496,9 @@ pub(crate) fn drive_wire_turn(
                     return Ok(WireEnd::TakenOver);
                 }
                 PersonReply::Cancelled => {
+                    unallowed.extend(ask.call_id.clone());
                     let _ = port.answer(ask, None, &[], Some("Stopped by user in ZeroCode Bots"));
-                    port.interrupt();
-                    return Err(WireStop::Cancelled);
+                    return Err(stop_wire(port, unallowed));
                 }
                 PersonReply::Unanswered => {
                     port.interrupt();
@@ -4465,6 +4520,16 @@ pub(crate) fn drive_wire_turn(
         }
         port.rest();
     }
+}
+
+/// Interrupts a stopped turn's wire. A call it still asks about was not allowed
+/// either.
+fn stop_wire(port: &dyn WireTurnPort, mut unallowed: HashSet<String>) -> WireStop {
+    if let Ok(log) = port.log() {
+        unallowed.extend(log.asks.into_iter().filter_map(|ask| ask.call_id));
+    }
+    port.interrupt();
+    WireStop::Cancelled { unallowed }
 }
 
 fn question_prompts(ask: &wire_runtime::WireAsk) -> Vec<BotQuestionPrompt> {
@@ -5170,8 +5235,14 @@ fn execute_bot_turn_for_spec(
         }
         turn
     };
-    // A Stop that reached the turn keeps nothing of what it came to as it ended.
+    // A Stop that reached the turn keeps nothing of what it came to as it ended,
+    // and says in the room what it had changed or run by then.
     if cancel.is_cancelled() {
+        let work = match turn {
+            Ok(result) => result.metrics.work,
+            Err(error) => error.work.map(|work| *work),
+        };
+        tell_stopped_turn(app, state, channel_id, &bot.id, spec.exclude_seq, work);
         return Err(TurnError::cancelled());
     }
     turn
@@ -6267,8 +6338,9 @@ pub(crate) fn run_parallel_discussion_wave_turn_with(
         .finish_reserved_peer_reply(ctx.channel_id, speaker_id);
 
     let saved = turn.and_then(|answer| {
+        let work = answer.metrics.work.clone();
         if ctx.disc_cancel.is_cancelled() {
-            return Err(TurnError::cancelled());
+            return Err(TurnError::cancelled().with_work(work));
         }
         // A takeover ends the turn with no text. It counts as neither an answer nor a failed run.
         if !answer.text.is_empty() && answer.text.trim().is_empty() {
@@ -6312,7 +6384,7 @@ pub(crate) fn run_parallel_discussion_wave_turn_with(
                 Some(answer.metrics),
             )
         })?
-        .ok_or_else(TurnError::cancelled)
+        .ok_or_else(|| TurnError::cancelled().with_work(work))
     });
     match saved {
         Ok(msg) => {
@@ -6347,6 +6419,15 @@ pub(crate) fn run_parallel_discussion_wave_turn_with(
         }
         Err(err) if err.is_cancelled() || ctx.disc_cancel.is_cancelled() => {
             ctx.disc_cancel.cancel();
+            if let Some(told) = keep_stopped_turn(
+                host.config_root,
+                ctx.channel_id,
+                speaker_id,
+                Some(ctx.trigger_seq),
+                err.work.map(|work| *work),
+            ) {
+                (host.emit_delta)(told, true);
+            }
             settle(MemberState::Stopped, None);
         }
         Err(err) => {
@@ -6947,6 +7028,7 @@ fn run_human_message_turn(
         ),
     };
     let reply_now = epoch_ms_now();
+    let work = turn_result.metrics.work.clone();
     let bot_msg = ChannelMessage {
         seq: next_message_seq(reply_now),
         channel_id: channel_id.to_string(),
@@ -6963,6 +7045,8 @@ fn run_human_message_turn(
         Ok(bot_msg)
     })?
     else {
+        let trigger = Some(human_msg.seq);
+        tell_stopped_turn(app, state, channel_id, &bot.id, trigger, work);
         finish_guard.final_mood = BotMood::Idle;
         state
             .bots()
@@ -7319,6 +7403,7 @@ fn run_relay_hops(
                 );
             let kind = delegation_member_kind(kind, waits);
             let ran = kind != ChannelMessageKind::TurnFailed;
+            let work = metrics.as_ref().and_then(|metrics| metrics.work.clone());
             // Sequence allocation precedes the store lock. Serialize only this
             // window's writes and recheck Stop after waiting for another writer.
             let writer = independent_research.then(|| {
@@ -7344,6 +7429,8 @@ fn run_relay_hops(
                 }) {
                     Ok(Some(message)) => message,
                     Ok(None) => {
+                        let trigger = Some(hop.reply_to_seq);
+                        tell_stopped_turn(app, state, channel_id, &peer_bot.id, trigger, work);
                         finish_guard.final_mood = BotMood::Idle;
                         return None;
                     }
@@ -7483,7 +7570,9 @@ pub(crate) fn last_discussion_conclusion(messages: &[ChannelMessage]) -> Option<
         .find(|line| {
             !matches!(
                 line.kind,
-                ChannelMessageKind::DiscussionSkip | ChannelMessageKind::IdeWork
+                ChannelMessageKind::DiscussionSkip
+                    | ChannelMessageKind::IdeWork
+                    | ChannelMessageKind::TurnStopped
             )
         })
         .filter(|line| line.kind == ChannelMessageKind::DiscussionConclusion)
@@ -8500,6 +8589,7 @@ pub(crate) async fn bots_retry_turn(
         drop(retry_attachment_guard);
 
         let reply_now = epoch_ms_now();
+        let work = turn_result.metrics.work.clone();
         let candidate = ChannelMessage {
             seq: next_message_seq(reply_now),
             channel_id: channel_id.clone(),
@@ -8517,6 +8607,8 @@ pub(crate) async fn bots_retry_turn(
                 Ok(candidate)
             })?
         else {
+            let trigger = Some(resolved_seq);
+            tell_stopped_turn(&app, &state, &channel_id, &bot.id, trigger, work);
             finish_guard.final_mood = BotMood::Idle;
             state
                 .bots()

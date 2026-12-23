@@ -8895,6 +8895,7 @@ registerI18nCatalog("en", {
     "bots.wireHintAcp": "ACP (--acp): 1 shared process per profile across sessions",
     "bots.wireHintAgy": "Antigravity: serialized via NativeSlotSwap lock",
     "bots.handoffNote": "The user took direct control.",
+    "bots.stoppedNote": "The user stopped this turn. This is what it had done by then.",
     "bots.turnFailedAccount": "This turn did not run. The account the bot is bound to was not confirmed as the one in use.",
     "bots.turnFailedRun": "This turn ended without an answer. The bot could not start or stopped partway.",
     "bots.endpointProvider": "API Connection",

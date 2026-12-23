@@ -529,12 +529,14 @@ fn a_wire_turn_is_told_where_the_second_brain_is_and_no_other_road_is() {
     );
 }
 
-/// The person's Stop ends a turn and leaves nothing of it behind: no reply in
-/// the room, no failure line, no peer asked to carry on, no queued message
-/// run. Every path a turn runs on asks the one dispatch for it, and each path
-/// ends the stopped turn before it would keep or start anything.
+/// The person's Stop ends a turn and leaves no reply in the room, no failure
+/// line, no peer asked to carry on, no queued message run. Every path a turn
+/// runs on asks the one dispatch for it, and each path ends the stopped turn
+/// before it would keep or start anything. What the turn had changed or run by
+/// then is the dispatch's to say, once for every path; a path says it itself
+/// only for a Stop that came between the turn's end and its reply.
 #[test]
-fn a_stopped_turn_keeps_nothing_asks_no_peer_and_starts_nothing_queued() {
+fn a_stopped_turn_keeps_no_reply_asks_no_peer_and_starts_nothing_queued() {
     // Read without its line breaks: rustfmt chooses where a long call is cut.
     let squash = |text: &str| -> String { text.split_whitespace().collect() };
     let code = shipped_bots_cmd();
@@ -542,8 +544,34 @@ fn a_stopped_turn_keeps_nothing_asks_no_peer_and_starts_nothing_queued() {
     assert!(
         dispatch.contains("state.bots().turn_cancel(channel_id,&bot.id)")
             && dispatch.matches("cancel.is_cancelled()").count() == 2,
-        "a turn is checked for a Stop before it starts and again as it ends, so a Stop that reached it keeps nothing"
+        "a turn is checked for a Stop before it starts and again as it ends, so a Stop that reached it keeps no reply"
     );
+    assert!(
+        dispatch.ends_with(
+            "tell_stopped_turn(app,state,channel_id,&bot.id,spec.exclude_seq,work);returnErr(TurnError::cancelled());}turn"
+        ),
+        "a stopped turn says nothing of the files it had changed and the commands it had run"
+    );
+    for (path, ends) in [
+        (
+            "fn run_human_message_turn(",
+            "else{lettrigger=Some(human_msg.seq);tell_stopped_turn(",
+        ),
+        (
+            "fn run_relay_hops(",
+            "Ok(None)=>{lettrigger=Some(hop.reply_to_seq);tell_stopped_turn(",
+        ),
+        (
+            "fn bots_retry_turn(",
+            "else{lettrigger=Some(resolved_seq);tell_stopped_turn(",
+        ),
+    ] {
+        let path_code = squash(block_after(&code, path));
+        assert!(
+            path_code.contains(ends) && path_code.matches("tell_stopped_turn(").count() == 1,
+            "`{path}` loses what a turn did when the Stop comes just before its reply is kept, or says it twice"
+        );
+    }
 
     let human = block_after(&code, "fn run_human_message_turn(");
     let branch = "Err(error) if error.is_cancelled() => {";
@@ -559,6 +587,7 @@ fn a_stopped_turn_keeps_nothing_asks_no_peer_and_starts_nothing_queued() {
         "run_relay_hops(",
         "schedule_human_queue_drain(",
         "finish_relay_and_wake_queue(",
+        "tell_stopped_turn(",
     ] {
         assert!(
             !stopped.contains(starts),

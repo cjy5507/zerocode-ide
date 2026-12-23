@@ -197,6 +197,9 @@ pub(crate) struct WireAsk {
     pub(crate) phone_id: uuid::Uuid,
     /// The JSON-RPC id of the agent's request — the answer wears it.
     pub(crate) id: serde_json::Value,
+    /// The tool call it asks about, by the id the call's own line carries.
+    #[serde(skip)]
+    pub(crate) call_id: Option<String>,
     /// `approval` (pick one option) or `question` (answer each question).
     pub(crate) kind: &'static str,
     pub(crate) method: String,
@@ -736,6 +739,12 @@ fn text_of(value: Option<&serde_json::Value>) -> String {
         .to_string()
 }
 
+fn call_id_in(value: Option<&serde_json::Value>) -> Option<String> {
+    value
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+}
+
 fn first_line(text: &str) -> &str {
     text.lines().next().unwrap_or_default()
 }
@@ -885,6 +894,7 @@ fn codex_take(state: &mut WireState, message: &serde_json::Value) -> Vec<Outgoin
                 state.asks.push(WireAsk {
                     phone_id: uuid::Uuid::new_v4(),
                     id: id.clone(),
+                    call_id: call_id_in(params.get("itemId")),
                     kind: "approval",
                     method: method.to_string(),
                     tool: "shell".to_string(),
@@ -905,6 +915,7 @@ fn codex_take(state: &mut WireState, message: &serde_json::Value) -> Vec<Outgoin
                 state.asks.push(WireAsk {
                     phone_id: uuid::Uuid::new_v4(),
                     id: id.clone(),
+                    call_id: call_id_in(params.get("itemId")),
                     kind: "approval",
                     method: method.to_string(),
                     plan: None,
@@ -926,6 +937,7 @@ fn codex_take(state: &mut WireState, message: &serde_json::Value) -> Vec<Outgoin
                 state.asks.push(WireAsk {
                     phone_id: uuid::Uuid::new_v4(),
                     id: id.clone(),
+                    call_id: call_id_in(params.get("itemId")),
                     kind: "approval",
                     method: method.to_string(),
                     plan: None,
@@ -992,6 +1004,7 @@ fn codex_take(state: &mut WireState, message: &serde_json::Value) -> Vec<Outgoin
                 state.asks.push(WireAsk {
                     phone_id: uuid::Uuid::new_v4(),
                     id: id.clone(),
+                    call_id: call_id_in(params.get("itemId")),
                     kind: "question",
                     method: method.to_string(),
                     tool: "request_user_input".to_string(),
@@ -1284,6 +1297,7 @@ fn acp_take(state: &mut WireState, message: &serde_json::Value) -> Vec<Outgoing>
                 state.asks.push(WireAsk {
                     phone_id: uuid::Uuid::new_v4(),
                     id: id.clone(),
+                    call_id: call_id_in(call.get("toolCallId")),
                     kind: "approval",
                     method: method.to_string(),
                     tool,
@@ -1505,10 +1519,12 @@ fn claude_ask(
         .cloned()
         .filter(|value| value.as_array().is_some_and(|rows| !rows.is_empty()));
     let grant = Some(serde_json::json!({ "input": input, "suggestions": suggestions }));
+    let call_id = call_id_in(request.get("tool_use_id"));
     if let Some(prompt) = zerocode_core::ask::questions_shape(&input) {
         return WireAsk {
             phone_id: uuid::Uuid::new_v4(),
             id,
+            call_id,
             kind: "question",
             method: "can_use_tool".to_string(),
             tool,
@@ -1548,6 +1564,7 @@ fn claude_ask(
     WireAsk {
         phone_id: uuid::Uuid::new_v4(),
         id,
+        call_id,
         // The plan the CLI asks approval for, when this IS its plan tool:
         // the catalog's fact, applied by the caller as it is on the hook
         // road (`ask::plan_in`).
@@ -4341,6 +4358,45 @@ mod tests {
             }) {
                 assert_eq!(found.text, "https://example.com/rust");
             }
+        }
+    }
+
+    /// Every CLI that asks before a command names the call it asks about by
+    /// the id the call's own line has: a stopped turn tells by it a command
+    /// that ran from one that was still waiting to be allowed.
+    #[test]
+    fn every_ask_names_the_call_it_is_about() {
+        for (protocol, messages) in [
+            (
+                Protocol::ClaudeStream,
+                [
+                    serde_json::json!({"type":"assistant","message":{"id":"m1","type":"message","role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"rm -rf build"}}]},"parent_tool_use_id":null,"session_id":"s1"}),
+                    serde_json::json!({"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"rm -rf build"},"tool_use_id":"t1"}}),
+                ],
+            ),
+            (
+                Protocol::AppServer,
+                [
+                    serde_json::json!({"method":"item/started","params":{"item":{"type":"commandExecution","id":"c1","command":"rm -rf build","status":"inProgress"}}}),
+                    serde_json::json!({"id":3,"method":"item/commandExecution/requestApproval","params":{"itemId":"c1","command":"rm -rf build","cwd":"/r","reason":null}}),
+                ],
+            ),
+            (
+                Protocol::Acp,
+                [
+                    serde_json::json!({"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"tool_call","toolCallId":"k1","title":"rm -rf build","kind":"execute","status":"pending","rawInput":{"command":"rm -rf build"}}}}),
+                    serde_json::json!({"id":"q1","method":"session/request_permission","params":{"sessionId":"s","toolCall":{"toolCallId":"k1","title":"rm -rf build","kind":"execute"},"options":[]}}),
+                ],
+            ),
+        ] {
+            let mut state = WireState::default();
+            for message in &messages {
+                take(protocol, &mut state, message);
+            }
+            let call = state.turns.iter().find_map(|one| one.turn.tool.as_ref());
+            let call = call.map(|call| call.call_id.clone());
+            assert!(call.is_some(), "{protocol:?}: the call has no line");
+            assert_eq!(state.asks[0].call_id, call, "{protocol:?}");
         }
     }
 

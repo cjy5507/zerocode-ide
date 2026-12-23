@@ -1021,15 +1021,25 @@ fn deleting_a_profile_takes_its_staging_and_default_with_it() {
 
     // A tab still wearing the profile holds its jar: nothing moves.
     assert!(remove_browser_profile(dir.path(), &a, 1).is_err());
-    assert_eq!(load_browser_profiles(dir.path()).len(), 2, "a refused delete still forgot the profile");
-    assert!(jars.iter().all(|jar| jar.exists()), "a refused delete still touched a jar");
+    assert_eq!(
+        load_browser_profiles(dir.path()).len(),
+        2,
+        "a refused delete still forgot the profile"
+    );
+    assert!(
+        jars.iter().all(|jar| jar.exists()),
+        "a refused delete still touched a jar"
+    );
 
     remove_browser_profile(dir.path(), &a, 0).expect("remove");
     assert!(
         jars.iter().all(|jar| !jar.exists()),
         "the profile's cookie jar outlived it: the window had promised to delete it"
     );
-    assert!(kept.iter().all(|jar| jar.exists()), "another profile's or the default's jar went with it");
+    assert!(
+        kept.iter().all(|jar| jar.exists()),
+        "another profile's or the default's jar went with it"
+    );
     assert!(
         !browser_profile_data::bookmarks_file(dir.path(), &a).exists()
             && !browser_profile_data::address_book_file(dir.path(), &a).exists()
@@ -34526,7 +34536,10 @@ mod browser_look_settle_pin {
         let began = tokio::time::Instant::now();
         let stuck = read_parsed(None, |_| async { Ok(page(true)) }).await;
         assert_eq!(stuck, Ok(page(true)), "answered as it stands");
-        assert_eq!(began.elapsed(), Duration::from_millis(BROWSER_PARSE_WAIT_MS));
+        assert_eq!(
+            began.elapsed(),
+            Duration::from_millis(BROWSER_PARSE_WAIT_MS)
+        );
     }
 
     /// A page that shows controls and never finishes parsing costs its wait
@@ -34584,8 +34597,15 @@ mod browser_look_settle_pin {
         })
         .await;
         assert_eq!(kept, Ok(page));
-        assert_eq!(asked.get(), 2, "the second read spent the wait that was left");
-        assert_eq!(began.elapsed(), Duration::from_millis(BROWSER_PARSE_WAIT_MS));
+        assert_eq!(
+            asked.get(),
+            2,
+            "the second read spent the wait that was left"
+        );
+        assert_eq!(
+            began.elapsed(),
+            Duration::from_millis(BROWSER_PARSE_WAIT_MS)
+        );
     }
 
     /// One button, one document, the button saying `words` at `x`: a page a
@@ -43541,6 +43561,193 @@ mod bot_turns {
         );
     }
 
+    /// One press of Stop ends the turn of every bot at work in a room, and each
+    /// leaves what it had done by then: the files it changed and the commands it
+    /// ran, or nothing. Its words are not kept, and no line of it is a failure,
+    /// an answer or a turn in the room's usage.
+    #[test]
+    fn a_stopped_rooms_bots_each_leave_what_they_had_done_and_only_that() {
+        use crate::bots_runtime::BotsRuntime;
+        use crate::bots_store::create_room;
+        use crate::cmd::bots::{
+            ParallelWaveContext, ParallelWaveHost, TurnResult, acquire_discussion_slot_with_wait,
+            run_parallel_discussion_wave_turn_with, run_room_members,
+        };
+        use std::sync::{Barrier, Mutex};
+        use zerocode_core::bots::{
+            BotTurnMetrics, BotTurnWork, BotWorkList, DiscussionPhase, MemberState, RoomMode,
+            RoomResult,
+        };
+
+        let list = |what: &str| BotWorkList {
+            count: 1,
+            shown: vec![what.to_string()],
+        };
+        let did = [
+            (
+                "bot-edits",
+                Some(BotTurnWork {
+                    files: list("src/a.rs"),
+                    looked: list("src/b.rs"),
+                    ..BotTurnWork::default()
+                }),
+            ),
+            (
+                "bot-reads",
+                Some(BotTurnWork {
+                    looked: list("src/a.rs"),
+                    tools: list("Agent"),
+                    failed: list("rm -rf build"),
+                    ..BotTurnWork::default()
+                }),
+            ),
+            (
+                "bot-runs",
+                Some(BotTurnWork {
+                    commands: list("cargo test"),
+                    failed: list("src/c.rs"),
+                    ..BotTurnWork::default()
+                }),
+            ),
+            ("bot-talks", None),
+        ];
+        let ids: Vec<String> = did.iter().map(|(id, _)| (*id).to_string()).collect();
+        let root = tempfile::tempdir().expect("temp root");
+        let mut registry = BotRegistry::default();
+        for id in &ids {
+            registry
+                .add_bot(bot(id, BotProvider::Codex, Some(id), None))
+                .expect("a bot");
+        }
+        let room = create_room(root.path(), TurnHand::Person, "Work", "", &ids, &ids, 0)
+            .expect("the room");
+        let runtime = BotsRuntime::default();
+        let admission = runtime
+            .begin_group_turn(TurnHand::Person, &room.id, &ids[0])
+            .expect("the room's turn");
+        let disc_cancel = runtime
+            .begin_discussion_if_generation(&room.id, admission.generation)
+            .expect("the room begins");
+        assert!(runtime.start_parallel_discussion_guard(
+            &room.id,
+            admission.generation,
+            0,
+            ids.len(),
+            RoomMode::Everyone,
+            false,
+        ));
+        let events = Mutex::new(Vec::new());
+        let host = ParallelWaveHost {
+            config_root: root.path(),
+            local_data_root: root.path(),
+            runtime: &runtime,
+            emit_delta: &|delta, _| events.lock().expect("events").push(delta),
+            finish_turn: &|id, mood| {
+                runtime.finish_turn(id, mood);
+            },
+        };
+        let outcomes = Mutex::new(RoomResult::new(RoomMode::Everyone, &ids));
+        let ctx = ParallelWaveContext {
+            registry: &registry,
+            channel_id: &room.id,
+            relay_generation: admission.generation,
+            trigger_seq: 1,
+            phase: DiscussionPhase::Replies,
+            sources: Default::default(),
+            outcomes: &outcomes,
+            reply_targets: &[],
+            last_msg: &Mutex::new(None),
+            disc_cancel: &disc_cancel,
+            spoken_sink: None,
+        };
+        // Every bot is at work before the one press, and none ends before it.
+        let (at_work, pressed) = (Barrier::new(ids.len()), Barrier::new(ids.len()));
+        run_room_members(&ids, &disc_cancel, |id| {
+            run_parallel_discussion_wave_turn_with(
+                &host,
+                &ctx,
+                id,
+                |bot, _, _| {
+                    at_work.wait();
+                    if bot.id == ids[0] {
+                        runtime
+                            .cancel_turn(TurnHand::Person, &room.id, &bot.id)
+                            .expect("the person's press")
+                            .expect("the turns were running");
+                    }
+                    pressed.wait();
+                    let work = did.iter().find(|(id, _)| *id == bot.id);
+                    Ok(TurnResult {
+                        text: "half a sent".into(),
+                        metrics: BotTurnMetrics {
+                            work: work.and_then(|(_, work)| work.clone()),
+                            ..BotTurnMetrics::default()
+                        },
+                    })
+                },
+                |_| "Do it".to_string(),
+                acquire_discussion_slot_with_wait,
+            );
+        });
+
+        // Read from the disk, as the window reads it when it opens again.
+        let page = read_channel_page(root.path(), &room.id, None, 24).expect("the room reads");
+        let mut left: Vec<_> = page
+            .messages
+            .iter()
+            .map(|line| {
+                let kind = serde_json::to_value(line.kind).expect("its kind");
+                let work = line.metrics.clone().and_then(|kept| kept.work);
+                let said = (line.text.as_str(), line.reply_to_seq);
+                (line.sender_id.as_str(), kind, said, work)
+            })
+            .collect();
+        left.sort_by_key(|(sender, ..)| *sender);
+        let stopped = || serde_json::json!("turn_stopped");
+        assert_eq!(
+            left,
+            [
+                (
+                    "bot-edits",
+                    stopped(),
+                    ("", Some(1)),
+                    Some(BotTurnWork {
+                        files: list("src/a.rs"),
+                        ..BotTurnWork::default()
+                    })
+                ),
+                (
+                    "bot-runs",
+                    stopped(),
+                    ("", Some(1)),
+                    Some(BotTurnWork {
+                        commands: list("cargo test"),
+                        ..BotTurnWork::default()
+                    })
+                ),
+            ]
+        );
+        // The page is told of each line, and of no bot that answered or failed.
+        let events = events.into_inner().expect("events");
+        let told: Vec<_> = events.iter().filter(|ev| ev.message.is_some()).collect();
+        assert_eq!(told.len(), 2);
+        assert!(told.iter().all(|ev| ev.kind == "turn_stopped"
+            && ev.bot_id.is_none()
+            && ev.mood.is_none()
+            && ev.error_kind.is_none()));
+        let outcomes = outcomes.into_inner().expect("outcomes");
+        assert!(
+            outcomes
+                .members
+                .iter()
+                .all(|member| member.state == MemberState::Stopped)
+        );
+        let usage =
+            crate::bots_usage::compute_channel_usage_rollup(root.path(), &runtime, &room.id)
+                .expect("the room's usage");
+        assert_eq!(usage.total_turns, 0);
+    }
+
     #[test]
     fn last_discussion_conclusion_walks_past_trailing_skips() {
         use crate::cmd::bots::last_discussion_conclusion;
@@ -43566,11 +43773,12 @@ mod bot_turns {
             msg(3, ChannelMessageKind::DiscussionSkip),
             msg(4, ChannelMessageKind::DiscussionSkip),
             msg(5, ChannelMessageKind::IdeWork),
+            msg(6, ChannelMessageKind::TurnStopped),
         ];
         assert_eq!(
             last_discussion_conclusion(&trailing_skips).map(|m| m.seq),
             Some(2),
-            "trailing DiscussionSkip messages from an extra all-pass round must not hide the standing conclusion"
+            "what trails a conclusion — an extra round that all passed or was stopped — must not hide it"
         );
 
         let superseded = vec![
@@ -45371,7 +45579,7 @@ mod bot_turns {
             WireAsk, WireLive, WireLog, WireOption, WireQuestion, WireQuestionOption,
         };
         use std::cell::{Cell, RefCell};
-        use std::collections::VecDeque;
+        use std::collections::{HashSet, VecDeque};
         use std::time::{Duration, Instant};
         use zerocode_core::bots::{BotMood, TurnHand};
         use zerocode_core::transcript::TranscriptTurn;
@@ -45411,6 +45619,7 @@ mod bot_turns {
             WireAsk {
                 phone_id: uuid::Uuid::new_v4(),
                 id: serde_json::json!(id),
+                call_id: Some(format!("call-{id}")),
                 kind: "approval",
                 method: "can_use_tool".to_string(),
                 tool: "Bash".to_string(),
@@ -46080,6 +46289,116 @@ mod bot_turns {
             );
         }
 
+        /// What a turn had done when the person stopped it is read off its wire:
+        /// the command the Stop cut off ran, though its CLI calls it an error,
+        /// and one the person refused, was still deciding on or had not been
+        /// asked about yet did not. The room keeps it, or keeps nothing.
+        #[test]
+        fn a_stopped_turn_leaves_the_files_it_changed_and_the_commands_it_ran() {
+            use crate::cmd::bots::keep_stopped_turn;
+            use zerocode_core::bots::{BotTurnWork, ChannelMessageKind};
+            use zerocode_core::transcript::TranscriptTool;
+
+            let tool = |role: &str, id: &str, name: &str, about: &str, is_error| TranscriptTurn {
+                role: role.to_string(),
+                text: format!("{name} · {about}"),
+                tool: Some(TranscriptTool {
+                    call_id: id.to_string(),
+                    name: name.to_string(),
+                    kind: name.to_lowercase(),
+                    input: String::new(),
+                    is_error,
+                    edits: Vec::new(),
+                    file: None,
+                    facts: None,
+                }),
+                ..said("")
+            };
+            let call = |id: &str, name: &str, about: &str| tool("tool", id, name, about, false);
+            let error = |id: &str| tool("tool_result", id, "", "interrupted", true);
+            let options = [("allow", "allow_once"), ("deny", "reject_once")];
+            let ask = |id| approval_ask(id, &options);
+            let now = |reply| (Duration::ZERO, reply);
+
+            let read = || vec![said("Let me look"), call("call-9", "Read", "src/a.rs")];
+            for (what, turns, asks, thoughts, left) in [
+                (
+                    "a changed file",
+                    vec![call("call-1", "Edit", "src/a.rs")],
+                    vec![],
+                    vec![],
+                    Some((vec!["src/a.rs"], vec![])),
+                ),
+                (
+                    "a command cut off, beside three that never ran",
+                    vec![
+                        call("call-1", "Bash", "cargo test"),
+                        call("call-2", "Bash", "rm -rf build"),
+                        call("call-3", "Bash", "git push"),
+                        call("call-4", "Edit", "src/b.rs"),
+                        error("call-1"),
+                        error("call-2"),
+                    ],
+                    vec![ask(1), ask(2), ask(3), ask(4)],
+                    vec![
+                        now(PersonReply::Allowed(Vec::new())),
+                        now(PersonReply::Denied),
+                        now(PersonReply::Cancelled),
+                    ],
+                    Some((vec![], vec!["cargo test"])),
+                ),
+                ("a turn that only read", read(), vec![], vec![], None),
+                (
+                    "a command nobody had allowed",
+                    [read(), vec![call("call-1", "Bash", "rm -rf build")]].concat(),
+                    vec![ask(1)],
+                    vec![],
+                    None,
+                ),
+            ] {
+                // With nobody to answer a card, the Stop is there from the start.
+                let cancel = TurnCancel::default();
+                if thoughts.is_empty() {
+                    cancel.cancel();
+                }
+                let mut at_stop = scene("working");
+                at_stop.turns = turns.clone();
+                at_stop.asks = asks;
+                let wire = ScriptedWire::new(vec![at_stop], thoughts);
+                let WireStop::Cancelled { unallowed } =
+                    stopped_by(drive_wire_turn(&wire, &cancel, LIMIT))
+                else {
+                    panic!("{what}: the turn ended some other way");
+                };
+
+                let root = tempfile::tempdir().expect("temp config");
+                let work = BotTurnWork::of_stopped(&turns, &unallowed);
+                let told = keep_stopped_turn(root.path(), "ch-main", "bot-a", Some(7), work);
+                let kept = crate::bots_store::read_channel_page(root.path(), "ch-main", None, 24)
+                    .expect("the room reads")
+                    .messages;
+                let Some((files, commands)) = left else {
+                    assert!(kept.is_empty() && told.is_none(), "{what}: {kept:?}");
+                    continue;
+                };
+                assert_eq!(kept.len(), 1, "{what}");
+                assert_eq!(kept.first(), told.and_then(|told| told.message).as_ref());
+                assert_eq!(
+                    (kept[0].kind, kept[0].text.as_str(), kept[0].reply_to_seq),
+                    (ChannelMessageKind::TurnStopped, "", Some(7)),
+                    "{what}"
+                );
+                let did = kept[0].metrics.clone().and_then(|metrics| metrics.work);
+                let did = did.expect("what it did");
+                assert_eq!((did.files.shown, did.commands.shown), {
+                    let words = |list: Vec<&str>| -> Vec<String> {
+                        list.into_iter().map(str::to_string).collect()
+                    };
+                    (words(files), words(commands))
+                });
+            }
+        }
+
         /// The person presses Stop while the turn waits on a card, answers the
         /// card late, and presses nothing else: the turn ends once and says
         /// nothing, its wire is interrupted once and told no, another room's
@@ -46167,7 +46486,12 @@ mod bot_turns {
             });
 
             // The turn ended once, as a stop: no words, no failure.
-            assert_eq!(stopped_by(outcome), WireStop::Cancelled);
+            assert_eq!(
+                stopped_by(outcome),
+                WireStop::Cancelled {
+                    unallowed: HashSet::from(["call-1".to_string()]),
+                }
+            );
             let (answered, interrupts, streamed) = wire_facts;
             assert_eq!(interrupts, 1, "the wire is interrupted once");
             assert_eq!(
@@ -48980,6 +49304,7 @@ mod bots_208_fixes {
             asks: RefCell::new(vec![WireAsk {
                 phone_id: uuid::Uuid::new_v4(),
                 id: serde_json::json!(1),
+                call_id: None,
                 kind: "approval",
                 method: "can_use_tool".to_string(),
                 tool: "Bash".to_string(),
