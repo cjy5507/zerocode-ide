@@ -33,7 +33,7 @@ pub(crate) struct ReadFileInput {
 
 /// A read's `offset` as its JSON gives it — a line number — read into the
 /// count of lines to skip (`core_types::tool_input::read_start_index`).
-fn skipped_lines<'de, D>(deserializer: D) -> Result<Option<usize>, D::Error>
+pub(crate) fn skipped_lines<'de, D>(deserializer: D) -> Result<Option<usize>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {

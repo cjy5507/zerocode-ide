@@ -144,6 +144,25 @@ const ENDED: &str = "exit: ";
 const IN_BACKGROUND: &str = "background_task_id=";
 
 impl BashCommandOutput {
+    /// All the run printed, as text: stdout, then stderr under the line that
+    /// parts them in every view of a run. `None` for a picture or structured
+    /// data, which text cannot hold.
+    #[must_use]
+    pub fn printed(&self) -> Option<String> {
+        if self.structured_content.is_some() || self.is_image == Some(true) {
+            return None;
+        }
+        let mut text = self.stdout.clone();
+        if !self.stderr.is_empty() {
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str("── stderr ──\n");
+            text.push_str(&self.stderr);
+        }
+        Some(text)
+    }
+
     /// The line a plain-text view of this run opens on: how it ended, what
     /// the text under it leaves out and where the whole of it is. The wire's
     /// view, the cut at the result cap and a fold by a fast model all take it

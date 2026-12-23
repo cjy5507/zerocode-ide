@@ -1821,7 +1821,7 @@ mod tests {
         let content = "fn main() { println!(\"hi\"); }\n".repeat(80);
         let mut raw = read_file_envelope("/ws/a.rs", &content);
         raw.push_str(
-            "\n[full output preserved — call retrieve_tool_output {\"sha256\": \"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\"}; window large outputs with offset/limit (0-based lines)]",
+            "\n[full output preserved — call retrieve_tool_output {\"sha256\": \"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\"}; window large outputs with offset/limit (offset: the first line, counted from 1)]",
         );
 
         let wired = wire_tool_output(&raw, "read_file", false, WireRewrite::Full);
@@ -1839,7 +1839,7 @@ mod tests {
         let mut value: serde_json::Value =
             serde_json::from_str(&read_file_envelope("/ws/a.rs", &content)).expect("json");
         value["recoveryNotice"] = serde_json::Value::String(
-            "[full output preserved — call retrieve_tool_output {\"sha256\": \"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\"}; window large outputs with offset/limit (0-based lines)]".to_string(),
+            "[full output preserved — call retrieve_tool_output {\"sha256\": \"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\"}; window large outputs with offset/limit (offset: the first line, counted from 1)]".to_string(),
         );
         let raw = serde_json::to_string_pretty(&value).expect("json");
 

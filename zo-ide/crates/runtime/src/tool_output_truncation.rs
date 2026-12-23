@@ -364,10 +364,7 @@ fn shortened_skill_body(body: &str, keep: usize, name: &str) -> String {
 /// Build a bounded plain-text view for an oversized bash JSON envelope.
 ///
 /// This protects downstream consumers from invalid mid-JSON cuts while keeping
-/// the command outcome and the high-signal tail of each stream visible. The
-/// omitted-middle marker deliberately points only at full artifact retrieval:
-/// bash artifacts are structured JSON, so line-window retrieval does not apply
-/// to individual stdout/stderr fields.
+/// the command outcome and the high-signal tail of each stream visible.
 #[must_use]
 fn digest_bash_over_cap(output: &str, limit: usize) -> Option<String> {
     let parsed: BashCommandOutput = serde_json::from_str(output).ok()?;

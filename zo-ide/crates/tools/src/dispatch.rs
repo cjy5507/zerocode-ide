@@ -14,6 +14,7 @@
 //! `to_pretty_json`, `maybe_enforce_permission_check`) live here too so the
 //! root namespace stays uncluttered.
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -382,7 +383,10 @@ pub(crate) fn finish_successful_tool_output(
     // override resolves the global `.zo/artifacts` store; tests inject a dir.
     let artifact = crate::artifacts::store_transformed(
         artifact_dir,
-        raw_spill.as_deref().unwrap_or(&enriched),
+        &raw_spill.as_deref().map_or_else(
+            || uncut_text(canonical_ref, &enriched, text, shell_run.as_ref()),
+            Cow::Borrowed,
+        ),
         compressed.was_compressed,
         truncated.was_truncated,
     );
@@ -438,6 +442,31 @@ fn is_read_as_text(canonical_ref: &str) -> bool {
     CoreTool::of(canonical_ref).is_some_and(|tool| !matches!(tool, CoreTool::Read | CoreTool::Bash))
 }
 
+/// The whole of a result as lines `retrieve_tool_output` can give by number:
+/// what a run printed, a file's own text, a search's rows. In the JSON that
+/// carries them each is one string on one line, and a call that named lines
+/// got all of the JSON: 64 of the 163 such calls in the 30 days to 2026-12-24.
+fn uncut_text<'a>(
+    canonical_ref: &str,
+    enriched: &'a str,
+    text: Option<&'a str>,
+    run: Option<&runtime::BashCommandOutput>,
+) -> Cow<'a, str> {
+    use core_types::tool_names::CoreTool;
+    if let Some(text) = text {
+        return Cow::Borrowed(text);
+    }
+    let read = || {
+        (CoreTool::of(canonical_ref) == Some(CoreTool::Read))
+            .then(|| serde_json::from_str::<runtime::ReadFileOutput>(enriched).ok())
+            .flatten()
+            .map(|read| read.file.content)
+    };
+    run.and_then(runtime::BashCommandOutput::printed)
+        .or_else(read)
+        .map_or(Cow::Borrowed(enriched), Cow::Owned)
+}
+
 /// Whether a run's result holds all it printed, so its text is measured as
 /// the model reads it: not the JSON around it, where a line break and a quote
 /// are two characters each. 921 runs in the 14 days to 2026-12-24 were cut
@@ -477,7 +506,7 @@ fn under_the_first_line(folded: String, run: Option<&runtime::BashCommandOutput>
 fn recovery_notice(sha256: &str) -> String {
     format!(
         "[full output preserved — call retrieve_tool_output {{\"sha256\": \"{sha256}\"}}; \
-         window large outputs with offset/limit (0-based lines)]"
+         window large outputs with offset/limit (offset: the first line, counted from 1)]"
     )
 }
 
@@ -1628,6 +1657,44 @@ mod auto_format_guard_tests {
         let shown = wire_tool_output(&content, "bash", false, WireRewrite::Full);
         assert!(shown.chars().count() <= cap && shown.contains("\"row\" 0650\n"), "{shown}");
         assert!(!shown.contains("retrieve_tool_output"), "nothing is missing from it");
+    }
+
+    /// What was cut can be asked for by line: a run is kept as what it printed
+    /// and a read as the file's text, not as the JSON that carried them.
+    #[test]
+    fn a_cut_result_is_kept_as_lines() {
+        let folder = unique_temp_path("kept-as-lines");
+        let kept_in = folder.join("artifacts");
+        std::fs::create_dir_all(&folder).expect("folder");
+        let kept = |content: &str| {
+            std::fs::read_to_string(kept_in.join(extract_notice_sha(content))).expect("the notice resolves")
+        };
+        // The bash call spawns from the process cwd, which the tests that
+        // move it change only while they hold `env_lock` (t-47231).
+        let _guard = crate::tests::env_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let ctx = crate::ToolContext::new();
+        let ask = |tool: &str, input: serde_json::Value| {
+            super::execute_tool_with_context_and_artifact_dir(&ctx, None, tool, &input, Some(&kept_in))
+                .expect("the tool succeeds")
+        };
+
+        // Each stream fits in memory, so no spill holds them; both pass the cap.
+        let command = "i=0; while [ $i -lt 900 ]; do printf 'out %04d detail\n' \"$i\"; printf 'err %04d detail\n' \"$i\" >&2; i=$((i+1)); done";
+        let run = kept(&ask("bash", serde_json::json!({ "command": command, "timeout": 20000 })));
+        let lines: Vec<&str> = run.lines().collect();
+        assert_eq!((lines.len(), lines[449]), (1801, "out 0449 detail"));
+        assert_eq!((lines[900], lines[901]), ("── stderr ──", "err 0000 detail"));
+
+        let path = folder.join("rows.txt");
+        let rows: Vec<String> = (1..=1_900).map(|n| format!("row {n:04} of a file")).collect();
+        std::fs::write(&path, rows.join("\n")).expect("rows");
+        let read: serde_json::Value =
+            serde_json::from_str(&ask("read_file", serde_json::json!({ "path": path }))).expect("an envelope");
+        let read = kept(read["recoveryNotice"].as_str().expect("the read was cut"));
+        assert_eq!(read.lines().nth(999), Some("row 1000 of a file"));
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     /// A read whose text fits is not told that a rest was kept: its envelope is

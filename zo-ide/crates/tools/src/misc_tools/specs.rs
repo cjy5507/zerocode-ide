@@ -635,12 +635,12 @@ pub(crate) fn tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "retrieve_tool_output",
-            description: "Recover the FULL original of a tool output that was truncated. When a result ends with a notice naming a sha256 artifact id, call this with that id to read the untruncated output from the local artifact store; narrow large outputs with `offset`/`limit` (a 0-based line window, same semantics as Read).",
+            description: "Recover the FULL original of a tool output that was truncated. When a result ends with a notice naming a sha256 artifact id, call this with that id to read the untruncated output from the local artifact store; narrow large outputs with `offset`/`limit` (a window of lines, counted as Read counts them).",
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "sha256": { "type": "string", "description": "64-char hex id from the truncation notice" },
-                    "offset": { "type": "integer", "minimum": 0, "description": "0-based first line of the window" },
+                    "offset": { "type": "integer", "minimum": 0, "description": "first line of the window, counted from 1" },
                     "limit": { "type": "integer", "minimum": 1, "description": "maximum lines to return" }
                 },
                 "required": ["sha256"],
