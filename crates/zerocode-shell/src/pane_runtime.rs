@@ -1719,13 +1719,17 @@ pub(super) fn note_pane_state(
         );
         // Session status is metadata rather than a lifecycle edge. Keep its
         // last autonomous-work snapshot across the ordinary hook/turn reports
-        // that replace the rest of this row.
-        let autonomy =
-            if report.state == zerocode_core::hook::HookState::Idle || report.session_boundary {
-                None
-            } else {
-                prior.and_then(|held| held.autonomy.clone())
-            };
+        // that replace the rest of this row, and the permission mode the lead
+        // last said with it: a helper's event says the helper's own.
+        let same_session = prior.filter(|_| {
+            report.state != zerocode_core::hook::HookState::Idle && !report.session_boundary
+        });
+        let autonomy = same_session.and_then(|held| held.autonomy.clone());
+        let permission_mode = report
+            .permission_mode
+            .clone()
+            .filter(|_| !report.child_attributed)
+            .or_else(|| same_session.and_then(|held| held.permission_mode.clone()));
         // 재시작을 살아남는 사본 (P0-13): 위 병합을 그대로 원장에 눕힌다 —
         // 병합 규칙을 두 번 쓰면 하나는 틀린다. 워크트리를 아는 소식은 자리를
         // 정하고 그 자리를 기억하며, 워크트리를 모르는 소식
@@ -1831,6 +1835,7 @@ pub(super) fn note_pane_state(
                 finish_mark,
                 before_wait,
                 autonomy,
+                permission_mode,
             },
         );
         // The power system hears every state through this same door: a

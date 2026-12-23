@@ -2139,6 +2139,14 @@ impl agent_teams::Host for TeamWindow {
             .cloned()
     }
 
+    fn permission_mode(&self, term: TermId) -> Option<String> {
+        self.app
+            .state::<AppState>()
+            .pane_states()
+            .get(&term)
+            .and_then(|pane| pane.permission_mode.clone())
+    }
+
     fn conversation_standing(
         &self,
         agent: &str,

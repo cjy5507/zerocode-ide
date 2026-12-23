@@ -984,6 +984,7 @@ mod tests {
             finish_mark: false,
             before_wait: None,
             autonomy: None,
+            permission_mode: None,
         }
     }
 

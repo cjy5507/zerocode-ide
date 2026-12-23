@@ -482,9 +482,10 @@ fn select_codex_for_bot(
 }
 
 /// The conversation a Claude pane is in and what it runs right now, read
-/// off its own transcript — the authoritative current values, including a
-/// person's `/model`, `/effort` and Shift+Tab inside the pane (astra B4),
-/// which no launch argument remembers.
+/// off its own transcript and, for the permission mode, its hooks — the
+/// authoritative current values, including a person's `/model`, `/effort`
+/// and Shift+Tab inside the pane (astra B4), which no launch argument
+/// remembers.
 #[derive(Debug, Clone)]
 pub(crate) struct PaneTuning {
     pub(crate) session: zerocode_core::ProviderSession,
@@ -500,17 +501,28 @@ pub(crate) fn pane_tuning(host: &dyn Host, term: u32) -> Option<PaneTuning> {
     let path = session.transcript_path.clone()?;
     let lines = zerocode_core::transcript::tail_lines(Path::new(&path))?;
     let raw = lines.join("\n");
+    // A branched conversation writes its mode on the person's own lines alone
+    // (Claude Code 2.1.356), megabytes behind the tail after a long turn, while
+    // its hooks say it on every event. Where the two part, neither is known to
+    // be the newer word.
+    let permission_mode = match (
+        host.permission_mode(term),
+        zerocode_core::transcript::permission_mode_in(&raw),
+    ) {
+        (Some(said), Some(written)) if said != written => None,
+        (said, written) => said.or(written),
+    };
     Some(PaneTuning {
         model: zerocode_core::transcript::model_in(&raw),
         effort: zerocode_core::transcript::session_effort_in(&raw),
-        permission_mode: zerocode_core::transcript::permission_mode_in(&raw),
+        permission_mode,
         session,
     })
 }
 
 /// What a pane runs right now — model, effort, permission mode — every
-/// part of it read off its own transcript, or the parts that are not
-/// (astra R5). A switch never fills a part it could not read with the
+/// part of it said by the pane itself ([`pane_tuning`]), or the parts that
+/// are not (astra R5). A switch never fills a part it could not read with the
 /// summons' value, the account's default or a guess: a transcript whose
 /// tail no longer holds the newest word (a long tool output after it), or
 /// a CLI that never wrote one, leaves the pane where it is, and the answer
