@@ -313,11 +313,11 @@ export async function testDividedStageKeepsReading(browser, origin, ok) {
     const list = document.querySelector(".pane-chat .helper-turns");
     const { top } = list.getBoundingClientRect();
     const inSight = (nodes) => [...nodes].findIndex((one) => one.getBoundingClientRect().bottom > top);
-    const rows = [...list.querySelectorAll(":scope > [data-turn]")];
+    const rows = [...list.querySelectorAll(":scope > :is([data-turn], .is-streaming)")];
     const row = rows[inSight(rows)];
     const parts = [...row.querySelectorAll("p")];
     const part = parts[inSight(parts)] ?? row;
-    return { groups: stageGroups().length, toFoot: Math.round(chatFootGap(list)), row: Number(row.dataset.turn),
+    return { groups: stageGroups().length, toFoot: Math.round(chatFootGap(list)), row: rows.indexOf(row),
       part: parts.indexOf(part), under: Math.round(part.getBoundingClientRect().top - top), wide: list.clientWidth };
   });
   const words = "읽던 줄을 잃지 않아야 합니다. ".repeat(20);
@@ -328,8 +328,9 @@ export async function testDividedStageKeepsReading(browser, origin, ok) {
     "at its foot": { turns: talks },
     "read from above": { turns: talks, wheel: -2400 },
     "read inside a long answer under its question": { turns: said(["먼저 한 말", "답", "긴 답을 주세요", answer]), pinned: true, wheel: 2400 },
+    "read inside an answer still being written": { turns: said(["먼저 한 말", "답", "긴 답을 주세요"]), live: answer, wheel: -2400 },
   };
-  for (const [reader, { turns, wheel = 0, pinned = false }] of Object.entries(readers)) {
+  for (const [reader, { turns, live = "", wheel = 0, pinned = false }] of Object.entries(readers)) {
     const { page, faults } = await standWindow(browser, origin, ROOMY_WINDOW);
     try {
       await openPaneConversation(page, turns);
@@ -337,6 +338,16 @@ export async function testDividedStageKeepsReading(browser, origin, ok) {
         const list = document.querySelector(".pane-chat .helper-turns");
         pinChatQuestion(list, [...list.querySelectorAll(":scope > .helper-turn.is-user")].at(-1));
       });
+      if (live) {
+        await page.evaluate((words) => {
+          const term = activePaneOf(currentTab());
+          const piece = { voice: "assistant", id: "writing", said: words, done: false };
+          wearLivePiece(piece);
+          paneLive.set(term, [piece]);
+          paintPaneLive(term);
+        }, live);
+        await settled(page);
+      }
       if (wheel !== 0) {
         const spot = await page.locator(".pane-chat .helper-turns").boundingBox();
         await page.mouse.move(spot.x + spot.width / 2, spot.y + spot.height / 2);
@@ -366,7 +377,7 @@ export async function testDividedStageKeepsReading(browser, origin, ok) {
       const steps = { whole, beside, back, returned, taken };
       const lost = Object.keys(steps).filter((step) => !same(steps[step]));
       ok(`a conversation ${reader} stays there: the stage divides, folds back, divides behind another tab, and its tab goes to the other side`,
-        went && lost.length === 0 && (!pinned || whole.part > 5), JSON.stringify({ lost, went, ...steps }));
+        went && lost.length === 0 && (!(pinned || live) || whole.part > 5), JSON.stringify({ lost, went, ...steps }));
       ok(`a conversation ${reader} raises no page errors across a division`, faults.length === 0, faults.join("\n"));
     } finally { await page.close(); }
   }

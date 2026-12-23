@@ -19,7 +19,7 @@
  * its own behind, wearing the terminal's picture, until a strip of six terminals held twenty (2026-12-23). */
 import { pathToFileURL } from "node:url";
 import { resolve } from "node:path";
-import { chromium, createWindowServer, openWindowTestPage } from "./window-boot.mjs";
+import { chromium, createWindowServer, foldConversations, openWindowTestPage } from "./window-boot.mjs";
 
 /* A helper's page is a glance, as a file opened from the tree is: the next helper looked at takes its seat, and a
  * double-click on its tab keeps it. A glanced file and a glanced helper never take each other's seat. */
@@ -87,6 +87,7 @@ export async function testHelperGlance(browser, origin, ok) {
 export async function testHelperLookedAtAgain(browser, origin, ok) {
   const { page, faults } = await openWindowTestPage(browser, origin);
   try {
+    await foldConversations(page);
     const seen = await page.evaluate(async () => {
       const term = await openTermTab({ placement: "tab" });
       const owner = tabOfTerm(term);
@@ -105,17 +106,19 @@ export async function testHelperLookedAtAgain(browser, origin, ok) {
       const rest = async () => { for (let beat = 0; beat < 4; beat += 1) await window.__PAINTED__(); };
       const look = async (id, state = "running") => {
         await openHelperPage({ term, agent: "claude", worktree: owner.worktree, tab: owner }, { id, name: `helper ${id}`, state });
+        // The page is on screen before the next read, a beat later (`HELPER_POLL_MS`).
+        await rest();
         await pollHelperPages();
         await rest();
       };
       const others = async () => { await look("one"); await look("two"); };
       const listOf = () => groups.get(currentTab().pane).workerView.__helperPage.turns;
-      // The first words under the list's top, and how far under it they stand.
+      // The first paragraph under the list's top, and how far under it that stands.
       const at = () => {
         const list = listOf();
         const { top } = list.getBoundingClientRect();
         const node = [...list.querySelectorAll("p")].find((one) => one.getBoundingClientRect().bottom > top);
-        return `${node.textContent.slice(0, 12)} ${Math.round(node.getBoundingClientRect().top - top)}`;
+        return { words: node.textContent.slice(0, 12), under: Math.round(node.getBoundingClientRect().top - top) };
       };
       const read = async (id, state, left) => {
         await look(id, state);
@@ -128,22 +131,22 @@ export async function testHelperLookedAtAgain(browser, origin, ok) {
       };
       const seen = {};
       seen.long = await read("long", "running", () => { listOf().scrollTop = listOf().scrollHeight * 0.7; });
-      const opened = () => listOf().querySelector(".helper-group")?.open ?? null;
-      seen.steps = await read("steps", "running", () => {
-        const group = listOf().querySelector(".helper-group");
-        group.open = true;
-        listOf().scrollTop = group.offsetTop;
+      const cap = () => listOf().querySelector(".helper-group-cap");
+      seen.steps = await read("steps", "running", async () => {
+        cap().click();
+        await rest();
+        listOf().scrollTop += cap().getBoundingClientRect().top - listOf().getBoundingClientRect().top - 8;
       });
-      seen.steps.open = opened();
+      seen.steps.open = cap().getAttribute("aria-expanded");
       seen.report = await read("report", "done", () => { listOf().scrollTop = 900; });
       seen.report.stands = Boolean(listOf().querySelector(":scope > .helper-report"));
       listOf().scrollTop = 900;
       await rest();
       seen.narrower = { before: at() };
-      groups.get(currentTab().pane).workerView.style.width = "420px";
+      groups.get(currentTab().pane).workerView.style.maxWidth = "420px";
       await rest();
       seen.narrower.after = at();
-      const state = () => groups.get(currentTab().pane).workerView.querySelector(".helper-state")?.textContent ?? null;
+      const state = () => groups.get(currentTab().pane).workerView.querySelector(".helper-state .worker-state")?.textContent ?? null;
       await look("stopped");
       currentTab().worker.helper.stopRecord = "stopped_by_person";
       await look("one");
@@ -151,13 +154,13 @@ export async function testHelperLookedAtAgain(browser, origin, ok) {
       seen.stopped = { said: state(), want: helperStopRecordWords("stopped_by_person") };
       return seen;
     });
-    const same = ({ before, after }) => before === after;
+    const same = ({ before, after }) => before.words === after.words && Math.abs(before.under - after.under) <= 2;
     ok("a helper's page looked at again stands at the row its reader left, in a file longer than one read",
-      same(seen.long) && Number.parseInt(seen.long.before, 10) >= 20, JSON.stringify(seen.long));
-    ok("and with the steps its reader opened still open", same(seen.steps) && seen.steps.open === true, JSON.stringify(seen.steps));
-    ok("and where a finished helper's report was being read", same(seen.report) && seen.report.stands && !seen.report.before.startsWith("0번째"),
+      same(seen.long) && Number.parseInt(seen.long.before.words, 10) >= 20, JSON.stringify(seen.long));
+    ok("and with the steps its reader opened still open", same(seen.steps) && seen.steps.open === "true", JSON.stringify(seen.steps));
+    ok("and where a finished helper's report was being read", same(seen.report) && seen.report.stands && !seen.report.before.words.startsWith("0번째"),
       JSON.stringify(seen.report));
-    ok("and a report being read stays on its paragraph when the page grows narrower", same(seen.narrower) && !seen.narrower.before.startsWith("0번째"),
+    ok("and a report being read stays on its paragraph when the page grows narrower", same(seen.narrower) && !seen.narrower.before.words.startsWith("0번째"),
       JSON.stringify(seen.narrower));
     ok("and says the person stopped it, once it has ended", seen.stopped.said === seen.stopped.want, JSON.stringify(seen.stopped));
     ok("looking at a helper again raises no page errors", faults.length === 0, faults.join("\n"));

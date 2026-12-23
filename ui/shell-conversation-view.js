@@ -1074,15 +1074,15 @@ function chatMoved(state) {
   return state.away || (state.pin !== null && state.pinMoved);
 }
 
-/* What that reader has under the list's top, and how far from it: the row, or the block of a long answer that began
- * above. Null while the list goes by itself. */
+/* What that reader has under the list's top, and how far from it: the row — a turn, a finished helper's report, an answer
+ * still being written — or the block of a long one that began above. Null while the list goes by itself. */
 function noteChatReading(list, state) {
   state.reading = null;
   if (!chatMoved(state)) return;
   const top = list.getBoundingClientRect().top;
   const inSight = (nodes) => [...nodes].find((node) => node.getBoundingClientRect().bottom > top);
   let node = null;
-  let next = inSight(list.querySelectorAll(":scope > :is([data-turn], .helper-report)"));
+  let next = inSight(list.children);
   while (next) {
     node = next;
     next = node.getBoundingClientRect().top < top ? inSight(node.children) : null;
