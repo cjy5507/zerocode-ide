@@ -1,8 +1,7 @@
 //! Read-only workflow run inspector (C3).
 //!
-//! Owns timeline/list views over the existing event store. This module never
-//! writes; production listing opens `SQLite` only with `open_existing` and falls
-//! back to already-present JSONL logs.
+//! Owns timeline/list views over the runs' event logs. This module never
+//! writes.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -14,7 +13,6 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::cache::workflow_store_dir;
-use super::event_store::{EventStore, RunIndexRow, SqliteEventStore};
 use super::progress::{event_log_terminal_status, read_event_log, read_event_log_at};
 use super::{WorkflowEventKind, WorkflowEventRecord};
 use crate::ToolError;
@@ -37,8 +35,7 @@ pub(crate) fn run(input: &Value) -> Result<String, ToolError> {
     let output = if let Some(run_id) = input.run_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         show_run(run_id, &read_event_log(run_id))
     } else {
-        let limit = clamp_limit(input.limit);
-        list_runs(limit)
+        list_runs(workflow_store_dir().as_deref(), clamp_limit(input.limit))
     };
     crate::to_pretty_json(output)
 }
@@ -47,80 +44,37 @@ fn clamp_limit(limit: Option<usize>) -> usize {
     limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT)
 }
 
-fn list_runs(limit: usize) -> Value {
-    let sqlite = SqliteEventStore::open_existing();
-    let jsonl_dir = workflow_store_dir();
-    list_runs_merged(sqlite.as_ref(), jsonl_dir.as_deref(), limit)
-}
-
-/// Merge the `SQLite` run index with any JSONL-only logs. A hybrid store is
-/// normal mid-migration: `read_event_log` imports a JSONL run into `SQLite`
-/// only when that specific run is first *read*, so runs that predate the DB
-/// (or were written while it was locked) exist only as `<run_id>.events.jsonl`.
-/// Listing from `SQLite` alone would silently omit them — and then
-/// `WorkflowRuns {run_id}` would still show the run, an inconsistency worse
-/// than the extra directory scan. `SQLite` rows win on conflict (they are the
-/// migrated superset); ordering is `last_ts_ms DESC` across both sources, then
-/// `limit`.
-fn list_runs_merged(
-    sqlite: Option<&SqliteEventStore>,
-    jsonl_dir: Option<&Path>,
-    limit: usize,
-) -> Value {
-    let mut rows: Vec<(RunIndexRow, Vec<WorkflowEventRecord>)> = Vec::new();
-    if let Some(store) = sqlite {
-        // Fetch up to `limit` newest runs from the index; events are re-read
-        // per run for the status/phase summary.
-        for row in store.list_runs(limit) {
-            let events = store.read_events(&row.run_id);
-            rows.push((row, events));
-        }
-    }
-    if let Some(dir) = jsonl_dir {
-        let seen: BTreeSet<String> = rows.iter().map(|(row, _)| row.run_id.clone()).collect();
-        rows.extend(jsonl_run_rows(dir).into_iter().filter(|(row, _)| !seen.contains(&row.run_id)));
-    }
-    rows.sort_by(|(left, _), (right, _)| {
-        right
-            .last_ts_ms
-            .cmp(&left.last_ts_ms)
-            .then_with(|| left.run_id.cmp(&right.run_id))
+/// The newest `limit` runs that have a log in `dir`, by their last event.
+fn list_runs(dir: Option<&Path>, limit: usize) -> Value {
+    let mut rows = dir.map(run_rows).unwrap_or_default();
+    let last_ts_ms = |events: &[WorkflowEventRecord]| events.last().map_or(0, |record| record.ts_ms);
+    rows.sort_by(|(left_id, left), (right_id, right)| {
+        last_ts_ms(right)
+            .cmp(&last_ts_ms(left))
+            .then_with(|| left_id.cmp(right_id))
     });
     rows.truncate(limit);
     let runs: Vec<Value> = rows
         .iter()
-        .map(|(row, events)| run_list_entry(row, events))
+        .map(|(run_id, events)| run_list_entry(run_id, events))
         .collect();
     json!({ "runs": runs, "count": runs.len() })
 }
 
-fn jsonl_run_rows(dir: &Path) -> Vec<(RunIndexRow, Vec<WorkflowEventRecord>)> {
-    let mut rows = Vec::new();
+/// The id and the events of every run with a log in `dir`.
+fn run_rows(dir: &Path) -> Vec<(String, Vec<WorkflowEventRecord>)> {
     let Ok(entries) = fs::read_dir(dir) else {
-        return rows;
+        return Vec::new();
     };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Some(run_id) = jsonl_run_id(&path) else {
-            continue;
-        };
-        let events = read_event_log_at(&path);
-        if events.is_empty() {
-            continue;
-        }
-        let first_ts_ms = events.first().map_or(0, |record| record.ts_ms);
-        let last_ts_ms = events.last().map_or(0, |record| record.ts_ms);
-        rows.push((
-            RunIndexRow {
-                run_id,
-                event_count: events.len(),
-                first_ts_ms,
-                last_ts_ms,
-            },
-            events,
-        ));
-    }
-    rows
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            let run_id = jsonl_run_id(&path)?;
+            let events = read_event_log_at(&path);
+            (!events.is_empty()).then_some((run_id, events))
+        })
+        .collect()
 }
 
 fn jsonl_run_id(path: &Path) -> Option<String> {
@@ -128,13 +82,13 @@ fn jsonl_run_id(path: &Path) -> Option<String> {
     name.strip_suffix(".events.jsonl").map(str::to_string)
 }
 
-fn run_list_entry(row: &RunIndexRow, events: &[WorkflowEventRecord]) -> Value {
+fn run_list_entry(run_id: &str, events: &[WorkflowEventRecord]) -> Value {
     let started = started_summary(events);
     json!({
-        "run_id": row.run_id,
-        "event_count": row.event_count,
-        "first_ts_ms": row.first_ts_ms,
-        "last_ts_ms": row.last_ts_ms,
+        "run_id": run_id,
+        "event_count": events.len(),
+        "first_ts_ms": events.first().map_or(0, |record| record.ts_ms),
+        "last_ts_ms": events.last().map_or(0, |record| record.ts_ms),
         "status": derive_status(events),
         "workflow": started.get("name").cloned().unwrap_or(Value::Null),
         "description": started.get("description").cloned().unwrap_or(Value::Null),
@@ -354,11 +308,6 @@ fn finding_events(events: &[WorkflowEventRecord]) -> Vec<Value> {
 }
 
 #[cfg(test)]
-fn list_runs_at_for_test(dir: &Path, sqlite: Option<&SqliteEventStore>, limit: usize) -> Value {
-    list_runs_merged(sqlite, Some(dir), limit)
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use crate::workflow_tools::progress::EventPhase;
@@ -407,39 +356,41 @@ mod tests {
         )
     }
 
-    #[test]
-    fn run_list_from_temp_sqlite_store_derives_status_and_phase_count() {
-        let dir = temp_dir("sqlite-list");
-        let db_path = dir.join("events.db");
-        let store = SqliteEventStore::open_at(&db_path).expect("open sqlite");
-        for event in [
-            started("run-a", 0, &["one"]),
-            record(
-                "run-a",
-                1,
-                WorkflowEventKind::Finished {
-                    status: "completed".to_string(),
-                },
-            ),
-            started("run-b", 10, &["one", "two"]),
-            record(
-                "run-b",
-                11,
-                WorkflowEventKind::PhaseEnter {
-                    id: "one".to_string(),
-                    round: 1,
-                },
-            ),
-        ] {
-            store.record_event(&event);
-        }
+    fn write_log(dir: &Path, run_id: &str, events: &[WorkflowEventRecord]) {
+        let lines: String = events
+            .iter()
+            .map(|event| serde_json::to_string(event).expect("an event") + "\n")
+            .collect();
+        fs::write(dir.join(format!("{run_id}.events.jsonl")), lines).expect("write a run's log");
+    }
 
-        let listed = list_runs_at_for_test(&dir, Some(&store), 20);
+    /// The list is made of the runs' logs: each run's status and phases, the
+    /// newest run first, and no more than asked for.
+    #[test]
+    fn the_list_reads_every_runs_log_newest_first() {
+        let dir = temp_dir("list");
+        let finished = WorkflowEventKind::Finished {
+            status: "completed".to_string(),
+        };
+        let entered = WorkflowEventKind::PhaseEnter {
+            id: "one".to_string(),
+            round: 1,
+        };
+        write_log(&dir, "run-a", &[started("run-a", 0, &["one"]), record("run-a", 1, finished)]);
+        write_log(&dir, "run-b", &[started("run-b", 10, &["one", "two"]), record("run-b", 11, entered)]);
+        fs::write(dir.join("run-c.json"), "{}").expect("a resume cache is no log");
+
+        let listed = list_runs(Some(&dir), 20);
         assert_eq!(listed["count"], 2);
         assert_eq!(listed["runs"][0]["run_id"], "run-b");
         assert_eq!(listed["runs"][0]["status"], "running/incomplete");
         assert_eq!(listed["runs"][0]["phase_count"], 2);
+        assert_eq!(listed["runs"][0]["event_count"], 2);
         assert_eq!(listed["runs"][1]["status"], "completed");
+
+        let limited = list_runs(Some(&dir), 1);
+        assert_eq!(limited["count"], 1);
+        assert_eq!(limited["runs"][0]["run_id"], "run-b");
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -517,68 +468,9 @@ mod tests {
     #[test]
     fn empty_store_list_is_clean() {
         let dir = temp_dir("empty");
-        let listed = list_runs_at_for_test(&dir, None, 20);
-        assert_eq!(listed, json!({ "runs": [], "count": 0 }));
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    /// Hybrid store: a run that exists only as `<run_id>.events.jsonl` (not
-    /// yet imported into `SQLite`) must still appear in the list, merged and
-    /// ordered by `last_ts_ms DESC` with `SQLite` rows winning on conflict.
-    /// Guards the regression where an existing `events.db` made listing go
-    /// `SQLite`-only and silently drop JSONL-only runs that `WorkflowRuns
-    /// {run_id}` could still show.
-    #[test]
-    fn hybrid_store_lists_jsonl_only_runs_alongside_sqlite() {
-        let dir = temp_dir("hybrid");
-        let store = SqliteEventStore::open_at(&dir.join("events.db")).expect("open sqlite");
-        // SQLite-known run (older), duplicated in JSONL to prove SQLite wins.
-        for event in [
-            started("run-db", 0, &["one"]),
-            record(
-                "run-db",
-                1,
-                WorkflowEventKind::Finished {
-                    status: "completed".to_string(),
-                },
-            ),
-        ] {
-            store.record_event(&event);
-        }
-        let stale_duplicate = serde_json::to_string(&started("run-db", 0, &["one"])).unwrap();
-        fs::write(dir.join("run-db.events.jsonl"), format!("{stale_duplicate}\n"))
-            .expect("write duplicate jsonl");
-        // JSONL-only run (newer): never touched SQLite.
-        let jsonl_events = [
-            started("run-jsonl", 20, &["solo"]),
-            record(
-                "run-jsonl",
-                21,
-                WorkflowEventKind::Finished {
-                    status: "failed".to_string(),
-                },
-            ),
-        ];
-        let mut lines = String::new();
-        for event in &jsonl_events {
-            lines.push_str(&serde_json::to_string(event).unwrap());
-            lines.push('\n');
-        }
-        fs::write(dir.join("run-jsonl.events.jsonl"), lines).expect("write jsonl log");
-
-        let listed = list_runs_at_for_test(&dir, Some(&store), 20);
-        assert_eq!(listed["count"], 2, "jsonl-only run must not be dropped");
-        assert_eq!(listed["runs"][0]["run_id"], "run-jsonl");
-        assert_eq!(listed["runs"][0]["status"], "failed");
-        assert_eq!(listed["runs"][1]["run_id"], "run-db");
-        assert_eq!(
-            listed["runs"][1]["event_count"], 2,
-            "sqlite row wins over the stale jsonl duplicate"
-        );
-        // limit=1 keeps only the newest across both sources.
-        let limited = list_runs_at_for_test(&dir, Some(&store), 1);
-        assert_eq!(limited["count"], 1);
-        assert_eq!(limited["runs"][0]["run_id"], "run-jsonl");
+        let empty = json!({ "runs": [], "count": 0 });
+        assert_eq!(list_runs(Some(&dir), 20), empty);
+        assert_eq!(list_runs(None, 20), empty);
         let _ = fs::remove_dir_all(dir);
     }
 }

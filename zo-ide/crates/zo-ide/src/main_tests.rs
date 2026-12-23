@@ -65,6 +65,22 @@ fn the_checker_sees_a_missing_command_and_passes_a_real_one() {
     assert_eq!(string_literals(source), vec!["one /login two".to_string()]);
 }
 
+/// The help names every verb that answers without a session, each on a usage
+/// line that starts with it: a verb left out is one a person never finds.
+#[test]
+fn the_help_names_every_verb_of_the_table() {
+    let named: Vec<&str> = zo_ide::ide::args::USAGE
+        .lines()
+        .filter_map(|line| line.strip_prefix("zo ")?.split_whitespace().next())
+        .collect();
+    let missing: Vec<&str> = super::ANSWERED_BEFORE_A_SESSION
+        .iter()
+        .map(|(verb, _)| *verb)
+        .filter(|verb| !named.contains(verb))
+        .collect();
+    assert!(missing.is_empty(), "`zo --help` does not name {missing:?}");
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
     Slash(String),

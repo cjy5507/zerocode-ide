@@ -74,7 +74,6 @@ impl World {
                 let key = key.to_string_lossy();
                 key.starts_with("ZEROCODE_") || key.starts_with("ZO_EVENTS_")
                     || key.starts_with("ZO_SERVE_") || key.starts_with("ZO_MODEL_")
-                    || key.starts_with("ZO_LAUNCH_")
             }).collect();
         keys.extend(values.iter().map(|(key, _)| OsString::from(key)));
         keys.extend([

@@ -252,19 +252,6 @@ mod tests {
     }
 
     #[test]
-    fn the_wire_words_round_trip() {
-        for road in [
-            PushRoad::Window,
-            PushRoad::Terminal,
-            PushRoad::SkippedAttended,
-            PushRoad::SkippedNowhere,
-        ] {
-            assert_eq!(PushRoad::parse(road.as_str()), Some(road));
-        }
-        assert_eq!(PushRoad::parse("phone"), None);
-    }
-
-    #[test]
     fn the_body_folds_to_one_line_and_cuts_on_a_char_boundary() {
         let limits = PushLimits {
             max_message_chars: 5,

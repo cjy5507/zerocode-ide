@@ -1,13 +1,10 @@
 //! Reusable `/status` formatting helpers.
 //!
 //! The plain loop and the TUI own their presentation, but the arithmetic must
-//! not fork: context usage is the provider's input-side occupancy, tokens are
-//! compacted consistently, and cost uses the model-specific pricing table with
-//! an explicit approximation marker for unknown models.
+//! not fork: context usage is the provider's input-side occupancy, and tokens
+//! are compacted consistently.
 
 use std::sync::OnceLock;
-
-use runtime::{TokenUsage, UsageCostEstimate};
 
 use crate::tui::ansi::{str_width, write_spans, Line, Span, RESET};
 use crate::tui::cells;
@@ -141,48 +138,6 @@ pub fn format_tokens_compact(tokens: u64) -> String {
     format!("{formatted}{suffix}")
 }
 
-/// Estimate a token sample using the model-specific public pricing table.
-#[must_use]
-pub fn estimate_usage_cost(model: &str, usage: TokenUsage) -> Option<UsageCostEstimate> {
-    core_types::usage::estimate_usage_cost(model, usage)
-}
-
-/// Return the total estimated USD cost as a number for machine consumers.
-#[must_use]
-pub fn estimated_cost_usd(model: &str, usage: TokenUsage) -> Option<f64> {
-    estimate_usage_cost(model, usage).map(UsageCostEstimate::total_cost_usd)
-}
-
-/// Format a cost with the same two-decimal presentation as the forge HUD.
-#[must_use]
-pub fn format_cost_usd(amount: f64) -> String {
-    if amount < 0.001 {
-        "$0.00".to_string()
-    } else {
-        format!("${amount:.2}")
-    }
-}
-
-/// Format a model-aware estimated cost.
-#[must_use]
-pub fn format_estimated_cost(model: &str, usage: TokenUsage) -> String {
-    estimated_cost_usd(model, usage).map_or_else(|| "unknown".to_string(), format_cost_usd)
-}
-
-/// The provider's input-side context occupancy for a usage sample.
-#[must_use]
-/// Context tokens from **one request's** usage.
-///
-/// Only ever call this with a single turn's usage. Passing the session
-/// cumulative counts every turn's cache reads again, which with prompt caching
-/// is roughly the whole window per turn — a long session then reports `0%
-/// context left` while the real window is barely half full. The live screen
-/// reads `RenderBlock::Usage.ctx_tokens` instead, which the runtime already
-/// computes for exactly this.
-pub fn usage_context_tokens(usage: TokenUsage) -> u64 {
-    u64::from(usage.context_tokens())
-}
-
 /// Shared codex-style context footer text.
 ///
 /// `None, None` is the pending state and intentionally produces no text. Once
@@ -197,18 +152,6 @@ pub fn context_footer_text(
         (None, Some(used)) => Some(format!("{} used", format_tokens_compact(used))),
         (None, None) => None,
     }
-}
-
-/// A compact status fragment containing context, token total, and estimated
-/// cost. The caller can prepend model/permission/session fields as needed.
-#[must_use]
-pub fn format_usage_status(model: &str, usage: TokenUsage, context_limit: u64) -> String {
-    let context = format_context_usage(usage_context_tokens(usage), context_limit);
-    format!(
-        "{context} · tokens {} · cost {}",
-        format_tokens(u64::from(usage.total_tokens())),
-        format_estimated_cost(model, usage)
-    )
 }
 
 // ============================================================================
@@ -808,11 +751,9 @@ pub fn card_from_facts(facts: &StatusFacts, width: usize) -> Vec<Line> {
 #[cfg(test)]
 mod tests {
     use super::{
-        context_footer_text, context_left_percent, context_usage_percent, estimated_cost_usd,
-        format_context_usage, format_cost_usd, format_estimated_cost, format_tokens,
-        format_tokens_compact, format_usage_status, usage_context_tokens,
+        context_footer_text, context_left_percent, context_usage_percent, format_context_usage,
+        format_tokens, format_tokens_compact,
     };
-    use runtime::TokenUsage;
 
     #[test]
     #[allow(clippy::float_cmp)]
@@ -855,40 +796,6 @@ mod tests {
             Some("6.6K used")
         );
         assert_eq!(context_footer_text(None, None), None);
-    }
-
-    #[test]
-    fn cost_uses_known_prices_and_marks_unpriced_totals() {
-        let model = "gpt-5.4";
-        let usage = TokenUsage {
-            input_tokens: 100_000,
-            output_tokens: 1_000_000,
-            ..TokenUsage::default()
-        };
-        assert_eq!(estimated_cost_usd(model, usage), Some(15.25));
-        assert_eq!(format_estimated_cost(model, usage), "$15.25");
-        let long = TokenUsage { input_tokens: 300_000, ..usage };
-        assert_eq!(format_estimated_cost(model, long), "unknown");
-        assert_eq!(format_estimated_cost("synthetic-cli-model", usage), "unknown");
-        assert_eq!(estimated_cost_usd("synthetic-cli-model", usage), None);
-        assert_eq!(format_cost_usd(0.0001), "$0.00");
-    }
-
-    #[test]
-    fn usage_status_uses_input_side_context_not_output_tokens() {
-        let model = "gpt-5.4";
-        let usage = TokenUsage {
-            input_tokens: 20,
-            output_tokens: 8,
-            cache_creation_input_tokens: 3,
-            cache_read_input_tokens: 1,
-            output_tokens_details: None,
-        };
-        assert_eq!(usage_context_tokens(usage), 24);
-        let status = format_usage_status(model, usage, 100);
-        assert!(status.contains("ctx 24.0%"));
-        assert!(status.contains("tokens 32"));
-        assert!(status.contains("cost $"));
     }
 }
 

@@ -11,8 +11,8 @@
 //!   when discovery runs — the registry plus any non-fatal load
 //!   failures encountered along the way.
 //! - [`PluginDiscovery`] is the manager-internal accumulator used while
-//!   walking installed/bundled/builtin plugins; the fields and helpers
-//!   stay `pub(crate)` so the manager can drive it directly.
+//!   walking the plugin folders; the fields and helpers stay `pub(crate)`
+//!   so the manager can drive it directly.
 //! - [`PluginManagerConfig`] is the user-facing config struct.
 
 use std::collections::BTreeMap;
@@ -20,8 +20,7 @@ use std::fmt::{Display, Formatter};
 use std::path::PathBuf;
 
 use super::{
-    Plugin, PluginCommandManifest, PluginDefinition, PluginError, PluginHooks, PluginKind,
-    PluginMetadata, PluginTool,
+    PluginCommandManifest, PluginDefinition, PluginError, PluginHooks, PluginMetadata, PluginTool,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -41,22 +40,22 @@ impl RegisteredPlugin {
 
     #[must_use]
     pub fn metadata(&self) -> &PluginMetadata {
-        self.definition.metadata()
+        &self.definition.metadata
     }
 
     #[must_use]
     pub fn hooks(&self) -> &PluginHooks {
-        self.definition.hooks()
+        &self.definition.hooks
     }
 
     #[must_use]
     pub fn tools(&self) -> &[PluginTool] {
-        self.definition.tools()
+        &self.definition.tools
     }
 
     #[must_use]
     pub fn commands(&self) -> &[PluginCommandManifest] {
-        self.definition.commands()
+        &self.definition.commands
     }
 
     #[must_use]
@@ -94,17 +93,15 @@ pub struct PluginSummary {
 #[derive(Debug)]
 pub struct PluginLoadFailure {
     pub plugin_root: PathBuf,
-    pub kind: PluginKind,
     pub source: String,
     error: Box<PluginError>,
 }
 
 impl PluginLoadFailure {
     #[must_use]
-    pub fn new(plugin_root: PathBuf, kind: PluginKind, source: String, error: PluginError) -> Self {
+    pub fn new(plugin_root: PathBuf, source: String, error: PluginError) -> Self {
         Self {
             plugin_root,
-            kind,
             source,
             error: Box::new(error),
         }
@@ -120,8 +117,7 @@ impl Display for PluginLoadFailure {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "failed to load {} plugin from `{}` (source: {}): {}",
-            self.kind,
+            "failed to load plugin from `{}` (source: {}): {}",
             self.plugin_root.display(),
             self.source,
             self.error()
@@ -396,7 +392,6 @@ pub struct PluginManagerConfig {
     pub external_dirs: Vec<PathBuf>,
     pub install_root: Option<PathBuf>,
     pub registry_path: Option<PathBuf>,
-    pub bundled_root: Option<PathBuf>,
     /// Read-only install roots discovered under the *lower-priority* canonical
     /// homes (`ZO_HOME`, `$HOME/.zo`) when `config_home` is a higher-priority
     /// root. Installed-plugin discovery merges these in so a plugin installed
@@ -417,7 +412,6 @@ impl PluginManagerConfig {
             external_dirs: Vec::new(),
             install_root: None,
             registry_path: None,
-            bundled_root: None,
             discovery_install_roots: Vec::new(),
         }
     }

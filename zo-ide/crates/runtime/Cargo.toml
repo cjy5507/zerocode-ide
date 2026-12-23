@@ -5,13 +5,6 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
-[features]
-# Off by default. Dense semantic memory recall via local ONNX embeddings
-# (fastembed + ort/ONNX Runtime — a heavy native dependency). Strictly opt-in so
-# the default build stays lean and lexical-only; enable with
-# `--features memory-embed` to add embedding-backed recall + RRF fusion.
-memory-embed = ["dep:fastembed"]
-
 [dependencies]
 # Use just the ANSI state table. The input is already validated UTF-8.
 anstyle-parse = { version = "1", default-features = false }
@@ -19,7 +12,6 @@ api = { path = "../api" }
 base64.workspace = true
 core-types = { path = "../core-types" }
 decision-core = { path = "../decision-core" }
-fastembed = { version = "5", optional = true }
 futures-util.workspace = true
 # Image dimension guard/downscale for the provider wire boundary (Anthropic
 # rejects an image over its dimension ceiling — 2000px once a request carries
@@ -37,7 +29,6 @@ plugins = { path = "../plugins" }
 regex = "1"
 shlex.workspace = true
 reqwest = { workspace = true, features = ["stream"] }
-rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 telemetry = { package = "zo-telemetry", path = "../telemetry" }

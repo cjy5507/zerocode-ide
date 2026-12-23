@@ -173,7 +173,7 @@ fn workspace_source_fingerprint() -> Option<String> {
 /// Directory for workflow resume caches. Honors the [`WORKFLOW_STORE_ENV`]
 /// override, else Zo's global per-project state directory so workflow resume
 /// cache writes do not dirty the workspace. Shared with [`super::progress`] so
-/// the live-progress snapshot lands in the same store as the resume cache.
+/// a run's event log lands in the same store as its resume cache.
 pub(super) fn workflow_store_dir() -> Option<PathBuf> {
     if let Ok(path) = std::env::var(WORKFLOW_STORE_ENV) {
         return Some(PathBuf::from(path));
@@ -183,8 +183,7 @@ pub(super) fn workflow_store_dir() -> Option<PathBuf> {
 }
 
 /// Write `contents` to `path` atomically (temp file + rename) so a crash
-/// mid-write can never leave a half-written, unparseable cache behind. Shared
-/// with [`super::progress`] for the same crash-safety on the progress snapshot.
+/// mid-write can never leave a half-written, unparseable cache behind.
 pub(super) fn write_atomic(path: &Path, contents: &str) -> std::io::Result<()> {
     // BUG-R7: a fixed `<name>.json.tmp` lets two processes writing the same
     // (spec,input) cache rename over each other's temp file. A pid + per-process
@@ -207,8 +206,8 @@ pub(super) fn write_atomic(path: &Path, contents: &str) -> std::io::Result<()> {
 
 /// Append one newline-terminated `line` to `path`, creating it and any parent
 /// directories if needed. Best-effort companion to [`write_atomic`] for the
-/// Phase-3 append-only event log ([`super::progress::EventLogSink`]): callers
-/// swallow the error because the event log is advisory, never load-bearing.
+/// append-only event log ([`super::progress::EventLogSink`]): callers swallow
+/// the error because the event log is advisory, never load-bearing.
 pub(super) fn append_line(path: &Path, line: &str) -> std::io::Result<()> {
     use std::io::Write as _;
     if let Some(parent) = path.parent() {

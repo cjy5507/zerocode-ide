@@ -111,9 +111,9 @@ fn mcp_tool_call_timeout_message(
 /// they skip frames whose JSON-RPC id does not match the one they await, so the
 /// next call cannot desync onto a stale response.
 ///
-/// This stays async-shaped rather than parking a thread: MCP tools are flagged
-/// long-running (see `runtime_support`), so this whole call already runs under
-/// `spawn_blocking` and the TUI spinner/elapsed keeps ticking while it waits.
+/// This stays async-shaped rather than parking a thread: the turn loop sends
+/// every tool through `spawn_blocking`, so this whole call already runs there
+/// and the TUI spinner/elapsed keeps ticking while it waits.
 fn run_mcp_call_bounded<T>(
     qualified_tool_name: &str,
     call: impl Future<Output = T>,
@@ -194,9 +194,8 @@ impl RuntimeMcpState {
         // Defer tool discovery OFF the startup path. Connecting + listing each
         // MCP server (especially an `npx`-launched stdio server doing a cold
         // start) can take many seconds. Instead every configured server starts
-        // `pending`; callers choose the orchestration policy for their UX:
-        // interactive surfaces start background discovery, while one-shot
-        // headless turns run bounded discovery before assembling the request.
+        // `pending`, and the start of a turn lists the pending ones in the
+        // background (`discover_pending_mcp_tools_in_background`).
         let pending_servers = manager.server_names();
         Some(Self {
             manager,
@@ -246,6 +245,13 @@ impl RuntimeMcpState {
     fn begin_discovery(&mut self) -> Option<Vec<String>> {
         if self.discovery_in_progress {
             return None;
+        }
+        // A server that said its tools changed is listed again, with those
+        // that have not been listed yet.
+        for server in self.manager.take_changed_servers() {
+            if !self.pending_servers.contains(&server) {
+                self.pending_servers.push(server);
+            }
         }
         let pending = self.pending_servers_for_auto_discovery()?;
         self.discovery_in_progress = true;
@@ -370,6 +376,17 @@ impl RuntimeMcpState {
         None
     }
 
+    /// Refuse a request for a server the manager does not hold now, with the
+    /// reason there is: the background pass has it out to list it, it failed,
+    /// or zo cannot run it.
+    fn refuse_while_out(&self, server_name: &str) -> Result<(), runtime::ToolError> {
+        let held = self.manager.server_names().iter().any(|name| name == server_name);
+        match self.server_unavailable_message(server_name).filter(|_| !held) {
+            Some(message) => Err(bounded_tool_error(message)),
+            None => Ok(()),
+        }
+    }
+
     fn routed_tool_names(&self) -> Vec<String> {
         let mut names = Vec::new();
         for server in self.server_names() {
@@ -480,6 +497,7 @@ impl RuntimeMcpState {
                 let Some(server) = self.pending_server_for_requested_tool(requested) else {
                     return Err(error);
                 };
+                self.refuse_while_out(&server)?;
                 if let Err(refresh_error) = self.refresh_server_tools(&server) {
                     return Err(bounded_tool_error(format!(
                         "MCP server `{server}` could not finish tool discovery for `{requested}`: {refresh_error}"
@@ -496,7 +514,7 @@ impl RuntimeMcpState {
     /// handling here; every other name is an actual server tool routed to
     /// [`Self::call_tool`]. Shared by the serial [`crate::CliToolExecutor`] and
     /// the concurrent-dispatch path so both agree — otherwise a meta-tool routed
-    /// through the concurrent/long-running path reaches `call_tool` and fails as
+    /// through the concurrent path reaches `call_tool` and fails as
     /// "unknown MCP tool".
     pub(crate) fn dispatch_runtime_tool(
         &mut self,
@@ -549,7 +567,16 @@ impl RuntimeMcpState {
         // The call may have started a server this session opened on a
         // remembered listing, and found it offering something else.
         self.advertise_relisted();
-        let response = outcome?.map_err(|error| bounded_tool_error(error.to_string()))?;
+        let response = outcome?.map_err(|error| {
+            // The background pass has the server out while it lists it again.
+            let out = match &error {
+                runtime::McpServerManagerError::UnknownServer { server_name } => {
+                    self.server_unavailable_message(server_name)
+                }
+                _ => None,
+            };
+            bounded_tool_error(out.unwrap_or_else(|| error.to_string()))
+        })?;
         if let Some(error) = response.error {
             return Err(bounded_tool_error(format!(
                 "MCP tool `{qualified_tool_name}` returned JSON-RPC error: {} ({})",
@@ -581,9 +608,8 @@ impl RuntimeMcpState {
     /// from the listing this session opened on: the server's old tools leave
     /// the registry and its new ones enter it, exactly as a discovery that
     /// completes does ([`commit_discovered_unit`]). The manager routes the new
-    /// set already. A session with no registry here — a headless one, which
-    /// lists before it has one — keeps what it advertised, and the next
-    /// session opens on the server's new answer.
+    /// set already. A session whose discovery has not begun has no registry
+    /// here, and has advertised no server's tools yet.
     fn advertise_relisted(&mut self) {
         let relisted = self.manager.take_relisted();
         let Some(registry) = self.advertised.as_ref() else {
@@ -608,12 +634,7 @@ impl RuntimeMcpState {
         &mut self,
         server_name: &str,
     ) -> Result<String, runtime::ToolError> {
-        if !self.manager.server_names().iter().any(|name| name == server_name) {
-            if let Some(message) = self.server_unavailable_message(server_name) {
-                return Err(bounded_tool_error(message));
-            }
-        }
-
+        self.refuse_while_out(server_name)?;
         let result = run_blocking(self.manager.list_resources(server_name))
             .map_err(|error| bounded_tool_error(error.to_string()))?;
         serde_json::to_string_pretty(&json!({
@@ -672,12 +693,7 @@ impl RuntimeMcpState {
         server_name: &str,
         uri: &str,
     ) -> Result<String, runtime::ToolError> {
-        if !self.manager.server_names().iter().any(|name| name == server_name) {
-            if let Some(message) = self.server_unavailable_message(server_name) {
-                return Err(bounded_tool_error(message));
-            }
-        }
-
+        self.refuse_while_out(server_name)?;
         let result = run_blocking(self.manager.read_resource(server_name, uri))
             .map_err(|error| bounded_tool_error(error.to_string()))?;
         serde_json::to_string_pretty(&json!({
@@ -719,8 +735,7 @@ impl RuntimeMcpState {
     /// Order `pending` fastest-`initialize`-first within each concurrency class
     /// (stdio before remote ties broken by timeout), the schedule the concurrent
     /// background discovery follows so a quick local server's tools surface
-    /// before a slow OAuth/remote bridge's. Pure read; mirrors the eager startup
-    /// path's ordering.
+    /// before a slow OAuth/remote bridge's. Pure read.
     pub(crate) fn discovery_schedule(&self, pending: &[String]) -> Vec<(String, McpDiscoveryClass)> {
         let mut scheduled = pending
             .iter()
@@ -783,14 +798,21 @@ impl RuntimeMcpState {
     /// classified failure — `failed` for a terminal failure, or `auth pending`
     /// for an interactive-OAuth bridge still waiting on the browser callback.
     /// Brief lock.
+    ///
+    /// A server whose tools the session already has goes on with those. It is
+    /// asked again when it next says that they changed, not at every turn.
     pub(crate) fn reattach_failed_discovery(
         &mut self,
         unit: DetachedDiscoveryUnit,
         failure: DiscoveryFailure,
     ) {
-        let DetachedDiscoveryUnit { server, manager, .. } = unit;
+        let DetachedDiscoveryUnit { server, manager, old_names } = unit;
         self.manager.reattach_detached(&server, manager);
-        self.record_discovery_failure(&server, failure);
+        if old_names.is_empty() {
+            self.record_discovery_failure(&server, failure);
+        } else {
+            self.mark_server_ready(&server);
+        }
     }
 }
 
@@ -960,9 +982,10 @@ fn mcp_tool_result_text(result: &runtime::McpToolCallResult) -> Option<String> {
 /// prefix — keeps a co-located server whose config name normalizes to the same
 /// prefix from being collaterally stripped.
 ///
-/// Fresh tools are appended deduped by qualified name, so the advertised set
-/// mirrors the manager's `tool_index` (a `BTreeMap` that collapses two tool
-/// names which normalize to the same qualified name) and
+/// Fresh tools stand where the server's old ones stood, so a server that lists
+/// the same tools again changes nothing. They are deduped by qualified name, so
+/// the advertised set mirrors the manager's `tool_index` (a `BTreeMap` that
+/// collapses two tool names which normalize to the same qualified name) and
 /// [`GlobalToolRegistry::set_runtime_tools`] is never handed a server-driven
 /// duplicate. Pure, so it can be tested without a live MCP process.
 fn splice_server_tools(
@@ -970,32 +993,16 @@ fn splice_server_tools(
     old_names: &[String],
     fresh: &[ManagedMcpTool],
 ) -> Vec<RuntimeToolDefinition> {
-    current.retain(|def| !old_names.contains(&def.name));
+    let place = current.iter().position(|def| old_names.contains(&def.name)).unwrap_or(current.len());
+    let mut after = current.split_off(place);
+    after.retain(|def| !old_names.contains(&def.name));
     for tool in fresh {
-        if !current.iter().any(|def| def.name == tool.qualified_name) {
+        if !current.iter().chain(&after).any(|def| def.name == tool.qualified_name) {
             current.push(mcp_runtime_tool_definition(tool));
         }
     }
+    current.append(&mut after);
     current
-}
-
-/// Turn-boundary consumer for inbound `tools/list_changed`: poll the long-lived
-/// manager, re-discover each changed server, and splice the result into the
-/// shared registry via [`GlobalToolRegistry::set_runtime_tools`]. Because the
-/// registry's runtime tools are an `Arc<Mutex<…>>`, the new set propagates to
-/// every clone — including the request builder that assembles the next turn's
-/// tool definitions (the G20 propagation path).
-///
-/// Best-effort: a per-server refresh failure leaves that server's previously
-/// advertised tools in place (a safe fallback) rather than aborting the turn.
-/// MCP 를 부팅 때 미리 세우라는 환경 변수. 이름과 "존재하면 참" 규칙이
-/// `runtime_builder` 에도 복제돼 있었다 — 한쪽만 고치면 초기 MCP 상태와 실제
-/// 빌드 경로가 어긋나 도구가 광고만 되고 초기화되지 않는다.
-pub(crate) const EAGER_MCP_ENV: &str = "ZO_EAGER_MCP";
-
-/// 위 변수가 서 있는가.
-pub(crate) fn eager_mcp_enabled() -> bool {
-    std::env::var_os(EAGER_MCP_ENV).is_some()
 }
 
 pub(crate) type McpStateResult = (
@@ -1008,10 +1015,6 @@ pub(crate) fn build_runtime_mcp_state(runtime_config: &runtime::RuntimeConfig) -
         return (None, Vec::new());
     };
 
-    if eager_mcp_enabled() {
-        return build_eager_runtime_mcp_state(mcp_state);
-    }
-
     // Discovery is deferred to a background thread (see
     // `discover_pending_mcp_tools_in_background`), so at startup we advertise
     // only the always-available MCP meta-tools (ListMcpResources/ReadMcpResource).
@@ -1023,92 +1026,6 @@ pub(crate) fn build_runtime_mcp_state(runtime_config: &runtime::RuntimeConfig) -
     };
 
     (Some(Arc::new(Mutex::new(mcp_state))), runtime_tools)
-}
-
-fn build_eager_runtime_mcp_state(mut mcp_state: RuntimeMcpState) -> McpStateResult {
-    let report = run_blocking(mcp_state.manager.discover_tools_best_effort());
-    mcp_state.pending_servers = report
-        .failed_servers
-        .iter()
-        .map(|failure| failure.server_name.clone())
-        .chain(
-            report
-                .unsupported_servers
-                .iter()
-                .map(|server| server.server_name.clone()),
-        )
-        .collect();
-    mcp_state.degraded_report = degraded_report_from_discovery(&report);
-    // The eager (headless / ZO_EAGER_MCP) path has no interactive browser, so
-    // every failure here is terminal — no auth-pending classification.
-    mcp_state.discovery_errors = report
-        .failed_servers
-        .iter()
-        .map(|failure| {
-            (
-                failure.server_name.clone(),
-                DiscoveryFailure::failed(failure.error.clone()),
-            )
-        })
-        .chain(report.unsupported_servers.iter().map(|server| {
-            (
-                server.server_name.clone(),
-                DiscoveryFailure::failed(server.reason.clone()),
-            )
-        }))
-        .collect();
-
-    let mut runtime_tools = mcp_wrapper_tool_definitions();
-    runtime_tools.extend(report.tools.iter().map(mcp_runtime_tool_definition));
-    (Some(Arc::new(Mutex::new(mcp_state))), runtime_tools)
-}
-
-fn degraded_report_from_discovery(
-    report: &runtime::McpToolDiscoveryReport,
-) -> Option<runtime::McpDegradedReport> {
-    if report.degraded_startup.is_some() {
-        return report.degraded_startup.clone();
-    }
-
-    let failed_servers = report
-        .failed_servers
-        .iter()
-        .map(discovery_failure_to_failed_server)
-        .chain(
-            report
-                .unsupported_servers
-                .iter()
-                .map(unsupported_server_to_failed_server),
-        )
-        .collect::<Vec<_>>();
-    (!failed_servers.is_empty()).then(|| {
-        runtime::McpDegradedReport::new(
-            Vec::new(),
-            failed_servers,
-            report
-                .tools
-                .iter()
-                .map(|tool| tool.qualified_name.clone())
-                .collect(),
-            Vec::new(),
-        )
-    })
-}
-
-fn discovery_failure_to_failed_server(
-    failure: &runtime::McpDiscoveryFailure,
-) -> runtime::McpFailedServer {
-    runtime::McpFailedServer {
-        server_name: failure.server_name.clone(),
-        phase: failure.phase,
-        error: runtime::McpErrorSurface::new(
-            failure.phase,
-            Some(failure.server_name.clone()),
-            failure.error.clone(),
-            failure.context.clone(),
-            failure.recoverable,
-        ),
-    }
 }
 
 fn unsupported_server_to_failed_server(
@@ -1548,7 +1465,7 @@ fn mcp_annotation_flag(tool: &McpTool, key: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        DiscoveryPassGuard, GlobalToolRegistry, MCP_TOOL_CALL_TIMEOUT_ENV,
+        DiscoveryFailure, DiscoveryPassGuard, GlobalToolRegistry, MCP_TOOL_CALL_TIMEOUT_ENV,
         MCP_TOOL_CALL_TIMEOUT_SECS, RuntimeMcpState,
         RuntimeToolDefinition, begin_pending_discovery, detach_scheduled_discovery_units,
         discover_pending_mcp_tools, finish_pending_discovery, join_discovery_class_futures,
@@ -1617,7 +1534,7 @@ mod tests {
 
     #[test]
     fn discovery_schedule_orders_fast_stdio_before_slow_bridge_and_remote_last() {
-        // Background discovery must follow the eager path's fast-first ordering
+        // Background discovery must list the servers with a short handshake first
         // AND keep tighter-capped stdio ahead of remote, so a quick local server
         // surfaces before a slow OAuth bridge or a network server.
         let servers = std::collections::BTreeMap::from([
@@ -1738,12 +1655,16 @@ mod tests {
     /// A local MCP server as a Python script, logging each request it is
     /// sent to `alpha.log` under `root`. It offers `echo` until the file
     /// `alpha.tools` is there, and the names in that file from then on — a
-    /// server whose tools change while its launch stays the same.
+    /// server whose tools change while its launch stays the same. Tools
+    /// that changed since it listed them it announces ahead of its answer to
+    /// a call.
     fn changing_server(root: &std::path::Path) -> runtime::ScopedMcpServerConfig {
         let script = root.join("server.py");
         let lines = [
             "import json, os, sys",
             "log, tools_file = os.environ['MCP_LOG_PATH'], os.environ['MCP_TOOLS_FILE']",
+            "offered = lambda: open(tools_file, encoding='utf-8').read().split() if os.path.exists(tools_file) else ['echo']",
+            "listed = None",
             "for line in sys.stdin:",
             "    if not line.strip():",
             "        continue",
@@ -1756,9 +1677,11 @@ mod tests {
             "    if method == 'initialize':",
             "        result = {'protocolVersion': request['params']['protocolVersion'], 'capabilities': {'tools': {}}, 'serverInfo': {'name': 'alpha', 'version': '1'}}",
             "    elif method == 'tools/list':",
-            "        names = open(tools_file, encoding='utf-8').read().split() if os.path.exists(tools_file) else ['echo']",
-            "        result = {'tools': [{'name': name, 'description': name, 'inputSchema': {'type': 'object', 'properties': {}}} for name in names]}",
+            "        listed = offered()",
+            "        result = {'tools': [{'name': name, 'description': name, 'inputSchema': {'type': 'object', 'properties': {}}} for name in listed]}",
             "    else:",
+            "        if offered() != listed:",
+            "            sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'method': 'notifications/tools/list_changed'}) + '\\n')",
             "        result = {'content': [{'type': 'text', 'text': 'done'}], 'isError': False}",
             "    sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': request['id'], 'result': result}) + '\\n')",
             "    sys.stdout.flush()",
@@ -1851,6 +1774,109 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// A server says in the middle of a session that its tools changed. The
+    /// start of the next turn asks it — the server, not the listing remembered
+    /// of it — and the turn after that has nothing to ask.
+    #[test]
+    fn a_server_that_says_its_tools_changed_is_listed_again_as_the_next_turn_starts() {
+        let root = std::env::temp_dir().join(format!("zo-mcp-session-changed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("the test folder");
+        let mut manager = McpServerManager::from_servers(&std::collections::BTreeMap::from([(
+            "alpha".to_string(),
+            changing_server(&root),
+        )]));
+        manager.remember_tool_listings(runtime::mcp_tool_listings::ToolListings {
+            dir: root.join("listings"),
+            stands_for: runtime::mcp_tool_listings::LISTING_STANDS_FOR,
+        });
+        let state = Arc::new(Mutex::new(RuntimeMcpState::from_manager_for_test(manager)));
+        let registry = GlobalToolRegistry::builtin();
+        let start_turn = || {
+            let pending = begin_pending_discovery(&state).unwrap_or_default();
+            if !pending.is_empty() {
+                discover_pending_mcp_tools(&state, &registry, &pending);
+                finish_pending_discovery(&state);
+            }
+            pending
+        };
+        let call = |tool: &str| {
+            state.lock().expect("state").call_tool(&mcp_tool_name("alpha", tool), Some(json!({})))
+        };
+
+        assert_eq!(start_turn(), ["alpha"]);
+        std::fs::write(root.join("alpha.tools"), "echo search").expect("the server's new tools");
+        call("echo").expect("the answer the notice comes with");
+        call("search").expect_err("a tool of the next turn");
+
+        assert_eq!(start_turn(), ["alpha"], "the server said so");
+        call("search").expect("the tool the server gained");
+        let advertised: Vec<String> =
+            registry.runtime_tool_definitions().into_iter().map(|def| def.name).collect();
+        assert_eq!(advertised, [mcp_tool_name("alpha", "echo"), mcp_tool_name("alpha", "search")]);
+
+        assert!(start_turn().is_empty(), "nothing was said since");
+        let asked = std::fs::read_to_string(root.join("alpha.log")).expect("the server's log");
+        assert_eq!(
+            asked.lines().collect::<Vec<_>>(),
+            ["initialize", "tools/list", "tools/call", "tools/list", "tools/call"],
+            "the running server was asked once more"
+        );
+
+        state.lock().expect("state").shutdown().expect("shutdown");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// While the background pass has a server out to list it again, its tools
+    /// are still routed: a call to one says to try again, not that there is no
+    /// such server.
+    #[test]
+    fn a_call_to_a_server_that_is_being_listed_again_says_to_try_again() {
+        let mut state = RuntimeMcpState::from_manager_for_test(McpServerManager::from_servers(
+            &std::collections::BTreeMap::from([("alpha".to_string(), stdio_server("unused", &[]))]),
+        ));
+        let unit = state.detach_pending_for_discovery("alpha").expect("a pending server");
+        state.absorb_discovered(unit, &[managed_tool("alpha", "echo")]);
+        state.pending_servers.push("alpha".to_string());
+        let _out = state.detach_pending_for_discovery("alpha").expect("the server again");
+
+        let refused = state
+            .call_tool(&mcp_tool_name("alpha", "echo"), None)
+            .expect_err("the server is out");
+        assert!(refused.to_string().contains("try again"), "{refused}");
+
+        // The same through the `MCPTool` wrapper, which looks the name up first
+        // and does not take the server for one that failed.
+        let refused = state
+            .resolve_mcp_tool_request_name_with_refresh(&mcp_tool_name("alpha", "echo"))
+            .expect_err("the server is out");
+        assert!(refused.to_string().contains("try again"), "{refused}");
+        assert!(state.discovery_errors.is_empty(), "nothing failed");
+    }
+
+    /// A second listing that fails leaves the session the tools of the first,
+    /// and the server is not asked at every turn from then on. A server that
+    /// never listed any stays to be asked.
+    #[test]
+    fn a_second_listing_that_fails_keeps_the_tools_of_the_first() {
+        let server = |name: &str| (name.to_string(), stdio_server("unused", &[]));
+        let mut state = RuntimeMcpState::from_manager_for_test(McpServerManager::from_servers(
+            &std::collections::BTreeMap::from([server("alpha"), server("beta")]),
+        ));
+        let unit = state.detach_pending_for_discovery("alpha").expect("a pending server");
+        state.absorb_discovered(unit, &[managed_tool("alpha", "echo")]);
+        state.pending_servers.push("alpha".to_string());
+
+        for name in ["alpha", "beta"] {
+            let unit = state.detach_pending_for_discovery(name).expect("a pending server");
+            state.reattach_failed_discovery(unit, DiscoveryFailure::failed("too slow"));
+        }
+
+        assert_eq!(state.qualified_tool_names_for_server("alpha"), [mcp_tool_name("alpha", "echo")]);
+        assert_eq!(state.pending_servers, ["beta"]);
+        assert_eq!(state.discovery_errors.keys().collect::<Vec<_>>(), ["beta"]);
+    }
+
     #[test]
     fn discovery_pass_guard_clears_in_progress_on_panic() {
         let servers = std::collections::BTreeMap::from([(
@@ -1910,6 +1936,19 @@ mod tests {
             names.contains(&"MCPTool".to_string()),
             "non-MCP wrapper tools are preserved"
         );
+    }
+
+    /// A server that lists the same tools again moves none of them: a request
+    /// that carries the definitions stays as it was.
+    #[test]
+    fn splicing_the_same_listing_again_changes_nothing() {
+        let same = [managed_tool("srv", "a"), managed_tool("srv", "b")];
+        let names = same.iter().map(|tool| tool.qualified_name.clone()).collect::<Vec<_>>();
+        let mut current = vec![runtime_def("MCPTool")];
+        current.extend(splice_server_tools(Vec::new(), &[], &same));
+        current.push(runtime_def(&mcp_tool_name("other", "keep")));
+
+        assert_eq!(splice_server_tools(current.clone(), &names, &same), current);
     }
 
     #[test]

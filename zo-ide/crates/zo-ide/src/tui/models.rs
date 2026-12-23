@@ -2,9 +2,9 @@
 //!
 //! 사실은 하나도 여기서 만들지 않는다. 어떤 모델이 있는지는
 //! `api::provider_catalog()`, 그 모델이 무엇에 좋은지는
-//! `api::declared_model_class()`, 컨텍스트 창은 `api::context_window_for_model()`,
-//! 로컬 모델의 메모리 감은 `api::fit_hint_for_model()` 이 안다. 이 파일은 그
-//! 사실들을 캡처의 피커 문법(`1. <id> (current)   <한 줄>`)으로 옮길 뿐이다.
+//! `api::declared_model_class()`, 컨텍스트 창은 `api::context_window_for_model()`
+//! 이 안다. 이 파일은 그 사실들을 캡처의 피커 문법
+//! (`1. <id> (current)   <한 줄>`)으로 옮길 뿐이다.
 //!
 //! 거르는 기준은 `api::provider_usable_for_smart_inventory(kind)` 다 — Smart
 //! 라우터가 "실제로 쓸 수 있는 모델"을 셀 때 쓰는 바로 그 술어라, anthropic 은
@@ -383,10 +383,6 @@ fn describe(entry: &api::ProviderCatalogEntry) -> String {
         entry.canonical_model_id,
     )));
     text.push_str(" context");
-    if let Some(hint) = api::fit_hint_for_model(entry.canonical_model_id) {
-        text.push_str(" · ");
-        text.push_str(&hint.display_label());
-    }
     text
 }
 

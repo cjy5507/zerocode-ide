@@ -18,7 +18,7 @@
 //!
 //! These are already-installed, user-enabled skills — this module never
 //! downloads, synthesizes, or persists a skill, and never makes a model call.
-//! It only *reads* metadata for the prompt index / implicit router and hands the
+//! It only *reads* metadata for the prompt index / skill search and hands the
 //! `Skill` tool a canonical path to load a body on demand.
 //!
 //! Inside the `ZeroCode` window one more root joins, after zo's own: the common

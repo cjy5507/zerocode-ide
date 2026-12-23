@@ -105,7 +105,8 @@ impl TurnHarness {
             thinking,
             named_effort,
             effort_band_ceiling,
-        );
+        )
+        .with_cost_session(&runtime.session().session_id);
         if let Some(tx) = active_effort {
             client = client.with_active_effort_tx(tx);
         }

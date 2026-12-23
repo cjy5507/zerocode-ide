@@ -173,28 +173,6 @@ fn write_artifact_candidate(path: &Path, content: &[u8]) -> std::io::Result<Path
     ))
 }
 
-pub(crate) fn delete_artifact_files<I, S>(shas: I) -> usize
-where
-    I: IntoIterator<Item = S>,
-    S: AsRef<str>,
-{
-    artifact_store_dir().map_or(0, |dir| delete_artifact_files_in(&dir, shas))
-}
-
-fn delete_artifact_files_in<I, S>(dir: &Path, shas: I) -> usize
-where
-    I: IntoIterator<Item = S>,
-    S: AsRef<str>,
-{
-    shas.into_iter()
-        .filter_map(|sha| {
-            let sha = sha.as_ref();
-            valid_sha256_hex(sha).then(|| dir.join(sha))
-        })
-        .filter(|path| std::fs::remove_file(path).is_ok())
-        .count()
-}
-
 fn valid_sha256_hex(sha: &str) -> bool {
     sha.len() == 64 && sha.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
@@ -228,11 +206,9 @@ pub fn prune_artifact_stores_under(projects_root: &Path, cutoff: SystemTime) -> 
 
 /// Remove every direct child of `dir` that is a content-addressed artifact
 /// (a 64-char hex sha256 filename) whose mtime predates `cutoff`, returning
-/// the number of files removed. Unlike `delete_artifact_files`, which retires
-/// a known set of hashes from the workflow retention path, this is a blanket
-/// age-based sweep so ordinary tool output artifacts (which no retention path
-/// owns) can't accumulate on disk without bound; the boot sweep hands it the
-/// store it settled before its delay. Safety
+/// the number of files removed. Age alone decides, so tool outputs can't
+/// accumulate on disk without bound and none goes early; the boot sweep hands
+/// it the store it settled before its delay. Safety
 /// guards match the content-address invariant so a stray file can't be
 /// collected: only regular files directly under `dir`, only ones named like a
 /// sha256, and symlinks / subdirectories are skipped. Individual removal
@@ -286,14 +262,7 @@ pub(crate) fn store_transformed(
     let dir = dir_override
         .map(Path::to_path_buf)
         .or_else(artifact_store_dir);
-    let artifact = store_artifact_in(dir.as_deref(), full, ArtifactKind::CommandOutput).ok()?;
-    // Phase-6: index the artifact's metadata in the SQLite store (audit/dedup).
-    // Only on the production path (`dir_override` is `None`); a test injecting its
-    // own artifact dir must not reach into the global workflow store. Best-effort.
-    if dir_override.is_none() {
-        crate::workflow_tools::record_artifact_meta(&artifact);
-    }
-    Some(artifact)
+    store_artifact_in(dir.as_deref(), full, ArtifactKind::CommandOutput).ok()
 }
 
 fn artifact_store_dir() -> Option<PathBuf> {
@@ -599,17 +568,5 @@ mod tests {
         assert_eq!(prune_artifact_stores_under(&root, SystemTime::now() - Duration::from_secs(3600)), 0);
         assert!(read_artifact_in(&store("busy"), &fresh.sha256).is_some(), "a store with a fresh artifact stays");
         let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn delete_artifact_files_removes_only_valid_content_addresses() {
-        let dir = unique_temp_dir("gc");
-        let stored = store_artifact_in(Some(&dir), "obsolete", ArtifactKind::Generic).unwrap();
-        let keep = store_artifact_in(Some(&dir), "keep", ArtifactKind::Generic).unwrap();
-        let deleted = delete_artifact_files_in(&dir, [stored.sha256.as_str(), "../not-a-sha"]);
-        assert_eq!(deleted, 1);
-        assert!(read_artifact_in(&dir, &stored.sha256).is_none());
-        assert!(read_artifact_in(&dir, &keep.sha256).is_some());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

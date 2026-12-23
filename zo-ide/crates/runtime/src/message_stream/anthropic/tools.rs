@@ -553,15 +553,15 @@ pub fn format_tool_result_from_raw(name: &str, raw: &str, is_error: bool) -> Too
         return format_plain_text_error_result(name, raw);
     }
 
-    if is_specialized_result_tool(name) {
-        // Preserve the tolerant legacy fallback for malformed outputs from
-        // tools with structured renderers. Some of those renderers intentionally
-        // turn a string Value into a tool-specific generic/fallback body.
-        let output = Value::String(raw.to_string());
-        return format_tool_result(name, &output, false);
+    match CoreTool::of(name) {
+        // A run past the result cap comes as text, cut or folded, under the
+        // line that says how it ended. Read as the envelope it no longer is,
+        // a command that failed was drawn as one that passed with no output —
+        // and a search past the cap as one that found nothing, so every other
+        // tool shows the text it got.
+        Some(CoreTool::Bash) => ToolResultBody::Bash(format_bash_result(&crate::bash::view_envelope(raw))),
+        _ => format_generic_text_result(name, raw),
     }
-
-    format_generic_text_result(name, raw)
 }
 
 /// Finish formatting a result whose wire-level call used an indirection tool.
@@ -650,11 +650,6 @@ fn format_generic_text_result(name: &str, raw: &str) -> ToolResultBody {
         content,
         truncated,
     }
-}
-
-/// The core tools, which have structured result renderers, under any name.
-fn is_specialized_result_tool(name: &str) -> bool {
-    CoreTool::of(name).is_some()
 }
 
 fn might_be_json_value(raw: &str) -> bool {
@@ -1412,7 +1407,6 @@ mod tests {
             };
             assert_eq!(diff.new_path.as_deref(), Some("/r/ui/tokens.css"));
             assert_eq!(diff.hunks.len(), 1);
-            assert!(is_specialized_result_tool(name));
         }
     }
     use serde_json::json;
@@ -1676,6 +1670,40 @@ mod tests {
                 );
             }
             other => panic!("generic raw output should render as Generic, got {other:?}"),
+        }
+    }
+
+    /// A result past its cap is text, not the envelope its tool returned: a
+    /// run cut or folded under its first line, a search cut to its rows. What
+    /// the person sees is that text, with the ending the line names — not an
+    /// empty output, a zero exit and "no matches".
+    #[test]
+    fn a_core_result_that_came_as_text_is_shown_as_that_text() {
+        let run = |raw: &str| match format_tool_result_from_raw("bash", raw, false) {
+            ToolResultBody::Bash(result) => result,
+            other => panic!("{other:?}"),
+        };
+        let ended = |word: Option<String>| crate::BashCommandOutput {
+            return_code_interpretation: word,
+            raw_output_path: Some("/tmp/zo-bash-raw/1-2-3.log".to_string()),
+            ..crate::BashCommandOutput::default()
+        };
+        let failed = run(&format!("{}FAILED one_test\n", ended(Some(crate::CommandEnding::exit_word(101))).first_line()));
+        assert_eq!((failed.exit_code, failed.stdout.as_str()), (101, "FAILED one_test"));
+        let stopped = run(&format!("{}half", ended(Some(crate::CommandEnding::timed_out_word())).first_line()));
+        assert_eq!((stopped.exit_code, stopped.stdout.as_str()), (124, "half"));
+        let passed = run(&format!("{}all of it", ended(None).first_line()));
+        assert_eq!((passed.exit_code, passed.backgrounded, passed.stdout.as_str()), (0, false, "all of it"));
+        let started = run(&crate::BashCommandOutput { background_task_id: Some("bash_1".to_string()), ..ended(None) }.first_line());
+        assert!(started.backgrounded);
+        assert_eq!(run("no first line of ours\nexit: exit_code:1\n").exit_code, 0);
+
+        for name in ["Grep", "grep_search", "Glob", "write_file", "Read"] {
+            let body = format_tool_result_from_raw(name, "[grep:content] 2 files · 900 matches\n▸ src/lib.rs\n12:fn a() {}", false);
+            assert!(
+                matches!(&body, ToolResultBody::Generic { content, .. } if content.contains("12:fn a() {}")),
+                "{name}: {body:?}"
+            );
         }
     }
 

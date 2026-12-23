@@ -1,5 +1,4 @@
 mod goal_checks;
-mod goal_flags;
 mod prompt_commands;
 mod slash_commands;
 

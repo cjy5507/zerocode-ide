@@ -103,8 +103,7 @@ fn cancelled_tool_results(runtime_session: &Session) -> Vec<(String, String, boo
 //
 // Esc-once is at its most invisible when it works: what the user sees is a turn
 // that kept going, which is exactly what they see when nothing was cancelled.
-// The attest ledger is the only place a firing leaves a durable mark, and
-// `/smart doctor` and `/refine` read a never-firing feature as a dead one.
+// The attest ledger is the only place a firing leaves a mark.
 
 /// The ledger is PROCESS-wide by design and both tests below share it, so an
 /// exact-delta assertion would be a coin flip under cargo's default

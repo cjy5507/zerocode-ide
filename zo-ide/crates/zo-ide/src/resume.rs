@@ -47,11 +47,6 @@ pub mod limits {
 /// Maximum number of rows printed by the no-argument resume view.
 pub const DEFAULT_LIST_LIMIT: usize = limits::LIST_LIMIT;
 
-/// Return recent sessions for the current workspace, newest first.
-pub fn list_recent_sessions() -> Result<Vec<ResumeSession>, Box<dyn std::error::Error>> {
-    list_recent_sessions_limited(DEFAULT_LIST_LIMIT)
-}
-
 /// Return at most `limit` recent sessions for the current workspace, newest
 /// first. The registry fills the limit with usable transcript heads, without
 /// loading the conversations in full.
@@ -87,16 +82,6 @@ pub(crate) fn search_sessions_cancellable(query: &str, offset: usize, limit: usi
         modified_epoch_millis: session.modified_epoch_millis, created_epoch_millis: session.created_epoch_millis,
         first_prompt: Some(session.first_user_text.unwrap_or_else(|| crate::tui::strings::MCP_IMAGE_ITEM.to_string())),
     }).collect())
-}
-
-/// Return the most recent session in the current workspace, if one exists.
-pub fn latest_session() -> Result<Option<ResumeSession>, Box<dyn std::error::Error>> {
-    Ok(list_recent_sessions_limited(1)?.into_iter().next())
-}
-
-/// The id that `--continue` should use for the current workspace.
-pub fn continue_session_id() -> Result<Option<String>, Box<dyn std::error::Error>> {
-    Ok(latest_session()?.map(|session| session.id))
 }
 
 /// Render a deterministic, append-only recent-session list for `--resume`

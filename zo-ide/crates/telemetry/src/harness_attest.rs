@@ -13,9 +13,9 @@
 //! to grep for a string that turned out to have zero occurrences.
 //!
 //! This ledger closes that gap with the cheapest mechanism that can work:
-//! every fail-open branch bumps a named counter, and [`HarnessFeature::all`]
-//! turns a feature with ZERO firings into a printed row rather than an absent
-//! one. "Never fired" becomes an observation instead of the absence of one.
+//! every fail-open branch bumps a named counter, so a test can ask whether a
+//! feature ran, and one test refuses a feature that no code outside the tests
+//! ever fires.
 //!
 //! # Why a bail-out has two kinds
 //!
@@ -58,8 +58,7 @@ use std::sync::{Mutex, OnceLock};
 ///
 /// Every variant here must be a feature that can silently NOT run — a
 /// mandatory code path needs no attestation. Adding a variant is how a new
-/// fail-open branch becomes observable; [`Self::all`] is what makes its
-/// zero-count visible.
+/// fail-open branch becomes observable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum HarnessFeature {
     /// The Fast-tier routing probe (`smart.autoClassifier: "probed"`) that
@@ -169,77 +168,7 @@ impl HarnessFeature {
         }
     }
 
-    /// Short human label for the `/smart doctor` table.
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::RoutingProbe => "routing probe",
-            Self::DecisionShadow => "TypeSafe routing judgment",
-            Self::RerankShadow => "rerank shadow (memory judgment)",
-            Self::SkillSearch => "skill search (skill judgment)",
-            Self::AgentTool => "agent Jev tool (ask/choose/score)",
-            Self::ReasoningReplayCall => "reasoning replay (tool call)",
-            Self::ReasoningReplayTurnFinal => "reasoning replay (turn boundary)",
-            Self::InformationTopology => "information topology (sees edges)",
-            Self::WorkflowRelay => "workflow {seen} relay",
-            Self::EmptyRetryDeescalation => "empty-response retry de-escalation",
-            Self::DeepRetryConversion => "deep retry conversion",
-            Self::SteeringReissue => "mid-generation steering re-issue",
-            Self::ToolCancelSettled => "Esc tool cancel (settled)",
-            Self::VerifiedStateVerifyLeg => "verified-state checks in VERIFY leg",
-        }
-    }
-
-    /// The condition under which this feature is EXPECTED to fire, phrased so
-    /// a reader can tell a dead feature from a legitimately idle one.
-    ///
-    /// Without this, a zero count on a never-entered path is ambiguous and
-    /// therefore useless: the reasoning-replay rows are structurally silent on
-    /// an Anthropic-only session (that wire has no replay to do), and
-    /// reporting it as a defect would train the reader to ignore the whole
-    /// table — the failure mode this module exists to prevent.
-    #[must_use]
-    pub const fn precondition(self) -> &'static str {
-        match self {
-            Self::RoutingProbe => "requires smart.autoClassifier = \"probed\"",
-            Self::DecisionShadow => {
-                "requires a routing decision, smart.decisionShadow = \"shadow\" or \"on\", and TYPESAFE_API_KEY"
-            }
-            Self::RerankShadow => {
-                "requires a recall that returned notes, smart.rerankShadow = \"shadow\", and TYPESAFE_API_KEY"
-            }
-            Self::SkillSearch => {
-                "requires a public user turn or skill_search call, an installed skill, smart.skillSearch on or shadow, and TYPESAFE_API_KEY"
-            }
-            Self::AgentTool => {
-                "requires a `Jev` tool call or a `zo jev ask|choose|score`, smart.agentTool on or shadow, and TYPESAFE_API_KEY"
-            }
-            Self::ReasoningReplayCall | Self::ReasoningReplayTurnFinal => {
-                "OpenAI Responses wire only; silent on an Anthropic-only session"
-            }
-            Self::InformationTopology => {
-                "requires an Agent spawn with sees:[...] or a SendMessage with attach_results"
-            }
-            Self::WorkflowRelay => "requires a workflow repeat phase reaching round 2",
-            Self::EmptyRetryDeescalation => {
-                "OpenAI Responses wire only; requires a turn that already came back empty"
-            }
-            Self::DeepRetryConversion => {
-                "requires a deep-gate turn whose verifier rejected an attempt (an [auto:RETRY] follow-up ran)"
-            }
-            Self::SteeringReissue => {
-                "requires steering typed while a call is still generating, before it emits any tool_use"
-            }
-            Self::ToolCancelSettled => "requires Esc pressed while a tool dispatch is in flight",
-            Self::VerifiedStateVerifyLeg => {
-                "requires a deep-gate VERIFY leg while the ledger holds a still-fresh check the attempt did not itself report"
-            }
-        }
-    }
-
-    /// Every attested feature, in display order. The reason this exists: a
-    /// snapshot built only from recorded entries can never show a feature that
-    /// recorded nothing, which is precisely the case worth seeing.
+    /// Every attested feature, in display order.
     #[must_use]
     pub const fn all() -> &'static [Self] {
         &[
@@ -297,7 +226,7 @@ pub const ABLATION_ENV: &str = "ZO_ABLATE";
 /// asked for the feature to stay out of the way.
 pub const ABLATED_REASON: &str = "ablated";
 
-/// A malformed ablation spec. Deliberately a hard error rather than a skipped
+/// A malformed ablation spec. Deliberately an error rather than a skipped
 /// token: an experiment whose treatment silently failed to apply produces a
 /// confident measurement of nothing, which is worse than no measurement.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -435,32 +364,6 @@ impl AblationSet {
     }
 }
 
-/// What a feature's counters say about it. Ordered by how much it should worry
-/// a reader, so a diagnostic surface can sort or filter on it directly.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum FeatureHealth {
-    /// Fired at least once — the feature demonstrably works.
-    Alive,
-    /// Never fired because an ablation held it out. The control arm of an
-    /// experiment, and the only zero that is a RESULT rather than a finding.
-    Ablated,
-    /// Never entered: no firing, no failure, no decline. The path is unwired,
-    /// or an earlier gate closed before this feature was ever consulted. Read
-    /// it against [`HarnessFeature::precondition`] before calling it a bug.
-    Silent,
-    /// Never fired, and every bail-out was a deliberate gate decision. Normal
-    /// operation; the decline reasons name the gate that is holding.
-    GatedOff,
-    /// Never fired, and it FAILED at least once. This is the live fail-open
-    /// defect signature — the shape the 100%-failing routing probe had for
-    /// weeks while emitting nothing at all.
-    Failing,
-    /// Ablated and fired anyway: some path reached the feature without passing
-    /// its gate. The measurement taken in this run is INVALID — the control
-    /// arm still received the treatment — so this outranks every other state.
-    AblationLeak,
-}
-
 /// One feature's counters: firings, plus per-reason tallies of the two kinds
 /// of bail-out. Reasons are `&'static str` by construction — see the module
 /// doc for why.
@@ -479,78 +382,6 @@ pub struct FeatureAttestation {
     pub failed: BTreeMap<&'static str, u64>,
     /// Times a gate deliberately chose not to run it, by reason.
     pub declined: BTreeMap<&'static str, u64>,
-}
-
-impl FeatureAttestation {
-    /// Times this feature tried and failed, across every reason.
-    #[must_use]
-    pub fn failed_total(&self) -> u64 {
-        self.failed.values().sum()
-    }
-
-    /// Times a gate declined to run this feature, across every reason.
-    #[must_use]
-    pub fn declined_total(&self) -> u64 {
-        self.declined.values().sum()
-    }
-
-    /// True when an ablation suppressed this feature at least once.
-    #[must_use]
-    pub fn was_ablated(&self) -> bool {
-        self.declined.contains_key(ABLATED_REASON)
-    }
-
-    /// This feature's health — the single read a diagnostic surface needs.
-    ///
-    /// A real failure is checked BEFORE the ablation, so switching a feature
-    /// off can never bury a defect on a path that ran anyway: an ablated
-    /// feature that both failed and never fired still reads as `Failing`,
-    /// which is the finding worth surfacing.
-    ///
-    /// Only a FIRING promotes to [`FeatureHealth::AblationLeak`], never a
-    /// failure. Some attested failures are recorded UPSTREAM of the gate by
-    /// design — `smart_router::turn` attests `settings_unavailable` for the
-    /// routing probe before `probe_exec` is ever entered — so treating any
-    /// failure under a holdout as a bypass would condemn sound control runs
-    /// on evidence that proves nothing about the gate.
-    #[must_use]
-    pub fn health(&self) -> FeatureHealth {
-        if self.leaked > 0 {
-            FeatureHealth::AblationLeak
-        } else if self.fired > 0 {
-            FeatureHealth::Alive
-        } else if !self.failed.is_empty() {
-            FeatureHealth::Failing
-        } else if self.was_ablated() {
-            FeatureHealth::Ablated
-        } else if !self.declined.is_empty() {
-            FeatureHealth::GatedOff
-        } else {
-            FeatureHealth::Silent
-        }
-    }
-
-    /// Failure reasons, most frequent first (name breaks ties for stability) —
-    /// the order a diagnostic surface wants, since the top one is the one to
-    /// fix.
-    #[must_use]
-    pub fn failures_by_frequency(&self) -> Vec<(&'static str, u64)> {
-        rank_reasons(&self.failed)
-    }
-
-    /// Decline reasons, most frequent first — the top one is the gate that is
-    /// actually holding this feature back.
-    #[must_use]
-    pub fn declines_by_frequency(&self) -> Vec<(&'static str, u64)> {
-        rank_reasons(&self.declined)
-    }
-}
-
-fn rank_reasons(reasons: &BTreeMap<&'static str, u64>) -> Vec<(&'static str, u64)> {
-    let mut ranked: Vec<(&'static str, u64)> =
-        reasons.iter().map(|(reason, count)| (*reason, *count)).collect();
-    ranked.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(right.0)));
-    ranked
 }
 
 /// A pure counter table over [`HarnessFeature`]. No clock, no I/O, no global
@@ -643,50 +474,6 @@ impl HarnessAttestLedger {
     pub fn attestation(&self, feature: HarnessFeature) -> FeatureAttestation {
         self.features.get(&feature).cloned().unwrap_or_default()
     }
-
-    /// Every feature in [`HarnessFeature::all`] order, including the ones that
-    /// recorded nothing. This is the whole point of the module: the rows with
-    /// zeros are the finding.
-    #[must_use]
-    pub fn rows(&self) -> Vec<(HarnessFeature, FeatureAttestation)> {
-        HarnessFeature::all()
-            .iter()
-            .copied()
-            .map(|feature| (feature, self.attestation(feature)))
-            .collect()
-    }
-
-    /// Features whose counters read as [`FeatureHealth::Failing`] — the rows a
-    /// caller should surface first, or escalate on.
-    #[must_use]
-    pub fn failing_features(&self) -> Vec<HarnessFeature> {
-        self.rows()
-            .into_iter()
-            .filter(|(_, attestation)| attestation.health() == FeatureHealth::Failing)
-            .map(|(feature, _)| feature)
-            .collect()
-    }
-
-    /// Features that fired despite being ablated. A non-empty result
-    /// invalidates the run as an experiment: the control arm received the
-    /// treatment through a path that does not consult the gate.
-    #[must_use]
-    pub fn ablation_leaks(&self) -> Vec<HarnessFeature> {
-        self.rows()
-            .into_iter()
-            .filter(|(_, attestation)| attestation.health() == FeatureHealth::AblationLeak)
-            .map(|(feature, _)| feature)
-            .collect()
-    }
-
-    /// True when not a single feature recorded anything — a fresh ledger, or a
-    /// run too short to exercise any attested path. Lets a diagnostic surface
-    /// say "no data yet" instead of printing an all-zero table that reads like
-    /// several separate defects.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.features.is_empty()
-    }
 }
 
 /// Process-wide ledger. Shared across every recording site and every spawned
@@ -729,7 +516,7 @@ pub fn attest_declined(feature: HarnessFeature, reason: &'static str) {
     with_global(|ledger| ledger.record_declined(feature, reason));
 }
 
-/// Snapshot the process-wide ledger for a diagnostic surface.
+/// Snapshot the process-wide ledger: how a test reads what a run counted.
 #[must_use]
 pub fn harness_attest_snapshot() -> HarnessAttestLedger {
     with_global(|ledger| ledger.clone())
@@ -745,8 +532,8 @@ pub fn harness_attest_snapshot() -> HarnessAttestLedger {
 struct ResolvedAblation {
     set: AblationSet,
     /// A malformed spec is kept rather than applied: silently ablating nothing
-    /// would let a typo pass for a completed experiment. Callers that can
-    /// refuse to run surface this; see [`ablation_spec_error`].
+    /// would let a typo pass for a completed experiment. The builder of the
+    /// system prompt says it on stderr; see [`ablation_spec_error`].
     error: Option<String>,
 }
 
@@ -781,9 +568,9 @@ pub fn ablation_set() -> AblationSet {
     resolved_ablation().set.clone()
 }
 
-/// The reason [`ABLATION_ENV`] was rejected, when it was. A caller that can
-/// refuse to start should do so on `Some`: the alternative is a run that looks
-/// like a control arm and is not one.
+/// The reason [`ABLATION_ENV`] was rejected, when it was. On `Some` nothing is
+/// held out, so the caller has to say it: the run looks like a control arm and
+/// is not one.
 #[must_use]
 pub fn ablation_spec_error() -> Option<&'static str> {
     resolved_ablation().error.as_deref()
@@ -804,20 +591,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_untouched_feature_is_silent_not_absent() {
-        let ledger = HarnessAttestLedger::new();
-        let rows = ledger.rows();
-        assert_eq!(
-            rows.len(),
-            HarnessFeature::all().len(),
-            "every feature must appear even with nothing recorded"
-        );
-        for (feature, attestation) in rows {
-            assert_eq!(attestation.health(), FeatureHealth::Silent, "{}", feature.key());
-        }
-    }
-
-    #[test]
     fn repeated_failure_with_no_firing_is_the_defect_signature() {
         // The exact shape of the multi-week probe regression: the path ran
         // every time and produced nothing every time.
@@ -826,61 +599,42 @@ mod tests {
             ledger.record_failed(HarnessFeature::RoutingProbe, "provider_failure");
         }
         let probe = ledger.attestation(HarnessFeature::RoutingProbe);
-        assert_eq!(probe.health(), FeatureHealth::Failing);
-        assert_eq!(probe.failed_total(), 16);
-        assert_eq!(ledger.failing_features(), vec![HarnessFeature::RoutingProbe]);
+        assert_eq!(probe.fired, 0);
+        assert_eq!(probe.failed, BTreeMap::from([("provider_failure", 16)]));
+        assert!(probe.declined.is_empty());
     }
 
     #[test]
-    fn declines_alone_are_gated_off_never_failing() {
-        // A session with the skill search off declines it on every turn.
-        // Reporting that as a defect is how a diagnostic table loses its
-        // reader, so it must land in a different health state entirely.
+    fn declines_alone_never_count_as_failures() {
+        // A session with the skill search off declines it on every turn. That
+        // is normal operation, so not one of them may land among the failures.
         let mut ledger = HarnessAttestLedger::new();
         for _ in 0..40 {
             ledger.record_declined(HarnessFeature::SkillSearch, "off");
         }
         let guidance = ledger.attestation(HarnessFeature::SkillSearch);
-        assert_eq!(guidance.health(), FeatureHealth::GatedOff);
-        assert_eq!(guidance.declined_total(), 40);
-        assert_eq!(guidance.failed_total(), 0);
+        assert_eq!(guidance.fired, 0);
+        assert_eq!(guidance.declined, BTreeMap::from([("off", 40)]));
         assert!(
-            ledger.failing_features().is_empty(),
+            guidance.failed.is_empty(),
             "an ordinary decline must never be escalated as a failure"
         );
     }
 
     #[test]
-    fn a_single_failure_outranks_many_declines() {
-        // Mixed evidence: the gate declined most turns, but one attempt broke.
-        // The broken attempt is the finding, so Failing must win.
-        let mut ledger = HarnessAttestLedger::new();
-        for _ in 0..9 {
-            ledger.record_declined(HarnessFeature::RoutingProbe, "not_worth_it");
-        }
-        ledger.record_failed(HarnessFeature::RoutingProbe, "timeout");
-        assert_eq!(
-            ledger.attestation(HarnessFeature::RoutingProbe).health(),
-            FeatureHealth::Failing
-        );
-    }
-
-    #[test]
-    fn a_single_firing_clears_every_defect_signature() {
+    fn a_firing_does_not_erase_the_failure_history() {
         let mut ledger = HarnessAttestLedger::new();
         ledger.record_failed(HarnessFeature::RoutingProbe, "timeout");
         ledger.record_declined(HarnessFeature::RoutingProbe, "not_worth_it");
         ledger.record_fired(HarnessFeature::RoutingProbe);
         let probe = ledger.attestation(HarnessFeature::RoutingProbe);
-        assert_eq!(probe.health(), FeatureHealth::Alive);
         assert_eq!(probe.fired, 1);
-        assert_eq!(probe.failed_total(), 1, "a firing must not erase the failure history");
-        assert_eq!(probe.declined_total(), 1);
-        assert!(ledger.failing_features().is_empty());
+        assert_eq!(probe.failed, BTreeMap::from([("timeout", 1)]));
+        assert_eq!(probe.declined, BTreeMap::from([("not_worth_it", 1)]));
     }
 
     #[test]
-    fn reasons_are_tallied_per_kind_and_ranked_by_frequency() {
+    fn reasons_are_tallied_per_kind() {
         let mut ledger = HarnessAttestLedger::new();
         for _ in 0..3 {
             ledger.record_failed(HarnessFeature::RoutingProbe, "timeout");
@@ -894,12 +648,11 @@ mod tests {
         }
         let probe = ledger.attestation(HarnessFeature::RoutingProbe);
         assert_eq!(
-            probe.failures_by_frequency(),
-            vec![("malformed", 5), ("timeout", 3), ("join_failure", 1)],
-            "most frequent failure first — that is the one worth fixing"
+            probe.failed,
+            BTreeMap::from([("join_failure", 1), ("malformed", 5), ("timeout", 3)]),
+            "declines must not leak into the failures"
         );
-        assert_eq!(probe.declines_by_frequency(), vec![("not_worth_it", 7)]);
-        assert_eq!(probe.failed_total(), 9, "declines must not leak into the failure total");
+        assert_eq!(probe.declined, BTreeMap::from([("not_worth_it", 7)]));
     }
 
     #[test]
@@ -908,13 +661,13 @@ mod tests {
         ledger.record_fired(HarnessFeature::ReasoningReplayTurnFinal);
         assert_eq!(ledger.attestation(HarnessFeature::ReasoningReplayTurnFinal).fired, 1);
         assert_eq!(
-            ledger.attestation(HarnessFeature::ReasoningReplayCall).health(),
-            FeatureHealth::Silent
+            ledger.attestation(HarnessFeature::ReasoningReplayCall),
+            FeatureAttestation::default()
         );
     }
 
     #[test]
-    fn every_feature_has_a_unique_stable_key_a_label_and_a_precondition() {
+    fn every_feature_has_a_unique_stable_key() {
         let mut keys: Vec<&str> = HarnessFeature::all().iter().map(|f| f.key()).collect();
         let total = keys.len();
         keys.sort_unstable();
@@ -922,12 +675,6 @@ mod tests {
         assert_eq!(keys.len(), total, "feature keys must be unique");
         for feature in HarnessFeature::all() {
             assert!(!feature.key().is_empty());
-            assert!(!feature.label().is_empty());
-            assert!(
-                !feature.precondition().is_empty(),
-                "a silent row is only readable next to its precondition: {}",
-                feature.key()
-            );
         }
     }
 
@@ -983,7 +730,7 @@ mod tests {
         // `all` is the floor arm of an experiment; a user's Esc or mid-turn
         // correction is not part of any experiment, so the floor must not make
         // them silently inert — and their firings must never be able to read
-        // as an AblationLeak that voids the run.
+        // as a leak that voids the run.
         let floor = AblationSet::all();
         assert!(!floor.contains(HarnessFeature::SteeringReissue));
         assert!(!floor.contains(HarnessFeature::ToolCancelSettled));
@@ -1030,35 +777,30 @@ mod tests {
         );
 
         let topology = ledger.attestation(HarnessFeature::InformationTopology);
-        assert_eq!(topology.health(), FeatureHealth::Ablated);
-        assert!(topology.was_ablated());
-        assert_eq!(topology.declines_by_frequency(), vec![(ABLATED_REASON, 1)]);
+        assert_eq!(topology.declined, BTreeMap::from([(ABLATED_REASON, 1)]));
+        assert!(topology.failed.is_empty(), "an ablation is not a defect");
+        assert_eq!(topology.leaked, 0);
         assert_eq!(
             ledger.attestation(HarnessFeature::RoutingProbe),
             FeatureAttestation::default(),
             "consulting the ablation must not record anything for an unablated feature"
         );
-        assert!(ledger.failing_features().is_empty(), "an ablation is not a defect");
-        assert!(ledger.ablation_leaks().is_empty());
     }
 
     #[test]
     fn a_feature_that_fires_while_ablated_invalidates_the_measurement() {
         // The gate was bypassed by some path, so the control arm received the
-        // treatment. Reporting this as ordinary `Alive` would publish a
+        // treatment. Counting this as an ordinary firing would publish a
         // difference that the experiment did not actually isolate.
         let mut ledger = HarnessAttestLedger::with_ablation(AblationSet::all());
         assert!(ledger.record_ablation(HarnessFeature::RoutingProbe));
         ledger.record_fired(HarnessFeature::RoutingProbe);
 
-        assert_eq!(
-            ledger.attestation(HarnessFeature::RoutingProbe).health(),
-            FeatureHealth::AblationLeak
-        );
-        assert_eq!(ledger.ablation_leaks(), vec![HarnessFeature::RoutingProbe]);
+        let probe = ledger.attestation(HarnessFeature::RoutingProbe);
+        assert_eq!(probe.leaked, 1);
         assert!(
-            ledger.failing_features().is_empty(),
-            "a leak is its own diagnosis, not a fail-open failure"
+            probe.failed.is_empty(),
+            "a leak is its own count, not a fail-open failure"
         );
     }
 
@@ -1066,8 +808,8 @@ mod tests {
     fn a_call_site_that_never_consults_the_gate_is_still_caught_as_a_leak() {
         // The bypass worth catching leaves NO decline behind: a site that
         // forgot the gate entirely records only a firing. Classifying that
-        // firing against recorded declines would read it as a healthy `Alive`
-        // row — the silent invalid measurement this detection exists for.
+        // firing against recorded declines would read it as a healthy one —
+        // the silent invalid measurement this detection exists for.
         let mut ledger =
             HarnessAttestLedger::with_ablation(AblationSet::parse("info_topology").expect("spec"));
         ledger.record_fired(HarnessFeature::InformationTopology);
@@ -1075,13 +817,8 @@ mod tests {
         let topology = ledger.attestation(HarnessFeature::InformationTopology);
         assert_eq!(topology.leaked, 1);
         assert!(
-            !topology.was_ablated(),
+            topology.declined.is_empty(),
             "the premise of this test is that no decline was ever recorded"
-        );
-        assert_eq!(topology.health(), FeatureHealth::AblationLeak);
-        assert_eq!(
-            ledger.ablation_leaks(),
-            vec![HarnessFeature::InformationTopology]
         );
     }
 
@@ -1092,9 +829,8 @@ mod tests {
         ledger.record_fired(HarnessFeature::SkillSearch);
 
         let guidance = ledger.attestation(HarnessFeature::SkillSearch);
+        assert_eq!(guidance.fired, 1);
         assert_eq!(guidance.leaked, 0);
-        assert_eq!(guidance.health(), FeatureHealth::Alive);
-        assert!(ledger.ablation_leaks().is_empty());
     }
 
     #[test]
@@ -1109,11 +845,9 @@ mod tests {
         ledger.record_failed(HarnessFeature::SkillSearch, "settings_unavailable");
 
         let guidance = ledger.attestation(HarnessFeature::SkillSearch);
-        assert_eq!(guidance.leaked, 0, "a failure is not a firing");
-        assert_eq!(guidance.health(), FeatureHealth::Failing);
-        assert_eq!(ledger.failing_features(), vec![HarnessFeature::SkillSearch]);
-        assert!(
-            ledger.ablation_leaks().is_empty(),
+        assert_eq!(guidance.failed, BTreeMap::from([("settings_unavailable", 1)]));
+        assert_eq!(
+            guidance.leaked, 0,
             "an upstream-attested failure must not condemn a sound control arm"
         );
     }
@@ -1132,14 +866,6 @@ mod tests {
     }
 
     #[test]
-    fn empty_reports_emptiness_until_something_is_recorded() {
-        let mut ledger = HarnessAttestLedger::new();
-        assert!(ledger.is_empty(), "a fresh ledger has no data to report");
-        ledger.record_declined(HarnessFeature::RoutingProbe, "not_worth_it");
-        assert!(!ledger.is_empty(), "a decline is data");
-    }
-
-    #[test]
     fn the_global_ledger_receives_every_recording_kind() {
         // The global is process-wide, so this asserts only DELTAS, never
         // absolute counts — a sibling test touching the same feature must not
@@ -1151,11 +877,11 @@ mod tests {
         let after = harness_attest_snapshot().attestation(HarnessFeature::SkillSearch);
         assert!(after.fired > before.fired, "attest_fired must reach the global ledger");
         assert!(
-            after.failed_total() > before.failed_total(),
+            after.failed.get("test_failure") > before.failed.get("test_failure"),
             "attest_failed must reach the global ledger"
         );
         assert!(
-            after.declined_total() > before.declined_total(),
+            after.declined.get("test_decline") > before.declined.get("test_decline"),
             "attest_declined must reach the global ledger"
         );
     }
@@ -1167,7 +893,7 @@ mod tests {
     /// the feature could never fire — and nothing in a green suite said so,
     /// because the ledger's own row is written from the call site that no
     /// longer ran. A variant with `attest_declined` sites but no `attest_fired`
-    /// site is a feature whose ledger row can only ever read "gated".
+    /// site is a feature that can only ever count declines.
     ///
     /// Deliberately a source scan rather than a call-graph analysis: the
     /// property is "a human wired this axis somewhere real", and a grep for the
@@ -1224,7 +950,7 @@ mod tests {
             dark.is_empty(),
             "these features can never fire — no `attest_fired` outside test files: {dark:?}. \
              Either wire the firing site or remove the variant; a feature that can only \
-             record declines is a row that will read 'gated' forever."
+             record declines never runs."
         );
     }
 

@@ -20,6 +20,7 @@ pub const USAGE: &str = "\
 zo settings secrets [--json] [--cwd <dir>]
 zo settings secrets check --name <NAME> [--json]
 zo settings secrets move --file <abs path> --path '<json array of keys>' --name <NAME> [--json]
+zo settings trust-local [--forget] [--cwd <dir>] (its own --help says what it records)
 
   The credentials written out in the env and headers of the MCP servers in
   your own settings file (~/.zo/settings.json), by name — never by value.

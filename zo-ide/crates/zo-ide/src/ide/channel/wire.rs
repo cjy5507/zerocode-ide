@@ -103,8 +103,6 @@ pub const CODE_INVALID_REQUEST: i64 = -32600;
 pub const CODE_METHOD_NOT_FOUND: i64 = -32601;
 /// `params` 가 없거나 모양이 다르다.
 pub const CODE_INVALID_PARAMS: i64 = -32602;
-/// 서버 쪽 실패.
-pub const CODE_INTERNAL: i64 = -32603;
 /// 이 채널이 모르는 세션(또는 은퇴한 `prompt_id`).
 pub const CODE_NO_SUCH_SESSION: i64 = -32000;
 /// 토큰이 걸린 채널에 토큰이 없거나 틀렸다. 하네스는 이 코드를
@@ -372,22 +370,15 @@ pub struct RpcError {
     pub message: String,
 }
 
-/// 한 줄이 응답인가(프레임이 아니라). 하네스 `classify` 와 같은 한 키 규칙.
-#[must_use]
-pub fn is_response_line(line: &Value) -> bool {
-    line.get("jsonrpc").is_some()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn a_frame_is_told_from_a_response_by_one_key() {
-        let response = serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": {}});
-        let frame = serde_json::json!({"type": "text_delta", "id": 1, "text": "hi", "done": false});
-        assert!(is_response_line(&response));
-        assert!(!is_response_line(&frame));
+        let response =
+            serde_json::to_value(RpcResponse::ok(1, serde_json::json!({}))).expect("serialize");
+        assert!(response.get("jsonrpc").is_some(), "{response}");
         // 우리가 더한 상태 프레임도 같은 규칙 아래 있어야 한다: `type` 은 있고
         // `jsonrpc` 는 없다.
         for added in [
@@ -396,7 +387,7 @@ mod tests {
                 .expect("serialize"),
             serde_json::to_value(PromptResolvedFrame::new(3, ResolvedBy::Pane)).expect("serialize"),
         ] {
-            assert!(!is_response_line(&added), "{added}");
+            assert!(added.get("jsonrpc").is_none(), "{added}");
             assert!(added.get("type").is_some(), "{added}");
         }
     }

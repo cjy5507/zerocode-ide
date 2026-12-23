@@ -13,9 +13,6 @@ use crate::mcp_client::{
     DEFAULT_MCP_TOOL_CALL_TIMEOUT_MS, McpClientBootstrap, McpClientTransport,
 };
 use crate::mcp_http::McpHttpProcess;
-use crate::mcp_lifecycle_hardened::{
-    McpDegradedReport, McpErrorSurface, McpFailedServer, McpLifecyclePhase,
-};
 use crate::mcp_sse::McpSseProcess;
 use crate::mcp_tool_listings::ToolListings;
 use crate::mcp_ws::McpWsProcess;
@@ -55,19 +52,6 @@ const MCP_DISCOVERY_MARGIN_MS: u64 = 100;
 #[cfg(not(test))]
 const MCP_DISCOVERY_MARGIN_MS: u64 = 10_000;
 
-#[cfg(test)]
-const MCP_DISCOVER_TOTAL_TIMEOUT_MS: u64 = 3_000;
-// Production: overall fairness budget for eager multi-server discovery. The
-// default covers one full remote/OAuth discovery window (initialize timeout,
-// one timeout-induced reset retry, tools/list, and margin). Discovery probes
-// shorter-initialize servers first, so local/global stdio tools are not starved
-// by a slow remote bridge while a single remote server still gets a complete
-// initialize/retry/list opportunity.
-#[cfg(not(test))]
-const MCP_DISCOVER_TOTAL_TIMEOUT_MS: u64 = MCP_REMOTE_BRIDGE_INITIALIZE_TIMEOUT_MS * 2
-    + MCP_LIST_TOOLS_TIMEOUT_MS
-    + MCP_DISCOVERY_MARGIN_MS;
-
 /// Maximum consecutive *timeout-induced* process respawns for one server before
 /// the manager stops killing a still-alive child and instead lets it keep
 /// running. A genuinely hung server recovers in a single respawn (see the
@@ -95,12 +79,11 @@ pub use error::McpServerManagerError;
 pub(crate) use process::inbound_event_for_notification;
 pub use process::{McpStdioProcess, spawn_mcp_stdio_process};
 pub use types::{
-    InboundEvent, JsonRpcError, JsonRpcId, JsonRpcRequest, JsonRpcResponse, McpGetPromptParams,
-    McpGetPromptResult, McpInitializeClientInfo, McpInitializeParams, McpInitializeResult,
-    McpInitializeServerInfo, McpListPromptsParams, McpListPromptsResult, McpListResourcesParams,
-    McpListResourcesResult, McpListToolsParams, McpListToolsResult, McpPrompt, McpPromptArgument,
-    McpPromptMessage, McpReadResourceParams, McpReadResourceResult, McpResource,
-    McpResourceContents, McpTool, McpToolCallContent, McpToolCallParams, McpToolCallResult,
+    InboundEvent, JsonRpcError, JsonRpcId, JsonRpcRequest, JsonRpcResponse,
+    McpInitializeClientInfo, McpInitializeParams, McpInitializeResult, McpInitializeServerInfo,
+    McpListResourcesParams, McpListResourcesResult, McpListToolsParams, McpListToolsResult,
+    McpReadResourceParams, McpReadResourceResult, McpResource, McpResourceContents, McpTool,
+    McpToolCallContent, McpToolCallParams, McpToolCallResult,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -142,23 +125,6 @@ pub struct UnsupportedMcpServer {
     pub reason: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct McpDiscoveryFailure {
-    pub server_name: String,
-    pub phase: McpLifecyclePhase,
-    pub error: String,
-    pub recoverable: bool,
-    pub context: BTreeMap<String, String>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct McpToolDiscoveryReport {
-    pub tools: Vec<ManagedMcpTool>,
-    pub failed_servers: Vec<McpDiscoveryFailure>,
-    pub unsupported_servers: Vec<UnsupportedMcpServer>,
-    pub degraded_startup: Option<McpDegradedReport>,
-}
-
 /// Scheduling class for background discovery concurrency, mirroring Claude
 /// Code's split between local stdio servers (a spawned child process — heavier,
 /// `MCP_SERVER_CONNECTION_BATCH_SIZE` default 3) and remote network servers
@@ -173,24 +139,6 @@ pub enum McpDiscoveryClass {
     /// A remote network transport (SSE/HTTP/WS): no local child, so a wider
     /// concurrency cap is safe.
     Remote,
-}
-
-fn duration_millis_u64(duration: std::time::Duration) -> u64 {
-    duration.as_millis().try_into().unwrap_or(u64::MAX)
-}
-
-fn unsupported_server_failed_server(server: &UnsupportedMcpServer) -> McpFailedServer {
-    McpFailedServer {
-        server_name: server.server_name.clone(),
-        phase: McpLifecyclePhase::ServerRegistration,
-        error: McpErrorSurface::new(
-            McpLifecyclePhase::ServerRegistration,
-            Some(server.server_name.clone()),
-            server.reason.clone(),
-            BTreeMap::from([("transport".to_string(), format!("{:?}", server.transport))]),
-            false,
-        ),
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -216,11 +164,11 @@ struct ManagedMcpServer {
     /// tokens, so a later crash can recover with a normal re-spawn that does
     /// NOT open another browser tab.
     interactive_oauth_bridge_spawned: bool,
-    /// Whether this session has had the server do anything: a tool call, a
-    /// resource read, a prompt resolved. Listing what a server offers — its
-    /// tools, resources, prompts — is not use. A server that was only ever
-    /// listed holds nothing a restart would lose, and
-    /// [`McpServerManager::release_unused_servers`] stops it.
+    /// Whether this session has had the server do anything: a tool call or a
+    /// resource read. Listing what a server offers — its tools and resources
+    /// — is not use. A server that was only ever listed holds nothing a
+    /// restart would lose, and [`McpServerManager::release_unused_servers`]
+    /// stops it.
     used: bool,
 }
 
@@ -302,25 +250,6 @@ impl ManagedMcpProcess {
         delegate_to_transport!(self, read_resource(id, params))
     }
 
-    /// `prompts/list` — routed through each transport's generic `request`
-    /// (no per-transport typed wrapper needed for a two-method surface).
-    async fn list_prompts(
-        &mut self,
-        id: JsonRpcId,
-        params: Option<McpListPromptsParams>,
-    ) -> io::Result<JsonRpcResponse<McpListPromptsResult>> {
-        delegate_to_transport!(self, request(id, "prompts/list", params))
-    }
-
-    /// `prompts/get` — resolve one prompt (server substitutes arguments).
-    async fn get_prompt(
-        &mut self,
-        id: JsonRpcId,
-        params: McpGetPromptParams,
-    ) -> io::Result<JsonRpcResponse<McpGetPromptResult>> {
-        delegate_to_transport!(self, request(id, "prompts/get", Some(params)))
-    }
-
     /// Send a JSON-RPC notification (no `id` field, no response expected).
     async fn send_notification(&mut self, method: &str) -> io::Result<()> {
         delegate_to_transport!(self, send_notification(method))
@@ -344,8 +273,6 @@ impl ManagedMcpProcess {
     }
 
     /// Drain inbound (server→client) events captured while reading responses.
-    /// Only the stdio transport buffers them today; the network transports have
-    /// no inbound-notification reader, so they report nothing.
     fn poll_inbound(&mut self) -> Vec<InboundEvent> {
         match self {
             Self::Stdio(process) => process.poll_inbound(),
@@ -394,12 +321,9 @@ pub struct McpServerManager {
     servers: BTreeMap<String, ManagedMcpServer>,
     unsupported_servers: Vec<UnsupportedMcpServer>,
     tool_index: BTreeMap<String, ToolRoute>,
-    discovered_tools_cache: Option<Vec<ManagedMcpTool>>,
     next_request_id: u64,
     /// Optional per-server discovery time budget override for tests.
     discover_server_timeout_override_ms: Option<u64>,
-    /// Soft overall discovery scheduling budget (see [`MCP_DISCOVER_TOTAL_TIMEOUT_MS`]).
-    discover_total_timeout_ms: u64,
     /// Where tool listings are remembered between sessions, when the session
     /// asked for that ([`Self::remember_tool_listings`]). `None` asks every
     /// server every time, as before 2026-11-11.
@@ -449,34 +373,11 @@ impl McpServerManager {
             servers: managed_servers,
             unsupported_servers,
             tool_index: BTreeMap::new(),
-            discovered_tools_cache: None,
             next_request_id: 1,
             discover_server_timeout_override_ms: None,
-            discover_total_timeout_ms: MCP_DISCOVER_TOTAL_TIMEOUT_MS,
             listings: None,
             listed_from_memory: BTreeMap::new(),
             relisted: Vec::new(),
-        }
-    }
-
-    /// Register one more server after construction (the `/ide` bridge connects
-    /// a discovered IDE extension mid-session). Replaces any prior entry under
-    /// the same name and invalidates the discovery cache so the next refresh
-    /// re-lists. Returns `false` for transports the manager cannot drive.
-    pub fn add_server(&mut self, server_name: &str, server_config: &ScopedMcpServerConfig) -> bool {
-        match server_config.transport() {
-            McpTransport::Stdio | McpTransport::Sse | McpTransport::Http | McpTransport::Ws => {
-                let bootstrap = McpClientBootstrap::from_scoped_config(server_name, server_config);
-                self.servers
-                    .insert(server_name.to_string(), ManagedMcpServer::new(bootstrap));
-                // Re-registering a name replaces its process; drop any stale
-                // routes for it (not just the discovery cache) so `call_tool`
-                // can't reach a tool the new config no longer advertises until
-                // the next discovery rebuilds the index.
-                self.clear_routes_for_server(server_name);
-                true
-            }
-            _ => false,
         }
     }
 
@@ -484,12 +385,6 @@ impl McpServerManager {
     #[cfg(test)]
     fn set_discover_server_timeout_ms(&mut self, timeout_ms: u64) {
         self.discover_server_timeout_override_ms = Some(timeout_ms);
-    }
-
-    /// Override the overall discovery budget (tests inject a short budget).
-    #[cfg(test)]
-    fn set_discover_total_timeout_ms(&mut self, timeout_ms: u64) {
-        self.discover_total_timeout_ms = timeout_ms;
     }
 
     #[must_use]
@@ -503,10 +398,8 @@ impl McpServerManager {
     }
 
     /// The per-server `initialize` timeout (ms) used as the fast-first ordering
-    /// key for background discovery. Mirrors the eager startup path, which
-    /// already probes shorter-initialize servers first (see
-    /// [`Self::discover_tools_best_effort`]) so a slow OAuth/remote bridge does
-    /// not starve fast local stdio tools. Unknown servers sort last (`u64::MAX`).
+    /// key for background discovery, so a slow OAuth/remote bridge does not
+    /// starve fast local stdio tools. Unknown servers sort last (`u64::MAX`).
     #[must_use]
     pub fn initialize_timeout_ms_for(&self, server_name: &str) -> u64 {
         self.initialize_timeout_ms(server_name).unwrap_or(u64::MAX)
@@ -534,7 +427,7 @@ impl McpServerManager {
     /// its discovery can run on an independently-owned manager — the unit of the
     /// bounded-concurrent background path, which holds **no** `RuntimeMcpState`
     /// lock during the handshake. The detached manager inherits this manager's
-    /// test timeout overrides so injected budgets still apply. Returns `None`
+    /// test timeout override so an injected budget still applies. Returns `None`
     /// for an unknown name. The server's routes are left in place until
     /// [`Self::absorb_discovered`] re-splices them, so a concurrent reader still
     /// sees the previously-advertised set during the handshake.
@@ -551,10 +444,10 @@ impl McpServerManager {
             servers: detached,
             unsupported_servers: Vec::new(),
             tool_index: BTreeMap::new(),
-            discovered_tools_cache: None,
-            next_request_id: 1,
+            // The server may be running, and a late answer to an earlier
+            // request is told from a new one by its id alone.
+            next_request_id: self.next_request_id,
             discover_server_timeout_override_ms: self.discover_server_timeout_override_ms,
-            discover_total_timeout_ms: self.discover_total_timeout_ms,
             listings: self.listings.clone(),
             listed_from_memory: BTreeMap::new(),
             relisted: Vec::new(),
@@ -577,23 +470,18 @@ impl McpServerManager {
         mut detached: Self,
         fresh: &[ManagedMcpTool],
     ) -> Result<(), McpServerManagerError> {
-        if let Some(server) = detached.servers.remove(server_name) {
-            self.servers.insert(server_name.to_string(), server);
-        }
         // Whether these tools were asked for or remembered comes back with
         // the server.
         self.listed_from_memory.remove(server_name);
         self.listed_from_memory.append(&mut detached.listed_from_memory);
+        self.reattach_detached(server_name, detached);
         self.commit_server_tools(server_name, fresh)
     }
 
     /// Make `fresh` the tools routed to `server_name`: its stale routes are
     /// dropped in a candidate index that keeps every other server's, and the
     /// candidate is committed only once every fresh route has passed the
-    /// duplicate-name check, so a bad listing leaves no partial routes. The
-    /// discovered-tools cache follows ONLY when it already exists: a `None`
-    /// cache marks a degraded startup that must trigger a full re-discovery
-    /// later, and making it `Some` here would hide that.
+    /// duplicate-name check, so a bad listing leaves no partial routes.
     fn commit_server_tools(
         &mut self,
         server_name: &str,
@@ -603,11 +491,6 @@ impl McpServerManager {
         next_index.retain(|_, route| route.server_name != server_name);
         Self::insert_tool_routes(&mut next_index, fresh)?;
         self.tool_index = next_index;
-
-        if let Some(cache) = self.discovered_tools_cache.as_mut() {
-            cache.retain(|tool| tool.server_name != server_name);
-            cache.extend(fresh.iter().cloned());
-        }
         Ok(())
     }
 
@@ -623,219 +506,7 @@ impl McpServerManager {
         if let Some(server) = detached.servers.remove(server_name) {
             self.servers.insert(server_name.to_string(), server);
         }
-    }
-
-    pub async fn discover_tools(&mut self) -> Result<Vec<ManagedMcpTool>, McpServerManagerError> {
-        if let Some(cached_tools) = self.discovered_tools_cache.clone() {
-            self.rebuild_tool_index(&cached_tools)?;
-            return Ok(cached_tools);
-        }
-
-        let server_names = self.server_names();
-        let mut discovered_tools = Vec::new();
-        let mut next_index = BTreeMap::new();
-
-        for server_name in server_names {
-            let server_tools = self.discover_tools_for_server(&server_name).await?;
-            Self::insert_tool_routes(&mut next_index, &server_tools)?;
-            discovered_tools.extend(server_tools);
-        }
-
-        self.tool_index = next_index;
-        self.discovered_tools_cache = Some(discovered_tools.clone());
-        Ok(discovered_tools)
-    }
-
-    pub async fn discover_tools_best_effort(&mut self) -> McpToolDiscoveryReport {
-        if let Some(cached_tools) = self.discovered_tools_cache.clone() {
-            if self.rebuild_tool_index(&cached_tools).is_err() {
-                self.discovered_tools_cache = None;
-            } else {
-                return McpToolDiscoveryReport {
-                    tools: cached_tools,
-                    failed_servers: Vec::new(),
-                    unsupported_servers: self.unsupported_servers.clone(),
-                    degraded_startup: None,
-                };
-            }
-        }
-
-        let mut server_names = self.server_names();
-        server_names.sort_by_key(|server_name| {
-            self.initialize_timeout_ms(server_name).unwrap_or(u64::MAX)
-        });
-        let mut discovered_tools = Vec::new();
-        let mut working_servers = Vec::new();
-        let mut failed_servers = Vec::new();
-        let mut next_index = BTreeMap::new();
-
-        let total_budget = std::time::Duration::from_millis(self.discover_total_timeout_ms);
-        let discovery_start = std::time::Instant::now();
-        for server_name in server_names {
-            // A server whose listing is remembered is not started, and takes
-            // nothing from the budget.
-            if let Some(remembered) = self.remembered_tools(&server_name) {
-                let tools = Self::listed_tools(&server_name, &remembered);
-                if Self::take_into_pass(&mut next_index, &mut working_servers, &mut discovered_tools, &mut failed_servers, &server_name, tools) {
-                    self.listed_from_memory.insert(server_name, remembered);
-                }
-                continue;
-            }
-            // The total budget bounds eager startup fairness. If there is not
-            // enough remaining time to let a server's initialize request reach
-            // its own timeout, do not start that server: starting it would mask
-            // the initialize failure as an outer discovery timeout and starve
-            // later healthy servers. Otherwise cap this server by the remaining
-            // total budget so one slow probe cannot monopolize discovery.
-            if discovery_start.elapsed() >= total_budget {
-                self.clear_routes_for_server(&server_name);
-                failed_servers.push(
-                    McpServerManagerError::Timeout {
-                        server_name: server_name.clone(),
-                        method: "discover",
-                        timeout_ms: self.discover_total_timeout_ms,
-                    }
-                    .discovery_failure(&server_name),
-                );
-                continue;
-            }
-            let timeout_ms = match self.discovery_timeout_ms(&server_name) {
-                Ok(timeout_ms) => timeout_ms,
-                Err(error) => {
-                    failed_servers.push(error.discovery_failure(&server_name));
-                    continue;
-                }
-            };
-            let initialize_timeout_ms = match self.initialize_timeout_ms(&server_name) {
-                Ok(timeout_ms) => timeout_ms,
-                Err(error) => {
-                    failed_servers.push(error.discovery_failure(&server_name));
-                    continue;
-                }
-            };
-            let remaining_ms = duration_millis_u64(total_budget.saturating_sub(discovery_start.elapsed()));
-            if self.requires_full_initialize_budget(&server_name, initialize_timeout_ms)
-                && remaining_ms < initialize_timeout_ms
-            {
-                self.clear_routes_for_server(&server_name);
-                failed_servers.push(
-                    self.initialize_budget_error(&server_name, remaining_ms, initialize_timeout_ms)
-                        .discovery_failure(&server_name),
-                );
-                continue;
-            }
-            let effective_timeout_ms = timeout_ms.min(remaining_ms);
-            let outcome = tokio::time::timeout(
-                std::time::Duration::from_millis(effective_timeout_ms),
-                self.discover_tools_for_server(&server_name),
-            )
-            .await;
-            match outcome {
-                Ok(Ok(server_tools)) => {
-                    self.remember_tools(&server_name, &server_tools);
-                    Self::take_into_pass(&mut next_index, &mut working_servers, &mut discovered_tools, &mut failed_servers, &server_name, server_tools);
-                }
-                Ok(Err(error)) => {
-                    self.clear_routes_for_server(&server_name);
-                    failed_servers.push(error.discovery_failure(&server_name));
-                }
-                Err(_elapsed) => {
-                    let method = self.discovery_timeout_method(&server_name);
-                    self.clear_routes_for_server(&server_name);
-                    let error = McpServerManagerError::Timeout {
-                        server_name: server_name.clone(),
-                        method,
-                        timeout_ms: effective_timeout_ms,
-                    };
-                    failed_servers.push(error.discovery_failure(&server_name));
-                }
-            }
-        }
-
-        self.tool_index = next_index;
-        self.assemble_discovery_report(discovered_tools, working_servers, failed_servers)
-    }
-
-    /// One server's tools into a discovery pass: its routes, its tools, and
-    /// its name among the working servers — unless one of its tool names is
-    /// already another server's, which fails the server instead. Says whether
-    /// the tools went in. Split out of [`Self::discover_tools_best_effort`],
-    /// where a remembered listing and a server's own answer both end here.
-    fn take_into_pass(
-        index: &mut BTreeMap<String, ToolRoute>,
-        working_servers: &mut Vec<String>,
-        discovered_tools: &mut Vec<ManagedMcpTool>,
-        failed_servers: &mut Vec<McpDiscoveryFailure>,
-        server_name: &str,
-        tools: Vec<ManagedMcpTool>,
-    ) -> bool {
-        let mut candidate_index = index.clone();
-        match Self::insert_tool_routes(&mut candidate_index, &tools) {
-            Ok(()) => {
-                *index = candidate_index;
-                working_servers.push(server_name.to_string());
-                discovered_tools.extend(tools);
-                true
-            }
-            Err(error) => {
-                failed_servers.push(error.discovery_failure(server_name));
-                false
-            }
-        }
-    }
-
-    /// Assemble the final [`McpToolDiscoveryReport`] from a discovery pass and
-    /// cache the tools when every server succeeded. Split out of
-    /// [`Self::discover_tools_best_effort`] to keep that method within the
-    /// clippy line budget.
-    fn assemble_discovery_report(
-        &mut self,
-        discovered_tools: Vec<ManagedMcpTool>,
-        working_servers: Vec<String>,
-        failed_servers: Vec<McpDiscoveryFailure>,
-    ) -> McpToolDiscoveryReport {
-        let degraded_failed_servers = failed_servers
-            .iter()
-            .map(|failure| McpFailedServer {
-                server_name: failure.server_name.clone(),
-                phase: failure.phase,
-                error: McpErrorSurface::new(
-                    failure.phase,
-                    Some(failure.server_name.clone()),
-                    failure.error.clone(),
-                    failure.context.clone(),
-                    failure.recoverable,
-                ),
-            })
-            .chain(
-                self.unsupported_servers
-                    .iter()
-                    .map(unsupported_server_failed_server),
-            )
-            .collect::<Vec<_>>();
-        let degraded_startup = (!working_servers.is_empty() && !degraded_failed_servers.is_empty())
-            .then(|| {
-                McpDegradedReport::new(
-                    working_servers,
-                    degraded_failed_servers,
-                    discovered_tools
-                        .iter()
-                        .map(|tool| tool.qualified_name.clone())
-                        .collect(),
-                    Vec::new(),
-                )
-            });
-
-        let report = McpToolDiscoveryReport {
-            tools: discovered_tools,
-            failed_servers,
-            unsupported_servers: self.unsupported_servers.clone(),
-            degraded_startup,
-        };
-        if report.failed_servers.is_empty() {
-            self.discovered_tools_cache = Some(report.tools.clone());
-        }
-        report
+        self.next_request_id = self.next_request_id.max(detached.next_request_id);
     }
 
     pub async fn call_tool(
@@ -954,38 +625,6 @@ impl McpServerManager {
         )
     }
 
-    /// List a server's prompts (paginated). A server that does not implement
-    /// the prompts capability answers `prompts/list` with JSON-RPC `-32601`
-    /// (method not found); that is a *normal* shape, not a failure, so it maps
-    /// to an empty list instead of an error. (`-32601` is a JSON-RPC error,
-    /// which never triggers a reset, so mapping it after the retry skeleton
-    /// is equivalent to the old inline check.)
-    pub async fn list_prompts(
-        &mut self,
-        server_name: &str,
-    ) -> Result<Vec<McpPrompt>, McpServerManagerError> {
-        match with_reset_retry!(self, server_name, self.list_prompts_once(server_name).await) {
-            Err(error) if Self::is_method_not_found(&error) => Ok(Vec::new()),
-            outcome => outcome,
-        }
-    }
-
-    /// Resolve one prompt by RAW name (server-side argument substitution).
-    pub async fn get_prompt(
-        &mut self,
-        server_name: &str,
-        prompt_name: &str,
-        arguments: Option<JsonValue>,
-    ) -> Result<McpGetPromptResult, McpServerManagerError> {
-        self.mark_used(server_name);
-        with_reset_retry!(
-            self,
-            server_name,
-            self.get_prompt_once(server_name, prompt_name, arguments.clone())
-                .await
-        )
-    }
-
     /// Note that the session is having `server_name` do something. An unknown
     /// name is the request's own error to report.
     fn mark_used(&mut self, server_name: &str) {
@@ -1059,6 +698,21 @@ impl McpServerManager {
         events
     }
 
+    /// The servers that have said since this was last asked that their tools
+    /// changed. What is remembered of those tools is dropped, so the next
+    /// listing is the server's own answer, in this session and in the next.
+    pub fn take_changed_servers(&mut self) -> Vec<String> {
+        let changed: Vec<String> = self
+            .poll_all_inbound()
+            .into_iter()
+            .map(|(server_name, InboundEvent::ToolsListChanged)| server_name)
+            .collect();
+        for server_name in &changed {
+            self.forget_tools(server_name);
+        }
+        changed
+    }
+
     /// Qualified names currently routed to `server_name`, read from the routing
     /// index. The index is keyed by qualified name but valued by the server's
     /// RAW config name, so this is exact even when two distinct server names
@@ -1076,12 +730,6 @@ impl McpServerManager {
     /// Re-discover a single server's tools after a `tools/list_changed` and
     /// splice the result into the routing tables, leaving every *other* server
     /// untouched. Returns the server's fresh tool set.
-    ///
-    /// This deliberately avoids `Self::clear_routes_for_server`, which nukes
-    /// the whole `discovered_tools_cache`: a blanket invalidation would force a
-    /// full re-discovery of *all* servers on the next `discover_tools` call.
-    /// The per-server sequence below keeps `tool_index` (the table `call_tool`
-    /// routes through) and the cache consistent with only one server re-queried.
     pub async fn refresh_server_tools(
         &mut self,
         server_name: &str,
@@ -1090,15 +738,13 @@ impl McpServerManager {
         //    long-lived server's `ensure_server_ready` is a no-op).
         //
         //    Bound the whole open -> initialize -> tools/list round-trip by the
-        //    per-server budget. The LIVE discovery paths (background discovery
-        //    thread, turn-boundary inbound refresh, on-demand resolve) all call
-        //    this directly and would otherwise inherit only the inner per-RPC
+        //    per-server budget. The discovery paths (the background pass, an
+        //    on-demand resolve, the first call to a remembered server) all call
+        //    this and would otherwise inherit only the inner per-RPC
         //    timeouts — so a process open that never yields a frame (npx
         //    cold-start, a stalled WS/TLS upgrade, an auth wait) could hang this
         //    server forever, pinning it to "discovering" with no terminal state.
-        //    Forcing a Timeout here turns that into a terminal "failed". (The
-        //    eager startup path bounds each server the same way in
-        //    `discover_tools_best_effort`.)
+        //    Forcing a Timeout here turns that into a terminal "failed".
         let timeout_ms = self.discovery_timeout_ms(server_name)?;
         let fresh = match tokio::time::timeout(
             std::time::Duration::from_millis(timeout_ms),
@@ -1305,22 +951,6 @@ impl McpServerManager {
         std::mem::take(&mut self.relisted)
     }
 
-    fn clear_routes_for_server(&mut self, server_name: &str) {
-        self.discovered_tools_cache = None;
-        self.tool_index
-            .retain(|_, route| route.server_name != server_name);
-    }
-
-    fn rebuild_tool_index(
-        &mut self,
-        tools: &[ManagedMcpTool],
-    ) -> Result<(), McpServerManagerError> {
-        let mut rebuilt = BTreeMap::new();
-        Self::insert_tool_routes(&mut rebuilt, tools)?;
-        self.tool_index = rebuilt;
-        Ok(())
-    }
-
     fn insert_tool_routes(
         index: &mut BTreeMap<String, ToolRoute>,
         tools: &[ManagedMcpTool],
@@ -1369,42 +999,6 @@ impl McpServerManager {
         let id = self.next_request_id;
         self.next_request_id = self.next_request_id.saturating_add(1);
         JsonRpcId::Number(id)
-    }
-
-    fn initialize_budget_error(
-        &self,
-        server_name: &str,
-        remaining_ms: u64,
-        initialize_timeout_ms: u64,
-    ) -> McpServerManagerError {
-        let target = self
-            .server_transport_target(server_name)
-            .unwrap_or_else(|| server_name.to_string());
-        McpServerManagerError::Transport {
-            server_name: server_name.to_string(),
-            method: "initialize",
-            source: io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!(
-                    "discovery budget has {remaining_ms} ms remaining, below the {initialize_timeout_ms} ms initialize timeout for {target}"
-                ),
-            ),
-        }
-    }
-
-    fn server_transport_target(&self, server_name: &str) -> Option<String> {
-        let server = self.servers.get(server_name)?;
-        Some(match &server.bootstrap.transport {
-            McpClientTransport::Stdio(transport) => std::iter::once(transport.command.as_str())
-                .chain(transport.args.iter().map(String::as_str))
-                .collect::<Vec<_>>()
-                .join(" "),
-            McpClientTransport::Sse(transport)
-            | McpClientTransport::Http(transport)
-            | McpClientTransport::WebSocket(transport) => transport.url.clone(),
-            McpClientTransport::Sdk(transport) => transport.name.clone(),
-            McpClientTransport::ManagedProxy(transport) => transport.url.clone(),
-        })
     }
 
     fn discovery_timeout_ms(&self, server_name: &str) -> Result<u64, McpServerManagerError> {
@@ -1460,20 +1054,6 @@ impl McpServerManager {
         )
     }
 
-    fn requires_full_initialize_budget(&self, server_name: &str, initialize_timeout_ms: u64) -> bool {
-        initialize_timeout_ms > MCP_INITIALIZE_TIMEOUT_MS
-            || self
-                .servers
-                .get(server_name)
-                .is_some_and(|server| match &server.bootstrap.transport {
-                    McpClientTransport::Stdio(transport) => is_stdio_remote_bridge(transport),
-                    McpClientTransport::Sse(_)
-                    | McpClientTransport::Http(_)
-                    | McpClientTransport::WebSocket(_) => true,
-                    McpClientTransport::Sdk(_) | McpClientTransport::ManagedProxy(_) => false,
-                })
-    }
-
     fn tool_call_timeout_ms(&self, server_name: &str) -> Result<u64, McpServerManagerError> {
         let server =
             self.servers
@@ -1520,6 +1100,12 @@ impl McpServerManager {
         &mut self,
         server_name: &str,
     ) -> Result<Vec<ManagedMcpTool>, McpServerManagerError> {
+        // A server the session has used may hold what a restart would lose
+        // ([`Self::release_unused_servers`]): it is asked once, and left
+        // running when that fails.
+        if self.server_mut(server_name)?.used {
+            return self.discover_tools_for_server_once(server_name).await;
+        }
         with_reset_retry!(
             self,
             server_name,
@@ -1581,42 +1167,6 @@ impl McpServerManager {
                 id,
                 McpReadResourceParams {
                     uri: uri.to_string(),
-                },
-            ))
-        })
-        .await
-    }
-
-    async fn list_prompts_once(
-        &mut self,
-        server_name: &str,
-    ) -> Result<Vec<McpPrompt>, McpServerManagerError> {
-        self.paginated(
-            server_name,
-            "prompts/list",
-            |process, id, cursor| {
-                Box::pin(process.list_prompts(id, Some(McpListPromptsParams { cursor })))
-            },
-            |prompts, page| {
-                prompts.extend(page.prompts);
-                page.next_cursor
-            },
-        )
-        .await
-    }
-
-    async fn get_prompt_once(
-        &mut self,
-        server_name: &str,
-        prompt_name: &str,
-        arguments: Option<JsonValue>,
-    ) -> Result<McpGetPromptResult, McpServerManagerError> {
-        self.single_request(server_name, "prompts/get", |process, id| {
-            Box::pin(process.get_prompt(
-                id,
-                McpGetPromptParams {
-                    name: prompt_name.to_string(),
-                    arguments,
                 },
             ))
         })
@@ -1770,16 +1320,6 @@ impl McpServerManager {
                  the server may be returning an unbounded cursor"
             ),
         })
-    }
-
-    /// JSON-RPC `-32601` (method not found): the server simply does not
-    /// implement the capability. Consumers treat this as "no prompts", never
-    /// as a degraded server.
-    fn is_method_not_found(error: &McpServerManagerError) -> bool {
-        matches!(
-            error,
-            McpServerManagerError::JsonRpc { error, .. } if error.code == -32601
-        )
     }
 
     async fn reset_server(&mut self, server_name: &str) -> Result<(), McpServerManagerError> {

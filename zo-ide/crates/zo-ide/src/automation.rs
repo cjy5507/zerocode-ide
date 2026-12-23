@@ -59,13 +59,6 @@ impl Invocation {
         Ok(())
     }
 
-    pub fn observe_turn(&mut self, outcome: &Result<runtime::TurnSummary, String>) {
-        match outcome {
-            Ok(_) => self.observe_completed(),
-            Err(error) => self.observe_failure(error),
-        }
-    }
-
     pub(crate) fn observe_turn_outcome(
         &mut self,
         outcome: Result<(), &crate::session::stream::TurnAborted>,
@@ -196,20 +189,6 @@ mod tests {
         constrained.observe_turn_outcome(Ok(()));
         assert_eq!(constrained.failure, None);
         assert_eq!(constrained.blocked.as_deref(), Some("provider 500"));
-    }
-
-    #[test]
-    fn legacy_observe_turn_string_api_keeps_existing_contract() {
-        let mut invocation = Invocation {
-            review: true,
-            ..Default::default()
-        };
-        invocation.observe_turn(&Err("boom".into()));
-        assert_eq!(invocation.failure.as_deref(), Some("boom"));
-        assert_eq!(invocation.blocked.as_deref(), Some("boom"));
-        invocation.observe_turn(&Ok(test_summary(2)));
-        assert_eq!(invocation.failure, None);
-        assert_eq!(invocation.blocked.as_deref(), Some("boom"));
     }
 
     #[test]

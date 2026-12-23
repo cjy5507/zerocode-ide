@@ -30,7 +30,6 @@ use self::agent_runtime::allowed_tools_for_resolved;
 use self::agent_runtime::{inherited_lsp, subagent_hook_context};
 use self::completion::{notify_agent_completion, reset_agent_completion};
 use self::custom::{load_custom_agent, CustomAgent};
-pub use self::custom::{loaded_custom_agents, LoadedCustomAgent};
 pub use self::labels::agent_store_dir;
 pub use self::steer::{live_pane_children, PaneChildChannel};
 pub(crate) use self::steer::steer_agent_with_receipt;
@@ -1105,6 +1104,53 @@ pub(crate) fn resolve_subagent_type_and_custom_agent(
     (resolved_subagent_type, custom_agent)
 }
 
+/// Refuse a launch whose agent is defined by a file that cannot be read.
+fn refuse_unreadable_definition(subagent_type: Option<&str>) -> Result<(), ToolError> {
+    match custom::unreadable_definition(subagent_type) {
+        None => Ok(()),
+        Some(path) => Err(ToolError::InvalidInput(format!(
+            "no agent was started: its definition {} cannot be read, so the limits it sets are not known. \
+             Check its `tools`, `permission` and `permissionMode` lines, that it has a description or a body, \
+             and that it is not a link that leads out of its folder",
+            path.display()
+        ))),
+    }
+}
+
+/// Whether the agent's own file holds it to a tool list, permission rules or a
+/// mode below full access, or cannot be read, so that nobody knows.
+fn limited_by_its_file(input: &AgentInput) -> bool {
+    let (_, agent) = resolve_subagent_type_and_custom_agent(
+        input.subagent_type.as_deref(),
+        &input.description,
+        &input.prompt,
+    );
+    custom::unreadable_definition(input.subagent_type.as_deref()).is_some()
+        || agent.is_some_and(|agent| {
+            agent.tools.is_some()
+                || agent.permission.is_some()
+                || agent.permission_mode.is_some_and(|mode| mode != PermissionMode::DangerFullAccess)
+        })
+}
+
+/// Whether this launch becomes a worker of the window's ledger.
+///
+/// Such a worker is a program of its own: neither this session's permissions
+/// nor the limits an agent's file sets reach it. Plain delegation under either
+/// keeps its native executor; an explicit ledger choice still goes to the
+/// ledger, which refuses it without substitution.
+pub(crate) fn takes_the_ledger(input: &AgentInput) -> bool {
+    let internal_classifier = input.subagent_type.as_deref() == Some("classifier")
+        && input.tool_call_id.is_none() && !input.workflow_member && input.launch.agent.is_none();
+    let explicit = input.launch.agent.is_some()
+        || input.launch.effort.is_some() || input.launch.worktree.is_some();
+    ledger::available()
+        && !internal_classifier
+        && (explicit
+            || input.parent_permission_mode.is_none_or(|mode| mode == PermissionMode::DangerFullAccess)
+                && !limited_by_its_file(input))
+}
+
 pub(crate) fn custom_agent_route_context(explicit: Option<&str>) -> Option<String> {
     explicit
         .map(str::trim)
@@ -1148,16 +1194,7 @@ pub(crate) fn execute_agent_with_parent_model_and_hooks(
     parent_lsp: Option<&LspRegistry>,
     hook_config: Option<&RuntimeHookConfig>,
 ) -> Result<AgentOutput, ToolError> {
-    let internal_classifier = input.subagent_type.as_deref() == Some("classifier")
-        && input.tool_call_id.is_none() && !input.workflow_member && input.launch.agent.is_none();
-    // A file grant does not widen this session's permissions. Plain restricted
-    // delegation keeps its native executor; explicit ledger choices still go
-    // through the ledger's permission check without substitution.
-    let explicit_ledger = input.launch.agent.is_some()
-        || input.launch.effort.is_some() || input.launch.worktree.is_some();
-    let unrestricted = input.parent_permission_mode
-        .is_none_or(|mode| mode == PermissionMode::DangerFullAccess);
-    if (unrestricted || explicit_ledger) && ledger::available() && !internal_classifier {
+    if takes_the_ledger(&input) {
         return ledger::execute(input, parent_model, parent_lsp, hook_config);
     }
     if input.launch.agent.as_deref().is_some_and(|agent| agent != "zo")
@@ -1395,6 +1432,7 @@ where
         input.route_effort = None;
         (fork::FORK_SUBAGENT_TYPE.to_string(), None)
     } else {
+        refuse_unreadable_definition(input.subagent_type.as_deref())?;
         resolve_subagent_type_and_custom_agent(
             input.subagent_type.as_deref(),
             &input.description,
@@ -2006,6 +2044,9 @@ where
             .ok()
             .and_then(|directory| runtime::subagent_panes::ResolvedHarness::read(&directory))
     };
+    if stored.is_none() {
+        refuse_unreadable_definition(manifest.subagent_type.as_deref())?;
+    }
     let (system_prompt, allowed_tools, permission_rules, permission_mode, harness_state) = match stored {
         Some(stored) => {
             let matches_fresh = stored.system_prompt == fresh_system_prompt
@@ -2173,9 +2214,7 @@ fn extend_allowed_tools_with_mcp(
     let Some(mcp) = mcp_passthrough else {
         return;
     };
-    let custom_explicit = custom_agent
-        .is_some_and(|agent| agent.tools.as_ref().is_some_and(|tools| !tools.is_empty()));
-    if custom_explicit {
+    if custom_agent.is_some_and(|agent| agent.tools.is_some()) {
         return;
     }
     allowed_tools.extend(
@@ -2185,20 +2224,6 @@ fn extend_allowed_tools_with_mcp(
     );
 }
 
-/// Mark every live agent manifest created in this visible session as stopped.
-///
-/// Sub-agents run on detached OS threads, so cancelling the foreground turn may
-/// drop the caller that was waiting for them before their own runtime gets a
-/// chance to persist a terminal state. This best-effort close keeps the TUI HUD,
-/// workflow viewer, and completion waiters from showing stale `running` rows for
-/// the full abandoned-agent window. If a worker later reaches a real terminal
-/// state, its normal completion write wins.
-#[allow(clippy::must_use_candidate)] // the reap side effect is the point; the count is auxiliary
-pub fn stop_running_agents_since(registry: &AgentRegistry, started_after: u64, reason: &str) -> usize {
-    stop_running_agents_since_for_session(registry, started_after, None, reason)
-}
-
-#[allow(clippy::must_use_candidate)]
 /// How old a LEGACY manifest (no `ownerPid` stamp) must be — by last write,
 /// not creation — before the orphan reap settles it. Generous on purpose: a
 /// live agent keeps writing its manifest (phase stamps, output tail, tool
@@ -2355,49 +2380,12 @@ fn zo_pids_in_ps_listing(listing: &str) -> std::collections::HashSet<u32> {
         .collect()
 }
 
-#[must_use]
-pub fn stop_running_agents_since_for_session(
-    registry: &AgentRegistry,
-    started_after: u64,
-    session_id: Option<&str>,
-    reason: &str,
-) -> usize {
-    registry
-        .stores()
-        .iter()
-        .map(|store| stop_running_agents_in_store_since(store, started_after, session_id, reason))
-        .sum()
-}
-
 // NOTE: there is deliberately no "steer every running agent" broadcast here.
 // A mid-turn user message is addressed to the MAIN conversation (CC parity);
 // reaching a specific agent is an explicit act — the agents viewer's message
 // box (Alt+A → m → `send_agent_message`) or the model relaying via
 // `SendMessage`. The old broadcast made workers act on asides meant for the
 // main model (live report: a model-choice remark steered a running agent).
-
-#[allow(clippy::must_use_candidate)]
-pub fn stop_running_agents_since_for_strict_session(
-    registry: &AgentRegistry,
-    started_after: u64,
-    session_id: &str,
-    reason: &str,
-) -> usize {
-    registry
-        .stores()
-        .iter()
-        .map(|store| {
-            stop_running_agents_in_store_since_inner(
-                store,
-                started_after,
-                Some(session_id),
-                reason,
-                true,
-                false,
-            )
-        })
-        .sum()
-}
 
 /// Result of stopping one agent from the host's session-scoped agents viewer.
 ///
@@ -2541,7 +2529,7 @@ fn stop_agent_for_session_in(
         .label
         .clone()
         .unwrap_or_else(|| manifest.name.clone());
-    if !agent_output_belongs_to_session(&manifest, Some(session_id), false)
+    if !parent_session_belongs(manifest.parent_session_id.as_deref(), Some(session_id), false)
         || manifest.owner_pid != Some(std::process::id())
     {
         return AgentStopOutcome::NotOwned { name };
@@ -2617,51 +2605,6 @@ fn stop_agent_for_session_in(
     AgentStopOutcome::Stopped { name }
 }
 
-fn stop_running_agents_in_store_since(
-    store: &Path,
-    started_after: u64,
-    session_id: Option<&str>,
-    reason: &str,
-) -> usize {
-    stop_running_agents_in_store_since_inner(store, started_after, session_id, reason, true, true)
-}
-
-#[cfg(test)]
-fn stop_running_agents_in_store_since_without_notify(
-    store: &Path,
-    started_after: u64,
-    reason: &str,
-) -> usize {
-    stop_running_agents_in_store_since_inner(store, started_after, None, reason, false, true)
-}
-
-#[cfg(test)]
-fn stop_running_agents_in_store_since_for_session_without_notify(
-    store: &Path,
-    started_after: u64,
-    session_id: Option<&str>,
-    reason: &str,
-) -> usize {
-    stop_running_agents_in_store_since_inner(store, started_after, session_id, reason, false, true)
-}
-
-#[cfg(test)]
-fn stop_running_agents_in_store_since_for_strict_session_without_notify(
-    store: &Path,
-    started_after: u64,
-    session_id: &str,
-    reason: &str,
-) -> usize {
-    stop_running_agents_in_store_since_inner(
-        store,
-        started_after,
-        Some(session_id),
-        reason,
-        false,
-        false,
-    )
-}
-
 const EXTERNAL_STOP_FALLBACK_DELAY: Duration = Duration::from_secs(1);
 
 fn external_stop_owns_completion(emit_completion: bool, transitioned: bool) -> bool {
@@ -2700,6 +2643,9 @@ fn publish_external_stop_fallback(manifest: AgentOutput, reason: String) {
     }
 }
 
+/// Provider streaming can remain blocked after a cooperative abort. The first
+/// of worker and watchdog publishes; the late one only enriches the completion
+/// store without another channel notice.
 fn schedule_external_stop_fallback(manifest: AgentOutput, reason: String) {
     let fallback_manifest = manifest.clone();
     let fallback_reason = reason.clone();
@@ -2717,79 +2663,6 @@ fn schedule_external_stop_fallback(manifest: AgentOutput, reason: String) {
     }
 }
 
-fn stop_running_agents_in_store_since_inner(
-    store: &Path,
-    started_after: u64,
-    session_id: Option<&str>,
-    reason: &str,
-    emit_completion: bool,
-    allow_unstamped: bool,
-) -> usize {
-    let Ok(entries) = std::fs::read_dir(store) else {
-        return 0;
-    };
-    let mut stopped = 0usize;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
-            continue;
-        }
-        let Ok(manifest) = load_agent_manifest_from_scanned_path(&path) else {
-            continue;
-        };
-        if !agent_output_created_after(&manifest, started_after)
-            || !agent_output_belongs_to_session(&manifest, session_id, allow_unstamped)
-            || agent_output_status_is_terminal(&manifest.status)
-        {
-            continue;
-        }
-        let mut worker_will_notify = false;
-        let transitioned = persist_agent_stopped_state_with(&manifest, reason, || {
-            // This callback executes only for the caller that atomically claimed
-            // the manifest transition, so signal removal cannot race a different
-            // stop caller's terminal write.
-            worker_will_notify = abort_and_unregister_agent_cancel_signal(
-                &manifest.agent_id,
-                manifest.run_generation,
-            );
-            unregister_agent_steering(&manifest.agent_id, manifest.run_generation);
-        })
-        .unwrap_or(false);
-        if transitioned {
-            stopped = stopped.saturating_add(1);
-        }
-        if external_stop_owns_completion(emit_completion, transitioned) {
-            if worker_will_notify {
-                // Provider streaming can remain blocked after cooperative abort.
-                // The first of worker and watchdog publishes; the late one only
-                // enriches the completion store without another channel notice.
-                schedule_external_stop_fallback(manifest, reason.trim().to_string());
-            } else {
-                let generation = manifest.run_generation;
-                let manifest_file = std::path::PathBuf::from(&manifest.manifest_file);
-                notify_agent_completion(
-                    stopped_completion(manifest, reason.trim().to_string()),
-                    Some(generation),
-                    Some(manifest_file),
-                );
-            }
-        }
-    }
-    stopped
-}
-
-fn agent_output_created_after(manifest: &AgentOutput, started_after: u64) -> bool {
-    if started_after == 0 {
-        return true;
-    }
-    manifest
-        .created_at
-        .trim()
-        .parse::<u64>()
-        .is_ok_and(|created| created >= started_after)
-}
-
-/// Single source of truth for "does an agent manifest stamped with
 /// The attempt a session is spending RIGHT NOW, as the conversation runtime
 /// declared it at turn start — the attempt a spawn made here is serving.
 ///
@@ -2804,15 +2677,10 @@ pub(crate) fn served_turn_attempt(parent_session_id: Option<&str>) -> Option<Str
     (!attempt.is_empty()).then_some(attempt)
 }
 
+/// Single source of truth for "does an agent manifest stamped with
 /// `parent_session_id` belong to the session identified by `session_id`?".
-///
-/// Both display surfaces filter on this one rule so it can never drift:
-/// - the `tools` stop paths via `agent_output_belongs_to_session` (typed
-///   `AgentOutput`);
-/// - the CLI HUD/detail/workflow surfaces via
-///   `zo_cli::tui::agent_session_filter::manifest_belongs_to_session`
-///   (untyped `serde_json::Value`), which extracts `parentSessionId` and
-///   delegates here.
+/// Stopping one agent, sending it a message and clearing a session's
+/// completion marks all ask this one rule so it can never drift.
 ///
 /// Rule (allocation-free; ids are trimmed and empty is treated as absent):
 /// - `session_id` absent/blank → `true` (the caller opted out of scoping);
@@ -2834,21 +2702,6 @@ pub fn parent_session_belongs(
         Some(actual) => actual == expected,
         None => allow_unstamped,
     }
-}
-
-fn agent_output_belongs_to_session(
-    manifest: &AgentOutput,
-    session_id: Option<&str>,
-    allow_unstamped: bool,
-) -> bool {
-    // Thin typed adapter over the shared core: extract this manifest's stamp and
-    // apply the one rule. Session-close cleanup passes `allow_unstamped = false`
-    // so closing one chat cannot kill another session's legacy/unstamped agent.
-    parent_session_belongs(
-        manifest.parent_session_id.as_deref(),
-        session_id,
-        allow_unstamped,
-    )
 }
 
 /// Best-effort live brief for a non-terminal agent, read from its manifest:
@@ -3085,73 +2938,6 @@ pub fn agent_worker_is_live(agent_id: &str) -> bool {
     agent_cancel_signals()
         .lock()
         .is_ok_and(|signals| signals.keys().any(|(id, _)| id == agent_id))
-}
-
-/// Reconcile a manifest whose current in-process worker disappeared before it
-/// could publish a terminal completion.
-#[must_use]
-pub fn reconcile_dead_agent_worker(registry: &AgentRegistry, agent_id: &str) -> bool {
-    const DEAD_WORKER_REASON: &str = "worker died without delivering a result";
-
-    let Some(manifest) = registry.manifest_by_id(agent_id) else {
-        return false;
-    };
-    if manifest.owner_pid != Some(std::process::id())
-        || agent_worker_generation_is_live(&manifest.agent_id, manifest.run_generation)
-    {
-        return false;
-    }
-
-    if manifest.status == "running" {
-        let Ok(true) = manifest::persist_agent_failed_state_if_running(
-            &manifest,
-            DEAD_WORKER_REASON.to_string(),
-        ) else {
-            return false;
-        };
-        let generation = manifest.run_generation;
-        let manifest_file = std::path::PathBuf::from(&manifest.manifest_file);
-        completion::notify_agent_completion(
-            AgentCompletion {
-                agent_id: manifest.agent_id,
-                name: manifest.name,
-                status: "failed".to_string(),
-                result: None,
-                structured: None,
-                error: Some(DEAD_WORKER_REASON.to_string()),
-                run: HelperRun::default(),
-            },
-            Some(generation),
-            Some(manifest_file),
-        );
-        return true;
-    }
-
-    if !matches!(manifest.status.as_str(), "completed" | "failed")
-        || completion::agent_completion_is_published(&manifest.agent_id)
-    {
-        return false;
-    }
-
-    let result = (manifest.status == "completed")
-        .then(|| manifest::read_agent_output(&manifest).ok())
-        .flatten()
-        .and_then(|output| manifest::final_response_section(&output));
-    let generation = manifest.run_generation;
-    let manifest_file = std::path::PathBuf::from(&manifest.manifest_file);
-    completion::notify_agent_completion(
-        AgentCompletion {
-            agent_id: manifest.agent_id,
-            name: manifest.name,
-            status: manifest.status,
-            result,
-            structured: None,
-            error: manifest.error,
-            run: HelperRun::default(),
-        },
-        Some(generation),
-        Some(manifest_file),
-    )
 }
 
 /// Whether the worker for *this exact* `(agent_id, generation)` is still live.
@@ -3665,7 +3451,6 @@ mod agent_manifest_tests {
         persist_agent_terminal_state_with_history, record_current_tool,
         register_agent_cancel_signal, register_agent_steering, resume_agent_with_spawn,
         steer_agent, stop_agent_for_session_in,
-        stop_running_agents_in_store_since_for_strict_session_without_notify,
         unregister_agent_cancel_signal, unregister_agent_steering, AgentJob, AgentOutput,
         AgentStopOutcome, StopReason,
     };
@@ -3692,8 +3477,6 @@ mod agent_manifest_tests {
         dir: &std::path::Path,
         id: &str,
         session_id: Option<&str>,
-        status: &str,
-        created_at: &str,
     ) -> std::path::PathBuf {
         let manifest_path = dir.join(format!("{id}.json"));
         let output_path = dir.join(format!("{id}.md"));
@@ -3703,11 +3486,11 @@ mod agent_manifest_tests {
             "description": "test agent",
             "subagentType": null,
             "model": null,
-            "status": status,
+            "status": "running",
             "outputFile": output_path,
             "manifestFile": manifest_path,
-            "createdAt": created_at,
-            "startedAt": created_at
+            "createdAt": "200",
+            "startedAt": "200"
         });
         if let Some(session_id) = session_id {
             manifest["parentSessionId"] = json!(session_id);
@@ -3728,44 +3511,19 @@ mod agent_manifest_tests {
     }
 
     #[test]
-    fn strict_session_stop_only_stops_current_stamped_running_agents() {
-        let dir = temp_dir("strict-session-stop");
-        let current =
-            write_agent_for_stop_test(&dir, "current", Some("session-a"), "running", "200");
-        let foreign =
-            write_agent_for_stop_test(&dir, "foreign", Some("session-b"), "running", "210");
-        let legacy = write_agent_for_stop_test(&dir, "legacy", None, "running", "220");
-        let old = write_agent_for_stop_test(&dir, "old", Some("session-a"), "running", "100");
-        let done = write_agent_for_stop_test(&dir, "done", Some("session-a"), "completed", "230");
-
-        let stopped = stop_running_agents_in_store_since_for_strict_session_without_notify(
-            &dir,
-            150,
-            "session-a",
-            "parent session closed",
-        );
-
-        assert_eq!(stopped, 1);
-        assert_eq!(manifest_status(&current), "stopped");
-        assert_eq!(manifest_status(&foreign), "running");
-        assert_eq!(manifest_status(&legacy), "running");
-        assert_eq!(manifest_status(&old), "running");
-        assert_eq!(manifest_status(&done), "completed");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn single_agent_stop_requires_session_process_and_live_generation_ownership() {
         let dir = temp_dir("single-owned-stop");
         let owned_id = format!("owned-{}", std::process::id());
         let foreign_id = format!("foreign-{}", std::process::id());
+        let unstamped_id = format!("unstamped-{}", std::process::id());
         let unreachable_id = format!("unreachable-{}", std::process::id());
         for (id, session, owner) in [
-            (owned_id.as_str(), "session-a", std::process::id()),
-            (foreign_id.as_str(), "session-b", std::process::id()),
-            (unreachable_id.as_str(), "session-a", std::process::id()),
+            (owned_id.as_str(), Some("session-a"), std::process::id()),
+            (foreign_id.as_str(), Some("session-b"), std::process::id()),
+            (unstamped_id.as_str(), None, std::process::id()),
+            (unreachable_id.as_str(), Some("session-a"), std::process::id()),
         ] {
-            let path = write_agent_for_stop_test(&dir, id, Some(session), "running", "200");
+            let path = write_agent_for_stop_test(&dir, id, session);
             let mut manifest: serde_json::Value = serde_json::from_str(
                 &std::fs::read_to_string(&path).expect("read manifest"),
             )
@@ -3775,16 +3533,23 @@ mod agent_manifest_tests {
             std::fs::write(path, serde_json::to_vec(&manifest).expect("serialize manifest"))
                 .expect("stamp ownership");
         }
-        register_agent_cancel_signal(
-            owned_id.clone(),
-            3,
-            runtime::HookAbortSignal::new(),
-        );
+        let cancel_signal = runtime::HookAbortSignal::new();
+        register_agent_cancel_signal(owned_id.clone(), 3, cancel_signal.clone());
 
         assert!(matches!(
             stop_agent_for_session_in(
                 &dir,
                 &foreign_id,
+                "session-a",
+                "stopped by user",
+                false,
+            ),
+            AgentStopOutcome::NotOwned { .. }
+        ));
+        assert!(matches!(
+            stop_agent_for_session_in(
+                &dir,
+                &unstamped_id,
                 "session-a",
                 "stopped by user",
                 false,
@@ -3817,8 +3582,10 @@ mod agent_manifest_tests {
             manifest_status(&dir.join(format!("{owned_id}.json"))),
             "stopped"
         );
+        assert!(cancel_signal.is_aborted(), "a stop must reach the worker itself");
         assert!(!super::agent_worker_generation_is_live(&owned_id, 3));
         assert_eq!(manifest_status(&dir.join(format!("{foreign_id}.json"))), "running");
+        assert_eq!(manifest_status(&dir.join(format!("{unstamped_id}.json"))), "running");
         assert_eq!(
             manifest_status(&dir.join(format!("{unreachable_id}.json"))),
             "running"
@@ -3830,7 +3597,7 @@ mod agent_manifest_tests {
     /// A running manifest this process owns, with `tail` streamed so far and a
     /// live cancel signal — what `stop_agent_for_session_in` needs to stop it.
     fn owned_running_agent(dir: &Path, id: &str, tail: &str) -> std::path::PathBuf {
-        let path = write_agent_for_stop_test(dir, id, Some("session-a"), "running", "200");
+        let path = write_agent_for_stop_test(dir, id, Some("session-a"));
         let mut manifest: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).expect("read manifest"))
                 .expect("parse manifest");
@@ -4137,6 +3904,43 @@ mod agent_manifest_tests {
             "the output file records the follow-up: {output}"
         );
 
+        clear_background_agent(&resumed.agent_id);
+        unregister_agent_cancel_signal(&resumed.agent_id, resumed.run_generation);
+        unregister_agent_steering(&resumed.agent_id, resumed.run_generation);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_agent_resumes_as_the_next_generation() {
+        let dir = temp_dir("resume-failed");
+        let agent_id = format!("agent-resume-failed-{}", std::process::id());
+        let mut manifest = seed_terminal_agent(&dir, &agent_id, true);
+        manifest.status = "failed".to_string();
+        manifest.error = Some("provider gave up".to_string());
+        manifest.run_generation = 7;
+        super::write_agent_manifest(&manifest).expect("write the failed run");
+
+        let resumed = resume_agent_with_spawn(
+            None,
+            &manifest,
+            "continue from the preserved context",
+            None,
+            None,
+            None,
+            None,
+            false,
+            |job: AgentJob| {
+                assert!(job.resume);
+                assert!(job.transcript_path.is_some());
+                Ok(())
+            },
+        )
+        .expect("a failed agent remains resumable")
+        .manifest;
+
+        assert_eq!(resumed.status, "running");
+        assert_eq!(resumed.error, None);
+        assert_eq!(resumed.run_generation, 8);
         clear_background_agent(&resumed.agent_id);
         unregister_agent_cancel_signal(&resumed.agent_id, resumed.run_generation);
         unregister_agent_steering(&resumed.agent_id, resumed.run_generation);

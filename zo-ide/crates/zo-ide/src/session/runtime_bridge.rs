@@ -137,7 +137,11 @@ pub fn build_message_request(
     // history behind it. A bounded PLAN/VERIFY leg still may not delegate — that
     // rule is enforced at authorize time by `DEEP_LEG_DELEGATION_TOOLS`, which
     // costs a refused call instead of a cold prefix.
-    let mut tools = enable_tools.then(|| filter_tool_specs(tool_registry, allowed_tools));
+    // A list that leaves nothing is sent as none: beside an empty one a provider
+    // may refuse `tool_choice`.
+    let mut tools = enable_tools
+        .then(|| filter_tool_specs(tool_registry, allowed_tools))
+        .filter(|tools| !tools.is_empty());
     if let Some(definition) = crate::autonomy::wakeup::tool_definition_if_active() {
         tools.get_or_insert_with(Vec::new).push(definition);
     }
@@ -227,8 +231,8 @@ pub fn build_message_request(
             let joined = request.system_prompt.join("\n\n");
             split_system_with_identity(&joined)
         }),
+        tool_choice: (enable_tools && tools.is_some()).then_some(ToolChoice::Auto),
         tools,
-        tool_choice: enable_tools.then_some(ToolChoice::Auto),
         stream: true,
         thinking,
         output_config: None,
@@ -400,6 +404,12 @@ pub struct LiveAsyncApiClient {
     /// Live active-effort observer pushed right after each wire request is
     /// built (t-smart-effort-display).
     active_effort_tx: Option<tokio::sync::watch::Sender<Option<api::EffortLevel>>>,
+    /// The session what every answer cost is written under; `None` writes
+    /// nothing.
+    cost_session: Option<String>,
+    /// Whether these requests run beside the turn's own
+    /// ([`AsyncApiClient::beside_turn`]).
+    beside_turn: bool,
 }
 
 impl LiveAsyncApiClient {
@@ -432,6 +442,29 @@ impl LiveAsyncApiClient {
             login_look_every: api::CLAUDE_LOGIN_LOOK_EVERY,
             attendance: None,
             active_effort_tx: None,
+            cost_session: None,
+            beside_turn: false,
+        }
+    }
+
+    /// Write what every answer cost under `session_id`.
+    #[must_use]
+    pub(crate) fn with_cost_session(mut self, session_id: &str) -> Self {
+        self.cost_session = Some(session_id.to_string());
+        self
+    }
+
+    /// Write what an answer to `request` cost. Anthropic's client writes its
+    /// own rows; no other provider's does.
+    fn record_cost(&self, request: &MessageRequest, events: &mut Vec<AssistantEvent>) {
+        let Some(session_id) = self.cost_session.as_deref() else {
+            return;
+        };
+        let provider = self.client.provider_kind();
+        if self.beside_turn {
+            runtime::record_non_anthropic_usage_beside_turn(session_id, provider, request, events);
+        } else {
+            runtime::record_non_anthropic_prompt_cache_usage(session_id, provider, request, events);
         }
     }
 
@@ -614,10 +647,12 @@ impl AsyncApiClient for LiveAsyncApiClient {
 
             let source = HttpSource::new(stream);
 
-            let outputs = AnthropicStream::parse_source_with_events(source, render_tx, ids)
+            let mut events = AnthropicStream::parse_source_with_events(source, render_tx, ids)
                 .await
-                .map_err(|err| RuntimeBridgeError::from_stream_error(&err))?;
-            Ok(outputs.events)
+                .map_err(|err| RuntimeBridgeError::from_stream_error(&err))?
+                .events;
+            self.record_cost(&wire, &mut events);
+            Ok(events)
         })
     }
 
@@ -633,6 +668,7 @@ impl AsyncApiClient for LiveAsyncApiClient {
             client: self.client.beside_turn()?,
             attendance: Some(runtime::Attendance::Unattended),
             active_effort_tx: None,
+            beside_turn: true,
             ..self.clone()
         }))
     }
@@ -1778,13 +1814,50 @@ pub(in crate::session) mod tests {
         }
     }
 
+    /// One request as the endpoint heard it: the headers, then as much body as
+    /// they announce.
+    async fn one_request(socket: &mut tokio::net::TcpStream) -> String {
+        use tokio::io::AsyncReadExt;
+        let mut request = Vec::new();
+        let mut chunk = [0_u8; 8192];
+        while let Ok(read) = socket.read(&mut chunk).await {
+            if read == 0 {
+                break;
+            }
+            request.extend_from_slice(&chunk[..read]);
+            let text = String::from_utf8_lossy(&request).to_string();
+            if let Some(end) = text.find("\r\n\r\n") {
+                let length = text[..end]
+                    .lines()
+                    .find_map(|line| {
+                        line.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .and_then(|value| value.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                if request.len() >= end + 4 + length {
+                    break;
+                }
+            }
+        }
+        String::from_utf8_lossy(&request).to_string()
+    }
+
+    /// `body` as a whole streamed answer.
+    fn streamed(body: &str) -> String {
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
     /// An endpoint that answers only the login it was told to expect: a
     /// request without it gets the 401 a revoked or expired login gets, one
     /// with it a short streamed answer. Every authorization it saw is kept.
     /// (The mock API answers without any login — the client lets a loopback
     /// endpoint go unauthenticated — so it cannot stand in for a refusal.)
     async fn a_login_gate(expected: &'static str) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncWriteExt;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind the gate");
@@ -1793,30 +1866,7 @@ pub(in crate::session) mod tests {
         let heard = Arc::clone(&seen);
         tokio::spawn(async move {
             while let Ok((mut socket, _)) = listener.accept().await {
-                let mut request = Vec::new();
-                let mut chunk = [0_u8; 8192];
-                // Headers, then as much body as they announce.
-                while let Ok(read) = socket.read(&mut chunk).await {
-                    if read == 0 {
-                        break;
-                    }
-                    request.extend_from_slice(&chunk[..read]);
-                    let text = String::from_utf8_lossy(&request).to_string();
-                    if let Some(end) = text.find("\r\n\r\n") {
-                        let length = text[..end]
-                            .lines()
-                            .find_map(|line| {
-                                line.to_ascii_lowercase()
-                                    .strip_prefix("content-length:")
-                                    .and_then(|value| value.trim().parse::<usize>().ok())
-                            })
-                            .unwrap_or(0);
-                        if request.len() >= end + 4 + length {
-                            break;
-                        }
-                    }
-                }
-                let text = String::from_utf8_lossy(&request).to_string();
+                let text = one_request(&mut socket).await;
                 let authorization = text
                     .lines()
                     .find_map(|line| {
@@ -1826,18 +1876,14 @@ pub(in crate::session) mod tests {
                     .unwrap_or_default();
                 heard.lock().expect("seen").push(authorization.clone());
                 let reply = if authorization == format!("Bearer {expected}") {
-                    let body = concat!(
+                    streamed(concat!(
                         "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_gate\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":1,\"output_tokens\":0}}}\n\n",
                         "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
                         "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"back\"}}\n\n",
                         "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
                         "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}\n\n",
                         "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
-                    );
-                    format!(
-                        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                        body.len()
-                    )
+                    ))
                 } else {
                     let body = r#"{"type":"error","error":{"type":"authentication_error","message":"OAuth token has expired"}}"#;
                     format!(
@@ -1922,7 +1968,12 @@ pub(in crate::session) mod tests {
         );
         live.login_look_every = std::time::Duration::from_millis(20);
         live.attendance = Some(attendance);
-        let request = ApiRequest {
+        (live, go_on(), seen)
+    }
+
+    /// A turn's shortest request.
+    fn go_on() -> ApiRequest {
+        ApiRequest {
             system_prompt: Arc::from(Vec::<String>::new()),
             wire_reminders: Arc::from(Vec::<String>::new()),
             messages: Arc::new(vec![runtime::ConversationMessage::user_text("go on")]),
@@ -1933,8 +1984,70 @@ pub(in crate::session) mod tests {
             model_override: None,
             picture_cap: None,
             compaction_summary: false,
-        };
-        (live, request, seen)
+        }
+    }
+
+    /// Only the Claude client writes down what its answers cost. An answer of
+    /// any other provider leaves its row here, under the session the live
+    /// client was given: what it read from the provider's cache apart from the
+    /// rest, and whether it ran beside the turn. Without a session nothing is
+    /// written.
+    #[test]
+    fn an_answer_of_another_provider_leaves_what_it_cost_in_the_ledger() {
+        use tokio::io::AsyncWriteExt;
+        let _lock = crate::test_env_lock();
+        let _world = NoLoginAnywhere::new();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        runtime.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind the endpoint");
+            let base_url = format!("http://{}/v1", listener.local_addr().expect("addr"));
+            tokio::spawn(async move {
+                while let Ok((mut socket, _)) = listener.accept().await {
+                    one_request(&mut socket).await;
+                    let reply = streamed(concat!(
+                        "data: {\"id\":\"c1\",\"model\":\"gpt-5.5\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"done\"},\"finish_reason\":null}]}\n\n",
+                        "data: {\"id\":\"c1\",\"model\":\"gpt-5.5\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1200,\"completion_tokens\":5,\"prompt_tokens_details\":{\"cached_tokens\":1000}}}\n\n",
+                        "data: [DONE]\n\n",
+                    ));
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                }
+            });
+            let client = api::OpenAiCompatClient::new("a-key", api::OpenAiCompatConfig::openai())
+                .with_base_url(base_url);
+            let unnamed = LiveAsyncApiClient::new(
+                ProviderClient::OpenAi(client),
+                "gpt-5.5".to_string(),
+                AuthRoute::Auto,
+                false,
+                None,
+                GlobalToolRegistry::builtin(),
+                None,
+                None,
+                None,
+            );
+            let turn = unnamed.clone().with_cost_session("cost-rows");
+            let mut beside = turn.clone();
+            beside.beside_turn = true;
+            for live in [&turn, &beside, &unnamed] {
+                let (render_tx, _render_rx) = mpsc::channel(256);
+                live.stream_async(go_on(), render_tx, BlockId(1))
+                    .await
+                    .expect("the endpoint answers");
+            }
+
+            let rows = api::read_request_ledger(&api::PromptCachePaths::for_session("cost-rows").requests_path);
+            let costs: Vec<_> = rows
+                .iter()
+                .map(|row| (row.beside_turn, row.input_uncached, row.cache_read, row.output))
+                .collect();
+            assert_eq!(costs, vec![(false, 200, 1_000, 5), (true, 200, 1_000, 5)]);
+        });
     }
 
     /// The system rows a request rendered.

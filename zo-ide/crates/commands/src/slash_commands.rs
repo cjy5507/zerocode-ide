@@ -92,7 +92,6 @@ pub enum LoopCommand {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DurationSpec {
-    pub raw: String,
     pub duration: Duration,
 }
 
@@ -548,10 +547,7 @@ fn parse_duration_spec(value: &str) -> Result<DurationSpec, SlashCommandParseErr
             LOOP_USAGE,
         ));
     }
-    Ok(DurationSpec {
-        raw: value.to_string(),
-        duration,
-    })
+    Ok(DurationSpec { duration })
 }
 
 fn parse_duration(value: &str) -> Option<Duration> {

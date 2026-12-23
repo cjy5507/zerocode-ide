@@ -2238,7 +2238,7 @@ fn parse_sse_frame_tolerates_chunks_without_an_id() {
         .expect("frame yields a chunk");
     assert!(parsed.id.is_none());
 
-    let mut state = StreamState::new("kimi-k3".to_string(), OpenAiCompatConfig::openai());
+    let mut state = StreamState::new("kimi-k3".to_string());
     let events = state.ingest_chunk(parsed).expect("chunk ingests");
     assert!(
         events.iter().any(|event| matches!(
@@ -2558,46 +2558,54 @@ fn request_translation_flattens_tool_results_without_dropping_order() {
     );
 }
 
+/// A compatible server says what it read from its cache in
+/// `prompt_tokens_details.cached_tokens`, as a part of the prompt it counted.
+/// That part is taken off the rest, streamed and at once; one that says nothing
+/// about its cache, or says it with a `null`, read nothing from it.
 #[test]
-fn normalize_response_reports_cache_only_when_provider_supports_it() {
+fn what_a_server_read_from_its_cache_is_counted_apart_from_the_rest() {
     use super::{ChatCompletionResponse, normalize_response};
 
-    let raw = json!({
-        "id": "resp_1",
-        "model": "gpt-5.6-sol",
-        "choices": [{
-            "message": { "role": "assistant", "content": "hi", "tool_calls": [] },
-            "finish_reason": "stop"
-        }],
-        "usage": {
-            "prompt_tokens": 100,
-            "completion_tokens": 20,
-            "prompt_tokens_details": { "cached_tokens": 40 }
+    for (said, uncached, cached) in [
+        (json!({"prompt_tokens_details": {"cached_tokens": 40}}), 60, 40),
+        (json!({"prompt_tokens_details": {"cached_tokens": 100}}), 0, 100),
+        (json!({"prompt_tokens_details": {"cached_tokens": 140}}), 0, 100),
+        (json!({"prompt_tokens_details": {"cached_tokens": null}}), 100, 0),
+        (json!({"prompt_tokens_details": {}}), 100, 0),
+        (json!({"prompt_tokens_details": null}), 100, 0),
+        (json!({}), 100, 0),
+    ] {
+        let mut usage = json!({"prompt_tokens": 100, "completion_tokens": 20});
+        usage
+            .as_object_mut()
+            .expect("an object")
+            .extend(said.as_object().expect("an object").clone());
+        let response: ChatCompletionResponse = serde_json::from_value(json!({
+            "id": "resp_1",
+            "model": "served-here",
+            "choices": [{
+                "message": { "role": "assistant", "content": "hi", "tool_calls": [] },
+                "finish_reason": "stop"
+            }],
+            "usage": usage,
+        }))
+        .expect("valid response");
+        let at_once = normalize_response("served-here", response).expect("normalizes").usage;
+
+        let mut state = StreamState::new("served-here".to_string());
+        let chunk: ChatCompletionChunk =
+            serde_json::from_value(json!({"id": "c1", "choices": [], "usage": usage})).expect("valid chunk");
+        state.ingest_chunk(chunk).expect("chunk ingests");
+
+        for counted in [at_once, state.usage.expect("the usage of the stream")] {
+            assert_eq!(
+                (counted.input_tokens, counted.cache_read_input_tokens, counted.output_tokens),
+                (uncached, cached, 20),
+                "{said}"
+            );
+            assert_eq!(counted.total_tokens(), 120, "{said}");
         }
-    });
-
-    // OpenAI reports prompt-cache hits as `prompt_tokens_details.cached_tokens`;
-    // surface that real figure instead of making the HUD look like cache missed.
-    let response: ChatCompletionResponse =
-        serde_json::from_value(raw.clone()).expect("valid response");
-    let normalized =
-        normalize_response("gpt-5.6-sol", response, OpenAiCompatConfig::openai()).expect("normalizes");
-    assert_eq!(normalized.usage.input_tokens, 60);
-    assert_eq!(normalized.usage.output_tokens, 20);
-    assert_eq!(normalized.usage.cache_read_input_tokens, 40);
-    assert_eq!(normalized.usage.total_tokens(), 120);
-
-    // Providers that do not opt into cache reporting still avoid fabricating
-    // cache hits from OpenAI-shaped but unsupported payloads.
-    let cache_unaware = OpenAiCompatConfig {
-        supports_cache_tokens: false,
-        ..OpenAiCompatConfig::openai()
-    };
-    let response: ChatCompletionResponse = serde_json::from_value(raw).expect("valid response");
-    let normalized = normalize_response("gpt-5.6-sol", response, cache_unaware).expect("normalizes");
-    assert_eq!(normalized.usage.input_tokens, 100);
-    assert_eq!(normalized.usage.cache_read_input_tokens, 0);
-    assert_eq!(normalized.usage.total_tokens(), 120);
+    }
 }
 
 #[test]
@@ -2605,7 +2613,7 @@ fn reasoning_content_streams_as_thinking_then_settles_before_answer() {
     // DeepSeek-reasoner streams `reasoning_content` ahead of `content`. It must
     // surface as a Thinking block that settles (closes) the instant the answer
     // begins — never lingering open above live prose.
-    let mut state = StreamState::new("deepseek-reasoner".to_string(), OpenAiCompatConfig::openai());
+    let mut state = StreamState::new("deepseek-reasoner".to_string());
 
     let reasoning_chunk: ChatCompletionChunk = serde_json::from_value(json!({
         "id": "c1",
@@ -2687,7 +2695,7 @@ fn reasoning_content_streams_as_thinking_then_settles_before_answer() {
 fn plain_content_stream_emits_no_thinking_block() {
     // A non-reasoning provider (gpt-compat / grok) sends no `reasoning_content`,
     // so nothing changes: no Thinking block, just the answer text.
-    let mut state = StreamState::new("gpt-4o".to_string(), OpenAiCompatConfig::openai());
+    let mut state = StreamState::new("gpt-4o".to_string());
     let chunk: ChatCompletionChunk = serde_json::from_value(json!({
         "id": "c1",
         "choices": [{ "delta": { "content": "hi" } }]

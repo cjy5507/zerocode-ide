@@ -893,8 +893,7 @@ fn reasoning_effort_tiers() {
 fn terminal_stream_recovery_deliberately_deescalates_ultra() {
     let mut req = request_with_model("gpt-5.6-sol", None);
     req.effort = Some(crate::types::EffortLevel::Ultra);
-    let recovered = deescalated_recovery_request(&req);
-    assert!(!recovered.stream);
+    let recovered = deescalated_recovery_request(&req).expect("ultra has a lower effort");
     assert_eq!(recovered.effort, Some(crate::types::EffortLevel::High));
     assert!(recovered.thinking.is_none());
 }
@@ -906,7 +905,7 @@ fn terminal_stream_recovery_clears_the_band_ceiling_so_it_cannot_re_escalate() {
     // would run `resolve_effort_band` again and could re-escalate a heavy
     // turn right back past the deliberate de-escalation.
     let req = banded_request("gpt-5.6-sol", "please refactor this module");
-    let recovered = deescalated_recovery_request(&req);
+    let recovered = deescalated_recovery_request(&req).expect("a band has a lower effort");
     assert_eq!(recovered.effort, Some(crate::types::EffortLevel::High));
     assert_eq!(recovered.effort_band_ceiling, None);
     let body = build_responses_request(&recovered, "i", false);
@@ -2057,7 +2056,7 @@ fn startup_reasoning_extends_deadline_exactly_once() {
 }
 
 #[test]
-fn terminal_failure_recovery_request_disables_stream_and_deescalates_xhigh() {
+fn terminal_failure_recovery_request_deescalates_xhigh() {
     let request = MessageRequest {
         model: "gpt-5.5".into(),
         messages: vec![InputMessage::user_text("hi")],
@@ -2067,30 +2066,51 @@ fn terminal_failure_recovery_request_disables_stream_and_deescalates_xhigh() {
         ..request(vec![], None, None)
     };
 
-    let recovered = super::deescalated_recovery_request(&request);
+    let recovered = deescalated_recovery_request(&request).expect("xhigh has a lower effort");
 
-    assert!(!recovered.stream);
     assert_eq!(recovered.effort, Some(EffortLevel::High));
     assert!(recovered.thinking.is_none());
     assert!(recovered.output_config.is_none());
 }
 
+/// Only a request above `high` has a lower effort for the last try to ask at.
+/// The model's own choice, `high` and below, and `gpt-5.6-luna` at its floor have
+/// the restarts.
 #[test]
-fn terminal_failure_recovery_request_preserves_auto_effort() {
-    let request = MessageRequest {
-        model: "gpt-5.5".into(),
-        messages: vec![InputMessage::user_text("hi")],
-        effort: None,
-        stream: true,
-        ..request(vec![], None, None)
-    };
+fn a_request_at_high_effort_or_below_has_no_lower_effort_to_ask_at() {
+    for (model, effort) in [
+        ("gpt-5.5", None),
+        ("gpt-5.5", Some(EffortLevel::Low)),
+        ("gpt-5.5", Some(EffortLevel::Medium)),
+        ("gpt-5.5", Some(EffortLevel::High)),
+        ("gpt-5.6-luna", Some(EffortLevel::Xhigh)),
+    ] {
+        let mut request = request_with_model(model, None);
+        request.effort = effort;
+        assert!(deescalated_recovery_request(&request).is_none(), "{model} {effort:?}");
+    }
+}
 
-    let recovered = super::deescalated_recovery_request(&request);
-
-    assert!(!recovered.stream);
-    assert_eq!(recovered.effort, None);
-    assert!(recovered.thinking.is_none());
-    assert!(recovered.output_config.is_none());
+/// The notice of the last try names the effort that goes out, the floor of
+/// `gpt-5.6-luna` and the step down of an empty turn's retry included.
+#[test]
+fn the_last_try_names_the_effort_that_goes_out() {
+    let mut after_an_empty_turn = request_with_model("gpt-5.6-sol", None);
+    after_an_empty_turn.system = Some(vec![SystemBlock::Text {
+        text: format!("{} answer now", super::EMPTY_RETRY_REMINDER_MARKER),
+        cache_control: None,
+    }]);
+    for (mut request, effort) in [
+        (request_with_model("gpt-5.6-sol", None), "high"),
+        (request_with_model("gpt-5.6-luna", None), "xhigh"),
+        (after_an_empty_turn, "medium"),
+    ] {
+        request.effort = Some(EffortLevel::Max);
+        let last = deescalated_recovery_request(&request).expect("max has a lower effort");
+        let body = build_responses_request(&last, "i", true);
+        assert_eq!(body["reasoning"]["effort"], json!(effort));
+        assert_eq!(super::last_try_label(&last), format!("no reason given; last try at {effort} effort"));
+    }
 }
 
 #[test]
@@ -2795,7 +2815,7 @@ async fn read_http_request(socket: &mut tokio::net::TcpStream) -> String {
 
 /// Serve one scripted SSE body per successive connection, recording every
 /// request body. `None` drops the connection unanswered — the shape a refused
-/// request takes, and what makes the de-escalated recovery fail.
+/// request takes.
 async fn scripted_responses_backend(
     listener: tokio::net::TcpListener,
     script: Vec<Option<&'static str>>,
@@ -2835,6 +2855,23 @@ async fn drive_scripted_turn(
     messages: Vec<InputMessage>,
     script: Vec<Option<&'static str>>,
 ) -> (Vec<StreamEvent>, Option<ApiError>, Vec<String>) {
+    let request = MessageRequest {
+        messages,
+        ..request(vec![], None, None)
+    };
+    // No restarts: the connection sequence is then exactly the initial stream
+    // and any shed retry.
+    drive_scripted_request(&request, 0, script, &SceneNotices::default()).await
+}
+
+/// [`drive_scripted_turn`] for a request and a number of restarts of the
+/// caller's, keeping the notices the stream raised in `notices`.
+async fn drive_scripted_request(
+    request: &MessageRequest,
+    restarts: u32,
+    script: Vec<Option<&'static str>>,
+    notices: &SceneNotices,
+) -> (Vec<StreamEvent>, Option<ApiError>, Vec<String>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -2844,20 +2881,19 @@ async fn drive_scripted_turn(
         bodies.clone(),
     ));
 
-    // No restarts: the connection sequence is then exactly the initial stream,
-    // the de-escalated one-shot recovery, and any shed retry.
     let client = super::ChatGptBackendClient::new("token", None)
         .with_base_url(format!("http://{addr}"))
         .with_retry_policy(
-            0,
+            restarts,
             std::time::Duration::from_millis(1),
             std::time::Duration::from_millis(1),
         );
-    let request = MessageRequest {
-        messages,
-        ..request(vec![], None, None)
-    };
-    let mut stream = client.stream_message(&request).await.expect("open stream");
+    let sink = notices.clone();
+    let mut stream = client
+        .stream_message(request)
+        .await
+        .expect("open stream")
+        .with_retry_notice_callback(move |notice| sink.lock().unwrap().push(notice));
 
     let mut events = Vec::new();
     let failure = loop {
@@ -2913,8 +2949,7 @@ fn screenshot_tool_result(bytes: usize) -> InputMessage {
 }
 
 /// Reproduction of the reported browser/MCP screenshot failure, end to end: the
-/// backend refuses with `"error": null`, the de-escalated recovery re-sends the
-/// same bytes and is refused too, and the ladder is spent.
+/// backend refuses with `"error": null` and the ladder is spent.
 ///
 /// Every attempt so far carried the identical payload, so the turn may not die
 /// there: the accumulated screenshot is shed once and the retry — the first
@@ -2927,7 +2962,6 @@ async fn image_heavy_refusal_sheds_the_screenshot_and_recovers() {
         vec![screenshot_tool_result(1_200_000)],
         vec![
             Some(UNATTRIBUTED_FAILURE_FRAME),
-            None,
             Some(SHED_RECOVERY_FRAMES),
         ],
     )
@@ -2939,19 +2973,19 @@ async fn image_heavy_refusal_sheds_the_screenshot_and_recovers() {
         "recovered text was not surfaced: {events:?}"
     );
 
-    assert_eq!(bodies.len(), 3, "initial stream, recovery, then the shed retry");
+    assert_eq!(bodies.len(), 2, "initial stream, then the shed retry");
     assert!(
         bodies[0].contains("SHEDMARKER"),
         "the first request must carry the screenshot"
     );
     assert!(
-        !bodies[2].contains("SHEDMARKER"),
+        !bodies[1].contains("SHEDMARKER"),
         "the shed retry must carry none of the image bytes"
     );
     assert!(
-        bodies[2].contains("[image image/png]"),
+        bodies[1].contains("[image image/png]"),
         "the shed retry must keep the placeholder: {}",
-        &bodies[2][..bodies[2].len().min(2000)]
+        &bodies[1][..bodies[1].len().min(2000)]
     );
 }
 
@@ -2983,7 +3017,6 @@ async fn screenshot_beside_bigger_snapshot_text_is_still_shed() {
         vec![screenshot_tool_result(1_200_000), snapshot_text],
         vec![
             Some(UNATTRIBUTED_FAILURE_FRAME),
-            None,
             Some(SHED_RECOVERY_FRAMES),
         ],
     )
@@ -2994,13 +3027,13 @@ async fn screenshot_beside_bigger_snapshot_text_is_still_shed() {
         "a text-heavy browser session must still get its shed retry: {failure:?}"
     );
     assert!(surfaced_text(&events, "recovered after shed"), "{events:?}");
-    assert_eq!(bodies.len(), 3, "the shed retry must be spent");
+    assert_eq!(bodies.len(), 2, "the shed retry must be spent");
     assert!(
-        !bodies[2].contains("SHEDMARKER"),
+        !bodies[1].contains("SHEDMARKER"),
         "the shed retry must carry none of the image bytes"
     );
     assert!(
-        bodies[2].contains("a11y-node"),
+        bodies[1].contains("a11y-node"),
         "only the pixels are shed; the text artifact stays"
     );
 }
@@ -3013,7 +3046,7 @@ async fn screenshot_beside_bigger_snapshot_text_is_still_shed() {
 async fn small_image_refusal_is_not_shed() {
     let (_events, failure, bodies) = drive_scripted_turn(
         vec![screenshot_tool_result(64)],
-        vec![Some(UNATTRIBUTED_FAILURE_FRAME), None, Some(SHED_RECOVERY_FRAMES)],
+        vec![Some(UNATTRIBUTED_FAILURE_FRAME), Some(SHED_RECOVERY_FRAMES)],
     )
     .await;
 
@@ -3024,7 +3057,7 @@ async fn small_image_refusal_is_not_shed() {
         crate::error::ProviderErrorClass::Transient,
         "classification must be untouched: {error}"
     );
-    assert_eq!(bodies.len(), 2, "no shed retry may be spent: {bodies:?}");
+    assert_eq!(bodies.len(), 1, "no shed retry may be spent: {bodies:?}");
 }
 
 /// A text-only turn has nothing to shed, so the refusal surfaces unchanged.
@@ -3032,7 +3065,7 @@ async fn small_image_refusal_is_not_shed() {
 async fn text_only_refusal_is_not_shed() {
     let (_events, failure, bodies) = drive_scripted_turn(
         vec![InputMessage::user_text("hi")],
-        vec![Some(UNATTRIBUTED_FAILURE_FRAME), None, Some(SHED_RECOVERY_FRAMES)],
+        vec![Some(UNATTRIBUTED_FAILURE_FRAME), Some(SHED_RECOVERY_FRAMES)],
     )
     .await;
 
@@ -3043,7 +3076,7 @@ async fn text_only_refusal_is_not_shed() {
         crate::error::ProviderErrorClass::Transient,
         "{error}"
     );
-    assert_eq!(bodies.len(), 2, "no shed retry may be spent: {bodies:?}");
+    assert_eq!(bodies.len(), 1, "no shed retry may be spent: {bodies:?}");
 }
 
 /// One transport chunk can carry visible text AND the terminal failure frame.
@@ -3052,8 +3085,8 @@ async fn text_only_refusal_is_not_shed() {
 /// produced must reach the caller — it is valid output, and swallowing it is a
 /// silent loss. It must be delivered exactly once, never re-sent behind a
 /// recovered response. And because it crossed the commit boundary on its way
-/// out, the turn may not be replayed afterwards: no shed, no restart, no
-/// non-streaming recovery, so the backend is contacted exactly once.
+/// out, the turn may not be replayed afterwards: no shed, no restart, no last
+/// try at a lower effort, so the backend is contacted exactly once.
 #[tokio::test]
 async fn same_chunk_text_and_failure_surfaces_text_then_the_error() {
     const COMMITTED_THEN_FAILED: &str = concat!(
@@ -3102,9 +3135,7 @@ async fn shed_retry_failure_surfaces_the_original_error_once() {
         vec![screenshot_tool_result(1_200_000)],
         vec![
             Some(UNATTRIBUTED_FAILURE_FRAME),
-            None,
             Some(UNATTRIBUTED_FAILURE_FRAME),
-            None,
             Some(SHED_RECOVERY_FRAMES),
         ],
     )
@@ -3112,91 +3143,83 @@ async fn shed_retry_failure_surfaces_the_original_error_once() {
 
     let error = failure.expect("a twice-refused turn must surface");
     assert!(matches!(error, ApiError::RetriesExhausted { .. }), "{error}");
-    assert_eq!(
-        bodies.len(),
-        4,
-        "exactly one shed retry (plus its own recovery attempt): {}",
-        bodies.len()
-    );
+    assert_eq!(bodies.len(), 2, "exactly one shed retry");
 }
 
-#[tokio::test]
-async fn terminal_failure_before_commit_falls_back_to_non_stream_response() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
+/// The answer a last try gets.
+const LAST_TRY_FRAMES: &str = concat!(
+    "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"answered at last\"}\n\n",
+    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r_last\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":2}}}\n\n",
+);
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let server_hits = hits.clone();
-
-    let server = tokio::spawn(async move {
-        let (mut first, _) = listener.accept().await.unwrap();
-        server_hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let mut scratch = [0u8; 4096];
-        let _ = first.read(&mut scratch).await;
-        let first_body = "data: {\"type\":\"response.failed\",\"response\":{\"error\":{}}}\n\n";
-        let head = format!(
-            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\n\r\n",
-            first_body.len()
-        );
-        first.write_all(head.as_bytes()).await.unwrap();
-        first.write_all(first_body.as_bytes()).await.unwrap();
-        first.flush().await.unwrap();
-        drop(first);
-
-        let (mut second, _) = listener.accept().await.unwrap();
-        server_hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let _ = second.read(&mut scratch).await;
-        // The one-shot recovery request is itself a STREAMED call: the Codex
-        // Responses endpoint rejects `stream: false` outright (400 `Stream must
-        // be set to true`), so `send_message` issues a stream and folds the SSE
-        // body back into one response. The recovered text therefore arrives as
-        // deltas, with the terminal frame carrying an empty `output` exactly
-        // like the live backend sends it.
-        let body = concat!(
-            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"recovered nonstream\"}\n\n",
-            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r2\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":2}}}\n\n",
-        );
-        let head = format!(
-            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\n\r\n",
-            body.len()
-        );
-        second.write_all(head.as_bytes()).await.unwrap();
-        second.write_all(body.as_bytes()).await.unwrap();
-        second.flush().await.unwrap();
-    });
-
-    let client = super::ChatGptBackendClient::new("token", None)
-        .with_base_url(format!("http://{addr}"))
-        .with_retry_policy(
-            0,
-            std::time::Duration::from_millis(1),
-            std::time::Duration::from_millis(1),
-        );
-    let request = MessageRequest {
-        model: "gpt-5.5".into(),
-        messages: vec![InputMessage::user_text("hi")],
+/// A turn at an effort above the one the last try asks at.
+fn top_effort_request() -> MessageRequest {
+    MessageRequest {
         effort: Some(EffortLevel::Xhigh),
-        ..request(vec![], None, None)
-    };
-    let mut stream = client.stream_message(&request).await.expect("open stream");
-
-    let mut recovered = false;
-    while let Some(event) = stream.next_event().await.expect("fallback should recover") {
-        if let StreamEvent::MessageStart(start) = event {
-            recovered = start.message.content.iter().any(|block| {
-                matches!(
-                    block,
-                    OutputContentBlock::Text { text } if text == "recovered nonstream"
-                )
-            });
-        }
+        ..request_with_model("gpt-5.5", None)
     }
-    server.await.unwrap();
+}
 
-    assert!(recovered, "non-stream fallback response was not surfaced");
-    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+/// The effort a recorded request asked for.
+fn sent_effort(raw: &str) -> serde_json::Value {
+    let body = raw.split_once("\r\n\r\n").expect("an HTTP body").1;
+    let body: serde_json::Value = serde_json::from_str(body).expect("a JSON body");
+    body["reasoning"]["effort"].clone()
+}
+
+/// A stream that keeps failing without a reason is asked the same question
+/// again first. Once the restarts are spent, zo asks a last time at a lower
+/// effort, and one notice names it.
+#[tokio::test]
+async fn a_nameless_failure_lowers_the_effort_once_last_and_says_so() {
+    let notices = SceneNotices::default();
+    let (events, failure, bodies) = drive_scripted_request(
+        &top_effort_request(),
+        1,
+        vec![
+            Some(UNATTRIBUTED_FAILURE_FRAME),
+            Some(UNATTRIBUTED_FAILURE_FRAME),
+            Some(LAST_TRY_FRAMES),
+        ],
+        &notices,
+    )
+    .await;
+
+    assert!(failure.is_none(), "the last try must recover the turn: {failure:?}");
+    assert!(surfaced_text(&events, "answered at last"), "{events:?}");
+    let efforts: Vec<_> = bodies.iter().map(|raw| sent_effort(raw)).collect();
+    assert_eq!(efforts, [json!("xhigh"), json!("xhigh"), json!("high")]);
+
+    let notices = notices.lock().unwrap();
+    assert_eq!(notices.len(), 2, "one restart and the last try: {notices:?}");
+    assert!(!notices[0].label.contains("effort"), "{notices:?}");
+    assert_eq!(notices[1].label, "no reason given; last try at high effort");
+    assert_eq!((notices[1].attempt, notices[1].max_attempts), (2, 2));
+}
+
+/// The last try is the last, whether the backend refuses it too or drops its
+/// connection: the turn ends with the failure before it, and nothing is sent
+/// after it.
+#[tokio::test]
+async fn a_last_try_that_fails_ends_the_turn() {
+    for last in [Some(UNATTRIBUTED_FAILURE_FRAME), None] {
+        let (_events, failure, bodies) = drive_scripted_request(
+            &top_effort_request(),
+            1,
+            vec![
+                Some(UNATTRIBUTED_FAILURE_FRAME),
+                Some(UNATTRIBUTED_FAILURE_FRAME),
+                last,
+                Some(LAST_TRY_FRAMES),
+            ],
+            &SceneNotices::default(),
+        )
+        .await;
+
+        let error = failure.expect("a turn that keeps failing must surface");
+        assert!(matches!(error, ApiError::RetriesExhausted { attempts: 3, .. }), "{error}");
+        assert_eq!(bodies.len(), 3, "nothing may be sent after the last try");
+    }
 }
 
 /// Same socket-level proof as the empty pre-commit stall, but with the

@@ -1046,7 +1046,7 @@ where
     /// No surviving successful result at all is treated as cleared too: the
     /// only way a fingerprint reaches the repetition guard with its results
     /// entirely absent from the transcript is that the runtime removed them
-    /// (full compaction, distill) — "use the result you already have" points
+    /// (full compaction) — "use the result you already have" points
     /// at nothing, so the repeat is recovery, not a no-progress loop.
     fn latest_matching_tool_result_was_microcompacted(&self, fp: u64) -> bool {
         let mut tool_use_fingerprints: HashMap<&str, u64> = HashMap::new();

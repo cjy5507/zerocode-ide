@@ -632,7 +632,7 @@ fn preferences_behind_the_catalog(ephemeral: bool) -> crate::preferences::Prefer
             Err(error) => eprintln!("[zo] could not pin the persisted model alias: {error}"),
         }
     }
-    crate::preferences::load()
+    crate::preferences::for_new_conversations()
 }
 
 /// Over-cap tool results are folded by the provider's fast model unless the
@@ -2518,11 +2518,6 @@ impl PlainSession {
     }
 
     #[must_use]
-    pub fn goal_status_report(&self) -> String {
-        self.autonomy.goal.status_report()
-    }
-
-    #[must_use]
     pub fn goal_running(&self) -> bool {
         self.autonomy.goal.is_running()
     }
@@ -2867,7 +2862,9 @@ impl PlainSession {
     }
 
     /// `/effort` — 다음 턴의 라이브 클라이언트부터 적용된다.
-    /// effort 를 세우고 다음 세션 기본값으로 저장한다.
+    /// effort 를 세우고 다음 세션 기본값으로 저장한다. 모델의 기본값은 그대로
+    /// 둔다 — 이 대화의 모델은 다른 데서 왔을 수 있다(`--model`, `--settings`,
+    /// 다시 연 대화의 제 기록).
     ///
     /// 인메모리 선택은 저장 실패와 무관하게 선다 — 사람이 방금 고른 값을
     /// 디스크 사정으로 되돌리지 않는다. 대신 실패 사유를 **돌려준다**:
@@ -2876,12 +2873,7 @@ impl PlainSession {
     pub fn set_effort(&mut self, effort: Effort) -> Result<(), Box<dyn std::error::Error>> {
         self.effort = Some(effort);
         self.publish_selection();
-        let lead = if self.model_selection == super::plan_execution::ModelSelection::Pinned {
-            crate::preferences::LeadPreference::ModelAndEffort(self.model.as_str(), effort)
-        } else {
-            crate::preferences::LeadPreference::EffortOnly(effort)
-        };
-        self.persist_selection(lead, false, false)
+        self.persist_selection(crate::preferences::LeadPreference::EffortOnly(effort), false, false)
     }
 
     // Both frontends mutate selection through this seam. Publishing here also
@@ -2892,20 +2884,10 @@ impl PlainSession {
         }
     }
 
-    /// Persist the current model and effort: as this conversation's own
-    /// preferences record, which a reopen of it reads, and as the defaults
-    /// the next NEW session opens with.
-    pub fn persist_preferences(&self) -> Result<(), Box<dyn std::error::Error>> {
-        self.persist_selection(
-            crate::preferences::LeadPreference::ModelAndEffort(
-                self.model.as_str(),
-                self.effort.unwrap_or(DEFAULT_EFFORT),
-            ),
-            false,
-            false,
-        )
-    }
-
+    /// Persist the current selection: as this conversation's own preferences
+    /// record, which a reopen of it reads, and — unless it was chosen for this
+    /// session only — what `lead` and the two flags name as the defaults the
+    /// next NEW session opens with.
     fn persist_selection(
         &self,
         lead: crate::preferences::LeadPreference<'_>,
@@ -3168,7 +3150,7 @@ impl PlainSession {
             format!("{} {} (when asked)", choice.model, choice.effort.as_deref().unwrap_or("auto"))
         });
         let scope = if self.selection_scope == SelectionScope::Session { "this chat only" } else { "this chat and new chats" };
-        let saved = crate::preferences::load();
+        let saved = crate::preferences::for_new_conversations();
         let next_lead = saved.model.as_deref().unwrap_or("automatic");
         let next_effort = saved.effort.unwrap_or(DEFAULT_EFFORT).canonical();
         let next_helper = saved.helper_model.as_ref().map_or_else(|| "automatic".to_owned(), |choice| {

@@ -48,7 +48,7 @@ const ROUTE_DEBUG_ENV: &str = "ZO_ROUTE_DEBUG";
 /// default, so before the ledger existed a probe that failed on EVERY call
 /// emitted nothing at all — which is precisely how a 100%-failing probe
 /// survived for weeks (see [`PROBE_BASE_URL_ENV`]'s post-mortem below). The
-/// counter makes that state readable from `/smart doctor` with no env var set.
+/// counter lets a test see that state with no env var set.
 const FAIL_TIMEOUT: &str = "timeout";
 const FAIL_PROVIDER_FAILURE: &str = "provider_failure";
 const FAIL_JOIN_FAILURE: &str = "join_failure";

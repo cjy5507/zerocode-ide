@@ -203,7 +203,6 @@ fn exposes_mvp_tools() {
     assert!(names.contains(&"Sleep"));
     assert!(names.contains(&"SendUserMessage"));
     assert!(names.contains(&"Brief"));
-    assert!(names.contains(&"SyntheticOutput"));
     assert!(names.contains(&"SpawnMultiAgent"));
     assert!(names.contains(&"Council"));
     // Unimplemented orchestration tools are intentionally not exposed to the
@@ -226,11 +225,6 @@ fn exposes_mvp_tools() {
     assert!(names.contains(&"CronRunDue"));
     assert!(names.contains(&"REPL"));
     assert!(names.contains(&"PowerShell"));
-    assert!(names.contains(&"WorkerCreate"));
-    assert!(names.contains(&"WorkerObserve"));
-    assert!(names.contains(&"WorkerAwaitReady"));
-    assert!(names.contains(&"WorkerSendPrompt"));
-    assert!(names.contains(&"Monitor"));
     assert!(names.contains(&"SendMessage"));
     assert!(names.contains(&"ListAgents"));
     assert!(names.contains(&"PushNotification"));

@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use core_types::MemoryRetriever;
@@ -26,7 +26,6 @@ mod step_effort;
 mod streaming;
 mod streaming_turn;
 mod summary_ahead;
-mod team_inbox;
 mod tool;
 mod tool_call_salvage;
 mod turn_end;
@@ -38,7 +37,7 @@ mod verified_state;
 mod verify_treadmill;
 
 pub use api::{
-    flush_pending_tool_events, prompt_cache_record_to_event, record_non_anthropic_prompt_cache_usage, push_output_block, push_refusal_category, redacted_thinking_data_to_string, refusal_category_of, response_to_events, ApiClient, ApiRequest,
+    flush_pending_tool_events, prompt_cache_record_to_event, record_non_anthropic_prompt_cache_usage, record_non_anthropic_usage_beside_turn, push_output_block, push_refusal_category, redacted_thinking_data_to_string, refusal_category_of, response_to_events, ApiClient, ApiRequest,
     AssistantEvent, AsyncApiClient, PromptCacheEvent, ProviderStateBlob,
     DEFAULT_STREAMING_CHANNEL_CAPACITY,
 };
@@ -77,8 +76,8 @@ pub use step_effort::{
 };
 pub use reminders::{PRELUDE_FANNED_OUT_REMINDER, ROUTE_HINT_REMINDER_PREFIX};
 pub use tool::{
-    is_fan_out_tool, ConcurrentDispatchFn, ConcurrentResultDispatchFn, LongRunningPredicate,
-    ResolvedToolCall, StaticToolExecutor, ToolExecutionResult, ToolExecutor,
+    is_fan_out_tool, ConcurrentDispatchFn, ConcurrentResultDispatchFn, ResolvedToolCall,
+    StaticToolExecutor, ToolExecutionResult, ToolExecutor,
 };
 use tool::rides_a_wave;
 
@@ -92,8 +91,8 @@ use streaming::{
     build_async_permission_request, tool_input_print_from, tool_preview_from, tool_summary_line, CapturePrompter,
 };
 use tool::{
-    is_concurrency_safe, is_long_running, sleep_tool_cut_short, sleep_tool_execution_input,
-    tool_execution_input, unblock_tool_execute, ToldCall,
+    is_concurrency_safe, sleep_tool_cut_short, sleep_tool_execution_input, tool_execution_input,
+    unblock_tool_execute, ToldCall,
 };
 use repetition::{SurfaceRepetitionState, ToolBatchRepetitionHardStops};
 // Turn-stop policy (cost breaker vs behavior heuristic). Shared with the
@@ -119,15 +118,14 @@ use turn_end::{
 // Reminder items the staying prompt-submit/hook code + `compaction` still reference.
 pub(crate) use reminders::STATE_DISTILL_REMINDER_PREFIX;
 use reminders::{
-    build_user_prompt_hook_context_reminder, escape_low_trust_reminder_body,
-    TODO_PROGRESS_REMINDER_PREFIX, USER_PROMPT_HOOK_CONTEXT_REMINDER_PREFIX,
+    build_user_prompt_hook_context_reminder, TODO_PROGRESS_REMINDER_PREFIX,
+    USER_PROMPT_HOOK_CONTEXT_REMINDER_PREFIX,
 };
 // Reminder seams the `#[cfg(test)] mod tests` reaches through `super::`.
 #[cfg(test)]
 use reminders::{
-    todo_progress_reminder_for, GOAL_CLARIFY_REMINDER_PREFIX,
-    SESSION_START_HOOK_CONTEXT_REMINDER_PREFIX, USER_PROMPT_HOOK_CONTEXT_MAX_CHARS,
-    USER_PROMPT_HOOK_CONTEXT_TRUNCATED_MARKER,
+    todo_progress_reminder_for, SESSION_START_HOOK_CONTEXT_REMINDER_PREFIX,
+    USER_PROMPT_HOOK_CONTEXT_MAX_CHARS, USER_PROMPT_HOOK_CONTEXT_TRUNCATED_MARKER,
 };
 // Spec-literal-gate seams the `#[cfg(test)] mod tests` reaches through `super::`.
 #[cfg(test)]
@@ -156,7 +154,6 @@ use crate::permissions::{
     PermissionPromptDecision, PermissionPrompter, TemporaryAllowGrant,
 };
 use crate::session::{ContentBlock, ConversationMessage, MessageRole, Session};
-use crate::team_inbox_digest::TeamInboxDeliveryBatch;
 use crate::usage::{TokenUsage, UsageTracker};
 
 /// Fraction of the model context window used as the default auto-compaction
@@ -771,8 +768,8 @@ pub struct ConversationRuntime<C, T> {
     tool_executor: T,
     permission_policy: PermissionPolicy,
     system_prompt: Arc<[String]>,
-    /// Per-turn harness reminders (todo progress, `TeamInbox` digest, hook
-    /// context, …), toggled by [`Self::set_transient_system_reminder`] /
+    /// Per-turn harness reminders (todo progress, hook context, …), toggled by
+    /// [`Self::set_transient_system_reminder`] /
     /// [`Self::replace_transient_system_reminder_by_prefix`]. Sent as
     /// `ApiRequest::wire_reminders` and appended to the newest user-role wire
     /// message at lowering time — never to `system_prompt`, whose blocks sit
@@ -848,9 +845,8 @@ pub struct ConversationRuntime<C, T> {
     /// cacheable static prefix do not accumulate stale per-turn memory.
     ///
     /// `Arc` (not `Box`) so the streaming turn can `Arc::clone` it into a
-    /// `spawn_blocking` recall — keeping the dense (ONNX) embedding forward pass
-    /// off the drive-loop thread (FREEZE-1). `recall` takes `&self`, so the
-    /// shared handle is a drop-in for the prior owned box.
+    /// `spawn_blocking` recall, off the drive-loop thread (FREEZE-1). `recall`
+    /// takes `&self`, so the shared handle is a drop-in for the prior owned box.
     memory_retriever: Option<Arc<dyn MemoryRetriever + Send + Sync>>,
     user_preference_source: Option<Arc<crate::memory::user_preferences::UserPreferenceSource>>,
     /// Seated beside the retriever and shown every recall after it settles;
@@ -971,18 +967,9 @@ pub struct ConversationRuntime<C, T> {
     /// User-facing auto-compaction gate. Emergency/request-building compaction
     /// remains available to avoid provider context-window failures.
     auto_compaction_enabled: bool,
-    /// User-facing `TeamInbox` digest gate. Defaults on for compatibility; a
-    /// max-updates value of 0 disables injection even when this is true.
-    team_inbox_digest_enabled: bool,
-    team_inbox_digest_max_updates: usize,
     /// Settings `specLiteralAutopatchEnabled`: whether a finished turn runs the
     /// spec-literal gate ([`turn_end::spec_literal_autopatch`]). Defaults off.
     spec_literal_autopatch_enabled: bool,
-    /// True after the runtime has deferred preflight precompaction once to give
-    /// `StateDistill` a request-visible working-state snapshot. Stored separately
-    /// from the transient prompt because the prompt is cleared at turn start;
-    /// this flag prevents repeatedly starving precompaction in long sessions.
-    state_distill_deferred_precompaction: bool,
     /// Where the current turn stands in the answer to a refused request
     /// (`overflow_recovery`): the picture cap a refusal for bytes asked for,
     /// and whether the turn has compacted for it. Reset when a turn starts and
@@ -1031,16 +1018,6 @@ pub struct ConversationRuntime<C, T> {
     /// the turn-end gate stands down inside one, because a leg's completion is
     /// judged by the VERIFY leg that follows it, not by a check of its own.
     deep_subturn_depth: u32,
-    /// Tool names that must run via `spawn_blocking` even though they are not
-    /// built-in long-running tools. Plugin-backed tools spawn a blocking
-    /// subprocess (like `Bash`), so the host registers their names here to
-    /// keep the TUI render loop from freezing during execution. See
-    /// [`is_long_running`] for the built-in set.
-    long_running_tool_names: BTreeSet<String>,
-    /// Predicate marking *additional* tools as long-running, evaluated live so
-    /// it tracks tools registered after construction — notably MCP server tools,
-    /// whose blocking network RPC would otherwise freeze the TUI render loop.
-    long_running_predicate: Option<LongRunningPredicate>,
     /// Rolling fingerprints of the most recent tool calls in the current turn.
     /// Used to detect a confused agent re-issuing an identical call and nudge
     /// it to break out. Cleared at each turn start; see
@@ -1225,11 +1202,6 @@ pub struct ConversationRuntime<C, T> {
     /// [`Self::fire_todo_lifecycle_hooks`]. Seeded at turn start so a plan
     /// written by the FIRST tool batch still reads as created.
     todo_baseline: std::collections::BTreeMap<String, crate::todo_progress::TodoStatus>,
-    /// Pending `TeamInbox` deliveries that were injected into the current real
-    /// user turn and must settle to `acked` or `failed` when the turn exits.
-    /// None for denied prompts, internal subturns, degraded stores, or turns
-    /// without unread inbox updates.
-    team_inbox_turn: Option<TeamInboxDeliveryBatch>,
     /// Reasoning-effort floor (thinking budget, tokens) applied to outgoing
     /// requests, or `None` for the client default. Plumbed onto every
     /// [`ApiRequest`] as `effort_override` and treated as a floor by the client
@@ -2120,10 +2092,7 @@ where
             surface_tool_fingerprints: std::collections::HashSet::new(),
             resolved_tool_use_fingerprints: std::cell::RefCell::default(),
             auto_compaction_enabled: feature_config.auto_compact_enabled(),
-            team_inbox_digest_enabled: feature_config.team_inbox_digest_enabled(),
-            team_inbox_digest_max_updates: feature_config.team_inbox_digest_max_updates(),
             spec_literal_autopatch_enabled: feature_config.spec_literal_autopatch_enabled(),
-            state_distill_deferred_precompaction: false,
             overflow_recovery: overflow_recovery::OverflowRecovery::default(),
             summary_ahead: None,
             precompaction_warned: false,
@@ -2135,8 +2104,6 @@ where
             autonomous_surface: false,
             streaming_promise_check_enabled: true,
             deep_subturn_depth: 0,
-            long_running_tool_names: BTreeSet::new(),
-            long_running_predicate: None,
             tool_fingerprint_counts: HashMap::new(),
             tool_repetition_pending_hard_stop_fps: HashSet::new(),
             tool_repetition_hard_stop_fps: HashSet::new(),
@@ -2169,7 +2136,6 @@ where
             last_observed_cwd: None,
             file_change_watermark: initial_message_count,
             todo_baseline: std::collections::BTreeMap::new(),
-            team_inbox_turn: None,
             effort_override: None,
             context_model: feature_config.model().map(str::to_string),
             refusal_fallback_model: None,
@@ -2495,8 +2461,6 @@ where
         self.seed_todo_baseline();
         match self.apply_user_prompt_submit_hook(user_input) {
             PromptSubmitDecision::Proceed => {
-                self.inject_team_inbox_digest_reminder();
-                self.inject_goal_clarify_reminder(user_input);
                 self.install_turn_budget_continuation_reminder();
                 self.ask_file_pick(user_input);
                 self.ask_skill_suggestion(user_input);
@@ -2581,7 +2545,6 @@ where
                 }
             }
         };
-        self.settle_team_inbox_turn_for_result(&result);
         self.finish_skill_suggestion_turn();
         result
     }
@@ -2655,8 +2618,6 @@ where
                 )));
             }
         }
-        self.inject_team_inbox_digest_reminder();
-        self.inject_goal_clarify_reminder(&user_input);
         self.install_turn_budget_continuation_reminder();
         if !is_continuation {
             self.inject_skill_suggestion(&user_input);
@@ -2993,8 +2954,6 @@ where
                 }
                 if let Some(event) = self.maybe_auto_compact_preflight() {
                     auto_compaction.get_or_insert(event);
-                } else {
-                    self.maybe_state_distill_preflight();
                 }
             } else {
                 if let Some(event) = self.maybe_microcompact() {
@@ -3002,8 +2961,6 @@ where
                 }
                 if let Some(event) = self.maybe_auto_compact() {
                     auto_compaction.get_or_insert(event);
-                } else {
-                    self.maybe_state_distill();
                 }
             }
 
@@ -3551,7 +3508,6 @@ where
                             // before it runs (t-6348); it never holds it.
                             self.guard_command(&p.tool_use_id, &p.tool_name, p.effective_input.as_ref());
                             self.record_tool_started(iterations, &p.tool_name);
-                        let tool_start = std::time::Instant::now();
                         let (execution, kind) =
                             if let Some(result) = precomputed.remove(&idx) {
                                 result
@@ -3566,11 +3522,6 @@ where
                             };
                         let mut is_error = kind.is_error();
                         let ToolExecutionResult { text: mut output, surface } = execution;
-                        crate::notifications::notify_if_slow(
-                            &p.tool_name,
-                            tool_start,
-                            std::time::Duration::from_secs(10),
-                        );
                         // The seats beside a result know a call by the tool
                         // that ran: the one a wrapper carried.
                         let told_name = ToldCall::of(&p.tool_name, p.effective_input.as_ref()).name.into_owned();
@@ -3782,8 +3733,6 @@ where
         }
         if let Some(event) = self.maybe_auto_compact() {
             auto_compaction.get_or_insert(event);
-        } else {
-            self.maybe_state_distill();
         }
 
         let summary = self.build_turn_summary(

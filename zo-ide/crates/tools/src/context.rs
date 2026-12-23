@@ -24,7 +24,6 @@ use runtime::{
     lsp_client::LspRegistry,
     task_registry::TaskRegistry,
     team_cron_registry::{CronRegistry, TeamRegistry},
-    worker_boot::WorkerRegistry,
 };
 
 pub(crate) const TOOL_TOGGLE_DENIAL_REASON: &str = "tool disabled by .zo/tool-toggles.json";
@@ -339,7 +338,6 @@ pub struct ToolContext {
     /// context — held inline by the TUI's largest futures — grows by a
     /// pointer, not by each thing kept.
     computer: Arc<ComputerSight>,
-    pub workers: WorkerRegistry,
     pub hook_config: runtime::RuntimeHookConfig,
     /// Interactive user-question / mid-run push channel (`AskUserQuestion`,
     /// `send_to_user`).
@@ -615,7 +613,6 @@ impl fmt::Debug for ToolContext {
             .field("teams", &self.teams)
             .field("crons", &self.crons)
             .field("tasks", &self.tasks)
-            .field("workers", &self.workers)
             .field("hook_config", &"..")
             .field(
                 "user_question_channel",
@@ -806,7 +803,6 @@ impl ToolContext {
             inspection_shell: Arc::default(),
             person_model_pin: Arc::default(),
             computer: Arc::new(ComputerSight::new()),
-            workers: WorkerRegistry::new(),
             hook_config: runtime::RuntimeHookConfig::default(),
             user_question_channel: Arc::new(Mutex::new(None)),
             active_model: Arc::new(Mutex::new(None)),

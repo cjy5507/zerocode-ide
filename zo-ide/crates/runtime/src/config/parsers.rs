@@ -23,7 +23,7 @@ use super::{
     McpOAuthConfig, McpRemoteServerConfig, McpSdkServerConfig, McpServerConfig,
     McpStdioServerConfig, McpTransport, McpWebSocketServerConfig, OAuthConfig,
     ResolvedPermissionMode, RuntimeHookConfig, RuntimePermissionRuleConfig, RuntimePluginConfig,
-    RuntimeReviewConfig, RuntimeShipConfig, ScopedLspServerConfig, ScopedMcpServerConfig,
+    ScopedLspServerConfig, ScopedMcpServerConfig,
 };
 
 /// Every key the `mcpServers` section is spelled with, named once.
@@ -525,58 +525,7 @@ pub(super) fn parse_optional_plugin_config(
         optional_string(plugins, "installRoot", "merged settings.plugins")?.map(str::to_string);
     config.registry_path =
         optional_string(plugins, "registryPath", "merged settings.plugins")?.map(str::to_string);
-    config.bundled_root =
-        optional_string(plugins, "bundledRoot", "merged settings.plugins")?.map(str::to_string);
     Ok(config)
-}
-
-pub(super) fn parse_optional_review_config(
-    root: &JsonValue,
-) -> Result<RuntimeReviewConfig, ConfigError> {
-    let Some(object) = root.as_object() else {
-        return Ok(RuntimeReviewConfig::default());
-    };
-    let Some(review_value) = object.get("review") else {
-        return Ok(RuntimeReviewConfig::default());
-    };
-    let review = expect_object(review_value, "merged settings.review")?;
-    let auto_after_edits = optional_u64(review, "auto_after_edits", "merged settings.review")?;
-    let auto_after_edits = match auto_after_edits {
-        None => return Ok(RuntimeReviewConfig::default()),
-        Some(0) => None,
-        Some(value) => Some(u32::try_from(value).map_err(|_| {
-            ConfigError::Parse(
-                "merged settings.review: field auto_after_edits is out of range".to_string(),
-            )
-        })?),
-    };
-    Ok(RuntimeReviewConfig::new(auto_after_edits))
-}
-
-pub(super) fn parse_optional_ship_config(
-    root: &JsonValue,
-) -> Result<RuntimeShipConfig, ConfigError> {
-    let Some(object) = root.as_object() else {
-        return Ok(RuntimeShipConfig::default());
-    };
-    let Some(ship_value) = object.get("ship") else {
-        return Ok(RuntimeShipConfig::default());
-    };
-    let ship = expect_object(ship_value, "merged settings.ship")?;
-    let gates = optional_string_array(ship, "gates", "merged settings.ship")?
-        .unwrap_or_else(|| RuntimeShipConfig::default().gates);
-    if gates.iter().any(|gate| gate.trim().is_empty()) {
-        return Err(ConfigError::Parse(
-            "merged settings.ship: field gates must not contain empty commands".to_string(),
-        ));
-    }
-    let deploy = optional_string(ship, "deploy", "merged settings.ship")?.map(str::to_string);
-    if deploy.as_ref().is_some_and(|command| command.trim().is_empty()) {
-        return Err(ConfigError::Parse(
-            "merged settings.ship: field deploy must not be empty".to_string(),
-        ));
-    }
-    Ok(RuntimeShipConfig { gates, deploy })
 }
 
 pub(super) fn parse_optional_permission_mode(

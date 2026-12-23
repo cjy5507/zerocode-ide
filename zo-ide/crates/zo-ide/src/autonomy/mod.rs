@@ -18,7 +18,6 @@ use limits::AutonomyLimits;
 use loops::LoopRegistry;
 use runner::AutonomyRunner;
 use runtime::{PermissionMode, ReadOnlyHold};
-use scheduler::Scheduler;
 
 use crate::goal::GoalController;
 
@@ -88,7 +87,6 @@ pub fn run_writes_note(allow_writes: bool, mode: PermissionMode) -> &'static str
 
 pub struct Autonomy {
     pub runner: AutonomyRunner,
-    pub scheduler: Scheduler,
     pub goal: GoalController,
     pub loops: LoopRegistry,
     pub limits: AutonomyLimits,
@@ -167,7 +165,6 @@ impl Autonomy {
             .unwrap_or_default();
         Self {
             runner: AutonomyRunner,
-            scheduler: Scheduler,
             goal: GoalController::load(session_path, session_goal, resumed),
             loops: LoopRegistry::load(session_path, resumed, limits.clone()),
             limits,

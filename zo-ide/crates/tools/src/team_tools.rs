@@ -180,7 +180,7 @@ fn team_inbox_tool_specs() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
             name: "TeamInboxPost",
-            description: "Post a low-trust TeamInbox update to a local channel. Large bodies are stored as artifact refs; no prompt injection happens in this tool. Runtime separately injects a low-trust summary digest at turn start for subscribed session consumers and auto-acks after successful turns.",
+            description: "Post a low-trust TeamInbox update to a local channel. Large bodies are stored as artifact refs; no prompt injection happens in this tool.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -214,7 +214,7 @@ fn team_inbox_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "TeamInboxChannels",
-            description: "List TeamInbox channels and optional cursor state for a non-runtime consumer.",
+            description: "List TeamInbox channels and optional cursor state for a consumer.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -241,7 +241,7 @@ fn team_inbox_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "TeamInboxAck",
-            description: "Acknowledge a TeamInbox update after it was manually incorporated in a turn. This thin wrapper records Injected then Acked for the supplied turn_id; it does not inject prompt context. Runtime separately injects a low-trust summary digest at turn start for subscribed session consumers and auto-acks after successful turns.",
+            description: "Acknowledge a TeamInbox update after it was manually incorporated in a turn. This thin wrapper records Injected then Acked for the supplied turn_id; it does not inject prompt context.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -257,7 +257,7 @@ fn team_inbox_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "TeamInboxLeave",
-            description: "Unsubscribe a non-runtime consumer from a TeamInbox channel; delivery history is kept.",
+            description: "Unsubscribe a consumer from a TeamInbox channel; delivery history is kept.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -530,11 +530,10 @@ fn run_team_inbox_post_at(
 }
 
 /// Ensure the `TeamInbox` `SQLite` store exists at `root`, creating and migrating
-/// it if missing. Host-side seam for the autonomous-loop digest path: a
-/// `runtime`-side session subscription must be able to join a channel *before*
-/// the first update is posted, which needs the store (and its schema) to already
-/// exist. A no-op when the store is already present. Errors are returned for the
-/// host to log; callers treat inbox trouble as fail-open.
+/// it if missing: a reader must be able to join a channel *before* the first
+/// update is posted, which needs the store (and its schema) to already exist. A
+/// no-op when the store is already present. Errors are returned for the host to
+/// log; callers treat inbox trouble as fail-open.
 pub fn ensure_team_inbox_store(root: &Path) -> Result<(), String> {
     // `open_at` creates the directory + `SQLite` schema (runs migrations) as a
     // side effect; a `ReadWrite` mode confirms the store is usable.
@@ -579,7 +578,6 @@ fn run_team_inbox_join_at(
     root: impl AsRef<Path>,
     input: &TeamInboxJoinInput,
 ) -> Result<String, ToolError> {
-    reject_reserved_team_inbox_consumer(&input.consumer_id)?;
     let mut store = TeamInboxStore::open_at(root);
     let last_seen_seq = store
         .join_channel_from_now(&input.consumer_id, &input.channel)
@@ -598,9 +596,6 @@ fn run_team_inbox_channels_at(
     root: impl AsRef<Path>,
     input: &TeamInboxChannelsInput,
 ) -> Result<String, ToolError> {
-    if let Some(consumer_id) = input.consumer_id.as_deref() {
-        reject_reserved_team_inbox_consumer(consumer_id)?;
-    }
     let store = TeamInboxStore::open_read_only_at(root);
     let channels = store
         .list_channels(input.consumer_id.as_deref())
@@ -620,7 +615,6 @@ fn run_team_inbox_unread_at(
     root: impl AsRef<Path>,
     input: &TeamInboxUnreadInput,
 ) -> Result<String, ToolError> {
-    reject_reserved_team_inbox_consumer(&input.consumer_id)?;
     let limit = normalize_team_inbox_limit(input.limit)?;
     let store = TeamInboxStore::open_read_only_at(root);
     let cursor = store
@@ -665,7 +659,6 @@ fn run_team_inbox_ack_at(
     root: impl AsRef<Path>,
     input: &TeamInboxAckInput,
 ) -> Result<String, ToolError> {
-    reject_reserved_team_inbox_consumer(&input.consumer_id)?;
     let root = root.as_ref();
     let read_store = TeamInboxStore::open_read_only_at(root);
     let update = read_store
@@ -724,7 +717,6 @@ fn run_team_inbox_leave_at(
     root: impl AsRef<Path>,
     input: &TeamInboxLeaveInput,
 ) -> Result<String, ToolError> {
-    reject_reserved_team_inbox_consumer(&input.consumer_id)?;
     let mut store = TeamInboxStore::open_at(root);
     store
         .leave_channel(&input.consumer_id, &input.channel)
@@ -749,21 +741,6 @@ fn team_inbox_store_root(ctx: &ToolContext) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
         .join(".zo")
         .join("team_inbox")
-}
-
-fn reject_reserved_team_inbox_consumer(consumer_id: &str) -> Result<(), ToolError> {
-    // Trim + case-fold so `session:abc` / ` session:abc` cannot masquerade as
-    // (or be confused with) the runtime turn-digest consumer either.
-    if consumer_id
-        .trim_start()
-        .to_ascii_lowercase()
-        .starts_with("session:")
-    {
-        return Err(ToolError::InvalidInput(
-            "consumer_id prefix \"session:\" is reserved for the runtime turn digest".into(),
-        ));
-    }
-    Ok(())
 }
 
 fn normalize_team_inbox_limit(limit: usize) -> Result<usize, ToolError> {
@@ -1195,9 +1172,9 @@ mod tests {
         ))
     }
 
-    /// The host-side seams (`ensure_team_inbox_store` + `host_post_team_inbox_update`)
-    /// used by the autonomous-loop digest path: the store is created on demand and
-    /// a plain post lands in the target channel, readable by an ordinary consumer.
+    /// The host-side seams (`ensure_team_inbox_store` + `host_post_team_inbox_update`):
+    /// the store is created on demand and a plain post lands in the target
+    /// channel, readable by an ordinary consumer.
     #[test]
     fn host_post_creates_store_and_records_update() {
         let dir = temp_team_inbox_dir("host-post");
@@ -1207,7 +1184,7 @@ mod tests {
         host_post_team_inbox_update(&dir, "digest", "zo-loop", "loop-1 paused: awaiting decision")
             .expect("host post succeeds");
 
-        // A non-session consumer joined from now sees only later posts, so read the
+        // A consumer joined from now sees only later posts, so read the
         // channel from seq 0 by joining before a second post to prove the write path.
         run_team_inbox_join_at(
             &dir,
@@ -1944,102 +1921,6 @@ mod tests {
         assert!(error.to_string().contains("reader"));
         assert!(error.to_string().contains("ci"));
         let _ = std::fs::remove_dir_all(dir);
-    }
-
-    fn assert_reserved_consumer_error(error: &ToolError) {
-        assert!(matches!(error, ToolError::InvalidInput(_)));
-        let message = error.to_string();
-        assert!(message.contains("consumer_id"));
-        assert!(message.contains("session:"));
-        assert!(message.contains("reserved for the runtime turn digest"));
-    }
-
-    #[test]
-    fn team_inbox_join_rejects_reserved_session_consumer_prefix() {
-        let dir = temp_team_inbox_dir("reserved-join");
-        assert_reserved_consumer_error(
-            &run_team_inbox_join_at(
-                &dir,
-                &TeamInboxJoinInput {
-                    consumer_id: "session:abc".into(),
-                    channel: "ci".into(),
-                },
-            )
-            .expect_err("reserved consumer should reject"),
-        );
-        assert!(!dir.exists(), "reserved join must not create store directory");
-    }
-
-    #[test]
-    fn team_inbox_unread_rejects_reserved_session_consumer_prefix() {
-        let dir = temp_team_inbox_dir("reserved-unread");
-        assert_reserved_consumer_error(
-            &run_team_inbox_unread_at(
-                &dir,
-                &TeamInboxUnreadInput {
-                    consumer_id: "session:abc".into(),
-                    channel: "ci".into(),
-                    limit: 10,
-                },
-            )
-            .expect_err("reserved consumer should reject"),
-        );
-        assert!(!dir.exists(), "reserved unread must not create store directory");
-    }
-
-    #[test]
-    fn team_inbox_ack_rejects_reserved_session_consumer_prefix() {
-        let dir = temp_team_inbox_dir("reserved-ack");
-        assert_reserved_consumer_error(
-            &run_team_inbox_ack_at(
-                &dir,
-                &TeamInboxAckInput {
-                    consumer_id: "session:abc".into(),
-                    channel: "ci".into(),
-                    update_id: "update-1".into(),
-                    turn_id: "turn-1".into(),
-                },
-            )
-            .expect_err("reserved consumer should reject"),
-        );
-        assert!(!dir.exists(), "reserved ack must not create store directory");
-    }
-
-    #[test]
-    fn team_inbox_leave_rejects_reserved_session_consumer_prefix() {
-        let dir = temp_team_inbox_dir("reserved-leave");
-        assert_reserved_consumer_error(
-            &run_team_inbox_leave_at(
-                &dir,
-                &TeamInboxLeaveInput {
-                    consumer_id: "session:abc".into(),
-                    channel: "ci".into(),
-                },
-            )
-            .expect_err("reserved consumer should reject"),
-        );
-        assert!(!dir.exists(), "reserved leave must not create store directory");
-    }
-
-    #[test]
-    fn team_inbox_reserved_prefix_guard_rejects_case_and_whitespace_variants() {
-        let dir = temp_team_inbox_dir("reserved-variants");
-        for consumer in ["session:abc", "Session:abc", "  session:abc"] {
-            assert_reserved_consumer_error(
-                &run_team_inbox_join_at(
-                    &dir,
-                    &TeamInboxJoinInput {
-                        consumer_id: consumer.into(),
-                        channel: "ci".into(),
-                    },
-                )
-                .expect_err("reserved consumer variant should reject"),
-            );
-        }
-        assert!(
-            !dir.exists(),
-            "reserved variants must not create store directory"
-        );
     }
 
     #[test]

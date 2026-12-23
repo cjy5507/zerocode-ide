@@ -36,7 +36,7 @@ use crate::gateway::{
 };
 use crate::{
     artifact_tools, bash_tools, codegraph_tools, computer_tools, file_tools, image_tools, mcp_tools, misc_tools,
-    plan_mode_v2, task_tools, team_tools, web_tools, worker_tools, workflow_tools, worktree_tools,
+    plan_mode_v2, task_tools, team_tools, web_tools, workflow_tools, worktree_tools,
 };
 
 type BuiltinDispatcher = fn(
@@ -53,7 +53,6 @@ const BUILTIN_DISPATCHERS: &[BuiltinDispatcher] = &[
     artifact_tools::dispatch,
     web_tools::dispatch,
     task_tools::dispatch,
-    worker_tools::dispatch,
     team_tools::dispatch,
     mcp_tools::dispatch,
     misc_tools::dispatch,
@@ -384,8 +383,8 @@ pub(crate) fn finish_successful_tool_output(
     // byte; that — not the capped envelope — is what the artifact keeps and
     // what the fold reads, so the middle the cap dropped is neither lost to
     // `retrieve_tool_output` nor invisible to the digester.
-    let spill = bash_spill_path(canonical_ref, &enriched);
-    let raw_spill = spill.as_deref().and_then(read_spill);
+    let shell_run = shell_run(canonical_ref, &enriched);
+    let raw_spill = shell_run.as_ref().and_then(|run| run.raw_output_path.as_deref()).and_then(read_spill);
 
     // Compute the model-facing compressed/outline view first: it is what
     // bounds the wire size for JSON-envelope tools (read_file) whose raw
@@ -395,13 +394,13 @@ pub(crate) fn finish_successful_tool_output(
         canonical_ref,
         ctx.workspace_root.as_deref().or(ctx.cwd.as_deref()),
     );
-    let kept_whole = echoes_what_was_sent(canonical_ref)
-        && compressed.was_compressed
-        && compressed.content.chars().count() <= global_truncation_config().limit_for(canonical_ref);
+    let text = (compressed.was_compressed && is_read_as_text(canonical_ref)).then_some(compressed.content.as_str());
+    let kept_whole =
+        text.is_some_and(|text| text.chars().count() <= global_truncation_config().limit_for(canonical_ref));
     let truncated = if kept_whole {
         TruncatedOutput { content: enriched.clone(), was_truncated: false, original_len: enriched.chars().count() }
     } else {
-        truncate_tool_output(&enriched, canonical_ref, global_truncation_config())
+        truncate_tool_output(text.unwrap_or(&enriched), canonical_ref, global_truncation_config())
     };
     // A JSON-envelope tool (read_file) is exempt from raw-envelope truncation,
     // so `was_truncated` is always false for it even when the output is huge.
@@ -410,8 +409,9 @@ pub(crate) fn finish_successful_tool_output(
     // exceeds the global ceiling as "oversized" for artifact purposes, even
     // when the structural rewrite did not happen to save enough to flip
     // `was_compressed`. An envelope kept whole withholds nothing: its view
-    // drops only what the model sent. The ceiling is the tool's own: a skill
-    // chosen by name fits whole under its 50,000 chars (t-115139 Z7).
+    // drops only what the model sent, or a search's repeated paths. The
+    // ceiling is the tool's own: a skill chosen by name fits whole under its
+    // 50,000 chars (t-115139 Z7).
     let oversized = !kept_whole && truncated.original_len > global_truncation_config().limit_for(canonical_ref);
     // Phase-4: transformed output keeps its full pre-transform content as a
     // content-addressed artifact (best-effort) so it stays recoverable without
@@ -439,7 +439,7 @@ pub(crate) fn finish_successful_tool_output(
             )
         })
         .flatten()
-        .map(|folded| naming_the_whole_output(folded, spill.as_deref()));
+        .map(|folded| under_the_first_line(folded, shell_run.as_ref()));
     let mut content = digest.unwrap_or(truncated.content);
     // CCR retrieve half: tell the model how to get the cut bytes back. Only
     // when the artifact actually persisted — a store failure must not
@@ -478,28 +478,24 @@ pub(crate) fn finish_successful_tool_output(
     content
 }
 
-/// The file tools whose result echoes what the model sent — a write's content
-/// and a patch adding every line of it, an edit's strings and its patch —
-/// and whose view on the wire is a header and the diff.
+/// The tools whose result the model reads as text made from the envelope: a
+/// write or an edit as its diff, a search as its rows under each file's name.
+/// The cap is measured on that text, and what is over it is cut from the text
+/// (t-115139 Z3).
 ///
-/// Such an envelope is kept whole when that view fits the cap (t-115139 Z3).
-/// Cut at the cap like any text, it lost its JSON shape in the middle, the
-/// wire could not read it, and a 264-line file written once came back to the
-/// model twice — 30,187 chars where a smaller write gets one line (12 of 184
-/// writes and 8 of 1,828 edits in a week of this machine's sessions).
-fn echoes_what_was_sent(canonical_ref: &str) -> bool {
+/// Measured and cut as JSON, an envelope over the cap lost its shape in the
+/// middle and the wire could not read it: a 264-line file written once came
+/// back to the model twice — 30,187 chars where a smaller write gets one line
+/// — and 240 searches in nine days were cut or folded though the rows of 197
+/// of them fit (2026-12-23).
+fn is_read_as_text(canonical_ref: &str) -> bool {
     use core_types::tool_names::CoreTool;
-    matches!(CoreTool::of(canonical_ref), Some(CoreTool::Write | CoreTool::Edit | CoreTool::MultiEdit))
+    CoreTool::of(canonical_ref).is_some_and(|tool| !matches!(tool, CoreTool::Read | CoreTool::Bash))
 }
 
-/// The spill file a `bash` run whose streams outgrew the in-memory cap names
-/// (`rawOutputPath`), holding every byte of it. `None` for every other tool
-/// and for a run that fit.
-fn bash_spill_path(canonical_ref: &str, enriched: &str) -> Option<String> {
-    if canonical_ref != "bash" {
-        return None;
-    }
-    serde_json::from_str::<runtime::BashCommandOutput>(enriched).ok()?.raw_output_path
+/// The run a `bash` result holds; `None` for every other tool.
+fn shell_run(canonical_ref: &str, enriched: &str) -> Option<runtime::BashCommandOutput> {
+    (canonical_ref == "bash").then(|| serde_json::from_str(enriched).ok()).flatten()
 }
 
 /// The whole output a spill holds; `None` for one that is already gone.
@@ -509,15 +505,15 @@ fn read_spill(path: &str) -> Option<String> {
         .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// A fold of a run past the in-memory cap, under a line naming the file
-/// that holds every byte of it and the tool that reads it (t-115139 Z1). The
-/// fold says how many lines it kept and not where the rest are, so a `cat`
-/// of seven files folded to one file's twelve lines left the model guessing
-/// what was missing; the cut it stands in for names the file on its first
-/// line.
-fn naming_the_whole_output(folded: String, spill: Option<&str>) -> String {
-    match spill {
-        Some(path) => format!("[bash] {}\n{folded}", runtime::whole_output_pointer(path)),
+/// A fold of a run, under the line the run's cut would have opened on: how it
+/// ended, and the file holding every byte of it with the tool that reads it
+/// (t-115139 Z1). The fold says how many lines it kept and neither of those:
+/// a `cat` of seven files folded to one file's twelve lines left the model
+/// guessing what was missing, and a test run that failed came back with no
+/// word that it had.
+fn under_the_first_line(folded: String, run: Option<&runtime::BashCommandOutput>) -> String {
+    match run {
+        Some(run) => run.first_line() + &folded,
         None => folded,
     }
 }
@@ -1932,25 +1928,29 @@ mod auto_format_guard_tests {
 
 #[cfg(test)]
 mod whole_output_tests {
-    use super::{bash_spill_path, naming_the_whole_output};
+    use super::{shell_run, under_the_first_line};
 
-    /// A fold of a cut run opens on the file holding all of it and the tool
-    /// that reads it (t-115139 Z1); a fold of anything else is left as it is.
+    /// A fold of a cut run opens on how the run ended, the file holding all of
+    /// it and the tool that reads it (t-115139 Z1); a fold of anything else is
+    /// left as it is.
     #[test]
-    fn a_fold_of_a_cut_run_names_the_whole_output_first() {
-        let envelope = serde_json::json!({ "stdout": "head", "stderr": "", "rawOutputPath": "/tmp/zo-bash-raw/1-2-3.log", "interrupted": false })
-            .to_string();
+    fn a_fold_of_a_run_says_how_it_ended_and_where_the_whole_output_is() {
+        let envelope = serde_json::json!({
+            "stdout": "head", "stderr": "", "rawOutputPath": "/tmp/zo-bash-raw/1-2-3.log", "interrupted": false,
+            "returnCodeInterpretation": "exit_code:101",
+        })
+        .to_string();
         let folded = "[digest] fast-model read 468 lines (16716 chars) of bash output and kept 12 verbatim; ⋯ marks omitted runs.\n# README";
-        let spill = bash_spill_path("bash", &envelope);
-        let named = naming_the_whole_output(folded.to_string(), spill.as_deref());
+        let named = under_the_first_line(folded.to_string(), shell_run("bash", &envelope).as_ref());
         assert_eq!(
             named.lines().next(),
-            Some("[bash] whole output: /tmp/zo-bash-raw/1-2-3.log — Read it with offset/limit"),
+            Some("[bash] exit: exit_code:101 · output cut in the middle — whole output: /tmp/zo-bash-raw/1-2-3.log — Read it with offset/limit"),
             "{named}"
         );
         assert!(named.ends_with(folded), "{named}");
-        assert_eq!(bash_spill_path("grep_search", &envelope), None);
+        assert_eq!(shell_run("grep_search", &envelope), None);
+        assert_eq!(under_the_first_line(folded.to_string(), None), folded);
         let fit = serde_json::json!({ "stdout": "short", "stderr": "", "rawOutputPath": null, "interrupted": false }).to_string();
-        assert_eq!(naming_the_whole_output(folded.to_string(), bash_spill_path("bash", &fit).as_deref()), folded);
+        assert_eq!(under_the_first_line(folded.to_string(), shell_run("bash", &fit).as_ref()), format!("[bash]\n{folded}"));
     }
 }

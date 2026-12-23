@@ -6109,7 +6109,7 @@ const CONTEXT_WAITS: &str = "runs when this turn ends";
 /// compaction window is not the model's, so the row naming it stands; no
 /// reminder waits and no memory recall is set up, so neither of their rows
 /// does; auto-compaction is on.
-const CONTEXT_BREAKDOWN: [&str; 12] = [
+const CONTEXT_BREAKDOWN: [&str; 11] = [
     "Context",
     "  Window             # tokens",
     "  In use             # (#%)",
@@ -6118,7 +6118,6 @@ const CONTEXT_BREAKDOWN: [&str; 12] = [
     "  Compaction window  # tokens (ladder % of this; In use % of Window)",
     "  Ladder",
     "    Microcompact     # (#%)",
-    "    State distill    # (#%)",
     "    Warn             # (#%)",
     "    Auto compact     # (#%)",
     "  Headroom           # until auto-compact",
@@ -11383,12 +11382,10 @@ async fn e2e_launch_contract_refuses_before_any_provider_request_and_keeps_the_r
         service.base_url(),
         &["--launch-contract", "1", "--model", &model, "--effort", &refused,
           "--events-bind", "127.0.0.1:0", "--permission-mode", "danger-full-access"],
-        &[("ZO_EVENTS_ADDR_FILE", &address_text), ("ZO_SERVE_TOKEN", "contract-canary-token"),
-          ("ZO_LAUNCH_REQUEST", r#"{"request_id":"req-t2773","agent":"zo"}"#)]).unwrap();
+        &[("ZO_EVENTS_ADDR_FILE", &address_text), ("ZO_SERVE_TOKEN", "contract-canary-token")]).unwrap();
     let mut client = connect_to_addr_file(&address, "contract-canary-token").await;
     let cap = client.call("session.capabilities", serde_json::json!({})).await.unwrap();
     assert_eq!(cap["launch"]["policy"], "exact", "{cap}");
-    assert_eq!(cap["launch"]["request_id"], "req-t2773");
     assert_eq!(cap["launch"]["validation"], serde_json::json!({"state":"refused","reason":"unsupported-effort"}));
     let contract = &cap["launch"]["contract"];
     assert_eq!(contract["version"], 1);
@@ -11445,58 +11442,43 @@ async fn e2e_launch_contract_accepts_an_exact_selection_and_reports_it_before_th
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn e2e_launch_contract_matrix_over_flag_env_settings_and_legacy() {
+async fn e2e_launch_contract_matrix_over_flag_and_legacy() {
     let layout = Layout::new();
     let service = ScriptedAnthropicService::text("legacy answer").await.unwrap();
     let (model, accepted, refused) = a_catalog_row_with_an_undeclared_effort();
-    let pipe = |args: &[&str], env: &[(&str, &str)]| {
-        run_pipe_with_env(&layout.cwd, &layout.home, &layout.sessions, &layout.state,
-            service.base_url(), args, b"say the legacy answer\n", env).unwrap()
+    let pipe = |args: &[&str]| {
+        run_pipe(&layout.cwd, &layout.home, &layout.sessions, &layout.state,
+            service.base_url(), args, b"say the legacy answer\n").unwrap()
     };
     let permission = ["--permission-mode", "danger-full-access", "--plain"];
 
-    // No flag: the same selection zo cannot honour exactly proceeds as today.
-    let legacy = pipe(&[&permission[..], &["--model", &model, "--effort", &refused]].concat(), &[]);
+    // No flag: the same selection zo cannot honour exactly proceeds as today,
+    // also where a settings file still holds the key an older zo read.
+    fs::write(layout.home.join("settings.json"), br#"{"smart":{"autoClassifier":"off"},"launchContract":1}"#).unwrap();
+    let legacy = pipe(&[&permission[..], &["--model", &model, "--effort", &refused]].concat());
     assert!(legacy.status.success(), "{}", String::from_utf8_lossy(&legacy.stderr));
     assert!(String::from_utf8_lossy(&legacy.stdout).contains("legacy answer"));
     assert_eq!(service.request_bodies().await.len(), 1);
 
     // The flag: refused by name, nonzero, and the provider is not asked.
-    let flagged = pipe(&[&permission[..], &["--launch-contract", "1", "--model", &model, "--effort", &refused]].concat(), &[]);
+    let flagged = pipe(&[&permission[..], &["--launch-contract", "1", "--model", &model, "--effort", &refused]].concat());
     assert_eq!(flagged.status.code(), Some(LAUNCH_REFUSED_EXIT), "{}", String::from_utf8_lossy(&flagged.stderr));
     let stderr = String::from_utf8_lossy(&flagged.stderr);
     assert!(stderr.contains("unsupported-effort") && stderr.contains(&refused) && stderr.contains(&model), "{stderr}");
     assert_eq!(service.request_bodies().await.len(), 1, "a refused launch asked the provider");
 
     // A literal the catalog has no facts for is never snapped to a neighbour.
-    let unknown = pipe(&[&permission[..], &["--launch-contract", "1", "--model", "no-such-model-t2773"]].concat(), &[]);
+    let unknown = pipe(&[&permission[..], &["--launch-contract", "1", "--model", "no-such-model-t2773"]].concat());
     assert_eq!(unknown.status.code(), Some(LAUNCH_REFUSED_EXIT));
     assert!(String::from_utf8_lossy(&unknown.stderr).contains("unsupported-model"));
 
-    // The request envelope must agree with argv.
-    let conflicting = pipe(&[&permission[..], &["--launch-contract", "1", "--model", &model]].concat(),
-        &[("ZO_LAUNCH_REQUEST", r#"{"agent":"codex"}"#)]);
-    assert_eq!(conflicting.status.code(), Some(LAUNCH_REFUSED_EXIT));
-    assert!(String::from_utf8_lossy(&conflicting.stderr).contains("agent-mismatch"));
-
     // An unknown guard version fails explicitly instead of running unguarded.
-    let future = pipe(&[&permission[..], &["--launch-contract", "2", "--model", &model]].concat(), &[]);
+    let future = pipe(&[&permission[..], &["--launch-contract", "2", "--model", &model]].concat());
     assert!(!future.status.success());
     assert!(String::from_utf8_lossy(&future.stderr).contains("exact-launch-unavailable"));
 
-    // The env door and the settings door open the same guard.
-    let by_env = pipe(&[&permission[..], &["--model", &model, "--effort", &refused]].concat(), &[("ZO_LAUNCH_CONTRACT", "1")]);
-    assert_eq!(by_env.status.code(), Some(LAUNCH_REFUSED_EXIT));
-    fs::write(layout.home.join("settings.json"), br#"{"smart":{"autoClassifier":"off"},"launchContract":1}"#).unwrap();
-    let by_settings = pipe(&[&permission[..], &["--model", &model, "--effort", &refused]].concat(), &[]);
-    assert_eq!(by_settings.status.code(), Some(LAUNCH_REFUSED_EXIT));
-    let by_settings_off = pipe(&[&permission[..], &["--launch-contract", "0", "--model", &model, "--effort", &refused]].concat(), &[]);
-    assert!(by_settings_off.status.success(), "the flag could not turn the settings door off");
-    fs::write(layout.home.join("settings.json"), br#"{"smart":{"autoClassifier":"off"}}"#).unwrap();
-    assert_eq!(service.request_bodies().await.len(), 2);
-
     // JSON consumers get the verdict as one typed line, on stdout, before anything else.
-    let json = pipe(&[&permission[..], &["--json", "--launch-contract", "1", "--model", &model, "--effort", &refused]].concat(), &[]);
+    let json = pipe(&[&permission[..], &["--json", "--launch-contract", "1", "--model", &model, "--effort", &refused]].concat());
     assert_eq!(json.status.code(), Some(LAUNCH_REFUSED_EXIT));
     let first: serde_json::Value = serde_json::from_str(String::from_utf8_lossy(&json.stdout).lines().next().unwrap_or("{}")).unwrap();
     assert_eq!(first["type"], "launch_refused");
@@ -11505,9 +11487,9 @@ async fn e2e_launch_contract_matrix_over_flag_env_settings_and_legacy() {
     assert_eq!(first["requested"]["effort"], refused);
 
     // And an accepted exact launch through the pipe runs one ordinary turn.
-    let exact = pipe(&[&permission[..], &["--launch-contract", "1", "--model", &model, "--effort", &accepted]].concat(), &[]);
+    let exact = pipe(&[&permission[..], &["--launch-contract", "1", "--model", &model, "--effort", &accepted]].concat());
     assert!(exact.status.success(), "{}", String::from_utf8_lossy(&exact.stderr));
-    assert_eq!(service.request_bodies().await.len(), 3);
+    assert_eq!(service.request_bodies().await.len(), 2);
 }
 
 /* ---- t-2513: the teammate lifecycle contract ---- */
@@ -11915,6 +11897,43 @@ async fn e2e_a_teammate_closes_itself_when_its_idle_budget_runs_out() {
     assert!(run.exit_code(Duration::from_secs(10)).is_some());
     println!("idle-budget | closed after {:.2}s of idling (budget 1.5s)", waited.as_secs_f64());
     drop(parent);
+    let _ = run.finish();
+}
+
+/// A helper whose definition names no tool has none in its pane either: the
+/// empty list its parent carries is a list, not a missing one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_a_teammate_carried_an_empty_tool_list_is_offered_no_tool() {
+    use runtime::subagent_panes::Exit;
+
+    let layout = Layout::new();
+    let service = ScriptedAnthropicService::text("quick answer\n").await.expect("start script");
+    let directory = layout.root.path().join("agent-bare-1");
+    fs::create_dir_all(&directory).expect("teammate directory");
+    let mut brief = teammate_brief_v2(
+        "agent-bare-1",
+        "Answer quickly.",
+        "general-purpose",
+        "danger-full-access",
+        None,
+        Some(60_000),
+    );
+    brief.harness.as_mut().expect("harness").allowed_tools.clear();
+    brief.write(&directory).expect("write brief");
+    let dir_arg = directory.to_string_lossy().into_owned();
+    let run = pty(&layout, service.base_url(), &["--teammate", &dir_arg]);
+    let first = wait_for_turn_result(&directory, 1, Duration::from_secs(20));
+    assert_eq!(first.exit, Exit::Ok, "{first:?}");
+    let bodies = service.request_bodies().await;
+    let request: serde_json::Value = serde_json::from_str(&bodies[0]).expect("request body is JSON");
+    // Neither the list nor the choice: a provider may refuse a `tool_choice`
+    // beside an empty list.
+    assert!(
+        request.get("tools").is_none() && request.get("tool_choice").is_none(),
+        "a role with no tool was offered {} {}",
+        request["tools"],
+        request["tool_choice"]
+    );
     let _ = run.finish();
 }
 
@@ -14886,6 +14905,32 @@ async fn marks_new_chat_reads_saved_roles_independently() {
     assert!(service.request_bodies().await.is_empty());
 }
 
+/// The key that steps the effort saves the effort alone. This conversation's
+/// model came with its run (`--settings`): the default stays what the person
+/// chose, and `/harness` names what `/new` opens on in this run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_stepping_the_effort_saves_no_model() {
+    let layout = Layout::new();
+    let home = layout.home.join("settings.json");
+    fs::write(&home, br#"{"model":"opus","reasoningEffort":"high","smart":{"autoClassifier":"off"}}"#).unwrap();
+    let file = layout.home.join("run-settings.json");
+    fs::write(&file, br#"{"model":"sonnet"}"#).unwrap();
+    let service = ScriptedAnthropicService::text("unused").await.unwrap();
+    let mut args = interactive_args().to_vec();
+    args.extend(["--settings", file.to_str().unwrap()]);
+    let mut run = pty_with_env(&layout, service.base_url(), &args, &[ENGLISH_MENU]);
+    run.wait_for("Ask zo to do anything", TEST_TIMEOUT);
+    run.send(b"\x1b,").expect("one step down");
+    run.send(b"/harness\r").expect("read the setup");
+    let sonnet = api::resolve_catalog_alias("sonnet");
+    run.wait_for_screen(&format!("Lead        {sonnet} medium"), 40, TEST_TIMEOUT);
+    run.wait_for_screen(&format!("New chats: {sonnet} medium"), 40, TEST_TIMEOUT);
+    let _ = run.finish();
+    let saved: serde_json::Value = serde_json::from_slice(&fs::read(&home).unwrap()).unwrap();
+    assert_eq!((saved["model"].as_str(), saved["reasoningEffort"].as_str()), (Some("opus"), Some("medium")));
+    assert!(service.request_bodies().await.is_empty());
+}
+
 /// `--plain` on an open PTY must exit 0 on `/exit` + Enter alone without any
 /// further input, EOF (Ctrl-D), or terminal hang-up.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -14924,7 +14969,6 @@ fn configure_hermetic_zo_command(
             || key.starts_with("ZO_EVENTS_")
             || key.starts_with("ZO_SERVE_")
             || key.starts_with("ZO_MODEL_")
-            || key.starts_with("ZO_LAUNCH_")
         {
             command.env_remove(name);
         }

@@ -2168,10 +2168,6 @@ impl ToolGroup {
         true
     }
 
-    pub fn complete_with_kind(&mut self, id: &str, outcome: Outcome, kind: ToolKind) -> bool {
-        self.complete_as(id, outcome, Some(kind), false).is_some()
-    }
-
     /// Complete the newest announcement and preserve its effective kind and retry outcome.
     pub(super) fn complete_as(&mut self, id: &str, outcome: Outcome, kind: Option<ToolKind>, retried: bool) -> Option<&mut ToolCall> {
         let at = self.calls.iter().rposition(|call| call.id == id)?;
@@ -2182,6 +2178,7 @@ impl ToolGroup {
     }
 
     /// 아직 안 끝난 호출을 실패로 닫는다(턴 취소·패닉) — codex `mark_failed`.
+    /// Returns each closed call's `(id, kind)` so callers can tally them honestly.
     ///
     /// The closed call carries its reason as its output, so its ✘ row says
     /// why ([`super::strings::TOOL_CALL_INTERRUPTED`]) instead of standing as
@@ -2189,12 +2186,6 @@ impl ToolGroup {
     /// failed call without an error result, and a running cell is never
     /// retired by another announce (the app's live-slot rule), so a
     /// result with `is_error: false` is never drawn as a failure (t-3063).
-    pub fn mark_failed(&mut self) {
-        let _ = self.mark_failed_calls();
-    }
-
-    /// Close unfinished calls as interrupted before their result and return
-    /// each closed call's `(id, kind)` so callers can tally them honestly.
     pub(super) fn mark_failed_calls(&mut self) -> Vec<(String, ToolKind)> {
         let mut interrupted = Vec::new();
         for call in &mut self.calls {
@@ -4070,11 +4061,9 @@ mod tests {
             false,
         );
         let result_kind = ToolKind::from_result(&body).expect("typed plan result");
-        assert!(group.complete_with_kind(
-            "a",
-            Outcome::from_result(false, &body, ""),
-            result_kind,
-        ));
+        assert!(group
+            .complete_as("a", Outcome::from_result(false, &body, ""), Some(result_kind), false)
+            .is_some());
 
         assert_eq!(
             plain(&group.lines(60, Duration::ZERO)),
@@ -4680,7 +4669,7 @@ mod tests {
         };
         let mut group = ToolGroup::new(announce("e1", "src/a.rs"));
         group.push(announce("e2", "src/b.rs"));
-        group.mark_failed();
+        group.mark_failed_calls();
 
         let lines = plain(&group.lines(140, Duration::ZERO));
         let why = result(super::super::strings::TOOL_CALL_INTERRUPTED);

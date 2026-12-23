@@ -386,8 +386,7 @@ pub enum WireModelSource {
 }
 
 impl WireModelSource {
-    /// Every source, in resolution order — the one table [`Self::as_tag`] and
-    /// [`Self::from_tag`] both walk.
+    /// Every source, in resolution order.
     pub const ALL: [Self; 9] = [
         Self::Session,
         Self::RefusalFallback,
@@ -400,7 +399,7 @@ impl WireModelSource {
         Self::ExecImplementer,
     ];
 
-    /// Stable `snake_case` wire tag for JSON sinks; [`Self::from_tag`] inverts it.
+    /// Stable `snake_case` wire tag for JSON sinks.
     #[must_use]
     pub const fn as_tag(self) -> &'static str {
         match self {
@@ -414,12 +413,6 @@ impl WireModelSource {
             Self::DeepVerify => "deep_verify",
             Self::ExecImplementer => "exec_implementer",
         }
-    }
-
-    /// The source a wire tag names, or `None` for an unknown tag.
-    #[must_use]
-    pub fn from_tag(tag: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|source| source.as_tag() == tag)
     }
 }
 
@@ -961,19 +954,6 @@ impl NotificationRoad {
     #[must_use]
     pub const fn delivered(self) -> bool {
         matches!(self, Self::Window | Self::Terminal)
-    }
-
-    /// The road a wire word names, for a consumer on the other end.
-    #[must_use]
-    pub fn parse(word: &str) -> Option<Self> {
-        [
-            Self::Window,
-            Self::Terminal,
-            Self::SkippedAttended,
-            Self::SkippedNowhere,
-        ]
-        .into_iter()
-        .find(|road| road.as_str() == word)
     }
 }
 

@@ -86,10 +86,16 @@ impl<C, T: ToolExecutor> ConversationRuntime<C, T> {
     /// about in every turn and refused in a read-only one. Learned here, on
     /// the turn's own task, the table follows the registry without a lock,
     /// and a tool that declares nothing stays at the highest grade.
+    ///
+    /// An MCP server that is listed again may declare a tool anew, so its
+    /// tools are looked up at every call. No other tool's grade changes in a
+    /// session.
     pub(super) fn learn_declared_mode(&mut self, tool_name: &str, input: &str) {
         let carried = crate::permissions::carried_call(tool_name, input);
         let name = carried.as_ref().map_or(tool_name, |(name, _)| name.as_str());
-        if self.permission_policy.has_tool_requirement(name) {
+        if self.permission_policy.has_tool_requirement(name)
+            && !name.starts_with(crate::tool_guard::MCP_TOOL_PREFIX)
+        {
             return;
         }
         if let Some(mode) = self.tool_executor.declared_mode(name) {
@@ -161,12 +167,6 @@ impl<'a> ToldCall<'a> {
         }
     }
 }
-
-/// Predicate the host installs to mark tools whose execution may block. This is
-/// retained as compatibility metadata for dynamic plugin/MCP registrations; the
-/// live streaming path uses [`ConcurrentDispatchFn`] for every ordinary tool
-/// when that seam is installed.
-pub type LongRunningPredicate = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 /// Trait implemented by tool dispatchers that execute model-requested tools.
 pub trait ToolExecutor {
@@ -320,72 +320,6 @@ pub(super) fn is_concurrency_safe(tool_name: &str) -> bool {
             // GetAgentCompletion 은 read-only polling — 같은 turn 에 여러 개
             // 호출되면 병렬 spawn_blocking 으로 worker 절약.
             | "GetAgentCompletion"
-    )
-}
-
-/// 호출이 **수십 ms~수십 초** 차단될 수 있는 도구.
-///
-/// This list is retained for host predicates and tests, but live streaming no
-/// longer relies on this allow-list as the only guard: when
-/// [`ConcurrentDispatchFn`] is installed, every ordinary permitted tool runs
-/// through `spawn_blocking`, while mutating order remains sequential.
-///
-/// **왜 `block_in_place` 로 부족한가:** live TUI 의 turn loop
-/// (`turn_controller.rs`) 는 agent future 와 `render_tick` 을 **같은
-/// `select!`** 에서 폴링한다. 도구가 `block_in_place` 로 동기 차단되면 그
-/// `select!` future 전체가 현재 스레드에서 멈춰 `render_tick` 팔이 돌지
-/// 못한다 → spinner/elapsed 가 얼고, 도구 완료 시 누적된 `RenderBlock` 이
-/// 한꺼번에 쏟아진다 (freeze-then-burst). `spawn_blocking().await` 는 그
-/// 지점에서 future 를 yield 해 `render_tick` 이 매 frame 정상 동작한다.
-/// (`concurrent_dispatch` 가 설정된 live 경로에서만 `spawn_blocking` 분기를
-/// 탄다 — [`crate::conversation`] 의 dispatch 참조.)
-///
-/// 등록 대상: 서브프로세스(`Bash`), 파일/절차 로드(`Skill`), 네트워크
-/// I/O(`WebFetch`/`WebSearch`, `RemoteTrigger` 의 HTTP 왕복, `MCPTool` 의 MCP 서버 RPC),
-/// Condvar/sleep 기반 폴링(`GetAgentCompletion`/
-/// `SpawnMultiAgent`). 직렬 순서는 유지된다 — Pass 3 가 각 도구의
-/// `spawn_blocking` 을 `.await` 로 기다린 뒤 다음 도구를 실행하므로
-/// mutate 도구의 순서 보장은 깨지지 않는다.
-///
-/// `RemoteTrigger`/`MCPTool` 는 모두 동기 dispatch 래퍼가 내부에서
-/// `block_on`(HTTP) 또는 MCP 서버 IO 로 차단될 수 있다. 등록하지 않으면
-/// `block_in_place` 경로를 타 turn loop 의 `render_tick` 이 멈춰
-/// spinner/elapsed 가 얼고 freeze-then-burst 가 발생한다 (`WebFetch` 와
-/// 동일 패턴).
-#[allow(dead_code)]
-pub(super) fn is_long_running(tool_name: &str) -> bool {
-    // A subprocess, and filesystem walks over a large worktree that can block
-    // for seconds — the core tools under any of their names.
-    if matches!(CoreTool::of(tool_name), Some(CoreTool::Bash | CoreTool::Glob | CoreTool::Grep)) {
-        return true;
-    }
-    matches!(
-        tool_name,
-        "WebFetch"
-            | "WebSearch"
-            | "Skill"
-            | "RemoteTrigger"
-            | "MCPTool"
-            | "GetAgentCompletion"
-            | "SpawnMultiAgent"
-            // A single `Agent` call now blocks until the sub-agent finishes
-            // (synchronous, like `SpawnMultiAgent`), so it must take the
-            // `spawn_blocking` path too — otherwise the wait freezes the TUI
-            // render loop instead of streaming the sub-agent's progress.
-            | "Agent"
-            | "Workflow"
-            // `session_recall` search mode loads and scans up to 100 prior
-            // session transcripts off disk synchronously — seconds of blocking
-            // I/O for a user with many sessions. Without this it freezes the TUI
-            // render loop (frozen spinner/elapsed, then a burst) like Glob/Grep.
-            | "session_recall"
-            // Language-server / MCP-server RPC — same blocking network/IO as
-            // `MCPTool`; without this they take the `block_in_place` path and
-            // freeze the TUI render loop on a slow server (the same
-            // freeze-then-burst as `WebFetch`).
-            | "LSP"
-            | "ListMcpResourcesTool"
-            | "ReadMcpResourceTool"
     )
 }
 

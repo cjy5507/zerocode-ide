@@ -102,9 +102,6 @@ pub fn build_plugin_manager(
     plugin_config.registry_path = plugin_settings
         .registry_path()
         .map(|path| resolve_plugin_path(cwd, loader.config_home(), path));
-    plugin_config.bundled_root = plugin_settings
-        .bundled_root()
-        .map(|path| resolve_plugin_path(cwd, loader.config_home(), path));
     let primary = loader.config_home();
     plugin_config.discovery_install_roots = loader
         .config_roots()

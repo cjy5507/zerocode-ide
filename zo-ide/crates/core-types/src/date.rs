@@ -3,7 +3,7 @@
 //! Single owner of the civil-from-days conversion (Howard Hinnant's
 //! `civil_from_days` algorithm), of "today as `YYYY-MM-DD`", and of the
 //! local zone — its offset and its name. The CLI
-//! system prompt, sub-agent prompts, and the usage dashboard all format
+//! system prompt and sub-agent prompts both format
 //! dates from here so they cannot drift apart — and so nobody is tempted
 //! to hardcode a "today" constant again (the prompt date was frozen at
 //! `2026-03-31` for months because of exactly that).
@@ -341,8 +341,7 @@ fn rfc3339_offset_secs(offset: &str) -> Option<i64> {
 /// Days since the Unix epoch for a `YYYY-MM-DD` label, or `None` when the text
 /// is not that shape.
 ///
-/// The usage dashboard's daily labels are produced by
-/// [`utc_date_from_unix_secs`], so this is the trip back — a monthly `YYYY-MM`
+/// The trip back from [`utc_date_from_unix_secs`] — a monthly `YYYY-MM`
 /// label is deliberately rejected rather than guessed at.
 #[must_use]
 pub fn unix_days_from_date_label(label: &str) -> Option<i64> {

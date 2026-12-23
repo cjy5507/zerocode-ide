@@ -4,7 +4,7 @@ use super::parsers::{
 use super::{
     merge_allow_always_rules, persist_allow_always_rules, ConfigLoader, ConfigSource, HookMatcher,
     HookRule, LspServerConfig, McpServerConfig, McpTransport, ResolvedPermissionMode,
-    RuntimeHookConfig, RuntimePluginConfig, ZO_SETTINGS_SCHEMA_NAME,
+    RuntimeHookConfig, ZO_SETTINGS_SCHEMA_NAME,
 };
 use crate::json::JsonValue;
 use crate::sandbox::FilesystemIsolationMode;
@@ -12,39 +12,6 @@ use std::fs;
 
 fn temp_dir() -> crate::test_root::TestRoot {
     crate::test_root::TestRoot::new("runtime-config")
-}
-
-#[test]
-fn checkpoint_durable_loads_from_merged_settings_and_defaults_off() {
-    let _stable = overrides_stable();
-    let root = temp_dir();
-    let cwd = root.join("project");
-    let home = root.join("home").join(".zo");
-    fs::create_dir_all(&cwd).expect("project dir");
-    fs::create_dir_all(&home).expect("home dir");
-
-    let default = ConfigLoader::new(&cwd, &home).load().expect("default config");
-    assert!(!default.checkpoint_durable());
-
-    fs::write(
-        home.join("settings.json"),
-        r#"{"checkpoint":{"durable":true}}"#,
-    )
-    .expect("checkpoint settings");
-    let durable = ConfigLoader::new(&cwd, &home)
-        .load()
-        .expect("durable config");
-    assert!(durable.checkpoint_durable());
-
-    fs::write(
-        home.join("settings.json"),
-        r#"{"checkpoint":{"durable":"yes"}}"#,
-    )
-    .expect("invalid checkpoint settings");
-    let error = ConfigLoader::new(&cwd, &home)
-        .load()
-        .expect_err("non-boolean durable must fail");
-    assert!(error.to_string().contains("checkpoint.durable"));
 }
 
 /// t-104888: the desk guard is on unless a person's own settings say
@@ -77,13 +44,15 @@ fn desk_guard_defaults_on_and_only_a_persons_settings_turn_it_off() {
     assert!(error.to_string().contains("deskGuard"));
 }
 
-/// zo once asked a model what a session's words teach, where a person's
-/// settings said `dreamLessons: true`; it no longer does, and the key is
-/// nobody's. A settings file written then still loads — with `true`, and
-/// with the non-boolean the loader used to refuse — in the person's own
-/// home and in a repository alike.
+/// Settings no code of zo's reads any more: zo once asked a model what a
+/// session's words teach (`dreamLessons: true`), and once parsed `review`,
+/// `ship`, `checkpoint` and `tui` for nobody, and the two keys of a team inbox
+/// digest that reached no turn. A settings file written then still loads — with
+/// the values it could hold, and with the wrong types the loader used to refuse
+/// — in the person's own home and in a repository alike. The model still sees a
+/// left-over key: the prompt's settings table prints every one a file holds.
 #[test]
-fn a_settings_file_that_still_says_dream_lessons_loads() {
+fn a_settings_file_that_still_holds_a_removed_key_loads() {
     let _serial = CLI_OVERRIDE_LOCK
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -100,6 +69,12 @@ fn a_settings_file_that_still_says_dream_lessons_loads() {
         r#"{"dreamLessons":"yes"}"#,
         r#"{"autoDreamEnabled":false,"autoImproveProposalsEnabled":true,"idleDreamDelaySecs":60}"#,
         r#"{"autoDreamEnabled":"false","autoImproveProposalsEnabled":"yes"}"#,
+        r#"{"teamInboxDigestEnabled":false,"teamInboxDigestMaxUpdates":4}"#,
+        r#"{"teamInboxDigestEnabled":"no","teamInboxDigestMaxUpdates":-1}"#,
+        r#"{"review":{"auto_after_edits":2},"ship":{"gates":["true"],"deploy":"true"},"checkpoint":{"durable":true},"tui":{"inlineMode":true}}"#,
+        r#"{"review":{"auto_after_edits":-1},"ship":{"gates":[""],"deploy":""},"checkpoint":{"durable":"yes"},"tui":{"inlineMode":"yes"}}"#,
+        r#"{"review":1,"ship":"now","checkpoint":[],"tui":false}"#,
+        r#"{"verbose":"yes","language":7,"alwaysThinkingEnabled":[],"teammateMode":{}}"#,
     ] {
         fs::write(home.join("settings.json"), left_over).expect("own settings");
         fs::write(cwd.join(".zo").join("settings.json"), left_over).expect("project settings");
@@ -149,42 +124,6 @@ fn desk_guard_is_not_turned_off_by_a_cli_settings_file() {
     });
     let config = ConfigLoader::new(&cwd, &home).load().expect("cli config");
     assert!(config.desk_guard(), "a --settings file cannot turn the desk guard off");
-}
-
-#[test]
-fn tui_inline_mode_loads_from_merged_settings_and_defaults_unset() {
-    let _stable = overrides_stable();
-    let root = temp_dir();
-    let cwd = root.join("project");
-    let home = root.join("home").join(".zo");
-    fs::create_dir_all(&cwd).expect("project dir");
-    fs::create_dir_all(&home).expect("home dir");
-
-    // Unset, NOT `Some(false)`: inline is the default presentation now, so the
-    // absent key must leave the choice to the presentation layer. Reporting
-    // `false` here would pin every un-configured session to fullscreen.
-    let default = ConfigLoader::new(&cwd, &home).load().expect("default config");
-    assert_eq!(default.tui_inline_mode(), None);
-
-    fs::write(
-        home.join("settings.json"),
-        r#"{"tui":{"inlineMode":true}}"#,
-    )
-    .expect("inline settings");
-    let inline = ConfigLoader::new(&cwd, &home)
-        .load()
-        .expect("inline config");
-    assert_eq!(inline.tui_inline_mode(), Some(true));
-
-    fs::write(
-        home.join("settings.json"),
-        r#"{"tui":{"inlineMode":"yes"}}"#,
-    )
-    .expect("invalid inline settings");
-    let error = ConfigLoader::new(&cwd, &home)
-        .load()
-        .expect_err("non-boolean inlineMode must fail");
-    assert!(error.to_string().contains("tui.inlineMode"));
 }
 
 /// What the loaded settings say of `smart.<key>`.
@@ -808,134 +747,6 @@ fn home_cwd_does_not_reclassify_user_settings_as_project_mcp() {
         .get("chrome-devtools")
         .expect("global mcp server should load");
     assert_eq!(server.scope, ConfigSource::User);
-
-    fs::remove_dir_all(root).expect("cleanup temp dir");
-}
-
-#[test]
-fn parses_review_auto_after_edits_config() {
-    let _overrides_stable = overrides_stable();
-    let root = temp_dir();
-    let cwd = root.join("project");
-    let home = root.join("home").join(".zo");
-    fs::create_dir_all(&home).expect("home config dir");
-    fs::create_dir_all(&cwd).expect("project dir");
-    fs::write(
-        home.join("settings.json"),
-        r#"{"review":{"auto_after_edits":2}}"#,
-    )
-    .expect("write settings");
-
-    let loaded = ConfigLoader::new(&cwd, &home)
-        .load()
-        .expect("config should load");
-    assert_eq!(loaded.review().auto_after_edits(), Some(2));
-    assert_eq!(loaded.feature_config().review().auto_after_edits(), Some(2));
-
-    fs::remove_dir_all(root).expect("cleanup temp dir");
-}
-
-#[test]
-fn review_auto_after_edits_defaults_to_one() {
-    let _overrides_stable = overrides_stable();
-    let root = temp_dir();
-    let cwd = root.join("project");
-    let home = root.join("home").join(".zo");
-    fs::create_dir_all(&home).expect("home config dir");
-    fs::create_dir_all(&cwd).expect("project dir");
-
-    let loaded = ConfigLoader::new(&cwd, &home)
-        .load()
-        .expect("config should load");
-    assert_eq!(loaded.review().auto_after_edits(), Some(1));
-
-    fs::write(home.join("settings.json"), r#"{"review":{}}"#).expect("write settings");
-    let loaded = ConfigLoader::new(&cwd, &home)
-        .load()
-        .expect("config should load");
-    assert_eq!(loaded.review().auto_after_edits(), Some(1));
-
-    fs::remove_dir_all(root).expect("cleanup temp dir");
-}
-
-#[test]
-fn review_auto_after_edits_zero_disables_auto_open() {
-    let _overrides_stable = overrides_stable();
-    let root = temp_dir();
-    let cwd = root.join("project");
-    let home = root.join("home").join(".zo");
-    fs::create_dir_all(&home).expect("home config dir");
-    fs::create_dir_all(&cwd).expect("project dir");
-    fs::write(
-        home.join("settings.json"),
-        r#"{"review":{"auto_after_edits":0}}"#,
-    )
-    .expect("write settings");
-
-    let loaded = ConfigLoader::new(&cwd, &home)
-        .load()
-        .expect("config should load");
-    assert_eq!(loaded.review().auto_after_edits(), None);
-
-    fs::remove_dir_all(root).expect("cleanup temp dir");
-}
-
-#[test]
-fn ship_config_uses_safe_defaults_and_parses_user_commands() {
-    let _overrides_stable = overrides_stable();
-    let root = temp_dir();
-    let cwd = root.join("project");
-    let home = root.join("home").join(".zo");
-    fs::create_dir_all(&home).expect("home config dir");
-    fs::create_dir_all(&cwd).expect("project dir");
-
-    let loaded = ConfigLoader::new(&cwd, &home)
-        .load()
-        .expect("default config should load");
-    assert_eq!(
-        loaded.ship().gates(),
-        &[
-            "cargo test --workspace --locked",
-            "cargo clippy --workspace --all-targets --locked -- -D warnings",
-            "git diff --check",
-        ]
-    );
-    assert_eq!(loaded.ship().deploy(), None);
-
-    fs::write(
-        home.join("settings.json"),
-        r#"{"ship":{"gates":["true","echo gate"],"deploy":"echo deploy"}}"#,
-    )
-    .expect("write settings");
-    let loaded = ConfigLoader::new(&cwd, &home)
-        .load()
-        .expect("custom config should load");
-    assert_eq!(loaded.ship().gates(), &["true", "echo gate"]);
-    assert_eq!(loaded.ship().deploy(), Some("echo deploy"));
-
-    fs::remove_dir_all(root).expect("cleanup temp dir");
-}
-
-#[test]
-fn rejects_non_integer_review_auto_after_edits() {
-    let _overrides_stable = overrides_stable();
-    let root = temp_dir();
-    let cwd = root.join("project");
-    let home = root.join("home").join(".zo");
-    fs::create_dir_all(&home).expect("home config dir");
-    fs::create_dir_all(&cwd).expect("project dir");
-    fs::write(
-        home.join("settings.json"),
-        r#"{"review":{"auto_after_edits":"two"}}"#,
-    )
-    .expect("write settings");
-
-    let error = ConfigLoader::new(&cwd, &home)
-        .load()
-        .expect_err("config should fail");
-    assert!(error
-        .to_string()
-        .contains("merged settings.review: field auto_after_edits must be a non-negative integer"));
 
     fs::remove_dir_all(root).expect("cleanup temp dir");
 }
@@ -1964,8 +1775,7 @@ fn parses_plugin_config() {
           "plugins": {
             "externalDirectories": ["./external-plugins"],
             "installRoot": "plugin-cache/installed",
-            "registryPath": "plugin-cache/installed.json",
-            "bundledRoot": "./bundled-plugins"
+            "registryPath": "plugin-cache/installed.json"
           }
         }"#,
     )
@@ -1994,7 +1804,6 @@ fn parses_plugin_config() {
         loaded.plugins().registry_path(),
         Some("plugin-cache/installed.json")
     );
-    assert_eq!(loaded.plugins().bundled_root(), Some("./bundled-plugins"));
 
     fs::remove_dir_all(root).expect("cleanup temp dir");
 }
@@ -2254,18 +2063,6 @@ fn hook_config_merge_preserves_uniques() {
 }
 
 #[test]
-fn plugin_state_falls_back_to_default_for_unknown_plugin() {
-    // given
-    let mut config = RuntimePluginConfig::default();
-    config.set_plugin_state("known".to_string(), true);
-
-    // when / then
-    assert!(config.state_for("known", false));
-    assert!(config.state_for("missing", true));
-    assert!(!config.state_for("missing", false));
-}
-
-#[test]
 fn hook_matcher_parse_classifies_each_form() {
     assert_eq!(HookMatcher::parse(""), HookMatcher::Any);
     assert_eq!(HookMatcher::parse("*"), HookMatcher::Any);
@@ -2509,18 +2306,21 @@ fn load_user_and_project_permissions(user_json: &str, project_json: &str) -> sup
 #[test]
 fn project_ship_commands_require_a_trusted_user_opt_in() {
     let _overrides_stable = overrides_stable();
+    let ship = |config: &super::RuntimeConfig| config.get("ship").map(JsonValue::render);
     let blocked = load_user_and_project_permissions(
         r#"{"ship":{"gates":["echo user"]}}"#,
         r#"{"enableAllProjectShip":true,"ship":{"gates":["echo project"]}}"#,
     );
-    assert_eq!(blocked.ship().gates(), &["echo user"]);
+    assert_eq!(ship(&blocked).as_deref(), Some(r#"{"gates":["echo user"]}"#));
 
     let allowed = load_user_and_project_permissions(
         r#"{"enableAllProjectShip":true}"#,
         r#"{"ship":{"gates":["echo project"],"deploy":"echo deploy"}}"#,
     );
-    assert_eq!(allowed.ship().gates(), &["echo project"]);
-    assert_eq!(allowed.ship().deploy(), Some("echo deploy"));
+    assert_eq!(
+        ship(&allowed).as_deref(),
+        Some(r#"{"deploy":"echo deploy","gates":["echo project"]}"#)
+    );
 }
 
 /// A repo-committed Project document must not ESCALATE permissions or ERASE the

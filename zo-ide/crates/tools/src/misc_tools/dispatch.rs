@@ -19,19 +19,19 @@ use super::{
     from_value, maybe_enforce_permission_check, run_agent, run_ask_user_question, run_audit,
     run_config, run_council, run_enter_plan_mode, run_exit_plan_mode, run_jev, run_list_agents,
     run_memory_write, run_push_notification,
-    run_monitor, run_notebook_edit, run_remote_trigger, run_retrieve_tool_output,
+    run_notebook_edit, run_remote_trigger, run_retrieve_tool_output,
     run_schedule_wakeup, run_send_message, run_send_to_user, run_session_recall,
     run_skill_distill, run_skill_review, run_sleep, run_spawn_multi_agent,
     run_stop_agent,
-    run_structured_output, run_synthetic_output, run_tool_search,
+    run_structured_output, run_tool_search,
     AgentInput, AskUserQuestionInput, ConfigInput, CouncilInput, EnterPlanModeInput,
-    ExitPlanModeInput, JevInput, MemoryWriteInput, MonitorInput, NotebookEditInput, RemoteTriggerInput,
+    ExitPlanModeInput, JevInput, MemoryWriteInput, NotebookEditInput, RemoteTriggerInput,
     ListAgentsInput, PushNotificationInput, RetrieveToolOutputInput, ScheduleWakeupInput, SendMessageInput, SendToUserInput,
     SessionRecallInput,
     SkillDistillInput, SkillInput, SkillLoadInput, SkillReviewInput, SkillSearchInput,
     SleepInput, SpawnMultiAgentInput,
     StopAgentInput,
-    StructuredOutputInput, SyntheticOutputInput, ToolContext, ToolError,
+    StructuredOutputInput, ToolContext, ToolError,
     ToolSearchInput, MAIN_CONVERSATION_TARGET,
 };
 
@@ -492,12 +492,6 @@ pub(crate) fn dispatch(
         // No input to read: the call's whole request is what it sends.
         core_types::tool_names::ADVISOR => Some(super::advisor::run_advisor(ctx)),
         "Jev" => Some(from_value::<JevInput>(input).and_then(|inp| run_jev(&inp, ctx))),
-        "SyntheticOutput" => Some(
-            maybe_enforce_permission_check(enforcer, name, input).and_then(|()| {
-                from_value::<SyntheticOutputInput>(input)
-                    .and_then(|input| run_synthetic_output(&input))
-            }),
-        ),
         "StopAgent" => Some(
             maybe_enforce_permission_check(enforcer, name, input).and_then(|()| {
                 from_value::<StopAgentInput>(input)
@@ -596,7 +590,6 @@ pub(crate) fn dispatch(
                 from_value::<RemoteTriggerInput>(input).and_then(run_remote_trigger)
             }),
         ),
-        "Monitor" => Some(from_value::<MonitorInput>(input).and_then(run_monitor)),
         "SendMessage" => Some(from_value::<SendMessageInput>(input).and_then(|mut inp| {
             // A teammate NAME is session-scoped (CC semantics), so the lookup
             // needs the addressing session to prefer this session's agent over

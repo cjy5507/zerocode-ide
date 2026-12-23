@@ -1735,9 +1735,9 @@ impl std::fmt::Display for ProviderKind {
 /// place. Every [`ProviderKind`] accessor reads from this profile, so adding a
 /// provider is exactly one [`ProviderKind`] variant plus one row in
 /// [`ProviderKind::profile`], instead of an edit to six scattered `match` arms
-/// (the old `connection` / `Display` / `supports_cache_tokens` /
-/// `prompt_cache_strategy` / `supports_thinking` / `rate_limit_key` split, where
-/// a forgotten arm silently gave a new provider the wrong capability).
+/// (the old `connection` / `Display` / `prompt_cache_strategy` /
+/// `supports_thinking` / `rate_limit_key` split, where a forgotten arm silently
+/// gave a new provider the wrong capability).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ProviderProfile {
     /// Human-facing provider name (used by `Display`).
@@ -1750,8 +1750,6 @@ struct ProviderProfile {
     base_url_env: &'static str,
     /// Default API endpoint when `base_url_env` is unset.
     default_base_url: &'static str,
-    /// Whether the provider reports cache token counts in its usage payload.
-    supports_cache_tokens: bool,
     /// Whether the provider streams extended-thinking / reasoning content.
     supports_thinking: bool,
     /// Provider-specific prompt-cache request strategy.
@@ -1780,7 +1778,6 @@ impl ProviderKind {
                 auth_env: "ANTHROPIC_API_KEY",
                 base_url_env: "ANTHROPIC_BASE_URL",
                 default_base_url: anthropic::DEFAULT_BASE_URL,
-                supports_cache_tokens: true,
                 supports_thinking: true,
                 prompt_cache_strategy: PromptCacheStrategy::AnthropicCacheControl,
                 effort_keys_the_cache: true,
@@ -1791,7 +1788,6 @@ impl ProviderKind {
                 auth_env: "XAI_API_KEY",
                 base_url_env: "XAI_BASE_URL",
                 default_base_url: openai_compat::DEFAULT_XAI_BASE_URL,
-                supports_cache_tokens: false,
                 supports_thinking: false,
                 prompt_cache_strategy: PromptCacheStrategy::NoRequestControls,
                 effort_keys_the_cache: false,
@@ -1802,7 +1798,6 @@ impl ProviderKind {
                 auth_env: "OPENAI_API_KEY",
                 base_url_env: "OPENAI_BASE_URL",
                 default_base_url: openai_compat::DEFAULT_OPENAI_BASE_URL,
-                supports_cache_tokens: true,
                 supports_thinking: false,
                 prompt_cache_strategy: PromptCacheStrategy::OpenAiPromptCacheKey,
                 effort_keys_the_cache: false,
@@ -1813,7 +1808,6 @@ impl ProviderKind {
                 auth_env: "GOOGLE_API_KEY",
                 base_url_env: "GOOGLE_BASE_URL",
                 default_base_url: openai_compat::DEFAULT_GOOGLE_BASE_URL,
-                supports_cache_tokens: false,
                 supports_thinking: false,
                 prompt_cache_strategy: PromptCacheStrategy::NoRequestControls,
                 effort_keys_the_cache: false,
@@ -1824,7 +1818,6 @@ impl ProviderKind {
                 auth_env: "OLLAMA_API_KEY",
                 base_url_env: "OLLAMA_BASE_URL",
                 default_base_url: openai_compat::DEFAULT_OLLAMA_BASE_URL,
-                supports_cache_tokens: false,
                 supports_thinking: false,
                 prompt_cache_strategy: PromptCacheStrategy::NoRequestControls,
                 effort_keys_the_cache: false,
@@ -1842,14 +1835,6 @@ impl ProviderKind {
             base_url_env: profile.base_url_env,
             default_base_url: profile.default_base_url,
         }
-    }
-
-    /// Whether the provider reports cache token counts in its usage payload.
-    /// Anthropic reports explicit cache read/write fields; OpenAI reports
-    /// prompt cache reads through `prompt_tokens_details.cached_tokens`.
-    #[must_use]
-    pub const fn supports_cache_tokens(self) -> bool {
-        self.profile().supports_cache_tokens
     }
 
     /// Provider-specific prompt-cache request strategy.
@@ -2145,7 +2130,6 @@ pub struct ProviderCatalogEntry {
     pub alias: &'static str,
     pub canonical_model_id: &'static str,
     pub provider: ProviderKind,
-    pub fit_hint: Option<ModelFitHint>,
     /// `Some(rank)` when this model is a reasoning-first orchestrator: it
     /// plans, verifies, and supervises rather than doing ordinary
     /// implementation. Lower rank is preferred for PLAN/VERIFY.
@@ -2191,7 +2175,6 @@ impl ProviderCatalogEntry {
             alias,
             canonical_model_id,
             provider,
-            fit_hint: None,
             orchestration_rank: None,
             demotes_to: None,
             refusal_fallback: &[],
@@ -2205,12 +2188,6 @@ impl ProviderCatalogEntry {
         self.provider.metadata()
     }
 
-    /// See [`ProviderKind::supports_cache_tokens`].
-    #[must_use]
-    pub const fn supports_cache_tokens(&self) -> bool {
-        self.provider.supports_cache_tokens()
-    }
-
     /// See [`ProviderKind::supports_thinking`].
     #[must_use]
     pub const fn supports_thinking(&self) -> bool {
@@ -2221,29 +2198,6 @@ impl ProviderCatalogEntry {
     #[must_use]
     pub const fn rate_limit_key(&self) -> &'static str {
         self.provider.rate_limit_key()
-    }
-}
-
-/// Read-only model fit metadata. This is advisory only: zo never selects,
-/// downloads, starts, or rejects a model from these values.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ModelFitHint {
-    pub estimated_vram_gb: u16,
-    pub quantization: &'static str,
-}
-
-impl ModelFitHint {
-    #[must_use]
-    pub const fn new(estimated_vram_gb: u16, quantization: &'static str) -> Self {
-        Self {
-            estimated_vram_gb,
-            quantization,
-        }
-    }
-
-    #[must_use]
-    pub fn display_label(self) -> String {
-        format!("VRAM ~{}GB {}", self.estimated_vram_gb, self.quantization)
     }
 }
 
@@ -2578,7 +2532,6 @@ fn leak_registry(rows: Vec<AliasRow>) -> &'static [ProviderCatalogEntry] {
             alias: String::leak(row.alias.trim().to_string()),
             canonical_model_id: String::leak(row.canonical.trim().to_string()),
             provider,
-            fit_hint: None,
             orchestration_rank: row.orchestration_rank,
             demotes_to: row.demotes_to.map(|to| &*String::leak(to.trim().to_string())),
             refusal_fallback: leak_alias_list(&clone_alias_list(row.refusal_fallback.as_ref())),
@@ -2720,10 +2673,6 @@ pub struct ResolvedCustomProvider {
     /// as declared (the spelling [`Self::canonical_model`] answers with), so
     /// the lookup is one hash. Empty for a provider of plain ids.
     pub model_limits: HashMap<String, openai_compat::ModelLimits>,
-    /// Only read behind the non-default `model-fit-hints` feature (see
-    /// [`fit_hint_for_model`]) — dead in default builds by design.
-    #[allow(dead_code)]
-    pub fit_hint: Option<ModelFitHint>,
 }
 
 impl From<openai_compat::CustomProviderConfig> for ResolvedCustomProvider {
@@ -2748,7 +2697,6 @@ impl From<openai_compat::CustomProviderConfig> for ResolvedCustomProvider {
             supports_vision: custom.supports_vision,
             declared_by_person: true,
             model_limits,
-            fit_hint: custom.to_fit_hint(),
             config: custom.to_static_config(),
             connection: custom.connection,
             models,
@@ -2954,7 +2902,6 @@ fn builtin_seed_providers() -> Vec<ResolvedCustomProvider> {
             supports_vision: Some(false),
             declared_by_person: false,
             model_limits: HashMap::new(),
-            fit_hint: None,
         });
     }
     seeds
@@ -3324,32 +3271,6 @@ pub fn custom_provider_usable_catalog() -> Vec<(&'static str, Vec<String>)> {
         .filter(|provider| custom_provider_is_usable(provider))
         .map(|provider| (provider.config.provider_name, provider.models.clone()))
         .collect()
-}
-
-/// Optional read-only fit hint for `model`.
-///
-/// The feature is disabled by default and never drives selection or serving.
-/// When enabled, callers may display the static/catalog metadata as an
-/// operator hint.
-#[must_use]
-#[allow(unused_variables)]
-pub fn fit_hint_for_model(model: &str) -> Option<ModelFitHint> {
-    #[cfg(feature = "model-fit-hints")]
-    {
-        let canonical = resolve_model_alias(model);
-        let lower = canonical.to_ascii_lowercase();
-        if let Some(entry) = model_registry().iter().find(|entry| {
-            entry.alias == lower || entry.canonical_model_id.eq_ignore_ascii_case(&canonical)
-        }) {
-            return entry.fit_hint;
-        }
-        custom_provider_for_model(&canonical).and_then(|provider| provider.fit_hint)
-    }
-
-    #[cfg(not(feature = "model-fit-hints"))]
-    {
-        None
-    }
 }
 
 #[must_use]
@@ -5614,7 +5535,7 @@ mod tests {
         declared_model_class, detect_provider_kind,
         effective_effort_for_model, effort_budget_with_floor, effort_level_for_budget, effort_rank,
         ProviderCatalogEntry, catalog_entry_for_token, catalog_provider_for_canonical,
-        explicit_non_claude_provider_kind, first_party_lineup, fit_hint_for_model,
+        explicit_non_claude_provider_kind, first_party_lineup,
         is_openai_builtin_model_prefix,
         known_effort_ceiling, display_name_from_id, family_from_id, is_openai_lineup_word, is_openai_model,
         model_accepts_effort, model_display_name, model_family, model_has_capability,
@@ -8479,8 +8400,6 @@ mod tests {
 
     #[test]
     fn provider_capabilities_distinguish_cache_from_thinking_support() {
-        assert!(ProviderKind::Anthropic.supports_cache_tokens());
-        assert!(ProviderKind::OpenAi.supports_cache_tokens());
         assert!(ProviderKind::Anthropic.supports_thinking());
         assert_eq!(
             ProviderKind::Anthropic.prompt_cache_strategy(),
@@ -8495,7 +8414,6 @@ mod tests {
             ProviderKind::Xai,
             ProviderKind::Ollama,
         ] {
-            assert!(!kind.supports_cache_tokens(), "{kind} should not cache");
             assert!(!kind.supports_thinking(), "{kind} should not think");
             assert_eq!(
                 kind.prompt_cache_strategy(),
@@ -8669,10 +8587,6 @@ mod tests {
         for entry in provider_catalog() {
             assert_eq!(entry.metadata(), entry.provider.metadata());
             assert_eq!(entry.metadata().provider, entry.provider);
-            assert_eq!(
-                entry.supports_cache_tokens(),
-                entry.provider.supports_cache_tokens()
-            );
             // Every alias maps to a non-empty canonical id.
             assert!(!entry.canonical_model_id.is_empty());
         }
@@ -8707,7 +8621,6 @@ mod tests {
         assert_eq!(provider.config.credential_env_vars(), &["LOCAL_KEY"]);
         assert_eq!(provider.config.default_base_url, "http://localhost:8080/v1");
         assert!(provider.config.request_stream_usage);
-        assert!(provider.fit_hint.is_none());
     }
 
     #[test]
@@ -8727,16 +8640,13 @@ mod tests {
     }
 
     #[test]
-    fn custom_provider_preserves_read_only_fit_metadata() {
+    fn a_provider_row_that_still_holds_a_removed_key_loads() {
         let provider = resolved(
             r#"{"name":"LM Studio","base_url":"http://localhost:1234/v1",
                 "models":["qwen2.5-coder-32b"],"requires_auth":false,
-                "estimated_vram_gb":22,"quantization":"Q4_K_M"}"#,
+                "estimated_vram_gb":"22 GB","quantization":4}"#,
         );
-        let hint = provider.fit_hint.expect("fit hint");
-        assert_eq!(hint.estimated_vram_gb, 22);
-        assert_eq!(hint.quantization, "Q4_K_M");
-        assert_eq!(hint.display_label(), "VRAM ~22GB Q4_K_M");
+        assert!(provider.serves("qwen2.5-coder-32b"));
     }
 
     #[test]
@@ -9771,11 +9681,6 @@ mod tests {
         assert_eq!(max_tokens_for_model("claude-opus-4-8"), first_party_output);
 
         super::refresh_custom_providers_from_json("[]").expect("clear");
-    }
-
-    #[test]
-    fn fit_hints_are_hidden_when_feature_is_disabled() {
-        assert!(fit_hint_for_model("qwen2.5-coder-32b").is_none());
     }
 
     #[test]

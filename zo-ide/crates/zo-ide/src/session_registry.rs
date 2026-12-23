@@ -49,6 +49,11 @@ pub(crate) fn create_managed_session_handle_at(
     let id = session_id.to_string();
     let directory = sessions_path_for(cwd);
     fs::create_dir_all(&directory)?;
+    // The folder holds prompts, file contents and the names of the folders
+    // worked in: other users of the machine may not open it. Best effort: under
+    // a shared `ZO_SESSION_ROOT` the folder may be somebody else's, and that
+    // must not stop a session from opening.
+    let _ = core_types::paths::restrict_permissions_owner_only(&directory);
     let path = directory.join(format!("{id}.{PRIMARY_SESSION_EXTENSION}"));
     Ok(SessionHandle { id, path })
 }
@@ -620,6 +625,35 @@ mod tests {
             "failed replacement must leave the previous export intact"
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The folder of a new session opens for its owner alone, also when an
+    /// older zo left it open to every user of the machine.
+    #[cfg(unix)]
+    #[test]
+    fn the_folder_of_a_new_session_is_closed_to_other_users() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _guard = crate::test_env_lock();
+        let root = crate::support::temp_dir("owner-only-sessions");
+        let _root = crate::support::EnvVarGuard::set("ZO_SESSION_ROOT", root.to_str());
+        let folder = root.join("sessions");
+        let mode = || {
+            std::fs::metadata(&folder)
+                .expect("stat the sessions folder")
+                .permissions()
+                .mode()
+                & 0o777
+        };
+
+        super::create_managed_session_handle_at("first", &root).expect("open a session");
+        assert_eq!(mode(), 0o700, "a folder zo makes");
+
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755))
+            .expect("leave the folder as an older zo did");
+        super::create_managed_session_handle_at("second", &root).expect("open another session");
+        assert_eq!(mode(), 0o700, "a folder that already stood");
+        let _ = std::fs::remove_dir_all(root);
     }
 
     /// `zo serve` rehydration enumerates only the in-tree `.zo/sessions/`

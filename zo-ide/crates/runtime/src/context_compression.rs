@@ -1128,64 +1128,10 @@ fn compress_bash(raw: &str, rewrite: WireRewrite) -> CompressionOutcome {
         return CompressionOutcome::pick_smaller(raw, view);
     }
 
-    let mut header_notes: Vec<String> = Vec::new();
-    if parsed.interrupted {
-        header_notes.push("interrupted".to_string());
-    }
-    if let Some(id) = &parsed.background_task_id {
-        header_notes.push(format!("background_task_id={id}"));
-    }
-    if parsed.backgrounded_by_user == Some(true) {
-        header_notes.push("backgrounded_by_user".to_string());
-    }
-    if parsed.assistant_auto_backgrounded == Some(true) {
-        header_notes.push("auto_backgrounded".to_string());
-    }
-    if let Some(interp) = &parsed.return_code_interpretation {
-        header_notes.push(format!("exit: {interp}"));
-    }
-    if parsed.no_output_expected == Some(true) {
-        header_notes.push("no_output_expected".to_string());
-    }
-    if let Some(path) = &parsed.persisted_output_path {
-        let size = parsed
-            .persisted_output_size
-            .map(|s| format!(" ({s} bytes)"))
-            .unwrap_or_default();
-        header_notes.push(format!("full output: {path}{size}"));
-    }
-    if let Some(path) = &parsed.raw_output_path {
-        header_notes.push(crate::bash::cut_output_note(path));
-    }
-    if let Some(warning) = &parsed.safety_warning {
-        header_notes.push(format!("safety: {warning}"));
-    }
-    if let Some(status) = &parsed.sandbox_status {
-        // An inactive, unrequested, undegraded status is the session-invariant
-        // common case (macOS: sandbox unsupported) — ~430 chars of identical
-        // JSON on every bash result. Render the note only when it carries
-        // signal: sandboxing is on, was asked for, or degraded with a reason.
-        let carries_signal = status.enabled
-            || status.active
-            || status.requested.enabled
-            || status.fallback_reason.is_some();
-        if carries_signal {
-            if let Ok(rendered) = serde_json::to_string(status) {
-                header_notes.push(format!("sandbox: {rendered}"));
-            }
-        }
-    }
-
     let stdout = compact_log_text(&parsed.stdout);
     let stderr = compact_log_text(&parsed.stderr);
 
-    let mut view = String::with_capacity(stdout.len() + stderr.len() + 96);
-    if header_notes.is_empty() {
-        view.push_str("[bash]");
-    } else {
-        let _ = write!(view, "[bash] {}", header_notes.join(" · "));
-    }
-    view.push('\n');
+    let mut view = parsed.first_line();
     if !stdout.is_empty() {
         view.push_str(&stdout);
     }

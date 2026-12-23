@@ -7,7 +7,6 @@ mod repository_narrows;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{Display, Formatter};
-use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -39,8 +38,8 @@ use self::parsers::{
     merge_mcp_servers, optional_string_map, parse_json_object_contents,
     parse_optional_hooks_config, parse_optional_model, parse_optional_oauth_config,
     parse_optional_permission_mode, parse_optional_permission_rules, parse_optional_plugin_config,
-    parse_optional_review_config, parse_optional_sandbox_config, parse_optional_ship_config,
-    parse_trusted_mcp_server_names, read_optional_json_object, validate_optional_hooks_config,
+    parse_optional_sandbox_config, parse_trusted_mcp_server_names, read_optional_json_object,
+    validate_optional_hooks_config,
 };
 
 /// Schema name advertised by generated settings files.
@@ -92,39 +91,6 @@ pub struct RuntimePluginConfig {
     external_directories: Vec<String>,
     install_root: Option<String>,
     registry_path: Option<String>,
-    bundled_root: Option<String>,
-}
-
-/// Parsed review-related settings extracted from runtime config.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RuntimeReviewConfig {
-    auto_after_edits: Option<NonZeroU32>,
-}
-
-impl Default for RuntimeReviewConfig {
-    fn default() -> Self {
-        Self::new(Some(1))
-    }
-}
-
-/// Trusted user-configured commands used by `/ship`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RuntimeShipConfig {
-    gates: Vec<String>,
-    deploy: Option<String>,
-}
-
-impl Default for RuntimeShipConfig {
-    fn default() -> Self {
-        Self {
-            gates: vec![
-                "cargo test --workspace --locked".to_string(),
-                "cargo clippy --workspace --all-targets --locked -- -D warnings".to_string(),
-                "git diff --check".to_string(),
-            ],
-            deploy: None,
-        }
-    }
 }
 
 /// Parsed `secondBrain` settings: where the vault is and whether a session may
@@ -171,8 +137,6 @@ impl RuntimeSecondBrainConfig {
 pub struct RuntimeFeatureConfig {
     hooks: RuntimeHookConfig,
     plugins: RuntimePluginConfig,
-    review: RuntimeReviewConfig,
-    ship: RuntimeShipConfig,
     mcp: McpConfigCollection,
     lsp: LspConfigCollection,
     oauth: Option<OAuthConfig>,
@@ -203,22 +167,11 @@ pub struct RuntimeFeatureConfig {
     /// rewrote. Defaults off: it writes files nobody asked it to write in
     /// that turn's words, and never in a read-only (plan) turn.
     spec_literal_autopatch_enabled: bool,
-    team_inbox_digest_enabled: bool,
-    team_inbox_digest_max_updates: usize,
     /// Settings `deskGuard`: whether a shell command of the model's that
     /// moves the person's screen is refused ([`crate::desk_guard`],
     /// t-104888). Defaults on; only a person's own settings turn it off — a
     /// repository's `.zo/settings.json` cannot.
     desk_guard: bool,
-    checkpoint_durable: bool,
-    /// Settings `tui.inlineMode`: render the interactive TUI in the primary
-    /// screen and emit settled transcript content into native scrollback.
-    ///
-    /// Three-state on purpose. Inline is now the default presentation, so an
-    /// absent key (`None`) must mean "take the default" rather than "the user
-    /// asked for fullscreen" — while an explicit `false` from someone who set
-    /// it back when fullscreen was the default still pins fullscreen.
-    tui_inline_mode: Option<bool>,
     /// Settings `secondBrain`: the knowledge vault zo consults and adds to.
     second_brain: RuntimeSecondBrainConfig,
     /// What the workspace's `.zo/settings.local.json` said that went unused
@@ -241,8 +194,6 @@ impl Default for RuntimeFeatureConfig {
         Self {
             hooks: RuntimeHookConfig::default(),
             plugins: RuntimePluginConfig::default(),
-            review: RuntimeReviewConfig::default(),
-            ship: RuntimeShipConfig::default(),
             mcp: McpConfigCollection::default(),
             lsp: LspConfigCollection::default(),
             oauth: None,
@@ -256,11 +207,7 @@ impl Default for RuntimeFeatureConfig {
             auto_compact_threshold_percent: None,
             auto_memory_enabled: true,
             spec_literal_autopatch_enabled: false,
-            team_inbox_digest_enabled: true,
-            team_inbox_digest_max_updates: 8,
             desk_guard: true,
-            checkpoint_durable: false,
-            tui_inline_mode: None,
             second_brain: RuntimeSecondBrainConfig::default(),
             unowned_local_settings: Vec::new(),
             always_allow_for_the_session_only: false,
@@ -1124,9 +1071,9 @@ impl ConfigLoader {
             merge_lsp_servers(&mut lsp_servers, entry.source, &value, &entry.path)?;
             // Project-scoped `.zo/settings.json` lives in the repository, so its
             // plugin path keys
-            // (`externalDirectories` / `installRoot` / `registryPath` /
-            // `bundledRoot`) point at repo-committed directories whose manifests
-            // run `Command::new` on load. Gate them like project MCP servers:
+            // (`externalDirectories` / `installRoot` / `registryPath`) point at
+            // repo-committed directories whose manifests run `Command::new` on
+            // load. Gate them like project MCP servers:
             // strip them before they merge unless `enableAllProjectPlugins`
             // (operator-authored) opts the project in. This closes the
             // clone-and-run hole where a hostile repo auto-executes a plugin
@@ -1198,8 +1145,6 @@ impl ConfigLoader {
         let feature_config = RuntimeFeatureConfig {
             hooks: parse_optional_hooks_config(&merged_value)?.with_disabled_all(disable_all_hooks),
             plugins: parse_optional_plugin_config(&merged_value)?,
-            review: parse_optional_review_config(&merged_value)?,
-            ship: parse_optional_ship_config(&merged_value)?,
             mcp: McpConfigCollection {
                 servers: mcp_servers,
                 untrusted: untrusted_project_mcp,
@@ -1221,14 +1166,7 @@ impl ConfigLoader {
                 &merged_value,
                 "specLiteralAutopatchEnabled",
             )?,
-            team_inbox_digest_enabled: parse_enabled_flag(
-                &merged_value,
-                "teamInboxDigestEnabled",
-            )?,
-            team_inbox_digest_max_updates: parse_team_inbox_digest_max_updates(&merged_value)?,
             desk_guard: parse_enabled_flag(&merged_value, DESK_GUARD_KEY)?,
-            checkpoint_durable: parse_checkpoint_durable(&merged_value)?,
-            tui_inline_mode: parse_tui_inline_mode(&merged_value)?,
             second_brain: parse_second_brain_config(&merged_value)?,
             unowned_local_settings,
             always_allow_for_the_session_only,
@@ -2183,12 +2121,7 @@ fn is_real_file(path: &Path) -> bool {
 /// (no path, no command), so they cannot introduce code on their own.
 fn strip_untrusted_project_plugin_paths(value: &mut BTreeMap<String, JsonValue>) {
     if let Some(JsonValue::Object(plugins)) = value.get_mut("plugins") {
-        for key in [
-            "externalDirectories",
-            "installRoot",
-            "registryPath",
-            "bundledRoot",
-        ] {
+        for key in ["externalDirectories", "installRoot", "registryPath"] {
             plugins.remove(key);
         }
     }
@@ -2566,53 +2499,6 @@ fn parse_opt_in_flag(root: &JsonValue, key: &str) -> Result<bool, ConfigError> {
     })
 }
 
-fn parse_checkpoint_durable(root: &JsonValue) -> Result<bool, ConfigError> {
-    let Some(root) = root.as_object() else {
-        return Ok(false);
-    };
-    let Some(checkpoint) = root.get("checkpoint") else {
-        return Ok(false);
-    };
-    let Some(checkpoint) = checkpoint.as_object() else {
-        return Err(ConfigError::Parse(
-            "merged settings.checkpoint: field checkpoint must be an object".to_string(),
-        ));
-    };
-    let Some(durable) = checkpoint.get("durable") else {
-        return Ok(false);
-    };
-    durable.as_bool().ok_or_else(|| {
-        ConfigError::Parse(
-            "merged settings.checkpoint.durable: field durable must be a boolean".to_string(),
-        )
-    })
-}
-
-/// Absent at any level (no `tui` object, no `inlineMode` key) yields `None` —
-/// "unset", which the presentation layer resolves to its own default. Only an
-/// explicit boolean pins the mode.
-fn parse_tui_inline_mode(root: &JsonValue) -> Result<Option<bool>, ConfigError> {
-    let Some(root) = root.as_object() else {
-        return Ok(None);
-    };
-    let Some(tui) = root.get("tui") else {
-        return Ok(None);
-    };
-    let Some(tui) = tui.as_object() else {
-        return Err(ConfigError::Parse(
-            "merged settings.tui: field tui must be an object".to_string(),
-        ));
-    };
-    let Some(inline_mode) = tui.get("inlineMode") else {
-        return Ok(None);
-    };
-    inline_mode.as_bool().map(Some).ok_or_else(|| {
-        ConfigError::Parse(
-            "merged settings.tui.inlineMode: field inlineMode must be a boolean".to_string(),
-        )
-    })
-}
-
 /// Parses the `secondBrain` object: `vault` (an absolute path string) and
 /// `writeBack` (a boolean, default `true`).
 ///
@@ -2671,28 +2557,6 @@ fn parse_auto_compact_threshold_percent(root: &JsonValue) -> Result<Option<u8>, 
         )
     })?;
     Ok(Some(u8::try_from(raw.clamp(MIN, MAX)).unwrap_or(95)))
-}
-
-fn parse_team_inbox_digest_max_updates(root: &JsonValue) -> Result<usize, ConfigError> {
-    const DEFAULT: usize = 8;
-    const MAX: usize = 32;
-    let Some(object) = root.as_object() else {
-        return Ok(DEFAULT);
-    };
-    let Some(value) = object.get("teamInboxDigestMaxUpdates") else {
-        return Ok(DEFAULT);
-    };
-    let raw = value.as_i64().ok_or_else(|| {
-        ConfigError::Parse(
-            "merged settings.teamInboxDigestMaxUpdates: field teamInboxDigestMaxUpdates must be a non-negative integer".to_string(),
-        )
-    })?;
-    if raw < 0 {
-        return Err(ConfigError::Parse(
-            "merged settings.teamInboxDigestMaxUpdates: field teamInboxDigestMaxUpdates must be a non-negative integer".to_string(),
-        ));
-    }
-    Ok(usize::try_from(raw).unwrap_or(MAX).min(MAX))
 }
 
 fn dedupe_discovered_config_entries(entries: Vec<ConfigEntry>) -> Vec<ConfigEntry> {
@@ -2864,16 +2728,6 @@ impl RuntimeConfig {
     }
 
     #[must_use]
-    pub fn review(&self) -> &RuntimeReviewConfig {
-        &self.feature_config.review
-    }
-
-    #[must_use]
-    pub fn ship(&self) -> &RuntimeShipConfig {
-        &self.feature_config.ship
-    }
-
-    #[must_use]
     pub fn oauth(&self) -> Option<&OAuthConfig> {
         self.feature_config.oauth.as_ref()
     }
@@ -2920,22 +2774,10 @@ impl RuntimeConfig {
         self.feature_config.auto_memory_enabled()
     }
 
-    #[must_use]
-    pub fn checkpoint_durable(&self) -> bool {
-        self.feature_config.checkpoint_durable()
-    }
-
     /// See [`RuntimeFeatureConfig::desk_guard`].
     #[must_use]
     pub fn desk_guard(&self) -> bool {
         self.feature_config.desk_guard()
-    }
-
-    /// `None` when the user never pinned a presentation mode — see
-    /// [`RuntimeFeatureConfig::tui_inline_mode`].
-    #[must_use]
-    pub fn tui_inline_mode(&self) -> Option<bool> {
-        self.feature_config.tui_inline_mode()
     }
 
     /// The merged `secondBrain` settings. See
@@ -2982,16 +2824,6 @@ impl RuntimeFeatureConfig {
     #[must_use]
     pub fn plugins(&self) -> &RuntimePluginConfig {
         &self.plugins
-    }
-
-    #[must_use]
-    pub fn review(&self) -> &RuntimeReviewConfig {
-        &self.review
-    }
-
-    #[must_use]
-    pub fn ship(&self) -> &RuntimeShipConfig {
-        &self.ship
     }
 
     #[must_use]
@@ -3067,16 +2899,6 @@ impl RuntimeFeatureConfig {
         self.spec_literal_autopatch_enabled
     }
 
-    #[must_use]
-    pub fn team_inbox_digest_enabled(&self) -> bool {
-        self.team_inbox_digest_enabled
-    }
-
-    #[must_use]
-    pub fn team_inbox_digest_max_updates(&self) -> usize {
-        self.team_inbox_digest_max_updates
-    }
-
     /// Settings `deskGuard`: whether the desk guard refuses a shell command
     /// of the model's that moves the person's screen ([`crate::desk_guard`]).
     /// On unless the person's user settings file says `false`.
@@ -3107,18 +2929,6 @@ impl RuntimeFeatureConfig {
         &self.hook_warnings
     }
 
-    #[must_use]
-    pub fn checkpoint_durable(&self) -> bool {
-        self.checkpoint_durable
-    }
-
-    /// `Some(true)`/`Some(false)` only when `tui.inlineMode` is set; `None`
-    /// leaves the choice to the presentation default (inline).
-    #[must_use]
-    pub fn tui_inline_mode(&self) -> Option<bool> {
-        self.tui_inline_mode
-    }
-
     /// The merged `secondBrain` settings — the vault path and the write-back
     /// switch.
     #[must_use]
@@ -3146,54 +2956,6 @@ impl RuntimePluginConfig {
     #[must_use]
     pub fn registry_path(&self) -> Option<&str> {
         self.registry_path.as_deref()
-    }
-
-    #[must_use]
-    pub fn bundled_root(&self) -> Option<&str> {
-        self.bundled_root.as_deref()
-    }
-
-    pub fn set_plugin_state(&mut self, plugin_id: String, enabled: bool) {
-        self.enabled_plugins.insert(plugin_id, enabled);
-    }
-
-    #[must_use]
-    pub fn state_for(&self, plugin_id: &str, default_enabled: bool) -> bool {
-        self.enabled_plugins
-            .get(plugin_id)
-            .copied()
-            .unwrap_or(default_enabled)
-    }
-}
-
-impl RuntimeReviewConfig {
-    #[must_use]
-    pub fn new(auto_after_edits: Option<u32>) -> Self {
-        Self {
-            auto_after_edits: auto_after_edits.and_then(NonZeroU32::new),
-        }
-    }
-
-    #[must_use]
-    pub fn auto_after_edits(&self) -> Option<u32> {
-        self.auto_after_edits.map(NonZeroU32::get)
-    }
-}
-
-impl RuntimeShipConfig {
-    #[must_use]
-    pub fn new(gates: Vec<String>, deploy: Option<String>) -> Self {
-        Self { gates, deploy }
-    }
-
-    #[must_use]
-    pub fn gates(&self) -> &[String] {
-        &self.gates
-    }
-
-    #[must_use]
-    pub fn deploy(&self) -> Option<&str> {
-        self.deploy.as_deref()
     }
 }
 
@@ -3880,8 +3642,6 @@ mod feature_toggle_tests {
         let config = RuntimeFeatureConfig::default();
         assert!(config.auto_compact_enabled());
         assert!(config.auto_memory_enabled());
-        assert!(config.team_inbox_digest_enabled());
-        assert_eq!(config.team_inbox_digest_max_updates(), 8);
 
         let empty = JsonValue::Object(BTreeMap::new());
         assert!(parse_enabled_flag(&empty, "autoCompactEnabled").unwrap());
@@ -3992,21 +3752,6 @@ mod feature_toggle_tests {
         let value = JsonValue::Object(object);
         super::parse_auto_compact_threshold_percent(&value)
             .expect_err("zero/negative percent should fail config parsing");
-    }
-
-    #[test]
-    fn team_inbox_digest_max_updates_defaults_and_clamps() {
-        let empty = JsonValue::Object(BTreeMap::new());
-        assert_eq!(super::parse_team_inbox_digest_max_updates(&empty).unwrap(), 8);
-
-        let mut object = BTreeMap::new();
-        object.insert("teamInboxDigestMaxUpdates".to_string(), JsonValue::Number(0));
-        let value = JsonValue::Object(object.clone());
-        assert_eq!(super::parse_team_inbox_digest_max_updates(&value).unwrap(), 0);
-
-        object.insert("teamInboxDigestMaxUpdates".to_string(), JsonValue::Number(99));
-        let value = JsonValue::Object(object);
-        assert_eq!(super::parse_team_inbox_digest_max_updates(&value).unwrap(), 32);
     }
 }
 

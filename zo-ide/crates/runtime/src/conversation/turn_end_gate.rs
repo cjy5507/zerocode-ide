@@ -20,8 +20,8 @@ pub(super) enum TurnEndingIssue {
 }
 
 /// Fragments by which a final paragraph reports the work as done or passing.
-/// Screened only when the ledger already shows unverified edits this turn, so
-/// the breadth costs nothing on a turn that changed no code.
+/// Screened only when the turn has edits no green check followed, so the
+/// breadth costs nothing on a turn that changed no code.
 const COMPLETION_CLAIM_MARKERS: [&str; 26] = [
     " done", "complete", "finished", "implemented", "landed", "shipped", "fixed", "ready",
     "works now", "passes", "passing", "all pass", "green", "verified", "완료", "끝났", "마쳤",
