@@ -3140,7 +3140,9 @@ fn the_panel_wears_orcas_skeleton_and_the_commit_surface_stands_down() {
     );
     assert!(
         block_after(window, "async function commitStaged() {")
-            .contains("commitDrafts.delete(commitDraftOwner);"),
+            .contains("forgetCommitDraft(owner);")
+            && block_after(window, "function forgetCommitDraft(owner) {")
+                .contains("commitDrafts.delete(owner);"),
         "a landed commit leaves its draft behind, to be restored on the \
          next visit"
     );

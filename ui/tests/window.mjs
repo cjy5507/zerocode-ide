@@ -162,6 +162,7 @@ import { testChatList, testChatListKeyed, testNewChat, testNewChatStart } from "
 import { testAsideFold, testChatListFolds, testSidebarMarks } from "./sidebar-marks.mjs";
 import { testConversationSurfaces } from "./conversation-surfaces.mjs";
 import { testSelfAct } from "./self-act.mjs";
+import { testCommitWorkspace } from "./commit-workspace.mjs";
 import { testComputerShare } from "./computer-share.mjs";
 import { testExplain } from "./explain.mjs";
 import { testAskPopup } from "./ask-popup.mjs";
@@ -778,6 +779,7 @@ suite("computer-share", ({ browser, origin, ok }) => testComputerShare(browser, 
 suite("explain", ({ browser, origin, ok }) => testExplain(browser, origin, ok));
 // Vault state stays local to this fixture, just like the explorer fixture.
 suite("task-board", ({ browser, origin, ok }) => testTaskBoard(browser, origin, ok));
+suite("commit-workspace", ({ browser, origin, ok }) => testCommitWorkspace(browser, origin, ok));
 suite("scm-health", ({ browser, origin, ok }) => testScmHealth(browser, origin, ok));
 suite("scm-notice-window", ({ browser, origin, ok }) => testScmNoticeWindow(browser, origin, ok));
 suite("artifact-preferences", ({ browser, origin, ok }) => testArtifactPreferences(browser, origin, ok));

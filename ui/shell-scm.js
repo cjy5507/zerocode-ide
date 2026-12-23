@@ -1406,7 +1406,10 @@ async function runScmMenuAction(kind) {
   if (kind === "commit_push" || kind === "commit_sync") {
     // 실측 순서(`runCompoundCommitAction`): 커밋이 서야 원격이 걷는다 — 그리고
     // push 쪽은 리스 승격감이면 강제 푸시로 승격해 걷는다.
+    const home = activeWorktreePath;
     if (!(await commitStaged())) return;
+    // A commit's hooks take seconds, and the push goes to the workspace in front.
+    if (leftWorkspace(home)) return void toast(t("sourceControl.leftBeforePush", "커밋은 끝났고, 다른 작업 공간으로 옮겨서 푸시하지 않았습니다."), "warn");
     if (kind === "commit_sync") return runScmRemote("sync", started);
     return runScmRemote(shouldForcePushWithLease(upstreamState) ? "force_push" : "push", started);
   }
@@ -3844,6 +3847,7 @@ async function commitStaged() {
   const field = el("commit-message");
   if (commitRunning) return false;
   commitRunning = true;
+  const owner = commitDraftOwner;
   paintScmPrimary();
   el("commit-note").textContent = "";
   let landed;
@@ -3862,11 +3866,9 @@ async function commitStaged() {
     paintScm();
     return false;
   }
-  field.value = "";
-  sizeCommitMessage();
   // 착륙한 커밋은 초안도 데려간다 — 남은 지도 항목은 다음 방문 때 빈 칸에
   // 옛말을 도로 채운다.
-  if (commitDraftOwner !== null) commitDrafts.delete(commitDraftOwner);
+  forgetCommitDraft(owner);
   el("commit-note").textContent = t("sourceControl.committed", "{{ref}} 로 커밋했습니다.", { ref: landed });
   // COMMITS는 첫 페이지부터 다시 — 더 보기로 자란 한도가 커밋을 넘어
   // 살면 방금의 한 줄이 수백 줄 위에 얹혀 "끝까지" 펼쳐진다(라이브 보고
@@ -4182,6 +4184,14 @@ function swapCommitDraft() {
   sizeCommitMessage();
 }
 
+/* The words that became a commit leave their own checkout's box, whichever one is in front by then. */
+function forgetCommitDraft(owner) {
+  commitDrafts.delete(owner);
+  if (commitDraftOwner !== owner) return;
+  el("commit-message").value = "";
+  sizeCommitMessage();
+}
+
 el("commit-message").addEventListener("input", (event) => {
   if (commitDraftOwner !== null) commitDrafts.set(commitDraftOwner, event.target.value);
 });
@@ -4207,11 +4217,22 @@ async function draftCommitMessage() {
   const button = el("commit-draft");
   const field = el("commit-message");
   if (button.disabled) return;
+  const owner = commitDraftOwner;
   button.disabled = true;
   button.classList.add("is-busy");
   el("commit-note").textContent = t("sourceControl.drafting", "스테이지된 변경을 읽고 초안을 쓰는 중…");
   try {
     const message = await invoke("generate_commit_message");
+    // It took seconds: the box may be another checkout's by now, or hold the person's own words.
+    if (commitDraftOwner !== owner) {
+      if (!commitDrafts.get(owner)?.trim()) commitDrafts.set(owner, message);
+      el("commit-note").textContent = "";
+      return;
+    }
+    if (field.value.trim()) {
+      el("commit-note").textContent = t("sourceControl.generateNeedsEmpty", "다시 생성하려면 메시지를 지우세요.");
+      return;
+    }
     field.value = message;
     sizeCommitMessage();
     el("commit-note").textContent = "";
@@ -5699,6 +5720,11 @@ function scmPrNote(tone, words) {
   note.hidden = false;
 }
 
+/* Whether the window has gone, or is going, to another workspace than `home`. */
+function leftWorkspace(home) {
+  return activeWorktreePath !== home || worktreeWrite !== null;
+}
+
 async function runScmPrIntent() {
   // The door's hand, carried to the push past the ladder's awaits (t-75209).
   const started = handNow();
@@ -5710,6 +5736,14 @@ async function runScmPrIntent() {
   // 문은 이미 잠겨 있다 — 사다리를 다시 걷는 동안 두 번째 클릭이 두 번째
   // 준비를 시작할 수는 없다.
   scmPrBusy = true;
+  // Every step acts on the workspace in front, and writing a commit message takes seconds: a person who went to
+  // another one meanwhile had that one committed and pushed. Asked again before each step that changes something.
+  const home = activeWorktreePath;
+  const left = () => {
+    if (!leftWorkspace(home)) return false;
+    scmPrNote("halt", t("pr.ladder.left", "다른 작업 공간으로 옮겨서 {{pr}} 준비를 멈췄습니다.", { pr: "PR" }));
+    return true;
+  };
   paintScm();
   scmPrNote("muted", t("pr.ladder.preparing", "리뷰용 브랜치를 준비하는 중…"));
   try {
@@ -5724,6 +5758,7 @@ async function runScmPrIntent() {
       return;
     }
     await refreshUpstream();
+    if (left()) return;
     // behind-only이고 lease 승격감이 아니면 Orca의 이른 fast-forward.
     if (isBehindOnlyUpstream(upstreamState)) {
       scmPrNote("muted", t("pr.ladder.updating", "브랜치를 업데이트하는 중…"));
@@ -5739,6 +5774,7 @@ async function runScmPrIntent() {
     // 스테이지 가능한 전부 — Orca의 bulk stage(unstaged+untracked).
     const stageable = scmEntries.filter((one) => !one.conflict && !one.staged && (one.changed || one.code === "??"));
     for (const one of stageable) {
+      if (left()) return;
       try {
         await invoke("stage_path", { path: one.path });
       } catch {
@@ -5746,6 +5782,7 @@ async function runScmPrIntent() {
       }
     }
     if (stageable.length > 0) await refreshScm();
+    if (left()) return;
     const staged = scmEntries.filter((one) => one.staged && !one.conflict);
     if (staged.length > 0) {
       let message = el("commit-message").value.trim();
@@ -5756,6 +5793,7 @@ async function runScmPrIntent() {
         } catch {
           message = "";
         }
+        if (left()) return;
         if (!message) {
           scmPrNote("halt", t("pr.ladder.generateFailed", "commit 메시지를 생성할 수 없습니다. 메시지를 추가한 다음 다시 시도하세요."));
           return;
@@ -5768,12 +5806,12 @@ async function runScmPrIntent() {
         scmPrNote("halt", t("pr.ladder.commitFailed", "변경 사항을 commit 할 수 없습니다. 문제를 수정한 다음 Create PR을 다시 시도하세요."));
         return;
       }
-      el("commit-message").value = "";
-      sizeCommitMessage();
-      if (commitDraftOwner !== null) commitDrafts.delete(commitDraftOwner);
+      forgetCommitDraft(home);
+      if (left()) return;
       await refreshScm();
       await refreshUpstream();
     }
+    if (left()) return;
     const ahead = upstreamState?.ahead ?? 0;
     const behind = upstreamState?.behind ?? 0;
     const needsPublish = !upstreamState?.upstream;
@@ -5800,6 +5838,7 @@ async function runScmPrIntent() {
       }
       await refreshUpstream();
     }
+    if (left()) return;
     scmPrNote(null);
     await openPullRequestForm();
   } finally {
