@@ -1156,6 +1156,8 @@ function paintScmPrimary() {
  * only then choose between the lease push and pull-then-push. The fetch is not
  * housekeeping — a bare `--force-with-lease` compares against the
  * remote-tracking ref, so the fetch IS what the lease will be measured against.
+ * Before it pulls and before it pushes it asks whether the person is still in
+ * the workspace it began in: every step acts on the one in front.
  * Fetch and fast-forward are the menu's: `gitFetch` and `gitFastForward`
  * (`pull --ff-only`) in Orca's own argv. */
 async function runScmAction(action, started) {
@@ -1166,13 +1168,16 @@ async function runScmAction(action, started) {
   if (action === "pull") return invoke("scm_pull");
   if (action === "fetch") return invoke("scm_fetch");
   if (action === "fast_forward") return invoke("scm_pull", { ffOnly: true });
+  const home = activeWorktreePath;
   await invoke("scm_fetch");
   upstreamState = await invoke("upstream_status");
   paintScmPrimary();
+  if (stoppedByLeaving(home)) return null;
   if (shouldForcePushWithLease(upstreamState)) return invoke("scm_push", { forceWithLease: true }, { hand: flowHand(started) });
   await invoke("scm_pull");
   upstreamState = await invoke("upstream_status");
   paintScmPrimary();
+  if (stoppedByLeaving(home)) return null;
   if (upstreamState?.ahead > 0) return invoke("scm_push", { forceWithLease: false }, { hand: flowHand(started) });
   return null;
 }
@@ -1188,6 +1193,7 @@ async function runScmRemote(action, started = handNow()) {
   if (syncRunning) return;
   syncRunning = true;
   syncFailure = null;
+  const home = activeWorktreePath;
   paintScmPrimary();
   try {
     await runScmAction(action, started);
@@ -1196,7 +1202,7 @@ async function runScmRemote(action, started = handNow()) {
     // (a pull, a fetch) still answers as a sentence, so both shapes land here.
     const kind = failure?.kind ?? "other";
     const text = failure?.text ?? String(failure);
-    syncFailure = () => scmRefusalText(action, kind, text);
+    if (!leftWorkspace(home)) syncFailure = () => scmRefusalText(action, kind, text);
     showError(text);
     if (kind === "rejected" || kind === "stale-lease") {
       await invoke("scm_fetch").catch(() => {});
@@ -3353,7 +3359,7 @@ function scmDiscardCopy(ask) {
 
 function openScmDiscard(ask) {
   if (ask.kind === "area" && ask.paths.length === 0) return;
-  scmDiscardAsk = ask;
+  scmDiscardAsk = { ...ask, home: activeWorktreePath };
   const copy = scmDiscardCopy(ask);
   el("scm-discard-title").textContent = copy.title;
   el("scm-discard-body").textContent = copy.body;
@@ -3382,6 +3388,8 @@ el("scm-discard-go").addEventListener("click", () => {
   closeScmDiscard();
   if (!ask) return;
   void runScmBulk(async () => {
+    // The paths are those of the workspace the question was asked in, and every step acts on the one in front.
+    if (stoppedByLeaving(ask.home)) return;
     if (ask.kind === "entry") {
       if (ask.group === "untracked")
         return invoke("delete_untracked", { paths: [ask.entry.path] }, { hand: flowHand(started) });
@@ -3398,6 +3406,7 @@ el("scm-discard-go").addEventListener("click", () => {
       // order for the same reason.
       await invoke("unstage_paths", { paths: ask.paths });
       const after = await invoke("scm_status", {});
+      if (stoppedByLeaving(ask.home)) return;
       const loose = new Set(
         (after?.changed ?? [])
           .filter((entry) => entry.code === "??")
@@ -3406,6 +3415,7 @@ el("scm-discard-go").addEventListener("click", () => {
       const doomed = ask.paths.filter((path) => loose.has(path));
       const tracked = ask.paths.filter((path) => !loose.has(path));
       if (doomed.length > 0) await invoke("delete_untracked", { paths: doomed }, { hand: flowHand(started) });
+      if (stoppedByLeaving(ask.home)) return;
       return invoke("discard_paths", { paths: tracked }, { hand: flowHand(started) });
     }
     return invoke("discard_paths", { paths: ask.paths }, { hand: flowHand(started) });
@@ -3854,7 +3864,8 @@ async function commitStaged() {
   try {
     landed = await invoke("commit_staged", { message: field.value });
   } catch (error) {
-    el("commit-note").textContent = String(error);
+    commitRefusedIn = owner;
+    refuseCommitBox(owner, error);
     // The card is asked for after every refusal and answers with nothing for
     // the two that are ours — an empty message, an empty index. Those are the
     // person being told what to do next, not a failure to investigate, and an
@@ -3869,7 +3880,9 @@ async function commitStaged() {
   // 착륙한 커밋은 초안도 데려간다 — 남은 지도 항목은 다음 방문 때 빈 칸에
   // 옛말을 도로 채운다.
   forgetCommitDraft(owner);
-  el("commit-note").textContent = t("sourceControl.committed", "{{ref}} 로 커밋했습니다.", { ref: landed });
+  if (commitDraftOwner === owner) {
+    el("commit-note").textContent = t("sourceControl.committed", "{{ref}} 로 커밋했습니다.", { ref: landed });
+  }
   // COMMITS는 첫 페이지부터 다시 — 더 보기로 자란 한도가 커밋을 넘어
   // 살면 방금의 한 줄이 수백 줄 위에 얹혀 "끝까지" 펼쳐진다(라이브 보고
   // "커밋을하면 끝까지 표시", Image #25). Orca의 리더도 기본 50으로 새로
@@ -3892,12 +3905,16 @@ async function commitStaged() {
  * is to show it and to keep the two halves telling the same story: the pill
  * hides when there is no label, and Details hides when there is nothing more,
  * because a button that opens a dialog repeating the line above it is a button
- * that lied about having more. */
+ * that lied about having more.
+ *
+ * It stands in the workspace whose commit was refused (`commitRefusedIn`) and in
+ * no other: its briefing names the workspace in front. */
 let commitBlocked = null;
+let commitRefusedIn = null;
 
 async function paintCommitBlocked() {
   try {
-    commitBlocked = (await invoke("commit_failure_card")) ?? null;
+    commitBlocked = commitRefusedIn === commitDraftOwner ? (await invoke("commit_failure_card")) ?? null : null;
   } catch {
     commitBlocked = null;
   }
@@ -4123,7 +4140,9 @@ el("pr-fix-pick").addEventListener("click", async () => {
     ["failure", "cancelled", "timed_out"].includes(checkVerdict(check)),
   );
   if (broken.length === 0) return;
+  const home = activeWorktreePath;
   await fetchBrokenDetailsForPrompt(broken);
+  if (stoppedByLeaving(home)) return;
   void openComposer("fixChecks", fixChecksPrompt(review, broken), t("checks.fixTab", "검사 고치기"));
 });
 el("commit-blocked-pick").addEventListener("click", () => {
@@ -4182,6 +4201,16 @@ function swapCommitDraft() {
   commitDraftOwner = activeWorktreePath;
   field.value = commitDrafts.get(activeWorktreePath) ?? "";
   sizeCommitMessage();
+  // What stands around the box is the checkout's too: its note, its refused commit, its refused push.
+  el("commit-note").textContent = "";
+  syncFailure = null;
+  void paintCommitBlocked();
+}
+
+/* A refusal stands under its own checkout's box; a person who went to another one meanwhile hears it as a toast. */
+function refuseCommitBox(owner, error) {
+  if (commitDraftOwner === owner) el("commit-note").textContent = String(error);
+  else showError(String(error));
 }
 
 /* The words that became a commit leave their own checkout's box, whichever one is in front by then. */
@@ -4240,7 +4269,7 @@ async function draftCommitMessage() {
     // draft and fixing its words — it is a draft, not a commit.
     field.focus();
   } catch (error) {
-    el("commit-note").textContent = String(error);
+    refuseCommitBox(owner, error);
   } finally {
     button.classList.remove("is-busy");
     // Re-derived from the staged list, the same way the commit button is:
@@ -5513,6 +5542,8 @@ el("pr-fix").addEventListener("click", launchFixChecks);
  * to put in front of somebody. */
 let creatingPullRequest = false;
 let generatingPullRequest = false;
+/* The workspace the form was opened in. Its two commands act on the one in front. */
+let prFormHome = null;
 /* 사다리가 컴포저에 남긴 말 — blocked_reason의 문장. null이면 길이 열려 있다. */
 let prComposerBlocked = null;
 /* 빈 base가 착지하는 곳 — 저장소의 실제 기본 브랜치. 하드코딩 main은 트렁크
@@ -5535,6 +5566,7 @@ function hostedReviewHaltWord(reason) {
 
 async function openPullRequestForm() {
   const opener = document.activeElement;
+  prFormHome = activeWorktreePath;
   el("pr-new-error").textContent = "";
   showModal(el("pr-new-scrim"), { opener });
   const title = el("pr-new-title");
@@ -5624,8 +5656,15 @@ function paintPullRequestForm() {
   );
 }
 
+/* Says so and answers yes when the form stands over another workspace than its own. */
+function prFormLeft() {
+  if (!leftWorkspace(prFormHome)) return false;
+  el("pr-new-error").textContent = t("pr.ladder.left", "다른 작업 공간으로 옮겨서 {{pr}} 준비를 멈췄습니다.", { pr: "PR" });
+  return true;
+}
+
 async function generatePullRequestFields() {
-  if (generatingPullRequest) return;
+  if (generatingPullRequest || prFormLeft()) return;
   generatingPullRequest = true;
   paintPullRequestForm();
   el("pr-new-error").textContent = "";
@@ -5652,7 +5691,7 @@ async function generatePullRequestFields() {
 }
 
 async function submitPullRequest() {
-  if (creatingPullRequest) return;
+  if (creatingPullRequest || prFormLeft()) return;
   creatingPullRequest = true;
   paintPullRequestForm();
   el("pr-new-error").textContent = "";
@@ -5723,6 +5762,13 @@ function scmPrNote(tone, words) {
 /* Whether the window has gone, or is going, to another workspace than `home`. */
 function leftWorkspace(home) {
   return activeWorktreePath !== home || worktreeWrite !== null;
+}
+
+/* Asked before each step of a command that takes several: they act on the workspace in front. Says so when it stops. */
+function stoppedByLeaving(home) {
+  if (!leftWorkspace(home)) return false;
+  toast(t("sourceControl.left", "다른 작업 공간으로 옮겨서 하던 작업을 도중에 멈췄습니다."), "warn");
+  return true;
 }
 
 async function runScmPrIntent() {
@@ -6029,8 +6075,11 @@ async function launchFixChecks() {
   const button = el("pr-fix");
   if (button.disabled) return;
   button.disabled = true;
+  const home = activeWorktreePath;
   try {
     await fetchBrokenDetailsForPrompt(broken);
+    // The agent starts in the workspace in front, and the logs took seconds.
+    if (stoppedByLeaving(home)) return;
     const prompt = fixChecksPrompt(review, broken);
     // The measured road for a source-control launch action: the agent starts
     // with NO prompt and this is pasted and submitted once its TUI is ready
@@ -8391,6 +8440,7 @@ async function openNoteAt(note) {
  * PendingDiffCommentsClear의 두 종류가 한 문을 쓰는 그 모양). */
 async function askClearNotes(filePath = null) {
   const started = handNow();
+  const workspace = activeWorktreePath;
   const count = filePath
     ? diffNotes.filter((note) => note.file_path === filePath).length
     : diffNotes.length;
@@ -8409,7 +8459,7 @@ async function askClearNotes(filePath = null) {
   });
   if (!yes) return;
   try {
-    await invoke("clear_diff_notes", { workspace: activeWorktreePath, filePath }, { hand: flowHand(started) });
+    await invoke("clear_diff_notes", { workspace, filePath }, { hand: flowHand(started) });
   } catch (error) {
     showError(error);
     return;

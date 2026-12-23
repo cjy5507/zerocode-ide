@@ -6615,6 +6615,7 @@ registerI18nCatalog("es", {
     "sourceControl.generateAria": "Generar mensaje de commit con IA",
     "sourceControl.generateNeedsStage": "Prepara al menos un archivo para generar un mensaje.",
     "sourceControl.generateNeedsEmpty": "Borra el mensaje para regenerarlo.",
+    "sourceControl.left": "Se detuvo a medias porque cambiaste a otro espacio de trabajo.",
     "sourceControl.leftBeforePush": "El commit está hecho. No se hizo push porque cambiaste a otro espacio de trabajo.",
     "sourceControl.commitAction": "Commit",
     "sourceControl.stageAll": "Preparar todo",

@@ -7001,10 +7001,16 @@ mod tests {
             asking.contains("await askConfirm({")
                 && asking.contains("danger: true,")
                 && asking.contains(
-                    "invoke(\"clear_diff_notes\", { workspace: activeWorktreePath, filePath }, { hand: flowHand(started) })"
+                    "invoke(\"clear_diff_notes\", { workspace, filePath }, { hand: flowHand(started) })"
                 ),
             "clearing notes stopped asking first, or reaches past this \
              checkout:\n{asking}"
+        );
+        // Named before the question: the window may stand elsewhere by the answer.
+        let named = asking.find("const workspace = activeWorktreePath;");
+        assert!(
+            named.is_some() && named < asking.find("await askConfirm({"),
+            "the notes cleared are of whichever checkout is in front at the answer:\n{asking}"
         );
 
         // The send hand's two scopes.

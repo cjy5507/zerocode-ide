@@ -6615,6 +6615,7 @@ registerI18nCatalog("zh", {
     "sourceControl.generateAria": "用 AI 生成提交消息",
     "sourceControl.generateNeedsStage": "至少暂存一个文件才能生成消息。",
     "sourceControl.generateNeedsEmpty": "清空消息后才能重新生成。",
+    "sourceControl.left": "因为你切换到了其他工作区，操作已中途停止。",
     "sourceControl.leftBeforePush": "提交已完成。因为你切换到了其他工作区，所以没有推送。",
     "sourceControl.commitAction": "提交",
     "sourceControl.stageAll": "全部暂存",

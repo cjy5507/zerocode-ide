@@ -6626,6 +6626,7 @@ registerI18nCatalog("en", {
     "sourceControl.generateAria": "Generate commit message with AI",
     "sourceControl.generateNeedsStage": "Stage at least one file to generate a message.",
     "sourceControl.generateNeedsEmpty": "Clear the message to regenerate.",
+    "sourceControl.left": "Stopped partway because you moved to another workspace.",
     "sourceControl.leftBeforePush": "The commit landed. It was not pushed because you moved to another workspace.",
     "sourceControl.commitAction": "Commit",
     "sourceControl.stageAll": "Stage All",

@@ -6615,6 +6615,7 @@ registerI18nCatalog("ja", {
     "sourceControl.generateAria": "AIでコミットメッセージを生成",
     "sourceControl.generateNeedsStage": "メッセージを生成するには少なくとも1つのファイルをステージしてください。",
     "sourceControl.generateNeedsEmpty": "再生成するにはメッセージを消してください。",
+    "sourceControl.left": "別のワークスペースに移動したため、途中で中止しました。",
     "sourceControl.leftBeforePush": "commit は完了しました。別のワークスペースに移動したため、プッシュしていません。",
     "sourceControl.commitAction": "コミット",
     "sourceControl.stageAll": "すべてステージ",
