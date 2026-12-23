@@ -249,13 +249,15 @@ async function raised(browser, origin, ok) {
 }
 
 /* The command that asks for a password was typed in its pane a moment ago, so its field takes the keyboard at once,
- * also when the password's first letter came before the card. A sentence typed in another pane goes on: none of it
- * is the password. */
+ * also when the password's first letter came before the card, and when the person had only just left a field: the
+ * finder, or the card before (`passwd` asks three times in a row). A sentence typed in another pane goes on: none of
+ * it is the password. */
 async function raisedAfterTyping(browser, origin, ok) {
   await scenario(browser, origin, "password question after typing", ok, async (page) => {
     const pane = await page.evaluate(() => openTermTab({ placement: "tab" }));
-    const askedAfter = async (keys, term, since) => {
+    const askedAfter = async (keys, term, since, leaveAField = async () => {}) => {
       await page.evaluate(() => keySink.focus());
+      await leaveAField();
       for (const key of keys) await page.keyboard.press(key);
       await page.waitForTimeout(400);
       return page.evaluate(async (wait) => {
@@ -271,9 +273,23 @@ async function raisedAfterTyping(browser, origin, ok) {
     const sent = await askedAfter(["Enter"], pane, 31_000);
     const ahead = await askedAfter(["Enter", "a"], pane, 32_000);
     const elsewhere = await askedAfter(["a"], pane + 1000, 33_000);
-    const seen = JSON.stringify({ sent, ahead, elsewhere });
+    const finder = await askedAfter(["Enter"], pane, 34_000, async () => {
+      await page.evaluate(() => {
+        window.__ANSWER__.search_files = () => [];
+        openPalette("file");
+      });
+      for (const key of ["a", "Escape"]) await page.keyboard.press(key);
+    });
+    const next = await askedAfter(["b"], pane, 36_000, async () => {
+      await page.evaluate((wait) => window.__ST__.say([wait]), { ...WAIT, term: pane, since: 35_000 });
+      for (const key of ["a", "Enter"]) await page.keyboard.press(key);
+      await page.waitForFunction(() => !window.__ST__.look().shown);
+    });
+    const seen = JSON.stringify({ sent, ahead, elsewhere, finder, next });
     ok("a password field takes the keyboard when its pane was typed in a moment ago", sent.shown && sent.focused && ahead.shown && ahead.focused, seen);
     ok("a password field takes no key of a sentence typed in another pane", elsewhere.shown && !elsewhere.focused, seen);
+    ok("a password field takes the keyboard when the person left a field themselves and then typed in its pane",
+      finder.shown && finder.focused && next.shown && next.focused, seen);
   });
 }
 

@@ -588,10 +588,10 @@ function noteTypingAtPane() {
   const now = performance.now();
   const run = typingRun;
   const pending = typedTextPending();
-  if (
-    run !== null && !run.closed && now - run.at < TYPING_RUN_GAP_MS &&
-    (pending || typedPaneAlive(run.target))
-  ) {
+  // A field's run goes on here only when the backend took the keyboard out of the field. A person who left it
+  // themselves, with Escape or Enter, types at this pane now: renewed as the field's, the run sent none of their Hangul.
+  const goesOn = run !== null && (run.target.kind === "field" ? run.moved : typedPaneAlive(run.target));
+  if (run !== null && !run.closed && now - run.at < TYPING_RUN_GAP_MS && (pending || goesOn)) {
     run.at = now;
     return;
   }
