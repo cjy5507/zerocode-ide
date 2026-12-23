@@ -153,7 +153,7 @@ import { testPermissionCard } from "./permission-card.mjs";
 import { testAnswerDoor } from "./answer-door.mjs";
 import { testYourTurn } from "./your-turn.mjs";
 import { testPassTwoBFit } from "./pass2-b-fit.mjs";
-import { testPaneFirstView, testPaneHead, testPaneHeadReach } from "./pane-head.mjs";
+import { testCopiedConversation, testPaneFirstView, testPaneHead, testPaneHeadReach } from "./pane-head.mjs";
 import { testStackedWork } from "./stacked-work.mjs";
 import { testRightColumnGeist } from "./right-column-geist.mjs";
 import { testDialogShellsGeist } from "./dialog-shells-geist.mjs";
@@ -748,6 +748,7 @@ suite("board-waits", ({ browser, origin, ok }) => testBoardWaits(browser, origin
 suite("answer-door", ({ browser, origin, ok }) => testAnswerDoor(browser, origin, ok));
 suite("your-turn", ({ browser, origin, ok }) => testYourTurn(browser, origin, ok));
 suite("pane-head", ({ browser, origin, ok }) => testPaneHead(browser, origin, ok));
+suite("pane-copied", ({ browser, origin, ok }) => testCopiedConversation(browser, origin, ok));
 suite("pane-head-reach", ({ browser, origin, ok }) => testPaneHeadReach(browser, origin, ok));
 suite("pane-first-view", ({ browser, origin, ok }) => testPaneFirstView(browser, origin, ok, join(UI, "..", "output/playwright")));
 suite("stacked-work", ({ browser, origin, ok }) => testStackedWork(browser, origin, ok));

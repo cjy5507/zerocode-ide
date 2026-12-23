@@ -6363,8 +6363,25 @@ function spokenTitleOf(term) {
   return TITLE_FRAGMENT.test(said) ? "" : said.replace(TITLE_MARK, "");
 }
 
+/* Claude Code goes on in a copy of a conversation when the login changed, and titles the copy with this
+ * mark alone: every pane a restart brought back said 「Branched session (Branch 4)」. It names nothing, so
+ * the pane keeps the name it wore and its conversation is asked for its own, once — by the hook that names
+ * the conversation (`hook:agent`) when the title came first. */
+const COPY_TITLE = / \(Branch(?: \d+)?\)$/;
+const copiedPanes = new Map(); // term → the conversation asked about
+
+async function nameCopiedPane(term) {
+  const id = paneSessions.get(term)?.session?.id ?? null;
+  if (copiedPanes.get(term) === id) return;
+  copiedPanes.set(term, id);
+  if (id === null) return;
+  const title = await invoke("conversation_title", { term }).catch(() => null);
+  if (title && copiedPanes.get(term) === id) noteTermTitle(term, title);
+}
+
 function noteTermTitle(term, title) {
   const said = String(title ?? "").trim();
+  if (COPY_TITLE.test(said)) return void nameCopiedPane(term);
   if (!said || termTitles.get(term) === said) return;
   termTitles.set(term, said);
   // The strip and the card's session row (1-g68b) both wear this word, and
@@ -7072,6 +7089,7 @@ function dropTermScreen(term) {
   mouseModes.delete(`term:${term}`);
   termGrids.delete(term);
   termTitles.delete(term);
+  copiedPanes.delete(term);
   const view = termViews.get(term);
   if (!view) return;
   view.reset();

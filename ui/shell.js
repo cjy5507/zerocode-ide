@@ -14040,6 +14040,7 @@ listen("hook:agent", (event) => {
   // once the new one holds the pane, never dropped with the old record.
   const replaced = named && paneSessions.get(term)?.carriedOnly ? paneSessions.get(term) : null;
   if (session) paneSessions.set(term, { agent, session, resumable: event.payload.resumable });
+  if (named && copiedPanes.has(term)) void nameCopiedPane(term);
   const changedPage = syncPaneChatSession(term);
   const opened = agent && !(asking && !shaped) && standPaneConversation(term);
   if (paneChatOn(term)) {
