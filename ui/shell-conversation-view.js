@@ -3806,7 +3806,8 @@ function nowSaidOf(list, run) {
  * left as it stands. */
 function helperReportOf(run) {
   const id = run.helper?.id;
-  if (run.status !== "done" || id === WIRE_LOG_ID || id === PANE_LOG_ID) return null;
+  // While its file is still being read to the end, what stands last is not its last word.
+  if (run.status !== "done" || run.helper.readingOn || id === WIRE_LOG_ID || id === PANE_LOG_ID) return null;
   // The report is the last thing the helper SAID. What it did after saying it — a
   // hand-in call, a closing thought — leaves it standing, so long as every call
   // came back and no person cut the helper short: a call with no answer, or the

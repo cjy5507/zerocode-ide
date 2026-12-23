@@ -167,9 +167,61 @@ export async function testHelperLookedAtAgain(browser, origin, ok) {
   } finally { await page.close(); }
 }
 
+/* A finished helper's page stands its report up once its file is read to the end — never a word said on the way there,
+ * and also when the file's last line was cut off half written, which the read never gets past. */
+export async function testHelperReportAtTheEnd(browser, origin, ok) {
+  const { page, faults } = await openWindowTestPage(browser, origin);
+  try {
+    await foldConversations(page);
+    const seen = await page.evaluate(async () => {
+      const term = await openTermTab({ placement: "tab" });
+      const owner = tabOfTerm(term);
+      paneAgents.set(term, "claude");
+      const step = (at) => ({ role: "tool", text: `ls ${at}`, tool: { name: "Bash", call_id: `c${at}` }, output: "ok" });
+      const said = (text) => ({ role: "assistant", text });
+      let go;
+      const gate = new Promise((done) => { go = done; });
+      const long = [
+        { next: 1, more: true, turns: [{ role: "user", text: "보고해 주세요." }, step(1), said("먼저 앞쪽을 봅니다.")] },
+        { next: 2, more: true, turns: [step(2), said("이제 뒤쪽을 봅니다.")] },
+        { next: 3, more: false, turns: [step(3), said("모두 보았습니다.")] },
+      ];
+      const cut = [
+        { next: 1, more: true, turns: [{ role: "user", text: "보고해 주세요." }, step(1), said("보고입니다.")] },
+        { next: 1, more: true, turns: [] },
+      ];
+      window.__ANSWER__.subagent_log = async ({ id, after }) => {
+        if (id === "long" && after > 0) await gate;
+        return { found: true, ...((id === "long" ? long : cut)[after] ?? { next: after, turns: [] }) };
+      };
+      const report = () => groups.get(currentTab().pane).workerView.querySelector(".helper-report .helper-said")?.textContent.trim() ?? null;
+      const look = (id) => openHelperPage({ term, agent: "claude", worktree: owner.worktree, tab: owner }, { id, name: `helper ${id}`, state: "done" });
+      const until = async (stands) => {
+        for (let beat = 0; beat < 40 && !stands(); beat += 1) await window.__PAINTED__();
+        return report();
+      };
+      const seen = {};
+      await look("long");
+      for (let beat = 0; beat < 4; beat += 1) await window.__PAINTED__();
+      seen.reading = report();
+      seen.shown = groups.get(currentTab().pane).workerView.textContent.includes("먼저 앞쪽을 봅니다.");
+      go();
+      seen.read = await until(() => report() !== null);
+      await look("cut");
+      seen.cut = await until(() => report() !== null);
+      return seen;
+    });
+    ok("a finished helper's page says no report while its file is still being read", seen.shown && seen.reading === null, JSON.stringify(seen));
+    ok("and stands up its last word once the end is read", seen.read === "모두 보았습니다.", JSON.stringify(seen));
+    ok("and its report stands though the file's last line was cut off half written", seen.cut === "보고입니다.", JSON.stringify(seen));
+    ok("reading a helper's report raises no page errors", faults.length === 0, faults.join("\n"));
+  } finally { await page.close(); }
+}
+
 export async function testHelperDoors(browser, origin, ok) {
   await testHelperGlance(browser, origin, ok);
   await testHelperLookedAtAgain(browser, origin, ok);
+  await testHelperReportAtTheEnd(browser, origin, ok);
   const { page, faults } = await openWindowTestPage(browser, origin);
   try {
     const seen = await page.evaluate(async () => {

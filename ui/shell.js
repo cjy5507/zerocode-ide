@@ -14769,7 +14769,8 @@ async function openHelperPage(row, sub) {
     }
     // Read from its first line (its brief, and a finished helper's report at
     // the top), so it holds from there until the page lets its oldest go.
-    const helper = { id: sub.id, next: first.next ?? 0, turns: [], seq: 0, skipped: first.skipped === true, from: 0 };
+    const helper = { id: sub.id, next: first.next ?? 0, turns: [], seq: 0, skipped: first.skipped === true, from: 0,
+      readingOn: first.more === true };
     holdHelperTurns(helper, first.turns ?? []);
     holdHelperAbout(helper, first.about);
     run = {
@@ -14802,6 +14803,7 @@ async function openHelperPage(row, sub) {
   });
   helperRuns.delete(tabId);
   helperClock.sync();
+  if (run.helper.readingOn) void pollHelperPages();
 }
 
 /* A wire tab shows a fresh chat or takes over a pane's session, history and
@@ -16658,8 +16660,17 @@ async function pollHelperPages() {
         // the composer read it there), and a change repaints with no new turn.
         const wireMoved = held.id === WIRE_LOG_ID ? holdWireState(tab.worker, more) : { state: false, live: false };
         const wireChanged = wireMoved.state || wireMoved.live;
+        // The file goes on past this chunk (a page opened late on a long
+        // transcript): read on now, chunk after chunk, rather than one chunk a
+        // beat — the history a person asked for must not stream in as if it were
+        // being said. Only while the cursor moves; a chunk that yielded nothing
+        // (one oversized line) waits for the beat like any other. Until the end is
+        // reached no turn is a finished helper's report (`helperReportOf`).
+        const readingOn = more.more === true && (after === null || more.next > after);
+        const endReached = held.readingOn === true && !readingOn;
+        held.readingOn = readingOn;
         const dataMoved = Boolean(more?.turns?.length) || replaced || skippedNow || wireChanged ||
-          usageMoved || modelMoved || aboutMoved || firstAnswer || liveMoved;
+          usageMoved || modelMoved || aboutMoved || firstAnswer || liveMoved || endReached;
         // What a read nobody looks at brought is held and drawn by the next read
         // of a page on screen (`dirtyPaint`), whatever that read brings itself.
         if (dataMoved && (document.hidden || activeHelperPage() !== tab)) held.dirtyPaint = true;
@@ -16685,12 +16696,7 @@ async function pollHelperPages() {
           !usageMoved && !hooksMoved && !aboutMoved && !liveMoved && !dirtyPaint;
         if (wordsOnly) paintHelperWords(tab);
         else paintHelperSurface(tab);
-        // The file goes on past this chunk (a page opened late on a long
-        // transcript): read on now, chunk after chunk, rather than one chunk a
-        // beat — the history a person asked for must not stream in as if it were
-        // being said. Only while the cursor moves; a chunk that yielded nothing
-        // (one oversized line) waits for the beat like any other.
-        if (more.more === true && (after === null || more.next > after)) {
+        if (readingOn) {
           queueMicrotask(() => void pollHelperPages());
         } else if (activeHelperPage() === tab) {
           const term = tab.worker?.term;
