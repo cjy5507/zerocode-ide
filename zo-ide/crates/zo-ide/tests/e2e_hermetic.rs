@@ -9752,29 +9752,29 @@ async fn e2e_pipe_mode_keeps_the_append_only_exec_contract() {
     assert_mock_http_contract(&requests, 1);
 }
 
-/// r49 — a lesson this project promoted comes back as a reminder on the turn
-/// that needs it, and costs the cache nothing.
+/// A note this project holds reaches the turn that is about it, and costs the
+/// cache nothing.
 ///
 /// The claim has three halves and a mock provider can check all three, because
 /// what reaches the wire is the whole question:
 ///
-/// 1. a query that touches what a lesson is about puts a `reminder:` line in
-///    the request body, and an unrelated query does not;
-/// 2. the reminder rides as a transient block behind the newest user message,
+/// 1. a query that touches what a note is about puts the note in the request
+///    body, and an unrelated query does not;
+/// 2. the note rides as a transient block behind the newest user message,
 ///    never as a system section — the system blocks of two turns in one session
 ///    are byte-identical;
 /// 3. so the prefix the provider caches never moves, which is the only reason
-///    a per-turn reminder is affordable at all.
+///    recalling notes on every turn is affordable at all.
 ///
 /// (2) is the half that is easy to get wrong and expensive to get wrong. The
-/// system blocks sit in front of every message cache breakpoint, so a reminder
+/// system blocks sit in front of every message cache breakpoint, so a note
 /// written into the system prompt re-bills the entire transcript on every turn
 /// it changes — a regression this runtime already paid for once
 /// (`ConversationRuntime::transient_reminders`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_promoted_lesson_returns_as_a_reminder_without_moving_the_cached_prefix() {
+async fn a_recalled_note_reaches_its_turn_without_moving_the_cached_prefix() {
     let layout = Layout::new();
-    plant_promoted_lessons(&layout);
+    plant_memory_notes(&layout);
     let service = MockAnthropicService::spawn()
         .await
         .expect("spawn mock anthropic service");
@@ -9822,48 +9822,21 @@ async fn a_promoted_lesson_returns_as_a_reminder_without_moving_the_cached_prefi
         })
         .collect();
 
-    // (1) the reminder is there when the turn is about the lessons, and gone
-    //     when it is not.
-    let reminded = body_text(&bodies[0]);
+    // (1) the notes are there when the turn is about them, and gone when it is
+    //     not.
+    let recalled = body_text(&bodies[0]);
     assert!(
-        reminded.contains(runtime::REMINDER_LINE_PREFIX),
-        "a query touching what the lessons are about must carry a reminder:\n{reminded}"
+        recalled.contains(RECALLED_NOTE),
+        "a query touching what the notes are about must carry them:\n{recalled}"
     );
-    assert!(
-        reminded.contains(runtime::REMINDERS_SECTION_HEADING),
-        "and the block must be the one `render_reminders` writes:\n{reminded}"
-    );
-    // The second request carries the whole transcript, and turn one's reminder
-    // is a persisted message in it — that is the design (a reminder is absorbed
+    // The second request carries the whole transcript, and turn one's notes are
+    // a persisted message in it — that is the design (a reminder is absorbed
     // once and never re-billed). So the question is only about what THIS turn
     // appended: everything from its own user message onward.
     let unrelated = body_tail_after(&bodies[1], "write a haiku about the sea");
     assert!(
-        !unrelated.contains(runtime::REMINDER_LINE_PREFIX),
-        "an unrelated query must append no reminder:\n{unrelated}"
-    );
-
-    // The reminder never repeats an entry the recalled-memory section already
-    // carries — a duplicate is the block's whole budget spent on nothing.
-    for slug in reminder_slugs(&reminded) {
-        assert!(
-            !reminded.contains(&format!("- [{slug}](")),
-            "{slug} is both recalled and reminded in one request:\n{reminded}"
-        );
-    }
-
-    // The block stays inside its own ceiling, in the estimator every budget in
-    // this repo is written in.
-    for line in reminded.lines().filter(|line| line.contains(runtime::REMINDER_LINE_PREFIX)) {
-        assert!(
-            line.chars().count() / 4 < runtime::MAX_REMINDER_TOKENS,
-            "one reminder line over the whole block's budget: {line}"
-        );
-    }
-    assert!(
-        reminded.matches(runtime::REMINDER_LINE_PREFIX).count() <= runtime::MAX_REMINDER_LINES,
-        "at most {} lines:\n{reminded}",
-        runtime::MAX_REMINDER_LINES
+        !unrelated.contains(RECALLED_NOTE),
+        "an unrelated query must append no note:\n{unrelated}"
     );
 
     // (2) and (3) — the system blocks did not move between the two turns, so
@@ -9871,23 +9844,25 @@ async fn a_promoted_lesson_returns_as_a_reminder_without_moving_the_cached_prefi
     assert_eq!(
         bodies[0].get("system"),
         bodies[1].get("system"),
-        "a reminder must never reach the system blocks: they sit in front of \
+        "a recalled note must never reach the system blocks: they sit in front of \
          every message cache breakpoint, and moving them re-bills the whole \
          transcript"
     );
     let system = serde_json::to_string(bodies[0].get("system").expect("system blocks"))
         .expect("serialize system blocks");
     assert!(
-        !system.contains(runtime::REMINDER_LINE_PREFIX),
-        "the reminder rides as a transient block, not as a system section:\n{system}"
+        !system.contains(RECALLED_NOTE),
+        "the notes ride as a transient block, not as a system section:\n{system}"
     );
 }
 
-/// Plant six promoted lessons in this workspace's global project memory, all
-/// about one file, so a query naming that file recalls more of them than the
-/// recall section renders — which is exactly the surplus the reminder block is
-/// for.
-fn plant_promoted_lessons(layout: &Layout) {
+/// How a line of the recalled-memory section opens for the notes
+/// [`plant_memory_notes`] writes.
+const RECALLED_NOTE: &str = "- [gotcha-recall-";
+
+/// Plant six notes in this workspace's global project memory, all about one
+/// file, so a query naming that file recalls them.
+fn plant_memory_notes(layout: &Layout) {
     use std::fmt::Write as _;
 
     // Canonicalized first: on macOS the temp root is `/var/...` here and
@@ -9970,17 +9945,6 @@ fn collect_text(value: &serde_json::Value, out: &mut String) {
         }
         _ => {}
     }
-}
-
-/// The slugs a rendered reminder block names, from `… (slug)` at line end.
-fn reminder_slugs(text: &str) -> Vec<String> {
-    text.lines()
-        .filter_map(|line| {
-            let rest = line.trim().strip_prefix(runtime::REMINDER_LINE_PREFIX)?;
-            let open = rest.rfind('(')?;
-            Some(rest[open + 1..].trim_end_matches(')').to_string())
-        })
-        .collect()
 }
 
 /// Visible text of a captured frame, for eyeballing a cell in a failure.

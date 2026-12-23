@@ -108,13 +108,6 @@ const SKILLS_HEADING: &str = runtime::SKILLS_INDEX_HEADING;
 /// even though it travels inside the system prompt, so it is billed to Tools.
 const DEFERRED_TOOLS_HEADING: &str = "# Deferred tools";
 
-/// First line of the reminder block. Taken from the runtime for the same reason
-/// [`SKILLS_HEADING`] is: a block billed to System core because a heading was
-/// renamed in one crate and not the other makes BOTH budget rows lie, and the
-/// Reminders row — the one this heading feeds — is the row that reads `0 / 300`
-/// when nothing is counting.
-const REMINDERS_HEADING: &str = runtime::REMINDERS_SECTION_HEADING;
-
 /// First lines of the sections that carry the workspace's own instruction
 /// files, taken from the runtime that renders them.
 const WORKSPACE_RULE_HEADINGS: [&str; 2] = [
@@ -210,8 +203,6 @@ impl PromptInput {
                 Bucket::Skills
             } else if label == DEFERRED_TOOLS_HEADING {
                 Bucket::Tools
-            } else if label == REMINDERS_HEADING {
-                Bucket::Reminders
             } else {
                 Bucket::System
             };
@@ -567,8 +558,7 @@ fn stable_hash(bytes: &[u8]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        Bucket, PromptInput, ProviderCount, DEFERRED_TOOLS_HEADING, REMINDERS_HEADING,
-        SKILLS_HEADING,
+        Bucket, PromptInput, ProviderCount, DEFERRED_TOOLS_HEADING, SKILLS_HEADING,
     };
     use api::ToolDefinition;
     use serde_json::json;
@@ -646,45 +636,6 @@ mod tests {
         assert_eq!(bare.workspace_rule_tokens, 0);
         assert!(with_rules.render().contains("Workspace rules"));
         assert!(!bare.render().contains("Workspace rules"));
-    }
-
-    /// The Reminders row read `0 / 300` for as long as there was nothing to
-    /// count. A reminder block billed to System core would keep it reading
-    /// zero while the harness grew — the exact drift this report exists to
-    /// catch.
-    #[test]
-    fn a_reminder_block_is_billed_to_reminders_not_to_system_core() {
-        let block = runtime::render_reminders(
-            &[runtime::ReminderCandidate {
-                slug: "gotcha-zsh-pipe".to_string(),
-                lesson: "check `$?` without a pipe".to_string(),
-            }],
-            &[],
-        )
-        .expect("a candidate renders a block");
-        let input = PromptInput::measure(
-            "m",
-            "/w",
-            &["# Zo\nyou are a coding agent.".to_string(), block],
-            &[],
-            &[],
-        );
-        assert_eq!(
-            input
-                .pieces
-                .iter()
-                .find(|piece| piece.label == REMINDERS_HEADING)
-                .map(|piece| piece.bucket),
-            Some(Bucket::Reminders)
-        );
-        assert!(
-            input.bucket_tokens(Bucket::Reminders) > 0,
-            "the row must count what is actually there"
-        );
-        assert!(
-            input.bucket_tokens(Bucket::Reminders) <= Bucket::Reminders.budget_tokens(),
-            "and one block must fit inside the row's own ceiling"
-        );
     }
 
     /// The estimate is `chars / 4 + 1` per piece, the runtime's own

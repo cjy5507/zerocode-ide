@@ -743,7 +743,7 @@ fn reading_slot(cwd: &Path, attempt: &str) -> ReadingSlot {
 
 /// Stage what the turn is about to read: the section names the first
 /// [`MAX_RECALLED_ENTRIES`] of what the seat handed back and no more
-/// (`turn_support::recall_and_reminder_sections`), so a note past them, or
+/// (`runtime::memory::recall::render_recalled_memory_section`), so a note past them, or
 /// one the apply road left out, was shown to nobody. Staged and not shown:
 /// the request carrying it has not left yet (`heard`).
 fn note_shown(slot: &ReadingSlot, key: (u64, u64), read: &[MemoryHit]) {

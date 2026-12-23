@@ -19,7 +19,7 @@ pub use deep_lane::{
     VerifierVerdict, MAX_SUMMARY_CHARS, REQUIRED_PLAN_SECTIONS,
 };
 pub use loop_fanout::{fold_lens_verdicts, ConsensusPolicy, LensVerdict};
-pub use memory::{cited_targets, LessonKind};
+pub use memory::cited_targets;
 pub use spec_literal::{
     apply_case_fixes, detect_case_mismatched_literals, has_candidate_spec_literals, CaseMismatch,
 };

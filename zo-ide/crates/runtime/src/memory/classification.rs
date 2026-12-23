@@ -1,5 +1,3 @@
-use decision_core::memory::LessonKind;
-
 use super::model_tag::MemoryModelTag;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,16 +67,6 @@ impl MemoryKind {
             Self::Workflow => "workflow",
             Self::Constraint => "constraint",
             Self::TaskLog => "task_log",
-        }
-    }
-
-    #[must_use]
-    pub const fn from_lesson(kind: LessonKind) -> Self {
-        match kind {
-            LessonKind::Preference => Self::Preference,
-            LessonKind::Gotcha => Self::Gotcha,
-            LessonKind::Workflow => Self::Workflow,
-            LessonKind::Constraint => Self::Constraint,
         }
     }
 }

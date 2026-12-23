@@ -137,8 +137,8 @@ pub const ROUTING_TASK_CHAR_CAP: usize = 2_000;
 pub const RECALL_REQUEST_CHAR_CAP: usize = 1_000;
 
 /// Notes one recall judgment is asked about. Recall renders a few and asks for
-/// a few more behind them for its reminder block; past this the tail is not
-/// worth a question.
+/// a few more behind them for the judgment to choose from; past this the tail
+/// is not worth a question.
 pub const RECALL_NOTE_CAP: usize = 12;
 
 /// Bytes of one note's summary a recall judgment carries.

@@ -146,7 +146,7 @@ const _: () = assert!(
 
 /// Notes one judgment may be asked about. Recall renders at most
 /// [`super::recall::MAX_RECALLED_ENTRIES`] and asks for a few more behind them
-/// for the reminder block; past this the tail is not worth a question. This
+/// for this judgment to choose from; past this the tail is not worth a question. This
 /// and the two caps below are the Jev use table's recall row
 /// (`zerocode_core::jev::RECALL`), the one place what each use sends is capped.
 pub const MAX_RERANK_CANDIDATES: usize = zerocode_core::jev::RECALL_NOTE_CAP;
