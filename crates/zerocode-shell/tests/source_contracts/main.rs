@@ -29981,7 +29981,7 @@ mod tests {
         for door in [
             "openPath(relative, { preview: true })",
             "openPath(hit, { preview: true })",
-            "openPath(hit.path, { preview: true })",
+            "openPath(hit.path, { preview: true, line: hit.line })",
             "openDiff(entry.path, { preview: true })",
         ] {
             assert!(

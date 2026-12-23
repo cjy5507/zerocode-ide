@@ -3567,7 +3567,7 @@ function paintTextHits(hits, query) {
     row.querySelector(".hit-line").textContent = hit.line;
     paintNeedle(row.querySelector(".hit-text"), hit.text, query);
     row.dataset.tip = `${hit.path}:${hit.line}`;
-    actsAsButton(row, () => openPath(hit.path, { preview: true }));
+    actsAsButton(row, () => openPath(hit.path, { preview: true, line: hit.line }));
     rows.appendChild(row);
   }
   if (hits.length === 0) {

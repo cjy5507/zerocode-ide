@@ -1168,7 +1168,10 @@ async function openFile(path, opts = {}) {
   // typing would be gone, from a click that only meant "go there".
   const held = tabs.find((tab) => tab.id === `file:${path}`);
   if (isDirty(held)) {
-    if (!opts.prepareOnly) setActiveTab(held.id);
+    if (!opts.prepareOnly) {
+      setActiveTab(held.id);
+      if (opts.line !== undefined) revealLine(held.id, opts.line);
+    }
     return;
   }
   const worktree = activeWorktreePath;

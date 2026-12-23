@@ -196,3 +196,29 @@ export async function testExplorer(page, ok, primaryEvent, capture) {
   }
   await page.evaluate(() => { window.__EXPLORER_TEST_RESTORE__(); delete window.__EXPLORER_TEST_RESTORE__; });
 }
+
+/* A content hit names a line, and a press on it goes there — in a file being
+ * edited too, which is shown as it stands and not read again. */
+export async function testSearchHitLine(page, ok) {
+  const seen = await page.evaluate(async () => {
+    const text = Array.from({ length: 60 }, (_, at) => `line ${at + 1}`).join('\n');
+    window.__ANSWER__.read_text_file = () => ({ text, version: '1' });
+    window.__ANSWER__.search_text = () => [{ path: 'src/long.rs', line: 40, text: 'line 40' }, { path: 'src/long.rs', line: 12, text: 'line 12' }];
+    revealActivity('files', 'text');
+    fileSearch.value = 'line';
+    await runFileSearch();
+    const editor = () => editorViews.get(currentTab()?.pane)?.editor ?? null;
+    const caret = () => (editor() ? editor().state.doc.lineAt(editor().state.selection.main.head).number : null);
+    const press = async (at, line) => {
+      document.querySelectorAll('#file-text-hits .text-hit')[at].click();
+      for (let wait = 0; wait < 60 && caret() !== line; wait += 1) await new Promise((done) => setTimeout(done, 25));
+      return caret();
+    };
+    const first = await press(0, 40);
+    editor()?.dispatch({ changes: { from: 0, insert: '// edited ' } });
+    const edited = isDirty(currentTab());
+    const second = await press(1, 12);
+    return { first, edited, second, kept: editor()?.state.doc.line(1).text ?? null };
+  });
+  ok('a content hit opens its file at the line it found, and moves to the line in a file with unsaved edits without losing them', seen.first === 40 && seen.edited && seen.second === 12 && seen.kept === '// edited line 1', JSON.stringify(seen));
+}

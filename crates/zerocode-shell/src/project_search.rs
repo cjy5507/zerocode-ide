@@ -493,6 +493,21 @@ mod tests {
         );
     }
 
+    /// The viewer opens a file up to 4 MiB (`MAX_VIEW_BYTES`), so a search
+    /// that read less said "not found" of a file standing open beside it.
+    #[test]
+    fn a_file_the_window_opens_is_a_file_it_searches() {
+        let temp = tempfile::tempdir().expect("temp project");
+        write(
+            temp.path(),
+            "ui/shell.js",
+            "// a line of a long file\n".repeat(80_000) + "needle",
+        );
+        let hits = find_text(temp.path(), "needle").expect("search");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].line, 80_001);
+    }
+
     #[test]
     fn binary_and_oversized_lines_stay_bounded() {
         let temp = tempfile::tempdir().expect("temp project");

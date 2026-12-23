@@ -132,7 +132,7 @@ import { testDimInk } from "./terminal-dim-ink.mjs";
 import { installHarnessWaits } from "./harness-waits.mjs";
 import { installBoardWaits, testBoardWaits } from "./board-waits.mjs";
 
-import { testExplorer } from "./explorer.mjs";
+import { testExplorer, testSearchHitLine } from "./explorer.mjs";
 import { testExplorerAgentActivity, testExplorerAgentBurst, testExplorerGit, testExplorerKeys, testExplorerMentions, testExplorerRoot, testExplorerRows, testExplorerSelection, testExplorerVcs, testExplorerWriting, testExplorerAgentMemory } from "./explorer-agent.mjs";
 import { testPathBrowser } from "./path-browser.mjs";
 import { testNativeFolderPicker } from "./native-folder-picker.mjs";
@@ -707,6 +707,7 @@ suite("explorer", async ({ browser, origin, ok }) => {
   const { page } = await openWindowTestPage(browser, origin);
   try {
     await testExplorer(page, ok, PRIMARY_EVENT, process.env.EXPLORER_CAPTURE);
+    await testSearchHitLine(page, ok);
   } finally {
     await page.close();
   }
