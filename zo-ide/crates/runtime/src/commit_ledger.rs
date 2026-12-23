@@ -31,6 +31,7 @@ use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
+use zerocode_core::git_dir;
 
 /// Upper bound on transitions surfaced to readers (reminder rendering and the
 /// pre-persistence buffer alike). Old entries beyond the cap describe commits
@@ -70,27 +71,44 @@ fn pending_cell() -> &'static Mutex<HashMap<String, Vec<HeadTransition>>> {
     PENDING.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Fork-free pre-check: walk up from `start` looking for a `.git` entry (dir
-/// for a normal checkout, file for a linked worktree). Keeps non-repo
-/// directories from paying two `git rev-parse` forks per bash call.
-fn under_git_repository(start: &Path) -> bool {
-    let mut current = Some(start);
-    while let Some(dir) = current {
-        if dir.join(".git").exists() {
-            return true;
-        }
-        current = dir.parent();
-    }
-    false
+/// Resolve HEAD at `cwd`: read from the git directory when it is a plain
+/// answer ([`read_head`]), asked of git otherwise. Every foreground command
+/// is observed twice, and a process took 19 ms each time (2026-12-23).
+fn observe_head(cwd: &Path) -> HeadState {
+    let Some(checkout) = git_dir::checkout_holding(cwd) else {
+        return HeadState::NotRepo;
+    };
+    read_head(&checkout).map_or_else(|| ask_git_for_head(cwd), HeadState::At)
 }
 
-/// Resolve HEAD at `cwd`. One `git rev-parse` fork; unborn branches are
-/// distinguished from non-repositories by the failure message so a root
-/// commit still registers as a transition.
-fn observe_head(cwd: &Path) -> HeadState {
-    if !under_git_repository(cwd) {
-        return HeadState::NotRepo;
+/// The commit `checkout` stands on, as its files say: a detached HEAD names
+/// it, and a branch's is in its own file or in `packed-refs`. `None` for
+/// everything else — an unborn branch, refs kept another way (reftable).
+fn read_head(checkout: &Path) -> Option<String> {
+    let commit = |text: &str| {
+        let text = text.trim();
+        (text.len() >= 40 && text.bytes().all(|byte| byte.is_ascii_hexdigit())).then(|| text.to_string())
+    };
+    let head = std::fs::read_to_string(git_dir::of(checkout)?.join("HEAD")).ok()?;
+    let Some(branch) = head.trim().strip_prefix("ref: ") else {
+        return commit(&head);
+    };
+    let shared = git_dir::common_of(checkout)?;
+    if let Ok(loose) = std::fs::read_to_string(shared.join(branch)) {
+        return commit(&loose);
     }
+    std::fs::read_to_string(shared.join("packed-refs"))
+        .ok()?
+        .lines()
+        .filter_map(|line| line.split_once(' '))
+        .find(|(_, name)| *name == branch)
+        .and_then(|(id, _)| commit(id))
+}
+
+/// One `git rev-parse` fork; unborn branches are distinguished from
+/// non-repositories by the failure message so a root commit still registers
+/// as a transition.
+fn ask_git_for_head(cwd: &Path) -> HeadState {
     let output = Command::new("git")
         .args(["--no-optional-locks", "rev-parse", "--verify", "HEAD"])
         .current_dir(cwd)
@@ -408,7 +426,7 @@ mod tests {
         // any repository — under a workspace-relative TMPDIR (CI sandboxes)
         // the upward `.git` walk legitimately finds the enclosing repo, so
         // gate the assertion on the same probe the implementation uses.
-        if !super::under_git_repository(&dir) {
+        if super::git_dir::checkout_holding(&dir).is_none() {
             assert_eq!(observe_head(&dir), HeadState::NotRepo);
         }
 
@@ -419,6 +437,31 @@ mod tests {
         git(&dir, &["add", "."]);
         git(&dir, &["commit", "-qm", "root commit"]);
         assert!(matches!(observe_head(&dir), HeadState::At(oid) if oid.len() == 40));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_head_read_from_the_git_directory_is_the_one_git_names() {
+        let dir = temp_repo("read-head");
+        git(&dir, &["-c", "init.defaultRefFormat=files", "init", "-q"]);
+        assert_eq!(super::read_head(&dir), None, "an unborn branch is git's to tell");
+
+        git(&dir, &["commit", "-q", "--allow-empty", "-m", "first"]);
+        let linked = dir.join("linked");
+        git(&dir, &["worktree", "add", "-q", "-b", "side/branch", "linked"]);
+        git(&linked, &["commit", "-q", "--allow-empty", "-m", "second"]);
+        let agree = |shape: &str| {
+            for checkout in [&dir, &linked] {
+                let read = super::read_head(checkout).map(HeadState::At);
+                assert_eq!(read, Some(super::ask_git_for_head(checkout)), "{shape}: {checkout:?}");
+            }
+        };
+        agree("a file for each branch");
+        git(&dir, &["pack-refs", "--all"]);
+        agree("packed branches");
+        git(&dir, &["checkout", "-q", "--detach"]);
+        git(&linked, &["checkout", "-q", "--detach"]);
+        agree("no branch");
         std::fs::remove_dir_all(&dir).ok();
     }
 
