@@ -118,6 +118,33 @@ fn a_bill_a_top_up_a_withdrawal_and_an_application_are_held() {
     assert_eq!(confirm_kind_of("대출 신청하기"), None);
 }
 
+/// A shop's last button says it in more words than one, and none of them held
+/// a word of the table (read, 2026-12-23): the order went unasked.
+#[test]
+fn a_shops_last_button_is_a_payment_however_it_says_so() {
+    for label in [
+        "Place your order",
+        "Order now",
+        "Submit order",
+        "Complete order",
+        "Confirm order",
+        "付款",
+        "提交订单",
+        "Finalizar compra",
+        "Realizar pedido",
+        "Tramitar pedido",
+    ] {
+        assert_eq!(
+            confirm_kind_of(label),
+            Some(ConfirmKind::Payment),
+            "{label}"
+        );
+    }
+    for label in ["Your orders", "Order history", "Mis pedidos", "Submit"] {
+        assert_eq!(confirm_kind_of(label), None, "{label}");
+    }
+}
+
 /// The list a page script is handed is the table's rows whole and in order:
 /// the gate's three kinds first, each in the gate's own order, the commit row
 /// the walk adds last — so a word added to any row reaches every reader.
