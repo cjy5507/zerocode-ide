@@ -33,8 +33,8 @@ export async function testHelperGlance(browser, origin, ok) {
       paneAgents.set(term, "claude");
       window.__ANSWER__.read_text_file = () => ({ text: "x\n", mtime: 1, size: 2 });
       window.__ANSWER__.subagent_log = () => ({ found: true, next: 1, turns: [{ role: "assistant", text: "reading" }] });
-      const look = async (id) => {
-        await openHelperPage({ term, agent: "claude", worktree: owner.worktree, tab: owner }, { id, name: `helper ${id}`, state: "done" });
+      const look = async (id, state = "done") => {
+        await openHelperPage({ term, agent: "claude", worktree: owner.worktree, tab: owner }, { id, name: `helper ${id}`, state });
         await window.__PAINTED__();
       };
       const pages = () => tabs.filter((tab) => tab.id.startsWith("helper:")).map((tab) => tab.id.split(":").at(-1)).join(" ");
@@ -52,6 +52,30 @@ export async function testHelperGlance(browser, origin, ok) {
       await look("d");
       await look("e");
       seen.kept = pages();
+      // From the conversation to a helper's page, and the conversation rings: the next helper is not a look at it.
+      setActiveTab(owner.id);
+      await look("e");
+      noteBell(term);
+      await look("f");
+      seen.stillRings = bellRang.has(term);
+      // The page of a helper still at work, read half way down, left for another's, and looked at again.
+      const words = "읽던 줄을 잃지 않아야 합니다. ".repeat(12);
+      window.__ANSWER__.subagent_log = () => ({ found: true, next: 40,
+        turns: Array.from({ length: 40 }, (_, at) => ({ role: "assistant", text: `${at}번째 말입니다. ${words}` })) });
+      const reading = () => {
+        const list = groups.get(currentTab().pane).workerView.__helperPage.turns;
+        const { top } = list.getBoundingClientRect();
+        const row = [...list.querySelectorAll(":scope > [data-turn]")].find((one) => one.getBoundingClientRect().bottom > top);
+        return { list, at: `${row.dataset.turn} ${Math.round(row.getBoundingClientRect().top - top)}` };
+      };
+      await look("far", "running");
+      reading().list.scrollTop = 900;
+      await window.__PAINTED__();
+      seen.read = reading().at;
+      await look("near", "running");
+      seen.near = reading().at;
+      await look("far", "running");
+      seen.readAgain = reading().at;
       return seen;
     });
     ok("three helpers looked at one after another take one seat on the strip, and the file being glanced at keeps its own",
@@ -61,6 +85,9 @@ export async function testHelperGlance(browser, origin, ok) {
     ok("a helper's tab wears its agent's mark, not the terminal's", seen.face?.startsWith("claude:") === true, JSON.stringify(seen));
     ok("a double-click on its tab keeps a helper's page, and a page nobody kept gives its seat to the next",
       seen.kept === "c e", JSON.stringify(seen));
+    ok("going from one helper's page to the next leaves the conversation behind them unseen", seen.stillRings === true, JSON.stringify(seen));
+    ok("a helper's page looked at again opens at the row its reader left",
+      seen.readAgain === seen.read && seen.near !== seen.read, JSON.stringify(seen));
     ok("looking at helpers raises no page errors", faults.length === 0, faults.join("\n"));
   } finally { await page.close(); }
 }

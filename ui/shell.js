@@ -14727,6 +14727,10 @@ function holdHelperAbout(held, about) {
   return true;
 }
 
+/* Where a helper's page was being read when it was left, for when it is looked at again: the page is a glance, and its
+ * tab goes when the next one takes the seat (`releaseWorkerPage`). */
+const helperPlaces = paneLifecycle.map("helperPlaces", { owns: (term, key) => key.startsWith(`helper:${term}:`) });
+
 /* 이 헬퍼의 페이지를 연다 — 벤더가 전사를 남겼을 때에만.
  *
  * 남기지 않았으면 부모 판으로 가고, 왜 그것뿐인지 한 줄로 말한다(t-11827):
@@ -14778,6 +14782,7 @@ async function openHelperPage(row, sub) {
       output: null,
       truncated: false,
       helper,
+      chatPlace: helperPlaces.get(tabId),
     },
   });
   helperClock.sync();
@@ -20634,6 +20639,7 @@ function chatBodyNode(turns) {
  * heap behind, every time. A frame the page asked for (the rail's) would hold
  * it until the frame came, so it is let go here too. */
 function releaseWorkerPage(tab) {
+  if (tab.id.startsWith("helper:")) helperPlaces.set(tab.id, tab.worker.chatPlace);
   // A page kept aside for this tab goes with it, from whichever leaf kept it
   // (t-54304).
   for (const group of groups.values()) dropParkedPage(group.workerView, tab.id);

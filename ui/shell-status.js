@@ -5835,6 +5835,7 @@ function batchTabOpens(open) {
 function openTab(tab, { focus = true, before = null } = {}) {
   const owned = { worktree: activeWorktreePath, ...tab };
   const held = tabs.find((existing) => existing.id === owned.id);
+  let glanced;
   // A tab opened without a leaf named lands in the one being looked at, which
   // is what "open this next to what I am reading" means.
   if (held) {
@@ -5853,7 +5854,7 @@ function openTab(tab, { focus = true, before = null } = {}) {
     // One glance at a time: a new preview takes the seat the old one held —
     // its side of the stage with it — rather than a row of tabs nobody asked
     // to keep (I18nProvider:57610).
-    const glanced = owned.preview && previewReplaceable(owned.kind)
+    glanced = owned.preview && previewReplaceable(owned.kind)
       ? tabs.find(
         (existing) =>
           existing.preview &&
@@ -5872,10 +5873,6 @@ function openTab(tab, { focus = true, before = null } = {}) {
     const pane = glanced?.pane ?? (owned.worktree === activeWorktreePath ? focusedPane : 0);
     if (before) tabs.splice(tabs.indexOf(before), 0, { pane, ...owned });
     else tabs.push({ pane, ...owned });
-    // Dropped once the new one stands, or a side holding nothing else would
-    // fold. Safe to drop silently — a preview with typing in it stopped being
-    // a preview at the first keystroke, so what goes has nothing to lose.
-    if (glanced) dropTab(glanced.id);
   }
   const batch = tabOpenBatch;
   if (focus) {
@@ -5889,6 +5886,14 @@ function openTab(tab, { focus = true, before = null } = {}) {
       renderTabs();
       updateStage();
     }
+  }
+  // The old glance goes once the new one is in front: a side holding nothing
+  // else would fold, and the tab behind would come forward on the way and
+  // count as seen. Safe to drop silently — a preview with typing in it stopped
+  // being a preview at the first keystroke, so what goes has nothing to lose.
+  if (glanced) {
+    dropTab(glanced.id);
+    renderTabs();
   }
   if (!batch) syncWatchedFiles();
   // A terminal tab being born is a layout change too — `renderPanes` ran
