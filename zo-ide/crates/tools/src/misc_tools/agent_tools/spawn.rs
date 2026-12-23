@@ -61,8 +61,6 @@ pub(crate) struct AgentJob {
     /// [`AgentInput::plan_shape`]. `None` means nobody laid it out, which the
     /// outcome recorder reads as one delegation.
     pub plan_shape: Option<runtime::PlanShape>,
-    /// This spawn IS the routing tax, not work (`AgentInput::route_tax`).
-    pub route_tax: Option<runtime::RouteTaxCall>,
     /// The attempt this spawn SERVES — the turn that launched it, read from
     /// the session's live attempt at spawn time (inside that turn), so a
     /// background agent that outlives the turn still names the turn that paid
@@ -612,10 +610,10 @@ fn open_challenger(
 }
 
 /// What the arm is told of this spawn — `None` for one that is not an
-/// attempt the arm measures: the routing tax's own classification calls,
-/// and a bound verifier (its work is a verdict on someone else's attempt).
+/// attempt the arm measures: a bound verifier, whose work is a verdict on
+/// someone else's attempt.
 fn challenger_facts(job: &AgentJob) -> Option<super::super::smart_router::ChallengerAttemptFacts> {
-    if job.route_tax.is_some() || job.judged_agent.is_some() {
+    if job.judged_agent.is_some() {
         return None;
     }
     Some(super::super::smart_router::ChallengerAttemptFacts {
@@ -831,28 +829,18 @@ fn record_agent_route_outcome(job: &AgentJob, completion: &AgentCompletion) {
         return;
     };
     let manifest = current_on_disk_manifest_or_spawn_time(&job.manifest);
-    // A classification call the host paid before it decided is the routing
-    // TAX, not a route worth learning from: one row, filed as the tax, in
-    // place of the subagent row — never both, or the same call would be
-    // counted twice and `classifier` would look like a route that keeps
-    // succeeding.
-    let record = if let Some(call) = job.route_tax {
-        route_tax_record(call, &manifest, completion, job)
-    } else {
-        let record = route_outcome_record(&manifest, completion, job.route_effort, &job.manifest)
-            .with_shape(spawn_plan_shape(job));
-        let record = match served_attempt(job) {
-            Some(parent) => record.with_parent_attempt(parent),
-            None => record,
-        };
-        // An attempt the challenger arm drew names the source it handed in:
-        // what a verdict about it must have seen to be its receipt (t-6263).
-        let handed_in = challenger_facts(job)
-            .filter(|facts| super::super::smart_router::challenger_hands_in_a_source(&cwd, facts))
-            .and_then(|_| source_under(job));
-        record.with_source(handed_in)
+    let record = route_outcome_record(&manifest, completion, job.route_effort, &job.manifest)
+        .with_shape(spawn_plan_shape(job));
+    let record = match served_attempt(job) {
+        Some(parent) => record.with_parent_attempt(parent),
+        None => record,
     };
-    let _ = runtime::record_route_outcome(&cwd, &record);
+    // An attempt the challenger arm drew names the source it handed in:
+    // what a verdict about it must have seen to be its receipt (t-6263).
+    let handed_in = challenger_facts(job)
+        .filter(|facts| super::super::smart_router::challenger_hands_in_a_source(&cwd, facts))
+        .and_then(|_| source_under(job));
+    let _ = runtime::record_route_outcome(&cwd, &record.with_source(handed_in));
 }
 
 /// The source state of the tree `job`'s tools work in — its own worktree,
@@ -880,28 +868,6 @@ pub(super) fn watch_judged_source(job: &AgentJob) -> Option<super::super::smart_
         return None;
     }
     super::super::smart_router::ChallengerSourceWatch::open(&job.cwd.clone().unwrap_or(cwd))
-}
-
-/// The tax row for a classification spawn: what the call cost, and which
-/// attempt paid it. Carries no role/complexity/route provenance — those
-/// describe a WORK route, and this row is not one.
-fn route_tax_record(
-    call: runtime::RouteTaxCall,
-    manifest: &AgentOutput,
-    completion: &AgentCompletion,
-    job: &AgentJob,
-) -> RouteOutcomeRecord {
-    let record = RouteOutcomeRecord::route_tax(
-        call,
-        crate::misc_tools::canonicalize_route_model_id(&selected_route_model(manifest)),
-        completion_status(completion),
-    )
-    .with_output_tokens(completion.run.output_tokens)
-    .with_duration_ms(run_duration_ms(manifest));
-    match served_attempt(job) {
-        Some(parent) => record.with_attempt_key(parent),
-        None => record,
-    }
 }
 
 /// The attempt this spawn SERVED — the one its cost rolls up into.
@@ -3275,7 +3241,6 @@ mod tests {
             workflow_member: false,
             one_shot: false,
             plan_shape: None,
-            route_tax: None,
             parent_attempt: None,
             time_budget: None,
             thinking_budget_tokens: None,
@@ -3480,7 +3445,6 @@ mod tests {
             workflow_member: false,
             one_shot: false,
             plan_shape: None,
-            route_tax: None,
             parent_attempt: None,
             time_budget: None,
             thinking_budget_tokens: None,

@@ -388,9 +388,6 @@ pub(super) fn build_agent_runtime(
             job.api_concurrency,
             job.route_fallback_models.clone(),
             Some(job.cancel_signal.clone()),
-            // The router's own call (`AgentJob::route_tax`: the split of a
-            // request) is the session asking, and is asked on its login.
-            job.route_tax.is_some(),
         )?
         .with_mcp_tools(
             mcp_tools
@@ -930,7 +927,6 @@ mod tests {
             workflow_member: false,
             one_shot: false,
             plan_shape: None,
-            route_tax: None,
             parent_attempt: None,
             time_budget: None,
             thinking_budget_tokens: None,

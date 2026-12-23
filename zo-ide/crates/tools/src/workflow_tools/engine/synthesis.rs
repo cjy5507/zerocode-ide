@@ -39,7 +39,6 @@ pub(super) fn run_synthesize(
         workflow_member: true,
         one_shot: false,
         plan_shape: None,
-        route_tax: None,
         background: Some(false),
         // Stamped by the backend spawn seam (`LiveBackend::spawn`); the
         // engine-side literal stays neutral.
@@ -202,7 +201,6 @@ pub(super) fn run_judge(
         workflow_member: true,
         one_shot: false,
         plan_shape: None,
-        route_tax: None,
         background: Some(false),
         // Stamped by the backend spawn seam (`LiveBackend::spawn`); the
         // engine-side literal stays neutral.

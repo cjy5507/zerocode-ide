@@ -1326,7 +1326,6 @@ mod tests {
             workflow_member: false,
             one_shot: false,
             plan_shape: None,
-            route_tax: None,
             api_concurrency: None,
             parent_permission_mode: None,
             parent_session_id: Some("session-pane-test".to_string()),

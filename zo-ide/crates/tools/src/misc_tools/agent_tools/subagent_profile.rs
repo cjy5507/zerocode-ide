@@ -372,19 +372,6 @@ pub(super) fn build_agent_system_prompt(
     model: Option<&str>,
     allowed_tools: &BTreeSet<String>,
 ) -> Result<Vec<String>, String> {
-    // The classifier harness is a micro prompt, not the full system prompt.
-    // Its callers (fan-out triage / decomposition) run one-shot classification
-    // on a CHEAP model from a different family than the parent — a separate
-    // prompt-cache namespace — so the ~4.4k-token full prompt was re-written
-    // there per session with zero cache benefit, and its coding/delegation
-    // guidance is noise for a one-sentence JSON answer. The identity line must
-    // stay first: the Claude Max OAuth path rejects any other first system
-    // block as a fingerprint mismatch (surfaced as a 429).
-    if custom.is_none() && subagent_type == "classifier" {
-        let mut prompt = vec![runtime::CLAUDE_CODE_IDENTITY.to_string()];
-        prompt.extend(agent_role_prompt(subagent_type, custom));
-        return Ok(prompt);
-    }
     let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
     // Sub-agents get the live local date, same source as the main session's
     // prompt — a hardcoded date here once froze every sub-agent's "today".
@@ -409,13 +396,6 @@ pub(super) fn build_agent_system_prompt(
 /// worker — a CLI of its own — is handed only this part.
 pub(super) fn agent_role_prompt(subagent_type: &str, custom: Option<&CustomAgent>) -> Vec<String> {
     let Some(custom) = custom else {
-        if subagent_type == "classifier" {
-            return vec![format!(
-                "You are a fast classification agent. Answer the delegated question about the \
-                 given text directly and return ONLY the requested output format — no preamble, \
-                 no tool exploration, no questions. {AGENT_COMPLETION_CONTRACT}"
-            )];
-        }
         return vec![builtin_harness_instruction(subagent_type)];
     };
     let header = if custom.description.is_empty() {
@@ -781,39 +761,6 @@ mod tests {
         resolve_agent_model_selection, same_provider_family, smart_routed_model_selection,
         starvation_demotion,
     };
-
-    #[test]
-    fn classifier_harness_is_a_micro_prompt_with_identity_first() {
-        // Fan-out triage / decomposition runs on a cheap model outside the
-        // parent's cache namespace: the full system prompt (~4.4k tok) would be
-        // re-billed there for a one-sentence JSON answer. The identity line
-        // must stay first — the Claude Max OAuth path 429s on any other first
-        // system block.
-        let prompt = build_agent_system_prompt(
-            "classifier",
-            None,
-            Some("claude-fable-5"),
-            &crate::misc_tools::allowed_tools_for_subagent("classifier"),
-        )
-        .expect("classifier prompt");
-        assert_eq!(prompt[0], runtime::CLAUDE_CODE_IDENTITY);
-        let total_chars: usize = prompt.iter().map(String::len).sum();
-        assert!(
-            total_chars < 1_000,
-            "classifier prompt must stay micro, got {total_chars} chars"
-        );
-        assert!(
-            !prompt.iter().any(|s| s.contains("# Environment context")),
-            "no full-prompt sections in the classifier harness"
-        );
-
-        // The classifier needs no tools beyond the forced StructuredOutput.
-        let allowed = crate::misc_tools::allowed_tools_for_subagent("classifier");
-        assert_eq!(
-            allowed.iter().map(String::as_str).collect::<Vec<_>>(),
-            vec!["StructuredOutput"]
-        );
-    }
 
     /// A sub-agent's prompt teaches only the tools its allow-list holds: the
     /// built-in roles hold none of `Agent`, `AskUserQuestion` or `MemoryWrite`,

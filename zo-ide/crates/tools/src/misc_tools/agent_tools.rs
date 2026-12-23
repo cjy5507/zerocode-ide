@@ -241,13 +241,6 @@ pub(crate) struct AgentInput {
     /// off the agent store.
     #[serde(skip)]
     pub plan_shape: Option<runtime::PlanShape>,
-    /// Set when this spawn IS the routing tax rather than work: the fan-out
-    /// decomposition call. Its outcome row is then filed as the tax
-    /// (`RouteOutcomeRecord::route_tax`) instead of as a subagent route, so
-    /// the cost of deciding is counted once, in the one place that counts it,
-    /// and never teaches the router that `classifier` is a good route.
-    #[serde(skip)]
-    pub route_tax: Option<runtime::RouteTaxCall>,
     /// Per-call provider-request concurrency ceiling from the flat
     /// `SpawnMultiAgent` `concurrency` argument. Threaded to the adaptive rate
     /// governor so a tighter value actually caps real API concurrency (it used
@@ -1062,8 +1055,8 @@ fn normalized_agent_model(model: &str) -> String {
 /// fallback without touching agent code.
 const DEFAULT_AGENT_MODEL: &str = api::ANTHROPIC_LATEST_MODEL_ALIAS;
 /// Env override applied to *every* sub-agent model before any provider routing.
-/// Exposed crate-wide so the fan-out decomposer can base its structured-output
-/// decision on the same effective model the spawn will actually run (BUG-R15).
+/// Exposed crate-wide so a caller can ask about the model the spawn will
+/// actually run on (BUG-R15).
 pub(crate) const AGENT_MODEL_ENV: &str = "ZO_AGENT_MODEL";
 
 /// The `run_generation` stamped on a *freshly spawned* agent manifest. A resume
@@ -1140,12 +1133,9 @@ fn limited_by_its_file(input: &AgentInput) -> bool {
 /// keeps its native executor; an explicit ledger choice still goes to the
 /// ledger, which refuses it without substitution.
 pub(crate) fn takes_the_ledger(input: &AgentInput) -> bool {
-    let internal_classifier = input.subagent_type.as_deref() == Some("classifier")
-        && input.tool_call_id.is_none() && !input.workflow_member && input.launch.agent.is_none();
     let explicit = input.launch.agent.is_some()
         || input.launch.effort.is_some() || input.launch.worktree.is_some();
     ledger::available()
-        && !internal_classifier
         && (explicit
             || input.parent_permission_mode.is_none_or(|mode| mode == PermissionMode::DangerFullAccess)
                 && !limited_by_its_file(input))
@@ -1162,22 +1152,6 @@ pub(crate) fn custom_agent_route_context(explicit: Option<&str>) -> Option<Strin
                 agent.name, agent.description, agent.system_prompt
             )
         })
-}
-
-/// The mode one spawn actually runs in: the launch's mode, except for the
-/// `classifier` micro-prompt (fan-out decomposition and triage) — a one-shot
-/// `StructuredOutput` answer with no workspace tools and nothing a person
-/// would watch, so a pane for it is a pane for nothing. Inline always. Pure,
-/// so the rule is a test rather than an environment.
-#[must_use]
-pub(crate) fn spawn_mode_for(
-    mode: runtime::subagent_panes::SubagentMode,
-    subagent_type: Option<&str>,
-) -> runtime::subagent_panes::SubagentMode {
-    if subagent_type == Some("classifier") {
-        return runtime::subagent_panes::SubagentMode::Inline;
-    }
-    mode
 }
 
 /// Start one sub-agent, in whichever world this launch runs them.
@@ -1201,7 +1175,7 @@ pub(crate) fn execute_agent_with_parent_model_and_hooks(
         || input.launch.effort.is_some() || input.launch.worktree.is_some() {
         return Err(ledger::unavailable_launch());
     }
-    match spawn_mode_for(runtime::subagent_panes::mode(), input.subagent_type.as_deref()) {
+    match runtime::subagent_panes::mode() {
         runtime::subagent_panes::SubagentMode::Panes => {
             execute_agent_with_spawn_and_parent_model_and_hooks(
                 input,
@@ -1778,7 +1752,6 @@ where
         workflow_member: input.workflow_member,
         one_shot: input.one_shot,
         plan_shape: input.plan_shape,
-        route_tax: input.route_tax,
         // Read HERE, while the launching turn is still the session's live
         // attempt: a background agent can outlive its turn, and reading at
         // record time would credit whichever turn happened to be running when
@@ -2137,7 +2110,6 @@ where
         workflow_member: false,
         one_shot: false,
         plan_shape: None,
-        route_tax: None,
         // A resume is a new attempt at the same agent, served by whichever
         // turn asked for it.
         parent_attempt: served_turn_attempt(next_manifest.parent_session_id.as_deref()),
@@ -3058,8 +3030,7 @@ pub(crate) fn message_main_from_agent(agent_id: &str, name: &str, text: String) 
 /// hard-restricted to `to: "main"` in `run_send_message`, so it can push a
 /// finding or a blocking question to the parent conversation mid-run but can
 /// neither steer a sibling nor resume a terminal agent (the full tool stays
-/// custom-list-only). `classifier` is excluded: it answers in one reply with no
-/// tool loop, so it has no mid-run to report from.
+/// custom-list-only).
 /// The role policy is shared by tool advertisement and the carried harness.
 pub(crate) fn inspection_shell_for_subagent(kind: &str) -> bool {
     ["Explore", "Plan", "deep-research"].contains(&kind)
@@ -3070,10 +3041,6 @@ const SUBAGENT_UPSTREAM_TOOLS: &[&str] = &["SendMessage"];
 #[allow(clippy::too_many_lines)] // a flat per-role tool table, clearer unsplit
 pub(crate) fn allowed_tools_for_subagent(subagent_type: &str) -> BTreeSet<String> {
     let tools = match subagent_type {
-        // One-shot classification (fan-out triage / decomposition): answers in
-        // a single reply, so it needs no tools beyond the forced
-        // StructuredOutput on the Anthropic path.
-        "classifier" => vec!["StructuredOutput"],
         "Explore" => vec![
             "read_file",
             "glob_search",
@@ -3216,16 +3183,10 @@ pub(crate) fn allowed_tools_for_subagent(subagent_type: &str) -> BTreeSet<String
             "PowerShell",
         ],
     };
-    let classifier = subagent_type == "classifier";
     tools
         .into_iter()
         .chain(inspection_shell_for_subagent(subagent_type).then_some("bash"))
-        .chain(
-            SUBAGENT_UPSTREAM_TOOLS
-                .iter()
-                .copied()
-                .filter(|_| !classifier),
-        )
+        .chain(SUBAGENT_UPSTREAM_TOOLS.iter().copied())
         .map(str::to_string)
         .collect()
 }

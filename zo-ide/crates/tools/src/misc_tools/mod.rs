@@ -1446,7 +1446,6 @@ pub(crate) fn run_spawn_multi_agent(
                         width: u32::try_from(fanout_width).unwrap_or(u32::MAX),
                     },
                 )),
-                route_tax: None,
                 // Fan-out members are always collected synchronously; background
                 // detach is a single-`Agent`-tool affordance only.
                 background: Some(false),

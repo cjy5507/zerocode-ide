@@ -76,11 +76,10 @@ pub enum DecisionKind {
     Verify,
     Fold,
     /// The routing tax — a classification call the host paid before it
-    /// decided: the difficulty probe or the fan-out decomposition call. The
-    /// row's status is the call's own (completed, failed, stopped on a
+    /// decided, such as the difficulty probe. The row's status is the call's own (completed, failed, stopped on a
     /// timeout), its `duration_ms`/`output_tokens` are the tax, its `run_id`
     /// names the attempt that paid it, its `target` says which call
-    /// (`probe`/`decompose`) and its route key is [`ROUTE_TAX_ROUTE_KEY`]. It
+    /// ([`RouteTaxCall`]) and its route key is [`ROUTE_TAX_ROUTE_KEY`]. It
     /// never teaches the router (the learning mask skips it like a fold) and
     /// never counts as a work decision in the accuracy report; it exists so a
     /// plan's total cost can include the cost of deciding.
@@ -192,7 +191,7 @@ impl PlanShape {
     }
 }
 
-/// The classification calls a host pays for before it decides — the two
+/// The classification calls a host pays for before it decides — the
 /// targets a [`DecisionKind::Classify`] row can name.
 ///
 /// One table, like every other label set here: a writer names a call by
@@ -203,8 +202,6 @@ pub enum RouteTaxCall {
     /// The difficulty probe: one bounded Fast-tier call before a route is
     /// chosen.
     Probe,
-    /// The fan-out decomposition call that decides the lanes.
-    Decompose,
     /// The challenger arm's design request (`zerocode_core::jev::CHALLENGER`):
     /// one bounded call to a model nobody has evidence for, asking for the
     /// design the incumbent is about to carry out. Filed as tax and not as a
@@ -219,14 +216,13 @@ pub enum RouteTaxCall {
 
 impl RouteTaxCall {
     /// Every call, the one place the set is enumerated.
-    pub const ALL: [RouteTaxCall; 3] = [Self::Probe, Self::Decompose, Self::Challenger];
+    pub const ALL: [RouteTaxCall; 2] = [Self::Probe, Self::Challenger];
 
     /// Canonical label persisted in a tax row's `target` field.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Probe => "probe",
-            Self::Decompose => "decompose",
             Self::Challenger => "challenger",
         }
     }
@@ -2480,7 +2476,7 @@ pub(crate) mod tests {
 
     #[test]
     fn route_tax_calls_round_trip_through_one_table() {
-        assert_eq!(RouteTaxCall::ALL.len(), 3);
+        assert_eq!(RouteTaxCall::ALL.len(), 2);
         for call in RouteTaxCall::ALL {
             assert_eq!(RouteTaxCall::from_label(call.as_str()), Some(call));
         }

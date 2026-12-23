@@ -3164,9 +3164,7 @@ fn spawn_failure_quarantines_guard_until_exact_generation_exit() {
 
 // ---- AGENT → MAIN mid-run channel ------------------------------------------
 
-/// Every real sub-agent role can reach the parent conversation mid-run.
-/// `classifier` is the deliberate exception: one reply, no tool loop, so it has
-/// no mid-run to report from.
+/// Every sub-agent role can reach the parent conversation mid-run.
 #[test]
 fn subagent_default_toolsets_carry_the_upstream_send_message() {
     for kind in [
@@ -3187,10 +3185,6 @@ fn subagent_default_toolsets_carry_the_upstream_send_message() {
             "`{kind}` must be able to message main mid-run"
         );
     }
-    assert!(
-        !super::allowed_tools_for_subagent("classifier").contains("SendMessage"),
-        "a one-shot classifier has no mid-run to report from"
-    );
 }
 
 fn test_caller() -> crate::SubagentIdentity {

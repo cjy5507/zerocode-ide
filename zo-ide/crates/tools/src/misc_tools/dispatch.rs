@@ -1125,7 +1125,7 @@ mod tests {
                 {
                     "description": "Classify task",
                     "prompt": "return one label",
-                    "subagent_type": "classifier"
+                    "subagent_type": "data-analyst"
                 }
             ]
         }))
@@ -1135,7 +1135,7 @@ mod tests {
         annotate_spawn_auto_type_reasons(&mut input, &auto_types);
 
         assert_eq!(input.agents[0]["subagent_type"], "Explore");
-        assert_eq!(input.agents[1]["subagent_type"], "classifier");
+        assert_eq!(input.agents[1]["subagent_type"], "data-analyst");
         assert_eq!(auto_types[0].as_deref(), Some("Explore"));
         assert_eq!(auto_types[1], None);
         assert_eq!(
@@ -1146,7 +1146,7 @@ mod tests {
 
         clear_inferred_spawn_types(&mut input, &auto_types);
         assert!(input.agents[0].get("subagent_type").is_none());
-        assert_eq!(input.agents[1]["subagent_type"], "classifier");
+        assert_eq!(input.agents[1]["subagent_type"], "data-analyst");
     }
 
     #[test]

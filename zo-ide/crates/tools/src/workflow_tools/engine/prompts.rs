@@ -203,7 +203,6 @@ pub(super) fn phase_agent_input(
         workflow_member: true,
         one_shot: false,
         plan_shape: None,
-        route_tax: None,
         // Workflow members are collected by the engine, never detached.
         background: Some(false),
         // Stamped by the backend spawn seam (`LiveBackend::spawn`); the

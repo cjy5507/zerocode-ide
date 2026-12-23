@@ -770,7 +770,6 @@ fn repair_agent_input(
         workflow_member: true,
         one_shot: false,
         plan_shape: None,
-        route_tax: None,
         background: Some(false),
         // Stamped by the backend spawn seam (`LiveBackend::spawn`); the
         // engine-side literal stays neutral.
