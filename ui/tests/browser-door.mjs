@@ -869,6 +869,41 @@ await test("value_change_or_occlusion_invalidates_selected_target", async () => 
   } finally { await pinned.close(); }
 });
 
+/* A press goes where the control can be hit. A badge over its middle, a link whose words wrap round a picture or a
+ * sticky bar over its lower half used to refuse a control a person presses beside the cover. */
+await test("a_control_covered_at_its_middle_is_pressed_at_a_place_of_it_that_is_on_top", async () => {
+  const under = await browser.newPage({ viewport: { width: 600, height: 500 } });
+  try {
+    await under.setContent(`<style>body{margin:0}
+        #half,#whole{position:absolute;left:40px;width:240px;height:60px} #half{top:20px} #whole{top:120px}
+        .cover{position:absolute;background:#ccc} #badge{left:120px;top:40px;width:80px;height:24px} #sheet{left:40px;top:120px;width:240px;height:60px}
+        #words{position:absolute;left:40px;top:220px;width:200px;font:16px/40px monospace} #over{left:40px;top:260px;width:200px;height:40px}
+        iframe{position:absolute;left:320px;top:20px;width:240px;height:120px;border:4px solid #000}</style>
+      <button id="half">Save</button><div id="badge" class="cover"></div>
+      <button id="whole">Delete</button><div id="sheet" class="cover"></div>
+      <div id="words"><a id="line" href="#there">one two three four five six seven eight nine</a></div><div id="over" class="cover"></div>
+      <iframe id="main" srcdoc="<style>body{margin:0}</style><button id='in' style='position:absolute;left:10px;top:10px;width:200px;height:60px'>Inside</button><div style='position:absolute;left:70px;top:25px;width:80px;height:30px;background:#ccc'></div>"></iframe>
+      <script>window.heard = []; addEventListener("mousedown", (e) => heard.push([e.target.id, e.clientX, e.clientY]), true);</script>`);
+    await under.waitForTimeout(100);
+    await under.evaluate(() => { const view = document.getElementById("main").contentWindow; view.addEventListener("mousedown", (e) => heard.push([e.target.id, e.clientX, e.clientY]), true); });
+    const press = (selector) => evalJson(under, script({ selector }, CLICK_BODY));
+    for (const [selector, id] of [["#half", "half"], ["#line", "line"], ["#main >> #in", "in"]]) {
+      const answer = await press(selector);
+      assert(answer.ok, `${selector} is on top beside what covers its middle, and was refused`, answer);
+      const [heard, x, y] = await under.evaluate(() => window.heard.at(-1));
+      const hit = await under.evaluate(([at, left, top]) => { const root = at === "in" ? document.getElementById("main").contentDocument : document; return root.elementFromPoint(left, top).id; }, [id, x, y]);
+      assert(heard === id && hit === id, `${selector} was pressed at a place something else covers`, { heard, x, y, hit });
+    }
+    // The rectangle answered is still the whole control's: the mark on the shield is drawn round it.
+    const half = await press("#half");
+    assert(JSON.stringify(half.value.rect) === "[40,20,240,60]", "the rectangle answered is not the control's", half.value.rect);
+    const before = await under.evaluate(() => window.heard.length);
+    const whole = await press("#whole");
+    assert(whole.code === "element_obscured" && await under.evaluate(() => window.heard.length) === before, "a control covered everywhere was pressed", whole);
+    return "beside a badge, on its first line, inside a frame; covered everywhere: refused";
+  } finally { await under.close(); }
+});
+
 await test("background_observation_does_not_focus_another_pane", async () => {
   const context = await browser.newContext({ viewport: { width: 900, height: 600 } });
   try {
