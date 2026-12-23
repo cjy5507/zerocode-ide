@@ -226,7 +226,7 @@ pub(crate) fn build_smart_live_client(
 ) -> Option<Arc<dyn runtime::AsyncApiClient>> {
     let main = runtime.api_client();
     let (provider, auth_route) = turn_client(main, model)?;
-    Some(Arc::new(super::runtime_bridge::LiveAsyncApiClient::new(
+    let client = super::runtime_bridge::LiveAsyncApiClient::new(
         provider.with_cache_scope(session_id),
         model.to_string(),
         auth_route,
@@ -236,7 +236,8 @@ pub(crate) fn build_smart_live_client(
         None,
         named_effort,
         effort_band_ceiling,
-    )))
+    );
+    Some(Arc::new(client.with_cost_session(session_id)))
 }
 
 /// The client a turn's leg on `model` goes through, and the login it is on,
