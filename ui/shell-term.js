@@ -6066,7 +6066,7 @@ function splitDropIsNoOp(sourceGroup, sourceCount, targetGroup, zone) {
  * a split is a flex box in the node's direction, its children sized
  * `flex: ratio 1 0%` and `flex: (1-ratio) 1 0%`, with the resize handle
  * between them. Containers are rebuilt per render — they are three divs —
- * while the group elements persist and are MOVED, which is what keeps every
+ * while the group elements persist and are MOVED; `holdScroll` keeps every
  * open view's scroll position across a re-split. */
 let stageRootEl = null;
 
@@ -6103,6 +6103,26 @@ function stageNodeEl(node) {
  * tree whose containers are already right, down to the divider. */
 let stageRenderedTree = null;
 
+/* How far the boxes in these surfaces are scrolled, and the way back there. A surface moved to another place in the
+ * document leaves it for a moment, and a browser forgets its scroll there: the conversation being read went back to its
+ * top whenever the stage divided or folded, or its tab was taken to the other side. One its reader left goes back to the
+ * row they were on, whose words wrap anew at the new width. */
+function holdScroll(hosts) {
+  const held = [];
+  for (const host of hosts) {
+    for (const node of [host, ...host.querySelectorAll("*")]) {
+      if (node.scrollTop !== 0 || node.scrollLeft !== 0) held.push([node, node.scrollTop, node.scrollLeft]);
+    }
+  }
+  return () => {
+    for (const [node, top, left] of held) {
+      node.scrollTop = top;
+      node.scrollLeft = left;
+      keepChatReading(node);
+    }
+  };
+}
+
 function renderStage() {
   // The pop-out has no stage — it reveals the board alone and never builds a
   // tab strip. It reached this function only through `renderTabs`, which
@@ -6119,6 +6139,9 @@ function renderStage() {
   if (stageRenderedTree === tree && stageRootEl !== null && stageRootEl.parentElement === stage) {
     return;
   }
+  // One side that stays the one side is not moved, and has nothing to put back.
+  const moves = tree.type !== "leaf" || !stageRootEl?.classList.contains("pane");
+  const putBack = moves ? holdScroll(stage.querySelectorAll(".pane > :not([hidden])")) : null;
   const built = stageNodeEl(tree);
   // A leaf that was lately inside a split still wears that split's share.
   if (built.classList.contains("pane")) built.style.flex = "";
@@ -6129,6 +6152,7 @@ function renderStage() {
   }
   stageRootEl = built;
   stageRenderedTree = tree;
+  putBack?.();
 }
 
 /* Drag the divider between two groups — Orca's `ResizeHandle`

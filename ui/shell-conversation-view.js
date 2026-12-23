@@ -562,6 +562,8 @@ function chatFollowState(list) {
     // from the start page (`takeFirstAsk`) — the room kept under the words, and whether the person has moved
     // the list since.
     pin: null, pinNext: first && chatFollowMode === "question", room: 0, pinMoved: false,
+    // The row a reader who left the foot is on (`keepChatReading`), and the width its words wrapped at.
+    reading: null, wide: 0,
     // The page's own glide to a pinned question (`standChatPinRoom`): where it goes, and when it began.
     pinGlide: null,
   };
@@ -1055,6 +1057,16 @@ function chatReading(list) {
   return null;
 }
 
+/* A list its reader left, stood again on the row they were on: its words wrap
+ * anew at another width, and the same offset is another row (a column folds, a
+ * divider moves, the stage divides). VS Code's list keeps its place the same
+ * way, by the first row in sight. */
+function keepChatReading(list) {
+  const reading = list.__follow?.away ? list.__follow.reading : null;
+  if (!reading?.row.isConnected) return;
+  list.scrollTop += reading.row.getBoundingClientRect().top - list.getBoundingClientRect().top - reading.offset;
+}
+
 /* The reader's place, kept on the run as its page leaves the host: nothing
  * while the list follows its foot, else the row read (`chatReading`). A list
  * with no box keeps the place it had. */
@@ -1468,6 +1480,9 @@ function keepToFoot(list) {
       standChatPinRoom(list);
       releaseChatPinAtFoot(list, state);
     }
+    // A move told of once the width has changed under it names another row: the list's watch, next in this same
+    // frame, stands the reader back on the one before.
+    if (list.clientWidth === state.wide) state.reading = chatReading(list);
     paintFootDoor(list);
   }, { passive: true });
   // A diagram that lands after its row was drawn (t-58437) changes the row's
@@ -1482,16 +1497,19 @@ function keepToFoot(list) {
   });
   // The list's own box: the first one places it (`standChatPlace`), and a
   // list that follows its foot keeps to it when the box changes size — a
-  // shorter window, a notice standing over it. Its border box: the room kept
+  // shorter window, a notice standing over it — and one its reader left keeps
+  // to their row (`keepChatReading`). Its border box: the room kept
   // under the words for the dock is padding the dock's own watch writes and
   // answers for (`chatDockNode`), and a content box would be asked again in
   // the same frame — WebKit's "ResizeObserver loop" error.
   if (typeof ResizeObserver === "function") {
     list.__footWatch = new ResizeObserver(() => {
       if (list.clientHeight === 0) return;
+      state.wide = list.clientWidth;
       if (!state.placed) standChatPlace(list);
       else if (state.pin) standChatPinRoom(list);
       else if (!state.away) carryToFoot(list);
+      else keepChatReading(list);
       paintFootDoor(list);
       // The rail beside it changed its height with it (t-22100).
       askTurnRail(list);

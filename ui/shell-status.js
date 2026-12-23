@@ -7175,9 +7175,11 @@ function updateStage() {
     standStageSurface(host, on !== undefined);
     // A surface follows its tab into the leaf that holds it. Moving the node
     // rather than drawing a second one is what keeps a terminal's scrollback
-    // and a file's scroll position across a split.
+    // across a split; how far its boxes are scrolled is `holdScroll`'s.
     if (on && host.parentElement !== groupOf(on.group).el) {
+      const putBack = holdScroll([host]);
       groupOf(on.group).el.appendChild(host);
+      putBack();
     }
   }
 

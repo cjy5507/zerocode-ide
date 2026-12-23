@@ -18,13 +18,15 @@
  *
  * And what each side of a divided stage shows (2026-12-23): an agent's work browser the person picks — its tab, or its
  * row in the 「탭 N」 menu — stands beside the conversation already watched, instead of taking the conversation's place
- * folded; and the side the person is not working in keeps the tab last looked at in it.
+ * folded; the side the person is not working in keeps the tab last looked at in it; and a conversation they were
+ * reading stays where they were in it.
  *
  *   node ui/tests/browser-beside.mjs
  *   WINDOW_SUITES=browser-beside node ui/tests/window.mjs */
 import { pathToFileURL } from "node:url";
 import { resolve } from "node:path";
 import { readFile } from "node:fs/promises";
+import { openPaneConversation } from "./conversation-parity.mjs";
 import { chromium, createWindowServer, openWindowTestPage } from "./window-boot.mjs";
 
 /* The rule's own number, read from the window's source rather than kept in a second place. */
@@ -212,9 +214,68 @@ export async function testDividedStageKeepsItsPages(browser, origin, ok) {
   } finally { await page.close(); }
 }
 
+/* What the person is reading when the stage divides, when it folds back, and when its tab is taken to the other side,
+ * stays under their eyes: the page is moved in the document, and a browser forgets how far a box was scrolled once it
+ * leaves it; and the words wrap anew at every width the side goes through while the right column folds. */
+export async function testDividedStageKeepsReading(browser, origin, ok) {
+  const talkOf = (page) => page.evaluate(() => {
+    const list = document.querySelector(".pane-chat .helper-turns");
+    const { top } = list.getBoundingClientRect();
+    const row = [...list.querySelectorAll(":scope > [data-turn]")].find((one) => one.getBoundingClientRect().bottom > top);
+    return { groups: stageGroups().length, toFoot: Math.round(chatFootGap(list)), row: Number(row.dataset.turn),
+      under: Math.round(row.getBoundingClientRect().top - top), wide: list.clientWidth };
+  });
+  for (const from of ["its foot", "above"]) {
+    const { page, faults } = await standWindow(browser, origin, ROOMY_WINDOW);
+    try {
+      await openPaneConversation(page, Array.from({ length: 60 }, (_, at) => ({
+        role: at % 2 ? "assistant" : "user", text: `${at}번째 말입니다. ${"읽던 줄을 잃지 않아야 합니다. ".repeat(20)}`,
+        message_index: at, session_id: "reading-session",
+      })));
+      if (from === "above") {
+        const spot = await page.locator(".pane-chat .helper-turns").boundingBox();
+        await page.mouse.move(spot.x + spot.width / 2, spot.y + spot.height / 2);
+        await page.mouse.wheel(0, -2400);
+      }
+      await settled(page);
+      const whole = await talkOf(page);
+      await openByLink(page, "https://example.com/while-reading");
+      const beside = await talkOf(page);
+      await page.evaluate(() => closeTab(tabs.findLast((tab) => tab.kind === "browser").id));
+      await settled(page);
+      const back = await talkOf(page);
+      await openByLink(page, "https://example.com/the-other-side");
+      const { tab, side } = await page.evaluate(() => {
+        const talk = tabs.find((one) => one.kind === "term" && paneChatOn(activePaneOf(one)));
+        const middle = ({ x, y, width, height }) => ({ x: x + width / 2, y: y + height / 2 });
+        return { tab: middle(document.querySelector(`.tab[data-tab="${CSS.escape(talk.id)}"]`).getBoundingClientRect()),
+          side: middle(groupOf(tabs.findLast((one) => one.kind === "browser").pane).el.getBoundingClientRect()) };
+      });
+      await page.mouse.move(tab.x, tab.y);
+      await page.mouse.down();
+      await page.mouse.move(side.x, side.y, { steps: 5 });
+      await page.mouse.up();
+      await settled(page);
+      const taken = { ...await talkOf(page), side: await page.evaluate(() => activeTabIn(tabs.findLast((one) => one.kind === "browser").pane).kind) };
+      const said = JSON.stringify({ whole, beside, back, taken });
+      const moved = beside.groups === 2 && beside.wide < whole.wide && back.groups === 1 && taken.side === "term";
+      if (from === "above") {
+        const same = (other) => other.row === whole.row && Math.abs(other.under - whole.under) <= 2;
+        ok("a conversation read from above keeps the row being read: the stage divides, folds back, and its tab goes to the other side",
+          moved && whole.toFoot > 500 && whole.row > 10 && [beside, back, taken].every(same), said);
+      } else {
+        ok("a conversation at its foot stays there: the stage divides, folds back, and its tab goes to the other side",
+          moved && [whole, beside, back, taken].every((at) => at.toFoot <= 2), said);
+      }
+      ok(`reading from ${from} across a division raises no page errors`, faults.length === 0, faults.join("\n"));
+    } finally { await page.close(); }
+  }
+}
+
 export async function testBrowserBeside(browser, origin, ok) {
   await testPickedWorkBrowser(browser, origin, ok);
   await testDividedStageKeepsItsPages(browser, origin, ok);
+  await testDividedStageKeepsReading(browser, origin, ok);
   let narrowStage = null;
   {
     const { page, faults } = await standWindow(browser, origin, DEFAULT_WINDOW);
