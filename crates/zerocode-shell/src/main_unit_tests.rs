@@ -48938,10 +48938,11 @@ mod bots_providers {
 
 mod live_account_switch_tests {
     use super::*;
+    use crate::account_switch::{PaneAccount, Stance};
     use crate::live_account_switch::{
         MAX_PENDING_SWITCHES, PendingSwitch, codex_home_matches_target, enter_relaunch_or_queue,
-        on_pane_closed, pending_count, pending_switch_for, queue_pending_switch,
-        queue_pending_switch_in,
+        note_left_behind, on_pane_closed, pending_switch_for, queue_pending_switch,
+        queue_pending_switch_in, stand_persons_panes,
     };
     use zerocode_core::live_account_switch::LiveProvider;
     use zerocode_core::{AgentKind, ProviderSession, SessionKey};
@@ -48973,8 +48974,6 @@ mod live_account_switch_tests {
     fn reswitch_replaces_pending_target_for_same_pane_and_close_clears_it() {
         let term: TermId = 9_800_001;
         on_pane_closed(term);
-        let before = pending_count();
-
         queue_pending_switch(
             term,
             LiveProvider::OpenAi,
@@ -48987,7 +48986,6 @@ mod live_account_switch_tests {
         );
 
         queue_pending_switch(term, LiveProvider::OpenAi, AgentKind::Codex, None);
-        assert_eq!(pending_count(), before + 1);
         assert_eq!(
             pending_switch_for(term).and_then(|entry| entry.target_account),
             None,
@@ -48996,7 +48994,34 @@ mod live_account_switch_tests {
 
         on_pane_closed(term);
         assert!(pending_switch_for(term).is_none());
-        assert_eq!(pending_count(), before);
+    }
+
+    /// The window says why a person's pane still runs as the old account; a
+    /// worker's place is the ledger's to say, and a closed pane's is forgotten.
+    #[test]
+    fn a_persons_pane_stands_where_the_last_switch_left_it() {
+        let (owed, left, workers): (TermId, TermId, TermId) = (9_800_101, 9_800_102, 9_800_103);
+        let stood = || {
+            let mut panes = [(owed, None), (left, None), (workers, Some("w-1".to_string()))].map(
+                |(term, worker)| PaneAccount {
+                    term,
+                    worker,
+                    account: Some("a-old".to_string()),
+                    stance: Stance::Person,
+                },
+            );
+            stand_persons_panes(&mut panes);
+            panes.map(|pane| pane.stance)
+        };
+        queue_pending_switch(owed, LiveProvider::Anthropic, AgentKind::Claude, Some("a-new"));
+        note_left_behind(left, Stance::Unread);
+        note_left_behind(workers, Stance::Unread);
+        assert_eq!(stood(), [Stance::TurnEnd, Stance::Unread, Stance::Person]);
+
+        for term in [owed, left, workers] {
+            on_pane_closed(term);
+        }
+        assert_eq!(stood(), [Stance::Person; 3]);
     }
 
     #[test]

@@ -14685,7 +14685,7 @@ body.is-dragging-pane {
   }
 }
 
-.usage-pop :is(.usage-refresh, .segment-btn, .usage-roster-head, .usage-roster-signin, .usage-exit):focus-visible {
+.usage-pop :is(.usage-refresh, .segment-btn, .usage-roster-head, .usage-roster-signin, .usage-old-pane, .usage-exit):focus-visible {
   outline: var(--focus-ring);
   outline-offset: -2px;
 }
@@ -14890,6 +14890,40 @@ body.is-dragging-pane {
   min-width: 0;
   margin-left: 30px;
   padding-top: 2px;
+}
+
+/* 옛 계정으로 도는 판 하나 — 이름 아래에 까닭이 줄을 바꿔 선다. */
+.usage-old-pane {
+  grid-column: 1 / -1;
+  display: grid;
+  gap: var(--space-1);
+  min-width: 0;
+  margin-left: 30px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: none;
+  color: var(--ink-mist);
+  font: inherit;
+  font-size: var(--text-2xs);
+  line-height: 1.45;
+  text-align: left;
+  word-break: keep-all;
+  cursor: pointer;
+}
+
+.usage-old-pane > :first-child {
+  overflow: hidden;
+  color: var(--ink-chalk);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-decoration: underline;
+  text-decoration-color: transparent;
+  transition: text-decoration-color var(--motion-fast) var(--ease-standard);
+}
+
+.usage-old-pane:hover > :first-child {
+  text-decoration-color: currentColor;
 }
 
 .usage-roster-metric {

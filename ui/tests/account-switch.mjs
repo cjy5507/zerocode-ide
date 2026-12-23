@@ -620,6 +620,39 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
     JSON.stringify(shown),
   );
 
+  // A press on the bar says of each pane still on the old account why it is there, and a press on one goes to it.
+  const old = await page.evaluate(async ({ report }) => {
+    const term = await openTermTab({ placement: "tab" });
+    paneAgents.set(term, "claude");
+    panePrompts.set(term, "결제 화면 고치기");
+    await openTermTab({ placement: "tab" });
+    report.plan.panes.push({ term, worker: null, account: report.plan.panes[1].account, stance: "unread" });
+    window.__ACCOUNT_USAGE__ = report;
+    await readClaudePlan();
+    const bar = document.getElementById("sb-claude-next").textContent;
+    document.getElementById("sb-usage-roster").click();
+    await window.__PAINTED__();
+    const rows = [...document.querySelectorAll('#usage-body .usage-roster-row[data-provider="claude"] .usage-old-pane')];
+    const said = rows.map((row) => [...row.children].map((one) => one.textContent));
+    rows.at(-1).click();
+    await new Promise((done) => setTimeout(done, 80));
+    return { bar, said, front: activePaneOf(currentTab()) === term, shut: !usagePanelOpen };
+  }, {
+    report: census([
+      { term: 4601, worker: "w-1", account: NEW, stance: "current" },
+      { term: 4602, worker: "w-2", account: OLD, stance: "turn_end" },
+      { term: 4605, worker: null, account: OLD, stance: "permission" },
+      { term: 4604, worker: null, account: null, stance: "left" },
+    ]),
+  });
+  ok(
+    "a press on the bar's count says of each pane on the old account why it stays there, and a press on one brings it to the front",
+    /옛 계정 판 3/.test(old.bar) && old.said.length === 3 && old.said[0][1].includes("이 턴이 끝나면") &&
+      old.said[1][1].includes("권한 모드") && old.said[2][0] === "결제 화면 고치기" && old.said[2][1].includes("확인하지 못해") &&
+      old.front && old.shut,
+    JSON.stringify(old),
+  );
+
   // Two accounts whose ids end alike are told apart: the short name grows
   // until it is one account's alone.
   const alike = await page.evaluate(() => {

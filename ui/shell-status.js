@@ -1806,7 +1806,29 @@ function paintUsageRoster(host) {
     host.appendChild(none);
     return;
   }
-  for (const provider of providers) host.appendChild(usageRosterRow(provider));
+  for (const provider of providers) {
+    const row = usageRosterRow(provider);
+    const accounts = usageAccounts(provider);
+    if (accounts) row.append(...panesOnOldAccount(accounts).map((pane) => oldAccountPaneRow(provider, pane)));
+    host.appendChild(row);
+  }
+}
+
+/* 옛 계정으로 도는 판 하나: 이름, 왜 아직 그 계정인지, 누르면 그 판으로. */
+function oldAccountPaneRow(provider, { term, stance }) {
+  const row = document.createElement("button");
+  row.type = "button";
+  row.className = "usage-old-pane";
+  const name = document.createElement("span");
+  name.textContent = agentRowPrimary({ term, tab: tabOfTerm(term), agent: provider.id }, "");
+  const why = document.createElement("span");
+  why.textContent = t(PANE_STANCE_WORDS[stance].tip.key, PANE_STANCE_WORDS[stance].tip.word);
+  row.append(name, why);
+  row.addEventListener("click", () => {
+    setUsageOpen(false);
+    void openPaneFromBoard(term);
+  });
+  return row;
 }
 
 /* 팝오버의 발 밑 두 줄이 가는 곳. 원본과 같은 두 곳이다(`:326-343`): 숫자의
