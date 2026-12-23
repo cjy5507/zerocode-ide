@@ -502,7 +502,7 @@ fn text_elision_marker(
 }
 
 fn bounded_bash_digest_header(parsed: &BashCommandOutput, limit: usize) -> String {
-    let full = bash_digest_header(parsed);
+    let full = parsed.first_line();
     let recovery_marker = short_elision_marker();
     let full_cost_with_recovery = full.chars().count() + recovery_marker.chars().count();
     if full_cost_with_recovery <= limit {
@@ -520,55 +520,6 @@ fn bounded_bash_digest_header(parsed: &BashCommandOutput, limit: usize) -> Strin
     // and panic-free by emitting the marker prefix on a UTF-8 char boundary;
     // this avoids exposing a blind partial header or cut JSON/content.
     take_chars(recovery_marker, limit)
-}
-
-fn bash_digest_header(parsed: &BashCommandOutput) -> String {
-    let mut header_notes = Vec::new();
-    if parsed.interrupted {
-        header_notes.push("interrupted".to_string());
-    }
-    if let Some(id) = &parsed.background_task_id {
-        header_notes.push(format!("background_task_id={id}"));
-    }
-    if parsed.backgrounded_by_user == Some(true) {
-        header_notes.push("backgrounded_by_user".to_string());
-    }
-    if parsed.assistant_auto_backgrounded == Some(true) {
-        header_notes.push("auto_backgrounded".to_string());
-    }
-    if let Some(interp) = &parsed.return_code_interpretation {
-        header_notes.push(format!("exit: {interp}"));
-    }
-    if parsed.no_output_expected == Some(true) {
-        header_notes.push("no_output_expected".to_string());
-    }
-    if let Some(path) = &parsed.persisted_output_path {
-        let size = parsed
-            .persisted_output_size
-            .map(|s| format!(" ({s} bytes)"))
-            .unwrap_or_default();
-        header_notes.push(format!("full output: {path}{size}"));
-    }
-    if let Some(path) = &parsed.raw_output_path {
-        header_notes.push(crate::bash::cut_output_note(path));
-    }
-    if let Some(warning) = &parsed.safety_warning {
-        header_notes.push(format!("safety: {warning}"));
-    }
-    if let Some(status) = &parsed.sandbox_status {
-        if let Ok(rendered) = serde_json::to_string(status) {
-            header_notes.push(format!("sandbox: {rendered}"));
-        }
-    }
-
-    let mut header = String::new();
-    if header_notes.is_empty() {
-        header.push_str("[bash]");
-    } else {
-        let _ = write!(header, "[bash] {}", header_notes.join(" · "));
-    }
-    header.push('\n');
-    header
 }
 
 fn append_within_limit(mut base: String, suffix: &str, limit: usize) -> String {
@@ -1037,6 +988,28 @@ mod tests {
         assert!(result.content.contains("chars /"));
         assert!(result.content.contains("lines — full stream available via retrieve_tool_output full artifact"));
         assert!(serde_json::from_str::<serde_json::Value>(&result.content).is_err());
+    }
+
+    /// A run past the cap opens on the line its view on the wire opens on. It
+    /// used to write a line of its own, which said on every run of a session
+    /// that the sandbox is off: 550 characters on 2,323 runs in nine days.
+    #[test]
+    fn a_cut_run_opens_on_the_line_the_wires_view_of_it_opens_on() {
+        let run = |stdout: String| {
+            serde_json::to_string_pretty(&BashCommandOutput {
+                stdout,
+                return_code_interpretation: Some(crate::CommandEnding::exit_word(1)),
+                sandbox_status: Some(crate::sandbox::SandboxStatus::default()),
+                ..BashCommandOutput::default()
+            })
+            .expect("json")
+        };
+        let cut = truncate_tool_output(&run(unique_lines("line", 4_000)), "bash", &default_config());
+        let whole = crate::context_compression::compress_tool_output(&run(unique_lines("line", 40)), "bash", None);
+        assert!(cut.was_truncated && whole.was_compressed);
+        for view in [&cut.content, &whole.content] {
+            assert_eq!(view.lines().next(), Some("[bash] exit: exit_code:1"));
+        }
     }
 
     #[test]

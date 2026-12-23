@@ -2128,6 +2128,46 @@ fn glob_and_grep_tools_cover_success_and_errors() {
     let _ = fs::remove_dir_all(root);
 }
 
+/// A search is as long as the rows the model reads, not as the JSON that
+/// carries them: every row there names the whole path again, in quotes and
+/// escapes. Measured as JSON, 240 searches in nine days were cut or folded
+/// and the rows of 197 of them fit (2026-12-23). A search whose rows do not
+/// fit is cut from the rows, so what is left is lines and not half a JSON
+/// string.
+#[test]
+fn a_search_is_measured_and_cut_as_the_rows_the_model_reads() {
+    use runtime::context_compression::{wire_tool_output, WireRewrite};
+    use std::fmt::Write as _;
+    let _guard = env_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let root = temp_path("search-as-rows");
+    let folder = root.join("a-folder-whose-long-name-every-row-of-the-envelope-says-again-and-again");
+    fs::create_dir_all(&folder).expect("create root");
+    let rows = (1..=1500).fold(String::new(), |mut rows, n| {
+        let _ = writeln!(rows, "let row = \"needle {n:04}\";");
+        rows
+    });
+    fs::write(folder.join("rows.rs"), rows).expect("write rows");
+    let original_dir = std::env::current_dir().expect("cwd");
+    std::env::set_current_dir(&root).expect("set cwd");
+    let search = |limit: usize| {
+        run_tool("grep_search", &json!({ "pattern": "needle", "output_mode": "content", "-n": true, "head_limit": limit }))
+            .expect("the search succeeds")
+    };
+    let (fits, over) = (search(400), search(1500));
+    std::env::set_current_dir(&original_dir).expect("restore cwd");
+    let _ = fs::remove_dir_all(&root);
+
+    assert!(fits.chars().count() > 30_000, "the envelope is past the cap: {}", fits.chars().count());
+    assert!(serde_json::from_str::<serde_json::Value>(&fits).is_ok(), "and is kept as its tool returned it");
+    let shown = wire_tool_output(&fits, "grep_search", false, WireRewrite::Full);
+    assert!(shown.contains("400:let row = \"needle 0400\";") && !shown.contains("elided"), "every row is read");
+
+    assert!(over.starts_with("[grep:content] 1 files · 1500 lines"), "{}", &over[..over.len().min(200)]);
+    for kept in ["1:let row = \"needle 0001\";", "1500:let row = \"needle 1500\";", "output middle elided", "retrieve_tool_output"] {
+        assert!(over.contains(kept), "{kept} is missing");
+    }
+}
+
 /// A large new file reads back on the wire as one line, as a small one does
 /// (t-115139 Z3). A write's result repeats the file twice — its content and
 /// a patch adding every line — and past the result cap the dispatch cut that
