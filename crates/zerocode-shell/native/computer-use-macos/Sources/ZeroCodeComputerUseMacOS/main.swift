@@ -2914,14 +2914,15 @@ final class Provider {
     /// it stands, or only scrolled out of its list with nothing over the list. A
     /// person would scroll to it; its own action needs no pointer, so it asks the
     /// list to bring it into view and presses it either way. A control under a
-    /// dialog or a menu is refused, as it would be for a person.
+    /// dialog or a menu is refused, as it would be for a person; under an
+    /// ordinary window of its app it is where it was (`CoveredPress`).
     private func requireReachable(
         _ record: ElementRecord, in snapshot: Snapshot, at requestedPoint: CGPoint? = nil,
         beforeScroll: (() throws -> Void)? = nil
     ) throws {
         if record.onSurface { return }
         do {
-            try requireOnTop(record, in: snapshot, background: true, at: requestedPoint)
+            try requireOnTop(record, in: snapshot, background: true, at: requestedPoint, ownAct: true)
             return
         } catch let covered as ProviderError {
             guard requestedPoint == nil, let list = scrollAreaHiding(record, in: snapshot) else { throw covered }
@@ -2937,7 +2938,7 @@ final class Provider {
                     _ = AXUIElementPerformAction(record.element, "AXScrollToVisible" as CFString)
                 }
                 if let frame = reader(frameOf: record.element, windowBounds: snapshot.windowBounds),
-                   (try? requireOnTop(record.standing(actions: record.actions, frame: frame), in: snapshot, background: true)) != nil {
+                   (try? requireOnTop(record.standing(actions: record.actions, frame: frame), in: snapshot, background: true, ownAct: true)) != nil {
                     return
                 }
             }
@@ -2945,7 +2946,8 @@ final class Provider {
             var hit: AXUIElement?
             let scope = AXUIElementCreateApplication(snapshot.app.pid)
             guard AXUIElementCopyElementAtPosition(scope, Float(listFrame.midX), Float(listFrame.midY), &hit) == .success,
-                  let hit, reaches(hit, list) || reaches(list, hit)
+                  let hit = topmostInItsWindow(at: CGPoint(x: listFrame.midX, y: listFrame.midY), in: snapshot) ?? hit,
+                  reaches(hit, list) || reaches(list, hit)
             else { throw covered }
         }
     }
@@ -3015,19 +3017,25 @@ final class Provider {
     /// under a menu or an in-page dialog).
     /// A region's own content is never over it (`MarkPin.Reach.region`): a
     /// scroll lands on whatever its list shows at its centre.
-    private func requireOnTop(_ record: ElementRecord, in snapshot: Snapshot, background: Bool = false, at requestedPoint: CGPoint? = nil, reach: MarkPin.Reach = .press) throws {
+    /// An act of the control's own (`ownAct`) needs no window in front: under
+    /// another window of its app it is judged in its own (`CoveredPress`).
+    private func requireOnTop(_ record: ElementRecord, in snapshot: Snapshot, background: Bool = false, at requestedPoint: CGPoint? = nil, reach: MarkPin.Reach = .press, ownAct: Bool = false) throws {
         guard let point = requestedPoint ?? center(record.localFrame, in: snapshot.windowBounds) else {
             throw ProviderError.coded("element_not_clickable", "element \(record.index) has no clickable frame")
         }
         var hit: AXUIElement?
         let scope = background ? AXUIElementCreateApplication(snapshot.app.pid) : AXUIElementCreateSystemWide()
         guard AXUIElementCopyElementAtPosition(scope, Float(point.x), Float(point.y), &hit) == .success,
-              let hit
+              var hit
         else {
             throw ProviderError.coded("element_not_found", "nothing answers at the centre of element \(record.index); look again with --marks")
         }
         if MarkPin.onTop(hit: hit, target: record.element, reach: reach, parent: { copyElement($0, kAXParentAttribute as String) }, same: { CFEqual($0, $1) }) {
             return
+        }
+        if ownAct, let own = topmostInItsWindow(at: point, in: snapshot) {
+            if reaches(own, record.element) { return }
+            hit = own
         }
         let covering = [stringAttribute(hit, kAXRoleAttribute as String), stringAttribute(hit, kAXTitleAttribute as String) ?? stringAttribute(hit, kAXDescriptionAttribute as String)]
             .compactMap { $0 }
@@ -3035,6 +3043,28 @@ final class Provider {
         throw ProviderError.coded(
             "element_not_found",
             ReadingRefusal.covered(index: record.index, by: covering, otherWindow: coveringWindow(hit, in: snapshot))
+        )
+    }
+
+    /// What stands at `point` in the look's own window, when ordinary windows
+    /// of its app stand over it there; nil when none does, when one that is
+    /// not ordinary or not known does, or when the window did not say. It is
+    /// all read: nothing is moved, raised or focused.
+    private func topmostInItsWindow(at point: CGPoint, in snapshot: Snapshot) -> AXUIElement? {
+        guard let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]],
+              let over = CoveredPress.over(point, target: snapshot.windowId, app: snapshot.app.pid, rows: rows), !over.isEmpty
+        else { return nil }
+        let ordinary = (copyArray(AXUIElementCreateApplication(snapshot.app.pid), kAXWindowsAttribute as String) ?? []).filter {
+            CoveredPress.ordinary(subrole: stringAttribute($0, kAXSubroleAttribute as String), modal: boolAttribute($0, kAXModalAttribute as String))
+        }.compactMap { window in
+            ReadingRefusal.windowID(published: windowNumber(window), linked: { WindowServerNumber.of(window) })
+        }
+        guard Set(over).isSubset(of: ordinary) else { return nil }
+        let deadline = MenuShortcut.Deadline(now: { ProcessInfo.processInfo.systemUptime })
+        return CoveredPress.topmost(
+            in: snapshot.axWindow,
+            holds: { stands($0, at: point, deadline: deadline) },
+            children: { childrenAnswered($0, deadline: deadline) }
         )
     }
 
@@ -5578,6 +5608,20 @@ private func childrenAnswered(_ element: AXUIElement, deadline: MenuShortcut.Dea
     case let .read(children): return children ?? []
     case .unread: return nil
     }
+}
+
+/// Whether an element's place holds a point: nil when the app failed to say.
+/// A table's columns hold no cells of their own, its rows do.
+private func stands(_ element: AXUIElement, at point: CGPoint, deadline: MenuShortcut.Deadline) -> Bool? {
+    guard case let .read(place) = menuAttribute(element, kAXPositionAttribute as String, deadline: deadline, decode: { value -> CGPoint? in
+        var origin = CGPoint.zero
+        return CFGetTypeID(value) == AXValueGetTypeID() && AXValueGetValue(value as! AXValue, .cgPoint, &origin) ? origin : nil
+    }), case let .read(extent) = menuAttribute(element, kAXSizeAttribute as String, deadline: deadline, decode: { value -> CGSize? in
+        var size = CGSize.zero
+        return CFGetTypeID(value) == AXValueGetTypeID() && AXValueGetValue(value as! AXValue, .cgSize, &size) ? size : nil
+    }) else { return nil }
+    guard let origin = place, let size = extent, CGRect(origin: origin, size: size).contains(point) else { return false }
+    return stringAttribute(element, kAXRoleAttribute as String) != kAXColumnRole as String
 }
 
 /// The row, cell or icon a click inside it chooses: the nearest one up from

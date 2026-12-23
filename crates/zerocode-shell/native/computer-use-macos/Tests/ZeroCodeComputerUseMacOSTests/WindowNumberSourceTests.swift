@@ -28,8 +28,8 @@ final class WindowNumberSourceTests: XCTestCase {
             own.contains("WindowServerNumber"),
             "the click recipients and every other reader of a window's number read the published one as before")
         XCTAssertEqual(
-            source.components(separatedBy: "WindowServerNumber.of(").count - 1, 7,
-            "asked by the two picks, the one rule that names a window (`identifiedWindowNumber`), the twin check, the recovery, and the two refusals' naming of another window of the app (over a control, or at a background point) alone")
+            source.components(separatedBy: "WindowServerNumber.of(").count - 1, 8,
+            "asked by the two picks, the one rule that names a window (`identifiedWindowNumber`), the twin check, the recovery, the kind of every window that stands over a control (`topmostInItsWindow`), and the two refusals' naming of another window of the app (over a control, or at a background point) alone")
     }
 
     /// t-202069: a field's window, and the window an act that names none is

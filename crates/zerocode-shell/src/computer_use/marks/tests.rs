@@ -867,6 +867,40 @@ fn a_mark_click_answers_what_it_pressed_and_keeps_the_window_for_evidence() {
     assert_eq!(other.code, "stopped", "only the pin's refusal is rewritten");
 }
 
+/// Behind the person nothing is uncovered, so a mark under something is told
+/// so: "moved or changed" sent an agent back to look at the same place. In
+/// front the window list says whose window it is, and the helper's own words,
+/// which may name what that window shows, are not repeated.
+#[test]
+fn a_mark_covered_behind_the_person_is_told_so() {
+    let mut click = PinnedClick {
+        params: Map::from_iter([("background".to_string(), json!(true))]),
+        mark: 7,
+        look: "1.2".into(),
+        role: "button".into(),
+        label: Some("Save".into()),
+        element_index: 12,
+        app: "TextEdit".into(),
+        frame: zerocode_core::computer_use_protocol::render::Rect::new(10.0, 20.0, 30.0, 40.0),
+        window_id: 3,
+        local: zerocode_core::computer_use_protocol::render::Rect::new(5.0, 5.0, 30.0, 40.0),
+    };
+    let said = |click: &PinnedClick, words: &str| {
+        let refused = click_refusal(ComputerUseError::new("element_not_found", words), click);
+        assert_eq!(refused.code, "element_not_found");
+        refused.message
+    };
+    let covered = "element 12 is covered at its centre by AXSheet Open; look again with --marks";
+    assert_eq!(
+        said(&click, covered),
+        "mark 7 (button Save) is covered at its centre by AXSheet Open; look again with --marks"
+    );
+    let moved = "mark 7 (button Save) moved or changed since look 1.2; look again with --marks";
+    assert_eq!(said(&click, "element 12 is no longer the control"), moved);
+    click.params.clear();
+    assert_eq!(said(&click, covered), moved);
+}
+
 #[test]
 fn a_marked_look_keeps_the_clean_frame_for_the_diff() {
     use base64::Engine as _;

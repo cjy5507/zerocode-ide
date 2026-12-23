@@ -909,7 +909,10 @@ pub fn click_answer(mut answer: Value, mark: &PinnedClick) -> Value {
     answer
 }
 
-/// A mark click the pin refused says which mark, in the model's words.
+/// A mark click the pin refused says which mark, in the model's words. One
+/// refused behind the person because something stands over it says that, as
+/// the helper said it: the control did not move, and another look would only
+/// bring the same press.
 #[must_use]
 pub fn click_refusal(error: ComputerUseError, mark: &PinnedClick) -> ComputerUseError {
     if error.code != error_code::ELEMENT_NOT_FOUND {
@@ -921,12 +924,19 @@ pub fn click_refusal(error: ComputerUseError, mark: &PinnedClick) -> ComputerUse
         .filter(|word| !word.is_empty())
         .collect::<Vec<_>>()
         .join(" ");
+    let covered = error
+        .message
+        .strip_prefix(&format!("element {} is covered", mark.element_index))
+        .filter(|_| zerocode_core::computer_use_protocol::execution::requested(&mark.params));
     ComputerUseError::new(
         error_code::ELEMENT_NOT_FOUND,
-        format!(
-            "mark {} ({named}) moved or changed since look {}; look again with --marks",
-            mark.mark, mark.look
-        ),
+        match covered {
+            Some(by) => format!("mark {} ({named}) is covered{by}", mark.mark),
+            None => format!(
+                "mark {} ({named}) moved or changed since look {}; look again with --marks",
+                mark.mark, mark.look
+            ),
+        },
     )
 }
 
