@@ -1,7 +1,9 @@
 use super::PluginInstallSource;
 
-pub(super) fn plugin_id(name: &str, marketplace: &str) -> String {
-    format!("{name}@{marketplace}")
+/// The id settings and commands name a plugin by. The part after the `@` is
+/// the same for all: every plugin is one a person brought.
+pub(super) fn plugin_id(name: &str) -> String {
+    format!("{name}@external")
 }
 
 pub(super) fn sanitize_plugin_id(plugin_id: &str) -> String {

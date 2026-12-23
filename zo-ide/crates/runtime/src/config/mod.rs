@@ -92,7 +92,6 @@ pub struct RuntimePluginConfig {
     external_directories: Vec<String>,
     install_root: Option<String>,
     registry_path: Option<String>,
-    bundled_root: Option<String>,
 }
 
 /// Parsed review-related settings extracted from runtime config.
@@ -1124,9 +1123,9 @@ impl ConfigLoader {
             merge_lsp_servers(&mut lsp_servers, entry.source, &value, &entry.path)?;
             // Project-scoped `.zo/settings.json` lives in the repository, so its
             // plugin path keys
-            // (`externalDirectories` / `installRoot` / `registryPath` /
-            // `bundledRoot`) point at repo-committed directories whose manifests
-            // run `Command::new` on load. Gate them like project MCP servers:
+            // (`externalDirectories` / `installRoot` / `registryPath`) point at
+            // repo-committed directories whose manifests run `Command::new` on
+            // load. Gate them like project MCP servers:
             // strip them before they merge unless `enableAllProjectPlugins`
             // (operator-authored) opts the project in. This closes the
             // clone-and-run hole where a hostile repo auto-executes a plugin
@@ -2183,12 +2182,7 @@ fn is_real_file(path: &Path) -> bool {
 /// (no path, no command), so they cannot introduce code on their own.
 fn strip_untrusted_project_plugin_paths(value: &mut BTreeMap<String, JsonValue>) {
     if let Some(JsonValue::Object(plugins)) = value.get_mut("plugins") {
-        for key in [
-            "externalDirectories",
-            "installRoot",
-            "registryPath",
-            "bundledRoot",
-        ] {
+        for key in ["externalDirectories", "installRoot", "registryPath"] {
             plugins.remove(key);
         }
     }
@@ -3146,23 +3140,6 @@ impl RuntimePluginConfig {
     #[must_use]
     pub fn registry_path(&self) -> Option<&str> {
         self.registry_path.as_deref()
-    }
-
-    #[must_use]
-    pub fn bundled_root(&self) -> Option<&str> {
-        self.bundled_root.as_deref()
-    }
-
-    pub fn set_plugin_state(&mut self, plugin_id: String, enabled: bool) {
-        self.enabled_plugins.insert(plugin_id, enabled);
-    }
-
-    #[must_use]
-    pub fn state_for(&self, plugin_id: &str, default_enabled: bool) -> bool {
-        self.enabled_plugins
-            .get(plugin_id)
-            .copied()
-            .unwrap_or(default_enabled)
     }
 }
 

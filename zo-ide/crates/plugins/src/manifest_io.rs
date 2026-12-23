@@ -13,8 +13,8 @@
 //!
 //! Only `load_plugin_from_directory` is `pub` (the manager's
 //! `validate_plugin_source` calls it). Everything else stays
-//! `pub(crate)` so the rest of the crate (manager, builtin loader)
-//! can compose these helpers without re-exposing them.
+//! `pub(crate)` so the rest of the crate can compose these helpers
+//! without re-exposing them.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -115,7 +115,6 @@ fn build_plugin_manifest(
         version: raw.version,
         description: raw.description,
         permissions,
-        default_enabled: raw.default_enabled,
         hooks: raw.hooks,
         lifecycle: raw.lifecycle,
         tools,

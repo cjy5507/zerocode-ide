@@ -4,7 +4,7 @@ use super::parsers::{
 use super::{
     merge_allow_always_rules, persist_allow_always_rules, ConfigLoader, ConfigSource, HookMatcher,
     HookRule, LspServerConfig, McpServerConfig, McpTransport, ResolvedPermissionMode,
-    RuntimeHookConfig, RuntimePluginConfig, ZO_SETTINGS_SCHEMA_NAME,
+    RuntimeHookConfig, ZO_SETTINGS_SCHEMA_NAME,
 };
 use crate::json::JsonValue;
 use crate::sandbox::FilesystemIsolationMode;
@@ -1964,8 +1964,7 @@ fn parses_plugin_config() {
           "plugins": {
             "externalDirectories": ["./external-plugins"],
             "installRoot": "plugin-cache/installed",
-            "registryPath": "plugin-cache/installed.json",
-            "bundledRoot": "./bundled-plugins"
+            "registryPath": "plugin-cache/installed.json"
           }
         }"#,
     )
@@ -1994,7 +1993,6 @@ fn parses_plugin_config() {
         loaded.plugins().registry_path(),
         Some("plugin-cache/installed.json")
     );
-    assert_eq!(loaded.plugins().bundled_root(), Some("./bundled-plugins"));
 
     fs::remove_dir_all(root).expect("cleanup temp dir");
 }
@@ -2251,18 +2249,6 @@ fn hook_config_merge_preserves_uniques() {
         &[HookRule::any("failure-a"), HookRule::any("failure-b")]
     );
     assert_eq!(merged.timeout_seconds(), Some(3));
-}
-
-#[test]
-fn plugin_state_falls_back_to_default_for_unknown_plugin() {
-    // given
-    let mut config = RuntimePluginConfig::default();
-    config.set_plugin_state("known".to_string(), true);
-
-    // when / then
-    assert!(config.state_for("known", false));
-    assert!(config.state_for("missing", true));
-    assert!(!config.state_for("missing", false));
 }
 
 #[test]

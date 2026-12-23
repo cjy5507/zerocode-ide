@@ -164,11 +164,11 @@ pub fn callables(cwd: &Path) -> Callables {
     collect_callables(cwd, true)
 }
 
-/// [`callables`] without the plugins' commands: what a key may wait for. The
-/// plugin registry is built by syncing the bundled plugins under a lock a
-/// peer process can hold for seconds, so the composer's popup lists command
-/// files and skills, read from disk, and a plugin's command still runs when
-/// typed ([`prompt_command`]).
+/// [`callables`] without the plugins' commands: what a key may wait for. To
+/// load the plugins is to read every file of each installed one, however
+/// large, against the digest of its install, so the composer's popup lists
+/// command files and skills, and a plugin's command still runs when typed
+/// ([`prompt_command`]).
 #[must_use]
 pub fn callables_on_disk(cwd: &Path) -> Vec<Callable> {
     collect_callables(cwd, false).rows
@@ -572,13 +572,11 @@ fn plugin_command(cwd: &Path, name: &str, arg: &str, mode: core_types::Permissio
                 // stands behind runs in a workspace-write session, its permission rules still
                 // able to deny it (t-132606 — it ran there before only because the read-only
                 // rule passed every program it had no row for). The person stands behind a
-                // plugin zo builds in, a copy that came with an install record — the one
-                // discovery chose, in whichever install folder — or one the person's own
-                // settings turn on. Any other runs only with full access, which is asked
-                // first: no allow rule stands in for it.
-                let persons = plugin.metadata().kind == plugins::PluginKind::Builtin
-                    || plugin.metadata().install_record
-                    || config.person_enabled_plugin(&id);
+                // copy that came with an install record — the one discovery chose, in
+                // whichever install folder — or one the person's own settings turn on. Any
+                // other runs only with full access, which is asked first: no allow rule
+                // stands in for it.
+                let persons = plugin.metadata().install_record || config.person_enabled_plugin(&id);
                 let full = matches!(mode, core_types::PermissionMode::DangerFullAccess | core_types::PermissionMode::Allow);
                 if persons || full {
                     let policy = runtime::PermissionPolicy::new(mode)

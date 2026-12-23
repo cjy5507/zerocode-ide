@@ -525,8 +525,6 @@ pub(super) fn parse_optional_plugin_config(
         optional_string(plugins, "installRoot", "merged settings.plugins")?.map(str::to_string);
     config.registry_path =
         optional_string(plugins, "registryPath", "merged settings.plugins")?.map(str::to_string);
-    config.bundled_root =
-        optional_string(plugins, "bundledRoot", "merged settings.plugins")?.map(str::to_string);
     Ok(config)
 }
 
