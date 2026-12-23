@@ -112,7 +112,6 @@ tools-test:
     t tools/tests/test_label_audit_seed.py; \
     t tools/tests/test_jev_seat_replay.py; \
     t tools/tests/test_jev_answered.py; \
-    t tools/tests/test_vault_pairs_replay_seed.py; \
     t tools/tests/test_command_guard_replay_seed.py; \
     t tools/tests/test_ask_wait_replay_seed.py; \
     t tools/tests/test_question_discovery.py; \

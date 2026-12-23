@@ -28,7 +28,7 @@ use api::{SystemOneCall, SystemOneClient, SystemOneConfig, SystemOneFailure, Sys
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use zerocode_core::jev::door::{self, Cleared, JevSettings, Refused};
-use zerocode_core::jev::{count, rest, JevMode, JevUse, RECALL, ROUTING, SMART_SETTINGS_KEY};
+use zerocode_core::jev::{count, rest, JevUse, RECALL, ROUTING, SMART_SETTINGS_KEY};
 use zerocode_core::jev::summary;
 
 use super::shadow_ledger::{last_shadow_line, last_shadow_lines, shadow_ledger_dir, shadow_ledger_path};
@@ -965,13 +965,6 @@ fn read_settings_root(path: &Path) -> Value {
         .unwrap_or(Value::Null)
 }
 
-/// The person's own mode word for a seat. Project settings never turn on a
-/// judgment of the vault's private pages.
-#[must_use]
-pub fn mode_in_person_settings(row: &JevUse) -> JevMode {
-    row.mode_in(&read_settings_root(&runtime::default_config_home().join(SETTINGS_FILE)))
-}
-
 /// Today's count file under `home`, the day read on this machine's clock.
 fn todays_requests(home: &Path) -> PathBuf {
     let now_ms = SystemTime::now()
@@ -1028,6 +1021,7 @@ fn consent(path: &Path, workspace: &str) -> io::Result<()> {
 mod tests {
     use super::*;
     use serde_json::json;
+    use zerocode_core::jev::JevMode;
 
     #[test]
     fn edited_rubric_metadata_is_optional_and_contains_only_the_numeric_identity() {
@@ -1190,7 +1184,7 @@ mod tests {
                 senders.push((path.display().to_string(), text.contains("ServerSaid::of(")));
             }
         }
-        assert!(senders.len() >= 16, "the scan found the seats: {senders:?}");
+        assert!(senders.len() >= 15, "the scan found the seats: {senders:?}");
         let silent: Vec<&String> =
             senders.iter().filter(|(_, keeps)| !keeps).map(|(path, _)| path).collect();
         assert!(silent.is_empty(), "these seats drop what the server said: {silent:?}");

@@ -566,7 +566,6 @@ mod tests {
             "branching",
             "challenger",
             "claim",
-            "vault_pairs",
             "file_pick",
             "command_guard",
             "tool_text_guard",
@@ -582,6 +581,7 @@ mod tests {
             ("mail_triage", "jevMailTriage"),
             ("model_tiers", "jevModelTiers"),
             ("patch_review", "jevPatchReview"),
+            ("vault_pairs", "jevVaultPairs"),
         ];
         let deleted: serde_json::Map<String, Value> = ids
             .iter()

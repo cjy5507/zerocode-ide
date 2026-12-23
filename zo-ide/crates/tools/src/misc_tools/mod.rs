@@ -45,8 +45,6 @@ pub use smart_router::{
 };
 pub use smart_router::{
     note_project_rule_turn, pending_project_rule_advice, project_rule_advice_delivered,
-    judge_vault_pairs, mark_vault_pair, recorded_vault_pair_proposals,
-    PairJudgment, PairLabel, PairRun,
 };
 pub use smart_router::{
     file_pick_path, jev_file_pick_mode_from, note_file_pick_turn, FilePickJudge,

@@ -3620,83 +3620,6 @@ pub const CLAIM: JevUse = JevUse {
     abstain: Abstain::Offered,
 };
 
-/// The vault pair seat only suggests relations for a person's weekly review.
-/// A proposal is never a page edit, so it has no automatic promotion.
-pub const VAULT_PAIR_SUMMARY_BYTE_CAP: usize = 600;
-pub const VAULT_PAIR_TAG_CAP: usize = 8;
-pub const VAULT_PAIR_DEADLINE_MS: u64 = 1_500;
-pub const VAULT_PAIR_OPPOSITE_FLOOR_PERMILLE: u16 = 700;
-pub const VAULT_PAIR_REPLACES_FLOOR_PERMILLE: u16 = 700;
-pub const VAULT_PAIR_SAME_FLOOR_PERMILLE: u16 = 500;
-pub const VAULT_PAIRS: JevUse = JevUse {
-    id: "vault_pairs",
-    setting: "jevVaultPairs",
-    modes: &[JevMode::Off, JevMode::Shadow, JevMode::On],
-    repeat: None,
-    sends: &[
-        Sent {
-            at: "/state/page_a/title",
-            cap: Cap::Bytes(VAULT_PAIR_SUMMARY_BYTE_CAP),
-        },
-        Sent {
-            at: "/state/page_a/summary",
-            cap: Cap::Bytes(VAULT_PAIR_SUMMARY_BYTE_CAP),
-        },
-        Sent {
-            at: "/state/page_a/tags",
-            cap: Cap::Items(VAULT_PAIR_TAG_CAP),
-        },
-        Sent {
-            at: "/state/page_a/tags/*",
-            cap: Cap::Bytes(VAULT_PAIR_SUMMARY_BYTE_CAP),
-        },
-        Sent {
-            at: "/state/page_b/title",
-            cap: Cap::Bytes(VAULT_PAIR_SUMMARY_BYTE_CAP),
-        },
-        Sent {
-            at: "/state/page_b/summary",
-            cap: Cap::Bytes(VAULT_PAIR_SUMMARY_BYTE_CAP),
-        },
-        Sent {
-            at: "/state/page_b/tags",
-            cap: Cap::Items(VAULT_PAIR_TAG_CAP),
-        },
-        Sent {
-            at: "/state/page_b/tags/*",
-            cap: Cap::Bytes(VAULT_PAIR_SUMMARY_BYTE_CAP),
-        },
-    ],
-    ledger: "vault-pairs.jsonl",
-    promotes: false,
-    answer_floor_permille: None,
-    press_floor_permille: None,
-    agreement_floor_permille: None,
-    // A seat that never rises names no apply deadline (the dashboard's
-    // contract: a rise line is timed, a record-only seat has no rise line);
-    // the request's own wire deadline is `VAULT_PAIR_DEADLINE_MS`, read by
-    // the zo runner.
-    apply_deadline_ms: None,
-    window_forgives: None,
-    agreement_rows_wanted: None,
-    agreement_kind: AgreementKind::Hindsight,
-    baseline: Baseline::AlwaysSame("none"),
-    current_side: CurrentSide::Rule,
-    negatives_wanted: Some(NEGATIVES_WANTED),
-    confidence_bands: Some(ConfidenceBands::on_a_noul(
-        NOUL_UNCERTAIN_TO_PERMILLE,
-        VAULT_PAIR_OPPOSITE_FLOOR_PERMILLE,
-    )),
-    reads_act_line: false,
-    rubric_version: questions::VAULT_PAIR_RUBRIC_VERSION,
-    request_name: &[],
-    names: Naming::Request,
-    label_part: &[],
-    regrade: Regrade::AsWritten,
-    auto_starts: promote::Stand::Recording,
-    abstain: Abstain::NotAChoice,
-};
-
 /// Re-rank likely files for a code task, with one Noul for each candidate.
 ///
 /// A future label is the file set the same turn actually edited. The baseline
@@ -4091,7 +4014,7 @@ pub static WALK_USES: &[&JevUse] = &[
 
 /// Available integration points and their wire contracts. This is not a
 /// list of active decisions. A switch never creates a registration.
-pub static JEV_USES: [JevUse; 29] = [
+pub static JEV_USES: [JevUse; 28] = [
     ROUTING,
     RECALL,
     SKILLS,
@@ -4116,7 +4039,6 @@ pub static JEV_USES: [JevUse; 29] = [
     BRANCHING,
     CHALLENGER,
     CLAIM,
-    VAULT_PAIRS,
     FILE_PICK,
     COMMAND_GUARD,
     TOOL_TEXT_GUARD,

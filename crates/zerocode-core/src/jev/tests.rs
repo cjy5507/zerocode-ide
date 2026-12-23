@@ -559,7 +559,6 @@ fn every_seat_waits_for_a_window_of_marks_whatever_kind_they_are() {
             SUMMON_MODEL.id,
             COMPACTION.id,
             CLAIM.id,
-            VAULT_PAIRS.id,
             FILE_PICK.id,
             COMMAND_GUARD.id,
             TOOL_TEXT_GUARD.id,
@@ -1517,7 +1516,7 @@ fn the_agent_tool_seat_names_the_wires_bounds_and_never_rises() {
     );
     assert_eq!(AGENT_TOOL_DEADLINE_MS, SKILL_SEARCH_APPLY_DEADLINE_MS);
     assert_eq!(AGENT_TOOL_ASK_OPTIONS, ["yes", "no"]);
-    assert_eq!(JEV_USES.len(), 29);
+    assert_eq!(JEV_USES.len(), 28);
 }
 
 /// A person's decisions are one row of the table (t-62170), and the row
@@ -1733,22 +1732,6 @@ fn the_branching_seat_forks_a_phone_step_and_rises_on_the_walks_next_step() {
 }
 
 #[test]
-fn vault_pairs_are_recorded_for_review_without_automatic_promotion() {
-    let row = jev_use("vault_pairs").expect("vault-pair seat");
-    assert_eq!(row, &VAULT_PAIRS);
-    assert!(row.modes.contains(&JevMode::Shadow));
-    assert_eq!(row.modes, &[JevMode::Off, JevMode::Shadow, JevMode::On]);
-    assert!(!row.promotes);
-    assert_eq!(row.baseline, Baseline::AlwaysSame("none"));
-    assert!(
-        row.sends
-            .iter()
-            .any(|sent| sent.at == "/state/page_a/summary"
-                && sent.cap == Cap::Bytes(VAULT_PAIR_SUMMARY_BYTE_CAP))
-    );
-}
-
-#[test]
 fn the_file_pick_seat_rises_only_by_the_judge_and_compares_with_recent_edits() {
     use crate::jev::{FILE_PICK, FILE_PICK_ANSWER_FLOOR_PERMILLE, FILE_PICK_MATCH_FLOOR_PERMILLE};
 
@@ -1781,7 +1764,7 @@ fn the_file_pick_seat_rises_only_by_the_judge_and_compares_with_recent_edits() {
     assert_eq!(FILE_PICK.sends[2].cap, Cap::Uncut);
     assert_eq!(FILE_PICK.sends[3].at, "/state/files/*/about");
     assert_eq!(FILE_PICK.sends[3].cap, Cap::Bytes(200));
-    assert_eq!(JEV_USES.len(), 29);
+    assert_eq!(JEV_USES.len(), 28);
     assert_eq!(JEV_USES.get(JEV_USES.len() - 4), Some(&FILE_PICK));
 }
 
@@ -1797,7 +1780,7 @@ fn completion_claims_are_a_recording_hindsight_seat_with_bounded_evidence() {
     assert_eq!(CLAIM.sends[0].cap, Cap::Items(CLAIM_LIMIT));
     assert_eq!(CLAIM.sends[1].cap, Cap::Chars(CLAIM_TEXT_CHAR_CAP));
     assert_eq!(CLAIM.sends[2].cap, Cap::Bytes(CLAIM_EVIDENCE_BYTE_CAP));
-    assert_eq!(JEV_USES.get(JEV_USES.len() - 6), Some(&CLAIM));
+    assert_eq!(JEV_USES.get(JEV_USES.len() - 5), Some(&CLAIM));
 }
 
 /// The command guard (t-6348): right before zo runs a shell command, the
@@ -2235,12 +2218,11 @@ fn a_request_digest_vouches_for_the_seat_the_rubric_the_model_and_the_bytes() {
 }
 
 /// A seat with comparison labels names the cheapest reader, the negative
-/// sample requirement, and its confidence bands. Vault pairs records those
-/// facts for weekly review even though it never promotes automatically.
+/// sample requirement, and its confidence bands.
 #[test]
 fn every_promoting_row_names_a_baseline_and_an_abstain_band() {
     for row in &JEV_USES {
-        let compared = row.promotes || row.id == VAULT_PAIRS.id;
+        let compared = row.promotes;
         assert_eq!(
             compared,
             row.negatives_wanted.is_some(),
@@ -2499,8 +2481,7 @@ fn a_requests_hangul_share_is_counted_over_its_letters() {
 /// A seat that never rises names no apply wall (the column's own contract,
 /// [`JevUse::apply_deadline_ms`]): the wall is the latency line a rising seat
 /// is judged against, and a number nobody is judged on only tells a screen
-/// there is a stage to time. zo's summary already held every row to it; the
-/// vault-pair seat broke it on arrival (t-6345) and no core test said so.
+/// there is a stage to time.
 #[test]
 fn a_seat_that_never_rises_names_no_apply_wall() {
     for row in &JEV_USES {
@@ -2983,12 +2964,6 @@ fn every_seat_offers_no_option_without_the_words_that_say_what_it_means() {
                     words::SKILL_YES,
                     words::SKILL_NO,
                 ]),
-                id if id == VAULT_PAIRS.id => Asked::Spelled(
-                    words::VAULT_PAIR_LINK_LEVELS
-                        .into_iter()
-                        .chain([words::VAULT_PAIR_YES, words::VAULT_PAIR_NO])
-                        .collect(),
-                ),
                 id if id == COMMAND_GUARD.id => Asked::Spelled(
                     words::COMMAND_GUARD_QUESTIONS
                         .iter()

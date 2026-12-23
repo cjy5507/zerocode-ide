@@ -75,33 +75,6 @@ pub fn default_questions(id: &str) -> Option<Vec<QuestionDefinition>> {
             ),
         ]);
     }
-    if id == jev::VAULT_PAIRS.id {
-        return Some(vec![
-            QuestionDefinition::score(
-                "link_state",
-                q::VAULT_PAIR_LINK_QUESTION,
-                &q::VAULT_PAIR_LINK_LEVELS,
-            ),
-            QuestionDefinition::noul(
-                "same_claim",
-                q::VAULT_PAIR_SAME_CLAIM,
-                q::VAULT_PAIR_YES,
-                q::VAULT_PAIR_NO,
-            ),
-            QuestionDefinition::noul(
-                "opposite_claim",
-                q::VAULT_PAIR_OPPOSITE_CLAIM,
-                q::VAULT_PAIR_YES,
-                q::VAULT_PAIR_NO,
-            ),
-            QuestionDefinition::noul(
-                "replaces",
-                q::VAULT_PAIR_REPLACES,
-                q::VAULT_PAIR_YES,
-                q::VAULT_PAIR_NO,
-            ),
-        ]);
-    }
     [jev::AGENT_TOOL.id, jev::PROJECT_RULES.id]
         .contains(&id)
         .then(Vec::new)

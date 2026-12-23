@@ -19,7 +19,6 @@ pub use mention_rerank::question_definitions as mention_rerank_question_definiti
 mod mention_rerank;
 mod metadata;
 mod project_rules;
-mod vault_pairs;
 pub mod jev_summary;
 mod plan_shadow;
 mod plan_control;
@@ -107,10 +106,6 @@ pub use compaction_seat::{
     COMPACTION_RELEVANCE_FILE,
 };
 pub use project_rules::{note_project_rule_turn, pending_project_rule_advice, project_rule_advice_delivered};
-pub use vault_pairs::{
-    judge_vault_pairs, mark_vault_pair, recorded_vault_pair_proposals,
-    PairJudgment, PairLabel, PairRun,
-};
 pub use file_pick::{
     file_pick_path, note_file_pick_turn, FilePickJudge, FilePickLabelRow, FilePickRow,
     FILE_PICK_FILE, FILE_PICK_OUTCOME_ANSWERED,
