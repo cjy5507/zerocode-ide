@@ -71,7 +71,7 @@ const READ_CACHE_TTL_MS: u64 = 1_000;
 /// Claude Code OAuth and OpenAI reuses one ChatGPT/API credential, so in both
 /// cases a 429 observed by one process is a fact for all of them.
 ///
-/// OpenAI matters specifically because it serves the cross-model VERIFY leg.
+/// OpenAI matters because helpers and fallbacks of a Claude session run on it.
 /// Without coordination its exhaustion is only ever remembered in the process
 /// that hit it, so every new session starts blind and re-earns the same 429 —
 /// the "still rate limited but keeps trying" loop. The remaining providers are
@@ -676,7 +676,7 @@ mod tests {
             // provider never reads or writes it. Ollama is the clearest case:
             // it is self-hosted, so one deployment's window says nothing about
             // another's. (OpenAI used to stand in here and is now coordinated —
-            // it reuses one credential and serves the cross-model VERIFY leg.)
+            // it reuses one credential.)
             let kind = ProviderKind::Ollama;
             record_cooldown(kind, now_unix_millis() + 60_000);
             assert_eq!(cooldown_remaining_ms(kind), 0);

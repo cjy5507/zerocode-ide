@@ -101,22 +101,17 @@ fn helper_rows_have_one_spelling_and_codex_constants() {
     assert!(strings.contains("output_tail: Option<&str>"));
 }
 
-/// The route fact is read where it is already known — the smart install and
-/// the step observer — and reaches the row through one channel, never a
-/// question of its own.
+/// The route fact is read where it is already known — the step observer —
+/// and reaches the row through one channel, never a question of its own.
 #[test]
-fn the_route_fact_is_read_from_the_seats_that_already_hold_it() {
+fn the_route_fact_is_read_from_the_seat_that_already_holds_it() {
     let smart = shipped("src/session/smart_runtime.rs");
-    assert_eq!(smart.matches("RouteFact::turn_start(").count(), 1);
     assert_eq!(smart.matches("RouteFact::step(").count(), 1);
     assert!(!smart.contains("SystemOneClient"), "no new question to Jev");
     let fact = shipped("src/session/route_fact.rs");
-    assert!(fact.contains("pub(crate) fn turn_start("));
     assert!(fact.contains("pub(crate) fn step(row: &runtime::StepRow)"));
     assert!(fact.contains("watch::Sender<Option<RouteFact>>"));
     let app = shipped("src/tui/app.rs");
     assert_eq!(app.matches("fn set_route_fact(").count(), 1);
     assert!(app.contains("status.set_inline_message(word)"), "codex's inline slot after the interrupt hint");
-    let turn = shipped("../tools/src/misc_tools/smart_router/turn.rs");
-    assert!(turn.contains("pub judged: bool"));
 }

@@ -22,7 +22,7 @@ bytes = "1"
 # the window's wire follows, in a crate both cargo workspaces compile.
 jev-socket = { path = "../../../crates/jev-socket" }
 # The window's price table, at the top of this repository — one crate both
-# cargo workspaces compile, so the plan scorer and the window's token scanners
+# cargo workspaces compile, so zo's cost rows and the window's token scanners
 # cannot come to disagree about what a turn cost (t-4290).
 model-prices = { path = "../../../crates/model-prices" }
 reqwest.workspace = true

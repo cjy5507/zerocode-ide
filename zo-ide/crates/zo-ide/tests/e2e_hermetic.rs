@@ -13559,93 +13559,6 @@ fn plan_handed_over(body: &str) -> Vec<String> {
     plan
 }
 
-/// The plan scorer's shadow files one row per turn under the project's state
-/// dir: the alternatives it priced beside the plan the turn ran. A plain
-/// text turn is a solo plan on the current model, and every candidate the
-/// shared price table names carries a dollar figure — the harness authorizes
-/// Anthropic alone, so that is all of them.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn e2e_a_turn_files_one_plan_shadow_row_beside_what_it_ran() {
-    let layout = Layout::new();
-    let service = ScriptedAnthropicService::text(DIRECT_ANSWER)
-        .await
-        .expect("start direct-answer script");
-    let args = interactive_args();
-    let mut run = pty(&layout, service.base_url(), &args);
-
-    run.wait_for(READY, TEST_TIMEOUT);
-    run.send(b"Give me the deterministic heading and two bullets\r")
-        .expect("send direct prompt");
-    run.wait_for_history_row("second item", TEST_TIMEOUT);
-    let _capture = run.finish();
-
-    let ledger = find_file_named(layout.root.path(), "plan-shadow.jsonl")
-        .expect("one plan-shadow ledger under the private root");
-    let text = std::fs::read_to_string(&ledger).expect("read the shadow ledger");
-    let rows: Vec<serde_json::Value> = text
-        .lines()
-        .map(|line| serde_json::from_str(line).expect("a JSON row"))
-        .collect();
-    assert_eq!(rows.len(), 1, "one turn, one row: {text}");
-    let row = &rows[0];
-    assert_eq!(row["actual"]["shape"], "solo", "{row}");
-    assert_eq!(row["currentModel"], row["actual"]["model"], "{row}");
-    assert!(row["candidateCount"].as_u64().is_some_and(|n| n >= 1), "{row}");
-    let candidates = row["candidates"].as_array().expect("candidates");
-    assert!(!candidates.is_empty(), "{row}");
-    // A candidate is priced exactly when the shared table names its model.
-    // Not "every candidate is priced": a connected provider the table has no
-    // row for (Gemini, xAI, a custom endpoint) must stay unpriced rather than
-    // be folded in at zero.
-    for candidate in candidates {
-        let model = candidate["model"].as_str().expect("a candidate model");
-        assert_eq!(
-            candidate["costUsd"].is_null(),
-            api::model_price(model).is_none(),
-            "the row and the table disagree about whether {model} is priced — {row}"
-        );
-    }
-    assert!(
-        candidates
-            .iter()
-            .any(|candidate| candidate["costUsd"].as_f64().is_some_and(|usd| usd > 0.0)),
-        "the Anthropic models this harness connects are all in the table — {row}"
-    );
-    assert!(row["chosen"].is_number(), "the scorer still picks one — {row}");
-    // The row names the same attempt the turn's request rows billed to, so
-    // the shadow joins the four ledgers on the one key.
-    let attempt = row["attempt"].as_str().expect("the shadow row names its attempt");
-    assert!(attempt.contains('@'), "a main-turn key: {attempt}");
-    let requests = find_file_named(layout.root.path(), "requests.jsonl")
-        .expect("the session's request ledger under the private root");
-    let billed: Vec<String> = std::fs::read_to_string(&requests)
-        .expect("read the request ledger")
-        .lines()
-        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-        .filter_map(|req| req["attempt"].as_str().map(str::to_string))
-        .collect();
-    assert!(!billed.is_empty(), "the turn's request row carries an attempt");
-    assert!(
-        billed.iter().all(|key| key == attempt),
-        "shadow {attempt} vs requests {billed:?}"
-    );
-}
-
-fn find_file_named(root: &std::path::Path, name: &str) -> Option<PathBuf> {
-    let mut pending = vec![root.to_path_buf()];
-    while let Some(dir) = pending.pop() {
-        for entry in std::fs::read_dir(&dir).ok()?.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                pending.push(path);
-            } else if path.file_name().is_some_and(|file| file == name) {
-                return Some(path);
-            }
-        }
-    }
-    None
-}
-
 /// The whole `zo mcp` road, end to end in the real binary: `add` writes a
 /// server into the config home, `list --json` reads it back, `--doctor` — the
 /// diagnosis a person actually runs after adding one — names it, and `remove`
@@ -14971,7 +14884,6 @@ fn configure_hermetic_zo_command(
         .env_remove("ZO_CUSTOM_PROVIDERS")
         .env_remove(runtime::second_brain::VAULT_ENV)
         .env_remove("ZO_AUTO_VERIFY")
-        .env_remove("ZO_AUTO_VERIFY_CMD")
         .env_remove("ZO_TUI_FOLD_MARKERS")
         .env_remove("TMUX")
         .env_remove("TMUX_PANE")

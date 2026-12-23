@@ -1,6 +1,6 @@
 //! The routing seat's roads, driven through the two entries whose shape the
 //! second version did not change (t-4727, t-6346): a turn's
-//! [`super::assess_turn_probed`] and a spawn batch's
+//! [`super::assess_turn`] and a spawn batch's
 //! [`super::apply::apply_smart_models_to_spawn_input`]. Each case stands on a
 //! machine of its own — a config home holding the seat's word with the
 //! working directory consented, a key, a fake System One and a fake chat
@@ -18,7 +18,6 @@ use zerocode_core::jev::questions::{
 
 use super::decision_shadow::decision_shadow_path;
 use super::jev_mock::Mock;
-use super::turn::AssessmentReaders;
 
 /// The one model every case routes under.
 const PARENT: &str = "gpt-5.5-codex";
@@ -40,18 +39,6 @@ fn unique_for(description: &str, words: &str) -> String {
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_nanos());
         let text = format!("{words} #{nanos}");
         if !super::decision_shadow::control_sampled(super::probe_exec::task_fingerprint(description, &text)) {
-            return text;
-        }
-    }
-}
-
-/// Words no other case asked that the control sample does pick: a turn an
-/// acting seat routes on them draws the control row, where one is drawn.
-fn sampled(words: &str) -> String {
-    loop {
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_nanos());
-        let text = format!("{words} #{nanos}");
-        if super::decision_shadow::control_sampled(super::probe_exec::task_fingerprint("", &text)) {
             return text;
         }
     }
@@ -149,36 +136,45 @@ fn answering(body: String) -> Mock {
 }
 
 /// The fake chat probe: its answer does not matter to these cases — only
-/// whether it was asked — so it answers what no probe parses and the turn
-/// keeps the tables' verdict wherever the probe is its only reader.
+/// whether it was asked — so it answers what no probe parses.
 fn probe() -> Mock {
     Mock::serving(200, "{}".to_string())
 }
 
-fn turn(text: &str, verify_leg: bool) -> super::TurnProbeAssessment {
-    super::assess_turn_probed(text, PARENT, AssessmentReaders { verify_leg }, "turn-9@1")
+/// A turn of the person's words, as the harness assesses it.
+fn turn(text: &str) -> C {
+    super::assess_turn(text, "turn-9@1")
 }
 
-/// A `Large` brief — every orchestration brief is one — was never judged: the
-/// probe's gate declined it and the judgment sat behind that gate (0 of 25
-/// rows applied, t-4727). A seat that only records judges it now, detached,
-/// and its row says the probe was not asked.
+/// A spawn's read of `words` in a session on `parent`, under the probing
+/// classifier word.
+fn spawn(parent: &str, words: &str) -> Option<runtime::ProbeAssessment> {
+    super::probe_exec::route_probe_assessment(
+        parent,
+        "",
+        words,
+        runtime::RoutingFacts::default(),
+        "turn-9@1",
+        super::probe_exec::Admitted::spawn(true),
+    )
+}
+
+/// A `Large` brief — every orchestration brief is one — is judged like any
+/// other turn (0 of 25 rows applied while the judgment sat behind the chat
+/// probe's gate, t-4727), detached, and its row says the probe was not asked.
 #[test]
 fn a_large_brief_is_judged_when_the_seat_only_records() {
     let judgment = answering(answer(3, 0.9));
     let chat = probe();
     let machine = Machine::new(json!({ "decisionShadow": "shadow" }), &judgment, &chat);
     let brief = unique("design and build a landing page across the whole repo");
-    assert_eq!(super::assess_turn_deterministic(&brief).complexity, C::Large, "premise: the tables read it Large");
+    assert_eq!(super::assess_turn_deterministic(&brief), C::Large, "premise: the tables read it Large");
 
-    let assessment = turn(&brief, false);
-
-    assert_eq!(assessment.complexity, C::Large, "a recording seat routes nothing");
-    assert!(!assessment.judged);
+    assert_eq!(turn(&brief), C::Large, "a recording seat routes nothing");
     let rows = machine.rows_after(1);
     assert_eq!(rows.len(), 1, "the brief was judged once: {rows:?}");
     assert_eq!(judgment.requests().len(), 1);
-    assert!(chat.requests().is_empty(), "the probe's gate still declines a Large brief");
+    assert!(chat.requests().is_empty(), "a turn is not probed");
     let row = &rows[0];
     assert_eq!(row["outcome"], "answered", "{row}");
     assert_eq!(row["routeUse"], "record_only");
@@ -189,13 +185,13 @@ fn a_large_brief_is_judged_when_the_seat_only_records() {
     assert_eq!(row["rule"]["complexity"], "large", "the tables' own reading, beside the judgment's");
 }
 
-/// When the seat acts and the turn's verdict has a reader, every band is
-/// judged once — the easy band the probe would have taken, the verb-matched
-/// `Medium` and the `Large` brief it never took — and an answer sure enough
-/// to act routes the turn with no chat probe at all.
+/// Every band is judged once under a word that acts — an easy turn, a
+/// verb-matched `Medium`, a `Large` brief — and for the record alone: nothing
+/// reads a verdict on a turn, so the turn keeps the tables' band, waits for no
+/// answer and asks no chat probe.
 #[test]
 fn every_turn_asks_once_when_the_setting_is_on() {
-    let judgment = answering(answer(2, 0.9));
+    let judgment = answering(answer(0, 0.95));
     let chat = probe();
     let machine = Machine::new(json!({ "decisionShadow": "on" }), &judgment, &chat);
     let turns = [
@@ -204,29 +200,26 @@ fn every_turn_asks_once_when_the_setting_is_on() {
         (unique("design and build a landing page across the whole repo"), C::Large),
     ];
     for (asked, (text, band)) in turns.iter().enumerate() {
-        assert_eq!(super::assess_turn_deterministic(text).complexity, *band, "premise: {text}");
-        let assessment = turn(text, true);
-        assert!(assessment.judged, "{text}: the judgment routed it");
+        assert_eq!(turn(text), *band, "{text}: the tables' band stands");
+        assert_eq!(machine.rows_after(asked + 1).len(), asked + 1, "{text}: one row");
         assert_eq!(judgment.requests().len(), asked + 1, "{text}: asked exactly once");
     }
-    assert!(chat.requests().is_empty(), "an acting answer leaves the probe unasked");
+    assert!(chat.requests().is_empty(), "a turn is not probed");
     let rows = machine.rows();
-    assert_eq!(rows.len(), turns.len());
-    assert!(rows.iter().all(|row| row["routeUse"] == "applied"), "{rows:?}");
+    assert!(rows.iter().all(|row| row["routeUse"] == "record_only"), "{rows:?}");
 }
 
 /// The chat probe is asked only where the judgment abstains (t-6346): the
-/// same easy turn, which the probe's gate admits, costs no probe when the
-/// answer is sure and one probe when it is not — and its row says it
-/// abstained rather than failed.
+/// same spawn costs no probe when the answer is sure and one probe when it is
+/// not — and its row says it abstained rather than failed.
 #[test]
 fn the_probe_is_called_only_inside_the_abstain_band() {
     {
         let judgment = answering(answer(1, 0.9));
         let chat = probe();
         let machine = Machine::new(json!({ "decisionShadow": "on" }), &judgment, &chat);
-        let assessment = turn(&unique("이 설정값이 뭔지 알려줘"), true);
-        assert!(assessment.judged);
+        let assessment = spawn(PARENT, &unique("이 설정값이 뭔지 알려줘"));
+        assert!(assessment.is_some(), "a sure answer routes the spawn");
         assert!(chat.requests().is_empty(), "a sure answer spends no probe");
         assert_eq!(machine.rows()[0]["routeUse"], "applied");
     }
@@ -234,8 +227,8 @@ fn the_probe_is_called_only_inside_the_abstain_band() {
         let judgment = answering(answer(1, 0.4));
         let chat = probe();
         let machine = Machine::new(json!({ "decisionShadow": "on" }), &judgment, &chat);
-        let assessment = turn(&unique("이 설정값이 뭔지 알려줘"), true);
-        assert!(!assessment.judged, "an abstaining answer routes nothing");
+        let assessment = spawn(PARENT, &unique("이 설정값이 뭔지 알려줘"));
+        assert!(assessment.is_none(), "an abstaining answer routes nothing");
         assert_eq!(chat.requests().len(), 1, "the probe is asked in its place");
         let rows = machine.rows();
         assert_eq!(rows[0]["routeUse"], "abstained");
@@ -246,182 +239,53 @@ fn the_probe_is_called_only_inside_the_abstain_band() {
 
 /// A session whose provider has no fast model of its own — a person's own
 /// provider, a name the catalog does not know — is not probed: the probe
-/// would be another provider's model, and the turn's words would go to that
-/// provider's account. The same easy turn with a reader armed is probed in a
-/// session on a built-in model, and stands on the tables here. An abstaining
-/// judgment is not given the probe in its place either.
+/// would be another provider's model, and the task's words would go to that
+/// provider's account. The same spawn is probed in a session on a built-in
+/// model, and stands on the tables here. An abstaining judgment is not given
+/// the probe in its place either.
 #[test]
 fn a_session_with_no_fast_model_of_its_own_is_not_probed() {
     const OWN: &str = "zq-model-nobody-lists";
-    let own_turn = |text: &str| super::assess_turn_probed(text, OWN, AssessmentReaders { verify_leg: true }, "turn-9@1");
     {
         let judgment = answering(answer(1, 0.9));
         let chat = probe();
         let _machine = Machine::new(json!({}), &judgment, &chat);
-        let _ = turn(&unique("이 설정값이 뭔지 알려줘"), true);
-        assert_eq!(chat.requests().len(), 1, "premise: a built-in session's easy turn is probed");
+        let _ = spawn(PARENT, &unique("이 설정값이 뭔지 알려줘"));
+        assert_eq!(chat.requests().len(), 1, "premise: a built-in session's spawn is probed");
 
-        let words = unique("이 설정값이 뭔지 알려줘");
-        let assessment = own_turn(&words);
+        let assessment = spawn(OWN, &unique("이 설정값이 뭔지 알려줘"));
 
+        assert!(assessment.is_none(), "the tables' verdict stands");
         assert_eq!(chat.requests().len(), 1, "nothing more was asked");
-        assert!(!assessment.judged);
-        assert_eq!(assessment.complexity, super::assess_turn_deterministic(&words).complexity, "the tables' verdict stands");
     }
     {
         let judgment = answering(answer(1, 0.4));
         let chat = probe();
         let machine = Machine::new(json!({ "decisionShadow": "on" }), &judgment, &chat);
 
-        let assessment = own_turn(&unique("이 설정값이 뭔지 알려줘"));
+        let assessment = spawn(OWN, &unique("이 설정값이 뭔지 알려줘"));
 
-        assert!(!assessment.judged, "an abstaining answer routes nothing");
+        assert!(assessment.is_none(), "an abstaining answer routes nothing");
         assert!(chat.requests().is_empty(), "the probe is not asked in the judgment's place");
         assert_eq!(machine.rows()[0]["routeUse"], "abstained");
     }
 }
 
-/// The turn's gate says why such a session was not probed, in the ledger a
-/// person reads a day later: the same easy turn with a reader armed is
-/// `admitted` in a session on a built-in model and `no_fast_tier` in one with
-/// no fast model of its own. Without the gate's own question the probe's
-/// executor would still ask nobody, and the ledger would say `admitted`.
+/// No classifier word asks the chat probe anything of a turn, the probing one
+/// included: nothing reads its verdict there, and it held the turn's first
+/// request for a round-trip.
 #[test]
-fn the_gate_says_a_session_with_no_fast_model_of_its_own_was_not_probed() {
-    use super::probe_gate::{ProbeGate, ProbeGateRow, PROBE_GATE_LEDGER};
-    use super::shadow_ledger::{read_shadow_rows, shadow_ledger_path};
-
-    let judgment = answering(answer(1, 0.9));
-    let chat = probe();
-    let _machine = Machine::new(json!({}), &judgment, &chat);
-    let cwd = std::env::current_dir().expect("a working directory");
-    // The gate writes a change of answer only, and remembers its last one
-    // for the process: this case starts from none.
-    super::probe_gate::forget(&cwd);
-    let gates = || read_shadow_rows::<ProbeGateRow>(&shadow_ledger_path(&cwd, PROBE_GATE_LEDGER));
-
-    let _ = turn(&unique("이 설정값이 뭔지 알려줘"), true);
-    let admitted = gates();
-    assert_eq!(admitted.last().map(|row| row.gate), Some(ProbeGate::Admitted), "premise: {admitted:?}");
-
-    let _ = super::assess_turn_probed(
-        &unique("이 설정값이 뭔지 알려줘"),
-        "zq-model-nobody-lists",
-        AssessmentReaders { verify_leg: true },
-        "turn-9@1",
-    );
-
-    let written = gates();
-    super::probe_gate::forget(&cwd);
-    let last = written.last().expect("a gate row");
-    assert_eq!(last.gate, ProbeGate::NoFastTier, "{written:?}");
-    assert_eq!(last.was, Some(ProbeGate::Admitted), "{written:?}");
-    assert_eq!(chat.requests().len(), 1, "the built-in session's probe, and nothing after it");
-}
-
-/// Only the probing word calls the chat probe, of a turn as of a spawn:
-/// `deterministic` and `assisted` ask no provider, which is what the window's
-/// card says of each. The same easy turn with a reader armed is probed under
-/// `probed` and stands on the tables under the other two, and the gate's
-/// ledger says why. Until v1.1.148 a turn's gate read the word for `off`
-/// alone, and probed such a turn under every other.
-#[test]
-fn a_classifier_word_that_does_not_probe_asks_the_chat_probe_nothing_of_a_turn() {
-    use super::probe_gate::{ProbeGate, ProbeGateRow, PROBE_GATE_LEDGER};
-    use super::shadow_ledger::{read_shadow_rows, shadow_ledger_path};
-
-    let cwd = std::env::current_dir().expect("a working directory");
-    let gates = || read_shadow_rows::<ProbeGateRow>(&shadow_ledger_path(&cwd, PROBE_GATE_LEDGER));
-    for word in ["deterministic", "assisted"] {
+fn no_classifier_word_probes_a_turn() {
+    for word in ["probed", "deterministic", "assisted"] {
         let judgment = answering(answer(1, 0.9));
         let chat = probe();
-        {
-            let _machine = Machine::new(json!({ "autoClassifier": "probed" }), &judgment, &chat);
-            super::probe_gate::forget(&cwd);
-            let _ = turn(&unique("이 설정값이 뭔지 알려줘"), true);
-            assert_eq!(chat.requests().len(), 1, "premise: under `probed` this turn is probed");
-        }
         let _machine = Machine::new(json!({ "autoClassifier": word }), &judgment, &chat);
-        // The gate writes a change of answer only and remembers its last one
-        // for the process, which another case may have set between the two
-        // machines: this one starts from none, under its own machine's lock.
-        super::probe_gate::forget(&cwd);
-        let words = unique("이 설정값이 뭔지 알려줘");
 
-        let assessment = turn(&words, true);
+        assert_eq!(turn(&unique("이 설정값이 뭔지 알려줘")), C::Small, "`{word}`: the tables' verdict stands");
 
-        assert_eq!(chat.requests().len(), 1, "`{word}`: nothing more was asked of the chat probe");
+        assert!(chat.requests().is_empty(), "`{word}`: the chat probe was asked");
         assert!(judgment.requests().is_empty(), "`{word}`: nor of the seat, which is not switched on");
-        assert_eq!(assessment.complexity, super::assess_turn_deterministic(&words).complexity, "`{word}`: the tables' verdict stands");
-        let written = gates();
-        super::probe_gate::forget(&cwd);
-        let last = written.last().expect("a gate row");
-        assert_eq!(last.gate, ProbeGate::ClassifierDoesNotProbe, "`{word}`: {written:?}");
     }
-}
-
-/// A turn the acting seat routes draws no control under a word that does not
-/// probe. The seat's judgment is its own road and is asked; the row it is
-/// compared with is the chat probe's, and `deterministic` asks no provider
-/// that question — for a route or for a row. Under `probed` the same turn
-/// draws it, after the turn.
-#[test]
-fn a_turn_the_seat_routes_draws_no_control_under_a_word_that_does_not_probe() {
-    for (word, controls) in [("probed", 1), ("deterministic", 0)] {
-        let judgment = answering(answer(1, 0.9));
-        let chat = probe();
-        let machine = Machine::new(json!({ "decisionShadow": "on", "autoClassifier": word }), &judgment, &chat);
-
-        let assessment = turn(&sampled("이 설정값이 뭔지 알려줘"), true);
-
-        assert!(assessment.judged, "`{word}`: the seat routed the turn");
-        // The control leaves after the turn, detached: its row is waited for
-        // where one is due, and for the whole wall where none is.
-        let rows = machine.rows_after(2);
-        assert_eq!(judgment.requests().len(), 1, "`{word}`: the seat was asked once");
-        assert_eq!(chat.requests().len(), controls, "`{word}`: the chat probe's requests");
-        assert_eq!(rows.len(), 1 + controls, "`{word}`: the active row, and the control row where one is drawn: {rows:?}");
-    }
-}
-
-/// Where the probe's gate declines the turn, an abstaining answer leaves the
-/// keyword tables standing — no probe is bought for a band the gate refused.
-#[test]
-fn an_abstaining_answer_on_a_band_the_probe_declines_keeps_the_tables() {
-    let judgment = answering(answer(0, 0.4));
-    let chat = probe();
-    let machine = Machine::new(json!({ "decisionShadow": "on" }), &judgment, &chat);
-    let brief = unique("design and build a landing page across the whole repo");
-
-    let assessment = turn(&brief, true);
-
-    assert_eq!(assessment.complexity, C::Large);
-    assert!(!assessment.judged);
-    assert!(chat.requests().is_empty());
-    assert_eq!(machine.rows()[0]["routeUse"], "abstained");
-}
-
-/// A person who named the model in the turn is never routed below it: the
-/// Architect's implementer is walked down by the band, so a judgment sure
-/// enough to lower the band leaves it where the tables put it — and lowers
-/// it for the same words with no model named.
-#[test]
-fn a_person_pinned_model_is_never_routed_below() {
-    let judgment = answering(answer(0, 0.95));
-    let chat = probe();
-    let _machine = Machine::new(json!({ "decisionShadow": "on" }), &judgment, &chat);
-    let named = unique("opus로 이 설정값이 뭔지 알려줘");
-    let unnamed = unique("이 설정값이 뭔지 알려줘");
-    assert_eq!(super::turn::user_named_model(&named), Some("claude-opus-5"), "premise: the turn names a model");
-    assert_eq!(super::assess_turn_deterministic(&named).complexity, C::Small, "premise: the tables read it Small");
-    assert_eq!(super::assess_turn_deterministic(&unnamed).complexity, C::Small);
-
-    let pinned = turn(&named, true);
-    let free = turn(&unnamed, true);
-
-    assert!(pinned.judged && free.judged);
-    assert_eq!(pinned.complexity, C::Small, "the person's pick is not walked down");
-    assert_eq!(free.complexity, C::Trivial, "the same answer lowers an unnamed turn one band");
 }
 
 /// A spawn is judged whatever the classifier word, as long as automatic
@@ -475,7 +339,7 @@ fn a_retry_of_a_failed_attempt_is_judged_again_not_recalled() {
             &prompt,
             runtime::RoutingFacts { retry_of_failed_attempt },
             "turn-9@1",
-            super::probe_exec::Admitted { probe: true, read: true, word_probes: true },
+            super::probe_exec::Admitted::spawn(true),
         )
     };
 
@@ -507,7 +371,7 @@ fn a_routing_rows_route_use_words_are_the_tables() {
 }
 
 /// What each word of the seat adds to a turn's start — the time
-/// [`super::assess_turn_probed`] holds the turn before its first request —
+/// [`super::assess_turn`] holds the turn before its first request —
 /// on a fake System One that answers at once, so what is printed is this
 /// side's own cost; the wire's own time is the replay's
 /// (`tools/routing-replay/README.md`). A measurement, not a check: run with
@@ -524,7 +388,7 @@ fn what_each_word_adds_to_a_turns_start() {
             .map(|_| {
                 let text = unique("이 함수의 버그를 수정해줘");
                 let started = Instant::now();
-                let _ = turn(&text, true);
+                let _ = turn(&text);
                 started.elapsed().as_micros()
             })
             .collect();
@@ -548,8 +412,8 @@ fn what_each_word_adds_to_a_turns_start() {
 }
 
 /// What reading the seat's standing costs once its ledger is full — `auto`
-/// reads it on every turn the seat asks about, to know whether it may act
-/// ([`super::decision_shadow::acts_here`]). The rows are the second
+/// reads it for every spawn it is asked about, to know whether it may act
+/// ([`super::decision_shadow::raised_here`]). The rows are the second
 /// version's own, repeated to the ledger's cap. A measurement, not a check.
 #[test]
 #[ignore = "a measurement: prints what the standing read costs on a full ledger"]
@@ -559,7 +423,7 @@ fn what_a_full_ledger_costs_the_seats_standing() {
     let chat = probe();
     let machine = Machine::new(json!({ "decisionShadow": "shadow" }), &judgment, &chat);
     for _ in 0..TURNS {
-        let _ = turn(&unique("이 함수의 버그를 수정해줘"), true);
+        let _ = turn(&unique("이 함수의 버그를 수정해줘"));
     }
     let lines: Vec<String> = machine.rows_after(TURNS).iter().map(Value::to_string).collect();
     let row_bytes = lines.iter().map(String::len).sum::<usize>() / lines.len().max(1);

@@ -845,21 +845,6 @@ const fn route_effort_floor(effort: api::EffortLevel) -> u32 {
     }
 }
 
-/// Combine the deep-gate's numeric escalation floor with the numeric floor a
-/// route-recommended named effort implies ([`route_effort_floor`]),
-/// taking the max of whichever are present. `(None, None)` ⇒ `None`, so a
-/// `route_effort`-free agent (the byte-identical default) sees exactly the
-/// deep-gate floor it always has.
-fn combined_effort_floor(deep_gate_floor: Option<u32>, route_effort: Option<api::EffortLevel>) -> Option<u32> {
-    let route_floor = route_effort.map(route_effort_floor);
-    match (deep_gate_floor.filter(|&floor| floor > 0), route_floor) {
-        (Some(a), Some(b)) => Some(a.max(b)),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
-    }
-}
-
 /// Merge a route-recommended named effort with a budget-derived level by
 /// RANK — never by re-deriving the level from the merged budget number
 /// (`api::effort_level_for_budget` structurally cannot produce `Ultra`, so
@@ -1113,7 +1098,7 @@ impl ProviderRuntimeClient {
             .map(|level| api::effective_effort_for_model(level, &self.model));
         let effort_budget = api::effort_budget_with_floor(
             self.thinking_budget_tokens.filter(|&budget| budget > 0),
-            combined_effort_floor(request.effort_override, route_effort),
+            route_effort.map(route_effort_floor),
         );
         // Reminders ride the newest user message (see runtime_bridge) so the
         // system blocks and cached history stay byte-identical across turns.
@@ -1170,11 +1155,8 @@ impl ProviderRuntimeClient {
                 .clone()
                 .or_else(|| (!self.allowed_tools.is_empty()).then_some(ToolChoice::Auto)),
             stream: true,
-            // `effort_override` is a floor (deep-gate escalation); inert for
-            // sub-agents (the foreground deep-gate never sets it on their
-            // requests), but applied uniformly so the budget→effort derivation
-            // is identical across every client. Computed once and reused for
-            // both `thinking` and `effort` (mirrors the other two client sites).
+            // Computed once and reused for both `thinking` and `effort` (mirrors
+            // the other two client sites).
             thinking: effort_budget.map(ThinkingConfig::enabled),
             output_config: None,
             // Derive provider-neutral effort from the budget so adaptive
@@ -2082,11 +2064,11 @@ mod tests {
         MAX_TRANSIENT_FAILURES, QUOTA_SNAPSHOT_FRESH, ROUTE_EFFORT_MIN_BUDGET_TOKENS,
         STARVATION_GIVE_UP_BOTTOM_429S, TAIL_FLUSH_INTERVAL, TAIL_FLUSH_PENDING_CHARS,
         TOKEN_HISTORY_CAP, TailFlusher, TransientRecoveryStage, agent_model_route,
-        agent_system_blocks, combined_effort_floor, format_wait_brief, merge_route_effort,
+        agent_system_blocks, format_wait_brief, merge_route_effort,
         next_cross_provider_fallback_candidate, next_rate_limit_fallback_candidate,
         rate_limit_phase_label, record_output_sample_into, record_transient_failure,
-        response_to_events, should_skip_non_stream_fallback, should_try_pre_slot_fallback,
-        starved_past_bottom_tier, window_suffix_for,
+        response_to_events, route_effort_floor, should_skip_non_stream_fallback,
+        should_try_pre_slot_fallback, starved_past_bottom_tier, window_suffix_for,
     };
     use super::super::manifest::OUTPUT_TAIL_CAP;
     use runtime::RuntimeError;
@@ -2332,7 +2314,6 @@ mod tests {
                 "C69472 a question",
             )]),
             tool_choice: None,
-            effort_override: None,
             effort_step: None,
             effort_ceiling: None,
             model_override: None,
@@ -2849,29 +2830,7 @@ mod tests {
     // Phase 2a: route_effort byte-identical-when-None + rank-based merge.
 
     #[test]
-    fn combined_effort_floor_is_byte_identical_without_a_route_effort() {
-        assert_eq!(combined_effort_floor(None, None), None);
-        assert_eq!(combined_effort_floor(Some(12_000), None), Some(12_000));
-        // A zero deep-gate floor is inert, exactly like `effort_budget_with_floor`.
-        assert_eq!(combined_effort_floor(Some(0), None), None);
-    }
-
-    #[test]
-    fn combined_effort_floor_raises_to_the_route_effort_preset_when_higher() {
-        assert_eq!(
-            combined_effort_floor(None, Some(api::EffortLevel::Ultra)),
-            Some(ROUTE_EFFORT_MIN_BUDGET_TOKENS)
-        );
-        // The deep-gate floor still wins when it is already higher than the
-        // route-effort preset.
-        assert_eq!(
-            combined_effort_floor(Some(ROUTE_EFFORT_MIN_BUDGET_TOKENS + 5_000), Some(api::EffortLevel::Ultra)),
-            Some(ROUTE_EFFORT_MIN_BUDGET_TOKENS + 5_000)
-        );
-    }
-
-    #[test]
-    fn combined_effort_floor_preserves_each_named_tier_without_inflating_low_tiers() {
+    fn route_effort_floor_preserves_each_named_tier_without_inflating_low_tiers() {
         for level in [
             api::EffortLevel::Low,
             api::EffortLevel::Medium,
@@ -2879,7 +2838,7 @@ mod tests {
             api::EffortLevel::Xhigh,
             api::EffortLevel::Max,
         ] {
-            let floor = combined_effort_floor(None, Some(level)).expect("tier floor");
+            let floor = route_effort_floor(level);
             assert_eq!(floor, level.preset_budget_tokens());
             assert_eq!(
                 api::effort_level_for_budget(floor),
@@ -2892,11 +2851,8 @@ mod tests {
                 "merging a tier with its own budget floor must not inflate {level:?}"
             );
         }
-        assert_eq!(
-            combined_effort_floor(Some(16_000), Some(api::EffortLevel::Low)),
-            Some(16_000),
-            "a higher deep-gate floor still raises a lower named tier"
-        );
+        // No budget reads back as `Ultra`.
+        assert_eq!(route_effort_floor(api::EffortLevel::Ultra), ROUTE_EFFORT_MIN_BUDGET_TOKENS);
     }
 
     #[test]
@@ -2928,7 +2884,7 @@ mod tests {
         assert_eq!(
             merge_route_effort(Some(api::EffortLevel::Low), Some(api::EffortLevel::Xhigh)),
             Some(api::EffortLevel::Xhigh),
-            "a deep-gate floor must still raise a lower named tier, mirroring runtime_bridge"
+            "a budget floor must still raise a lower named tier, mirroring runtime_bridge"
         );
     }
 

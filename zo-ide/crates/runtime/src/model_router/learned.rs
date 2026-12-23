@@ -349,10 +349,10 @@ fn record_weight(record: &RouteOutcomeRecord, now: u64) -> f64 {
 ///    subagent type has no such mapping and returns `None` here, same as a
 ///    genuinely unknown one.
 ///
-/// Everything else — most notably `"main"`-kind records (the ad-hoc-turn and
-/// deep-gate-VERIFY verdict sources judge the MAIN turn, not any one
-/// specialist role) and `"deep-verify"`-kind leg records — has no sound role
-/// mapping at all: a main turn is not itself a `RouteRole`, and inventing one
+/// Everything else — most notably `"main"`-kind records (they judge the MAIN
+/// turn, not any one specialist role) and the `"deep-verify"`-kind records of
+/// older versions — has no sound role mapping at all: a main turn is not
+/// itself a `RouteRole`, and inventing one
 /// would misattribute a whole-turn judgement to a single specialist's
 /// win-rate. Such records are simply excluded from this role-scoped signal
 /// (`None`), which is the deliberately SIMPLER of the two sound options this
@@ -591,9 +591,9 @@ mod tests {
 
     #[test]
     fn unmappable_target_kind_is_excluded_from_the_role_scoped_signal() {
-        // "main"/"turn" records (the ad-hoc and deep-gate verdict sources)
-        // have no role field and no sound role mapping — must be excluded,
-        // not misattributed to some guessed role.
+        // "main"/"turn" records (a verdict on a main turn) have no role
+        // field and no sound role mapping — must be excluded, not
+        // misattributed to some guessed role.
         let mut records = Vec::new();
         for _ in 0..10 {
             records.push(

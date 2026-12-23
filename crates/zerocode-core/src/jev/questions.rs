@@ -213,8 +213,8 @@ pub struct Contrast {
 }
 
 /// The four intent words zo's router reads (`runtime::RouteTaskIntent`).
-/// Every intent below folds into one of them, so the router's consumers —
-/// the design reminder, the exec contract — read what they read before.
+/// Every intent below folds into one of them, so the router's consumers
+/// read what they read before.
 pub const ROUTER_INTENT_DESIGN: &str = "design";
 pub const ROUTER_INTENT_IMPLEMENTATION: &str = "implementation";
 pub const ROUTER_INTENT_ANALYSIS: &str = "analysis";
@@ -378,8 +378,7 @@ pub const ROUTING_REASONING_NONE: &str = "none_of_these";
 /// What kind of thinking the task's hardest part needs — the effort a task
 /// asks for, asked as a fact about the task and never as an effort level
 /// (a decision is code's: ask-jev-for-the-facts-a-rule-cannot-read…).
-/// Recorded for the reader that will weigh it (the plan scorer); nothing
-/// routes on it yet.
+/// Recorded; nothing routes on it.
 pub const ROUTING_REASONING_QUESTION: &str =
     "What kind of thinking does the hardest part of `task` need?";
 pub const ROUTING_REASONING: [Contrast; 6] = [

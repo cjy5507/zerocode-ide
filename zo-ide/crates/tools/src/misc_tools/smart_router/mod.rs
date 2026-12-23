@@ -17,12 +17,8 @@ mod replay_support;
 mod metadata;
 mod project_rules;
 pub mod jev_summary;
-mod plan_shadow;
-mod plan_control;
-mod plan_usage;
 mod planner;
 mod probe_exec;
-mod probe_gate;
 mod seat_mode;
 mod settings;
 mod shadow_ledger;
@@ -123,13 +119,6 @@ pub use step_effort::{
     step_effort_word, step_effort_word_in, StepEffortWord, StepJudgmentRow, StepSeat,
     JUDGMENT_ROW_KIND, STEP_EFFORT_FILE, STEP_EFFORT_SETTING, STEP_JUDGMENT_DEADLINE,
 };
-pub use plan_shadow::{
-    build_plan_shadow, model_options_for, model_price_for, plan_cohort_for_turn, plan_priors_for, plan_shadow_path,
-    record_plan_shadow, switch_candidates,
-    PlanShadowActual, PlanShadowCandidate, PlanShadowInputs, PlanShadowRow,
-};
-pub use plan_control::{choose_measured_plan, plan_pins_allow, read_plan_receipts, record_plan_receipt, PlanRunReceipt};
-pub use plan_usage::{measure_plan_usage, PlanUsage};
 pub(crate) use settings::live_agent_model_policy;
 pub use settings::{
     agent_tool_mode_from, decision_shadow_mode_from, jev_challenger_mode_from, jev_compaction_mode_from,
@@ -139,17 +128,13 @@ pub use settings::{
     JEV_COMPACTION_SETTING,
     RERANK_SHADOW_SETTING,
     cache_settings_for, cache_settings_from_root, CACHE_ANCHOR_TTL_ENV,
-    smart_deep_tier_models, smart_deep_tier_models_for, smart_setting_defaults,
-    smart_turn_routing_and_inventory_for, smart_turn_routing_for, DeepTierModelsSetting,
-    HostOrchestration, PlanShadowSettings,
-    SmartSettingDefaults, SmartTurnRouting,
+    smart_turn_routing_and_inventory_for, smart_turn_routing_for,
+    HostOrchestration, SmartTurnRouting,
     merged_settings_root,
 };
 pub use turn::{
-    assess_turn_complexity_probed,
-    assess_turn_deterministic, assess_turn_orchestration, assess_turn_probed, decide_host_prelude,
-    turn_has_write_intent, HostPrelude, TurnOrchestrationHint,
-    AssessmentReaders, TurnProbeAssessment,
+    assess_turn, assess_turn_deterministic, assess_turn_orchestration, decide_host_prelude,
+    HostPrelude, TurnOrchestrationHint,
 };
 
 pub(crate) fn agent_task_has_write_intent(description: &str, prompt: &str) -> bool {

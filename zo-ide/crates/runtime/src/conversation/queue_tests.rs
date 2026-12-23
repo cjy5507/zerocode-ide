@@ -5,8 +5,9 @@ use std::time::Duration;
 use futures_util::future::BoxFuture;
 use crate::message_stream::{BlockId, RenderBlock};
 use crate::permission::{PermissionDecision, PermissionError, PermissionPrompter, PermissionRequest};
+use crate::permissions::PermissionMode;
 use super::{ApiClient, ApiRequest, AssistantEvent, AsyncApiClient, ConcurrentDispatchFn,
-    ContentBlock, ConversationRuntime, MessageRole, PermissionMode, PermissionPolicy, RuntimeError,
+    ContentBlock, ConversationRuntime, MessageRole, PermissionPolicy, RuntimeError,
     Session, StaticToolExecutor, TurnSummary, MAX_PARALLEL_SAFE_TOOL_DISPATCHES};
 
 #[derive(Clone)]
@@ -50,7 +51,7 @@ fn run(streaming: bool, names: Vec<&'static str>, dispatch: ConcurrentDispatchFn
     runtime.set_async_api_client(Arc::new(api));
     tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap().block_on(async {
         let (tx, mut rx) = tokio::sync::mpsc::channel(64);
-        let turn = runtime.run_turn_streaming_maybe_deep("inspect files", Vec::new(), tx, Arc::new(Allow));
+        let turn = runtime.run_turn_streaming_to_end("inspect files", Vec::new(), tx, Arc::new(Allow));
         tokio::pin!(turn);
         loop {
             tokio::select! {

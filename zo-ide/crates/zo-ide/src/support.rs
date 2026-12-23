@@ -123,64 +123,6 @@ fn resolve_plugin_path(cwd: &Path, config_home: &Path, value: &str) -> PathBuf {
     }
 }
 
-/// 프롬프트가 실제 코드 변경을 요구하는지(분석/요약 아님) — 파일 경로 언급이
-/// 가장 강한 신호, 아니면 명시적 변경 동사. 포팅: zo-cli `main_dispatch.rs`.
-#[must_use]
-#[allow(clippy::cast_precision_loss)]
-pub fn prompt_is_coding_task(prompt: &str) -> bool {
-    let lower = prompt.to_ascii_lowercase();
-    let file_hits = count_path_mentions(prompt) as f64;
-    file_hits > 0.0 || count_present(&lower, CODING_TASK_MARKERS) > 0
-}
-
-const CODING_TASK_MARKERS: &[&str] = &[
-    "implement",
-    "improve",
-    "improvement",
-    "optimize",
-    "document ",
-    "documentation",
-    "refactor",
-    "rename",
-    "bugfix",
-    "fix the",
-    "fix a ",
-    "fix this",
-    "add support",
-    "add a method",
-    "add an option",
-    "make the test",
-    "failing test",
-    "regression",
-    "def ",
-    "class ",
-    "import ",
-    "src/",
-    "구현",
-    "개선",
-    "문서화",
-    "리팩터",
-    "버그",
-    "함수",
-];
-
-fn count_present(haystack: &str, needles: &[&str]) -> usize {
-    needles
-        .iter()
-        .filter(|needle| haystack.contains(**needle))
-        .count()
-}
-
-fn count_path_mentions(prompt: &str) -> usize {
-    prompt
-        .split_whitespace()
-        .filter(|token| {
-            let trimmed = token.trim_matches(|c: char| !c.is_alphanumeric() && c != '/');
-            trimmed.contains('/') && !trimmed.starts_with("http")
-        })
-        .count()
-}
-
 /// 테스트 전용 잠금 — zo-cli 와 같은 계약: env 락을 cwd 락보다 먼저 잡는다.
 /// 테스트가 환경 변수를 잠깐 바꿀 때 쓰는 가드 — **복원은 Drop 이 한다**.
 ///
@@ -396,18 +338,6 @@ pub(crate) fn test_env_lock() -> std::sync::MutexGuard<'static, ()> {
 pub(crate) fn test_env_ready() {
     #[cfg(test)]
     test_env_mutex();
-}
-
-#[cfg(test)]
-mod tests {
-    use super::prompt_is_coding_task;
-
-    #[test]
-    fn coding_task_predicate_prefers_paths_then_verbs() {
-        assert!(prompt_is_coding_task("fix src/lib.rs please"));
-        assert!(prompt_is_coding_task("Refactor the parser"));
-        assert!(!prompt_is_coding_task("Summarize what this repo does"));
-    }
 }
 
 #[cfg(test)]

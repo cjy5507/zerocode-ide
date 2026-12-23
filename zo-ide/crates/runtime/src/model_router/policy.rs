@@ -306,7 +306,7 @@ impl RouteAutoClassifierMode {
 ///
 /// The TYPE default is `Classic` so an uninjected/default-constructed context
 /// is byte-identical to pre-contract routing; the SETTINGS default is
-/// `Architect` (see `tools::smart_setting_defaults` — absent key ⇒ Architect,
+/// `Architect` (absent key ⇒ Architect,
 /// explicit `"classic"` or `ZO_SMART_POLICY=classic` opts out).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SmartPolicy {
@@ -1458,27 +1458,15 @@ fn auto_selectors_for_request(request: &RouteRequest) -> Vec<RoleSelector> {
 
 /// `true` for the reserved deep reasoning models the Architect contract keeps
 /// on plan/orchestrate/verify duty (and out of ordinary implementation).
-/// Public so the host's edit gate and HUD name the same set the router
+/// Public so the helper launch gate names the same set the router
 /// enforces, instead of re-deriving it from tier heuristics.
 #[must_use]
 pub fn is_reserved_orchestrator_model(model_id: &str) -> bool {
     is_premium_implementation_escalation_model(model_id)
 }
 
-/// Return the default Architect PLAN/VERIFY pool in preference order.
-///
-/// Derived from the catalog rather than a policy-local list: a model is
-/// reserved because the catalog says that is what it is good at.
-#[must_use]
-pub fn default_deep_tier_models() -> Vec<String> {
-    api::orchestration_reserved_models()
-        .iter()
-        .map(|model| (*model).to_string())
-        .collect()
-}
-
-/// The Architect PLAN/VERIFY pool computed from the CONNECTED inventory at
-/// route time: the tier classifier's top band — each provider's most capable
+/// The models fit to check another's work, computed from the CONNECTED
+/// inventory: the tier classifier's top band — each provider's most capable
 /// model when it reaches the Deep tier (see `tiering`) — never a list written
 /// down once, and never a provider's second band while its top is connected.
 ///
@@ -1534,21 +1522,10 @@ pub fn dynamic_deep_tier_models(inventory: &ModelInventory) -> Vec<String> {
         .collect()
 }
 
-/// Whether `model_id` belongs to the configured Architect PLAN/VERIFY pool.
-/// Pool entries are already alias-resolved by the settings reader; resolving
-/// the candidate too preserves the catalog's alias leniency, while the
-/// provider-prefix comparison keeps future Claude short ids usable before a
-/// catalog row ships.
-#[must_use]
-pub fn is_deep_tier_model(model_id: &str, pool: &[String]) -> bool {
-    pool.iter()
-        .any(|configured| deep_tier_model_matches(model_id, configured))
-}
-
 /// Whether `model_id` names the configured model under the routing alias,
 /// family, and provider-prefix rules.
 #[must_use]
-pub fn deep_tier_model_matches(model_id: &str, configured: &str) -> bool {
+pub(super) fn deep_tier_model_matches(model_id: &str, configured: &str) -> bool {
     deep_tier_model_matches_one_way(model_id, configured)
 }
 

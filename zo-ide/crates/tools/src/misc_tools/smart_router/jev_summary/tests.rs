@@ -972,7 +972,7 @@ fn nothing_the_detached_shadow_runs_resolves_a_path_of_its_own() {
 #[test]
 fn a_windows_cost_is_read_from_the_judgment_rate_and_not_the_chat_table() {
     // The two tables are kept apart on purpose: a judgment bills input only
-    // and is never a chat candidate the plan scorer ranks. Asked of the chat
+    // and is never a chat model a route could pick. Asked of the chat
     // table this answered `None` for every seat, and the card drew no cost at
     // all against a price written down since the launch post.
     let rate = api::systemone_rate(api::SYSTEMONE_MODEL).expect("the judgment rate is written down");
@@ -987,7 +987,7 @@ fn a_windows_cost_is_read_from_the_judgment_rate_and_not_the_chat_table() {
     assert_eq!(super::cost_of(1_000_000, "jev-1.13.0"), Some(million));
     assert_eq!(super::cost_of(1_000_000, "jev-2026-09-15"), None);
     assert_eq!(
-        super::super::plan_shadow::model_price_for(api::SYSTEMONE_MODEL),
+        api::model_price(api::SYSTEMONE_MODEL),
         None,
         "the chat table now names the judgment model — say which table costs come from",
     );
@@ -2012,8 +2012,8 @@ fn the_routing_judge_reads_the_current_rubrics_series_and_stands_on_nothing_olde
 /// seat behind its series however the key and its colon are spaced, and a
 /// line that is not such a request — a request spelling a fraction, a label
 /// spelling a newer version, a line torn before its value ends — does not,
-/// at `raised_at`, the one standing reader `acts_here` and
-/// `active_assessments` take. And (round 3, astra R2) a value spelling
+/// at `raised_at`, the one standing reader `active_assessments` takes. And
+/// (round 3, astra R2) a value spelling
 /// `transition`, a transition's key inside an object of the row, or a key
 /// spelled with an escape is read as the parser reads it: the request still
 /// fences, an escaped fall still falls, and a row both asked and a

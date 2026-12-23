@@ -749,8 +749,8 @@ pub fn start_of_day_ms(now_ms: i64, offset_s: i64) -> i64 {
 /// for.
 ///
 /// The System One rate table is read and not the chat one: a judgment call
-/// bills input only and is never a candidate the plan scorer could rank, and
-/// the two are kept apart on purpose (`api::systemone_rate`). Asked of the
+/// bills input only and is never a chat model a route could pick, and the two
+/// are kept apart on purpose (`api::systemone_rate`). Asked of the
 /// chat table this answered `None` for every seat and the card drew no cost at
 /// all, against a price that has been written down since the launch post.
 ///

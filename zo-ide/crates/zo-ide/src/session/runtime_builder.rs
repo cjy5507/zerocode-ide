@@ -215,8 +215,6 @@ pub(crate) fn build_smart_live_client(
     session_id: &str,
     allowed_tools: Option<AllowedToolSet>,
     model: &str,
-    named_effort: Option<api::EffortLevel>,
-    effort_band_ceiling: Option<api::EffortLevel>,
 ) -> Option<Arc<dyn runtime::AsyncApiClient>> {
     let main = runtime.api_client();
     let (provider, auth_route) = turn_client(main, model)?;
@@ -228,8 +226,8 @@ pub(crate) fn build_smart_live_client(
         allowed_tools,
         main.tool_registry(),
         None,
-        named_effort,
-        effort_band_ceiling,
+        None,
+        None,
     );
     Some(Arc::new(client.with_cost_session(session_id)))
 }

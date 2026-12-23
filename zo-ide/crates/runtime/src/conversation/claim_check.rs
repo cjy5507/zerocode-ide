@@ -19,7 +19,7 @@ use zerocode_core::jev::claim::{
 #[cfg(test)]
 use zerocode_core::jev::CLAIM_EVIDENCE_BYTE_CAP;
 
-use super::deep_gate::bash_result_exited_nonzero;
+use super::turn_loop::bash_result_exited_nonzero;
 use super::verified_state::tool_verified_state_events;
 use super::{ContentBlock, ConversationMessage};
 use crate::verified_state::VerifiedStateEvent;

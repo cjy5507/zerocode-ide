@@ -7,10 +7,10 @@
 //! out as output tokens, B reads it as input tokens) and leaves no record
 //! that the edge ever existed. A `sees` edge moves the relay into the
 //! harness: the deliverable travels engine-side (the same contract the
-//! workflow engine's `over`/`{item}` pipe and the deep gate's leg handoffs
-//! already established — "held in the engine rather than your context"), the
-//! parent spends zero output tokens on it, and the edge is durable in the
-//! agent manifest plus observable in the harness-attestation ledger.
+//! workflow engine's `over`/`{item}` pipe already established — "held in
+//! the engine rather than your context"), the parent spends zero output
+//! tokens on it, and the edge is durable in the agent manifest plus
+//! observable in the harness-attestation ledger.
 //!
 //! Deliberately NOT a peer-to-peer channel: a `sees` list is declared by the
 //! ORCHESTRATOR at spawn/steer time, so the "no sibling channel without an

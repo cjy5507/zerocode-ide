@@ -127,7 +127,7 @@ pub enum RetryVerdict {
 pub fn classify_for_retry(error_message: &str, attempt: u32, elapsed: Duration) -> RetryVerdict {
     // Provider clients already spent their own retry budget before returning
     // this wrapper. Re-entering the whole provider ladder here turns one retry
-    // into another six HTTP attempts and defeats verifier failover.
+    // into another six HTTP attempts and delays the handover to another model.
     let normalized = error_message.to_ascii_lowercase();
     if normalized.contains("api failed after ") && normalized.contains(" attempts:") {
         return RetryVerdict::Fail;
@@ -777,10 +777,9 @@ mod tests {
 
     #[tokio::test]
     async fn rate_limit_cap_of_one_absorbs_a_burst_then_hands_over() {
-        // The VERIFY leg's no-cross-candidate policy: one short capacity retry
-        // (so a burst 429 does not degrade verification onto the model that just
-        // wrote the diff) and then the error propagates so the ranked walk can
-        // fall back — instead of the full wall-clock ladder (ten backoffs).
+        // One short capacity retry (a burst 429 is absorbed) and then the error
+        // propagates so the caller can hand over — instead of the full
+        // wall-clock ladder (ten backoffs).
         // Sleeps one real backoff: `rate_limit_backoff(0)` is a deterministic
         // 3.75s (jitter offset is 0 at attempt 0), and the crate's tokio dev
         // features do not include `test-util`, so there is no virtual clock.
@@ -857,8 +856,8 @@ mod tests {
     #[tokio::test]
     async fn rate_limit_cap_leaves_generic_transient_retries_intact() {
         // The cap is capacity-only: a 5xx blip still rides the ordinary bounded
-        // attempt schedule even under the strictest (`Some(0)`) cap, so verifier
-        // failover never turns a transport hiccup into an instant failure.
+        // attempt schedule even under the strictest (`Some(0)`) cap, so a short
+        // cap never turns a transport hiccup into an instant failure.
         let cancel = AtomicBool::new(false);
         let notices = std::cell::Cell::new(0u32);
         let _: Result<(), String> = retry_async(

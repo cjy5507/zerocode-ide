@@ -743,22 +743,23 @@ fn debugging_is_an_implementation_route_for_premium_gating() {
 }
 
 /// A family alias in the tier keeps every release of that family: the day the
-/// head moves to Fable 5.1, a session pinned to Fable 5 is still deep-tier and
-/// still premium-gated. A release-bearing entry stays the release it names.
+/// head moves to Fable 5.1, a session pinned to Fable 5 is still
+/// premium-gated. A release-bearing entry stays the release it names.
 #[test]
 fn a_family_alias_in_the_deep_tier_keeps_every_release_of_the_family() {
-    let fable = vec!["fable".to_string()];
-    for release in ["claude-fable-5", "claude-fable-5-1", "anthropic/claude-fable-5[1m]"] {
-        assert!(is_deep_tier_model(release, &fable), "{release}");
-    }
-    assert!(!is_deep_tier_model("claude-sonnet-5", &fable));
-    // Another generation is not the family head's: Opus 4.8 is not Opus 5.
-    assert!(!is_deep_tier_model("claude-opus-4-8", &["opus".to_string()]));
-    assert!(!is_deep_tier_model("claude-fable-4-5", &fable));
+    use super::policy::deep_tier_model_matches;
 
-    let pinned = vec!["claude-fable-5-1".to_string()];
-    assert!(is_deep_tier_model("claude-fable-5-1", &pinned));
-    assert!(!is_deep_tier_model("claude-fable-5", &pinned), "a release pin is not its family");
+    for release in ["claude-fable-5", "claude-fable-5-1", "anthropic/claude-fable-5[1m]"] {
+        assert!(deep_tier_model_matches(release, "fable"), "{release}");
+    }
+    assert!(!deep_tier_model_matches("claude-sonnet-5", "fable"));
+    // Another generation is not the family head's: Opus 4.8 is not Opus 5.
+    assert!(!deep_tier_model_matches("claude-opus-4-8", "opus"));
+    assert!(!deep_tier_model_matches("claude-fable-4-5", "fable"));
+
+    let pinned = "claude-fable-5-1";
+    assert!(deep_tier_model_matches("claude-fable-5-1", pinned));
+    assert!(!deep_tier_model_matches("claude-fable-5", pinned), "a release pin is not its family");
     // (`claude-fable-5` configured does cover `claude-fable-5-1`: on the wire a
     // point release is indistinguishable from a dated variant of the release,
     // and the tier has always covered those. Only the head-side pin is exact.)
@@ -802,18 +803,15 @@ fn premium_implementation_model_matching_respects_family_boundaries_and_qualifie
     }
 }
 
-/// Reserved membership AND PLAN/VERIFY preference are one fact declared on the
+/// Reserved membership AND its preference order are one fact declared on the
 /// catalog row; policy repeats no list. The order must come from the declared
 /// rank, not from where a row happens to sit in the registry.
 #[test]
-fn default_deep_tier_pool_comes_from_the_catalog_in_rank_order() {
+fn the_reserved_set_comes_from_the_catalog_in_rank_order() {
     assert_eq!(
-        default_deep_tier_models(),
-        vec![
-            api::ANTHROPIC_FABLE_MODEL_ALIAS.to_string(),
-            api::OPENAI_LATEST_MODEL_ALIAS.to_string(),
-        ],
-        "declared rank, not registry layout, decides which model verifies first"
+        api::orchestration_reserved_models(),
+        [api::ANTHROPIC_FABLE_MODEL_ALIAS, api::OPENAI_LATEST_MODEL_ALIAS],
+        "declared rank, not registry layout, decides the order"
     );
     assert!(is_reserved_orchestrator_model(
         api::ANTHROPIC_FABLE_MODEL_ALIAS
@@ -824,16 +822,16 @@ fn default_deep_tier_pool_comes_from_the_catalog_in_rank_order() {
 }
 
 #[test]
-fn configured_deep_tier_pool_replaces_default_membership() {
-    let defaults = default_deep_tier_models();
-    assert!(is_deep_tier_model("fable", &defaults));
-    assert!(is_deep_tier_model("sol", &defaults));
-    assert!(!is_deep_tier_model("gpt-5.6-terra", &defaults));
+fn a_deep_tier_name_is_matched_by_its_aliases_and_provider_prefix() {
+    use super::policy::deep_tier_model_matches;
 
-    let custom = vec!["claude-opus-5".to_string()];
-    assert!(is_deep_tier_model("opus-5", &custom));
-    assert!(is_deep_tier_model("anthropic/claude-opus-5[1m]", &custom));
-    assert!(!is_deep_tier_model("claude-fable-5-1", &custom));
+    assert!(is_reserved_orchestrator_model("fable"));
+    assert!(is_reserved_orchestrator_model("sol"));
+    assert!(!is_reserved_orchestrator_model("gpt-5.6-terra"));
+
+    assert!(deep_tier_model_matches("opus-5", "claude-opus-5"));
+    assert!(deep_tier_model_matches("anthropic/claude-opus-5[1m]", "claude-opus-5"));
+    assert!(!deep_tier_model_matches("claude-fable-5-1", "claude-opus-5"));
 }
 
 #[test]

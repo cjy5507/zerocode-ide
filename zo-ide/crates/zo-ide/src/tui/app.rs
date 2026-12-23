@@ -873,7 +873,7 @@ struct Ui {
     reporter: Option<HookReporter>,
     model: String,
     /// The model actually on the wire when it is not `model` — a
-    /// refusal or quota fallback, a deep-gate leg — with the footer's word for
+    /// refusal or quota fallback — with the footer's word for
     /// why. Set by `RenderBlock::WireModel`; cleared when a request goes out
     /// on the session model again, or when the person picks a model.
     wire: Option<super::wire_model::Badge>,
@@ -9340,7 +9340,7 @@ impl App {
         let mut subagent_watcher_open = true;
         let route_fact = &mut self.route_fact;
         // Whatever the previous turn last published is seen now, so this
-        // turn's first `changed()` is its own opening fact, not a stale word.
+        // turn's first `changed()` is its own fact, not a stale word.
         let _ = route_fact.borrow_and_update();
         let mut route_fact_open = true;
         let active_effort = &mut self.active_effort;

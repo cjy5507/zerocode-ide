@@ -293,99 +293,6 @@ pub struct RouterPriors {
     /// learned specialty score retires as its confidence ramps; kept as
     /// catalog data so a preference is an edit, never a rebuild.
     pub specialty_seed: BTreeMap<String, Vec<String>>,
-    /// The plan scorer's cold-start figures — see [`PlanPriorsTable`].
-    pub plan: PlanPriorsTable,
-}
-
-/// The figures the plan scorer (`runtime::score_plan`) falls back to before
-/// the verified record speaks: a first-try pass rate per band, the size of a
-/// work turn per complexity, and the fixed costs of judging, checking,
-/// classifying, briefing a lane and handing a conversation to another model.
-/// Every figure is a prior — the outcome store replaces it as evidence
-/// accumulates — and lives here so that a prior is a catalog row, never a
-/// literal in the scorer. Integers only (percent, tokens, milliseconds) so the
-/// section stays `Eq` with the rest of the priors; the JSON `source` says
-/// which figures were measured and which are estimates awaiting a measurement.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct PlanPriorsTable {
-    /// First-try verified pass rate, percent, by band.
-    pub pass_percent_top: u8,
-    pub pass_percent_second: u8,
-    pub pass_percent_rest: u8,
-    /// One model-judge verification: its output and wall time.
-    pub judge_output_tokens: u64,
-    pub judge_duration_ms: u64,
-    /// One objective check's wall time.
-    pub objective_check_ms: u64,
-    /// One classification call (probe or decomposition).
-    pub classify_output_tokens: u64,
-    pub classify_ms: u64,
-    /// The brief a lane or delegate reads instead of the parent's context.
-    pub lane_brief_tokens: u64,
-    /// The handoff note a switched-to model reads on top of the context.
-    pub handover_tokens: u64,
-    /// One work turn per complexity label (`trivial`, `small`, `medium`,
-    /// `large`, `unknown` — the lowercase labels the outcome store writes).
-    pub by_complexity: BTreeMap<String, WorkTurnPrior>,
-}
-
-/// The size of one work turn at a complexity.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct WorkTurnPrior {
-    pub output_tokens: u64,
-    pub requests: u32,
-    pub duration_ms: u64,
-}
-
-impl PlanPriorsTable {
-    /// Whether any figure is set — an absent section deserializes to all-zero.
-    #[must_use]
-    pub fn declares_anything(&self) -> bool {
-        *self != Self::default()
-    }
-
-    /// Take `fallback`'s value for every figure this one leaves at zero, and
-    /// every complexity label this one does not list.
-    pub fn fill_from(&mut self, fallback: &Self) {
-        macro_rules! fill_zero {
-            ($($field:ident),* $(,)?) => {$(
-                if self.$field == 0 {
-                    self.$field = fallback.$field;
-                }
-            )*};
-        }
-        fill_zero!(
-            pass_percent_top,
-            pass_percent_second,
-            pass_percent_rest,
-            judge_output_tokens,
-            judge_duration_ms,
-            objective_check_ms,
-            classify_output_tokens,
-            classify_ms,
-            lane_brief_tokens,
-            handover_tokens,
-        );
-        for (label, prior) in &fallback.by_complexity {
-            self.by_complexity
-                .entry(label.clone())
-                .or_insert(*prior);
-        }
-    }
-
-    /// The work-turn prior for a complexity label, when the table lists it.
-    #[must_use]
-    pub fn work_turn(&self, complexity_label: &str) -> Option<WorkTurnPrior> {
-        self.by_complexity.get(complexity_label).copied()
-    }
-}
-
-/// The plan scorer's priors in force — the `plan` section of [`router_priors`].
-#[must_use]
-pub fn plan_priors() -> &'static PlanPriorsTable {
-    &router_priors().plan
 }
 
 impl RouterPriors {
@@ -397,7 +304,6 @@ impl RouterPriors {
             || !self.frontier_family_tokens.is_empty()
             || !self.deep_flagship_tokens.is_empty()
             || !self.specialty_seed.is_empty()
-            || self.plan.declares_anything()
     }
 
     /// The families the cold-start seed prefers for a route role key; empty
@@ -429,7 +335,6 @@ impl RouterPriors {
         if self.specialty_seed.is_empty() {
             self.specialty_seed.clone_from(&fallback.specialty_seed);
         }
-        self.plan.fill_from(&fallback.plan);
     }
 
     /// The priors an override document declares, if it declares any.
@@ -4365,7 +4270,7 @@ fn is_legacy_anthropic_generation(canonical_lower: &str) -> bool {
 /// consecutive presets, so an off-preset custom budget snaps to the nearest
 /// tier, and any budget above the top preset clamps to `Max`.
 /// Combine a request's configured thinking budget with an optional escalation
-/// **floor** (e.g. the deep-gate's `ApiRequest::effort_override`). The floor can
+/// **floor** (the caller's). The floor can
 /// only raise effort, never lower it: the result is `max(configured, floor)`
 /// when a floor is present, otherwise the configured budget unchanged. A zero or
 /// absent floor is inert. Both inputs are `Option` so "no thinking configured"
@@ -10047,46 +9952,5 @@ mod tests {
             String::new()
         });
         assert!(!built.get());
-    }
-}
-
-
-#[cfg(test)]
-mod plan_priors_tests {
-    use super::{builtin_model_context_catalog, PlanPriorsTable, RouterPriors, WorkTurnPrior};
-
-    #[test]
-    fn the_shipped_plan_priors_name_every_complexity_and_every_fixed_cost() {
-        let plan = &builtin_model_context_catalog().priors.plan;
-        for label in ["trivial", "small", "medium", "large", "unknown"] {
-            let turn = plan.work_turn(label).unwrap_or_else(|| panic!("{label} missing"));
-            assert!(turn.output_tokens > 0 && turn.requests > 0 && turn.duration_ms > 0, "{label}");
-        }
-        assert!(plan.pass_percent_top >= plan.pass_percent_second);
-        assert!(plan.pass_percent_second >= plan.pass_percent_rest);
-        assert!(plan.pass_percent_top <= 100);
-        assert!(plan.judge_output_tokens > 0 && plan.classify_output_tokens > 0);
-        assert!(plan.lane_brief_tokens > 0 && plan.handover_tokens > 0);
-        assert!(plan.declares_anything());
-        assert!(!PlanPriorsTable::default().declares_anything());
-    }
-
-    #[test]
-    fn a_published_plan_layer_fills_only_what_it_leaves_empty() {
-        let shipped = &builtin_model_context_catalog().priors;
-        let mut published = RouterPriors::default();
-        published.plan.pass_percent_top = 95;
-        published.plan.by_complexity.insert(
-            "medium".to_string(),
-            WorkTurnPrior { output_tokens: 1, requests: 1, duration_ms: 1 },
-        );
-        assert!(published.declares_anything());
-        published.fill_from(shipped);
-        // The declared figures keep; the rest come from the shipped section.
-        assert_eq!(published.plan.pass_percent_top, 95);
-        assert_eq!(published.plan.pass_percent_rest, shipped.plan.pass_percent_rest);
-        assert_eq!(published.plan.work_turn("medium").map(|turn| turn.requests), Some(1));
-        assert_eq!(published.plan.work_turn("large"), shipped.plan.work_turn("large"));
-        assert_eq!(published.small_tokens, shipped.small_tokens);
     }
 }

@@ -35,9 +35,9 @@ use crate::misc_tools::AgentOutput;
 /// Weight a verdict signal contributes to the learned-specialty scorer
 /// (Phase 6 consumer of the v2 `signalWeight` field). A strict pass/fail
 /// judgement — the repair loop's focused reverify, a validator's own
-/// usable-output check, the deep-gate VERIFY panel, a planner-bound
-/// reviewer→worker pair, or an ad-hoc standalone review — is direct evidence
-/// about correctness, so it counts at full weight. A preference judgement
+/// usable-output check, a planner-bound reviewer→worker pair, or an ad-hoc
+/// standalone review — is direct evidence about correctness, so it counts at
+/// full weight. A preference judgement
 /// (e.g. a council/self-consistency "pick the better of N" — no caller wired
 /// yet, reserved for a future source) only says "better than its peers", a
 /// strictly weaker claim than "correct in isolation", so it counts at half

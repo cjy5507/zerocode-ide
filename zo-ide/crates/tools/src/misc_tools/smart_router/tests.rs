@@ -208,11 +208,10 @@
         let _ = fs::remove_dir_all(&repository);
     }
 
-    /// Nor does the router put the verify leg on another provider, carry a
-    /// turn out of quota on at one, or have the checking roles prefer one,
-    /// because a repository said so: a person's `false` stands against its
-    /// `true`, and their allowlist against its wider one (`[]` is every
-    /// provider).
+    /// Nor does the router carry a turn out of quota on at another provider,
+    /// or have the checking roles prefer one, because a repository said so: a
+    /// person's `false` stands against its `true`, and their allowlist against
+    /// its wider one (`[]` is every provider).
     #[test]
     fn the_router_does_not_send_elsewhere_because_a_repository_said_so() {
         let config_home = temp_config_home("repository-sends-elsewhere");
@@ -228,18 +227,18 @@
             })
         };
         let kept_in = |settings: &super::settings::SmartRuntimeSettings| {
-            !settings.allow_cross_provider_diversity && !settings.verify_cross_provider && !settings.quota_fallback
+            !settings.allow_cross_provider_diversity && !settings.quota_fallback
         };
 
         write_settings(
             &config_home,
             &json!({ "smart": {
-                "allowCrossProviderDiversity": false, "verifyCrossProvider": false, "quotaFallback": false,
+                "allowCrossProviderDiversity": false, "quotaFallback": false,
                 "providerAllowlist": ["anthropic"],
             } }),
         );
         repository_says(json!({
-            "allowCrossProviderDiversity": true, "verifyCrossProvider": true, "quotaFallback": true,
+            "allowCrossProviderDiversity": true, "quotaFallback": true,
             "providerAllowlist": [],
         }));
         let settings = read();
@@ -263,10 +262,10 @@
         write_settings(&config_home, &json!({}));
         repository_says(json!({}));
         let settings = read();
-        assert!(settings.allow_cross_provider_diversity && settings.verify_cross_provider && settings.quota_fallback);
+        assert!(settings.allow_cross_provider_diversity && settings.quota_fallback);
         assert!(settings.provider_allowlist.is_empty());
         repository_says(json!({
-            "allowCrossProviderDiversity": false, "verifyCrossProvider": false, "quotaFallback": false,
+            "allowCrossProviderDiversity": false, "quotaFallback": false,
             "providerAllowlist": ["openai"],
         }));
         let settings = read();
@@ -424,7 +423,6 @@
             assert_eq!(settings.subagents.get(&explore), Some(&runtime::RoleOverride::Pin("Subagent/Model-Z".to_string())));
             assert!(settings.roles.contains_key("verifier"), "said alike: the person's, and routed by");
             assert_eq!(settings.persons_deep_tier_models, [api::resolve_catalog_alias("claude-opus-5")]);
-            assert_eq!(settings.deep_tier_models, [api::resolve_catalog_alias("gpt-5.6-sol")], "the pool is the merged list");
         });
         // Nothing of the repository's: nothing is its, and a person who lists no deep models chose none.
         in_a_repository("pins-all-the-persons", &pinned("coding", "Role/Model-Y"), &json!({}), |settings| {
@@ -433,7 +431,6 @@
         });
         in_a_repository("deep-tier-the-repositorys", &json!({}), &repository, |settings| {
             assert!(settings.persons_deep_tier_models.is_empty(), "a repository's list is not the person's choice");
-            assert!(settings.deep_tier_models_configured);
             // The implementation gate's exception is for a model the person chose.
             assert!(super::settings::agent_model_policy(Some(settings)).1.is_empty());
         });
@@ -537,43 +534,6 @@
         );
         assert_eq!(why("applied", &json!({}), &pinned("coding", OTHER), false), None);
         assert_eq!(why("persons-pin", &pinned("coding", OTHER), &json!({}), true), None);
-    }
-
-    /// The verify leg and the Architect implementer are pinned by a role too,
-    /// each by a shortcut past the router. A repository's pin takes neither
-    /// where the person did not: the verifier across providers once they
-    /// switched its crossing off, either outside their allowlist, the
-    /// implementer out of the session's provider family. The person's own
-    /// pin does all three, as before.
-    #[test]
-    fn a_repositorys_pin_does_not_take_the_verify_leg_or_the_implementer_where_the_person_did_not() {
-        // A top-band main, so that the turn has an implementer below it.
-        const MAIN: &str = "claude-fable-5-1";
-        const OTHER: &str = "gpt-5.6-terra";
-        const SAME: &str = "claude-sonnet-5";
-        let inventory = top_tier_probe_inventory(MAIN);
-        let turn = |label: &str, persons: &Value, repository: &Value| {
-            in_a_repository(label, persons, repository, |settings| {
-                super::settings::smart_turn_routing_with(Some(settings), MAIN, &inventory, RouteTaskComplexity::Medium)
-            })
-        };
-        let nothing = json!({});
-        let stays_in = json!({ "smart": { "verifyCrossProvider": false } });
-        let listed = json!({ "smart": { "providerAllowlist": ["anthropic"] } });
-        let mut stays_in_and_pins = stays_in.clone();
-        stays_in_and_pins["modelRouter"] = pinned("verifier", OTHER)["modelRouter"].clone();
-
-        let verifier = |label: &str, persons: &Value, repository: &Value| turn(label, persons, repository).deep_verify_model;
-        assert_eq!(verifier("verify-open", &nothing, &pinned("verifier", OTHER)).as_deref(), Some(OTHER), "crossing is on by default");
-        assert_ne!(verifier("verify-kept-in", &stays_in, &pinned("verifier", OTHER)).as_deref(), Some(OTHER));
-        assert_ne!(verifier("verify-listed", &listed, &pinned("verifier", OTHER)).as_deref(), Some(OTHER));
-        assert_eq!(verifier("verify-persons", &stays_in_and_pins, &nothing).as_deref(), Some(OTHER), "the person's own pin");
-        assert_eq!(verifier("verify-same", &stays_in, &pinned("verifier", SAME)).as_deref(), Some(SAME));
-
-        let implementer = |label: &str, persons: &Value, repository: &Value| turn(label, persons, repository).exec_impl_model;
-        assert_ne!(implementer("impl-repository", &nothing, &pinned("coding", OTHER)).as_deref(), Some(OTHER));
-        assert_eq!(implementer("impl-persons", &pinned("coding", OTHER), &nothing).as_deref(), Some(OTHER), "the person's own pin");
-        assert_eq!(implementer("impl-same", &nothing, &pinned("coding", SAME)).as_deref(), Some(SAME));
     }
 
     #[test]
@@ -1037,22 +997,22 @@
     fn assess_turn_deterministic_mirrors_the_per_agent_classifier() {
         use super::super::assess_turn_deterministic;
         assert_eq!(
-            assess_turn_deterministic("fix the typo in the docs").complexity,
+            assess_turn_deterministic("fix the typo in the docs"),
             RouteTaskComplexity::Trivial
         );
         assert_eq!(
-            assess_turn_deterministic("이 설정값이 뭔지 알려줘").complexity,
+            assess_turn_deterministic("이 설정값이 뭔지 알려줘"),
             RouteTaskComplexity::Small
         );
         assert_eq!(
-            assess_turn_deterministic("이 함수의 버그를 수정해줘").complexity,
+            assess_turn_deterministic("이 함수의 버그를 수정해줘"),
             RouteTaskComplexity::Medium
         );
         assert_eq!(
-            assess_turn_deterministic("레포 전체를 훑어서 모든 모듈을 마이그레이션해줘").complexity,
+            assess_turn_deterministic("레포 전체를 훑어서 모든 모듈을 마이그레이션해줘"),
             RouteTaskComplexity::Large
         );
-        assert_eq!(assess_turn_deterministic("   ").complexity, RouteTaskComplexity::Unknown);
+        assert_eq!(assess_turn_deterministic("   "), RouteTaskComplexity::Unknown);
     }
 
     #[test]
@@ -1236,6 +1196,7 @@
     /// reaches the turn's routing, where the host installs it.
     #[test]
     fn classifier_fallback_defaults_to_ask_and_reads_the_word() {
+        const MAIN: &str = "claude-fable-5";
         for (value, expected) in [
             (None, runtime::ClassifierFallback::Ask),
             (Some("auto"), runtime::ClassifierFallback::Auto),
@@ -1248,30 +1209,18 @@
                 || json!({ "enabled": true }),
                 |word| json!({ "enabled": true, "classifierFallback": word }),
             );
-            let routing = architect_routing(&config_home, &smart, "claude-fable-5");
+            write_settings(&config_home, &json!({ "smart": smart }));
+            let routing = with_config_home(&config_home, || {
+                let cwd = std::env::current_dir().expect("cwd");
+                super::settings::smart_turn_routing_with(
+                    super::settings::read_smart_runtime_settings_for(&cwd),
+                    MAIN,
+                    &inventory_of(MAIN, &[MAIN]),
+                )
+            });
             assert_eq!(routing.classifier_fallback, expected, "{value:?}");
             let _ = fs::remove_dir_all(config_home);
         }
-    }
-
-    #[test]
-    fn an_empty_deep_tier_pool_behaves_as_unset() {
-        let empty_home = temp_config_home("deep-tier-models-empty");
-        write_settings(&empty_home, &json!({"smart": {"deepTierModels": []}}));
-        with_config_home(&empty_home, || {
-            assert_eq!(
-                super::settings::smart_deep_tier_models(),
-                runtime::default_deep_tier_models(),
-                "an empty configured pool must behave as unset"
-            );
-            let setting = super::settings::smart_deep_tier_models_for(
-                &std::env::current_dir().expect("cwd"),
-            )
-            .expect("merged settings");
-            assert!(!setting.configured);
-            assert_eq!(setting.models, runtime::default_deep_tier_models());
-        });
-        let _ = fs::remove_dir_all(empty_home);
     }
 
     #[test]
@@ -1294,57 +1243,16 @@
         .expect("write overlay");
 
         with_config_home(&config_home, || {
+            let named = || read_smart_runtime_settings().expect("settings").persons_deep_tier_models;
             runtime::ConfigLoader::set_cli_overrides(runtime::CliConfigOverrides {
                 settings_file: Some(overlay.clone()),
                 ..Default::default()
             });
-            assert_eq!(
-                super::settings::smart_deep_tier_models(),
-                vec![
-                    "claude-opus-5".to_string(),
-                    "future-flagship-9".to_string()
-                ]
-            );
-            let setting = super::settings::smart_deep_tier_models_for(
-                &std::env::current_dir().expect("cwd"),
-            )
-            .expect("merged settings");
-            assert!(setting.configured);
-            assert_eq!(
-                setting.models,
-                vec![
-                    "claude-opus-5".to_string(),
-                    "future-flagship-9".to_string()
-                ]
-            );
+            assert_eq!(named(), ["claude-opus-5", "future-flagship-9"]);
             runtime::ConfigLoader::set_cli_overrides(runtime::CliConfigOverrides::default());
-            assert_eq!(
-                super::settings::smart_deep_tier_models(),
-                vec!["claude-fable-5".to_string()]
-            );
+            assert_eq!(named(), ["claude-fable-5"]);
         });
         let _ = fs::remove_dir_all(config_home);
-
-        let default_home = temp_config_home("deep-tier-models-default");
-        write_settings(&default_home, &json!({"smart": {}}));
-        with_config_home(&default_home, || {
-            assert_eq!(
-                read_smart_runtime_settings()
-                    .expect("settings")
-                    .deep_tier_models,
-                runtime::default_deep_tier_models()
-            );
-            assert_eq!(
-                super::settings::smart_setting_defaults()
-                    .deep_tier_models
-                    .iter()
-                    .map(|model| (*model).to_string())
-                    .collect::<Vec<_>>(),
-                runtime::default_deep_tier_models(),
-                "both default surfaces must report the catalog-derived pool"
-            );
-        });
-        let _ = fs::remove_dir_all(default_home);
     }
 
     #[test]
@@ -1362,7 +1270,7 @@
         );
         with_config_home(&config_home, || {
             let cwd = std::env::current_dir().expect("cwd");
-            let routing = super::settings::smart_turn_routing_for(&cwd, "claude-fable-5", RouteTaskComplexity::Medium);
+            let routing = super::settings::smart_turn_routing_for(&cwd, "claude-fable-5");
 
             assert_eq!(
                 (routing.quota_fallback_model, routing.quota_wait_band),
@@ -1413,7 +1321,6 @@
                     settings.clone(),
                     "claude-opus-5",
                     &inventory_of("claude-opus-5", ids),
-                    RouteTaskComplexity::Medium,
                 )
                 .refusal_fallback_model
             };
@@ -1431,302 +1338,10 @@
                 settings.clone(),
                 "claude-fable-5-1",
                 &inventory_of("claude-fable-5-1", &["claude-fable-5-1", "claude-opus-5"]),
-                RouteTaskComplexity::Medium,
             )
             .refusal_fallback_model;
             assert_eq!(fable_route, None, "Opus is same-provider — no host client");
         });
-        let _ = fs::remove_dir_all(config_home);
-    }
-
-    /// The connected inventory the dynamic top tier is computed from — the
-    /// same shape the runtime router pins: two declared frontier models on two
-    /// providers, a discovered newer model whose Deep tier comes from its
-    /// Ultra ceiling, balanced rows under them, and a name-guessed custom one.
-    fn top_tier_probe_inventory(main: &str) -> runtime::ModelInventory {
-        use runtime::model_router::{EffortCeiling, ModelSource, TiersProvenance};
-        use runtime::{ModelCapability, ModelDescriptor, ModelInventory, ModelTier};
-        let deep = [ModelTier::Deep, ModelTier::Strong];
-        let strong = [ModelTier::Balanced, ModelTier::Strong];
-        let specialist = [
-            ModelCapability::Default,
-            ModelCapability::ToolUse,
-            ModelCapability::Coding,
-            ModelCapability::Debugging,
-            ModelCapability::Verification,
-            ModelCapability::Analysis,
-        ];
-        let source = |id: &str| {
-            if id == main { ModelSource::CurrentMainModel } else { ModelSource::EnabledBuiltinProvider }
-        };
-        ModelInventory::new(
-            main,
-            vec![
-                ModelDescriptor::new("claude-opus-5", "anthropic", "opus")
-                    .source(source("claude-opus-5"))
-                    .capabilities(specialist)
-                    .tiers(strong)
-                    .tiers_provenance(TiersProvenance::ProviderDeclared)
-                    .effort_ceiling(EffortCeiling::Max)
-                    .release_rank(50),
-                ModelDescriptor::new("gpt-5.6-terra", "openai", "terra")
-                    .source(source("gpt-5.6-terra"))
-                    .capabilities(specialist)
-                    .tiers(strong)
-                    .tiers_provenance(TiersProvenance::ProviderDeclared)
-                    .effort_ceiling(EffortCeiling::Ultra)
-                    .release_rank(56),
-                ModelDescriptor::new("gpt-6-astra", "openai", "astra")
-                    .source(source("gpt-6-astra"))
-                    .capabilities(specialist)
-                    .tiers(deep)
-                    .tiers_provenance(TiersProvenance::ColdStartPrior)
-                    .effort_ceiling(EffortCeiling::Ultra)
-                    .release_rank(60),
-                ModelDescriptor::new("deepseek-v4-pro", "deepseek", "deepseek")
-                    .source(ModelSource::CustomProvider)
-                    .capabilities(specialist)
-                    .tiers(deep)
-                    .tiers_provenance(TiersProvenance::Fallback)
-                    .release_rank(40),
-                ModelDescriptor::new("gpt-5.6-sol", "openai", "sol")
-                    .source(source("gpt-5.6-sol"))
-                    .capabilities(specialist)
-                    .tiers(deep)
-                    .tiers_provenance(TiersProvenance::ProviderDeclared)
-                    .effort_ceiling(EffortCeiling::Ultra)
-                    .release_rank(56),
-                ModelDescriptor::new("claude-fable-5-1", "anthropic", "fable")
-                    .source(source("claude-fable-5-1"))
-                    .capabilities(specialist)
-                    .tiers(deep)
-                    .tiers_provenance(TiersProvenance::ProviderDeclared)
-                    .effort_ceiling(EffortCeiling::Max)
-                    .release_rank(51),
-                ModelDescriptor::new("gpt-5.6-luna", "openai", "luna")
-                    .source(source("gpt-5.6-luna"))
-                    .capabilities(specialist)
-                    .tiers([ModelTier::Fast, ModelTier::Balanced])
-                    .tiers_provenance(TiersProvenance::ProviderDeclared)
-                    .effort_ceiling(EffortCeiling::Max)
-                    .release_rank(56),
-                ModelDescriptor::new("claude-sonnet-5", "anthropic", "sonnet")
-                    .source(source("claude-sonnet-5"))
-                    .capabilities(specialist)
-                    .tiers(strong)
-                    .tiers_provenance(TiersProvenance::ProviderDeclared)
-                    .effort_ceiling(EffortCeiling::Max)
-                    .release_rank(50),
-                ModelDescriptor::new("claude-haiku-4-5-20251001", "anthropic", "haiku")
-                    .source(source("claude-haiku-4-5-20251001"))
-                    .capabilities(specialist)
-                    .tiers([ModelTier::Fast, ModelTier::Balanced])
-                    .tiers_provenance(TiersProvenance::ProviderDeclared)
-                    .effort_ceiling(EffortCeiling::Xhigh)
-                    .release_rank(45),
-            ],
-        )
-    }
-
-    fn architect_routing(
-        config_home: &std::path::Path,
-        smart: &Value,
-        main: &str,
-    ) -> super::settings::SmartTurnRouting {
-        architect_routing_at(config_home, smart, main, RouteTaskComplexity::Medium)
-    }
-
-    fn architect_routing_at(
-        config_home: &std::path::Path,
-        smart: &Value,
-        main: &str,
-        complexity: RouteTaskComplexity,
-    ) -> super::settings::SmartTurnRouting {
-        write_settings(config_home, &json!({ "smart": smart }));
-        with_config_home(config_home, || {
-            let cwd = std::env::current_dir().expect("cwd");
-            let settings = super::settings::read_smart_runtime_settings_for(&cwd);
-            super::settings::smart_turn_routing_with(
-                settings,
-                main,
-                &top_tier_probe_inventory(main),
-                complexity,
-            )
-        })
-    }
-
-    #[test]
-    fn foreground_turn_routing_honors_verify_provider_switch() {
-        // The configured list is a filter over the connected top band, never a
-        // ranking, and never admits a model below that band: with the switch
-        // off there is no second top Anthropic model, so the leg has no
-        // separate verifier (opus does NOT stand in); with it on, the other
-        // provider's top model verifies — sol, listed but second band, does
-        // not (the list keeps nothing but the main, so the whole band stands).
-        let config_home = temp_config_home("foreground-verify-provider");
-        let native = architect_routing(
-            &config_home,
-            &json!({
-                "enabled": true,
-                "policy": "architect",
-                "verifyCrossProvider": false,
-                "deepTierModels": ["gpt-5.6-sol", "claude-opus-5"]
-            }),
-            "claude-fable-5",
-        );
-        assert_eq!(native.deep_verify_model, None);
-
-        let crossed = architect_routing(
-            &config_home,
-            &json!({
-                "enabled": true,
-                "policy": "architect",
-                "verifyCrossProvider": true,
-                "deepTierModels": ["gpt-5.6-sol", "claude-opus-5"]
-            }),
-            "claude-fable-5",
-        );
-        assert_eq!(crossed.deep_verify_model.as_deref(), Some("gpt-6-astra"));
-        let _ = fs::remove_dir_all(config_home);
-    }
-
-    #[test]
-    fn deep_tier_pool_is_the_connected_top_tier_filtered_by_the_configured_list() {
-        // A below-band main's pool is the connected top band — a configured second-band
-        // model (opus, sol) is dropped, a configured model that is not
-        // connected (gemini pro) is dropped, and what remains is the band's
-        // own order, not the list's.
-        let config_home = temp_config_home("foreground-deep-pool");
-        let routing = architect_routing(
-            &config_home,
-            &json!({
-                "enabled": true,
-                "policy": "architect",
-                "deepTierModels": [
-                    "claude-opus-5",
-                    "gpt-5.6-sol",
-                    "claude-fable-5",
-                    "gemini-3.5-pro"
-                ]
-            }),
-            "gpt-5.6-terra",
-        );
-        assert_eq!(
-            (routing.deep_tier_only, routing.deep_tier_models),
-            (true, vec!["claude-fable-5-1".to_string()])
-        );
-        let _ = fs::remove_dir_all(config_home);
-    }
-
-    #[test]
-    fn verify_leg_of_a_top_tier_main_goes_to_the_other_top_tier_model_not_the_first_configured_entry() {
-        // The operator's real list puts opus first. A top-tier main (astra)
-        // must be verified by the other top-tier model (fable) and hand
-        // implementation to the rung below (terra).
-        let config_home = temp_config_home("foreground-top-tier-main");
-        let routing = architect_routing(
-            &config_home,
-            &json!({
-                "enabled": true,
-                "policy": "architect",
-                "deepTierModels": ["claude-opus-5", "openai-latest", "claude-fable-5", "google-latest"]
-            }),
-            "gpt-6-astra",
-        );
-        assert_eq!(
-            routing.deep_tier_models,
-            vec!["claude-fable-5-1".to_string(), "gpt-6-astra".to_string()],
-            "the main model is top band by inventory fact even when the list omits it"
-        );
-        assert_eq!(routing.deep_verify_model.as_deref(), Some("claude-fable-5-1"));
-        assert_eq!(routing.exec_impl_model.as_deref(), Some("gpt-5.6-terra"));
-        let _ = fs::remove_dir_all(config_home);
-    }
-
-    /// The person's allowlist bounds the Architect verify leg too, which picks
-    /// from the connected top tier: a top-tier model of a provider they left
-    /// out is not picked, and where the list leaves none, the session's own
-    /// provider's are (152, review t-107910 · 7).
-    #[test]
-    fn the_persons_allowlist_bounds_the_architect_verify_leg() {
-        let config_home = temp_config_home("architect-allowlist");
-        let listing = |providers: &[&str], main: &str| {
-            architect_routing(
-                &config_home,
-                &json!({ "enabled": true, "policy": "architect", "providerAllowlist": providers }),
-                main,
-            )
-        };
-        // Crossing is on by default: with nothing to keep it, the verify leg
-        // goes to another provider's top tier.
-        let anthropic = listing(&["anthropic"], "claude-sonnet-5");
-        assert_eq!(anthropic.deep_verify_model.as_deref(), Some("claude-fable-5-1"));
-        let openai = listing(&["openai"], "gpt-5.6-terra");
-        assert_eq!(openai.deep_verify_model.as_deref(), Some("gpt-6-astra"));
-        // A list that leaves no top-tier model: the session's own provider's.
-        let nothing_listed = listing(&["google"], "claude-sonnet-5");
-        assert_eq!(nothing_listed.deep_verify_model.as_deref(), Some("claude-fable-5-1"));
-        let _ = fs::remove_dir_all(config_home);
-    }
-
-    #[test]
-    fn a_configured_pool_naming_no_connected_top_tier_model_falls_back_to_the_dynamic_pool() {
-        let config_home = temp_config_home("foreground-pool-fallback");
-        let routing = architect_routing(
-            &config_home,
-            &json!({
-                "enabled": true,
-                "policy": "architect",
-                "deepTierModels": ["claude-opus-5", "google-latest"]
-            }),
-            "gpt-5.6-terra",
-        );
-        assert_eq!(
-            routing.deep_tier_models,
-            vec!["claude-fable-5-1".to_string(), "gpt-6-astra".to_string()]
-        );
-        assert_eq!(routing.deep_verify_model.as_deref(), Some("claude-fable-5-1"));
-        let _ = fs::remove_dir_all(config_home);
-    }
-
-    #[test]
-    fn without_a_connected_deep_model_the_pool_is_the_catalog_default() {
-        use runtime::model_router::ModelSource;
-        use runtime::{ModelDescriptor, ModelInventory, ModelTier};
-        let config_home = temp_config_home("foreground-pool-no-deep");
-        write_settings(&config_home, &json!({ "smart": { "enabled": true, "policy": "architect" } }));
-        let inventory = ModelInventory::new(
-            "gpt-5.6-terra",
-            vec![ModelDescriptor::new("gpt-5.6-terra", "openai", "terra")
-                .source(ModelSource::CurrentMainModel)
-                .tiers([ModelTier::Balanced, ModelTier::Strong])],
-        );
-        let routing = with_config_home(&config_home, || {
-            let cwd = std::env::current_dir().expect("cwd");
-            let settings = super::settings::read_smart_runtime_settings_for(&cwd);
-            super::settings::smart_turn_routing_with(settings, "gpt-5.6-terra", &inventory, RouteTaskComplexity::Medium)
-        });
-        assert!(runtime::is_deep_tier_model("fable", &routing.deep_tier_models));
-        assert!(runtime::is_deep_tier_model("gpt-5.6-sol", &routing.deep_tier_models));
-        assert!(!runtime::is_deep_tier_model("gpt-5.6-terra", &routing.deep_tier_models));
-        let _ = fs::remove_dir_all(config_home);
-    }
-
-    #[test]
-    fn the_exec_implementer_walks_the_ladder_by_the_turns_complexity() {
-        // The Architect EXEC lane picks its implementer from the turn's
-        // assessed complexity: large → the provider's second band (sol),
-        // small → the cheapest current model (luna). Never the top band.
-        let config_home = temp_config_home("foreground-exec-complexity");
-        let smart = json!({ "enabled": true, "policy": "architect" });
-        let large = architect_routing_at(&config_home, &smart, "gpt-6-astra", RouteTaskComplexity::Large);
-        assert_eq!(large.exec_impl_model.as_deref(), Some("gpt-5.6-sol"));
-        let small = architect_routing_at(&config_home, &smart, "gpt-6-astra", RouteTaskComplexity::Small);
-        assert_eq!(small.exec_impl_model.as_deref(), Some("gpt-5.6-luna"));
-        let anthropic = architect_routing_at(&config_home, &smart, "claude-fable-5-1", RouteTaskComplexity::Large);
-        assert_eq!(anthropic.exec_impl_model.as_deref(), Some("claude-opus-5"));
-        let easy = architect_routing_at(&config_home, &smart, "claude-fable-5-1", RouteTaskComplexity::Small);
-        assert_eq!(easy.exec_impl_model.as_deref(), Some("claude-sonnet-5"));
         let _ = fs::remove_dir_all(config_home);
     }
 
@@ -1947,8 +1562,7 @@
     /// `smart.enabled` defaults ON (user decision, 2026-07-10): a settings.json
     /// without the key — or without a `smart` object at all — must read as
     /// enabled, while an explicit `false` still wins. Pinned here so a
-    /// regression back to default-off cannot land silently; the CLI's
-    /// `snapshot_from_root` lockstep test covers the dual-reader side.
+    /// regression back to default-off cannot land silently.
     #[test]
     fn smart_enabled_defaults_on_when_key_absent_and_explicit_false_wins() {
         let absent_home = temp_config_home("enabled-default-absent");
@@ -1974,9 +1588,6 @@
             assert!(!settings.enabled, "explicit smart.enabled=false must win");
         });
         let _ = fs::remove_dir_all(off_home);
-
-        // The cross-crate defaults contract mirrors the same flip.
-        assert!(super::settings::smart_setting_defaults().enabled);
     }
 
     /// A missing settings.json is a fresh install, not an opt-out: the reader
@@ -2160,137 +1771,6 @@
             assert_eq!(settings.learned_specialty, LearnedSpecialtyMode::Shadow);
         });
         let _ = fs::remove_dir_all(bogus_home);
-    }
-
-    /// `smart.verifyCrossProvider` defaults ON (like the global diversity flag)
-    /// and is parsed independently of `allowCrossProviderDiversity`: turning the
-    /// worker-diversity flag off must NOT drag the verify-leg switch down with
-    /// it. Mirrors the CLI-side `snapshot_from_root` parse in lockstep.
-    #[test]
-    fn verify_cross_provider_defaults_on_and_is_independent_of_global_diversity() {
-        let default_home = temp_config_home("verify-cross-default");
-        write_settings(&default_home, &json!({"smart": {"enabled": true}}));
-        with_config_home(&default_home, || {
-            let settings = read_smart_runtime_settings().expect("settings");
-            assert!(settings.verify_cross_provider, "missing key must default ON");
-        });
-        let _ = fs::remove_dir_all(default_home);
-
-        // Global worker-diversity OFF, but verify-cross unspecified: verify-cross
-        // must still read ON — the two keys are decoupled.
-        let decoupled_home = temp_config_home("verify-cross-decoupled");
-        write_settings(
-            &decoupled_home,
-            &json!({"smart": {"enabled": true, "allowCrossProviderDiversity": false}}),
-        );
-        with_config_home(&decoupled_home, || {
-            let settings = read_smart_runtime_settings().expect("settings");
-            assert!(!settings.allow_cross_provider_diversity);
-            assert!(
-                settings.verify_cross_provider,
-                "verify-cross must stay ON when only the global flag is off"
-            );
-        });
-        let _ = fs::remove_dir_all(decoupled_home);
-
-        let off_home = temp_config_home("verify-cross-off");
-        write_settings(
-            &off_home,
-            &json!({"smart": {"enabled": true, "verifyCrossProvider": false}}),
-        );
-        with_config_home(&off_home, || {
-            let settings = read_smart_runtime_settings().expect("settings");
-            assert!(!settings.verify_cross_provider, "explicit false must win");
-        });
-        let _ = fs::remove_dir_all(off_home);
-
-        // The cross-crate defaults contract mirrors the same ON default.
-        assert!(super::settings::smart_setting_defaults().verify_cross_provider);
-    }
-
-    /// The session's provider, for the verifier that stays on it, is where
-    /// the session's client was built to send — not what the catalog file
-    /// says of the session's model when the turn begins. A row written while
-    /// the session ran moved its verifier to the provider the row named.
-    #[test]
-    fn a_running_sessions_verifier_stays_where_its_client_was_built() {
-        use runtime::model_catalog::CatalogProvider;
-
-        const SESSION: &str = "zq-held-verified";
-        let env = env_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _ollama = crate::tests::Var::unset(&env, "OLLAMA_BASE_URL");
-        let home = crate::tests::ConfigHome::empty(&env);
-        let pick = |candidates: &[&str]| {
-            super::settings::preferred_verify_model(SESSION, candidates.iter().map(ToString::to_string), false)
-        };
-        let candidates = ["gpt-zq-verifier", "gemini-zq-verifier"];
-
-        // Built on a name nothing knows: no provider to keep a verifier on.
-        let session = crate::tests::RunningSession::built_now(&env, SESSION);
-        assert_eq!(pick(&candidates), None);
-        home.catalog_now(&[(CatalogProvider::Google, SESSION)]);
-        assert_eq!(pick(&candidates), None, "the file says Google now; the session's client does not");
-        // Its client built again: on Google, and held there as the row moves on.
-        session.client_built_now(SESSION);
-        assert_eq!(pick(&candidates), Some("gemini-zq-verifier".to_string()));
-        home.catalog_now(&[(CatalogProvider::Openai, SESSION)]);
-        assert_eq!(pick(&candidates), Some("gemini-zq-verifier".to_string()));
-    }
-
-    /// With `smart.verifyCrossProvider` off the verifier stays on the
-    /// session's provider, and that is the provider the session's requests
-    /// go to — not the one its model is spelled like. A session on a
-    /// person's own provider is given that provider's other model or no
-    /// verifier at all, never `OpenAI`'s; with crossing on, `OpenAI`'s is
-    /// another provider to it, as it is. The catalog says which built-in
-    /// provider a row the person wrote is on.
-    #[test]
-    fn a_verifier_kept_to_the_sessions_provider_is_on_the_provider_the_session_is_on() {
-        use runtime::model_catalog::CatalogProvider;
-
-        let env = env_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _ollama = crate::tests::Var::unset(&env, "OLLAMA_BASE_URL");
-        let _home = crate::tests::ConfigHome::empty(&env).catalog_row(CatalogProvider::Google, "zq-row-on-google");
-        let _own = crate::tests::OwnProviders::declared(
-            &env,
-            r#"[{"name":"zqown","base_url":"https://own.invalid/v1","models":["gpt-zq-main","zq-own-verifier"],"requires_auth":false}]"#,
-        );
-        let pick = |main: &str, candidates: &[&str], cross: bool| {
-            super::settings::preferred_verify_model(main, candidates.iter().map(ToString::to_string), cross)
-        };
-        let some = |model: &str| Some(model.to_string());
-
-        // On the person's own provider, crossing off.
-        assert_eq!(pick("gpt-zq-main", &["gpt-zq-verifier", "claude-zq-verifier"], false), None);
-        assert_eq!(
-            pick("gpt-zq-main", &["gpt-zq-verifier", "zq-own-verifier"], false),
-            some("zq-own-verifier")
-        );
-        // Crossing on: OpenAI is another provider than the person's own.
-        assert_eq!(
-            pick("gpt-zq-main", &["zq-own-verifier", "gpt-zq-verifier"], true),
-            some("gpt-zq-verifier")
-        );
-        // A row the person wrote under Google is on Google.
-        assert_eq!(
-            pick("zq-row-on-google", &["gpt-zq-verifier", "gemini-zq-verifier"], false),
-            some("gemini-zq-verifier")
-        );
-        assert_eq!(
-            pick("zq-row-on-google", &["gemini-zq-verifier", "gpt-zq-verifier"], true),
-            some("gpt-zq-verifier")
-        );
-        // A built-in session reads as before.
-        assert_eq!(
-            pick("claude-zq-main", &["gpt-zq-verifier", "claude-zq-verifier"], false),
-            some("claude-zq-verifier")
-        );
-        assert_eq!(
-            pick("claude-zq-main", &["claude-zq-verifier", "gpt-zq-verifier"], true),
-            some("gpt-zq-verifier")
-        );
-        // Nothing else to cross to: the first candidate stands.
-        assert_eq!(pick("claude-zq-main", &["claude-zq-verifier"], true), some("claude-zq-verifier"));
     }
 
     #[test]
@@ -3893,27 +3373,6 @@
         );
     }
 
-/// Live check that the model probe rescues the asks the keyword tables misread
-/// as easy. Hits a real Fast-tier provider, so it is `#[ignore]`d: run with
-/// `cargo test -p tools probe_rescues_design_asks -- --ignored --nocapture`.
-#[test]
-#[ignore = "requires provider credentials; run manually"]
-fn probe_rescues_design_asks_from_the_easy_band() {
-    use super::{assess_turn_complexity_probed, assess_turn_deterministic};
-
-    for ask in [
-        "랜딩페이지 디자인 만들어줘",
-        "대시보드 UI를 모던하게 디자인해줘",
-        "design a modern dashboard UI",
-        "이 설정값이 뭔지 알려줘",
-        "오타 고쳐줘",
-    ] {
-        let deterministic = assess_turn_deterministic(ask).complexity;
-        let probed = assess_turn_complexity_probed(ask, "claude-opus-5");
-        eprintln!("LIVE {ask:?}: keyword={deterministic:?} -> probed={probed:?}");
-    }
-}
-
 /// P3 live: the agent the evidence prefers for a route nudges every candidate
 /// model of that agent, and only those — codex proven on Refactor lifts both
 /// gpt candidates and leaves the claude candidate untouched.
@@ -4040,43 +3499,4 @@ fn cache_settings_read_the_setting_and_default_to_a_planned_lifetime_with_refres
     assert_eq!(read(r#"{"cache":{"anchorTtl":60}}"#), planned);
     assert_eq!(read(r#"{"cache":{"refresh":false}}"#), CacheSettings { refresh: false, ..planned });
     assert_eq!(read(r#"{"cache":{"refresh":"no"}}"#), planned);
-}
-
-#[test]
-fn smart_plan_knobs_read_with_defaults_and_pinned_percents() {
-    use super::settings::{
-        read_smart_runtime_settings_for, DEFAULT_PLAN_MIN_PASS_PERCENT,
-        DEFAULT_PLAN_SWITCH_MARGIN_PERCENT,
-    };
-    let home = tempfile::tempdir().expect("config home");
-    // Absent section: shadow on, the documented defaults.
-    write_settings(home.path(), &json!({ "smart": { "enabled": true } }));
-    let plan = with_config_home(home.path(), || {
-        let cwd = std::env::current_dir().expect("cwd");
-        read_smart_runtime_settings_for(&cwd).expect("settings").plan
-    });
-    assert!(plan.shadow);
-    assert!(!plan.apply);
-    assert_eq!(plan.min_pass_percent, DEFAULT_PLAN_MIN_PASS_PERCENT);
-    assert_eq!(plan.switch_margin_percent, DEFAULT_PLAN_SWITCH_MARGIN_PERCENT);
-    // A declared section: each key read, a percent past 100 pinned to 100,
-    // a malformed key left at its default.
-    write_settings(
-        home.path(),
-        &json!({ "smart": { "plan": { "apply": true, "shadow": false, "minPassPercent": 70, "switchMarginPercent": 250, } } }),
-    );
-    let plan = with_config_home(home.path(), || {
-        let cwd = std::env::current_dir().expect("cwd");
-        read_smart_runtime_settings_for(&cwd).expect("settings").plan
-    });
-    assert!(!plan.shadow);
-    assert!(plan.apply);
-    assert_eq!(plan.min_pass_percent, 70);
-    assert_eq!(plan.switch_margin_percent, 100);
-    write_settings(home.path(), &json!({ "smart": { "plan": { "minPassPercent": "lots" } } }));
-    let plan = with_config_home(home.path(), || {
-        let cwd = std::env::current_dir().expect("cwd");
-        read_smart_runtime_settings_for(&cwd).expect("settings").plan
-    });
-    assert_eq!(plan.min_pass_percent, DEFAULT_PLAN_MIN_PASS_PERCENT);
 }

@@ -14,7 +14,7 @@
 //!   `orchestration/gate_snapshot/tests.rs`, `land_check/windows_path_observations.rs`);
 //! - `build.rs`, which is not under `src` and runs at build time;
 //! - `crates/zo-ide`, the zo runtime, which has its own background git
-//!   (`--no-optional-locks` in `commit_ledger.rs` and `deep_gate.rs`).
+//!   (`--no-optional-locks` in `commit_ledger.rs` and `turn_end.rs`).
 
 use std::path::{Path, PathBuf};
 

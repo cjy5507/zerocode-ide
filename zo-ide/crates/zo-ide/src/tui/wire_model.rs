@@ -3,7 +3,7 @@
 //! The runtime announces which model every request goes out on and why
 //! (`RenderBlock::WireModel`). While that is not the session's configured
 //! model — a Fable safety-classifier refusal retried on the Opus head, a quota
-//! fallback on another provider, a deep-gate leg on its own model — the footer
+//! fallback on another provider — the footer
 //! shows the model actually on the wire and one warn-tinted word for the
 //! reason. A request back on the session model clears it. The transcript's
 //! `System` row already explains each swap; this is the standing word.
@@ -31,8 +31,6 @@ pub const fn label(source: WireModelSource) -> Option<&'static str> {
         WireModelSource::NoAnswerFallback => Some("no-answer fallback"),
         WireModelSource::OverloadDemotion => Some("overload fallback"),
         WireModelSource::Escalation => Some("escalated"),
-        WireModelSource::DeepVerify => Some("deep verify"),
-        WireModelSource::ExecImplementer => Some("implementer"),
     }
 }
 

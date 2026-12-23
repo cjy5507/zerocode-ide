@@ -244,41 +244,11 @@ impl ProbeAssessment {
     }
 }
 
-/// Whether a fused route assessment is still table-only or carries a probe
-/// verdict that cleared the confidence gate.
-///
-/// This is deliberately explicit provenance rather than something consumers
-/// reconstruct from the fused values: an agreeing probe and a discarded probe
-/// can produce identical values but have different authority to lower effort.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum RouteAssessmentProvenance {
-    #[default]
-    Deterministic,
-    TrustedProbe,
-}
-
-/// What fusion did with a probe, for audit notes and outcome attribution.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProbeFusionEffect {
-    /// Probe agreed with (or was ignored in favor of) the deterministic verdict.
-    Unchanged,
-    /// Probe moved complexity up one band (or supplied it for `Unknown`).
-    RaisedComplexity,
-    /// Probe moved complexity down one band.
-    LoweredComplexity,
-}
-
-/// Fused verdict plus the effect that produced it.
+/// The deterministic verdict with a probe fused over it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProbeFusion {
     pub complexity: RouteTaskComplexity,
     pub risk: RouteTaskRisk,
-    /// The caller-supplied intent fallback, replaced by the probe's read only
-    /// above the confidence gate. Turn routing supplies a neutral `Other`
-    /// fallback so only a trusted probe can arm intent-driven behavior.
-    pub intent: RouteTaskIntent,
-    pub effect: ProbeFusionEffect,
-    pub provenance: RouteAssessmentProvenance,
 }
 
 const fn complexity_rank(complexity: RouteTaskComplexity) -> Option<i8> {
@@ -325,27 +295,17 @@ const fn risk_rank(risk: RouteTaskRisk) -> Option<i8> {
 /// deterministic keyword tables stay the floor. Risk gates hard safety
 /// behavior downstream (exploration gates, diversity), so it is never
 /// lowered on a model's say-so.
-///
-/// Intent: the caller-supplied value is the fallback. A probe that clears the
-/// confidence gate replaces it verbatim, including with `Other`; below the
-/// gate the fallback survives unchanged. Turn routing always supplies `Other`.
 #[must_use]
 pub fn fuse_probe_assessment(
     deterministic_complexity: RouteTaskComplexity,
     deterministic_risk: RouteTaskRisk,
-    deterministic_intent: RouteTaskIntent,
     probe: &ProbeAssessment,
 ) -> ProbeFusion {
     let mut fusion = ProbeFusion {
         complexity: deterministic_complexity,
         risk: deterministic_risk,
-        intent: deterministic_intent,
-        effect: ProbeFusionEffect::Unchanged,
-        provenance: RouteAssessmentProvenance::Deterministic,
     };
     if !matches!(probe.confidence, RouteConfidence::Low) {
-        fusion.provenance = RouteAssessmentProvenance::TrustedProbe;
-        fusion.intent = probe.intent;
         if let Some(probe_risk) = risk_rank(probe.risk) {
             if risk_rank(deterministic_risk).is_none_or(|current| probe_risk > current) {
                 fusion.risk = probe.risk;
@@ -366,7 +326,6 @@ fn fuse_complexity(
     };
     let Some(current) = complexity_rank(deterministic) else {
         fusion.complexity = probe.complexity;
-        fusion.effect = ProbeFusionEffect::RaisedComplexity;
         return fusion;
     };
     let step = (probe_rank - current).signum();
@@ -377,11 +336,6 @@ fn fuse_complexity(
     };
     if allowed {
         fusion.complexity = complexity_from_rank(current + step);
-        fusion.effect = if step > 0 {
-            ProbeFusionEffect::RaisedComplexity
-        } else {
-            ProbeFusionEffect::LoweredComplexity
-        };
     }
     fusion
 }
@@ -490,24 +444,14 @@ mod tests {
         ProbeAssessment { complexity, risk, confidence, intent: RouteTaskIntent::Other }
     }
 
-    const fn probe_with_intent(
-        complexity: RouteTaskComplexity,
-        confidence: RouteConfidence,
-        intent: RouteTaskIntent,
-    ) -> ProbeAssessment {
-        ProbeAssessment { complexity, risk: RouteTaskRisk::Low, confidence, intent }
-    }
-
     #[test]
     fn high_confidence_probe_moves_one_band_not_more() {
         let fusion = fuse_probe_assessment(
             RouteTaskComplexity::Small,
             RouteTaskRisk::Low,
-            RouteTaskIntent::Other,
             &probe(RouteTaskComplexity::Large, RouteTaskRisk::Low, RouteConfidence::High),
         );
         assert_eq!(fusion.complexity, RouteTaskComplexity::Medium);
-        assert_eq!(fusion.effect, ProbeFusionEffect::RaisedComplexity);
     }
 
     #[test]
@@ -515,18 +459,15 @@ mod tests {
         let up = fuse_probe_assessment(
             RouteTaskComplexity::Small,
             RouteTaskRisk::Low,
-            RouteTaskIntent::Other,
             &probe(RouteTaskComplexity::Medium, RouteTaskRisk::Low, RouteConfidence::Medium),
         );
         assert_eq!(up.complexity, RouteTaskComplexity::Medium);
         let down = fuse_probe_assessment(
             RouteTaskComplexity::Large,
             RouteTaskRisk::Low,
-            RouteTaskIntent::Other,
             &probe(RouteTaskComplexity::Small, RouteTaskRisk::Low, RouteConfidence::Medium),
         );
         assert_eq!(down.complexity, RouteTaskComplexity::Large);
-        assert_eq!(down.effect, ProbeFusionEffect::Unchanged);
     }
 
     #[test]
@@ -534,17 +475,10 @@ mod tests {
         let fusion = fuse_probe_assessment(
             RouteTaskComplexity::Small,
             RouteTaskRisk::Low,
-            RouteTaskIntent::Design,
             &probe(RouteTaskComplexity::Large, RouteTaskRisk::Critical, RouteConfidence::Low),
         );
         assert_eq!(fusion.complexity, RouteTaskComplexity::Small);
         assert_eq!(fusion.risk, RouteTaskRisk::Low);
-        assert_eq!(fusion.intent, RouteTaskIntent::Design);
-        assert_eq!(fusion.effect, ProbeFusionEffect::Unchanged);
-        assert_eq!(
-            fusion.provenance,
-            RouteAssessmentProvenance::Deterministic
-        );
     }
 
     #[test]
@@ -552,12 +486,10 @@ mod tests {
         let fusion = fuse_probe_assessment(
             RouteTaskComplexity::Unknown,
             RouteTaskRisk::Unknown,
-            RouteTaskIntent::Other,
             &probe(RouteTaskComplexity::Large, RouteTaskRisk::Medium, RouteConfidence::High),
         );
         assert_eq!(fusion.complexity, RouteTaskComplexity::Large);
         assert_eq!(fusion.risk, RouteTaskRisk::Medium);
-        assert_eq!(fusion.effect, ProbeFusionEffect::RaisedComplexity);
     }
 
     #[test]
@@ -565,14 +497,12 @@ mod tests {
         let fusion = fuse_probe_assessment(
             RouteTaskComplexity::Medium,
             RouteTaskRisk::High,
-            RouteTaskIntent::Other,
             &probe(RouteTaskComplexity::Medium, RouteTaskRisk::Low, RouteConfidence::High),
         );
         assert_eq!(fusion.risk, RouteTaskRisk::High);
         let raised = fuse_probe_assessment(
             RouteTaskComplexity::Medium,
             RouteTaskRisk::Low,
-            RouteTaskIntent::Other,
             &probe(RouteTaskComplexity::Medium, RouteTaskRisk::High, RouteConfidence::Medium),
         );
         assert_eq!(raised.risk, RouteTaskRisk::High);
@@ -622,39 +552,6 @@ mod tests {
             assert_eq!(parsed.intent, RouteTaskIntent::Other);
             assert_eq!(parsed.complexity, RouteTaskComplexity::Medium);
         }
-    }
-
-    #[test]
-    fn fusion_replaces_seeded_intent_only_above_the_confidence_gate() {
-        for confidence in [RouteConfidence::Medium, RouteConfidence::High] {
-            let fusion = fuse_probe_assessment(
-                RouteTaskComplexity::Small,
-                RouteTaskRisk::Low,
-                RouteTaskIntent::Implementation,
-                &probe_with_intent(RouteTaskComplexity::Small, confidence, RouteTaskIntent::Design),
-            );
-            assert_eq!(fusion.intent, RouteTaskIntent::Design, "{confidence:?}");
-            assert_eq!(
-                fusion.provenance,
-                RouteAssessmentProvenance::TrustedProbe,
-                "{confidence:?}"
-            );
-        }
-        let discarded = fuse_probe_assessment(
-            RouteTaskComplexity::Small,
-            RouteTaskRisk::Low,
-            RouteTaskIntent::Implementation,
-            &probe_with_intent(
-                RouteTaskComplexity::Small,
-                RouteConfidence::Low,
-                RouteTaskIntent::Design,
-            ),
-        );
-        assert_eq!(
-            discarded.intent,
-            RouteTaskIntent::Implementation,
-            "a low-confidence probe must preserve the deterministic fallback"
-        );
     }
 
     #[test]

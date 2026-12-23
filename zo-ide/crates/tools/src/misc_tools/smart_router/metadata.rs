@@ -105,12 +105,7 @@ pub(super) fn apply_probe_to_metadata(
     if matches!(probe.confidence, RouteConfidence::Low) {
         return false;
     }
-    let fusion = runtime::fuse_probe_assessment(
-        metadata.complexity,
-        metadata.risk,
-        runtime::RouteTaskIntent::Other,
-        &probe,
-    );
+    let fusion = runtime::fuse_probe_assessment(metadata.complexity, metadata.risk, &probe);
     metadata.signals.push(RouteSignal::new(
         RouteSignalSource::SelfAssessment,
         "probe",
@@ -265,10 +260,7 @@ fn has_dependent_multi_target_scope(haystack: &str) -> bool {
     target_count >= 4 || (names_multiple_targets && dependent)
 }
 
-/// The implementation-verb table that promotes a task to `Medium`. Extracted
-/// so [`task_complexity_verb_matched`] can answer "did a VERB put this turn in
-/// the Medium band, or only its LENGTH?" without a second, drifting copy of
-/// the list.
+/// The implementation-verb table that promotes a task to `Medium`.
 fn haystack_has_complexity_verb(haystack: &str) -> bool {
     contains_any(
         haystack,
@@ -279,9 +271,7 @@ fn haystack_has_complexity_verb(haystack: &str) -> bool {
     )
 }
 
-/// The exact haystack [`classify_task_metadata`] classifies. Single definition
-/// so a sibling question about the same task ([`task_complexity_verb_matched`])
-/// is asked of the same text, in the same normalization.
+/// The exact haystack [`classify_task_metadata`] classifies.
 fn metadata_haystack(input: &TaskMetadataInput<'_>) -> String {
     format!(
         "{} {} {}",
@@ -289,20 +279,6 @@ fn metadata_haystack(input: &TaskMetadataInput<'_>) -> String {
         input.description.to_ascii_lowercase(),
         input.prompt.to_ascii_lowercase(),
     )
-}
-
-/// Whether an implementation VERB (not the long-brief length rule) is what put
-/// this task in the `Medium` complexity band.
-///
-/// `complexity_from_haystack` collapses two very different Mediums into one
-/// value: "fix the auth module" (a verb matched) and an 800+ character brief
-/// with no verb at all (length-only promotion — where a long design brief
-/// lands). The probe gate wants to tell them apart, and the complexity value
-/// alone cannot. Deliberately a sibling rather than a new return type:
-/// `complexity_from_haystack`'s signature has many consumers and none of them
-/// need this.
-pub(super) fn task_complexity_verb_matched(input: &TaskMetadataInput<'_>) -> bool {
-    haystack_has_complexity_verb(&metadata_haystack(input))
 }
 
 fn complexity_from_haystack(

@@ -2,20 +2,18 @@
 //!
 //! The table and its matcher live in `crates/model-prices` at the top of this
 //! repository, next to the window that has read it since 2026-09-05. zo does
-//! not carry a second copy: the plan scorer and the window's token scanners
-//! have to agree about what a turn cost, and two tables would be two answers
-//! (`docs/design/zo-autonomous-routing-review-20260915.md` §4.2).
+//! not carry a second copy: the cost it records and the window's token scanners have to
+//! agree about what a turn cost, and two tables would be two answers.
 //!
-//! The catalog is the reason this sits in `api` rather than in the scorer:
-//! the ids the scorer ranks are catalog ids, and the catalog is this crate's.
+//! It sits in `api` because the ids it is asked about are catalog ids, and the
+//! catalog is this crate's.
 
 pub use model_prices::{CivilDate, Price as ModelPrice, SystemOneRate};
 
 /// The list price of a model id, USD per million tokens, or `None` when no row
 /// names it.
 ///
-/// `None` means "nobody wrote this rate down", never "free" — an unpriced
-/// candidate ranks last in the scorer rather than cheapest.
+/// `None` means "nobody wrote this rate down", never "free".
 #[must_use]
 pub fn model_price(id: &str) -> Option<ModelPrice> {
     model_prices::price(id)
@@ -23,8 +21,7 @@ pub fn model_price(id: &str) -> Option<ModelPrice> {
 
 /// The list price of a System One model — a typed judgment endpoint, billed
 /// input only — or `None` when no row names it. Kept apart from
-/// [`model_price`]: a judgment call is never a chat candidate the plan scorer
-/// could rank.
+/// [`model_price`]: no conversation runs on a judgment model.
 #[must_use]
 pub fn systemone_rate(id: &str) -> Option<SystemOneRate> {
     model_prices::systemone_rate(id)

@@ -41,7 +41,7 @@ const ROUTE_DEBUG_ENV: &str = "ZO_ROUTE_DEBUG";
 ///
 /// All of these are `attest_failed`, never `attest_declined`: reaching this
 /// file already means a gate decided the probe was worth running (the decline
-/// gates live in `turn.rs`), so anything that goes wrong from here is a real
+/// gate lives in `apply.rs`), so anything that goes wrong from here is a real
 /// failure and must escalate as one.
 ///
 /// The counter is the load-bearing surface. `ZO_ROUTE_DEBUG` is off by
@@ -77,8 +77,8 @@ enum ProbeCallOutcome {
 /// route tax are the same on both; what differs is where the verdict goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ProbeUse {
-    /// The turn's own probe: its verdict routes, and the attestation counter
-    /// that answers "did a probe verdict route a turn" says so.
+    /// A spawn's own probe: its verdict routes, and the attestation counter
+    /// that answers "did a probe verdict route a spawn" says so.
     Routing,
     /// The decision shadow's control sample: the same call made once more
     /// after an active turn, for a ledger row the judge compares
@@ -99,35 +99,22 @@ impl ProbeUse {
 }
 
 /// What one batch's routing admits (t-6346): whether the chat probe may run
-/// for its tasks, and whether anything reads the verdict. The routing seat's
-/// judgment needs neither to be asked — its own mode decides that — but an
-/// acting seat routes only where something reads what it said.
+/// for its tasks. The routing seat's judgment needs no admission to be asked —
+/// its own mode decides that.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Admitted {
-    /// The chat probe may run: the turn's gate table admits the task and a
-    /// reader is armed, or the person's classifier word probes a spawn. A
-    /// task it may not run for keeps the keyword tables' verdict wherever the
-    /// judgment does not act.
-    pub(super) probe: bool,
-    /// Something reads the verdict: a spawn's model always does, a turn's is
-    /// read by an armed verify leg or exec contract. With no reader an acting
-    /// seat records instead — a verdict nobody reads is not worth holding
-    /// the first request for.
-    pub(super) read: bool,
     /// The person's classifier word is the one under which the chat probe is
-    /// called (`probed`). Not the same as `probe`: under that word a turn's
-    /// gate may still decline this task, and the control sample of an acting
-    /// seat runs the probe for it all the same — that row is what the seat's
-    /// judgment is compared with. Under any other word nobody is asked the
-    /// chat probe's question, for a route or for a row.
-    pub(super) word_probes: bool,
+    /// called (`probed`). Under any other word nobody is asked its question,
+    /// for a route or for the control sample's row, and a task keeps the
+    /// keyword tables' verdict wherever the judgment does not act.
+    probe: bool,
 }
 
 impl Admitted {
-    /// A spawn's: its model reads the verdict; the probe runs under the
-    /// person's probing classifier word alone.
+    /// A spawn's: the probe runs under the person's probing classifier word
+    /// alone.
     pub(super) const fn spawn(probe: bool) -> Self {
-        Self { probe, read: true, word_probes: probe }
+        Self { probe }
     }
 }
 
@@ -381,14 +368,14 @@ fn parked_ms_for(kind: api::ProviderKind) -> u64 {
 /// own provider whose `providers` row names no `fast_model`, a name the
 /// catalog does not know, a provider whose catalog lists no fast tier.
 ///
-/// The probe carries the person's words (a turn's) or a helper's task (a
-/// spawn's). Until v1.1.146 its model was the router's Fast-role pick over
-/// every connected provider, so on a machine that also held another
-/// provider's login those words left for that provider's account. Measured on
-/// v1.1.144 and v1.1.145: a turn of a `fable` session, and a helper's task in
-/// a `sonnet` session and in one on a person's own provider, went to OpenAI's
-/// fast model first. What is connected beside the session's provider is not
-/// read at all: the callers build no model list for the probe.
+/// The probe carries a helper's task. Until v1.1.146 its model was the
+/// router's Fast-role pick over every connected provider, so on a machine
+/// that also held another provider's login those words left for that
+/// provider's account. Measured on v1.1.144 and v1.1.145: a turn of a `fable`
+/// session, and a helper's task in a `sonnet` session and in one on a
+/// person's own provider, went to OpenAI's fast model first. What is
+/// connected beside the session's provider is not read at all: the callers
+/// build no model list for the probe.
 ///
 /// A session spelled `<provider key>/<id>` with one of the model catalog's
 /// own keys is on the provider that key names, whatever the id reads as, and
@@ -402,16 +389,13 @@ fn probe_model(parent_model: &str) -> Option<String> {
 }
 
 /// Whether the probe has a model to ask for a session on `parent_model`
-/// ([`probe_model`]): the turn's gate asks before it admits the probe, so a
-/// session with none is told as a decline and builds nothing.
-pub(super) fn probe_has_a_model(parent_model: &str) -> bool {
+/// ([`probe_model`]).
+fn probe_has_a_model(parent_model: &str) -> bool {
     probe_model(parent_model).is_some()
 }
 
 /// Every task that lost its probe to a session with no fast tier of its own:
-/// one slot each saying so. Unlike [`fail_misses`] it attests a decline — the
-/// turn's gate has usually said so already and no task reaches here; a
-/// spawn's has no gate of its own.
+/// one slot each saying so. Unlike [`fail_misses`] it attests a decline.
 fn skip_misses(slots: &mut [Option<ProbeSlot>], misses: &[(usize, u64)], road: ProbeUse) {
     for (index, fingerprint) in misses {
         if road == ProbeUse::Routing {
@@ -441,30 +425,7 @@ pub(super) fn route_probe_assessment(
     attempt: &str,
     admitted: Admitted,
 ) -> Option<ProbeAssessment> {
-    route_probe_assessment_judged(parent_model, description, prompt, facts, attempt, admitted)
-        .map(|probed| probed.assessment)
-}
-
-/// One task's verdict and who gave it: the active decision shadow (Jev's
-/// typed judgment) or the chat probe it fell back to.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) struct ProbedTask {
-    pub(super) assessment: ProbeAssessment,
-    /// The typed judgment answered; the chat probe never ran for it.
-    pub(super) judged: bool,
-}
-
-/// [`route_probe_assessment`] with the seat that answered kept beside the
-/// verdict — the status row's word for a judged turn (t-5872).
-pub(super) fn route_probe_assessment_judged(
-    parent_model: &str,
-    description: &str,
-    prompt: &str,
-    facts: runtime::RoutingFacts,
-    attempt: &str,
-    admitted: Admitted,
-) -> Option<ProbedTask> {
-    probe_and_shadow_judged(
+    probe_and_shadow(
         parent_model,
         &[(description, prompt)],
         &[facts],
@@ -508,6 +469,13 @@ pub(super) fn route_probe_assessments(
 /// rather than detached — the one seam a test holds to await the shadow it
 /// fired, and to give it a shorter wall. On the active road the batch handed
 /// back is the control sample's, when the batch drew one.
+///
+/// Two roads (t-6346). An acting seat is asked first, every unique task at
+/// once under its short wall; the chat probe then runs only for the tasks it
+/// abstained or failed on, and only where `admitted.probe` lets it. Everywhere
+/// else the probe routes as its own gate allows and the judgment records,
+/// detached — asked about every task the batch names, the ones the probe was
+/// not asked about included.
 pub(super) fn probe_and_shadow(
     parent_model: &str,
     tasks: &[(&str, &str)],
@@ -516,33 +484,6 @@ pub(super) fn probe_and_shadow(
     shadow_deadline: Duration,
     admitted: Admitted,
 ) -> (Vec<Option<ProbeAssessment>>, Option<tokio::task::JoinHandle<()>>) {
-    let (probed, shadow) =
-        probe_and_shadow_judged(parent_model, tasks, facts, attempt, shadow_deadline, admitted);
-    (
-        probed
-            .into_iter()
-            .map(|task| task.map(|task| task.assessment))
-            .collect(),
-        shadow,
-    )
-}
-
-/// [`probe_and_shadow`] with each verdict's seat kept ([`ProbedTask`]).
-///
-/// Two roads (t-6346). An acting seat whose verdict something reads is asked
-/// first, every unique task at once under its short wall; the chat probe
-/// then runs only for the tasks it abstained or failed on, and only where
-/// `admitted.probe` lets it. Everywhere else the probe routes as its own gate
-/// allows and the judgment records, detached — asked about every task the
-/// batch names, the ones the probe was not asked about included.
-fn probe_and_shadow_judged(
-    parent_model: &str,
-    tasks: &[(&str, &str)],
-    facts: &[runtime::RoutingFacts],
-    attempt: &str,
-    shadow_deadline: Duration,
-    admitted: Admitted,
-) -> (Vec<Option<ProbedTask>>, Option<tokio::task::JoinHandle<()>>) {
     // The ablation arm bails out HERE rather than discarding the verdict
     // further down, so the control arm pays none of the probe's latency or
     // tokens either — that cost is part of what an ablation measures. This is
@@ -552,11 +493,9 @@ fn probe_and_shadow_judged(
         return (vec![None; tasks.len()], None);
     }
     let active_deadline = shadow_deadline.min(super::decision_shadow::DECISION_ACTIVE_DEADLINE);
-    let active = admitted
-        .read
-        .then(|| super::decision_shadow::active_assessments(tasks, facts, attempt, active_deadline))
-        .flatten();
-    if let Some(active) = active {
+    if let Some(active) =
+        super::decision_shadow::active_assessments(tasks, facts, attempt, active_deadline)
+    {
         // An abstained or failed slot asks the probe in the judgment's place,
         // where the probe may run; any other slot is left empty for it.
         let fallback_tasks: Vec<(&str, &str)> = tasks
@@ -569,14 +508,7 @@ fn probe_and_shadow_judged(
             .assessments
             .into_iter()
             .zip(fallback)
-            .map(|(assessment, slot)| {
-                assessment
-                    .map(|assessment| ProbedTask { assessment, judged: true })
-                    .or_else(|| {
-                        slot.and_then(|slot| slot.verdict.ok())
-                            .map(|assessment| ProbedTask { assessment, judged: false })
-                    })
-            })
+            .map(|(assessment, slot)| assessment.or_else(|| slot.and_then(|slot| slot.verdict.ok())))
             .collect();
         // Routing is settled; the control sample leaves now, off the turn's
         // clock, for the rows the judge compares. Only where the probe has a
@@ -588,7 +520,7 @@ fn probe_and_shadow_judged(
         // seat routed went to the fast model for this row.
         let control = active
             .control
-            .filter(|_| admitted.word_probes && probe_has_a_model(parent_model))
+            .filter(|_| admitted.probe && probe_has_a_model(parent_model))
             .map(|batch| super::decision_shadow::fire_control(batch, parent_model));
         return (results, control);
     }
@@ -596,20 +528,14 @@ fn probe_and_shadow_judged(
         tasks.iter().map(|task| if admitted.probe { *task } else { ("", "") }).collect();
     let slots = probe_slots(parent_model, &probed_tasks, attempt, ProbeUse::Routing);
     let shadow = super::decision_shadow::fire(tasks, facts, &slots, attempt, shadow_deadline);
-    let results = slots
-        .iter()
-        .map(|slot| {
-            slot.and_then(|slot| slot.verdict.ok())
-                .map(|assessment| ProbedTask { assessment, judged: false })
-        })
-        .collect();
+    let results = slots.iter().map(|slot| slot.and_then(|slot| slot.verdict.ok())).collect();
     (results, shadow)
 }
 
 /// The probe's verdict for each task, aligned with `tasks`: `None` for an
 /// empty task (never probed), else what the probe said or why it said nothing.
 ///
-/// `road` says whose verdicts these are — the turn's, or the decision
+/// `road` says whose verdicts these are — the spawn's, or the decision
 /// shadow's control sample, which makes the same call for a row rather than
 /// a route.
 pub(super) fn probe_slots(
@@ -654,7 +580,7 @@ pub(super) fn probe_slots(
                         spent: None,
                     });
                     // A memo hit counts as a firing: the question this ledger
-                    // answers is whether a probe verdict routed a turn, and a
+                    // answers is whether a probe verdict routed a spawn, and a
                     // recalled verdict did exactly that. A memoized MALFORMED
                     // reply stays a failure, since no verdict reached the
                     // router.
@@ -923,7 +849,7 @@ mod live_path_tests {
             prompt,
             runtime::RoutingFacts::default(),
             "",
-            super::Admitted { probe: true, read: true, word_probes: true },
+            super::Admitted::spawn(true),
         )
     }
 
@@ -1541,7 +1467,7 @@ mod live_path_tests {
                 &[],
                 "turn-7@1",
                 deadline,
-                super::super::Admitted { probe: true, read: true, word_probes: true },
+                super::super::Admitted::spawn(true),
             );
             let returned = started.elapsed();
             if let Some(shadow) = shadow {
@@ -1861,12 +1787,10 @@ mod live_path_tests {
             let fused = runtime::fuse_probe_assessment(
                 RouteTaskComplexity::Small,
                 RouteTaskRisk::Medium,
-                RouteTaskIntent::Implementation,
                 &assessment,
             );
             assert_eq!(fused.complexity, RouteTaskComplexity::Medium, "active Jev moves at most one band");
             assert_eq!(fused.risk, RouteTaskRisk::High);
-            assert_eq!(fused.intent, RouteTaskIntent::Design);
 
             let rows = env.rows();
             assert_eq!(rows.len(), 1);
@@ -1890,7 +1814,6 @@ mod live_path_tests {
             let fused = runtime::fuse_probe_assessment(
                 RouteTaskComplexity::Medium,
                 RouteTaskRisk::High,
-                RouteTaskIntent::Other,
                 &assessment,
             );
             assert_eq!(fused.complexity, RouteTaskComplexity::Small, "one band down, never two");
@@ -1912,15 +1835,14 @@ mod live_path_tests {
             let (results, _) = funnel(&[("", task.as_str())], UNHURRIED);
             let assessment = results[0].expect("validated Jev assessment");
             assert_eq!(assessment.confidence, RouteConfidence::Medium);
+            assert_eq!(assessment.intent, RouteTaskIntent::Analysis);
             let fused = runtime::fuse_probe_assessment(
                 RouteTaskComplexity::Large,
                 RouteTaskRisk::Critical,
-                RouteTaskIntent::Other,
                 &assessment,
             );
             assert_eq!(fused.complexity, RouteTaskComplexity::Large);
             assert_eq!(fused.risk, RouteTaskRisk::Critical);
-            assert_eq!(fused.intent, RouteTaskIntent::Analysis);
             assert!(probe.requests().is_empty());
         }
 
@@ -2196,7 +2118,7 @@ mod live_path_tests {
                 &[],
                 "turn-7@1",
                 UNHURRIED,
-                super::super::Admitted { probe: true, read: true, word_probes: true },
+                super::super::Admitted::spawn(true),
             );
 
             assert_eq!(results[0].expect("the judgment routed").complexity, RouteTaskComplexity::Large);
@@ -2209,35 +2131,28 @@ mod live_path_tests {
 
         /// Under a classifier word that does not probe, a sampled task an
         /// acting seat routed draws no control: `deterministic` and
-        /// `assisted` ask no provider, for a route or for a row. Under the
-        /// probing word the control runs even where the probe itself was
-        /// declined for the task — a turn's gate refused it — because that
-        /// row is all the seat's judgment of such a task is compared with.
+        /// `assisted` ask no provider, for a route or for a row.
         #[test]
         fn a_task_sampled_under_a_word_that_does_not_probe_draws_no_control_row() {
             let probe = MockCodex::sse(responses_sse(PROBE_ANSWER));
             let judgment = judging(judgment_answer());
             let env = ShadowEnv::new(probe.addr, judgment.addr, Some("test-key"));
             env.set_mode(Some("on"));
-            let routed = |label: &str, admitted: super::super::Admitted| {
-                let picked = sampled_for("", label);
-                let (results, control) =
-                    probe_and_shadow("gpt-5.5-codex", &[("", picked.as_str())], &[], "turn-7@1", UNHURRIED, admitted);
-                assert_eq!(results[0].expect("the judgment routed").complexity, RouteTaskComplexity::Large);
-                control.map(|control| api::sync_bridge::run_blocking(control).expect("the control ran to its end"))
-            };
+            let picked = sampled_for("", "control-word-off");
 
-            // A spawn under `deterministic` or `assisted`.
-            let before = env.rows().len();
-            assert!(routed("control-word-off", super::super::Admitted::spawn(false)).is_none(), "a control was fired");
+            let (results, control) = probe_and_shadow(
+                "gpt-5.5-codex",
+                &[("", picked.as_str())],
+                &[],
+                "turn-7@1",
+                UNHURRIED,
+                super::super::Admitted::spawn(false),
+            );
+
+            assert_eq!(results[0].expect("the judgment routed").complexity, RouteTaskComplexity::Large);
+            assert!(control.is_none(), "a control was fired");
             assert!(probe.requests().is_empty(), "the chat probe was asked under a word that asks no provider");
-            assert_eq!(env.rows().len() - before, 1, "the active row and no control row beside it");
-
-            // A turn the gate declined, under `probed`: the control is the probe's only run.
-            let declined = super::super::Admitted { probe: false, read: true, word_probes: true };
-            assert!(routed("control-word-on", declined).is_some(), "no control was fired");
-            assert_eq!(probe.requests().len(), 1, "the control's probe");
-            assert!(env.rows().last().is_some_and(|row| row.route_use == DecisionRouteUse::Control));
+            assert_eq!(env.rows().len(), 1, "the active row and no control row beside it");
         }
 
         /// A round is one funnel per mode, each on fresh tasks. A verdict one
@@ -2353,7 +2268,7 @@ mod live_path_tests {
                     &[],
                     "turn-7@1",
                     WALL,
-                    super::super::Admitted { probe: true, read: true, word_probes: true },
+                    super::super::Admitted::spawn(true),
                 );
                 let returned = started.elapsed();
                 let written = env.rows().len() - before;

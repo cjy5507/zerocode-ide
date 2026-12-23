@@ -734,7 +734,7 @@ async fn text_only_turn_folds_pending_steering_into_followup_turn() {
 /// Async client whose first turn ends text-only at the output-token limit
 /// (`stop_reason = "max_tokens"`, no tool call), then completes on the second.
 /// Exercises the truncation-continuation on the *async streaming* path (the
-/// production TUI / deep-gate path), which folds the continuation through the
+/// production TUI path), which folds the continuation through the
 /// same text-only-boundary merge as steering.
 struct TruncatedThenDoneAsyncApi {
     calls: AtomicUsize,

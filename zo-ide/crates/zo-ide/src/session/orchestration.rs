@@ -108,33 +108,26 @@ impl PreludeJob {
 /// (the agents finish under their own budgets, unobserved).
 pub(crate) async fn run_host_prelude(
     runtime: &mut BuiltRuntime,
-    host: super::smart_runtime::HostTurn<'_>,
+    policy: tools::HostOrchestration,
     setup: &TurnSetup,
     input: &str,
     session_id: &str,
     block_tx: &mpsc::Sender<RenderBlock>,
     stop: impl Fn() -> bool,
 ) -> Prelude {
-    let policy = host.policy;
     let decision = tools::decide_host_prelude(
         policy,
-        setup.assessment,
+        setup.complexity,
         setup.orchestration,
         runtime::subagent_panes::nested(),
     );
     // The shape this turn runs under, deposited by attempt so a verdict
-    // recorded about the turn later (a gate, a check, a review) carries it.
+    // recorded about the turn later (a check, a review) carries it.
     if let Some(attempt) = runtime
         .try_runtime()
         .map(runtime::ConversationRuntime::next_attempt)
     {
         api::note_plan_shape(&attempt, &super::smart_runtime::plan_shape_of(decision).label());
-    }
-    // The plan scorer's shadow: with the host's own decision now known, price
-    // the alternatives and file what the scorer would have chosen beside it.
-    // Log-only — nothing below reads the row.
-    if let Some(shadow) = host.plan_shadow {
-        super::smart_runtime::record_plan_shadow_turn(runtime, shadow, setup, decision, session_id, input, host.applied);
     }
     // "Why did it (not) spawn?" — the same env-guarded audit line zo-cli had;
     // the decision itself is unit-tested as a pure function.
@@ -142,7 +135,7 @@ pub(crate) async fn run_host_prelude(
         eprintln!(
             "[ROUTE] policy={} complexity={:?} shape={} needs={} requested={} decision={decision:?}",
             policy.key(),
-            setup.assessment.complexity,
+            setup.complexity,
             setup.orchestration.shape.label(),
             setup.orchestration.need_count,
             setup
@@ -157,7 +150,7 @@ pub(crate) async fn run_host_prelude(
     let Some(job) = prelude_job(runtime, input, width, session_id) else {
         return Prelude::None;
     };
-    note(block_tx, SystemLevel::Info, &prelude_banner(width, setup.assessment.complexity)).await;
+    note(block_tx, SystemLevel::Info, &prelude_banner(width, setup.complexity)).await;
     let Some(outcome) = await_fanout(job, block_tx, stop).await else {
         return Prelude::None;
     };
@@ -259,7 +252,7 @@ impl super::plain_session::PlainSession {
     /// the text with the findings riding along.
     pub(crate) async fn input_after_host_prelude(
         &mut self,
-        host: super::smart_runtime::HostTurn<'_>,
+        policy: tools::HostOrchestration,
         setup: &TurnSetup,
         input: &str,
         block_tx: &mpsc::Sender<RenderBlock>,
@@ -269,7 +262,7 @@ impl super::plain_session::PlainSession {
             return input.to_string();
         }
         let session_id = self.handle.id.clone();
-        match run_host_prelude(&mut self.runtime, host, setup, input, &session_id, block_tx, stop)
+        match run_host_prelude(&mut self.runtime, policy, setup, input, &session_id, block_tx, stop)
             .await
         {
             Prelude::Inline(text) => text,

@@ -2417,9 +2417,8 @@ impl ApiClient for AnthropicRuntimeClient {
             known,
             &resolvable,
         );
-        // `effort_override` is a floor (deep-gate escalation): raise the budget,
-        // never lower it, then derive both the legacy `thinking.budget_tokens`
-        // and the adaptive effort level from the floored value.
+        // One budget gives both the legacy `thinking.budget_tokens` and the
+        // adaptive effort level.
         let configured_budget = self
             .thinking
             .as_ref()
@@ -2433,8 +2432,6 @@ impl ApiClient for AnthropicRuntimeClient {
             self.effort_band_ceiling,
             configured_budget,
         );
-        let effective_budget =
-            api::effort_budget_with_floor(requested.budget, request.effort_override);
         // Reminders ride the newest user message (see runtime_bridge) so the
         // system blocks and cached history stay byte-identical across turns.
         let mut messages = runtime::convert_messages_for(
@@ -2446,13 +2443,13 @@ impl ApiClient for AnthropicRuntimeClient {
         // without them only the system blocks cache and every call re-bills
         // the full transcript as uncached input.
         runtime::mark_conversation_cache_breakpoints(&mut messages);
-        let thinking = effective_budget.map_or_else(
+        let thinking = requested.budget.map_or_else(
             || self.thinking.clone(),
             |b| Some(api::ThinkingConfig::enabled(b)),
         );
         let effort = crate::session::runtime_bridge::effort_with_budget_floor(
             requested.named,
-            effective_budget,
+            requested.budget,
             requested.band_ceiling,
         );
         let effort_band_ceiling = requested.band_ceiling;

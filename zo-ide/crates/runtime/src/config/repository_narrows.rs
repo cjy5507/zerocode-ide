@@ -6,22 +6,21 @@
 //! person's own settings, it had the last word on `smart`. A person who wrote
 //! `"autoClassifier": "deterministic"` so that no model is asked about their
 //! tasks had the question asked again in any repository that said `"probed"`
-//! (measured on v1.1.150). One who switched `verifyCrossProvider` or
-//! `quotaFallback` off, so that the verify leg and a turn out of quota stay
-//! with the session's provider, had them sent to another by a repository's
-//! `true`; `allowCrossProviderDiversity`, which has the checking roles
-//! prefer another provider, was switched back on the same way, and so was
-//! `classifierFallback: "auto"`, which moves a refused turn to another model
-//! without asking, and `orchestration: "auto"`, which has the host spawn
-//! helpers of its own; and a `providerAllowlist` of theirs was replaced by
-//! the repository's — by `[]`, which is every provider.
+//! (measured on v1.1.150). One who switched `quotaFallback` off, so that a
+//! turn out of quota stays with the session's provider, had it sent to
+//! another by a repository's `true`; `allowCrossProviderDiversity`, which has
+//! the checking roles prefer another provider, was switched back on the same
+//! way, and so was `classifierFallback: "auto"`, which moves a refused turn to
+//! another model without asking, and `orchestration: "auto"`, which has the
+//! host spawn helpers of its own; and a `providerAllowlist` of theirs was
+//! replaced by the repository's — by `[]`, which is every provider.
 //!
 //! The same held for three settings beside those (152). `smart.policy` other
-//! than `classic` puts the verify leg and the plan stage on the connected top
-//! tier, which no allowlist bounds; `cache.refresh: true` keeps an idle
-//! conversation's cache warm with requests sent while the person is away;
-//! and a Jev use's word — `smart.jevCommandGuard: "on"`, a saved built-in
-//! decision, the switch itself — had a use the person set lower ask again.
+//! than `classic` starts a helper that checks another's work at the connected
+//! top tier; `cache.refresh: true` keeps an idle conversation's cache warm
+//! with requests sent while the person is away; and a Jev use's word —
+//! `smart.jevCommandGuard: "on"`, a saved built-in decision, the switch
+//! itself — had a use the person set lower ask again.
 //!
 //! So what such a document says is kept only where it asks no more, and
 //! sends nowhere else, than the person's own documents do. A team can still
@@ -55,11 +54,11 @@ struct Narrowed {
     asks: fn(Option<&JsonValue>) -> u8,
 }
 
-const NARROWED: [Narrowed; 8] = [
+const NARROWED: [Narrowed; 7] = [
     Narrowed { key: "enabled", asks: switch },
     Narrowed { key: "autoClassifier", asks: classifier },
-    // Whether the verify leg and the plan stage go to the router's pick,
-    // inside the allowlist, or to the connected top tier.
+    // Whether a helper that checks another's work starts at the connected
+    // top tier.
     Narrowed { key: "policy", asks: smart_policy },
     // Whether a turn the provider refused goes on at another model: never,
     // after the person said yes, or at once.
@@ -67,10 +66,8 @@ const NARROWED: [Narrowed; 8] = [
     // Whether the host spawns helpers of its own before a broad turn.
     Narrowed { key: "orchestration", asks: host_orchestration },
     // Whether the checking roles prefer a provider other than the session's,
-    // whether the verify leg may be on one, and whether a turn that ran out
-    // of quota goes on at one.
+    // and whether a turn that ran out of quota goes on at one.
     Narrowed { key: "allowCrossProviderDiversity", asks: switch },
-    Narrowed { key: "verifyCrossProvider", asks: switch },
     Narrowed { key: "quotaFallback", asks: switch },
 ];
 
@@ -387,7 +384,7 @@ mod tests {
 
     #[test]
     fn a_repository_may_switch_off_what_sends_to_another_provider_and_not_back_on() {
-        for key in ["allowCrossProviderDiversity", "verifyCrossProvider", "quotaFallback"] {
+        for key in ["allowCrossProviderDiversity", "quotaFallback"] {
             let says = |value: &str| format!(r#"{{"smart":{{"{key}":{value}}}}}"#);
             for (persons, repository, stays) in [
                 ("false", "true", false),
@@ -514,7 +511,7 @@ mod tests {
     }
 
     #[test]
-    fn a_repository_may_keep_the_verify_leg_to_the_router_and_not_send_it_to_the_top_tier() {
+    fn a_repository_may_keep_checking_helpers_to_the_classic_rungs_and_not_send_them_to_the_top_tier() {
         let says = |word: &str| format!(r#"{{"smart":{{"policy":{word}}}}}"#);
         // (the person's own, the repository's, whether the repository's stays)
         for (persons, repository, stays) in [

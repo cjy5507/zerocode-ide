@@ -253,7 +253,6 @@ mod tests {
             assert_eq!(summary.usage, TokenUsage::default(), "no parent model request");
             assert_eq!(summary.iterations, 0);
             assert!(text.contains(status), "{text}");
-            assert_eq!(summary.deep_verification, None);
             assert_eq!(summary.verification_issues.is_empty(), status == "completed");
         }
     }

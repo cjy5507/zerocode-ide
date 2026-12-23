@@ -1504,10 +1504,7 @@ mod tests {
             turn_output_tokens: 0,
             auto_compaction: None,
             microcompact: None,
-            deep_verification: None,
             verification_issues: Vec::new(),
-            deep_verifier_parse: None,
-            deep_verifier_model: None,
             budget_exhausted: None,
             unanswered_attempts: None,
         }

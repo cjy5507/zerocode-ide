@@ -1,40 +1,12 @@
 use runtime::{RouteRole, SubagentProfileId};
 
-/// The design vocabulary. Extracted so a SIBLING question — "does this turn
-/// mention design at all?" — can be asked of the same list instead of a second
-/// copy that drifts from it (the same reason `haystack_has_complexity_verb`
-/// exists next to `task_complexity_verb_matched`).
-///
-/// The two questions are genuinely different, which is why one list serves
-/// both. The role ladder is a PRIORITY ordering: a design ask that also writes
-/// code resolves to `Coding`, because the role picks a model and that work is
-/// coding work. Whether the turn is about design is a separate fact the ladder
-/// discards, and [`mentions_design`] is how a caller asks for it without
-/// disturbing the ordering every routing decision depends on.
+/// The design vocabulary of [`infer_route_role`].
 fn haystack_mentions_design(haystack: &str) -> bool {
     haystack.contains("frontend")
         || haystack.contains("design")
         || haystack.contains("디자인")
         || haystack.contains("프론트엔드")
         || haystack.contains("프런트엔드")
-}
-
-/// Whether this turn mentions design, independent of which role won the
-/// priority ladder in [`infer_route_role`].
-pub(super) fn mentions_design(
-    subagent_type: Option<&str>,
-    description: &str,
-    prompt: &str,
-) -> bool {
-    haystack_mentions_design(
-        &format!(
-            "{} {} {}",
-            subagent_type.unwrap_or_default(),
-            description,
-            prompt
-        )
-        .to_ascii_lowercase(),
-    )
 }
 
 pub(super) fn infer_route_role(

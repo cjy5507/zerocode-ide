@@ -1,6 +1,6 @@
 //! The last iterations of a finite tool budget ask for the report.
 //!
-//! An unattended run (a spawned sub-agent, a headless turn, a deep-gate leg)
+//! An unattended run (a spawned sub-agent, a headless turn)
 //! has a finite iteration cap. Before this module, the cap was a wall: the
 //! run kept calling tools right up to it and ended `BudgetExhausted` with a
 //! harness-written closer — the model never got the message that time was

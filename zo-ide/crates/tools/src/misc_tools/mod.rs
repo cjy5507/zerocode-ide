@@ -25,14 +25,10 @@ pub(crate) use smart_router::{
     canonicalize_route_model_id, smart_parent_model_for_agent,
 };
 pub use smart_router::{
-    assess_turn_complexity_probed,
-    assess_turn_deterministic, assess_turn_orchestration, assess_turn_probed,
-    decide_host_prelude, smart_deep_tier_models, smart_deep_tier_models_for,
-    smart_setting_defaults, smart_turn_routing_and_inventory_for, smart_turn_routing_for,
-    turn_has_write_intent,
-    DeepTierModelsSetting, HostOrchestration, HostPrelude, PlanShadowSettings,
-    SmartSettingDefaults, AssessmentReaders, SmartTurnRouting, TurnOrchestrationHint,
-    TurnProbeAssessment,
+    assess_turn, assess_turn_deterministic, assess_turn_orchestration, decide_host_prelude,
+    smart_turn_routing_and_inventory_for, smart_turn_routing_for,
+    HostOrchestration, HostPrelude, SmartTurnRouting,
+    TurnOrchestrationHint,
     merged_settings_root,
 };
 pub use smart_router::{
@@ -84,12 +80,7 @@ pub use smart_router::{
     JUDGMENT_ROW_KIND, STEP_EFFORT_FILE, STEP_EFFORT_SETTING, STEP_JUDGMENT_DEADLINE,
 };
 pub use smart_router::{
-    build_plan_shadow, cache_settings_for, cache_settings_from_root,
-    model_options_for, model_price_for, plan_priors_for, plan_shadow_path,
-    record_plan_shadow, switch_candidates, CACHE_ANCHOR_TTL_ENV,
-    PlanShadowActual, PlanShadowCandidate, PlanShadowInputs, PlanShadowRow,
-    plan_cohort_for_turn, choose_measured_plan, plan_pins_allow, read_plan_receipts, record_plan_receipt, PlanRunReceipt,
-    measure_plan_usage, PlanUsage,
+    cache_settings_for, cache_settings_from_root, CACHE_ANCHOR_TTL_ENV,
 };
 pub(crate) use dispatch::apply_helper_model_to_spawn_input;
 #[allow(unused_imports)]

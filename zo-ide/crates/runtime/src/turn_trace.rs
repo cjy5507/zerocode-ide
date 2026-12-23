@@ -242,7 +242,7 @@ fn now_ms() -> u64 {
 /// Resolve the append-only log path for a session under `<cwd>/.zo/turns/`.
 ///
 /// `cwd` is already the authoritative trace root: callers pass
-/// `DeepGate::trace_cwd()`, the single resolver that honors `ZO_TRACE_ROOT`
+/// `ConversationRuntime::trace_cwd()`, the single resolver that honors `ZO_TRACE_ROOT`
 /// (and the stable workspace cwd for the TUI / `zo serve`). `turn_trace` must
 /// not second-guess it with a competing project-state resolver, or the traces
 /// would land apart from the other state rooted at `trace_cwd`.
@@ -579,10 +579,7 @@ mod tests {
             turn_output_tokens: output_tokens,
             auto_compaction: None,
             microcompact: None,
-            deep_verification: None,
             verification_issues: Vec::new(),
-            deep_verifier_parse: None,
-            deep_verifier_model: None,
             budget_exhausted: None,
             unanswered_attempts: None,
         }

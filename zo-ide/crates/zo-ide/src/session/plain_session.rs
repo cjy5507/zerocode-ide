@@ -163,7 +163,7 @@ pub struct PlainSession {
     pub(crate) invocation: crate::automation::Invocation,
     selection_origins: (&'static str, &'static str),
     pub(crate) selection_scope: SelectionScope,
-    model_selection: super::plan_execution::ModelSelection,
+    model_selection: ModelSelection,
     pub cwd: PathBuf,
     pub model: String,
     pub permission_mode: PermissionMode,
@@ -219,7 +219,7 @@ pub struct PlainSession {
     /// The dispatch calls return the turn; this carries the words.
     autonomy_notices: Vec<String>,
     /// The turn's route facts for the interactive front (t-5872): what the
-    /// routing judgment and the step governor decided, as they decide it.
+    /// step governor decided, as it decides it.
     route_fact: super::route_fact::RouteFactSender,
     /// Concrete resolved effort sent on the active wire request for footer display.
     active_effort: tokio::sync::watch::Sender<Option<api::EffortLevel>>,
@@ -675,12 +675,20 @@ struct SelectionSources<'a> {
     preferences: &'a crate::preferences::Preferences,
 }
 
+/// Whether the router may choose this conversation's model, or the person
+/// named it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ModelSelection {
+    Automatic,
+    Pinned,
+}
+
 /// The model and effort a conversation opens on, and where each came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct OpeningSelection {
     model: String,
     effort: Effort,
-    model_selection: super::plan_execution::ModelSelection,
+    model_selection: ModelSelection,
     /// `(model, effort)`: `launch`, `session`, `preferences` or `default`.
     origins: (&'static str, &'static str),
 }
@@ -694,7 +702,6 @@ impl OpeningSelection {
 }
 
 fn opening_selection(sources: &SelectionSources<'_>) -> OpeningSelection {
-    use super::plan_execution::ModelSelection;
     let launched = sources.exact || sources.launch_model != crate::DEFAULT_MODEL;
     let (model, model_origin) = if launched {
         (sources.launch_model.to_string(), "launch")
@@ -821,12 +828,12 @@ impl LaunchAdvice {
 /// A conversation's preferences record of what it runs on: its model when one
 /// is pinned (a router-chosen session records none), and its effort.
 fn selection_record(
-    model_selection: super::plan_execution::ModelSelection,
+    model_selection: ModelSelection,
     model: &str,
     effort: Option<Effort>,
 ) -> crate::resume::SessionSelection {
     crate::resume::SessionSelection::of(
-        matches!(model_selection, super::plan_execution::ModelSelection::Pinned).then_some(model),
+        matches!(model_selection, ModelSelection::Pinned).then_some(model),
         effort,
     )
     .at_the_provider_serving_it()
@@ -1615,8 +1622,7 @@ impl PlainSession {
         // 저장된 OAuth 토큰이 만료 버퍼 안이면 여기서 갱신한다. `build_live_client`
         // 가 bearer 를 복제해 가므로 그 **전**이어야 이번 턴이 새 토큰을 쓴다 —
         // 이 자리를 잃으면 긴 세션이 턴 도중 401 로 죽는다.
-        let plan_began_ms = super::plan_execution::now_ms();
-        let turn_setup = TurnHarness::setup_model_led_turn(&mut self.runtime, input, true);
+        let turn_setup = TurnHarness::setup_model_led_turn(&mut self.runtime, input);
         let named_effort = self.effort.and_then(Effort::level);
         let effort_band_ceiling = self.effort.and_then(Effort::band_ceiling);
         let live_client: Arc<dyn runtime::AsyncApiClient> = TurnHarness::build_live_client(
@@ -1627,8 +1633,6 @@ impl PlainSession {
             effort_band_ceiling,
             Some(self.active_effort.clone()),
         );
-        let restore_reactive_gate =
-            TurnHarness::install_reactive_verify_gate_if_coding(input, &mut self.runtime);
         // Where this turn's messages begin, for the labels written at its end
         // (t-5806): everything the turn appends stands after this index.
         let turn_from = self
@@ -1643,30 +1647,23 @@ impl PlainSession {
             &self.handle.id,
             self.allowed_tools.as_ref(),
             super::smart_runtime::SmartTurnInput {
-                input,
-                assessment: turn_setup.assessment,
+                complexity: turn_setup.complexity,
                 turn_effort: (named_effort, effort_band_ceiling),
                 route_fact: &self.route_fact,
             },
         );
         installed.orchestration =
             host_orchestration_for(installed.orchestration, self.headless, tools::ledger_reachable());
-        let (plan_turn, live_client) = self.prepare_measured_plan(
-            input, &turn_setup, &installed, plan_began_ms, &sink.tx, live_client,
-        ).await;
         self.arm_turn_limits();
         self.begin_workspace_checkpoint();
-        let mut host_turn = installed.host_turn();
-        host_turn.applied = plan_turn.as_ref().and_then(|plan| plan.selected.as_ref());
         // 난이도가 넓다고 하면 호스트가 먼저 갈라 읽는다(`orchestration`): 결과는
         // 이 턴의 문맥에 앉고, 모델은 그 위에서 시작한다. 예산·출석 선언 뒤라
         // 헬퍼도 같은 한도를 받는다.
         let input = self
-            .input_after_host_prelude(host_turn, &turn_setup, input, &sink.tx, || {
+            .input_after_host_prelude(installed.orchestration, &turn_setup, input, &sink.tx, || {
                 user_cancel_requested.load(Ordering::SeqCst) || hook_abort_signal.is_aborted()
             })
             .await;
-        let model = plan_turn.as_ref().map_or_else(|| self.model.clone(), |plan| plan.model().to_string());
         let result = match self.runtime.runtime.as_mut() {
             Some(rt) => {
                 let completed = if hook_abort_signal.is_aborted() {
@@ -1677,7 +1674,7 @@ impl PlainSession {
                         live_client,
                         input,
                         images,
-                        &model,
+                        &self.model,
                         sink,
                         prompter,
                     ))
@@ -1688,7 +1685,6 @@ impl PlainSession {
             None => Err(TurnAborted::Failed("runtime not available".to_string())),
         };
         self.finish_workspace_checkpoint(turn_message_from);
-        TurnHarness::restore_deep_gate(&mut self.runtime, restore_reactive_gate);
         // The Jev seats' labels for this turn (t-5806): whether the route the
         // routing seat took part in stood, and whether the note the recall
         // seat put first was read. Judged on what is already in memory — the
@@ -1697,9 +1693,6 @@ impl PlainSession {
         let aborted = matches!(&result, Err(TurnAborted::UserCancelled))
             || (result.is_err() && hook_abort_signal.is_aborted());
         self.label_jev_seats(installed.route_watch.taken(), turn_from, aborted);
-        if let Some(plan) = plan_turn {
-            plan.finish(&self.cwd, &self.handle.id, result.as_ref().ok());
-        }
         self.clear_notice_mark();
         self.end_task_continuity(origin, matches!(&result, Err(TurnAborted::UserCancelled)));
         let mut summary = match result {
@@ -1860,41 +1853,6 @@ impl PlainSession {
                 .await;
         }
         origin
-    }
-
-    async fn prepare_measured_plan(
-        &mut self,
-        input: &str,
-        setup: &super::turn_harness::TurnSetup,
-        installed: &super::smart_runtime::SmartTurnInstalled,
-        began_ms: u64,
-        block_tx: &tokio::sync::mpsc::Sender<RenderBlock>,
-        mut live_client: Arc<dyn runtime::AsyncApiClient>,
-    ) -> (Option<super::plan_execution::PlanTurn>, Arc<dyn runtime::AsyncApiClient>) {
-        let mut plan_turn = installed.plan_shadow.as_ref().and_then(|shadow| {
-            super::plan_execution::PlanTurn::begin(&mut self.runtime, &super::plan_execution::PlanStart {
-                shadow, setup, input, session: &self.handle.id, began_ms,
-                pinned_model: matches!(self.model_selection, super::plan_execution::ModelSelection::Pinned),
-                prelude: tools::decide_host_prelude(installed.orchestration, setup.assessment,
-                    setup.orchestration, runtime::subagent_panes::nested()),
-            })
-        });
-        if let Some(plan) = plan_turn.as_mut() {
-            if let Some(client) = plan.client(&self.runtime, &self.handle.id, self.allowed_tools.clone()) {
-                live_client = client;
-                installed.route_watch.plan_applied();
-                if let Some(inner) = self.runtime.try_runtime_mut() {
-                    inner.set_step_effort(None);
-                    inner.set_exec_contract(None);
-                }
-                let _ = block_tx.send(RenderBlock::System {
-                    id: runtime::message_stream::BlockIdGen::default().next(),
-                    level: runtime::message_stream::SystemLevel::Info,
-                    text: format!("plan · measured objective-checked route: {}", plan.model()),
-                }).await;
-            }
-        }
-        (plan_turn, live_client)
     }
 
     /// Who stops this turn if it does not stop itself, and what cuts a tool
@@ -2361,7 +2319,7 @@ impl PlainSession {
             if self.model != model || self.runtime.api_client().model() != model {
                 self.rebuild_for_model(model, effort)?;
             }
-            self.model_selection = super::plan_execution::ModelSelection::Pinned;
+            self.model_selection = ModelSelection::Pinned;
             self.effort = effort;
             if let Some(inner) = self.runtime.try_runtime() {
                 inner.tool_executor().tool_registry().context().set_person_model_pin(Some(self.model.as_str()));
@@ -2396,19 +2354,6 @@ impl PlainSession {
     }
 
     fn rebuild_for_model(&mut self, model: String, effort: Option<Effort>) -> Result<(), Box<dyn std::error::Error>> {
-        // The person's switch, scored the way any other switch is: what the
-        // scorer would have done from here and what the new model rewrites.
-        // Log-only, and before the runtime it reads is rebuilt.
-        super::smart_runtime::record_person_model_switch(
-            &self.runtime,
-            &self.cwd,
-            &self.handle.id,
-            &model,
-            (
-                effort.and_then(Effort::level),
-                effort.and_then(Effort::band_ceiling),
-            ),
-        );
         let mut system_prompt = self.system_prompt.clone();
         runtime::retarget_prompt_model(&mut system_prompt, &model);
         let session = self.runtime.session().clone();
@@ -4659,10 +4604,9 @@ mod background_default_tests {
 /// default the last `/model` anywhere saved for new sessions.
 #[cfg(test)]
 mod opening_selection_tests {
-    use super::super::plan_execution::ModelSelection;
     use super::{
-        last_answer_model, opening_selection, selection_record, OpeningSelection,
-        SelectionSources, DEFAULT_EFFORT,
+        last_answer_model, opening_selection, selection_record, ModelSelection,
+        OpeningSelection, SelectionSources, DEFAULT_EFFORT,
     };
     use crate::effort::Effort;
     use crate::preferences::Preferences;

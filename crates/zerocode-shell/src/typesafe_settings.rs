@@ -3460,7 +3460,7 @@ mod tests {
                         "../../../zo-ide/crates/tools/src/misc_tools/smart_router/settings.rs"
                     ),
                     "/// How a Jev use is set",
-                    "/// The plan scorer's knobs",
+                    "pub(super) fn read_smart_runtime_settings()",
                 ),
             ),
             (

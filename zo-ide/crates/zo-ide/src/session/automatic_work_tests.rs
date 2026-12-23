@@ -78,7 +78,7 @@ impl World {
         keys.extend(values.iter().map(|(key, _)| OsString::from(key)));
         keys.extend([
             "ZO_HOME", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY", "XAI_API_KEY", "GOOGLE_API_KEY",
-            "GEMINI_API_KEY", "ZO_CUSTOM_PROVIDERS", "ZO_AUTO_VERIFY", "ZO_AUTO_VERIFY_CMD",
+            "GEMINI_API_KEY", "ZO_CUSTOM_PROVIDERS", "ZO_AUTO_VERIFY",
             "ZO_SUBAGENT_MODE", "TMUX", "TMUX_PANE",
         ].into_iter().map(OsString::from));
         let previous_env = keys.iter().map(|key| (key.clone(), std::env::var_os(key))).collect();

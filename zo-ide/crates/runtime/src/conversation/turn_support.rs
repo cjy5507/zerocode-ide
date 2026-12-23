@@ -350,10 +350,6 @@ where
         }
         Arc::make_mut(&mut self.session.messages).truncate(keep);
         self.resync_recalled_memory_slugs();
-        if self.turn_notices_withheld {
-            self.session.mark_transcript_dirty();
-            return Ok(());
-        }
         self.session.publish_transcript_rewrite()
     }
 
@@ -671,23 +667,17 @@ where
     /// estimated at 993k (2026-11-08), so this gate refused, against a 992k
     /// budget, a request the compaction gates had passed as fitting, and said
     /// "after compaction" with nothing compacted.
-    ///
-    /// The message an isolated VERIFY leg's request carries beside its
-    /// transcript (`request_view`) is in the provider's count of the leg's
-    /// last request, and added to the estimate (t-167155).
     fn request_context_with_reminders(&self, wire_reminders: &[String]) -> u64 {
         self.provider_anchored_context_tokens()
             .unwrap_or_else(|| {
                 estimate_session_tokens(&self.session) as u64
                     + estimate_system_prompt_tokens(&self.system_prompt)
-                    + self.request_view_tokens()
             })
             .saturating_add(estimate_system_prompt_tokens(wire_reminders))
     }
 
     /// Assemble the request snapshot from current state. Pure and cheap — no
-    /// compaction, no LLM call, no deep clone but an isolated VERIFY leg's in
-    /// a turn whose hook gave context (`request_view`) — so it is safe to call
+    /// compaction, no LLM call, no deep clone — so it is safe to call
     /// on the TUI `select!` thread every streaming iteration. `wire_reminders` is passed in
     /// (already query-recalled by the caller) so a streaming caller computes it
     /// once and reuses it for both the overflow estimate and the request.
@@ -710,11 +700,8 @@ where
         ApiRequest {
             system_prompt: Arc::clone(&self.system_prompt),
             wire_reminders,
-            messages: self.request_view(self.session.tool_consistent_messages()),
+            messages: self.session.tool_consistent_messages(),
             tool_choice,
-            // Effort floor for this turn (deep-gate escalation); `None` on an
-            // ordinary turn leaves the client's configured effort unchanged.
-            effort_override: self.effective_effort_override(),
             // The step governor's effort for this request, when one is
             // installed and applies; `None` leaves the client's own effort.
             effort_step: self.effective_effort_step(),
@@ -725,12 +712,10 @@ where
             // turn leaves the client's bound model in use.
             //
             // Suppressed entirely whenever this request will NOT dispatch on
-            // the main bound client: a deep VERIFY leg runs on its swapped
-            // client, and a quota-fallback turn runs on a different provider's
-            // client — an override from
-            // the main model's world riding either wire is a foreign model
-            // id (400/404) or silently hijacks the verifier.
-            model_override: if self.deep_verify_leg_active || self.cross_fallback_active()
+            // the main bound client: a quota-fallback turn runs on a different
+            // provider's client, and an override from the main model's world
+            // riding that wire is a foreign model id (400/404).
+            model_override: if self.cross_fallback_active()
             {
                 None
             } else {
@@ -789,8 +774,7 @@ where
     /// hook), which is where a bash command's text comes from — the tool RESULT
     /// carries only the exit shape. Both turn loops have it in scope at this
     /// call, which is why the ledger can record here at all: the turn-end fold
-    /// it replaces had to join `tool_use` inputs by id after the fact, and by
-    /// then a VERIFY leg opened mid-turn had already read a stale ledger.
+    /// it replaces had to join `tool_use` inputs by id after the fact.
     pub(super) fn record_tool_finished(
         &mut self,
         iteration: usize,

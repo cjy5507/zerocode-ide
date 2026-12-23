@@ -295,15 +295,12 @@ where
         }
         // A turn notice the transcript holds the turn's copy of is left out:
         // told again mid-turn it reads as news, and a model told a second time
-        // that the person interrupted stopped its work (t-165465). An isolated
-        // VERIFY leg is told none: they belong to the conversation it must not
-        // see, and a copy written there would land behind the turn's own once
-        // the leg ends (t-166893).
+        // that the person interrupted stopped its work (t-165465).
         let (told, untold): (Vec<&TurnNotice>, Vec<&TurnNotice>) = self
             .turn_notices
             .iter()
             .filter(|notice| reminders.contains(&notice.text))
-            .partition(|notice| self.turn_notices_withheld || self.transcript_tells(notice));
+            .partition(|notice| self.transcript_tells(notice));
         let told: Vec<String> = told.into_iter().map(|notice| notice.text.clone()).collect();
         let untold: Vec<String> = untold.into_iter().map(|notice| notice.text.clone()).collect();
         // Session-scope recall dedup at the one choke point both the sync and
@@ -404,13 +401,8 @@ where
 
     /// `count` messages from `from` on left the transcript and the ones after
     /// them moved up: a turn notice one of those holds moves with its copy
-    /// (t-166893). Not while an isolated VERIFY leg runs: the messages taken
-    /// are the leg's own, and the places that told the turn's notices are in
-    /// the transcript set aside for it (t-167155).
+    /// (t-166893).
     pub(super) fn note_messages_removed(&mut self, from: usize, count: usize) {
-        if self.turn_notices_withheld {
-            return;
-        }
         for told in self.turn_notices.iter_mut().filter_map(|notice| notice.told.as_mut()) {
             if told.at >= from + count {
                 told.at -= count;
@@ -502,8 +494,7 @@ where
     /// with its request, gone with a swapped session — is told by the next
     /// request, once (t-166598); so is a copy a full compaction keeps in its
     /// tail under a new number, unless the newest reminder message says it.
-    /// Set again, it is told again. An isolated VERIFY leg is told none, and
-    /// one set while the leg runs is told after it (t-166893).
+    /// Set again, it is told again.
     pub fn set_turn_notice(&mut self, prefix: &str, notice: Option<&str>) {
         self.hold_turn_notice(prefix, notice, false);
     }
@@ -566,63 +557,6 @@ where
             self.turn_notices.retain(|held| held.text != notice);
             self.turn_notices.push(TurnNotice { text: notice.to_string(), told: None, opening });
         }
-    }
-
-    /// The message an isolated VERIFY leg's requests carry beside its
-    /// transcript: the context this turn's `UserPromptSubmit` hook gave, in
-    /// its notice's words, as the reminder message 1.1.200 wrote there. It is
-    /// part of what the person asked, so the verifier reads it apart from the
-    /// task it judges against, low-trust words and all; the leg's transcript,
-    /// which the turn takes in after the leg, holds no copy (t-167155).
-    /// `None` outside such a leg, and when the hook gave none.
-    fn isolated_leg_hook_message(&self) -> Option<crate::ConversationMessage> {
-        if !self.turn_notices_withheld {
-            return None;
-        }
-        let notice = self
-            .turn_notices
-            .iter()
-            .find(|notice| notice.text.starts_with(USER_PROMPT_HOOK_CONTEXT_REMINDER_PREFIX))?;
-        Some(crate::ConversationMessage {
-            role: crate::session::MessageRole::System,
-            blocks: vec![crate::ContentBlock::Text {
-                text: crate::convert_messages::wrap_reminder(&notice.text),
-            }],
-            usage: None,
-            thought_signature: None,
-            reasoning_replay: None,
-            model: None,
-            updated_at_ms: None,
-            decline: None,
-            origin: None,
-        })
-    }
-
-    /// `messages` as a request carries them: with
-    /// [`Self::isolated_leg_hook_message`] right after the leg's opening
-    /// task, or at the head when the first message is not a prompt (a cleaned
-    /// retry or a compaction took the task), so it never stands between a
-    /// tool call and its result, and every request of the leg holds it where
-    /// the one before did. The same `Arc` when there is no such message.
-    pub(super) fn request_view(
-        &self,
-        messages: std::sync::Arc<Vec<crate::ConversationMessage>>,
-    ) -> std::sync::Arc<Vec<crate::ConversationMessage>> {
-        let Some(hook) = self.isolated_leg_hook_message() else {
-            return messages;
-        };
-        let at = usize::from(messages.first().is_some_and(crate::ConversationMessage::is_user_prompt));
-        let mut view = Vec::with_capacity(messages.len() + 1);
-        view.extend_from_slice(&messages[..at]);
-        view.push(hook);
-        view.extend_from_slice(&messages[at..]);
-        std::sync::Arc::new(view)
-    }
-
-    /// The estimate of what [`Self::request_view`] adds to the transcript.
-    pub(super) fn request_view_tokens(&self) -> u64 {
-        self.isolated_leg_hook_message()
-            .map_or(0, |message| crate::compact::estimate_messages_tokens(std::slice::from_ref(&message)))
     }
 
     /// Re-anchor the live plan mid-turn: refresh a transient todo-progress

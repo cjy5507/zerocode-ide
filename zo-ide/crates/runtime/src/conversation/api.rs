@@ -54,22 +54,13 @@ pub struct ApiRequest {
     /// final structured-output turn (workflow 8c), so a schema phase is
     /// guaranteed to emit the captured tool call.
     pub tool_choice: Option<::api::ToolChoice>,
-    /// Per-request reasoning-effort **floor** as a thinking budget (tokens),
-    /// or `None` for the client's configured default. Treated as a floor, not
-    /// an override: the client uses `max(this, its own budget)`, so it can only
-    /// *raise* effort, never lower it. The deep-gate sets this on a stalled
-    /// retry (`auto_effort_for_prompt` starts low — `Off` for fixes — and the
-    /// gate's doc delegates "step up to Xhigh on a stalled retry" to runtime
-    /// escalation; this is that seam). `None` on every ordinary turn, so the
-    /// configured effort is unchanged unless escalation explicitly engages.
-    pub effort_override: Option<u32>,
     /// The step effort governor's effort for THIS request
     /// (`conversation/step_effort.rs`), or `None` for the client's own. When
     /// set, a client puts it on the wire request as `effort` and
     /// `effort_band_ceiling` in place of the turn's — the same two fields
     /// every backend already reads — and sizes any legacy thinking budget
-    /// from the same level. Unlike `effort_override` it may LOWER effort: a
-    /// routine step spends less on purpose.
+    /// from the same level. It may LOWER effort: a routine step spends less on
+    /// purpose.
     pub effort_step: Option<super::EffortStep>,
     /// Per-request reasoning-effort **ceiling**, or `None` for no upper bound.
     /// Unlike `effort_step`, a ceiling never raises an already-lower level,

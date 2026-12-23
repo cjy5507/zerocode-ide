@@ -441,12 +441,12 @@ def wire_shape(messages: list[dict], drop_reminders: bool) -> list[dict]:
 
 
 def place_markers(wire: list[dict]) -> tuple[int | None, int | None]:
-    """`mark_breakpoints_with_ttl`, minus the VERIFY special case.
+    """`mark_breakpoints_with_ttl`.
 
-    Returns `(anchor, rolling)` as indices into `wire`. The VERIFY boundary is
-    not reproduced: `is_deep_verify_prompt` keys on a `[deep:VERIFY]` text
-    prefix, and the count of those in this corpus is reported separately so
-    the omission is bounded rather than assumed away.
+    Returns `(anchor, rolling)` as indices into `wire`. An older zo pinned the
+    anchor in front of a `[deep:VERIFY]` prompt; that is not reproduced, and
+    the count of those prompts in this corpus is reported separately so the
+    omission is bounded rather than assumed away.
     """
     rolling_index = None
     for index in range(len(wire) - 1, -1, -1):
@@ -799,7 +799,7 @@ def main() -> int:
           f"리마인더 없으면 {adjacent_markers['without']:,}")
     print(f"  앵커가 리마인더 메시지 자체에 앉은 요청: {anchor_on_reminder:,}")
     print(f"  재현하지 않은 특례: [deep:VERIFY] 프롬프트 {verify_prompts:,} 건 "
-          f"(is_deep_verify_prompt 가 앵커를 따로 고정한다)")
+          f"(예전 zo 는 그 앞에 앵커를 따로 고정했다)")
     print("  이것은 zo 가 프로바이더에게 '어디를 보라' 고 말한 자리의 재현이지, 적중 관측이 아니다.")
 
     # The measured byte/token conversion, hoisted here because §2c-3 normalizes

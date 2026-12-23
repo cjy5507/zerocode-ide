@@ -158,12 +158,7 @@ pub use misc_tools::{
     JUDGMENT_ROW_KIND, STEP_EFFORT_FILE, STEP_EFFORT_SETTING, STEP_JUDGMENT_DEADLINE,
 };
 pub use misc_tools::{
-    build_plan_shadow, cache_settings_for, cache_settings_from_root,
-    model_options_for, model_price_for, plan_cohort_for_turn, plan_priors_for, plan_shadow_path,
-    record_plan_shadow, switch_candidates, CACHE_ANCHOR_TTL_ENV,
-    PlanShadowActual, PlanShadowCandidate, PlanShadowInputs, PlanShadowRow,
-    choose_measured_plan, plan_pins_allow, read_plan_receipts, record_plan_receipt, PlanRunReceipt,
-    measure_plan_usage, PlanUsage,
+    cache_settings_for, cache_settings_from_root, CACHE_ANCHOR_TTL_ENV,
 };
 pub use misc_tools::{
     mark_session_process, registry_locator_for, store_root_for, AgentRegistry, RegistryRecord,
@@ -179,16 +174,12 @@ pub use misc_tools::{
     fold_background_completions_into_input, AGENT_NOTIFICATION_EMPTY_RESULT,
 };
 pub use misc_tools::{
-    assess_turn_complexity_probed,
-    assess_turn_deterministic, assess_turn_orchestration, assess_turn_probed,
-    decide_host_prelude, turn_has_write_intent, HostPrelude,
-    AssessmentReaders, TurnOrchestrationHint, TurnProbeAssessment,
+    assess_turn, assess_turn_deterministic, assess_turn_orchestration, decide_host_prelude,
+    HostPrelude, TurnOrchestrationHint,
 };
 pub use misc_tools::{
-    smart_deep_tier_models, smart_deep_tier_models_for, smart_setting_defaults,
-    smart_turn_routing_and_inventory_for, smart_turn_routing_for, DeepTierModelsSetting,
-    HostOrchestration, PlanShadowSettings,
-    SmartSettingDefaults, SmartTurnRouting,
+    smart_turn_routing_and_inventory_for, smart_turn_routing_for,
+    HostOrchestration, SmartTurnRouting,
 };
 pub use misc_tools::ToolSearchOutput;
 pub use misc_tools::{

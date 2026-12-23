@@ -1,10 +1,10 @@
 //! The append-only JSONL discipline every smart-router shadow ledger keeps.
 //!
 //! A shadow ledger is evidence a later phase reads before a shadow may decide
-//! anything: the plan scorer's (`plan_shadow.rs`) and the typed routing
-//! judgment's (`decision_shadow.rs`). Both write one row per line with one
-//! `O_APPEND` write and stay bounded the same way, so that discipline lives
-//! here once instead of once per ledger.
+//! anything: the typed routing judgment's (`decision_shadow.rs`), the recall
+//! judgment's (`rerank_shadow.rs`) and their siblings'. Each writes one row per
+//! line with one `O_APPEND` write and stays bounded the same way, so that
+//! discipline lives here once instead of once per ledger.
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};

@@ -135,31 +135,15 @@ pub fn raised_at(ledger: &Path) -> bool {
     super::jev_summary::raised_in(&ROUTING, ledger)
 }
 
-/// The routing seat's word under the working directory's settings (t-6346),
-/// read where a caller decides whether a judgment is worth reading anything
-/// for at all; `None` where the settings cannot be read.
+/// Whether the routing seat asks anything under the working directory's
+/// settings (t-6346) — every word but `off`; a settings file that cannot be
+/// read asks nothing.
 #[must_use]
-pub(super) fn mode_here() -> Option<DecisionShadowMode> {
+pub(super) fn asks_here() -> bool {
     std::env::current_dir()
         .ok()
         .and_then(|cwd| decision_shadow_mode_from(&runtime::ConfigLoader::default_for(&cwd)))
-}
-
-/// Whether the routing seat asks anything here — every word but `off`; a
-/// settings file that cannot be read asks nothing.
-#[must_use]
-pub(super) fn asks_here() -> bool {
-    mode_here().is_some_and(DecisionShadowMode::asks)
-}
-
-/// Whether the seat's word lets its answer act here: a person's `on`, or an
-/// `auto` its own ledger raised — the ledger read only for `auto`.
-#[must_use]
-pub(super) fn acts_here(mode: DecisionShadowMode) -> bool {
-    match mode {
-        DecisionShadowMode::Auto => std::env::current_dir().is_ok_and(|cwd| raised_here(&cwd)),
-        other => other.applies(),
-    }
+        .is_some_and(DecisionShadowMode::asks)
 }
 
 /// Where a project's decision shadow ledger lives.
@@ -533,10 +517,10 @@ fn memo() -> &'static Mutex<HashMap<MemoKey, Remembered>> {
     MEMO.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// The probe cell of a task the chat probe was not asked about: its own gate
-/// declined the task, or the person's classifier word calls no probe — the
-/// judgment was asked all the same (t-6346). An explicit absence, like
-/// `not_run`, that no comparison reads.
+/// The probe cell of a task the chat probe was not asked about: the task is a
+/// turn's, or the person's classifier word calls no probe — the judgment was
+/// asked all the same (t-6346). An explicit absence, like `not_run`, that no
+/// comparison reads.
 const PROBE_NOT_ASKED: &str = "not_asked";
 
 /// One task of a batch, owned: it outlives the caller's borrow. `state` is the
@@ -865,10 +849,10 @@ async fn run_shadow_batch(batch: ShadowBatch) {
         }
         return;
     };
-    // Every mode that asks records here: the funnel sends a batch this way
-    // when the seat only records, and when it acts but nothing this time
-    // reads the verdict (t-6346) — a verdict nobody reads is not worth
-    // holding the request for. `off` asks nothing.
+    // Every mode that asks records here: a spawn's batch comes this way when
+    // the seat only records, a turn's always (t-6346) — nothing reads a
+    // verdict on a turn, and a verdict nobody reads is not worth holding the
+    // request for. `off` asks nothing.
     let Some(door) = door else {
         for _ in &shots {
             telemetry::attest_declined(telemetry::HarnessFeature::DecisionShadow, mode.key());
@@ -1043,9 +1027,8 @@ const UNANSWERED: &str = "unanswered";
 /// Whether a model switch says the route the judgment took part in did not
 /// stand: the model it routed to could not serve ([`SwitchTrigger::forced`]
 /// — a quota wall, a refusal, an overload shed, an answer that never came),
-/// or the person named another one themselves. A deep gate's leg borrowing a client for one sub-turn and
-/// the step governor moving a rung are the turn's own design, not a route
-/// unseated, and leave the label alone.
+/// or the person named another one themselves. The step governor moving a rung
+/// is the turn's own design, not a route unseated, and leaves the label alone.
 #[must_use]
 pub fn route_unseated_by(trigger: SwitchTrigger) -> bool {
     trigger.forced() || trigger == SwitchTrigger::Person

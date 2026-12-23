@@ -43,7 +43,7 @@ use zerocode_core::jev::questions::{
     ROUTING_STATE_TASK,
 };
 
-use super::deep_gate::{bash_result_exited_zero, command_is_check_shaped};
+use super::turn_loop::{bash_result_exited_zero, command_is_check_shaped};
 use super::repetition::{fingerprint_tool_call, legacy_repetition_call, TOOL_REPETITION_THRESHOLD};
 use super::tool::is_concurrency_safe;
 use super::{ApiClient, ContentBlock, ConversationMessage, ConversationRuntime, ToolExecutor};
@@ -779,13 +779,12 @@ where
         self.step_effort = config.map(StepEffortState::new);
     }
 
-    /// Whether the governor is standing aside: a deep-gate PLAN/VERIFY/EXEC
-    /// leg or a quota-fallback turn runs on a client of its own, with an
-    /// effort of its own, and the governor's reading of the main loop's
-    /// steps says nothing about that wire — the same suppression the
-    /// per-turn model override keeps in `assemble_request`.
+    /// Whether the governor is standing aside: a quota-fallback turn runs on a
+    /// client of its own, with an effort of its own, and the governor's reading
+    /// of the main loop's steps says nothing about that wire — the same
+    /// suppression the per-turn model override keeps in `assemble_request`.
     fn step_effort_stands_aside(&self) -> bool {
-        self.deep_leg_owns_the_wire() || self.cross_fallback_active()
+        self.cross_fallback_active()
     }
 
     /// The effort the next request carries, when the governor applies —
@@ -816,14 +815,6 @@ where
         Some(cap)
     }
 
-    pub(super) fn effective_effort_override(&self) -> Option<u32> {
-        if self.effective_effort_ceiling().is_some() {
-            None
-        } else {
-            self.effort_override
-        }
-    }
-
     pub(super) fn effective_effort_step(&self) -> Option<EffortStep> {
         let step = self.step_effort_for_request()?;
         let Some(cap) = self.effective_effort_ceiling() else {
@@ -833,11 +824,11 @@ where
     }
 
     /// Start a turn: the counters are the turn's own, and the first request
-    /// goes out on the turn's effort — there is no batch to read yet. An
-    /// internal subturn is a leg of the same turn (a deep-gate PLAN or
-    /// VERIFY, an auto-continuation) and keeps the turn's counters.
-    pub(super) fn begin_step_effort_turn(&mut self, internal_subturn: bool) {
-        if internal_subturn {
+    /// goes out on the turn's effort — there is no batch to read yet. A
+    /// Stop-hook continuation is a leg of the same turn and keeps the turn's
+    /// counters.
+    pub(super) fn begin_step_effort_turn(&mut self, continuation: bool) {
+        if continuation {
             return;
         }
         let Some(state) = self.step_effort.as_mut() else {

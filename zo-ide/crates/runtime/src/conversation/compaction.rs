@@ -9,8 +9,6 @@
 //!   `CLAUDE_CODE_AUTO_COMPACT_INPUT_TOKENS` env var and fall back to a
 //!   percentage of the model's context window.
 
-use decision_core::deep_lane::VerifierParse;
-
 use crate::session::{seal_orphan_tool_uses, ContentBlock, ConversationMessage, MessageRole};
 use crate::usage::TokenUsage;
 
@@ -392,31 +390,10 @@ pub struct TurnSummary {
     /// cleared), if any. Independent of — and much cheaper than — the full
     /// LLM-summarize compaction reported in `auto_compaction`.
     pub microcompact: Option<MicrocompactEvent>,
-    /// The deep-lane adversarial verifier's semantic verdict for this turn,
-    /// sourced from [`crate::DeepOutcome::verification`] when a deep gate ran.
-    /// `Some(true)` = the change was verified-accepted, `Some(false)` =
-    /// rejected/gave up, `None` = no semantic judgment (no deep gate, or a
-    /// no-edit turn). Consumed by the goal controller to gate completion so a
-    /// `/goal` loop never claims success on an unverified turn. Carried as a
-    /// scalar (not the whole `DeepOutcome`) to keep this summary a plain,
-    /// `Eq`-comparable data record decoupled from deep-lane internals.
-    pub deep_verification: Option<bool>,
-    /// The concrete problems the adversarial verifier raised when it rejected
-    /// this turn (the final, unresolved rejection from `DeepOutcome::issues`).
-    /// Empty when the turn was accepted or no deep gate ran. Consumed by the
-    /// goal controller's repair prompt so a rejected `/goal` turn re-prompts the
-    /// model with *what specifically to fix* instead of a generic "try again".
+    /// What a step a host ran by itself reported as failed: the scheduled
+    /// workflow writes one line for a step that did not pass. Empty for a turn
+    /// of the model.
     pub verification_issues: Vec<String>,
-    /// Phase 4 verdict-channel seam: how this turn's VERIFY sub-turn's verdict
-    /// was recovered, sourced from [`crate::DeepOutcome::verifier_parse`].
-    /// `None` when no VERIFY sub-turn ran. See that field's doc for the exact
-    /// "when is this safe to record as a verdict outcome" contract — only
-    /// `Some(VerifierParse::Json | VerifierParse::Salvaged)` is.
-    pub deep_verifier_parse: Option<VerifierParse>,
-    /// The cross-model verifier's model id for this turn's VERIFY sub-turn,
-    /// sourced from [`crate::DeepOutcome::verifier_model`]. `None` = the leg
-    /// ran on the turn's own native model, or no VERIFY leg ran.
-    pub deep_verifier_model: Option<String>,
     /// Set when the turn ended because it exhausted a turn budget (iteration
     /// cap, wall-clock deadline, or tool-call budget) rather than reaching a
     /// natural stop. The work up to the cutoff is preserved in the session and
@@ -444,10 +421,7 @@ impl TurnSummary {
             usage,
             auto_compaction: None,
             microcompact: None,
-            deep_verification: None,
             verification_issues: Vec::new(),
-            deep_verifier_parse: None,
-            deep_verifier_model: None,
             budget_exhausted: None,
             unanswered_attempts: None,
         }
@@ -2738,7 +2712,6 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
                 // so a summary request over a large conversation would re-bill
                 // the entire prefix as cache-write (measured: ~14-25k tokens
                 // per toggle).
-                effort_override: self.effective_effort_override(),
                 effort_step: self.effective_effort_step(),
                 effort_ceiling: self.effective_effort_ceiling(),
                 model_override: None,
@@ -2759,7 +2732,6 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
             tool_choice: None,
             // Compaction summary never escalates effort (thinking stays
             // untouched too — see the cache-invalidation note above).
-            effort_override: None,
             effort_step: None,
             effort_ceiling: None,
             model_override,

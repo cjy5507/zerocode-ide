@@ -4,11 +4,11 @@
 //! `tools/routing-replay/seed.py` picks the transcripts and the ledgers and
 //! reads nothing in them. Everything here is the shipped functions': a turn
 //! is split where a person spoke (`runtime::persons_words::persons_turns`), its
-//! words are read by the keyword tables (`decision_shadow::todays_rule`) and
-//! by the chat probe's gate (`turn::probe_gate_admits`), what it did is read
-//! by `route_label`, and both versions of the question are asked and read by
-//! `runtime`'s own builders and readers, through the door (`JevDoor::at`, a
-//! home of its own: the person's ledger and day count do not move).
+//! words are read by the keyword tables (`decision_shadow::todays_rule`), what
+//! it did is read by `route_label`, and both versions of the question are
+//! asked and read by `runtime`'s own builders and readers, through the door
+//! (`JevDoor::at`, a home of its own: the person's ledger and day count do not
+//! move).
 //!
 //! The label a turn is graded on is what it did — whether the router,
 //! reading the version's complexity, would have picked the tier the level
@@ -28,7 +28,7 @@ use serde_json::{json, Value};
 use zerocode_core::jev::door::JevSettings;
 use zerocode_core::jev::summary::{wilson_lower, WILSON_Z_95};
 use zerocode_core::jev::{
-    Band, Cap, JevUse, Sent, ROUTING, ROUTING_APPLY_DEADLINE_MS, ROUTING_TASK_CHAR_CAP, ZO_STEP_EFFORT,
+    Cap, JevUse, Sent, ROUTING, ROUTING_APPLY_DEADLINE_MS, ROUTING_TASK_CHAR_CAP, ZO_STEP_EFFORT,
 };
 
 use super::jev_gate::{self, JevDoor};
@@ -71,9 +71,6 @@ struct Task {
     prompt: String,
     fingerprint: u64,
     rule: BTreeMap<String, String>,
-    /// The chat probe's own gate admits it: a turn by its band, a spawn by
-    /// this machine's classifier word (`probed`).
-    probe_gate: bool,
     /// What the turn did, read as a level — a spawn's work is its own
     /// session's, not this transcript's.
     observed: Option<RouteTaskComplexity>,
@@ -144,7 +141,6 @@ fn task(turn: bool, description: String, prompt: String, observed: Option<RouteT
         turn,
         fingerprint: super::probe_exec::task_fingerprint(&description, &prompt),
         rule: super::decision_shadow::todays_rule(&description, &prompt),
-        probe_gate: !turn || super::turn::probe_gate_admits(&prompt),
         hangul_permille: zerocode_core::jev::hangul_share_permille(&whole),
         observed,
         recorded: None,
@@ -502,59 +498,13 @@ fn the_routing_seat_replayed_on_this_machines_turns() {
         }
     }
 
-    // The probe's calls and the turn's first request, per policy, over the
-    // replayed turns: today recording (the probe routes every turn its gate
-    // admits), the first version acting behind the probe's gate (the probe
-    // only where the judgment failed), and the second version acting on
-    // every turn (the probe only where it abstained or failed, on a turn the
-    // gate admits). The probe's own wall times are the ones its route-tax
-    // rows recorded on this machine, taken in turn.
+    // The probe's own record: its wall times and failures, from the rows its
+    // route tax wrote on this machine.
     let (mut probe_durations, probe_calls_recorded, probe_failed_recorded) = probe_record(&seed);
     let probe_p50 = percentile(&mut probe_durations, 0.5);
     let probe_p95 = percentile(&mut probe_durations, 0.95);
-    let mut probe_cycle = probe_durations.iter().copied().cycle();
-    let (mut replayed_turns, mut today_probe, mut first_probe, mut second_probe) = (0, 0, 0, 0);
-    let (mut first_asked, mut first_applied, mut first_moving, mut second_applied) = (0, 0, 0, 0);
-    let (mut today_delay, mut first_delay, mut second_delay): (Vec<u64>, Vec<u64>, Vec<u64>) = (Vec::new(), Vec::new(), Vec::new());
-    for (at, (first, second)) in sample.iter().filter_map(|at| answers.get(at).map(|answer| (at, answer))) {
-        let task = &tasks[*at];
-        if !task.turn {
-            continue;
-        }
-        replayed_turns += 1;
-        let probe_ms = probe_cycle.next().unwrap_or_default();
-        let wall = |ms: u64| ms.min(ROUTING_APPLY_DEADLINE_MS);
-        // Today: the probe on the path of every turn its gate admits.
-        today_probe += usize::from(task.probe_gate);
-        today_delay.push(if task.probe_gate { probe_ms } else { 0 });
-        // The first version acting: asked only behind the gate; the probe
-        // only where it failed.
-        if task.probe_gate {
-            first_asked += 1;
-            let answered = first.outcome == "answered";
-            first_applied += usize::from(answered);
-            first_moving += usize::from(answered && first.axes.values().all(|(_, confidence)| *confidence >= 0.5));
-            first_probe += usize::from(!answered);
-            first_delay.push(wall(first.elapsed_ms) + if answered { 0 } else { probe_ms });
-        } else {
-            first_delay.push(0);
-        }
-        // The second version acting: asked on every turn; the probe where it
-        // abstained or failed and the gate admits the turn.
-        let acted = second.reading.as_ref().is_some_and(|reading| reading.band() != Band::Abstain);
-        second_applied += usize::from(acted);
-        let probed = !acted && task.probe_gate;
-        second_probe += usize::from(probed);
-        second_delay.push(wall(second.elapsed_ms) + if probed { probe_ms } else { 0 });
-    }
     #[allow(clippy::cast_precision_loss)]
     let probe_failure_share = (probe_calls_recorded > 0).then(|| probe_failed_recorded as f64 / probe_calls_recorded as f64);
-    let per_hundred = |count: usize| {
-        #[allow(clippy::cast_precision_loss)]
-        let rate = (replayed_turns > 0).then(|| count as f64 * 100.0 / replayed_turns as f64);
-        rate
-    };
-    let delays = |values: &mut Vec<u64>| json!({ "p50Ms": percentile(values, 0.5), "p95Ms": percentile(values, 0.95) });
 
     // The curve the bands are read off (confidence.md: "plot confidence
     // against accuracy on your data"): each version's complexity confidence
@@ -579,7 +529,6 @@ fn the_routing_seat_replayed_on_this_machines_turns() {
         }
         rows.push(json!({
             "turn": task.turn,
-            "probeGate": task.probe_gate,
             "hangulPermille": task.hangul_permille,
             "observed": was.map(RouteTaskComplexity::as_label),
             "rule": task.rule,
@@ -634,22 +583,6 @@ fn the_routing_seat_replayed_on_this_machines_turns() {
         "probe": {
             "recordedCalls": probe_calls_recorded, "recordedFailureShare": probe_failure_share,
             "recordedP50Ms": probe_p50, "recordedP95Ms": probe_p95,
-            "callsPerHundredTurns": {
-                "todayRecording": per_hundred(today_probe),
-                "firstActing": per_hundred(first_probe),
-                "secondActing": per_hundred(second_probe),
-            },
-        },
-        "applied": {
-            "turns": replayed_turns,
-            "firstActingAsked": first_asked, "firstActingApplied": share(first_applied, replayed_turns),
-            "firstActingCouldMoveARoute": share(first_moving, replayed_turns),
-            "secondActingApplied": share(second_applied, replayed_turns),
-        },
-        "turnStartDelay": {
-            "todayRecording": delays(&mut today_delay),
-            "firstActing": delays(&mut first_delay),
-            "secondActing": delays(&mut second_delay),
         },
         "routeOutcomes": outcomes_by_grade(&seed),
         "curveAgainstTheWork": { "first": curve(&first_curve), "second": curve(&second_curve) },

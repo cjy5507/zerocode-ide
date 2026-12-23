@@ -110,13 +110,6 @@ pub enum HarnessFeature {
     /// that works leaves no other durable trace — its whole success condition
     /// is that the user never sees the empty turn.
     EmptyRetryDeescalation,
-    /// A deep-gate `[auto:RETRY]` chain converting: `fired` = a turn whose
-    /// verifier rejected at least once ended Accepted after the retry;
-    /// `failed(gave_up)` = the retry budget was spent and the loop still gave
-    /// up. Measured live at ~$4 median per retry (84 turns), so the
-    /// fired:failed ratio is the evidence that tunes max attempts — without
-    /// it every retry-budget change is blind.
-    DeepRetryConversion,
     /// Mid-generation steering re-issue ("gen-abort"): a correction typed while
     /// the model was still generating abandoned the in-flight call and re-issued
     /// it with the steer folded in, rather than letting the steer wait behind a
@@ -141,9 +134,6 @@ pub enum HarnessFeature {
     /// outside a dispatch is inert, and a tool that finishes in the same poll
     /// wins the race deliberately); neither leaves a trace of its own.
     ToolCancelSettled,
-    /// Session-ledger green checks joined into a deep-gate VERIFY leg's
-    /// objective section, beside this attempt's own post-edit greens.
-    VerifiedStateVerifyLeg,
 }
 
 impl HarnessFeature {
@@ -161,10 +151,8 @@ impl HarnessFeature {
             Self::InformationTopology => "info_topology",
             Self::WorkflowRelay => "workflow_relay",
             Self::EmptyRetryDeescalation => "empty_retry_deescalation",
-            Self::DeepRetryConversion => "deep_retry_conversion",
             Self::SteeringReissue => "steering_reissue",
             Self::ToolCancelSettled => "tool_cancel_settled",
-            Self::VerifiedStateVerifyLeg => "verified_state_verify_leg",
         }
     }
 
@@ -182,10 +170,8 @@ impl HarnessFeature {
             Self::InformationTopology,
             Self::WorkflowRelay,
             Self::EmptyRetryDeescalation,
-            Self::DeepRetryConversion,
             Self::SteeringReissue,
             Self::ToolCancelSettled,
-            Self::VerifiedStateVerifyLeg,
         ]
     }
 
@@ -350,18 +336,6 @@ impl AblationSet {
     pub fn is_empty(&self) -> bool {
         self.features.is_empty()
     }
-
-    /// The suppressed features' keys, in display order — what a run's own
-    /// report prints so a result carries the arm it was measured in.
-    #[must_use]
-    pub fn keys(&self) -> Vec<&'static str> {
-        HarnessFeature::all()
-            .iter()
-            .copied()
-            .filter(|feature| self.contains(*feature))
-            .map(HarnessFeature::key)
-            .collect()
-    }
 }
 
 /// One feature's counters: firings, plus per-reason tallies of the two kinds
@@ -410,12 +384,6 @@ impl HarnessAttestLedger {
             features: BTreeMap::new(),
             ablation,
         }
-    }
-
-    /// The holdout this ledger classifies firings against.
-    #[must_use]
-    pub fn ablation(&self) -> &AblationSet {
-        &self.ablation
     }
 
     /// Record one successful firing, marking it a leak when the feature was
@@ -562,12 +530,6 @@ fn resolved_ablation() -> &'static ResolvedAblation {
     })
 }
 
-/// The features suppressed in this process.
-#[must_use]
-pub fn ablation_set() -> AblationSet {
-    resolved_ablation().set.clone()
-}
-
 /// The reason [`ABLATION_ENV`] was rejected, when it was. On `Some` nothing is
 /// held out, so the caller has to say it: the run looks like a control arm and
 /// is not one.
@@ -699,7 +661,7 @@ mod tests {
         assert!(parsed.contains(HarnessFeature::RoutingProbe));
         assert!(parsed.contains(HarnessFeature::SkillSearch));
         assert!(!parsed.contains(HarnessFeature::InformationTopology));
-        assert_eq!(parsed.keys(), vec!["routing_probe", "skill_search"]);
+        assert_eq!(parsed.features.len(), 2);
 
         assert!(AblationSet::parse("").expect("empty spec").is_empty());
         assert_eq!(
@@ -857,7 +819,7 @@ mod tests {
         // The default arm: nothing set, nothing suppressed. Asserted through
         // the process-wide accessors so a stray ablation in the test
         // environment would surface here rather than skewing a measurement.
-        assert!(ablation_set().is_empty(), "tests must run in the production arm");
+        assert!(resolved_ablation().set.is_empty(), "tests must run in the production arm");
         assert_eq!(ablation_spec_error(), None);
         assert!(
             !attest_ablated(HarnessFeature::InformationTopology),

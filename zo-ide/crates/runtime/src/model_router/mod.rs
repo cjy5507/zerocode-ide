@@ -14,10 +14,10 @@ mod decision;
 mod inventory;
 mod learned;
 mod outcome;
-mod plan;
 mod policy;
 mod probe;
 mod selector;
+mod switch;
 mod target;
 mod tiering;
 
@@ -29,12 +29,6 @@ pub use inventory::{
     ListPrice, ModelDescriptor, ModelInventory, ModelSource, UsableModelInventory, MICRO_USD_PER_USD, RELEASE_RANKS_PER_MAJOR,
 };
 pub use tiering::{classify_model_tiers, stronger_by_class_or_price, ImplRung, ModelBand, ModelTierAssignment};
-pub use plan::{
-    choose_plan, plan_candidates, plan_evidence_from_records, score_plan,
-    CacheState as PlanCacheState, ChoiceReason,
-    CostBreakdown, CostTerm, ModelOption, ModelPrice, PlanCandidate, PlanChoice, PlanCohort, PlanContext,
-    PlanEstimate, PlanEvidence, PlanEvidenceRecords, PlanPriors, ScoredPlan, SwitchTrigger, VerifyMode,
-};
 pub use accuracy::{
     orchestration_accuracy, read_orchestration_accuracy, AccuracyReport, ACCURACY_MIN_DECISIVE,
 };
@@ -51,7 +45,7 @@ pub use decision::{
 };
 pub use learned::{learned_rate, LearnedSpecialtyEntry, LearnedSpecialtyHint};
 pub use outcome::{
-    is_terminal_outcome_status, read_route_outcomes, read_route_outcomes_since,
+    is_terminal_outcome_status, read_route_outcomes,
     record_route_outcome, resolve_verdict_basis, route_outcome_log_path,
     summarize_decisions_by_kind, summarize_route_outcomes,
     summarize_route_outcomes_with_canonicalizer, verify_metrics, weakest_decision_kind,
@@ -61,9 +55,9 @@ pub use outcome::{
     OUTCOME_COMPLETED, OUTCOME_FAILED, OUTCOME_STOPPED, SEAT_SAMPLE_SOURCE,
 };
 pub use policy::{
-    deep_tier_model_matches, default_deep_tier_models, default_difficulty_tier, dynamic_deep_tier_models,
+    default_difficulty_tier, dynamic_deep_tier_models,
     escalate_complexity, exploration_slot_for_route,
-    implementation_escalation_allowed, implementation_route_model_allowed, is_deep_tier_model, is_reserved_orchestrator_model,
+    implementation_escalation_allowed, implementation_route_model_allowed, is_reserved_orchestrator_model,
     recommended_effort_for,
     route_model, route_model_fallback_candidates, EffortCeiling, FreshnessPolicy, LaneRouteMetadata, ModelCapability, ModelStatus,
     ModelTier, RouteAudit, RouteAutoClassifierMode, RouteConfidence, RouteContextNeed,
@@ -77,11 +71,12 @@ pub use calibration::{
 };
 pub use probe::{
     fuse_probe_assessment, parse_probe_response, probe_prompt, rubric_task_text, rubric_task_whole,
-    ProbeAssessment, ProbeFusion, ProbeFusionEffect, RouteAssessmentProvenance, RouteTaskIntent, RubricAxis,
+    ProbeAssessment, ProbeFusion, RouteTaskIntent, RubricAxis,
     COMPLEXITY_AXIS, CONFIDENCE_AXIS, DECISION_RUBRIC_VERSION, INTENT_AXIS, RISK_AXIS,
     ROUTING_RUBRIC, RUBRIC_TASK_CHAR_CAP,
 };
 pub use selector::{RoleOverride, RoleSelector};
+pub use switch::SwitchTrigger;
 pub use target::{
     BuiltinSubagentProfile, RouteRole, RoutingTarget, SubagentProfileId, SubagentProfileKind,
 };

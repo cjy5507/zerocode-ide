@@ -31,10 +31,6 @@
 
 ## 사용
 
-`smart.plan.apply: true`는 비용 기반 턴 선택을 명시적으로 켠다(기본 `false`). 같은 프로젝트·역할·난이도·위험도와 정확한 모델·effort·실행 형태·검증 방식으로 비교하며, 최근 28일 안의 독립 과업 영수증이 현재 경로와 대안 각각 12개 이상 있어야 한다. 객관 검사 통과율은 최소 90%, 전체 관측 비용 절감은 최소 10%를 요구한다. 모델 변경의 문맥 재전송 비용도 더하며, 명시한 모델·effort는 변경하지 않는다.
-
-현재 적용 가능한 형태는 `smart.policy: "classic"`에서 객관 검사 명령이 있는 단독 턴이다. Architect의 역할 분리 계약이나 명시적인 걸음 조절 정책을 덮어쓰지 않고 보류한다. 기록은 `smart-router/plan-receipts.jsonl`에 남으며, 부족한 표본·실패한 검사·손상된 기록·클라이언트 준비 실패는 기존 실행으로 돌아간다. 하위 작업 비용 미정산, 압축, 모델/effort 변경, 누락된 사용량, 혼합 캐시 TTL 등은 미상으로 남겨 자동 선택 근거에서 제외한다. 달러는 공개 단가로 계산한 API 환산값이며 구독 요금 청구액이 아니다. 적용 시 턴에 선택한 모델이 표시된다.
-
 ```bash
 zo                                   # 대화형 TUI (이벤트 채널 :0 자동)
 zo --model astra --effort xhigh      # 별칭 또는 릴리즈 id (gpt-6-astra)
@@ -169,17 +165,15 @@ zo가 값싼 모델에 맡기는 일 가운데 둘은 세션이 쓰는 공급자
 스마트 라우터의 난이도 판정(`smart.autoClassifier`, 기본 `probed`)도 같은 규칙을 따른다. 턴의 말과 도우미의 과업 글은 세션이 쓰는 공급자의 빠른 모델에만 묻는다. 판정을 부르는 설정값은 `probed` 하나다: `deterministic` · `assisted`에서는 턴에도 도우미에도 빠른 모델 판정을 묻지 않는다(Jev 판단을 켠 세션이 비교용으로 뽑는 대조 표본도 묻지 않고, Jev 판단 자체는 그 스위치대로 묻는다). `off`는 판정도 Jev 판단도 묻지 않는다 — 도우미의 모델 고르기까지 끄려면 `smart.enabled: false`. 세션의 공급자는 모델 카탈로그가 먼저 말한다: 모델을 `<공급자 키>/<id>`로 적었으면 id가 어떻게 읽히든 그 키의 공급자이고(`openai/gemini-…` 세션은 OpenAI의 빠른 모델에 묻는다), 카탈로그에 손으로 적은 줄은 적힌 공급자의 것이다. 접기 · 나누기도 같은 읽기를 쓴다. 제 빠른 모델이 없는 세션은 묻지 않고 낱말 판정표만 쓴다(Jev 판단을 켠 세션은 그 답이 대신 정한다).
 
 스마트 라우팅(`smart.enabled`, 기본 켜짐)이 뜻해서 연결된 다른 공급자를 쓰는 길은 그대로 있다. 아래는 그 길과 각 길에 닿는 키다(키 이름과 기본값은 코드에서 확인했고, 바꾼 뒤의 동작은 재지 않았다).
-- 검증 다리가 다른 공급자의 모델로 교차 확인한다: `smart.verifyCrossProvider`(기본 `true`)를 끄면 주 모델의 공급자에서 고른다.
 - 구현이 아닌 도우미(탐색 · 분석 · 조사 · 검토 · 검증)의 모델은 라우터가 점수로 고르며, 다른 공급자의 모델일 수 있다. 검토 · 검증 역할에는 `smart.allowCrossProviderDiversity`(기본 `true`)가 다른 공급자 모델에 가산점을 더한다 — 끄면 그 가산점만 없어지고, 다른 공급자 모델이 후보에서 빠지지는 않는다. 자동으로 고르는 도우미를 한 공급자 안에 두려면 `smart.providerAllowlist`에 그 공급자만 적는다(예: `["anthropic"]`; `openai` · `google`). 이 목록은 자동 고르기만 거르고, 사람이 제 문서에 지정한 모델은 목록 밖이어도 쓰인다(저장소가 지정한 모델은 목록 안에서만 쓰인다 — 아래). 구현 도우미는 부모의 공급자에 묶인다. 기본 정책(Architect)이 검증 다리와 계획 단계를 고르는 연결된 최상위 모델 풀도 이 목록으로 거르고, 목록이 거기서 아무것도 남기지 않으면 세션의 공급자 것을 쓴다.
 - 주 모델의 쿼터가 차면 그 턴을 다른 공급자의 모델로 이어 간다: `smart.quotaFallback`(기본 `true`).
 - 거절이 두 번 이어지면 카탈로그가 정한 다른 공급자의 모델로 넘긴다: `smart.classifierFallback`(기본 `ask` — 키보드 앞의 사람에게 먼저 묻고, 아무도 답할 수 없으면 넘기지 않는다. `off`는 넘기지 않고, `auto`는 묻지 않고 넘긴다).
 - 주 모델의 답이 번번이 깨진 것으로 끝나(`MALFORMED_RESPONSE` 등) 다시 묻기를 다 쓰면 그 턴만 쿼터 넘김의 모델로 이어 간다: `smart.quotaFallback`이 켜져 있고 `smart.classifierFallback`이 `auto`일 때만이다. `ask` · `off`에서는 넘기지 않고 「다시 보내거나 /model로 바꾸라」는 안내로 끝난다. 다음 턴은 고른 모델에서 다시 시작한다.
-- 계획을 먼저 하는 모드(기본 아님)에서 주 모델이 최상위 등급이 아니면 계획 단계를 연결된 최상위 모델에 맡긴다.
-- `"smart": {"enabled": false}`는 위 여섯을 함께 끈다.
+- `"smart": {"enabled": false}`는 위 넷을 함께 끈다.
 - 저장소가 커밋한 설정(`<작업 폴더>/.zo/settings.json`)은 아래 키에서 사람의 값보다 넓히지 못한다(좁히기만 한다). 적은 키와 값 밖의 설정은 이 규칙 밖이다.
-  - `smart.enabled` · `smart.autoClassifier` · `smart.classifierFallback` · `smart.orchestration` · `smart.verifyCrossProvider` · `smart.quotaFallback` · `smart.allowCrossProviderDiversity`: 사람이 끄거나 낮춘 값을 저장소가 다시 켜거나 올리지 못한다. 판정 설정값은 `off` → `deterministic` · `assisted` → `probed` 차례로 더 묻고, 거절 넘김은 `off` → `ask` → `auto` 차례로 더 쉽게 다른 모델로 넘어가며, 호스트 오케스트레이션은 `model` · `off`(호스트가 도우미를 띄우지 않음) → `auto` 차례다. 키의 값을 읽는 규칙(대소문자 · 모르는 값 · 안 적은 값)은 그 키를 읽는 쪽과 같다.
+  - `smart.enabled` · `smart.autoClassifier` · `smart.classifierFallback` · `smart.orchestration` · `smart.quotaFallback` · `smart.allowCrossProviderDiversity`: 사람이 끄거나 낮춘 값을 저장소가 다시 켜거나 올리지 못한다. 판정 설정값은 `off` → `deterministic` · `assisted` → `probed` 차례로 더 묻고, 거절 넘김은 `off` → `ask` → `auto` 차례로 더 쉽게 다른 모델로 넘어가며, 호스트 오케스트레이션은 `model` · `off`(호스트가 도우미를 띄우지 않음) → `auto` 차례다. 키의 값을 읽는 규칙(대소문자 · 모르는 값 · 안 적은 값)은 그 키를 읽는 쪽과 같다.
   - `smart.providerAllowlist`: 사람의 목록 안에서만 줄인다.
-  - `modelRouter`에서 저장소가 적은 고정(`"mode": "pinned"`)과 계열 선택자: 사람의 허용 목록 안에서만 쓰이고, 파일을 고칠 수 있는 도우미와 Architect의 구현 모델을 세션의 공급자 밖으로 옮기지 못하며, 사람이 검증 교차를 껐으면 검증 다리도 옮기지 못한다.
+  - `modelRouter`에서 저장소가 적은 고정(`"mode": "pinned"`)과 계열 선택자: 사람의 허용 목록 안에서만 쓰이고, 파일을 고칠 수 있는 도우미와 Architect의 구현 모델을 세션의 공급자 밖으로 옮기지 못한다.
   - `smart.deepTierModels`: 저장소가 적은 것은 「사람이 고른 모델」로 치지 않는다.
   - `smart.policy`: 사람이 `classic`이면 저장소의 다른 값은 빠진다.
   - `modelRouter`의 사람의 고정 · 선택자: 저장소가 같은 역할을 `"mode": "auto"` · `"deleted"`나 다른 모델로 적어도, `modelRouter` · `roles`를 객체가 아닌 값으로 적어도 사람의 것이 선다.
