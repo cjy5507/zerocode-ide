@@ -118,8 +118,8 @@ use turn_end::{
 // Reminder items the staying prompt-submit/hook code + `compaction` still reference.
 pub(crate) use reminders::STATE_DISTILL_REMINDER_PREFIX;
 use reminders::{
-    build_user_prompt_hook_context_reminder, escape_low_trust_reminder_body,
-    TODO_PROGRESS_REMINDER_PREFIX, USER_PROMPT_HOOK_CONTEXT_REMINDER_PREFIX,
+    build_user_prompt_hook_context_reminder, TODO_PROGRESS_REMINDER_PREFIX,
+    USER_PROMPT_HOOK_CONTEXT_REMINDER_PREFIX,
 };
 // Reminder seams the `#[cfg(test)] mod tests` reaches through `super::`.
 #[cfg(test)]
@@ -970,11 +970,6 @@ pub struct ConversationRuntime<C, T> {
     /// Settings `specLiteralAutopatchEnabled`: whether a finished turn runs the
     /// spec-literal gate ([`turn_end::spec_literal_autopatch`]). Defaults off.
     spec_literal_autopatch_enabled: bool,
-    /// True after the runtime has deferred preflight precompaction once to give
-    /// `StateDistill` a request-visible working-state snapshot. Stored separately
-    /// from the transient prompt because the prompt is cleared at turn start;
-    /// this flag prevents repeatedly starving precompaction in long sessions.
-    state_distill_deferred_precompaction: bool,
     /// Where the current turn stands in the answer to a refused request
     /// (`overflow_recovery`): the picture cap a refusal for bytes asked for,
     /// and whether the turn has compacted for it. Reset when a turn starts and
@@ -2098,7 +2093,6 @@ where
             resolved_tool_use_fingerprints: std::cell::RefCell::default(),
             auto_compaction_enabled: feature_config.auto_compact_enabled(),
             spec_literal_autopatch_enabled: feature_config.spec_literal_autopatch_enabled(),
-            state_distill_deferred_precompaction: false,
             overflow_recovery: overflow_recovery::OverflowRecovery::default(),
             summary_ahead: None,
             precompaction_warned: false,
@@ -2960,8 +2954,6 @@ where
                 }
                 if let Some(event) = self.maybe_auto_compact_preflight() {
                     auto_compaction.get_or_insert(event);
-                } else {
-                    self.maybe_state_distill_preflight();
                 }
             } else {
                 if let Some(event) = self.maybe_microcompact() {
@@ -2969,8 +2961,6 @@ where
                 }
                 if let Some(event) = self.maybe_auto_compact() {
                     auto_compaction.get_or_insert(event);
-                } else {
-                    self.maybe_state_distill();
                 }
             }
 
@@ -3743,8 +3733,6 @@ where
         }
         if let Some(event) = self.maybe_auto_compact() {
             auto_compaction.get_or_insert(event);
-        } else {
-            self.maybe_state_distill();
         }
 
         let summary = self.build_turn_summary(

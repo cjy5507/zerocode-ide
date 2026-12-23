@@ -6109,7 +6109,7 @@ const CONTEXT_WAITS: &str = "runs when this turn ends";
 /// compaction window is not the model's, so the row naming it stands; no
 /// reminder waits and no memory recall is set up, so neither of their rows
 /// does; auto-compaction is on.
-const CONTEXT_BREAKDOWN: [&str; 12] = [
+const CONTEXT_BREAKDOWN: [&str; 11] = [
     "Context",
     "  Window             # tokens",
     "  In use             # (#%)",
@@ -6118,7 +6118,6 @@ const CONTEXT_BREAKDOWN: [&str; 12] = [
     "  Compaction window  # tokens (ladder % of this; In use % of Window)",
     "  Ladder",
     "    Microcompact     # (#%)",
-    "    State distill    # (#%)",
     "    Warn             # (#%)",
     "    Auto compact     # (#%)",
     "  Headroom           # until auto-compact",

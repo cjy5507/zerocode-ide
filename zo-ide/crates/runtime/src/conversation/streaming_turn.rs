@@ -1550,7 +1550,6 @@ where
                     auto_compaction.get_or_insert(event);
                     Some(event)
                 } else {
-                    self.maybe_state_distill_preflight();
                     self.maybe_precompaction_warn_streaming(&render_tx, &id_gen)
                         .await;
                     None
@@ -1563,7 +1562,6 @@ where
                     auto_compaction.get_or_insert(event);
                     Some(event)
                 } else {
-                    self.maybe_state_distill();
                     self.maybe_precompaction_warn_streaming(&render_tx, &id_gen)
                         .await;
                     None
@@ -3728,7 +3726,6 @@ where
         if let Some(event) = self.maybe_auto_compact_streaming(&render_tx, &id_gen).await {
             auto_compaction.get_or_insert(event);
         } else {
-            self.maybe_state_distill();
             self.maybe_precompaction_warn_streaming(&render_tx, &id_gen)
                 .await;
         }

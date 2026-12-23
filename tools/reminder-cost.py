@@ -165,7 +165,7 @@ KIND_TABLE: list[tuple[str, str, str]] = [
 # so, which is itself a finding (the corpus spans versions).
 KIND_SITES: dict[str, str] = {
     "recalled-memory": "crates/runtime/src/memory/recall.rs:RECALL_SECTION_HEADER + render_recalled_memory_section",
-    "state-distill": "crates/runtime/src/conversation/reminders.rs:STATE_DISTILL_REMINDER_PREFIX",
+    "state-distill": "(no live site -- corpus fossil)",
     "verified-state": "(no live site -- corpus fossil)",
     "todo-progress": "crates/runtime/src/conversation/reminders.rs:todo_progress_reminder_for",
     "edited-files": "crates/runtime/src/turn_trace.rs:EDITED_FILES_REMINDER_PREFIX",

@@ -400,9 +400,6 @@ where
 
     pub fn set_auto_compaction_enabled(&mut self, enabled: bool) {
         self.auto_compaction_enabled = enabled;
-        if !enabled {
-            self.state_distill_deferred_precompaction = false;
-        }
     }
 
     /// Builder-style variant of [`Self::set_async_api_client`].
@@ -982,12 +979,6 @@ where
     }
 
     #[must_use]
-    pub fn state_distill_input_tokens_threshold(&self) -> u64 {
-        self.context_policy
-            .state_distill_threshold(self.auto_compaction_window())
-    }
-
-    #[must_use]
     pub fn precompaction_input_tokens_threshold(&self) -> u64 {
         self.precompaction_input_tokens_threshold
     }
@@ -1508,14 +1499,9 @@ where
             None,
         );
         self.replace_transient_system_reminder_by_prefix(
-            super::STATE_DISTILL_REMINDER_PREFIX,
-            None,
-        );
-        self.replace_transient_system_reminder_by_prefix(
             super::reminders::TODO_PROGRESS_REMINDER_PREFIX,
             None,
         );
-        self.state_distill_deferred_precompaction = false;
         self.hook_runner.bind_session(&session);
         self.session = session;
     }

@@ -31,9 +31,9 @@ pub(super) const PLAN_IN_VIEW_WINDOW: usize = 2 * PERSISTED_REMINDER_DEDUPE_WIND
 /// refreshed (replace-by-prefix) after each tool batch and cleared at turn start
 /// rather than accumulating. See [`ConversationRuntime::reinject_todo_progress_reminder`].
 pub(super) const TODO_PROGRESS_REMINDER_PREFIX: &str = "[zo:todo-progress]";
-/// Prefix marking the transient distilled working-state reminder. It is
-/// refreshed by threshold-driven state distillation and cleared at turn start
-/// so stale snapshots never accumulate across turns or compaction rounds.
+/// Prefix of the working-state summary older versions wrote into a
+/// conversation as its context filled up. Nothing writes it now; stored
+/// sessions still hold copies, and a local summary must not quote them.
 pub(crate) const STATE_DISTILL_REMINDER_PREFIX: &str = "[zo:state-distill]";
 /// Transient reminder carrying `SessionStart` hook `additionalContext`.
 pub(super) const SESSION_START_HOOK_CONTEXT_REMINDER_PREFIX: &str =
@@ -80,7 +80,7 @@ pub(super) fn todo_progress_reminder_for(cwd: &std::path::Path, session_id: &str
     crate::todo_progress::render_todos_reminder(&todos)
         .map(|body| format!("{TODO_PROGRESS_REMINDER_PREFIX}\n{body}"))
 }
-pub(super) fn escape_low_trust_reminder_body(body: &str) -> String {
+fn escape_low_trust_reminder_body(body: &str) -> String {
     body.lines()
         .map(|line| {
             let escaped = line
@@ -701,10 +701,9 @@ where
         self.empty_retry_effort_cap = None;
         self.empty_answers = 0;
         self.replace_transient_system_reminder_by_prefix(EMPTY_STREAM_RETRY_REMINDER_PREFIX, None);
-        // Start each turn without stale plan/state/hook reminders; they are
-        // refreshed later from durable state / threshold checks when relevant.
+        // Start each turn without stale plan/hook reminders; they are
+        // refreshed later from durable state when relevant.
         self.replace_transient_system_reminder_by_prefix(TODO_PROGRESS_REMINDER_PREFIX, None);
-        self.replace_transient_system_reminder_by_prefix(STATE_DISTILL_REMINDER_PREFIX, None);
         self.replace_transient_system_reminder_by_prefix(
             USER_PROMPT_HOOK_CONTEXT_REMINDER_PREFIX,
             None,
