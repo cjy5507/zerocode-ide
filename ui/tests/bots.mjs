@@ -709,11 +709,11 @@ async function checkAuditChat(page, baseUrl) {
 /* Audit items 5, 6, 12, 13, 14 and 15 (12-09), the one-line help for 직접 제어, and the two controls that stay until the
  * person decides on them (3 and 9): what the window's chrome says, in the five languages. */
 const CHROME_WORDS = {
-  ko: { roleMemory: "역할 · 기억", save: "저장", role: "역할", memory: "기억", edit: "봇 편집 · 삭제", every: "반복 간격", unit: "분마다", limits: "최소 15분 · 1/20개", saved: "저장했습니다", help: "자동 실행(루틴·릴레이)과 대기 줄을 잠시 멈추고 직접 대화합니다" },
-  en: { roleMemory: "Role · Memory", save: "Save", role: "Role", memory: "Memory", edit: "Edit / delete bot", every: "Repeat every", unit: "minutes", limits: "At least 15 min · 1/20 routines", saved: "Saved", help: "Pauses automatic runs (routines, relays) and the queue for a moment so you can talk to the bot yourself" },
-  es: { roleMemory: "Rol · Memoria", save: "Guardar", role: "Rol", memory: "Memoria", edit: "Editar / eliminar bot", every: "Repetir cada", unit: "minutos", limits: "Mínimo 15 min · 1/20 rutinas", saved: "Guardado", help: "Pausa un momento las ejecuciones automáticas (rutinas, relevos) y la cola para que hables tú con el bot" },
-  ja: { roleMemory: "役割 · 記憶", save: "保存", role: "役割", memory: "記憶", edit: "ボット編集 · 削除", every: "繰り返し間隔", unit: "分ごと", limits: "最短 15 分 · 1/20 件", saved: "保存しました", help: "自動実行（ルーチン・リレー）と待機列を一時停止して、直接会話します" },
-  zh: { roleMemory: "角色 · 记忆", save: "保存", role: "角色", memory: "记忆", edit: "编辑 · 删除机器人", every: "重复间隔", unit: "分钟一次", limits: "最短 15 分钟 · 1/20 个", saved: "已保存", help: "暂停自动运行（例行任务、接力）和等待队列，由你直接与机器人对话" },
+  ko: { roleMemory: "역할 · 기억", save: "저장", role: "역할", memory: "기억", edit: "봇 편집 · 삭제", every: "반복 간격", unit: "분마다", limits: "최소 15분 · 1/20개", saved: "저장했습니다", help: "켜면 이 봇의 대기 줄에 있던 글이 멈춥니다. 끈 뒤 「다시 보내기」를 눌러야 나갑니다." },
+  en: { roleMemory: "Role · Memory", save: "Save", role: "Role", memory: "Memory", edit: "Edit / delete bot", every: "Repeat every", unit: "minutes", limits: "At least 15 min · 1/20 routines", saved: "Saved", help: "Turning this on pauses what is waiting in this bot’s queue. To send it, turn this off, then press “Resume sending”." },
+  es: { roleMemory: "Rol · Memoria", save: "Guardar", role: "Rol", memory: "Memoria", edit: "Editar / eliminar bot", every: "Repetir cada", unit: "minutos", limits: "Mínimo 15 min · 1/20 rutinas", saved: "Guardado", help: "Al activarlo, queda en pausa lo que espera en la cola de este bot. Para enviarlo, desactívalo y pulsa «Reanudar envíos»." },
+  ja: { roleMemory: "役割 · 記憶", save: "保存", role: "役割", memory: "記憶", edit: "ボット編集 · 削除", every: "繰り返し間隔", unit: "分ごと", limits: "最短 15 分 · 1/20 件", saved: "保存しました", help: "オンにすると、このボットの待機列にある文が止まります。オフにしてから「送信を再開」を押すと送られます。" },
+  zh: { roleMemory: "角色 · 记忆", save: "保存", role: "角色", memory: "记忆", edit: "编辑 · 删除机器人", every: "重复间隔", unit: "分钟一次", limits: "最短 15 分钟 · 1/20 个", saved: "已保存", help: "开启后，此机器人队列中等待的消息会暂停。关闭后点击“恢复发送”才会发出。" },
 };
 
 async function checkConversationLayout(page, baseUrl) {
@@ -2627,7 +2627,7 @@ async function checkBotsAtWork(page, baseUrl) {
     }
   }, scene);
 
-  await stageB2Case(page, baseUrl, "an empty list of routines says what one is", async () => {
+  await stageB2Case(page, baseUrl, "an empty list of routines says what one is, and a busy room is not told to be deleted", async () => {
     const none = page.locator("#routines-none");
     const routines = (more) => page.evaluate((more) => {
       const s = window.__TEST_STATE__;
@@ -2637,6 +2637,13 @@ async function checkBotsAtWork(page, baseUrl) {
     await routines({ routines: [] });
     await none.waitFor();
     same(await none.innerText(), "정해 둔 간격마다 봇에게 같은 일을 맡깁니다. 이 앱이 켜져 있을 때 돕니다.", "what a routine is");
+
+    await page.evaluate(() => { window.__TEST_STATE__.nextSendError = "channel_busy"; });
+    await page.fill("#composer-input", "지금 되나요?");
+    await page.locator("#btn-send").click();
+    const info = page.locator("#last-compile-info");
+    await info.filter({ hasText: "아직 답하는 중입니다" }).waitFor();
+    expect(!(await info.innerText()).includes("삭제"), "a room that is still answering says so to the person who sends");
   });
 }
 

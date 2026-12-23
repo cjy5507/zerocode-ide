@@ -2462,7 +2462,7 @@
       [/invalid room members/i, () => t("bots.errRoomMembers", "참여할 봇을 중복 없이 최대 {{max}}개까지 선택하세요.", { max: state.maxRoomMembers })],
       [/^channel_already_exists:/i, () => t("bots.errChannelAlreadyExists", "이미 있는 방입니다")],
       [/^cannot_delete_main_channel$/i, () => t("bots.errCannotDeleteMainChannel", "기본 대화방(#ch-main)은 삭제할 수 없습니다.")],
-      [/^channel_busy$/i, () => t("bots.errChannelBusy", "진행 중인 대화가 끝나야 방을 삭제할 수 있습니다.")],
+      [/^channel_busy$/i, () => t("bots.errRoomBusy", "이 방에서 아직 답하는 중입니다. 끝난 뒤에 다시 시도하세요.")],
       [/^channel_has_queued_messages:(\d+)/i, () => {
         const count = words.match(/^channel_has_queued_messages:(\d+)/i)?.[1] ?? "0";
         return t("bots.errChannelHasQueued", "대기 중인 메시지 {{count}}건을 비운 뒤 방을 삭제할 수 있습니다.", { count });
@@ -3883,7 +3883,8 @@
   function showRoomHint(words) {
     dom.roomModalHint.dataset.refused = words;
     dom.roomModalHint.hidden = !words;
-    dom.roomModalHint.textContent = words ? plainError(words) : "";
+    dom.roomModalHint.textContent = words
+      ? plainRoomError(words, t("bots.errChannelBusy", "진행 중인 대화가 끝나야 방을 삭제할 수 있습니다.")) : "";
     dom.roomModalName?.setAttribute("aria-invalid", String(Boolean(words && /channel name/i.test(words))));
   }
 
@@ -4794,7 +4795,7 @@
       b.type = "button";
       b.className = cls;
       b.textContent = label;
-      if (decision === "take_control") b.title = t("bots.takeControlHelp", "자동 실행(루틴·릴레이)과 대기 줄을 잠시 멈추고 직접 대화합니다");
+      if (decision === "take_control") b.title = t("bots.takeControlHelp", "켜면 이 봇의 대기 줄에 있던 글이 멈춥니다. 끈 뒤 「다시 보내기」를 눌러야 나갑니다.");
       b.addEventListener("click", (ev) => void resolveApproval(appr, decision, undefined, ev));
       actions.appendChild(b);
     }
