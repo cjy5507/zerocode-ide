@@ -2546,9 +2546,11 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
     /// re-seals them and nothing is lost.
     ///
     /// Sits between `prepare_compaction` and the summary request on purpose:
-    /// the seat changes what the summary READS, never what the session holds,
-    /// and a fallback to the local summarizer re-prepares from the session
-    /// and reads everything — which is what a compaction did before the seat.
+    /// the seat decides whether a summary is needed at all
+    /// ([`Self::retains_originals`]) and what a FRESH summary request reads,
+    /// never what the session holds. A summary that continues the live
+    /// conversation, and the local summarizer, read everything — which is
+    /// what a compaction did before the seat.
     ///
     /// `&mut self` rather than `&self`, although nothing here is written:
     /// the future holds the borrow across the seat's await, and a shared
@@ -2621,12 +2623,9 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
     /// is conservative (trips only on egregious fabrication), so a faithful
     /// summary passes through unchanged.
     fn faithful_summary_or_local(raw_summary: String, plan: &CompactionPlan) -> String {
-        if summary_fabricates_identifiers(
-            &raw_summary,
-            &plan.messages_to_compact,
-            plan.existing_anchor.as_ref(),
-        ) {
-            LocalSummarizer.summarize(&plan.messages_to_compact)
+        let evicted = plan.live_messages();
+        if summary_fabricates_identifiers(&raw_summary, evicted, plan.existing_anchor.as_ref()) {
+            LocalSummarizer.summarize(evicted)
         } else {
             raw_summary
         }
@@ -2745,16 +2744,21 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
     /// nothing and wrote the whole history again (15 of 22 summaries
     /// measured, 268k-460k tokens each). The instruction names the tail, so
     /// the summary leaves it out.
+    ///
+    /// And P5 sends the messages as the conversation holds them, relevance
+    /// drops included: a body blanked in the middle ends the cached prefix
+    /// there. All 31 summaries that followed a drop wrote the history again
+    /// (11.9M tokens, 2026-12-20 to 23), to save the cached read of 15k.
     pub(super) fn compaction_summary_request(
         &self,
         plan: &CompactionPlan,
         focus: Option<&str>,
     ) -> ApiRequest {
-        let messages = plan.messages_to_compact.as_slice();
         // P4: an explicitly configured same-provider fast model takes the
         // summary; otherwise the client's bound model.
         let model_override = compaction_model_override(self.context_model.as_deref());
         if model_override.is_none() && cached_prefix_summary_enabled() {
+            let messages = plan.live_messages();
             let kept_tail = match plan.summary_shape {
                 // Up to the newest answer: what the last live request sent.
                 // The answer and the prompt or results behind it were never
@@ -2811,8 +2815,8 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         // the synthetic results (a few dozen chars) travel the same path any
         // real result does; the pretrim never adds or drops a block, so the
         // pairing is identical either way.
-        let sealed = seal_orphan_tool_uses(messages);
-        let messages = sealed.as_deref().unwrap_or(messages);
+        let sealed = seal_orphan_tool_uses(&plan.messages_to_compact);
+        let messages = sealed.as_deref().unwrap_or(&plan.messages_to_compact);
         ApiRequest {
             system_prompt: Arc::from([compaction_system_prompt(focus)]),
             wire_reminders: Arc::from(Vec::new()),

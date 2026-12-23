@@ -132,6 +132,15 @@ pub struct CompactionPlan {
     relevance_dropped: usize,
 }
 
+impl CompactionPlan {
+    /// [`Self::messages_to_compact`] as the conversation holds them: a
+    /// relevance drop clears the plan's copy alone.
+    pub(crate) fn live_messages(&self) -> &[ConversationMessage] {
+        let from = self.cache_prefix.len();
+        &self.session_shell.messages[from..from + self.messages_to_compact.len()]
+    }
+}
+
 /// Trait for generating a summary of messages being compacted.
 ///
 /// Implementations can produce summaries locally (deterministic extraction)

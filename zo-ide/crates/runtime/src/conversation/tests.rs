@@ -20512,10 +20512,12 @@ fn compaction_plan_for(
 
 /// The compaction seat's seam (t-6039): with no seat the plan the summary
 /// reads is the plan `prepare_compaction` made, byte for byte; with a seat
-/// that acts, the dropped block's body is the microcompact placeholder in
-/// the summary request and nowhere else — the session itself is untouched.
+/// that acts, the dropped block's body is the microcompact placeholder in a
+/// fresh summary request and nowhere else — the request that continues the
+/// live conversation, which the provider reads from its cache, and the
+/// session itself are untouched.
 #[test]
-fn the_compaction_seat_changes_what_the_summary_reads_and_nothing_else() {
+fn the_compaction_seat_changes_what_a_fresh_summary_reads_and_nothing_else() {
     use crate::compact::relevance::{CompactionAsk, CompactionJudgment, CompactionSeat};
     use crate::compact::MICROCOMPACT_PLACEHOLDER;
 
@@ -20590,10 +20592,20 @@ fn the_compaction_seat_changes_what_the_summary_reads_and_nothing_else() {
     let same = api::sync_bridge::run_blocking(runtime.judged_compaction_plan(prepared.clone()));
     assert_eq!(same.messages_to_compact, prepared.messages_to_compact);
 
-    // An acting seat: the read's body is the placeholder in the summary
-    // request, the tail and the session are what they were.
+    // An acting seat: the read's body is the placeholder in a fresh summary
+    // request; the request that continues the live conversation, the tail and
+    // the session are what they were.
+    std::env::remove_var("ZO_COMPACTION_MODEL");
+    std::env::remove_var("ZO_COMPACT_CACHED_PREFIX");
     runtime.set_compaction_seat(Some(Arc::new(Drops(vec![0], true))));
     let judged = api::sync_bridge::run_blocking(runtime.judged_compaction_plan(prepared.clone()));
+    assert_ne!(judged.messages_to_compact, prepared.messages_to_compact, "the seat dropped the read");
+    assert_eq!(
+        runtime.compaction_summary_request(&judged, None).messages,
+        runtime.compaction_summary_request(&prepared, None).messages,
+        "a drop must not end the cached prefix"
+    );
+    let _gate = EnvVarGuard::set("ZO_COMPACT_CACHED_PREFIX", "0");
     let request = runtime.compaction_summary_request(&judged, None);
     let sent = format!("{:?}", request.messages);
     assert!(sent.contains(MICROCOMPACT_PLACEHOLDER), "the summary reads the placeholder");

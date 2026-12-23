@@ -28,10 +28,12 @@
 //! summary's copy of the block carries [`MICROCOMPACT_PLACEHOLDER`], and the
 //! eviction path heals every placeholder back from that seal before it
 //! writes the raw record (`apply_compaction`'s `restore_microcompacted_bodies`).
-//! So the summary reads only what was kept, the vault stays lossless, and a
-//! dropped block is still readable through `session_recall`. A seal that
-//! fails to write drops nothing, for the reason microcompact's does: the copy
-//! in hand would be the last one.
+//! So a summary written as a fresh request reads only what was kept, the
+//! vault stays lossless, and a dropped block is still readable through
+//! `session_recall`. (A summary that continues the live conversation reads
+//! the originals from the provider's cache: blanking one would end the cached
+//! prefix there.) A seal that fails to write drops nothing, for the reason
+//! microcompact's does: the copy in hand would be the last one.
 //!
 //! # Nothing gets worse for asking
 //!
