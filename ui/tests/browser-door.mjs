@@ -4187,6 +4187,26 @@ await test("a_press_on_plain_words_names_the_control_beside_them", async () => {
   } finally { await folds.close(); }
 });
 
+/* A library of 2008 that shops still load teaches every list to write itself, as words (Prototype.js 1.6): the marks and
+ * the form of such a page came back as words, and nothing on it could be pressed or filled (a bookshop's first page,
+ * 2026-12-23). */
+await test("a_page_whose_library_writes_lists_as_words_is_read_and_pressed_as_any", async () => {
+  const shop = await browser.newPage({ viewport: { width: 900, height: 700 } });
+  try {
+    await shop.setContent(`<!doctype html><title>Shop</title><form onsubmit="return false"><input id="q" type="search"><button id="go">Find</button></form>
+      <script>Array.prototype.toJSON = function () { return "[" + this.map((one) => JSON.stringify(one)).join(", ") + "]"; };
+        window.pressed = 0; document.getElementById("go").addEventListener("click", () => { window.pressed += 1; });</script>`);
+    const marks = await evalJson(shop, twin.marksScript());
+    assert(marks.ok && Array.isArray(marks.value.faces) && marks.value.faces.length === 2, "the marks came as words", marks);
+    const form = await evalJson(shop, twin.fieldsScript());
+    assert(form.ok && Array.isArray(form.value.fields) && form.value.fields[0].handle === "#q", "the form came as words", form);
+    const press = await evalJson(shop, twin.namedScript({ words: "Find" }));
+    assert(press.ok && await shop.evaluate(() => window.pressed) === 1, "the press did not go", press);
+    assert(await shop.evaluate(() => typeof Array.prototype.toJSON) === "function", "the page lost what its library taught it");
+    return `${marks.value.faces.length} marks, ${form.value.fields.length} field`;
+  } finally { await shop.close(); }
+});
+
 /* A page whose content stands in a box or a frame of its own has nowhere to scroll itself, and a page's scroll moved
  * nothing on it: a scroll moves what a wheel over the middle of the screen would. A page that can scroll does. */
 await test("a_scroll_moves_the_box_or_the_frame_a_wheel_would_when_the_page_has_nowhere_to_go", async () => {
