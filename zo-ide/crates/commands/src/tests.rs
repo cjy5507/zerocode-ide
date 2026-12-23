@@ -470,6 +470,42 @@ fn goal_rejects_unknown_typed_check_at_parse_time() {
     );
 }
 
+/// Every word a person reads after a mistyped `/loop` or `/goal`: the usage
+/// line and the command's help block under it.
+#[test]
+fn a_mistyped_goal_or_loop_answers_word_for_word() {
+    assert_eq!(
+        parse_error_message("/loop every"),
+        concat!(
+            "Usage: /loop [list|status [id]|ci|pr|audit [modifiers]|<count> <prompt>|<prompt>|every <duration> <prompt>|watch <glob> <prompt>|until <command> <prompt>|run [id]|pause [id]|resume [id]|stop [id|--all]|clear] (a loop runs read-only unless its prompt starts with --allow-writes or the session has Full Access; presets ci/pr/audit only propose)\n",
+            "  Usage            /loop [list|status [id]|ci|pr|audit [modifiers]|<count> <prompt>|<prompt>|every <duration> <prompt>|watch <glob> <prompt>|until <command> <prompt>|run [id]|pause [id]|resume [id]|stop [id|--all]|clear] (a loop runs read-only unless its prompt starts with --allow-writes or the session has Full Access; presets ci/pr/audit only propose)\n",
+            "\n",
+            "/loop\n",
+            "  Summary          Create or manage session-local recurring prompt loops; read-only unless the prompt starts with --allow-writes or the session has Full Access\n",
+            "  Usage            /loop [list|status|<count> <prompt>|<prompt>|every <duration> <prompt>|watch <glob> <prompt>|until <command> <prompt>|run|pause|resume|stop]\n",
+            "  Category         Session & visibility\n",
+            "  Availability    Live session only\n",
+            "  Side effect      Reads or updates session state\n",
+            "  Risk             Medium: requires live runtime/session state",
+        )
+    );
+    assert_eq!(
+        parse_error_message("/goal start"),
+        concat!(
+            "Usage: /goal [status|verify|pause|resume|clear|history|edit <goal>|<goal> [--check <validator>|--until <command>] [--every <duration>] [--no-plan] [--max-turns <n>] [--token-budget <n>] [--allow-writes]] (a goal runs read-only without --allow-writes unless the session has Full Access)\n",
+            "  Usage            /goal [status|verify|pause|resume|clear|history|edit <goal>|<goal> [--check <validator>|--until <command>] [--every <duration>] [--no-plan] [--max-turns <n>] [--token-budget <n>] [--allow-writes]] (a goal runs read-only without --allow-writes unless the session has Full Access)\n",
+            "\n",
+            "/goal\n",
+            "  Summary          Run a bounded goal loop with typed validation and repair; read-only without --allow-writes unless the session has Full Access\n",
+            "  Usage            /goal [status|verify|pause|resume|clear|history|<goal> (--check <validator>|--until <command>) [--every <duration>] [--no-plan] [--max-turns <n>] [--token-budget <n>] [--allow-writes]]\n",
+            "  Category         Session & visibility\n",
+            "  Availability    Live session only\n",
+            "  Side effect      Reads or updates session state\n",
+            "  Risk             Medium: requires live runtime/session state",
+        )
+    );
+}
+
 #[test]
 fn loop_and_goal_prompts_preserve_free_text() {
     // Apostrophes must not be shell-parsed into an "unclosed quote" usage error
