@@ -7198,6 +7198,13 @@ async function checkBotsV2Slice3(page, baseUrl) {
     });
     await frames();
     expect(await page.locator("#btn-more-round").isVisible() && await page.locator("#btn-more-round").isEnabled(), "Fix #6: #btn-more-round stays visible when trailing discussion_skip follows discussion_conclusion");
+    // So does the line of an extra round the person stopped.
+    await page.evaluate(() => window.__TEST_STATE__.deltaListener({ kind: "turn_stopped", channel_id: "ch-main",
+      message: { seq: 7, channel_id: "ch-main", sender_id: "bot-writer", kind: "turn_stopped", text: "", reply_to_seq: 1, created_at_ms: Date.now(),
+        metrics: { duration_ms: 0, work: { commands: { count: 1, shown: ["cargo test"] } } } } }));
+    await page.locator('#transcript-items .bots-msg[data-seq="7"]').waitFor();
+    await frames();
+    expect(await page.locator("#btn-more-round").isVisible(), "#btn-more-round stays visible when a stopped round's line follows discussion_conclusion");
 
     // Fix #5-UI: Stop is available during a running Antigravity turn in a discussion room
     await page.evaluate(() => {
@@ -8870,6 +8877,86 @@ async function checkBots210Fixes(page, baseUrl) {
           `and stays inside a ${size.width}px window, clear of the next message and of the focus ring: ${JSON.stringify(laid)}`);
       }
       await page.setViewportSize(was);
+    } finally {
+      await page.evaluate(() => sessionStorage.removeItem("bots_v3_channel_messages"));
+    }
+  }, "&v3-phase1");
+
+  /* A turn the person stopped answers nothing, yet what it had changed or run stands: the room says so in one quiet
+   * line, opened again or live. It is no failure, asks for no Retry, and takes none from the failure it tried again. */
+  await stageB2Case(page, baseUrl, "a stopped turn's line says what it had done, and is no failure", async () => {
+    const strip = page.locator("#failed-turn-strip");
+    const retryIn = (place) => place.getByRole("button", { name: "다시 시도", exact: true });
+    const did = (work) => ({ metrics: { duration_ms: 0, work } });
+    const changed = { count: 2, shown: ["ui/login.css", `ui/${"long-folder-name/".repeat(9)}login.js`] };
+    const ran = { count: 1, shown: ["cargo test"] };
+    const SAID = "사용자가 중지했습니다. 그때까지 한 일입니다.";
+    try {
+      await reopen([
+        line(1, "person", "human", "로그인 화면을 고쳐 주세요"),
+        line(2, "bot-research", "turn_failed", "run", 1),
+        { ...line(3, "bot-research", "turn_stopped", "", 1), ...did({ files: changed, commands: ran }) },
+        line(4, "person", "human", "나눠서 해 주세요"),
+        { ...line(5, "bot-research", "delegation_plan", "DELEGATE:\nbot-writer: 안내 글\nbot-reviewer: 시안", 4),
+          delegation_plan: { lead: "", tail: "", shares: [{ id: "bot-writer", skipped: false, text: "안내 글" }, { id: "bot-reviewer", skipped: false, text: "시안" }] } },
+        { ...line(6, "bot-writer", "turn_stopped", "", 5), ...did({ commands: ran }) },
+      ]);
+      const note = await row(3).evaluate((node) => {
+        const pill = node.querySelector(".bots-note");
+        const ink = (name) => { const probe = node.appendChild(document.createElement("i")); probe.style.color = `var(${name})`; const now = getComputedStyle(probe).color; probe.remove(); return now; };
+        return pill && {
+          words: pill.querySelector(".bots-msg-text").textContent, did: pill.querySelector("summary")?.innerText,
+          buttons: node.querySelectorAll("button").length, ink: getComputedStyle(pill).color, quiet: ink("--ink-mist"), halt: ink("--signal-halt-ink"),
+        };
+      });
+      expect(note?.words === SAID && note.did === "변경된 파일 2개 · 명령 1개 실행",
+        `a stopped turn says who stopped it and what it had done: ${JSON.stringify(note)}`);
+      expect(note?.buttons === 0 && note.ink === note.quiet && note.ink !== note.halt,
+        `with no Retry, in no failure's colour: ${JSON.stringify(note)}`);
+      expect(await retryIn(row(2)).count() === 1, "a failure whose next try was stopped still offers its Retry");
+      expect(await strip.isHidden(), "and nothing below the room says it failed or got no answer");
+      const shares = await row(5).locator(".bots-delegation-row").evaluateAll((rows) => rows.map((one) => one.dataset.state));
+      expect(shares.join() === "stopped,stopped", `a share the person stopped is not told as failed: ${shares}`);
+      await shoot("bots-stopped");
+      await row(3).locator("summary").press("Enter");
+      await row(3).evaluate((node) => node.scrollIntoView({ block: "center" }));
+      await shoot("bots-stopped-opened");
+      const named = await row(3).locator("dd").allTextContents();
+      expect(JSON.stringify(named) === JSON.stringify([...changed.shown, ...ran.shown]), `opened, it names each: ${JSON.stringify(named)}`);
+      const was = page.viewportSize();
+      for (const width of [800, 320]) {
+        await page.setViewportSize({ width, height: 640 });
+        await row(3).evaluate((node) => node.scrollIntoView({ block: "center" }));
+        await frames();
+        const over = await row(3).evaluate((node) => Math.max(0, ...[...node.querySelectorAll(".bots-note, .bots-note *")]
+          .map((one) => Math.max(one.getBoundingClientRect().right - innerWidth, one.scrollWidth - Math.max(one.clientWidth, one.offsetWidth)))));
+        expect(over <= 0, `and stays inside a ${width}px window: ${over}`);
+        await shoot(`bots-stopped-${width}`);
+      }
+      await page.setViewportSize(was);
+
+      // Live: the line comes after the stop was told, and is no answer that arrived, here or in a room not looked at.
+      const asked = Date.now() + 30_000;
+      await page.evaluate((human) => Object.assign(window.__TEST_STATE__, {
+        emitHumanDeltaOnSend: human, sendStreamOnly: true, sendStreamMood: "working",
+      }), asked);
+      await page.locator("#composer-input").fill("멈출 일");
+      await page.locator("#btn-send").click();
+      await row(asked).waitFor();
+      await page.click("#btn-stop-turn");
+      await page.locator("#btn-send:not([disabled])").waitFor();
+      const said = () => page.locator("#live-stream-status").textContent();
+      const toldBefore = await said();
+      const tell = (channel_id, seq) => page.evaluate((message) => window.__TEST_STATE__.deltaListener(
+        { kind: "turn_stopped", channel_id: message.channel_id, message }), { ...line(seq, "bot-research", "turn_stopped", "", asked), channel_id, ...did({ commands: ran }) });
+      await tell("ch-main", asked + 1);
+      await tell("ch-design", asked + 2);
+      await row(asked + 1).waitFor();
+      await frames();
+      expect((await row(asked + 1).textContent()).includes(SAID) && await strip.isHidden(), "the line comes to a room that is open");
+      expect(await said() === toldBefore && toldBefore.includes("중지했습니다"), `and is not told as an answer that arrived: ${JSON.stringify([toldBefore, await said()])}`);
+      expect(await page.locator(".bots-unread").count() === 0, "what the person's own Stop left is not unread in another room");
+      expect(await page.locator("#btn-stop-turn").isHidden() && await page.locator("#btn-send").isEnabled(), "and the bot stays at rest");
     } finally {
       await page.evaluate(() => sessionStorage.removeItem("bots_v3_channel_messages"));
     }

@@ -3157,6 +3157,9 @@ pub(crate) fn format_channel_history(
                 "(the user took direct control of this turn)".to_string()
             }
             ChannelMessageKind::DiscussionSkip => "(had nothing new to add)".to_string(),
+            ChannelMessageKind::TurnStopped => {
+                "(the user stopped this turn; work it had begun may already be done)".to_string()
+            }
             ChannelMessageKind::TurnFailed => match TurnFailure::from_word(&msg.text) {
                 TurnFailure::InvalidPlan => {
                     "(the assignment plan was invalid and no tasks ran)".into()
@@ -3905,6 +3908,32 @@ mod tests {
                  already be done)"
             ) && !history.contains("person.private@example.org"),
             "a failed turn's line is read out as it is written: {history}"
+        );
+    }
+
+    /// A turn the person stopped keeps no words; the bots read that it was
+    /// stopped, and that what it had begun may be done.
+    #[test]
+    fn format_channel_history_reads_a_stopped_turn_as_the_persons_stop() {
+        let bots = vec![make_bot("bot-reviewer", BotProvider::Codex, "p2")];
+        let stopped = ChannelMessage {
+            seq: 1,
+            channel_id: "ch-main".to_string(),
+            sender_id: "bot-reviewer".to_string(),
+            kind: ChannelMessageKind::TurnStopped,
+            text: String::new(),
+            reply_to_seq: None,
+            created_at_ms: 1_000,
+            metrics: None,
+            attachments: None,
+        };
+        let history = format_channel_history("ch-main", &[stopped], &bots, 12_288);
+        assert!(
+            history.ends_with(
+                "@bot-reviewer (bot-reviewer): (the user stopped this turn; work it had begun \
+                 may already be done)"
+            ),
+            "{history}"
         );
     }
 

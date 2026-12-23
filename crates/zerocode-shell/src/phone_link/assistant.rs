@@ -1321,6 +1321,7 @@ echo '{"type":"result","subtype":"success","result":"done"}'
                    options: Vec<WireOption>| WireAsk {
             phone_id: uuid::Uuid::new_v4(),
             id,
+            call_id: None,
             kind,
             method: "can_use_tool".into(),
             tool: tool.into(),

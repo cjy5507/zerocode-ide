@@ -416,6 +416,9 @@ pub enum ChannelMessageKind {
     /// A turn that did not run: its text is why — its fixed reason's word
     /// ([`TurnFailure::word`]) — not the bot's words.
     TurnFailed,
+    /// A turn the person stopped after it had changed a file or run a command:
+    /// its metrics say which. It keeps no words: the window says who was stopped.
+    TurnStopped,
     /// A member that had nothing new to add in an extra round of a room's
     /// discussion. It keeps no words: the window says who stood aside.
     DiscussionSkip,

@@ -1098,16 +1098,17 @@
     return state.heardKinds.get(msg.seq) ?? msg.error_kind;
   }
 
-  /* A later line of the same bot for the same message: the failure above it needs no Retry of its own. */
+  /* A later line of the same bot for the same message: the failure above it needs no Retry of its own. A try the
+   * person stopped answered nothing. */
   function triedAgain(failed) {
     const seq = failed.trigger_seq ?? failed.reply_to_seq ?? null;
-    return seq != null && state.messages.some((m) => m.seq > failed.seq && m.sender_id === failed.sender_id && m.reply_to_seq === seq);
+    return seq != null && state.messages.some((m) => m.seq > failed.seq && m.sender_id === failed.sender_id && m.reply_to_seq === seq && m.kind !== "turn_stopped");
   }
 
   function renderMessageRow(node, msg) {
     const facts = rowFacts(msg);
     const mine = msg.kind === "human";
-    const note = msg.kind === "system_handoff" || msg.kind === "turn_failed" || msg.kind === "discussion_skip";
+    const note = msg.kind === "system_handoff" || msg.kind === "turn_failed" || msg.kind === "turn_stopped" || msg.kind === "discussion_skip";
     const conclusion = msg.kind === "discussion_conclusion" && !msg._live;
     // A plan the window can read is a card; any other is the chair's words, drawn as a bot's reply is.
     const delegation = delegationView(msg);
@@ -1143,7 +1144,7 @@
     node.appendChild(line);
 
     if (note) {
-      // A hand-off and a failure are the window's own sentences about a bot, said in the middle of the room.
+      // A hand-off, a stop and a failure are the window's own sentences about a bot, said in the middle of the room.
       const pill = document.createElement("div");
       pill.className = msg.kind === "turn_failed" ? "bots-note bots-note-failed" : "bots-note";
       const name = document.createElement("strong");
@@ -1154,7 +1155,9 @@
         ? t("bots.handoffNote", "사용자가 직접 제어를 넘겨받았습니다.")
         : msg.kind === "discussion_skip"
           ? t("bots.discussionSkip", "덧붙일 말이 없어 넘어갔어요")
-          : turnFailedNote(msg.text, failureKind(msg));
+          : msg.kind === "turn_stopped"
+            ? t("bots.stoppedNote", "사용자가 중지했습니다. 그때까지 한 일입니다.")
+            : turnFailedNote(msg.text, failureKind(msg));
       pill.append(name, words);
       // With no answer to tell it, what the turn had already done is told here.
       const did = workLists(msg.metrics?.work);
@@ -1885,7 +1888,7 @@
       if (reply) {
         const done = reply.kind === "bot" || reply.kind === "peer_relay";
         const waiting = reply.kind === "delegation_waiting" || reply.kind === "system_handoff";
-        return { ...base, state: done ? "done" : waiting ? "waiting_person" : "failed" };
+        return { ...base, state: done ? "done" : waiting ? "waiting_person" : reply.kind === "turn_stopped" ? "stopped" : "failed" };
       }
       if (bot && state.approvals.some((card) => approvalForShare(card, planMsg, share))) {
         return { ...base, state: "waiting_person" };
@@ -3299,13 +3302,13 @@
     if (dom.roomCostDetails.textContent !== cost) dom.roomCostDetails.textContent = cost;
   }
 
-  /* The person's `+1 round` sits under a conclusion (even if trailing `discussion_skip` rows follow it),
-   * and says what it can cost before it is pressed. */
+  /* The person's `+1 round` sits under a conclusion (even if trailing `discussion_skip` or `turn_stopped` rows follow
+   * it), and says what it can cost before it is pressed. */
   function renderMoreRound() {
     let lastNonSkip = null;
     for (let at = state.messages.length - 1; at >= 0; at -= 1) {
       const msg = state.messages[at];
-      if (msg?.kind !== "discussion_skip" && msg?.kind !== "ide_work") {
+      if (msg?.kind !== "discussion_skip" && msg?.kind !== "turn_stopped" && msg?.kind !== "ide_work") {
         lastNonSkip = msg;
         break;
       }
@@ -4347,10 +4350,11 @@
 
 
   /* A message from a bot in a room the person is not looking at is unread there until they open it. Counted by
-   * message, so the same one told twice (the delta, then the answer to the send) counts once. */
+   * message, so the same one told twice (the delta, then the answer to the send) counts once. What the person's own
+   * Stop left is no news to them. */
   function markUnread(msg) {
     const channelId = msg?.channel_id;
-    if (!channelId || deletedChannelIds.has(channelId) || channelId === state.activeChannelId || msg.kind === "human" || msg.sender_id === "person") return false;
+    if (!channelId || deletedChannelIds.has(channelId) || channelId === state.activeChannelId || msg.kind === "human" || msg.kind === "turn_stopped" || msg.sender_id === "person") return false;
     let seen = state.unread.get(channelId);
     if (!seen) state.unread.set(channelId, (seen = new Set()));
     const key = msg.seq ?? `${msg.created_at_ms}:${seen.size}`;

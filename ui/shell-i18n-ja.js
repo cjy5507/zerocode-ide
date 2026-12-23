@@ -8918,6 +8918,7 @@ registerI18nCatalog("ja", {
     "bots.wireHintAcp": "ACP (--acp): 1プロセスで複数セッション共有",
     "bots.wireHintAgy": "Antigravity: NativeSlotSwap ロックで直列化",
     "bots.handoffNote": "ユーザーが直接操作を引き継ぎました。",
+    "bots.stoppedNote": "ユーザーが停止しました。停止するまでに行ったことです。",
     "bots.turnFailedAccount": "このターンは実行されませんでした。ボットに紐づくアカウントが、いま使っているアカウントだと確認できませんでした。",
     "bots.turnFailedRun": "このターンは返答なしで終わりました。ボットが起動できなかったか、途中で止まりました。",
     "bots.endpointProvider": "API 接続",

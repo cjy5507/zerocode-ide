@@ -62,6 +62,32 @@ impl BotTurnWork {
     /// nothing. What a helper it started did is that helper's own record.
     #[must_use]
     pub fn of(turns: &[TranscriptTurn]) -> Option<Self> {
+        let work = Self::read(turns, None);
+        (work != Self::default()).then_some(work)
+    }
+
+    /// The same for a turn the person stopped, as [`Self::stopped`] keeps it.
+    /// Stopping a turn makes the command it was running come back as an error,
+    /// and that command ran all the same: only the calls in `unallowed`, which
+    /// the person was asked about and did not allow, did not.
+    #[must_use]
+    pub fn of_stopped(turns: &[TranscriptTurn], unallowed: &HashSet<String>) -> Option<Self> {
+        Self::read(turns, Some(unallowed)).stopped()
+    }
+
+    /// What a turn the person stopped leaves in the room: the files it had
+    /// changed and the commands it had run, or `None` when it had done neither.
+    #[must_use]
+    pub fn stopped(self) -> Option<Self> {
+        let kept = Self {
+            files: self.files,
+            commands: self.commands,
+            ..Self::default()
+        };
+        (kept != Self::default()).then_some(kept)
+    }
+
+    fn read(turns: &[TranscriptTurn], stopped: Option<&HashSet<String>>) -> Self {
         let failed: HashSet<&str> = turns
             .iter()
             .filter_map(|turn| turn.tool.as_ref())
@@ -83,7 +109,12 @@ impl BotTurnWork {
                 Some(Tool::Task | Tool::Other(_)) | None => &tool.name,
                 Some(_) => about,
             };
-            if failed.contains(tool.call_id.as_str()) {
+            let not_done = match stopped {
+                Some(unallowed) if unallowed.contains(&tool.call_id) => true,
+                Some(_) if matches!(kind, Some(Tool::Bash)) => false,
+                _ => failed.contains(tool.call_id.as_str()),
+            };
+            if not_done {
                 work.failed.add(what);
                 continue;
             }
@@ -108,7 +139,7 @@ impl BotTurnWork {
                 Some(Tool::Task | Tool::Other(_)) | None => work.tools.add(what),
             }
         }
-        (work != Self::default()).then_some(work)
+        work
     }
 }
 
@@ -201,6 +232,42 @@ mod tests {
                 looked: list(2, &["src/a.rs:1-20", "how others keep a record"]),
                 failed: list(2, &["rm -rf build", "src/c.rs"]),
             }
+        );
+    }
+
+    /// A Stop makes the command it cut off come back as an error, so in a
+    /// stopped turn an error is no sign that a command did not run; that the
+    /// person did not allow it is. What the turn read or used is not kept.
+    #[test]
+    fn a_stopped_turn_keeps_the_files_it_changed_and_the_commands_it_ran() {
+        let unallowed = HashSet::from(["3".to_string(), "4".to_string()]);
+        let asked = [
+            call("3", "Bash", "rm -rf build"),
+            turn("tool_result", "3", "", "Denied", true),
+            edit("4", &["src/b.rs"]),
+        ];
+        let looked = [
+            call("5", "Read", "src/a.rs"),
+            call("6", "mcp__acme__search", "a name"),
+            edit("7", &["src/c.rs"]),
+            turn("tool_result", "7", "", "not found", true),
+        ];
+        let did = [
+            edit("1", &["src/a.rs"]),
+            call("2", "Bash", "cargo test"),
+            turn("tool_result", "2", "", "interrupted", true),
+        ];
+        assert_eq!(
+            BotTurnWork::of_stopped(&[&did[..], &asked, &looked].concat(), &unallowed),
+            Some(BotTurnWork {
+                files: list(1, &["src/a.rs"]),
+                commands: list(1, &["cargo test"]),
+                ..BotTurnWork::default()
+            })
+        );
+        assert_eq!(
+            BotTurnWork::of_stopped(&[&asked[..], &looked].concat(), &unallowed),
+            None
         );
     }
 
