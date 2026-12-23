@@ -97,6 +97,40 @@ fn come_forward() {
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
     activate(&app);
+    read_until_active(&app);
+}
+
+/// How long to wait for the word that this process is the active application.
+/// It takes about 25 ms (measured 22–28); past this the panel opens all the
+/// same, and the timer below asks again.
+#[cfg(target_os = "macos")]
+const ACTIVATION_WAIT_SECS: f64 = 1.0;
+
+/// Read the word that we are the active application BEFORE the panel opens.
+/// Opening it holds this thread for half a second, and while nobody reads,
+/// a moving mouse fills this process's event queue: the window server then
+/// throws the queue away whole, that word with it. The panel stood in front
+/// of everything and never became key — New Folder, the sidebar and Open all
+/// swallowed their clicks (2026-12-23) — and asking to be active again does
+/// not bring the word back, because to the window server we already are.
+#[cfg(target_os = "macos")]
+fn read_until_active(app: &objc2_app_kit::NSApplication) {
+    use objc2_app_kit::NSEventMask;
+    use objc2_foundation::{NSDate, NSDefaultRunLoopMode};
+    let until = NSDate::dateWithTimeIntervalSinceNow(ACTIVATION_WAIT_SECS);
+    while !app.isActive() {
+        // SAFETY: a constant string AppKit exports for the life of the process.
+        let mode = unsafe { NSDefaultRunLoopMode };
+        let Some(event) = app.nextEventMatchingMask_untilDate_inMode_dequeue(
+            NSEventMask::Any,
+            Some(&until),
+            mode,
+            true,
+        ) else {
+            return;
+        };
+        app.sendEvent(&event);
+    }
 }
 
 /// Ask to be the active application. macOS 14 replaced the old call with a
