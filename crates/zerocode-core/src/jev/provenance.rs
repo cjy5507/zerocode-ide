@@ -730,7 +730,6 @@ pub const SEAT_LABEL_SOURCE: &[(&str, LabelSource)] = &[
     ("desktop", LabelSource::Proxy),
     ("effort", LabelSource::Proxy),
     ("emulator", LabelSource::Proxy),
-    ("file_pick", LabelSource::Proxy),
     ("notify", LabelSource::Proxy),
     ("placement", LabelSource::Proxy),
     ("recall", LabelSource::Proxy),

@@ -702,23 +702,13 @@ fn user_prompt_submit_denial_message(reason: Option<&str>) -> String {
     }
 }
 
-
-/// Coordinates the model loop, tool execution, hooks, and session updates.
-struct FilePickPendingTurn {
-    attempt: String,
-    message_count_before: usize,
-}
-
-/// The longest a turn's first request waits for its turn-start judgments
-/// (the file pick and the skill suggestion, together). The window's hook
-/// holds a turn-start brief to the same 800 ms of its 1.5 s reply. The
-/// judgments' own walls are 1.5 s and ten seconds, and on 2026-10-27 a
-/// remote judge spent both in front of the first token while the first
-/// request sat unsent: the skill suggestion answered in 6.6–6.8 s, and the
-/// file pick timed out at 1.5 s on every turn it was asked. A judgment that
-/// lands later rides the turn's next request instead ([`PendingTurnNote`]),
-/// and a judgment that keeps landing later is not waited for at all
-/// ([`ConversationRuntime::slow_turn_notes`]).
+/// The longest a turn's first request waits for its turn-start judgment (the
+/// skill suggestion). The window's hook holds a turn-start brief to the same
+/// 800 ms of its 1.5 s reply. The judgment's own wall is ten seconds, and on
+/// 2026-10-27 a remote judge answered in 6.6–6.8 s while the first request
+/// sat unsent. A judgment that lands later rides the turn's next request
+/// instead ([`PendingTurnNote`]), and a judgment that keeps landing later is
+/// not waited for at all ([`ConversationRuntime::slow_turn_notes`]).
 const TURN_START_JUDGMENT_WAIT: std::time::Duration = std::time::Duration::from_millis(800);
 
 /// A turn-start judgment not yet installed. Every one is asked before the
@@ -740,6 +730,7 @@ struct TurnNote {
     in_time: bool,
 }
 
+/// Coordinates the model loop, tool execution, hooks, and session updates.
 #[allow(clippy::struct_excessive_bools)] // each bool is an independent feature gate threaded from settings, not a state machine
 pub struct ConversationRuntime<C, T> {
     session: Session,
@@ -820,9 +811,6 @@ pub struct ConversationRuntime<C, T> {
     /// The reading this turn's seat last settled, so a turn asks it once per
     /// reading and not once per request ([`turn_support::SettledOnce`]).
     turn_settled: Arc<Mutex<Option<turn_support::SettledReading>>>,
-    /// Seated at the public turn boundary to rank candidate files. The row
-    /// only shows a hint when its mode acts; otherwise the seat records it.
-    file_pick_seat: Option<Arc<dyn crate::FilePickSeat>>,
     skill_suggestion_seat: Option<Arc<dyn crate::skill_rank::SkillSuggestionSeat>>,
     skill_suggestion_turn_start: Option<usize>,
     /// This turn's turn-start judgments not yet installed.
@@ -836,8 +824,6 @@ pub struct ConversationRuntime<C, T> {
     /// When this turn began and how long its turn-start judgments held it,
     /// for its requests' timing rows (t-78938).
     turn_clock: crate::request_timings::TurnClock,
-    /// The start-of-turn reading awaiting its actual edited-file label.
-    file_pick_pending_turn: Option<FilePickPendingTurn>,
     /// Seated beside the tools and handed each shell command before it runs
     /// and each text a tool hands back before the model reads it. See
     /// [`crate::ToolGuardSeat`].
@@ -1837,13 +1823,11 @@ where
             user_preference_source: None,
             recall_seat: None,
             turn_settled: Arc::default(),
-            file_pick_seat: None,
             skill_suggestion_seat: None,
             skill_suggestion_turn_start: None,
             pending_turn_notes: Vec::new(),
             slow_turn_notes: HashSet::new(),
             turn_clock: crate::request_timings::TurnClock::default(),
-            file_pick_pending_turn: None,
             tool_guard_seat: None,
             max_iterations: default_max_iterations(),
             deadline: None,
@@ -2012,58 +1996,12 @@ where
         PromptSubmitDecision::Proceed
     }
 
-    /// Ask the installed file-pick seat at the one public turn boundary. A
-    /// recording mode returns without waiting; an acting mode may give the
-    /// agent one line to consider before the request is sent — waited for
-    /// as long as [`Self::wait_for_turn_start_notes`] waits, and otherwise
-    /// carried by a later request of the turn. The turn boundary asks both
-    /// judgments before it waits, so only tests ask this one alone.
-    #[cfg(test)]
-    fn inject_file_pick_hint(&mut self, user_input: &str) {
-        self.ask_file_pick(user_input);
-        self.wait_for_turn_start_notes();
-    }
-
-    /// [`Self::inject_file_pick_hint`] without the wait.
-    fn ask_file_pick(&mut self, user_input: &str) {
-        self.finish_file_pick_turn();
-        self.replace_transient_system_reminder_by_prefix(
-            crate::FILE_PICK_NOTE_PREFIX,
-            None,
-        );
-        if !crate::file_pick::is_code_edit_intent(user_input) {
-            return;
-        }
-        let Some(seat) = self.file_pick_seat.as_ref().map(Arc::clone) else {
-            return;
-        };
-        let attempt = self.next_attempt();
-        let ask = crate::FilePickAsk {
-            attempt: attempt.clone(),
-            session_id: self.session.session_id.clone(),
-            request: user_input.to_string(),
-        };
-        self.ask_turn_start_note(crate::FILE_PICK_NOTE_PREFIX, async move {
-            seat.suggest(ask).await.map(|hint| hint.text)
-        });
-        self.file_pick_pending_turn = Some(FilePickPendingTurn {
-            attempt,
-            message_count_before: self.session.messages.len(),
-        });
-    }
-
     /// Ask about skills at the public turn boundary, including turns whose
     /// prompt index fits. Recording mode keeps the existing hint unchanged.
     ///
     /// The turn waits [`TURN_START_JUDGMENT_WAIT`] at most; a judgment still
     /// out then is left running and rides a later request of this turn.
     fn inject_skill_suggestion(&mut self, user_input: &str) {
-        self.ask_skill_suggestion(user_input);
-        self.wait_for_turn_start_notes();
-    }
-
-    /// [`Self::inject_skill_suggestion`] without the wait.
-    fn ask_skill_suggestion(&mut self, user_input: &str) {
         self.finish_skill_suggestion_turn();
         let prefix = crate::skills::SKILL_RECOMMENDATION_REMINDER_PREFIX;
         self.replace_transient_system_reminder_by_prefix(prefix, None);
@@ -2073,6 +2011,7 @@ where
         self.skill_suggestion_turn_start = Some(self.session.messages.len());
         let request = user_input.to_string();
         self.ask_turn_start_note(prefix, async move { seat.suggest(request).await });
+        self.wait_for_turn_start_notes();
     }
 
     /// Start a turn-start judgment without waiting for it. It is timed from
@@ -2187,31 +2126,6 @@ where
         }
     }
 
-    pub(super) fn finish_turn_seats(&mut self) {
-        self.finish_file_pick_turn();
-        self.finish_skill_suggestion_turn();
-    }
-
-    /// Label a settled public turn with only the paths its edit results say it
-    /// changed. No edit means there is no file-match comparison to record.
-    pub(super) fn finish_file_pick_turn(&mut self) {
-        let Some(pending) = self.file_pick_pending_turn.take() else {
-            return;
-        };
-        let Some(seat) = self.file_pick_seat.as_ref() else {
-            return;
-        };
-        let Some(turn) = self.session.messages.get(pending.message_count_before..) else {
-            return;
-        };
-        let edited_paths = crate::edited_file_paths(turn);
-        seat.label(
-            &pending.attempt,
-            &edited_paths,
-            crate::file_pick::search_calls_before_first_edit(turn),
-        );
-    }
-
     /// Run the streaming user-entry lifecycle policy without recording telemetry
     /// or pushing a user message.
     pub(crate) fn run_user_prompt_submit_for_streaming_user_entry(
@@ -2231,9 +2145,7 @@ where
         match self.apply_user_prompt_submit_hook(user_input) {
             PromptSubmitDecision::Proceed => {
                 self.install_turn_budget_continuation_reminder();
-                self.ask_file_pick(user_input);
-                self.ask_skill_suggestion(user_input);
-                self.wait_for_turn_start_notes();
+                self.inject_skill_suggestion(user_input);
                 Ok(())
             }
             PromptSubmitDecision::Denied { reason } => Err(StreamingTurnError::runtime(

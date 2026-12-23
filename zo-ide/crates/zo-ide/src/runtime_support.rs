@@ -368,7 +368,6 @@ pub(crate) fn build_runtime_with_plugin_state(
         user_preference_source,
         recall_seat,
         tool_guard_seat,
-        file_pick_seat,
         skill_suggestion_seat,
         mcp_state,
         lsp_state,
@@ -480,7 +479,6 @@ pub(crate) fn build_runtime_with_plugin_state(
     runtime.set_user_preference_source(user_preference_source);
     runtime.set_recall_seat(recall_seat);
     runtime.set_tool_guard_seat(tool_guard_seat);
-    runtime.set_file_pick_seat(file_pick_seat);
     runtime.set_skill_suggestion_seat(skill_suggestion_seat);
     // Wire up parallel tool execution: concurrency-safe tools (Read,
     // Glob, Grep, …) will run via spawn_blocking instead of serially.

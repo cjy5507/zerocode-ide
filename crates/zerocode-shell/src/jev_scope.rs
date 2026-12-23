@@ -207,7 +207,7 @@ pub fn read(
 /// is a count like any other, with that said beside it.
 #[must_use]
 pub fn with_askers(mut seats: Vec<SeatNumbers>) -> Vec<SeatNumbers> {
-    use zerocode_core::hook_guard::{RECORDED_ONLY, Sees, seat_says, seat_sight};
+    use zerocode_core::hook_guard::{RECORDED_ONLY, Sees, seat_sight};
     for seat in &mut seats {
         let Some(row) = zerocode_core::jev::jev_use(&seat.id) else {
             continue;
@@ -225,7 +225,7 @@ pub fn with_askers(mut seats: Vec<SeatNumbers>) -> Vec<SeatNumbers> {
                 let mut notes: Vec<String> =
                     notes.iter().map(|why| why.word().to_string()).collect();
                 // Asked here and never said: the line says the answer stays a record.
-                if asked_here && !seat_says(row, agent) {
+                if asked_here {
                     notes.push(RECORDED_ONLY.to_string());
                 }
                 Some(crate::typesafe_settings::SeatAsker {

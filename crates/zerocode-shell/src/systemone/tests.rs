@@ -1347,9 +1347,6 @@ fn a_late_window_answer_rechecks_settings_without_losing_its_actual_bill() {
             (1, Some(7), Some(3))
         );
         assert_eq!(asked.spent.model.as_deref(), Some(ANSWERING_VERSION));
-        if matches!(change, "global_off" | "consent") {
-            assert!(!applies_in_project(&wire, &AGENT_TOOL, workspace.path()));
-        }
         if change == "global_off" {
             assert!(!applies(&wire, &AGENT_TOOL));
             assert!(!applies_once_risen(&wire, &AGENT_TOOL));

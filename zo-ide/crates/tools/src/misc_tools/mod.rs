@@ -33,11 +33,6 @@ pub use smart_router::{
     note_turn_ended, pending_turn_end_lines, turn_end_lines_delivered, TurnEndLines, TURN_END_LINES_PREFIX,
 };
 pub use smart_router::{
-    file_pick_path, jev_file_pick_mode_from, note_file_pick_turn, FilePickJudge,
-    FilePickLabelRow, FilePickRow, FILE_PICK_FILE,
-    FILE_PICK_OUTCOME_ANSWERED,
-};
-pub use smart_router::{
     challenger_path, jev_challenger_mode_from, note_challenger_verdicts, read_learning_outcomes,
     ChallengerRow, CHALLENGER_FILE, CHALLENGER_ROUTE_SOURCE, CHALLENGER_RUBRIC_VERSION,
 };

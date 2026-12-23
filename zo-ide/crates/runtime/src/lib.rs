@@ -18,7 +18,6 @@ pub use conversation::step_rubric_words;
 mod convert_messages;
 pub mod desk_guard;
 pub mod file_neighbours;
-pub mod file_pick;
 pub mod file_ops;
 pub mod file_read_registry;
 pub mod file_search;
@@ -122,7 +121,6 @@ pub fn low_disk_warning(dir: &std::path::Path) -> Option<String> {
     bash::low_disk_warning(dir)
 }
 pub use bootstrap::{BootstrapPhase, BootstrapPlan};
-pub use file_pick::{FilePickAsk, FilePickHint, FilePickSeat, FILE_PICK_NOTE_PREFIX};
 pub use tool_guard::{CommandAsk, CommandRan, HostFraming, TextAsk, TextGuard, TextSource, ToolGuardSeat};
 pub use compact::{
     apply_compaction, compact_session, compact_session_with, compaction_system_prompt,

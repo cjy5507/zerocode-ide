@@ -1237,38 +1237,26 @@ export async function testJevDashboard(browser, origin, ok) {
         && askers.drawer.said.opencode === "못 봄 — 훅을 설치하지 않는 에이전트"
         && askers.elsewhere,
       JSON.stringify(askers));
-    // The completion claim and file pick seats a pane's turns ask too
-    // (t-11349): the same line under each, drawn by the same code off the
-    // same agent lines the backend writes — a count with what is said beside
-    // it, and an agent whose hooks do not report the person's request shown
-    // as not seen for the file pick, whose question needs it.
-    const turnSeats = await page.evaluate(async () => {
+    // The completion claim seat a pane's turns ask too (t-11349): the same
+    // line under it, drawn by the same code off the same agent lines the
+    // backend writes — a count with what is said beside it.
+    const claimSeat = await page.evaluate(async () => {
       const view = document.querySelector("#jev-view");
       const saved = jevNumbers;
-      const lines = {
-        claim: [
-          { agent: "zo", label: "ZO", requests: 1, notes: ["own_runtime"] },
-          { agent: "claude", label: "Claude", requests: 4 },
-          { agent: "antigravity", label: "Antigravity", requests: 2, notes: ["no_prompt_event"] },
-        ],
-        file_pick: [
-          { agent: "zo", label: "ZO", requests: 2, notes: ["own_runtime"] },
-          { agent: "codex", label: "Codex", requests: 3 },
-          { agent: "antigravity", label: "Antigravity", requests: 0, unseen: "no_prompt_event" },
-        ],
-      };
-      jevNumbers = saved.map((seat) => (!lines[seat.id] ? seat : {
+      const lines = [
+        { agent: "zo", label: "ZO", requests: 1, notes: ["own_runtime"] },
+        { agent: "claude", label: "Claude", requests: 4 },
+        { agent: "antigravity", label: "Antigravity", requests: 2, notes: ["no_prompt_event"] },
+      ];
+      jevNumbers = saved.map((seat) => (seat.id !== "claim" ? seat : {
         ...seat, today: { ...seat.today, rows: 3, answered: 3 }, week: { ...seat.week, rows: 7, answered: 7 },
-        askers: lines[seat.id],
+        askers: lines,
       }));
       paintJevViews();
       await window.__PAINTED__();
-      const chips = (id) => [...(view.querySelector(`[data-jev-dash-row="${id}"] [data-jev-cell="rows"] [data-jev-askers]`)?.children ?? [])]
-        .map((chip) => chip.textContent);
       const seen = {
-        claim: chips("claim"),
-        filePick: chips("file_pick"),
-        tip: view.querySelector('[data-jev-dash-row="file_pick"] [data-jev-askers] [data-jev-fact="unseen"]')?.dataset.tip ?? null,
+        chips: [...(view.querySelector('[data-jev-dash-row="claim"] [data-jev-cell="rows"] [data-jev-askers]')?.children ?? [])]
+          .map((chip) => chip.textContent),
       };
       view.querySelector('[data-jev-dash-row="claim"] .jev-row-open').click();
       await window.__PAINTED__();
@@ -1280,13 +1268,11 @@ export async function testJevDashboard(browser, origin, ok) {
       await window.__PAINTED__();
       return seen;
     });
-    ok("the claim and file pick seats name who asked them and which agents they cannot see, in the same plain words",
-      turnSeats.claim.join("|") === "ZO 1|Claude 4|Antigravity 2"
-        && turnSeats.filePick.join("|") === "ZO 2|Codex 3|못 봄 1"
-        && turnSeats.tip === "Antigravity — 사람의 요청을 알리지 않음"
-        && turnSeats.said.antigravity === "2건 · 사람의 요청을 알리지 않음"
-        && turnSeats.said.claude === "4건",
-      JSON.stringify(turnSeats));
+    ok("the claim seat names who asked it, in the same plain words",
+      claimSeat.chips.join("|") === "ZO 1|Claude 4|Antigravity 2"
+        && claimSeat.said.antigravity === "2건 · 사람의 요청을 알리지 않음"
+        && claimSeat.said.claude === "4건",
+      JSON.stringify(claimSeat));
     // Every machine judges the design's line, a busy one too; a GitHub-hosted runner records it (`judgedBudgetHolds`).
     // There the window gate runs three or four browsers on as many cores: 49.4 ms on macOS before the split, 263.3 ms
     // after it (runs 47683483728 and 47953471440).

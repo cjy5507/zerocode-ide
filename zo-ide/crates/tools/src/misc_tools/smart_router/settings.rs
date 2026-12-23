@@ -228,13 +228,6 @@ pub fn skill_suggestion_mode_from(loader: &runtime::ConfigLoader) -> Option<Deci
     merged_settings_root_from(loader).map(|root| zerocode_core::jev::SKILL_SUGGESTION.mode_in(&root))
 }
 
-/// `smart.jevFilePick` from the same merged settings root as the other Jev
-/// seats. The table's `recommended` word keeps a new seat in record-only mode.
-#[must_use]
-pub fn jev_file_pick_mode_from(loader: &runtime::ConfigLoader) -> Option<DecisionShadowMode> {
-    merged_settings_root_from(loader).map(|root| zerocode_core::jev::FILE_PICK.mode_in(&root))
-}
-
 /// `smart.jevChallenger`: whether one eligible spawn in five asks a model
 /// nobody has evidence for the same design the routed model is about to
 /// carry out, and puts the two to a blind comparison (t-6263). Its own

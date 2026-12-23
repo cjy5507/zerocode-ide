@@ -605,6 +605,18 @@ pub fn without_pasted_frames(text: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(kept)
 }
 
+/// The words of a prompt that are the task's own (t-14869): the frame a CLI
+/// puts around a pasted block dropped ([`without_pasted_frames`]), and — in a
+/// worker's prompt — only what follows the window's briefing
+/// ([`crate::orchestration::BRIEFING_HANDS_OVER`]), whose words are the same
+/// in every prompt.
+pub(crate) fn task_words(prompt: &str) -> String {
+    let unframed = without_pasted_frames(prompt);
+    unframed
+        .split_once(crate::orchestration::BRIEFING_HANDS_OVER)
+        .map_or_else(|| unframed.to_string(), |(_, task)| task.to_string())
+}
+
 /// The prompt a `UserPromptSubmit` hook payload carries, clamped for a card.
 ///
 /// The frames around a pasted block ([`without_pasted_frames`]) and the

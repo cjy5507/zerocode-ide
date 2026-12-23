@@ -108,9 +108,6 @@ pub(crate) fn build_runtime_plugin_state_with_loader(
         // a line and a fence — is `smart.jevCommandGuard` and
         // `smart.jevToolTextGuard`, read at the call.
         tool_guard_seat: Some(Arc::new(tools::ToolGuardJudge::at(cwd))),
-        // Seated at every public prompt boundary; its default mode records
-        // candidate rankings until the same turn's edited files label them.
-        file_pick_seat: Some(Arc::new(tools::FilePickJudge::at(cwd))),
         skill_suggestion_seat: Some(Arc::new(tools::SkillSuggestionJudge::at(cwd).with_session_source(skill_session))),
         mcp_state,
         lsp_state,

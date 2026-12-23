@@ -288,7 +288,7 @@ where
                 }
             }
         };
-        self.finish_turn_seats();
+        self.finish_skill_suggestion_turn();
         result
     }
 }

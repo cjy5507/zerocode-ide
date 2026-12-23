@@ -381,38 +381,6 @@ fn recall_hint_runtime(session: Session) -> ConversationRuntime<StopApiClient, S
     )
 }
 
-type FilePickLabelObservations = Arc<Mutex<Vec<(String, Vec<String>, Option<usize>)>>>;
-
-#[derive(Clone)]
-struct FixedFilePickSeat {
-    asked: Arc<Mutex<Vec<crate::FilePickAsk>>>,
-    labels: FilePickLabelObservations,
-    hint: Option<crate::FilePickHint>,
-}
-
-impl crate::FilePickSeat for FixedFilePickSeat {
-    fn suggest(
-        &self,
-        ask: crate::FilePickAsk,
-    ) -> futures_util::future::BoxFuture<'_, Option<crate::FilePickHint>> {
-        if let Ok(mut asked) = self.asked.lock() {
-            asked.push(ask);
-        }
-        let hint = self.hint.clone();
-        Box::pin(async move { hint })
-    }
-
-    fn label(&self, attempt: &str, edited_paths: &[String], search_calls_before_first_edit: Option<usize>) {
-        if let Ok(mut labels) = self.labels.lock() {
-            labels.push((
-                attempt.to_string(),
-                edited_paths.to_vec(),
-                search_calls_before_first_edit,
-            ));
-        }
-    }
-}
-
 struct FixedSkillSuggestionSeat {
     asked: Arc<Mutex<Vec<String>>>,
     finished: Arc<Mutex<usize>>,
@@ -598,66 +566,6 @@ fn a_skill_judgment_past_the_turn_start_wait_rides_the_turns_next_request() {
     assert!(runtime.pending_turn_notes.is_empty());
 }
 
-/// A file-pick seat whose judgment lands only when the test releases it.
-struct HeldFilePickSeat {
-    release: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
-}
-
-impl crate::FilePickSeat for HeldFilePickSeat {
-    fn suggest(&self, _ask: crate::FilePickAsk) -> futures_util::future::BoxFuture<'_, Option<crate::FilePickHint>> {
-        let released = self.release.lock().expect("release lock").take();
-        Box::pin(async move {
-            if let Some(released) = released {
-                let _ = released.await;
-            }
-            Some(crate::FilePickHint {
-                text: format!("{} \"src/target.rs\" (suggestions; verify or ignore).", crate::FILE_PICK_NOTE_PREFIX),
-            })
-        })
-    }
-
-    fn label(&self, _attempt: &str, _edited_paths: &[String], _search_calls_before_first_edit: Option<usize>) {}
-}
-
-/// The file pick and the skill suggestion share one turn-start wait: two
-/// slow judgments hold the first request for that wait once, not once each,
-/// and both notes ride the next request after they land.
-#[test]
-fn the_turn_start_judgments_share_one_wait() {
-    let mut runtime = recall_hint_runtime(Session::new());
-    let (file_release, file_released) = tokio::sync::oneshot::channel();
-    runtime.set_file_pick_seat(Some(Arc::new(HeldFilePickSeat { release: Mutex::new(Some(file_released)) })));
-    let (seat, skill_release, _landed) = HeldSkillSuggestionSeat::held();
-    runtime.set_skill_suggestion_seat(Some(Arc::new(seat)));
-    let input = "Please fix the parser in src/target.rs";
-
-    let started = std::time::Instant::now();
-    runtime.run_user_prompt_submit_for_streaming_user_entry(input).expect("the turn proceeds");
-    let waited = started.elapsed();
-    assert!(
-        waited >= super::TURN_START_JUDGMENT_WAIT && waited < super::TURN_START_JUDGMENT_WAIT * 3 / 2,
-        "two judgments wait one turn-start wait, not one each: {waited:?}"
-    );
-    assert_eq!(runtime.pending_turn_notes.len(), 2);
-
-    file_release.send(()).expect("the file pick is still waiting");
-    skill_release.send(()).expect("the skill judgment is still waiting");
-    let released = std::time::Instant::now();
-    while !runtime.pending_turn_notes.iter().all(|late| late.judged.is_finished()) {
-        assert!(released.elapsed() < Duration::from_secs(5), "the released judgments never landed");
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    runtime.session.push_user_text(input).expect("the turn's message");
-    let request = runtime.build_request(None).expect("the next request");
-    let carried = |prefix: &str| request.messages.iter().any(|message| {
-        message.role == MessageRole::System && message.blocks.iter().any(|block| {
-            matches!(block, ContentBlock::Text { text } if text.contains(prefix))
-        })
-    });
-    assert!(carried(crate::FILE_PICK_NOTE_PREFIX), "the file pick rides the next request");
-    assert!(carried(crate::skills::SKILL_RECOMMENDATION_REMINDER_PREFIX), "so does the skill note");
-}
-
 #[test]
 fn a_late_skill_note_does_not_outlive_its_turn() {
     let mut runtime = recall_hint_runtime(Session::new());
@@ -676,50 +584,6 @@ fn a_late_skill_note_does_not_outlive_its_turn() {
     assert!(runtime.pending_turn_notes.is_empty());
     assert!(!request_has_current_turn_skill_note(&mut runtime), "the next turn never reads it");
     assert_no_transient_skill_note(&runtime);
-}
-
-/// A suggestion seat that answers a fixed time after it is asked.
-struct DelayedSkillSuggestionSeat {
-    delay: Duration,
-}
-
-impl crate::skill_rank::SkillSuggestionSeat for DelayedSkillSuggestionSeat {
-    fn suggest(&self, _request: String) -> futures_util::future::BoxFuture<'_, Option<String>> {
-        let delay = self.delay;
-        Box::pin(async move {
-            tokio::time::sleep(delay).await;
-            Some(crate::skill_rank::suggestion_note(Some("docx")))
-        })
-    }
-
-    fn finish(&self, _turn: &[crate::session::ConversationMessage]) {}
-}
-
-/// Both judgments are asked before the turn waits: a file pick that uses
-/// the whole wait does not start the skill judgment at its end, where an
-/// answer well inside the wait would still miss the first request.
-#[test]
-fn a_slow_file_pick_does_not_keep_a_quick_skill_note_off_the_first_request() {
-    let mut runtime = recall_hint_runtime(Session::new());
-    let (_file_release, file_released) = tokio::sync::oneshot::channel::<()>();
-    runtime.set_file_pick_seat(Some(Arc::new(HeldFilePickSeat { release: Mutex::new(Some(file_released)) })));
-    runtime.set_skill_suggestion_seat(Some(Arc::new(DelayedSkillSuggestionSeat {
-        delay: super::TURN_START_JUDGMENT_WAIT / 8,
-    })));
-
-    runtime
-        .run_user_prompt_submit_for_streaming_user_entry("Please fix the parser in src/target.rs")
-        .expect("the turn proceeds");
-
-    assert!(
-        runtime
-            .transient_reminders
-            .iter()
-            .any(|reminder| reminder.starts_with(crate::skills::SKILL_RECOMMENDATION_REMINDER_PREFIX)),
-        "the quick skill note rides the first request: {:?}",
-        runtime.transient_reminders
-    );
-    assert_eq!(runtime.pending_turn_notes.len(), 1, "only the file pick is still out");
 }
 
 /// A judgment that missed the wait is still asked on the next turn, but
@@ -820,94 +684,6 @@ fn replace_by_prefix_keeps_exactly_one_reminder_across_repeated_injections() {
         0,
         "exiting Plan clears the reminder"
     );
-}
-
-#[test]
-fn the_hint_rides_after_the_cache_breakpoint_and_labels_the_turn_edits() {
-    let mut runtime = recall_hint_runtime(Session::new());
-    runtime
-        .session
-        .push_user_text("Earlier request")
-        .expect("prior message");
-    let before = runtime.build_request(None).expect("request before the hint");
-    let asked = Arc::new(Mutex::new(Vec::new()));
-    let labels = Arc::new(Mutex::new(Vec::new()));
-    runtime.set_file_pick_seat(Some(Arc::new(FixedFilePickSeat {
-        asked: Arc::clone(&asked),
-        labels: Arc::clone(&labels),
-        hint: Some(crate::FilePickHint {
-            text: "[zo:file-pick] Likely files for this request: \"src/target.rs\" (suggestions; verify or ignore).".to_string(),
-        }),
-    })));
-
-    runtime.inject_file_pick_hint("Please fix the parser in src/target.rs");
-    let after = runtime.build_request(None).expect("request with the hint");
-
-    assert_eq!(
-        after.system_prompt.as_ref(),
-        before.system_prompt.as_ref(),
-        "the base system prompt is byte-identical"
-    );
-    assert!(after.wire_reminders.is_empty());
-    assert_eq!(
-        &after.messages[..before.messages.len()],
-        before.messages.as_slice(),
-        "the hint only appends after the prior cacheable message prefix"
-    );
-    // The note is persisted inside the reminder wrapper (`<system-reminder>`),
-    // so the prefix is read through it — not off the block's first byte.
-    assert!(after.messages.iter().any(|message| {
-        message.role == MessageRole::System
-            && message.blocks.iter().any(|block| {
-                matches!(block, ContentBlock::Text { text } if text.contains(crate::FILE_PICK_NOTE_PREFIX))
-            })
-    }));
-    assert_eq!(asked.lock().expect("the seat was asked").len(), 1);
-
-    runtime
-        .session
-        .push_message(ConversationMessage::tool_result(
-            "read-1",
-            "Read",
-            "{}".to_string(),
-            false,
-        ))
-        .expect("search result");
-    runtime
-        .session
-        .push_message(ConversationMessage::tool_result(
-            "edit-1",
-            "edit_file",
-            serde_json::json!({
-                "filePath": "src/target.rs",
-                "structuredPatch": [{"oldStart": 1, "oldLines": 0, "newStart": 1, "newLines": 1, "lines": ["+fn target() {}"]}]
-            })
-            .to_string(),
-            false,
-        ))
-        .expect("edit result");
-    runtime.finish_file_pick_turn();
-    let labels = labels.lock().expect("the turn was labeled");
-    assert_eq!(labels.len(), 1);
-    assert_eq!(labels[0].1, ["src/target.rs"]);
-    assert_eq!(labels[0].2, Some(1));
-}
-
-#[test]
-fn an_unseated_file_pick_keeps_the_request_byte_identical() {
-    let mut runtime = recall_hint_runtime(Session::new());
-    runtime
-        .session
-        .push_user_text("Earlier request")
-        .expect("prior message");
-    let before = runtime.build_request(None).expect("request before file pick");
-
-    runtime.inject_file_pick_hint("Please fix the parser");
-    let after = runtime.build_request(None).expect("request after off file pick");
-
-    assert_eq!(after.system_prompt.as_ref(), before.system_prompt.as_ref());
-    assert_eq!(after.messages, before.messages);
-    assert_eq!(after.wire_reminders, before.wire_reminders);
 }
 
 fn user_prompt_hook_runtime(

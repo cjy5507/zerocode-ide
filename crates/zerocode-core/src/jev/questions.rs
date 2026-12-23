@@ -47,11 +47,6 @@ pub const AGENT_TOOL_RUBRIC_VERSION: u32 = 2;
 /// the state's keys — and are pinned there
 /// (`the_version_is_pinned_to_the_same_words`, t-9469).
 pub const CLAIM_RUBRIC_VERSION: u32 = 1;
-/// The file pick seat's rubric and state shape, whose words are zo's
-/// `runtime::file_pick::rubric_words` and are pinned there
-/// (`the_version_is_pinned_to_the_words`, t-9469; the tools crate only asks
-/// them).
-pub const FILE_PICK_RUBRIC_VERSION: u32 = 1;
 /// zo's step effort seat ([`crate::jev::ZO_STEP_EFFORT`]): the band of a
 /// step inside the turn. Its words are zo's
 /// `runtime::conversation::step_effort` — the router's three judged axes

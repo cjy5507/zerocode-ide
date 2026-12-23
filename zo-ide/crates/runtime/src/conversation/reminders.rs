@@ -626,7 +626,6 @@ where
             USER_PROMPT_HOOK_CONTEXT_REMINDER_PREFIX,
             None,
         );
-        self.replace_transient_system_reminder_by_prefix(crate::FILE_PICK_NOTE_PREFIX, None);
         self.replace_transient_system_reminder_by_prefix(
             crate::skills::SKILL_RECOMMENDATION_REMINDER_PREFIX,
             None,

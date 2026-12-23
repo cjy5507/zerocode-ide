@@ -29,8 +29,7 @@
 //!   product's own filters over their pane-hours: the rate a day's budget is
 //!   estimated from (`PANE_GUARD_REPLAY_TRANSCRIPTS`, the transcript folders
 //!   joined by `:`) — the claim seat's turns (a final paragraph whose claims
-//!   the turn's own results back) and the file pick seat's prompts (a code
-//!   task) beside the guards'.
+//!   the turn's own results back) beside the guards'.
 //!
 //! The shapes: Claude's as measured on the installed 2.1.283, Codex's as its
 //! hook runtime writes them, the rest the ones the core's readers are held to
@@ -508,6 +507,12 @@ fn envelopes(project: &Path) -> Vec<(Shape, String, HookEnvelope)> {
 /// request, no key, what the measurements below stand on.
 #[test]
 fn every_agents_fixture_is_twenty_events_and_reads_as_its_row_says() {
+    // Beside every seat, a decision at a turn's end: what reads an edit's
+    // files.
+    let asking = Asking {
+        decision_turn_end: true,
+        ..Asking::ALL
+    };
     let project = tempfile::tempdir().expect("a project");
     let replayed = envelopes(project.path());
     for shape in SHAPES {
@@ -523,7 +528,7 @@ fn every_agents_fixture_is_twenty_events_and_reads_as_its_row_says() {
                 let payload = zerocode_core::payload::HookPayload::of(&envelope.payload);
                 let (_, event) =
                     crate::hooks::guard_event_of(envelope, &payload, None).expect("a pane's event");
-                hook_guard::moments_parsed(envelope.agent, &event, &payload, Asking::ALL)
+                hook_guard::moments_parsed(envelope.agent, &event, &payload, asking)
             })
             .collect();
         let row = hook_guard::sight(shape.agent);
@@ -602,8 +607,6 @@ fn read_one(
         agent: envelope.agent,
         session: Some(session.to_string()),
         worktree: project.to_path_buf(),
-        worker: false,
-        prompt_key: None,
         launch: String::new(),
     };
     (
@@ -631,13 +634,13 @@ fn spread(mut samples: Vec<u64>) -> Value {
 }
 
 /// `seat`'s ledger for `project` in the home `wire` reads: the machine's one
-/// for a guard, the one zo keeps for the project's folder for the claim and
-/// file pick seats — as the pane seats file them.
+/// for a guard, the one zo keeps for the project's folder for the claim seat
+/// — as the pane seats file them.
 fn ledger_of_seat(wire: &Wire, seat: &JevUse, project: &Path) -> PathBuf {
     let root = project
         .canonicalize()
         .unwrap_or_else(|_| project.to_path_buf());
-    if seat.id == CLAIM.id || seat.id == FILE_PICK.id {
+    if seat.id == CLAIM.id {
         systemone::project_ledger_of(wire, seat, &root)
     } else {
         systemone::ledger_of(wire, seat)
@@ -1157,8 +1160,7 @@ fn this_machines_panes_ask_at_this_rate() {
         .collect();
     let (mut calls, mut commands, mut asked, mut repeated, mut texts) =
         (0_usize, 0_usize, 0_usize, 0_usize, 0_usize);
-    let (mut prompts, mut picks, mut claim_turns, mut claims_asked) =
-        (0_usize, 0_usize, 0_usize, 0_usize);
+    let (mut prompts, mut claim_turns, mut claims_asked) = (0_usize, 0_usize, 0_usize);
     let mut hours: HashSet<(usize, String)> = HashSet::new();
     let mut days: HashSet<String> = HashSet::new();
     for (at, file) in files.iter().enumerate() {
@@ -1183,12 +1185,9 @@ fn this_machines_panes_ask_at_this_rate() {
             let Ok(row) = serde_json::from_str::<Value>(line) else {
                 continue;
             };
-            if let Some(words) = persons_words(&row) {
+            if persons_words(&row).is_some() {
                 close(std::mem::take(&mut turn));
                 prompts += 1;
-                if file_pick::is_code_edit_intent(&words) {
-                    picks += 1;
-                }
                 continue;
             }
             if row["type"] == "user" {
@@ -1282,14 +1281,12 @@ fn this_machines_panes_ask_at_this_rate() {
         "commandRepeats": repeated,
         "textAsks": texts,
         "prompts": prompts,
-        "filePickAsks": picks,
         "claimTurns": claim_turns,
         "claimAsks": claims_asked,
         "perPaneHour": {
             "commandAsks": per_hour(asked),
             "commandSent": per_hour(asked - repeated),
             "textAsks": per_hour(texts),
-            "filePickAsks": per_hour(picks),
             "claimRows": per_hour(claim_turns),
             "claimAsks": per_hour(claims_asked),
         },

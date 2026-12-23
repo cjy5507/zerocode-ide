@@ -670,7 +670,6 @@ fn a_repeat_ends_its_turn_cleanly_and_leaves_nothing_pending() {
     let (ended, lines) = turn(&mut runtime, WORDS, Vec::new());
     ended.expect("the repeat ends Ok");
     assert_eq!(lines, [REFUSAL_STANDING_REPEAT_NOTICE.to_string()], "one line, then the screen is let go");
-    assert!(runtime.file_pick_pending_turn.is_none(), "no file-pick turn left open");
     assert!(runtime.skill_suggestion_turn_start.is_none(), "no skill-suggestion turn left open");
     assert!(
         !runtime.quota_prearm_notice_pending && !runtime.refusal_prearm_notice_pending,
@@ -1044,7 +1043,7 @@ mod hook_contract {
     /// Whether a turn left its cleanup something to settle: a seat's turn it
     /// did not finish.
     fn cleanup_left_open(runtime: &Runtime) -> bool {
-        runtime.file_pick_pending_turn.is_some() || runtime.skill_suggestion_turn_start.is_some()
+        runtime.skill_suggestion_turn_start.is_some()
     }
 
     /// How [`words_asked`] names the request a compaction sends for its

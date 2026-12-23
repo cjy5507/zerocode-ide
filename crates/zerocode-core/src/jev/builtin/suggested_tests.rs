@@ -1,7 +1,7 @@
 use super::*;
 use crate::jev::{
-    AGENT_TOOL, BROWSER, CLAIM, COMMAND_GUARD, CUSTOM_DECISIONS, DESKTOP, EMULATOR, FILE_PICK,
-    JEV_USES, PLACEMENT, ROUTING,
+    AGENT_TOOL, BROWSER, CLAIM, COMMAND_GUARD, CUSTOM_DECISIONS, DESKTOP, EMULATOR, JEV_USES,
+    PLACEMENT, ROUTING,
 };
 use serde_json::json;
 
@@ -102,8 +102,8 @@ fn every_core_owned_registerable_event_offers_framed_owner_wording() {
             }
         }
     }
-    // 19 of the 24 registerable events have core-owned definitions; zo's CLI owns the rest.
-    assert_eq!(events, 19);
+    // 18 of the 23 registerable events have core-owned definitions; zo's CLI owns the rest.
+    assert_eq!(events, 18);
     assert_eq!(Suggestion::of(CUSTOM_DECISIONS.id, &[]), None);
 }
 
@@ -161,26 +161,21 @@ fn browser_desktop_and_phone_differ_in_what_each_answer_means() {
 
 #[test]
 fn a_repeated_question_never_asks_every_item_about_the_sample_item() {
-    for id in [CLAIM.id, FILE_PICK.id] {
-        let fields = owned(id);
-        let shipped = Suggestion {
-            questions: fields.clone(),
-            ..Suggestion::default()
-        };
-        // The shipped wording names one item (`{claim}`, `{file}`).
-        assert!(!shipped.fits(id, &fields), "{id}");
-        let suggestion = offered(id);
-        for (field, words) in fields.iter().zip(&suggestion.questions) {
-            assert_eq!(
-                (&words.id, words.question.contextual),
-                (&field.id, field.question.contextual)
-            );
-            if field.question.contextual {
-                assert!(
-                    text(&words.question.instructions).contains("`item_context`"),
-                    "{id}"
-                );
-            }
+    let fields = owned(CLAIM.id);
+    let shipped = Suggestion {
+        questions: fields.clone(),
+        ..Suggestion::default()
+    };
+    // The shipped wording names one item (`{claim}`).
+    assert!(!shipped.fits(CLAIM.id, &fields));
+    let suggestion = offered(CLAIM.id);
+    for (field, words) in fields.iter().zip(&suggestion.questions) {
+        assert_eq!(
+            (&words.id, words.question.contextual),
+            (&field.id, field.question.contextual)
+        );
+        if field.question.contextual {
+            assert!(text(&words.question.instructions).contains("`item_context`"));
         }
     }
 }

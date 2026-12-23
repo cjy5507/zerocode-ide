@@ -6,7 +6,6 @@ mod custom_decisions;
 mod decision_report;
 mod decision_shadow;
 mod evidence;
-mod file_pick;
 mod infer;
 mod jev_gate;
 #[cfg(test)]
@@ -92,10 +91,6 @@ pub use rerank_shadow::{
     note_recall_read, rerank_shadow_path, Judged, RerankLabelRow, RerankShadow, RerankShadowRow, ShownNote,
     RERANK_OUTCOME_ANSWERED, RERANK_OUTCOME_UNORDERABLE, RERANK_SHADOW_FILE,
 };
-pub use file_pick::{
-    file_pick_path, note_file_pick_turn, FilePickJudge, FilePickLabelRow, FilePickRow,
-    FILE_PICK_FILE, FILE_PICK_OUTCOME_ANSWERED,
-};
 pub use tool_guard::{
     command_guard_path, note_tool_guard_turn, tool_text_guard_path, CommandGuardLabelRow, CommandGuardRow,
     ToolGuardJudge, ToolTextGuardLabelRow, ToolTextGuardRow, COMMAND_GUARD_FILE, TOOL_GUARD_OUTCOME_ANSWERED,
@@ -115,7 +110,7 @@ pub use step_effort::{
 pub(crate) use settings::live_agent_model_policy;
 pub use settings::{
     agent_tool_mode_from, decision_shadow_mode_from, jev_challenger_mode_from,
-    jev_command_guard_mode_from, jev_file_pick_mode_from, jev_tool_text_guard_mode_from,
+    jev_command_guard_mode_from, jev_tool_text_guard_mode_from,
     rerank_shadow_mode_from,
     skill_search_mode_from, DecisionShadowMode, DECISION_SHADOW_SETTING,
     RERANK_SHADOW_SETTING,

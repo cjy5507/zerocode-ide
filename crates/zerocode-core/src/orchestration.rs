@@ -22172,9 +22172,9 @@ const WORKER_ONE_CHECKOUT_CONTEXT: &str = "Keep one checkout per task: a checkou
 const WORKER_PLAIN_REPORT_CONTEXT: &str = "What you write for a person to read — the summary, a report, a notice — follows the `plain-report` skill. Put the result first, write one fact in a sentence, give every number a unit, and use no codebase metaphors.";
 
 /// The sentence that sends a worker to `zerocode-find` before it reads code
-/// it does not know (t-14869): the file pick seat, called by the agent
-/// itself, in place of the reads a worker spends finding its files — a
-/// note that only mentioned such a tool was used 0 times in 22 (t-14656).
+/// it does not know (t-14869): a search the agent calls itself, in place of
+/// the reads a worker spends finding its files — a note that only mentioned
+/// such a tool was used 0 times in 22 (t-14656).
 fn worker_find_context() -> String {
     format!(
         "Before your first read of code you do not know yet, run `{} <what you are about to change or debug>`: it lists the files most likely involved, each with its first comment line, so you start from them instead of searching.",

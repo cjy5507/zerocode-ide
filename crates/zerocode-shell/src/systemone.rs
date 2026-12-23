@@ -371,25 +371,17 @@ pub fn answered_by(body: &str) -> Option<String> {
 /// in and the folder the door counts in cannot drift apart per seat.
 #[must_use]
 pub fn ledger_of(wire: &Wire, row: &JevUse) -> Option<PathBuf> {
-    requests_file(wire, row.ledger)
-}
-
-/// A file `name` in the folder the door counts the day in, beside the seats'
-/// ledgers — where a count that is no seat's (a pane turn's ruler, t-14869)
-/// is kept.
-#[must_use]
-pub fn requests_file(wire: &Wire, name: &str) -> Option<PathBuf> {
     Some(
         wire.provider()
             .ok()?
             .evidence_dir(&wire.config_home()?.join(count::REQUESTS_DIR))
-            .join(name),
+            .join(row.ledger),
     )
 }
 
 /// Where zo keeps one project's rows of a seat it keeps per project — the
-/// completion claim and file pick seats (t-11349): under zo's config home,
-/// the project's own state folder by the name zo gives `workspace`
+/// completion claim seat (t-11349): under zo's config home, the project's
+/// own state folder by the name zo gives `workspace`
 /// ([`zerocode_core::zo_project::project_slug`]), in the folder every zo
 /// seat appends its ledger in. `workspace` is the folder as zo's own
 /// process sees it — its physical path, symlinks resolved — so a pane's
@@ -536,39 +528,13 @@ pub fn standing_in(
     seat: &JevUse,
     run: zerocode_core::jev::Run,
 ) -> (zerocode_core::jev::JevMode, bool) {
-    standing_at(wire, seat, run, ledger_of(wire, seat).as_deref())
-}
-
-/// [`standing_in`], for a seat zo keeps per project ([`project_ledger_of`]):
-/// the mode the person set, and whether the seat acts for `workspace` — a
-/// person's `on`, or `auto` its project's own ledger raised (t-14869).
-#[must_use]
-pub fn applies_in_project(wire: &Wire, seat: &JevUse, workspace: &Path) -> bool {
-    wire.permits_workspace_now(Some(workspace))
-        && standing_at(
-            wire,
-            seat,
-            zerocode_core::jev::Run::Fresh,
-            project_ledger_of(wire, seat, workspace).as_deref(),
-        )
-        .1
-}
-
-/// The mode `seat` is read under in `run`, and whether it acts given the
-/// standing the rows of `ledger` record.
-fn standing_at(
-    wire: &Wire,
-    seat: &JevUse,
-    run: zerocode_core::jev::Run,
-    ledger: Option<&Path>,
-) -> (zerocode_core::jev::JevMode, bool) {
     let root = wire.settings_root();
     let mode = seat.mode_in_run(&root, run);
     if !JevSettings::from_root(&root).enabled {
         return (mode, false);
     }
-    let raised = ledger.is_some_and(|ledger| {
-        standing::standing_of(seat, ledger) == zerocode_core::jev::promote::Stand::Applying
+    let raised = ledger_of(wire, seat).is_some_and(|ledger| {
+        standing::standing_of(seat, &ledger) == zerocode_core::jev::promote::Stand::Applying
     });
     (mode, mode.applies_with(raised))
 }

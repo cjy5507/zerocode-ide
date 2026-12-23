@@ -1150,7 +1150,7 @@ where
         let result = self
             .run_turn_streaming_with_images_inner(user_input, images, render_tx, prompter)
             .await;
-        self.finish_turn_seats();
+        self.finish_skill_suggestion_turn();
         result
     }
 

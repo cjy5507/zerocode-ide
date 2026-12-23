@@ -324,9 +324,8 @@ function jevLineWords(line) {
  * `same_as_rule`, the stall seat's `unknown` and `worker_died`, the notice
  * seat's `away`, the summons' and the mention ranking's `not_offered`, the
  * summons' `pinned`, recall's `no_note_touched`, routing's `unanswered`, the
- * file pick's `no_file_edited`, the claim check's `not_model_comparison`,
- * the tool text guard's `ignored`) — and why a feature's record draws no confidence bar to
- * act from
+ * claim check's `not_model_comparison`, the tool text guard's `ignored`) —
+ * and why a feature's record draws no confidence bar to act from
  * (`calibration.reason`, the core's `threshold::NoLine::token`). What each
  * means to a person is said once here (t-9935); `jevReasonWords` reads it. */
 const JEV_REASONS = Object.freeze({
@@ -341,7 +340,6 @@ const JEV_REASONS = Object.freeze({
   no_teacher: { key: "jev.reason.noTeacher", word: "비교할 깊이 지정 없음" },
   no_note_touched: { key: "jev.reason.noNoteTouched", word: "노트 안 씀" },
   unanswered: { key: "jev.reason.unanswered", word: "결과 없음" },
-  no_file_edited: { key: "jev.reason.noFileEdited", word: "편집한 파일 없음" },
   not_model_comparison: { key: "jev.reason.notModelComparison", word: "모델 비교 아님" },
   ignored: { key: "jev.reason.ignored", word: "다음 걸음이 따르지 않음" },
   no_confidence: { key: "jev.reason.noConfidence", word: "답에 확신도가 없음" },
@@ -369,7 +367,6 @@ const JEV_UNSEEN = Object.freeze({
   no_event_before: { key: "jev.unseen.noEventBefore", word: "실행 전에 알리지 않아 실행 뒤에 물음" },
   no_prompt_event: { key: "jev.unseen.noPromptEvent", word: "사람의 요청을 알리지 않음" },
   no_stop_flag: { key: "jev.unseen.noStopFlag", word: "멈춤을 알리지 않음" },
-  no_context_road: { key: "jev.unseen.noContextRoad", word: "턴 시작에 안내를 받지 않음" },
   recorded_only: { key: "jev.unseen.recordedOnly", word: "훅 응답 뒤에 물어 기록만 — 에이전트에게 안 보임" },
 });
 

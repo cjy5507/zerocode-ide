@@ -114,17 +114,6 @@ impl GateClient {
         }
     }
 
-    pub(super) fn pass_error(&self, refusal: Refused) -> String {
-        match (refusal, self) {
-            (Refused::NoKey, Self::Refused(err))
-                if !matches!(err, SystemOneFailure::NoKey) =>
-            {
-                err.ledger_token()
-            }
-            _ => refusal.token().to_string(),
-        }
-    }
-
     pub(super) fn override_refusal(&self, outcome: &mut String) {
         if let Self::Refused(err) = self {
             if !matches!(err, SystemOneFailure::NoKey) && outcome == Refused::NoKey.token() {
@@ -1184,7 +1173,7 @@ mod tests {
                 senders.push((path.display().to_string(), text.contains("ServerSaid::of(")));
             }
         }
-        assert!(senders.len() >= 12, "the scan found the seats: {senders:?}");
+        assert!(senders.len() >= 11, "the scan found the seats: {senders:?}");
         let silent: Vec<&String> =
             senders.iter().filter(|(_, keeps)| !keeps).map(|(path, _)| path).collect();
         assert!(silent.is_empty(), "these seats drop what the server said: {silent:?}");

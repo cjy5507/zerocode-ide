@@ -563,7 +563,6 @@ mod tests {
             "branching",
             "challenger",
             "claim",
-            "file_pick",
             "command_guard",
             "tool_text_guard",
             "reflex_decide",
@@ -574,6 +573,7 @@ mod tests {
         let retired = [
             ("browser_read", "jevBrowserRead"),
             ("compaction", "jevCompaction"),
+            ("file_pick", "jevFilePick"),
             ("judgment_cache", "jevJudgmentCache"),
             ("loop_verdict", "jevLoopVerdict"),
             ("mail_triage", "jevMailTriage"),

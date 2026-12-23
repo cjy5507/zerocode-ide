@@ -186,7 +186,6 @@ const JEV_SEATS = Object.freeze([
   Object.freeze({ id: "branching", setting: "jevBranching", modes: "off shadow on auto" }),
   Object.freeze({ id: "challenger", setting: "jevChallenger", modes: "off shadow on auto" }),
   Object.freeze({ id: "claim", setting: "jevClaimCheck", modes: "off shadow on auto" }),
-  Object.freeze({ id: "file_pick", setting: "jevFilePick", modes: "off shadow on auto" }),
   Object.freeze({ id: "command_guard", setting: "jevCommandGuard", modes: "off shadow on auto" }),
   Object.freeze({ id: "tool_text_guard", setting: "jevToolTextGuard", modes: "off shadow on auto" }),
   Object.freeze({ id: "reflex_decide", setting: "jevReflexDecide", modes: "off shadow on auto" }),

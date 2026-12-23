@@ -558,7 +558,6 @@ fn every_seat_waits_for_a_window_of_marks_whatever_kind_they_are() {
             SUMMON_DIFFICULTY.id,
             SUMMON_MODEL.id,
             CLAIM.id,
-            FILE_PICK.id,
             COMMAND_GUARD.id,
             TOOL_TEXT_GUARD.id,
             REFLEX_DECIDE.id,
@@ -1354,7 +1353,7 @@ fn the_agent_tool_seat_names_the_wires_bounds_and_never_rises() {
     );
     assert_eq!(AGENT_TOOL_DEADLINE_MS, SKILL_SEARCH_APPLY_DEADLINE_MS);
     assert_eq!(AGENT_TOOL_ASK_OPTIONS, ["yes", "no"]);
-    assert_eq!(JEV_USES.len(), 25);
+    assert_eq!(JEV_USES.len(), 24);
 }
 
 /// A person's decisions are one row of the table (t-62170), and the row
@@ -1570,43 +1569,6 @@ fn the_branching_seat_forks_a_phone_step_and_rises_on_the_walks_next_step() {
 }
 
 #[test]
-fn the_file_pick_seat_rises_only_by_the_judge_and_compares_with_recent_edits() {
-    use crate::jev::{FILE_PICK, FILE_PICK_ANSWER_FLOOR_PERMILLE, FILE_PICK_MATCH_FLOOR_PERMILLE};
-
-    assert_eq!(jev_use("file_pick"), Some(&FILE_PICK));
-    assert_eq!(FILE_PICK.setting, "jevFilePick");
-    assert_eq!(FILE_PICK.ledger, "file-pick.jsonl");
-    assert!(FILE_PICK.modes.contains(&JevMode::Auto));
-    assert!(jev_use("file_pick").is_some_and(|row| row.promotes));
-    assert_eq!(FILE_PICK.repeat, None);
-    assert_eq!(FILE_PICK.baseline, Baseline::TodaysRule);
-    assert_eq!(FILE_PICK.negatives_wanted, Some(NEGATIVES_WANTED));
-    assert_eq!(
-        FILE_PICK.answer_floor_permille,
-        Some(FILE_PICK_ANSWER_FLOOR_PERMILLE)
-    );
-    assert_eq!(FILE_PICK.agreement_floor_permille, Some(600));
-    assert_eq!(
-        FILE_PICK.confidence_bands,
-        Some(ConfidenceBands::on_a_noul(
-            700,
-            FILE_PICK_MATCH_FLOOR_PERMILLE
-        ))
-    );
-    assert_eq!(FILE_PICK.sends.len(), 4);
-    assert_eq!(FILE_PICK.sends[0].at, "/state/request");
-    assert_eq!(FILE_PICK.sends[0].cap, Cap::Chars(2_000));
-    assert_eq!(FILE_PICK.sends[1].at, "/state/files");
-    assert_eq!(FILE_PICK.sends[1].cap, Cap::Items(30));
-    assert_eq!(FILE_PICK.sends[2].at, "/state/files/*/path");
-    assert_eq!(FILE_PICK.sends[2].cap, Cap::Uncut);
-    assert_eq!(FILE_PICK.sends[3].at, "/state/files/*/about");
-    assert_eq!(FILE_PICK.sends[3].cap, Cap::Bytes(200));
-    assert_eq!(JEV_USES.len(), 25);
-    assert_eq!(JEV_USES.get(JEV_USES.len() - 4), Some(&FILE_PICK));
-}
-
-#[test]
 fn completion_claims_are_a_recording_hindsight_seat_with_bounded_evidence() {
     assert_eq!(jev_use("claim"), Some(&CLAIM));
     assert_eq!(CLAIM.setting, "jevClaimCheck");
@@ -1618,7 +1580,7 @@ fn completion_claims_are_a_recording_hindsight_seat_with_bounded_evidence() {
     assert_eq!(CLAIM.sends[0].cap, Cap::Items(CLAIM_LIMIT));
     assert_eq!(CLAIM.sends[1].cap, Cap::Chars(CLAIM_TEXT_CHAR_CAP));
     assert_eq!(CLAIM.sends[2].cap, Cap::Bytes(CLAIM_EVIDENCE_BYTE_CAP));
-    assert_eq!(JEV_USES.get(JEV_USES.len() - 5), Some(&CLAIM));
+    assert_eq!(JEV_USES.get(JEV_USES.len() - 4), Some(&CLAIM));
 }
 
 /// The command guard (t-6348): right before zo runs a shell command, the
@@ -2813,7 +2775,6 @@ fn every_seat_offers_no_option_without_the_words_that_say_what_it_means() {
                     ZO_STEP_EFFORT.id,
                     AGENT_TOOL.id,
                     CLAIM.id,
-                    FILE_PICK.id,
                 ]
                 .contains(&id) =>
                 {

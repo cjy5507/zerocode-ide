@@ -391,7 +391,7 @@ pub fn recall_words(prompt: &str) -> Option<String> {
         return None;
     }
     let words = crate::transcript::searchable_words(&said)?;
-    let words = crate::jev::file_pick::task_words(&words);
+    let words = crate::transcript::task_words(&words);
     let words = words.trim();
     (!asked_tokens(words).is_empty()).then(|| words.to_string())
 }

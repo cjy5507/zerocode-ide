@@ -781,16 +781,15 @@ pub const KILL_GUARD_WALL: std::time::Duration = zerocode_core::shell_rule::kill
 /// out whole, never cut.
 pub const TURN_BRIEF_CHAR_CAP: usize = 2_000;
 
-/// What the seats say at a turn's start, for the providers whose prompt hook
-/// takes `hookSpecificOutput.additionalContext` (t-14869) — the file pick
-/// seat's likely files, while it acts for the pane.
+/// What the window says at a turn's start, for the providers whose prompt
+/// hook takes `hookSpecificOutput.additionalContext` (t-14869) — the files
+/// the person selected, and the lines their own decisions earned.
 ///
-/// The bridge does not know the seats, the ledger or which pane is a worker;
-/// the window does, and answers within [`TurnBriefAsk::wall`]. `None` says
-/// nothing — no seat acts, the answer abstained, came late or was refused —
-/// and the reply is what it was before this trait existed. The words are a
-/// fact the model may use or ignore, never an order, and the reply carries
-/// them as context only: no decision, no permission, no changed input.
+/// The bridge does not know what there is to say; the window does, and
+/// answers within [`TurnBriefAsk::wall`]. `None` says nothing, and the reply
+/// is what it was before this trait existed. The words are a fact the model
+/// may use or ignore, never an order, and the reply carries them as context
+/// only: no decision, no permission, no changed input.
 pub trait TurnBrief: Send + Sync {
     fn brief(&self, ask: TurnBriefAsk) -> Option<String>;
     /// Whether this text has a deferred effect that needs client acknowledgment.
@@ -808,15 +807,6 @@ pub trait TurnBrief: Send + Sync {
     }
 }
 
-/// The person's prompt as this bridge reads it for a turn's context — `None`
-/// for an event that is not the agent's prompt event, or an agent whose row
-/// takes no context at a turn's start. The window names a turn by it, so a
-/// brief and the books it waits on read the same words.
-#[must_use]
-pub fn turn_prompt(envelope: &HookEnvelope) -> Option<String> {
-    orchestration_contract::prompt_submission(envelope).map(|submission| submission.prompt)
-}
-
 /// One turn's start, as a brief is asked about it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TurnBriefAsk {
@@ -831,7 +821,6 @@ pub struct TurnBriefAsk {
     pub supports_receipts: bool,
     /// The folder the pane works in.
     pub worktree: String,
-    pub prompt: String,
     /// How long the answer may take.
     pub wall: std::time::Duration,
 }
@@ -852,10 +841,10 @@ pub trait BoundaryLines: Send + Sync {
     fn take(&self, pane_key: &str, launch_token: &str) -> Option<String>;
 }
 
-/// `zerocode-find`, answered by the window (t-14869): the files of the pane's
-/// project most likely involved in what the agent is about to change or
-/// debug — the bridge only authenticates, reads the argv and forwards. The
-/// answer is the command's output; an error is its refusal.
+/// `zerocode-find`, answered by the window (t-14869): the files most likely
+/// involved in what the agent is about to change or debug, in the project its
+/// shell stands in — the bridge only authenticates, reads the argv and
+/// forwards. The answer is the command's output; an error is its refusal.
 pub trait FileFind: Send + Sync {
     /// # Errors
     /// Why the window could not look.
@@ -1130,7 +1119,7 @@ pub fn router(state: BridgeState) -> Router {
             zerocode_core::artifact_publish::ROUTE,
             post(receive_artifact_command),
         )
-        // The file pick seat, called by the agent itself (t-14869).
+        // The search an agent calls itself (t-14869).
         .route(zerocode_core::file_find::ROUTE, post(receive_find_command))
         .layer(DefaultBodyLimit::max(MAX_HOOK_BODY_BYTES))
         // Outermost, so it runs before routing and before any extractor: an
@@ -1853,7 +1842,6 @@ async fn answer_hook(
             session_id: submission.session_id.clone(),
             supports_receipts,
             worktree: envelope.worktree_id.clone(),
-            prompt: submission.prompt.clone(),
             wall: TURN_BRIEF_WALL,
         });
 
