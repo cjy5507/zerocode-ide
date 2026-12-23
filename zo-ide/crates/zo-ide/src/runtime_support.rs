@@ -1526,7 +1526,7 @@ pub(crate) fn alias_move_words(update: &runtime::model_discovery::AliasUpdate) -
     }
 }
 
-/// Mirror the settings-declared and discovered model rows into the env vars
+/// Mirror the settings-declared and discovered model rows into the env var
 /// the `api` crate reads for its model catalog. `api` cannot depend on
 /// runtime config, and this must run before any provider client is built —
 /// and before the persisted model alias is resolved, so a family alias lands
@@ -1556,12 +1556,6 @@ pub fn publish_model_catalog() -> Option<crate::model_wire_env::Published> {
             eprintln!("[zo] failed to publish the model catalog: {error}");
             None
         });
-    let ceilings = discovered
-        .as_deref()
-        .and_then(|catalog| runtime::model_discovery::effort_ceilings_json(catalog, policy));
-    if let Err(error) = crate::model_wire_env::publish_effort_ceilings(ceilings.as_deref()) {
-        eprintln!("[zo] failed to publish discovered effort ceilings: {error}");
-    }
 
     announce_alias_moves(&overlay);
     LAST_PUBLISHED_DISCOVERY.store(

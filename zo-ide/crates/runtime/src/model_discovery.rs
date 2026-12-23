@@ -435,18 +435,6 @@ pub struct DiscoveredModel {
     pub unlisted_since: Option<u64>,
 }
 
-impl DiscoveredModel {
-    /// The top of the declared effort scale, when the source declared one.
-    #[must_use]
-    pub fn effort_ceiling(&self) -> Option<String> {
-        self.effort_levels
-            .iter()
-            .filter_map(|level| api::parse_effort_level(level))
-            .max_by_key(|level| api::effort_rank(*level))
-            .map(|level| level.key().to_string())
-    }
-}
-
 /// What one source answered on the last refresh.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceReport {
@@ -3675,30 +3663,11 @@ fn mint_new_family_aliases(
     }
 }
 
-/// `{"<id>": "<ceiling>"}` for the discovered ids that declare one, in the
-/// shape `api::MODEL_EFFORT_CEILINGS_ENV` reads. Shipped ids are left to the
-/// shipped rules.
-#[must_use]
-pub fn effort_ceilings_json(catalog: &DiscoveredCatalog, policy: UpdatePolicy) -> Option<String> {
-    if policy == UpdatePolicy::Pinned {
-        return None;
-    }
-    let mut ceilings = Map::new();
-    for model in listed_models(catalog) {
-        if let Some(ceiling) = model.effort_ceiling() {
-            ceilings.insert(model.id.clone(), json!(ceiling));
-        }
-    }
-    (!ceilings.is_empty())
-        .then(|| serde_json::to_string(&Value::Object(ceilings)).ok())
-        .flatten()
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
         anthropic_rows, antigravity_rows, codex_cache_rows, drop_api_key_duplicates,
-        effort_ceilings_json, family_key, google_rows, new_models, overlay, DiscoveredCatalog,
+        family_key, google_rows, new_models, overlay, DiscoveredCatalog,
         DiscoveredModel, UpdatePolicy,
     };
     use serde_json::{json, Value};
@@ -3993,7 +3962,6 @@ mod tests {
         let result = overlay(&catalog, UpdatePolicy::Pinned);
         assert!(result.json.is_none());
         assert!(result.new_models.is_empty());
-        assert!(effort_ceilings_json(&catalog, UpdatePolicy::Pinned).is_none());
     }
 
     #[test]
@@ -4031,7 +3999,7 @@ mod tests {
         let rows = codex_cache_rows(&document, "codex-cache");
         assert_eq!(rows.len(), 1, "hidden rows stay hidden");
         assert_eq!(rows[0].class.as_deref(), Some("frontier"));
-        assert_eq!(rows[0].effort_ceiling().as_deref(), Some("ultra"));
+        assert_eq!(rows[0].effort_levels, ["low", "ultra"]);
         assert_eq!(rows[0].speed_tiers, vec!["fast".to_string()]);
         assert_eq!(rows[0].context_window, Some(380_000));
         let catalog = catalog(rows);
@@ -4040,8 +4008,7 @@ mod tests {
         assert_eq!(row["context_window"], 258_000, "the GPT family cap holds");
         assert!(value["aliases"].as_array().unwrap().iter().any(|row| row["alias"] == "sol" && row["canonical"] == "gpt-5.7-sol"));
         assert!(value["aliases"].as_array().unwrap().iter().any(|row| row["alias"] == "openai-latest" && row["canonical"] == "gpt-5.7-sol"));
-        let ceilings: Value = serde_json::from_str(&effort_ceilings_json(&catalog, UpdatePolicy::Auto).unwrap()).unwrap();
-        assert_eq!(ceilings["gpt-5.7-sol"], "ultra");
+        assert_eq!(row["effort_levels"], json!(["low", "ultra"]));
     }
 
     #[test]
@@ -4156,10 +4123,6 @@ mod tests {
             .find(|row| row["alias"] == "openai-latest")
             .expect("pointer row");
         assert_eq!(pointer["orchestration_rank"], 1, "the pointer keeps its duty");
-        assert_eq!(
-            effort_ceilings_json(&catalog, UpdatePolicy::Auto).as_deref(),
-            Some(r#"{"gpt-6-astra":"ultra"}"#)
-        );
 
         // Under `notify` the same moves are offered, not applied.
         let withheld = overlay(&catalog, UpdatePolicy::Notify);
@@ -6602,8 +6565,6 @@ mod tests {
         let labelled = model_row(&value, "gemini-midnight-sky").unwrap();
         assert_eq!(labelled["display_name"], "Gemini Midnight Sky");
         assert_eq!(labelled["wire"], json!({"xhigh":"gemini-night-agent"}));
-        let ceilings: Value = serde_json::from_str(&effort_ceilings_json(&catalog, UpdatePolicy::Auto).unwrap()).unwrap();
-        assert_eq!(ceilings["gemini-aurora"], "xhigh");
     }
 
     #[test]

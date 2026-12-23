@@ -62,11 +62,6 @@ const CONTEXT_WINDOWS: Bridge = Bridge {
     published: "ZO_MODEL_CONTEXT_WINDOWS_PUBLISHED",
     operator: "ZO_MODEL_CONTEXT_WINDOWS_OPERATOR",
 };
-const EFFORT_CEILINGS: Bridge = Bridge {
-    variable: api::MODEL_EFFORT_CEILINGS_ENV,
-    published: "ZO_MODEL_EFFORT_CEILINGS_PUBLISHED",
-    operator: "ZO_MODEL_EFFORT_CEILINGS_OPERATOR",
-};
 /// Beside the discovery cache: the merged copy a refresh leaves for audit.
 const AUDIT_FILE: &str = "merged.json";
 
@@ -139,7 +134,6 @@ pub(crate) fn selection_provenance(model: &str) -> (&'static str, &'static str) 
 }
 
 static OPERATOR_BASE: Mutex<Captured> = Mutex::new(Captured::Unread);
-static EFFORT_BASE: Mutex<Captured> = Mutex::new(Captured::Unread);
 
 /// What was in the environment for `bridge` the first time anyone asked; the
 /// same answer every time after.
@@ -203,24 +197,20 @@ pub(crate) fn reset_ownership_for_tests() {
     if let Ok(mut slot) = OPERATOR_BASE.lock() {
         *slot = Captured::Unread;
     }
-    if let Ok(mut slot) = EFFORT_BASE.lock() {
-        *slot = Captured::Unread;
-    }
     if let Ok(mut reported) = REPORTED_DIFFERENCES.lock() {
         reported.clear();
     }
 }
 
-/// Every variable the two bridges read or write — what a test process clears
-/// so it never answers from the catalog of the zo that started it.
+/// Every variable the bridge reads or writes, and the effort limits a person may
+/// export — what a test process clears so it never answers from the catalog of
+/// the zo that started it.
 #[cfg(test)]
-pub(crate) const BRIDGE_VARIABLES: [&str; 6] = [
+pub(crate) const BRIDGE_VARIABLES: [&str; 4] = [
     CONTEXT_WINDOWS.variable,
     CONTEXT_WINDOWS.published,
     CONTEXT_WINDOWS.operator,
-    EFFORT_CEILINGS.variable,
-    EFFORT_CEILINGS.published,
-    EFFORT_CEILINGS.operator,
+    api::MODEL_EFFORT_CEILINGS_ENV,
 ];
 
 /// Make the overlay-declared and discovered catalogs live.
@@ -384,52 +374,6 @@ pub(crate) fn write_audit(path: &Path, document: &Value) -> io::Result<()> {
     runtime::file_ops::replace_file_atomic(path, format!("{rendered}\n").as_bytes())
 }
 
-/// Make discovered effort ceilings live through `api::MODEL_EFFORT_CEILINGS_ENV`.
-///
-/// An operator export keeps every id it names; discovered ceilings fill in the
-/// rest, over what a parent zo published (which fills in only what nothing
-/// else names). `None` with nothing inherited leaves the variable untouched.
-pub(crate) fn publish_effort_ceilings(discovered_json: Option<&str>) -> Result<(), String> {
-    let Inherited { operator: base, snapshot } = captured(&EFFORT_BASE, &EFFORT_CEILINGS);
-    match (base.as_deref(), discovered_json, snapshot.as_deref()) {
-        // Nothing of ours, and a parent's snapshot is already what stands.
-        (None, None, _) => Ok(()),
-        (Some(export), None, None) => {
-            set_bridge(&EFFORT_CEILINGS, export, None, false);
-            Ok(())
-        }
-        (None, Some(discovered), None) => {
-            object_of("discovered effort ceilings", discovered)?;
-            set_bridge(&EFFORT_CEILINGS, discovered, None, true);
-            Ok(())
-        }
-        (base, discovered, snapshot) => {
-            // Lowest first, so a later layer's entry replaces an earlier one's.
-            let mut merged = Map::new();
-            for (label, raw) in [
-                ("parent zo's effort ceilings", snapshot),
-                ("discovered effort ceilings", discovered),
-                (api::MODEL_EFFORT_CEILINGS_ENV, base),
-            ] {
-                if let Some(raw) = raw {
-                    merged.extend(object_of(label, raw)?);
-                }
-            }
-            let merged = serde_json::to_string(&Value::Object(merged)).map_err(|error| error.to_string())?;
-            set_bridge(&EFFORT_CEILINGS, &merged, base, true);
-            Ok(())
-        }
-    }
-}
-
-fn object_of(label: &str, raw: &str) -> Result<Map<String, Value>, String> {
-    serde_json::from_str::<Value>(raw)
-        .map_err(|error| format!("{label}: {error}"))?
-        .as_object()
-        .cloned()
-        .ok_or_else(|| format!("{label}: must be a JSON object"))
-}
-
 /// Layer the given catalogs after the operator's, which keeps the export's
 /// entries ahead of them and therefore authoritative for every id it names.
 /// Both the `models` and the `aliases` arrays are carried: an alias row is how
@@ -529,7 +473,7 @@ fn rows_in(label: &str, parsed: &Value) -> Result<(Vec<Value>, Vec<Value>), Stri
 #[cfg(test)]
 mod tests {
     use super::{
-        audit_document, merge, publish, publish_effort_ceilings, reset_ownership_for_tests,
+        audit_document, merge, publish, reset_ownership_for_tests,
         write_audit, DISCOVERED_LAYER, OVERLAY_LAYER,
     };
     use serde_json::{json, Value};
@@ -846,22 +790,30 @@ mod tests {
         assert!(error.contains("must be a JSON array"), "{error}");
     }
 
-    /// Discovered ceilings reach the api crate's override, and an operator's
-    /// export keeps the ids it names.
+    /// A model's effort limit is a fact of its row: a row of the person's own sets
+    /// it over what discovery found, and so does a catalog they export by hand.
     #[test]
-    fn discovered_effort_ceilings_fill_in_under_an_operator_export() {
+    fn a_persons_own_row_sets_the_effort_limit_over_what_discovery_found() {
         let _lock = crate::test_env_lock();
-        let _env = crate::support::EnvVarGuard::set(
-            api::MODEL_EFFORT_CEILINGS_ENV,
-            Some(r#"{"gpt-5.7-sol":"max"}"#),
-        );
-        reset_ownership_for_tests();
+        let _bridges = bare_bridges();
+        let _registry = RegistryBack;
+        let row = |levels: Value| {
+            json!({"models": [{"provider": "openai", "ids": ["gpt-6.9-acme"], "effort_levels": levels}]}).to_string()
+        };
+        let discovered = row(json!(["low", "high"]));
+        let own = row(json!(["low", "high", "max"]));
+        let limit = || api::known_effort_ceiling("gpt-6.9-acme");
+        next_process();
 
-        publish_effort_ceilings(Some(r#"{"gpt-5.7-sol":"ultra","gpt-5.7-luna":"max"}"#)).expect("publish");
-        assert_eq!(api::max_supported_effort("gpt-5.7-sol"), api::EffortLevel::Max, "the export holds");
-        assert_eq!(api::max_supported_effort("gpt-5.7-luna"), api::EffortLevel::Max, "discovery fills in");
-        publish_effort_ceilings(None).expect("restore");
-        assert_eq!(std::env::var(api::MODEL_EFFORT_CEILINGS_ENV).as_deref(), Ok(r#"{"gpt-5.7-sol":"max"}"#));
+        publish(None, Some(&discovered)).expect("publish");
+        assert_eq!(limit(), Some(api::EffortLevel::High), "what discovery found");
+        publish(Some(&own), Some(&discovered)).expect("publish");
+        assert_eq!(limit(), Some(api::EffortLevel::Max), "the person's row wins");
+
+        std::env::set_var(api::MODEL_CONTEXT_WINDOWS_ENV, &own);
+        next_process();
+        publish(None, Some(&discovered)).expect("publish");
+        assert_eq!(limit(), Some(api::EffortLevel::Max), "the person's export wins");
     }
 
     // ---- t-17403: a zo started by a zo ------------------------------------------
@@ -874,15 +826,14 @@ mod tests {
     /// An operator's decision about the same name.
     const OPERATOR_PIN: &str = r#"{"models":[],"aliases":[{"alias":"google-latest","canonical":"gemini-3.5-flash","provider":"google"}]}"#;
 
-    /// Both bridges: the variable `api` reads, the mark of what zo published
-    /// into it, and the operator's export carried beside it.
-    const BRIDGE_VARIABLES: [&str; 6] = [
+    /// The bridge — the variable `api` reads, the mark of what zo published
+    /// into it, and the operator's export carried beside it — and the effort
+    /// limits a person may export.
+    const BRIDGE_VARIABLES: [&str; 4] = [
         api::MODEL_CONTEXT_WINDOWS_ENV,
         "ZO_MODEL_CONTEXT_WINDOWS_PUBLISHED",
         "ZO_MODEL_CONTEXT_WINDOWS_OPERATOR",
         api::MODEL_EFFORT_CEILINGS_ENV,
-        "ZO_MODEL_EFFORT_CEILINGS_PUBLISHED",
-        "ZO_MODEL_EFFORT_CEILINGS_OPERATOR",
     ];
 
     /// Every bridge variable cleared for the length of a test, and put back after.
@@ -1093,47 +1044,6 @@ mod tests {
             document["layers"].as_array().unwrap().iter().map(|layer| layer["source"].as_str().unwrap()).collect();
         assert_eq!(sources, ["discovered model catalog", "parent zo's published catalog", "shipped"]);
         assert_eq!(super::selection_provenance("gemini-parent-only"), ("inherited", "mixed"));
-
-    }
-
-    /// The effort ceilings ride the same bridge shape and follow the same
-    /// rule: a parent's are a snapshot under the child's own discovery, and an
-    /// operator's export stays first through every generation. (A model no
-    /// family knows gets `High` when nothing declares its ceiling, so every
-    /// value below is one the bridge, and only the bridge, can have set.)
-    #[test]
-    fn effort_ceilings_follow_the_same_rule() {
-        let _lock = crate::test_env_lock();
-        let _bridges = bare_bridges();
-        let _registry = RegistryBack;
-        let ceiling = || api::max_supported_effort("acme-model-1");
-        next_process();
-
-        publish_effort_ceilings(Some(r#"{"acme-model-1":"low","acme-model-2":"xhigh"}"#)).expect("the parent publishes");
-        assert_eq!(ceiling(), api::EffortLevel::Low);
-
-        next_process();
-        publish_effort_ceilings(Some(r#"{"acme-model-1":"max"}"#)).expect("the child publishes");
-        assert_eq!(ceiling(), api::EffortLevel::Max, "the child's discovery outranks the parent's snapshot");
-        assert_eq!(api::max_supported_effort("acme-model-2"), api::EffortLevel::Xhigh, "what only the parent knew stands");
-
-        // An export the person made: first for the parent, and for every process after it.
-        for key in BRIDGE_VARIABLES {
-            std::env::remove_var(key);
-        }
-        std::env::set_var(api::MODEL_EFFORT_CEILINGS_ENV, r#"{"acme-model-1":"medium"}"#);
-        next_process();
-        publish_effort_ceilings(Some(r#"{"acme-model-1":"low"}"#)).expect("the parent publishes");
-        assert_eq!(ceiling(), api::EffortLevel::Medium);
-        next_process();
-        publish_effort_ceilings(Some(r#"{"acme-model-1":"max"}"#)).expect("the child publishes");
-        assert_eq!(ceiling(), api::EffortLevel::Medium, "the export outranks the child's discovery");
-
-        // A value exported afresh under a parent's marks is an export too.
-        std::env::set_var(api::MODEL_EFFORT_CEILINGS_ENV, r#"{"acme-model-1":"xhigh"}"#);
-        next_process();
-        publish_effort_ceilings(Some(r#"{"acme-model-1":"max"}"#)).expect("published");
-        assert_eq!(ceiling(), api::EffortLevel::Xhigh);
 
     }
 
