@@ -1488,7 +1488,7 @@ mod tests {
             let wall = Duration::from_secs(5);
 
             let refused = door.pass(&RECALL, true, body()).expect("the door lets it through");
-            let call = api::sync_bridge::run_blocking(send(&client, refused, wall, None));
+            let call = api::sync_bridge::run_blocking(send(&client, refused, wall));
             assert!(call.outcome.is_err(), "the first answer is the refusal");
             let file = door.rest_file().expect("a rest file");
             let held = rest::held_until(&file, &RECALL, super::super::decision_shadow::now_ms())
@@ -1499,7 +1499,7 @@ mod tests {
             assert_eq!(endpoint.requests().len(), 1, "and sends nothing");
 
             let check = door.pass_key_check(true, &body()).expect("a key check is not held");
-            let answered = api::sync_bridge::run_blocking(send(&client, check, wall, None));
+            let answered = api::sync_bridge::run_blocking(send(&client, check, wall));
             assert!(answered.outcome.is_ok(), "{:?}", answered.outcome);
             assert_eq!(door_says(cwd, &RECALL), None, "the provider answered, so the rest is over");
             assert!(!file.exists());
