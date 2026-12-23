@@ -194,6 +194,7 @@ import { testLandCheckLetter } from "./land-check-letter.mjs";
 import { testLandBatch } from "./land-batch.mjs";
 import { testConversationAgents, testConversationChipDoors, testConversationFolds, testConversationFont, testConversationKeys, testConversationLinkLookup, testConversationOutsideLinks, testConversationPaths, testConversationScroll, testConversationFoot, testConversationStatus, testConversationTodos, testConversationImages, testConversationCopies, testConversationShelf, testConversationRelease, testConversationSteps, testConversationCodeColours, testConversationStreamWork, testConversationTypingWork } from "./conversation-parity.mjs";
 import { testConversationDiffColours, testConversationSendFace } from "./conversation-diff-colours.mjs";
+import { testConversationCodeNames } from "./conversation-code-names.mjs";
 import { testConversationOutColours } from "./conversation-out-colours.mjs";
 import { measureConversation, standingPids } from "./conversation-perf.mjs";
 import { testConversationRedesign } from "./conversation-redesign.mjs";
@@ -1089,6 +1090,9 @@ suite("conversation-diff-colours", ({ browser, origin, ok }) => testConversation
 /* 펼친 결과의 코드 색 — 파일을 읽은 결과와 `경로:줄` 검색 결과, diff가 답의 코드와 같은 색을 입고, 프로그램이 찍은
  * 것은 그대로 한 색으로 선다. 줄 번호 · 두 끝 · 찾기 표시 · 선택은 전과 같다 (2026-12-23). */
 suite("conversation-out-colours", ({ browser, origin, ok }) => testConversationOutColours(browser, origin, ok));
+/* 이름의 색 — 표의 모든 언어에서 부르고 선언한 이름은 함수색, 형식의 이름은 형식색을 입고, 둘레의 글로 알 수 없는
+ * 이름은 흰 채로 남는다. */
+suite("conversation-code-names", ({ browser, origin, ok }) => testConversationCodeNames(browser, origin, ok));
 /* 보내기 단추의 얼굴 — 허가 카드 곁에서는 「먼저 위 질문에 답하세요」로 눌리지 않고, 「확인 후 입력칸 다시 사용」은
  * 단추를 다시 그린다 (t-84460 ①②). */
 suite("conversation-send-face", ({ browser, origin, ok }) => testConversationSendFace(browser, origin, ok));

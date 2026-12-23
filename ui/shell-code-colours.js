@@ -1,8 +1,9 @@
 /* What reads a conversation's code, loaded with the editor's table the first
  * time a page has code to colour (`ensureCodeColours`), so a window that opens
  * pays for neither: the language a fence names, the roles, a slice's parse and
- * walk, and an output as code. The line the fences wait in, its clock and the
- * spans they wear are in shell-conversation-view.js. */
+ * walk, an output as code, and what a name is by the words around it. The line
+ * the fences wait in, its clock and the spans they wear are in
+ * shell-conversation-view.js. */
 
 /* The words agents write after a fence that are not the extension of a file
  * the editor's table knows (it is read by file name): the extension they
@@ -46,12 +47,12 @@ function codeLanguageOf(info) {
 const CODE_ROLE_OF_COLOUR = /^var\(--syntax-([a-z]+)\)$/;
 
 /* The roles a fence leaves in the code's own ink, as the approved mockup
- * draws them: names (the ramp's variable is the ink, near enough) and
- * punctuation — two thirds of a fence's tokens. */
+ * draws them: punctuation, and a name the words around it do not settle
+ * (`codeNameRole`; the ramp's variable is the ink, near enough). */
 const CODE_PLAIN_ROLES = Object.freeze(new Set(["variable", "punctuation"]));
 
 /* The editor's ramp as roles: one class a colour, named by the colour's
- * token, but for the roles left plain. Only colours — a weight or a slant
+ * token, but for punctuation, which stays plain. Only colours — a weight or a slant
  * the editor gives a role is not carried: the approved mockup colours a
  * fence's code and nothing more. */
 function codeColourHighlighter() {
@@ -59,7 +60,7 @@ function codeColourHighlighter() {
   const roles = [];
   for (const spec of editorHighlightStyle().specs) {
     const role = CODE_ROLE_OF_COLOUR.exec(spec.color ?? "")?.[1];
-    if (role !== undefined && !CODE_PLAIN_ROLES.has(role)) roles.push({ tag: spec.tag, class: role });
+    if (role !== undefined && role !== "punctuation") roles.push({ tag: spec.tag, class: role });
   }
   codeColour.highlighter = window.CM6.HighlightStyle.define(roles);
   return codeColour.highlighter;
@@ -95,12 +96,15 @@ function stepCodeJob(job, clock) {
       codeTook(clock, "highlighter", from);
     }
     const text = job.code;
-    const found = (from, end, classes) => keepFound(job, from, end, codeRoleOf(classes));
     while (job.walked < text.length) {
       if (!codeTimeLeft(clock, "walk")) return false;
       const from = performance.now();
       const to = codeUnitEnd(text, job.walked);
-      window.CM6.highlightTree(job.tree, codeColour.highlighter, found, job.walked, to);
+      const tokens = [];
+      window.CM6.highlightTree(job.tree, codeColour.highlighter, (at, end, classes) => {
+        tokens.push({ from: at, to: end, role: codeRoleOf(classes) });
+      }, job.walked, to);
+      keepCodeTokens(job, tokens, job.walked, to);
       job.walked = to;
       codeTook(clock, "walk", from);
     }
@@ -298,4 +302,190 @@ function wearOutCode(words, content) {
   wearCode(job, clock);
   codeSliceEnded(clock);
   askCodeSlice();
+}
+
+/* ---- names in their roles (2026-12-23) ---------------------------------------
+ *
+ * The editor's grammars tell a keyword from a string and give most names one
+ * role, `variable`: the functions and types of C#, Kotlin, Swift or C stood in
+ * plain ink (the person: 「지금 한색으로만 나와서」, 「전 언어」). A fence, a diff
+ * and an output read the words around such a name — what a keyword declares,
+ * what is called, where only a type stands. A name they do not settle stays
+ * plain: a wrong colour reads worse than none. */
+const codeWordSet = (words) => new Set(words.split(" "));
+
+/* What the keyword right before a name, or before its path, says it is. */
+const CODE_LED_FUNCTION = codeWordSet("def fn fun func function proc procedure sub subroutine rpc call defun defmacro");
+const CODE_LED_TYPE = codeWordSet("new class struct enum union interface trait protocol extension actor record object namespace module type message service entity structure extends implements inherits");
+
+/* The languages that keep a capital for a type's name, and those of them that
+ * name a type by one letter too. */
+const CODE_CAPITAL_TYPES = codeWordSet("javascript typescript vue html python java groovy c julia protobuf coffeescript haxe rust kotlin scala swift");
+const CODE_LETTER_TYPES = codeWordSet("kotlin scala swift");
+const CODE_CAPITAL_RE = /^\p{Lu}[\p{L}\p{N}]*\p{Ll}[\p{L}\p{N}]*$/u;
+const CODE_CAPITALISED_RE = /^\p{Lu}[\p{L}\p{N}]*$/u;
+
+/* What comes after a name: a call's parenthesis; the function a name is given;
+ * the member of a name a function is declared on (`fun String.shout()`). */
+const CODE_CALL_RE = /!?(?:<[\w\s,.<>?[\]|{}:;"']{1,200}>)?\(/y;
+const CODE_GIVEN_FUNCTION_RE = /\s*(?::(?!:)[^=(){},\n]{0,120})?(?::?=|:(?!:)|<-)\s*(?:async\s*)?(?:func(?:tion)?\b|->|\([^()]{0,300}\)\s*(?::[^=(){},\n]{0,120})?[-=]>|[\w$]+\s*=>)/y;
+const CODE_OWNER_RE = /\??(?:<[^()\n]{1,200}>)?\??[.:][\p{L}_][\p{L}\p{N}_]*\s*[(;:]/yu;
+
+/* The arguments of a call that takes no parentheses. */
+const CODE_ARGUMENT_RE = /[ \t]+(?:["'@\p{Lu}\p{N}]|:\p{L}|->|do\b)/yu;
+const CODE_NAME_ARGUMENT_RE = /[ \t]+(?!(?:and|as|by|extends|for|if|in|instanceof|is|isnt|not|of|or|rescue|then|unless|until|when|while)\b)[$\p{L}_]/yu;
+const CODE_BLOCK_RE = /[ \t]*\{/y;
+
+/* What a language's own writing adds, by its grammar's name (`ml` for the
+ * three that have none). `types` and `calls` are pairs — what stands before
+ * the name on its line, what comes after it, null for anything; `types` are
+ * asked of a capitalised name. After `typed` any name is a type, after `not` a
+ * parenthesis is no call, after `listed` (over lines) a name is a list's item.
+ * `named` are names that say their role themselves, `keywords` those a call's
+ * place may hold. `gaps` are the names the grammar gives no role, `known` is
+ * the role of those it lists. */
+const CODE_NAMES = (() => {
+  const command = {
+    known: "constant",
+    gaps: /[\p{L}_.~/][\p{L}\p{N}_@%+.~/-]*/gu,
+    listed: /=\([^()]*$/,
+    keywords: /^(?:break|case|continue|declare|local|readonly|return|typeset)$/,
+  };
+  const name = /[\p{L}_][\p{L}\p{N}_]*/gu;
+  const decorated = { calls: [[/@$/, null]] };
+  const bare = [[null, CODE_ARGUMENT_RE], [/^\s*$/, CODE_NAME_ARGUMENT_RE]];
+  return {
+    csharp: {
+      typed: /^\s*(?:global\s+)?(?:using|namespace)\s+(?:static\s+|\w+\s*=\s*)?(?:\w+\.)*$/,
+      types: [
+        [null, /<[\w\s,.<>?[\]]{1,200}>(?!\()/y],
+        [/<(?:[\w\s,.<>?[\]]*,\s*)?$/, /\??(?:\[\])*\s*[,>]/y],
+        [null, /\??(?:\[,*\])*\??[ \t]+(?!(?:and|as|ascending|by|descending|equals|in|into|is|not|on|or|orderby|select|switch|when|where|with)\b)[\p{L}_@]/yu],
+        [/\b(?:class|interface|struct|record|where)\s[^\n{(]*[:,]\s*$|\b(?:as|case|is|is\s+not)\s+$|\btypeof\($|^\s*\[(?:\w+:\s*)?$/, null],
+        [/[(,]\s*\[$/, /(?:\([^()\n]*\))?\]\s*[\p{L}[]/yu],
+        [/(?:[=(,?:]|\breturn)\s*\($/, /\??\)[\p{L}_@("]/yu],
+      ],
+    },
+    objectivec: {
+      types: [
+        [/(?:^|[^:])$/, /(?:<[\w\s,*<>]{1,200}>)?[ \t]*\*|[ \t]+[\p{L}_]/yu],
+        [/(?:^|[^\w\])])\[$|^\s*@(?:class|implementation|interface|protocol)\s[^(]*$/, null],
+        [/(?:^|[-+=(,:&|!?]|\breturn)\s*\($/, /\)/y],
+      ],
+      calls: [
+        [/^\s*[-+]\s*\([^)]*\)\s*$/, null],
+        [/(?:^\s*[-+].*[)\s]|\[.*[\w\])"]\s)$/, /:(?!:)/y],
+        [/\[.*[\w\])"]\s$/, /\]/y],
+      ],
+    },
+    java: { types: [[/@$/, null]] },
+    python: { ...decorated, named: [/^(?:bool|bytes|complex|dict|float|frozenset|int|list|object|set|str|tuple)$/, "type"] },
+    javascript: decorated,
+    typescript: decorated,
+    php: { gaps: name, types: [[/\\$/, null], [null, /::|\\|[ \t]+(?:&|\.{3})?\$/y]] },
+    sql: { gaps: name, not: /\b(?:exists|index|into|key|on|references|table|unique|view|with)\s+$/i },
+    shell: {
+      ...command,
+      calls: [
+        [/(?:^|[;&|(`]|(?:^|[\s;])(?:do|elif|else|exec|if|sudo|then|time|until|while|!)\s)\s*(?:\w+=\S*\s+)*$/, /(?=[\s;&]|$)/y],
+        [/(?:\$\(|`)\s*$/, /(?=[)`])/y],
+      ],
+    },
+    // A shell's words with its prompts: what it printed is no command.
+    session: { ...command, not: /^(?![$%] )/, calls: [[/^[$%] (?:.*[;&|(`]\s*)?(?:\w+=\S*\s+)*$/, /(?=[\s;&]|$)/y]] },
+    powershell: { known: "constant", typed: /(?:^|[^\w$\])])\[(?:\w+\.)*$/, named: [/^\p{Lu}\w*-\w/u, "function"] },
+    ruby: { calls: [[/[^.]\.$/, null], ...bare] },
+    crystal: { calls: [[/[^.]\.$/, null], ...bare] },
+    coffeescript: { calls: [...bare, [null, CODE_NAME_ARGUMENT_RE]] },
+    groovy: { calls: [[/^\s*$/, CODE_ARGUMENT_RE], [/^\s*$/, CODE_NAME_ARGUMENT_RE], [null, CODE_BLOCK_RE]] },
+    kotlin: { calls: [[null, CODE_BLOCK_RE]] },
+    scala: { calls: [[null, CODE_BLOCK_RE]] },
+    lua: { known: "constant", calls: [[null, /[ \t]*["'{]/y]] },
+    haskell: { calls: [[/^$/, null]] },
+    elm: { calls: [[/^$/, null]] },
+    scheme: { calls: [[/\(define\*?\s+\($/, null]] },
+    ml: {
+      typed: /(?:[^:]:\s+|'|^\s*(?:module|namespace|open)\s+(?:\w+\.)*)$/,
+      types: [[null, /\.\p{L}/yu]],
+      calls: [[/\b(?:let|rec|and|inline|internal|private|fun)\s+$/, /[ \t]+[\p{L}_(~?'][^=\n>]*=|\s*=\s*fun(?:ction)?\b/yu]],
+    },
+    pascal: { typed: /:\s*$/ },
+    vhdl: { typed: /:\s*(?:(?:in|out|inout|buffer)\s+)?$/i, not: /^/ },
+    verilog: { not: /\.$/ },
+    cobol: { not: /^/ },
+    fortran: { not: /^/ },
+  };
+})();
+
+/* Keep what a unit of the walk found, from `from` to `to`: each token's role,
+ * and of a name the one the words around it give it. */
+function keepCodeTokens(job, tokens, from, to) {
+  const text = job.code;
+  const grammar = job.language.name || (job.language.streamParser?.languageData?.commentTokens?.block?.open === "(*" ? "ml" : "");
+  const language = grammar === "shell" && /^[$%] \S/m.test(text) ? "session" : grammar;
+  const { gaps, known } = CODE_NAMES[language] ?? {};
+  let last = null;
+  let seen = from;
+  const name = (at, end, role) => {
+    const between = last === null ? "" : text.slice(last.to, at);
+    let led = "";
+    if (between === ".") led = last.led ?? "";
+    else if (last?.role === "keyword" && /^[ \t]+$/.test(between)) led = text.slice(last.from, last.to).toLowerCase();
+    const found = codeNameRole(language, text, at, end, led) ?? role;
+    if (!CODE_PLAIN_ROLES.has(found)) keepFound(job, at, end, found);
+    last = { from: at, to: end, role: found, led };
+  };
+  const untold = (end) => {
+    if (gaps === undefined) return;
+    for (const hit of text.slice(seen, end).matchAll(gaps)) name(seen + hit.index, seen + hit.index + hit[0].length, "variable");
+  };
+  for (const token of tokens) {
+    untold(token.from);
+    seen = token.to;
+    if (token.role === "variable" || token.role === known) {
+      // Where a grammar reads `a.b`, or a prompt and its command, as one word,
+      // the name is its last part.
+      const part = language === "r" ? 0 : text.slice(token.from, token.to).search(/[^.\s]*$/);
+      name(token.from + part, token.to, token.role);
+      continue;
+    }
+    keepFound(job, token.from, token.to, token.role);
+    last = token;
+  }
+  untold(to);
+}
+
+/* The role of the name from `from` to `to`, or null when the words around it do
+ * not say. `led` is the keyword right before it, or before the path it ends. */
+function codeNameRole(language, text, from, to, led) {
+  const name = text.slice(from, to);
+  const by = CODE_NAMES[language] ?? {};
+  const after = (re) => {
+    re.lastIndex = to;
+    return re.test(text);
+  };
+  if (name === "self" || name === "this" || (name[0] === "$" && !/^(?:javascript|typescript|vue|html|wast)$/.test(language))) return null;
+  // What `def` holds in Groovy, and `fun` in the ML family, need be no function.
+  if (CODE_LED_FUNCTION.has(led) && language !== "groovy" && language !== "ml") return after(CODE_OWNER_RE) ? "type" : "function";
+  const capitalised = CODE_CAPITALISED_RE.test(name);
+  if ((CODE_LED_TYPE.has(led) || (led === "as" && language === "vb")) && (capitalised || text[to] !== ".")) return "type";
+  // Its line up to it, with the lines that run on into that one.
+  const least = Math.max(0, from - 160);
+  let start = text.lastIndexOf("\n", from - 1) + 1;
+  while (start > least + 1 && text[start - 2] === "\\") start = text.lastIndexOf("\n", start - 2) + 1;
+  const line = text.slice(Math.max(start, least), from);
+  const stands = (pairs) => pairs?.some(([before, next]) => (before === null || before.test(line)) && (next === null || after(next)));
+  const lettered = CODE_LETTER_TYPES.has(language);
+  const capital = CODE_CAPITAL_RE.test(name) || (lettered && /^\p{Lu}\p{N}?$/u.test(name));
+  if (by.typed?.test(line) || (capitalised && stands(by.types))) return "type";
+  if (lettered && capital && /[^:]:\s*$/.test(line)) return "type";
+  if (led !== "var" && led !== "dim" && !by.not?.test(line) && after(CODE_CALL_RE)) return "function";
+  if (!/^(?:c|cpp|objectivec|ml)$/.test(language) && after(CODE_GIVEN_FUNCTION_RE)) return "function";
+  if (!capital && stands(by.calls)) {
+    if (by.listed?.test(text.slice(Math.max(0, from - 400), from))) return null;
+    return by.keywords?.test(name) ? "keyword" : "function";
+  }
+  if (by.named?.[0].test(name) && !line.endsWith(".")) return by.named[1];
+  // After a dot it may be a member — but for the path of an import.
+  return capital && CODE_CAPITAL_TYPES.has(language) && (!/[^.]\.$/.test(line) || /^\s*import\s/.test(line)) ? "type" : null;
 }
