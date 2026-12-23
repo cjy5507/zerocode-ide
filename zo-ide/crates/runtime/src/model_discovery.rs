@@ -1528,6 +1528,7 @@ fn wire_ids(wire: &Value) -> Vec<String> {
 /// What one shipped catalog row states — read from the shipped bytes, never
 /// the published catalog, which this module's own rows restate.
 struct ShippedRow {
+    provider: String,
     /// Its ids, lowercase.
     ids: Vec<String>,
     /// The ids its `wire` names, lowercase; `None` when it declares none.
@@ -1538,15 +1539,15 @@ struct ShippedRow {
     name: bool,
 }
 
-/// The shipped row naming `id`.
-fn shipped_row(id: &str) -> Option<&'static ShippedRow> {
+fn shipped_rows() -> &'static [ShippedRow] {
     static ROWS: OnceLock<Vec<ShippedRow>> = OnceLock::new();
-    let rows = ROWS.get_or_init(|| {
+    ROWS.get_or_init(|| {
         let document: Value = serde_json::from_str(api::builtin_model_catalog_json()).unwrap_or_default();
         document.get("models").and_then(Value::as_array).map_or_else(Vec::new, |rows| {
             rows.iter()
                 .filter_map(|row| {
                     Some(ShippedRow {
+                        provider: row.get("provider")?.as_str()?.to_string(),
                         ids: row
                             .get("ids")?
                             .as_array()?
@@ -1565,9 +1566,13 @@ fn shipped_row(id: &str) -> Option<&'static ShippedRow> {
                 })
                 .collect()
         })
-    });
+    })
+}
+
+/// The shipped row naming `id`.
+fn shipped_row(id: &str) -> Option<&'static ShippedRow> {
     let lower = id.trim().to_ascii_lowercase();
-    rows.iter().find(|row| row.ids.contains(&lower))
+    shipped_rows().iter().find(|row| row.ids.contains(&lower))
 }
 
 /// When `catalog`'s registry list was last read, else when the catalog was.
@@ -3115,6 +3120,24 @@ pub fn overlay(catalog: &DiscoveredCatalog, policy: UpdatePolicy) -> Overlay {
     }
 }
 
+/// The release that speaks for `model` where the provider was silent: the
+/// newest of its family with a shipped row, from the family's alias `head` up
+/// to `model`. The head alone can be a generation behind: `opus` names
+/// `claude-opus-5`, and the API takes `claude-opus-5-6` as it takes
+/// `claude-opus-5-5` (thinking stays on and is bound to the turns before it).
+fn nearest_described(model: &DiscoveredModel, head: &str) -> String {
+    let family = family_key(&model.provider, &model.id);
+    let between = rank(head)..=rank(&model.id);
+    shipped_rows()
+        .iter()
+        .filter(|row| row.provider == model.provider)
+        .flat_map(|row| &row.ids)
+        .filter(|id| between.contains(&rank(id)) && family_key(&model.provider, id) == family)
+        .max_by_key(|id| rank(id))
+        .cloned()
+        .unwrap_or_else(|| head.to_string())
+}
+
 /// A release no shipped alias names, as its row and its own name.
 fn push_release(
     shipped: &Shipped,
@@ -3134,7 +3157,8 @@ fn push_release(
     let head = own_row.or_else(|| {
         provider
             .zip(family.as_ref())
-            .and_then(|(provider, family)| shipped.heads.get(&(provider, family.clone())).cloned())
+            .and_then(|(provider, family)| shipped.heads.get(&(provider, family.clone())))
+            .map(|head| nearest_described(model, head))
     });
     let prior = head
         .clone()
@@ -3745,6 +3769,28 @@ mod tests {
         assert!(capabilities.is_some_and(|declared| declared
             .as_array()
             .is_some_and(|facts| facts.contains(&json!("thinking_block_binding")))));
+    }
+
+    /// The `opus` and `sonnet` aliases name the generation before the newest
+    /// one described. A release after that one is as it is; a release between
+    /// the two never gets what came after it.
+    #[test]
+    fn a_new_release_inherits_from_its_nearest_described_relative() {
+        let catalog = catalog(vec![
+            model("anthropic", "claude-opus-5-6", 20_261_221),
+            model("anthropic", "claude-opus-5-2", 20_260_801),
+            model("anthropic", "claude-sonnet-5-6", 20_261_221),
+        ]);
+        let value = overlay_value(&catalog, UpdatePolicy::Auto);
+        for (release, relative) in [
+            ("claude-opus-5-6", "claude-opus-5-5"),
+            ("claude-opus-5-2", "claude-opus-5"),
+            ("claude-sonnet-5-6", "claude-sonnet-5-5"),
+        ] {
+            let rows = value["models"].as_array().unwrap();
+            let row = rows.iter().find(|row| row["ids"][0] == release).expect("the release's row");
+            assert_eq!(row["capabilities"], json!(api::declared_capabilities(relative)), "{release}");
+        }
     }
 
     #[test]
