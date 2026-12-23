@@ -1758,6 +1758,21 @@ mod tests {
         );
     }
 
+    /// So is the file a desktop look put its picture in; a browser's stays
+    /// whole, since a saved procedure writes it there again.
+    #[test]
+    fn a_looks_picture_is_logged_by_file_name_never_by_folder() {
+        assert_eq!(
+            redacted(
+                "computer",
+                &words(&["screenshot", "--out", "/Users/dev/shots/a.png", "--json"])
+            ),
+            words(&["screenshot", "--out", "a.png", "--json"])
+        );
+        let page = words(&["screenshot", "b1", "--out", "/Users/dev/shots/a.png"]);
+        assert_eq!(redacted("browser", &page), page);
+    }
+
     #[test]
     fn an_upload_step_records_file_names_sizes_and_count_and_no_folder() {
         let dir = tempfile::tempdir().expect("tempdir");

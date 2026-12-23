@@ -24753,7 +24753,7 @@ fn update_prefs_row_defaults_patches_and_normalizes() {
 pub(crate) mod computer_desktop_wait {
     use crate::agent_tools_runtime::{
         answer_computer_command as answer_computer_command_with_window, computer_pretty,
-        desktop_run,
+        desktop_run, said_envelope,
     };
     use zerocode_core::computer_use::{
         ComputerCommand, ComputerMethod, batch_deadline_ms, batch_steps,
@@ -24771,7 +24771,7 @@ pub(crate) mod computer_desktop_wait {
             "text": [{ "text": "Save all", "x": 100.0, "y": 40.0, "width": 60.0, "height": 20.0 }],
             "changed": [{ "x": 1.0, "y": 2.0, "width": 30.0, "height": 4.0 }],
             "changedShare": 0.031,
-            "marks": { "lookId": "L7", "items": [
+            "marks": { "lookId": "L7", "omitted": 4, "items": [
                 { "mark": 3, "role": "button", "label": "Save", "centerX": 130.0, "centerY": 50.0 },
             ] },
         });
@@ -24781,6 +24781,7 @@ pub(crate) mod computer_desktop_wait {
              changed: 3.1% — 1,2 30x4\n\
              read, each at its middle:\n130,50 Save all\n\
              lookId: L7\n3 button Save @130,50\n\
+             omitted: 4 (use find or scroll)\n\
              tree: 2 elements (get-app-state prints it)"
         );
         let still = serde_json::json!({
@@ -24790,30 +24791,120 @@ pub(crate) mod computer_desktop_wait {
             computer_pretty(ComputerMethod::Screenshot, &still),
             "Screenshot: /tmp/look-2.png (origin 0,0 scale 1)\nchanged: nothing"
         );
-        let blind = serde_json::json!({ "screenshot": null, "screenshotStatus": { "state": "failed" } });
+        let mut blind =
+            serde_json::json!({ "screenshot": null, "screenshotStatus": { "state": "failed" } });
         assert_eq!(
             computer_pretty(ComputerMethod::Observe, &blind),
             "no picture: {\"state\":\"failed\"}"
         );
+        blind["snapshot"] = serde_json::json!({ "treeText": "0 window" });
+        assert_eq!(
+            computer_pretty(ComputerMethod::GetAppState, &blind),
+            "0 window\nno picture: {\"state\":\"failed\"}"
+        );
+        blind["screenshotStatus"]["state"] = "skipped".into();
+        assert_eq!(
+            computer_pretty(ComputerMethod::GetAppState, &blind),
+            "0 window",
+            "a picture nobody asked for is not missed"
+        );
+    }
+
+    /// A comparison with no earlier look is unknown, never "nothing changed".
+    #[test]
+    fn a_first_look_asked_what_changed_says_it_cannot_tell() {
+        let look = serde_json::json!({
+            "screenshot": { "path": "/tmp/look-1.png", "scale": 1.0 }, "changed": null,
+        });
+        let said = |argv: &[&str]| {
+            let command = zerocode_core::computer_use::parse_command(&words(argv)).expect("a look");
+            said_envelope(&command, look.clone()).stdout
+        };
+        let picture = "Screenshot: /tmp/look-1.png (origin 0,0 scale 1)\n";
+        assert_eq!(
+            said(&["observe", "--app", "Safari", "--diff"]),
+            format!(
+                "{picture}changed: unknown (nothing to compare it with; look again with --diff)\n"
+            )
+        );
+        assert_eq!(said(&["observe", "--app", "Safari"]), picture);
     }
 
     /// Every look has a new name, so that no earlier picture is opened as the
     /// new one and no file of the person's is written over: a look told a file
-    /// that is there is refused before anything looks.
+    /// that is there, or a folder that is not, is refused before anything looks.
     #[test]
-    fn a_look_told_a_file_that_is_there_is_refused() {
+    fn a_look_told_a_file_it_cannot_make_is_refused() {
         let folder = tempfile::tempdir().unwrap();
         let kept = folder.path().join("kept.png");
         std::fs::write(&kept, b"the person's").unwrap();
-        let answer = answer_computer_command(&words(&[
-            "screenshot",
-            "--out",
-            kept.to_str().unwrap(),
-            "--json",
-        ]));
-        let said = envelope(&answer);
-        assert_eq!(said["error"]["code"], "invalid_argument", "{said}");
+        let looked = std::rc::Rc::new(std::cell::Cell::new(0));
+        let looks = std::rc::Rc::clone(&looked);
+        let _helper = crate::computer_use::test_helper::stand(move |_, _| {
+            looks.set(looks.get() + 1);
+            Ok(serde_json::json!({ "stopped": false }))
+        });
+        for out in [&kept, &folder.path().join("gone").join("look.png")] {
+            let answer = answer_computer_command(&words(&[
+                "screenshot",
+                "--out",
+                out.to_str().unwrap(),
+                "--json",
+            ]));
+            let said = envelope(&answer);
+            assert_eq!(said["error"]["code"], "invalid_argument", "{said}");
+        }
+        assert_eq!(looked.get(), 0, "refused before anything looks");
         assert_eq!(std::fs::read(&kept).unwrap(), b"the person's");
+    }
+
+    /// A look's picture lands in the file its caller named, and the helper
+    /// never hears of the file.
+    #[test]
+    fn a_looks_picture_lands_in_the_file_its_caller_named() {
+        use base64::Engine as _;
+        const PICTURE: &[u8] = b"\x89PNG\r\n\x1a\nnot really";
+        let _hand = ONE_HAND
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::computer_use::guard::lift();
+        let looked = std::rc::Rc::new(std::cell::RefCell::new(Vec::<serde_json::Value>::new()));
+        let looks = std::rc::Rc::clone(&looked);
+        let _helper = crate::computer_use::test_helper::stand(move |method, params| {
+            if method != "getAppState" {
+                return Ok(serde_json::json!({ "stopped": false }));
+            }
+            looks.borrow_mut().push(params.clone());
+            Ok(serde_json::json!({
+                "snapshot": {
+                    "id": "fixture-snapshot",
+                    "app": { "name": "Fixture", "bundleId": "dev.zerocode.fixture", "pid": 4242 },
+                    "treeText": "0 window",
+                    "elementCount": 1,
+                },
+                "screenshot": {
+                    "data": base64::engine::general_purpose::STANDARD.encode(PICTURE),
+                    "format": "png", "width": 4, "height": 4, "scale": 1.0,
+                },
+                "screenshotStatus": { "state": "captured" },
+            }))
+        });
+        let folder = tempfile::tempdir().unwrap();
+        let out = folder.path().join("look.png");
+        let named = out.to_str().unwrap();
+        let answer = answer_computer_command(&words(&[
+            "get-app-state",
+            "--app",
+            "Fixture",
+            "--out",
+            named,
+        ]));
+        assert_eq!(answer.exit_code, 0, "{}", answer.stderr);
+        assert_eq!(answer.stdout, format!("0 window\nScreenshot: {named}\n"));
+        assert_eq!(std::fs::read(&out).unwrap(), PICTURE);
+        let looked = looked.borrow();
+        assert_eq!(looked.len(), 1, "{looked:?}");
+        assert!(looked[0].get("out").is_none(), "{looked:?}");
     }
 
     fn answer_computer_command(argv: &[String]) -> zerocode_hookd::TeamAnswer {

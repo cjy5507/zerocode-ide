@@ -8802,6 +8802,11 @@ mod tests {
         }
         let press = ["click", "--app", "Safari", "--text", "Go", "--out", out];
         assert!(parse_command(&words(&press)).is_err());
+        for look in ["observe", "get-app-state"] {
+            let blind = [look, "--app", "Safari", "--no-screenshot", "--out", out];
+            let refused = parse_command(&words(&blind)).expect_err("no picture, no file");
+            assert!(refused.contains("--no-screenshot"), "{refused}");
+        }
     }
 
     /// The eyes and the person's turn (§7): observe takes the app's window

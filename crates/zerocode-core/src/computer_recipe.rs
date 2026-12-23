@@ -1815,6 +1815,14 @@ mod tests {
             (words(&["mouse-click", "--x", "1", "--y", "2"]), false)
         );
         assert_eq!(
+            recipe_saved_step(
+                &words(&["screenshot", "--out", "a.png", "--display", "2"]),
+                None
+            ),
+            (words(&["screenshot", "--display", "2"]), false),
+            "a look's picture went to a file of its own day"
+        );
+        assert_eq!(
             recipe_saved_words(&words(&[
                 "handoff",
                 "--reason",
