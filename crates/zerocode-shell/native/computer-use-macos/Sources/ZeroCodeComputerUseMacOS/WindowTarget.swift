@@ -177,9 +177,9 @@ struct OCRWindowTarget: Equatable {
         }
     }
 
-    /// A helper-requested confirmation also binds the AX label at the click point.
+    /// A helper-requested confirmation also binds the words it was asked by.
     func requireApproval(_ approved: String?, label: @autoclosure () -> String?) throws {
-        if let approved, label() != approved {
+        if let approved, label()?.trimmingCharacters(in: .whitespacesAndNewlines) != approved {
             throw ProviderError.coded("element_not_found", "the approved label changed. Look again before pressing")
         }
     }

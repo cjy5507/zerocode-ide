@@ -5,11 +5,13 @@ import Foundation
 /// every guarded request from the window — the table lives there, once.
 public let confirmKindOrder = ["payment", "transfer", "delete"]
 
-/// Which kind a control's label answers to under the given words, if any:
-/// a case-insensitive fragment, the first kind in the order that matches.
+/// Which kind a control's label answers to under the given words, if any: a
+/// fragment of it folded as the window folds one (`guarded::folded`) - small
+/// letters, a line's end or a hyphen one space, a space at both ends - and the
+/// first kind in the order that matches.
 public func confirmKind(of label: String?, words: [String: [String]]) -> String? {
     guard let label, !label.isEmpty else { return nil }
-    let shown = label.lowercased()
+    let shown = " " + label.lowercased().split { !$0.isLetter && !$0.isNumber }.joined(separator: " ") + " "
     return confirmKindOrder.first { kind in
         (words[kind] ?? []).contains { !$0.isEmpty && shown.contains($0.lowercased()) }
     }
@@ -26,6 +28,19 @@ public func pressesFocusedControl(_ chord: String) -> Bool {
     lastKey(chord) == "space"
 }
 
+/// Whether a key chord is Command with a Delete key: what is chosen goes to
+/// the Trash, or for good.
+public func throwsAway(_ chord: String) -> Bool {
+    ["delete", "backspace", "forwarddelete"].contains(lastKey(chord))
+        && parts(chord).contains { KeyboardInputSafety.modifierKind($0) == .command }
+}
+
+/// The key a chord presses, as the helper posts it: its last part that names
+/// no modifier.
 private func lastKey(_ chord: String) -> String {
-    chord.split(separator: "+").last.map { $0.trimmingCharacters(in: .whitespaces).lowercased() } ?? ""
+    parts(chord).last { KeyboardInputSafety.modifierKind($0) == nil } ?? ""
+}
+
+private func parts(_ chord: String) -> [String] {
+    chord.split(separator: "+").map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
 }

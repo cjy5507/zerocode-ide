@@ -1600,7 +1600,7 @@ const zcSaysItIs = (el) => {
 // on a guess. A pager is learnt by pressing it, so a control that says it is
 // one of those is no pager candidate.
 const zcHeld = (el) => {
-  const says = zcSaysItIs(el);
+  const says = zcFolded(zcSaysItIs(el));
   return request.holds.some((word) => says.includes(word));
 };
 // A control that says in its own markup it submits its form — `type="submit"`

@@ -8969,8 +8969,8 @@ fn click_by_mark(
 /// step may name it after earlier steps scrolled or opened a sheet. The press
 /// is a click at the line's centre, nudged by `--dx/--dy`, down the road
 /// every press takes; words that name a payment, a transfer or a delete
-/// declare that step, so the person is asked before the helper moves — the
-/// helper cannot read a label off pixels itself.
+/// declare that step, so the person is asked before the helper moves. What
+/// else stands at the point the helper reads itself.
 pub(crate) fn click_by_words(
     command: &zerocode_core::computer_use::ComputerCommand,
     asking: computer_use::confirm::Asking,
@@ -9303,21 +9303,22 @@ pub(super) fn call_with_confirmation_asker(
         )
     };
     if verb.presses() {
+        // The line the window itself read off pixels and chose the press by; what
+        // stands at the point beside it the helper reads (`confirmTarget`).
+        let read = params
+            .pointer("/ocrPin/text")
+            .or_else(|| params.get("ocrWindow").and(params.get("label")))
+            .and_then(serde_json::Value::as_str);
         if let Some(declared) = params
             .get("confirming")
             .and_then(serde_json::Value::as_str)
             .and_then(ConfirmKind::parse)
             .filter(|kind| policy.asks(*kind))
-            .or_else(|| {
-                // A disabled declaration must not suppress a guarded OCR label.
-                params.get("ocrWindow")?;
-                zerocode_core::guarded::confirm_kind_of(params.get("label")?.as_str()?)
-                    .filter(|kind| policy.asks(*kind))
-            })
+            // A disabled declaration must not suppress a guarded line.
+            .or_else(|| ConfirmKind::among(read?, |kind| policy.asks(kind)))
         {
-            let label = params
-                .get("label")
-                .and_then(serde_json::Value::as_str)
+            let label = read
+                .or_else(|| params.get("label")?.as_str())
                 .unwrap_or("(declared)")
                 .to_string();
             if asking.hands_back() {

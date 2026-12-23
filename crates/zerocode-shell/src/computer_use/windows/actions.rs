@@ -817,7 +817,7 @@ fn check_confirm_guard(
                 "cannot verify confirmation safety on an unlabeled control",
             ));
         };
-        let lower = label.to_lowercase();
+        let lower = zerocode_core::guarded::folded(label);
         for kind in zerocode_core::guarded::ConfirmKind::ALL {
             let kind_name = kind.as_str();
             if let Some(words_val) = guard.get(kind_name) {

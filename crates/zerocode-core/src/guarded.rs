@@ -71,7 +71,9 @@ pub const PAYMENT_WORDS: &[&str] = &[
     "donar",
 ];
 
-/// Words a control carries when pressing it moves money to someone.
+/// Words a control carries when pressing it moves money to someone. "wire"
+/// and "wires" stand with a space on each side ([`folded`]): neither is a part
+/// of "Wireless".
 pub const TRANSFER_WORDS: &[&str] = &[
     "이체",
     "송금",
@@ -79,7 +81,8 @@ pub const TRANSFER_WORDS: &[&str] = &[
     "입금",
     "transfer",
     "send money",
-    "wire",
+    " wire ",
+    " wires ",
     "withdraw",
     "deposit",
     "振込",
@@ -184,6 +187,16 @@ impl ConfirmKind {
             .find(|kind| kind.as_str() == word.trim().to_lowercase())
     }
 
+    /// The first kind `label` answers to of those that are asked about: one the
+    /// person turned off hides no other.
+    #[must_use]
+    pub fn among(label: &str, asks: impl Fn(Self) -> bool) -> Option<Self> {
+        let shown = folded(label);
+        Self::ALL
+            .into_iter()
+            .find(|kind| asks(*kind) && kind.words().iter().any(|word| shown.contains(word)))
+    }
+
     #[must_use]
     pub const fn words(self) -> &'static [&'static str] {
         match self {
@@ -194,14 +207,24 @@ impl ConfirmKind {
     }
 }
 
+/// A label as the table's words are looked for in it: small letters, every run
+/// of what is no letter or digit — a line's end, a no-break space, a hyphen —
+/// one space, and a space at both ends, for a word that counts only whole.
+#[must_use]
+pub fn folded(label: &str) -> String {
+    let words: Vec<String> = label
+        .split(|glyph: char| !glyph.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    format!(" {} ", words.join(" "))
+}
+
 /// Which kind a control's label answers to, if any — the table's order is
-/// the tie-break, the match is a case-insensitive fragment.
+/// the tie-break, the match is a fragment of the label as it is [`folded`].
 #[must_use]
 pub fn confirm_kind_of(label: &str) -> Option<ConfirmKind> {
-    let shown = label.to_lowercase();
-    ConfirmKind::ALL
-        .into_iter()
-        .find(|kind| kind.words().iter().any(|word| shown.contains(word)))
+    ConfirmKind::among(label, |_| true)
 }
 
 /// Whether pressing a control can be taken back, as a walk reads it.
@@ -226,11 +249,11 @@ impl ControlKind {
 
 /// The kind of the control `legend` describes — a label, or the legend line
 /// a screen question offers it under — by the same rule the confirmation
-/// gate matches with: any row's word as a case-insensitive fragment. Every
+/// gate matches with: any row's word as a fragment of it [`folded`]. Every
 /// row counts here, the commit row included.
 #[must_use]
 pub fn kind_of(legend: &str) -> ControlKind {
-    let shown = legend.to_lowercase();
+    let shown = folded(legend);
     let destructive = HELD_ROWS
         .into_iter()
         .flatten()

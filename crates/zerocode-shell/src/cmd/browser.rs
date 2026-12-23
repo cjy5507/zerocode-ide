@@ -1217,6 +1217,8 @@ const zcSaid = (el) => {
   };
   return read(el);
 };
+// A control's words as those of the table are looked for in them (`guarded::folded`).
+const zcFolded = (words) => ` ${words.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim()} `;
 // A walk nobody is watching makes no press that pays, moves money or deletes.
 // `held` is sent only with such a walk's presses: the confirmation gate's
 // rows of words, each with its kind. What the control says of itself — its
@@ -1238,7 +1240,7 @@ const zcHeldPress = (element, held) => {
     named(control, "aria-label"), named(control, "title"), named(control, "alt"),
     ...pictures.map((part) => named(part, "alt") || named(part, "aria-label")),
   ].filter((words) => typeof words === "string").join(" ").replace(/\s+/g, " ").trim();
-  const folded = said.toLowerCase();
+  const folded = zcFolded(said);
   const row = held.find((one) => one.words.some((word) => folded.includes(word)));
   return row ? zcEncode({ ok: false, code: "held_press", kind: row.kind, said: said.slice(0, 80) }) : null;
 };
