@@ -23100,9 +23100,11 @@ fn a_typed_tilde_expands_to_the_home_folder_and_nothing_else_does() {
  * 답인가, 빈 답은 취소인가, 시간을 넘긴 헬퍼와 취소된 헬퍼가 죽는가, 헬퍼는
  * 창 옆에서 먼저 찾고 PATH에서 다음에 찾는가. */
 
-/// A helper the tests can fake: a shell script beside a file it writes
-/// its argv into, standing for as long as it is told and answering what
-/// it is told to. The real helper is a Rust binary; this is the same
+/// A helper the tests can fake: a shell script beside a file it adds
+/// its argv to, standing for as long as it is told and answering what
+/// it is told to; started with `--ready` it first says it is ready — once
+/// there is a file `warm` — and keeps what its stdin says, or leaves when
+/// that is nothing. The real helper is a Rust binary; this is the same
 /// contract with the panel taken out.
 #[cfg(unix)]
 struct FakeHelper {
@@ -23117,17 +23119,26 @@ impl FakeHelper {
 
         let dir = tempfile::tempdir().expect("tempdir");
         let program = dir.path().join(zerocode_core::pick::HELPER_NAME);
-        let argv_file = dir.path().join("argv");
         std::fs::write(
             &program,
             format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n/bin/sleep {seconds}\nprintf '{answer}'\n",
-                argv_file.display()
+                "#!/bin/sh\ncd '{}'\necho $$ > pid\nprintf '%s\\n' \"$@\" >> argv\n\
+                 if [ \"$1\" = --ready ]; then\n\
+                 until [ -e warm ]; do /bin/sleep 0.01; done; echo\n\
+                 /bin/cat > stdin; [ -s stdin ] || exit 0\nfi\n\
+                 /bin/sleep {seconds}\nprintf '{answer}'\n",
+                dir.path().display()
             ),
         )
         .expect("script");
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        std::fs::write(dir.path().join("warm"), "").expect("warm");
         Self { dir, program }
+    }
+
+    fn pid(&self) -> u32 {
+        let said = std::fs::read_to_string(self.dir.path().join("pid")).expect("pid");
+        said.trim().parse().expect("a pid")
     }
 
     fn argv_seen(&self) -> Vec<String> {
@@ -23163,6 +23174,7 @@ fn the_helper_hears_the_request_on_argv_and_its_stdout_is_the_answer() {
     let mut spawned = None;
     let outcome = runtime().block_on(run_pick_helper(
         fake.program.clone(),
+        None,
         request.clone(),
         Duration::from_secs(5),
         heard,
@@ -23188,11 +23200,107 @@ fn the_helper_hears_the_request_on_argv_and_its_stdout_is_the_answer() {
 
 #[cfg(unix)]
 #[test]
+fn a_waiting_helper_hears_the_request_on_stdin_and_no_second_one_starts() {
+    let fake = FakeHelper::standing_for("0", "/tmp/a\\n");
+    let request = zerocode_core::pick::PickRequest::new(zerocode_core::pick::PickKind::Files)
+        .starting_at("/Users/me")
+        .filtered("Warp YAML theme", &["yaml", "yml"]);
+    let (_cancel, heard) = tokio::sync::oneshot::channel();
+    let (mut waiting, mut asked) = (None, None);
+    let outcome = runtime().block_on(async {
+        let ready = ready_pick_helper(&fake.program, Duration::from_secs(5)).await;
+        waiting = ready.as_ref().and_then(tokio::process::Child::id);
+        run_pick_helper(
+            fake.program.clone(),
+            ready,
+            request.clone(),
+            Duration::from_secs(5),
+            heard,
+            |pid| asked = Some(pid),
+        )
+        .await
+    });
+    assert_eq!(outcome, PickOutcome::Chosen(vec![PathBuf::from("/tmp/a")]));
+    assert!(asked.is_some());
+    assert_eq!(asked, waiting, "another helper was asked");
+    assert_eq!(fake.argv_seen(), [zerocode_core::pick::READY_FLAG]);
+    let said = std::fs::read(fake.dir.path().join("stdin")).expect("stdin");
+    assert_eq!(
+        zerocode_core::pick::PickRequest::from_stdin(said.as_slice()),
+        Some(Ok(request))
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_waiting_helper_that_died_costs_the_ask_nothing_but_its_head_start() {
+    let fake = FakeHelper::standing_for("0", "/tmp/a\\n");
+    let request = zerocode_core::pick::PickRequest::new(zerocode_core::pick::PickKind::Folder);
+    let (_cancel, heard) = tokio::sync::oneshot::channel();
+    let outcome = runtime().block_on(async {
+        let mut dead = ready_pick_helper(&fake.program, Duration::from_secs(5))
+            .await
+            .expect("a waiting helper");
+        dead.start_kill().expect("kill");
+        while dead.try_wait().expect("wait").is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        std::fs::remove_file(fake.dir.path().join("argv")).expect("argv");
+        run_pick_helper(
+            fake.program.clone(),
+            Some(dead),
+            request.clone(),
+            Duration::from_secs(5),
+            heard,
+            |_| {},
+        )
+        .await
+    });
+    assert_eq!(outcome, PickOutcome::Chosen(vec![PathBuf::from("/tmp/a")]));
+    assert_eq!(fake.argv_seen(), ["--kind", "folder"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_helper_is_handed_out_once_it_is_ready_and_leaves_when_nobody_asks() {
+    let fake = FakeHelper::standing_for("0", "");
+    let warm = fake.dir.path().join("warm");
+    std::fs::remove_file(&warm).expect("cold");
+    let keep = Duration::from_secs(5);
+    runtime().block_on(async {
+        let wait_until = async |what: &str, done: &dyn Fn() -> bool| {
+            let started = Instant::now();
+            while !done() {
+                assert!(started.elapsed() < Duration::from_secs(10), "{what}");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        get_pick_helper_ready(fake.program.clone(), keep);
+        wait_until("it never started", &|| !fake.argv_seen().is_empty()).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(take_ready_pick_helper().is_none(), "asked while it warms");
+        std::fs::write(&warm, "").expect("warm");
+        let first = fake.pid();
+        // The dialog opened again: a new one takes the place of the old.
+        wait_until("it never got ready", &|| fake.dir.path().join("stdin").exists()).await;
+        get_pick_helper_ready(fake.program.clone(), keep);
+        wait_until("the old one stayed", &|| !alive(first)).await;
+        let second = fake.pid();
+        assert_ne!(first, second);
+        assert!(alive(second), "nobody waits");
+        wait_until("it outlived its time", &|| !alive(second)).await;
+        assert!(take_ready_pick_helper().is_none());
+    });
+}
+
+#[cfg(unix)]
+#[test]
 fn an_empty_answer_is_a_dismissal_and_a_missing_helper_a_plain_failure() {
     let fake = FakeHelper::standing_for("0", "");
     let (_cancel, heard) = tokio::sync::oneshot::channel();
     let outcome = runtime().block_on(run_pick_helper(
         fake.program.clone(),
+        None,
         zerocode_core::pick::PickRequest::new(zerocode_core::pick::PickKind::Folder),
         Duration::from_secs(5),
         heard,
@@ -23203,6 +23311,7 @@ fn an_empty_answer_is_a_dismissal_and_a_missing_helper_a_plain_failure() {
     let (_cancel, heard) = tokio::sync::oneshot::channel();
     let outcome = runtime().block_on(run_pick_helper(
         fake.dir.path().join("no-such-helper"),
+        None,
         zerocode_core::pick::PickRequest::new(zerocode_core::pick::PickKind::Folder),
         Duration::from_secs(5),
         heard,
@@ -23220,6 +23329,7 @@ fn a_helper_past_its_wait_is_killed() {
     let started = Instant::now();
     let outcome = runtime().block_on(run_pick_helper(
         fake.program.clone(),
+        None,
         zerocode_core::pick::PickRequest::new(zerocode_core::pick::PickKind::Folder),
         Duration::from_millis(200),
         heard,
@@ -23247,6 +23357,7 @@ fn a_cancel_kills_the_helper() {
     let outcome = runtime.block_on(async {
         let road = run_pick_helper(
             fake.program.clone(),
+            None,
             zerocode_core::pick::PickRequest::new(zerocode_core::pick::PickKind::Folder),
             Duration::from_secs(30),
             heard,
@@ -23293,6 +23404,7 @@ fn bench_the_pick_road_returns_to_the_runtime_within_its_budget_while_the_helper
         let (_cancel, heard) = tokio::sync::oneshot::channel();
         let road = run_pick_helper(
             fake.program.clone(),
+            None,
             zerocode_core::pick::PickRequest::new(zerocode_core::pick::PickKind::Folder),
             Duration::from_secs(30),
             heard,

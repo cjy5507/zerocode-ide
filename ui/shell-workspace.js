@@ -2888,6 +2888,8 @@ function setAddProject(on, step = "start") {
         : "addproj-q",
   });
   showAddProjectStep(step);
+  // 「열기…」가 여는 시스템 창은 준비에 반 초쯤 걸린다 — 누르기 전에 시작해 둔다.
+  void invoke("ready_folder_panel").catch(() => {});
 }
 
 function showAddProjectStep(step) {

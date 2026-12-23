@@ -1068,6 +1068,21 @@ mod tests {
                 && helper.find("    come_forward();") < helper.find("= match ask(&request)"),
             "the panel opens before the helper has read that it is active:\n{forward}"
         );
+        // Getting ready happens while the person types in the Projects dialog:
+        // nothing of it may show or take the focus.
+        let ready = block_after(helper, "fn get_ready(");
+        assert!(
+            ready.contains("NSOpenPanel::openPanel(mtm)")
+                && ["activate", "come_forward", "runModal", "orderFront"]
+                    .iter()
+                    .all(|shows| !ready.contains(shows)),
+            "a helper that only gets ready shows itself:\n{ready}"
+        );
+        assert!(
+            block_after(shipped, "event: tauri::WindowEvent::Focused(focused),")
+                .contains("drop(take_ready_pick_helper())"),
+            "behind another app there are two ZeroCodes for macOS to bring back"
+        );
         // Every picker rides the one road: two commands for the window's
         // browser (folder and files), Warp files and folder, the cookie
         // file — and the emulator app, whose module is not in this haystack.
@@ -34481,7 +34496,8 @@ mod tests {
     /// window's whole life (1-fj). The main wiring has exactly three bare
     /// children — `run_once`, waited, and the `zerocode-pick`
     /// helper (t-2982), spawned with `kill_on_drop` and waited or killed on
-    /// every arm of its road, and the watchdog's bounded native sampler
+    /// every arm of its road, or dropped when it got ready and nobody asked,
+    /// and the watchdog's bounded native sampler
     /// (t-3232), reaped on completion or killed and waited on timeout. The
     /// fourth is the desktop operator's `run` (`desktop_run`): both streams
     /// read to the end on their own threads, waited to its budget and
@@ -34535,7 +34551,7 @@ mod tests {
         }
         let picking = block_after(shipped, "async fn run_pick_helper(");
         assert!(
-            picking.contains(".kill_on_drop(true)")
+            block_after(shipped, "fn spawn_pick_helper(").contains(".kill_on_drop(true)")
                 && picking.matches("child.kill().await").count() >= 3
                 && picking.matches("child.wait().await").count() >= 3,
             "the pick helper is a child nobody collects:\n{picking}"
@@ -39659,6 +39675,7 @@ mod tests {
             "const FOLDER_PANEL_PRESUMED_LOST: Duration",
             "const FOLDER_PANEL_HELPER_WAIT: Duration",
             "const FOLDER_PANEL_RAISE_DELAY: Duration",
+            "const FOLDER_PANEL_READY_KEEP: Duration",
             "const FOLDER_PANEL_OVERDUE_EVENT: &str",
             "const FOLDER_PANEL_STANDING: &str",
             "const FOLDER_BROWSE_ENTRY_CAP: usize",
@@ -39671,7 +39688,7 @@ mod tests {
         }
         assert_eq!(
             shipped.matches("const FOLDER_PANEL_").count(),
-            7,
+            8,
             "a folder-panel number was spelled out somewhere other than the table"
         );
         assert_eq!(
@@ -39747,6 +39764,7 @@ mod tests {
         //    are registered, so the browser's strip and the toast talk to
         //    something.
         for command in [
+            "ready_folder_panel",
             "recall_folder_panel",
             "cancel_folder_panel",
             "choose_paths",
