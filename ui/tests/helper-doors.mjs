@@ -40,6 +40,13 @@ export async function testHelperGlance(browser, origin, ok) {
       const pages = () => tabs.filter((tab) => tab.id.startsWith("helper:")).map((tab) => tab.id.split(":").at(-1)).join(" ");
       const files = () => tabs.filter((tab) => tab.kind === "file").length;
       const node = (id) => document.querySelector(`.tab[data-tab="${CSS.escape(`helper:${term}:${id}`)}"]`);
+      // The window comes back with a file it was glancing at, and a helper's page already stands as a glance.
+      await look("z");
+      window.__ANSWER__.stage_layouts = () => ({ root: { type: "leaf" }, focused: 0,
+        groups: [{ active: 0, tabs: [{ kind: "file", path: "/tmp/zerocode-window-test/back.rs", preview: true }] }] });
+      await restoreStageLayout(activeWorktreePath);
+      delete window.__ANSWER__.stage_layouts;
+      seen.cameBack = tabs.filter((tab) => tab.preview).map((tab) => tab.kind).sort().join(" ");
       await openFile("/tmp/zerocode-window-test/glanced.rs", { preview: true });
       for (const id of ["a", "b", "c"]) await look(id);
       seen.oneSeat = pages();
@@ -70,6 +77,7 @@ export async function testHelperGlance(browser, origin, ok) {
     });
     ok("three helpers looked at one after another take one seat on the strip, and the file being glanced at keeps its own",
       seen.oneSeat === "c" && seen.fileStays === 1, JSON.stringify(seen));
+    ok("a glanced file comes back as a glance beside a helper being looked at", seen.cameBack === "file worker", JSON.stringify(seen));
     ok("another file glanced at takes the file's seat and leaves the helper's page",
       seen.afterAnotherFile.files === 1 && seen.afterAnotherFile.pages === "c", JSON.stringify(seen));
     ok("a helper's tab wears its agent's mark, not the terminal's", seen.face?.startsWith("claude:") === true, JSON.stringify(seen));

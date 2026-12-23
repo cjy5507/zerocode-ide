@@ -8603,8 +8603,8 @@ async function restoreStageLayout(worktree) {
           const seen = visit?.seen.has(id);
           if (ready && !seen && (!held || (held.worktree !== worktree && !isDirty(held)))) {
             if (tab.path || tab.kind === "artifacts") {
-              // A saved preview must not displace a newer preview.
-              if (tab.path && tabs.some((one) => one.worktree === worktree && one.preview)) ready.preview = false;
+              // A saved preview must not displace a newer preview of its own family.
+              if (tab.path && tabs.some((one) => one.worktree === worktree && one.preview && previewReplaceable(one.kind) === previewReplaceable(tab.kind))) ready.preview = false;
               if (tab.kind === "artifacts") artifactAskedAt = 0;
               openTab({ ...ready, pane: ids[at] }, { focus: false });
             } else if (tab.kind === "changes") {
