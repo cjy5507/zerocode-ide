@@ -4210,7 +4210,11 @@ fn main() -> ExitCode {
             // 안에) 벨이 울렸을 때만 그 주소로 안내한다: 그 밖의 Reopen은
             // 벨과 무관한 복귀이고, 안내는 소비되면 비워진다.
             #[cfg(target_os = "macos")]
-            tauri::RunEvent::Reopen { .. } => {
+            tauri::RunEvent::Reopen {
+                has_visible_windows,
+                ..
+            } => {
+                answer_dock_press(handle, has_visible_windows);
                 let state = handle.state::<AppState>();
                 let invited = state
                     .last_ring()

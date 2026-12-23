@@ -1188,3 +1188,31 @@ pub(super) fn bring_main_window_forward(app: &AppHandle) -> bool {
     });
     true
 }
+
+/// Whether a press of the Dock icon brings the main window forward.
+///
+/// A hidden main window always comes back, because nothing else on the screen
+/// leads to it; a minimized one only when no other window is visible, as macOS
+/// itself does.
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn dock_press_brings_main(
+    any_visible: bool,
+    main_visible: bool,
+    main_minimized: bool,
+) -> bool {
+    !main_visible && (!main_minimized || !any_visible)
+}
+
+/// A press of the Dock icon, answered here: tao hands AppKit back its own
+/// `has_visible_windows`, so with no window visible AppKit does nothing.
+#[cfg(target_os = "macos")]
+pub(super) fn answer_dock_press(app: &AppHandle, any_visible: bool) {
+    let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) else {
+        return;
+    };
+    let visible = window.is_visible().unwrap_or(true);
+    let minimized = window.is_minimized().unwrap_or(false);
+    if dock_press_brings_main(any_visible, visible, minimized) {
+        bring_main_window_forward(app);
+    }
+}

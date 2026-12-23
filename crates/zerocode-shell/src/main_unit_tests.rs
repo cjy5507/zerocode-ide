@@ -12362,6 +12362,43 @@ fn a_hidden_main_windows_page_is_throttled_not_stopped() {
     );
 }
 
+#[test]
+fn a_dock_press_brings_back_a_hidden_main_window_and_a_minimized_one_only_alone() {
+    // (another window visible, main visible, main minimized) → main comes forward.
+    for (any_visible, main_visible, main_minimized, brings) in [
+        (false, false, false, true),
+        (true, false, false, true),
+        (false, false, true, true),
+        (true, false, true, false),
+        (false, true, false, false),
+        (true, true, false, false),
+        (false, true, true, false),
+        (true, true, true, false),
+    ] {
+        assert_eq!(
+            dock_press_brings_main(any_visible, main_visible, main_minimized),
+            brings,
+            "any_visible={any_visible} main_visible={main_visible} \
+             main_minimized={main_minimized}"
+        );
+    }
+}
+
+#[test]
+fn a_dock_press_is_answered_by_the_window_before_the_bell_is_routed() {
+    let reopen = block_after(include_str!("main.rs"), "tauri::RunEvent::Reopen {");
+    let answered = reopen
+        .find("answer_dock_press(handle, has_visible_windows);")
+        .expect("a Dock press no longer brings the window back");
+    let routed = reopen
+        .find("\"notify:activate\"")
+        .expect("the reopen door no longer routes a fresh bell");
+    assert!(
+        answered < routed,
+        "the bell is routed to a window not yet brought back:\n{reopen}"
+    );
+}
+
 /// 메인 창의 자리가 재시작을 살아남는다 (P0-16 절반).
 ///
 /// Orca는 이것을 UI 스토어의 두 열쇠로 들고 있다 — `windowBounds`와
@@ -22566,9 +22603,10 @@ fn the_bell_ladder_stands_once_and_in_orcas_order() {
         "a second bell gate grew beside the ladder"
     );
     // Reopen은 시간 창 안의 벨만 초대로 읽고, 초대는 소비된다.
+    let reopen = block_after(shipped, "tauri::RunEvent::Reopen {");
     assert!(
-        shipped.contains("tauri::RunEvent::Reopen { .. } =>"),
-        "the reopen door no longer routes a fresh bell"
+        reopen.contains("RING_CLICK_WINDOW_MS") && reopen.contains("\"notify:activate\""),
+        "the reopen door no longer routes a fresh bell:\n{reopen}"
     );
     assert_eq!(
         RING_CLICK_WINDOW_MS, 60_000,
