@@ -168,7 +168,8 @@ export async function testHelperLookedAtAgain(browser, origin, ok) {
 }
 
 /* A finished helper's page stands its report up once its file is read to the end — never a word said on the way there,
- * and also when the file's last line was cut off half written, which the read never gets past. */
+ * also when that last word is taller than the page, and also when the file's last line was cut off half written, which
+ * the read never gets past. */
 export async function testHelperReportAtTheEnd(browser, origin, ok) {
   const { page, faults } = await openWindowTestPage(browser, origin);
   try {
@@ -184,7 +185,7 @@ export async function testHelperReportAtTheEnd(browser, origin, ok) {
       const long = [
         { next: 1, more: true, turns: [{ role: "user", text: "보고해 주세요." }, step(1), said("먼저 앞쪽을 봅니다.")] },
         { next: 2, more: true, turns: [step(2), said("이제 뒤쪽을 봅니다.")] },
-        { next: 3, more: false, turns: [step(3), said("모두 보았습니다.")] },
+        { next: 3, more: false, turns: [step(3), said(["모두 보았습니다.", ...Array.from({ length: 40 }, (_, at) => `${at}번째 문단입니다.`)].join("\n\n"))] },
       ];
       const cut = [
         { next: 1, more: true, turns: [{ role: "user", text: "보고해 주세요." }, step(1), said("보고입니다.")] },
@@ -212,7 +213,8 @@ export async function testHelperReportAtTheEnd(browser, origin, ok) {
       return seen;
     });
     ok("a finished helper's page says no report while its file is still being read", seen.shown && seen.reading === null, JSON.stringify(seen));
-    ok("and stands up its last word once the end is read", seen.read === "모두 보았습니다.", JSON.stringify(seen));
+    ok("and stands up its last word once the end is read, though it is taller than the page",
+      seen.read?.startsWith("모두 보았습니다.") === true, JSON.stringify(seen).slice(0, 300));
     ok("and its report stands though the file's last line was cut off half written", seen.cut === "보고입니다.", JSON.stringify(seen));
     ok("reading a helper's report raises no page errors", faults.length === 0, faults.join("\n"));
   } finally { await page.close(); }

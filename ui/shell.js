@@ -18670,7 +18670,7 @@ function syncHelperTurns(list, run) {
   syncHelperTasks(list, run);
   syncStreamingTurns(list, run);
   // A finished helper's page opens on its report, at the top (t-15682).
-  const reported = syncHelperReport(list, run);
+  const reported = syncHelperReport(list, run, follow);
   // What the person said is cut at the clip when it stands taller — measured
   // once for every new row of this paint, in the frame the rows first stand
   // in and before it is drawn: a row built before the page took it in has no
