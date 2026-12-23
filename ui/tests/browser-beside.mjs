@@ -16,6 +16,10 @@
  * shows beside any more; the person's own press of its toggle, either way, is theirs and is left as they made it —
  * for as long as a browser shows beside, so a second one arriving there does not fold what they opened.
  *
+ * And what each side of a divided stage shows (2026-12-23): an agent's work browser the person picks — its tab, or its
+ * row in the 「탭 N」 menu — stands beside the conversation already watched, instead of taking the conversation's place
+ * folded; and the side the person is not working in keeps the tab last looked at in it.
+ *
  *   node ui/tests/browser-beside.mjs
  *   WINDOW_SUITES=browser-beside node ui/tests/window.mjs */
 import { pathToFileURL } from "node:url";
@@ -121,7 +125,96 @@ const standWorkBrowser = async (page) => {
   await settled(page);
 };
 
+/* The work browser and the conversation it belongs to, as drawn: which tab each group shows in front. */
+const pickedSeen = (page) => page.evaluate(() => {
+  const work = tabs.find((one) => one.label === "browser-960");
+  const terminal = tabs.find((one) => one.kind === "term");
+  return {
+    groups: stageGroups().length,
+    beside: work.pane !== terminal.pane,
+    watched: work.workspaceViewing === true,
+    keyboard: currentTab()?.id === work.id,
+    fronts: [...document.querySelectorAll(".tab.is-front")].map((node) => node.dataset.tab).sort(),
+    both: [work.id, terminal.id].sort(),
+    work: work.id,
+  };
+});
+
+/* An agent's work browser, picked by the person: from its tab, and from its row in the 「탭 N」 menu. */
+export async function testPickedWorkBrowser(browser, origin, ok) {
+  const doors = {
+    "its tab": () => document.querySelector('.tab[data-tab="browser:browser-960"]').click(),
+    "its row in the tab menu": () => {
+      const pane = groupOf(tabs.find((one) => one.label === "browser-960").pane);
+      const label = tabLabel(tabs.find((one) => one.label === "browser-960"));
+      pane.el.querySelector(".tab-menu").click();
+      [...document.querySelectorAll(".sidebar-menu-item")]
+        .find((row) => row.querySelector(".sidebar-menu-label")?.textContent === label).click();
+    },
+  };
+  for (const [door, press] of Object.entries(doors)) {
+    for (const [room, viewport] of [["a stage with room", ROOMY_WINDOW], ["the default window", DEFAULT_WINDOW]]) {
+      const { page, faults } = await standWindow(browser, origin, viewport);
+      try {
+        await standWorkBrowser(page);
+        const before = await seen(page);
+        await page.evaluate(press);
+        await settled(page);
+        const picked = await pickedSeen(page);
+        if (viewport === ROOMY_WINDOW) {
+          ok(`an agent's work browser picked from ${door} stands beside its conversation, watched, and both are in front (${room})`,
+            picked.groups === before.groups + 1 && picked.beside && picked.watched && picked.keyboard
+              && JSON.stringify(picked.fronts) === JSON.stringify(picked.both),
+            JSON.stringify({ before, picked }));
+        } else {
+          ok(`picked from ${door} with no room beside, it comes to the front of its own group in one press, watched (${room})`,
+            picked.groups === before.groups && !picked.beside && picked.watched && picked.keyboard
+              && JSON.stringify(picked.fronts) === JSON.stringify([picked.work]),
+            JSON.stringify({ before, picked }));
+        }
+        ok(`picking a work browser from ${door} raises no page errors (${room})`, faults.length === 0, faults.join("\n"));
+      } finally { await page.close(); }
+    }
+  }
+}
+
+/* A divided stage: working in one side does not turn the other side's page. The side without the keyboard fell back to
+ * the last tab of its strip, so a link opened beside the first of three terminals left the third one standing there. */
+export async function testDividedStageKeepsItsPages(browser, origin, ok) {
+  const { page, faults } = await standWindow(browser, origin, ROOMY_WINDOW);
+  try {
+    const fronts = () => page.evaluate(() => stageGroups()
+      .map((group) => groupOf(group).el.querySelector(".tab.is-front")?.dataset.tab ?? null));
+    const pick = async (id) => {
+      await page.evaluate((id) => document.querySelector(`.tab[data-tab="${CSS.escape(id)}"]`).click(), id);
+      await settled(page);
+    };
+    const first = await page.evaluate(async () => {
+      const first = tabs.find((tab) => tab.kind === "term").id;
+      await openTermTab({ placement: "tab" });
+      await openTermTab({ placement: "tab" });
+      return first;
+    });
+    await pick(first);
+    await openByLink(page, "https://example.com/first-page");
+    const opened = await fronts();
+    const web = opened[1];
+    ok("a link opened beside leaves the terminal the person was reading in front of its own side",
+      opened.length === 2 && opened[0] === first && web?.startsWith("browser:"), JSON.stringify({ first, opened }));
+    await pick(first);
+    await openByLink(page, "https://example.com/second-page");
+    await pick(web);
+    await pick(first);
+    const back = await fronts();
+    ok("and pressing the terminal again leaves the page the person was reading in front of the other side",
+      back.length === 2 && back[0] === first && back[1] === web, JSON.stringify({ first, web, back }));
+    ok("a divided stage raises no page errors", faults.length === 0, faults.join("\n"));
+  } finally { await page.close(); }
+}
+
 export async function testBrowserBeside(browser, origin, ok) {
+  await testPickedWorkBrowser(browser, origin, ok);
+  await testDividedStageKeepsItsPages(browser, origin, ok);
   let narrowStage = null;
   {
     const { page, faults } = await standWindow(browser, origin, DEFAULT_WINDOW);

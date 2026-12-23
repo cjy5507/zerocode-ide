@@ -8607,8 +8607,8 @@ async function restoreStageLayout(worktree) {
           groupRecents.set(ids[at], recent);
         }
         // Which of the group's tabs had the eye, remembered for the group the
-        // FOCUS comes back to — the single active-tab register is the
-        // window's, so the other groups fall back to their last tab.
+        // FOCUS comes back to. The other groups show the tab last looked at in
+        // them (`activeTabIn`).
         if (at === record.focused) {
           focusTab = docs[group.active] ?? docs.findLast(Boolean) ?? null;
         }

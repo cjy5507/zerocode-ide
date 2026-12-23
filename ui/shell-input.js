@@ -3154,7 +3154,7 @@ function treeMenuAt(x, y, seat) {
     items.push({
       label: t("tree.menu.openInBrowser", "ZeroCode 브라우저에서 열기"),
       run: () => {
-        void openBrowserTab(pathAsFileUrl(treeAbsolute(relative)));
+        void openBrowserTab(pathAsFileUrl(treeAbsolute(relative)), { beside: true });
       },
     });
   }

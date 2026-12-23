@@ -4974,7 +4974,7 @@ function buildTabNode(tab, group) {
   node.querySelector(".tab-kind").innerHTML = icon(
     tab.kind === "file" && tab.path ? fileTypeIcon(tab.path) : (TAB_GLYPH[tab.kind] ?? "terminal"),
   );
-  node.addEventListener("click", () => setActiveTab(id));
+  node.addEventListener("click", () => pickTab(id));
   // Double-clicking the tab keeps it: Orca's `onMakePermanent`, on the
   // label's own double-click (EditorPanel-C3Tfktqz.js:610).
   node.addEventListener("dblclick", () => keepTab(owner()));
@@ -5003,7 +5003,7 @@ function buildTabNode(tab, group) {
   node.addEventListener("keydown", (event) => {
     if (event.key !== "Enter" && event.key !== " ") return;
     event.preventDefault();
-    setActiveTab(id);
+    pickTab(id);
   });
   // The keyboard's way to the same menu. Orca's rows answer the menu key
   // too, and a menu only the mouse can raise is the gap the worktree list
@@ -5381,7 +5381,7 @@ function tabMenuRows(pane, group, opener) {
     choice: true,
     checked: tab.id === pane.frontTabId,
     label: tabLabel(tab),
-    run: () => setActiveTab(tab.id),
+    run: () => pickTab(tab.id),
   }));
   rows.push({ separator: true }, {
     label: t("terminal.new", "새 터미널"),
@@ -7086,7 +7086,9 @@ function hostOf(tab) {
 
 function activeTabIn(index) {
   const held = paneTabs(index);
-  return held.find((tab) => tab.id === activeTabId) ?? held[held.length - 1] ?? null;
+  // Working in one side of a divided stage does not turn the other's page: it stays on the tab last looked at there.
+  const front = held.some((tab) => tab.id === activeTabId) ? activeTabId : pickNextActiveTab(held, index, null);
+  return held.find((tab) => tab.id === front) ?? null;
 }
 
 /* What went wrong with nothing on the stage to put it on, or `null`.
