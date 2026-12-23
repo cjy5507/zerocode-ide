@@ -11200,6 +11200,9 @@ pub(super) async fn answer_browser_command(
             };
             let unread = cmd::browser::Unread::after(verb, unseen);
             cmd::browser::note_act(label, (sent_at, done_at), unread);
+            if matches!(verb, "click" | "press") && computer_use::confirm::agents_own() {
+                cmd::browser::await_new_tab(&state, label).await;
+            }
         }
         answer
     };
@@ -11254,12 +11257,13 @@ pub(super) async fn answer_browser_command(
         operation.settle(dispatched);
     }
     let told = computer_use::confirm::agents_own() && OWN_LOOK.try_with(|()| ()).is_err();
-    if told
-        && answer.exit_code == 0
-        && zerocode_core::agent_browser::observes(verb)
-        && let Some(label) = label
-    {
-        cmd::browser::shown(label);
+    if let Some(label) = label.filter(|_| told) {
+        if answer.exit_code == 0 && zerocode_core::agent_browser::observes(verb) {
+            cmd::browser::shown(label);
+        }
+        if !answers_json(argv) {
+            name_new_tabs(&mut answer, &cmd::browser::take_new_tabs(label));
+        }
     }
     // Refused with nothing sent, it stops its chain, and the read at the end is
     // never sent: the page is shown here. An answer asked for as JSON stays one.
@@ -11278,6 +11282,20 @@ pub(super) async fn answer_browser_command(
         return stopped_and_read(answer, read.ok());
     }
     answer
+}
+
+/// An answer, ended with the tabs its page has opened since the last one: a
+/// page opens its links where it likes, and nothing else tells their labels.
+pub(super) fn name_new_tabs(answer: &mut zerocode_hookd::TeamAnswer, tabs: &[String]) {
+    let said = match answer.exit_code {
+        0 => &mut answer.stdout,
+        _ => &mut answer.stderr,
+    };
+    for tab in tabs {
+        said.push_str(&format!(
+            "새 탭이 열렸습니다: {tab} — zerocode-browser read {tab}\n"
+        ));
+    }
 }
 
 /// A change's answer, ended with the revision the agent's next change may

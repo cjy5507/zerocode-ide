@@ -2873,6 +2873,7 @@ fn settle_agent_popup(
                 close_unclaimed_popup(&queued, &popup.label);
                 return;
             }
+            note_new_tab(&popup.opener, &popup.label);
             let term = owner.and_then(crate::hooks::term_of_pane_key);
             let _ = queued.emit_to(
                 "main",
@@ -6447,6 +6448,58 @@ pub(crate) fn shown(label: &str) {
     {
         acts.shown = Some(tokio::time::Instant::now());
     }
+}
+
+/// The tabs that each tab's page has opened, until an answer there names them.
+fn new_tabs() -> std::sync::MutexGuard<'static, std::collections::HashMap<String, Vec<String>>> {
+    static TABS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, Vec<String>>>,
+    > = std::sync::OnceLock::new();
+    TABS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn note_new_tab(opener: &str, tab: &str) {
+    let mut tabs = new_tabs();
+    tabs.entry(opener.to_string())
+        .or_default()
+        .push(tab.to_string());
+}
+
+pub(crate) fn take_new_tabs(opener: &str) -> Vec<String> {
+    new_tabs().remove(opener).unwrap_or_default()
+}
+
+/// The most a press waits for the tab its page is opening.
+pub(crate) const BROWSER_NEW_TAB_WAIT: Duration = Duration::from_secs(1);
+
+pub(crate) async fn stand_while(coming: impl Fn() -> bool) {
+    let until = tokio::time::Instant::now() + BROWSER_NEW_TAB_WAIT;
+    while coming() && tokio::time::Instant::now() < until {
+        tokio::time::sleep_until((tokio::time::Instant::now() + BROWSER_WAIT_POLL).min(until))
+            .await;
+    }
+}
+
+/// Stand until a tab that the page of `label` is opening has its place, so that
+/// the press's answer names one that can be read. Its coming moves this tab: a
+/// look sent before that is refused.
+pub(crate) async fn await_new_tab(state: &AppState, label: &str) {
+    stand_while(|| {
+        let asked = state
+            .shell_runtime()
+            .browser_workspaces
+            .popup_pending(label)
+            .is_ok_and(|pending| pending);
+        let opened = new_tabs().get(label).cloned().unwrap_or_default();
+        asked
+            || opened
+                .iter()
+                .any(|tab| !state.browser_panes().contains(tab))
+    })
+    .await;
 }
 
 /// Stand until what the tab's last act set off has come, so that a look sent
