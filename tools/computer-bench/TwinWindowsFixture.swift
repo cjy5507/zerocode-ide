@@ -16,6 +16,8 @@
 //   twins-same  two at one frame; «Authorize» in both (a press in the wrong one shows)
 //   offset      two of one size, the one behind 22 points off; «Authorize» behind
 //   small-over  a smaller window of the app over the target; «Authorize» behind
+//   dialog-over a dialog of the app over the target; «Authorize» behind
+//   own-over    two at one frame, and a box of the one behind over its own «Authorize»
 import AppKit
 
 /// A window's content that takes keys and records them under its window's number.
@@ -50,8 +52,14 @@ final class Fixture: NSObject, NSApplicationDelegate {
 
     @objc func pressed(_ sender: NSButton) { log("pressed \(sender.window?.windowNumber ?? 0)") }
 
-    func makeWindow(at frame: NSRect, body: String, button: String) -> NSWindow {
-        let window = NSWindow(contentRect: frame, styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+    /// Nothing brings it to the front of the person's screen: a run reads here that nothing did.
+    func applicationDidBecomeActive(_ note: Notification) { log("active") }
+
+    func makeWindow(at frame: NSRect, body: String, button: String, dialog: Bool = false) -> NSWindow {
+        let window: NSWindow = dialog
+            ? NSPanel(contentRect: frame, styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+            : NSWindow(contentRect: frame, styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+        window.hidesOnDeactivate = false
         window.title = "Home | Fixture"
         window.isReleasedWhenClosed = false
         let content = KeyView(frame: NSRect(origin: .zero, size: frame.size))
@@ -81,6 +89,15 @@ final class Fixture: NSObject, NSApplicationDelegate {
         case "small-over":
             windows = [makeWindow(at: frame, body: "BACK", button: "Authorize"),
                        makeWindow(at: NSRect(x: frame.minX + 160, y: frame.minY + 90, width: 400, height: 300), body: "FRONT", button: "Overview")]
+        case "dialog-over":
+            windows = [makeWindow(at: frame, body: "BACK", button: "Authorize"),
+                       makeWindow(at: frame, body: "FRONT", button: "Overview", dialog: true)]
+        case "own-over":
+            windows = [makeWindow(at: frame, body: "BACK", button: "Authorize"),
+                       makeWindow(at: frame, body: "FRONT", button: "Overview")]
+            let box = NSTextField(labelWithString: "BOX")
+            box.frame = buttons[0].frame.insetBy(dx: -8, dy: -8)
+            windows[0].contentView?.addSubview(box)
         case "offset":
             windows = [makeWindow(at: frame.offsetBy(dx: -22, dy: 22), body: "BACK", button: "Authorize"),
                        makeWindow(at: frame, body: "FRONT", button: "Overview")]
