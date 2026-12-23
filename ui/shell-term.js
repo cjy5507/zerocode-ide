@@ -7365,7 +7365,7 @@ function setActivePane(tab, term) {
   if (handNow() === "person") notePanePick(tab, term);
   if (tab.activePane === term) return;
   tab.activePane = term;
-  paintActivePane(tab);
+  showActivePane(tab);
   paintViewToggle();
   paintStatusModel();
   // The sidebar's focused-row fill follows the stage — same beat as a tab
@@ -7375,6 +7375,14 @@ function setActivePane(tab, term) {
   // keyboard lands in a different pane than it left is a restore that moved
   // somebody's hands.
   persistPaneLayouts(tab.worktree);
+}
+
+/* The keyboard never goes to a pane an enlarged one hides: the enlarged one gives its room back, as in `focusPane`. */
+function showActivePane(tab) {
+  const grown = expandedPaneOf(tab);
+  if (grown === null || grown === activePaneOf(tab)) return paintActivePane(tab);
+  tab.expandedPane = null;
+  renderPanes(tab);
 }
 
 /* Which slot wears the active mark. Repainted on its own rather than through

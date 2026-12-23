@@ -3234,7 +3234,8 @@ async function openBoardConversation(card) {
   if (kind === "sub") {
     const sub = boardHelperOf(card);
     if (!sub) return;
-    if (tab.worktree !== activeWorktreePath && !(await activateWorktree(tab.worktree))) return;
+    if (tab.worktree !== activeWorktreePath &&
+        !(await activateWorktree(tab.worktree, { navigation: beginNavigation(term) }))) return;
     await openHelperPage({ term, agent: paneAgents.get(term) ?? card.agent, worktree: tab.worktree, tab }, sub);
     return;
   }
@@ -3417,6 +3418,7 @@ async function openPaneFromBoard(term) {
   if (tab.worktree !== activeWorktreePath &&
       !(await activateWorktree(tab.worktree, { navigation: beginNavigation(term) }))) return;
   setActiveTab(tab.id);
+  setActivePane(tab, term);
 }
 
 /* A footer door and the inspector's third button wear the same door
@@ -13037,7 +13039,7 @@ async function focusAgentPane(worktree, tabId, term, agent = null) {
   }
   tab.activePane = term;
   setActiveTab(tab.id);
-  paintActivePane(tab);
+  showActivePane(tab);
   if (termFloat.hidden) keySink.focus();
 }
 
@@ -21390,7 +21392,7 @@ async function goWithFollowedPane(term, worktree) {
   await paneSaveSettled(worktree);
   if (handMovedSince(began) || tabOfTerm(term)?.worktree !== worktree) return;
   if (worktree !== activeWorktreePath
-    && !(await activateWorktree(worktree, { answering: FOLLOW_EVENT }))) {
+    && !(await activateWorktree(worktree, { answering: FOLLOW_EVENT, navigation: beginNavigation(term) }))) {
     return;
   }
   if (handMovedSince(began)) return;

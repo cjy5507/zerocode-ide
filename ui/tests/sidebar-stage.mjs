@@ -346,7 +346,8 @@ export async function testSidebarStage(browser, origin, ok) {
   }
 
   // b2. Two conversations and a chat page in B. The one pressed is the only one the stage shows on the way, from the
-  //     sidebar's row, the conversation list's, a notification and ⌘J's recent places; coming back to B shows the one
+  //     sidebar's row, the conversation list's, a notification, ⌘J's recent places, an automation run by hand and a
+  //     followed pane; the list's row also chooses the pressed pane beside another; coming back to B shows the one
   //     that stood there; a row's right click opens no terminal menu — it named a pane of B and closed the one in front
   //     (2026-12-24).
   {
@@ -383,6 +384,22 @@ export async function testSidebarStage(browser, origin, ok) {
       const fromBell = await inB(() => Promise.all((window.__LISTENERS__["notify:activate"] ?? [])
         .map((hear) => hear({ payload: { worktree: CHECKOUT_B, term: OTHER } }))));
       const fromRecent = await inB(() => reopenRecentPlace({ kind: "pane", id: tabOfTerm(WORKER).id }));
+      const fromRun = await inB(() => adoptAutomationRun({ term: OTHER }, { focus: true }));
+      const fromFollow = await inB(() => goWithFollowedPane(WORKER, CHECKOUT_B));
+      const pair = tabOfTerm(WORKER);
+      const BESIDE = WORKER + 5;
+      tileTermPane(pair, BESIDE, { agent: "codex" }, "right", true, WORKER);
+      setActivePane(pair, WORKER);
+      await openPaneFromBoard(BESIDE);
+      const beside = activePaneOf(pair) === BESIDE;
+      // Each road to the pane an enlarged neighbour hides, with the pane it leaves active and what still fills the tab.
+      const covered = [];
+      for (const go of [() => openPaneFromBoard(BESIDE), () => focusAgentPane(CHECKOUT_B, pair.id, BESIDE),
+        () => adoptAutomationRun({ term: BESIDE }, { focus: true })]) {
+        togglePaneExpanded(pair, WORKER);
+        await go();
+        covered.push([activePaneOf(pair), expandedPaneOf(pair)]);
+      }
       window.__ANSWER__.wire_log = () => ({
         found: true, skipped: false, next: 0, turns: [], asks: [], live: [], status: "idle", agent: "codex",
         protocol: "app-server", models: [], modes: [], commands: [], tasks: [], steer: true, session: "wire-b",
@@ -401,7 +418,7 @@ export async function testSidebarStage(browser, origin, ok) {
       const menu = { shown: !el("term-menu").hidden, active: tabOfTerm(shell).activePane === shell };
       row.remove();
       closeTermMenu();
-      return { WORKER, OTHER, WIRE, fromRow, back, fromList, fromBell, fromRecent, fromWire, menu };
+      return { WORKER, OTHER, WIRE, fromRow, back, fromList, fromBell, fromRecent, fromRun, fromFollow, beside, covered, BESIDE, fromWire, menu };
     }, { CHECKOUT_B, WORKER });
     ok(
       "a pressed conversation is the only one its workspace puts on the stage, and a return shows the one that stood there",
@@ -410,9 +427,14 @@ export async function testSidebarStage(browser, origin, ok) {
         receipt(scene.fromList) === receipt({ shown: [scene.WORKER], front: scene.WORKER }) &&
         receipt(scene.fromBell) === receipt({ shown: [scene.OTHER], front: scene.OTHER }) &&
         receipt(scene.fromRecent) === receipt({ shown: [scene.WORKER], front: scene.WORKER }) &&
+        receipt(scene.fromRun) === receipt({ shown: [scene.OTHER], front: scene.OTHER }) &&
+        receipt(scene.fromFollow) === receipt({ shown: [scene.WORKER], front: scene.WORKER }) &&
         receipt(scene.fromWire) === receipt({ shown: [scene.WIRE], front: scene.WIRE }) && faults.length === 0,
       receipt({ ...scene, faults: faults.length }),
     );
+    ok("a conversation picked from the list is the pane the keyboard goes to, also beside another in one tab", scene.beside, receipt(scene));
+    ok("an enlarged pane gives its room back to the one the person picks behind it",
+      scene.covered.length === 3 && scene.covered.every(([active, enlarged]) => active === scene.BESIDE && enlarged === null), receipt(scene));
     ok(
       "a right click on a conversation's row opens no terminal menu and leaves the pane in front its own",
       !scene.menu.shown && scene.menu.active,

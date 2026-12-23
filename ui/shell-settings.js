@@ -14179,13 +14179,15 @@ async function adoptAutomationRun(run, { focus }) {
   // The stage only draws the active workspace's tabs, so watching a run in
   // another checkout means going there first — the same order the board's own
   // door uses (`openPaneFromBoard`), for the same reason.
-  if (tab.worktree !== activeWorktreePath && !(await activateWorktree(tab.worktree))) return tab;
+  if (tab.worktree !== activeWorktreePath &&
+      !(await activateWorktree(tab.worktree, { navigation: beginNavigation(term) }))) return tab;
   setActiveTab(tab.id);
   // A division got this shell in as a pane, and the ask was to WATCH it: the
   // keyboard follows into the run's own pane — the other half of the
   // asymmetry whose background side leaves hands exactly where they were.
   if (tab.activePane !== term && paneLeaves(tab.layout).includes(term)) {
     tab.activePane = term;
+    tab.expandedPane = null;
     renderPanes(tab);
     updateStage();
     keySink.focus();

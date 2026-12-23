@@ -19130,9 +19130,10 @@ mod tests {
              one:\n{adopting}"
         );
         assert!(
-            adopting.contains(
-                "  if (tab.worktree !== activeWorktreePath && !(await activateWorktree(tab.worktree))) return tab;"
-            ),
+            adopting.contains(concat!(
+                "  if (tab.worktree !== activeWorktreePath &&\n",
+                "      !(await activateWorktree(tab.worktree, { navigation: beginNavigation(term) }))) return tab;",
+            )),
             "the watching door stages a tab the active workspace does not draw, \
              which is a click that looks like nothing happened:\n{adopting}"
         );
@@ -20288,6 +20289,8 @@ mod tests {
         let watching = [
             "  if (tab.activePane !== term && paneLeaves(tab.layout).includes(term)) {",
             "    tab.activePane = term;",
+            // Not behind a pane the person enlarged in that tab.
+            "    tab.expandedPane = null;",
             "    renderPanes(tab);",
             "    updateStage();",
             "    keySink.focus();",
