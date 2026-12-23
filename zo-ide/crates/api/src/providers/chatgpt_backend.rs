@@ -459,9 +459,14 @@ fn luna_effort_floor(effort: &'static str) -> &'static str {
     }
 }
 
-/// Appended to the system instructions for every model served through this
-/// backend (see [`ChatGptBackendClient::instructions`]).
-const TOOL_BATCHING_CONTRACT: &str = "\n\n## Tool-call batching contract\n\
+/// The `instructions` of every request that carries a system text (see
+/// [`ChatGptBackendClient::body`]). The base prompt's parallel-tools prose
+/// alone leaves GPT models averaging ~2.6 tool calls per tool-using message
+/// (live sessions 07-19/20) versus ~3.5 for Claude on the same harness — each
+/// skipped batch is a whole extra round trip that re-bills the transcript, so
+/// the backend restates the contract in the imperative register GPT models
+/// follow best, on its own behind the conversation.
+const TOOL_BATCHING_CONTRACT: &str = "## Tool-call batching contract\n\
 Every tool-using response MUST carry every independent tool call you can \
 already justify — batch reads, searches, greps, and independent shell checks \
 together in one response; three to eight calls at once is normal and \
@@ -1970,9 +1975,7 @@ impl ChatGptBackendClient {
         request: &MessageRequest,
         continue_held: bool,
     ) -> Result<websocket::ResponsesWebsocket, ApiError> {
-        let instructions = Self::instructions(request);
-        let mut body =
-            build_responses_request_for_session(request, &instructions, true, self.cache_scope());
+        let mut body = self.body(request);
         debug_dump_chatgpt("request", || body.to_string());
         if continue_held {
             if let Some(held) = self.take_held() {
@@ -2048,9 +2051,7 @@ impl ChatGptBackendClient {
         &self,
         request: &MessageRequest,
     ) -> Result<reqwest::Response, ApiError> {
-        let instructions = Self::instructions(request);
-        let body =
-            build_responses_request_for_session(request, &instructions, true, self.cache_scope());
+        let body = self.body(request);
         debug_dump_chatgpt("request", || body.to_string());
         let response = self
             .apply_headers(self.http.post(&self.base_url))
@@ -2061,10 +2062,33 @@ impl ChatGptBackendClient {
         expect_success(response).await
     }
 
-    /// zo's system blocks become the Responses `instructions` field — the
-    /// Responses API takes the system role at the top level, not as an `input`
-    /// item.
-    fn instructions(request: &MessageRequest) -> String {
+    /// What either transport sends for `request`.
+    ///
+    /// The system text goes first in the input, as a developer message. From
+    /// GPT-6.2 on the API puts `instructions` behind the whole input, where no
+    /// cache reaches them, and bills them again on every request
+    /// (<https://developers.openai.com/api/docs/guides/prompt-caching>); at
+    /// the head of the input the same text is read from the cache with the
+    /// conversation behind it.
+    fn body(&self, request: &MessageRequest) -> Value {
+        let system = Self::system_text(request);
+        let instructions = if system.is_empty() { "" } else { TOOL_BATCHING_CONTRACT };
+        let mut body =
+            build_responses_request_for_session(request, instructions, true, self.cache_scope());
+        if let Some(input) = body["input"].as_array_mut().filter(|_| !system.is_empty()) {
+            let head = json!({
+                "type": "message",
+                "role": "developer",
+                "content": [{ "type": "input_text", "text": system }],
+            });
+            input.insert(0, head);
+        }
+        body
+    }
+
+    /// zo's system blocks as one text that opens on the served model's
+    /// identity; empty when there are none.
+    fn system_text(request: &MessageRequest) -> String {
         let system = request.system.as_ref().map_or_else(String::new, |blocks| {
             blocks
                 .iter()
@@ -2085,19 +2109,11 @@ impl ChatGptBackendClient {
         // shared `apply_non_anthropic_identity` so every non-Anthropic backend
         // corrects the identity identically (Gemini / OpenAI-compatible too).
         let (model, _) = chatgpt_model_and_speed(&request.model);
-        let identity = super::apply_non_anthropic_identity(
+        super::apply_non_anthropic_identity(
             &system,
             &model,
             super::maker_for_provider(super::ProviderKind::OpenAi),
-        );
-        // The base prompt's parallel-tools prose alone leaves GPT models
-        // averaging ~2.6 tool calls per tool-using message (live sessions
-        // 07-19/20) versus ~3.5 for Claude on the same harness — each skipped
-        // batch is a whole extra round trip that re-bills the transcript, so
-        // the backend restates the contract in the imperative register GPT
-        // models follow best, as a trailing section (both prompt ends carry
-        // instruction weight; the head must stay identity-first).
-        format!("{identity}{TOOL_BATCHING_CONTRACT}")
+        )
     }
 
     fn apply_headers(&self, builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
@@ -2194,9 +2210,7 @@ impl ChatGptBackendClient {
         &self,
         request: &MessageRequest,
     ) -> Result<MessageResponse, ApiError> {
-        let instructions = Self::instructions(request);
-        let body =
-            build_responses_request_for_session(request, &instructions, true, self.cache_scope());
+        let body = self.body(request);
         let response = self
             .apply_headers(self.http.post(&self.base_url))
             .json(&body)

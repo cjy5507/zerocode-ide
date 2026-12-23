@@ -1836,71 +1836,65 @@ fn text_delta_before_item_added_synthesizes_single_start() {
 }
 
 #[test]
-fn client_constructs_and_joins_system_instructions() {
-    let _client = super::ChatGptBackendClient::new("token", Some("acc_1".to_string()))
-        .with_base_url("http://localhost/responses");
+fn the_system_text_names_the_served_model_and_keeps_its_words() {
     let mut request = request_with_model("gpt-5.5", None);
     request.system = Some(crate::types::system_from_string("be terse"));
-    let instructions = super::ChatGptBackendClient::instructions(&request);
+    let system = super::ChatGptBackendClient::system_text(&request);
     // The zo system body is preserved …
-    assert!(
-        instructions.contains("be terse"),
-        "system body preserved: {instructions}"
-    );
+    assert!(system.contains("be terse"), "system body preserved: {system}");
     // … under an explicit OpenAI model identity that overrides zo's
     // hardcoded Claude identity so gpt-5.5 doesn't introduce itself as Claude.
     assert!(
-        instructions.contains("gpt-5.5") && instructions.contains("OpenAI"),
-        "identity override present: {instructions}"
+        system.contains("gpt-5.5") && system.contains("OpenAI"),
+        "identity override present: {system}"
     );
 }
 
-/// The ChatGPT road's instructions open with the served model's identity,
+/// The ChatGPT road's system text opens with the served model's identity,
 /// never the manual's Claude Code line, and name neither Claude Code nor
 /// Anthropic.
 #[test]
-fn chatgpt_instructions_never_open_as_claude_code() {
+fn the_chatgpt_system_text_never_opens_as_claude_code() {
     let mut request = request_with_model("gpt-6.1-sol", None);
     request.system = Some(crate::types::system_from_string(format!(
         "{}\nYou carry out software engineering tasks.",
         crate::providers::CLAUDE_CODE_IDENTITY_LINE
     )));
-    let instructions = super::ChatGptBackendClient::instructions(&request);
-    let first_line = instructions.lines().next().unwrap_or_default();
+    let system = super::ChatGptBackendClient::system_text(&request);
+    let first_line = system.lines().next().unwrap_or_default();
     assert!(first_line.starts_with("You are gpt-6.1"), "{first_line}");
     assert!(
-        !instructions.contains("Claude Code") && !instructions.contains("Anthropic"),
-        "{instructions}"
+        !system.contains("Claude Code") && !system.contains("Anthropic"),
+        "{system}"
     );
-    assert!(instructions.contains("You carry out software engineering tasks."));
+    assert!(system.contains("You carry out software engineering tasks."));
 }
 
 #[test]
-fn instructions_empty_system_stays_empty() {
-    // No system blocks → no identity preamble, no batching contract
-    // (a bare request stays bare).
+fn a_request_without_a_system_text_stays_bare() {
+    // No system blocks → no identity preamble, no batching contract.
     let request = request_with_model("gpt-5.5", None);
-    assert_eq!(super::ChatGptBackendClient::instructions(&request), "");
+    let body = super::ChatGptBackendClient::new("token", None).body(&request);
+    assert_eq!(body["instructions"], json!(""));
+    assert_eq!(body["input"].as_array().map(Vec::len), Some(1), "{}", body["input"]);
 }
 
-/// The tool-call batching contract rides at the tail of the composed
-/// instructions for every model on this backend: base-prompt prose alone left
-/// GPT models at ~2.6 tool calls per tool-using message vs ~3.5 for Claude on
-/// the same harness, and each unbatched call is a full extra round trip.
+/// What a session keeps for its whole life stands at the head of the input,
+/// where each request reads it from the cache: the system text, opening on the
+/// model's identity. `instructions` stand behind the whole input on current
+/// models and are billed on every request, so they hold the tool-call contract
+/// and nothing else.
 #[test]
-fn instructions_append_tool_batching_contract() {
+fn the_system_text_opens_the_input_and_instructions_hold_only_the_contract() {
     let mut request = request_with_model("gpt-5.6-sol", None);
     request.system = Some(crate::types::system_from_string("be terse"));
-    let instructions = super::ChatGptBackendClient::instructions(&request);
-    assert!(
-        instructions.ends_with(super::TOOL_BATCHING_CONTRACT),
-        "batching contract must close the instructions: {instructions}"
-    );
-    // The contract must not displace the identity override from the head.
-    assert!(
-        instructions.starts_with("You are gpt-5.6"),
-        "identity stays first: {instructions}"
-    );
+    let body = super::ChatGptBackendClient::new("token", None).body(&request);
+    assert_eq!(body["instructions"], json!(super::TOOL_BATCHING_CONTRACT));
+    let head = &body["input"][0];
+    assert_eq!((&head["type"], &head["role"]), (&json!("message"), &json!("developer")));
+    let system = head["content"][0]["text"].as_str().expect("the system text");
+    assert!(system.starts_with("You are gpt-5.6") && system.ends_with("be terse"), "{system}");
+    assert_eq!(body["input"][1]["role"], json!("user"), "the conversation follows");
 }
 
 #[test]
@@ -6063,14 +6057,7 @@ async fn user_agent_versions_compared_live() {
         eprintln!("[t-68710 ua] ZO_UA_MEASURE_OUT, ZO_UA_MEASURE_MODEL or ZO_UA_MEASURE_NEW is unset; nothing sent");
         return;
     };
-    let login = match crate::client::ProviderClient::from_provider_kind_with_auth_route(
-        crate::providers::ProviderKind::OpenAi,
-        crate::client::AuthRoute::OAuth,
-    ) {
-        Ok(crate::client::ProviderClient::ChatGpt(client)) => client,
-        Ok(_) => panic!("the OpenAI login is not a ChatGPT login"),
-        Err(error) => panic!("no ChatGPT login: {error}"),
-    };
+    let login = chatgpt_login();
     let shipped = user_agent_version(super::USER_AGENT).to_string();
     let request = MessageRequest {
         model,
@@ -6107,9 +6094,78 @@ async fn user_agent_versions_compared_live() {
     }
 }
 
-/// One request of the user-agent measurement: when its first response event and its
-/// first answer text came after it was sent, each event kind it heard with its count,
-/// and how it ended.
+/// The person's own ChatGPT login, for a measurement.
+fn chatgpt_login() -> super::ChatGptBackendClient {
+    match crate::client::ProviderClient::from_provider_kind_with_auth_route(
+        crate::providers::ProviderKind::OpenAi,
+        crate::client::AuthRoute::OAuth,
+    ) {
+        Ok(crate::client::ProviderClient::ChatGpt(client)) => client,
+        Ok(_) => panic!("the OpenAI login is not a ChatGPT login"),
+        Err(error) => panic!("no ChatGPT login: {error}"),
+    }
+}
+
+/// Whether the backend takes the system text at the head of the input and reads it
+/// back from its cache: one conversation of two requests, its system text of some
+/// 6,000 tokens new to the cache. Each record keeps token counts, the reasoning
+/// context the backend chose and how many items it took out of the input, never the
+/// answer or the login. The job names the model in `ZO_HEAD_MEASURE_MODEL`; without
+/// it nothing is sent.
+#[tokio::test]
+#[ignore = "measurement: two live ChatGPT requests; run with --ignored --nocapture"]
+async fn the_system_text_at_the_head_is_read_from_the_cache_live() {
+    use std::fmt::Write as _;
+    let Ok(model) = std::env::var("ZO_HEAD_MEASURE_MODEL") else {
+        eprintln!("[head] ZO_HEAD_MEASURE_MODEL is unset; nothing sent");
+        return;
+    };
+    let client = chatgpt_login();
+    let run = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("the clock")
+        .as_nanos();
+    let mut system = String::new();
+    for rule in 1..=400_u32 {
+        writeln!(system, "Rule {rule} of run {run}: answer in one word when one word is asked for.")
+            .expect("a line");
+    }
+    let mut request = MessageRequest {
+        model,
+        max_tokens: 64,
+        messages: vec![InputMessage::user_text("Reply with the single word: ready.")],
+        system: Some(crate::types::system_from_string(system)),
+        tools: None,
+        tool_choice: None,
+        stream: true,
+        thinking: None,
+        output_config: None,
+        effort: Some(EffortLevel::Low),
+        effort_band_ceiling: None,
+    };
+    let first = measure_one(&client, &request).await;
+    eprintln!("[head] first {first}");
+    tokio::time::sleep(MEASURE_PAUSE).await;
+    request.messages.push(InputMessage {
+        role: "assistant".into(),
+        content: vec![InputContentBlock::Text { text: "ready".into(), cache_control: None }],
+        thought_signature: None,
+        reasoning_replay: None,
+    });
+    request.messages.push(InputMessage::user_text("Once more, please."));
+    let second = measure_one(&client, &request).await;
+    eprintln!("[head] second {second}");
+    assert_eq!(second["status"], json!("response.completed"));
+    let count = |name: &str| second[name].as_u64().unwrap_or_default();
+    assert!(
+        count("cached_tokens") * 10 > count("input_tokens") * 8,
+        "the system text was billed again: {second}"
+    );
+}
+
+/// One measured request: when its first response event and its first answer text came
+/// after it was sent, each event kind it heard with its count, what its last event
+/// says it cost, and how it ended.
 async fn measure_one(client: &super::ChatGptBackendClient, request: &MessageRequest) -> serde_json::Value {
     let sent = std::time::Instant::now();
     let since_sent = || u64::try_from(sent.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -6122,6 +6178,7 @@ async fn measure_one(client: &super::ChatGptBackendClient, request: &MessageRequ
     let wire = if matches!(transport, super::ChatGptTransport::Ws(_)) { "websocket" } else { "sse" };
     let mut counts = std::collections::BTreeMap::<String, u32>::new();
     let (mut first_response, mut first_text, mut empty_batches) = (None, None, 0_u32);
+    let mut last = serde_json::Value::Null;
     let status = loop {
         let left = MEASURE_LIMIT.saturating_sub(sent.elapsed());
         let batch = match tokio::time::timeout(left, transport.next_batch()).await {
@@ -6145,6 +6202,7 @@ async fn measure_one(client: &super::ChatGptBackendClient, request: &MessageRequ
             }
             if matches!(kind.as_str(), "response.completed" | "response.failed" | "response.incomplete" | "error") {
                 ended = Some(kind.clone());
+                last = event["response"].clone();
             }
             *counts.entry(kind).or_default() += 1;
         }
@@ -6160,6 +6218,10 @@ async fn measure_one(client: &super::ChatGptBackendClient, request: &MessageRequ
         "total_ms": since_sent(),
         "kinds": counts,
         "empty_batches": empty_batches,
+        "input_tokens": last["usage"]["input_tokens"].as_u64(),
+        "cached_tokens": super::usage_cached_tokens(last.get("usage")),
+        "reasoning_context": last["reasoning"]["context"].as_str().and_then(plain_name),
+        "input_transformations": last["input_transformations"].as_array().map(Vec::len),
     })
 }
 
