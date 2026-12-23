@@ -14884,7 +14884,8 @@ function wirePageOf(wire) {
  * (`focusAgentPane`) — a tab chosen behind the checkout in front is a tab
  * nobody sees. */
 async function showWirePage(page) {
-  if (page.worktree && page.worktree !== activeWorktreePath && !(await activateWorktree(page.worktree))) return;
+  if (page.worktree && page.worktree !== activeWorktreePath &&
+      !(await activateWorktree(page.worktree, { navigation: beginNavigation(null, page.id) }))) return;
   setActiveTab(page.id);
 }
 

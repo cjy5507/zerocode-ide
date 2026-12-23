@@ -345,9 +345,10 @@ export async function testSidebarStage(browser, origin, ok) {
     );
   }
 
-  // b2. Two conversations in B. The one pressed is the only one the stage shows on the way, from the sidebar's row and
-  //     from the conversation list's; coming back to B shows the one that stood there; a row's right click opens no
-  //     terminal menu — it named a pane of B and closed the one in front (2026-12-24).
+  // b2. Two conversations and a chat page in B. The one pressed is the only one the stage shows on the way, from the
+  //     sidebar's row, the conversation list's, a notification and ⌘J's recent places; coming back to B shows the one
+  //     that stood there; a row's right click opens no terminal menu — it named a pane of B and closed the one in front
+  //     (2026-12-24).
   {
     const { page, faults } = await openWindowTestPage(browser, origin);
     await addCheckoutB(page);
@@ -366,18 +367,28 @@ export async function testSidebarStage(browser, origin, ok) {
       await settle(300);
       const fronts = [];
       const own = window.setActiveTab;
-      window.setActiveTab = (id) => { fronts.push(tabs.find((held) => held.id === id)?.term ?? null); return own(id); };
+      const nameOf = (id) => tabs.find((held) => held.id === id)?.term ?? id;
+      window.setActiveTab = (id) => { fronts.push(nameOf(id)); return own(id); };
       const inB = async (go) => {
         await activateWorktree(A);
         await settle(200);
         fronts.length = 0;
         await go();
         await settle(400);
-        return { shown: [...new Set(fronts)], front: tabs.find((held) => held.id === activeTabId)?.term ?? null };
+        return { shown: [...new Set(fronts)], front: nameOf(activeTabId) };
       };
       const fromRow = await inB(() => document.querySelector(`.wt-agent[data-term="${OTHER}"]`)?.click());
       const back = await inB(() => activateWorktree(CHECKOUT_B));
       const fromList = await inB(() => openPaneFromBoard(WORKER));
+      const fromBell = await inB(() => Promise.all((window.__LISTENERS__["notify:activate"] ?? [])
+        .map((hear) => hear({ payload: { worktree: CHECKOUT_B, term: OTHER } }))));
+      const fromRecent = await inB(() => reopenRecentPlace({ kind: "pane", id: tabOfTerm(WORKER).id }));
+      window.__ANSWER__.wire_log = () => ({
+        found: true, skipped: false, next: 0, turns: [], asks: [], live: [], status: "idle", agent: "codex",
+        protocol: "app-server", models: [], modes: [], commands: [], tasks: [], steer: true, session: "wire-b",
+      });
+      const WIRE = await openWirePage("codex", CHECKOUT_B, { attached: { id: 9103, session: "wire-b", protocol: "app-server" } });
+      const fromWire = await inB(() => openChatRow({ kind: "wire", key: "wire:wire-b", tabId: WIRE, tabWorktree: CHECKOUT_B }));
       window.setActiveTab = own;
       await activateWorktree(A);
       setActiveTab(tabOfTerm(shell).id);
@@ -390,13 +401,16 @@ export async function testSidebarStage(browser, origin, ok) {
       const menu = { shown: !el("term-menu").hidden, active: tabOfTerm(shell).activePane === shell };
       row.remove();
       closeTermMenu();
-      return { WORKER, OTHER, fromRow, back, fromList, menu };
+      return { WORKER, OTHER, WIRE, fromRow, back, fromList, fromBell, fromRecent, fromWire, menu };
     }, { CHECKOUT_B, WORKER });
     ok(
       "a pressed conversation is the only one its workspace puts on the stage, and a return shows the one that stood there",
       receipt(scene.fromRow) === receipt({ shown: [scene.OTHER], front: scene.OTHER }) &&
         scene.back.front === scene.OTHER &&
-        receipt(scene.fromList) === receipt({ shown: [scene.WORKER], front: scene.WORKER }) && faults.length === 0,
+        receipt(scene.fromList) === receipt({ shown: [scene.WORKER], front: scene.WORKER }) &&
+        receipt(scene.fromBell) === receipt({ shown: [scene.OTHER], front: scene.OTHER }) &&
+        receipt(scene.fromRecent) === receipt({ shown: [scene.WORKER], front: scene.WORKER }) &&
+        receipt(scene.fromWire) === receipt({ shown: [scene.WIRE], front: scene.WIRE }) && faults.length === 0,
       receipt({ ...scene, faults: faults.length }),
     );
     ok(

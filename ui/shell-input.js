@@ -3711,7 +3711,7 @@ async function reopenRecentPlace(place) {
   } else if (place.kind === "pane") {
     const tab = tabs.find((held) => held.id === place.id);
     if (!tab) return;
-    await activateWorktree(tab.worktree);
+    if (tab.worktree && !(await activateWorktree(tab.worktree, { navigation: beginNavigation(null, tab.id) }))) return;
     setActiveTab(tab.id);
   } else if (!(await openArtifactPageAt(place.path))) {
     openPath(place.path);

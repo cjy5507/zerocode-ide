@@ -307,7 +307,9 @@ listen("notify:activate", async (event) => {
   if (typeof said?.worktree !== "string") return;
   const rang = performance.now();
   if (said.worktree !== activeWorktreePath
-    && !(await activateWorktree(said.worktree, { answering: "notify:activate" }))) {
+    && !(await activateWorktree(said.worktree, {
+      answering: "notify:activate", navigation: beginNavigation(said.term ?? null),
+    }))) {
     return;
   }
   // The person pressed a row or a tab while the checkout answered: their move
@@ -6095,7 +6097,8 @@ const restoredWorkspaces = new Set();
  * Of several: the one the press named, or the stage shows another conversation until the visit settles
  * (547 ms in the middle of 128 presses, 2026-12-24); then the one that stood here last; then the first. */
 function livingAgentTabOf(worktree) {
-  const named = latestNavigation?.term == null ? null : tabOfTerm(latestNavigation.term);
+  const { term = null, tab = null } = latestNavigation ?? {};
+  const named = tabs.find((held) => held.id === tab) ?? (term === null ? null : tabOfTerm(term));
   if (named?.worktree === worktree) return named;
   const living = tabs.filter((held) =>
     held.kind === "term" && held.worktree === worktree && !held.asleep &&

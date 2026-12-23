@@ -11229,8 +11229,8 @@ sidebarMenu.addEventListener("keydown", (event) => {
 // choice, even in the same worktree, supersedes every await of the first.
 let latestNavigation = null;
 
-function beginNavigation(term = null) {
-  latestNavigation = { term, hand: handMoved };
+function beginNavigation(term = null, tab = null) {
+  latestNavigation = { term, tab, hand: handMoved };
   return latestNavigation;
 }
 
@@ -18371,11 +18371,7 @@ function openChatRow(row) {
   if (!row) return;
   if (row.seenToken || row.said === "done") chatListSeenDone.add(row.seenToken ?? chatRowSeenToken(row));
   if (row.kind === "wire") {
-    if (row.tabWorktree && row.tabWorktree !== activeWorktreePath) {
-      void activateWorktree(row.tabWorktree).then((moved) => moved && setActiveTab(row.tabId));
-    } else {
-      setActiveTab(row.tabId);
-    }
+    void showWirePage({ id: row.tabId, worktree: row.tabWorktree });
     return;
   }
   if (row.kind === "turn") {
