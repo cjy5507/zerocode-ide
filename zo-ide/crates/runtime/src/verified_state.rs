@@ -85,11 +85,6 @@ const STORED_MAX_CHECKS: usize = 12;
 /// right after one check).
 const STORED_MAX_EDITS: usize = 64;
 
-/// Reminder prefix, owned here so the producer and every recognizer bind to one
-/// constant. Public because the host-side tests and the conversation layer both
-/// match on it.
-pub const VERIFIED_STATE_REMINDER_PREFIX: &str = "[zo:verified-state]";
-
 /// Extension of the session sidecar this ledger persists to
 /// (`<session>.verified-state.json`). The single source for every host that
 /// binds the sidecar — a second literal is a second writer that can drift.

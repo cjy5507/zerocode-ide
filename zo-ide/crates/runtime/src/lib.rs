@@ -233,9 +233,7 @@ pub use file_ops::{
 #[cfg(unix)]
 pub use file_ops::process_alive_from_probe;
 pub use file_read_registry::{FileFreshness, FileReadRegistry};
-pub use verified_state::{
-    VerifiedStateEvent, VerifiedStateLedger, VERIFIED_STATE_REMINDER_PREFIX,
-};
+pub use verified_state::{VerifiedStateEvent, VerifiedStateLedger};
 pub use hooks::{
     HookAbortOrigin, HookAbortSignal, HookEvent, HookProgressEvent, HookProgressReporter,
     HookRunResult, HookRunner,
@@ -254,8 +252,7 @@ pub use mcp_references::{
     ReferenceSource,
 };
 pub use mcp_lifecycle_hardened::{
-    McpDegradedReport, McpErrorSurface, McpFailedServer, McpLifecyclePhase, McpLifecycleState,
-    McpLifecycleValidator, McpPhaseResult,
+    McpDegradedReport, McpErrorSurface, McpFailedServer, McpLifecyclePhase,
 };
 pub use mcp_sse::{connect_mcp_sse, McpSseProcess};
 pub use mcp_stdio::{
@@ -382,10 +379,7 @@ pub mod commit_ledger;
 pub mod turn_trace;
 pub use turn_trace::{TurnOutcome, TurnRecord};
 
-pub use stale_branch::{
-    apply_policy, check_freshness, BranchFreshness, StaleBranchAction, StaleBranchEvent,
-    StaleBranchPolicy,
-};
+pub use stale_branch::{check_freshness, BranchFreshness};
 pub use task_packet::TaskPacket;
 
 /// Env flag enabling per-phase turn timing logs (set to any value).

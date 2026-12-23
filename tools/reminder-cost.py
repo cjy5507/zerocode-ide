@@ -166,7 +166,7 @@ KIND_TABLE: list[tuple[str, str, str]] = [
 KIND_SITES: dict[str, str] = {
     "recalled-memory": "crates/runtime/src/memory/recall.rs:RECALL_SECTION_HEADER + render_recalled_memory_section",
     "state-distill": "crates/runtime/src/conversation/reminders.rs:STATE_DISTILL_REMINDER_PREFIX",
-    "verified-state": "crates/runtime/src/verified_state.rs:VERIFIED_STATE_REMINDER_PREFIX",
+    "verified-state": "(no live site -- corpus fossil)",
     "todo-progress": "crates/runtime/src/conversation/reminders.rs:todo_progress_reminder_for",
     "edited-files": "crates/runtime/src/turn_trace.rs:EDITED_FILES_REMINDER_PREFIX",
     "session-commits": "crates/runtime/src/turn_trace.rs:HISTORY_ATTRIBUTION_REMINDER_PREFIX (\"[system: Commits\")",
