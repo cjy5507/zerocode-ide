@@ -3845,33 +3845,38 @@ fn main() -> ExitCode {
             // showed it — what does not outlive it is the terminals, and every
             // one of those is closed here rather than being carried forward as
             // a pane that is not there.
+            //
+            // Behind the window (t-221555): this hook stands on the main
+            // thread, and the page neither loads nor paints until it returns.
+            // Whoever needs the ledger waits for it at its own door.
             crumbs::record("boot", format_args!("ledger"));
             boot_timeline::step("ledger_began");
-            let swept = orchestration::open(&local_data_root, now_epoch_ms());
-            if swept.ended > 0 {
-                note_window_event(
-                    &local_data_root,
-                    &format!(
-                        "orchestration: {} terminals ended with the last window",
-                        swept.ended
-                    ),
-                );
-            }
-            // Said separately because it is the opposite fact: these attempts
-            // did NOT end, and their tasks are still dispatched.
-            if swept.sleeping > 0 {
-                note_window_event(
-                    &local_data_root,
-                    &format!(
-                        "orchestration: {} terminals are being seated again",
-                        swept.sleeping
-                    ),
-                );
-            }
-            // The integration queue's next run (t-45315): batches a crash left half way are
-            // settled from what git holds, on a thread of their own.
-            orchestration::settle_land_batches_at_start(now_epoch_ms());
-            boot_timeline::mark(boot_timeline::Phase::LedgerReady);
+            let ledger_root = local_data_root.clone();
+            orchestration::open_behind_the_window(&local_data_root, now_epoch_ms(), move |swept| {
+                if swept.ended > 0 {
+                    note_window_event(
+                        &ledger_root,
+                        &format!(
+                            "orchestration: {} terminals ended with the last window",
+                            swept.ended
+                        ),
+                    );
+                }
+                // Said separately because it is the opposite fact: these attempts
+                // did NOT end, and their tasks are still dispatched.
+                if swept.sleeping > 0 {
+                    note_window_event(
+                        &ledger_root,
+                        &format!(
+                            "orchestration: {} terminals are being seated again",
+                            swept.sleeping
+                        ),
+                    );
+                }
+                // The integration queue's next run (t-45315): batches a crash left half way are
+                // settled from what git holds, on a thread of their own.
+                orchestration::settle_land_batches_at_start(now_epoch_ms());
+            });
             crumbs::record("boot", format_args!("hooks"));
             if let Some((events, teams, browser, computer, federation)) =
                 hooks::start(&local_data_root)

@@ -450,6 +450,9 @@ pub(super) async fn hook_loop(
     app: AppHandle,
     mut events: tokio::sync::mpsc::UnboundedReceiver<zerocode_hookd::BridgeHook>,
 ) {
+    // What a report says of a worker is the ledger's to write down: reports
+    // stand in the queue until it is open.
+    crate::orchestration::ledger_opens().await;
     while let Some(envelope) = events.recv().await {
         let zerocode_hookd::BridgeHook {
             envelope,

@@ -312,17 +312,28 @@ fn writes_the_synthetic_boot_profile() {
     write_profile(&dir, &worktrees);
 }
 
-/// What opening that ledger costs, step by step and without a window: the
-/// store a cutover boot leaves in the folder is copied and opened again, one
-/// process a time. `tools/boot-profile/ledger-open.sh` runs it.
+/// What opening that ledger costs, step by step and without a window — and,
+/// because it needs a process whose ledger nothing else reads, the one run of
+/// the opening as the window makes it: the caller goes on at once, and who
+/// asks meanwhile is answered by the opened ledger. The first run in a folder
+/// moves the ledger file into the store; the runs after it are ordinary boots.
 #[test]
 #[ignore = "a measurement: opens the profile's ledger and prints the steps"]
 fn measures_the_ledgers_open() {
     let dir = target().unwrap_or_else(|| panic!("{PROFILE_DIR_ENV} names the profile"));
     super::begin();
     super::step("open_began");
-    let _ = crate::orchestration::open(&dir, crate::now_epoch_ms());
-    super::step("open_ended");
+    let (told, opened) = std::sync::mpsc::channel();
+    crate::orchestration::open_behind_the_window(&dir, crate::now_epoch_ms(), move |_| {
+        let _ = told.send(());
+    });
+    super::step("open_handed_off");
+    assert!(
+        crate::orchestration::ledger_revision().is_some(),
+        "who asked while the ledger opened was told there is none"
+    );
+    super::step("asker_answered");
+    opened.recv().expect("the opening's own last word");
     let steps = super::recorder()
         .timeline
         .lock()

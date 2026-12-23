@@ -20305,7 +20305,7 @@ mod tests {
     #[test]
     fn orchestration_tests_do_not_measure_the_developers_disk() {
         let orchestration = include_str!("../../src/orchestration.rs");
-        let production = block_after(orchestration, "pub(crate) fn open(");
+        let production = block_after(orchestration, "pub(crate) fn open_behind_the_window(");
         assert!(
             production.contains("HeadroomSource::Measured"),
             "the product stopped measuring the ledger volume:\n{production}"

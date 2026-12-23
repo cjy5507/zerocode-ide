@@ -26514,6 +26514,9 @@ mod browser_handback;
 /// t-68069: one folder, two conversations, two panes — each pane opens its own
 /// (`tests/one_folder.rs`).
 mod one_folder;
+/// t-221555: the ledger opens behind the window, and who asks meanwhile waits
+/// for it (`tests/opening.rs`).
+mod opening;
 /// t-65286: a run is one project's — its mail is not pointed at a pane of
 /// another, its workers do not open there, and a verb from one is written
 /// down, then refused once the boundary is on (`tests/project_scope.rs`).

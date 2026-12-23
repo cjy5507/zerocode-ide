@@ -10,9 +10,10 @@
 //! order (t-221555).
 //!
 //! The order of [`Phase::ORDER`] is the contract. A change that moves restore
-//! or ledger work in front of the first paint shows up as a `first_paint`
-//! number that grew, and as a test that goes red (`boot_timeline` tests plus
-//! the source contract on `ui/shell.js`).
+//! work in front of the first paint shows up as a `first_paint` number that
+//! grew, and as a test that goes red (`boot_timeline` tests plus the source
+//! contract on `ui/shell.js`). The ledger is opened behind the window
+//! (t-221555) and stands beside the chain, not in it: [`Phase::precedes`].
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -89,6 +90,7 @@ impl Phase {
     pub(crate) fn rank(self) -> usize {
         match self {
             Phase::EngineLoaded | Phase::SettingsRead => 0,
+            // Its place in the report; what it must follow is `precedes`'s.
             Phase::LedgerReady => 1,
             Phase::WebviewCreated => 2,
             Phase::RendererUp => 3,
@@ -104,6 +106,19 @@ impl Phase {
             | Phase::ChromiumReady
             | Phase::FirstBrowserTab
             | Phase::TerminalsResumed => 9,
+        }
+    }
+
+    /// Whether a healthy boot reaches this phase before `later`.
+    ///
+    /// The ledger is opened on a thread of its own once the settings are read,
+    /// and the stored layouts are the first thing that asks it: between the
+    /// two, the window comes up and paints on either side of it.
+    fn precedes(self, later: Phase) -> bool {
+        match (self, later) {
+            (Phase::LedgerReady, _) => later.rank() >= Phase::LayoutsRead.rank(),
+            (_, Phase::LedgerReady) => self.rank() == Phase::SettingsRead.rank(),
+            _ => self.rank() < later.rank(),
         }
     }
 
@@ -196,7 +211,7 @@ impl Timeline {
                     return false;
                 };
                 Phase::ORDER.into_iter().any(|before| {
-                    before.rank() < phase.rank()
+                    before.precedes(*phase)
                         && self.at(before).is_some_and(|reached| reached > at_ms)
                 })
             })
@@ -422,6 +437,50 @@ mod tests {
             .retain(|(held, _)| *held != Phase::BrowserTabsRestored);
         timeline.record(Phase::BrowserTabsRestored, resumed + 500);
         assert!(timeline.out_of_order().is_empty());
+    }
+
+    /// The ledger opens behind the window (t-221555): it may be ready before
+    /// the page exists or after the first paint, never after the layouts that
+    /// are read against it.
+    #[test]
+    fn the_ledger_may_open_on_either_side_of_the_first_paint_but_before_the_layouts() {
+        let with_ledger_at = |at_ms: u64| {
+            let mut timeline = full(0);
+            timeline
+                .reached
+                .retain(|(held, _)| *held != Phase::LedgerReady);
+            timeline.record(Phase::LedgerReady, at_ms);
+            timeline.out_of_order()
+        };
+        let whole = full(0);
+        let at = |phase| whole.at(phase).expect("reached");
+        assert!(with_ledger_at(at(Phase::SettingsRead) + 1).is_empty());
+        assert!(with_ledger_at(at(Phase::FirstPaint) + 1).is_empty());
+        assert!(with_ledger_at(at(Phase::LayoutsRead) - 1).is_empty());
+        assert!(with_ledger_at(at(Phase::LayoutsRead) + 1).contains(&Phase::LayoutsRead));
+        assert_eq!(
+            with_ledger_at(at(Phase::SettingsRead) - 1),
+            vec![Phase::LedgerReady]
+        );
+    }
+
+    /// The setup hook holds the main thread, and the page loads only when it
+    /// returns: the ledger's store — two seconds of it on a long-lived machine
+    /// — is not opened there, and the hooks still are, because an agent
+    /// started before them lives without them.
+    #[test]
+    fn the_setup_opens_the_hooks_itself_and_the_ledger_behind_the_window() {
+        let main = include_str!("main.rs");
+        let setup = &main[main.find(".setup(move |app| {").expect("setup")..];
+        let setup = &setup[..setup
+            .find(".build(tauri::generate_context!())")
+            .expect("build")];
+        assert!(setup.contains("orchestration::open_behind_the_window("));
+        assert!(
+            !setup.contains("orchestration::open("),
+            "the setup hook opens the ledger again: the page waits for it"
+        );
+        assert!(setup.contains("hooks::start(&local_data_root)"));
     }
 
     #[test]
