@@ -228,6 +228,14 @@ final class ReadingRefusalSourceTests: XCTestCase {
         XCTAssertTrue(source.contains("let fired = button.flatMap(keyWords)"))
     }
 
+    /// And a Return in a page's field, or a confirm that stands for one, by the
+    /// buttons of the form it may send too.
+    func testAReturnInAPageIsAskedAboutByTheButtonsOfItsFormToo() throws {
+        let source = try helperSource()
+        XCTAssertTrue(source.contains("guard firesDefaultButton(chord), let focused else { return read }\n    return ConfirmationTarget.labels(focused: read, defaultButton: formSends(focused))"))
+        XCTAssertTrue(source.contains("ConfirmationTarget.labels(focused: fired, defaultButton: action == \"AXConfirm\" ? formSends(item) : nil)"))
+    }
+
     /// One plain click in a text field only puts the cursor there, whatever
     /// the field is called: a "Transfer amount" is not asked about.
     func testAClickThatOnlyPutsTheCursorInAFieldIsNotAskedAbout() throws {

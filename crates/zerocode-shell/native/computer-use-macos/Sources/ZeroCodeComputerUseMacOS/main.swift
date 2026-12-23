@@ -11426,14 +11426,25 @@ private func pressFace(_ element: AXUIElement) -> ConfirmationTarget.Face {
 }
 
 /// What a key would press (§1.5), read through accessibility: for a Return or
-/// an Enter the focused control's label and its window's default button's, a
-/// line each; for a Space the focused control's — what a verb's key is held by
-/// (`confirmTarget`).
+/// an Enter the focused control's label, its window's default button's and, in
+/// a page, those of the form it may send, a line each; for a Space the focused
+/// control's — what a verb's key is held by (`confirmTarget`).
 private func keyPressLabels(_ chord: String, focused: AXUIElement?, window: AXUIElement?) -> String? {
-    ConfirmationTarget.keyLabels(chord, focused: focused, window: window,
-                                 role: { stringAttribute($0, kAXRoleAttribute as String) },
-                                 button: { copyElement($0, kAXDefaultButtonAttribute as String) },
-                                 label: keyWords)
+    let read = ConfirmationTarget.keyLabels(chord, focused: focused, window: window,
+                                            role: { stringAttribute($0, kAXRoleAttribute as String) },
+                                            button: { copyElement($0, kAXDefaultButtonAttribute as String) },
+                                            label: keyWords)
+    guard firesDefaultButton(chord), let focused else { return read }
+    return ConfirmationTarget.labels(focused: read, defaultButton: formSends(focused))
+}
+
+/// The buttons of the page's form that a Return in `field`, or a confirm that
+/// stands for one, may send (`ConfirmationTarget.formButtons`).
+private func formSends(_ field: AXUIElement) -> String? {
+    let said = ConfirmationTarget.formButtons(around: field, role: { stringAttribute($0, kAXRoleAttribute as String) }, parent: axParent,
+                                              children: { copyArray($0, kAXChildrenAttribute as String) ?? [] },
+                                              same: { CFEqual($0, $1) }, label: keyWords)
+    return said.isEmpty ? nil : said.joined(separator: "\n")
 }
 
 /// The same for a key posted to `pid`'s process alone — a reflex run's key
@@ -11507,7 +11518,8 @@ extension Provider {
         }
         let fired = button.flatMap(keyWords)
         if requireAnswer, button != nil, fired == nil { throw PressCertainty.Refusal.targetChanged }
-        return (ConfirmationTarget.secondaryActionLabels(action: action, label: faceLabel(item), defaultButton: fired), button)
+        let sends = ConfirmationTarget.labels(focused: fired, defaultButton: action == "AXConfirm" ? formSends(item) : nil)
+        return (ConfirmationTarget.secondaryActionLabels(action: action, label: faceLabel(item), defaultButton: sends), button)
     }
 
     private func confirmTarget(method: String, params: [String: JSONValue], snapshot loadSnapshot: () throws -> Snapshot, shortcut: (Snapshot) throws -> ShortcutPress?) throws -> String? {

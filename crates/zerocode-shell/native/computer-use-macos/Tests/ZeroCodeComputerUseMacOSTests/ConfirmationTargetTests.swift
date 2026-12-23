@@ -21,6 +21,11 @@ private final class Shown {
             parent: \.around, children: \.inside
         )
     }
+
+    /// The buttons a Return in `field`, in this element, may press.
+    func sent(from field: Shown) -> [String] {
+        ConfirmationTarget.formButtons(around: field, role: \.role, parent: \.around, children: \.inside, same: { $0 === $1 }, label: \.name)
+    }
 }
 
 final class ConfirmationTargetTests: XCTestCase {
@@ -201,6 +206,38 @@ final class ConfirmationTargetTests: XCTestCase {
         XCTAssertNil(ConfirmationTarget.keyLabels("space", focused: nil, window: window, role: \.role, button: { _ in pay }, label: \.name), "a window's default button is no Space's")
         XCTAssertEqual(ConfirmationTarget.keyLabels("cmd+return", focused: nil, window: window, role: \.role, button: { _ in pay }, label: \.name), "Pay")
         XCTAssertNil(ConfirmationTarget.keyLabels("a", focused: pay, window: window, role: \.role, button: { _ in pay }, label: \.name))
+    }
+
+    /// A Return in a page's field presses its form's own button, which no
+    /// window names as its default: the buttons of the nearest box around the
+    /// field that has any are read, and none of the rest of the page.
+    func testAReturnInAPagesFieldIsReadWithTheButtonsOfItsForm() {
+        let code = Shown("AXTextField", title: "CVC"), notes = Shown("AXTextArea", title: "Notes"), search = Shown("AXTextField", title: "Search")
+        let nameless = Shown("AXButton", presses: true)
+        let form = Shown("AXGroup", [Shown("AXGroup", [Shown("AXGroup", [code, nameless]), notes]), Shown("AXGroup", [Shown("AXButton", title: "Pay $49", presses: true)])])
+        let head = Shown("AXGroup", [Shown("AXGroup", [search, Shown("AXButton", title: "Go", presses: true)]), Shown("AXButton", title: "Subscribe", presses: true)])
+        let page = Shown("AXWebArea", title: "Shop", [head, form]), window = Shown("AXWindow", title: "Browser", [Shown("AXButton", title: "Delete tab", presses: true), page])
+        XCTAssertEqual(window.sent(from: code), ["Pay $49"])
+        XCTAssertEqual(window.sent(from: search), ["Go"])
+        XCTAssertEqual(window.sent(from: notes), [], "a Return writes a line there")
+        // A frame of its own, as a shop's card fields are, stands in the form around it.
+        let card = Shown("AXTextField", title: "Card number"), frame = Shown("AXWebArea", title: "Card", [Shown("AXGroup", [card])])
+        let outer = Shown("AXWebArea", title: "Shop", [Shown("AXGroup", [Shown("AXGroup", [frame]), Shown("AXButton", title: "Pay $49", presses: true)])])
+        XCTAssertEqual(outer.sent(from: card), ["Pay $49"])
+    }
+
+    /// A window's own field has its window's default button, a page without a
+    /// button sends nothing by one, and a box larger than a form is the page.
+    func testAReturnElsewhereIsReadAsItWas() {
+        let name = Shown("AXTextField", title: "Name")
+        let sheet = Shown("AXWindow", title: "Rename", [Shown("AXGroup", [name, Shown("AXButton", title: "Delete", presses: true)])])
+        XCTAssertEqual(sheet.sent(from: name), [])
+        let word = Shown("AXTextField", title: "Word"), bare = Shown("AXWebArea", title: "Dictionary", [Shown("AXGroup", [word])])
+        let window = Shown("AXWindow", title: "Browser", [Shown("AXButton", title: "Delete tab", presses: true), bare])
+        XCTAssertEqual(window.sent(from: word), [])
+        let query = Shown("AXTextField", title: "Filter"), lines = (0..<ConfirmationTarget.mostInAForm).map { Shown("AXStaticText", says: "line \($0)") }
+        let list = Shown("AXWebArea", title: "Mail", [Shown("AXGroup", [query]), Shown("AXGroup", lines + [Shown("AXButton", title: "Delete", presses: true)])])
+        XCTAssertEqual(list.sent(from: query), [])
     }
 
     func testMissingAndEmptyLabelsDoNotInventTargets() {
