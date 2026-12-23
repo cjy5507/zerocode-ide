@@ -419,6 +419,7 @@ export async function maximalSettingsFixture(page, base) {
     next.status_bar_usage_mode = "compact";
     next.show_titlebar_app_name = false;
     next.show_menu_bar_icon = false;
+    next.quit_on_close = true;
     next.minimize_to_tray_on_close = true;
     next.ui_zoom_level = next.ui_zoom_spec.max_level;
     next.app_font_family = "JetBrains Mono";

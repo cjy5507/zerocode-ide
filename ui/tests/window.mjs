@@ -14894,6 +14894,29 @@ ok(
   ),
   JSON.stringify(menuBarIcon),
 );
+const quitOnClose = await page.evaluate(async () => {
+  const row = document.getElementById("quit-on-close-row");
+  const field = document.getElementById("quit-on-close");
+  const mac = usesCommandModifier;
+  showSettingsPane("appearance");
+  const initial = { hidden: row.hidden, checked: field.checked };
+  if (mac) field.click();
+  await new Promise((done) => setTimeout(done, 60));
+  return {
+    mac,
+    initial,
+    checked: field.checked,
+    writes: structuredClone(window.__QUIT_ON_CLOSE_WRITES__),
+  };
+});
+ok(
+  "quit-on-close is macOS-only, starts off, and patches immediately",
+  quitOnClose.mac
+    ? !quitOnClose.initial.hidden && !quitOnClose.initial.checked && quitOnClose.checked &&
+      JSON.stringify(quitOnClose.writes) === JSON.stringify([{ enabled: true }])
+    : quitOnClose.initial.hidden && quitOnClose.writes.length === 0,
+  JSON.stringify(quitOnClose),
+);
 await page.evaluate(() => setSettingsOpen(false));
 await page.waitForTimeout(150);
 await page.evaluate(() => document.getElementById("foot-keys").click());

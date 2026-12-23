@@ -942,6 +942,37 @@ pub(crate) fn set_minimize_to_tray_on_close(
     )
 }
 
+/// Make closing a Mac's main window quit the app instead of hiding it. Like the
+/// Windows close policy, the next close sees the new choice before it is saved.
+#[tauri::command(async)]
+pub(crate) fn set_quit_on_close(
+    app: AppHandle,
+    webview: tauri::Webview,
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<SettingsSnapshot, String> {
+    state.native_tray().apply_quit_preference(
+        enabled,
+        || {
+            commit_setting(
+                &app,
+                &webview,
+                &state,
+                &[setting_key::QUIT_ON_CLOSE],
+                move |settings| {
+                    settings.quit_on_close = enabled;
+                    Ok(())
+                },
+            )
+        },
+        || {
+            load_settings_for_boot(state.settings())
+                .document
+                .quit_on_close
+        },
+    )
+}
+
 /// Choose Orca's detailed or compact workspace-card layout. The stored bool
 /// mirrors Orca's `compactWorktreeCards`; `false` is the detailed default.
 #[tauri::command(async)]

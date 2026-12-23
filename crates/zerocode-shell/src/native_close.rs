@@ -20,6 +20,18 @@ pub(crate) fn labels(locale: &str) -> (&'static str, &'static str, &'static str)
     }
 }
 
+/// Said once, when closing a Mac's main window has hidden it.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn hidden_notice(locale: &str) -> &'static str {
+    match locale {
+        "en" => "ZeroCode keeps running with its window closed. Press ⌘Q to quit.",
+        "ja" => "ウィンドウを閉じても ZeroCode は動き続けます。終了するには ⌘Q を押してください。",
+        "zh" => "关闭窗口后 ZeroCode 仍在运行。要退出，请按 ⌘Q。",
+        "es" => "ZeroCode sigue en marcha con la ventana cerrada. Pulsa ⌘Q para salir.",
+        _ => "창을 닫아도 ZeroCode는 계속 실행됩니다. 끝내려면 ⌘Q를 누르세요.",
+    }
+}
+
 #[cfg(any(windows, target_os = "linux"))]
 pub(crate) fn confirm(app: &tauri::AppHandle, locale: &str) -> bool {
     use tauri::Manager;
@@ -126,5 +138,25 @@ fn native_close_labels_match_the_web_confirmation() {
                 .and_then(|value| serde_json::from_str::<String>(value.trim_end_matches(',')).ok());
             assert_eq!(web.as_deref(), Some(label), "{locale} {key}");
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn every_hidden_window_notice_names_the_app_and_the_quit_chord() {
+    let korean = hidden_notice("ko");
+    for locale in ["en", "ja", "zh", "es"] {
+        assert_ne!(
+            hidden_notice(locale),
+            korean,
+            "{locale} fell back to Korean"
+        );
+    }
+    for locale in ["ko", "en", "ja", "zh", "es"] {
+        let words = hidden_notice(locale);
+        assert!(
+            words.contains("ZeroCode") && words.contains("⌘Q"),
+            "{locale}: {words}"
+        );
     }
 }

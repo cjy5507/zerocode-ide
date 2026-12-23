@@ -89,6 +89,7 @@ const BOOT = {
   status_bar_usage_mode: "verbose",
   show_titlebar_app_name: true,
   show_menu_bar_icon: true,
+  quit_on_close: false,
   minimize_to_tray_on_close: false,
   compact_worktree_cards: false,
   agent_activity_display: "compact",
@@ -481,6 +482,7 @@ const stubBackend = ({ boot, pollers }) => {
   window.__STATUS_BAR_USAGE_MODE_WRITES__ = [];
   window.__TITLEBAR_APP_NAME_WRITES__ = [];
   window.__MENU_BAR_ICON_WRITES__ = [];
+  window.__QUIT_ON_CLOSE_WRITES__ = [];
   window.__MINIMIZE_TO_TRAY_WRITES__ = [];
   window.__WORKTREE_CARD_LAYOUT_WRITES__ = [];
   window.__GIT_IGNORED_VISIBILITY_WRITES__ = [];
@@ -2093,6 +2095,10 @@ const stubBackend = ({ boot, pollers }) => {
     },
     set_show_menu_bar_icon: (args) => {
       window.__MENU_BAR_ICON_WRITES__.push(JSON.parse(JSON.stringify(args)));
+      return null;
+    },
+    set_quit_on_close: (args) => {
+      window.__QUIT_ON_CLOSE_WRITES__.push(JSON.parse(JSON.stringify(args)));
       return null;
     },
     set_minimize_to_tray_on_close: (args) => {

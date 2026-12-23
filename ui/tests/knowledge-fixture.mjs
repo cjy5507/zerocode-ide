@@ -26,6 +26,7 @@ export const BOOT = {
   status_bar_usage_mode: "verbose",
   show_titlebar_app_name: true,
   show_menu_bar_icon: true,
+  quit_on_close: false,
   minimize_to_tray_on_close: false,
   compact_worktree_cards: false,
   agent_activity_display: "compact",

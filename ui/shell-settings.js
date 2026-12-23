@@ -258,6 +258,10 @@ function applyAppearanceSettingsSnapshot(snapshot, first) {
     showMenuBarIcon = snapshot.show_menu_bar_icon !== false;
     paintMenuBarIconPreference();
   }
+  if (hasSetting(snapshot, "quit_on_close")) {
+    quitOnClose = snapshot.quit_on_close === true;
+    paintQuitOnClosePreference();
+  }
   if (hasSetting(snapshot, "minimize_to_tray_on_close")) {
     minimizeToTrayOnClose = snapshot.minimize_to_tray_on_close === true;
     paintMinimizeToTrayPreference();
@@ -1828,6 +1832,7 @@ let chatWideBlocks = false;
 let chatListSidebar = true;
 let showTitlebarAppName = true;
 let showMenuBarIcon = true;
+let quitOnClose = false;
 let minimizeToTrayOnClose = false;
 let compactWorktreeCards = false;
 
@@ -2258,6 +2263,23 @@ function setShowMenuBarIcon(visible) {
 
 el("show-menu-bar-icon").addEventListener("change", (event) => {
   setShowMenuBarIcon(event.target.checked);
+});
+
+function paintQuitOnClosePreference() {
+  el("quit-on-close-row").hidden = !usesCommandModifier;
+  el("quit-on-close").checked = quitOnClose;
+}
+
+function setQuitOnClose(enabled) {
+  quitOnClose = Boolean(enabled);
+  paintQuitOnClosePreference();
+  void commitSetting("quit_on_close", "set_quit_on_close", {
+    enabled: quitOnClose,
+  });
+}
+
+el("quit-on-close").addEventListener("change", (event) => {
+  setQuitOnClose(event.target.checked);
 });
 
 function paintMinimizeToTrayPreference() {

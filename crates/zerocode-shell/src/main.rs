@@ -428,7 +428,7 @@ use cmd::{
     set_jev_review_enabled, set_judgment_provider, set_keep_default_branch_awake, set_keybinding,
     set_locale, set_minimize_to_tray_on_close, set_new_chat_engine, set_notification_preference,
     set_opencode_cookie, set_opencode_workspace, set_panel_width, set_previewed_terms,
-    set_project_script_policy, set_project_script_setting,
+    set_project_script_policy, set_project_script_setting, set_quit_on_close,
     set_refresh_local_base_ref_on_worktree_create, set_repo_mark, set_route_classifier,
     set_second_brain_explore, set_second_brain_raw_capture, set_second_brain_scenes,
     set_second_brain_weekly_review, set_setup_script_launch_mode, set_shortcut_visibility,
@@ -3547,6 +3547,7 @@ fn main() -> ExitCode {
             set_show_titlebar_app_name,
             set_show_menu_bar_icon,
             set_minimize_to_tray_on_close,
+            set_quit_on_close,
             set_compact_worktree_cards,
             set_agent_activity_display,
             set_show_git_ignored_files,
@@ -3791,6 +3792,7 @@ fn main() -> ExitCode {
                 &handle,
                 boot_settings.show_menu_bar_icon,
                 boot_settings.minimize_to_tray_on_close,
+                boot_settings.quit_on_close,
             ) {
                 eprintln!("zerocode-shell: the native tray could not be started: {error}");
             }
@@ -3802,6 +3804,8 @@ fn main() -> ExitCode {
             // 나중에 태어나고, 이 청취자는 메인 창이 죽는 순간에만 본다.
             // 자리부터. 사람이 창을 보기 전에 옮기는 편이 덜 튄다.
             restore_main_window_bounds(&handle);
+            #[cfg(target_os = "macos")]
+            native_tray::watch_full_screen_exit(&handle);
             close_popout_with_main(&handle);
             // The hook bridge, before anything can launch an agent. `start`
             // binds loopback and writes the endpoint file; `None` means this

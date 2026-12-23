@@ -1180,6 +1180,8 @@ pub(super) fn bring_main_window_forward(app: &AppHandle) -> bool {
     let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) else {
         return false;
     };
+    #[cfg(target_os = "macos")]
+    app.state::<AppState>().native_tray().cancel_pending_hide();
     let _ = window.show();
     let _ = window.unminimize();
     let focusing = window.clone();
@@ -1200,7 +1202,7 @@ pub(super) fn dock_press_brings_main(
     main_visible: bool,
     main_minimized: bool,
 ) -> bool {
-    !main_visible && (!main_minimized || !any_visible)
+    !main_visible && !(main_minimized && any_visible)
 }
 
 /// A press of the Dock icon, answered here: tao hands AppKit back its own

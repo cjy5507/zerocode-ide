@@ -2508,10 +2508,12 @@ fn platform_tray_settings_match_orcas_defaults_and_share_one_native_owner() {
     let defaults = SettingsDocument::default();
     assert!(defaults.show_menu_bar_icon);
     assert!(!defaults.minimize_to_tray_on_close);
+    assert!(!defaults.quit_on_close);
     let restored: SettingsDocument =
         serde_json::from_value(serde_json::json!({})).expect("old settings document");
     assert!(restored.show_menu_bar_icon);
     assert!(!restored.minimize_to_tray_on_close);
+    assert!(!restored.quit_on_close);
 
     let markup = include_str!("../../../ui/index.html");
     let window = window_source();
@@ -2520,9 +2522,12 @@ fn platform_tray_settings_match_orcas_defaults_and_share_one_native_owner() {
         markup.matches("id=\"minimize-to-tray-on-close\"").count(),
         1
     );
+    assert_eq!(markup.matches("id=\"quit-on-close\"").count(), 1);
     assert!(
         markup.contains("id=\"show-menu-bar-icon-row\" hidden")
             && window.contains("el(\"show-menu-bar-icon-row\").hidden = !usesCommandModifier")
+            && markup.contains("id=\"quit-on-close-row\" hidden")
+            && window.contains("el(\"quit-on-close-row\").hidden = !usesCommandModifier")
             && markup.contains("id=\"minimize-to-tray-row\" hidden")
             && window.contains("el(\"minimize-to-tray-row\").hidden = !usesWindowsPlatform"),
         "a platform-specific tray setting is visible on another platform"
@@ -2546,6 +2551,16 @@ fn platform_tray_settings_match_orcas_defaults_and_share_one_native_owner() {
         "function setMinimizeToTrayOnClose(enabled) {",
         "minimize_to_tray_on_close",
         "paintMinimizeToTrayPreference();",
+    );
+    assert_canonical_setting_round_trip(
+        shipped_backend(),
+        window,
+        "set_quit_on_close",
+        "setting_key::QUIT_ON_CLOSE",
+        "settings.quit_on_close = enabled",
+        "function setQuitOnClose(enabled) {",
+        "quit_on_close",
+        "paintQuitOnClosePreference();",
     );
 
     let native = include_str!("native_tray.rs");
@@ -2572,6 +2587,7 @@ fn platform_tray_settings_match_orcas_defaults_and_share_one_native_owner() {
     assert!(
         shipped_backend().contains("set_show_menu_bar_icon,")
             && shipped_backend().contains("set_minimize_to_tray_on_close,")
+            && shipped_backend().contains("set_quit_on_close,")
             && shipped_backend().contains("native_tray().sync_for_boot(")
             && shipped_backend().contains("native_tray::ActivitySource::AgentTaskComplete")
             && shipped_backend().contains("native_tray::ActivitySource::TerminalBell")
@@ -2588,6 +2604,22 @@ fn platform_tray_settings_match_orcas_defaults_and_share_one_native_owner() {
             && exiting.contains("native_tray().begin_exit();"),
         "tray patches, boot restore, close interception, or activity lifecycle are not wired"
     );
+
+    let setup = block_after(shipped_backend(), ".setup(move |app| {");
+    assert!(
+        setup.contains("native_tray::watch_full_screen_exit(&handle);"),
+        "a close in full screen leaves a hide nothing ever carries out"
+    );
+    for (source, opens) in [
+        (shipped_backend(), "fn bring_main_window_forward("),
+        (native, "fn reveal_main("),
+    ] {
+        let showing = block_after(source, opens);
+        assert!(
+            showing.contains(".cancel_pending_hide();"),
+            "a window just brought forward can still be hidden:\n{showing}"
+        );
+    }
 }
 
 #[test]
@@ -12092,8 +12124,7 @@ fn the_board_popout_is_one_window_of_one_document_tied_to_the_main_one() {
          window that owns the board's memory:\n{acking}"
     );
     assert!(
-        revealing.contains("main.unminimize()")
-            && revealing.contains("main.set_focus()")
+        revealing.contains("bring_main_window_forward(&app)")
             && revealing.contains(r#"app.emit_to("main", "board:reveal""#),
         "the reveal tells the main window where to go without bringing \
          it forward:\n{revealing}"
@@ -19664,6 +19695,7 @@ fn non_default_settings_are_the_next_boot_snapshot() {
         document.show_titlebar_app_name = false;
         document.show_menu_bar_icon = false;
         document.minimize_to_tray_on_close = true;
+        document.quit_on_close = true;
         document.compact_worktree_cards = true;
         document.show_git_ignored_files = false;
         document.source_control_group_order = SourceControlGroupOrder::Untracked;
@@ -19819,6 +19851,7 @@ fn non_default_settings_are_the_next_boot_snapshot() {
     assert!(!boot.document.show_titlebar_app_name);
     assert!(!boot.document.show_menu_bar_icon);
     assert!(boot.document.minimize_to_tray_on_close);
+    assert!(boot.document.quit_on_close);
     assert!(boot.document.compact_worktree_cards);
     assert!(!boot.document.show_git_ignored_files);
     assert_eq!(
