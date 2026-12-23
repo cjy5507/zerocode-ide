@@ -19308,6 +19308,40 @@ ok(
   JSON.stringify(longLine),
 );
 
+/* A diff glanced at and typed in is the person's: the next file of the list takes a seat of its own beside it, and the
+ * words stay. A glance nobody typed in still gives its seat up. */
+const typedGlance = await page.evaluate(async () => {
+  const held = diffSideBySide;
+  window.__ANSWER__.file_diff = () => ({
+    lines: [{ kind: "ctx", old: "1", new: "1", text: "a" }, { kind: "add", old: null, new: "2", text: "b" }],
+    texts: { original: "a\n", modified: "a\nb\n", version: "diff-glance" },
+  });
+  setDiffSideBySide(true);
+  const look = async (path) => {
+    await openDiff(path, { preview: true });
+    await new Promise((done) => setTimeout(done, 200));
+    return tabs.find((tab) => tab.id === `diff:${path}`);
+  };
+  const open = () => tabs.filter((tab) => tab.id.startsWith("diff:src/glance-")).map((tab) => tab.path).join(" ");
+  await look("src/glance-1.rs");
+  const typed = await look("src/glance-2.rs");
+  const replaced = open();
+  diffViews.get(typed.pane).merge.b.dispatch({ changes: { from: 0, insert: "typed " }, userEvent: "input.type" });
+  await look("src/glance-3.rs");
+  const out = { replaced, open: open(), draft: tabs.find((tab) => tab === typed)?.draft ?? null };
+  for (const tab of tabs.filter((one) => one.id.startsWith("diff:src/glance-"))) dropTab(tab.id);
+  renderTabs();
+  delete window.__ANSWER__.file_diff;
+  setDiffSideBySide(held);
+  return out;
+});
+ok(
+  "a diff glanced at and typed in keeps its tab and its words when the next file is glanced at",
+  typedGlance.replaced === "src/glance-2.rs" && typedGlance.open === "src/glance-2.rs src/glance-3.rs" &&
+    typedGlance.draft === "typed a\nb\n",
+  JSON.stringify(typedGlance),
+);
+
 /* The ceiling reaches the editor. A file Rust withheld arrives with no
  * documents at all, so there is nothing the toggle could mount — the card is
  * the whole answer and the control says so instead of vanishing. */
