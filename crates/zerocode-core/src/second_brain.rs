@@ -177,6 +177,27 @@ pub fn weekly_review_prompt(vault: &Path) -> String {
     )
 }
 
+/// The weekly review's words as earlier builds wrote them into its job, by
+/// fingerprint with the vault's path taken out. A job that still carries one
+/// was never edited, as a skill whose blob is in `skill_releases.tsv` was not.
+const EARLIER_WEEKLY_REVIEWS: [&str; 5] = [
+    "e992e2bee3326546",
+    "b72e73f92bba47dd",
+    "2fdb5541741e49b4",
+    "3d07892623e2b389",
+    "7b5fce73a22edcb1",
+];
+
+fn weekly_review_fingerprint(prompt: &str, vault: &Path) -> String {
+    crate::jev::fingerprint_of(&prompt.replace(&vault.display().to_string(), ""))
+}
+
+/// Whether `prompt` is what an earlier build wrote for `vault`, word for word.
+#[must_use]
+pub fn is_an_earlier_weekly_review(prompt: &str, vault: &Path) -> bool {
+    EARLIER_WEEKLY_REVIEWS.contains(&weekly_review_fingerprint(prompt, vault).as_str())
+}
+
 /// The fence around the paragraphs this product owns inside a file it does
 /// not. An agent's global instructions are the person's own writing; only
 /// what sits between these two lines is ever read, replaced or removed.
@@ -747,6 +768,24 @@ mod tests {
         assert!(!prompt.contains("vault-lint"), "{prompt}");
         assert!(prompt.contains("직접 보고"), "{prompt}");
         assert!(prompt.contains("`zo vault search "), "{prompt}");
+    }
+
+    /// The words are pinned: a change to them is red here until the
+    /// fingerprint they had is in `EARLIER_WEEKLY_REVIEWS`, so the jobs written
+    /// with them are given the new ones.
+    #[test]
+    fn an_earlier_weekly_review_is_known_and_an_edited_one_is_not() {
+        let vault = Path::new("/Users/dev/Knowledge");
+        let today = weekly_review_prompt(vault);
+        assert_eq!(weekly_review_fingerprint(&today, vault), "628db5f740e91967");
+        assert!(!is_an_earlier_weekly_review(&today, vault));
+
+        let shipped = include_str!("../tests/fixtures/weekly-review-efb463640.txt");
+        assert!(is_an_earlier_weekly_review(shipped, vault));
+        let elsewhere = Path::new("/elsewhere");
+        assert!(!is_an_earlier_weekly_review(shipped, elsewhere));
+        let edited = format!("{shipped} 하나 더.");
+        assert!(!is_an_earlier_weekly_review(&edited, vault));
     }
 
     /// 11-04: the line named the index `wiki/wiki/index.md` — the index file's

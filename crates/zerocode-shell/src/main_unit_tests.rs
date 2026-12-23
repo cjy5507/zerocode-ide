@@ -18241,6 +18241,44 @@ fn weekly_review_deleted_on_the_automation_screen_stays_deleted_across_boots() {
     assert!(weekly_review_job_in(config.path(), before.path()).is_none());
 }
 
+/// A review job nobody edited carries this build's words after a boot, at the
+/// hour and with the last run it had; one the person edited keeps theirs.
+#[test]
+fn weekly_review_words_nobody_edited_follow_the_build_at_boot() {
+    let settings_root = tempfile::tempdir().expect("settings root");
+    let settings = settings::SettingsRepository::new(settings_root.path());
+    let config = tempfile::tempdir().expect("config root");
+    let local = tempfile::tempdir().expect("local data");
+    let vault = tempfile::tempdir().expect("vault");
+    cmd::second_brain::set_weekly_review_in(config.path(), local.path(), vault.path(), true)
+        .expect("switch on");
+    let boot_over = |prompt: &str| {
+        let mut rows = stored_automations(config.path());
+        rows[0].prompt = prompt.to_string();
+        rows[0].schedule.time = "07:30".to_string();
+        rows[0].last_run_at = Some(WEEKLY_REVIEW_SUNDAY);
+        write_automations(config.path(), &rows).expect("stored");
+        cmd::second_brain::weekly_review_at_boot(&settings, config.path(), vault.path(), true)
+            .expect("boot");
+        weekly_review_job_in(config.path(), vault.path()).expect("job")
+    };
+
+    let shipped = include_str!("../../zerocode-core/tests/fixtures/weekly-review-efb463640.txt")
+        .replace("/Users/dev/Knowledge", &vault.path().display().to_string());
+    let renewed = boot_over(&shipped);
+    assert_eq!(
+        renewed.prompt,
+        zerocode_core::second_brain::weekly_review_prompt(vault.path())
+    );
+    assert_eq!(
+        (renewed.schedule.time.as_str(), renewed.last_run_at),
+        ("07:30", Some(WEEKLY_REVIEW_SUNDAY))
+    );
+
+    let edited = format!("{shipped} 내 메모도 본다.");
+    assert_eq!(boot_over(&edited).prompt, edited);
+}
+
 /// The card's switch writes the window's job and no zo cron record, and the
 /// boot road moves a switch an older build left on (t-77377) — once: a switch
 /// turned with this build leaves no older switch for a boot to move, and says
