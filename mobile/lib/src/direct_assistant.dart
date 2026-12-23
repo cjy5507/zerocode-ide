@@ -281,7 +281,18 @@ class DirectLlmClient {
   static const idle = Duration(seconds: 90);
   static bool supportsPictures(DirectProvider provider) =>
       provider == DirectProvider.openAiApi || provider == DirectProvider.googleGemini;
-  static const _fallbackModels = {'claude-fable-5-2', 'claude-fable-5-1', 'claude-opus-5-5', 'claude-opus-5', 'claude-sonnet-5-5'};
+
+  /// The Claude models that hand a request they refuse on to another one.
+  static const _fallbackModels = {
+    'claude-fable-5-2',
+    'claude-fable-5-1',
+    'claude-fable-5',
+    'claude-opus-5-6',
+    'claude-opus-5-5',
+    'claude-opus-5',
+    'claude-sonnet-5-6',
+    'claude-sonnet-5-5',
+  };
 
   final DirectEndpoints endpoints;
   final bool Function(Uri uri) _allow;

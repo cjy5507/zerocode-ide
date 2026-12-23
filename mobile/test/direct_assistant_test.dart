@@ -753,6 +753,39 @@ void main() {
     expect(request.body.containsKey('fallbacks'), isFalse);
   });
 
+  test('the newest Claude models hand a refused request on, and one that has no other is not asked to', () async {
+    for (final (model, hands) in [('claude-opus-5-6', true), ('claude-sonnet-5-6', true), ('claude-haiku-5-5', false)]) {
+      provider.replies.add([
+        jsonEncode({
+          'type': 'content_block_start',
+          'index': 0,
+          'content_block': {'type': 'text', 'text': ''},
+        }),
+        jsonEncode({
+          'type': 'content_block_delta',
+          'index': 0,
+          'delta': {'type': 'text_delta', 'text': 'Hi.'},
+        }),
+        jsonEncode({
+          'type': 'message_delta',
+          'delta': {'stop_reason': 'end_turn'},
+        }),
+      ]);
+      await provider.client().complete(
+        credential: OAuthCredential(provider: DirectProvider.anthropicApi, accessToken: secret, model: model),
+        system: 'Be brief.',
+        turns: const [ChatTurn.user('hello')],
+        tools: const [],
+        onText: (_) {},
+        abort: StreamAbort(),
+      );
+      final request = provider.asked.last;
+      expect(request.body['model'], model);
+      expect(request.body['fallbacks'], hands ? 'default' : null, reason: model);
+      expect(request.headers['anthropic-beta'], hands ? 'server-side-fallback-2026-07-01' : null, reason: model);
+    }
+  });
+
   test('Anthropic model lists use only the headers for the selected credential', () async {
     final catalog = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     addTearDown(() => catalog.close(force: true));
