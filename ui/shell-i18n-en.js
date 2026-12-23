@@ -2210,7 +2210,7 @@ registerI18nCatalog("en", {
     "usage.paneAccountUnknown": "account unknown",
     "usage.paneAccountUnknownTip": "The window did not record which account this pane was launched as — an account switch does not move it",
     "usage.paneTurnEnd": "moves at turn end",
-    "usage.paneTurnEndTip": "Working, so when this turn ends it moves to the new default account as the same worker in the same conversation",
+    "usage.paneTurnEndTip": "When a turn ends it moves to the new default account, in the same conversation",
     "usage.paneMoving": "moving",
     "usage.paneMovingTip": "Between turns, so it moves to the new default account shortly as the same worker in the same conversation",
     "usage.panePerson": "in a person's hands",

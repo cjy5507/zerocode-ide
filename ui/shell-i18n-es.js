@@ -2214,7 +2214,7 @@ registerI18nCatalog("es", {
     "usage.paneAccountUnknown": "cuenta desconocida",
     "usage.paneAccountUnknownTip": "La ventana no anotó con qué cuenta se abrió este panel — un cambio de cuenta no lo mueve",
     "usage.paneTurnEnd": "se mueve al acabar el turno",
-    "usage.paneTurnEndTip": "Está trabajando; cuando acabe este turno pasa a la nueva cuenta predeterminada como el mismo trabajador y en la misma conversación",
+    "usage.paneTurnEndTip": "Cuando acabe un turno pasa a la nueva cuenta predeterminada, en la misma conversación",
     "usage.paneMoving": "moviéndose",
     "usage.paneMovingTip": "Está entre turnos; en breve pasa a la nueva cuenta predeterminada como el mismo trabajador y en la misma conversación",
     "usage.panePerson": "lo usa una persona",

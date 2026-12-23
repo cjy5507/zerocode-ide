@@ -1816,19 +1816,21 @@ function paintUsageRoster(host) {
 
 /* 옛 계정으로 도는 판 하나: 이름, 왜 아직 그 계정인지, 누르면 그 판으로. */
 function oldAccountPaneRow(provider, { term, stance }) {
-  const row = document.createElement("button");
-  row.type = "button";
-  row.className = "usage-old-pane";
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "usage-old-pane";
   const name = document.createElement("span");
   name.textContent = agentRowPrimary({ term, tab: tabOfTerm(term), agent: provider.id }, "");
   const why = document.createElement("span");
   why.textContent = t(PANE_STANCE_WORDS[stance].tip.key, PANE_STANCE_WORDS[stance].tip.word);
-  row.append(name, why);
-  row.addEventListener("click", () => {
+  button.append(name, why);
+  button.addEventListener("click", () => {
     setUsageOpen(false);
-    void openPaneFromBoard(term);
+    leavePagesForStage();
+    const tab = tabOfTerm(term);
+    void focusAgentPane(tab?.worktree ?? detachedAgents.get(term) ?? null, tab?.id ?? null, term, provider.id);
   });
-  return row;
+  return button;
 }
 
 /* 팝오버의 발 밑 두 줄이 가는 곳. 원본과 같은 두 곳이다(`:326-343`): 숫자의

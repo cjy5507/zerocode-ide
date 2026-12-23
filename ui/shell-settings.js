@@ -6220,7 +6220,7 @@ function accountUsedPercent(provider, id) {
 const PANE_STANCE_WORDS = Object.freeze({
   turn_end: {
     said: { key: "usage.paneTurnEnd", word: "턴 끝에 옮김" },
-    tip: { key: "usage.paneTurnEndTip", word: "일하는 중이라 이 턴이 끝나면 같은 워커·같은 대화로 새 기본 계정에 옮깁니다" },
+    tip: { key: "usage.paneTurnEndTip", word: "턴이 끝나면 같은 대화로 새 기본 계정에 옮깁니다" },
   },
   moving: {
     said: { key: "usage.paneMoving", word: "옮기는 중" },

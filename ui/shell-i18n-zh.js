@@ -2210,7 +2210,7 @@ registerI18nCatalog("zh", {
     "usage.paneAccountUnknown": "账户未知",
     "usage.paneAccountUnknownTip": "窗口没有记录此窗格以哪个账户启动 — 切换账户不会移动它",
     "usage.paneTurnEnd": "回合结束后移",
-    "usage.paneTurnEndTip": "正在工作，此回合结束后以同一工作者、同一段对话移到新的默认账户",
+    "usage.paneTurnEndTip": "回合结束后，会以同一段对话移到新的默认账户",
     "usage.paneMoving": "正在移动",
     "usage.paneMovingTip": "处于回合之间，即将以同一工作者、同一段对话移到新的默认账户",
     "usage.panePerson": "有人在用",

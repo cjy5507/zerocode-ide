@@ -2210,7 +2210,7 @@ registerI18nCatalog("ja", {
     "usage.paneAccountUnknown": "アカウント不明",
     "usage.paneAccountUnknownTip": "このペインがどのアカウントで起動したかウィンドウが記録していません — アカウントを切り替えてもこのペインは移りません",
     "usage.paneTurnEnd": "ターン終了で移動",
-    "usage.paneTurnEndTip": "作業中なので、このターンが終わったら同じワーカー・同じ会話のまま新しい既定のアカウントへ移します",
+    "usage.paneTurnEndTip": "ターンが終わったら、同じ会話のまま新しい既定のアカウントへ移します",
     "usage.paneMoving": "移動中",
     "usage.paneMovingTip": "ターンの合間なので、まもなく同じワーカー・同じ会話のまま新しい既定のアカウントへ移します",
     "usage.panePerson": "人が使用中",
