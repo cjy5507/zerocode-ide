@@ -360,7 +360,7 @@ class PairedAssistantRouter {
     final providers = combinedProviders(direct, session: session, bridgeId: bridgeId, compatible: compatible);
     final active = _active;
     if (active != null && active.session == session && active.bridgeId == bridgeId) {
-      return _pcBindingJson(active, providers);
+      return {..._pcBindingJson(active, providers), 'alert': ?direct.alert};
     }
     final local = Map<String, dynamic>.of(direct.describe());
     local['providers'] = providers;

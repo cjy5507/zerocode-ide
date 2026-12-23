@@ -112,7 +112,7 @@ void main() {
   }
 
   /// The page of the phase on screen asks for its first list.
-  Future<Map> board(Rig rig) async {
+  Future<Map> board(Rig rig, {Map<String, Object?>? pcAssistant}) async {
     rig.scripts.clear();
     final phase = rig.controller.phase;
     final bridge = rig.controller.attachPage(phase is Paired ? phase.session : (phase as Standalone).session, rig.run);
@@ -121,7 +121,13 @@ void main() {
       if (phase is Paired) {
         rig.links.last.calls.last.answer.complete((
           status: 200,
-          value: id == 0 ? status() : {'workVersion': 2, 'now': 10, 'panes': const <Object>[], 'assistant': null},
+          value: id == 0 ? status() : {
+                  'workVersion': 2,
+                  'now': 10,
+                  'mobileAccess': pcAssistant != null,
+                  'panes': const <Object>[],
+                  'assistant': pcAssistant,
+                },
         ));
       }
       await settle();
@@ -218,6 +224,7 @@ void main() {
 
     test('while the app runs, on the page that is open', () async {
       for (final pc in [false, true]) {
+        vault = FakeVault();
         final what = await talked();
         final rig = await open(pc: pc);
         await board(rig);
@@ -248,6 +255,59 @@ void main() {
       expect(alertOf(direct)['n'], isNot(first), reason: 'pressed again, it goes there again');
       await say(direct, 'Next question');
       expect(direct.describe()['alert'], isNull, reason: 'the conversation went on');
+    });
+
+    test("while the PC's assistant is in use, which ends there and is sent nothing", () async {
+      final what = await talked();
+      final rig = await open(pc: true);
+      final direct = rig.controller.direct!;
+      final link = rig.links.single;
+      final bridge = rig.controller.attachPage((rig.controller.phase as Paired).session, rig.run);
+      Future<Map> ask(int id, String method, String path, [Object? answer, Map<String, Object?>? body]) async {
+        rig.scripts.clear();
+        bridge.receive(jsonEncode({'id': id, 'method': method, 'path': path, 'body': ?body}));
+        if (answer != null) link.calls.last.answer.complete((status: 200, value: answer));
+        await settle();
+        return replies(rig.scripts).last[2]! as Map;
+      }
+
+      const pcAssistant = {
+        'providers': [
+          {'id': 'claude', 'name': 'Claude Code'},
+        ],
+        'key': 'pc-key-1',
+        'scope': 'pc-scope-1',
+        'agent': 'claude',
+        'maxTextBytes': 1000,
+      };
+      const list = {'workVersion': 2, 'now': 10, 'mobileAccess': true, 'panes': <Object>[], 'assistant': pcAssistant};
+      await ask(1, 'GET', '/api/status', status());
+      await ask(2, 'GET', '/api/panes', list);
+      Future<void> usePc(int id) async {
+        final chosen = await ask(id, 'POST', '/api/assistant', pcAssistant, {
+          'action': 'select',
+          'key': direct.key,
+          'agent': 'ide:claude',
+        });
+        expect(chosen['agent'], 'ide:claude');
+      }
+
+      Map pushed() {
+        final text = RegExp(r'JSON\.parse\((.*)\)\);$').firstMatch(rig.scripts.last)![1]!;
+        return jsonDecode(jsonDecode(text) as String) as Map;
+      }
+
+      await usePc(3);
+      final sent = link.calls.length;
+      await press(what);
+      expectOpened(pushed());
+      expect(await shown(direct), conversation);
+      expect(link.calls, hasLength(sent));
+
+      await usePc(4);
+      await press({'thread': 'gone', 'asked': 1});
+      expect(pushed()['agent'], 'ide:claude', reason: 'nothing to go to: what is in use stays');
+      expect((pushed()['alert'] as Map)['gone'], isTrue);
     });
 
     test('on a phone the PC holds, with nothing of that PC', () async {

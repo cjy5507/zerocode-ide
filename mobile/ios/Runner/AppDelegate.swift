@@ -24,6 +24,8 @@ import UserNotifications
     _ application: UIApplication,
     didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
   ) -> Bool {
+    // Set before the launch ends, or the press that started the app is lost.
+    UNUserNotificationCenter.current().delegate = assistant
     return super.application(application, didFinishLaunchingWithOptions: launchOptions)
   }
 
@@ -68,6 +70,7 @@ import UserNotifications
     // with no plugin.
     let native = FlutterMethodChannel(
       name: "zeroide/assistant_native", binaryMessenger: engineBridge.applicationRegistrar.messenger())
+    assistant.channel = native
     native.setMethodCallHandler { [assistant] call, result in
       assistant.handle(call.method, call.arguments as? [String: Any] ?? [:], result: result)
     }
@@ -142,7 +145,11 @@ final class SignInAnchor: NSObject, ASWebAuthenticationPresentationContextProvid
 /// Local notifications, Reminders, the share sheet, the battery, and local
 /// storage overview, for the phone's own assistant. Each call answers once; a
 /// refusal is a plain value, never a thrown error.
-final class AssistantNative {
+final class AssistantNative: NSObject, UNUserNotificationCenterDelegate {
+  /// The app's side, once its engine runs.
+  var channel: FlutterMethodChannel?
+  /// The alert pressed last, until the app takes it.
+  private var alertTap: [String: Any]?
   private static let prefix = "zeroide.alert."
   private static let statusBannerId = "zeroide.status.banner"
   private static let maxAudioBytes = 2 * 1024 * 1024
@@ -174,6 +181,9 @@ final class AssistantNative {
     case "searchContacts": searchContacts(args, result: result)
     case "scheduleAlert": scheduleAlert(args, result: result)
     case "cancelAlerts": cancelAlerts(result: result)
+    case "takeAlertTap":
+      result(alertTap)
+      alertTap = nil
     case "listReminders": listReminders(result: result)
     case "createReminder": createReminder(args, result: result)
     case "completeReminder": completeReminder(args, result: result)
@@ -256,6 +266,8 @@ final class AssistantNative {
     let weekday = args["weekday"] as? Int
     let body = args["body"] as? String
     let customId = (args["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+    // The conversation it was asked for in, for the press on it.
+    let origin = args.filter { $0.key == "thread" || $0.key == "asked" }
 
     let trigger: UNNotificationTrigger
     if repeatMode == "daily",
@@ -296,6 +308,7 @@ final class AssistantNative {
           content.body = body
         }
         content.sound = .default
+        content.userInfo = origin
         let identifier =
           (customId != nil && !customId!.isEmpty)
           ? Self.prefix + customId!
@@ -307,6 +320,34 @@ final class AssistantNative {
         }
       }
     }
+  }
+
+  /// The assistant's alerts show in front of the app too, so they can be
+  /// pressed there. The status banner stays for when it is away.
+  func userNotificationCenter(
+    _ center: UNUserNotificationCenter, willPresent notification: UNNotification,
+    withCompletionHandler done: @escaping (UNNotificationPresentationOptions) -> Void
+  ) {
+    let ours = notification.request.identifier.hasPrefix(Self.prefix)
+    done(ours ? [.banner, .list, .sound] : [])
+  }
+
+  /// A press on an alert: held for the app, which may only be starting, and
+  /// said to one that runs. Nothing in the alert is acted on here.
+  func userNotificationCenter(
+    _ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
+    withCompletionHandler done: @escaping () -> Void
+  ) {
+    let request = response.notification.request
+    if request.identifier.hasPrefix(Self.prefix),
+      response.actionIdentifier == UNNotificationDefaultActionIdentifier
+    {
+      alertTap = request.content.userInfo.reduce(into: [:]) { tap, one in
+        if let key = one.key as? String { tap[key] = one.value }
+      }
+      channel?.invokeMethod("alertTapped", arguments: nil)
+    }
+    done()
   }
 
   private func cancelAlerts(result: @escaping FlutterResult) {

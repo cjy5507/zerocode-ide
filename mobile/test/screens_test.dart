@@ -717,6 +717,36 @@ void main() {
     }
   });
 
+  testWidgets('a pressed notification closes the drawer and the sheets over the page it goes to', (tester) async {
+    const channel = MethodChannel('zeroide/assistant_native');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    Object? tap;
+    messenger.setMockMethodCallHandler(channel, (call) async => call.method == 'takeAlertTap' ? tap : null);
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    final rig = Rig(saved: {PairingStore.key: savedRecord()}, direct: phoneAssistant);
+    await rig.controller.start();
+    await pumpApp(tester, rig);
+    final bridge = pageBridge(tester);
+    await tester.tap(find.byKey(const Key('route-badge')));
+    await slide(tester);
+    expect(find.byKey(const Key('app-drawer')), findsOneWidget);
+    bridge.receive('{"id":1,"method":"DEVICE","path":"accounts"}');
+    await slide(tester);
+    expect(find.byType(BottomSheet), findsOneWidget);
+
+    tap = const <String, Object>{};
+    await messenger.handlePlatformMessage(
+      channel.name,
+      const StandardMethodCodec().encodeMethodCall(const MethodCall('alertTapped')),
+      (_) {},
+    );
+    await slide(tester);
+    expect(find.byType(BottomSheet), findsNothing);
+    expect(find.byKey(const Key('app-drawer')), findsNothing);
+    expectSameBridge(tester, bridge, 'the page stays');
+    expect(rig.scripts.last, contains('window.zeroideAlert('));
+  });
+
   testWidgets('with no account on the phone, the held phone signs in first and Back returns to the approval', (
     tester,
   ) async {

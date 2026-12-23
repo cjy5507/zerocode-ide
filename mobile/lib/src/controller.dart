@@ -16,7 +16,7 @@ import 'assistant_tools.dart'
 import 'bridge.dart';
 import 'direct_assistant.dart';
 import 'paired_assistant.dart';
-import 'proactive_alerts.dart' show AssistantNative;
+import 'proactive_alerts.dart' show AlertOrigin, AssistantNative;
 import 'protocol.dart';
 import 'screen_task.dart';
 import 'store.dart';
@@ -320,6 +320,48 @@ class AppController extends ChangeNotifier {
     if (_disposed) return;
     _phase = phase;
     notifyListeners();
+    _followAlert();
+  }
+
+  /// A notification the person pressed that the app has not gone to yet.
+  AlertOrigin? _tapped;
+
+  /// Closes the app's own sheets and screens over the first one.
+  void Function()? closeOver;
+
+  Future<void> _takeAlert() async {
+    final tap = await _native.takeAlertTap();
+    if (tap == null || _disposed) return;
+    _tapped = tap;
+    _followAlert();
+  }
+
+  /// Goes to the conversation the pressed notification was set in, on the
+  /// phone's own assistant. It waits while the app reads what it keeps, while
+  /// a PC decides on a pairing, and while the phone's store does not answer.
+  void _followAlert() {
+    final tap = _tapped, direct = _direct, phase = _phase;
+    if (tap == null || direct == null || _disposed) return;
+    if (phase is Loading || phase is Pairing && phase.problem == null) return;
+    if (phase is Start && (phase.notice == Notice.storeBusy || phase.notice == Notice.eraseFailed)) return;
+    _tapped = null;
+    closeOver?.call();
+    cancel();
+    openStandalone();
+    direct.openAlert(tap);
+    if (_phase case Paired(:final session)) {
+      unawaited(_locked(() => _store.rememberPlace(atAssistant: true)).catchError((Object _) {}));
+      _bridge?.showAlert(
+        _pairedAssistant.describe(
+          direct,
+          session: session,
+          bridgeId: _bridgeId,
+          compatible: _canUsePcAssistant(session, _bridgeId),
+        ),
+      );
+    } else {
+      _bridge?.showAlert(direct.describe());
+    }
   }
 
   Future<T> _locked<T>(Future<T> Function() step) {
@@ -344,6 +386,10 @@ class AppController extends ChangeNotifier {
   Future<void> start() async {
     if (_started) return;
     _started = true;
+    if (_direct != null) {
+      _native.onAlertTap(() => unawaited(_takeAlert()));
+      unawaited(_takeAlert());
+    }
     await _load();
   }
 

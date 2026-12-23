@@ -80,6 +80,10 @@ self.phoneAssistant = function phoneAssistant(context) {
   let log;
   let sticky;
   let readingPosition = null;
+  // The notification pressed last that this page went to, and the turn it
+  // was set at until that is on screen.
+  let alerted = 0;
+  let spot = null;
   // The reply still arriving: one node, its newest block patched in place.
   let stream = null;
   const zero = robot();
@@ -411,7 +415,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     cursor = 0;
     seen = false;
     turns = [];
-    readingPosition = null;
+    readingPosition = spot = null;
     stream = null;
     drawn = new WeakMap();
     measuredDraft = null;
@@ -461,9 +465,13 @@ self.phoneAssistant = function phoneAssistant(context) {
     // A busy handshake deliberately withholds the key; it does not select
     // another assistant or empty the conversation.
     if (next && !next.key) return;
+    const told = next?.alert && next.alert.n !== alerted ? next.alert : null;
+    // What is half written is the person's: it comes along.
+    const draft = told ? [text, imported, photo, literalDraft] : null;
     if (next?.scope !== binding?.scope || next?.agent !== binding?.agent ||
         isPairedIde(next) !== isPairedIde(binding)) {
       clear();
+      if (draft) [text, imported, photo, literalDraft] = draft;
       binding = next;
       if (visible) {
         render();
@@ -511,6 +519,13 @@ self.phoneAssistant = function phoneAssistant(context) {
       if (visible && (providersChanged || moved) && chosen()) paintIdeHint();
       if (visible && hubChanged) updateHubBadge();
       if (moved && visible && ready()) void read();
+    }
+    if (told) {
+      alerted = told.n;
+      readingPosition = null;
+      spot = told.spot ?? null;
+      if (told.gone) failure = "assistant.alertGone";
+      if (visible) draw();
     }
     if (wasName !== displayName() || wasAlias !== alias(chosen())) {
       if (visible && title) paintTitle();
@@ -5298,6 +5313,13 @@ self.phoneAssistant = function phoneAssistant(context) {
     place(log, parts.flatMap(part => moments.has(part) ? [moments.get(part), part] : [part]));
     seatZero();
     sticky.settle(pinned, arrived);
+    const asked = spot === null ? null : drawn.get(turns[spot]);
+    if (asked) {
+      spot = null;
+      // As the first turn stands at the top: clear of the fade there.
+      const top = (moments.get(asked) ?? asked).getBoundingClientRect().top - log.getBoundingClientRect().top;
+      sticky.restore({ top: log.scrollTop + top - parseFloat(getComputedStyle(log).paddingTop), unread: 0 });
+    }
   }
 
   // What a phone tool is doing, in words: its row's own, else its name.

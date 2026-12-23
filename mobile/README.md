@@ -129,6 +129,11 @@ the file after two missed updates.
   reading your calendar, is not done twice while you stay in that chat. A
   team question starts over. **Send again** is gone for a question with a
   photo once you leave the chat, and in a chat whose account is gone.
+- On iPhone, pressing a notification the assistant set for you opens the chat
+  it was set in, at the question that asked for it, also when the app was
+  closed. Nothing is sent. If that chat is no longer kept, your current chat
+  opens and says so. A notification set by an earlier version opens the end
+  of your current chat.
 - You can lock the phone or open another app while an answer is on its way:
   iOS then lets the app go on for a short time. A question whose answer does
   not end in it is there to send again.

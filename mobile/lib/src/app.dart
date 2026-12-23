@@ -41,6 +41,8 @@ class ZeroIdeApp extends StatelessWidget {
   final Locale? locale;
   final ThemeMode themeMode;
 
+  static final _navigator = GlobalKey<NavigatorState>();
+
   Widget _chat(BuildContext context, int session, VoidCallback onReload) {
     final direct = controller.direct;
     final chat = page(context, (run) {
@@ -82,7 +84,11 @@ class ZeroIdeApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    // The drawer too, which the first screen itself holds open.
+    controller.closeOver = () =>
+        _navigator.currentState?.popUntil((route) => route.isFirst && !route.willHandlePopInternally);
     return MaterialApp(
+      navigatorKey: _navigator,
       debugShowCheckedModeBanner: false,
       onGenerateTitle: (context) => Words.of(context)('app.title'),
       theme: buildTheme(Brightness.light),
