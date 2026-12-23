@@ -140,7 +140,7 @@ pub(crate) fn recheck(journal: &TerminalExitJournal, now_ms: i64) -> Result<(), 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
     use zerocode_lane::{PtyHandle, PtyTransport, PtyTransportError};
@@ -208,7 +208,7 @@ mod tests {
         }
     }
 
-    fn journal(root: &std::path::Path) -> TerminalExitJournal {
+    pub(crate) fn journal(root: &std::path::Path) -> TerminalExitJournal {
         let private = root.join("private");
         std::fs::create_dir_all(&private).unwrap();
         #[cfg(unix)]

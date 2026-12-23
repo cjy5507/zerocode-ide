@@ -11,10 +11,11 @@ use zerocode_core::live_account_switch::{
     LivePaneSafety, LiveProvider, LiveSwitchDecision, LiveTargetKind, decide_live_switch,
 };
 use zerocode_lane::PtyTransport as _;
+use zerocode_orchestrator::terminal_exit::TerminalExitJournal;
 use zerocode_shell_state::AppState;
 
 use crate::cmd::board::{ResumeDoor, WakeWindow as _};
-use crate::terminal_registry::lock_pty;
+use crate::terminal_registry::{TerminalRegistry, lock_pty};
 use crate::{ShellStateExt as _, TermId};
 
 pub(crate) const MAX_PENDING_SWITCHES: usize = 128;
@@ -512,7 +513,6 @@ fn reload_claude_wire_in_place(
 struct ObservedPane {
     rows: u16,
     cols: u16,
-    pid: Option<u32>,
     safety: LivePaneSafety,
 }
 
@@ -576,12 +576,7 @@ fn observe_pane(state: &AppState, term: TermId, agent: AgentKind) -> Option<Obse
         has_session_id,
         background_work: helpers_running || crate::hooks::other_background_work(term),
     };
-    Some(ObservedPane {
-        rows,
-        cols,
-        pid,
-        safety,
-    })
+    Some(ObservedPane { rows, cols, safety })
 }
 
 fn evaluate_pane(
@@ -940,29 +935,13 @@ fn relaunch_pane_once(
         return RelaunchOutcome::Stopped;
     }
 
-    let Some(old_pty) = state.terminals().remove(&term) else {
-        return RelaunchOutcome::Stopped;
-    };
-    drop(old_pty);
-    if let Some(root_pid) = observed.pid
-        && !crate::cmd::wire::wait_process_group_gone(
-            root_pid,
-            crate::cmd::wire::HAND_OVER_EXIT_WAIT,
-            crate::cmd::wire::HAND_OVER_EXIT_POLL,
-        )
-    {
-        drop(launch);
-        crate::system_runtime::note_window_event(
-            state.local_data_root(),
-            &format!(
-                "term {term} ({slug}) did not exit in time for live account switch; retiring pane"
-            ),
-        );
-        retire_failed_relaunch(app, &state, term);
-        return RelaunchOutcome::Stopped;
-    }
-
-    match door.start(term, launch, observed.rows, observed.cols) {
+    match swap_program(
+        state.terminals(),
+        crate::orchestration::terminal_exit_journal().zip(crate::orchestration::host_epoch()),
+        term,
+        launch,
+        |launch| door.start(term, launch, observed.rows, observed.cols),
+    ) {
         Ok((_, zo_channel)) => {
             door.attach(term, zo_channel);
             state.cadence().wake();
@@ -972,9 +951,56 @@ fn relaunch_pane_once(
             );
             RelaunchOutcome::Switched
         }
-        Err(_) => {
+        Err(Unswapped::Left) => RelaunchOutcome::Stopped,
+        Err(Unswapped::Lingers) => {
+            crate::system_runtime::note_window_event(
+                state.local_data_root(),
+                &format!(
+                    "term {term} ({slug}) did not exit in time for live account switch; retiring pane"
+                ),
+            );
+            retire_failed_relaunch(app, &state, term);
+            RelaunchOutcome::Stopped
+        }
+        Err(Unswapped::NotStarted(_)) => {
             retire_failed_relaunch(app, &state, term);
             RelaunchOutcome::Stopped
         }
     }
+}
+
+/// Why [`swap_program`] left a pane without its next program.
+#[derive(Debug)]
+pub(crate) enum Unswapped {
+    /// The pane was gone before its next program could be put in it.
+    Left,
+    /// Something of the old program still stands; nothing was started.
+    Lingers,
+    /// The old program is gone and the next one did not start.
+    NotStarted(String),
+}
+
+/// End the program in `term` and start the next one in the same pane.
+pub(crate) fn swap_program<L, T>(
+    terminals: &TerminalRegistry,
+    _exits: Option<(&TerminalExitJournal, &str)>,
+    term: TermId,
+    launch: L,
+    start: impl FnOnce(L) -> Result<T, String>,
+) -> Result<T, Unswapped> {
+    let Some(old_pty) = terminals.remove(&term) else {
+        return Err(Unswapped::Left);
+    };
+    let root_pid = lock_pty(&old_pty).pid();
+    drop(old_pty);
+    if let Some(root_pid) = root_pid
+        && !crate::cmd::wire::wait_process_group_gone(
+            root_pid,
+            crate::cmd::wire::HAND_OVER_EXIT_WAIT,
+            crate::cmd::wire::HAND_OVER_EXIT_POLL,
+        )
+    {
+        return Err(Unswapped::Lingers);
+    }
+    start(launch).map_err(Unswapped::NotStarted)
 }
