@@ -98,6 +98,17 @@ pub const MAX_RECOVERY_ATTEMPTS: usize = 2;
 /// ends a walk before that number is anywhere near reached.
 pub const SAME_SCREEN_LIMIT: usize = MAX_RECOVERY_ATTEMPTS;
 
+/// How long the caller's words may still take to come once the judge says
+/// `done`. Of eight documents a press brought on public pages, seven drew the
+/// last of their words within 1.6 s of the first and one took 5.4 s
+/// (2026-12-23).
+const UNTIL_COMES_WITHIN: Duration = Duration::from_secs(5);
+/// How long a screen the judge saw no way on from is read again for more: the
+/// two seconds a window is given for a page to come ([`desk`]).
+const SCREEN_DRAWS_ON_WITHIN: Duration = Duration::from_secs(2);
+/// The rest between two readings of a screen that may still be drawing.
+const DRAWING_READ_AGAIN: Duration = Duration::from_millis(100);
+
 /// The seat a surface's judgments sit in, and whose ledger they are written
 /// to — the Jev use table's rows, never a name spelled here.
 #[must_use]
@@ -1647,7 +1658,7 @@ fn walk(
         };
         let judgment_ms = u64::try_from(judging.elapsed().as_millis()).unwrap_or(u64::MAX);
         let spent = judge.spent();
-        let waited_ms = retrying.as_ref().map(|retrying| retrying.waited_ms);
+        let waited_ms = retrying.as_ref().and_then(|retrying| retrying.waited_ms);
         // The row of a judge that was rate-limited, when the second reader's
         // answer goes on in its place below.
         let mut limited_said: Option<Value> = None;
@@ -1752,10 +1763,7 @@ fn walk(
                 // begun ahead is carried over it — it asked about a screen the
                 // wait may change.
                 ahead = None;
-                let held = entry.as_ref().and(field.as_deref()).and_then(|field| {
-                    let seen = before.as_ref()?;
-                    Some((field.to_string(), field_value_of(seen, field)?.to_string()))
-                });
+                let held = held_by(entry.as_ref().and(field.as_deref()), before.as_ref());
                 let left_before = world.left_ms();
                 let finished = world.pause(wait);
                 let left_after = world.left_ms();
@@ -1782,7 +1790,7 @@ fn walk(
                 just_entered = entry;
                 entry_field = field;
                 retry = Some(Retry {
-                    waited_ms: waited_for,
+                    waited_ms: Some(waited_for),
                     held,
                 });
                 attempt -= 1;
@@ -1838,11 +1846,20 @@ fn walk(
                 .expect("the screen this walk just looked at");
             note(&mut said, OBSERVED, observed_note(seen, &observed));
         }
+        // A judge that saw no way on may have been shown a screen still being
+        // drawn: once between two presses, one that goes on from it is put to
+        // the judge again as this same step.
+        let drawing = acting
+            && choice.chosen == Chosen::GiveUp
+            && matches!(at.why, Why::Goal { .. })
+            && !looked_again
+            && judge.permits_application()
+            && before.as_ref().is_some_and(|seen| draws_on(world, seen));
         // The screen moved past the last forked step: what the judgment says
         // of the new screen is that step's mark (t-6044) — a control to press
         // or a field to type into is the walk going on, `done` is the goal,
         // `give_up` is a dead end.
-        if fork.is_some() {
+        if fork.is_some() && !drawing {
             let next = match choice.chosen {
                 Chosen::Mark(_) | Chosen::Type(_) | Chosen::Submit => NextStep::MovedOn,
                 Chosen::Done => NextStep::Reached,
@@ -2057,6 +2074,18 @@ fn walk(
                 };
                 note(&mut said, walk_words::CHOSEN, json!(ended));
                 note(&mut said, "routeUse", json!(USE_FALLBACK));
+                if drawing {
+                    walked.rows.push(row(mode, at, attempt, said));
+                    looked_again = true;
+                    retry = Some(Retry {
+                        waited_ms: None,
+                        held: held_by(entry.as_ref().and(field.as_deref()), before.as_ref()),
+                    });
+                    just_entered = entry;
+                    entry_field = field;
+                    attempt -= 1;
+                    continue 'steps;
+                }
                 // Giving up is the judgment saying the presses so far led
                 // nowhere; `done` is it saying the opposite, which §4 leaves
                 // out of the agreement where nothing checked it, rather than
@@ -2068,8 +2097,19 @@ fn walk(
                     // The caller's own condition is asked before the
                     // judgment's word is taken: there, the walk got there;
                     // not there, the two disagree and the walk claims
-                    // neither the end nor a mark on its presses.
+                    // neither the end nor a mark on its presses. The page may
+                    // still be drawing the words, so they are given a while.
                     check_goal(world, &mut walked, &mut said);
+                    let comes_by = world.left_ms().saturating_sub(
+                        u64::try_from(UNTIL_COMES_WITHIN.as_millis()).unwrap_or(u64::MAX),
+                    );
+                    while acting
+                        && said.get(walk_words::RECHECK) == Some(&json!(false))
+                        && world.left_ms() > comes_by
+                        && world.pause(DRAWING_READ_AGAIN)
+                    {
+                        check_goal(world, &mut walked, &mut said);
+                    }
                     match said.get(walk_words::RECHECK).and_then(Value::as_bool) {
                         Some(true) => {}
                         Some(false) => {
@@ -2783,11 +2823,12 @@ fn field_value_of<'a>(seen: &'a Screen, identity: &str) -> Option<&'a str> {
         .filter(|value| !value.is_empty())
 }
 
-/// What an attempt that waited out its judge's rate limit hands the attempt
-/// that asks again (t-198466).
+/// What an attempt that waited out its judge's rate limit, or for a screen
+/// still being drawn, hands the attempt that asks again (t-198466).
 struct Retry {
-    /// How long the wait took, in milliseconds of the world's clock.
-    waited_ms: u64,
+    /// How long the wait for the rate limit took, in milliseconds of the
+    /// world's clock; `None` when no limit was waited for.
+    waited_ms: Option<u64>,
     /// The field a Return was pending for, and what it held when the wait
     /// began; `None` when no Return was pending, or the look read no value.
     held: Option<(String, String)>,
@@ -2801,6 +2842,34 @@ impl Retry {
             field_value_of(screen, field).is_some_and(|now| now == value)
         })
     }
+}
+
+/// The field a Return is pending for and what `seen` shows it holding.
+fn held_by(field: Option<&str>, seen: Option<&Screen>) -> Option<(String, String)> {
+    let field = field?;
+    Some((field.to_string(), field_value_of(seen?, field)?.to_string()))
+}
+
+/// Whether the screen goes on from `seen` and then stands, or is still going
+/// when [`SCREEN_DRAWS_ON_WITHIN`] is up. A stop, or a look that does not come,
+/// is no.
+fn draws_on(world: &mut dyn World, seen: &Screen) -> bool {
+    let within_ms = u64::try_from(SCREEN_DRAWS_ON_WITHIN.as_millis()).unwrap_or(u64::MAX);
+    let by = world.left_ms().saturating_sub(within_ms);
+    let mut last: Option<Screen> = None;
+    while world.left_ms() > by {
+        if !world.pause(DRAWING_READ_AGAIN) {
+            return false;
+        }
+        let Some(now) = world.look() else {
+            return false;
+        };
+        if !now.same_as(seen) && last.is_some_and(|last| last.same_as(&now)) {
+            return true;
+        }
+        last = Some(now);
+    }
+    last.is_some_and(|last| !last.same_as(seen))
 }
 
 /// How long a walk waits for a judge's rate limit, when it can: what the judge

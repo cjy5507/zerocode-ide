@@ -16,7 +16,7 @@ use serde_json::{Map, Value, json};
 use zerocode_core::computer_recipe::RecipeTool;
 use zerocode_core::computer_use::{ComputerMethod, parse_command, walk_words};
 use zerocode_core::jev::DESKTOP;
-use zerocode_core::screen_action::GIVE_UP;
+use zerocode_core::screen_action::{DONE, GIVE_UP};
 use zerocode_hookd::TeamAnswer;
 
 use super::chrome_tests::{Acme, QUERY, RESULTS, SUBMIT, Stage, acme_road};
@@ -595,6 +595,18 @@ fn a_look_after_a_links_press_is_of_the_page_it_leads_to() {
     assert!(world.press(link));
     let now = world.look().expect("the page it leads to");
     assert!(!was.same_as(&now), "{:?}", now.shows);
+}
+
+/// The judge may say `done` while the page is still drawing the words the walk
+/// was told to stop at: the walk reads on until they come.
+#[test]
+fn words_that_come_after_the_judge_says_done_end_the_walk_reached() {
+    let mut desk = Windows::new(usize::MAX, Comes::AnswersThePressLate(6));
+    let button = format!("mark:{}", desk.named.borrow().mark(BUTTON));
+    let (said, _) = walk(&mut desk, &["--background"], vec![button, DONE.to_string()]);
+    assert_eq!(said[walk_words::REACHED], true, "{said}");
+    assert_eq!(last_row(&said)[walk_words::CHOSEN], DONE, "{said}");
+    assert_eq!(desk.lines("click").count(), 1, "{said}");
 }
 
 /// The named window goes at every point it can: before the walk's first look,

@@ -4,6 +4,7 @@
 //! there sleeps — except the two at the end, which cross a real socket and the
 //! desk's real wait, the longest of them 5 ms.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use zerocode_core::screen_action::SUBMIT;
@@ -746,6 +747,34 @@ fn a_page_that_changed_during_the_wait_is_never_sent_a_return_through_the_old_pr
         assert_eq!(last[REASON], stopped_by, "{changed}: {last}");
         assert_eq!(last[walk_words::PRESSED], false, "{changed}");
         assert_ne!(walked.reached, Some(true), "{changed}");
+    }
+}
+
+/// A judge asked again of a page that was still being drawn is offered the
+/// Return its walk was about to send, while the field holds what was typed.
+#[test]
+fn a_return_is_offered_again_once_the_page_the_judge_gave_up_on_is_drawn() {
+    for (field, offers) in [
+        (TYPED, [false, true, true]),
+        ("something else", [false, true, false]),
+    ] {
+        let mut page = Catalog::new();
+        let mut drawn = catalog(WINDOW, DOCUMENT, field);
+        drawn.shows = vec!["Suggestions".to_string()];
+        page.after_wait = Some(drawn);
+        let give_up = ActionChoice {
+            chosen: Chosen::GiveUp,
+            probabilities: BTreeMap::new(),
+            confidence: 0.5,
+            guard: None,
+        };
+        let mut judge = FakeJudge::saying(vec![entry(1), Judged::Chose(give_up.into()), send(0.9)]);
+
+        let _ = run(Mode::On, true, &goal(5), &mut judge, &mut page);
+
+        assert_eq!(offered(&judge), offers, "{field}");
+        assert_eq!(page.submits, usize::from(offers[2]), "{field}");
+        assert_eq!(page.typed, [1], "{field}: typed once");
     }
 }
 
