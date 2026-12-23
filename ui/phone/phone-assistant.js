@@ -1548,6 +1548,21 @@ self.phoneAssistant = function phoneAssistant(context) {
     return panel;
   }
 
+  // The places an answer names, on the phone's own map.
+  function placesUnder(item, index) {
+    const send = async (body) => {
+      if (turns[index] !== item) return null;
+      const { status, value } = await request(endpoint, { key: binding.key, index, ...body });
+      return status === 200 ? value : null;
+    };
+    return self.phonePlaces(item.places.length, context, {
+      ask: async (size) => (await send({ action: "placeMap", ...size }))?.map,
+      open: async (how, place) => {
+        if (!await send({ action: "openPlace", how, place })) say("apps.error");
+      },
+    });
+  }
+
   // Explicit lookups keep the chat, any team draft and model context apart.
   function checkWeb() {
     const { key, scope } = binding;
@@ -1934,8 +1949,7 @@ self.phoneAssistant = function phoneAssistant(context) {
 
   function policy() {
     if (!binding.direct) return t("device.policy");
-    if (binding.automation == null) return t("device.defaults");
-    return t(automated() ? "device.toolsNote" : "device.off");
+    return t(automated() ? "device.toolsNote" : "device.grantBody");
   }
 
   // The phone's own screens for the soul and the memories: the page is told
@@ -5256,6 +5270,7 @@ self.phoneAssistant = function phoneAssistant(context) {
           message = node("article", "work-message", head, prose(node("div", "work-prose"), item.text));
         }
         attachComparison(message, item);
+        if (item.places?.length && self.phonePlaces) message.append(placesUnder(item, index));
       }
       if (!mine && Array.isArray(item.activities)) {
         const compacted = item.activities.includes(t("assistant.compacted"));
@@ -6174,8 +6189,8 @@ self.phoneAssistant = function phoneAssistant(context) {
 
   function startLive() {
     if (liveVoice || !canTalk() || pending || waiting || listening || spoken === "speaking" || text.trim()) return;
-    failure = "";
     liveVoice = true;
+    failure = "";
     void hear();
   }
 

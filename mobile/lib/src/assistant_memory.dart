@@ -4,8 +4,10 @@ import 'dart:math';
 
 import 'answer_choices.dart' show answerRules;
 import 'oauth_flow.dart' show DirectProvider;
+import 'places.dart' show keptPlaces;
 import 'protocol.dart' show maxAssistantTextBytes;
 import 'store.dart';
+import 'web_evidence.dart' show WebEvidence;
 
 /// A kept record as JSON; null when it is not JSON at all, so a damaged
 /// entry reads as an empty one.
@@ -474,8 +476,9 @@ class AssistantMemoryStore {
   });
 }
 
-/// One conversation as the phone keeps it: text only, never a photo or a
-/// provider's own blocks. Its system words are fixed by its first message,
+/// One conversation as the phone keeps it: its text, with the pages and the
+/// places an answer rests on, never a photo or a provider's own blocks. Its
+/// system words are fixed by its first message,
 /// so a later rename never changes what a provider cached for it. Only an
 /// update that changes how to answer writes them anew.
 class AssistantThread {
@@ -549,7 +552,8 @@ class AssistantThread {
     for (final entry in log.reversed) {
       if (entry['text'] case final String text when entry['role'] == 'user' || entry['role'] == 'assistant') {
         final cut = _cutBytes(text, maxAssistantTextBytes);
-        bytes += cut.bytes;
+        final under = {'sources': ?entry['sources'], 'places': ?entry['places']};
+        bytes += cut.bytes + (under.isEmpty ? 0 : utf8.encode(jsonEncode(under)).length);
         if (kept.length == AssistantThreadStore.maxEntries || kept.isNotEmpty && bytes > AssistantThreadStore.maxThreadBytes) {
           break;
         }
@@ -564,6 +568,7 @@ class AssistantThread {
           if (entry['imported'] == true) 'imported': true,
           if (entry['photo'] == true) 'photo': true,
           if (entry['cut'] == true) 'cut': true,
+          ...under,
         });
       }
     }
@@ -603,6 +608,8 @@ class AssistantThread {
               if (entry['imported'] == true) 'imported': true,
               if (entry['photo'] == true) 'photo': true,
               if (entry['cut'] == true) 'cut': true,
+              if (WebEvidence.kept(entry['sources']) case final sources when sources.isNotEmpty) 'sources': sources,
+              if (keptPlaces(entry['places']) case final places when places.isNotEmpty) 'places': places,
               if (entry['role'] == 'user' && entry['mentions'] is List)
                 'mentions': (entry['mentions'] as List).whereType<String>().take(DirectProvider.values.length).toList(),
             },

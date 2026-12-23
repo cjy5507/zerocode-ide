@@ -388,6 +388,16 @@ told to leave names, contacts and plans out of a search. The phone reads the
 pages itself. If neither service answers, the assistant says that the search
 did not work. It doesn't report that as "no results".
 
+### Places on a map
+
+On an iPhone with iOS 18 or later and **Phone access** on, the assistant can
+look for places with Apple Maps. This works with every sign-in except
+Google's. The places an answer names stand on a map under it. Tap a pin or a
+row for Apple's own card, with directions and what Apple knows of the place.
+Tap the phone button to call. The phone asks before it calls. Apple Maps gives
+the assistant no opening hours, prices or reviews, so it looks for those on
+the web. An answer from a team has no map.
+
 ### Open an answer link or a stock chart
 
 Tap an HTTPS link in an answer and check the destination before opening it.
@@ -897,6 +907,10 @@ simulator needs a signed application identity for Keychain access.
   excludes input fields, and opens an editable native preview.
 - A web search sends its terms to Exa or Parallel over HTTPS, without a key
   or an account. No other part of the conversation goes with them.
+- A place search sends its words, and the spot to look around, to Apple Maps.
+- A saved conversation keeps the links under its answers. Of a place on a map
+  it keeps only Apple's identifier. The phone asks Apple Maps for the rest
+  each time it draws the map after a restart.
 - WebView debugging is on in debug builds only.
 - A record the app cannot parse is erased. A store that fails to answer
   keeps the record, and the start screen offers "Try again" and "Forget this

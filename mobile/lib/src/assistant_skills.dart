@@ -282,7 +282,7 @@ const List<StarterSkill> mobileStarterSkills = [
     category: 'local',
     steps:
         '1. Call location_approx to read current coordinates.\n'
-        '2. Run web_search (or connected Exa MCP search) for nearby open places matching the request.\n'
+        '2. Run place_search around it, or web_search where that is not offered, for places matching the request.\n'
         '3. Summarize the top 3 places in 1-2 seconds with approximate distance, hours, and one-line highlight.\n'
         '4. Offer maps_navigate, app_open, or url_open for quick map navigation without slow screen automation unless explicitly requested.',
   ),

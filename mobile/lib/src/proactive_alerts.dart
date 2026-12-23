@@ -47,8 +47,8 @@ const osPermissionStatuses = {
 
 /// The app's own native calls for the assistant (AppDelegate.swift,
 /// MainActivity.kt), with no plugin: local notifications, Reminders, the
-/// share sheet, the battery and local storage. A call the platform does not
-/// answer is a refusal, never an error the model sees raw.
+/// share sheet, Apple Maps, the battery and local storage. A call the
+/// platform does not answer is a refusal, never an error the model sees raw.
 class AssistantNative {
   const AssistantNative([this._channel = const MethodChannel('zeroide/assistant_native')]);
 
@@ -233,6 +233,64 @@ class AssistantNative {
 
   Future<List<Map<String, Object>>?> searchContacts(String query) async =>
       validateContacts(await _call<Object?>('searchContacts', {'query': query}));
+
+  /// Up to ten places for [query] around [near], a name or "lat, long", from
+  /// Apple Maps. `near` is what the map took that name for, empty when it has
+  /// no such spot; null when it gave no answer, as before iOS 18 and on Android.
+  Future<({String near, List<Map<String, Object>> places})?> findPlaces(String query, String near) async {
+    final raw = await _call<Object?>('placeSearch', {'query': query, 'near': near});
+    if (raw is! Map || raw['places'] is! List) return null;
+    return (
+      near: _boundContactText(raw['near'], 200),
+      places: [
+        for (final one in (raw['places'] as List).whereType<Map>().take(10))
+          if ((_boundContactText(one['id'], 128), _boundContactText(one['name'], 120)) case (final id, final name)
+              when id.isNotEmpty && name.isNotEmpty)
+            {
+              'id': id,
+              'name': name,
+              if (one['distance_m'] case final int metres) 'distance_m': metres,
+              for (final (key, max) in const [('kind', 40), ('address', 200), ('phone', 40), ('url', 300)])
+                if (_boundContactText(one[key], max) case final text when text.isNotEmpty) key: text,
+            },
+      ],
+    );
+  }
+
+  /// A picture of the map around the places [ids] name, and each of them as
+  /// the card lists it: its number in [ids], its name and address, whether it
+  /// can be called, and where it stands on the picture.
+  Future<Map<String, Object>?> placeMap(
+    List<String> ids, {
+    required int width,
+    required int height,
+    required bool dark,
+  }) async {
+    final raw = await _call<Object?>('placeMap', {'ids': ids, 'width': width, 'height': height, 'dark': dark});
+    if (raw is! Map || raw['places'] is! List) return null;
+    final image = raw['image'];
+    if (image is! String || !isValidJpegBase64(image)) return null;
+    final places = [
+      for (final one in (raw['places'] as List).whereType<Map>())
+        if (one case {'place': final int place, 'x': final int x, 'y': final int y}
+            when place >= 0 && place < ids.length && _boundContactText(one['name'], 120).isNotEmpty)
+          {
+            'place': place,
+            'name': _boundContactText(one['name'], 120),
+            'address': _boundContactText(one['address'], 200),
+            'call': one['call'] == true,
+            'x': x,
+            'y': y,
+          },
+    ];
+    return places.isEmpty ? null : {'image': image, 'places': places};
+  }
+
+  /// Opens the places [ids] name: `card` is Apple's own card for one of
+  /// them, `call` its number, which the phone asks about first, and `maps`
+  /// the Maps app with all of them.
+  Future<bool> openPlaces(List<String> ids, String how) async =>
+      await _call<bool>('placeOpen', {'ids': ids, 'how': how}) ?? false;
 
   /// Reads an image from the system clipboard as a bounded JPEG base64 string,
   /// or returns null when absent or invalid.

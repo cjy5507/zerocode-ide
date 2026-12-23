@@ -56,5 +56,16 @@ class WebEvidence {
     return true;
   }
 
+  /// The sources of an answer read back from the phone's own record.
+  static List<Map<String, String>> kept(Object? rows) {
+    final evidence = WebEvidence();
+    if (rows is List) {
+      for (final row in rows.whereType<Map>()) {
+        evidence._record(row, read: row['kind'] == 'page');
+      }
+    }
+    return evidence.rows;
+  }
+
   static final _controls = RegExp(r'[\x00-\x1f\x7f-\x9f\u2028-\u202e\u2066-\u2069]');
 }

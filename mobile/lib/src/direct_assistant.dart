@@ -27,6 +27,7 @@ import 'openai_models.dart';
 import 'proactive_alerts.dart';
 import 'protocol.dart';
 import 'screen_task.dart';
+import 'places.dart';
 import 'web_evidence.dart';
 import 'words.dart';
 
@@ -174,8 +175,9 @@ class ToolResult {
 }
 
 /// One turn of the model's conversation: the person's words, the model's
-/// reply as the provider sent it (replayed unchanged, thinking blocks and
-/// signatures included), or the tools' results.
+/// reply as the provider sent it, or the tools' results. A reply goes back
+/// unchanged, its thinking only behind the same words
+/// ([DirectAssistantService._keepThinking]).
 class ChatTurn {
   const ChatTurn.user(this.text, {this.photo, this.teamLead, this.at})
     : role = 'user',
@@ -1390,6 +1392,7 @@ class DirectAssistantService extends ChangeNotifier {
     return changes.isEmpty ? null : (id: '${noted.at}.${changes.length}', changes: changes);
   }
   WebEvidence _evidence = WebEvidence();
+  FoundPlaces _found = FoundPlaces();
   bool _checkingWeb = false;
   String _skillIndex = '';
   String _miniAppSummary = '';
@@ -2602,6 +2605,10 @@ class DirectAssistantService extends ChangeNotifier {
         } on Exception {
           return _refuse('clipboard-unavailable');
         }
+      case 'placeMap':
+        return _placeMap(body);
+      case 'openPlace':
+        return _openPlace(body);
       case 'checkWeb':
         return _checkWeb(body);
       case 'storageOverview':
@@ -2841,6 +2848,7 @@ class DirectAssistantService extends ChangeNotifier {
     _photo = null;
     _styleChange = null;
     _evidence = WebEvidence();
+    _found = FoundPlaces();
     _history.clear();
     final sameOwner = _sameOwner(thread);
     // Older and foreign threads may contain private phone readouts.
@@ -3789,6 +3797,41 @@ class DirectAssistantService extends ChangeNotifier {
     return _ok(null, {'opened': true});
   }
 
+  /// The places under the answer [body] points at, null when it points at
+  /// anything else. The page names an answer and a number, never a place.
+  List<String>? _placesAt(Map<String, dynamic> body, Set<String> rest) {
+    final index = body['index'];
+    if (index is! int || index < 0 || index >= _log.length ||
+        body.keys.any((name) => !const {'action', 'key', 'index'}.contains(name) && !rest.contains(name))) {
+      return null;
+    }
+    return (_log[index]['places'] as List?)?.cast<String>();
+  }
+
+  Future<Reply> _placeMap(Map<String, dynamic> body) async {
+    final ids = _placesAt(body, const {'width', 'height', 'dark'});
+    final width = body['width'], height = body['height'], dark = body['dark'];
+    if (ids == null || width is! int || width < 1 || width > 1200 || height is! int || height < 1 || height > 1200 ||
+        dark is! bool) {
+      return _invalid;
+    }
+    if (!pageOpen()) return _refuse('assistant-unavailable');
+    final map = await _phone.native.placeMap(ids, width: width, height: height, dark: dark);
+    return map == null ? _refuse('map-unavailable') : _ok(null, {'map': map});
+  }
+
+  Future<Reply> _openPlace(Map<String, dynamic> body) async {
+    final ids = _placesAt(body, const {'place', 'how'});
+    final place = body['place'], how = body['how'];
+    if (ids == null || how is! String || !const {'card', 'call', 'maps'}.contains(how) ||
+        (how == 'maps' ? place != null : place is! int || place < 0 || place >= ids.length)) {
+      return _invalid;
+    }
+    if (!pageOpen()) return _refuse('assistant-unavailable');
+    final opened = await _phone.native.openPlaces(how == 'maps' ? ids : [ids[place as int]], how);
+    return opened ? _ok(null) : _refuse('map-unavailable');
+  }
+
   String? _storageRefusal() {
     final provider = _agent;
     if (provider == null || !_credentials.containsKey(provider)) return 'assistant-unavailable';
@@ -4233,6 +4276,7 @@ class DirectAssistantService extends ChangeNotifier {
       _invalidateAppAccess();
       _styleChange = null;
       _evidence = WebEvidence();
+      _found = FoundPlaces();
     }
     _key = _token();
     // Turn 1 fixes the conversation's words; it joins the kept list.
@@ -4662,9 +4706,9 @@ class DirectAssistantService extends ChangeNotifier {
     }
     _thread.rememberContext(summary, boundary);
     _brief = _thread.brief;
-    _ahead = null;
     _history.removeRange(0, cut);
     _compacting = false;
+    _ahead = null;
     _summarized = _brief.isNotEmpty;
     _persist();
     _bump();
@@ -4879,7 +4923,7 @@ class DirectAssistantService extends ChangeNotifier {
               !_log[team.turn].containsKey('mentions');
           // The team search switch governs web retrieval through lookup.
           final offered = planning && device != null && pageOpen()
-              ? tools.offered().where((s) => s.wire != 'web_search' && s.wire != 'web_fetch').toList()
+              ? tools.offered().where((s) => !const {'web_search', 'web_fetch', 'place_search'}.contains(s.wire)).toList()
               : const <ToolSpec>[];
           final appTools = offered.any((spec) => spec.wire == 'app_open');
           final reply = await _ask(
@@ -4910,10 +4954,10 @@ class DirectAssistantService extends ChangeNotifier {
             _team = null;
             _log[team.turn].remove('teamLead');
             _history.last = ChatTurn.user(words);
-            // Its thinking came after the planner's words.
-            _ahead = null;
             _steps = 1;
             await _acceptReply(run, reply);
+            // Its thinking came after the planner's words.
+            _ahead = null;
           }
           return '';
         },
@@ -4964,13 +5008,14 @@ class DirectAssistantService extends ChangeNotifier {
     _bump();
   }
 
-  void _recordAnswer(String text, {List<Object?> sources = const []}) {
+  void _recordAnswer(String text, {List<Object?> sources = const [], List<String> places = const []}) {
     _log.add({
       'role': 'assistant',
       'text': text,
       'at': _now,
       'via': ?_guest?.id,
       if (sources.isNotEmpty) 'sources': sources,
+      if (places.isNotEmpty) 'places': places,
     });
   }
 
@@ -5043,12 +5088,16 @@ class DirectAssistantService extends ChangeNotifier {
       _history.add(ChatTurn.assistant(reply.text, reply.calls, reply.raw));
     }
     _live = '';
+    final done = reply.calls.isEmpty || !reply.runTools;
     if (reply.text.trim().isNotEmpty) {
-      _recordAnswer(reply.text.trim(), sources: reply.calls.isEmpty || !reply.runTools ? _evidence.rows : const []);
+      _recordAnswer(
+        reply.text.trim(),
+        sources: done ? _evidence.rows : const [],
+        places: done ? _found.namedIn(reply.text) : const [],
+      );
     }
     _queue = [...reply.calls];
     _results = [];
-    final done = _queue.isEmpty || !reply.runTools;
     // What it says before its tools ran is not yet the answer.
     if (_log.last['role'] == 'assistant') done ? _log.last.remove('cut') : _log.last['cut'] = true;
     if (done) {
@@ -5181,6 +5230,7 @@ class DirectAssistantService extends ChangeNotifier {
           accessEpoch == _appAccessEpoch && pageOpen() && tools.isOn(spec)) {
         _evidence.add(output.text, read: spec.wire == 'web_fetch');
       }
+      _found.addAll(output.places ?? const {});
       if (spec.wire == 'skill_save' || spec.wire == 'skill_install' || spec.wire == 'skill_delete') {
         await _refreshSkillCache();
         notifyListeners();

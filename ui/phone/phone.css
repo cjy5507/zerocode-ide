@@ -1509,6 +1509,8 @@ body.work-mode:is([data-view="assistant"], [data-view="settings"]) #phone-list-e
   padding-inline: var(--space-3);
   font: var(--type-heading-14);
 }
+/* The work's edge is clear of code. A conversation has its buttons there. */
+.work-private .work-new { inset-inline: 0; width: fit-content; margin-inline: auto; }
 /* 16px: iOS zooms the page into a field set smaller. */
 .work-entry, .work-editor {
   min-height: var(--work-hit);

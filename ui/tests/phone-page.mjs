@@ -415,6 +415,7 @@ const installedFiles = {
   "/phone-home.css": ["phone/phone-home.css", "text/css"],
   "/phone-home.js": ["phone/phone-home.js", "text/javascript"],
   "/phone-comparison.js": ["phone/phone-comparison.js", "text/javascript"],
+  "/phone-places.js": ["phone/phone-places.js", "text/javascript"],
   ...FILES,
 };
 async function installedIndex() {
@@ -6257,6 +6258,107 @@ export async function testPhonePage(browser, ok) {
         ok("and so does leaving the conversation", await shown() === "" && !phone.faults.length, `${await shown()} ${phone.faults.join("\n")}`);
     });
 
+    await scene(ok, "the places an answer names stand on a map under it, and a press names only a number", async () => {
+      const phone = await appPhone(browser, { bundle, viewport: { width: 320, height: 660 }, colorScheme: "dark" });
+      const { page, answer, sent } = phone;
+      const agent = { id: "direct:gemini", name: "Gemini" };
+      const assistant = { direct: true, key: "map", scope: "conversation", automation: true, agent: agent.id, providers: [agent] };
+      const endpoint = "/api/assistant";
+      const image = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQH/wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AVN//2Q==";
+      const map = { image, places: [
+        { place: 0, name: "다온", address: "예시로 1", call: false, x: 80, y: 40 },
+        { place: 2, name: "아주 긴 이름을 가진 예시 식당 본점", address: "예시로 3", call: true, x: 200, y: 90 }] };
+      const asked = async (action) => (await sent()).filter((m) => m.body?.action === action).map((m) => m.body);
+      const frame = page.locator("answer-places");
+      try {
+        await answer("/api/status", 200, { name: "PC" });
+        await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, standalone: true, assistant });
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
+        await answer(endpoint, 200, { ...assistant, page: { next: 2, status: "idle", live: "", events: [
+          { role: "user", text: "근처 중식당" },
+          { role: "assistant", text: "**다온**이 가깝습니다.", places: ["I1", "I2", "I3"] }] } });
+        await frame.waitFor();
+        const room = (await frame.boundingBox()).height;
+        await answer(endpoint, 200, { ...assistant, map });
+        await frame.locator("img").waitFor();
+        const [size] = await asked("placeMap");
+        const pins = await frame.locator(".work-places-pin").evaluateAll((all) => all.map((pin) => [pin.style.left, pin.style.top]));
+        ok("the picture is asked for at the size it shows, in the page's theme, with each pin where the phone put it",
+          size.index === 1 && size.dark === true && size.width === await frame.evaluate((el) => el.clientWidth) &&
+          size.height === Math.round(size.width / 2) && !("places" in size) &&
+          Math.abs(parseFloat(pins[0][0]) - 80 / size.width * 100) < .01 &&
+          Math.abs(parseFloat(pins[1][1]) - 90 / size.height * 100) < .01,
+          JSON.stringify({ size, pins }));
+        const rows = await frame.locator(".work-places-row").allInnerTexts();
+        ok("a place that is gone leaves the list, and the rest are numbered as they stand",
+          rows.length === 2 && rows[0].startsWith("1") && rows[1].startsWith("2") && (await frame.boundingBox()).height <= room,
+          JSON.stringify(rows));
+        ok("a long name is cut in its row, and every target is a finger wide",
+          await frame.evaluate((el) => el.scrollWidth <= el.clientWidth) &&
+          await frame.locator("button").evaluateAll((all) => all.every((one) => {
+            const box = one.getBoundingClientRect();
+            return box.width >= 44 && box.height >= 44;
+          })));
+        await page.locator(".work-private .work-log").evaluate((log) => { log.scrollTop = 0; });
+        const down = await page.locator(".work-private .work-new").boundingBox();
+        const call = await frame.locator(".work-places-row .work-icon").boundingBox();
+        ok("the way down stands clear of the call buttons", down.x + down.width <= call.x, JSON.stringify({ down, call }));
+        const pin = frame.locator(".work-places-pin").first();
+        const centre = () => pin.evaluate((el) => {
+          for (const one of el.getAnimations()) one.finish();
+          const box = el.getBoundingClientRect();
+          return [box.x + box.width / 2, box.y + box.height / 2].map(Math.round).join();
+        });
+        const rest = await centre();
+        await pin.hover();
+        await page.mouse.down();
+        ok("a pressed pin stays under the finger",
+          await pin.evaluate((el) => el.matches(":active")) && await centre() === rest, `${rest} ${await centre()}`);
+        await page.mouse.move(0, 0);
+        await page.mouse.up();
+        await frame.getByRole("button", { name: await said(page, "places.call", { name: map.places[1].name }) }).click();
+        await answer(endpoint, 200, assistant);
+        await frame.locator(".work-places-open").first().click();
+        await answer(endpoint, 200, assistant);
+        await frame.getByRole("button", { name: await said(page, "places.all") }).click();
+        await answer(endpoint, 200, assistant);
+        ok("a call, a card and the Maps app each go out as a number under an answer",
+          JSON.stringify(await asked("openPlace")) === JSON.stringify([
+            { key: "map", index: 1, action: "openPlace", how: "call", place: 2 },
+            { key: "map", index: 1, action: "openPlace", how: "card", place: 0 },
+            { key: "map", index: 1, action: "openPlace", how: "maps" }]), JSON.stringify(await asked("openPlace")));
+        await page.emulateMedia({ colorScheme: "light" });
+        await page.waitForFunction(() => window.__sent.filter((m) => m.body?.action === "placeMap").length === 2);
+        await answer(endpoint, 409, { error: "map-unavailable" });
+        ok("the other theme asks for its own picture, and keeps the one on show when none comes",
+          (await asked("placeMap"))[1].dark === false && await frame.locator("img").count() === 1 && !phone.faults.length,
+          phone.faults.join("\n"));
+      } finally { await phone.close(); }
+    });
+
+    await scene(ok, "a map that cannot be drawn says so and is asked for again", async () => {
+      const phone = await appPhone(browser, { bundle });
+      const { page, answer } = phone;
+      const agent = { id: "direct:gemini", name: "Gemini" };
+      const assistant = { direct: true, key: "map", scope: "conversation", automation: true, agent: agent.id, providers: [agent] };
+      const endpoint = "/api/assistant";
+      const frame = page.locator("answer-places");
+      try {
+        await answer("/api/status", 200, { name: "PC" });
+        await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, standalone: true, assistant });
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
+        await answer(endpoint, 200, { ...assistant, page: { next: 1, status: "idle", live: "",
+          events: [{ role: "assistant", text: "**다온**이 가깝습니다.", places: ["I1"] }] } });
+        await answer(endpoint, 409, { error: "map-unavailable" });
+        await frame.getByText(await said(page, "places.failed")).waitFor();
+        await frame.getByRole("button", { name: await said(page, "places.retry") }).click();
+        await answer(endpoint, 409, { error: "map-unavailable" });
+        ok("a map that did not come offers another try, as often as needed",
+          await frame.getByRole("button", { name: await said(page, "places.retry") }).isVisible() && !phone.faults.length,
+          phone.faults.join("\n"));
+      } finally { await phone.close(); }
+    });
+
     await scene(ok, "removing a photo brings live voice back at once, and an emoji at a cut is never split", async () => {
       const phone = await oneAction({ next: 1, status: "idle", skipped: false, live: "", events: [
         { role: "assistant", text: `${"가".repeat(44)}😀${"나".repeat(20)}` }] });
@@ -8631,6 +8733,8 @@ export async function testPhonePage(browser, ok) {
         const toggle = page.locator("dialog.work-sheet [role='switch']");
         ok("assistant phone access opens the existing consent sheet without granting on open",
           await toggle.isVisible() && await toggle.getAttribute("aria-checked") === "true");
+        // It comes up under the finger, where a tap this soon is a double tap.
+        await page.clock.runFor(300);
         await toggle.click();
         await answer(endpoint, 200, { ...direct, key: "m1", automation: false, tools: mobileTools() });
         await page.keyboard.press("Escape");

@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io' show Platform;
 
 import 'package:flutter/foundation.dart';
 
@@ -114,12 +115,13 @@ class ToolUnavailableError implements Exception {
   String toString() => detail;
 }
 
-/// What a tool says back to the model, with an optional photo it saw and
-/// optional local-only storage figures kept on this phone's screen.
-typedef ToolOutput = ({String text, String? photo, Map<String, int>? storage});
+/// What a tool says back to the model, with an optional photo it saw,
+/// optional local-only storage figures kept on this phone's screen, and the
+/// places it found, each name by its identifier, for the map under the answer.
+typedef ToolOutput = ({String text, String? photo, Map<String, int>? storage, Map<String, String>? places});
 
-ToolOutput say(String text, {String? photo, Map<String, int>? storage}) =>
-    (text: text, photo: photo, storage: storage);
+ToolOutput say(String text, {String? photo, Map<String, int>? storage, Map<String, String>? places}) =>
+    (text: text, photo: photo, storage: storage, places: places);
 
 /// What the person sees on a confirmation card before the tool runs: the
 /// exact target, a name beside it, the detail it carries, and what the run
@@ -347,6 +349,12 @@ class ToolSession {
 
 bool _always(ToolSession _) => true;
 bool _iosOnly(ToolSession session) => session.ios;
+
+/// Apple's maps name their places for an app from iOS 18 on. A version that
+/// cannot be read counts as new enough: the search itself says so if it is not.
+bool _appleMaps(ToolSession session) => session.ios && _iosVersion >= 18 && !session.localResults;
+final _iosVersion =
+    int.tryParse(RegExp(r'\d+').stringMatch(Platform.isIOS ? Platform.operatingSystemVersion : '') ?? '') ?? 18;
 bool _mobileOnly(ToolSession session) =>
     session.platform == TargetPlatform.iOS || session.platform == TargetPlatform.android;
 bool _mailbox(ToolSession session) => session.mailConnected;
@@ -904,6 +912,44 @@ Future<ToolOutput> _search(Map<String, dynamic> args, ToolRuntime rt, ToolCard? 
   }
   return say(found);
 }
+
+Future<ToolOutput> _places(Map<String, dynamic> args, ToolRuntime rt, ToolCard? _) async {
+  final asked = args['near'] as String;
+  final found = await rt.phone.native.findPlaces(args['query'] as String, asked);
+  if (found == null) {
+    throw const ToolUnavailableError(
+      'Apple Maps did not answer. That does not mean there is no such place. Look for it on the web instead.',
+    );
+  }
+  final (:near, :places) = found;
+  if (near.isEmpty) {
+    throw ToolInputError('The map has no "$asked". Name a station or a landmark close to it.', plain: true);
+  }
+  if (places.isEmpty) {
+    return say(
+      'Nothing by those words within about 5 km of $near. Try one shorter, everyday word for the kind of place, '
+      'in the local language, or look on the web.',
+    );
+  }
+  // Two by one name are told apart by how far they are.
+  final names = [for (final place in places) place['name']! as String];
+  for (final (i, place) in places.indexed) {
+    final name = names[i];
+    if (names.where((one) => one == name).length > 1) place['name'] = '$name (${place['distance_m']} m)';
+  }
+  return say(
+    jsonEncode({
+      'near': near,
+      if (places.every((place) => (place['distance_m'] as int? ?? 0) > _walk))
+        'note': 'None is within walking distance. One shorter, everyday word for the kind of place may find nearer ones.',
+      'places': [for (final place in places) {...place}..remove('id')],
+    }),
+    places: {for (final place in places) place['id']! as String: place['name']! as String},
+  );
+}
+
+/// How far, in metres, the first and nearest look around a spot reaches.
+const _walk = 1500;
 
 ToolOutput _location(Object? value, ToolRuntime _) => say('Approximate location: $value');
 
@@ -1769,6 +1815,33 @@ final assistantTools = <ToolSpec>[
       ToolParam('query', 'What to find, in the language its pages are written in. One thing at a time.', maxLength: 200),
     ],
     run: _search,
+  ),
+  const ToolSpec(
+    wire: 'place_search',
+    group: ToolGroup.comms,
+    tier: 1,
+    checkAvailable: _appleMaps,
+    description:
+        'Finds real places around a spot with Apple Maps: name, kind, address, distance, phone and website. '
+        'Use it whenever the person looks for somewhere to go. It knows no opening hours, prices or reviews: '
+        'look those up on the web before you recommend one. The places found for this question that your answer '
+        'calls by these exact names are shown under it on a map, with their address and buttons to call and to '
+        'get there, so leave those out.',
+    params: [
+      ToolParam(
+        'query',
+        'The shortest everyday word for the kind of place, in the language spoken there (중식 and not 중식당, 약국, '
+        'sushi), or a name.',
+        maxLength: 80,
+      ),
+      ToolParam(
+        'near',
+        'A station or landmark (홍대입구역 and not 홍대), an address, or "latitude, longitude". The result says where '
+        'the map found it: ask again if that is another town.',
+        maxLength: 120,
+      ),
+    ],
+    run: _places,
   ),
   // The device and notes.
   ToolSpec(
