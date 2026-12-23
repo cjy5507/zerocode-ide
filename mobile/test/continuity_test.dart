@@ -228,7 +228,8 @@ void main() {
         final direct = await talkedALot();
         for (final count in [null, '3', 0, 2, 4]) {
           final reply = await direct.apply({'action': 'clearThreads', 'key': direct.key, 'count': count});
-          expect((reply.status, reply.value), (409, {'error': 'threads-changed'}), reason: '$count');
+          expect(reply.status, 409, reason: '$count');
+          expect(reply.value, {'error': 'threads-changed'}, reason: '$count');
         }
         expect(await listed(direct), hasLength(3));
       });
@@ -239,7 +240,8 @@ void main() {
         vault.failWrite = true;
         final reply = await direct.apply({'action': 'clearThreads', 'key': direct.key, 'count': 3});
         vault.failWrite = false;
-        expect((reply.status, reply.value), (409, {'error': 'storage-unavailable'}));
+        expect(reply.status, 409);
+        expect(reply.value, {'error': 'storage-unavailable'});
         expect(await listed(direct), hasLength(3));
         expect(direct.describe()['scope'], scope);
         expect(await shown(direct), ['Third', 'Three.']);

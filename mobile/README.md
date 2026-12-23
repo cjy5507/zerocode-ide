@@ -120,7 +120,9 @@ the file after two missed updates.
   shows what the chat began with, what you asked last and when. A chat with
   another account names its AI and goes on with it. Once that account is
   signed out, or its key was changed, the row names no AI: you can read the
-  chat, and your next question in it goes to the account in use.
+  chat, and your next question in it goes to the account in use. **Delete all
+  chats** under the rows says how many go and asks first: it cannot be undone.
+  What the assistant remembers stays.
 - A question that got no answer, or only part of one, stays in the chat with
   **Send again** under it, also after you close the app. The app never sends
   it by itself. What the assistant already did for that question, such as

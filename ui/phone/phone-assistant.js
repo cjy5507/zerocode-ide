@@ -4768,7 +4768,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       return value;
     }
     if (status !== 200 || !value?.key) {
-      failure = "assistant.changed";
+      failure = body.action === "clearThreads" ? "assistant.clearFailed" : "assistant.changed";
       paintInput();
       void refresh();
       return null;
@@ -4800,6 +4800,8 @@ self.phoneAssistant = function phoneAssistant(context) {
   }
 
   function fillThreads(list, rows) {
+    list.parentElement.querySelector(".work-clear")?.remove();
+    if (rows.length) list.after(button("work-link work-clear", t("assistant.clearThreads"), () => askClear(rows.length), "trash"));
     if (!rows.length) return list.replaceChildren(empty(t("assistant.noThreads")));
     list.replaceChildren(...rows.map((row) => {
       const ai = binding.providers?.find((one) => one.id === row.agent);
@@ -4834,6 +4836,20 @@ self.phoneAssistant = function phoneAssistant(context) {
       (next ?? list.closest("dialog")?.querySelector("button"))?.focus();
     }
     undoBar(row);
+  }
+
+  // Nothing brings these back: the person first reads how many go.
+  function askClear(count) {
+    if (pending) return;
+    sheet(t("assistant.clearQuestion", { count }), node("p", "work-sub", t("assistant.clearHelp")),
+      button("work-primary work-halt", t("assistant.clearConfirm"), once(async () => {
+        if (pending) return;
+        haptic?.("light");
+        // The history shows what is left: nothing.
+        if (await threadAction({ action: "clearThreads", count })) await threads();
+        else dismiss();
+      }), "trash"),
+      button("work-choice", t("tool.cancel"), threads, "close"));
   }
 
   // Over an open sheet the bar lives in it, where a press reaches it; when

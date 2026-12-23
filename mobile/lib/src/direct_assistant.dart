@@ -2665,6 +2665,8 @@ class DirectAssistantService extends ChangeNotifier {
         return _deleteThread(body['id']);
       case 'restoreThread':
         return _restoreThread(body['id']);
+      case 'clearThreads':
+        return _clearThreads(body['count']);
     }
     return _invalid;
   }
@@ -2748,6 +2750,22 @@ class DirectAssistantService extends ChangeNotifier {
       _keepOpen();
     }
     _persist();
+    return _ok(null, {'threads': _threadList()});
+  }
+
+  /// Deletes every conversation for good, the open one and the one an undo
+  /// could bring back too; the notes are not touched. [count] is how many the
+  /// person was told: with any other number, or no way to save, nothing goes.
+  Future<Reply> _clearThreads(Object? count) async {
+    final kept = [..._book.threads];
+    if (kept.isEmpty || count != kept.length) return _refuse('threads-changed');
+    _book.threads.clear();
+    if (!(await _threads?.save(_book) ?? true)) {
+      _book.threads.addAll(kept);
+      return _refuse('storage-unavailable');
+    }
+    _deleted = null;
+    _begin(_blank());
     return _ok(null, {'threads': _threadList()});
   }
 
