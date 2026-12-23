@@ -81,7 +81,7 @@ pub(crate) struct SkillOutput {
     pub(crate) args: Option<String>,
     pub(crate) description: Option<String>,
     /// Which trusted source the skill was loaded from (`project-zo`,
-    /// `global-zo`, `claude-user`/`claude-plugin`, `codex-user`/`codex-plugin`).
+    /// `global-zo` or `common`).
     /// Additive — the input schema and every prior output field are unchanged.
     pub(crate) origin: String,
     pub(crate) prompt: String,
@@ -175,7 +175,7 @@ pub(crate) struct SkillReviewOutput {
 // --- Execution ---
 
 pub(crate) fn execute_skill(input: SkillInput) -> Result<SkillOutput, ToolError> {
-    // A `current_dir` failure still resolves global Zo and provider skills,
+    // A `current_dir` failure still resolves global Zo and common skills,
     // which do not depend on the working directory.
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     execute_skill_at(input, &cwd)

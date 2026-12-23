@@ -2777,7 +2777,6 @@ mod oauth_refresh_tests {
             "CLAUDE_CONFIG_DIR",
             Some(managed_home.to_str().expect("utf8 managed home")),
         );
-        let _legacy_claude_home = crate::support::EnvVarGuard::set("ZO_CLAUDE_HOME", Some(""));
         let _disable_keychain =
             crate::support::EnvVarGuard::set("ZO_DISABLE_KEYCHAIN", Some("1"));
         let _api_key = crate::support::EnvVarGuard::set("ANTHROPIC_API_KEY", None);
@@ -2829,7 +2828,6 @@ mod oauth_refresh_tests {
         // longer be changed from outside — the whole reason the reload carries
         // values rather than a bare "reload yourself".
         let _launched_with = crate::support::EnvVarGuard::set("CLAUDE_CONFIG_DIR", Some(""));
-        let _legacy_claude_home = crate::support::EnvVarGuard::set("ZO_CLAUDE_HOME", Some(""));
         let _disable_keychain =
             crate::support::EnvVarGuard::set("ZO_DISABLE_KEYCHAIN", Some("1"));
         let _api_key = crate::support::EnvVarGuard::set("ANTHROPIC_API_KEY", None);
@@ -3027,7 +3025,6 @@ mod oauth_refresh_tests {
             "CLAUDE_CONFIG_DIR",
             Some(managed_home.to_str().expect("utf8 managed home")),
         );
-        let _legacy_claude_home = crate::support::EnvVarGuard::set("ZO_CLAUDE_HOME", Some(""));
         let _disable_keychain = crate::support::EnvVarGuard::set("ZO_DISABLE_KEYCHAIN", Some("1"));
         let _no_discovery = crate::support::EnvVarGuard::set("ZO_DISABLE_MODEL_DISCOVERY", Some("1"));
         let _api_key = crate::support::EnvVarGuard::set("ANTHROPIC_API_KEY", None);

@@ -922,8 +922,6 @@ fn prompt_input_for_a_new_session_leaves_no_files_in_home_across_success_failure
             .env("ZO_DISABLE_MODEL_DISCOVERY", "1")
             .env("ZO_DISABLE_KEYCHAIN", "1")
             .env("ZO_DISABLE_EXTERNAL_CREDENTIALS", "1")
-            .env("ZO_CLAUDE_HOME", "")
-            .env("ZO_CODEX_HOME", "")
             .env("NO_COLOR", "1")
             .env(api::CUSTOM_PROVIDERS_ENV, &providers)
             .stdin(Stdio::null())

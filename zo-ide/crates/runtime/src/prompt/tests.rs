@@ -45,7 +45,7 @@ fn own_root() -> Option<PathBuf> {
 }
 
 /// The homes a skill test points away from the person's own, so none of their
-/// global or provider skills reaches the index.
+/// global or common skills reaches the index.
 fn no_global_homes(root: &Path) -> Vec<(&'static str, PathBuf)> {
     vec![
         ("HOME", root.join("home")),

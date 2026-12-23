@@ -207,7 +207,7 @@ Antigravity는 ZeroCode 설정에서 선택한 계정으로 공식 `agy`를 실�
 Antigravity가 대화와 도구 실행을 담당하며 외부 모델 호출, 이미지 입력, 도구 제한 목록이 필요한 경우에는
 Gemini API 키와 모델 카탈로그의 `api-key` 경로를 사용한다.
 
-실행 중인 `zo`를 제자리에서 덮어쓰지 않는다(코드 서명 무효화). 헤르메틱 시험은 `ZO_CLAUDE_HOME`/`ZO_CODEX_HOME`을 빈 값으로 핀한다.
+실행 중인 `zo`를 제자리에서 덮어쓰지 않는다(코드 서명 무효화).
 
 ## 규율
 - ratatui/crossterm raw-mode 계열 의존을 추가하지 않는다(자체 painter).

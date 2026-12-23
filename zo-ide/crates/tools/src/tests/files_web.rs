@@ -1316,68 +1316,7 @@ fn skill_review_discards_proposed_skill_cleanly() {
     cleanup_temp_cwd(&cwd, "cleanup temp cwd");
 }
 
-// --- Provider skill catalog (enabled Claude/Codex bundled skills) ---
-
-/// RAII env var override restored on drop, so a provider-catalog test never
-/// leaks a home override into the shared test process (and never inspects the
-/// developer's real `~/.claude` / `~/.codex`).
-struct EnvVarGuard {
-    key: &'static str,
-    previous: Option<std::ffi::OsString>,
-}
-
-impl EnvVarGuard {
-    fn set(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
-        let previous = std::env::var_os(key);
-        std::env::set_var(key, value);
-        Self { key, previous }
-    }
-}
-
-impl Drop for EnvVarGuard {
-    fn drop(&mut self) {
-        match &self.previous {
-            Some(value) => std::env::set_var(self.key, value),
-            None => std::env::remove_var(self.key),
-        }
-    }
-}
-
-/// Point every home-resolution env var at hermetic temp roots so the catalog
-/// only ever sees the fixture, never the developer's real home. Returns the
-/// guards (drop-restores) plus the two provider home roots.
-fn isolated_provider_homes(root: &std::path::Path) -> (Vec<EnvVarGuard>, PathBuf, PathBuf) {
-    let claude_home = root.join("claude-home");
-    let codex_home = root.join("codex-home");
-    let guards = vec![
-        EnvVarGuard::set("HOME", root.join("home")),
-        EnvVarGuard::set("ZO_CONFIG_HOME", root.join("zo-config-missing")),
-        EnvVarGuard::set("ZO_HOME", root.join("zo-home-missing")),
-        EnvVarGuard::set("ZO_CLAUDE_HOME", &claude_home),
-        EnvVarGuard::set("ZO_CODEX_HOME", &codex_home),
-        // Borrowed provider catalogs are off by default
-        // (`runtime::skill_sources::PROVIDER_SKILLS_ENV`). Every caller of this
-        // helper exists to exercise that path, so turning it on belongs here
-        // rather than repeated in each test — and a test that forgets it would
-        // read as "the provider skill was rejected" when it was never scanned.
-        EnvVarGuard::set(runtime::skill_sources::PROVIDER_SKILLS_ENV, "1"),
-    ];
-    (guards, claude_home, codex_home)
-}
-
-/// `plugins/installed_plugins.json` naming each plugin's `installPath`, built
-/// by `serde_json` so a Windows path's `\` is escaped: a `format!` of
-/// `display()` wrote a Windows path unescaped, `C:\Users` read as the
-/// invalid escape `\U`, and the file did not parse.
-fn installed_plugins_json(plugins: &[(&str, &std::path::Path)]) -> String {
-    serde_json::Value::Object(
-        plugins
-            .iter()
-            .map(|(id, path)| ((*id).to_string(), json!({ "installPath": path })))
-            .collect(),
-    )
-    .to_string()
-}
+// --- The common store, switched on by the window's terminals ---
 
 fn write_skill_file(dir: &std::path::Path, name: &str, body: &str) {
     fs::create_dir_all(dir).expect("skill dir should exist");
@@ -1389,247 +1328,38 @@ fn write_skill_file(dir: &std::path::Path, name: &str, body: &str) {
 }
 
 #[test]
-fn skill_catalog_discovers_enabled_claude_plugin_skill() {
-    let _guard = env_lock()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let root = temp_path("skill-catalog-claude");
+fn a_common_store_skill_loads_and_a_project_skill_keeps_a_shared_name() {
+    let root = temp_path("skill-common-store");
     let cwd = root.join("project");
     fs::create_dir_all(&cwd).expect("cwd should exist");
-    let (_env, claude_home, _codex_home) = isolated_provider_homes(&root);
+    let home = root.join("home");
+    let _env = EnvGuard::set(zerocode_core::library::ZO_COMMON_SKILLS_ENV, "1")
+        .set_also("HOME", &home)
+        .set_also("ZO_CONFIG_HOME", root.join("zo-config-missing"))
+        .set_also("ZO_HOME", root.join("zo-home-missing"));
 
-    let install_path = claude_home.join("cache").join("acme");
-    fs::create_dir_all(claude_home.join("plugins")).expect("plugins dir");
-    fs::write(
-        claude_home.join("settings.json"),
-        r#"{"enabledPlugins": {"acme@marketplace": true}}"#,
-    )
-    .expect("settings.json");
-    fs::write(
-        claude_home.join("plugins").join("installed_plugins.json"),
-        installed_plugins_json(&[("acme@marketplace", install_path.as_path())]),
-    )
-    .expect("installed_plugins.json");
-    write_skill_file(
-        &install_path.join("skills").join("claude-helper"),
-        "claude-helper",
-        "CLAUDE PLUGIN BODY",
-    );
-
-    let original_cwd = std::env::current_dir().expect("cwd");
-    std::env::set_current_dir(&cwd).expect("enter temp cwd");
-
-    let result = run_tool_isolated("Skill", &json!({ "skill": "claude-helper" }))
-        .expect("enabled Claude plugin skill should load");
-    let output: serde_json::Value = serde_json::from_str(&result).expect("valid json");
-    assert!(std::path::Path::new(output["path"].as_str().expect("path"))
-        .ends_with("claude-helper/SKILL.md"));
-    assert!(output["prompt"]
-        .as_str()
-        .expect("prompt")
-        .contains("CLAUDE PLUGIN BODY"));
-    assert!(output["origin"]
-        .as_str()
-        .expect("origin field must be present")
-        .contains("claude"));
-
-    std::env::set_current_dir(original_cwd).expect("restore cwd");
-    cleanup_temp_cwd(&root, "temp root should clean up");
-}
-
-#[test]
-fn skill_catalog_discovers_enabled_codex_plugin_skill() {
-    let _guard = env_lock()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let root = temp_path("skill-catalog-codex");
-    let cwd = root.join("project");
-    fs::create_dir_all(&cwd).expect("cwd should exist");
-    let (_env, _claude_home, codex_home) = isolated_provider_homes(&root);
-
-    fs::create_dir_all(&codex_home).expect("codex home");
-    fs::write(
-        codex_home.join("config.toml"),
-        "[plugins.\"beta\"]\nenabled = true\n",
-    )
-    .expect("config.toml");
-    write_skill_file(
-        &codex_home
-            .join("plugins")
-            .join("beta")
-            .join("skills")
-            .join("codex-helper"),
-        "codex-helper",
-        "CODEX PLUGIN BODY",
-    );
-
-    let original_cwd = std::env::current_dir().expect("cwd");
-    std::env::set_current_dir(&cwd).expect("enter temp cwd");
-
-    let result = run_tool_isolated("Skill", &json!({ "skill": "codex-helper" }))
-        .expect("enabled Codex plugin skill should load");
-    let output: serde_json::Value = serde_json::from_str(&result).expect("valid json");
-    assert!(output["prompt"]
-        .as_str()
-        .expect("prompt")
-        .contains("CODEX PLUGIN BODY"));
-    assert!(output["origin"]
-        .as_str()
-        .expect("origin field must be present")
-        .contains("codex"));
-
-    std::env::set_current_dir(original_cwd).expect("restore cwd");
-    cleanup_temp_cwd(&root, "temp root should clean up");
-}
-
-#[test]
-fn skill_catalog_hides_disabled_or_cache_only_provider_skill() {
-    let _guard = env_lock()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let root = temp_path("skill-catalog-disabled");
-    let cwd = root.join("project");
-    fs::create_dir_all(&cwd).expect("cwd should exist");
-    let (_env, claude_home, _codex_home) = isolated_provider_homes(&root);
-
-    // One enabled plugin (its skill must load) and one cache-only plugin that is
-    // NOT enabled in settings.json (its skill must stay invisible). Discovering
-    // the enabled one is what fails on HEAD, so this test is red pre-feature.
-    let live_install = claude_home.join("cache").join("live");
-    let ghost_install = claude_home.join("cache").join("ghost");
-    fs::create_dir_all(claude_home.join("plugins")).expect("plugins dir");
-    fs::write(
-        claude_home.join("settings.json"),
-        r#"{"enabledPlugins": {"live@mkt": true, "ghost@mkt": false}}"#,
-    )
-    .expect("settings.json");
-    fs::write(
-        claude_home.join("plugins").join("installed_plugins.json"),
-        installed_plugins_json(&[
-            ("live@mkt", live_install.as_path()),
-            ("ghost@mkt", ghost_install.as_path()),
-        ]),
-    )
-    .expect("installed_plugins.json");
-    write_skill_file(
-        &live_install.join("skills").join("live-skill"),
-        "live-skill",
-        "LIVE BODY",
-    );
-    write_skill_file(
-        &ghost_install.join("skills").join("ghost-skill"),
-        "ghost-skill",
-        "GHOST BODY",
-    );
-
-    let original_cwd = std::env::current_dir().expect("cwd");
-    std::env::set_current_dir(&cwd).expect("enter temp cwd");
-
-    run_tool_isolated("Skill", &json!({ "skill": "live-skill" }))
-        .expect("enabled plugin skill should load");
-    let ghost = run_tool_isolated("Skill", &json!({ "skill": "ghost-skill" }))
-        .expect_err("disabled/cache-only plugin skill must not load");
-    assert!(matches!(
-        ghost,
-        ToolError::NotFound(message) if message.contains("ghost-skill")
-    ));
-
-    std::env::set_current_dir(original_cwd).expect("restore cwd");
-    cleanup_temp_cwd(&root, "temp root should clean up");
-}
-
-#[cfg(unix)]
-#[test]
-fn skill_catalog_rejects_symlink_escape_from_provider_root() {
-    let _guard = env_lock()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let root = temp_path("skill-catalog-escape");
-    let cwd = root.join("project");
-    fs::create_dir_all(&cwd).expect("cwd should exist");
-    let (_env, claude_home, _codex_home) = isolated_provider_homes(&root);
-
-    let install_path = claude_home.join("cache").join("acme");
-    let skills_root = install_path.join("skills");
-    fs::create_dir_all(claude_home.join("plugins")).expect("plugins dir");
-    fs::write(
-        claude_home.join("settings.json"),
-        r#"{"enabledPlugins": {"acme@mkt": true}}"#,
-    )
-    .expect("settings.json");
-    fs::write(
-        claude_home.join("plugins").join("installed_plugins.json"),
-        installed_plugins_json(&[("acme@mkt", install_path.as_path())]),
-    )
-    .expect("installed_plugins.json");
-    // A legit sibling that must load (this is what fails on HEAD → red).
-    write_skill_file(&skills_root.join("safe-skill"), "safe-skill", "SAFE BODY");
-
-    // A skill directory that is a symlink escaping the trusted plugin root.
-    let outside = root.join("outside");
-    write_skill_file(&outside.join("escape"), "escape", "SECRET BODY");
-    std::os::unix::fs::symlink(outside.join("escape"), skills_root.join("escape"))
-        .expect("create escaping symlink");
-
-    let original_cwd = std::env::current_dir().expect("cwd");
-    std::env::set_current_dir(&cwd).expect("enter temp cwd");
-
-    run_tool_isolated("Skill", &json!({ "skill": "safe-skill" }))
-        .expect("in-tree plugin skill should load");
-    let escaped = run_tool_isolated("Skill", &json!({ "skill": "escape" }))
-        .expect_err("symlink escaping the provider root must be rejected");
-    assert!(matches!(escaped, ToolError::NotFound(_)));
-
-    std::env::set_current_dir(original_cwd).expect("restore cwd");
-    cleanup_temp_cwd(&root, "temp root should clean up");
-}
-
-#[test]
-fn skill_catalog_zo_skill_wins_provider_name_collision() {
-    let _guard = env_lock()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let root = temp_path("skill-catalog-collision");
-    let cwd = root.join("project");
-    fs::create_dir_all(&cwd).expect("cwd should exist");
-    let (_env, claude_home, _codex_home) = isolated_provider_homes(&root);
-
-    // Same skill name in the project's Zo root and an enabled Claude plugin.
+    let store = zerocode_core::library::store_skills_dir(&home);
+    write_skill_file(&store.join("only-common"), "only-common", "COMMON BODY");
+    write_skill_file(&store.join("shared-helper"), "shared-helper", "COMMON BODY");
     write_skill_file(
         &cwd.join(".zo").join("skills").join("shared-helper"),
         "shared-helper",
         "ZO BODY",
     );
-    let install_path = claude_home.join("cache").join("acme");
-    fs::create_dir_all(claude_home.join("plugins")).expect("plugins dir");
-    fs::write(
-        claude_home.join("settings.json"),
-        r#"{"enabledPlugins": {"acme@mkt": true}}"#,
-    )
-    .expect("settings.json");
-    fs::write(
-        claude_home.join("plugins").join("installed_plugins.json"),
-        installed_plugins_json(&[("acme@mkt", install_path.as_path())]),
-    )
-    .expect("installed_plugins.json");
-    write_skill_file(
-        &install_path.join("skills").join("shared-helper"),
-        "shared-helper",
-        "CLAUDE BODY",
-    );
 
     let original_cwd = std::env::current_dir().expect("cwd");
     std::env::set_current_dir(&cwd).expect("enter temp cwd");
 
-    let result = run_tool_isolated("Skill", &json!({ "skill": "shared-helper" }))
-        .expect("Zo skill should win the collision");
-    let output: serde_json::Value = serde_json::from_str(&result).expect("valid json");
-    assert_eq!(
-        output["origin"].as_str().expect("origin field must be present"),
-        "project-zo",
-        "project Zo skill must win over an enabled provider skill of the same name"
-    );
-    assert!(output["prompt"].as_str().expect("prompt").contains("ZO BODY"));
+    for (skill, origin, body) in [
+        ("only-common", "common", "COMMON BODY"),
+        ("shared-helper", "project-zo", "ZO BODY"),
+    ] {
+        let result = run_tool_isolated("Skill", &json!({ "skill": skill }))
+            .expect("a skill of a trusted root should load");
+        let output: serde_json::Value = serde_json::from_str(&result).expect("valid json");
+        assert_eq!(output["origin"], origin, "{skill}");
+        assert!(output["prompt"].as_str().expect("prompt").contains(body), "{skill}");
+    }
 
     std::env::set_current_dir(original_cwd).expect("restore cwd");
     cleanup_temp_cwd(&root, "temp root should clean up");
