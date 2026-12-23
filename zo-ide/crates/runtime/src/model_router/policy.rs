@@ -668,9 +668,14 @@ impl RoutePolicyContext {
             && self.learned_specialty.is_empty()
     }
 
+    /// An empty allowlist allows every provider; matching is case-insensitive.
     #[must_use]
     pub fn provider_allowed(&self, provider: &str) -> bool {
-        provider_allowlisted(&self.provider_allowlist, provider)
+        self.provider_allowlist.is_empty()
+            || self
+                .provider_allowlist
+                .iter()
+                .any(|allowed| allowed.trim().eq_ignore_ascii_case(provider))
     }
 
     /// `true` when `provider` is in the caller-supplied cooldown set
@@ -714,17 +719,6 @@ impl RoutePolicyContext {
         (COOLDOWN_DEPRIORITIZE_PENALTY * deficit / i32::from(threshold))
             .min(COOLDOWN_DEPRIORITIZE_PENALTY)
     }
-}
-
-/// Shared allowlist predicate for the live route scorer and the
-/// recommendation scorer (dashboard parity): empty list allows everything,
-/// matching is case-insensitive on the provider name.
-#[must_use]
-pub(super) fn provider_allowlisted(allowlist: &[String], provider: &str) -> bool {
-    allowlist.is_empty()
-        || allowlist
-            .iter()
-            .any(|allowed| allowed.trim().eq_ignore_ascii_case(provider))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1193,16 +1187,7 @@ fn ranked_context_candidates<'a>(
 /// - Cheapest check first: the learned lookup runs before any selector
 ///   cloning, so the default zero-data/shadow configuration pays one `Vec`
 ///   scan of an EMPTY hint and nothing else.
-///
-/// Takes `(role, risk, learned)` rather than a `RouteRequest` so BOTH
-/// candidate walks share it: the live route's `ranked_context_candidates`
-/// and the dashboard's `assignment::best_model_for_role` — an exemption only
-/// the live path knew about made the dashboard recommend a different model
-/// than the runtime would actually route to at the exact tier boundary this
-/// feature exists to cross. (The dashboard previews under default task
-/// context, so it passes the default `Unknown` risk — its documented
-/// contract.)
-pub(super) fn learned_tier_exempt_from_selector(
+fn learned_tier_exempt_from_selector(
     model: &ModelDescriptor,
     selector: &RoleSelector,
     role: RouteRole,
@@ -1282,7 +1267,7 @@ fn automatic_implementation_candidate_allowed(model: &ModelDescriptor, request: 
 }
 
 /// Whether the router may stand `model` by its own choice — for any role,
-/// under either policy, as a pick, a fallback or a preview: never an older
+/// under either policy, as a pick or a fallback: never an older
 /// release of a connected line, one the classifier superseded
 /// ([`ModelBand::Superseded`]) while a newer release of its line stands in
 /// `inventory` (`claude-fable-5` beside `claude-fable-5-1`), whose tier that
@@ -1292,7 +1277,7 @@ fn automatic_implementation_candidate_allowed(model: &ModelDescriptor, request: 
 /// choice. A person who wants an older release names it — an explicit
 /// model, a pin, the session's own model — and a named model never comes
 /// through here.
-pub(super) fn automatic_choice_allowed(model: &ModelDescriptor, inventory: &ModelInventory) -> bool {
+fn automatic_choice_allowed(model: &ModelDescriptor, inventory: &ModelInventory) -> bool {
     model.band() != ModelBand::Superseded
         || !inventory.models().iter().any(|newer| {
             newer.release_rank_value() > model.release_rank_value() && super::tiering::same_line(newer, model)
@@ -2176,7 +2161,7 @@ pub fn exploration_slot_for_route(
     u32::try_from(total_records_for_route_key / cadence).ok()
 }
 
-pub(super) fn selector_matches_context(model: &ModelDescriptor, selector: &RoleSelector) -> bool {
+fn selector_matches_context(model: &ModelDescriptor, selector: &RoleSelector) -> bool {
     selector.provider.as_ref().is_none_or(|provider| model.provider() == provider)
         && selector.family.as_ref().is_none_or(|family| model.family() == family)
         && selector.class.as_ref().is_none_or(|class| model.class_matches(class))
@@ -2328,10 +2313,8 @@ fn provider_context_adjustment(model: &ModelDescriptor, request: &RouteRequest, 
     )
 }
 
-/// Shared provider-relationship adjustment, used by BOTH the live route scorer
-/// ([`score_model_with_context`]) and the recommendation scorer
-/// (`assignment::score_model_for_role`) so the `/smart` dashboard's recommended
-/// models match what actually gets routed. `reference` is the parent/main model.
+/// Provider-relationship adjustment of [`score_model_with_context`].
+/// `reference` is the parent/main model.
 ///
 /// Routing is **best-of-breed**: each role picks the globally strongest model
 /// (capability + tier + release rank), so there is NO cross-provider penalty — an
@@ -2345,7 +2328,7 @@ fn provider_context_adjustment(model: &ModelDescriptor, request: &RouteRequest, 
 /// - diversity on, error-diversity role (verifier/reviewer/judge) → prefer a
 ///   different provider (then a different family) so the checker is independent of
 ///   the model under review. Non-diversity roles stay pure best-of-breed.
-pub(super) fn provider_anchor_adjustment(
+fn provider_anchor_adjustment(
     model: &ModelDescriptor,
     reference: &ModelDescriptor,
     diversity_role: bool,
@@ -2366,9 +2349,7 @@ pub(super) fn provider_anchor_adjustment(
     }
 }
 
-/// Same-main tie-break bonus, tapered by role. Shared by BOTH the live route
-/// scorer ([`score_model_with_context`]) and the recommendation scorer
-/// (`assignment::score_model_for_role`) so the dashboard preview matches routing.
+/// Same-main tie-break bonus, tapered by role.
 ///
 /// Non-specialist roles (Default/Fast) keep the original `+25` — staying on the
 /// main model is sensible there. Specialist worker roles get only a small
@@ -2404,7 +2385,7 @@ pub const fn default_difficulty_tier(complexity: RouteTaskComplexity) -> Option<
 /// Cold-start specialty PRIOR (renamed from `specialty_seed_adjustment` —
 /// Phase 6): a small per-role family preference so that, within a tier,
 /// different roles pick different best-of-breed models instead of all
-/// converging on one. Shared by both scorers (parity).
+/// converging on one.
 ///
 /// This is a SEED for the cold-start case ONLY — self-retiring per the
 /// routing plan's "hardcoding only as cold-start seed" end-state:
@@ -2467,12 +2448,6 @@ fn round_div(numerator: i32, denominator: i32) -> i32 {
 /// discounts ≤80), collapsing exploration windows and lane diversity with
 /// it, while a bonus small enough to spare those is spent entirely on the
 /// gap and decides the contest by catalog noise instead of evidence.
-///
-/// Shared by BOTH scorers (`score_model_with_context` here and
-/// `assignment::score_model_for_role`) — a single function, not two
-/// independently-maintained copies, so the two can never silently disagree
-/// (mirrors `same_main_bonus`/`provider_anchor_adjustment`'s existing
-/// shared-fn pattern).
 pub(super) fn effective_specialty_adjustment(
     role: RouteRole,
     model: &ModelDescriptor,
