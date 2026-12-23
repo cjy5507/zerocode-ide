@@ -765,7 +765,9 @@ use tokio::sync::mpsc;
 struct MicrocompactPricing {
     /// `None` for a model the price table does not price.
     prices: Option<CachePrices>,
-    ttl: api::CacheTtl,
+    /// The lifetime the write is priced for, where the provider sells more
+    /// than one.
+    ttl: Option<api::CacheTtl>,
     horizon_requests: f64,
     drops_orphaned_thinking: bool,
 }
@@ -797,7 +799,7 @@ impl MicrocompactPricing {
             context_tokens,
             read_per_mille: self.prices.map(|prices| per_mille(prices.read)),
             write_per_mille: self.prices.map(|prices| per_mille(prices.write)),
-            ttl: self.prices.map(|_| self.ttl.label().to_string()),
+            ttl: self.ttl.map(|ttl| ttl.label().to_string()),
             horizon_requests: requests(self.horizon_requests),
             breakeven_requests: self
                 .prices
@@ -1697,24 +1699,33 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
     }
 
     /// What the trim gate weighs a firing by (t-78937): the session model's
-    /// cache rates from the price table, the write rate of the lifetime the
-    /// conversation markers ask for, how many requests the clear has to pay
-    /// back in, and whether the model drops thinking whose prefix changed.
+    /// cache rates from the price table, how many requests the clear has to
+    /// pay back in, and whether the model drops thinking whose prefix changed.
+    /// Anthropic sells a write by its lifetime, so there it is the rate of the
+    /// one the conversation markers ask for; every other provider has one.
     /// `cleared_tokens` is what the clear takes off, in the local estimate's
     /// unit: the horizon is counted from the conversation as the clear leaves
     /// it.
     fn microcompact_pricing(&self, context_tokens: u64, cleared_tokens: u64) -> MicrocompactPricing {
         let model = self.context_model.as_deref();
         let ttl = crate::convert_messages::conversation_anchor_ttl();
-        let prices = model
-            .and_then(api::CacheRates::for_anthropic_model)
-            .map(|rates| CachePrices {
+        let by_lifetime = model.and_then(api::CacheRates::for_anthropic_model);
+        let prices = match by_lifetime {
+            Some(rates) => Some(CachePrices {
                 read: rates.read,
                 write: rates.write(ttl),
-            });
+            }),
+            None => model
+                .and_then(model_prices::price)
+                .filter(|price| price.input > 0.0)
+                .map(|price| CachePrices {
+                    read: price.cache_read / price.input,
+                    write: price.cache_write / price.input,
+                }),
+        };
         MicrocompactPricing {
             prices,
-            ttl,
+            ttl: by_lifetime.map(|_| ttl),
             horizon_requests: self.microcompact_payback_horizon(context_tokens, cleared_tokens),
             drops_orphaned_thinking: model.is_some_and(api::preserved_thinking_generation),
         }
