@@ -572,8 +572,11 @@ zerocode-computer verdict --pass | verdict --fail --reason "…"        # the QA
   answered in two minutes). Do not retry a refused press and do not look for
   another road to the same effect; report where you stopped. When you know
   you are at that step, say so: `--confirming payment|transfer|delete` on
-  the `click`, `mouse-click`, `mouse-drag`, `key` or `hold-key` that would
-  fire it, so the question opens before the helper moves. While the person
+  the `click`, `mouse-click` or `mouse-drag` that would fire it, so the
+  question opens before the helper moves. A key that would fire it goes as
+  `press-key --app <app> --key return --restore-window --foreground
+  --confirming payment`: their answer leaves ZeroCode in front, and this one
+  brings its app back before it presses. While the person
   is being asked (or has the desk after a `handoff`), every other action is
   refused with `person_asked`: wait for that command's answer, then look.
 - Every action leaves evidence: a step line and the frame after it, in the
