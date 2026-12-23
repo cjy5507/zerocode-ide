@@ -3858,9 +3858,6 @@ class DirectAssistantService extends ChangeNotifier {
     return null;
   }
 
-  /// Reads validated local storage figures for manual on-screen display under
-  /// the same authorization and active-page guards as `device_storage`; never
-  /// sends values to a model or persists them.
   /// A manual lookup goes through the same two read tools as the assistant.
   /// Return it only to the sheet that initiated it. No model call or chat entry.
   Future<Reply> _checkWeb(Map<String, dynamic> body) async {
@@ -3900,6 +3897,9 @@ class DirectAssistantService extends ChangeNotifier {
     }
   }
 
+  /// Reads validated local storage figures for manual on-screen display under
+  /// the same authorization and active-page guards as `device_storage`; never
+  /// sends values to a model or persists them.
   Future<Reply> _storageOverview() async {
     final refusal = _storageRefusal();
     if (refusal != null) {
@@ -5070,7 +5070,7 @@ class DirectAssistantService extends ChangeNotifier {
       // response, credential, prompt or exception message.
       _failure = switch (error) {
         _ when _isRefusal(error) => 'auth',
-        LlmError(status: 429) || LlmError(status: 429) || OAuthError(status: 429) || OAuthError(code: 'cooling') => 'rate',
+        LlmError(status: 429) || OAuthError(status: 429) || OAuthError(code: 'cooling') => 'rate',
         LlmError(reason: 'network') || OAuthError(code: 'network' || 'timeout') => 'network',
         LlmError(status: 403, :final detail)
             when provider == DirectProvider.googleGemini && (detail ?? '').contains('disabled in this account') =>

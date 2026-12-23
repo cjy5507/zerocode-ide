@@ -11582,7 +11582,7 @@ export async function testPhonePage(browser, ok) {
               "device.osPermissionsDetails",
               "assistant.pasteImage", "assistant.noClipboardImage",
               "assistant.ideToolsNote", "assistant.switchToPhone",
-              "hub.title", "hub.sub", "hub.tabMcp", "hub.tabEmail", "hub.tabApps",
+              "hub.title", "hub.sub", "hub.tabMcp", "hub.tabEmail",
               "hub.mcpEmpty", "hub.mcpAdd", "hub.mcpName", "hub.mcpUrl", "hub.mcpAuth", "hub.mcpLanHttp",
               "hub.mcpSave", "hub.mcpRefresh", "hub.mcpDelete", "hub.mcpToolsCount",
               "hub.mcpErrInvalidUrl", "hub.mcpErrLanConsent", "hub.mcpErrAuthHttps", "hub.mcpErrConnect",

@@ -727,11 +727,6 @@ class McpStore {
     await _vault.write(keyName, trimmed);
   });
 
-  Future<void> deleteAuth(String id) => _run(() async {
-    if (!_serverIdPattern.hasMatch(id)) return;
-    await _vault.delete(authKey(id));
-  });
-
   Future<void> deleteServer(String id) => _run(() async {
     final raw = await _vault.read(key);
     if (raw != null && raw.isNotEmpty) {

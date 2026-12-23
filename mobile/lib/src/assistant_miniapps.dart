@@ -142,7 +142,6 @@ class AssistantMiniAppStore {
 
   static const key = 'zeroide.mobile.miniapps.v1';
   static const maxApps = 24;
-  static const maxMiniApps = maxApps;
 
   final Vault _vault;
   final DateTime Function() _clock;

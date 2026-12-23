@@ -484,7 +484,7 @@ void main() {
         'id': 12,
         'method': 'POST',
         'path': '/api/panes/answer',
-        'body': {'text': 'x' * PhoneBridge.maxBody},
+        'body': {'text': 'x' * maxRequestBody},
       },
     ];
     for (final message in refused) {

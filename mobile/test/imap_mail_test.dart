@@ -179,7 +179,7 @@ void main() {
       final cfg = ImapAccountConfig.fromInput(preset: 'naver', email: 'dev@example.com');
       expect(cfg.host, 'imap.naver.com');
       expect(cfg.port, 993);
-      expect(cfg.toPublicJson().containsKey('password'), isFalse);
+      expect(cfg.toJson().containsKey('password'), isFalse);
 
       expect(
         () => ImapAccountConfig(email: 'bad-email', host: 'imap.example.com'),

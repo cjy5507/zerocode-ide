@@ -91,9 +91,6 @@ class PhoneBridge {
   /// worst), with room for the envelope around it.
   static const maxMessage = maxRequestBody + maxPhotoBase64 + maxAssistantTextWire + 1024;
 
-  /// The largest body excluding an optional photo, in UTF-8 bytes.
-  static const maxBody = maxRequestBody;
-
   static const _maxId = 9007199254740991;
 
   final Send _send;

@@ -76,8 +76,6 @@ class MemoryNote {
   /// The phone noted it by itself, and the person has not touched it since.
   final bool auto;
 
-  int get savedAtMs => at;
-
   Map<String, Object> toJson() => {'id': id, 'text': text, 'at': at, if (auto) 'auto': true};
 
   static MemoryNote? fromJson(Object? json) {
@@ -85,8 +83,6 @@ class MemoryNote {
     return MemoryNote(json['id'] as String, json['text'] as String, json['at'] as int, auto: json['auto'] == true);
   }
 }
-
-typedef AssistantNote = MemoryNote;
 
 /// What the phone would change in the notes by itself: [text] is a new note,
 /// or takes the place of [target], or is empty to drop it. The person said

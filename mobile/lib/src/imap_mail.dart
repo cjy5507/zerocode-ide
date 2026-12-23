@@ -142,13 +142,6 @@ class ImapAccountConfig {
   final String host;
   final int port;
 
-  Map<String, Object?> toPublicJson() => {
-    'preset': preset,
-    'email': email,
-    'host': host,
-    'port': port,
-  };
-
   Map<String, Object?> toJson() => {
     'v': 1,
     'preset': preset,

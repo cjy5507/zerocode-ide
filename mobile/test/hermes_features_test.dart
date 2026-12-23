@@ -150,7 +150,7 @@ void main() {
       expect(patched, isNotNull);
       expect(patched!.id, first.id);
       expect(patched.text, 'Prefers black coffee');
-      expect(patched.savedAtMs, greaterThan(first.at));
+      expect(patched.at, greaterThan(first.at));
 
       expect(await store.patch('missing-id', 'Ignored'), isNull);
 
@@ -197,7 +197,7 @@ void main() {
   });
 
   group('AssistantSkillStore and AssistantRoutineStore', () {
-    test('skill CRUD, slug validation, and frozenIndex', () async {
+    test('skill CRUD, slug validation, and its index', () async {
       final vault = FakeVault();
       final store = AssistantSkillStore(vault, clock: () => DateTime(2026, 12, 18, 8));
       expect(AssistantSkill.normalizeSlug('Morning-Brief_1'), 'morning-brief_1');
@@ -225,11 +225,11 @@ void main() {
       final loaded = await store.load();
       expect(loaded, hasLength(1));
       expect((await store.get('morning-brief'))!.name, 'Morning Brief v2');
-      expect(await store.frozenIndex(), '- /morning-brief: Morning summary trigger');
+      expect(AssistantSkillStore.indexFor(await store.load()), '- /morning-brief: Morning summary trigger');
 
       expect(await store.delete('morning-brief'), isTrue);
       expect(await store.load(), isEmpty);
-      expect(await store.frozenIndex(), '');
+      expect(AssistantSkillStore.indexFor(await store.load()), '');
     });
 
     test('routine CRUD and validation', () async {

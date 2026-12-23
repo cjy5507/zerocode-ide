@@ -212,8 +212,6 @@ class AssistantSkillStore {
     return true;
   });
 
-  Future<String> frozenIndex({int maxChars = 1200}) async => indexFor(await load(), maxChars: maxChars);
-
   static String indexFor(List<AssistantSkill> skills, {int maxChars = 1200}) {
     if (skills.isEmpty || maxChars <= 0) return '';
     final buffer = StringBuffer();

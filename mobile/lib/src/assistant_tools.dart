@@ -1450,29 +1450,6 @@ Future<ToolOutput> _startPcTask(Map<String, dynamic> args, ToolRuntime rt, ToolC
   ),
 );
 
-final _cuLineBreakOrControl = RegExp(r'[\u0000-\u001f\u007f-\u009f\u2028\u2029]+');
-final _cuHiddenChars = RegExp(
-  r'[\u00ad\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u206f\ufeff\ufff9-\ufffb]',
-);
-final _cuSpaces = RegExp(r'\s+');
-
-/// Strips line breaks, control characters, and hidden/bidi markers from a
-/// mobile Computer-Use instruction into a clean single line for `instruction.rs`.
-String cleanSingleLineCuInstruction(String raw) {
-  final cleaned = raw
-      .replaceAll(_cuHiddenChars, '')
-      .replaceAll(_cuLineBreakOrControl, ' ')
-      .replaceAll(_cuSpaces, ' ')
-      .trim();
-  if (cleaned.isEmpty) {
-    throw const ToolInputError('instruction must contain printable text.');
-  }
-  if (cleaned.startsWith('/') || cleaned.startsWith('!')) {
-    throw const ToolInputError('instruction must not start with "/" or "!".');
-  }
-  return cleaned.length <= 1000 ? cleaned : cleaned.substring(0, 1000).trimRight();
-}
-
 const allowedPhoneScreenActKinds = {
   'press',
   'click',

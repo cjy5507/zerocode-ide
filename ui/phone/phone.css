@@ -2742,19 +2742,6 @@ body.work-mode:is([data-view="assistant"], [data-view="settings"]) #phone-list-e
   font: var(--type-label-13);
   line-height: 1.45;
 }
-.work-hub-summary {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--space-2);
-}
-.work-hub-pill {
-  padding: var(--space-1) var(--space-2);
-  border: var(--work-keyline);
-  border-radius: var(--radius-pill);
-  background: var(--surface-deck);
-  color: var(--ink-mist);
-  font: var(--type-label-12);
-}
 .work-hub-status-connected {
   color: var(--signal-ready-ink);
   background: var(--diff-add-surface);
