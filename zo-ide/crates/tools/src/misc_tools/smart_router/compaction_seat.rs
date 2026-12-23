@@ -271,7 +271,7 @@ async fn judge_at(cwd: &Path, ask: &CompactionAsk) -> CompactionJudgment {
         telemetry::attest_failed(telemetry::HarnessFeature::DecisionShadow, FAIL_SETTINGS_UNAVAILABLE);
         return CompactionJudgment::default();
     };
-    let (mut row, dropped) = judge(&door, gate.as_option(), ask, acting).await;
+    let (mut row, dropped) = judge(&door, gate.as_option(), ask).await;
     gate.override_refusal(&mut row.outcome);
     let still_acts = acting && door.permits_application_now()
         && asking_mode(cwd).is_some_and(|current| current.applies_with(runtime::jev_seat_applies(cwd, &COMPACTION)));
@@ -339,12 +339,11 @@ pub(super) async fn judge(
     door: &JevDoor,
     client: Option<&SystemOneClient>,
     ask: &CompactionAsk,
-    acting: bool,
 ) -> (CompactionRow, Vec<usize>) {
     let cut = shards(&ask.blocks);
     // Every shard at once: they are independent requests over disjoint
     // blocks, and the boundary waits for the slowest of them either way.
-    let asked = cut.iter().map(|shard| ask_one(door, client, ask, shard, acting));
+    let asked = cut.iter().map(|shard| ask_one(door, client, ask, shard));
     let answers = futures_util::future::join_all(asked).await;
     fold(ask, cut.len(), answers)
 }
@@ -355,7 +354,6 @@ async fn ask_one(
     client: Option<&SystemOneClient>,
     ask: &CompactionAsk,
     shard: &[BlockHead],
-    acting: bool,
 ) -> Shard {
     let refused = |outcome: String| Shard {
         readings: Err(Refusal {
@@ -387,11 +385,7 @@ async fn ask_one(
         }
     };
     let withheld = u32::try_from(cleared.withheld_lines()).unwrap_or(u32::MAX);
-    // A hedge buys an answer inside a wall, and this seat is waited inside
-    // one only when it acts: a recording compaction is written down beside
-    // what the summary read anyway.
-    let hedge = door.hedge_now(&COMPACTION, COMPACTION_JUDGMENT_DEADLINE, acting);
-    let call = jev_gate::send(client, cleared, COMPACTION_JUDGMENT_DEADLINE, hedge).await;
+    let call = jev_gate::send(client, cleared, COMPACTION_JUDGMENT_DEADLINE).await;
     let readings = match &call.outcome {
         Ok(response) => validate(shard, response).map_err(|rejection: CompactionRejection| Refusal {
             outcome: SystemOneFailure::Schema.ledger_token(),

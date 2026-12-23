@@ -17,6 +17,7 @@ const RUST_SOURCES: &[&str] = &[
     "zo-ide/crates/core-types/src/usage/mod.rs",
     "zo-ide/crates/core-types/src/usage/pricing.rs",
     "zo-ide/crates/core-types/src/usage/dashboard.rs",
+    "zo-ide/crates/runtime/src/price_feed.rs",
 ];
 
 fn test_only(attrs: &[Attribute]) -> bool {

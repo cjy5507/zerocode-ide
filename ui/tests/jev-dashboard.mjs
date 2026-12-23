@@ -355,7 +355,7 @@ export function jevDashboardFixture(real = null) {
     // (`JevUse::agreement_rows_wanted`, a judgment window's worth).
     switches: seats.map((id) => ({ id, setting: id, mode: builtin.saved[id]?.deleted ? "off" : (builtin.saved[id]?.mode ?? modeOf[id]),
       registered: id !== rules.feature && !builtin.saved[id]?.deleted && (!builtin.empty || !!builtin.saved[id]),
-      registerable: ![rules.feature, "loop_verdict"].includes(id),
+      registerable: id !== rules.feature,
       decision: builtin.saved[id], modes, written: true, agreementRowsWanted: 20 })),
     classifier: { setting: "autoClassifier", mode: "probed", probes: true, gates: seats[0],
       modes: [{ mode: "probed", runs: true, markers: false, probes: true }] },

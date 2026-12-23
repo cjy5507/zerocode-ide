@@ -8154,6 +8154,89 @@ fn context_trim_stats(layout: &Layout) -> (u64, u64) {
     (declined, noted)
 }
 
+/// A compaction's summary is written while the turn goes on: the live client
+/// asks for it beside the turn's own requests, the turn sends its whole
+/// conversation meanwhile, and the compaction that comes due asks the model
+/// for nothing more. Results of 240 lines (~1,970 tokens a request) against a
+/// 100k compaction window: the summary starts at 68k, a kept tail under the
+/// 80k full tier, about six requests before the compaction.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_a_compactions_summary_is_written_while_the_turn_goes_on() {
+    const WINDOW: &str = "100000";
+    const COMMAND: &str = "seq -f 'payload line %g of request {n}' 1 240";
+    const FIRST_RESULT: &str = "payload line 1 of request 0";
+
+    let layout = Layout::new();
+    let service = ScriptedAnthropicService::many_bash(45, COMMAND, Duration::ZERO, "### Done\n\n- the ladder ran\n")
+        .await
+        .expect("start many-bash script");
+    let args = interactive_args();
+    let mut run = PtyRun::spawn_with_env(
+        &layout.cwd,
+        &layout.home,
+        &layout.sessions,
+        &layout.state,
+        service.base_url(),
+        &args,
+        &[("CLAUDE_CODE_AUTO_COMPACT_WINDOW", WINDOW)],
+    )
+    .expect("spawn zo in PTY");
+    run.wait_for(READY, TEST_TIMEOUT);
+    run.send(b"Run the payload command many times\r").expect("send prompt");
+    run.wait_for_history_row("the ladder ran", Duration::from_secs(60));
+    let _ = run.finish();
+
+    let bodies = service.request_bodies().await;
+    let (summaries, turns): (Vec<_>, Vec<_>) =
+        bodies.iter().enumerate().partition(|(_, body)| e2e::scripted::is_compaction_summary(body));
+    let [(asked_at, summary)] = summaries[..] else {
+        panic!("one compaction, one summary: {} were asked for", summaries.len());
+    };
+    let went_on = turns.iter().filter(|(at, body)| *at > asked_at && body.contains(FIRST_RESULT)).count();
+    assert!(went_on > 1, "the turn sent {went_on} requests between the summary and the compaction");
+    let (_, last) = turns.last().expect("the turn's last request");
+    assert!(!last.contains(FIRST_RESULT), "the conversation was never compacted");
+    assert!(last.contains("keep the board work going"), "the compaction used another summary");
+
+    // The summary reads what a request of the turn had sent and adds only
+    // its instruction: the provider has the rest in its cache.
+    let read = conversation_blocks(summary);
+    let sent = turns
+        .iter()
+        .map(|(_, body)| conversation_blocks(body))
+        .filter(|sent| read.starts_with(sent))
+        .max_by_key(Vec::len)
+        .expect("the summary opens with a request the turn sent");
+    assert_eq!(read.len(), sent.len() + 1, "it reads what no request of the turn had sent");
+    let part = |body: &str, key: &str| {
+        serde_json::from_str::<serde_json::Value>(body).expect("a JSON body")[key].clone()
+    };
+    for key in ["model", "system", "tools", "output_config"] {
+        assert_eq!(part(summary, key), part(&bodies[asked_at - 1], key), "`{key}` differs from the turn's");
+    }
+
+    let rows = read_request_rows(&layout);
+    let beside = rows.iter().filter(|(_, row)| row["beside_turn"] == true).count();
+    assert_eq!(beside, 1, "the cost ledger names the summary's row");
+}
+
+/// The conversation a request carries: each block with its role, without the
+/// cache marker, which moves from one request to the next.
+fn conversation_blocks(body: &str) -> Vec<(String, serde_json::Value)> {
+    let body: serde_json::Value = serde_json::from_str(body).expect("a JSON body");
+    let mut blocks = Vec::new();
+    for message in body["messages"].as_array().expect("messages") {
+        for block in message["content"].as_array().expect("content blocks") {
+            let mut block = block.clone();
+            if let Some(fields) = block.as_object_mut() {
+                fields.remove("cache_control");
+            }
+            blocks.push((message["role"].to_string(), block));
+        }
+    }
+    blocks
+}
+
 /// The capture cut after each synchronised update's end: one slice per frame.
 fn frames(capture: &[u8]) -> Vec<&[u8]> {
     let mut frames = Vec::new();

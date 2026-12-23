@@ -117,7 +117,7 @@ pub const DEFAULT_TTL_SECS: u64 = LIVE_TTL_SECS;
 const SETTINGS_MODEL_KEY: &str = "model";
 const CACHE_DIR: &str = "model-catalog";
 const CACHE_FILE: &str = "discovered.json";
-const HTTP_TIMEOUT: Duration = Duration::from_secs(6);
+pub(crate) const HTTP_TIMEOUT: Duration = Duration::from_secs(6);
 const ANTHROPIC_DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
 const ANTHROPIC_OAUTH_BETA: &str = "oauth-2025-04-20";
 const GOOGLE_MODELS_URL: &str = "https://generativelanguage.googleapis.com/v1beta/models?pageSize=200";
@@ -401,6 +401,10 @@ pub struct DiscoveredModel {
     /// Priority-serving tiers the source declares (Codex `additional_speed_tiers`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub speed_tiers: Vec<String>,
+    /// The catalog capabilities the source states the model has, beside the ones
+    /// its relative lends it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
     /// Release date as a `YYYYMMDD` ordinal, `0` when the source has none.
     #[serde(default)]
     pub released: u64,
@@ -636,7 +640,7 @@ pub fn save(catalog: &DiscoveredCatalog) -> io::Result<()> {
 /// never sees half a cache. The cache is shared by every zo process, and two of
 /// them can refresh at once: each write gets a temporary name no other write
 /// has (process id and sequence), and a failed write leaves none behind.
-pub fn save_to(path: &Path, catalog: &DiscoveredCatalog) -> io::Result<()> {
+pub fn save_to(path: &Path, catalog: &impl Serialize) -> io::Result<()> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -849,6 +853,27 @@ async fn body_after(response: reqwest::Response, status: reqwest::StatusCode) ->
     }
 }
 
+/// Send `request`, naming the answer already held by its `etag` so an
+/// unchanged one comes back as an empty `304`: the status, the body and the
+/// etag of the answer.
+pub(crate) async fn send_unless_current(
+    mut request: reqwest::RequestBuilder,
+    etag: Option<String>,
+) -> Result<(reqwest::StatusCode, String, Option<String>), Fault> {
+    if let Some(etag) = etag {
+        request = request.header(reqwest::header::IF_NONE_MATCH, etag);
+    }
+    let response = request.send().await.map_err(|error| Fault::transport(&error))?;
+    let status = response.status();
+    let answered_etag = response
+        .headers()
+        .get(reqwest::header::ETAG)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    let body = body_after(response, status).await?;
+    Ok((status, body, answered_etag))
+}
+
 /// What one source answers: its rows, or its name and why not.
 pub type SourceAnswer = Result<Answered, (String, Fault)>;
 
@@ -1014,7 +1039,7 @@ pub fn refresh_noting(
 /// shape, so no masking can promise to catch every value; the line holds
 /// only words [`FailureKind::key`] chose and a number the response carried
 /// (t-76896, t-76984).
-fn failure_line(fault: &Fault) -> String {
+pub(crate) fn failure_line(fault: &Fault) -> String {
     match fault.http_status {
         Some(status) => format!("{} (HTTP {status})", fault.kind.key()),
         None => fault.kind.key().to_string(),
@@ -1303,7 +1328,14 @@ pub fn unlisted_since_in(catalog: &DiscoveredCatalog, id: &str) -> Option<u64> {
 /// rows are the list.
 #[must_use]
 pub fn lists_decide(policy: UpdatePolicy) -> bool {
-    policy != UpdatePolicy::Pinned && std::env::var_os("ZO_DISABLE_MODEL_DISCOVERY").is_none()
+    policy != UpdatePolicy::Pinned && !turned_off()
+}
+
+/// Whether this process may ask nobody: neither the providers for their
+/// models nor the price lists ([`crate::price_feed`]).
+#[must_use]
+pub fn turned_off() -> bool {
+    std::env::var_os("ZO_DISABLE_MODEL_DISCOVERY").is_some()
 }
 
 /// Whether `catalog` lists the shipped `id` of `kind` today: a source of its
@@ -1500,6 +1532,7 @@ fn wire_ids(wire: &Value) -> Vec<String> {
 /// What one shipped catalog row states — read from the shipped bytes, never
 /// the published catalog, which this module's own rows restate.
 struct ShippedRow {
+    provider: String,
     /// Its ids, lowercase.
     ids: Vec<String>,
     /// The ids its `wire` names, lowercase; `None` when it declares none.
@@ -1510,15 +1543,15 @@ struct ShippedRow {
     name: bool,
 }
 
-/// The shipped row naming `id`.
-fn shipped_row(id: &str) -> Option<&'static ShippedRow> {
+fn shipped_rows() -> &'static [ShippedRow] {
     static ROWS: OnceLock<Vec<ShippedRow>> = OnceLock::new();
-    let rows = ROWS.get_or_init(|| {
+    ROWS.get_or_init(|| {
         let document: Value = serde_json::from_str(api::builtin_model_catalog_json()).unwrap_or_default();
         document.get("models").and_then(Value::as_array).map_or_else(Vec::new, |rows| {
             rows.iter()
                 .filter_map(|row| {
                     Some(ShippedRow {
+                        provider: row.get("provider")?.as_str()?.to_string(),
                         ids: row
                             .get("ids")?
                             .as_array()?
@@ -1537,9 +1570,13 @@ fn shipped_row(id: &str) -> Option<&'static ShippedRow> {
                 })
                 .collect()
         })
-    });
+    })
+}
+
+/// The shipped row naming `id`.
+fn shipped_row(id: &str) -> Option<&'static ShippedRow> {
     let lower = id.trim().to_ascii_lowercase();
-    rows.iter().find(|row| row.ids.contains(&lower))
+    shipped_rows().iter().find(|row| row.ids.contains(&lower))
 }
 
 /// When `catalog`'s registry list was last read, else when the catalog was.
@@ -2022,18 +2059,7 @@ pub fn fetch_chatgpt_models(
         if let Some(account_id) = account_id {
             request = request.header("chatgpt-account-id", account_id);
         }
-        if let Some(etag) = etag_sent {
-            request = request.header("if-none-match", etag);
-        }
-        let response = request.send().await.map_err(|error| Fault::transport(&error))?;
-        let status = response.status();
-        let answered_etag = response
-            .headers()
-            .get(reqwest::header::ETAG)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_string);
-        let body = body_after(response, status).await?;
-        Ok::<_, Fault>((status, body, answered_etag))
+        send_unless_current(request, etag_sent).await
     })?;
     if status == reqwest::StatusCode::NOT_MODIFIED {
         // Only an etag that was sent can have been answered "unchanged".
@@ -2233,6 +2259,7 @@ pub fn codex_cache_rows(document: &Value, source: &str) -> Vec<DiscoveredModel> 
             max_output_tokens: model.get("max_output_tokens").and_then(Value::as_u64),
             effort_levels,
             speed_tiers,
+            capabilities: Vec::new(),
             released: 0,
             prominence,
             source: source.to_string(),
@@ -2302,12 +2329,20 @@ fn live_answer(source: String, rows: impl FnOnce(&str) -> Vec<DiscoveredModel>) 
     }
 }
 
+/// The catalog capabilities Anthropic's list can state, each with the thinking
+/// type that proves it and what the list then says of that type. A model that
+/// refuses `disabled` thinks on every request; one that takes it may still
+/// think on a request that does not say, so that proves nothing.
+const ANTHROPIC_THINKING: [(&str, &str, bool); 2] =
+    [("adaptive_thinking", "adaptive", true), ("thinking_always_on", "disabled", false)];
+
 /// Rows from an Anthropic `GET /v1/models` document.
 #[must_use]
 pub fn anthropic_rows(document: &Value, source: &str) -> Vec<DiscoveredModel> {
     let Some(data) = document.get("data").and_then(Value::as_array) else {
         return Vec::new();
     };
+    let tokens = |model: &Value, limit: &str| model.get(limit).and_then(Value::as_u64).filter(|&count| count > 0);
     let mut rows = Vec::new();
     for (index, model) in data.iter().enumerate() {
         let Some(id) = model.get("id").and_then(Value::as_str).map(str::trim) else {
@@ -2329,10 +2364,17 @@ pub fn anthropic_rows(document: &Value, source: &str) -> Vec<DiscoveredModel> {
                     |name| name.strip_prefix(ANTHROPIC_DISPLAY_PREFIX).unwrap_or(name).to_string(),
                 ),
             class: None,
-            context_window: None,
-            max_output_tokens: None,
-            effort_levels: Vec::new(),
+            context_window: tokens(model, "max_input_tokens"),
+            max_output_tokens: tokens(model, "max_tokens"),
+            effort_levels: anthropic_effort_levels(model),
             speed_tiers: Vec::new(),
+            capabilities: ANTHROPIC_THINKING
+                .iter()
+                .filter(|(_, kind, when)| {
+                    model["capabilities"]["thinking"]["types"][*kind]["supported"] == *when
+                })
+                .map(|(capability, ..)| (*capability).to_string())
+                .collect(),
             released: model
                 .get("created_at")
                 .and_then(Value::as_str)
@@ -2345,6 +2387,20 @@ pub fn anthropic_rows(document: &Value, source: &str) -> Vec<DiscoveredModel> {
         });
     }
     rows
+}
+
+/// The effort levels an Anthropic row states the model takes, lowest first.
+fn anthropic_effort_levels(model: &Value) -> Vec<String> {
+    let mut levels: Vec<_> = model
+        .pointer("/capabilities/effort")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter(|(_, level)| level["supported"] == true)
+        .filter_map(|(name, _)| api::parse_effort_level(name))
+        .collect();
+    levels.sort_by_key(|level| api::effort_rank(*level));
+    levels.iter().map(|level| level.key().to_string()).collect()
 }
 
 /// `2026-08-31T00:00:00Z` → `20260831`; anything else → `0`.
@@ -2475,6 +2531,7 @@ pub fn google_rows(document: &Value, source: &str) -> Vec<DiscoveredModel> {
             max_output_tokens: model.get("outputTokenLimit").and_then(Value::as_u64),
             effort_levels: Vec::new(),
             speed_tiers: Vec::new(),
+            capabilities: Vec::new(),
             released: 0,
             prominence: u32::try_from(index).unwrap_or(u32::MAX),
             source: source.to_string(),
@@ -2766,6 +2823,7 @@ fn registry_row(id: String, display_name: String, entry: &Value, wire: Value, so
         max_output_tokens: entry.get("maxOutputTokens").and_then(Value::as_u64),
         effort_levels,
         speed_tiers: Vec::new(),
+        capabilities: Vec::new(),
         released: 0,
         prominence: 0,
         source: source.to_string(),
@@ -3098,6 +3156,24 @@ pub fn overlay(catalog: &DiscoveredCatalog, policy: UpdatePolicy) -> Overlay {
     }
 }
 
+/// The release that speaks for `model` where the provider was silent: the
+/// newest of its family with a shipped row, from the family's alias `head` up
+/// to `model`. The head alone can be a generation behind: `opus` names
+/// `claude-opus-5`, and the API takes `claude-opus-5-6` as it takes
+/// `claude-opus-5-5` (thinking stays on and is bound to the turns before it).
+fn nearest_described(model: &DiscoveredModel, head: &str) -> String {
+    let family = family_key(&model.provider, &model.id);
+    let between = rank(head)..=rank(&model.id);
+    shipped_rows()
+        .iter()
+        .filter(|row| row.provider == model.provider)
+        .flat_map(|row| &row.ids)
+        .filter(|id| between.contains(&rank(id)) && family_key(&model.provider, id) == family)
+        .max_by_key(|id| rank(id))
+        .cloned()
+        .unwrap_or_else(|| head.to_string())
+}
+
 /// A release no shipped alias names, as its row and its own name.
 fn push_release(
     shipped: &Shipped,
@@ -3117,7 +3193,8 @@ fn push_release(
     let head = own_row.or_else(|| {
         provider
             .zip(family.as_ref())
-            .and_then(|(provider, family)| shipped.heads.get(&(provider, family.clone())).cloned())
+            .and_then(|(provider, family)| shipped.heads.get(&(provider, family.clone())))
+            .map(|head| nearest_described(model, head))
     });
     let prior = head
         .clone()
@@ -3346,10 +3423,13 @@ fn discovered_row(
 ) -> Value {
     // A family's shipped window and class are the best statement about a
     // release the provider did not describe: the GPT cap (user-directed
-    // 258k) and Anthropic's 1M/258k split both live in the shipped rows.
+    // 258k) and Anthropic's 1M/258k split both live in the shipped rows, and
+    // a list lowers them but never lifts them.
     let head_window = head.map(api::context_window_for_model);
     let context_window = match (model.context_window, head_window) {
-        (Some(discovered), Some(head)) if model.provider == "openai" => Some(discovered.min(head)),
+        (Some(discovered), Some(head)) if matches!(model.provider.as_str(), "openai" | "anthropic") => {
+            Some(discovered.min(head))
+        }
         (Some(discovered), _) => Some(discovered),
         (None, head) => head,
     };
@@ -3365,7 +3445,12 @@ fn discovered_row(
     } else {
         model.effort_levels.clone()
     };
-    let capabilities = prior.map(api::declared_capabilities).unwrap_or_default();
+    let mut capabilities = prior.map(api::declared_capabilities).unwrap_or_default();
+    for stated in &model.capabilities {
+        if !capabilities.contains(stated) {
+            capabilities.push(stated.clone());
+        }
+    }
 
     let mut row = Map::new();
     row.insert("provider".to_string(), json!(model.provider));
@@ -3730,6 +3815,60 @@ mod tests {
             .is_some_and(|facts| facts.contains(&json!("thinking_block_binding")))));
     }
 
+    /// The `opus` and `sonnet` aliases name the generation before the newest
+    /// one described. A release after that one is as it is; a release between
+    /// the two never gets what came after it.
+    #[test]
+    fn a_new_release_inherits_from_its_nearest_described_relative() {
+        let catalog = catalog(vec![
+            model("anthropic", "claude-opus-5-6", 20_261_221),
+            model("anthropic", "claude-opus-5-2", 20_260_801),
+            model("anthropic", "claude-sonnet-5-6", 20_261_221),
+        ]);
+        let value = overlay_value(&catalog, UpdatePolicy::Auto);
+        for (release, relative) in [
+            ("claude-opus-5-6", "claude-opus-5-5"),
+            ("claude-opus-5-2", "claude-opus-5"),
+            ("claude-sonnet-5-6", "claude-sonnet-5-5"),
+        ] {
+            let rows = value["models"].as_array().unwrap();
+            let row = rows.iter().find(|row| row["ids"][0] == release).expect("the release's row");
+            assert_eq!(row["capabilities"], json!(api::declared_capabilities(relative)), "{release}");
+        }
+    }
+
+    /// What Anthropic's list says of a release is taken over what its relative
+    /// would lend it, short of lifting the family's window, and what the list
+    /// has no field for is still lent. The first model of a family nobody has
+    /// described gets its thinking form from the list too.
+    #[test]
+    fn what_anthropics_list_states_of_a_release_goes_before_its_relatives_facts() {
+        let yes = json!({"supported": true});
+        let no = json!({"supported": false});
+        let stated = |id: &str, disabled: &Value| {
+            json!({
+                "id": id, "created_at": "2027-02-01T00:00:00Z",
+                "max_input_tokens": 2_000_000, "max_tokens": 192_000,
+                "capabilities": {
+                    "effort": {"supported": true, "max": yes, "low": yes, "high": yes, "medium": yes, "xhigh": no},
+                    "thinking": {"supported": true, "types": {"adaptive": yes, "disabled": disabled, "enabled": no}},
+                },
+            })
+        };
+        let list = json!({"data": [stated("claude-haiku-7", &yes), stated("claude-nova-7", &no)]});
+        let catalog = catalog(anthropic_rows(&list, "anthropic-api"));
+        let value = overlay_value(&catalog, UpdatePolicy::Auto);
+        for (id, window, lent) in [("claude-haiku-7", 1_000_000, true), ("claude-nova-7", 2_000_000, false)] {
+            let rows = value["models"].as_array().unwrap();
+            let row = rows.iter().find(|row| row["ids"][0] == id).expect("the release's row");
+            assert_eq!((&row["context_window"], &row["max_output_tokens"]), (&json!(window), &json!(192_000)), "{id}");
+            assert_eq!(row["effort_levels"], json!(["low", "medium", "high", "max"]), "{id}");
+            let has = |capability: &str| row["capabilities"].as_array().unwrap().contains(&json!(capability));
+            assert!(has("adaptive_thinking") && has("thinking_always_on"), "{id}: {row}");
+            assert_eq!(has("thinking_block_binding"), lent, "{id}: {row}");
+        }
+    }
+
     #[test]
     fn a_new_family_head_repoints_every_alias_of_that_family_under_auto() {
         let catalog = catalog(vec![
@@ -3913,6 +4052,8 @@ mod tests {
         ]});
         let rows = anthropic_rows(&anthropic, "anthropic-api");
         assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].context_window, rows[0].max_output_tokens), (None, None));
+        assert!(rows[0].effort_levels.is_empty() && rows[0].capabilities.is_empty(), "nothing stated");
         assert_eq!(rows[0].released, 20_260_901);
         // The API's maker word comes off: the catalog shows the lineup name
         // and the prompt label adds "Claude" once.

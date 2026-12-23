@@ -501,6 +501,36 @@ fn an_open_agent_rides_the_one_request() {
     assert_eq!(endpoint.asked().len(), 1, "receipts are not asked twice");
 }
 
+/// A summons that named its model is not compared: the pin is the person's
+/// word, an apply stage leaves it alone, and its row could never carry a mark
+/// (t-9087). So nothing is asked and nothing is written; the same summons
+/// without the pin still is.
+#[test]
+fn a_summons_that_named_its_model_is_not_compared() {
+    let home = tempfile::tempdir().unwrap();
+    let endpoint = Endpoint::answering_each("HTTP/1.1 200 OK", answer_every, 0);
+    let wire = wire_with_agent(&home, &endpoint, "on", "off", "off");
+    let (_, mut prepared) = summoned_among(
+        &wire,
+        home.path(),
+        "named-agent",
+        "claude",
+        lineup(),
+        &["claude", "codex"],
+    );
+    assert!(endpoint.asked().is_empty(), "nothing rode the summons");
+    let host = super::super::summon_difficulty::tests::Deferred::on(&wire);
+    let ledger = crate::systemone::ledger_of(&wire, &SUMMON).expect("the seat's ledger");
+    for (pinned, asked) in [(true, 0), (false, 1)] {
+        let shadow = prepared.summon_shadow.as_mut();
+        shadow.expect("the summons' own facts").model_was_pinned = pinned;
+        super::super::summon_choice::record(&host, &prepared, home.path().to_str(), 3);
+        host.drain();
+        assert_eq!(endpoint.asked().len(), asked, "pinned: {pinned}");
+        assert_eq!(crate::systemone::read_rows(&ledger).len(), asked);
+    }
+}
+
 /// t-16578 A1: a late answer on the one request leaves every dial to its
 /// default and the agent refused by name — after one wall, never two.
 #[test]

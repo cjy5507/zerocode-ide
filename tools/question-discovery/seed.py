@@ -15,8 +15,7 @@ Which ledgers are which is `tools/label-audit/seed.py`'s reading (`ledgers`),
 loaded from there rather than copied.
 
     tools/question-discovery/seed.py --out seed.json
-    tools/question-discovery/seed.py --patch-seed /tmp/patch-review-replay/seed.json \\
-        --notify-seed /tmp/notify-replay/seed.json --out seed.json
+    tools/question-discovery/seed.py --notify-seed /tmp/notify-replay/seed.json --out seed.json
 """
 
 from __future__ import annotations
@@ -40,20 +39,17 @@ _spec.loader.exec_module(audit)
 LEDGERS = {
     "recall": "rerank-shadow.jsonl",
     "placement": "worker-placement.jsonl",
-    "patch_review": "patch-review.jsonl",
     "notify": "notify-call.jsonl",
     "summon": "summon-choice.jsonl",
     "routing": "route-outcomes.jsonl",
 }
 # Whose house each ledger sits in: the window's `jev/` or a zo project's
 # state (`label-audit/seed.py` reads both).
-HOUSE = {"recall": "projects", "placement": "window", "patch_review": "projects", "notify": "window", "summon": "window", "routing": "projects"}
+HOUSE = {"recall": "projects", "placement": "window", "notify": "window", "summon": "window", "routing": "projects"}
 
 # The plan's candidates (t-6349 spec; report §6-8), each with where its label
 # comes from and whether the asking stage can rebuild its state.
 CANDIDATES = [
-    {"seat": "patch_review", "label": "hindsight: the patch's lines edited again inside the window, or a check green after it (runtime::patch_review::hindsight_of_turn)",
-     "stateFrom": "zo transcripts through the seat's own ask_reading/state (tools/patch-review-replay seed)", "supported": True},
     {"seat": "notify", "label": "the person's hand on the pane inside a minute, while present (notify_call::agreed)",
      "stateFrom": "the ring's facts at its own clock (tools/notify-replay seed) through notify_call::ask", "supported": True},
     {"seat": "recall", "label": "comparison: the note the turn read or cited was the one ranked first (rerank_shadow::mark); most turns touch no note",
@@ -78,9 +74,6 @@ def count_source(path: Path | None, kind: str) -> dict | None:
     if path is None or not path.is_file():
         return None
     seed = json.loads(path.read_text(encoding="utf-8"))
-    if kind == "patch_review":
-        transcripts = seed.get("transcripts") or []
-        return {"path": str(path), "transcripts": len(transcripts), "editResults": sum(int(row.get("edits") or 0) for row in transcripts)}
     if kind == "notify":
         return {"path": str(path), "rings": len(seed.get("rows") or [])}
     return {"path": str(path)}
@@ -99,11 +92,10 @@ def build(zo_home: Path, sources: dict[str, Path | None]) -> dict:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--zo-home", type=Path, default=Path(os.environ.get("ZO_STATE_DIR", Path.home() / ".zo")))
-    parser.add_argument("--patch-seed", type=Path, default=None, help="tools/patch-review-replay/seed.py's output")
     parser.add_argument("--notify-seed", type=Path, default=None, help="tools/notify-replay/seed.py's output")
     parser.add_argument("--out", type=Path, default=None)
     args = parser.parse_args(argv)
-    seed = build(args.zo_home.expanduser(), {"patch_review": args.patch_seed, "notify": args.notify_seed})
+    seed = build(args.zo_home.expanduser(), {"notify": args.notify_seed})
     for row in seed["candidates"]:
         marks = row["marks"]
         print(f"{row['seat']:<13} {row['ledger']:<24} rows {marks['rows']:>6} agreed {marks['agreed']:>5} disagreed {marks['disagreed']:>5} supported {row['supported']}", file=sys.stderr)

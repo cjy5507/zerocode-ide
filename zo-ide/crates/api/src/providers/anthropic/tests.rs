@@ -3119,6 +3119,33 @@ mod effort_marks {
         assert_eq!((marked, sent), (false, body("high", &[user("a")])));
     }
 
+    /// A summary sent beside the turn may ask for another effort. Its mark
+    /// stands after its own instruction, a message the conversation never
+    /// gets: in the conversation's marks it would fall between a tool call
+    /// and its result.
+    #[test]
+    fn a_request_beside_the_turn_keeps_its_change_to_itself() {
+        let client = crate::AnthropicClient::new("key");
+        let send = |client: &crate::AnthropicClient, effort: &str, messages: &[Value]| {
+            let mut sent = body(effort, messages);
+            client.effort_marks.lock().expect("the marks").apply(&mut sent);
+            sent
+        };
+        send(&client, "high", &[user("a")]);
+        send(&client, "low", &[user("a"), assistant("b"), user("c")]);
+
+        let summarize = [user("a"), assistant("b"), user("c"), user("summarize")];
+        let beside = send(&client.beside_turn(), "max", &summarize);
+        let goes_on = [user("a"), assistant("b"), user("c"), assistant("calls a tool"), tool_results()];
+        let next = send(&client, "low", &goes_on);
+
+        let so_far = [user("a"), assistant("b"), user("c"), effort_message("low")];
+        let summary = [&so_far[..], &[user("summarize"), effort_message("max")]].concat();
+        assert_eq!(beside, body("high", &summary), "it opens with what the conversation sent");
+        let turn = [&so_far[..], &goes_on[3..]].concat();
+        assert_eq!(next, body("high", &turn), "the turn's next request carries the summary's change");
+    }
+
     #[test]
     fn keeps_two_conversations_apart() {
         let mut marks = EffortMarks::default();

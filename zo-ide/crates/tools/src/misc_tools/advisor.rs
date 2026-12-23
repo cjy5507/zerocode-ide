@@ -200,12 +200,7 @@ pub(crate) fn run_advisor(ctx: &ToolContext) -> Result<String, ToolError> {
     let caller = ctx
         .active_model()
         .ok_or_else(|| "Advice needs the calling agent's model, and none is known.".to_string())?;
-    let model = advisor_for(
-        &choice.model,
-        &caller,
-        &runtime::connected_model_inventory(&caller),
-        &|model: &str| super::goes_the_sessions_way(model, &caller),
-    )?;
+    let model = advisor_now(&choice, &caller)?;
     answer_pending_calls(&mut messages);
     let tools: Vec<api::ToolDefinition> =
         source.tools.into_iter().filter(|tool| tool.name != ADVISOR).collect();
@@ -303,6 +298,25 @@ fn within<T, E: std::fmt::Display>(
                 .map_err(|error| error.to_string()),
         }
     })
+}
+
+/// Whether `advisor` can advise an agent on `caller` now — asked before a
+/// session is told to call it. One that ranks below the caller, or is no
+/// longer connected, refuses every call the same way: sessions told of such
+/// an advisor called it 386 times in nine days, once 216 times in a row.
+#[must_use]
+pub fn advisor_answers(advisor: Option<&crate::HelperModel>, caller: &str) -> bool {
+    advisor.is_some_and(|choice| advisor_now(choice, caller).is_ok())
+}
+
+/// [`advisor_for`] over the models connected now.
+fn advisor_now(choice: &crate::HelperModel, caller: &str) -> Result<String, ToolError> {
+    advisor_for(
+        &choice.model,
+        caller,
+        &runtime::connected_model_inventory(caller),
+        &|model: &str| super::goes_the_sessions_way(model, caller),
+    )
 }
 
 /// The model advice runs on for an agent on `caller`: the person's choice,
@@ -756,6 +770,19 @@ mod tests {
             Some("beta-top"),
             "a model the person names at another provider is theirs to choose"
         );
+    }
+
+    /// A session is told of its advisor only where a call would be answered:
+    /// not of one below its own model, of one no list has, or of none.
+    #[test]
+    fn an_advisor_that_would_refuse_every_call_is_not_offered() {
+        let answers = |chosen: &str| {
+            super::advisor_answers(Some(&crate::HelperModel { model: chosen.into(), effort: None }), "claude-opus-5-6")
+        };
+        assert!(answers("claude-opus-5-6"), "a model may advise itself");
+        assert!(!answers("claude-haiku-5-5"), "below the caller");
+        assert!(!answers("sample/none"), "listed nowhere");
+        assert!(!super::advisor_answers(None, "claude-opus-5-6"), "none set");
     }
 
     /// `auto` takes only a model whose client goes where the caller's goes,

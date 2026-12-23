@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -71,6 +72,25 @@ class FilePickReplaySeedTests(unittest.TestCase):
             transcript.write_text(json.dumps(row) + "\n")
 
             self.assertIsNone(seed.describe(transcript, Path(temporary)))
+
+    def test_a_mutation_is_the_runtimes_mutation(self):
+        for name, is_one in [
+            ("edit_file", True),
+            ("write_file", True),
+            ("MultiEdit", True),
+            ("mcp__fs__write_file", True),
+            ("read_file", False),
+            ("bash", False),
+            ("write_file_notes", False),
+        ]:
+            self.assertEqual(seed.is_edit(name), is_one, name)
+
+    def test_the_mutation_tools_are_the_runtimes_own(self):
+        source = (ROOT.parent / "zo-ide/crates/runtime/src/compact/mod.rs").read_text()
+        for name in ("EDIT_RESULT_TOOL_NAMES", "EDIT_RESULT_TOOL_LEAF_VERBS"):
+            found = re.search(rf"const\s+{name}\s*:[^=]*=\s*&\[(.*?)\];", source, re.S)
+            self.assertIsNotNone(found, f"{name} is no longer declared in the runtime")
+            self.assertEqual(getattr(seed, name), tuple(re.findall(r'"([^"]+)"', found.group(1))))
 
 
 if __name__ == "__main__":

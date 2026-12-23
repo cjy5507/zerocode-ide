@@ -554,14 +554,11 @@ fn every_seat_waits_for_a_window_of_marks_whatever_kind_they_are() {
         vec![
             RECALL.id,
             COVER.id,
-            LOOP_VERDICT.id,
             PLACEMENT.id,
             SUMMON_DIFFICULTY.id,
             SUMMON_MODEL.id,
             COMPACTION.id,
-            PATCH_REVIEW.id,
             CLAIM.id,
-            VAULT_PAIRS.id,
             FILE_PICK.id,
             COMMAND_GUARD.id,
             TOOL_TEXT_GUARD.id,
@@ -657,12 +654,6 @@ fn a_use_that_promotes_has_somewhere_to_rise_from_and_to() {
 fn a_seats_mode_set_is_read_off_whether_anything_labels_it() {
     let labeled: &[JevMode] = &JevMode::ALL;
     let unlabeled: &[JevMode] = &[JevMode::Off, JevMode::Shadow, JevMode::On];
-    // The rule's one exception (t-168954): a seat whose answer nothing in the
-    // product carries out offers no word that acts, for the reason the rule
-    // already gives `auto` — an `on` there would be `shadow` under a name that
-    // promises otherwise. The loop verdict's `resolve_with_fallback` is not
-    // wired to any gate yet; the day it is, this row leaves the exception.
-    let shadow_only: &[JevMode] = &[JevMode::Off, JevMode::Shadow];
     for row in JEV_USES.iter() {
         assert_eq!(
             row.promotes,
@@ -671,10 +662,6 @@ fn a_seats_mode_set_is_read_off_whether_anything_labels_it() {
             row.id
         );
         let expected = if row.promotes { labeled } else { unlabeled };
-        if row.id == LOOP_VERDICT.id {
-            assert_eq!(row.modes, shadow_only, "{}", row.id);
-            continue;
-        }
         assert_eq!(row.modes, expected, "{}", row.id);
     }
     assert!(
@@ -1059,100 +1046,6 @@ fn the_notify_seat_judges_one_ring_and_rises_on_the_persons_reaction() {
     );
 }
 
-/// A fuzzy page is reordered by what the person is writing, never by a
-/// body: the seat sends the sentence in progress, the token typed and one
-/// page of candidate names with the head each row already shows, asks one
-/// closed choice over them, and rises on the comparison the person makes
-/// with every pick — the row they took against the row the judgment put
-/// first. The wall is the routing seat's, because nothing waits on it: a
-/// late answer is dropped, and the page the person already sees stands.
-#[test]
-fn the_mention_seat_reranks_a_fuzzy_page_and_rises_on_the_persons_pick() {
-    assert_eq!(jev_use("mention_rerank"), Some(&MENTION_RERANK));
-    assert_eq!(MENTION_RERANK.setting, "jevMentionRerank");
-    let sent: Vec<&str> = MENTION_RERANK.sends.iter().map(|sent| sent.at).collect();
-    assert_eq!(
-        sent,
-        [
-            "/state/intent",
-            "/state/query",
-            "/state/candidates",
-            "/state/candidates/*/name",
-            "/state/candidates/*/head",
-            "/questions/*/criteria/*",
-        ],
-        "names and heads only: no file body, no page body, no transcript"
-    );
-    assert_eq!(
-        MENTION_RERANK.sends[5].cap,
-        Cap::Uncut,
-        "an option names its row by the title the state already carries under its own cap"
-    );
-    let caps: Vec<Cap> = MENTION_RERANK.sends.iter().map(|sent| sent.cap).collect();
-    assert_eq!(caps[0], Cap::Chars(MENTION_INTENT_CHAR_CAP));
-    assert_eq!(
-        caps[1],
-        Cap::Chars(MENTION_INTENT_CHAR_CAP),
-        "the token is part of the same sentence"
-    );
-    assert_eq!(caps[2], Cap::Items(MENTION_CANDIDATE_CAP));
-    assert_eq!(caps[4], Cap::Bytes(MENTION_HEAD_BYTE_CAP));
-    // One page, and one page only: the popup's window (codex
-    // `MAX_POPUP_ROWS`), which zo's own view pins to the same number.
-    const { assert!(MENTION_CANDIDATE_CAP == 8) };
-    assert_eq!(
-        MENTION_INTENT_CHAR_CAP, RECALL_REQUEST_CHAR_CAP,
-        "the same kind of text, the same cap"
-    );
-    assert_eq!(MENTION_HEAD_BYTE_CAP, RECALL_SUMMARY_BYTE_CAP);
-
-    const { assert!(MENTION_RERANK.promotes) };
-    assert_eq!(MENTION_RERANK.agreement_kind, AgreementKind::Comparison);
-    assert_eq!(
-        MENTION_RERANK.answer_floor_permille,
-        Some(MENTION_ANSWER_FLOOR_PERMILLE)
-    );
-    assert_eq!(
-        MENTION_RERANK.agreement_floor_permille,
-        Some(MENTION_AGREEMENT_FLOOR_PERMILLE)
-    );
-    assert_eq!(
-        MENTION_RERANK.apply_deadline_ms,
-        Some(MENTION_APPLY_DEADLINE_MS),
-        "the one wall a late answer is dropped past is the row's"
-    );
-    assert_eq!(MENTION_RERANK.window_forgives, Some(FORGIVES_A_BAD_MINUTE));
-    assert_eq!(
-        MENTION_RERANK.agreement_rows_wanted,
-        Some(A_WINDOW_OF_COMPARISONS)
-    );
-    assert_eq!(
-        MENTION_RERANK.modes,
-        &[JevMode::Off, JevMode::Shadow, JevMode::On, JevMode::Auto],
-        "the recall seat's words: a person's on, and an auto that rises on its own labels"
-    );
-    assert!(MENTION_RERANK.mode_of(Some(&json!("on"))).applies());
-    assert!(
-        !MENTION_RERANK
-            .mode_of(Some(&json!("shadow")))
-            .applies_with(true)
-    );
-    assert!(
-        MENTION_RERANK
-            .mode_of(Some(&json!("auto")))
-            .applies_with(true)
-    );
-    assert!(
-        !MENTION_RERANK
-            .mode_of(Some(&json!("auto")))
-            .applies_with(false)
-    );
-    assert!(
-        !MENTION_RERANK.permits_press(1.0, crate::guarded::ControlKind::Plain),
-        "a rerank presses nothing"
-    );
-}
-
 /// A stall's answer is a row beside what the coordinator did, never an act:
 /// the use offers nothing that applies, and so nothing it could rise to.
 #[test]
@@ -1529,7 +1422,7 @@ fn the_agent_tool_seat_names_the_wires_bounds_and_never_rises() {
     );
     assert_eq!(AGENT_TOOL_DEADLINE_MS, SKILL_SEARCH_APPLY_DEADLINE_MS);
     assert_eq!(AGENT_TOOL_ASK_OPTIONS, ["yes", "no"]);
-    assert_eq!(JEV_USES.len(), 31);
+    assert_eq!(JEV_USES.len(), 27);
 }
 
 /// A person's decisions are one row of the table (t-62170), and the row
@@ -1744,114 +1637,6 @@ fn the_branching_seat_forks_a_phone_step_and_rises_on_the_walks_next_step() {
     assert_eq!(BRANCHING_APPLY_DEADLINE_MS, 1_500);
 }
 
-/// The patch review seat (t-6203) asks four Noul questions of a patch an edit
-/// has just written — its hunks, the person's words and the evidence the edit
-/// followed, never the file around them — and rises on hindsight: whether the
-/// same lines were edited again inside its window.
-#[test]
-fn the_patch_review_seat_sends_a_patch_and_its_evidence_and_rises_on_hindsight() {
-    assert_eq!(jev_use("patch_review"), Some(&PATCH_REVIEW));
-    assert_eq!(PATCH_REVIEW.setting, "jevPatchReview");
-    assert_eq!(PATCH_REVIEW.ledger, "patch-review.jsonl");
-    assert_eq!(
-        PATCH_REVIEW.modes,
-        &[JevMode::Off, JevMode::Shadow, JevMode::On, JevMode::Auto],
-        "a labeled seat offers all four words (seat contract, second correction)"
-    );
-    let sent: Vec<(&str, Cap)> = PATCH_REVIEW
-        .sends
-        .iter()
-        .map(|sent| (sent.at, sent.cap))
-        .collect();
-    assert_eq!(
-        sent,
-        [
-            ("/state/task", Cap::Chars(PATCH_REVIEW_TASK_CHAR_CAP)),
-            ("/state/patch", Cap::Bytes(PATCH_REVIEW_PATCH_BYTE_CAP)),
-            (
-                "/state/evidence",
-                Cap::Bytes(PATCH_REVIEW_EVIDENCE_BYTE_CAP)
-            ),
-            ("/state/path", Cap::Uncut),
-        ],
-        "the hunks and the evidence's tail: no file body, and the path only as a fingerprint"
-    );
-    assert_eq!(PATCH_REVIEW_TASK_CHAR_CAP, ROUTING_TASK_CHAR_CAP);
-
-    const { assert!(PATCH_REVIEW.promotes) };
-    assert_eq!(PATCH_REVIEW.agreement_kind, AgreementKind::Hindsight);
-    assert_eq!(
-        PATCH_REVIEW.answer_floor_permille,
-        Some(PATCH_REVIEW_ANSWER_FLOOR_PERMILLE)
-    );
-    assert_eq!(PATCH_REVIEW_ANSWER_FLOOR_PERMILLE, 900);
-    assert_eq!(
-        PATCH_REVIEW.agreement_floor_permille,
-        Some(PATCH_REVIEW_AGREEMENT_FLOOR_PERMILLE)
-    );
-    assert_eq!(
-        PATCH_REVIEW.apply_deadline_ms,
-        Some(PATCH_REVIEW_APPLY_DEADLINE_MS)
-    );
-    assert_eq!(PATCH_REVIEW.window_forgives, Some(FORGIVES_A_BAD_MINUTE));
-    assert_eq!(
-        PATCH_REVIEW.agreement_rows_wanted,
-        Some(A_WINDOW_OF_COMPARISONS)
-    );
-    // The permit line is the reference harness's own 0.8, and it is not the
-    // seat's answer rate: one says how sure one review must be, the other how
-    // often the seat must answer at all.
-    assert_eq!(PATCH_REVIEW_PERMIT_FLOOR_PERMILLE, 800);
-    const {
-        assert!(
-            PATCH_REVIEW_PERMIT_FLOOR_PERMILLE > 500 && PATCH_REVIEW_PERMIT_FLOOR_PERMILLE < 1_000
-        )
-    };
-    const { assert!(PATCH_REVIEW_REGRET_TURNS == 5) };
-    assert!(
-        !PATCH_REVIEW.permits_press(1.0, crate::guarded::ControlKind::Plain),
-        "a review presses nothing and blocks nothing"
-    );
-
-    assert!(PATCH_REVIEW.mode_of(Some(&json!("on"))).applies());
-    assert!(
-        !PATCH_REVIEW
-            .mode_of(Some(&json!("shadow")))
-            .applies_with(true)
-    );
-    assert!(
-        !PATCH_REVIEW
-            .mode_of(Some(&json!("auto")))
-            .applies_with(false)
-    );
-    assert!(
-        PATCH_REVIEW
-            .mode_of(Some(&json!("auto")))
-            .applies_with(true)
-    );
-    assert_eq!(PATCH_REVIEW.mode_in(&json!({})), JevMode::Off);
-    // The patch review remains before claim, the vault-pair seat, the
-    // file-pick seat, the two guards and the reflex decision.
-    assert_eq!(JEV_USES[JEV_USES.len() - 7], PATCH_REVIEW);
-    assert_eq!(JEV_USES[JEV_USES.len() - 8], CHALLENGER);
-}
-
-#[test]
-fn vault_pairs_are_recorded_for_review_without_automatic_promotion() {
-    let row = jev_use("vault_pairs").expect("vault-pair seat");
-    assert_eq!(row, &VAULT_PAIRS);
-    assert!(row.modes.contains(&JevMode::Shadow));
-    assert_eq!(row.modes, &[JevMode::Off, JevMode::Shadow, JevMode::On]);
-    assert!(!row.promotes);
-    assert_eq!(row.baseline, Baseline::AlwaysSame("none"));
-    assert!(
-        row.sends
-            .iter()
-            .any(|sent| sent.at == "/state/page_a/summary"
-                && sent.cap == Cap::Bytes(VAULT_PAIR_SUMMARY_BYTE_CAP))
-    );
-}
-
 #[test]
 fn the_file_pick_seat_rises_only_by_the_judge_and_compares_with_recent_edits() {
     use crate::jev::{FILE_PICK, FILE_PICK_ANSWER_FLOOR_PERMILLE, FILE_PICK_MATCH_FLOOR_PERMILLE};
@@ -1885,7 +1670,7 @@ fn the_file_pick_seat_rises_only_by_the_judge_and_compares_with_recent_edits() {
     assert_eq!(FILE_PICK.sends[2].cap, Cap::Uncut);
     assert_eq!(FILE_PICK.sends[3].at, "/state/files/*/about");
     assert_eq!(FILE_PICK.sends[3].cap, Cap::Bytes(200));
-    assert_eq!(JEV_USES.len(), 31);
+    assert_eq!(JEV_USES.len(), 27);
     assert_eq!(JEV_USES.get(JEV_USES.len() - 4), Some(&FILE_PICK));
 }
 
@@ -1901,7 +1686,7 @@ fn completion_claims_are_a_recording_hindsight_seat_with_bounded_evidence() {
     assert_eq!(CLAIM.sends[0].cap, Cap::Items(CLAIM_LIMIT));
     assert_eq!(CLAIM.sends[1].cap, Cap::Chars(CLAIM_TEXT_CHAR_CAP));
     assert_eq!(CLAIM.sends[2].cap, Cap::Bytes(CLAIM_EVIDENCE_BYTE_CAP));
-    assert_eq!(JEV_USES.get(JEV_USES.len() - 6), Some(&CLAIM));
+    assert_eq!(JEV_USES.get(JEV_USES.len() - 5), Some(&CLAIM));
 }
 
 /// The command guard (t-6348): right before zo runs a shell command, the
@@ -2300,7 +2085,7 @@ fn reflex_decide_sends_no_pixels_text_or_app_names() {
 /// from one part into the next.
 #[test]
 fn a_request_digest_vouches_for_the_seat_the_rubric_the_model_and_the_bytes() {
-    let digest = digest_of("patch_review", 1, "jev-1.13.0", br#"{"state":{}}"#);
+    let digest = digest_of("command_guard", 1, "jev-1.13.0", br#"{"state":{}}"#);
     assert_eq!(digest.len(), 64, "the whole SHA-256: {digest}");
     assert!(
         digest
@@ -2309,14 +2094,14 @@ fn a_request_digest_vouches_for_the_seat_the_rubric_the_model_and_the_bytes() {
     );
     assert_eq!(
         digest,
-        digest_of("patch_review", 1, "jev-1.13.0", br#"{"state":{}}"#),
+        digest_of("command_guard", 1, "jev-1.13.0", br#"{"state":{}}"#),
         "the same request, the same receipt"
     );
     for other in [
         digest_of("compaction", 1, "jev-1.13.0", br#"{"state":{}}"#),
-        digest_of("patch_review", 2, "jev-1.13.0", br#"{"state":{}}"#),
-        digest_of("patch_review", 1, "jev-latest", br#"{"state":{}}"#),
-        digest_of("patch_review", 1, "jev-1.13.0", br#"{"state":{"a":1}}"#),
+        digest_of("command_guard", 2, "jev-1.13.0", br#"{"state":{}}"#),
+        digest_of("command_guard", 1, "jev-latest", br#"{"state":{}}"#),
+        digest_of("command_guard", 1, "jev-1.13.0", br#"{"state":{"a":1}}"#),
     ] {
         assert_ne!(digest, other, "every part is in the receipt");
     }
@@ -2339,12 +2124,11 @@ fn a_request_digest_vouches_for_the_seat_the_rubric_the_model_and_the_bytes() {
 }
 
 /// A seat with comparison labels names the cheapest reader, the negative
-/// sample requirement, and its confidence bands. Vault pairs records those
-/// facts for weekly review even though it never promotes automatically.
+/// sample requirement, and its confidence bands.
 #[test]
 fn every_promoting_row_names_a_baseline_and_an_abstain_band() {
     for row in &JEV_USES {
-        let compared = row.promotes || row.id == VAULT_PAIRS.id;
+        let compared = row.promotes;
         assert_eq!(
             compared,
             row.negatives_wanted.is_some(),
@@ -2395,10 +2179,6 @@ fn every_promoting_row_names_a_baseline_and_an_abstain_band() {
     assert_eq!(
         STALL.baseline,
         Baseline::AlwaysSame(crate::stall_cause::Cause::LongRunningTool.word())
-    );
-    assert_eq!(
-        PATCH_REVIEW.baseline,
-        Baseline::AlwaysSame(PATCH_REVIEW_PERMIT)
     );
     assert_eq!(
         REFLEX_DECIDE.baseline,
@@ -2557,21 +2337,19 @@ fn an_answer_falls_in_one_band_by_its_confidence() {
     assert_eq!(low.band_of(0.599), Some(Band::Abstain));
     assert_eq!(Band::ALL.map(Band::word), ["abstain", "confirm", "act"]);
     // A seat that decides on Nouls reads a Noul's lean |2p − 1|: the
-    // cookbook's uncertain 0.30–0.70 is a lean under 400‰, and the patch
-    // review's 800‰ permit line a lean of 600‰.
+    // cookbook's uncertain 0.30–0.70 is a lean under 400‰, and a yes from
+    // 800‰ on a lean of 600‰.
+    let noul = ConfidenceBands::on_a_noul(NOUL_UNCERTAIN_TO_PERMILLE, 800);
     assert_eq!(
-        PATCH_REVIEW.confidence_bands,
-        Some(ConfidenceBands {
+        noul,
+        ConfidenceBands {
             abstain_below_permille: 400,
             act_from_permille: 600
-        })
+        }
     );
     assert_eq!(
         ConfidenceBands::on_a_noul(300, 200),
-        ConfidenceBands::on_a_noul(
-            NOUL_UNCERTAIN_TO_PERMILLE,
-            PATCH_REVIEW_PERMIT_FLOOR_PERMILLE
-        ),
+        noul,
         "a no leans as far as the yes it mirrors"
     );
     // A seat that never rises reads no band.
@@ -2609,8 +2387,7 @@ fn a_requests_hangul_share_is_counted_over_its_letters() {
 /// A seat that never rises names no apply wall (the column's own contract,
 /// [`JevUse::apply_deadline_ms`]): the wall is the latency line a rising seat
 /// is judged against, and a number nobody is judged on only tells a screen
-/// there is a stage to time. zo's summary already held every row to it; the
-/// vault-pair seat broke it on arrival (t-6345) and no core test said so.
+/// there is a stage to time.
 #[test]
 fn a_seat_that_never_rises_names_no_apply_wall() {
     for row in &JEV_USES {
@@ -2700,10 +2477,6 @@ fn every_seat_names_its_rubric_and_how_its_labels_name_a_request() {
     assert_eq!(
         AGENT_TOOL.rubric_version,
         questions::AGENT_TOOL_RUBRIC_VERSION
-    );
-    assert_eq!(
-        MENTION_RERANK.rubric_version,
-        questions::MENTION_RERANK_RUBRIC_VERSION
     );
 }
 
@@ -2827,14 +2600,6 @@ fn asked_here(row: &JevUse) -> Option<Vec<Value>> {
                 transcript: &[],
             })
             .expect("a screen asks")
-            .questions,
-        ],
-        id if id == LOOP_VERDICT.id => vec![
-            crate::loop_verdict::ask(
-                JevMode::Shadow,
-                &crate::loop_verdict::Trace::default().facts(950),
-            )
-            .expect("a seat that asks")
             .questions,
         ],
         id if id == PLACEMENT.id => {
@@ -3101,12 +2866,6 @@ fn every_seat_offers_no_option_without_the_words_that_say_what_it_means() {
                     words::SKILL_YES,
                     words::SKILL_NO,
                 ]),
-                id if id == VAULT_PAIRS.id => Asked::Spelled(
-                    words::VAULT_PAIR_LINK_LEVELS
-                        .into_iter()
-                        .chain([words::VAULT_PAIR_YES, words::VAULT_PAIR_NO])
-                        .collect(),
-                ),
                 id if id == COMMAND_GUARD.id => Asked::Spelled(
                     words::COMMAND_GUARD_QUESTIONS
                         .iter()
@@ -3123,8 +2882,6 @@ fn every_seat_offers_no_option_without_the_words_that_say_what_it_means() {
                     ZO_STEP_EFFORT.id,
                     COMPACTION.id,
                     AGENT_TOOL.id,
-                    MENTION_RERANK.id,
-                    PATCH_REVIEW.id,
                     CLAIM.id,
                     FILE_PICK.id,
                 ]
@@ -3187,9 +2944,7 @@ fn every_seat_says_what_its_request_name_picks_out() {
     for row in &JEV_USES {
         let expected = match row.id {
             id if id == ROUTING.id => Naming::Turn,
-            id if [RECALL.id, MENTION_RERANK.id, SKILLS.id, SKILL_SUGGESTION.id].contains(&id) => {
-                Naming::Words
-            }
+            id if [RECALL.id, SKILLS.id, SKILL_SUGGESTION.id].contains(&id) => Naming::Words,
             _ => Naming::Request,
         };
         assert_eq!(row.names, expected, "{}", row.id);
@@ -3304,7 +3059,6 @@ fn every_seat_that_guards_is_on_a_short_wall() {
     for seat in [
         &COMMAND_GUARD,
         &TOOL_TEXT_GUARD,
-        &PATCH_REVIEW,
         &CLAIM,
         &BROWSER,
         &DESKTOP,
@@ -3384,53 +3138,4 @@ fn a_provider_that_writes_its_own_probabilities_records_instead_of_acting() {
         calibrated_in(&unreadable),
         "a provider nobody can read changes no mode: the door refuses its requests"
     );
-}
-
-/// The loop verdict (t-168954) is a shadow-only seat: it offers no word that
-/// acts, stands at `off` even under the one switch, sends no text the door
-/// would clear, never promotes, and takes nothing from another seat's word.
-#[test]
-fn the_loop_verdict_is_a_shadow_only_seat_that_stands_at_off_and_sends_no_text() {
-    assert_eq!(jev_use("loop_verdict"), Some(&LOOP_VERDICT));
-    assert_eq!(LOOP_VERDICT.setting, "jevLoopVerdict");
-    assert_eq!(LOOP_VERDICT.ledger, "loop-verdict.jsonl");
-    assert_eq!(LOOP_VERDICT.modes, &[JevMode::Off, JevMode::Shadow]);
-    assert!(LOOP_VERDICT.modes.contains(&JevMode::Off));
-    assert_eq!(LOOP_VERDICT.repeat, None);
-    const { assert!(!LOOP_VERDICT.promotes) };
-    assert_eq!(LOOP_VERDICT.baseline, Baseline::None);
-    assert_eq!(LOOP_VERDICT.apply_deadline_ms, None);
-    assert_eq!(LOOP_VERDICT.confidence_bands, None);
-    assert!(
-        LOOP_VERDICT.sends.is_empty(),
-        "counts and the product's own words only: nothing for the door to clear"
-    );
-    assert_eq!(LOOP_VERDICT_DEADLINE_MS, 1_500);
-    assert_eq!(
-        LOOP_VERDICT.rubric_version,
-        crate::loop_verdict::LOOP_VERDICT_RUBRIC_VERSION
-    );
-    for mode in LOOP_VERDICT.modes {
-        assert!(!mode.applies_with(true), "{} acts", mode.key());
-    }
-
-    // `on` and `auto` are words this seat does not offer, so they read as off.
-    for word in ["on", "auto"] {
-        let root = json!({ SMART_SETTINGS_KEY: { LOOP_VERDICT.setting: word } });
-        assert_eq!(LOOP_VERDICT.mode_in(&root), JevMode::Off, "{word}");
-    }
-    // The one switch does not start it, and no other seat's word does either.
-    let switched =
-        json!({ SMART_SETTINGS_KEY: { door::JEV_SETTINGS_KEY: { door::ENABLED_SETTING: true } } });
-    assert_eq!(LOOP_VERDICT.mode_in(&switched), JevMode::Off);
-    for row in JEV_USES.iter().filter(|row| row.id != LOOP_VERDICT.id) {
-        let root = json!({ SMART_SETTINGS_KEY: { row.setting: "shadow" } });
-        assert_eq!(LOOP_VERDICT.mode_in(&root), JevMode::Off, "{}", row.id);
-    }
-    // A person's own `shadow` asks, and still applies nothing.
-    let shadow =
-        fixtures::selected(json!({ SMART_SETTINGS_KEY: { LOOP_VERDICT.setting: "shadow" } }));
-    assert_eq!(LOOP_VERDICT.mode_in(&shadow), JevMode::Shadow);
-    assert!(LOOP_VERDICT.mode_in(&shadow).asks());
-    assert!(!LOOP_VERDICT.mode_in(&shadow).applies());
 }

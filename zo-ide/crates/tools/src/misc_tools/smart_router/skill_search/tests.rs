@@ -295,7 +295,7 @@ fn a_late_judgment_of_an_ended_turn_does_not_label_the_next_turn() {
     let (release, waiting) = tokio::sync::oneshot::channel::<()>();
     let (landed, done) = std::sync::mpsc::channel();
     let delayed_cwd = cwd.clone();
-    super::super::patch_review::detach(async move {
+    super::super::jev_gate::detach(async move {
         waiting.await.expect("release first judgment");
         mark_pending_suggestion_judged(&delayed_cwd, first, Some("docx"), SkillRequestName { task: 1, catalog: 2, at: 3 });
         landed.send(()).expect("signal settled judgment");
@@ -328,7 +328,7 @@ fn a_judgment_that_lands_in_its_own_turn_still_labels_it() {
     let (release, waiting) = tokio::sync::oneshot::channel::<()>();
     let (landed, done) = std::sync::mpsc::channel();
     let delayed_cwd = cwd.clone();
-    super::super::patch_review::detach(async move {
+    super::super::jev_gate::detach(async move {
         waiting.await.expect("release judgment");
         mark_pending_suggestion_judged(&delayed_cwd, generation, Some("docx"), SkillRequestName { task: 1, catalog: 2, at: 3 });
         landed.send(()).expect("signal settled judgment");

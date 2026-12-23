@@ -355,7 +355,7 @@ async fn sleep_unless_steered(delay: Duration, steering: &SteeringQueue, notices
     let started = std::time::Instant::now();
     loop {
         let slept = started.elapsed();
-        if slept >= delay || steering_pending(steering) || notices.has_newer_than(None) {
+        if slept >= delay || steering_pending(steering) || notices.has_unread() {
             return slept.min(delay);
         }
         tokio::time::sleep(STEERING_INTERRUPT_POLL_INTERVAL.min(delay.saturating_sub(slept))).await;
@@ -542,14 +542,10 @@ fn network_wait_warn(host: &str, delay: Duration, waited: Duration, attempt: u32
 /// or refused TCP connect says yes; DNS failure, no route, or a probe that
 /// times out says no (this machine's stealth firewall drops a closed port's
 /// SYN rather than refusing it, so a timeout is the common "no" even for a
-/// live link to a dead port — the provider's port is never dead). An empty
-/// host — an error that named none — is answered optimistically after one
-/// backoff, so the re-run itself becomes the probe.
-async fn network_reaches(host: &str) -> bool {
-    network_reaches_port(host, 443).await
-}
-
-async fn network_reaches_port(host: &str, port: u16) -> bool {
+/// live link to a dead port — which is why `port` is the one the request was
+/// going to). An empty host — an error that named none — is answered
+/// optimistically after one backoff, so the re-run itself becomes the probe.
+async fn network_reaches(host: &str, port: u16) -> bool {
     if host.is_empty() {
         return true;
     }
@@ -1876,7 +1872,7 @@ where
                         &mut stream_fut,
                         &mut probe_rx,
                         &render_tx,
-                        || steering_pending(&self.steering) || self.window_notices.has_newer_than(notice.as_ref()),
+                        || steering_pending(&self.steering),
                         &self.hook_abort_signal,
                         !steering_reissued,
                         &mut stream_stamps,
@@ -2158,15 +2154,15 @@ where
                                 // 연결되면 자동으로 이어가야함", 2026-09-02). The
                                 // answer that was cut off restarts; nothing of it
                                 // ran, so nothing is done twice.
-                                if let Some(host) =
-                                    core_types::retry_signal::network_outage_host(&error.to_string())
+                                if let Some((host, port)) =
+                                    core_types::retry_signal::network_outage_address(&error.to_string())
                                 {
                                     if await_network_return(
                                         &self.hook_abort_signal,
                                         &render_tx,
                                         &id_gen,
                                         &host,
-                                        || network_reaches(&host),
+                                        || network_reaches(&host, port),
                                     )
                                     .await
                                     {
@@ -2310,15 +2306,15 @@ where
                                 // 연결되면 자동으로 이어가야함", 2026-09-02). The
                                 // answer that was cut off restarts; nothing of it
                                 // ran, so nothing is done twice.
-                                if let Some(host) =
-                                    core_types::retry_signal::network_outage_host(&error.to_string())
+                                if let Some((host, port)) =
+                                    core_types::retry_signal::network_outage_address(&error.to_string())
                                 {
                                     if await_network_return(
                                         &self.hook_abort_signal,
                                         &render_tx,
                                         &id_gen,
                                         &host,
-                                        || network_reaches(&host),
+                                        || network_reaches(&host, port),
                                     )
                                     .await
                                     {
@@ -2933,7 +2929,7 @@ where
                     &mut truncation_continuations,
                 );
                 if steers.is_empty() && !truncated {
-                    if self.window_notices.has_newer_than(None) {
+                    if self.window_notices.has_unread() {
                         steering_reissued = false;
                         continue;
                     }
@@ -4017,11 +4013,9 @@ where
         }
         // The files its own tool wrote, before any hook speaks (t-132606).
         self.note_file_writes(&told_name, &output, is_error);
-        // The patch review seat reads the tool's own envelope, so it is kept
-        // before any hook merges text into it (t-6203).
-        let reviewed = (!is_error && self.reviews_edits_of(&told_name)).then(|| output.clone());
-        // So does the text guard, for a block a file read, a web tool, the
-        // window's browser or an MCP tool handed back (t-6348).
+        // The text guard reads the tool's own envelope, so a block a file read,
+        // a web tool, the window's browser or an MCP tool handed back goes to
+        // it before any hook merges text into it (t-6348).
         let mut text_asked = self.text_guard_ask(&p.tool_use_id, &told_name, &output, is_error);
         if options.notify_slow {
             crate::notifications::notify_if_slow(
@@ -4125,12 +4119,6 @@ where
             is_error,
             batch_hard_stops,
         );
-        // The patch review seat's line, model-facing only and last: a hook
-        // that failed the result took the patch with it.
-        if let Some(pristine) = reviewed.filter(|_| !is_error) {
-            let note = self.reviewed_edit_note(&p.tool_use_id, &told_name, &pristine).await;
-            output = super::reviewed_edit::with_review_note(output, note);
-        }
         // The tool guards' fence and lines, model-facing only (t-6348).
         output = self
             .guarded_result(&p.tool_use_id, &told_name, text_asked, output, is_error)
@@ -4226,16 +4214,16 @@ mod network_wait_tests {
         // A port something listens on is a link that works.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let port = listener.local_addr().expect("addr").port();
-        assert!(super::network_reaches_port("127.0.0.1", port).await, "a listener is reachable");
+        assert!(super::network_reaches("127.0.0.1", port).await, "a listener is reachable");
         // A host that names nothing is answered optimistically: the re-run is
         // the probe then.
-        assert!(super::network_reaches("").await);
+        assert!(super::network_reaches("", 443).await);
         // A name that resolves to nothing is no link at all.
-        assert!(!super::network_reaches("nonexistent.invalid").await);
+        assert!(!super::network_reaches("nonexistent.invalid", 443).await);
         // RFC 5737 TEST-NET-1 is unroutable: the connect times out or the
         // local stack rejects it, and either is "no link".
         let started = std::time::Instant::now();
-        assert!(!super::network_reaches("192.0.2.1").await, "a black hole is not reachable");
+        assert!(!super::network_reaches("192.0.2.1", 443).await, "a black hole is not reachable");
         assert!(started.elapsed() <= super::NETWORK_PROBE_TIMEOUT + std::time::Duration::from_secs(2));
         drop(listener);
     }

@@ -18,9 +18,9 @@ use zerocode_core::jev::summary::{
     self, wilson_lower, ConfidenceTally, AGREED, AT, BASELINE_AGREED, LABEL, NOT_COMPARED, REQUESTS, WILSON_Z_95,
 };
 use zerocode_core::jev::{
-    Band, JevUse, AGENT_TOOL, CLAIM, COMMAND_GUARD, COMPACTION, CUSTOM_DECISIONS, FILE_PICK, JEV_USES, MENTION_RERANK, NOTIFY,
-    PATCH_REVIEW, PLACEMENT, PLACEMENT_SEEN_DWELL_MS, RECALL, ROUTING, SKILLS, SKILL_SUGGESTION, STALL, SUMMON, TOOL_TEXT_GUARD,
-    VAULT_PAIRS, ZO_STEP_EFFORT,
+    Band, JevUse, AGENT_TOOL, CLAIM, COMMAND_GUARD, COMPACTION, CUSTOM_DECISIONS, FILE_PICK, JEV_USES, NOTIFY,
+    PLACEMENT, PLACEMENT_SEEN_DWELL_MS, RECALL, ROUTING, SKILLS, SKILL_SUGGESTION, STALL, SUMMON, TOOL_TEXT_GUARD,
+    ZO_STEP_EFFORT,
 };
 use zerocode_core::{notify_call, orchestration, stall_cause, step_effort, worker_placement};
 
@@ -40,9 +40,9 @@ const OUT_ENV: &str = "ZEROCODE_LABEL_AUDIT_OUT";
 /// ledger is the window's, under the zo home's `jev/`. A name alone is not a seat:
 /// zo's step governor wrote the window effort seat's file name before it had
 /// a ledger of its own.
-const ZO_WRITES: [&JevUse; 15] = [
-    &ROUTING, &RECALL, &SKILLS, &SKILL_SUGGESTION, &ZO_STEP_EFFORT, &COMPACTION, &AGENT_TOOL, &MENTION_RERANK, &PATCH_REVIEW,
-    &CLAIM, &VAULT_PAIRS, &FILE_PICK, &COMMAND_GUARD, &TOOL_TEXT_GUARD, &CUSTOM_DECISIONS,
+const ZO_WRITES: [&JevUse; 12] = [
+    &ROUTING, &RECALL, &SKILLS, &SKILL_SUGGESTION, &ZO_STEP_EFFORT, &COMPACTION, &AGENT_TOOL, &CLAIM,
+    &FILE_PICK, &COMMAND_GUARD, &TOOL_TEXT_GUARD, &CUSTOM_DECISIONS,
 ];
 
 /// Marks counted one way.
@@ -529,25 +529,6 @@ fn zo_step(rows: &[Value]) -> Audit {
     audit
 }
 
-/// The patch review: its label is unchanged; "always permit" is marked on
-/// the same hindsight. Under its recommendation (`off`) it asks nothing now.
-fn patch_review(rows: &[Value]) -> Audit {
-    let mut audit = as_written(rows);
-    audit.baseline = Marks::default();
-    audit.requests_after = 0;
-    audit.note("requests after: under its recommendation, `off` (a word a person wrote still asks)".to_string());
-    for label in rows.iter().filter(|row| agreed(row).is_some()) {
-        let hindsight = str_of(label, "hindsight").unwrap_or_default();
-        let stood = [runtime::patch_review::Hindsight::Stood { receipt: true }, runtime::patch_review::Hindsight::Stood {
-            receipt: false,
-        }]
-        .iter()
-        .any(|stood| stood.word() == hindsight);
-        audit.baseline.add(stood);
-    }
-    audit
-}
-
 /// Every seat's audit, in the table's order.
 fn audit_seed(seed: &Value) -> Vec<(&'static JevUse, Audit)> {
     let rows_in = |home: &str, ledger: &str| -> Vec<Value> {
@@ -598,7 +579,6 @@ fn audit_seed(seed: &Value) -> Vec<(&'static JevUse, Audit)> {
                 id if id == NOTIFY.id => notify(&rows),
                 id if id == RECALL.id => recall(&rows),
                 id if id == ZO_STEP_EFFORT.id => zo_step(&rows),
-                id if id == PATCH_REVIEW.id => patch_review(&rows),
                 _ => as_written(&rows),
             };
             (seat, audit)

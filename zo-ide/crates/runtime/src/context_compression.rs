@@ -173,10 +173,12 @@ pub fn wire_tool_output(
 }
 
 /// The uncached wire transform: strip any recovery notice, compress the body,
-/// then re-append the notice. Only the wire compacts named envelopes;
-/// doing so at dispatch would store a recovery artifact for mere indentation.
+/// then re-append the notice and what the conversation wrote after the result.
+/// Only the wire compacts named envelopes; doing so at dispatch would store a
+/// recovery artifact for mere indentation.
 fn compress_wire_view(output: &str, tool_name: &str, rewrite: WireRewrite) -> String {
-    let (body, recovery_notice) = split_recovery_notice(output);
+    let (envelope, after) = split_envelope(output);
+    let (body, recovery_notice) = take_recovery_notice(envelope);
     let mut content = match CoreTool::of(tool_name) {
         Some(tool) => compress_core(&body, tool, None, rewrite),
         None => compress_named_envelope(&body, tool_name),
@@ -185,7 +187,21 @@ fn compress_wire_view(output: &str, tool_name: &str, rewrite: WireRewrite) -> St
         content.push('\n');
         content.push_str(&notice);
     }
+    content.push_str(after);
     content
+}
+
+/// A stored result as the JSON envelope its tool returned and whatever was
+/// written after it: a hook's words, a repetition notice, a review's line, the
+/// way back to a cut output. All of `output` and nothing when it does not open
+/// with a whole JSON object.
+pub(crate) fn split_envelope(output: &str) -> (&str, &str) {
+    let mut values = serde_json::Deserializer::from_str(output).into_iter::<serde::de::IgnoredAny>();
+    if output.starts_with('{') && matches!(values.next(), Some(Ok(_))) {
+        output.split_at(values.byte_offset())
+    } else {
+        (output, "")
+    }
 }
 
 /// Most bytes of views the wire-compression memo keeps.
@@ -298,12 +314,8 @@ fn wire_memo_put(key: (u64, u64), value: &str) {
     }
 }
 
-fn split_recovery_notice(output: &str) -> (Cow<'_, str>, Option<String>) {
-    const MARKER: &str = "\n[full output preserved — call retrieve_tool_output";
-    if let Some(index) = output.rfind(MARKER) {
-        let (body, notice) = output.split_at(index);
-        return (Cow::Borrowed(body), Some(notice.trim_start().to_string()));
-    }
+/// The recovery notice a cut result carries as a key of its envelope.
+fn take_recovery_notice(output: &str) -> (Cow<'_, str>, Option<String>) {
     // Don't parse the entire result just to find out there is no notice.
     // A JSON key can also spell any of its letters with a Unicode escape.
     if !output.contains("\"recoveryNotice\"") && !output.contains("\\u") {
@@ -1050,7 +1062,7 @@ fn outline_view(file: &crate::file_ops::TextFilePayload) -> Option<String> {
         return None;
     }
 
-    // `start_line` is 1-based; `read_file`'s `offset` is a 0-based line index.
+    // `start_line` is 1-based, and so is the line `read_file`'s `offset` names.
     let first_line = file.start_line;
     let mut out = String::with_capacity(file.content.len() / 3);
     if file.content_truncated {
@@ -1092,8 +1104,7 @@ fn outline_view(file: &crate::file_ops::TextFilePayload) -> Option<String> {
         } else {
             let _ = writeln!(
                 out,
-                "    ⟨lines {from}-{to} elided · {READ} offset={} limit={count}⟩",
-                from - 1
+                "    ⟨lines {from}-{to} elided · {READ} offset={from} limit={count}⟩"
             );
         }
     }
@@ -1806,6 +1817,56 @@ mod tests {
         raw.push_str("\n[auto-format] reformatted");
         let out = compress_tool_output(&raw, "read_file", None);
         assert!(!out.was_compressed);
+    }
+
+    /// What the conversation writes after a result leaves the result's view as
+    /// short as it was. With one line after it, a created file went back to the
+    /// model whole: 9,146 tokens where 64 say the same (2026-12-23).
+    #[test]
+    fn a_line_after_a_result_leaves_its_view_as_it_was() {
+        let line = "\n\n[zo:command-guard] this command deletes 3 files";
+        let new_file = "fn added() {}\n".repeat(40);
+        let patch = serde_json::json!([{
+            "oldStart": 1, "oldLines": 1, "newStart": 1, "newLines": 1, "lines": ["-let a = 1;", "+let a = 2;"],
+        }]);
+        for (tool, envelope) in [
+            ("read_file", read_file_envelope("/ws/a.rs", &new_file)),
+            ("bash", bash_envelope(&new_file, "")),
+            (
+                "write_file",
+                pretty(&serde_json::json!({
+                    "type": "create", "filePath": "/ws/a.rs", "content": new_file, "structuredPatch": patch,
+                })),
+            ),
+            (
+                "edit_file",
+                pretty(&serde_json::json!({
+                    "filePath": "/ws/a.rs", "oldString": new_file, "newString": new_file, "structuredPatch": patch,
+                })),
+            ),
+            (
+                "grep_search",
+                pretty(&serde_json::json!({
+                    "mode": "files_with_matches", "numFiles": 2, "filenames": ["/ws/a.rs", "/ws/b.rs"],
+                })),
+            ),
+            (
+                "edit_file",
+                pretty(&serde_json::json!({
+                    "filePath": "/ws/a.rs", "oldString": new_file, "newString": new_file, "structuredPatch": patch,
+                    "recoveryNotice": "[full output preserved]",
+                })),
+            ),
+            ("TodoWrite", pretty(&serde_json::json!({"oldTodos": [], "newTodos": [{"content": "ship  it"}]}))),
+        ] {
+            let view = wire_tool_output(&envelope, tool, false, WireRewrite::Full);
+            assert!(view.len() < envelope.len(), "{tool}: {view}");
+            let with_line = wire_tool_output(&format!("{envelope}{line}"), tool, false, WireRewrite::Full);
+            assert_eq!(with_line, format!("{view}{line}"), "{tool}");
+        }
+        // Another tool's text is content: every byte of it stays.
+        let foreign = format!("{}{line}", pretty(&serde_json::json!({"rows": [1, 2]})));
+        assert_eq!(wire_tool_output(&foreign, "mcp__db__query", false, WireRewrite::Full), foreign);
     }
 
     #[test]
@@ -2880,7 +2941,9 @@ mod tests {
                     .and_then(|rest| rest.split('⟩').next())
                     .and_then(|n| n.parse().ok())
                     .expect("marker carries limit");
-                for original in &lines[offset..offset + limit] {
+                // The line the read itself starts at for that offset.
+                let start = core_types::tool_input::read_start_index(offset);
+                for original in &lines[start..start + limit] {
                     rebuilt.push((*original).to_string());
                 }
             } else {

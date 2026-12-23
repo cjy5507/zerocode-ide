@@ -534,6 +534,13 @@ pub trait AsyncApiClient: Send + Sync {
     fn destination(&self) -> Option<String> {
         None
     }
+
+    /// This client for a request that runs beside the turn's own and leaves
+    /// nothing behind for the turn's next one. `None`, the default, when the
+    /// two cannot run at once.
+    fn beside_turn(&self) -> Option<Arc<dyn AsyncApiClient>> {
+        None
+    }
 }
 
 #[cfg(test)]

@@ -43,7 +43,7 @@ picker = importlib.util.module_from_spec(_spec)
 sys.modules.setdefault(_spec.name, picker)
 _spec.loader.exec_module(picker)
 
-# `HARNESS_TAG_OPEN` in `zo-ide/crates/runtime/src/patch_review.rs`: a user
+# `HARNESS_TAG_OPEN` in `zo-ide/crates/runtime/src/persons_words.rs`: a user
 # message that opens with it continues the turn before it.
 HARNESS_TAG_OPEN = "[zo:"
 
@@ -61,7 +61,7 @@ STATE_DIR = ("state", "smart-router")
 
 def person_turns(rows: list[dict]) -> int:
     """User messages that speak and do not continue a harness note — the
-    turns a person began (`runtime::patch_review::persons_turns`)."""
+    turns a person began (`runtime::persons_words::persons_turns`)."""
     turns = 0
     for row in rows:
         if row.get("type") != "message":

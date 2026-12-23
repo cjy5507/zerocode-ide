@@ -237,7 +237,7 @@ fn digest_read_file_envelope(output: &str, limit: usize) -> Option<String> {
     parsed.file.content_truncated = true;
     parsed.file.original_content_chars = Some(original_chars);
     let note = format!(
-        "content shortened to {limit} chars of {original_chars} — re-read a narrower window with offset/limit (0-based lines)"
+        "content shortened to {limit} chars of {original_chars} — re-read a narrower window with offset/limit (offset: the first line, counted from 1)"
     );
     parsed.file.notice = Some(match parsed.file.notice.take() {
         Some(existing) => format!("{existing} · {note}"),

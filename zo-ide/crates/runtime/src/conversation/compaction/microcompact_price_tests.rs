@@ -7,10 +7,11 @@
 //! hours on this machine (2026-10-27/28, Opus 5.5) 69 firings re-wrote 13.35M
 //! tokens to clear 2.79M.
 
+use super::super::summary_ahead::SummaryAhead;
 use super::super::{ApiClient, ApiRequest, AssistantEvent, ConversationRuntime, RuntimeError, StaticToolExecutor};
 use super::{
-    MicrocompactPricing, MICROCOMPACT_KEEP_RECENT_RESULTS_LARGE_WINDOW,
-    MICROCOMPACT_MIN_OUTPUT_BYTES, MICROCOMPACT_PAYBACK_REQUESTS,
+    MicrocompactPricing, MICROCOMPACT_KEEP_RECENT_RESULTS, MICROCOMPACT_KEEP_RECENT_RESULTS_LARGE_WINDOW,
+    MICROCOMPACT_LARGE_WINDOW_TOKENS, MICROCOMPACT_MIN_OUTPUT_BYTES, MICROCOMPACT_PAYBACK_REQUESTS,
 };
 use crate::compact::{token_count, CachePrices};
 use crate::permissions::{PermissionMode, PermissionPolicy};
@@ -162,18 +163,58 @@ fn thinking_the_edit_orphans_counts_as_saved_only_where_the_model_drops_it() {
     assert!(!sample_quote(Some(3)).pays_back_at(prices, between, false));
 }
 
+/// Every provider's price row says what a cached read and a write cost, so
+/// the trim is weighed there as it is on Claude: over nine days to 2026-12-23
+/// the token rule took 91 trims on Gemini and GPT, and 81 never paid back.
+#[test]
+fn a_priced_model_of_any_provider_weighs_a_trim_by_its_own_rates() {
+    let _env = crate::test_env_lock();
+    for model in ["gpt-6.2-astra", "gemini-4-neon"] {
+        assert!(api::CacheRates::for_anthropic_model(model).is_none());
+        let mut runtime = runtime_on(model);
+        let keep = if runtime.context_window() >= MICROCOMPACT_LARGE_WINDOW_TOKENS {
+            MICROCOMPACT_KEEP_RECENT_RESULTS_LARGE_WINDOW
+        } else {
+            MICROCOMPACT_KEEP_RECENT_RESULTS
+        };
+        tool_loop(&mut runtime, 2 * keep, 4_000);
+        let quote = crate::microcompact_quote(&runtime.session, keep, MICROCOMPACT_MIN_OUTPUT_BYTES);
+        assert!(quote.pays_back_within(MICROCOMPACT_PAYBACK_REQUESTS), "{model}: the token rule takes it: {quote:?}");
+        let threshold = runtime.microcompact_input_tokens_threshold();
+        let fired = runtime.maybe_microcompact_for_tokens(threshold);
+        assert!(fired.is_none(), "{model}: its own rates decline it: {fired:?}");
+    }
+}
+
 /// A model the price table does not price keeps the token comparison: the
 /// same loop the red case declines on Opus 5.5 still fires.
 #[test]
 fn an_unpriced_model_keeps_the_token_rule() {
     let _env = crate::test_env_lock();
-    let model = "gpt-5.5";
-    assert!(api::CacheRates::for_anthropic_model(model).is_none());
+    let model = "acme-coder-1";
+    assert!(model_prices::price(model).is_none());
     let mut runtime = runtime_on(model);
     tool_loop(&mut runtime, 30 + MICROCOMPACT_KEEP_RECENT_RESULTS_LARGE_WINDOW, 4_000);
     let threshold = runtime.microcompact_input_tokens_threshold();
     let fired = runtime.maybe_microcompact_for_tokens(threshold);
     assert!(fired.is_some(), "the token rule takes this trim on an unpriced model");
+}
+
+/// The trim the token rule takes above is not run while the next compaction's
+/// summary is on its way: that compaction rewrites the conversation anyway.
+#[tokio::test]
+async fn nothing_is_trimmed_while_a_summary_is_on_its_way() {
+    let _env = crate::test_env_lock();
+    let mut runtime = runtime_on("acme-coder-1");
+    tool_loop(&mut runtime, 30 + MICROCOMPACT_KEEP_RECENT_RESULTS_LARGE_WINDOW, 4_000);
+    let newest_answer = runtime.session.messages.len() - 2;
+    let writing = tokio::spawn(std::future::pending());
+    runtime.summary_ahead = Some(SummaryAhead::of(&runtime.session, newest_answer, writing));
+
+    let threshold = runtime.microcompact_input_tokens_threshold();
+    let fired = runtime.maybe_microcompact_for_tokens(threshold);
+
+    assert!(fired.is_none(), "a trim ran under a summary that is being written: {fired:?}");
 }
 
 /// The prices never stand between a request and the provider's ceiling: at
@@ -274,7 +315,7 @@ fn past_the_full_tier_with_no_summary_the_payback_horizon_runs_to_the_ceiling() 
 fn a_firing_leaves_its_quote_and_prices_for_the_ledger() {
     let pricing = MicrocompactPricing {
         prices: Some(opus_prices(api::CacheTtl::FiveMinutes)),
-        ttl: api::CacheTtl::FiveMinutes,
+        ttl: Some(api::CacheTtl::FiveMinutes),
         horizon_requests: 24.2,
         drops_orphaned_thinking: true,
     };
@@ -292,7 +333,7 @@ fn a_firing_leaves_its_quote_and_prices_for_the_ledger() {
     assert!(row.drops_orphaned_thinking);
     assert_eq!(row.decision, "pays_back");
 
-    let unpriced = MicrocompactPricing { prices: None, ..pricing };
+    let unpriced = MicrocompactPricing { prices: None, ttl: None, ..pricing };
     let row = unpriced.ledger_quote(&sample_quote(Some(3)), 416_000, 420_000, "token_rule");
     assert_eq!((row.read_per_mille, row.write_per_mille, row.ttl), (None, None, None));
     assert_eq!(row.breakeven_requests, None);

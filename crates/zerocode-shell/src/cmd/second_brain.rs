@@ -160,6 +160,23 @@ pub(crate) fn adopt_weekly_review_in(config_root: &Path, vault: &Path) -> Result
     Ok(true)
 }
 
+/// Give a review job nobody edited this build's words. The job holds a copy made
+/// when its switch was turned on, so no later fix to them reached it. Its hour,
+/// its own switch and its last run stay.
+fn renew_weekly_review_words_in(config_root: &Path, vault: &Path) -> Result<(), String> {
+    let _store = automation_store_domain();
+    let mut rows = stored_automations(config_root);
+    let Some(job) = rows.iter_mut().find(|job| {
+        job.id == zerocode_core::second_brain::WEEKLY_REVIEW_AUTOMATION_ID
+            && Path::new(&job.workspace) == vault
+            && zerocode_core::second_brain::is_an_earlier_weekly_review(&job.prompt, vault)
+    }) else {
+        return Ok(());
+    };
+    job.prompt = zerocode_core::second_brain::weekly_review_prompt(vault);
+    write_automations(config_root, &rows)
+}
+
 /// At boot, the review's job as the saved switch says (t-77377). A switch an
 /// older build turned on is moved to a job once, and the move is written in
 /// the legacy-migration ledger (t-77713): after it a boot writes no job where
@@ -175,6 +192,7 @@ pub(crate) fn weekly_review_at_boot(
     if !switch_on {
         return Ok(false);
     }
+    renew_weekly_review_words_in(config_root, vault)?;
     if legacy_migration_completed(settings, LegacyMigration::WeeklyReviewJob)? {
         let elsewhere = stored_automations(config_root).iter().any(|job| {
             job.id == zerocode_core::second_brain::WEEKLY_REVIEW_AUTOMATION_ID

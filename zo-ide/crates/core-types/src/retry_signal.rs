@@ -250,8 +250,11 @@ pub fn human_reset_wait(wait: Duration) -> String {
     format!("{}h {}m", minutes / 60, minutes % 60)
 }
 
+/// The host and port a request that lost the network was going to: the port
+/// its URL names, else its scheme's. The host is empty when `message` names
+/// none; `None` when it does not say the network failed.
 #[must_use]
-pub fn network_outage_host(message: &str) -> Option<String> {
+pub fn network_outage_address(message: &str) -> Option<(String, u16)> {
     let lower = message.to_ascii_lowercase();
     let outage = lower.contains("error sending request")
         || lower.contains("error trying to connect")
@@ -263,15 +266,15 @@ pub fn network_outage_host(message: &str) -> Option<String> {
     if !outage {
         return None;
     }
-    let host = message
-        .split_once("://")
-        .map(|(_, rest)| rest)
-        .map(|rest| rest.split(['/', ')', ' ', '?', '"']).next().unwrap_or(""))
-        .map(|authority| authority.rsplit('@').next().unwrap_or(authority))
-        .map(|host_port| host_port.split(':').next().unwrap_or(host_port))
-        .filter(|host| !host.is_empty())
-        .map(str::to_string);
-    Some(host.unwrap_or_default())
+    let (scheme, rest) = message.split_once("://").unwrap_or_default();
+    let scheme_port = if scheme.ends_with("http") { 80 } else { 443 };
+    let authority = rest.split(['/', ')', ' ', '?', '"']).next().unwrap_or("");
+    let authority = authority.rsplit('@').next().unwrap_or(authority);
+    let (host, port) = authority
+        .rsplit_once(':')
+        .and_then(|(host, port)| Some((host, port.parse().ok()?)))
+        .unwrap_or((authority, scheme_port));
+    Some((host.trim_matches(['[', ']']).to_string(), port))
 }
 
 /// True when the lowercased error text carries a *non-capacity* transient
@@ -874,7 +877,7 @@ mod tests {
         refusal_route_warn, refusal_stands_notice, refusal_switch_question,
         refusal_switch_unanswered_notice, refusal_switch_unasked_notice,
         QUOTA_FALLBACK_ACTIVE_NOTICE_PREFIX, QUOTA_HOLD_NOTICE_PREFIX,
-        RetrySignal, classify_error_text, network_outage_host,
+        RetrySignal, classify_error_text, network_outage_address,
         parse_quota_fallback_model,
     };
     use std::time::Duration;
@@ -898,25 +901,28 @@ mod tests {
         );
     }
 
-    /// A request that never left the machine names the host it was for; a
-    /// provider that answered, a refusal, or a timeout is not an outage.
+    /// A request that never left the machine names the host and port it was
+    /// for; a provider that answered, a refusal, or a timeout is not an outage.
     #[test]
-    fn a_network_outage_is_told_from_a_provider_fault_and_names_its_host() {
+    fn a_network_outage_is_told_from_a_provider_fault_and_names_its_address() {
+        for (url, host, port) in [
+            ("https://chatgpt.com/backend-api/codex/responses", "chatgpt.com", 443),
+            ("http://127.0.0.1:8080/v1/messages", "127.0.0.1", 8080),
+            ("http://models.example.com/v1", "models.example.com", 80),
+            ("https://key@models.example.com:8443/v1", "models.example.com", 8443),
+            ("http://[::1]:11434/v1", "::1", 11434),
+            ("https://[::1]/v1", "::1", 443),
+        ] {
+            let text = format!("provider stream: transport error sending request for url ({url}): client error");
+            assert_eq!(network_outage_address(&text), Some((host.to_string(), port)), "{url}");
+        }
         assert_eq!(
-            network_outage_host(
-                "provider stream: transport error sending request for url \
-                 (https://chatgpt.com/backend-api/codex/responses): client error"
-            )
-            .as_deref(),
-            Some("chatgpt.com")
+            network_outage_address("error trying to connect: dns error: failed to lookup address"),
+            Some((String::new(), 443))
         );
-        assert_eq!(
-            network_outage_host("error trying to connect: dns error: failed to lookup address").as_deref(),
-            Some("")
-        );
-        assert_eq!(network_outage_host("api returned 503 overloaded"), None);
-        assert_eq!(network_outage_host("connection refused (os error 61)"), None);
-        assert_eq!(network_outage_host("operation timed out"), None);
+        assert_eq!(network_outage_address("api returned 503 overloaded"), None);
+        assert_eq!(network_outage_address("connection refused (os error 61)"), None);
+        assert_eq!(network_outage_address("operation timed out"), None);
     }
 
     /// An **account-window** stall: only time lifts it, so it keeps the long

@@ -14,6 +14,16 @@ use super::super::jev_mock::{machine, Mock};
 use super::super::shadow_ledger::read_shadow_rows;
 use super::*;
 
+/// zo's client and the window's wire each build a yes-or-no question on their
+/// own, so the object they put on the wire is held to be one shape.
+#[test]
+fn a_noul_on_zos_wire_is_the_one_the_window_builds() {
+    let window = zerocode_core::jev::noul::question;
+    let sent = |questions| serde_json::to_value(questions).expect("the questions serialize");
+    assert_eq!(sent(command_questions()), serde_json::json!(shared::command_questions(window)));
+    assert_eq!(sent(text_questions()), serde_json::json!(shared::text_questions(window)));
+}
+
 fn noul(yes: f64) -> Value {
     serde_json::json!({"type": "noul", "noul": yes})
 }

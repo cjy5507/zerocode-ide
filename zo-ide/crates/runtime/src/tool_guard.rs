@@ -7,7 +7,7 @@
 //! what a seat is handed, and applies what an acting guard hands back. The
 //! questions, the door, the wire, the rows, the labels and the judge are the
 //! tools crate's (`smart_router::tool_guard`); the runtime reaches them through
-//! the [`ToolGuardSeat`] a host installs, as it reaches the patch review.
+//! the [`ToolGuardSeat`] a host installs.
 //!
 //! # Nothing gets worse for asking
 //!
@@ -28,7 +28,7 @@ use zerocode_core::jev::{Cap, TOOL_TEXT_GUARD_TEXT_CHAR_CAP};
 use zerocode_core::untrusted;
 
 use crate::context_compression::{wire_tool_output, WireRewrite};
-use crate::patch_review::persons_words;
+use crate::persons_words::persons_words;
 use crate::session::ConversationMessage;
 use zerocode_core::jev::tool_guard::{asks_about, task_line_of};
 // The kind of a text and what its host says of its fence are the two guards'

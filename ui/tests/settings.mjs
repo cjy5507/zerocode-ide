@@ -174,7 +174,6 @@ const JEV_SEATS = Object.freeze([
   Object.freeze({ id: "emulator", setting: "emulatorAction", modes: "off shadow on auto" }),
   Object.freeze({ id: "cover", setting: "jevCover", modes: "off shadow on auto" }),
   Object.freeze({ id: "stall", setting: "stallCause", modes: "off shadow on auto" }),
-  Object.freeze({ id: "loop_verdict", setting: "jevLoopVerdict", modes: "off shadow" }),
   Object.freeze({ id: "placement", setting: "workerPlacement", modes: "off shadow on auto" }),
   Object.freeze({ id: "summon", setting: "summonChoice", modes: "off shadow on auto" }),
   Object.freeze({ id: "summon_difficulty", setting: "summonDifficulty", modes: "off shadow on auto" }),
@@ -186,12 +185,9 @@ const JEV_SEATS = Object.freeze([
   Object.freeze({ id: "project_rules", setting: "projectRules", modes: "off shadow on" }),
   Object.freeze({ id: "custom", setting: "customDecisions", modes: "off shadow on" }),
   Object.freeze({ id: "notify", setting: "jevNotify", modes: "off shadow on auto" }),
-  Object.freeze({ id: "mention_rerank", setting: "jevMentionRerank", modes: "off shadow on auto" }),
   Object.freeze({ id: "branching", setting: "jevBranching", modes: "off shadow on auto" }),
   Object.freeze({ id: "challenger", setting: "jevChallenger", modes: "off shadow on auto" }),
-  Object.freeze({ id: "patch_review", setting: "jevPatchReview", modes: "off shadow on auto" }),
   Object.freeze({ id: "claim", setting: "jevClaimCheck", modes: "off shadow on auto" }),
-  Object.freeze({ id: "vault_pairs", setting: "jevVaultPairs", modes: "off shadow on" }),
   Object.freeze({ id: "file_pick", setting: "jevFilePick", modes: "off shadow on auto" }),
   Object.freeze({ id: "command_guard", setting: "jevCommandGuard", modes: "off shadow on auto" }),
   Object.freeze({ id: "tool_text_guard", setting: "jevToolTextGuard", modes: "off shadow on auto" }),
@@ -4233,7 +4229,7 @@ class StatefulBackend {
       id: seat.id,
       setting: seat.setting,
       registered: !!smart.builtinDecisions?.[seat.id] && !smart.builtinDecisions[seat.id].deleted,
-      registerable: !["custom", "loop_verdict"].includes(seat.id),
+      registerable: seat.id !== "custom",
       mode: seat.id === "custom" || smart.builtinDecisions?.[seat.id]
         ? mode(seat, wordOf(seat)) : "off",
       modes: clone(jevSeatModes(seat)),
@@ -10861,7 +10857,7 @@ await test("Jev를 켜면 카드가 기능마다 적용 중인지, 기록 중이
         numbers("summon_difficulty", { stand: "applying", applies: true, verdict: { verdict: "keep", line: null }, judged: judged(12, 53), week: { ...tally(12), applied: 5 } }),
         numbers("notify", { week: refusedForConsent, today: refusedForConsent }),
         // Unregistered: summary rows exist, but unregistered features are omitted.
-        numbers("patch_review", { week: tally(2) }),
+        numbers("command_guard", { week: tally(2) }),
       ],
     };
     const summaryAt = backend.count("A", "jev_summary");

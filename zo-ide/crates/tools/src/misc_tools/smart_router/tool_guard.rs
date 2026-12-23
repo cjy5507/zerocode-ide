@@ -8,10 +8,9 @@
 //! and what an acting guard's answer does to a result are the runtime's
 //! (`runtime::tool_guard`). This file owns what running them needs: the two
 //! settings, the one road both take to the door and the wire, the rows, the
-//! books of calls waiting on their hindsight, and the label rows — the shape of
-//! the patch review next door, so a reader of one can read the other. What the
-//! two guards differ in is declared once each ([`Guard`]); everything else is
-//! one code path.
+//! books of calls waiting on their hindsight, and the label rows. What the two
+//! guards differ in is declared once each ([`Guard`]); everything else is one
+//! code path.
 //!
 //! # Recording never waits
 //!
@@ -63,7 +62,7 @@ use std::time::{Duration, Instant};
 
 use api::{SystemOneClient, SystemOneConfig, SystemOneFailure, SystemOneQuestion, SystemOneRequest, SYSTEMONE_MODEL};
 use futures_util::future::{BoxFuture, FutureExt, Shared};
-use runtime::patch_review::persons_words;
+use runtime::persons_words::persons_words;
 use runtime::tool_guard::{
     CommandAsk, CommandRan, HostFraming, TextAsk, TextGuard, COMMAND_GUARD_NOTE_PREFIX, SHELL_TOOL,
     TOOL_TEXT_GUARD_NOTE_PREFIX,
@@ -104,8 +103,7 @@ use zerocode_core::jev::{
     TOOL_TEXT_GUARD_APPLY_DEADLINE_MS, TOOL_TEXT_INSTRUCTED_FLOOR_PERMILLE,
 };
 
-use super::jev_gate::{self, JevDoor};
-use super::patch_review::detach;
+use super::jev_gate::{self, detach, JevDoor};
 use super::probe_exec::task_fingerprint;
 use super::settings::{jev_command_guard_mode_from, jev_tool_text_guard_mode_from};
 use super::shadow_ledger::{append_shadow_row, SHADOW_LEDGER_MAX_BYTES};
@@ -300,7 +298,7 @@ pub(super) async fn ask(
     asked.redacted_lines = u32::try_from(cleared.withheld_lines()).unwrap_or(u32::MAX);
     asked.request_bytes = Some(cleared.bytes().len());
     asked.request_digest = Some(digest_of(seat.id, rubric_version, door.model(), cleared.bytes()));
-    let call = jev_gate::send(client, cleared, deadline, None).await;
+    let call = jev_gate::send(client, cleared, deadline).await;
     asked.requests = call.requests;
     asked.retries = call.retries;
     asked.elapsed_ms = jev_gate::millis(call.elapsed);

@@ -41,7 +41,7 @@ seed = load("question_discovery_seed", REPO / "tools" / "question-discovery" / "
 def row_line(i: int, group: str, label: bool, answers: dict | None = None, outcome: str = "answered", at: int | None = None) -> str:
     return json.dumps({"row": f"notify:{i}", "at": at if at is not None else 1_000 + i, "seq": i, "group": group, "label": label,
                        "shippedPredicts": label if answers else None,
-                       "baseline": {"waitingPanes": i % 3, "patchBytes": 10 * i}, "outcome": outcome, "answers": answers or {},
+                       "baseline": {"waitingPanes": i % 3}, "outcome": outcome, "answers": answers or {},
                        "requests": 0 if outcome == "unasked" else 1, "retries": 0,
                        "costUsd": None if outcome == "unasked" else 0.001})
 
@@ -218,73 +218,6 @@ class HeldOutSealing(unittest.TestCase):
 
 
 class RoundRules(unittest.TestCase):
-    def test_a_patch_cohort_with_inverted_session_and_patch_order_is_not_paid(self):
-        with tempfile.TemporaryDirectory() as raw:
-            # A begins at 09:00 but patches at 12:00; B begins at 10:00
-            # and patches at 10:05. Session creation order is reversed.
-            a = loop.Row("patch_review:a", 9 * 3600, 0, "a", True, {})
-            b = loop.Row("patch_review:b", 10 * 3600, 0, "b", False, {})
-            self.assertEqual([row.id for row in loop.ordered([a, b])], [a.id, b.id])
-            actual_patch_at = {a.id: 12 * 3600, b.id: 10 * 3600 + 5 * 60}
-            self.assertEqual(sorted(actual_patch_at, key=actual_patch_at.get), [b.id, a.id])
-            asker = FakeAsker(sample(), informative)
-            search = loop.Search("patch_review", "seed.json", Path(raw), asker, None, None, 300, 0)
-            result = search.run()
-            self.assertEqual(result["verdict"], loop.NOT_EVALUABLE)
-            self.assertFalse(result["manifest"]["split"]["byTime"])
-            self.assertEqual(len(asker.calls), 1)
-
-    def test_a_patch_cohort_is_never_judged_even_by_a_direct_judge(self):
-        """The patch cohort's hold is the eligibility `run` and `judge` share,
-        not a check on `run`'s road alone: a caller who enumerates and calls
-        `judge` — with no question, or with features restored the way the
-        external validation restores them — opens no label and writes no
-        judgment, though each class has rows enough that a count would."""
-        for restored in (False, True):
-            with self.subTest(restored=restored), tempfile.TemporaryDirectory() as raw:
-                tmp = Path(raw)
-                asker = FakeAsker(sample(), informative)
-                search = loop.Search("patch_review", "seed.json", tmp, asker, None, None, 300, 0)
-                manifest = search.enumerate()
-                counts = manifest["counts"]
-                self.assertGreaterEqual(min(counts["devPositives"], counts["devNegatives"], counts["heldPositives"], counts["heldNegatives"]),
-                                        loop.JUDGEABLE_PER_CLASS, "each class has rows enough that a count alone would judge")
-                self.assertFalse(manifest["judgeable"])
-                if restored:
-                    for row in search.dev + search.held.rows:
-                        row.features = {"restored": (row.seq % 5) / 4.0}
-                    search.questions = {"restored": {"type": "noul", "instructions": "x", "yes": "y", "no": "n"}}
-                with self.assertRaises(RuntimeError) as refused:
-                    search.judge()
-                self.assertEqual(search.held.unsealed, 0, "no held-out label was read")
-                self.assertFalse((tmp / "freeze.json").exists(), "nothing was frozen")
-                self.assertFalse((tmp / "result.json").exists(), "no judgment was written")
-                self.assertFalse(json.loads((tmp / "manifest.json").read_text())["finalEvaluated"])
-                self.assertEqual([call["questions"] for call in asker.calls], [{}], "and nothing was asked")
-                self.assertIsInstance(refused.exception, loop.NotEvaluable)
-
-    def test_a_patch_cohort_is_never_asked_a_paid_question_by_any_road(self):
-        """A caller who enumerates a patch cohort and asks round 0 or a round
-        of its own directly is refused before a row is reserved: nothing
-        reaches the asking stage, and no reservation is left standing as an
-        uncertain bill for a question that was never sent."""
-        for road in ("round_zero", "step"):
-            with self.subTest(road=road), tempfile.TemporaryDirectory() as raw:
-                tmp = Path(raw)
-                asker = FakeAsker(sample(), informative)
-                search = loop.Search("patch_review", "seed.json", tmp, asker, None, None, 300, 0)
-                search.enumerate()
-                with self.assertRaises(RuntimeError) as refused:
-                    if road == "round_zero":
-                        search.round_zero()
-                    else:
-                        search.step(1, loop.Proposal(add={"q": {"type": "noul", "instructions": "x", "yes": "y", "no": "n"}}))
-                self.assertEqual([call["questions"] for call in asker.calls], [{}], "only the enumeration reached the asking stage")
-                reserved = [line for cache in tmp.glob("cache-*.jsonl") for line in cache.read_text().splitlines() if '"reserved"' in line]
-                self.assertEqual(reserved, [], "nothing was reserved for a question that is never sent")
-                self.assertIsInstance(refused.exception, loop.NotEvaluable)
-                self.assertIsNone(search._unsettled(), "and the study's bill stays settled")
-
     def test_a_direct_judge_refuses_a_held_set_sharing_a_bundle_with_development(self):
         """`split` purges from the held-out set every bundle the development
         set holds. A caller's own sets meet the same rule before a label is
@@ -331,17 +264,15 @@ class RoundRules(unittest.TestCase):
             self.assertEqual(str(refused.exception).split(";")[0], ran["reason"], "one judgment, one reason, on both roads")
             self.assertRegex(ran["reason"], rf"\b{loop.FOLDS}\b.*bundles", "the reason names the rule that failed")
 
-    def test_a_changed_patch_transcript_refuses_before_paid_ask(self):
+    def test_a_changed_source_refuses_before_paid_ask(self):
         with tempfile.TemporaryDirectory() as raw:
             tmp = Path(raw)
-            transcript = tmp / "session.jsonl"
-            transcript.write_text('{"type":"message","value":1}\n')
             source = tmp / "seed.json"
-            source.write_text(json.dumps({"transcripts": [{"path": str(transcript)}]}))
+            source.write_text(json.dumps({"rows": [1]}))
             asker = FakeAsker(sample(), informative)
-            search = loop.Search("patch_review", str(source), tmp / "study", asker, None, None, 300, 0)
+            search = loop.Search("notify", str(source), tmp / "study", asker, None, None, 300, 0)
             search.enumerate()
-            transcript.write_text('{"type":"message","value":2}\n')
+            source.write_text(json.dumps({"rows": [2]}))
             with self.assertRaisesRegex(RuntimeError, "source input changed"):
                 search.round_zero()
             self.assertEqual(len(asker.calls), 1)
@@ -841,17 +772,17 @@ class Seed(unittest.TestCase):
             (home / "jev" / "notify-call.jsonl").write_text('{"agreed": true, "words": "secret words"}\n{"agreed": false}\n{"outcome": "timeout"}\n')
             project = home / "projects" / "p" / "state" / "smart-router"
             project.mkdir(parents=True)
-            (project / "patch-review.jsonl").write_text('{"agreed": true}\n')
+            (project / "rerank-shadow.jsonl").write_text('{"agreed": true}\n')
             notify_seed = home / "notify-seed.json"
             notify_seed.write_text(json.dumps({"rows": [{"words": "secret words"}, {}]}))
-            built = seed.build(home, {"notify": notify_seed, "patch_review": None})
+            built = seed.build(home, {"notify": notify_seed, "recall": None})
             by_seat = {row["seat"]: row for row in built["candidates"]}
             self.assertEqual(by_seat["notify"]["marks"], {"rows": 3, "agreed": 1, "disagreed": 1, "unmarked": 1})
-            self.assertEqual(by_seat["patch_review"]["marks"]["rows"], 1)
+            self.assertEqual(by_seat["recall"]["marks"]["rows"], 1)
             self.assertEqual(by_seat["notify"]["source"]["rings"], 2)
-            self.assertIsNone(by_seat["patch_review"]["source"])
+            self.assertIsNone(by_seat["recall"]["source"])
             self.assertNotIn("secret words", json.dumps(built))
-            self.assertEqual([row["seat"] for row in built["candidates"] if row["supported"]], ["patch_review", "notify"])
+            self.assertEqual([row["seat"] for row in built["candidates"] if row["supported"]], ["notify"])
 
 
 if __name__ == "__main__":

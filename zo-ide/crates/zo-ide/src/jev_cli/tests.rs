@@ -1077,7 +1077,7 @@ fn every_registerable_event_offers_its_own_owner_wording_beside_blank_fields() {
         assert!(openings.insert(opening.lines().next().unwrap().to_string()), "{} repeats another event's framing", seat.id);
         events.insert(seat.id);
     }
-    assert_eq!(events.len(), 29, "{events:?}");
+    assert_eq!(events.len(), 26, "{events:?}");
 }
 
 

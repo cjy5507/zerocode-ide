@@ -20,7 +20,7 @@
 //! than `classic` puts the verify leg and the plan stage on the connected top
 //! tier, which no allowlist bounds; `cache.refresh: true` keeps an idle
 //! conversation's cache warm with requests sent while the person is away;
-//! and a Jev use's word — `smart.jevPatchReview: "on"`, a saved built-in
+//! and a Jev use's word — `smart.jevCommandGuard: "on"`, a saved built-in
 //! decision, the switch itself — had a use the person set lower ask again.
 //!
 //! So what such a document says is kept only where it asks no more, and

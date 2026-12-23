@@ -1223,7 +1223,7 @@ fn compare(door: &JevDoor, client: Option<&SystemOneClient>, asked: &arm::Compar
         door.model(),
         cleared.bytes(),
     ));
-    let call = api::sync_bridge::run_blocking(jev_gate::send(client, cleared, COMPARISON_DEADLINE, None));
+    let call = api::sync_bridge::run_blocking(jev_gate::send(client, cleared, COMPARISON_DEADLINE));
     wire.requests = call.requests;
     wire.retries = call.retries;
     wire.elapsed_ms = jev_gate::millis(call.elapsed);

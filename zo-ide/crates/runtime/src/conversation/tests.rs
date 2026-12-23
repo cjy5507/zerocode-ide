@@ -13509,43 +13509,30 @@ fn read_file_covered_range_reread_is_advisory_only_across_batch_boundary() {
         PermissionPolicy::new(PermissionMode::DangerFullAccess),
         vec!["system".to_string()],
     );
+    // A read of a 5000-line file: what it asked for, and the lines it showed.
+    let mut read = |input: &str, start: usize, lines: usize, cut: bool| {
+        let mut output = serde_json::json!({"type": "text", "file": {
+            "filePath": "/w/x.rs", "content": "", "numLines": lines, "startLine": start,
+            "totalLines": 5000, "contentTruncated": cut,
+        }})
+        .to_string();
+        let mut batch = super::ToolBatchRepetitionHardStops::default();
+        runtime.append_tool_repetition_notice(&mut output, "read_file", input, false, &mut batch);
+        runtime.arm_tool_repetition_hard_stops();
+        let next = runtime.next_tool_repetition_hard_stop_notice("read_file", input);
+        assert!(next.is_none(), "a covered read never skips the rest of a batch: {next:?}");
+        output.contains("already covered")
+    };
 
-    assert!(matches!(
-        runtime.note_tool_repetition(
-            "read_file",
-            r#"{"path":"x.rs","offset":0,"limit":100}"#,
-            false,
-        ),
-        super::ToolRepetition::Ok
-    ));
-    let covered = runtime.note_tool_repetition(
-        "read_file",
-        r#"{"path":"x.rs","offset":10,"limit":20}"#,
-        false,
-    );
-    assert!(
-        matches!(covered, super::ToolRepetition::Advise(_)),
-        "first covered reread should advise, got {covered:?}"
-    );
-    runtime.arm_tool_repetition_hard_stops();
-    let next_covered = runtime.note_tool_repetition(
-        "read_file",
-        r#"{"path":"x.rs","offset":20,"limit":10}"#,
-        false,
-    );
-    assert!(
-        matches!(next_covered, super::ToolRepetition::Ok),
-        "covered rereads should remain advisory-only after a batch boundary, got {next_covered:?}"
-    );
-    assert!(
-        runtime
-            .next_tool_repetition_hard_stop_notice(
-                "read_file",
-                r#"{"path":"x.rs","offset":30,"limit":10}"#,
-            )
-            .is_none(),
-        "covered-range read_file must not preflight hard-stop and skip the rest of a multi-tool batch"
-    );
+    // The page after a read that named no limit was not shown by it.
+    assert!(!read(r#"{"path":"x.rs"}"#, 1, 2000, false));
+    assert!(!read(r#"{"path":"x.rs","offset":2001}"#, 2001, 2000, false));
+    // Nor was the middle a long read lost to the size cap.
+    assert!(!read(r#"{"path":"y.rs"}"#, 1, 2000, true));
+    assert!(!read(r#"{"path":"y.rs","offset":900,"limit":100}"#, 900, 100, false));
+    // Lines both pages showed: said once a turn, and never a stop.
+    assert!(read(r#"{"path":"x.rs","offset":1990,"limit":20}"#, 1990, 20, false));
+    assert!(!read(r#"{"path":"x.rs","offset":20,"limit":10}"#, 20, 10, false));
 }
 
 #[test]
@@ -14475,12 +14462,14 @@ fn microcompact_keep_budget_scales_with_context_window() {
     // economics gate.
     let mut small = build(200_000);
     let over_ceiling = 200_000 * 95 / 100 + 1;
+    small.read_file_ranges_by_path.insert("x.rs".to_string(), Vec::new());
     assert!(small.maybe_microcompact_for_tokens(over_ceiling).is_some());
     assert_eq!(
         placeholder_count(&small),
         10,
         "a small window keeps the classic 10 most recent results"
     );
+    assert!(small.read_file_ranges_by_path.is_empty(), "lines a trim cleared are shown no more");
 
     // Large window: 20 results fit inside the 24-slot budget — nothing cleared,
     // so an 8-wide read batch is no longer evicted the moment the next round's
@@ -16532,6 +16521,58 @@ fn streaming_separate_steering_after_assistant_survives_subsequent_failure() {
         "trailing undispatched reminder after separate user steering must be withdrawn"
     );
     assert!(!runtime.recalled_memory_slugs.contains("parsers"));
+}
+
+/// Mail is the window's, not the person's: it waits for the end of the answer
+/// being written, where a steer (the test above) ends it.
+#[test]
+fn a_window_notice_does_not_cut_the_answer_being_written() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let runtime = ConversationRuntime::new(
+        Session::new(),
+        NoopApiClient,
+        StaticToolExecutor::new(),
+        PermissionPolicy::new(PermissionMode::DangerFullAccess),
+        vec!["system".to_string()],
+    );
+    let notices = runtime.window_notices();
+    let mut runtime = runtime.with_async_api_client(Arc::new(ScriptedAsyncApi::new(
+        Arc::clone(&calls),
+        move |call, request| {
+            let notices = notices.clone();
+            let carries = |needle: &str| {
+                request
+                    .messages
+                    .iter()
+                    .any(|message| message_contains_text(message, needle))
+            };
+            let (answer, notice) = (carries("first answer"), carries("mail came"));
+            Box::pin(async move {
+                let text = match call {
+                    0 => {
+                        notices.offer("mail came".to_string());
+                        // Silent for longer than the wait between two looks at
+                        // what is pending.
+                        tokio::time::sleep(Duration::from_millis(400)).await;
+                        "first answer"
+                    }
+                    1 => {
+                        assert!(answer, "the answer must have been kept");
+                        assert!(notice, "the next request must carry the notice");
+                        "second answer"
+                    }
+                    other => panic!("unexpected call {other}"),
+                };
+                Ok(vec![
+                    AssistantEvent::TextDelta(text.to_string()),
+                    AssistantEvent::MessageStop,
+                ])
+            })
+        },
+    )));
+
+    run_streaming_test_turn(&mut runtime, "plain question").expect("the turn ends");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
 
 #[test]
@@ -20512,10 +20553,12 @@ fn compaction_plan_for(
 
 /// The compaction seat's seam (t-6039): with no seat the plan the summary
 /// reads is the plan `prepare_compaction` made, byte for byte; with a seat
-/// that acts, the dropped block's body is the microcompact placeholder in
-/// the summary request and nowhere else — the session itself is untouched.
+/// that acts, the dropped block's body is the microcompact placeholder in a
+/// fresh summary request and nowhere else — the request that continues the
+/// live conversation, which the provider reads from its cache, and the
+/// session itself are untouched.
 #[test]
-fn the_compaction_seat_changes_what_the_summary_reads_and_nothing_else() {
+fn the_compaction_seat_changes_what_a_fresh_summary_reads_and_nothing_else() {
     use crate::compact::relevance::{CompactionAsk, CompactionJudgment, CompactionSeat};
     use crate::compact::MICROCOMPACT_PLACEHOLDER;
 
@@ -20590,10 +20633,20 @@ fn the_compaction_seat_changes_what_the_summary_reads_and_nothing_else() {
     let same = api::sync_bridge::run_blocking(runtime.judged_compaction_plan(prepared.clone()));
     assert_eq!(same.messages_to_compact, prepared.messages_to_compact);
 
-    // An acting seat: the read's body is the placeholder in the summary
-    // request, the tail and the session are what they were.
+    // An acting seat: the read's body is the placeholder in a fresh summary
+    // request; the request that continues the live conversation, the tail and
+    // the session are what they were.
+    std::env::remove_var("ZO_COMPACTION_MODEL");
+    std::env::remove_var("ZO_COMPACT_CACHED_PREFIX");
     runtime.set_compaction_seat(Some(Arc::new(Drops(vec![0], true))));
     let judged = api::sync_bridge::run_blocking(runtime.judged_compaction_plan(prepared.clone()));
+    assert_ne!(judged.messages_to_compact, prepared.messages_to_compact, "the seat dropped the read");
+    assert_eq!(
+        runtime.compaction_summary_request(&judged, None).messages,
+        runtime.compaction_summary_request(&prepared, None).messages,
+        "a drop must not end the cached prefix"
+    );
+    let _gate = EnvVarGuard::set("ZO_COMPACT_CACHED_PREFIX", "0");
     let request = runtime.compaction_summary_request(&judged, None);
     let sent = format!("{:?}", request.messages);
     assert!(sent.contains(MICROCOMPACT_PLACEHOLDER), "the summary reads the placeholder");
@@ -23719,241 +23772,6 @@ fn the_last_iterations_of_a_budget_ask_for_the_report_and_the_final_one_forbids_
     );
     assert_eq!(open.arm_budget_wrap_up(1), None);
     assert!(open.transient_reminders.iter().all(|r| !r.contains("[zo:budget-wrap-up]")));
-}
-
-/* ---- the patch review seat's seam (t-6203) ---------------------------------- */
-
-/// What `edit_file` hands back for one replaced line of `/ws/src/flag.rs`.
-const REVIEWED_EDIT_OUTPUT: &str = r#"{
-  "filePath": "/ws/src/flag.rs",
-  "oldString": "old",
-  "newString": "new",
-  "structuredPatch": [
-    {
-      "oldStart": 3,
-      "oldLines": 3,
-      "newStart": 3,
-      "newLines": 3,
-      "lines": [
-        " let a = 1;",
-        "-let flag = old;",
-        "+let flag = new;",
-        " let b = 2;"
-      ]
-    }
-  ],
-  "userModified": false,
-  "replaceAll": false,
-  "gitDiff": null
-}"#;
-
-/// A seat that says `note` about every patch it is shown, and keeps what it
-/// was asked.
-struct NotingSeat {
-    note: Option<String>,
-    asked: Arc<Mutex<Vec<crate::PatchAsk>>>,
-}
-
-impl crate::PatchReviewSeat for NotingSeat {
-    fn review(&self, ask: crate::PatchAsk) -> futures_util::future::BoxFuture<'_, crate::PatchReview> {
-        self.asked.lock().expect("asked").push(ask);
-        let note = self.note.clone();
-        Box::pin(async move { crate::PatchReview { note } })
-    }
-}
-
-/// Scripted client: one edit, then a plain word.
-struct EditsOnceClient {
-    calls: usize,
-}
-
-impl ApiClient for EditsOnceClient {
-    fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
-        self.calls += 1;
-        Ok(if self.calls == 1 {
-            vec![
-                AssistantEvent::ToolUse {
-                    id: "edit-1".to_string(),
-                    name: "edit_file".to_string(),
-                    input: r#"{"path":"src/flag.rs","old_string":"old","new_string":"new"}"#.to_string(),
-                },
-                AssistantEvent::MessageStop,
-            ]
-        } else {
-            vec![AssistantEvent::TextDelta("ok".to_string()), AssistantEvent::MessageStop]
-        })
-    }
-}
-
-/// The edit's result as the session holds it — what the model reads.
-fn reviewed_edit_result(runtime: &ConversationRuntime<EditsOnceClient, StaticToolExecutor>) -> String {
-    runtime
-        .session
-        .messages
-        .iter()
-        .flat_map(|message| message.blocks.iter())
-        .find_map(|block| match block {
-            ContentBlock::ToolResult { tool_use_id, output, .. } if tool_use_id == "edit-1" => Some(output.clone()),
-            _ => None,
-        })
-        .expect("the edit's result")
-}
-
-fn reviewed_edit_runtime(
-    seat: Option<Arc<dyn crate::PatchReviewSeat>>,
-    fails: bool,
-) -> ConversationRuntime<EditsOnceClient, StaticToolExecutor> {
-    let mut runtime = ConversationRuntime::new(
-        Session::new(),
-        EditsOnceClient { calls: 0 },
-        StaticToolExecutor::new().register("edit_file", move |_| {
-            if fails {
-                Err(ToolError::new("old_string not found in file"))
-            } else {
-                Ok(REVIEWED_EDIT_OUTPUT.to_string())
-            }
-        }),
-        PermissionPolicy::new(PermissionMode::DangerFullAccess),
-        vec!["system".to_string()],
-    );
-    runtime.set_patch_review_seat(seat);
-    runtime
-}
-
-/// The synchronous loop's seam: with no seat, or a seat that says nothing,
-/// the result the model reads is the tool's own output to the byte; an acting
-/// seat's line joins it after a blank line, and the edit it follows is still
-/// an edit to every reader of the envelope; a failed edit is never asked
-/// about.
-#[test]
-fn the_patch_review_seat_adds_one_line_to_what_the_model_reads_and_nothing_else() {
-    let _todo_store = HermeticTodoStore::pin();
-    let mut runtime = reviewed_edit_runtime(None, false);
-    runtime.run_turn("rename the flag", None).expect("turn runs");
-    assert_eq!(reviewed_edit_result(&runtime), REVIEWED_EDIT_OUTPUT, "no seat: the tool's own bytes");
-
-    let asked = Arc::new(Mutex::new(Vec::new()));
-    let silent: Arc<dyn crate::PatchReviewSeat> = Arc::new(NotingSeat { note: None, asked: Arc::clone(&asked) });
-    let mut runtime = reviewed_edit_runtime(Some(silent), false);
-    runtime.run_turn("rename the flag", None).expect("turn runs");
-    assert_eq!(reviewed_edit_result(&runtime), REVIEWED_EDIT_OUTPUT, "a seat that says nothing");
-    {
-        let asked = asked.lock().expect("asked");
-        assert_eq!(asked.len(), 1);
-        assert_eq!(asked[0].task, "rename the flag");
-        assert_eq!(asked[0].tool_use_id, "edit-1");
-        assert_eq!(asked[0].path, "/ws/src/flag.rs");
-        assert_eq!(asked[0].hunks.len(), 1);
-    }
-
-    let note = "[zo:patch-review] unrelated changes 0.82 — narrow the edit to the task or confirm the extra change is wanted.";
-    let noting: Arc<dyn crate::PatchReviewSeat> =
-        Arc::new(NotingSeat { note: Some(note.to_string()), asked: Arc::new(Mutex::new(Vec::new())) });
-    let mut runtime = reviewed_edit_runtime(Some(noting), false);
-    runtime.run_turn("rename the flag", None).expect("turn runs");
-    assert_eq!(reviewed_edit_result(&runtime), format!("{REVIEWED_EDIT_OUTPUT}\n\n{note}"));
-    assert_eq!(
-        crate::compact::edited_file_paths(&runtime.session.messages),
-        vec!["/ws/src/flag.rs".to_string()],
-        "the line after the envelope hides no edit"
-    );
-
-    let asked = Arc::new(Mutex::new(Vec::new()));
-    let watching: Arc<dyn crate::PatchReviewSeat> =
-        Arc::new(NotingSeat { note: Some(note.to_string()), asked: Arc::clone(&asked) });
-    let mut runtime = reviewed_edit_runtime(Some(watching), true);
-    runtime.run_turn("rename the flag", None).expect("turn runs");
-    assert!(asked.lock().expect("asked").is_empty(), "a failed edit wrote no patch");
-    assert!(!reviewed_edit_result(&runtime).contains("[zo:patch-review]"));
-}
-
-/// The streaming loop's seam — the one place every result is finalized —
-/// makes the same promise.
-#[test]
-fn the_streaming_loop_adds_the_same_line_and_nothing_else() {
-    use std::future::Future;
-    use std::pin::Pin;
-
-    use crate::message_stream::types::{BlockId, RenderBlock};
-    use crate::permission::{
-        PermissionDecision as AsyncPermissionDecision, PermissionError,
-        PermissionPrompter as AsyncPermissionPrompter, PermissionRequest as AsyncPermissionRequest,
-    };
-
-    struct Allow;
-    impl AsyncPermissionPrompter for Allow {
-        fn decide<'a>(
-            &'a self,
-            _request: AsyncPermissionRequest,
-        ) -> Pin<Box<dyn Future<Output = Result<AsyncPermissionDecision, PermissionError>> + Send + 'a>> {
-            Box::pin(async { Ok(AsyncPermissionDecision::Allow) })
-        }
-    }
-
-    struct EditsOnceAsync;
-    impl AsyncApiClient for EditsOnceAsync {
-        fn stream_async<'a>(
-            &'a self,
-            request: ApiRequest,
-            _render_tx: tokio::sync::mpsc::Sender<RenderBlock>,
-            _text_block_id: BlockId,
-        ) -> Pin<Box<dyn Future<Output = Result<Vec<AssistantEvent>, RuntimeError>> + Send + 'a>> {
-            let answered = request.messages.iter().any(|message| message.role == MessageRole::Tool);
-            Box::pin(async move {
-                Ok(if answered {
-                    vec![AssistantEvent::TextDelta("ok".to_string()), AssistantEvent::MessageStop]
-                } else {
-                    vec![
-                        AssistantEvent::ToolUse {
-                            id: "edit-1".to_string(),
-                            name: "edit_file".to_string(),
-                            input: r#"{"path":"src/flag.rs","old_string":"old","new_string":"new"}"#.to_string(),
-                        },
-                        AssistantEvent::MessageStop,
-                    ]
-                })
-            })
-        }
-    }
-
-    let _todo_store = HermeticTodoStore::pin();
-    let note = "[zo:patch-review] needs clarification 0.64 — ask the person before building on this change.";
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .expect("tokio runtime");
-    for (seat_note, expected) in [
-        (None, REVIEWED_EDIT_OUTPUT.to_string()),
-        (Some(note.to_string()), format!("{REVIEWED_EDIT_OUTPUT}\n\n{note}")),
-    ] {
-        let asked = Arc::new(Mutex::new(Vec::new()));
-        let mut runtime = reviewed_edit_runtime(
-            Some(Arc::new(NotingSeat { note: seat_note, asked: Arc::clone(&asked) })),
-            false,
-        )
-        .with_async_api_client(Arc::new(EditsOnceAsync));
-        let summary = rt.block_on(async {
-            let (render_tx, mut render_rx) = tokio::sync::mpsc::channel(64);
-            tokio::spawn(async move { while render_rx.recv().await.is_some() {} });
-            let prompter: Arc<dyn AsyncPermissionPrompter> = Arc::new(Allow);
-            runtime
-                .run_turn_streaming_maybe_deep("rename the flag", Vec::new(), render_tx, prompter)
-                .await
-                .expect("the turn runs")
-        });
-        let outputs: Vec<&str> = summary
-            .tool_results
-            .iter()
-            .filter_map(|message| match &message.blocks[0] {
-                ContentBlock::ToolResult { output, .. } => Some(output.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(outputs, [expected.as_str()]);
-        assert_eq!(asked.lock().expect("asked").len(), 1);
-        assert_eq!(asked.lock().expect("asked")[0].task, "rename the flag");
-    }
 }
 
 /* ---- the tool guards' seam (t-6348) --------------------------------------- */

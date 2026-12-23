@@ -1,7 +1,7 @@
 use super::*;
 use crate::jev::{
     AGENT_TOOL, BROWSER, CLAIM, COMMAND_GUARD, CUSTOM_DECISIONS, DESKTOP, EMULATOR, FILE_PICK,
-    JEV_USES, LOOP_VERDICT, PLACEMENT, PROJECT_RULES, ROUTING, VAULT_PAIRS, project_rules,
+    JEV_USES, PLACEMENT, PROJECT_RULES, ROUTING, project_rules,
 };
 use serde_json::json;
 
@@ -102,13 +102,9 @@ fn every_core_owned_registerable_event_offers_framed_owner_wording() {
             }
         }
     }
-    // 21 of the 29 registerable events have core-owned definitions; zo's CLI owns the rest.
-    assert_eq!(events, 21);
+    // 20 of the 26 registerable events have core-owned definitions; zo's CLI owns the rest.
+    assert_eq!(events, 20);
     assert_eq!(Suggestion::of(CUSTOM_DECISIONS.id, &[]), None);
-    assert_eq!(
-        Suggestion::of(LOOP_VERDICT.id, &owned(LOOP_VERDICT.id)),
-        None
-    );
 }
 
 #[test]
@@ -237,15 +233,19 @@ fn a_suggestion_that_no_longer_fits_its_event_is_not_offered() {
         .unwrap()
         .remove("tab");
     assert!(!fewer.fits(PLACEMENT.id, &choice));
-    let levels = owned(VAULT_PAIRS.id);
-    let mut scale = offered(VAULT_PAIRS.id);
+    let levels = vec![QuestionDefinition::score(
+        "risk",
+        "How much harm if done wrong?",
+        &["Low", "High", "Critical"],
+    )];
+    let mut scale = Suggestion::of(ROUTING.id, &levels).expect("a scale fits");
     scale.questions[0]
         .question
         .criteria
         .as_array_mut()
         .unwrap()
         .pop();
-    assert!(!scale.fits(VAULT_PAIRS.id, &levels));
+    assert!(!scale.fits(ROUTING.id, &levels));
     // A dynamic event takes its options from the caller: no typed questions, a nonblank question.
     let mut common = offered(AGENT_TOOL.id);
     assert!(common.fits(AGENT_TOOL.id, &[]));
@@ -255,7 +255,7 @@ fn a_suggestion_that_no_longer_fits_its_event_is_not_offered() {
     blank.question = Some(" ".into());
     assert!(!blank.fits(AGENT_TOOL.id, &[]));
     // An unregisterable event and a shape it does not have are refused whole.
-    assert!(!good.fits(LOOP_VERDICT.id, &fields));
+    assert!(!good.fits(CUSTOM_DECISIONS.id, &fields));
     assert!(!good.fits(AGENT_TOOL.id, &[]));
     assert_eq!(Suggestion::of("unknown-feature", &fields), None);
 }

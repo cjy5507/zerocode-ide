@@ -232,8 +232,8 @@ fn replay_points(
 ) -> Vec<ReplayPoint> {
     let mut points = Vec::new();
     let mut recent_paths = Vec::new();
-    for (turn_index, turn) in runtime::patch_review::persons_turns(history).into_iter().enumerate() {
-        let request = runtime::patch_review::persons_words(turn);
+    for (turn_index, turn) in runtime::persons_words::persons_turns(history).into_iter().enumerate() {
+        let request = runtime::persons_words::persons_words(turn);
         let edited_paths = runtime::edited_file_paths(turn);
         if !edited_paths.is_empty() && runtime::file_pick::is_code_edit_intent(&request) {
             let attempt = format!(

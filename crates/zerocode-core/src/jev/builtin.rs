@@ -138,11 +138,11 @@ pub fn seat(id: &str) -> Option<&'static JevUse> {
         .find(|row| row.id == id && row.id != super::CUSTOM_DECISIONS.id)
 }
 
-/// An archived integration can still have deletion records. Only events with
-/// a live caller are offered when creating a new registration.
+/// Whether a person can register a decision for this event: every event of
+/// the table but the one their own decisions share.
 #[must_use]
 pub fn registerable(id: &str) -> bool {
-    seat(id).is_some() && id != super::LOOP_VERDICT.id
+    seat(id).is_some()
 }
 
 /// A new event binding has its own wording for the complete wire shape.
@@ -552,7 +552,6 @@ mod tests {
             "emulator",
             "cover",
             "stall",
-            "loop_verdict",
             "placement",
             "summon",
             "summon_difficulty",
@@ -563,25 +562,26 @@ mod tests {
             "agent_tool",
             "project_rules",
             "notify",
-            "mention_rerank",
             "branching",
             "challenger",
-            "patch_review",
             "claim",
-            "vault_pairs",
             "file_pick",
             "command_guard",
             "tool_text_guard",
             "reflex_decide",
         ];
-        // Seats taken out of the table (t-146298), by id and settings word: a
-        // mark and a mode word the person saved on one stay in the settings,
+        // Seats taken out of the table (t-146298 on), by id and settings word:
+        // a mark and a mode word the person saved on one stay in the settings,
         // read as nothing, and move no other seat.
         let retired = [
             ("browser_read", "jevBrowserRead"),
             ("judgment_cache", "jevJudgmentCache"),
+            ("loop_verdict", "jevLoopVerdict"),
             ("mail_triage", "jevMailTriage"),
+            ("mention_rerank", "jevMentionRerank"),
             ("model_tiers", "jevModelTiers"),
+            ("patch_review", "jevPatchReview"),
+            ("vault_pairs", "jevVaultPairs"),
         ];
         let deleted: serde_json::Map<String, Value> = ids
             .iter()

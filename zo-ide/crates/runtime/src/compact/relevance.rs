@@ -28,10 +28,12 @@
 //! summary's copy of the block carries [`MICROCOMPACT_PLACEHOLDER`], and the
 //! eviction path heals every placeholder back from that seal before it
 //! writes the raw record (`apply_compaction`'s `restore_microcompacted_bodies`).
-//! So the summary reads only what was kept, the vault stays lossless, and a
-//! dropped block is still readable through `session_recall`. A seal that
-//! fails to write drops nothing, for the reason microcompact's does: the copy
-//! in hand would be the last one.
+//! So a summary written as a fresh request reads only what was kept, the
+//! vault stays lossless, and a dropped block is still readable through
+//! `session_recall`. (A summary that continues the live conversation reads
+//! the originals from the provider's cache: blanking one would end the cached
+//! prefix there.) A seal that fails to write drops nothing, for the reason
+//! microcompact's does: the copy in hand would be the last one.
 //!
 //! # Nothing gets worse for asking
 //!
@@ -225,28 +227,16 @@ fn spoken(message: &ConversationMessage) -> String {
 /// The newest message of `role` that spoke — a user message that is only a
 /// tool result, or an assistant message that only called tools, is not one.
 fn newest_words(session: &Session, role: MessageRole) -> String {
-    newest_words_where(&session.messages, role, |_| true)
-}
-
-/// [`newest_words`] over `messages`, counting only the words `keep` accepts —
-/// the one reading of "the newest thing somebody said" every seat that asks
-/// about a conversation shares (the patch review keeps the person's own
-/// words and passes over what the harness wrote in their place, t-6203).
-pub(crate) fn newest_words_where(
-    messages: &[ConversationMessage],
-    role: MessageRole,
-    keep: impl Fn(&str) -> bool,
-) -> String {
-    words_where(messages, role, keep)
+    words_where(&session.messages, role, |_| true)
         .next()
         .map(|(_, words)| words)
         .unwrap_or_default()
 }
 
 /// Every message of `role` in `messages` that spoke words `keep` accepts,
-/// newest first, each beside its index — [`newest_words_where`]'s reading,
-/// for a reader that wants more than the newest, or where it stands (the
-/// patch review's task readings, t-6232).
+/// newest first, each beside its index — the one reading of "what somebody
+/// said" [`newest_words`] and the person's own words
+/// (`crate::persons_words`) share.
 pub(crate) fn words_where<'a>(
     messages: &'a [ConversationMessage],
     role: MessageRole,

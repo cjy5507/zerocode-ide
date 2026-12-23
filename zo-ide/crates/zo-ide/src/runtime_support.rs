@@ -368,7 +368,6 @@ pub(crate) fn build_runtime_with_plugin_state(
         user_preference_source,
         recall_seat,
         compaction_seat,
-        patch_review_seat,
         tool_guard_seat,
         file_pick_seat,
         skill_suggestion_seat,
@@ -482,7 +481,6 @@ pub(crate) fn build_runtime_with_plugin_state(
     runtime.set_user_preference_source(user_preference_source);
     runtime.set_recall_seat(recall_seat);
     runtime.set_compaction_seat(compaction_seat);
-    runtime.set_patch_review_seat(patch_review_seat);
     runtime.set_tool_guard_seat(tool_guard_seat);
     runtime.set_file_pick_seat(file_pick_seat);
     runtime.set_skill_suggestion_seat(skill_suggestion_seat);
@@ -1702,9 +1700,7 @@ fn spawn_model_discovery_refresh(policy: runtime::model_discovery::UpdatePolicy)
     // A test gets here only from the harness's environment, where discovery
     // is off (t-44087).
     crate::support::test_env_ready();
-    if policy == runtime::model_discovery::UpdatePolicy::Pinned
-        || std::env::var_os("ZO_DISABLE_MODEL_DISCOVERY").is_some()
-    {
+    if !runtime::model_discovery::lists_decide(policy) {
         return;
     }
     let now = runtime::model_discovery::now_secs();
@@ -1737,6 +1733,7 @@ fn spawn_model_discovery_refresh(policy: runtime::model_discovery::UpdatePolicy)
 /// stderr (the log file, in an interactive run) what was learned and which
 /// source refused. Nothing due writes nothing.
 fn refresh_model_discovery_cache(now: u64, ttl: u64) {
+    runtime::price_feed::refresh(now, ttl);
     let Some(catalog) = runtime::model_discovery::discover_due(now, ttl) else {
         return;
     };

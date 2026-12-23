@@ -93,7 +93,6 @@ use crate::session::plain_session::{
 use crate::session::route_fact::{RouteFact, RouteFactReceiver};
 use crate::session::stream::{TurnAborted, TurnVerdict};
 use crate::session::file_search::{FileSearchManager, FileSearchResult};
-use tools::{MentionAnswer, MentionAsk, MentionCandidate, MentionRerank, MentionSurface};
 use crate::session::pulse::Pulse;
 use crate::session::subagent_progress::{SubagentProgress, SubagentProgressWatcher};
 use crate::session::turn_scaffold::TurnScaffold;
@@ -871,11 +870,6 @@ struct Ui {
     /// The file search behind the `@` popup: one walk per query run, and the
     /// files this conversation's tools read or wrote, which it ranks first.
     file_search: FileSearchManager,
-    /// The mention seat (t-6042): one page of the `@` popup or the `/resume`
-    /// list put to a judgment as the person types, its answers landing on
-    /// [`App::mention_rerank_rx`]. Armed when a page opens, told what the
-    /// person took when it closes.
-    mention_rerank: MentionRerank,
     reporter: Option<HookReporter>,
     model: String,
     /// The model actually on the wire when it is not `model` — a
@@ -960,29 +954,6 @@ struct Ui {
     exit: Option<ExitReason>,
 }
 
-/// What searches a page under the composer: the `@` file search and the
-/// mention seat (t-6042), each with the channel its answers land on — the
-/// searchers for [`Ui`], the receivers for [`App`]'s select loops.
-struct PageSearches {
-    file_search: FileSearchManager,
-    file_search_rx: tokio::sync::mpsc::UnboundedReceiver<FileSearchResult>,
-    mention_rerank: MentionRerank,
-    mention_rerank_rx: tokio::sync::mpsc::UnboundedReceiver<MentionAnswer>,
-}
-
-fn page_searches(cwd: &std::path::Path) -> PageSearches {
-    let (file_search_tx, file_search_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (mention_rerank_tx, mention_rerank_rx) = tokio::sync::mpsc::unbounded_channel();
-    PageSearches {
-        file_search: FileSearchManager::new(cwd.to_path_buf(), file_search_tx),
-        file_search_rx,
-        mention_rerank: MentionRerank::at(cwd, move |answer| {
-            let _ = mention_rerank_tx.send(answer);
-        }),
-        mention_rerank_rx,
-    }
-}
-
 struct App {
     /// 턴이 도는 동안에는 세션이 **여기 없다** — 턴 future 가 통째로 가져가
     /// 다른 task 에서 돈다([`App::turn`]). 그래야 턴 준비의 동기 구간이
@@ -1013,9 +984,6 @@ struct App {
     /// Snapshots from the `@` file search — codex `AppEvent::FileSearchResult`
     /// — selected on beside keys and blocks so a result never waits for one.
     file_search_rx: tokio::sync::mpsc::UnboundedReceiver<FileSearchResult>,
-    /// Answers from the mention seat (t-6042), selected on beside the file
-    /// search's snapshots so an answer never waits for a key.
-    mention_rerank_rx: tokio::sync::mpsc::UnboundedReceiver<MentionAnswer>,
     /// The work the slash just dispatched asked for — `/compact` — which
     /// [`App::submit`] hands to the turn chain instead of running in place.
     asked: Option<Work>,
@@ -2530,7 +2498,6 @@ impl Ui {
         self.parked = None;
         self.warnings.clear();
         self.mentions.close();
-        self.mention_rerank.disarm();
         self.skill_catalog = None;
         self.callables = None;
         self.file_search.forget_touched();
@@ -3685,7 +3652,6 @@ impl Ui {
         if self.callables.is_none() && self.composer.text().starts_with('/') {
             self.callables = Some(crate::slash::callables_on_disk(&self.session_cwd));
         }
-        let was_open = self.mentions.is_open();
         if self.parked.is_some()
             || matches!(
                 self.overlay.as_ref(),
@@ -3703,9 +3669,6 @@ impl Ui {
         {
             self.mentions.close();
             self.file_search.on_user_query("");
-            if was_open {
-                self.mention_rerank.disarm();
-            }
             return;
         }
         let Ui {
@@ -3723,7 +3686,6 @@ impl Ui {
                 })
                 .clone()
         });
-        self.mention_popup_moved(was_open);
     }
 
     /// codex `apply_file_search_result` → `on_file_search_result`: a snapshot
@@ -3732,90 +3694,6 @@ impl Ui {
     fn on_file_search_result(&mut self, result: FileSearchResult) {
         self.mentions
             .on_file_search_result(&self.composer, &result.query, result.matches);
-        self.mention_page_stands();
-    }
-
-    /// zo (t-6042): the `@` popup's keys, and what the mention seat is told
-    /// after them — the pick a completion made, a page that closed, a page
-    /// whose rows a mode switch changed.
-    fn mention_key(&mut self, key: &KeyEvent) -> MentionKey {
-        let was_open = self.mentions.is_open();
-        let outcome = self.mentions.key(key, &mut self.composer);
-        self.mention_popup_moved(was_open);
-        outcome
-    }
-
-    /// zo (t-6042): after anything that may have opened, closed or changed
-    /// the `@` popup. The seat is armed as a page opens and disarmed as one
-    /// closes — after the pick the closing completion made is written — and
-    /// an open page is put to it when it changed.
-    fn mention_popup_moved(&mut self, was_open: bool) {
-        if let Some(pick) = self.mentions.take_pick() {
-            let _ = self.mention_rerank.note_chosen(pick.ticket, pick.position, pick.reordered);
-        }
-        match (was_open, self.mentions.is_open()) {
-            (false, true) => self.mention_rerank.arm(),
-            (true, false) => self.mention_rerank.disarm(),
-            _ => {}
-        }
-        self.mention_page_stands();
-    }
-
-    /// zo (t-6042): the `@` popup's page as it stands, put to the mention
-    /// seat when it changed. The intent is the composer's text around the
-    /// token; the seat cuts it to the row's cap.
-    fn mention_page_stands(&mut self) {
-        if !self.mentions.is_open() {
-            return;
-        }
-        let intent = self.composer.at_token().map_or_else(String::new, |(range, _)| {
-            let text = self.composer.text();
-            let start = range.start.min(text.len());
-            let end = range.end.clamp(start, text.len());
-            format!("{}{}", text[..start].trim_end(), text[end..].trim_start())
-        });
-        let Ui { mentions, mention_rerank, .. } = self;
-        mentions.page_stands(|query, candidates| {
-            mention_rerank.ask(MentionAsk {
-                surface: MentionSurface::Mention,
-                intent: intent.clone(),
-                query: query.to_string(),
-                candidates,
-            })
-        });
-    }
-
-    /// zo (t-6042): the `/resume` list's first page as it stands, put to the
-    /// mention seat when it changed. The words typed are the whole intent.
-    fn resume_page_stands(&mut self) {
-        let Ui { overlay, mention_rerank, .. } = self;
-        let Some(ViewportOverlay::Sessions(picker)) = overlay.as_mut() else {
-            return;
-        };
-        picker.page_stands(|query, candidates: Vec<MentionCandidate>| {
-            mention_rerank.ask(MentionAsk {
-                surface: MentionSurface::Resume,
-                intent: String::new(),
-                query: query.to_string(),
-                candidates,
-            })
-        });
-    }
-
-    /// zo (t-6042): an answer from the mention seat lands on whichever page
-    /// asked — and only while that page still stands and its selection sits
-    /// on the first row.
-    fn on_mention_rerank(&mut self, answer: &MentionAnswer) {
-        match answer.surface {
-            MentionSurface::Resume => {
-                if let Some(picker) = self.sessions_mut() {
-                    picker.apply_rerank(answer);
-                }
-            }
-            MentionSurface::Mention => {
-                self.mentions.apply_rerank(answer);
-            }
-        }
     }
 
     fn idle_key(&mut self, key: KeyEvent) -> KeyOutcome {
@@ -3829,7 +3707,7 @@ impl Ui {
         // The `@` popup reads its keys first — codex
         // `handle_key_event_with_mentions_v2_popup`. Enter with nothing to
         // insert closes it and submits the line as it is.
-        match self.mention_key(&key) {
+        match self.mentions.key(&key, &mut self.composer) {
             MentionKey::Consumed => return KeyOutcome::Nothing,
             MentionKey::Submit | MentionKey::Passed => {}
         }
@@ -5037,9 +4915,6 @@ impl Ui {
             return;
         }
         if let Some(picker) = self.sessions_mut() { picker.replace_rows(rows); }
-        // zo (t-6042): the list is a page the mention seat may reorder once
-        // the person types what they are looking for.
-        self.mention_rerank.arm();
     }
 
     // ------------------------------------------------------------------
@@ -5177,19 +5052,12 @@ impl Ui {
                 .and_then(sessions::SessionPicker::selected_id)
                 .map(ToOwned::to_owned);
             if let Some(id) = chosen {
-                // zo (t-6042): the pick, read against the page the seat saw,
-                // before the page goes.
-                if let Some(pick) = self.sessions().and_then(sessions::SessionPicker::pick) {
-                    let _ = self.mention_rerank.note_chosen(pick.ticket, pick.position, pick.reordered);
-                }
                 self.overlay = None;
-                self.mention_rerank.disarm();
                 return KeyOutcome::Resumed(id);
             }
         }
         if close {
             self.overlay = None;
-            self.mention_rerank.disarm();
         }
         let after = self.sessions().map(|picker| (picker.query().to_string(), picker.search_cwd()));
         if before != after {
@@ -5197,7 +5065,6 @@ impl Ui {
             self.start_session_scan();
         }
         if close { self.session_scan_cancel.store(true, std::sync::atomic::Ordering::Relaxed); self.session_scan = None; }
-        self.resume_page_stands();
         KeyOutcome::Nothing
     }
 
@@ -6107,7 +5974,7 @@ impl Ui {
         }
         // The `@` popup consumes its keys — Esc closes it before it could
         // read as an interrupt, exactly as codex's composer does.
-        match self.mention_key(key) {
+        match self.mentions.key(key, &mut self.composer) {
             MentionKey::Consumed => return true,
             MentionKey::Submit => {
                 self.submit_composer_during_turn(turn, exit_after);
@@ -7519,7 +7386,8 @@ impl App {
         let footer_location = session_location(&session_cwd, &cwd);
         let route_fact = session.route_fact_receiver();
         let active_effort = session.active_effort_receiver();
-        let PageSearches { file_search, file_search_rx, mention_rerank, mention_rerank_rx } = page_searches(&session_cwd);
+        let (file_search_tx, file_search_rx) = tokio::sync::mpsc::unbounded_channel();
+        let file_search = FileSearchManager::new(session_cwd.clone(), file_search_tx);
         let status_line = super::status_line::StatusLine::configured(&session_cwd);
         let app = Self {
             ui: Ui {
@@ -7596,7 +7464,6 @@ impl App {
                 callables: None,
                 status_line,
                 file_search,
-                mention_rerank,
                 reporter: HookReporter::from_env(),
                 model,
                 fast,
@@ -7637,7 +7504,6 @@ impl App {
             active_effort,
             close_requested: None,
             file_search_rx,
-            mention_rerank_rx,
             asked: None,
             opening: None,
             signals: TerminationSignals::install(),
@@ -7782,10 +7648,6 @@ impl App {
                 result = next_session_scan(&mut self.ui.session_scan) => self.ui.on_session_scan(result),
                 Some(result) = self.file_search_rx.recv() => {
                     self.ui.on_file_search_result(result);
-                    self.ui.draw();
-                }
-                Some(answer) = self.mention_rerank_rx.recv() => {
-                    self.ui.on_mention_rerank(&answer);
                     self.ui.draw();
                 }
                 progress = self.subagent_watcher.changed() => {
@@ -8095,10 +7957,6 @@ impl App {
                 },
                 Some(result) = self.file_search_rx.recv() => {
                     self.ui.on_file_search_result(result);
-                    self.ui.draw();
-                }
-                Some(answer) = self.mention_rerank_rx.recv() => {
-                    self.ui.on_mention_rerank(&answer);
                     self.ui.draw();
                 }
                 progress = self.subagent_watcher.changed() => {
@@ -9011,7 +8869,6 @@ impl App {
                 self.ui
                     .file_search
                     .update_search_dir(self.ui.session_cwd.clone());
-                self.ui.mention_rerank.move_to(&self.ui.session_cwd);
                 self.ui.session_id = self.session().handle.id.clone();
                 self.ui.registry = self.session().registry();
                 self.ui.background_shells = self.session().background_shells();
@@ -9205,7 +9062,6 @@ impl App {
                 self.ui
                     .file_search
                     .update_search_dir(self.ui.session_cwd.clone());
-                self.ui.mention_rerank.move_to(&self.ui.session_cwd);
                 self.ui.session_id = self.session().handle.id.clone();
                 self.ui.registry = self.session().registry();
                 self.ui.background_shells = self.session().background_shells();
@@ -9605,11 +9461,6 @@ impl App {
                 }
                 Some(result) = self.file_search_rx.recv() => {
                     ui.on_file_search_result(result);
-                    ui.draw_with_queue(|| block_rx.len());
-                    last_draw = Instant::now();
-                }
-                Some(answer) = self.mention_rerank_rx.recv() => {
-                    ui.on_mention_rerank(&answer);
                     ui.draw_with_queue(|| block_rx.len());
                     last_draw = Instant::now();
                 }
@@ -11251,7 +11102,6 @@ fn test_ui() -> Ui {
             std::env::temp_dir(),
             tokio::sync::mpsc::unbounded_channel().0,
         ),
-        mention_rerank: MentionRerank::at(&std::env::temp_dir(), |_| {}),
         reporter: None,
         model: "test-model".to_string(),
         fast: false,

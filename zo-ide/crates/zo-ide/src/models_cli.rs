@@ -33,11 +33,15 @@ pub fn render(refresh: bool, json: bool) -> Result<String, String> {
     let policy = UpdatePolicy::load();
     let now = model_discovery::now_secs();
     let ttl = model_discovery::ttl_secs();
-    let fresh = if refresh {
-        Some(model_discovery::discover())
-    } else {
-        model_discovery::discover_due(now, ttl)
-    };
+    // The price lists beside the sources, not after them: the person waits.
+    let fresh = std::thread::scope(|scope| {
+        scope.spawn(|| runtime::price_feed::refresh(now, if refresh { 0 } else { ttl }));
+        if refresh {
+            Some(model_discovery::discover())
+        } else {
+            model_discovery::discover_due(now, ttl)
+        }
+    });
     let catalog: DiscoveredCatalog = match fresh {
         Some(fresh) => {
             model_discovery::install(fresh.clone())

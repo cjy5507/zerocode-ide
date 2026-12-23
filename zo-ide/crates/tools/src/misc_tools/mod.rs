@@ -1,5 +1,6 @@
 pub(crate) mod agent_tools;
 mod advisor;
+pub use advisor::advisor_answers;
 mod audit;
 mod config_tools;
 pub(crate) mod council;
@@ -12,8 +13,6 @@ mod session_recall;
 mod skill_tools;
 mod smart_router;
 pub use smart_router::jev_summary;
-pub use smart_router::mention_rerank_rubric_words;
-pub use smart_router::mention_rerank_question_definitions;
 pub use smart_router::{custom_decide, custom_decide_with, CustomVerdict};
 mod specs;
 
@@ -37,18 +36,7 @@ pub use smart_router::{
     merged_settings_root,
 };
 pub use smart_router::{
-    jev_mention_rerank_mode_from, mention_rerank_path, MentionAnswer, MentionAsk, MentionCandidate,
-    MentionJudged, MentionLabelRow, MentionRerank, MentionRerankRow, MentionSurface,
-    JEV_MENTION_RERANK_SETTING, MENTION_OUTCOME_ANSWERED, MENTION_RERANK_DEADLINE, MENTION_RERANK_FILE,
-    MENTION_RUBRIC_VERSION,
-};
-pub use smart_router::{
     note_project_rule_turn, pending_project_rule_advice, project_rule_advice_delivered,
-    judge_vault_pairs, mark_vault_pair, recorded_vault_pair_proposals,
-    PairJudgment, PairLabel, PairRun,
-    jev_patch_review_mode_from, note_patch_review_turn, patch_review_path, PatchReviewJudge,
-    PatchReviewLabelRow, PatchReviewRow, JEV_PATCH_REVIEW_SETTING, PATCH_REVIEW_DEADLINE,
-    PATCH_REVIEW_FILE, PATCH_REVIEW_OUTCOME_ANSWERED,
 };
 pub use smart_router::{
     file_pick_path, jev_file_pick_mode_from, note_file_pick_turn, FilePickJudge,

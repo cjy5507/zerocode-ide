@@ -103,10 +103,9 @@ pub use hunk_attribution::{
     AttributionLine, AttributionLineKind, AttributionOrigin, AttributionStatus, AttributedHunk,
     HunkAttributionLedger, ReviewHunkError, apply_reverse_patch,
 };
+pub use misc_tools::advisor_answers;
 pub use misc_tools::agent_store_dir;
 pub use misc_tools::stdin_is_terminal;
-pub use misc_tools::mention_rerank_rubric_words;
-pub use misc_tools::mention_rerank_question_definitions;
 pub use misc_tools::jev_summary;
 pub use misc_tools::{custom_decide, custom_decide_with, CustomVerdict};
 pub use misc_tools::{
@@ -127,18 +126,7 @@ pub use misc_tools::{
     merged_settings_root,
 };
 pub use misc_tools::{
-    jev_mention_rerank_mode_from, mention_rerank_path, MentionAnswer, MentionAsk, MentionCandidate,
-    MentionJudged, MentionLabelRow, MentionRerank, MentionRerankRow, MentionSurface,
-    JEV_MENTION_RERANK_SETTING, MENTION_OUTCOME_ANSWERED, MENTION_RERANK_DEADLINE, MENTION_RERANK_FILE,
-    MENTION_RUBRIC_VERSION,
-};
-pub use misc_tools::{
     note_project_rule_turn, pending_project_rule_advice, project_rule_advice_delivered,
-    judge_vault_pairs, mark_vault_pair, recorded_vault_pair_proposals,
-    PairJudgment, PairLabel, PairRun,
-    jev_patch_review_mode_from, note_patch_review_turn, patch_review_path, PatchReviewJudge,
-    PatchReviewLabelRow, PatchReviewRow, JEV_PATCH_REVIEW_SETTING, PATCH_REVIEW_DEADLINE,
-    PATCH_REVIEW_FILE, PATCH_REVIEW_OUTCOME_ANSWERED,
 };
 pub use misc_tools::{
     file_pick_path, jev_file_pick_mode_from, note_file_pick_turn, FilePickJudge,

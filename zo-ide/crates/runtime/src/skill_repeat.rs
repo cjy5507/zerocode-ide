@@ -47,7 +47,7 @@
 //! same file is the same bytes wherever it stands, and no earlier result has
 //! to be parsed to be turned away. A result the trim cleared holds neither.
 
-use crate::context_compression::SKILL_KEYS;
+use crate::context_compression::{split_envelope, SKILL_KEYS};
 use crate::{ContentBlock, ConversationMessage};
 
 /// `output` — the model-facing result of a call, hooks' lines and all — as
@@ -63,13 +63,10 @@ fn folded(messages: &[ConversationMessage], output: &str) -> Option<String> {
     if !(output.starts_with('{') && output.contains("\"prompt\"")) {
         return None;
     }
-    // `Skill`'s answer is one skill at the top level. The first value is read
-    // off the front, so what a hook or a recovery notice appended after the
-    // envelope is still there to keep.
-    let mut values = serde_json::Deserializer::from_str(output)
-        .into_iter::<serde_json::Map<String, serde_json::Value>>();
-    let skill = values.next()?.ok()?;
-    let rest = &output[values.byte_offset()..];
+    // `Skill`'s answer is one skill at the top level, and what a hook or a
+    // recovery notice appended after it is still there to keep.
+    let (envelope, rest) = split_envelope(output);
+    let skill: serde_json::Map<String, serde_json::Value> = serde_json::from_str(envelope).ok()?;
     // The line is built from named fields: an envelope with a key this crate
     // has not heard of is left as it is (as `context_compression` leaves it).
     if !skill.keys().all(|key| SKILL_KEYS.contains(&key.as_str())) {

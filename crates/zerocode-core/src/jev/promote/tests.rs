@@ -2320,7 +2320,7 @@ fn a_late_label_of_an_older_answering_version_is_that_versions_and_not_the_newer
 
 /// A label grades one asking of a name and guesses none (t-6877 round 2,
 /// astra R1b): a name a request carries can be asked twice — the recall and
-/// mention seats name a request by the fingerprints of what was asked — so
+/// skill seats name a request by the fingerprints of what was asked — so
 /// a label names the time of the asking it grades ([`REQUEST_AT`]), and a
 /// label that names none joins a name only while exactly one request above
 /// it carries the name. Version 1 asked `5`, then version 2 asked `5`: the

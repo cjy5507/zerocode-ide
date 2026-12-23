@@ -452,7 +452,7 @@ impl<'claimed> RolloutReader<'claimed> {
 /// The catalog ID for an exact model or recorded alias.
 #[must_use]
 pub fn pricing_key(model: Option<&str>) -> Option<String> {
-    model_prices::model_key(model?).map(str::to_owned)
+    model_prices::model_key(model?)
 }
 
 /// Estimate one Codex request at the current list price.

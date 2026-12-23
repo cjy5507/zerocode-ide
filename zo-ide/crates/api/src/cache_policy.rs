@@ -509,7 +509,8 @@ pub fn conversation_refreshes(model: &str, ttl: CacheTtl) -> u32 {
 /// rows of every session directory a sub-agent did not write: each provider
 /// request of `provider` since `since`, the pause to the next one, and what
 /// it wrote that any lifetime would have written. A refresh row is neither a
-/// request nor a pause — it is what this module adds.
+/// request nor a pause — it is what this module adds — and a request beside
+/// the turn does not end the pause it falls in.
 #[must_use]
 pub fn idle_gaps_under(root: &Path, provider: &str, since: SystemTime, sub_agent_prefix: &str) -> Vec<IdleGap> {
     let since_ms = since
@@ -525,7 +526,9 @@ pub fn idle_gaps_under(root: &Path, provider: &str, since: SystemTime, sub_agent
         }
         let rows: Vec<_> = crate::prompt_cache::read_request_ledger(&session.path().join("requests.jsonl"))
             .into_iter()
-            .filter(|row| !row.refresh && row.provider == provider && row.ts_unix_ms >= since_ms)
+            .filter(|row| {
+                !row.refresh && !row.beside_turn && row.provider == provider && row.ts_unix_ms >= since_ms
+            })
             .collect();
         gaps.extend(session_gaps(&rows));
     }
@@ -873,11 +876,19 @@ mod tests {
             std::fs::write(root.join(dir).join("requests.jsonl"), rows.concat()).expect("rows");
         };
         let minute = 60_000;
+        let beside_the_turn = crate::prompt_cache::RequestLedgerRow {
+            ts_unix_ms: 1_000 + 2 * minute,
+            provider: "anthropic".to_string(),
+            cache_read: 12_000,
+            beside_turn: true,
+            ..Default::default()
+        };
         write(
             "session-1",
             &[
                 row(1_000, 0, 10_000, "anthropic", false),
                 row(1_000 + minute, 10_000, 2_000, "anthropic", false),
+                serde_json::to_string(&beside_the_turn).expect("row") + "\n",
                 row(1_000 + 5 * minute, 12_000, 0, "anthropic", true),
                 row(1_000 + 21 * minute, 0, 15_000, "anthropic", false),
                 row(1_000 + 22 * minute, 0, 9_000, "openai", false),

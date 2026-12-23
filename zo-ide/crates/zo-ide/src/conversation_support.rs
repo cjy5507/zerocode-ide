@@ -17,7 +17,8 @@ use crate::default_prompt_date;
 /// prompt's `Model family:` line reports back to the model itself. `helper` is
 /// the helper model the person chose for the session's delegated work, which
 /// the delegation rubric's first line names. `advisor`: the person chose an
-/// advisor model, and the deferred-tool line names `Advisor`.
+/// advisor model that can advise this one ([`tools::advisor_answers`]), and
+/// the deferred-tool line names `Advisor`.
 pub(crate) fn build_system_prompt_for_mode(
     cwd: &Path,
     mode: runtime::PromptMode,
@@ -65,11 +66,12 @@ pub(crate) fn build_system_prompt_for_mode(
     Ok(sections)
 }
 
-/// Whether an advisor set for a session is told to its model: only where its
-/// tool list reaches `Advisor` — a list that names `CapabilityInvoke` alone
-/// does not, and the call would be refused (review t-147804, 13).
-pub(crate) fn advisor_told(set: bool, offer: tools::ToolOffer<'_>) -> bool {
-    set && offer.reaches(core_types::tool_names::ADVISOR)
+/// Whether a session whose advisor `answers` its model
+/// ([`tools::advisor_answers`]) tells the model of it: only where its tool
+/// list reaches `Advisor` — a list that names `CapabilityInvoke` alone does
+/// not, and the call would be refused (review t-147804, 13).
+pub(crate) fn advisor_told(answers: bool, offer: tools::ToolOffer<'_>) -> bool {
+    answers && offer.reaches(core_types::tool_names::ADVISOR)
 }
 
 /// A helper as the rubric names it, the way the delegation tools run it: its

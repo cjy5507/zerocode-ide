@@ -16,6 +16,16 @@ use super::ConversationRuntime;
 use crate::tool_cancel::CANCELLED_TOOL_RESULT;
 use crate::tool_guard::{command_with_cwd, guarded_output, task_line, text_ask, CommandAsk, CommandRan, TextAsk, SHELL_TOOL};
 
+/// `output` with a seat's line after it, as a notice joins a result: a blank
+/// line, then the line.
+fn with_note(mut output: String, note: Option<String>) -> String {
+    if let Some(note) = note {
+        output.push_str("\n\n");
+        output.push_str(&note);
+    }
+    output
+}
+
 impl<C, T> ConversationRuntime<C, T> {
     /// Hand a shell command to the command guard, right before it runs. Never
     /// waits; a runtime with no seat, another tool, and a command today's rule
@@ -67,7 +77,7 @@ impl<C, T> ConversationRuntime<C, T> {
     /// facts and line for a shell call. A guard that does not act changes
     /// nothing.
     ///
-    /// `&mut self` for the reason [`Self::reviewed_edit_note`] gives: the
+    /// `&mut self` for the reason [`Self::judged_compaction_plan`] gives: the
     /// future holds the borrow across the seat's await.
     pub(super) async fn guarded_result(
         &mut self,
@@ -91,7 +101,7 @@ impl<C, T> ConversationRuntime<C, T> {
                 failed: is_error,
                 cancelled: output.starts_with(CANCELLED_TOOL_RESULT),
             };
-            output = super::reviewed_edit::with_review_note(output, seat.command_ran(ran).await);
+            output = with_note(output, seat.command_ran(ran).await);
         }
         output
     }

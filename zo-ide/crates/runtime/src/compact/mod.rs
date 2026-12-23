@@ -1,3 +1,8 @@
+use std::fmt::Write as _;
+
+use serde::Deserialize;
+
+use crate::file_ops::StructuredPatchHunk;
 use crate::session::{AnchorSummary, ContentBlock, ConversationMessage, MessageRole, Session};
 
 pub mod relevance;
@@ -130,6 +135,15 @@ pub struct CompactionPlan {
     session_shell: Session,
     /// Actual, durably sealed relevance clears; shadow suggestions never set this.
     relevance_dropped: usize,
+}
+
+impl CompactionPlan {
+    /// [`Self::messages_to_compact`] as the conversation holds them: a
+    /// relevance drop clears the plan's copy alone.
+    pub(crate) fn live_messages(&self) -> &[ConversationMessage] {
+        let from = self.cache_prefix.len();
+        &self.session_shell.messages[from..from + self.messages_to_compact.len()]
+    }
 }
 
 /// Trait for generating a summary of messages being compacted.
@@ -1922,11 +1936,57 @@ pub fn edited_file_paths(messages: &[ConversationMessage]) -> Vec<String> {
     paths
 }
 
+/// What an edit's result says it wrote.
+#[derive(Deserialize)]
+struct Written {
+    #[serde(rename = "filePath")]
+    file_path: String,
+    #[serde(rename = "structuredPatch")]
+    structured_patch: Vec<StructuredPatchHunk>,
+}
+
+/// The file and the hunks a mutation tool's result reports writing, when it
+/// reports any: `None` for a tool that is not a mutation, a result of another
+/// shape (a notebook edit's), or a write that changed nothing. Reads the
+/// result's envelope ([`result_envelope`]), so a line appended to the result
+/// never hides the patch.
+#[must_use]
+pub fn written_patch(tool_name: &str, output: &str) -> Option<(String, Vec<StructuredPatchHunk>)> {
+    if !is_edit_result_tool(tool_name) {
+        return None;
+    }
+    let written = Written::deserialize(result_envelope(output)?).ok()?;
+    (!written.file_path.trim().is_empty() && !written.structured_patch.is_empty())
+        .then_some((written.file_path, written.structured_patch))
+}
+
+/// A patch's hunks as a unified diff reads them: each hunk's header, then its
+/// lines. No file header: the caller names the file.
+#[must_use]
+pub fn unified_diff(hunks: &[StructuredPatchHunk]) -> String {
+    let mut diff = String::new();
+    for hunk in hunks {
+        if !diff.is_empty() {
+            diff.push('\n');
+        }
+        let _ = write!(
+            diff,
+            "@@ -{},{} +{},{} @@",
+            hunk.old_start, hunk.old_lines, hunk.new_start, hunk.new_lines
+        );
+        for line in &hunk.lines {
+            diff.push('\n');
+            diff.push_str(line);
+        }
+    }
+    diff
+}
+
 /// A tool result's envelope: the JSON value its output opens with, and
 /// nothing after it.
 ///
 /// What the model reads is not always the tool's own bytes: a hook's context,
-/// a repetition notice or the patch review's note (t-6203) is appended after
+/// a repetition notice or a guard's line (t-6348) is appended after
 /// the envelope, on the model-facing copy, and a reader that parsed the whole
 /// output strictly read such an edit as no edit at all — a verified-state
 /// ledger that never heard of it, a trace that never listed the file. Every

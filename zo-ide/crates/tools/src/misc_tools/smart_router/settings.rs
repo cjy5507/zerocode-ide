@@ -330,23 +330,6 @@ pub fn jev_compaction_mode_from(loader: &runtime::ConfigLoader) -> Option<Decisi
     merged_settings_root_from(loader).map(|root| zerocode_core::jev::COMPACTION.mode_in(&root))
 }
 
-/// `smart.jevPatchReview`: whether every patch an edit tool writes is put to
-/// the four review questions (t-6203). Its own switch, because it sends
-/// something else off the machine again — a patch's hunks and the newest
-/// lines of the output the edit followed — and consent to one is not consent
-/// to another.
-pub const JEV_PATCH_REVIEW_SETTING: &str = zerocode_core::jev::PATCH_REVIEW.setting;
-
-/// `smart.jevPatchReview` from the settings `loader` merges, on the same terms
-/// as [`decision_shadow_mode_from`]. `on`, and an `auto` this seat's own
-/// evidence has raised, add one line to the result of a patch the review did
-/// not permit (`runtime::patch_review`); `shadow` asks beside the turn and
-/// changes nothing the model reads.
-#[must_use]
-pub fn jev_patch_review_mode_from(loader: &runtime::ConfigLoader) -> Option<DecisionShadowMode> {
-    merged_settings_root_from(loader).map(|root| zerocode_core::jev::PATCH_REVIEW.mode_in(&root))
-}
-
 /// `smart.jevFilePick` from the same merged settings root as the other Jev
 /// seats. The table's `recommended` word keeps a new seat in record-only mode.
 #[must_use]
@@ -394,24 +377,6 @@ pub fn jev_tool_text_guard_mode_from(loader: &runtime::ConfigLoader) -> Option<D
 #[must_use]
 pub fn agent_tool_mode_from(loader: &runtime::ConfigLoader) -> Option<DecisionShadowMode> {
     merged_settings_root_from(loader).map(|root| zerocode_core::jev::AGENT_TOOL.mode_in(&root))
-}
-
-/// `smart.jevMentionRerank`: whether one page of the `@` popup or the
-/// `/resume` list is put to a judgment as the person types. Its own switch,
-/// because it sends something else off the machine — the head of the
-/// sentence a person is writing, and the names on the page — and consent
-/// to one is not consent to another.
-pub const JEV_MENTION_RERANK_SETTING: &str = zerocode_core::jev::MENTION_RERANK.setting;
-
-/// `smart.jevMentionRerank` from the settings `loader` merges, on the same
-/// terms as [`decision_shadow_mode_from`]. `on`, and an `auto` this seat's
-/// own labels have raised, are its apply stage — the page takes the
-/// judgment's order while the selection still sits on its first row
-/// (`mention_rerank`). `shadow` records what would have been put first and
-/// the page stands.
-#[must_use]
-pub fn jev_mention_rerank_mode_from(loader: &runtime::ConfigLoader) -> Option<DecisionShadowMode> {
-    merged_settings_root_from(loader).map(|root| zerocode_core::jev::MENTION_RERANK.mode_in(&root))
 }
 
 /// The plan scorer's knobs (`smart.plan.*`). While the scorer runs in shadow

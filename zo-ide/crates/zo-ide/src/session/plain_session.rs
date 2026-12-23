@@ -1164,7 +1164,7 @@ impl PlainSession {
                         &model,
                         offer,
                         helper.as_ref(),
-                        advisor.is_some(),
+                        tools::advisor_answers(advisor.as_ref(), &model),
                     )
                 };
                 if ephemeral {
@@ -1282,7 +1282,8 @@ impl PlainSession {
                     .max_calls_per_turn
                     .or(persisted_preferences.advisor_max_calls_per_turn),
             );
-            let on = crate::conversation_support::advisor_told(advisor.is_some(), offer);
+            let answers = tools::advisor_answers(advisor.as_ref(), &model);
+            let on = crate::conversation_support::advisor_told(answers, offer);
             context.set_advisor_model(advisor);
             // A reopened conversation keeps the prompt it was built with; a
             // setting changed since is told once, after the next message.
@@ -1996,7 +1997,6 @@ impl PlainSession {
         if cancelled {
             let _ = tools::note_recall_read(&self.cwd, &attempt, true);
             let _ = tools::note_compaction_reread(&self.cwd, None);
-            let _ = tools::note_patch_review_turn(&self.cwd, None);
             // A turn the person stopped stops the commands it ran (t-6348).
             let _ = tools::note_tool_guard_turn(&self.cwd, &inner.session().session_id, None);
             return;
@@ -2017,9 +2017,6 @@ impl PlainSession {
         // And the compaction seat's: whether a block a compaction dropped was
         // read again inside its window (t-6039).
         let _ = tools::note_compaction_reread(&self.cwd, Some(&messages[from..]));
-        // And the patch review seat's: whether a patch's lines were edited
-        // again, or a check ran green after the turn's last edit (t-6203).
-        let _ = tools::note_patch_review_turn(&self.cwd, Some(&messages[from..]));
         // And the tool guards': what became of each guarded command, and
         // whether the next step carried out a guarded text (t-6348).
         let _ = tools::note_tool_guard_turn(&self.cwd, &inner.session().session_id, Some(&messages[from..]));
@@ -2314,12 +2311,16 @@ impl PlainSession {
         self.runtime.tool_executor().tool_registry().context().advisor_model()
     }
 
-    /// The advisor set, where this session's tool list reaches it
+    /// Whether this session's model is told of the advisor set: where it
+    /// answers that model and the tool list reaches it
     /// (`conversation_support::advisor_told`).
     fn advisor_told(&self) -> bool {
         let denied = self.runtime.tool_executor().tool_registry().disabled_tool_names();
         let offer = tools::ToolOffer::new(self.allowed_tools.as_ref(), Some(&denied));
-        crate::conversation_support::advisor_told(self.advisor_model().is_some(), offer)
+        crate::conversation_support::advisor_told(
+            tools::advisor_answers(self.advisor_model().as_ref(), &self.model),
+            offer,
+        )
     }
 
     pub(crate) fn helpers_available(&self) -> bool {

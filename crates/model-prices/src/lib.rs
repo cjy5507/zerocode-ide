@@ -2,67 +2,180 @@
 //!
 //! The catalog names exact IDs and aliases and dates each rate. Raw usage
 //! retains its model ID for display, even when the catalog has no price.
+//!
+//! Two sources make one table. The rows shipped in the binary carry the
+//! history, each checked against its provider's page. The live file, which zo
+//! renews while it runs, adds the models and the prices that came later
+//! ([`follow`]). A shipped row speaks for its model through the day it was
+//! verified: a list that disagreed with the page all along changes nothing,
+//! and a price that moved since does.
 
-use std::sync::OnceLock;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex, PoisonError, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
 const DATA: &str = include_str!("../resources/model-prices.json");
 const SECONDS_PER_DAY: u64 = 86_400;
+/// Where the live file lies under zo's home: zo writes it, both read it.
+pub const LIVE_FILE: &str = "cache/model-catalog/prices.json";
+/// How often a lookup asks whether the live file changed. One `stat`, so it
+/// can be often enough for a new price to reach a running program at once.
+const LOOK_EVERY: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Deserialize)]
-struct Catalog {
+struct Shipped {
     reasoning_tiers: Vec<String>,
     rows: Vec<RateRow>,
     typesafe: Vec<SystemOneRow>,
 }
 
-fn catalog() -> &'static Catalog {
-    static CATALOG: OnceLock<Catalog> = OnceLock::new();
-    CATALOG.get_or_init(|| serde_json::from_str(DATA).expect("embedded token price catalog"))
-}
+static SHIPPED: LazyLock<Shipped> =
+    LazyLock::new(|| serde_json::from_str(DATA).expect("embedded token price catalog"));
+static CATALOG: LazyLock<RwLock<Catalog>> =
+    LazyLock::new(|| RwLock::new(Catalog::new(&SHIPPED.rows, Vec::new())));
+static FOLLOWED: Mutex<Option<Followed>> = Mutex::new(None);
 
-#[derive(Debug, Deserialize)]
-struct RateRow {
-    model: String,
-    #[serde(default)]
+/// One model's rates from a day on, spelled alike in the shipped table and in
+/// the live file. The live file leaves out what only a checked row can say.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RateRow {
+    pub model: String,
+    #[serde(default, skip_serializing)]
     aliases: Vec<String>,
-    #[serde(deserialize_with = "read_day")]
-    effective_from: i64,
-    #[serde(default, deserialize_with = "read_optional_day")]
+    #[serde(default, skip_serializing, deserialize_with = "read_optional_day")]
+    verified_on: Option<i64>,
+    #[serde(serialize_with = "write_day", deserialize_with = "read_day")]
+    pub effective_from: i64,
+    #[serde(default, skip_serializing, deserialize_with = "read_optional_day")]
     effective_through: Option<i64>,
-    rates: Rates,
-    long_context: Option<LongContext>,
+    pub rates: Rates,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub long_context: Option<LongContext>,
 }
 
-#[derive(Debug, Clone, Copy, Deserialize)]
-struct Rates {
-    input: f64,
-    output: f64,
-    cache_read: Option<f64>,
-    cache_write: Option<f64>,
-    cache_write_1h: Option<f64>,
+/// USD per million tokens. A missing cache rate is one nobody published.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Rates {
+    pub input: f64,
+    pub output: f64,
+    pub cache_read: Option<f64>,
+    /// The shortest-lived write the provider sells.
+    pub cache_write: Option<f64>,
+    pub cache_write_1h: Option<f64>,
 }
 
-#[derive(Debug, Deserialize)]
-struct LongContext {
-    threshold_tokens: u64,
-    rates: Rates,
+/// The rates of a request whose prompt is longer than the threshold.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LongContext {
+    pub threshold_tokens: u64,
+    pub rates: Rates,
 }
+
+impl RateRow {
+    /// A row of a price list, which nobody has checked against the page.
+    #[must_use]
+    pub fn listed(
+        model: String,
+        effective_from: i64,
+        rates: Rates,
+        long_context: Option<LongContext>,
+    ) -> Self {
+        Self {
+            model,
+            aliases: Vec::new(),
+            verified_on: None,
+            effective_from,
+            effective_through: None,
+            rates,
+            long_context,
+        }
+    }
+}
+
+/// The live file, and the stamp it carried when it was last read.
+struct Followed {
+    path: PathBuf,
+    looked: Instant,
+    stamp: Option<(SystemTime, u64)>,
+}
+
+/// Price from the live file at `path` beside the shipped rows: read now, and
+/// again whenever it changes. The host names the file ([`LIVE_FILE`]); a
+/// process that names none has the shipped rows alone.
+pub fn follow(path: PathBuf) {
+    FOLLOWED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(Followed {
+            path,
+            looked: Instant::now(),
+            stamp: None,
+        })
+        .look();
+}
+
+impl Followed {
+    fn look(&mut self) {
+        self.looked = Instant::now();
+        let stamp = std::fs::metadata(&self.path)
+            .and_then(|file| Ok((file.modified()?, file.len())))
+            .ok();
+        if stamp == self.stamp {
+            return;
+        }
+        self.stamp = stamp;
+        // A file that is gone or does not read leaves the rates last read.
+        if let Some(live) = live_rows(&self.path) {
+            let catalog = Catalog::new(&SHIPPED.rows, live);
+            *CATALOG.write().unwrap_or_else(PoisonError::into_inner) = catalog;
+        }
+    }
+}
+
+fn live_rows(path: &Path) -> Option<Vec<RateRow>> {
+    #[derive(Deserialize)]
+    struct LiveFile {
+        rows: Vec<RateRow>,
+    }
+    let text = std::fs::read(path).ok()?;
+    serde_json::from_slice::<LiveFile>(&text)
+        .ok()
+        .map(|file| file.rows)
+}
+
+/// Every row in use, by each ID and alias it answers to.
+#[derive(Debug, Default)]
+struct Catalog(HashMap<String, Vec<RateRow>>);
 
 impl Catalog {
+    fn new(shipped: &[RateRow], live: Vec<RateRow>) -> Self {
+        let mut catalog = Self::default();
+        for row in shipped {
+            for id in std::iter::once(&row.model).chain(&row.aliases) {
+                catalog.0.entry(id.clone()).or_default().push(row.clone());
+            }
+        }
+        for row in live {
+            let rows = catalog.0.entry(row.model.clone()).or_default();
+            let verified = rows.iter().filter_map(|row| row.verified_on).max();
+            if verified.is_none_or(|day| row.effective_from > day) {
+                rows.push(row);
+            }
+        }
+        catalog
+    }
+
     fn row(&self, model: &str, day: Option<i64>) -> Option<&RateRow> {
-        let normalized = normalize(model, &self.reasoning_tiers);
-        let mut id = normalized.as_str();
+        let normalized = normalize(model);
+        let mut id = &*normalized;
         for _ in 0..=4 {
-            let mut matches = self
-                .rows
-                .iter()
-                .filter(|row| row.model == id || row.aliases.iter().any(|alias| alias == id))
-                .peekable();
-            if matches.peek().is_some() {
-                return matches
+            if let Some(rows) = self.0.get(id) {
+                return rows
+                    .iter()
                     .filter(|row| {
                         day.is_none_or(|day| {
                             row.effective_from <= day
@@ -72,7 +185,7 @@ impl Catalog {
                     .max_by_key(|row| row.effective_from);
             }
             let (head, tier) = id.rsplit_once('-')?;
-            if tier != "thinking" && !self.reasoning_tiers.iter().any(|known| known == tier) {
+            if tier != "thinking" && !is_reasoning_tier(tier) {
                 break;
             }
             id = head;
@@ -81,22 +194,52 @@ impl Catalog {
     }
 }
 
-fn normalize(model: &str, reasoning_tiers: &[String]) -> String {
-    let lower = model.trim().to_ascii_lowercase();
-    let model = ["openai/", "openai:", "anthropic/", "anthropic:"]
+/// What `read` takes from the row in force for `model` on `day`.
+fn in_force<T>(
+    model: &str,
+    day: Option<i64>,
+    read: impl FnOnce(&RateRow) -> Option<T>,
+) -> Option<T> {
+    // A thread that finds the lock taken goes on: another is looking for it.
+    if let Ok(mut followed) = FOLLOWED.try_lock()
+        && let Some(followed) = followed.as_mut()
+        && followed.looked.elapsed() >= LOOK_EVERY
+    {
+        followed.look();
+    }
+    let catalog = CATALOG.read().unwrap_or_else(PoisonError::into_inner);
+    read(catalog.row(model, day)?)
+}
+
+fn is_reasoning_tier(word: &str) -> bool {
+    SHIPPED.reasoning_tiers.iter().any(|tier| tier == word)
+}
+
+/// The spelling the catalog lists a model under. An ID already spelled so,
+/// which is what transcripts and requests carry, is not copied.
+fn normalize(model: &str) -> Cow<'_, str> {
+    let model = model.trim();
+    let lower = if model.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        Cow::Owned(model.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(model)
+    };
+    let bare = ["openai/", "openai:", "anthropic/", "anthropic:"]
         .iter()
         .find_map(|prefix| lower.strip_prefix(prefix))
         .unwrap_or(&lower);
-    let id = model
+    let id = bare
         .strip_suffix(')')
         .and_then(|value| value.rsplit_once('('))
-        .filter(|(_, tier)| reasoning_tiers.iter().any(|known| known == tier.trim()))
-        .map_or(model, |(id, _)| id.trim_end());
+        .filter(|(_, tier)| is_reasoning_tier(tier.trim()))
+        .map_or(bare, |(id, _)| id.trim_end());
     // Claude transcripts can spell version separators as dots.
-    if id.starts_with("claude-") {
-        id.replace('.', "-")
+    if id.starts_with("claude-") && id.contains('.') {
+        Cow::Owned(id.replace('.', "-"))
+    } else if id.len() == lower.len() {
+        lower
     } else {
-        id.to_owned()
+        Cow::Owned(id.to_owned())
     }
 }
 
@@ -109,6 +252,15 @@ fn read_optional_day<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<i64>, D::Error> {
     read_day(deserializer).map(Some)
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde hands a field over by reference"
+)]
+fn write_day<S: serde::Serializer>(day: &i64, serializer: S) -> Result<S::Ok, S::Error> {
+    let (year, month, day) = civil_from_days(*day);
+    serializer.collect_str(&format_args!("{year:04}-{month:02}-{day:02}"))
 }
 
 /// A UTC calendar date, expressed in days since 1970-01-01.
@@ -138,6 +290,39 @@ pub const fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     let day_of_year = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1;
     let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
     era * 146_097 + day_of_era - 719_468
+}
+
+/// The calendar date `days` after 1970-01-01 — the exact inverse of
+/// [`days_from_civil`].
+///
+/// `div_euclid`/`rem_euclid` rather than `/` and `%`: a negative day count is
+/// a date before 1970, and truncating division puts it in the wrong era.
+#[must_use]
+pub const fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let shifted = days + 719_468;
+    let era = shifted.div_euclid(146_097);
+    let day_of_era = shifted.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted_month = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * shifted_month + 2) / 5 + 1;
+    let month = if shifted_month < 10 {
+        shifted_month + 3
+    } else {
+        shifted_month - 9
+    };
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "month is 1-12 and day is 1-31 by construction of the algorithm"
+    )]
+    (
+        if month <= 2 { year + 1 } else { year },
+        month as u32,
+        day as u32,
+    )
 }
 
 /// Convert a Unix millisecond timestamp to its UTC pricing day.
@@ -281,13 +466,13 @@ fn token_cost(tokens: u64, per_million: f64) -> f64 {
 /// Price one request on the day it ran.
 #[must_use]
 pub fn request_cost(model: &str, day: i64, tokens: RequestTokens) -> Option<Cost> {
-    catalog().row(model, Some(day))?.cost(tokens, true)
+    in_force(model, Some(day), |row| row.cost(tokens, true))
 }
 
 /// Price aggregated counters when the data is precise enough to select a rate.
 #[must_use]
 pub fn aggregate_cost(model: &str, day: i64, tokens: RequestTokens) -> Option<Cost> {
-    catalog().row(model, Some(day))?.cost(tokens, false)
+    in_force(model, Some(day), |row| row.cost(tokens, false))
 }
 
 /// Standard USD per million tokens for a prospective request.
@@ -301,7 +486,7 @@ pub struct Price {
 
 #[must_use]
 pub fn price_at(model: &str, day: i64) -> Option<Price> {
-    let rates = catalog().row(model, Some(day))?.rates;
+    let rates = in_force(model, Some(day), |row| Some(row.rates))?;
     Some(Price {
         input: rates.input,
         cache_read: rates.cache_read.unwrap_or(rates.input),
@@ -319,7 +504,7 @@ pub fn price(model: &str) -> Option<Price> {
 /// The cache planner needs all three for a meaningful comparison.
 #[must_use]
 pub fn cache_multipliers(model: &str) -> Option<(f64, f64, f64)> {
-    let rates = catalog().row(model, Some(today()))?.rates;
+    let rates = in_force(model, Some(today()), |row| Some(row.rates))?;
     if rates.input <= 0.0 {
         return None;
     }
@@ -332,8 +517,8 @@ pub fn cache_multipliers(model: &str) -> Option<(f64, f64, f64)> {
 
 /// The catalog ID, for callers that need to group equivalent spellings.
 #[must_use]
-pub fn model_key(model: &str) -> Option<&'static str> {
-    catalog().row(model, None).map(|row| row.model.as_str())
+pub fn model_key(model: &str) -> Option<String> {
+    in_force(model, None, |row| Some(row.model.clone()))
 }
 
 #[derive(Debug, Deserialize)]
@@ -377,8 +562,7 @@ impl SystemOneRate {
 #[must_use]
 pub fn systemone_rate(model: &str) -> Option<SystemOneRate> {
     let wanted = model.trim();
-    let rows = &catalog().typesafe;
-    let row = rows.iter().find(|row| {
+    let row = SHIPPED.typesafe.iter().find(|row| {
         row.ids.iter().any(|id| id.eq_ignore_ascii_case(wanted))
             || row
                 .prices_versions_of
@@ -427,7 +611,8 @@ mod pricing_contract {
                 "effective_from": "2026-01-01",
                 "rates": {"input": 0.0, "output": 0.0}
             }));
-        let catalog: Catalog = serde_json::from_value(data).unwrap();
+        let shipped: Shipped = serde_json::from_value(data).unwrap();
+        let catalog = Catalog::new(&shipped.rows, Vec::new());
         let day = pricing_day("2026-11-23").unwrap();
         let tokens = RequestTokens {
             input: 1_000,
@@ -443,6 +628,129 @@ mod pricing_contract {
                 .row("synthetic-provider-model-next", Some(day))
                 .is_none()
         );
+    }
+
+    /// A shipped row priced at 4 that was verified on 2026-11-23, with `live`
+    /// rows beside it: the input rate each day sees.
+    fn input_rate_beside(live: &[(&str, &str, f64)]) -> impl Fn(&str, &str) -> Option<f64> {
+        let shipped: RateRow = serde_json::from_value(serde_json::json!({
+            "model": "acme-large",
+            "verified_on": "2026-11-23",
+            "effective_from": "2026-06-01",
+            "rates": {"input": 4, "output": 20}
+        }))
+        .unwrap();
+        let live = live
+            .iter()
+            .map(|&(model, from, input)| {
+                let rates = Rates {
+                    input,
+                    ..shipped.rates
+                };
+                RateRow::listed(model.to_owned(), pricing_day(from).unwrap(), rates, None)
+            })
+            .collect();
+        let catalog = Catalog::new(&[shipped], live);
+        move |model, date| {
+            let row = catalog.row(model, pricing_day(date))?;
+            Some(row.rates.input)
+        }
+    }
+
+    #[test]
+    fn a_live_row_prices_a_model_no_shipped_row_names_from_its_release() {
+        let rate = input_rate_beside(&[("acme-next", "2026-12-22", 8.0)]);
+        assert_eq!(rate("acme-next", "2026-12-21"), None);
+        assert_eq!(rate("acme-next", "2026-12-22"), Some(8.0));
+        assert_eq!(rate("acme-next-high", "2026-12-22"), Some(8.0));
+        assert_eq!(rate("acme-large", "2026-12-22"), Some(4.0));
+    }
+
+    /// The list disagreed with the page on the day the page was read: the page
+    /// is right. The list says something new after that day: the price moved.
+    #[test]
+    fn a_checked_price_stands_until_the_list_moves_after_the_check() {
+        let rate = input_rate_beside(&[
+            ("acme-large", "2026-06-01", 9.0),
+            ("acme-large", "2026-11-23", 9.0),
+        ]);
+        assert_eq!(rate("acme-large", "2026-12-22"), Some(4.0));
+
+        let rate = input_rate_beside(&[("acme-large", "2026-12-20", 3.0)]);
+        assert_eq!(rate("acme-large", "2026-12-19"), Some(4.0));
+        assert_eq!(rate("acme-large", "2026-12-20"), Some(3.0));
+    }
+
+    #[test]
+    fn a_live_row_is_written_as_the_shipped_table_spells_one() {
+        let row = RateRow::listed(
+            "acme-next".to_owned(),
+            pricing_day("2026-12-22").unwrap(),
+            Rates {
+                input: 8.0,
+                output: 40.0,
+                cache_read: Some(0.4),
+                cache_write: Some(10.0),
+                cache_write_1h: None,
+            },
+            None,
+        );
+        let written = serde_json::to_value(&row).unwrap();
+        assert_eq!(
+            written,
+            serde_json::json!({
+                "model": "acme-next",
+                "effective_from": "2026-12-22",
+                "rates": {"input": 8.0, "output": 40.0, "cache_read": 0.4, "cache_write": 10.0, "cache_write_1h": null}
+            })
+        );
+        assert_eq!(serde_json::from_value::<RateRow>(written).unwrap(), row);
+    }
+
+    #[test]
+    fn a_look_reads_the_file_again_once_it_changed() {
+        let path = std::env::temp_dir().join(format!("model-prices-{}.json", std::process::id()));
+        let write = |input: u32| {
+            let rates = serde_json::json!({"input": input, "output": 40});
+            let row = serde_json::json!({"model": "acme-looked", "effective_from": "2026-01-01", "rates": rates});
+            let file = serde_json::json!({ "rows": [row] });
+            std::fs::write(&path, file.to_string()).unwrap();
+        };
+        let input = || price("acme-looked").map(|price| price.input);
+        let mut followed = Followed {
+            path: path.clone(),
+            looked: Instant::now(),
+            stamp: None,
+        };
+        write(8);
+        followed.look();
+        assert_eq!(input(), Some(8.0));
+        // Another length as well, for a clock too coarse to tell the writes apart.
+        write(10);
+        followed.look();
+        assert_eq!(input(), Some(10.0));
+        std::fs::remove_file(&path).unwrap();
+        followed.look();
+        assert_eq!(input(), Some(10.0), "a file that is gone changes nothing");
+    }
+
+    #[test]
+    fn a_model_answers_to_the_spellings_clients_write() {
+        for (spelled, id) in [
+            ("claude-opus-5", "claude-opus-5"),
+            (" Claude-Opus-5 ", "claude-opus-5"),
+            ("anthropic/claude-opus-5", "claude-opus-5"),
+            ("claude-haiku-4.5", "claude-haiku-4-5"),
+            ("GPT-5.3-Codex (xhigh)", "gpt-5.3-codex"),
+            ("openai:gpt-5.4", "gpt-5.4"),
+            (
+                "gpt-5.3-codex (experimental)",
+                "gpt-5.3-codex (experimental)",
+            ),
+        ] {
+            assert_eq!(normalize(spelled), id, "{spelled}");
+        }
+        assert!(matches!(normalize("claude-opus-5"), Cow::Borrowed(_)));
     }
 
     #[test]

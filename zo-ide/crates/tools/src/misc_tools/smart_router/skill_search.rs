@@ -59,9 +59,8 @@ pub const SKILL_SUGGESTION_FILE: &str = SKILL_SUGGESTION.ledger;
 
 /// Outcome of a row whose judgment answered and checked out.
 ///
-/// The door's word, because the hedge rule's sample reads it out of this
-/// ledger (`JevDoor::hedge_for`) and a reader that spelled it differently
-/// from the writer would find no answers at all.
+/// The door's word: a reader that spelled it differently from the writer would
+/// find no answers at all.
 pub const SKILL_OUTCOME_ANSWERED: &str = zerocode_core::jev::door::ANSWERED_OUTCOME;
 
 /// The wall one search waits — the number the tool call sits through, and the
@@ -742,7 +741,7 @@ fn skill_quote_lines(output: &str) -> Vec<String> {
 
 /// The seat's line is shown only when it acts, so only then does the turn
 /// wait for it: a recording turn hands the judgment to the runtime's worker
-/// threads and goes on, the way the patch-review seat's `detach` does. The
+/// threads and goes on ([`super::jev_gate::detach`]). The
 /// mode is read before the skills are discovered, so a seat that is off costs
 /// a turn no directory walk.
 async fn suggest_at(cwd: PathBuf, task: String, session: Option<String>) -> Option<String> {
@@ -780,7 +779,7 @@ async fn suggest_at(cwd: PathBuf, task: String, session: Option<String>) -> Opti
     if acting {
         judged.await
     } else {
-        super::patch_review::detach(async move {
+        super::jev_gate::detach(async move {
             drop(judged.await);
         });
         None
@@ -840,7 +839,7 @@ async fn judge_suggestion(
         return None;
     }
     let started = Instant::now();
-    let wide = ask_wide(&door, &client, &task, &candidates, acting, &mut row).await;
+    let wide = ask_wide(&door, &client, &task, &candidates, &mut row).await;
     let Some(wide) = wide else {
         record_row(&SKILL_SUGGESTION, &skill_suggestion_path(&cwd), &row);
         return None;
@@ -855,7 +854,7 @@ async fn judge_suggestion(
         None
     } else {
         match ask_narrow(&door, &client, &task, &skills, &candidates, &wide.shortlist,
-            acting, started, &mut row).await {
+            started, &mut row).await {
             Ok(winner) => winner,
             Err(reason) => {
                 settle_narrow_failure(&mut row, reason);
@@ -913,13 +912,12 @@ async fn ask_wide(
     client: &SystemOneClient,
     task: &str,
     candidates: &[SkillCandidate],
-    acting: bool,
     row: &mut SkillSearchRow,
 ) -> Option<runtime::skill_rank::WideReading> {
     let state = wide_state(task, candidates);
     let questions = wide_questions(candidates);
     let (call, withheld) = match send_stage(
-        &SKILL_SUGGESTION, door, client, &state, &questions, acting, SKILL_SEARCH_DEADLINE,
+        &SKILL_SUGGESTION, door, client, &state, &questions, SKILL_SEARCH_DEADLINE,
     ).await {
         Ok(value) => value,
         Err(reason) => {
@@ -962,7 +960,6 @@ async fn ask_narrow(
     skills: &[SkillIndexEntry],
     candidates: &[SkillCandidate],
     shortlist: &[usize],
-    acting: bool,
     started: Instant,
     row: &mut SkillSearchRow,
 ) -> Result<Option<SkillReading>, NarrowFailure> {
@@ -978,7 +975,7 @@ async fn ask_narrow(
     if remaining.is_zero() {
         return Err(NarrowFailure::Wire("deadline".into()));
     }
-    let (call, withheld) = send_stage(&SKILL_SUGGESTION, door, client, &state, &questions, acting, remaining).await
+    let (call, withheld) = send_stage(&SKILL_SUGGESTION, door, client, &state, &questions, remaining).await
         .map_err(NarrowFailure::Wire)?;
     row.requests = Some(row.requests.unwrap_or(0).saturating_add(call.requests));
     row.retries = row.retries.saturating_add(call.retries);
@@ -993,14 +990,13 @@ async fn ask_narrow(
 }
 
 /// One request of `seat` through the door — the search's or the
-/// suggestion's, each cut and hedged as its own row says.
+/// suggestion's, each cut as its own row says.
 async fn send_stage(
     seat: &JevUse,
     door: &JevDoor,
     client: &SystemOneClient,
     state: &serde_json::Value,
     questions: &std::collections::BTreeMap<String, api::SystemOneQuestion>,
-    acting: bool,
     deadline: Duration,
 ) -> Result<(SystemOneCall, u32), String> {
     let request = SystemOneRequest { state, model: SYSTEMONE_MODEL, questions };
@@ -1008,8 +1004,7 @@ async fn send_stage(
         .ok_or_else(|| SystemOneFailure::InvalidRequest.ledger_token())?;
     let cleared = door.pass(seat, true, body).map_err(|refusal| refusal.token().to_string())?;
     let withheld = u32::try_from(cleared.withheld_lines()).unwrap_or(u32::MAX);
-    let hedge = door.hedge_now(seat, deadline, acting);
-    Ok((jev_gate::send(client, cleared, deadline, hedge).await, withheld))
+    Ok((jev_gate::send(client, cleared, deadline).await, withheld))
 }
 
 /// The mode `seat` — the search or the suggestion — is to be judged under,
@@ -1075,7 +1070,7 @@ async fn judge(
     // is what makes an EVEN split worth having (`jev::shard`).
     let asked = shards
         .iter()
-        .map(|shard| ask_one(&door, gate.as_option(), task, shard, acting));
+        .map(|shard| ask_one(&door, gate.as_option(), task, shard));
     let answers = futures_util::future::join_all(asked).await;
     let (mut row, ranked) = fold(key, candidates, &shards, answers);
     gate.override_refusal(&mut row.outcome);
@@ -1102,7 +1097,6 @@ async fn ask_one(
     client: Option<&SystemOneClient>,
     task: &str,
     shard: &[SkillCandidate],
-    acting: bool,
 ) -> Shard {
     let refused = |outcome: String| Shard {
         readings: Err(Refusal { outcome, rejected: None, rejected_at: None }),
@@ -1115,7 +1109,7 @@ async fn ask_one(
         telemetry::attest_declined(telemetry::HarnessFeature::SkillSearch, Refused::NoKey.token());
         return refused(Refused::NoKey.token().to_string());
     };
-    let (call, withheld) = match send_stage(&SKILLS, door, client, &state, &questions, acting, SKILL_SEARCH_DEADLINE).await {
+    let (call, withheld) = match send_stage(&SKILLS, door, client, &state, &questions, SKILL_SEARCH_DEADLINE).await {
         Ok(sent) => sent,
         Err(reason) => {
             telemetry::attest_declined(telemetry::HarnessFeature::SkillSearch, FAIL_SKILL_SEND);

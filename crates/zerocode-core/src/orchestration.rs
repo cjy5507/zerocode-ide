@@ -21658,12 +21658,10 @@ pub struct SummonShadow {
     /// Whether the summons named a model itself.
     ///
     /// A model a person pinned in their own turn nails the spawn down, so an
-    /// apply stage would leave such a summons alone. The shadow asks anyway
-    /// and records the flag, and the row carries no `agreed` mark for it
-    /// (`summon_choice::PINNED`, t-9087): the judge reads marks and nothing
-    /// else, so a mark on a pinned summons was counted as the seat's evidence
-    /// — 121 of 121 on this machine's ledger (2026-09-25), all agreeing with
-    /// the pin's own CLI.
+    /// apply stage would leave such a summons alone and a mark on one graded
+    /// the pin's own CLI, not the seat (t-9087). The comparison is therefore
+    /// not asked: 311 of the 317 rows in the three days to 2026-12-23 were
+    /// pinned, and none of them could be graded.
     pub model_was_pinned: bool,
     /// Whether the seat itself chose the agent (`--agent auto`): the row then
     /// carries no `agreed` mark, because there was no coordinator's word to

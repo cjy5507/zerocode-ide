@@ -8,28 +8,24 @@
 //! Nothing here chooses a question, fits a model or reads a held-out label:
 //! that loop is `tools/question-discovery/loop.py`, which writes a round file
 //! and reads the rows this stage writes. What a row is, what its state
-//! carries and what its label says are the shipped functions' — the patch
-//! review's `ask_reading`/`state`/`hindsight_of_turn`
-//! (`replay_support::replay_points`), the notify seat's `notify_call::ask`
-//! and `notify_call::agreed` — handed the same transcripts and seed rows the
-//! seats' own replays read. The door is the seat's row (`PATCH_REVIEW`,
-//! `NOTIFY`): the state leaves cut and cleared exactly as the seat sends it.
+//! carries and what its label says are the shipped functions' — the notify
+//! seat's `notify_call::ask` and `notify_call::agreed` — handed the same seed
+//! rows the seat's own replay reads. The door is the seat's row (`NOTIFY`):
+//! the state leaves cut and cleared exactly as the seat sends it.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::time::Duration;
 
 use api::{SystemOneClient, SystemOneQuestion, SYSTEMONE_MODEL};
-use runtime::patch_review::{unified_diff, TaskReading, Verdict};
 use serde_json::{json, Value};
 use zerocode_core::jev::door::{self, Asking, JevSettings};
 use zerocode_core::jev::summary::percentile;
-use zerocode_core::jev::{fingerprint_of, JevUse, NOTIFY, PATCH_REVIEW};
+use zerocode_core::jev::{fingerprint_of, JevUse, NOTIFY};
 use zerocode_core::notify;
 use zerocode_core::notify_call::{self, Attendance, Call, NotifyAsk, NotifyLook, Recent};
 
 use super::jev_gate::{self, JevDoor};
-use super::replay_support;
 
 /// The round file `tools/question-discovery/loop.py` wrote.
 const ROUND_ENV: &str = "ZEROCODE_QUESTION_DISCOVERY_ROUND";
@@ -69,8 +65,7 @@ const ANSWERED: &str = "answered";
 pub(super) struct Round {
     /// The seat's id in the use table.
     pub(super) seat: String,
-    /// The seat's own replay seed: `tools/patch-review-replay/seed.py`'s for
-    /// the patch review, `tools/notify-replay/seed.py`'s for the notify seat.
+    /// The seat's own replay seed (`tools/notify-replay/seed.py`'s).
     pub(super) source: String,
     /// How many labeled rows to take, spread evenly over time; every one
     /// when unset.
@@ -90,25 +85,17 @@ pub(super) struct Round {
 /// rebuild at the judgment's own clock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Seat {
-    PatchReview,
     Notify,
 }
 
 impl Seat {
     fn named(word: &str) -> Option<Self> {
-        if word == PATCH_REVIEW.id {
-            Some(Self::PatchReview)
-        } else if word == NOTIFY.id {
-            Some(Self::Notify)
-        } else {
-            None
-        }
+        (word == NOTIFY.id).then_some(Self::Notify)
     }
 
     /// The row of the use table the door clears every request by.
     const fn row(self) -> &'static JevUse {
         match self {
-            Self::PatchReview => &PATCH_REVIEW,
             Self::Notify => &NOTIFY,
         }
     }
@@ -120,14 +107,13 @@ struct Row {
     id: String,
     /// When, in milliseconds — the order the loop splits by.
     at: u64,
-    /// Order inside one moment (a transcript's message index, a seed's row).
+    /// Order inside one moment: the seed's row.
     seq: usize,
-    /// The bundle a row must not be split from — one transcript's patches,
-    /// one pane's rings — so a split or a fold never learns a session on
-    /// one side and is judged on it on the other. An opaque word: a
-    /// transcript's index, a pane name's fingerprint.
+    /// The bundle a row must not be split from — one pane's rings — so a
+    /// split or a fold never learns a pane on one side and is judged on it
+    /// on the other. An opaque word: the pane name's fingerprint.
     group: String,
-    /// The bad outcome: a regretted patch, a ring the person turned to.
+    /// What the seat's label says: a ring the person turned to.
     label: bool,
     label_word: &'static str,
     /// What code knows without asking: the cheapest readers' inputs.
@@ -135,55 +121,6 @@ struct Row {
     state: Value,
     /// The seat's own questions object, as the seat builds it.
     shipped: Value,
-}
-
-fn count_lines(hunks: &[runtime::StructuredPatchHunk], sign: char) -> usize {
-    hunks.iter().flat_map(|hunk| &hunk.lines).filter(|line| line.starts_with(sign)).count()
-}
-
-/// Every labeled patch of the seed's transcripts: a patch whose window
-/// closed inside its transcript. An open one has no label and is no row.
-fn patch_rows(seed: &Value) -> (Vec<Row>, usize, usize, usize) {
-    let (mut rows, mut read, mut skipped, mut unlabeled) = (Vec::new(), 0, 0, 0);
-    for (transcript, entry) in seed["transcripts"].as_array().into_iter().flatten().enumerate() {
-        let Some(path) = entry["path"].as_str() else { continue };
-        let Ok(session) = runtime::Session::load_from_path(path) else {
-            skipped += 1;
-            continue;
-        };
-        let Some(history) = replay_support::history_as_it_stood(&session) else {
-            skipped += 1;
-            continue;
-        };
-        read += 1;
-        for point in replay_support::replay_points(&history, TaskReading::PersonsNewest) {
-            let Some(hindsight) = point.hindsight else {
-                unlabeled += 1;
-                continue;
-            };
-            let ask = &point.ask;
-            rows.push(Row {
-                id: format!("{}:{transcript}:{}", PATCH_REVIEW.id, ask.tool_use_id),
-                at: session.created_at_ms,
-                seq: point.at,
-                group: transcript.to_string(),
-                label: !hindsight.stood(),
-                label_word: hindsight.word(),
-                baseline: json!({
-                    "tool": ask.tool_name,
-                    "hunks": ask.hunks.len(),
-                    "patchBytes": unified_diff(&ask.hunks).len(),
-                    "linesAdded": count_lines(&ask.hunks, '+'),
-                    "linesRemoved": count_lines(&ask.hunks, '-'),
-                    "taskChars": ask.task.chars().count(),
-                    "evidenceBytes": ask.evidence.len(),
-                }),
-                state: runtime::patch_review::state(ask),
-                shipped: serde_json::to_value(runtime::patch_review::questions()).unwrap_or(Value::Null),
-            });
-        }
-    }
-    (rows, read, skipped, unlabeled)
 }
 
 /// Every ring of the notify seed the seat's own mark can grade: one the
@@ -343,9 +280,8 @@ struct Asked {
     state_sent: Option<Value>,
     /// For the seat's own questions: what the seat itself would have
     /// decided, read by the seat's own reader and turned to the label's
-    /// polarity — a patch not permitted predicts regret, a call that rings
-    /// predicts a person who turns to it. The "today's question" baseline,
-    /// on the same rows.
+    /// polarity — a call that rings predicts a person who turns to it. The
+    /// "today's question" baseline, on the same rows.
     shipped_predicts: Option<bool>,
     /// What the server said beside a refusal (t-58193).
     said: jev_gate::ServerSaid,
@@ -354,7 +290,6 @@ struct Asked {
 /// The seat's own decision on its own answers, as the label reads it.
 fn seat_decides(seat: Seat, row: &Row, response: &api::SystemOneResponse) -> Option<bool> {
     match seat {
-        Seat::PatchReview => runtime::patch_review::read(response).ok().map(|answers| runtime::patch_review::verdict(Some(&answers)) != Verdict::Permit),
         Seat::Notify => {
             let answers = serde_json::to_value(&response.answers).ok()?;
             NotifyAsk { state: row.state.clone(), questions: row.shipped.clone() }.read(&answers).ok().map(|choice| choice.call.rings())
@@ -421,8 +356,6 @@ pub(super) struct Summary {
     pub(super) wall_ms_p50: u64,
     pub(super) wall_ms_p95: u64,
     pub(super) cap: usize,
-    pub(super) transcripts_read: usize,
-    pub(super) transcripts_skipped: usize,
 }
 
 /// The whole of one round: the seed's labeled rows, the sample, one request
@@ -452,14 +385,10 @@ fn run_with_spend(round: &Round, door: &JevDoor, client: Option<&SystemOneClient
     let seat = Seat::named(&round.seat).unwrap_or_else(|| panic!("{} is not a seat the search asks about", round.seat));
     let seed: Value =
         serde_json::from_str(&std::fs::read_to_string(&round.source).expect("the source seed reads")).expect("the source seed parses");
-    let (labeled, read, skipped, unlabeled) = match seat {
-        Seat::PatchReview => patch_rows(&seed),
-        Seat::Notify => {
-            let rows = notify_rows(&seed);
-            let unlabeled = seed["rows"].as_array().map_or(0, Vec::len).saturating_sub(rows.len());
-            (rows, 0, 0, unlabeled)
-        }
+    let labeled = match seat {
+        Seat::Notify => notify_rows(&seed),
     };
+    let unlabeled = seed["rows"].as_array().map_or(0, Vec::len).saturating_sub(labeled.len());
     let labeled_count = labeled.len();
     let duplicate_ids = labeled_count.saturating_sub(labeled.iter().map(|row| row.id.as_str()).collect::<HashSet<_>>().len());
     let rows = sample(labeled, round.sample, round.rows.as_deref());
@@ -478,7 +407,6 @@ fn run_with_spend(round: &Round, door: &JevDoor, client: Option<&SystemOneClient
     let mut budget_exceeded = 0usize;
     let mut requests_sent = 0usize;
     if !asks_nothing {
-        assert_ne!(seat, Seat::PatchReview, "patch decision time is unavailable; time-ordered paid evaluation is disabled");
         // A round that asks needs the wire; one that only enumerates never
         // touches it, so a dry run stands without a key.
         let client = client.expect("TYPESAFE_API_KEY in this command's environment");
@@ -568,8 +496,6 @@ fn run_with_spend(round: &Round, door: &JevDoor, client: Option<&SystemOneClient
         wall_ms_p50: percentile(&walls, 0.5).unwrap_or(0),
         wall_ms_p95: percentile(&walls, 0.95).unwrap_or(0),
         cap,
-        transcripts_read: read,
-        transcripts_skipped: skipped,
     };
     lines.push(json!({"summary": summary}).to_string());
     std::fs::write(out, lines.join("\n") + "\n").expect("the rows are written");
@@ -593,7 +519,7 @@ pub(super) fn door(home: &Path) -> JevDoor {
 }
 
 #[test]
-#[ignore = "reads this machine's private transcripts and seeds and asks Jev"]
+#[ignore = "reads this machine's private seeds and asks Jev"]
 fn the_questions_of_a_round_asked_of_this_machines_rows() {
     let round_path = std::env::var(ROUND_ENV).expect("the round file's path");
     let round: Round = serde_json::from_str(&std::fs::read_to_string(&round_path).expect("the round reads")).expect("the round parses");
@@ -615,9 +541,6 @@ fn the_questions_of_a_round_asked_of_this_machines_rows() {
 mod tests {
     use std::path::PathBuf;
 
-    use runtime::{ContentBlock, ConversationMessage, MessageRole};
-    use zerocode_core::jev::PATCH_REVIEW_TASK_CHAR_CAP;
-
     use super::super::jev_mock::Mock;
     use super::*;
 
@@ -635,55 +558,6 @@ mod tests {
         };
         let seed = json!({"rows": [row(1_000, "present", true), row(2_000, "away", false), row(3_000, "present", false)]});
         let path = dir.join("notify-seed.json");
-        std::fs::write(&path, seed.to_string()).expect("the seed is written");
-        path
-    }
-
-    fn user_text(text: &str) -> ConversationMessage {
-        ConversationMessage {
-            role: MessageRole::User,
-            blocks: vec![ContentBlock::Text { text: text.to_string() }],
-            usage: None,
-            thought_signature: None,
-            reasoning_replay: None,
-            model: None,
-            updated_at_ms: None,
-            decline: None,
-            origin: None,
-        }
-    }
-
-    fn call(id: &str, tool: &str, input: &str) -> ConversationMessage {
-        ConversationMessage::assistant(vec![ContentBlock::ToolUse { id: id.to_string(), name: tool.to_string(), input: input.to_string() }])
-    }
-
-    fn result(id: &str, tool: &str, output: &str) -> ConversationMessage {
-        ConversationMessage::tool_result(id, tool, output, false)
-    }
-
-    /// One transcript on disk: a task longer than the seat's cap, an edit
-    /// that wrote one hunk, and a check that ran green after it — a patch
-    /// that stood, with a receipt.
-    fn patch_seed(dir: &Path, task: &str) -> PathBuf {
-        let edit = json!({
-            "filePath": "/work/zo/src/flag.rs",
-            "structuredPatch": [{"oldStart": 12, "oldLines": 1, "newStart": 12, "newLines": 1, "lines": ["-let flag = old;", "+let flag = new;"]}],
-        })
-        .to_string();
-        let mut session = runtime::Session::new();
-        for message in [
-            user_text(task),
-            call("e1", "edit_file", "{}"),
-            result("e1", "edit_file", &edit),
-            call("c1", "bash", r#"{"command":"cargo test -p flag"}"#),
-            result("c1", "bash", r#"{"stdout":"test result: ok","stderr":""}"#),
-        ] {
-            session.push_message(message).expect("a message");
-        }
-        let transcript = dir.join("session-1-0.jsonl");
-        session.save_to_path(&transcript).expect("the transcript is written");
-        let seed = json!({"regretTurns": zerocode_core::jev::PATCH_REVIEW_REGRET_TURNS, "transcripts": [{"path": transcript}]});
-        let path = dir.join("patch-seed.json");
         std::fs::write(&path, seed.to_string()).expect("the seed is written");
         path
     }
@@ -897,31 +771,6 @@ mod tests {
         run(&round, &door(dir.path()), Some(&SystemOneClient::new(&mock.base_url, "k")), REQUEST_CAP, &out, None);
         let (rows, _) = rows_of(&out);
         assert_eq!(rows.iter().map(|row| row["row"].as_str().unwrap_or_default().to_string()).collect::<Vec<_>>(), [named]);
-    }
-
-    #[test]
-    fn patch_rows_are_enumerable_but_paid_time_ordered_evaluation_is_refused() {
-        let dir = tempfile::tempdir().expect("a dir");
-        let task = "rename the flag to new ".repeat(400);
-        assert!(task.chars().count() > PATCH_REVIEW_TASK_CHAR_CAP);
-        let source = patch_seed(dir.path(), &task);
-        let mock = answering_every_question();
-        let round = Round { seat: PATCH_REVIEW.id.to_string(), source: source.display().to_string(), sample: None, rows: None, questions: json!({}) };
-        let out = dir.path().join("rows.jsonl");
-        let summary = run(&round, &door(dir.path()), Some(&SystemOneClient::new(&mock.base_url, "k")), REQUEST_CAP, &out, None);
-        assert!(mock.requests().is_empty());
-        let (rows, _) = rows_of(&out);
-        assert_eq!(rows.len(), 1);
-        assert_eq!((rows[0]["label"].as_bool(), rows[0]["labelWord"].as_str()), (Some(false), Some("receipt")), "a green check after the edit is a patch that stood");
-        assert_eq!(rows[0]["baseline"]["linesAdded"], 1);
-        assert_eq!(rows[0]["outcome"], "unasked");
-        assert_eq!(rows[0]["group"], "0", "a transcript's patches are one bundle");
-        assert_eq!((summary.transcripts_read, summary.questions), (1, 0));
-        let paid = Round { questions: SHIPPED.into(), ..round };
-        let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            run(&paid, &door(dir.path()), Some(&SystemOneClient::new(&mock.base_url, "k")), REQUEST_CAP, &out, None)
-        }));
-        assert!(stopped.is_err() && mock.requests().is_empty());
     }
 
     #[test]

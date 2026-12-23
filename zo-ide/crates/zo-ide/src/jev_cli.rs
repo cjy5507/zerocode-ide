@@ -332,8 +332,6 @@ fn builtin_definition_questions(id: &str) -> Option<Vec<zerocode_core::jev::buil
         id if id == jev::SKILLS.id => runtime::skill_rank::search_question_definitions(),
         id if id == jev::SKILL_SUGGESTION.id => runtime::skill_rank::suggestion_question_definitions(),
         id if id == jev::COMPACTION.id => runtime::compaction_relevance::question_definitions(),
-        id if id == jev::MENTION_RERANK.id => tools::mention_rerank_question_definitions(),
-        id if id == jev::PATCH_REVIEW.id => D::from_questions(serde_json::to_value(runtime::patch_review::questions()).ok()?).ok()?,
         id if id == jev::ZO_STEP_EFFORT.id => D::from_questions(serde_json::to_value(runtime::step_questions()).ok()?).ok()?,
         id if id == jev::ROUTING.id => D::from_questions(serde_json::to_value(runtime::routing_questions()).ok()?).ok()?,
         _ => return None,

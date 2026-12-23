@@ -366,6 +366,22 @@ impl ProviderClient {
         }
     }
 
+    /// This client for a request that runs beside the turn's own and leaves
+    /// nothing behind for the turn's next one. `None` where the two cannot
+    /// run at once: the native CLI owns a whole turn, and Ollama answers one
+    /// request at a time.
+    #[must_use]
+    pub fn beside_turn(&self) -> Option<Self> {
+        match self {
+            Self::Anthropic(client) => Some(Self::Anthropic(client.beside_turn())),
+            Self::ChatGpt(client) => Some(Self::ChatGpt(client.beside_turn())),
+            Self::Xai(client) => client.beside_turn().map(Self::Xai),
+            Self::OpenAi(client) => client.beside_turn().map(Self::OpenAi),
+            Self::Google(client) => client.beside_turn().map(Self::Google),
+            Self::Antigravity(_) | Self::Ollama(_) => None,
+        }
+    }
+
     /// Return a copy whose Anthropic client surfaces a rate limit immediately.
     /// No-op for non-Anthropic providers.
     #[must_use]
@@ -840,6 +856,22 @@ mod tests {
     fn scratch_directory_names_hold_no_windows_forbidden_characters() {
         let tag = thread_tag();
         assert!(!tag.contains(':'), "a Windows file name cannot hold `:`: {tag}");
+    }
+
+    /// A provider's server takes the turn's request and one beside it. A model
+    /// server on this machine, and Ollama wherever it runs, does not.
+    #[test]
+    fn a_request_runs_beside_the_turn_where_the_server_takes_two() {
+        use super::{OpenAiCompatClient, OpenAiCompatConfig, ProviderClient};
+        let at = |base_url: &str| {
+            OpenAiCompatClient::new("key", OpenAiCompatConfig::openai()).with_base_url(base_url)
+        };
+        assert!(ProviderClient::Anthropic(crate::AnthropicClient::new("key")).beside_turn().is_some());
+        assert!(ProviderClient::OpenAi(at("https://llm.example.com/v1")).beside_turn().is_some());
+        assert!(ProviderClient::OpenAi(at("http://192.0.2.7:8000/v1")).beside_turn().is_some());
+        assert!(ProviderClient::OpenAi(at("http://localhost:1234/v1")).beside_turn().is_none());
+        assert!(ProviderClient::OpenAi(at("http://127.0.0.1:1234/v1")).beside_turn().is_none());
+        assert!(ProviderClient::Ollama(at("https://llm.example.com/v1")).beside_turn().is_none());
     }
 
     /// 죽은 로그인을 고치는 길은 그 로그인이 **누구 것이냐**에 달렸다: 창의

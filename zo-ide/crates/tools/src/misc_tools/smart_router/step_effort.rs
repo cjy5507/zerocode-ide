@@ -339,7 +339,7 @@ async fn judge_step(
         }
     };
     let withheld = u32::try_from(cleared.withheld_lines()).unwrap_or(u32::MAX);
-    let call = jev_gate::send(client, cleared, STEP_JUDGMENT_DEADLINE, None).await;
+    let call = jev_gate::send(client, cleared, STEP_JUDGMENT_DEADLINE).await;
     let judged = match &call.outcome {
         Err(failure) => Err(*failure),
         Ok(response) => runtime::validate_decision(response)
@@ -622,7 +622,7 @@ mod tests {
     #[test]
     fn a_step_judgment_sends_its_counts_as_fields_and_names_its_version() {
         // A workspace consented by name at a door that reads no machine's
-        // settings, as the mention seat's tests stand.
+        // settings.
         const WORKSPACE: &str = "/work/zo";
         let mock = super::super::jev_mock::Mock::serving(200, judged_large());
         let home = tempfile::tempdir().expect("tmp");

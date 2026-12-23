@@ -1653,6 +1653,19 @@ fn tuned_http_client() -> reqwest::Client {
     tuned_http_builder().build().unwrap_or_else(|_| reqwest::Client::new())
 }
 
+/// Whether `base_url` names a server on this machine.
+pub(crate) fn is_on_this_machine(base_url: &str) -> bool {
+    reqwest::Url::parse(base_url)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_string))
+        .is_some_and(|host| {
+            host.eq_ignore_ascii_case("localhost")
+                || host
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|addr| addr.is_loopback())
+        })
+}
+
 /// The shared tuning, unbuilt: what the System One wire's socket builds its
 /// own clients from (t-13199), and a test the same client with one more
 /// setting.
@@ -2043,7 +2056,10 @@ impl ModelCapability {
             context_window_source,
             max_output_tokens: Some(max_output_tokens),
             max_output_tokens_source,
-            adaptive_thinking: Some(adaptive_thinking_for_canonical(&canonical_lower)),
+            adaptive_thinking: Some(
+                model_has_capability(&canonical_model_id, "adaptive_thinking")
+                    || adaptive_thinking_for_canonical(&canonical_lower),
+            ),
             canonical_model_id,
         }
     }
@@ -4312,6 +4328,16 @@ fn max_output_tokens_for_model_id(
     read: Option<u64>,
 ) -> (u32, HarnessValueSource) {
     let declared = |value: u64| (u32::try_from(value).unwrap_or(u32::MAX), HarnessValueSource::Declared);
+    // What a provider entry or the model's catalog row states (GPT-5.5 128k,
+    // DeepSeek V4 384k, a discovered Claude release's own cap) goes before
+    // what its name suggests, so large refactors and full-file writes are not
+    // truncated mid-generation.
+    if let Some(max_out) = custom_provider_max_output_tokens(raw_model, model_id) {
+        return declared(max_out);
+    }
+    if let Some(max_out) = catalog_max_output_tokens(raw_model, model_id) {
+        return declared(max_out);
+    }
     // Anthropic's current model table documents 128k synchronous max output for
     // Fable/Mythos 5, Sonnet 5, and Opus 4.6+; the streaming guide explicitly
     // uses `claude-opus-4-8` with `max_tokens: 128000` as the large-output path
@@ -4335,17 +4361,6 @@ fn max_output_tokens_for_model_id(
         || model_id_matches_prefix_segment(model_id, "claude-opus-4-20250514")
     {
         return (LEGACY_OPUS_MAX_OUTPUT_TOKENS, HarnessValueSource::Declared);
-    }
-    // Non-Anthropic models: honour the docs-verified catalog cap (GPT-5.5 128k,
-    // DeepSeek V4 384k) before the conservative default, so large refactors and
-    // full-file writes are not truncated mid-generation — the same failure the
-    // Anthropic path was widened to 128k to avoid, previously still present for
-    // every other provider because the catalog field was never read.
-    if let Some(max_out) = custom_provider_max_output_tokens(raw_model, model_id) {
-        return declared(max_out);
-    }
-    if let Some(max_out) = catalog_max_output_tokens(raw_model, model_id) {
-        return declared(max_out);
     }
     // Undeclared. What `/models` says is the most the model can write, while
     // `max_tokens` is what one request asks for: a read cap only lowers the
@@ -7333,6 +7348,27 @@ mod tests {
         // A catalog entry without max_output_tokens keeps the safe default.
         assert_eq!(max_tokens_for_model("gpt-5.3-codex-spark"), 64_000);
         assert_eq!(max_tokens_for_model("gpt-6-preview"), 64_000);
+    }
+
+    /// The output cap and the thinking form a Claude model's own row states —
+    /// discovery fills them from Anthropic's list — go before what its name
+    /// suggests, as its window does.
+    #[test]
+    fn a_claude_rows_own_cap_and_thinking_form_go_before_its_name() {
+        let _lock = crate::test_env_lock();
+        let _shipped = EnvVarGuard::set(MODEL_CONTEXT_WINDOWS_ENV, None);
+        let facts = |model: &str| (max_tokens_for_model(model), uses_adaptive_thinking(model));
+        assert_eq!(facts("claude-nova-7"), (64_000, false), "a name nobody described");
+        let _discovered = EnvVarGuard::set(
+            MODEL_CONTEXT_WINDOWS_ENV,
+            Some(r#"{"models":[
+                {"provider":"anthropic","ids":["claude-nova-7"],"max_output_tokens":128000,"capabilities":["adaptive_thinking"]},
+                {"provider":"anthropic","ids":["claude-opus-5-7"],"max_output_tokens":192000}
+            ]}"#),
+        );
+        assert_eq!(facts("claude-nova-7"), (128_000, true));
+        assert_eq!(facts("claude-opus-5-7"), (192_000, true));
+        assert_eq!(facts("claude-opus-5-5"), (128_000, true), "a row that states no cap keeps the documented one");
     }
 
     #[test]

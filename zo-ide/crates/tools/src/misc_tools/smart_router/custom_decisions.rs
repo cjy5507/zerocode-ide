@@ -42,8 +42,7 @@ use zerocode_core::jev::{count, JevMode, CUSTOM_DECISIONS};
 use zerocode_core::AgentKind;
 
 use super::agent_tool;
-use super::jev_gate::{self, JevDoor};
-use super::patch_review::detach;
+use super::jev_gate::{self, detach, JevDoor};
 use super::settings::merged_settings_root_from;
 use super::shadow_ledger::{append_shadow_row, shadow_ledger_path, SHADOW_LEDGER_MAX_BYTES};
 
@@ -415,7 +414,7 @@ async fn judged(
         }
     };
     row.row.redacted_lines = u32::try_from(cleared.withheld_lines()).unwrap_or(u32::MAX);
-    let call = jev_gate::send(client, cleared, deadline_at(asked.definition.at), None).await;
+    let call = jev_gate::send(client, cleared, deadline_at(asked.definition.at)).await;
     row.row.requests = call.requests;
     row.row.retries = call.retries;
     row.row.elapsed_ms = jev_gate::millis(call.elapsed);

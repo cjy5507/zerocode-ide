@@ -591,6 +591,9 @@ pub struct AnthropicClient {
     /// its conversation sent, and — once [`Self::with_prompt_cache`] names the
     /// session — with every client of that session; see [`EffortMarks`].
     effort_marks: Arc<Mutex<EffortMarks>>,
+    /// Whether this copy's requests run beside the turn's own
+    /// ([`Self::beside_turn`]).
+    beside_turn: bool,
 }
 
 /// While the conversation is idle, its last request is re-sent with
@@ -629,12 +632,12 @@ const EFFORT_MARK_CONVERSATIONS: usize = 8;
 /// The effort changes each conversation a client sends has made in place. A
 /// conversation is known by its first message, which stays the same until a
 /// compaction replaces the history — and the marks go with that history.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 struct EffortMarks {
     conversations: Vec<ConversationEfforts>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct ConversationEfforts {
     first_message: u64,
     /// The top-level effort every request of the conversation sends: its first.
@@ -938,6 +941,7 @@ impl AnthropicClient {
             serves_screen: false,
             idle_refresh: None,
             effort_marks: Arc::default(),
+            beside_turn: false,
         }
     }
 
@@ -959,6 +963,7 @@ impl AnthropicClient {
             serves_screen: false,
             idle_refresh: None,
             effort_marks: Arc::default(),
+            beside_turn: false,
         }
     }
 
@@ -1167,22 +1172,8 @@ impl AnthropicClient {
         ApiError::Auth(MISSING_CLAUDE_LOGIN.to_string())
     }
 
-    fn allow_unauthenticated_request_to_base_url(&self) -> bool {
-        reqwest::Url::parse(&self.base_url)
-            .ok()
-            .and_then(|url| url.host_str().map(str::to_string))
-            .is_some_and(|host| {
-                host.eq_ignore_ascii_case("localhost")
-                    || host
-                        .parse::<std::net::IpAddr>()
-                        .is_ok_and(|addr| addr.is_loopback())
-            })
-    }
-
     fn ensure_authenticated_for_request(&self) -> Result<(), ApiError> {
-        if matches!(self.auth, AuthSource::None)
-            && !self.allow_unauthenticated_request_to_base_url()
-        {
+        if matches!(self.auth, AuthSource::None) && !super::is_on_this_machine(&self.base_url) {
             return Err(Self::missing_auth_error());
         }
         Ok(())
@@ -1426,6 +1417,21 @@ impl AnthropicClient {
         client.retry_notice = None;
         client.session_tracer = None;
         client
+    }
+
+    /// A copy of this client for a request that runs beside the turn's own.
+    /// It sends the prefix the conversation sent, so it reads that cache
+    /// entry, and leaves the turn's next request what it found: the marks it
+    /// adds and the refreshes it would plan are its own to lose, and its
+    /// ledger row says what it was ([`PromptCache::record_beside_turn`]).
+    pub(crate) fn beside_turn(&self) -> Self {
+        let marks = self.effort_marks.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        Self {
+            idle_refresh: None,
+            effort_marks: Arc::new(Mutex::new(marks)),
+            beside_turn: true,
+            ..self.clone()
+        }
     }
 
     /// Write a diagnostic line to stderr, unless it would land on a screen:
@@ -3010,11 +3016,15 @@ impl MessageStream {
                         if let Some(seen) = self.parser.take_input_transformations() {
                             prompt_cache.note_input_transformations(&self.request, seen);
                         }
-                        let record = prompt_cache.record_usage(&self.request, usage);
-                        *self
-                            .last_prompt_cache_record
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(record);
+                        if self.client.beside_turn {
+                            prompt_cache.record_beside_turn(&self.request, usage);
+                        } else {
+                            let record = prompt_cache.record_usage(&self.request, usage);
+                            *self
+                                .last_prompt_cache_record
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(record);
+                        }
                     }
                     self.usage_recorded = true;
                 }

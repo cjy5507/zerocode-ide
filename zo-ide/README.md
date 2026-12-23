@@ -9,7 +9,9 @@
 - **계정**: 창이 고른 계정을 `CLAUDE_CONFIG_DIR`/`CODEX_HOME`으로 받고, 전환은 채널 `auth.reload`로 값이 온다. `~/.codex`를 몰래 쓰지 않는다.
 - **모델 카탈로그**: shipped 표 + 발견 계층(codex 캐시·Anthropic `/v1/models`·Google·Antigravity) → 가족 별칭(`fable`·`opus`·`sol`·`gemini-flash`…).
   모델의 사실(effort 목록·fast 티어·capabilities·가족·이름)은 카탈로그 행의 필드이고 코드는 id 문법과 프로바이더 기본값만 안다 — 새 세대
-  (GPT-6 astra)는 발견되는 날 `openai-latest`를 넘겨받고 `astra`·`gpt-6` 별칭을 얻는다. `zo models [--refresh]`, 정책 `modelUpdatePolicy auto|notify|pinned`, TTL 6 h.
+  (GPT-6 astra)는 발견되는 날 `openai-latest`를 넘겨받고 `astra`·`gpt-6` 별칭을 얻는다. `zo models [--refresh]`, 정책 `modelUpdatePolicy auto|notify|pinned`, TTL 1 h.
+  토큰 가격도 그때 함께 새로 받는다: models.dev의 공급자별 가격 목록을 `<zo home>/cache/model-catalog/prices.json`에 두고 zo와 창이 같이 읽는다. 바이너리에 실린 확인된 가격이 먼저고,
+  거기 없는 모델과 그 뒤에 바뀐 가격만 이 파일이 채운다. `ZO_DISABLE_MODEL_DISCOVERY`는 둘 다 끈다.
 - **TUI**: codex 식 접기·리사이즈 재접기·인라인 팝업, Working 줄이 현재 도구·대상·경과와 헬퍼 파도, 15 s 뒤 모델 대기, 60 s 뒤 정적을 말한다.
 - **서브에이전트**: `Agent`·`SpawnMultiAgent`·`Workflow`·`Task`. 인라인 헬퍼 또는 팀메이트 판(`--teammate <dir>`, 창이 판을 연다).
 - **난이도 오케스트레이션**: 스마트 라우터가 매 턴을 판정하고, `Large`면 호스트가 먼저 최대 4갈래 읽기 전용 사전 분석을 병렬로 돌려 결과를 문맥에 앉힌 뒤 모델이 그 위에서 종합한다(`smart.orchestration auto|model|off`, 배너로 무엇을 하는지 먼저 말한다). Medium 이하는 모델이 이끈다 — `docs/design/zo-orchestration-by-difficulty.md`.
@@ -21,7 +23,6 @@
   엇갈린 걸음과 다섯 걸음마다 Jev에 한 번 묻는다(자리 `step_effort`) — `../docs/design/zo-step-effort-governor-20260921.md`.
 - **관련성 컴팩션**(기본 꺼짐): `smart.jevCompaction: "shadow"|"on"|"auto"`이면 문맥이 차서 요약할 때 보존 꼬리 밖 도구 결과 블록마다 「남은 목표에 아직 필요한가」를 Jev에 병렬로 묻고(벽 하나 3 s, 못 온 답=keep),
   `on`·오른 `auto`는 `drop`(P≥0.7)을 요약 입력에서 뺀다 — 원문은 microcompact와 같은 볼트 봉인·복원 기계로 잃지 않는다. 원장 `smart-router/compaction-relevance.jsonl`, 라벨은 사후(다섯 턴 안 되읽기=후회, 자리 `compaction`); 재생 하네스 `tools/compaction-replay`.
-- **의도 재순위**(기본 꺼짐): `smart.jevMentionRerank: "shadow"|"on"|"auto"`이면 작성창 `@` 팝업의 퍼지 첫 페이지(여덟 행)와 `/resume` 목록 첫 페이지를 두고 「쓰고 있는 문장이 어느 행을 뜻하는가」를 Jev에 비동기로 한 번 묻는다(자리 `mention_rerank`, 벽 1.5 s, 최신 물음 하나만). 퍼지 순서가 먼저 뜨고, `on`·오른 `auto`는 고르기가 아직 첫 행일 때만 답의 순서를 얹는다; 못 온 답·늦은 답·움직인 고르기=퍼지 그대로. 보내는 것은 문장 앞 1,000자·친 글자·행 이름 여덟·행이 보여 주는 머리 320 B(파일 본문 없음). 원장 `smart-router/mention-rerank.jsonl`, 라벨은 비교(고른 행==Jev 1위, 완성마다); 재생 하네스 `tools/mention-rerank-replay`.
 - **자율 실행**: `/goal`, `/loop`, 헤드리스 `--loop-every/--loop-until/--loop-max`. 한도는 `autonomy/limits.rs` 표 하나, 429는 자동 재개.
 - **고정 하네스**: 시스템 핵심·도구 스키마·스킬 색인·리마인더를 계열별 예산 게이트로 관리(`--prompt-input`). 드리머 리마인더는 wire 채널.
 - **회상**: 본문 색인 + 세컨드 브레인 그래프 관계. 완료 영수증, 도구 습관 넛지, 긴 결과 다이제스트.
@@ -52,6 +53,7 @@ zo decision-shadow eval --labels labels.jsonl   # probe·typed 판단을 사람�
 Enter는 보내고 Ctrl+J는 새 줄을 연다. macOS·Linux의 ZeroCode 창에서는 Shift+Enter도 된다.
 추론 강도는 `/model`에서 고른다.
 설정 `helperModel`(`{"model": "<모델 id>", "effort": "low"}`)을 두면 위임한 일(`Agent` · `SpawnMultiAgent` · `Workflow`)이 그 모델로 돈다. 호출이 직접 정한 모델 · `agent`, `fork`, `model:`을 적은 사용자 에이전트, 이번 턴에 사람이 이름 부른 모델은 그대로 둔다. 비워 두면 지금처럼 라우터가 고른다.
+설정 `advisorModel`(`{"model": "auto", "effort": "high"}`)을 두면 모델이 어려운 결정 앞에서 `Advisor`를 부르고, 조언하는 모델이 대화 전체를 읽고 답한다. `auto`는 세션과 같은 공급자의 가장 높은 모델이다. 세션의 모델보다 낮은 모델을 정하면 조언을 받을 수 없으므로 모델에게 권하지 않는다. 한 번 부를 때마다 대화 전체를 읽는 값이 든다. 한 턴에 부르는 횟수는 `advisorMaxCallsPerTurn`(예: `3`)으로 묶고, 비우면 한도가 없다. `/model`의 Advisor 칸에서도 고르거나 끈다.
 색 테마는 `/theme`이나 설정 `theme`으로 고른다. 기본 `terminal`은 터미널(창)의 테마를 따르고, 이름 있는 테마는 고정이라 터미널의 테마를 바꿔도 그대로다(`/theme`이 `pinned`로 알려 준다). 창 밖 터미널에서는 바탕과 대비가 모자란 색만 zo를 시작할 때의 팔레트로 올려 그리므로, 그 색은 zo를 다시 시작해야 새 테마를 따른다. 문장 속 코드는 그 테마가 정한 색, 정한 것이 없으면 그 테마의 파랑으로 그린다. 창 안의 `terminal`은 제목 · ✻ · 푸터의 모델 이름 · 폴더를 창의 글자색으로, 경고 수를 `⚠`와 같은 노랑으로 그린다 — 푸터 첫 줄에서 색이 있는 것은 모드 표시(`Full Access` · `Plan mode` · goal · loop)뿐이다. zo가 바탕색을 알 수 없는 터미널(Windows Terminal 등)에서는 설정 `terminalBackground`(`auto` · `light` · `dark`, 한 번만 덮는 `ZO_TERMINAL_BACKGROUND`)로 바탕이 밝은지 어두운지 알려 준다. 16색 터미널(옛 Windows 콘솔 창 등)에서는 바뀌는 것이 없다. 터미널이 답하지 않고 이 설정도 없으면 zo는 `COLORFGBG`로 어림하는데, 그 값이 실제 바탕과 다르게 남아 있으면(tmux · ssh 너머 등) 이 설정으로 정한다.
 
 ```sh
@@ -182,7 +184,7 @@ zo가 값싼 모델에 맡기는 일 가운데 둘은 세션이 쓰는 공급자
   - `smart.policy`: 사람이 `classic`이면 저장소의 다른 값은 빠진다.
   - `modelRouter`의 사람의 고정 · 선택자: 저장소가 같은 역할을 `"mode": "auto"` · `"deleted"`나 다른 모델로 적어도, `modelRouter` · `roles`를 객체가 아닌 값으로 적어도 사람의 것이 선다.
   - 저장소의 고정으로 정해진 도우미의 경로는 `routeSource`에 `repository-pin`으로 적히고, 사람의 고정처럼 구현 도우미의 「오케스트레이션 예약 모델」 거절을 건너뛰지 않는다. 작업 폴더와 위 폴더의 `.zo/agents/<이름>.md`(커밋 여부와 상관없이)가 적은 `model:`도 사람의 고정으로 치지 않는다 — 사람의 정의는 `~/.zo/agents`에 둔다.
-  - Jev 기능마다의 설정값(`smart.jevPatchReview` 등 — 나뉘기 전 기능의 값 · 저장된 내장 결정 포함)과 스위치 `smart.jev.enabled`: 사람의 문서로 읽은 것보다 더 가지 못한다(`off` < `shadow` < `auto` < `on`).
+  - Jev 기능마다의 설정값(`smart.jevCommandGuard` 등 — 나뉘기 전 기능의 값 · 저장된 내장 결정 포함)과 스위치 `smart.jev.enabled`: 사람의 문서로 읽은 것보다 더 가지 못한다(`off` < `shadow` < `auto` < `on`).
   - `cache.refresh`: 사람이 끈 것을 저장소가 켜지 못한다.
   - `cache.anchorTtl`(캐시를 쓰는 값이 달라짐)과 `smart.judgmentProvider`(Jev 판정을 믿을 수 있는지): 저장소의 값은 읽지 않는다.
 

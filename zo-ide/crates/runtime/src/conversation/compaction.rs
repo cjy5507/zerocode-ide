@@ -765,7 +765,9 @@ use tokio::sync::mpsc;
 struct MicrocompactPricing {
     /// `None` for a model the price table does not price.
     prices: Option<CachePrices>,
-    ttl: api::CacheTtl,
+    /// The lifetime the write is priced for, where the provider sells more
+    /// than one.
+    ttl: Option<api::CacheTtl>,
     horizon_requests: f64,
     drops_orphaned_thinking: bool,
 }
@@ -797,7 +799,7 @@ impl MicrocompactPricing {
             context_tokens,
             read_per_mille: self.prices.map(|prices| per_mille(prices.read)),
             write_per_mille: self.prices.map(|prices| per_mille(prices.write)),
-            ttl: self.prices.map(|_| self.ttl.label().to_string()),
+            ttl: self.ttl.map(|ttl| ttl.label().to_string()),
             horizon_requests: requests(self.horizon_requests),
             breakeven_requests: self
                 .prices
@@ -1277,6 +1279,12 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         self.context_window_for_guards().saturating_mul(95) / 100
     }
 
+    /// Whether one more request can go out before the conversation shrinks.
+    fn next_request_fits(&self) -> bool {
+        !self.request_reaches_hard_context_ceiling(self.preflight_context_tokens())
+            && self.ensure_request_context_budget(&[]).is_ok()
+    }
+
     fn request_would_exceed_context_window(&self, context_tokens: u64) -> bool {
         let window = self.context_window_for_guards();
         window > 0 && context_tokens > window
@@ -1459,6 +1467,11 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         if std::env::var_os("ZO_DISABLE_MICROCOMPACT").is_some() {
             return None;
         }
+        // The compaction a summary is on its way for rewrites everything a
+        // trim would clear, and the summary read these messages whole.
+        if self.has_summary_ahead() {
+            return None;
+        }
         let micro_threshold = self.microcompact_input_tokens_threshold();
         if micro_threshold == 0 || context_tokens < micro_threshold {
             // Pressure cleared: the session is back under the trim floor, so
@@ -1556,6 +1569,9 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
             // reclaimed full bodies must be free to reseed, while any full
             // entries that survived this trim must remain deduplicated.
             self.recalled_memory_slugs = super::recalled_slugs_from_session(&self.session);
+            // A read this trim cleared shows its lines no more, and the next
+            // read of them is no repeat.
+            self.read_file_ranges_by_path.clear();
             if pricing.drops_orphaned_thinking {
                 if let Some(frontier) = quote.frontier {
                     self.note_dropped_thinking(frontier..self.session.messages.len());
@@ -1579,17 +1595,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
     /// Record that the provider drops the thinking in `stretch` from the next
     /// request on, merged into the stretches already on record.
     fn note_dropped_thinking(&mut self, stretch: std::ops::Range<usize>) {
-        let spans = &mut self.dropped_thinking_spans;
-        spans.push(stretch);
-        spans.sort_by_key(|span| span.start);
-        let mut merged: Vec<std::ops::Range<usize>> = Vec::with_capacity(spans.len());
-        for span in spans.drain(..) {
-            match merged.last_mut() {
-                Some(last) if span.start <= last.end => last.end = last.end.max(span.end),
-                _ => merged.push(span),
-            }
-        }
-        *spans = merged;
+        super::repetition::add_range(&mut self.dropped_thinking_spans, stretch);
     }
 
     /// Cut the stretches of dropped thinking back to the transcript as it
@@ -1697,24 +1703,33 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
     }
 
     /// What the trim gate weighs a firing by (t-78937): the session model's
-    /// cache rates from the price table, the write rate of the lifetime the
-    /// conversation markers ask for, how many requests the clear has to pay
-    /// back in, and whether the model drops thinking whose prefix changed.
+    /// cache rates from the price table, how many requests the clear has to
+    /// pay back in, and whether the model drops thinking whose prefix changed.
+    /// Anthropic sells a write by its lifetime, so there it is the rate of the
+    /// one the conversation markers ask for; every other provider has one.
     /// `cleared_tokens` is what the clear takes off, in the local estimate's
     /// unit: the horizon is counted from the conversation as the clear leaves
     /// it.
     fn microcompact_pricing(&self, context_tokens: u64, cleared_tokens: u64) -> MicrocompactPricing {
         let model = self.context_model.as_deref();
         let ttl = crate::convert_messages::conversation_anchor_ttl();
-        let prices = model
-            .and_then(api::CacheRates::for_anthropic_model)
-            .map(|rates| CachePrices {
+        let by_lifetime = model.and_then(api::CacheRates::for_anthropic_model);
+        let prices = match by_lifetime {
+            Some(rates) => Some(CachePrices {
                 read: rates.read,
                 write: rates.write(ttl),
-            });
+            }),
+            None => model
+                .and_then(model_prices::price)
+                .filter(|price| price.input > 0.0)
+                .map(|price| CachePrices {
+                    read: price.cache_read / price.input,
+                    write: price.cache_write / price.input,
+                }),
+        };
         MicrocompactPricing {
             prices,
-            ttl,
+            ttl: by_lifetime.map(|_| ttl),
             horizon_requests: self.microcompact_payback_horizon(context_tokens, cleared_tokens),
             drops_orphaned_thinking: model.is_some_and(api::preserved_thinking_generation),
         }
@@ -2350,7 +2365,16 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         render_tx: &mpsc::Sender<RenderBlock>,
         id_gen: &BlockIdGen,
     ) -> Option<AutoCompactionEvent> {
-        let config = self.auto_compaction_config_if_ready()?;
+        let due = self.auto_compaction_config_if_ready();
+        // While the next request still fits, the turn does not stop for a
+        // summary that is being written beside it.
+        if (due.is_some() || self.nears_auto_compaction())
+            && self.next_request_fits()
+            && self.summarize_beside_turn(id_gen)
+        {
+            return None;
+        }
+        let config = due?;
         if self.ensure_request_context_budget(&[]).is_err() {
             self.compact_streaming_for_cause(config, render_tx, id_gen, AutoCompactCause::Overflow).await
         } else {
@@ -2374,6 +2398,9 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         id_gen: &BlockIdGen,
     ) -> Option<AutoCompactionEvent> {
         let config = self.auto_compaction_config_if_preflight_ready()?;
+        if self.next_request_fits() && self.first_request_goes_before_compaction() {
+            return None;
+        }
         if self.ensure_request_context_budget(&[]).is_err() {
             self.compact_streaming_for_cause(config, render_tx, id_gen, AutoCompactCause::Overflow).await
         } else {
@@ -2390,7 +2417,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
     /// (minutes) only to land on the local summarizer regardless. The window is
     /// dropped naturally at turn start (`begin_turn_quota_fallback`), so this
     /// self-heals once the rate limit lifts.
-    fn compaction_provider_rate_limited(&self) -> bool {
+    pub(super) fn compaction_provider_rate_limited(&self) -> bool {
         self.quota_dry_until
             .is_some_and(|until| std::time::Instant::now() < until)
     }
@@ -2546,9 +2573,11 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
     /// re-seals them and nothing is lost.
     ///
     /// Sits between `prepare_compaction` and the summary request on purpose:
-    /// the seat changes what the summary READS, never what the session holds,
-    /// and a fallback to the local summarizer re-prepares from the session
-    /// and reads everything — which is what a compaction did before the seat.
+    /// the seat decides whether a summary is needed at all
+    /// ([`Self::retains_originals`]) and what a FRESH summary request reads,
+    /// never what the session holds. A summary that continues the live
+    /// conversation, and the local summarizer, read everything — which is
+    /// what a compaction did before the seat.
     ///
     /// `&mut self` rather than `&self`, although nothing here is written:
     /// the future holds the borrow across the seat's await, and a shared
@@ -2620,13 +2649,10 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
     /// back to the deterministic, non-fabricating [`LocalSummarizer`]. The check
     /// is conservative (trips only on egregious fabrication), so a faithful
     /// summary passes through unchanged.
-    fn faithful_summary_or_local(raw_summary: String, plan: &CompactionPlan) -> String {
-        if summary_fabricates_identifiers(
-            &raw_summary,
-            &plan.messages_to_compact,
-            plan.existing_anchor.as_ref(),
-        ) {
-            LocalSummarizer.summarize(&plan.messages_to_compact)
+    pub(super) fn faithful_summary_or_local(raw_summary: String, plan: &CompactionPlan) -> String {
+        let evicted = plan.live_messages();
+        if summary_fabricates_identifiers(&raw_summary, evicted, plan.existing_anchor.as_ref()) {
+            LocalSummarizer.summarize(evicted)
         } else {
             raw_summary
         }
@@ -2640,6 +2666,12 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         focus: Option<&str>,
         progress: Option<&mpsc::Sender<RenderBlock>>,
     ) -> (CompactionResult, Option<LocalSummary>) {
+        // A summary written beside the turn knew of no focus.
+        if focus.is_none() {
+            if let Some(result) = self.compact_with_summary_ahead().await {
+                return (result, None);
+            }
+        }
         // See [`Self::compaction_provider_rate_limited`]: skip the doomed API
         // round-trip while the provider is walled and compact locally at once.
         if self.compaction_provider_rate_limited() {
@@ -2688,8 +2720,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         };
         let request = self.compaction_summary_request(&plan, focus);
         let raw_summary =
-            Self::request_compaction_summary_async(&async_client, request, id_gen, progress)
-                .await?;
+            request_compaction_summary_async(&async_client, request, id_gen, progress).await?;
         let raw_summary = Self::faithful_summary_or_local(raw_summary, &plan);
         Ok(apply_compaction(plan, &raw_summary))
     }
@@ -2745,16 +2776,21 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
     /// nothing and wrote the whole history again (15 of 22 summaries
     /// measured, 268k-460k tokens each). The instruction names the tail, so
     /// the summary leaves it out.
+    ///
+    /// And P5 sends the messages as the conversation holds them, relevance
+    /// drops included: a body blanked in the middle ends the cached prefix
+    /// there. All 31 summaries that followed a drop wrote the history again
+    /// (11.9M tokens, 2026-12-20 to 23), to save the cached read of 15k.
     pub(super) fn compaction_summary_request(
         &self,
         plan: &CompactionPlan,
         focus: Option<&str>,
     ) -> ApiRequest {
-        let messages = plan.messages_to_compact.as_slice();
         // P4: an explicitly configured same-provider fast model takes the
         // summary; otherwise the client's bound model.
         let model_override = compaction_model_override(self.context_model.as_deref());
         if model_override.is_none() && cached_prefix_summary_enabled() {
+            let messages = plan.live_messages();
             let kept_tail = match plan.summary_shape {
                 // Up to the newest answer: what the last live request sent.
                 // The answer and the prompt or results behind it were never
@@ -2811,8 +2847,8 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         // the synthetic results (a few dozen chars) travel the same path any
         // real result does; the pretrim never adds or drops a block, so the
         // pairing is identical either way.
-        let sealed = seal_orphan_tool_uses(messages);
-        let messages = sealed.as_deref().unwrap_or(messages);
+        let sealed = seal_orphan_tool_uses(&plan.messages_to_compact);
+        let messages = sealed.as_deref().unwrap_or(&plan.messages_to_compact);
         ApiRequest {
             system_prompt: Arc::from([compaction_system_prompt(focus)]),
             wire_reminders: Arc::from(Vec::new()),
@@ -2843,137 +2879,137 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         else {
             return Err(RuntimeError::new(summary_deadline_reason()));
         };
-        Self::summary_text_from_events(events)
+        summary_text_from_events(events)
     }
+}
 
-    /// Async sibling of [`Self::request_compaction_summary`]. Drives the summary
-    /// through the async client so the round-trip await-suspends and the
-    /// drive-loop `select!` keeps servicing render/reveal/input. The summary is
-    /// internal (it rewrites the system prompt, never the transcript), so its
-    /// text is only counted; how the request stands — its phases and the
-    /// provider's notices — goes on to `progress`, as a turn request's does.
-    /// The whole wait ends at [`COMPACTION_SUMMARY_DEADLINE`].
-    async fn request_compaction_summary_async(
-        async_client: &Arc<dyn AsyncApiClient>,
-        request: ApiRequest,
-        id_gen: &BlockIdGen,
-        progress: Option<&mpsc::Sender<RenderBlock>>,
-    ) -> Result<String, RuntimeError> {
-        let (sink_tx, mut sink_rx) = mpsc::channel::<RenderBlock>(64);
-        let progress_tx = progress.cloned();
-        // The summary's wait is named the way a turn's request is: the status
-        // line counts it from here until the first characters (t-68694).
-        if let Some(tx) = &progress_tx {
-            let _ = tx
-                .send(RenderBlock::StreamPhase(StreamPhase::RequestSent { attempt: 1 }))
-                .await;
-        }
-        // P2: the summary's own deltas never reach the transcript, but their
-        // volume is the only live progress signal a multi-minute compaction
-        // has — fold a throttled counter into the spinner via the id-less
-        // `CompactionProgress` block (the `Usage` precedent: live ledger only).
-        let drain = tokio::spawn(async move {
-            let mut streamed_chars: u64 = 0;
-            let mut last_reported: Option<u64> = None;
-            while let Some(block) = sink_rx.recv().await {
-                // The summarizer's reasoning counts as well as its text: at a
-                // high effort a summary's first minute is thinking, and a
-                // counter that waits for text reads as a stall (t-10956).
-                if let RenderBlock::TextDelta { text, .. } | RenderBlock::Reasoning { text, .. } =
-                    &block
-                {
-                    streamed_chars += text.chars().count() as u64;
-                    // The first characters end the wait at once; after them,
-                    // every 2,000 more.
-                    let due = last_reported.map_or(streamed_chars > 0, |last| {
-                        streamed_chars.saturating_sub(last) >= 2_000
-                    });
-                    if due {
-                        last_reported = Some(streamed_chars);
-                        if let Some(tx) = &progress_tx {
-                            let _ = tx
-                                .send(RenderBlock::CompactionProgress { streamed_chars })
-                                .await;
-                        }
-                    }
-                } else if matches!(block, RenderBlock::StreamPhase(_) | RenderBlock::System { .. }) {
-                    // How the request stands — a retry, a quiet stretch — and
-                    // the provider's notices about it (a reconnect, a wait for
-                    // a login) are the person's to see, as a turn's are. A
-                    // quiet stretch is the compaction's wait, not the model
-                    // reasoning: the turn stopped to compact (t-71285).
-                    let block = match block {
-                        RenderBlock::StreamPhase(StreamPhase::QuietReasoning { since_secs }) => {
-                            RenderBlock::StreamPhase(StreamPhase::QuietWaiting { since_secs })
-                        }
-                        block => block,
-                    };
+/// Async sibling of `request_compaction_summary`. Drives the summary
+/// through the async client so the round-trip await-suspends and the
+/// drive-loop `select!` keeps servicing render/reveal/input. The summary is
+/// internal (it rewrites the system prompt, never the transcript), so its
+/// text is only counted; how the request stands — its phases and the
+/// provider's notices — goes on to `progress`, as a turn request's does.
+/// The whole wait ends at [`COMPACTION_SUMMARY_DEADLINE`].
+pub(super) async fn request_compaction_summary_async(
+    async_client: &Arc<dyn AsyncApiClient>,
+    request: ApiRequest,
+    id_gen: &BlockIdGen,
+    progress: Option<&mpsc::Sender<RenderBlock>>,
+) -> Result<String, RuntimeError> {
+    let (sink_tx, mut sink_rx) = mpsc::channel::<RenderBlock>(64);
+    let progress_tx = progress.cloned();
+    // The summary's wait is named the way a turn's request is: the status
+    // line counts it from here until the first characters (t-68694).
+    if let Some(tx) = &progress_tx {
+        let _ = tx
+            .send(RenderBlock::StreamPhase(StreamPhase::RequestSent { attempt: 1 }))
+            .await;
+    }
+    // P2: the summary's own deltas never reach the transcript, but their
+    // volume is the only live progress signal a multi-minute compaction
+    // has — fold a throttled counter into the spinner via the id-less
+    // `CompactionProgress` block (the `Usage` precedent: live ledger only).
+    let drain = tokio::spawn(async move {
+        let mut streamed_chars: u64 = 0;
+        let mut last_reported: Option<u64> = None;
+        while let Some(block) = sink_rx.recv().await {
+            // The summarizer's reasoning counts as well as its text: at a
+            // high effort a summary's first minute is thinking, and a
+            // counter that waits for text reads as a stall (t-10956).
+            if let RenderBlock::TextDelta { text, .. } | RenderBlock::Reasoning { text, .. } =
+                &block
+            {
+                streamed_chars += text.chars().count() as u64;
+                // The first characters end the wait at once; after them,
+                // every 2,000 more.
+                let due = last_reported.map_or(streamed_chars > 0, |last| {
+                    streamed_chars.saturating_sub(last) >= 2_000
+                });
+                if due {
+                    last_reported = Some(streamed_chars);
                     if let Some(tx) = &progress_tx {
-                        let _ = tx.send(block).await;
+                        let _ = tx
+                            .send(RenderBlock::CompactionProgress { streamed_chars })
+                            .await;
                     }
                 }
-            }
-        });
-        let result = tokio::time::timeout(
-            COMPACTION_SUMMARY_DEADLINE,
-            async_client.stream_async(request, sink_tx, id_gen.next()),
-        )
-        .await;
-        let Ok(events) = result else {
-            // The deadline dropped the request. Nothing more of it is worth
-            // forwarding, and a sender it left behind must not hold the turn
-            // past its deadline.
-            drain.abort();
-            return Err(RuntimeError::new(summary_deadline_reason()));
-        };
-        // `sink_tx` moved into `stream_async`; when its future resolves the
-        // sender drops, closing the channel so the drain task ends.
-        let _ = drain.await;
-        Self::summary_text_from_events(events?)
-    }
-
-    /// Reduce a compaction summarizer's event stream to its `<summary>` text,
-    /// rejecting tool use, missing stop, empty, or unstructured output. Shared
-    /// by the sync and async summary paths.
-    fn summary_text_from_events(
-        events: impl IntoIterator<Item = AssistantEvent>,
-    ) -> Result<String, RuntimeError> {
-        let mut text = String::new();
-        let mut saw_stop = false;
-
-        for event in events {
-            match event {
-                AssistantEvent::TextDelta(delta) => text.push_str(&delta),
-                AssistantEvent::MessageStop => saw_stop = true,
-                AssistantEvent::ToolUse { .. } => {
-                    return Err(RuntimeError::new(SUMMARY_CALLED_A_TOOL));
+            } else if matches!(block, RenderBlock::StreamPhase(_) | RenderBlock::System { .. }) {
+                // How the request stands — a retry, a quiet stretch — and
+                // the provider's notices about it (a reconnect, a wait for
+                // a login) are the person's to see, as a turn's are. A
+                // quiet stretch is the compaction's wait, not the model
+                // reasoning: the turn stopped to compact (t-71285).
+                let block = match block {
+                    RenderBlock::StreamPhase(StreamPhase::QuietReasoning { since_secs }) => {
+                        RenderBlock::StreamPhase(StreamPhase::QuietWaiting { since_secs })
+                    }
+                    block => block,
+                };
+                if let Some(tx) = &progress_tx {
+                    let _ = tx.send(block).await;
                 }
-                // The summarizer's own reasoning is not part of its summary text.
-                AssistantEvent::Thinking { .. }
-                | AssistantEvent::RedactedThinking { .. }
-                | AssistantEvent::Usage(_)
-                | AssistantEvent::PromptCache(_)
-                | AssistantEvent::StopReason(_)
-                | AssistantEvent::ThoughtSignature(_)
-                | AssistantEvent::ProviderState(_)
-                | AssistantEvent::ReasoningReplay(_)
-                | AssistantEvent::Model(_)
-                | AssistantEvent::RefusalCategory(_) => {}
             }
         }
+    });
+    let result = tokio::time::timeout(
+        COMPACTION_SUMMARY_DEADLINE,
+        async_client.stream_async(request, sink_tx, id_gen.next()),
+    )
+    .await;
+    let Ok(events) = result else {
+        // The deadline dropped the request. Nothing more of it is worth
+        // forwarding, and a sender it left behind must not hold the turn
+        // past its deadline.
+        drain.abort();
+        return Err(RuntimeError::new(summary_deadline_reason()));
+    };
+    // `sink_tx` moved into `stream_async`; when its future resolves the
+    // sender drops, closing the channel so the drain task ends.
+    let _ = drain.await;
+    summary_text_from_events(events?)
+}
 
-        if !saw_stop {
-            return Err(RuntimeError::new(SUMMARY_WITHOUT_STOP));
-        }
-        if text.trim().is_empty() {
-            return Err(RuntimeError::new(SUMMARY_WITHOUT_TEXT));
-        }
-        if !text.contains("<summary>") {
-            return Err(RuntimeError::new(SUMMARY_UNSTRUCTURED));
-        }
+/// Reduce a compaction summarizer's event stream to its `<summary>` text,
+/// rejecting tool use, missing stop, empty, or unstructured output. Shared
+/// by the sync and async summary paths.
+fn summary_text_from_events(
+    events: impl IntoIterator<Item = AssistantEvent>,
+) -> Result<String, RuntimeError> {
+    let mut text = String::new();
+    let mut saw_stop = false;
 
-        Ok(text)
+    for event in events {
+        match event {
+            AssistantEvent::TextDelta(delta) => text.push_str(&delta),
+            AssistantEvent::MessageStop => saw_stop = true,
+            AssistantEvent::ToolUse { .. } => {
+                return Err(RuntimeError::new(SUMMARY_CALLED_A_TOOL));
+            }
+            // The summarizer's own reasoning is not part of its summary text.
+            AssistantEvent::Thinking { .. }
+            | AssistantEvent::RedactedThinking { .. }
+            | AssistantEvent::Usage(_)
+            | AssistantEvent::PromptCache(_)
+            | AssistantEvent::StopReason(_)
+            | AssistantEvent::ThoughtSignature(_)
+            | AssistantEvent::ProviderState(_)
+            | AssistantEvent::ReasoningReplay(_)
+            | AssistantEvent::Model(_)
+            | AssistantEvent::RefusalCategory(_) => {}
+        }
     }
+
+    if !saw_stop {
+        return Err(RuntimeError::new(SUMMARY_WITHOUT_STOP));
+    }
+    if text.trim().is_empty() {
+        return Err(RuntimeError::new(SUMMARY_WITHOUT_TEXT));
+    }
+    if !text.contains("<summary>") {
+        return Err(RuntimeError::new(SUMMARY_UNSTRUCTURED));
+    }
+
+    Ok(text)
 }
 
 /// The tier-1 trim priced at the session model's cache rates (t-78937 Z1).

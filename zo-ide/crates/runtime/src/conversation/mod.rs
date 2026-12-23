@@ -21,11 +21,11 @@ mod helpers;
 mod overflow_recovery;
 mod reminders;
 mod repetition;
-mod reviewed_edit;
 mod guarded_tool;
 mod step_effort;
 mod streaming;
 mod streaming_turn;
+mod summary_ahead;
 mod team_inbox;
 mod tool;
 mod tool_call_salvage;
@@ -95,7 +95,7 @@ use tool::{
     is_concurrency_safe, is_long_running, sleep_tool_cut_short, sleep_tool_execution_input,
     tool_execution_input, unblock_tool_execute, ToldCall,
 };
-use repetition::{ReadFileRange, SurfaceRepetitionState, ToolBatchRepetitionHardStops};
+use repetition::{SurfaceRepetitionState, ToolBatchRepetitionHardStops};
 // Turn-stop policy (cost breaker vs behavior heuristic). Shared with the
 // benchmark harness through `decision-core`, so the live loops cannot drift into
 // a second copy of the rule. Child modules reach these through `super::`.
@@ -104,7 +104,6 @@ use decision_core::{decide_turn_continuity, TurnContinuity, TurnStopSignal};
 // turn loops call to classify a tool batch. `note_verify_treadmill` (the counter
 // + advisory) is an inherent-impl method, reachable without an import.
 use verify_treadmill::{batch_had_successful_mutation, is_verify_class_tool};
-pub(crate) use verified_state::receipt_in;
 // Refusal/quota-fallback items the sync + streaming turn loops still reference.
 use fallback::{
     demotion_warn, is_refusal_stop_reason, no_answer_handover_warn, quota_fallback_swap_warn,
@@ -864,10 +863,6 @@ pub struct ConversationRuntime<C, T> {
     /// tool results the summary still needs to read. See
     /// [`crate::CompactionSeat`].
     compaction_seat: Option<Arc<dyn crate::CompactionSeat>>,
-    /// Seated beside the edit tools and asked, once per patch, what it makes
-    /// of the patch before the model reads the result. See
-    /// [`crate::PatchReviewSeat`].
-    patch_review_seat: Option<Arc<dyn crate::PatchReviewSeat>>,
     /// Seated at the public turn boundary to rank candidate files. The row
     /// only shows a hint when its mode acts; otherwise the seat records it.
     file_pick_seat: Option<Arc<dyn crate::FilePickSeat>>,
@@ -993,6 +988,8 @@ pub struct ConversationRuntime<C, T> {
     /// and whether the turn has compacted for it. Reset when a turn starts and
     /// read by `assemble_request`.
     overflow_recovery: overflow_recovery::OverflowRecovery,
+    /// The next compaction's summary, written while the turn goes on.
+    summary_ahead: Option<summary_ahead::SummaryAhead>,
     /// One-shot latch for the pre-compaction early-warning line. `true` once the
     /// heads-up ("Context nearing auto-compaction — threshold M%…") has surfaced for the
     /// current context segment, so it fires exactly once as the session climbs
@@ -1056,12 +1053,12 @@ pub struct ConversationRuntime<C, T> {
     /// Per-turn fingerprints whose advisory has already been delivered to the
     /// model in a prior tool batch and may therefore hard-stop on another repeat.
     tool_repetition_hard_stop_fps: HashSet<u64>,
-    /// Successful `read_file` line ranges read during the current turn, keyed by
+    /// Lines `read_file` results showed during the current turn, keyed by
     /// path. Distinct, non-overlapping windows are progress; fully covered
     /// rereads are token leaks and get a range-aware advisory. They must not
     /// hard-stop: one redundant window in a multi-tool exploration batch should
     /// not cancel the remaining independent reads.
-    read_file_ranges_by_path: HashMap<String, Vec<ReadFileRange>>,
+    read_file_ranges_by_path: HashMap<String, Vec<std::ops::Range<usize>>>,
     /// Paths whose covered-range reread advisory was already emitted this turn.
     /// Used only to avoid a wall of duplicate advisory text.
     read_file_redundant_advised_paths: HashSet<String>,
@@ -1880,9 +1877,8 @@ impl WindowNotices {
             .clone()
     }
 
-    fn has_newer_than(&self, sent: Option<&Arc<str>>) -> bool {
-        self.snapshot()
-            .is_some_and(|notice| !sent.is_some_and(|old| Arc::ptr_eq(old, &notice)))
+    fn has_unread(&self) -> bool {
+        self.snapshot().is_some()
     }
 
     fn acknowledge(&self, sent: &Arc<str>) {
@@ -2081,7 +2077,6 @@ where
             recall_seat: None,
             turn_settled: Arc::default(),
             compaction_seat: None,
-            patch_review_seat: None,
             file_pick_seat: None,
             skill_suggestion_seat: None,
             skill_suggestion_turn_start: None,
@@ -2130,6 +2125,7 @@ where
             spec_literal_autopatch_enabled: feature_config.spec_literal_autopatch_enabled(),
             state_distill_deferred_precompaction: false,
             overflow_recovery: overflow_recovery::OverflowRecovery::default(),
+            summary_ahead: None,
             precompaction_warned: false,
             steering: Arc::new(Mutex::new(Vec::new())),
             window_notices: WindowNotices::default(),
@@ -3583,11 +3579,8 @@ where
                         }
                         // The files its own tool wrote, before any hook speaks.
                         self.note_file_writes(&told_name, &output, is_error);
-                        // Kept before any hook merges text into it: the patch
-                        // review seat reads the tool's own envelope (t-6203).
-                        let reviewed = (!is_error && self.reviews_edits_of(&told_name))
-                            .then(|| output.clone());
-                        // So does the text guard (t-6348).
+                        // Handed over before any hook merges text into it: the
+                        // text guard reads the tool's own envelope (t-6348).
                         let mut text_asked =
                             self.text_guard_ask(&p.tool_use_id, &told_name, &output, is_error);
                         output = merge_hook_feedback(p.pre_hook_result.messages(), output, false);
@@ -3651,14 +3644,6 @@ where
                             is_error,
                             &mut batch_hard_stops,
                         );
-                        if let Some(pristine) = reviewed.filter(|_| !is_error) {
-                            let note = self.reviewed_edit_note_blocking(
-                                &p.tool_use_id,
-                                &told_name,
-                                &pristine,
-                            );
-                            output = reviewed_edit::with_review_note(output, note);
-                        }
                         // The tool guards' fence and lines (t-6348).
                         output = self.guarded_result_blocking(
                             &p.tool_use_id,

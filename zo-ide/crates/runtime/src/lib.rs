@@ -56,10 +56,11 @@ pub mod model_router;
 pub mod notifications;
 mod oauth;
 pub mod permission;
-pub mod patch_review;
+pub mod persons_words;
 pub mod permission_enforcer;
 mod permissions;
 mod picture_budget;
+pub mod price_feed;
 mod prompt;
 pub mod prompt_cache_breaks;
 pub mod request_timings;
@@ -126,7 +127,6 @@ pub fn low_disk_warning(dir: &std::path::Path) -> Option<String> {
 }
 pub use bootstrap::{BootstrapPhase, BootstrapPlan};
 pub use compact::relevance as compaction_relevance;
-pub use patch_review::{PatchAsk, PatchReview, PatchReviewSeat, PATCH_REVIEW_RUBRIC_VERSION};
 pub use file_pick::{FilePickAsk, FilePickHint, FilePickSeat, FILE_PICK_NOTE_PREFIX};
 pub use tool_guard::{CommandAsk, CommandRan, HostFraming, TextAsk, TextGuard, TextSource, ToolGuardSeat};
 pub use compact::relevance::{
@@ -140,7 +140,7 @@ pub use compact::{
     microcompact_clearable_estimate, microcompact_quote, microcompact_session, prepare_compaction,
     result_envelope,
     preserved_tail_len_for_budget, should_compact, MicrocompactQuote,
-    summary_fabricates_identifiers,
+    summary_fabricates_identifiers, unified_diff, written_patch,
     CompactionConfig, CompactionPlan, CompactionResult, CompactionSummarizer, FocusSummarizer,
     LocalSummarizer, MicrocompactEvent, SummaryShape, COMPACTION_SYSTEM_PROMPT,
     MICROCOMPACT_IMAGE_PLACEHOLDER, MICROCOMPACT_PLACEHOLDER,

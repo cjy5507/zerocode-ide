@@ -21,10 +21,6 @@ pub(crate) struct RuntimePluginState {
     /// Seated beside full compaction and asked which tool results the
     /// summary still needs. Built here for the reason the recall seat is.
     pub(crate) compaction_seat: Option<Arc<dyn runtime::CompactionSeat>>,
-    /// Seated beside the edit tools and asked about every patch they write
-    /// before the model reads the result. Built here for the reason the
-    /// recall seat is.
-    pub(crate) patch_review_seat: Option<Arc<dyn runtime::PatchReviewSeat>>,
     /// Seated beside the tools: handed every shell command before it runs and
     /// every text a tool hands back before the model reads it (t-6348).
     pub(crate) tool_guard_seat: Option<Arc<dyn runtime::ToolGuardSeat>>,
