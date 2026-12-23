@@ -8,7 +8,6 @@ fn inventory() -> ModelInventory {
         "claude-sonnet-main",
         vec![
             ModelDescriptor::new("claude-sonnet-main", "anthropic", "claude")
-                .source(ModelSource::CurrentMainModel)
                 .class("sonnet")
                 .capabilities([
                     ModelCapability::Default,
@@ -18,19 +17,16 @@ fn inventory() -> ModelInventory {
                 .tiers([ModelTier::Balanced])
                 .release_rank(1),
             ModelDescriptor::new("gpt-coder", "openai", "gpt")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .class("strong")
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Strong])
                 .release_rank(2),
             ModelDescriptor::new("claude-opus-analysis", "anthropic", "claude")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .class("opus")
                 .capabilities([ModelCapability::Analysis])
                 .tiers([ModelTier::Deep])
                 .release_rank(3),
             ModelDescriptor::new("gpt-preview", "openai", "gpt")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .class("strong")
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Strong])
@@ -173,7 +169,7 @@ fn builtin_codex_spark_and_sonnet_are_classified_by_role_fit() {
         .expect("codex spark");
     assert_eq!(spark.provider(), "openai");
     assert_eq!(spark.family(), "gpt");
-    assert_eq!(spark.class_label(), Some("fast"));
+    assert!(spark.class_matches("fast"));
     assert!(spark.has_capability(ModelCapability::Fast));
     assert!(spark.has_capability(ModelCapability::Coding));
     assert!(spark.has_tier(ModelTier::Fast));
@@ -184,7 +180,7 @@ fn builtin_codex_spark_and_sonnet_are_classified_by_role_fit() {
     let sonnet = inventory.find("claude-sonnet-5").expect("sonnet");
     assert_eq!(sonnet.provider(), "anthropic");
     assert_eq!(sonnet.family(), "claude");
-    assert_eq!(sonnet.class_label(), Some("sonnet"));
+    assert!(sonnet.class_matches("sonnet"));
     assert!(sonnet.has_capability(ModelCapability::Coding));
     assert!(sonnet.has_capability(ModelCapability::Analysis));
     assert!(sonnet.has_tier(ModelTier::Strong));
@@ -249,11 +245,11 @@ fn custom_deepseek_models_keep_provider_family_and_capabilities() {
     let chat = inventory.find("DeepSeek-Chat").expect("deepseek chat");
     assert_eq!(chat.provider(), "DeepSeek");
     assert_eq!(chat.family(), "deepseek");
-    assert_eq!(chat.class_label(), Some("chat"));
+    assert!(chat.class_matches("chat"));
 
     let reasoner = inventory.find("DeepSeek-Reasoner").expect("deepseek reasoner");
     assert_eq!(reasoner.family(), "deepseek");
-    assert_eq!(reasoner.class_label(), Some("reasoner"));
+    assert!(reasoner.class_matches("reasoner"));
 
     let coding = route_model(&RouteRequest::new(RouteRole::Coding, "main"), &inventory);
     assert_ne!(coding.resolved_model, "main", "DeepSeek should be usable for coding routes");
@@ -272,7 +268,6 @@ fn default_model_does_not_authorize_its_builtin_provider_catalog() {
     let descriptor = inventory.find("gpt-5.5-fast").expect("fallback descriptor");
     assert_eq!(descriptor.provider(), "unknown");
     assert_eq!(descriptor.family(), "custom");
-    assert_eq!(descriptor.source_value(), ModelSource::CurrentMainModel);
 }
 
 #[test]
@@ -291,7 +286,6 @@ fn dated_and_suffixed_main_model_ids_inherit_known_family() {
     // ids) but the inventory fallback did not.
     let known_models = || {
         vec![ModelDescriptor::new("gpt-5.6-sol", "openai", "gpt")
-            .source(ModelSource::EnabledBuiltinProvider)
             .class("strong")
             .capabilities([ModelCapability::Default, ModelCapability::Coding])
             .tiers([ModelTier::Deep, ModelTier::Strong])
@@ -308,7 +302,6 @@ fn dated_and_suffixed_main_model_ids_inherit_known_family() {
         assert!(main.has_tier(ModelTier::Deep), "{dated_id} should inherit the Deep tier");
         assert_eq!(main.effort_ceiling_value(), EffortCeiling::Ultra, "{dated_id}");
         assert_eq!(main.context_window_value(), Some(258_000), "{dated_id}");
-        assert_eq!(main.source_value(), ModelSource::CurrentMainModel, "{dated_id} is still the main model");
     }
 }
 
@@ -319,7 +312,6 @@ fn genuinely_unknown_main_model_id_still_degrades_to_unknown() {
     let inventory = ModelInventory::new(
         "totally-unrecognized-model-xyz",
         vec![ModelDescriptor::new("gpt-5.6-sol", "openai", "gpt")
-            .source(ModelSource::EnabledBuiltinProvider)
             .tiers([ModelTier::Deep, ModelTier::Strong])
             .release_rank(56)],
     );
@@ -348,10 +340,6 @@ fn route_auto_classifier_mode_is_provider_free_and_fail_closed() {
     assert_eq!(
         RouteAutoClassifierMode::Assisted.audit_note(),
         "smart-auto-classifier:assisted-provider-free-deterministic",
-    );
-    assert_eq!(
-        RouteAutoClassifierMode::Assisted.status_label(),
-        "assisted (provider-free deterministic)",
     );
 }
 
@@ -466,12 +454,10 @@ fn coding_family_selector_respects_premium_gate_but_exact_pin_remains_explicit()
         "claude-sonnet-5",
         vec![
             ModelDescriptor::new("claude-sonnet-5", "anthropic", "claude")
-                .source(ModelSource::CurrentMainModel)
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Strong])
                 .release_rank(50),
             ModelDescriptor::new("claude-fable-5-1", "anthropic", "claude")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Strong, ModelTier::Deep])
                 .release_rank(100),
@@ -537,35 +523,6 @@ fn latest_selector_can_choose_preview_when_it_scores_highest() {
 }
 
 #[test]
-fn manual_mode_does_not_run_auto_selector() {
-    let mut request = RouteRequest::new(RouteRole::Coding, "claude-sonnet-main");
-    request.mode = RouterMode::Manual;
-    let decision = route_model(&request, &inventory());
-    assert_eq!(decision.resolved_model, "claude-sonnet-main");
-    assert_eq!(decision.source, RouteDecisionSource::MainModelFallback);
-}
-
-#[test]
-fn fallback_disabled_fails_closed_to_main_model() {
-    let mut request = RouteRequest::new(RouteRole::Coding, "claude-sonnet-main");
-    request.allow_fallback = false;
-    request.override_rule = Some(RoleOverride::Family(RoleSelector::new().provider("missing").family("none")));
-    let decision = route_model(&request, &inventory());
-    assert_eq!(decision.resolved_model, "claude-sonnet-main");
-    assert_eq!(decision.source, RouteDecisionSource::FallbackDisabled);
-}
-
-#[test]
-fn fallback_disabled_also_applies_when_auto_selector_has_no_match() {
-    let sparse_inventory = ModelInventory::new("main-custom", vec![ModelDescriptor::new("main-custom", "custom", "custom")]);
-    let mut request = RouteRequest::new(RouteRole::Coding, "main-custom");
-    request.allow_fallback = false;
-    let decision = route_model(&request, &sparse_inventory);
-    assert_eq!(decision.resolved_model, "main-custom");
-    assert_eq!(decision.source, RouteDecisionSource::FallbackDisabled);
-}
-
-#[test]
 fn subagent_target_drives_effective_auto_role() {
     let target = RoutingTarget::Subagent(SubagentProfileId::builtin(BuiltinSubagentProfile::Plan));
     let request = RouteRequest::for_target(target, RouteRole::Coding, "claude-sonnet-main");
@@ -583,7 +540,6 @@ fn session_fast_state_propagates_to_router_picked_terra() {
         ModelInventory::new(
             main,
             vec![ModelDescriptor::new("gpt-5.6-terra", "openai", "gpt")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Strong])
                 .release_rank(56)],
@@ -628,12 +584,10 @@ fn coding_premium_models_require_large_or_repeated_failure_escalation() {
             main,
             vec![
                 ModelDescriptor::new(premium, provider, family)
-                    .source(ModelSource::CurrentMainModel)
                     .capabilities([ModelCapability::Coding])
                     .tiers([ModelTier::Deep, ModelTier::Strong])
                     .release_rank(100),
                 ModelDescriptor::new(standard, provider, family)
-                    .source(ModelSource::EnabledBuiltinProvider)
                     .capabilities([ModelCapability::Coding])
                     .tiers([ModelTier::Strong])
                     .release_rank(50),
@@ -695,12 +649,10 @@ fn debugging_is_an_implementation_route_for_premium_gating() {
         "claude-fable-5-1",
         vec![
             ModelDescriptor::new("claude-fable-5-1", "anthropic", "claude")
-                .source(ModelSource::CurrentMainModel)
                 .capabilities([ModelCapability::Debugging])
                 .tiers([ModelTier::Deep, ModelTier::Strong])
                 .release_rank(100),
             ModelDescriptor::new("claude-sonnet-5", "anthropic", "claude")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Debugging])
                 .tiers([ModelTier::Strong])
                 .release_rank(50),
@@ -880,32 +832,19 @@ fn architect_policy_drops_the_large_complexity_escape_but_keeps_failure_escalati
 }
 
 #[test]
-fn main_only_mode_always_uses_main_model() {
-    let mut request = RouteRequest::new(RouteRole::Coding, "claude-sonnet-main");
-    request.mode = RouterMode::MainOnly;
-    request.override_rule = Some(RoleOverride::Pin("gpt-coder".to_string()));
-    let decision = route_model(&request, &inventory());
-    assert_eq!(decision.resolved_model, "claude-sonnet-main");
-    assert_eq!(decision.source, RouteDecisionSource::MainOnly);
-}
-
-#[test]
 fn fallback_candidates_return_second_best_route_without_selected_model() {
     let inv = ModelInventory::new(
         "main-model",
         vec![
             ModelDescriptor::new("main-model", "anthropic", "claude")
-                .source(ModelSource::CurrentMainModel)
                 .capabilities([ModelCapability::Default])
                 .tiers([ModelTier::Balanced])
                 .release_rank(1),
             ModelDescriptor::new("coder-a", "openai", "gpt")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Strong])
                 .release_rank(10),
             ModelDescriptor::new("coder-b", "anthropic", "claude")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Strong])
                 .release_rank(12),
@@ -930,22 +869,18 @@ fn fallback_candidates_include_lower_auto_selector_tiers_for_retry() {
         "main-model",
         vec![
             ModelDescriptor::new("main-model", "openai", "gpt")
-                .source(ModelSource::CurrentMainModel)
                 .capabilities([ModelCapability::Default])
                 .tiers([ModelTier::Balanced])
                 .release_rank(1),
             ModelDescriptor::new("deep-a", "anthropic", "claude")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Analysis])
                 .tiers([ModelTier::Deep])
                 .release_rank(10),
             ModelDescriptor::new("strong-a", "acme-litellm", "qwen")
-                .source(ModelSource::CustomProvider)
                 .capabilities([ModelCapability::Analysis])
                 .tiers([ModelTier::Strong])
                 .release_rank(99),
             ModelDescriptor::new("balanced-a", "local", "custom")
-                .source(ModelSource::CustomProvider)
                 .capabilities([ModelCapability::Analysis])
                 .tiers([ModelTier::Balanced])
                 .release_rank(100),
@@ -965,14 +900,10 @@ fn fallback_candidates_include_lower_auto_selector_tiers_for_retry() {
 }
 
 #[test]
-fn fallback_candidates_respect_limit_main_only_and_exact_pins() {
+fn fallback_candidates_respect_limit_and_exact_pins() {
     let inv = inventory();
     let request = RouteRequest::new(RouteRole::Coding, "claude-sonnet-main");
     assert!(route_model_fallback_candidates(&request, &inv, "gpt-coder", 0).is_empty());
-
-    let mut main_only = request.clone();
-    main_only.mode = RouterMode::MainOnly;
-    assert!(route_model_fallback_candidates(&main_only, &inv, "claude-sonnet-main", 2).is_empty());
 
     let mut pin = RouteRequest::new(RouteRole::Verifier, "claude-sonnet-main");
     pin.override_rule = Some(RoleOverride::Pin("gpt-coder".to_string()));
@@ -1066,7 +997,6 @@ fn phase4_whole_repo_context_escalates_to_deep_tier() {
         "main-anthropic",
         vec![
             ModelDescriptor::new("main-anthropic", "anthropic", "claude")
-                .source(ModelSource::CurrentMainModel)
                 .capabilities([ModelCapability::Default])
                 .tiers([ModelTier::Balanced])
                 .release_rank(1),
@@ -1074,12 +1004,10 @@ fn phase4_whole_repo_context_escalates_to_deep_tier() {
             // escalation, so the candidates must clear the diversity-off hard anchor
             // (a cross-provider coder would be excluded before scoring).
             ModelDescriptor::new("coder-plain", "anthropic", "claude")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Strong])
                 .release_rank(50),
             ModelDescriptor::new("coder-deep", "anthropic", "claude")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Strong, ModelTier::Deep])
                 .release_rank(40),
@@ -1131,12 +1059,10 @@ fn phase1_whole_repo_context_bonus_also_fires_on_large_context_window_without_de
         "main-anthropic",
         vec![
             ModelDescriptor::new("main-anthropic", "anthropic", "claude")
-                .source(ModelSource::CurrentMainModel)
                 .capabilities([ModelCapability::Default])
                 .tiers([ModelTier::Balanced])
                 .release_rank(1),
             ModelDescriptor::new("coder-plain", "anthropic", "claude")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Strong])
                 .release_rank(50)
@@ -1145,7 +1071,6 @@ fn phase1_whole_repo_context_bonus_also_fires_on_large_context_window_without_de
             // window >= 300k — isolates the new context_window path from the
             // pre-existing Deep-tier path.
             ModelDescriptor::new("coder-huge-context", "anthropic", "claude")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Strong])
                 .release_rank(40)
@@ -1198,12 +1123,10 @@ fn deep_tier_promoted_ultra_model_wins_analysis_role() {
         "gpt-5.5",
         vec![
             ModelDescriptor::new("gpt-5.5", "openai", "gpt")
-                .source(ModelSource::CurrentMainModel)
                 .capabilities([ModelCapability::Default, ModelCapability::Analysis])
                 .tiers([ModelTier::Balanced, ModelTier::Strong])
                 .release_rank(55),
             ModelDescriptor::new("gpt-5.6-sol", "openai", "gpt")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Analysis])
                 .tiers([ModelTier::Deep, ModelTier::Strong])
                 .effort_ceiling(EffortCeiling::Ultra)
@@ -1223,7 +1146,6 @@ fn phase4_write_plus_full_verification_prefers_verification_capable() {
         "main-anthropic",
         vec![
             ModelDescriptor::new("main-anthropic", "anthropic", "claude")
-                .source(ModelSource::CurrentMainModel)
                 .capabilities([ModelCapability::Default])
                 .tiers([ModelTier::Balanced])
                 .release_rank(1),
@@ -1231,12 +1153,10 @@ fn phase4_write_plus_full_verification_prefers_verification_capable() {
             // escalation from the diversity-off hard anchor (a cross-provider coder
             // would be excluded before the context bonus could promote it).
             ModelDescriptor::new("coder-plain", "anthropic", "claude")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Strong])
                 .release_rank(50),
             ModelDescriptor::new("coder-verify", "anthropic", "claude")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Coding, ModelCapability::Verification])
                 .tiers([ModelTier::Strong])
                 .release_rank(40),
@@ -1291,7 +1211,6 @@ fn phase5_live_route_diversity_toggle_flips_selected_verifier() {
         vec![
             // Reference (parent) model: not a verifier candidate.
             ModelDescriptor::new("main-anthropic", "anthropic", "claude")
-                .source(ModelSource::CurrentMainModel)
                 .capabilities([ModelCapability::Default])
                 .tiers([ModelTier::Balanced])
                 .release_rank(1),
@@ -1299,12 +1218,10 @@ fn phase5_live_route_diversity_toggle_flips_selected_verifier() {
             // picks it on rank alone; the diversity reward (on) must overcome that
             // rank gap to flip the verifier cross-provider.
             ModelDescriptor::new("anthropic-verifier", "anthropic", "claude")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Verification])
                 .tiers([ModelTier::Balanced])
                 .release_rank(3),
             ModelDescriptor::new("openai-verifier", "openai", "gpt")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Verification])
                 .tiers([ModelTier::Balanced])
                 .release_rank(2),
@@ -1356,17 +1273,14 @@ fn worker_role_picks_best_of_breed_coder_across_providers() {
         "main-gpt",
         vec![
             ModelDescriptor::new("main-gpt", "openai", "gpt")
-                .source(ModelSource::CurrentMainModel)
                 .capabilities([ModelCapability::Default])
                 .tiers([ModelTier::Balanced])
                 .release_rank(1),
             ModelDescriptor::new("gpt-coder", "openai", "gpt")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Strong])
                 .release_rank(40),
             ModelDescriptor::new("claude-coder", "anthropic", "claude")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Strong])
                 .release_rank(50),
@@ -1423,19 +1337,16 @@ fn default_role_routes_generic_work_by_difficulty() {
         "claude-main",
         vec![
             ModelDescriptor::new("claude-main", "anthropic", "claude")
-                .source(ModelSource::CurrentMainModel)
                 .class("sonnet")
                 .capabilities([ModelCapability::Default])
                 .tiers([ModelTier::Balanced])
                 .release_rank(5),
             ModelDescriptor::new("claude-cheap", "anthropic", "claude")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .class("haiku")
                 .capabilities([ModelCapability::Default])
                 .tiers([ModelTier::Fast])
                 .release_rank(1),
             ModelDescriptor::new("claude-heavy", "anthropic", "claude")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .class("opus")
                 .capabilities([ModelCapability::Default])
                 .tiers([ModelTier::Strong])
@@ -1481,17 +1392,14 @@ fn fast_role_picks_best_of_breed_fast_model_across_providers() {
         "main-claude",
         vec![
             ModelDescriptor::new("main-claude", "anthropic", "claude")
-                .source(ModelSource::CurrentMainModel)
                 .capabilities([ModelCapability::Default])
                 .tiers([ModelTier::Balanced])
                 .release_rank(1),
             ModelDescriptor::new("claude-haiku", "anthropic", "claude")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Fast])
                 .tiers([ModelTier::Fast, ModelTier::Balanced])
                 .release_rank(5),
             ModelDescriptor::new("gpt-fast", "openai", "gpt")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Fast])
                 .tiers([ModelTier::Fast, ModelTier::Balanced])
                 .release_rank(9),
@@ -1518,12 +1426,10 @@ fn analysis_crosses_to_best_deep_model_when_main_provider_lacks_one() {
         "gpt-main",
         vec![
             ModelDescriptor::new("gpt-main", "openai", "gpt")
-                .source(ModelSource::CurrentMainModel)
                 .capabilities([ModelCapability::Default, ModelCapability::Coding])
                 .tiers([ModelTier::Balanced, ModelTier::Strong])
                 .release_rank(55),
             ModelDescriptor::new("claude-deep", "anthropic", "claude")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Analysis])
                 .tiers([ModelTier::Deep])
                 .release_rank(40),
@@ -1547,17 +1453,14 @@ fn analysis_role_falls_back_to_strong_then_balanced_when_no_deep_exists() {
         "main-model",
         vec![
             ModelDescriptor::new("main-model", "openai", "gpt")
-                .source(ModelSource::CurrentMainModel)
                 .capabilities([ModelCapability::Default])
                 .tiers([ModelTier::Balanced])
                 .release_rank(1),
             ModelDescriptor::new("balanced-analyst", "local", "custom")
-                .source(ModelSource::CustomProvider)
                 .capabilities([ModelCapability::Analysis])
                 .tiers([ModelTier::Balanced])
                 .release_rank(90),
             ModelDescriptor::new("qwen-strong-analyst", "acme-litellm", "qwen")
-                .source(ModelSource::CustomProvider)
                 .capabilities([ModelCapability::Analysis])
                 .tiers([ModelTier::Strong])
                 .release_rank(10),
@@ -1576,12 +1479,10 @@ fn analysis_role_falls_back_to_strong_then_balanced_when_no_deep_exists() {
         "main-model",
         vec![
             ModelDescriptor::new("main-model", "openai", "gpt")
-                .source(ModelSource::CurrentMainModel)
                 .capabilities([ModelCapability::Default])
                 .tiers([ModelTier::Balanced])
                 .release_rank(1),
             ModelDescriptor::new("balanced-analyst", "local", "custom")
-                .source(ModelSource::CustomProvider)
                 .capabilities([ModelCapability::Analysis])
                 .tiers([ModelTier::Balanced])
                 .release_rank(90),
@@ -1710,17 +1611,14 @@ fn outcome_feedback_reaches_full_weight_and_overrides_recency() {
         "main-x",
         vec![
             ModelDescriptor::new("main-x", "x", "x")
-                .source(ModelSource::CurrentMainModel)
                 .capabilities([ModelCapability::Default])
                 .tiers([ModelTier::Balanced])
                 .release_rank(1),
             ModelDescriptor::new("newer-untested", "x", "x")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Verification])
                 .tiers([ModelTier::Balanced])
                 .release_rank(100),
             ModelDescriptor::new("proven-model", "x", "x")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Verification])
                 .tiers([ModelTier::Balanced])
                 .release_rank(1),
@@ -1779,17 +1677,14 @@ fn phase3_route_decision_is_byte_identical_on_a_fixed_fixture() {
         "main-x",
         vec![
             ModelDescriptor::new("main-x", "x", "x")
-                .source(ModelSource::CurrentMainModel)
                 .capabilities([ModelCapability::Default])
                 .tiers([ModelTier::Balanced])
                 .release_rank(1),
             ModelDescriptor::new("newer-untested", "x", "x")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Verification])
                 .tiers([ModelTier::Balanced])
                 .release_rank(100),
             ModelDescriptor::new("proven-model", "x", "x")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Verification])
                 .tiers([ModelTier::Balanced])
                 .release_rank(1),
@@ -1817,17 +1712,14 @@ fn outcome_feedback_is_model_specific_bounded_and_cannot_override_explicit_pin()
             // the coders in play — this test isolates the feedback adjustment, not
             // provider anchoring.
             ModelDescriptor::new("main-model", "local", "main")
-                .source(ModelSource::CurrentMainModel)
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Balanced])
                 .release_rank(1),
             ModelDescriptor::new("steady-coder", "local", "steady")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Strong])
                 .release_rank(50),
             ModelDescriptor::new("flaky-coder", "local", "flaky")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Strong])
                 .release_rank(51),
@@ -1983,12 +1875,10 @@ fn architect_policy_routes_large_implementation_away_from_reserved_models() {
         "claude-fable-5-1",
         vec![
             ModelDescriptor::new("claude-fable-5-1", "anthropic", "claude")
-                .source(ModelSource::CurrentMainModel)
                 .capabilities([ModelCapability::Default, ModelCapability::Coding, ModelCapability::Analysis])
                 .tiers([ModelTier::Deep, ModelTier::Strong])
                 .release_rank(50),
             ModelDescriptor::new("gpt-5.6-terra", "openai", "gpt")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Default, ModelCapability::Coding])
                 .tiers([ModelTier::Balanced, ModelTier::Strong])
                 .release_rank(56),
@@ -2029,17 +1919,14 @@ fn architect_policy_verifier_route_lands_on_a_cross_provider_deep_checker() {
         "claude-fable-5-1",
         vec![
             ModelDescriptor::new("claude-fable-5-1", "anthropic", "claude")
-                .source(ModelSource::CurrentMainModel)
                 .capabilities([ModelCapability::Default, ModelCapability::Verification, ModelCapability::Analysis])
                 .tiers([ModelTier::Deep, ModelTier::Strong])
                 .release_rank(50),
             ModelDescriptor::new("gpt-5.6-sol", "openai", "gpt")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Default, ModelCapability::Verification, ModelCapability::Analysis])
                 .tiers([ModelTier::Deep, ModelTier::Strong])
                 .release_rank(56),
             ModelDescriptor::new("gpt-5.6-terra", "openai", "gpt")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Default, ModelCapability::Verification])
                 .tiers([ModelTier::Balanced, ModelTier::Strong])
                 .release_rank(56),
@@ -2085,17 +1972,14 @@ fn high_risk_or_large_complexity_verifier_route_escalates_to_a_strong_tier_check
         "main-x",
         vec![
             ModelDescriptor::new("main-x", "x", "x")
-                .source(ModelSource::CurrentMainModel)
                 .capabilities([ModelCapability::Default])
                 .tiers([ModelTier::Balanced])
                 .release_rank(1),
             ModelDescriptor::new("balanced-checker", "x", "x")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Verification])
                 .tiers([ModelTier::Balanced])
                 .release_rank(10),
             ModelDescriptor::new("strong-checker", "x", "x")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Verification])
                 .tiers([ModelTier::Strong])
                 .release_rank(10),
@@ -2172,18 +2056,15 @@ fn a_guessed_tier_earns_less_than_a_declared_one_in_the_same_rung() {
         "main-anthropic",
         vec![
             ModelDescriptor::new("main-anthropic", "anthropic", "claude")
-                .source(ModelSource::CurrentMainModel)
                 .capabilities([ModelCapability::Default])
                 .tiers([ModelTier::Balanced])
                 .release_rank(1),
             ModelDescriptor::new("guessed-strong", "xai", "grok")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Strong])
                 .tiers_provenance(TiersProvenance::Fallback)
                 .release_rank(100),
             ModelDescriptor::new("declared-strong", "deepseek", "deepseek")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Strong])
                 .tiers_provenance(TiersProvenance::ProviderDeclared)
@@ -2210,18 +2091,15 @@ fn quota_cooldown_only_breaks_near_ties_never_an_evidence_gap() {
         "main-anthropic",
         vec![
             ModelDescriptor::new("main-anthropic", "anthropic", "claude")
-                .source(ModelSource::CurrentMainModel)
                 .capabilities([ModelCapability::Default])
                 .tiers([ModelTier::Balanced])
                 .release_rank(1),
             ModelDescriptor::new("other-coder", "xai", "grok")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Strong])
                 .tiers_provenance(TiersProvenance::ProviderDeclared)
                 .release_rank(50),
             ModelDescriptor::new("proven-coder", "deepseek", "deepseek")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Strong])
                 .tiers_provenance(TiersProvenance::ProviderDeclared)
@@ -2255,37 +2133,31 @@ fn parallel_lanes_spread_across_near_best_models() {
         "main-model",
         vec![
             ModelDescriptor::new("main-model", "anthropic", "claude")
-                .source(ModelSource::CurrentMainModel)
                 .capabilities([ModelCapability::Default])
                 .tiers([ModelTier::Balanced])
                 .release_rank(1),
             // seed 60 + rank 98 = 158.
             ModelDescriptor::new("coder-a", "openai", "gpt")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Strong])
                 .release_rank(98),
             // seed 60 + rank 100 = 160 — the lane-0 best.
             ModelDescriptor::new("coder-b", "anthropic", "claude")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Strong])
                 .release_rank(100),
             // Qwen has no Coding cold-start family seed: 0 + 80 = 80, gap 80
             // ≤ window — a comparable Strong coder that gets a sibling lane.
             ModelDescriptor::new("coder-qwen", "acme-litellm", "qwen")
-                .source(ModelSource::CustomProvider)
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Strong])
                 .release_rank(80),
             ModelDescriptor::new("too-weak-balanced", "local", "custom")
-                .source(ModelSource::CustomProvider)
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Balanced])
                 .release_rank(100),
             // 0 + 40 = 40, gap 120 > window — genuinely not near-best.
             ModelDescriptor::new("outside-window", "local", "custom")
-                .source(ModelSource::CustomProvider)
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Strong])
                 .release_rank(40),
@@ -2424,7 +2296,6 @@ fn cooldown_test_inventory() -> ModelInventory {
         "main-model",
         vec![
             ModelDescriptor::new("main-model", "local", "main")
-                .source(ModelSource::CurrentMainModel)
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Balanced])
                 .release_rank(1),
@@ -2432,12 +2303,10 @@ fn cooldown_test_inventory() -> ModelInventory {
             // that can distinguish them is inventory order (no cooldown) vs.
             // the cooldown penalty.
             ModelDescriptor::new("healthy-coder", "healthy-provider", "healthy")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Strong])
                 .release_rank(50),
             ModelDescriptor::new("cooled-coder", "cooled-provider", "cooled")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Strong])
                 .release_rank(50),
@@ -2593,12 +2462,10 @@ fn cooldown_never_hard_filters_the_only_qualifying_provider() {
         "main-model",
         vec![
             ModelDescriptor::new("main-model", "local", "main")
-                .source(ModelSource::CurrentMainModel)
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Balanced])
                 .release_rank(1),
             ModelDescriptor::new("only-coder", "only-provider", "only")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Strong])
                 .release_rank(50),
@@ -2657,12 +2524,10 @@ fn route_decision_carries_recommended_effort_for_a_deep_ultra_ceiling_pick() {
         "claude-sonnet-main",
         vec![
             ModelDescriptor::new("claude-sonnet-main", "anthropic", "claude")
-                .source(ModelSource::CurrentMainModel)
                 .capabilities([ModelCapability::Default])
                 .tiers([ModelTier::Balanced])
                 .release_rank(1),
             ModelDescriptor::new("gpt-5.6-sol", "openai", "gpt")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Analysis])
                 .tiers([ModelTier::Deep, ModelTier::Strong])
                 .effort_ceiling(EffortCeiling::Ultra)
@@ -2699,17 +2564,14 @@ fn coding_exploration_inventory() -> ModelInventory {
         "main-anthropic",
         vec![
             ModelDescriptor::new("main-anthropic", "anthropic", "claude")
-                .source(ModelSource::CurrentMainModel)
                 .capabilities([ModelCapability::Default])
                 .tiers([ModelTier::Balanced])
                 .release_rank(1),
             ModelDescriptor::new("incumbent-coder", "openai", "gpt")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Strong])
                 .release_rank(90),
             ModelDescriptor::new("challenger-coder", "anthropic", "claude")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Strong])
                 .release_rank(80),
@@ -2836,18 +2698,15 @@ fn exploration_survives_an_incumbent_with_full_feedback_and_the_family_prior() {
         "main-anthropic",
         vec![
             ModelDescriptor::new("main-anthropic", "anthropic", "claude")
-                .source(ModelSource::CurrentMainModel)
                 .capabilities([ModelCapability::Default])
                 .tiers([ModelTier::Balanced])
                 .release_rank(1),
             ModelDescriptor::new("incumbent-coder", "openai", "gpt")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Strong])
                 .tiers_provenance(TiersProvenance::ProviderDeclared)
                 .release_rank(50),
             ModelDescriptor::new("challenger-coder", "deepseek", "deepseek")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Strong])
                 .tiers_provenance(TiersProvenance::ProviderDeclared)
@@ -2985,7 +2844,6 @@ fn exploration_never_reaches_a_lower_selector_rung() {
         "main-anthropic",
         vec![
             ModelDescriptor::new("main-anthropic", "anthropic", "claude")
-                .source(ModelSource::CurrentMainModel)
                 .capabilities([ModelCapability::Default])
                 .tiers([ModelTier::Balanced])
                 .release_rank(1),
@@ -2993,7 +2851,6 @@ fn exploration_never_reaches_a_lower_selector_rung() {
             // the weakest possible in-rung score (deepseek has no Coding
             // specialty seed; release_rank 1).
             ModelDescriptor::new("weak-strong-tier", "deepseek", "deepseek")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Strong])
                 .release_rank(1),
@@ -3001,7 +2858,6 @@ fn exploration_never_reaches_a_lower_selector_rung() {
             // Coding specialty seed; release_rank 100) — deliberately more
             // attractive than the top-rung winner by every non-rung signal.
             ModelDescriptor::new("strong-balanced-tier", "openai", "gpt")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Balanced])
                 .release_rank(100),
@@ -3034,22 +2890,18 @@ fn exploration_rotates_deterministically_across_multiple_eligible_rivals() {
         "main-anthropic",
         vec![
             ModelDescriptor::new("main-anthropic", "anthropic", "claude")
-                .source(ModelSource::CurrentMainModel)
                 .capabilities([ModelCapability::Default])
                 .tiers([ModelTier::Balanced])
                 .release_rank(1),
             ModelDescriptor::new("incumbent-coder", "openai", "gpt")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Strong])
                 .release_rank(90),
             ModelDescriptor::new("rival-a", "anthropic", "claude")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Strong])
                 .release_rank(80),
             ModelDescriptor::new("rival-b", "anthropic", "claude")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Strong])
                 .release_rank(70),
@@ -3214,7 +3066,6 @@ fn top_tier_probe_inventory(main: &str) -> ModelInventory {
     ];
     let row = |id: &str, provider: &str, family: &str, tiers: [ModelTier; 2], provenance, ceiling, rank| {
         ModelDescriptor::new(id, provider, family)
-            .source(if id == main { ModelSource::CurrentMainModel } else { ModelSource::EnabledBuiltinProvider })
             .capabilities(caps)
             .tiers(tiers)
             .tiers_provenance(provenance)
@@ -3231,8 +3082,7 @@ fn top_tier_probe_inventory(main: &str) -> ModelInventory {
             row("gpt-6-astra", "openai", "astra", deep, P::ColdStartPrior, C::Ultra, 60),
             row("claude-haiku-4-5-20251001", "anthropic", "haiku", fast, P::ProviderDeclared, C::Xhigh, 45)
                 .list_price_micro_usd(1_000_000, 5_000_000),
-            row("deepseek-v4-pro", "deepseek", "deepseek", deep, P::Fallback, C::High, 40)
-                .source(ModelSource::CustomProvider),
+            row("deepseek-v4-pro", "deepseek", "deepseek", deep, P::Fallback, C::High, 40),
             row("gpt-5.6-sol", "openai", "sol", deep, P::ProviderDeclared, C::Ultra, 56)
                 .list_price_micro_usd(5_000_000, 30_000_000),
             row("gemini-3.8-flash", "google", "gemini", fast, P::Fallback, C::High, 38),
@@ -3319,7 +3169,6 @@ fn a_newly_discovered_flagship_takes_the_top_band_and_the_old_top_falls_to_secon
     let caps = [ModelCapability::Default, ModelCapability::Coding];
     let sol = || {
         ModelDescriptor::new("gpt-5.6-sol", "openai", "sol")
-            .source(ModelSource::EnabledBuiltinProvider)
             .capabilities(caps)
             .tiers([ModelTier::Deep, ModelTier::Strong])
             .tiers_provenance(TiersProvenance::ProviderDeclared)
@@ -3328,7 +3177,6 @@ fn a_newly_discovered_flagship_takes_the_top_band_and_the_old_top_falls_to_secon
     };
     let terra = || {
         ModelDescriptor::new("gpt-5.6-terra", "openai", "terra")
-            .source(ModelSource::CurrentMainModel)
             .capabilities(caps)
             .tiers([ModelTier::Balanced, ModelTier::Strong])
             .tiers_provenance(TiersProvenance::ProviderDeclared)
@@ -3356,7 +3204,6 @@ fn a_newly_discovered_flagship_takes_the_top_band_and_the_old_top_falls_to_secon
     assert_eq!(route_model(&large, &before).resolved_model, "gpt-5.6-terra");
 
     let astra = ModelDescriptor::new("gpt-6-astra", "openai", "astra")
-        .source(ModelSource::EnabledBuiltinProvider)
         .capabilities(caps)
         .tiers([ModelTier::Deep, ModelTier::Strong])
         .tiers_provenance(TiersProvenance::ColdStartPrior)
@@ -3444,11 +3291,9 @@ fn dynamic_deep_tier_pool_uses_a_guessed_deep_tier_only_when_nothing_better_is_c
         "gemini-3.8-flash",
         vec![
             ModelDescriptor::new("gemini-3.8-flash", "google", "gemini")
-                .source(ModelSource::CurrentMainModel)
                 .tiers([ModelTier::Fast, ModelTier::Balanced])
                 .release_rank(38),
             ModelDescriptor::new("gemini-3.1-pro-preview", "google", "gemini")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .tiers([ModelTier::Deep, ModelTier::Strong])
                 .tiers_provenance(TiersProvenance::Fallback)
                 .release_rank(31),
@@ -3458,7 +3303,6 @@ fn dynamic_deep_tier_pool_uses_a_guessed_deep_tier_only_when_nothing_better_is_c
     let none = ModelInventory::new(
         "gemini-3.8-flash",
         vec![ModelDescriptor::new("gemini-3.8-flash", "google", "gemini")
-            .source(ModelSource::CurrentMainModel)
             .tiers([ModelTier::Fast, ModelTier::Balanced])],
     );
     assert!(dynamic_deep_tier_models(&none).is_empty(), "no Deep model connected → empty, the caller falls back");
@@ -3470,10 +3314,8 @@ fn dynamic_deep_tier_pool_skips_retired_models() {
         "gpt-5.6-terra",
         vec![
             ModelDescriptor::new("gpt-5.6-terra", "openai", "terra")
-                .source(ModelSource::CurrentMainModel)
                 .tiers([ModelTier::Balanced, ModelTier::Strong]),
             ModelDescriptor::new("gpt-5-old-frontier", "openai", "gpt")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .tiers([ModelTier::Deep, ModelTier::Strong])
                 .tiers_provenance(TiersProvenance::ProviderDeclared)
                 .status(ModelStatus::Retired),
@@ -3491,7 +3333,6 @@ fn an_older_release_of_a_connected_lineage_is_superseded_and_never_implements() 
     let caps = [ModelCapability::Default, ModelCapability::Coding];
     let row = |id: &str, tiers: [ModelTier; 2], ceiling, rank| {
         ModelDescriptor::new(id, "anthropic", "claude")
-            .source(ModelSource::EnabledBuiltinProvider)
             .capabilities(caps)
             .tiers(tiers)
             .tiers_provenance(TiersProvenance::ProviderDeclared)
@@ -3551,7 +3392,6 @@ fn superseded_lineup(main: &str) -> ModelInventory {
     ];
     let row = |id: &str, tiers: [ModelTier; 2], rank| {
         ModelDescriptor::new(id, "p", id.split('-').next().unwrap_or(id))
-            .source(if id == main { ModelSource::CurrentMainModel } else { ModelSource::EnabledBuiltinProvider })
             .capabilities(caps)
             .tiers(tiers)
             .tiers_provenance(TiersProvenance::ProviderDeclared)
@@ -3616,11 +3456,10 @@ fn the_router_never_picks_a_superseded_release_by_itself() {
 }
 
 /// t-45961: what a person names runs as named. An older release written as
-/// the explicit model or as a role's pin is what launches, and a session the
-/// person runs on it stays on it — the router never moves a person's choice
-/// to the newest release (ZO, 10-11: pointing an old id's alias at its
-/// successor would have run a person's `claude-fable-5` as 5.1 without a
-/// word).
+/// the explicit model or as a role's pin is what launches — the router never
+/// moves a person's choice to the newest release (ZO, 10-11: pointing an old
+/// id's alias at its successor would have run a person's `claude-fable-5` as
+/// 5.1 without a word).
 #[test]
 fn a_superseded_release_the_person_names_runs_as_named() {
     let inventory = superseded_lineup("c-5");
@@ -3633,9 +3472,4 @@ fn a_superseded_release_the_person_names_runs_as_named() {
     pinned.override_rule = Some(RoleOverride::Pin("a-5".to_string()));
     let decision = route_model(&pinned, &inventory);
     assert_eq!((decision.resolved_model.as_str(), decision.source), ("a-5", RouteDecisionSource::Pinned));
-
-    let on_it = superseded_lineup("a-5");
-    let mut main_only = RouteRequest::new(RouteRole::Reviewer, "a-5");
-    main_only.mode = RouterMode::MainOnly;
-    assert_eq!(route_model(&main_only, &on_it).resolved_model, "a-5");
 }

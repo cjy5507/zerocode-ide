@@ -283,7 +283,7 @@ pub use model_router::{
     record_route_outcome,
     recommended_effort_for,
     route_model, route_model_fallback_candidates,
-    resolve_verdict_basis, route_outcome_log_path, summarize_decisions_by_kind,
+    route_outcome_log_path, summarize_decisions_by_kind,
     summarize_route_outcomes, summarize_route_outcomes_with_canonicalizer, verify_metrics,
     weakest_decision_kind, weighted_feedback_hint_for_route_key, AccuracyReport, AgentRouteStat,
     BuiltinSubagentProfile, CompletionStep, DecisionKind,
@@ -299,7 +299,7 @@ pub use model_router::{
     RouteOutputNeed, RouteOutcomeBucket, RouteOutcomeRecord, RouteOutcomeSummary,
     RoutePolicyContext, RouteRequest, RouteRole, RouteShapeKind, RouteSignalSource,
     RouteTaskComplexity, RouteTaskKind, RouteTaskRisk, RouteToolNeed, RouteVerificationNeed,
-    RouterMode, RoutingTarget, SmartPolicy, SubagentProfileId, SubagentProfileKind, TiersProvenance,
+    RoutingTarget, SmartPolicy, SubagentProfileId, SubagentProfileKind, TiersProvenance,
     REPOSITORY_PIN_NOT_APPLIED,
 };
 pub use memory::{

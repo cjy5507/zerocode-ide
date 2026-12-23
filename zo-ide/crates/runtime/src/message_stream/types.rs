@@ -377,7 +377,7 @@ pub enum WireModelSource {
     /// The provider shed the heavier tier; the turn continues on a lighter tier
     /// of the same provider.
     OverloadDemotion,
-    /// The confidence cascade escalated this turn to a stronger model.
+    /// The step governor moved this turn to another model of the same provider.
     Escalation,
 }
 

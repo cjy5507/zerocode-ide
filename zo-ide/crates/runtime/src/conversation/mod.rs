@@ -1228,25 +1228,14 @@ pub struct ConversationRuntime<C, T> {
     /// The category of the refusal that armed [`Self::refusal_dry_until`]:
     /// the pre-arm routes that category, and only a routed one arms it.
     refusal_dry_category: Option<String>,
-    /// Per-turn wire-model ESCALATION plumbed onto [`ApiRequest`] as
+    /// The rung the step governor moved this turn's requests to
+    /// (`step_effort.rs`, `apply_step_move`), plumbed onto [`ApiRequest`] as
     /// `model_override` (below the refusal fallback in precedence — a refusal
-    /// on the escalated model must still swap to the safe fallback). Installed
-    /// by the host at turn entry when the confidence cascade armed (the model
-    /// verbalized low confidence at the end of the previous turn) and a
-    /// same-provider Deep-tier model is routable; set-or-cleared every turn
-    /// entry, so it can never outlive the one escalated turn.
-    /// Same-provider only: this rides the bound client's
-    /// wire model id, it never swaps clients. See
-    /// [`Self::set_escalation_model_override`].
+    /// on the moved model must still swap to the safe fallback). Same-provider
+    /// only: this rides the bound client's wire model id, it never swaps
+    /// clients. Cleared where the next turn begins, see
+    /// [`Self::begin_turn_escalation`].
     escalation_model_override: Option<String>,
-    /// One-shot freshness latch for [`Self::escalation_model_override`]:
-    /// `set_escalation_model_override(Some)` arms it, and the FIRST turn
-    /// begin after that consumes it (the escalated turn). A later turn begin
-    /// without a fresh install clears the override instead — so a turn path
-    /// that never runs the installing host code (a slash-command render, a
-    /// queued-text turn on the same runtime) can never silently run on a
-    /// stale Deep model from a previous turn's escalation.
-    escalation_armed_fresh: bool,
     /// Cross-provider client the turn loop swaps to when the main model's
     /// subscription/quota window is exhausted — a `RateLimit` failure that
     /// survived the retry budget and would otherwise kill the turn. Carries the
@@ -1927,7 +1916,6 @@ where
             sent_to: None,
             refusal_dry_category: None,
             escalation_model_override: None,
-            escalation_armed_fresh: false,
             quota_fallback_client: None,
             refusal_fallback_client: None,
             active_cross_fallback: None,
@@ -2349,9 +2337,9 @@ where
         // is still inside a recorded quota-dry cooldown. See
         // [`Self::begin_turn_quota_fallback`].
         self.begin_turn_quota_fallback();
-        // Escalation freshness (sync mirror of the streaming turn entry):
-        // followup continuations run inside the escalated instruction, so
-        // they are exempt. See [`Self::begin_turn_escalation`].
+        // The step governor's move ended with its turn; a followup
+        // continuation runs inside the same instruction and keeps it. See
+        // [`Self::begin_turn_escalation`].
         self.begin_turn_escalation(is_continuation);
         // Refusal-dry sees the would-be wire model only after the ordinary
         // refusal reset and quota/escalation state have settled.

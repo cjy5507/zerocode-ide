@@ -706,10 +706,10 @@ where
             // installed and applies; `None` leaves the client's own effort.
             effort_step: self.effective_effort_step(),
             effort_ceiling: self.effective_effort_ceiling(),
-            // Per-turn wire-model override: the refusal fallback wins over a
-            // confidence-cascade escalation (a refusal on the escalated model
-            // must still swap to the safe fallback); `None` on an ordinary
-            // turn leaves the client's bound model in use.
+            // Per-turn wire-model override: the refusal fallback wins over the
+            // step governor's move (a refusal on the moved model must still
+            // swap to the safe fallback); `None` on an ordinary turn leaves
+            // the client's bound model in use.
             //
             // Suppressed entirely whenever this request will NOT dispatch on
             // the main bound client: a quota-fallback turn runs on a different

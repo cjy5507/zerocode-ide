@@ -929,9 +929,8 @@ where
     }
 
     /// Move the wire model through the runtime's own same-provider override
-    /// — set without the freshness latch, so the next turn's begin clears it
-    /// as it clears any override nobody freshly installed — and tell the
-    /// switch observer, as every other door does.
+    /// — which the next turn's begin clears — and tell the switch observer, as
+    /// every other door does.
     fn apply_step_move(&mut self, wire: Option<&str>, moved_to: Option<String>, return_home: bool) {
         if let Some(to) = moved_to {
             if let Some(from) = wire {

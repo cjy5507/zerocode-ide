@@ -744,16 +744,16 @@ fn the_same_words_with_a_picture_are_asked() {
 }
 
 /// The same words on another road are another attempt, and the decline that
-/// stood does not stop it: an escalation the host installed for the turn,
+/// stood does not stop it: a rung the step governor moved the last turn to,
 /// another model (`/model`) and a fresh session (`/new`) are each asked, as
 /// before.
 #[test]
 fn a_decline_that_stood_does_not_stop_the_same_words_on_another_road() {
     let roads: [(&str, Road); 3] = [
-        ("an escalation installed for the turn", |runtime| {
-            runtime.set_escalation_model_override(Some("claude-opus-5".to_string()));
+        ("a rung the step governor moved to", |runtime| {
+            runtime.escalation_model_override = Some("claude-opus-5".to_string());
             let (ended, _) = turn(runtime, WORDS, Vec::new());
-            ended.expect("the escalated turn ends cleanly").iterations
+            ended.expect("the turn ends cleanly").iterations
         }),
         ("another model", |runtime| {
             runtime.set_context_model("claude-opus-5");
@@ -1359,14 +1359,14 @@ mod hook_contract {
     type Route = (&'static str, fn(&mut Runtime));
 
     /// A route armed for the turn takes it elsewhere, to another classifier:
-    /// after a decline stood, the same words are asked on every loop with an
-    /// escalation installed, a quota cooldown armed or a refusal cooldown
-    /// armed, each its own case.
+    /// after a decline stood, the same words are asked on every loop with a
+    /// step governor's move standing, a quota cooldown armed or a refusal
+    /// cooldown armed, each its own case.
     #[test]
     fn a_routing_change_after_a_decline_that_stood_asks_the_same_words() {
         let routes: [Route; 3] = [
-            ("an escalation installed", |runtime| {
-                runtime.set_escalation_model_override(Some("claude-opus-5".to_string()));
+            ("a step governor's move standing", |runtime| {
+                runtime.escalation_model_override = Some("claude-opus-5".to_string());
             }),
             ("a quota cooldown armed", |runtime| {
                 runtime.quota_dry_until = Some(Instant::now() + Duration::from_secs(60));

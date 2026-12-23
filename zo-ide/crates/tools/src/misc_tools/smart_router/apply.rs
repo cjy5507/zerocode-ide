@@ -388,9 +388,7 @@ pub(crate) fn route_source_label(source: RouteDecisionSource) -> &'static str {
         RouteDecisionSource::Pinned | RouteDecisionSource::ManualSelector => "pin",
         RouteDecisionSource::AutoSelector => "auto",
         RouteDecisionSource::Exploration => "exploration",
-        RouteDecisionSource::MainOnly
-        | RouteDecisionSource::MainModelFallback
-        | RouteDecisionSource::FallbackDisabled => "fallback",
+        RouteDecisionSource::MainModelFallback => "fallback",
     }
 }
 

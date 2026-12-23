@@ -25,7 +25,7 @@ mod tests;
 
 pub use attempt::{spawn_attempt_key, turn_attempt_key};
 pub use inventory::{
-    ListPrice, ModelDescriptor, ModelInventory, ModelSource, UsableModelInventory, MICRO_USD_PER_USD, RELEASE_RANKS_PER_MAJOR,
+    ListPrice, ModelDescriptor, ModelInventory, UsableModelInventory, MICRO_USD_PER_USD, RELEASE_RANKS_PER_MAJOR,
 };
 pub use tiering::{classify_model_tiers, stronger_by_class_or_price, ImplRung, ModelBand, ModelTierAssignment};
 pub use accuracy::{
@@ -44,7 +44,7 @@ pub use decision::{
 };
 pub use outcome::{
     is_terminal_outcome_status, read_route_outcomes,
-    record_route_outcome, resolve_verdict_basis, route_outcome_log_path,
+    record_route_outcome, route_outcome_log_path,
     summarize_decisions_by_kind, summarize_route_outcomes,
     summarize_route_outcomes_with_canonicalizer, verify_metrics, weakest_decision_kind,
     weighted_feedback_hint_for_route_key, DecisionKind, DecisionOutcomeStat,
@@ -60,7 +60,7 @@ pub use policy::{
     route_model, route_model_fallback_candidates, EffortCeiling, FreshnessPolicy, LaneRouteMetadata, ModelCapability, ModelStatus,
     ModelTier, RouteAudit, RouteAutoClassifierMode, RouteConfidence, RouteContextNeed,
     RouteDecision, RouteDecisionSource, RouteDiversityNeed, RouteFeedbackHint,
-    RouteOutputNeed, RoutePolicyContext, RouteRequest, RouterMode, RouteShapeKind,
+    RouteOutputNeed, RoutePolicyContext, RouteRequest, RouteShapeKind,
     RouteSignalSource, RouteTaskComplexity, RouteTaskKind, RouteTaskRisk, RouteToolNeed,
     RouteVerificationNeed, SmartPolicy, TiersProvenance, REPOSITORY_PIN_NOT_APPLIED,
 };

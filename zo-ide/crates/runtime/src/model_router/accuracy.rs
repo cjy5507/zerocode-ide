@@ -41,7 +41,7 @@ pub struct AccuracyReport {
     /// A caught defect is what triggers a repair round (the workflow loop's
     /// fixer, the verify-by-default retry, or a person), so the verify catch IS
     /// the rework signal; a separate rework record would count the same run
-    /// twice. The record's `reworked` flag stays reserved for an explicit mark.
+    /// twice.
     pub rework_rate: Option<f64>,
     /// Verify decisions that caught a defect / all verify decisions.
     pub verify_catch_rate: Option<f64>,
@@ -153,9 +153,9 @@ mod tests {
             RouteOutcomeRecord::new("main", "turn", "m", "failed")
                 .with_decision(DecisionKind::Verify)
                 .with_verdict_basis(VerdictBasis::Model),
-            // fold: 2 completed (one carries the reserved reworked mark) -> fold 2/9,
+            // fold: 2 completed -> fold 2/9,
             // and NOT two first-try successes: a folded lane produced nothing.
-            dec("fold", "completed", DecisionKind::Fold).with_reworked(true),
+            dec("fold", "completed", DecisionKind::Fold),
             dec("fold", "completed", DecisionKind::Fold),
         ];
 
@@ -164,7 +164,7 @@ mod tests {
         assert_eq!(report.total_decisions, 9);
         // work decisions only: completed = 3+2 = 5, decisive = 7 -> 5/7
         assert!((report.first_try_success.unwrap() - 5.0 / 7.0).abs() < 1e-9);
-        // rework = verify catches 1 / completed work 5 (the reserved reworked mark is not counted)
+        // rework = verify catches 1 / completed work 5
         assert!((report.rework_rate.unwrap() - 1.0 / 5.0).abs() < 1e-9);
         // verify caught 1 / 3 verify
         assert!((report.verify_catch_rate.unwrap() - 1.0 / 3.0).abs() < 1e-9);

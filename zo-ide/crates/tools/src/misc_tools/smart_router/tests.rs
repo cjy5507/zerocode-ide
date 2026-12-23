@@ -1243,7 +1243,6 @@
     /// provider its id names — enough for the refusal-fallback resolver, which
     /// only asks whether a candidate id is present.
     fn inventory_of(main: &str, ids: &[&str]) -> runtime::ModelInventory {
-        use runtime::model_router::ModelSource;
         use runtime::{ModelDescriptor, ModelInventory};
         let provider_key = |id: &str| match api::detect_provider_kind(id) {
             api::ProviderKind::Anthropic => "anthropic",
@@ -1256,7 +1255,6 @@
             .iter()
             .map(|id| {
                 ModelDescriptor::new((*id).to_string(), provider_key(id), "family")
-                    .source(ModelSource::EnabledBuiltinProvider)
             })
             .collect();
         ModelInventory::new(main, models)

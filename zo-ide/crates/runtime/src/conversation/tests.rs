@@ -21189,13 +21189,18 @@ fn wire_model_names_the_decision_behind_the_request_model() {
     );
     assert_eq!(runtime.effective_request_model(), Some("gpt-5.6-sol"));
 
-    // A confidence-cascade escalation on a fresh turn names itself.
+    // A rung the step governor moved to names itself, and ends with its turn.
     let mut escalated = refusal_dry_test_runtime("claude-sonnet-5");
-    escalated.set_escalation_model_override(Some("claude-opus-5".to_string()));
     begin_public_refusal_test_turn(&mut escalated, "hard one");
+    escalated.escalation_model_override = Some("claude-opus-5".to_string());
     assert_eq!(
         escalated.wire_model(),
         Some(("claude-opus-5", WireModelSource::Escalation))
+    );
+    begin_public_refusal_test_turn(&mut escalated, "the next one");
+    assert_eq!(
+        escalated.wire_model(),
+        Some(("claude-sonnet-5", WireModelSource::Session))
     );
 
     // Two consecutive refusals park the session: the pre-armed turn is a cooldown, not a retry.

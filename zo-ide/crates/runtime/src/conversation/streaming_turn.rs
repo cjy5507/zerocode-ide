@@ -906,9 +906,8 @@ where
         // is still inside a recorded quota-dry cooldown. See
         // [`Self::begin_turn_quota_fallback`].
         self.begin_turn_quota_fallback();
-        // Escalation freshness: keep a freshly-installed confidence-cascade
-        // escalation for THIS turn, drop a stale one from a prior turn.
-        // See [`Self::begin_turn_escalation`].
+        // The step governor's move ended with its turn. See
+        // [`Self::begin_turn_escalation`].
         self.begin_turn_escalation(false);
         // Refusal-dry sees the would-be wire model only after the ordinary
         // refusal reset and quota/escalation state have settled.

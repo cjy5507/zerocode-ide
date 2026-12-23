@@ -7,40 +7,16 @@ use runtime::AsyncApiClient;
 use super::BuiltRuntime;
 use crate::cli_args::AllowedToolSet;
 
-struct SmartTurnRouting {
-    quota_fallback_model: Option<String>,
-    refusal_fallback_model: Option<String>,
-    classifier_fallback: runtime::ClassifierFallback,
-    quota_wait_band: Duration,
-    escalation_model_override: Option<String>,
-}
-
-impl SmartTurnRouting {
-    fn for_turn(routing: tools::SmartTurnRouting) -> Self {
-        Self {
-            quota_fallback_model: routing.quota_fallback_model,
-            refusal_fallback_model: routing.refusal_fallback_model,
-            classifier_fallback: routing.classifier_fallback,
-            quota_wait_band: routing.quota_wait_band,
-            // PlainSession has no confidence-cascade state. Refresh this
-            // set-or-clear slot so a reused runtime cannot carry an override
-            // installed by another host path.
-            escalation_model_override: None,
-        }
-    }
-}
-
 struct SmartTurnWiring {
     quota_fallback_client: Option<(Arc<dyn AsyncApiClient>, String)>,
     refusal_fallback_client: Option<(Arc<dyn AsyncApiClient>, String)>,
     classifier_fallback: runtime::ClassifierFallback,
     quota_wait_band: Duration,
-    escalation_model_override: Option<String>,
 }
 
 impl SmartTurnWiring {
     fn resolve(
-        routing: SmartTurnRouting,
+        routing: tools::SmartTurnRouting,
         mut client_for: impl FnMut(&str) -> Option<Arc<dyn AsyncApiClient>>,
     ) -> Self {
         let quota_fallback_client = routing
@@ -54,7 +30,6 @@ impl SmartTurnWiring {
             refusal_fallback_client,
             classifier_fallback: routing.classifier_fallback,
             quota_wait_band: routing.quota_wait_band,
-            escalation_model_override: routing.escalation_model_override,
         }
     }
 
@@ -67,7 +42,6 @@ impl SmartTurnWiring {
         target.set_refusal_fallback_client(self.refusal_fallback_client);
         target.set_classifier_fallback(self.classifier_fallback);
         target.set_quota_wait_band(self.quota_wait_band);
-        target.set_escalation_model_override(self.escalation_model_override);
     }
 }
 
@@ -146,7 +120,7 @@ pub(crate) fn install_smart_turn(
         turn_effort,
         route_fact.clone(),
     );
-    let wiring = SmartTurnWiring::resolve(SmartTurnRouting::for_turn(routing), |model| {
+    let wiring = SmartTurnWiring::resolve(routing, |model| {
         super::runtime_builder::build_smart_live_client(
             runtime,
             session_id,
@@ -361,14 +335,13 @@ mod tests {
     /// the same provider's band above it, and another provider's top model.
     #[test]
     fn rung_neighbours_read_the_inventorys_bands_and_never_name_a_model() {
-        use runtime::model_router::{EffortCeiling, ModelSource, TiersProvenance};
+        use runtime::model_router::{EffortCeiling, TiersProvenance};
         use runtime::{ModelCapability, ModelDescriptor, ModelInventory, ModelTier};
         let deep = [ModelTier::Deep, ModelTier::Strong];
         let strong = [ModelTier::Balanced, ModelTier::Strong];
         let coding = [ModelCapability::Default, ModelCapability::ToolUse, ModelCapability::Coding];
         let model = |id: &str, provider: &str, family: &str, tiers: &[ModelTier], ceiling, rank| {
             ModelDescriptor::new(id, provider, family)
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities(coding)
                 .tiers(tiers.iter().copied())
                 .tiers_provenance(TiersProvenance::ProviderDeclared)
@@ -397,17 +370,17 @@ mod tests {
         assert_eq!(rung_neighbours(&inventory, "nobody"), (None, None));
     }
 
-    fn routing() -> SmartTurnRouting {
-        SmartTurnRouting::for_turn(tools::SmartTurnRouting {
+    fn routing() -> tools::SmartTurnRouting {
+        tools::SmartTurnRouting {
             quota_fallback_model: Some("openai-latest".to_string()),
             refusal_fallback_model: Some("google-latest".to_string()),
             classifier_fallback: runtime::ClassifierFallback::Auto,
             quota_wait_band: Duration::from_secs(7 * 60),
-        })
+        }
     }
 
     fn install(
-        routing: SmartTurnRouting,
+        routing: tools::SmartTurnRouting,
     ) -> runtime::ConversationRuntime<StubSyncClient, runtime::StaticToolExecutor> {
         let wiring =
             SmartTurnWiring::resolve(routing, |_| Some(Arc::new(StubAsyncClient)));
@@ -441,17 +414,5 @@ mod tests {
         let runtime = install(routing());
 
         assert_eq!(runtime.quota_wait_band(), Duration::from_secs(7 * 60));
-    }
-
-    #[test]
-    fn escalation_setting_injects_model_override() {
-        let mut routing = routing();
-        routing.escalation_model_override = Some("claude-fable-5".to_string());
-        let runtime = install(routing);
-
-        assert_eq!(
-            runtime.escalation_model_override(),
-            Some("claude-fable-5")
-        );
     }
 }

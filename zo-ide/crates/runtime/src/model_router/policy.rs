@@ -4,9 +4,6 @@ use super::selector::{select_model, RoleOverride, RoleSelector};
 use super::target::{RouteRole, RoutingTarget};
 use super::tiering::{ImplRung, ModelBand};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RouterMode { MainOnly, Manual, Auto }
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FreshnessPolicy { Latest, #[default] LatestStable }
 
@@ -274,15 +271,6 @@ impl RouteAutoClassifierMode {
         }
     }
 
-    #[must_use]
-    pub fn status_label(self) -> &'static str {
-        match self {
-            Self::Off => "off (deterministic fallback active)",
-            Self::Deterministic => "deterministic",
-            Self::Assisted => "assisted (provider-free deterministic)",
-            Self::Probed => "probed (model self-assessment fused over deterministic)",
-        }
-    }
 }
 
 /// `smart.policy` — the execution-contract flavor Smart routing runs under.
@@ -671,8 +659,6 @@ pub struct RouteRequest {
     pub target: RoutingTarget,
     pub main_model: String,
     pub explicit_model: Option<String>,
-    pub mode: RouterMode,
-    pub allow_fallback: bool,
     pub override_rule: Option<RoleOverride>,
     /// `override_rule` was said by a repository's committed settings and
     /// not by the person. A pin or a selector of the person's own may step
@@ -690,8 +676,6 @@ impl RouteRequest {
             target: RoutingTarget::RoleFallback(role),
             main_model: main_model.into(),
             explicit_model: None,
-            mode: RouterMode::Auto,
-            allow_fallback: true,
             override_rule: None,
             repository_override: false,
             context: RoutePolicyContext::default(),
@@ -705,8 +689,6 @@ impl RouteRequest {
             target,
             main_model: main_model.into(),
             explicit_model: None,
-            mode: RouterMode::Auto,
-            allow_fallback: true,
             override_rule: None,
             repository_override: false,
             context: RoutePolicyContext::default(),
@@ -726,7 +708,6 @@ impl RouteRequest {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RouteDecisionSource {
     Explicit,
-    MainOnly,
     Pinned,
     ManualSelector,
     AutoSelector,
@@ -740,7 +721,6 @@ pub enum RouteDecisionSource {
     /// from a deliberate cold-start sampling pick.
     Exploration,
     MainModelFallback,
-    FallbackDisabled,
 }
 
 /// The guardrail tag a route's audit carries where a repository's committed
@@ -786,32 +766,20 @@ pub fn route_model(request: &RouteRequest, inventory: &ModelInventory) -> RouteD
         return main_decision(request, inventory, RouteDecisionSource::MainModelFallback, "explicit model is outside usable inventory");
     }
 
-    if request.mode == RouterMode::MainOnly {
-        return main_decision(request, inventory, RouteDecisionSource::MainOnly, "router mainOnly mode");
-    }
-
     match standing_override(request, inventory) {
-        Some(RoleOverride::Pin(model)) if !model.is_empty() => {
-            if model_allowed(model, request, inventory) {
-                // A pin may point outside `smart.providerAllowlist` — the
-                // allowlist prefilters only the auto pool and a pin is
-                // explicit user intent, so it still wins. But never silently:
-                // name the escape in the reason (and the audit guardrails).
-                let reason = if pin_escapes_provider_allowlist(model, request, inventory) {
-                    "role exact pin (provider outside smart.providerAllowlist)"
-                } else {
-                    "role exact pin"
-                };
-                return decision(request, inventory, model.clone(), RouteDecisionSource::Pinned, reason);
-            }
-            if !request.allow_fallback {
-                return main_decision(
-                    request,
-                    inventory,
-                    RouteDecisionSource::FallbackDisabled,
-                    "pinned model is outside usable inventory and fallback disabled",
-                );
-            }
+        Some(RoleOverride::Pin(model))
+            if !model.is_empty() && model_allowed(model, request, inventory) =>
+        {
+            // A pin may point outside `smart.providerAllowlist` — the
+            // allowlist prefilters only the auto pool and a pin is
+            // explicit user intent, so it still wins. But never silently:
+            // name the escape in the reason (and the audit guardrails).
+            let reason = if pin_escapes_provider_allowlist(model, request, inventory) {
+                "role exact pin (provider outside smart.providerAllowlist)"
+            } else {
+                "role exact pin"
+            };
+            return decision(request, inventory, model.clone(), RouteDecisionSource::Pinned, reason);
         }
         Some(RoleOverride::Family(selector)) => {
             if let Some(model) = select_model(selector, inventory, |model| {
@@ -825,53 +793,35 @@ pub fn route_model(request: &RouteRequest, inventory: &ModelInventory) -> RouteD
                     "role family selector",
                 );
             }
-            if !request.allow_fallback {
-                return main_decision(
-                    request,
-                    inventory,
-                    RouteDecisionSource::FallbackDisabled,
-                    "manual selector unavailable and fallback disabled",
-                );
-            }
         }
         Some(RoleOverride::Auto | RoleOverride::Pin(_)) | None => {}
     }
 
-    if request.mode == RouterMode::Auto {
-        let selection = select_auto_model_with_quota_note(request, inventory);
-        if let Some(model) = selection.winner {
-            // Exploration first: a rotation slot overrides the normal winner
-            // outright, so the pick is a sampling event regardless of how the
-            // model it landed on qualifies for the rung.
-            let source = if selection.exploration_fired {
-                RouteDecisionSource::Exploration
-            } else {
-                RouteDecisionSource::AutoSelector
-            };
-            let mut extra_guardrails: Vec<&str> = Vec::new();
-            if selection.quota_degraded {
-                extra_guardrails.push("quota-degraded");
-            }
-            if selection.exploration_fired {
-                extra_guardrails.push("exploration");
-            }
-            return decision_with_note(
-                request,
-                inventory,
-                model.id().to_string(),
-                source,
-                auto_reason(request),
-                &extra_guardrails,
-            );
+    let selection = select_auto_model_with_quota_note(request, inventory);
+    if let Some(model) = selection.winner {
+        // Exploration first: a rotation slot overrides the normal winner
+        // outright, so the pick is a sampling event regardless of how the
+        // model it landed on qualifies for the rung.
+        let source = if selection.exploration_fired {
+            RouteDecisionSource::Exploration
+        } else {
+            RouteDecisionSource::AutoSelector
+        };
+        let mut extra_guardrails: Vec<&str> = Vec::new();
+        if selection.quota_degraded {
+            extra_guardrails.push("quota-degraded");
         }
-        if !request.allow_fallback {
-            return main_decision(
-                request,
-                inventory,
-                RouteDecisionSource::FallbackDisabled,
-                "auto selector unavailable and fallback disabled",
-            );
+        if selection.exploration_fired {
+            extra_guardrails.push("exploration");
         }
+        return decision_with_note(
+            request,
+            inventory,
+            model.id().to_string(),
+            source,
+            auto_reason(request),
+            &extra_guardrails,
+        );
     }
 
     main_decision(request, inventory, RouteDecisionSource::MainModelFallback, "main model fallback")
@@ -913,7 +863,7 @@ pub fn route_model_fallback_candidates(
     selected_model: &str,
     limit: usize,
 ) -> Vec<String> {
-    if limit == 0 || request.mode == RouterMode::MainOnly {
+    if limit == 0 {
         return Vec::new();
     }
 
@@ -972,13 +922,7 @@ fn ranked_route_candidates<'a>(
                     && inside_a_repositorys_bound(candidate.model, request)
             })
             .collect(),
-        Some(RoleOverride::Auto) | None => {
-            if request.mode == RouterMode::Auto {
-                ranked_auto_candidates(request, inventory)
-            } else {
-                Vec::new()
-            }
-        }
+        Some(RoleOverride::Auto) | None => ranked_auto_candidates(request, inventory),
     };
     ranked.sort_by(|left, right| {
         right

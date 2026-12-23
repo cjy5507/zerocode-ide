@@ -623,42 +623,13 @@ where
         self.quota_fallback_client.as_ref().map(|(_, model)| model.as_str())
     }
 
-    /// Install (or clear) the per-turn confidence-cascade model escalation:
-    /// the wire model this turn's requests run on instead of the session
-    /// model. Host-managed set-or-clear at every turn entry (mirrors
-    /// [`Self::set_quota_fallback_client`]) so an escalation is scoped to
-    /// exactly the one armed turn. Same-provider only — this changes the wire
-    /// model id on the bound client, never the client itself; the host
-    /// resolver enforces the provider match.
-    pub fn set_escalation_model_override(&mut self, model: Option<String>) {
-        self.escalation_model_override = model.filter(|model| !model.trim().is_empty());
-        // Freshness latch: the NEXT turn begin consumes this install; any
-        // later begin without a fresh install clears the override (see the
-        // field doc on `escalation_armed_fresh`).
-        self.escalation_armed_fresh = self.escalation_model_override.is_some();
-    }
-
-    /// The per-turn wire-model escalation currently installed by the host.
-    #[must_use]
-    pub fn escalation_model_override(&self) -> Option<&str> {
-        self.escalation_model_override.as_deref()
-    }
-
-    /// Escalation freshness at a turn begin (see `escalation_armed_fresh`):
-    /// the first PUBLIC turn begin after the host installed an escalation
-    /// keeps it — that IS the escalated turn; any later public begin without
-    /// a fresh install drops the stale override, so a slash-command or
-    /// queued-text turn on the same runtime never silently runs on a
-    /// previous turn's Deep model. A Stop-hook continuation is exempt: it
-    /// runs INSIDE the escalated turn (unlike the per-leg refusal reset,
-    /// which deliberately gives each leg its own fallback budget).
+    /// A turn starts on the session's model: the rung the step governor moved
+    /// an earlier turn to (`step_effort.rs`, `apply_step_move`) ended with that
+    /// turn. A Stop-hook continuation is a leg of the same turn and keeps it
+    /// (unlike the per-leg refusal reset, which deliberately gives each leg
+    /// its own fallback budget).
     pub(super) fn begin_turn_escalation(&mut self, continuation: bool) {
-        if continuation {
-            return;
-        }
-        if self.escalation_armed_fresh {
-            self.escalation_armed_fresh = false;
-        } else {
+        if !continuation {
             self.escalation_model_override = None;
         }
     }

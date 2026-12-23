@@ -3,21 +3,12 @@ use std::collections::BTreeSet;
 use super::policy::{EffortCeiling, ModelCapability, ModelStatus, ModelTier, TiersProvenance};
 use super::tiering::{ImplRung, ModelBand};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum ModelSource {
-    CurrentMainModel,
-    EnabledBuiltinProvider,
-    CustomProvider,
-    LocalProvider,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelDescriptor {
     id: String,
     provider: String,
     family: String,
     class: Option<String>,
-    source: ModelSource,
     capabilities: BTreeSet<ModelCapability>,
     tiers: BTreeSet<ModelTier>,
     status: ModelStatus,
@@ -57,7 +48,6 @@ impl ModelDescriptor {
             provider: provider.into(),
             family: family.into(),
             class: None,
-            source: ModelSource::CustomProvider,
             capabilities: BTreeSet::new(),
             tiers: BTreeSet::new(),
             status: ModelStatus::Stable,
@@ -74,12 +64,6 @@ impl ModelDescriptor {
     #[must_use]
     pub fn class(mut self, class: impl Into<String>) -> Self {
         self.class = Some(class.into());
-        self
-    }
-
-    #[must_use]
-    pub fn source(mut self, source: ModelSource) -> Self {
-        self.source = source;
         self
     }
 
@@ -141,12 +125,6 @@ impl ModelDescriptor {
 
     #[must_use]
     pub fn family(&self) -> &str { &self.family }
-
-    #[must_use]
-    pub fn class_label(&self) -> Option<&str> { self.class.as_deref() }
-
-    #[must_use]
-    pub fn source_value(&self) -> ModelSource { self.source }
 
     #[must_use]
     pub fn status_value(&self) -> ModelStatus { self.status }
@@ -228,7 +206,6 @@ fn inherit_known_family_descriptor(main_model: &str, known: &[ModelDescriptor]) 
         provider: best.provider.clone(),
         family: best.family.clone(),
         class: best.class.clone(),
-        source: best.source,
         capabilities: best.capabilities.clone(),
         tiers: best.tiers.clone(),
         status: best.status,
@@ -264,7 +241,7 @@ impl UsableModelInventory {
             let fallback = inherit_known_family_descriptor(&main_model, &deduped).unwrap_or_else(|| {
                 ModelDescriptor::new(main_model, "unknown", "custom")
             });
-            deduped.push(fallback.source(ModelSource::CurrentMainModel));
+            deduped.push(fallback);
         }
         // One classification per inventory: every selector and gate reads the
         // same bands and rungs.

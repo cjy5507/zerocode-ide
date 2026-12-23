@@ -7,7 +7,7 @@
 use api::ProviderKind;
 
 use crate::model_router::{
-    EffortCeiling, ModelCapability, ModelDescriptor, ModelInventory, ModelSource, ModelStatus, ModelTier,
+    EffortCeiling, ModelCapability, ModelDescriptor, ModelInventory, ModelStatus, ModelTier,
     TiersProvenance,
 };
 
@@ -115,7 +115,6 @@ fn descriptor_for(id: &str, kind: ProviderKind) -> ModelDescriptor {
     let class = class_for_model(id);
     let (tiers, tiers_provenance) = tiers_for_model(id);
     let mut descriptor = ModelDescriptor::new(id, provider, family)
-        .source(ModelSource::EnabledBuiltinProvider)
         .class(class)
         .capabilities(capabilities_for_model(id))
         .tiers(tiers)
@@ -131,7 +130,6 @@ fn descriptor_for(id: &str, kind: ProviderKind) -> ModelDescriptor {
     }
     if id == "ollama" {
         descriptor = descriptor
-            .source(ModelSource::LocalProvider)
             .capabilities([ModelCapability::ToolUse]);
     }
     descriptor
@@ -141,7 +139,6 @@ fn descriptor_for_custom_model(provider: &str, id: &str) -> ModelDescriptor {
     let family = custom_family_for_model(provider, id);
     let (tiers, tiers_provenance) = custom_tiers_for_model(id);
     let mut descriptor = ModelDescriptor::new(id.to_string(), provider.to_string(), family)
-        .source(ModelSource::CustomProvider)
         .class(class_for_model(id))
         .capabilities(custom_capabilities_for_model(id))
         .tiers(tiers)
@@ -213,9 +210,9 @@ fn family_for_model(id: &str) -> &'static str {
 /// Deliberately left untouched by the Phase 8 provider-declared-class work:
 /// this string is a different axis from [`api::ModelClass`] (frontier/
 /// balanced/fast lineup POSITIONING, consumed by `tiers_for_model` via
-/// [`declared_tiers_for_model`]) — e.g. `claude-fable-5` gets `class_label()
-/// == "fable"` here regardless of whether its declared positioning is
-/// frontier or something else. Merging the two would conflate "which model
+/// [`declared_tiers_for_model`]) — e.g. `claude-fable-5` is `"fable"` here
+/// regardless of whether its declared positioning is frontier or something
+/// else. Merging the two would conflate "which model
 /// family/flavor is this" with "where did the provider rank it," which are
 /// orthogonal questions.
 fn class_for_model(id: &str) -> &'static str {

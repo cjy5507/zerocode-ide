@@ -559,11 +559,10 @@ mod tests {
     /// person's own endpoint with one model. `beta-top` is the newest, so it
     /// leads the connected top tier.
     fn inventory(main: &str) -> runtime::ModelInventory {
-        use runtime::model_router::{ModelSource, TiersProvenance};
+        use runtime::model_router::TiersProvenance;
         use runtime::{ModelDescriptor, ModelInventory, ModelTier};
         let model = |id: &str, provider: &str, tiers: [ModelTier; 2], rank: u32| {
             ModelDescriptor::new(id, provider, "family")
-                .source(if id == main { ModelSource::CurrentMainModel } else { ModelSource::EnabledBuiltinProvider })
                 .tiers(tiers)
                 .tiers_provenance(TiersProvenance::ProviderDeclared)
                 .release_rank(rank)

@@ -194,19 +194,6 @@ impl VerdictBasis {
     }
 }
 
-/// The single rule that decides a verdict's basis: a verdict backed by an
-/// objective signal is [`VerdictBasis::Objective`], otherwise
-/// [`VerdictBasis::Model`]. A pure seam so a future objective-verdict recorder
-/// and the existing model-judgement recorders name the basis the same way.
-#[must_use]
-pub fn resolve_verdict_basis(objective_backed: bool) -> VerdictBasis {
-    if objective_backed {
-        VerdictBasis::Objective
-    } else {
-        VerdictBasis::Model
-    }
-}
-
 /// WHO a failed verify verdict is about. A validator normally judges the
 /// WORK; but when the validator's own output is unusable, the engine records
 /// a failed verdict against the validator itself (attribution's `Invalid`
@@ -264,15 +251,6 @@ pub struct RouteOutcomeRecord {
     /// finished" only ever stood in for the question the verdict answers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signal: Option<String>,
-    /// The verification model that judged this record's `selected_model`, for a
-    /// `signal:"verdict"` pair-attribution record: `(selected_model =
-    /// implementation model, verifier_model = the model that cross-checked it)`.
-    /// Only rows of older versions carry it, from a main turn a cross-model
-    /// verifier judged. Recorded for provenance/`/smart doctor` only — no
-    /// scorer learns from the pair key yet. Optional + serde-default so pre-v2
-    /// lines still deserialize (see `route_outcome_v2_schema_parses_pre_v2_live_records`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub verifier_model: Option<String>,
     // --- P3 schema v2: all OPTIONAL, serde-default so every pre-v2 record on
     // disk (see the `route_outcome_v2_schema_parses_pre_v2_live_records` test,
     // built from real captured lines) still deserializes with `None`/`0`.
@@ -325,33 +303,16 @@ pub struct RouteOutcomeRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub probe_confidence: Option<String>,
     // --- P1 decision-surface (orchestration-accuracy roadmap): which KIND of
-    // orchestration decision this record is evidence for, plus two outcome
-    // refinements the accuracy dashboard reads. All OPTIONAL + serde-default,
-    // so every pre-existing record parses (a `None` decision reads as
-    // `DecisionKind::Model`, the historical default — see `decision_kind`).
+    // orchestration decision this record is evidence for. OPTIONAL +
+    // serde-default, so every pre-existing record parses (a `None` decision
+    // reads as `DecisionKind::Model`, the historical default — see
+    // `decision_kind`).
     /// The orchestration decision this outcome judges: one of
     /// [`DecisionKind`]'s canonical labels. Absent on model-selection records
     /// written before this axis existed (they ARE model decisions), so `None`
     /// == `DecisionKind::Model`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision: Option<String>,
-    /// Fan-out width for a `decompose` decision (how many lanes it split into).
-    /// Meaningful only when `decision == "decompose"`; `None` everywhere else.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub decision_width: Option<u32>,
-    /// An EXPLICIT rework mark (a person or an external tool saying "this run's
-    /// work had to be redone"). Reserved: no recorder writes it yet, and the
-    /// accuracy report's rework rate reads verify catches instead — the catch
-    /// is what triggers a repair round, so a second record for the same run
-    /// would count it twice. Per-kind tallies still surface the mark.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reworked: Option<bool>,
-    /// A human redirected this decision (steered the plan, swapped the model,
-    /// cancelled a fan-out) — an intervention, not an autonomous outcome. A
-    /// later phase keeps it out of the autonomous-accuracy numerator; absent
-    /// when the decision ran autonomously to its outcome.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub intervened: Option<bool>,
     /// What settled a `verify` decision's verdict — a [`VerdictBasis`] label
     /// (`objective`/`model`). Absent on non-verify records and on verify
     /// records written before this axis; a `None` on a verify record reads as
@@ -422,7 +383,6 @@ impl RouteOutcomeRecord {
             provider_error_class: None,
             output_tokens: 0,
             signal: None,
-            verifier_model: None,
             role: None,
             complexity: None,
             risk: None,
@@ -431,9 +391,6 @@ impl RouteOutcomeRecord {
             route_source: None,
             probe_confidence: None,
             decision: None,
-            decision_width: None,
-            reworked: None,
-            intervened: None,
             verdict_basis: None,
             verdict_subject: None,
             run_id: None,
@@ -548,27 +505,6 @@ impl RouteOutcomeRecord {
         self
     }
 
-    /// Fan-out width for a `decompose` decision; `None` clears it.
-    #[must_use]
-    pub fn with_decision_width(mut self, width: Option<u32>) -> Self {
-        self.decision_width = width;
-        self
-    }
-
-    /// Mark that a later run reworked the same route (the work needed a fix).
-    #[must_use]
-    pub fn with_reworked(mut self, reworked: bool) -> Self {
-        self.reworked = Some(reworked);
-        self
-    }
-
-    /// Mark that a human intervened on this decision.
-    #[must_use]
-    pub fn with_intervened(mut self, intervened: bool) -> Self {
-        self.intervened = Some(intervened);
-        self
-    }
-
     /// The decision kind this record judges. An explicit `decision` label wins;
     /// absent, a legacy `signal:"verdict"` record — every verdict written
     /// before the decision axis existed, 457 live records at re-verification —
@@ -590,15 +526,6 @@ impl RouteOutcomeRecord {
     #[must_use]
     pub fn with_signal(mut self, signal: impl Into<String>) -> Self {
         self.signal = Some(signal.into());
-        self
-    }
-
-    /// Attach the verification model that judged this record's `selected_model`
-    /// (the `(implementation, verifier)` pair, P1). Blank/whitespace is dropped
-    /// to `None` — same empty-filtering convention as `with_requested_model`.
-    #[must_use]
-    pub fn with_verifier_model(mut self, verifier_model: Option<String>) -> Self {
-        self.verifier_model = verifier_model.filter(|model| !model.trim().is_empty());
         self
     }
 
@@ -856,10 +783,6 @@ pub struct DecisionOutcomeStat {
     /// Records excluded from the decisive pool (user-cancelled `stopped`, or an
     /// infra-class provider fault) — kept for the dashboard's denominator.
     pub nondecisive: usize,
-    /// Records marked `reworked` — the work landed but needed a follow-up fix.
-    pub reworked: usize,
-    /// Records a human `intervened` on.
-    pub intervened: usize,
 }
 
 impl DecisionOutcomeStat {
@@ -902,12 +825,6 @@ pub fn summarize_decisions_by_kind(records: &[RouteOutcomeRecord]) -> Vec<Decisi
             Some(true) => stat.completed = stat.completed.saturating_add(1),
             Some(false) => stat.failed = stat.failed.saturating_add(1),
             None => stat.nondecisive = stat.nondecisive.saturating_add(1),
-        }
-        if record.reworked == Some(true) {
-            stat.reworked = stat.reworked.saturating_add(1);
-        }
-        if record.intervened == Some(true) {
-            stat.intervened = stat.intervened.saturating_add(1);
         }
     }
     let mut stats: Vec<DecisionOutcomeStat> = by_kind.into_values().collect();
@@ -2168,35 +2085,6 @@ pub(crate) mod tests {
         assert_eq!(round_tripped, record);
     }
 
-    /// P1 pair-attribution: a verdict record carrying `verifier_model`
-    /// serializes as `verifierModel` and round-trips; a record WITHOUT one
-    /// omits the key entirely (so pre-v2 readers and run outcomes stay
-    /// byte-identical), and a line lacking the key deserializes to `None`.
-    #[test]
-    fn verifier_model_round_trips_and_is_omitted_when_absent() {
-        let paired = RouteOutcomeRecord::new("main", "turn", "claude-opus-4-8", "completed")
-            .with_signal("verdict")
-            .with_verifier_model(Some("gpt-5.6-sol".to_string()));
-        let json = serde_json::to_string(&paired).expect("serialize");
-        assert!(json.contains("\"verifierModel\":\"gpt-5.6-sol\""), "{json}");
-        let round_tripped: RouteOutcomeRecord = serde_json::from_str(&json).expect("deserialize");
-        assert_eq!(round_tripped, paired);
-        assert_eq!(round_tripped.verifier_model.as_deref(), Some("gpt-5.6-sol"));
-
-        // No verifier: the key must not appear at all (Option::is_none skip).
-        let unpaired = RouteOutcomeRecord::new("subagent", "Explore", "gpt-5.6-sol", "completed");
-        let json = serde_json::to_string(&unpaired).expect("serialize");
-        assert!(!json.contains("verifierModel"), "absent verifier must omit the key: {json}");
-
-        // A pre-v2/no-verifier line deserializes with `None`, and blank input
-        // is filtered to `None` by the builder.
-        let parsed: RouteOutcomeRecord = serde_json::from_str(&json).expect("deserialize");
-        assert_eq!(parsed.verifier_model, None);
-        let blanked = RouteOutcomeRecord::new("main", "turn", "m", "completed")
-            .with_verifier_model(Some("   ".to_string()));
-        assert_eq!(blanked.verifier_model, None);
-    }
-
     /// Backward-compat: 10 REAL lines captured from a live
     /// `route-outcomes.jsonl` (pre-v2 schema — no `role`/`complexity`/`risk`/
     /// `effortLevel`/`durationMs`/`routeSource` fields at all).
@@ -2231,11 +2119,7 @@ pub(crate) mod tests {
             assert_eq!(record.effort_level, None);
             assert_eq!(record.duration_ms, None);
             assert_eq!(record.route_source, None);
-            assert_eq!(record.verifier_model, None);
             assert_eq!(record.decision, None);
-            assert_eq!(record.decision_width, None);
-            assert_eq!(record.reworked, None);
-            assert_eq!(record.intervened, None);
             assert_eq!(record.verdict_basis, None);
             assert_eq!(record.verdict_subject, None);
             assert_eq!(record.run_id, None, "a legacy line names no attempt");
@@ -2435,18 +2319,16 @@ pub(crate) mod tests {
                     .with_decision(DecisionKind::Verify),
             );
         }
-        // decompose: 4 completed, 1 failed (rate 0.8), width carried
+        // decompose: 4 completed, 1 failed (rate 0.8)
         for _ in 0..4 {
             records.push(
                 RouteOutcomeRecord::new("host", "fanout", "m", "completed")
-                    .with_decision(DecisionKind::Decompose)
-                    .with_decision_width(Some(4)),
+                    .with_decision(DecisionKind::Decompose),
             );
         }
         records.push(
             RouteOutcomeRecord::new("host", "fanout", "m", "failed")
-                .with_decision(DecisionKind::Decompose)
-                .with_decision_width(Some(4)),
+                .with_decision(DecisionKind::Decompose),
         );
         // agent: 3 completed (rate 1.0)
         for _ in 0..3 {
@@ -2455,11 +2337,10 @@ pub(crate) mod tests {
                     .with_decision(DecisionKind::Agent),
             );
         }
-        // fold: 2 completed (rate 1.0), one marked reworked
+        // fold: 2 completed (rate 1.0)
         records.push(
             RouteOutcomeRecord::new("host", "fold", "m", "completed")
-                .with_decision(DecisionKind::Fold)
-                .with_reworked(true),
+                .with_decision(DecisionKind::Fold),
         );
         records.push(
             RouteOutcomeRecord::new("host", "fold", "m", "completed")
@@ -2481,9 +2362,6 @@ pub(crate) mod tests {
         assert_eq!(verify.failed, 6);
         assert_eq!(verify.nondecisive, 1, "the stopped verify is excluded from decisive");
         assert!((verify.success_rate().unwrap() - 0.25).abs() < 1e-9);
-
-        let fold = stats.iter().find(|stat| stat.decision == "fold").unwrap();
-        assert_eq!(fold.reworked, 1);
 
         let weakest = weakest_decision_kind(&stats, 2).unwrap();
         assert_eq!(
@@ -2526,28 +2404,20 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn decision_fields_round_trip_and_omit_when_absent() {
+    fn the_decision_round_trips_and_is_omitted_when_absent() {
         let stamped = RouteOutcomeRecord::new("host", "fanout", "m", "completed")
-            .with_decision(DecisionKind::Decompose)
-            .with_decision_width(Some(4))
-            .with_reworked(true)
-            .with_intervened(true);
+            .with_decision(DecisionKind::Decompose);
         let json = serde_json::to_string(&stamped).expect("serialize");
         assert!(json.contains("\"decision\":\"decompose\""), "{json}");
-        assert!(json.contains("\"decisionWidth\":4"), "{json}");
-        assert!(json.contains("\"reworked\":true"), "{json}");
-        assert!(json.contains("\"intervened\":true"), "{json}");
         let round_tripped: RouteOutcomeRecord = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(round_tripped, stamped);
         assert_eq!(round_tripped.decision_kind(), DecisionKind::Decompose);
 
-        // A record with no decision axis omits every new key (pre-P1 readers
-        // and run outcomes stay byte-identical).
+        // A record with no decision axis omits the key (pre-P1 readers and run
+        // outcomes stay byte-identical).
         let plain = RouteOutcomeRecord::new("subagent", "Plan", "m", "completed");
         let json = serde_json::to_string(&plain).expect("serialize");
-        for key in ["decision", "decisionWidth", "reworked", "intervened"] {
-            assert!(!json.contains(key), "absent {key} must be omitted: {json}");
-        }
+        assert!(!json.contains("decision"), "an absent decision must be omitted: {json}");
     }
 
     // --- P2 verify metrics + verdict basis ----------------------------------
@@ -2558,8 +2428,6 @@ pub(crate) mod tests {
         for basis in VerdictBasis::ALL {
             assert_eq!(VerdictBasis::from_label(basis.as_str()), Some(basis));
         }
-        assert_eq!(resolve_verdict_basis(true), VerdictBasis::Objective);
-        assert_eq!(resolve_verdict_basis(false), VerdictBasis::Model);
 
         let stamped = RouteOutcomeRecord::new("main", "turn", "m", "completed")
             .with_decision(DecisionKind::Verify)

@@ -7,7 +7,7 @@
 
 use super::*;
 use crate::model_router::policy::{EffortCeiling, ModelCapability, ModelTier, TiersProvenance};
-use crate::model_router::{ModelInventory, ModelSource};
+use crate::model_router::ModelInventory;
 
 const FRONTIER: [ModelTier; 2] = [ModelTier::Deep, ModelTier::Strong];
 const BALANCED: [ModelTier; 2] = [ModelTier::Balanced, ModelTier::Strong];
@@ -17,7 +17,6 @@ const FAST: [ModelTier; 2] = [ModelTier::Fast, ModelTier::Balanced];
 /// the tier set it maps to), the release order and the effort ceiling.
 fn row(id: &str, provider: &str, class: [ModelTier; 2], release: u32) -> ModelDescriptor {
     ModelDescriptor::new(id, provider, id)
-        .source(ModelSource::EnabledBuiltinProvider)
         .capabilities([ModelCapability::Default, ModelCapability::ToolUse, ModelCapability::Coding])
         .tiers(class)
         .tiers_provenance(TiersProvenance::ProviderDeclared)
