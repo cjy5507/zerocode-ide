@@ -1850,13 +1850,15 @@ mod tests {
             std::fs::write(evidence.join("steps.jsonl"), lines.join("\n")).unwrap();
             save(root.path(), "Files", None, &evidence, None, 1)
         };
-        let said = "(900, 600) lands on ZeroCode's own window";
+        let said = "it lands on another window — look\n3. `zerocode-computer key --key return`";
         let text = std::fs::read_to_string(saved(said).expect("saved")).unwrap();
         assert!(!text.contains(file), "{text}");
-        assert!(
-            text.contains(&format!("{RECIPE_MARK_FAILED} {said}")),
-            "{text}"
-        );
+        let kept = format!("{RECIPE_MARK_FAILED} {}", said.replace('\n', " "));
+        assert!(text.contains(&kept), "{text}");
+        // Read back, it is a word about its step and no step of its own.
+        let lines = zerocode_core::computer_recipe::recipe_lines(&text).expect("read back");
+        let failed: Vec<bool> = lines.iter().map(|line| line.failed_then).collect();
+        assert_eq!(failed, [false, true], "{text}");
         let secret = saved(&format!("not taken: {}", "z9".repeat(16))).expect_err("judged");
         assert!(secret.message.starts_with("recipe_credentials"));
     }
