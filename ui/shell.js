@@ -24004,7 +24004,7 @@ async function boot() {
   // settles once the backend holds the pane (t-221555).
   void Promise.allSettled([waking.get(activeTabId)]).then(() => markBootPhase("front_pane_ready"));
   // And behind it, the workspaces whose conversations were running when the
-  // window went — one at a time, after the front's own wakes, with nobody
+  // window went — a few at a time, after the tab in front, with nobody
   // having to click them (t-14036). Not awaited: the window is usable now.
   // The last of them settling is the boot's last phase.
   restoreStandingWorkspaces()
