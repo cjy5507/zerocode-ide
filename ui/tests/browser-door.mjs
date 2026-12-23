@@ -4131,7 +4131,10 @@ await test("a_read_tells_the_fields_and_the_buttons_that_show_no_words", async (
         window.heard = []; for (const root of [document, document.querySelector("x-deep").shadowRoot]) root.addEventListener("click", (event) => { const at = event.composedPath()[0].closest("a, button, input"); if (at) heard.push(at.getAttribute("aria-label") || at.value || (at.querySelector("img") || {}).alt); event.preventDefault(); }, true);</script>`);
     const answer = await evalJson(shown, twin.asideScript());
     assert(answer.ok, "the read's second look was refused", answer);
-    const { fields, wordless } = answer.value;
+    const { fields, wordless, fingerprint, actions } = answer.value;
+    // The form it tells of is the one `fields` reads, so that a fill with its handles can be held to it.
+    const asked = (await evalJson(shown, twin.fieldsScript())).value;
+    assert(fingerprint && JSON.stringify([fingerprint, actions]) === JSON.stringify([asked.fingerprint, asked.actions]), "the form told of is not the one `fields` reads", { fingerprint, actions, asked });
     assert(JSON.stringify(fields.map((field) => [field.handle, field.kind])) === JSON.stringify([["#q", "search"], ["#pw", "password"], ["#all", "checkbox"]]), "the fields", fields);
     assert(!JSON.stringify(answer).includes("s3cret"), "a secret left its page", fields);
     const said = wordless.map(({ name, times }) => `${name} ${times}`);

@@ -34331,10 +34331,9 @@ mod browser_look_settle_pin {
         assert!(steps.is_sorted(), "{steps:?}");
     }
 
-    /// A read of the whole page asks once more, for what its text leaves out:
-    /// a page slow to say it costs the read a second and no more, and the
-    /// form it tells of is none its agent asked for, so a press by selector
-    /// stays the plain one.
+    /// A read of the whole page asks once more, for what its text leaves out: a
+    /// page slow to say it costs the read a second and no more, and the form it
+    /// tells of is the known one only where one was known.
     #[test]
     fn a_read_of_the_whole_page_asks_for_what_its_text_leaves_out() {
         let door = block_after(shipped_backend(), "async fn dispatch_browser_command(");
@@ -34346,7 +34345,9 @@ mod browser_look_settle_pin {
             "pub(crate) async fn read_aside(",
         );
         assert!(
-            aside.contains("BROWSER_ASIDE_WAIT") && !aside.contains("remember_form("),
+            aside.contains("BROWSER_ASIDE_WAIT")
+                && aside.contains("told_of_form(label, &aside)")
+                && !aside.contains("remember_form("),
             "{aside}"
         );
     }
@@ -37194,6 +37195,31 @@ mod browser_form_fill {
         );
         cmd::browser::form::remember_form(label, "");
         assert_eq!(cmd::browser::form::known_form(label), None);
+    }
+
+    /// A read of the next page tells its handles, and the fill that takes them
+    /// was refused, held to the form of the page before (`form_stale`): the
+    /// form an agent knows is the one it was told of last. Where it asked for
+    /// none it knows none, and a press by selector stays the plain one.
+    #[test]
+    fn a_read_of_the_next_page_moves_the_known_form_on() {
+        use cmd::browser::form::{known_buttons, known_form, remember_form, told_of_form};
+        use zerocode_core::browser_form::{FormAction, ReadAside};
+        let label = "browser-form-next-page-test";
+        let next = ReadAside {
+            fingerprint: "3:next".into(),
+            actions: vec![FormAction {
+                handle: "#go".into(),
+                ..FormAction::default()
+            }],
+            ..ReadAside::default()
+        };
+        told_of_form(label, &next);
+        assert_eq!(known_form(label), None, "none was asked for here");
+        remember_form(label, "9:before");
+        told_of_form(label, &next);
+        assert_eq!(known_form(label).as_deref(), Some("3:next"));
+        assert_eq!(known_buttons(label), next.actions);
     }
 
     /// The buttons of the form a pane's agent last read are kept beside its
