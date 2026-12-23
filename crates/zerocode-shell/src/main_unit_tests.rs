@@ -7559,23 +7559,25 @@ fn browser_marks_number_only_what_a_person_could_hit_in_document_order() {
         body.contains("request.selectors.join(\",\")"),
         "the walk queries the selectors it was handed"
     );
+    let helpers = cmd::browser::BROWSER_MARK_HELPERS;
     assert!(
-        body.contains("const top = zcHit(cx, cy);")
-            && body.contains("return !!top && (zcStandsIn(top, el) || "),
+        helpers.contains("const top = zcHit(cx, cy);")
+            && helpers.contains("return !!top && (zcStandsIn(top, el) || "),
         "the walk keeps only what a person could hit at the centre"
     );
-    assert!(body.contains("face.hit = hit"));
+    assert!(body.contains("const hit = zcHittable(el);") && body.contains("face.hit = hit"));
     assert!(
         BROWSER_MARKABLE.contains(&"button") && BROWSER_MARKABLE.contains(&"a[href]"),
         "the one markable table names the controls"
     );
     // The marks scripts read; they never touch the page (no attribute, no
     // style), so the picture the agent sees is the page itself.
-    let helpers = cmd::browser::BROWSER_MARK_HELPERS;
-    assert!(
-        !helpers.contains("setAttribute") && !helpers.contains(".style"),
-        "the marks helpers must not write to the page"
-    );
+    for helpers in [helpers, cmd::browser::BROWSER_NAMED_HELPERS] {
+        assert!(
+            !helpers.contains("setAttribute") && !helpers.contains(".style"),
+            "the marks helpers must not write to the page"
+        );
+    }
 }
 
 /// A click by mark presses only if the control is still the one the mark was

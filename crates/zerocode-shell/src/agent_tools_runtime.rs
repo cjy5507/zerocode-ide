@@ -10934,10 +10934,10 @@ pub(super) fn found_answer(
     }
 }
 
-/// The look a press by name (`click --text`) is found on, made by the door's
+/// The look a press by words (`click --text`) stands on, made by the door's
 /// own `marks` where the tab stands as its agent left it (`admits_a_name`):
-/// its agent sends one command, and the press is proved against that look as
-/// any press by number is. The refusal, when there is no look to press on.
+/// its agent sends one command, and the press is admitted against that look
+/// as any press is. The refusal, when there is no look to press on.
 async fn look_for_name(
     app: &AppHandle,
     argv: &[String],
@@ -11531,8 +11531,8 @@ async fn dispatch_browser_command(
         // pane's last `marks`, pinned so a moved or changed control is refused;
         // `click <label> --at <x>,<y>` presses a point of the pane's picture,
         // what no look numbers (t-70755: a canvas grid's cell);
-        // `click <label> --text <words> [--nth <n>]` presses the control so
-        // named, by its number on the look the door just made;
+        // `click <label> --text <words> [--near <words> | --nth <n>]` presses
+        // the one element that shows these words, wherever the page keeps it;
         // `--settle-later` answers at once with the page the press changed, its
         // settle finished by the pane's next `marks` (t-9712) — a press that
         // left the legend as it was settles first, as a plain one does (t-9876).
@@ -11548,8 +11548,16 @@ async fn dispatch_browser_command(
                 Ok(ClickTarget::At(point)) => {
                     cmd::browser::automate_click_at(app, &state, &argv[1], point).await
                 }
-                Ok(ClickTarget::Named { words, nth }) => {
-                    cmd::browser::automate_click_named(app, &state, &argv[1], &words, nth).await
+                Ok(ClickTarget::Named { words, near, nth }) => {
+                    cmd::browser::automate_click_named(
+                        app,
+                        &state,
+                        &argv[1],
+                        &words,
+                        near.as_deref(),
+                        nth,
+                    )
+                    .await
                 }
                 Ok(ClickTarget::MarkSettleLater(mark)) => {
                     let later =

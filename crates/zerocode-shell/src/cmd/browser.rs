@@ -821,6 +821,13 @@ pub(crate) const HELD_PRESS: &str = "held_press";
 /// How much of what such a control said its refusal repeats.
 const HELD_PRESS_SAID_CHARS: usize = 80;
 
+/// The code a press by words answers when they name no one element: nothing
+/// was sent to the page ([`not_one_named`] says what it showed for them).
+pub(crate) const NOT_ONE_NAMED: &str = "not_one_named";
+/// How many elements such an answer lists, and how much each says of itself.
+const NAMED_LIST_CAP: usize = 12;
+const NAMED_LABEL_CHARS: usize = 80;
+
 pub(crate) fn page_failure(reply: &serde_json::Value) -> String {
     match reply
         .get("code")
@@ -850,6 +857,7 @@ pub(crate) fn page_failure(reply: &serde_json::Value) -> String {
                 zerocode_core::computer_use::WALK_HELD_PRESS_SAID
             );
         }
+        NOT_ONE_NAMED => "그 글 그대로인 것이 하나가 아니라 누르지 않았습니다",
         "invalid_selector" => "셀렉터가 올바르지 않습니다",
         "selector_not_found" => "셀렉터와 맞는 요소가 없습니다",
         "element_not_visible" => "고른 요소가 보이지 않습니다",
@@ -895,16 +903,18 @@ pub(crate) fn page_value(reply: serde_json::Value) -> Result<serde_json::Value, 
 }
 
 /// The codes an input script answers before it sends the page any event
-/// (t-66200): a selector or a frame it cannot use, a control hidden,
-/// covered, disabled or not one to write in, a text too long for it, a look
-/// the page has moved on from, a point off the pane's picture (t-70755).
+/// (t-66200): a selector or a frame it cannot use, words that name no one
+/// element, a control hidden, covered, disabled or not one to write in, a
+/// text too long for it, a look the page has moved on from, a point off the
+/// pane's picture (t-70755).
 /// Every body that answers one returns it before its first event — a source
 /// contract holds `CLICK_BODY`, `TYPE_BODY`, `BROWSER_SCROLL_BODY`,
 /// `KEY_PRESS_BODY` and `POINT_PRESS_BODY` to that; any other failure (the
 /// script's own throw, an option missing after the focus, an input the page
 /// cancelled) may come after an event the page already heard.
-pub(crate) const UNSENT_PAGE_CODES: [&str; 14] = [
+pub(crate) const UNSENT_PAGE_CODES: [&str; 15] = [
     HELD_PRESS,
+    NOT_ONE_NAMED,
     "invalid_selector",
     "selector_not_found",
     "element_not_visible",
@@ -4257,26 +4267,42 @@ async fn press(
 ) -> Result<BrowserInputReport, BrowserRefusal> {
     checked_selector(selector).map_err(BrowserRefusal::Unsent)?;
     let mut request = serde_json::json!({ "selector": selector });
-    // On a walk the page is told which words hold a press back
-    // (`confirm::held_on_this_walk`); any other press carries none.
+    let helpers = match expect {
+        Some(expect) => {
+            request["expect"] = expect;
+            BROWSER_OBSERVE_HELPERS
+        }
+        None => "",
+    };
+    let reply = send_press(pane, request, helpers).await?;
+    press_report(pane, input_value(reply)?)
+}
+
+/// The press's page script sent, and what the page answered it. On a walk the
+/// page is told which words hold a press back (`confirm::held_on_this_walk`);
+/// any other press carries none.
+async fn send_press(
+    pane: &BrowserPane,
+    mut request: serde_json::Value,
+    helpers: &str,
+) -> Result<serde_json::Value, String> {
     if let Some(held) = crate::computer_use::confirm::held_on_this_walk() {
         request["held"] = held;
     }
-    let body = match expect {
-        Some(expect) => {
-            request["expect"] = expect;
-            format!("{BROWSER_OBSERVE_HELPERS}\n{CLICK_BODY}")
-        }
-        None => CLICK_BODY.to_string(),
-    };
-    let reply = page_json(
+    page_json(
         pane,
-        automation_script(&request, &body),
+        automation_script(&request, &format!("{helpers}\n{CLICK_BODY}")),
         BROWSER_CALLBACK_DEADLINE,
     )
-    .await?;
-    let report =
-        input_report(input_value(reply)?, &["dom-activation"]).map_err(BrowserRefusal::Sent)?;
+    .await
+}
+
+/// A press the page made, as the door's report.
+fn press_report(
+    pane: &BrowserPane,
+    value: serde_json::Value,
+) -> Result<BrowserInputReport, BrowserRefusal> {
+    let report = input_report(value, &["dom-activation"]).map_err(BrowserRefusal::Sent)?;
     mark_pressed(pane, &report);
     Ok(report)
 }
@@ -4293,13 +4319,15 @@ fn mark_pressed(pane: &BrowserPane, report: &BrowserInputReport) {
 }
 
 /// The click's page script: the first element the selector names that a
-/// person could see (`zcSelect`), scrolled into view, visible, enabled and on
-/// top at its centre — or, where something covers that, at another place of
-/// it — pressed through the pointer and mouse events and its own activation,
-/// and the rectangle it measured to press, answered with the page's device
-/// ratio.
+/// person could see (`zcSelect`) — or the one the page's own words name
+/// (`zcNamed`) — scrolled into view, visible, enabled and on top at its
+/// centre, or, where something covers that, at another place of it; pressed
+/// through the pointer and mouse events and its own activation, and the
+/// rectangle it measured to press, answered with the page's device ratio.
 pub(crate) const CLICK_BODY: &str = r#"
-const selected = zcSelect(request.selector);
+const selected = request.named ? zcNamed(request.named) : zcSelect(request.selector);
+// Words that name no one element press nothing, and say what they saw.
+if (selected.none) return zcEncode({ ok: false, code: "not_one_named", ...selected.none });
 if (selected.code) return zcFail(selected.code);
 const element = selected.element;
 // A press by number carries what its look read (t-6721): the page proves the
@@ -4335,7 +4363,8 @@ if (middle && !free(middle)) {
 }
 // The settle's watch stands before the first event, so the press's own
 // changes are the first it sees.
-if (expect) zcSettleWatch(expect.watch);
+const { watch } = expect || request.named || {};
+if (watch) zcSettleWatch(watch);
 // The events are the element's own window's, at a point of its own viewport: a frame's are not the page's.
 const view = element.ownerDocument.defaultView;
 const common = { bubbles: true, cancelable: true, composed: true, view,
@@ -4360,7 +4389,7 @@ if (typeof element.click === "function") {
 }
 return zcEncode({ ok: true, value: { method: "dom-activation",
   rect: [rect.left, rect.top, rect.width, rect.height], dpr: window.devicePixelRatio,
-  pressedAt: performance.now() } });
+  pressedAt: performance.now(), ...selected.told } });
 "#;
 
 /// One key to the page (t-70755): the chord in the desktop's own names, as
@@ -4625,7 +4654,7 @@ return zcEncode({ ok: true, value: { method: "dom-point",
 // than trusting or copying a page's own judgment.
 
 use zerocode_core::agent_browser::{
-    AT_MS_KEY, BROWSER_BESIDE_CHARS, BROWSER_MARKABLE, BROWSER_PARSE_WAIT_MS,
+    AT_MS_KEY, BROWSER_BESIDE_CHARS, BROWSER_LISTENING, BROWSER_MARKABLE, BROWSER_PARSE_WAIT_MS,
     BROWSER_PLAIN_SCAN_CAP, BROWSER_PLAIN_WORD_CAP, BROWSER_SETTLE_BUSY, BROWSER_SETTLE_MS,
     BROWSER_SETTLE_QUIET_MS, BrowserFace, BrowserLookPin, BrowserMark, BrowserRemeasure,
     BrowserRemeasureContext, Settle, SettleFacts, SettleWhy, look_still_holds, number_marks,
@@ -4719,6 +4748,15 @@ const zcMarkFace = (el) => {
   const r = zcBox(el);
   return { tag: zcMarkTag(el), role: zcMarkRole(el), label: zcMarkName(el),
     selector: zcMarkPath(el), x: r.left, y: r.top, width: r.width, height: r.height };
+};
+// Whether a person could hit the element at its centre.
+const zcHittable = (el) => {
+  const r = zcBox(el);
+  const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+  if (!(r.width > 0 && r.height > 0 && cx >= 0 && cy >= 0 && cx < window.innerWidth && cy < window.innerHeight)) return false;
+  // What is around a frame is on top where the frame's own edge cuts the element off.
+  const top = zcHit(cx, cy);
+  return !!top && (zcStandsIn(top, el) || (top.ownerDocument === el.ownerDocument && zcStandsIn(el, top)));
 };
 // ---- What a look reads beside its numbers (t-6721) ----
 // A text cut at `cap` on a whole character — never half a surrogate pair,
@@ -4848,6 +4886,106 @@ const zcObserved = (request, roots) => {
 };
 "##;
 
+/// What a press by words finds its element with (`click --text`), over the
+/// marks' own helpers: the one element of the whole page that shows exactly
+/// these words — a control before plain text, wherever scrolling would bring
+/// it into sight, in a frame or a component too — or, where they name none
+/// or several, what the page shows for them, each with the words beside it.
+pub(crate) const BROWSER_NAMED_HELPERS: &str = r##"
+// Words as two of them are compared: one normal form, no case, any run of spaces one space.
+const zcKey = (text) => String(text || "").normalize("NFKC").toLowerCase().replace(/\s+/g, " ").trim();
+// Whether scrolling alone would show an element: it is drawn, it is more than the speck a page
+// keeps for a screen reader, and no box around it that does not scroll cuts it away.
+const zcInReach = (el) => {
+  if (!zcVisible(el) || (el.checkVisibility && !el.checkVisibility({ opacityProperty: true, visibilityProperty: true }))) return false;
+  const { left, top, right, bottom, width, height } = zcBox(el), seen = { left, top, right, bottom };
+  if (width <= 1 || height <= 1) return false;
+  let held = getComputedStyle(el).position;
+  for (let at = zcAround(el); at && held !== "fixed"; at = zcAround(at)) {
+    if (/^(html|body)$/i.test(at.tagName)) continue;
+    const style = getComputedStyle(at);
+    // An absolute box is cut only by what it is placed in.
+    if (held === "absolute" && style.position === "static" && style.transform === "none") continue;
+    held = style.position;
+    const box = zcBox(at);
+    for (const [flow, low, high] of [[style.overflowX, "left", "right"], [style.overflowY, "top", "bottom"]]) {
+      if (flow === "visible" || !(box[high] - box[low] < 1 || seen[high] <= box[low] || seen[low] >= box[high])) continue;
+      if (/hidden|clip/.test(flow)) return false;
+      [seen[low], seen[high]] = [box[low], box[high]];
+    }
+  }
+  return seen.right + scrollX > 0 && seen.bottom + scrollY > 0;
+};
+const zcNamed = (request) => {
+  const want = zcKey(request.words), declared = request.selectors.join(",");
+  // What a press on the words inside it reaches: a control of its own kind.
+  const kinds = request.selectors.filter((one) => !request.listens.includes(one)).join(",");
+  // Each thing so named, with the elements a press could go to for it, the likeliest first.
+  const found = new Map();
+  const put = (el, words = el) => {
+    let control = el;
+    while (control && !control.matches(kinds)) control = zcAround(control);
+    // Words that take in what the one control among them says name that control.
+    const within = control || zcKey(zcSaid(el)) !== want ? [] : [...el.querySelectorAll(declared)];
+    if (within.length === 1 && zcKey(zcMarkName(within[0]))) return put(within[0], el);
+    const label = control ? null : el.closest("label"), boxed = label && label.control;
+    // A control is pressed itself where the words are its own; else the words are, and the press rises to it.
+    const press = control && zcKey(zcMarkName(control)) === want ? control : label || el;
+    // Two links to one address are one, unless the address leads nowhere.
+    const link = control && control.closest("a[href]"), to = link && /^https?:/.test(link.href) && !/#$/.test(link.href) && link.href;
+    const key = to ? "to " + to : control || boxed || el;
+    const pressable = !!(control || boxed || el.matches(declared) || getComputedStyle(el).cursor === "pointer");
+    if (!found.has(key)) found.set(key, []);
+    // Words kept for a screen reader are too small to press, and a box drawn by its label is not drawn itself.
+    for (const each of [press, control, words]) {
+      if (each && !found.get(key).some((other) => other.press === each)) found.get(key).push({ press: each, control: pressable });
+    }
+  };
+  for (const root of zcRoots()) {
+    const ground = root.body || root, walker = (ground.ownerDocument || document).createTreeWalker(ground, NodeFilter.SHOW_TEXT);
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      const own = zcKey(node.nodeValue);
+      if (!own || !want.includes(own) || !node.parentElement || /^(script|style|noscript|template|option)$/i.test(node.parentElement.tagName)) continue;
+      // The innermost element that says just these words, or whose own text they are.
+      for (let el = node.parentElement; el; el = el.parentElement) {
+        const said = own === want ? want : zcKey(zcSaid(el));
+        if (said === want) { put(el); break; }
+        if (said.length > want.length) break;
+      }
+    }
+    for (const el of root.querySelectorAll(declared)) if (zcKey(zcMarkName(el)) === want) put(el);
+  }
+  // Those in reach: controls a person could hit now, then controls elsewhere, then plain words.
+  const list = [];
+  let hidden = 0;
+  for (const same of found.values()) {
+    const reached = same.filter((one) => zcInReach(one.press)), top = reached.find((one) => zcHittable(one.press));
+    if (!reached.length) { hidden += 1; continue; }
+    const control = same.some((one) => one.control);
+    list.push({ press: (top || reached[0]).press, control, rank: control ? (top ? 0 : 1) : 2 });
+  }
+  list.sort((a, b) => a.rank - b.rank);
+  // The words beside each: those of its card, the last element around it that holds no other of them.
+  const held = new Map();
+  for (const { press } of list) for (let at = zcAround(press); at; at = zcAround(at)) held.set(at, (held.get(at) || 0) + 1);
+  for (const one of list) {
+    let card = one.press;
+    for (let at = zcAround(card); at && held.get(at) === 1 && !/^(html|body)$/i.test(at.tagName); at = zcAround(at)) card = at;
+    one.beside = zcShown(card).join(" ").replace(zcSaid(one.press) || "", " ");
+  }
+  const { near, nth } = request;
+  const those = near ? list.filter((one) => zcKey(one.beside).includes(zcKey(near))) : list.filter((one) => one.control === list[0].control);
+  const chosen = nth ? list[nth - 1] : those.length === 1 ? those[0] : null;
+  if (chosen) return { element: chosen.press, told: { epoch: zcEpoch(), control: chosen.control, others: list.length - 1 } };
+  const told = (press, control, beside) => ({ role: zcWords(zcMarkRole(press) || (control ? "" : "text"), request.labelCap),
+    label: zcWords(zcMarkName(press), request.labelCap), beside: zcWords(beside, request.besideCap) });
+  const holds = list.length ? [] : zcRoots().flatMap((root) => [...root.querySelectorAll(declared)])
+    .filter((el) => zcKey(zcMarkName(el)).includes(want) && zcInReach(el));
+  return { none: { found: list.length, hidden, list: list.slice(0, request.listCap).map((one) => told(one.press, one.control, one.beside)),
+    holds: holds.slice(0, request.listCap).map((el) => told(el, true, "")) } };
+};
+"##;
+
 /// The `marks` walk: every markable control in the viewport — those that
 /// declare a kind, and those that only look pressable — in document
 /// order, inside the frames of the page's own origin and its open shadow
@@ -4875,7 +5013,7 @@ const plainControls = (roots, controls) => {
   const pointer = (el) => getComputedStyle(el).cursor === "pointer";
   const reached = (el) => {
     const r = zcBox(el);
-    return hittable(el) && zcStandsIn(zcHit(r.left + r.width / 2, r.top + r.height / 2), el);
+    return zcHittable(el) && zcStandsIn(zcHit(r.left + r.width / 2, r.top + r.height / 2), el);
   };
   const holders = new Set();
   for (const one of controls) for (let at = zcAround(one); at && !holders.has(at); at = zcAround(at)) holders.add(at);
@@ -4894,22 +5032,13 @@ const plainControls = (roots, controls) => {
     const named = zcMarkTag(el) === "label" ? el.control : null;
     const wanted = named ? zcMarkBox(named) && !named.matches(":disabled") && !reached(named)
       : pointer(el) && !pointer(zcAround(el)) && !within(el) && !holders.has(el);
-    if (!wanted || !hittable(el)) continue;
+    if (!wanted || !zcHittable(el)) continue;
     const words = zcMarkName(el);
     if (!words || words.length > request.plainWordCap) continue;
     plain.push(el);
     if (named) replaced.add(named);
   }
   return { plain, replaced };
-};
-// Whether a person could hit the element at its centre.
-const hittable = (el) => {
-  const r = zcBox(el);
-  const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
-  if (!(r.width > 0 && r.height > 0 && cx >= 0 && cy >= 0 && cx < window.innerWidth && cy < window.innerHeight)) return false;
-  // What is around a frame is on top where the frame's own edge cuts the element off.
-  const top = zcHit(cx, cy);
-  return !!top && (zcStandsIn(top, el) || (top.ownerDocument === el.ownerDocument && zcStandsIn(el, top)));
 };
 // The page's order: on one ground the document's own, and what a host or a
 // frame holds stands right after it.
@@ -4961,7 +5090,7 @@ const readPass = (roots) => {
     if (!(r.width > 0 && r.height > 0)) continue;
     if (r.bottom <= 0 || r.right <= 0 || r.top >= vh || r.left >= vw) continue;
     const face = zcMarkFace(el);
-    const hit = hittable(el);
+    const hit = zcHittable(el);
     face.hit = hit;
     const card = hit && cards.get(el), near = card ? zcBeside(el, card.up, request.besideCap) : "";
     if (near) Object.assign(face, { near, nearUp: card.beside ? card.up : 0 });
@@ -5741,93 +5870,137 @@ pub(crate) async fn automate_click_mark_later(
     Ok((report, look))
 }
 
-/// `click <label> --text <words> [--nth <n>]`: the press by number
-/// ([`automate_click_mark`]) of the one control so named on the look the door
-/// made for it ([`press_named`]).
+/// `click <label> --text <words> [--near <words> | --nth <n>]`: the press of
+/// the one element that shows exactly these words, found on the whole page
+/// and pressed by one page script — nothing moves between the two — then
+/// settled as a press by number is. Words that name none, or several, press
+/// nothing ([`not_one_named`]).
 pub(crate) async fn automate_click_named(
     app: &AppHandle,
     state: &AppState,
     label: &str,
     words: &str,
+    near: Option<&str>,
     nth: Option<usize>,
 ) -> Result<BrowserInputReport, BrowserRefusal> {
-    press_named(
-        || mark_named(label, words, nth),
-        |mark| automate_click_mark(app, state, label, mark),
-        || async { automate_marks(app, state, label).await.map(drop) },
+    send_after_checks(
+        Ok(()),
+        || browser_pane_of(app, state, label),
+        |(), pane| async move {
+            let request = serde_json::json!({ "named": {
+                "words": words,
+                "near": near,
+                "nth": nth,
+                "selectors": BROWSER_MARKABLE,
+                "listens": BROWSER_LISTENING,
+                "besideCap": BROWSER_BESIDE_CHARS,
+                "labelCap": NAMED_LABEL_CHARS,
+                "listCap": NAMED_LIST_CAP,
+                "watch": settle_watch(),
+            }});
+            let helpers = format!(
+                "{BROWSER_OBSERVE_HELPERS}\n{BROWSER_MARK_HELPERS}\n{BROWSER_NAMED_HELPERS}"
+            );
+            let reply = send_press(&pane, request, &helpers).await?;
+            if reply["code"] == NOT_ONE_NAMED {
+                return Err(BrowserRefusal::Unsent(not_one_named(
+                    label, words, near, nth, &reply,
+                )));
+            }
+            let value = input_value(reply)?;
+            let epoch = value["epoch"].as_str().unwrap_or_default().to_string();
+            let beside = named_beside(&value, near.is_some() || nth.is_some());
+            let mut report = press_report(&pane, value)?;
+            report.settle = Some(settle_after_press(&pane, &epoch, report.pressed_at).await);
+            if let Some(limitation) = &mut report.limitation {
+                limitation.push_str(&beside);
+            }
+            Ok(report)
+        },
     )
     .await
 }
 
-/// A press by name, apart from the window: `choose` names the number to press
-/// on the last look. A control that moved or changed between that look and its
-/// press — a page still arranging itself as it opens — was sent nothing, so
-/// the page is looked at once more and the name chosen again. Any other
-/// answer, a press whose end nobody heard above all, stands as it is.
-pub(crate) async fn press_named<T, P, PF, L, LF>(
-    choose: impl Fn() -> Result<usize, String>,
-    press: P,
-    look: L,
-) -> Result<T, BrowserRefusal>
-where
-    P: Fn(usize) -> PF,
-    PF: std::future::Future<Output = Result<T, BrowserRefusal>>,
-    L: FnOnce() -> LF,
-    LF: std::future::Future<Output = Result<(), String>>,
-{
-    use zerocode_core::computer_use_protocol::marks::PIN_BROKEN_SAID;
-    let named = || choose().map_err(BrowserRefusal::Unsent);
-    match press(named()?).await {
-        Err(BrowserRefusal::Unsent(why)) if why.contains(PIN_BROKEN_SAID) => {}
-        answered => return answered,
-    }
-    look().await.map_err(BrowserRefusal::Unsent)?;
-    press(named()?).await
+/// What a press by words says beside its report: that the words were no
+/// control, and that the same words stand elsewhere as text — unless the
+/// caller chose among them.
+pub(crate) fn named_beside(value: &serde_json::Value, chosen: bool) -> String {
+    let plain = match value["control"].as_bool() {
+        Some(false) => " — 버튼이나 링크가 아닌 글을 눌렀습니다",
+        _ => "",
+    };
+    let others = match value["others"].as_u64() {
+        Some(others) if others > 0 && !chosen => {
+            format!(" — 같은 글이 {others}곳 더 있습니다(버튼 아님)")
+        }
+        _ => String::new(),
+    };
+    format!("{plain}{others}")
 }
 
-/// The number a name presses by on the pane's last marks.
-fn mark_named(label: &str, words: &str, nth: Option<usize>) -> Result<usize, String> {
-    let (marks, _) = recall_marks(label)?;
-    zerocode_core::agent_browser::named_mark(&marks, words, nth)
-        .map(|mark| mark.mark)
-        .map_err(|none| not_one_named(label, words, nth, &none))
-}
-
-/// Why a name pressed nothing, and the controls it is about by the numbers
-/// they press by — the page's words, inside the page's fence.
+/// Why words pressed nothing, and what the page showed for them — its own
+/// words, inside the page's fence.
 pub(crate) fn not_one_named(
     label: &str,
     words: &str,
+    near: Option<&str>,
     nth: Option<usize>,
-    none: &zerocode_core::agent_browser::NotOneNamed,
+    reply: &serde_json::Value,
 ) -> String {
-    use zerocode_core::agent_browser::{BROWSER_CLI, CLICK_NTH_FLAG};
-    use zerocode_core::computer_use_protocol::marks::legend_line;
-    let named = none.named;
-    let why = match (named, nth) {
-        (0, _) if none.shown.is_empty() => {
-            return format!(
-                "이름이 「{words}」인 컨트롤이 지금 화면에 없어 누르지 않았습니다 — 화면 밖에 있으면 {BROWSER_CLI} scroll {label} page-down 뒤에 다시 보내고, 이름은 {BROWSER_CLI} marks {label}로 보세요"
-            );
-        }
-        (0, _) => format!(
-            "이름이 「{words}」인 컨트롤이 지금 화면에 없어 누르지 않았습니다 — 이 말이 든 것은 아래와 같습니다. 이름 전체를 쓰거나 --mark <n>으로 누르세요"
-        ),
-        (_, Some(nth)) => format!(
-            "이름이 「{words}」인 컨트롤은 {named}개뿐이라 {nth}번째는 누르지 않았습니다 — {CLICK_NTH_FLAG} 1~{named}이나 --mark <n>으로 고르세요"
-        ),
-        (_, None) => format!(
-            "이름이 「{words}」인 컨트롤이 {named}개라 누르지 않았습니다 — {CLICK_NTH_FLAG} 1~{named}이나 --mark <n>으로 고르세요"
-        ),
+    use zerocode_core::agent_browser::{BROWSER_CLI, CLICK_NEAR_FLAG, CLICK_NTH_FLAG};
+    #[derive(Default, Deserialize)]
+    struct Shown {
+        role: String,
+        label: String,
+        beside: String,
+    }
+    #[derive(Default, Deserialize)]
+    struct NotOne {
+        found: usize,
+        hidden: usize,
+        list: Vec<Shown>,
+        holds: Vec<Shown>,
+    }
+    let none = NotOne::deserialize(reply).unwrap_or_default();
+    let line = |one: &Shown| match one.beside.as_str() {
+        "" => format!("{} {}", one.role, one.label),
+        beside => format!("{} {} ({beside})", one.role, one.label),
     };
-    let lines: Vec<String> = marks_items(&none.shown)
-        .iter()
-        .filter_map(legend_line)
-        .collect();
-    format!(
-        "{why}\n{}",
-        zerocode_core::untrusted::fence(label, &lines.join("\n"), usize::MAX)
-    )
+    let fenced =
+        |lines: Vec<String>| zerocode_core::untrusted::fence(label, &lines.join("\n"), usize::MAX);
+    if none.found > 0 {
+        let found = none.found;
+        let why = match (near, nth) {
+            (_, Some(nth)) => format!("그대로인 것이 {found}곳뿐이라 {nth}번째는"),
+            (Some(near), None) => {
+                format!("그대로인 {found}곳 가운데 곁에 「{near}」 글이 있는 것이 하나가 아니라")
+            }
+            (None, None) => format!("그대로인 것이 {found}곳이라"),
+        };
+        let listed = none.list.iter().enumerate();
+        let mut lines: Vec<String> = listed
+            .map(|(at, one)| format!("{} {}", at + 1, line(one)))
+            .collect();
+        if found > lines.len() {
+            lines.push(format!("(+{})", found - lines.len()));
+        }
+        return format!(
+            "「{words}」 {why} 누르지 않았습니다 — 곁의 글로 고르려면 {CLICK_NEAR_FLAG} <글>, 차례로 고르려면 {CLICK_NTH_FLAG} 1~{found}\n{}",
+            fenced(lines)
+        );
+    }
+    let nowhere = format!("「{words}」 그대로인 것이 페이지에 없어 누르지 않았습니다");
+    if !none.holds.is_empty() {
+        return format!(
+            "{nowhere} — 이 말이 든 것은 아래와 같습니다. 글 전체를 쓰세요\n{}",
+            fenced(none.holds.iter().map(line).collect())
+        );
+    }
+    let hidden = match none.hidden {
+        0 => String::new(),
+        hidden => format!(" (지금 안 보이는 것 {hidden}곳 — 닫힌 메뉴 안이면 먼저 여세요)"),
+    };
+    format!("{nowhere}{hidden} — {BROWSER_CLI} read {label}로 글을 다시 보세요")
 }
 
 /// What a settle-later press answers with, apart from the window (t-9876):

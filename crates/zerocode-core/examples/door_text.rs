@@ -122,8 +122,8 @@ fn parse(asked: &Value) -> Value {
                 json!({ "ok": true, "mark": mark, "later": true })
             }
             Ok(ClickTarget::At(point)) => json!({ "ok": true, "at": point }),
-            Ok(ClickTarget::Named { words, nth }) => {
-                json!({ "ok": true, "text": words, "nth": nth })
+            Ok(ClickTarget::Named { words, near, nth }) => {
+                json!({ "ok": true, "text": words, "near": near, "nth": nth })
             }
             Err(why) => refused(why),
         },
