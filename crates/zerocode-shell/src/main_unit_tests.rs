@@ -34287,6 +34287,49 @@ mod browser_look_settle_pin {
         );
     }
 
+    /// A command of a chain (`a && b && read`) that is refused stops the chain
+    /// there, and the read at its end is never sent: the refusal is ended with
+    /// what that read would have said, so its agent goes on from the page it
+    /// stopped at. A page that does not answer leaves the refusal alone, and
+    /// what the run's record keeps of either is the refusal.
+    #[test]
+    fn a_chain_that_stops_shows_the_page_it_stopped_at() {
+        let refused = || browser_refused("zerocode-browser: 「담기」 누르지 않았습니다");
+        let read = "제목: 장바구니\n\n비어 있음\nworkspaceRevision: 7\n";
+        let stopped = stopped_and_read(refused(), Some(browser_said(read)));
+        assert_eq!((stopped.exit_code, stopped.stdout.as_str()), (1, ""));
+        let (why, page) = stopped
+            .stderr
+            .split_once(CHAIN_STOPPED_SAID)
+            .expect("the page it stopped at, told from the refusal");
+        assert_eq!(why, "zerocode-browser: 「담기」 누르지 않았습니다\n");
+        assert_eq!(page, format!("\n{read}"), "what the read would have said, whole");
+        assert_eq!(evidence_runtime::kept_refusal(&stopped).as_deref(), Some(why));
+        for unread in [None, Some(browser_refused("zerocode-browser: 답이 없습니다\n"))] {
+            let alone = stopped_and_read(refused(), unread);
+            assert_eq!((alone.exit_code, alone.stderr), (1, refused().stderr));
+        }
+        assert_eq!(evidence_runtime::kept_refusal(&refused()), Some(refused().stderr));
+        assert_eq!(evidence_runtime::kept_refusal(&browser_said("누름\n")), None);
+
+        // Whether an act stands in a chain is asked before the door's own look
+        // for a press by words, which waits the act before it out; what the page
+        // shows is read once the tab is let go of, inside the one budget, and
+        // never into an answer that is one JSON object.
+        let door = block_after(shipped_backend(), "async fn answer_browser_command(");
+        let steps = [
+            "cmd::browser::last_act(label).is_some()",
+            "look_for_name(app, argv, pane, expected_revision)",
+            "operation.settle(dispatched)",
+            "dispatched == crate::browser_workspace::Dispatch::NotSent",
+            "!answers_json(argv)",
+            "timeout_at(",
+            "stopped_and_read(",
+        ]
+        .map(|step| door.rfind(step).unwrap_or_else(|| panic!("no {step}")));
+        assert!(steps.is_sorted(), "{steps:?}");
+    }
+
     /// A read of the whole page asks once more, for what its text leaves out:
     /// a page slow to say it costs the read a second and no more, and the
     /// form it tells of is none its agent asked for, so a press by selector
