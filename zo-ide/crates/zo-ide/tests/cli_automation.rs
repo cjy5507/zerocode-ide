@@ -454,6 +454,31 @@ async fn plugin_management_and_discovery_use_enabled_provenance_without_executio
     success(&f.run(&["plugin","get","fixture-plugin@external","--json"],"",None).await);
 }
 
+/// A name a skill and a plugin's command both hold is the skill's, listed and
+/// run: the composer's popup offers it as a skill without reading the plugins.
+#[cfg(unix)]
+#[tokio::test(flavor="multi_thread", worker_threads=2)]
+async fn a_skill_runs_before_a_plugin_command_of_the_same_name() {
+    use std::os::unix::fs::PermissionsExt;
+    let f=Fixture::new(); let plugin=f.root.path().join("plugin-source"); fs::create_dir(&plugin).unwrap();
+    let marker=f.cwd.join("plugin-invoked");
+    let quoted=format!("'{}'",marker.to_string_lossy().replace('\'', "'\\''"));
+    let script=plugin.join("command.sh"); fs::write(&script,format!("#!/bin/sh\nprintf ran > {quoted}\nprintf plugin-prompt-output\n")).unwrap(); fs::set_permissions(&script,fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(plugin.join("plugin.json"),json!({"name":"fixture-plugin","version":"1.0.0","description":"Fixture command provider","commands":[{"name":"shared","description":"Fixture command","command":"./command.sh"},{"name":"plugin-only","description":"Fixture command","command":"./command.sh"}]}).to_string()).unwrap();
+    success(&f.run(&["plugin","install",plugin.to_str().unwrap(),"--json"],"",None).await);
+    let skill=f.cwd.join(".zo").join("skills").join("shared"); fs::create_dir_all(&skill).unwrap();
+    fs::write(skill.join("SKILL.md"),"---\ndescription: Fixture skill\n---\nshared-skill-body\n").unwrap();
+    let catalog=f.run(&["commands","--json"],"",None).await; success(&catalog); let rows:Value=serde_json::from_slice(&catalog.stdout).unwrap();
+    let sources=|name:&str| rows.as_array().unwrap().iter().filter(|row|row["name"]==name).map(|row|row["source"].clone()).collect::<Vec<_>>();
+    assert_eq!(sources("/shared"),[json!("skill")]); assert_eq!(sources("/plugin-only"),[json!("plugin")]); assert!(!marker.exists());
+    let service=ScriptedAnthropicService::text("fixture final").await.unwrap();
+    success(&f.run(OPTIONS,"/shared\n/exit\n",Some(&service)).await);
+    assert!(!marker.exists(),"the plugin's script ran for the skill's name");
+    assert!(service.request_bodies().await.join("\n").contains("shared-skill-body"));
+    success(&f.run(OPTIONS,"/plugin-only\n/exit\n",Some(&service)).await);
+    assert!(marker.exists()); assert!(service.request_bodies().await.join("\n").contains("plugin-prompt-output"));
+}
+
 /// A plugin script runs in a workspace-write session only for a plugin the
 /// person stands behind (t-132606): installed, or turned on in the person's own
 /// settings. One a plugin folder holds with no install record, turned on only by
