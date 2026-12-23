@@ -2724,10 +2724,14 @@ fn carry_out<T>(
     chosen
 }
 
+/// The plan over the saved logins' last readings. `agy` holds one login, and one
+/// somebody made outside this window is kept nowhere else: with nobody asked, the
+/// window leaves only the login it chose, which `holds` says `agy` has now.
 fn compute_antigravity_plan(
     config_root: &Path,
     local_data_root: &Path,
     mode: AutoSwitchMode,
+    holds: impl FnOnce(&str) -> bool,
     now_ms: i64,
 ) -> SwitchPlan {
     let store = antigravity_accounts::read_store(config_root);
@@ -2745,13 +2749,18 @@ fn compute_antigravity_plan(
             )
         })
         .collect();
-    login_plan(
+    let plan = login_plan(
         &antigravity_pick_file(local_data_root),
         mode,
         active,
         gauges,
         now_ms,
-    )
+    );
+    let unasked = plan.mode == AutoSwitchMode::Auto && plan.acts();
+    if unasked && !plan.active.as_deref().is_some_and(holds) {
+        return plan.held();
+    }
+    plan
 }
 
 /// The mode Antigravity's switch runs under. Its gauge is off until somebody
@@ -2770,10 +2779,11 @@ pub(super) fn antigravity_account_usage_report(
     config_root: &Path,
     local_data_root: &Path,
     settings: &SettingsDocument,
+    holds: impl FnOnce(&str) -> bool,
     now_ms: i64,
 ) -> AccountUsageReport {
     let mode = antigravity_switch_mode(settings);
-    let plan = compute_antigravity_plan(config_root, local_data_root, mode, now_ms);
+    let plan = compute_antigravity_plan(config_root, local_data_root, mode, holds, now_ms);
     let readings = if settings.antigravity_usage_enabled {
         account_readings(&antigravity_account_usage_file(local_data_root))
     } else {
@@ -2794,10 +2804,11 @@ pub(super) fn apply_antigravity_account_switch_at(
     settings: &SettingsDocument,
     token: &str,
     by: &str,
+    holds: impl FnOnce(&str) -> bool,
     now_ms: i64,
 ) -> Result<AntigravityAccount, String> {
     let mode = antigravity_switch_mode(settings);
-    let plan = compute_antigravity_plan(config_root, local_data_root, mode, now_ms);
+    let plan = compute_antigravity_plan(config_root, local_data_root, mode, holds, now_ms);
     let pick_file = antigravity_pick_file(local_data_root);
     let selected = carry_out(&pick_file, &plan, token, by, |to| {
         antigravity_accounts::select_account(config_root, to)
@@ -3829,16 +3840,10 @@ mod tests {
         assert_eq!(recovered.active.as_deref(), Some("c2"));
     }
 
-    /// Antigravity's gauge is off until a person turns it on: every row says so,
-    /// the figures kept from before switch nothing, and a yes held from then is
-    /// refused. While a turn still runs on the login the plan moves nothing, by a
-    /// token of its own.
-    #[test]
-    fn antigravity_switches_by_no_gauge_that_is_off_and_under_no_running_turn() {
+    /// Two saved Antigravity logins: `a1`, the chosen one, at its limit, and `a2`
+    /// with room. The settings beside them read the gauge and switch by `mode`.
+    fn seed_two_antigravity_accounts(config: &Path, local: &Path, now: i64) {
         use zerocode_core::antigravity_account::{AntigravityAccountStore, AntigravitySelection};
-        let config = tempfile::tempdir().expect("config dir");
-        let local = tempfile::tempdir().expect("local dir");
-        let now = 1_700_000_000_000;
         let saved = |id: &str| AntigravityAccount {
             id: id.to_string(),
             email: Some(format!("{id}@example.com")),
@@ -3855,20 +3860,36 @@ mod tests {
             verified_login: None,
         };
         std::fs::write(
-            config.path().join(antigravity_accounts::ACCOUNT_STORE_FILE),
+            config.join(antigravity_accounts::ACCOUNT_STORE_FILE),
             serde_json::to_vec(&store).expect("render the store"),
         )
         .expect("write the store");
-        let readings = antigravity_account_usage_file(local.path());
+        let readings = antigravity_account_usage_file(local);
         land_account_reading(&readings, "a1", &codex_snapshot("a1", 95, 20, now));
         land_account_reading(&readings, "a2", &codex_snapshot("a2", 5, 5, now));
-        let set_to = |enabled| SettingsDocument {
+    }
+
+    fn antigravity_settings(enabled: bool, mode: AutoSwitchMode) -> SettingsDocument {
+        SettingsDocument {
             antigravity_usage_enabled: enabled,
-            antigravity_autoswitch_mode: AutoSwitchMode::Auto,
+            antigravity_autoswitch_mode: mode,
             ..SettingsDocument::default()
-        };
+        }
+    }
+
+    /// Antigravity's gauge is off until a person turns it on: every row says so,
+    /// the figures kept from before switch nothing, and a yes held from then is
+    /// refused. While a turn still runs on the login the plan moves nothing, by a
+    /// token of its own.
+    #[test]
+    fn antigravity_switches_by_no_gauge_that_is_off_and_under_no_running_turn() {
+        let config = tempfile::tempdir().expect("config dir");
+        let local = tempfile::tempdir().expect("local dir");
+        let now = 1_700_000_000_000;
+        seed_two_antigravity_accounts(config.path(), local.path(), now);
+        let set_to = |enabled| antigravity_settings(enabled, AutoSwitchMode::Auto);
         let report = |settings: &SettingsDocument| {
-            antigravity_account_usage_report(config.path(), local.path(), settings, now)
+            antigravity_account_usage_report(config.path(), local.path(), settings, |_| true, now)
         };
 
         let on = report(&set_to(true));
@@ -3887,6 +3908,7 @@ mod tests {
             &set_to(false),
             &on.plan.token,
             "auto",
+            |_| true,
             now,
         );
         assert!(late.is_err());
@@ -3896,6 +3918,44 @@ mod tests {
         assert!(!held.acts());
         assert_eq!(held.landing, held.active);
         assert_ne!(held.token, token);
+    }
+
+    /// `agy` holds one login. One somebody made outside this window is saved
+    /// nowhere, and the window writes over it only when a person says so.
+    #[test]
+    fn antigravity_is_switched_unasked_only_off_the_login_the_window_chose() {
+        let config = tempfile::tempdir().expect("config dir");
+        let local = tempfile::tempdir().expect("local dir");
+        let now = 1_700_000_000_000;
+        seed_two_antigravity_accounts(config.path(), local.path(), now);
+        let plan = |mode, agy_holds: &str| {
+            antigravity_account_usage_report(
+                config.path(),
+                local.path(),
+                &antigravity_settings(true, mode),
+                |id| id == agy_holds,
+                now,
+            )
+            .plan
+        };
+
+        let chosen = plan(AutoSwitchMode::Auto, "a1");
+        assert!(chosen.acts());
+        assert!(!plan(AutoSwitchMode::Auto, "unsaved").acts());
+        // Signed in as somebody else after the window was shown the plan.
+        let late = apply_antigravity_account_switch_at(
+            config.path(),
+            local.path(),
+            &antigravity_settings(true, AutoSwitchMode::Auto),
+            &chosen.token,
+            "auto",
+            |_| false,
+            now,
+        );
+        assert!(late.is_err_and(|why| why.contains("상황이 바뀌어")));
+
+        // A person who is asked first still decides.
+        assert!(plan(AutoSwitchMode::Ask, "unsaved").acts());
     }
 
     /// A login that would not be chosen sits out one cooldown as a candidate,

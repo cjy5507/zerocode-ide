@@ -669,6 +669,7 @@ pub(crate) fn antigravity_account_usage(state: State<'_, AppState>) -> AccountUs
         state.config_root(),
         state.local_data_root(),
         &settings,
+        |id| antigravity_accounts::require_signed_in_as(state.config_root(), id).is_ok(),
         epoch_ms_now(),
     );
     if report.plan.mode == AutoSwitchMode::Auto
@@ -828,6 +829,7 @@ pub(crate) fn apply_antigravity_account_switch(
         &settings,
         &token,
         switched_by(&hand),
+        |id| antigravity_accounts::require_signed_in_as(state.config_root(), id).is_ok(),
         epoch_ms_now(),
     )?;
     // The open panes are told without a time limit, and no bot waits for them.
