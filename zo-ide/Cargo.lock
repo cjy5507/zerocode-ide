@@ -3295,6 +3295,7 @@ dependencies = [
  "ignore",
  "image",
  "judgment-provider",
+ "model-prices",
  "nix 0.29.0",
  "nucleo",
  "pdf-extract",

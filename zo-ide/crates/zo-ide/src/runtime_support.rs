@@ -1702,9 +1702,7 @@ fn spawn_model_discovery_refresh(policy: runtime::model_discovery::UpdatePolicy)
     // A test gets here only from the harness's environment, where discovery
     // is off (t-44087).
     crate::support::test_env_ready();
-    if policy == runtime::model_discovery::UpdatePolicy::Pinned
-        || std::env::var_os("ZO_DISABLE_MODEL_DISCOVERY").is_some()
-    {
+    if !runtime::model_discovery::lists_decide(policy) {
         return;
     }
     let now = runtime::model_discovery::now_secs();
@@ -1737,6 +1735,7 @@ fn spawn_model_discovery_refresh(policy: runtime::model_discovery::UpdatePolicy)
 /// stderr (the log file, in an interactive run) what was learned and which
 /// source refused. Nothing due writes nothing.
 fn refresh_model_discovery_cache(now: u64, ttl: u64) {
+    runtime::price_feed::refresh(now, ttl);
     let Some(catalog) = runtime::model_discovery::discover_due(now, ttl) else {
         return;
     };

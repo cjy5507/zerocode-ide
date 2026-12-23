@@ -117,7 +117,7 @@ pub const DEFAULT_TTL_SECS: u64 = LIVE_TTL_SECS;
 const SETTINGS_MODEL_KEY: &str = "model";
 const CACHE_DIR: &str = "model-catalog";
 const CACHE_FILE: &str = "discovered.json";
-const HTTP_TIMEOUT: Duration = Duration::from_secs(6);
+pub(crate) const HTTP_TIMEOUT: Duration = Duration::from_secs(6);
 const ANTHROPIC_DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
 const ANTHROPIC_OAUTH_BETA: &str = "oauth-2025-04-20";
 const GOOGLE_MODELS_URL: &str = "https://generativelanguage.googleapis.com/v1beta/models?pageSize=200";
@@ -636,7 +636,7 @@ pub fn save(catalog: &DiscoveredCatalog) -> io::Result<()> {
 /// never sees half a cache. The cache is shared by every zo process, and two of
 /// them can refresh at once: each write gets a temporary name no other write
 /// has (process id and sequence), and a failed write leaves none behind.
-pub fn save_to(path: &Path, catalog: &DiscoveredCatalog) -> io::Result<()> {
+pub fn save_to(path: &Path, catalog: &impl Serialize) -> io::Result<()> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -849,6 +849,27 @@ async fn body_after(response: reqwest::Response, status: reqwest::StatusCode) ->
     }
 }
 
+/// Send `request`, naming the answer already held by its `etag` so an
+/// unchanged one comes back as an empty `304`: the status, the body and the
+/// etag of the answer.
+pub(crate) async fn send_unless_current(
+    mut request: reqwest::RequestBuilder,
+    etag: Option<String>,
+) -> Result<(reqwest::StatusCode, String, Option<String>), Fault> {
+    if let Some(etag) = etag {
+        request = request.header(reqwest::header::IF_NONE_MATCH, etag);
+    }
+    let response = request.send().await.map_err(|error| Fault::transport(&error))?;
+    let status = response.status();
+    let answered_etag = response
+        .headers()
+        .get(reqwest::header::ETAG)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    let body = body_after(response, status).await?;
+    Ok((status, body, answered_etag))
+}
+
 /// What one source answers: its rows, or its name and why not.
 pub type SourceAnswer = Result<Answered, (String, Fault)>;
 
@@ -1014,7 +1035,7 @@ pub fn refresh_noting(
 /// shape, so no masking can promise to catch every value; the line holds
 /// only words [`FailureKind::key`] chose and a number the response carried
 /// (t-76896, t-76984).
-fn failure_line(fault: &Fault) -> String {
+pub(crate) fn failure_line(fault: &Fault) -> String {
     match fault.http_status {
         Some(status) => format!("{} (HTTP {status})", fault.kind.key()),
         None => fault.kind.key().to_string(),
@@ -1303,7 +1324,14 @@ pub fn unlisted_since_in(catalog: &DiscoveredCatalog, id: &str) -> Option<u64> {
 /// rows are the list.
 #[must_use]
 pub fn lists_decide(policy: UpdatePolicy) -> bool {
-    policy != UpdatePolicy::Pinned && std::env::var_os("ZO_DISABLE_MODEL_DISCOVERY").is_none()
+    policy != UpdatePolicy::Pinned && !turned_off()
+}
+
+/// Whether this process may ask nobody: neither the providers for their
+/// models nor the price lists ([`crate::price_feed`]).
+#[must_use]
+pub fn turned_off() -> bool {
+    std::env::var_os("ZO_DISABLE_MODEL_DISCOVERY").is_some()
 }
 
 /// Whether `catalog` lists the shipped `id` of `kind` today: a source of its
@@ -2022,18 +2050,7 @@ pub fn fetch_chatgpt_models(
         if let Some(account_id) = account_id {
             request = request.header("chatgpt-account-id", account_id);
         }
-        if let Some(etag) = etag_sent {
-            request = request.header("if-none-match", etag);
-        }
-        let response = request.send().await.map_err(|error| Fault::transport(&error))?;
-        let status = response.status();
-        let answered_etag = response
-            .headers()
-            .get(reqwest::header::ETAG)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_string);
-        let body = body_after(response, status).await?;
-        Ok::<_, Fault>((status, body, answered_etag))
+        send_unless_current(request, etag_sent).await
     })?;
     if status == reqwest::StatusCode::NOT_MODIFIED {
         // Only an etag that was sent can have been answered "unchanged".

@@ -3757,6 +3757,11 @@ fn main() -> ExitCode {
             }
             // The stats head's counters, read from disk once and kept.
             stats_events_store::open(managed.config_root());
+            // Token prices as zo last learned them, beside the shipped rows:
+            // every estimate this window draws reads both.
+            if let Some(zo_home) = api_routers::zo_settings_path().as_deref().and_then(Path::parent) {
+                model_prices::follow(zo_home.join(model_prices::LIVE_FILE));
+            }
             // The phone link (stage 1): read its book, and bring it back up off
             // this thread only when a person had turned it on.
             phone_link::boot(&handle, managed.local_data_root());

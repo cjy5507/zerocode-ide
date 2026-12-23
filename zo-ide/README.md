@@ -9,7 +9,9 @@
 - **계정**: 창이 고른 계정을 `CLAUDE_CONFIG_DIR`/`CODEX_HOME`으로 받고, 전환은 채널 `auth.reload`로 값이 온다. `~/.codex`를 몰래 쓰지 않는다.
 - **모델 카탈로그**: shipped 표 + 발견 계층(codex 캐시·Anthropic `/v1/models`·Google·Antigravity) → 가족 별칭(`fable`·`opus`·`sol`·`gemini-flash`…).
   모델의 사실(effort 목록·fast 티어·capabilities·가족·이름)은 카탈로그 행의 필드이고 코드는 id 문법과 프로바이더 기본값만 안다 — 새 세대
-  (GPT-6 astra)는 발견되는 날 `openai-latest`를 넘겨받고 `astra`·`gpt-6` 별칭을 얻는다. `zo models [--refresh]`, 정책 `modelUpdatePolicy auto|notify|pinned`, TTL 6 h.
+  (GPT-6 astra)는 발견되는 날 `openai-latest`를 넘겨받고 `astra`·`gpt-6` 별칭을 얻는다. `zo models [--refresh]`, 정책 `modelUpdatePolicy auto|notify|pinned`, TTL 1 h.
+  토큰 가격도 그때 함께 새로 받는다: models.dev의 공급자별 가격 목록을 `<zo home>/cache/model-catalog/prices.json`에 두고 zo와 창이 같이 읽는다. 바이너리에 실린 확인된 가격이 먼저고,
+  거기 없는 모델과 그 뒤에 바뀐 가격만 이 파일이 채운다. `ZO_DISABLE_MODEL_DISCOVERY`는 둘 다 끈다.
 - **TUI**: codex 식 접기·리사이즈 재접기·인라인 팝업, Working 줄이 현재 도구·대상·경과와 헬퍼 파도, 15 s 뒤 모델 대기, 60 s 뒤 정적을 말한다.
 - **서브에이전트**: `Agent`·`SpawnMultiAgent`·`Workflow`·`Task`. 인라인 헬퍼 또는 팀메이트 판(`--teammate <dir>`, 창이 판을 연다).
 - **난이도 오케스트레이션**: 스마트 라우터가 매 턴을 판정하고, `Large`면 호스트가 먼저 최대 4갈래 읽기 전용 사전 분석을 병렬로 돌려 결과를 문맥에 앉힌 뒤 모델이 그 위에서 종합한다(`smart.orchestration auto|model|off`, 배너로 무엇을 하는지 먼저 말한다). Medium 이하는 모델이 이끈다 — `docs/design/zo-orchestration-by-difficulty.md`.

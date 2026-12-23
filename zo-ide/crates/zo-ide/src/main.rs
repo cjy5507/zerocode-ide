@@ -54,6 +54,9 @@ fn main() -> ExitCode {
     // catalog this process declares instead of answering from the shipped
     // seed alone (t-44087).
     api::install_model_catalog_loader(zo_ide::runtime_support::load_model_catalog);
+    // And before anything asks a price: what discovery last learned of them
+    // stands beside the shipped rows.
+    runtime::price_feed::follow();
     // This process owns its workspaces: zo's own bookkeeping (`.zo/turns`)
     // lives beside the transcript under `~/.zo/projects/<slug>`,
     // never in the person's checkout. The crates keep the in-tree default for

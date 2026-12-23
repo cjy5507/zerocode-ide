@@ -60,6 +60,7 @@ pub mod patch_review;
 pub mod permission_enforcer;
 mod permissions;
 mod picture_budget;
+pub mod price_feed;
 mod prompt;
 pub mod prompt_cache_breaks;
 pub mod request_timings;
