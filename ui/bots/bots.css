@@ -83,10 +83,6 @@ body {
   white-space: nowrap;
 }
 
-.bots-pill-subtle {
-  color: var(--ink-label);
-}
-
 .bots-pill {
   transition: color var(--motion-fast) var(--ease-standard);
 }
@@ -144,6 +140,7 @@ body {
 
 .bots-btn:focus-visible,
 .bots-external > summary:focus-visible,
+.bots-fold:focus-visible,
 .bots-disclosure > summary:focus-visible,
 .bots-msg-meta summary:focus-visible,
 .bots-insp-tab:focus-visible,
@@ -373,7 +370,8 @@ body {
 }
 
 /* The disclosure mark is one chevron turned by the fold's own state. */
-.bots-external > summary::before {
+.bots-external > summary::before,
+.bots-fold::before {
   content: "";
   width: 6px;
   height: 6px;
@@ -383,7 +381,8 @@ body {
   transition: transform var(--motion-fast) var(--ease-standard);
 }
 
-.bots-external[open] > summary::before {
+.bots-external[open] > summary::before,
+.bots-fold[aria-expanded="true"]::before {
   transform: rotate(45deg);
 }
 
@@ -430,6 +429,26 @@ body {
 
 #inspector-bot-docs .bots-section-head {
   justify-content: flex-end;
+}
+
+.bots-fold {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  letter-spacing: inherit;
+  text-transform: inherit;
+  cursor: pointer;
+  transition: color var(--motion-fast) var(--ease-standard);
+}
+
+.bots-fold:hover {
+  color: var(--ink-chalk);
 }
 
 .bots-list,
@@ -595,11 +614,81 @@ body {
 }
 
 .bots-item-sub {
-  font-size: 11px;
+  font: var(--type-label-12);
+  font-family: inherit;
   color: var(--ink-mist);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+/* What a bot or a room is at, in one line: a dot and a word beside the colour. Blue is only for what waits for the
+ * person. */
+[data-standing="busy"] .bots-item-sub,
+#room-status-text[data-standing="busy"],
+#room-discussion-progress-text {
+  color: var(--signal-ready-ink);
+}
+
+[data-standing="you"] .bots-item-sub,
+#room-status-text[data-standing="you"] {
+  color: var(--signal-you-ink);
+  font-weight: 500;
+}
+
+[data-standing="held"] .bots-item-sub {
+  color: var(--signal-wait-ink);
+}
+
+[data-standing="failed"] .bots-item-sub {
+  color: var(--signal-halt-ink);
+}
+
+[data-standing]:not([data-standing="rest"]) .bots-item-sub::before,
+#room-status-text:not([data-standing="rest"])::before,
+#room-discussion-progress-text::before {
+  content: "";
+  display: inline-block;
+  inline-size: var(--status-dot);
+  block-size: var(--status-dot);
+  margin-inline-end: var(--status-dot);
+  border-radius: 50%;
+  background: currentColor;
+  vertical-align: 1px;
+}
+
+/* Folded, each row is its face. The words stay for a screen reader and in the face's own tip. */
+.bots-list.is-folded {
+  flex-flow: row wrap;
+  gap: 2px;
+}
+
+.bots-list.is-folded .bots-item {
+  padding: var(--space-1);
+}
+
+.bots-list.is-folded .bots-item::before,
+.bots-list.is-folded .bots-row-edit {
+  display: none;
+}
+
+.bots-list.is-folded .bots-item[aria-current="true"] {
+  border-color: var(--edge-mark);
+}
+
+.bots-list.is-folded .bots-item-meta {
+  position: absolute;
+  inline-size: 1px;
+  block-size: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+
+/* Small at once: while they shrank, the last of six faces would stand on a second line. */
+.bots-list.is-folded .bot-avatar {
+  width: var(--control-height-sm);
+  height: var(--control-height-sm);
+  transition-property: opacity;
 }
 
 .bots-channels-box {
@@ -798,6 +887,17 @@ body {
   display: flex;
   flex-direction: column;
   gap: 8px;
+}
+
+#routines-list:empty {
+  padding: 0;
+}
+
+#routines-none {
+  margin: 0;
+  padding-inline: var(--space-1);
+  color: var(--ink-mist);
+  font: var(--type-label-12);
 }
 
 .bots-routine-card {
@@ -1333,181 +1433,115 @@ body {
   color: var(--signal-halt-ink);
 }
 
-/* Per-AI dot concept streaming: provider accent + distinct shape and motion rhythm. */
-.bots-live-provider {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 1px var(--space-2);
-  border-radius: var(--radius-pill);
-  border: var(--rule-width) solid color-mix(in srgb, var(--ink-mist) 36%, var(--edge-rule));
-  background: color-mix(in srgb, var(--ink-mist) 10%, var(--surface-raised));
-  color: var(--ink-mist);
-  font: var(--type-label-12);
-}
-
-.bots-live-provider[data-provider="claude"],
-[data-provider="claude"] .bots-live-provider {
-  border-color: color-mix(in srgb, var(--agent-accent-claude) 36%, var(--edge-rule));
-  background: color-mix(in srgb, var(--agent-accent-claude) 10%, var(--surface-raised));
-}
-
-.bots-live-provider[data-provider="codex"],
-[data-provider="codex"] .bots-live-provider {
-  border-color: color-mix(in srgb, var(--agent-accent-codex) 36%, var(--edge-rule));
-  background: color-mix(in srgb, var(--agent-accent-codex) 10%, var(--surface-raised));
-}
-
-.bots-live-provider[data-provider="antigravity"],
-[data-provider="antigravity"] .bots-live-provider {
-  border-color: color-mix(in srgb, var(--agent-accent-antigravity) 36%, var(--edge-rule));
-  background: color-mix(in srgb, var(--agent-accent-antigravity) 10%, var(--surface-raised));
-}
-
-.bots-live-provider[data-provider="zo_endpoint"],
-[data-provider="zo_endpoint"] .bots-live-provider {
-  border-color: color-mix(in srgb, var(--agent-accent-zo) 36%, var(--edge-rule));
-  background: color-mix(in srgb, var(--agent-accent-zo) 10%, var(--surface-raised));
-}
-
-.bots-live-provider[data-provider="acp"],
-[data-provider="acp"] .bots-live-provider {
-  border-color: color-mix(in srgb, var(--signal-done) 36%, var(--edge-rule));
-  background: color-mix(in srgb, var(--signal-done) 10%, var(--surface-raised));
-}
-
+/* Each AI's dots have a shape, a colour and a rhythm of their own. */
 .bots-live-dots {
   display: inline-flex;
   align-items: center;
   gap: 3px;
 }
 
-/* A turn that is on and has said nothing yet. */
-.bots-bubble.is-waiting {
-  padding-block: var(--space-3);
-}
-
-.bots-bubble.is-waiting .bots-msg-text {
+/* The foot of a bubble being written. Until its first words, the bubble is this line. */
+.bots-live-line {
   display: flex;
   align-items: center;
-  gap: var(--space-1);
+  gap: var(--space-2);
+  color: var(--ink-mist);
+  font: var(--type-label-12);
+}
+
+.bots-bubble.is-streaming > .bots-live-line {
+  margin-block-start: var(--space-1);
 }
 
 .bots-bubble.is-streaming {
   border-color: color-mix(in srgb, var(--ink-mist) 48%, var(--edge-mark));
 }
 
-.bots-typing-dot,
-.bots-live-dot {
+.bots-typing-dot {
   display: inline-block;
   border-radius: 50%;
   background: var(--ink-mist);
   animation: bots-typing 1.2s ease-in-out infinite;
-}
-
-.bots-typing-dot {
   width: 6px;
   height: 6px;
 }
 
-.bots-live-dot {
-  width: var(--dot-size);
-  height: var(--dot-size);
-}
-
-.bots-typing-dot:nth-child(2),
-.bots-live-dot:nth-child(2) {
+.bots-typing-dot:nth-child(2) {
   animation-delay: 150ms;
 }
 
-.bots-typing-dot:nth-child(3),
-.bots-live-dot:nth-child(3) {
+.bots-typing-dot:nth-child(3) {
   animation-delay: 300ms;
 }
 
-[data-provider="claude"] .bots-typing-dot,
-[data-provider="claude"] .bots-live-dot {
+[data-provider="claude"] .bots-typing-dot {
   border-radius: 50%;
   background: var(--agent-accent-claude);
   animation: bots-dot-claude 1.35s ease-in-out infinite;
 }
 
-[data-provider="claude"] .bots-typing-dot:nth-child(2),
-[data-provider="claude"] .bots-live-dot:nth-child(2) {
+[data-provider="claude"] .bots-typing-dot:nth-child(2) {
   animation-delay: 180ms;
 }
 
-[data-provider="claude"] .bots-typing-dot:nth-child(3),
-[data-provider="claude"] .bots-live-dot:nth-child(3) {
+[data-provider="claude"] .bots-typing-dot:nth-child(3) {
   animation-delay: 360ms;
 }
 
-[data-provider="codex"] .bots-typing-dot,
-[data-provider="codex"] .bots-live-dot {
+[data-provider="codex"] .bots-typing-dot {
   border-radius: var(--radius-xs);
   background: var(--agent-accent-codex);
   animation: bots-dot-codex 0.95s ease-in-out infinite;
 }
 
-[data-provider="codex"] .bots-typing-dot:nth-child(2),
-[data-provider="codex"] .bots-live-dot:nth-child(2) {
+[data-provider="codex"] .bots-typing-dot:nth-child(2) {
   animation-delay: 110ms;
 }
 
-[data-provider="codex"] .bots-typing-dot:nth-child(3),
-[data-provider="codex"] .bots-live-dot:nth-child(3) {
+[data-provider="codex"] .bots-typing-dot:nth-child(3) {
   animation-delay: 220ms;
 }
 
-[data-provider="antigravity"] .bots-typing-dot,
-[data-provider="antigravity"] .bots-live-dot {
+[data-provider="antigravity"] .bots-typing-dot {
   border-radius: 1px;
   background: var(--agent-accent-antigravity);
   animation: bots-dot-antigravity 1.45s ease-in-out infinite;
 }
 
-[data-provider="antigravity"] .bots-typing-dot:nth-child(2),
-[data-provider="antigravity"] .bots-live-dot:nth-child(2) {
+[data-provider="antigravity"] .bots-typing-dot:nth-child(2) {
   animation-delay: 210ms;
 }
 
-[data-provider="antigravity"] .bots-typing-dot:nth-child(3),
-[data-provider="antigravity"] .bots-live-dot:nth-child(3) {
+[data-provider="antigravity"] .bots-typing-dot:nth-child(3) {
   animation-delay: 420ms;
 }
 
-[data-provider="zo_endpoint"] .bots-typing-dot,
-[data-provider="zo_endpoint"] .bots-live-dot {
+[data-provider="zo_endpoint"] .bots-typing-dot {
   border-radius: 50%;
   background: var(--agent-accent-zo);
   animation: bots-dot-endpoint 1.15s ease-in-out infinite;
 }
 
-[data-provider="zo_endpoint"] .bots-typing-dot:nth-child(2),
-[data-provider="zo_endpoint"] .bots-live-dot:nth-child(2) {
+[data-provider="zo_endpoint"] .bots-typing-dot:nth-child(2) {
   animation-delay: 160ms;
 }
 
-[data-provider="zo_endpoint"] .bots-typing-dot:nth-child(3),
-[data-provider="zo_endpoint"] .bots-live-dot:nth-child(3) {
+[data-provider="zo_endpoint"] .bots-typing-dot:nth-child(3) {
   animation-delay: 320ms;
 }
 
-[data-provider="acp"] .bots-typing-dot,
-[data-provider="acp"] .bots-live-dot {
+[data-provider="acp"] .bots-typing-dot {
   border-radius: 1px;
   background: var(--signal-done);
   transform: rotate(45deg);
   animation: bots-dot-acp 1.25s steps(3, end) infinite;
 }
 
-[data-provider="acp"] .bots-typing-dot:nth-child(2),
-[data-provider="acp"] .bots-live-dot:nth-child(2) {
+[data-provider="acp"] .bots-typing-dot:nth-child(2) {
   animation-delay: 140ms;
 }
 
-[data-provider="acp"] .bots-typing-dot:nth-child(3),
-[data-provider="acp"] .bots-live-dot:nth-child(3) {
+[data-provider="acp"] .bots-typing-dot:nth-child(3) {
   animation-delay: 280ms;
 }
 
@@ -2637,7 +2671,6 @@ h3.bots-md-h {
 :root[data-window-hidden="true"] .bot-avatar,
 :root[data-window-hidden="true"] .bot-avatar *,
 :root[data-window-hidden="true"] .bots-typing-dot,
-:root[data-window-hidden="true"] .bots-live-dot,
 :root[data-window-hidden="true"] .bots-live-slot,
 :root[data-window-hidden="true"] .bots-live-slot *,
 :root[data-window-hidden="true"] .bots-room-progress-fill {
@@ -2698,9 +2731,9 @@ h3.bots-md-h {
 .bots-room-bar {
   display: flex;
   align-items: center;
-  gap: var(--space-2);
+  gap: var(--space-1) var(--space-2);
   flex-wrap: wrap;
-  padding: var(--space-3) var(--space-4);
+  padding: var(--space-2) var(--space-4);
   background: var(--surface-deck);
   border-bottom: 1px solid var(--edge-rule);
 }
@@ -2715,24 +2748,52 @@ h3.bots-md-h {
 }
 
 .bots-room-topic {
-  flex: 0 1 auto;
-  display: flex;
-  flex-direction: column;
-  flex-wrap: wrap;
-  gap: var(--space-1) var(--space-2);
   margin: 0;
   min-width: 0;
   overflow-wrap: break-word;
   font: var(--type-heading-16);
 }
 
+/* Always one line high, so the talk under it does not move when a turn starts or ends. */
+.bots-room-status {
+  order: 1;
+  flex: 1 0 100%;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  min-height: 1lh;
+  color: var(--ink-mist);
+  font: var(--type-label-12);
+}
+
+#room-status-text,
+#room-discussion-progress-text,
+#room-topic {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* What waits for the person keeps its room; the discussion's line gives way, and the topic takes what is left. */
+#room-status-text[data-standing="you"] {
+  flex: none;
+  max-width: 100%;
+}
+
+#room-topic {
+  flex: 1 1 0;
+}
+
+#room-status-text:empty,
 #room-topic:empty {
   display: none;
 }
 
-#room-topic {
-  color: var(--ink-mist);
-  font: var(--type-label-13);
+:is(#room-status-text:not(:empty), .bots-room-progress:not([hidden])) ~ #room-topic::before {
+  content: "·";
+  margin-inline-end: var(--space-2);
 }
 
 #btn-room-settings {
@@ -2750,6 +2811,7 @@ h3.bots-md-h {
 }
 
 #room-details[open] {
+  order: 2;
   flex-basis: 100%;
   min-width: 0;
 }
@@ -2832,15 +2894,13 @@ h3.bots-md-h {
   height: var(--space-5);
 }
 
-.bots-room-members .bots-room-chip:is(.is-chair, :hover),
-.bots-room-members .bots-room-chip:has(.bots-room-activity) {
+.bots-room-members .bots-room-chip:is(.is-chair, :hover) {
   color: var(--ink-chalk);
   background: var(--bot-wash);
   border-color: var(--bot-rule);
 }
 
-.bots-room-chair,
-.bots-room-activity {
+.bots-room-chair {
   color: var(--bot-ink);
   font: var(--type-label-12);
 }
@@ -3303,13 +3363,9 @@ h3.bots-md-h {
   padding-block: var(--space-1);
 }
 
-.bots-live-status + .bots-msg-row:has(.bots-msg-text:empty) {
-  display: none;
-}
-
 .bots-live-activity {
-  color: var(--ink-label);
-  font: var(--type-label-12);
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .bots-live-activity[hidden] {
@@ -3317,21 +3373,15 @@ h3.bots-md-h {
 }
 
 .bots-elapsed {
-  color: var(--ink-mist);
-  font: var(--type-label-12-mono);
+  flex: none;
   font-variant-numeric: tabular-nums;
 }
 
 .bots-room-progress {
+  min-width: 0;
   display: inline-flex;
   align-items: center;
   gap: var(--space-2);
-  padding: 2px var(--space-2);
-  border: var(--rule-width) solid var(--edge-rule);
-  border-radius: var(--radius-pill);
-  background: var(--surface-well);
-  color: var(--ink-chalk);
-  font: var(--type-label-12);
 }
 
 .bots-room-progress[hidden] {
@@ -3507,7 +3557,7 @@ h3.bots-md-h {
 
 .bots-msg-metrics {
   color: var(--ink-label);
-  font: var(--type-label-12-mono);
+  font-variant-numeric: tabular-nums;
 }
 
 /* The room above is the summary's focus ring. */
@@ -3999,24 +4049,10 @@ h3.bots-md-h {
   white-space: nowrap;
 }
 
-.bots-room-bg-indicator {
-  border-color: var(--signal-you);
-  background: var(--signal-you-ground);
-  color: var(--signal-you-ink);
-  transition:
-    color var(--motion-fast) var(--ease-standard),
-    border-color var(--motion-fast) var(--ease-standard);
-}
-
-.bots-room-bg-indicator[hidden] {
-  display: none;
-}
-
 @media (prefers-reduced-motion: reduce) {
   .bot-avatar,
   .bot-avatar *,
   .bots-typing-dot,
-  .bots-live-dot,
   .bots-btn,
   .bots-pill,
   .bots-insp-tab,
@@ -4047,6 +4083,8 @@ h3.bots-md-h {
   .bots-folder-name,
   .bots-md-copy,
   .bots-external > summary::before,
+  .bots-fold,
+  .bots-fold::before,
   .bots-question-option,
   .bots-modal-foot,
   .bots-room-progress-fill,
@@ -4058,8 +4096,7 @@ h3.bots-md-h {
   .bots-composer,
   .bots-cost-line,
   .bots-backup-option,
-  .bots-vault-result,
-  .bots-room-bg-indicator {
+  .bots-vault-result {
     animation: none !important;
     transition: none !important;
   }
@@ -4120,9 +4157,10 @@ h3.bots-md-h {
     overflow: hidden;
     text-overflow: ellipsis;
   }
-  .bots-room-topic {
-    flex-direction: row;
-    align-items: baseline;
+  /* Beside the room's name while it fits, so the talk keeps its height. */
+  .bots-room-status {
+    order: 0;
+    flex: 1 1 10rem;
   }
   .bots-composer {
     margin: var(--space-1);
