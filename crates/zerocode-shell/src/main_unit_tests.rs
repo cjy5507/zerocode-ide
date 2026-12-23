@@ -34106,10 +34106,10 @@ mod browser_look_settle_pin {
     use cmd::browser::{
         BROWSER_MARK_HELPERS, BROWSER_MARKS_BODY, BROWSER_OBSERVE_HELPERS, BROWSER_REMEASURE_BODY,
         BROWSER_SETTLE_BODY, BrowserLook, CLICK_SAID, CLICK_SAID_KEY, HeldSettle, PAGE_SEND_FAILED,
-        PAGE_TIMED_OUT, SettleReport, arrive_with, held_refusal, hold_settle, input_report,
+        PAGE_TIMED_OUT, SettleReport, Unread, arrive_with, held_refusal, hold_settle, input_report,
         input_said, last_act, look_after_held_settle, look_after_press, look_of, marks_json,
         marks_lines, note_act, page_failure, pressed_rect, read_parsed, settle_held,
-        settle_later_json, settle_with, take_held_settle, waited_for,
+        settle_later_json, settle_with, take_held_settle, unread_since, waited_for,
     };
     use serde_json::json;
     use std::time::Duration;
@@ -34318,7 +34318,7 @@ mod browser_look_settle_pin {
         // never into an answer that is one JSON object.
         let door = block_after(shipped_backend(), "async fn answer_browser_command(");
         let steps = [
-            "cmd::browser::last_act(label).is_some()",
+            "cmd::browser::unread_since(label)",
             "look_for_name(app, argv, pane, expected_revision)",
             "operation.settle(dispatched)",
             "dispatched == crate::browser_workspace::Dispatch::NotSent",
@@ -34355,13 +34355,23 @@ mod browser_look_settle_pin {
     #[test]
     fn an_act_is_waited_for_until_a_look_has_waited_it_out() {
         let tab = "browser-arrives";
-        assert_eq!(last_act(tab), None);
-        note_act(tab, (5, 5));
-        note_act(tab, (9, 12));
+        assert_eq!((last_act(tab), unread_since(tab)), (None, None));
+        note_act(tab, (5, 5), Unread::Written);
+        assert_eq!(unread_since(tab), Some(Unread::Written));
+        note_act(tab, (9, 12), Unread::Left);
         waited_for(tab, (5, 5));
         assert_eq!(last_act(tab), Some((9, 12)));
+        assert_eq!(unread_since(tab), Some(Unread::Left));
         waited_for(tab, (9, 12));
-        assert_eq!(last_act(tab), None);
+        assert_eq!((last_act(tab), unread_since(tab)), (None, None));
+        // What was written since does not bring back the page an act left.
+        assert_eq!(Unread::after("type", None), Unread::Written);
+        for left in ["open", "goto", "click", "press"] {
+            assert_eq!(Unread::after(left, None), Unread::Left, "{left}");
+        }
+        for wrote in ["type", "fill"] {
+            assert_eq!(Unread::after(wrote, Some(Unread::Left)), Unread::Left);
+        }
 
         // The wait stands inside the look's own hold on the tab: a person who
         // takes the tab ends it.
@@ -42114,6 +42124,52 @@ async fn a_browser_press_of_a_walk_is_told_the_words_that_hold_it() {
         "{said}"
     );
     assert!(cmd::browser::UNSENT_PAGE_CODES.contains(&cmd::browser::HELD_PRESS));
+}
+
+/// An agent that sends several acts in one command cannot see what the ones
+/// before a press did. A press behind them is told to leave a payment, a
+/// transfer and a deletion, whatever the person's settings ask about, and a
+/// send or a submit too where the page may be another than the one it read;
+/// its refusal says to look and send that press again, and is no walk's.
+#[tokio::test]
+async fn a_press_behind_an_act_not_yet_read_leaves_what_cannot_be_taken_back() {
+    use crate::computer_use::confirm::{behind_unread, held_on_this_walk, holding, policy};
+    use cmd::browser::{HELD_PRESS, Unread, page_failure};
+
+    let kinds = |unread| {
+        behind_unread(unread, async {
+            let rows = held_on_this_walk()?;
+            let kind = |row: &serde_json::Value| Some(row["kind"].as_str()?.to_string());
+            rows.as_array()?.iter().map(kind).collect::<Option<Vec<_>>>()
+        })
+    };
+    assert_eq!(kinds(None).await, None, "its page was read");
+    let wrote = kinds(Some(Unread::Written)).await.expect("held");
+    assert_eq!(wrote, ["payment", "transfer", "delete"]);
+    let left = kinds(Some(Unread::Left)).await.expect("held");
+    assert_eq!(left, ["payment", "transfer", "delete", "commit"]);
+
+    let refusal = |kind: &str| {
+        page_failure(&serde_json::json!({
+            "ok": false, "code": HELD_PRESS, "kind": kind, "said": "누름",
+        }))
+    };
+    let told = |kind| behind_unread(Some(Unread::Left), async move { refusal(kind) });
+    for (kind, word) in [("payment", "결제"), ("commit", "전송 · 제출")] {
+        let said = told(kind).await;
+        assert!(
+            said.contains(&format!("{word} 누름"))
+                && said.contains("이 누름만 다시")
+                && !said.contains(zerocode_core::computer_use::WALK_HELD_PRESS_SAID),
+            "{said}"
+        );
+    }
+    let walks = holding(policy(), async { refusal("payment") }).await;
+    assert!(walks.contains(zerocode_core::computer_use::WALK_HELD_PRESS_SAID));
+
+    let door = block_after(shipped_backend(), "async fn answer_browser_command(");
+    let step = &door[door.find("behind_unread(").expect("the press's step")..];
+    assert!(step.find("dispatch_browser_command(") < step.find("note_act("));
 }
 
 /// A refused save, and a refused 「다시 승인」, are answered with the
