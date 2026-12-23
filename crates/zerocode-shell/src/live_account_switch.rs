@@ -950,6 +950,8 @@ fn relaunch_pane_once(
         Ok((_, zo_channel)) => {
             door.attach(term, zo_channel);
             state.cadence().wake();
+            // It moved: why an earlier try left it where it was is over.
+            left_behind().remove(&term);
             crate::system_runtime::note_window_event(
                 state.local_data_root(),
                 &format!("term {term} ({slug}) switched account live in-place"),
