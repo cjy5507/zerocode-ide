@@ -476,12 +476,15 @@ defect, not caution: every extra turn re-sends the entire accumulated \
 transcript as billed input. Before ending any tool-using response, ask which \
 other calls you already know you need, and add them now.";
 
+/// The part of the prompt the server read from its cache, never more than the
+/// prompt.
 fn usage_cached_tokens(usage: Option<&Value>) -> u32 {
     usage
         .and_then(|value| value.pointer("/input_tokens_details/cached_tokens"))
         .and_then(Value::as_u64)
         .and_then(|count| u32::try_from(count).ok())
         .unwrap_or(0)
+        .min(usage_field(usage, "input_tokens"))
 }
 
 /// Reasoning items to replay immediately before `call_id`'s `function_call`

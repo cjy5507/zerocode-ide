@@ -1898,6 +1898,19 @@ fn the_system_text_opens_the_input_and_instructions_hold_only_the_contract() {
 }
 
 #[test]
+fn a_cached_count_is_never_more_than_the_prompt() {
+    let usage = json!({"input_tokens":4,"output_tokens":2,"input_tokens_details":{"cached_tokens":9}});
+    let parsed = super::parse_responses_response(&json!({"id":"resp_9","output":[],"usage":usage}), "gpt-5.5", "");
+    assert_eq!((parsed.usage.input_tokens, parsed.usage.cache_read_input_tokens), (0, 4));
+    let mut state = ResponsesStreamState::new("gpt-5.5".to_string());
+    let events = state.ingest(&json!({"type":"response.completed","response":{"usage":usage}}));
+    let StreamEvent::MessageDelta(event) = &events[0] else {
+        panic!("expected message delta, got {:?}", events[0]);
+    };
+    assert_eq!((event.usage.input_tokens, event.usage.cache_read_input_tokens), (0, 4));
+}
+
+#[test]
 fn parses_non_stream_output_to_message_response() {
     let value = json!({
         "id":"resp_9",

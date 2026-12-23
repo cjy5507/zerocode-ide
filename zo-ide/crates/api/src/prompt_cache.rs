@@ -283,6 +283,10 @@ pub struct PromptCacheStats {
     /// state survives between consecutive requests in a streak.
     #[serde(default)]
     pub low_cache_hit_streak_tokens: u64,
+    /// The models whose server said, in this session, that it read something
+    /// from its cache.
+    #[serde(default)]
+    pub cache_read_models: std::collections::BTreeSet<String>,
 }
 
 /// What one wire message IS, without its text: enough to name a prefix rewrite
@@ -987,6 +991,9 @@ impl PromptCache {
         inner.stats.last_model = Some(request.model.clone());
         inner.stats.last_provider = Some(provider_family_for_model(&request.model).to_string());
         apply_usage_to_stats(&mut inner.stats, usage, &request_hash, "api-response");
+        if usage.cache_read_input_tokens > 0 {
+            inner.stats.cache_read_models.insert(request.model.clone());
+        }
         inner.stats.last_first_divergence_index = first_divergence_index;
         inner.stats.last_prefix_stable_messages = prefix_stable_count;
         inner.stats.last_prev_message_count = prev_message_count;

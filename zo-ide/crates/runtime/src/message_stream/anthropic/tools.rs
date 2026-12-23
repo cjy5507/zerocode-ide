@@ -543,8 +543,16 @@ fn parse_todo_result_item(value: &Value) -> Option<TodoResultItem> {
 /// cards keep their existing behavior.
 #[must_use]
 pub fn format_tool_result_from_raw(name: &str, raw: &str, is_error: bool) -> ToolResultBody {
+    let tool = CoreTool::of(name);
     if might_be_json_value(raw) {
-        if let Ok(output) = serde_json::from_str::<Value>(raw) {
+        // A saved result ends with what the conversation wrote after it: a
+        // hook's words, a notice. A reopened one is drawn from its envelope,
+        // as the live one was, not as raw JSON.
+        let envelope = match tool {
+            Some(_) if !is_error => crate::context_compression::split_envelope(raw).0,
+            _ => raw,
+        };
+        if let Ok(output) = serde_json::from_str::<Value>(envelope) {
             return format_tool_result(name, &output, is_error);
         }
     }
@@ -553,7 +561,7 @@ pub fn format_tool_result_from_raw(name: &str, raw: &str, is_error: bool) -> Too
         return format_plain_text_error_result(name, raw);
     }
 
-    match CoreTool::of(name) {
+    match tool {
         // A run past the result cap comes as text, cut or folded, under the
         // line that says how it ended. Read as the envelope it no longer is,
         // a command that failed was drawn as one that passed with no output —
@@ -1705,6 +1713,31 @@ mod tests {
                 "{name}: {body:?}"
             );
         }
+    }
+
+    /// A saved result carries what the conversation wrote after it. Reopened,
+    /// a command that failed was drawn as its raw JSON and as passed.
+    #[test]
+    fn a_saved_result_with_words_after_it_is_drawn_from_its_envelope() {
+        let failed = crate::BashCommandOutput {
+            stdout: "FAILED one_test\n".to_string(),
+            return_code_interpretation: Some(crate::CommandEnding::exit_word(101)),
+            ..crate::BashCommandOutput::default()
+        };
+        let envelope = serde_json::to_string(&failed).expect("envelope");
+        for after in ["", "\n\nHook feedback: run the formatter first"] {
+            let raw = format!("{envelope}{after}");
+            let ToolResultBody::Bash(result) = format_tool_result_from_raw("bash", &raw, false) else {
+                panic!("a command is drawn as one: {raw}");
+            };
+            assert_eq!((result.exit_code, result.stdout.as_str()), (101, "FAILED one_test"), "{raw}");
+        }
+        // Another tool's text is its own, whatever it opens with.
+        let other = "{\"rows\":1}\nand one more line";
+        assert!(matches!(
+            format_tool_result_from_raw("mcp__acme__rows", other, false),
+            ToolResultBody::Generic { content, .. } if content.contains("one more line")
+        ));
     }
 
     #[test]

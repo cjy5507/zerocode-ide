@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use runtime::{
     auto_format::{self, FormatOutcome},
-    context_compression::compress_tool_output,
+    context_compression::{compress_tool_output, compression_enabled},
     permission_enforcer::{EnforcementResult, PermissionEnforcer},
     truncate_tool_output, TruncatedOutput, TruncationConfig,
 };
@@ -395,8 +395,10 @@ pub(crate) fn finish_successful_tool_output(
         ctx.workspace_root.as_deref().or(ctx.cwd.as_deref()),
     );
     let text = (compressed.was_compressed && is_read_as_text(canonical_ref)).then_some(compressed.content.as_str());
-    let kept_whole =
-        text.is_some_and(|text| text.chars().count() <= global_truncation_config().limit_for(canonical_ref));
+    // With the wire's own pass switched off the envelope would go out as it
+    // is, however long: the view is stored instead.
+    let kept_whole = compression_enabled()
+        && text.is_some_and(|text| text.chars().count() <= global_truncation_config().limit_for(canonical_ref));
     let truncated = if kept_whole {
         TruncatedOutput { content: enriched.clone(), was_truncated: false, original_len: enriched.chars().count() }
     } else {
