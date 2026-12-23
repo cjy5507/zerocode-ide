@@ -2222,7 +2222,8 @@ const CODE_COLOUR = Object.freeze({
 
 /* The words agents write after a fence that are not the extension of a file
  * the editor's table knows (it is read by file name): the extension they
- * mean. A whole-name language (`dockerfile`) is found by its name. */
+ * mean, or after a slash the whole name of the file. A whole-name language
+ * (`dockerfile`) is found by its name. */
 const CODE_FENCE_EXTENSIONS = Object.freeze({
   javascript: "js",
   typescript: "ts",
@@ -2234,8 +2235,14 @@ const CODE_FENCE_EXTENSIONS = Object.freeze({
   shellsession: "sh",
   ruby: "rb",
   kotlin: "kt",
-  csharp: "cs",
+  csharp: "cs", "c#": "cs",
   "c++": "cpp",
+  fsharp: "fs", "f#": "fs", ocaml: "ml", haskell: "hs", erlang: "erl", clojure: "clj", scheme: "scm", commonlisp: "lisp",
+  "objective-c": "m", objectivec: "m", objc: "m",
+  powershell: "ps1", pwsh: "ps1", perl: "pl", julia: "jl", crystal: "cr", coffeescript: "coffee", haxe: "hx",
+  postgresql: "sql", postgres: "sql", mysql: "sql", sqlite: "sql", tsql: "sql", sparql: "rq", turtle: "ttl",
+  protobuf: "proto", latex: "tex", gherkin: "feature", nginx: "/nginx.conf", docker: "/dockerfile", nsis: "nsi",
+  pascal: "pas", fortran: "f90", cobol: "cob", verilog: "v", forth: "fth",
 });
 
 /* The role a colour of the editor's ramp paints. */
